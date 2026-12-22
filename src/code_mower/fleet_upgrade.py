@@ -206,6 +206,7 @@ def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, rai
             ok_s, rc_s, err_s, st_pay = _run_worker_json(st_argv, action="service.status", expected_version=valid_ver, expected_url=exp_host_url, verify_running=False, label=f"worker service status ({host})", run=(run if host == "local" else runner), timeout=min(15.0, explicit_timeout if explicit_timeout is not None else (runners.REMOTE_UPGRADE_SSH_TIMEOUT if host != "local" else DEFAULT_STEP_TIMEOUT)), env=(local_env if host == "local" else base_env), kill_pg=(host == "local"))
             if not ok_s: _record({"step": f"worker:{host}", "host": host, "ok": False, "status": "failed", "commands": [st_argv], **({"exit_code": rc_s} if rc_s is not None else {}), "error": err_s}); break  # noqa: E701, E702
             if exp_host_url is None and isinstance(st_pay, Mapping) and isinstance(st_pay.get("control_plane_url"), str): exp_host_url = _validate_control_plane_url(st_pay["control_plane_url"])  # noqa: E701
+            if exp_host_url is not None and any(h != "local" for h in valid_hosts) and _is_loopback_host(exp_host_url): _record({"step": f"worker:{host}", "host": host, "ok": False, "status": "failed", "commands": [st_argv], "error": "refusing loopback control_plane_url for remote worker host"}); break  # noqa: E701, E702
             if ls := _extract_lanes(st_pay): pre_lanes[host] = ls  # noqa: E701
             if dp := _extract_daemon_py(st_pay):
                 if not local_cli and host == "local" and _shares_cli_env(dp, local_prefix=local_prefix, which_fn=which_fn, env=base_env): _record({"step": f"worker:{host}", "host": host, "ok": False, "status": "failed", "commands": [st_argv], "error": f"refusing --no-local-cli: local worker interpreter ({dp}) shares the local CLI environment"}); break  # noqa: E701, E702
@@ -228,13 +229,13 @@ def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, rai
         if ok_cli and isinstance(upd, Mapping): local_prefix, readyz_ver = _local_cli_prefix(upd=upd, which_fn=which_fn, env=base_env), (readyz_ver or cli_ver)  # noqa: E701
         err_msg = None if ok_cli else (_redact(str(upd["error"])) if (isinstance(upd, Mapping) and upd.get("error")) else ("local CLI self-update did not report new_version" if (err is None and (proc is None or proc.returncode == 0) and isinstance(upd, Mapping) and upd.get("ok") is True) else _proc_err(proc, err, "local CLI self-update")))
         _record({"step": "local_cli", "ok": ok_cli, "status": str((upd or {}).get("status") if isinstance(upd, Mapping) else "") or ("ok" if ok_cli else "failed"), "command": upd.get("command") if (isinstance(upd, Mapping) and isinstance(upd.get("command"), list)) else plan_argv, **({"new_version": upd.get("new_version")} if isinstance(upd, Mapping) and upd.get("new_version") else {}), **({"error": err_msg} if err_msg else {})})
-    cli_before_cp = local_cli and valid_ver is None
-    if failed_step is None and apply and local_cli and not cli_before_cp and (valid_svc is not None or valid_url is not None): _run_local_cli(dry_run_preflight=True)  # noqa: E701
+    cli_before_cp, verify_url = (local_cli and valid_ver is None), (valid_url or exp_host_url)
+    if failed_step is None and apply and local_cli and not cli_before_cp and (valid_svc is not None or verify_url is not None): _run_local_cli(dry_run_preflight=True)  # noqa: E701
     if failed_step is None and cli_before_cp: _run_local_cli()  # noqa: E701
-    if failed_step is None and (valid_svc is not None or valid_url is not None):
+    if failed_step is None and (valid_svc is not None or verify_url is not None):
         r_flags = ["--service", valid_svc, *(["--environment", valid_env] if valid_env else [])] if valid_svc else []
         redeploy_argv, list_argv = (["railway", "redeploy", *r_flags, "--commit", valid_commit, "-y", "--json"] if (valid_svc and valid_commit) else None), (["railway", "deployment", "list", *r_flags, "--limit", "10", "--json"] if valid_svc else None)
-        readyz_url, step_name = (f"{valid_url}/readyz" if valid_url else None), ("railway" if valid_svc else "control_plane")
+        readyz_url, step_name = (f"{verify_url}/readyz" if verify_url else None), ("railway" if valid_svc else "control_plane")
         meta = {**({"command": redeploy_argv} if redeploy_argv else {}), **({"readyz_url": readyz_url} if readyz_url else {})}
         if not apply: _record({"step": step_name, "ok": True, "status": "dry_run", **meta})  # noqa: E701
         else:
@@ -261,7 +262,6 @@ def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, rai
                 _record({"step": step_name, "ok": healthy, "status": "ok" if healthy else "failed", **meta, **({"deployment_id": dep_id, "deployment_polls": dep_polls} if dep_id else {}), "readyz_attempts": attempts, "version_verified": ver_ok, "detail": detail, **({} if healthy else {"error": detail})})
             elif deploy_ok: _record({"step": step_name, "ok": True, "status": "ok", **meta, "deployment_id": dep_id, "deployment_polls": dep_polls})  # noqa: E701
     if failed_step is None and local_cli and not cli_before_cp: _run_local_cli()  # noqa: E701
-    verify_url = valid_url or exp_host_url
     for host in valid_hosts:
         if failed_step is not None: break  # noqa: E701
         st_sub, st_v_sub, upd_sub, step_name = ["worker", "service", "status", "--json"], ["worker", "service", "status", *(["--check-control-plane", "--control-plane-url", verify_url] if verify_url is not None else []), "--json"], ["worker", "self-update", "--apply", *(["--version", valid_ver] if valid_ver else []), "--json"], f"worker:{host}"

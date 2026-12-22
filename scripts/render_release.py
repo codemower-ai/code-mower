@@ -23,7 +23,7 @@ _EXCLUDED_DOC_RE = re.compile(r"(?:^docs/archive/|^docs/v[0-9]+(?:[-.][0-9]+)*-(
 _HISTORICAL_H2_RE = re.compile(r"(?i)^#{1,6}\s+(?!.*\b(?:migrat\w*|upgrad\w*)\b).*(?:\b(?:history|historical|changelog|archived|legacy)\b|\bv[0-9]+\.[0-9]+\.[0-9]+\s+post-merge\s+release\s+runbook\b)")
 _HIST_HEADING_SKIP_RE = re.compile(r"(?i)(?:^(?!.*\b(?:migrat\w*|upgrad\w*)\b).*\b(?:history|historical|changelog|prior|previous|archived|legacy)\b|\b(?:post-merge\s+release\s+runbook|onward|compatibility|shipped\s+in|foundation\s+in|complete\s+for|phase\s+[0-9])\b)")
 _SEMVER_VER = r"[0-9]+\.[0-9]+\.[0-9]+(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview|post|dev)[-_.]?[0-9]*)?"
-_HEADING_VER_RE = re.compile(rf"(?<!\w)[`*_]*v({_SEMVER_VER})[`*_]*(?![0-9A-Za-z_-]|\.[0-9A-Za-z])")
+_HEADING_VER_RE = re.compile(rf"(?i)(?:^#{{1,6}}\s+|(?:\bcode[-_\s]?mower|\bcurrent|\brelease|\bto|\band)\s+)[`*_]*v({_SEMVER_VER})[`*_]*(?![0-9A-Za-z_-]|\.[0-9A-Za-z])")
 _CM_CMD_RE = re.compile(r"(?:\bcode-mower(?=\s)|release_identity\.py)")
 _CLAUSE_SPLIT_RE = re.compile(r"(?:;|(?<!\be\.g)(?<!\bi\.e)\.(?=\s|$)|\band\b|\bbut\b)", re.IGNORECASE)
 _HISTORICAL_PREFIX_RE = re.compile(r"(?i)(?:(?:\bsince|\bdeprecated\s+in|\bintroduced\s+in|\bsuperseded|\b(?:upgrad(?:e|ed|ing)|migrat(?:e|ed|ing|ion))\s+from(?:\s+(?:legacy|prior|previous|older|release|code\s+mower))*|\bmcp\s+sdk)\s+[`'\"]?\s*\Z|(?:\bfor\s+example\b|\be\.g\.)[,:]?\s+(?:published\s+)?[`'\"]?\s*\Z)")
@@ -144,7 +144,7 @@ def find_active_doc_version_drift(repo_root: Path, current_version: str, *, prev
                 if not in_hist and pending_hist is None and sec_lines <= 3 and re.search(r"(?i)\bthe\s+following\b(?:(?!\.\s|[!?;]).)*\b(?:is|are)\s+historical\s+evidence\b", stripped): pending_hist = cur_depth or 1  # noqa: E701
                 if sec_lines <= 5 and ("placeholder" in stripped.lower() or "placeholder" in prev_line.lower()): placeholders.update(t for t in _PLACEHOLDER_TAG_RE.findall(f"{prev_line} {stripped}") if t.startswith(f"{current_version}-"))  # noqa: E701
             if not in_hist:
-                if hm is not None and not _HIST_HEADING_SKIP_RE.search(stripped):
+                if hm is not None and not _HIST_HEADING_SKIP_RE.search(stripped) and re.match(r"(?i)^#{1,6}\s+(?:[`*_]*v[0-9]+\.[0-9]+\.[0-9]+\b|.*\b(?:code[-_\s]?mower|release|current|client|migrat\w*|runbook|qualification|cloud\s+gate)\b)", stripped):
                     for m in _HEADING_VER_RE.finditer(stripped):
                         if (found := m.group(1)) != current_version and not _HISTORICAL_PREFIX_RE.search(_CLAUSE_SPLIT_RE.split(stripped[:m.start()])[-1][-48:]): findings.append(f"{rel}:{lineno}: stale heading-version {found!r} (expected {current_version!r})")  # noqa: E701
                 for kind, strict_current, rx in _CURRENT_SURFACE_PATTERNS:
