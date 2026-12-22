@@ -1751,6 +1751,8 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
     if config.verified_base_sha is not None:
         if not isinstance(config.verified_base_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", config.verified_base_sha.strip()):
             raise ValueError(f"invalid verified_base_sha: {config.verified_base_sha!r}")
+        if not isinstance(pr_base.get("sha"), str) or not str(pr_base.get("sha")).strip():
+            raise ValueError("GitHub pull request response did not include base.sha")
         verified_pin = config.verified_base_sha.strip().lower()
     diff_kwargs: dict[str, Any] = {
         "expected_base_sha": pr_base.get("sha"),

@@ -407,6 +407,17 @@ class ProviderRunnersPrWorktreeTests(unittest.TestCase):
             fetch_base_ref_sha(checkout, new_base_sha, expected_base_sha=base_sha, expected_base_ref="main")
         self.assertEqual(fetch_base_ref(checkout, new_base_sha, expected_base_sha=base_sha, expected_base_ref="main", allow_verified_local_sha=True), new_base_sha)
         self.assertEqual(fetch_base_ref_sha(checkout, new_base_sha, expected_base_sha=base_sha, expected_base_ref="main", allow_verified_local_sha=True), new_base_sha)
+        # Even with allow_verified_local_sha=True, a diverged or advanced expected_base_sha fails closed!
+        for incompatible_base in (pr_sha, "f" * 40, tree_sha, "not-a-sha"):
+            with self.subTest(incompatible_base=incompatible_base):
+                with self.assertRaises(ValueError):
+                    fetch_base_ref(checkout, new_base_sha, expected_base_sha=incompatible_base, expected_base_ref="main", allow_verified_local_sha=True)
+                with self.assertRaises(ValueError):
+                    fetch_base_ref_sha(checkout, new_base_sha, expected_base_sha=incompatible_base, expected_base_ref="main", allow_verified_local_sha=True)
+        with self.assertRaises(ValueError):
+            fetch_base_ref(checkout, base_sha, expected_base_sha=new_base_sha, expected_base_ref="main", allow_verified_local_sha=True)
+        with self.assertRaises(ValueError):
+            fetch_base_ref_sha(checkout, base_sha, expected_base_sha=new_base_sha, expected_base_ref="main", allow_verified_local_sha=True)
         # Valid Git branch names (including +, @, =, leading _) are accepted; unsafe refs fail closed.
         for valid_ref in ("main", "release/v1.0+hotfix", "_internal", "feat@v2", "release/2026=q4"):
             self.assertTrue(is_safe_branch_ref(valid_ref), valid_ref)

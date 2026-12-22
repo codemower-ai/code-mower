@@ -172,6 +172,29 @@ def _local_commit_sha(repo_path: Path, ref_or_sha: str) -> str | None:
     return None
 
 
+def _verified_local_base_sha(
+    repo_path: Path,
+    base_ref: str,
+    *,
+    expected_base_sha: str | None,
+) -> str | None:
+    """Return local 40-hex commit SHA when compatible with ``expected_base_sha``, raising on divergence."""
+
+    pinned = _local_commit_sha(repo_path, base_ref)
+    if pinned is None:
+        return None
+    if expected_base_sha is not None and not verify_base_sha_is_ancestor(
+        repo_path,
+        expected_base_sha,
+        pinned,
+        authoritative_base_sha=pinned,
+    ):
+        raise ValueError(
+            f"verified base revision {pinned} does not match or descend from PR base SHA {expected_base_sha}"
+        )
+    return pinned
+
+
 def fetch_base_ref(
     repo_path: Path,
     base_ref: str,
@@ -195,7 +218,7 @@ def fetch_base_ref(
     """
 
     if allow_verified_local_sha:
-        pinned = _local_commit_sha(repo_path, base_ref)
+        pinned = _verified_local_base_sha(repo_path, base_ref, expected_base_sha=expected_base_sha)
         if pinned is not None:
             return pinned
     remote_tracking_prefix = f"refs/remotes/{remote}/"
@@ -254,7 +277,7 @@ def fetch_base_ref_sha(
     """
 
     if allow_verified_local_sha:
-        pinned = _local_commit_sha(repo_path, base_ref)
+        pinned = _verified_local_base_sha(repo_path, base_ref, expected_base_sha=expected_base_sha)
         if pinned is not None:
             return pinned
     remote_branch, local_ref, fetch_refspec, temporary_ref = _base_ref_target(

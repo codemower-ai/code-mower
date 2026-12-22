@@ -424,6 +424,11 @@ class WorkerDaemonTests(unittest.TestCase):
                 diff_ctx = claude_audit_pr._build_diff_context(wt, 71, new_base_sha, 180_000, pr_head_sha, expected_base_sha=old_base_sha, expected_base_ref="main", revalidate_base_sha=lambda: _git(seed, "rev-parse", "HEAD"), allow_verified_local_sha=True)
                 self.assertEqual((diff_ctx.fetched_base_ref, diff_ctx.changed_files), (new_base_sha, ("pr_only.txt",)))
                 self.assertEqual(codex_audit_pr._fetch_base_ref(wt, new_base_sha, expected_base_sha=old_base_sha, expected_base_ref="main", revalidate_base_sha=lambda: _git(seed, "rev-parse", "HEAD"), allow_verified_local_sha=True), new_base_sha)
+                # If the PR base diverges (e.g. force-push/retarget) after worker verification, pinned codex/claude base lookup fails closed.
+                with self.assertRaises(ValueError):
+                    claude_audit_pr._build_diff_context(wt, 71, new_base_sha, 180_000, pr_head_sha, expected_base_sha=diverged_sha, expected_base_ref="main", allow_verified_local_sha=True)
+                with self.assertRaises(ValueError):
+                    codex_audit_pr._fetch_base_ref(wt, new_base_sha, expected_base_sha=diverged_sha, expected_base_ref="main", allow_verified_local_sha=True)
                 # 3. Fail closed when live branch head is unavailable, local base is behind PR base SHA, stale fallback matches old base.sha while live branch advanced, diverged/force-pushed, unverified descendant, or unknown.
                 for unavailable_live in (None, ""):
                     with self.subTest(unavailable_live=unavailable_live):
