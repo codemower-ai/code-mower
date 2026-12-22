@@ -251,12 +251,12 @@ _LEGACY_RUN_PIN_RE = re.compile(
     r"|codemower-ai/code-mower(?:/\.github/workflows/|\.git@|@)"
     r"|(?<![A-Za-z0-9_])run_(?:codex|claude|devin_cli|antigravity(?:_cli)?|gemini_cli|grok_build|hermes_cli|muse_cli|coderabbit_cli)_audit_pr\.sh\b"
     rf"|(?<![A-Za-z0-9_])code_mower\.(?:{_LEGACY_MOD_NAMES})(?![A-Za-z0-9_])"
-    rf"|\bfrom[ \t]+code_mower[ \t]+import[ \t]+(?:{_LEGACY_MOD_NAMES})\b"
-    rf"|(?:^|/)tools/(?:{_LEGACY_MOD_NAMES})\.py(?![A-Za-z0-9_])"
-    rf"|\bcode[-_]mower(?:\.cli)?[ \t]+(?:{_LEGACY_CLI_SUBCMD_ALT}|local-llm[ \t]+audit)\b",
+    rf"|\bfrom[ \t]+code_mower[ \t]+import\b[^;\n]*\b(?:{_LEGACY_MOD_NAMES})\b"
+    rf"|(?<![A-Za-z0-9_.-])tools/(?:{_LEGACY_MOD_NAMES})\.py(?![A-Za-z0-9_])"
+    rf"|(?<![A-Za-z0-9_.-])code[-_]mower(?:\.cli)?[ \t]+(?:{_LEGACY_CLI_SUBCMD_ALT}|local-llm[ \t]+audit)(?![A-Za-z0-9_-])",
     re.IGNORECASE,
 )
-_LINE_CONT_RE = re.compile(r"(?<!\\)((?:\\\\)*)\\\r?\n")
+_TRAILING_CONT_RE = re.compile(r"(?<!\\)((?:\\\\)*)\\\r?\n\Z")
 _STMT_SEP_CHARS = frozenset("\n;&|()`")
 _STEP_SUMMARY_TARGETS = frozenset({"$GITHUB_STEP_SUMMARY", "${GITHUB_STEP_SUMMARY}"})
 _LEGACY_CM_WORKFLOW_EXTRA_NAMES = frozenset({"builder-lineage-producer.yml"})
@@ -294,7 +294,7 @@ def _is_simple_info_stmt(tokens: Sequence[str]) -> bool:
                 return False
             i += 2
             continue
-        if any(c in tok for c in "<>"):
+        if ("<" in tok or ">" in tok) and set(tok) <= frozenset("<>&|"):
             return False
         i += 1
     return True
@@ -308,10 +308,10 @@ def _is_legacy_subcmd_at(tokens: Sequence[str], idx: int) -> bool:
 
 
 def _stmt_has_legacy_cm_cmd(tokens: Sequence[str]) -> bool:
+    if _LEGACY_RUN_PIN_RE.search(" ".join(tokens)):
+        return True
     n = len(tokens)
     for idx, tok in enumerate(tokens):
-        if _LEGACY_RUN_PIN_RE.search(tok):
-            return True
         if idx + 1 >= n:
             continue
         exe = Path(tok.replace("\\", "/")).name.lower().removesuffix(".exe")
@@ -340,8 +340,18 @@ class _CommentNewlineStream(io.StringIO):
         return line
 
 
+def _join_shell_continuations(text: str) -> str:
+    out: list[str] = []
+    for raw_line in text.splitlines(keepends=True):
+        if raw_line.lstrip().startswith("#"):
+            out.append(raw_line)
+        else:
+            out.append(_TRAILING_CONT_RE.sub(r"\1", raw_line))
+    return "".join(out)
+
+
 def _text_has_legacy_cm_pin(text: str) -> bool:
-    joined = _LINE_CONT_RE.sub(r"\1", text)
+    joined = _join_shell_continuations(text)
     try:
         lex = shlex.shlex(_CommentNewlineStream(joined), posix=True, punctuation_chars=";\n&|<>()`")
         lex.whitespace_split = True
