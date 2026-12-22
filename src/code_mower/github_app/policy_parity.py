@@ -16,7 +16,7 @@ AutoMergePolicy = policy_spec.AutoMergePolicy
 RepoPolicy = make_dataclass("RepoPolicy", [("p2_round_limit", int | None, None), ("p2_limit_require_owner", bool, False), ("protected_paths", tuple[str, ...], cm_config.DEFAULT_PROTECTED_PATHS), ("decision_authorities", tuple[str, ...], ()), ("owner_logins", tuple[str, ...], ()), ("gate_publisher", str, cm_config.DEFAULT_GATE_PUBLISHER), ("gate_publisher_explicit", bool, False), ("from_default_branch_config", bool, False), ("policy_error", str | None, None),
     ("pr_ops_config", Mapping[str, Any] | None, None), ("auto_approve", cm_auto_approve.AutoApprovePolicy | None, None),
     ("max_pr_lines", int | None, None), ("max_pr_files", int | None, None),
-    ("auto_merge", AutoMergePolicy, AutoMergePolicy()), ("blocker_severities", tuple[str, ...], cm_config.VALID_BLOCKER_SEVERITIES), ("policy_profile", str | None, None)], frozen=True)
+    ("auto_merge", AutoMergePolicy, AutoMergePolicy()), ("blocker_severities", tuple[str, ...], cm_config.VALID_BLOCKER_SEVERITIES), ("policy_profile", str | None, None), ("p2_followup_issue", str | int | None, None)], frozen=True)
 _PR_SIZE_KEYS, _PR_SIZE_TARGETS = ("max_pr_lines", "max_pr_files"), frozenset({"pr_size", "pr-size", "pr_size_exceeded", "max_pr_lines", "max_pr_files"})
 _AUDIT_CHECK_PREFIX, _MAX_CHECK_RUN_HINT_CHARS = "code-mower/audit/", 200
 _CHECK_RUN_TITLE_RE = re.compile(r"^PR #(?P<pr>[1-9][0-9]{0,9}) (?P<lane>[a-z0-9][a-z0-9_-]{0,31}) audit - (?P<verdict>pass|blocked)$")
@@ -113,7 +113,7 @@ def _policy_from_config(parsed: Mapping[str, Any]) -> RepoPolicy:
     norm_bsevs = tuple(s for s in cm_config.VALID_BLOCKER_SEVERITIES if s in cm_config.effective_blocker_severities_from_config(parsed, include_path_escalations=False))
     resolved_prof = policy_profiles.resolve_policy_profile(audit["policy_profile"]).name if (isinstance(audit, Mapping) and audit.get("policy_profile") is not None) else None
     pol_prof = resolved_prof if (resolved_prof == "solo" or norm_bsevs != cm_config.VALID_BLOCKER_SEVERITIES) else None
-    return RepoPolicy(None if "P2" not in bsevs else p2_cfg.p2_round_limit, p2_cfg.p2_limit_require_owner, p2_cfg.protected_paths, tuple(dict.fromkeys(a.strip().lower() for a in auth if a.strip())), tuple(dict.fromkeys(o.strip().lower() for o in owners if o.strip())), pub, isinstance(parsed.get("gate"), Mapping) and "publisher" in parsed["gate"], True, None, pr_ops_cfg, auto_approve, auto_merge=auto_merge, blocker_severities=norm_bsevs, policy_profile=pol_prof, **limits)
+    return RepoPolicy(None if "P2" not in bsevs else p2_cfg.p2_round_limit, p2_cfg.p2_limit_require_owner, p2_cfg.protected_paths, tuple(dict.fromkeys(a.strip().lower() for a in auth if a.strip())), tuple(dict.fromkeys(o.strip().lower() for o in owners if o.strip())), pub, isinstance(parsed.get("gate"), Mapping) and "publisher" in parsed["gate"], True, None, pr_ops_cfg, auto_approve, auto_merge=auto_merge, blocker_severities=norm_bsevs, policy_profile=pol_prof, p2_followup_issue=p2_cfg.p2_followup_issue, **limits)
 def _read_strict_json_map(raw: str, fp: str) -> dict[str, Any]:
     if not raw:
         try:
@@ -127,6 +127,7 @@ _POLICY_PROJECTION_KEYS = frozenset({
     *_PR_SIZE_KEYS,
     "p2_round_limit",
     "p2_limit_require_owner",
+    "p2_followup_issue",
     "protected_paths",
     "decision_authorities",
     "owner_logins",
@@ -173,6 +174,7 @@ def parse_repo_policy_projection(data: Mapping[str, Any]) -> RepoPolicy:
             p2_limit_require_owner = raw_req_owner
         else:
             p2_limit_require_owner = False
+        p2_followup_issue = cm_config.parse_p2_followup_issue(data["p2_followup_issue"], field_name="p2_followup_issue") if "p2_followup_issue" in data else None
         protected_paths = (
             cm_config.parse_protected_paths(data["protected_paths"], field_name="protected_paths")
             if "protected_paths" in data
@@ -217,6 +219,7 @@ def parse_repo_policy_projection(data: Mapping[str, Any]) -> RepoPolicy:
         auto_merge=auto_merge,
         blocker_severities=blocker_severities,
         policy_profile=policy_profile,
+        p2_followup_issue=p2_followup_issue,
         **limits,
     )
 
@@ -248,6 +251,7 @@ def export_repo_policy_projection(config_text: str) -> dict[str, Any]:
         projection["auto_merge"] = policy.auto_merge.to_dict()
     if policy.blocker_severities != cm_config.VALID_BLOCKER_SEVERITIES: projection["blocker_severities"] = list(policy.blocker_severities)  # noqa: E701
     if policy.policy_profile is not None and (policy.policy_profile == "solo" or policy.blocker_severities != cm_config.VALID_BLOCKER_SEVERITIES): projection["policy_profile"] = policy.policy_profile  # noqa: E701
+    if policy.p2_followup_issue is not None: projection["p2_followup_issue"] = policy.p2_followup_issue  # noqa: E701
     if parse_repo_policy_projection(projection).policy_error is not None:
         raise ValueError("repo_policy_invalid")
     return projection
@@ -389,15 +393,19 @@ def evaluate_p2_history(entries: Sequence[P2RoundEntry], *, current_head_sha: st
     for idx in range(1, len(ordered)):
         reset_idx, diffs[ordered[idx]] = (idx, ((), ())) if (pair := round_diffs.get((ordered[idx - 1], ordered[idx]))) is None else (reset_idx, pair)
     return None if (len(verified := set(ordered[reset_idx:])) < repo_policy.p2_round_limit or target not in verified) else _safe_api(p2_cap.evaluate_p2_cap, [p2_cap.AuditRoundRecord(e.head_sha, e.lane, e.p0, e.p1, e.p2, current_ci_passed if e.head_sha == target else bool(round_ci_passed.get(e.head_sha, False)), e.finding_ids, e.timestamp, e.finding_files, *diffs.get(e.head_sha, ((), ())), e.finding_titles) for e in entries if e.head_sha in verified and e.lane in required_lanes], current_head_sha=target, p2_round_limit=repo_policy.p2_round_limit, require_owner=repo_policy.p2_limit_require_owner, required_lanes=required_lanes, current_ci_passed=current_ci_passed)
+def find_winning_p2_graduation_marker(evaluation: p2_cap.P2CapEvaluation, *, comments: Sequence[Mapping[str, Any]], pr_number: int, head_sha: str, trusted_authors: Iterable[str], base_ref: str = "", base_sha: str = "", latest_base_change_at: str = "") -> tuple[int | None, int | str] | None:
+    trusted, target, need = {a for raw in trusted_authors if (a := str(raw).strip().lower()) and a not in _FORBIDDEN_GRAD_AUTHORS}, head_sha.lower(), set(evaluation.remaining_finding_ids)
+    for c in reversed(comments):
+        if isinstance(c, Mapping) and str(((c.get("user") or {}).get("login")) or "").strip().lower() in trusted and _after_base_change(c, latest_base_change_at) and p2_cap.P2_CAP_GRADUATION_MARKER_PREFIX in (body := str(c.get("body") or "")) and (pl := _strict_json_obj(body.split(p2_cap.P2_CAP_GRADUATION_MARKER_PREFIX, 1)[1].split(" -->", 1)[0])) and str(pl.get("head_sha") or "").lower() == target and ("base_ref" not in pl or str(pl.get("base_ref") or "").strip() == base_ref) and ("base_sha" not in pl or _exact_sha(pl.get("base_sha"), base_sha.lower())) and type(pl.get("counted_rounds")) is int and pl["counted_rounds"] == evaluation.counted_rounds and type(pl.get("limit")) is int and pl["limit"] == evaluation.limit and ("pr_number" not in pl or (type(pl["pr_number"]) is int and pl["pr_number"] == pr_number)) and isinstance(fids := pl.get("remaining_finding_ids"), list) and need.issubset(str(x) for x in fids) and ((type(ref := pl.get("followup_issue")) is int and ref > 0) or (isinstance(ref, str) and p2_cap._SAFE_ISSUE_REF_RE.fullmatch(ref.strip()))):
+            return (c.get("id") if type(c.get("id")) is int and c["id"] >= 1 else None), (ref if type(ref) is int else ref.strip())
+    return None
 def resolve_p2_cap_verdict(evaluation: p2_cap.P2CapEvaluation | None, *, comments: Sequence[Mapping[str, Any]], pr_number: int, head_sha: str, protected_hits: Sequence[str], independent_passed: Sequence[str], trusted_authors: Iterable[str], base_ref: str = "", base_sha: str = "", latest_base_change_at: str = "") -> tuple[str, str, tuple[str, ...]] | None:
     if evaluation is None or not (evaluation.eligible or evaluation.owner_decision_required) or not independent_passed:
         return None
     if protected_hits or evaluation.owner_decision_required:
         return ("pending", f"P2 cap {evaluation.counted_rounds}/{evaluation.limit} reached on protected path ({protected_hits[0]}); owner check-in required."[:140], ("p2_round_limit_protected_path_owner_checkin",)) if protected_hits else ("pending", f"P2 cap {evaluation.counted_rounds}/{evaluation.limit} reached on {head_sha[:7]}; owner decision required."[:140], ("p2_cap_owner_decision_required",))
-    trusted, target, need = {a for raw in trusted_authors if (a := str(raw).strip().lower()) and a not in _FORBIDDEN_GRAD_AUTHORS}, head_sha.lower(), set(evaluation.remaining_finding_ids)
-    for c in reversed(comments):
-        if isinstance(c, Mapping) and str(((c.get("user") or {}).get("login")) or "").strip().lower() in trusted and _after_base_change(c, latest_base_change_at) and p2_cap.P2_CAP_GRADUATION_MARKER_PREFIX in (body := str(c.get("body") or "")) and (pl := _strict_json_obj(body.split(p2_cap.P2_CAP_GRADUATION_MARKER_PREFIX, 1)[1].split(" -->", 1)[0])) and str(pl.get("head_sha") or "").lower() == target and ("base_ref" not in pl or str(pl.get("base_ref") or "").strip() == base_ref) and ("base_sha" not in pl or _exact_sha(pl.get("base_sha"), base_sha.lower())) and type(pl.get("counted_rounds")) is int and pl["counted_rounds"] == evaluation.counted_rounds and type(pl.get("limit")) is int and pl["limit"] == evaluation.limit and ("pr_number" not in pl or (type(pl["pr_number"]) is int and pl["pr_number"] == pr_number)) and isinstance(fids := pl.get("remaining_finding_ids"), list) and need.issubset(str(x) for x in fids) and ((type(ref := pl.get("followup_issue")) is int and ref > 0) or (isinstance(ref, str) and p2_cap._SAFE_ISSUE_REF_RE.fullmatch(ref.strip()))):
-            return ("success", f"P0/P1 clean; P2 cap {evaluation.counted_rounds}/{evaluation.limit} graduated (logged to {f'#{ref}' if type(ref) is int else ref.strip()})."[:140], ("p2_round_limit_graduated",))
+    if (hit := find_winning_p2_graduation_marker(evaluation, comments=comments, pr_number=pr_number, head_sha=head_sha, trusted_authors=trusted_authors, base_ref=base_ref, base_sha=base_sha, latest_base_change_at=latest_base_change_at)) is not None:
+        return ("success", f"P0/P1 clean; P2 cap {evaluation.counted_rounds}/{evaluation.limit} graduated (logged to {f'#{hit[1]}' if type(hit[1]) is int else hit[1]})."[:140], ("p2_round_limit_graduated",))
     return ("pending", f"P2 cap {evaluation.counted_rounds}/{evaluation.limit} eligible on {head_sha[:7]}; waiting for follow-up issue log."[:140], ("p2_cap_followup_logging_required",))
 def _prs_match(prs: Any, pr_number: int, base_branch: str, *, require_present: bool = False) -> bool:
     return (not require_present and not (isinstance(prs, list) and prs)) or (isinstance(prs, list) and any(isinstance(e, Mapping) and e.get("number") == pr_number and (not base_branch or (isinstance(b := e.get("base"), Mapping) and str(b.get("ref") or "").strip() == base_branch)) for e in prs))

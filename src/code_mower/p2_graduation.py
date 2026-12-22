@@ -135,10 +135,13 @@ def _matches_followup_comment(comment: str | FollowupIssueComment, *, entry_mark
     return all(f"`{fid}`" in visible for fid in safe_ids)
 
 
-def _format_graduation_comment(*, pr_number: int, head_sha: str, evaluation: P2CapEvaluation, followup_issue_ref: str) -> str:
+def _format_graduation_comment(*, pr_number: int, head_sha: str, evaluation: P2CapEvaluation, followup_issue_ref: str, base_ref: str | None = None, base_sha: str | None = None) -> str:
     safe_ids = _normalize_finding_ids(evaluation.remaining_finding_ids)
-    marker = format_p2_cap_graduation_marker(head_sha=head_sha, counted_rounds=evaluation.counted_rounds, limit=evaluation.limit or 1, followup_issue=followup_issue_ref, remaining_finding_ids=safe_ids, pr_number=pr_number)
+    marker = format_p2_cap_graduation_marker(head_sha=head_sha, counted_rounds=evaluation.counted_rounds, limit=evaluation.limit or 1, followup_issue=followup_issue_ref, remaining_finding_ids=safe_ids, pr_number=pr_number, base_ref=base_ref, base_sha=base_sha)
     return "\n".join([f"## Code Mower P2 cap graduated (`{head_sha[:12]}`)", "", f"- **Counted P2 rounds:** {evaluation.counted_rounds}/{evaluation.limit} (resolved across rounds: {evaluation.resolved_progress_count})", "- **Safety floor:** `P0=0`, `P1=0`, required CI green", f"- **Follow-up issue:** {followup_issue_ref}", f"- **Remaining P2 findings logged:** {len(safe_ids)}", "", marker]) + "\n"
+
+
+format_p2_graduation_comment = _format_graduation_comment
 
 
 def _format_owner_decision_comment(*, head_sha: str, evaluation: P2CapEvaluation) -> str:

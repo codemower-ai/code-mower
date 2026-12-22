@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -39,7 +40,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from .. import audit_publication, pr_budget, vendor_families
+from .. import audit_publication, p2_cap, p2_graduation, pr_budget, vendor_families
 from .. import auto_approve as cm_auto_approve, pr_ops
 from ..participants import ALIASES as PARTICIPANT_ALIASES
 from ..provider_registry import REFERENCE_PROVIDERS
@@ -1983,7 +1984,10 @@ def _evaluate_metadata_gate_core(
     )
 
 
-def _evaluate_p2_cap_override(snapshot: PullRequestSnapshot, *, label_set: set[str], blocked_head_lanes: Sequence[str], pub_blocked_lanes: frozenset[str], exact_head_verdicts: Mapping[str, str], p2_entries: Sequence[policy_parity.P2RoundEntry], require_changed_files: bool, protected_paths: Sequence[str], has_test_integrity_approval: bool, trusted_audit_creators: frozenset[str]) -> GateVerdict | None:
+LOGGER = logging.getLogger(__name__)
+
+
+def _compute_p2_cap_context(snapshot: PullRequestSnapshot, *, label_set: set[str], blocked_head_lanes: Sequence[str], pub_blocked_lanes: frozenset[str], exact_head_verdicts: Mapping[str, str], p2_entries: Sequence[policy_parity.P2RoundEntry], require_changed_files: bool, protected_paths: Sequence[str], has_test_integrity_approval: bool, trusted_audit_creators: Sequence[str] | frozenset[str]) -> tuple[p2_cap.P2CapEvaluation, tuple[str, ...], tuple[str, ...], tuple[str, ...]] | GateVerdict | None:
     if snapshot.repo_policy is None or (req_info := policy_parity.required_p2_lanes(label_set, blocked_head_lanes=blocked_head_lanes, norm_builder=_normalize_audit_lane, norm_product=_normalize_audit_product_lane, recognized_builders=RECOGNIZED_BUILDER_LANES)) is None:
         return None
     req_p2, b_lanes = req_info
@@ -1995,7 +1999,7 @@ def _evaluate_p2_cap_override(snapshot: PullRequestSnapshot, *, label_set: set[s
     if require_changed_files and (snapshot.changed_files_incomplete or snapshot.changed_files is None):
         return GateVerdict(snapshot.repo, snapshot.pr_number, snapshot.head_sha, "pending", f"Policy evidence unavailable for P2 graduation on {snapshot.head_sha[:7]}.", reasons=("changed_file_metadata_incomplete" if snapshot.changed_files_incomplete else "policy_evidence_unavailable",))
     nfiles = [e for r in (snapshot.changed_files or ()) if (e := _normalize_changed_file_entry(r)) is not None]
-    prot_hits = sorted({p for e in nfiles for p in ((e.filename, e.previous_filename) if e.previous_filename else (e.filename,)) if _matches_protected_path(p, protected_paths)})
+    prot_hits = tuple(sorted({p for e in nfiles for p in ((e.filename, e.previous_filename) if e.previous_filename else (e.filename,)) if _matches_protected_path(p, protected_paths)}))
     test_hits = sorted({(e.previous_filename if e.previous_filename and _is_test_file_path(e.previous_filename) and not _is_test_file_path(e.filename) else e.filename) for e in nfiles if _triggers_test_integrity_guard(e)})
     if test_hits and not has_test_integrity_approval:
         return GateVerdict(snapshot.repo, snapshot.pr_number, snapshot.head_sha, "failure", f"Owner action required: test integrity guard triggered ({', '.join(test_hits[:2])})."[:140], reasons=("test_integrity_guard_triggered",))
@@ -2007,8 +2011,55 @@ def _evaluate_p2_cap_override(snapshot: PullRequestSnapshot, *, label_set: set[s
             if pts[0] != 1: latest_head_p2[e.lane] = (((2, float("inf")), 0, 0), "blocked")  # noqa: E701
             elif e.lane not in latest_head_p2 or key >= latest_head_p2[e.lane][0]: latest_head_p2[e.lane] = (key, e.verdict)  # noqa: E701
     pr_bound_passes = {ln for ln, (_k, v) in latest_head_p2.items() if v == "pass"}
-    out = policy_parity.resolve_p2_cap_verdict(p2_eval, comments=snapshot.comments, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, protected_hits=prot_hits, independent_passed=sorted(ln for ln, st in exact_head_verdicts.items() if st == "pass" and ln in pr_bound_passes and not excl(ln)), trusted_authors=(*trusted_audit_creators, snapshot.app_bot_login, *snapshot.owner_logins, *(snapshot.repo_policy.owner_logins if snapshot.repo_policy else ())), base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at)
+    return p2_eval, prot_hits, tuple(sorted(ln for ln, st in exact_head_verdicts.items() if st == "pass" and ln in pr_bound_passes and not excl(ln))), (*trusted_audit_creators, snapshot.app_bot_login, *snapshot.owner_logins, *(snapshot.repo_policy.owner_logins if snapshot.repo_policy else ()))
+
+
+def _evaluate_p2_cap_override(snapshot: PullRequestSnapshot, *, label_set: set[str], blocked_head_lanes: Sequence[str], pub_blocked_lanes: frozenset[str], exact_head_verdicts: Mapping[str, str], p2_entries: Sequence[policy_parity.P2RoundEntry], require_changed_files: bool, protected_paths: Sequence[str], has_test_integrity_approval: bool, trusted_audit_creators: frozenset[str]) -> GateVerdict | None:
+    ctx = _compute_p2_cap_context(snapshot, label_set=label_set, blocked_head_lanes=blocked_head_lanes, pub_blocked_lanes=pub_blocked_lanes, exact_head_verdicts=exact_head_verdicts, p2_entries=p2_entries, require_changed_files=require_changed_files, protected_paths=protected_paths, has_test_integrity_approval=has_test_integrity_approval, trusted_audit_creators=trusted_audit_creators)
+    if ctx is None or isinstance(ctx, GateVerdict):
+        return ctx
+    p2_eval, prot_hits, independent_passed, trusted_authors = ctx
+    out = policy_parity.resolve_p2_cap_verdict(p2_eval, comments=snapshot.comments, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, protected_hits=prot_hits, independent_passed=independent_passed, trusted_authors=trusted_authors, base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at)
     return GateVerdict(snapshot.repo, snapshot.pr_number, snapshot.head_sha, out[0], out[1], reasons=out[2]) if out else None
+
+
+def _extract_p2_followup_findings(snapshot: PullRequestSnapshot, *, remaining_ids: Sequence[str], blocked_lanes: Sequence[str] = (), is_trusted_check_run: Callable[[Mapping[str, Any]], bool] | None, blocker_severities: Sequence[str]) -> tuple[p2_cap.P2FollowupFinding, ...]:
+    """Extract sanitized remaining P2 findings from newest winning current-head publications and Check Runs."""
+    remaining_set, blocked_set, target_sha = set(remaining_ids), set(blocked_lanes), snapshot.head_sha.lower()
+    if not remaining_set: return ()  # noqa: E701
+    by_id, win_pub = {}, {}
+    for idx, c in enumerate(snapshot.comments):
+        if isinstance(c, Mapping) and str(((c.get("user") or {}).get("login")) or "").strip().lower() == "github-actions[bot]" and policy_parity._after_base_change(c, snapshot.latest_base_change_at) and (parsed := _parse_publication_comment_binding(c, repo_id=snapshot.repo_id, pr_number=snapshot.pr_number, head_sha=target_sha)) is not None:
+            marker, run_id, comment_id, _ = parsed
+            if _is_publication_comment_attested(snapshot, body=str(c.get("body") or ""), run_id=run_id, comment_id=comment_id, target_head_sha=target_sha) and (lane := _normalize_audit_product_lane(str(marker.get("lane") or ""))) and (not blocked_set or lane in blocked_set):
+                sk, pts = (marker.get("created_at") if type(marker.get("created_at")) is int else 0, comment_id, idx), policy_parity.p2_cap._parse_timestamp(policy_parity.utc_iso_from_epoch(marker.get("created_at"), str(c.get("created_at") or "")))
+                if lane not in win_pub or sk >= win_pub[lane][0]: win_pub[lane] = (sk, marker, pts)  # noqa: E701
+    for lane, (_sk, marker, pts) in win_pub.items():
+        if str(marker.get("verdict") or "").strip().upper() == "BLOCKED" and isinstance(raw_f := marker.get("findings"), list):
+            for it in raw_f:
+                if isinstance(it, Mapping) and str(it.get("severity") or "").strip().upper() == "P2" and (fid := str(it.get("finding_id") or "").strip()) in remaining_set and (fid not in by_id or pts >= by_id[fid][0]):
+                    by_id[fid] = (pts, p2_cap.P2FollowupFinding(finding_id=fid, file=str(it.get("file") or ""), line=ln if type(ln := it.get("line")) is int and ln > 0 else None, summary=str(it.get("title") or ""), lane=lane))
+    if is_trusted_check_run is not None:
+        for (_sha, lane), (_k, run) in policy_parity._latest_trusted_check_runs(snapshot.check_runs, target_sha=target_sha, is_trusted_check_run=is_trusted_check_run, norm_lane=_normalize_audit_product_lane, expected_pr_number=snapshot.pr_number).items():
+            if (not blocked_set or lane in blocked_set) and str(run.get("status") or "").lower() == "completed" and str(run.get("conclusion") or "").lower() == "failure" and (ts := policy_parity._valid_check_run_ts(run)) and policy_parity._check_run_after_base_change(run, snapshot.latest_base_change_at) and (rows := policy_parity.parse_check_run_findings(run, expected_lane=lane, expected_pr_number=snapshot.pr_number, norm_lane=_normalize_audit_product_lane, blocker_severities=blocker_severities)) is not None:
+                pts = policy_parity.p2_cap._parse_timestamp(ts)
+                for row in rows:
+                    if row["severity"] == "P2" and (fid := row["finding_id"]) in remaining_set and (fid not in by_id or pts >= by_id[fid][0]):
+                        by_id[fid] = (pts, p2_cap.P2FollowupFinding(finding_id=fid, file=str(row["file"]), line=ln if type(ln := row.get("line")) is int and ln > 0 else None, summary=str(row["title"]), lane=lane))
+    return tuple(by_id[fid][1] for fid in sorted(by_id))
+
+
+def _format_p2_followup_issue_body(*, repo_slug: str, pr_number: int, head_sha: str, evaluation: p2_cap.P2CapEvaluation, findings: Sequence[p2_cap.P2FollowupFinding] = ()) -> str:
+    """Format a bounded, sanitized P2 follow-up issue body with exact deduplication marker."""
+    safe_ids = p2_cap._normalize_finding_ids(evaluation.remaining_finding_ids)
+    entry_marker = p2_graduation.format_p2_followup_entry_marker(pr_number=pr_number, head_sha=head_sha, remaining_finding_ids=safe_ids)
+    def _render(items: Sequence[p2_cap.P2FollowupFinding]) -> str:
+        md = p2_cap.format_p2_followup_markdown(repo_slug=repo_slug, pr_number=pr_number, head_sha=head_sha, evaluation=evaluation, findings=items)
+        if missing := [fid for fid in safe_ids if f"`{fid}`" not in md]: md = f"{md.rstrip()}\n\n**Additional remaining P2 finding IDs:**\n" + "\n".join(f"- `{fid}`" for fid in missing) + "\n"  # noqa: E701
+        return f"{md.replace('<!--', '').replace('-->', '').rstrip()}\n\n{entry_marker}\n"
+    body = _render(findings)
+    if len(body) > 16_384: body = _render(())  # noqa: E701
+    return f"{body.split(p2_graduation.P2_FOLLOWUP_ENTRY_MARKER_PREFIX, 1)[0].rstrip()[: max(1, 16_384 - len(entry_marker) - 8)].rstrip()}\n\n{entry_marker}\n" if len(body) > 16_384 else body
 
 
 @dataclass(frozen=True)
@@ -2172,6 +2223,21 @@ class _RefCountedLock:
     waiters: int = 0
 
 
+_P2_FOLLOWUP_PR_LOCKS_GUARD, _P2_FOLLOWUP_PR_LOCKS = threading.Lock(), {}
+@contextmanager
+def _p2_followup_pr_lock(slug: str, pr_number: int) -> Iterator[None]:
+    key = (slug, pr_number)
+    with _P2_FOLLOWUP_PR_LOCKS_GUARD:
+        entry = _P2_FOLLOWUP_PR_LOCKS.setdefault(key, _RefCountedLock()); entry.waiters += 1  # noqa: E702
+    entry.lock.acquire()
+    try: yield  # noqa: E701
+    finally:
+        entry.lock.release()
+        with _P2_FOLLOWUP_PR_LOCKS_GUARD:
+            entry.waiters -= 1
+            if entry.waiters == 0 and _P2_FOLLOWUP_PR_LOCKS.get(key) is entry: del _P2_FOLLOWUP_PR_LOCKS[key]  # noqa: E701
+
+
 class Reconciler:
     """DB-free polling-first GitHub App reconciler with optional webhook acceleration."""
 
@@ -2203,6 +2269,7 @@ class Reconciler:
         gate_override_label: str = DEFAULT_GATE_OVERRIDE_LABEL,
         state_store: GateStateStore | None = None,
         policy_auto_read_ttl_seconds: float = DEFAULT_POLICY_AUTO_READ_TTL_SECONDS,
+        dry_run: bool = False,
     ) -> None:
         if audit_dispatcher is not None and not isinstance(audit_dispatcher, IdempotentAuditDispatcher):
             raise TypeError("audit_dispatcher must be an IdempotentAuditDispatcher")
@@ -2210,7 +2277,8 @@ class Reconciler:
             raise TypeError("state_store must be a GateStateStore")
         if isinstance(policy_auto_read_ttl_seconds, bool) or not isinstance(policy_auto_read_ttl_seconds, (int, float)) or not math.isfinite(float(policy_auto_read_ttl_seconds)) or float(policy_auto_read_ttl_seconds) <= 0.0:
             raise ValueError("policy_auto_read_ttl_seconds must be a finite positive number")
-        self._audit_dispatcher = audit_dispatcher
+        self._dry_run = bool(dry_run)
+        self._audit_dispatcher = None if self._dry_run else audit_dispatcher
         self._state_store: GateStateStore | None = state_store
         self._policy_auto_read_ttl_seconds = float(policy_auto_read_ttl_seconds)
         self._policy_generations: dict[str, int] = {}
@@ -2234,7 +2302,7 @@ class Reconciler:
         if repo_policies is None:
             policy_parity.assert_no_removed_repo_policy_env()
         self._repo_policies, self._p2_diff_provider = {normalize_repo_slug(k): v for k, v in ({} if repo_policies is None else repo_policies).items()}, (policy_parity.load_p2_diff_provider_from_env() if p2_diff_provider is None else p2_diff_provider)
-        self._pinned_policy_repos: set[str] = set(self._repo_policies)
+        self._pinned_policy_repos, self._p2_followup_identity_mismatch_repos, self._p2_graduated_claims = set(self._repo_policies), set(), OrderedDict()
         self._gate_override_label = (
             DEFAULT_GATE_OVERRIDE_LABEL if gate_override_label is None else str(gate_override_label).strip().lower()
         )
@@ -2285,7 +2353,7 @@ class Reconciler:
         self._fetch_files_metadata = fetch_files_metadata
         self._fetch_comments_metadata = fetch_comments_metadata
         self._dispatcher: TaskDispatcher = (
-            dispatcher if dispatcher is not None else InlineTaskDispatcher(self.execute_task)
+            InlineTaskDispatcher(self.execute_task) if (self._dry_run or dispatcher is None) else dispatcher
         )
         self._head_locks_guard = threading.Lock()
         self._head_locks: dict[tuple[str, str], _RefCountedLock] = {}
@@ -2639,6 +2707,9 @@ class Reconciler:
                     peer_drifted = True
                     continue
                 peer_verdict = self._evaluator(peer_snapshot)
+                if peer_verdict.state == "success" and peer_verdict.reasons == ("p2_round_limit_graduated",):
+                    peer_res = self._maybe_log_p2_cap_followup(peer_snapshot, confirmed_peer, verdict=peer_verdict, repo_mode="shadow", publish_context=None, snapshot_policy_gen=0, dry_run=True)
+                    if isinstance(peer_res, tuple): peer_verdict = peer_res[1]  # noqa: E701
                 break
             if peer_drifted:
                 incomplete_peers.append(f"#{peer_num}: metadata_drifted")
@@ -2677,7 +2748,7 @@ class Reconciler:
     def set_audit_dispatcher(self, audit_dispatcher: IdempotentAuditDispatcher | None) -> None:
         if audit_dispatcher is not None and not isinstance(audit_dispatcher, IdempotentAuditDispatcher):
             raise TypeError("audit_dispatcher must be an IdempotentAuditDispatcher")
-        self._audit_dispatcher = audit_dispatcher
+        if not self._dry_run: self._audit_dispatcher = audit_dispatcher  # noqa: E701
     @property
     def state_store(self) -> GateStateStore | None: return self._state_store  # noqa: E701
     def attach_state_store(self, state_store: GateStateStore | None) -> None:
@@ -3516,8 +3587,9 @@ class Reconciler:
     def _reconcile_active_pr_ops(
         self, snapshot: PullRequestSnapshot, pr: Mapping[str, Any], *, source: str, delivery_id: str | None,
         event_action: str, previous_head_sha: str, base_ref_changed: bool, label_name: str,
-        skip_audit_dispatch: bool = False,
+        skip_audit_dispatch: bool = False, skip_fix_round_dispatch: bool = False,
     ) -> None:
+        if self._dry_run: return  # noqa: E701
         client, policy = self._client, snapshot.repo_policy
         slug, number, sha = snapshot.repo, snapshot.pr_number, snapshot.head_sha
         head_repo = pr.get("head", {}).get("repo") if isinstance(pr.get("head"), Mapping) else None
@@ -3580,12 +3652,13 @@ class Reconciler:
                     client.post_managed_issue_comment(slug, number, notify.comment_body)
         if plan is not None and plan.status != "ok":
             return
-        for lane in lanes:
-            if fresh.get(lane.id, fresh.get(lane.dispatch_lane)) == "BLOCKED":
-                fix = owner_and_fix_ops.plan_fix_round_dispatch(pr_number=number, event_label=lane.blocked,
-                    current_labels=labels, builder_lane=plan.current_writer, **common)
-                if fix.status == "ok" and fix.comment_body:
-                    client.post_managed_issue_comment(slug, number, fix.comment_body)
+        if not skip_fix_round_dispatch:
+            for lane in lanes:
+                if fresh.get(lane.id, fresh.get(lane.dispatch_lane)) == "BLOCKED":
+                    fix = owner_and_fix_ops.plan_fix_round_dispatch(pr_number=number, event_label=lane.blocked,
+                        current_labels=labels, builder_lane=plan.current_writer, **common)
+                    if fix.status == "ok" and fix.comment_body:
+                        client.post_managed_issue_comment(slug, number, fix.comment_body)
 
         if self._audit_dispatcher is None or skip_audit_dispatch:
             return
@@ -3708,6 +3781,191 @@ class Reconciler:
         # concurrent pushes or stacked PRs.
         return True
 
+    def _maybe_log_p2_cap_followup(self, snapshot: PullRequestSnapshot, confirmed_pr: Mapping[str, Any], *, verdict: GateVerdict, repo_mode: str, publish_context: str | None, snapshot_policy_gen: int, dry_run: bool = False, posted_graduation: list[bool] | None = None) -> tuple[PullRequestSnapshot, GateVerdict] | _HeadMoved:
+        """Auto-file sanitized P2 follow-up issue + PR graduation comment in ``active_pr_ops``."""
+        slug, profile, policy = snapshot.repo, self._client.profile, snapshot.repo_policy
+        conf_head_repo = confirmed_pr.get("head", {}).get("repo") if isinstance(confirmed_pr.get("head"), Mapping) else None
+        is_graduated_verdict, is_followup_pending = (verdict.state == "success" and verdict.reasons == ("p2_round_limit_graduated",)), (verdict.state == "pending" and verdict.reasons == ("p2_cap_followup_logging_required",))
+        is_pr_ops = profile.name == "active_pr_ops" and profile.allows_pr_ops and self._client.token_provider.config.profile.name == "active_pr_ops"
+        if (not is_graduated_verdict and not is_followup_pending) or (not is_pr_ops and not (is_graduated_verdict and policy is not None and type(policy.p2_followup_issue) is int)) or self._client.token_provider.is_halted_for(repo=slug) or not self._fetch_comments_metadata or snapshot.state != "open" or snapshot.draft or policy is None or policy.policy_error is not None or policy.p2_round_limit is None or policy.p2_limit_require_owner:
+            return snapshot, verdict
+        can_auto_log = is_pr_ops and not (dry_run or repo_mode != "active" or publish_context != GATE_STATUS_CONTEXT or policy.p2_followup_issue != "auto" or not {"create_p2_followup_issue", "post_p2_graduation_comment"}.issubset(profile.allowed_mutations) or not isinstance(conf_head_repo, Mapping) or str(conf_head_repo.get("full_name") or "").strip().lower() != slug or (snapshot.repo_id is not None and type(conf_head_repo.get("id")) is int and conf_head_repo["id"] != snapshot.repo_id))
+        if is_followup_pending and not can_auto_log: return snapshot, verdict  # noqa: E701
+
+        def _resolve_p2_ctx(snap: PullRequestSnapshot, pr_obj: Mapping[str, Any], *, require_config_bi: bool = False, check_lineage: bool = True) -> tuple[p2_cap.P2CapEvaluation, tuple[str, ...], tuple[str, ...], tuple[str, ...], Callable[[Mapping[str, Any]], bool] | None, tuple[str, ...]] | None:
+            if snap.repo_policy is None: return None  # noqa: E701
+            contribs: set[str] = set()
+            if check_lineage:
+                cfg = (snap.repo_policy.pr_ops_config if isinstance(snap.repo_policy.pr_ops_config, Mapping) else None) or {}
+                if require_config_bi and "builder_identity" not in cfg: return None  # noqa: E701
+                commits = self._client.list_pull_commits(slug, snap.pr_number)
+                shas = [s for r in commits if isinstance(r, Mapping) and policy_parity._FULL_SHA_RE.fullmatch(s := str(r.get("sha") or "").strip().lower())]
+                if type(exp_c := pr_obj.get("commits")) is not int or exp_c < 1 or len(commits) != exp_c or len(set(shas)) != exp_c or shas[-1] != snap.head_sha.lower() or any(not isinstance(r.get("commit"), Mapping) or not isinstance(r["commit"].get("message"), str) for r in commits): return None  # noqa: E701
+                owners, lin_cfg = policy_parity.merge_decision_authorities(snap.repo_policy.owner_logins, snap.owner_logins), (cfg if "builder_identity" in cfg else {"builder_identity": policy_parity.policy_spec._canonical_builder_identity()})
+                _, lin = pr_ops_parity.lib.lineage_decision(pr_ops_parity.lineage_core.Target(slug, snap.pr_number, snap.head_ref, snap.head_sha.lower()), pr_ops_parity.lib.lineage_identity(lin_cfg), pr_ops_parity.lineage_core.Authorities(policy_parity.effective_decision_authorities(snap, owners=owners)), pr_ops_parity.lineage_core.History(list(snap.comments)), author=snap.author, labels=snap.labels, commit_messages=tuple(r["commit"]["message"] for r in commits))
+                if lin.status != "ready": return None  # noqa: E701
+                contribs = {n for raw in (*_builder_vendors(snap.labels), *lin.contributors, lin.current_writer or "") if (n := _normalize_audit_lane(raw)) and n != "human"}
+            _excl = lambda ln: ln in contribs or any(vendor_families.same_vendor_family(ln, b) for b in contribs)  # noqa: E731
+            ehv = extract_exact_head_audit_verdicts(snap, trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators)
+            sl, cl = validate_trusted_audit_identities(trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators)
+            pa = str(snap.author or "").strip().lower()
+            itcr = (lambda r: _is_trusted_audit_check_run(r, pr_author=pa, trusted_creators_lower=cl, trusted_app_slugs_lower=sl)) if sl else None
+            bsevs = policy_parity.effective_snapshot_blocker_severities(snap, _snapshot_changed_paths(snap))
+            _, _, p2e, pbl = policy_parity.collect_publication_signals(snap, trusted_audit_authors=DEFAULT_TRUSTED_AUDIT_AUTHORS, exact_head_verdicts=ehv, collect_p2_history=True, parse_binding=_parse_publication_comment_binding, is_attested=_is_publication_comment_attested, norm_lane=_normalize_audit_product_lane, allow_solo_owner_self=_has_recognized_agent_builder_provenance(snap.labels), repo_owner=slug.split("/", 1)[0].lower() if "/" in slug else "", is_trusted_check_run=itcr, blocker_severities=bsevs)
+            blk_lanes = sorted(ln for ln, st in ehv.items() if st == "blocked")
+            if any(_excl(ln) for ln in blk_lanes): return None  # noqa: E701
+            extra_lbls, p2e_filt, prot_p = set(snap.labels) | {f"builder:{v}" for v in contribs}, tuple(e for e in p2e if not _excl(e.lane)), tuple(dict.fromkeys((*DEFAULT_PROTECTED_PATH_PREFIXES, *snap.repo_policy.protected_paths)))
+            c = _compute_p2_cap_context(snap, label_set=extra_lbls, blocked_head_lanes=blk_lanes, pub_blocked_lanes=pbl, exact_head_verdicts=ehv, p2_entries=p2e_filt, require_changed_files=True, protected_paths=prot_p, has_test_integrity_approval=snap.owner_approved, trusted_audit_creators=self._trusted_audit_creators)
+            if not isinstance(c, tuple) or c[1] or not c[0].eligible or c[0].require_owner or not c[2]: return None  # noqa: E701
+            if (extra_lbls != set(snap.labels) or len(p2e_filt) != len(p2e)) and (not isinstance(bc := _compute_p2_cap_context(snap, label_set=set(snap.labels), blocked_head_lanes=blk_lanes, pub_blocked_lanes=pbl, exact_head_verdicts=ehv, p2_entries=p2e, require_changed_files=True, protected_paths=prot_p, has_test_integrity_approval=snap.owner_approved, trusted_audit_creators=self._trusted_audit_creators), tuple) or bc[0] != c[0]): return None  # noqa: E701
+            return (c[0], tuple(blk_lanes), c[2], c[3], itcr, bsevs)
+
+        def _valid_logged_issue(ref: int | str | None, *, eval_obj: p2_cap.P2CapEvaluation, snap: PullRequestSnapshot, trusted: Sequence[str]) -> bool:
+            if snap.repo_policy is None or (pfi := snap.repo_policy.p2_followup_issue) is None: return True  # noqa: E701
+            m_ref = re.fullmatch(r"(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#([1-9][0-9]*)", ref.strip()) if isinstance(ref, str) else None
+            ref_num = ref if (type(ref) is int and ref > 0) else (int(m_ref.group(2)) if (m_ref is not None and (not m_ref.group(1) or m_ref.group(1).lower() == slug)) else None)
+            return ref_num is not None and (type(pfi) is not int or ref_num == pfi) and self._client.verify_p2_followup_issue(slug, ref_num, pr_number=snap.pr_number, head_sha=snap.head_sha, remaining_finding_ids=eval_obj.remaining_finding_ids, trusted_authors=trusted)
+        def _guard_graduated(snap: PullRequestSnapshot, pr_obj: Mapping[str, Any], v: GateVerdict) -> tuple[PullRequestSnapshot, GateVerdict]:
+            if v.state != "success" or v.reasons != ("p2_round_limit_graduated",): return snap, v  # noqa: E701
+            if (ctx := _resolve_p2_ctx(snap, pr_obj, check_lineage=is_pr_ops)) is None: return snap, GateVerdict(snap.repo, snap.pr_number, snap.head_sha, "failure", f"Audit blocked: P2 graduation rejected by builder lineage on {snap.head_sha[:7]}.", reasons=("audit_blocked",))  # noqa: E701
+            bot_g = str(getattr(self._client, "status_creator_login", None) or snap.app_bot_login or "").strip().lower()
+            trusted_g = tuple(dict.fromkeys((*ctx[3], *([bot_g] if bot_g else []))))
+            hit = policy_parity.find_winning_p2_graduation_marker(ctx[0], comments=snap.comments, pr_number=snap.pr_number, head_sha=snap.head_sha, trusted_authors=trusted_g, base_ref=snap.base_ref, base_sha=snap.base_sha, latest_base_change_at=snap.latest_base_change_at)
+            if hit is None or not _valid_logged_issue(hit[1], eval_obj=ctx[0], snap=snap, trusted=trusted_g): return snap, GateVerdict(snap.repo, snap.pr_number, snap.head_sha, "pending", f"P2 cap {ctx[0].counted_rounds}/{ctx[0].limit} follow-up issue unavailable on {snap.head_sha[:7]}.", reasons=("p2_cap_followup_logging_required",))  # noqa: E701
+            return snap, v
+        if is_graduated_verdict:
+            try: g_snap, g_verdict = _guard_graduated(snapshot, confirmed_pr, verdict)  # noqa: E701
+            except _FATAL_AUTH_ERRORS: raise  # noqa: E701
+            except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, ValueError):
+                return snapshot, GateVerdict(snapshot.repo, snapshot.pr_number, snapshot.head_sha, "pending", f"P2 graduation lineage verification unavailable for {snapshot.head_sha[:7]}.", reasons=("p2_graduation_lineage_unverified",))
+            if g_verdict.reasons != ("p2_cap_followup_logging_required",) or not can_auto_log: return g_snap, g_verdict  # noqa: E701
+            verdict = g_verdict
+        with self._policy_lock:
+            if self._policy_generations.get(slug, 0) != snapshot_policy_gen or slug in self._p2_followup_identity_mismatch_repos: return snapshot, verdict  # noqa: E701
+
+        def _live_pr_unchanged(pr_obj: Any, ref_pr: Mapping[str, Any]) -> bool:
+            if not isinstance(pr_obj, Mapping) or str(pr_obj.get("state") or "").strip().lower() != "open" or bool(pr_obj.get("draft", False)) or bool(pr_obj.get("merged_at")): return False  # noqa: E701
+            lh, lb = (pr_obj.get("head") if isinstance(pr_obj.get("head"), Mapping) else {}), (pr_obj.get("base") if isinstance(pr_obj.get("base"), Mapping) else {})
+            lhr = lh.get("repo") if isinstance(lh.get("repo"), Mapping) else None
+            return str(lh.get("sha") or "").strip().lower() == snapshot.head_sha.lower() and bool(snapshot.base_ref.strip()) and str(lb.get("ref") or "").strip() == snapshot.base_ref.strip() and bool(snapshot.base_sha.strip()) and str(lb.get("sha") or "").strip().lower() == snapshot.base_sha.lower() and isinstance(lhr, Mapping) and str(lhr.get("full_name") or "").strip().lower() == slug and (snapshot.repo_id is None or type(lhr.get("id")) is not int or lhr["id"] == snapshot.repo_id) and _pr_metadata_fingerprint(pr_obj) == _pr_metadata_fingerprint(ref_pr)
+
+        def _drift_event(pr_obj: Any = None) -> _HeadMoved:
+            lh = pr_obj.get("head") if isinstance(pr_obj, Mapping) and isinstance(pr_obj.get("head"), Mapping) else {}
+            lr = (pr_obj.get("base") or {}).get("repo") if isinstance(pr_obj, Mapping) and isinstance(pr_obj.get("base"), Mapping) else None
+            live_sha, rid = str(lh.get("sha") or "").strip().lower(), (lr["id"] if isinstance(lr, Mapping) and type(lr.get("id")) is int and lr["id"] > 0 else snapshot.repo_id)
+            return _HeadMoved(head_sha=live_sha, repo_id=rid, reason="head_moving") if (live_sha and live_sha != snapshot.head_sha.lower()) else _HeadMoved(head_sha=snapshot.head_sha, repo_id=rid, reason="pr_metadata_drifted")
+
+        def _refresh_confirmed() -> tuple[PullRequestSnapshot, GateVerdict, Mapping[str, Any]] | _HeadMoved:
+            cur_pr = self._client.get_pull_request(slug, snapshot.pr_number)
+            if not _live_pr_unchanged(cur_pr, confirmed_pr): return _drift_event(cur_pr)  # noqa: E701
+            fresh_snap, cur_pr2 = self._build_snapshot(slug, cur_pr), self._client.get_pull_request(slug, snapshot.pr_number)
+            ov_bad = fresh_snap.invalid_gate_override_reason is None and bool(self._gate_override_label) and bool(fresh_snap.owner_logins) and any(lbl.strip().lower() == self._gate_override_label for lbl in fresh_snap.labels) and not has_exact_head_owner_gate_override(self._client.list_issue_timeline(slug, snapshot.pr_number), labels=fresh_snap.labels, head_sha=fresh_snap.head_sha, owner_logins=fresh_snap.owner_logins, override_label=self._gate_override_label, pr_author=fresh_snap.author, repo=fresh_snap.repo)
+            if ov_bad or not _live_pr_unchanged(cur_pr2, cur_pr) or fresh_snap.repo_policy != policy or self._effective_publish_context(slug, self.publish_context_for_repo(slug), fresh_snap.repo_policy) != GATE_STATUS_CONTEXT: return _drift_event(cur_pr2)  # noqa: E701
+            with self._policy_lock:
+                if self._policy_generations.get(slug, 0) != snapshot_policy_gen: return _drift_event(cur_pr2)  # noqa: E701
+            return fresh_snap, self._evaluator(fresh_snap), cur_pr2
+
+        client_bot, snap_bot = str(getattr(self._client, "status_creator_login", None) or "").strip().lower(), str(snapshot.app_bot_login or "").strip().lower()
+        if (client_bot and snap_bot and client_bot != snap_bot) or not (bot_login := client_bot or snap_bot):
+            LOGGER.warning("Cloud Gate auto P2 follow-up skipped for %s#%d: app bot login unknown or mismatched", slug, snapshot.pr_number); return snapshot, verdict  # noqa: E702
+
+        try:
+            with _p2_followup_pr_lock(slug, snapshot.pr_number):
+                with self._policy_lock:
+                    if slug in self._p2_followup_identity_mismatch_repos: return snapshot, verdict  # noqa: E701
+                if isinstance(pre_issue := _refresh_confirmed(), _HeadMoved): return pre_issue  # noqa: E701
+                live_snap, live_verdict = _guard_graduated(pre_issue[0], pre_issue[2], pre_issue[1]); live_pr = pre_issue[2]  # noqa: E702
+                if live_verdict.state != "pending" or live_verdict.reasons != ("p2_cap_followup_logging_required",): return live_snap, live_verdict  # noqa: E701
+                if (live_ctx := _resolve_p2_ctx(live_snap, live_pr, require_config_bi=True)) is None: return live_snap, live_verdict  # noqa: E701
+                p2_eval, trusted_live = live_ctx[0], tuple(dict.fromkeys((*live_ctx[3], bot_login)))
+                if not live_snap.base_ref.strip() or not live_snap.base_sha.strip(): return live_snap, live_verdict  # noqa: E701
+                store, norm_fids, claim_tok, iss_tok, issue_number = self._state_store, tuple(p2_cap._normalize_finding_ids(p2_eval.remaining_finding_ids)), None, None, None
+                f_dig, iss_dig = hashlib.sha256("\0".join((*norm_fids, live_snap.base_ref.strip(), live_snap.base_sha.strip().lower(), str(live_snap.latest_base_change_at or "").strip(), str(p2_eval.counted_rounds), str(p2_eval.limit))).encode()).hexdigest(), f"issue:{hashlib.sha256('\0'.join(norm_fids).encode()).hexdigest()}"
+                grad_key, issue_key = ("g", slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig), ("i", slug, snapshot.pr_number, snapshot.head_sha.lower(), norm_fids)
+                def _mem_put(k: Any, v: Any) -> None:
+                    with self._policy_lock: self._p2_graduated_claims[k] = v; (self._p2_graduated_claims.popitem(last=False) if len(self._p2_graduated_claims) > 1024 else None)  # noqa: E701,E702
+                win_live = policy_parity.find_winning_p2_graduation_marker(p2_eval, comments=live_snap.comments, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, trusted_authors=trusted_live, base_ref=live_snap.base_ref, base_sha=live_snap.base_sha, latest_base_change_at=live_snap.latest_base_change_at)
+                def _grad_comment_live(cid: int) -> bool:
+                    if (win_live is not None and win_live[0] is not None and cid <= win_live[0]) or (c := self._client.get_issue_comment(slug, cid)) is None or (isinstance(iu := c.get("issue_url"), str) and iu.strip() and not iu.rstrip("/").endswith(f"/issues/{snapshot.pr_number}")): return False  # noqa: E701
+                    return (hit := policy_parity.find_winning_p2_graduation_marker(p2_eval, comments=(c,), pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, trusted_authors=trusted_live, base_ref=live_snap.base_ref, base_sha=live_snap.base_sha, latest_base_change_at=live_snap.latest_base_change_at)) is not None and _valid_logged_issue(hit[1], eval_obj=p2_eval, snap=live_snap, trusted=trusted_live)
+                if store is None:
+                    with self._policy_lock: mem_grad, mem_issue = self._p2_graduated_claims.get(grad_key), self._p2_graduated_claims.get(issue_key)  # noqa: E701
+                    if mem_grad is not None and (((not is_graduated_verdict or mem_grad[0] == 0) and self._clock() < mem_grad[1]) or (mem_grad[0] > 0 and _grad_comment_live(mem_grad[0]))): (posted_graduation.append(True) if posted_graduation is not None else None); return live_snap, live_verdict  # noqa: E701,E702
+                    if mem_grad is not None:
+                        with self._policy_lock: (self._p2_graduated_claims.pop(grad_key, None) if self._p2_graduated_claims.get(grad_key) == mem_grad else None)  # noqa: E701
+                    if isinstance(mem_issue, tuple):
+                        if self._clock() < mem_issue[1]: (posted_graduation.append(True) if posted_graduation is not None else None); return live_snap, live_verdict  # noqa: E701,E702
+                        with self._policy_lock: (self._p2_graduated_claims.pop(issue_key, None) if self._p2_graduated_claims.get(issue_key) == mem_issue else None)  # noqa: E701
+                    elif mem_issue is not None and self._client.verify_p2_followup_issue(slug, mem_issue, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, remaining_finding_ids=p2_eval.remaining_finding_ids, trusted_authors=trusted_live): issue_number = mem_issue  # noqa: E701
+                    elif mem_issue is not None:
+                        with self._policy_lock: (self._p2_graduated_claims.pop(issue_key, None) if self._p2_graduated_claims.get(issue_key) == mem_issue else None)  # noqa: E701
+                def _rel_iss(clear_num: int | None = None) -> None:
+                    nonlocal iss_tok
+                    if store is not None and iss_tok is not None: store.release_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), iss_dig, iss_tok, clear_issue_number=clear_num); iss_tok = None  # noqa: E701,E702
+                def _rel(clear_num: int | None = None) -> None:
+                    _rel_iss(clear_num)
+                    if store is not None and claim_tok is not None: store.release_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, claim_tok, clear_issue_number=clear_num)  # noqa: E701
+                _claim_ok = lambda: store is None or (claim_tok is not None and store.verify_p2_followup_claim(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, claim_tok, now=self._clock()) and (iss_tok is None or store.verify_p2_followup_claim(slug, snapshot.pr_number, snapshot.head_sha.lower(), iss_dig, iss_tok, now=self._clock())))  # noqa: E731
+                def _policy_ok() -> bool:
+                    with self._policy_lock: return self._policy_generations.get(slug, 0) == snapshot_policy_gen and slug not in self._p2_followup_identity_mismatch_repos and self._effective_publish_context(slug, self.publish_context_for_repo(slug), policy) == GATE_STATUS_CONTEXT and not self._client.token_provider.is_halted_for(repo=slug)  # noqa: E701
+                if store is not None:
+                    claim_tok, claimed_issue, done_cid = store.claim_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, now=self._clock(), allow_completed_check=is_graduated_verdict)
+                    if claim_tok is None and done_cid is not None and not _grad_comment_live(done_cid): claim_tok, claimed_issue, _ = store.claim_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, now=self._clock(), clear_comment_id=done_cid, allow_completed_check=is_graduated_verdict)  # noqa: E701
+                    if claim_tok is None: (posted_graduation.append(True) if posted_graduation is not None else None); return live_snap, live_verdict  # noqa: E701,E702
+                    if claimed_issue is not None and self._client.verify_p2_followup_issue(slug, claimed_issue, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, remaining_finding_ids=p2_eval.remaining_finding_ids, trusted_authors=trusted_live): issue_number = claimed_issue  # noqa: E701
+                    if issue_number is None:
+                        iss_tok, shared_issue, _ = store.claim_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), iss_dig, now=self._clock())
+                        if iss_tok is None: _rel(); (posted_graduation.append(True) if posted_graduation is not None else None); return live_snap, live_verdict  # noqa: E701,E702
+                        if shared_issue is not None and shared_issue != claimed_issue and self._client.verify_p2_followup_issue(slug, shared_issue, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, remaining_finding_ids=p2_eval.remaining_finding_ids, trusted_authors=trusted_live): issue_number = shared_issue; store.complete_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, claim_tok, issue_number); _rel_iss()  # noqa: E701,E702
+                if issue_number is None:
+                    issue_number, lookup_truncated = self._client.find_p2_followup_issue(slug, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, remaining_finding_ids=p2_eval.remaining_finding_ids, trusted_authors=trusted_live)
+                    if issue_number is None and lookup_truncated:
+                        _rel(); LOGGER.warning("Cloud Gate auto P2 follow-up deferred for %s#%d: open follow-up issue search truncated", slug, snapshot.pr_number); return live_snap, live_verdict  # noqa: E702
+                    if issue_number is not None:
+                        if store is not None: (store.complete_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), iss_dig, iss_tok, issue_number) if iss_tok is not None else None); (store.complete_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, claim_tok, issue_number) if claim_tok is not None else None); _rel_iss()  # noqa: E701,E702
+                        else: _mem_put(issue_key, issue_number)  # noqa: E701
+                if issue_number is None:
+                    if isinstance(pre_cr := _refresh_confirmed(), _HeadMoved): _rel(); return pre_cr  # noqa: E701,E702
+                    if (cr_v := _guard_graduated(pre_cr[0], pre_cr[2], pre_cr[1])[1]).state != "pending" or cr_v.reasons != ("p2_cap_followup_logging_required",): _rel(); return pre_cr[0], cr_v  # noqa: E701,E702
+                    if (cr_ctx := _resolve_p2_ctx(pre_cr[0], pre_cr[2], require_config_bi=True)) is None or cr_ctx[0] != p2_eval or not _policy_ok(): _rel(); return _drift_event(pre_cr[2])  # noqa: E701,E702
+                    if not _claim_ok(): _rel(); return live_snap, live_verdict  # noqa: E701,E702
+                    findings = _extract_p2_followup_findings(pre_cr[0], remaining_ids=cr_ctx[0].remaining_finding_ids, blocked_lanes=cr_ctx[1], is_trusted_check_run=cr_ctx[4], blocker_severities=cr_ctx[5])
+                    try: created = self._client.create_issue(slug, title=f"Code Mower P2 follow-up: PR #{snapshot.pr_number} ({snapshot.head_sha[:12]})", body=_format_p2_followup_issue_body(repo_slug=slug, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, evaluation=cr_ctx[0], findings=findings), labels=(p2_cap.P2_FOLLOWUP_LABEL,), halt_on_forbidden=False)  # noqa: E701
+                    except GitHubAPIError as exc:
+                        if exc.status in {400, 403, 404, 422}: _rel()  # noqa: E701
+                        elif store is None: _mem_put(issue_key, (0, self._clock() + 120.0))  # noqa: E701
+                        raise
+                    if store is not None: (store.complete_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), iss_dig, iss_tok, created["number"]) if iss_tok is not None else None); (store.complete_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, claim_tok, created["number"]) if claim_tok is not None else None)  # noqa: E701,E702
+                    created_login = str(((created.get("user") or {}).get("login")) or "").strip().lower()
+                    if created_login != bot_login or created_login not in {a.strip().lower() for a in trusted_live}:
+                        with self._policy_lock: self._p2_followup_identity_mismatch_repos.add(slug)  # noqa: E701
+                        _rel(); LOGGER.warning("Cloud Gate auto P2 follow-up halted for %s#%d: created issue author %r != expected bot login %r", slug, snapshot.pr_number, created_login, bot_login); return live_snap, live_verdict  # noqa: E702
+                    issue_number = created["number"]; (_rel_iss() if store is not None else _mem_put(issue_key, issue_number))  # noqa: E702
+                if isinstance(pre_post := _refresh_confirmed(), _HeadMoved): _rel(); return pre_post  # noqa: E701,E702
+                if (pp_v := _guard_graduated(pre_post[0], pre_post[2], pre_post[1])[1]).state != "pending" or pp_v.reasons != ("p2_cap_followup_logging_required",): _rel(); return pre_post[0], pp_v  # noqa: E701,E702
+                pre_ctx = _resolve_p2_ctx(pre_post[0], pre_post[2], require_config_bi=True)
+                if pre_ctx is None or pre_ctx[0] != p2_eval or not self._client.verify_p2_followup_issue(slug, issue_number, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, remaining_finding_ids=pre_ctx[0].remaining_finding_ids, trusted_authors=trusted_live) or not _policy_ok():
+                    _rel(); return _drift_event(pre_post[2])  # noqa: E702
+                if not pre_post[0].base_ref.strip() or not pre_post[0].base_sha.strip() or not _claim_ok(): _rel(); return pre_post[0], pp_v  # noqa: E701,E702
+                grad_comment_body = p2_graduation.format_p2_graduation_comment(pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, evaluation=pre_ctx[0], followup_issue_ref=f"#{issue_number}", base_ref=pre_post[0].base_ref.strip(), base_sha=pre_post[0].base_sha.strip())
+                try: posted = self._client.post_managed_issue_comment(slug, snapshot.pr_number, grad_comment_body, halt_on_forbidden=False, allow_retry=False)  # noqa: E701
+                except GitHubAPIError as exc:
+                    if exc.status in {400, 403, 404, 422}: _rel()  # noqa: E701
+                    elif store is None: _mem_put(grad_key, (0, self._clock() + 120.0))  # noqa: E701
+                    raise
+                if (posted_login := str(((posted.get("user") or {}).get("login")) or "").strip().lower()) and posted_login != bot_login:
+                    with self._policy_lock: self._p2_followup_identity_mismatch_repos.add(slug)  # noqa: E701
+                    _rel(); LOGGER.warning("Cloud Gate auto P2 follow-up halted for %s#%d: comment author %r != expected bot login %r", slug, snapshot.pr_number, posted_login, bot_login); return pre_post[0], pp_v  # noqa: E702
+                cid = raw_cid if type(raw_cid := posted.get("id")) is int and raw_cid >= 1 else 1
+                if store is not None and claim_tok is not None: store.complete_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, claim_tok, issue_number, comment_id=cid, now=self._clock())  # noqa: E701
+                elif store is None: _mem_put(grad_key, (cid, self._clock() + 120.0))  # noqa: E701
+                if posted_graduation is not None: posted_graduation.append(True)  # noqa: E701
+                if isinstance(post := _refresh_confirmed(), _HeadMoved): return post  # noqa: E701
+                return _guard_graduated(post[0], post[2], post[1])
+        except _FATAL_AUTH_ERRORS: raise  # noqa: E701
+        except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, ValueError, GateStateStoreError, sqlite3.Error) as exc:
+            LOGGER.warning("Cloud Gate auto P2 follow-up logging failed for %s#%d (%s): %s", slug, snapshot.pr_number, snapshot.head_sha[:12], exc); return snapshot, verdict  # noqa: E702
+
     def reconcile_pr(
         self,
         repo: str,
@@ -3718,13 +3976,15 @@ class Reconciler:
         source: str = "poll",
         delivery_id: str | None = None,
         event_action: str = "", previous_head_sha: str = "", base_ref_changed: bool = False, label_name: str = "",
+        dry_run: bool = False,
     ) -> PrReconcileResult:
         """Deterministically evaluate live PR state under per-head coordination lock."""
 
         slug = self._client.allowlist.assert_allowed(repo)
+        effective_dry_run = bool(dry_run or self._dry_run)
         repo_mode = self.repo_publish_mode(slug)
         cached_policy = self.get_repo_policy(slug)
-        publish_context = self._effective_publish_context(slug, self.publish_context_for_repo(slug), cached_policy)
+        publish_context = None if effective_dry_run else self._effective_publish_context(slug, self.publish_context_for_repo(slug), cached_policy)
         last_policy: list[policy_parity.RepoPolicy | None] = [cached_policy]
 
         try:
@@ -3829,7 +4089,7 @@ class Reconciler:
                     try:
                         snapshot = self._build_snapshot(slug, fresh_pr)
                         last_policy[0] = snapshot.repo_policy
-                        publish_context = self._effective_publish_context(slug, self.publish_context_for_repo(slug), snapshot.repo_policy)
+                        publish_context = None if effective_dry_run else self._effective_publish_context(slug, self.publish_context_for_repo(slug), snapshot.repo_policy)
                         # Revalidate PR state and head.sha AFTER collecting checks, statuses,
                         # comments, and changed-file metadata so a push racing with
                         # /pulls/{n}/files cannot publish a verdict from mixed-HEAD metadata.
@@ -3935,7 +4195,11 @@ class Reconciler:
                             reason="pr_metadata_drifted",
                         )
 
-                    verdict = self._evaluator(snapshot)
+                    verdict, grad_written = self._evaluator(snapshot), []
+                    followup_res = self._maybe_log_p2_cap_followup(snapshot, confirmed_pr, verdict=verdict, repo_mode=repo_mode, publish_context=publish_context, snapshot_policy_gen=snapshot_policy_gen, dry_run=effective_dry_run, posted_graduation=grad_written)
+                    if isinstance(followup_res, _HeadMoved):
+                        return followup_res
+                    snapshot, verdict = followup_res
                     with self._checkpoint_lock:
                         self._set_pr_head_locked(slug, pr_number, snapshot.head_sha)
                         self._set_pr_verdict_locked(slug, pr_number, verdict)
@@ -4037,8 +4301,9 @@ class Reconciler:
                             (sv := _pr_size_guardrail(snapshot, frozenset(), slug.split("/", 1)[0] if "/" in slug else "")) is not None
                             and "pr_size_exceeded" in sv.reasons
                         )
+                        graduated = "p2_round_limit_graduated" in verdict.reasons or (bool(grad_written) and verdict.state == "pending" and verdict.reasons == ("p2_cap_followup_logging_required",))
                         self._reconcile_active_pr_ops(snapshot, confirmed_pr, source=source, delivery_id=delivery_id,
-                            skip_audit_dispatch=size_exceeded,
+                            skip_audit_dispatch=size_exceeded or graduated, skip_fix_round_dispatch=graduated,
                             event_action="poll" if pass_count > 1 else event_action, previous_head_sha="" if pass_count > 1 else previous_head_sha,
                             base_ref_changed=False if pass_count > 1 else base_ref_changed, label_name="" if pass_count > 1 else label_name)
                     auto_merged = self._maybe_auto_merge_pr(
@@ -4062,7 +4327,7 @@ class Reconciler:
                     )
 
             try:
-                raw_result, passes, coalesced = self._coordinator.run(
+                raw_result, passes, coalesced = (_evaluate_fresh_once(), 1, False) if effective_dry_run else self._coordinator.run(
                     coord_key, _evaluate_fresh_once
                 )
             except (
@@ -4111,7 +4376,7 @@ class Reconciler:
                 error=raw_result.error,
             )
 
-        publish_context = self._effective_publish_context(slug, self.publish_context_for_repo(slug), last_policy[0])
+        publish_context = None if effective_dry_run else self._effective_publish_context(slug, self.publish_context_for_repo(slug), last_policy[0])
         drift_desc = (
             f"Withheld gate status for {locked_head[:7]}: PR metadata drifted during evaluation"
             if last_drift_reason == "pr_metadata_drifted"

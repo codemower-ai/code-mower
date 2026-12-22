@@ -383,6 +383,7 @@ def export_cloud_gate_projection(spec_or_mapping: PolicySpec | Mapping[str, Any]
     projection: dict[str, Any] = {
         "p2_round_limit": spec.p2_round_limit,
         "p2_limit_require_owner": spec.preset == "regulated",
+        "p2_followup_issue": "auto",
         "protected_paths": list(spec.protected_paths),
         "decision_authorities": [],
         "owner_logins": [],
