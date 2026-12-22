@@ -725,7 +725,10 @@ def run_worker_self_update(*, version: str | None = None, host: str | None = Non
         except ValueError as exc: raise WorkerServiceError(str(exc)) from exc  # noqa: E701
     runner = subprocess.run if run is None else run
     if host is not None: return _run_remote(host, ["code-mower", "worker", "self-update", "--json", *(["--apply"] if apply else []), *(["--no-launchctl"] if no_launchctl else [])], run=runner, extras={"--version": version, "--plist-path": plist_path, "--env-file": env_file}, timeout=runners.REMOTE_UPGRADE_SSH_TIMEOUT, expected_action="self-update")  # noqa: E701
-    base_home = _home(home, env)
+    base_home, drained = _home(home, env), False
+    def _try_restart() -> dict[str, Any]:
+        try: return run_worker_service_restart(plist_path=plist_path, no_launchctl=no_launchctl, run=runner, env=env, home=home)  # noqa: E701
+        except Exception as exc: return {"ok": False, "restarted": False, "error": str(exc)}  # noqa: E701
     if self_update_fn is not None:
         try: upd = self_update_fn(version=version, dry_run=not apply, skip_runner_venv=True, run=runner, env=env, home=home)  # noqa: E701
         except (self_update.SelfUpdateError, ValueError) as exc: raise WorkerServiceError(str(exc)) from exc  # noqa: E701
@@ -740,10 +743,14 @@ def run_worker_self_update(*, version: str | None = None, host: str | None = Non
         before_ver = runners._probe_python_version(d_py, run=runner, env=inst_env)
         already_ok = version is None and before_ver is not None and self_update._parse_version(before_ver) >= self_update._parse_version(target_ver)
         inst_argv = None if already_ok else ([str(d_py), "-P", "-m", "pip", "install", "--upgrade", "--no-cache-dir", f"{self_update.PACKAGE_NAME}=={target_ver}"] if _run_cmd([str(d_py), "-P", "-m", "pip", "--version"], run=runner, timeout=15.0, env=inst_env).returncode == 0 else ([uv_bin, "pip", "install", "--python", str(d_py), "--no-cache", "--upgrade", f"{self_update.PACKAGE_NAME}=={target_ver}"] if (uv_bin := shutil.which("uv", path=inst_env.get("PATH"))) else _req(False, f"pip and uv unavailable for worker interpreter {d_py}")))
-        proc = None if (not apply or already_ok or inst_argv is None) else _run_cmd(inst_argv, run=runner, timeout=self_update.INSTALLER_TIMEOUT, env=inst_env)
+        if apply and not already_ok and inst_argv is not None and sys.platform == "darwin" and not no_launchctl: _bootout_all_domains(run=runner, wait=True); drained = True  # noqa: E701, E702
+        try: proc = None if (not apply or already_ok or inst_argv is None) else _run_cmd(inst_argv, run=runner, timeout=self_update.INSTALLER_TIMEOUT, env=inst_env)  # noqa: E701
+        except BaseException:
+            if drained: _try_restart()  # noqa: E701
+            raise
         upd = {"ok": True if proc is None else proc.returncode == 0, "status": ("up_to_date" if already_ok else "dry_run") if proc is None else (("updated" if before_ver != target_ver else "up_to_date") if proc.returncode == 0 else "error"), "current_version": before_ver or "unknown", "new_version": before_ver if already_ok else target_ver, "command": inst_argv, "daemon_python": str(d_py), **({"error": f"worker upgrade failed (exit {proc.returncode})"} if (proc is not None and proc.returncode != 0) else {})}
     base = {"schema_version": SCHEMA_VERSION, "action": "self-update", "host": "local", "dry_run": not apply, "before_version": str(upd.get("current_version") or __version__), "after_version": str(upd.get("new_version") or upd.get("target_version") or __version__), "update": upd}
-    if not apply or not upd.get("ok"): return {**base, "ok": bool(upd.get("ok", True)) if not apply else False, "status": "dry_run" if not apply else "error", **({"error": str(upd.get("error") or "self-update failed")} if apply else {}), "restart": None, "service": None}  # noqa: E701
+    if not apply or not upd.get("ok"): return {**base, "ok": bool(upd.get("ok", True)) if not apply else False, "status": "dry_run" if not apply else "error", **({"error": str(upd.get("error") or "self-update failed")} if apply else {}), "restart": (_try_restart() if drained else None), "service": None}  # noqa: E701
     restart, svc = run_worker_service_restart(plist_path=plist_path, no_launchctl=no_launchctl, run=runner, env=env, home=home), run_worker_service_status(env_file=env_file, plist_path=plist_path, no_launchctl=no_launchctl, run=runner, env=env, home=home)
     ver_mismatch = self_update_fn is None and (not isinstance(svc_ver := svc.get("version"), str) or self_update._parse_version(svc_ver) != self_update._parse_version(base["after_version"]))
     ok = bool(upd.get("ok") and restart.get("ok") and svc.get("healthy") and not ver_mismatch)
