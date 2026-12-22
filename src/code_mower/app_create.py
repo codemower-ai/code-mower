@@ -21,6 +21,7 @@ ENV_PRIVATE_KEY: str = "CODE_MOWER_GITHUB_APP_PRIVATE_KEY"
 ENV_PRIVATE_KEY_FILE: str = "CODE_MOWER_GITHUB_APP_PRIVATE_KEY_FILE"
 ENV_WEBHOOK_SECRET: str = "CODE_MOWER_GITHUB_APP_WEBHOOK_SECRET"
 CREDENTIAL_ENV_KEYS: tuple[str, ...] = (ENV_APP_ID, ENV_PRIVATE_KEY, ENV_WEBHOOK_SECRET)
+_RAILWAY_CONFLICT_KEYS: tuple[str, ...] = (ENV_PRIVATE_KEY_FILE, "CODE_MOWER_GITHUB_APP_INSTALLATION_ID", "CODE_MOWER_GITHUB_APP_INSTALLATION_IDS")
 MANIFEST_BASE_EVENTS: tuple[str, ...] = ("check_run", "check_suite", "issue_comment", "pull_request", "pull_request_review", "status")
 
 _MAX_APP_NAME_LEN, _MAX_PEM_BYTES, _MAX_SECRET_BYTES = 34, 32_768, 4096
@@ -143,15 +144,6 @@ def write_cloud_gate_env_atomic(path: Path, creds: Mapping[str, str], *, home: P
     except runners.RunnerError as exc: raise AppCreateError(str(exc)) from exc  # noqa: E701
 def _railway_set_command(key: str, *, service: str, environment: str, skip_deploys: bool = False) -> list[str]:
     return ["railway", "variable", "set", key, "--stdin", *(["--skip-deploys"] if skip_deploys else []), "--service", service, "--environment", environment]
-def _railway_check_var_present(keys: Sequence[str], *, service: str, environment: str, run: RunFn, env: Mapping[str, str], timeout: float = 15.0) -> tuple[bool, list[str], str | None]:
-    cmd = ["railway", "variable", "list", "--service", service, "--environment", environment, "--json"]
-    try: proc = run(cmd, shell=False, capture_output=True, text=True, check=False, timeout=timeout, stdin=subprocess.DEVNULL, env=dict(env))  # noqa: E701
-    except (OSError, subprocess.SubprocessError) as exc: return False, [], f"railway variable list failed ({type(exc).__name__})"  # noqa: E701
-    if proc.returncode != 0: return False, [], f"railway variable list failed for service {service!r} in environment {environment!r} (exit {proc.returncode})"  # noqa: E701
-    try: parsed = json.loads(proc.stdout or "")  # noqa: E701
-    except ValueError: return False, [], f"railway variable list returned invalid JSON for service {service!r}"  # noqa: E701
-    if not isinstance(parsed, Mapping): return False, [], f"railway variable list returned unexpected JSON for service {service!r}"  # noqa: E701
-    return True, [k for k in keys if k in parsed], None
 def sync_railway_credentials(creds: Mapping[str, str], *, service: str, environment: str, run: RunFn, env: Mapping[str, str], timeout: float = 30.0) -> dict[str, Any]:
     synced_keys, commands, base = [], [], {"enabled": True, "service": service, "environment": environment}
     last_idx = len(CREDENTIAL_ENV_KEYS) - 1
@@ -219,10 +211,10 @@ def _await_manifest_callback(*, port: int, name: str, webhook_url: str, org: str
 def _verify_railway_target(webhook_url: str, *, service: str, environment: str, force: bool, run: RunFn, env: Mapping[str, str]) -> tuple[bool, str | None, str | None]:
     dom_ok, dom_detail = worker_service._verify_railway_service_matches_url(webhook_url, service=service, environment=environment, run=run, env=env)
     if not dom_ok: return False, None, f"refusing --sync-railway: {dom_detail}"  # noqa: E701
-    check_keys = (*CREDENTIAL_ENV_KEYS, ENV_PRIVATE_KEY_FILE) if not force else (ENV_PRIVATE_KEY_FILE,)
-    vars_ok, existing_vars, vars_err = _railway_check_var_present(check_keys, service=service, environment=environment, run=run, env=env)
+    check_keys = (*CREDENTIAL_ENV_KEYS, *_RAILWAY_CONFLICT_KEYS) if not force else _RAILWAY_CONFLICT_KEYS
+    vars_ok, existing_vars, vars_err = worker_service._railway_check_var_present(check_keys, service=service, environment=environment, run=run, env=env)
     if not vars_ok: return False, None, f"refusing --sync-railway: {vars_err}"  # noqa: E701
-    if ENV_PRIVATE_KEY_FILE in existing_vars: return False, None, f"refusing --sync-railway: Railway defines {ENV_PRIVATE_KEY_FILE}, which overrides {ENV_PRIVATE_KEY}; remove it first"  # noqa: E701
+    if conflicts := [k for k in _RAILWAY_CONFLICT_KEYS if k in existing_vars]: return False, None, f"refusing --sync-railway: Railway defines conflicting/stale {', '.join(conflicts)}; remove before syncing new App credentials"  # noqa: E701
     if existing_vars: return False, None, f"refusing --sync-railway without --force: Railway already defines {', '.join(existing_vars)}"  # noqa: E701
     return True, dom_detail, None
 
