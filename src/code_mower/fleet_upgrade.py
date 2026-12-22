@@ -40,9 +40,11 @@ def _validate_worker_hosts(raw_hosts: Sequence[str] | None) -> tuple[str, ...]:
     out, seen_keys = list[str](), set[str]()
     for raw in raw_hosts:
         if _bad_str(raw): raise FleetUpgradeError(f"invalid --worker-host: {raw!r}")  # noqa: E701
-        try: None if raw == "local" else runners.validate_host(raw)  # noqa: E701
-        except runners.RunnerError as exc: raise FleetUpgradeError(str(exc)) from exc  # noqa: E701
-        norm_key = "local" if (raw == "local" or _is_loopback_host(f"https://{(hp := raw.rsplit('@', 1)[-1].lower().rstrip('.'))}")) else (f"{raw.split('@', 1)[0]}@{hp}" if "@" in raw else hp)
+        if raw != "local":
+            try: runners.validate_host(raw)  # noqa: E701
+            except runners.RunnerError as exc: raise FleetUpgradeError(str(exc)) from exc  # noqa: E701
+            if _is_loopback_host(f"https://{raw.rsplit('@', 1)[-1]}"): raise FleetUpgradeError(f"use --worker-host local instead of loopback SSH target: {raw!r}")  # noqa: E701
+        norm_key = "local" if raw == "local" else (f"{raw.split('@', 1)[0]}@{raw.rsplit('@', 1)[-1].lower().rstrip('.')}" if "@" in raw else raw.lower().rstrip("."))
         if norm_key in seen_keys: raise FleetUpgradeError(f"duplicate --worker-host target: {raw!r}")  # noqa: E701
         seen_keys.add(norm_key); out.append(raw)  # noqa: E702
     return tuple(out)
@@ -139,11 +141,11 @@ def _local_cli_prefix(*, upd: Mapping[str, Any] | None, which_fn: WhichFn, env: 
     if isinstance(upd, Mapping) and isinstance(exe := upd.get("executable"), str) and exe.strip(): return [exe.strip()]  # noqa: E701
     if (argv := self_update._installed_cli_argv(self_update.detect_installation(env=env))) is not None: return argv  # noqa: E701
     return [resolved] if (allow_path_fallback and (resolved := which_fn("code-mower"))) else [sys.executable, "-P", "-m", "code_mower.cli"]
-def _shares_cli_env(dp: str, *, local_prefix: Sequence[str], which_fn: WhichFn, env: Mapping[str, str]) -> bool:
+def _shares_cli_env(dp: str, *, active_cli: Sequence[str] | None = None, env: Mapping[str, str]) -> bool:
     dp_bin = os.path.realpath(os.path.dirname(os.path.abspath(dp)))
     dp_pfx, cli_bins, cli_pfxs = (os.path.realpath(os.path.dirname(dp_bin)) if os.path.basename(dp_bin) in {"bin", "Scripts"} else None), {os.path.realpath(os.path.dirname(os.path.abspath(sys.executable)))}, {os.path.realpath(sys.prefix)}
-    for raw in (*local_prefix[:1], which_fn("code-mower"), self_update.detect_installation(env=env).executable):
-        if not (isinstance(raw, str) and raw and (os.path.isabs(raw) or (raw := which_fn(raw)))): continue  # noqa: E701
+    for raw in (*(list(active_cli) if active_cli is not None else _local_cli_prefix(upd=None, which_fn=lambda _: None, env=env, allow_path_fallback=False))[:1], self_update.detect_installation(env=env).executable):
+        if not (isinstance(raw, str) and raw and os.path.isabs(raw)): continue  # noqa: E701
         cand = [os.path.realpath(os.path.dirname(os.path.abspath(raw)))]
         if not os.path.basename(raw).lower().startswith("python"):
             cand.append(os.path.realpath(os.path.dirname(rp := os.path.realpath(raw))))
@@ -171,7 +173,7 @@ def _run_worker_json(argv: Sequence[str], *, action: str, expected_version: str 
         try: rep_url = _validate_control_plane_url(payload.get("control_plane_url")) if isinstance(payload.get("control_plane_url"), str) else None  # noqa: E701
         except FleetUpgradeError: rep_url = None  # noqa: E701
         if rep_url is None or (expected_url is not None and rep_url != expected_url): return _fail(f"control_plane_url {'mismatch' if expected_url is not None else 'invalid'} (got {payload.get('control_plane_url')!r}" + (f", expected {expected_url!r})" if expected_url is not None else ")"))  # noqa: E701
-        if payload.get("control_plane_url_conflict") is True: return _fail("conflicting LaunchAgent and worker.env control_plane_url")  # noqa: E701
+        if payload.get("control_plane_url_conflict") is True or payload.get("control_plane_auth_ready") is False: return _fail("worker.env missing or conflicting trusted control_plane_url")  # noqa: E701
         if payload.get("plist_ok") is not True or payload.get("env_ok") is not True or payload.get("token_present") is not True or not _extract_lanes(payload) or _extract_daemon_py(payload) is None: return _fail(f"unusable worker configuration ({_redact('; '.join(str(x) for x in (payload.get('issues') or ())) or 'missing plist/env/token/lanes/daemon_python')})")  # noqa: E701
         if payload.get("launchctl_checked") is not True: return _fail(f"does not support supervised launchctl restart (launchctl_checked={payload.get('launchctl_checked')!r})")  # noqa: E701
         if verify_running:
@@ -227,7 +229,7 @@ def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, rai
             if exp_host_url is not None and any(h != "local" for h in valid_hosts) and _is_loopback_host(exp_host_url): _record({"step": f"worker:{host}", "host": host, "ok": False, "status": "failed", "commands": [st_argv], "error": "refusing loopback control_plane_url for remote worker host"}); break  # noqa: E701, E702
             if ls := _extract_lanes(st_pay): pre_lanes[host] = ls  # noqa: E701
             if dp := _extract_daemon_py(st_pay):
-                if host == "local" and _shares_cli_env(dp, local_prefix=local_prefix, which_fn=which_fn, env=base_env):
+                if host == "local" and _shares_cli_env(dp, env=base_env):
                     if not local_cli: _record({"step": f"worker:{host}", "host": host, "ok": False, "status": "failed", "commands": [st_argv], "error": f"refusing --no-local-cli: local worker interpreter ({dp}) shares the local CLI environment"}); break  # noqa: E701, E702
                     shared_local_cli = True
                 pre_py[host] = dp
