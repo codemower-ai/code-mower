@@ -45,7 +45,7 @@ class RenderReleaseActiveDocDriftTests(unittest.TestCase):
         for rel in ("docs/archive/old.md", "docs/v220-release-notes.md", "docs/release-history.md"):
             (repo / rel).parent.mkdir(parents=True, exist_ok=True)
             (repo / rel).write_text("Install `code-mower==2.2.0`.\n## Current v2.2.0\n", encoding="utf-8")
-        (repo / "docs/guide.md").write_text("Available since `code-mower==1.4.0` and present in `code-mower==2.3.0`.\nLegacy flag (deprecated in `v2.2.0`, introduced in `v1.5.0`).\nFor example, `code-mower==2.2.0`.\ne.g. `code-mower==2.2.0` or MCP SDK 2.2.0.\n## v1.4.2 Historical Runbook\npip install code-mower==1.4.2\n", encoding="utf-8")
+        (repo / "docs/guide.md").write_text("Available since `code-mower==1.4.0` and present in `code-mower==2.3.0`.\nLegacy flag (deprecated in [v2.2.0](https://github.com/codemower-ai/code-mower/releases/tag/v2.2.0), introduced in `v1.5.0`).\nFor example, `code-mower==2.2.0`.\ne.g. `code-mower==2.2.0` or MCP SDK 2.2.0.\n## v1.4.2 Historical Runbook\npip install code-mower==1.4.2\n", encoding="utf-8")
         self.assertEqual((render_release.find_active_doc_version_drift(repo, "2.3.0"), render_release.render(repo, check=True)), ([], []))
 
 

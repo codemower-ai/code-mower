@@ -155,7 +155,7 @@ def _smoke_failure_detail(payload: Mapping[str, Any] | None) -> str | None:
     if not isinstance(payload, Mapping) or not isinstance(chks := payload.get("checks"), list): return None  # noqa: E701
     bad = [("malformed:invalid" if not isinstance(c, Mapping) else f"{c.get('provider') or 'unknown'}:{c.get('status') or 'failed'}" + (f" ({_redact(str(c['detail']))})" if c.get("detail") else "")) for c in chks if not isinstance(c, Mapping) or c.get("ok") is not True or (c.get("status") is not None and str(c.get("status")).strip().lower() != "ok")]
     return "; ".join(bad) if bad else None
-def _run_worker_json(argv: Sequence[str], *, action: str, expected_version: str | None, label: str, run: RunFn | None, timeout: float, env: Mapping[str, str], kill_pg: bool = False) -> tuple[bool, int | None, str | None]:
+def _run_worker_json(argv: Sequence[str], *, action: str, expected_version: str | None, expected_url: str | None = None, label: str, run: RunFn | None, timeout: float, env: Mapping[str, str], kill_pg: bool = False) -> tuple[bool, int | None, str | None]:
     proc, err = _exec_cmd(argv, run=run, timeout=timeout, env=env, kill_pg=kill_pg)
     if err is not None or proc is None: return False, None, _proc_err(proc, err, label)  # noqa: E701
     payload = _parse_json_dict(proc.stdout)
@@ -163,14 +163,20 @@ def _run_worker_json(argv: Sequence[str], *, action: str, expected_version: str 
         if action == "smoke" and (smk_bad := _smoke_failure_detail(payload)): return False, proc.returncode, f"{label} failed: {smk_bad}"  # noqa: E701
         return False, proc.returncode, _redact(str(payload["error"])) if (payload and payload.get("error")) else _proc_err(proc, None, label)
     if payload.get("action") != action or (payload.get("schema_version") is not None and payload.get("schema_version") != worker_service.SCHEMA_VERSION): return False, proc.returncode, f"{label} returned unexpected payload shape"  # noqa: E701
+    if action == "service.status" and expected_url is not None:
+        try: rep_url = _validate_control_plane_url(payload.get("control_plane_url")) if isinstance(payload.get("control_plane_url"), str) else None  # noqa: E701
+        except FleetUpgradeError: rep_url = None  # noqa: E701
+        if rep_url != expected_url: return False, proc.returncode, f"{label} control_plane_url mismatch (got {payload.get('control_plane_url')!r}, expected {expected_url!r})"  # noqa: E701
     if action == "self-update":
         if payload.get("dry_run") is True or str(payload.get("status") or "").strip().lower() == "dry_run": return False, proc.returncode, f"{label} reported dry_run instead of applied update"  # noqa: E701
         if expected_version is not None and not _vers_match(payload.get("after_version"), expected_version): return False, proc.returncode, f"{label} version mismatch (got {payload.get('after_version')!r}, expected {expected_version!r})"  # noqa: E701
     if action == "smoke":
         if smk_bad := _smoke_failure_detail(payload): return False, proc.returncode, f"{label} failed: {smk_bad}"  # noqa: E701
         if not isinstance(chks := payload.get("checks"), list) or not chks: return False, proc.returncode, f"{label} reported empty smoke checks"  # noqa: E701
+        provs = [str(c.get("lane") or c.get("provider") or c.get("name") or "").strip() for c in chks]
+        if any(not p for p in provs) or len(set(provs)) != len(provs): return False, proc.returncode, f"{label} smoke checks missing or duplicate provider identity"  # noqa: E701
         lanes, smry, strict_s = payload.get("lanes"), payload.get("summary"), (payload.get("schema_version") == worker_service.SCHEMA_VERSION)
-        if (strict_s or lanes is not None) and (not isinstance(lanes, list) or not lanes or any(not isinstance(x, str) or not x.strip() for x in lanes) or not {x.strip() for x in lanes}.issubset({str(c.get("provider") or "").strip() for c in chks})): return False, proc.returncode, f"{label} smoke report missing required lane check(s)"  # noqa: E701
+        if (strict_s or lanes is not None) and (not isinstance(lanes, list) or not lanes or any(not isinstance(x, str) or not x.strip() for x in lanes) or not {x.strip() for x in lanes}.issubset(set(provs))): return False, proc.returncode, f"{label} smoke report missing required lane check(s)"  # noqa: E701
         if (strict_s or smry is not None) and (not isinstance(smry, Mapping) or smry.get("failed") != 0 or smry.get("total") != len(chks) or smry.get("passed") != len(chks)): return False, proc.returncode, f"{label} smoke summary incomplete"  # noqa: E701
     return True, 0, None
 def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, railway_service: str | None = None, railway_env: str | None = None, control_plane_url: str | None = None, worker_hosts: Sequence[str] | None = None, skip_doctor: bool = False, skip_version_check: bool = False, apply: bool = False, timeout: float | None = None, poll_interval: float = DEFAULT_POLL_INTERVAL, run: RunFn | None = None, http_probe: HttpProbeFn | None = None, which: WhichFn | None = None, self_update_fn: SelfUpdateFn | None = None, env: Mapping[str, str] | None = None, monotonic: Callable[[], float] | None = None, sleep: Callable[[float], None] | None = None) -> dict[str, Any]:
@@ -179,8 +185,7 @@ def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, rai
     if valid_env is not None and valid_svc is None: raise FleetUpgradeError("--railway-env requires --railway-service")  # noqa: E701
     valid_url, valid_hosts = _validate_control_plane_url(control_plane_url), _validate_worker_hosts(worker_hosts)
     if (valid_svc is not None or valid_hosts) and valid_ver is None: raise FleetUpgradeError("--version is required when upgrading Railway or worker hosts")  # noqa: E701
-    if valid_svc is not None and valid_url is not None and valid_env is None: raise FleetUpgradeError("--railway-env is required when combining --railway-service with --control-plane-url")  # noqa: E701
-    if valid_svc is not None and valid_url is None and not skip_version_check: raise FleetUpgradeError("--control-plane-url is required with --railway-service (or pass --skip-version-check)")  # noqa: E701
+    if valid_svc is not None and (valid_url is None or valid_env is None): raise FleetUpgradeError("--railway-env and --control-plane-url are required with --railway-service")  # noqa: E701
     explicit_timeout, valid_poll = _validate_timeout(timeout), _validate_timeout(poll_interval, label="poll_interval", allow_zero=True)
     assert valid_poll is not None
     if not any((local_cli, valid_svc, valid_url, valid_hosts, not skip_doctor)): raise FleetUpgradeError("no fleet upgrade steps selected")  # noqa: E701
@@ -195,9 +200,7 @@ def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, rai
     def _record(step: dict[str, Any]) -> bool:
         nonlocal failed_step
         steps.append(step)
-        if not step.get("ok"):
-            failed_step = str(step.get("step") or "unknown")
-            return False
+        if not step.get("ok"): failed_step = str(step.get("step") or "unknown"); return False  # noqa: E701, E702
         return True
     if local_cli:
         env_ovr = {"UV_NO_CACHE": "1", "PIP_NO_CACHE_DIR": "1"}
@@ -257,22 +260,18 @@ def run_fleet_upgrade(*, version: str | None = None, local_cli: bool = True, rai
     connect_timeout = max(1, min(int(readyz_timeout), 10))
     for host in valid_hosts:
         if failed_step is not None: break  # noqa: E701
+        st_argv = _worker_cmd(host, ["worker", "service", "status", "--json"], local_prefix=local_prefix, connect_timeout=connect_timeout) if valid_url is not None else None
         upd_argv = _worker_cmd(host, ["worker", "self-update", "--apply", *(["--version", valid_ver] if valid_ver else []), "--json"], local_prefix=local_prefix, connect_timeout=connect_timeout)
         smk_argv = _worker_cmd(host, ["worker", "smoke", "--json"], local_prefix=local_prefix, connect_timeout=connect_timeout)
-        step_name, cmds, w_env = f"worker:{host}", [upd_argv, smk_argv], (local_env if host == "local" else base_env)
+        w_steps = [*((("service.status", f"worker service status ({host})", st_argv),) if st_argv is not None else ()), ("self-update", f"worker self-update ({host})", upd_argv), ("smoke", f"worker smoke ({host})", smk_argv)]
+        step_name, cmds, w_env = f"worker:{host}", [a for _, _, a in w_steps], (local_env if host == "local" else base_env)
         w_timeout = explicit_timeout if explicit_timeout is not None else (runners.REMOTE_UPGRADE_SSH_TIMEOUT if host != "local" else DEFAULT_STEP_TIMEOUT)
-        if not apply:
-            _record({"step": step_name, "host": host, "ok": True, "status": "dry_run", "commands": cmds})
-            continue
+        if not apply: _record({"step": step_name, "host": host, "ok": True, "status": "dry_run", "commands": cmds}); continue  # noqa: E701, E702
         w_deadline = clock() + w_timeout
-        for action, lbl, argv in (("self-update", f"worker self-update ({host})", upd_argv), ("smoke", f"worker smoke ({host})", smk_argv)):
-            if (w_rem := w_deadline - clock()) <= 0:
-                _record({"step": step_name, "host": host, "ok": False, "status": "failed", "commands": cmds, "error": f"{lbl} timed out after {w_timeout:g}s"})
-                break
-            ok_w, rc_w, err_w = _run_worker_json(argv, action=action, expected_version=valid_ver, label=lbl, run=(run if host == "local" else runner), timeout=w_rem, env=w_env, kill_pg=(host == "local"))
-            if not ok_w:
-                _record({"step": step_name, "host": host, "ok": False, "status": "failed", "commands": cmds, **({"exit_code": rc_w} if rc_w is not None else {}), "error": err_w})
-                break
+        for action, lbl, argv in w_steps:
+            if (w_rem := w_deadline - clock()) <= 0: _record({"step": step_name, "host": host, "ok": False, "status": "failed", "commands": cmds, "error": f"{lbl} timed out after {w_timeout:g}s"}); break  # noqa: E701, E702
+            ok_w, rc_w, err_w = _run_worker_json(argv, action=action, expected_version=valid_ver, expected_url=valid_url, label=lbl, run=(run if host == "local" else runner), timeout=w_rem, env=w_env, kill_pg=(host == "local"))
+            if not ok_w: _record({"step": step_name, "host": host, "ok": False, "status": "failed", "commands": cmds, **({"exit_code": rc_w} if rc_w is not None else {}), "error": err_w}); break  # noqa: E701, E702
         else: _record({"step": step_name, "host": host, "ok": True, "status": "ok", "commands": cmds, "self_update_ok": True, "smoke_ok": True})  # noqa: E701
     if apply and failed_step is None and valid_hosts and valid_url is not None:
         wp_ok, wp_att, wp_det, _ = _poll_readyz(f"{valid_url}/readyz", expected_version=valid_ver, require_version=(not skip_version_check), deadline=clock() + readyz_timeout, poll_interval=valid_poll, http_probe=probe, monotonic=clock, sleep=sleeper, min_online_workers=len(valid_hosts))

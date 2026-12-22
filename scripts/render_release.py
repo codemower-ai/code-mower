@@ -163,7 +163,9 @@ def find_active_doc_version_drift(repo_root: Path, current_version: str) -> list
                     for m in rx.finditer(line):
                         if (found := m.group(1)) == current_version or (kind == "runtime-image" and found in placeholders) or (in_hist_para and kind in {"release-link", "release-label"}):
                             continue
-                        clause = _CLAUSE_SPLIT_RE.split(f"{prev_line} {line[:m.start()]}" if prev_line else line[:m.start()])[-1][-48:]
+                        pfx = line[:m.start()]
+                        if kind in {"blob-tag", "release-link"} and (lb := pfx.rfind("[")) != -1 and "](" in pfx[lb:]: pfx = pfx[:lb]  # noqa: E701
+                        clause = _CLAUSE_SPLIT_RE.split(f"{prev_line} {pfx}" if prev_line else pfx)[-1][-48:]
                         if not (_EXAMPLE_PREFIX_RE if strict_current else _HISTORICAL_PREFIX_RE).search(clause):
                             findings.append(f"{rel}:{lineno}: stale {kind} {found!r} (expected {current_version!r})")
             if not in_fence and "building on" in stripped.lower():
