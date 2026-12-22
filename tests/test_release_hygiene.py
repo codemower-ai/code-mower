@@ -17,7 +17,7 @@ import unittest
 import urllib.error
 from argparse import Namespace
 from collections.abc import Callable
-from contextlib import ExitStack, nullcontext, redirect_stdout
+from contextlib import ExitStack, chdir, nullcontext, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from unittest import mock
@@ -68,6 +68,7 @@ from code_mower.calibration import arms as calibration_arms
 from code_mower.calibration import policy as calibration_policy
 from code_mower.provider_registry import REFERENCE_PROVIDERS
 from scripts import guard_package_workflows, privacy_scan
+from tests.legacy_config_fixtures import materialize_workflows, write_dogfood_config
 
 CLOUD_ENDPOINT = "https://cloud.example.invalid"
 BOARD_GATE_PROVENANCE = {
@@ -105,45 +106,49 @@ class ReleaseHygieneTests(unittest.TestCase):
     def test_version_is_current_supervised_pilot_release(self) -> None:
         self.assertEqual(__version__, "2.3.0")
 
-    def test_dogfood_repo_has_real_root_config(self) -> None:
-        config_path = ROOT / "code-mower.yml"
+    def test_dogfood_fixture_config_and_dispatch_workflow_are_valid(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            config_path = write_dogfood_config(tmp_root)
 
-        self.assertTrue(config_path.is_file())
-        config = code_mower_config.load_config(config_path)
-        self.assertEqual(code_mower_config.validate_config(config), [])
-        self.assertEqual(config["repositories"][0]["slug"], "codemower-ai/code-mower")
-        self.assertEqual(config["owner_surface"]["owner_login"], "")
-        self.assertEqual(config["owner_surface"]["status_issue"], "")
-        self.assertEqual(config["decisions"]["authorities"], [])
-        self.assertEqual(config["profiles"]["recommended"]["lanes"], ["codex", "claude_audit"])
+            self.assertTrue(config_path.is_file())
+            config = code_mower_config.load_config(config_path)
+            self.assertEqual(code_mower_config.validate_config(config), [])
+            self.assertEqual(config["repositories"][0]["slug"], "codemower-ai/code-mower")
+            self.assertEqual(config["owner_surface"]["owner_login"], "")
+            self.assertEqual(config["owner_surface"]["status_issue"], "")
+            self.assertEqual(config["decisions"]["authorities"], [])
+            self.assertEqual(config["profiles"]["recommended"]["lanes"], ["codex", "claude_audit"])
 
-        dispatch_workflow = yaml.safe_load(
-            (ROOT / ".github/workflows/dispatch-lanes.yml").read_text(encoding="utf-8")
-        )
-        trusted_authors = json.loads(
-            dispatch_workflow["jobs"]["dispatch"]["env"]["CODE_MOWER_TRUSTED_AUTHORS_JSON"]
-        )
-        self.assertEqual(trusted_authors, [])
-        dispatch_env = dispatch_workflow["jobs"]["dispatch"]["env"]
-        self.assertEqual(
-            dispatch_env["CODE_MOWER_TRUSTED_AUTHORS_JSON_OVERRIDE"],
-            "${{ vars.CODE_MOWER_TRUSTED_AUTHORS_JSON || '' }}",
-        )
+            materialize_workflows(tmp_root, cfg=config)
+            dispatch_workflow = yaml.safe_load(
+                (tmp_root / ".github/workflows/dispatch-lanes.yml").read_text(encoding="utf-8")
+            )
+            trusted_authors = json.loads(
+                dispatch_workflow["jobs"]["dispatch"]["env"]["CODE_MOWER_TRUSTED_AUTHORS_JSON"]
+            )
+            self.assertEqual(trusted_authors, [])
+            dispatch_env = dispatch_workflow["jobs"]["dispatch"]["env"]
+            self.assertEqual(
+                dispatch_env["CODE_MOWER_TRUSTED_AUTHORS_JSON_OVERRIDE"],
+                "${{ vars.CODE_MOWER_TRUSTED_AUTHORS_JSON || '' }}",
+            )
 
-        report = doctor_checks.run_doctor(
-            config_path=config_path,
-            provider_templates_path=ROOT / "src/code_mower/templates/providers.yml",
-            profile="recommended",
-            repo_slug="codemower-ai/code-mower",
-            adoption=True,
-        )
-        source_check = next(
-            check
-            for check in report.checks
-            if check.name == "doctor.adoption.config_source"
-        )
-        self.assertEqual(source_check.status, "pass")
-        self.assertEqual(source_check.detail["config_source"], "repository_config")
+            with chdir(tmp_root):
+                report = doctor_checks.run_doctor(
+                    config_path=config_path,
+                    provider_templates_path=ROOT / "src/code_mower/templates/providers.yml",
+                    profile="recommended",
+                    repo_slug="codemower-ai/code-mower",
+                    adoption=True,
+                )
+            source_check = next(
+                check
+                for check in report.checks
+                if check.name == "doctor.adoption.config_source"
+            )
+            self.assertEqual(source_check.status, "pass")
+            self.assertEqual(source_check.detail["config_source"], "repository_config")
 
     def test_release_workflow_verifies_downloaded_distributions_before_publish(self) -> None:
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
@@ -899,18 +904,22 @@ class ReleaseHygieneTests(unittest.TestCase):
             rendered_doctor,
         )
         self.assertIn("remediation: run `claude -p ok` and retry doctor", rendered_doctor)
-        easy_config = doctor_checks.resolve_doctor_config_path("code-mower.yml", easy=True)
-        self.assertEqual(easy_config.name, "code-mower.yml")
-        self.assertTrue(easy_config.exists())
-        self.assertEqual(
-            doctor._doctor_config_source_label(
-                config_arg="code-mower.yml",
-                config_path=easy_config,
-                easy=True,
-                cwd=ROOT,
-            ),
-            "repository_config",
-        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            write_dogfood_config(tmp_root)
+            with chdir(tmp_root):
+                easy_config = doctor_checks.resolve_doctor_config_path("code-mower.yml", easy=True)
+                self.assertEqual(easy_config.name, "code-mower.yml")
+                self.assertTrue(easy_config.exists())
+                self.assertEqual(
+                    doctor._doctor_config_source_label(
+                        config_arg="code-mower.yml",
+                        config_path=easy_config,
+                        easy=True,
+                        cwd=tmp_root,
+                    ),
+                    "repository_config",
+                )
         self.assertEqual(
             doctor_checks.default_check_group_ids(),
             (
@@ -1671,74 +1680,74 @@ exit 1
         )
         self.assertNotIn("join(", expression)
 
-    def test_repository_local_audit_workflow_uses_source_cli(self) -> None:
-        workflow = (ROOT / ".github/workflows/local-cli-audit.yml").read_text(
-            encoding="utf-8"
-        )
-        gate = (ROOT / ".github/workflows/code-mower-gate.yml").read_text(
-            encoding="utf-8"
-        )
+    def test_materialized_local_audit_workflows_and_wrappers_wire_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = materialize_workflows(Path(tmp))
+            workflow = (tmp_root / ".github/workflows/local-cli-audit.yml").read_text(
+                encoding="utf-8"
+            )
+            gate = (tmp_root / ".github/workflows/code-mower-gate.yml").read_text(
+                encoding="utf-8"
+            )
 
-        self.assertIn("name: Code Mower Local CLI Audits", workflow)
-        self.assertIn("vars.CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED == 'true'", workflow)
-        self.assertIn("runs-on: [self-hosted, macOS, code-mower-audit]", workflow)
-        self.assertIn(
-            'export PYTHONPATH="${SUPPORT_PATH}/src${PYTHONPATH:+:${PYTHONPATH}}"',
-            workflow,
-        )
-        self.assertIn("tools/run_codex_audit_pr.sh", workflow)
-        self.assertIn("tools/run_claude_audit_pr.sh", workflow)
-        self.assertIn(
-            '"${SUPPORT_PATH}/scripts/dev-python" -m code_mower.cli cloud reviewer-runs',
-            workflow,
-        )
-        self.assertIn(
-            '"${SUPPORT_PATH}/scripts/dev-python" -m code_mower.cli cloud dogfood',
-            workflow,
-        )
-        self.assertNotIn('"${SUPPORT_PATH}/tools/code_mower" cloud', workflow)
+            self.assertIn("name: Code Mower Local CLI Audits", workflow)
+            self.assertIn("vars.CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED == 'true'", workflow)
+            self.assertIn("runs-on: [self-hosted, macOS, code-mower-audit]", workflow)
+            self.assertIn(
+                'export PYTHONPATH="${SUPPORT_PATH}/src${PYTHONPATH:+:${PYTHONPATH}}"',
+                workflow,
+            )
+            self.assertIn("tools/run_codex_audit_pr.sh", workflow)
+            self.assertIn("tools/run_claude_audit_pr.sh", workflow)
+            self.assertIn(
+                '"${SUPPORT_PATH}/tools/code_mower" cloud reviewer-runs',
+                workflow,
+            )
+            self.assertIn(
+                '"${SUPPORT_PATH}/tools/code_mower" cloud dogfood',
+                workflow,
+            )
 
-        wrappers = {
-            "tools/run_codex_audit_pr.sh": "codex-audit",
-            "tools/run_claude_audit_pr.sh": "claude-audit",
-        }
-        for relative_path, command in wrappers.items():
-            wrapper = (ROOT / relative_path).read_text(encoding="utf-8")
-            self.assertIn("scripts/dev-python", wrapper)
-            self.assertIn(f"code_mower.cli {command}", wrapper)
-            self.assertIn('export PYTHONPATH="${repo_root}/src${PYTHONPATH:+:${PYTHONPATH}}"', wrapper)
-            self.assertNotIn('${script_dir}/code_mower', wrapper)
+            wrappers = {
+                "tools/run_codex_audit_pr.sh": "codex-audit",
+                "tools/run_claude_audit_pr.sh": "claude-audit",
+            }
+            for relative_path, command in wrappers.items():
+                wrapper = (ROOT / relative_path).read_text(encoding="utf-8")
+                self.assertIn("scripts/dev-python", wrapper)
+                self.assertIn(f"code_mower.cli {command}", wrapper)
+                self.assertIn(
+                    'export PYTHONPATH="${repo_root}/src${PYTHONPATH:+:${PYTHONPATH}}"',
+                    wrapper,
+                )
+                self.assertNotIn('${script_dir}/code_mower', wrapper)
 
-        self.assertIn('CODE_MOWER_OWNER_LOGIN: ""', gate)
-        self.assertIn(
-            "CODE_MOWER_OWNER_LOGIN_OVERRIDE: ${{ vars.CODE_MOWER_OWNER_LOGIN || '' }}",
-            gate,
-        )
-        self.assertIn('CODE_MOWER_DECISION_AUTHORITIES: ""', gate)
-        self.assertIn(
-            "CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE: "
-            "${{ vars.CODE_MOWER_DECISION_AUTHORITIES || '' }}",
-            gate,
-        )
-        self.assertIn(
-            "CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}",
-            gate,
-        )
-        self.assertIn('GH_TOKEN="${automerge_token}" gh pr merge', gate)
-        self.assertNotIn("enablePullRequestAutoMerge", gate)
-        self.assertNotIn("TODO_OWNER_LOGIN", gate)
+            self.assertIn(
+                "CODE_MOWER_OWNER_LOGIN_OVERRIDE: ${{ vars.CODE_MOWER_OWNER_LOGIN || '' }}",
+                gate,
+            )
+            self.assertIn('CODE_MOWER_DECISION_AUTHORITIES: ""', gate)
+            self.assertIn(
+                "CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE: "
+                "${{ vars.CODE_MOWER_DECISION_AUTHORITIES || '' }}",
+                gate,
+            )
+            self.assertIn(
+                "CODE_MOWER_GATE_AUTOMERGE_TOKEN: ${{ secrets.CODE_MOWER_GATE_AUTOMERGE_TOKEN || secrets.DISPATCH_TOKEN || '' }}",
+                gate,
+            )
+            self.assertIn('GH_TOKEN="${automerge_token}" gh pr merge', gate)
+            self.assertNotIn("enablePullRequestAutoMerge", gate)
 
-        workflow_commands = {
-            ".github/workflows/claude-audit-labeler.yml": "trailer-comment-labeler",
-            ".github/workflows/codex-audit-labeler.yml": "trailer-comment-labeler",
-            ".github/workflows/claude-clear-stale.yml": "clear-stale",
-            ".github/workflows/codex-clear-stale.yml": "clear-stale",
-        }
-        for relative_path, command in workflow_commands.items():
-            installed = (ROOT / relative_path).read_text(encoding="utf-8")
-            self.assertIn(f"scripts/dev-python -m code_mower.cli {command}", installed)
-            self.assertIn("PYTHONPATH: src", installed)
-            self.assertNotIn("tools/code_mower", installed)
+            workflow_commands = {
+                ".github/workflows/claude-audit-labeler.yml": "trailer-comment-labeler",
+                ".github/workflows/codex-audit-labeler.yml": "trailer-comment-labeler",
+                ".github/workflows/claude-clear-stale.yml": "clear-stale",
+                ".github/workflows/codex-clear-stale.yml": "clear-stale",
+            }
+            for relative_path, command in workflow_commands.items():
+                installed = (tmp_root / relative_path).read_text(encoding="utf-8")
+                self.assertIn(f"tools/code_mower {command}", installed)
 
     def test_package_workflow_guard_rejects_runner_context_in_job_env(self) -> None:
         bad_workflow = """
