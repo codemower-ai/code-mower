@@ -3820,16 +3820,18 @@ class Reconciler:
             if (extra_lbls != set(snap.labels) or len(p2e_filt) != len(p2e)) and (not isinstance(bc := _compute_p2_cap_context(snap, label_set=set(snap.labels), blocked_head_lanes=blk_lanes, pub_blocked_lanes=pbl, exact_head_verdicts=ehv, p2_entries=p2e, require_changed_files=True, protected_paths=prot_p, has_test_integrity_approval=snap.owner_approved, trusted_audit_creators=self._trusted_audit_creators), tuple) or bc[0] != c[0]): return None  # noqa: E701
             return (c[0], tuple(blk_lanes), c[2], c[3], itcr, bsevs)
 
-        def _valid_logged_issue(desc: str, *, eval_obj: p2_cap.P2CapEvaluation, snap: PullRequestSnapshot, trusted: Sequence[str]) -> bool:
+        def _valid_logged_issue(ref: int | str | None, *, eval_obj: p2_cap.P2CapEvaluation, snap: PullRequestSnapshot, trusted: Sequence[str]) -> bool:
             if snap.repo_policy is None or (pfi := snap.repo_policy.p2_followup_issue) is None: return True  # noqa: E701
-            m_ref = re.search(r"\(logged to (?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#([1-9][0-9]*)\)", desc)
-            ref_num = int(m_ref.group(2)) if (m_ref is not None and (not m_ref.group(1) or m_ref.group(1).lower() == slug)) else None
+            m_ref = re.fullmatch(r"(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#([1-9][0-9]*)", ref.strip()) if isinstance(ref, str) else None
+            ref_num = ref if (type(ref) is int and ref > 0) else (int(m_ref.group(2)) if (m_ref is not None and (not m_ref.group(1) or m_ref.group(1).lower() == slug)) else None)
             return ref_num is not None and (type(pfi) is not int or ref_num == pfi) and self._client.verify_p2_followup_issue(slug, ref_num, pr_number=snap.pr_number, head_sha=snap.head_sha, remaining_finding_ids=eval_obj.remaining_finding_ids, trusted_authors=trusted)
         def _guard_graduated(snap: PullRequestSnapshot, pr_obj: Mapping[str, Any], v: GateVerdict) -> tuple[PullRequestSnapshot, GateVerdict]:
             if v.state != "success" or v.reasons != ("p2_round_limit_graduated",): return snap, v  # noqa: E701
             if (ctx := _resolve_p2_ctx(snap, pr_obj, check_lineage=is_pr_ops)) is None: return snap, GateVerdict(snap.repo, snap.pr_number, snap.head_sha, "failure", f"Audit blocked: P2 graduation rejected by builder lineage on {snap.head_sha[:7]}.", reasons=("audit_blocked",))  # noqa: E701
             bot_g = str(getattr(self._client, "status_creator_login", None) or snap.app_bot_login or "").strip().lower()
-            if not _valid_logged_issue(v.description, eval_obj=ctx[0], snap=snap, trusted=tuple(dict.fromkeys((*ctx[3], *([bot_g] if bot_g else []))))): return snap, GateVerdict(snap.repo, snap.pr_number, snap.head_sha, "pending", f"P2 cap {ctx[0].counted_rounds}/{ctx[0].limit} follow-up issue unavailable on {snap.head_sha[:7]}.", reasons=("p2_cap_followup_logging_required",))  # noqa: E701
+            trusted_g = tuple(dict.fromkeys((*ctx[3], *([bot_g] if bot_g else []))))
+            hit = policy_parity.find_winning_p2_graduation_marker(ctx[0], comments=snap.comments, pr_number=snap.pr_number, head_sha=snap.head_sha, trusted_authors=trusted_g, base_ref=snap.base_ref, base_sha=snap.base_sha, latest_base_change_at=snap.latest_base_change_at)
+            if hit is None or not _valid_logged_issue(hit[1], eval_obj=ctx[0], snap=snap, trusted=trusted_g): return snap, GateVerdict(snap.repo, snap.pr_number, snap.head_sha, "pending", f"P2 cap {ctx[0].counted_rounds}/{ctx[0].limit} follow-up issue unavailable on {snap.head_sha[:7]}.", reasons=("p2_cap_followup_logging_required",))  # noqa: E701
             return snap, v
         if is_graduated_verdict:
             try: g_snap, g_verdict = _guard_graduated(snapshot, confirmed_pr, verdict)  # noqa: E701
@@ -3882,9 +3884,10 @@ class Reconciler:
                 grad_key, issue_key = ("g", slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig), ("i", slug, snapshot.pr_number, snapshot.head_sha.lower(), norm_fids)
                 def _mem_put(k: Any, v: Any) -> None:
                     with self._policy_lock: self._p2_graduated_claims[k] = v; (self._p2_graduated_claims.popitem(last=False) if len(self._p2_graduated_claims) > 1024 else None)  # noqa: E701,E702
+                win_live = policy_parity.find_winning_p2_graduation_marker(p2_eval, comments=live_snap.comments, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, trusted_authors=trusted_live, base_ref=live_snap.base_ref, base_sha=live_snap.base_sha, latest_base_change_at=live_snap.latest_base_change_at)
                 def _grad_comment_live(cid: int) -> bool:
-                    if (c := self._client.get_issue_comment(slug, cid)) is None or (isinstance(iu := c.get("issue_url"), str) and iu.strip() and not iu.rstrip("/").endswith(f"/issues/{snapshot.pr_number}")): return False  # noqa: E701
-                    return (rv := policy_parity.resolve_p2_cap_verdict(p2_eval, comments=(c,), pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, protected_hits=(), independent_passed=("ok",), trusted_authors=trusted_live, base_ref=live_snap.base_ref, base_sha=live_snap.base_sha, latest_base_change_at=live_snap.latest_base_change_at)) is not None and rv[0] == "success" and _valid_logged_issue(rv[1], eval_obj=p2_eval, snap=live_snap, trusted=trusted_live)
+                    if (win_live is not None and win_live[0] is not None and cid <= win_live[0]) or (c := self._client.get_issue_comment(slug, cid)) is None or (isinstance(iu := c.get("issue_url"), str) and iu.strip() and not iu.rstrip("/").endswith(f"/issues/{snapshot.pr_number}")): return False  # noqa: E701
+                    return (hit := policy_parity.find_winning_p2_graduation_marker(p2_eval, comments=(c,), pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, trusted_authors=trusted_live, base_ref=live_snap.base_ref, base_sha=live_snap.base_sha, latest_base_change_at=live_snap.latest_base_change_at)) is not None and _valid_logged_issue(hit[1], eval_obj=p2_eval, snap=live_snap, trusted=trusted_live)
                 if store is None:
                     with self._policy_lock: mem_grad, mem_issue = self._p2_graduated_claims.get(grad_key), self._p2_graduated_claims.get(issue_key)  # noqa: E701
                     if mem_grad is not None and (((not is_graduated_verdict or mem_grad[0] == 0) and self._clock() < mem_grad[1]) or (mem_grad[0] > 0 and _grad_comment_live(mem_grad[0]))): (posted_graduation.append(True) if posted_graduation is not None else None); return live_snap, live_verdict  # noqa: E701,E702
@@ -3943,7 +3946,7 @@ class Reconciler:
                 pre_ctx = _resolve_p2_ctx(pre_post[0], pre_post[2], require_config_bi=True)
                 if pre_ctx is None or pre_ctx[0] != p2_eval or not self._client.verify_p2_followup_issue(slug, issue_number, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, remaining_finding_ids=pre_ctx[0].remaining_finding_ids, trusted_authors=trusted_live) or not _policy_ok():
                     _rel(); return _drift_event(pre_post[2])  # noqa: E702
-                if not pre_post[0].base_ref.strip() or not pre_post[0].base_sha.strip() or not _claim_ok(): _rel(); return pre_post[0], pre_post[1]  # noqa: E701,E702
+                if not pre_post[0].base_ref.strip() or not pre_post[0].base_sha.strip() or not _claim_ok(): _rel(); return pre_post[0], pp_v  # noqa: E701,E702
                 grad_comment_body = p2_graduation.format_p2_graduation_comment(pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, evaluation=pre_ctx[0], followup_issue_ref=f"#{issue_number}", base_ref=pre_post[0].base_ref.strip(), base_sha=pre_post[0].base_sha.strip())
                 try: posted = self._client.post_managed_issue_comment(slug, snapshot.pr_number, grad_comment_body, halt_on_forbidden=False, allow_retry=False)  # noqa: E701
                 except GitHubAPIError as exc:
@@ -3952,7 +3955,7 @@ class Reconciler:
                     raise
                 if (posted_login := str(((posted.get("user") or {}).get("login")) or "").strip().lower()) and posted_login != bot_login:
                     with self._policy_lock: self._p2_followup_identity_mismatch_repos.add(slug)  # noqa: E701
-                    _rel(); LOGGER.warning("Cloud Gate auto P2 follow-up halted for %s#%d: comment author %r != expected bot login %r", slug, snapshot.pr_number, posted_login, bot_login); return pre_post[0], pre_post[1]  # noqa: E702
+                    _rel(); LOGGER.warning("Cloud Gate auto P2 follow-up halted for %s#%d: comment author %r != expected bot login %r", slug, snapshot.pr_number, posted_login, bot_login); return pre_post[0], pp_v  # noqa: E702
                 cid = raw_cid if type(raw_cid := posted.get("id")) is int and raw_cid >= 1 else 1
                 if store is not None and claim_tok is not None: store.complete_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, claim_tok, issue_number, comment_id=cid, now=self._clock())  # noqa: E701
                 elif store is None: _mem_put(grad_key, (cid, self._clock() + 120.0))  # noqa: E701
