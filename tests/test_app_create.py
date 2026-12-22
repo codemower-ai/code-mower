@@ -22,12 +22,8 @@ def _test_rsa_pem() -> str:
         raise unittest.SkipTest("neither cryptography nor openssl is available for RS256 test key generation") from None
 _FAKE_SECRET, _FAKE_CLIENT_SECRET = "whsec-unit-test-" + "a1b2c3d4", "ghcs-unit-test-" + "z9y8x7w6"
 _RW_DOMAINS = json.dumps({"serviceDomains": [{"domain": "gate.example.com"}], "customDomains": []})
-
-
 def _conversion_payload(app_id: int = 987654) -> bytes:
     return json.dumps({"id": app_id, "slug": "code-mower-cloud-gate", "name": "Code Mower Cloud Gate", "html_url": "https://github.com/apps/code-mower-cloud-gate", "pem": _test_rsa_pem(), "webhook_secret": _FAKE_SECRET, "client_secret": _FAKE_CLIENT_SECRET}).encode("utf-8")
-
-
 class AppCreateTests(unittest.TestCase):
     def test_dry_run_manifest_schema_least_privilege_and_cloud_gate_env_parity(self) -> None:
         self.assertEqual(app_create.CREDENTIAL_ENV_KEYS, (github_app_cli.ENV_APP_ID, github_app_cli.ENV_APP_SLUG, github_app_cli.ENV_PRIVATE_KEY, github_app_cli.ENV_WEBHOOK_SIGNING_KEY))
@@ -75,11 +71,15 @@ class AppCreateTests(unittest.TestCase):
             # Missing RS256 signing backend (no cryptography and no openssl) fails closed BEFORE creating GitHub App.
             with mock.patch.dict("sys.modules", {"cryptography": None, "cryptography.hazmat": None, "cryptography.hazmat.primitives": None, "cryptography.hazmat.primitives.asymmetric": None}), mock.patch.object(app_create.shutil, "which", return_value=None):
                 self.assertRaisesRegex(app_create.AppCreateError, "RS256", app_create.run_app_create, webhook_url="https://gate.example.com/webhook", output=home / "no-crypto.env", apply=True, env={}, home=home)
+            with mock.patch.object(app_create.os, "name", "nt"):
+                self.assertRaisesRegex(app_create.AppCreateError, "POSIX", app_create.run_app_create, webhook_url="https://gate.example.com/webhook", output=home / "win.env", apply=True, env={}, home=home)
+                self.assertRaisesRegex(app_create.AppCreateError, "POSIX", app_create.load_cloud_gate_env, real_file)
             with mock.patch.object(app_create, "_verify_rs256_prereq"):
                 self.assertRaisesRegex(app_create.AppCreateError, "--force", app_create.run_app_create, webhook_url="https://gate.example.com/webhook", output=real_file, apply=True, env={}, home=home)
                 (real_dir := home / "realdir").mkdir(mode=0o700)
                 (sym_dir := home / "symdir").symlink_to(real_dir)
                 self.assertRaisesRegex(app_create.AppCreateError, "symlink", app_create.run_app_create, webhook_url="https://gate.example.com/webhook", output=sym_dir / "cloud-gate.env", apply=True, env={}, home=home)
+                self.assertRaisesRegex(app_create.AppCreateError, "symlink", app_create.load_cloud_gate_env, sym_dir / "cloud-gate.env", home=home)
                 self.assertRaisesRegex(app_create.AppCreateError, "refusing --sync-railway", app_create.run_app_create, webhook_url="https://gate.example.com/webhook", output=home / "a.env", sync_railway=True, railway_service="wrong", railway_env="production", apply=True, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, json.dumps({"serviceDomains": [{"domain": "other.up.railway.app"}]}), ""), env={}, home=home)
                 self.assertRaisesRegex(app_create.AppCreateError, "--force", app_create.run_app_create, webhook_url="https://gate.example.com/webhook", output=home / "a.env", sync_railway=True, railway_service="cloud-gate", railway_env="production", apply=True, run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, _RW_DOMAINS if a[:3] == ["railway", "domain", "list"] else json.dumps({"CODE_MOWER_GITHUB_APP_ID": ""}), ""), env={}, home=home)
                 for k, v in (("CODE_MOWER_GITHUB_APP_PRIVATE_KEY_FILE", "/run/secrets/k.pem"), ("CODE_MOWER_GITHUB_APP_INSTALLATION_ID", "42"), ("CODE_MOWER_GITHUB_APP_INSTALLATION_IDS", "42,43")):
@@ -161,7 +161,10 @@ class AppCreateTests(unittest.TestCase):
             try:
                 self.assertRaisesRegex(app_create.AppCreateError, "timed out", app_create._await_manifest_callback, port=0, name="Test", webhook_url="https://gate.example.com/webhook", org=None, state="st", profile="shadow", allow_checks_write=False, allow_contents_read=False, allow_auto_merge=False, no_browser=False, timeout=0.15, open_browser=lambda _u: hang_ev.wait(5.0), on_ready=None)
             finally: hang_ev.set()  # noqa: E701
-            # Post-conversion env write failure returns structured error report with App metadata and zero secrets.
+            # Conversion failure and post-conversion env write failure both return structured reports with recovery URLs and zero secrets.
+            with mock.patch.object(app_create, "_await_manifest_callback", return_value=("code9", manifest, 9999)):
+                cf_rep = app_create.run_app_create(webhook_url="https://gate.example.com/webhook", org="acme-org", output=home / "fail-conv.env", apply=True, http_post=lambda _u, _h, _t: (502, b"", None), env=path_env, home=home)
+            self.assertTrue(not cf_rep["ok"] and not cf_rep["env_written"] and "github.com/organizations/acme-org/settings/apps" in cf_rep["remediation"])
             with mock.patch.object(app_create, "_await_manifest_callback", return_value=("code9", manifest, 9999)), mock.patch.object(app_create, "write_cloud_gate_env_atomic", side_effect=app_create.AppCreateError("disk full")):
                 wf_rep = app_create.run_app_create(webhook_url="https://gate.example.com/webhook", output=home / "fail-write.env", apply=True, http_post=lambda _u, _h, _t: (201, _conversion_payload(77), None), env=path_env, home=home)
             self.assertTrue(not wf_rep["ok"] and wf_rep["app_created"] and not wf_rep["env_written"] and wf_rep["app"]["app_id"] == 77 and "github.com/apps/code-mower-cloud-gate" in wf_rep["remediation"] and _FAKE_SECRET not in json.dumps(wf_rep))
@@ -182,7 +185,4 @@ class AppCreateTests(unittest.TestCase):
                 self.assertEqual((rc, parsed["action"], parsed["ok"], parsed["dry_run"]), (0, "app.create", True, True))
                 with redirect_stderr(err := io.StringIO()): rc_bad = cli.main(["app", "create", "--webhook-url", "https://[::1/bad"])  # noqa: E701
                 self.assertEqual(rc_bad, 1); self.assertIn("malformed", err.getvalue())  # noqa: E702
-
-
-if __name__ == "__main__":
-    unittest.main()
+if __name__ == "__main__": unittest.main()  # noqa: E701
