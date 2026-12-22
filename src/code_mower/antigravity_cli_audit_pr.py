@@ -1203,11 +1203,15 @@ def main(argv: list[str] | None = None) -> int:
             resolved_base_ref = resolved_base_ref or (f"origin/{base_branch}" if base_branch else gemini_cli_audit_pr.DEFAULT_BASE_REF)
             if publication_mode != "none":
                 from code_mower import config as cm_config, policy_profiles as cm_policy_profiles
-                from code_mower.provider_runners import pr_worktree
-                if not base_sha:
-                    raise ValueError("GitHub pull request response did not include base.sha")
-                verified_base = pr_worktree.fetch_base_ref_sha(resolved_repo_path, resolved_base_ref, expected_base_sha=base_sha, expected_base_ref=base_branch or None)
-                if verified_base.lower() != base_sha.lower():
+                from code_mower.provider_runners import github_pr, pr_worktree
+                if not pr_worktree.is_safe_branch_ref(base_branch) or not base_sha:
+                    raise ValueError("GitHub pull request response did not include a valid base.ref and base.sha")
+                allowed_base_refs = {base_branch, f"origin/{base_branch}", f"refs/remotes/origin/{base_branch}", f"refs/heads/{base_branch}"}
+                if args.base_ref is not None and args.base_ref.strip() not in allowed_base_refs:
+                    raise ValueError(f"--base-ref {args.base_ref!r} does not match PR base branch {base_branch!r}")
+                verified_base = pr_worktree.fetch_base_ref_sha(resolved_repo_path, f"origin/{base_branch}", expected_base_sha=base_sha, expected_base_ref=base_branch, revalidate_base_sha=lambda: github_pr.fetch_branch_head_sha(args.repo, base_branch, token=token))
+                live_base_sha = github_pr.fetch_branch_head_sha(args.repo, base_branch, token=token) if verified_base.lower() != base_sha.lower() else None
+                if not pr_worktree.verify_base_sha_is_ancestor(resolved_repo_path, base_sha, verified_base, authoritative_base_sha=live_base_sha):
                     raise ValueError(f"local base revision {verified_base} does not match PR base SHA {base_sha}")
                 resolved_base_ref = verified_base
                 run_git = lambda rp, a: pr_worktree.run_git_text(rp, a)  # noqa: E731

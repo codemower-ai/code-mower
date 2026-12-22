@@ -16,8 +16,10 @@ from code_mower.provider_runners.pr_worktree import (
     fetch_pr_head_sha_or_raise,
     fetch_pr_head_sha_unless_local_matches,
     fetch_pr_head_unless_local_matches,
+    is_safe_branch_ref,
     remove_worktree,
     run_git_text,
+    verify_base_sha_is_ancestor,
 )
 
 
@@ -370,6 +372,42 @@ class ProviderRunnersPrWorktreeTests(unittest.TestCase):
 
         self.assertFalse(worktree_path.exists())
         self.assertFalse(parent.exists())
+
+    def test_verify_base_sha_is_ancestor_accepts_exact_and_ancestor_and_fails_closed(self) -> None:
+        _remote, checkout, base_sha, pr_sha = self._make_remote_and_checkout()
+        subprocess.run(["git", "checkout", "-q", "main"], cwd=checkout, check=True)
+        (checkout / "README.md").write_text("base\nmain-advanced\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=checkout, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "advance main"], cwd=checkout, check=True)
+        new_base_sha = run_git_text(checkout, ["rev-parse", "HEAD"]).strip()
+        tree_sha = run_git_text(checkout, ["rev-parse", f"{base_sha}^{{tree}}"]).strip()
+        subprocess.run(["git", "tag", "-a", "v-ann", "-m", "annotated tag", base_sha], cwd=checkout, check=True)
+        tag_sha = run_git_text(checkout, ["rev-parse", "refs/tags/v-ann"]).strip()
+
+        # Exact match (case-insensitive) and strict ancestor both pass.
+        self.assertTrue(verify_base_sha_is_ancestor(checkout, base_sha.upper(), base_sha))
+        self.assertTrue(verify_base_sha_is_ancestor(checkout, base_sha, new_base_sha, authoritative_base_sha=new_base_sha))
+        # Unverified descendant that differs from authoritative GitHub branch head fails closed.
+        self.assertFalse(verify_base_sha_is_ancestor(checkout, base_sha, new_base_sha, authoritative_base_sha=base_sha))
+        # Valid Git branch names (including +, @, =, leading _) are accepted; unsafe refs fail closed.
+        for valid_ref in ("main", "release/v1.0+hotfix", "_internal", "feat@v2", "release/2026=q4"):
+            self.assertTrue(is_safe_branch_ref(valid_ref), valid_ref)
+        for bad_ref in ("", "HEAD", "-bad", "../main", "a/.hidden", "a/b.lock", "feat~1", "refs/pull/1/head", base_sha):
+            self.assertFalse(is_safe_branch_ref(bad_ref), bad_ref)
+        # Stale local base behind PR base SHA, diverged branch, unknown SHA, non-commit objects, and malformed inputs fail closed.
+        for expected, fetched in (
+            (new_base_sha, base_sha),
+            (pr_sha, new_base_sha),
+            ("f" * 40, new_base_sha),
+            (base_sha, "e" * 40),
+            (tree_sha, new_base_sha),
+            (tag_sha, new_base_sha),
+            ("--all", new_base_sha),
+            (base_sha[:12], new_base_sha),
+            ("", new_base_sha),
+        ):
+            with self.subTest(expected=expected, fetched=fetched):
+                self.assertFalse(verify_base_sha_is_ancestor(checkout, expected, fetched))
 
 
 if __name__ == "__main__":

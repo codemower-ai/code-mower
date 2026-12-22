@@ -237,6 +237,30 @@ class AntigravityPublicationWiringTests(unittest.TestCase):
             reusable_gate = next(e for e in reusable_plan.data["generated_files"] if e["path"] == ".github/workflows/code-mower-gate.yml")
             self.assertEqual(reusable_gate["source"], "thin-reusable-gate-caller")
 
+    def test_publication_rejects_mismatched_base_ref_and_missing_pr_base_ref(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "repo"
+            repo_dir.mkdir()
+            senv = {"CODE_MOWER_AUDIT_STAGE_PATH": str(Path(tmp) / "stage.json")}
+            for label, pr_base, extra_args, err_pat in (
+                ("descendant_custom_base_ref", {"ref": "main", "sha": BASE_SHA}, ["--base-ref", "origin/untrusted-descendant"], "does not match PR base branch"),
+                ("missing_pr_base_ref", {"ref": "", "sha": BASE_SHA}, [], "valid base.ref and base.sha"),
+            ):
+                with self.subTest(case=label):
+                    stderr_buf = io.StringIO()
+                    with mock.patch.dict(os.environ, senv, clear=False), mock.patch.object(ag_pr.gemini_cli_audit_pr, "fetch_pull_request", return_value={"base": pr_base}), mock.patch.object(ag_pr, "run_antigravity_cli_audit") as mock_run, mock.patch.object(ag_pr._pr, "validate_repo_path_for_wrapper"), mock.patch.object(ag_pr._pr, "resolve_github_token_from_stdin_or_env", return_value="tok-123"), mock.patch("sys.stderr", stderr_buf):
+                        rc = ag_pr.main(["--read-token-from-stdin", "--repo", "owner/repo", "--pr", "42", "--repo-paths", f"owner/repo:{repo_dir}", *extra_args])
+                    self.assertEqual(rc, 1)
+                    self.assertIn(err_pat, stderr_buf.getvalue())
+                    mock_run.assert_not_called()
+            # Unverified fetched descendant (differs from authoritative GitHub branch head) fails closed.
+            stderr_desc = io.StringIO()
+            desc_sha = "d" * 40
+            with mock.patch.dict(os.environ, senv, clear=False), mock.patch.object(ag_pr.gemini_cli_audit_pr, "fetch_pull_request", return_value={"base": {"ref": "main", "sha": BASE_SHA}}), mock.patch("code_mower.provider_runners.pr_worktree.fetch_base_ref_sha", return_value=desc_sha), mock.patch("code_mower.provider_runners.github_pr.fetch_branch_head_sha", return_value=BASE_SHA), mock.patch.object(ag_pr, "run_antigravity_cli_audit") as mock_run_desc, mock.patch.object(ag_pr._pr, "validate_repo_path_for_wrapper"), mock.patch.object(ag_pr._pr, "resolve_github_token_from_stdin_or_env", return_value="tok-123"), mock.patch("sys.stderr", stderr_desc):
+                self.assertEqual(ag_pr.main(["--read-token-from-stdin", "--repo", "owner/repo", "--pr", "42", "--repo-paths", f"owner/repo:{repo_dir}"]), 1)
+            self.assertIn("does not match PR base SHA", stderr_desc.getvalue())
+            mock_run_desc.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
