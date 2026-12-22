@@ -359,4 +359,111 @@ class WorkerDaemonTests(unittest.TestCase):
             with mock.patch.object(worker.subprocess, "run", side_effect=subprocess.CalledProcessError(128, ["git"], stderr=f"fatal: bad auth {clone_tok}")), worker._authenticated_pr_worktree_git(fake_pw, root, token=clone_tok, gh_config_dir=None), self.assertRaises(subprocess.CalledProcessError) as git_err:
                 fake_pw.run_git(root, ["fetch", "origin", "main"])
             self.assertTrue(clone_tok not in str(git_err.exception.stderr) and "[REDACTED]" in str(git_err.exception.stderr))
+
+    def test_exec_lane_job_behind_main_base_sha_policy_and_fail_closed(self) -> None:
+        from unittest import mock
+        from code_mower import claude_audit_pr, codex_audit_pr
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote, _ = _create_remote_bare_repo(root, pr_number=71)
+            seed = root / "seed"
+            pol = seed / ".code-mower" / "policy.yml"
+            pol.parent.mkdir(parents=True, exist_ok=True)
+            pol.write_text("version: 2\npreset: solo\n", encoding="utf-8")
+            _git(seed, "add", ".code-mower/policy.yml"); _git(seed, "commit", "-m", "main solo policy"); _git(seed, "push", "origin", "HEAD:refs/heads/main")  # noqa: E702
+            old_base_sha = _git(seed, "rev-parse", "HEAD")
+            # Open PR #71 from old_base_sha.
+            _git(seed, "checkout", "-b", "pr-71", old_base_sha)
+            (seed / "pr_only.txt").write_text("pr change\n", encoding="utf-8")
+            _git(seed, "add", "pr_only.txt"); _git(seed, "commit", "-m", "pr change"); _git(seed, "push", "origin", "HEAD:refs/pull/71/head")  # noqa: E702
+            pr_head_sha = _git(seed, "rev-parse", "HEAD")
+            # Advance main to tighten policy to team (P0/P1/P2 blockers) so PR #71 is behind main.
+            _git(seed, "checkout", "main")
+            pol.write_text("version: 2\npreset: team\n", encoding="utf-8")
+            (seed / "main_only.txt").write_text("merged on main\n", encoding="utf-8")
+            _git(seed, "add", ".code-mower/policy.yml", "main_only.txt"); _git(seed, "commit", "-m", "main team policy"); _git(seed, "push", "origin", "HEAD:refs/heads/main")  # noqa: E702
+            new_base_sha = _git(seed, "rev-parse", "HEAD")
+            # Create a diverged commit not in origin/main ancestry.
+            _git(seed, "checkout", "-b", "diverged-base", old_base_sha)
+            (seed / "diverged.txt").write_text("diverged\n", encoding="utf-8")
+            _git(seed, "add", "diverged.txt"); _git(seed, "commit", "-m", "diverged base")  # noqa: E702
+            diverged_sha = _git(seed, "rev-parse", "HEAD")
+            _git(seed, "push", "origin", f"{diverged_sha}:refs/heads/diverged-base")
+            mirrors = worker.BareMirrorManager(root / "mirrors", url_builder=lambda _r: remote.as_uri())
+            with mirrors.checkout("acme/demo", pr_number=71, head_sha=pr_head_sha, worktree_root=root) as wt:
+                captured: list[tuple[str, Any]] = []
+                def _fake_codex(cfg: Any, repo: str, pr_n: int) -> Any:
+                    captured.append(("codex", cfg))
+                    return type("_R", (), {"repo": repo, "pr_number": pr_n, "head_sha_start": pr_head_sha, "head_sha_end": pr_head_sha, "verdict": "PASS", "parsed": None})()
+                def _fake_claude(cfg: Any, repo: str, pr_n: int) -> Any:
+                    captured.append(("claude", cfg))
+                    return type("_R", (), {"repo": repo, "pr_number": pr_n, "head_sha_start": pr_head_sha, "head_sha_end": pr_head_sha, "verdict": "PASS", "parsed": None})()
+                def _fake_agy(**kw: Any) -> dict[str, Any]:
+                    captured.append(("antigravity", kw))
+                    return {"repo": "acme/demo", "pr_number": 71, "head_sha": pr_head_sha, "head_sha_end": pr_head_sha, "returncode": 0, "diagnostics": {"diff_truncated": False}, "verdict": {"verdict": "blocked", "summary": "p2", "findings": [{"severity": "P2", "title": "Need check", "file": "pr_only.txt", "line": 1}], "parse_failed": False}}
+                # 1. Exact match (base.sha == new_base_sha) succeeds.
+                exact_meta = {"base": {"ref": "main", "sha": new_base_sha, "repo": {"default_branch": "main"}}, "head": {"sha": pr_head_sha}}
+                with mock.patch("code_mower.provider_runners.github_pr.fetch_pull_request", return_value=exact_meta), mock.patch("code_mower.provider_runners.github_pr.fetch_branch_head_sha", return_value=new_base_sha), mock.patch.object(codex_audit_pr, "audit_pr", side_effect=_fake_codex):
+                    self.assertEqual(worker._exec_lane_job_with_token("codex", token="tok-123", gh_cfg=None, repo="acme/demo", pr_number=71, head_sha=pr_head_sha, repo_path=wt, verdict_out=root / "v-exact.json"), 0)
+                self.assertEqual((captured[-1][1].policy_profile, captured[-1][1].blocker_severities), ("team", frozenset({"P0", "P1", "P2"})))
+                # 2. Behind-main PR (old_base_sha is strict ancestor of origin/main new_base_sha): succeeds and reads trusted policy from latest origin/main (team / P2), NOT stale solo old_base_sha.
+                behind_meta = {"base": {"ref": "main", "sha": old_base_sha, "repo": {"default_branch": "main"}}, "head": {"sha": pr_head_sha}}
+                _git(wt, "update-ref", "refs/remotes/origin/main", old_base_sha)  # Even when local origin/main starts stale at old_base_sha, revalidation triggers fetch to new_base_sha.
+                with mock.patch("code_mower.provider_runners.github_pr.fetch_pull_request", return_value=behind_meta), mock.patch("code_mower.provider_runners.github_pr.fetch_branch_head_sha", return_value=new_base_sha), mock.patch.object(codex_audit_pr, "audit_pr", side_effect=_fake_codex), mock.patch.object(claude_audit_pr, "audit_pr", side_effect=_fake_claude), mock.patch("code_mower.antigravity_cli_audit_pr.run_antigravity_cli_audit", side_effect=_fake_agy):
+                    for lane in ("codex", "claude", "antigravity"):
+                        out_p = root / f"v-{lane}.json"
+                        self.assertEqual(worker._exec_lane_job_with_token(lane, token="tok-123", gh_cfg=None, repo="acme/demo", pr_number=71, head_sha=pr_head_sha, repo_path=wt, verdict_out=out_p), 0)
+                self.assertEqual([(c[0], c[1].base_ref, c[1].verified_base_sha, c[1].policy_profile, c[1].blocker_severities) for c in captured[-3:-1]], [("codex", "origin/main", new_base_sha, "team", frozenset({"P0", "P1", "P2"})), ("claude", "origin/main", new_base_sha, "team", frozenset({"P0", "P1", "P2"}))])
+                self.assertEqual(captured[-1][1]["base_ref"], new_base_sha)
+                # Antigravity P2 finding is BLOCKED under latest origin/main team policy (would have been PASS under stale solo old_base_sha).
+                self.assertEqual(json.loads((root / "v-antigravity.json").read_text(encoding="utf-8"))["verdict"], "BLOCKED")
+                # Pinned verified_base succeeds when live target still equals new_base_sha (diffing ONLY pr_only.txt), and fails closed if live target moves or PR base diverges/retargets.
+                diff_ctx = claude_audit_pr._build_diff_context(wt, 71, new_base_sha, 180_000, pr_head_sha, expected_base_sha=old_base_sha, expected_base_ref="main", revalidate_base_sha=lambda: new_base_sha, allow_verified_local_sha=True)
+                self.assertEqual((diff_ctx.fetched_base_ref, diff_ctx.changed_files), (new_base_sha, ("pr_only.txt",)))
+                self.assertEqual(codex_audit_pr._fetch_base_ref(wt, new_base_sha, expected_base_sha=old_base_sha, expected_base_ref="main", revalidate_base_sha=lambda: new_base_sha, allow_verified_local_sha=True), new_base_sha)
+                _git(seed, "checkout", "main")
+                (seed / "later_main.txt").write_text("later commit on main\n", encoding="utf-8")
+                _git(seed, "add", "later_main.txt"); _git(seed, "commit", "-m", "later main commit"); _git(seed, "push", "origin", "HEAD:refs/heads/main")  # noqa: E702
+                later_main_sha = _git(seed, "rev-parse", "HEAD")
+                with self.assertRaises(ValueError):
+                    claude_audit_pr._build_diff_context(wt, 71, new_base_sha, 180_000, pr_head_sha, expected_base_sha=old_base_sha, expected_base_ref="main", revalidate_base_sha=lambda: later_main_sha, allow_verified_local_sha=True)
+                with self.assertRaises(ValueError):
+                    codex_audit_pr._fetch_base_ref(wt, new_base_sha, expected_base_sha=old_base_sha, expected_base_ref="main", revalidate_base_sha=lambda: later_main_sha, allow_verified_local_sha=True)
+                with self.assertRaises(ValueError):
+                    claude_audit_pr._build_diff_context(wt, 71, new_base_sha, 180_000, pr_head_sha, expected_base_sha=diverged_sha, expected_base_ref="main", allow_verified_local_sha=True)
+                with self.assertRaises(ValueError):
+                    codex_audit_pr._fetch_base_ref(wt, new_base_sha, expected_base_sha=diverged_sha, expected_base_ref="main", allow_verified_local_sha=True)
+                # Retargeting PR base branch (main -> release/1.0 with an ancestor base.sha) fails closed in both codex_audit_pr and claude_audit_pr.
+                retargeted_meta = {"number": 71, "title": "t", "state": "open", "base": {"ref": "release/1.0", "sha": old_base_sha, "repo": {"default_branch": "main"}}, "head": {"sha": pr_head_sha}}
+                with mock.patch.object(codex_audit_pr, "preflight_codex_cli", return_value="0.0.0"), mock.patch.object(codex_audit_pr, "fetch_pull_request", return_value=retargeted_meta), mock.patch.object(codex_audit_pr, "_fetch_pr_head"):
+                    with self.assertRaisesRegex(ValueError, "does not match verified base ref"):
+                        codex_audit_pr.audit_pr(codex_audit_pr.AuditConfig(github_token="tok-123", repo_paths={"acme/demo": wt}, base_ref="origin/main", verified_base_sha=new_base_sha, disable_venv=True, dry_run=True), "acme/demo", 71)
+                with mock.patch.object(claude_audit_pr, "fetch_pull_request", return_value=retargeted_meta):
+                    with self.assertRaisesRegex(ValueError, "does not match verified base ref"):
+                        claude_audit_pr.audit_pr(claude_audit_pr.ClaudeAuditConfig(github_token="tok-123", repo_paths={"acme/demo": wt}, base_ref="origin/main", verified_base_sha=new_base_sha, dry_run=True), "acme/demo", 71)
+                # 3. Fail closed when live branch head is unavailable, local base is behind PR base SHA, stale fallback matches old base.sha while live branch advanced, diverged/force-pushed, unverified descendant, or unknown.
+                for unavailable_live in (None, ""):
+                    with self.subTest(unavailable_live=unavailable_live):
+                        with mock.patch("code_mower.provider_runners.github_pr.fetch_pull_request", return_value=exact_meta), mock.patch("code_mower.provider_runners.github_pr.fetch_branch_head_sha", return_value=unavailable_live):
+                            with self.assertRaisesRegex(worker.WorkerError, "GitHub base branch head SHA unavailable"):
+                                worker._exec_lane_job_with_token("codex", token="tok-123", gh_cfg=None, repo="acme/demo", pr_number=71, head_sha=pr_head_sha, repo_path=wt, verdict_out=root / "v-unavail.json")
+                for label, mock_base_sha, mock_fetched, mock_live in (
+                    ("stale_local_behind_pr_base", new_base_sha, old_base_sha, old_base_sha),
+                    ("stale_fallback_matches_old_base_sha_behind_live", old_base_sha, old_base_sha, new_base_sha),
+                    ("diverged_force_pushed", diverged_sha, new_base_sha, new_base_sha),
+                    ("unverified_local_descendant", old_base_sha, new_base_sha, old_base_sha),
+                    ("unknown_spoofed_base", "d" * 40, new_base_sha, new_base_sha),
+                ):
+                    with self.subTest(case=label):
+                        bad_meta = {"base": {"ref": "main", "sha": mock_base_sha, "repo": {"default_branch": "main"}}, "head": {"sha": pr_head_sha}}
+                        with mock.patch("code_mower.provider_runners.github_pr.fetch_pull_request", return_value=bad_meta), mock.patch("code_mower.provider_runners.github_pr.fetch_branch_head_sha", return_value=mock_live), mock.patch("code_mower.provider_runners.pr_worktree.fetch_base_ref_sha", return_value=mock_fetched):
+                            with self.assertRaisesRegex(worker.WorkerError, "local base revision does not match PR base SHA"):
+                                worker._exec_lane_job_with_token("codex", token="tok-123", gh_cfg=None, repo="acme/demo", pr_number=71, head_sha=pr_head_sha, repo_path=wt, verdict_out=root / f"v-{label}.json")
+                # 4. Missing, padded, prefixed, or unsafe PR base.ref fails closed without normalizing or falling back to origin/main.
+                for bad_ref in ("", " main ", "refs/heads/main", "HEAD", "refs/pull/71/head", "../main", old_base_sha):
+                    with self.subTest(bad_ref=bad_ref):
+                        missing_ref_meta = {"base": {"ref": bad_ref, "sha": old_base_sha, "repo": {"default_branch": "main"}}, "head": {"sha": pr_head_sha}}
+                        with mock.patch("code_mower.provider_runners.github_pr.fetch_pull_request", return_value=missing_ref_meta):
+                            with self.assertRaisesRegex(worker.WorkerError, "valid base.ref and base.sha"):
+                                worker._exec_lane_job_with_token("codex", token="tok-123", gh_cfg=None, repo="acme/demo", pr_number=71, head_sha=pr_head_sha, repo_path=wt, verdict_out=root / "v-bad-ref.json")
 if __name__ == "__main__": unittest.main()  # noqa: E701
