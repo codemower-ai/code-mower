@@ -459,8 +459,8 @@ class WorkerDaemonTests(unittest.TestCase):
                         with mock.patch("code_mower.provider_runners.github_pr.fetch_pull_request", return_value=bad_meta), mock.patch("code_mower.provider_runners.github_pr.fetch_branch_head_sha", return_value=mock_live), mock.patch("code_mower.provider_runners.pr_worktree.fetch_base_ref_sha", return_value=mock_fetched):
                             with self.assertRaisesRegex(worker.WorkerError, "local base revision does not match PR base SHA"):
                                 worker._exec_lane_job_with_token("codex", token="tok-123", gh_cfg=None, repo="acme/demo", pr_number=71, head_sha=pr_head_sha, repo_path=wt, verdict_out=root / f"v-{label}.json")
-                # 4. Missing or unsafe PR base.ref fails closed instead of falling back to origin/main.
-                for bad_ref in ("", "HEAD", "refs/pull/71/head", "../main", old_base_sha):
+                # 4. Missing, padded, prefixed, or unsafe PR base.ref fails closed without normalizing or falling back to origin/main.
+                for bad_ref in ("", " main ", "refs/heads/main", "HEAD", "refs/pull/71/head", "../main", old_base_sha):
                     with self.subTest(bad_ref=bad_ref):
                         missing_ref_meta = {"base": {"ref": bad_ref, "sha": old_base_sha, "repo": {"default_branch": "main"}}, "head": {"sha": pr_head_sha}}
                         with mock.patch("code_mower.provider_runners.github_pr.fetch_pull_request", return_value=missing_ref_meta):

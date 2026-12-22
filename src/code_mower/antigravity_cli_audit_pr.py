@@ -1198,14 +1198,16 @@ def main(argv: list[str] | None = None) -> int:
         if resolved_repo_path is not None and not (args.historical_calibration or args.allow_historical_head):
             pr_meta = gemini_cli_audit_pr.fetch_pull_request(args.repo, args.pr, token=token)
             pr_base = pr_meta.get("base") if isinstance(pr_meta, Mapping) else None
-            base_branch = str((pr_base or {}).get("ref") or "").strip() if isinstance(pr_base, Mapping) else ""
+            raw_base_branch = pr_base.get("ref") if isinstance(pr_base, Mapping) else None
+            base_branch = raw_base_branch.strip() if isinstance(raw_base_branch, str) else ""
             base_sha = str((pr_base or {}).get("sha") or "").strip() if isinstance(pr_base, Mapping) else ""
             resolved_base_ref = resolved_base_ref or (f"origin/{base_branch}" if base_branch else gemini_cli_audit_pr.DEFAULT_BASE_REF)
             if publication_mode != "none":
                 from code_mower import config as cm_config, policy_profiles as cm_policy_profiles
                 from code_mower.provider_runners import github_pr, pr_worktree
-                if not pr_worktree.is_safe_branch_ref(base_branch) or not base_sha:
+                if not pr_worktree.is_safe_branch_ref(raw_base_branch) or not base_sha:
                     raise ValueError("GitHub pull request response did not include a valid base.ref and base.sha")
+                base_branch = str(raw_base_branch)
                 allowed_base_refs = {base_branch, f"origin/{base_branch}", f"refs/remotes/origin/{base_branch}", f"refs/heads/{base_branch}"}
                 if args.base_ref is not None and args.base_ref.strip() not in allowed_base_refs:
                     raise ValueError(f"--base-ref {args.base_ref!r} does not match PR base branch {base_branch!r}")

@@ -516,8 +516,10 @@ def _exec_lane_job_with_token(canonical: str, *, token: str, gh_cfg: str | None,
     from .provider_runners import github_pr, pr_worktree
     pr_meta = github_pr.fetch_pull_request(repo, pr_number, token=token)
     pr_base = pr_meta.get("base") if isinstance(pr_meta, Mapping) else {}
-    base_branch, base_sha = str((pr_base or {}).get("ref") or "").strip(), str((pr_base or {}).get("sha") or "").strip()
-    _req(pr_worktree.is_safe_branch_ref(base_branch) and bool(base_sha), "GitHub pull request response did not include a valid base.ref and base.sha")
+    raw_base_branch = pr_base.get("ref") if isinstance(pr_base, Mapping) else None
+    base_sha = str(pr_base.get("sha") or "").strip() if isinstance(pr_base, Mapping) else ""
+    _req(pr_worktree.is_safe_branch_ref(raw_base_branch) and bool(base_sha), "GitHub pull request response did not include a valid base.ref and base.sha")
+    base_branch = str(raw_base_branch)
     base_ref_name = f"origin/{base_branch}"
     live_base_sha = github_pr.fetch_branch_head_sha(repo, base_branch, token=token)
     _req(isinstance(live_base_sha, str) and bool(_SHA40_RE.fullmatch(live_base_sha.strip().lower())), "GitHub base branch head SHA unavailable")

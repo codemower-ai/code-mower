@@ -245,6 +245,8 @@ class AntigravityPublicationWiringTests(unittest.TestCase):
             for label, pr_base, extra_args, err_pat in (
                 ("descendant_custom_base_ref", {"ref": "main", "sha": BASE_SHA}, ["--base-ref", "origin/untrusted-descendant"], "does not match PR base branch"),
                 ("missing_pr_base_ref", {"ref": "", "sha": BASE_SHA}, [], "valid base.ref and base.sha"),
+                ("padded_pr_base_ref", {"ref": " main ", "sha": BASE_SHA}, [], "valid base.ref and base.sha"),
+                ("prefixed_pr_base_ref", {"ref": "refs/heads/main", "sha": BASE_SHA}, [], "valid base.ref and base.sha"),
             ):
                 with self.subTest(case=label):
                     stderr_buf = io.StringIO()
