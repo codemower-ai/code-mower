@@ -534,13 +534,15 @@ class PolicyParityTests(unittest.TestCase):
         js_ok = _dec(904, "triage-bot", {"id": "D-2", "scope": "finding", "finding_id": FID_A, "by": "owner", "head_sha": head})
         two_blk = _mk_cr(findings=[f6[0], {"finding_id": FID_B, "severity": "P1", "file": "src/b.py", "line": 8, "title": "Second blocker"}])
         ev = lambda s: default_metadata_gate_evaluator(s, trusted_audit_app_slugs=("code-mower-app",))  # noqa: E731
-        solo_pol = policy_parity.parse_repo_policy_text("version: 2\npreset: solo\n")
+        solo_pol = policy_parity.parse_repo_policy_text("version: 1\naudit:\n  policy_profile: solo\n  path_profile_rules:\n    billing/: team\n")
+        no_prof_pol = policy_parity.parse_repo_policy_text("version: 1\naudit:\n  blocker_severities: [P0, P1]\n  path_profile_rules:\n    billing/: team\n")
         solo_cr = _mk_cr(findings=[{"finding_id": FID_A, "severity": "P1", "file": "src/a.py", "line": 4, "title": "Real P1 blocker"}, {"finding_id": "F2", "severity": "P2", "file": "src/a.py", "line": 9, "title": "Advisory P2 on solo"}])
-        solo_snap = PullRequestSnapshot(repo="acme/widget", repo_id=101, pr_number=10, head_sha=head, state="open", draft=False, author="builder-bot", labels=("builder:antigravity", "codex-audit-blocked"), head_ref="antigravity/fix", base_ref="main", updated_at="2026-12-14T00:00:00Z", default_branch="main", changed_files=("src/a.py",), check_runs=(CI_OK, solo_cr), comments=(js_ok,), decision_authorities=("triage-bot",), owner_logins=("repo-owner",), repo_policy=solo_pol)
-        solo_nondef = PullRequestSnapshot(repo="acme/widget", repo_id=101, pr_number=10, head_sha=head, state="open", draft=False, author="builder-bot", labels=("builder:antigravity", "codex-audit-blocked"), head_ref="antigravity/fix", base_ref="release/1.0", updated_at="2026-12-14T00:00:00Z", default_branch="main", changed_files=("src/a.py",), check_runs=(CI_OK, solo_cr), comments=(js_ok,), decision_authorities=("triage-bot",), owner_logins=("repo-owner",), repo_policy=solo_pol)
+        solo_pub_c, solo_pub_r, _ = _make_pub_comment(repo_id=101, repo="acme/widget", pr_number=10, head_sha=head, lane="codex", verdict="BLOCKED", run_id=509, comment_id=959, created_at=1_797_206_640, findings=[{"finding_id": FID_A, "severity": "P1", "file": "src/a.py", "line": 4, "title": "Real P1 blocker"}, {"finding_id": FID_B, "severity": "P2", "file": "src/a.py", "line": 9, "title": "Advisory P2 on solo"}])
+        _mk_solo = lambda files=("src/a.py",), bref="main", runs=(solo_cr,), comms=(js_ok,), pruns=None, pol=solo_pol: PullRequestSnapshot(repo="acme/widget", repo_id=101, pr_number=10, head_sha=head, state="open", draft=False, author="builder-bot", labels=("builder:antigravity", "codex-audit-blocked"), head_ref="antigravity/fix", base_ref=bref, updated_at="2026-12-14T00:00:00Z", default_branch="main", changed_files=files, check_runs=(CI_OK, *runs), comments=comms, publication_runs=pruns or {}, actions_read_enabled=bool(pruns), decision_authorities=("triage-bot",), owner_logins=("repo-owner",), repo_policy=pol)  # noqa: E731
         self.assertEqual((
             ev(_snap((cr5,), (kv_ok,))).state, ev(_snap((cr6,), (js_ok,))).state, ev(_snap((cr6_hint,), (kv_ok,))).state,
-            ev(solo_snap).state, ev(solo_nondef).reasons,
+            ev(_mk_solo()).state, ev(_mk_solo(files=("billing/pay.py",))).reasons, ev(_mk_solo(bref="release/1.0")).reasons, ev(_mk_solo(pol=no_prof_pol)).reasons,
+            ev(_mk_solo(runs=(), comms=(solo_pub_c, js_ok), pruns={509: solo_pub_r})).state,
             ev(_snap((cr6,), (_dec(905, "random-user", {"id": "D-U", "scope": "finding", "finding_id": FID_A, "by": "owner", "head_sha": head}),))).reasons,
             ev(_snap((cr6,), (_dec(906, "triage-bot", {"id": "D-S", "scope": "finding", "finding_id": FID_A, "by": "owner", "head_sha": SHAS[1]}),))).reasons,
             ev(_snap((cr6,), (_dec(907, "triage-bot", {"id": "D-T", "scope": "topic", "resolves": "Handle retry timeout", "by": "owner", "head_sha": head}),))).reasons,
@@ -548,7 +550,7 @@ class PolicyParityTests(unittest.TestCase):
             ev(_snap(({**cr6, "conclusion": "timed_out"},), (js_ok,))).reasons,
             ev(_snap((two_blk,), (js_ok,))).reasons,
             ev(_snap((cr6,), (kv_ok,), bc="2026-12-14T00:06:00Z")).reasons,
-        ), ("success", "success", "success", "success", ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",)))
+        ), ("success", "success", "success", "success", ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), "success", ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",)))
 
     def test_check_run_p2_round_limit_auto_graduation_without_legacy_comments(self) -> None:
         from code_mower.github_app import audit_dispatch
@@ -613,4 +615,8 @@ class PolicyParityTests(unittest.TestCase):
         server.prs[("acme/widget", 77)]["labels"] = [{"name": lbl} for lbl in ("builder:antigravity", "needs-codex-audit", "codex-audit-blocked")]
         server.comments[("acme/widget", 77)] = [*mixed_comments, {"id": 3000, "user": {"login": "code-mower-app[bot]"}, "created_at": "2026-12-14T00:25:00Z", "body": grad_body}]
         v_mixed = rec_act.reconcile_pr("acme/widget", 77).verdict
-        self.assertEqual((v_need_log.reasons, v_grad.state, v_grad.reasons, v_prot.state, v_prot.reasons, v_status_blk.reasons, v_opaque.reasons, v_waived_peer.state, v_waived_peer.reasons, v_p1_masked.reasons, v_mixed.state, v_mixed.reasons), (("p2_cap_followup_logging_required",), "success", ("p2_round_limit_graduated",), "pending", ("p2_round_limit_protected_path_owner_checkin",), ("audit_blocked",), ("audit_blocked",), "success", ("p2_round_limit_graduated",), ("audit_blocked",), "success", ("p2_round_limit_graduated",)))
+        # Truncated historical Check Run on round 3 fails closed even with mixed history.
+        trunc_r3 = audit_dispatch.AuditVerdictPayload(repo="acme/widget", pr_number=77, head_sha=SHAS[3], lane="codex", verdict="blocked", digest="e" * 64, summary="Truncated", findings_count=1, findings=({"finding_id": f"codex:{4:020x}", "severity": "P2", "file": "src/mod_3.py", "line": 13, "title": titles[3]},), findings_truncated=True).to_check_run_payload()
+        server.check_runs[("acme/widget", SHAS[3])] = [ci_pr, {**trunc_r3, "id": 399, "app": {"slug": "code-mower-app"}, "started_at": "2026-12-14T00:07:00Z", "completed_at": "2026-12-14T00:07:00Z"}, server.check_runs[("acme/widget", SHAS[3])][2]]
+        v_hist_trunc = rec_act.reconcile_pr("acme/widget", 77).verdict
+        self.assertEqual((v_need_log.reasons, v_grad.state, v_grad.reasons, v_prot.state, v_prot.reasons, v_status_blk.reasons, v_opaque.reasons, v_waived_peer.state, v_waived_peer.reasons, v_p1_masked.reasons, v_mixed.state, v_mixed.reasons, v_hist_trunc.reasons), (("p2_cap_followup_logging_required",), "success", ("p2_round_limit_graduated",), "pending", ("p2_round_limit_protected_path_owner_checkin",), ("audit_blocked",), ("audit_blocked",), "success", ("p2_round_limit_graduated",), ("audit_blocked",), "success", ("p2_round_limit_graduated",), ("audit_blocked",)))

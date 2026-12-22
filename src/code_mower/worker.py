@@ -233,45 +233,18 @@ def _sanitize_summary(raw: Any, *, lane: str, verdict: str, findings_count: int)
     fallback = f"{lane} audit {verdict} ({findings_count} {'finding' if findings_count == 1 else 'findings'})"
     cleaned = re.sub(r"\s+", " ", re.sub(r"[^\x20-\x7e]+", " ", raw)).strip()[:240].strip() if isinstance(raw, str) else ""
     return fallback if (not cleaned or _SUMMARY_PROSE_RE.search(cleaned) or any(p.search(cleaned) for p in publication.SECRET_OR_DENYLIST_PATTERNS) or publication.contains_unsafe_finding_text(cleaned)) else cleaned
-_SAFE_BACKTICK_TOKEN_RE = re.compile(r"`([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)`")
-def _unwrap_safe_hint_backtick(match: re.Match[str]) -> str:
-    tok = match.group(1)
-    if len(tok) > 80 or ".." in tok.split("/") or publication._is_high_entropy_token(tok):
-        return match.group(0)
-    return tok
 def _sanitize_fix_hint(raw: Any) -> str | None:
-    if not isinstance(raw, str) or not raw.strip() or any(p.search(raw) for p in publication.SECRET_OR_DENYLIST_PATTERNS) or publication.LOCAL_PATH_RE.search(raw) or publication.CODE_EXCERPT_CHARS_RE.search(raw) or re.search(r"\bdiff --git\b|@@\s*-\d+", raw):
-        return None
-    text = _SAFE_BACKTICK_TOKEN_RE.sub(_unwrap_safe_hint_backtick, raw)
-    text = publication.ANSI_ESCAPE_RE.sub(" ", text).replace("\u2014", "-").replace("\u2013", "-")
-    text = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", text).encode("ascii", "ignore").decode("ascii")
-    if _SUMMARY_PROSE_RE.search(text):
-        return None
-    text = re.sub(r"```[\s\S]*?```", publication.REDACTED_VALUE, text).replace("```", publication.REDACTED_VALUE)
-    text = publication.MARKDOWN_IMAGE_RE.sub(publication.REDACTED_VALUE, text)
-    text = publication.MARKDOWN_LINK_RE.sub(r"\1", text)
-    text = publication.ANGLE_AUTOLINK_RE.sub(publication.REDACTED_VALUE, text)
-    text = publication.HTML_TAG_RE.sub(" ", text)
-    text = publication.GITHUB_MENTION_RE.sub(r"\1", text)
-    text = publication.LOCAL_PATH_RE.sub(publication.REDACTED_PATH, text)
-    for pattern in publication.SECRET_OR_DENYLIST_PATTERNS:
-        text = pattern.sub(publication.REDACTED_VALUE, text)
-    text = publication.BACKTICK_SNIPPET_RE.sub(publication.REDACTED_VALUE, text)
-    text = publication.QUOTED_LITERAL_RE.sub(publication.REDACTED_VALUE, text)
-    for pattern in publication.UNSAFE_EXCERPT_PATTERNS:
-        text = pattern.sub(publication.REDACTED_VALUE, text)
-    text = " ".join(publication.REDACTED_VALUE if publication._is_high_entropy_token(part) else part for part in text.split())
-    text = re.sub(r"\s+", " ", text).strip()
-    if not text or text == publication.REDACTED_TITLE or publication.REDACTED_VALUE in text or publication.REDACTED_PATH in text:
-        return None
+    if not isinstance(raw, str) or not raw.strip() or any(p.search(raw) for p in publication.SECRET_OR_DENYLIST_PATTERNS) or publication.LOCAL_PATH_RE.search(raw) or publication.CODE_EXCERPT_CHARS_RE.search(raw) or re.search(r"\bdiff --git\b|@@\s*-\d+", raw): return None  # noqa: E701
+    text = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", publication.ANSI_ESCAPE_RE.sub(" ", raw).replace("\u2014", "-").replace("\u2013", "-")).encode("ascii", "ignore").decode("ascii")
+    if _SUMMARY_PROSE_RE.search(text): return None  # noqa: E701
+    for pat, repl in ((re.compile(r"```[\s\S]*?```"), publication.REDACTED_VALUE), (publication.MARKDOWN_IMAGE_RE, publication.REDACTED_VALUE), (publication.MARKDOWN_LINK_RE, r"\1"), (publication.ANGLE_AUTOLINK_RE, publication.REDACTED_VALUE), (publication.HTML_TAG_RE, " "), (publication.GITHUB_MENTION_RE, r"\1"), (publication.LOCAL_PATH_RE, publication.REDACTED_PATH), *((p, publication.REDACTED_VALUE) for p in publication.SECRET_OR_DENYLIST_PATTERNS), (publication.BACKTICK_SNIPPET_RE, publication.REDACTED_VALUE), (publication.QUOTED_LITERAL_RE, publication.REDACTED_VALUE), *((p, publication.REDACTED_VALUE) for p in publication.UNSAFE_EXCERPT_PATTERNS)):
+        text = pat.sub(repl, text)
+    text = re.sub(r"\s+", " ", " ".join(publication.REDACTED_VALUE if publication._is_high_entropy_token(part) else part for part in text.replace("```", publication.REDACTED_VALUE).split())).strip()
+    if not text or text == publication.REDACTED_TITLE or publication.REDACTED_VALUE in text or publication.REDACTED_PATH in text: return None  # noqa: E701
     if len(text) > MAX_FIX_HINT_CHARS:
         cut = text[: MAX_FIX_HINT_CHARS - 3].rstrip()
-        if " " in cut and len(cut.rsplit(" ", 1)[0]) >= MAX_FIX_HINT_CHARS // 2:
-            cut = cut.rsplit(" ", 1)[0].rstrip(".,;:")
-        text = cut + "..."
-    if not text or len(text) > MAX_FIX_HINT_CHARS or not all(32 <= ord(ch) <= 126 for ch in text) or _SUMMARY_PROSE_RE.search(text) or publication.contains_unsafe_finding_text(text):
-        return None
-    return text
+        text = (cut.rsplit(" ", 1)[0].rstrip(".,;:") if (" " in cut and len(cut.rsplit(" ", 1)[0]) >= MAX_FIX_HINT_CHARS // 2) else cut) + "..."
+    return None if (not text or len(text) > MAX_FIX_HINT_CHARS or not all(32 <= ord(ch) <= 126 for ch in text) or _SUMMARY_PROSE_RE.search(text) or publication.contains_unsafe_finding_text(text)) else text
 _FINDING_ID_LANES: Mapping[str, str] = {"antigravity": "antigravity-cli"}
 def _extract_verdict_findings(data: Mapping[str, Any], nested: Mapping[str, Any], *, raw_verdict: str, lane: str) -> tuple[list[dict[str, Any]], int, bool]:
     raw_findings = nested.get("findings") if isinstance(nested.get("findings"), list) else (data.get("findings") if isinstance(data.get("findings"), list) else None)

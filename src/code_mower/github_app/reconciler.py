@@ -1398,21 +1398,7 @@ def extract_exact_head_audit_verdicts(
         if is_newer:
             latest_check_by_lane[lane] = (cand_key, mapped, run)
     for lane, (_key, mapped, run) in latest_check_by_lane.items():
-        if (
-            mapped == "blocked"
-            and str(run.get("status") or "").lower() == "completed"
-            and str(run.get("conclusion") or "").lower() == "failure"
-            and policy_parity.is_blocked_check_run_waived(
-                run,
-                lane=lane,
-                pr_number=snapshot.pr_number,
-                head_sha=target_sha,
-                decision_records=decision_records,
-                norm_lane=_normalize_audit_product_lane,
-                latest_base_change_at=snapshot.latest_base_change_at,
-                blocker_severities=blk_sevs,
-            )
-        ):
+        if mapped == "blocked" and str(run.get("status") or "").lower() == "completed" and str(run.get("conclusion") or "").lower() == "failure" and policy_parity.is_blocked_check_run_waived(run, lane=lane, pr_number=snapshot.pr_number, head_sha=target_sha, decision_records=decision_records, norm_lane=_normalize_audit_product_lane, latest_base_change_at=snapshot.latest_base_change_at, blocker_severities=blk_sevs):
             mapped = "pass"
         verdicts[lane] = _merge_lane_state(verdicts.get(lane), mapped)
 
@@ -1449,7 +1435,7 @@ def extract_exact_head_audit_verdicts(
             continue
         created_at = marker.get("created_at") if type(marker.get("created_at")) is int else 0
         sort_key = (created_at, comment_id, index)
-        waived = verdict_val == "BLOCKED" and policy_parity.is_blocked_publication_waived(comment, marker, lane=raw_lane, decision_records=decision_records, latest_base_change_at=snapshot.latest_base_change_at)
+        waived = verdict_val == "BLOCKED" and policy_parity.is_blocked_publication_waived(comment, marker, lane=raw_lane, decision_records=decision_records, latest_base_change_at=snapshot.latest_base_change_at, blocker_severities=blk_sevs)
         mapped = "pass" if (verdict_val == "PASS" or waived) else "blocked"
         prev = latest_comment_by_lane.get(lane)
         if prev is None or sort_key >= prev[0]:
@@ -1702,16 +1688,9 @@ def _evaluate_metadata_gate_core(
         trusted_audit_app_slugs=trusted_audit_app_slugs,
         trusted_audit_creators=trusted_audit_creators,
     )
-    trusted_app_slugs_lower, trusted_creators_lower = validate_trusted_audit_identities(
-        trusted_audit_app_slugs=trusted_audit_app_slugs,
-        trusted_audit_creators=trusted_audit_creators,
-    )
+    trusted_app_slugs_lower, trusted_creators_lower = validate_trusted_audit_identities(trusted_audit_app_slugs=trusted_audit_app_slugs, trusted_audit_creators=trusted_audit_creators)
     pr_author_lower = str(snapshot.author or "").strip().lower()
-    is_trusted_cr = (
-        (lambda r: _is_trusted_audit_check_run(r, pr_author=pr_author_lower, trusted_creators_lower=trusted_creators_lower, trusted_app_slugs_lower=trusted_app_slugs_lower))
-        if trusted_app_slugs_lower
-        else None
-    )
+    is_trusted_cr = (lambda r: _is_trusted_audit_check_run(r, pr_author=pr_author_lower, trusted_creators_lower=trusted_creators_lower, trusted_app_slugs_lower=trusted_app_slugs_lower)) if trusted_app_slugs_lower else None
     changed_paths = None if snapshot.changed_files is None else tuple(p for raw in snapshot.changed_files if (e := _normalize_changed_file_entry(raw)) is not None for p in ((e.filename, e.previous_filename) if e.previous_filename else (e.filename,)))
     blk_sevs = policy_parity.effective_snapshot_blocker_severities(snapshot, changed_paths)
     p2_enabled = bool(snapshot.repo_policy and snapshot.repo_policy.p2_round_limit is not None)
@@ -1725,15 +1704,7 @@ def _evaluate_metadata_gate_core(
     )
     if blocked_labels or blocked_head_lanes:
         structured_cr_lanes = policy_parity.structured_blocked_check_run_lanes(snapshot, is_trusted_check_run=is_trusted_cr, norm_lane=_normalize_audit_product_lane) if is_trusted_cr is not None else frozenset()
-        non_pub_runs = tuple(
-            r for r in snapshot.check_runs
-            if not (
-                structured_cr_lanes
-                and str(r.get("name") or "").strip().startswith(AUDIT_STATUS_PREFIX)
-                and (not (rsha := str(r.get("head_sha") or "").strip().lower()) or rsha == target_sha)
-                and _normalize_audit_product_lane(str(r.get("name") or "").strip()[len(AUDIT_STATUS_PREFIX):]) in structured_cr_lanes
-            )
-        )
+        non_pub_runs = tuple(r for r in snapshot.check_runs if not (structured_cr_lanes and str(r.get("name") or "").strip().startswith(AUDIT_STATUS_PREFIX) and (not (rsha := str(r.get("head_sha") or "").strip().lower()) or rsha == target_sha) and _normalize_audit_product_lane(str(r.get("name") or "").strip()[len(AUDIT_STATUS_PREFIX):]) in structured_cr_lanes))
         non_pub_states = extract_exact_head_audit_verdicts(replace(snapshot, comments=(), check_runs=non_pub_runs), trusted_audit_authors=trusted_audit_authors, trusted_audit_app_slugs=trusted_audit_app_slugs, trusted_audit_creators=trusted_audit_creators)
         if p2_enabled and snapshot.repo_policy is not None and passing_checks and not any(st in {"blocked", "pending"} for st in non_pub_states.values()) and set(blocked_head_lanes).issubset(pub_blocked_lanes) and (p2_v := _evaluate_p2_cap_override(snapshot, label_set=label_set, blocked_head_lanes=blocked_head_lanes, pub_blocked_lanes=pub_blocked_lanes, exact_head_verdicts=exact_head_verdicts, p2_entries=p2_entries, require_changed_files=require_changed_files, protected_paths=effective_protected_paths, has_test_integrity_approval=snapshot.owner_approved or bool(owner_approval_labels and (label_set & owner_approval_labels)), trusted_audit_creators=trusted_audit_creators)) is not None:
             return p2_v
@@ -3363,24 +3334,11 @@ class Reconciler:
         elif has_blocked_cr or has_blocked_pub_c or (eff_auth and any(policy_parity.cm_decisions.decision_comment_is_trusted(c, authorities=eff_auth) and policy_parity.cm_decisions.DECISION_MARKER_RE.search(str(c.get("body") or "")) for c in comments if isinstance(c, Mapping))) or any(str(((c.get("user") or {}).get("login")) or "").strip().lower() in {a for raw in (*self._trusted_audit_creators, getattr(self._client, "status_creator_login", None) or "", *eff_owners) if (a := str(raw).strip().lower()) and a not in policy_parity._FORBIDDEN_GRAD_AUTHORS} and policy_parity.p2_cap.P2_CAP_GRADUATION_MARKER_PREFIX in str(c.get("body") or "") for c in comments if isinstance(c, Mapping)):
             timeline = self._client.list_issue_timeline(slug, pr_number)
         latest_base_change_at = policy_parity.latest_base_change_timestamp(timeline)
-        p2_round_diffs, p2_round_ci_passed = policy_parity.collect_p2_history_evidence(self._client, slug, repo_id=repo_id, pr_number=pr_number, head_sha=head_sha, default_branch=default_branch, base_branch=base_branch, repo_private=repo_private, labels=labels, comments=comments, publication_runs=publication_runs, repo_policy=repo_policy, parse_binding=_parse_publication_comment_binding, is_internal_check=_is_internal_code_mower_check, housekeeping_re=_INTERNAL_HOUSEKEEPING_CHECK_RE, passing_conclusions=PASSING_CHECK_CONCLUSIONS, norm_builder=_normalize_audit_lane, norm_product=_normalize_audit_product_lane, recognized_builders=RECOGNIZED_BUILDER_LANES, verify_hk=_verify_hist_hk, base_touched_paths=base_touched, diff_provider=self._p2_diff_provider, latest_base_change_at=latest_base_change_at)
         p2_historical_check_runs: tuple[Mapping[str, Any], ...] = ()
-        if is_trusted_cr is not None and (has_blocked_cr or (has_blocked_pub_c and not p2_round_diffs)):
-            cr_diffs, cr_ci, p2_historical_check_runs = policy_parity.collect_check_run_p2_history_evidence(
-                self._client, slug, pr_number=pr_number, head_sha=head_sha, base_branch=base_branch,
-                repo_private=repo_private, labels=labels, check_runs=check_runs, timeline=timeline,
-                repo_policy=repo_policy, is_trusted_check_run=is_trusted_cr,
-                is_internal_check=_is_internal_code_mower_check, housekeeping_re=_INTERNAL_HOUSEKEEPING_CHECK_RE,
-                passing_conclusions=PASSING_CHECK_CONCLUSIONS, norm_builder=_normalize_audit_lane,
-                norm_product=_normalize_audit_product_lane, recognized_builders=RECOGNIZED_BUILDER_LANES,
-                verify_hk=_verify_hist_hk if self._client.actions_read_enabled else None,
-                base_touched_paths=base_touched, diff_provider=self._p2_diff_provider,
-                latest_base_change_at=latest_base_change_at, comments=comments,
-                publication_runs=publication_runs, repo_id=repo_id, default_branch=default_branch,
-                parse_binding=_parse_publication_comment_binding,
-            )
-            p2_round_diffs = {**cr_diffs, **p2_round_diffs}
-            p2_round_ci_passed = {**cr_ci, **p2_round_ci_passed}
+        if is_trusted_cr is not None and (has_blocked_cr or has_blocked_pub_c):
+            p2_round_diffs, p2_round_ci_passed, p2_historical_check_runs = policy_parity.collect_check_run_p2_history_evidence(self._client, slug, pr_number=pr_number, head_sha=head_sha, base_branch=base_branch, repo_private=repo_private, labels=labels, check_runs=check_runs, timeline=timeline, repo_policy=repo_policy, is_trusted_check_run=is_trusted_cr, is_internal_check=_is_internal_code_mower_check, housekeeping_re=_INTERNAL_HOUSEKEEPING_CHECK_RE, passing_conclusions=PASSING_CHECK_CONCLUSIONS, norm_builder=_normalize_audit_lane, norm_product=_normalize_audit_product_lane, recognized_builders=RECOGNIZED_BUILDER_LANES, verify_hk=_verify_hist_hk if self._client.actions_read_enabled else None, base_touched_paths=base_touched, diff_provider=self._p2_diff_provider, latest_base_change_at=latest_base_change_at, comments=comments, publication_runs=publication_runs, repo_id=repo_id, default_branch=default_branch, parse_binding=_parse_publication_comment_binding)
+        else:
+            p2_round_diffs, p2_round_ci_passed = policy_parity.collect_p2_history_evidence(self._client, slug, repo_id=repo_id, pr_number=pr_number, head_sha=head_sha, default_branch=default_branch, base_branch=base_branch, repo_private=repo_private, labels=labels, comments=comments, publication_runs=publication_runs, repo_policy=repo_policy, parse_binding=_parse_publication_comment_binding, is_internal_check=_is_internal_code_mower_check, housekeeping_re=_INTERNAL_HOUSEKEEPING_CHECK_RE, passing_conclusions=PASSING_CHECK_CONCLUSIONS, norm_builder=_normalize_audit_lane, norm_product=_normalize_audit_product_lane, recognized_builders=RECOGNIZED_BUILDER_LANES, verify_hk=_verify_hist_hk, base_touched_paths=base_touched, diff_provider=self._p2_diff_provider, latest_base_change_at=latest_base_change_at)
 
         additions = _as_non_negative_int(pr_payload.get("additions"))
         deletions = _as_non_negative_int(pr_payload.get("deletions"))
