@@ -490,6 +490,7 @@ class WorkerServiceTests(unittest.TestCase):
             env_path.write_text(f"CODE_MOWER_WORKER_TOKEN={'x' * 20}\n", encoding="utf-8"); os.chmod(env_path, 0o600)  # noqa: E702
             cp_nourl = worker_service.run_worker_service_status(check_control_plane=True, no_launchctl=True, home=h, http_get=ok_http)
             cp_rem_to: list[float] = []
+            self.assertRaisesRegex(worker_service.WorkerServiceError, "invalid --control-plane-url", worker_service.run_worker_service_status, host="ops@mac.local", check_control_plane=True, control_plane_url="http://remote.invalid", run=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not ssh")))
             cp_rem = worker_service.run_worker_service_status(host="ops@mac.local", check_control_plane=True, control_plane_url=url, run=lambda a, **kw: (cp_rem_to.append(float(kw["timeout"])), subprocess.CompletedProcess(a, 1, json.dumps({"action": "service.status", "ok": False, "control_plane_checked": True, "control_plane_ok": False, "control_plane_error": "auth mismatch"}), ""))[1])
             ws_nostale = json.dumps({"schema": "code_mower.workerStatus.v1", "workers": [{"worker_id": "w-mac-1", "version": "3.0.0"}], "queue": {}}).encode()
             cp_nostale = worker_service.verify_control_plane_pairing(url, token="x" * 20, check_auth=True, worker_id="w-mac-1", http_get=lambda u, _h, _t: (200, rz_ok if u.endswith("/readyz") else ws_nostale, None))

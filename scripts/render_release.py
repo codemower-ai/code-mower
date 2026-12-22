@@ -126,7 +126,7 @@ def find_active_doc_version_drift(repo_root: Path, current_version: str) -> list
                     for m in rx.finditer(eff_line):
                         if (found := m.group(1)) == current_version: continue  # noqa: E701
                         seg = re.split(r"[`;|]|&&|\|\|", eff_line[:m.start()])[-1]
-                        if (kind == "cli-version-flag" and not re.search(r"(?i)\bcode-mower\s+(?:self-update|upgrade(?:\s+--fleet)?|worker\s+self-update|runners?\s+upgrade|doctor(?:\s+--fleet)?|fleet\s+heartbeat)\b", seg)) or (kind == "release-tag-flag" and not re.search(r"(?i)(?:\b(?:release_identity|release_candidate|release_qualify|rehearse_release)\.py\b|\bcode-mower\s+release\b)", seg)): continue  # noqa: E701
+                        if (kind == "cli-version-flag" and not re.search(r"(?i)(?:\bcode-mower|\bpython(?:\d+(?:\.\d+)*)?\s+(?:-[A-Za-z]+\s+)*-m\s+code_mower(?:\.cli)?)\s+(?:self-update|upgrade(?:\s+--fleet)?|worker\s+self-update|runners?\s+upgrade|doctor(?:\s+--fleet)?|fleet\s+heartbeat)\b", seg)) or (kind == "release-tag-flag" and not re.search(r"(?i)(?:\b(?:release_identity|release_candidate|release_qualify|rehearse_release)\.py\b|\bpython(?:\d+(?:\.\d+)*)?\s+(?:-[A-Za-z]+\s+)*-m\s+code_mower\.release_(?:identity|qualify)\b|(?:\bcode-mower|\bpython(?:\d+(?:\.\d+)*)?\s+(?:-[A-Za-z]+\s+)*-m\s+code_mower(?:\.cli)?)\s+release\b)", seg)): continue  # noqa: E701
                         if not _LINE_EXEMPT_RE.search((f"{prev} {eff_line[:m.start()]}" if prev else eff_line[:m.start()])[-40:]): findings.append(f"{rel}:{eff_ln}: stale {kind} {found!r} (expected {current_version!r})")  # noqa: E701
             prev = stripped
         if in_hist: raise ValueError(f"{rel}: unclosed {HIST_START} marker")  # noqa: E701
