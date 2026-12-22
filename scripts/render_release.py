@@ -35,7 +35,7 @@ _PIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("release-var", re.compile(rf"(?<![A-Za-z0-9_])(?:RELEASE_(?:VERSION|TAG)|CODE_MOWER_(?:STANDALONE_REF|VERSION|TAG))(?:=|:\s+|:?-)[`'\"]?v?({_PEP440_VER})[`'\"]?{_VER_END}")),
     ("github-tag-url", re.compile(rf"github\.com/codemower-ai/code-mower/(?:blob|releases/tag)/v({_PEP440_VER})(?:/|{_VER_END})")),
     ("current-release", _CURRENT_RELEASE_RE),
-    ("release-heading", re.compile(rf"(?i)^\s*#{{1,6}}\s+[^\n]*\b(?:code\s+mower(?:\s+release)?|what'?s\s+new\s+in|what\s+changes\s+in|release)\s+[`*_]*v([0-9]+\.[0-9]+\.[0-9]+(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview)[-_.]?[0-9]*)?(?:(?:-[0-9]+)|(?:[-_.]?(?:post|rev|r)[-_.]?[0-9]*))?(?:[-_.]?dev[-_.]?[0-9]*)?(?:\+[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*)?){_VER_END}(?!\s*(?:\+|\bonward\b|\band\s+later\b))")),
+    ("release-heading", re.compile(rf"(?i)^\s*#{{1,6}}\s+(?:code\s+mower(?:\s+release)?|what'?s\s+new\s+in|what\s+changes\s+in)\s+[`*_]*v([0-9]+\.[0-9]+\.[0-9]+(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview)[-_.]?[0-9]*)?(?:(?:-[0-9]+)|(?:[-_.]?(?:post|rev|r)[-_.]?[0-9]*))?(?:[-_.]?dev[-_.]?[0-9]*)?(?:\+[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*)?){_VER_END}(?!\s*(?:\+|\bonward\b|\band\s+later\b))")),
 )
 _LINE_EXEMPT_RE = re.compile(r"(?i)(?:\bsince|\bsuperseded|\bdeprecated\s+in|\bintroduced\s+in|\bfor\s+example\b|\be\.g\.)[,:]?\s*[`'\"]?\s*\Z")
 
@@ -115,23 +115,29 @@ def find_active_doc_version_drift(repo_root: Path, current_version: str) -> list
     findings: list[str] = []
     for path in candidates:
         if path.is_symlink() or not path.is_file() or _EXCLUDED_DOC_RE.search(rel := path.relative_to(repo_root).as_posix()): continue  # noqa: E701
-        in_hist, prev, cont_buf, cont_ln = False, "", "", 0
+        in_hist, prev, cont_buf, cont_ln, code_buf = False, "", "", 0, None
         for lineno, line in enumerate([*path.read_text(encoding="utf-8").splitlines(), ""], 1):
             stripped = line.strip()
             if stripped in (HIST_START, HIST_END):
                 if (want := stripped == HIST_START) == in_hist: raise ValueError(f"{rel}:{lineno}: {'nested' if want else 'unmatched'} {stripped} marker")  # noqa: E701
-                in_hist, prev, cont_buf, cont_ln = want, "", "", 0; continue  # noqa: E702
+                in_hist, prev, cont_buf, cont_ln, code_buf = want, "", "", 0, None; continue  # noqa: E702
             if not in_hist:
                 if (len(stripped) - len(stripped.rstrip("\\"))) % 2: cont_buf, cont_ln = (f"{cont_buf} {stripped[:-1].rstrip()}" if cont_buf else stripped[:-1].rstrip()), (cont_ln or lineno); continue  # noqa: E701, E702
                 eff_line, eff_ln, cont_buf, cont_ln = (f"{cont_buf} {stripped}" if cont_buf else line), (cont_ln or lineno), "", 0
+                p_tail = code_buf if (code_buf is not None and not stripped.startswith("```")) else None
                 for kind, rx in _PIN_PATTERNS:
                     for m in rx.finditer(eff_line):
                         if (found := m.group(1)) == current_version: continue  # noqa: E701
-                        seg = re.split(r"[`;|]|&&|\|\|", eff_line[:m.start()])[-1]
-                        if prev.count("`") % 2 == 1 and not re.search(r"[`;|]|&&|\|\|", eff_line[:m.start()]): seg = f"{re.split(r'[;|]|&&|\|\|', prev.rsplit('`', 1)[-1])[-1]} {seg}"  # noqa: E701
+                        seg = re.split(r"[`;|]|&&|\|\|", f"{p_tail} {eff_line[:m.start()]}" if (p_tail is not None and "`" not in eff_line[:m.start()]) else eff_line[:m.start()])[-1]
                         if (kind == "cli-version-flag" and not re.search(r"(?i)(?:\bcode-mower|\bpython(?:\d+(?:\.\d+)*)?\s+(?:-[A-Za-z]+\s+)*-m\s+code_mower(?:\.cli)?)\s+(?:self-update|upgrade(?:\s+--fleet)?|worker\s+self-update|runners?\s+upgrade|doctor(?:\s+--fleet)?|fleet\s+heartbeat)\b", seg)) or (kind == "release-tag-flag" and not re.search(r"(?i)(?:\b(?:release_identity|release_candidate|release_qualify|rehearse_release)\.py\b|\bpython(?:\d+(?:\.\d+)*)?\s+(?:-[A-Za-z]+\s+)*-m\s+code_mower\.release_(?:identity|qualify)\b|(?:\bcode-mower|\bpython(?:\d+(?:\.\d+)*)?\s+(?:-[A-Za-z]+\s+)*-m\s+code_mower(?:\.cli)?)\s+release\b)", seg)): continue  # noqa: E701
                         if not _LINE_EXEMPT_RE.search((f"{prev} {eff_line[:m.start()]}" if prev else eff_line[:m.start()])[-40:]): findings.append(f"{rel}:{eff_ln}: stale {kind} {found!r} (expected {current_version!r})")  # noqa: E701
+                    if p_tail is not None and stripped and kind in {"cli-version-flag", "reusable-ref", "release-tag-flag"}:
+                        for mw in rx.finditer(jc := f"{p_tail} {stripped.split('`', 1)[0]}"):
+                            if mw.start() < len(p_tail) < mw.end() and (fw := mw.group(1)) != current_version and not _LINE_EXEMPT_RE.search(f"{prev} {jc[:mw.start()]}"[-40:]):
+                                seg_w = re.split(r"[`;|]|&&|\|\|", jc[:mw.start()])[-1]
+                                if not ((kind == "cli-version-flag" and not re.search(r"(?i)(?:\bcode-mower|\bpython(?:\d+(?:\.\d+)*)?\s+(?:-[A-Za-z]+\s+)*-m\s+code_mower(?:\.cli)?)\s+(?:self-update|upgrade(?:\s+--fleet)?|worker\s+self-update|runners?\s+upgrade|doctor(?:\s+--fleet)?|fleet\s+heartbeat)\b", seg_w)) or (kind == "release-tag-flag" and not re.search(r"(?i)(?:\b(?:release_identity|release_candidate|release_qualify|rehearse_release)\.py\b|\bpython(?:\d+(?:\.\d+)*)?\s+(?:-[A-Za-z]+\s+)*-m\s+code_mower\.release_(?:identity|qualify)\b|(?:\bcode-mower|\bpython(?:\d+(?:\.\d+)*)?\s+(?:-[A-Za-z]+\s+)*-m\s+code_mower(?:\.cli)?)\s+release\b)", seg_w))): findings.append(f"{rel}:{eff_ln}: stale {kind} {fw!r} (expected {current_version!r})")  # noqa: E701
                 if prev and stripped and (m_w := _CURRENT_RELEASE_RE.search(joined := f"{prev} {stripped}")) and m_w.start() < len(prev) < m_w.end() and (fw := m_w.group(1)) != current_version and not _LINE_EXEMPT_RE.search(joined[:m_w.start()][-40:]): findings.append(f"{rel}:{eff_ln}: stale current-release {fw!r} (expected {current_version!r})")  # noqa: E701
+                code_buf = None if (not stripped or stripped.startswith("```")) else ((f"{code_buf} {stripped}" if "`" not in stripped else (stripped.rsplit("`", 1)[-1] if stripped.count("`") % 2 == 0 else None)) if code_buf is not None else (stripped.rsplit("`", 1)[-1] if stripped.count("`") % 2 == 1 else None))
             prev = stripped
         if in_hist: raise ValueError(f"{rel}: unclosed {HIST_START} marker")  # noqa: E701
     return findings
