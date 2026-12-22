@@ -14,7 +14,7 @@ from typing import NamedTuple
 
 _HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _RELEASE_TAG_RE = re.compile(r"^v[0-9]", re.IGNORECASE)
-_RELEASE_MOD_ITEM_RE = re.compile(r"^\s+-\s+([^\s#]+)\s*(?:#.*)?$")
+_RELEASE_MOD_ITEM_RE = re.compile(r"^\s+-\s+([A-Za-z0-9_./-]+)\s*(?:#.*)?$")
 _ROOT_EXACT_DOCS = frozenset({"LICENSE", "NOTICE"})
 _REGULAR_FILE_MODES = frozenset({"100644", "100755"})
 _DYNAMIC_IMPORT_NAMES = frozenset({"import_module", "__import__", "spec_from_file_location"})
@@ -143,10 +143,11 @@ def _parse_module_imports(
                 imports.update(f"{base}.{a.name}" for a in node.names if a.name != "*")
             if node.level == 0 and node.module in {"importlib", "importlib.util", "builtins"}:
                 dyn_aliases.update({a.asname or a.name: a.name for a in node.names if a.name in _DYNAMIC_IMPORT_NAMES})
-        elif isinstance(node, ast.Assign):
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
             rhs = node.value
             if (canon := dyn_aliases.get(rhs.id if isinstance(rhs, ast.Name) else (rhs.attr if isinstance(rhs, ast.Attribute) else ""))):
-                dyn_aliases.update({tgt.id: canon for tgt in node.targets if isinstance(tgt, ast.Name)})
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                dyn_aliases.update({tgt.id: canon for tgt in targets if isinstance(tgt, ast.Name)})
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             fn = node.func
@@ -294,7 +295,7 @@ def _classify_code_scope(paths: list[str], repo_root: Path | None) -> tuple[bool
     return run_board, run_graph, run_rehearsal, excluded
 
 
-def classify_raw_diff_scope(raw: bytes, repo_root: Path | None = None) -> CIScope:
+def classify_raw_diff_scope(raw: bytes, repo_root: Path | None = None, *, include_all: bool = True) -> CIScope:
     if not raw or not raw.endswith(b"\x00"):
         return _full_run_scope("empty or malformed diff")
     tokens = raw[:-1].split(b"\x00")
@@ -326,18 +327,20 @@ def classify_raw_diff_scope(raw: bytes, repo_root: Path | None = None) -> CIScop
         return _full_run_scope("empty diff")
     if all_docs_only:
         return CIScope(True, False, False, False, ALLOWED_EXCLUDE_TEST_PREFIXES, f"{len(paths)} doc file(s)")
+    if not include_all:
+        return _full_run_scope(f"{len(paths)} changed file(s)")
     run_board, run_graph, run_rehearsal, exclude = _classify_code_scope(paths, repo_root)
     return CIScope(False, run_board, run_graph, run_rehearsal, exclude, f"{len(paths)} changed file(s)")
 
 
 def classify_raw_diff(raw: bytes) -> tuple[bool, str]:
-    scope = classify_raw_diff_scope(raw)
+    scope = classify_raw_diff_scope(raw, include_all=False)
     return scope.docs_only, scope.reason
 
 
 def classify_ci_scope(
     event_name: str, head_ref: str, pr_head_sha: str, base_ref: str = "", repo_root: Path | None = None,
-    *, github_ref: str = "", github_ref_name: str = "", github_ref_type: str = "",
+    *, github_ref: str = "", github_ref_name: str = "", github_ref_type: str = "", include_all: bool = True,
 ) -> CIScope:
     if event_name != "pull_request":
         return _full_run_scope(f"non-pull_request event: {event_name or '<empty>'}")
@@ -353,13 +356,13 @@ def classify_ci_scope(
         raw = subprocess.check_output(["git", "diff", "--no-ext-diff", "--no-renames", "--raw", "-z", parents[1], parents[0], "--"], cwd=str(resolved_root))
     except (OSError, subprocess.CalledProcessError):
         return _full_run_scope("git inspection failed")
-    return classify_raw_diff_scope(raw, repo_root=resolved_root)
+    return classify_raw_diff_scope(raw, repo_root=resolved_root, include_all=include_all)
 
 
 def classify_pull_request(
     event_name: str, head_ref: str, pr_head_sha: str, base_ref: str = "", repo_root: Path | None = None
 ) -> tuple[bool, str]:
-    scope = classify_ci_scope(event_name, head_ref, pr_head_sha, base_ref=base_ref, repo_root=repo_root)
+    scope = classify_ci_scope(event_name, head_ref, pr_head_sha, base_ref=base_ref, repo_root=repo_root, include_all=False)
     return scope.docs_only, scope.reason
 
 
@@ -381,6 +384,7 @@ def main(argv: list[str] | None = None) -> int:
     scope = classify_ci_scope(
         os.environ.get("EVENT_NAME", ""), os.environ.get("HEAD_REF", ""), os.environ.get("PR_HEAD_SHA", ""), os.environ.get("BASE_REF", ""),
         github_ref=os.environ.get("GITHUB_REF", ""), github_ref_name=os.environ.get("GITHUB_REF_NAME", ""), github_ref_type=os.environ.get("GITHUB_REF_TYPE", ""),
+        include_all=args.all_outputs,
     )
     all_lines = format_github_outputs(scope)
     print(f"ci scope: {' '.join(all_lines)} ({scope.reason})", file=sys.stderr)
