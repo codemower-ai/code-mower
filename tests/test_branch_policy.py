@@ -8,6 +8,7 @@ the provider-prefix convention that applies when no policy is configured.
 from __future__ import annotations
 from lineage_consumer_fixtures import RUNNER_GH_BOUNDARY, RUNNER_GIT_BOUNDARY, runner_lineage_env, complete_pr
 
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
 import os
@@ -16,6 +17,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -47,8 +49,11 @@ ORDER_ARGS = dict(repository="owner/repo", issue=907, base="main",
                   author_id=123, author_login="builder[bot]", acu_limit=5)
 
 
+_BASE_CONFIG = code_mower_config.load_config(CONFIG_PATH)
+
+
 def _config_with_policy(template: str | None = JIRA_TEMPLATE, *, slug: str = "owner/repo") -> dict:
-    cfg = copy.deepcopy(code_mower_config.load_config(CONFIG_PATH))
+    cfg = copy.deepcopy(_BASE_CONFIG)
     repo = cfg["repositories"][0]
     repo["slug"] = slug
     if template is not None:
@@ -280,16 +285,51 @@ class HostedWorkOrderTests(unittest.TestCase):
         self.assertIn("branch_policy_mismatch", str(raised.exception))
 
 
+def _map_parallel(fn, items, *, max_workers: int = 2):
+    items = list(items)
+    if not items:
+        return []
+    with ThreadPoolExecutor(max_workers=min(max_workers, 2, len(items), os.cpu_count() or 1)) as pool:
+        return list(pool.map(fn, items))
+
+
 class GeneratedRunnerTests(unittest.TestCase):
     """The generated local runner resolves and guards the policy branch."""
 
+    _gen_tmp: tempfile.TemporaryDirectory[str] | None = None
+    _gen_cache: dict[str, tuple[Path, str]] = {}
+    _gen_lock = threading.Lock()
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._gen_tmp = tempfile.TemporaryDirectory()
+        cls._gen_cache = {}
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._gen_cache = {}
+        if cls._gen_tmp is not None:
+            cls._gen_tmp.cleanup()
+            cls._gen_tmp = None
+
     def _generate(self, cfg: dict) -> tuple[Path, str]:
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        output_dir = Path(tmp.name) / "generated"
-        code_mower_init.apply_init_plan(_builders_plan(cfg), output_dir)
-        runner = output_dir / "tools/lanes/run_mac_lane.sh"
-        return runner, runner.read_text(encoding="utf-8")
+        if self._gen_tmp is None:
+            tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(tmp.cleanup)
+            output_dir = Path(tmp.name) / "generated"
+            code_mower_init.apply_init_plan(_builders_plan(cfg), output_dir)
+            runner = output_dir / "tools/lanes/run_mac_lane.sh"
+            return runner, runner.read_text(encoding="utf-8")
+        key = json.dumps(cfg, sort_keys=True)
+        with self._gen_lock:
+            cached = self._gen_cache.get(key)
+            if cached is None:
+                output_dir = Path(self._gen_tmp.name) / f"generated-{len(self._gen_cache)}"
+                code_mower_init.apply_init_plan(_builders_plan(cfg), output_dir)
+                runner = output_dir / "tools/lanes/run_mac_lane.sh"
+                cached = (runner, runner.read_text(encoding="utf-8"))
+                self._gen_cache[key] = cached
+            return cached
 
     def test_runner_without_policy_matches_the_repository_copy_defaults(self) -> None:
         _runner, text = self._generate(_config_with_policy(None))
@@ -460,6 +500,9 @@ exit 0
                 encoding="utf-8",
             )
             fake_git.chmod(0o755)
+            fake_sleep = bin_dir / "sleep"
+            fake_sleep.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            fake_sleep.chmod(0o755)
             fake_codex = bin_dir / "codex"
             fake_codex.write_text(
                 """#!/usr/bin/env bash
@@ -471,7 +514,7 @@ printf 'fake codex completed\\n'
                 encoding="utf-8",
             )
             enable_fake_codex_sandbox(fake_codex)
-            lane_delivery_env = dict(_LANE_DELIVERY_ENV)
+            lane_delivery_env = {**_LANE_DELIVERY_ENV, "LANE_PYTHON": sys.executable}
             if supervise_log is not None:
                 recorder = bin_dir / "recording-lane-delivery"
                 # The runner's own argv is the evidence, so it is written down
@@ -1048,10 +1091,13 @@ exec __REAL_LANE_DELIVERY__ "$@"
             ],
             "branch_without_pr": [],
         }
-        for name, prs in cases.items():
+        results = _map_parallel(
+            lambda item: (item[0], item[1], self._run_codex_lane(
+                "[]", existing_branch=branch, existing_branch_prs=json.dumps(item[1]))),
+            cases.items(),
+        )
+        for name, prs, (completed, prompt, guard) in results:
             with self.subTest(case=name):
-                completed, prompt, guard = self._run_codex_lane(
-                    "[]", existing_branch=branch, existing_branch_prs=json.dumps(prs))
                 self.assertEqual(completed.returncode, 1, completed.stdout + completed.stderr)
                 self.assertIn(f"refusing issue #12; policy branch {branch} already exists on owner/repo",
                               completed.stderr)
@@ -1281,12 +1327,24 @@ if [ "${1:-}" = "rev-parse" ] && [ "${2:-}" = "--git-path" ]; then
   printf '%s\\n' ".git/${3}"
   exit 0
 fi
+git_sub="${1:-}"
+if [ "$git_sub" = "-C" ]; then
+  git_sub="${3:-}"
+fi
+case "$git_sub" in
+  ls-tree|show|branch|rev-parse)
+"""
+                + RUNNER_GIT_BOUNDARY
+                + """    ;;
+esac
 exit 0
 """,
                 encoding="utf-8",
             )
-            fake_git.write_text(fake_git.read_text().replace("set -euo pipefail\n", "set -euo pipefail\n" + RUNNER_GIT_BOUNDARY, 1))
             fake_git.chmod(0o755)
+            fake_sleep = bin_dir / "sleep"
+            fake_sleep.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            fake_sleep.chmod(0o755)
             fake_codex = bin_dir / "codex"
             fake_codex.write_text("#!/usr/bin/env bash\ncat >/dev/null\nprintf 'fake codex completed\\n'\n",
                                   encoding="utf-8")
@@ -1349,8 +1407,13 @@ exit 0
 
     def test_fix_round_guards_exactly_the_policy_compliant_target(self) -> None:
         branch = "fix/12-nv-accessible-label"
-        own = self._pr(21, branch, labels=("builder:codex",), author="chatgpt-codex-connector[bot]")
-        completed, guard = self._run_codex_fix_round(own)
+        targets = (
+            ("own", self._pr(21, branch, labels=("builder:codex",), author="chatgpt-codex-connector[bot]")),
+            ("human", self._pr(21, branch)),
+            ("foreign_builder", self._pr(21, branch, labels=("builder:claude",), author="claude[bot]")),
+        )
+        results = dict(_map_parallel(lambda item: (item[0], self._run_codex_fix_round(item[1])), targets))
+        completed, guard = results.pop("own")
         self.assertNotIn("refusing", completed.stderr)
         self.assertIn("fake codex completed", completed.stdout)
         self.assertIn("target_pr_branch", guard, completed.stdout + completed.stderr)
@@ -1359,12 +1422,8 @@ exit 0
         self.assertEqual(guard["allowed_branch_expected_head"], "c" * 40)
         self.assertEqual(guard["allowed_prefixes"], [])
         # Provenance is still required on a policy-compliant target.
-        for name, foreign in {
-            "human": self._pr(21, branch),
-            "foreign_builder": self._pr(21, branch, labels=("builder:claude",), author="claude[bot]"),
-        }.items():
+        for name, (completed, guard) in results.items():
             with self.subTest(case=name):
-                completed, guard = self._run_codex_fix_round(foreign)
                 self.assertEqual(completed.returncode, 1, completed.stdout + completed.stderr)
                 self.assertIn(f"head branch {branch} is not owned by this lane", completed.stderr)
                 self.assertEqual(guard, {})
@@ -1403,8 +1462,10 @@ exit 0
         tempfile.gettempdir()
         with patch.dict(os.environ):
             os.environ.pop('TMPDIR', None)
-            self.test_policy_compliant_handoff_withholds_destination_lane_prefixes()
-            self.test_generated_devin_to_codex_takeover_and_replay_need_no_prefix_patch()
+            _map_parallel(lambda fn: fn(), (
+                self.test_policy_compliant_handoff_withholds_destination_lane_prefixes,
+                self.test_generated_devin_to_codex_takeover_and_replay_need_no_prefix_patch,
+            ), max_workers=2)
 
     def test_fix_round_without_a_policy_keeps_the_lane_prefix_target(self) -> None:
         own = self._pr(21, "codex/issue-12", labels=("builder:codex",),
@@ -1441,12 +1502,14 @@ exit 0
         # fix/12-nv-accessible-label, miss the PR an earlier run opened on the
         # real name, and deliver the issue twice. Both a failed and an empty
         # lookup must abort before the guard is installed or a provider starts.
-        for name, lookup in (
+        lookups = (
             ("failed", "printf 'gh: HTTP 502\\n' >&2; exit 1"),
             ("empty", "printf '\\n'"),
+        )
+        for name, (completed, prompt, guard) in _map_parallel(
+            lambda item: (item[0], self._run_codex_lane("[]", title_lookup=item[1])), lookups, max_workers=2
         ):
             with self.subTest(lookup=name):
-                completed, prompt, guard = self._run_codex_lane("[]", title_lookup=lookup)
                 self.assertEqual(completed.returncode, 1, completed.stdout + completed.stderr)
                 self.assertIn("refusing issue #12; could not read the issue title needed to "
                               "resolve the owner/repo policy branch", completed.stderr)
@@ -1466,14 +1529,20 @@ exit 0
             "-fix/12": False, "fix/12 x": False, "fix/12~": False, "": False,
             "x" * 201: False, "x" * 200: True,
         }
-        for branch, expected in cases.items():
+        branches = list(cases)
+        probe = subprocess.run(
+            ["bash", "-c", function + '\nfor b in "$@"; do if is_valid_ref "$b"; then echo 1; else echo 0; fi; done',
+             "probe", *branches],
+            cwd=ROOT, text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        results = probe.stdout.splitlines()
+        self.assertEqual(len(results), len(branches), probe.stdout + probe.stderr)
+        for branch, actual in zip(branches, results, strict=True):
+            expected = cases[branch]
             with self.subTest(branch=branch):
                 self.assertEqual(branch_policy.is_valid_ref(branch), expected)
-                probe = subprocess.run(
-                    ["bash", "-c", function + '\nis_valid_ref "$1"', "probe", branch],
-                    cwd=ROOT, text=True, capture_output=True, check=False,
-                )
-                self.assertEqual(probe.returncode == 0, expected, probe.stderr)
+                self.assertEqual(actual == "1", expected, probe.stderr)
 
     def test_runner_without_policy_keeps_lane_prefix_write_authority(self) -> None:
         _runner, text = self._generate(_config_with_policy(None))
@@ -1514,12 +1583,14 @@ exit 0
         self.assertIn("devin-ai-integration", text)
 
     def test_label_alone_or_author_alone_is_sufficient_lane_provenance(self) -> None:
-        for own in (
+        own_cases = (
             self._pr(77, "fix/12-nv-accessible-label", labels=("builder:codex",)),
             self._pr(77, "fix/12-nv-accessible-label", author="ChatGPT-Codex-Connector[bot]"),
+        )
+        for own, (completed, _prompt, _guard) in _map_parallel(
+            lambda own: (own, self._run_codex_lane(json.dumps([own]))), own_cases, max_workers=2
         ):
             with self.subTest(pr=own):
-                completed, _prompt, _guard = self._run_codex_lane(json.dumps([own]))
                 self.assertEqual(completed.returncode, 0, completed.stderr)
 
     def test_delivery_snapshot_ignores_pull_requests_without_this_lanes_provenance(self) -> None:
@@ -1538,9 +1609,10 @@ exit 0
             "other_policy_branch": self._pr(77, "fix/12-something-else", labels=("builder:codex",)),
             "lane_prefix_not_policy_branch": self._pr(77, "codex/issue-12", labels=("builder:codex",)),
         }
-        for name, foreign in cases.items():
+        for name, (completed, _prompt, _guard) in _map_parallel(
+            lambda item: (item[0], self._run_codex_lane(json.dumps([item[1]]))), cases.items()
+        ):
             with self.subTest(case=name):
-                completed, _prompt, _guard = self._run_codex_lane(json.dumps([foreign]))
                 self.assertEqual(completed.returncode, 3, completed.stderr)
                 self.assertIn("no validated delivery for issue #12", completed.stderr)
 
@@ -1551,6 +1623,133 @@ exit 0
         completed, _prompt, _guard = self._run_codex_lane(json.dumps(listing))
         self.assertNotEqual(completed.returncode, 0)
         self.assertIn("multiple pull requests carry the lane provenance", completed.stderr)
+
+
+class _BufferedTestResult(unittest.TestResult):
+    """Thread-local TestResult that records events for main-thread replay."""
+
+    def __init__(self, *, failfast: bool = False) -> None:
+        super().__init__()
+        self.failfast = failfast
+        self.events: list[tuple[str, tuple]] = []
+
+    def replay(self, target: unittest.TestResult) -> None:
+        for name, args in self.events:
+            if (method := getattr(target, name, None)) is not None:
+                method(*args)
+
+
+for _ev in (
+    "startTest", "stopTest", "addSuccess", "addFailure", "addError",
+    "addSkip", "addExpectedFailure", "addUnexpectedSuccess", "addSubTest", "addDuration",
+):
+    if hasattr(unittest.TestResult, _ev):
+        def _mk(n: str, b):
+            def _rec(self: _BufferedTestResult, *a) -> None:
+                b(self, *a)
+                self.events.append((n, a))
+            return _rec
+        setattr(_BufferedTestResult, _ev, _mk(_ev, getattr(unittest.TestResult, _ev)))
+
+
+class _ParallelClassSuite(unittest.TestSuite):
+    """Run isolated TestCase methods of one class concurrently, replaying results in order."""
+
+    def __init__(self, test_cls: type[unittest.TestCase], parallel: list[unittest.TestCase],
+                 serial: list[unittest.TestCase] = ()) -> None:
+        self._test_cls, self._parallel, self._serial = test_cls, list(parallel), list(serial)
+        self._max_workers = min(2, os.cpu_count() or 1)
+        super().__init__([*self._parallel, *self._serial])
+
+    def run(self, result: unittest.TestResult, debug: bool = False) -> unittest.TestResult:
+        if (
+            debug
+            or getattr(result, "failfast", False)
+            or getattr(result, "shouldStop", False)
+            or len(self._parallel) <= 1
+            or self._max_workers <= 1
+            or getattr(self._test_cls, "__unittest_skip__", False)
+        ):
+            return super().run(result, debug=debug)
+        try:
+            self._test_cls.setUpClass()
+        except Exception as exc:
+            err = sys.exc_info()
+            self._test_cls.doClassCleanups()
+            for test in self:
+                result.startTest(test)
+                if isinstance(exc, unittest.SkipTest):
+                    result.addSkip(test, str(exc))
+                else:
+                    result.addError(test, err)
+                result.stopTest(test)
+            return result
+        try:
+            def _run_one(test: unittest.TestCase) -> _BufferedTestResult:
+                buf = _BufferedTestResult(failfast=result.failfast)
+                test.run(buf)
+                return buf
+
+            with ThreadPoolExecutor(max_workers=self._max_workers) as pool:
+                futures = [pool.submit(_run_one, t) for t in self._parallel]
+                for future in futures:
+                    if result.shouldStop:
+                        for pending in futures:
+                            pending.cancel()
+                        break
+                    future.result().replay(result)
+            for test in self._serial:
+                if result.shouldStop:
+                    break
+                test.run(result)
+        finally:
+            try:
+                self._test_cls.tearDownClass()
+            except Exception:
+                result.addError(self._parallel[0], sys.exc_info())
+            finally:
+                self._test_cls.doClassCleanups()
+        return result
+
+
+_SERIAL_RUNNER_TESTS = frozenset({
+    "test_handoff_runner_without_ambient_tmpdir_keeps_guard_exit_and_replay_contracts",
+})
+
+
+class ParallelSuiteTests(unittest.TestCase):
+    def test_failfast_runs_serially_and_does_not_execute_tests_after_first_failure(self) -> None:
+        executed: list[str] = []
+
+        class _Sample(unittest.TestCase):
+            def test_first(self) -> None:
+                executed.append("first")
+                self.fail("boom")
+
+            def test_second(self) -> None:
+                executed.append("second")
+
+        suite = _ParallelClassSuite(_Sample, [_Sample("test_first"), _Sample("test_second")])
+        result = unittest.TestResult()
+        result.failfast = True
+        suite.run(result)
+        self.assertEqual(executed, ["first"])
+        self.assertEqual(result.testsRun, 1)
+        self.assertEqual(len(result.failures), 1)
+
+
+def load_tests(loader, standard_tests, pattern):
+    del loader, pattern
+    rewritten = unittest.TestSuite()
+    for suite in standard_tests:
+        cases = list(suite)
+        if cases and all(isinstance(t, GeneratedRunnerTests) for t in cases):
+            serial = [t for t in cases if t._testMethodName in _SERIAL_RUNNER_TESTS]
+            parallel = [t for t in cases if t._testMethodName not in _SERIAL_RUNNER_TESTS]
+            rewritten.addTest(_ParallelClassSuite(GeneratedRunnerTests, parallel, serial))
+        else:
+            rewritten.addTest(suite)
+    return rewritten
 
 
 if __name__ == "__main__":
