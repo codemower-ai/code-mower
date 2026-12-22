@@ -231,14 +231,10 @@ def first_user_readiness_scorecard(
         ),
         _readiness_check(
             check_id="easy-init-generated",
-            title="Easy-mode setup writes reviewable generated files",
+            title="Zero-workflow setup writes reviewable .code-mower/policy.yml",
             status=(
                 "pass"
-                if (
-                    (generated_dir / "code-mower-init-plan.json").is_file()
-                    and (generated_dir / "smoke-tests.sh").is_file()
-                    and (generated_dir / "tools" / "code_mower").is_file()
-                )
+                if (generated_dir / ".code-mower" / "policy.yml").is_file()
                 else "fail"
             ),
             evidence=str(generated_dir),

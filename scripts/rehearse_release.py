@@ -230,7 +230,7 @@ from pathlib import Path
 assert Path(code_mower.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
 assert all(importlib.util.find_spec(n) is None for n in ('slack_sdk', 'slack_bolt', 'mcp', 'keyring', 'graphify'))
 """)
-    preview = cli(py, "init", "--easy")
+    preview = cli(py, "init")
     assert "slack" not in preview.lower()
     assert list((work / "home").iterdir()) == []
     checks.append("fresh_default_slack_free_no_network_or_service")

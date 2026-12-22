@@ -10,7 +10,7 @@ from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from code_mower import cli, config, init, next_steps, participants, session
+from code_mower import cli, config, next_steps, package_rendering, participants, session
 
 
 STARTER = Path(__file__).resolve().parents[1] / "src/code_mower/templates/code-mower.example.yml"
@@ -49,29 +49,6 @@ class ParticipantTests(unittest.TestCase):
         self.assertTrue(updated["lanes"]["devin_cli"]["merge_authority"])
         self.assertTrue(any(issue.path == "lanes.devin_cli" for issue in config.validate_config(updated)))
 
-    def test_narrowing_selection_reports_removal_of_promoted_and_custom_reviewers(self):
-        for lane_id in ("greptile", "custom_security"):
-            with self.subTest(lane=lane_id):
-                source = copy.deepcopy(self.config)
-                source["lanes"][lane_id] = copy.deepcopy(source["lanes"]["greptile"])
-                source["lanes"][lane_id]["merge_authority"] = True
-                source["lanes"][lane_id]["informational"] = False
-                if lane_id == "custom_security":
-                    source["lanes"][lane_id]["labels"] = {
-                        "needs": "needs-custom-security-audit", "done": "custom-security-audit-done",
-                        "blocked": "custom-security-audit-blocked",
-                    }
-                source["profiles"]["recommended"]["lanes"].append(lane_id)
-                plan = init.render_init_plan(source, participants=("claude", "codex", "devin"))
-                self.assertEqual(plan.data["participant_selection"]["review_lanes_removed"], [lane_id])
-                self.assertEqual(plan.data["participant_selection"]["merge_authority_lanes_removed"], [lane_id])
-                self.assertIn(f"removes merge-authority reviewer {lane_id}", plan.text)
-                self.assertIn("gate requirements will no longer include it", plan.text)
-                self.assertNotIn(lane_id, plan.data["profile"]["lanes"])
-                saved = next(item for item in plan.data["generated_files"] if item["path"] == "code-mower.yml")["config_data"]
-                self.assertTrue(saved["lanes"][lane_id]["merge_authority"])
-                self.assertIn(lane_id, source["profiles"]["recommended"]["lanes"])
-
     def test_picker_addition_keeps_an_existing_promoted_reviewer_selected(self):
         source = participants.config_with_participants(self.config, ("claude", "codex"))
         source["profiles"]["recommended"]["lanes"].append("greptile")
@@ -81,10 +58,9 @@ class ParticipantTests(unittest.TestCase):
         self.assertIn("greptile", initial)
         with mock.patch("sys.stdin.isatty", return_value=True), mock.patch("builtins.input", side_effect=["3", ""]), redirect_stderr(io.StringIO()):
             selected = participants.pick_participants(initial)
-        plan = init.render_init_plan(source, participants=selected)
-        self.assertIn("devin_cli", plan.data["profile"]["lanes"])
-        self.assertIn("greptile", plan.data["profile"]["lanes"])
-        self.assertEqual(plan.data["participant_selection"]["review_lanes_removed"], [])
+        updated = participants.config_with_participants(source, selected)
+        self.assertIn("devin_cli", updated["profiles"]["recommended"]["lanes"])
+        self.assertIn("greptile", updated["profiles"]["recommended"]["lanes"])
 
     def test_cursor_selection_does_not_enable_bugbot_or_a_review_gate(self):
         result = participants.config_with_participants(self.config, ("claude", "codex", "cursor", "grok-bot"))
@@ -105,76 +81,21 @@ class ParticipantTests(unittest.TestCase):
         self.assertFalse(member["can_coordinate"])
         self.assertFalse(member["reviewer"]["merge_authority"])
 
-    def test_generated_config_round_trips_selection_and_devin_workflow(self):
-        plan = init.render_init_plan(
-            self.config, config_path=str(STARTER), package_mode=True,
-            participants=("claude", "codex", "devin"),
-        )
-        with tempfile.TemporaryDirectory() as tmp:
-            output = Path(tmp) / "generated"
-            init.apply_init_plan(plan, output)
-            saved = config.load_config(output / "code-mower.yml")
-            self.assertEqual(config.validate_config(saved), [])
-            self.assertEqual(participants.configured_participants(saved), ("claude", "codex", "devin"))
-            self.assertEqual(saved["profiles"]["recommended"]["lanes"], ["claude_audit", "codex", "devin_cli"])
-            rerender = init.render_init_plan(saved, config_path=str(output / "code-mower.yml"), package_mode=True)
-            self.assertEqual(rerender.data["labels"], plan.data["labels"])
-            self.assertIn("devin_cli", (output / ".github/workflows/local-cli-audit.yml").read_text())
-            self.assertNotIn("gitar", " ".join(plan.data["labels"]))
-
-    def test_fresh_cli_accepts_with_without_a_config_positional_argument(self):
-        with tempfile.TemporaryDirectory() as tmp, working_directory(tmp):
-            output = io.StringIO()
-            with redirect_stdout(output):
-                self.assertEqual(cli.main(["init", "--with", "claude,codex,devin", "--json"]), 0)
-            self.assertEqual(json.loads(output.getvalue())["profile"]["lanes"], ["claude_audit", "codex", "devin_cli"])
-            self.assertEqual(list(Path(tmp).iterdir()), [])
-
     def test_picker_toggles_devin_and_keeps_default_peers(self):
         with mock.patch("sys.stdin.isatty", return_value=True), mock.patch("builtins.input", side_effect=["bad", "3", ""]), redirect_stderr(io.StringIO()):
             self.assertEqual(participants.pick_participants(participants.DEFAULT_PARTICIPANTS), ("claude", "codex", "devin"))
 
-    def test_init_cli_normalizes_selection_and_keeps_transport_through_picker(self):
-        for interactive in (False, True):
-            for transport in ("devin_cli", "devin_api_v3", "Devin Cloud"):
-                with self.subTest(interactive=interactive, transport=transport), tempfile.TemporaryDirectory() as tmp, working_directory(tmp):
-                    output = io.StringIO()
-                    args = ["--with", f" Claude Code , CODEX , {transport} , claude_audit , devin ", "--json"]
-                    if interactive:
-                        args.append("--interactive")
-                    with mock.patch.object(participants, "pick_participants", wraps=participants.pick_participants) as picker, mock.patch("sys.stdin.isatty", return_value=True), mock.patch("builtins.input", return_value=""), redirect_stderr(io.StringIO()), redirect_stdout(output):
-                        self.assertEqual(init.main(args), 0)
-                    if interactive:
-                        picker.assert_called_once_with(("claude", "codex", "devin"))
-                    else:
-                        picker.assert_not_called()
-                    plan = json.loads(output.getvalue())
-                    saved = next(item["config_data"] for item in plan["generated_files"] if item["path"] == "code-mower.yml")
-                    self.assertEqual(saved["session_defaults"]["participants"], ["claude", "codex", "devin"])
-                    expected = "devin_cli" if transport == "devin_cli" else "devin_api_v3"
-                    self.assertEqual(saved["session_defaults"]["transports"], {"devin": expected})
-                    self.assertEqual(config.validate_config(saved), [])
-                    self.assertEqual(list(Path(tmp).iterdir()), [])
-
     def test_cli_rejects_invalid_selections_before_building_or_picking(self):
         for raw in ("", " ", ",claude", "claude,", "claude,,codex", "claude, ,codex", "mystery-agent", "devin_cli,devin_api_v3"):
-            for command in ("session", "init", "interactive-init"):
-                with self.subTest(raw=raw, command=command), tempfile.TemporaryDirectory() as tmp, working_directory(tmp):
-                    error = io.StringIO()
-                    with mock.patch.object(participants, "pick_participants") as picker, mock.patch.object(session, "build_session") as build, mock.patch.object(init, "render_init_plan") as render, redirect_stderr(error):
-                        if command == "session":
-                            rc = session.main(["start", "--repo", "owner/repo", "--host", "codex", "--with", raw, "--dry-run"])
-                        else:
-                            args = ["--with", raw]
-                            if command == "interactive-init":
-                                args.append("--interactive")
-                            rc = init.main(args)
-                    self.assertEqual(rc, 1)
-                    self.assertIn("error:", error.getvalue())
-                    picker.assert_not_called()
-                    build.assert_not_called()
-                    render.assert_not_called()
-                    self.assertEqual(list(Path(tmp).iterdir()), [])
+            with self.subTest(raw=raw), tempfile.TemporaryDirectory() as tmp, working_directory(tmp):
+                error = io.StringIO()
+                with mock.patch.object(participants, "pick_participants") as picker, mock.patch.object(session, "build_session") as build, redirect_stderr(error):
+                    rc = session.main(["start", "--repo", "owner/repo", "--host", "codex", "--with", raw, "--dry-run"])
+                self.assertEqual(rc, 1)
+                self.assertIn("error:", error.getvalue())
+                picker.assert_not_called()
+                build.assert_not_called()
+                self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_picker_can_cancel_and_refuses_noninteractive_input(self):
         with mock.patch("sys.stdin.isatty", return_value=False), self.assertRaisesRegex(config.ConfigError, "--with"):
@@ -184,11 +105,14 @@ class ParticipantTests(unittest.TestCase):
                 participants.pick_participants(participants.DEFAULT_PARTICIPANTS)
 
     def test_next_steps_uses_saved_selections_and_configuration_path(self):
-        plan = init.render_init_plan(self.config, config_path=str(STARTER), participants=("claude", "codex", "devin"))
+        configured = participants.config_with_participants(self.config, ("claude", "codex", "devin"))
         with tempfile.TemporaryDirectory() as tmp:
             output_dir = Path(tmp) / "generated"
-            init.apply_init_plan(plan, output_dir)
+            output_dir.mkdir(parents=True)
             saved_path = str(output_dir / "code-mower.yml")
+            Path(saved_path).write_text(
+                package_rendering._render_provider_catalog(configured), encoding="utf-8"
+            )
             output = io.StringIO()
             with redirect_stdout(output):
                 self.assertEqual(next_steps.main(["--config", saved_path, "--json"]), 0)
@@ -230,12 +154,6 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(plan['context']['schema'], 'code_mower.contextReadiness.v1')
             self.assertNotIn('example-context', json.dumps(plan))
             self.assertIn('session context deliver', json.dumps(plan))
-        source = dict(config.load_config(STARTER))
-        source['context'] = {'schema': 'code_mower.contextPolicy.v1', 'connection': 'example-context',
-                             'policy_version': 'v1', 'required': True}
-        generated = init.render_init_plan(source, config_path=str(STARTER), participants=('claude', 'codex'))
-        gate = next(entry for entry in generated.data['generated_files'] if entry['path'] == '.github/workflows/code-mower-gate.yml')
-        self.assertEqual(gate['context_required'], 'true')
 
     def test_each_agent_host_is_the_implicit_orchestrator(self):
         for host in ("claude", "codex", "cursor", "grok-bot", "antigravity"):
@@ -260,10 +178,13 @@ class SessionTests(unittest.TestCase):
 
     def test_saved_selection_is_reused_without_launching_providers(self):
         source = config.load_config(STARTER)
-        plan = init.render_init_plan(source, config_path=str(STARTER), participants=("claude", "codex", "devin"))
+        configured = participants.config_with_participants(source, ("claude", "codex", "devin"))
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"
-            init.apply_init_plan(plan, root)
+            root.mkdir(parents=True)
+            (root / "code-mower.yml").write_text(
+                package_rendering._render_provider_catalog(configured), encoding="utf-8"
+            )
             (root / ".git").mkdir()
             with working_directory(root), mock.patch("subprocess.run", side_effect=AssertionError("must not launch a provider")), mock.patch.dict(os.environ, {"CODE_MOWER_HOST": "codex"}):
                 output = io.StringIO()
@@ -344,7 +265,6 @@ class SessionTests(unittest.TestCase):
 
     def test_antigravity_opt_in_merge_authority_third_peer_parity_and_workflows(self):
         from code_mower import package, pr_ops
-        from code_mower.doctor_checks.provider_review_hygiene import check_review_hygiene
         from code_mower.provider_registry import REFERENCE_PROVIDERS
 
         expected_hygiene = {
@@ -411,27 +331,6 @@ class SessionTests(unittest.TestCase):
         unrelated_spec = pr_ops.LaneSpec("claude_review", "claude", "claude-review", "manual", "needs-claude-review", "claude-review-done", "claude-review-blocked", frozenset(), frozenset())
         gemini_ag_author = pr_ops.LaneSpec("gemini_cli", "antigravity", "gemini", "local_cli", "needs-gemini-cli-audit", "gemini-cli-audit-done", "gemini-cli-audit-blocked", frozenset(), frozenset())
         self.assertEqual(pr_ops_parity._resolve_lane_verdicts((unrelated_spec, gemini_ag_author), {"claude": "PASS", "antigravity": "PASS"}), {})
-
-        plan = init.render_init_plan(minimal, config_path=str(STARTER), package_mode=True, participants=("claude", "codex", "antigravity"))
-        self.assertIn("antigravity_cli", plan.data["merge_authority_lanes"])
-        self.assertNotIn("antigravity_cli", plan.data["informational_lanes"])
-        with tempfile.TemporaryDirectory() as tmp:
-            output = Path(tmp) / "generated"
-            init.apply_init_plan(plan, output)
-            for wf in (
-                ".github/workflows/local-cli-audit.yml",
-                ".github/workflows/local-audit-publication.yml",
-                ".github/workflows/antigravity-cli-clear-stale.yml",
-            ):
-                self.assertTrue((output / wf).is_file(), wf)
-            self.assertIn("tools/run_antigravity_audit_pr.sh", (output / ".github/workflows/local-cli-audit.yml").read_text("utf-8"))
-            hygiene = check_review_hygiene(
-                "antigravity_cli",
-                configured["lanes"]["antigravity_cli"],
-                repo_root=output,
-                config=configured,
-            )
-            self.assertEqual(hygiene.status, "pass")
 
         brief = session.build_session(repo="team/project", host="codex", selected=("claude", "codex", "antigravity"), config={})
         antigravity_member = next(m for m in brief["participants"] if m["id"] == "antigravity")

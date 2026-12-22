@@ -65,81 +65,10 @@ def _starter_config() -> dict[str, object]:
 
 
 class InitConfigSourceTests(TestCase):
-    def test_packaged_starter_is_identified_in_text_and_json(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            plan = code_mower_init.render_init_plan(
-                _starter_config(),
-                config_path="code-mower.example.yml",
-                package_mode=True,
-                package_command="code-mower",
-                repo_root=tmp,
-            )
-
-        self.assertEqual(plan.data["config_source"]["kind"], "packaged_starter")
-        self.assertEqual(plan.data["config_source"]["requested_path"], "code-mower.example.yml")
-        self.assertFalse(plan.data["config_source"]["root_config_present"])
-        self.assertEqual(plan.data["setup_drift_hint"], "")
-        self.assertIn("Config source: packaged starter (code-mower.example.yml)", plan.text)
-        self.assertNotIn("Setup drift:", plan.text)
-
-    def test_root_config_with_starter_points_at_explicit_config_and_drift(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            Path(tmp, "code-mower.yml").write_text("version: 1\n", encoding="utf-8")
-            plan = code_mower_init.render_init_plan(
-                _starter_config(),
-                config_path="code-mower.example.yml",
-                package_mode=True,
-                package_command="code-mower",
-                repo_root=tmp,
-            )
-
-        hint = plan.data["setup_drift_hint"]
-        self.assertTrue(plan.data["config_source"]["root_config_present"])
-        self.assertIn("code-mower init code-mower.yml", hint)
-        self.assertIn("setup-drift", hint)
-        self.assertIn("docs/upgrade-existing-repo.md", hint)
-        self.assertIn("Setup drift:", plan.text)
-
-    def test_explicit_repository_config_never_gets_drift_hint(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            Path(tmp, "code-mower.yml").write_text("version: 1\n", encoding="utf-8")
-            plan = code_mower_init.render_init_plan(
-                _starter_config(),
-                config_path="code-mower.yml",
-                package_mode=True,
-                package_command="code-mower",
-                repo_root=tmp,
-            )
-
-        self.assertEqual(plan.data["config_source"]["kind"], "explicit_repository_config")
-        self.assertEqual(plan.data["setup_drift_hint"], "")
-        self.assertIn("Config source: explicit repository config (code-mower.yml)", plan.text)
-
     def test_default_config_selection_behavior_is_unchanged(self) -> None:
         resolved = code_mower_init._resolve_config_path("code-mower.example.yml")
         self.assertEqual(resolved.name, "code-mower.example.yml")
         self.assertTrue(resolved.is_file())
-
-    def test_explicit_same_named_file_is_not_the_packaged_starter(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            explicit_path = str(Path(tmp) / "code-mower.example.yml")
-            Path(tmp, "code-mower.yml").write_text("version: 1\n", encoding="utf-8")
-            plan = code_mower_init.render_init_plan(
-                _starter_config(),
-                config_path=explicit_path,
-                package_mode=True,
-                package_command="code-mower",
-                repo_root=tmp,
-                source_kind="explicit_repository_config",
-            )
-
-        self.assertEqual(plan.data["config_source"]["kind"], "explicit_repository_config")
-        self.assertEqual(plan.data["config_source"]["requested_path"], explicit_path)
-        self.assertEqual(plan.data["setup_drift_hint"], "")
-        self.assertIn(
-            f"Config source: explicit repository config ({explicit_path})", plan.text
-        )
-        self.assertNotIn("Setup drift:", plan.text)
 
     def test_resolution_context_keeps_supplied_same_named_file_explicit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -156,34 +85,6 @@ class InitConfigSourceTests(TestCase):
         # The user-supplied file resolves to itself, not the packaged
         # fallback, so main must classify it as an explicit repository config.
         self.assertEqual(resolved, Path("code-mower.example.yml"))
-
-    def test_packaged_fallback_shows_stable_starter_name(self) -> None:
-        resolved = code_mower_init._resolve_config_path("code-mower.example.yml")
-        self.assertTrue(resolved.is_absolute())
-        with tempfile.TemporaryDirectory() as tmp:
-            plan = code_mower_init.render_init_plan(
-                _starter_config(),
-                config_path=str(resolved),
-                package_mode=True,
-                package_command="code-mower",
-                repo_root=tmp,
-                source_kind="packaged_starter",
-            )
-
-        self.assertEqual(plan.data["config_source"]["kind"], "packaged_starter")
-        self.assertEqual(
-            plan.data["config_source"]["requested_path"], "code-mower.example.yml"
-        )
-        self.assertIn(
-            "Config source: packaged starter (code-mower.example.yml)", plan.text
-        )
-        source_line = next(
-            line for line in plan.text.splitlines() if line.startswith("Config source:")
-        )
-        self.assertNotIn(str(resolved), source_line)
-        self.assertNotIn(
-            str(resolved), json.dumps(plan.data["config_source"], sort_keys=True)
-        )
 
 
 class ControllerConfigFailureTests(TestCase):

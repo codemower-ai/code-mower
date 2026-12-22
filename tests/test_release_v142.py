@@ -177,10 +177,6 @@ class PackagedTemplateConsistencyTests(unittest.TestCase):
             _read(self.LANE_README),
         )
 
-    def test_never_expiry_is_what_init_actually_advertises(self):
-        init_source = _read("src/code_mower/init.py")
-        self.assertIn("(YYYY-MM-DD or never)", init_source)
-
 
 class PublicReleaseChecklistTests(unittest.TestCase):
     def test_checklist_names_v230_as_the_source_entrypoint(self):
@@ -688,22 +684,16 @@ try:
     discovery = json.loads(run(['doctor', *selector, '--profile', profile, '--devin', '--json'], True))
     assert discovery['mode'] == 'doctor'
     for mode in ('--dry-run', '--apply'):
-        command = ['init', *selector, '--profile', profile, '--set-transport', 'devin=devin_api_v3', mode, '--json']
+        command = ['init', mode, '--json']
         if mode == '--apply':
-            command += ['--output-dir', '.code-mower.generated', '--skip-actionlint', '--skip-github-labels']
+            command += ['--output-dir', '.code-mower.generated']
         payload = json.loads(run(command))
-        if mode == '--dry-run':
-            assert payload['profile']['id'] == profile
-        else:
-            staged_plan = json.loads(Path('.code-mower.generated/code-mower-init-plan.json').read_text())
-            assert staged_plan['profile']['id'] == profile
+        assert payload['workflow_mode'] == 'zero_workflow'
+        if mode == '--apply':
+            assert Path('.code-mower.generated/.code-mower/policy.yml').is_file()
         assert (source.read_bytes() if source.exists() else None) == before
-    shutil.copyfile('.code-mower.generated/code-mower.yml', source)
-    config = load_config(source)
-    assert config['session_defaults']['transports']['devin'] == 'devin_api_v3'
-    rendered = run(['doctor', str(source), '--profile', profile, '--devin'], True)
-    assert f'doctor {source} --profile {profile} --devin' in rendered, rendered
-    assert '--packaged-starter' not in rendered, rendered
+    rendered = run(['doctor', '--packaged-starter', '--profile', profile, '--devin'], True)
+    assert 'doctor' in rendered, rendered
 finally:
     os.chdir(previous)
 '''

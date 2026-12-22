@@ -1,5 +1,4 @@
 import io
-import shutil
 import subprocess
 import tempfile
 import unittest
@@ -8,7 +7,7 @@ from unittest.mock import Mock, patch
 
 import yaml
 
-from code_mower import __version__, agent_rules, config, onboarding_v2 as onboarding, policy_spec
+from code_mower import agent_rules, config, onboarding_v2 as onboarding, policy_spec
 from code_mower.policy_profiles import POLICY_PROFILES
 
 
@@ -40,6 +39,7 @@ class OnboardingTests(unittest.TestCase):
             self.assertEqual((env.repo_slug, env.default_branch), ("owner/repo", "release/next"))
 
     def test_branch_fallback(self):
+        (self.root / ".git").mkdir(exist_ok=True)
         for refs, expected in [({"main", "master"}, "main"), ({"master"}, "master"), (set(), "main")]:
             def run(args, branches=refs, **kwargs):
                 exists = args[-1] == "refs/remotes/origin/HEAD" or args[-1].removeprefix("refs/heads/") in branches
@@ -81,19 +81,11 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(env.available_clis, ("gh", "agy"))
         self.assertEqual(env.ci_workflows, (".github/workflows/ci.yaml",))
         self.assertEqual(env.legacy_workflows, tuple(f".github/workflows/{name}" for name in legacy))
-        plan = onboarding.build_zero_guesswork_plan(env, preset="solo", workflow_mode=" THIN ")
+        plan = onboarding.build_zero_guesswork_plan(env, preset="solo")
         self.assertEqual(plan.workflows_to_prune, env.legacy_workflows)
-        ((path, caller),) = plan.workflows_to_write
-        self.assertEqual(path, ".github/workflows/code-mower.yml")
-        self.assertEqual(caller, agent_rules.render_thin_gate_caller_workflow(
-            reusable_ref=f"v{__version__}", policy_profile="solo", gate_publisher="cloud_app",
-        ))
-        workflow = yaml.load(caller, Loader=yaml.BaseLoader)
-        self.assertEqual(set(workflow["on"]), {"pull_request_target", "issue_comment", "workflow_run", "workflow_dispatch"})
-        self.assertEqual(workflow["jobs"]["gate"]["with"]["gate_publisher"], "cloud_app")
-        if actionlint := shutil.which("actionlint"):
-            subprocess.run([actionlint, "-"], input=caller, text=True, check=True, timeout=10)
-        self.assertEqual(plan.next_steps[1], f"Commit .code-mower/policy.yml and add {path} and prune obsolete workflows")
+        self.assertEqual(plan.workflows_to_write, ())
+        self.assertEqual(plan.next_steps[1], "Commit .code-mower/policy.yml and prune obsolete workflows")
+        self.assertRaises(ValueError, onboarding.build_zero_guesswork_plan, env, preset="solo", workflow_mode="thin")
 
     def test_existing_thin_callers(self):
         canonical, alternate = agent_rules.THIN_WORKFLOW_RELPATHS
@@ -105,9 +97,6 @@ class OnboardingTests(unittest.TestCase):
         zero = onboarding.build_zero_guesswork_plan(env)
         self.assertEqual(zero.workflows_to_prune, (alternate, canonical))
         self.assertIn("prune", zero.next_steps[1])
-        thin = onboarding.build_zero_guesswork_plan(env, workflow_mode="thin")
-        self.assertEqual(thin.workflows_to_prune, (alternate,))
-        self.assertEqual(thin.workflows_to_write[0][0], canonical)
 
     def test_zero_workflow_presets(self):
         env = onboarding.detect_repo_environment(self.root)

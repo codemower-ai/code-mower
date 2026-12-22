@@ -1441,40 +1441,28 @@ class RunnerScriptContractTests(unittest.TestCase):
                 self.assertIn("closes a different issue, is not delivered", text)
 
     def test_runner_scripts_resolve_lane_delivery_explicitly(self) -> None:
-        from code_mower import config, init
-        with tempfile.TemporaryDirectory() as tmp:
-            generated = Path(tmp)/"generated"
-            cfg = config.load_config(ROOT/"src/code_mower/templates/code-mower.example.yml")
-            init.apply_init_plan(init.render_init_plan(cfg, package_mode=True, repo_root=ROOT, builders=init._parse_builder_lanes("codex,claude")),
-                                 generated, source_root=ROOT)
-            for path in (RUNNER_TEMPLATE, REPO_RUNNER,
-                         generated/"tools/lanes/run_mac_lane.sh"):
-                with self.subTest(path=str(path)):
-                    text = path.read_text(encoding="utf-8")
-                    pin = text.index('${CODE_MOWER_LANE_DELIVERY_CMD:-}')
-                    installed = text.index("code-mower lane-delivery --help")
-                    capability = text.index('"${lane_delivery[@]}" lineage-capabilities')
-                    first_handoff = text.index('if [ -n "$HANDOFF_SOURCE_LANE" ]')
-                    self.assertLess(pin, installed)
-                    self.assertLess(installed, capability)
-                    self.assertLess(capability, first_handoff)
-                    self.assertIn('lane_delivery=( "${CODE_MOWER_LANE_DELIVERY_CMD}" )', text)
-                    self.assertIn("unsupported installed lineage capability", text)
-                    self.assertNotIn('${repo_root}/src/code_mower/lane_delivery.py', text)
-                    self.assertNotIn("lane-delivery contract inactive", text)
-                    self.assertIn('python3.14 python3.13 python3.12 python3', text)
+        for path in (RUNNER_TEMPLATE, REPO_RUNNER):
+            with self.subTest(path=str(path)):
+                text = path.read_text(encoding="utf-8")
+                pin = text.index('${CODE_MOWER_LANE_DELIVERY_CMD:-}')
+                installed = text.index("code-mower lane-delivery --help")
+                capability = text.index('"${lane_delivery[@]}" lineage-capabilities')
+                first_handoff = text.index('if [ -n "$HANDOFF_SOURCE_LANE" ]')
+                self.assertLess(pin, installed)
+                self.assertLess(installed, capability)
+                self.assertLess(capability, first_handoff)
+                self.assertIn('lane_delivery=( "${CODE_MOWER_LANE_DELIVERY_CMD}" )', text)
+                self.assertIn("unsupported installed lineage capability", text)
+                self.assertNotIn('${repo_root}/src/code_mower/lane_delivery.py', text)
+                self.assertNotIn("lane-delivery contract inactive", text)
+                self.assertIn('python3.14 python3.13 python3.12 python3', text)
 
     def test_maintained_and_generated_capability_boundary_precedes_all_effects(self) -> None:
         import shlex
         import sys
-        from code_mower import config, init
         from lineage_consumer_fixtures import fixture_shell_env
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            generated = root/"generated"
-            cfg = config.load_config(ROOT/"src/code_mower/templates/code-mower.example.yml")
-            init.apply_init_plan(init.render_init_plan(cfg, package_mode=True, repo_root=ROOT, builders=init._parse_builder_lanes("codex,claude")),
-                                 generated, source_root=ROOT)
             bin_dir = root/"candidate bin"
             bin_dir.mkdir()
             effects = root/"effects"
@@ -1496,7 +1484,7 @@ class RunnerScriptContractTests(unittest.TestCase):
                     env.pop('CODE_MOWER_LANE_DELIVERY_CMD', None)
                     if mode == "pin":
                         env['CODE_MOWER_LANE_DELIVERY_CMD'] = str(executable)
-                    for runner in (REPO_RUNNER, generated/'tools/lanes/run_mac_lane.sh'):
+                    for runner in (REPO_RUNNER,):
                         with self.subTest(mode=mode, capable=capable, runner=str(runner)):
                             result = subprocess.run(['bash', str(runner), '--lane', 'codex',
                                 '--repo', 'invalid', '--max-minutes', '1'], env=env,

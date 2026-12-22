@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from code_mower import config, init, lane_delivery, participants, remote_session_cli, role_eligibility as roles, session
+from code_mower import config, lane_delivery, participants, remote_session_cli, role_eligibility as roles, session
 from code_mower.devin_readiness import devin_readiness
 from code_mower.provider_capabilities import normalize_lane
 from code_mower.devin_work_orders import DevinWorkOrders
@@ -239,8 +239,6 @@ class RoleDecisionTests(unittest.TestCase):
                 cfg = copy.deepcopy(config.load_config(STARTER))
                 cfg.update(narrowing)
                 self.assertTrue(any(issue.path == "lanes.antigravity_cli" for issue in config.validate_config(cfg)))
-                with self.assertRaises(config.ConfigError):
-                    init.render_init_plan(cfg, config_path=str(STARTER))
                 narrowed = review_authority.review_authority("antigravity", config=narrowing)
                 self.assertFalse(narrowed["merge_authority"])
                 self.assertEqual((narrowed["reason"], narrowed["label"]), (expected_reason, review_authority.INFORMATIONAL_LABEL))
@@ -474,17 +472,9 @@ class SessionRoleAdmissionTests(unittest.TestCase):
             source = config.load_config(STARTER)
             source["lanes"][lane_id] = lane
             self.assertTrue(any(issue.path == "lanes." + lane_id for issue in config.validate_config(source)))
-            with self.assertRaises(config.ConfigError):
-                init.render_init_plan(source, config_path=str(STARTER))
 
     def test_setup_uses_the_same_builder_policy_without_changing_defaults(self):
         source = config.load_config(STARTER)
-        ordinary = init.render_init_plan(source, config_path=str(STARTER), builders=("codex", "claude"))
-        self.assertEqual(set(ordinary.data["builder_loop"]["role_eligibility"]), {"claude", "codex"})
-        disabled = copy.deepcopy(source)
-        disabled["role_policy"] = {"codex": {"builder": {"enabled": False}}}
-        with self.assertRaises(config.ConfigError):
-            init.render_init_plan(disabled, config_path=str(STARTER), builders=("codex",))
         selected = participants.config_with_participants(source, ("claude", "codex", "devin"))
         self.assertFalse(selected["lanes"]["devin_cli"]["merge_authority"])
 

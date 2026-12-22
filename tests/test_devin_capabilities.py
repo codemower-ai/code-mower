@@ -10,7 +10,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from code_mower import config, init, participants, session
+from code_mower import config, participants, session
 from code_mower.doctor_checks.providers import check_lane_runtime
 from code_mower.provider_capabilities import (
     LEGACY_CAPABILITIES, TRANSPORTS, lane_transport, normalize_config, normalize_lane, resolve_transport,
@@ -237,20 +237,6 @@ class DevinCapabilityTests(unittest.TestCase):
         for transport in ("devin_api_v3", "devin_cli"):
             with self.assertRaisesRegex(config.ConfigError, "cannot act as orchestrator"):
                 session.build_session(repo="owner/repo", host=transport, selected=("devin",), config={})
-
-    def test_configured_transport_and_cli_alias_survive_generated_setup(self):
-        source = config.load_config(STARTER)
-        for selection in ("devin", "devin_api_v3"):
-            with self.subTest(selection=selection), tempfile.TemporaryDirectory() as tmp:
-                source["session_defaults"] = {"participants": ["devin"], "transports": {"devin": "devin_api_v3"}}
-                plan = init.render_init_plan(source, participants=(selection,), package_mode=True)
-                self.assertEqual(plan.data["profile"]["lanes"], ["devin"])
-                init.apply_init_plan(plan, Path(tmp))
-                saved = config.load_config(Path(tmp) / "code-mower.yml")
-                self.assertEqual(config.validate_config(saved), [])
-                self.assertEqual(saved["session_defaults"]["transports"], {"devin": "devin_api_v3"})
-                self.assertFalse(saved["lanes"]["devin"]["merge_authority"])
-                self.assertNotIn("local-cli-audit.yml", [item["path"] for item in plan.data["generated_files"]])
 
     def test_cli_session_keeps_hosted_alias(self):
         output = io.StringIO()

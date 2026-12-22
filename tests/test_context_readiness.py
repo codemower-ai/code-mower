@@ -9,7 +9,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from code_mower import cli, config, context_connections, context_readiness, init, session
+from code_mower import cli, config, context_connections, context_readiness, session
 from code_mower.context_contract import ContextError
 from code_mower.context_store import ContextStore, NativeCredentialVault
 from test_context_connections import FakeBackend, MemoryVault
@@ -141,16 +141,23 @@ class ContextReadinessTests(unittest.TestCase):
         self.assertEqual(self.backend.calls, [])
 
     def test_general_doctor_board_and_explicit_report_bundle_do_not_collect_private_context(self):
-        from code_mower import board, lane_status
+        from code_mower import board, lane_status, package_rendering
         from code_mower.cloud_client import build_cloud_bundle, CloudBundleError
         from code_mower.doctor_checks.runner import run_doctor
         from test_board import _command_runner
         self.create()
         source = config.load_config(STARTER)
-        plan = init.render_init_plan(source, config_path=str(STARTER), package_mode=True,
-                                     context_connection='private-alias')
+        source["context"] = {
+            "schema": "code_mower.contextPolicy.v1",
+            "connection": "private-alias",
+            "policy_version": "v1",
+            "required": False,
+        }
         generated = self.root.parent / 'generated'
-        init.apply_init_plan(plan, generated)
+        generated.mkdir(parents=True, exist_ok=True)
+        (generated / 'code-mower.yml').write_text(
+            package_rendering._render_provider_catalog(source), encoding='utf-8'
+        )
         with mock.patch.object(context_readiness, 'ContextStore', return_value=self.store):
             report = run_doctor(config_path=generated / 'code-mower.yml',
                 provider_templates_path=ROOT / 'src/code_mower/templates/providers.yml', profile='recommended')
@@ -190,34 +197,8 @@ class ContextReadinessTests(unittest.TestCase):
 
 
 class ContextSetupTests(unittest.TestCase):
-    def test_init_round_trip_select_require_and_remove_preserves_participants(self):
-        source = config.load_config(STARTER)
-        original = init.render_init_plan(source, config_path=str(STARTER), package_mode=True)
-        selected = init.render_init_plan(source, config_path=str(STARTER), package_mode=True,
-                                        context_connection='example-context')
-        self.assertNotIn('context', source)
-        self.assertEqual(selected.data['profile'], original.data['profile'])
-        with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / 'generated'
-            init.apply_init_plan(selected, out)
-            saved = config.load_config(out / 'code-mower.yml')
-            self.assertEqual(saved['context']['connection'], 'example-context')
-            self.assertFalse(saved['context']['required'])
-            self.assertEqual(config.validate_config(saved), [])
-            for kwargs, expected in (({'context_required': True}, True), ({'without_context': True}, None)):
-                plan = init.render_init_plan(saved, config_path=str(out / 'code-mower.yml'), **kwargs)
-                proposed = next(item['config_data'] for item in plan.data['generated_files'] if item['path'] == 'code-mower.yml')
-                self.assertEqual(proposed.get('context', {}).get('required'), expected)
-            session_value = session.build_session(repo='owner/repo', host='codex', selected=('claude', 'codex'), config=saved)
-            self.assertEqual(session_value['context']['readiness'], 'unchecked')
-            self.assertNotIn('example-context', json.dumps(session_value))
-
-    def test_default_init_and_session_do_not_create_optional_context_requirements(self):
+    def test_default_session_does_not_create_optional_context_requirements(self):
         source = config.load_config(STARTER)
         with mock.patch.object(context_readiness, 'ContextStore', side_effect=AssertionError):
             result = session.build_session(repo='owner/repo', host='codex', selected=('claude', 'codex'), config=source)
             self.assertNotIn('context', result)
-        with self.assertRaises(config.ConfigError):
-            init.render_init_plan(source, context_connection='example', without_context=True)
-        with self.assertRaises(config.ConfigError):
-            init.render_init_plan(source, context_required=True)

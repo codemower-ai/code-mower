@@ -44,7 +44,9 @@ SHELL_FENCE_INFO = frozenset(
 )
 INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
 
-HISTORICAL_RE = re.compile(r"(^|/)(CHANGELOG\.md|release-history\.md|v[\d]+-release-notes\.md)$")
+HISTORICAL_RE = re.compile(
+    r"(^|/)(CHANGELOG\.md|release-history\.md|v[\d]+-release-notes\.md|oss-v1-checklist\.md)$"
+)
 
 
 def _current_guidance_files() -> list[Path]:

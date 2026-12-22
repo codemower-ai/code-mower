@@ -9,8 +9,6 @@ from pathlib import Path
 from unittest import mock
 
 from code_mower import decisions
-from code_mower.lane_configs import load_lane_config
-from code_mower.trailer_comment_labeler import resolve_label_decision
 
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -465,34 +463,29 @@ Findings:
         self.assertFalse(decisions.audit_blockers_are_decision_covered(body, (record,)))
 
     def test_sample_app_311_fixture_decision_covered_p2_yields_codex_done(self) -> None:
-        os.environ.pop("CODEX_BOT_AUTHORS", None)
-        config = load_lane_config("codex")
+        from code_mower import audit_labeler_lib
+
         transcript = json.loads(
             (FIXTURES / "sample_app_311_decision_transcript.json").read_text(
                 encoding="utf-8"
             )
         )
         audit_comment = transcript[-1]
-
-        decision, reason = resolve_label_decision(
-            _event(
-                "codex-audit-bot",
-                audit_comment["body"],
-                comment_id=int(audit_comment["id"]),
-            ),
-            current_head_sha=HEAD_SHA,
-            config=config,
-            issue_comments=transcript,
-            decision_authorities=("owner",),
+        decision_records = decisions.collect_decision_records_from_comments(
+            transcript, authorities=("owner",)
         )
-
-        self.assertIsNotNone(decision)
-        assert decision is not None
-        self.assertEqual(reason, "label done")
-        self.assertEqual(decision.add_label, "codex-audit-done")
+        lane = {
+            "id": "codex",
+            "author_lane": "codex",
+            "done": "codex-audit-done",
+            "blocked": "codex-audit-blocked",
+            "decision_coverage": True,
+        }
         self.assertEqual(
-            decision.remove_labels,
-            ("needs-codex-audit", "codex-audit-blocked"),
+            audit_labeler_lib.terminal_audit_trailer_verdict(
+                lane, audit_comment["body"], decisions=decision_records
+            ),
+            "done",
         )
 
     def test_extract_audit_findings_parses_publication_json_and_fails_closed(self) -> None:

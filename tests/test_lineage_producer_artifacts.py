@@ -11,9 +11,7 @@ import tempfile
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
-import yaml
-from code_mower import init, package
-from code_mower.config import load_config
+from code_mower import package
 from lineage_producer_fixtures import ACCEPTED_BASELINE, AUTHORITY, TRANSPORT, comments, episode, target
 from lineage_consumer_fixtures import policy, policy_text
 from code_mower.audit_labeler_lib import lineage_identity
@@ -28,7 +26,7 @@ BASE = "e818a3b639dfe903bdc16aff3674af98a5a08233"
 # move together to the digest below while preserving all prior handoff,
 # continuation, and creation semantics verbatim.
 CORE_HASH = "e0a0003bba601b64ddcfac887a6158e13af48eba21a5cc6b80445ef0b6f5cc5b"
-ASSETS = ("workflows/builder-lineage-producer.yml.j2", "lanes/lineage-producer.sh")
+ASSETS = ("lanes/lineage-producer.sh",)
 
 
 class ArtifactTests(unittest.TestCase):
@@ -193,29 +191,10 @@ print(json.dumps(raw))
         gh.chmod(0o755)
 
     def materialized(self, relative):
-        # Render through the installed package too: post-publication replay
-        # must not substitute even a checkout's rendering helper.
-        program = """
-import sys
-from pathlib import Path
-sys.meta_path = [f for f in sys.meta_path if '__editable__' not in str(f)]
-sys.path.insert(0, sys.argv[1])
-from code_mower import init
-assert Path(init.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve())
-source = Path(sys.argv[1]) / 'code_mower/templates' / sys.argv[2]
-print(init._render_workflow_template(source.read_text(), {}), end='')
-"""
-        result = subprocess.run([sys.executable, '-I', '-c', program,
-                                 str(self.installed), relative], cwd=self.root,
-                                capture_output=True, text=True, timeout=30)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        return result.stdout
+        return (self.installed / "code_mower/templates" / relative).read_text(encoding="utf-8")
 
-    def test_real_rendered_workflow_and_runner_failure_rows(self):
-        workflow = yaml.safe_load(self.materialized(ASSETS[0]))
-        self.assertEqual(set(workflow["permissions"].values()), {"read"})
-        body = workflow["jobs"]["attribute"]["steps"][-1]["run"]
-        scripts = [body, self.materialized(ASSETS[1])]
+    def test_real_rendered_runner_failure_rows(self):
+        scripts = [self.materialized(ASSETS[0])]
         for index, script in enumerate(scripts):
             for mode in ("success", "target-failed", "target-null", "branch-missing", "branch-case",
                          "labels-failed", "labels-null", "labels-malformed", "history-failed", "history-null",
@@ -284,120 +263,6 @@ print(init._render_workflow_template(source.read_text(), {}), end='')
         expected = package.committed_package_manifest_text(package.generate_committed_package_manifest(ROOT))
         self.assertEqual(expected, (ROOT/"code-mower-package-manifest.json").read_text())
 
-    def test_default_init_emits_activation_with_standalone_pure_helper(self):
-        config = load_config(ROOT / "src/code_mower/templates/code-mower.example.yml")
-        plan = init.render_init_plan(config, package_mode=True, repo_root=None)
-        output = self.root / "default-init"
-        init.apply_init_plan(plan, output, source_root=ROOT)
-        all_paths = [p.relative_to(output).as_posix() for p in output.rglob('*') if p.is_file()]
-        self.assertIn('.github/workflows/builder-lineage-producer.yml', all_paths)
-        self.assertIn('tools/lanes/lineage-producer.sh', all_paths)
-        # Existing live inputs match the accepted baseline, including explicitly
-        # approved workflow updates documented alongside the fixture.
-        retired_legacy_workflows = {
-            '.github/workflows/claude-audit-labeler.yml', '.github/workflows/claude-clear-stale.yml',
-            '.github/workflows/code-mower-agent-pr-labeler.yml', '.github/workflows/code-mower-fix-round-dispatch.yml',
-            '.github/workflows/code-mower-gate-reusable.yml', '.github/workflows/code-mower-gate.yml',
-            '.github/workflows/code-mower-pr-ops-reusable.yml', '.github/workflows/codex-audit-labeler.yml',
-            '.github/workflows/codex-clear-stale.yml', '.github/workflows/dispatch-lanes.yml',
-            '.github/workflows/lane-mac-runner.yml', '.github/workflows/local-audit-publication.yml',
-            '.github/workflows/local-audit-request.yml', '.github/workflows/local-cli-audit.yml',
-        }
-        paths = ['src/code_mower/init.py', 'tools/lanes/run_mac_lane.sh',
-                 'src/code_mower/templates/lanes/run_mac_lane.sh']
-        paths.extend(rel for p in (ROOT/'.github/workflows').glob('*')
-                     if (rel := p.relative_to(ROOT).as_posix()) not in retired_legacy_workflows)
-        baseline = self.accepted_baseline()['unchanged_files']
-        # #1022 explicitly adds verified local-audit publication and updates its
-        # labeler/runner consumers. Preserve the accepted lineage baseline itself;
-        # test_audit_publication.py owns these successor workflows and their parity.
-        publication_workflows = {
-            '.github/workflows/local-audit-publication.yml',
-            '.github/workflows/local-audit-request.yml',
-            '.github/workflows/claude-audit-labeler.yml',
-            '.github/workflows/codex-audit-labeler.yml',
-            '.github/workflows/local-cli-audit.yml',
-        }
-        # #1027 adds the immutable candidate and installed-wheel CI rehearsal,
-        # and makes publication consume the retained pair. test_release_v150.py
-        # owns this successor contract; keep the historical baseline untouched.
-        release_workflows = {
-            '.github/workflows/release-candidate.yml',
-            '.github/workflows/release.yml',
-            '.github/workflows/ci.yml',
-        }
-        # #1132 updates the local-audit clear-stale workflows to dispatch
-        # code-mower-local-review after requeuing. test_clear_stale.py owns
-        # this successor contract; keep the historical baseline untouched.
-        clear_stale_workflows = {
-            '.github/workflows/claude-clear-stale.yml',
-            '.github/workflows/codex-clear-stale.yml',
-        }
-        # #1264 updates code-mower-agent-pr-labeler.yml to match existing
-        # builder:* labels with author-exclusion and add-before-remove ordering.
-        # Keep the historical baseline untouched.
-        agent_pr_labeler_workflows = {
-            '.github/workflows/code-mower-agent-pr-labeler.yml',
-        }
-        # Consolidates Dependabot GitHub Actions pin updates (#1111, #1112,
-        # #1123, #1124), pinning cloud-dogfood.yml to actions/setup-python
-        # v7.1.0 by commit SHA; keep the historical baseline untouched.
-        actions_pin_workflows = {
-            '.github/workflows/cloud-dogfood.yml',
-        }
-        # Non-blocking Antigravity shadow audit telemetry workflow;
-        # test_antigravity_shadow_workflow.py owns its contract.
-        shadow_audit_workflows = {
-            '.github/workflows/antigravity-shadow-audit.yml',
-        }
-        # Scheduled + manual calibration bench workflow;
-        # test_calibration_bench_cli.py owns its contract.
-        calibration_bench_workflows = {
-            '.github/workflows/calibration-bench.yml',
-        }
-        self.assertCountEqual(paths, (set(baseline) | {
-            '.github/workflows/local-audit-publication.yml',
-            '.github/workflows/local-audit-request.yml',
-            '.github/workflows/release-candidate.yml',
-            '.github/workflows/code-mower-gate-reusable.yml',
-            '.github/workflows/code-mower-pr-ops-reusable.yml',
-            '.github/workflows/antigravity-shadow-audit.yml',
-            '.github/workflows/calibration-bench.yml',
-        }) - retired_legacy_workflows, 'Actual init/runner/workflow inventory differs from accepted baseline, #1022, #1027 and #1208')
-        activated = {'src/code_mower/init.py', 'tools/lanes/run_mac_lane.sh',
-            'src/code_mower/templates/lanes/run_mac_lane.sh',
-            '.github/workflows/code-mower-gate.yml',
-            '.github/workflows/code-mower-gate-reusable.yml',
-            '.github/workflows/code-mower-pr-ops-reusable.yml'} | publication_workflows | release_workflows | clear_stale_workflows | agent_pr_labeler_workflows | actions_pin_workflows | shadow_audit_workflows | calibration_bench_workflows
-        for path in paths:
-            if path not in activated:
-                content = (ROOT/path).read_bytes()
-                self.assertEqual(hashlib.sha256(content).hexdigest(), baseline[path],
-                                 f'{path}: frozen accepted file bytes differ')
-        # Normal init emits the pure tools helper, not the package delivery modules.
-        helper = output/'tools/builder_lineage.py'
-        self.assertTrue(helper.is_file())
-        program = '''
-import importlib.util
-import sys
-from pathlib import Path
-assert importlib.util.find_spec('code_mower') is None
-emitted = Path.cwd()/'tools/builder_lineage.py'
-sys.path.insert(0, str(emitted.parent))
-import builder_lineage
-assert Path(builder_lineage.__file__).resolve() == emitted.resolve()
-assert 'builder_lineage_producer' not in sys.modules
-assert 'code_mower.builder_lineage_producer' not in sys.modules
-assert 'code_mower' not in sys.modules
-assert importlib.util.find_spec('code_mower') is None
-assert importlib.util.find_spec('builder_lineage_producer') is None
-assert not (emitted.parent/'builder_lineage_producer.py').exists()
-assert not (Path.cwd()/'src/code_mower/builder_lineage_producer.py').exists()
-'''
-        result = subprocess.run([sys.executable, '-I', '-S', '-c', program], cwd=output,
-                                capture_output=True, text=True, timeout=30)
-        self.assertEqual(result.returncode, 0, result.stderr)
-
     def test_published_140_refuses_emitted_artifact_before_any_effect(self):
         """#915 closeout must replace this refusal with installed published 1.4.1
         takeover/continuation/third-writer/readback plus consumer admission evidence.
@@ -429,8 +294,7 @@ exec(compile(sys.stdin.read(), '<emitted-installed-artifact>', 'exec'))
         gh.write_text('#!/bin/sh\nprintf effect >> '+shlex.quote(str(effects))+'\nexit 99\n')
         gh.chmod(0o755)
         output = self.root/'legacy-event.json'
-        workflow = yaml.safe_load(self.materialized(ASSETS[0]))
-        for script in (workflow['jobs']['attribute']['steps'][-1]['run'], self.materialized(ASSETS[1])):
+        for script in (self.materialized(ASSETS[0]),):
             result = subprocess.run(['bash', '-c', script], cwd=self.root,
                 env=os.environ | {'PATH': str(legacy_bin)+os.pathsep+os.environ['PATH'], 'LINEAGE_OUTPUT': str(output)},
                 capture_output=True, text=True, timeout=15)

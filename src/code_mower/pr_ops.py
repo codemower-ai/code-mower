@@ -29,12 +29,6 @@ class LaneSpec:
 class PrOpsResult:
     status: str; repo: str; pr_number: int; head_sha: str; event_action: str; lineage_status: str = ""; lineage_reason: str = ""; current_writer: str = ""; contributors: tuple[str, ...] = (); added_labels: tuple[str, ...] = (); removed_labels: tuple[str, ...] = (); deferred_labels: tuple[str, ...] = (); dispatched_events: tuple[dict[str, Any], ...] = (); reason: str = ""  # noqa: E702
 
-def render_pr_ops_caller_workflow(*, reusable_ref: str, config_path: str = "code-mower.yml", runner_enabled_var: str = "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED") -> str:
-    ref, cfg, rvar = str(reusable_ref or "").strip(), str(config_path or "code-mower.yml").strip(), str(runner_enabled_var or "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED").strip()
-    if not _REUSABLE_REF_RE.fullmatch(ref) or not _SAFE_CFG_PATH_RE.fullmatch(cfg) or Path(cfg).is_absolute() or ".." in Path(cfg).parts or not cm_config.SAFE_ENV_NAME_RE.fullmatch(rvar):
-        raise ValueError("invalid reusable_ref, config_path, or runner_enabled_var")
-    repl = {"__REUSABLE_REF__": ref, "__CONFIG_PATH__": cfg, "__RUNNER_ENABLED_VAR__": rvar}
-    return re.sub(r"__(?:REUSABLE_REF|CONFIG_PATH|RUNNER_ENABLED_VAR)__", lambda m: repl[m.group(0)], (Path(__file__).resolve().parent / "templates/workflows/code-mower-pr-ops-caller.yml.j2").read_text(encoding="utf-8"))
 def resolve_safe_config_path(raw_path: str, *, caller_root: Path | None = None) -> Path:
     text = str(raw_path or "code-mower.yml").strip()
     if not text or any(ord(c) < 32 or ord(c) == 127 for c in text):

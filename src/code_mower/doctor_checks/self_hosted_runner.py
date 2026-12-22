@@ -32,7 +32,6 @@ from .provider_probe import evaluate_json_probe, local_cli_probe_remediation
 
 try:  # pragma: no cover - fallback supports extracted tools shims.
     from code_mower import config as code_mower_config
-    from code_mower import init as code_mower_init
     from code_mower.workflow_actionlint import (
         BUILTIN_SELF_HOSTED_LABELS,
         GeneratedWorkflow,
@@ -42,7 +41,7 @@ try:  # pragma: no cover - fallback supports extracted tools shims.
         self_hosted_runs_on_labels,
     )
 except ImportError:  # pragma: no cover - direct tools execution fallback.
-    from tools import code_mower_config, code_mower_init
+    from tools import code_mower_config
     from tools.workflow_actionlint import (
         BUILTIN_SELF_HOSTED_LABELS,
         GeneratedWorkflow,
@@ -493,28 +492,57 @@ def generated_workflows_from_config(
     config_path: Path,
     source_root: Path,
 ) -> tuple[GeneratedWorkflow, ...]:
-    init_config, init_profile = (
-        (config, profile) if profile else _synthetic_all_lanes_profile(config)
-    )
-    plan = code_mower_init.render_init_plan(
-        init_config,
-        profile_id=str(init_profile),
-        config_path=str(config_path),
-    )
+    del profile, source_root
+    owner_surface = config.get("owner_surface") if isinstance(config.get("owner_surface"), Mapping) else {}
+    lanes = config.get("lanes") if isinstance(config.get("lanes"), Mapping) else {}
     workflows: list[GeneratedWorkflow] = []
-    for entry in plan.data["generated_files"]:
-        if not isinstance(entry, Mapping):
-            continue
-        path = str(entry.get("path") or "")
-        if not path.startswith(".github/workflows/"):
-            continue
-        materialized = code_mower_init._materialize_generated_file(
-            entry,
-            path,
-            Path(path),
-            source_root=source_root,
+    wf_dir = config_path.parent / ".github" / "workflows"
+    if wf_dir.is_dir() and not wf_dir.is_symlink():
+        for wf_path in sorted(wf_dir.iterdir()):
+            if wf_path.is_symlink() or not wf_path.is_file() or wf_path.suffix.lower() not in {".yml", ".yaml"}:
+                continue
+            try:
+                text = wf_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            workflows.append(GeneratedWorkflow(path=f".github/workflows/{wf_path.name}", text=text))
+    if workflows:
+        return tuple(workflows)
+    # Synthesize minimal runs-on descriptors from config owner_surface when no workflows exist on disk.
+    has_local_cli = any(isinstance(lane, Mapping) and lane.get("driver") == "local_cli" for lane in lanes.values())
+    raw_audit_labels = owner_surface.get("local_audit_runner_labels")
+    raw_audit_label = str(owner_surface.get("local_audit_runner_label") or "").strip()
+    if has_local_cli:
+        if isinstance(raw_audit_labels, list) and raw_audit_labels:
+            audit_labels = [str(item).strip() for item in raw_audit_labels if str(item).strip()]
+        elif isinstance(raw_audit_labels, str) and raw_audit_labels.strip():
+            audit_labels = [item.strip() for item in raw_audit_labels.split(",") if item.strip()]
+        elif raw_audit_label:
+            audit_labels = ["self-hosted", raw_audit_label]
+        else:
+            audit_labels = ["self-hosted", "code-mower-audit"]
+        if audit_labels and "self-hosted" not in {lbl.lower() for lbl in audit_labels}:
+            audit_labels = ["self-hosted", *audit_labels]
+        workflows.append(
+            GeneratedWorkflow(
+                path=".github/workflows/local-cli-audit.yml",
+                text=f"jobs:\n  audit:\n    runs-on: {json.dumps(audit_labels, ensure_ascii=False)}\n",
+            )
         )
-        workflows.append(GeneratedWorkflow(path=path, text=materialized.text))
+    raw_lane_labels = owner_surface.get("lane_runner_labels")
+    if isinstance(raw_lane_labels, list) and raw_lane_labels:
+        lane_labels = [str(item).strip() for item in raw_lane_labels if str(item).strip()]
+    elif isinstance(raw_lane_labels, str) and raw_lane_labels.strip():
+        lane_labels = [item.strip() for item in raw_lane_labels.split(",") if item.strip()]
+    else:
+        lane_labels = []
+    if lane_labels and "self-hosted" in {lbl.lower() for lbl in lane_labels}:
+        workflows.append(
+            GeneratedWorkflow(
+                path=".github/workflows/lane-mac-runner.yml",
+                text=f"jobs:\n  lane:\n    runs-on: {json.dumps(lane_labels, ensure_ascii=False)}\n",
+            )
+        )
     return tuple(workflows)
 
 

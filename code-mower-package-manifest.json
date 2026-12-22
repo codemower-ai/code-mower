@@ -1113,11 +1113,6 @@
       "target": "src/code_mower/claude_cli_environment.py"
     },
     {
-      "kind": "labeler",
-      "source": "src/code_mower/clear_stale.py",
-      "target": "src/code_mower/clear_stale.py"
-    },
-    {
       "kind": "core",
       "source": "src/code_mower/cli.py",
       "target": "src/code_mower/cli.py"
@@ -1126,11 +1121,6 @@
       "kind": "core",
       "source": "src/code_mower/cloud.py",
       "target": "src/code_mower/cloud.py"
-    },
-    {
-      "kind": "core",
-      "source": "src/code_mower/cloud_audit_lane.py",
-      "target": "src/code_mower/cloud_audit_lane.py"
     },
     {
       "kind": "core",
@@ -2368,11 +2358,6 @@
       "target": "src/code_mower/runners.py"
     },
     {
-      "kind": "labeler",
-      "source": "src/code_mower/saas_reviewer_labeler.py",
-      "target": "src/code_mower/saas_reviewer_labeler.py"
-    },
-    {
       "kind": "core",
       "source": "src/code_mower/secrets.py",
       "target": "src/code_mower/secrets.py"
@@ -2613,51 +2598,6 @@
       "target": "src/code_mower/templates/lanes/run_mac_lane.sh"
     },
     {
-      "kind": "template",
-      "source": "src/code_mower/templates/product-support/code_mower",
-      "target": "src/code_mower/templates/product-support/code_mower"
-    },
-    {
-      "kind": "template",
-      "source": "src/code_mower/templates/product-support/code_mower_standalone_pin.env",
-      "target": "src/code_mower/templates/product-support/code_mower_standalone_pin.env"
-    },
-    {
-      "kind": "template",
-      "source": "src/code_mower/templates/product-support/code_mower_standalone_shadow.sh",
-      "target": "src/code_mower/templates/product-support/code_mower_standalone_shadow.sh"
-    },
-    {
-      "kind": "template",
-      "source": "src/code_mower/templates/product-support/run_antigravity_audit_pr.sh",
-      "target": "src/code_mower/templates/product-support/run_antigravity_audit_pr.sh"
-    },
-    {
-      "kind": "template",
-      "source": "src/code_mower/templates/product-support/run_claude_audit_pr.sh",
-      "target": "src/code_mower/templates/product-support/run_claude_audit_pr.sh"
-    },
-    {
-      "kind": "template",
-      "source": "src/code_mower/templates/product-support/run_codex_audit_pr.sh",
-      "target": "src/code_mower/templates/product-support/run_codex_audit_pr.sh"
-    },
-    {
-      "kind": "template",
-      "source": "src/code_mower/templates/product-support/run_devin_cli_audit_pr.sh",
-      "target": "src/code_mower/templates/product-support/run_devin_cli_audit_pr.sh"
-    },
-    {
-      "kind": "template",
-      "source": "src/code_mower/templates/product-support/safe_gh_comment.py",
-      "target": "src/code_mower/templates/product-support/safe_gh_comment.py"
-    },
-    {
-      "kind": "template",
-      "source": "src/code_mower/templates/product-support/status_report.py",
-      "target": "src/code_mower/templates/product-support/status_report.py"
-    },
-    {
       "kind": "provider-catalog",
       "source": "generated",
       "target": "src/code_mower/templates/providers.yml"
@@ -2683,111 +2623,6 @@
       "target": "src/code_mower/templates/slack/hosted-app-manifest.json"
     },
     {
-      "kind": "template",
-      "source": "src/code_mower/templates/upgrade_workflow_baselines.json",
-      "target": "src/code_mower/templates/upgrade_workflow_baselines.json"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "src/code_mower/templates/workflows/audit-label-cleanup.yml.j2"
-    },
-    {
-      "kind": "template",
-      "source": "src/code_mower/templates/workflows/builder-lineage-producer.yml.j2",
-      "target": "src/code_mower/templates/workflows/builder-lineage-producer.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "src/code_mower/templates/workflows/cloud-audit-ubuntu.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "src/code_mower/templates/workflows/code-mower-agent-pr-labeler.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "src/code_mower/templates/workflows/code-mower-fix-round-dispatch.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "src/code_mower/templates/workflows/code-mower-gate-health.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "src/code_mower/templates/workflows/code-mower-gate.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "src/code_mower/templates/workflows/code-mower-pr-ops-caller.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "src/code_mower/templates/workflows/code-mower-thin.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "src/code_mower/templates/workflows/dispatch-lanes.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "src/code_mower/templates/workflows/hosted-bridge.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "src/code_mower/templates/workflows/lane-mac-runner.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "src/code_mower/templates/workflows/local-audit-publication.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "src/code_mower/templates/workflows/local-audit-request.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "src/code_mower/templates/workflows/needs-owner-notify.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "src/code_mower/templates/workflows/review-clear-stale.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "src/code_mower/templates/workflows/saas-reviewer-labeler.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "src/code_mower/templates/workflows/self-hosted-local-audit.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "src/code_mower/templates/workflows/trailer-comment-labeler.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "src/code_mower/templates/workflows/weekly-status.yml.j2"
-    },
-    {
       "kind": "core",
       "source": "src/code_mower/tracker_contract.py",
       "target": "src/code_mower/tracker_contract.py"
@@ -2796,11 +2631,6 @@
       "kind": "core",
       "source": "src/code_mower/tracker_queue.py",
       "target": "src/code_mower/tracker_queue.py"
-    },
-    {
-      "kind": "labeler",
-      "source": "tools/trailer_comment_labeler.py",
-      "target": "src/code_mower/trailer_comment_labeler.py"
     },
     {
       "kind": "core",
@@ -3026,96 +2856,6 @@
       "kind": "template",
       "source": "src/code_mower/templates/slack/app-manifest.json",
       "target": "templates/slack/app-manifest.json"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "templates/workflows/audit-label-cleanup.yml.j2"
-    },
-    {
-      "kind": "template",
-      "source": "src/code_mower/templates/workflows/builder-lineage-producer.yml.j2",
-      "target": "templates/workflows/builder-lineage-producer.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "templates/workflows/cloud-audit-ubuntu.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "templates/workflows/code-mower-agent-pr-labeler.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "templates/workflows/code-mower-fix-round-dispatch.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "templates/workflows/code-mower-gate-health.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "templates/workflows/code-mower-gate.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "templates/workflows/code-mower-pr-ops-caller.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "templates/workflows/code-mower-thin.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "templates/workflows/dispatch-lanes.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "templates/workflows/hosted-bridge.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "templates/workflows/lane-mac-runner.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "templates/workflows/local-audit-publication.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "templates/workflows/local-audit-request.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "templates/workflows/review-clear-stale.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "templates/workflows/saas-reviewer-labeler.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "templates/workflows/self-hosted-local-audit.yml.j2"
-    },
-    {
-      "kind": "workflow",
-      "source": "generated",
-      "target": "templates/workflows/trailer-comment-labeler.yml.j2"
     },
     {
       "kind": "core",

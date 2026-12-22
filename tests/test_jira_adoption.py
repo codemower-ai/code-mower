@@ -6,14 +6,11 @@ These tests run completely offline and perform zero live network calls.
 
 from __future__ import annotations
 
-import io
 import json
-import os
 from pathlib import Path
 import tempfile
 from typing import Any, Mapping
 import unittest
-from unittest import mock
 
 from code_mower import config as code_mower_config
 from code_mower import init as code_mower_init
@@ -102,111 +99,6 @@ def base_probe_script() -> list[Any]:
 
 
 class JiraInitTests(unittest.TestCase):
-    def test_default_init_is_github_only(self) -> None:
-        base_cfg = code_mower_config.load_config(CONFIG_TEMPLATE)
-        plan = code_mower_init.render_init_plan(base_cfg)
-        self.assertEqual(plan.data.get("tracker"), "github")
-        self.assertNotIn("Work tracker:", plan.text)
-        config_entry = next(f for f in plan.data["generated_files"] if f["path"] == "code-mower.yml")
-        self.assertIsNone(config_entry.get("config_data"))
-
-    def test_init_with_jira_tracker(self) -> None:
-        base_cfg = code_mower_config.load_config(CONFIG_TEMPLATE)
-        plan = code_mower_init.render_init_plan(base_cfg, tracker="jira_cloud")
-        self.assertEqual(plan.data.get("tracker"), "jira_cloud")
-        self.assertIn("Work tracker:", plan.text)
-        self.assertIn("kind: jira_cloud", plan.text)
-        config_entry = next(f for f in plan.data["generated_files"] if f["path"] == "code-mower.yml")
-        parsed = config_entry["config_data"]
-        self.assertIn("tracker", parsed)
-        tracker = parsed["tracker"]
-        self.assertEqual(tracker.get("kind"), "jira_cloud")
-        jc = tracker.get("jira_cloud", {})
-        self.assertEqual(jc.get("site_url"), "https://example.atlassian.net")
-        self.assertEqual(jc.get("cloud_id"), "11111111-2222-3333-4444-555555555555")
-        self.assertEqual(jc.get("project_id"), "10001")
-        self.assertEqual(jc.get("project_key"), "ABC")
-        self.assertEqual(jc.get("sync"), {"trusted_pr_authors": []})
-        mutations = jc.get("mutations", {})
-        self.assertFalse(mutations.get("writes_enabled"))
-        self.assertEqual(
-            mutations.get("allowed_operations"),
-            ["assign", "transition", "comment", "link"],
-        )
-
-    def test_init_cli_main_dry_run_with_jira(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            orig = os.getcwd()
-            os.chdir(tmp_dir)
-            try:
-                stdout = io.StringIO()
-                with mock.patch("sys.stdout", stdout):
-                    rc = code_mower_init.main([str(CONFIG_TEMPLATE), "--dry-run", "--jira"])
-                self.assertEqual(rc, 0)
-                out = stdout.getvalue()
-                self.assertIn("Work tracker:", out)
-                self.assertIn("kind: jira_cloud", out)
-
-                stdout_gh = io.StringIO()
-                with mock.patch("sys.stdout", stdout_gh):
-                    rc_gh = code_mower_init.main([str(CONFIG_TEMPLATE), "--dry-run"])
-                self.assertEqual(rc_gh, 0)
-                out_gh = stdout_gh.getvalue()
-                self.assertNotIn("Work tracker:", out_gh)
-            finally:
-                os.chdir(orig)
-
-    def test_init_rejects_conflicting_tracker_selectors(self) -> None:
-        with self.assertRaises(SystemExit):
-            code_mower_init.main(
-                [str(CONFIG_TEMPLATE), "--dry-run", "--jira", "--tracker", "github"]
-            )
-
-    def test_existing_jira_config_is_reported_without_tracker_flag(self) -> None:
-        base_cfg = code_mower_config.load_config(CONFIG_TEMPLATE)
-        configured = code_mower_init.config_with_jira_tracker(base_cfg)
-
-        plan = code_mower_init.render_init_plan(configured)
-
-        self.assertEqual(plan.data.get("tracker"), "jira_cloud")
-        self.assertIn("Work tracker:", plan.text)
-
-    def test_explicit_github_tracker_removes_existing_jira_config(self) -> None:
-        base_cfg = code_mower_config.load_config(CONFIG_TEMPLATE)
-        configured = code_mower_init.config_with_jira_tracker(base_cfg)
-
-        plan = code_mower_init.render_init_plan(configured, tracker="github")
-
-        self.assertEqual(plan.data.get("tracker"), "github")
-        self.assertNotIn("Work tracker:", plan.text)
-        config_entry = next(
-            item
-            for item in plan.data["generated_files"]
-            if item["path"] == "code-mower.yml"
-        )
-        self.assertNotIn("tracker", config_entry["config_data"])
-
-    def test_init_apply_writes_valid_config_and_next_steps(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            orig = os.getcwd()
-            os.chdir(tmp_dir)
-            try:
-                stdout = io.StringIO()
-                with mock.patch("sys.stdout", stdout):
-                    rc = code_mower_init.main([str(CONFIG_TEMPLATE), "--apply", "--jira"])
-                self.assertEqual(rc, 0)
-                out = stdout.getvalue()
-                self.assertIn("Jira Cloud next steps:", out)
-                self.assertIn("review tracker.jira_cloud in code-mower.yml", out)
-                config_file = Path(tmp_dir) / ".code-mower.generated" / "code-mower.yml"
-                self.assertTrue(config_file.exists())
-                loaded = code_mower_config.load_config(config_file)
-                self.assertEqual(loaded.get("tracker", {}).get("kind"), "jira_cloud")
-                issues = code_mower_config.validate_config(loaded)
-                self.assertEqual(issues, [])
-            finally:
-                os.chdir(orig)
-
     def test_packaged_example_yml_contains_jira_block(self) -> None:
         content = CONFIG_TEMPLATE.read_text(encoding="utf-8")
         self.assertIn("tracker:", content)
@@ -217,13 +109,13 @@ class JiraInitTests(unittest.TestCase):
 
 class JiraDoctorAdoptionTests(unittest.TestCase):
     def test_plain_doctor_does_not_probe_configured_jira(self) -> None:
+        from code_mower import package_rendering
+
         with tempfile.TemporaryDirectory() as tmp_dir:
             config_path = Path(tmp_dir) / "code-mower.yml"
-            configured = code_mower_init.config_with_jira_tracker(
-                code_mower_config.load_config(CONFIG_TEMPLATE)
-            )
+            configured = sample_jira_config()
             config_path.write_text(
-                code_mower_init._render_provider_catalog(configured),
+                package_rendering._render_provider_catalog(configured),
                 encoding="utf-8",
             )
             report = run_doctor(
@@ -717,11 +609,45 @@ class JiraDoctorAdoptionTests(unittest.TestCase):
 
 class JiraAdoptionRehearsalFlowTests(unittest.TestCase):
     def test_full_offline_rehearsal_flow(self) -> None:
-        # Step 1: Render init plan with Jira tracker
-        base_cfg = code_mower_config.load_config(CONFIG_TEMPLATE)
-        plan = code_mower_init.render_init_plan(base_cfg, tracker="jira_cloud")
-        config_entry = next(f for f in plan.data["generated_files"] if f["path"] == "code-mower.yml")
-        config_dict = config_entry["config_data"]
+        # Step 1: Build Jira tracker config
+        config_dict = dict(code_mower_config.load_config(CONFIG_TEMPLATE))
+        config_dict["tracker"] = {
+            "kind": "jira_cloud",
+            "jira_cloud": {
+                "site_url": SITE_URL,
+                "cloud_id": CLOUD_ID,
+                "project_id": PROJECT_ID,
+                "project_key": "ABC",
+                "issue_type_id": "10001",
+                "jql": "project = 10001 ORDER BY updated DESC",
+                "status_category_map": {
+                    "new": ["10000"],
+                    "in_progress": ["10001"],
+                    "review": ["10004"],
+                    "blocked": ["10002"],
+                    "done": ["10003"],
+                },
+                "field_mappings": {
+                    "lifecycle_category": "status",
+                },
+                "sync": {
+                    "trusted_pr_authors": [],
+                },
+                "mutations": {
+                    "writes_enabled": False,
+                    "allowed_operations": [
+                        "assign",
+                        "transition",
+                        "comment",
+                        "link",
+                    ],
+                    "transitions": {
+                        "in_progress": "31",
+                        "review": "51",
+                    },
+                },
+            },
+        }
 
         # Step 2: Validate config
         issues = code_mower_config.validate_config(config_dict)

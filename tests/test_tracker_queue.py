@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 import yaml
 
 from code_mower import board, board_store, controller, jira_cloud, lane_status, tracker_queue
-from code_mower import init as code_mower_init
+from code_mower import package_rendering
 from code_mower.cloud_client.events import build_board_snapshot_event
 from code_mower.tracker_contract import validate_tracker_work_item
 from test_board import _write_board_config
@@ -322,7 +322,7 @@ class TrackerQueueTests(unittest.TestCase):
             rendered_config = config()
             rendered_config["tracker"]["jira_cloud"]["jql"] = "labels = ready"
             config_path.write_text(
-                code_mower_init._render_provider_catalog(rendered_config),
+                package_rendering._render_provider_catalog(rendered_config),
                 encoding="utf-8",
             )
 
@@ -366,7 +366,7 @@ class TrackerQueueTests(unittest.TestCase):
             rendered_config = config()
             rendered_config["tracker"]["jira_cloud"]["jql"] = "labels = ready"
             config_path.write_text(
-                code_mower_init._render_provider_catalog(rendered_config),
+                package_rendering._render_provider_catalog(rendered_config),
                 encoding="utf-8",
             )
 

@@ -804,9 +804,8 @@ def detect_thin_gate_caller(workflow_text: str) -> dict[str, Any] | None:
                 )
             continue
         extra_jobs = set(jobs) - {job_id}
-        managed_resolve = (lambda t: {k: v for k, v in (yaml.safe_load(t).get("jobs") or {}).get("resolve", {}).items() if k != "if"})((Path(__file__).resolve().parent / "templates/workflows/code-mower-thin.yml.j2").read_text(encoding="utf-8")) if extra_jobs == {"resolve"} else None
-        has_resolve = extra_jobs == {"resolve"} and isinstance(rj := jobs.get("resolve"), Mapping) and {k: v for k, v in rj.items() if k != "if"} == managed_resolve and job.get("needs") == "resolve" and job.get("if") == "needs.resolve.outputs.run == 'true'" and isinstance(c := job.get("concurrency"), Mapping) and set(c) == {"group", "cancel-in-progress"} and c.get("cancel-in-progress") is False and " ".join(str(c.get("group") or "").split()) == _STD_THIN_CONCURRENCY_GROUP
-        if extra_jobs and not has_resolve:
+        has_resolve = False
+        if extra_jobs:
             raise ValueError(
                 f"existing thin gate workflow defines additional jobs ({', '.join(sorted(map(str, jobs)))}); reconcile manually"
             )
@@ -1311,15 +1310,12 @@ def _normalize_run_script(text: str) -> str:
 
 @functools.lru_cache(maxsize=16)
 def _canonical_standalone_gate_run_scripts(raw_override: str | None = None) -> frozenset[str]:
+    if raw_override is None:
+        return frozenset()
     import yaml
 
-    template_path = Path(__file__).resolve().parent / "templates" / "workflows" / "code-mower-gate.yml.j2"
-    try:
-        raw = template_path.read_text(encoding="utf-8") if raw_override is None else raw_override
-    except (OSError, UnicodeDecodeError):
-        return frozenset()
     cleaned = (
-        raw.replace("{% raw %}", "")
+        raw_override.replace("{% raw %}", "")
         .replace("{% endraw %}", "")
         .replace("__GATE_AUTHOR_ENV_ASSIGNMENTS__", '          CLAUDE_AUDIT_BOT_AUTHORS: ""')
     )
@@ -1341,11 +1337,6 @@ def _canonical_standalone_gate_run_scripts(raw_override: str | None = None) -> f
                 norm = _normalize_run_script(step["run"])
                 if norm:
                     scripts.add(norm)
-    if raw_override is None:
-        from . import upgrade as cm_upgrade
-        pkg_root = Path(__file__).resolve().parent
-        for _, prior in cm_upgrade._reconstruct_prior_workflow_templates("code-mower-gate.yml.j2", raw, cm_upgrade._load_workflow_baselines(pkg_root, pkg_root)):
-            scripts.update(_canonical_standalone_gate_run_scripts(prior))
     return frozenset(scripts)
 
 

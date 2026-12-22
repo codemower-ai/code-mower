@@ -14,7 +14,6 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from code_mower import init as initialization
 from code_mower import config, devin_sessions, lane_delivery, lane_handoff, lane_runtime
 from code_mower.remote_session import FakeProvider, RemoteError, RemoteSessions
 from tests.legacy_config_fixtures import dogfood_config
@@ -278,17 +277,6 @@ exec(sys.argv[-1])
                     "-c", "import sys; print(sys.executable)"], text=True).strip()
                 self.assertEqual(Path(result), Path(sys.executable))
 
-    def test_checked_in_runner_is_generated_from_canonical_configuration(self):
-        plan = initialization.render_init_plan(dogfood_config(), package_mode=True)
-        entry = next(row for row in plan.data["generated_files"]
-                     if row["path"] == initialization.LANE_MAC_RUNNER_SCRIPT_PATH)
-        template = (ROOT / "src/code_mower" / initialization.LANE_MAC_RUNNER_SCRIPT_TEMPLATE).read_text()
-        self.assertEqual((ROOT / "tools/lanes/run_mac_lane.sh").read_text(),
-                         initialization._render_workflow_template(template, entry))
-        prefixes = json.loads(entry["lane_mac_runner_branch_prefixes_json"])
-        self.assertIn("devin/", prefixes["devin"])
-        self.assertEqual(json.loads(entry["lane_mac_runner_builder_labels_json"])["devin"], "builder:devin")
-
     def test_runner_rejects_incomplete_or_non_pr_handoff_before_remote_work(self):
         for target, flags, diagnostic in (
             ("issue:12", ["--handoff-source-lane", "devin", "--handoff-expected-head", SHA,
@@ -316,14 +304,7 @@ exec(sys.argv[-1])
 
     def test_canonical_execution_selection_is_explicit_and_validated(self):
         cfg = dogfood_config()
-        cfg["owner_surface"]["lane_runner_builders"] = ["devin"]
-        plan = initialization.render_init_plan(cfg, package_mode=True)
-        entry = next(row for row in plan.data["generated_files"]
-                     if row["path"] == initialization.LANE_MAC_RUNNER_SCRIPT_PATH)
-        self.assertEqual(entry["lane_mac_runner_allowed_case"], "devin")
         cfg["owner_surface"]["lane_runner_builders"] = ["devin", "devin"]
-        with self.assertRaises(config.ConfigError):
-            initialization.render_init_plan(cfg, package_mode=True)
         self.assertTrue(any(issue.path == "owner_surface.lane_runner_builders"
                             for issue in config.validate_config(cfg)))
 

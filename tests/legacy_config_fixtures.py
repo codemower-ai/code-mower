@@ -11,7 +11,7 @@ import copy
 from pathlib import Path
 from typing import Any
 
-from code_mower import config as cm_config, init as cm_init
+from code_mower import config as cm_config
 from code_mower.package_rendering import _render_yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -71,20 +71,3 @@ def write_dogfood_config(dest_dir: Path, filename: str = "code-mower.yml") -> Pa
     path = dest_dir / filename
     path.write_text("\n".join(_render_yaml(dogfood_config())) + "\n", encoding="utf-8")
     return path
-
-
-def materialize_workflows(
-    dest_dir: Path,
-    *,
-    cfg: dict[str, Any] | None = None,
-    profile_id: str = "recommended",
-) -> Path:
-    """Render and materialize recommended workflows into ``dest_dir`` from templates."""
-    plan = cm_init.render_init_plan(
-        dogfood_config() if cfg is None else cfg,
-        profile_id=profile_id,
-        package_mode=True,
-        repo_root=dest_dir,
-    )
-    cm_init.apply_init_plan(plan, dest_dir, source_root=ROOT)
-    return dest_dir
