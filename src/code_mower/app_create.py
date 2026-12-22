@@ -1,7 +1,7 @@
 """1-click GitHub App Manifest wizard (`code-mower app create`)."""
 from __future__ import annotations
 
-import argparse, base64, html, http.client, json, os, re, secrets, shlex, shutil, stat, subprocess, sys, threading, webbrowser  # noqa: E401
+import argparse, base64, html, http.client, json, os, re, secrets, shlex, shutil, stat, subprocess, sys, threading, time, webbrowser  # noqa: E401
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -62,7 +62,7 @@ def validate_org(raw: str | None) -> str | None: return None if raw is None else
 def validate_port(raw: int) -> int: return _req(type(raw) is int and 0 <= raw <= 65535, f"invalid --port {raw!r}; expected integer 0..65535", raw)  # noqa: E704
 def validate_conversion_code(raw: str) -> str: return _req(isinstance(raw, str) and raw not in {".", ".."} and bool(_CODE_RE.fullmatch(raw)), "invalid GitHub App manifest conversion code", raw)  # noqa: E704
 def default_app_name() -> str: return f"{DEFAULT_APP_NAME_PREFIX}-{secrets.token_hex(4)}"  # noqa: E704
-def _validate_app_id(raw: Any) -> str: return _req(isinstance(raw, str) and raw.isascii() and raw.isdigit() and int(raw) > 0, "invalid app id", raw)  # noqa: E704
+def _validate_app_id(raw: Any) -> str: return _req(isinstance(raw, str) and 1 <= len(raw) <= 20 and raw.isascii() and raw.isdigit() and int(raw) > 0, "invalid app id", raw)  # noqa: E704
 def _validate_app_slug(raw: Any) -> str:
     _req(isinstance(raw, str) and bool(raw) and not any(c.isspace() for c in raw), "GitHub App slug is missing or invalid")
     lowered = raw.lower()
@@ -178,8 +178,9 @@ def load_cloud_gate_env(path: Path, *, allow_insecure_localhost: bool = False) -
 
 def _resolve_output_path(output: str | Path | None, *, home: Path) -> Path:
     if output is None: return Path(os.path.abspath(str(home / DEFAULT_OUTPUT_REL)))  # noqa: E701
-    _req(".." not in Path(str(output)).parts, f"refusing '..' path traversal in --output: {output}")
-    try: return Path(os.path.abspath(str(runners._expand_path(output, home=home))))  # noqa: E701
+    raw = str(output).strip()
+    _req(bool(raw) and ".." not in Path(raw).parts, f"refusing empty or '..' path traversal in --output: {output}")
+    try: return Path(os.path.abspath(str(runners._expand_path(raw, home=home))))  # noqa: E701
     except runners.RunnerError as exc: raise AppCreateError(str(exc)) from exc  # noqa: E701
 def _preflight_output_dir(path: Path, *, home: Path) -> None:
     try:
@@ -248,12 +249,16 @@ def _await_manifest_callback(*, port: int, name: str, webhook_url: str, org: str
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
     thread.start()
     try:
-        opened = False
+        deadline, opened_box = time.monotonic() + timeout, [False]
         if not no_browser:
-            try: opened = bool((webbrowser.open if open_browser is None else open_browser)(start_url))  # noqa: E701
-            except Exception: opened = False  # noqa: E701
-        if on_ready is not None and (no_browser or not opened): on_ready(start_url)  # noqa: E701
-        _req(done.wait(timeout=timeout), f"timed out waiting for GitHub App manifest callback after {timeout:g}s")
+            opener = webbrowser.open if open_browser is None else open_browser
+            def _launch() -> None:
+                with suppress(Exception): opened_box[0] = bool(opener(start_url))  # noqa: E701
+            bt = threading.Thread(target=_launch, daemon=True)
+            bt.start()
+            bt.join(timeout=min(2.0, max(0.0, deadline - time.monotonic())))
+        if on_ready is not None and (no_browser or not opened_box[0]): on_ready(start_url)  # noqa: E701
+        _req(done.wait(timeout=max(0.0, deadline - time.monotonic())), f"timed out waiting for GitHub App manifest callback after {timeout:g}s")
         return result["code"], manifest, bound_port
     finally:
         server.shutdown(); thread.join(timeout=2.0); server.server_close()  # noqa: E702

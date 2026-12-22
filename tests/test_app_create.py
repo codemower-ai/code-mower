@@ -70,7 +70,8 @@ class AppCreateTests(unittest.TestCase):
             (real_file := home / "real.env").write_text("OLD=1\n", encoding="utf-8")
             (link_file := home / "link.env").symlink_to(real_file)
             self.assertRaisesRegex(app_create.AppCreateError, "symlink", app_create.run_app_create, webhook_url="https://gate.example.com/webhook", output=link_file, apply=False, env={}, home=home)
-            self.assertRaisesRegex(app_create.AppCreateError, "path traversal", app_create.run_app_create, webhook_url="https://gate.example.com/webhook", output=home / "sym/../real.env", apply=False, env={}, home=home)
+            for trav in (home / "sym/../real.env", f" {home}/sym/../real.env ", " ../real.env "):
+                self.assertRaisesRegex(app_create.AppCreateError, "path traversal", app_create.run_app_create, webhook_url="https://gate.example.com/webhook", output=trav, apply=False, env={}, home=home)
             # Missing RS256 signing backend (no cryptography and no openssl) fails closed BEFORE creating GitHub App.
             with mock.patch.dict("sys.modules", {"cryptography": None, "cryptography.hazmat": None, "cryptography.hazmat.primitives": None, "cryptography.hazmat.primitives.asymmetric": None}), mock.patch.object(app_create.shutil, "which", return_value=None):
                 self.assertRaisesRegex(app_create.AppCreateError, "RS256", app_create.run_app_create, webhook_url="https://gate.example.com/webhook", output=home / "no-crypto.env", apply=True, env={}, home=home)
@@ -152,8 +153,14 @@ class AppCreateTests(unittest.TestCase):
             (bad_env := home / "bad.env").write_text("SECRET_LEAK_LINE_VAL=1\n", encoding="utf-8"); os.chmod(bad_env, 0o600)  # noqa: E702
             with self.assertRaises(app_create.AppCreateError) as bad_ctx: app_create.load_cloud_gate_env(bad_env)  # noqa: E701
             self.assertNotIn("SECRET_LEAK_LINE_VAL", str(bad_ctx.exception))
-            (uni_id_env := home / "uni.env").write_text("CODE_MOWER_GITHUB_APP_ID=²\n", encoding="utf-8"); os.chmod(uni_id_env, 0o600)  # noqa: E702
-            self.assertRaisesRegex(app_create.AppCreateError, "invalid app id", app_create.load_cloud_gate_env, uni_id_env)
+            for bad_id in ("²", "9" * 5000):
+                (uni_id_env := home / "uni.env").write_text(f"CODE_MOWER_GITHUB_APP_ID={bad_id}\n", encoding="utf-8"); os.chmod(uni_id_env, 0o600)  # noqa: E702
+                self.assertRaisesRegex(app_create.AppCreateError, "invalid app id", app_create.load_cloud_gate_env, uni_id_env)
+            # Hanging browser opener is bounded by callback timeout and does not block past --timeout.
+            hang_ev = threading.Event()
+            try:
+                self.assertRaisesRegex(app_create.AppCreateError, "timed out", app_create._await_manifest_callback, port=0, name="Test", webhook_url="https://gate.example.com/webhook", org=None, state="st", profile="shadow", allow_checks_write=False, allow_contents_read=False, allow_auto_merge=False, no_browser=False, timeout=0.15, open_browser=lambda _u: hang_ev.wait(5.0), on_ready=None)
+            finally: hang_ev.set()  # noqa: E701
             # Post-callback Railway drift preserves 0600 env file and refuses variable push.
             dom_calls, drift_sets = [0], []
             def drift_run(a: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
