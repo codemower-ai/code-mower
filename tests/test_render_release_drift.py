@@ -4,11 +4,8 @@ import importlib.util, tempfile, unittest  # noqa: E401
 from pathlib import Path
 import yaml
 from code_mower import release_metadata
-ROOT = Path(__file__).resolve().parents[1]
-_SPEC = importlib.util.spec_from_file_location("render_release_drift_mod", ROOT / "scripts/render_release.py")
-assert _SPEC and _SPEC.loader
-render_release = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(render_release)
+ROOT = Path(__file__).resolve().parents[1]; _SPEC = importlib.util.spec_from_file_location("render_release_drift_mod", ROOT / "scripts/render_release.py"); assert _SPEC and _SPEC.loader  # noqa: E702
+render_release = importlib.util.module_from_spec(_SPEC); _SPEC.loader.exec_module(render_release)  # noqa: E702
 class RenderReleaseActiveDocDriftTests(unittest.TestCase):
     def _make_repo(self, version: str = "2.3.0") -> Path:
         td = tempfile.TemporaryDirectory(); self.addCleanup(td.cleanup); repo = Path(td.name)  # noqa: E702
