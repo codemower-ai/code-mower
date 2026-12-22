@@ -698,6 +698,7 @@ def main_policy(argv: Sequence[str] | None = None) -> int:
             rp = policy_parity._policy_from_config(cfg)
             if rp.blocker_severities != cm_config.VALID_BLOCKER_SEVERITIES: proj["blocker_severities"] = list(rp.blocker_severities)  # noqa: E701
             if rp.policy_profile is not None and (rp.policy_profile == "solo" or rp.blocker_severities != cm_config.VALID_BLOCKER_SEVERITIES): proj["policy_profile"] = rp.policy_profile  # noqa: E701
+            if rp.p2_followup_issue is not None: proj["p2_followup_issue"] = rp.p2_followup_issue  # noqa: E701
             if policy_parity.parse_repo_policy_projection(proj).policy_error is not None: raise ValueError("repo_policy_invalid")  # noqa: E701
             print(json.dumps(proj, indent=2, sort_keys=True))
             return 0

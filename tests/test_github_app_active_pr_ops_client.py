@@ -33,7 +33,8 @@ class ActivePrOpsTests(unittest.TestCase):
 
     def test_profiles(self) -> None:
         self.assertEqual(PR_OPS_MUTATIONS, {"add_managed_label", "remove_managed_label", "post_p2_checkin_comment",
-                         "assign_owner", "post_owner_notify_comment", "post_fix_round_comment", "publish_audit_check_run"})
+                         "assign_owner", "post_owner_notify_comment", "post_fix_round_comment", "publish_audit_check_run",
+                         "create_p2_followup_issue", "post_p2_graduation_comment"})
         self.assertEqual(set(DB_FREE_PR_OPS_ADDENDUM["exempted_mutations"]), {"post_bounded_status", *PR_OPS_MUTATIONS})
         self.assertEqual(PROFILE_ACTIVE_PR_OPS.allowed_mutations, set(DB_FREE_PR_OPS_ADDENDUM["exempted_mutations"]))
         for op in ("approve_own_work", "merge_pull_request"):
@@ -80,6 +81,15 @@ class ActivePrOpsTests(unittest.TestCase):
         for text in (_checkin_md(SHA_A, SCOPE_1), P2, P2 + SCOPE, P2 + SCOPE.replace(SHA_A, SHA_A.upper()), OWNER, OWNER.replace("issue-7", SHA_A), FIX):
             self.assertEqual(self.api.post_managed_issue_comment(REPO, 7, "Notice\n" + text), {"id": 7})
         self.assertEqual(self.api.assign_issue(REPO, 7, "repo-owner"), {"id": 7})
+        grad_ok = f'## Graduated\n<!-- CODE_MOWER_P2_CAP_GRADUATED: {{"counted_rounds":6,"followup_issue":"#99","head_sha":"{SHA_A}","limit":6,"pr_number":7,"remaining_finding_ids":["codex:11111111111111111111"]}} -->\n'
+        self.assertEqual(self.api.post_managed_issue_comment(REPO, 7, grad_ok), {"id": 7})
+        self.assertRaises(PermissionProfileError, self.api.post_managed_issue_comment, REPO, 8, grad_ok)
+        self.assertRaises(PermissionProfileError, self.api.post_managed_issue_comment, REPO, 7, grad_ok.replace('"#99"', '"bad"'))
+        issue_body = f'### PR #7\n\n<!-- CODE_MOWER_P2_FOLLOWUP: {{"head_sha":"{SHA_A}","pr_number":7,"remaining_finding_ids":["codex:11111111111111111111"]}} -->\n'
+        self.transport.return_value = _json_response(201, {"id": 10, "number": 99})
+        self.assertEqual(self.api.create_issue(REPO, title="Code Mower P2 follow-up: PR #7", body=issue_body, labels=("code-mower:p2-followup",))["number"], 99)
+        for bad_kw in ({"title": "Unrelated issue", "body": issue_body}, {"title": "Code Mower P2 follow-up: PR #7", "body": "no marker"}, {"title": "Code Mower P2 follow-up: PR #7", "body": issue_body + "\nCODE_MOWER_DECISION: waive"}, {"title": "Code Mower P2 follow-up: PR #7", "body": issue_body, "labels": ("gate:override",)}):
+            self.assertRaises(PermissionProfileError, self.api.create_issue, REPO, **bad_kw)
 
     def test_check_runs(self) -> None:
         for api in (self.client(checks=False, allow=True), self.client(allow=False), self.client(checks=False)):

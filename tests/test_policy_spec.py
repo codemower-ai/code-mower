@@ -244,7 +244,7 @@ auto_approve:
             rc_show, out_show, err_show = _run_policy(["show", "--repo-root", str(root), "--json"])
             rc_proj, out_proj, err_proj = _run_policy(["show", "--repo-root", str(root), "--cloud-projection"])
             shown, proj_parsed = json.loads(out_show), policy_parity.parse_repo_policy_projection(json.loads(out_proj))
-            self.assertEqual((rc_show, err_show, rc_proj, err_proj, proj_parsed.policy_error, proj_parsed.gate_publisher, shown["profile"]["name"], "payments/" in shown["protected_paths"]["paths"]), (0, "", 0, "", None, "cloud_app", "regulated", True))
+            self.assertEqual((rc_show, err_show, rc_proj, err_proj, proj_parsed.policy_error, proj_parsed.gate_publisher, proj_parsed.p2_followup_issue, shown["profile"]["name"], "payments/" in shown["protected_paths"]["paths"]), (0, "", 0, "", None, "cloud_app", "auto", "regulated", True))
             rc_val, out_val, err_val = _run_policy(["validate", "--repo-root", str(root), "--json"])
             rc_tr, out_tr, err_tr = _run_policy(["preview-translate", "--repo-root", str(root), "--json"])
             self.assertEqual((rc_val, err_val, json.loads(out_val)["ok"], json.loads(out_val)["format"], rc_tr, err_tr, json.loads(out_tr)["merge_authority_excludes_author"], "payments/" in json.loads(out_tr)["discovered_protected_paths"]), (0, "", True, "policy_v2", 0, "", True, True))
@@ -255,12 +255,12 @@ auto_approve:
             rc_v1, out_v1, err_v1 = _run_policy(["validate", "--config", str(dogfood_v1), "--json"])
             bad_v1, flow_v1 = root / "bad-v1.yml", root / "flow-v1.yml"
             bad_v1.write_text("version: 1\naudit:\n  bogus: true\n", encoding="utf-8")
-            flow_v1.write_text('version: 1\nproject: {name: demo, state_dir: /tmp/s}\nrepositories: [{slug: org/repo, default_branch: main}]\naudit: {protected_paths: ["billing/"]}\nlanes: {codex: {type: audit, driver: local_cli, provider: codex, merge_authority: true, labels: {needs: n, done: d, blocked: b}}}\n', encoding="utf-8")
+            flow_v1.write_text('version: 1\nproject: {name: demo, state_dir: /tmp/s}\nrepositories: [{slug: org/repo, default_branch: main}]\naudit: {protected_paths: ["billing/"], p2_followup_issue: 42}\nlanes: {codex: {type: audit, driver: local_cli, provider: codex, merge_authority: true, labels: {needs: n, done: d, blocked: b}}}\n', encoding="utf-8")
             rc_bp, _, err_bp = _run_policy(["show", "--config", str(bad_v1), "--cloud-projection"])
             rc_fp, out_fp, err_fp = _run_policy(["show", "--config", str(flow_v1), "--cloud-projection"])
             p2.write_text(policy_spec.render_policy_yml("solo"), encoding="utf-8")
             rc_sp, out_sp, _ = _run_policy(["show", "--repo-root", str(root), "--cloud-projection"])
-            self.assertEqual((rc_bad, json.loads(out_bad)["ok"], rc_bad_txt, "error:" in err_bad_txt, rc_v1, err_v1, json.loads(out_v1)["ok"], json.loads(out_v1)["format"], rc_bp, "error:" in err_bp, rc_fp, err_fp, json.loads(out_fp)["protected_paths"], rc_sp, json.loads(out_sp)["blocker_severities"], json.loads(out_sp)["policy_profile"]), (1, False, 1, True, 0, "", True, "config_v1", 1, True, 0, "", ["billing/"], 0, ["P0", "P1"], "solo"))
+            self.assertEqual((rc_bad, json.loads(out_bad)["ok"], rc_bad_txt, "error:" in err_bad_txt, rc_v1, err_v1, json.loads(out_v1)["ok"], json.loads(out_v1)["format"], rc_bp, "error:" in err_bp, rc_fp, err_fp, json.loads(out_fp)["protected_paths"], json.loads(out_fp)["p2_followup_issue"], rc_sp, json.loads(out_sp)["blocker_severities"], json.loads(out_sp)["policy_profile"]), (1, False, 1, True, 0, "", True, "config_v1", 1, True, 0, "", ["billing/"], 42, 0, ["P0", "P1"], "solo"))
 
     def test_v2_builder_identity_full_projection_and_active_pr_ops_parity(self) -> None:
         yml = """version: 2
@@ -288,7 +288,7 @@ auto_approve:
         proj = policy_spec.export_cloud_gate_projection(spec)
         self.assertEqual(
             set(proj),
-            {"p2_round_limit", "p2_limit_require_owner", "protected_paths", "decision_authorities", "owner_logins", "gate_publisher", "auto_approve", "auto_merge", "max_pr_lines", "pr_ops_config"},
+            {"p2_round_limit", "p2_limit_require_owner", "p2_followup_issue", "protected_paths", "decision_authorities", "owner_logins", "gate_publisher", "auto_approve", "auto_merge", "max_pr_lines", "pr_ops_config"},
         )
         parsed = policy_parity.parse_repo_policy_projection(proj)
         self.assertEqual(parsed, policy_parity.parse_repo_policy_text(yml))
