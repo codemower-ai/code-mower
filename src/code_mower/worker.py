@@ -256,7 +256,7 @@ def _extract_verdict_findings(data: Mapping[str, Any], nested: Mapping[str, Any]
         "findings_truncated": data.get("findings_truncated") is True or nested.get("findings_truncated") is True,
     }
     if norm_raw is not None:
-        extract_input["findings"] = norm_raw
+        extract_input["findings"] = [{**it, "title": it["title"].translate(_UNICODE_HINT_TRANS)} if isinstance(it, dict) and isinstance(it.get("title"), str) else it for it in norm_raw]
     sanitized, total_valid, truncated = publication.extract_sanitized_findings_with_metadata(extract_input, strip_worktree_prefix=True)
     with _guard("invalid_verdict_artifact", publication.Refused, ValueError):
         publication.validate_findings(sanitized)

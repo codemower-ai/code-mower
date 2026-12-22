@@ -23,14 +23,14 @@ RepoPolicy = make_dataclass("RepoPolicy", [("p2_round_limit", int | None, None),
 _PR_SIZE_KEYS = ("max_pr_lines", "max_pr_files")
 _PR_SIZE_TARGETS = frozenset({"pr_size", "pr-size", "pr_size_exceeded", "max_pr_lines", "max_pr_files"})
 _AUDIT_CHECK_PREFIX = "code-mower/audit/"
-_CHECK_RUN_TITLE_RE = re.compile(r"^PR #(?P<pr>[1-9][0-9]*) (?P<lane>[a-z0-9][a-z0-9_-]{0,31}) audit - (?P<verdict>pass|blocked)$")
-_CHECK_RUN_SUMMARY_HEAD_RE = re.compile(r"^(?P<title>PR #[1-9][0-9]* [a-z0-9][a-z0-9_-]{0,31} audit - (?:pass|blocked))\.(?: Findings: (?P<count>[0-9]+)\.)? Digest: [0-9a-f]{64}$")
+_CHECK_RUN_TITLE_RE = re.compile(r"^PR #(?P<pr>[1-9][0-9]{0,9}) (?P<lane>[a-z0-9][a-z0-9_-]{0,31}) audit - (?P<verdict>pass|blocked)$")
+_CHECK_RUN_SUMMARY_HEAD_RE = re.compile(r"^(?P<title>PR #[1-9][0-9]{0,9} [a-z0-9][a-z0-9_-]{0,31} audit - (?:pass|blocked))\.(?: Findings: (?P<count>[0-9]{1,7})\.)? Digest: [0-9a-f]{64}$")
 _CHECK_RUN_HEADERS: Mapping[str, tuple[int, str]] = {
     "| ID | Severity | File | Line | Title |": (5, "| --- | --- | --- | --- | --- |"),
     "| ID | Severity | File | Line | Title | Fix Hint |": (6, "| --- | --- | --- | --- | --- | --- |"),
     "| ID | Severity | File | Line | Title | Hint |": (6, "| --- | --- | --- | --- | --- | --- |"),
 }
-_LINE_NUM_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
+_LINE_NUM_RE = re.compile(r"^(?:0|[1-9][0-9]{0,7})$")
 _MAX_CHECK_RUN_HINT_CHARS = 200
 def _safe_api(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     try:

@@ -151,6 +151,9 @@ def parse_publication_policy(
     )
 
 
+_UNSET_PUBLICATION: Any = object()
+
+
 @dataclass(frozen=True)
 class PolicySpec:
     version: int; preset: str; blocking_severities: tuple[str, ...]; p2_round_limit: int | None  # noqa: E702
@@ -159,9 +162,11 @@ class PolicySpec:
     auto_approve: cm_auto_approve.AutoApprovePolicy = field(default_factory=cm_auto_approve.AutoApprovePolicy)
     max_pr_lines_explicit: bool = field(default=True, compare=False, repr=False)
     auto_merge: AutoMergePolicy = field(default_factory=AutoMergePolicy)
-    publication: PublicationPolicy = field(default_factory=PublicationPolicy)
+    publication: PublicationPolicy = field(default=_UNSET_PUBLICATION)
 
     def __post_init__(self) -> None:
+        if self.publication is _UNSET_PUBLICATION:
+            object.__setattr__(self, "publication", PublicationPolicy(include_structured_findings=default_include_structured_findings_for_preset(self.preset)))
         if not isinstance(self.auto_approve, cm_auto_approve.AutoApprovePolicy):
             raise PolicySpecError("auto_approve must be an AutoApprovePolicy")
         if not isinstance(self.auto_merge, AutoMergePolicy):

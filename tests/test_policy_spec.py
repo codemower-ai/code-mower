@@ -410,6 +410,7 @@ auto_merge:
             lanes=("codex", "claude"), gate_publisher="cloud_app", protected_paths=cm_config.DEFAULT_PROTECTED_PATHS,
             max_diff_bytes=180000, max_pr_lines=600,
         )
+        self.assertEqual((policy_spec.PolicySpec(**fields).publication.include_structured_findings, policy_spec.PolicySpec(**{**fields, "preset": "regulated"}).publication.include_structured_findings, policy_spec.PolicySpec(**fields, publication=policy_spec.PublicationPolicy(include_structured_findings=False)).publication.include_structured_findings), (True, False, False))
         for invalid in (None, {"include_structured_findings": True}):
             with self.subTest(invalid=invalid), self.assertRaises(policy_spec.PolicySpecError):
                 policy_spec.PolicySpec(**fields, publication=invalid)  # type: ignore[arg-type]

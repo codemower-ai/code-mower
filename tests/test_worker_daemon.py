@@ -248,13 +248,14 @@ class WorkerDaemonTests(unittest.TestCase):
                 {"severity": "P1", "title": "Missing check", "file": "src/a.py", "line": 3, "fix_hint": "Verify head_sha matches current PR head before waiving", "detail": "Do not leak free-form detail prose"},
                 {"severity": "P2", "title": "Detail not published", "file": "src/b.py", "line": 4, "detail": "Free-form detail prose must stay local"},
                 {"severity": "P2", "title": "Backtick hint dropped", "file": "src/d.py", "line": 6, "fix_hint": "Remove hardcoded credential `short-secret` before merge"},
-                {"severity": "P2", "title": "Curly quote hint dropped", "file": "src/e.py", "line": 7, "fix_hint": "Remove \u201csecret-val\u201d from handler"},
+                {"severity": "P2", "title": "Curly quote \u201csecret-val\u201d in title", "file": "src/e.py", "line": 7, "fix_hint": "Remove \u201csecret-val\u201d from handler"},
             ]}), encoding="utf-8")
             agy_parsed = worker._parse_verdict_artifact(adir, repo="acme/demo", pr_number=9, head_sha=sha, lane="antigravity")
             assert agy_parsed.findings is not None
             self.assertTrue(agy_parsed.findings_truncated)
             self.assertRegex(agy_parsed.findings[0]["finding_id"], r"^antigravity-cli:[0-9a-f]{12,24}$")
             self.assertEqual(agy_parsed.findings[0].get("fix_hint"), "Verify head_sha matches current PR head before waiving")
+            self.assertNotIn("secret-val", agy_parsed.findings[3]["title"])
             self.assertTrue(all("fix_hint" not in agy_parsed.findings[i] for i in (1, 2, 3)))
             remote, real_sha = _create_remote_bare_repo(root, pr_number=45)
             job = {"lease_token": "lease-blocked-1", "repo": "acme/demo", "pr_number": 45, "head_sha": real_sha, "lane": "claude"}

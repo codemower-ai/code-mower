@@ -122,7 +122,6 @@ class OnboardingTests(unittest.TestCase):
                 version=2, preset=name, blocking_severities=profile.blocking_severities,
                 p2_round_limit=None if name == "solo" else 6, lanes=("codex", "claude"), gate_publisher="cloud_app",
                 protected_paths=config.DEFAULT_PROTECTED_PATHS + extra, max_diff_bytes=180000, max_pr_lines=600,
-                publication=policy_spec.PublicationPolicy(include_structured_findings=name in {"solo", "team"}),
             ))
             self.assertEqual(
                 plan.next_steps,
