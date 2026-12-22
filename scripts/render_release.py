@@ -35,7 +35,7 @@ _PIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("release-var", re.compile(rf"(?<![A-Za-z0-9_])(?:RELEASE_(?:VERSION|TAG)|CODE_MOWER_(?:STANDALONE_REF|VERSION|TAG))(?:=|:\s+|:?-)[`'\"]?v?({_PEP440_VER})[`'\"]?{_VER_END}")),
     ("github-tag-url", re.compile(rf"github\.com/codemower-ai/code-mower/(?:blob|releases/tag)/v({_PEP440_VER})(?:/|{_VER_END})")),
     ("current-release", _CURRENT_RELEASE_RE),
-    ("release-heading", re.compile(rf"(?i)^\s*#{{1,6}}\s+(?:code\s+mower(?:\s+release)?|what'?s\s+new\s+in|what\s+changes\s+in)\s+[`*_]*v([0-9]+\.[0-9]+\.[0-9]+(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview)[-_.]?[0-9]*)?(?:(?:-[0-9]+)|(?:[-_.]?(?:post|rev|r)[-_.]?[0-9]*))?(?:[-_.]?dev[-_.]?[0-9]*)?(?:\+[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*)?){_VER_END}(?!\s*(?:\+|\bonward\b|\band\s+later\b))")),
+    ("release-heading", re.compile(rf"(?i)^\s*#{{1,6}}\s+(?:[0-9]+\.\s+)?(?:code\s+mower(?:\s+release)?|what'?s\s+new\s+in|what\s+changes\s+in|upgrad(?:e|ing)(?:\s+the\s+tool)?\s+to|current)\s+[`*_]*v([0-9]+\.[0-9]+\.[0-9]+(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview)[-_.]?[0-9]*)?(?:(?:-[0-9]+)|(?:[-_.]?(?:post|rev|r)[-_.]?[0-9]*))?(?:[-_.]?dev[-_.]?[0-9]*)?(?:\+[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*)?){_VER_END}(?!\s*(?:\+|\bonward\b|\band\s+later\b))")),
 )
 _LINE_EXEMPT_RE = re.compile(r"(?i)(?:\bsince|\bsuperseded|\bdeprecated\s+in|\bintroduced\s+in|\bfor\s+example\b|\be\.g\.)[,:]?\s*[`'\"]?\s*\Z")
 
@@ -131,7 +131,7 @@ def find_active_doc_version_drift(repo_root: Path, current_version: str) -> list
                         seg = re.split(r"[`;|]|&&|\|\|", f"{p_tail} {eff_line[:m.start()]}" if (p_tail is not None and "`" not in eff_line[:m.start()]) else eff_line[:m.start()])[-1]
                         if (kind == "cli-version-flag" and not re.search(r"(?i)(?:\bcode-mower|\bpython(?:\d+(?:\.\d+)*)?\s+(?:-[A-Za-z]+\s+)*-m\s+code_mower(?:\.cli)?)\s+(?:self-update|upgrade(?:\s+--fleet)?|worker\s+self-update|runners?\s+upgrade|doctor(?:\s+--fleet)?|fleet\s+heartbeat)\b", seg)) or (kind == "release-tag-flag" and not re.search(r"(?i)(?:\b(?:release_identity|release_candidate|release_qualify|rehearse_release)\.py\b|\bpython(?:\d+(?:\.\d+)*)?\s+(?:-[A-Za-z]+\s+)*-m\s+code_mower\.release_(?:identity|qualify)\b|(?:\bcode-mower|\bpython(?:\d+(?:\.\d+)*)?\s+(?:-[A-Za-z]+\s+)*-m\s+code_mower(?:\.cli)?)\s+release\b)", seg)): continue  # noqa: E701
                         if not _LINE_EXEMPT_RE.search((f"{prev} {eff_line[:m.start()]}" if prev else eff_line[:m.start()])[-40:]): findings.append(f"{rel}:{eff_ln}: stale {kind} {found!r} (expected {current_version!r})")  # noqa: E701
-                    if p_tail is not None and stripped and kind in {"cli-version-flag", "reusable-ref", "release-tag-flag"}:
+                    if p_tail is not None and stripped and kind in {"package-spec", "cli-version", "cli-version-flag", "reusable-ref", "release-tag-flag"}:
                         for mw in rx.finditer(jc := f"{p_tail} {stripped.split('`', 1)[0]}"):
                             if mw.start() < len(p_tail) < mw.end() and (fw := mw.group(1)) != current_version and not _LINE_EXEMPT_RE.search(f"{prev} {jc[:mw.start()]}"[-40:]):
                                 seg_w = re.split(r"[`;|]|&&|\|\|", jc[:mw.start()])[-1]
