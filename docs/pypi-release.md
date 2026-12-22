@@ -266,6 +266,7 @@ publish inputs set to `false` and confirm `build-distributions` and
   trusted-publishing setup or risky packaging changes; routine publishing
   can go from the green no-publish verification run to production PyPI.
 
+<!-- code-mower:historical:start -->
 ## v1.4.2 Post-Merge Release Runbook
 
 Complete the [candidate and installed-package evidence matrix](v142-qualification.md),
@@ -2185,6 +2186,7 @@ a version string that does not read exactly `code-mower 1.4.2` after the
 upgrade fails this step; do not record upgrade coverage as passed on a
 cold-install substitute or an index re-resolution that bypassed the verified
 artifacts.
+<!-- code-mower:historical:end -->
 
 ## Cache Bypass And Propagation Triage
 

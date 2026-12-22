@@ -220,8 +220,8 @@ class CliAndDispatchTests(unittest.TestCase):
                             resp = conn.getresponse()
                             body = json.loads(resp.read())
                             self.assertEqual(
-                                (resp.status, body["policy_auto_read_enabled"], body["worker_clone_tokens_enabled"]),
-                                (200, want_auto, want_clone),
+                                (resp.status, body["version"], body["policy_auto_read_enabled"], body["worker_clone_tokens_enabled"], body["worker_api_enabled"]),
+                                (200, cli.__version__, want_auto, want_clone, False),
                             )
 
             for bad_key, bad_val in (
