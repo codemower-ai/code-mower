@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import ast
-import fnmatch
 import os
 from pathlib import Path
 import re
@@ -14,32 +13,17 @@ import sys
 from typing import NamedTuple
 
 _HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-_RELEASE_TAG_RE = re.compile(r"^v[0-9]")
+_RELEASE_TAG_RE = re.compile(r"^v[0-9]", re.IGNORECASE)
 _ROOT_EXACT_DOCS = frozenset({"LICENSE", "NOTICE"})
 _REGULAR_FILE_MODES = frozenset({"100644", "100755"})
-_SHARED_CI_PATHS = (".github/workflows/ci.yml", "scripts/classify_ci_scope.py", "pyproject.toml")
-
-_BOARD_PATTERNS = (
-    "src/code_mower/board*", "src/code_mower/ui*", "src/code_mower/*_ui*",
-    "src/code_mower/static*", "src/code_mower/*_static*",
-    "tests/*board*", "scripts/qualify_board.py", *_SHARED_CI_PATHS,
-)
-_GRAPH_CONTAINMENT_PATTERNS = (
-    "src/code_mower/context_graph*", "src/code_mower/*graph*", "tests/test_context_graph*", *_SHARED_CI_PATHS,
-)
-_RELEASE_REHEARSAL_PATTERNS = (
-    "release*", "src/code_mower/release*", "src/code_mower/migration*", "src/code_mower/package*",
-    "src/code_mower/calibration*", "src/code_mower/templates/*", "templates/calibration*",
-    "src/code_mower/slack_setup.py", "src/code_mower/slack_readiness.py",
-    "code-mower-package-manifest.json", "MANIFEST.in", "scripts/render_release.py",
-    "scripts/release_candidate.py", "scripts/rehearse_release.py",
-    "scripts/fresh_clone_rehearsal.py", "scripts/smoke_easy_mode.py", *_SHARED_CI_PATHS,
-)
+_DYNAMIC_IMPORT_NAMES = frozenset({"import_module", "__import__", "spec_from_file_location"})
+_ALWAYS_FULL_SCOPE_PATHS = frozenset({
+    ".github/workflows/ci.yml", "scripts/classify_ci_scope.py", "scripts/run_unittest_parallel.py", "pyproject.toml",
+})
 ALLOWED_EXCLUDE_TEST_PREFIXES: tuple[str, ...] = (
     "test_acp", "test_context_graph", "test_jira", "test_release_campaigns", "test_slack",
 )
 _ALLOWED_EXCLUDE_PREFIX_SET = frozenset(ALLOWED_EXCLUDE_TEST_PREFIXES)
-_DYNAMIC_IMPORT_NAMES = frozenset({"import_module", "__import__", "spec_from_file_location"})
 
 
 class CIScope(NamedTuple):
@@ -76,10 +60,6 @@ def is_docs_only_path(path: str) -> bool:
     return parts[0] == "docs" and (path == "docs/docs-manifest.yml" or (parts[-1].endswith(".md") and len(parts[-1]) > 3))
 
 
-def _matches_any(path: str, patterns: tuple[str, ...]) -> bool:
-    return any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns)
-
-
 def _is_release_ref(ref: str) -> bool:
     lowered = ref.lower()
     return bool(ref) and (
@@ -93,10 +73,26 @@ def _path_to_module(path: Path, base: Path) -> str:
     return ".".join(rel.parts[:-1] if rel.name == "__init__" else rel.parts)
 
 
-def _parse_module_imports(path: Path, pkg: str) -> tuple[set[str], bool]:
+def _is_visible_rel(path: Path, base: Path) -> bool:
+    return not any(part.startswith(".") or part == "__pycache__" for part in path.relative_to(base).parts)
+
+
+def _dynamic_prefix(expr: ast.expr) -> str | None:
+    first = (
+        expr.values[0]
+        if isinstance(expr, ast.JoinedStr) and expr.values
+        else (expr.left if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add) else None)
+    )
+    if isinstance(first, ast.Constant) and isinstance(first.value, str) and first.value.startswith("code_mower.") and first.value.endswith("."):
+        return first.value[:-1]
+    return None
+
+
+def _parse_module_imports(path: Path, pkg: str) -> tuple[set[str], set[str], bool]:
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     imports: set[str] = set()
-    unresolved_dynamic = False
+    prefixes: set[str] = set()
+    opaque_dynamic = False
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             imports.update(alias.name for alias in node.names)
@@ -118,27 +114,34 @@ def _parse_module_imports(path: Path, pkg: str) -> tuple[set[str], bool]:
                 arg0 = node.args[0] if node.args else None
                 if name != "spec_from_file_location" and isinstance(arg0, ast.Constant) and isinstance(arg0.value, str) and not arg0.value.startswith("."):
                     imports.add(arg0.value)
+                elif name != "spec_from_file_location" and arg0 is not None and (pfx := _dynamic_prefix(arg0)):
+                    prefixes.add(pfx)
                 else:
-                    unresolved_dynamic = True
-    return imports, unresolved_dynamic
+                    opaque_dynamic = True
+    return imports, prefixes, opaque_dynamic
 
 
-def _resolve_known_imports(raw_imports: set[str], known_mods: set[str]) -> set[str]:
+def _resolve_imports(raw_imports: set[str], raw_prefixes: set[str], known_mods: set[str]) -> set[str]:
     resolved: set[str] = set()
     for imp in raw_imports:
         parts = imp.split(".")
         resolved.update(c for i in range(1, len(parts) + 1) if (c := ".".join(parts[:i])) in known_mods)
+    for pfx in raw_prefixes:
+        resolved.update(m for m in known_mods if m == pfx or m.startswith(pfx + "."))
     return resolved
 
 
-def _compute_exclude_test_prefixes(paths: list[str], repo_root: Path | None) -> tuple[str, ...]:
-    if repo_root is None:
-        return ()
-    src_root, tests_dir = repo_root / "src", repo_root / "tests"
+def _classify_code_scope(paths: list[str], repo_root: Path | None) -> tuple[bool, bool, bool, tuple[str, ...]]:
+    if repo_root is None or any(p in _ALWAYS_FULL_SCOPE_PATHS for p in paths):
+        return True, True, True, ()
+    src_root, tests_dir, scripts_dir = repo_root / "src", repo_root / "tests", repo_root / "scripts"
     if not (src_root / "code_mower").is_dir() or not tests_dir.is_dir():
-        return ()
+        return True, True, True, ()
+
     changed_mods: set[str] = set()
+    changed_paths = frozenset(paths)
     changed_test_stems: set[str] = set()
+    only_scoped_py, has_non_py_code = True, False
     for path in paths:
         parts = path.split("/")
         if path.startswith("src/code_mower/") and path.endswith(".py"):
@@ -148,67 +151,94 @@ def _compute_exclude_test_prefixes(paths: list[str], repo_root: Path | None) -> 
             stem = parts[1][:-3]
             changed_test_stems.add(stem)
             changed_mods.add(stem)
+        elif len(parts) == 2 and parts[0] == "scripts" and path.endswith(".py"):
+            stem = parts[1][:-3]
+            changed_mods.update((f"scripts.{stem}", stem))
+            only_scoped_py = False
+        elif is_docs_only_path(path):
+            only_scoped_py = False
         else:
-            return ()
-    mod_files: dict[str, tuple[Path, bool]] = {
-        _path_to_module(p, src_root): (p, False) for p in (src_root / "code_mower").rglob("*.py")
+            only_scoped_py, has_non_py_code = False, True
+
+    mod_files: dict[str, Path] = {
+        _path_to_module(p, src_root): p for p in (src_root / "code_mower").rglob("*.py") if _is_visible_rel(p, src_root)
     }
     for p in tests_dir.rglob("*.py"):
-        mod_name = _path_to_module(p, tests_dir)
-        if mod_name and mod_name not in mod_files:
-            mod_files[mod_name] = (p, True)
+        if _is_visible_rel(p, tests_dir) and (mod := _path_to_module(p, tests_dir)) and mod not in mod_files:
+            mod_files[mod] = p
+    if scripts_dir.is_dir():
+        for p in scripts_dir.glob("*.py"):
+            mod_files[f"scripts.{p.stem}"] = p
+            mod_files.setdefault(p.stem, p)
     known_mods = set(mod_files) | changed_mods
     cache: dict[str, tuple[set[str], bool] | None] = {}
 
-    def load_deps(mod: str, py_file: Path, is_test: bool) -> tuple[set[str], bool] | None:
+    def load_deps(mod: str, py_file: Path) -> tuple[set[str], bool] | None:
         key = str(py_file)
         if key not in cache:
             pkg = mod if py_file.name == "__init__.py" else (mod.rsplit(".", 1)[0] if "." in mod else "")
             try:
-                raw_imps, dyn = _parse_module_imports(py_file, pkg)
+                raw_imps, raw_pfxs, opaque = _parse_module_imports(py_file, pkg)
             except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
                 cache[key] = None
             else:
-                cache[key] = (_resolve_known_imports(raw_imps, known_mods), dyn and is_test)
+                cache[key] = (_resolve_imports(raw_imps, raw_pfxs, known_mods), opaque)
         return cache[key]
 
-    excluded: list[str] = []
-    for prefix in ALLOWED_EXCLUDE_TEST_PREFIXES:
-        if any(stem.startswith(prefix) for stem in changed_test_stems):
-            continue
-        test_files = sorted(
-            p for p in tests_dir.rglob(f"{prefix}*.py")
-            if not any(part.startswith(".") or part == "__pycache__" for part in p.relative_to(tests_dir).parts)
-        )
-        if not test_files:
-            continue
+    def seeds_affected(seed_files: list[Path]) -> bool:
+        if any(sf.relative_to(repo_root).as_posix() in changed_paths for sf in seed_files):
+            return True
+        existing = [p for p in seed_files if p.is_file()]
+        if not existing:
+            return True
         visited: set[str] = set()
         stack: list[str] = []
-        affected = False
-        for tf in test_files:
-            loaded = load_deps(_path_to_module(tf, tests_dir), tf, True)
+        for sf in existing:
+            mod = _path_to_module(sf, src_root) if sf.is_relative_to(src_root) else (
+                _path_to_module(sf, tests_dir) if sf.is_relative_to(tests_dir) else f"scripts.{sf.stem}"
+            )
+            if mod in changed_mods:
+                return True
+            loaded = load_deps(mod, sf)
             if loaded is None or loaded[1]:
-                affected = True
-                break
+                return True
             stack.extend(loaded[0])
-        while stack and not affected:
+        while stack:
             cur = stack.pop()
             if cur in changed_mods:
-                affected = True
-                break
+                return True
             if cur in visited:
                 continue
             visited.add(cur)
-            entry = mod_files.get(cur)
-            if entry is not None:
-                loaded = load_deps(cur, entry[0], entry[1])
+            if (target := mod_files.get(cur)) is not None:
+                loaded = load_deps(cur, target)
                 if loaded is None or loaded[1]:
-                    affected = True
-                    break
+                    return True
                 stack.extend(loaded[0] - visited)
-        if not affected:
-            excluded.append(prefix)
-    return tuple(excluded)
+        return False
+
+    board_seeds = [
+        scripts_dir / "qualify_board.py", tests_dir / "board_qualification_fixtures.py",
+        tests_dir / "test_session_current.py", tests_dir / "test_role_eligibility.py",
+        *sorted(p for p in tests_dir.rglob("test_board*.py") if _is_visible_rel(p, tests_dir)),
+    ]
+    rehearsal_seeds = [
+        scripts_dir / "rehearse_release.py", scripts_dir / "fresh_clone_rehearsal.py",
+        scripts_dir / "smoke_easy_mode.py", scripts_dir / "release_candidate.py", scripts_dir / "render_release.py",
+        src_root / "code_mower" / "__init__.py", src_root / "code_mower" / "cli.py", src_root / "code_mower" / "versioning.py",
+    ]
+    run_board = has_non_py_code or seeds_affected(board_seeds)
+    run_graph = has_non_py_code or seeds_affected([tests_dir / "test_context_graph_lifecycle.py"])
+    run_rehearsal = has_non_py_code or seeds_affected(rehearsal_seeds)
+
+    excluded: list[str] = []
+    if only_scoped_py:
+        for prefix in ALLOWED_EXCLUDE_TEST_PREFIXES:
+            if not any(stem.startswith(prefix) for stem in changed_test_stems):
+                test_files = sorted(p for p in tests_dir.rglob(f"{prefix}*.py") if _is_visible_rel(p, tests_dir))
+                if not seeds_affected(test_files):
+                    excluded.append(prefix)
+    return run_board, run_graph, run_rehearsal, tuple(excluded)
 
 
 def classify_raw_diff_scope(raw: bytes, repo_root: Path | None = None) -> CIScope:
@@ -247,14 +277,8 @@ def classify_raw_diff_scope(raw: bytes, repo_root: Path | None = None) -> CIScop
         return _full_run_scope("empty diff")
     if all_docs_only:
         return CIScope(True, False, False, False, ALLOWED_EXCLUDE_TEST_PREFIXES, f"{len(paths)} doc file(s)")
-    return CIScope(
-        False,
-        any(_matches_any(p, _BOARD_PATTERNS) for p in paths),
-        any(_matches_any(p, _GRAPH_CONTAINMENT_PATTERNS) for p in paths),
-        any(_matches_any(p, _RELEASE_REHEARSAL_PATTERNS) for p in paths),
-        _compute_exclude_test_prefixes(paths, repo_root),
-        f"{len(paths)} changed file(s)",
-    )
+    run_board, run_graph, run_rehearsal, exclude = _classify_code_scope(paths, repo_root)
+    return CIScope(False, run_board, run_graph, run_rehearsal, exclude, f"{len(paths)} changed file(s)")
 
 
 def classify_raw_diff(raw: bytes) -> tuple[bool, str]:
