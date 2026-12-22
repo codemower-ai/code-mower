@@ -282,7 +282,8 @@ def run_worker_service_status(*, env_file: str | Path | None = None, plist_path:
         else:
             loaded, running = False, False
             issues.extend(probe_errors or [f"LaunchAgent {LAUNCHAGENT_LABEL} is not loaded in launchctl"])
-    worker_id, cp_rep, cp_auth_ready = (_plist_flag(prog, "--worker-id") if prog else None) or (f"{(re.sub(r'[^A-Za-z0-9._-]+', '-', socket.gethostname()).strip('.-') or 'worker')[:96]}-{pid}" if pid is not None else None), None, bool(plist_ok and env_ok and token_present and safe_url and not cp_url_conflict and env_cp_ok and os.path.realpath(target_env) == os.path.realpath(_env_path(plist_env_arg, home=base_home)))
+    raw_wid = _plist_flag(prog, "--worker-id") if prog else None
+    worker_id, cp_rep, cp_auth_ready = ((raw_wid.strip() or None) if isinstance(raw_wid, str) else None) or (f"{(re.sub(r'[^A-Za-z0-9._-]+', '-', socket.gethostname()).strip('.-') or 'worker')[:96]}-{pid}" if pid is not None else None), None, bool(plist_ok and env_ok and token_present and safe_url and not cp_url_conflict and env_cp_ok and os.path.realpath(target_env) == os.path.realpath(_env_path(plist_env_arg, home=base_home)))
     if check_control_plane:
         try: exp_cp_url = worker._validate_control_plane_url(control_plane_url, allow_insecure_localhost=allow_loc) if control_plane_url is not None else None  # noqa: E701
         except (worker.WorkerError, ValueError) as exc: cp_rep = {"ok": False, "error": f"invalid control-plane URL: {exc}"}  # noqa: E701
@@ -477,8 +478,9 @@ def verify_control_plane_pairing(control_plane_url: str, *, token: str | None = 
             ws_body = _parse_json_object(ws_raw) if (ws_err is None and ws_code == 200) else None
             ws_valid = ws_body is not None and ws_body.get("schema") == _WORKER_STATUS_SCHEMA and isinstance(ws_body.get("workers"), list) and isinstance(ws_body.get("queue"), Mapping)
             if ws_err is None and ws_code == 200 and ws_valid and ws_body is not None:
-                matched = next((w for w in ws_body["workers"] if isinstance(w, Mapping) and w.get("worker_id") == worker_id and w.get("stale") is False), None) if worker_id else None
-                worker_status = {"ok": True, "status": "ok", "http_status": 200, "online_workers": sum(1 for w in ws_body["workers"] if isinstance(w, Mapping) and w.get("stale") is False), "policy_count": ws_body.get("policy_count") if type(ws_body.get("policy_count")) is int else None, **({"worker_online": matched is not None, "worker_version": matched.get("version") if matched else None, "worker_seen": matched.get("last_seen_at") if matched else None, "worker_lanes": matched.get("lanes") if matched else None, "worker_active_jobs": (matched.get("active_jobs") if type(matched.get("active_jobs")) is int else None) if matched else None} if worker_id else {}), "detail": "/worker/status authenticated (HTTP 200)"}
+                norm_wid = worker_id.strip() if isinstance(worker_id, str) and worker_id.strip() else None
+                matched = next((w for w in ws_body["workers"] if isinstance(w, Mapping) and w.get("worker_id") == norm_wid and w.get("stale") is False), None) if norm_wid else None
+                worker_status = {"ok": True, "status": "ok", "http_status": 200, "online_workers": sum(1 for w in ws_body["workers"] if isinstance(w, Mapping) and w.get("stale") is False), "policy_count": ws_body.get("policy_count") if type(ws_body.get("policy_count")) is int else None, **({"worker_online": matched is not None, "worker_version": matched.get("version") if matched else None, "worker_seen": matched.get("last_seen_at") if matched else None, "worker_lanes": matched.get("lanes") if matched else None, "worker_active_jobs": (matched.get("active_jobs") if type(matched.get("active_jobs")) is int else None) if matched else None} if norm_wid else {}), "detail": "/worker/status authenticated (HTTP 200)"}
             elif ws_code in {401, 403}:
                 worker_status = {"ok": False, "status": "auth_mismatch", "http_status": ws_code, "detail": f"control-plane /worker/status rejected worker token (HTTP {ws_code})"}
             elif ws_code == 404:

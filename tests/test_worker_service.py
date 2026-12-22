@@ -466,7 +466,7 @@ class WorkerServiceTests(unittest.TestCase):
             worker_service.run_worker_init(control_plane_url=url, apply=True, skip_smoke=True, no_launchctl=True, home=h)
             pl_path, env_path = h / worker_service.DEFAULT_PLIST_REL, h / ".config/code-mower/worker.env"
             pl = plistlib.loads(pl_path.read_bytes())
-            pl["ProgramArguments"].extend(["--worker-id", "w-mac-1"])
+            pl["ProgramArguments"].extend(["--worker-id", " w-mac-1 "])
             pl_path.write_bytes(plistlib.dumps(pl, fmt=plistlib.FMT_XML, sort_keys=True))
             rz_ok = json.dumps({"schema": "code_mower.githubAppHealth.v1", "status": "ok", "version": "3.0.0"}).encode()
             ws_ok = json.dumps({"schema": "code_mower.workerStatus.v1", "workers": [{"worker_id": "w-mac-1", "version": "3.0.0", "lanes": ["codex", "claude"], "last_seen_at": 123.5, "active_jobs": 0, "stale": False}], "queue": {}, "policy_count": 2}).encode()
