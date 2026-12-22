@@ -1528,6 +1528,7 @@ def create_webhook_http_server(
                         is True
                     )
                     body["auto_merge_enabled"] = getattr(reconciler.client, "allow_auto_merge", False) is True
+                    body["worker_api_enabled"] = worker_api_enabled
                 if self.path == "/readyz" and state_store is not None:
                     try:
                         body["worker_pool"] = worker_api.build_readyz_worker_pool(state_store)
