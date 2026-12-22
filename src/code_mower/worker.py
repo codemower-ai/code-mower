@@ -235,15 +235,14 @@ def _sanitize_summary(raw: Any, *, lane: str, verdict: str, findings_count: int)
     cleaned = re.sub(r"\s+", " ", re.sub(r"[^\x20-\x7e]+", " ", raw)).strip()[:240].strip() if isinstance(raw, str) else ""
     return fallback if (not cleaned or _SUMMARY_PROSE_RE.search(cleaned) or any(p.search(cleaned) for p in publication.SECRET_OR_DENYLIST_PATTERNS) or publication.contains_unsafe_finding_text(cleaned)) else cleaned
 _EXTRA_UNICODE_DELIMS = frozenset("\u201e\u201a\uff02\uff07\uff40\u3008\u3009\u300a\u300b\u300c\u300d\u300e\u300f\u3010\u3011\u301d\u301e\u301f\u2032\u2033\u2035\u2036\u00b4\u02b9\u02ba\u02bb\u02bc\u02bd\u02ca\u02cb")
-def _normalize_unicode_delimiters(text: str) -> str:
-    s = publication.BACKTICK_SNIPPET_RE.sub(publication.REDACTED_VALUE, publication.QUOTED_LITERAL_RE.sub(publication.REDACTED_VALUE, text.replace("\u2014", "-").replace("\u2013", "-"))).replace('"', publication.REDACTED_VALUE)
-    s = re.sub(r"(?<=[A-Za-z])[\u2019\u02bc](?=[A-Za-z])", "'", s)
-    return "".join('"' if (ord(c) >= 128 and (unicodedata.category(c) in {"Pi", "Pf"} or c in _EXTRA_UNICODE_DELIMS)) else c for c in s)
+def _has_unicode_delim(text: str) -> bool:
+    s = re.sub(r"(?<=[A-Za-z])[\u2019\u02bc](?=[A-Za-z])", "'", text)
+    return any(ord(c) >= 128 and (unicodedata.category(c) in {"Pi", "Pf"} or c in _EXTRA_UNICODE_DELIMS) for c in s)
 def _sanitize_fix_hint(raw: Any) -> str | None:
-    if not isinstance(raw, str) or not raw.strip() or '"' in raw or "`" in raw or any(p.search(raw) for p in publication.SECRET_OR_DENYLIST_PATTERNS):
+    if not isinstance(raw, str) or not raw.strip() or '"' in raw or "`" in raw or _has_unicode_delim(raw) or any(p.search(raw) for p in publication.SECRET_OR_DENYLIST_PATTERNS):
         return None
-    translated = _normalize_unicode_delimiters(raw)
-    if '"' in translated or "`" in translated or re.search(r"(?<![A-Za-z])'|'(?![A-Za-z])", translated):
+    translated = re.sub(r"(?<=[A-Za-z])[\u2019\u02bc](?=[A-Za-z])", "'", raw)
+    if re.search(r"(?<![A-Za-z])'|'(?![A-Za-z])", translated):
         return None
     cleaned = publication.sanitize_finding_title(translated)
     if cleaned == publication.REDACTED_TITLE or publication.REDACTED_VALUE in cleaned or publication.REDACTED_PATH in cleaned or _SUMMARY_PROSE_RE.search(cleaned):
@@ -255,7 +254,7 @@ def _extract_verdict_findings(data: Mapping[str, Any], nested: Mapping[str, Any]
     id_lane = _FINDING_ID_LANES.get(lane, lane)
     norm_raw = [normalize_structured_finding(it, lane=id_lane) if isinstance(it, dict) else it for it in raw_findings] if raw_findings is not None else None
     raw_body, legacy_total = data.get("comment_body") or nested.get("comment_body"), 0
-    norm_titles = lambda items: [{**it, "title": _normalize_unicode_delimiters(it["title"])} if isinstance(it, dict) and isinstance(it.get("title"), str) else it for it in items]  # noqa: E731
+    norm_titles = lambda items: [{**it, "title": publication.REDACTED_TITLE if _has_unicode_delim(it["title"]) else re.sub(r"(?<=[A-Za-z])[\u2019\u02bc](?=[A-Za-z])", "'", it["title"])} if isinstance(it, dict) and isinstance(it.get("title"), str) else it for it in items]  # noqa: E731
     extract_input: dict[str, Any] = {
         "verdict": raw_verdict.upper(),
         "comment_body": raw_body,

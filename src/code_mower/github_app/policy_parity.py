@@ -110,7 +110,7 @@ def _policy_from_config(parsed: Mapping[str, Any]) -> RepoPolicy:
     pub, auth = cm_config.gate_publisher_from_config(parsed), cm_decisions.decision_authorities_from_config(parsed)
     owners = cm_decisions._configured_owner_login(surface.get("owner_login")) if isinstance(surface := parsed.get("owner_surface"), Mapping) else ()
     # code-mower.yml forbids P3 in audit.blocker_severities (cm_config.VALID_BLOCKER_SEVERITIES); delta_envelope P3 blockers are enforced in decisions.py and extract_p2_round_findings.
-    path_rules = tuple(sorted(policy_profiles.parse_path_profile_rules(raw_rules).items())) if (isinstance(audit, Mapping) and (raw_rules := audit.get("path_profile_rules"))) else ()
+    path_rules = tuple(sorted(policy_profiles.parse_path_profile_rules(audit["path_profile_rules"]).items())) if (isinstance(audit, Mapping) and "path_profile_rules" in audit) else ()
     norm_bsevs = tuple(s for s in cm_config.VALID_BLOCKER_SEVERITIES if s in cm_config.effective_blocker_severities_from_config(parsed, include_path_escalations=False))
     pol_prof = policy_profiles.resolve_policy_profile(audit["policy_profile"]).name if (isinstance(audit, Mapping) and "policy_profile" in audit and audit["policy_profile"] is not None and norm_bsevs != cm_config.VALID_BLOCKER_SEVERITIES) else None
     return RepoPolicy(None if "P2" not in bsevs else p2_cfg.p2_round_limit, p2_cfg.p2_limit_require_owner, p2_cfg.protected_paths, tuple(dict.fromkeys(a.strip().lower() for a in auth if a.strip())), tuple(dict.fromkeys(o.strip().lower() for o in owners if o.strip())), pub, isinstance(parsed.get("gate"), Mapping) and "publisher" in parsed["gate"], True, None, pr_ops_cfg, auto_approve, auto_merge=auto_merge, blocker_severities=norm_bsevs, path_profile_rules=path_rules, policy_profile=pol_prof, **limits)
@@ -163,7 +163,7 @@ def parse_repo_policy_projection(data: Mapping[str, Any]) -> RepoPolicy:
             elif type(raw_limit) is int and 1 <= raw_limit <= cm_config.MAX_P2_ROUND_LIMIT:
                 p2_round_limit = raw_limit
             else:
-                raise ValueError("p2_round_limit must be null or an integer >= 1")
+                raise ValueError(f"p2_round_limit must be null or 1..{cm_config.MAX_P2_ROUND_LIMIT}")
         else:
             p2_round_limit = None
         if "p2_limit_require_owner" in data:
@@ -451,7 +451,7 @@ def collect_p2_history_evidence(client: Any, slug: str, *, repo_id: int | None, 
         return {}, {}
     by_slot: dict[tuple[str, str], list[int]] = {}
     [by_slot.setdefault((rsha, ln), []).append(rid) for rsha, ln, rid, *_ in sorted(cands, key=lambda x: (x[5], x[3], x[4]), reverse=True)]
-    tried, cap = set(), min(cm_config.MAX_P2_ROUND_LIMIT, max(24, repo_policy.p2_round_limit * 4))
+    tried, cap = set(), min(cm_config.MAX_P2_ROUND_LIMIT * 4, max(24, repo_policy.p2_round_limit * 4))
     [publication_runs.__setitem__(rid, run_obj) for rank in range(max((len(v) for v in by_slot.values()), default=0)) for rids in by_slot.values() if rank < len(rids) and (rid := rids[rank]) not in publication_runs and rid not in tried and len(tried) < cap and (tried.add(rid) or (run_obj := _safe_api(client.get_publication_workflow_run, slug, rid)) is not None)]
     if len(ordered := _order_shas_to_head(((rsha, (pts, cid, idx)) for rsha, _ln, rid, cid, idx, pts, _m, body in cands if _ok(body, rid, cid, rsha)), head_sha)) < repo_policy.p2_round_limit:
         return {}, {}
@@ -579,7 +579,7 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
     if not has_p2_head or (req_info := required_p2_lanes(labels, blocked_head_lanes=blocked_lanes, norm_builder=norm_builder, norm_product=norm_product, recognized_builders=recognized_builders)) is None:
         return {}, {}, ()
     order_items.extend(it for ln, it in head_order_items if ln in req_info[0])
-    cap = min(cm_config.MAX_P2_ROUND_LIMIT, max(24, repo_policy.p2_round_limit * 4))
+    cap = min(cm_config.MAX_P2_ROUND_LIMIT * 4, max(24, repo_policy.p2_round_limit * 4))
     if not (full_tl := _timeline_head_shas(timeline, head_sha=target, latest_base_change_at=latest_base_change_at)): return {}, {}, ()  # noqa: E701
     cand_shas, c_ts, bad_shas, bad_ts, runs_by_sha = full_tl[-cap:], {}, set(), {}, {}
     if can_read_pub and _ok is not None and publication_runs is not None and parse_binding is not None:
