@@ -237,6 +237,10 @@ _LEGACY_MANAGED_WORKFLOW_NAMES = frozenset({
     "lane-mac-runner.yml",
     "antigravity-shadow-audit.yml",
     "antigravity-cli-clear-stale.yml",
+    "devin-clear-stale.yml",
+    "devin-audit-bridge.yml",
+    "cursor-cloud-agent-audit-bridge.yml",
+    "local-llm-audit.yml",
     "builder-lineage-producer.yml",
 })
 _LEGACY_WORKFLOW_ENV_PREFIXES = (
@@ -280,7 +284,10 @@ _LEGACY_WORKFLOW_TITLES = frozenset({
     "dispatch lanes",
     "mac lane runner",
     "staged lineage attribution",
+    "devin audit bridge",
+    "cursor cloud agent audit bridge",
 })
+_HOSTED_BRIDGE_ENV_KEYS = frozenset({"PR_NUMBER", "EXPECTED_HEAD_SHA", "NEEDS_LABEL"})
 _LEGACY_RUNNER_LABELS = frozenset({"code-mower-audit", "code-mower-lane"})
 _POLICY_YAML_ERR_MAP = (("anchors and aliases", "YAML anchors/aliases are not allowed"), ("explicit yaml tag", "explicit YAML tags are not allowed"), ("duplicate yaml key", "duplicate YAML mapping key"), ("mapping key must be a scalar", "YAML mapping keys must be strings"), ("exceeds maximum allowed size", "exceeds maximum allowed size"))
 _POLICY_SCHEMA_ERR_MAP = (("exceeds maximum allowed size", "exceeds maximum allowed size"), ("top-level document must be a mapping", "top-level document must be a mapping"), ("unknown policy spec key", "unknown policy spec key(s)"), ("unknown blocking key", "unknown blocking key(s)"), ("unknown budgets key", "unknown budgets key(s)"), ("unknown auto_approve key", "unknown auto_approve key(s)"), ("version must be", f"version must be {policy_spec.POLICY_SPEC_VERSION}"), ("blocking.severities", "invalid blocking.severities"), ("blocking.p2_round_limit", "invalid blocking.p2_round_limit"), ("blocking must be", "blocking must be a mapping"), ("lanes", "invalid lanes configuration"), ("gate_publisher", "invalid gate_publisher (expected cloud_app or github_actions)"), ("auto_approve", "invalid auto_approve configuration"), ("protected_paths", "invalid protected_paths"), ("budgets.max_diff_bytes", "invalid budgets.max_diff_bytes"), ("budgets.max_pr_lines", "invalid budgets.max_pr_lines"), ("budgets.max_budget_usd", "invalid budgets.max_budget_usd"), ("budgets", "invalid budgets configuration"), ("preset", "invalid preset (expected solo, team, or regulated)"))
@@ -311,11 +318,19 @@ def _runs_on_has_cm_label(raw: Any) -> bool:
     return _label_seq_has_cm_runner(raw)
 
 
+def _step_is_hosted_bridge(step: Mapping[str, Any]) -> bool:
+    if not (isinstance(sn := step.get("name"), str) and (low := " ".join(sn.split()).lower()).startswith("requeue ") and low.endswith(" hosted review")):
+        return False
+    env_map = step.get("env")
+    return isinstance(env_map, Mapping) and _HOSTED_BRIDGE_ENV_KEYS.issubset({k.strip().upper() for k in env_map if isinstance(k, str)})
+
+
 def _workflow_has_cm_invocation(doc: Any) -> bool:
-    # Pure YAML structural check: inspects workflow/job `name:`, `runs-on:`, `uses:`, and `env:` keys (never parses shell `run:` scripts).
+    # Pure YAML structural check: inspects workflow/job/step `name:`, `runs-on:`, `uses:`, and `env:` keys (never parses shell `run:` scripts).
     if not isinstance(doc, Mapping):
         return False
-    if (isinstance(wf_name := doc.get("name"), str) and " ".join(wf_name.split()).lower() in _LEGACY_WORKFLOW_TITLES) or _env_has_legacy_cm_key(doc.get("env")):
+    wf_norm = " ".join(doc["name"].split()).lower() if isinstance(doc.get("name"), str) else ""
+    if wf_norm in _LEGACY_WORKFLOW_TITLES or _env_has_legacy_cm_key(doc.get("env")):
         return True
     jobs = doc.get("jobs")
     if not isinstance(jobs, Mapping):
@@ -329,7 +344,7 @@ def _workflow_has_cm_invocation(doc: Any) -> bool:
         ):
             return True
         for s in (sv for sv in (j.get("steps") if isinstance(j.get("steps"), list) else ()) if isinstance(sv, Mapping)):
-            if _is_cm_uses(s.get("uses")) or _env_has_legacy_cm_key(s.get("env")):
+            if _is_cm_uses(s.get("uses")) or _env_has_legacy_cm_key(s.get("env")) or _step_is_hosted_bridge(s):
                 return True
     return False
 
