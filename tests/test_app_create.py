@@ -1,7 +1,7 @@
 """Offline unit tests for `code-mower app create`."""
 from __future__ import annotations
 
-import html, io, json, os, re, stat, subprocess, tempfile, threading, unittest  # noqa: E401
+import functools, html, io, json, os, re, shutil, stat, subprocess, tempfile, threading, unittest  # noqa: E401
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -10,21 +10,22 @@ from urllib import error as urlerror, parse as urlparse, request as urlrequest
 from code_mower import app_create, cli
 from code_mower.github_app import cli as github_app_cli
 
-def _gen_test_rsa_pem() -> str:
+@functools.lru_cache(maxsize=1)
+def _test_rsa_pem() -> str:
     try:
         from cryptography.hazmat.primitives import serialization
         from cryptography.hazmat.primitives.asymmetric import rsa
         return rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode("utf-8")
     except Exception:
-        return subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"], check=True, capture_output=True).stdout.decode("utf-8")
-_FAKE_PEM = _gen_test_rsa_pem()
-_PEM_BODY_SNIPPET = _FAKE_PEM.splitlines()[1][:16]
+        if os.name == "posix" and shutil.which("openssl"):
+            return subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"], check=True, capture_output=True).stdout.decode("utf-8")
+        raise unittest.SkipTest("neither cryptography nor openssl is available for RS256 test key generation") from None
 _FAKE_SECRET, _FAKE_CLIENT_SECRET = "whsec-unit-test-" + "a1b2c3d4", "ghcs-unit-test-" + "z9y8x7w6"
 _RW_DOMAINS = json.dumps({"serviceDomains": [{"domain": "gate.example.com"}], "customDomains": []})
 
 
 def _conversion_payload(app_id: int = 987654) -> bytes:
-    return json.dumps({"id": app_id, "slug": "code-mower-cloud-gate", "name": "Code Mower Cloud Gate", "html_url": "https://github.com/apps/code-mower-cloud-gate", "pem": _FAKE_PEM, "webhook_secret": _FAKE_SECRET, "client_secret": _FAKE_CLIENT_SECRET}).encode("utf-8")
+    return json.dumps({"id": app_id, "slug": "code-mower-cloud-gate", "name": "Code Mower Cloud Gate", "html_url": "https://github.com/apps/code-mower-cloud-gate", "pem": _test_rsa_pem(), "webhook_secret": _FAKE_SECRET, "client_secret": _FAKE_CLIENT_SECRET}).encode("utf-8")
 
 
 class AppCreateTests(unittest.TestCase):
@@ -43,6 +44,8 @@ class AppCreateTests(unittest.TestCase):
             self.assertFalse((home / app_create.DEFAULT_OUTPUT_REL).exists())
             self.assertIn("example-org", app_create.render_app_create_text(rep))
             act = app_create.run_app_create(profile="active", allow_checks_write=True, apply=False, env={}, home=home)
+            act2 = app_create.run_app_create(profile="active", allow_checks_write=True, apply=False, env={}, home=home)
+            self.assertTrue(act["manifest"]["name"].startswith("code-mower-gate-") and act["manifest"]["name"] != act2["manifest"]["name"] and len(act["manifest"]["name"]) <= 34)
             self.assertEqual((act["github_action_url"], act["manifest"]["default_permissions"]), ("https://github.com/settings/apps/new", {"checks": "write", "issues": "read", "metadata": "read", "pull_requests": "read", "statuses": "write"}))
             opt = app_create.run_app_create(profile="active_pr_ops", allow_checks_write=True, allow_contents_read=True, apply=False, env={}, home=home)
             self.assertEqual((opt["manifest"]["default_permissions"], "push" in opt["manifest"]["default_events"]), ({"checks": "write", "contents": "read", "issues": "write", "metadata": "read", "pull_requests": "write", "statuses": "write"}, True))
@@ -90,8 +93,8 @@ class AppCreateTests(unittest.TestCase):
         for bad_p in ("bad", bad_pem, ec_pem):
             self.assertRaisesRegex(app_create.AppCreateError, "PEM", app_create.exchange_manifest_code, "code1", http_post=lambda _u, _h, _t, _p=bad_p: (201, json.dumps({"id": 7, "slug": "s", "pem": _p, "webhook_secret": _FAKE_SECRET}).encode(), None))
         for bad_slug in (None, "a" * 40, "bad slug", "my-app[bot]"):
-            self.assertRaisesRegex(app_create.AppCreateError, "slug", app_create.exchange_manifest_code, "code1", http_post=lambda _u, _h, _t, _s=bad_slug: (201, json.dumps({"id": 7, "slug": _s, "pem": _FAKE_PEM, "webhook_secret": _FAKE_SECRET}).encode(), None))
-        self.assertRaisesRegex(app_create.AppCreateError, "positive integer id", app_create.exchange_manifest_code, "code1", http_post=lambda _u, _h, _t: (201, json.dumps({"id": True, "slug": "s", "pem": _FAKE_PEM, "webhook_secret": _FAKE_SECRET}).encode(), None))
+            self.assertRaisesRegex(app_create.AppCreateError, "slug", app_create.exchange_manifest_code, "code1", http_post=lambda _u, _h, _t, _s=bad_slug: (201, json.dumps({"id": 7, "slug": _s, "pem": _test_rsa_pem(), "webhook_secret": _FAKE_SECRET}).encode(), None))
+        self.assertRaisesRegex(app_create.AppCreateError, "positive integer id", app_create.exchange_manifest_code, "code1", http_post=lambda _u, _h, _t: (201, json.dumps({"id": True, "slug": "s", "pem": _test_rsa_pem(), "webhook_secret": _FAKE_SECRET}).encode(), None))
 
     def test_apply_loopback_flow_one_time_token_csrf_0600_write_railway_and_redaction(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -125,9 +128,10 @@ class AppCreateTests(unittest.TestCase):
             self.assertEqual((posted[0][0], stat.S_IMODE(os.lstat(out_path).st_mode), rep["railway_sync"]["verified_host"]), ("https://api.github.com/app-manifests/valid-code-42/conversions", 0o600, "gate.example.com"))
             env_text = out_path.read_text(encoding="utf-8")
             self.assertTrue("CODE_MOWER_GITHUB_APP_ID=123456\n" in env_text and "CODE_MOWER_GITHUB_APP_SLUG=code-mower-cloud-gate\n" in env_text and 'CODE_MOWER_GITHUB_APP_PRIVATE_KEY="' in env_text and f"CODE_MOWER_GITHUB_APP_WEBHOOK_SECRET={_FAKE_SECRET}\n" in env_text and _FAKE_CLIENT_SECRET not in env_text)
-            self.assertEqual(([c[3] for c, _ in rw_calls], ["--skip-deploys" in c for c, _ in rw_calls], [inp for _, inp in rw_calls]), (list(app_create.CREDENTIAL_ENV_KEYS), [True, True, True, False], ["123456", "code-mower-cloud-gate", _FAKE_PEM, _FAKE_SECRET]))
+            self.assertEqual(([c[3] for c, _ in rw_calls], ["--skip-deploys" in c for c, _ in rw_calls], [inp for _, inp in rw_calls]), (list(app_create.CREDENTIAL_ENV_KEYS), [True, True, True, False], ["123456", "code-mower-cloud-gate", _test_rsa_pem(), _FAKE_SECRET]))
+            pem_snippet = _test_rsa_pem().splitlines()[1][:16]
             for text in (json.dumps(rep), app_create.render_app_create_text(rep), ev["ok_body"], *(" ".join(c) for c, _ in rw_calls)):
-                self.assertTrue(_FAKE_SECRET not in text and _PEM_BODY_SNIPPET not in text and _FAKE_CLIENT_SECRET not in text)
+                self.assertTrue(_FAKE_SECRET not in text and pem_snippet not in text and _FAKE_CLIENT_SECRET not in text)
 
     def test_railway_sync_failure_retry_from_saved_env_drift_and_cli_dispatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -141,11 +145,13 @@ class AppCreateTests(unittest.TestCase):
             retry_calls: list[tuple[list[str], object]] = []
             with mock.patch.object(app_create, "_await_manifest_callback", side_effect=AssertionError("must not create a second App")):
                 retried = app_create.run_app_create(output=out_path, force=True, sync_railway=True, retry_railway=True, railway_service="cloud-gate", railway_env="production", apply=True, run=lambda a, **kw: subprocess.CompletedProcess(a, 0, _RW_DOMAINS, "") if a[:3] == ["railway", "domain", "list"] else (subprocess.CompletedProcess(a, 0, "{}", "") if a[:3] == ["railway", "variable", "list"] else (retry_calls.append((list(a), kw.get("input"))), subprocess.CompletedProcess(a, 0, "ok", ""))[1]), env={}, home=home)
-            self.assertEqual((retried["ok"], retried["reused_env"], retried["env_written"], retried["manifest"], retried["profile"], [c[3] for c, _ in retry_calls], [i for _, i in retry_calls]), (True, True, False, None, None, list(app_create.CREDENTIAL_ENV_KEYS), ["55", "code-mower-cloud-gate", _FAKE_PEM, _FAKE_SECRET]))
+            self.assertEqual((retried["ok"], retried["reused_env"], retried["env_written"], retried["manifest"], retried["profile"], [c[3] for c, _ in retry_calls], [i for _, i in retry_calls]), (True, True, False, None, None, list(app_create.CREDENTIAL_ENV_KEYS), ["55", "code-mower-cloud-gate", _test_rsa_pem(), _FAKE_SECRET]))
             self.assertNotIn(_FAKE_SECRET, json.dumps(retried))
             (bad_env := home / "bad.env").write_text("SECRET_LEAK_LINE_VAL=1\n", encoding="utf-8"); os.chmod(bad_env, 0o600)  # noqa: E702
             with self.assertRaises(app_create.AppCreateError) as bad_ctx: app_create.load_cloud_gate_env(bad_env)  # noqa: E701
             self.assertNotIn("SECRET_LEAK_LINE_VAL", str(bad_ctx.exception))
+            (uni_id_env := home / "uni.env").write_text("CODE_MOWER_GITHUB_APP_ID=²\n", encoding="utf-8"); os.chmod(uni_id_env, 0o600)  # noqa: E702
+            self.assertRaisesRegex(app_create.AppCreateError, "invalid app id", app_create.load_cloud_gate_env, uni_id_env)
             # Post-callback Railway drift preserves 0600 env file and refuses variable push.
             dom_calls, drift_sets = [0], []
             def drift_run(a: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
