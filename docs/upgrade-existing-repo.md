@@ -140,13 +140,15 @@ code-mower init --dry-run
 code-mower init --apply --output-dir .code-mower.generated
 ```
 
-After copying `.code-mower/policy.yml` in step 5, remove legacy `code-mower.yml`
-(keeping both `.code-mower/policy.yml` and root `code-mower.yml` fails closed as
-ambiguous configuration), then preview and apply legacy workflow cleanup with
+After copying `.code-mower/policy.yml` in step 5, keep legacy `code-mower.yml`
+temporarily (with `gate.publisher: cloud_app`) while running
 `code-mower upgrade --to-zero-workflow` and
 `code-mower upgrade --to-zero-workflow --apply` (add `--keep-local-cli-audits`
-if retaining self-hosted `local_cli` audit workflows). To update only
-`tools/code_mower_standalone_pin.env` and `.code-mower/AGENT_RULES.md`, run
+if retaining self-hosted `local_cli` audit workflows) so legacy lane config is
+preserved during workflow cleanup. After `--to-zero-workflow --apply` finishes,
+remove legacy `code-mower.yml` before committing or running `code-mower doctor`
+(keeping both files fails closed as ambiguous configuration). To update only
+standalone pins and `.code-mower/AGENT_RULES.md`, run
 `code-mower upgrade --pin-only --pin v3.0.0 --apply` separately.
 
 ## 5. Copy Only Intended Files
