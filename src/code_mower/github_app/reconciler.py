@@ -3795,8 +3795,11 @@ class Reconciler:
             return (c[0], tuple(blk_lanes), c[2], c[3], itcr, bsevs)
 
         def _guard_graduated(snap: PullRequestSnapshot, pr_obj: Mapping[str, Any], v: GateVerdict) -> tuple[PullRequestSnapshot, GateVerdict]:
-            if v.state == "success" and v.reasons == ("p2_round_limit_graduated",) and _resolve_p2_ctx(snap, pr_obj) is None:
-                return snap, GateVerdict(snap.repo, snap.pr_number, snap.head_sha, "failure", f"Audit blocked: P2 graduation rejected by builder lineage on {snap.head_sha[:7]}.", reasons=("audit_blocked",))
+            if v.state != "success" or v.reasons != ("p2_round_limit_graduated",): return snap, v  # noqa: E701
+            if (ctx := _resolve_p2_ctx(snap, pr_obj)) is None: return snap, GateVerdict(snap.repo, snap.pr_number, snap.head_sha, "failure", f"Audit blocked: P2 graduation rejected by builder lineage on {snap.head_sha[:7]}.", reasons=("audit_blocked",))  # noqa: E701
+            if snap.repo_policy is not None and snap.repo_policy.p2_followup_issue == "auto":
+                m_ref, bot_g = re.search(r"\(logged to (?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#([1-9][0-9]*)\)", v.description), str(getattr(self._client, "status_creator_login", None) or snap.app_bot_login or "").strip().lower()
+                if m_ref is None or (m_ref.group(1) and m_ref.group(1).lower() != slug) or not self._client.verify_p2_followup_issue(slug, int(m_ref.group(2)), pr_number=snap.pr_number, head_sha=snap.head_sha, remaining_finding_ids=ctx[0].remaining_finding_ids, trusted_authors=tuple(dict.fromkeys((*ctx[3], *([bot_g] if bot_g else []))))): return snap, GateVerdict(snap.repo, snap.pr_number, snap.head_sha, "pending", f"P2 cap {ctx[0].counted_rounds}/{ctx[0].limit} follow-up issue unavailable on {snap.head_sha[:7]}.", reasons=("p2_cap_followup_logging_required",))  # noqa: E701
             return snap, v
 
         if is_graduated_verdict:
@@ -3924,9 +3927,8 @@ class Reconciler:
                 cid = raw_cid if type(raw_cid := posted.get("id")) is int and raw_cid >= 1 else 1
                 if store is not None and claim_tok is not None: store.complete_p2_followup(slug, snapshot.pr_number, snapshot.head_sha.lower(), f_dig, claim_tok, issue_number, comment_id=cid, now=self._clock())  # noqa: E701
                 elif store is None: _mem_put(grad_key, (cid, self._clock() + 120.0))  # noqa: E701
-                if isinstance(post := _refresh_confirmed(), _HeadMoved): return post  # noqa: E701
-                if post[1].state == "success" and post[1].reasons == ("p2_round_limit_graduated",) and not self._client.verify_p2_followup_issue(slug, issue_number, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, remaining_finding_ids=pre_ctx[0].remaining_finding_ids, trusted_authors=trusted_live): return post[0], GateVerdict(snapshot.repo, snapshot.pr_number, snapshot.head_sha, "pending", f"P2 cap {pre_ctx[0].counted_rounds}/{pre_ctx[0].limit} follow-up issue #{issue_number} unavailable on {snapshot.head_sha[:7]}.", reasons=("p2_cap_followup_logging_required",))  # noqa: E701
                 if posted_graduation is not None: posted_graduation.append(True)  # noqa: E701
+                if isinstance(post := _refresh_confirmed(), _HeadMoved): return post  # noqa: E701
                 return _guard_graduated(post[0], post[2], post[1])
         except _FATAL_AUTH_ERRORS: raise  # noqa: E701
         except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, ValueError, GateStateStoreError, sqlite3.Error) as exc:
