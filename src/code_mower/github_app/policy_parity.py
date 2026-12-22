@@ -517,7 +517,7 @@ def _expand_cross_pr_audit_check_runs(client: Any, slug: str, sha: str, runs: Se
             except TypeError: extra = None  # noqa: E701
         if extra is None: ok = False; continue  # noqa: E701, E702
         for er in extra:
-            if isinstance(er, Mapping) and (type(er.get("id")) is not int or er["id"] not in seen) and isinstance(eout := er.get("output"), Mapping) and (etm := _CHECK_RUN_TITLE_RE.fullmatch(str(eout.get("title") or ""))) is not None and int(etm.group("pr")) == pr_number:
+            if isinstance(er, Mapping) and (type(er.get("id")) is not int or er["id"] not in seen) and (((etm := _CHECK_RUN_TITLE_RE.fullmatch(etitle := str(er["output"].get("title") or "") if isinstance(er.get("output"), Mapping) else "")) is not None and int(etm.group("pr")) == pr_number) or ((str(er.get("status") or "").lower() != "completed" or str(er.get("conclusion") or "").lower() != "success") and is_trusted_check_run(er) and ((epm := re.match(r"^PR #(\d{1,10})\b", etitle)) is None or int(epm.group(1)) == pr_number))):
                 if type(er.get("id")) is int: seen.add(er["id"])  # noqa: E701
                 merged.append(er)
     return tuple(merged), ok
