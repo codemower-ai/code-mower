@@ -119,6 +119,7 @@ class AntigravityShadowWorkflowTests(unittest.TestCase):
         from code_mower import config as cm_config, policy_spec
 
         self.assertEqual(helper._default_builder_identity(), policy_spec._canonical_builder_identity())
+        self.assertEqual(helper._V2_TOP_LEVEL_KEYS, policy_spec.ALLOWED_TOP_LEVEL_KEYS)
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
             repo.mkdir()
@@ -230,17 +231,18 @@ class AntigravityShadowWorkflowTests(unittest.TestCase):
                 ):
                     helper.classify_google_provenance(ag_pr, config_path=bad_cfg)
 
-            # Without code_mower/PyYAML, v2 policies, flow YAML, quoted version, and inline identity mappings fail closed.
+            # Pure-stdlib runtime supports block-style v2 policy.yml, and fails closed on flow/unknown/null inputs.
             with patch.object(helper, "_import_cm_config", return_value=None):
-                for v2_cfg in (missing_v1, policy_path, custom_v2):
-                    with self.subTest(v2_cfg=v2_cfg.name), self.assertRaisesRegex(
-                        helper.yaml_subset.ConfigError, "requires code_mower.policy_spec / PyYAML"
-                    ):
-                        helper.classify_google_provenance(ag_pr, config_path=v2_cfg)
+                for v2_cfg in (missing_v1, policy_path):
+                    ident, trailers = helper._load_builder_identity(v2_cfg)
+                    self.assertEqual(dict(ident.labels).get("builder:antigravity"), "antigravity")
+                    self.assertEqual(trailers.get("antigravity"), "antigravity")
                 for bad_stdlib, pat in (
                     ("{version: 2, preset: team}\n", "flow-style YAML requires"),
+                    ("version: 2\nauto_approve: {enabled: false}\n", "flow-style YAML requires"),
+                    ("version: 2\nunknown_knob: true\n", "unknown policy spec key"),
                     ('"version": 2\npreset: team\n', "quoted version key requires"),
-                    ("version: 1\nbuilder_identity: {labels: {a: antigravity}}\n", "builder_identity must be a mapping"),
+                    ("version: 1\nbuilder_identity: {labels: {a: antigravity}}\n", "flow-style YAML requires"),
                     ("version: 1\nbuilder_identity: null\n", "builder_identity must be a mapping"),
                     ("version: 1\nbuilder_identity:\n  labels: null\n", "builder_identity.labels must be a mapping"),
                 ):

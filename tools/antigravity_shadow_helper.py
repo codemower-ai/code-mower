@@ -41,6 +41,20 @@ _CANONICAL_BUILDER_AUTHORS: dict[str, str] = {
 }
 
 
+_V2_TOP_LEVEL_KEYS = frozenset({
+    "version",
+    "preset",
+    "blocking",
+    "lanes",
+    "gate_publisher",
+    "protected_paths",
+    "budgets",
+    "auto_approve",
+    "auto_merge",
+    "publication",
+})
+
+
 def _default_builder_identity() -> dict[str, dict[str, str]]:
     return {
         "labels": {f"builder:{tok}": lane for tok, lane in _CANONICAL_BUILDER_TOKENS},
@@ -98,22 +112,38 @@ def _load_config_mapping(config_path: Path) -> dict[str, Any]:
             return dict(cm_config.load_repo_config(config_path.parent))
         return dict(cm_config.load_repo_config(config_path.parent, config_path=config_path))
 
-    if missing or config_path.parts[-2:] == (".code-mower", "policy.yml"):
-        raise yaml_subset.ConfigError(f"policy v2 requires code_mower.policy_spec / PyYAML: {config_path}")
-    text = config_path.read_text(encoding="utf-8")
+    target = (config_path.parent / ".code-mower" / "policy.yml") if missing else config_path
+    is_policy_v2_path = target.parts[-2:] == (".code-mower", "policy.yml")
+    if target.is_symlink() or (is_policy_v2_path and target.parent.is_symlink()) or not target.is_file():
+        raise yaml_subset.ConfigError(f"config must be a regular non-symlink file: {target}")
+    if is_policy_v2_path:
+        try:
+            target.resolve(strict=True).relative_to(target.parents[1].resolve(strict=True))
+        except (OSError, ValueError) as exc:
+            raise yaml_subset.ConfigError(f"{target} escapes repository root") from exc
+    text = target.read_text(encoding="utf-8")
     for _line_no, stripped, _indent in yaml_subset._strip_comments_and_blank_lines(text):
-        if stripped.startswith(("{", "[")):
-            raise yaml_subset.ConfigError(f"flow-style YAML requires code_mower.policy_spec / PyYAML: {config_path}")
+        rhs = stripped[1:].strip() if stripped.startswith("-") else (
+            stripped.split(":", 1)[1].strip() if ":" in stripped else ""
+        )
+        if stripped.startswith(("{", "[")) or (rhs.startswith("{") and rhs != "{}"):
+            raise yaml_subset.ConfigError(f"flow-style YAML requires code_mower.policy_spec / PyYAML: {target}")
     cfg = yaml_subset._YamlSubsetParser(text).parse()
     if not isinstance(cfg, dict):
-        raise yaml_subset.ConfigError(f"config top-level document must be a mapping: {config_path}")
+        raise yaml_subset.ConfigError(f"config top-level document must be a mapping: {target}")
     for key in cfg:
         if key != "version" and str(key).strip().strip("\"'") == "version":
-            raise yaml_subset.ConfigError(f"quoted version key requires code_mower.policy_spec / PyYAML: {config_path}")
-    if "version" in cfg and (type(cfg["version"]) not in {int, str} or cfg["version"] not in {1, "1"}):
-        raise yaml_subset.ConfigError(
-            f"unsupported or v2 config version {cfg['version']!r} requires code_mower.policy_spec / PyYAML: {config_path}"
-        )
+            raise yaml_subset.ConfigError(f"quoted version key requires code_mower.policy_spec / PyYAML: {target}")
+    ver = cfg.get("version")
+    is_v2 = "version" in cfg and type(ver) in {int, str} and ver in {2, "2"}
+    if is_policy_v2_path or is_v2:
+        if not is_v2:
+            raise yaml_subset.ConfigError(f"policy file must declare version 2: {target}")
+        if unknown := sorted(set(cfg) - _V2_TOP_LEVEL_KEYS):
+            raise yaml_subset.ConfigError(f"unknown policy spec key(s): {', '.join(unknown)}")
+        return {"builder_identity": _default_builder_identity()}
+    if "version" in cfg and (type(ver) not in {int, str} or ver not in {1, "1"}):
+        raise yaml_subset.ConfigError(f"unsupported config version {ver!r}: {target}")
     return cfg
 
 
