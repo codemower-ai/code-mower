@@ -15,10 +15,14 @@ import sys
 import tempfile
 import unittest
 
-from code_mower import __version__, release_readiness, versioning
+from code_mower import __version__, release_metadata, release_readiness, versioning
 from code_mower import package as package_module
 
 ROOT = Path(__file__).resolve().parents[1]
+CURRENT_RELEASE = release_metadata.load_release_metadata(ROOT)
+CURRENT_VERSION = CURRENT_RELEASE.version
+CURRENT_TAG = CURRENT_RELEASE.tag
+CURRENT_SPEC = CURRENT_RELEASE.package_spec
 RELEASE_COMMIT = "55339bf1acf76d33be5937e80bdaad772e0b2bf5"
 AUDITED_HEAD = "32706cf5a01af5863d6c713b83dfb196efde6d4c"
 WHEEL_SHA256 = "f8bf24dd8a982ed5ab28302e837cd5d2aeece6d984ed1c44fcb4688c3fb7a522"
@@ -85,8 +89,8 @@ class PublishedIdentityTests(unittest.TestCase):
 
     def test_shared_baseline_sentence_matches_the_published_version(self):
         sentence = versioning.public_baseline_sentence(__version__)
-        self.assertIn("`v2.3.0`", sentence)
-        self.assertIn("`code-mower==2.3.0`", sentence)
+        self.assertIn(f"`{CURRENT_TAG}`", sentence)
+        self.assertIn(f"`{CURRENT_SPEC}`", sentence)
         for relative in ("README.md", "docs/current-state-and-roadmap.md"):
             with self.subTest(doc=relative):
                 self.assertIn(sentence, " ".join(_read(relative).split()))
@@ -179,11 +183,11 @@ class PackagedTemplateConsistencyTests(unittest.TestCase):
 
 
 class PublicReleaseChecklistTests(unittest.TestCase):
-    def test_checklist_names_v230_as_the_source_entrypoint(self):
+    def test_checklist_names_current_release_as_the_source_entrypoint(self):
         checklist = " ".join(_read("docs/public-release-checklist.md").split())
         self.assertIn(
-            "The v2.3.0 source defines package-index entrypoint "
-            "`code-mower==2.3.0` (GitHub tag `v2.3.0`). Confirm that the tag "
+            f"The {CURRENT_TAG} source defines package-index entrypoint "
+            f"`{CURRENT_SPEC}` (GitHub tag `{CURRENT_TAG}`). Confirm that the tag "
             "and package version are published before using the index command.",
             checklist,
         )
@@ -353,15 +357,15 @@ class UpgradeRehearsalTests(unittest.TestCase):
 
 
 class VersionIdentityTests(unittest.TestCase):
-    def test_source_version_is_2_3_0(self):
-        self.assertEqual(__version__, "2.3.0")
+    def test_source_version_matches_release_metadata(self):
+        self.assertEqual(__version__, CURRENT_VERSION)
 
     def test_committed_manifest_version_matches_source(self):
         manifest = package_module.generate_committed_package_manifest(ROOT)
         self.assertEqual(manifest["package"]["version"], __version__)
 
     def test_release_tag_for_current_version(self):
-        self.assertEqual(release_readiness._release_tag_for_version(__version__), "v2.3.0")
+        self.assertEqual(release_readiness._release_tag_for_version(__version__), CURRENT_TAG)
 
 
 class RunbookIdentityTests(unittest.TestCase):
@@ -617,7 +621,7 @@ class BoardAndGraphifyDiscoverabilityTests(unittest.TestCase):
 
 class InstalledPromptPackTests(unittest.TestCase):
     def test_literal_starter_and_explicit_config_walkthrough(self):
-        """Exercise installed 2.3.0 code, with no provider login or network doctor probes."""
+        """Exercise installed current-release code, with no provider login or network doctor probes."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             supplied = os.environ.get("CODE_MOWER_QUALIFICATION_WHEEL")
@@ -651,7 +655,7 @@ import code_mower
 from code_mower import cli, package
 from code_mower.config import load_config
 assert Path(code_mower.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve())
-assert code_mower.__version__ == '2.3.0'
+assert code_mower.__version__ == sys.argv[2]
 empty_store = Path.cwd() / 'empty-provider-store'
 empty_store.mkdir()
 def run(args, doctor=False):
@@ -698,7 +702,7 @@ finally:
     os.chdir(previous)
 '''
             result = subprocess.run(
-                [sys.executable, "-I", "-c", program, str(installed)], cwd=root,
+                [sys.executable, "-I", "-c", program, str(installed), CURRENT_VERSION], cwd=root,
                 env={"PATH": os.defpath}, capture_output=True, text=True, timeout=60,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

@@ -57,6 +57,7 @@ from code_mower import next_steps
 from code_mower import package as code_mower_package
 from code_mower import package_content as code_mower_package_content
 from code_mower import package_paths
+from code_mower import release_metadata
 from code_mower import release_readiness
 from code_mower import secrets as code_mower_secrets
 from code_mower import config as code_mower_config
@@ -67,6 +68,12 @@ from code_mower.calibration import policy as calibration_policy
 from code_mower.provider_registry import REFERENCE_PROVIDERS
 from scripts import guard_package_workflows, privacy_scan
 from tests.legacy_config_fixtures import write_dogfood_config
+
+CURRENT_RELEASE = release_metadata.load_release_metadata(ROOT)
+CURRENT_VERSION = CURRENT_RELEASE.version
+CURRENT_TAG = CURRENT_RELEASE.tag
+CURRENT_SPEC = CURRENT_RELEASE.package_spec
+CURRENT_WHEEL_NAME = CURRENT_RELEASE.distribution_names[0]
 
 CLOUD_ENDPOINT = "https://cloud.example.invalid"
 BOARD_GATE_PROVENANCE = {
@@ -102,7 +109,7 @@ def _reported_manifest_identity(manifest_bytes: bytes) -> dict:
 
 class ReleaseHygieneTests(unittest.TestCase):
     def test_version_is_current_supervised_pilot_release(self) -> None:
-        self.assertEqual(__version__, "2.3.0")
+        self.assertEqual(__version__, CURRENT_VERSION)
 
     def test_dogfood_fixture_config_and_dispatch_workflow_are_valid(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -372,7 +379,7 @@ class ReleaseHygieneTests(unittest.TestCase):
         self.assertIn("Cold Install Vs Upgrade", install)
         self.assertIn("Switching Between pipx And uv", install)
         self.assertIn("uv tool install --python 3.12 --reinstall --refresh-package", install)
-        self.assertIn("code-mower==2.3.0", troubleshooting)
+        self.assertIn(CURRENT_SPEC, troubleshooting)
         self.assertNotIn("code-mower==0.8.0b1", troubleshooting)
         self.assertIn("pipx uninstall code-mower", install)
         for env_name in ("PIPX_HOME", "PIPX_BIN_DIR", "PIPX_LOG_DIR"):
@@ -1369,7 +1376,7 @@ exit 1
         )
 
         self.assertNotEqual(completed.returncode, 0)
-        self.assertIn("pipx install code-mower==2.3.0", completed.stderr)
+        self.assertIn(f"pipx install {CURRENT_SPEC}", completed.stderr)
         self.assertIn("scripts/dev-python -m venv .venv", completed.stderr)
         self.assertIn(".venv/bin/code-mower", completed.stderr)
         self.assertNotIn("PYTHONPATH=src", completed.stderr)
@@ -2416,11 +2423,11 @@ jobs:
                 (output_dir / "src/code_mower/cloud_client/dogfood.py").is_file()
             )
             self.assertIn(
-                'version = "2.3.0"',
+                f'version = "{CURRENT_VERSION}"',
                 (output_dir / "pyproject.toml").read_text(encoding="utf-8"),
             )
             self.assertIn(
-                '__version__ = "2.3.0"',
+                f'__version__ = "{CURRENT_VERSION}"',
                 (output_dir / "src/code_mower/__init__.py").read_text(
                     encoding="utf-8"
                 ),
@@ -4671,10 +4678,10 @@ jobs:
         payload = release_readiness.render_release_readiness(ROOT)
 
         self.assertEqual(payload["status"], "pass")
-        self.assertEqual(payload["version"], "2.3.0")
-        self.assertEqual(payload["release_tag"], "v2.3.0")
-        self.assertEqual(payload["alpha_tag"], "v2.3.0")
-        self.assertEqual(payload["package_index_spec"], "code-mower==2.3.0")
+        self.assertEqual(payload["version"], CURRENT_VERSION)
+        self.assertEqual(payload["release_tag"], CURRENT_TAG)
+        self.assertEqual(payload["alpha_tag"], CURRENT_TAG)
+        self.assertEqual(payload["package_index_spec"], CURRENT_SPEC)
         check_ids = {check["id"]: check for check in payload["checks"]}
         self.assertEqual(check_ids["package-version-consistency"]["status"], "pass")
         self.assertEqual(
@@ -4683,7 +4690,7 @@ jobs:
         )
         manifest_check = check_ids["committed-package-manifest-version"]
         self.assertEqual(manifest_check["status"], "pass")
-        self.assertEqual(manifest_check["detail"]["manifest_version"], "2.3.0")
+        self.assertEqual(manifest_check["detail"]["manifest_version"], CURRENT_VERSION)
         self.assertEqual(check_ids["testpypi-gate"]["status"], "pass")
         self.assertEqual(check_ids["pypi-gate"]["status"], "pass")
         self.assertEqual(check_ids["trusted-publishing-runbook"]["status"], "pass")
@@ -4693,7 +4700,7 @@ jobs:
         self.assertEqual(check_ids["public-support-redaction-guidance"]["status"], "pass")
         commands = {action["id"]: action["command"] for action in payload["next_actions"]}
         urls = {action["id"]: action.get("url", "") for action in payload["next_actions"]}
-        self.assertIn("--ref v2.3.0", commands["dry-run-release-workflow"])
+        self.assertIn(f"--ref {CURRENT_TAG}", commands["dry-run-release-workflow"])
         self.assertNotIn("--ref main", commands["dry-run-release-workflow"])
         self.assertIn("publish-testpypi-candidate", commands)
         self.assertNotIn("testpypi-install-rehearsal", commands)
@@ -4708,9 +4715,9 @@ jobs:
         self.assertIn("scripts/release_candidate.py resolve-run", release)
         self.assertIn("CODE_MOWER_TESTPYPI_PUBLISH", release)
         self.assertIn("CODE_MOWER_PYPI_PUBLISH", release)
-        self.assertIn('--title "Code Mower v2.3.0"', release)
+        self.assertIn(f'--title "Code Mower {CURRENT_TAG}"', release)
         self.assertIn('--notes-file "$GITHUB_RELEASE_NOTES"', release)
-        self.assertIn('$CANDIDATE_DIR/code_mower-2.3.0-py3-none-any.whl', release)
+        self.assertIn(f"$CANDIDATE_DIR/{CURRENT_WHEEL_NAME}", release)
         self.assertEqual(
             actions["create-github-release"]["required_env"],
             ["CANDIDATE_DIR", "CANDIDATE_RUN_ID", "RELEASE_SHA", "GITHUB_RELEASE_NOTES"],
@@ -4838,7 +4845,7 @@ jobs:
         check_ids = {check["id"]: check for check in payload["checks"]}
         check = check_ids["materialized-package-version-consistency"]
         self.assertEqual(check["status"], "fail")
-        self.assertEqual(check["detail"]["source_version"], "2.3.0")
+        self.assertEqual(check["detail"]["source_version"], CURRENT_VERSION)
         self.assertEqual(check["detail"]["generated_init_version"], "0.0.0")
 
     def test_release_readiness_fails_on_committed_manifest_version_drift(self) -> None:
@@ -4854,7 +4861,7 @@ jobs:
         self.assertEqual(payload["status"], "fail")
         self.assertEqual(check["status"], "fail")
         self.assertEqual(check["detail"]["manifest_version"], "0.5.0b53")
-        self.assertEqual(check["detail"]["init_version"], "2.3.0")
+        self.assertEqual(check["detail"]["init_version"], CURRENT_VERSION)
 
     def _manifest_drift_check(self, mutate: Callable[[dict], None]) -> dict:
         committed = json.loads(
@@ -7545,8 +7552,8 @@ jobs:
         self.assertEqual(
             code_mower_versioning.public_baseline_sentence(__version__),
             (
-                "This source defines Code Mower `v2.3.0`, with package spec "
-                "`code-mower==2.3.0`. Confirm the release tag on GitHub Releases "
+                f"This source defines Code Mower `{CURRENT_TAG}`, with package spec "
+                f"`{CURRENT_SPEC}`. Confirm the release tag on GitHub Releases "
                 "and the package version on the selected index before using an "
                 "index install command; source version and publication state are "
                 "separate facts."
@@ -7556,7 +7563,7 @@ jobs:
             code_mower_versioning.tagged_doc_url(__version__),
             (
                 "https://github.com/codemower-ai/code-mower/blob/"
-                "v2.3.0/docs/try-in-10-minutes.md"
+                f"{CURRENT_TAG}/docs/try-in-10-minutes.md"
             ),
         )
 
@@ -7614,7 +7621,7 @@ jobs:
             encoding="utf-8"
         )
         self.assertIn("Documentation on `main` follows the source on `main`", readme)
-        self.assertIn("included in `code-mower==2.3.0`", sessions)
+        self.assertIn(f"included in `{CURRENT_SPEC}`", sessions)
         self.assertIn("# Code Mower v1.4.2 Release Notes", release_notes)
         self.assertIn("The privacy boundary is unchanged.", release_notes)
         release_history = (ROOT / "docs" / "release-history.md").read_text(
@@ -7663,11 +7670,11 @@ jobs:
         for text in (readme, current_state):
             self.assertIn(current_status, " ".join(text.split()))
         self.assertIn(
-            "The v2.3.0 source defines package-index entrypoint `code-mower==2.3.0`\n"
-            "  (GitHub tag `v2.3.0`)",
+            f"The {CURRENT_TAG} source defines package-index entrypoint `{CURRENT_SPEC}`\n"
+            f"  (GitHub tag `{CURRENT_TAG}`)",
             public_release,
         )
-        self.assertIn("The v2.3.0 supervised-pilot source includes", public_release)
+        self.assertIn(f"The {CURRENT_TAG} supervised-pilot source includes", public_release)
         self.assertIn(
             "`code-mower lanes status --repo OWNER/REPO` as the operator snapshot",
             " ".join(public_release.split()),
@@ -8036,7 +8043,7 @@ jobs:
 
         self.assertIn("Python 3.12 or newer", install)
         self.assertIn('pipx install --python "$CODE_MOWER_PYTHON"', install)
-        self.assertIn("uv tool install --python 3.12 code-mower==2.3.0", install)
+        self.assertIn(f"uv tool install --python 3.12 {CURRENT_SPEC}", install)
         self.assertIn(
             'PIP_NO_CACHE_DIR=1 pipx install --force --python "$CODE_MOWER_PYTHON"',
             install,
@@ -8415,7 +8422,7 @@ jobs:
             "doctor --adoption --repo codemower-ai/code-mower",
             doctor_step["command"],
         )
-        self.assertIn("code-mower==2.3.0", package_step["command"])
+        self.assertIn(CURRENT_SPEC, package_step["command"])
         self.assertIn("--allow-package-index", package_step["command"])
         self.assertIn("current published PyPI package", package_step["why"])
         self.assertIn("first_user_readiness", package_step["why"])
