@@ -146,31 +146,39 @@ Use `code-mower policy show` to review your existing `code-mower.yml` settings
 `.claude/approvals.yml`), then choose one clean end state (keeping both
 `.code-mower/policy.yml` and root `code-mower.yml` fails closed as ambiguous):
 
-- **Pure zero-workflow Cloud Gate + `code-mower worker` (recommended):** copy
-  `.code-mower/policy.yml` in step 5 with custom settings (`preset`, `blocking`,
-  `lanes`, `protected_paths`, `budgets`, `publication`, `auto_merge`) carried
-  over, keep legacy `code-mower.yml` temporarily (with `gate.publisher: cloud_app`)
-  while running `code-mower upgrade --to-zero-workflow` and
-  `code-mower upgrade --to-zero-workflow --apply` so legacy lane config is
-  preserved during workflow cleanup, then remove `code-mower.yml` before
-  committing or running `code-mower doctor`.
+- **Pure zero-workflow Cloud Gate + `code-mower worker` (recommended):** copy or
+  merge `.code-mower/policy.yml` in step 5 with custom settings (`preset`,
+  `blocking`, `lanes`, `protected_paths`, `budgets`, `publication`,
+  `auto_merge`) carried over. If legacy `code-mower.yml` still lists active
+  `driver: local_cli` lanes, retire/switch those lanes off `code-mower.yml` (or
+  remove `code-mower.yml` once settings are ported to `.code-mower/policy.yml`
+  and no custom lane workflows remain) before running
+  `code-mower upgrade --to-zero-workflow` and
+  `code-mower upgrade --to-zero-workflow --apply` (which otherwise fails closed
+  on active `local_cli` lanes); remove any remaining legacy `code-mower.yml`
+  before committing or running `code-mower doctor`.
 - **Retaining legacy `local-cli-audit.yml` (`--keep-local-cli-audits`):** keep
   `code-mower.yml` (with `gate.publisher: cloud_app`), run
   `code-mower upgrade --to-zero-workflow --keep-local-cli-audits --apply`, and
   do **not** commit `.code-mower/policy.yml` until `local-cli-audit.yml` is
   retired (retained `local_cli` workflows still read `code-mower.yml`).
 
-To update only standalone pins and `.code-mower/AGENT_RULES.md`, run
-`code-mower upgrade --pin-only --pin v3.0.0 --apply` separately.
+To update only `tools/code_mower_standalone_pin.env`, run
+`code-mower upgrade --pin-only --pin v3.0.0 --apply` separately (add `--force`
+to create or overwrite `.code-mower/AGENT_RULES.md`; otherwise any customized
+`.code-mower/AGENT_RULES.md` is preserved unchanged).
 
 ## 5. Copy Only Intended Files
 
-Open a branch for the upgrade PR, then copy the generated files you intend to
-adopt:
+Open a branch for the upgrade PR, inspect `.code-mower.generated/`, and copy or
+merge only the intended files (do not blindly overwrite an existing
+`.code-mower/policy.yml`, and skip copying it when keeping `code-mower.yml`
+with `--keep-local-cli-audits`):
 
 ```bash
 git switch -c chore/code-mower-upgrade
-cp -R .code-mower.generated/. .
+ls -la .code-mower.generated/.code-mower/
+# Review and copy/merge .code-mower.generated/.code-mower/policy.yml when adopting pure zero-workflow.
 git status --short
 ```
 
