@@ -41,17 +41,10 @@ _CANONICAL_BUILDER_AUTHORS: dict[str, str] = {
 }
 
 
+_MAX_CONFIG_BYTES = 131072
 _V2_TOP_LEVEL_KEYS = frozenset({
-    "version",
-    "preset",
-    "blocking",
-    "lanes",
-    "gate_publisher",
-    "protected_paths",
-    "budgets",
-    "auto_approve",
-    "auto_merge",
-    "publication",
+    "version", "preset", "blocking", "lanes", "gate_publisher",
+    "protected_paths", "budgets", "auto_approve", "auto_merge", "publication",
 })
 
 
@@ -121,7 +114,11 @@ def _load_config_mapping(config_path: Path) -> dict[str, Any]:
             target.resolve(strict=True).relative_to(target.parents[1].resolve(strict=True))
         except (OSError, ValueError) as exc:
             raise yaml_subset.ConfigError(f"{target} escapes repository root") from exc
-    text = target.read_text(encoding="utf-8")
+    with target.open("rb") as fh:
+        raw_bytes = fh.read(_MAX_CONFIG_BYTES + 1)
+    if len(raw_bytes) > _MAX_CONFIG_BYTES:
+        raise yaml_subset.ConfigError(f"config exceeds {_MAX_CONFIG_BYTES}B limit: {target}")
+    text = raw_bytes.decode("utf-8")
     for _line_no, stripped, _indent in yaml_subset._strip_comments_and_blank_lines(text):
         rhs = stripped[1:].strip() if stripped.startswith("-") else (
             stripped.split(":", 1)[1].strip() if ":" in stripped else ""
@@ -141,6 +138,18 @@ def _load_config_mapping(config_path: Path) -> dict[str, Any]:
             raise yaml_subset.ConfigError(f"policy file must declare version 2: {target}")
         if unknown := sorted(set(cfg) - _V2_TOP_LEVEL_KEYS):
             raise yaml_subset.ConfigError(f"unknown policy spec key(s): {', '.join(unknown)}")
+        if "preset" in cfg and (not isinstance(cfg["preset"], str) or cfg["preset"] not in {"solo", "team", "regulated"}):
+            raise yaml_subset.ConfigError(f"invalid policy preset {cfg['preset']!r}: {target}")
+        if "gate_publisher" in cfg and (
+            not isinstance(cfg["gate_publisher"], str) or cfg["gate_publisher"] not in {"cloud_app", "github_actions"}
+        ):
+            raise yaml_subset.ConfigError(f"invalid gate_publisher {cfg['gate_publisher']!r}: {target}")
+        for key in ("blocking", "budgets", "auto_approve", "auto_merge", "publication"):
+            if key in cfg and not isinstance(cfg[key], dict):
+                raise yaml_subset.ConfigError(f"policy {key} must be a mapping: {target}")
+        for key in ("lanes", "protected_paths"):
+            if key in cfg and not isinstance(cfg[key], list):
+                raise yaml_subset.ConfigError(f"policy {key} must be a list: {target}")
         return {"builder_identity": _default_builder_identity()}
     if "version" in cfg and (type(ver) not in {int, str} or ver not in {1, "1"}):
         raise yaml_subset.ConfigError(f"unsupported config version {ver!r}: {target}")
