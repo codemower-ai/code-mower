@@ -1283,9 +1283,13 @@ def has_exact_head_owner_gate_override(
 
 
 def _snapshot_changed_paths(snapshot: PullRequestSnapshot) -> tuple[str, ...] | None:
-    if snapshot.changed_files is None or snapshot.changed_files_incomplete: return None  # noqa: E701
-    norm = [e for raw in snapshot.changed_files if (e := _normalize_changed_file_entry(raw)) is not None and not (isinstance(raw, Mapping) and raw.get("previous_filename") is not None and not e.previous_filename) and not (str(e.status or "").strip().lower() == "renamed" and not (e.previous_filename and e.previous_filename.strip()))]
-    return None if (len(norm) != len(snapshot.changed_files) or snapshot.changed_files_count not in (None, len(norm))) else tuple(p for e in norm for p in ((e.filename, e.previous_filename) if e.previous_filename else (e.filename,)))
+    if snapshot.changed_files is None or snapshot.changed_files_incomplete or snapshot.changed_files_count not in (None, len(snapshot.changed_files)): return None  # noqa: E701
+    paths: list[str] = []
+    for raw in snapshot.changed_files:
+        fn, st, prev, has_prev = (raw, "modified", None, False) if isinstance(raw, str) else ((raw.filename, raw.status, raw.previous_filename, raw.previous_filename is not None) if isinstance(raw, ChangedFileMetadata) else ((raw.get("filename"), raw.get("status") or "modified", raw.get("previous_filename"), raw.get("previous_filename") is not None) if isinstance(raw, Mapping) else ((raw[0], raw[1] if len(raw) > 1 and raw[1] is not None else "modified", raw[4] if len(raw) > 4 else None, len(raw) > 4 and raw[4] is not None) if isinstance(raw, tuple) and raw else (None, "", None, False))))
+        if type(fn) is not str or not fn or fn != fn.strip() or (has_prev and (type(prev) is not str or not prev or prev != prev.strip())) or (str(st).strip().lower() in {"renamed", "copied"} and not has_prev): return None  # noqa: E701
+        paths.extend((fn, prev) if has_prev and type(prev) is str else (fn,))
+    return tuple(paths)
 
 
 def extract_exact_head_audit_verdicts(
