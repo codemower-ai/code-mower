@@ -232,22 +232,31 @@ def _resolve_target_release(*, target_version: str | None, offline: bool, timeou
 _LEGACY_WORKFLOW_ENV_KEYS = frozenset({"CODE_MOWER_AUTHOR_EXCLUSION_JSON", "CODE_MOWER_AGENT_PR_RULES_JSON"})
 _LEGACY_CLI_SUBCOMMANDS = frozenset({
     "audit", "gate", "gate-health", "pr-ops", "local-cli-audit", "local-llm",
-    "codex-audit", "claude-audit", "devin-cli-audit", "antigravity-cli",
+    "codex-audit", "claude-audit", "devin-cli-audit", "antigravity-cli", "antigravity-audit",
     "gemini-cli", "grok-build", "hermes-cli", "muse-cli", "coderabbit-cli",
     "trailer-comment-labeler", "saas-reviewer-labeler", "clear-stale",
 })
 _LEGACY_CLI_SUBCMD_ALT = "|".join(re.escape(s) for s in sorted(_LEGACY_CLI_SUBCOMMANDS))
+_LEGACY_MOD_NAMES = (
+    r"pr_ops|audit_publication|antigravity_shadow_helper|builder_lineage"
+    r"|codex_audit_pr|claude_audit_pr|devin_cli_audit_pr|antigravity_cli_audit_pr"
+    r"|gemini_cli_audit_pr|grok_build_audit_pr|hermes_cli_audit_pr|muse_cli_audit_pr"
+    r"|coderabbit_cli_audit_pr|local_llm_audit_pr|trailer_comment_labeler"
+    r"|saas_reviewer_labeler|clear_stale|gate_health|p2_gate_bridge|audit_labeler_lib"
+)
 _LEGACY_RUN_PIN_RE = re.compile(
     r"CODE_MOWER_STANDALONE_|CODE_MOWER_AUTHOR_EXCLUSION_JSON|CODE_MOWER_AGENT_PR_RULES_JSON"
     r"|tools/code_mower_standalone|code_mower_standalone_(?:pin\.env|shadow\.sh)"
+    r"|tools/lanes/(?:lineage-producer|run_mac_lane)\.sh\b"
     r"|codemower-ai/code-mower(?:/\.github/workflows/|\.git@|@)"
-    r"|(?<![A-Za-z0-9_])run_(?:codex|claude|devin_cli|antigravity_cli|gemini_cli|grok_build|hermes_cli|muse_cli|coderabbit_cli)_audit_pr\.sh\b"
-    r"|(?<![A-Za-z0-9_])(?:code_mower\.)?(?:codex_audit_pr|claude_audit_pr|devin_cli_audit_pr|antigravity_cli_audit_pr|gemini_cli_audit_pr|grok_build_audit_pr|hermes_cli_audit_pr|muse_cli_audit_pr|coderabbit_cli_audit_pr|local_llm_audit_pr|trailer_comment_labeler|saas_reviewer_labeler|clear_stale|gate_health|p2_gate_bridge|audit_labeler_lib)(?:\.py)?(?![A-Za-z0-9_])"
-    rf"|\bcode[-_]mower[ \t]+(?:{_LEGACY_CLI_SUBCMD_ALT})\b",
+    r"|(?<![A-Za-z0-9_])run_(?:codex|claude|devin_cli|antigravity(?:_cli)?|gemini_cli|grok_build|hermes_cli|muse_cli|coderabbit_cli)_audit_pr\.sh\b"
+    rf"|(?<![A-Za-z0-9_])code_mower\.(?:{_LEGACY_MOD_NAMES})(?![A-Za-z0-9_])"
+    rf"|(?:^|/)tools/(?:{_LEGACY_MOD_NAMES})\.py(?![A-Za-z0-9_])"
+    rf"|\bcode[-_]mower(?:\.cli)?[ \t]+(?:{_LEGACY_CLI_SUBCMD_ALT})\b",
     re.IGNORECASE,
 )
 _LINE_CONT_RE = re.compile(r"(?<!\\)((?:\\\\)*)\\\r?\n")
-_STMT_SEPARATORS = frozenset({"\n", ";", "&&", "||", "&", "|"})
+_STMT_SEP_CHARS = frozenset("\n;&|()`")
 _STEP_SUMMARY_TARGETS = frozenset({"$GITHUB_STEP_SUMMARY", "${GITHUB_STEP_SUMMARY}"})
 _LEGACY_CM_WORKFLOW_EXTRA_NAMES = frozenset({"builder-lineage-producer.yml"})
 _LEGACY_CM_PREFIX_TOKEN_RE = re.compile(r"(?:^|[-_])(?:gate|audit|pr-ops|labeler|fix-round|review|lane)(?:$|[-_])")
@@ -284,7 +293,7 @@ def _is_simple_info_stmt(tokens: Sequence[str]) -> bool:
                 return False
             i += 2
             continue
-        if tok in {"<", "<<", "<<<", "<>", ">|", "&>", "&>>"}:
+        if any(c in tok for c in "<>"):
             return False
         i += 1
     return True
@@ -305,6 +314,9 @@ def _stmt_has_legacy_cm_cmd(tokens: Sequence[str]) -> bool:
 
 class _CommentNewlineStream(io.StringIO):
     def readline(self, size: int = -1) -> str:
+        pos = self.tell()
+        if pos >= 2 and self.getvalue()[pos - 2] not in " \t\r\n;&|()`":
+            return ""
         line = super().readline(size)
         if line.endswith("\n"):
             self.seek(self.tell() - 1)
@@ -315,25 +327,28 @@ class _CommentNewlineStream(io.StringIO):
 def _text_has_legacy_cm_pin(text: str) -> bool:
     joined = _LINE_CONT_RE.sub(r"\1", text)
     try:
-        lex = shlex.shlex(_CommentNewlineStream(joined), posix=True, punctuation_chars=";\n&|<>")
+        lex = shlex.shlex(_CommentNewlineStream(joined), posix=True, punctuation_chars=";\n&|<>()`")
         lex.whitespace_split = True
         lex.whitespace = " \t\r"
         all_tokens = list(lex)
     except ValueError:
         non_comment = "\n".join(ln for ln in joined.splitlines() if not ln.lstrip().startswith("#"))
         return bool(_LEGACY_RUN_PIN_RE.search(non_comment))
-    stmts: list[list[str]] = []
+    stmts: list[tuple[list[str], bool]] = []
     cur: list[str] = []
+    cur_piped = False
     for tok in all_tokens:
-        if tok and (tok in _STMT_SEPARATORS or set(tok) <= {"\n", ";", "&", "|"}):
+        if tok and (set(tok) <= _STMT_SEP_CHARS or tok in {"<(", ">("}):
+            is_pipe = "|" in tok and "||" not in tok
             if cur:
-                stmts.append(cur)
+                stmts.append((cur, cur_piped or is_pipe))
                 cur = []
+            cur_piped = is_pipe
         else:
             cur.append(tok)
     if cur:
-        stmts.append(cur)
-    return any(not _is_simple_info_stmt(stmt) and _stmt_has_legacy_cm_cmd(stmt) for stmt in stmts)
+        stmts.append((cur, cur_piped))
+    return any((piped or not _is_simple_info_stmt(stmt)) and _stmt_has_legacy_cm_cmd(stmt) for stmt, piped in stmts)
 
 
 def _workflow_has_cm_invocation(doc: Any, *, raw_text: str = "") -> bool:
@@ -377,7 +392,7 @@ def _is_legacy_cm_workflow_name(path: str) -> bool:
         or (stem.startswith("code-mower-") and bool(_LEGACY_CM_PREFIX_TOKEN_RE.search(stem[len("code-mower-"):])))
         or stem.startswith("local-audit-")
         or stem == "local-cli-audit"
-        or (stem.startswith(("codex-", "claude-")) and bool(_LEGACY_PEER_TOKEN_RE.search(stem)))
+        or (stem.startswith(("codex-", "claude-", "antigravity-")) and bool(_LEGACY_PEER_TOKEN_RE.search(stem)))
     )
 
 
