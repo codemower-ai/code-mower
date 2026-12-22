@@ -50,117 +50,95 @@ def _default_builder_identity() -> dict[str, dict[str, str]]:
     }
 
 
-def _import_policy_spec() -> Any | None:
+def _import_cm_config() -> Any | None:
+    """Import checkout-preferred `code_mower.config` when PyYAML and Policy Spec v2 are available."""
     src_dir = TOOLS_DIR.parent / "src"
     checkout_pkg = src_dir / "code_mower"
-    has_checkout_spec = (
+    if (
         not src_dir.is_symlink()
         and checkout_pkg.is_dir()
         and not checkout_pkg.is_symlink()
+        and (checkout_pkg / "config.py").is_file()
         and (checkout_pkg / "policy_spec.py").is_file()
-    )
-    if has_checkout_spec:
+    ):
         src_str = str(src_dir)
         if sys.path[:1] != [src_str]:
             if src_str in sys.path:
                 sys.path.remove(src_str)
             sys.path.insert(0, src_str)
     try:
-        return importlib.import_module("code_mower.policy_spec")
+        cm_config = importlib.import_module("code_mower.config")
+        importlib.import_module("code_mower.policy_spec")
     except ModuleNotFoundError as exc:
-        if exc.name in {"yaml", "code_mower", "code_mower.policy_spec"}:
+        if exc.name in {"yaml", "code_mower", "code_mower.config", "code_mower.policy_spec"}:
             return None
         raise
-
-
-def _validate_policy_path(policy_path: Path, *, repo_root: Path) -> None:
-    policy_dir = repo_root / ".code-mower"
-    if policy_dir.is_symlink():
-        raise yaml_subset.ConfigError(f"policy directory must not be a symlink: {policy_dir}")
-    if policy_path.is_symlink():
-        raise yaml_subset.ConfigError(f"policy file must not be a symlink: {policy_path}")
-    if policy_path.exists():
-        try:
-            resolved_root = repo_root.resolve(strict=True)
-            resolved_policy = policy_path.resolve(strict=True)
-            resolved_policy.relative_to(resolved_root)
-        except (OSError, ValueError) as exc:
-            raise yaml_subset.ConfigError(f"policy file escapes repository root: {policy_path}") from exc
-        if not resolved_policy.is_file():
-            raise yaml_subset.ConfigError(f"policy path must be a regular file: {policy_path}")
-
-
-def _load_policy_v2_config(policy_path: Path) -> dict[str, Any] | None:
-    """Compile `.code-mower/policy.yml` via `code_mower.policy_spec` when importable."""
-    policy_spec = _import_policy_spec()
-    if policy_spec is None:
-        return None
-    return policy_spec.compile_policy_spec_to_config(policy_spec.load_policy_spec(policy_path))
+    return cm_config if hasattr(cm_config, "load_repo_config") else None
 
 
 def _load_config_mapping(config_path: Path) -> dict[str, Any]:
-    if not config_path.exists() and not config_path.is_symlink():
-        if config_path.name != "code-mower.yml" or config_path.parent.name == ".code-mower":
+    missing = not config_path.exists() and not config_path.is_symlink()
+    is_default_v1 = config_path.name == "code-mower.yml" and config_path.parent.name != ".code-mower"
+    if missing:
+        if not is_default_v1:
             raise FileNotFoundError(f"config file not found: {config_path}")
         repo_root = config_path.parent
         if not repo_root.is_dir():
             raise FileNotFoundError(f"repository root not found: {repo_root}")
-        policy_path = repo_root / ".code-mower" / "policy.yml"
-        _validate_policy_path(policy_path, repo_root=repo_root)
-        if policy_path.exists():
-            compiled = _load_policy_v2_config(policy_path)
-            if compiled is not None:
-                return compiled
-        return {"builder_identity": _default_builder_identity()}
+        policy_dir = repo_root / ".code-mower"
+        policy_path = policy_dir / "policy.yml"
+        if not policy_dir.is_symlink() and not policy_path.exists() and not policy_path.is_symlink():
+            return {"builder_identity": _default_builder_identity()}
+    elif config_path.parts[-2:] == (".code-mower", "policy.yml") and config_path.parent.is_symlink():
+        raise yaml_subset.ConfigError(f"policy directory must not be a symlink: {config_path.parent}")
 
-    if config_path.parts[-2:] == (".code-mower", "policy.yml"):
-        _validate_policy_path(config_path, repo_root=config_path.parents[1])
-        compiled = _load_policy_v2_config(config_path)
-        return compiled if compiled is not None else {"builder_identity": _default_builder_identity()}
+    cm_config = _import_cm_config()
+    if cm_config is not None:
+        if missing:
+            return dict(cm_config.load_repo_config(config_path.parent))
+        return dict(cm_config.load_repo_config(config_path.parent, config_path=config_path))
 
+    if missing or config_path.parts[-2:] == (".code-mower", "policy.yml"):
+        raise yaml_subset.ConfigError(f"policy v2 requires code_mower.policy_spec / PyYAML: {config_path}")
     text = config_path.read_text(encoding="utf-8")
-    policy_spec = _import_policy_spec()
-    if policy_spec is not None:
-        raw = policy_spec._parse_strict_yaml(text, label=str(config_path))
-        if not isinstance(raw, dict):
-            raise yaml_subset.ConfigError(f"config top-level document must be a mapping: {config_path}")
-        version = raw.get("version")
-        if policy_spec._is_v2_version(version):
-            compiled = _load_policy_v2_config(config_path)
-            return compiled if compiled is not None else {"builder_identity": _default_builder_identity()}
-        if version is not None and (type(version) not in {int, str} or version not in {1, "1"}):
-            raise yaml_subset.ConfigError(f"unsupported config version {version!r}: {config_path}")
-        return raw
-
+    for _line_no, stripped, _indent in yaml_subset._strip_comments_and_blank_lines(text):
+        if stripped.startswith(("{", "[")):
+            raise yaml_subset.ConfigError(f"flow-style YAML requires code_mower.policy_spec / PyYAML: {config_path}")
     cfg = yaml_subset._YamlSubsetParser(text).parse()
     if not isinstance(cfg, dict):
         raise yaml_subset.ConfigError(f"config top-level document must be a mapping: {config_path}")
-    version = cfg.get("version")
-    if type(version) in {int, str} and version in {2, "2"}:
-        return {"builder_identity": _default_builder_identity()}
-    if version is not None and (type(version) not in {int, str} or version not in {1, "1"}):
-        raise yaml_subset.ConfigError(f"unsupported config version {version!r}: {config_path}")
+    for key in cfg:
+        if key != "version" and str(key).strip().strip("\"'") == "version":
+            raise yaml_subset.ConfigError(f"quoted version key requires code_mower.policy_spec / PyYAML: {config_path}")
+    if "version" in cfg and (type(cfg["version"]) not in {int, str} or cfg["version"] not in {1, "1"}):
+        raise yaml_subset.ConfigError(
+            f"unsupported or v2 config version {cfg['version']!r} requires code_mower.policy_spec / PyYAML: {config_path}"
+        )
     return cfg
 
 
 def _load_builder_identity(config_path: Path) -> tuple[builder_lineage.Identity, dict[str, Any]]:
     cfg = _load_config_mapping(config_path)
-    bi = cfg.get("builder_identity") if isinstance(cfg, dict) else {}
-    raw_tr = bi.get("trailers", {}) if isinstance(bi, dict) else {}
+    if "builder_identity" in cfg and not isinstance(cfg["builder_identity"], dict):
+        raise yaml_subset.ConfigError("builder_identity must be a mapping")
+    bi = cfg.get("builder_identity") or {}
+    for section in ("labels", "authors", "branch_prefixes", "trailers"):
+        if section in bi and not isinstance(bi[section], dict):
+            raise yaml_subset.ConfigError(f"builder_identity.{section} must be a mapping")
+    raw_tr = bi.get("trailers") or {}
     trailers: dict[str, Any] = {}
-    if isinstance(raw_tr, dict):
-        for key, val in raw_tr.items():
-            tok = str(key).strip()
-            if tok.upper().startswith("CODE_MOWER_BUILDER:"):
-                tok = tok.split(":", 1)[1].strip()
-            if tok:
-                trailers[tok] = val
+    for key, val in raw_tr.items():
+        tok = str(key).strip()
+        if tok.upper().startswith("CODE_MOWER_BUILDER:"):
+            tok = tok.split(":", 1)[1].strip()
+        if tok:
+            trailers[tok] = val
     identity = builder_lineage.Identity(
         {
             "enabled": True,
-            "labels": bi.get("labels", {}) if isinstance(bi, dict) else {},
-            "authors": bi.get("authors", {}) if isinstance(bi, dict) else {},
-            "branch_prefixes": bi.get("branch_prefixes", {}) if isinstance(bi, dict) else {},
+            "labels": bi.get("labels") or {},
+            "authors": bi.get("authors") or {},
+            "branch_prefixes": bi.get("branch_prefixes") or {},
             "trailers": trailers,
             "require_verified_lineage": False,
         }
