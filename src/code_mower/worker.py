@@ -28,7 +28,7 @@ from typing import Any
 from urllib import error as urlerror, parse as urlparse, request as urlrequest
 
 from . import __version__, audit_publication as publication, file_locks, vendor_families as vendors
-from .github_app.audit_dispatch import AUDIT_VERDICT_SCHEMA, AuditDispatchError, AuditVerdictPayload
+from .github_app.audit_dispatch import AUDIT_VERDICT_SCHEMA, MAX_FIX_HINT_CHARS, AuditDispatchError, AuditVerdictPayload
 from .github_app.webhook import compute_webhook_signature
 from .provider_runners.process import cleanup_ephemeral_audit_home, prepare_ephemeral_audit_home
 from .provider_runners.verdict_artifacts import collect_path_roots, normalize_structured_finding
@@ -233,13 +233,43 @@ def _sanitize_summary(raw: Any, *, lane: str, verdict: str, findings_count: int)
     fallback = f"{lane} audit {verdict} ({findings_count} {'finding' if findings_count == 1 else 'findings'})"
     cleaned = re.sub(r"\s+", " ", re.sub(r"[^\x20-\x7e]+", " ", raw)).strip()[:240].strip() if isinstance(raw, str) else ""
     return fallback if (not cleaned or _SUMMARY_PROSE_RE.search(cleaned) or any(p.search(cleaned) for p in publication.SECRET_OR_DENYLIST_PATTERNS) or publication.contains_unsafe_finding_text(cleaned)) else cleaned
+_SAFE_BACKTICK_TOKEN_RE = re.compile(r"`([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)`")
+def _unwrap_safe_hint_backtick(match: re.Match[str]) -> str:
+    tok = match.group(1)
+    if len(tok) > 80 or ".." in tok.split("/") or publication._is_high_entropy_token(tok):
+        return match.group(0)
+    return tok
 def _sanitize_fix_hint(raw: Any) -> str | None:
-    if not isinstance(raw, str) or not raw.strip() or any(p.search(raw) for p in publication.SECRET_OR_DENYLIST_PATTERNS):
+    if not isinstance(raw, str) or not raw.strip() or any(p.search(raw) for p in publication.SECRET_OR_DENYLIST_PATTERNS) or publication.LOCAL_PATH_RE.search(raw) or publication.CODE_EXCERPT_CHARS_RE.search(raw) or re.search(r"\bdiff --git\b|@@\s*-\d+", raw):
         return None
-    cleaned = publication.sanitize_finding_title(raw)
-    if cleaned == publication.REDACTED_TITLE or publication.REDACTED_VALUE in cleaned or publication.REDACTED_PATH in cleaned or _SUMMARY_PROSE_RE.search(cleaned):
+    text = _SAFE_BACKTICK_TOKEN_RE.sub(_unwrap_safe_hint_backtick, raw)
+    text = publication.ANSI_ESCAPE_RE.sub(" ", text).replace("\u2014", "-").replace("\u2013", "-")
+    text = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", text).encode("ascii", "ignore").decode("ascii")
+    if _SUMMARY_PROSE_RE.search(text):
         return None
-    return cleaned
+    text = re.sub(r"```[\s\S]*?```", publication.REDACTED_VALUE, text).replace("```", publication.REDACTED_VALUE)
+    text = publication.MARKDOWN_IMAGE_RE.sub(publication.REDACTED_VALUE, text)
+    text = publication.MARKDOWN_LINK_RE.sub(r"\1", text)
+    text = publication.ANGLE_AUTOLINK_RE.sub(publication.REDACTED_VALUE, text)
+    text = publication.HTML_TAG_RE.sub(" ", text)
+    text = publication.GITHUB_MENTION_RE.sub(r"\1", text)
+    text = publication.LOCAL_PATH_RE.sub(publication.REDACTED_PATH, text)
+    for pattern in publication.SECRET_OR_DENYLIST_PATTERNS:
+        text = pattern.sub(publication.REDACTED_VALUE, text)
+    text = publication.BACKTICK_SNIPPET_RE.sub(publication.REDACTED_VALUE, text)
+    text = publication.QUOTED_LITERAL_RE.sub(publication.REDACTED_VALUE, text)
+    for pattern in publication.UNSAFE_EXCERPT_PATTERNS:
+        text = pattern.sub(publication.REDACTED_VALUE, text)
+    text = " ".join(publication.REDACTED_VALUE if publication._is_high_entropy_token(part) else part for part in text.split())
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > MAX_FIX_HINT_CHARS:
+        cut = text[: MAX_FIX_HINT_CHARS - 3].rstrip()
+        if " " in cut and len(cut.rsplit(" ", 1)[0]) >= MAX_FIX_HINT_CHARS // 2:
+            cut = cut.rsplit(" ", 1)[0].rstrip(".,;:")
+        text = cut + "..."
+    if not text or len(text) > MAX_FIX_HINT_CHARS or not all(32 <= ord(ch) <= 126 for ch in text) or text == publication.REDACTED_TITLE or publication.REDACTED_VALUE in text or publication.REDACTED_PATH in text or _SUMMARY_PROSE_RE.search(text) or publication.contains_unsafe_finding_text(text):
+        return None
+    return text
 _FINDING_ID_LANES: Mapping[str, str] = {"antigravity": "antigravity-cli"}
 def _extract_verdict_findings(data: Mapping[str, Any], nested: Mapping[str, Any], *, raw_verdict: str, lane: str) -> tuple[list[dict[str, Any]], int, bool]:
     raw_findings = nested.get("findings") if isinstance(nested.get("findings"), list) else (data.get("findings") if isinstance(data.get("findings"), list) else None)
@@ -264,8 +294,8 @@ def _extract_verdict_findings(data: Mapping[str, Any], nested: Mapping[str, Any]
         valid_raw.sort(key=lambda it: publication.FINDING_SEVERITY_RANK.get(str(it.get("severity") or "").strip().upper(), 4))
         if len(valid_raw[: publication.MAX_FINDINGS]) == len(sanitized):
             for entry, raw_item in zip(sanitized, valid_raw[: publication.MAX_FINDINGS], strict=True):
-                raw_hint = raw_item.get("fix_hint") if isinstance(raw_item.get("fix_hint"), str) and raw_item["fix_hint"].strip() else raw_item.get("recommendation")
-                if (hint := _sanitize_fix_hint(raw_hint)) is not None:
+                hint_src, raw_hint = next(((k, v) for k in ("fix_hint", "recommendation", "detail") if isinstance((v := raw_item.get(k)), str) and v.strip()), ("", None))
+                if (hint := _sanitize_fix_hint(raw_hint)) is not None and not (hint_src == "detail" and hint.casefold() == str(entry["title"]).casefold()):
                     entry["fix_hint"] = hint
     return sanitized, total_count, truncated
 def _parse_verdict_artifact(artifact_dir: Path, *, repo: str, pr_number: int, head_sha: str, lane: str) -> AuditVerdictPayload:

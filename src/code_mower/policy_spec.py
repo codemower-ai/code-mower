@@ -120,7 +120,7 @@ def parse_auto_merge_policy(raw: Mapping[str, Any] | None) -> AutoMergePolicy:
 
 @dataclass(frozen=True)
 class PublicationPolicy:
-    """Opt-in audit publication schema (metadata-only by default)."""
+    """Audit publication schema (`solo`/`team` default to sanitized structured findings; `regulated` metadata-only)."""
 
     include_structured_findings: bool = False
 
@@ -132,15 +132,22 @@ class PublicationPolicy:
         return {"include_structured_findings": self.include_structured_findings}
 
 
-def parse_publication_policy(raw: Mapping[str, Any] | None) -> PublicationPolicy:
-    """Strictly parse an opt-in `publication` mapping, failing closed on any unknown key or invalid type."""
+def default_include_structured_findings_for_preset(preset: str) -> bool:
+    """Return preset default for sanitized structured findings (`solo`/`team` True, `regulated` False)."""
+    return preset in {"solo", "team"}
+
+
+def parse_publication_policy(
+    raw: Mapping[str, Any] | None, *, default_include_structured_findings: bool = False
+) -> PublicationPolicy:
+    """Strictly parse a `publication` mapping, failing closed on any unknown key or invalid type."""
     if raw is None:
-        return PublicationPolicy()
+        return PublicationPolicy(include_structured_findings=default_include_structured_findings)
     if not isinstance(raw, Mapping):
         raise PolicySpecError("publication must be a mapping")
     _reject_unknown(raw, ALLOWED_PUBLICATION_KEYS, "publication")
     return PublicationPolicy(
-        include_structured_findings=raw.get("include_structured_findings", False),
+        include_structured_findings=raw.get("include_structured_findings", default_include_structured_findings),
     )
 
 
@@ -322,7 +329,10 @@ def parse_policy_spec(raw: Mapping[str, Any]) -> PolicySpec:
         raw_publication = raw.get("publication")
         if "publication" in raw and not isinstance(raw_publication, Mapping):
             raise PolicySpecError("publication must be a mapping")
-        publication = parse_publication_policy(raw_publication)
+        publication = parse_publication_policy(
+            raw_publication,
+            default_include_structured_findings=default_include_structured_findings_for_preset(profile.name),
+        )
         if "budgets" in raw and raw["budgets"] is None: raise PolicySpecError("budgets must be a mapping")  # noqa: E701
         max_diff, max_lines, max_budget = _parse_budgets(raw.get("budgets"))
         max_pr_lines_explicit = isinstance(raw_budgets := raw.get("budgets"), Mapping) and "max_pr_lines" in raw_budgets

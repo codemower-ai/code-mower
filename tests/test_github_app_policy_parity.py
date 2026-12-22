@@ -505,3 +505,79 @@ class PolicyParityTests(unittest.TestCase):
         ):
             with self.subTest(bad_am=bad_am):
                 self.assertEqual(policy_parity.parse_repo_policy_projection({"auto_merge": bad_am}).policy_error, "repo_policy_invalid")
+
+    def test_check_run_findings_parser_and_decision_waivers_without_comments(self) -> None:
+        from code_mower.github_app import audit_dispatch, reconciler as cm_rec
+        head, norm = SHAS[0], cm_rec._normalize_audit_product_lane
+        def _mk_cr(*, pr: int = 10, sha: str = head, lane: str = "codex", verdict: str = "blocked", findings: list[dict[str, Any]] | None = None, count: int | None = None, trunc: bool = False, cid: int = 100, ts: str = "2026-12-14T00:05:00Z", slug: str = "code-mower-app") -> dict[str, Any]:
+            pl = audit_dispatch.AuditVerdictPayload(repo="acme/widget", pr_number=pr, head_sha=sha, lane=lane, verdict=verdict, digest="a" * 64, summary="Structured check run", findings_count=(len(findings) if count is None and findings is not None else count), findings=tuple(findings) if findings is not None else None, findings_truncated=trunc).to_check_run_payload()
+            return {**pl, "id": cid, "app": {"slug": slug}, "started_at": ts, "completed_at": ts}
+        f5 = [{"finding_id": FID_A, "severity": "P2", "file": "src/a.py", "line": 12, "title": "Handle retry timeout"}, {"finding_id": "F2", "severity": "P3", "file": "src/a.py", "line": 20, "title": "Minor nit"}]
+        f6 = [{**f5[0], "fix_hint": "Cap retry backoff to 3 attempts"}, f5[1]]
+        cr5, cr6 = _mk_cr(findings=f5), _mk_cr(findings=f6)
+        cr6_hint = {**cr6, "output": {**cr6["output"], "text": cr6["output"]["text"].replace("| Fix Hint |", "| Hint |")}}
+        cr_agy = _mk_cr(lane="antigravity", findings=[{"finding_id": "antigravity-cli:" + "4" * 20, "severity": "P1", "file": "src/b.py", "line": 7, "title": "Missing guard", "fix_hint": "Validate input before use"}])
+        p5, p6, p6h, pagy = (policy_parity.parse_check_run_findings(r, expected_lane=ln, expected_pr_number=10, norm_lane=norm) for r, ln in ((cr5, "codex"), (cr6, "codex"), (cr6_hint, "codex"), (cr_agy, "antigravity")))
+        self.assertEqual((len(p5 or ()), p6[0]["fix_hint"], p6h[0]["fix_hint"], pagy[0]["finding_id"]), (2, "Cap retry backoff to 3 attempts", "Cap retry backoff to 3 attempts", "antigravity-cli:" + "4" * 20))
+        bad_crs = (
+            _mk_cr(findings=f6, trunc=True), _mk_cr(findings=f6, count=5), _mk_cr(pr=11, findings=f6),
+            _mk_cr(findings=[{"finding_id": "F1", "severity": "P1", "file": "src/a.py", "line": 2, "title": "Display id blocker"}]),
+            _mk_cr(findings=[{"finding_id": "claude:" + "1" * 20, "severity": "P2", "file": "src/a.py", "line": 2, "title": "Wrong lane id"}]),
+            _mk_cr(findings=[{"finding_id": "F1", "severity": "P3", "file": "src/a.py", "line": 2, "title": "P3 only"}]),
+            {**cr6, "conclusion": "timed_out"},
+            {**cr6, "output": {**cr6["output"], "text": cr6["output"]["text"] + "\n\nExtra line"}},
+        )
+        for bad in bad_crs:
+            self.assertIsNone(policy_parity.parse_check_run_findings(bad, expected_lane="codex", expected_pr_number=10, norm_lane=norm))
+        _snap = lambda runs, comments, bc="": PullRequestSnapshot(repo="acme/widget", repo_id=101, pr_number=10, head_sha=head, state="open", draft=False, author="builder-bot", labels=("builder:antigravity", "codex-audit-blocked"), head_ref="antigravity/fix", base_ref="main", updated_at="2026-12-14T00:00:00Z", default_branch="main", changed_files=("src/a.py",), check_runs=(CI_OK, *runs), comments=comments, decision_authorities=("triage-bot",), owner_logins=("repo-owner",), latest_base_change_at=bc)  # noqa: E731
+        kv_ok = _dec(903, "triage-bot", f'id=D-1 scope=finding finding_id="{FID_A}" by=owner ref="#99"')
+        js_ok = _dec(904, "triage-bot", {"id": "D-2", "scope": "finding", "finding_id": FID_A, "by": "owner", "head_sha": head})
+        two_blk = _mk_cr(findings=[f6[0], {"finding_id": FID_B, "severity": "P1", "file": "src/b.py", "line": 8, "title": "Second blocker"}])
+        ev = lambda s: default_metadata_gate_evaluator(s, trusted_audit_app_slugs=("code-mower-app",))  # noqa: E731
+        self.assertEqual((
+            ev(_snap((cr5,), (kv_ok,))).state, ev(_snap((cr6,), (js_ok,))).state, ev(_snap((cr6_hint,), (kv_ok,))).state,
+            ev(_snap((cr6,), (_dec(905, "random-user", {"id": "D-U", "scope": "finding", "finding_id": FID_A, "by": "owner", "head_sha": head}),))).reasons,
+            ev(_snap((cr6,), (_dec(906, "triage-bot", {"id": "D-S", "scope": "finding", "finding_id": FID_A, "by": "owner", "head_sha": SHAS[1]}),))).reasons,
+            ev(_snap((cr6,), (_dec(907, "triage-bot", {"id": "D-T", "scope": "topic", "resolves": "Handle retry timeout", "by": "owner", "head_sha": head}),))).reasons,
+            ev(_snap((_mk_cr(findings=f6, trunc=True),), (js_ok,))).reasons,
+            ev(_snap(({**cr6, "conclusion": "timed_out"},), (js_ok,))).reasons,
+            ev(_snap((two_blk,), (js_ok,))).reasons,
+            ev(_snap((cr6,), (kv_ok,), bc="2026-12-14T00:06:00Z")).reasons,
+        ), ("success", "success", "success", ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",), ("audit_blocked",)))
+
+    def test_check_run_p2_round_limit_auto_graduation_without_legacy_comments(self) -> None:
+        from code_mower.github_app import audit_dispatch
+        server, head = _PolicyFakeServer(profile_name="active", allow_actions_read=False), SHAS[5]
+        server.config_by_ref[("acme/widget", "main")] = (200, "version: 2\npreset: team\nblocking:\n  p2_round_limit: 6\n")
+        ci_pr = {**CI_OK, "pull_requests": [{"number": 77, "base": {"ref": "main"}}]}
+        titles = ("Validate auth token expiry", "Bound retry queue depth", "Normalize cache key casing", "Guard null webhook payload", "Escape branch ref query", "Close idle socket handle")
+        timeline: list[dict[str, Any]] = []
+        for idx in range(6):
+            sha, ts = SHAS[idx], f"2026-12-14T00:{idx * 2 + 1:02d}:00Z"
+            timeline.append({"event": "committed", "sha": sha})
+            fnds = [{"finding_id": f"codex:{(idx + 1):020x}", "severity": "P2", "file": f"src/mod_{idx}.py", "line": 10 + idx, "title": titles[idx], **({"fix_hint": f"Adjust round {idx} check cleanly"} if idx % 2 == 1 else {})}] + ([{"finding_id": FID_B, "severity": "P2", "file": "src/init.py", "line": 3, "title": "Init check"}] if idx == 0 else [])
+            codex_pl = audit_dispatch.AuditVerdictPayload(repo="acme/widget", pr_number=77, head_sha=sha, lane="codex", verdict="blocked", digest="a" * 64, summary="P2 findings", findings_count=len(fnds), findings=tuple(fnds)).to_check_run_payload()
+            claude_pl = audit_dispatch.AuditVerdictPayload(repo="acme/widget", pr_number=77, head_sha=sha, lane="claude", verdict="pass", digest="b" * 64, summary="Clean", findings_count=0).to_check_run_payload()
+            server.set_checks("acme/widget", sha, [ci_pr, {**codex_pl, "id": 200 + idx * 2, "app": {"slug": "code-mower-app"}, "started_at": ts, "completed_at": ts}, {**claude_pl, "id": 201 + idx * 2, "app": {"slug": "code-mower-app"}, "started_at": ts, "completed_at": ts}])
+            if idx > 0:
+                server.compares[("acme/widget", SHAS[idx - 1], sha)] = {"status": "ahead", "files": [{"filename": "src/init.py" if idx == 1 else f"src/mod_{idx - 1}.py", "status": "modified"}]}
+        server.set_pr("acme/widget", 77, head_sha=head, labels=("builder:antigravity", "needs-codex-audit", "codex-audit-blocked"), repo_private=False)
+        server.files[("acme/widget", 77)] = [{"filename": "src/mod_5.py", "status": "modified", "additions": 4, "deletions": 2}]
+        server.timelines[("acme/widget", 77)] = timeline
+        prov = InstallationTokenProvider(_make_config(profile_name="active", repos=("acme/widget",), allow_actions_read=False, app_slug="code-mower-app"), transport=server.auth_transport, signer=_dummy_signer, clock=server.clock)
+        cli = GitHubAppClient(prov, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep, allow_single_file_config_read=True)
+        rec = Reconciler(cli, clock=server.clock, trusted_audit_app_slugs=("code-mower-app",), trusted_audit_creators=("trusted-auditor[bot]",))
+        v_need_log = rec.reconcile_pr("acme/widget", 77).verdict
+        grad_body = p2_cap.format_p2_cap_graduation_marker(head_sha=head, followup_issue="#888", counted_rounds=6, limit=6, remaining_finding_ids=(f"codex:{6:020x}",), pr_number=77)
+        server.comments[("acme/widget", 77)] = [{"id": 3000, "user": {"login": "code-mower-app[bot]"}, "created_at": "2026-12-14T00:20:00Z", "body": grad_body}]
+        v_grad = rec.reconcile_pr("acme/widget", 77).verdict
+        server.files[("acme/widget", 77)] = [{"filename": ".github/workflows/ci.yml", "status": "modified", "additions": 2, "deletions": 0}]
+        v_prot = rec.reconcile_pr("acme/widget", 77).verdict
+        server.files[("acme/widget", 77)] = [{"filename": "src/mod_5.py", "status": "modified", "additions": 4, "deletions": 2}]
+        server.statuses[("acme/widget", head)] = [{"context": "code-mower/audit/codex", "state": "failure", "creator": {"login": "trusted-auditor[bot]"}}]
+        v_status_blk = rec.reconcile_pr("acme/widget", 77).verdict
+        server.statuses[("acme/widget", head)] = []
+        orig_head_runs = list(server.check_runs[("acme/widget", head)])
+        server.check_runs[("acme/widget", head)] = [*orig_head_runs, {**orig_head_runs[1], "id": 999, "started_at": "2026-12-14T00:15:00Z", "completed_at": "2026-12-14T00:15:00Z", "output": {"title": orig_head_runs[1]["output"]["title"], "summary": orig_head_runs[1]["output"]["summary"]}}]
+        v_opaque = rec.reconcile_pr("acme/widget", 77).verdict
+        self.assertEqual((v_need_log.reasons, v_grad.state, v_grad.reasons, v_prot.state, v_prot.reasons, v_status_blk.reasons, v_opaque.reasons), (("p2_cap_followup_logging_required",), "success", ("p2_round_limit_graduated",), "pending", ("p2_round_limit_protected_path_owner_checkin",), ("audit_blocked",), ("audit_blocked",)))

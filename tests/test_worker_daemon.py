@@ -244,9 +244,18 @@ class WorkerDaemonTests(unittest.TestCase):
             self.assertEqual({k: v for k, v in parsed.findings[0].items() if k != "finding_id"}, {"severity": "P0", "file": "src/auth.py", "line": 21, "title": "Critical auth flaw", "fix_hint": "Verify HMAC before parsing JSON"})
             self.assertRegex(parsed.findings[1]["finding_id"], r"^codex:[0-9a-f]{12,24}$")
             self.assertEqual({k: v for k, v in parsed.findings[1].items() if k != "finding_id"}, {"severity": "P2", "file": "[redacted-path]", "line": 5, "title": "Low priority issue"})
-            (adir / "verdict.json").write_text(json.dumps({"repo": "acme/demo", "pr_number": 9, "head_sha": sha, "lane": "antigravity", "include_structured_findings": True, "verdict": "BLOCKED", "findings": [{"severity": "P1", "title": "Missing check", "file": "src/a.py", "line": 3}]}), encoding="utf-8")
+            (adir / "verdict.json").write_text(json.dumps({"repo": "acme/demo", "pr_number": 9, "head_sha": sha, "lane": "antigravity", "include_structured_findings": True, "verdict": "BLOCKED", "findings": [
+                {"severity": "P1", "title": "Missing check", "file": "src/a.py", "line": 3, "detail": "Verify `head_sha` in `src/a.py` matches the current PR head before waiving so stale check runs from earlier revisions cannot bypass the merge bar and keep the explanation cleanly bounded within two hundred ASCII characters."},
+                {"severity": "P2", "title": "Duplicate title", "file": "src/b.py", "line": 4, "detail": "Duplicate title"},
+                {"severity": "P2", "title": "Secret detail dropped", "file": "src/c.py", "line": 5, "detail": "Leaked Bearer " + "x" * 20},
+            ]}), encoding="utf-8")
             agy_parsed = worker._parse_verdict_artifact(adir, repo="acme/demo", pr_number=9, head_sha=sha, lane="antigravity")
-            self.assertRegex((agy_parsed.findings or ())[0]["finding_id"], r"^antigravity-cli:[0-9a-f]{12,24}$")
+            assert agy_parsed.findings is not None
+            self.assertRegex(agy_parsed.findings[0]["finding_id"], r"^antigravity-cli:[0-9a-f]{12,24}$")
+            self.assertIn("Verify head_sha in src/a.py matches the current PR head", str(agy_parsed.findings[0].get("fix_hint") or ""))
+            self.assertTrue(120 < len(str(agy_parsed.findings[0]["fix_hint"])) <= 200 and str(agy_parsed.findings[0]["fix_hint"]).endswith("..."))
+            self.assertNotIn("fix_hint", agy_parsed.findings[1])
+            self.assertNotIn("fix_hint", agy_parsed.findings[2])
             remote, real_sha = _create_remote_bare_repo(root, pr_number=45)
             job = {"lease_token": "lease-blocked-1", "repo": "acme/demo", "pr_number": 45, "head_sha": real_sha, "lane": "claude"}
             script = f"import json, os, pathlib; pathlib.Path(os.environ['CODE_MOWER_WORKER_VERDICT_PATH']).write_text(json.dumps({{'lane_id': 'claude', 'repo': 'acme/demo', 'pr_number': 45, 'head_sha_start': {real_sha!r}, 'head_sha_end': {real_sha!r}, 'verdict': 'BLOCKED', 'summary': 'One blocking defect', 'include_structured_findings': True, 'findings': [{{'severity': 'P1', 'title': 'Unhandled error', 'file': 'hello.txt', 'line': 1, 'fix_hint': 'Handle empty input cleanly'}}], 'findings_total': 1}}))"
@@ -302,9 +311,11 @@ class WorkerDaemonTests(unittest.TestCase):
             pol.parent.mkdir(parents=True, exist_ok=True)
             pr_meta = {"base": {"ref": "main", "repo": {"default_branch": "main"}}}
             for label, body, expected in (
-                ("omitted", "version: 2\npreset: team\n", False),
-                ("false", "version: 2\npreset: team\npublication:\n  include_structured_findings: false\n", False),
-                ("true", "version: 2\npreset: team\npublication:\n  include_structured_findings: true\n", True),
+                ("solo_omitted", "version: 2\npreset: solo\n", True),
+                ("team_omitted", "version: 2\npreset: team\n", True),
+                ("regulated_omitted", "version: 2\npreset: regulated\n", False),
+                ("team_false", "version: 2\npreset: team\npublication:\n  include_structured_findings: false\n", False),
+                ("regulated_true", "version: 2\npreset: regulated\npublication:\n  include_structured_findings: true\n", True),
             ):
                 with self.subTest(case=label):
                     pol.write_text(body, encoding="utf-8")
