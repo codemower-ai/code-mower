@@ -2,12 +2,9 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-import shutil
-import subprocess
 import tempfile
 import unittest
 from unittest import mock
-import yaml
 from code_mower import audit_labeler_lib as lib, audit_publication as pub, pr_ops, provider_capabilities
 from tests.legacy_config_fixtures import dogfood_config, write_dogfood_config
 ROOT, REPO, SHA1, SHA2 = Path(__file__).resolve().parents[1], "owner/repo", "a" * 40, "b" * 40
@@ -106,20 +103,6 @@ class PrOpsTests(unittest.TestCase):
             root = Path(tmp); (root / "code-mower.yml").write_text("version: 1\n", encoding="utf-8"); (root / "link.yml").symlink_to(root / "code-mower.yml")  # noqa: E702
             for bad in ("../escape.yml", "link.yml"):
                 self.assertRaises(ValueError, pr_ops.resolve_safe_config_path, bad, caller_root=root)
-            [self.assertRaises(ValueError, pr_ops.render_pr_ops_caller_workflow, **kw) for kw in ({"reusable_ref": "main"}, {"reusable_ref": "v1.12.0", "config_path": "${{ secrets.X }}/code-mower.yml"})]
-            rendered_text = pr_ops.render_pr_ops_caller_workflow(reusable_ref="v1.12.0", runner_enabled_var="CUSTOM_RUNNER_ON")
-            self.assertIn("vars.CUSTOM_RUNNER_ON", rendered_text); self.assertNotIn("secrets: inherit", rendered_text)  # noqa: E702
-            rendered = root / "code-mower-pr-ops.yml"; rendered.write_text(rendered_text, encoding="utf-8")  # noqa: E702
-            parsed_caller = yaml.safe_load(rendered_text)
-            self.assertEqual(parsed_caller["jobs"]["pr-ops"]["with"]["runtime_ref"], "v1.12.0"); self.assertTrue(parsed_caller["jobs"]["pr-ops"]["uses"].endswith("/code-mower-pr-ops-reusable.yml@v1.12.0"))  # noqa: E702
-            lint_targets = [rendered]
-            if (reusable := ROOT / ".github/workflows/code-mower-pr-ops-reusable.yml").is_file():
-                parsed_wf = yaml.safe_load(reusable.read_text(encoding="utf-8"))
-                self.assertTrue((parsed_wf.get("on") or parsed_wf[True])["workflow_call"]["inputs"]["runtime_ref"]["required"]); self.assertIn("-{0}-{1}", str(parsed_wf["jobs"]["pr-ops"]["concurrency"]["group"]))  # noqa: E702
-                lint_targets.append(reusable)
-            if actionlint_bin := shutil.which("actionlint"):
-                for wf in lint_targets:
-                    proc = subprocess.run([actionlint_bin, str(wf)], capture_output=True, text=True, check=False); self.assertEqual(proc.returncode, 0, f"{wf}: {proc.stdout}\n{proc.stderr}")  # noqa: E702
 
     def test_main_comment_fetch_retries_transient_drift_once_and_fails_closed_on_persistent_drift(self) -> None:
         pr = _make_pr(labels=("builder:antigravity",))

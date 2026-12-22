@@ -121,7 +121,6 @@ def run_actionlint_generated(
         [
             str(code_mower_bin),
             "init",
-            "--easy",
             "--apply",
             "--output-dir",
             ".code-mower.generated",
@@ -131,20 +130,24 @@ def run_actionlint_generated(
         env=env,
     )
 
-    workflows = tuple(sorted((repo / ".code-mower.generated/.github/workflows").glob("*.yml")))
-    if not workflows:
-        raise RuntimeError("easy-mode init did not generate workflow files")
+    policy_path = repo / ".code-mower.generated/.code-mower/policy.yml"
+    if not policy_path.is_file():
+        raise RuntimeError("init --apply did not generate .code-mower/policy.yml")
 
-    config_path = work_dir / "actionlint-self-hosted.yml"
-    config_path.write_text(CONFIG, encoding="utf-8")
-    command = [str(actionlint_bin), "-config-file", str(config_path)]
-    for code in IGNORES:
-        command.extend(("-ignore", code))
-    command.extend(str(path) for path in workflows)
-    _run(command, cwd=repo, env=env)
+    workflows_dir = repo / ".code-mower.generated/.github/workflows"
+    workflows = tuple(sorted(workflows_dir.glob("*.yml"))) if workflows_dir.is_dir() else ()
+    if workflows:
+        config_path = work_dir / "actionlint-self-hosted.yml"
+        config_path.write_text(CONFIG, encoding="utf-8")
+        command = [str(actionlint_bin), "-config-file", str(config_path)]
+        for code in IGNORES:
+            command.extend(("-ignore", code))
+        command.extend(str(path) for path in workflows)
+        _run(command, cwd=repo, env=env)
 
     return {
         "work_dir": str(work_dir),
+        "policy_path": str(policy_path.relative_to(repo)),
         "workflow_count": len(workflows),
         "workflows": [str(path.relative_to(repo)) for path in workflows],
     }

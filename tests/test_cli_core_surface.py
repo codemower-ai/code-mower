@@ -120,7 +120,6 @@ class CliCoreSurfaceTests(unittest.TestCase):
             "slack": cli.code_mower_slack.main,
             "tracker": cli.code_mower_jira_mutations.main,
             "cloud": cli.code_mower_cloud.main,
-            "trailer-comment-labeler": cli.trailer_comment_labeler.main,
             "codex-audit": cli.codex_audit_pr.main,
             "self-update": cli.code_mower_self_update.main,
         }

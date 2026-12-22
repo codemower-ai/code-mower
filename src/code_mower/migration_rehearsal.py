@@ -592,7 +592,6 @@ def run_package_install_rehearsal(
         [
             str(code_mower_bin),
             "init",
-            "--easy",
             "--apply",
             "--output-dir",
             ".code-mower.generated",
@@ -603,13 +602,21 @@ def run_package_install_rehearsal(
         steps=steps,
         timeout=timeout,
     )
-    _run_rehearsal_step(
-        ["bash", ".code-mower.generated/smoke-tests.sh"],
-        cwd=toy_repo,
-        env=env,
-        steps=steps,
-        timeout=timeout,
+    templates_dir = Path(
+        _run_rehearsal_step(
+            [
+                str(venv_python),
+                "-c",
+                "from pathlib import Path; import code_mower; print(Path(code_mower.__file__).resolve().parent / 'templates')",
+            ],
+            cwd=toy_repo,
+            env=env,
+            steps=steps,
+            timeout=timeout,
+        ).stdout.strip()
     )
+    rehearsal_corpus = str(templates_dir / "calibration-corpus.example.json")
+    rehearsal_spend = str(templates_dir / "reviewer-spend.example.json")
     _run_rehearsal_step(
         [str(code_mower_bin), "doctor", "--easy", "--json"],
         cwd=toy_repo,
@@ -647,7 +654,7 @@ def run_package_install_rehearsal(
             str(code_mower_bin),
             "calibration",
             "plan",
-            ".code-mower.generated/calibration-corpus.json",
+            rehearsal_corpus,
             "--replicates",
             "2",
             "--json",
@@ -699,7 +706,7 @@ def run_package_install_rehearsal(
             str(code_mower_bin),
             "calibration",
             "evidence",
-            ".code-mower.generated/calibration-corpus.json",
+            rehearsal_corpus,
             "--json",
         ],
         cwd=toy_repo,
@@ -714,7 +721,7 @@ def run_package_install_rehearsal(
             "reviewer-metrics",
             "calibration-evidence.json",
             "--spend",
-            ".code-mower.generated/reviewer-spend.json",
+            rehearsal_spend,
             "--json",
         ],
         cwd=toy_repo,
@@ -742,9 +749,9 @@ def run_package_install_rehearsal(
             str(code_mower_bin),
             "calibration",
             "value-report",
-            ".code-mower.generated/calibration-corpus.json",
+            rehearsal_corpus,
             "--spend",
-            ".code-mower.generated/reviewer-spend.json",
+            rehearsal_spend,
             "--output",
             "reviewer-value-report.md",
         ],

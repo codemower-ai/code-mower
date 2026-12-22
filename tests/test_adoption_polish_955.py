@@ -1066,9 +1066,8 @@ class PackagedStarterSelectorTests(unittest.TestCase):
         for decoy in ("code-mower.yml", "code-mower.example.yml"):
             self.assertNotEqual(resolved.resolve(), (root / decoy).resolve())
 
-    def test_doctor_and_init_select_the_same_config_under_decoys(self):
+    def test_doctor_selects_packaged_starter_under_decoys(self):
         from code_mower import doctor as code_mower_doctor
-        from code_mower import init as code_mower_init
         from code_mower import package as code_mower_package
 
         root = self._decoy_dir()
@@ -1077,48 +1076,26 @@ class PackagedStarterSelectorTests(unittest.TestCase):
         self.addCleanup(os.chdir, cwd)
         expected = code_mower_package.packaged_starter_config_path().resolve()
 
-        selected: list[Path] = []
         with mock.patch.object(
             code_mower_doctor, "run_doctor", side_effect=RuntimeError("stop")
         ) as run_doctor:
             with self.assertRaises(RuntimeError):
                 code_mower_doctor.main(["--packaged-starter", "--profile", "advanced"])
-        selected.append(Path(run_doctor.call_args.kwargs["config_path"]).resolve())
+        self.assertEqual(Path(run_doctor.call_args.kwargs["config_path"]).resolve(), expected)
         self.assertEqual(run_doctor.call_args.kwargs["config_source"], "packaged_starter")
-        # The selector chooses the resource, never the profile.
         self.assertEqual(run_doctor.call_args.kwargs["profile"], "advanced")
-
-        with mock.patch.object(
-            code_mower_init, "load_config", side_effect=RuntimeError("stop")
-        ) as load_config:
-            with self.assertRaises(RuntimeError):
-                code_mower_init.main(
-                    ["--packaged-starter", "--profile", "advanced", "--dry-run"]
-                )
-        selected.append(Path(load_config.call_args.args[0]).resolve())
-
-        self.assertEqual(selected, [expected, expected])
 
     def test_a_contradictory_explicit_config_is_rejected_not_ignored(self):
         from code_mower import doctor as code_mower_doctor
-        from code_mower import init as code_mower_init
 
         root = self._decoy_dir()
         cwd = Path.cwd()
         os.chdir(root)
         self.addCleanup(os.chdir, cwd)
-        selections = (
-            (code_mower_doctor.main, ["code-mower.yml", "--packaged-starter"]),
-            (
-                code_mower_init.main,
-                ["code-mower.yml", "--packaged-starter", "--dry-run"],
-            ),
-        )
-        for main, argv in selections:
-            with contextlib.redirect_stderr(io.StringIO()) as err:
-                status = main(argv)
-            self.assertEqual(status, 1)
-            self.assertIn("--packaged-starter", err.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            status = code_mower_doctor.main(["code-mower.yml", "--packaged-starter"])
+        self.assertEqual(status, 1)
+        self.assertIn("--packaged-starter", err.getvalue())
 
     def test_the_cli_routes_the_selector_without_injecting_a_default_config(self):
         from code_mower import cli as code_mower_cli

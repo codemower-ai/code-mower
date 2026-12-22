@@ -1,6 +1,4 @@
 """Opt-in guidance and literal installed-package adoption regressions for #915."""
-from contextlib import redirect_stdout, redirect_stderr
-import io
 import json
 import os
 from pathlib import Path
@@ -10,11 +8,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
-import tomllib
-from unittest import mock
 
-from code_mower import cli, init, package, release_readiness
-from code_mower.config import load_config
+from code_mower import release_readiness
 from code_mower.context_graph_lifecycle import _refuse_broad_exposure
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -112,34 +107,6 @@ class GraphifyGuidanceTests(unittest.TestCase):
         self.assertIn('--pin-file "$GRAPHIFY_ROOT/pin.json"', build)
         self.assertIn('--revision "$GRAPHIFY_REVISION"', build)
 
-    def test_opt_in_changes_only_guidance(self):
-        config = load_config(package.packaged_starter_config_path())
-        baseline = init.render_init_plan(config).data
-        selected = init.render_init_plan(config, graphify=True).data
-        guidance = selected.pop("optional_integrations")["graphify"]
-        self.assertEqual(selected, baseline)
-        self.assertEqual(guidance["mode"], "guidance_only")
-        self.assertEqual(guidance["package_spec"], "graphifyy==0.9.58")
-        self.assertNotIn("graphify", json.dumps(baseline).lower())
-        self.assertNotIn("graphify", json.dumps(tomllib.loads((ROOT / "pyproject.toml").read_text())["project"].get("dependencies", [])).lower())
-
-    def test_fresh_guidance_preview_never_launches_or_writes(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            previous = Path.cwd()
-            try:
-                os.chdir(tmp)
-                out, err = io.StringIO(), io.StringIO()
-                with redirect_stdout(out), redirect_stderr(err), mock.patch(
-                    "subprocess.run", side_effect=AssertionError("preview launched a process")
-                ):
-                    self.assertEqual(cli.main(["init", "--graphify", "--json"]), 0, err.getvalue())
-                data = json.loads(out.getvalue())
-                self.assertEqual(data["config_source"]["kind"], "packaged_starter")
-                self.assertEqual(list(Path(tmp).iterdir()), [])
-                self.assertIn("optional_integrations", data)
-            finally:
-                os.chdir(previous)
-
     def test_versioned_gates_bind_requested_identity(self):
         for version, tag in (("1.4.1", "v1.4.1"), ("1.5.0", "v1.5.0")):
             assertions = release_readiness._post_merge_runbook_assertions(version, tag)
@@ -153,8 +120,8 @@ class LegacyProvenanceGuidanceTests(unittest.TestCase):
         self.assertFalse(
             (ROOT / "src/code_mower/templates/workflows/builder-provenance.yml.j2").exists()
         )
-        self.assertTrue(
-            (ROOT / "src/code_mower/templates/workflows/builder-lineage-producer.yml.j2").is_file()
+        self.assertFalse(
+            (ROOT / "src/code_mower/templates/workflows/builder-lineage-producer.yml.j2").exists()
         )
 
 

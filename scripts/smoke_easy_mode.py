@@ -155,18 +155,10 @@ def run_smoke(*, code_mower_bin: Path, work_dir: Path) -> dict[str, Any]:
     )
     steps.append(
         _run(
-            [cm, "init", "--easy", "--apply", "--output-dir", ".code-mower.generated", "--json"],
+            [cm, "init", "--apply", "--output-dir", ".code-mower.generated", "--json"],
             cwd=toy_repo,
             env=env,
             stdout_path=outputs / "init-apply.json",
-        )
-    )
-    steps.append(
-        _run(
-            ["bash", ".code-mower.generated/smoke-tests.sh"],
-            cwd=toy_repo,
-            env=env,
-            stdout_path=outputs / "generated-smoke-tests.txt",
         )
     )
     steps.append(
@@ -210,13 +202,16 @@ def run_smoke(*, code_mower_bin: Path, work_dir: Path) -> dict[str, Any]:
 
     code_mower_dir = toy_repo / ".code-mower"
     code_mower_dir.mkdir(exist_ok=True)
+    templates_dir = Path(__file__).resolve().parents[1] / "src" / "code_mower" / "templates"
+    corpus_path = str(templates_dir / "calibration-corpus.example.json")
+    spend_path = str(templates_dir / "reviewer-spend.example.json")
     steps.append(
         _run(
             [
                 cm,
                 "calibration",
                 "plan",
-                ".code-mower.generated/calibration-corpus.json",
+                corpus_path,
                 "--replicates",
                 "2",
                 "--json",
@@ -228,7 +223,7 @@ def run_smoke(*, code_mower_bin: Path, work_dir: Path) -> dict[str, Any]:
     )
     steps.append(
         _run(
-            [cm, "calibration", "evidence", ".code-mower.generated/calibration-corpus.json", "--json"],
+            [cm, "calibration", "evidence", corpus_path, "--json"],
             cwd=toy_repo,
             env=env,
             stdout_path=toy_repo / "calibration-evidence.json",
@@ -241,7 +236,7 @@ def run_smoke(*, code_mower_bin: Path, work_dir: Path) -> dict[str, Any]:
                 "reviewer-metrics",
                 "calibration-evidence.json",
                 "--spend",
-                ".code-mower.generated/reviewer-spend.json",
+                spend_path,
                 "--json",
             ],
             cwd=toy_repo,
@@ -263,9 +258,9 @@ def run_smoke(*, code_mower_bin: Path, work_dir: Path) -> dict[str, Any]:
                 cm,
                 "calibration",
                 "value-report",
-                ".code-mower.generated/calibration-corpus.json",
+                corpus_path,
                 "--spend",
-                ".code-mower.generated/reviewer-spend.json",
+                spend_path,
                 "--output",
                 "reviewer-value-report.md",
             ],

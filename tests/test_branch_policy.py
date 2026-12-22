@@ -9,11 +9,13 @@ from __future__ import annotations
 from lineage_consumer_fixtures import RUNNER_GH_BOUNDARY, RUNNER_GIT_BOUNDARY, runner_lineage_env, complete_pr
 
 from concurrent.futures import ThreadPoolExecutor
+import atexit
 import copy
 import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,6 +23,7 @@ import threading
 import unittest
 from pathlib import Path
 
+from lineage_consumer_fixtures import fixture_shell_env
 from runner_fixture_support import enable_fake_codex_sandbox, fake_handoff_source
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,16 +32,113 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 from code_mower import branch_policy  # noqa: E402
 from code_mower import config as code_mower_config  # noqa: E402
-from code_mower import init as code_mower_init  # noqa: E402
 from code_mower.audit_labeler_lib import builder_identity_matches  # noqa: E402
 from code_mower.devin_work_orders import DevinWorkOrders, WorkOrder  # noqa: E402
 from code_mower.remote_session import RemoteError  # noqa: E402
 from code_mower.work_orders import WORK_ORDER_SCHEMA  # noqa: E402
-from test_init_build_loop import (  # noqa: E402
-    _FAKE_GH_DELIVERY_HEADER,
-    _LANE_DELIVERY_ENV,
-    _builders_plan,
-)
+
+_LANE_DELIVERY_WRAPPER = f"""#!/usr/bin/env bash
+exec {shlex.quote(sys.executable)} -m code_mower.lane_delivery "$@"
+"""
+_LANE_DELIVERY_DIR = Path(tempfile.mkdtemp(prefix="code mower lane delivery "))
+atexit.register(shutil.rmtree, _LANE_DELIVERY_DIR, ignore_errors=True)
+_LANE_DELIVERY_WRAPPER_PATH = _LANE_DELIVERY_DIR / "lane-delivery"
+_LANE_DELIVERY_WRAPPER_PATH.write_text(_LANE_DELIVERY_WRAPPER, encoding="utf-8")
+_LANE_DELIVERY_WRAPPER_PATH.chmod(0o755)
+_LANE_DELIVERY_ENV = {
+    **fixture_shell_env(_LANE_DELIVERY_DIR),
+    "CODE_MOWER_LANE_DELIVERY_CMD": str(_LANE_DELIVERY_WRAPPER_PATH),
+    "PYTHONPATH": str(ROOT / "src"),
+}
+_FAKE_GH_DELIVERY_HEADER = """#!/usr/bin/env bash
+set -euo pipefail
+cmd="${1:-} ${2:-}"
+args=" $* "
+if [ -n "${GH_CALL_LOG:-}" ]; then
+  printf '%s\\n' "$*" >> "$GH_CALL_LOG"
+fi
+if [ "$cmd" = "pr list" ] && [[ "$args" == *"--json number,closingIssuesReferences,headRefName,headRefOid,headRepository,labels,author"* ]]; then
+  if [ -f "$HOME/lane-delivered" ]; then
+    printf '%s\\n' '[{"number":77,"headRefName":"codex/issue-12","headRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","headRepository":{"nameWithOwner":"owner/repo"},"labels":[{"name":"builder:codex"}],"author":{"login":"chatgpt-codex-connector[bot]"},"closingIssuesReferences":[{"number":12,"repository":{"nameWithOwner":"owner/repo"},"url":"https://github.com/owner/repo/issues/12"}]}]'
+  else
+    printf '%s\\n' "${EXISTING_OPEN_PRS_JSON:-[]}"
+  fi
+  exit 0
+elif [ "$cmd" = "issue view" ] && [[ "$args" == *"--json labels"* ]]; then
+  printf '%s\\n' '["tier:R","builder:codex","dispatched:codex"]'
+  exit 0
+elif [ "$cmd" = "pr view" ] && [[ "$args" == *"--json headRefOid,state,labels"* ]]; then
+  if [ -f "$HOME/lane-delivered" ]; then
+    printf '%s\\n' '{"headRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","state":"OPEN","labels":[]}'
+  else
+    printf '%s\\n' '{"headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"OPEN","labels":[]}'
+  fi
+  exit 0
+elif [ "$cmd" = "issue comment" ] || [ "$cmd" = "pr comment" ]; then
+  printf 'https://github.com/owner/repo/issues/12#issuecomment-1\\n'
+  exit 0
+fi
+"""
+
+
+def _render_mac_runner(cfg: dict, *, builders: tuple[str, ...] = ("codex", "claude", "cursor")) -> str:
+    template = (ROOT / "src/code_mower/templates/lanes/run_mac_lane.sh").read_text(encoding="utf-8")
+    bi = cfg.get("builder_identity") if isinstance(cfg.get("builder_identity"), dict) else {}
+    raw_labels = dict(bi.get("labels")) if isinstance(bi.get("labels"), dict) else {}
+    raw_labels.setdefault("builder:grok-build", "cursor")
+    raw_prefixes = bi.get("branch_prefixes") if isinstance(bi.get("branch_prefixes"), dict) else {}
+    raw_authors = bi.get("authors") if isinstance(bi.get("authors"), dict) else {}
+    builder_labels: dict[str, str] = {}
+    for label, lane in sorted(raw_labels.items()):
+        builder_labels.setdefault(str(lane), str(label))
+    branch_prefixes: dict[str, list[str]] = {}
+    for prefix, lane in sorted(raw_prefixes.items()):
+        branch_prefixes.setdefault(str(lane), []).append(str(prefix))
+    owner_surface = cfg.get("owner_surface") if isinstance(cfg.get("owner_surface"), dict) else {}
+    ready_label = str(owner_surface.get("ready_label") or "tier:R")
+    owner_label = str(owner_surface.get("needs_owner_label") or "needs-owner")
+    lanes_cfg = cfg.get("lanes") if isinstance(cfg.get("lanes"), dict) else {}
+    blocked_labels: list[str] = []
+    audit_labels: dict[str, str] = {}
+    for lane_id, lane_data in sorted(lanes_cfg.items()):
+        if not isinstance(lane_data, dict):
+            continue
+        lbls = lane_data.get("labels") if isinstance(lane_data.get("labels"), dict) else {}
+        if lbls.get("blocked"):
+            blocked_labels.append(str(lbls["blocked"]))
+        if lbls.get("needs"):
+            audit_labels[str(lane_id)] = str(lbls["needs"])
+    blocked_jq = " or ".join(f".name=={json.dumps(lbl)}" for lbl in sorted(set(blocked_labels))) or "false"
+    local_mac_builders = tuple(b for b in builders if b in ("codex", "claude", "devin")) or ("codex", "claude")
+    replacements = {
+        "__LANE_MAC_RUNNER_ALLOWED_CASE__": "|".join(local_mac_builders),
+        "__LANE_MAC_RUNNER_BUILDER_LABELS_JSON__": shlex.quote(json.dumps(builder_labels, separators=(",", ":"), sort_keys=True)),
+        "__LANE_MAC_RUNNER_BRANCH_PREFIXES_JSON__": shlex.quote(json.dumps(branch_prefixes, separators=(",", ":"), sort_keys=True)),
+        "__LANE_MAC_RUNNER_BRANCH_POLICY_JSON__": shlex.quote(json.dumps(branch_policy.configured_policies(cfg), separators=(",", ":"), sort_keys=True)),
+        "__LANE_MAC_RUNNER_PROVENANCE_LABELS_JSON__": shlex.quote(json.dumps(raw_labels, separators=(",", ":"), sort_keys=True)),
+        "__LANE_MAC_RUNNER_BUILDER_AUTHORS_JSON__": shlex.quote(json.dumps(raw_authors, separators=(",", ":"), sort_keys=True)),
+        "__LANE_MAC_RUNNER_TRUSTED_AUTHORS__": shlex.quote(""),
+        "__LANE_MAC_RUNNER_AUDIT_LABELS_JSON__": shlex.quote(json.dumps(audit_labels, separators=(",", ":"), sort_keys=True)),
+        "__LANE_MAC_RUNNER_BLOCKED_LABELS_JQ__": shlex.quote(blocked_jq),
+        "__BUILD_LOOP_READY_LABEL_SH__": shlex.quote(ready_label),
+        "__NEEDS_OWNER_LABEL_SH__": shlex.quote(owner_label),
+        "__LANE_MAC_RUNNER_OWNER_LABELS_JSON__": shlex.quote(json.dumps([owner_label], separators=(",", ":"))),
+    }
+    text = template
+    for key, val in replacements.items():
+        text = text.replace(key, val)
+    return text
+
+
+def _write_mac_runner(output_dir: Path, cfg: dict, *, builders: tuple[str, ...] = ("codex", "claude", "cursor")) -> Path:
+    runner = output_dir / "tools/lanes/run_mac_lane.sh"
+    runner.parent.mkdir(parents=True, exist_ok=True)
+    runner.write_text(_render_mac_runner(cfg, builders=builders), encoding="utf-8")
+    runner.chmod(0o755)
+    lanes_docs = output_dir / "docs/lanes"
+    if not lanes_docs.exists():
+        shutil.copytree(ROOT / "docs/lanes", lanes_docs)
+    return runner
 
 CONFIG_PATH = ROOT / "src/code_mower/templates/code-mower.example.yml"
 JIRA_TEMPLATE = "fix/{issue_key}-{slug}"
@@ -317,16 +417,14 @@ class GeneratedRunnerTests(unittest.TestCase):
             tmp = tempfile.TemporaryDirectory()
             self.addCleanup(tmp.cleanup)
             output_dir = Path(tmp.name) / "generated"
-            code_mower_init.apply_init_plan(_builders_plan(cfg), output_dir)
-            runner = output_dir / "tools/lanes/run_mac_lane.sh"
+            runner = _write_mac_runner(output_dir, cfg)
             return runner, runner.read_text(encoding="utf-8")
         key = json.dumps(cfg, sort_keys=True)
         with self._gen_lock:
             cached = self._gen_cache.get(key)
             if cached is None:
                 output_dir = Path(self._gen_tmp.name) / f"generated-{len(self._gen_cache)}"
-                code_mower_init.apply_init_plan(_builders_plan(cfg), output_dir)
-                runner = output_dir / "tools/lanes/run_mac_lane.sh"
+                runner = _write_mac_runner(output_dir, cfg)
                 cached = (runner, runner.read_text(encoding="utf-8"))
                 self._gen_cache[key] = cached
             return cached

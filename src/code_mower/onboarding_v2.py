@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from . import __version__, agent_rules, policy_spec
+from . import policy_spec
 from .policy_profiles import POLICY_PROFILE_NAMES, POLICY_PROFILES, resolve_policy_profile
 
 ZERO_WORKFLOW_OBSOLETE_WORKFLOWS: frozenset[str] = frozenset({
@@ -88,9 +88,12 @@ def detect_repo_environment(
                 thin.append(path.relative_to(root).as_posix())
         managed = set(legacy + thin)
         ci = tuple(path for path in _discover_pr_ci_workflows(root, return_paths=True) if path not in managed)
+    has_git = any((parent / ".git").exists() for parent in (root, *root.parents))
     return RepoEnvironment(
-        repo_root=str(root), repo_slug=_detect_github_repo_slug(root, git_bin=git_bin),
-        default_branch=_default_branch(root, git_bin), ci_workflows=ci,
+        repo_root=str(root),
+        repo_slug=_detect_github_repo_slug(root, git_bin=git_bin) if has_git else "",
+        default_branch=_default_branch(root, git_bin) if has_git else "main",
+        ci_workflows=ci,
         available_clis=tuple(name for name in ("gh", "codex", "claude", "agy") if which(name)),
         has_legacy_config=not config.is_symlink() and config.is_file(),
         has_policy_yml=not policy.parent.is_symlink() and not policy.is_symlink() and policy.is_file(),
@@ -122,21 +125,14 @@ def build_zero_guesswork_plan(
         raise ValueError("env must be a RepoEnvironment")
     profile = resolve_policy_profile(default=preset)
     mode = workflow_mode.strip().lower() if isinstance(workflow_mode, str) else ""
-    if mode not in ("zero_workflow", "thin"):
-        raise ValueError("workflow_mode must be zero_workflow or thin")
+    if mode != "zero_workflow":
+        raise ValueError("workflow_mode must be zero_workflow")
     policy = policy_spec.render_policy_yml(
         preset=profile.name, p2_round_limit=None if profile.name == "solo" else 6, gate_publisher="cloud_app",
     )
-    writes = ()
+    writes: tuple[tuple[str, str], ...] = ()
     prune = set(env.legacy_workflows).union(env.thin_workflows)
     commit = f"Commit {policy_spec.POLICY_SPEC_PATH}"
-    if mode == "thin":
-        caller = agent_rules.render_thin_gate_caller_workflow(
-            reusable_ref=f"v{__version__}", policy_profile=profile.name, gate_publisher="cloud_app",
-        )
-        prune.discard(agent_rules.THIN_WORKFLOW_RELPATH)
-        writes = ((agent_rules.THIN_WORKFLOW_RELPATH, caller),)
-        commit += f" and add {agent_rules.THIN_WORKFLOW_RELPATH}"
     if prune:
         commit += " and prune obsolete workflows"
     return ZeroGuessworkPlan(

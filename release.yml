@@ -72,7 +72,6 @@ required_modules:
   - replay.py
   - calibration_benchmark.py
   - calibration_suite.py
-  - cloud_audit_lane.py
   - pr_budget.py
   - operator_store.py
   - operator_store_ops.py
@@ -103,11 +102,6 @@ required_modules:
   - slack_readiness.py
   - supervisor_contract_v2.py
   - templates/slack/hosted-app-manifest.json
-  - templates/upgrade_workflow_baselines.json
-  - templates/workflows/code-mower-thin.yml.j2
-  - templates/workflows/code-mower-pr-ops-caller.yml.j2
-  - templates/workflows/code-mower-agent-pr-labeler.yml.j2
-  - templates/workflows/cloud-audit-ubuntu.yml.j2
 required_docs:
   - docs/v230-release-notes.md
   - docs/v230-qualification.md

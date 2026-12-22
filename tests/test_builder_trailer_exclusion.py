@@ -2,12 +2,8 @@
 from __future__ import annotations
 
 import json
-import os
-import shlex
 import subprocess
-import sys
 import tempfile
-import textwrap
 import unittest
 from pathlib import Path
 
@@ -19,7 +15,6 @@ from code_mower.builder_lineage import (
 )
 from code_mower.provider_runners.lineage import acquire
 from lineage_consumer_fixtures import HEAD, REPO, complete_pr, git, pinned_repo, policy
-from tests.legacy_config_fixtures import materialize_workflows
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -146,84 +141,6 @@ class BuilderTrailerExclusionTests(unittest.TestCase):
         ):
             with self.assertRaises(ContractError):
                 lineage_commit_messages(lambda p, _s, bp=bad_page: bp if p == 1 else [], expected_head_sha=HEAD)
-
-        lanes = [{"id": lane, "author_lane": lane, "done": f"{lane}-audit-done",
-                  "blocked": f"{lane}-audit-blocked", "bot_authors": f"{lane}-audit-bot"}
-                 for lane in ("codex", "claude")]
-        codex_pass = {"user": {"login": "codex-audit-bot"},
-                      "body": f"Head SHA: `{HEAD}`\n<!-- CODEX_AUDIT_STATE: codex-audit-done -->"}
-        marker = 'python3 - "${labels_file}" "${comments_file}" "${events_file}" "${pr_file}" "${audit_runs_file}" <<\'PY\'\n'
-        mat_tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(mat_tmp.cleanup)
-        rendered_gate = materialize_workflows(Path(mat_tmp.name)) / ".github/workflows/code-mower-gate.yml"
-        for source in (rendered_gate,
-                       ROOT / "src/code_mower/templates/workflows/code-mower-gate.yml.j2"):
-            script = textwrap.dedent(source.read_text(encoding="utf-8").split(marker, 1)[1].split("\n          PY", 1)[0])
-            with tempfile.TemporaryDirectory() as tmp:
-                tmp_path = Path(tmp)
-                pr = complete_pr(branch="iter/fix-1", labels=["codex-audit-done"])
-                paths = []
-                for name, data in (("labels", pr["labels"]), ("comments", [[codex_pass]]),
-                                   ("events", []), ("pr", pr), ("runs", [])):
-                    p = tmp_path / f"{name}.json"
-                    p.write_text(json.dumps(data), encoding="utf-8")
-                    paths.append(str(p))
-                base_env = os.environ | {
-                    "PYTHONPATH": str(ROOT / "src"),
-                    "CODE_MOWER_AUTHOR_EXCLUSION_JSON": json.dumps(self.identity.to_mapping()),
-                    "CODE_MOWER_GATE_LANES_JSON": json.dumps(lanes), "CODE_MOWER_DECISION_AUTHORITIES": "",
-                    "HEAD_SHA": HEAD, "PR_NUMBER": "42", "GITHUB_REPOSITORY": REPO,
-                    "CODE_MOWER_OWNER_LOGIN": "", "CODE_MOWER_OWNER_LOGIN_OVERRIDE": "",
-                    "CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE": "",
-                }
-                for commits_payload, extra, expected_state, expected_text in (
-                    (["Fix\n\nCODE_MOWER_BUILDER:claude"], {}, "success", "passed"),
-                    (["C1\n\nCODE_MOWER_BUILDER:claude", "C2\n\nCODE_MOWER_BUILDER:codex"], {}, "failure", "identity_branch_conflict"),
-                    ({"code": "bounded_commit_messages", "message": "PR commits truncated"}, {}, "failure", "PR commits truncated"),
-                    (None, {"GITHUB_ACTIONS": "true"}, "failure", "missing"),
-                ):
-                    env = dict(base_env) | extra
-                    if commits_payload is not None:
-                        cpath = tmp_path / "commits.json"
-                        cpath.write_text(json.dumps(commits_payload), encoding="utf-8")
-                        env["COMMITS_FILE"] = str(cpath)
-                    else:
-                        env.pop("COMMITS_FILE", None)
-                    res = subprocess.run([sys.executable, "-c", script, *paths], env=env, capture_output=True, text=True, timeout=15)
-                    self.assertEqual(res.returncode, 0, res.stderr)
-                    out = {k: shlex.split(v)[0] for line in res.stdout.splitlines() if "=" in line for k, v in (line.split("=", 1),) if v}
-                    self.assertEqual(out["gate_state"], expected_state, out)
-                    self.assertIn(expected_text, out["gate_description"])
-
-                # When exclusion is disabled, >250 commits / missing COMMITS_FILE must not fail the gate.
-                disabled_pr = complete_pr(branch="iter/fix-1", labels=["codex-audit-done", "claude-audit-done"])
-                claude_pass = {"user": {"login": "claude-audit-bot"},
-                               "body": f"Head SHA: `{HEAD}`\n<!-- CLAUDE_AUDIT_STATE: claude-audit-done -->"}
-                disabled_paths = []
-                for name, data in (("labels", disabled_pr["labels"]), ("comments", [[codex_pass, claude_pass]]),
-                                   ("events", []), ("pr", disabled_pr), ("runs", [])):
-                    p = tmp_path / f"disabled-{name}.json"
-                    p.write_text(json.dumps(data), encoding="utf-8")
-                    disabled_paths.append(str(p))
-                disabled_env = dict(base_env) | {
-                    "CODE_MOWER_AUTHOR_EXCLUSION_JSON": json.dumps({"enabled": False}),
-                    "GITHUB_ACTIONS": "true",
-                }
-                for commits_payload in (
-                    {"code": "bounded_commit_messages", "message": "PR commit count invalid or exceeds bounded trailer limit"},
-                    None,
-                ):
-                    env = dict(disabled_env)
-                    if commits_payload is not None:
-                        cpath = tmp_path / "disabled-commits.json"
-                        cpath.write_text(json.dumps(commits_payload), encoding="utf-8")
-                        env["COMMITS_FILE"] = str(cpath)
-                    else:
-                        env.pop("COMMITS_FILE", None)
-                    res = subprocess.run([sys.executable, "-c", script, *disabled_paths], env=env, capture_output=True, text=True, timeout=15)
-                    self.assertEqual(res.returncode, 0, res.stderr)
-                    out = {k: shlex.split(v)[0] for line in res.stdout.splitlines() if "=" in line for k, v in (line.split("=", 1),) if v}
-                    self.assertEqual(out["gate_state"], "success", out)
 
     def test_disabled_exclusion_skips_commit_lookup_in_status_and_acquire(self) -> None:
         from test_controller import _config

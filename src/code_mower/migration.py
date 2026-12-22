@@ -883,51 +883,23 @@ def render_setup_drift_report(
         if config is not None or (repo_path / "code-mower.yml").is_file()
         else "packaged_starter"
     )
-    builder_lanes = code_mower_init._parse_builder_lanes(builders) if builders else ()
-    loaded_config, added_repos = code_mower_init.config_with_added_repositories(
-        code_mower_init.load_config(config_path),
-        tuple(add_repositories),
+    loaded_config = code_mower_init.load_config(config_path)
+    profiles_map = loaded_config.get("profiles") if isinstance(loaded_config, Mapping) else {}
+    effective_profile = profile or (
+        "recommended"
+        if isinstance(profiles_map, Mapping) and "recommended" in profiles_map
+        else (next(iter(profiles_map)) if isinstance(profiles_map, Mapping) and profiles_map else "recommended")
     )
-    reusable_gate_ref: str | None = None
-    from code_mower.agent_rules import detect_thin_gate_caller_in_repo
+    builder_lanes = tuple(item.strip() for item in builders.split(",") if item.strip()) if builders else ()
+    added_repos = tuple(add_repositories)
+    from code_mower import agent_rules as cm_agent_rules
+    from code_mower import policy_spec
 
-    try:
-        detected = detect_thin_gate_caller_in_repo(repo_path)
-    except ValueError as exc:
-        raise code_mower_init.ConfigError(str(exc)) from None
-    effective_profile = code_mower_init._resolve_effective_profile_id(loaded_config, profile, detected)
-    if detected is not None:
-        profiles_map = loaded_config.get("profiles") if isinstance(loaded_config, Mapping) else None
-        lanes_map = loaded_config.get("lanes") if isinstance(loaded_config, Mapping) else None
-        selected_prof = profiles_map.get(effective_profile) if isinstance(profiles_map, Mapping) else None
-        selected_lane_ids = selected_prof.get("lanes", []) if isinstance(selected_prof, Mapping) else []
-        has_merge_authority = isinstance(lanes_map, Mapping) and any(
-            isinstance(lanes_map.get(lid), Mapping) and lanes_map[lid].get("merge_authority")
-            for lid in selected_lane_ids
-        )
-        if has_merge_authority:
-            reusable_gate_ref = str(detected["reusable_gate_ref"])
-    extra_plan_kwargs: dict[str, Any] = (
-        {"reusable_gate_ref": reusable_gate_ref}
-        if reusable_gate_ref is not None
-        else {}
-    )
-    plan = code_mower_init.render_init_plan(
-        loaded_config,
-        profile_id=effective_profile,
-        config_path=str(config_path),
-        add_repositories=added_repos,
-        builders=builder_lanes,
-        repo_root=repo_path,
-        source_kind=source_kind,
-        include_agent_rules=include_agent_rules,
-        **extra_plan_kwargs,
-    )
-    generated = _generated_setup_files_from_plan(
-        plan,
-        source_root=code_mower_init._repo_root().resolve(),
-        code_mower_init=code_mower_init,
-    )
+    generated: dict[str, str | None] = {
+        policy_spec.POLICY_SPEC_PATH: policy_spec.render_policy_yml(preset="team", gate_publisher="cloud_app"),
+    }
+    if include_agent_rules:
+        generated[cm_agent_rules.AGENT_RULES_PATH] = cm_agent_rules.render_agent_rules_markdown()
     tracked, tracked_available = _git_tracked_files(repo_path)
     files = _classify_setup_drift(
         repo_path=repo_path,

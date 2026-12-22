@@ -56,8 +56,6 @@ REHEARSAL_CHECKS = (
 CANARY_EQUIVALENCE_ALLOWED_WHEEL_CHANGES = frozenset({
     "code_mower/audit_publication.py",
     "code_mower/release_readiness.py",
-    "code_mower/templates/workflows/local-audit-publication.yml.j2",
-    "code_mower/templates/workflows/trailer-comment-labeler.yml.j2",
     *(f"code_mower-{VERSION}.data/data/share/code-mower/docs/{doc}" for doc in DOCS),
     f"code_mower-{VERSION}.dist-info/METADATA",
     f"code_mower-{VERSION}.dist-info/RECORD",

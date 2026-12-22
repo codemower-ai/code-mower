@@ -14,7 +14,7 @@ from unittest import mock
 
 import yaml
 
-from code_mower import agent_rules, agent_setup, audit_findings, audit_labeler_lib, audit_publication, builder_lineage, init, preflight
+from code_mower import agent_rules, agent_setup, audit_findings, audit_labeler_lib, audit_publication, builder_lineage, preflight
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "scripts") not in sys.path:
@@ -125,7 +125,7 @@ class CompanionBotsContractTests(unittest.TestCase):
                 self.assertIsNone(re.search(r"\bbuilder:grok\b(?!-bot)", combined))
                 self.assertNotIn("separate builder identity", readme.lower())
                 self.assertNotIn("code-mower upgrade --replace-workflows", readme.lower())
-                for dedup_tok in ("fix_round_mentions", init.FIX_ROUND_DISPATCH_WORKFLOW_PATH, "DISPATCH_TOKEN", "obsolete workflows", "builder:cursor", "no other `fix_round_mentions` rules remain", "narrow only the cursor rule's label aliases", "skip/exclude prs carrying `builder:grok-bot` in the cursor rule even when `builder:cursor`", "restore **only** `.github/workflows/code-mower-fix-round-dispatch.yml` to its managed baseline", "do not run `--replace-workflows`", "run plain `code-mower upgrade`", "docs/upgrade-existing-repo.md", "actionlint"):
+                for dedup_tok in ("fix_round_mentions", ".github/workflows/code-mower-fix-round-dispatch.yml", "DISPATCH_TOKEN", "obsolete workflows", "builder:cursor", "no other `fix_round_mentions` rules remain", "narrow only the cursor rule's label aliases", "skip/exclude prs carrying `builder:grok-bot` in the cursor rule even when `builder:cursor`", "restore **only** `.github/workflows/code-mower-fix-round-dispatch.yml` to its managed baseline", "do not run `--replace-workflows`", "run plain `code-mower upgrade`", "docs/upgrade-existing-repo.md", "actionlint"):
                     self.assertIn(dedup_tok.lower(), readme.lower(), f"grok README missing duplicate-dispatch note {dedup_tok!r}")
             for token in (
                 "needs-claude-audit", "needs-codex-audit", "--lane auto", "--lane claude", "--lane codex",

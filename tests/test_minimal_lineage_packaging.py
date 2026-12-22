@@ -2,13 +2,13 @@
 import ast
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 
-from code_mower import init, package
-from code_mower.config import load_config
+from code_mower import package
 from minimal_lineage_fixtures import episode, identity_mapping, target
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,12 +49,11 @@ class PackagingTests(unittest.TestCase):
         self.assertIn("tools/builder_lineage.py", targets)
 
     def test_init_materialized_helper_import_parse_resolve_without_package_or_repo(self):
-        config = load_config(ROOT / "src/code_mower/templates/code-mower.example.yml")
-        plan = init.render_init_plan(config, package_mode=True, repo_root=ROOT)
         with tempfile.TemporaryDirectory(dir=ROOT) as scratch:
             output = Path(scratch) / "product"
-            init.apply_init_plan(plan, output, source_root=ROOT)
+            (output / "tools").mkdir(parents=True)
             helper = output / "tools/builder_lineage.py"
+            shutil.copy2(ROOT / "tools/builder_lineage.py", helper)
             self.assertEqual(helper.read_bytes(), (ROOT / "src/code_mower/builder_lineage.py").read_bytes())
             fixture = dict(target=dict(repo=target().repo, pr_number=target().pr_number,
                                        branch=target().branch, head_sha=target().head_sha),

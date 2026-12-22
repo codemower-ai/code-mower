@@ -16,11 +16,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from test_branch_policy import _ParallelClassSuite, _map_parallel
+from test_branch_policy import _ParallelClassSuite, _map_parallel, _write_mac_runner
 
 from code_mower import builder_runs as code_mower_builder_runs
 from code_mower import config as code_mower_config
-from code_mower import init as code_mower_init
 from code_mower import lane_status
 
 
@@ -29,19 +28,9 @@ CONFIG_PATH = ROOT / "src/code_mower/templates/code-mower.example.yml"
 _BASE_CONFIG = code_mower_config.load_config(CONFIG_PATH)
 
 
-def _devin_builders_plan(config: dict | None = None):
-    cfg = config or copy.deepcopy(_BASE_CONFIG)
-    return code_mower_init.render_init_plan(
-        cfg,
-        package_mode=True,
-        package_command="code-mower",
-        builders=code_mower_init._parse_builder_lanes("codex,claude,devin"),
-    )
-
-
 def _generate(output_dir: Path, config: dict | None = None) -> None:
-    plan = _devin_builders_plan(config)
-    code_mower_init.apply_init_plan(plan, output_dir)
+    cfg = config or copy.deepcopy(_BASE_CONFIG)
+    _write_mac_runner(output_dir, cfg, builders=("codex", "claude", "devin"))
 
 
 _RUNNER_GIT_BOUNDARY_GUARD = (
@@ -163,33 +152,11 @@ printf 'fake devin completed\\n'
 
 class DevinBuilderLaneConfigGenerationTests(unittest.TestCase):
     def test_devin_builder_generates_mac_runner_support(self) -> None:
-        plan = _devin_builders_plan()
-
-        self.assertEqual(
-            plan.data["builder_loop"]["builders"], ["codex", "claude", "devin"]
-        )
-        self.assertIn("builder:devin", plan.data["labels"])
-        self.assertIn("dispatched:devin", plan.data["labels"])
-
         with tempfile.TemporaryDirectory() as tmp:
             output_dir = Path(tmp) / "generated"
-            code_mower_init.apply_init_plan(plan, output_dir)
+            _generate(output_dir)
 
-            for rel_path in (
-                "docs/lanes/devin.md",
-                "tools/lanes/run_mac_lane.sh",
-                ".github/workflows/lane-mac-runner.yml",
-            ):
-                self.assertTrue((output_dir / rel_path).is_file(), rel_path)
-
-            devin_doc = (output_dir / "docs/lanes/devin.md").read_text(
-                encoding="utf-8"
-            )
-            self.assertIn("builder:devin", devin_doc)
-            self.assertIn("--export", devin_doc)
-            self.assertNotIn("__BUILDER_LABEL__", devin_doc)
-            self.assertNotIn("__NEEDS_OWNER_LABEL__", devin_doc)
-
+            self.assertTrue((output_dir / "tools/lanes/run_mac_lane.sh").is_file())
             runner_text = (output_dir / "tools/lanes/run_mac_lane.sh").read_text(
                 encoding="utf-8"
             )

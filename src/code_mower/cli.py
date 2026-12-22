@@ -50,7 +50,6 @@ from . import builder_runs as code_mower_builder_runs
 from . import checks as code_mower_checks
 from . import claude_audit_pr
 from . import claude_cli_bounce
-from . import clear_stale
 from . import companion as code_mower_companion
 from . import coderabbit_cli_audit_pr
 from . import devin_cli_audit_pr
@@ -90,8 +89,6 @@ from . import self_update as code_mower_self_update
 from . import session as code_mower_session
 from . import smoke as code_mower_smoke
 from . import stats as code_mower_stats
-from . import saas_reviewer_labeler
-from . import trailer_comment_labeler
 from . import upgrade as code_mower_upgrade
 from . import work_orders as code_mower_work_orders
 from . import worker_service as code_mower_worker_service
@@ -460,7 +457,6 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
     "calibration": "Create corpora, dispositions, policy, and value reports.",
     "claude-audit": "Run a Claude structured audit lane.",
     "claude-bounce": "Diagnose and retry Claude CLI auth with a clean subprocess env.",
-    "clear-stale": "Clear stale terminal audit labels after a PR head changes.",
     "checks": "Detect and run a repository's native lint/test/build surface.",
     "cloud": "Export or upload sanitized benchmark metadata.",
     "companion": "Scaffold or drift-check companion bot instructions (Devin Bot, Grok Bot).",
@@ -483,7 +479,7 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
     "github-app": "Run DB-free GitHub App polling/webhook reconciliation and profile checks.",
     "grok-build": "Run a Grok Build informational audit lane.",
     "hermes-cli": "Run a Hermes CLI structured audit lane.",
-    "init": "Initialize .code-mower/policy.yml (v2 default; --legacy-v1 for v1 workflows).",
+    "init": "Initialize zero-workflow .code-mower/policy.yml.",
     "lane-delivery": "Validate local builder lane delivery, handoff, and cleanup.",
     "lanes": "Show active PR lanes, gate state, local boards, and next action.",
     "local-llm": "Probe and run local OpenAI-compatible model lanes.",
@@ -504,12 +500,10 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
     "replay": "Run read-only local retroactive PR replay on recent commits.",
     "reviewer-metrics": "Compute reviewer metrics and value reports.",
     "runners": "Inspect, upgrade, and onboard self-hosted audit runners.",
-    "saas-reviewer-labeler": "Apply labels from hosted reviewer comments.",
     "self-update": "Check for or install updates to the packaged code-mower CLI.",
     "smoke": "Verify end-to-end red -> fixed -> green seeded-defect gate enforcement.",
     "stats": "Report privacy-safe repository ROI telemetry (latency, round-1 pass, P0/P1 caught, 14d reverts).",
     "telemetry": "Inspect benchmark telemetry/event helpers.",
-    "trailer-comment-labeler": "Apply labels from structured audit trailers.",
     "tracker": "Plan or apply guarded, idempotent Jira Cloud work-tracker mutations.",
     "upgrade": "Upgrade managed workflows in place while preserving repository settings.",
     "work-order": "Draft implementation work orders and builder experiment seeds.",
@@ -573,37 +567,7 @@ def _make_optional_integration_handler(cmd: str) -> CommandHandler:
 def _init_main(argv: list[str]) -> int:
     if argv[:1] == ["project-context"]:
         return code_mower_work_orders.project_context_main(["init", *argv[1:]])
-    options_with_values = {
-        "--preset", "--profile", "--output-dir", "--with", "--builders", "--repo", "--add-repo",
-        "--actionlint-bin", "--reusable-gate-ref", "--set-transport", "--tracker",
-        "--context-connection", "--cloud-package-spec",
-    }
-    if (
-        argv[:1] == ["auth"]
-        or _has_flag(argv, "-h")
-        or _has_flag(argv, "--help")
-        or _has_flag(argv, "--easy")
-        or _has_flag(argv, "--packaged-starter")
-        or _has_flag(argv, "--v2")
-        or _has_flag(argv, "--zero-workflow")
-        or _has_flag(argv, "--thin")
-        or _has_option(argv, "--preset")
-        or _has_positional_config(argv, options_with_values)
-    ):
-        return code_mower_init.main(argv)
-    # In a fresh checkout without code-mower.yml, pass argv directly so bare
-    # `code-mower init` defaults to v2 `.code-mower/policy.yml` and legacy v1
-    # flags render from the packaged starter instead of failing on a missing
-    # file. A tracked root code-mower.yml always wins unless v2 is requested.
-    if not code_mower_init.root_adoption_config_present():
-        return code_mower_init.main(argv)
-    return code_mower_init.main(
-        _default_config_args(
-            argv,
-            default_config="code-mower.yml",
-            options_with_values=options_with_values,
-        )
-    )
+    return code_mower_init.main(argv)
 
 
 def _package_main(argv: list[str]) -> int:
@@ -712,7 +676,6 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "calibration": _make_optional_integration_handler("calibration"),
     "claude-audit": claude_audit_pr.main,
     "claude-bounce": claude_cli_bounce.main,
-    "clear-stale": clear_stale.main,
     "checks": code_mower_checks.main,
     "cloud": _make_optional_integration_handler("cloud"),
     "companion": code_mower_companion.main,
@@ -756,14 +719,12 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "replay": code_mower_replay.main,
     "reviewer-metrics": _make_optional_integration_handler("reviewer-metrics"),
     "runners": code_mower_runners.main,
-    "saas-reviewer-labeler": saas_reviewer_labeler.main,
     "self-update": code_mower_self_update.main,
     "session": code_mower_session.main,
     "slack": _make_optional_integration_handler("slack"),
     "smoke": code_mower_smoke.main,
     "stats": code_mower_stats.main,
     "telemetry": _make_optional_integration_handler("telemetry"),
-    "trailer-comment-labeler": trailer_comment_labeler.main,
     "tracker": _make_optional_integration_handler("tracker"),
     "upgrade": code_mower_upgrade.main,
     "work-order": code_mower_work_orders.work_order_main,

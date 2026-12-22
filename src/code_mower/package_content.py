@@ -52,7 +52,7 @@ def _pyproject_text(package_name: str, *, version: str) -> str:
             'where = ["src"]',
             "",
             "[tool.setuptools.package-data]",
-            'code_mower = ["*.json", "templates/**/*.json", "templates/**/*.md", "templates/**/*.yml", "templates/**/*.yaml", "templates/**/*.j2", "templates/lanes/*", "templates/product-support/*"]',
+            'code_mower = ["*.json", "templates/**/*.json", "templates/**/*.md", "templates/**/*.yml", "templates/**/*.yaml", "templates/lanes/*"]',
             "",
             "[tool.setuptools.data-files]",
             '"share/code-mower/integrations/devin-bot" = ["integrations/devin-bot/playbook.md"]',
@@ -117,10 +117,8 @@ def cli_commands(version: str) -> tuple[str, ...]:
     return (
         "code-mower config validate code-mower.yml",
         "code-mower config plan code-mower.yml --json",
-        "code-mower init --easy",
-        "code-mower init --easy --apply --output-dir .code-mower.generated",
-        "code-mower init --builders codex,claude,cursor --dry-run",
-        "code-mower init --builders codex,claude,cursor --apply --output-dir .code-mower.generated",
+        "code-mower init --dry-run",
+        "code-mower init --apply",
         "code-mower next-steps --profile recommended",
         "code-mower next-steps --profile recommended --json",
         "code-mower lanes status --repo owner/repo --json",
@@ -138,10 +136,7 @@ def cli_commands(version: str) -> tuple[str, ...]:
         "code-mower doctor --profile privacy --probe-runtime --json",
         "code-mower checks detect --json",
         "code-mower checks run --dry-run --json",
-        "code-mower init --profile recommended --dry-run",
-        "code-mower init --profile recommended --apply --output-dir .code-mower.generated",
         "code-mower merge-plan owner/repo#123 --json",
-        "code-mower clear-stale --lane devin --repo owner/repo --pr 123 --json",
         "code-mower migration wrapper-rehearsal --repo-path /path/to/product-repo --json",
         (
             "code-mower migration package-install-rehearsal "

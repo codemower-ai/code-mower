@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import dataclasses
 import json
 import os
@@ -15,8 +14,6 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from code_mower import config as code_mower_config
-from code_mower import init as code_mower_init
 from code_mower import package as code_mower_package
 from code_mower import code_mower_telemetry
 from code_mower.doctor_checks import check_lane_runtime, check_adoption_campaign_readiness
@@ -180,12 +177,6 @@ class TestDevinRegistryContract(unittest.TestCase):
         self.assertEqual(code_mower_telemetry._lane_provider("devin-audit"), "devin")
         self.assertEqual(code_mower_telemetry._lane_provider("devin-cloud-audit"), "devin")
         self.assertEqual(code_mower_telemetry._lane_provider("devin-cli-audit"), "devin_cli")
-
-    def test_builder_aliases_map_devin_variants_to_devin(self) -> None:
-        self.assertEqual(code_mower_init._canonical_builder_lane("devin"), "devin")
-        self.assertEqual(code_mower_init._canonical_builder_lane("devin-cloud"), "devin")
-        self.assertEqual(code_mower_init._canonical_builder_lane("devin_cli"), "devin")
-        self.assertEqual(code_mower_init._canonical_builder_lane("devin-cli"), "devin")
 
     def test_devin_cloud_resolves_to_canonical_devin_lane(self) -> None:
         provider, lane = resolve_provider_lane("devin_cloud")
@@ -649,75 +640,6 @@ class TestDevinProvenance(_DevinTempDirTestCase):
         self.assertTrue(detail["model_known"])
         self.assertNotIn("path", detail)
         self.assertEqual(detail["path_basename"], "devin")
-
-class TestDevinInitContract(unittest.TestCase):
-    def _devin_cli_profile(self) -> dict[str, Any]:
-        config = copy.deepcopy(
-            code_mower_config.load_config(
-                Path(__file__).resolve().parents[1]
-                / "src"
-                / "code_mower"
-                / "templates"
-                / "code-mower.example.yml"
-            )
-        )
-        config["lanes"]["devin_cli"] = _lane_config("devin_cli")
-        config["profiles"]["devin_cli_only"] = {
-            "description": "test devin_cli local audit selection",
-            "lanes": ["devin_cli"],
-        }
-        return config
-
-    def test_devin_cli_init_generates_local_audit_workflow(self) -> None:
-        config = self._devin_cli_profile()
-        plan = code_mower_init.render_init_plan(
-            config,
-            profile_id="devin_cli_only",
-            package_mode=True,
-            package_command="code-mower",
-        )
-
-        audit_files = [
-            entry
-            for entry in plan.data["generated_files"]
-            if entry["path"] == ".github/workflows/local-cli-audit.yml"
-        ]
-        self.assertEqual(len(audit_files), 1)
-        local_audit = audit_files[0]
-        lanes = json.loads(local_audit["local_audit_lanes_json"])
-        lane_names = {lane["lane"] for lane in lanes}
-        self.assertIn("devin_cli", lane_names)
-
-    def test_codex_claude_init_still_generates_local_audit_workflow(self) -> None:
-        config = copy.deepcopy(
-            code_mower_config.load_config(
-                Path(__file__).resolve().parents[1]
-                / "src"
-                / "code_mower"
-                / "templates"
-                / "code-mower.example.yml"
-            )
-        )
-        plan = code_mower_init.render_init_plan(
-            config,
-            profile_id="recommended",
-            package_mode=True,
-            package_command="code-mower",
-        )
-
-        audit_files = [
-            entry
-            for entry in plan.data["generated_files"]
-            if entry["path"] == ".github/workflows/local-cli-audit.yml"
-        ]
-        self.assertEqual(len(audit_files), 1)
-        local_audit = audit_files[0]
-        lanes = json.loads(local_audit["local_audit_lanes_json"])
-        lane_names = {lane["lane"] for lane in lanes}
-        self.assertIn("claude", lane_names)
-        self.assertIn("codex", lane_names)
-        self.assertNotIn("devin_cli", lane_names)
-
 
 class TestDevinHostedDoctor(unittest.TestCase):
     def test_devin_cloud_alias_runs_hosted_devin_readiness(self) -> None:

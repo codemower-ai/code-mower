@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 import unittest
 
-from code_mower import audit_labeler_lib, builder_lineage, clear_stale, preflight, vendor_families
+from code_mower import audit_labeler_lib, builder_lineage, preflight, vendor_families
 from code_mower.adapters.cursor_bugbot import CursorBugBotAdapter
 from code_mower.builder_lineage import (
     Chain, ContractError, Episode, Identity, Target,
@@ -197,12 +197,6 @@ class VendorFamiliesTests(unittest.TestCase):
                           Identity({"enabled": True, "labels": {"builder:gemini": "gemini"}}), "human", ["builder:gemini"])
         self.assertFalse(admit(gem_dec, "antigravity"))
         self.assertTrue(admit(gem_dec, "codex"))
-        excluded, reason = clear_stale._evaluate_lineage_exclusion(
-            lane_name="antigravity", repo="owner/repo", issue_number=10, current_head_sha=HEAD,
-            pr_author="human", pr_branch="feat/g", labels=["builder:gemini"], comments=(), commit_messages=(),
-            author_exclusion_config={"enabled": True, "labels": {"builder:gemini": "gemini"}}, lineage_authorities=(), reviewer_accounts=(),
-        )
-        self.assertTrue(excluded and "antigravity lane excluded" in (reason or ""))
 
 
 if __name__ == "__main__":

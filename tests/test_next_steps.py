@@ -11,7 +11,7 @@ from pathlib import Path
 
 import yaml
 
-from code_mower import cli, config, init, next_steps, package
+from code_mower import cli, next_steps, package
 from code_mower.provider_registry import REFERENCE_PROVIDERS
 
 
@@ -32,13 +32,6 @@ class NextStepsTests(unittest.TestCase):
                     self.assertEqual(payload["profiles"][profile]["lanes"], ["codex", "claude_audit"])
             self.assertIn("gitar", payload["profiles"]["saas_research"]["lanes"])
         self.assertFalse(REFERENCE_PROVIDERS["gitar"].enabled_by_default)
-
-    def test_easy_init_does_not_generate_gitar_workflows_labels_or_secrets(self) -> None:
-        plan = init.render_init_plan(config.load_config(STARTER), package_mode=True)
-        self.assertEqual(plan.data["profile"]["lanes"], ["codex", "claude_audit"])
-        self.assertEqual(plan.data["informational_lanes"], [])
-        for key in ("labels", "workflows", "required_secrets", "required_variables"):
-            self.assertNotIn("gitar", json.dumps(plan.data[key]).lower())
 
     def test_default_steps_only_request_selected_peers_and_show_local_status(self) -> None:
         plan = next_steps.build_next_steps(self.templates, repo="team/project", pr="42")
