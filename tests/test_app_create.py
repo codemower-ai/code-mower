@@ -88,7 +88,8 @@ class AppCreateTests(unittest.TestCase):
         ec_pem = "\n".join(["-----" + "BEGIN PRIVATE KEY-----", "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgAAAAAAAAAAAAAAAA", "-----" + "END PRIVATE KEY-----"]) + "\n"
         for bad_p in ("bad", bad_pem, ec_pem):
             self.assertRaisesRegex(app_create.AppCreateError, "PEM", app_create.exchange_manifest_code, "code1", http_post=lambda _u, _h, _t, _p=bad_p: (201, json.dumps({"id": 7, "slug": "s", "pem": _p, "webhook_secret": _FAKE_SECRET}).encode(), None))
-        self.assertRaisesRegex(app_create.AppCreateError, "slug", app_create.exchange_manifest_code, "code1", http_post=lambda _u, _h, _t: (201, json.dumps({"id": 7, "pem": _FAKE_PEM, "webhook_secret": _FAKE_SECRET}).encode(), None))
+        for bad_slug in (None, "a" * 40, "bad slug", "my-app[bot]"):
+            self.assertRaisesRegex(app_create.AppCreateError, "slug", app_create.exchange_manifest_code, "code1", http_post=lambda _u, _h, _t, _s=bad_slug: (201, json.dumps({"id": 7, "slug": _s, "pem": _FAKE_PEM, "webhook_secret": _FAKE_SECRET}).encode(), None))
         self.assertRaisesRegex(app_create.AppCreateError, "positive integer id", app_create.exchange_manifest_code, "code1", http_post=lambda _u, _h, _t: (201, json.dumps({"id": True, "slug": "s", "pem": _FAKE_PEM, "webhook_secret": _FAKE_SECRET}).encode(), None))
 
     def test_apply_loopback_flow_one_time_token_csrf_0600_write_railway_and_redaction(self) -> None:
@@ -133,7 +134,7 @@ class AppCreateTests(unittest.TestCase):
             manifest = app_create.build_manifest(name="Test", webhook_url="https://gate.example.com/webhook", redirect_url="http://127.0.0.1:9999/callback")
             with mock.patch.object(app_create, "_await_manifest_callback", return_value=("code9", manifest, 9999)):
                 rep = app_create.run_app_create(webhook_url="https://gate.example.com/webhook", output=out_path, sync_railway=True, railway_service="cloud-gate", railway_env="production", apply=True, http_post=lambda _u, _h, _t: (201, _conversion_payload(55), None), run=lambda a, **_kw: subprocess.CompletedProcess(a, 0, _RW_DOMAINS, "") if a[:3] == ["railway", "domain", "list"] else (subprocess.CompletedProcess(a, 0, "{}", "") if a[:3] == ["railway", "variable", "list"] else subprocess.CompletedProcess(a, 1, "", "leaked-railway-stderr-secret")), env={}, home=home)
-            self.assertTrue(not rep["ok"] and rep["env_written"] and out_path.exists() and "--retry-railway --force" in rep["remediation"] and "leaked-railway-stderr-secret" not in json.dumps(rep) and _FAKE_SECRET not in json.dumps(rep))
+            self.assertTrue(not rep["ok"] and rep["env_written"] and out_path.exists() and "--retry-railway" in rep["remediation"] and "--force" not in rep["remediation"] and "leaked-railway-stderr-secret" not in json.dumps(rep) and _FAKE_SECRET not in json.dumps(rep))
             # Retry rejects mismatched --webhook-url (bound to saved destination), and reuses saved 0600 env file without creating a second App.
             self.assertRaisesRegex(app_create.AppCreateError, "does not match saved", app_create.run_app_create, webhook_url="https://other.example.com/webhook", output=out_path, force=True, sync_railway=True, retry_railway=True, railway_service="cloud-gate", railway_env="production", apply=True, env={}, home=home)
             retry_calls: list[tuple[list[str], object]] = []
@@ -154,7 +155,7 @@ class AppCreateTests(unittest.TestCase):
                 drift_sets.append(list(a)); return subprocess.CompletedProcess(a, 0, "", "")  # noqa: E702
             with mock.patch.object(app_create, "_await_manifest_callback", return_value=("code9", manifest, 9999)):
                 drift_rep = app_create.run_app_create(webhook_url="https://gate.example.com/webhook", output=home / "drift.env", sync_railway=True, railway_service="cloud-gate", railway_env="production", apply=True, http_post=lambda _u, _h, _t: (201, _conversion_payload(56), None), run=drift_run, env={}, home=home)
-            self.assertTrue(not drift_rep["ok"] and drift_rep["env_written"] and not drift_sets and (home / "drift.env").exists())
+            self.assertTrue(not drift_rep["ok"] and drift_rep["env_written"] and not drift_sets and "--force" not in drift_rep["remediation"] and (home / "drift.env").exists())
             with mock.patch.dict(os.environ, {"HOME": tmp}):
                 with redirect_stdout(out := io.StringIO()): rc = cli.main(["app", "create", "--webhook-url", "https://gate.example.com/webhook", "--json"])  # noqa: E701
                 parsed = json.loads(out.getvalue())

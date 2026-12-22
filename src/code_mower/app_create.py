@@ -28,7 +28,7 @@ _RAILWAY_CONFLICT_KEYS: tuple[str, ...] = (ENV_PRIVATE_KEY_FILE, "CODE_MOWER_GIT
 MANIFEST_BASE_EVENTS: tuple[str, ...] = ("check_run", "check_suite", "issue_comment", "pull_request", "pull_request_review", "status")
 
 _MAX_APP_NAME_LEN, _MAX_PEM_BYTES, _MAX_SECRET_BYTES = 34, 32_768, 4096
-_ORG_RE, _CODE_RE, _SLUG_RE = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\Z"), re.compile(r"\A[A-Za-z0-9._-]{1,256}\Z"), re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}[A-Za-z0-9])?\Z")
+_ORG_RE, _CODE_RE = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\Z"), re.compile(r"\A[A-Za-z0-9._-]{1,256}\Z")
 _PEM_HEADER_RE, _PEM_FOOTER_RE = re.compile(r"\A-----" + r"BEGIN ((?:RSA )?PRIVATE KEY)" + r"-----\Z"), re.compile(r"\A-----" + r"END ((?:RSA )?PRIVATE KEY)" + r"-----\Z")
 _LOCALHOST_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
@@ -61,6 +61,11 @@ def validate_app_name(raw: str) -> str:
 def validate_org(raw: str | None) -> str | None: return None if raw is None else _req(isinstance(raw, str) and raw == raw.strip() and bool(_ORG_RE.fullmatch(raw)), f"invalid --org {raw!r}; expected a GitHub organization login", raw)  # noqa: E704
 def validate_port(raw: int) -> int: return _req(type(raw) is int and 0 <= raw <= 65535, f"invalid --port {raw!r}; expected integer 0..65535", raw)  # noqa: E704
 def validate_conversion_code(raw: str) -> str: return _req(isinstance(raw, str) and raw not in {".", ".."} and bool(_CODE_RE.fullmatch(raw)), "invalid GitHub App manifest conversion code", raw)  # noqa: E704
+def _validate_app_slug(raw: Any) -> str:
+    _req(isinstance(raw, str) and bool(raw) and not any(c.isspace() for c in raw), "GitHub App slug is missing or invalid")
+    lowered = raw.lower()
+    _req(bool(github_app_auth._APP_SLUG_RE.fullmatch(lowered)) and not lowered.endswith("[bot]"), "GitHub App slug does not match Cloud Gate format (1..39 chars [a-z0-9-])")
+    return lowered
 def build_manifest(*, name: str, webhook_url: str, redirect_url: str, profile: str = DEFAULT_PROFILE, allow_checks_write: bool = False, allow_contents_read: bool = False, allow_auto_merge: bool = False) -> dict[str, Any]:
     try: prof = github_app_profiles.get_profile(profile)  # noqa: E701
     except github_app_profiles.PermissionProfileError as exc: raise AppCreateError(str(exc)) from exc  # noqa: E701
@@ -128,17 +133,17 @@ def exchange_manifest_code(code: str, *, http_post: HttpPostFn | None = None, ti
     except (UnicodeDecodeError, ValueError) as exc: raise AppCreateError("GitHub App manifest conversion returned invalid JSON") from exc  # noqa: E701
     _req(isinstance(payload, dict), "GitHub App manifest conversion returned non-object JSON")
     assert isinstance(payload, dict)
-    raw_id, raw_slug = payload.get("id"), payload.get("slug")
+    raw_id = payload.get("id")
     _req(type(raw_id) is int and raw_id > 0, "GitHub App manifest conversion response missing positive integer id")
-    _req(isinstance(raw_slug, str) and bool(_SLUG_RE.fullmatch(raw_slug)), "GitHub App manifest conversion response missing valid slug")
+    app_slug = _validate_app_slug(payload.get("slug"))
     pem, raw_secret = _normalize_pem(payload.get("pem")), payload.get("webhook_secret")
     _req(isinstance(raw_secret, str) and len(raw_secret.encode("utf-8")) <= _MAX_SECRET_BYTES, "GitHub App manifest conversion response missing valid webhook_secret")
     try: webhook_secret = worker._validate_secret_token(raw_secret, ENV_WEBHOOK_SECRET)  # noqa: E701
     except worker.WorkerError as exc: raise AppCreateError(str(exc)) from None  # noqa: E701
-    return {ENV_APP_ID: str(raw_id), ENV_APP_SLUG: raw_slug, ENV_PRIVATE_KEY: pem, ENV_WEBHOOK_SECRET: webhook_secret}, {"app_id": raw_id, "slug": raw_slug, **{k: (payload.get(k) if isinstance(payload.get(k), str) else None) for k in ("name", "html_url")}}
+    return {ENV_APP_ID: str(raw_id), ENV_APP_SLUG: app_slug, ENV_PRIVATE_KEY: pem, ENV_WEBHOOK_SECRET: webhook_secret}, {"app_id": raw_id, "slug": app_slug, **{k: (payload.get(k) if isinstance(payload.get(k), str) else None) for k in ("name", "html_url")}}
 def format_cloud_gate_env(creds: Mapping[str, str], *, allow_insecure_localhost: bool = True) -> bytes:
     app_id = _req(creds[ENV_APP_ID].isdigit() and int(creds[ENV_APP_ID]) > 0, "invalid app id", creds[ENV_APP_ID])
-    app_slug = _req(isinstance(creds.get(ENV_APP_SLUG), str) and bool(_SLUG_RE.fullmatch(creds[ENV_APP_SLUG])), "invalid app slug", creds.get(ENV_APP_SLUG))
+    app_slug = _validate_app_slug(creds.get(ENV_APP_SLUG))
     webhook_url = validate_webhook_url(creds.get(ENV_WEBHOOK_URL, ""), allow_insecure_localhost=allow_insecure_localhost)
     pem_escaped = _normalize_pem(creds[ENV_PRIVATE_KEY]).rstrip("\n").replace("\n", "\\n")
     try: secret_line = worker_service._format_env_line(ENV_WEBHOOK_SECRET, worker._validate_secret_token(creds[ENV_WEBHOOK_SECRET], ENV_WEBHOOK_SECRET))  # noqa: E701
@@ -162,8 +167,9 @@ def load_cloud_gate_env(path: Path, *, allow_insecure_localhost: bool = False) -
             try: parsed[key] = worker._validate_secret_token(runners._parse_strict_shared_env(f"{key}={raw_val}\n".encode(), f"cloud-gate env:{lineno}")[key], ENV_WEBHOOK_SECRET)  # noqa: E701
             except (runners.RunnerError, worker.WorkerError) as exc: raise AppCreateError(str(exc)) from None  # noqa: E701
         elif key == ENV_WEBHOOK_URL: parsed[key] = validate_webhook_url(raw_val, allow_insecure_localhost=allow_insecure_localhost)  # noqa: E701
+        elif key == ENV_APP_SLUG: parsed[key] = _validate_app_slug(raw_val)  # noqa: E701
         else: parsed[key] = raw_val  # noqa: E701
-    _req(set(parsed) == set(SAVED_ENV_KEYS) and parsed[ENV_APP_ID].isdigit() and int(parsed[ENV_APP_ID]) > 0 and bool(_SLUG_RE.fullmatch(parsed[ENV_APP_SLUG])), f"cloud-gate env {path} is missing or has invalid required keys ({', '.join(SAVED_ENV_KEYS)})")
+    _req(set(parsed) == set(SAVED_ENV_KEYS) and parsed[ENV_APP_ID].isdigit() and int(parsed[ENV_APP_ID]) > 0, f"cloud-gate env {path} is missing or has invalid required keys ({', '.join(SAVED_ENV_KEYS)})")
     return parsed
 
 
@@ -249,11 +255,20 @@ def _await_manifest_callback(*, port: int, name: str, webhook_url: str, org: str
         server.shutdown(); thread.join(timeout=2.0); server.server_close()  # noqa: E702
 
 
+def _railway_check_var_present(keys: Sequence[str], *, service: str, environment: str, run: RunFn, env: Mapping[str, str], timeout: float = 15.0) -> tuple[bool, list[str], str | None]:
+    cmd = ["railway", "variable", "list", "--service", service, "--environment", environment, "--json"]
+    try: proc = run(cmd, shell=False, capture_output=True, text=True, check=False, timeout=timeout, stdin=subprocess.DEVNULL, env=dict(env))  # noqa: E701
+    except (OSError, subprocess.SubprocessError) as exc: return False, [], f"railway variable list failed ({type(exc).__name__})"  # noqa: E701
+    if proc.returncode != 0: return False, [], f"railway variable list failed for service {service!r} in environment {environment!r} (exit {proc.returncode})"  # noqa: E701
+    try: parsed = json.loads(proc.stdout or "")  # noqa: E701
+    except ValueError: return False, [], f"railway variable list returned invalid JSON for service {service!r}"  # noqa: E701
+    if not isinstance(parsed, Mapping) or not all(isinstance(k, str) and (v is None or isinstance(v, str)) for k, v in parsed.items()): return False, [], f"railway variable list returned unexpected JSON schema for service {service!r}"  # noqa: E701
+    return True, [k for k in keys if k in parsed], None
 def _verify_railway_target(webhook_url: str, *, service: str, environment: str, force: bool, run: RunFn, env: Mapping[str, str]) -> tuple[bool, str | None, str | None]:
     dom_ok, dom_detail = worker_service._verify_railway_service_matches_url(webhook_url, service=service, environment=environment, run=run, env=env)
     if not dom_ok: return False, None, f"refusing --sync-railway: {dom_detail}"  # noqa: E701
     check_keys = (*CREDENTIAL_ENV_KEYS, *_RAILWAY_CONFLICT_KEYS) if not force else _RAILWAY_CONFLICT_KEYS
-    vars_ok, existing_vars, vars_err = worker_service._railway_check_var_present(check_keys, service=service, environment=environment, run=run, env=env)
+    vars_ok, existing_vars, vars_err = _railway_check_var_present(check_keys, service=service, environment=environment, run=run, env=env)
     if not vars_ok: return False, None, f"refusing --sync-railway: {vars_err}"  # noqa: E701
     if conflicts := [k for k in _RAILWAY_CONFLICT_KEYS if k in existing_vars]: return False, None, f"refusing --sync-railway: Railway defines conflicting/stale {', '.join(conflicts)}; remove before syncing new App credentials"  # noqa: E701
     if existing_vars: return False, None, f"refusing --sync-railway without --force: Railway already defines {', '.join(existing_vars)}"  # noqa: E701
@@ -261,7 +276,7 @@ def _verify_railway_target(webhook_url: str, *, service: str, environment: str, 
 
 
 def _retry_railway_cmd(*, webhook_url: str, output: Path, service: str, environment: str, allow_insecure_localhost: bool) -> str:
-    return shlex.join(["code-mower", "app", "create", "--retry-railway", "--force", "--webhook-url", webhook_url, *(["--allow-insecure-localhost"] if allow_insecure_localhost else []), "--output", str(output), "--sync-railway", "--railway-service", service, "--railway-env", environment, "--apply"])
+    return shlex.join(["code-mower", "app", "create", "--retry-railway", "--webhook-url", webhook_url, *(["--allow-insecure-localhost"] if allow_insecure_localhost else []), "--output", str(output), "--sync-railway", "--railway-service", service, "--railway-env", environment, "--apply"])
 
 
 def run_app_create(*, webhook_url: str | None = None, allow_insecure_localhost: bool = False, profile: str = DEFAULT_PROFILE, allow_checks_write: bool = False, allow_contents_read: bool = False, allow_auto_merge: bool = False, name: str = DEFAULT_APP_NAME, org: str | None = None, output: str | Path | None = None, force: bool = False, sync_railway: bool = False, retry_railway: bool = False, railway_service: str | None = None, railway_env: str | None = None, port: int = 0, timeout: float = DEFAULT_CALLBACK_TIMEOUT_SECONDS, no_browser: bool = False, apply: bool = False, http_post: HttpPostFn | None = None, run: RunFn | None = None, open_browser: BrowserFn | None = None, on_ready: ReadyFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> dict[str, Any]:
@@ -309,13 +324,14 @@ def run_app_create(*, webhook_url: str | None = None, allow_insecure_localhost: 
         retry_cmd = _retry_railway_cmd(webhook_url=valid_webhook, output=target_output, service=valid_r_svc, environment=valid_r_env, allow_insecure_localhost=allow_insecure_localhost)
         ok_post, verified_host, err_post = _verify_railway_target(valid_webhook, service=valid_r_svc, environment=valid_r_env, force=force, run=runner, env=eff_env)
         if not ok_post:
-            report.update({"ok": False, "error": err_post, "remediation": f"Saved 0600 credentials in {target_output}; fix Railway target/variables and retry without creating a new App: `{retry_cmd}`"})
+            report.update({"ok": False, "error": err_post, "remediation": f"Saved 0600 credentials in {target_output}; inspect and reconcile Railway domain/variables before retrying `{retry_cmd}` (do not overwrite drifted credentials without verifying ownership)."})
             return report
         rs = sync_railway_credentials(creds, service=valid_r_svc, environment=valid_r_env, run=runner, env=eff_env)
         rs["verified_host"] = verified_host
         report["railway_sync"] = rs
         if not rs["ok"]:
-            report.update({"ok": False, "error": rs["error"], "remediation": f"Saved 0600 credentials in {target_output}; retry Railway sync without creating a new App: `{retry_cmd}`"})
+            partial = f" Partial sync wrote {', '.join(rs['synced_keys'])}; inspect Railway before adding --force if needed." if rs.get("synced_keys") else ""
+            report.update({"ok": False, "error": rs["error"], "remediation": f"Saved 0600 credentials in {target_output}; retry without creating a new App: `{retry_cmd}`.{partial}"})
     return report
 
 
