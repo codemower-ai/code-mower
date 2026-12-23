@@ -10,7 +10,7 @@ from . import __version__, doctor_fleet, runners, self_update, worker, worker_se
 FLEET_UPGRADE_SCHEMA, CLOUD_GATE_HEALTH_SCHEMA, WORKER_STATUS_SCHEMA = "code_mower.upgrade_fleet.v1", "code_mower.githubAppHealth.v1", "code_mower.workerStatus.v1"
 DEFAULT_DRAIN_TIMEOUT, MAX_DRAIN_TIMEOUT, MAX_HTTP_BYTES = 180, 3600, worker.MAX_RESPONSE_BYTES
 DEFAULT_HTTP_TIMEOUT, DEFAULT_POLL_INTERVAL, POST_RESUME_WAIT_MAX = 15.0, 2.0, 135.0
-LOCAL_UPGRADE_TIMEOUT, SSH_UPGRADE_TIMEOUT, SSH_CHECK_TIMEOUT, DOCTOR_TIMEOUT = (2.0 * self_update.INSTALLER_TIMEOUT) + runners.MAX_LOCAL_UPGRADE_SECONDS + 90.0, runners.REMOTE_UPGRADE_SSH_TIMEOUT, 60.0, 180.0
+LOCAL_UPGRADE_TIMEOUT, SSH_UPGRADE_TIMEOUT, SSH_CHECK_TIMEOUT, DOCTOR_TIMEOUT = (2.0 * self_update.INSTALLER_TIMEOUT) + runners.MAX_LOCAL_UPGRADE_SECONDS + 90.0, runners.REMOTE_UPGRADE_SSH_TIMEOUT, 60.0, max(600.0, runners.REMOTE_STATUS_SSH_TIMEOUT + runners.MAX_SMOKE_TIMEOUT + 180.0)
 SEMVER_RE, _VERSION_OUT_RE, _TOKEN_SCRUB_RE = re.compile(r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z", re.ASCII), re.compile(r"(?:^|\s)v?((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?:\s|$)"), re.compile(r"\b(?:github_pat|gh[pousr])_[A-Za-z0-9_]+\b")
 RunFn, HttpRequestFn = Callable[..., subprocess.CompletedProcess[str]], Callable[[str, str, Mapping[str, str], bytes | None, float], tuple[int | None, bytes, str | None]]
 class FleetUpgradeError(RuntimeError): ...

@@ -615,7 +615,7 @@ def run_self_update(
         raise SelfUpdateError(f"cannot self-update ({info.reason}). {manual_update_guidance(info)}")
     target = fetch_pypi_version(validated, opener=opener)
     if validated is not None and no_downgrade and _parse_version(current_version) > _parse_version(target): raise SelfUpdateError(f"refusing downgrade from {current_version} to {target}; omit --no-downgrade to downgrade explicitly")  # noqa: E701
-    if not allow_dg and _parse_version(current_version) >= _parse_version(target):
+    if (validated is None or (no_downgrade and dry_run)) and _parse_version(current_version) >= _parse_version(target):
         up_ver = current_version
         if not dry_run and sync_rules:
             from . import runners as _runners

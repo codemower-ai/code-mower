@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse, http.client, json, os, plistlib, re, secrets, shlex, shutil, socket, stat, subprocess, sys, time  # noqa: E401
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import nullcontext, suppress
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import Any, TextIO
 from urllib import error as urlerror, parse as urlparse, request as urlrequest
@@ -730,7 +730,9 @@ def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequen
         ok = bool(cp["ok"] and svc.get("ok"))
     report["ok"] = report["paired"] = ok
     return report
-def run_worker_self_update(*, version: str | None = None, host: str | None = None, plist_path: str | Path | None = None, env_file: str | Path | None = None, apply: bool = False, no_downgrade: bool = False, no_launchctl: bool = False, run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None, self_update_fn: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
+def run_worker_self_update(*, version: str | None = None, host: str | None = None, plist_path: str | Path | None = None, env_file: str | Path | None = None, apply: bool = False, no_downgrade: bool = False, no_launchctl: bool = False, run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None, self_update_fn: Callable[..., dict[str, Any]] | None = None, _lock_stack: ExitStack | None = None) -> dict[str, Any]:
+    if _lock_stack is None:
+        with ExitStack() as ls: return run_worker_self_update(version=version, host=host, plist_path=plist_path, env_file=env_file, apply=apply, no_downgrade=no_downgrade, no_launchctl=no_launchctl, run=run, env=env, home=home, self_update_fn=self_update_fn, _lock_stack=ls)  # noqa: E701
     if version is not None:
         try: version = self_update.validate_version(version)  # noqa: E701
         except ValueError as exc: raise WorkerServiceError(str(exc)) from exc  # noqa: E701
@@ -750,13 +752,13 @@ def run_worker_self_update(*, version: str | None = None, host: str | None = Non
         inst_env = {**{k: v for k, v in (os.environ if env is None else env).items() if not k.upper().startswith(("PIP_", "PYTHON", "UV_")) and k.upper() not in {"VIRTUAL_ENV", "CONDA_PREFIX"}}, "PIP_CONFIG_FILE": os.devnull, "PIP_USER": "0", "PYTHONNOUSERSITE": "1", "UV_NO_CACHE": "1", "UV_NO_CONFIG": "1"}
         try:
             from hashlib import sha256
-            with (runners._venv_upgrade_lock(d_py.parent.parent, timeout_seconds=self_update.INSTALLER_TIMEOUT) if (apply and (d_py.parent.parent / "pyvenv.cfg").is_file()) else (file_locks.exclusive_file_lock(base_home / ".local/state/code-mower" / f"self-update-{sha256(os.path.realpath(str(d_py)).encode('utf-8')).hexdigest()[:16]}.lock", timeout_seconds=self_update.INSTALLER_TIMEOUT) if apply else nullcontext())):
-                before_ver = runners._probe_python_version(d_py, run=runner, env=inst_env)
-                if no_downgrade: _req(before_ver is not None and self_update._parse_version(before_ver) <= self_update._parse_version(target_ver), f"refusing worker downgrade from {before_ver or 'unknown'} to {target_ver}; omit --no-downgrade to downgrade explicitly")  # noqa: E701
-                already_ok = (version is None or no_downgrade) and before_ver is not None and self_update._parse_version(before_ver) >= self_update._parse_version(target_ver)
-                inst_argv = None if already_ok else ([str(d_py), "-P", "-m", "pip", "install", "--upgrade", "--no-cache-dir", f"{self_update.PACKAGE_NAME}=={target_ver}"] if _run_cmd([str(d_py), "-P", "-m", "pip", "--version"], run=runner, timeout=15.0, env=inst_env).returncode == 0 else ([uv_bin, "pip", "install", "--python", str(d_py), "--no-cache", "--upgrade", f"{self_update.PACKAGE_NAME}=={target_ver}"] if (uv_bin := shutil.which("uv", path=inst_env.get("PATH"))) else _req(False, f"pip and uv unavailable for worker interpreter {d_py}")))
-                proc = None if (not apply or already_ok or inst_argv is None) else _run_cmd(inst_argv, run=runner, timeout=self_update.INSTALLER_TIMEOUT, env=inst_env)
+            if apply: _lock_stack.enter_context(runners._venv_upgrade_lock(d_py.parent.parent, timeout_seconds=self_update.INSTALLER_TIMEOUT) if (d_py.parent.parent / "pyvenv.cfg").is_file() else file_locks.exclusive_file_lock(base_home / ".local/state/code-mower" / f"self-update-{sha256(os.path.realpath(str(d_py)).encode('utf-8')).hexdigest()[:16]}.lock", timeout_seconds=self_update.INSTALLER_TIMEOUT))  # noqa: E701
         except (file_locks.FileLockError, OSError) as exc: raise WorkerServiceError(f"unable to lock worker venv for self-update: {exc}") from exc  # noqa: E701
+        before_ver = runners._probe_python_version(d_py, run=runner, env=inst_env)
+        if no_downgrade: _req(before_ver is not None and self_update._parse_version(before_ver) <= self_update._parse_version(target_ver), f"refusing worker downgrade from {before_ver or 'unknown'} to {target_ver}; omit --no-downgrade to downgrade explicitly")  # noqa: E701
+        already_ok = (version is None or no_downgrade) and before_ver is not None and self_update._parse_version(before_ver) >= self_update._parse_version(target_ver)
+        inst_argv = None if already_ok else ([str(d_py), "-P", "-m", "pip", "install", "--upgrade", "--no-cache-dir", f"{self_update.PACKAGE_NAME}=={target_ver}"] if _run_cmd([str(d_py), "-P", "-m", "pip", "--version"], run=runner, timeout=15.0, env=inst_env).returncode == 0 else ([uv_bin, "pip", "install", "--python", str(d_py), "--no-cache", "--upgrade", f"{self_update.PACKAGE_NAME}=={target_ver}"] if (uv_bin := shutil.which("uv", path=inst_env.get("PATH"))) else _req(False, f"pip and uv unavailable for worker interpreter {d_py}")))
+        proc = None if (not apply or already_ok or inst_argv is None) else _run_cmd(inst_argv, run=runner, timeout=self_update.INSTALLER_TIMEOUT, env=inst_env)
         upd = {"ok": True if proc is None else proc.returncode == 0, "status": ("up_to_date" if already_ok else "dry_run") if proc is None else (("updated" if before_ver != target_ver else "up_to_date") if proc.returncode == 0 else "error"), "current_version": before_ver or "unknown", "new_version": before_ver if already_ok else target_ver, "command": inst_argv, "daemon_python": str(d_py), **({"error": f"worker upgrade failed (exit {proc.returncode})"} if (proc is not None and proc.returncode != 0) else {})}
     base = {"schema_version": SCHEMA_VERSION, "action": "self-update", "host": "local", "dry_run": not apply, "before_version": str(upd.get("current_version") or __version__), "after_version": str(upd.get("new_version") or upd.get("target_version") or __version__), "update": upd}
     if not apply or not upd.get("ok"): return {**base, "ok": bool(upd.get("ok", True)) if not apply else False, "status": "dry_run" if not apply else "error", **({"error": str(upd.get("error") or "self-update failed")} if apply else {}), "restart": None, "service": None}  # noqa: E701
