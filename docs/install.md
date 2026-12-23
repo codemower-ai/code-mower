@@ -398,8 +398,11 @@ code-mower board serve --repo OWNER/REPO
 
 After binding branch protection to your Cloud Gate App, run
 `code-mower doctor --fleet --fleet-repos OWNER/REPO --cloud-gate-url https://YOUR_GATE_HOST --gate-app-slug YOUR_APP_SLUG`
-for end-to-end fleet verification (`doctor --adoption` applies to legacy
-`code-mower.yml` repositories).
+for end-to-end fleet verification. For legacy `code-mower.yml` repositories
+still migrating to zero-workflow policy, lead with
+`code-mower doctor --adoption --repo OWNER/REPO --concise` (or
+`code-mower doctor --adoption --repo OWNER/REPO --json` for complete
+machine-readable output).
 
 Read `--concise` first: every check still runs, and the posture-scoped summary
 leads with active failures and owner actions and counts the remaining warnings

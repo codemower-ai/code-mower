@@ -329,7 +329,8 @@ When the Cloud Gate GitHub App is installed and active, it publishes the
   automation) merge manually after green CI and peer audits.
 - **Opt-in Cloud Gate squash auto-merge:** Setting `auto_merge: { enabled: true }`
   in `.code-mower/policy.yml` (on a control plane with
-  `CODE_MOWER_GITHUB_APP_ALLOW_AUTO_MERGE=1`) lets Cloud Gate squash-merge
+  `CODE_MOWER_GITHUB_APP_ALLOW_AUTO_MERGE=1` and the GitHub App granted
+  `contents: write` plus `pull_requests: write`) lets Cloud Gate squash-merge
   non-protected PRs automatically once `code-mower/gate`, required CI, and
   builder provenance (`builder:<vendor>` label / commit trailer) pass. When
   `auto_merge.require_label` is omitted, no extra per-PR `code-mower:auto-merge`
@@ -366,27 +367,23 @@ gh api repos/OWNER/REPO/branches/main/protection/required_status_checks
 For `code-mower/gate`, `checks[]` should show your Code Mower GitHub App's
 numeric `app_id` (never `15368` and not `null`).
 
-Now run the preflight:
+Now run policy and fleet diagnostics:
 
 ```bash
-code-mower doctor --adoption --repo OWNER/REPO --json --share-safe
-code-mower doctor --supervised-pilot --repo OWNER/REPO --json --share-safe
+code-mower policy validate
+code-mower doctor --concise
+code-mower doctor --fleet --fleet-repos OWNER/REPO --cloud-gate-url https://YOUR_GATE_HOST --gate-app-slug YOUR_APP_SLUG
 ```
 
-`doctor --adoption` is the recommended early-adopter preset for GitHub auth,
-Python/runtime checks, provider CLI probes for machines that run local lanes,
-private-repo caveats, Actions cost
-diagnostics, branch-protection source, repository auto-merge, human automation
-token metadata, optional cloud-token setup, and first-run setup gaps such as
-starter config or missing owner/trusted-author posture. Use `--strict` only
-when warnings should fail a bootstrap job. For auth-specific doctor failures, see
+`code-mower policy validate` and `code-mower doctor` verify `.code-mower/policy.yml`
+and local runtime readiness, and `code-mower doctor --fleet` verifies
+branch-protection App binding, Cloud Gate health, and worker readiness across
+repositories. For legacy `code-mower.yml` repositories still migrating to
+zero-workflow policy, `doctor --adoption --repo OWNER/REPO --json --share-safe`
+and `doctor --supervised-pilot` remain available (with `--orchestrator-only`
+or `--hosted-builders` on observer hosts, and `--strict` when warnings should
+fail a bootstrap job). For auth-specific doctor failures, see
 [Troubleshooting](troubleshooting.md).
-The default reviewer-gate posture assumes this machine runs the local reviewer
-CLIs. If this machine only coordinates work, use `--orchestrator-only`; if it
-observes or dispatches hosted builders but does not run local Codex/Claude
-audits, use `--hosted-builders`. Those postures keep GitHub, cloud, setup, and
-privacy checks visible while marking local CLI probes skipped and treating local
-wrapper env gaps as setup tasks for the machine that will execute those lanes.
 When default adoption output shows local provider setup gaps on an observer
 host, doctor includes the same posture commands as next-step hints in text and
 JSON.

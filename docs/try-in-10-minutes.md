@@ -9,14 +9,15 @@ setup behavior from drifting.
 1. Complete the install guide and verify `command -v code-mower` plus
    `code-mower --version`.
 2. Authenticate GitHub as described in the quickstart.
-3. Preview, stage, install, and validate the default Claude + Codex
-   zero-workflow policy:
+3. Preview, stage, and install the default Claude + Codex zero-workflow policy
+   on a clean repository (if `.code-mower/policy.yml` already exists, review
+   and merge differences manually rather than overwriting it):
 
    ```bash
    code-mower init --preset team
    code-mower init --preset team --apply --output-dir .code-mower.generated
    mkdir -p .code-mower
-   cp .code-mower.generated/.code-mower/policy.yml .code-mower/policy.yml
+   cp -n .code-mower.generated/.code-mower/policy.yml .code-mower/policy.yml
    code-mower policy validate
    code-mower smoke
    code-mower doctor --concise
