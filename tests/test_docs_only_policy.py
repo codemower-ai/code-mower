@@ -144,6 +144,7 @@ class DocsOnlyBlockingPolicyTests(unittest.TestCase):
             ("malformed_p3_only", _mk_snap(policy=docs_pol, runs=(cr_p3,))),
             ("p3_mixed_check_run", _mk_snap(policy=docs_pol, runs=(_mk_cr(findings=[*p2_only, {"finding_id": "codex:" + "9" * 20, "severity": "P3", "file": "docs/guide.md", "line": 3, "title": "Possible delta P3 blocker"}]),))),
             ("waived_p1_with_p3_check_run", _mk_snap(policy=docs_pol, runs=(_mk_cr(findings=[*p1_and_p2, {"finding_id": "codex:" + "9" * 20, "severity": "P3", "file": "docs/guide.md", "line": 3, "title": "Possible delta P3 blocker"}]),), comments=(waive_p1,))),
+            ("waived_p1_with_display_id_p2", _mk_snap(policy=docs_pol, runs=(_mk_cr(findings=[p1_and_p2[0], {"finding_id": "F2", "severity": "P2", "file": "docs/guide.md", "line": 12, "title": "Non-stable P2"}]),), comments=(waive_p1,))),
             ("stale_before_base_change", _mk_snap(policy=docs_pol, runs=(cr_p2,), latest_base_change_at="2026-12-14T00:06:00Z")),
             ("failing_commit_status", _mk_snap(policy=docs_pol, runs=(cr_p2,), statuses=({"context": "code-mower/audit/codex", "state": "failure", "creator": {"login": "trusted-auditor[bot]"}},))),
             ("direct_bogus_policy", _mk_snap(policy=policy_parity.RepoPolicy(docs_only_severities=("P0",), gate_publisher="cloud_app"), runs=(cr_p2,))),
