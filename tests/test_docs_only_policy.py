@@ -1,0 +1,143 @@
+"""Unit tests for opt-in `blocking.docs_only_severities` policy and fail-closed Cloud Gate evaluation (Ref #1467)."""
+
+from __future__ import annotations
+
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import json
+from pathlib import Path
+import tempfile
+from typing import Any
+import unittest
+
+from code_mower import cli as code_mower_cli, config as cm_config, policy_profiles, policy_spec
+from code_mower.github_app import audit_dispatch, policy_parity
+from code_mower.github_app.reconciler import PullRequestSnapshot, default_metadata_gate_evaluator
+from tests.test_github_app_policy_parity import CI_OK, FID_A, FID_B, SHAS, _dec, _make_pub_comment
+
+HEAD = SHAS[0]
+DOCS_POLICY_YML = "version: 2\npreset: team\nblocking:\n  severities: [P0, P1, P2]\n  docs_only_severities: [P0, P1]\n  p2_round_limit: 6\nlanes: [claude, codex]\ngate_publisher: cloud_app\nprotected_paths: [docs/security/]\n"
+
+
+def _run_policy(argv: list[str]) -> tuple[int, str, str]:
+    out, err = StringIO(), StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        rc = code_mower_cli.main(["policy", *argv])
+    return rc, out.getvalue(), err.getvalue()
+
+
+def _mk_cr(*, pr: int = 10, sha: str = HEAD, lane: str = "codex", verdict: str = "blocked", findings: list[dict[str, Any]] | None = None, count: int | None = None, trunc: bool = False, cid: int = 100, ts: str = "2026-12-14T00:05:00Z") -> dict[str, Any]:
+    pl = audit_dispatch.AuditVerdictPayload(repo="acme/widget", pr_number=pr, head_sha=sha, lane=lane, verdict=verdict, digest="a" * 64, summary="Structured check run", findings_count=(len(findings) if count is None and findings is not None else count), findings=tuple(findings) if findings is not None else None, findings_truncated=trunc).to_check_run_payload()
+    return {**pl, "id": cid, "app": {"slug": "code-mower-app"}, "started_at": ts, "completed_at": ts}
+
+
+def _mk_snap(*, files: tuple[Any, ...] | None = ("docs/guide.md",), incomplete: bool = False, files_count: int | None = None, pr_files: int | None = None, base_ref: str = "main", default_branch: str = "main", policy: policy_parity.RepoPolicy | None = None, labels: tuple[str, ...] = ("builder:antigravity", "needs-codex-audit", "codex-audit-blocked"), runs: tuple[dict[str, Any], ...] = (), statuses: tuple[dict[str, Any], ...] = (), comments: tuple[dict[str, Any], ...] = (), pub_runs: dict[int, dict[str, Any]] | None = None, latest_base_change_at: str = "") -> PullRequestSnapshot:
+    return PullRequestSnapshot(repo="acme/widget", repo_id=101, pr_number=10, head_sha=HEAD, state="open", draft=False, author="builder-bot", labels=labels, head_ref="antigravity/docs-update", base_ref=base_ref, updated_at="2026-12-14T00:00:00Z", default_branch=default_branch, changed_files=files, changed_files_incomplete=incomplete, changed_files_count=files_count, pr_changed_files=pr_files, check_runs=(CI_OK, *runs), commit_statuses=statuses, comments=comments, publication_runs=pub_runs or {}, actions_read_enabled=bool(pub_runs), decision_authorities=("triage-bot",), owner_logins=("repo-owner",), repo_policy=policy, latest_base_change_at=latest_base_change_at)
+
+
+class DocsOnlyBlockingPolicyTests(unittest.TestCase):
+    def test_policy_spec_defaults_valid_values_round_trip_and_projection(self) -> None:
+        default_spec = policy_spec.load_policy_spec_text("version: 2\npreset: team\n")
+        self.assertIsNone(default_spec.docs_only_severities)
+        self.assertNotIn("docs_only_severities", default_spec.to_dict()["blocking"])
+        self.assertNotIn("docs_only_severities", policy_spec.export_cloud_gate_projection(default_spec))
+        self.assertIsNone(policy_spec.load_policy_spec_text("version: 2\npreset: team\nblocking:\n  docs_only_severities: null\n").docs_only_severities)
+
+        for vals, want in ((["P0", "P1"], ("P0", "P1")), (["P1", "P0"], ("P0", "P1")), (["P0", "P1", "P2"], ("P0", "P1", "P2"))):
+            spec = policy_spec.parse_policy_spec({"version": 2, "preset": "team", "blocking": {"severities": ["P0", "P1", "P2"], "docs_only_severities": vals}})
+            compiled = policy_spec.compile_policy_spec_to_config(spec)
+            proj = policy_spec.export_cloud_gate_projection(spec)
+            parsed_proj = policy_parity.parse_repo_policy_projection(proj)
+            self.assertEqual((spec.docs_only_severities, policy_spec.parse_policy_spec(spec.to_dict()), compiled["audit"]["docs_only_severities"], cm_config.validate_config(compiled), proj["docs_only_severities"], parsed_proj.policy_error, parsed_proj.docs_only_severities), (want, spec, list(want), [], list(want), None, want))
+
+        spec, parsed_text = policy_spec.load_policy_spec_text(DOCS_POLICY_YML), policy_parity.parse_repo_policy_text(DOCS_POLICY_YML)
+        self.assertEqual(policy_parity.parse_repo_policy_projection(policy_spec.export_cloud_gate_projection(spec)), parsed_text)
+        self.assertEqual(policy_parity.parse_repo_policy_projection(policy_parity.export_repo_policy_projection(DOCS_POLICY_YML)), parsed_text)
+        rendered = policy_spec.render_policy_yml("team", docs_only_severities=["P0", "P1"])
+        self.assertLessEqual(len(rendered.splitlines()), 18)
+        self.assertEqual(policy_spec.load_policy_spec_text(rendered).docs_only_severities, ("P0", "P1"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / policy_spec.POLICY_SPEC_PATH
+            p.parent.mkdir(parents=True)
+            p.write_text(DOCS_POLICY_YML, encoding="utf-8")
+            (rc_p, out_p, err_p), (rc_s, out_s, err_s), (rc_j, out_j, err_j) = (_run_policy(["show", "--repo-root", tmp, *extra]) for extra in (["--cloud-projection"], [], ["--json"]))
+            proj_cli = json.loads(out_p)
+            self.assertEqual((rc_p, err_p, rc_s, err_s, rc_j, err_j, proj_cli["docs_only_severities"], policy_parity.parse_repo_policy_projection(proj_cli).docs_only_severities, json.loads(out_j)["severities"]["docs_only_blocking"]), (0, "", 0, "", 0, "", ["P0", "P1"], ("P0", "P1"), ["P0", "P1"]))
+            self.assertIn("docs_only=P0, P1", out_s)
+            self.assertLessEqual(len(out_s.splitlines()), 15)
+
+    def test_fail_closed_validation_rejects_weakening_and_invalid_values(self) -> None:
+        for raw, pat in (
+            ({"version": 2, "preset": "team", "blocking": {"docs_only_severities": []}}, "must not be empty"),
+            ({"version": 2, "preset": "team", "blocking": {"docs_only_severities": ["P0"]}}, "always include P0 and P1"),
+            ({"version": 2, "preset": "team", "blocking": {"docs_only_severities": ["P1"]}}, "always include P0 and P1"),
+            ({"version": 2, "preset": "team", "blocking": {"docs_only_severities": ["P0", "P2"]}}, "always include P0 and P1"),
+            ({"version": 2, "preset": "team", "blocking": {"docs_only_severities": ["P0", "P1", "P3"]}}, "invalid severity"),
+            ({"version": 2, "preset": "team", "blocking": {"docs_only_severities": "P0,P1"}}, "must be a list"),
+            ({"version": 2, "preset": "team", "blocking": {"docs_only_severities": True}}, "must be a list"),
+            ({"version": 2, "preset": "solo", "blocking": {"docs_only_severities": ["P0", "P1", "P2"]}}, "subset of blocking.severities"),
+        ):
+            with self.subTest(raw=raw), self.assertRaisesRegex(policy_spec.PolicySpecError, pat):
+                policy_spec.parse_policy_spec(raw)
+        for bad_proj in ({"docs_only_severities": []}, {"docs_only_severities": ["P0"]}, {"docs_only_severities": ["P0", "P1", "P3"]}, {"docs_only_severities": "P0,P1"}, {"blocker_severities": ["P0", "P1"], "docs_only_severities": ["P0", "P1", "P2"]}):
+            with self.subTest(bad_proj=bad_proj):
+                self.assertEqual(policy_parity.parse_repo_policy_projection(bad_proj).policy_error, "repo_policy_invalid")
+        with self.assertRaisesRegex(policy_spec.PolicySpecError, "always include P0 and P1"):
+            policy_spec.PolicySpec(2, "team", ("P0", "P1", "P2"), 6, ("codex", "claude"), "cloud_app", cm_config.DEFAULT_PROTECTED_PATHS, 180000, 600, docs_only_severities=("P0",))
+        self.assertTrue(cm_config.validate_config({"version": 1, "audit": {"docs_only_severities": ["P0"]}}))
+        with self.assertRaises(ValueError):
+            policy_profiles.build_control_knobs_view({"audit": {"policy_profile": "solo", "docs_only_severities": ["P0", "P1", "P2"]}})
+
+    def test_docs_only_path_classifier_matches_strict_fail_closed_contract(self) -> None:
+        for ok in ("README.md", "CHANGELOG.md", "LICENSE", "NOTICE", "docs/guide.md", "docs/a/b/spec.md", "docs/docs-manifest.yml"):
+            self.assertTrue(policy_parity.is_docs_only_path(ok), ok)
+        for bad in ("", " ", " README.md", ".md", ".hidden.md", "docs/.md", "docs/.hidden.md", "docs/.sub/a.md", "docs/guide.MD", "docs/script.py", "docs/sub/docs-manifest.yml", "docs/CODEOWNERS", "CODEOWNERS", ".github/README.md", ".github/workflows/ci.yml", ".code-mower/policy.yml", "src/README.md", "docs/../README.md", "docs\\guide.md", "docs/guide.md\n", "LICENSE.txt"):
+            self.assertFalse(policy_parity.is_docs_only_path(bad), repr(bad))
+        self.assertFalse(policy_parity.is_docs_only_path(None))  # type: ignore[arg-type]
+        self.assertEqual((policy_parity.is_strictly_docs_only_pr(None), policy_parity.is_strictly_docs_only_pr(()), policy_parity.is_strictly_docs_only_pr(("docs/security/runbook.md",), protected_paths=("docs/security/",)), policy_parity.is_strictly_docs_only_pr(("README.md",), protected_paths=("README.md",)), policy_parity.is_strictly_docs_only_pr(("README.md", "LICENSE", "docs/guide.md", "docs/docs-manifest.yml"), protected_paths=("docs/security/",))), (False, False, False, False, True))
+
+    def test_cloud_gate_check_run_and_publication_docs_only_evaluation(self) -> None:
+        docs_pol, default_pol = policy_parity.parse_repo_policy_text(DOCS_POLICY_YML), policy_parity.parse_repo_policy_text("version: 2\npreset: team\n")
+        p2_only = [{"finding_id": FID_A, "severity": "P2", "file": "docs/guide.md", "line": 12, "title": "Clarify wording"}]
+        p1_and_p2 = [{"finding_id": FID_B, "severity": "P1", "file": "docs/guide.md", "line": 4, "title": "Broken command"}, p2_only[0]]
+        cr_p2, cr_p1, cr_p0, cr_p3 = _mk_cr(findings=p2_only), _mk_cr(findings=p1_and_p2), _mk_cr(findings=[{"finding_id": FID_B, "severity": "P0", "file": "docs/guide.md", "line": 1, "title": "Secret leaked"}]), _mk_cr(findings=[{"finding_id": "F1", "severity": "P3", "file": "docs/guide.md", "line": 8, "title": "Malformed P3-only block"}])
+        cr_trunc, cr_no_text = _mk_cr(findings=p2_only, trunc=True), {**cr_p2, "output": {**cr_p2["output"], "text": ""}}
+        ev = lambda s, **kw: default_metadata_gate_evaluator(s, trusted_audit_app_slugs=("code-mower-app",), trusted_audit_creators=("trusted-auditor[bot]",), **kw)  # noqa: E731
+
+        self.assertEqual(ev(_mk_snap(files=("README.md", "docs/guide.md", "docs/docs-manifest.yml", "LICENSE", "NOTICE"), policy=docs_pol, runs=(cr_p2,))).state, "success")
+        self.assertEqual(ev(_mk_snap(files=("docs/guide.md",), policy=default_pol, runs=(cr_p2,))).reasons, ("audit_blocked",))
+        self.assertEqual((ev(_mk_snap(files=("docs/guide.md",), policy=docs_pol, runs=(cr_p1,))).reasons, ev(_mk_snap(files=("docs/guide.md",), policy=docs_pol, runs=(cr_p0,))).reasons), (("audit_blocked",), ("audit_blocked",)))
+        waive_p1 = _dec(910, "triage-bot", {"id": "D-P1", "scope": "finding", "finding_id": FID_B, "by": "owner", "head_sha": HEAD})
+        self.assertEqual(ev(_mk_snap(files=("docs/guide.md",), policy=docs_pol, runs=(cr_p1,), comments=(waive_p1,))).state, "success")
+        for label, snap in (
+            ("mixed_code", _mk_snap(files=("docs/guide.md", "src/app.py"), policy=docs_pol, runs=(cr_p2,))),
+            ("protected_doc", _mk_snap(files=("docs/security/runbook.md",), policy=docs_pol, runs=(cr_p2,))),
+            ("rename_code_to_doc", _mk_snap(files=({"filename": "docs/guide.md", "status": "renamed", "previous_filename": "src/app.py"},), policy=docs_pol, runs=(cr_p2,))),
+            ("empty_files", _mk_snap(files=(), policy=docs_pol, runs=(cr_p2,))),
+            ("missing_files", _mk_snap(files=None, policy=docs_pol, runs=(cr_p2,))),
+            ("incomplete_files", _mk_snap(files=("docs/guide.md",), incomplete=True, policy=docs_pol, runs=(cr_p2,))),
+            ("count_mismatch", _mk_snap(files=("docs/guide.md",), files_count=2, policy=docs_pol, runs=(cr_p2,))),
+            ("pr_files_mismatch", _mk_snap(files=("docs/guide.md",), pr_files=2, policy=docs_pol, runs=(cr_p2,))),
+            ("non_default_base", _mk_snap(files=("docs/guide.md",), base_ref="release/3.1", policy=docs_pol, runs=(cr_p2,))),
+            ("truncated_findings", _mk_snap(files=("docs/guide.md",), policy=docs_pol, runs=(cr_trunc,))),
+            ("missing_findings_table", _mk_snap(files=("docs/guide.md",), policy=docs_pol, runs=(cr_no_text,))),
+            ("malformed_p3_only", _mk_snap(files=("docs/guide.md",), policy=docs_pol, runs=(cr_p3,))),
+            ("stale_before_base_change", _mk_snap(files=("docs/guide.md",), policy=docs_pol, runs=(cr_p2,), latest_base_change_at="2026-12-14T00:06:00Z")),
+            ("failing_commit_status", _mk_snap(files=("docs/guide.md",), policy=docs_pol, runs=(cr_p2,), statuses=({"context": "code-mower/audit/codex", "state": "failure", "creator": {"login": "trusted-auditor[bot]"}},))),
+            ("direct_bogus_policy", _mk_snap(files=("docs/guide.md",), policy=policy_parity.RepoPolicy(docs_only_severities=("P0",)), runs=(cr_p2,))),
+        ):
+            with self.subTest(case=label):
+                self.assertEqual(ev(snap).reasons, ("audit_blocked",))
+        self.assertEqual(ev(_mk_snap(files=("docs/guide.md",), policy=docs_pol, runs=(cr_p2,)), protected_path_prefixes=("docs/guide.md",)).reasons, ("audit_blocked",))
+
+        fid_p3 = "codex:" + "9" * 20
+        pub_p2_c, pub_p2_r, _ = _make_pub_comment(repo_id=101, repo="acme/widget", pr_number=10, head_sha=HEAD, lane="codex", verdict="BLOCKED", run_id=601, comment_id=961, created_at=1_797_206_640, findings=p2_only, delta_envelope={"schema_version": "code_mower.deltaEnvelope.v1", "lane": "codex", "head_sha": HEAD, "base_sha": "e" * 40, "verdict": "BLOCKED", "policy_digest": "a" * 64, "blocker_severities": ["P0", "P1", "P2"], "finding_ids": [FID_A], "findings_complete": True, "created_at": "2026-12-14T00:00:00Z"})
+        pub_p3id_c, pub_p3id_r, _ = _make_pub_comment(repo_id=101, repo="acme/widget", pr_number=10, head_sha=HEAD, lane="codex", verdict="BLOCKED", run_id=603, comment_id=963, created_at=1_797_206_640, findings=[*p2_only, {"finding_id": fid_p3, "severity": "P3", "file": "docs/guide.md", "line": 2, "title": "Explicit delta P3 blocker"}], delta_envelope={"schema_version": "code_mower.deltaEnvelope.v1", "lane": "codex", "head_sha": HEAD, "base_sha": "e" * 40, "verdict": "BLOCKED", "policy_digest": "a" * 64, "blocker_severities": ["P0", "P1", "P2"], "finding_ids": [FID_A, fid_p3], "findings_complete": True, "created_at": "2026-12-14T00:00:00Z"})
+        pub_p1d_c, pub_p1d_r, _ = _make_pub_comment(repo_id=101, repo="acme/widget", pr_number=10, head_sha=HEAD, lane="codex", verdict="BLOCKED", run_id=602, comment_id=962, created_at=1_797_206_640, findings=p1_and_p2, delta_envelope={"schema_version": "code_mower.deltaEnvelope.v1", "lane": "codex", "head_sha": HEAD, "base_sha": "e" * 40, "verdict": "BLOCKED", "policy_digest": "a" * 64, "blocker_severities": ["P0", "P1", "P2"], "finding_ids": [FID_B, FID_A], "findings_complete": True, "created_at": "2026-12-14T00:00:00Z"})
+        waive_p3 = _dec(911, "triage-bot", {"id": "D-P3", "scope": "finding", "finding_id": fid_p3, "by": "owner", "head_sha": HEAD})
+        self.assertEqual((ev(_mk_snap(files=("docs/guide.md",), policy=docs_pol, comments=(pub_p2_c,), pub_runs={601: pub_p2_r})).state, ev(_mk_snap(files=("docs/guide.md", "src/app.py"), policy=docs_pol, comments=(pub_p2_c,), pub_runs={601: pub_p2_r})).reasons, ev(_mk_snap(files=("docs/guide.md",), policy=docs_pol, comments=(pub_p1d_c,), pub_runs={602: pub_p1d_r})).reasons, ev(_mk_snap(files=("docs/guide.md",), policy=docs_pol, comments=(pub_p1d_c, waive_p1), pub_runs={602: pub_p1d_r})).state, ev(_mk_snap(files=("docs/guide.md",), policy=docs_pol, comments=(pub_p3id_c,), pub_runs={603: pub_p3id_r})).reasons, ev(_mk_snap(files=("docs/guide.md",), policy=docs_pol, comments=(pub_p3id_c, waive_p3), pub_runs={603: pub_p3id_r})).state), ("success", ("audit_blocked",), ("audit_blocked",), "success", ("audit_blocked",), "success"))
+
+
+if __name__ == "__main__":
+    unittest.main()

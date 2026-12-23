@@ -39,7 +39,7 @@ ALLOWED_LANE_TYPES = {"audit", "review"}
 ALLOWED_DRIVERS = {"local_cli", "manual", "hosted_bridge", "saas_event", "api_model"}
 ALLOWED_EVENTS = {"issue_comment", "pull_request_review", "check_run"}
 ALLOWED_SPEND_POLICIES = {"none", "local", "included", "paid"}
-ALLOWED_AUDIT_KEYS = {"budget_usd", "max_diff_bytes", "max_diff_hard_limit_bytes", "max_pr_lines", "policy_profile", "blocker_severities", "p2_round_limit", "p2_limit_require_owner", "p2_followup_issue", "protected_paths"}
+ALLOWED_AUDIT_KEYS = {"budget_usd", "max_diff_bytes", "max_diff_hard_limit_bytes", "max_pr_lines", "policy_profile", "blocker_severities", "docs_only_severities", "p2_round_limit", "p2_limit_require_owner", "p2_followup_issue", "protected_paths"}
 DEFAULT_P2_ROUND_LIMIT, DEFAULT_P2_LIMIT_REQUIRE_OWNER, DEFAULT_P2_FOLLOWUP_ISSUE = 6, False, "auto"
 DEFAULT_PROTECTED_PATHS: tuple[str, ...] = (".github/workflows/", "code-mower.yml", "CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS", ".code-mower/")
 _POSITIVE_INT_STR_RE = re.compile(r"^[1-9][0-9]*$")
@@ -205,6 +205,37 @@ def configured_blocker_severities(config: Mapping[str, Any]) -> frozenset[str] |
     if not isinstance(raw_audit, Mapping) or not isinstance(raw_audit.get("blocker_severities"), list):
         raise ValueError(f"audit.blocker_severities must be a list of severities from {', '.join(VALID_BLOCKER_SEVERITIES)}")
     return parse_blocker_severities(raw_audit["blocker_severities"], field_name="audit.blocker_severities")
+
+
+def parse_docs_only_severities(
+    raw: Any,
+    *,
+    blocking_severities: Iterable[str] = VALID_BLOCKER_SEVERITIES,
+    field_name: str = "audit.docs_only_severities",
+) -> tuple[str, ...] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (str, bytes, bytearray)) or not isinstance(raw, (list, tuple)):
+        raise ValueError(f"{field_name} must be a list of severities from {', '.join(VALID_BLOCKER_SEVERITIES)} or null")
+    parsed = parse_blocker_severities(raw, field_name=field_name)
+    base = parse_blocker_severities(tuple(blocking_severities), field_name="blocking.severities")
+    if extra := sorted(parsed - base):
+        raise ValueError(f"{field_name} must be a subset of blocking.severities (unexpected: {', '.join(extra)})")
+    return tuple(s for s in VALID_BLOCKER_SEVERITIES if s in parsed)
+
+
+def configured_docs_only_severities(
+    config: Mapping[str, Any], *, blocking_severities: Iterable[str] | None = None
+) -> tuple[str, ...] | None:
+    if not isinstance(config, Mapping):
+        raise ValueError("config must be a mapping")
+    raw_audit = config.get("audit")
+    if raw_audit is None or (isinstance(raw_audit, Mapping) and "docs_only_severities" not in raw_audit):
+        return None
+    if not isinstance(raw_audit, Mapping):
+        raise ValueError("audit must be a mapping")
+    base = blocking_severities if blocking_severities is not None else effective_blocker_severities_from_config(config, include_path_escalations=False)
+    return parse_docs_only_severities(raw_audit["docs_only_severities"], blocking_severities=base, field_name="audit.docs_only_severities")
 
 
 @dataclass(frozen=True)
@@ -1184,6 +1215,11 @@ def validate_config(config: Mapping[str, Any]) -> list[ConfigIssue]:
                 configured_blocker_severities({"audit": audit_map})
             except ValueError as exc:
                 issues.append(ConfigIssue("audit.blocker_severities", str(exc)))
+        if "docs_only_severities" in audit_map:
+            try:
+                configured_docs_only_severities({"audit": audit_map})
+            except ValueError as exc:
+                issues.append(ConfigIssue("audit.docs_only_severities", str(exc)))
         for key, parser in (
             ("p2_round_limit", parse_p2_round_limit),
             ("p2_limit_require_owner", parse_p2_limit_require_owner),

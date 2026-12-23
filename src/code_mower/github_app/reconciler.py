@@ -1301,7 +1301,7 @@ def has_exact_head_owner_gate_override(
 
 
 def _snapshot_changed_paths(snapshot: PullRequestSnapshot) -> tuple[str, ...] | None:
-    if snapshot.changed_files is None or snapshot.changed_files_incomplete or snapshot.changed_files_count not in (None, len(snapshot.changed_files)): return None  # noqa: E701
+    if snapshot.changed_files is None or snapshot.changed_files_incomplete or snapshot.changed_files_count not in (None, len(snapshot.changed_files)) or snapshot.pr_changed_files not in (None, len(snapshot.changed_files)): return None  # noqa: E701
     paths: list[str] = []
     for raw in snapshot.changed_files:
         if isinstance(raw, str): fn, st, prev = raw, "modified", None  # noqa: E701
@@ -1321,6 +1321,7 @@ def extract_exact_head_audit_verdicts(
     trusted_audit_app_slugs: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_APP_SLUGS,
     trusted_audit_creators: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_CREATORS,
     attested_comment_ids: set[int] | None = None,
+    protected_path_prefixes: Sequence[str] = DEFAULT_PROTECTED_PATH_PREFIXES,
 ) -> dict[str, str]:
     """Extract lane audit verdicts strictly bound to ``snapshot.head_sha``.
 
@@ -1379,7 +1380,8 @@ def extract_exact_head_audit_verdicts(
     eff_auth = policy_parity.effective_decision_authorities(snapshot, owners=eff_owners)
     repo_owner = snapshot.repo.split("/", 1)[0].lower() if "/" in snapshot.repo else ""
     decision_records, _ = policy_parity.collect_trusted_decisions(snapshot.comments, authorities=eff_auth, owner_authorities=eff_owners, head_sha=target_sha, pr_author=snapshot.author, base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at, allow_solo_owner_self=_has_recognized_agent_builder_provenance(snapshot.labels), repo_owner=repo_owner, allow_solo_org=_allow_solo_org(snapshot.repo_policy, repo_owner_type=snapshot.repo_owner_type))
-    blk_sevs = policy_parity.effective_snapshot_blocker_severities(snapshot, _snapshot_changed_paths(snapshot))
+    base_blk_sevs = snapshot.repo_policy.blocker_severities if snapshot.repo_policy is not None else policy_parity.cm_config.VALID_BLOCKER_SEVERITIES
+    blk_sevs = policy_parity.effective_snapshot_blocker_severities(snapshot, _snapshot_changed_paths(snapshot), protected_paths=protected_path_prefixes)
 
     # 2. Authenticated exact-HEAD check runs (latest per lane by execution recency:
     #    started_at/id, NOT completed_at first so an in-progress/queued rerun overrides
@@ -1431,7 +1433,10 @@ def extract_exact_head_audit_verdicts(
         if is_newer:
             latest_check_by_lane[lane] = (cand_key, mapped, run)
     for lane, (_key, mapped, run) in latest_check_by_lane.items():
-        if mapped == "blocked" and str(run.get("status") or "").lower() == "completed" and str(run.get("conclusion") or "").lower() == "failure" and policy_parity.is_blocked_check_run_waived(run, lane=lane, pr_number=snapshot.pr_number, head_sha=target_sha, decision_records=decision_records, norm_lane=_normalize_audit_product_lane, latest_base_change_at=snapshot.latest_base_change_at, blocker_severities=blk_sevs):
+        if mapped == "blocked" and str(run.get("status") or "").lower() == "completed" and str(run.get("conclusion") or "").lower() == "failure" and (
+            policy_parity.is_blocked_check_run_waived(run, lane=lane, pr_number=snapshot.pr_number, head_sha=target_sha, decision_records=decision_records, norm_lane=_normalize_audit_product_lane, latest_base_change_at=snapshot.latest_base_change_at, blocker_severities=blk_sevs)
+            or policy_parity.is_blocked_check_run_advisory_only(run, lane=lane, pr_number=snapshot.pr_number, norm_lane=_normalize_audit_product_lane, latest_base_change_at=snapshot.latest_base_change_at, base_blocker_severities=base_blk_sevs, effective_blocker_severities=blk_sevs)
+        ):
             mapped = "pass"
         verdicts[lane] = _merge_lane_state(verdicts.get(lane), mapped)
 
@@ -1468,7 +1473,10 @@ def extract_exact_head_audit_verdicts(
             continue
         created_at = marker.get("created_at") if type(marker.get("created_at")) is int else 0
         sort_key = (created_at, comment_id, index)
-        waived = verdict_val == "BLOCKED" and policy_parity.is_blocked_publication_waived(comment, marker, lane=raw_lane, decision_records=decision_records, latest_base_change_at=snapshot.latest_base_change_at, blocker_severities=blk_sevs)
+        waived = verdict_val == "BLOCKED" and (
+            policy_parity.is_blocked_publication_waived(comment, marker, lane=raw_lane, decision_records=decision_records, latest_base_change_at=snapshot.latest_base_change_at, blocker_severities=blk_sevs, base_blocker_severities=base_blk_sevs)
+            or policy_parity.is_blocked_publication_advisory_only(comment, marker, lane=raw_lane, latest_base_change_at=snapshot.latest_base_change_at, base_blocker_severities=base_blk_sevs, effective_blocker_severities=blk_sevs)
+        )
         mapped = "pass" if (verdict_val == "PASS" or waived) else "blocked"
         prev = latest_comment_by_lane.get(lane)
         if prev is None or sort_key >= prev[0]:
@@ -1525,7 +1533,7 @@ def default_metadata_gate_evaluator(
         owner_approval_labels=owner_approval_labels,
     )
     decision = _evaluate_optional_auto_approve(snapshot, verdict=verdict, trusted_audit_authors=trusted_audit_authors,
-        trusted_audit_app_slugs=trusted_audit_app_slugs, trusted_audit_creators=trusted_audit_creators, scorecard=scorecard, now=now)
+        trusted_audit_app_slugs=trusted_audit_app_slugs, trusted_audit_creators=trusted_audit_creators, protected_path_prefixes=protected_path_prefixes, scorecard=scorecard, now=now)
     verdict = replace(verdict, auto_approve_eligible=decision.eligible, auto_approve_demoted=decision.demoted, auto_approve=decision.to_dict())
     budget_report = evaluate_snapshot_pr_budget(snapshot, thresholds=budget_thresholds)
     if budget_report is None:
@@ -1721,11 +1729,12 @@ def _evaluate_metadata_gate_core(
         trusted_audit_authors=trusted_audit_authors,
         trusted_audit_app_slugs=trusted_audit_app_slugs,
         trusted_audit_creators=trusted_audit_creators,
+        protected_path_prefixes=effective_protected_paths,
     )
     trusted_app_slugs_lower, trusted_creators_lower = validate_trusted_audit_identities(trusted_audit_app_slugs=trusted_audit_app_slugs, trusted_audit_creators=trusted_audit_creators)
     pr_author_lower = str(snapshot.author or "").strip().lower()
     is_trusted_cr = (lambda r: _is_trusted_audit_check_run(r, pr_author=pr_author_lower, trusted_creators_lower=trusted_creators_lower, trusted_app_slugs_lower=trusted_app_slugs_lower)) if trusted_app_slugs_lower else None
-    blk_sevs = policy_parity.effective_snapshot_blocker_severities(snapshot, _snapshot_changed_paths(snapshot))
+    blk_sevs = policy_parity.effective_snapshot_blocker_severities(snapshot, _snapshot_changed_paths(snapshot), protected_paths=effective_protected_paths)
     p2_enabled = bool(snapshot.repo_policy and snapshot.repo_policy.p2_round_limit is not None)
     decision_waived_lanes, protected_path_waived, p2_entries, pub_blocked_lanes = policy_parity.collect_publication_signals(snapshot, trusted_audit_authors=trusted_audit_authors, exact_head_verdicts=exact_head_verdicts, collect_p2_history=p2_enabled, parse_binding=_parse_publication_comment_binding, is_attested=_is_publication_comment_attested, norm_lane=_normalize_audit_product_lane, allow_solo_owner_self=_has_recognized_agent_builder_provenance(snapshot.labels), repo_owner=repo_owner, allow_solo_org=_allow_solo_org(snapshot.repo_policy, repo_owner_type=snapshot.repo_owner_type), is_trusted_check_run=is_trusted_cr, blocker_severities=blk_sevs)
     blocked_labels = sorted(
@@ -1738,7 +1747,7 @@ def _evaluate_metadata_gate_core(
     if blocked_labels or blocked_head_lanes:
         structured_cr_lanes = policy_parity.structured_blocked_check_run_lanes(snapshot, is_trusted_check_run=is_trusted_cr, norm_lane=_normalize_audit_product_lane, blocker_severities=blk_sevs) if is_trusted_cr is not None else frozenset()
         non_pub_runs = tuple(r for r in snapshot.check_runs if not (structured_cr_lanes and str(r.get("name") or "").strip().startswith(AUDIT_STATUS_PREFIX) and (not (rsha := str(r.get("head_sha") or "").strip().lower()) or rsha == target_sha) and _normalize_audit_product_lane(str(r.get("name") or "").strip()[len(AUDIT_STATUS_PREFIX):]) in structured_cr_lanes))
-        non_pub_states = extract_exact_head_audit_verdicts(replace(snapshot, comments=(), check_runs=non_pub_runs), trusted_audit_authors=trusted_audit_authors, trusted_audit_app_slugs=trusted_audit_app_slugs, trusted_audit_creators=trusted_audit_creators)
+        non_pub_states = extract_exact_head_audit_verdicts(replace(snapshot, comments=(), check_runs=non_pub_runs), trusted_audit_authors=trusted_audit_authors, trusted_audit_app_slugs=trusted_audit_app_slugs, trusted_audit_creators=trusted_audit_creators, protected_path_prefixes=effective_protected_paths)
         if p2_enabled and snapshot.repo_policy is not None and passing_checks and not any(st in {"blocked", "pending"} for st in non_pub_states.values()) and set(blocked_head_lanes).issubset(pub_blocked_lanes) and (p2_v := _evaluate_p2_cap_override(snapshot, label_set=label_set, blocked_head_lanes=blocked_head_lanes, pub_blocked_lanes=pub_blocked_lanes, exact_head_verdicts=exact_head_verdicts, p2_entries=p2_entries, require_changed_files=require_changed_files, protected_paths=effective_protected_paths, has_test_integrity_approval=snapshot.owner_approved or bool(owner_approval_labels and (label_set & owner_approval_labels)), trusted_audit_creators=trusted_audit_creators)) is not None:
             return p2_v
         details = sorted(set(blocked_labels + [f"{lane}:blocked" for lane in blocked_head_lanes]))

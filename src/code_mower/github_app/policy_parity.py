@@ -16,7 +16,8 @@ AutoMergePolicy = policy_spec.AutoMergePolicy
 RepoPolicy = make_dataclass("RepoPolicy", [("p2_round_limit", int | None, None), ("p2_limit_require_owner", bool, False), ("protected_paths", tuple[str, ...], cm_config.DEFAULT_PROTECTED_PATHS), ("decision_authorities", tuple[str, ...], ()), ("owner_logins", tuple[str, ...], ()), ("gate_publisher", str, cm_config.DEFAULT_GATE_PUBLISHER), ("gate_publisher_explicit", bool, False), ("from_default_branch_config", bool, False), ("policy_error", str | None, None),
     ("pr_ops_config", Mapping[str, Any] | None, None), ("auto_approve", cm_auto_approve.AutoApprovePolicy | None, None),
     ("max_pr_lines", int | None, None), ("max_pr_files", int | None, None),
-    ("auto_merge", AutoMergePolicy, AutoMergePolicy()), ("blocker_severities", tuple[str, ...], cm_config.VALID_BLOCKER_SEVERITIES), ("policy_profile", str | None, None), ("p2_followup_issue", str | int | None, None)], frozen=True)
+    ("auto_merge", AutoMergePolicy, AutoMergePolicy()), ("blocker_severities", tuple[str, ...], cm_config.VALID_BLOCKER_SEVERITIES), ("docs_only_severities", tuple[str, ...] | None, None), ("policy_profile", str | None, None), ("p2_followup_issue", str | int | None, None)], frozen=True)
+_ROOT_EXACT_DOCS = frozenset({"LICENSE", "NOTICE"})
 _PR_SIZE_KEYS, _PR_SIZE_TARGETS = ("max_pr_lines", "max_pr_files"), frozenset({"pr_size", "pr-size", "pr_size_exceeded", "max_pr_lines", "max_pr_files"})
 _AUDIT_CHECK_PREFIX, _MAX_CHECK_RUN_HINT_CHARS = "code-mower/audit/", 200
 _CHECK_RUN_TITLE_RE = re.compile(r"^PR #(?P<pr>[1-9][0-9]{0,9}) (?P<lane>[a-z0-9][a-z0-9_-]{0,31}) audit - (?P<verdict>pass|blocked)$")
@@ -111,9 +112,10 @@ def _policy_from_config(parsed: Mapping[str, Any]) -> RepoPolicy:
     owners = cm_decisions._configured_owner_login(surface.get("owner_login")) if isinstance(surface := parsed.get("owner_surface"), Mapping) else ()
     # code-mower.yml forbids P3 in audit.blocker_severities (cm_config.VALID_BLOCKER_SEVERITIES); delta_envelope P3 blockers are enforced in decisions.py and extract_p2_round_findings.
     norm_bsevs = tuple(s for s in cm_config.VALID_BLOCKER_SEVERITIES if s in cm_config.effective_blocker_severities_from_config(parsed, include_path_escalations=False))
+    docs_only_sevs = cm_config.configured_docs_only_severities(parsed, blocking_severities=norm_bsevs)
     resolved_prof = policy_profiles.resolve_policy_profile(audit["policy_profile"]).name if (isinstance(audit, Mapping) and audit.get("policy_profile") is not None) else None
     pol_prof = resolved_prof if (resolved_prof == "solo" or norm_bsevs != cm_config.VALID_BLOCKER_SEVERITIES) else None
-    return RepoPolicy(None if "P2" not in bsevs else p2_cfg.p2_round_limit, p2_cfg.p2_limit_require_owner, p2_cfg.protected_paths, tuple(dict.fromkeys(a.strip().lower() for a in auth if a.strip())), tuple(dict.fromkeys(o.strip().lower() for o in owners if o.strip())), pub, isinstance(parsed.get("gate"), Mapping) and "publisher" in parsed["gate"], True, None, pr_ops_cfg, auto_approve, auto_merge=auto_merge, blocker_severities=norm_bsevs, policy_profile=pol_prof, p2_followup_issue=p2_cfg.p2_followup_issue, **limits)
+    return RepoPolicy(None if "P2" not in bsevs else p2_cfg.p2_round_limit, p2_cfg.p2_limit_require_owner, p2_cfg.protected_paths, tuple(dict.fromkeys(a.strip().lower() for a in auth if a.strip())), tuple(dict.fromkeys(o.strip().lower() for o in owners if o.strip())), pub, isinstance(parsed.get("gate"), Mapping) and "publisher" in parsed["gate"], True, None, pr_ops_cfg, auto_approve, auto_merge=auto_merge, blocker_severities=norm_bsevs, docs_only_severities=docs_only_sevs, policy_profile=pol_prof, p2_followup_issue=p2_cfg.p2_followup_issue, **limits)
 def _read_strict_json_map(raw: str, fp: str) -> dict[str, Any]:
     if not raw:
         try:
@@ -132,7 +134,7 @@ _POLICY_PROJECTION_KEYS = frozenset({
     "decision_authorities",
     "owner_logins",
     "gate_publisher",
-    "pr_ops_config", "auto_approve", "auto_merge", "blocker_severities", "policy_profile",
+    "pr_ops_config", "auto_approve", "auto_merge", "blocker_severities", "docs_only_severities", "policy_profile",
 })
 
 
@@ -201,6 +203,7 @@ def parse_repo_policy_projection(data: Mapping[str, Any]) -> RepoPolicy:
             if isinstance(raw_bs := data["blocker_severities"], (str, bytes, bytearray)) or not isinstance(raw_bs, (list, tuple)): raise ValueError("blocker_severities must be a list")  # noqa: E701
             blocker_severities = tuple(s for s in cm_config.VALID_BLOCKER_SEVERITIES if s in cm_config.parse_blocker_severities(raw_bs, field_name="blocker_severities"))
         else: blocker_severities = cm_config.VALID_BLOCKER_SEVERITIES  # noqa: E701
+        docs_only_severities = cm_config.parse_docs_only_severities(data["docs_only_severities"], blocking_severities=blocker_severities, field_name="docs_only_severities") if "docs_only_severities" in data else None
         policy_profile = policy_profiles.resolve_policy_profile(data["policy_profile"]).name if data.get("policy_profile") is not None else None
     except (cm_config.ConfigError, ValueError, TypeError):
         return RepoPolicy(policy_error="repo_policy_invalid")
@@ -218,6 +221,7 @@ def parse_repo_policy_projection(data: Mapping[str, Any]) -> RepoPolicy:
         auto_approve,
         auto_merge=auto_merge,
         blocker_severities=blocker_severities,
+        docs_only_severities=docs_only_severities,
         policy_profile=policy_profile,
         p2_followup_issue=p2_followup_issue,
         **limits,
@@ -250,6 +254,7 @@ def export_repo_policy_projection(config_text: str) -> dict[str, Any]:
     if policy.auto_merge != AutoMergePolicy():
         projection["auto_merge"] = policy.auto_merge.to_dict()
     if policy.blocker_severities != cm_config.VALID_BLOCKER_SEVERITIES: projection["blocker_severities"] = list(policy.blocker_severities)  # noqa: E701
+    if policy.docs_only_severities is not None: projection["docs_only_severities"] = list(policy.docs_only_severities)  # noqa: E701
     if policy.policy_profile is not None and (policy.policy_profile == "solo" or policy.blocker_severities != cm_config.VALID_BLOCKER_SEVERITIES): projection["policy_profile"] = policy.policy_profile  # noqa: E701
     if policy.p2_followup_issue is not None: projection["p2_followup_issue"] = policy.p2_followup_issue  # noqa: E701
     if parse_repo_policy_projection(projection).policy_error is not None:
@@ -294,10 +299,15 @@ def _env_created_at_ok(marker: Mapping[str, Any], body: str, latest_base_change_
         return len(p := tok.split(".", 1)) == 2 and hashlib.sha256(raw := base64.urlsafe_b64decode(p[0] + "=" * (-len(p[0]) % 4))).hexdigest() == p[1] and isinstance(pl := _strict_json_obj(raw.decode("utf-8")), Mapping) and _after_base_change({"created_at": str(pl.get("created_at") or "")}, latest_base_change_at)
     except (ValueError, UnicodeError):
         return False
-def is_blocked_publication_waived(comment: Mapping[str, Any], marker: Mapping[str, Any], *, lane: str, decision_records: Sequence[cm_decisions.DecisionRecord], latest_base_change_at: str = "", blocker_severities: Sequence[str] | frozenset[str] = cm_config.VALID_BLOCKER_SEVERITIES) -> bool:
+def is_blocked_publication_waived(comment: Mapping[str, Any], marker: Mapping[str, Any], *, lane: str, decision_records: Sequence[cm_decisions.DecisionRecord], latest_base_change_at: str = "", blocker_severities: Sequence[str] | frozenset[str] = cm_config.VALID_BLOCKER_SEVERITIES, base_blocker_severities: Sequence[str] | frozenset[str] | None = None) -> bool:
     if not (decision_records and _after_base_change(comment, latest_base_change_at) and _after_base_change({"created_at": utc_iso_from_epoch(marker.get("created_at"))}, latest_base_change_at) and _env_created_at_ok(marker, body := str(comment.get("body") or ""), latest_base_change_at)):
         return False
     blk_sevs = frozenset(blocker_severities)
+    if base_blocker_severities is not None and cm_config.MANDATORY_BLOCKER_SEVERITIES.issubset(blk_sevs) and blk_sevs < (base_sevs := frozenset(base_blocker_severities)):
+        if ("delta_envelope" in marker or audit_publication.DELTA_ENVELOPE_MARKER_RE.search(body)) and (rem := _parse_blocked_publication_findings(comment, marker, lane=lane, latest_base_change_at=latest_base_change_at, base_sevs=base_sevs, eff_sevs=blk_sevs)) is not None:
+            return bool(rem) and all(cm_decisions.decision_for_finding(f, decision_records) is not None for f in rem)
+        if "delta_envelope" in marker or audit_publication.DELTA_ENVELOPE_MARKER_RE.search(body):
+            return False
     if "delta_envelope" in marker or blk_sevs == frozenset(cm_config.VALID_BLOCKER_SEVERITIES):
         return cm_decisions.audit_blockers_are_decision_covered(body, decision_records, lane=lane)
     f_m, p_m = list(cm_decisions.AUDIT_FINDINGS_MARKER_RE.finditer(body)), list(cm_decisions.AUDIT_PUBLICATION_MARKER_RE.finditer(body))
@@ -660,25 +670,136 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
     ci_map = {sha: (sha in runs_by_sha and _check_historical_ci_passed(client, slug, sha, pr_number=pr_number, base_branch=base_branch, is_internal_check=is_internal_check, housekeeping_re=housekeeping_re, passing_conclusions=passing_conclusions, verify_hk=verify_hk, touched_paths=touched, check_runs=runs_by_sha[sha], is_trusted_audit_status=is_trusted_audit_status)) for sha in verified if sha != target}
     return diffs, ci_map, tuple(r for r in hist_runs if (s := str(r.get("head_sha") or "").strip().lower()) in verified_set or s in bad_shas)
 
-def effective_snapshot_blocker_severities(snapshot: Any, changed_paths: Sequence[str] | None = None) -> tuple[str, ...]:
-    base = snapshot.repo_policy.blocker_severities if snapshot.repo_policy is not None else cm_config.VALID_BLOCKER_SEVERITIES
-    if "P2" in base or snapshot.changed_files_incomplete or changed_paths is None or not snapshot.default_branch or snapshot.base_ref != snapshot.default_branch:
+def _is_safe_repo_path(path: str) -> bool:
+    return isinstance(path, str) and bool(path) and path == path.strip() and "\\" not in path and not any(ord(c) < 32 or ord(c) == 127 for c in path) and not any(p in {"", ".", ".."} for p in path.split("/"))
+
+
+def is_docs_only_path(path: str) -> bool:
+    """Fail-closed docs-only path classifier matching `scripts/classify_ci_scope.py`."""
+    if not _is_safe_repo_path(path):
+        return False
+    parts = path.split("/")
+    if any(p.startswith(".") for p in parts):
+        return False
+    if len(parts) == 1:
+        return path in _ROOT_EXACT_DOCS or (path.endswith(".md") and len(path) > 3)
+    return parts[0] == "docs" and (path == "docs/docs-manifest.yml" or (parts[-1].endswith(".md") and len(parts[-1]) > 3))
+
+
+def is_strictly_docs_only_pr(changed_paths: Sequence[str] | None, *, protected_paths: Sequence[str] = cm_config.DEFAULT_PROTECTED_PATHS) -> bool:
+    """Return True iff `changed_paths` is non-empty, strictly docs-only, and hits zero protected/regulated paths."""
+    if not changed_paths or isinstance(changed_paths, (str, bytes, bytearray)):
+        return False
+    paths = tuple(changed_paths)
+    if not all(is_docs_only_path(p) for p in paths):
+        return False
+    all_protected = tuple(dict.fromkeys((*cm_config.DEFAULT_PROTECTED_PATHS, *protected_paths)))
+    try:
+        if cm_config.matched_protected_paths(paths, all_protected):
+            return False
+        crit = policy_profiles.resolve_live_audit_profile("solo", None, paths)
+    except (ValueError, TypeError):
+        return False
+    return crit is None or crit.profile.name != "regulated"
+
+
+def is_blocked_check_run_advisory_only(
+    run: Mapping[str, Any], *, lane: str, pr_number: int, norm_lane: Callable[[str], str],
+    latest_base_change_at: str = "",
+    base_blocker_severities: Sequence[str] | frozenset[str] = cm_config.VALID_BLOCKER_SEVERITIES,
+    effective_blocker_severities: Sequence[str] | frozenset[str] = cm_config.VALID_BLOCKER_SEVERITIES,
+) -> bool:
+    """Return True iff a complete, non-truncated blocked Check Run has zero findings in `effective_blocker_severities`."""
+    base_sevs, eff_sevs = frozenset(base_blocker_severities), frozenset(effective_blocker_severities)
+    if not cm_config.MANDATORY_BLOCKER_SEVERITIES.issubset(eff_sevs) or eff_sevs >= base_sevs:
+        return False
+    if not _valid_check_run_ts(run) or not _check_run_after_base_change(run, latest_base_change_at):
+        return False
+    rows = parse_check_run_findings(run, expected_lane=lane, expected_pr_number=pr_number, norm_lane=norm_lane, blocker_severities=base_sevs)
+    return rows is not None and all(r["severity"] not in eff_sevs for r in rows)
+
+
+def _parse_blocked_publication_findings(
+    comment: Mapping[str, Any], marker: Mapping[str, Any], *, lane: str,
+    latest_base_change_at: str, base_sevs: frozenset[str], eff_sevs: frozenset[str],
+) -> tuple[cm_decisions.AuditFinding, ...] | None:
+    """Strictly parse a complete blocked publication comment and return findings still blocking under `eff_sevs`."""
+    body = str(comment.get("body") or "")
+    if not (_after_base_change(comment, latest_base_change_at) and _after_base_change({"created_at": utc_iso_from_epoch(marker.get("created_at"))}, latest_base_change_at) and _env_created_at_ok(marker, body, latest_base_change_at)):
+        return None
+    f_m, p_m = list(cm_decisions.AUDIT_FINDINGS_MARKER_RE.finditer(body)), list(cm_decisions.AUDIT_PUBLICATION_MARKER_RE.finditer(body))
+    if f_m or len(p_m) != 1 or (pl := cm_decisions._decode_json_object_no_dupes(p_m[0].group(1))) is None:
+        return None
+    exp_ln = cm_decisions._normalized_lane(lane)
+    if pl.get("schema") != cm_decisions.AUDIT_PUBLICATION_SCHEMA or pl.get("verdict") != "BLOCKED" or not (p_ln := cm_decisions._normalized_lane(str(pl.get("lane") or ""))) or (exp_ln and p_ln != exp_ln) or not isinstance(raw_f := pl.get("findings"), list) or not raw_f or pl.get("findings_truncated") is not False or ("findings_total" in pl and (isinstance(pl["findings_total"], bool) or not isinstance(pl["findings_total"], int) or pl["findings_total"] != len(raw_f))) or ((p_sha := str(pl.get("head_sha_start") or "").strip().lower()) and (p_end := str(pl.get("head_sha_end") or "").strip().lower()) and p_end != p_sha):
+        return None
+    em = audit_publication.DELTA_ENVELOPE_MARKER_RE.findall(body)
+    if len(em) > 1 or ("delta_envelope" in pl and em and em[0] != pl["delta_envelope"]):
+        return None
+    env: tuple[set[str], set[str]] | None = None
+    if (env_tok := pl["delta_envelope"] if "delta_envelope" in pl else (em[0] if em else None)) is not None:
+        if not _FULL_SHA_RE.fullmatch(p_sha) or (env := cm_decisions._delta_envelope_info(env_tok, lane=p_ln, verdict="BLOCKED", head_sha=p_sha)) is None or not env[0]:
+            return None
+    demoted, seen, remaining, has_orig_blk = base_sevs - eff_sevs, set(), [], False
+    for raw in raw_f:
+        if not isinstance(raw, Mapping):
+            return None
+        sev, title, fpath, fid, line = cm_decisions._compact(raw.get("severity")).upper(), cm_decisions._compact(raw.get("title"), 1_000), cm_decisions._compact(raw.get("file"), 1_000), cm_decisions._compact(raw.get("finding_id"), 1_000), raw.get("line")
+        orig_blk = (sev in {"P0", "P1"} or sev in env[1] or fid in env[0]) if env is not None else (sev in base_sevs)
+        still_blk = sev in eff_sevs or (orig_blk and sev not in demoted)
+        if sev not in {"P0", "P1", "P2", "P3"} or not title or not fpath or not fid or fid in seen or (line is not None and (isinstance(line, bool) or not isinstance(line, int) or line < 0)) or (env is not None and (sev in {"P0", "P1"} or sev in env[1]) and fid not in env[0]) or (not (cm_decisions.AUDIT_PUBLICATION_STABLE_ID_RE.fullmatch(fid) is not None and fid.split(":", 1)[0] == p_ln) and ((orig_blk or still_blk) or cm_decisions.AUDIT_PUBLICATION_DISPLAY_ID_RE.fullmatch(fid) is None)):
+            return None
+        seen.add(fid)
+        has_orig_blk = has_orig_blk or orig_blk
+        if still_blk:
+            remaining.append(cm_decisions.AuditFinding(severity=sev, title=title, location=f"{fpath}:{line}" if isinstance(line, int) and line >= 1 else fpath, detail="", lane=p_ln, finding_id=fid, title_is_sanitized=True, blocking=True, head_sha=p_sha if _FULL_SHA_RE.fullmatch(p_sha) else ""))
+    if not has_orig_blk or (env is not None and not env[0].issubset(seen)):
+        return None
+    return tuple(remaining)
+
+
+def is_blocked_publication_advisory_only(
+    comment: Mapping[str, Any], marker: Mapping[str, Any], *, lane: str,
+    latest_base_change_at: str = "",
+    base_blocker_severities: Sequence[str] | frozenset[str] = cm_config.VALID_BLOCKER_SEVERITIES,
+    effective_blocker_severities: Sequence[str] | frozenset[str] = cm_config.VALID_BLOCKER_SEVERITIES,
+) -> bool:
+    """Return True iff a complete, non-truncated blocked publication comment has zero findings still blocking under `effective_blocker_severities`."""
+    base_sevs, eff_sevs = frozenset(base_blocker_severities), frozenset(effective_blocker_severities)
+    if not cm_config.MANDATORY_BLOCKER_SEVERITIES.issubset(eff_sevs) or eff_sevs >= base_sevs:
+        return False
+    rem = _parse_blocked_publication_findings(comment, marker, lane=lane, latest_base_change_at=latest_base_change_at, base_sevs=base_sevs, eff_sevs=eff_sevs)
+    return rem is not None and not rem
+
+
+def effective_snapshot_blocker_severities(snapshot: Any, changed_paths: Sequence[str] | None = None, *, protected_paths: Sequence[str] = ()) -> tuple[str, ...]:
+    policy = snapshot.repo_policy
+    if policy is None or policy.policy_error is not None:
         return cm_config.VALID_BLOCKER_SEVERITIES
-    prof = snapshot.repo_policy.policy_profile if snapshot.repo_policy is not None else None
-    _, eff, _ = cm_config.resolve_live_blocker_policy(prof, None, frozenset(base), changed_paths)
+    base = policy.blocker_severities
+    if snapshot.changed_files_incomplete or changed_paths is None or not snapshot.default_branch or snapshot.base_ref != snapshot.default_branch:
+        return cm_config.VALID_BLOCKER_SEVERITIES
+    if policy.docs_only_severities is not None:
+        docs_set, base_set = frozenset(policy.docs_only_severities), frozenset(base)
+        if cm_config.MANDATORY_BLOCKER_SEVERITIES.issubset(docs_set) and docs_set.issubset(base_set) and is_strictly_docs_only_pr(changed_paths, protected_paths=(*policy.protected_paths, *protected_paths)):
+            return tuple(s for s in cm_config.VALID_BLOCKER_SEVERITIES if s in docs_set)
+    if "P2" in base:
+        return cm_config.VALID_BLOCKER_SEVERITIES
+    _, eff, _ = cm_config.resolve_live_blocker_policy(policy.policy_profile, None, frozenset(base), changed_paths)
     return tuple(s for s in cm_config.VALID_BLOCKER_SEVERITIES if s in eff)
 
 
 def collect_publication_signals(snapshot: Any, *, trusted_audit_authors: frozenset[str], exact_head_verdicts: Mapping[str, str], collect_p2_history: bool, parse_binding: Callable[..., Any], is_attested: Callable[..., bool], norm_lane: Callable[[str], str], allow_solo_owner_self: bool = False, repo_owner: str = "", allow_solo_org: bool = False, is_trusted_check_run: Callable[[Mapping[str, Any]], bool] | None = None, blocker_severities: Sequence[str] | frozenset[str] | None = None) -> tuple[frozenset[str], bool, tuple[P2RoundEntry, ...], frozenset[str]]:
     target_sha, owners = snapshot.head_sha.lower(), merge_decision_authorities(snapshot.repo_policy.owner_logins if snapshot.repo_policy is not None else (), snapshot.owner_logins)
-    blk_sevs = tuple(blocker_severities) if blocker_severities is not None else (snapshot.repo_policy.blocker_severities if snapshot.repo_policy is not None else cm_config.VALID_BLOCKER_SEVERITIES)
+    base_blk_sevs = snapshot.repo_policy.blocker_severities if snapshot.repo_policy is not None else cm_config.VALID_BLOCKER_SEVERITIES
+    blk_sevs = tuple(blocker_severities) if blocker_severities is not None else base_blk_sevs
     decision_records, protected_waived = collect_trusted_decisions(snapshot.comments, authorities=effective_decision_authorities(snapshot, owners=owners), owner_authorities=owners, head_sha=target_sha, pr_author=snapshot.author, base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at, allow_solo_owner_self=allow_solo_owner_self, repo_owner=repo_owner, allow_solo_org=allow_solo_org)
     trusted_lower, latest_head, p2_entries, comment_slots = {a.lower() for a in trusted_audit_authors}, {}, [], {}
     for idx, c in enumerate(snapshot.comments):
         if str(((c.get("user") or {}).get("login")) or "").strip().lower() == "github-actions[bot]" and "github-actions[bot]" in trusted_lower and (parsed := parse_binding(c, repo_id=snapshot.repo_id, pr_number=snapshot.pr_number, head_sha=None if collect_p2_history else target_sha)) is not None:
             marker, run_id, comment_id, _ = parsed
             if is_attested(snapshot, body=(body := str(c.get("body") or "")), run_id=run_id, comment_id=comment_id, target_head_sha=(rsha := str(marker.get("head_sha_start") or "").lower())) and (lane := norm_lane(raw_lane := str(marker.get("lane") or ""))) and (vval := str(marker.get("verdict") or "").strip().upper()) in {"PASS", "BLOCKED"}:
-                c_waived = rsha == target_sha and vval == "BLOCKED" and is_blocked_publication_waived(c, marker, lane=raw_lane, decision_records=decision_records, latest_base_change_at=snapshot.latest_base_change_at, blocker_severities=blk_sevs)
+                c_waived = rsha == target_sha and vval == "BLOCKED" and (is_blocked_publication_waived(c, marker, lane=raw_lane, decision_records=decision_records, latest_base_change_at=snapshot.latest_base_change_at, blocker_severities=blk_sevs, base_blocker_severities=base_blk_sevs) or is_blocked_publication_advisory_only(c, marker, lane=raw_lane, latest_base_change_at=snapshot.latest_base_change_at, base_blocker_severities=base_blk_sevs, effective_blocker_severities=blk_sevs))
                 sk = (marker.get("created_at") if type(marker.get("created_at")) is int else 0, comment_id, idx)
                 if collect_p2_history and _after_base_change(c, snapshot.latest_base_change_at) and _after_base_change({"created_at": (ts := utc_iso_from_epoch(marker.get("created_at"), str(c.get("created_at") or "")))}, snapshot.latest_base_change_at):
                     if (rsha, lane) not in comment_slots or sk >= comment_slots[(rsha, lane)][0]:
@@ -705,7 +826,7 @@ def collect_publication_signals(snapshot: Any, *, trusted_audit_authors: frozens
         for (rsha, lane), ((_st, rid, idx), run) in (*cr_hist.items(), *cr_head.items()):
             is_fail, ts = (str(run.get("status") or "").lower() == "completed" and str(run.get("conclusion") or "").lower() == "failure"), _valid_check_run_ts(run)
             if rsha == target_sha and is_fail:
-                if is_blocked_check_run_waived(run, lane=lane, pr_number=snapshot.pr_number, head_sha=target_sha, decision_records=decision_records, norm_lane=norm_lane, latest_base_change_at=snapshot.latest_base_change_at, blocker_severities=blk_sevs):
+                if is_blocked_check_run_waived(run, lane=lane, pr_number=snapshot.pr_number, head_sha=target_sha, decision_records=decision_records, norm_lane=norm_lane, latest_base_change_at=snapshot.latest_base_change_at, blocker_severities=blk_sevs) or is_blocked_check_run_advisory_only(run, lane=lane, pr_number=snapshot.pr_number, norm_lane=norm_lane, latest_base_change_at=snapshot.latest_base_change_at, base_blocker_severities=base_blk_sevs, effective_blocker_severities=blk_sevs):
                     if exact_head_verdicts.get(lane) == "pass":
                         waived_lanes.add(lane)
                         if collect_p2_history and ts: _append_cr_p2(rsha, lane, "pass", (0, 0, 0, (), (), ()), ts, rid, idx)  # noqa: E701
