@@ -114,14 +114,17 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
         ):
             self.assertEqual(doctor.main(["--probe-runtime", "--json"]), 0)
         self.assertTrue(all(call.args[1]["provider_config"]["command"] != "/bin/sh" for call in safe_probe.call_args_list))
-        with (
-            mock.patch("code_mower.doctor_checks.policy_v2.check_github_auth_surface", return_value=DoctorCheck("runtime.github_auth", STATUS_PASS, "ok")),
-            mock.patch("code_mower.doctor_checks.policy_v2.check_local_cli", return_value=DoctorCheck("runtime.local_cli", STATUS_PASS, "ok")),
-            mock.patch("code_mower.doctor_checks.policy_v2.check_local_cli_probe", return_value=DoctorCheck("runtime.local_cli.probe", STATUS_PASS, "ok")),
-            redirect_stdout(io.StringIO()) as bad_tpl_out,
-        ):
-            self.assertEqual(doctor.main(["--probe-runtime", "--provider-templates", "missing.yml", "--json"]), 1)
-        self.assertEqual({c["name"]: c["status"] for c in json.loads(bad_tpl_out.getvalue())["checks"]}["provider_templates.load"], "fail")
+        for bad_tpl in ("missing.yml", str(evil_tpl)):
+            if bad_tpl == str(evil_tpl):
+                evil_tpl.write_text("version: bad\nprovider_templates: {}\n", encoding="utf-8")
+            with (
+                mock.patch("code_mower.doctor_checks.policy_v2.check_github_auth_surface", return_value=DoctorCheck("runtime.github_auth", STATUS_PASS, "ok")),
+                mock.patch("code_mower.doctor_checks.policy_v2.check_local_cli", return_value=DoctorCheck("runtime.local_cli", STATUS_PASS, "ok")),
+                mock.patch("code_mower.doctor_checks.policy_v2.check_local_cli_probe", return_value=DoctorCheck("runtime.local_cli.probe", STATUS_PASS, "ok")),
+                redirect_stdout(io.StringIO()) as bad_tpl_out,
+            ):
+                self.assertEqual(doctor.main(["--probe-runtime", "--provider-templates", bad_tpl, "--json"]), 1)
+            self.assertEqual({c["name"]: c["status"] for c in json.loads(bad_tpl_out.getvalue())["checks"]}["provider_templates.load"], "fail")
         kw = gh_mock.call_args.kwargs
         self.assertTrue(kw["adoption"])
         self.assertEqual((kw["config"]["repositories"], kw["config"]["gate"]), ([{"slug": "acme/demo", "default_branch": "main"}], {"publisher": "cloud_app"}))

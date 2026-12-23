@@ -120,7 +120,7 @@ def run_policy_v2_doctor(
         checks = [DoctorCheck(
             _CHECK, STATUS_FAIL, f"invalid .code-mower/policy.yml: {exc}",
             detail={"config_format": "policy_v2", "valid": False},
-            remediation="Fix `.code-mower/policy.yml` or regenerate it with `code-mower init --preset team --apply`.",
+            remediation="Fix `.code-mower/policy.yml`, or remove the invalid file and regenerate it with `code-mower init --preset team --apply`.",
         )]
         return DoctorReport(str(policy_path), str(provider_templates_path), profile, tuple(checks))
 
@@ -139,7 +139,7 @@ def run_policy_v2_doctor(
         ))
         try:
             package.load_provider_templates(provider_templates_path)
-        except (OSError, config.ConfigError) as exc:
+        except (OSError, config.ConfigError, ValueError, TypeError) as exc:
             checks.append(DoctorCheck(
                 "provider_templates.load", STATUS_FAIL, f"cannot load provider templates: {exc}",
                 remediation="Run from the repository root, install the packaged templates, or pass a readable --provider-templates path.",

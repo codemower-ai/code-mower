@@ -193,8 +193,10 @@ def load_inputs(
                     status=STATUS_FAIL,
                     message=code_mower_config._format_issues(issues),
                     remediation=(
-                        "Fix the listed config issues or regenerate the starter "
-                        "setup with `code-mower init --preset team --apply`."
+                        "Fix the listed issues in `code-mower.yml`, or migrate to "
+                        "zero-workflow `.code-mower/policy.yml` (`code-mower init "
+                        "--preset team --apply`, transfer custom settings, and "
+                        "remove legacy `code-mower.yml`)."
                     ),
                 )
             )
