@@ -142,9 +142,11 @@ class DocsOnlyBlockingPolicyTests(unittest.TestCase):
             ("truncated_findings", _mk_snap(policy=docs_pol, runs=(cr_trunc,))),
             ("missing_findings_table", _mk_snap(policy=docs_pol, runs=(cr_no_text,))),
             ("malformed_p3_only", _mk_snap(policy=docs_pol, runs=(cr_p3,))),
+            ("stable_id_p3_check_run", _mk_snap(policy=docs_pol, runs=(_mk_cr(findings=[*p2_only, {"finding_id": "codex:" + "9" * 20, "severity": "P3", "file": "docs/guide.md", "line": 3, "title": "Possible delta P3 blocker"}]),))),
             ("stale_before_base_change", _mk_snap(policy=docs_pol, runs=(cr_p2,), latest_base_change_at="2026-12-14T00:06:00Z")),
             ("failing_commit_status", _mk_snap(policy=docs_pol, runs=(cr_p2,), statuses=({"context": "code-mower/audit/codex", "state": "failure", "creator": {"login": "trusted-auditor[bot]"}},))),
-            ("direct_bogus_policy", _mk_snap(policy=policy_parity.RepoPolicy(docs_only_severities=("P0",)), runs=(cr_p2,))),
+            ("direct_bogus_policy", _mk_snap(policy=policy_parity.RepoPolicy(docs_only_severities=("P0",), gate_publisher="cloud_app"), runs=(cr_p2,))),
+            ("pinned_actions_policy", _mk_snap(policy=policy_parity.RepoPolicy(docs_only_severities=("P0", "P1"), gate_publisher="actions"), runs=(cr_p2,))),
         ):
             with self.subTest(case=label):
                 self.assertEqual(ev(snap).reasons, ("audit_blocked",))

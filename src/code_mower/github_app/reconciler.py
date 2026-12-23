@@ -3466,7 +3466,7 @@ class Reconciler:
         hard_blk = any(s != "success" for s in st_by_ctx.values()) or (not has_dec_c and (any(_is_hard_cr(ln, r) for (_s, ln), (_k, r) in head_cr_map.items()) or any(v == "BLOCKED" and not p2_only for _k, v, p2_only in latest_pub_v.values())))
         has_blocked_cr, has_blocked_pub_c = bool(head_cr_map and not hard_blk and any(_is_p2_cr(ln, r) for (_s, ln), (_k, r) in head_cr_map.items())), bool(not hard_blk and any(v == "BLOCKED" and p2_only for _k, v, p2_only in latest_pub_v.values()))
         needs_docs_only_tl = bool(
-            repo_policy is not None and repo_policy.docs_only_severities is not None
+            repo_policy is not None and repo_policy.docs_only_severities is not None and repo_policy.gate_publisher == "cloud_app"
             and not changed_files_incomplete and changed_files and default_branch and base_branch == default_branch
             and (docs_tl_paths := policy_parity._snapshot_docs_only_paths(PullRequestSnapshot(repo=slug, repo_id=repo_id, pr_number=pr_number, head_sha=head_sha, state="open", draft=False, author=pr_author, labels=(), head_ref="", base_ref=base_branch, updated_at="", default_branch=default_branch, changed_files=changed_files, changed_files_incomplete=changed_files_incomplete, changed_files_count=declared_changed_files, pr_changed_files=declared_changed_files))) is not None
             and policy_parity.is_strictly_docs_only_pr(docs_tl_paths, protected_paths=tuple(dict.fromkeys((*DEFAULT_PROTECTED_PATH_PREFIXES, *repo_policy.protected_paths))))

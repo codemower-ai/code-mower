@@ -258,7 +258,7 @@ def export_repo_policy_projection(config_text: str) -> dict[str, Any]:
     if policy.auto_merge != AutoMergePolicy():
         projection["auto_merge"] = policy.auto_merge.to_dict()
     if policy.blocker_severities != cm_config.VALID_BLOCKER_SEVERITIES: projection["blocker_severities"] = list(policy.blocker_severities)  # noqa: E701
-    if policy.docs_only_severities is not None: projection["docs_only_severities"] = list(policy.docs_only_severities)  # noqa: E701
+    if policy.docs_only_severities is not None and policy.gate_publisher == "cloud_app": projection["docs_only_severities"] = list(policy.docs_only_severities)  # noqa: E701
     if policy.policy_profile is not None and (policy.policy_profile == "solo" or policy.blocker_severities != cm_config.VALID_BLOCKER_SEVERITIES): projection["policy_profile"] = policy.policy_profile  # noqa: E701
     if policy.p2_followup_issue is not None: projection["p2_followup_issue"] = policy.p2_followup_issue  # noqa: E701
     if parse_repo_policy_projection(projection).policy_error is not None:
@@ -742,7 +742,8 @@ def is_blocked_check_run_advisory_only(
     if not _valid_check_run_ts(run) or not _check_run_after_base_change(run, latest_base_change_at):
         return False
     rows = parse_check_run_findings(run, expected_lane=lane, expected_pr_number=pr_number, norm_lane=norm_lane, blocker_severities=base_sevs)
-    return rows is not None and all(r["severity"] not in eff_sevs for r in rows)
+    demoted = base_sevs - eff_sevs
+    return rows is not None and all(r["severity"] in demoted or (r["severity"] not in eff_sevs and cm_decisions.AUDIT_PUBLICATION_DISPLAY_ID_RE.fullmatch(r["finding_id"]) is not None) for r in rows)
 
 
 def _parse_blocked_publication_findings(
@@ -807,7 +808,7 @@ def effective_snapshot_blocker_severities(snapshot: Any, changed_paths: Sequence
     base = policy.blocker_severities
     if snapshot.changed_files_incomplete or changed_paths is None or not snapshot.default_branch or snapshot.base_ref != snapshot.default_branch:
         return cm_config.VALID_BLOCKER_SEVERITIES
-    if policy.docs_only_severities is not None:
+    if policy.docs_only_severities is not None and policy.gate_publisher == "cloud_app":
         docs_set, base_set, docs_paths = frozenset(policy.docs_only_severities), frozenset(base), _snapshot_docs_only_paths(snapshot)
         if docs_paths is not None and tuple(changed_paths) == docs_paths and cm_config.MANDATORY_BLOCKER_SEVERITIES.issubset(docs_set) and docs_set.issubset(base_set) and is_strictly_docs_only_pr(docs_paths, protected_paths=(*policy.protected_paths, *protected_paths)):
             return tuple(s for s in cm_config.VALID_BLOCKER_SEVERITIES if s in docs_set)
