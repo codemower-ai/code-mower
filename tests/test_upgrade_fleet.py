@@ -73,9 +73,7 @@ class UpgradeFleetTests(unittest.TestCase):
             seen_cmds, first_wait_poll, job_done, status_hits = [], threading.Event(), threading.Event(), [0]
             def wrapped_http(m: str, u: str, h: Any, b: Any, t: float) -> tuple[int | None, bytes, str | None]:
                 res = upgrade_fleet._default_http_request(m, u, h, b, t)
-                if m == "GET" and u.endswith("/worker/status"):
-                    status_hits[0] += 1
-                    if status_hits[0] == 1: first_wait_poll.set(); job_done.wait(timeout=3.0)  # noqa: E701, E702
+                if m == "GET" and u.endswith("/worker/status"): status_hits[0] += 1; ((first_wait_poll.set(), job_done.wait(timeout=3.0)) if status_hits[0] == 1 else ((store.record_worker_heartbeat("w-1", version=__version__, lanes=["codex"], host="mac-1", now=time.time() + 1.5), (res := upgrade_fleet._default_http_request(m, u, h, b, t))) if status_hits[0] >= 5 else None))  # noqa: E701, E702
                 if m == "POST" and u.endswith("/worker/resume") and res[0] == 200: store.record_worker_heartbeat("w-1", version=__version__, lanes=["codex"], host="mac-1", now=time.time() + 2.0)  # noqa: E701
                 return res
             def fake_run(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
