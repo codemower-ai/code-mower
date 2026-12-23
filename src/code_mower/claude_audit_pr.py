@@ -2260,11 +2260,13 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
         result_verdict = "UNKNOWN"
         trailer = STALE_TRAILER
     else:
+        omit_p2_pub = docs_only_applied and parsed.verdict == "BLOCKED" and "P2" not in effective_blockers
+        pub_raw = [item for item in parsed.findings if isinstance(item, dict) and not (omit_p2_pub and str(item.get("severity") or "").strip().upper() == "P2")]
         envelope_marker = "" if (private_context is not None or not current_policy_digest or (delta_plan.is_delta and parsed.verdict != "PASS")) else code_mower_delta_prompt.build_fresh_envelope_marker(
             base_sha=config.base_ref, head_sha=head_sha_start, policy_digest=current_policy_digest, lane="claude",
             blocker_severities=effective_blockers,
-            findings=tuple(_normalize_structured_finding(item, lane="claude", roots=repo_roots) for item in parsed.findings if isinstance(item, dict)),
-            total_findings=len(parsed.findings), rendered_limit=MAX_RENDERED_FINDINGS, verdict=parsed.verdict,
+            findings=tuple(_normalize_structured_finding(item, lane="claude", roots=repo_roots) for item in pub_raw),
+            total_findings=len(pub_raw), rendered_limit=MAX_RENDERED_FINDINGS, verdict=parsed.verdict,
         )
         comment_body = format_comment(
             parsed,
@@ -2334,7 +2336,7 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
                         item, lane="claude", roots=repo_roots
                     )
                     for item in parsed.findings
-                    if isinstance(item, dict) and not (docs_only_applied and result_verdict == "BLOCKED" and not envelope_marker and "P2" not in effective_blockers and str(item.get("severity") or "").strip().upper() == "P2")
+                    if isinstance(item, dict) and not (docs_only_applied and result_verdict == "BLOCKED" and "P2" not in effective_blockers and str(item.get("severity") or "").strip().upper() == "P2")
                 )
                 or None
             )

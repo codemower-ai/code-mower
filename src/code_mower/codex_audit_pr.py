@@ -2893,13 +2893,15 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
         result_verdict = "UNKNOWN"
         trailer = STALE_TRAILER
     else:
-        normalized_findings = tuple(_normalize_structured_finding(item, lane="codex", roots=worktree_roots) for item in parsed.structured_findings if isinstance(item, dict))
+        omit_p2_pub = docs_only_applied and parsed.verdict == "BLOCKED" and "P2" not in effective_blockers
+        pub_raw = [item for item in parsed.structured_findings if isinstance(item, dict) and not (omit_p2_pub and str(item.get("severity") or "").strip().upper() == "P2")]
+        normalized_findings = tuple(_normalize_structured_finding(item, lane="codex", roots=worktree_roots) for item in pub_raw)
         suppress_delta_envelope = delta_plan.is_delta and parsed.verdict != "PASS"
         envelope_marker = "" if (private_evidence_active or bool(context_notice) or suppress_delta_envelope) else code_mower_delta_prompt.build_fresh_envelope_marker(
             base_sha=config.base_ref, head_sha=head_sha_start, policy_digest=current_policy_digest, lane="codex",
             blocker_severities=effective_blockers,
             findings=normalized_findings,
-            total_findings=len(parsed.structured_findings), rendered_limit=MAX_RENDERED_FINDINGS, verdict=parsed.verdict,
+            total_findings=len(pub_raw), rendered_limit=MAX_RENDERED_FINDINGS, verdict=parsed.verdict,
         )
         comment_body = format_comment(
             parsed,
@@ -2957,7 +2959,7 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
                         item, lane="codex", roots=worktree_roots
                     )
                     for item in parsed.structured_findings
-                    if isinstance(item, dict) and not (docs_only_applied and result_verdict == "BLOCKED" and not envelope_marker and "P2" not in effective_blockers and str(item.get("severity") or "").strip().upper() == "P2")
+                    if isinstance(item, dict) and not (docs_only_applied and result_verdict == "BLOCKED" and "P2" not in effective_blockers and str(item.get("severity") or "").strip().upper() == "P2")
                 )
                 or None
             )
