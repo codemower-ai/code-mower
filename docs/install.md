@@ -385,9 +385,12 @@ code-mower smoke
 The smoke test runs offline by default. Follow the guide to verify the live
 gate and set up branch protection in two stages.
 
-**Diagnostics & local Board.** After committing `.code-mower/policy.yml`
-(or validating a staged file with `code-mower policy validate --config .code-mower.generated/.code-mower/policy.yml`),
-verify local policy, lane status, and the optional local Board:
+**Diagnostics & local Board.** If you staged `.code-mower/policy.yml` under
+`.code-mower.generated/`, validate the staged file first with
+`code-mower policy validate --config .code-mower.generated/.code-mower/policy.yml`.
+Once `.code-mower/policy.yml` is installed at the repository root, verify
+repository policy, local runtime readiness, lane status, and the optional local
+Board:
 
 ```bash
 code-mower policy validate

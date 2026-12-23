@@ -332,8 +332,9 @@ When the Cloud Gate GitHub App is installed and active, it publishes the
   in `.code-mower/policy.yml` (on a control plane running `--profile active_pr_ops`
   with `CODE_MOWER_GITHUB_APP_ALLOW_AUTO_MERGE=1` and the GitHub App granted
   `contents: write` plus `pull_requests: write`) lets Cloud Gate squash-merge
-  non-protected PRs automatically once `code-mower/gate`, required CI, and
-  builder provenance (`builder:<vendor>` label / commit trailer) pass. When
+  non-protected PRs automatically once `code-mower/gate`, required CI, and the
+  required `builder:<vendor>` PR label (matching the `CODE_MOWER_BUILDER:<vendor>`
+  commit trailer) pass. When
   `auto_merge.require_label` is omitted, no extra per-PR `code-mower:auto-merge`
   label is required (set `auto_merge.require_label` to opt into per-PR label
   gating). Protected paths always fail closed and require human approval.
