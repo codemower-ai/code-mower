@@ -67,8 +67,9 @@ class WorkerDrainStateStoreTests(unittest.TestCase):
                     with self.assertRaises(GateStateStoreValidationError): store.set_worker_drain(bad_id, draining=True)  # type: ignore[arg-type]  # noqa: E701
                 for bad_claim_id in ("*", "../w1", "w1/foo"):
                     with self.assertRaises(GateStateStoreValidationError): store.claim_job(bad_claim_id, ["codex"])  # noqa: E701
-                for bad_reason in ("ghp_" + "A" * 36, "bad\nreason", " leading", "x" * 257, 123):
+                for bad_reason in ("ghp_" + "A" * 36, "tok_X9kP2mQ7vL4nR8wZ3yB6cF1hJ5tD0sA", "bad\nreason", " leading", "x" * 257, 123):
                     with self.assertRaises(GateStateStoreValidationError): store.set_worker_drain("*", draining=True, reason=bad_reason)  # type: ignore[arg-type]  # noqa: E701
+                with self.assertRaises(GateStateStoreValidationError): store.set_worker_drain("*", draining=True, requested_by="tok_X9kP2mQ7vL4nR8wZ3yB6cF1hJ5tD0sA")  # noqa: E701
                 with self.assertRaises(GateStateStoreValidationError): store.set_worker_drain("*", draining="yes")  # type: ignore[arg-type]  # noqa: E701
             with GateStateStore(db_path, lease_ttl_seconds=60.0, clock=lambda: now[0]) as reopened:
                 self.assertTrue(reopened.is_worker_draining("w-2"))
