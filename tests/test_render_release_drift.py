@@ -25,6 +25,16 @@ class RenderReleaseActiveDocDriftTests(unittest.TestCase):
     def test_manifest_scope_current_pins_and_path_traversal_guard(self) -> None:
         repo = self._make_repo("2.3.0"); (repo / "docs/docs-manifest.yml").write_text(yaml.safe_dump({"documents": [{"path": "docs/install.md", "status": "canonical"}, {"path": "docs/supporting.md", "status": "supporting"}, {"path": "docs/frozen.md", "status": "frozen"}]}), encoding="utf-8")  # noqa: E702
         for rel in ("docs/supporting.md", "docs/frozen.md"): (repo / rel).write_text("Install `code-mower==1.4.0`.\n", encoding="utf-8")  # noqa: E701
-        (repo / "docs/install.md").write_text((repo / "docs/install.md").read_text(encoding="utf-8") + "\nCurrent pin `code-mower==2.3.0`, `codemower-ai/code-mower.git@v2.3.0`, https://github.com/codemower-ai/code-mower/releases/tag/v2.3.0.\n", encoding="utf-8"); self.assertEqual((render_release.find_active_doc_version_drift(repo, "2.3.0"), render_release.render(repo, check=True)), ([], []))  # noqa: E702
+        (repo / "docs/install.md").write_text((repo / "docs/install.md").read_text(encoding="utf-8") + "\nCurrent pin `code-mower==2.3.0`, `code-mower [dev]==2.3.0`, `codemower-ai/code-mower.git@v2.3.0`, `github.com/codemower-ai/code-mower@v2.3.0`, https://github.com/codemower-ai/code-mower/releases/tag/v2.3.0.\n", encoding="utf-8"); self.assertEqual((render_release.find_active_doc_version_drift(repo, "2.3.0"), render_release.render(repo, check=True)), ([], []))  # noqa: E702
         (repo / "docs/docs-manifest.yml").write_text(yaml.safe_dump({"documents": [{"path": "../outside.md", "status": "canonical"}]}), encoding="utf-8")
         self.assertRaisesRegex(ValueError, "escapes repository root", render_release.find_active_doc_version_drift, repo, "2.3.0")
+    def test_spaced_extras_and_git_pins_without_dot_git_suffix(self) -> None:
+        repo = self._make_repo("2.3.0")
+        (repo / "docs/guide.md").write_text(
+            "Install `code-mower [dev]==2.2.0`, `code-mower  [coworker, dev] == 2.2.0`, "
+            "`github.com/codemower-ai/code-mower@v2.2.0`, `CodeMower-AI/Code-Mower@v2.2.0`, "
+            "`other-codemower-ai/code-mower@v2.2.0`.\n",
+            encoding="utf-8",
+        )
+        hits = render_release.find_active_doc_version_drift(repo, "2.3.0")
+        self.assertEqual((len(hits), sum("stale package-spec" in h for h in hits), sum("stale git-pin" in h for h in hits)), (4, 2, 2))

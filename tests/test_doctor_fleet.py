@@ -940,5 +940,55 @@ class DoctorFleetTests(unittest.TestCase):
             )
             self.assertEqual((applied["summary"]["up_to_date"], applied["summary"]["applied"], applied["summary"]["errors"], env.mutations), (2, 0, 0, []))
 
+    def test_custom_workflow_direct_audit_commands_and_separator_standalone_assigns(self) -> None:
+        def _wf(run_cmd: str) -> dict[str, object]:
+            return {"jobs": {"t": {"runs-on": "ubuntu-latest", "steps": [{"run": run_cmd}]}}}
+        for positive in (
+            "set -euo pipefail; CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh",
+            "x=${FOO#bar}; CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh",
+            "x=${#FOO} && export CODE_MOWER_STANDALONE_REF=v2.2.0",
+            "echo $((1 << 2)); code-mower codex-audit --pr 1",
+            "((a = 1 << 2))\nCODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh",
+            "cd subdir && export CODE_MOWER_STANDALONE_REF=v2.2.0",
+            "false || env FOO=1 CODE_MOWER_STANDALONE_PATH=/opt/cm ./run.sh",
+            "echo hi | CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh",
+            "if true; then CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh; fi",
+            "code-mower codex-audit --pr 1",
+            "code-mower local-llm audit --pr 1",
+            "timeout 300 code-mower claude-audit --pr 1",
+            "cd repo && /opt/venv/bin/code-mower claude-audit --pr 1",
+            "python3 -u -m code_mower codex-audit --pr 1",
+            "python -m code_mower.claude_audit_pr --pr 1",
+            "python3 tools/codex_audit_pr.py --pr 1",
+            "bash -e -o pipefail tools/run_codex_audit_pr.sh",
+            "./tools/run_claude_audit_pr.sh",
+            "./tools/run_antigravity_audit_pr.sh --pr 1",
+            "uv run --frozen code-mower codex-audit --pr 1",
+            "pipx run code-mower==2.3.0 codex-audit --pr 1",
+            "code-mower \\\n  codex-audit --pr 1",
+            "cat <<'EOF'\nit's a note\nEOF\ncode-mower codex-audit --pr 1",
+            'set -e; CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh "unclosed',
+        ):
+            self.assertTrue(doctor_fleet._workflow_has_cm_invocation(_wf(positive)), positive)
+        for negative in (
+            "code-mower cloud dogfood --json",
+            "code-mower calibration bench --list --json",
+            "code-mower local-llm probe --json",
+            "code-mower local-llm profiles",
+            "code-mower local-llm bakeoff --json",
+            "python -m code_mower local-llm probe",
+            'python -m pip install "code-mower==2.3.0"',
+            'echo "Step 1; CODE_MOWER_STANDALONE_REF=v1.0.0; code-mower codex-audit"',
+            'echo "Step 1; my_run_codex_audit_pr.sh.bak" >> "$GITHUB_STEP_SUMMARY"',
+            'echo "" CODE_MOWER_STANDALONE_REF=v1.0.0',
+            "npm test # ; CODE_MOWER_STANDALONE_REF=v1.0.0 && code-mower codex-audit",
+            "python3 -c 'print(\"codex-audit\")'",
+            "cat <<'EOF'\nit's just a heredoc\ncode-mower codex-audit --pr 1\nCODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh\nEOF\nnpm test",
+            "cat <<-EOF\n\tcode-mower claude-audit --pr 1\n\tEOF\nnpm test",
+            'echo "usage:\ncode-mower codex-audit --pr 1\nCODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh\n"',
+            "echo 'usage:\ncode-mower claude-audit --pr 1\n'",
+        ):
+            self.assertFalse(doctor_fleet._workflow_has_cm_invocation(_wf(negative)), negative)
+
 if __name__ == "__main__":
     unittest.main()

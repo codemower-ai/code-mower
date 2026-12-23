@@ -289,7 +289,13 @@ _LEGACY_WORKFLOW_TITLES = frozenset({
 })
 _HOSTED_BRIDGE_ENV_KEYS = frozenset({"PR_NUMBER", "EXPECTED_HEAD_SHA", "NEEDS_LABEL"})
 _LEGACY_RUNNER_LABELS = frozenset({"code-mower-audit", "code-mower-lane"})
-_INLINE_STANDALONE_ASSIGN_RE = re.compile(r"(?m)^[ \t]*(?:(?:export|env)[ \t]+)?(?:[A-Za-z_][A-Za-z0-9_]*=[^\s;&|]+[ \t]+)*CODE_MOWER_STANDALONE_[A-Z0-9_]*=")
+_DIRECT_AUDIT_SUBCOMMANDS = frozenset({"codex-audit", "claude-audit", "antigravity-cli", "gemini-cli", "devin-cli-audit", "coderabbit-cli", "grok-build", "hermes-cli", "muse-cli", "gate-health"})
+_DIRECT_AUDIT_MODULES = frozenset({"codex_audit_pr", "claude_audit_pr", "antigravity_cli_audit_pr", "gemini_cli_audit_pr", "devin_cli_audit_pr", "coderabbit_cli_audit_pr", "grok_build_audit_pr", "hermes_cli_audit_pr", "muse_cli_audit_pr", "local_llm_audit_pr", "gate_health"})
+_LEGACY_AUDIT_SCRIPT_NAMES = frozenset({f"run_{m}.sh" for m in _DIRECT_AUDIT_MODULES} | {f"{m}.py" for m in _DIRECT_AUDIT_MODULES} | {"run_antigravity_audit_pr.sh", "run_code_mower_gate.sh", "antigravity_shadow_helper.py"})
+_SHELL_LEAD_KEYWORDS = frozenset({"!", "if", "then", "elif", "else", "do", "time", "exec", "command", "nohup"})
+_SHELL_ASSIGN_RE, _STANDALONE_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*="), re.compile(r"^CODE_MOWER_STANDALONE_[A-Z0-9_]*=")
+_PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?\Z")
+_INLINE_STANDALONE_ASSIGN_RE = re.compile(r"(?m)(?:^|[;&|])[ \t]*(?:(?:export|env)[ \t]+)?(?:[A-Za-z_][A-Za-z0-9_]*=[^\s;&|]+[ \t]+)*CODE_MOWER_STANDALONE_[A-Z0-9_]*=")
 _POLICY_YAML_ERR_MAP = (("anchors and aliases", "YAML anchors/aliases are not allowed"), ("explicit yaml tag", "explicit YAML tags are not allowed"), ("duplicate yaml key", "duplicate YAML mapping key"), ("mapping key must be a scalar", "YAML mapping keys must be strings"), ("exceeds maximum allowed size", "exceeds maximum allowed size"))
 _POLICY_SCHEMA_ERR_MAP = (("exceeds maximum allowed size", "exceeds maximum allowed size"), ("top-level document must be a mapping", "top-level document must be a mapping"), ("unknown policy spec key", "unknown policy spec key(s)"), ("unknown blocking key", "unknown blocking key(s)"), ("unknown budgets key", "unknown budgets key(s)"), ("unknown auto_approve key", "unknown auto_approve key(s)"), ("version must be", f"version must be {policy_spec.POLICY_SPEC_VERSION}"), ("blocking.severities", "invalid blocking.severities"), ("blocking.p2_round_limit", "invalid blocking.p2_round_limit"), ("blocking must be", "blocking must be a mapping"), ("lanes", "invalid lanes configuration"), ("gate_publisher", "invalid gate_publisher (expected cloud_app or github_actions)"), ("auto_approve", "invalid auto_approve configuration"), ("protected_paths", "invalid protected_paths"), ("budgets.max_diff_bytes", "invalid budgets.max_diff_bytes"), ("budgets.max_pr_lines", "invalid budgets.max_pr_lines"), ("budgets.max_budget_usd", "invalid budgets.max_budget_usd"), ("budgets", "invalid budgets configuration"), ("preset", "invalid preset (expected solo, team, or regulated)"))
 
@@ -326,8 +332,177 @@ def _step_is_hosted_bridge(step: Mapping[str, Any]) -> bool:
     return isinstance(env_map, Mapping) and _HOSTED_BRIDGE_ENV_KEYS.issubset({k.strip().upper() for k in env_map if isinstance(k, str)})
 
 
+def _tok_basename(tok: str) -> str:
+    return tok.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
+
+
+def _is_direct_audit_cli(args: Sequence[str]) -> bool:
+    if not args:
+        return False
+    sub = args[0].lower()
+    return (len(args) >= 2 and args[1].lower() == "audit") if sub == "local-llm" else (sub in _DIRECT_AUDIT_SUBCOMMANDS)
+
+
+def _preprocess_shell(run_s: str) -> str:
+    kept: list[str] = []
+    heredocs: list[tuple[str, bool]] = []
+    in_sq, in_dq, arith = False, False, 0
+    for raw in run_s.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if heredocs:
+            delim, strip_tabs = heredocs[0]
+            if (raw.lstrip("\t") if strip_tabs else raw) == delim:
+                heredocs.pop(0)
+            continue
+        out_end, esc, i, n = len(raw), False, 0, len(raw)
+        while i < n:
+            ch = raw[i]
+            if esc:
+                esc = False
+            elif ch == "\\" and not in_sq:
+                esc = True
+            elif ch == "'" and not in_dq:
+                in_sq = not in_sq
+            elif ch == '"' and not in_sq:
+                in_dq = not in_dq
+            elif not in_sq and not in_dq:
+                if ch == "#" and (i == 0 or raw[i - 1] in " \t;&|()"):
+                    out_end = i
+                    break
+                if arith > 0:
+                    arith += 1 if ch == "(" else (-1 if ch == ")" else 0)
+                elif ch == "(" and i + 1 < n and raw[i + 1] == "(":
+                    arith = 2
+                    i += 2
+                    continue
+                elif ch == "<" and i + 1 < n and raw[i + 1] == "<":
+                    if i + 2 < n and raw[i + 2] == "<":
+                        i += 3
+                        continue
+                    j = i + 2
+                    strip_tabs = j < n and raw[j] == "-"
+                    j += 1 if strip_tabs else 0
+                    while j < n and raw[j] in " \t":
+                        j += 1
+                    try:
+                        lx = shlex.shlex(raw[j:], posix=True, punctuation_chars=";&|()<>")
+                        lx.whitespace_split, lx.commenters = True, ""
+                        delim = lx.get_token()
+                    except ValueError:
+                        delim = None
+                    if delim and not all(c in ";&|()<>" for c in delim):
+                        heredocs.append((delim, strip_tabs))
+                    i = j
+                    continue
+            i += 1
+        line = raw[:out_end]
+        if not in_sq and not in_dq and (len(line) - len(line.rstrip("\\"))) % 2 == 1:
+            kept.append(line[:-1])
+        else:
+            kept.append(line + "\n")
+    return "".join(kept)
+
+
+def _segment_has_cm_invocation(seg: Sequence[str]) -> bool:
+    idx, n = 0, len(seg)
+    while idx < n and seg[idx] in _SHELL_LEAD_KEYWORDS:
+        idx += 1
+    if idx >= n:
+        return False
+    if seg[idx] == "export":
+        return any(bool(_STANDALONE_ASSIGN_RE.match(t)) for t in seg[idx + 1 :])
+    if _tok_basename(seg[idx]) == "env":
+        idx += 1
+        while idx < n and seg[idx].startswith("-"):
+            opt = seg[idx]
+            idx += 2 if opt in {"-u", "-C"} else 1
+            if opt == "--":
+                break
+    while idx < n and _SHELL_ASSIGN_RE.match(seg[idx]):
+        if _STANDALONE_ASSIGN_RE.match(seg[idx]):
+            return True
+        idx += 1
+    if idx >= n:
+        return False
+    cmd_base = _tok_basename(seg[idx])
+    if cmd_base in {"timeout", "gtimeout"}:
+        idx += 1
+        while idx < n and seg[idx].startswith("-"):
+            opt = seg[idx]
+            idx += 2 if opt in {"-k", "-s", "--kill-after", "--signal"} else 1
+            if opt == "--":
+                break
+        idx += 1  # skip duration argument
+        if idx >= n:
+            return False
+        cmd_base = _tok_basename(seg[idx])
+    if cmd_base in {"uv", "poetry", "pipx"} and idx + 1 < n and seg[idx + 1] == "run":
+        idx += 2
+        while idx < n and seg[idx].startswith("-"):
+            opt = seg[idx]
+            idx += 2 if opt in {"--project", "--directory", "--with", "--python", "--spec", "-p"} else 1
+            if opt == "--":
+                break
+        if idx >= n:
+            return False
+        if cmd_base == "pipx":
+            pkg = seg[idx].lower()
+            return (pkg == "code-mower" or pkg.startswith(("code-mower==", "code-mower["))) and _is_direct_audit_cli(seg[idx + 1 :])
+        cmd_base = _tok_basename(seg[idx])
+    if cmd_base in {"code-mower", "code-mower.exe"}:
+        return _is_direct_audit_cli(seg[idx + 1 :])
+    if _PYTHON_BIN_RE.fullmatch(cmd_base):
+        j = idx + 1
+        while j < n:
+            opt = seg[j]
+            if opt == "-m":
+                mod = seg[j + 1].lower() if j + 1 < n else ""
+                if mod in {"code_mower", "code_mower.cli"}:
+                    return _is_direct_audit_cli(seg[j + 2 :])
+                return mod.startswith("code_mower.") and mod[len("code_mower.") :] in _DIRECT_AUDIT_MODULES
+            if opt == "-c":
+                return False
+            if opt == "--":
+                return j + 1 < n and _tok_basename(seg[j + 1]) in _LEGACY_AUDIT_SCRIPT_NAMES
+            if not opt.startswith("-"):
+                return _tok_basename(opt) in _LEGACY_AUDIT_SCRIPT_NAMES
+            j += 2 if opt in {"-W", "-X", "--check-hash-based-pycs"} else 1
+        return False
+    if cmd_base in {"sh", "bash", "zsh"}:
+        j = idx + 1
+        while j < n and seg[j].startswith(("-", "+")):
+            opt = seg[j]
+            if opt == "-c":
+                return False
+            j += 2 if opt in {"-o", "+o"} else 1
+            if opt == "--":
+                break
+        return j < n and _tok_basename(seg[j]) in _LEGACY_AUDIT_SCRIPT_NAMES
+    return cmd_base in _LEGACY_AUDIT_SCRIPT_NAMES
+
+
+def _run_has_legacy_cm_cmd(run_s: str) -> bool:
+    clean = _preprocess_shell(run_s)
+    if not clean.strip():
+        return False
+    try:
+        lexer = shlex.shlex(clean, posix=True, punctuation_chars=";&|()\n")
+        lexer.whitespace, lexer.whitespace_split, lexer.commenters = " \t\r", True, ""
+        tokens = list(lexer)
+    except ValueError:
+        return bool(_INLINE_STANDALONE_ASSIGN_RE.search(clean))
+    cur: list[str] = []
+    for tok in tokens:
+        if tok and all(c in ";&|()\n" for c in tok):
+            if cur and _segment_has_cm_invocation(cur):
+                return True
+            cur = []
+        else:
+            cur.append(tok)
+    return bool(cur and _segment_has_cm_invocation(cur))
+
+
 def _workflow_has_cm_invocation(doc: Any) -> bool:
-    # Structural YAML check (workflow/job/step `name:`, `runs-on:`, `uses:`, `env:` keys) plus line-start inline `CODE_MOWER_STANDALONE_*=` assignments.
+    # Structural YAML check (workflow/job/step `name:`, `runs-on:`, `uses:`, `env:` keys) plus strict-subset step `run:` scan for `CODE_MOWER_STANDALONE_*=` assignments and direct audit commands.
     if not isinstance(doc, Mapping):
         return False
     wf_norm = " ".join(doc["name"].split()).lower() if isinstance(doc.get("name"), str) else ""
@@ -349,7 +524,7 @@ def _workflow_has_cm_invocation(doc: Any) -> bool:
                 _is_cm_uses(s.get("uses"))
                 or _env_has_legacy_cm_key(s.get("env"))
                 or _step_is_hosted_bridge(s)
-                or (isinstance(run_s := s.get("run"), str) and bool(_INLINE_STANDALONE_ASSIGN_RE.search(run_s)))
+                or (isinstance(run_s := s.get("run"), str) and _run_has_legacy_cm_cmd(run_s))
             ):
                 return True
     return False
