@@ -55,7 +55,8 @@ def _verify_remote_worker_status(host: str, status_cmd: list[str], *, cloud_gate
     if rc != 0 or (payload := _parse_json_dict(out)) is None or payload.get("action") != "service.status": return False, err or (f"worker status failed on {host} (exit {rc})" if rc != 0 else f"malformed worker status JSON from {host}"), None, None, True  # noqa: E701
     norm_url, cp_ws = (raw_url.strip().rstrip("/") if isinstance(raw_url := payload.get("control_plane_url"), str) and raw_url.strip() else None), (cp.get("worker_status") if isinstance(cp := payload.get("control_plane"), Mapping) else None)
     if (payload.get("control_plane_ok") if check_control_plane else payload.get("control_plane_auth_ready")) is not True or payload.get("control_plane_url_conflict") is True or norm_url != cloud_gate_url or (not require_healthy and payload.get("running") is not False and isinstance(cp_ws, Mapping) and cp_ws.get("worker_online") is False): return False, f"worker on {host} is not paired or online on control plane {cloud_gate_url}", None, None, True  # noqa: E701
-    wid, running = None, (payload.get("running") is not False)
+    if payload.get("launchctl_checked") is not True or not isinstance(payload.get("running"), bool): return False, f"worker service runtime on {host} could not be verified via launchctl", None, None, True  # noqa: E701
+    wid, running = None, bool(payload["running"])
     if not require_healthy and ((running and payload.get("healthy") is not True) or (not running and (payload.get("plist_ok") is False or any(isinstance(i, str) and ("launchctl print failed" in i or "multiple launchd domains" in i) for i in (payload.get("issues") if isinstance(payload.get("issues"), list) else ()))))): return False, f"worker service on {host} is unhealthy or ambiguous across launchd domains", None, None, running  # noqa: E701
     if (raw_wid := payload.get("worker_id")) is not None:
         try: wid = worker.validate_worker_id(raw_wid)  # noqa: E701
