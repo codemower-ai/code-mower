@@ -134,14 +134,16 @@ def _global_drain_owner(status_json: Mapping[str, Any]) -> tuple[bool, str | Non
     for item in dws:
         if isinstance(item, Mapping) and item.get("worker_id") == "*": return True, (str(item["requested_by"]) if isinstance(item.get("requested_by"), str) else "")  # noqa: E701
     return True, None
-def _remaining_jobs(st: Mapping[str, Any]) -> int | None:
-    if not isinstance(ws := st.get("workers"), list) or any(isinstance(w, Mapping) and (type(w.get("active_jobs", 0)) is not int or w.get("active_jobs", 0) < 0) for w in ws): return None  # noqa: E701
-    return max(st["in_flight_jobs"], sum(w.get("active_jobs", 0) for w in ws if isinstance(w, Mapping)))
-def _check_drain_active(cloud_gate_url: str, auth_hdrs: Mapping[str, str], *, run_owner: str, http_request: HttpRequestFn, timeout: float, token: str, require_zero: bool = True) -> tuple[dict[str, Any] | None, bool, str | None]:
+def _remaining_jobs(st: Mapping[str, Any], target_wids: set[str] | frozenset[str] = frozenset()) -> int | None:
+    if not isinstance(ws := st.get("workers"), list) or any(not isinstance(w, Mapping) or not isinstance(w.get("worker_id"), str) or not isinstance(w.get("stale"), bool) for w in ws): return None  # noqa: E701
+    rel = [w for w in ws if (not w["stale"] or w["worker_id"] in target_wids)]
+    if any(type(w.get("active_jobs")) is not int or w["active_jobs"] < 0 for w in rel): return None  # noqa: E701
+    return max(st["in_flight_jobs"], sum(w["active_jobs"] for w in rel))
+def _check_drain_active(cloud_gate_url: str, auth_hdrs: Mapping[str, str], *, run_owner: str, http_request: HttpRequestFn, timeout: float, token: str, require_zero: bool = True, target_wids: set[str] | frozenset[str] = frozenset()) -> tuple[dict[str, Any] | None, bool, str | None]:
     st, _, err = _fetch_worker_status(cloud_gate_url, auth_hdrs, http_request=http_request, timeout=timeout, token=token)
     if st is None: return None, True, err  # noqa: E701
     has_o, owner = _global_drain_owner(st)
-    return (st, True, None) if (st["draining"] and st["global_draining"] and has_o and owner == run_owner and (not require_zero or _remaining_jobs(st) == 0)) else (None, not (has_o and owner != run_owner), None)
+    return (st, True, None) if (st["draining"] and st["global_draining"] and has_o and owner == run_owner and (not require_zero or _remaining_jobs(st, target_wids) == 0)) else (None, not (has_o and owner != run_owner), None)
 def _wait_worker_pool_ready(cloud_gate_url: str, auth_hdrs: Mapping[str, str], *, expected_worker_ids: Sequence[str], pre_seen_at: Mapping[str, float], resumed_at: float, expected_count: int, expected_version: str | None, check_readyz: bool, timeout: float, http_request: HttpRequestFn, http_timeout: float, poll_interval: float, token: str, clock: Callable[[], float], sleep_fn: Callable[[float], None]) -> tuple[bool, str | None]:
     hdrs, deadline, last_detail, exp_ids = {"Accept": "application/json", "User-Agent": f"code-mower/{__version__}"}, clock() + timeout, "workers have not rejoined control plane", tuple(expected_worker_ids)
     while True:
@@ -169,7 +171,8 @@ def _wait_worker_pool_ready(cloud_gate_url: str, auth_hdrs: Mapping[str, str], *
             elif wp is None: last_detail = "/readyz missing worker_pool data"  # noqa: E701
             else:
                 online, versions = wp.get("online_workers"), wp.get("versions")
-                if type(online) is int and online >= expected_count and (expected_version is None or (isinstance(versions, list) and bool(versions) and all(isinstance(v, str) and v.strip().lstrip("vV") == expected_version for v in versions))): readyz_ok = True  # noqa: E701
+                clean_v = [v.strip().lstrip("vV") for v in versions if isinstance(v, str) and v.strip()] if isinstance(versions, list) else []
+                if type(online) is int and online >= expected_count and (expected_version is None or (expected_version in clean_v and len(clean_v) == len(versions) and (online > expected_count or set(clean_v) == {expected_version}))): readyz_ok = True  # noqa: E701
                 else: last_detail = f"worker_pool not converged (online={online if type(online) is int else 'invalid'}, expected>={expected_count})"  # noqa: E701
         if status_ok and readyz_ok: return True, None  # noqa: E701
         if (rem := deadline - clock()) <= 0: return False, f"timed out waiting for upgraded workers to rejoin: {last_detail}"  # noqa: E701
@@ -211,7 +214,7 @@ def _step_workers(*, worker_hosts: tuple[str, ...], cloud_gate_url: str | None, 
                 if not (s_json["draining"] and s_json["global_draining"] and has_owner and cur_owner == run_owner):
                     if has_owner and cur_owner != run_owner: should_resume = False  # noqa: E701
                     step_status, step_error = "drain_interrupted", "worker pool global drain lost, unowned, or taken over by another run"; wait_info = {"ok": False, "polls": polls, "in_flight_jobs": s_json["in_flight_jobs"], "error": step_error}; break  # noqa: E702
-                if (rem_jobs := _remaining_jobs(s_json)) is None: step_status, step_error = "status_failed", "GET /worker/status reported invalid workers or active_jobs"; wait_info = {"ok": False, "polls": polls, "error": step_error}; break  # noqa: E701, E702
+                if (rem_jobs := _remaining_jobs(s_json, pre_wids)) is None: step_status, step_error = "status_failed", "GET /worker/status reported invalid workers or active_jobs"; wait_info = {"ok": False, "polls": polls, "error": step_error}; break  # noqa: E701, E702
                 last_inflight = rem_jobs
                 if last_inflight == 0: drained_ok, wait_info = True, {"ok": True, "polls": polls, "in_flight_jobs": 0}; break  # noqa: E701, E702
                 if (remaining := deadline - clock()) <= 0: step_status, step_error = "drain_timeout", f"timed out after {drain_timeout}s waiting for in_flight_jobs to reach 0 (remaining: {last_inflight})"; wait_info = {"ok": False, "polls": polls, "in_flight_jobs": last_inflight, "error": step_error}; break  # noqa: E701, E702
@@ -223,7 +226,7 @@ def _step_workers(*, worker_hosts: tuple[str, ...], cloud_gate_url: str | None, 
                     if p_wid is not None: post_wids.add(p_wid)  # noqa: E701
                     if not p_ok: host_results.append({"host": host, "ok": False, "status": "pairing_failed", "error": p_err}); step_status, step_error, drained_ok = "host_pairing_failed", p_err, False; break  # noqa: E701, E702
             if drained_ok and on_drained is not None:
-                re_st, keep_res, re_err = _check_drain_active(cloud_gate_url, auth_hdrs, run_owner=run_owner, http_request=http_request, timeout=http_timeout, token=token)
+                re_st, keep_res, re_err = _check_drain_active(cloud_gate_url, auth_hdrs, run_owner=run_owner, http_request=http_request, timeout=http_timeout, token=token, target_wids=pre_wids | post_wids)
                 if re_st is None: should_resume = should_resume and keep_res; step_status, step_error, drained_ok = "drain_interrupted", re_err or "worker pool drain lost before local CLI upgrade", False  # noqa: E701, E702
                 else:
                     remote_update_uncertain = True; loc_out = on_drained()  # noqa: E702
@@ -235,9 +238,10 @@ def _step_workers(*, worker_hosts: tuple[str, ...], cloud_gate_url: str | None, 
                 for idx, host in enumerate(worker_hosts):
                     up_cmd, st_cmd = _ssh_worker_commands(host, version, cloud_gate_url, no_downgrade=not explicit_version, check_control_plane=not skip_cloud_gate)
                     if idx > 0 or on_drained is not None or len(worker_hosts) > 1:
-                        p_ok, p_err, _ = _check_host_pre_upgrade(host, st_cmd, cloud_gate_url=cloud_gate_url, version=version, explicit_version=explicit_version, check_control_plane=not skip_cloud_gate, seen_wids=upgraded_wids, run=run, token=token)
+                        p_ok, p_err, p_wid = _check_host_pre_upgrade(host, st_cmd, cloud_gate_url=cloud_gate_url, version=version, explicit_version=explicit_version, check_control_plane=not skip_cloud_gate, seen_wids=upgraded_wids, run=run, token=token)
+                        if p_wid is not None: post_wids.add(p_wid)  # noqa: E701
                         if not p_ok: host_results.append({"host": host, "ok": False, "status": "pairing_failed", "error": p_err}); all_hosts_ok, step_status, step_error = False, "host_pairing_failed", p_err; break  # noqa: E701, E702
-                    re_st, keep_res, re_err = _check_drain_active(cloud_gate_url, auth_hdrs, run_owner=run_owner, http_request=http_request, timeout=http_timeout, token=token)
+                    re_st, keep_res, re_err = _check_drain_active(cloud_gate_url, auth_hdrs, run_owner=run_owner, http_request=http_request, timeout=http_timeout, token=token, target_wids=pre_wids | post_wids)
                     if re_st is None: should_resume = should_resume and keep_res; all_hosts_ok, step_status, step_error = False, "drain_interrupted", re_err or "worker pool drain lost before upgrading next host"; break  # noqa: E701, E702
                     remote_update_uncertain = True
                     up_rc, up_out, up_err, up_not_started = _run_subprocess(up_cmd, run=run, timeout=SSH_UPGRADE_TIMEOUT, token=token)
