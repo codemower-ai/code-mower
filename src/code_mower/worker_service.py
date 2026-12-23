@@ -3,12 +3,12 @@ from __future__ import annotations
 
 import argparse, http.client, json, os, plistlib, re, secrets, shlex, shutil, socket, stat, subprocess, sys, time  # noqa: E401
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from pathlib import Path
 from typing import Any, TextIO
 from urllib import error as urlerror, parse as urlparse, request as urlrequest
 
-from . import __version__, runners, self_update, worker
+from . import __version__, file_locks, runners, self_update, worker
 
 SCHEMA_VERSION, LAUNCHAGENT_LABEL, DEFAULT_PLIST_REL, DEFAULT_LOG_DIR_REL = "code_mower.worker_service.v1", "com.codemower.worker", Path("Library/LaunchAgents/com.codemower.worker.plist"), Path(".local/state/code-mower")
 DEFAULT_LANES, CLOUD_GATE_URL_ENV_KEY, DEFAULT_AGY_COMMAND = worker.DEFAULT_LANES, "CODE_MOWER_CLOUD_GATE_URL", "agy"
@@ -730,15 +730,15 @@ def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequen
         ok = bool(cp["ok"] and svc.get("ok"))
     report["ok"] = report["paired"] = ok
     return report
-def run_worker_self_update(*, version: str | None = None, host: str | None = None, plist_path: str | Path | None = None, env_file: str | Path | None = None, apply: bool = False, no_launchctl: bool = False, run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None, self_update_fn: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
+def run_worker_self_update(*, version: str | None = None, host: str | None = None, plist_path: str | Path | None = None, env_file: str | Path | None = None, apply: bool = False, no_downgrade: bool = False, no_launchctl: bool = False, run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None, self_update_fn: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
     if version is not None:
         try: version = self_update.validate_version(version)  # noqa: E701
         except ValueError as exc: raise WorkerServiceError(str(exc)) from exc  # noqa: E701
     runner = subprocess.run if run is None else run
-    if host is not None: return _run_remote(host, ["code-mower", "worker", "self-update", "--json", *(["--apply"] if apply else []), *(["--no-launchctl"] if no_launchctl else [])], run=runner, extras={"--version": version, "--plist-path": plist_path, "--env-file": env_file}, timeout=runners.REMOTE_UPGRADE_SSH_TIMEOUT, expected_action="self-update")  # noqa: E701
+    if host is not None: return _run_remote(host, ["code-mower", "worker", "self-update", "--json", *(["--apply"] if apply else []), *(["--no-downgrade"] if no_downgrade else []), *(["--no-launchctl"] if no_launchctl else [])], run=runner, extras={"--version": version, "--plist-path": plist_path, "--env-file": env_file}, timeout=runners.REMOTE_UPGRADE_SSH_TIMEOUT, expected_action="self-update")  # noqa: E701
     base_home = _home(home, env)
     if self_update_fn is not None:
-        try: upd = self_update_fn(version=version, dry_run=not apply, skip_runner_venv=True, run=runner, env=env, home=home)  # noqa: E701
+        try: upd = self_update_fn(version=version, dry_run=not apply, skip_runner_venv=True, run=runner, env=env, home=home, **({"no_downgrade": True} if no_downgrade else {}))  # noqa: E701
         except (self_update.SelfUpdateError, ValueError) as exc: raise WorkerServiceError(str(exc)) from exc  # noqa: E701
     else:
         pl_dict = _load_owned_plist(tp := _plist_path(plist_path, home=base_home), "update")
@@ -748,10 +748,14 @@ def run_worker_self_update(*, version: str | None = None, host: str | None = Non
         try: target_ver = version if version is not None else self_update.fetch_pypi_version()  # noqa: E701
         except (self_update.SelfUpdateError, ValueError) as exc: raise WorkerServiceError(str(exc)) from exc  # noqa: E701
         inst_env = {**{k: v for k, v in (os.environ if env is None else env).items() if not k.upper().startswith(("PIP_", "PYTHON", "UV_")) and k.upper() not in {"VIRTUAL_ENV", "CONDA_PREFIX"}}, "PIP_CONFIG_FILE": os.devnull, "PIP_USER": "0", "PYTHONNOUSERSITE": "1", "UV_NO_CACHE": "1", "UV_NO_CONFIG": "1"}
-        before_ver = runners._probe_python_version(d_py, run=runner, env=inst_env)
-        already_ok = version is None and before_ver is not None and self_update._parse_version(before_ver) >= self_update._parse_version(target_ver)
-        inst_argv = None if already_ok else ([str(d_py), "-P", "-m", "pip", "install", "--upgrade", "--no-cache-dir", f"{self_update.PACKAGE_NAME}=={target_ver}"] if _run_cmd([str(d_py), "-P", "-m", "pip", "--version"], run=runner, timeout=15.0, env=inst_env).returncode == 0 else ([uv_bin, "pip", "install", "--python", str(d_py), "--no-cache", "--upgrade", f"{self_update.PACKAGE_NAME}=={target_ver}"] if (uv_bin := shutil.which("uv", path=inst_env.get("PATH"))) else _req(False, f"pip and uv unavailable for worker interpreter {d_py}")))
-        proc = None if (not apply or already_ok or inst_argv is None) else _run_cmd(inst_argv, run=runner, timeout=self_update.INSTALLER_TIMEOUT, env=inst_env)
+        try:
+            with (runners._venv_upgrade_lock(d_py.parent.parent, timeout_seconds=self_update.INSTALLER_TIMEOUT) if (apply and (d_py.parent.parent / "pyvenv.cfg").is_file()) else nullcontext()):
+                before_ver = runners._probe_python_version(d_py, run=runner, env=inst_env)
+                if no_downgrade: _req(before_ver is not None and self_update._parse_version(before_ver) <= self_update._parse_version(target_ver), f"refusing worker downgrade from {before_ver or 'unknown'} to {target_ver}; omit --no-downgrade to downgrade explicitly")  # noqa: E701
+                already_ok = (version is None or no_downgrade) and before_ver is not None and self_update._parse_version(before_ver) >= self_update._parse_version(target_ver)
+                inst_argv = None if already_ok else ([str(d_py), "-P", "-m", "pip", "install", "--upgrade", "--no-cache-dir", f"{self_update.PACKAGE_NAME}=={target_ver}"] if _run_cmd([str(d_py), "-P", "-m", "pip", "--version"], run=runner, timeout=15.0, env=inst_env).returncode == 0 else ([uv_bin, "pip", "install", "--python", str(d_py), "--no-cache", "--upgrade", f"{self_update.PACKAGE_NAME}=={target_ver}"] if (uv_bin := shutil.which("uv", path=inst_env.get("PATH"))) else _req(False, f"pip and uv unavailable for worker interpreter {d_py}")))
+                proc = None if (not apply or already_ok or inst_argv is None) else _run_cmd(inst_argv, run=runner, timeout=self_update.INSTALLER_TIMEOUT, env=inst_env)
+        except (file_locks.FileLockError, OSError) as exc: raise WorkerServiceError(f"unable to lock worker venv for self-update: {exc}") from exc  # noqa: E701
         upd = {"ok": True if proc is None else proc.returncode == 0, "status": ("up_to_date" if already_ok else "dry_run") if proc is None else (("updated" if before_ver != target_ver else "up_to_date") if proc.returncode == 0 else "error"), "current_version": before_ver or "unknown", "new_version": before_ver if already_ok else target_ver, "command": inst_argv, "daemon_python": str(d_py), **({"error": f"worker upgrade failed (exit {proc.returncode})"} if (proc is not None and proc.returncode != 0) else {})}
     base = {"schema_version": SCHEMA_VERSION, "action": "self-update", "host": "local", "dry_run": not apply, "before_version": str(upd.get("current_version") or __version__), "after_version": str(upd.get("new_version") or upd.get("target_version") or __version__), "update": upd}
     if not apply or not upd.get("ok"): return {**base, "ok": bool(upd.get("ok", True)) if not apply else False, "status": "dry_run" if not apply else "error", **({"error": str(upd.get("error") or "self-update failed")} if apply else {}), "restart": None, "service": None}  # noqa: E701
@@ -789,7 +793,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     sub = (parser := argparse.ArgumentParser(prog="code-mower worker", description="Manage the single-process Code Mower audit worker daemon.")).add_subparsers(dest="command", required=True)
     sub.add_parser("run", add_help=False, help="Run the worker daemon in the foreground.")
     ep, lc = (("--env-file", {"type": Path, "default": None}), ("--plist-path", {"type": Path, "default": None}), ("--no-launchctl", {"action": "store_true"}), ("--json", {"action": "store_true"})), (("--lanes", {"default": ",".join(DEFAULT_LANES)}), ("--concurrency", {"type": int, "default": worker.DEFAULT_CONCURRENCY}))
-    for name, hlp, specs in (("init", "Initialize 0600 worker.env, install LaunchAgent, and run smoke probes.", (("--control-plane-url", {"default": None}), *lc, *ep, ("--import-env", {"type": Path, "default": None}), ("--rotate-token", {"action": "store_true"}), ("--apply", {"action": "store_true"}), ("--skip-smoke", {"action": "store_true"}), ("--allow-insecure-localhost", {"action": "store_true"}))), ("pair", "Pair a worker host with a Cloud Gate control plane, verify /worker/status, install LaunchAgent, and run smoke probes.", (("--control-plane-url", {"default": None}), *lc, *ep, ("--railway-service", {"default": None}), ("--railway-env", {"default": None}), ("--sync-railway", {"action": "store_true"}), ("--apply", {"action": "store_true"}), ("--skip-smoke", {"action": "store_true"}), ("--allow-insecure-localhost", {"action": "store_true"}))), ("smoke", "Run isolated provider smoke probes for worker lanes.", (("--lanes", {"default": None}), ("--env-file", {"type": Path, "default": None}), ("--host", {"default": None}), ("--timeout", {"type": float, "default": runners.DEFAULT_SMOKE_TIMEOUT}), ("--json", {"action": "store_true"}))), ("self-update", "Upgrade code-mower and restart the worker LaunchAgent.", (("--version", {"default": None}), ("--host", {"default": None}), *ep, ("--apply", {"action": "store_true"})))):
+    for name, hlp, specs in (("init", "Initialize 0600 worker.env, install LaunchAgent, and run smoke probes.", (("--control-plane-url", {"default": None}), *lc, *ep, ("--import-env", {"type": Path, "default": None}), ("--rotate-token", {"action": "store_true"}), ("--apply", {"action": "store_true"}), ("--skip-smoke", {"action": "store_true"}), ("--allow-insecure-localhost", {"action": "store_true"}))), ("pair", "Pair a worker host with a Cloud Gate control plane, verify /worker/status, install LaunchAgent, and run smoke probes.", (("--control-plane-url", {"default": None}), *lc, *ep, ("--railway-service", {"default": None}), ("--railway-env", {"default": None}), ("--sync-railway", {"action": "store_true"}), ("--apply", {"action": "store_true"}), ("--skip-smoke", {"action": "store_true"}), ("--allow-insecure-localhost", {"action": "store_true"}))), ("smoke", "Run isolated provider smoke probes for worker lanes.", (("--lanes", {"default": None}), ("--env-file", {"type": Path, "default": None}), ("--host", {"default": None}), ("--timeout", {"type": float, "default": runners.DEFAULT_SMOKE_TIMEOUT}), ("--json", {"action": "store_true"}))), ("self-update", "Upgrade code-mower and restart the worker LaunchAgent.", (("--version", {"default": None}), ("--host", {"default": None}), *ep, ("--apply", {"action": "store_true"}), ("--no-downgrade", {"action": "store_true"})))):
         p = sub.add_parser(name, help=hlp)
         for fl, kw in specs: p.add_argument(fl, **kw)  # noqa: E701
         if name == "pair":

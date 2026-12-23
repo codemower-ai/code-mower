@@ -1,13 +1,13 @@
 """Unit and live HTTP integration tests for `code-mower upgrade --fleet` (#1458)."""
 from __future__ import annotations
 
-import io, json, os, subprocess, sys, tempfile, threading, time, unittest  # noqa: E401
+import io, json, os, plistlib, subprocess, sys, tempfile, threading, time, unittest  # noqa: E401
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
 from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from code_mower import __version__, runners, self_update, upgrade, upgrade_fleet, worker
+from code_mower import __version__, runners, self_update, upgrade, upgrade_fleet, worker, worker_service
 from code_mower.github_app import GitHubAppClient, GitHubAppConfig, InstallationTokenProvider, RawHttpResponse, Reconciler, RepositoryAllowlist, cli, get_profile, worker_api
 from code_mower.github_app.audit_dispatch import AuditDispatchKey
 from code_mower.github_app.state_store import GateStateStore
@@ -50,15 +50,15 @@ class UpgradeFleetTests(unittest.TestCase):
         with mock.patch.object(upgrade_fleet, "_default_http_request", side_effect=fake_http), mock.patch.object(subprocess, "run", side_effect=AssertionError("dry-run must not run subprocess")), redirect_stdout(out):
             rc = upgrade.main(["--fleet", "--cloud-gate-url", "https://gate.example.com", "--worker-hosts", HOST_A, "--fleet-repos", REPO, "--gate-app-slug", "code-mower-gate", "--json"])
         rep = json.loads(out.getvalue()); by_step = {s["step"]: s for s in rep["steps"]}  # noqa: E702
-        self.assertEqual((rc, calls, rep["target_version"], by_step["local_cli"]["target_version"], by_step["workers"]["target_version"], "--no-downgrade" in by_step["local_cli"]["command"], "PATH=" in by_step["workers"]["plan"]["hosts"][0]["upgrade_command"][-1], by_step["workers"]["plan"]["drain"]["body"]["if_not_draining"], by_step["workers"]["plan"]["resume"]["body"]["expected_requested_by"], "warning" in by_step["workers"]), (0, [("GET", "https://gate.example.com/readyz")], "3.0.0", "3.0.0", "3.0.0", True, True, True, "<run-owner>", True))
+        self.assertEqual((rc, calls, rep["target_version"], by_step["local_cli"]["target_version"], by_step["workers"]["target_version"], "--no-downgrade" in by_step["local_cli"]["command"], "--no-downgrade" in by_step["workers"]["plan"]["hosts"][0]["upgrade_command"][-1], "PATH=" in by_step["workers"]["plan"]["hosts"][0]["upgrade_command"][-1], by_step["workers"]["plan"]["drain"]["body"]["if_not_draining"], by_step["workers"]["plan"]["resume"]["body"]["expected_requested_by"], "warning" in by_step["workers"]), (0, [("GET", "https://gate.example.com/readyz")], "3.0.0", "3.0.0", "3.0.0", True, True, True, True, "<run-owner>", True))
         bad_rep, bad_rc = upgrade_fleet.run_fleet_upgrade(cloud_gate_url="https://gate.example.com", http_request=lambda *_a: (503, b'{"status":"degraded"}', None), env={})
         mm_rep, mm_rc = upgrade_fleet.run_fleet_upgrade(version="3.2.0", cloud_gate_url="https://gate.example.com", http_request=fake_http, env={})
         emp_rep, emp_rc = upgrade_fleet.run_fleet_upgrade(fleet_repos="", cloud_gate_url="https://gate.example.com", gate_app_slug="code-mower-gate", skip_cloud_gate=True, env={})
-        self.assertEqual((bad_rc, bad_rep["ok"], bad_rep["steps"][1]["status"], mm_rc, mm_rep["ok"], mm_rep["steps"][1]["status"], emp_rc, emp_rep["steps"][3]["command"]), (1, False, "unhealthy", 1, False, "version_mismatch", 0, ["code-mower", "doctor", "--fleet", "--json", "--fleet-repos", "", "--cloud-gate-url", ""]))
-        self.assertGreaterEqual(upgrade_fleet.LOCAL_UPGRADE_TIMEOUT, (2.0 * self_update.INSTALLER_TIMEOUT) + runners.MAX_LOCAL_UPGRADE_SECONDS)
+        self.assertEqual((bad_rc, bad_rep["ok"], bad_rep["steps"][1]["status"], mm_rc, mm_rep["ok"], mm_rep["steps"][1]["status"], emp_rc, emp_rep["steps"][3]["command"], upgrade_fleet.MAX_HTTP_BYTES >= worker.MAX_RESPONSE_BYTES, upgrade_fleet.LOCAL_UPGRADE_TIMEOUT >= (2.0 * self_update.INSTALLER_TIMEOUT) + runners.MAX_LOCAL_UPGRADE_SECONDS), (1, False, "unhealthy", 1, False, "version_mismatch", 0, ["code-mower", "doctor", "--fleet", "--json", "--fleet-repos", "", "--cloud-gate-url", ""], True, True))
         with tempfile.TemporaryDirectory() as tmp:
-            vp = Path(tmp) / "venv"; (vp / "bin").mkdir(parents=True); (vp / "pyvenv.cfg").write_text("", encoding="utf-8"); py = vp / "bin" / "python"; py.write_text("", encoding="utf-8")  # noqa: E702
-            with self.assertRaises(self_update.SelfUpdateError): self_update.run_self_update(version="3.0.0", no_downgrade=True, current_version="2.9.0", install_info=self_update.InstallInfo("pip", "pip", str(py), str(vp / "bin" / "code-mower")), opener=lambda *_a, **_k: io.BytesIO(json.dumps({"releases": {"3.0.0": [{"packagetype": "bdist_wheel", "yanked": False}]}}).encode()), run=lambda argv, **_k: _cp(argv, 0, "code-mower 3.1.0\n"), env={})  # noqa: E701
+            vp, pl = Path(tmp) / "venv", Path(tmp) / "worker.plist"; (vp / "bin").mkdir(parents=True); (vp / "pyvenv.cfg").write_text("", encoding="utf-8"); py = vp / "bin" / "python"; py.write_text("", encoding="utf-8"); pl.write_bytes(plistlib.dumps({"Label": worker_service.LAUNCHAGENT_LABEL, "ProgramArguments": [str(py), "-m", "code_mower.worker"]}))  # noqa: E702
+            with self.assertRaisesRegex(self_update.SelfUpdateError, "refusing downgrade from 3.1.0 to 3.0.0"): self_update.run_self_update(version="3.0.0", no_downgrade=True, current_version="2.9.0", install_info=self_update.InstallInfo("pip", str(py), "pip"), opener=lambda *_a, **_k: io.BytesIO(json.dumps({"releases": {"3.0.0": [{"filename": "code_mower-3.0.0-py3-none-any.whl", "url": "https://files.pythonhosted.org/x.whl", "yanked": False}]}}).encode()), run=lambda argv, **_k: _cp(argv, 0, "code-mower 3.1.0\n"), env={})  # noqa: E701
+            with self.assertRaisesRegex(worker_service.WorkerServiceError, "refusing worker downgrade from 3.1.0 to 3.0.0"): worker_service.run_worker_self_update(version="3.0.0", no_downgrade=True, apply=True, plist_path=pl, home=Path(tmp), run=lambda argv, **_k: _cp(argv, 0, "code-mower 3.1.0\n"), env={})  # noqa: E701
     def test_live_http_end_to_end_atomic_drain_ownership_and_rejoin(self) -> None:
         with GateStateStore(":memory:") as store:
             gate_url = f"http://127.0.0.1:{self._start_gate(store)}"
