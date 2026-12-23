@@ -174,11 +174,12 @@ def run_policy_v2_doctor(
         resolved_repo_source = repo_source or "git_remote"
         norm_slug = target_slug.strip().lower()
         placeholder_repo_target = norm_slug == "owner/example" or "todo_" in norm_slug
-        effective_config: dict[str, Any] = {**dict(compiled), "repositories": [{"slug": target_slug, "default_branch": "main"}]}
+        cross_repo = bool(repo_slug) and norm_slug != inferred_slug.strip().lower()
+        effective_config: dict[str, Any] = {**{k: v for k, v in compiled.items() if not (cross_repo and k in {"gate", "branch_protection", "owner_surface"})}, "repositories": [{"slug": target_slug, "default_branch": "main"}]}
         if gate_app_id is not None:
             effective_config["owner_surface"] = {**(effective_config["owner_surface"] if isinstance(effective_config.get("owner_surface"), Mapping) else {}), "gate_app_id": gate_app_id}
         wf_dir = repo_root / ".github/workflows"
-        safe_repo_root = repo_root if (is_checkout_root and not wf_dir.parent.is_symlink() and not wf_dir.is_symlink()) else None
+        safe_repo_root = repo_root if (not cross_repo and is_checkout_root and not wf_dir.parent.is_symlink() and not wf_dir.is_symlink()) else None
         checks.extend(check_github_setup(
             config=effective_config, lanes=effective_lanes, http_timeout=http_timeout, actions_cost_sample=actions_cost_sample,
             adoption=adoption, adoption_posture=adoption_posture, shareable=shareable, repo_root=safe_repo_root,
@@ -186,7 +187,7 @@ def run_policy_v2_doctor(
             fallback_checkout_root=safe_repo_root, gate_app_id=gate_app_id,
             fix_branch_protection=fix_branch_protection and not placeholder_repo_target,
             fix_branch_protection_dry_run=fix_branch_protection_dry_run and not placeholder_repo_target,
-            branch_protection_stage=branch_protection_stage, skip_legacy_automerge=True,
+            branch_protection_stage=branch_protection_stage, skip_legacy_automerge=not cross_repo,
         ))
         if fix_branch_protection and placeholder_repo_target:
             checks.append(DoctorCheck(

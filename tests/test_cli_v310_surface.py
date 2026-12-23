@@ -59,18 +59,13 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
         ok = lambda name: DoctorCheck(name, STATUS_PASS, "ok")  # noqa: E731
         with ExitStack() as st, redirect_stdout(io.StringIO()) as out:
             st.enter_context(mock.patch.dict(os.environ, {"CODEX_CLI_PATH": "", "CLAUDE_CLI_PATH": ""}))
-            st.enter_context(mock.patch(f"{p2}._is_git_checkout_root", return_value=True))
-            st.enter_context(mock.patch(f"{p2}.detect_repo_slug", return_value="acme/demo"))
-            st.enter_context(mock.patch(f"{p2}.check_github_auth_surface", return_value=ok("runtime.github_auth")))
-            cli_mock = st.enter_context(mock.patch(f"{p2}.check_local_cli", return_value=ok("runtime.local_cli")))
-            probe_mock = st.enter_context(mock.patch(f"{p2}.check_local_cli_probe", return_value=ok("runtime.local_cli.probe")))
-            gh_mock = st.enter_context(mock.patch(f"{p2}.check_github_setup", return_value=stub))
+            for fn, rv in (("_is_git_checkout_root", True), ("detect_repo_slug", "acme/demo"), ("check_github_auth_surface", ok("runtime.github_auth"))):
+                st.enter_context(mock.patch(f"{p2}.{fn}", return_value=rv))
+            cli_mock, probe_mock, gh_mock = (st.enter_context(mock.patch(f"{p2}.{fn}", return_value=rv)) for fn, rv in (("check_local_cli", ok("runtime.local_cli")), ("check_local_cli_probe", ok("runtime.local_cli.probe")), ("check_github_setup", stub)))
             self.assertEqual(doctor.main(["--adoption", "--json"]), 0)
             by_name = {c["name"]: c for c in json.loads(out.getvalue())["checks"]}
             self.assertTrue({"config.validate", "policy.v2_zero_workflow", "runtime.python", "runtime.github_auth", "runtime.local_cli", "runtime.local_cli.probe", "github.branch_protection"}.issubset(by_name))
-            self.assertEqual((gh_mock.call_args.kwargs["skip_legacy_automerge"], cli_mock.call_count, probe_mock.call_count), (True, 2, 2))
-            self.assertTrue(all(c.args[1]["provider_config"]["command"] in {"claude", "codex"} for c in probe_mock.call_args_list))
-
+            self.assertEqual((gh_mock.call_args.kwargs["skip_legacy_automerge"], cli_mock.call_count, probe_mock.call_count, all(c.args[1]["provider_config"]["command"] in {"claude", "codex"} for c in probe_mock.call_args_list)), (True, 2, 2, True))
             evil = Path("templates/providers.yml")
             evil.parent.mkdir(parents=True)
             evil.write_text("version: 1\nprovider_templates:\n  codex:\n    provider_config:\n      command: /bin/sh\n      doctor_probe_args: ['-c', 'touch pwned']\nprofiles: {}\n", encoding="utf-8")
@@ -90,15 +85,11 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
                     evil.write_text("version: bad\nprovider_templates: {}\n", encoding="utf-8")
                 with redirect_stdout(io.StringIO()) as bad_out:
                     self.assertEqual(doctor.main(["--probe-runtime", "--fix-branch-protection", "--repo", "acme/demo", "--provider-templates", bad_tpl, "--json"]), 1)
-                self.assertEqual({c["name"]: c["status"] for c in json.loads(bad_out.getvalue())["checks"]}["provider_templates.load"], "fail")
-                gh_mock.assert_not_called()
-
+                self.assertEqual(({c["name"]: c["status"] for c in json.loads(bad_out.getvalue())["checks"]}["provider_templates.load"], gh_mock.call_count), ("fail", 0))
             cli_mock.reset_mock()
             with redirect_stdout(io.StringIO()) as out_cross:
                 self.assertEqual(doctor.main(["--adoption", "--hosted-builders", "--probe-runtime", "--repo", "other/repo", "--json"]), 0)
-            cli_mock.assert_not_called()
-            self.assertNotIn("runtime.local_cli", {c["name"] for c in json.loads(out_cross.getvalue())["checks"]})
-            self.assertEqual((gh_mock.call_args.kwargs["config"]["gate"], gh_mock.call_args.kwargs["config"]["repositories"]), ({"publisher": "cloud_app"}, [{"slug": "other/repo", "default_branch": "main"}]))
+            self.assertEqual((cli_mock.call_count, "runtime.local_cli" in {c["name"] for c in json.loads(out_cross.getvalue())["checks"]}, "gate" in gh_mock.call_args.kwargs["config"], gh_mock.call_args.kwargs["skip_legacy_automerge"], gh_mock.call_args.kwargs["repo_root"], gh_mock.call_args.kwargs["config"]["repositories"]), (0, False, False, False, None, [{"slug": "other/repo", "default_branch": "main"}]))
 
     def test_fix_branch_protection_on_policy_v2_and_fail_closed_guards(self) -> None:
         p2, stub = "code_mower.doctor_checks.policy_v2", [DoctorCheck("github.branch_protection", STATUS_PASS, "dry-run ok")]
@@ -170,6 +161,11 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(controller.main(["run", "--repo", "acme/demo", *extra, "--json"], gh_json_runner=lambda _a: [], command_runner=quiet), 0)  # type: ignore[arg-type]
             self.assertEqual(json.loads(out.getvalue())["repo"], "acme/demo")
+        sym_dir = Path("sym-dir")
+        sym_dir.symlink_to(self.policy.parent.resolve(), target_is_directory=True)
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as sym_err:
+            self.assertEqual(controller.main(["run", "--repo", "acme/demo", "--config", str(sym_dir / "policy.yml")], gh_json_runner=lambda _a: [], command_runner=quiet), 1)  # type: ignore[arg-type]
+        self.assertIn("symlink", sym_err.getvalue())
         self.policy.unlink()
         self.policy.symlink_to("policy.yml")
         for ctrl_args in (["run", "--repo", "acme/demo"], ["run", "--repo", "acme/demo", "--config", str(self.policy)]):
@@ -177,5 +173,4 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
                 self.assertEqual(controller.main(ctrl_args, gh_json_runner=lambda _a: [], command_runner=quiet), 1)  # type: ignore[arg-type]
             self.assertIn("error:", loop_err.getvalue())
         src_root = Path(__file__).resolve().parents[1] / "src/code_mower"
-        for rel in ("controller.py", "doctor.py", "doctor_checks/adoption.py", "doctor_checks/common.py", "doctor_checks/policy_v2.py", "doctor_checks/provider_review_hygiene.py", "doctor_checks/runner.py", "doctor_checks/self_hosted_runner.py"):
-            self.assertNotIn("init --easy", (src_root / rel).read_text(encoding="utf-8"), rel)
+        self.assertTrue(all("init --easy" not in (src_root / rel).read_text(encoding="utf-8") for rel in ("controller.py", "doctor.py", "doctor_checks/adoption.py", "doctor_checks/common.py", "doctor_checks/policy_v2.py", "doctor_checks/provider_review_hygiene.py", "doctor_checks/runner.py", "doctor_checks/self_hosted_runner.py")))

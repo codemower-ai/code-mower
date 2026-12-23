@@ -759,6 +759,8 @@ def _load_controller_config(config_arg: Path | None) -> tuple[Mapping[str, Any],
             is_v2 = False
     if is_v2:
         try:
+            if target.is_symlink() or target.parent.is_symlink():
+                raise code_mower_config.ConfigError(f"policy config path or directory must not be a symlink: {target}")
             return code_mower_config.load_repo_config_with_source(Path.cwd(), config_path=target)[:2]
         except (OSError, RuntimeError) as exc:
             raise code_mower_config.ConfigError(str(exc)) from exc
