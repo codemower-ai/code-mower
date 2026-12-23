@@ -655,9 +655,9 @@ def run_self_update(
     try:
         from . import runners as _runners
         with (_runners._venv_upgrade_lock(cli_venv, timeout_seconds=INSTALLER_TIMEOUT) if cli_venv is not None else ExitStack()):
-            if cli_venv is not None and (cli_venv / "pyvenv.cfg").is_file() and not allow_dg:
+            if ((cli_venv is not None and (cli_venv / "pyvenv.cfg").is_file()) or no_downgrade) and not allow_dg:
                 if (lv := _verify_installed_version(info, run=runner, env=env_map)) is None:
-                    raise SelfUpdateError(f"unable to verify installed code-mower version in {cli_venv}; pass --version {target} to pin explicitly")
+                    raise SelfUpdateError(f"unable to verify installed code-mower version in {cli_venv or info.executable}; pass --version {target} to pin explicitly")
                 if validated is not None and _parse_version(lv) > _parse_version(target): raise SelfUpdateError(f"refusing downgrade from {lv} to {target}; omit --no-downgrade to downgrade explicitly")  # noqa: E701
                 if _parse_version(lv) >= _parse_version(target):
                     live_already = lv

@@ -1,6 +1,5 @@
 """Unit and live HTTP integration tests for `code-mower upgrade --fleet` (#1458)."""
 from __future__ import annotations
-
 import io, json, os, plistlib, subprocess, sys, tempfile, threading, time, unittest  # noqa: E401
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -12,23 +11,18 @@ from code_mower.github_app import GitHubAppClient, GitHubAppConfig, Installation
 from code_mower.github_app.audit_dispatch import AuditDispatchKey
 from code_mower.github_app.state_store import GateStateStore
 REPO, SHA_A, DIGEST, TOKEN_FIXTURE, HOST_A, HOST_B = "acme/widget", "a" * 40, "c" * 64, "fleet-upgrade-test-token", "worker-a.example.internal", "ops@worker-b.example.internal"
-
 def _cp(argv: list[str], rc: int = 0, out: str = "", err: str = "") -> subprocess.CompletedProcess[str]: return subprocess.CompletedProcess(argv, rc, stdout=out, stderr=err)  # noqa: E704
 def _status_json(url: str, *, wid: str = "w-1", ver: str = __version__, healthy: bool = True, running: bool = True, cp_ok: bool = True) -> str: return json.dumps({"action": "service.status", "ok": cp_ok, "healthy": healthy, "running": running, "launchctl_checked": True, "control_plane_ok": cp_ok, "control_plane_auth_ready": cp_ok, "control_plane_url": url, "worker_id": wid, "version": ver})  # noqa: E704
 def _make_reconciler() -> Reconciler:
     cfg = GitHubAppConfig(app_id="123", installation_id=456, private_key_pem="dummy-pem", repository_allowlist=RepositoryAllowlist((REPO,)), profile=get_profile("active_pr_ops"), app_slug="code-mower-gate", allow_checks_write=True)
     auth_body = json.dumps({"token": "ghs_t", "expires_at": "2099-01-01T00:00:00Z", "permissions": {"metadata": "read", "pull_requests": "write", "issues": "write", "statuses": "write", "checks": "write"}}).encode()
-    api = lambda m, u, _h, _b, _t: RawHttpResponse(201 if m == "POST" else 200, {}, b'{"id":1}' if m == "POST" else b'{"total_count":0,"check_runs":[]}')  # noqa: E731
-    return Reconciler(GitHubAppClient(InstallationTokenProvider(cfg, transport=lambda *_a: RawHttpResponse(201, {}, auth_body), signer=lambda _d: b"sig"), transport=api, allow_checks_write=True), webhook_secret="webhook-secret", trusted_audit_app_slugs=("code-mower-gate",))
-
+    return Reconciler(GitHubAppClient(InstallationTokenProvider(cfg, transport=lambda *_a: RawHttpResponse(201, {}, auth_body), signer=lambda _d: b"sig"), transport=lambda m, u, _h, _b, _t: RawHttpResponse(201 if m == "POST" else 200, {}, b'{"id":1}' if m == "POST" else b'{"total_count":0,"check_runs":[]}'), allow_checks_write=True), webhook_secret="webhook-secret", trusted_audit_app_slugs=("code-mower-gate",))
 class UpgradeFleetTests(unittest.TestCase):
     def _start_gate(self, store: GateStateStore) -> int:
         rec = _make_reconciler()
         srv = cli.create_webhook_http_server(rec, host="127.0.0.1", port=0, state_store=store, worker_token=TOKEN_FIXTURE, on_audit_verdict=worker_api.wire_state_store(rec, store, None, trusted_lanes=("codex",)))
-        t = threading.Thread(target=srv.serve_forever, daemon=True); t.start()  # noqa: E702
-        self.addCleanup(lambda: (srv.shutdown(), srv.server_close(), t.join(timeout=3)))
+        t = threading.Thread(target=srv.serve_forever, daemon=True); t.start(); self.addCleanup(lambda: (srv.shutdown(), srv.server_close(), t.join(timeout=3)))  # noqa: E702
         return int(srv.server_address[1])
-
     def test_validation_fails_closed_on_bad_version_url_ipv6_hosts_timeout_and_tokens(self) -> None:
         for fn, vals in ((upgrade_fleet.validate_semver, ("", "v3.1.0", "3.1", "01.2.3", "3.1.0-rc1", "3.1.0;id", " 3.1.0", "1.0." + "9" * 64)), (upgrade_fleet.validate_cloud_gate_url, ("", "http://gate.example.com", "https://u:p@gate.example.com", "https://gate.example.com?q=1", "ftp://127.0.0.1", "http://[::1/")), (lambda h: upgrade_fleet.parse_worker_hosts([h]), ("", ",", "-oProxyCommand=id", "bad host", "host;id", "a..b")), (upgrade_fleet.validate_drain_timeout, (0, -1, 3601, True))):
             for v in vals:
@@ -57,7 +51,8 @@ class UpgradeFleetTests(unittest.TestCase):
         self.assertEqual((bad_rc, bad_rep["ok"], bad_rep["steps"][1]["status"], mm_rc, mm_rep["ok"], mm_rep["steps"][1]["status"], emp_rc, emp_rep["steps"][3]["command"], "--check-control-plane" not in emp_rep["steps"][2]["plan"]["hosts"][0]["verify_command"][-1], upgrade_fleet.MAX_HTTP_BYTES >= worker.MAX_RESPONSE_BYTES, upgrade_fleet.LOCAL_UPGRADE_TIMEOUT >= (2.0 * self_update.INSTALLER_TIMEOUT) + runners.MAX_LOCAL_UPGRADE_SECONDS), (1, False, "unhealthy", 1, False, "version_mismatch", 0, ["code-mower", "doctor", "--fleet", "--json", "--fleet-repos", "", "--cloud-gate-url", "", "--target-version", "3.1.0"], True, True, True))
         with tempfile.TemporaryDirectory() as tmp:
             vp, pl = Path(tmp) / "venv", Path(tmp) / "worker.plist"; (vp / "bin").mkdir(parents=True); (vp / "pyvenv.cfg").write_text("", encoding="utf-8"); py = vp / "bin" / "python"; py.write_text("", encoding="utf-8"); pl.write_bytes(plistlib.dumps({"Label": worker_service.LAUNCHAGENT_LABEL, "ProgramArguments": [str(py), "-m", "code_mower.worker"]}))  # noqa: E702
-            with self.assertRaisesRegex(self_update.SelfUpdateError, "refusing downgrade from 3.1.0 to 3.0.0"): self_update.run_self_update(version="3.0.0", no_downgrade=True, current_version="2.9.0", install_info=self_update.InstallInfo("pip", str(py), "pip"), opener=lambda *_a, **_k: io.BytesIO(json.dumps({"releases": {"3.0.0": [{"filename": "code_mower-3.0.0-py3-none-any.whl", "url": "https://files.pythonhosted.org/x.whl", "yanked": False}]}}).encode()), run=lambda argv, **_k: _cp(argv, 0, "code-mower 3.1.0\n"), env={})  # noqa: E701
+            for exe in (str(py), str(Path(tmp) / "sys-python")):
+                with self.assertRaisesRegex(self_update.SelfUpdateError, "refusing downgrade from 3.1.0 to 3.0.0"): self_update.run_self_update(version="3.0.0", no_downgrade=True, current_version="2.9.0", install_info=self_update.InstallInfo("pip", exe, "pip"), opener=lambda *_a, **_k: io.BytesIO(json.dumps({"releases": {"3.0.0": [{"filename": "code_mower-3.0.0-py3-none-any.whl", "url": "https://files.pythonhosted.org/x.whl", "yanked": False}]}}).encode()), run=lambda argv, **_k: _cp(argv, 0, "code-mower 3.1.0\n"), env={})  # noqa: E701
             with self.assertRaisesRegex(worker_service.WorkerServiceError, "refusing worker downgrade from 3.1.0 to 3.0.0"): worker_service.run_worker_self_update(version="3.0.0", no_downgrade=True, apply=True, plist_path=pl, home=Path(tmp), run=lambda argv, **_k: _cp(argv, 0, "code-mower 3.1.0\n"), env={})  # noqa: E701
     def test_live_http_end_to_end_atomic_drain_ownership_and_rejoin(self) -> None:
         with GateStateStore(":memory:") as store:
@@ -143,8 +138,10 @@ class UpgradeFleetTests(unittest.TestCase):
             r6, c6 = upgrade_fleet.run_fleet_upgrade(apply=True, version="3.1.0", cloud_gate_url=url_g, worker_hosts=[HOST_A], worker_token_env_file=env_f, drain_timeout=5, poll_interval=2.0, skip_local=True, skip_cloud_gate=True, skip_doctor=True, run=ok_ssh, http_request=mk_http(in_flight=2, log=log6), clock=lambda: now6[0], sleep_fn=lambda s: now6.__setitem__(0, now6[0] + s), env={})
             r7, c7 = upgrade_fleet.run_fleet_upgrade(apply=True, version="3.1.0", cloud_gate_url=url_g, worker_hosts=[HOST_A], worker_token_env_file=env_f, drain_timeout=5, poll_interval=2.0, skip_local=True, skip_cloud_gate=True, skip_doctor=True, run=ok_ssh, http_request=lambda m, u, h, b, t: (200, json.dumps({**json.loads(h7(m, u, h, b, t)[1].decode()), "in_flight_jobs": 0 if now7[0] >= 5.0 else 1}).encode(), None) if u.endswith("/worker/status") else h7(m, u, h, b, t), clock=lambda: now7[0], sleep_fn=lambda s: now7.__setitem__(0, now7[0] + s), env={})
             self.assertEqual((c5, r5["steps"][2]["status"], r5["steps"][2]["resume"]["draining"], TOKEN_FIXTURE not in json.dumps(r5), c6, r6["steps"][2]["status"], r6["steps"][2]["resume"]["ok"], log6[-1], c7, r7["steps"][2]["wait"]["polls"]), (1, "resume_failed", None, True, 1, "drain_timeout", True, f"POST {url_g}/worker/resume", 0, 4))
-            with redirect_stderr(io.StringIO()):
-                self.assertEqual(upgrade.main(["--fleet", "--version", "not-semver"]), 2)
+            ki_err, ki_log = io.StringIO(), []
+            with redirect_stderr(ki_err):
+                with self.assertRaises(KeyboardInterrupt): upgrade_fleet.run_fleet_upgrade(apply=True, version="3.1.0", cloud_gate_url=url_g, worker_hosts=[HOST_A], worker_token_env_file=env_f, skip_local=True, skip_cloud_gate=True, skip_doctor=True, run=lambda argv, **_k: (_ for _ in ()).throw(KeyboardInterrupt()) if "self-update" in argv[-1] else ok_ssh(argv), http_request=mk_http(log=ki_log), env={})  # noqa: E701
+                self.assertEqual((upgrade.main(["--fleet", "--version", "not-semver"]), "may remain globally drained" in ki_err.getvalue(), any("/worker/resume" in x for x in ki_log)), (2, True, False))
                 for bad_cli in (["--fl"], ["--fleet", "--app"]):
                     with self.assertRaises(SystemExit) as abbrev_exc: upgrade.main(bad_cli)  # noqa: E701
                     self.assertEqual(abbrev_exc.exception.code, 2)
