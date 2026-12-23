@@ -309,7 +309,7 @@ class GateStateStore:
             with self._write_tx() as conn:
                 ts = self._now_ts(now)
                 if draining:
-                    if if_not_draining and conn.execute("SELECT 1 FROM worker_drain_state WHERE worker_id=?", (wid,)).fetchone() is not None:
+                    if if_not_draining and (conn.execute("SELECT 1 FROM worker_drain_state LIMIT 1").fetchone() if wid == GLOBAL_DRAIN_TARGET else conn.execute("SELECT 1 FROM worker_drain_state WHERE worker_id IN (?, ?) LIMIT 1", (GLOBAL_DRAIN_TARGET, wid)).fetchone()) is not None:
                         return {"conflict": "already_draining", "worker_id": wid, "draining": True, "in_flight_jobs": self._count_in_flight_jobs_tx(conn, None if wid == GLOBAL_DRAIN_TARGET else wid, ts)}
                     conn.execute("INSERT INTO worker_drain_state (worker_id, reason, requested_at, requested_by) VALUES (?, ?, ?, ?) ON CONFLICT(worker_id) DO UPDATE SET reason=excluded.reason, requested_at=excluded.requested_at, requested_by=excluded.requested_by", (wid, clean_reason, ts, clean_by))
                 else:

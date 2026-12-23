@@ -191,10 +191,12 @@ def _step_workers(*, worker_hosts: tuple[str, ...], cloud_gate_url: str | None, 
     post_hdrs, run_owner = {**auth_hdrs, "Content-Type": "application/json"}, f"upgrade fleet pid {os.getpid()} seq {time.monotonic_ns() % 1_000_000_000}"
     drain_body = json.dumps({"worker_id": "*", "reason": "upgrade --fleet", "requested_by": run_owner, "if_not_draining": True}, separators=(",", ":")).encode("utf-8")
     resume_body = json.dumps({"worker_id": "*", "expected_requested_by": run_owner}, separators=(",", ":")).encode("utf-8")
-    drain_info, wait_info, host_results, resume_info, upgraded_wids, pre_seen_at = {"ok": False}, {"ok": False, "polls": 0}, [], {"attempted": False, "ok": False}, [], {}
+    drain_info, wait_info, host_results, resume_info, upgraded_wids, pre_wids, pre_seen_at = {"ok": False}, {"ok": False, "polls": 0}, [], {"attempted": False, "ok": False}, [], set(), {}
     should_resume, remote_update_uncertain, step_ok, step_status, step_error = False, False, False, "failed", None
     for host in worker_hosts:
-        paired_ok, pair_err, _ = _verify_remote_worker_status(host, _ssh_worker_commands(host, version, cloud_gate_url)[1], cloud_gate_url=cloud_gate_url, expected_version=None, require_healthy=False, run=run, token=token)
+        paired_ok, pair_err, pre_wid = _verify_remote_worker_status(host, _ssh_worker_commands(host, version, cloud_gate_url)[1], cloud_gate_url=cloud_gate_url, expected_version=None, require_healthy=False, run=run, token=token)
+        if paired_ok and pre_wid is not None and pre_wid in pre_wids: paired_ok, pair_err = False, f"duplicate worker_id {pre_wid!r} across --worker-hosts"  # noqa: E701
+        if pre_wid is not None: pre_wids.add(pre_wid)  # noqa: E701
         if not paired_ok:
             return {"step": "workers", "ok": False, "status": "host_pairing_failed", "hosts": list(worker_hosts), "token_source": token_source, "drain": drain_info, "wait": wait_info, "host_results": [{"host": host, "ok": False, "status": "pairing_failed", "error": pair_err}], "resume": resume_info, "error": pair_err}
     try:
@@ -243,13 +245,14 @@ def _step_workers(*, worker_hosts: tuple[str, ...], cloud_gate_url: str | None, 
                     up_cmd, st_cmd = _ssh_worker_commands(host, version, cloud_gate_url)
                     remote_update_uncertain = True
                     up_rc, up_out, up_err = _run_subprocess(up_cmd, run=run, timeout=SSH_UPGRADE_TIMEOUT, token=token)
-                    if up_rc is not None: remote_update_uncertain = False  # noqa: E701
                     up_json = _parse_json_dict(up_out)
+                    if up_rc is not None and up_rc != 255 and up_json is not None and isinstance(up_json.get("ok"), bool): remote_update_uncertain = False  # noqa: E701
                     if up_rc != 0 or up_json is None or up_json.get("ok") is not True:
                         msg = up_err or _sanitize_text(str((up_json or {}).get("error") or (f"SSH worker self-update failed (exit {up_rc})" if up_rc != 0 else "malformed worker self-update JSON")), token)
                         host_results.append({"host": host, "ok": False, "status": "upgrade_failed", "exit_code": up_rc, "error": msg})
                         all_hosts_ok, step_status, step_error = False, "host_upgrade_failed", f"worker upgrade failed on {host}: {msg}"; break  # noqa: E702
                     ver_ok, ver_err, wid = _verify_remote_worker_status(host, st_cmd, cloud_gate_url=cloud_gate_url, expected_version=version, require_healthy=True, run=run, token=token)
+                    if ver_ok and wid in upgraded_wids: ver_ok, ver_err = False, f"duplicate worker_id {wid!r} reported across worker hosts"  # noqa: E701
                     if not ver_ok or wid is None:
                         host_results.append({"host": host, "ok": False, "status": "verify_failed", "error": ver_err})
                         all_hosts_ok, step_status, step_error = False, "host_verify_failed", f"worker verification failed on {host}: {ver_err}"; break  # noqa: E702
