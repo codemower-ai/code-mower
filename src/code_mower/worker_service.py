@@ -784,7 +784,7 @@ def run_worker_self_update(*, version: str | None = None, host: str | None = Non
         inst_env = {**{k: v for k, v in (os.environ if env is None else env).items() if not k.upper().startswith(("PIP_", "PYTHON", "UV_")) and k.upper() not in {"VIRTUAL_ENV", "CONDA_PREFIX"}}, "PIP_CONFIG_FILE": os.devnull, "PIP_USER": "0", "PYTHONNOUSERSITE": "1", "UV_NO_CACHE": "1", "UV_NO_CONFIG": "1"}
         try:
             from hashlib import sha256
-            if apply: _lock_stack.enter_context(runners._venv_upgrade_lock(d_v, timeout_seconds=self_update.INSTALLER_TIMEOUT) if d_v is not None else file_locks.exclusive_file_lock(base_home / ".local/state/code-mower" / f"self-update-{sha256(d_real.encode('utf-8')).hexdigest()[:16]}.lock", timeout_seconds=self_update.INSTALLER_TIMEOUT))  # noqa: E701
+            if apply: _lock_stack.enter_context(runners._venv_upgrade_lock(d_v, timeout_seconds=self_update.INSTALLER_TIMEOUT) if d_v is not None else file_locks.exclusive_file_lock(base_home / ".local/state/code-mower" / f"self-update-{sha256(self_update._non_venv_lock_key(d_py, run=runner, env=inst_env).encode('utf-8')).hexdigest()[:16]}.lock", timeout_seconds=self_update.INSTALLER_TIMEOUT))  # noqa: E701
         except (file_locks.FileLockError, OSError) as exc: raise WorkerServiceError(f"unable to lock worker venv for self-update: {exc}") from exc  # noqa: E701
         if apply:
             pl_dict = _load_owned_plist(tp, "update"); pl_prog = pl_dict["ProgramArguments"] if (pl_dict.get("Program") is None and _is_worker_prog(pl_dict.get("ProgramArguments"))) else []; n_py = Path(os.path.abspath(pl_prog[0])) if pl_prog else None  # noqa: E702

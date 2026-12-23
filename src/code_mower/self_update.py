@@ -581,6 +581,12 @@ def render_update_summary(report: Mapping[str, Any]) -> str:
             lines.append(str(item["diff"]).rstrip("\n")) if (isinstance(item, Mapping) and report.get("dry_run") and item.get("kind") == "local" and item.get("diff")) else (lines.extend([f"--- Copy into {item.get('display_name', item.get('tool', 'hosted'))} ---", str(item["snippet"]).rstrip("\n"), "--- End snippet ---"]) if (isinstance(item, Mapping) and item.get("kind") == "hosted" and item.get("printed") and item.get("snippet")) else None)
     lines.extend(f"{k}: {report[k]}" for k in ("guidance", "error") if report.get(k))
     return "\n".join(lines) + "\n"
+def _non_venv_lock_key(py_exe: str | Path, *, is_user: bool = False, run: Callable[..., subprocess.CompletedProcess[str]] | None = None, env: Mapping[str, str] | None = None) -> str:
+    if is_user: return os.path.realpath(site.getusersitepackages())  # noqa: E701
+    if (real_exe := os.path.realpath(str(py_exe))) == os.path.realpath(sys.executable): return os.path.realpath(sysconfig.get_path("purelib") or real_exe)  # noqa: E701
+    with suppress(OSError, subprocess.SubprocessError, UnicodeError, ValueError):
+        if os.path.isfile(real_exe) and (p := (subprocess.run if run is None else run)([str(py_exe), "-P", "-c", "import os, sysconfig; print(os.path.realpath(sysconfig.get_path('purelib') or ''))"], shell=False, capture_output=True, text=True, check=False, timeout=15.0, env=env)).returncode == 0 and (out := (p.stdout or "").strip()): return os.path.realpath(out)  # noqa: E701
+    return real_exe
 def run_self_update(
     *, version: str | None = None, check: bool = False, dry_run: bool = False, no_downgrade: bool = False, skip_runner_venv: bool = False,
     sync_rules: bool = False, runners_host: str | None = None, runners_user: str | None = None,
@@ -656,9 +662,8 @@ def run_self_update(
     try:
         from hashlib import sha256
         from . import runners as _runners
-        is_user_pip = info.method == "pip" and os.path.abspath(info.executable) == os.path.abspath(sys.executable) and _path_under(Path(__file__), site.getusersitepackages())
-        lk_venv = None if is_user_pip else cli_venv
-        lk_home, lk_target = (None if lk_venv is not None else _resolve_sync_home(home, env)), (os.path.realpath(site.getusersitepackages()) if is_user_pip else (os.path.realpath(sysconfig.get_path("purelib") or info.executable) if (info.method == "pip" and os.path.abspath(info.executable) == os.path.abspath(sys.executable)) else os.path.realpath(info.executable)))
+        lk_venv = None if (is_user_pip := info.method == "pip" and os.path.abspath(info.executable) == os.path.abspath(sys.executable) and _path_under(Path(__file__), site.getusersitepackages())) else cli_venv
+        lk_home, lk_target = (None if lk_venv is not None else _resolve_sync_home(home, env)), (_non_venv_lock_key(info.executable, is_user=is_user_pip, run=runner, env=env_map) if info.method == "pip" else os.path.realpath(info.executable))
         if lk_venv is None and lk_home is None and no_downgrade: raise SelfUpdateError("unable to resolve lock directory for --no-downgrade self-update")  # noqa: E701
         with (_runners._venv_upgrade_lock(lk_venv, timeout_seconds=INSTALLER_TIMEOUT) if lk_venv is not None else (file_locks.exclusive_file_lock(lk_home / ".local/state/code-mower" / f"self-update-{sha256(lk_target.encode('utf-8')).hexdigest()[:16]}.lock", timeout_seconds=INSTALLER_TIMEOUT) if lk_home is not None else ExitStack())):
             if ((lk_venv is not None and (lk_venv / "pyvenv.cfg").is_file()) or lk_home is not None or no_downgrade) and not allow_dg:
