@@ -150,7 +150,8 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
         with mock.patch(f"{p2}._resolve_git_toplevel", return_value=Path.cwd().parent), mock.patch(f"{p2}.detect_repo_slug", return_value="parent/repo") as slug_mock, mock.patch(f"{p2}.check_github_setup", return_value=[]) as gh_nested, redirect_stdout(io.StringIO()):
             self.assertEqual(doctor.main(["--fix-branch-protection", "--dry-run", "--json"]), 0)
         slug_mock.assert_not_called()
-        self.assertEqual(gh_nested.call_args.kwargs["config"]["repositories"], [])
+        nkw = gh_nested.call_args.kwargs
+        self.assertEqual((nkw["config"]["repositories"], nkw["repo_root"], nkw["checkout_repo_slug"], nkw["fallback_checkout_root"]), ([], None, "", None))
 
         self.policy.write_text("version: 2\ngate_publisher: invalid\n", encoding="utf-8")
         with mock.patch("code_mower.doctor_checks.policy_v2.check_github_setup") as gh_bad, redirect_stdout(io.StringIO()) as out_bad:
@@ -175,6 +176,12 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as v1_out:
             self.assertEqual(controller.main(["run", "--repo", "acme/demo", "--config", str(legacy), "--json"], gh_json_runner=lambda _a: [], command_runner=quiet), 0)  # type: ignore[arg-type]
         self.assertEqual(json.loads(v1_out.getvalue())["repo"], "acme/demo")
+
+        self.policy.unlink()
+        self.policy.symlink_to("policy.yml")
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as loop_err:
+            self.assertEqual(controller.main(["run", "--repo", "acme/demo"], gh_json_runner=lambda _a: [], command_runner=quiet), 1)  # type: ignore[arg-type]
+        self.assertIn("error:", loop_err.getvalue())
 
         src_root = Path(__file__).resolve().parents[1] / "src/code_mower"
         for rel in ("controller.py", "doctor.py", "doctor_checks/adoption.py", "doctor_checks/common.py", "doctor_checks/policy_v2.py", "doctor_checks/provider_review_hygiene.py", "doctor_checks/runner.py", "doctor_checks/self_hosted_runner.py"):

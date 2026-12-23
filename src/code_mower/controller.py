@@ -745,14 +745,17 @@ def build_controller_event(
 
 
 def _load_controller_config(config_arg: Path | None) -> tuple[Mapping[str, Any], Path]:
-    target = code_mower_config.resolve_repo_config_path(Path.cwd()) if config_arg is None else config_arg
+    try:
+        target = code_mower_config.resolve_repo_config_path(Path.cwd()) if config_arg is None else config_arg
+    except (OSError, RuntimeError) as exc:
+        raise code_mower_config.ConfigError(str(exc)) from exc
     policy_spec = code_mower_config._import_policy_spec()
     is_v2 = target.match(code_mower_config.POLICY_SPEC_REL_PATH)
     if not is_v2:
         try:
             raw = policy_spec._parse_strict_yaml(policy_spec._read_bounded_file(target, label=str(target)), label=str(target))
             is_v2 = isinstance(raw, Mapping) and policy_spec._is_v2_version(raw.get("version"))
-        except code_mower_config.ConfigError:
+        except (code_mower_config.ConfigError, OSError, RuntimeError):
             is_v2 = False
     if is_v2:
         return code_mower_config.load_repo_config_with_source(Path.cwd(), config_path=target)[:2]

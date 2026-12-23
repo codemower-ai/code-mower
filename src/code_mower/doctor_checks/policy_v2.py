@@ -155,7 +155,8 @@ def run_policy_v2_doctor(
 
     if github or adoption or fix_branch_protection or gate_app_id is not None:
         resolved_root = repo_root.resolve()
-        inferred_slug = detect_repo_slug(repo_root) if _resolve_git_toplevel(resolved_root).resolve() == resolved_root else ""
+        is_checkout_root = _resolve_git_toplevel(resolved_root).resolve() == resolved_root
+        inferred_slug = detect_repo_slug(repo_root) if is_checkout_root else ""
         target_slug = repo_slug or inferred_slug
         resolved_repo_source = repo_source or ("git_remote" if target_slug else "")
         norm_slug = target_slug.strip().lower()
@@ -183,9 +184,10 @@ def run_policy_v2_doctor(
                 adoption=adoption,
                 adoption_posture=adoption_posture,
                 shareable=shareable,
-                repo_root=repo_root,
+                repo_root=(repo_root if is_checkout_root else None),
                 repo_source=resolved_repo_source,
-                fallback_checkout_root=repo_root,
+                checkout_repo_slug=(inferred_slug if is_checkout_root else ""),
+                fallback_checkout_root=(repo_root if is_checkout_root else None),
                 gate_app_id=gate_app_id,
                 fix_branch_protection=fix_branch_protection and not placeholder_repo_target,
                 fix_branch_protection_dry_run=fix_branch_protection_dry_run and not placeholder_repo_target,
