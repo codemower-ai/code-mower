@@ -76,18 +76,19 @@ def _parse_json_dict(raw: bytes | str) -> dict[str, Any] | None:
     try: parsed = json.loads(t) if (t := (raw.decode("utf-8") if isinstance(raw, bytes) else raw)).strip() else None  # noqa: E701
     except (UnicodeDecodeError, ValueError, RecursionError): return None  # noqa: E701
     return parsed if isinstance(parsed, dict) else None
-def _run_subprocess(argv: Sequence[str], *, run: RunFn, timeout: float, token: str | None = None) -> tuple[int | None, str, str | None]:
+def _run_subprocess(argv: Sequence[str], *, run: RunFn, timeout: float, token: str | None = None) -> tuple[int | None, str, str | None, bool]:
     try: proc = run(list(argv), shell=False, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=timeout, stdin=subprocess.DEVNULL)  # noqa: E701
-    except (OSError, subprocess.SubprocessError, UnicodeError) as exc: return None, "", _sanitize_text(f"{argv[0]} failed ({type(exc).__name__})", token)  # noqa: E701
+    except OSError as exc: return None, "", _sanitize_text(f"{argv[0]} failed ({type(exc).__name__})", token), True  # noqa: E701
+    except (subprocess.SubprocessError, UnicodeError) as exc: return None, "", _sanitize_text(f"{argv[0]} failed ({type(exc).__name__})", token), False  # noqa: E701
     out = proc.stdout or ""
-    return int(proc.returncode), out, (_sanitize_text(proc.stderr or out, token) if proc.returncode != 0 else None)
+    return int(proc.returncode), out, (_sanitize_text(proc.stderr or out, token) if proc.returncode != 0 else None), False
 def _ssh_worker_commands(host: str, version: str | None, cloud_gate_url: str) -> tuple[list[str], list[str]]:
     mk = lambda argv: ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host, runners._build_remote_ssh_command(argv)]  # noqa: E731
     return mk(["code-mower", "worker", "self-update", "--apply", "--json", *(["--version", version] if version else ())]), mk(["code-mower", "worker", "service", "status", "--json", "--check-control-plane", "--control-plane-url", cloud_gate_url])
 
 def _semver_tuple(ver: str) -> tuple[int, int, int]: a, b, c = ver.split("."); return int(a), int(b), int(c)  # noqa: E702, E704
 def _verify_remote_worker_status(host: str, status_cmd: list[str], *, cloud_gate_url: str, expected_version: str | None, require_healthy: bool, run: RunFn, token: str | None) -> tuple[bool, str | None, str | None, str | None]:
-    rc, out, err = _run_subprocess(status_cmd, run=run, timeout=SSH_CHECK_TIMEOUT, token=token)
+    rc, out, err, _ = _run_subprocess(status_cmd, run=run, timeout=SSH_CHECK_TIMEOUT, token=token)
     payload = _parse_json_dict(out)
     if rc != 0 or payload is None or payload.get("action") != "service.status": return False, err or (f"worker status failed on {host} (exit {rc})" if rc != 0 else f"malformed worker status JSON from {host}"), None, None  # noqa: E701
     norm_url = raw_url.strip().rstrip("/") if isinstance(raw_url := payload.get("control_plane_url"), str) and raw_url.strip() else None
@@ -113,7 +114,7 @@ def _check_host_pre_upgrade(host: str, st_cmd: list[str], *, cloud_gate_url: str
     return ok, err, wid
 def _check_local_downgrade(version: str | None, *, explicit_version: bool, run: RunFn, token: str | None) -> tuple[str | None, str | None]:
     if version is None or explicit_version: return None, None  # noqa: E701
-    p_rc, p_out, _ = _run_subprocess(["code-mower", "--version"], run=run, timeout=30.0, token=token)
+    p_rc, p_out, _, _ = _run_subprocess(["code-mower", "--version"], run=run, timeout=30.0, token=token)
     probed, cur_clean = (m.group(1) if (p_rc == 0 and (m := _VERSION_OUT_RE.search(p_out))) else None), __version__.strip().lstrip("vV")
     if not SEMVER_RE.fullmatch(cur_clean) or probed is None or _semver_tuple(version) < max(_semver_tuple(cur_clean), _semver_tuple(probed)): return probed or cur_clean, f"refusing implicit local CLI update from {probed or cur_clean or 'unknown'} to {version}; pass --version {version} explicitly"  # noqa: E701
     return None, None
@@ -123,9 +124,9 @@ def _step_local_cli(*, apply: bool, version: str | None, explicit_version: bool,
     if not apply: return {"step": "local_cli", "ok": True, "status": "planned", "current_version": __version__, "target_version": version, "command": cmd}  # noqa: E701
     dg_cur, dg_err = _check_local_downgrade(version, explicit_version=explicit_version, run=run, token=token)
     if dg_err is not None: return {"step": "local_cli", "ok": False, "status": "downgrade_refused", "command": cmd, "current_version": dg_cur, "target_version": version, "error": dg_err}  # noqa: E701
-    rc, _, err = _run_subprocess(cmd, run=run, timeout=LOCAL_UPGRADE_TIMEOUT, token=token)
-    if rc != 0: return {"step": "local_cli", "ok": False, "status": "failed", "command": cmd, "exit_code": rc, "error": err or f"self-update failed (exit {rc})"}  # noqa: E701
-    v_rc, v_out, v_err = _run_subprocess(["code-mower", "--version"], run=run, timeout=30.0, token=token)
+    rc, _, err, not_started = _run_subprocess(cmd, run=run, timeout=LOCAL_UPGRADE_TIMEOUT, token=token)
+    if rc != 0: return {"step": "local_cli", "ok": False, "status": "failed", "command": cmd, "exit_code": rc, **({"not_started": True} if not_started else {}), "error": err or f"self-update failed (exit {rc})"}  # noqa: E701
+    v_rc, v_out, v_err, _ = _run_subprocess(["code-mower", "--version"], run=run, timeout=30.0, token=token)
     verified = m.group(1) if (v_rc == 0 and (m := _VERSION_OUT_RE.search(v_out))) else None
     if v_rc != 0 or verified is None: return {"step": "local_cli", "ok": False, "status": "verification_failed", "command": cmd, "exit_code": 0, "error": v_err or "unable to parse version from `code-mower --version`"}  # noqa: E701
     if version is not None and verified != version: return {"step": "local_cli", "ok": False, "status": "version_mismatch", "command": cmd, "exit_code": 0, "verified_version": verified, "target_version": version, "error": f"local CLI version {verified} != expected {version}"}  # noqa: E701
@@ -253,22 +254,22 @@ def _step_workers(*, worker_hosts: tuple[str, ...], cloud_gate_url: str | None, 
                 if re_st is None: should_resume = should_resume and keep_res; step_status, step_error, drained_ok = "drain_interrupted", re_err or "worker pool drain lost before local CLI upgrade", False  # noqa: E701, E702
                 else:
                     remote_update_uncertain = True; loc_out = on_drained()  # noqa: E702
-                    if loc_out.get("ok") is True or loc_out.get("exit_code") is not None or loc_out.get("status") == "downgrade_refused": remote_update_uncertain = False  # noqa: E701
+                    if loc_out.get("ok") is True or loc_out.get("exit_code") is not None or loc_out.get("not_started") is True or loc_out.get("status") == "downgrade_refused": remote_update_uncertain = False  # noqa: E701
                     if not loc_out.get("ok"): step_status, step_error, drained_ok = "local_cli_failed", "local CLI upgrade failed while workers were drained", False  # noqa: E701
             if drained_ok:
                 all_hosts_ok = True
                 for idx, host in enumerate(worker_hosts):
                     up_cmd, st_cmd = _ssh_worker_commands(host, version, cloud_gate_url)
-                    if idx > 0 or on_drained is not None:
+                    if idx > 0 or on_drained is not None or len(worker_hosts) > 1:
                         p_ok, p_err, _ = _check_host_pre_upgrade(host, st_cmd, cloud_gate_url=cloud_gate_url, version=version, explicit_version=explicit_version, seen_wids=upgraded_wids, run=run, token=token)
                         if not p_ok: host_results.append({"host": host, "ok": False, "status": "pairing_failed", "error": p_err}); all_hosts_ok, step_status, step_error = False, "host_pairing_failed", p_err; break  # noqa: E701, E702
                     re_st, keep_res, re_err = _check_drain_active(cloud_gate_url, auth_hdrs, run_owner=run_owner, http_request=http_request, timeout=http_timeout, token=token)
                     if re_st is None: should_resume = should_resume and keep_res; all_hosts_ok, step_status, step_error = False, "drain_interrupted", re_err or "worker pool drain lost before upgrading next host"; break  # noqa: E701, E702
                     remote_update_uncertain = True
-                    up_rc, up_out, up_err = _run_subprocess(up_cmd, run=run, timeout=SSH_UPGRADE_TIMEOUT, token=token)
+                    up_rc, up_out, up_err, up_not_started = _run_subprocess(up_cmd, run=run, timeout=SSH_UPGRADE_TIMEOUT, token=token)
                     up_json = _parse_json_dict(up_out)
                     up_valid = up_json is not None and up_json.get("action") == "self-update" and isinstance(up_json.get("ok"), bool)
-                    if up_rc is not None and up_rc != 255 and up_valid: remote_update_uncertain = False  # noqa: E701
+                    if up_not_started or (up_rc is not None and up_rc != 255 and up_valid): remote_update_uncertain = False  # noqa: E701
                     if up_rc != 0 or not up_valid or up_json.get("ok") is not True:
                         msg = up_err or _sanitize_text(str((up_json or {}).get("error") or (f"SSH worker self-update failed (exit {up_rc})" if up_rc != 0 else "malformed worker self-update JSON")), token)
                         host_results.append({"host": host, "ok": False, "status": "upgrade_failed", "exit_code": up_rc, "error": msg}); all_hosts_ok, step_status, step_error = False, "host_upgrade_failed", f"worker upgrade failed on {host}: {msg}"; break  # noqa: E702
@@ -315,11 +316,11 @@ def _step_doctor(*, apply: bool, skip: bool, earlier_failed: bool, fleet_repos: 
     if skip or earlier_failed: return {"step": "doctor_fleet", "ok": True, "status": "skipped", "reason": "--skip-doctor" if skip else "earlier step failed"}  # noqa: E701
     cmd = ["code-mower", "doctor", "--fleet", "--json", *(["--fleet-repos", ",".join(fleet_repos)] if fleet_repos is not None else ()), *(["--cloud-gate-url", cloud_gate_url] if cloud_gate_url else ()), *(["--gate-app-slug", gate_app_slug] if gate_app_slug else ()), *(["--target-version", version] if version else ())]
     if not apply: return {"step": "doctor_fleet", "ok": True, "status": "planned", "command": cmd}  # noqa: E701
-    rc, out, err = _run_subprocess(cmd, run=run, timeout=DOCTOR_TIMEOUT, token=token)
+    rc, out, err, _ = _run_subprocess(cmd, run=run, timeout=DOCTOR_TIMEOUT, token=token)
     payload = _parse_json_dict(out)
     failed_checks = [{"name": _sanitize_text(str(c.get("name") or "unknown"), token), "message": _sanitize_text(str(c.get("message") or ""), token), **({"remediation": _sanitize_text(str(c["remediation"]), token)} if isinstance(c.get("remediation"), str) and c["remediation"].strip() else {})} for c in (payload.get("checks") if (payload is not None and isinstance(payload.get("checks"), list)) else ()) if isinstance(c, Mapping) and str(c.get("status") or "").strip().lower() == "fail"]
     payload_err = _sanitize_text(payload["error"], token) if (payload is not None and isinstance(payload.get("error"), str) and payload["error"].strip()) else None
-    valid_ok = rc == 0 and payload is not None and payload.get("mode") == "doctor-fleet" and isinstance(payload.get("checks"), list) and str(payload.get("status") or "").strip().lower() != "fail" and not failed_checks and payload_err is None
+    valid_ok = rc == 0 and payload is not None and payload.get("mode") == "doctor-fleet" and isinstance(payload.get("checks"), list) and isinstance(payload.get("status"), str) and payload["status"].strip().lower() in {doctor_fleet.STATUS_PASS, doctor_fleet.STATUS_WARN} and all(isinstance(c, Mapping) and isinstance(c.get("status"), str) and c["status"].strip().lower() in {doctor_fleet.STATUS_PASS, doctor_fleet.STATUS_WARN, doctor_fleet.STATUS_SKIP} for c in payload["checks"]) and not failed_checks and payload_err is None
     if valid_ok: return {"step": "doctor_fleet", "ok": True, "status": "ok", "command": cmd, "exit_code": 0}  # noqa: E701
     fail_lines = [_sanitize_text(ln, token) for ln in out.splitlines() if ln.strip().startswith("- FAIL ")] if not failed_checks else []
     detail = "; ".join(f"{c['name']}: {c['message']}" if c["message"] else c["name"] for c in failed_checks) or payload_err or "; ".join(fail_lines) or err or (f"doctor --fleet failed (exit {rc})" if rc != 0 else "malformed doctor --fleet JSON output")
