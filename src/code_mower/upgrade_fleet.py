@@ -232,8 +232,7 @@ def _step_workers(*, worker_hosts: tuple[str, ...], cloud_gate_url: str | None, 
             drain_info, polls, drained_ok, last_inflight = {"ok": True, "http_status": 200, "draining": True, "in_flight_jobs": d_inflight}, 0, False, d_inflight
             while True:
                 polls += 1
-                if (rem_now := deadline - clock()) <= 0 and polls > 1: step_status, step_error = "drain_timeout", f"timed out after {drain_timeout}s waiting for in_flight_jobs to reach 0 (remaining: {last_inflight})"; wait_info = {"ok": False, "polls": polls - 1, "in_flight_jobs": last_inflight, "error": step_error}; break  # noqa: E701, E702
-                s_json, s_code, s_err = _fetch_worker_status(cloud_gate_url, auth_hdrs, http_request=http_request, timeout=max(0.1, min(http_timeout, max(rem_now, 0.1))), token=token)
+                s_json, s_code, s_err = _fetch_worker_status(cloud_gate_url, auth_hdrs, http_request=http_request, timeout=max(0.1, min(http_timeout, max(deadline - clock(), 0.1))), token=token)
                 if s_json is None: step_status, step_error, wait_info = "status_failed", s_err, {"ok": False, "polls": polls, "http_status": s_code, "error": s_err}; break  # noqa: E701, E702
                 has_owner, cur_owner = _global_drain_owner(s_json)
                 if not (s_json["draining"] and s_json["global_draining"] and has_owner and cur_owner == run_owner):
@@ -271,7 +270,8 @@ def _step_workers(*, worker_hosts: tuple[str, ...], cloud_gate_url: str | None, 
                     up_valid = up_json is not None and up_json.get("action") == "self-update" and isinstance(up_json.get("ok"), bool)
                     if up_not_started or (up_rc is not None and up_rc != 255 and up_valid): remote_update_uncertain = False  # noqa: E701
                     if up_rc != 0 or not up_valid or up_json.get("ok") is not True:
-                        msg = up_err or _sanitize_text(str((up_json or {}).get("error") or (f"SSH worker self-update failed (exit {up_rc})" if up_rc != 0 else "malformed worker self-update JSON")), token)
+                        json_err = _sanitize_text(up_json["error"], token) if (up_valid and isinstance(up_json.get("error"), str) and up_json["error"].strip()) else None
+                        msg = json_err or up_err or (f"SSH worker self-update failed (exit {up_rc})" if up_rc != 0 else "malformed worker self-update JSON")
                         host_results.append({"host": host, "ok": False, "status": "upgrade_failed", "exit_code": up_rc, "error": msg}); all_hosts_ok, step_status, step_error = False, "host_upgrade_failed", f"worker upgrade failed on {host}: {msg}"; break  # noqa: E702
                     ver_ok, ver_err, wid, _ = _verify_remote_worker_status(host, st_cmd, cloud_gate_url=cloud_gate_url, expected_version=version, require_healthy=True, run=run, token=token)
                     if ver_ok and wid in upgraded_wids: ver_ok, ver_err = False, f"duplicate worker_id {wid!r} reported across worker hosts"  # noqa: E701
@@ -312,9 +312,10 @@ def _step_workers(*, worker_hosts: tuple[str, ...], cloud_gate_url: str | None, 
         pool_ok, pool_err = _wait_worker_pool_ready(cloud_gate_url, auth_hdrs, expected_worker_ids=upgraded_wids, pre_seen_at=pre_seen_at, resumed_at=resumed_at, expected_count=len(worker_hosts), expected_version=version, check_readyz=not skip_cloud_gate, timeout=rejoin_timeout, http_request=http_request, http_timeout=http_timeout, poll_interval=poll_interval, token=token, clock=clock, sleep_fn=sleep_fn)
         if not pool_ok: step_ok, step_status, step_error = False, "worker_pool_not_ready", pool_err  # noqa: E701
     return {"step": "workers", "ok": step_ok, "status": step_status, "hosts": list(worker_hosts), "target_version": version, "token_source": token_source, "drain": drain_info, "wait": wait_info, "host_results": host_results, "resume": resume_info, **({"error": step_error} if step_error else {})}
-def _step_doctor(*, apply: bool, skip: bool, earlier_failed: bool, fleet_repos: tuple[str, ...] | None, cloud_gate_url: str | None, gate_app_slug: str | None, version: str | None, run: RunFn, token: str | None) -> dict[str, Any]:
+def _step_doctor(*, apply: bool, skip: bool, skip_cloud_gate: bool, earlier_failed: bool, fleet_repos: tuple[str, ...] | None, cloud_gate_url: str | None, gate_app_slug: str | None, version: str | None, run: RunFn, token: str | None) -> dict[str, Any]:
     if skip or earlier_failed: return {"step": "doctor_fleet", "ok": True, "status": "skipped", "reason": "--skip-doctor" if skip else "earlier step failed"}  # noqa: E701
-    cmd = ["code-mower", "doctor", "--fleet", "--json", *(["--fleet-repos", ",".join(fleet_repos)] if fleet_repos is not None else ()), *(["--cloud-gate-url", cloud_gate_url] if cloud_gate_url else ()), *(["--gate-app-slug", gate_app_slug] if gate_app_slug else ()), *(["--target-version", version] if version else ())]
+    gate_args = ["--cloud-gate-url", ""] if skip_cloud_gate else (["--cloud-gate-url", cloud_gate_url] if cloud_gate_url else [])
+    cmd = ["code-mower", "doctor", "--fleet", "--json", *(["--fleet-repos", ",".join(fleet_repos)] if fleet_repos is not None else ()), *gate_args, *(["--gate-app-slug", gate_app_slug] if (gate_app_slug and not skip_cloud_gate) else ()), *(["--target-version", version] if version else ())]
     if not apply: return {"step": "doctor_fleet", "ok": True, "status": "planned", "command": cmd}  # noqa: E701
     rc, out, err, _ = _run_subprocess(cmd, run=run, timeout=DOCTOR_TIMEOUT, token=token)
     payload = _parse_json_dict(out)
@@ -349,7 +350,7 @@ def run_fleet_upgrade(*, apply: bool = False, version: str | None = None, cloud_
         local_res = _step_local_cli(apply=apply, version=eff_ver, explicit_version=target_ver is not None, skip=skip_local, earlier_failed=not gate_res["ok"], run=runner, token=token)
         workers_res = ({"step": "workers", "ok": True, "status": "skipped", "reason": "earlier step failed"} if (active_workers and apply and not (local_res["ok"] and gate_res["ok"])) else _step_workers(worker_hosts=hosts, cloud_gate_url=gate_url, token=token, token_source=token_source, apply=apply, version=eff_ver, explicit_version=target_ver is not None, skip=skip_workers, skip_cloud_gate=skip_cloud_gate, drain_timeout=timeout_s, rejoin_timeout=rejoin_s, http_request=requester, http_timeout=req_timeout, poll_interval=poll_s, run=runner, clock=clk, sleep_fn=sleeper))
     steps = [local_res, gate_res, workers_res]
-    steps.append(_step_doctor(apply=apply, skip=skip_doctor, earlier_failed=not all(st["ok"] for st in steps), fleet_repos=repos, cloud_gate_url=gate_url, gate_app_slug=app_slug, version=eff_ver, run=runner, token=token))
+    steps.append(_step_doctor(apply=apply, skip=skip_doctor, skip_cloud_gate=skip_cloud_gate, earlier_failed=not all(st["ok"] for st in steps), fleet_repos=repos, cloud_gate_url=gate_url, gate_app_slug=app_slug, version=eff_ver, run=runner, token=token))
     ok = all(st["ok"] for st in steps)
     return {"schema": FLEET_UPGRADE_SCHEMA, "mode": "apply" if apply else "dry-run", "ok": ok, "status": "ok" if ok else "failed", "target_version": eff_ver, "cloud_gate_url": gate_url, "worker_hosts": list(hosts), "steps": steps}, (0 if ok else 1)
 def render_fleet_upgrade_text(report: Mapping[str, Any]) -> str:
