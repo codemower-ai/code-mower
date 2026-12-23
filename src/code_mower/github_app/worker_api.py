@@ -16,8 +16,15 @@ from .webhook import verify_webhook_signature
 
 WORKER_STATUS_SCHEMA, MAX_WORKER_REQUEST_BYTES = "code_mower.workerStatus.v1", 65_536
 MAX_CLAIM_WAIT_SECONDS, DEFAULT_INFRA_ERROR_CODE = 25.0, "worker_infra_error"
-WORKER_POST_LIMITS: Mapping[str, int] = {"/worker/claim": MAX_WORKER_REQUEST_BYTES, "/worker/heartbeat": MAX_WORKER_REQUEST_BYTES}
+WORKER_POST_LIMITS: Mapping[str, int] = {
+    "/worker/claim": MAX_WORKER_REQUEST_BYTES,
+    "/worker/heartbeat": MAX_WORKER_REQUEST_BYTES,
+    "/worker/drain": MAX_WORKER_REQUEST_BYTES,
+    "/worker/resume": MAX_WORKER_REQUEST_BYTES,
+}
+WORKER_CONTROL_PATHS: frozenset[str] = frozenset({"/worker/drain", "/worker/resume"})
 _CLAIM_KEYS, _HEARTBEAT_KEYS = frozenset({"worker_id", "version", "lanes", "host", "active_jobs", "wait_seconds"}), frozenset({"lease_token", "worker_id", "version", "lanes", "host", "active_jobs"})
+_DRAIN_KEYS, _RESUME_KEYS = frozenset({"worker_id", "reason", "requested_by"}), frozenset({"worker_id"})
 _KEY_FIELDS = ("repo", "pr_number", "head_sha", "lane")
 _INFRA_ERR_KEYS, _STORE_ERRORS = frozenset({"lease_token", "worker_id", "infra_error", "error_code", *_KEY_FIELDS}), (GateStateStoreError, sqlite3.Error)
 _STORE_503 = (503, {"error": "state_store_unavailable", "retryable": True})
@@ -35,6 +42,8 @@ def _parse_json(raw_body: bytes, allowed: frozenset[str] | None = None) -> dict[
     pl = strict_json(raw_body.decode("utf-8"))
     if allowed is not None and not set(pl).issubset(allowed): raise ValueError("unexpected fields")  # noqa: E701
     return pl
+def _parse_optional_json(raw_body: bytes, allowed: frozenset[str]) -> dict[str, Any]:
+    return {} if not raw_body else _parse_json(raw_body, allowed)
 def _lease_409(res: Mapping[str, Any]) -> tuple[int, dict[str, Any]]: return 409, {"ok": False, "status": res["status"], "reason": res["reason"]}  # noqa: E701
 def _can_publish_verdict(reconciler: Reconciler, repo: str | None = None) -> bool:
     c = reconciler.client
@@ -81,8 +90,25 @@ def wire_state_store(reconciler: Reconciler, state_store: GateStateStore, on_aud
     return make_verdict_callback(reconciler) if on_audit_verdict is None else on_audit_verdict
 def handle_worker_status(auth_headers: Sequence[str], *, state_store: GateStateStore, worker_token: str) -> tuple[int, dict[str, Any], dict[str, str] | None]:
     if not verify_bearer_token(auth_headers, worker_token): return 401, {"error": "unauthorized"}, {"WWW-Authenticate": "Bearer"}  # noqa: E701
-    try: return 200, {"schema": WORKER_STATUS_SCHEMA, "workers": state_store.list_workers(), "queue": state_store.queue_summary(), "policy_count": len(state_store.list_repo_policies())}, None  # noqa: E701
+    try: return 200, {"schema": WORKER_STATUS_SCHEMA, **state_store.worker_status_snapshot()}, None  # noqa: E701
     except _STORE_ERRORS: return *_STORE_503, None  # noqa: E701
+def handle_worker_drain_control(path: str, auth_headers: Sequence[str], raw_body: bytes, *, state_store: GateStateStore, worker_token: str) -> tuple[int, dict[str, Any], dict[str, str] | None]:
+    if path not in WORKER_CONTROL_PATHS:
+        return 404, {"error": "not_found"}, None
+    if not verify_bearer_token(auth_headers, worker_token):
+        return 401, {"error": "unauthorized"}, {"WWW-Authenticate": "Bearer"}
+    try:
+        if path == "/worker/drain":
+            pl = _parse_optional_json(raw_body, _DRAIN_KEYS)
+            res = state_store.set_worker_drain(pl.get("worker_id", "*"), draining=True, reason=pl.get("reason", ""), requested_by=pl.get("requested_by", "operator"))
+            return 200, {"ok": True, **res}, None
+        pl = _parse_optional_json(raw_body, _RESUME_KEYS)
+        res = state_store.set_worker_drain(pl.get("worker_id", "*"), draining=False)
+        return 200, {"ok": True, "worker_id": res["worker_id"], "draining": res["draining"], "in_flight_jobs": res["in_flight_jobs"]}, None
+    except (GateStateStoreValidationError, ValueError, TypeError, RecursionError):
+        return 400, {"error": f"invalid_{path.strip('/').replace('/', '_').replace('-', '_')}"}, None
+    except _STORE_ERRORS:
+        return *_STORE_503, None
 def _resolve_clone_token_minter(reconciler: Reconciler, mint_clone_token: Callable[[str], Mapping[str, Any] | Any] | None) -> Callable[[str], Mapping[str, Any] | Any] | None:
     if mint_clone_token is not None: return mint_clone_token  # noqa: E701
     provider = getattr(getattr(reconciler, "client", None), "token_provider", None)
@@ -115,7 +141,9 @@ def dispatch_worker_post(path: str, sig_headers: Sequence[str], raw_body: bytes,
             raw_wait = pl.get("wait_seconds", 0.0)
             if not {"worker_id", "version", "lanes"}.issubset(pl) or isinstance(raw_wait, bool) or not isinstance(raw_wait, (int, float)) or not math.isfinite(float(raw_wait)): raise ValueError("invalid claim")  # noqa: E701
             state_store.record_worker_heartbeat(pl["worker_id"], version=pl["version"], lanes=pl["lanes"], host=pl.get("host", ""), active_jobs=pl.get("active_jobs", 0))
-            claimed = state_store.wait_for_job(pl["worker_id"], pl["lanes"], timeout_seconds=min(MAX_CLAIM_WAIT_SECONDS, max(0.0, float(raw_wait))), allowed_repos=reconciler.client.allowlist.repositories)
+            claimed, draining, in_flight = state_store.wait_for_job_with_status(pl["worker_id"], pl["lanes"], timeout_seconds=min(MAX_CLAIM_WAIT_SECONDS, max(0.0, float(raw_wait))), allowed_repos=reconciler.client.allowlist.repositories)
+            if draining:
+                return 200, {"ok": True, "job": None, "draining": True, "in_flight_jobs": in_flight}
             if isinstance(claimed, Mapping):
                 job_resp = dict(claimed)
                 minter = _resolve_clone_token_minter(reconciler, mint_clone_token)

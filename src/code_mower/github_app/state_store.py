@@ -16,7 +16,9 @@ SCHEMA_VERSION, BUSY_TIMEOUT_MS, DEFAULT_LEASE_TTL_SECONDS, DEFAULT_MAX_INFRA_RE
 MAX_WAIT_SECONDS, MAX_POLICY_BYTES, _SUPERSEDED_TTL, _CROSS_CONN_POLL_SECONDS = 30.0, 128 * 1024, 86_400.0, 0.25
 _JOB_STATUSES, _SIDECARS = ("queued", "leased", "completed", "superseded", "failed"), ("-wal", "-shm", "-journal")
 _LANE_RE, _PRINTABLE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z"), re.compile(r"^[ -~]+\Z")
-_ERROR_CODE_RE = re.compile(r"^[a-z][a-z0-9_-]{0,47}\Z")
+_ERROR_CODE_RE, _WORKER_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,47}\Z"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
+GLOBAL_DRAIN_TARGET = "*"
+_DRAIN_COLUMNS = frozenset({"worker_id", "reason", "requested_at", "requested_by"})
 _REQUIRED_COLUMNS: dict[str, frozenset[str]] = {
     "audit_jobs": frozenset({"dispatch_id", "repo", "pr_number", "head_sha", "lane", "status", "lease_token", "worker_id", "leased_at", "lease_expires_at", "attempts", "infra_retries", "verdict", "digest", "summary", "findings_count", "error_code", "created_at", "updated_at"}),
     "worker_heartbeats": frozenset({"worker_id", "version", "lanes_json", "host", "last_seen_at", "active_jobs", "status"}),
@@ -26,6 +28,7 @@ _REQUIRED_COLUMNS: dict[str, frozenset[str]] = {
 }
 _PUB_TABLE_SQL = "CREATE TABLE IF NOT EXISTS audit_job_publications (lease_token TEXT PRIMARY KEY, worker_id TEXT NOT NULL, reserved_at REAL NOT NULL, expires_at REAL NOT NULL)"
 _P2_FOLLOWUP_TABLE_SQL = "CREATE TABLE IF NOT EXISTS p2_followup_claims (repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK (pr_number >= 1), head_sha TEXT NOT NULL, findings_digest TEXT NOT NULL, claim_token TEXT NOT NULL, issue_number INTEGER, comment_id INTEGER, expires_at REAL NOT NULL, PRIMARY KEY (repo, pr_number, head_sha, findings_digest))"
+_DRAIN_TABLE_SQL = "CREATE TABLE IF NOT EXISTS worker_drain_state (worker_id TEXT PRIMARY KEY, reason TEXT NOT NULL DEFAULT '', requested_at REAL NOT NULL, requested_by TEXT NOT NULL DEFAULT '')"
 _SCHEMA_STMTS = (
     "CREATE TABLE audit_jobs (dispatch_id TEXT NOT NULL UNIQUE, repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK (pr_number >= 1), head_sha TEXT NOT NULL, lane TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('queued','leased','completed','superseded','failed')), lease_token TEXT, worker_id TEXT, leased_at REAL, lease_expires_at REAL, attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0), infra_retries INTEGER NOT NULL DEFAULT 0 CHECK (infra_retries >= 0), verdict TEXT, digest TEXT, summary TEXT, findings_count INTEGER, error_code TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY (repo, pr_number, head_sha, lane))",
     "CREATE INDEX idx_audit_jobs_queue ON audit_jobs (status, lane, created_at)",
@@ -54,6 +57,12 @@ def _req_int(name: str, value: Any, *, minimum: int = 0, maximum: int | None = N
     return value
 def _req_str(name: str, value: Any, *, max_len: int = 128, allow_empty: bool = False) -> str:
     _req(isinstance(value, str) and len(value) <= max_len and (bool(value) or allow_empty) and (not value or (value == value.strip() and _PRINTABLE_RE.fullmatch(value) is not None)), f"invalid {name}")
+    return value
+def _req_worker_id(value: Any, *, allow_wildcard: bool = False) -> str:
+    _req(isinstance(value, str) and value == value.strip(), "invalid worker_id")
+    if allow_wildcard and value == GLOBAL_DRAIN_TARGET:
+        return GLOBAL_DRAIN_TARGET
+    _req(_WORKER_ID_RE.fullmatch(value) is not None and ".." not in value, "invalid worker_id")
     return value
 def _normalize_lanes(lanes: Sequence[str]) -> tuple[str, ...]:
     _req(isinstance(lanes, Iterable) and not isinstance(lanes, (str, bytes)), "lanes must be a sequence")
@@ -175,6 +184,15 @@ class GateStateStore:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
             raise
+    @contextmanager
+    def _read_tx(self) -> Iterator[sqlite3.Connection]:
+        conn = self._conn_or_raise()
+        conn.execute("BEGIN DEFERRED")
+        try:
+            yield conn
+        finally:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
     def _configure_and_init(self) -> None:
         conn = self._conn_or_raise()
         conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
@@ -198,6 +216,9 @@ class GateStateStore:
                 raise GateStateStoreError(f"unsupported schema_version: {version}")
             tx.execute(_PUB_TABLE_SQL)
             tx.execute(_P2_FOLLOWUP_TABLE_SQL)
+            tx.execute(_DRAIN_TABLE_SQL)
+            if not _DRAIN_COLUMNS.issubset({r[1] for r in tx.execute("PRAGMA table_info(worker_drain_state)").fetchall()}):
+                raise GateStateStoreError("incomplete schema for table 'worker_drain_state'")
             if "comment_id" not in {r[1] for r in tx.execute("PRAGMA table_info(p2_followup_claims)").fetchall()}: tx.execute("ALTER TABLE p2_followup_claims ADD COLUMN comment_id INTEGER")  # noqa: E701
     @staticmethod
     def _job_dict(row: sqlite3.Row, *, include_lease_token: bool = False) -> dict[str, Any]:
@@ -250,9 +271,65 @@ class GateStateStore:
     def _reap_uncertain_publications(conn: sqlite3.Connection, ts: float) -> None:
         conn.execute("UPDATE audit_jobs SET status='failed', lease_token=NULL, worker_id=NULL, error_code='publication_state_uncertain', updated_at=? WHERE status='leased' AND lease_expires_at<=? AND lease_token IN (SELECT lease_token FROM audit_job_publications)", (ts, ts))
         conn.execute("DELETE FROM audit_job_publications WHERE expires_at<=?", (ts,))
-    def claim_job(self, worker_id: str, lanes: Sequence[str], *, lease_ttl_seconds: float | None = None, allowed_repos: Sequence[str] | None = None, now: float | None = None) -> dict[str, Any] | None:
-        wid, norm_lanes, ttl, claimed_row = _req_str("worker_id", worker_id), _normalize_lanes(lanes), self._ttl(lease_ttl_seconds), None
+    @staticmethod
+    def _is_worker_draining_tx(conn: sqlite3.Connection, worker_id: str) -> bool:
+        return conn.execute("SELECT 1 FROM worker_drain_state WHERE worker_id IN (?, ?) LIMIT 1", (GLOBAL_DRAIN_TARGET, worker_id)).fetchone() is not None
+    @staticmethod
+    def _count_in_flight_jobs_tx(conn: sqlite3.Connection, worker_id: str | None, ts: float) -> int:
+        if worker_id is None or worker_id == GLOBAL_DRAIN_TARGET:
+            row = conn.execute("SELECT COUNT(*) FROM audit_jobs WHERE status='leased' AND lease_expires_at IS NOT NULL AND lease_expires_at>?", (ts,)).fetchone()
+        else:
+            row = conn.execute("SELECT COUNT(*) FROM audit_jobs WHERE status='leased' AND worker_id=? AND lease_expires_at IS NOT NULL AND lease_expires_at>?", (worker_id, ts)).fetchone()
+        return int(row[0]) if row is not None else 0
+    @staticmethod
+    def _decode_drain_row(row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            wid = _req_worker_id(row["worker_id"], allow_wildcard=True)
+            reason = _req_str("reason", row["reason"], max_len=256, allow_empty=True)
+            requested_by = _req_str("requested_by", row["requested_by"], max_len=128, allow_empty=True)
+            requested_at = _req_float("requested_at", row["requested_at"])
+        except (GateStateStoreValidationError, TypeError, ValueError) as exc:
+            raise GateStateStoreCorruptError(f"corrupt persisted worker drain row: {exc}") from None
+        if publication.contains_unsafe_finding_text(reason) or publication.contains_unsafe_finding_text(requested_by):
+            raise GateStateStoreCorruptError("corrupt persisted worker drain row: unsafe metadata")
+        return {"worker_id": wid, "reason": reason, "requested_at": requested_at, "requested_by": requested_by}
+    @classmethod
+    def _list_draining_workers_tx(cls, conn: sqlite3.Connection) -> list[dict[str, Any]]:
+        rows = conn.execute("SELECT worker_id, reason, requested_at, requested_by FROM worker_drain_state ORDER BY worker_id ASC").fetchall()
+        return [cls._decode_drain_row(r) for r in rows]
+    def set_worker_drain(self, worker_id: str, *, draining: bool, reason: str = "", requested_by: str = "", now: float | None = None) -> dict[str, Any]:
+        wid = _req_worker_id(worker_id, allow_wildcard=True)
+        _req(type(draining) is bool, "draining must be a boolean")
+        clean_reason = _req_str("reason", reason, max_len=256, allow_empty=True)
+        clean_by = _req_str("requested_by", requested_by, max_len=128, allow_empty=True)
+        _req(not publication.contains_unsafe_finding_text(clean_reason), "invalid reason")
+        _req(not publication.contains_unsafe_finding_text(clean_by), "invalid requested_by")
+        with self._lock:
+            with self._write_tx() as conn:
+                ts = self._now_ts(now)
+                if draining:
+                    conn.execute("INSERT INTO worker_drain_state (worker_id, reason, requested_at, requested_by) VALUES (?, ?, ?, ?) ON CONFLICT(worker_id) DO UPDATE SET reason=excluded.reason, requested_at=excluded.requested_at, requested_by=excluded.requested_by", (wid, clean_reason, ts, clean_by))
+                else:
+                    conn.execute("DELETE FROM worker_drain_state WHERE worker_id=?", (wid,))
+                effective_draining = self._is_worker_draining_tx(conn, wid)
+                in_flight = self._count_in_flight_jobs_tx(conn, None if wid == GLOBAL_DRAIN_TARGET else wid, ts)
+            self._job_available.notify_all()
+            return {"worker_id": wid, "draining": effective_draining, "reason": clean_reason if draining else "", "requested_at": ts if draining else None, "requested_by": clean_by if draining else "", "in_flight_jobs": in_flight, "drained": effective_draining and in_flight == 0}
+    def is_worker_draining(self, worker_id: str) -> bool:
+        wid = _req_worker_id(worker_id, allow_wildcard=True)
+        with self._lock:
+            return self._is_worker_draining_tx(self._conn_or_raise(), wid)
+    def list_draining_workers(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return self._list_draining_workers_tx(self._conn_or_raise())
+    def count_in_flight_jobs(self, worker_id: str | None = None, *, now: float | None = None) -> int:
+        wid = None if worker_id is None else _req_worker_id(worker_id, allow_wildcard=True)
+        with self._lock:
+            return self._count_in_flight_jobs_tx(self._conn_or_raise(), wid, self._now_ts(now))
+    def _claim_job_atomic(self, worker_id: str, lanes: Sequence[str], *, lease_ttl_seconds: float | None = None, allowed_repos: Sequence[str] | None = None, now: float | None = None) -> tuple[dict[str, Any] | None, bool, int]:
+        wid, norm_lanes, ttl, claimed_row = _req_worker_id(worker_id), _normalize_lanes(lanes), self._ttl(lease_ttl_seconds), None
         norm_repos = None if allowed_repos is None else tuple(dict.fromkeys(_normalize_repo(r) for r in allowed_repos))
+        draining, in_flight = False, 0
         with self._lock:
             with self._write_tx() as conn:
                 ts = self._now_ts(now)
@@ -260,32 +337,44 @@ class GateStateStore:
                 self._reap_uncertain_publications(conn, ts)
                 conn.execute("UPDATE audit_jobs SET status='failed', lease_token=NULL, error_code='lease_expired', updated_at=? WHERE status='leased' AND lease_expires_at<=? AND infra_retries>=?", (ts, ts, self._max_infra_retries))
                 reclaimed = conn.execute("UPDATE audit_jobs SET status='queued', lease_token=NULL, worker_id=NULL, leased_at=NULL, lease_expires_at=NULL, infra_retries=infra_retries+1, error_code='lease_expired', updated_at=? WHERE status='leased' AND lease_expires_at<=?", (ts, ts)).rowcount
-                repo_clause = f" AND repo IN ({','.join('?' for _ in norm_repos)})" if norm_repos else ""
-                if norm_lanes and (norm_repos is None or norm_repos) and (cand := conn.execute(f"SELECT dispatch_id FROM audit_jobs WHERE status='queued' AND lane IN ({','.join('?' for _ in norm_lanes)}){repo_clause} ORDER BY created_at ASC, dispatch_id ASC LIMIT 1", (*norm_lanes, *(norm_repos or ()))).fetchone()) is not None:
-                    conn.execute("UPDATE audit_jobs SET status='leased', lease_token=?, worker_id=?, leased_at=?, lease_expires_at=?, attempts=attempts+1, updated_at=? WHERE dispatch_id=? AND status='queued'", (secrets.token_urlsafe(32), wid, ts, expires_at, ts, cand["dispatch_id"]))
-                    claimed_row = conn.execute("SELECT * FROM audit_jobs WHERE dispatch_id=?", (cand["dispatch_id"],)).fetchone()
+                draining = self._is_worker_draining_tx(conn, wid)
+                if draining:
+                    in_flight = self._count_in_flight_jobs_tx(conn, wid, ts)
+                else:
+                    repo_clause = f" AND repo IN ({','.join('?' for _ in norm_repos)})" if norm_repos else ""
+                    if norm_lanes and (norm_repos is None or norm_repos) and (cand := conn.execute(f"SELECT dispatch_id FROM audit_jobs WHERE status='queued' AND lane IN ({','.join('?' for _ in norm_lanes)}){repo_clause} ORDER BY created_at ASC, dispatch_id ASC LIMIT 1", (*norm_lanes, *(norm_repos or ()))).fetchone()) is not None:
+                        conn.execute("UPDATE audit_jobs SET status='leased', lease_token=?, worker_id=?, leased_at=?, lease_expires_at=?, attempts=attempts+1, updated_at=? WHERE dispatch_id=? AND status='queued'", (secrets.token_urlsafe(32), wid, ts, expires_at, ts, cand["dispatch_id"]))
+                        claimed_row = conn.execute("SELECT * FROM audit_jobs WHERE dispatch_id=?", (cand["dispatch_id"],)).fetchone()
             if reclaimed > 0:
                 self._job_available.notify_all()
-            return None if claimed_row is None else self._job_dict(claimed_row, include_lease_token=True)
-    def wait_for_job(self, worker_id: str, lanes: Sequence[str], *, timeout_seconds: float = 0.0, lease_ttl_seconds: float | None = None, allowed_repos: Sequence[str] | None = None) -> dict[str, Any] | None:
-        wid, norm_lanes, ttl, timeout = _req_str("worker_id", worker_id), _normalize_lanes(lanes), self._ttl(lease_ttl_seconds), min(_req_float("timeout_seconds", timeout_seconds), MAX_WAIT_SECONDS)
+            if draining:
+                return None, True, in_flight
+            return (None if claimed_row is None else self._job_dict(claimed_row, include_lease_token=True)), False, 0
+    def claim_job(self, worker_id: str, lanes: Sequence[str], *, lease_ttl_seconds: float | None = None, allowed_repos: Sequence[str] | None = None, now: float | None = None) -> dict[str, Any] | None:
+        return self._claim_job_atomic(worker_id, lanes, lease_ttl_seconds=lease_ttl_seconds, allowed_repos=allowed_repos, now=now)[0]
+    def wait_for_job_with_status(self, worker_id: str, lanes: Sequence[str], *, timeout_seconds: float = 0.0, lease_ttl_seconds: float | None = None, allowed_repos: Sequence[str] | None = None) -> tuple[dict[str, Any] | None, bool, int]:
+        wid, norm_lanes, ttl, timeout = _req_worker_id(worker_id), _normalize_lanes(lanes), self._ttl(lease_ttl_seconds), min(_req_float("timeout_seconds", timeout_seconds), MAX_WAIT_SECONDS)
         norm_repos = None if allowed_repos is None else tuple(dict.fromkeys(_normalize_repo(r) for r in allowed_repos))
         deadline, ph = time.monotonic() + timeout, ",".join("?" for _ in norm_lanes)
         with self._job_available:
             self._conn_or_raise()
             while self._conn is not None:
-                if (job := self.claim_job(wid, norm_lanes, lease_ttl_seconds=ttl, allowed_repos=norm_repos)) is not None or timeout <= 0.0 or not norm_lanes or (norm_repos is not None and not norm_repos):
-                    return job
+                job, draining, in_flight = self._claim_job_atomic(wid, norm_lanes, lease_ttl_seconds=ttl, allowed_repos=norm_repos)
+                if job is not None or timeout <= 0.0 or (not draining and (not norm_lanes or (norm_repos is not None and not norm_repos))):
+                    return job, draining, in_flight
                 if (remaining := deadline - time.monotonic()) <= 0.0:
-                    return None
-                row = self._conn.execute(f"SELECT MIN(lease_expires_at) FROM audit_jobs WHERE status='leased' AND lane IN ({ph})", norm_lanes).fetchone()
+                    return None, draining, in_flight
                 wait_slice = remaining if self._is_memory else min(remaining, _CROSS_CONN_POLL_SECONDS)
-                if row is not None and row[0] is not None:
-                    if (until_expiry := float(row[0]) - self._now_ts(None)) <= 0.0:
-                        continue
-                    wait_slice = min(wait_slice, max(0.001, until_expiry))
+                if not draining:
+                    row = self._conn.execute(f"SELECT MIN(lease_expires_at) FROM audit_jobs WHERE status='leased' AND lane IN ({ph})", norm_lanes).fetchone()
+                    if row is not None and row[0] is not None:
+                        if (until_expiry := float(row[0]) - self._now_ts(None)) <= 0.0:
+                            continue
+                        wait_slice = min(wait_slice, max(0.001, until_expiry))
                 self._job_available.wait(timeout=wait_slice)
-        return None
+        return None, False, 0
+    def wait_for_job(self, worker_id: str, lanes: Sequence[str], *, timeout_seconds: float = 0.0, lease_ttl_seconds: float | None = None, allowed_repos: Sequence[str] | None = None) -> dict[str, Any] | None:
+        return self.wait_for_job_with_status(worker_id, lanes, timeout_seconds=timeout_seconds, lease_ttl_seconds=lease_ttl_seconds, allowed_repos=allowed_repos)[0]
     def _lookup_lease(self, conn: sqlite3.Connection, lease_token: str, worker_id: str, ts: float) -> tuple[sqlite3.Row | None, str]:
         if (row := conn.execute("SELECT * FROM audit_jobs WHERE lease_token=?", (lease_token,)).fetchone()) is None:
             srow = conn.execute("SELECT token_hash, worker_id FROM superseded_leases WHERE token_hash=?", (th := _hash_token(lease_token),)).fetchone()
@@ -386,32 +475,58 @@ class GateStateStore:
         with self._lock:
             return self._conn_or_raise().execute("SELECT 1 FROM audit_jobs WHERE repo=? AND pr_number=? AND head_sha=? AND lane=? AND status IN ('queued','leased','completed')", (key.repo, key.pr_number, key.head_sha, key.lane)).fetchone() is not None
     def touch_worker_heartbeat(self, worker_id: str, *, active_jobs: int | None = None, now: float | None = None) -> bool:
-        wid, active = _req_str("worker_id", worker_id), (None if active_jobs is None else _req_int("active_jobs", active_jobs, minimum=0))
+        wid, active = _req_worker_id(worker_id), (None if active_jobs is None else _req_int("active_jobs", active_jobs, minimum=0))
         with self._lock, self._write_tx() as conn:
             ts = self._now_ts(now)
             sql, params = (("UPDATE worker_heartbeats SET last_seen_at=?, status='online' WHERE worker_id=?", (ts, wid)) if active is None else ("UPDATE worker_heartbeats SET last_seen_at=?, active_jobs=?, status='online' WHERE worker_id=?", (ts, active, wid)))
             return conn.execute(sql, params).rowcount > 0
     def record_worker_heartbeat(self, worker_id: str, *, version: str, lanes: Sequence[str], host: str = "", active_jobs: int = 0, now: float | None = None) -> dict[str, Any]:
-        wid, ver, norm_lanes = _req_str("worker_id", worker_id), _req_str("version", version, max_len=64), _normalize_lanes(lanes)
+        wid, ver, norm_lanes = _req_worker_id(worker_id), _req_str("version", version, max_len=64), _normalize_lanes(lanes)
         host_val, active = _req_str("host", host, max_len=253, allow_empty=True), _req_int("active_jobs", active_jobs, minimum=0)
         with self._lock, self._write_tx() as conn:
             ts = self._now_ts(now)
             conn.execute("INSERT INTO worker_heartbeats (worker_id, version, lanes_json, host, last_seen_at, active_jobs, status) VALUES (?, ?, ?, ?, ?, ?, 'online') ON CONFLICT(worker_id) DO UPDATE SET version=excluded.version, lanes_json=excluded.lanes_json, host=excluded.host, last_seen_at=excluded.last_seen_at, active_jobs=excluded.active_jobs, status='online'", (wid, ver, json.dumps(list(norm_lanes), separators=(",", ":")), host_val, ts, active))
         return {"worker_id": wid, "version": ver, "lanes": list(norm_lanes), "host": host_val, "last_seen_at": ts, "active_jobs": active, "status": "online"}
+    def _list_workers_tx(self, conn: sqlite3.Connection, *, stale_after: float, ts: float, draining_ids: frozenset[str], in_flight_by_worker: Mapping[str, int]) -> list[dict[str, Any]]:
+        global_draining = GLOBAL_DRAIN_TARGET in draining_ids
+        rows = conn.execute("SELECT worker_id, version, lanes_json, host, last_seen_at, active_jobs FROM worker_heartbeats ORDER BY worker_id ASC").fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            wid, seen = r["worker_id"], float(r["last_seen_at"])
+            is_stale, w_draining, w_in_flight = (ts - seen) >= stale_after, global_draining or wid in draining_ids, in_flight_by_worker.get(wid, 0)
+            out.append({"worker_id": wid, "version": r["version"], "lanes": _loads_json(r["lanes_json"], "worker lanes"), "host": r["host"], "last_seen_at": seen, "active_jobs": int(r["active_jobs"]), "in_flight_jobs": w_in_flight, "draining": w_draining, "drained": w_draining and w_in_flight == 0, "status": "stale" if is_stale else "online", "stale": is_stale, "age_seconds": round(max(0.0, ts - seen), 3)})
+        return out
+    @staticmethod
+    def _in_flight_by_worker_tx(conn: sqlite3.Connection, ts: float) -> dict[str, int]:
+        rows = conn.execute("SELECT worker_id, COUNT(*) AS cnt FROM audit_jobs WHERE status='leased' AND lease_expires_at IS NOT NULL AND lease_expires_at>? AND worker_id IS NOT NULL GROUP BY worker_id", (ts,)).fetchall()
+        return {str(r["worker_id"]): int(r["cnt"]) for r in rows}
+    @staticmethod
+    def _queue_summary_tx(conn: sqlite3.Connection, ts: float) -> dict[str, Any]:
+        counts = {s: 0 for s in _JOB_STATUSES}
+        counts.update({r["status"]: int(r["cnt"]) for r in conn.execute("SELECT status, COUNT(*) AS cnt FROM audit_jobs GROUP BY status").fetchall() if r["status"] in counts})
+        oldest = conn.execute("SELECT MIN(created_at) FROM audit_jobs WHERE status='queued'").fetchone()
+        expired = conn.execute("SELECT COUNT(*) FROM audit_jobs WHERE status='leased' AND lease_expires_at<=?", (ts,)).fetchone()
+        return {"schema_version": SCHEMA_VERSION, "counts": counts, "total": sum(counts.values()), "expired_leases": int(expired[0]) if expired is not None else 0, "oldest_queued_age_seconds": None if oldest is None or oldest[0] is None else round(max(0.0, ts - float(oldest[0])), 3)}
     def list_workers(self, *, stale_after_seconds: float = DEFAULT_WORKER_STALE_SECONDS, now: float | None = None) -> list[dict[str, Any]]:
         stale_after = _req_float("stale_after_seconds", stale_after_seconds, positive=True)
-        with self._lock:
+        with self._lock, self._read_tx() as conn:
             ts = self._now_ts(now)
-            rows = self._conn_or_raise().execute("SELECT worker_id, version, lanes_json, host, last_seen_at, active_jobs FROM worker_heartbeats ORDER BY worker_id ASC").fetchall()
-        return [{"worker_id": r["worker_id"], "version": r["version"], "lanes": _loads_json(r["lanes_json"], "worker lanes"), "host": r["host"], "last_seen_at": (seen := float(r["last_seen_at"])), "active_jobs": int(r["active_jobs"]), "status": "stale" if (is_stale := (ts - seen) >= stale_after) else "online", "stale": is_stale, "age_seconds": round(max(0.0, ts - seen), 3)} for r in rows]
+            draining_ids = frozenset(d["worker_id"] for d in self._list_draining_workers_tx(conn))
+            return self._list_workers_tx(conn, stale_after=stale_after, ts=ts, draining_ids=draining_ids, in_flight_by_worker=self._in_flight_by_worker_tx(conn, ts))
+    def worker_status_snapshot(self, *, stale_after_seconds: float = DEFAULT_WORKER_STALE_SECONDS, now: float | None = None) -> dict[str, Any]:
+        stale_after = _req_float("stale_after_seconds", stale_after_seconds, positive=True)
+        with self._lock, self._read_tx() as conn:
+            ts = self._now_ts(now)
+            draining_workers = self._list_draining_workers_tx(conn)
+            draining_ids = frozenset(d["worker_id"] for d in draining_workers)
+            global_draining = GLOBAL_DRAIN_TARGET in draining_ids
+            in_flight_by_worker = self._in_flight_by_worker_tx(conn, ts)
+            in_flight_total = self._count_in_flight_jobs_tx(conn, None, ts)
+            policy_count = len([self._decode_policy(r) for r in conn.execute("SELECT repo, policy_json, updated_at, updated_by FROM repo_policies ORDER BY repo ASC").fetchall()])
+            return {"workers": self._list_workers_tx(conn, stale_after=stale_after, ts=ts, draining_ids=draining_ids, in_flight_by_worker=in_flight_by_worker), "queue": self._queue_summary_tx(conn, ts), "policy_count": policy_count, "draining": bool(draining_workers), "global_draining": global_draining, "draining_workers": draining_workers, "in_flight_jobs": in_flight_total, "drained": global_draining and in_flight_total == 0}
     def queue_summary(self, *, now: float | None = None) -> dict[str, Any]:
-        with self._lock:
-            ts, conn = self._now_ts(now), self._conn_or_raise()
-            counts = {s: 0 for s in _JOB_STATUSES}
-            counts.update({r["status"]: int(r["cnt"]) for r in conn.execute("SELECT status, COUNT(*) AS cnt FROM audit_jobs GROUP BY status").fetchall() if r["status"] in counts})
-            oldest = conn.execute("SELECT MIN(created_at) FROM audit_jobs WHERE status='queued'").fetchone()
-            expired = conn.execute("SELECT COUNT(*) FROM audit_jobs WHERE status='leased' AND lease_expires_at<=?", (ts,)).fetchone()
-        return {"schema_version": SCHEMA_VERSION, "counts": counts, "total": sum(counts.values()), "expired_leases": int(expired[0]) if expired is not None else 0, "oldest_queued_age_seconds": None if oldest is None or oldest[0] is None else round(max(0.0, ts - float(oldest[0])), 3)}
+        with self._lock, self._read_tx() as conn:
+            return self._queue_summary_tx(conn, self._now_ts(now))
     def upsert_repo_policy(self, repo: str, policy_projection: Mapping[str, Any], *, updated_by: str = "operator", now: float | None = None, preserve_pinned: bool = False) -> dict[str, Any]:
         slug, actor = _normalize_repo(repo), _req_str("updated_by", updated_by)
         _req(isinstance(policy_projection, Mapping) and parse_repo_policy_projection(policy_projection).policy_error is None, "invalid repo policy projection")
