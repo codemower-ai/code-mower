@@ -1045,7 +1045,8 @@ def format_antigravity_audit_comment(
         parts.append(f"\n{summary}\n")
     if isinstance(findings, list) and findings:
         lines = ["\n### Findings\n"]
-        for item in findings[:50]:
+        ordered = ([f for f in findings if isinstance(f, Mapping) and str(f.get("severity") or "").strip().upper() in blocker_severities] + [f for f in findings if not (isinstance(f, Mapping) and str(f.get("severity") or "").strip().upper() in blocker_severities)]) if (blocker_severities is not None and verdict_upper == "BLOCKED") else findings
+        for item in ordered[:50]:
             if not isinstance(item, Mapping):
                 continue
             sev, title, fp, ln = str(item.get("severity") or "P3").strip().upper(), _pr.one_line(str(item.get("title") or "Finding"), 300), _pr.one_line(str(item.get("file") or ""), 500), item.get("line")
@@ -1220,8 +1221,7 @@ def main(argv: list[str] | None = None) -> int:
                     verified_base = pr_worktree.fetch_base_ref_sha(resolved_repo_path, f"origin/{base_branch}", expected_base_sha=live_base_sha, expected_base_ref=base_branch)
                     if not pr_worktree.verify_base_sha_is_ancestor(resolved_repo_path, base_sha, verified_base, authoritative_base_sha=live_base_sha):
                         raise ValueError(f"local base revision {verified_base} does not match PR base SHA {base_sha}")
-                    if publication_mode != "none":
-                        resolved_base_ref = verified_base
+                    resolved_base_ref = verified_base
                     run_git = lambda rp, a: pr_worktree.run_git_text(rp, a)  # noqa: E731
                     t_blockers, t_profile = cm_config.load_trusted_audit_policy(resolved_repo_path, verified_base, run_git)
                     raw_cfg, _ = cm_config.read_trusted_repo_config(resolved_repo_path, verified_base, run_git)
