@@ -316,7 +316,8 @@ use [Upgrade An Existing Repository](upgrade-existing-repo.md) to migrate cleanl
 to `.code-mower/policy.yml`.
 
 For multi-repository rollouts, commit `.code-mower/policy.yml` in each target
-repository and verify the full fleet with `code-mower doctor --fleet`.
+repository and verify the fleet with
+`code-mower doctor --fleet --fleet-repos OWNER/REPO,OWNER/OTHER_REPO --cloud-gate-url https://YOUR_GATE_HOST --gate-app-slug YOUR_APP_SLUG`.
 
 ## 6. Configure Branch Protection And Auto-Merge
 
@@ -375,11 +376,11 @@ code-mower doctor --concise
 code-mower doctor --fleet --fleet-repos OWNER/REPO --cloud-gate-url https://YOUR_GATE_HOST --gate-app-slug YOUR_APP_SLUG
 ```
 
-`code-mower policy validate` and `code-mower doctor` verify `.code-mower/policy.yml`
-and local runtime readiness, and `code-mower doctor --fleet` verifies that
-`code-mower/gate` is required (and not bound to GitHub Actions `app_id: 15368`),
-Cloud Gate health, and worker readiness across repositories (use the `gh api`
-check above to confirm the exact numeric `app_id` binding). For legacy
+`code-mower policy validate` validates `.code-mower/policy.yml`, `code-mower doctor`
+checks local runtime and provider readiness, and `code-mower doctor --fleet`
+verifies that `code-mower/gate` is required (and not bound to GitHub Actions
+`app_id: 15368`), Cloud Gate health, and worker readiness across repositories
+(use the `gh api` check above to confirm the exact numeric `app_id` binding). For legacy
 `code-mower.yml` repositories still migrating to zero-workflow policy,
 `doctor --adoption --repo OWNER/REPO --json --share-safe` and
 `doctor --supervised-pilot` remain available (with `--orchestrator-only` or
@@ -535,10 +536,10 @@ code-mower calibration value-report .code-mower/draft-calibration-corpus.json \
 
 Zero-workflow `code-mower init` writes only `.code-mower/policy.yml`, so use
 `calibration auto-discover` on repositories with merged PR history. On a fresh
-repository with no merged PRs yet, resolve the installed package's starter
-corpus (`python -c "import importlib.resources as r; print(r.files('code_mower.templates') / 'calibration-corpus.json')"`,
-or `examples/demo-calibration/calibration-corpus.json` in a source checkout)
-as the `value-report` input.
+repository with no merged PRs yet, inspect the starter value report emitted by
+Step 7's `package-install-rehearsal` (or pass
+`examples/demo-calibration/calibration-corpus.json` from a Code Mower source
+checkout).
 
 The Markdown report is easy to commit or paste into a PR. The optional HTML
 report is a local, self-contained dashboard-style view for sharing with a team
