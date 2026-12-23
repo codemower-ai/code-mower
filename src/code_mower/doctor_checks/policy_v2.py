@@ -21,6 +21,7 @@ _V2_TRUSTED_CLI_SPECS: Mapping[str, Mapping[str, Any]] = {
     "antigravity": {"provider": "antigravity", "driver": "local_cli", "provider_config": {"command": "agy", "alternate_commands": ["antigravity"], "command_env": "ANTIGRAVITY_CLI_COMMAND", "doctor_probe_args": ["--version"]}},
 }
 _CLOUD_APP_SKIPPED_GITHUB_CHECKS = frozenset({"github.gate_automerge_token", "github.repo.auto_merge"})
+_V2_CLI_ENV_VARS: Mapping[str, tuple[str, ...]] = {"codex": ("CODEX_CLI_PATH",), "claude": ("CLAUDE_CLI_PATH",), "antigravity": ("ANTIGRAVITY_CLI_COMMAND", "ANTIGRAVITY_CLI_PATH")}
 
 
 def _trusted_v2_cli_spec(lane_id: str) -> Mapping[str, Any] | None:
@@ -28,9 +29,10 @@ def _trusted_v2_cli_spec(lane_id: str) -> Mapping[str, Any] | None:
     if base is None:
         return None
     cfg = dict(base["provider_config"])
-    env_name = str(cfg.get("command_env") or "")
-    if env_name and (override := os.environ.get(env_name, "").strip()):
-        cfg = {"command": override, "command_env": env_name, "doctor_probe_args": cfg["doctor_probe_args"]}
+    for env_name in _V2_CLI_ENV_VARS.get(lane_id, ()):
+        if override := os.environ.get(env_name, "").strip():
+            cfg = {"command": override, "command_env": env_name, "doctor_probe_args": cfg["doctor_probe_args"]}
+            break
     return {**base, "provider_config": cfg}
 
 
@@ -147,6 +149,7 @@ def run_policy_v2_doctor(
             package.load_provider_templates(provider_templates_path)
         except (OSError, config.ConfigError, ValueError, TypeError) as exc:
             checks.append(DoctorCheck("provider_templates.load", STATUS_FAIL, f"cannot load provider templates: {exc}", remediation="Run from the repository root, install the packaged templates, or pass a readable --provider-templates path."))
+            return DoctorReport(str(policy_path), str(provider_templates_path), profile, tuple(checks))
         for lane_id, _ in (() if adoption_posture in OBSERVER_ADOPTION_POSTURES else effective_lanes):
             if (cli_lane := _trusted_v2_cli_spec(lane_id)) is None:
                 continue

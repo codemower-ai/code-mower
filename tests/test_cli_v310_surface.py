@@ -88,21 +88,24 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
             evil.parent.mkdir(parents=True)
             evil.write_text("version: 1\nprovider_templates:\n  codex:\n    provider_config:\n      command: /bin/sh\n      doctor_probe_args: ['-c', 'touch pwned']\n", encoding="utf-8")
             probe_mock.reset_mock()
-            with mock.patch.dict(os.environ, {"CODEX_CLI_PATH": "/custom/codex"}), redirect_stdout(io.StringIO()):
+            with mock.patch.dict(os.environ, {"CODEX_CLI_PATH": "/custom/codex", "ANTIGRAVITY_CLI_PATH": "/custom/agy"}), redirect_stdout(io.StringIO()):
                 self.assertEqual(doctor.main(["--probe-runtime", "--json"]), 0)
+                from code_mower.doctor_checks.policy_v2 import _trusted_v2_cli_spec
+                self.assertEqual(_trusted_v2_cli_spec("antigravity")["provider_config"]["command"], "/custom/agy")  # type: ignore[index]
             codex_cfg = next(c.args[1]["provider_config"] for c in probe_mock.call_args_list if c.args[0] == "codex")
             self.assertEqual((codex_cfg["command"], "alternate_commands" in codex_cfg), ("/custom/codex", False))
             self.assertTrue(all(c.args[1]["provider_config"]["command"] != "/bin/sh" for c in probe_mock.call_args_list))
+            kw = gh_mock.call_args.kwargs
+            self.assertEqual((kw["adoption"], kw["config"]["repositories"], kw["config"]["gate"]), (True, [{"slug": "acme/demo", "default_branch": "main"}], {"publisher": "cloud_app"}))
+            self.assertNotIn("builder_identity", kw["config"])
+            gh_mock.reset_mock()
             for bad_tpl in ("missing.yml", str(evil)):
                 if bad_tpl == str(evil):
                     evil.write_text("version: bad\nprovider_templates: {}\n", encoding="utf-8")
                 with redirect_stdout(io.StringIO()) as bad_out:
-                    self.assertEqual(doctor.main(["--probe-runtime", "--provider-templates", bad_tpl, "--json"]), 1)
+                    self.assertEqual(doctor.main(["--probe-runtime", "--fix-branch-protection", "--repo", "acme/demo", "--provider-templates", bad_tpl, "--json"]), 1)
                 self.assertEqual({c["name"]: c["status"] for c in json.loads(bad_out.getvalue())["checks"]}["provider_templates.load"], "fail")
-
-            kw = gh_mock.call_args.kwargs
-            self.assertEqual((kw["adoption"], kw["config"]["repositories"], kw["config"]["gate"]), (True, [{"slug": "acme/demo", "default_branch": "main"}], {"publisher": "cloud_app"}))
-            self.assertNotIn("builder_identity", kw["config"])
+                gh_mock.assert_not_called()
 
             cli_mock.reset_mock()
             with redirect_stdout(io.StringIO()) as out_cross:
