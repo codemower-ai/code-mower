@@ -864,7 +864,7 @@ def check_runner_generated_workflows_actionlint(
             detail={"error": str(exc)},
             remediation=(
                 "Fix the workflow template or config, run "
-                "`code-mower init --easy --apply`, and rerun actionlint."
+                "`code-mower init --preset team --apply`, and rerun actionlint."
             ),
         )
     if result.workflow_count == 0:

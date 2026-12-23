@@ -24,7 +24,7 @@ class DoctorProviderReviewHygieneTests(unittest.TestCase):
         self.assertEqual(check.lane, "devin")
         self.assertIn("workflow", check.detail["missing"])
         self.assertIn("token_env", check.detail["missing"])
-        self.assertIn("code-mower init --easy --apply", check.remediation)
+        self.assertIn("code-mower init --preset team --apply", check.remediation)
 
     def test_template_defaults_do_not_satisfy_source_hygiene_requirement(self) -> None:
         check = check_review_hygiene(
@@ -84,7 +84,7 @@ class DoctorProviderReviewHygieneTests(unittest.TestCase):
         self.assertIn("configured but missing", check.message)
         self.assertEqual(check.detail["workflow_exists"], False)
         self.assertIn(".github/workflows/codex-clear-stale.yml", check.detail["workflow_path"])
-        self.assertIn("code-mower init --easy --apply", check.remediation)
+        self.assertIn("code-mower init --preset team --apply", check.remediation)
 
     def test_starter_lane_warns_when_configured_workflow_is_missing(self) -> None:
         with TemporaryDirectory() as tmp:

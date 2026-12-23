@@ -3,11 +3,19 @@
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from code_mower import config
+from code_mower import config, package
+from .adoption import detect_repo_slug
 from .audit_limits import check_effective_audit_limits
-from .models import STATUS_FAIL, STATUS_PASS, STATUS_WARN, DoctorCheck, DoctorReport
+from .common import ACTIONS_COST_SAMPLE_DEFAULT
+from .github import check_github_setup
+from .models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_WARN, DoctorCheck, DoctorReport
+from .provider_local_cli import check_local_cli, check_local_cli_probe
+from .providers import effective_lane
+from .runtime import check_github_auth_surface, check_python_runtime, check_ripgrep
 
 _CHECK = "policy.v2_zero_workflow"
+_V2_TEMPLATE_IDS = {"claude": "claude_audit", "antigravity": "antigravity_cli"}
+_CLOUD_APP_SKIPPED_GITHUB_CHECKS = frozenset({"github.gate_automerge_token", "github.repo.auto_merge"})
 
 
 def find_obsolete_zero_workflows(repo_root: Path) -> tuple[tuple[str, ...], str | None]:
@@ -60,8 +68,25 @@ def check_policy_v2_zero_workflow(compiled: Mapping[str, Any], *, repo_root: Pat
 
 
 def run_policy_v2_doctor(
-    *, policy_path: Path, repo_root: Path, provider_templates_path: Path, profile: str | None = None,
+    *,
+    policy_path: Path,
+    repo_root: Path,
+    provider_templates_path: Path,
+    profile: str | None = None,
     unsupported_flags: Sequence[str] = (),
+    repo_slug: str = "",
+    repo_source: str = "",
+    adoption: bool = False,
+    adoption_posture: str = "reviewer-gate",
+    probe_runtime: bool = False,
+    github: bool = False,
+    http_timeout: int = 5,
+    actions_cost_sample: int = ACTIONS_COST_SAMPLE_DEFAULT,
+    gate_app_id: int | None = None,
+    fix_branch_protection: bool = False,
+    fix_branch_protection_dry_run: bool = False,
+    branch_protection_stage: str | None = None,
+    shareable: bool = False,
 ) -> DoctorReport:
     if unsupported_flags:
         check = DoctorCheck(
@@ -83,15 +108,90 @@ def run_policy_v2_doctor(
             raise config.ConfigError("expected policy spec v2")
         if issues := config.validate_config(compiled):
             raise config.ConfigError(config._format_issues(issues))
-        checks = (
+        checks: list[DoctorCheck] = [
             DoctorCheck("config.validate", STATUS_PASS, "policy spec v2 validates", detail={"config_format": source}),
             check_policy_v2_zero_workflow(compiled, repo_root=repo_root),
             check_effective_audit_limits(compiled),
-        )
+        ]
     except (config.ConfigError, OSError, ValueError, RuntimeError) as exc:
-        checks = (DoctorCheck(
+        checks = [DoctorCheck(
             _CHECK, STATUS_FAIL, f"invalid .code-mower/policy.yml: {exc}",
             detail={"config_format": "policy_v2", "valid": False},
-            remediation="Fix `.code-mower/policy.yml` or regenerate it with `code-mower init --zero-workflow`.",
-        ),)
-    return DoctorReport(str(policy_path), str(provider_templates_path), profile, checks)
+            remediation="Fix `.code-mower/policy.yml` or regenerate it with `code-mower init --preset team --apply`.",
+        )]
+        return DoctorReport(str(policy_path), str(provider_templates_path), profile, tuple(checks))
+
+    compiled_lanes = compiled.get("lanes")
+    effective_lanes = [
+        (str(lane_id), lane_cfg)
+        for lane_id, lane_cfg in sorted(compiled_lanes.items())
+        if isinstance(lane_cfg, Mapping)
+    ] if isinstance(compiled_lanes, Mapping) else []
+
+    if (adoption and adoption_posture == "reviewer-gate") or probe_runtime:
+        checks.extend((
+            check_python_runtime(),
+            check_github_auth_surface(probe_runtime=probe_runtime, http_timeout=http_timeout),
+            check_ripgrep(),
+        ))
+        try:
+            templates = package.load_provider_templates(provider_templates_path).get("provider_templates", {})
+        except (OSError, config.ConfigError):
+            templates = {}
+        provider_templates = templates if isinstance(templates, Mapping) else {}
+        for lane_id, lane_cfg in effective_lanes:
+            cli_lane = effective_lane(_V2_TEMPLATE_IDS.get(lane_id, lane_id), lane_cfg, provider_templates)
+            checks.append(check_local_cli(lane_id, cli_lane))
+            if probe_runtime:
+                checks.append(check_local_cli_probe(lane_id, cli_lane, probe_runtime=True, http_timeout=http_timeout))
+
+    if github or adoption or fix_branch_protection or gate_app_id is not None:
+        target_slug = repo_slug or detect_repo_slug(repo_root)
+        resolved_repo_source = repo_source or ("git_remote" if target_slug else "")
+        norm_slug = target_slug.strip().lower()
+        placeholder_repo_target = bool(norm_slug) and (norm_slug == "owner/example" or "todo_" in norm_slug)
+        effective_config: dict[str, Any] = (
+            {**dict(compiled), "repositories": [{"slug": target_slug, "default_branch": "main"}]}
+            if target_slug
+            else dict(compiled)
+        )
+        gate_cfg = effective_config.get("gate")
+        is_cloud_app = isinstance(gate_cfg, Mapping) and str(gate_cfg.get("publisher") or "").strip().lower() == "cloud_app"
+        if is_cloud_app:
+            effective_config.pop("builder_identity", None)
+        github_checks = check_github_setup(
+            config=effective_config,
+            lanes=effective_lanes,
+            http_timeout=http_timeout,
+            actions_cost_sample=actions_cost_sample,
+            adoption=adoption,
+            adoption_posture=adoption_posture,
+            shareable=shareable,
+            repo_root=repo_root,
+            repo_source=resolved_repo_source,
+            fallback_checkout_root=repo_root,
+            gate_app_id=gate_app_id,
+            fix_branch_protection=fix_branch_protection and not placeholder_repo_target,
+            fix_branch_protection_dry_run=fix_branch_protection_dry_run and not placeholder_repo_target,
+            branch_protection_stage=branch_protection_stage,
+        )
+        for check in github_checks:
+            if is_cloud_app and check.name in _CLOUD_APP_SKIPPED_GITHUB_CHECKS:
+                checks.append(DoctorCheck(
+                    check.name, STATUS_SKIP,
+                    "Cloud Gate GitHub App manages merge posture directly; legacy Actions auto-merge settings are not required",
+                    detail={"config_format": "policy_v2", "gate_publisher": "cloud_app"},
+                ))
+            else:
+                checks.append(check)
+        if fix_branch_protection and placeholder_repo_target:
+            checks.append(
+                DoctorCheck(
+                    name="github.branch_protection",
+                    status=STATUS_FAIL,
+                    message="aborted --fix-branch-protection because target repository is a starter or placeholder slug",
+                    detail={"fix_aborted": True, "reason": "placeholder_repo_target"},
+                    remediation="Pass an explicit non-placeholder `--repo OWNER/REPO`, then rerun with `--fix-branch-protection`.",
+                )
+            )
+    return DoctorReport(str(policy_path), str(provider_templates_path), profile, tuple(checks))

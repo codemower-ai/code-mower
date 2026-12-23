@@ -382,7 +382,8 @@ def check_review_hygiene(
             detail={**detail, "missing": missing},
             remediation=(
                 "Add review_hygiene.workflow and review_hygiene.token_env to this "
-                "lane, or regenerate workflows with `code-mower init --easy --apply`."
+                "lane, or replace legacy code-mower.yml with "
+                "`code-mower init --preset team --apply` for zero-workflow Cloud Gate."
             ),
         )
 
@@ -432,13 +433,13 @@ def check_review_hygiene(
             f"configured but missing from the repo: {workflow}"
         )
         remediation = (
-            "This is expected before generated workflows are applied. Run "
-            "`code-mower init --easy --apply` from the repository root, review "
-            "and commit the generated clear-stale workflow, then rerun doctor."
+            "This is expected before generated workflows are applied. Replace "
+            "legacy code-mower.yml with `code-mower init --preset team --apply` "
+            "for zero-workflow Cloud Gate, then rerun doctor."
             if missing_workflow_is_warning
-            else "Run `code-mower init --easy --apply` from the repository "
-            "root, commit the generated clear-stale workflow, then rerun "
-            "doctor before relying on this lane as merge authority."
+            else "Commit the configured clear-stale workflow, or replace legacy "
+            "code-mower.yml with `code-mower init --preset team --apply` for "
+            "zero-workflow Cloud Gate, then rerun doctor."
         )
         missing_detail = {
             **detail,

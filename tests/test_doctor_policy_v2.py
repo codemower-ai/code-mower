@@ -26,12 +26,16 @@ class DoctorPolicyV2Tests(unittest.TestCase):
         return {check["name"]: check for check in json.loads(out.getvalue())["checks"]}
 
     def test_unsupported_flags_fail_closed(self):
-        for flags in (["--fix-branch-protection"], ["--github", "--cloud"], ["--gate-app-id", "12345"],
-                      ["--adoption-posture", "reviewer-gate"], ["--provider-profile", ""]):
+        for flags, expected_names in (
+            (["--cloud"], ["--cloud"]),
+            (["--github", "--cloud"], ["--cloud"]),
+            (["--runner"], ["--runner"]),
+            (["--campaign"], ["--campaign"]),
+            (["--provider-profile", ""], ["--provider-profile"]),
+        ):
             check = self.checks(*flags, expected=1)[CHECK]
             self.assertEqual(check["status"], "fail")
-            names = [flag for flag in flags if flag.startswith("--")]
-            self.assertEqual(check["detail"], {"config_format": "policy_v2", "unsupported_flags": names})
+            self.assertEqual(check["detail"], {"config_format": "policy_v2", "unsupported_flags": expected_names})
 
     def test_policy_outside_repo_fails_closed(self):
         report = doctor_checks.run_policy_v2_doctor(

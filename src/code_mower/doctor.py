@@ -142,15 +142,15 @@ def _doctor_config_error_message(
     ]
     if requested == "code-mower.yml":
         lines.append(
-            "Run from a repository that already has code-mower.yml, pass the "
-            "config path explicitly, or use `code-mower doctor --easy` for the "
-            "packaged starter checks."
+            "Run from a repository that has `.code-mower/policy.yml` (or legacy "
+            "`code-mower.yml`), run `code-mower init --preset team --apply` to "
+            "initialize one, or pass the config path explicitly."
         )
     else:
         lines.append(
-            "Pass the path to the repository's code-mower.yml, or rerun from "
-            "the repository checkout with `code-mower doctor --adoption "
-            "--repo OWNER/REPO`."
+            "Pass the path to the repository's `.code-mower/policy.yml` (or "
+            "legacy `code-mower.yml`), or rerun from the repository checkout "
+            "with `code-mower doctor --adoption --repo OWNER/REPO`."
         )
     message = "\n".join(lines)
     return message if include_local_paths else redact_local_path_text(message)
@@ -319,39 +319,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=code_mower_package.DEFAULT_PROVIDER_TEMPLATES,
     )
     parser.add_argument("--profile", default=None)
-    parser.add_argument(
-        "--easy",
-        action="store_true",
-        help=(
-            "first-run alias for --profile recommended; if code-mower.yml is "
-            "absent, use the packaged example config"
-        ),
-    )
-    parser.add_argument(
-        "--packaged-starter",
-        action="store_true",
-        help=(
-            "check the maintained packaged starter config, wherever this "
-            "installation keeps it; keeps the selected --profile and ignores "
-            "cwd-local config files"
-        ),
-    )
-    parser.add_argument(
-        "--v05",
-        action="store_true",
-        help=(
-            "v0.5 early-adopter preset: --easy --profile recommended "
-            "--probe-runtime --github --cloud"
-        ),
-    )
-    parser.add_argument(
-        "--preflight",
-        action="store_true",
-        help=(
-            "friendly alias for the v0.5 first-run preset: --easy "
-            "--profile recommended --probe-runtime --github --cloud"
-        ),
-    )
+    parser.add_argument("--easy", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--packaged-starter", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--v05", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--preflight", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         "--adoption",
         action="store_true",
@@ -360,37 +331,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             "explicit or inferred GitHub repository and surface setup gaps"
         ),
     )
-    parser.add_argument(
-        "--campaign",
-        action="store_true",
-        help=(
-            "include release-campaign provider authentication in adoption "
-            "readiness even when this repository configures no campaign; "
-            "implies --adoption"
-        ),
-    )
+    parser.add_argument("--campaign", action="store_true", help=argparse.SUPPRESS)
     pilot_group = parser.add_mutually_exclusive_group()
-    pilot_group.add_argument(
-        "--supervised-pilot",
-        action="store_true",
-        help=(
-            "v1.0 supervised-pilot preset: run adoption, GitHub, cloud, and "
-            "readiness rollup checks for manual pilot mode"
-        ),
-    )
-    pilot_group.add_argument(
-        "--manual-pilot",
-        action="store_true",
-        help="alias for --supervised-pilot in manual merge-decision mode",
-    )
-    pilot_group.add_argument(
-        "--promoted-pilot",
-        action="store_true",
-        help=(
-            "run supervised-pilot readiness in promoted mode, where missing "
-            "gate, auto-merge, or merge credential checks are blockers"
-        ),
-    )
+    pilot_group.add_argument("--supervised-pilot", action="store_true", help=argparse.SUPPRESS)
+    pilot_group.add_argument("--manual-pilot", action="store_true", help=argparse.SUPPRESS)
+    pilot_group.add_argument("--promoted-pilot", action="store_true", help=argparse.SUPPRESS)
     posture_group = parser.add_mutually_exclusive_group()
     posture_group.add_argument(
         "--adoption-posture",
@@ -579,6 +524,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     if args.fix_branch_protection or args.gate_app_id is not None:
         args.github = True
+    normalized_repo = ""
+    if args.repo is not None:
+        try:
+            normalized_repo = normalize_repo_slug(args.repo, option="--repo")
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
     runner_environ = None
     if args.runner_env_file is not None:
         if not args.runner:
@@ -657,15 +609,36 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "config", "config_flag", "provider_templates", "profile", "easy", "operational_evidence",
                 "pr_budget", "base", "max_loc", "max_files", "max_diff_bytes", "concise", "advanced",
                 "share_safe", "include_local_paths", "strict", "json",
+                "adoption", "adoption_posture", "repo", "github", "probe_runtime",
+                "fix_branch_protection", "dry_run", "branch_protection_stage", "gate_app_id",
+                "http_timeout", "actions_cost_sample",
             }
             unsupported_flags = [
                 f'--{dest.replace("_", "-")}' for dest, val in requested.items()
                 if dest not in allowed_v2 and val != parser.get_default(dest)
             ]
+            v2_repo_root = policy_path.parent.parent if explicit_config else Path.cwd()
+            v2_repo_slug = normalized_repo
+            v2_repo_source = "explicit" if v2_repo_slug else ""
             return _doctor_checks.run_policy_v2_doctor(
-                policy_path=policy_path, repo_root=policy_path.parent.parent if explicit_config else Path.cwd(),
+                policy_path=policy_path,
+                repo_root=v2_repo_root,
                 provider_templates_path=resolve_doctor_provider_templates_path(args.provider_templates),
-                profile=args.profile, unsupported_flags=unsupported_flags,
+                profile=args.profile,
+                unsupported_flags=unsupported_flags,
+                repo_slug=v2_repo_slug,
+                repo_source=v2_repo_source,
+                adoption=args.adoption,
+                adoption_posture=args.adoption_posture,
+                probe_runtime=runtime_probe_explicit or (args.probe_runtime and args.adoption_posture == "reviewer-gate"),
+                github=args.github,
+                http_timeout=args.http_timeout,
+                actions_cost_sample=args.actions_cost_sample,
+                gate_app_id=args.gate_app_id,
+                fix_branch_protection=args.fix_branch_protection,
+                fix_branch_protection_dry_run=args.dry_run,
+                branch_protection_stage=args.branch_protection_stage,
+                shareable=not include_local_paths,
             )
         config_path = (
             code_mower_package.packaged_starter_config_path()
@@ -674,8 +647,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         repo_slug = ""
         repo_source = ""
-        if args.repo:
-            repo_slug = normalize_repo_slug(args.repo, option="--repo")
+        if normalized_repo:
+            repo_slug = normalized_repo
             repo_source = "explicit"
         elif args.adoption:
             repo_slug = detect_repo_slug(Path.cwd())

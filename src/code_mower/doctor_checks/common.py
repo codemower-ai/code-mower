@@ -179,10 +179,9 @@ def load_inputs(
                 message=f"cannot load config: {exc}",
                 remediation=(
                     f"Doctor looked for {config_path} from cwd {Path.cwd()}. "
-                    "Run `code-mower doctor --easy` for packaged starter "
-                    "checks, run `code-mower init --easy` to render a starter "
-                    "config, rerun from the repository checkout that contains "
-                    "code-mower.yml, or pass an existing config path to doctor."
+                    "Run `code-mower init --preset team --apply` to initialize "
+                    "`.code-mower/policy.yml`, rerun from the repository checkout that contains "
+                    "`.code-mower/policy.yml` or `code-mower.yml`, or pass an existing config path to doctor."
                 ),
             )
         )
@@ -195,7 +194,7 @@ def load_inputs(
                     message=code_mower_config._format_issues(issues),
                     remediation=(
                         "Fix the listed config issues or regenerate the starter "
-                        "setup with `code-mower init --easy`."
+                        "setup with `code-mower init --preset team --apply`."
                     ),
                 )
             )

@@ -372,8 +372,8 @@ def check_adoption_setup(
                     "Review the generated setup, commit an edited code-mower.yml "
                     "at the repository root, then rerun doctor."
                     if source_state == "generated_without_root_config"
-                    else "Run `code-mower init --easy --apply`, review the generated "
-                    "setup, and commit an edited code-mower.yml before relying "
+                    else "Run `code-mower init --preset team --apply`, review the generated "
+                    "setup, and commit `.code-mower/policy.yml` before relying "
                     "on recurring workflows."
                 ),
             )

@@ -692,8 +692,8 @@ class ReleaseHygieneTests(unittest.TestCase):
         self.assertEqual(
             code_mower_cli.CORE_COMMANDS,
             (
-                "init", "doctor", "policy", "preflight", "upgrade", "gate",
-                "replay", "runners", "board", "mcp", "smoke",
+                "init", "doctor", "policy", "preflight", "app", "worker", "upgrade", "gate",
+                "replay", "board", "mcp", "smoke",
             ),
         )
         self.assertIs(code_mower_cli.FIRST_USER_COMMANDS, code_mower_cli.CORE_COMMANDS)
@@ -710,13 +710,13 @@ class ReleaseHygieneTests(unittest.TestCase):
             self.assertIn(f"  {command}", help_text)
         for hidden_command in code_mower_cli._advanced_commands():
             self.assertNotIn(f"  {hidden_command} ", help_text)
-        self.assertIn("code-mower replay --last 5", help_text)
         self.assertIn("code-mower init --apply", help_text)
-        self.assertIn("code-mower doctor --adoption --repo OWNER/REPO", help_text)
-        self.assertIn("code-mower policy show", help_text)
-        self.assertIn("code-mower preflight --builder BUILDER", help_text)
-        self.assertIn("code-mower gate explain --pr NUMBER --repo OWNER/REPO", help_text)
+        self.assertIn("code-mower policy validate", help_text)
         self.assertIn("code-mower smoke", help_text)
+        self.assertIn("code-mower doctor", help_text)
+        self.assertIn("code-mower preflight --builder BUILDER", help_text)
+        self.assertIn("code-mower worker pair --control-plane-url https://CLOUD-GATE-URL", help_text)
+        self.assertIn("code-mower gate explain --pr NUMBER --repo OWNER/REPO", help_text)
         self.assertIn("code-mower upgrade --dry-run", help_text)
         self.assertNotIn("trailer-comment-labeler", help_text)
         self.assertNotIn("codex-audit-env-preflight", help_text)

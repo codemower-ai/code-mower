@@ -103,7 +103,7 @@ class ControllerConfigFailureTests(TestCase):
         output = err.getvalue()
         self.assertIn("missing-code-mower.yml", output)
         self.assertIn("was not found", output)
-        self.assertIn("code-mower init --easy", output)
+        self.assertIn("code-mower init --preset team --apply", output)
         self.assertIn("docs/upgrade-existing-repo.md", output)
         self.assertNotIn("Traceback", output)
 
@@ -123,7 +123,7 @@ class ControllerConfigFailureTests(TestCase):
         output = err.getvalue()
         self.assertIn("code-mower.yml", output)
         self.assertIn("invalid", output)
-        self.assertIn("code-mower init --easy", output)
+        self.assertIn("code-mower init --preset team --apply", output)
         self.assertIn("docs/upgrade-existing-repo.md", output)
         self.assertNotIn("Traceback", output)
 

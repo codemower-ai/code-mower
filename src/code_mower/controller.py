@@ -744,6 +744,14 @@ def build_controller_event(
     return validate_cloud_event(normalize_event(event, event_type))
 
 
+def _load_controller_config(config_arg: Path | None) -> tuple[Mapping[str, Any], Path]:
+    target = code_mower_config.resolve_repo_config_path(Path.cwd()) if config_arg is None else config_arg
+    if target.match(code_mower_config.POLICY_SPEC_REL_PATH):
+        compiled, resolved, _source = code_mower_config.load_repo_config_with_source(Path.cwd(), config_path=target)
+        return compiled, resolved
+    return code_mower_config.load_config(target), target
+
+
 def collect_controller_report(
     *,
     config_path: Path,
@@ -754,9 +762,7 @@ def collect_controller_report(
     tracker_links: Mapping[tuple[str, str, str], int] | None = None,
     config: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    resolved_config = (
-        config if config is not None else code_mower_config.load_config(config_path)
-    )
+    resolved_config = config if config is not None else _load_controller_config(config_path)[0]
     issues = code_mower_config.validate_config(resolved_config)
     if issues:
         issue_text = "; ".join(f"{issue.path}: {issue.message}" for issue in issues)
@@ -796,19 +802,25 @@ def controller_config_error_message(exc: Exception, *, config_arg: Path | str) -
     which stay metadata-only.
     """
 
-    requested = str(config_arg)
+    requested = (
+        str(config_arg)
+        if config_arg is not None
+        else f"{code_mower_config.POLICY_SPEC_REL_PATH} or {code_mower_config.LEGACY_CONFIG_REL_PATH}"
+    )
     try:
         working_dir = str(Path.cwd())
     except OSError:
         working_dir = "."
-    if not Path(requested).is_file():
+    if config_arg is None:
+        reason = f"controller config ({requested}) could not be loaded: {exc}"
+    elif not Path(requested).is_file():
         reason = f"controller config {requested!r} was not found"
     else:
         reason = f"controller config {requested!r} is invalid: {exc}"
     return "\n".join(
         [
             f"error: {reason} (working directory: {working_dir}).",
-            "For a fresh checkout, run `code-mower init --easy --dry-run` to render a starter plan.",
+            "For a fresh checkout, run `code-mower init --preset team --apply` to initialize `.code-mower/policy.yml`.",
             "For an existing repo, pass its config path explicitly or see "
             f"{CONTROLLER_CONFIG_DOC}.",
         ]
@@ -878,7 +890,7 @@ def main(
     subparsers = parser.add_subparsers(dest="command", required=True)
     run = subparsers.add_parser("run")
     run.add_argument("--repo", required=True)
-    run.add_argument("--config", type=Path, default=Path("code-mower.yml"))
+    run.add_argument("--config", type=Path, default=None)
     run.add_argument("--mode", choices=CONTROL_MODES, default="dry_run")
     run.add_argument(
         "--dry-run",
@@ -921,7 +933,7 @@ def main(
                 else environ.get("CODE_MOWER_HOST")
             ),
         )
-        config = code_mower_config.load_config(args.config)
+        config, resolved_config_path = _load_controller_config(args.config)
         jira_reader = tracker_queue.resolve_jira_queue_reader(
             config,
             credential_file=(
@@ -938,7 +950,7 @@ def main(
             client_factory=jira_client_factory,
         )
         report = collect_controller_report(
-            config_path=args.config,
+            config_path=resolved_config_path,
             options=options,
             gh_json_runner=gh_json_runner,
             command_runner=command_runner,
