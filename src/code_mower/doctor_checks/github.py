@@ -285,7 +285,8 @@ def check_github_setup(
             configured_publisher = code_mower_config.gate_publisher_from_config(config)
         except ValueError:
             configured_publisher = None
-        github_app_configured = effective_gate_app_id is not None or configured_publisher == "cloud_app"
+        effective_publisher = gate_publisher if gate_publisher in code_mower_config.ALLOWED_GATE_PUBLISHERS else configured_publisher
+        github_app_configured = effective_gate_app_id is not None or effective_publisher == "cloud_app"
         branch_protection_check = (
             DoctorCheck(
                 name="github.branch_protection",
@@ -327,7 +328,7 @@ def check_github_setup(
                 repo_root=target_repo_root,
             )
         )
-        cost_publisher = gate_publisher if gate_publisher in code_mower_config.ALLOWED_GATE_PUBLISHERS else configured_publisher
+        cost_publisher = effective_publisher
         checks.extend(
             [
                 check_repo_permissions(slug=slug, repo_payload=metadata.payload),

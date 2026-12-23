@@ -95,7 +95,7 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
             from code_mower.doctor_checks.policy_v2 import _trusted_v2_cli_spec
             with mock.patch.dict(os.environ, {"CODEX_CLI_PATH": "~/custom/codex", "ANTIGRAVITY_CLI_PATH": "~/custom/agy"}):
                 codex_cfg, agy_cfg = _trusted_v2_cli_spec("codex")["provider_config"], _trusted_v2_cli_spec("antigravity")["provider_config"]  # type: ignore[index]
-            self.assertEqual((codex_cfg["command"], agy_cfg["command"], "alternate_commands" in agy_cfg), (os.path.expanduser("~/custom/codex"), os.path.expanduser("~/custom/agy"), False))
+            self.assertEqual((codex_cfg["command"], agy_cfg["command"], "command_env" in codex_cfg, "alternate_commands" in agy_cfg), (os.path.expanduser("~/custom/codex"), os.path.expanduser("~/custom/agy"), False, False))
             kw = gh_mock.call_args.kwargs
             self.assertEqual((kw["adoption"], kw["config"]["repositories"], kw["config"]["gate"]), (True, [{"slug": "acme/demo", "default_branch": "main"}], {"publisher": "cloud_app"}))
             self.assertNotIn("builder_identity", kw["config"])

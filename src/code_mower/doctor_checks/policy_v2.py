@@ -31,8 +31,9 @@ def _trusted_v2_cli_spec(lane_id: str) -> Mapping[str, Any] | None:
     cfg = dict(base["provider_config"])
     for env_name in _V2_CLI_ENV_VARS.get(lane_id, ()):
         if override := os.environ.get(env_name, "").strip():
-            cfg = {"command": os.path.expanduser(override), "command_env": env_name, "doctor_probe_args": cfg["doctor_probe_args"]}
-            break
+            expanded = os.path.expanduser(override)
+            unexpanded = expanded.startswith("~")
+            return {**base, "provider": "" if unexpanded else base["provider"], "provider_config": {"command": "" if unexpanded else expanded, "doctor_probe_args": cfg["doctor_probe_args"]}}
     return {**base, "provider_config": cfg}
 
 
