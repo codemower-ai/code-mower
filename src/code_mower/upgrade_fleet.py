@@ -34,12 +34,8 @@ def parse_worker_hosts(raw_values: Sequence[str] | str | None) -> tuple[str, ...
             if valid not in seen: seen.add(valid); hosts.append(valid)  # noqa: E701, E702
     if not hosts: raise FleetUpgradeError("--worker-hosts must specify at least one valid SSH host")  # noqa: E701
     return tuple(hosts)
-def validate_drain_timeout(raw: int) -> int:
-    if type(raw) is not int or raw < 1 or raw > MAX_DRAIN_TIMEOUT: raise FleetUpgradeError(f"--drain-timeout must be an integer between 1 and {MAX_DRAIN_TIMEOUT} seconds")  # noqa: E701
-    return raw
-def _validate_pos_float(raw: float, label: str) -> float:
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or raw <= 0: raise FleetUpgradeError(f"{label} must be a positive finite number")  # noqa: E701
-    return float(raw)
+def validate_drain_timeout(raw: int) -> int: return raw if (type(raw) is int and 1 <= raw <= MAX_DRAIN_TIMEOUT) else (_ for _ in ()).throw(FleetUpgradeError(f"--drain-timeout must be an integer between 1 and {MAX_DRAIN_TIMEOUT} seconds"))  # noqa: E704
+def _validate_pos_float(raw: float, label: str) -> float: return float(raw) if (not isinstance(raw, bool) and isinstance(raw, (int, float)) and math.isfinite(raw) and raw > 0) else (_ for _ in ()).throw(FleetUpgradeError(f"{label} must be a positive finite number"))  # noqa: E704
 def _sanitize_text(text: str, token: str | None = None) -> str: return (lines[-1] if (lines := [ln.strip() for ln in _TOKEN_SCRUB_RE.sub("[REDACTED]", worker._redact_secret(text, token)).splitlines() if ln.strip()]) else "")[:240]  # noqa: E704
 def _resolve_worker_token(*, worker_token_stdin: bool, worker_token_env_file: str | Path | None, env: Mapping[str, str], stdin: TextIO | None) -> tuple[str | None, str]:
     if worker_token_stdin and worker_token_env_file is not None: raise FleetUpgradeError("cannot combine --worker-token-stdin and --worker-token-env-file")  # noqa: E701
@@ -138,11 +134,14 @@ def _global_drain_owner(status_json: Mapping[str, Any]) -> tuple[bool, str | Non
     for item in dws:
         if isinstance(item, Mapping) and item.get("worker_id") == "*": return True, (str(item["requested_by"]) if isinstance(item.get("requested_by"), str) else "")  # noqa: E701
     return True, None
+def _remaining_jobs(st: Mapping[str, Any]) -> int | None:
+    if not isinstance(ws := st.get("workers"), list) or any(isinstance(w, Mapping) and w.get("stale") is not True and (type(w.get("active_jobs", 0)) is not int or w.get("active_jobs", 0) < 0) for w in ws): return None  # noqa: E701
+    return max(st["in_flight_jobs"], sum(w.get("active_jobs", 0) for w in ws if isinstance(w, Mapping) and w.get("stale") is not True))
 def _check_drain_active(cloud_gate_url: str, auth_hdrs: Mapping[str, str], *, run_owner: str, http_request: HttpRequestFn, timeout: float, token: str, require_zero: bool = True) -> tuple[dict[str, Any] | None, bool, str | None]:
     st, _, err = _fetch_worker_status(cloud_gate_url, auth_hdrs, http_request=http_request, timeout=timeout, token=token)
     if st is None: return None, True, err  # noqa: E701
     has_o, owner = _global_drain_owner(st)
-    return (st, True, None) if (st["draining"] and st["global_draining"] and has_o and owner == run_owner and (not require_zero or st["in_flight_jobs"] == 0)) else (None, not (has_o and owner != run_owner), None)
+    return (st, True, None) if (st["draining"] and st["global_draining"] and has_o and owner == run_owner and (not require_zero or _remaining_jobs(st) == 0)) else (None, not (has_o and owner != run_owner), None)
 def _wait_worker_pool_ready(cloud_gate_url: str, auth_hdrs: Mapping[str, str], *, expected_worker_ids: Sequence[str], pre_seen_at: Mapping[str, float], resumed_at: float, expected_count: int, expected_version: str | None, check_readyz: bool, timeout: float, http_request: HttpRequestFn, http_timeout: float, poll_interval: float, token: str, clock: Callable[[], float], sleep_fn: Callable[[float], None]) -> tuple[bool, str | None]:
     hdrs, deadline, last_detail, exp_ids = {"Accept": "application/json", "User-Agent": f"code-mower/{__version__}"}, clock() + timeout, "workers have not rejoined control plane", tuple(expected_worker_ids)
     while True:
@@ -185,14 +184,13 @@ def _step_workers(*, worker_hosts: tuple[str, ...], cloud_gate_url: str | None, 
     auth_hdrs = {"Authorization": f"Bearer {token}", "Accept": "application/json", "User-Agent": f"code-mower/{__version__}"}
     post_hdrs, run_owner = {**auth_hdrs, "Content-Type": "application/json"}, f"upgrade fleet pid {os.getpid()} seq {time.monotonic_ns() % 1_000_000_000}"
     drain_body, resume_body = json.dumps({"worker_id": "*", "reason": "upgrade --fleet", "requested_by": run_owner, "if_not_draining": True}, separators=(",", ":")).encode("utf-8"), json.dumps({"worker_id": "*", "expected_requested_by": run_owner}, separators=(",", ":")).encode("utf-8")
-    drain_info, wait_info, host_results, resume_info, upgraded_wids, pre_wids, pre_seen_at, should_resume, remote_update_uncertain, step_ok, step_status, step_error, resumed_at = {"ok": False}, {"ok": False, "polls": 0}, [], {"attempted": False, "ok": False}, [], set(), {}, False, False, False, "failed", None, None
+    drain_info, wait_info, host_results, resume_info, upgraded_wids, pre_wids, pre_seen_at, should_resume, drain_confirmed, remote_update_uncertain, step_ok, step_status, step_error, resumed_at = {"ok": False}, {"ok": False, "polls": 0}, [], {"attempted": False, "ok": False}, [], set(), {}, False, False, False, False, "failed", None, None
     for host in worker_hosts:
         paired_ok, pair_err, pre_wid = _check_host_pre_upgrade(host, _ssh_worker_commands(host, version, cloud_gate_url, check_control_plane=not skip_cloud_gate)[1], cloud_gate_url=cloud_gate_url, version=version, explicit_version=explicit_version, check_control_plane=not skip_cloud_gate, seen_wids=pre_wids, run=run, token=token)
         if pre_wid is not None: pre_wids.add(pre_wid)  # noqa: E701
         if paired_ok and version is not None and not explicit_version:
             pr_rc, pr_out, pr_err, _ = _run_subprocess(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host, runners._build_remote_ssh_command(["code-mower", "worker", "self-update", "--json", "--version", version, "--no-downgrade"])], run=run, timeout=SSH_CHECK_TIMEOUT, token=token)
-            pr_j = _parse_json_dict(pr_out)
-            if pr_rc != 0 or pr_j is None or pr_j.get("action") != "self-update" or pr_j.get("ok") is not True or pr_j.get("dry_run") is not True: paired_ok, pair_err = False, f"remote worker on {host} cannot enforce --no-downgrade ({(_sanitize_text(pr_j['error'], token) if (pr_j is not None and isinstance(pr_j.get('error'), str) and pr_j['error'].strip()) else None) or pr_err or 'invalid worker self-update dry-run'}); pass --version {version} explicitly"  # noqa: E701
+            if (pr_j := _parse_json_dict(pr_out)) is None or pr_rc != 0 or pr_j.get("action") != "self-update" or pr_j.get("ok") is not True or pr_j.get("dry_run") is not True: paired_ok, pair_err = False, f"remote worker on {host} cannot enforce --no-downgrade ({(_sanitize_text(pr_j['error'], token) if (pr_j is not None and isinstance(pr_j.get('error'), str) and pr_j['error'].strip()) else None) or pr_err or 'invalid worker self-update dry-run'}); pass --version {version} explicitly"  # noqa: E701
         if not paired_ok: return {"step": "workers", "ok": False, "status": "host_pairing_failed", "hosts": list(worker_hosts), "token_source": token_source, "drain": drain_info, "wait": wait_info, "host_results": [{"host": host, "ok": False, "status": "pairing_failed", "error": pair_err}], "resume": resume_info, "error": pair_err}  # noqa: E701
     try:
         deadline, should_resume = clock() + float(drain_timeout), True
@@ -204,7 +202,7 @@ def _step_workers(*, worker_hosts: tuple[str, ...], cloud_gate_url: str | None, 
             reason = _sanitize_text(d_err or (f"HTTP {d_code}" if d_code != 200 else "invalid /worker/drain response"), token)
             drain_info, step_status, step_error = {"ok": False, "http_status": d_code, "error": f"POST /worker/drain failed ({reason})"}, "drain_failed", f"POST /worker/drain failed ({reason})"
         else:
-            drain_info, polls, drained_ok, last_inflight = {"ok": True, "http_status": 200, "draining": True, "in_flight_jobs": d_inflight}, 0, False, d_inflight
+            drain_confirmed, drain_info, polls, drained_ok, last_inflight = True, {"ok": True, "http_status": 200, "draining": True, "in_flight_jobs": d_inflight}, 0, False, d_inflight
             while True:
                 polls += 1
                 s_json, s_code, s_err = _fetch_worker_status(cloud_gate_url, auth_hdrs, http_request=http_request, timeout=max(0.1, min(http_timeout, max(deadline - clock(), 0.1))), token=token)
@@ -213,7 +211,8 @@ def _step_workers(*, worker_hosts: tuple[str, ...], cloud_gate_url: str | None, 
                 if not (s_json["draining"] and s_json["global_draining"] and has_owner and cur_owner == run_owner):
                     if has_owner and cur_owner != run_owner: should_resume = False  # noqa: E701
                     step_status, step_error = "drain_interrupted", "worker pool global drain lost, unowned, or taken over by another run"; wait_info = {"ok": False, "polls": polls, "in_flight_jobs": s_json["in_flight_jobs"], "error": step_error}; break  # noqa: E702
-                last_inflight = s_json["in_flight_jobs"]
+                if (rem_jobs := _remaining_jobs(s_json)) is None: step_status, step_error = "status_failed", "GET /worker/status reported invalid workers or active_jobs"; wait_info = {"ok": False, "polls": polls, "error": step_error}; break  # noqa: E701, E702
+                last_inflight = rem_jobs
                 if last_inflight == 0: drained_ok, wait_info = True, {"ok": True, "polls": polls, "in_flight_jobs": 0}; break  # noqa: E701, E702
                 if (remaining := deadline - clock()) <= 0: step_status, step_error = "drain_timeout", f"timed out after {drain_timeout}s waiting for in_flight_jobs to reach 0 (remaining: {last_inflight})"; wait_info = {"ok": False, "polls": polls, "in_flight_jobs": last_inflight, "error": step_error}; break  # noqa: E701, E702
                 sleep_fn(min(poll_interval, remaining))
@@ -275,8 +274,9 @@ def _step_workers(*, worker_hosts: tuple[str, ...], cloud_gate_url: str | None, 
                 safe_dr, valid_ra = (raw_dr if isinstance(raw_dr := (r_json.get("draining") if r_json is not None else None), bool) else None), (float(raw_ra) if (r_json is not None and not isinstance(raw_ra := r_json.get("resumed_at"), bool) and isinstance(raw_ra, (int, float)) and math.isfinite(raw_ra)) else None)
                 if r_err is None and r_code == 200 and r_json is not None and r_json.get("ok") is True and r_json.get("worker_id") == "*" and safe_dr is False and valid_ra is not None: resumed_at, resume_info = valid_ra, {"attempted": True, "ok": True, "http_status": 200, "draining": False}  # noqa: E701
                 elif r_code == 409:
-                    msg = "global drain was lost before resume" if str((r_json or {}).get("error") or "") == "not_draining" else "global drain ownership changed; refused to release another run's drain"
-                    resume_info, step_ok, step_status, step_error = {"attempted": True, "ok": False, "http_status": 409, "draining": safe_dr, "error": msg}, False, ("drain_interrupted" if step_error is None else step_status), (msg if step_error is None else f"{step_error}; {msg}")
+                    err_c = str((r_json or {}).get("error") or "")
+                    if not drain_confirmed and err_c in {"not_draining", "drain_owner_mismatch"}: resume_info = {"attempted": True, "ok": True, "http_status": 409, "draining": safe_dr}  # noqa: E701
+                    else: msg = "global drain was lost before resume" if err_c == "not_draining" else "global drain ownership changed; refused to release another run's drain"; resume_info, step_ok, step_status, step_error = {"attempted": True, "ok": False, "http_status": 409, "draining": safe_dr, "error": msg}, False, ("drain_interrupted" if step_error is None else step_status), (msg if step_error is None else f"{step_error}; {msg}")  # noqa: E701, E702
                 else:
                     reason = _sanitize_text(r_err or (f"HTTP {r_code}" if r_code != 200 else ("draining=True" if safe_dr is True else "invalid /worker/resume response")), token)
                     resume_info = {"attempted": True, "ok": False, "http_status": r_code, "draining": safe_dr, "error": f"POST /worker/resume failed ({reason})"}
@@ -299,8 +299,7 @@ def _step_doctor(*, apply: bool, skip: bool, skip_cloud_gate: bool, earlier_fail
     detail = "; ".join(f"{c['name']}: {c['message']}" if c["message"] else c["name"] for c in failed_checks) or payload_err or "; ".join(_sanitize_text(ln, token) for ln in out.splitlines() if ln.strip().startswith("- FAIL ")) or err or (f"doctor --fleet failed (exit {rc})" if rc != 0 else "malformed doctor --fleet JSON output")
     return {"step": "doctor_fleet", "ok": False, "status": "failed", "command": cmd, "exit_code": rc, **({"failed_checks": failed_checks} if failed_checks else {}), "error": detail}
 def run_fleet_upgrade(*, apply: bool = False, version: str | None = None, cloud_gate_url: str | None = None, worker_hosts: Sequence[str] | str | None = None, worker_token_stdin: bool = False, worker_token_env_file: str | Path | None = None, drain_timeout: int = DEFAULT_DRAIN_TIMEOUT, rejoin_timeout: float = POST_RESUME_WAIT_MAX, allow_insecure_localhost: bool = False, skip_local: bool = False, skip_cloud_gate: bool = False, skip_workers: bool = False, skip_doctor: bool = False, fleet_repos: Sequence[str] | str | None = None, gate_app_slug: str | None = None, http_timeout: float = DEFAULT_HTTP_TIMEOUT, poll_interval: float = DEFAULT_POLL_INTERVAL, run: RunFn | None = None, http_request: HttpRequestFn | None = None, env: Mapping[str, str] | None = None, stdin: TextIO | None = None, clock: Callable[[], float] | None = None, sleep_fn: Callable[[float], None] | None = None) -> tuple[dict[str, Any], int]:
-    target_ver, gate_url, hosts = validate_semver(version), validate_cloud_gate_url(cloud_gate_url), parse_worker_hosts(worker_hosts)
-    timeout_s, rejoin_s, req_timeout, poll_s = validate_drain_timeout(drain_timeout), _validate_pos_float(rejoin_timeout, "rejoin_timeout"), _validate_pos_float(http_timeout, "http_timeout"), _validate_pos_float(poll_interval, "poll_interval")
+    target_ver, gate_url, hosts, timeout_s, rejoin_s, req_timeout, poll_s = validate_semver(version), validate_cloud_gate_url(cloud_gate_url), parse_worker_hosts(worker_hosts), validate_drain_timeout(drain_timeout), _validate_pos_float(rejoin_timeout, "rejoin_timeout"), _validate_pos_float(http_timeout, "http_timeout"), _validate_pos_float(poll_interval, "poll_interval")
     eff_env, raw_runner, requester, clk, sleeper = (os.environ if env is None else env), (subprocess.run if run is None else run), (_default_http_request if http_request is None else http_request), (time.monotonic if clock is None else clock), (time.sleep if sleep_fn is None else sleep_fn)
     try: repos, app_slug = (tuple(doctor_fleet._parse_repo_list(fleet_repos)) if fleet_repos is not None else None), (doctor_fleet._validate_app_slug(gate_app_slug) if gate_app_slug is not None else None)  # noqa: E701
     except (ValueError, runners.RunnerError) as exc: raise FleetUpgradeError(str(exc)) from None  # noqa: E701
@@ -322,8 +321,7 @@ def run_fleet_upgrade(*, apply: bool = False, version: str | None = None, cloud_
     else:
         local_res = _step_local_cli(apply=apply, version=eff_ver, explicit_version=target_ver is not None, skip=skip_local, earlier_failed=not gate_res["ok"], run=runner, token=token)
         workers_res = ({"step": "workers", "ok": True, "status": "skipped", "reason": "earlier step failed"} if (active_workers and apply and not (local_res["ok"] and gate_res["ok"])) else _step_workers(worker_hosts=hosts, cloud_gate_url=gate_url, token=token, token_source=token_source, apply=apply, version=eff_ver, explicit_version=target_ver is not None, skip=skip_workers, skip_cloud_gate=skip_cloud_gate, drain_timeout=timeout_s, rejoin_timeout=rejoin_s, http_request=requester, http_timeout=req_timeout, poll_interval=poll_s, run=runner, clock=clk, sleep_fn=sleeper))
-    steps = [local_res, gate_res, workers_res]
-    steps.append(_step_doctor(apply=apply, skip=skip_doctor, skip_cloud_gate=skip_cloud_gate, earlier_failed=not all(st["ok"] for st in steps), fleet_repos=repos, cloud_gate_url=gate_url, gate_app_slug=app_slug, version=eff_ver, run=runner, token=token))
+    steps = [local_res, gate_res, workers_res]; steps.append(_step_doctor(apply=apply, skip=skip_doctor, skip_cloud_gate=skip_cloud_gate, earlier_failed=not all(st["ok"] for st in steps), fleet_repos=repos, cloud_gate_url=gate_url, gate_app_slug=app_slug, version=eff_ver, run=runner, token=token))  # noqa: E702
     return {"schema": FLEET_UPGRADE_SCHEMA, "mode": "apply" if apply else "dry-run", "ok": (ok := all(st["ok"] for st in steps)), "status": "ok" if ok else "failed", "target_version": eff_ver, "cloud_gate_url": gate_url, "worker_hosts": list(hosts), "steps": steps}, (0 if ok else 1)
 def render_fleet_upgrade_text(report: Mapping[str, Any]) -> str:
     lines = [f"Code Mower upgrade --fleet ({report.get('mode')})", f"Status: {report.get('status')}  Target version: {report.get('target_version') or 'latest'}"]
