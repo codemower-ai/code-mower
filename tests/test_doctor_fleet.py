@@ -973,6 +973,10 @@ class DoctorFleetTests(unittest.TestCase):
             "code-mower &>out.log codex-audit --pr 1",
             "code-mower&>>out.log codex-audit --pr 1",
             "cat <<'DATA'; cat <<'EXEC' | bash\nhello\nDATA\ncode-mower codex-audit --pr 1\nEXEC",
+            "cat <<'EOF' |\n  bash\ncode-mower codex-audit --pr 1\nEOF",
+            "cat <<'EOF' \\\n  | bash\ncode-mower codex-audit --pr 1\nEOF",
+            "while code-mower codex-audit --pr 1; do break; done",
+            "until CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh; do sleep 1; done",
             ">out.log code-mower codex-audit --pr 1",
             "cat <<EOF\n$(\n  code-mower codex-audit --pr 1\n)\nEOF",
             "bash -s arg1 <<'EOF'\ncode-mower codex-audit --pr 1\nEOF",
@@ -1031,6 +1035,7 @@ class DoctorFleetTests(unittest.TestCase):
             "bash script.sh <<'EOF'\ncode-mower codex-audit --pr 1\nEOF",
             "bash -c 'cat' <<'EOF'\ncode-mower codex-audit --pr 1\nEOF",
             "cat <<'EXEC' | bash; cat <<'DATA'\necho ok\nEXEC\ncode-mower codex-audit --pr 1\nDATA",
+            "cat <<'EOF' |\n  grep foo\ncode-mower codex-audit --pr 1\nEOF",
         ):
             self.assertFalse(doctor_fleet._workflow_has_cm_invocation(_wf(negative)), negative)
         t0 = time.monotonic()
