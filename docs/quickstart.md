@@ -376,13 +376,15 @@ code-mower doctor --fleet --fleet-repos OWNER/REPO --cloud-gate-url https://YOUR
 ```
 
 `code-mower policy validate` and `code-mower doctor` verify `.code-mower/policy.yml`
-and local runtime readiness, and `code-mower doctor --fleet` verifies
-branch-protection App binding, Cloud Gate health, and worker readiness across
-repositories. For legacy `code-mower.yml` repositories still migrating to
-zero-workflow policy, `doctor --adoption --repo OWNER/REPO --json --share-safe`
-and `doctor --supervised-pilot` remain available (with `--orchestrator-only`
-or `--hosted-builders` on observer hosts, and `--strict` when warnings should
-fail a bootstrap job). For auth-specific doctor failures, see
+and local runtime readiness, and `code-mower doctor --fleet` verifies that
+`code-mower/gate` is required (and not bound to GitHub Actions `app_id: 15368`),
+Cloud Gate health, and worker readiness across repositories (use the `gh api`
+check above to confirm the exact numeric `app_id` binding). For legacy
+`code-mower.yml` repositories still migrating to zero-workflow policy,
+`doctor --adoption --repo OWNER/REPO --json --share-safe` and
+`doctor --supervised-pilot` remain available (with `--orchestrator-only` or
+`--hosted-builders` on observer hosts, and `--strict` when warnings should fail
+a bootstrap job). For auth-specific doctor failures, see
 [Troubleshooting](troubleshooting.md).
 When default adoption output shows local provider setup gaps on an observer
 host, doctor includes the same posture commands as next-step hints in text and
@@ -521,13 +523,20 @@ making lane promotion decisions, and use the
 authority.
 
 ```bash
-code-mower calibration value-report .code-mower.generated/calibration-corpus.json \
+code-mower calibration auto-discover \
+  --repo OWNER/REPO \
+  --last-n 20 \
+  --output .code-mower/draft-calibration-corpus.json
+
+code-mower calibration value-report .code-mower/draft-calibration-corpus.json \
   --output .code-mower/reviewer-value-report.md \
   --html-output .code-mower/reviewer-value-report.html
 ```
 
-This example uses the corpus generated in step 5. From a Code Mower source
-checkout, use `src/code_mower/templates/calibration-corpus.json` instead.
+Zero-workflow `code-mower init` writes only `.code-mower/policy.yml`, so use
+`calibration auto-discover` (or, from a Code Mower source checkout, the starter
+fixture `src/code_mower/templates/calibration-corpus.json` or
+`examples/demo-calibration/calibration-corpus.json`) as the report input.
 
 The Markdown report is easy to commit or paste into a PR. The optional HTML
 report is a local, self-contained dashboard-style view for sharing with a team
@@ -631,16 +640,20 @@ events. It omits branch names and commit SHAs by default; add
 
 One repository is ready for broader Code Mower use when:
 
-- `doctor --adoption --repo OWNER/REPO` has no unexplained failures.
-- Codex and Claude can both run local audits.
-- A small PR can be reviewed manually without recurring workflows.
+- `code-mower policy validate`, `code-mower doctor`, and (after cutover)
+  `code-mower doctor --fleet` have no unexplained failures.
+- Codex and Claude can both run audits.
+- A small PR can be reviewed cleanly without copied control-plane workflows.
 - Private-repo GitHub Actions cost is understood.
 - Cloud export output has been inspected before any upload.
 - If cloud upload is enabled, the team token was created intentionally and is
   stored outside source control.
-- If unattended merges are enabled, `code-mower/gate` is required from Any
-  source, repository auto-merge is enabled, and a dedicated
-  `CODE_MOWER_GATE_AUTOMERGE_TOKEN` or GitHub App token can request auto-merge.
+- If unattended non-protected squash merges are enabled, `code-mower/gate` is
+  required and bound to your Code Mower GitHub App (`app_id`),
+  `auto_merge.enabled: true` is set in `.code-mower/policy.yml`, and the Cloud
+  Gate control plane runs with `CODE_MOWER_GITHUB_APP_ALLOW_AUTO_MERGE=1` and
+  App `contents: write` + `pull_requests: write` permissions (legacy
+  Actions-gated repositories instead used `CODE_MOWER_GATE_AUTOMERGE_TOKEN`).
 
 For a concise map of which commands are launch-safe versus advanced/operator
 surfaces, see [Launch Command Surface](launch-command-surface.md).
