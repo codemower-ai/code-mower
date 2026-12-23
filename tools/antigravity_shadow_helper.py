@@ -80,13 +80,20 @@ def _validate_stdlib_v2(cfg: dict[str, Any], target: Path) -> None:
             raise yaml_subset.ConfigError(f"invalid protected_paths: {target}")
     if "blocking" in cfg:
         blk = cfg["blocking"]
-        if not isinstance(blk, dict) or not (set(blk) <= {"severities", "p2_round_limit"}):
+        if not isinstance(blk, dict) or not (set(blk) <= {"severities", "docs_only_severities", "p2_round_limit"}):
             raise yaml_subset.ConfigError(f"invalid blocking section: {target}")
+        eff_sevs = {"P0", "P1"} if preset == "solo" else {"P0", "P1", "P2"}
         if "severities" in blk:
-            sevs, req = blk["severities"], ({"P0", "P1"} if preset == "solo" else {"P0", "P1", "P2"})
+            sevs, req = blk["severities"], eff_sevs
             norm_sevs = [s.strip().upper() for s in sevs] if isinstance(sevs, list) and all(isinstance(s, str) for s in sevs) else []
             if not norm_sevs or any(s not in {"P0", "P1", "P2"} for s in norm_sevs) or not req.issubset(norm_sevs):
                 raise yaml_subset.ConfigError(f"invalid blocking.severities: {target}")
+            eff_sevs = set(norm_sevs)
+        if "docs_only_severities" in blk and blk["docs_only_severities"] is not None:
+            docs_sevs = blk["docs_only_severities"]
+            norm_docs = [s.strip().upper() for s in docs_sevs] if isinstance(docs_sevs, list) and all(isinstance(s, str) for s in docs_sevs) else []
+            if not norm_docs or any(s not in {"P0", "P1", "P2"} for s in norm_docs) or not {"P0", "P1"}.issubset(norm_docs) or not set(norm_docs).issubset(eff_sevs):
+                raise yaml_subset.ConfigError(f"invalid blocking.docs_only_severities: {target}")
         if "p2_round_limit" in blk and blk["p2_round_limit"] is not None and not _is_pos_int(blk["p2_round_limit"]):
             raise yaml_subset.ConfigError(f"invalid blocking.p2_round_limit: {target}")
     if "budgets" in cfg:

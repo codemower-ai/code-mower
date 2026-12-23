@@ -328,6 +328,8 @@ class ClaudeAuditConfig:
     policy_profile: Optional[str] = None
     path_profile_rules: Dict[str, str] = field(default_factory=dict)
     blocker_severities: Optional[frozenset[str]] = None
+    allow_docs_only_narrowing: Optional[bool] = None
+    omit_advisory_p2_marker: bool = False
     decision_authorities: Tuple[str, ...] = ()
     merge_authority: bool = True
     # When set, `merge_authority` above is only the fail-closed value used until
@@ -438,6 +440,8 @@ def _render_structured_prose(
     summary: str,
     findings: List[Dict[str, Any]],
     total_findings: int,
+    *,
+    marker_source: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     lines = ["Summary:", "", _clip_text(summary, MAX_SUMMARY_CHARS), ""]
     if not findings:
@@ -461,17 +465,14 @@ def _render_structured_prose(
         lines.append(f"- [{severity}] {title} -- `{file_path}:{line}`")
         if finding_id:
             lines.append(f"  Finding ID: `{finding_id}`")
-            marker_findings.append(
-                {
-                    "severity": severity,
-                    "title": title,
-                    "file": file_path,
-                    "line": line,
-                }
-            )
+            if marker_source is None:
+                marker_findings.append({"severity": severity, "title": title, "file": file_path, "line": line})
         for detail_line in detail.splitlines():
             lines.append(f"  {detail_line}")
 
+    if marker_source is not None:
+        marker_findings = [{"severity": f["severity"], "title": t, "file": fp, "line": f["line"]} for f in marker_source[:MAX_RENDERED_FINDINGS] if code_mower_decisions.stable_finding_id("claude", t := _one_line(f["title"], MAX_FINDING_TITLE_CHARS), fp := _one_line(f["file"], MAX_FINDING_FILE_CHARS))]
+    marker_complete = (len(marker_findings) == len(marker_source)) if marker_source is not None else (total_findings == len(findings))
     if marker_findings:
         lines.insert(marker_index, "")
         lines.insert(
@@ -479,7 +480,7 @@ def _render_structured_prose(
             code_mower_decisions.render_audit_findings_marker(
                 lane="claude",
                 findings=marker_findings,
-                complete=total_findings == len(findings),
+                complete=marker_complete,
             ),
         )
 
@@ -513,6 +514,7 @@ def parse_structured_claude_verdict(
     policy_profile: Optional[str | code_mower_policy_profiles.PolicyProfile] = None,
     blocker_severities: Optional[Iterable[str]] = None,
     worktree_roots: Tuple[str, ...] = (),
+    omit_advisory_p2_marker: bool = False,
 ) -> ClaudeVerdict:
     active_profile = code_mower_policy_profiles.coerce_optional_policy_profile(policy_profile)
     parsed_blockers, effective_blockers = code_mower_config.resolve_effective_blocker_severities(blocker_severities, active_profile)
@@ -602,9 +604,14 @@ def parse_structured_claude_verdict(
         blocking_slash = code_mower_config.blocker_severity_terms(effective_blockers)[0]
         return _unknown_structured_verdict(f"structured verdict declared blocked but no {blocking_slash} findings were present")
 
+    if omit_advisory_p2_marker and verdict == "BLOCKED" and "P2" not in effective_blockers:
+        marker_source = [f for f in normalized_findings if f["severity"] in effective_blockers]
+        rendered_findings = (marker_source + [f for f in normalized_findings if f["severity"] not in effective_blockers])[:MAX_RENDERED_FINDINGS]
+    else:
+        marker_source = None
     return ClaudeVerdict(
         verdict=verdict,
-        prose=_render_structured_prose(summary, rendered_findings, len(raw_findings)),
+        prose=_render_structured_prose(summary, rendered_findings, len(raw_findings), marker_source=marker_source),
         p0_count=p_counts[0],
         p1_count=p_counts[1],
         p2_count=p_counts[2],
@@ -1415,6 +1422,7 @@ def _extract_structured_output(
     policy_profile: Optional[str | code_mower_policy_profiles.PolicyProfile] = None,
     blocker_severities: Optional[Iterable[str]] = None,
     worktree_roots: Tuple[str, ...] = (),
+    omit_advisory_p2_marker: bool = False,
 ) -> ClaudeVerdict:
     active_profile = code_mower_policy_profiles.coerce_optional_policy_profile(policy_profile)
     try:
@@ -1433,7 +1441,7 @@ def _extract_structured_output(
         "findings",
     } <= data.keys():
         return parse_structured_claude_verdict(
-            data, policy_profile=active_profile, blocker_severities=blocker_severities, worktree_roots=worktree_roots
+            data, policy_profile=active_profile, blocker_severities=blocker_severities, worktree_roots=worktree_roots, omit_advisory_p2_marker=omit_advisory_p2_marker,
         )
     structured = data.get("structured_output")
     if structured is None:
@@ -1453,7 +1461,7 @@ def _extract_structured_output(
             f"Claude output did not include structured_output (subtype={subtype!r})"
         )
     return parse_structured_claude_verdict(
-        structured, policy_profile=active_profile, blocker_severities=blocker_severities, worktree_roots=worktree_roots
+        structured, policy_profile=active_profile, blocker_severities=blocker_severities, worktree_roots=worktree_roots, omit_advisory_p2_marker=omit_advisory_p2_marker,
     )
 
 
@@ -1621,6 +1629,7 @@ def _run_claude_audit_once(
             policy_profile=config.policy_profile,
             blocker_severities=config.blocker_severities,
             worktree_roots=effective_roots,
+            omit_advisory_p2_marker=config.omit_advisory_p2_marker,
         ),
         result.stdout,
         result.stderr,
@@ -1899,6 +1908,7 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
     config = replace(
         config, base_ref=diff_context.fetched_base_ref or config.base_ref
     )
+    allow_docs_only = config.allow_docs_only_narrowing if config.allow_docs_only_narrowing is not None else (config.policy_profile is None and config.blocker_severities is None)
     trusted_blockers, trusted_profile = code_mower_config.load_trusted_audit_policy(local_repo, config.base_ref, _run_git)
     merged_blockers, merged_profile = code_mower_config.merge_trusted_audit_policy(config.blocker_severities, config.policy_profile, trusted_blockers, trusted_profile)
     if merged_blockers != config.blocker_severities or merged_profile != config.policy_profile:
@@ -1952,6 +1962,16 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
         print(f"  policy profile: {policy_res.profile.name} ({policy_res.reason})", file=sys.stderr, flush=True)
     if updated_blockers is not None:
         config = replace(config, blocker_severities=updated_blockers)
+    docs_only_applied = False
+    if allow_docs_only:
+        docs_only_blockers, docs_only_applied = code_mower_config.resolve_docs_only_blocker_severities(
+            local_repo, config.base_ref, head_sha_start, _run_git,
+            effective_blockers=effective_blockers, path_profile_rules=config.path_profile_rules or None,
+        )
+        if docs_only_applied:
+            effective_blockers, effective_policy_profile = docs_only_blockers, None
+            config = replace(config, policy_profile=None, blocker_severities=effective_blockers, omit_advisory_p2_marker=True)
+            print(f"  docs-only blocker policy: {code_mower_config.format_blocker_policy(effective_blockers)}", file=sys.stderr, flush=True)
 
     from code_mower.provider_runners.verdict_artifacts import collect_path_roots
     repo_roots = collect_path_roots(local_repo)
@@ -2251,11 +2271,13 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
         result_verdict = "UNKNOWN"
         trailer = STALE_TRAILER
     else:
+        omit_p2_pub = docs_only_applied and parsed.verdict == "BLOCKED" and "P2" not in effective_blockers
+        pub_raw = [item for item in parsed.findings if isinstance(item, dict) and not (omit_p2_pub and str(item.get("severity") or "").strip().upper() == "P2")]
         envelope_marker = "" if (private_context is not None or not current_policy_digest or (delta_plan.is_delta and parsed.verdict != "PASS")) else code_mower_delta_prompt.build_fresh_envelope_marker(
             base_sha=config.base_ref, head_sha=head_sha_start, policy_digest=current_policy_digest, lane="claude",
             blocker_severities=effective_blockers,
-            findings=tuple(_normalize_structured_finding(item, lane="claude", roots=repo_roots) for item in parsed.findings if isinstance(item, dict)),
-            total_findings=len(parsed.findings), rendered_limit=MAX_RENDERED_FINDINGS, verdict=parsed.verdict,
+            findings=tuple(_normalize_structured_finding(item, lane="claude", roots=repo_roots) for item in pub_raw),
+            total_findings=len(pub_raw), rendered_limit=MAX_RENDERED_FINDINGS, verdict=parsed.verdict,
         )
         comment_body = format_comment(
             parsed,
@@ -2325,7 +2347,7 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
                         item, lane="claude", roots=repo_roots
                     )
                     for item in parsed.findings
-                    if isinstance(item, dict)
+                    if isinstance(item, dict) and not (docs_only_applied and result_verdict == "BLOCKED" and "P2" not in effective_blockers and str(item.get("severity") or "").strip().upper() == "P2")
                 )
                 or None
             )

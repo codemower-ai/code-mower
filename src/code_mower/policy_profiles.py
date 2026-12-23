@@ -460,6 +460,7 @@ def build_control_knobs_view(config: Mapping[str, Any]) -> dict[str, Any]:
     profile = policy_profile_from_config(config)
     eff_blk = cm_config.effective_blocker_severities_from_config(config, include_path_escalations=False)
     esc_blk = cm_config.effective_blocker_severities_from_config(config, include_path_escalations=True)
+    docs_only_blk = cm_config.configured_docs_only_severities(config, blocking_severities=eff_blk)
     p2_cfg, limits = cm_config.p2_cap_config_from_config(config), audit_limits.audit_limits_from_config(config)
     publisher = cm_config.gate_publisher_from_config(config)
     eff_prot = tuple(dict.fromkeys((*DEFAULT_PROTECTED_PATH_PREFIXES, *p2_cfg.protected_paths))) if publisher == "cloud_app" else p2_cfg.protected_paths
@@ -476,7 +477,7 @@ def build_control_knobs_view(config: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "schema": _CONTROL_KNOBS_SCHEMA,
         "profile": {"name": profile.name, "explicit": isinstance(raw_audit, Mapping) and "policy_profile" in raw_audit, "description": profile.description},
-        "severities": {"blocking": [s for s in VALID_SEVERITIES if s in eff_blk], "advisory": [s for s in VALID_SEVERITIES if s not in eff_blk], "critical_paths_blocking": [s for s in VALID_SEVERITIES if s in esc_blk], "p2_round_limit": p2_cfg.p2_round_limit, "p2_limit_require_owner": p2_cfg.p2_limit_require_owner},
+        "severities": {"blocking": [s for s in VALID_SEVERITIES if s in eff_blk], "advisory": [s for s in VALID_SEVERITIES if s not in eff_blk], "critical_paths_blocking": [s for s in VALID_SEVERITIES if s in esc_blk], **({"docs_only_blocking": list(docs_only_blk)} if docs_only_blk is not None else {}), "p2_round_limit": p2_cfg.p2_round_limit, "p2_limit_require_owner": p2_cfg.p2_limit_require_owner},
         "reviewer_lanes": {"merge_authority": [k for k, v in active if v.get("merge_authority") is True], "informational": [k for k, v in active if v.get("merge_authority") is not True and v.get("informational") is True], "merge_authority_excludes_author": excludes_author},
         "gate": {"publisher": publisher, "owner_login": owners, "decision_authorities": list(cm_decisions.decision_authorities_from_config(config))},
         "protected_paths": {"paths": list(eff_prot), "is_default": not (isinstance(raw_audit, Mapping) and "protected_paths" in raw_audit)},
@@ -491,6 +492,8 @@ def render_control_knobs_text(view: Mapping[str, Any]) -> str:
     p2_lim = "off" if sev["p2_round_limit"] is None else str(sev["p2_round_limit"])
     crit = sev.get("critical_paths_blocking") or []
     crit_note = f" | critical_paths={', '.join(crit)}" if crit and crit != sev["blocking"] else ""
+    docs_blk = sev.get("docs_only_blocking") or []
+    docs_note = f" | docs_only={', '.join(docs_blk)}" if docs_blk else ""
     budget_txt = f"${bud['budget_usd']}" if bud.get("budget_usd") else "auto"
     wip_txt = str(bud["builder_wip_cap"]) if bud.get("builder_wip_cap") is not None else "unset"
     aa = view.get("auto_approve") or {}
@@ -502,7 +505,7 @@ def render_control_knobs_text(view: Mapping[str, Any]) -> str:
     return "\n".join([
         "Code Mower Policy - 6 Control Knobs",
         f"1. Profile:         {prof['name']} ({'configured' if prof.get('explicit') else 'default'})",
-        f"2. Severities / P2: block={', '.join(sev['blocking'])} | advisory={', '.join(sev['advisory']) or 'none'}{crit_note} | p2_round_limit={p2_lim} (require_owner={str(bool(sev['p2_limit_require_owner'])).lower()})",
+        f"2. Severities / P2: block={', '.join(sev['blocking'])} | advisory={', '.join(sev['advisory']) or 'none'}{crit_note}{docs_note} | p2_round_limit={p2_lim} (require_owner={str(bool(sev['p2_limit_require_owner'])).lower()})",
         f"3. Reviewer lanes:  merge_authority={', '.join(lanes['merge_authority']) or 'none'} | info={', '.join(lanes['informational']) or 'none'} | exclude_author={str(bool(lanes['merge_authority_excludes_author'])).lower()}",
         f"4. Gate publisher:  {gate['publisher']} | owner={', '.join(gate['owner_login']) or 'unset'} | authorities={', '.join(gate['decision_authorities']) or 'none'}",
         f"5. Protected paths: {', '.join(prot['paths']) or 'none'}{' (default)' if prot.get('is_default') else ''}",
@@ -697,6 +700,7 @@ def main_policy(argv: Sequence[str] | None = None) -> int:
             if fmt == "policy_v2" or (isinstance(cfg.get("gate"), Mapping) and "publisher" in cfg["gate"]): proj["gate_publisher"] = gate["publisher"]  # noqa: E701
             rp = policy_parity._policy_from_config(cfg)
             if rp.blocker_severities != cm_config.VALID_BLOCKER_SEVERITIES: proj["blocker_severities"] = list(rp.blocker_severities)  # noqa: E701
+            if rp.docs_only_severities is not None: proj["docs_only_severities"] = list(rp.docs_only_severities)  # noqa: E701
             if rp.policy_profile is not None and (rp.policy_profile == "solo" or rp.blocker_severities != cm_config.VALID_BLOCKER_SEVERITIES): proj["policy_profile"] = rp.policy_profile  # noqa: E701
             if rp.p2_followup_issue is not None: proj["p2_followup_issue"] = rp.p2_followup_issue  # noqa: E701
             if policy_parity.parse_repo_policy_projection(proj).policy_error is not None: raise ValueError("repo_policy_invalid")  # noqa: E701

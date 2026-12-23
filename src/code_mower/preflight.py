@@ -1480,6 +1480,7 @@ class _RepoAuditPolicy:
     protected_paths: tuple[str, ...] | None = None
     max_pr_lines: int | None = None
     max_diff_bytes: int | None = None
+    docs_only_severities: tuple[str, ...] | None = None
 
 
 def _policy_from_spec(spec: Any, *, source: str) -> _RepoAuditPolicy:
@@ -1491,6 +1492,7 @@ def _policy_from_spec(spec: Any, *, source: str) -> _RepoAuditPolicy:
         protected_paths=spec.protected_paths,
         max_pr_lines=spec.max_pr_lines,
         max_diff_bytes=spec.max_diff_bytes,
+        docs_only_severities=spec.docs_only_severities,
     )
 
 
@@ -1550,7 +1552,11 @@ def _load_repo_policy(repo_root: Path, *, trusted_ref: str, load_profile: bool =
         raise PreflightError("INVALID_CONFIG", f"invalid audit.blocker_severities in {rel}; expected a list including P0 and P1 from {', '.join(code_mower_config.VALID_BLOCKER_SEVERITIES)}") from exc
     if repo_profile is not None:
         blockers = (blockers or frozenset()) | frozenset(repo_profile.blocking_severities)
-    return _RepoAuditPolicy(source=rel, profile=repo_profile, blockers=blockers)
+    try:
+        docs_only = code_mower_config.configured_docs_only_severities(raw, blocking_severities=blockers)
+    except ValueError as exc:
+        raise PreflightError("INVALID_CONFIG", f"invalid audit.docs_only_severities in {rel}: {exc}") from exc
+    return _RepoAuditPolicy(source=rel, profile=repo_profile, blockers=blockers, docs_only_severities=docs_only)
 
 
 def _load_repo_audit_policy(repo_root: Path, *, trusted_ref: str, load_profile: bool = True) -> tuple[policy_profiles.PolicyProfile | None, frozenset[str] | None]:
@@ -1620,7 +1626,7 @@ def run_preflight(
     resolved_profile = (max((explicit_profile, repo_profile), key=lambda p: policy_profiles.POLICY_PROFILE_STRICTNESS[p.name]) if (explicit_profile is not None and repo_profile is not None) else (explicit_profile or repo_profile or policy_profiles.resolve_policy_profile(None)))
     active_prof, default_fail_on = (resolved_profile.name if (explicit_profile is not None or repo_profile is not None) else None), resolved_profile.default_fail_on
     protected_paths = repo_policy.protected_paths
-    if repo_blockers is not None or active_prof is not None or protected_paths is not None:
+    if repo_blockers is not None or active_prof is not None or protected_paths is not None or repo_policy.docs_only_severities is not None:
         changed = _collect_changed_paths_for_policy(root, diff.base_sha, diff.head_sha)
         if changed == () and diff.files == 0:
             eff_blockers = (repo_blockers or frozenset()) | frozenset(resolved_profile.blocking_severities)
@@ -1639,6 +1645,15 @@ def run_preflight(
                 if escalate_protected:
                     resolved_profile = policy_profiles.resolve_policy_profile("regulated")
                     eff_blockers = eff_blockers | frozenset(resolved_profile.blocking_severities)
+            if explicit_profile is None and repo_policy.docs_only_severities is not None:
+                def _preflight_git_text(rp: Path, args: Sequence[str]) -> str:
+                    proc = _run_git(rp, tuple(args))
+                    if proc.returncode != 0:
+                        raise ValueError("git command failed")
+                    return proc.stdout
+                eff_blockers, _ = code_mower_config.resolve_docs_only_blocker_severities(
+                    root, diff.base_sha, diff.head_sha, _preflight_git_text, effective_blockers=eff_blockers,
+                )
         default_fail_on = "P2" if "P2" in eff_blockers else "P1"
     fail_on_upper = fail_on_explicit if fail_on_explicit is not None else default_fail_on
     builder_providers, builder_families, builder_source = resolve_builder_identities(

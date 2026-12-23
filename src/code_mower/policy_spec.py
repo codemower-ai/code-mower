@@ -32,7 +32,7 @@ ALLOWED_TOP_LEVEL_KEYS = frozenset({"version", "preset", "blocking", "lanes", "g
 ALLOWED_AUTO_MERGE_KEYS = frozenset({"enabled", "method", "require_label", "delete_branch"})
 ALLOWED_PUBLICATION_KEYS = frozenset({"include_structured_findings"})
 ALLOWED_AUTO_MERGE_METHODS, DEFAULT_AUTO_MERGE_METHOD, MAX_AUTO_MERGE_LABEL_LEN = frozenset({"squash"}), "squash", 50
-ALLOWED_BLOCKING_KEYS, ALLOWED_BUDGET_KEYS = frozenset({"severities", "p2_round_limit"}), frozenset({"max_diff_bytes", "max_pr_lines", "max_budget_usd"})
+ALLOWED_BLOCKING_KEYS, ALLOWED_BUDGET_KEYS = frozenset({"severities", "docs_only_severities", "p2_round_limit"}), frozenset({"max_diff_bytes", "max_pr_lines", "max_budget_usd"})
 ALLOWED_POLICY_GATE_PUBLISHERS, DEFAULT_POLICY_GATE_PUBLISHER = frozenset({"cloud_app", "github_actions"}), "cloud_app"
 DEFAULT_POLICY_LANES, DEFAULT_MAX_PR_LINES = ("codex", "claude"), 600
 CODEOWNERS_CANDIDATES, CLAUDE_APPROVALS_PATH = (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"), ".claude/approvals.yml"
@@ -155,10 +155,21 @@ class PolicySpec:
     max_pr_lines_explicit: bool = field(default=True, compare=False, repr=False)
     auto_merge: AutoMergePolicy = field(default_factory=AutoMergePolicy)
     publication: PublicationPolicy = field(default=_UNSET_PUBLICATION)
+    docs_only_severities: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if self.publication is _UNSET_PUBLICATION:
             object.__setattr__(self, "publication", PublicationPolicy(include_structured_findings=default_include_structured_findings_for_preset(self.preset, gate_publisher=self.gate_publisher)))
+        if self.docs_only_severities is not None:
+            try:
+                norm_docs = cm_config.parse_docs_only_severities(
+                    self.docs_only_severities,
+                    blocking_severities=self.blocking_severities,
+                    field_name="blocking.docs_only_severities",
+                )
+            except ValueError as exc:
+                raise PolicySpecError(str(exc)) from None
+            object.__setattr__(self, "docs_only_severities", norm_docs)
         if not isinstance(self.auto_approve, cm_auto_approve.AutoApprovePolicy):
             raise PolicySpecError("auto_approve must be an AutoApprovePolicy")
         if not isinstance(self.auto_merge, AutoMergePolicy):
@@ -176,7 +187,11 @@ class PolicySpec:
     def to_dict(self) -> dict[str, Any]:
         return {
             "version": self.version, "preset": self.preset,
-            "blocking": {"severities": list(self.blocking_severities), "p2_round_limit": self.p2_round_limit},
+            "blocking": {
+                "severities": list(self.blocking_severities),
+                **({"docs_only_severities": list(self.docs_only_severities)} if self.docs_only_severities is not None else {}),
+                "p2_round_limit": self.p2_round_limit,
+            },
             "lanes": list(self.lanes), "gate_publisher": self.gate_publisher,
             "protected_paths": list(self.protected_paths),
             "budgets": {
@@ -298,7 +313,7 @@ def parse_policy_spec(raw: Mapping[str, Any]) -> PolicySpec:
     try: profile = policy_profiles.resolve_policy_profile(raw_preset)  # noqa: E701
     except ValueError as exc: raise PolicySpecError(f"preset: {exc}") from None  # noqa: E701
     try:
-        severities, p2_limit = profile.blocking_severities, cm_config.DEFAULT_P2_ROUND_LIMIT
+        severities, docs_only_severities, p2_limit = profile.blocking_severities, None, cm_config.DEFAULT_P2_ROUND_LIMIT
         if "blocking" in raw:
             if not isinstance(raw_blk := raw["blocking"], Mapping): raise PolicySpecError("blocking must be a mapping")  # noqa: E701
             _reject_unknown(raw_blk, ALLOWED_BLOCKING_KEYS, "blocking")
@@ -307,6 +322,8 @@ def parse_policy_spec(raw: Mapping[str, Any]) -> PolicySpec:
                 parsed_sevs = cm_config.parse_blocker_severities(raw_sevs, field_name="blocking.severities")
                 if missing := sorted(set(profile.blocking_severities) - parsed_sevs): raise PolicySpecError(f"blocking.severities cannot weaken preset {profile.name!r} (missing {', '.join(missing)})")  # noqa: E701
                 severities = tuple(s for s in cm_config.VALID_BLOCKER_SEVERITIES if s in parsed_sevs)
+            if "docs_only_severities" in raw_blk:
+                docs_only_severities = cm_config.parse_docs_only_severities(raw_blk["docs_only_severities"], blocking_severities=severities, field_name="blocking.docs_only_severities")
             if "p2_round_limit" in raw_blk: p2_limit = cm_config.parse_p2_round_limit(raw_blk["p2_round_limit"], field_name="blocking.p2_round_limit")  # noqa: E701
         lanes = _parse_lanes(raw["lanes"] if "lanes" in raw else DEFAULT_POLICY_LANES, min_vendor_families=profile.require_independent_peers)
         if not isinstance(gate_pub := raw.get("gate_publisher", DEFAULT_POLICY_GATE_PUBLISHER), str) or gate_pub not in ALLOWED_POLICY_GATE_PUBLISHERS:
@@ -336,6 +353,7 @@ def parse_policy_spec(raw: Mapping[str, Any]) -> PolicySpec:
         POLICY_SPEC_VERSION, profile.name, severities, p2_limit, lanes, gate_pub,
         effective_protected_paths, max_diff, max_lines, max_budget, auto_approve=auto_approve,
         auto_merge=auto_merge, publication=publication, max_pr_lines_explicit=max_pr_lines_explicit,
+        docs_only_severities=docs_only_severities,
     )
 
 
@@ -356,6 +374,7 @@ def compile_policy_spec_to_config(spec_or_mapping: PolicySpec | Mapping[str, Any
         "version": 1, "project": {"name": "code-mower-policy", "state_dir": "~/.cache/code-mower"}, "repositories": [],
         "audit": {
             "policy_profile": spec.preset, "blocker_severities": list(spec.blocking_severities),
+            **({"docs_only_severities": list(spec.docs_only_severities)} if spec.docs_only_severities is not None else {}),
             "p2_round_limit": spec.p2_round_limit, "p2_limit_require_owner": spec.preset == "regulated",
             "protected_paths": list(spec.protected_paths), "max_diff_bytes": spec.max_diff_bytes,
             "max_diff_hard_limit_bytes": max(audit_limits.DEFAULT_MAX_DIFF_HARD_LIMIT_BYTES, spec.max_diff_bytes),
@@ -400,19 +419,22 @@ def export_cloud_gate_projection(spec_or_mapping: PolicySpec | Mapping[str, Any]
         projection["max_pr_lines"] = spec.max_pr_lines
     if spec.blocking_severities != cm_config.VALID_BLOCKER_SEVERITIES:
         projection["blocker_severities"] = list(spec.blocking_severities)
+    if spec.docs_only_severities is not None:
+        projection["docs_only_severities"] = list(spec.docs_only_severities)
     if spec.preset == "solo" or spec.blocking_severities != cm_config.VALID_BLOCKER_SEVERITIES:
         projection["policy_profile"] = spec.preset
     return projection
 
 
-def render_policy_yml(preset: str = policy_profiles.DEFAULT_POLICY_PROFILE, *, severities: Sequence[str] | None = None, p2_round_limit: int | None = cm_config.DEFAULT_P2_ROUND_LIMIT, lanes: Sequence[str] = DEFAULT_POLICY_LANES, gate_publisher: str = DEFAULT_POLICY_GATE_PUBLISHER, protected_paths: Sequence[str] = (), max_diff_bytes: int = audit_limits.DEFAULT_MAX_DIFF_BYTES, max_pr_lines: int = DEFAULT_MAX_PR_LINES, max_budget_usd: str = "") -> str:
+def render_policy_yml(preset: str = policy_profiles.DEFAULT_POLICY_PROFILE, *, severities: Sequence[str] | None = None, docs_only_severities: Sequence[str] | None = None, p2_round_limit: int | None = cm_config.DEFAULT_P2_ROUND_LIMIT, lanes: Sequence[str] = DEFAULT_POLICY_LANES, gate_publisher: str = DEFAULT_POLICY_GATE_PUBLISHER, protected_paths: Sequence[str] = (), max_diff_bytes: int = audit_limits.DEFAULT_MAX_DIFF_BYTES, max_pr_lines: int = DEFAULT_MAX_PR_LINES, max_budget_usd: str = "") -> str:
     """Render a validated `.code-mower/policy.yml` in at most 18 lines."""
-    spec = parse_policy_spec({"version": POLICY_SPEC_VERSION, "preset": preset, "lanes": list(lanes), "gate_publisher": gate_publisher, "protected_paths": list(protected_paths), "blocking": {"p2_round_limit": p2_round_limit, **({"severities": list(severities)} if severities is not None else {})}, "budgets": {"max_diff_bytes": max_diff_bytes, "max_pr_lines": max_pr_lines, **({"max_budget_usd": max_budget_usd} if max_budget_usd else {})}})
+    spec = parse_policy_spec({"version": POLICY_SPEC_VERSION, "preset": preset, "lanes": list(lanes), "gate_publisher": gate_publisher, "protected_paths": list(protected_paths), "blocking": {"p2_round_limit": p2_round_limit, **({"severities": list(severities)} if severities is not None else {}), **({"docs_only_severities": list(docs_only_severities)} if docs_only_severities is not None else {})}, "budgets": {"max_diff_bytes": max_diff_bytes, "max_pr_lines": max_pr_lines, **({"max_budget_usd": max_budget_usd} if max_budget_usd else {})}})
     base_cf = {p.casefold() for p in _baseline_protected_paths(spec.preset)}
     custom = ", ".join(f'"{p}"' for p in spec.protected_paths if p.casefold() not in base_cf)
     return "\n".join([
         f"version: {spec.version}", f"preset: {spec.preset}", "blocking:",
         f"  severities: [{', '.join(spec.blocking_severities)}]",
+        *([f"  docs_only_severities: [{', '.join(spec.docs_only_severities)}]"] if spec.docs_only_severities is not None else []),
         f"  p2_round_limit: {'null' if spec.p2_round_limit is None else spec.p2_round_limit}",
         f"lanes: [{', '.join(spec.lanes)}]", f"gate_publisher: {spec.gate_publisher}",
         f"protected_paths: [{custom}]", "budgets:",
