@@ -375,11 +375,12 @@ def check_github_setup(
         )
         if adoption:
             checks.append(check_gate_dual_writer(gh_path=gh_path, slug=slug, default_branch=metadata.default_branch, config=config, http_timeout=http_timeout, repo_root=target_repo_root))
+        token_config = {k: v for k, v in config.items() if k != "builder_identity"} if (skip_legacy_automerge and effective_publisher == "cloud_app") else config
         checks.append(
             check_human_automation_token(
                 gh_path=gh_path,
                 slug=slug,
-                config=config,
+                config=token_config,
                 lanes=lanes,
                 http_timeout=http_timeout,
                 adoption=adoption,
@@ -389,6 +390,8 @@ def check_github_setup(
         )
         if has_merge_authority and skip_legacy_automerge and effective_publisher == "cloud_app":
             checks.extend(DoctorCheck(name, STATUS_SKIP, "Cloud Gate GitHub App manages merge posture directly; legacy Actions auto-merge settings are not required", detail={"repo": slug, "gate_publisher": "cloud_app"}) for name in ("github.repo.auto_merge", "github.gate_automerge_token"))
+        elif has_merge_authority and skip_legacy_automerge and effective_publisher == "__unresolved__":
+            checks.extend(DoctorCheck(name, STATUS_WARN, f"could not verify effective gate publisher for {slug}; skipping legacy Actions auto-merge checks", detail={"repo": slug, "gate_publisher": "unresolved"}, remediation="Rerun from a verified repository checkout with `CODE_MOWER_GATE_PUBLISHER` readable to confirm whether legacy Actions auto-merge checks apply.") for name in ("github.repo.auto_merge", "github.gate_automerge_token"))
         elif has_merge_authority:
             checks.append(
                 check_repo_auto_merge(
