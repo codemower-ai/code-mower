@@ -31,8 +31,8 @@ class DoctorOutputTests(unittest.TestCase):
         self.assertEqual(code, 1)
         message = stdout.getvalue()
         self.assertIn("Doctor looked for code-mower.yml from cwd", message)
-        self.assertIn("code-mower doctor --easy", message)
-        self.assertIn("repository checkout that contains code-mower.yml", message)
+        self.assertIn("code-mower init --preset team --apply", message)
+        self.assertIn(".code-mower/policy.yml", message)
 
     def test_output_groups_checks_without_changing_check_lines(self) -> None:
         report = DoctorReport(

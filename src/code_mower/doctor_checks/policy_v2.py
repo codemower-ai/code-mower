@@ -6,7 +6,7 @@ from typing import Any, Mapping, Sequence
 from code_mower import config, package
 from .adoption import detect_repo_slug
 from .audit_limits import check_effective_audit_limits
-from .common import ACTIONS_COST_SAMPLE_DEFAULT
+from .common import ACTIONS_COST_SAMPLE_DEFAULT, OBSERVER_ADOPTION_POSTURES
 from .github import check_github_setup
 from .models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_WARN, DoctorCheck, DoctorReport
 from .provider_local_cli import check_local_cli, check_local_cli_probe
@@ -139,7 +139,8 @@ def run_policy_v2_doctor(
         except (OSError, config.ConfigError):
             templates = {}
         provider_templates = templates if isinstance(templates, Mapping) else {}
-        for lane_id, lane_cfg in effective_lanes:
+        local_cli_lanes = () if adoption_posture in OBSERVER_ADOPTION_POSTURES else effective_lanes
+        for lane_id, lane_cfg in local_cli_lanes:
             cli_lane = effective_lane(_V2_TEMPLATE_IDS.get(lane_id, lane_id), lane_cfg, provider_templates)
             checks.append(check_local_cli(lane_id, cli_lane))
             if probe_runtime:
@@ -155,6 +156,11 @@ def run_policy_v2_doctor(
             if target_slug
             else dict(compiled)
         )
+        if gate_app_id is not None:
+            effective_config["owner_surface"] = {
+                **(effective_config["owner_surface"] if isinstance(effective_config.get("owner_surface"), Mapping) else {}),
+                "gate_app_id": gate_app_id,
+            }
         gate_cfg = effective_config.get("gate")
         is_cloud_app = isinstance(gate_cfg, Mapping) and str(gate_cfg.get("publisher") or "").strip().lower() == "cloud_app"
         if is_cloud_app:

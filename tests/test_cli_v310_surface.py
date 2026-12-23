@@ -107,11 +107,14 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
 
         with (
             mock.patch("code_mower.doctor_checks.policy_v2.detect_repo_slug", return_value="acme/local"),
+            mock.patch("code_mower.doctor_checks.policy_v2.check_github_auth_surface", return_value=DoctorCheck("runtime.github_auth", STATUS_PASS, "ok")),
+            mock.patch("code_mower.doctor_checks.policy_v2.check_local_cli") as obs_cli,
             mock.patch("code_mower.doctor_checks.policy_v2.check_github_setup", return_value=stub_checks) as gh_cross,
             redirect_stdout(io.StringIO()) as out_cross,
         ):
-            self.assertEqual(doctor.main(["--adoption", "--hosted-builders", "--repo", "other/repo", "--json"]), 0)
-        self.assertNotIn("runtime.python", {c["name"] for c in json.loads(out_cross.getvalue())["checks"]})
+            self.assertEqual(doctor.main(["--adoption", "--hosted-builders", "--probe-runtime", "--repo", "other/repo", "--json"]), 0)
+        obs_cli.assert_not_called()
+        self.assertNotIn("runtime.local_cli", {c["name"] for c in json.loads(out_cross.getvalue())["checks"]})
         self.assertEqual(gh_cross.call_args.kwargs["config"]["gate"], {"publisher": "cloud_app"})
         self.assertEqual(gh_cross.call_args.kwargs["config"]["repositories"], [{"slug": "other/repo", "default_branch": "main"}])
 
@@ -126,6 +129,7 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
         self.assertIn("github.branch_protection", [c["name"] for c in json.loads(out.getvalue())["checks"]])
         kw = gh_mock.call_args.kwargs
         self.assertEqual((kw["fix_branch_protection"], kw["fix_branch_protection_dry_run"], kw["gate_app_id"], kw["branch_protection_stage"]), (True, True, 6160505, "gate"))
+        self.assertEqual(kw["config"]["owner_surface"]["gate_app_id"], 6160505)
 
         with (
             mock.patch("code_mower.doctor_checks.policy_v2.detect_repo_slug", return_value=""),
