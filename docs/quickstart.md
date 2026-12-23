@@ -328,8 +328,8 @@ When the Cloud Gate GitHub App is installed and active, it publishes the
   The gate publishes `code-mower/gate` and humans (or explicitly authorized
   automation) merge manually after green CI and peer audits.
 - **Opt-in Cloud Gate squash auto-merge:** Setting `auto_merge: { enabled: true }`
-  in `.code-mower/policy.yml` (on a control plane with
-  `CODE_MOWER_GITHUB_APP_ALLOW_AUTO_MERGE=1` and the GitHub App granted
+  in `.code-mower/policy.yml` (on a control plane running `--profile active_pr_ops`
+  with `CODE_MOWER_GITHUB_APP_ALLOW_AUTO_MERGE=1` and the GitHub App granted
   `contents: write` plus `pull_requests: write`) lets Cloud Gate squash-merge
   non-protected PRs automatically once `code-mower/gate`, required CI, and
   builder provenance (`builder:<vendor>` label / commit trailer) pass. When
@@ -534,9 +534,11 @@ code-mower calibration value-report .code-mower/draft-calibration-corpus.json \
 ```
 
 Zero-workflow `code-mower init` writes only `.code-mower/policy.yml`, so use
-`calibration auto-discover` (or, from a Code Mower source checkout, the starter
-fixture `src/code_mower/templates/calibration-corpus.json` or
-`examples/demo-calibration/calibration-corpus.json`) as the report input.
+`calibration auto-discover` on repositories with merged PR history. On a fresh
+repository with no merged PRs yet, resolve the installed package's starter
+corpus (`python -c "import importlib.resources as r; print(r.files('code_mower.templates') / 'calibration-corpus.json')"`,
+or `examples/demo-calibration/calibration-corpus.json` in a source checkout)
+as the `value-report` input.
 
 The Markdown report is easy to commit or paste into a PR. The optional HTML
 report is a local, self-contained dashboard-style view for sharing with a team
@@ -651,9 +653,10 @@ One repository is ready for broader Code Mower use when:
 - If unattended non-protected squash merges are enabled, `code-mower/gate` is
   required and bound to your Code Mower GitHub App (`app_id`),
   `auto_merge.enabled: true` is set in `.code-mower/policy.yml`, and the Cloud
-  Gate control plane runs with `CODE_MOWER_GITHUB_APP_ALLOW_AUTO_MERGE=1` and
-  App `contents: write` + `pull_requests: write` permissions (legacy
-  Actions-gated repositories instead used `CODE_MOWER_GATE_AUTOMERGE_TOKEN`).
+  Gate control plane runs `--profile active_pr_ops` with
+  `CODE_MOWER_GITHUB_APP_ALLOW_AUTO_MERGE=1` and App `contents: write` +
+  `pull_requests: write` permissions (legacy Actions-gated repositories instead
+  used `CODE_MOWER_GATE_AUTOMERGE_TOKEN`).
 
 For a concise map of which commands are launch-safe versus advanced/operator
 surfaces, see [Launch Command Surface](launch-command-surface.md).
