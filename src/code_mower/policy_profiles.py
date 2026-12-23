@@ -463,6 +463,8 @@ def build_control_knobs_view(config: Mapping[str, Any]) -> dict[str, Any]:
     docs_only_blk = cm_config.configured_docs_only_severities(config, blocking_severities=eff_blk)
     p2_cfg, limits = cm_config.p2_cap_config_from_config(config), audit_limits.audit_limits_from_config(config)
     publisher = cm_config.gate_publisher_from_config(config)
+    if docs_only_blk is not None and publisher != "cloud_app":
+        raise ValueError("audit.docs_only_severities requires gate.publisher: cloud_app")
     eff_prot = tuple(dict.fromkeys((*DEFAULT_PROTECTED_PATH_PREFIXES, *p2_cfg.protected_paths))) if publisher == "cloud_app" else p2_cfg.protected_paths
     raw_auto_approve = config.get("auto_approve")
     if "auto_approve" in config and not isinstance(raw_auto_approve, Mapping):

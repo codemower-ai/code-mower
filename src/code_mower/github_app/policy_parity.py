@@ -526,7 +526,7 @@ def is_blocked_check_run_waived(run: Mapping[str, Any], *, lane: str, pr_number:
     base_sevs = frozenset(base_blocker_severities) if base_blocker_severities is not None else blk_sevs
     narrowed = base_blocker_severities is not None and cm_config.MANDATORY_BLOCKER_SEVERITIES.issubset(blk_sevs) and blk_sevs < base_sevs
     if not decision_records or not _FULL_SHA_RE.fullmatch(target) or not _exact_sha(run.get("head_sha"), target) or not _valid_check_run_ts(run) or not _check_run_after_base_change(run, latest_base_change_at) or (rows := parse_check_run_findings(run, expected_lane=lane, expected_pr_number=pr_number, norm_lane=norm_lane, blocker_severities=base_sevs if narrowed else blk_sevs)) is None: return False  # noqa: E701
-    if narrowed and any(r["severity"] not in base_sevs for r in rows): return False  # noqa: E701
+    if narrowed and any(r["severity"] not in base_sevs and cm_decisions.AUDIT_PUBLICATION_DISPLAY_ID_RE.fullmatch(r["finding_id"]) is None for r in rows): return False  # noqa: E701
     blockers = [cm_decisions.AuditFinding(severity=r["severity"], title=r["title"], location=f"{r['file']}:{r['line']}" if r["line"] >= 1 else r["file"], detail="", lane=lane, finding_id=r["finding_id"], title_is_sanitized=True, blocking=True, head_sha=target) for r in rows if r["severity"] in blk_sevs]
     return bool(blockers) and all(cm_decisions.decision_for_finding(f, decision_records) is not None for f in blockers)
 def _expand_cross_pr_audit_check_runs(client: Any, slug: str, sha: str, runs: Sequence[Mapping[str, Any]], *, pr_number: int, is_trusted_check_run: Callable[[Mapping[str, Any]], bool] | None, norm_lane: Callable[[str], str], raise_on_error: bool = False) -> tuple[tuple[Mapping[str, Any], ...], bool]:
@@ -743,7 +743,8 @@ def is_blocked_check_run_advisory_only(
     if not _valid_check_run_ts(run) or not _check_run_after_base_change(run, latest_base_change_at):
         return False
     rows = parse_check_run_findings(run, expected_lane=lane, expected_pr_number=pr_number, norm_lane=norm_lane, blocker_severities=base_sevs)
-    return rows is not None and all(r["severity"] in (base_sevs - eff_sevs) for r in rows)
+    demoted = base_sevs - eff_sevs
+    return rows is not None and all(r["severity"] in demoted or (r["severity"] not in eff_sevs and cm_decisions.AUDIT_PUBLICATION_DISPLAY_ID_RE.fullmatch(r["finding_id"]) is not None) for r in rows)
 
 
 def _parse_blocked_publication_findings(
@@ -755,7 +756,7 @@ def _parse_blocked_publication_findings(
     if not (_after_base_change(comment, latest_base_change_at) and _after_base_change({"created_at": utc_iso_from_epoch(marker.get("created_at"))}, latest_base_change_at) and _env_created_at_ok(marker, body, latest_base_change_at)):
         return None
     f_m, p_m = list(cm_decisions.AUDIT_FINDINGS_MARKER_RE.finditer(body)), list(cm_decisions.AUDIT_PUBLICATION_MARKER_RE.finditer(body))
-    if f_m or len(p_m) != 1 or (pl := cm_decisions._decode_json_object_no_dupes(p_m[0].group(1))) is None:
+    if f_m or len(p_m) != 1 or audit_publication.COMMENT_TRUNCATED_RE.search(body) or audit_publication.OMITTED_FINDINGS_RE.search(body) or (pl := cm_decisions._decode_json_object_no_dupes(p_m[0].group(1))) is None:
         return None
     exp_ln = cm_decisions._normalized_lane(lane)
     if pl.get("schema") != cm_decisions.AUDIT_PUBLICATION_SCHEMA or pl.get("verdict") != "BLOCKED" or not (p_ln := cm_decisions._normalized_lane(str(pl.get("lane") or ""))) or (exp_ln and p_ln != exp_ln) or not isinstance(raw_f := pl.get("findings"), list) or not raw_f or pl.get("findings_truncated") is not False or ("findings_total" in pl and (isinstance(pl["findings_total"], bool) or not isinstance(pl["findings_total"], int) or pl["findings_total"] != len(raw_f))) or ((p_sha := str(pl.get("head_sha_start") or "").strip().lower()) and (p_end := str(pl.get("head_sha_end") or "").strip().lower()) and p_end != p_sha):
@@ -775,8 +776,8 @@ def _parse_blocked_publication_findings(
             return None
         sev, title, fpath, fid, line = cm_decisions._compact(raw.get("severity")).upper(), cm_decisions._compact(raw.get("title"), 1_000), cm_decisions._compact(raw.get("file"), 1_000), cm_decisions._compact(raw.get("finding_id"), 1_000), raw.get("line")
         orig_blk = (sev in {"P0", "P1"} or sev in env[1] or fid in env[0]) if env is not None else (sev in base_sevs)
-        still_blk = sev in eff_sevs or (orig_blk and sev not in demoted)
-        if sev not in {"P0", "P1", "P2", "P3"} or (env is None and sev not in base_sevs) or not title or not fpath or not fid or fid in seen or (line is not None and (isinstance(line, bool) or not isinstance(line, int) or line < 0)) or (env is not None and (sev in {"P0", "P1"} or sev in env[1]) and fid not in env[0]) or (not (cm_decisions.AUDIT_PUBLICATION_STABLE_ID_RE.fullmatch(fid) is not None and fid.split(":", 1)[0] == p_ln) and ((orig_blk or still_blk) or cm_decisions.AUDIT_PUBLICATION_DISPLAY_ID_RE.fullmatch(fid) is None)):
+        still_blk = sev in eff_sevs or (((sev in env[1] and sev not in demoted) or (fid in env[0] and sev not in env[1])) if env is not None else (orig_blk and sev not in demoted))
+        if sev not in {"P0", "P1", "P2", "P3"} or (env is None and sev not in base_sevs and cm_decisions.AUDIT_PUBLICATION_DISPLAY_ID_RE.fullmatch(fid) is None) or not title or not fpath or not fid or fid in seen or (line is not None and (isinstance(line, bool) or not isinstance(line, int) or line < 0)) or (env is not None and (sev in {"P0", "P1"} or sev in env[1]) and fid not in env[0]) or (not (cm_decisions.AUDIT_PUBLICATION_STABLE_ID_RE.fullmatch(fid) is not None and fid.split(":", 1)[0] == p_ln) and ((orig_blk or still_blk) or cm_decisions.AUDIT_PUBLICATION_DISPLAY_ID_RE.fullmatch(fid) is None)):
             return None
         seen.add(fid)
         has_orig_blk = has_orig_blk or orig_blk
