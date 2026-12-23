@@ -11,9 +11,10 @@ from typing import Any
 import unittest
 
 from code_mower import cli as code_mower_cli, config as cm_config, policy_profiles, policy_spec
-from code_mower.github_app import audit_dispatch, policy_parity
+from code_mower.github_app import GitHubAppClient, InstallationTokenProvider, Reconciler, audit_dispatch, policy_parity
 from code_mower.github_app.reconciler import PullRequestSnapshot, default_metadata_gate_evaluator
-from tests.test_github_app_policy_parity import CI_OK, FID_A, FID_B, SHAS, _dec, _make_pub_comment
+from tests.test_github_app import _dummy_signer, _make_config
+from tests.test_github_app_policy_parity import CI_OK, FID_A, FID_B, SHAS, _PolicyFakeServer, _dec, _make_pub_comment
 
 HEAD = SHAS[0]
 DOCS_POLICY_YML = "version: 2\npreset: team\nblocking:\n  severities: [P0, P1, P2]\n  docs_only_severities: [P0, P1]\n  p2_round_limit: 6\nlanes: [claude, codex]\ngate_publisher: cloud_app\nprotected_paths: [docs/security/]\n"
@@ -31,7 +32,11 @@ def _mk_cr(*, pr: int = 10, sha: str = HEAD, lane: str = "codex", verdict: str =
     return {**pl, "id": cid, "app": {"slug": "code-mower-app"}, "started_at": ts, "completed_at": ts}
 
 
-def _mk_snap(*, files: tuple[Any, ...] | None = ("docs/guide.md",), incomplete: bool = False, files_count: int | None = None, pr_files: int | None = None, base_ref: str = "main", default_branch: str = "main", policy: policy_parity.RepoPolicy | None = None, labels: tuple[str, ...] = ("builder:antigravity", "needs-codex-audit", "codex-audit-blocked"), runs: tuple[dict[str, Any], ...] = (), statuses: tuple[dict[str, Any], ...] = (), comments: tuple[dict[str, Any], ...] = (), pub_runs: dict[int, dict[str, Any]] | None = None, latest_base_change_at: str = "") -> PullRequestSnapshot:
+def _doc_file(path: str, status: str = "modified") -> dict[str, Any]:
+    return {"filename": path, "status": status}
+
+
+def _mk_snap(*, files: tuple[Any, ...] | None = ({"filename": "docs/guide.md", "status": "modified"},), incomplete: bool = False, files_count: int | None = None, pr_files: int | None = None, base_ref: str = "main", default_branch: str = "main", policy: policy_parity.RepoPolicy | None = None, labels: tuple[str, ...] = ("builder:antigravity", "needs-codex-audit", "codex-audit-blocked"), runs: tuple[dict[str, Any], ...] = (), statuses: tuple[dict[str, Any], ...] = (), comments: tuple[dict[str, Any], ...] = (), pub_runs: dict[int, dict[str, Any]] | None = None, latest_base_change_at: str = "") -> PullRequestSnapshot:
     return PullRequestSnapshot(repo="acme/widget", repo_id=101, pr_number=10, head_sha=HEAD, state="open", draft=False, author="builder-bot", labels=labels, head_ref="antigravity/docs-update", base_ref=base_ref, updated_at="2026-12-14T00:00:00Z", default_branch=default_branch, changed_files=files, changed_files_incomplete=incomplete, changed_files_count=files_count, pr_changed_files=pr_files, check_runs=(CI_OK, *runs), commit_statuses=statuses, comments=comments, publication_runs=pub_runs or {}, actions_read_enabled=bool(pub_runs), decision_authorities=("triage-bot",), owner_logins=("repo-owner",), repo_policy=policy, latest_base_change_at=latest_base_change_at)
 
 
@@ -105,38 +110,60 @@ class DocsOnlyBlockingPolicyTests(unittest.TestCase):
         cr_trunc, cr_no_text = _mk_cr(findings=p2_only, trunc=True), {**cr_p2, "output": {**cr_p2["output"], "text": ""}}
         ev = lambda s, **kw: default_metadata_gate_evaluator(s, trusted_audit_app_slugs=("code-mower-app",), trusted_audit_creators=("trusted-auditor[bot]",), **kw)  # noqa: E731
 
-        self.assertEqual(ev(_mk_snap(files=("README.md", "docs/guide.md", "docs/docs-manifest.yml", "LICENSE", "NOTICE"), policy=docs_pol, runs=(cr_p2,))).state, "success")
-        self.assertEqual(ev(_mk_snap(files=("docs/guide.md",), policy=default_pol, runs=(cr_p2,))).reasons, ("audit_blocked",))
-        self.assertEqual((ev(_mk_snap(files=("docs/guide.md",), policy=docs_pol, runs=(cr_p1,))).reasons, ev(_mk_snap(files=("docs/guide.md",), policy=docs_pol, runs=(cr_p0,))).reasons), (("audit_blocked",), ("audit_blocked",)))
+        self.assertEqual(ev(_mk_snap(files=(_doc_file("README.md"), _doc_file("docs/guide.md", "added"), _doc_file("docs/docs-manifest.yml"), _doc_file("LICENSE"), _doc_file("NOTICE")), policy=docs_pol, runs=(cr_p2,))).state, "success")
+        self.assertEqual(ev(_mk_snap(policy=default_pol, runs=(cr_p2,))).reasons, ("audit_blocked",))
+        self.assertEqual((ev(_mk_snap(policy=docs_pol, runs=(cr_p1,))).reasons, ev(_mk_snap(policy=docs_pol, runs=(cr_p0,))).reasons), (("audit_blocked",), ("audit_blocked",)))
         waive_p1 = _dec(910, "triage-bot", {"id": "D-P1", "scope": "finding", "finding_id": FID_B, "by": "owner", "head_sha": HEAD})
-        self.assertEqual(ev(_mk_snap(files=("docs/guide.md",), policy=docs_pol, runs=(cr_p1,), comments=(waive_p1,))).state, "success")
+        self.assertEqual(ev(_mk_snap(policy=docs_pol, runs=(cr_p1,), comments=(waive_p1,))).state, "success")
         for label, snap in (
-            ("mixed_code", _mk_snap(files=("docs/guide.md", "src/app.py"), policy=docs_pol, runs=(cr_p2,))),
-            ("protected_doc", _mk_snap(files=("docs/security/runbook.md",), policy=docs_pol, runs=(cr_p2,))),
+            ("mixed_code", _mk_snap(files=(_doc_file("docs/guide.md"), _doc_file("src/app.py")), policy=docs_pol, runs=(cr_p2,))),
+            ("protected_doc", _mk_snap(files=(_doc_file("docs/security/runbook.md"),), policy=docs_pol, runs=(cr_p2,))),
+            ("removed_doc", _mk_snap(files=(_doc_file("docs/guide.md", "removed"),), policy=docs_pol, runs=(cr_p2,))),
+            ("renamed_doc", _mk_snap(files=({"filename": "docs/new.md", "status": "renamed", "previous_filename": "docs/old.md"},), policy=docs_pol, runs=(cr_p2,))),
+            ("copied_doc", _mk_snap(files=({"filename": "docs/copy.md", "status": "copied", "previous_filename": "docs/orig.md"},), policy=docs_pol, runs=(cr_p2,))),
+            ("missing_status", _mk_snap(files=({"filename": "docs/guide.md"},), policy=docs_pol, runs=(cr_p2,))),
+            ("bare_string_no_status", _mk_snap(files=("docs/guide.md",), policy=docs_pol, runs=(cr_p2,))),
             ("rename_code_to_doc", _mk_snap(files=({"filename": "docs/guide.md", "status": "renamed", "previous_filename": "src/app.py"},), policy=docs_pol, runs=(cr_p2,))),
             ("empty_files", _mk_snap(files=(), policy=docs_pol, runs=(cr_p2,))),
             ("missing_files", _mk_snap(files=None, policy=docs_pol, runs=(cr_p2,))),
-            ("incomplete_files", _mk_snap(files=("docs/guide.md",), incomplete=True, policy=docs_pol, runs=(cr_p2,))),
-            ("count_mismatch", _mk_snap(files=("docs/guide.md",), files_count=2, policy=docs_pol, runs=(cr_p2,))),
-            ("pr_files_mismatch", _mk_snap(files=("docs/guide.md",), pr_files=2, policy=docs_pol, runs=(cr_p2,))),
-            ("non_default_base", _mk_snap(files=("docs/guide.md",), base_ref="release/3.1", policy=docs_pol, runs=(cr_p2,))),
-            ("truncated_findings", _mk_snap(files=("docs/guide.md",), policy=docs_pol, runs=(cr_trunc,))),
-            ("missing_findings_table", _mk_snap(files=("docs/guide.md",), policy=docs_pol, runs=(cr_no_text,))),
-            ("malformed_p3_only", _mk_snap(files=("docs/guide.md",), policy=docs_pol, runs=(cr_p3,))),
-            ("stale_before_base_change", _mk_snap(files=("docs/guide.md",), policy=docs_pol, runs=(cr_p2,), latest_base_change_at="2026-12-14T00:06:00Z")),
-            ("failing_commit_status", _mk_snap(files=("docs/guide.md",), policy=docs_pol, runs=(cr_p2,), statuses=({"context": "code-mower/audit/codex", "state": "failure", "creator": {"login": "trusted-auditor[bot]"}},))),
-            ("direct_bogus_policy", _mk_snap(files=("docs/guide.md",), policy=policy_parity.RepoPolicy(docs_only_severities=("P0",)), runs=(cr_p2,))),
+            ("incomplete_files", _mk_snap(incomplete=True, policy=docs_pol, runs=(cr_p2,))),
+            ("count_mismatch", _mk_snap(files_count=2, policy=docs_pol, runs=(cr_p2,))),
+            ("pr_files_mismatch", _mk_snap(pr_files=2, policy=docs_pol, runs=(cr_p2,))),
+            ("non_default_base", _mk_snap(base_ref="release/3.1", policy=docs_pol, runs=(cr_p2,))),
+            ("missing_check_run_head_sha", _mk_snap(policy=docs_pol, runs=({k: v for k, v in cr_p2.items() if k != "head_sha"},))),
+            ("empty_check_run_head_sha", _mk_snap(policy=docs_pol, runs=({**cr_p2, "head_sha": ""},))),
+            ("waived_mixed_missing_head_sha", _mk_snap(policy=docs_pol, runs=({k: v for k, v in cr_p1.items() if k != "head_sha"},), comments=(waive_p1,))),
+            ("waived_mixed_empty_head_sha", _mk_snap(policy=docs_pol, runs=({**cr_p1, "head_sha": ""},), comments=(waive_p1,))),
+            ("truncated_findings", _mk_snap(policy=docs_pol, runs=(cr_trunc,))),
+            ("missing_findings_table", _mk_snap(policy=docs_pol, runs=(cr_no_text,))),
+            ("malformed_p3_only", _mk_snap(policy=docs_pol, runs=(cr_p3,))),
+            ("stale_before_base_change", _mk_snap(policy=docs_pol, runs=(cr_p2,), latest_base_change_at="2026-12-14T00:06:00Z")),
+            ("failing_commit_status", _mk_snap(policy=docs_pol, runs=(cr_p2,), statuses=({"context": "code-mower/audit/codex", "state": "failure", "creator": {"login": "trusted-auditor[bot]"}},))),
+            ("direct_bogus_policy", _mk_snap(policy=policy_parity.RepoPolicy(docs_only_severities=("P0",)), runs=(cr_p2,))),
         ):
             with self.subTest(case=label):
                 self.assertEqual(ev(snap).reasons, ("audit_blocked",))
-        self.assertEqual(ev(_mk_snap(files=("docs/guide.md",), policy=docs_pol, runs=(cr_p2,)), protected_path_prefixes=("docs/guide.md",)).reasons, ("audit_blocked",))
+        self.assertEqual(ev(_mk_snap(policy=docs_pol, runs=(cr_p2,)), protected_path_prefixes=("docs/guide.md",)).reasons, ("audit_blocked",))
 
         fid_p3 = "codex:" + "9" * 20
         pub_p2_c, pub_p2_r, _ = _make_pub_comment(repo_id=101, repo="acme/widget", pr_number=10, head_sha=HEAD, lane="codex", verdict="BLOCKED", run_id=601, comment_id=961, created_at=1_797_206_640, findings=p2_only, delta_envelope={"schema_version": "code_mower.deltaEnvelope.v1", "lane": "codex", "head_sha": HEAD, "base_sha": "e" * 40, "verdict": "BLOCKED", "policy_digest": "a" * 64, "blocker_severities": ["P0", "P1", "P2"], "finding_ids": [FID_A], "findings_complete": True, "created_at": "2026-12-14T00:00:00Z"})
         pub_p3id_c, pub_p3id_r, _ = _make_pub_comment(repo_id=101, repo="acme/widget", pr_number=10, head_sha=HEAD, lane="codex", verdict="BLOCKED", run_id=603, comment_id=963, created_at=1_797_206_640, findings=[*p2_only, {"finding_id": fid_p3, "severity": "P3", "file": "docs/guide.md", "line": 2, "title": "Explicit delta P3 blocker"}], delta_envelope={"schema_version": "code_mower.deltaEnvelope.v1", "lane": "codex", "head_sha": HEAD, "base_sha": "e" * 40, "verdict": "BLOCKED", "policy_digest": "a" * 64, "blocker_severities": ["P0", "P1", "P2"], "finding_ids": [FID_A, fid_p3], "findings_complete": True, "created_at": "2026-12-14T00:00:00Z"})
         pub_p1d_c, pub_p1d_r, _ = _make_pub_comment(repo_id=101, repo="acme/widget", pr_number=10, head_sha=HEAD, lane="codex", verdict="BLOCKED", run_id=602, comment_id=962, created_at=1_797_206_640, findings=p1_and_p2, delta_envelope={"schema_version": "code_mower.deltaEnvelope.v1", "lane": "codex", "head_sha": HEAD, "base_sha": "e" * 40, "verdict": "BLOCKED", "policy_digest": "a" * 64, "blocker_severities": ["P0", "P1", "P2"], "finding_ids": [FID_B, FID_A], "findings_complete": True, "created_at": "2026-12-14T00:00:00Z"})
         waive_p3 = _dec(911, "triage-bot", {"id": "D-P3", "scope": "finding", "finding_id": fid_p3, "by": "owner", "head_sha": HEAD})
-        self.assertEqual((ev(_mk_snap(files=("docs/guide.md",), policy=docs_pol, comments=(pub_p2_c,), pub_runs={601: pub_p2_r})).state, ev(_mk_snap(files=("docs/guide.md", "src/app.py"), policy=docs_pol, comments=(pub_p2_c,), pub_runs={601: pub_p2_r})).reasons, ev(_mk_snap(files=("docs/guide.md",), policy=docs_pol, comments=(pub_p1d_c,), pub_runs={602: pub_p1d_r})).reasons, ev(_mk_snap(files=("docs/guide.md",), policy=docs_pol, comments=(pub_p1d_c, waive_p1), pub_runs={602: pub_p1d_r})).state, ev(_mk_snap(files=("docs/guide.md",), policy=docs_pol, comments=(pub_p3id_c,), pub_runs={603: pub_p3id_r})).reasons, ev(_mk_snap(files=("docs/guide.md",), policy=docs_pol, comments=(pub_p3id_c, waive_p3), pub_runs={603: pub_p3id_r})).state), ("success", ("audit_blocked",), ("audit_blocked",), "success", ("audit_blocked",), "success"))
+        self.assertEqual((ev(_mk_snap(policy=docs_pol, comments=(pub_p2_c,), pub_runs={601: pub_p2_r})).state, ev(_mk_snap(files=(_doc_file("docs/guide.md"), _doc_file("src/app.py")), policy=docs_pol, comments=(pub_p2_c,), pub_runs={601: pub_p2_r})).reasons, ev(_mk_snap(policy=docs_pol, comments=(pub_p1d_c,), pub_runs={602: pub_p1d_r})).reasons, ev(_mk_snap(policy=docs_pol, comments=(pub_p1d_c, waive_p1), pub_runs={602: pub_p1d_r})).state, ev(_mk_snap(policy=docs_pol, comments=(pub_p3id_c,), pub_runs={603: pub_p3id_r})).reasons, ev(_mk_snap(policy=docs_pol, comments=(pub_p3id_c, waive_p3), pub_runs={603: pub_p3id_r})).state), ("success", ("audit_blocked",), ("audit_blocked",), "success", ("audit_blocked",), "success"))
+
+        # 7. Private repo Reconciler fetches timeline for docs-only blocked checks so base_ref_changed blocks stale pre-change audits.
+        srv = _PolicyFakeServer(profile_name="active", allow_actions_read=False)
+        srv.set_pr("acme/widget", 10, head_sha=HEAD, labels=("builder:antigravity", "needs-codex-audit", "codex-audit-blocked"), repo_private=True)
+        srv.files[("acme/widget", 10)] = [{"filename": "docs/guide.md", "status": "modified", "additions": 2, "deletions": 1}]
+        srv.set_checks("acme/widget", HEAD, [CI_OK, cr_p2])
+        srv.timelines[("acme/widget", 10)] = [{"event": "base_ref_changed", "created_at": "2026-12-14T00:06:00Z"}]
+        cli = GitHubAppClient(InstallationTokenProvider(_make_config(profile_name="active", repos=("acme/widget",), allow_actions_read=False, app_slug="code-mower-app"), transport=srv.auth_transport, signer=_dummy_signer, clock=srv.clock), transport=srv.api_transport, clock=srv.clock, sleep=srv.clock.sleep)
+        rec = Reconciler(cli, clock=srv.clock, trusted_audit_app_slugs=("code-mower-app",), repo_policies={"acme/widget": docs_pol})
+        v_stale = rec.reconcile_pr("acme/widget", 10).verdict
+        srv.set_checks("acme/widget", HEAD, [CI_OK, _mk_cr(findings=p2_only, ts="2026-12-14T00:07:00Z")])
+        v_fresh = rec.reconcile_pr("acme/widget", 10).verdict
+        self.assertEqual((v_stale.reasons, v_fresh.state), (("audit_blocked",), "success"))
 
 
 if __name__ == "__main__":

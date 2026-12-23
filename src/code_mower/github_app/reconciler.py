@@ -1435,7 +1435,7 @@ def extract_exact_head_audit_verdicts(
     for lane, (_key, mapped, run) in latest_check_by_lane.items():
         if mapped == "blocked" and str(run.get("status") or "").lower() == "completed" and str(run.get("conclusion") or "").lower() == "failure" and (
             policy_parity.is_blocked_check_run_waived(run, lane=lane, pr_number=snapshot.pr_number, head_sha=target_sha, decision_records=decision_records, norm_lane=_normalize_audit_product_lane, latest_base_change_at=snapshot.latest_base_change_at, blocker_severities=blk_sevs)
-            or policy_parity.is_blocked_check_run_advisory_only(run, lane=lane, pr_number=snapshot.pr_number, norm_lane=_normalize_audit_product_lane, latest_base_change_at=snapshot.latest_base_change_at, base_blocker_severities=base_blk_sevs, effective_blocker_severities=blk_sevs)
+            or policy_parity.is_blocked_check_run_advisory_only(run, lane=lane, pr_number=snapshot.pr_number, head_sha=target_sha, norm_lane=_normalize_audit_product_lane, latest_base_change_at=snapshot.latest_base_change_at, base_blocker_severities=base_blk_sevs, effective_blocker_severities=blk_sevs)
         ):
             mapped = "pass"
         verdicts[lane] = _merge_lane_state(verdicts.get(lane), mapped)
@@ -1474,8 +1474,8 @@ def extract_exact_head_audit_verdicts(
         created_at = marker.get("created_at") if type(marker.get("created_at")) is int else 0
         sort_key = (created_at, comment_id, index)
         waived = verdict_val == "BLOCKED" and (
-            policy_parity.is_blocked_publication_waived(comment, marker, lane=raw_lane, decision_records=decision_records, latest_base_change_at=snapshot.latest_base_change_at, blocker_severities=blk_sevs, base_blocker_severities=base_blk_sevs)
-            or policy_parity.is_blocked_publication_advisory_only(comment, marker, lane=raw_lane, latest_base_change_at=snapshot.latest_base_change_at, base_blocker_severities=base_blk_sevs, effective_blocker_severities=blk_sevs)
+            policy_parity.is_blocked_publication_waived(comment, marker, lane=raw_lane, decision_records=decision_records, latest_base_change_at=snapshot.latest_base_change_at, blocker_severities=blk_sevs, base_blocker_severities=base_blk_sevs, head_sha=target_sha)
+            or policy_parity.is_blocked_publication_advisory_only(comment, marker, lane=raw_lane, head_sha=target_sha, latest_base_change_at=snapshot.latest_base_change_at, base_blocker_severities=base_blk_sevs, effective_blocker_severities=blk_sevs)
         )
         mapped = "pass" if (verdict_val == "PASS" or waived) else "blocked"
         prev = latest_comment_by_lane.get(lane)
@@ -3177,7 +3177,7 @@ class Reconciler:
                 parsed_files.append(
                     ChangedFileMetadata(
                         filename=str(item["filename"]),
-                        status=str(item.get("status") or "modified").strip().lower(),
+                        status=item["status"].strip().lower() if isinstance(item.get("status"), str) else "",
                         additions=additions if type(additions) is int and additions >= 0 else 0,
                         deletions=deletions if type(deletions) is int and deletions >= 0 else 0,
                         previous_filename=previous_filename,
@@ -3465,6 +3465,16 @@ class Reconciler:
                     if pln not in latest_pub_v or psk >= latest_pub_v[pln][0]: latest_pub_v[pln] = (psk, pv, pf[:2] == (0, 0) and pf[2] > 0)  # noqa: E701
         hard_blk = any(s != "success" for s in st_by_ctx.values()) or (not has_dec_c and (any(_is_hard_cr(ln, r) for (_s, ln), (_k, r) in head_cr_map.items()) or any(v == "BLOCKED" and not p2_only for _k, v, p2_only in latest_pub_v.values())))
         has_blocked_cr, has_blocked_pub_c = bool(head_cr_map and not hard_blk and any(_is_p2_cr(ln, r) for (_s, ln), (_k, r) in head_cr_map.items())), bool(not hard_blk and any(v == "BLOCKED" and p2_only for _k, v, p2_only in latest_pub_v.values()))
+        needs_docs_only_tl = bool(
+            repo_policy is not None and repo_policy.docs_only_severities is not None
+            and not changed_files_incomplete and changed_files and default_branch and base_branch == default_branch
+            and (docs_tl_paths := policy_parity._snapshot_docs_only_paths(PullRequestSnapshot(repo=slug, repo_id=repo_id, pr_number=pr_number, head_sha=head_sha, state="open", draft=False, author=pr_author, labels=(), head_ref="", base_ref=base_branch, updated_at="", default_branch=default_branch, changed_files=changed_files, changed_files_incomplete=changed_files_incomplete, changed_files_count=declared_changed_files, pr_changed_files=declared_changed_files))) is not None
+            and policy_parity.is_strictly_docs_only_pr(docs_tl_paths, protected_paths=tuple(dict.fromkeys((*DEFAULT_PROTECTED_PATH_PREFIXES, *repo_policy.protected_paths))))
+            and (
+                (is_trusted_cr is not None and any(str(r.get("status") or "").lower() == "completed" and str(r.get("conclusion") or "").lower() == "failure" for (_s, _ln), (_k, r) in policy_parity._latest_trusted_check_runs(check_runs, target_sha=head_sha, is_trusted_check_run=is_trusted_cr, norm_lane=_normalize_audit_product_lane, expected_pr_number=pr_number).items()))
+                or (self._client.actions_read_enabled and repo_id is not None and any(isinstance(c, Mapping) and str(((c.get("user") or {}).get("login")) or "").strip().lower() == "github-actions[bot]" and (pb := _parse_publication_comment_binding(c, repo_id=repo_id, pr_number=pr_number, head_sha=head_sha)) is not None and str(pb[0].get("verdict") or "").strip().upper() == "BLOCKED" for c in comments))
+            )
+        )
         timeline: Sequence[Mapping[str, Any]] = ()
         if self._gate_override_label and any(lbl.strip().lower() == self._gate_override_label for lbl in labels):
             if not eff_owners:
@@ -3476,7 +3486,7 @@ class Reconciler:
                         owner_approved = True
                 else:
                     invalid_gate_override_reason = "gate_override_invalid_or_stale"
-        elif has_blocked_cr or has_blocked_pub_c or has_dec_c or any(str(((c.get("user") or {}).get("login")) or "").strip().lower() in {a for raw in (*self._trusted_audit_creators, getattr(self._client, "status_creator_login", None) or "", *eff_owners) if (a := str(raw).strip().lower()) and a not in policy_parity._FORBIDDEN_GRAD_AUTHORS} and policy_parity.p2_cap.P2_CAP_GRADUATION_MARKER_PREFIX in str(c.get("body") or "") for c in comments if isinstance(c, Mapping)):
+        elif has_blocked_cr or has_blocked_pub_c or has_dec_c or needs_docs_only_tl or any(str(((c.get("user") or {}).get("login")) or "").strip().lower() in {a for raw in (*self._trusted_audit_creators, getattr(self._client, "status_creator_login", None) or "", *eff_owners) if (a := str(raw).strip().lower()) and a not in policy_parity._FORBIDDEN_GRAD_AUTHORS} and policy_parity.p2_cap.P2_CAP_GRADUATION_MARKER_PREFIX in str(c.get("body") or "") for c in comments if isinstance(c, Mapping)):
             timeline = self._client.list_issue_timeline(slug, pr_number)
         latest_base_change_at = policy_parity.latest_base_change_timestamp(timeline)
         if (has_blocked_cr or has_blocked_pub_c) and has_dec_c:
@@ -3819,7 +3829,7 @@ class Reconciler:
             sl, cl = validate_trusted_audit_identities(trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators)
             pa = str(snap.author or "").strip().lower()
             itcr = (lambda r: _is_trusted_audit_check_run(r, pr_author=pa, trusted_creators_lower=cl, trusted_app_slugs_lower=sl)) if sl else None
-            bsevs = policy_parity.effective_snapshot_blocker_severities(snap, _snapshot_changed_paths(snap))
+            bsevs = policy_parity.effective_snapshot_blocker_severities(snap, _snapshot_changed_paths(snap), protected_paths=tuple(dict.fromkeys((*DEFAULT_PROTECTED_PATH_PREFIXES, *snap.repo_policy.protected_paths))))
             _, _, p2e, pbl = policy_parity.collect_publication_signals(snap, trusted_audit_authors=DEFAULT_TRUSTED_AUDIT_AUTHORS, exact_head_verdicts=ehv, collect_p2_history=True, parse_binding=_parse_publication_comment_binding, is_attested=_is_publication_comment_attested, norm_lane=_normalize_audit_product_lane, allow_solo_owner_self=_has_recognized_agent_builder_provenance(snap.labels), repo_owner=slug.split("/", 1)[0].lower() if "/" in slug else "", is_trusted_check_run=itcr, blocker_severities=bsevs)
             blk_lanes = sorted(ln for ln, st in ehv.items() if st == "blocked")
             if any(_excl(ln) for ln in blk_lanes): return None  # noqa: E701

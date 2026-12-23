@@ -17,7 +17,7 @@ RepoPolicy = make_dataclass("RepoPolicy", [("p2_round_limit", int | None, None),
     ("pr_ops_config", Mapping[str, Any] | None, None), ("auto_approve", cm_auto_approve.AutoApprovePolicy | None, None),
     ("max_pr_lines", int | None, None), ("max_pr_files", int | None, None),
     ("auto_merge", AutoMergePolicy, AutoMergePolicy()), ("blocker_severities", tuple[str, ...], cm_config.VALID_BLOCKER_SEVERITIES), ("docs_only_severities", tuple[str, ...] | None, None), ("policy_profile", str | None, None), ("p2_followup_issue", str | int | None, None)], frozen=True)
-_ROOT_EXACT_DOCS = frozenset({"LICENSE", "NOTICE"})
+_ROOT_EXACT_DOCS, _DOCS_ONLY_ALLOWED_STATUSES = frozenset({"LICENSE", "NOTICE"}), frozenset({"added", "modified"})
 _PR_SIZE_KEYS, _PR_SIZE_TARGETS = ("max_pr_lines", "max_pr_files"), frozenset({"pr_size", "pr-size", "pr_size_exceeded", "max_pr_lines", "max_pr_files"})
 _AUDIT_CHECK_PREFIX, _MAX_CHECK_RUN_HINT_CHARS = "code-mower/audit/", 200
 _CHECK_RUN_TITLE_RE = re.compile(r"^PR #(?P<pr>[1-9][0-9]{0,9}) (?P<lane>[a-z0-9][a-z0-9_-]{0,31}) audit - (?P<verdict>pass|blocked)$")
@@ -299,12 +299,12 @@ def _env_created_at_ok(marker: Mapping[str, Any], body: str, latest_base_change_
         return len(p := tok.split(".", 1)) == 2 and hashlib.sha256(raw := base64.urlsafe_b64decode(p[0] + "=" * (-len(p[0]) % 4))).hexdigest() == p[1] and isinstance(pl := _strict_json_obj(raw.decode("utf-8")), Mapping) and _after_base_change({"created_at": str(pl.get("created_at") or "")}, latest_base_change_at)
     except (ValueError, UnicodeError):
         return False
-def is_blocked_publication_waived(comment: Mapping[str, Any], marker: Mapping[str, Any], *, lane: str, decision_records: Sequence[cm_decisions.DecisionRecord], latest_base_change_at: str = "", blocker_severities: Sequence[str] | frozenset[str] = cm_config.VALID_BLOCKER_SEVERITIES, base_blocker_severities: Sequence[str] | frozenset[str] | None = None) -> bool:
+def is_blocked_publication_waived(comment: Mapping[str, Any], marker: Mapping[str, Any], *, lane: str, decision_records: Sequence[cm_decisions.DecisionRecord], latest_base_change_at: str = "", blocker_severities: Sequence[str] | frozenset[str] = cm_config.VALID_BLOCKER_SEVERITIES, base_blocker_severities: Sequence[str] | frozenset[str] | None = None, head_sha: str = "") -> bool:
     if not (decision_records and _after_base_change(comment, latest_base_change_at) and _after_base_change({"created_at": utc_iso_from_epoch(marker.get("created_at"))}, latest_base_change_at) and _env_created_at_ok(marker, body := str(comment.get("body") or ""), latest_base_change_at)):
         return False
     blk_sevs = frozenset(blocker_severities)
     if base_blocker_severities is not None and cm_config.MANDATORY_BLOCKER_SEVERITIES.issubset(blk_sevs) and blk_sevs < (base_sevs := frozenset(base_blocker_severities)):
-        if ("delta_envelope" in marker or audit_publication.DELTA_ENVELOPE_MARKER_RE.search(body)) and (rem := _parse_blocked_publication_findings(comment, marker, lane=lane, latest_base_change_at=latest_base_change_at, base_sevs=base_sevs, eff_sevs=blk_sevs)) is not None:
+        if ("delta_envelope" in marker or audit_publication.DELTA_ENVELOPE_MARKER_RE.search(body)) and (rem := _parse_blocked_publication_findings(comment, marker, lane=lane, latest_base_change_at=latest_base_change_at, base_sevs=base_sevs, eff_sevs=blk_sevs, head_sha=head_sha)) is not None:
             return bool(rem) and all(cm_decisions.decision_for_finding(f, decision_records) is not None for f in rem)
         if "delta_envelope" in marker or audit_publication.DELTA_ENVELOPE_MARKER_RE.search(body):
             return False
@@ -520,10 +520,9 @@ def _p2_counts_from_rows(rows: Sequence[Mapping[str, Any]]) -> tuple[int, int, i
     p0, p1, p2i = sum(r["severity"] == "P0" for r in rows), sum(r["severity"] == "P1" for r in rows), [r for r in rows if r["severity"] == "P2"]
     return _FAIL_CLOSED_FINDINGS if (p0, p1, len(p2i)) == (0, 0, 0) else (p0, p1, len(p2i), tuple(r["finding_id"] for r in p2i), tuple((r["finding_id"], r["file"]) for r in p2i), tuple((r["finding_id"], r["title"]) for r in p2i))
 def is_blocked_check_run_waived(run: Mapping[str, Any], *, lane: str, pr_number: int, head_sha: str, decision_records: Sequence[cm_decisions.DecisionRecord], norm_lane: Callable[[str], str], latest_base_change_at: str = "", blocker_severities: Sequence[str] | frozenset[str] = cm_config.VALID_BLOCKER_SEVERITIES) -> bool:
-    blk_sevs = frozenset(blocker_severities)
-    if not decision_records or not _valid_check_run_ts(run) or not _check_run_after_base_change(run, latest_base_change_at) or (rows := parse_check_run_findings(run, expected_lane=lane, expected_pr_number=pr_number, norm_lane=norm_lane, blocker_severities=blk_sevs)) is None: return False  # noqa: E701
-    target = str(head_sha or "").strip().lower()
-    blockers = [cm_decisions.AuditFinding(severity=r["severity"], title=r["title"], location=f"{r['file']}:{r['line']}" if r["line"] >= 1 else r["file"], detail="", lane=lane, finding_id=r["finding_id"], title_is_sanitized=True, blocking=True, head_sha=target if _FULL_SHA_RE.fullmatch(target) else "") for r in rows if r["severity"] in blk_sevs]
+    blk_sevs, target = frozenset(blocker_severities), str(head_sha or "").strip().lower()
+    if not decision_records or not _FULL_SHA_RE.fullmatch(target) or not _exact_sha(run.get("head_sha"), target) or not _valid_check_run_ts(run) or not _check_run_after_base_change(run, latest_base_change_at) or (rows := parse_check_run_findings(run, expected_lane=lane, expected_pr_number=pr_number, norm_lane=norm_lane, blocker_severities=blk_sevs)) is None: return False  # noqa: E701
+    blockers = [cm_decisions.AuditFinding(severity=r["severity"], title=r["title"], location=f"{r['file']}:{r['line']}" if r["line"] >= 1 else r["file"], detail="", lane=lane, finding_id=r["finding_id"], title_is_sanitized=True, blocking=True, head_sha=target) for r in rows if r["severity"] in blk_sevs]
     return bool(blockers) and all(cm_decisions.decision_for_finding(f, decision_records) is not None for f in blockers)
 def _expand_cross_pr_audit_check_runs(client: Any, slug: str, sha: str, runs: Sequence[Mapping[str, Any]], *, pr_number: int, is_trusted_check_run: Callable[[Mapping[str, Any]], bool] | None, norm_lane: Callable[[str], str], raise_on_error: bool = False) -> tuple[tuple[Mapping[str, Any], ...], bool]:
     if is_trusted_check_run is None or not (colliding := {name for r in runs if isinstance(r, Mapping) and (name := str(r.get("name") or "").strip()).startswith(_AUDIT_CHECK_PREFIX) and is_trusted_check_run(r) and norm_lane(name[len(_AUDIT_CHECK_PREFIX):]) and isinstance(out := r.get("output"), Mapping) and (tm := _CHECK_RUN_TITLE_RE.fullmatch(str(out.get("title") or ""))) is not None and int(tm.group("pr")) != pr_number}): return tuple(runs), True  # noqa: E701
@@ -675,7 +674,7 @@ def _is_safe_repo_path(path: str) -> bool:
 
 
 def is_docs_only_path(path: str) -> bool:
-    """Fail-closed docs-only path classifier matching `scripts/classify_ci_scope.py`."""
+    """Fail-closed docs-only path allowlist (matching `scripts/classify_ci_scope.py` paths; metadata-only PR files API carries no git mode)."""
     if not _is_safe_repo_path(path):
         return False
     parts = path.split("/")
@@ -703,14 +702,37 @@ def is_strictly_docs_only_pr(changed_paths: Sequence[str] | None, *, protected_p
     return crit is None or crit.profile.name != "regulated"
 
 
+def _snapshot_docs_only_paths(snapshot: Any) -> tuple[str, ...] | None:
+    raw_files = getattr(snapshot, "changed_files", None)
+    if raw_files is None or not raw_files or getattr(snapshot, "changed_files_incomplete", False) or getattr(snapshot, "changed_files_count", None) not in (None, len(raw_files)) or getattr(snapshot, "pr_changed_files", None) not in (None, len(raw_files)):
+        return None
+    paths: list[str] = []
+    for raw in raw_files:
+        if isinstance(raw, Mapping):
+            fn, st, prev = raw.get("filename"), raw.get("status"), raw.get("previous_filename")
+        elif hasattr(raw, "filename") and hasattr(raw, "status"):
+            fn, st, prev = raw.filename, raw.status, getattr(raw, "previous_filename", None)
+        elif isinstance(raw, tuple) and len(raw) >= 2:
+            fn, st, prev = raw[0], raw[1], (raw[4] if len(raw) > 4 else None)
+        else:
+            return None
+        if type(fn) is not str or type(st) is not str or st.strip().lower() not in _DOCS_ONLY_ALLOWED_STATUSES or prev is not None:
+            return None
+        paths.append(fn)
+    return tuple(paths)
+
+
 def is_blocked_check_run_advisory_only(
-    run: Mapping[str, Any], *, lane: str, pr_number: int, norm_lane: Callable[[str], str],
+    run: Mapping[str, Any], *, lane: str, pr_number: int, head_sha: str, norm_lane: Callable[[str], str],
     latest_base_change_at: str = "",
     base_blocker_severities: Sequence[str] | frozenset[str] = cm_config.VALID_BLOCKER_SEVERITIES,
     effective_blocker_severities: Sequence[str] | frozenset[str] = cm_config.VALID_BLOCKER_SEVERITIES,
 ) -> bool:
-    """Return True iff a complete, non-truncated blocked Check Run has zero findings in `effective_blocker_severities`."""
+    """Return True iff a complete, non-truncated exact-HEAD blocked Check Run has zero findings in `effective_blocker_severities`."""
     base_sevs, eff_sevs = frozenset(base_blocker_severities), frozenset(effective_blocker_severities)
+    target = str(head_sha or "").strip().lower()
+    if not _FULL_SHA_RE.fullmatch(target) or not _exact_sha(run.get("head_sha"), target):
+        return False
     if not cm_config.MANDATORY_BLOCKER_SEVERITIES.issubset(eff_sevs) or eff_sevs >= base_sevs:
         return False
     if not _valid_check_run_ts(run) or not _check_run_after_base_change(run, latest_base_change_at):
@@ -721,7 +743,7 @@ def is_blocked_check_run_advisory_only(
 
 def _parse_blocked_publication_findings(
     comment: Mapping[str, Any], marker: Mapping[str, Any], *, lane: str,
-    latest_base_change_at: str, base_sevs: frozenset[str], eff_sevs: frozenset[str],
+    latest_base_change_at: str, base_sevs: frozenset[str], eff_sevs: frozenset[str], head_sha: str = "",
 ) -> tuple[cm_decisions.AuditFinding, ...] | None:
     """Strictly parse a complete blocked publication comment and return findings still blocking under `eff_sevs`."""
     body = str(comment.get("body") or "")
@@ -732,6 +754,8 @@ def _parse_blocked_publication_findings(
         return None
     exp_ln = cm_decisions._normalized_lane(lane)
     if pl.get("schema") != cm_decisions.AUDIT_PUBLICATION_SCHEMA or pl.get("verdict") != "BLOCKED" or not (p_ln := cm_decisions._normalized_lane(str(pl.get("lane") or ""))) or (exp_ln and p_ln != exp_ln) or not isinstance(raw_f := pl.get("findings"), list) or not raw_f or pl.get("findings_truncated") is not False or ("findings_total" in pl and (isinstance(pl["findings_total"], bool) or not isinstance(pl["findings_total"], int) or pl["findings_total"] != len(raw_f))) or ((p_sha := str(pl.get("head_sha_start") or "").strip().lower()) and (p_end := str(pl.get("head_sha_end") or "").strip().lower()) and p_end != p_sha):
+        return None
+    if head_sha and (not _FULL_SHA_RE.fullmatch(target := str(head_sha).strip().lower()) or not (_exact_sha(pl.get("head_sha_start"), target) and _exact_sha(pl.get("head_sha_end"), target))):
         return None
     em = audit_publication.DELTA_ENVELOPE_MARKER_RE.findall(body)
     if len(em) > 1 or ("delta_envelope" in pl and em and em[0] != pl["delta_envelope"]):
@@ -759,7 +783,7 @@ def _parse_blocked_publication_findings(
 
 
 def is_blocked_publication_advisory_only(
-    comment: Mapping[str, Any], marker: Mapping[str, Any], *, lane: str,
+    comment: Mapping[str, Any], marker: Mapping[str, Any], *, lane: str, head_sha: str = "",
     latest_base_change_at: str = "",
     base_blocker_severities: Sequence[str] | frozenset[str] = cm_config.VALID_BLOCKER_SEVERITIES,
     effective_blocker_severities: Sequence[str] | frozenset[str] = cm_config.VALID_BLOCKER_SEVERITIES,
@@ -768,7 +792,7 @@ def is_blocked_publication_advisory_only(
     base_sevs, eff_sevs = frozenset(base_blocker_severities), frozenset(effective_blocker_severities)
     if not cm_config.MANDATORY_BLOCKER_SEVERITIES.issubset(eff_sevs) or eff_sevs >= base_sevs:
         return False
-    rem = _parse_blocked_publication_findings(comment, marker, lane=lane, latest_base_change_at=latest_base_change_at, base_sevs=base_sevs, eff_sevs=eff_sevs)
+    rem = _parse_blocked_publication_findings(comment, marker, lane=lane, latest_base_change_at=latest_base_change_at, base_sevs=base_sevs, eff_sevs=eff_sevs, head_sha=head_sha)
     return rem is not None and not rem
 
 
@@ -780,8 +804,8 @@ def effective_snapshot_blocker_severities(snapshot: Any, changed_paths: Sequence
     if snapshot.changed_files_incomplete or changed_paths is None or not snapshot.default_branch or snapshot.base_ref != snapshot.default_branch:
         return cm_config.VALID_BLOCKER_SEVERITIES
     if policy.docs_only_severities is not None:
-        docs_set, base_set = frozenset(policy.docs_only_severities), frozenset(base)
-        if cm_config.MANDATORY_BLOCKER_SEVERITIES.issubset(docs_set) and docs_set.issubset(base_set) and is_strictly_docs_only_pr(changed_paths, protected_paths=(*policy.protected_paths, *protected_paths)):
+        docs_set, base_set, docs_paths = frozenset(policy.docs_only_severities), frozenset(base), _snapshot_docs_only_paths(snapshot)
+        if docs_paths is not None and tuple(changed_paths) == docs_paths and cm_config.MANDATORY_BLOCKER_SEVERITIES.issubset(docs_set) and docs_set.issubset(base_set) and is_strictly_docs_only_pr(docs_paths, protected_paths=(*policy.protected_paths, *protected_paths)):
             return tuple(s for s in cm_config.VALID_BLOCKER_SEVERITIES if s in docs_set)
     if "P2" in base:
         return cm_config.VALID_BLOCKER_SEVERITIES
@@ -799,7 +823,7 @@ def collect_publication_signals(snapshot: Any, *, trusted_audit_authors: frozens
         if str(((c.get("user") or {}).get("login")) or "").strip().lower() == "github-actions[bot]" and "github-actions[bot]" in trusted_lower and (parsed := parse_binding(c, repo_id=snapshot.repo_id, pr_number=snapshot.pr_number, head_sha=None if collect_p2_history else target_sha)) is not None:
             marker, run_id, comment_id, _ = parsed
             if is_attested(snapshot, body=(body := str(c.get("body") or "")), run_id=run_id, comment_id=comment_id, target_head_sha=(rsha := str(marker.get("head_sha_start") or "").lower())) and (lane := norm_lane(raw_lane := str(marker.get("lane") or ""))) and (vval := str(marker.get("verdict") or "").strip().upper()) in {"PASS", "BLOCKED"}:
-                c_waived = rsha == target_sha and vval == "BLOCKED" and (is_blocked_publication_waived(c, marker, lane=raw_lane, decision_records=decision_records, latest_base_change_at=snapshot.latest_base_change_at, blocker_severities=blk_sevs, base_blocker_severities=base_blk_sevs) or is_blocked_publication_advisory_only(c, marker, lane=raw_lane, latest_base_change_at=snapshot.latest_base_change_at, base_blocker_severities=base_blk_sevs, effective_blocker_severities=blk_sevs))
+                c_waived = rsha == target_sha and vval == "BLOCKED" and (is_blocked_publication_waived(c, marker, lane=raw_lane, decision_records=decision_records, latest_base_change_at=snapshot.latest_base_change_at, blocker_severities=blk_sevs, base_blocker_severities=base_blk_sevs, head_sha=target_sha) or is_blocked_publication_advisory_only(c, marker, lane=raw_lane, head_sha=target_sha, latest_base_change_at=snapshot.latest_base_change_at, base_blocker_severities=base_blk_sevs, effective_blocker_severities=blk_sevs))
                 sk = (marker.get("created_at") if type(marker.get("created_at")) is int else 0, comment_id, idx)
                 if collect_p2_history and _after_base_change(c, snapshot.latest_base_change_at) and _after_base_change({"created_at": (ts := utc_iso_from_epoch(marker.get("created_at"), str(c.get("created_at") or "")))}, snapshot.latest_base_change_at):
                     if (rsha, lane) not in comment_slots or sk >= comment_slots[(rsha, lane)][0]:
@@ -826,7 +850,7 @@ def collect_publication_signals(snapshot: Any, *, trusted_audit_authors: frozens
         for (rsha, lane), ((_st, rid, idx), run) in (*cr_hist.items(), *cr_head.items()):
             is_fail, ts = (str(run.get("status") or "").lower() == "completed" and str(run.get("conclusion") or "").lower() == "failure"), _valid_check_run_ts(run)
             if rsha == target_sha and is_fail:
-                if is_blocked_check_run_waived(run, lane=lane, pr_number=snapshot.pr_number, head_sha=target_sha, decision_records=decision_records, norm_lane=norm_lane, latest_base_change_at=snapshot.latest_base_change_at, blocker_severities=blk_sevs) or is_blocked_check_run_advisory_only(run, lane=lane, pr_number=snapshot.pr_number, norm_lane=norm_lane, latest_base_change_at=snapshot.latest_base_change_at, base_blocker_severities=base_blk_sevs, effective_blocker_severities=blk_sevs):
+                if is_blocked_check_run_waived(run, lane=lane, pr_number=snapshot.pr_number, head_sha=target_sha, decision_records=decision_records, norm_lane=norm_lane, latest_base_change_at=snapshot.latest_base_change_at, blocker_severities=blk_sevs) or is_blocked_check_run_advisory_only(run, lane=lane, pr_number=snapshot.pr_number, head_sha=target_sha, norm_lane=norm_lane, latest_base_change_at=snapshot.latest_base_change_at, base_blocker_severities=base_blk_sevs, effective_blocker_severities=blk_sevs):
                     if exact_head_verdicts.get(lane) == "pass":
                         waived_lanes.add(lane)
                         if collect_p2_history and ts: _append_cr_p2(rsha, lane, "pass", (0, 0, 0, (), (), ()), ts, rid, idx)  # noqa: E701
