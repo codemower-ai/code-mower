@@ -294,7 +294,7 @@ _DIRECT_AUDIT_MODULES = frozenset({"codex_audit_pr", "claude_audit_pr", "antigra
 _LEGACY_AUDIT_SCRIPT_NAMES = frozenset({f"run_{m}.sh" for m in _DIRECT_AUDIT_MODULES} | {f"{m}.py" for m in _DIRECT_AUDIT_MODULES} | {"run_antigravity_audit_pr.sh", "run_code_mower_gate.sh", "antigravity_shadow_helper.py"})
 _SHELL_LEAD_KEYWORDS = frozenset({"!", "{", "if", "then", "elif", "else", "do", "time", "exec", "command", "nohup"})
 _SHELL_ASSIGN_RE, _STANDALONE_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*="), re.compile(r"^CODE_MOWER_STANDALONE_[A-Z0-9_]*=")
-_ARRAY_LHS_RE, _REDIR_OP_RE = re.compile(r"(?:^|[ \t])[A-Za-z_][A-Za-z0-9_]*\+?=\Z"), re.compile(r"^(?:[0-9]+|&)?(?:>>?|<<-?|<<<|<>|[<>]&)(.*)\Z")
+_ARRAY_LHS_RE, _REDIR_OP_RE = re.compile(r"(?:^|[ \t])[A-Za-z_][A-Za-z0-9_]*\+?=\Z"), re.compile(r"^(?:[0-9]+|&)?(?:>>?|<<-?|<<<|<>|[<>]&)\Z")
 _PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?\Z")
 _INLINE_STANDALONE_ASSIGN_RE = re.compile(r"(?m)(?:^|[;&|])[ \t]*(?:(?:export|env)[ \t]+)?(?:[A-Za-z_][A-Za-z0-9_]*=[^\s;&|]+[ \t]+)*CODE_MOWER_STANDALONE_[A-Z0-9_]*=")
 _POLICY_YAML_ERR_MAP = (("anchors and aliases", "YAML anchors/aliases are not allowed"), ("explicit yaml tag", "explicit YAML tags are not allowed"), ("duplicate yaml key", "duplicate YAML mapping key"), ("mapping key must be a scalar", "YAML mapping keys must be strings"), ("exceeds maximum allowed size", "exceeds maximum allowed size"))
@@ -344,30 +344,49 @@ def _is_direct_audit_cli(args: Sequence[str]) -> bool:
     return (len(args) >= 2 and args[1].lower() == "audit") if sub == "local-llm" else (sub in _DIRECT_AUDIT_SUBCOMMANDS)
 
 
+def _tokenize_segment(seg: str) -> list[str]:
+    lx = shlex.shlex(seg, posix=True, punctuation_chars="<>")
+    lx.whitespace_split, lx.commenters = True, ""
+    return list(lx)
+
+
 def _strip_redirections(tokens: Sequence[str]) -> list[str]:
     out, i, n = [], 0, len(tokens)
     while i < n:
-        if m := _REDIR_OP_RE.match(tokens[i]):
-            i += 1 if m.group(1) else 2
+        tok = tokens[i]
+        if tok.isdigit() and i + 1 < n and _REDIR_OP_RE.match(tokens[i + 1]):
+            i += 3
+        elif _REDIR_OP_RE.match(tok):
+            i += 2
         else:
-            out.append(tokens[i])
+            out.append(tok)
             i += 1
     return out
 
 
 def _is_shell_heredoc_cmd(seg_text: str) -> bool:
-    try: toks = _strip_redirections(shlex.split(seg_text, posix=True))  # noqa: E701
+    try: toks = _strip_redirections(_tokenize_segment(seg_text))  # noqa: E701
     except ValueError: toks = _strip_redirections(seg_text.split())  # noqa: E701
     i, n = 0, len(toks)
     while i < n and toks[i] in _SHELL_LEAD_KEYWORDS: i += 1  # noqa: E701
     if i < n and _tok_basename(toks[i]) == "env":
         i += 1
         while i < n and toks[i].startswith("-"):
-            opt = toks[i]
-            i += 2 if opt in {"-u", "-C"} else 1
+            opt = toks[i]; i += 2 if opt in {"-u", "-C"} else 1  # noqa: E702
             if opt == "--": break  # noqa: E701
     while i < n and _SHELL_ASSIGN_RE.match(toks[i]): i += 1  # noqa: E701
-    return i < n and _tok_basename(toks[i]) in {"sh", "bash", "zsh", "dash"}
+    if i >= n or _tok_basename(toks[i]) not in {"sh", "bash", "zsh", "dash"}:
+        return False
+    j, saw_s = i + 1, False
+    while j < n and toks[j].startswith(("-", "+")):
+        opt = toks[j]
+        if opt == "--": j += 1; break  # noqa: E701, E702
+        if opt in {"-o", "+o"}: j += 2; continue  # noqa: E701, E702
+        if opt.startswith("-") and not opt.startswith("--"):
+            if "c" in opt[1:]: return False  # noqa: E701
+            if "s" in opt[1:]: saw_s = True  # noqa: E701
+        j += 1
+    return saw_s or j >= n
 
 
 def _mask_gha_exprs(text: str) -> str:
@@ -444,8 +463,11 @@ def _split_shell_segments(run_s: str, *, _hd_depth: int = 0) -> list[str]:
     pstack: list[str] = []
     cmd_stack: list[tuple[list[str], bool]] = []
     in_sq = in_dq = False
+    cur_is_shell: bool | None = None
 
     def _flush() -> None:
+        nonlocal cur_is_shell
+        cur_is_shell = None
         if cur:
             if s := "".join(cur).strip(): segs.append(s)  # noqa: E701
             cur.clear()
@@ -455,18 +477,20 @@ def _split_shell_segments(run_s: str, *, _hd_depth: int = 0) -> list[str]:
 
     for raw in text.split("\n"):
         if heredocs:
-            delim, strip_tabs, is_exec, quoted, exec_body = heredocs[0]
+            delim, strip_tabs, is_exec, quoted, hd_body = heredocs[0]
             if (raw.lstrip("\t") if strip_tabs else raw) == delim:
                 heredocs.pop(0)
-                if is_exec and exec_body and _hd_depth < 2:
-                    segs.extend(_split_shell_segments("\n".join(exec_body), _hd_depth=_hd_depth + 1))
+                if hd_body and _hd_depth < 2:
+                    joined = "\n".join(hd_body)
+                    if is_exec: segs.extend(_split_shell_segments(joined, _hd_depth=_hd_depth + 1))  # noqa: E701
+                    elif not quoted:
+                        for sub in _extract_unquoted_heredoc_cmdsubs(joined):
+                            segs.extend(_split_shell_segments(sub, _hd_depth=_hd_depth + 1))
                 continue
-            if is_exec: exec_body.append(raw)  # noqa: E701
-            elif not quoted and _hd_depth < 2:
-                for sub in _extract_unquoted_heredoc_cmdsubs(raw):
-                    segs.extend(_split_shell_segments(sub, _hd_depth=_hd_depth + 1))
+            if is_exec or not quoted: hd_body.append(raw)  # noqa: E701
             continue
         esc, line_cont, i, n = False, False, 0, len(raw)
+        line_pipes_shell: bool | None = None
         while i < n:
             ch = raw[i]
             if esc:
@@ -481,14 +505,14 @@ def _split_shell_segments(run_s: str, *, _hd_depth: int = 0) -> list[str]:
                     _flush(); pstack.pop(); cur, in_dq = cmd_stack.pop()  # noqa: E702
                 else:
                     if not _in_arr(): cur.append("__SUB__")  # noqa: E701
-                    cmd_stack.append((cur, in_dq)); cur, in_dq = [], False; pstack.append("bt")  # noqa: E702
+                    cmd_stack.append((cur, in_dq)); cur, in_dq, cur_is_shell = [], False, None; pstack.append("bt")  # noqa: E702
             elif not in_sq and ch == "$" and i + 1 < n and raw[i + 1] == "(":
                 if i + 2 < n and raw[i + 2] == "(":
                     if not in_dq: pstack.extend(("arith", "arith"))  # noqa: E701
                     if not _in_arr(): cur.append("((" if not in_dq else "$((")  # noqa: E701
                     i += 3; continue  # noqa: E702
                 if not _in_arr(): cur.append("__SUB__")  # noqa: E701
-                cmd_stack.append((cur, in_dq)); cur, in_dq = [], False; pstack.append("cmdsub")  # noqa: E702
+                cmd_stack.append((cur, in_dq)); cur, in_dq, cur_is_shell = [], False, None; pstack.append("cmdsub")  # noqa: E702
                 i += 2; continue  # noqa: E702
             elif ch == "'" and not in_dq:
                 in_sq = not in_sq
@@ -523,12 +547,15 @@ def _split_shell_segments(run_s: str, *, _hd_depth: int = 0) -> list[str]:
                     if i + 2 < n and raw[i + 2] == "<": cur.append("<<<"); i += 3; continue  # noqa: E701, E702
                     j = i + 2; strip_tabs = j < n and raw[j] == "-"; j += 1 if strip_tabs else 0  # noqa: E702
                     while j < n and raw[j] in " \t": j += 1  # noqa: E701
+                    delim_slice = raw[j : j + 256]
                     try:
-                        lx = shlex.shlex(raw[j:], posix=True, punctuation_chars=";&|()<>"); lx.whitespace_split, lx.commenters = True, ""; delim = lx.get_token()  # noqa: E702
-                        lxr = shlex.shlex(raw[j:], posix=False, punctuation_chars=";&|()<>"); lxr.whitespace_split, lxr.commenters = True, ""; raw_d = lxr.get_token() or ""  # noqa: E702
+                        lx = shlex.shlex(delim_slice, posix=True, punctuation_chars=";&|()<>"); lx.whitespace_split, lx.commenters = True, ""; delim = lx.get_token()  # noqa: E702
+                        lxr = shlex.shlex(delim_slice, posix=False, punctuation_chars=";&|()<>"); lxr.whitespace_split, lxr.commenters = True, ""; raw_d = lxr.get_token() or ""  # noqa: E702
                     except ValueError: delim, raw_d = None, ""  # noqa: E701
                     if delim and not all(c in ";&|()<>" for c in delim):
-                        heredocs.append((delim, strip_tabs, _is_shell_heredoc_cmd("".join(cur)) or _heredoc_pipes_to_shell(raw[j:]), any(c in raw_d for c in ("'", '"', "\\")), []))
+                        if line_pipes_shell is None: line_pipes_shell = _heredoc_pipes_to_shell(raw[j:])  # noqa: E701
+                        if cur_is_shell is None: cur_is_shell = _is_shell_heredoc_cmd("".join(cur))  # noqa: E701
+                        heredocs.append((delim, strip_tabs, cur_is_shell or line_pipes_shell, any(c in raw_d for c in ("'", '"', "\\")), []))
                     cur.append(raw[i:j]); i = j; continue  # noqa: E702
                 else: cur.append(ch)  # noqa: E701
             else:
@@ -540,9 +567,13 @@ def _split_shell_segments(run_s: str, *, _hd_depth: int = 0) -> list[str]:
     _flush()
     while cmd_stack:
         cur, _ = cmd_stack.pop(); _flush()  # noqa: E702
-    for _, _, is_exec, _, exec_body in heredocs:
-        if is_exec and exec_body and _hd_depth < 2:
-            segs.extend(_split_shell_segments("\n".join(exec_body), _hd_depth=_hd_depth + 1))
+    for _, _, is_exec, quoted, hd_body in heredocs:
+        if hd_body and _hd_depth < 2:
+            joined = "\n".join(hd_body)
+            if is_exec: segs.extend(_split_shell_segments(joined, _hd_depth=_hd_depth + 1))  # noqa: E701
+            elif not quoted:
+                for sub in _extract_unquoted_heredoc_cmdsubs(joined):
+                    segs.extend(_split_shell_segments(sub, _hd_depth=_hd_depth + 1))
     return segs
 
 
@@ -616,7 +647,7 @@ def _segment_has_cm_invocation(seg: Sequence[str], *, _depth: int = 0) -> bool:
 def _run_has_legacy_cm_cmd(run_s: str, *, _depth: int = 0) -> bool:
     for seg in _split_shell_segments(run_s):
         try:
-            tokens = shlex.split(seg, posix=True)
+            tokens = _tokenize_segment(seg)
         except ValueError:
             if _INLINE_STANDALONE_ASSIGN_RE.search(seg):
                 return True
