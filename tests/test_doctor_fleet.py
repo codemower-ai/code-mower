@@ -957,6 +957,11 @@ class DoctorFleetTests(unittest.TestCase):
             'sh -ec "CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh"',
             "CODE_MOWER_STANDALONE_ARGS=(a b)",
             "args=($(code-mower codex-audit --pr 1))",
+            'echo "$(code-mower codex-audit --pr 1)"',
+            "PR=$(git rev-parse HEAD) code-mower codex-audit --pr 1",
+            "cat <<'EOF' | bash\ncode-mower codex-audit --pr 1\nEOF",
+            "cat <<EOF | sed 's/a|b/c/' | sh -eu\nCODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh\nEOF",
+            'echo "$((1 << 2))" && code-mower codex-audit --pr 1',
             "cd subdir && export CODE_MOWER_STANDALONE_REF=v2.2.0",
             "false || env FOO=1 CODE_MOWER_STANDALONE_PATH=/opt/cm ./run.sh",
             "echo hi | CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh",
@@ -1000,6 +1005,11 @@ class DoctorFleetTests(unittest.TestCase):
             'args=(foo code-mower codex-audit --pr 1)\necho "${args[@]}"',
             'cmds=(\n  code-mower\n  codex-audit\n)\nnpm test',
             'bash -c "echo ok"',
+            "echo $(date) code-mower codex-audit --pr 1",
+            "echo '$(code-mower codex-audit --pr 1)'",
+            'echo "\\$(code-mower codex-audit --pr 1)"',
+            "cat <<'EOF' | grep foo\ncode-mower codex-audit --pr 1\nEOF",
+            "cat <<'EOF' || bash\ncode-mower codex-audit --pr 1\nEOF",
         ):
             self.assertFalse(doctor_fleet._workflow_has_cm_invocation(_wf(negative)), negative)
         t0 = time.monotonic()

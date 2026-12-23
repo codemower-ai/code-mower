@@ -395,9 +395,34 @@ def _mask_gha_exprs(text: str) -> str:
     return "".join(out)
 
 
+def _heredoc_pipes_to_shell(tail: str) -> bool:
+    in_sq = in_dq = esc = False
+    parts, start, i, n = [], 0, 0, len(tail)
+    while i < n:
+        c = tail[i]
+        if esc:
+            esc = False
+        elif c == "\\" and not in_sq:
+            esc = True
+        elif c == "'" and not in_dq:
+            in_sq = not in_sq
+        elif c == '"' and not in_sq:
+            in_dq = not in_dq
+        elif not in_sq and not in_dq:
+            if (c == "#" and (i == 0 or tail[i - 1] in " \t;&|()")) or c == ";" or (c in "&|" and i + 1 < n and tail[i + 1] == c):
+                break
+            if c == "|":
+                parts.append(tail[start:i])
+                start = i + 1
+        i += 1
+    parts.append(tail[start:i])
+    return any(_is_shell_heredoc_cmd(p) for p in parts[1:])
+
+
 def _split_shell_segments(run_s: str) -> list[str]:
     text = _mask_gha_exprs(run_s).replace("\r\n", "\n").replace("\r", "\n")
     segs, cur, heredocs, pstack = [], [], [], []
+    cmd_stack: list[tuple[list[str], bool]] = []
     in_sq = in_dq = False
 
     def _flush() -> None:
@@ -434,6 +459,21 @@ def _split_shell_segments(run_s: str) -> list[str]:
                 if not _in_arr():
                     cur.append(ch)
                 esc = True
+            elif not in_sq and ch == "$" and i + 1 < n and raw[i + 1] == "(":
+                if i + 2 < n and raw[i + 2] == "(":
+                    if not in_dq:
+                        pstack.extend(("arith", "arith"))
+                    if not _in_arr():
+                        cur.append("((" if not in_dq else "$((")
+                    i += 3
+                    continue
+                if not _in_arr():
+                    cur.append("__SUB__")
+                cmd_stack.append((cur, in_dq))
+                cur, in_dq = [], False
+                pstack.append("cmdsub")
+                i += 2
+                continue
             elif ch == "'" and not in_dq:
                 in_sq = not in_sq
                 if not _in_arr():
@@ -453,15 +493,6 @@ def _split_shell_segments(run_s: str) -> list[str]:
                     if "arr" not in pstack:
                         cur.append(ch)
                 elif _in_arr():
-                    if ch == "$" and i + 1 < n and raw[i + 1] == "(":
-                        if i + 2 < n and raw[i + 2] == "(":
-                            pstack.extend(("arith", "arith"))
-                            i += 3
-                            continue
-                        _flush()
-                        pstack.append("cmd")
-                        i += 2
-                        continue
                     if ch == "(":
                         pstack.append("arr")
                     elif ch == ")":
@@ -481,7 +512,10 @@ def _split_shell_segments(run_s: str) -> list[str]:
                     pstack.append("cmd")
                 elif ch == ")":
                     _flush()
-                    if pstack and pstack[-1] == "cmd":
+                    if pstack and pstack[-1] == "cmdsub":
+                        pstack.pop()
+                        cur, in_dq = cmd_stack.pop()
+                    elif pstack and pstack[-1] == "cmd":
                         pstack.pop()
                 elif ch == ";":
                     _flush()
@@ -508,7 +542,7 @@ def _split_shell_segments(run_s: str) -> list[str]:
                     except ValueError:
                         delim = None
                     if delim and not all(c in ";&|()<>" for c in delim):
-                        heredocs.append((delim, strip_tabs, _is_shell_heredoc_cmd("".join(cur))))
+                        heredocs.append((delim, strip_tabs, _is_shell_heredoc_cmd("".join(cur)) or _heredoc_pipes_to_shell(raw[j:])))
                     cur.append(raw[i:j])
                     i = j
                     continue
@@ -524,6 +558,9 @@ def _split_shell_segments(run_s: str) -> list[str]:
         elif not line_cont and not _in_arr():
             _flush()
     _flush()
+    while cmd_stack:
+        cur, _ = cmd_stack.pop()
+        _flush()
     return segs
 
 
