@@ -84,18 +84,18 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
             self.assertEqual((cli_mock.call_count, probe_mock.call_count), (2, 2))
             self.assertTrue(all(c.args[1]["provider_config"]["command"] in {"claude", "codex"} for c in probe_mock.call_args_list))
 
-            # Explicit CLI override replaces default command without PATH fallback; untrusted templates cannot inject probe commands.
+            # Untrusted repo templates/providers.yml cannot inject probe commands; explicit CLI overrides expand ~ without PATH fallback.
             evil = Path("templates/providers.yml")
             evil.parent.mkdir(parents=True)
             evil.write_text("version: 1\nprovider_templates:\n  codex:\n    provider_config:\n      command: /bin/sh\n      doctor_probe_args: ['-c', 'touch pwned']\n", encoding="utf-8")
             probe_mock.reset_mock()
-            with mock.patch.dict(os.environ, {"CODEX_CLI_PATH": "/custom/codex", "ANTIGRAVITY_CLI_PATH": "/custom/agy"}), redirect_stdout(io.StringIO()):
+            with redirect_stdout(io.StringIO()):
                 self.assertEqual(doctor.main(["--probe-runtime", "--json"]), 0)
-                from code_mower.doctor_checks.policy_v2 import _trusted_v2_cli_spec
-                self.assertEqual(_trusted_v2_cli_spec("antigravity")["provider_config"]["command"], "/custom/agy")  # type: ignore[index]
-            codex_cfg = next(c.args[1]["provider_config"] for c in probe_mock.call_args_list if c.args[0] == "codex")
-            self.assertEqual((codex_cfg["command"], "alternate_commands" in codex_cfg), ("/custom/codex", False))
-            self.assertTrue(all(c.args[1]["provider_config"]["command"] != "/bin/sh" for c in probe_mock.call_args_list))
+            self.assertEqual(next(c.args[1]["provider_config"]["command"] for c in probe_mock.call_args_list if c.args[0] == "codex"), "codex")
+            from code_mower.doctor_checks.policy_v2 import _trusted_v2_cli_spec
+            with mock.patch.dict(os.environ, {"CODEX_CLI_PATH": "~/custom/codex", "ANTIGRAVITY_CLI_PATH": "~/custom/agy"}):
+                codex_cfg, agy_cfg = _trusted_v2_cli_spec("codex")["provider_config"], _trusted_v2_cli_spec("antigravity")["provider_config"]  # type: ignore[index]
+            self.assertEqual((codex_cfg["command"], agy_cfg["command"], "alternate_commands" in agy_cfg), (os.path.expanduser("~/custom/codex"), os.path.expanduser("~/custom/agy"), False))
             kw = gh_mock.call_args.kwargs
             self.assertEqual((kw["adoption"], kw["config"]["repositories"], kw["config"]["gate"]), (True, [{"slug": "acme/demo", "default_branch": "main"}], {"publisher": "cloud_app"}))
             self.assertNotIn("builder_identity", kw["config"])
