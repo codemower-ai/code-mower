@@ -208,6 +208,13 @@ def sync_railway_credentials(creds: Mapping[str, str], *, project: str, service:
         if proc.returncode != 0: return {**base, "applied": False, "ok": False, "synced_keys": synced_keys, "failed_key": key, "exit_code": proc.returncode, "commands": commands, "error": f"railway variable set failed for {key} (exit {proc.returncode})"}  # noqa: E701
         synced_keys.append(key)
     return {**base, "applied": True, "ok": True, "synced_keys": synced_keys, "commands": commands}
+def _allowed_callback_hosts(bound_port: int) -> frozenset[str]:
+    hosts = {f"127.0.0.1:{bound_port}", f"localhost:{bound_port}"}
+    if bound_port == 80:
+        hosts.update({"127.0.0.1", "localhost"})
+    return frozenset(hosts)
+def _is_allowed_callback_host(host_headers: Sequence[str] | None, bound_port: int) -> bool:
+    return bool(host_headers) and len(host_headers) == 1 and host_headers[0].strip().lower() in _allowed_callback_hosts(bound_port)
 def _await_manifest_callback(*, port: int, name: str, webhook_url: str, org: str | None, state: str, profile: str, allow_checks_write: bool, allow_actions_read: bool, allow_contents_read: bool, allow_auto_merge: bool, no_browser: bool, timeout: float, open_browser: BrowserFn | None, on_ready: ReadyFn | None) -> tuple[str, dict[str, Any], int]:
     done, lock, result, holder = threading.Event(), threading.Lock(), {}, {"launch_used": False}
     nonce, launch_token, action_url = secrets.token_urlsafe(16), secrets.token_urlsafe(24), build_manifest_action_url(org=org, state=state)
@@ -219,8 +226,7 @@ def _await_manifest_callback(*, port: int, name: str, webhook_url: str, org: str
             for k, v in (("Content-Type", ctype), ("Content-Length", str(len(body))), ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"), *(extra or {}).items()): self.send_header(k, v)  # noqa: E701
             self.end_headers(); self.wfile.write(body)  # noqa: E702
         def do_GET(self) -> None:  # noqa: N802
-            host_hdr = (self.headers.get("Host") or "").strip().lower()
-            if host_hdr not in {f"127.0.0.1:{holder['port']}", f"localhost:{holder['port']}"}: return self._send(403, b"Forbidden host.\n", "text/plain; charset=utf-8")  # noqa: E701
+            if not _is_allowed_callback_host(self.headers.get_all("Host"), holder["port"]): return self._send(403, b"Forbidden host.\n", "text/plain; charset=utf-8")  # noqa: E701
             parsed = urlparse.urlsplit(self.path)
             if parsed.path == "/start":
                 toks = urlparse.parse_qs(parsed.query, keep_blank_values=True).get("token") or []
@@ -268,13 +274,24 @@ def _resolve_railway_project_id(*, project: str | None, run: RunFn, env: Mapping
     if proc.returncode != 0: return False, None, f"railway status failed (exit {proc.returncode}); link a project or pass --railway-project"  # noqa: E701
     try: parsed = json.loads(proc.stdout or "")  # noqa: E701
     except ValueError: return False, None, "railway status returned invalid JSON"  # noqa: E701
-    raw_pid = (parsed.get("id") or parsed.get("projectId") or (parsed["project"].get("id") if isinstance(parsed.get("project"), Mapping) else None)) if isinstance(parsed, Mapping) else None
+    nested_pid = parsed["project"].get("id") if (isinstance(parsed, Mapping) and isinstance(parsed.get("project"), Mapping)) else None
+    raw_pids = [v for v in ((parsed.get("id"), parsed.get("projectId"), parsed.get("project_id"), nested_pid) if isinstance(parsed, Mapping) else ()) if v is not None and v != ""]
+    if not raw_pids or any(not isinstance(v, str) for v in raw_pids) or len({v.strip() for v in raw_pids}) > 1:
+        raw_pid = None
+    else:
+        raw_pid = raw_pids[0]
     try: valid_pid = worker_service._validate_railway_name(raw_pid, flag="railway project id") if isinstance(raw_pid, str) else None  # noqa: E701
     except worker_service.WorkerServiceError: valid_pid = None  # noqa: E701
     return (True, valid_pid, None) if valid_pid else (False, None, "railway status returned missing or invalid project id; pass --railway-project")
+def _pick_alias(mapping: Mapping[str, Any], camel: str, snake: str) -> Any:
+    has_c, has_s = (camel in mapping and mapping[camel] is not None), (snake in mapping and mapping[snake] is not None)
+    if has_c and has_s and mapping[camel] != mapping[snake]: return None  # noqa: E701
+    return mapping[camel] if has_c else mapping.get(snake)
 def _is_verified_custom_domain(entry: Mapping[str, Any]) -> bool:
     st = entry.get("status")
-    return isinstance(st, Mapping) and str(st.get("certificateStatus") or "").upper() == "CERTIFICATE_STATUS_TYPE_VALID" and isinstance(recs := st.get("dnsRecords"), list) and bool(recs) and all(isinstance(r, Mapping) and str(r.get("status") or "").upper() == "DNS_RECORD_STATUS_PROPAGATED" for r in recs)
+    if not isinstance(st, Mapping): return False  # noqa: E701
+    cert_status, recs = _pick_alias(st, "certificateStatus", "certificate_status"), _pick_alias(st, "dnsRecords", "dns_records")
+    return isinstance(cert_status, str) and cert_status.strip().upper() == "CERTIFICATE_STATUS_TYPE_VALID" and isinstance(recs, list) and bool(recs) and all(isinstance(r, Mapping) and isinstance(rs := r.get("status"), str) and rs.strip().upper() == "DNS_RECORD_STATUS_PROPAGATED" for r in recs)
 def _verify_railway_domain(webhook_url: str, *, project: str, service: str, environment: str, run: RunFn, env: Mapping[str, str], timeout: float = 15.0) -> tuple[bool, str]:
     expected_host, cmd = (urlparse.urlsplit(webhook_url).hostname or "").strip().lower().rstrip("."), ["railway", "domain", "list", "--project", project, "--service", service, "--environment", environment, "--json"]
     try: proc = run(cmd, shell=False, capture_output=True, text=True, check=False, timeout=timeout, stdin=subprocess.DEVNULL, env=dict(env))  # noqa: E701
@@ -284,9 +301,13 @@ def _verify_railway_domain(webhook_url: str, *, project: str, service: str, envi
     except ValueError: return False, f"railway domain list returned invalid JSON for service {service!r}"  # noqa: E701
     if not isinstance(parsed, Mapping): return False, f"railway domain list returned unexpected JSON for service {service!r}"  # noqa: E701
     hosts: set[str] = set()
-    for key in ("serviceDomains", "customDomains"):
-        if (entries := parsed.get(key)) is not None and not isinstance(entries, list): return False, f"railway domain list returned malformed {key} for service {service!r}"  # noqa: E701
-        hosts.update(d.strip().lower().rstrip(".") for e in (entries or ()) if isinstance(e, Mapping) and (key == "serviceDomains" or _is_verified_custom_domain(e)) and isinstance(d := e.get("domain"), str) and d.strip().rstrip("."))
+    for is_service, camel, snake in ((True, "serviceDomains", "service_domains"), (False, "customDomains", "custom_domains")):
+        c_val, s_val = parsed.get(camel), parsed.get(snake)
+        for key, val in ((camel, c_val), (snake, s_val)):
+            if val is not None and not isinstance(val, list): return False, f"railway domain list returned malformed {key} for service {service!r}"  # noqa: E701
+        if c_val is not None and s_val is not None and c_val != s_val: return False, f"railway domain list returned conflicting {camel}/{snake} for service {service!r}"  # noqa: E701
+        entries = c_val if c_val is not None else s_val
+        hosts.update(d.strip().lower().rstrip(".") for e in (entries or ()) if isinstance(e, Mapping) and (is_service or _is_verified_custom_domain(e)) and isinstance(d := e.get("domain"), str) and d.strip().rstrip("."))
     return (True, expected_host) if expected_host in hosts else (False, f"Railway service {service!r} ({environment!r}) verified domains do not match webhook hostname {expected_host!r}")
 def _railway_list_vars(*, project: str, service: str, environment: str, run: RunFn, env: Mapping[str, str], timeout: float = 15.0) -> tuple[bool, dict[str, str | None], str | None]:
     cmd = ["railway", "variable", "list", "--project", project, "--service", service, "--environment", environment, "--json"]

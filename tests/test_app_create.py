@@ -168,4 +168,56 @@ class AppCreateTests(unittest.TestCase):
                 self.assertEqual((rc_bad, "malformed" in err.getvalue()), (1, True))
                 with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as abbrev_exc: cli.main(["app", "create", "--confirm"])  # noqa: E701
                 self.assertEqual(abbrev_exc.exception.code, 2)
+    def test_port80_default_host_headers_and_snake_case_railway_domains(self) -> None:
+        # Port 80 accepts default Host headers without :80; non-80 ports reject portless Host; duplicate Host rejected.
+        for hdrs in (["127.0.0.1"], ["localhost"], ["127.0.0.1:80"], ["localhost:80"], ["LOCALHOST"]):
+            self.assertTrue(app_create._is_allowed_callback_host(hdrs, 80), hdrs)
+        for hdrs, port in ((["127.0.0.1"], 8080), (["localhost"], 8080), (["127.0.0.1:81"], 80), (["evil.example.com"], 80), (["127.0.0.1", "evil.example.com"], 80), ([], 80), (None, 80)):
+            self.assertFalse(app_create._is_allowed_callback_host(hdrs, port), (hdrs, port))
+        # Verify live callback server rejects portless Host on non-80 ephemeral port and accepts it when bound_port == 80.
+        orig_srv = app_create.ThreadingHTTPServer
+        class _Port80AddrServer(orig_srv):
+            def server_bind(self) -> None:
+                super().server_bind()
+                self._real_port = self.server_address[1]
+                self.server_address = (self.server_address[0], 80)
+        cb_res: dict[str, int] = {}
+        def _drive_port80(start_url: str) -> None:
+            def _run() -> None:
+                real_url = start_url.replace(":80/", f":{srv_ports[0]}/", 1)
+                with urlrequest.urlopen(urlrequest.Request(real_url, headers={"Host": "127.0.0.1"}), timeout=5.0) as r:
+                    cb_res["start"] = int(r.status)
+                    body = r.read().decode("utf-8")
+                m = re.search(r'action="([^"]+)"', body)
+                assert m
+                st = urlparse.parse_qs(urlparse.urlsplit(html.unescape(m.group(1))).query)["state"][0]
+                with urlrequest.urlopen(urlrequest.Request(f"http://127.0.0.1:{srv_ports[0]}/callback?code=p80-code&state={st}", headers={"Host": "localhost"}), timeout=5.0) as r2:
+                    cb_res["cb"] = int(r2.status)
+            threading.Thread(target=_run, daemon=True).start()
+        srv_ports: list[int] = []
+        class _RecordingPort80Server(_Port80AddrServer):
+            def server_bind(self) -> None:
+                super().server_bind()
+                srv_ports.append(self._real_port)
+        with mock.patch.object(app_create, "ThreadingHTTPServer", _RecordingPort80Server):
+            code, _, bport = app_create._await_manifest_callback(port=0, name="Test", webhook_url="https://gate.example.com/webhook", org=None, state="st80", profile="shadow", allow_checks_write=False, allow_actions_read=False, allow_contents_read=False, allow_auto_merge=False, no_browser=True, timeout=5.0, open_browser=None, on_ready=_drive_port80)
+        self.assertEqual((code, bport, cb_res.get("start"), cb_res.get("cb")), ("p80-code", 80, 200, 200))
+        # Railway snake_case domain & project_id responses (service_domains, custom_domains, certificate_status, dns_records) + alias conflict checks.
+        ok_pid, pid, _ = app_create._resolve_railway_project_id(project=None, run=_rw_mock(status_json=json.dumps({"id": "", "project_id": "proj-snake-1"})), env={})
+        self.assertEqual((ok_pid, pid), (True, "proj-snake-1"))
+        self.assertFalse(app_create._resolve_railway_project_id(project=None, run=_rw_mock(status_json=json.dumps({"projectId": "proj-a", "project_id": "proj-b"})), env={})[0])
+        snake_svc = json.dumps({"service_domains": [{"domain": "gate.up.railway.app"}], "custom_domains": []})
+        self.assertEqual(app_create._verify_railway_domain("https://gate.up.railway.app/webhook", project="p", service="s", environment="prod", run=_rw_mock(domains_json=snake_svc), env={}), (True, "gate.up.railway.app"))
+        snake_custom_ok = json.dumps({"service_domains": [], "custom_domains": [{"domain": "gate.example.com", "status": {"certificate_status": "CERTIFICATE_STATUS_TYPE_VALID", "dns_records": [{"status": "DNS_RECORD_STATUS_PROPAGATED"}]}}]})
+        self.assertEqual(app_create._verify_railway_domain("https://gate.example.com/webhook", project="p", service="s", environment="prod", run=_rw_mock(domains_json=snake_custom_ok), env={}), (True, "gate.example.com"))
+        for bad_json in (
+            json.dumps({"service_domains": [], "custom_domains": [{"domain": "gate.example.com", "status": {"certificate_status": "CERTIFICATE_STATUS_TYPE_ISSUING", "dns_records": [{"status": "DNS_RECORD_STATUS_PROPAGATED"}]}}]}),
+            json.dumps({"service_domains": [], "custom_domains": [{"domain": "gate.example.com", "status": {"certificate_status": "CERTIFICATE_STATUS_TYPE_VALID", "dns_records": [{"status": "DNS_RECORD_STATUS_PENDING"}]}}]}),
+            json.dumps({"service_domains": [], "custom_domains": [{"domain": "gate.example.com", "status": {"certificateStatus": "CERTIFICATE_STATUS_TYPE_ISSUING", "certificate_status": "CERTIFICATE_STATUS_TYPE_VALID", "dns_records": [{"status": "DNS_RECORD_STATUS_PROPAGATED"}]}}]}),
+            json.dumps({"serviceDomains": [], "service_domains": [{"domain": "gate.example.com"}]}),
+            json.dumps({"customDomains": [], "custom_domains": [{"domain": "gate.example.com", "status": {"certificate_status": "CERTIFICATE_STATUS_TYPE_VALID", "dns_records": [{"status": "DNS_RECORD_STATUS_PROPAGATED"}]}}]}),
+            json.dumps({"service_domains": "not-a-list"}),
+            json.dumps({"custom_domains": {}}),
+        ):
+            self.assertFalse(app_create._verify_railway_domain("https://gate.example.com/webhook", project="p", service="s", environment="prod", run=_rw_mock(domains_json=bad_json), env={})[0], bad_json)
 if __name__ == "__main__": unittest.main()  # noqa: E701
