@@ -500,6 +500,9 @@ class ChangedFileMetadata:
     deletions: int = _UNSET_LINE_COUNT
     previous_filename: str | None = None
     has_line_counts: bool | None = None
+    mode: str | None = None
+    old_mode: str | None = None
+    new_mode: str | None = None
 
     def __post_init__(self) -> None:
         add_omitted = self.additions is _UNSET_LINE_COUNT
@@ -539,6 +542,9 @@ def _normalize_changed_file_entry(
             deletions=deletions if type(deletions) is int and deletions >= 0 else 0,
             previous_filename=previous_filename,
             has_line_counts=has_counts,
+            mode=entry["mode"] if isinstance(entry.get("mode"), str) else ("" if "mode" in entry and entry["mode"] is not None else None),
+            old_mode=entry["old_mode"] if isinstance(entry.get("old_mode"), str) else ("" if "old_mode" in entry and entry["old_mode"] is not None else None),
+            new_mode=entry["new_mode"] if isinstance(entry.get("new_mode"), str) else ("" if "new_mode" in entry and entry["new_mode"] is not None else None),
         )
     if isinstance(entry, tuple) and len(entry) >= 1:
         filename = str(entry[0] or "").strip()
@@ -3182,6 +3188,9 @@ class Reconciler:
                         deletions=deletions if type(deletions) is int and deletions >= 0 else 0,
                         previous_filename=previous_filename,
                         has_line_counts=has_counts,
+                        mode=item["mode"] if isinstance(item.get("mode"), str) else ("" if "mode" in item and item["mode"] is not None else None),
+                        old_mode=item["old_mode"] if isinstance(item.get("old_mode"), str) else ("" if "old_mode" in item and item["old_mode"] is not None else None),
+                        new_mode=item["new_mode"] if isinstance(item.get("new_mode"), str) else ("" if "new_mode" in item and item["new_mode"] is not None else None),
                     )
                 )
             # Fail closed when PR changed_files count is missing/invalid, exceeds GitHub's

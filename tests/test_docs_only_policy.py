@@ -32,11 +32,11 @@ def _mk_cr(*, pr: int = 10, sha: str = HEAD, lane: str = "codex", verdict: str =
     return {**pl, "id": cid, "app": {"slug": "code-mower-app"}, "started_at": ts, "completed_at": ts}
 
 
-def _doc_file(path: str, status: str = "modified") -> dict[str, Any]:
-    return {"filename": path, "status": status}
+def _doc_file(path: str, status: str = "modified", *, additions: int = 2, deletions: int = 1, **extra: Any) -> dict[str, Any]:
+    return {"filename": path, "status": status, "additions": additions, "deletions": deletions, **extra}
 
 
-def _mk_snap(*, files: tuple[Any, ...] | None = ({"filename": "docs/guide.md", "status": "modified"},), incomplete: bool = False, files_count: int | None = None, pr_files: int | None = None, base_ref: str = "main", default_branch: str = "main", policy: policy_parity.RepoPolicy | None = None, labels: tuple[str, ...] = ("builder:antigravity", "needs-codex-audit", "codex-audit-blocked"), runs: tuple[dict[str, Any], ...] = (), statuses: tuple[dict[str, Any], ...] = (), comments: tuple[dict[str, Any], ...] = (), pub_runs: dict[int, dict[str, Any]] | None = None, latest_base_change_at: str = "") -> PullRequestSnapshot:
+def _mk_snap(*, files: tuple[Any, ...] | None = ({"filename": "docs/guide.md", "status": "modified", "additions": 2, "deletions": 1},), incomplete: bool = False, files_count: int | None = None, pr_files: int | None = None, base_ref: str = "main", default_branch: str = "main", policy: policy_parity.RepoPolicy | None = None, labels: tuple[str, ...] = ("builder:antigravity", "needs-codex-audit", "codex-audit-blocked"), runs: tuple[dict[str, Any], ...] = (), statuses: tuple[dict[str, Any], ...] = (), comments: tuple[dict[str, Any], ...] = (), pub_runs: dict[int, dict[str, Any]] | None = None, latest_base_change_at: str = "") -> PullRequestSnapshot:
     return PullRequestSnapshot(repo="acme/widget", repo_id=101, pr_number=10, head_sha=HEAD, state="open", draft=False, author="builder-bot", labels=labels, head_ref="antigravity/docs-update", base_ref=base_ref, updated_at="2026-12-14T00:00:00Z", default_branch=default_branch, changed_files=files, changed_files_incomplete=incomplete, changed_files_count=files_count, pr_changed_files=pr_files, check_runs=(CI_OK, *runs), commit_statuses=statuses, comments=comments, publication_runs=pub_runs or {}, actions_read_enabled=bool(pub_runs), decision_authorities=("triage-bot",), owner_logins=("repo-owner",), repo_policy=policy, latest_base_change_at=latest_base_change_at)
 
 
@@ -124,6 +124,10 @@ class DocsOnlyBlockingPolicyTests(unittest.TestCase):
             ("mixed_code", _mk_snap(files=(_doc_file("docs/guide.md"), _doc_file("src/app.py")), policy=docs_pol, runs=(cr_p2,))),
             ("protected_doc", _mk_snap(files=(_doc_file("docs/security/runbook.md"),), policy=docs_pol, runs=(cr_p2,))),
             ("removed_doc", _mk_snap(files=(_doc_file("docs/guide.md", "removed"),), policy=docs_pol, runs=(cr_p2,))),
+            ("mode_only_doc", _mk_snap(files=(_doc_file("docs/guide.md", additions=0, deletions=0),), policy=docs_pol, runs=(cr_p2,))),
+            ("missing_line_counts_doc", _mk_snap(files=({"filename": "docs/guide.md", "status": "modified"},), policy=docs_pol, runs=(cr_p2,))),
+            ("symlink_mode_doc", _mk_snap(files=(_doc_file("docs/guide.md", "added", mode="120000"),), policy=docs_pol, runs=(cr_p2,))),
+            ("exec_mode_doc", _mk_snap(files=(_doc_file("docs/guide.md", "added", new_mode="100755"),), policy=docs_pol, runs=(cr_p2,))),
             ("renamed_doc", _mk_snap(files=({"filename": "docs/new.md", "status": "renamed", "previous_filename": "docs/old.md"},), policy=docs_pol, runs=(cr_p2,))),
             ("copied_doc", _mk_snap(files=({"filename": "docs/copy.md", "status": "copied", "previous_filename": "docs/orig.md"},), policy=docs_pol, runs=(cr_p2,))),
             ("missing_status", _mk_snap(files=({"filename": "docs/guide.md"},), policy=docs_pol, runs=(cr_p2,))),

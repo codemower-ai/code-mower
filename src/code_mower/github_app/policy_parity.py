@@ -708,20 +708,39 @@ def is_strictly_docs_only_pr(changed_paths: Sequence[str] | None, *, protected_p
 
 
 def _snapshot_docs_only_paths(snapshot: Any) -> tuple[str, ...] | None:
+    # Cloud Gate is strictly zero-content-read (ADR #1146): GitHub's /pulls/{n}/files
+    # metadata API omits git file modes, so reject mode-only/binary changes (0 line
+    # changes) and any explicit non-100644 mode metadata; full git-tree mode checks
+    # remain enforced by CI (`classify_ci_scope.py`) and P0/P1 audits (always blocking).
     raw_files = getattr(snapshot, "changed_files", None)
     if raw_files is None or not raw_files or getattr(snapshot, "changed_files_incomplete", False) or getattr(snapshot, "changed_files_count", None) not in (None, len(raw_files)) or getattr(snapshot, "pr_changed_files", None) not in (None, len(raw_files)):
         return None
     paths: list[str] = []
     for raw in raw_files:
+        mode = old_mode = new_mode = None
+        has_pos_lines = False
         if isinstance(raw, Mapping):
             fn, st, prev = raw.get("filename"), raw.get("status"), raw.get("previous_filename")
+            mode, old_mode, new_mode = raw.get("mode"), raw.get("old_mode"), raw.get("new_mode")
+            add, dele, chg = raw.get("additions"), raw.get("deletions"), raw.get("changes")
+            has_pos_lines = type(add) is int and type(dele) is int and add >= 0 and dele >= 0 and (add + dele) > 0 and (chg is None or (type(chg) is int and chg == add + dele))
         elif hasattr(raw, "filename") and hasattr(raw, "status"):
             fn, st, prev = raw.filename, raw.status, getattr(raw, "previous_filename", None)
-        elif isinstance(raw, tuple) and len(raw) >= 2:
+            mode, old_mode, new_mode = getattr(raw, "mode", None), getattr(raw, "old_mode", None), getattr(raw, "new_mode", None)
+            add, dele = getattr(raw, "additions", None), getattr(raw, "deletions", None)
+            has_pos_lines = bool(getattr(raw, "has_line_counts", False)) and type(add) is int and type(dele) is int and add >= 0 and dele >= 0 and (add + dele) > 0
+        elif isinstance(raw, tuple) and len(raw) >= 4:
             fn, st, prev = raw[0], raw[1], (raw[4] if len(raw) > 4 else None)
+            has_pos_lines = type(raw[2]) is int and type(raw[3]) is int and raw[2] >= 0 and raw[3] >= 0 and (raw[2] + raw[3]) > 0
         else:
             return None
-        if type(fn) is not str or type(st) is not str or st.strip().lower() not in _DOCS_ONLY_ALLOWED_STATUSES or prev is not None:
+        norm_st = st.strip().lower() if type(st) is str else ""
+        if (
+            type(fn) is not str or norm_st not in _DOCS_ONLY_ALLOWED_STATUSES or prev is not None or not has_pos_lines
+            or (mode is not None and mode != "100644")
+            or (new_mode is not None and new_mode != "100644")
+            or (old_mode is not None and old_mode != ("000000" if norm_st == "added" else "100644"))
+        ):
             return None
         paths.append(fn)
     return tuple(paths) if len({p.casefold() for p in paths}) == len(paths) else None
