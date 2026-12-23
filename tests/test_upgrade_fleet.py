@@ -18,27 +18,19 @@ REPO, SHA_A, DIGEST = "acme/widget", "a" * 40, "c" * 64
 TOKEN_FIXTURE, HOST_A, HOST_B = "fleet-upgrade-test-token", "worker-a.example.internal", "ops@worker-b.example.internal"
 
 
-def _cp(argv: list[str], rc: int = 0, out: str = "", err: str = "") -> subprocess.CompletedProcess[str]:
-    return subprocess.CompletedProcess(argv, rc, stdout=out, stderr=err)
-
-
-def _status_json(url: str, *, wid: str = "w-1", ver: str = __version__, healthy: bool = True, running: bool = True, cp_ok: bool = True) -> str:
-    return json.dumps({"action": "service.status", "ok": cp_ok, "healthy": healthy, "running": running, "launchctl_checked": True, "control_plane_ok": cp_ok, "control_plane_url": url, "worker_id": wid, "version": ver})
-
-
+def _cp(argv: list[str], rc: int = 0, out: str = "", err: str = "") -> subprocess.CompletedProcess[str]: return subprocess.CompletedProcess(argv, rc, stdout=out, stderr=err)  # noqa: E704
+def _status_json(url: str, *, wid: str = "w-1", ver: str = __version__, healthy: bool = True, running: bool = True, cp_ok: bool = True) -> str: return json.dumps({"action": "service.status", "ok": cp_ok, "healthy": healthy, "running": running, "launchctl_checked": True, "control_plane_ok": cp_ok, "control_plane_url": url, "worker_id": wid, "version": ver})  # noqa: E704
 def _make_reconciler() -> Reconciler:
     cfg = GitHubAppConfig(app_id="123", installation_id=456, private_key_pem="dummy-pem", repository_allowlist=RepositoryAllowlist((REPO,)), profile=get_profile("active_pr_ops"), app_slug="code-mower-gate", allow_checks_write=True)
     auth_body = json.dumps({"token": "ghs_t", "expires_at": "2099-01-01T00:00:00Z", "permissions": {"metadata": "read", "pull_requests": "write", "issues": "write", "statuses": "write", "checks": "write"}}).encode()
     api = lambda m, u, _h, _b, _t: RawHttpResponse(201 if m == "POST" else 200, {}, b'{"id":1}' if m == "POST" else b'{"total_count":0,"check_runs":[]}')  # noqa: E731
     return Reconciler(GitHubAppClient(InstallationTokenProvider(cfg, transport=lambda *_a: RawHttpResponse(201, {}, auth_body), signer=lambda _d: b"sig"), transport=api, allow_checks_write=True), webhook_secret="webhook-secret", trusted_audit_app_slugs=("code-mower-gate",))
 
-
 class UpgradeFleetTests(unittest.TestCase):
     def _start_gate(self, store: GateStateStore) -> int:
         rec = _make_reconciler()
         srv = cli.create_webhook_http_server(rec, host="127.0.0.1", port=0, state_store=store, worker_token=TOKEN_FIXTURE, on_audit_verdict=worker_api.wire_state_store(rec, store, None, trusted_lanes=("codex",)))
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
+        t = threading.Thread(target=srv.serve_forever, daemon=True); t.start()  # noqa: E702
         self.addCleanup(lambda: (srv.shutdown(), srv.server_close(), t.join(timeout=3)))
         return int(srv.server_address[1])
 
@@ -59,15 +51,12 @@ class UpgradeFleetTests(unittest.TestCase):
         with self.assertRaises(upgrade_fleet.FleetUpgradeError): upgrade_fleet.run_fleet_upgrade(apply=True, cloud_gate_url="https://gate.example.com", worker_hosts=[HOST_A], skip_cloud_gate=True, worker_token_stdin=True, stdin=io.StringIO(f"{TOKEN_FIXTURE}\n"), env={})  # noqa: E701
         with tempfile.TemporaryDirectory() as tmp:
             env_f, link_f, empty_f = Path(tmp) / "worker.env", Path(tmp) / "link.env", Path(tmp) / "empty.env"
-            env_f.write_text(f"CODE_MOWER_WORKER_TOKEN={TOKEN_FIXTURE}\n", encoding="utf-8")
-            os.chmod(env_f, 0o644)
+            env_f.write_text(f"CODE_MOWER_WORKER_TOKEN={TOKEN_FIXTURE}\n", encoding="utf-8"); os.chmod(env_f, 0o644)  # noqa: E702
             if os.name == "posix":
                 with self.assertRaises(upgrade_fleet.FleetUpgradeError): upgrade_fleet.run_fleet_upgrade(worker_token_env_file=env_f, env={})  # noqa: E701
-            os.chmod(env_f, 0o600)
-            link_f.symlink_to(env_f)
+            os.chmod(env_f, 0o600); link_f.symlink_to(env_f)  # noqa: E702
             with self.assertRaises(upgrade_fleet.FleetUpgradeError): upgrade_fleet.run_fleet_upgrade(worker_token_env_file=link_f, env={})  # noqa: E701
-            empty_f.write_text("OTHER_KEY=1\n", encoding="utf-8")
-            os.chmod(empty_f, 0o600)
+            empty_f.write_text("OTHER_KEY=1\n", encoding="utf-8"); os.chmod(empty_f, 0o600)  # noqa: E702
             with self.assertRaises(upgrade_fleet.FleetUpgradeError): upgrade_fleet.run_fleet_upgrade(worker_token_env_file=empty_f, env={"CODE_MOWER_WORKER_TOKEN": TOKEN_FIXTURE})  # noqa: E701
 
     def test_dry_run_default_and_unpinned_version_pins_to_cloud_gate(self) -> None:
@@ -80,6 +69,7 @@ class UpgradeFleetTests(unittest.TestCase):
         by_step = {s["step"]: s for s in rep["steps"]}
         self.assertEqual((rc, calls, rep["target_version"], by_step["local_cli"]["target_version"], by_step["workers"]["target_version"]), (0, [("GET", "https://gate.example.com/readyz")], "3.0.0", "3.0.0", "3.0.0"))
         self.assertIn("PATH=", by_step["workers"]["plan"]["hosts"][0]["upgrade_command"][-1])
+        self.assertEqual((by_step["workers"]["plan"]["drain"]["body"]["if_not_draining"], by_step["workers"]["plan"]["resume"]["body"]["expected_requested_by"]), (True, "<run-owner>"))
         self.assertIn("warning", by_step["workers"])
         bad_rep, bad_rc = upgrade_fleet.run_fleet_upgrade(cloud_gate_url="https://gate.example.com", http_request=lambda *_a: (503, b'{"status":"degraded"}', None), env={})
         self.assertEqual((bad_rc, bad_rep["ok"], bad_rep["steps"][1]["status"]), (1, False, "unhealthy"))
@@ -102,15 +92,14 @@ class UpgradeFleetTests(unittest.TestCase):
                     if status_hits[0] == 1:
                         first_wait_poll.set()
                         job_done.wait(timeout=3.0)
+                if m == "POST" and u.endswith("/worker/resume") and res[0] == 200:
+                    store.record_worker_heartbeat("w-1", version=__version__, lanes=["codex"], host="mac-1", now=time.time() + 2.0)
                 return res
-
             def fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
                 seen_cmds.append(list(argv))
                 if argv == ["code-mower", "--version"]: return _cp(argv, 0, f"code-mower {__version__}\n")  # noqa: E701
                 if argv[0] == "ssh" and "service" in argv[-1]: return _cp(argv, 0, _status_json(gate_url, wid="w-1"))  # noqa: E701
-                if argv[0] == "ssh":
-                    store.record_worker_heartbeat("w-1", version=__version__, lanes=["codex"], host="mac-1", now=time.time() + 1.0)
-                    return _cp(argv, 0, json.dumps({"ok": True}))
+                if argv[0] == "ssh": return _cp(argv, 0, json.dumps({"ok": True}))  # noqa: E701
                 return _cp(argv, 0, "ok\n")
 
             def complete_on_signal() -> None:
@@ -198,7 +187,8 @@ class UpgradeFleetTests(unittest.TestCase):
                 if u.endswith("/worker/status"): return 200, json.dumps({"schema": upgrade_fleet.WORKER_STATUS_SCHEMA, "draining": True, "global_draining": True, "in_flight_jobs": 0, "drained": True, "workers": [], "queue": {}}).encode(), None  # noqa: E701
                 return mk_http()(m, u, h, b, t)
             r_no, c_no = upgrade_fleet.run_fleet_upgrade(apply=True, version="3.1.0", cloud_gate_url=url_g, worker_hosts=[HOST_A], worker_token_env_file=env_f, skip_local=True, skip_cloud_gate=True, skip_doctor=True, run=ok_ssh, http_request=no_owner_http, env={})
-            self.assertEqual((c_no, r_no["steps"][2]["status"]), (1, "drain_interrupted"))
+            r_dg, c_dg = upgrade_fleet.run_fleet_upgrade(apply=True, cloud_gate_url=url_g, worker_hosts=[HOST_A], worker_token_env_file=env_f, skip_local=True, skip_doctor=True, run=lambda argv, **_k: _cp(argv, 0, _status_json(url_g, wid="w-1", ver="3.2.0")), http_request=mk_http(), env={})
+            self.assertEqual((c_no, r_no["steps"][2]["status"], c_dg, r_dg["steps"][2]["status"]), (1, "drain_interrupted", 1, "host_pairing_failed"))
             # 4) Malformed resume payload containing bearer token never leaks token; drain timeout still resumes; CLI rejects --fl & bad semver.
             r5, c5 = upgrade_fleet.run_fleet_upgrade(apply=True, version="3.1.0", cloud_gate_url=url_g, worker_hosts=[HOST_A], worker_token_env_file=env_f, skip_local=True, skip_cloud_gate=True, skip_doctor=True, run=ok_ssh, http_request=mk_http(resume_payload=json.dumps({"ok": True, "worker_id": "*", "draining": f"leak-{TOKEN_FIXTURE}"}).encode()), env={})
             self.assertEqual((c5, r5["steps"][2]["status"], r5["steps"][2]["resume"]["draining"]), (1, "resume_failed", None))
