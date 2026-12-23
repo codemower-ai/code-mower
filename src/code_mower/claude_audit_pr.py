@@ -328,6 +328,7 @@ class ClaudeAuditConfig:
     policy_profile: Optional[str] = None
     path_profile_rules: Dict[str, str] = field(default_factory=dict)
     blocker_severities: Optional[frozenset[str]] = None
+    allow_docs_only_narrowing: Optional[bool] = None
     decision_authorities: Tuple[str, ...] = ()
     merge_authority: bool = True
     # When set, `merge_authority` above is only the fail-closed value used until
@@ -1899,6 +1900,7 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
     config = replace(
         config, base_ref=diff_context.fetched_base_ref or config.base_ref
     )
+    allow_docs_only = config.allow_docs_only_narrowing if config.allow_docs_only_narrowing is not None else (config.policy_profile is None and config.blocker_severities is None)
     trusted_blockers, trusted_profile = code_mower_config.load_trusted_audit_policy(local_repo, config.base_ref, _run_git)
     merged_blockers, merged_profile = code_mower_config.merge_trusted_audit_policy(config.blocker_severities, config.policy_profile, trusted_blockers, trusted_profile)
     if merged_blockers != config.blocker_severities or merged_profile != config.policy_profile:
@@ -1952,14 +1954,15 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
         print(f"  policy profile: {policy_res.profile.name} ({policy_res.reason})", file=sys.stderr, flush=True)
     if updated_blockers is not None:
         config = replace(config, blocker_severities=updated_blockers)
-    docs_only_blockers, docs_only_applied = code_mower_config.resolve_docs_only_blocker_severities(
-        local_repo, config.base_ref, head_sha_start, _run_git,
-        effective_blockers=effective_blockers, path_profile_rules=config.path_profile_rules or None,
-    )
-    if docs_only_applied:
-        effective_blockers, effective_policy_profile = docs_only_blockers, None
-        config = replace(config, policy_profile=None, blocker_severities=effective_blockers)
-        print(f"  docs-only blocker policy: {code_mower_config.format_blocker_policy(effective_blockers)}", file=sys.stderr, flush=True)
+    if allow_docs_only:
+        docs_only_blockers, docs_only_applied = code_mower_config.resolve_docs_only_blocker_severities(
+            local_repo, config.base_ref, head_sha_start, _run_git,
+            effective_blockers=effective_blockers, path_profile_rules=config.path_profile_rules or None,
+        )
+        if docs_only_applied:
+            effective_blockers, effective_policy_profile = docs_only_blockers, None
+            config = replace(config, policy_profile=None, blocker_severities=effective_blockers)
+            print(f"  docs-only blocker policy: {code_mower_config.format_blocker_policy(effective_blockers)}", file=sys.stderr, flush=True)
 
     from code_mower.provider_runners.verdict_artifacts import collect_path_roots
     repo_roots = collect_path_roots(local_repo)

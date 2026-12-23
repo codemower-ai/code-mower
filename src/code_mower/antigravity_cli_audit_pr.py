@@ -1195,6 +1195,7 @@ def main(argv: list[str] | None = None) -> int:
         if publication_mode != "none" and resolved_repo_path is None:
             raise ValueError("publishing Antigravity verdicts requires --repo-path or --repo-paths")
         resolved_base_ref, effective_blockers = args.base_ref, None
+        docs_ctx: tuple[str, Any, Any] | None = None
         if resolved_repo_path is not None and not (args.historical_calibration or args.allow_historical_head):
             pr_meta = gemini_cli_audit_pr.fetch_pull_request(args.repo, args.pr, token=token)
             pr_base = pr_meta.get("base") if isinstance(pr_meta, Mapping) else None
@@ -1225,6 +1226,7 @@ def main(argv: list[str] | None = None) -> int:
                 path_rules = cm_policy_profiles.parse_path_profile_rules(raw_rules) if raw_rules else None
                 changed_paths = [p for p in pr_worktree.run_git_text(resolved_repo_path, ["diff", "--no-renames", "--name-only", "-z", f"{verified_base}...HEAD"]).split("\0") if p]
                 _, effective_blockers, _ = cm_config.resolve_live_blocker_policy(t_profile, path_rules, t_blockers, changed_paths)
+                docs_ctx = (verified_base, run_git, path_rules)
         elif resolved_base_ref is None:
             resolved_base_ref = gemini_cli_audit_pr.DEFAULT_BASE_REF
         context_pack_text = "\n\n".join(
@@ -1280,6 +1282,12 @@ def main(argv: list[str] | None = None) -> int:
 
     usable = payload.get("returncode") == 0 and gemini_cli_audit_pr._verdict_is_usable(payload.get("verdict"))
     if publication_mode != "none":
+        if effective_blockers is not None and docs_ctx is not None and resolved_repo_path is not None:
+            from code_mower import config as cm_config
+            effective_blockers, _ = cm_config.resolve_docs_only_blocker_severities(
+                resolved_repo_path, docs_ctx[0], str(payload.get("head_sha") or ""), docs_ctx[1],
+                effective_blockers=effective_blockers, path_profile_rules=docs_ctx[2],
+            )
         actions_run_id = os.environ.get("GITHUB_RUN_ID", "").strip() or None if publication_mode == "direct" else None
         verdict_upper, trailer_text, comment_body = format_antigravity_audit_comment(payload, merge_authority=True, actions_run_id=actions_run_id, blocker_severities=effective_blockers)
         publishable = usable and verdict_upper in ("PASS", "BLOCKED")

@@ -10,8 +10,9 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
-from code_mower import antigravity_cli_audit_pr, codex_audit_pr, config as cm_config, policy_profiles, policy_spec, preflight
+from code_mower import antigravity_cli_audit_pr, codex_audit_pr, config as cm_config, policy_profiles, policy_spec, preflight, worker
 from code_mower.github_app import policy_parity
 
 _POLICY_DOCS_P0_P1 = """\
@@ -188,6 +189,27 @@ class DocsOnlyVerdictAndPreflightTests(unittest.TestCase):
             _git(repo, "commit", "-m", "add code\n\nCODE_MOWER_BUILDER:antigravity")
             rep_code = preflight.run_preflight(repo_root=repo, base_ref=base_sha, builder="antigravity", lane="codex", runner=_runner("P2"))
             self.assertEqual((rep_code["fail_on"], rep_code["verdict"]), ("P2", "blocked"))
+
+    def test_worker_passes_docs_only_flag_and_narrows_antigravity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base_sha = _init_repo(tmp, policy_text=_POLICY_DOCS_P0_P1)
+            (repo / "docs" / "guide.md").write_text("updated\n", encoding="utf-8")
+            _git(repo, "add", "docs/guide.md")
+            _git(repo, "commit", "-m", "docs edit")
+            head_sha = _git(repo, "rev-parse", "HEAD")
+            meta = {"base": {"ref": "main", "sha": base_sha, "repo": {"default_branch": "main"}}, "head": {"sha": head_sha}}
+            captured: list[Any] = []
+            def _fake_codex(cfg: Any, r: str, n: int) -> Any:
+                captured.append(cfg)
+                return type("_R", (), {"repo": r, "pr_number": n, "head_sha_start": head_sha, "head_sha_end": head_sha, "verdict": "PASS", "parsed": None})()
+            def _fake_agy(**_kw: Any) -> dict[str, Any]:
+                return {"repo": "acme/demo", "pr_number": 9, "head_sha": head_sha, "head_sha_end": head_sha, "returncode": 0, "diagnostics": {"diff_truncated": False}, "verdict": {"verdict": "blocked", "summary": "p2", "findings": [{"severity": "P2", "file": "docs/guide.md", "line": 1, "title": "nit"}], "parse_failed": False}}
+            out_codex, out_agy = Path(tmp) / "codex.json", Path(tmp) / "agy.json"
+            with mock.patch("code_mower.provider_runners.github_pr.fetch_pull_request", return_value=meta), mock.patch("code_mower.provider_runners.github_pr.fetch_branch_head_sha", return_value=base_sha), mock.patch("code_mower.provider_runners.pr_worktree.fetch_base_ref_sha", return_value=base_sha), mock.patch.object(codex_audit_pr, "audit_pr", side_effect=_fake_codex), mock.patch.object(antigravity_cli_audit_pr, "run_antigravity_cli_audit", side_effect=_fake_agy):
+                self.assertEqual(worker._exec_lane_job_with_token("codex", token="tok-123", gh_cfg=None, repo="acme/demo", pr_number=9, head_sha=head_sha, repo_path=repo, verdict_out=out_codex), 0)
+                self.assertEqual(worker._exec_lane_job_with_token("antigravity", token="tok-123", gh_cfg=None, repo="acme/demo", pr_number=9, head_sha=head_sha, repo_path=repo, verdict_out=out_agy), 0)
+            self.assertTrue(captured[0].allow_docs_only_narrowing)
+            self.assertEqual(json.loads(out_agy.read_text(encoding="utf-8"))["verdict"], "PASS")
 
 
 if __name__ == "__main__":
