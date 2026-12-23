@@ -28,8 +28,9 @@ protected_paths: ["docs/security/"]
 
 
 def _git(repo: Path, *args: str) -> str:
-    env = {**os.environ, "GIT_AUTHOR_NAME": "Test Bot", "GIT_AUTHOR_EMAIL": "test@example.com", "GIT_COMMITTER_NAME": "Test Bot", "GIT_COMMITTER_EMAIL": "test@example.com"}
-    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True, env=env).stdout.strip()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_AUTHOR_NAME": "Test Bot", "GIT_AUTHOR_EMAIL": "test@example.com", "GIT_COMMITTER_NAME": "Test Bot", "GIT_COMMITTER_EMAIL": "test@example.com"})
+    return subprocess.run(["git", "-C", str(repo), "-c", "commit.gpgsign=false", *args], capture_output=True, text=True, check=True, env=env).stdout.strip()
 
 
 def _init_repo(tmp: str, *, policy_text: str | None = None) -> tuple[Path, str]:
@@ -229,7 +230,8 @@ class DocsOnlyVerdictAndPreflightTests(unittest.TestCase):
             def _fake_cli_p2(**_kw: Any) -> dict[str, Any]:
                 return {"repo": "acme/demo", "pr_number": 9, "head_sha": head_sha, "head_sha_end": head_sha, "returncode": 0, "diagnostics": {"diff_truncated": False}, "output_paths": {"summary": str(summary_file)}, "verdict": {"verdict": "blocked", "blocker_count": 1, "summary": "p2", "findings": [{"severity": "P2", "file": "docs/guide.md", "line": 1, "title": "nit"}], "parse_failed": False}}
             buf = io.StringIO()
-            with mock.patch("code_mower.gemini_cli_audit_pr.fetch_pull_request", return_value=meta), mock.patch("code_mower.provider_runners.github_pr.fetch_branch_head_sha", return_value=base_sha), mock.patch("code_mower.provider_runners.pr_worktree.fetch_base_ref_sha", return_value=base_sha), mock.patch.object(antigravity_cli_audit_pr, "run_antigravity_cli_audit", side_effect=_fake_cli_p2), mock.patch.object(antigravity_cli_audit_pr, "_post_audit_comment", return_value=({"html_url": "https://example.test/c/1"}, "body")), mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok-123"}, clear=False), contextlib.redirect_stdout(buf):
+            cache_dir = str(Path(tmp) / "cache")
+            with mock.patch("code_mower.gemini_cli_audit_pr.fetch_pull_request", return_value=meta), mock.patch("code_mower.provider_runners.github_pr.fetch_branch_head_sha", return_value=base_sha), mock.patch("code_mower.provider_runners.pr_worktree.fetch_base_ref_sha", return_value=base_sha), mock.patch.object(antigravity_cli_audit_pr, "run_antigravity_cli_audit", side_effect=_fake_cli_p2), mock.patch.object(antigravity_cli_audit_pr, "_post_audit_comment", return_value=({"html_url": "https://example.test/c/1"}, "body")), mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok-123", "XDG_CACHE_HOME": cache_dir, "CODE_MOWER_VERDICT_ARTIFACT_DIR": cache_dir, "CODE_MOWER_VERDICT_QUARANTINE_DIR": cache_dir}, clear=False), contextlib.redirect_stdout(buf):
                 rc = antigravity_cli_audit_pr.main(["--repo", "acme/demo", "--pr", "9", "--repo-path", str(repo), "--publication", "direct", "--output-dir", str(out_dir), "--json"])
             self.assertEqual(rc, 0)
             cli_out, saved = json.loads(buf.getvalue()), json.loads(summary_file.read_text(encoding="utf-8"))
