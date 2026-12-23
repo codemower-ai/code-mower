@@ -73,6 +73,11 @@ class DocsOnlyPolicySpecTests(unittest.TestCase):
             policy_spec.parse_policy_spec({"version": 2, "preset": "solo", "blocking": {"severities": ["P0", "P1"], "docs_only_severities": ["P0", "P1", "P2"]}})
         self.assertEqual(policy_parity.parse_repo_policy_projection({"docs_only_severities": ["P0"]}).policy_error, "repo_policy_invalid")
         self.assertEqual(policy_parity.parse_repo_policy_projection({"blocker_severities": ["P0", "P1"], "docs_only_severities": ["P0", "P1", "P2"]}).policy_error, "repo_policy_invalid")
+        from tools import antigravity_shadow_helper
+        antigravity_shadow_helper._validate_stdlib_v2({"version": 2, "preset": "team", "blocking": {"severities": ["P0", "P1", "P2"], "docs_only_severities": ["P0", "P1"]}}, Path(".code-mower/policy.yml"))
+        for bad_blk in ({"docs_only_severities": ["P0"]}, {"severities": ["P0", "P1"], "docs_only_severities": ["P0", "P1", "P2"]}):
+            with self.assertRaises(antigravity_shadow_helper.yaml_subset.ConfigError):
+                antigravity_shadow_helper._validate_stdlib_v2({"version": 2, "preset": "solo", "blocking": bad_blk}, Path(".code-mower/policy.yml"))
 
     def test_policy_show_cloud_projection_and_control_knobs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
