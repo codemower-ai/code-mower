@@ -613,6 +613,7 @@ def run_self_update(
     if check:
         target = fetch_pypi_version(validated, opener=opener)
         cur_v, tgt_v = _parse_version(current_version), _parse_version(target)
+        if validated is not None and no_downgrade and cur_v > tgt_v: raise SelfUpdateError(f"refusing downgrade from {current_version} to {target}; omit --no-downgrade to downgrade explicitly")  # noqa: E701
         cli_avail = (cur_v != tgt_v) if allow_dg else (tgt_v > cur_v)
         rv, sr, rh = _run_chained(target, allow_downgrade=allow_dg, cli_version=current_version, cli_changing=cli_avail)
         cli_status = "unmanaged" if info.method in {"editable", "unmanaged"} else ("update_available" if cli_avail else "up_to_date")
