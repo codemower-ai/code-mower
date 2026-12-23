@@ -439,6 +439,8 @@ def _render_structured_prose(
     summary: str,
     findings: List[Dict[str, Any]],
     total_findings: int,
+    *,
+    omit_marker_severities: frozenset[str] = frozenset(),
 ) -> str:
     lines = ["Summary:", "", _clip_text(summary, MAX_SUMMARY_CHARS), ""]
     if not findings:
@@ -462,14 +464,8 @@ def _render_structured_prose(
         lines.append(f"- [{severity}] {title} -- `{file_path}:{line}`")
         if finding_id:
             lines.append(f"  Finding ID: `{finding_id}`")
-            marker_findings.append(
-                {
-                    "severity": severity,
-                    "title": title,
-                    "file": file_path,
-                    "line": line,
-                }
-            )
+            if severity not in omit_marker_severities:
+                marker_findings.append({"severity": severity, "title": title, "file": file_path, "line": line})
         for detail_line in detail.splitlines():
             lines.append(f"  {detail_line}")
 
@@ -603,9 +599,10 @@ def parse_structured_claude_verdict(
         blocking_slash = code_mower_config.blocker_severity_terms(effective_blockers)[0]
         return _unknown_structured_verdict(f"structured verdict declared blocked but no {blocking_slash} findings were present")
 
+    omit_marker = frozenset({"P2"}) if (verdict == "BLOCKED" and "P2" not in effective_blockers) else frozenset()
     return ClaudeVerdict(
         verdict=verdict,
-        prose=_render_structured_prose(summary, rendered_findings, len(raw_findings)),
+        prose=_render_structured_prose(summary, rendered_findings, len(raw_findings), omit_marker_severities=omit_marker),
         p0_count=p_counts[0],
         p1_count=p_counts[1],
         p2_count=p_counts[2],

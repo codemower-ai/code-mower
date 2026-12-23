@@ -170,6 +170,9 @@ class DocsOnlyVerdictAndPreflightTests(unittest.TestCase):
         narrowed = frozenset({"P0", "P1"})
         self.assertEqual(cm_config.apply_blocker_severities_to_verdict(codex_audit_pr.CodexVerdict(verdict="BLOCKED", p2_count=1, prose="p2"), narrowed, policy_profile=None).verdict, "PASS")
         self.assertEqual(cm_config.apply_blocker_severities_to_verdict(codex_audit_pr.CodexVerdict(verdict="BLOCKED", p1_count=1, p2_count=1, prose="p1"), narrowed, policy_profile=None).verdict, "BLOCKED")
+        from code_mower import decisions as cm_decisions
+        blk_codex = codex_audit_pr.parse_structured_codex_verdict({"schema": codex_audit_pr.CODEX_AUDIT_SCHEMA_ID, "verdict": "blocked", "summary": "p1+p2", "findings": [{"severity": "P1", "title": "Broken", "file": "docs/guide.md", "line": 1, "detail": "d"}, {"severity": "P2", "title": "Nit", "file": "docs/guide.md", "line": 2, "detail": "d"}]}, blocker_severities=narrowed)
+        self.assertEqual([f.severity for f in cm_decisions.extract_audit_findings(codex_audit_pr.format_comment(blk_codex, "a" * 40), lane="codex")], ["P1"])
         mk = lambda sev: {"returncode": 0, "head_sha": "a" * 40, "diagnostics": {"diff_truncated": False}, "verdict": {"verdict": "blocked", "summary": sev, "findings": [{"severity": sev, "file": "README.md", "line": 1, "title": "note"}]}}  # noqa: E731
         self.assertEqual(antigravity_cli_audit_pr.format_antigravity_audit_comment(mk("P2"), blocker_severities=narrowed)[0], "PASS")
         self.assertEqual(antigravity_cli_audit_pr.format_antigravity_audit_comment(mk("P1"), blocker_severities=narrowed)[0], "BLOCKED")
