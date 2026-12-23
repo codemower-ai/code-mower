@@ -653,8 +653,11 @@ def run_self_update(
         return _finalize_chained_report(info=info, current_version=current_version, target_version=target, new_version=target, check_only=False, dry_run=True, cli_status="dry_run", cli_avail=True, command=argv, command_env=cmd_env, cwd=cwd, runner_venv=rv, sync_rules=sr, runners_host=rh, allow_downgrade=allow_dg)
     cli_venv, live_already, verified, argv = _cli_venv_root(info), None, None, []
     try:
+        from hashlib import sha256
         from . import runners as _runners
-        with (_runners._venv_upgrade_lock(cli_venv, timeout_seconds=INSTALLER_TIMEOUT) if cli_venv is not None else ExitStack()):
+        lk_home = None if cli_venv is not None else _resolve_sync_home(home, env)
+        if cli_venv is None and lk_home is None and no_downgrade: raise SelfUpdateError("unable to resolve lock directory for --no-downgrade self-update")  # noqa: E701
+        with (_runners._venv_upgrade_lock(cli_venv, timeout_seconds=INSTALLER_TIMEOUT) if cli_venv is not None else (file_locks.exclusive_file_lock(lk_home / ".local/state/code-mower" / f"self-update-{sha256(os.path.realpath(info.executable).encode('utf-8')).hexdigest()[:16]}.lock", timeout_seconds=INSTALLER_TIMEOUT) if lk_home is not None else ExitStack())):
             if ((cli_venv is not None and (cli_venv / "pyvenv.cfg").is_file()) or no_downgrade) and not allow_dg:
                 if (lv := _verify_installed_version(info, run=runner, env=env_map)) is None:
                     raise SelfUpdateError(f"unable to verify installed code-mower version in {cli_venv or info.executable}; pass --version {target} to pin explicitly")
