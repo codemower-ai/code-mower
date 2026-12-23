@@ -431,6 +431,7 @@ PACKAGE_FILES = (
     ("src/code_mower/worker_service.py", "src/code_mower/worker_service.py", "core"),
     ("src/code_mower/self_update.py", "src/code_mower/self_update.py", "core"),
     ("src/code_mower/upgrade.py", "src/code_mower/upgrade.py", "core"),
+    ("src/code_mower/upgrade_fleet.py", "src/code_mower/upgrade_fleet.py", "core"),
     ("src/code_mower/code_mower_merge.py", "src/code_mower/code_mower_merge.py", "core"),
     ("src/code_mower/migration.py", "src/code_mower/migration.py", "core"),
     ("src/code_mower/migration_install.py", "src/code_mower/migration_install.py", "core"),

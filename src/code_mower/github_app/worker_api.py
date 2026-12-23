@@ -24,7 +24,7 @@ WORKER_POST_LIMITS: Mapping[str, int] = {
 }
 WORKER_CONTROL_PATHS: frozenset[str] = frozenset({"/worker/drain", "/worker/resume"})
 _CLAIM_KEYS, _HEARTBEAT_KEYS = frozenset({"worker_id", "version", "lanes", "host", "active_jobs", "wait_seconds"}), frozenset({"lease_token", "worker_id", "version", "lanes", "host", "active_jobs"})
-_DRAIN_KEYS, _RESUME_KEYS = frozenset({"worker_id", "reason", "requested_by"}), frozenset({"worker_id"})
+_DRAIN_KEYS, _RESUME_KEYS = frozenset({"worker_id", "reason", "requested_by", "if_not_draining"}), frozenset({"worker_id", "expected_requested_by"})
 _KEY_FIELDS = ("repo", "pr_number", "head_sha", "lane")
 _INFRA_ERR_KEYS, _STORE_ERRORS = frozenset({"lease_token", "worker_id", "infra_error", "error_code", *_KEY_FIELDS}), (GateStateStoreError, sqlite3.Error)
 _STORE_503 = (503, {"error": "state_store_unavailable", "retryable": True})
@@ -100,10 +100,16 @@ def handle_worker_drain_control(path: str, auth_headers: Sequence[str], raw_body
     try:
         if path == "/worker/drain":
             pl = _parse_optional_json(raw_body, _DRAIN_KEYS)
-            res = state_store.set_worker_drain(pl.get("worker_id", "*"), draining=True, reason=pl.get("reason", ""), requested_by=pl.get("requested_by", "operator"))
+            res = state_store.set_worker_drain(pl.get("worker_id", "*"), draining=True, reason=pl.get("reason", ""), requested_by=pl.get("requested_by", "operator"), if_not_draining=pl.get("if_not_draining", False))
+            if res.get("conflict"):
+                return 409, {"ok": False, "error": res["conflict"], "worker_id": res["worker_id"], "draining": res["draining"], "in_flight_jobs": res["in_flight_jobs"]}, None
             return 200, {"ok": True, **res}, None
         pl = _parse_optional_json(raw_body, _RESUME_KEYS)
-        res = state_store.set_worker_drain(pl.get("worker_id", "*"), draining=False)
+        if "expected_requested_by" in pl and not isinstance(pl["expected_requested_by"], str):
+            raise ValueError("invalid expected_requested_by")
+        res = state_store.set_worker_drain(pl.get("worker_id", "*"), draining=False, expected_requested_by=pl.get("expected_requested_by"))
+        if res.get("conflict"):
+            return 409, {"ok": False, "error": res["conflict"], "worker_id": res["worker_id"], "draining": res["draining"], "in_flight_jobs": res["in_flight_jobs"]}, None
         return 200, {"ok": True, "worker_id": res["worker_id"], "draining": res["draining"], "in_flight_jobs": res["in_flight_jobs"]}, None
     except (GateStateStoreValidationError, ValueError, TypeError, RecursionError):
         return 400, {"error": f"invalid_{path.strip('/').replace('/', '_').replace('-', '_')}"}, None
