@@ -953,6 +953,10 @@ class DoctorFleetTests(unittest.TestCase):
             "PR=${{ inputs.pr || '1' }} code-mower codex-audit --pr \"$PR\"",
             "bash <<'EOF'\ncode-mower codex-audit --pr 1\nEOF",
             "env FOO=1 /bin/bash -eu <<EOF\nCODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh\nEOF",
+            'bash -c "code-mower codex-audit --pr 1"',
+            'sh -ec "CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh"',
+            "CODE_MOWER_STANDALONE_ARGS=(a b)",
+            "args=($(code-mower codex-audit --pr 1))",
             "cd subdir && export CODE_MOWER_STANDALONE_REF=v2.2.0",
             "false || env FOO=1 CODE_MOWER_STANDALONE_PATH=/opt/cm ./run.sh",
             "echo hi | CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh",
@@ -993,8 +997,14 @@ class DoctorFleetTests(unittest.TestCase):
             "cat <<-EOF\n\tcode-mower claude-audit --pr 1\n\tEOF\nnpm test",
             'echo "usage:\ncode-mower codex-audit --pr 1\nCODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh\n"',
             "echo 'usage:\ncode-mower claude-audit --pr 1\n'",
+            'args=(foo code-mower codex-audit --pr 1)\necho "${args[@]}"',
+            'cmds=(\n  code-mower\n  codex-audit\n)\nnpm test',
+            'bash -c "echo ok"',
         ):
             self.assertFalse(doctor_fleet._workflow_has_cm_invocation(_wf(negative)), negative)
+        t0 = time.monotonic()
+        self.assertFalse(doctor_fleet._workflow_has_cm_invocation(_wf("echo ${{ " + "a" * 50000)))
+        self.assertLess(time.monotonic() - t0, 0.5)
 
 if __name__ == "__main__":
     unittest.main()

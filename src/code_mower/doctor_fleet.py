@@ -294,7 +294,7 @@ _DIRECT_AUDIT_MODULES = frozenset({"codex_audit_pr", "claude_audit_pr", "antigra
 _LEGACY_AUDIT_SCRIPT_NAMES = frozenset({f"run_{m}.sh" for m in _DIRECT_AUDIT_MODULES} | {f"{m}.py" for m in _DIRECT_AUDIT_MODULES} | {"run_antigravity_audit_pr.sh", "run_code_mower_gate.sh", "antigravity_shadow_helper.py"})
 _SHELL_LEAD_KEYWORDS = frozenset({"!", "if", "then", "elif", "else", "do", "time", "exec", "command", "nohup"})
 _SHELL_ASSIGN_RE, _STANDALONE_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*="), re.compile(r"^CODE_MOWER_STANDALONE_[A-Z0-9_]*=")
-_GHA_EXPR_RE = re.compile(r"\$\{\{(?:'(?:''|[^'])*'|[^'}]+|\}(?!\}))*\}\}")
+_ARRAY_LHS_RE = re.compile(r"(?:^|[ \t])[A-Za-z_][A-Za-z0-9_]*\+?=\Z")
 _PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?\Z")
 _INLINE_STANDALONE_ASSIGN_RE = re.compile(r"(?m)(?:^|[;&|])[ \t]*(?:(?:export|env)[ \t]+)?(?:[A-Za-z_][A-Za-z0-9_]*=[^\s;&|]+[ \t]+)*CODE_MOWER_STANDALONE_[A-Z0-9_]*=")
 _POLICY_YAML_ERR_MAP = (("anchors and aliases", "YAML anchors/aliases are not allowed"), ("explicit yaml tag", "explicit YAML tags are not allowed"), ("duplicate yaml key", "duplicate YAML mapping key"), ("mapping key must be a scalar", "YAML mapping keys must be strings"), ("exceeds maximum allowed size", "exceeds maximum allowed size"))
@@ -364,16 +364,53 @@ def _is_shell_heredoc_cmd(seg_text: str) -> bool:
     return i < n and _tok_basename(toks[i]) in {"sh", "bash", "zsh", "dash"}
 
 
+def _mask_gha_exprs(text: str) -> str:
+    if "${{" not in text:
+        return text
+    out, i, n = [], 0, len(text)
+    while i < n:
+        pos = text.find("${{", i)
+        if pos < 0:
+            out.append(text[i:])
+            break
+        out.append(text[i:pos])
+        j, in_sq = pos + 3, False
+        while j < n:
+            if in_sq:
+                if text[j] == "'":
+                    if j + 1 < n and text[j + 1] == "'":
+                        j += 2
+                        continue
+                    in_sq = False
+            elif text[j] == "'":
+                in_sq = True
+            elif text[j] == "}" and j + 1 < n and text[j + 1] == "}":
+                out.append("__GHA_EXPR__")
+                i = j + 2
+                break
+            j += 1
+        else:
+            out.append(text[pos:])
+            break
+    return "".join(out)
+
+
 def _split_shell_segments(run_s: str) -> list[str]:
-    text = _GHA_EXPR_RE.sub("__GHA_EXPR__", run_s).replace("\r\n", "\n").replace("\r", "\n")
-    segs, cur, heredocs = [], [], []
-    in_sq, in_dq, arith = False, False, 0
+    text = _mask_gha_exprs(run_s).replace("\r\n", "\n").replace("\r", "\n")
+    segs, cur, heredocs, pstack = [], [], [], []
+    in_sq = in_dq = False
 
     def _flush() -> None:
         if cur:
             if s := "".join(cur).strip():
                 segs.append(s)
             cur.clear()
+
+    def _in_arr() -> bool:
+        return bool(pstack) and pstack[-1] == "arr"
+
+    def _in_arith() -> bool:
+        return bool(pstack) and pstack[-1] == "arith"
 
     for raw in text.split("\n"):
         if heredocs:
@@ -387,32 +424,66 @@ def _split_shell_segments(run_s: str) -> list[str]:
         while i < n:
             ch = raw[i]
             if esc:
-                cur.append(ch)
+                if not _in_arr():
+                    cur.append(ch)
                 esc = False
             elif ch == "\\" and not in_sq:
                 if i + 1 == n:
                     line_cont = True
                     break
-                cur.append(ch)
+                if not _in_arr():
+                    cur.append(ch)
                 esc = True
             elif ch == "'" and not in_dq:
                 in_sq = not in_sq
-                cur.append(ch)
+                if not _in_arr():
+                    cur.append(ch)
             elif ch == '"' and not in_sq:
                 in_dq = not in_dq
-                cur.append(ch)
+                if not _in_arr():
+                    cur.append(ch)
             elif not in_sq and not in_dq:
                 if ch == "#" and (i == 0 or raw[i - 1] in " \t;&|()"):
                     break
-                if arith > 0:
-                    arith += 1 if ch == "(" else (-1 if ch == ")" else 0)
-                    cur.append(ch)
+                if _in_arith():
+                    if ch == "(":
+                        pstack.append("arith")
+                    elif ch == ")":
+                        pstack.pop()
+                    if "arr" not in pstack:
+                        cur.append(ch)
+                elif _in_arr():
+                    if ch == "$" and i + 1 < n and raw[i + 1] == "(":
+                        if i + 2 < n and raw[i + 2] == "(":
+                            pstack.extend(("arith", "arith"))
+                            i += 3
+                            continue
+                        _flush()
+                        pstack.append("cmd")
+                        i += 2
+                        continue
+                    if ch == "(":
+                        pstack.append("arr")
+                    elif ch == ")":
+                        pstack.pop()
+                        if not _in_arr():
+                            cur.append(")")
                 elif ch == "(" and i + 1 < n and raw[i + 1] == "(":
-                    arith = 2
+                    pstack.extend(("arith", "arith"))
                     cur.append("((")
                     i += 2
                     continue
-                elif ch in ";()":
+                elif ch == "(" and _ARRAY_LHS_RE.search("".join(cur)):
+                    cur.append("(")
+                    pstack.append("arr")
+                elif ch == "(":
+                    _flush()
+                    pstack.append("cmd")
+                elif ch == ")":
+                    _flush()
+                    if pstack and pstack[-1] == "cmd":
+                        pstack.pop()
+                elif ch == ";":
                     _flush()
                 elif ch in "&|" and i + 1 < n and raw[i + 1] == ch:
                     _flush()
@@ -444,18 +515,19 @@ def _split_shell_segments(run_s: str) -> list[str]:
                 else:
                     cur.append(ch)
             else:
-                cur.append(ch)
+                if not _in_arr():
+                    cur.append(ch)
             i += 1
         if in_sq or in_dq:
-            if not line_cont:
+            if not line_cont and not _in_arr():
                 cur.append("\n")
-        elif not line_cont:
+        elif not line_cont and not _in_arr():
             _flush()
     _flush()
     return segs
 
 
-def _segment_has_cm_invocation(seg: Sequence[str]) -> bool:
+def _segment_has_cm_invocation(seg: Sequence[str], *, _depth: int = 0) -> bool:
     idx, n = 0, len(seg)
     while idx < n and seg[idx] in _SHELL_LEAD_KEYWORDS:
         idx += 1
@@ -520,20 +592,26 @@ def _segment_has_cm_invocation(seg: Sequence[str]) -> bool:
                 return _tok_basename(opt) in _LEGACY_AUDIT_SCRIPT_NAMES
             j += 2 if opt in {"-W", "-X", "--check-hash-based-pycs"} else 1
         return False
-    if cmd_base in {"sh", "bash", "zsh"}:
-        j = idx + 1
+    if cmd_base in {"sh", "bash", "zsh", "dash"}:
+        j, saw_c = idx + 1, False
         while j < n and seg[j].startswith(("-", "+")):
             opt = seg[j]
-            if opt == "-c":
-                return False
-            j += 2 if opt in {"-o", "+o"} else 1
             if opt == "--":
+                j += 1
                 break
-        return j < n and _tok_basename(seg[j]) in _LEGACY_AUDIT_SCRIPT_NAMES
+            if opt in {"-o", "+o"}:
+                j += 2
+                continue
+            if opt.startswith("-") and not opt.startswith("--") and "c" in opt[1:]:
+                saw_c = True
+            j += 1
+        if j >= n:
+            return False
+        return (_depth < 2 and _run_has_legacy_cm_cmd(seg[j], _depth=_depth + 1)) if saw_c else (_tok_basename(seg[j]) in _LEGACY_AUDIT_SCRIPT_NAMES)
     return cmd_base in _LEGACY_AUDIT_SCRIPT_NAMES
 
 
-def _run_has_legacy_cm_cmd(run_s: str) -> bool:
+def _run_has_legacy_cm_cmd(run_s: str, *, _depth: int = 0) -> bool:
     for seg in _split_shell_segments(run_s):
         try:
             tokens = shlex.split(seg, posix=True)
@@ -541,7 +619,7 @@ def _run_has_legacy_cm_cmd(run_s: str) -> bool:
             if _INLINE_STANDALONE_ASSIGN_RE.search(seg):
                 return True
             continue
-        if tokens and _segment_has_cm_invocation(tokens):
+        if tokens and _segment_has_cm_invocation(tokens, _depth=_depth):
             return True
     return False
 
