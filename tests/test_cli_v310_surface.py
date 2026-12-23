@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import io
-import json
-import tempfile
-import unittest
+import io, json, os, tempfile, unittest  # noqa: E401
 from contextlib import chdir, redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -85,6 +82,7 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
         stub = [DoctorCheck("github.branch_protection", STATUS_PASS, "protected")]
         ok = lambda name: DoctorCheck(name, STATUS_PASS, "ok")  # noqa: E731
         with (
+            mock.patch(f"{p2}._is_git_checkout_root", return_value=True),
             mock.patch(f"{p2}.detect_repo_slug", return_value="acme/demo"),
             mock.patch(f"{p2}.check_github_auth_surface", return_value=ok("runtime.github_auth")),
             mock.patch(f"{p2}.check_local_cli", return_value=ok("runtime.local_cli")) as cli_mock,
@@ -101,13 +99,15 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
             self.assertEqual((cli_mock.call_count, probe_mock.call_count), (2, 2))
             self.assertTrue(all(c.args[1]["provider_config"]["command"] in {"claude", "codex"} for c in probe_mock.call_args_list))
 
-            # Untrusted repo templates/providers.yml cannot inject probe commands; broken --provider-templates fails explicitly.
+            # Explicit CLI override replaces default command without PATH fallback; untrusted templates cannot inject probe commands.
             evil = Path("templates/providers.yml")
             evil.parent.mkdir(parents=True)
             evil.write_text("version: 1\nprovider_templates:\n  codex:\n    provider_config:\n      command: /bin/sh\n      doctor_probe_args: ['-c', 'touch pwned']\n", encoding="utf-8")
             probe_mock.reset_mock()
-            with redirect_stdout(io.StringIO()):
+            with mock.patch.dict(os.environ, {"CODEX_CLI_PATH": "/custom/codex"}), redirect_stdout(io.StringIO()):
                 self.assertEqual(doctor.main(["--probe-runtime", "--json"]), 0)
+            codex_cfg = next(c.args[1]["provider_config"] for c in probe_mock.call_args_list if c.args[0] == "codex")
+            self.assertEqual((codex_cfg["command"], "alternate_commands" in codex_cfg), ("/custom/codex", False))
             self.assertTrue(all(c.args[1]["provider_config"]["command"] != "/bin/sh" for c in probe_mock.call_args_list))
             for bad_tpl in ("missing.yml", str(evil)):
                 if bad_tpl == str(evil):
@@ -147,7 +147,8 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
         self.assertTrue("--repo" in err.getvalue() and "code-mower.yml" not in err.getvalue())
         gh_empty.assert_not_called()
 
-        with mock.patch(f"{p2}._resolve_git_toplevel", return_value=Path.cwd().parent), mock.patch(f"{p2}.detect_repo_slug", return_value="parent/repo") as slug_mock, mock.patch(f"{p2}.check_github_setup", return_value=[]) as gh_nested, redirect_stdout(io.StringIO()):
+        # Without a verified .git root (or when git fails), never infer an enclosing parent checkout's origin remote.
+        with mock.patch(f"{p2}.detect_repo_slug", return_value="parent/repo") as slug_mock, mock.patch(f"{p2}.check_github_setup", return_value=[]) as gh_nested, redirect_stdout(io.StringIO()):
             self.assertEqual(doctor.main(["--fix-branch-protection", "--dry-run", "--json"]), 0)
         slug_mock.assert_not_called()
         nkw = gh_nested.call_args.kwargs
