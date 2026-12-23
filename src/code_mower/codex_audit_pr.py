@@ -739,8 +739,8 @@ def parse_structured_codex_verdict(
         return _unknown_structured_verdict(f"verdict declared blocked but no {blocking_slash} findings were present")
 
     if omit_advisory_p2_marker and verdict == "BLOCKED" and "P2" not in effective_blockers:
-        marker_source = [f for f in normalized_findings if f["severity"] != "P2"]
-        rendered_findings = (marker_source + [f for f in normalized_findings if f["severity"] == "P2"])[:MAX_RENDERED_FINDINGS]
+        marker_source = [f for f in normalized_findings if f["severity"] in effective_blockers]
+        rendered_findings = (marker_source + [f for f in normalized_findings if f["severity"] not in effective_blockers])[:MAX_RENDERED_FINDINGS]
     else:
         marker_source = None
     return CodexVerdict(

@@ -1297,12 +1297,15 @@ def main(argv: list[str] | None = None) -> int:
     actions_run_id = os.environ.get("GITHUB_RUN_ID", "").strip() or None if publication_mode == "direct" else None
     verdict_upper, trailer_text, comment_body = format_antigravity_audit_comment(payload, merge_authority=True, actions_run_id=actions_run_id, blocker_severities=effective_blockers)
     publishable = usable and verdict_upper in ("PASS", "BLOCKED")
+    def _write_summary() -> None:
+        if args.output_dir is not None and isinstance(payload.get("output_paths"), Mapping) and isinstance(summary_path := payload["output_paths"].get("summary"), str):
+            try: Path(summary_path).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")  # noqa: E701
+            except OSError as exc: print(f"warning: failed to update summary artifact: {exc}", file=sys.stderr)  # noqa: E701
     if publishable and effective_blockers is not None and isinstance(payload.get("verdict"), dict):
         raw_f = payload["verdict"].get("findings")
         new_blk_count = sum(1 for f in raw_f if isinstance(f, Mapping) and str(f.get("severity") or "").strip().upper() in effective_blockers) if isinstance(raw_f, list) else payload["verdict"].get("blocker_count", 0)
         payload["verdict"] = {**payload["verdict"], "verdict": verdict_upper.lower(), "blocker_count": new_blk_count}
-        if args.output_dir is not None and isinstance(payload.get("output_paths"), Mapping) and isinstance(summary_path := payload["output_paths"].get("summary"), str):
-            Path(summary_path).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        _write_summary()
     if publication_mode != "none":
         verdict_obj = payload.get("verdict") if isinstance(payload.get("verdict"), Mapping) else {}
         duration_val = payload.get("duration_seconds")
@@ -1328,8 +1331,7 @@ def main(argv: list[str] | None = None) -> int:
             print("error: workflow publication failed closed; inspect the publication run" if publication_mode == "workflow" else f"error: failed to post Antigravity CLI audit comment: {exc}", file=sys.stderr)
             return 1
         usable = publishable
-    if args.output_dir is not None and isinstance(payload.get("output_paths"), Mapping) and isinstance(summary_path := payload["output_paths"].get("summary"), str):
-        Path(summary_path).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _write_summary()
 
     if args.json:
         print(json.dumps(payload, indent=2, sort_keys=True))
