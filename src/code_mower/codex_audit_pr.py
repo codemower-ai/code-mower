@@ -576,7 +576,7 @@ def _render_structured_prose(
 
     if marker_source is not None:
         marker_findings = [{"severity": f["severity"], "title": t, "file": fp, "line": f["line"]} for f in marker_source[:MAX_RENDERED_FINDINGS] if code_mower_decisions.stable_finding_id("codex", t := _one_line(f["title"], MAX_FINDING_TITLE_CHARS), fp := _one_line(f["file"], MAX_FINDING_FILE_CHARS))]
-    marker_complete = (len(marker_source) <= MAX_RENDERED_FINDINGS) if marker_source is not None else (total_findings == len(findings))
+    marker_complete = (len(marker_findings) == len(marker_source)) if marker_source is not None else (total_findings == len(findings))
     if marker_findings:
         lines.insert(marker_index, "")
         lines.insert(
