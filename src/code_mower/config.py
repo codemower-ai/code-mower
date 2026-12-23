@@ -1217,7 +1217,8 @@ def validate_config(config: Mapping[str, Any]) -> list[ConfigIssue]:
                 issues.append(ConfigIssue("audit.blocker_severities", str(exc)))
         if "docs_only_severities" in audit_map:
             try:
-                configured_docs_only_severities({"audit": audit_map})
+                if configured_docs_only_severities({"audit": audit_map}) is not None and gate_publisher_from_config(config) != "cloud_app":
+                    issues.append(ConfigIssue("audit.docs_only_severities", "requires gate.publisher: cloud_app"))
             except ValueError as exc:
                 issues.append(ConfigIssue("audit.docs_only_severities", str(exc)))
         for key, parser in (

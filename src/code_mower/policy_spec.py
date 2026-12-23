@@ -161,6 +161,8 @@ class PolicySpec:
         if self.publication is _UNSET_PUBLICATION:
             object.__setattr__(self, "publication", PublicationPolicy(include_structured_findings=default_include_structured_findings_for_preset(self.preset, gate_publisher=self.gate_publisher)))
         if self.docs_only_severities is not None:
+            if self.gate_publisher != "cloud_app":
+                raise PolicySpecError("blocking.docs_only_severities requires gate_publisher: cloud_app")
             try:
                 norm_docs = cm_config.parse_docs_only_severities(
                     self.docs_only_severities,
@@ -328,6 +330,8 @@ def parse_policy_spec(raw: Mapping[str, Any]) -> PolicySpec:
         lanes = _parse_lanes(raw["lanes"] if "lanes" in raw else DEFAULT_POLICY_LANES, min_vendor_families=profile.require_independent_peers)
         if not isinstance(gate_pub := raw.get("gate_publisher", DEFAULT_POLICY_GATE_PUBLISHER), str) or gate_pub not in ALLOWED_POLICY_GATE_PUBLISHERS:
             raise PolicySpecError(f"gate_publisher must be one of {', '.join(sorted(ALLOWED_POLICY_GATE_PUBLISHERS))}")
+        if docs_only_severities is not None and gate_pub != "cloud_app":
+            raise PolicySpecError("blocking.docs_only_severities requires gate_publisher: cloud_app")
         extra_prot = tuple(_validate_policy_path(p) for p in cm_config.parse_protected_paths(raw["protected_paths"], field_name="protected_paths")) if "protected_paths" in raw else ()
         effective_protected_paths = _dedupe_ci((*_baseline_protected_paths(profile.name), *extra_prot))
         raw_auto_approve = raw.get("auto_approve")

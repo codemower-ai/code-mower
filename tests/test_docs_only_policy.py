@@ -82,15 +82,18 @@ class DocsOnlyBlockingPolicyTests(unittest.TestCase):
             ({"version": 2, "preset": "team", "blocking": {"docs_only_severities": "P0,P1"}}, "must be a list"),
             ({"version": 2, "preset": "team", "blocking": {"docs_only_severities": True}}, "must be a list"),
             ({"version": 2, "preset": "solo", "blocking": {"docs_only_severities": ["P0", "P1", "P2"]}}, "subset of blocking.severities"),
+            ({"version": 2, "preset": "team", "gate_publisher": "github_actions", "blocking": {"docs_only_severities": ["P0", "P1"]}}, "requires gate_publisher: cloud_app"),
         ):
             with self.subTest(raw=raw), self.assertRaisesRegex(policy_spec.PolicySpecError, pat):
                 policy_spec.parse_policy_spec(raw)
-        for bad_proj in ({"docs_only_severities": []}, {"docs_only_severities": ["P0"]}, {"docs_only_severities": ["P0", "P1", "P3"]}, {"docs_only_severities": "P0,P1"}, {"blocker_severities": ["P0", "P1"], "docs_only_severities": ["P0", "P1", "P2"]}):
+        for bad_proj in ({"docs_only_severities": []}, {"docs_only_severities": ["P0"]}, {"docs_only_severities": ["P0", "P1", "P3"]}, {"docs_only_severities": "P0,P1"}, {"blocker_severities": ["P0", "P1"], "docs_only_severities": ["P0", "P1", "P2"]}, {"gate_publisher": "actions", "docs_only_severities": ["P0", "P1"]}):
             with self.subTest(bad_proj=bad_proj):
                 self.assertEqual(policy_parity.parse_repo_policy_projection(bad_proj).policy_error, "repo_policy_invalid")
+        self.assertEqual(policy_parity.parse_repo_policy_text("version: 1\naudit:\n  docs_only_severities: [P0, P1]\ngate:\n  publisher: actions\n").policy_error, "repo_policy_invalid")
         with self.assertRaisesRegex(policy_spec.PolicySpecError, "always include P0 and P1"):
             policy_spec.PolicySpec(2, "team", ("P0", "P1", "P2"), 6, ("codex", "claude"), "cloud_app", cm_config.DEFAULT_PROTECTED_PATHS, 180000, 600, docs_only_severities=("P0",))
         self.assertTrue(cm_config.validate_config({"version": 1, "audit": {"docs_only_severities": ["P0"]}}))
+        self.assertTrue(cm_config.validate_config({"version": 1, "gate": {"publisher": "actions"}, "audit": {"docs_only_severities": ["P0", "P1"]}}))
         with self.assertRaises(ValueError):
             policy_profiles.build_control_knobs_view({"audit": {"policy_profile": "solo", "docs_only_severities": ["P0", "P1", "P2"]}})
 
@@ -125,6 +128,8 @@ class DocsOnlyBlockingPolicyTests(unittest.TestCase):
             ("bare_string_no_status", _mk_snap(files=("docs/guide.md",), policy=docs_pol, runs=(cr_p2,))),
             ("rename_code_to_doc", _mk_snap(files=({"filename": "docs/guide.md", "status": "renamed", "previous_filename": "src/app.py"},), policy=docs_pol, runs=(cr_p2,))),
             ("empty_files", _mk_snap(files=(), policy=docs_pol, runs=(cr_p2,))),
+            ("duplicate_files", _mk_snap(files=(_doc_file("docs/guide.md"), _doc_file("docs/guide.md")), policy=docs_pol, runs=(cr_p2,))),
+            ("case_duplicate_files", _mk_snap(files=(_doc_file("docs/guide.md"), _doc_file("docs/Guide.md")), policy=docs_pol, runs=(cr_p2,))),
             ("missing_files", _mk_snap(files=None, policy=docs_pol, runs=(cr_p2,))),
             ("incomplete_files", _mk_snap(incomplete=True, policy=docs_pol, runs=(cr_p2,))),
             ("count_mismatch", _mk_snap(files_count=2, policy=docs_pol, runs=(cr_p2,))),
