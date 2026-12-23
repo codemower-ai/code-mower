@@ -13,6 +13,7 @@ import site
 import ssl
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import tomllib
 import urllib.error
@@ -655,10 +656,12 @@ def run_self_update(
     try:
         from hashlib import sha256
         from . import runners as _runners
-        lk_home = None if cli_venv is not None else _resolve_sync_home(home, env)
-        if cli_venv is None and lk_home is None and no_downgrade: raise SelfUpdateError("unable to resolve lock directory for --no-downgrade self-update")  # noqa: E701
-        with (_runners._venv_upgrade_lock(cli_venv, timeout_seconds=INSTALLER_TIMEOUT) if cli_venv is not None else (file_locks.exclusive_file_lock(lk_home / ".local/state/code-mower" / f"self-update-{sha256(os.path.realpath(info.executable).encode('utf-8')).hexdigest()[:16]}.lock", timeout_seconds=INSTALLER_TIMEOUT) if lk_home is not None else ExitStack())):
-            if ((cli_venv is not None and (cli_venv / "pyvenv.cfg").is_file()) or lk_home is not None or no_downgrade) and not allow_dg:
+        is_user_pip = info.method == "pip" and os.path.abspath(info.executable) == os.path.abspath(sys.executable) and _path_under(Path(__file__), site.getusersitepackages())
+        lk_venv = None if is_user_pip else cli_venv
+        lk_home, lk_target = (None if lk_venv is not None else _resolve_sync_home(home, env)), (os.path.realpath(site.getusersitepackages()) if is_user_pip else (os.path.realpath(sysconfig.get_path("purelib") or info.executable) if (info.method == "pip" and os.path.abspath(info.executable) == os.path.abspath(sys.executable)) else os.path.realpath(info.executable)))
+        if lk_venv is None and lk_home is None and no_downgrade: raise SelfUpdateError("unable to resolve lock directory for --no-downgrade self-update")  # noqa: E701
+        with (_runners._venv_upgrade_lock(lk_venv, timeout_seconds=INSTALLER_TIMEOUT) if lk_venv is not None else (file_locks.exclusive_file_lock(lk_home / ".local/state/code-mower" / f"self-update-{sha256(lk_target.encode('utf-8')).hexdigest()[:16]}.lock", timeout_seconds=INSTALLER_TIMEOUT) if lk_home is not None else ExitStack())):
+            if ((lk_venv is not None and (lk_venv / "pyvenv.cfg").is_file()) or lk_home is not None or no_downgrade) and not allow_dg:
                 if (lv := _verify_installed_version(info, run=runner, env=env_map)) is None:
                     raise SelfUpdateError(f"unable to verify installed code-mower version in {cli_venv or info.executable}; pass --version {target} to pin explicitly")
                 if validated is not None and _parse_version(lv) > _parse_version(target): raise SelfUpdateError(f"refusing downgrade from {lv} to {target}; omit --no-downgrade to downgrade explicitly")  # noqa: E701
