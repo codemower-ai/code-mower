@@ -1203,7 +1203,7 @@ def main(argv: list[str] | None = None) -> int:
             base_branch = raw_base_branch.strip() if isinstance(raw_base_branch, str) else ""
             base_sha = str((pr_base or {}).get("sha") or "").strip() if isinstance(pr_base, Mapping) else ""
             resolved_base_ref = resolved_base_ref or (f"origin/{base_branch}" if base_branch else gemini_cli_audit_pr.DEFAULT_BASE_REF)
-            if publication_mode != "none" or (base_branch and base_sha):
+            if publication_mode != "none" or (base_branch and base_sha and args.base_ref is None):
                 from code_mower import config as cm_config, policy_profiles as cm_policy_profiles
                 from code_mower.provider_runners import github_pr, pr_worktree
                 try:

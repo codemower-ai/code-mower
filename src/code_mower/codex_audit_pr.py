@@ -540,7 +540,7 @@ def _render_structured_prose(
     findings: List[Dict[str, Any]],
     total_findings: int,
     *,
-    omit_marker_severities: frozenset[str] = frozenset(),
+    marker_source: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     lines = [
         "Summary:",
@@ -569,11 +569,14 @@ def _render_structured_prose(
         lines.append(f"- [{severity}] {title} -- `{file_path}:{line}`")
         if finding_id:
             lines.append(f"  Finding ID: `{finding_id}`")
-            if severity not in omit_marker_severities:
+            if marker_source is None:
                 marker_findings.append({"severity": severity, "title": title, "file": file_path, "line": line})
         for detail_line in detail.splitlines():
             lines.append(f"  {detail_line}")
 
+    if marker_source is not None:
+        marker_findings = [{"severity": f["severity"], "title": t, "file": fp, "line": f["line"]} for f in marker_source[:MAX_RENDERED_FINDINGS] if code_mower_decisions.stable_finding_id("codex", t := _one_line(f["title"], MAX_FINDING_TITLE_CHARS), fp := _one_line(f["file"], MAX_FINDING_FILE_CHARS))]
+    marker_complete = (len(marker_source) <= MAX_RENDERED_FINDINGS) if marker_source is not None else (total_findings == len(findings))
     if marker_findings:
         lines.insert(marker_index, "")
         lines.insert(
@@ -581,7 +584,7 @@ def _render_structured_prose(
             code_mower_decisions.render_audit_findings_marker(
                 lane="codex",
                 findings=marker_findings,
-                complete=total_findings == len(findings),
+                complete=marker_complete,
             ),
         )
 
@@ -735,10 +738,10 @@ def parse_structured_codex_verdict(
         blocking_slash = code_mower_config.blocker_severity_terms(effective_blockers)[0]
         return _unknown_structured_verdict(f"verdict declared blocked but no {blocking_slash} findings were present")
 
-    omit_marker = frozenset({"P2"}) if (omit_advisory_p2_marker and verdict == "BLOCKED" and "P2" not in effective_blockers) else frozenset()
+    marker_source = [f for f in normalized_findings if f["severity"] != "P2"] if (omit_advisory_p2_marker and verdict == "BLOCKED" and "P2" not in effective_blockers) else None
     return CodexVerdict(
         verdict=verdict,
-        prose=_render_structured_prose(summary, rendered_findings, len(raw_findings), omit_marker_severities=omit_marker),
+        prose=_render_structured_prose(summary, rendered_findings, len(raw_findings), marker_source=marker_source),
         p0_count=p_counts[0],
         p1_count=p_counts[1],
         p2_count=p_counts[2],
