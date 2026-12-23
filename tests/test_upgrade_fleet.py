@@ -111,11 +111,13 @@ class UpgradeFleetTests(unittest.TestCase):
             bump_n, bump_up = [0], [False]
             def bump_after_drain(argv: list[str], **_k: Any) -> subprocess.CompletedProcess[str]:
                 if "service" in argv[-1]: bump_n[0] += 1; h = argv[6]; return _cp(argv, 0, _status_json(url_g, wid="w-1" if h == HOST_A else "w-2", ver="3.2.0" if (h == HOST_A and bump_n[0] >= 5) else "3.0.0"))  # noqa: E701, E702
-                bump_up[0] = True; return _cp(argv, 0, '{"action":"self-update","ok":true}')  # noqa: E702
+                if "--apply" in argv[-1]: bump_up[0] = True  # noqa: E701
+                return _cp(argv, 0, '{"action":"self-update","ok":true,"dry_run":true}')
             r_bp, c_bp = upgrade_fleet.run_fleet_upgrade(apply=True, cloud_gate_url=url_g, worker_hosts=[HOST_A, HOST_B], worker_token_env_file=env_f, skip_local=True, skip_doctor=True, run=bump_after_drain, http_request=mk_http(), env={})
+            r_old, c_old = upgrade_fleet.run_fleet_upgrade(apply=True, cloud_gate_url=url_g, worker_hosts=[HOST_A], worker_token_env_file=env_f, skip_local=True, skip_doctor=True, run=lambda argv, **_k: _cp(argv, 0, _status_json(url_g, wid="w-1", ver="3.0.0")) if "service" in argv[-1] else _cp(argv, 2, err="unrecognized arguments: --no-downgrade"), http_request=lambda m, u, h, b, t: mk_http()(m, u, h, b, t) if u.endswith("/readyz") else self.fail("must not drain"), env={})
             r_osp, c_osp = upgrade_fleet.run_fleet_upgrade(apply=True, version="3.1.0", cloud_gate_url=url_g, worker_hosts=[HOST_A], worker_token_env_file=env_f, skip_local=True, skip_cloud_gate=True, skip_doctor=True, run=lambda argv, **_k: (_ for _ in ()).throw(FileNotFoundError("ssh")) if "self-update" in argv[-1] else ok_ssh(argv), http_request=mk_http(), env={})
             r_losp, c_losp = upgrade_fleet.run_fleet_upgrade(apply=True, version="3.1.0", cloud_gate_url=url_g, worker_hosts=[HOST_A], worker_token_env_file=env_f, skip_cloud_gate=True, skip_doctor=True, run=lambda argv, **_k: (_ for _ in ()).throw(FileNotFoundError("code-mower")) if argv[:2] == ["code-mower", "self-update"] else ok_ssh(argv), http_request=mk_http(), env={})
-            self.assertEqual((c1, r1["steps"][2]["status"], c2, r2["steps"][2]["status"], r2["steps"][2]["resume"]["ok"], c_bp, r_bp["steps"][2]["status"], bump_up[0], r_bp["steps"][2]["resume"]["ok"], c_osp, r_osp["steps"][2]["resume"]["ok"], c_losp, r_losp["steps"][2]["resume"]["ok"]), (1, "host_pairing_failed", 1, "host_verify_failed", True, 1, "host_pairing_failed", False, True, 1, True, 1, True))
+            self.assertEqual((c1, r1["steps"][2]["status"], c2, r2["steps"][2]["status"], r2["steps"][2]["resume"]["ok"], c_bp, r_bp["steps"][2]["status"], bump_up[0], r_bp["steps"][2]["resume"]["ok"], c_old, r_old["steps"][2]["status"], c_osp, r_osp["steps"][2]["resume"]["ok"], c_losp, r_losp["steps"][2]["resume"]["ok"]), (1, "host_pairing_failed", 1, "host_verify_failed", True, 1, "host_pairing_failed", False, True, 1, "host_pairing_failed", 1, True, 1, True))
             now3, now4, log_to = [0.0], [0.0], []
             r3, c3 = upgrade_fleet.run_fleet_upgrade(apply=True, version="3.1.0", cloud_gate_url=url_g, worker_hosts=[HOST_A], worker_token_env_file=env_f, rejoin_timeout=4.0, poll_interval=2.0, skip_local=True, skip_doctor=True, run=ok_ssh, http_request=mk_http(readyz_wp=None), clock=lambda: now3[0], sleep_fn=lambda s: now3.__setitem__(0, now3[0] + s), env={})
             r4, c4 = upgrade_fleet.run_fleet_upgrade(apply=True, version="3.1.0", cloud_gate_url=url_g, worker_hosts=[HOST_A], worker_token_env_file=env_f, rejoin_timeout=4.0, poll_interval=2.0, skip_local=True, skip_doctor=True, run=ok_ssh, http_request=mk_http(workers_list=[{"worker_id": "w-1", "version": "3.1.0", "stale": False, "draining": False, "last_seen_at": 100.0}]), clock=lambda: now4[0], sleep_fn=lambda s: now4.__setitem__(0, now4[0] + s), env={})
@@ -143,5 +145,6 @@ class UpgradeFleetTests(unittest.TestCase):
             self.assertEqual((c5, r5["steps"][2]["status"], r5["steps"][2]["resume"]["draining"], TOKEN_FIXTURE not in json.dumps(r5), c6, r6["steps"][2]["status"], r6["steps"][2]["resume"]["ok"], log6[-1], c7, r7["steps"][2]["wait"]["polls"]), (1, "resume_failed", None, True, 1, "drain_timeout", True, f"POST {url_g}/worker/resume", 0, 4))
             with redirect_stderr(io.StringIO()):
                 self.assertEqual(upgrade.main(["--fleet", "--version", "not-semver"]), 2)
-                with self.assertRaises(SystemExit) as abbrev_exc: upgrade.main(["--fl"])  # noqa: E701
-            self.assertEqual(abbrev_exc.exception.code, 2)
+                for bad_cli in (["--fl"], ["--fleet", "--app"]):
+                    with self.assertRaises(SystemExit) as abbrev_exc: upgrade.main(bad_cli)  # noqa: E701
+                    self.assertEqual(abbrev_exc.exception.code, 2)
