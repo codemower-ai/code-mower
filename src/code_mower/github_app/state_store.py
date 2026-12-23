@@ -510,8 +510,8 @@ class GateStateStore:
             global_draining = GLOBAL_DRAIN_TARGET in draining_ids
             in_flight_by_worker = self._in_flight_by_worker_tx(conn, ts)
             in_flight_total = self._count_in_flight_jobs_tx(conn, None, ts)
-            policy_row = conn.execute("SELECT COUNT(*) FROM repo_policies").fetchone()
-            return {"workers": self._list_workers_tx(conn, stale_after=stale_after, ts=ts, draining_ids=draining_ids, in_flight_by_worker=in_flight_by_worker), "queue": self._queue_summary_tx(conn, ts), "policy_count": int(policy_row[0]) if policy_row is not None else 0, "draining": bool(draining_workers), "global_draining": global_draining, "draining_workers": draining_workers, "in_flight_jobs": in_flight_total, "drained": global_draining and in_flight_total == 0}
+            policy_count = sum(1 for r in conn.execute("SELECT repo, policy_json, updated_at, updated_by FROM repo_policies ORDER BY repo ASC").fetchall() if self._decode_policy(r))
+            return {"workers": self._list_workers_tx(conn, stale_after=stale_after, ts=ts, draining_ids=draining_ids, in_flight_by_worker=in_flight_by_worker), "queue": self._queue_summary_tx(conn, ts), "policy_count": policy_count, "draining": bool(draining_workers), "global_draining": global_draining, "draining_workers": draining_workers, "in_flight_jobs": in_flight_total, "drained": global_draining and in_flight_total == 0}
     def queue_summary(self, *, now: float | None = None) -> dict[str, Any]:
         with self._lock, self._read_tx() as conn:
             return self._queue_summary_tx(conn, self._now_ts(now))

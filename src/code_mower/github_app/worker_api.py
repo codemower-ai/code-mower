@@ -43,7 +43,7 @@ def _parse_json(raw_body: bytes, allowed: frozenset[str] | None = None) -> dict[
     if allowed is not None and not set(pl).issubset(allowed): raise ValueError("unexpected fields")  # noqa: E701
     return pl
 def _parse_optional_json(raw_body: bytes, allowed: frozenset[str]) -> dict[str, Any]:
-    return {} if not raw_body.strip() else _parse_json(raw_body, allowed)
+    return {} if not raw_body else _parse_json(raw_body, allowed)
 def _lease_409(res: Mapping[str, Any]) -> tuple[int, dict[str, Any]]: return 409, {"ok": False, "status": res["status"], "reason": res["reason"]}  # noqa: E701
 def _can_publish_verdict(reconciler: Reconciler, repo: str | None = None) -> bool:
     c = reconciler.client

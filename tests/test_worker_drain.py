@@ -144,13 +144,17 @@ class WorkerDrainHttpTests(unittest.TestCase):
             self.assertEqual(self._req(port, "POST", "/worker/drain", None, bearer=TOKEN_FIXTURE)[0], 200)
             self.assertEqual(self._req(port, "POST", "/worker/resume", None, bearer=TOKEN_FIXTURE)[1], {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0})
             self.assertEqual(self._req(port, "POST", "/worker/drain", {"worker_id": "w-1"}, bearer=TOKEN_FIXTURE)[1]["worker_id"], "w-1")
-            for bad in (b"not-json", b"[]", b"\xff", {"extra": 1}, {"worker_id": None}, {"worker_id": "../bad"}, {"reason": None}):
+            for bad in (b"   ", b"\n\t", b"not-json", b"[]", b"\xff", {"extra": 1}, {"worker_id": None}, {"worker_id": "../bad"}, {"reason": None}):
                 self.assertEqual(self._req(port, "POST", "/worker/drain", bad, bearer=TOKEN_FIXTURE)[0], 400)
+            self.assertEqual(self._req(port, "POST", "/worker/resume", b"   ", bearer=TOKEN_FIXTURE)[0], 400)
             self.assertEqual(self._req(port, "POST", "/worker/resume", {"worker_id": "bad/id"}, bearer=TOKEN_FIXTURE)[0], 400)
             with mock.patch.object(store, "set_worker_drain", side_effect=sqlite3.OperationalError("locked")):
                 self.assertEqual(self._req(port, "POST", "/worker/drain", {}, bearer=TOKEN_FIXTURE)[:2], (503, {"error": "state_store_unavailable", "retryable": True}))
             with mock.patch.object(store, "set_worker_drain", side_effect=GateStateStoreError("closed")):
                 self.assertEqual(self._req(port, "POST", "/worker/resume", {}, bearer=TOKEN_FIXTURE)[0], 503)
+            # Corrupt persisted repo_policies row still fails closed with 503 on GET /worker/status.
+            store._conn_or_raise().execute("INSERT INTO repo_policies (repo, policy_json, updated_at, updated_by) VALUES ('acme/widget', '{bad-json', 1.0, 'operator')")
+            self.assertEqual(self._req(port, "GET", "/worker/status", bearer=TOKEN_FIXTURE)[:2], (503, {"error": "state_store_unavailable", "retryable": True}))
 
     def test_end_to_end_drain_lifecycle_status_and_worker_client_compat(self) -> None:
         checks: list[dict[str, Any]] = []
