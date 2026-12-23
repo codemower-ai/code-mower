@@ -7,7 +7,7 @@ from code_mower import config, package
 from .adoption import detect_repo_slug
 from .audit_limits import check_effective_audit_limits
 from .common import ACTIONS_COST_SAMPLE_DEFAULT, OBSERVER_ADOPTION_POSTURES
-from .github import check_github_setup
+from .github import _resolve_git_toplevel, check_github_setup
 from .models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_WARN, DoctorCheck, DoctorReport
 from .provider_local_cli import check_local_cli, check_local_cli_probe
 from .runtime import check_github_auth_surface, check_python_runtime, check_ripgrep
@@ -154,7 +154,9 @@ def run_policy_v2_doctor(
                 checks.append(check_local_cli_probe(lane_id, cli_lane, probe_runtime=True, http_timeout=http_timeout))
 
     if github or adoption or fix_branch_protection or gate_app_id is not None:
-        target_slug = repo_slug or detect_repo_slug(repo_root)
+        resolved_root = repo_root.resolve()
+        inferred_slug = detect_repo_slug(repo_root) if _resolve_git_toplevel(resolved_root).resolve() == resolved_root else ""
+        target_slug = repo_slug or inferred_slug
         resolved_repo_source = repo_source or ("git_remote" if target_slug else "")
         norm_slug = target_slug.strip().lower()
         placeholder_repo_target = bool(norm_slug) and (norm_slug == "owner/example" or "todo_" in norm_slug)
@@ -172,31 +174,32 @@ def run_policy_v2_doctor(
         is_cloud_app = isinstance(gate_cfg, Mapping) and str(gate_cfg.get("publisher") or "").strip().lower() == "cloud_app"
         if is_cloud_app:
             effective_config.pop("builder_identity", None)
-        github_checks = check_github_setup(
-            config=effective_config,
-            lanes=effective_lanes,
-            http_timeout=http_timeout,
-            actions_cost_sample=actions_cost_sample,
-            adoption=adoption,
-            adoption_posture=adoption_posture,
-            shareable=shareable,
-            repo_root=repo_root,
-            repo_source=resolved_repo_source,
-            fallback_checkout_root=repo_root,
-            gate_app_id=gate_app_id,
-            fix_branch_protection=fix_branch_protection and not placeholder_repo_target,
-            fix_branch_protection_dry_run=fix_branch_protection_dry_run and not placeholder_repo_target,
-            branch_protection_stage=branch_protection_stage,
+        checks.extend(
+            check_github_setup(
+                config=effective_config,
+                lanes=effective_lanes,
+                http_timeout=http_timeout,
+                actions_cost_sample=actions_cost_sample,
+                adoption=adoption,
+                adoption_posture=adoption_posture,
+                shareable=shareable,
+                repo_root=repo_root,
+                repo_source=resolved_repo_source,
+                fallback_checkout_root=repo_root,
+                gate_app_id=gate_app_id,
+                fix_branch_protection=fix_branch_protection and not placeholder_repo_target,
+                fix_branch_protection_dry_run=fix_branch_protection_dry_run and not placeholder_repo_target,
+                branch_protection_stage=branch_protection_stage,
+                skip_legacy_automerge=is_cloud_app,
+            )
         )
-        for check in github_checks:
-            if is_cloud_app and check.name in _CLOUD_APP_SKIPPED_GITHUB_CHECKS:
+        if is_cloud_app and target_slug:
+            for check_name in sorted(_CLOUD_APP_SKIPPED_GITHUB_CHECKS):
                 checks.append(DoctorCheck(
-                    check.name, STATUS_SKIP,
+                    check_name, STATUS_SKIP,
                     "Cloud Gate GitHub App manages merge posture directly; legacy Actions auto-merge settings are not required",
                     detail={"config_format": "policy_v2", "gate_publisher": "cloud_app"},
                 ))
-            else:
-                checks.append(check)
         if fix_branch_protection and placeholder_repo_target:
             checks.append(
                 DoctorCheck(

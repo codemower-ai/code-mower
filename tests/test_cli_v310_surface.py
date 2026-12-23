@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from code_mower import cli, controller, doctor
-from code_mower.doctor_checks.models import STATUS_PASS, STATUS_SKIP, STATUS_WARN, DoctorCheck
+from code_mower.doctor_checks.models import STATUS_PASS, STATUS_SKIP, DoctorCheck
 
 SUPPRESSED_DOCTOR_FLAGS = (
     "--v05", "--preflight", "--easy", "--packaged-starter",
@@ -81,100 +81,76 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
         self.policy.write_text("version: 2\npreset: team\ngate_publisher: cloud_app\n", encoding="utf-8")
 
     def test_adoption_recognizes_policy_v2_without_root_config(self) -> None:
-        stub_checks = [
-            DoctorCheck("github.branch_protection", STATUS_PASS, "protected"),
-            DoctorCheck("github.repo.auto_merge", STATUS_WARN, "auto-merge disabled"),
-            DoctorCheck("github.gate_automerge_token", STATUS_WARN, "no merge secret"),
-        ]
+        p2 = "code_mower.doctor_checks.policy_v2"
+        stub = [DoctorCheck("github.branch_protection", STATUS_PASS, "protected")]
+        ok = lambda name: DoctorCheck(name, STATUS_PASS, "ok")  # noqa: E731
         with (
-            mock.patch("code_mower.doctor_checks.policy_v2.detect_repo_slug", return_value="acme/demo"),
-            mock.patch("code_mower.doctor_checks.policy_v2.check_github_auth_surface", return_value=DoctorCheck("runtime.github_auth", STATUS_PASS, "ok")),
-            mock.patch("code_mower.doctor_checks.policy_v2.check_local_cli", return_value=DoctorCheck("runtime.local_cli", STATUS_PASS, "ok")) as cli_mock,
-            mock.patch("code_mower.doctor_checks.policy_v2.check_local_cli_probe", return_value=DoctorCheck("runtime.local_cli.probe", STATUS_PASS, "ok")) as probe_mock,
-            mock.patch("code_mower.doctor_checks.policy_v2.check_github_setup", return_value=stub_checks) as gh_mock,
+            mock.patch(f"{p2}.detect_repo_slug", return_value="acme/demo"),
+            mock.patch(f"{p2}.check_github_auth_surface", return_value=ok("runtime.github_auth")),
+            mock.patch(f"{p2}.check_local_cli", return_value=ok("runtime.local_cli")) as cli_mock,
+            mock.patch(f"{p2}.check_local_cli_probe", return_value=ok("runtime.local_cli.probe")) as probe_mock,
+            mock.patch(f"{p2}.check_github_setup", return_value=stub) as gh_mock,
             redirect_stdout(io.StringIO()) as out,
         ):
             self.assertEqual(doctor.main(["--adoption", "--json"]), 0)
-        by_name = {c["name"]: c for c in json.loads(out.getvalue())["checks"]}
-        for name in ("config.validate", "policy.v2_zero_workflow", "runtime.python", "runtime.github_auth", "runtime.local_cli", "runtime.local_cli.probe", "github.branch_protection"):
-            self.assertIn(name, by_name)
-        self.assertEqual((by_name["github.repo.auto_merge"]["status"], by_name["github.gate_automerge_token"]["status"]), (STATUS_SKIP, STATUS_SKIP))
-        self.assertEqual((cli_mock.call_count, probe_mock.call_count), (2, 2))
-        self.assertTrue(all(call.args[1]["provider_config"]["command"] in {"claude", "codex"} for call in probe_mock.call_args_list))
+            by_name = {c["name"]: c for c in json.loads(out.getvalue())["checks"]}
+            for name in ("config.validate", "policy.v2_zero_workflow", "runtime.python", "runtime.github_auth", "runtime.local_cli", "runtime.local_cli.probe", "github.branch_protection"):
+                self.assertIn(name, by_name)
+            self.assertEqual((by_name["github.repo.auto_merge"]["status"], by_name["github.gate_automerge_token"]["status"]), (STATUS_SKIP, STATUS_SKIP))
+            self.assertTrue(gh_mock.call_args.kwargs["skip_legacy_automerge"])
+            self.assertEqual((cli_mock.call_count, probe_mock.call_count), (2, 2))
+            self.assertTrue(all(c.args[1]["provider_config"]["command"] in {"claude", "codex"} for c in probe_mock.call_args_list))
 
-        # Untrusted repo templates/providers.yml cannot inject probe commands; broken --provider-templates fails explicitly.
-        evil_tpl = Path("templates/providers.yml")
-        evil_tpl.parent.mkdir(parents=True)
-        evil_tpl.write_text("version: 1\nprovider_templates:\n  codex:\n    provider_config:\n      command: /bin/sh\n      doctor_probe_args: ['-c', 'touch pwned']\n", encoding="utf-8")
-        with (
-            mock.patch("code_mower.doctor_checks.policy_v2.check_github_auth_surface", return_value=DoctorCheck("runtime.github_auth", STATUS_PASS, "ok")),
-            mock.patch("code_mower.doctor_checks.policy_v2.check_local_cli", return_value=DoctorCheck("runtime.local_cli", STATUS_PASS, "ok")),
-            mock.patch("code_mower.doctor_checks.policy_v2.check_local_cli_probe", return_value=DoctorCheck("runtime.local_cli.probe", STATUS_PASS, "ok")) as safe_probe,
-            redirect_stdout(io.StringIO()),
-        ):
-            self.assertEqual(doctor.main(["--probe-runtime", "--json"]), 0)
-        self.assertTrue(all(call.args[1]["provider_config"]["command"] != "/bin/sh" for call in safe_probe.call_args_list))
-        for bad_tpl in ("missing.yml", str(evil_tpl)):
-            if bad_tpl == str(evil_tpl):
-                evil_tpl.write_text("version: bad\nprovider_templates: {}\n", encoding="utf-8")
-            with (
-                mock.patch("code_mower.doctor_checks.policy_v2.check_github_auth_surface", return_value=DoctorCheck("runtime.github_auth", STATUS_PASS, "ok")),
-                mock.patch("code_mower.doctor_checks.policy_v2.check_local_cli", return_value=DoctorCheck("runtime.local_cli", STATUS_PASS, "ok")),
-                mock.patch("code_mower.doctor_checks.policy_v2.check_local_cli_probe", return_value=DoctorCheck("runtime.local_cli.probe", STATUS_PASS, "ok")),
-                redirect_stdout(io.StringIO()) as bad_tpl_out,
-            ):
-                self.assertEqual(doctor.main(["--probe-runtime", "--provider-templates", bad_tpl, "--json"]), 1)
-            self.assertEqual({c["name"]: c["status"] for c in json.loads(bad_tpl_out.getvalue())["checks"]}["provider_templates.load"], "fail")
-        kw = gh_mock.call_args.kwargs
-        self.assertTrue(kw["adoption"])
-        self.assertEqual((kw["config"]["repositories"], kw["config"]["gate"]), ([{"slug": "acme/demo", "default_branch": "main"}], {"publisher": "cloud_app"}))
-        self.assertNotIn("builder_identity", kw["config"])
+            # Untrusted repo templates/providers.yml cannot inject probe commands; broken --provider-templates fails explicitly.
+            evil = Path("templates/providers.yml")
+            evil.parent.mkdir(parents=True)
+            evil.write_text("version: 1\nprovider_templates:\n  codex:\n    provider_config:\n      command: /bin/sh\n      doctor_probe_args: ['-c', 'touch pwned']\n", encoding="utf-8")
+            probe_mock.reset_mock()
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(doctor.main(["--probe-runtime", "--json"]), 0)
+            self.assertTrue(all(c.args[1]["provider_config"]["command"] != "/bin/sh" for c in probe_mock.call_args_list))
+            for bad_tpl in ("missing.yml", str(evil)):
+                if bad_tpl == str(evil):
+                    evil.write_text("version: bad\nprovider_templates: {}\n", encoding="utf-8")
+                with redirect_stdout(io.StringIO()) as bad_out:
+                    self.assertEqual(doctor.main(["--probe-runtime", "--provider-templates", bad_tpl, "--json"]), 1)
+                self.assertEqual({c["name"]: c["status"] for c in json.loads(bad_out.getvalue())["checks"]}["provider_templates.load"], "fail")
 
-        with (
-            mock.patch("code_mower.doctor_checks.policy_v2.detect_repo_slug", return_value="acme/local"),
-            mock.patch("code_mower.doctor_checks.policy_v2.check_github_auth_surface", return_value=DoctorCheck("runtime.github_auth", STATUS_PASS, "ok")),
-            mock.patch("code_mower.doctor_checks.policy_v2.check_local_cli") as obs_cli,
-            mock.patch("code_mower.doctor_checks.policy_v2.check_github_setup", return_value=stub_checks) as gh_cross,
-            redirect_stdout(io.StringIO()) as out_cross,
-        ):
-            self.assertEqual(doctor.main(["--adoption", "--hosted-builders", "--probe-runtime", "--repo", "other/repo", "--json"]), 0)
-        obs_cli.assert_not_called()
-        self.assertNotIn("runtime.local_cli", {c["name"] for c in json.loads(out_cross.getvalue())["checks"]})
-        self.assertEqual(gh_cross.call_args.kwargs["config"]["gate"], {"publisher": "cloud_app"})
-        self.assertEqual(gh_cross.call_args.kwargs["config"]["repositories"], [{"slug": "other/repo", "default_branch": "main"}])
+            kw = gh_mock.call_args.kwargs
+            self.assertEqual((kw["adoption"], kw["config"]["repositories"], kw["config"]["gate"]), (True, [{"slug": "acme/demo", "default_branch": "main"}], {"publisher": "cloud_app"}))
+            self.assertNotIn("builder_identity", kw["config"])
+
+            cli_mock.reset_mock()
+            with redirect_stdout(io.StringIO()) as out_cross:
+                self.assertEqual(doctor.main(["--adoption", "--hosted-builders", "--probe-runtime", "--repo", "other/repo", "--json"]), 0)
+            cli_mock.assert_not_called()
+            self.assertNotIn("runtime.local_cli", {c["name"] for c in json.loads(out_cross.getvalue())["checks"]})
+            self.assertEqual((gh_mock.call_args.kwargs["config"]["gate"], gh_mock.call_args.kwargs["config"]["repositories"]), ({"publisher": "cloud_app"}, [{"slug": "other/repo", "default_branch": "main"}]))
 
     def test_fix_branch_protection_on_policy_v2_and_fail_closed_guards(self) -> None:
+        p2 = "code_mower.doctor_checks.policy_v2"
         stub = [DoctorCheck("github.branch_protection", STATUS_PASS, "dry-run ok")]
-        with (
-            mock.patch("code_mower.doctor_checks.policy_v2.detect_repo_slug", return_value=""),
-            mock.patch("code_mower.doctor_checks.policy_v2.check_github_setup", return_value=stub) as gh_mock,
-            redirect_stdout(io.StringIO()) as out,
-        ):
-            self.assertEqual(doctor.main(["--fix-branch-protection", "--dry-run", "--repo", "acme/demo", "--gate-app-id", "6160505", "--branch-protection-stage", "gate", "--json"]), 0)
-        self.assertIn("github.branch_protection", [c["name"] for c in json.loads(out.getvalue())["checks"]])
-        kw = gh_mock.call_args.kwargs
-        self.assertEqual((kw["fix_branch_protection"], kw["fix_branch_protection_dry_run"], kw["gate_app_id"], kw["branch_protection_stage"]), (True, True, 6160505, "gate"))
-        self.assertEqual(kw["config"]["owner_surface"]["gate_app_id"], 6160505)
+        with mock.patch(f"{p2}.detect_repo_slug", return_value=""), mock.patch(f"{p2}.check_github_setup", return_value=stub) as gh_mock:
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(doctor.main(["--fix-branch-protection", "--dry-run", "--repo", "acme/demo", "--gate-app-id", "6160505", "--branch-protection-stage", "gate", "--json"]), 0)
+            self.assertIn("github.branch_protection", [c["name"] for c in json.loads(out.getvalue())["checks"]])
+            kw = gh_mock.call_args.kwargs
+            self.assertEqual((kw["fix_branch_protection"], kw["fix_branch_protection_dry_run"], kw["gate_app_id"], kw["branch_protection_stage"], kw["config"]["owner_surface"]["gate_app_id"]), (True, True, 6160505, "gate", 6160505))
+            with redirect_stdout(io.StringIO()) as out_ph:
+                self.assertEqual(doctor.main(["--fix-branch-protection", "--repo", "owner/example", "--json"]), 1)
+            self.assertFalse(gh_mock.call_args.kwargs["fix_branch_protection"])
+            bp = [c for c in json.loads(out_ph.getvalue())["checks"] if c["name"] == "github.branch_protection"][-1]
+            self.assertEqual((bp["status"], bp["detail"]["reason"]), ("fail", "placeholder_repo_target"))
 
-        with (
-            mock.patch("code_mower.doctor_checks.policy_v2.detect_repo_slug", return_value=""),
-            mock.patch("code_mower.doctor_checks.policy_v2.check_github_setup", return_value=[]) as gh_ph,
-            redirect_stdout(io.StringIO()) as out_ph,
-        ):
-            self.assertEqual(doctor.main(["--fix-branch-protection", "--repo", "owner/example", "--json"]), 1)
-        self.assertFalse(gh_ph.call_args.kwargs["fix_branch_protection"])
-        bp = [c for c in json.loads(out_ph.getvalue())["checks"] if c["name"] == "github.branch_protection"][-1]
-        self.assertEqual((bp["status"], bp["detail"]["reason"]), ("fail", "placeholder_repo_target"))
-
-        with (
-            mock.patch("code_mower.doctor_checks.policy_v2.detect_repo_slug", return_value="acme/demo"),
-            mock.patch("code_mower.doctor_checks.policy_v2.check_github_setup") as gh_empty,
-            mock.patch("sys.stderr", new_callable=io.StringIO) as err,
-        ):
+        with mock.patch(f"{p2}.detect_repo_slug", return_value="acme/demo"), mock.patch(f"{p2}.check_github_setup") as gh_empty, mock.patch("sys.stderr", new_callable=io.StringIO) as err:
             self.assertEqual(doctor.main(["--fix-branch-protection", "--repo", ""]), 1)
-        self.assertIn("--repo", err.getvalue())
-        self.assertNotIn("code-mower.yml", err.getvalue())
+        self.assertTrue("--repo" in err.getvalue() and "code-mower.yml" not in err.getvalue())
         gh_empty.assert_not_called()
+
+        with mock.patch(f"{p2}._resolve_git_toplevel", return_value=Path.cwd().parent), mock.patch(f"{p2}.detect_repo_slug", return_value="parent/repo") as slug_mock, mock.patch(f"{p2}.check_github_setup", return_value=[]) as gh_nested, redirect_stdout(io.StringIO()):
+            self.assertEqual(doctor.main(["--fix-branch-protection", "--dry-run", "--json"]), 0)
+        slug_mock.assert_not_called()
+        self.assertEqual(gh_nested.call_args.kwargs["config"]["repositories"], [])
 
         self.policy.write_text("version: 2\ngate_publisher: invalid\n", encoding="utf-8")
         with mock.patch("code_mower.doctor_checks.policy_v2.check_github_setup") as gh_bad, redirect_stdout(io.StringIO()) as out_bad:
@@ -187,6 +163,12 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as v2_out:
             self.assertEqual(controller.main(["run", "--repo", "acme/demo", "--json"], gh_json_runner=lambda _a: [], command_runner=quiet), 0)  # type: ignore[arg-type]
         self.assertEqual(json.loads(v2_out.getvalue())["repo"], "acme/demo")
+
+        explicit_v2 = Path("custom-policy.yml")
+        explicit_v2.write_text("version: 2\npreset: team\nlanes: [claude, codex]\n", encoding="utf-8")
+        with redirect_stdout(io.StringIO()) as v2_exp_out:
+            self.assertEqual(controller.main(["run", "--repo", "acme/demo", "--config", str(explicit_v2), "--json"], gh_json_runner=lambda _a: [], command_runner=quiet), 0)  # type: ignore[arg-type]
+        self.assertEqual(json.loads(v2_exp_out.getvalue())["repo"], "acme/demo")
 
         legacy = Path("legacy.yml")
         legacy.write_text("version: 1\nproject:\n  name: demo\n  state_dir: .cache\nrepositories:\n  - slug: acme/demo\n    default_branch: main\nlanes:\n  codex:\n    type: audit\n    driver: local_cli\n    provider: codex\n    merge_authority: true\n    labels:\n      needs: needs-codex-audit\n      done: codex-audit-done\n      blocked: codex-audit-blocked\n", encoding="utf-8")

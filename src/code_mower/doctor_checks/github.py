@@ -169,6 +169,7 @@ def check_github_setup(
     fix_branch_protection: bool = False,
     fix_branch_protection_dry_run: bool = False,
     branch_protection_stage: str | None = None,
+    skip_legacy_automerge: bool = False,
 ) -> list[DoctorCheck]:
     checks: list[DoctorCheck] = []
     gh_path = shutil.which("gh")
@@ -384,7 +385,7 @@ def check_github_setup(
                 github_app_secrets_present=github_app_secrets_present,
             )
         )
-        if has_merge_authority:
+        if has_merge_authority and not skip_legacy_automerge:
             checks.append(
                 check_repo_auto_merge(
                     slug=slug,
