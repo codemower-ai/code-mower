@@ -973,8 +973,9 @@ class DoctorFleetTests(unittest.TestCase):
             "code-mower &>out.log codex-audit --pr 1",
             "code-mower&>>out.log codex-audit --pr 1",
             "cat <<'DATA'; cat <<'EXEC' | bash\nhello\nDATA\ncode-mower codex-audit --pr 1\nEXEC",
-            "cat <<'EOF' |\n  bash\ncode-mower codex-audit --pr 1\nEOF",
+            "cat <<'EOF' |\ncode-mower codex-audit --pr 1\nEOF\n  bash",
             "cat <<'EOF' \\\n  | bash\ncode-mower codex-audit --pr 1\nEOF",
+            "<<'EOF' bash\ncode-mower codex-audit --pr 1\nEOF",
             "while code-mower codex-audit --pr 1; do break; done",
             "until CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh; do sleep 1; done",
             ">out.log code-mower codex-audit --pr 1",
@@ -1035,7 +1036,9 @@ class DoctorFleetTests(unittest.TestCase):
             "bash script.sh <<'EOF'\ncode-mower codex-audit --pr 1\nEOF",
             "bash -c 'cat' <<'EOF'\ncode-mower codex-audit --pr 1\nEOF",
             "cat <<'EXEC' | bash; cat <<'DATA'\necho ok\nEXEC\ncode-mower codex-audit --pr 1\nDATA",
-            "cat <<'EOF' |\n  grep foo\ncode-mower codex-audit --pr 1\nEOF",
+            "cat <<'EOF' |\ncode-mower codex-audit --pr 1\nEOF\n  grep foo",
+            "bash <<'EOF' script.sh\ncode-mower codex-audit --pr 1\nEOF",
+            "bash <<'EOF' -c 'cat'\ncode-mower codex-audit --pr 1\nEOF",
         ):
             self.assertFalse(doctor_fleet._workflow_has_cm_invocation(_wf(negative)), negative)
         t0 = time.monotonic()
@@ -1043,6 +1046,7 @@ class DoctorFleetTests(unittest.TestCase):
         self.assertFalse(doctor_fleet._workflow_has_cm_invocation(_wf("cat <<EOF\n" + "$(" * 10000 + "\nEOF")))
         self.assertFalse(doctor_fleet._workflow_has_cm_invocation(_wf("cat " + "<<a " * 3000 + "\na")))
         self.assertFalse(doctor_fleet._workflow_has_cm_invocation(_wf("echo $((" + "(" * 10000 + "1" + ")" * 10000 + "))")))
+        self.assertFalse(doctor_fleet._workflow_has_cm_invocation(_wf("echo " + "a" * 20000 + " (" * 2000)))
         self.assertLess(time.monotonic() - t0, 0.5)
 
 if __name__ == "__main__":

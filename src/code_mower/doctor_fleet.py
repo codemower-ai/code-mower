@@ -443,42 +443,55 @@ def _split_shell_segments(run_s: str, *, _hd_depth: int = 0) -> list[str]:
     segs: list[str] = []
     cur: list[str] = []
     heredocs: list[list[Any]] = []
+    seg_heredocs: list[list[Any]] = []
     pipe_heredocs: list[list[Any]] = []
+    deferred_heredocs: list[list[Any]] = []
     pstack: list[str] = []
-    cmd_stack: list[tuple[list[str], bool, bool, list[list[Any]]]] = []
+    cmd_stack: list[tuple[list[str], bool, bool, list[list[Any]], list[list[Any]]]] = []
     in_sq = in_dq = after_pipe = pending_cont = pending_pipe = False
     arr_depth = 0
-    cur_is_shell: bool | None = None
+
+    def _finalize_heredoc(hd: list[Any]) -> None:
+        _, _, is_exec, quoted, hd_body = hd
+        if hd_body and _hd_depth < 2:
+            joined = "\n".join(hd_body)
+            if is_exec: segs.extend(_split_shell_segments(joined, _hd_depth=_hd_depth + 1))  # noqa: E701
+            elif not quoted:
+                for sub in _extract_unquoted_heredoc_cmdsubs(joined):
+                    segs.extend(_split_shell_segments(sub, _hd_depth=_hd_depth + 1))
 
     def _flush(*, end_pipeline: bool = False) -> None:
-        nonlocal cur_is_shell, after_pipe
-        cur_is_shell = None
+        nonlocal after_pipe
         if cur:
             if s := "".join(cur).strip():
                 segs.append(s)
-                if after_pipe and pipe_heredocs and _is_shell_heredoc_cmd(s):
-                    for hd in pipe_heredocs: hd[2] = True  # noqa: E701
+                is_sh = _is_shell_heredoc_cmd(s) if (seg_heredocs or (after_pipe and pipe_heredocs)) else False
+                if is_sh:
+                    for hd in seg_heredocs: hd[2] = True  # noqa: E701
+                    if after_pipe:
+                        for hd in pipe_heredocs: hd[2] = True  # noqa: E701
             cur.clear()
+        seg_heredocs.clear()
         if end_pipeline:
             after_pipe = False
             pipe_heredocs.clear()
+            if deferred_heredocs:
+                for hd in deferred_heredocs: _finalize_heredoc(hd)  # noqa: E701
+                deferred_heredocs.clear()
 
     def _in_arr() -> bool: return bool(pstack) and pstack[-1] == "arr"  # noqa: E704
     def _in_arith() -> bool: return bool(pstack) and pstack[-1] == "arith"  # noqa: E704
 
     for raw in text.split("\n"):
         if heredocs and not pending_cont:
-            delim, strip_tabs, is_exec, quoted, hd_body = heredocs[0]
+            hd = heredocs[0]
+            delim, strip_tabs, is_exec, quoted, hd_body = hd
             if (raw.lstrip("\t") if strip_tabs else raw) == delim:
                 heredocs.pop(0)
-                if hd_body and _hd_depth < 2:
-                    joined = "\n".join(hd_body)
-                    if is_exec: segs.extend(_split_shell_segments(joined, _hd_depth=_hd_depth + 1))  # noqa: E701
-                    elif not quoted:
-                        for sub in _extract_unquoted_heredoc_cmdsubs(joined):
-                            segs.extend(_split_shell_segments(sub, _hd_depth=_hd_depth + 1))
+                if pending_pipe: deferred_heredocs.append(hd)  # noqa: E701
+                else: _finalize_heredoc(hd)  # noqa: E701
                 continue
-            if is_exec or not quoted: hd_body.append(raw)  # noqa: E701
+            if is_exec or not quoted or pending_pipe: hd_body.append(raw)  # noqa: E701
             continue
         esc, line_cont, ends_pipe, i, n = False, False, pending_pipe, 0, len(raw)
         while i < n:
@@ -493,17 +506,17 @@ def _split_shell_segments(run_s: str, *, _hd_depth: int = 0) -> list[str]:
                 esc = True
             elif not in_sq and ch == "`":
                 if pstack and pstack[-1] == "bt":
-                    _flush(end_pipeline=True); pstack.pop(); cur, in_dq, after_pipe, pipe_heredocs = cmd_stack.pop()  # noqa: E702
+                    _flush(end_pipeline=True); pstack.pop(); cur, in_dq, after_pipe, seg_heredocs, pipe_heredocs = cmd_stack.pop()  # noqa: E702
                 else:
                     if not _in_arr(): cur.append("__SUB__")  # noqa: E701
-                    cmd_stack.append((cur, in_dq, after_pipe, pipe_heredocs)); cur, in_dq, after_pipe, pipe_heredocs, cur_is_shell = [], False, False, [], None; pstack.append("bt")  # noqa: E702
+                    cmd_stack.append((cur, in_dq, after_pipe, seg_heredocs, pipe_heredocs)); cur, in_dq, after_pipe, seg_heredocs, pipe_heredocs = [], False, False, [], []; pstack.append("bt")  # noqa: E702
             elif not in_sq and ch == "$" and i + 1 < n and raw[i + 1] == "(":
                 if i + 2 < n and raw[i + 2] == "(":
                     if not in_dq: pstack.extend(("arith", "arith"))  # noqa: E701
                     if not _in_arr(): cur.append("((" if not in_dq else "$((")  # noqa: E701
                     i += 3; continue  # noqa: E702
                 if not _in_arr(): cur.append("__SUB__")  # noqa: E701
-                cmd_stack.append((cur, in_dq, after_pipe, pipe_heredocs)); cur, in_dq, after_pipe, pipe_heredocs, cur_is_shell = [], False, False, [], None; pstack.append("cmdsub")  # noqa: E702
+                cmd_stack.append((cur, in_dq, after_pipe, seg_heredocs, pipe_heredocs)); cur, in_dq, after_pipe, seg_heredocs, pipe_heredocs = [], False, False, [], []; pstack.append("cmdsub")  # noqa: E702
                 i += 2; continue  # noqa: E702
             elif ch == "'" and not in_dq:
                 in_sq = not in_sq
@@ -524,12 +537,12 @@ def _split_shell_segments(run_s: str, *, _hd_depth: int = 0) -> list[str]:
                         if not _in_arr(): cur.append(")")  # noqa: E701
                 elif ch == "(" and i + 1 < n and raw[i + 1] == "(":
                     pstack.extend(("arith", "arith")); cur.append("(("); i += 2; continue  # noqa: E702
-                elif ch == "(" and _ARRAY_LHS_RE.search("".join(cur)):
+                elif ch == "(" and cur and cur[-1] == "=" and _ARRAY_LHS_RE.search("".join(cur[-256:])):
                     cur.append("("); pstack.append("arr"); arr_depth += 1  # noqa: E702
                 elif ch == "(": _flush(end_pipeline=True); pstack.append("cmd")  # noqa: E701, E702
                 elif ch == ")":
                     _flush(end_pipeline=True)
-                    if pstack and pstack[-1] == "cmdsub": pstack.pop(); cur, in_dq, after_pipe, pipe_heredocs = cmd_stack.pop()  # noqa: E701, E702
+                    if pstack and pstack[-1] == "cmdsub": pstack.pop(); cur, in_dq, after_pipe, seg_heredocs, pipe_heredocs = cmd_stack.pop()  # noqa: E701, E702
                     elif pstack and pstack[-1] == "cmd": pstack.pop()  # noqa: E701
                 elif ch == ";": _flush(end_pipeline=True)  # noqa: E701
                 elif ch in "&|" and i + 1 < n and raw[i + 1] == ch: _flush(end_pipeline=True); i += 2; continue  # noqa: E701, E702
@@ -547,9 +560,9 @@ def _split_shell_segments(run_s: str, *, _hd_depth: int = 0) -> list[str]:
                         lxr = shlex.shlex(delim_slice, posix=False, punctuation_chars=";&|()<>"); lxr.whitespace_split, lxr.commenters = True, ""; raw_d = lxr.get_token() or ""  # noqa: E702
                     except ValueError: delim, raw_d = None, ""  # noqa: E701
                     if delim and not all(c in ";&|()<>" for c in delim):
-                        if cur_is_shell is None: cur_is_shell = _is_shell_heredoc_cmd("".join(cur))  # noqa: E701
-                        hd_entry: list[Any] = [delim, strip_tabs, cur_is_shell, any(c in raw_d for c in ("'", '"', "\\")), []]
+                        hd_entry: list[Any] = [delim, strip_tabs, False, any(c in raw_d for c in ("'", '"', "\\")), []]
                         heredocs.append(hd_entry)
+                        seg_heredocs.append(hd_entry)
                         pipe_heredocs.append(hd_entry)
                     cur.append(raw[i:j]); i = j; continue  # noqa: E702
                 else: cur.append(ch)  # noqa: E701
@@ -557,21 +570,16 @@ def _split_shell_segments(run_s: str, *, _hd_depth: int = 0) -> list[str]:
                 if not _in_arr(): cur.append(ch)  # noqa: E701
             i += 1
         pending_pipe = ends_pipe and not in_sq and not in_dq
-        pending_cont = line_cont or pending_pipe
+        pending_cont = line_cont
         if in_sq or in_dq:
             if not line_cont and not _in_arr(): cur.append("\n")  # noqa: E701
-        elif not pending_cont and not _in_arr():
+        elif not pending_cont and not pending_pipe and not _in_arr():
             _flush(end_pipeline=True)
     _flush(end_pipeline=True)
     while cmd_stack:
-        cur, _, after_pipe, pipe_heredocs = cmd_stack.pop(); _flush(end_pipeline=True)  # noqa: E702
-    for _, _, is_exec, quoted, hd_body in heredocs:
-        if hd_body and _hd_depth < 2:
-            joined = "\n".join(hd_body)
-            if is_exec: segs.extend(_split_shell_segments(joined, _hd_depth=_hd_depth + 1))  # noqa: E701
-            elif not quoted:
-                for sub in _extract_unquoted_heredoc_cmdsubs(joined):
-                    segs.extend(_split_shell_segments(sub, _hd_depth=_hd_depth + 1))
+        cur, _, after_pipe, seg_heredocs, pipe_heredocs = cmd_stack.pop(); _flush(end_pipeline=True)  # noqa: E702
+    for hd in heredocs:
+        _finalize_heredoc(hd)
     return segs
 
 
