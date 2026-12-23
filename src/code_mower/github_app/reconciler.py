@@ -530,7 +530,11 @@ def _normalize_changed_file_entry(
             return None
         additions = entry.get("additions")
         deletions = entry.get("deletions")
-        has_counts = type(additions) is int and additions >= 0 and type(deletions) is int and deletions >= 0
+        changes = entry.get("changes")
+        has_counts = (
+            type(additions) is int and additions >= 0 and type(deletions) is int and deletions >= 0
+            and (changes is None or (type(changes) is int and changes == additions + deletions))
+        )
         raw_prev = entry.get("previous_filename")
         previous_filename = (
             raw_prev.strip() if isinstance(raw_prev, str) and raw_prev.strip() else None
@@ -3177,7 +3181,12 @@ class Reconciler:
                     continue
                 additions = item.get("additions")
                 deletions = item.get("deletions")
-                has_counts = _as_non_negative_int(additions) is not None and _as_non_negative_int(deletions) is not None
+                changes = item.get("changes")
+                has_counts = (
+                    _as_non_negative_int(additions) is not None
+                    and _as_non_negative_int(deletions) is not None
+                    and (changes is None or (type(changes) is int and changes == additions + deletions))
+                )
                 raw_prev = item.get("previous_filename")
                 previous_filename = raw_prev if isinstance(raw_prev, str) else ("" if raw_prev is not None else None)
                 parsed_files.append(

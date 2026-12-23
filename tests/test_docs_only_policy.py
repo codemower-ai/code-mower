@@ -32,11 +32,12 @@ def _mk_cr(*, pr: int = 10, sha: str = HEAD, lane: str = "codex", verdict: str =
     return {**pl, "id": cid, "app": {"slug": "code-mower-app"}, "started_at": ts, "completed_at": ts}
 
 
-def _doc_file(path: str, status: str = "modified", *, additions: int = 2, deletions: int = 1, **extra: Any) -> dict[str, Any]:
-    return {"filename": path, "status": status, "additions": additions, "deletions": deletions, **extra}
+def _doc_file(path: str, status: str = "modified", *, additions: int = 2, deletions: int = 1, mode: str | None = "100644", old_mode: str | None = None, **extra: Any) -> dict[str, Any]:
+    resolved_old = ("000000" if status == "added" else "100644") if old_mode is None else old_mode
+    return {"filename": path, "status": status, "additions": additions, "deletions": deletions, **({"mode": mode} if mode is not None else {}), **({"old_mode": resolved_old} if resolved_old is not None else {}), **extra}
 
 
-def _mk_snap(*, files: tuple[Any, ...] | None = ({"filename": "docs/guide.md", "status": "modified", "additions": 2, "deletions": 1},), incomplete: bool = False, files_count: int | None = None, pr_files: int | None = None, base_ref: str = "main", default_branch: str = "main", policy: policy_parity.RepoPolicy | None = None, labels: tuple[str, ...] = ("builder:antigravity", "needs-codex-audit", "codex-audit-blocked"), runs: tuple[dict[str, Any], ...] = (), statuses: tuple[dict[str, Any], ...] = (), comments: tuple[dict[str, Any], ...] = (), pub_runs: dict[int, dict[str, Any]] | None = None, latest_base_change_at: str = "") -> PullRequestSnapshot:
+def _mk_snap(*, files: tuple[Any, ...] | None = ({"filename": "docs/guide.md", "status": "modified", "additions": 2, "deletions": 1, "old_mode": "100644", "new_mode": "100644"},), incomplete: bool = False, files_count: int | None = None, pr_files: int | None = None, base_ref: str = "main", default_branch: str = "main", policy: policy_parity.RepoPolicy | None = None, labels: tuple[str, ...] = ("builder:antigravity", "needs-codex-audit", "codex-audit-blocked"), runs: tuple[dict[str, Any], ...] = (), statuses: tuple[dict[str, Any], ...] = (), comments: tuple[dict[str, Any], ...] = (), pub_runs: dict[int, dict[str, Any]] | None = None, latest_base_change_at: str = "") -> PullRequestSnapshot:
     return PullRequestSnapshot(repo="acme/widget", repo_id=101, pr_number=10, head_sha=HEAD, state="open", draft=False, author="builder-bot", labels=labels, head_ref="antigravity/docs-update", base_ref=base_ref, updated_at="2026-12-14T00:00:00Z", default_branch=default_branch, changed_files=files, changed_files_incomplete=incomplete, changed_files_count=files_count, pr_changed_files=pr_files, check_runs=(CI_OK, *runs), commit_statuses=statuses, comments=comments, publication_runs=pub_runs or {}, actions_read_enabled=bool(pub_runs), decision_authorities=("triage-bot",), owner_logins=("repo-owner",), repo_policy=policy, latest_base_change_at=latest_base_change_at)
 
 
@@ -125,9 +126,13 @@ class DocsOnlyBlockingPolicyTests(unittest.TestCase):
             ("protected_doc", _mk_snap(files=(_doc_file("docs/security/runbook.md"),), policy=docs_pol, runs=(cr_p2,))),
             ("removed_doc", _mk_snap(files=(_doc_file("docs/guide.md", "removed"),), policy=docs_pol, runs=(cr_p2,))),
             ("mode_only_doc", _mk_snap(files=(_doc_file("docs/guide.md", additions=0, deletions=0),), policy=docs_pol, runs=(cr_p2,))),
-            ("missing_line_counts_doc", _mk_snap(files=({"filename": "docs/guide.md", "status": "modified"},), policy=docs_pol, runs=(cr_p2,))),
+            ("missing_line_counts_doc", _mk_snap(files=({"filename": "docs/guide.md", "status": "modified", "old_mode": "100644", "new_mode": "100644"},), policy=docs_pol, runs=(cr_p2,))),
+            ("missing_mode_doc", _mk_snap(files=({"filename": "docs/guide.md", "status": "modified", "additions": 2, "deletions": 1},), policy=docs_pol, runs=(cr_p2,))),
+            ("modified_missing_old_mode", _mk_snap(files=({"filename": "docs/guide.md", "status": "modified", "additions": 2, "deletions": 1, "mode": "100644"},), policy=docs_pol, runs=(cr_p2,))),
+            ("mode_transition_doc", _mk_snap(files=(_doc_file("docs/guide.md", old_mode="100755"),), policy=docs_pol, runs=(cr_p2,))),
+            ("inconsistent_changes_count", _mk_snap(files=(_doc_file("docs/guide.md", changes=99),), policy=docs_pol, runs=(cr_p2,))),
             ("symlink_mode_doc", _mk_snap(files=(_doc_file("docs/guide.md", "added", mode="120000"),), policy=docs_pol, runs=(cr_p2,))),
-            ("exec_mode_doc", _mk_snap(files=(_doc_file("docs/guide.md", "added", new_mode="100755"),), policy=docs_pol, runs=(cr_p2,))),
+            ("exec_mode_doc", _mk_snap(files=(_doc_file("docs/guide.md", "added", mode=None, new_mode="100755"),), policy=docs_pol, runs=(cr_p2,))),
             ("renamed_doc", _mk_snap(files=({"filename": "docs/new.md", "status": "renamed", "previous_filename": "docs/old.md"},), policy=docs_pol, runs=(cr_p2,))),
             ("copied_doc", _mk_snap(files=({"filename": "docs/copy.md", "status": "copied", "previous_filename": "docs/orig.md"},), policy=docs_pol, runs=(cr_p2,))),
             ("missing_status", _mk_snap(files=({"filename": "docs/guide.md"},), policy=docs_pol, runs=(cr_p2,))),
@@ -169,10 +174,10 @@ class DocsOnlyBlockingPolicyTests(unittest.TestCase):
         waive_p3 = _dec(911, "triage-bot", {"id": "D-P3", "scope": "finding", "finding_id": fid_p3, "by": "owner", "head_sha": HEAD})
         self.assertEqual((ev(_mk_snap(policy=docs_pol, comments=(pub_p2_c,), pub_runs={601: pub_p2_r})).state, ev(_mk_snap(files=(_doc_file("docs/guide.md"), _doc_file("src/app.py")), policy=docs_pol, comments=(pub_p2_c,), pub_runs={601: pub_p2_r})).reasons, ev(_mk_snap(policy=docs_pol, comments=(pub_p1d_c,), pub_runs={602: pub_p1d_r})).reasons, ev(_mk_snap(policy=docs_pol, comments=(pub_p1d_c, waive_p1), pub_runs={602: pub_p1d_r})).state, ev(_mk_snap(policy=docs_pol, comments=(pub_p3id_c,), pub_runs={603: pub_p3id_r})).reasons, ev(_mk_snap(policy=docs_pol, comments=(pub_p3id_c, waive_p3), pub_runs={603: pub_p3id_r})).state, ev(_mk_snap(policy=docs_pol, comments=(pub_p3noenv_c,), pub_runs={604: pub_p3noenv_r})).reasons, ev(_mk_snap(policy=docs_pol, comments=(pub_p2desig_c,), pub_runs={605: pub_p2desig_r})).reasons), ("success", ("audit_blocked",), ("audit_blocked",), "success", ("audit_blocked",), "success", ("audit_blocked",), ("audit_blocked",)))
 
-        # 7. Private repo Reconciler fetches timeline for docs-only blocked checks so base_ref_changed blocks stale pre-change audits.
+        # 7. Private repo Reconciler fetches timeline for docs-only blocked checks so base_ref_changed blocks stale pre-change audits, and rejects inconsistent `changes` counts.
         srv = _PolicyFakeServer(profile_name="active", allow_actions_read=False)
         srv.set_pr("acme/widget", 10, head_sha=HEAD, labels=("builder:antigravity", "needs-codex-audit", "codex-audit-blocked"), repo_private=True)
-        srv.files[("acme/widget", 10)] = [{"filename": "docs/guide.md", "status": "modified", "additions": 2, "deletions": 1}]
+        srv.files[("acme/widget", 10)] = [{"filename": "docs/guide.md", "status": "modified", "additions": 2, "deletions": 1, "changes": 3, "old_mode": "100644", "new_mode": "100644"}]
         srv.set_checks("acme/widget", HEAD, [CI_OK, cr_p2])
         srv.timelines[("acme/widget", 10)] = [{"event": "base_ref_changed", "created_at": "2026-12-14T00:06:00Z"}]
         cli = GitHubAppClient(InstallationTokenProvider(_make_config(profile_name="active", repos=("acme/widget",), allow_actions_read=False, app_slug="code-mower-app"), transport=srv.auth_transport, signer=_dummy_signer, clock=srv.clock), transport=srv.api_transport, clock=srv.clock, sleep=srv.clock.sleep)
@@ -180,7 +185,9 @@ class DocsOnlyBlockingPolicyTests(unittest.TestCase):
         v_stale = rec.reconcile_pr("acme/widget", 10).verdict
         srv.set_checks("acme/widget", HEAD, [CI_OK, _mk_cr(findings=p2_only, ts="2026-12-14T00:07:00Z")])
         v_fresh = rec.reconcile_pr("acme/widget", 10).verdict
-        self.assertEqual((v_stale.reasons, v_fresh.state), (("audit_blocked",), "success"))
+        srv.files[("acme/widget", 10)] = [{"filename": "docs/guide.md", "status": "modified", "additions": 2, "deletions": 1, "changes": 99, "old_mode": "100644", "new_mode": "100644"}]
+        v_bad_chg = rec.reconcile_pr("acme/widget", 10).verdict
+        self.assertEqual((v_stale.reasons, v_fresh.state, v_bad_chg.reasons), (("audit_blocked",), "success", ("audit_blocked",)))
 
 
 if __name__ == "__main__":
