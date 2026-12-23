@@ -537,18 +537,21 @@ def _exec_lane_job_with_token(canonical: str, *, token: str, gh_cfg: str | None,
             from . import claude_audit_pr, codex_audit_pr
             res = codex_audit_pr.audit_pr(codex_audit_pr.AuditConfig(github_token=token, repo_paths={repo: repo_path}, codex_cli_path=os.environ.get("CODEX_CLI_PATH", codex_audit_pr.DEFAULT_CODEX_CLI_PATH), base_ref=base_ref_name, verified_base_sha=verified_base, policy_profile=t_profile, path_profile_rules=path_rules, blocker_severities=t_blockers, allow_docs_only_narrowing=True, disable_venv=True, dry_run=True), repo, pr_number) if canonical == "codex" else claude_audit_pr.audit_pr(claude_audit_pr.ClaudeAuditConfig(github_token=token, repo_paths={repo: repo_path}, claude_cli_path=os.environ.get("CLAUDE_CLI_PATH", claude_audit_pr.DEFAULT_CLAUDE_CLI_PATH), model=os.environ.get("CLAUDE_AUDIT_MODEL", claude_audit_pr.DEFAULT_CLAUDE_MODEL), effort=claude_audit_pr.resolve_claude_effort(None), base_ref=base_ref_name, verified_base_sha=verified_base, policy_profile=t_profile, path_profile_rules=path_rules, blocker_severities=t_blockers, allow_docs_only_narrowing=True, dry_run=True), repo, pr_number)
             raw_list = list(res.parsed.structured_findings if canonical == "codex" else res.parsed.findings) if res.parsed else []
-            findings = [normalize_structured_finding(it, lane=canonical, roots=wt_roots) if isinstance(it, Mapping) else it for it in raw_list]
+            eff_b = res.parsed.blocker_severities if res.parsed else None
+            omit_p2 = res.verdict == "BLOCKED" and eff_b is not None and "P2" not in eff_b and (t_blockers is None or "P2" in t_blockers)
+            findings = [normalize_structured_finding(it, lane=canonical, roots=wt_roots) if isinstance(it, Mapping) else it for it in raw_list if not (omit_p2 and isinstance(it, Mapping) and str(it.get("severity") or "").strip().upper() == "P2")]
             artifact = {"lane_id": canonical, "repo": res.repo, "pr_number": res.pr_number, "head_sha_start": res.head_sha_start, "head_sha_end": res.head_sha_end, "verdict": res.verdict, "findings": findings, "findings_total": len(findings), "include_structured_findings": include_findings}
         else:
             from . import antigravity_cli_audit_pr as agy
             changed = [p for p in pr_worktree.run_git_text(repo_path, ["diff", "--no-renames", "--name-only", "-z", f"{verified_base}...HEAD"]).split("\0") if p]
             _, eff_blockers, _ = cm_config.resolve_live_blocker_policy(t_profile, path_rules or None, t_blockers, changed)
-            eff_blockers, _ = cm_config.resolve_docs_only_blocker_severities(repo_path, verified_base, head_sha, run_git, effective_blockers=eff_blockers, path_profile_rules=path_rules or None)
+            eff_blockers, docs_only_applied = cm_config.resolve_docs_only_blocker_severities(repo_path, verified_base, head_sha, run_git, effective_blockers=eff_blockers, path_profile_rules=path_rules or None)
             payload = agy.run_antigravity_cli_audit(repo=repo, pr_number=pr_number, github_token=token, command=os.environ.get("ANTIGRAVITY_CLI_COMMAND", agy.DEFAULT_ANTIGRAVITY_COMMAND), expected_head_sha=head_sha, repo_path=repo_path, base_ref=verified_base, allow_ambient_home=allow_ambient_antigravity_home(os.environ), isolate_home=True)
             verdict_upper, _, _ = agy.format_antigravity_audit_comment(payload, merge_authority=True, blocker_severities=eff_blockers)
             v_obj, diag = (payload.get("verdict") if isinstance(payload.get("verdict"), Mapping) else {}), (payload.get("diagnostics") if isinstance(payload.get("diagnostics"), Mapping) else {})
             raw_list = list(v_obj.get("findings") or []) if isinstance(v_obj.get("findings"), list) else []
-            findings = [normalize_structured_finding(it, lane=_FINDING_ID_LANES["antigravity"], roots=wt_roots) if isinstance(it, Mapping) else it for it in raw_list]
+            omit_p2 = docs_only_applied and verdict_upper == "BLOCKED" and "P2" not in eff_blockers
+            findings = [normalize_structured_finding(it, lane=_FINDING_ID_LANES["antigravity"], roots=wt_roots) if isinstance(it, Mapping) else it for it in raw_list if not (omit_p2 and isinstance(it, Mapping) and str(it.get("severity") or "").strip().upper() == "P2")]
             artifact = {"lane_id": "antigravity", "repo": repo, "pr_number": pr_number, "head_sha_start": str(payload.get("head_sha") or ""), "head_sha_end": str(payload.get("head_sha_end") or payload.get("head_sha") or ""), "verdict": verdict_upper, "findings": findings, "findings_total": len(findings), "include_structured_findings": include_findings, "diff_truncated": diag.get("diff_truncated") is not False, "returncode": payload.get("returncode")}
     verdict_out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     verdict_out.write_text(json.dumps(artifact, sort_keys=True) + "\n", encoding="utf-8")

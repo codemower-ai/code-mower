@@ -2580,6 +2580,7 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
         print(f"  policy profile: {policy_res.profile.name} ({policy_res.reason})", file=sys.stderr, flush=True)
     if updated_blockers is not None:
         config = replace(config, blocker_severities=updated_blockers)
+    docs_only_applied = False
     if allow_docs_only:
         docs_only_blockers, docs_only_applied = code_mower_config.resolve_docs_only_blocker_severities(
             local_repo, config.base_ref, head_sha_start, _run_git_text,
@@ -2959,7 +2960,7 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
                         item, lane="codex", roots=worktree_roots
                     )
                     for item in parsed.structured_findings
-                    if isinstance(item, dict)
+                    if isinstance(item, dict) and not (docs_only_applied and result_verdict == "BLOCKED" and not envelope_marker and "P2" not in effective_blockers and str(item.get("severity") or "").strip().upper() == "P2")
                 )
                 or None
             )

@@ -1282,24 +1282,29 @@ def main(argv: list[str] | None = None) -> int:
 
     usable = payload.get("returncode") == 0 and gemini_cli_audit_pr._verdict_is_usable(payload.get("verdict"))
     if publication_mode != "none":
+        docs_only_applied = False
         if effective_blockers is not None and docs_ctx is not None and resolved_repo_path is not None:
             from code_mower import config as cm_config
-            effective_blockers, _ = cm_config.resolve_docs_only_blocker_severities(
+            effective_blockers, docs_only_applied = cm_config.resolve_docs_only_blocker_severities(
                 resolved_repo_path, docs_ctx[0], str(payload.get("head_sha") or ""), docs_ctx[1],
                 effective_blockers=effective_blockers, path_profile_rules=docs_ctx[2],
             )
         actions_run_id = os.environ.get("GITHUB_RUN_ID", "").strip() or None if publication_mode == "direct" else None
         verdict_upper, trailer_text, comment_body = format_antigravity_audit_comment(payload, merge_authority=True, actions_run_id=actions_run_id, blocker_severities=effective_blockers)
         publishable = usable and verdict_upper in ("PASS", "BLOCKED")
+        if publishable and isinstance(payload.get("verdict"), dict):
+            payload["verdict"] = {**payload["verdict"], "verdict": verdict_upper.lower()}
         verdict_obj = payload.get("verdict") if isinstance(payload.get("verdict"), Mapping) else {}
         duration_val = payload.get("duration_seconds")
+        omit_p2 = docs_only_applied and verdict_upper == "BLOCKED" and effective_blockers is not None and "P2" not in effective_blockers
+        artifact_findings = [f for f in verdict_obj.get("findings") if not (omit_p2 and isinstance(f, Mapping) and str(f.get("severity") or "").strip().upper() == "P2")] if publishable and isinstance(verdict_obj.get("findings"), list) else ()
         artifact_path = _pr.write_audit_verdict_artifact(
             lane_id=DEFAULT_ANTIGRAVITY_MODE, repo=args.repo, pr_number=args.pr,
             head_sha_start=str(payload.get("head_sha") or ""), head_sha_end=str(payload.get("head_sha_end") or payload.get("head_sha") or ""),
             verdict=verdict_upper, trailer=trailer_text, comment_body=comment_body,
             quarantine_reason=None if publishable else ("antigravity_cli_diff_truncated" if usable else "antigravity_cli_audit_unavailable"),
             duration_seconds=float(duration_val) if isinstance(duration_val, (int, float)) else None,
-            findings=verdict_obj.get("findings") if publishable and isinstance(verdict_obj.get("findings"), list) else (),
+            findings=artifact_findings,
         )
         try:
             posted, published_body = _post_audit_comment(

@@ -220,7 +220,7 @@ def parse_repo_policy_projection(data: Mapping[str, Any]) -> RepoPolicy:
         auto_approve,
         auto_merge=auto_merge,
         blocker_severities=blocker_severities,
-        docs_only_severities=docs_only_severities,
+        docs_only_severities=docs_only_severities,  # Projection parity; git-mode docs-only narrowing & waiver filtering run in git-checkout runners/workers.
         policy_profile=policy_profile,
         p2_followup_issue=p2_followup_issue,
         **limits,
