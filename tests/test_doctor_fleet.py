@@ -962,6 +962,10 @@ class DoctorFleetTests(unittest.TestCase):
             "cat <<'EOF' | bash\ncode-mower codex-audit --pr 1\nEOF",
             "cat <<EOF | sed 's/a|b/c/' | sh -eu\nCODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh\nEOF",
             'echo "$((1 << 2))" && code-mower codex-audit --pr 1',
+            "{ code-mower codex-audit --pr 1; }",
+            "timeout 300 env FOO=1 code-mower claude-audit --pr 1",
+            "timeout 300 CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh",
+            "cat <<EOF\nResult: $(code-mower codex-audit --pr 1)\nEOF",
             "cd subdir && export CODE_MOWER_STANDALONE_REF=v2.2.0",
             "false || env FOO=1 CODE_MOWER_STANDALONE_PATH=/opt/cm ./run.sh",
             "echo hi | CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh",
@@ -1010,6 +1014,8 @@ class DoctorFleetTests(unittest.TestCase):
             'echo "\\$(code-mower codex-audit --pr 1)"',
             "cat <<'EOF' | grep foo\ncode-mower codex-audit --pr 1\nEOF",
             "cat <<'EOF' || bash\ncode-mower codex-audit --pr 1\nEOF",
+            "cat <<'EOF'\nResult: $(code-mower codex-audit --pr 1)\nEOF",
+            "cat <<EOF\nResult: \\$(code-mower codex-audit --pr 1)\nEOF",
         ):
             self.assertFalse(doctor_fleet._workflow_has_cm_invocation(_wf(negative)), negative)
         t0 = time.monotonic()

@@ -292,7 +292,7 @@ _LEGACY_RUNNER_LABELS = frozenset({"code-mower-audit", "code-mower-lane"})
 _DIRECT_AUDIT_SUBCOMMANDS = frozenset({"codex-audit", "claude-audit", "antigravity-cli", "gemini-cli", "devin-cli-audit", "coderabbit-cli", "grok-build", "hermes-cli", "muse-cli", "gate-health"})
 _DIRECT_AUDIT_MODULES = frozenset({"codex_audit_pr", "claude_audit_pr", "antigravity_cli_audit_pr", "gemini_cli_audit_pr", "devin_cli_audit_pr", "coderabbit_cli_audit_pr", "grok_build_audit_pr", "hermes_cli_audit_pr", "muse_cli_audit_pr", "local_llm_audit_pr", "gate_health"})
 _LEGACY_AUDIT_SCRIPT_NAMES = frozenset({f"run_{m}.sh" for m in _DIRECT_AUDIT_MODULES} | {f"{m}.py" for m in _DIRECT_AUDIT_MODULES} | {"run_antigravity_audit_pr.sh", "run_code_mower_gate.sh", "antigravity_shadow_helper.py"})
-_SHELL_LEAD_KEYWORDS = frozenset({"!", "if", "then", "elif", "else", "do", "time", "exec", "command", "nohup"})
+_SHELL_LEAD_KEYWORDS = frozenset({"!", "{", "if", "then", "elif", "else", "do", "time", "exec", "command", "nohup"})
 _SHELL_ASSIGN_RE, _STANDALONE_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*="), re.compile(r"^CODE_MOWER_STANDALONE_[A-Z0-9_]*=")
 _ARRAY_LHS_RE = re.compile(r"(?:^|[ \t])[A-Za-z_][A-Za-z0-9_]*\+?=\Z")
 _PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?\Z")
@@ -419,7 +419,41 @@ def _heredoc_pipes_to_shell(tail: str) -> bool:
     return any(_is_shell_heredoc_cmd(p) for p in parts[1:])
 
 
-def _split_shell_segments(run_s: str) -> list[str]:
+def _extract_unquoted_heredoc_cmdsubs(line: str) -> list[str]:
+    if "$(" not in line:
+        return []
+    out, i, n = [], 0, len(line)
+    while i < n:
+        if line[i] == "\\":
+            i += 2
+            continue
+        if line[i] == "$" and i + 1 < n and line[i + 1] == "(":
+            if i + 2 < n and line[i + 2] == "(":
+                i += 3
+                continue
+            depth, in_sq, in_dq, esc, j = 1, False, False, False, i + 2
+            while j < n and depth > 0:
+                c = line[j]
+                if esc:
+                    esc = False
+                elif c == "\\" and not in_sq:
+                    esc = True
+                elif c == "'" and not in_dq:
+                    in_sq = not in_sq
+                elif c == '"' and not in_sq:
+                    in_dq = not in_dq
+                elif not in_sq and not in_dq:
+                    depth += 1 if c == "(" else (-1 if c == ")" else 0)
+                j += 1
+            if depth == 0:
+                out.append(line[i + 2 : j - 1])
+                i = j
+                continue
+        i += 1
+    return out
+
+
+def _split_shell_segments(run_s: str, *, _hd_depth: int = 0) -> list[str]:
     text = _mask_gha_exprs(run_s).replace("\r\n", "\n").replace("\r", "\n")
     segs, cur, heredocs, pstack = [], [], [], []
     cmd_stack: list[tuple[list[str], bool]] = []
@@ -439,11 +473,14 @@ def _split_shell_segments(run_s: str) -> list[str]:
 
     for raw in text.split("\n"):
         if heredocs:
-            delim, strip_tabs, is_exec = heredocs[0]
+            delim, strip_tabs, is_exec, quoted = heredocs[0]
             if (raw.lstrip("\t") if strip_tabs else raw) == delim:
                 heredocs.pop(0)
                 continue
             if not is_exec:
+                if not quoted and _hd_depth < 2:
+                    for sub in _extract_unquoted_heredoc_cmdsubs(raw):
+                        segs.extend(_split_shell_segments(sub, _hd_depth=_hd_depth + 1))
                 continue
         esc, line_cont, i, n = False, False, 0, len(raw)
         while i < n:
@@ -539,10 +576,14 @@ def _split_shell_segments(run_s: str) -> list[str]:
                         lx = shlex.shlex(raw[j:], posix=True, punctuation_chars=";&|()<>")
                         lx.whitespace_split, lx.commenters = True, ""
                         delim = lx.get_token()
+                        lx_raw = shlex.shlex(raw[j:], posix=False, punctuation_chars=";&|()<>")
+                        lx_raw.whitespace_split, lx_raw.commenters = True, ""
+                        raw_delim = lx_raw.get_token() or ""
                     except ValueError:
-                        delim = None
+                        delim, raw_delim = None, ""
                     if delim and not all(c in ";&|()<>" for c in delim):
-                        heredocs.append((delim, strip_tabs, _is_shell_heredoc_cmd("".join(cur)) or _heredoc_pipes_to_shell(raw[j:])))
+                        quoted = any(c in raw_delim for c in ("'", '"', "\\"))
+                        heredocs.append((delim, strip_tabs, _is_shell_heredoc_cmd("".join(cur)) or _heredoc_pipes_to_shell(raw[j:]), quoted))
                     cur.append(raw[i:j])
                     i = j
                     continue
@@ -566,50 +607,59 @@ def _split_shell_segments(run_s: str) -> list[str]:
 
 def _segment_has_cm_invocation(seg: Sequence[str], *, _depth: int = 0) -> bool:
     idx, n = 0, len(seg)
-    while idx < n and seg[idx] in _SHELL_LEAD_KEYWORDS:
-        idx += 1
-    if idx >= n:
-        return False
-    if seg[idx] == "export":
-        return any(bool(_STANDALONE_ASSIGN_RE.match(t)) for t in seg[idx + 1 :])
-    if _tok_basename(seg[idx]) == "env":
-        idx += 1
-        while idx < n and seg[idx].startswith("-"):
-            opt = seg[idx]
-            idx += 2 if opt in {"-u", "-C"} else 1
-            if opt == "--":
-                break
-    while idx < n and _SHELL_ASSIGN_RE.match(seg[idx]):
-        if _STANDALONE_ASSIGN_RE.match(seg[idx]):
-            return True
-        idx += 1
+    while idx < n:
+        tok = seg[idx]
+        if tok in _SHELL_LEAD_KEYWORDS:
+            idx += 1
+            continue
+        if tok == "export":
+            return any(bool(_STANDALONE_ASSIGN_RE.match(t)) for t in seg[idx + 1 :])
+        if _SHELL_ASSIGN_RE.match(tok):
+            if _STANDALONE_ASSIGN_RE.match(tok):
+                return True
+            idx += 1
+            continue
+        base = _tok_basename(tok)
+        if base == "env":
+            idx += 1
+            while idx < n and seg[idx].startswith("-"):
+                opt = seg[idx]
+                idx += 2 if opt in {"-u", "-C"} else 1
+                if opt == "--":
+                    break
+            continue
+        if base in {"timeout", "gtimeout"}:
+            idx += 1
+            while idx < n and seg[idx].startswith("-"):
+                opt = seg[idx]
+                idx += 2 if opt in {"-k", "-s", "--kill-after", "--signal"} else 1
+                if opt == "--":
+                    break
+            idx += 1
+            continue
+        if base in {"uv", "poetry"} and idx + 1 < n and seg[idx + 1] == "run":
+            idx += 2
+            while idx < n and seg[idx].startswith("-"):
+                opt = seg[idx]
+                idx += 2 if opt in {"--project", "--directory", "--with", "--python", "--spec", "-p"} else 1
+                if opt == "--":
+                    break
+            continue
+        break
     if idx >= n:
         return False
     cmd_base = _tok_basename(seg[idx])
-    if cmd_base in {"timeout", "gtimeout"}:
-        idx += 1
-        while idx < n and seg[idx].startswith("-"):
-            opt = seg[idx]
-            idx += 2 if opt in {"-k", "-s", "--kill-after", "--signal"} else 1
-            if opt == "--":
-                break
-        idx += 1  # skip duration argument
-        if idx >= n:
-            return False
-        cmd_base = _tok_basename(seg[idx])
-    if cmd_base in {"uv", "poetry", "pipx"} and idx + 1 < n and seg[idx + 1] == "run":
+    if cmd_base == "pipx" and idx + 1 < n and seg[idx + 1] == "run":
         idx += 2
         while idx < n and seg[idx].startswith("-"):
             opt = seg[idx]
-            idx += 2 if opt in {"--project", "--directory", "--with", "--python", "--spec", "-p"} else 1
+            idx += 2 if opt in {"--python", "--spec", "-p"} else 1
             if opt == "--":
                 break
         if idx >= n:
             return False
-        if cmd_base == "pipx":
-            pkg = seg[idx].lower()
-            return (pkg == "code-mower" or pkg.startswith(("code-mower==", "code-mower["))) and _is_direct_audit_cli(seg[idx + 1 :])
-        cmd_base = _tok_basename(seg[idx])
+        pkg = seg[idx].lower()
+        return (pkg == "code-mower" or pkg.startswith(("code-mower==", "code-mower["))) and _is_direct_audit_cli(seg[idx + 1 :])
     if cmd_base in {"code-mower", "code-mower.exe"}:
         return _is_direct_audit_cli(seg[idx + 1 :])
     if _PYTHON_BIN_RE.fullmatch(cmd_base):
