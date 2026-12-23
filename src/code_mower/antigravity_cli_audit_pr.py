@@ -1206,10 +1206,10 @@ def main(argv: list[str] | None = None) -> int:
             resolved_base_ref = resolved_base_ref or (f"origin/{base_branch}" if base_branch else gemini_cli_audit_pr.DEFAULT_BASE_REF)
             remote_base_refs = {f"origin/{base_branch}", f"refs/remotes/origin/{base_branch}"} if base_branch else set()
             allowed_base_refs = ({base_branch, f"refs/heads/{base_branch}"} | remote_base_refs) if base_branch else set()
-            if publication_mode != "none" or (base_branch and base_sha and (args.base_ref is None or args.base_ref.strip() in remote_base_refs)):
-                from code_mower import config as cm_config, policy_profiles as cm_policy_profiles
-                from code_mower.provider_runners import github_pr, pr_worktree
-                try:
+            from code_mower import config as cm_config, policy_profiles as cm_policy_profiles
+            from code_mower.provider_runners import github_pr, pr_worktree
+            try:
+                if publication_mode != "none" or (base_branch and base_sha and (args.base_ref is None or args.base_ref.strip() in remote_base_refs)):
                     if not pr_worktree.is_safe_branch_ref(raw_base_branch) or not base_sha:
                         raise ValueError("GitHub pull request response did not include a valid base.ref and base.sha")
                     base_branch = str(raw_base_branch)
@@ -1221,18 +1221,24 @@ def main(argv: list[str] | None = None) -> int:
                     verified_base = pr_worktree.fetch_base_ref_sha(resolved_repo_path, f"origin/{base_branch}", expected_base_sha=live_base_sha, expected_base_ref=base_branch)
                     if not pr_worktree.verify_base_sha_is_ancestor(resolved_repo_path, base_sha, verified_base, authoritative_base_sha=live_base_sha):
                         raise ValueError(f"local base revision {verified_base} does not match PR base SHA {base_sha}")
-                    resolved_base_ref = verified_base
-                    run_git = lambda rp, a: pr_worktree.run_git_text(rp, a)  # noqa: E731
-                    t_blockers, t_profile = cm_config.load_trusted_audit_policy(resolved_repo_path, verified_base, run_git)
-                    raw_cfg, _ = cm_config.read_trusted_repo_config(resolved_repo_path, verified_base, run_git)
-                    raw_rules = (raw_cfg.get("audit") or {}).get("path_profile_rules") if isinstance(raw_cfg, Mapping) and isinstance(raw_cfg.get("audit"), Mapping) else None
-                    path_rules = cm_policy_profiles.parse_path_profile_rules(raw_rules) if raw_rules else None
-                    changed_paths = [p for p in pr_worktree.run_git_text(resolved_repo_path, ["diff", "--no-renames", "--name-only", "-z", f"{verified_base}...HEAD"]).split("\0") if p]
-                    _, effective_blockers, _ = cm_config.resolve_live_blocker_policy(t_profile, path_rules, t_blockers, changed_paths)
-                    docs_ctx = (verified_base, run_git, path_rules)
-                except Exception:
-                    if publication_mode != "none":
-                        raise
+                else:
+                    if not resolved_base_ref or resolved_base_ref.startswith("-"):
+                        raise ValueError("invalid dry-run base ref")
+                    verified_base = pr_worktree.run_git_text(resolved_repo_path, ["rev-parse", "--verify", "--quiet", f"{resolved_base_ref}^{{commit}}"]).strip().lower()
+                    if not re.fullmatch(r"[0-9a-f]{40}", verified_base):
+                        raise ValueError("dry-run base ref unavailable")
+                resolved_base_ref = verified_base
+                run_git = lambda rp, a: pr_worktree.run_git_text(rp, a)  # noqa: E731
+                t_blockers, t_profile = cm_config.load_trusted_audit_policy(resolved_repo_path, verified_base, run_git)
+                raw_cfg, _ = cm_config.read_trusted_repo_config(resolved_repo_path, verified_base, run_git)
+                raw_rules = (raw_cfg.get("audit") or {}).get("path_profile_rules") if isinstance(raw_cfg, Mapping) and isinstance(raw_cfg.get("audit"), Mapping) else None
+                path_rules = cm_policy_profiles.parse_path_profile_rules(raw_rules) if raw_rules else None
+                changed_paths = [p for p in pr_worktree.run_git_text(resolved_repo_path, ["diff", "--no-renames", "--name-only", "-z", f"{verified_base}...HEAD"]).split("\0") if p]
+                _, effective_blockers, _ = cm_config.resolve_live_blocker_policy(t_profile, path_rules, t_blockers, changed_paths)
+                docs_ctx = (verified_base, run_git, path_rules)
+            except Exception:
+                if publication_mode != "none":
+                    raise
         elif resolved_base_ref is None:
             resolved_base_ref = gemini_cli_audit_pr.DEFAULT_BASE_REF
         context_pack_text = "\n\n".join(
