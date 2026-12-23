@@ -294,6 +294,7 @@ _DIRECT_AUDIT_MODULES = frozenset({"codex_audit_pr", "claude_audit_pr", "antigra
 _LEGACY_AUDIT_SCRIPT_NAMES = frozenset({f"run_{m}.sh" for m in _DIRECT_AUDIT_MODULES} | {f"{m}.py" for m in _DIRECT_AUDIT_MODULES} | {"run_antigravity_audit_pr.sh", "run_code_mower_gate.sh", "antigravity_shadow_helper.py"})
 _SHELL_LEAD_KEYWORDS = frozenset({"!", "if", "then", "elif", "else", "do", "time", "exec", "command", "nohup"})
 _SHELL_ASSIGN_RE, _STANDALONE_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*="), re.compile(r"^CODE_MOWER_STANDALONE_[A-Z0-9_]*=")
+_GHA_EXPR_RE = re.compile(r"\$\{\{(?:'(?:''|[^'])*'|[^'}]+|\}(?!\}))*\}\}")
 _PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?\Z")
 _INLINE_STANDALONE_ASSIGN_RE = re.compile(r"(?m)(?:^|[;&|])[ \t]*(?:(?:export|env)[ \t]+)?(?:[A-Za-z_][A-Za-z0-9_]*=[^\s;&|]+[ \t]+)*CODE_MOWER_STANDALONE_[A-Z0-9_]*=")
 _POLICY_YAML_ERR_MAP = (("anchors and aliases", "YAML anchors/aliases are not allowed"), ("explicit yaml tag", "explicit YAML tags are not allowed"), ("duplicate yaml key", "duplicate YAML mapping key"), ("mapping key must be a scalar", "YAML mapping keys must be strings"), ("exceeds maximum allowed size", "exceeds maximum allowed size"))
@@ -343,39 +344,85 @@ def _is_direct_audit_cli(args: Sequence[str]) -> bool:
     return (len(args) >= 2 and args[1].lower() == "audit") if sub == "local-llm" else (sub in _DIRECT_AUDIT_SUBCOMMANDS)
 
 
-def _preprocess_shell(run_s: str) -> str:
-    kept: list[str] = []
-    heredocs: list[tuple[str, bool]] = []
+def _is_shell_heredoc_cmd(seg_text: str) -> bool:
+    try:
+        toks = shlex.split(seg_text, posix=True)
+    except ValueError:
+        toks = seg_text.split()
+    i, n = 0, len(toks)
+    while i < n and toks[i] in _SHELL_LEAD_KEYWORDS:
+        i += 1
+    if i < n and _tok_basename(toks[i]) == "env":
+        i += 1
+        while i < n and toks[i].startswith("-"):
+            opt = toks[i]
+            i += 2 if opt in {"-u", "-C"} else 1
+            if opt == "--":
+                break
+    while i < n and _SHELL_ASSIGN_RE.match(toks[i]):
+        i += 1
+    return i < n and _tok_basename(toks[i]) in {"sh", "bash", "zsh", "dash"}
+
+
+def _split_shell_segments(run_s: str) -> list[str]:
+    text = _GHA_EXPR_RE.sub("__GHA_EXPR__", run_s).replace("\r\n", "\n").replace("\r", "\n")
+    segs, cur, heredocs = [], [], []
     in_sq, in_dq, arith = False, False, 0
-    for raw in run_s.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+
+    def _flush() -> None:
+        if cur:
+            if s := "".join(cur).strip():
+                segs.append(s)
+            cur.clear()
+
+    for raw in text.split("\n"):
         if heredocs:
-            delim, strip_tabs = heredocs[0]
+            delim, strip_tabs, is_exec = heredocs[0]
             if (raw.lstrip("\t") if strip_tabs else raw) == delim:
                 heredocs.pop(0)
-            continue
-        out_end, esc, i, n = len(raw), False, 0, len(raw)
+                continue
+            if not is_exec:
+                continue
+        esc, line_cont, i, n = False, False, 0, len(raw)
         while i < n:
             ch = raw[i]
             if esc:
+                cur.append(ch)
                 esc = False
             elif ch == "\\" and not in_sq:
+                if i + 1 == n:
+                    line_cont = True
+                    break
+                cur.append(ch)
                 esc = True
             elif ch == "'" and not in_dq:
                 in_sq = not in_sq
+                cur.append(ch)
             elif ch == '"' and not in_sq:
                 in_dq = not in_dq
+                cur.append(ch)
             elif not in_sq and not in_dq:
                 if ch == "#" and (i == 0 or raw[i - 1] in " \t;&|()"):
-                    out_end = i
                     break
                 if arith > 0:
                     arith += 1 if ch == "(" else (-1 if ch == ")" else 0)
+                    cur.append(ch)
                 elif ch == "(" and i + 1 < n and raw[i + 1] == "(":
                     arith = 2
+                    cur.append("((")
                     i += 2
                     continue
+                elif ch in ";()":
+                    _flush()
+                elif ch in "&|" and i + 1 < n and raw[i + 1] == ch:
+                    _flush()
+                    i += 2
+                    continue
+                elif ch == "|" or (ch == "&" and (i == 0 or raw[i - 1] != ">") and (i + 1 >= n or raw[i + 1] != ">")):
+                    _flush()
                 elif ch == "<" and i + 1 < n and raw[i + 1] == "<":
                     if i + 2 < n and raw[i + 2] == "<":
+                        cur.append("<<<")
                         i += 3
                         continue
                     j = i + 2
@@ -390,16 +437,22 @@ def _preprocess_shell(run_s: str) -> str:
                     except ValueError:
                         delim = None
                     if delim and not all(c in ";&|()<>" for c in delim):
-                        heredocs.append((delim, strip_tabs))
+                        heredocs.append((delim, strip_tabs, _is_shell_heredoc_cmd("".join(cur))))
+                    cur.append(raw[i:j])
                     i = j
                     continue
+                else:
+                    cur.append(ch)
+            else:
+                cur.append(ch)
             i += 1
-        line = raw[:out_end]
-        if not in_sq and not in_dq and (len(line) - len(line.rstrip("\\"))) % 2 == 1:
-            kept.append(line[:-1])
-        else:
-            kept.append(line + "\n")
-    return "".join(kept)
+        if in_sq or in_dq:
+            if not line_cont:
+                cur.append("\n")
+        elif not line_cont:
+            _flush()
+    _flush()
+    return segs
 
 
 def _segment_has_cm_invocation(seg: Sequence[str]) -> bool:
@@ -481,24 +534,16 @@ def _segment_has_cm_invocation(seg: Sequence[str]) -> bool:
 
 
 def _run_has_legacy_cm_cmd(run_s: str) -> bool:
-    clean = _preprocess_shell(run_s)
-    if not clean.strip():
-        return False
-    try:
-        lexer = shlex.shlex(clean, posix=True, punctuation_chars=";&|()\n")
-        lexer.whitespace, lexer.whitespace_split, lexer.commenters = " \t\r", True, ""
-        tokens = list(lexer)
-    except ValueError:
-        return bool(_INLINE_STANDALONE_ASSIGN_RE.search(clean))
-    cur: list[str] = []
-    for tok in tokens:
-        if tok and all(c in ";&|()\n" for c in tok):
-            if cur and _segment_has_cm_invocation(cur):
+    for seg in _split_shell_segments(run_s):
+        try:
+            tokens = shlex.split(seg, posix=True)
+        except ValueError:
+            if _INLINE_STANDALONE_ASSIGN_RE.search(seg):
                 return True
-            cur = []
-        else:
-            cur.append(tok)
-    return bool(cur and _segment_has_cm_invocation(cur))
+            continue
+        if tokens and _segment_has_cm_invocation(tokens):
+            return True
+    return False
 
 
 def _workflow_has_cm_invocation(doc: Any) -> bool:
