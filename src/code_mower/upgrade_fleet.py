@@ -32,12 +32,11 @@ def _resolve_worker_token(*, worker_token_stdin: bool, worker_token_env_file: st
     if worker_token_stdin and worker_token_env_file is not None: raise FleetUpgradeError("cannot combine --worker-token-stdin and --worker-token-env-file")  # noqa: E701
     try:
         if worker_token_stdin: return worker_service._read_token_stdin(stdin), "stdin"  # noqa: E701
-        if worker_token_env_file is not None:
-            loaded = worker.load_worker_env(worker_token_env_file, env={}, require_token=True)
+        if worker_token_env_file is not None or (env_tok := str(env.get(worker.WORKER_TOKEN_ENV_KEY) or "").strip()):
+            src, loaded = ("env_file", worker.load_worker_env(worker_token_env_file, env={}, require_token=True)) if worker_token_env_file is not None else ("env", {k: v for k, v in env.items() if k in {worker.CONTROL_PLANE_URL_ENV_KEY, worker_service.CLOUD_GATE_URL_ENV_KEY} and isinstance(v, str)})
             urls = {worker._validate_control_plane_url(raw_u.strip(), allow_insecure_localhost=True) for k in (worker.CONTROL_PLANE_URL_ENV_KEY, worker_service.CLOUD_GATE_URL_ENV_KEY) if isinstance(raw_u := loaded.get(k), str) and raw_u.strip()}
-            if len(urls) > 1 or (cloud_gate_url is not None and any(u != cloud_gate_url for u in urls)): raise FleetUpgradeError("--worker-token-env-file control-plane URL conflicts with --cloud-gate-url")  # noqa: E701
-            return loaded[worker.WORKER_TOKEN_ENV_KEY], "env_file"
-        if env_tok := str(env.get(worker.WORKER_TOKEN_ENV_KEY) or "").strip(): return worker._validate_secret_token(env_tok, worker.WORKER_TOKEN_ENV_KEY), "env"  # noqa: E701
+            if len(urls) > 1 or (cloud_gate_url is not None and any(u != cloud_gate_url for u in urls)): raise FleetUpgradeError(f"{src} control-plane URL conflicts with --cloud-gate-url")  # noqa: E701
+            return (loaded[worker.WORKER_TOKEN_ENV_KEY] if src == "env_file" else worker._validate_secret_token(env_tok, worker.WORKER_TOKEN_ENV_KEY)), src
     except (worker.WorkerError, worker_service.WorkerServiceError, ValueError) as exc: raise FleetUpgradeError(str(exc)) from None  # noqa: E701
     return None, "missing"
 def _default_http_request(method: str, url: str, headers: Mapping[str, str], body: bytes | None, timeout: float) -> tuple[int | None, bytes, str | None]:
@@ -60,9 +59,7 @@ def _run_subprocess(argv: Sequence[str], *, run: RunFn, timeout: float, token: s
     except OSError as exc: return None, "", _sanitize_text(f"{argv[0]} failed ({type(exc).__name__})", token), True  # noqa: E701
     except (subprocess.SubprocessError, UnicodeError) as exc: return None, "", _sanitize_text(f"{argv[0]} failed ({type(exc).__name__})", token), False  # noqa: E701
     return int(proc.returncode), (out := proc.stdout or ""), (_sanitize_text(proc.stderr or out, token) if proc.returncode != 0 else None), False
-def _ssh_worker_commands(host: str, version: str | None, cloud_gate_url: str, *, no_downgrade: bool = False, check_control_plane: bool = True) -> tuple[list[str], list[str]]:
-    mk = lambda argv: ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host, runners._build_remote_ssh_command(argv)]  # noqa: E731
-    return mk(["code-mower", "worker", "self-update", "--apply", "--json", *(["--version", version] if version else ()), *(["--no-downgrade"] if (version and no_downgrade) else ())]), mk(["code-mower", "worker", "service", "status", "--json", *(["--check-control-plane", "--control-plane-url", cloud_gate_url] if check_control_plane else ())])
+def _ssh_worker_commands(host: str, version: str | None, cloud_gate_url: str, *, no_downgrade: bool = False, check_control_plane: bool = True) -> tuple[list[str], list[str]]: return tuple(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host, runners._build_remote_ssh_command(a)] for a in (["code-mower", "worker", "self-update", "--apply", "--json", *(["--version", version] if version else ()), *(["--no-downgrade"] if (version and no_downgrade) else ())], ["code-mower", "worker", "service", "status", "--json", *(["--check-control-plane", "--control-plane-url", cloud_gate_url] if check_control_plane else ())]))  # type: ignore[return-value]  # noqa: E704
 def _semver_tuple(ver: str) -> tuple[int, int, int]: a, b, c = ver.split("."); return int(a), int(b), int(c)  # noqa: E702, E704
 def _verify_remote_worker_status(host: str, status_cmd: list[str], *, cloud_gate_url: str, expected_version: str | None, require_healthy: bool, check_control_plane: bool = True, run: RunFn, token: str | None) -> tuple[bool, str | None, str | None, str | None]:
     rc, out, err, _ = _run_subprocess(status_cmd, run=run, timeout=SSH_CHECK_TIMEOUT, token=token)
@@ -86,7 +83,8 @@ def _check_host_pre_upgrade(host: str, st_cmd: list[str], *, cloud_gate_url: str
     return ok, err, wid
 def _check_running_worker_versions(st: Mapping[str, Any], target_wids: set[str] | frozenset[str], version: str | None, *, explicit_version: bool) -> str | None:
     if version is None or explicit_version or not isinstance(ws := st.get("workers"), list): return None  # noqa: E701
-    for w in (x for x in ws if isinstance(x, Mapping) and x.get("worker_id") in target_wids):
+    if any(not isinstance(x, Mapping) or not isinstance(x.get("worker_id"), str) for x in ws): return "GET /worker/status reported invalid worker_id entry"  # noqa: E701
+    for w in (x for x in ws if x["worker_id"] in target_wids):
         pv = v if (isinstance(raw := w.get("version"), str) and (v := raw.strip().lstrip("vV")) and len(v) <= 64 and SEMVER_RE.fullmatch(v)) else None
         if pv is None or _semver_tuple(version) < _semver_tuple(pv): return f"refusing implicit worker update: running worker process {w['worker_id']} reports version {pv or 'unknown'} vs target {version}; pass --version {version} explicitly"  # noqa: E701
     return None
@@ -95,8 +93,10 @@ def _check_local_worker_conflict(env: Mapping[str, str]) -> str | None:
     _, pl, pl_err = runners._load_plist_checked(pl_path)
     if pl_err or pl is None or (pl.get("Label") == worker_service.LAUNCHAGENT_LABEL and not worker_service._is_worker_prog(pl.get("ProgramArguments"))): return f"unreadable or invalid local worker LaunchAgent plist ({pl_path}); rerun with --skip-local after inspecting local worker service"  # noqa: E701
     if not worker_service._is_worker_prog(prog := pl.get("ProgramArguments")): return None  # noqa: E701
-    cli_v, w_v = (Path(os.path.realpath(str(p.parent.parent))) if (p.parent.parent / "pyvenv.cfg").is_file() else None for p in (Path(sys.executable), Path(os.path.abspath(str(prog[0])))))
-    return "local worker LaunchAgent shares this CLI Python installation; rerun with --skip-local and upgrade the worker via --worker-hosts or `code-mower worker self-update --apply` while drained" if ((cli_v == w_v) if (cli_v is not None or w_v is not None) else (os.path.realpath(sys.executable) == os.path.realpath(str(prog[0])))) else None
+    try: rv = runners.detect_local_runner_venv(env=env, home=base_home)  # noqa: E701
+    except runners.RunnerError as exc: return f"unable to inspect local shared runner venv ({exc}); rerun with --skip-local"  # noqa: E701
+    cli_v, w_v, rv_v = (*(Path(os.path.realpath(str(p.parent.parent))) if (p.parent.parent / "pyvenv.cfg").is_file() else None for p in (Path(sys.executable), Path(os.path.abspath(str(prog[0]))))), (Path(os.path.realpath(str(rv))) if rv is not None else None))
+    return "local worker LaunchAgent shares this CLI or shared runner Python installation; rerun with --skip-local and upgrade the worker via --worker-hosts or `code-mower worker self-update --apply` while drained" if ((w_v is not None and rv_v is not None and w_v == rv_v) or ((cli_v == w_v) if (cli_v is not None or w_v is not None) else (os.path.realpath(sys.executable) == os.path.realpath(str(prog[0]))))) else None
 def _local_cli_cmd(*args: str) -> list[str]: return [sys.executable, "-P", "-m", "code_mower.cli", *args]  # noqa: E704
 def _check_local_downgrade(version: str | None, *, explicit_version: bool, run: RunFn, token: str | None) -> tuple[str | None, str | None]:
     if version is None or explicit_version: return None, None  # noqa: E701
@@ -220,8 +220,8 @@ def _step_workers(*, worker_hosts: tuple[str, ...], cloud_gate_url: str | None, 
                 if not (s_json["draining"] and s_json["global_draining"] and has_owner and cur_owner == run_owner):
                     if has_owner and cur_owner != run_owner: should_resume = False  # noqa: E701
                     step_status, step_error = "drain_interrupted", "worker pool global drain lost, unowned, or taken over by another run"; wait_info = {"ok": False, "polls": polls, "in_flight_jobs": s_json["in_flight_jobs"], "error": step_error}; break  # noqa: E702
-                if (pv_err := _check_running_worker_versions(s_json, pre_wids, version, explicit_version=explicit_version)) is not None: step_status, step_error = "host_pairing_failed", pv_err; wait_info = {"ok": False, "polls": polls, "error": pv_err}; break  # noqa: E701, E702
                 if (rem_jobs := _remaining_jobs(s_json, pre_wids)) is None: step_status, step_error = "status_failed", "GET /worker/status reported invalid workers or active_jobs"; wait_info = {"ok": False, "polls": polls, "error": step_error}; break  # noqa: E701, E702
+                if (pv_err := _check_running_worker_versions(s_json, pre_wids, version, explicit_version=explicit_version)) is not None: step_status, step_error = "host_pairing_failed", pv_err; wait_info = {"ok": False, "polls": polls, "error": pv_err}; break  # noqa: E701, E702
                 last_inflight, remaining = rem_jobs, deadline - clock()
                 if last_inflight == 0 and remaining >= 0: drained_ok, wait_info = True, {"ok": True, "polls": polls, "in_flight_jobs": 0}; break  # noqa: E701, E702
                 if remaining <= 0: step_status, step_error = "drain_timeout", f"timed out after {drain_timeout}s waiting for in_flight_jobs to reach 0 (remaining: {last_inflight})"; wait_info = {"ok": False, "polls": polls, "in_flight_jobs": last_inflight, "error": step_error}; break  # noqa: E701, E702
