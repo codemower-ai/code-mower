@@ -970,6 +970,9 @@ class DoctorFleetTests(unittest.TestCase):
             'echo "`code-mower claude-audit --pr 1`"',
             "code-mower >out.log codex-audit --pr 1",
             "code-mower>out.log codex-audit --pr 1",
+            "code-mower &>out.log codex-audit --pr 1",
+            "code-mower&>>out.log codex-audit --pr 1",
+            "cat <<'DATA'; cat <<'EXEC' | bash\nhello\nDATA\ncode-mower codex-audit --pr 1\nEXEC",
             ">out.log code-mower codex-audit --pr 1",
             "cat <<EOF\n$(\n  code-mower codex-audit --pr 1\n)\nEOF",
             "bash -s arg1 <<'EOF'\ncode-mower codex-audit --pr 1\nEOF",
@@ -1027,12 +1030,14 @@ class DoctorFleetTests(unittest.TestCase):
             "echo '`code-mower codex-audit --pr 1`'",
             "bash script.sh <<'EOF'\ncode-mower codex-audit --pr 1\nEOF",
             "bash -c 'cat' <<'EOF'\ncode-mower codex-audit --pr 1\nEOF",
+            "cat <<'EXEC' | bash; cat <<'DATA'\necho ok\nEXEC\ncode-mower codex-audit --pr 1\nDATA",
         ):
             self.assertFalse(doctor_fleet._workflow_has_cm_invocation(_wf(negative)), negative)
         t0 = time.monotonic()
         self.assertFalse(doctor_fleet._workflow_has_cm_invocation(_wf("echo ${{ " + "a" * 50000)))
         self.assertFalse(doctor_fleet._workflow_has_cm_invocation(_wf("cat <<EOF\n" + "$(" * 10000 + "\nEOF")))
         self.assertFalse(doctor_fleet._workflow_has_cm_invocation(_wf("cat " + "<<a " * 3000 + "\na")))
+        self.assertFalse(doctor_fleet._workflow_has_cm_invocation(_wf("echo $((" + "(" * 10000 + "1" + ")" * 10000 + "))")))
         self.assertLess(time.monotonic() - t0, 0.5)
 
 if __name__ == "__main__":

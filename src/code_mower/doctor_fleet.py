@@ -345,7 +345,7 @@ def _is_direct_audit_cli(args: Sequence[str]) -> bool:
 
 
 def _tokenize_segment(seg: str) -> list[str]:
-    lx = shlex.shlex(seg, posix=True, punctuation_chars="<>")
+    lx = shlex.shlex(seg, posix=True, punctuation_chars="<>&")
     lx.whitespace_split, lx.commenters = True, ""
     return list(lx)
 
@@ -463,11 +463,13 @@ def _split_shell_segments(run_s: str, *, _hd_depth: int = 0) -> list[str]:
     pstack: list[str] = []
     cmd_stack: list[tuple[list[str], bool]] = []
     in_sq = in_dq = False
+    arr_depth = 0
     cur_is_shell: bool | None = None
+    cmd_pipes_shell: bool | None = None
 
     def _flush() -> None:
-        nonlocal cur_is_shell
-        cur_is_shell = None
+        nonlocal cur_is_shell, cmd_pipes_shell
+        cur_is_shell = cmd_pipes_shell = None
         if cur:
             if s := "".join(cur).strip(): segs.append(s)  # noqa: E701
             cur.clear()
@@ -490,7 +492,7 @@ def _split_shell_segments(run_s: str, *, _hd_depth: int = 0) -> list[str]:
             if is_exec or not quoted: hd_body.append(raw)  # noqa: E701
             continue
         esc, line_cont, i, n = False, False, 0, len(raw)
-        line_pipes_shell: bool | None = None
+        cmd_pipes_shell = None
         while i < n:
             ch = raw[i]
             if esc:
@@ -505,14 +507,14 @@ def _split_shell_segments(run_s: str, *, _hd_depth: int = 0) -> list[str]:
                     _flush(); pstack.pop(); cur, in_dq = cmd_stack.pop()  # noqa: E702
                 else:
                     if not _in_arr(): cur.append("__SUB__")  # noqa: E701
-                    cmd_stack.append((cur, in_dq)); cur, in_dq, cur_is_shell = [], False, None; pstack.append("bt")  # noqa: E702
+                    cmd_stack.append((cur, in_dq)); cur, in_dq, cur_is_shell, cmd_pipes_shell = [], False, None, None; pstack.append("bt")  # noqa: E702
             elif not in_sq and ch == "$" and i + 1 < n and raw[i + 1] == "(":
                 if i + 2 < n and raw[i + 2] == "(":
                     if not in_dq: pstack.extend(("arith", "arith"))  # noqa: E701
                     if not _in_arr(): cur.append("((" if not in_dq else "$((")  # noqa: E701
                     i += 3; continue  # noqa: E702
                 if not _in_arr(): cur.append("__SUB__")  # noqa: E701
-                cmd_stack.append((cur, in_dq)); cur, in_dq, cur_is_shell = [], False, None; pstack.append("cmdsub")  # noqa: E702
+                cmd_stack.append((cur, in_dq)); cur, in_dq, cur_is_shell, cmd_pipes_shell = [], False, None, None; pstack.append("cmdsub")  # noqa: E702
                 i += 2; continue  # noqa: E702
             elif ch == "'" and not in_dq:
                 in_sq = not in_sq
@@ -525,16 +527,16 @@ def _split_shell_segments(run_s: str, *, _hd_depth: int = 0) -> list[str]:
                 if _in_arith():
                     if ch == "(": pstack.append("arith")  # noqa: E701
                     elif ch == ")": pstack.pop()  # noqa: E701
-                    if "arr" not in pstack: cur.append(ch)  # noqa: E701
+                    if arr_depth == 0: cur.append(ch)  # noqa: E701
                 elif _in_arr():
-                    if ch == "(": pstack.append("arr")  # noqa: E701
+                    if ch == "(": pstack.append("arr"); arr_depth += 1  # noqa: E701, E702
                     elif ch == ")":
-                        pstack.pop()
+                        pstack.pop(); arr_depth -= 1  # noqa: E702
                         if not _in_arr(): cur.append(")")  # noqa: E701
                 elif ch == "(" and i + 1 < n and raw[i + 1] == "(":
                     pstack.extend(("arith", "arith")); cur.append("(("); i += 2; continue  # noqa: E702
                 elif ch == "(" and _ARRAY_LHS_RE.search("".join(cur)):
-                    cur.append("("); pstack.append("arr")  # noqa: E702
+                    cur.append("("); pstack.append("arr"); arr_depth += 1  # noqa: E702
                 elif ch == "(": _flush(); pstack.append("cmd")  # noqa: E701, E702
                 elif ch == ")":
                     _flush()
@@ -553,9 +555,9 @@ def _split_shell_segments(run_s: str, *, _hd_depth: int = 0) -> list[str]:
                         lxr = shlex.shlex(delim_slice, posix=False, punctuation_chars=";&|()<>"); lxr.whitespace_split, lxr.commenters = True, ""; raw_d = lxr.get_token() or ""  # noqa: E702
                     except ValueError: delim, raw_d = None, ""  # noqa: E701
                     if delim and not all(c in ";&|()<>" for c in delim):
-                        if line_pipes_shell is None: line_pipes_shell = _heredoc_pipes_to_shell(raw[j:])  # noqa: E701
+                        if cmd_pipes_shell is None: cmd_pipes_shell = _heredoc_pipes_to_shell(raw[j:])  # noqa: E701
                         if cur_is_shell is None: cur_is_shell = _is_shell_heredoc_cmd("".join(cur))  # noqa: E701
-                        heredocs.append((delim, strip_tabs, cur_is_shell or line_pipes_shell, any(c in raw_d for c in ("'", '"', "\\")), []))
+                        heredocs.append((delim, strip_tabs, cur_is_shell or cmd_pipes_shell, any(c in raw_d for c in ("'", '"', "\\")), []))
                     cur.append(raw[i:j]); i = j; continue  # noqa: E702
                 else: cur.append(ch)  # noqa: E701
             else:
