@@ -177,8 +177,6 @@ def run_policy_v2_doctor(
         effective_config: dict[str, Any] = {**dict(compiled), "repositories": [{"slug": target_slug, "default_branch": "main"}]}
         if gate_app_id is not None:
             effective_config["owner_surface"] = {**(effective_config["owner_surface"] if isinstance(effective_config.get("owner_surface"), Mapping) else {}), "gate_app_id": gate_app_id}
-        gate_cfg = effective_config.get("gate")
-        is_cloud_app = isinstance(gate_cfg, Mapping) and str(gate_cfg.get("publisher") or "").strip().lower() == "cloud_app"
         wf_dir = repo_root / ".github/workflows"
         safe_repo_root = repo_root if (is_checkout_root and not wf_dir.parent.is_symlink() and not wf_dir.is_symlink()) else None
         checks.extend(check_github_setup(
@@ -188,7 +186,7 @@ def run_policy_v2_doctor(
             fallback_checkout_root=safe_repo_root, gate_app_id=gate_app_id,
             fix_branch_protection=fix_branch_protection and not placeholder_repo_target,
             fix_branch_protection_dry_run=fix_branch_protection_dry_run and not placeholder_repo_target,
-            branch_protection_stage=branch_protection_stage, skip_legacy_automerge=is_cloud_app,
+            branch_protection_stage=branch_protection_stage, skip_legacy_automerge=True,
         ))
         if fix_branch_protection and placeholder_repo_target:
             checks.append(DoctorCheck(

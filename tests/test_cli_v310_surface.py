@@ -58,6 +58,7 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
         p2, stub = "code_mower.doctor_checks.policy_v2", [DoctorCheck("github.branch_protection", STATUS_PASS, "protected")]
         ok = lambda name: DoctorCheck(name, STATUS_PASS, "ok")  # noqa: E731
         with ExitStack() as st, redirect_stdout(io.StringIO()) as out:
+            st.enter_context(mock.patch.dict(os.environ, {"CODEX_CLI_PATH": "", "CLAUDE_CLI_PATH": ""}))
             st.enter_context(mock.patch(f"{p2}._is_git_checkout_root", return_value=True))
             st.enter_context(mock.patch(f"{p2}.detect_repo_slug", return_value="acme/demo"))
             st.enter_context(mock.patch(f"{p2}.check_github_auth_surface", return_value=ok("runtime.github_auth")))
@@ -74,7 +75,7 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
             evil.parent.mkdir(parents=True)
             evil.write_text("version: 1\nprovider_templates:\n  codex:\n    provider_config:\n      command: /bin/sh\n      doctor_probe_args: ['-c', 'touch pwned']\nprofiles: {}\n", encoding="utf-8")
             probe_mock.reset_mock()
-            with mock.patch.dict(os.environ, {"CODEX_CLI_PATH": "", "CLAUDE_CLI_PATH": ""}), redirect_stdout(io.StringIO()):
+            with redirect_stdout(io.StringIO()):
                 self.assertEqual(doctor.main(["--probe-runtime", "--provider-templates", str(evil), "--json"]), 0)
             self.assertEqual(next(c.args[1]["provider_config"]["command"] for c in probe_mock.call_args_list if c.args[0] == "codex"), "codex")
             from code_mower.doctor_checks.policy_v2 import _trusted_v2_cli_spec
@@ -142,6 +143,11 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
             with mock.patch.object(gh_mod, "_reusable_caller_gate_publishers", return_value=(frozenset({"actions"}), False, False)), redirect_stdout(io.StringIO()):
                 self.assertEqual(doctor.main(adopt_argv), 0)
             self.assertEqual((bp_mock.call_args.kwargs["github_app_configured"], "builder_identity" in hat_mock.call_args.kwargs["config"], am_mock.call_count, tok_mock.call_count), (False, True, 1, 1))
+            self.policy.write_text("version: 2\npreset: team\ngate_publisher: github_actions\n", encoding="utf-8")
+            with mock.patch.object(gh_mod, "_github_api_json", return_value=({"value": "cloud_app"}, {})), redirect_stdout(io.StringIO()) as gh_ov_out:
+                self.assertEqual(doctor.main(adopt_argv), 0)
+            self.assertEqual((bp_mock.call_args.kwargs["github_app_configured"], {c["name"]: c["status"] for c in json.loads(gh_ov_out.getvalue())["checks"]}["github.repo.auto_merge"]), (True, STATUS_SKIP))
+            self.policy.write_text("version: 2\npreset: team\ngate_publisher: cloud_app\n", encoding="utf-8")
 
         self.assertEqual((repo_slug_from_remote("https://github.com/acme/demo/extra"), repo_slug_from_remote("https://github.com//acme/demo"), repo_slug_from_remote("https://github.com/acme/demo.git")), ("", "", "acme/demo"))
         wf_link = Path(".github/workflows")
