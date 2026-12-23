@@ -1434,7 +1434,7 @@ def extract_exact_head_audit_verdicts(
             latest_check_by_lane[lane] = (cand_key, mapped, run)
     for lane, (_key, mapped, run) in latest_check_by_lane.items():
         if mapped == "blocked" and str(run.get("status") or "").lower() == "completed" and str(run.get("conclusion") or "").lower() == "failure" and (
-            policy_parity.is_blocked_check_run_waived(run, lane=lane, pr_number=snapshot.pr_number, head_sha=target_sha, decision_records=decision_records, norm_lane=_normalize_audit_product_lane, latest_base_change_at=snapshot.latest_base_change_at, blocker_severities=blk_sevs)
+            policy_parity.is_blocked_check_run_waived(run, lane=lane, pr_number=snapshot.pr_number, head_sha=target_sha, decision_records=decision_records, norm_lane=_normalize_audit_product_lane, latest_base_change_at=snapshot.latest_base_change_at, blocker_severities=blk_sevs, base_blocker_severities=base_blk_sevs)
             or policy_parity.is_blocked_check_run_advisory_only(run, lane=lane, pr_number=snapshot.pr_number, head_sha=target_sha, norm_lane=_normalize_audit_product_lane, latest_base_change_at=snapshot.latest_base_change_at, base_blocker_severities=base_blk_sevs, effective_blocker_severities=blk_sevs)
         ):
             mapped = "pass"
