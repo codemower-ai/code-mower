@@ -12,8 +12,7 @@ RunFn, HttpRequestFn = Callable[..., subprocess.CompletedProcess[str]], Callable
 class FleetUpgradeError(RuntimeError): ...
 def validate_semver(raw: str | None) -> str | None: return raw if (raw is None or (isinstance(raw, str) and len(raw) <= 64 and raw == raw.strip() and bool(SEMVER_RE.fullmatch(raw)))) else (_ for _ in ()).throw(FleetUpgradeError(f"invalid --version {raw!r}; expected strict semver X.Y.Z"))  # noqa: E704
 def validate_cloud_gate_url(raw: str | None) -> str | None:
-    if raw is None: return None  # noqa: E701
-    try: return worker._validate_control_plane_url(raw, allow_insecure_localhost=True) if (isinstance(raw, str) and raw.strip()) else (_ for _ in ()).throw(ValueError("--cloud-gate-url must be a non-empty https:// or loopback http:// URL"))  # noqa: E701
+    try: return None if raw is None else (worker._validate_control_plane_url(raw, allow_insecure_localhost=True) if (isinstance(raw, str) and raw.strip()) else (_ for _ in ()).throw(ValueError("--cloud-gate-url must be a non-empty https:// or loopback http:// URL")))  # noqa: E701
     except (worker.WorkerError, ValueError) as exc: raise FleetUpgradeError(str(exc)) from None  # noqa: E701
 def parse_worker_hosts(raw_values: Sequence[str] | str | None) -> tuple[str, ...]:
     if raw_values is None: return ()  # noqa: E701
@@ -54,8 +53,7 @@ def _parse_json_dict(raw: bytes | str) -> dict[str, Any] | None:
     try: return p if isinstance(p := (json.loads(t) if (t := (raw.decode("utf-8") if isinstance(raw, bytes) else raw)).strip() else None), dict) else None  # noqa: E701
     except (UnicodeDecodeError, ValueError, RecursionError): return None  # noqa: E701
 def _run_subprocess(argv: Sequence[str], *, run: RunFn, timeout: float, token: str | None = None) -> tuple[int | None, str, str | None, bool]:
-    sub_env = {k: v for k, v in os.environ.items() if k not in {worker.WORKER_TOKEN_ENV_KEY, "PYTHONPATH"} and (not token or token not in v)}
-    try: proc = run(list(argv), shell=False, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=timeout, stdin=subprocess.DEVNULL, env=sub_env)  # noqa: E701
+    try: proc = run(list(argv), shell=False, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=timeout, stdin=subprocess.DEVNULL, env={k: v for k, v in os.environ.items() if k not in {worker.WORKER_TOKEN_ENV_KEY, "PYTHONPATH"} and (not token or token not in v)})  # noqa: E701
     except OSError as exc: return None, "", _sanitize_text(f"{argv[0]} failed ({type(exc).__name__})", token), True  # noqa: E701
     except (subprocess.SubprocessError, UnicodeError) as exc: return None, "", _sanitize_text(f"{argv[0]} failed ({type(exc).__name__})", token), False  # noqa: E701
     return int(proc.returncode), (out := proc.stdout or ""), (_sanitize_text(proc.stderr or out, token) if proc.returncode != 0 else None), False
@@ -89,8 +87,7 @@ def _check_running_workers_state(st: Mapping[str, Any], target_wids: set[str] | 
 def _shares_local_install(py_path: str, *, env: Mapping[str, str], base_home: Path | None) -> tuple[bool, str | None]:
     try: rv = runners.detect_local_runner_venv(env=env, home=base_home)  # noqa: E701
     except runners.RunnerError as exc: return True, f"unable to inspect local shared runner venv ({exc}); rerun with --skip-local"  # noqa: E701
-    cli_v, w_v, rv_v = (*(Path(os.path.realpath(str(p.parent.parent))) if (p.parent.parent / "pyvenv.cfg").is_file() else None for p in (Path(sys.executable), Path(os.path.abspath(py_path)))), (Path(os.path.realpath(str(rv))) if rv is not None else None))
-    return ((w_v is not None and rv_v is not None and w_v == rv_v) or ((cli_v == w_v) if (cli_v is not None or w_v is not None) else (os.path.realpath(sys.executable) == os.path.realpath(py_path)))), None
+    cli_v, w_v, rv_v = (*(Path(os.path.realpath(str(p.parent.parent))) if (p.parent.parent / "pyvenv.cfg").is_file() else None for p in (Path(sys.executable), Path(os.path.abspath(py_path)))), (Path(os.path.realpath(str(rv))) if rv is not None else None)); return ((w_v is not None and rv_v is not None and w_v == rv_v) or ((cli_v == w_v) if (cli_v is not None or w_v is not None) else (os.path.realpath(sys.executable) == os.path.realpath(py_path)))), None  # noqa: E702
 def _check_local_worker_conflict(env: Mapping[str, str], *, check_launchd: bool, run: RunFn) -> str | None:
     base_home, conflict_msg = runners._resolve_home(None, env), "local worker LaunchAgent shares this CLI or shared runner Python installation; rerun with --skip-local and upgrade the worker via --worker-hosts or `code-mower worker self-update --apply` while drained"
     if base_home is not None and os.path.lexists(pl_dir := worker_service._plist_path(None, home=base_home).parent):
@@ -142,8 +139,7 @@ def _step_cloud_gate(*, cloud_gate_url: str | None, version: str | None, skip: b
     current_ver = v if (isinstance(rv := body.get("version"), str) and (v := rv.strip().lstrip("vV")) and len(v) <= 64 and SEMVER_RE.fullmatch(v)) else None
     if require_worker_api and body.get("worker_api_enabled") is False: return {"step": "cloud_gate", "ok": False, "status": "worker_api_disabled", "url": cloud_gate_url, "http_status": code, "current_version": current_ver, "error": "Cloud Gate /readyz reports worker_api_enabled=false"}, version  # noqa: E701
     if version is None: return ({"step": "cloud_gate", "ok": False, "status": "version_unknown", "url": cloud_gate_url, "http_status": code, "current_version": None, "error": "Cloud Gate /readyz did not report a valid semver version; pass --version X.Y.Z"}, None) if current_ver is None else ({"step": "cloud_gate", "ok": True, "status": "ok", "url": cloud_gate_url, "http_status": code, "current_version": current_ver, "target_version": current_ver, "version_matches": True}, current_ver)  # noqa: E701
-    if current_ver != version: return {"step": "cloud_gate", "ok": False, "status": "version_mismatch", "url": cloud_gate_url, "http_status": code, "current_version": current_ver, "target_version": version, "version_matches": False, "error": f"Cloud Gate version ({current_ver or 'unknown'}) != target {version}; deploy Cloud Gate before upgrading workers"}, version  # noqa: E701
-    return {"step": "cloud_gate", "ok": True, "status": "ok", "url": cloud_gate_url, "http_status": code, "current_version": current_ver, "target_version": version, "version_matches": True}, version
+    return ({"step": "cloud_gate", "ok": False, "status": "version_mismatch", "url": cloud_gate_url, "http_status": code, "current_version": current_ver, "target_version": version, "version_matches": False, "error": f"Cloud Gate version ({current_ver or 'unknown'}) != target {version}; deploy Cloud Gate before upgrading workers"}, version) if current_ver != version else ({"step": "cloud_gate", "ok": True, "status": "ok", "url": cloud_gate_url, "http_status": code, "current_version": current_ver, "target_version": version, "version_matches": True}, version)
 def _fetch_worker_status(cloud_gate_url: str, auth_hdrs: Mapping[str, str], *, http_request: HttpRequestFn, timeout: float, token: str) -> tuple[dict[str, Any] | None, int | None, str | None]:
     code, raw, err = http_request("GET", f"{cloud_gate_url}/worker/status", auth_hdrs, None, timeout); body = _parse_json_dict(raw) if (err is None and code == 200) else None  # noqa: E702
     return (None, code, f"GET /worker/status failed ({_sanitize_text(err or (f'HTTP {code}' if code != 200 else 'invalid /worker/status response'), token)})") if (body is None or body.get("schema") != WORKER_STATUS_SCHEMA or type(inflight := body.get("in_flight_jobs")) is not int or inflight < 0 or not isinstance(body.get("global_draining"), bool) or not isinstance(body.get("draining"), bool)) else (body, 200, None)
