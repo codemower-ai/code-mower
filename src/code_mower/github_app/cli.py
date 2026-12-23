@@ -1584,6 +1584,11 @@ def create_webhook_http_server(
                 return self._send_json(*worker_api.handle_audit_verdict(self.headers.get_all("X-Code-Mower-Signature-256", []), raw_body, reconciler=reconciler, audit_verdict_secret=resolved_secret, worker_token=resolved_worker_token, state_store=state_store, trusted_lanes=trusted_lanes, audit_dispatch_ledger=audit_dispatch_ledger, on_audit_verdict=on_audit_verdict))
             if is_worker_route:
                 assert state_store is not None
+                if self.path in worker_api.WORKER_CONTROL_PATHS:
+                    st, pl, extra = worker_api.handle_worker_drain_control(
+                        self.path, self.headers.get_all("Authorization", []), raw_body, state_store=state_store, worker_token=resolved_worker_token
+                    )
+                    return self._send_json(st, pl, extra_headers=extra)
                 return self._send_json(*worker_api.dispatch_worker_post(self.path, self.headers.get_all("X-Code-Mower-Signature-256", []), raw_body, state_store=state_store, worker_token=resolved_worker_token, reconciler=reconciler))
             header_map = {k: v for k, v in self.headers.items()}
             try:
