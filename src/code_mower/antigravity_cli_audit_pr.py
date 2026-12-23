@@ -1292,15 +1292,16 @@ def main(argv: list[str] | None = None) -> int:
             resolved_repo_path, docs_ctx[0], str(payload.get("head_sha") or ""), docs_ctx[1],
             effective_blockers=effective_blockers, path_profile_rules=docs_ctx[2],
         )
-    if usable and effective_blockers is not None and isinstance(payload.get("verdict"), dict):
+    actions_run_id = os.environ.get("GITHUB_RUN_ID", "").strip() or None if publication_mode == "direct" else None
+    verdict_upper, trailer_text, comment_body = format_antigravity_audit_comment(payload, merge_authority=True, actions_run_id=actions_run_id, blocker_severities=effective_blockers)
+    publishable = usable and verdict_upper in ("PASS", "BLOCKED")
+    if publishable and effective_blockers is not None and isinstance(payload.get("verdict"), dict):
         raw_f = payload["verdict"].get("findings")
         new_blk_count = sum(1 for f in raw_f if isinstance(f, Mapping) and str(f.get("severity") or "").strip().upper() in effective_blockers) if isinstance(raw_f, list) else payload["verdict"].get("blocker_count", 0)
-        v_eff = ("blocked" if new_blk_count > 0 else "pass") if isinstance(raw_f, list) and raw_f else str(payload["verdict"].get("verdict") or "").strip().lower()
-        payload["verdict"] = {**payload["verdict"], "verdict": v_eff, "blocker_count": new_blk_count}
+        payload["verdict"] = {**payload["verdict"], "verdict": verdict_upper.lower(), "blocker_count": new_blk_count}
+        if args.output_dir is not None and isinstance(payload.get("output_paths"), Mapping) and isinstance(summary_path := payload["output_paths"].get("summary"), str):
+            Path(summary_path).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     if publication_mode != "none":
-        actions_run_id = os.environ.get("GITHUB_RUN_ID", "").strip() or None if publication_mode == "direct" else None
-        verdict_upper, trailer_text, comment_body = format_antigravity_audit_comment(payload, merge_authority=True, actions_run_id=actions_run_id, blocker_severities=effective_blockers)
-        publishable = usable and verdict_upper in ("PASS", "BLOCKED")
         verdict_obj = payload.get("verdict") if isinstance(payload.get("verdict"), Mapping) else {}
         duration_val = payload.get("duration_seconds")
         omit_p2 = docs_only_applied and verdict_upper == "BLOCKED" and effective_blockers is not None and "P2" not in effective_blockers
