@@ -135,8 +135,8 @@ def _global_drain_owner(status_json: Mapping[str, Any]) -> tuple[bool, str | Non
         if isinstance(item, Mapping) and item.get("worker_id") == "*": return True, (str(item["requested_by"]) if isinstance(item.get("requested_by"), str) else "")  # noqa: E701
     return True, None
 def _remaining_jobs(st: Mapping[str, Any]) -> int | None:
-    if not isinstance(ws := st.get("workers"), list) or any(isinstance(w, Mapping) and w.get("stale") is not True and (type(w.get("active_jobs", 0)) is not int or w.get("active_jobs", 0) < 0) for w in ws): return None  # noqa: E701
-    return max(st["in_flight_jobs"], sum(w.get("active_jobs", 0) for w in ws if isinstance(w, Mapping) and w.get("stale") is not True))
+    if not isinstance(ws := st.get("workers"), list) or any(isinstance(w, Mapping) and (type(w.get("active_jobs", 0)) is not int or w.get("active_jobs", 0) < 0) for w in ws): return None  # noqa: E701
+    return max(st["in_flight_jobs"], sum(w.get("active_jobs", 0) for w in ws if isinstance(w, Mapping)))
 def _check_drain_active(cloud_gate_url: str, auth_hdrs: Mapping[str, str], *, run_owner: str, http_request: HttpRequestFn, timeout: float, token: str, require_zero: bool = True) -> tuple[dict[str, Any] | None, bool, str | None]:
     st, _, err = _fetch_worker_status(cloud_gate_url, auth_hdrs, http_request=http_request, timeout=timeout, token=token)
     if st is None: return None, True, err  # noqa: E701
@@ -193,7 +193,7 @@ def _step_workers(*, worker_hosts: tuple[str, ...], cloud_gate_url: str | None, 
             if (pr_j := _parse_json_dict(pr_out)) is None or pr_rc != 0 or pr_j.get("action") != "self-update" or pr_j.get("ok") is not True or pr_j.get("dry_run") is not True: paired_ok, pair_err = False, f"remote worker on {host} cannot enforce --no-downgrade ({(_sanitize_text(pr_j['error'], token) if (pr_j is not None and isinstance(pr_j.get('error'), str) and pr_j['error'].strip()) else None) or pr_err or 'invalid worker self-update dry-run'}); pass --version {version} explicitly"  # noqa: E701
         if not paired_ok: return {"step": "workers", "ok": False, "status": "host_pairing_failed", "hosts": list(worker_hosts), "token_source": token_source, "drain": drain_info, "wait": wait_info, "host_results": [{"host": host, "ok": False, "status": "pairing_failed", "error": pair_err}], "resume": resume_info, "error": pair_err}  # noqa: E701
     try:
-        deadline, should_resume = clock() + float(drain_timeout), True
+        deadline, d_code, should_resume = clock() + float(drain_timeout), None, True
         d_code, d_raw, d_err = http_request("POST", f"{cloud_gate_url}/worker/drain", post_hdrs, drain_body, max(0.1, min(http_timeout, float(drain_timeout))))
         d_json = _parse_json_dict(d_raw) if (d_err is None and d_code in {200, 409}) else None
         d_inflight, should_resume = (d_json.get("in_flight_jobs") if d_json is not None else None), (d_code not in {400, 401, 403, 404, 409})
@@ -275,8 +275,8 @@ def _step_workers(*, worker_hosts: tuple[str, ...], cloud_gate_url: str | None, 
                 if r_err is None and r_code == 200 and r_json is not None and r_json.get("ok") is True and r_json.get("worker_id") == "*" and safe_dr is False and valid_ra is not None: resumed_at, resume_info = valid_ra, {"attempted": True, "ok": True, "http_status": 200, "draining": False}  # noqa: E701
                 elif r_code == 409:
                     err_c = str((r_json or {}).get("error") or "")
-                    if not drain_confirmed and err_c in {"not_draining", "drain_owner_mismatch"}: resume_info = {"attempted": True, "ok": True, "http_status": 409, "draining": safe_dr}  # noqa: E701
-                    else: msg = "global drain was lost before resume" if err_c == "not_draining" else "global drain ownership changed; refused to release another run's drain"; resume_info, step_ok, step_status, step_error = {"attempted": True, "ok": False, "http_status": 409, "draining": safe_dr, "error": msg}, False, ("drain_interrupted" if step_error is None else step_status), (msg if step_error is None else f"{step_error}; {msg}")  # noqa: E701, E702
+                    if not drain_confirmed and (err_c == "drain_owner_mismatch" or (err_c == "not_draining" and d_code not in {None, 502, 504})): resume_info = {"attempted": True, "ok": True, "http_status": 409, "draining": safe_dr}  # noqa: E701
+                    else: msg = ("timed-out drain request was not yet visible during cleanup; verify /worker/status" if (not drain_confirmed and err_c == "not_draining") else ("global drain was lost before resume" if err_c == "not_draining" else "global drain ownership changed; refused to release another run's drain")); resume_info, step_ok, step_status, step_error = {"attempted": True, "ok": False, "http_status": 409, "draining": safe_dr, "error": msg}, False, ("drain_interrupted" if step_error is None else step_status), (msg if step_error is None else f"{step_error}; {msg}")  # noqa: E701, E702
                 else:
                     reason = _sanitize_text(r_err or (f"HTTP {r_code}" if r_code != 200 else ("draining=True" if safe_dr is True else "invalid /worker/resume response")), token)
                     resume_info = {"attempted": True, "ok": False, "http_status": r_code, "draining": safe_dr, "error": f"POST /worker/resume failed ({reason})"}
