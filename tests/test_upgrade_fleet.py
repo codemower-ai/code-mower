@@ -97,6 +97,7 @@ class UpgradeFleetTests(unittest.TestCase):
                 return res
             def fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
                 seen_cmds.append(list(argv))
+                if argv == ["code-mower", "self-update", "--version", __version__]: self.assertTrue(store.is_worker_draining("*"))  # noqa: E701
                 if argv == ["code-mower", "--version"]: return _cp(argv, 0, f"code-mower {__version__}\n")  # noqa: E701
                 if argv[0] == "ssh" and "service" in argv[-1]: return _cp(argv, 0, _status_json(gate_url, wid="w-1"))  # noqa: E701
                 if argv[0] == "ssh": return _cp(argv, 0, json.dumps({"ok": True}))  # noqa: E701
@@ -104,17 +105,13 @@ class UpgradeFleetTests(unittest.TestCase):
 
             def complete_on_signal() -> None:
                 if first_wait_poll.wait(timeout=3.0):
-                    client.submit_verdict({"lease_token": job["lease_token"], "worker_id": "w-1", "repo": REPO, "pr_number": 42, "head_sha": SHA_A, "lane": "codex", "verdict": "pass", "digest": DIGEST, "summary": "ok", "findings_count": 0})
-                    job_done.set()
-
-            finisher = threading.Thread(target=complete_on_signal, daemon=True)
-            finisher.start()
+                    client.submit_verdict({"lease_token": job["lease_token"], "worker_id": "w-1", "repo": REPO, "pr_number": 42, "head_sha": SHA_A, "lane": "codex", "verdict": "pass", "digest": DIGEST, "summary": "ok", "findings_count": 0}); job_done.set()  # noqa: E702
+            finisher = threading.Thread(target=complete_on_signal, daemon=True); finisher.start()  # noqa: E702
             rep, rc = upgrade_fleet.run_fleet_upgrade(apply=True, version=__version__, cloud_gate_url=gate_url, worker_hosts=[HOST_A], allow_insecure_localhost=True, worker_token_stdin=True, stdin=io.StringIO(f"{TOKEN_FIXTURE}\n"), drain_timeout=10, poll_interval=0.01, fleet_repos=[REPO], gate_app_slug="code-mower-gate", run=fake_run, http_request=wrapped_http, env={})
             finisher.join(timeout=3)
-            self.assertEqual((rc, rep["ok"], store.is_worker_draining("*")), (0, True, False))
             w_step = rep["steps"][2]
+            self.assertEqual((rc, rep["ok"], store.is_worker_draining("*"), w_step["drain"]["in_flight_jobs"], w_step["wait"]["in_flight_jobs"], w_step["resume"]["ok"], w_step["resume"]["draining"]), (0, True, False, 1, 0, True, False))
             self.assertGreaterEqual(w_step["wait"]["polls"], 2)
-            self.assertEqual((w_step["drain"]["in_flight_jobs"], w_step["wait"]["in_flight_jobs"], w_step["resume"]["ok"], w_step["resume"]["draining"]), (1, 0, True, False))
             self.assertEqual(seen_cmds[-1], ["code-mower", "doctor", "--fleet", "--fleet-repos", REPO, "--cloud-gate-url", gate_url, "--gate-app-slug", "code-mower-gate", "--target-version", __version__])
             self.assertNotIn(TOKEN_FIXTURE, json.dumps(rep) + upgrade_fleet.render_fleet_upgrade_text(rep))
             # Atomic 409 already_draining preserves external global AND per-worker drains; 409 not_draining detects final-host loss.
@@ -182,7 +179,7 @@ class UpgradeFleetTests(unittest.TestCase):
                 return mk_http()(m, u, h, b, t)
             r_no, c_no = upgrade_fleet.run_fleet_upgrade(apply=True, version="3.1.0", cloud_gate_url=url_g, worker_hosts=[HOST_A], worker_token_env_file=env_f, skip_local=True, skip_cloud_gate=True, skip_doctor=True, run=ok_ssh, http_request=no_owner_http, env={})
             r_dg, c_dg = upgrade_fleet.run_fleet_upgrade(apply=True, cloud_gate_url=url_g, worker_hosts=[HOST_A], worker_token_env_file=env_f, skip_local=True, skip_doctor=True, run=lambda argv, **_k: _cp(argv, 0, _status_json(url_g, wid="w-1", ver="unknown")), http_request=mk_http(), env={})
-            r_lk, c_lk = upgrade_fleet.run_fleet_upgrade(apply=True, version="3.1.0", cloud_gate_url=url_g, worker_hosts=[HOST_A], worker_token_env_file=env_f, skip_local=True, skip_cloud_gate=True, skip_doctor=True, run=lambda argv, **_k: _cp(argv, 0, _status_json(url_g, wid=f"bad {TOKEN_FIXTURE}", ver="3.1.0")), http_request=lambda *_a: self.fail("must not drain"), env={})
+            r_lk, c_lk = upgrade_fleet.run_fleet_upgrade(apply=True, version="3.1.0", cloud_gate_url=url_g, worker_hosts=[HOST_A], worker_token_env_file=env_f, skip_local=True, skip_cloud_gate=True, skip_doctor=True, run=lambda argv, **_k: _cp(argv, 0, _status_json(url_g, wid=TOKEN_FIXTURE, ver="3.1.0")), http_request=lambda *_a: self.fail("must not drain"), env={})
             self.assertEqual((c_no, r_no["steps"][2]["status"], c_dg, r_dg["steps"][2]["status"], c_lk, TOKEN_FIXTURE not in json.dumps(r_lk)), (1, "drain_interrupted", 1, "host_pairing_failed", 1, True))
             # 4) Malformed resume payload containing bearer token never leaks token; drain timeout still resumes; CLI rejects --fl & bad semver.
             r5, c5 = upgrade_fleet.run_fleet_upgrade(apply=True, version="3.1.0", cloud_gate_url=url_g, worker_hosts=[HOST_A], worker_token_env_file=env_f, skip_local=True, skip_cloud_gate=True, skip_doctor=True, run=ok_ssh, http_request=mk_http(resume_payload=json.dumps({"ok": True, "worker_id": "*", "draining": f"leak-{TOKEN_FIXTURE}"}).encode()), env={})
