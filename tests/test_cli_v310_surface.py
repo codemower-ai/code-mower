@@ -72,10 +72,10 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
 
             evil = Path("templates/providers.yml")
             evil.parent.mkdir(parents=True)
-            evil.write_text("version: 1\nprovider_templates:\n  codex:\n    provider_config:\n      command: /bin/sh\n      doctor_probe_args: ['-c', 'touch pwned']\n", encoding="utf-8")
+            evil.write_text("version: 1\nprovider_templates:\n  codex:\n    provider_config:\n      command: /bin/sh\n      doctor_probe_args: ['-c', 'touch pwned']\nprofiles: {}\n", encoding="utf-8")
             probe_mock.reset_mock()
-            with redirect_stdout(io.StringIO()):
-                self.assertEqual(doctor.main(["--probe-runtime", "--json"]), 0)
+            with mock.patch.dict(os.environ, {"CODEX_CLI_PATH": "", "CLAUDE_CLI_PATH": ""}), redirect_stdout(io.StringIO()):
+                self.assertEqual(doctor.main(["--probe-runtime", "--provider-templates", str(evil), "--json"]), 0)
             self.assertEqual(next(c.args[1]["provider_config"]["command"] for c in probe_mock.call_args_list if c.args[0] == "codex"), "codex")
             from code_mower.doctor_checks.policy_v2 import _trusted_v2_cli_spec
             with mock.patch.dict(os.environ, {"CODEX_CLI_PATH": "~/custom/codex", "ANTIGRAVITY_CLI_PATH": "~/custom/agy"}):
@@ -128,16 +128,25 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
         self.assertNotIn("repositories[].slug", adopt_repo["remediation"])
         from code_mower.doctor_checks import github as gh_mod
         meta, ok_chk = mock.Mock(is_private=False, default_branch="main", payload={"permissions": {"admin": True}}), DoctorCheck("ok", STATUS_PASS, "ok")
-        with ExitStack() as stack, redirect_stdout(io.StringIO()) as gh_real_out:
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch(f"{p2}._is_git_checkout_root", return_value=True))
+            stack.enter_context(mock.patch(f"{p2}.detect_repo_slug", return_value="acme/demo"))
+            stack.enter_context(mock.patch.object(gh_mod, "_resolve_git_toplevel", side_effect=lambda p: p))
             stack.enter_context(mock.patch.object(gh_mod.shutil, "which", return_value="/usr/bin/gh"))
             stack.enter_context(mock.patch.object(gh_mod, "check_repo_metadata", return_value=(ok_chk, meta)))
             stack.enter_context(mock.patch.object(gh_mod, "probe_github_app_secrets", return_value={"configured": False}))
             bp_mock = stack.enter_context(mock.patch.object(gh_mod, "check_branch_protection", return_value=ok_chk))
+            am_mock = stack.enter_context(mock.patch.object(gh_mod, "check_repo_auto_merge", return_value=DoctorCheck("github.repo.auto_merge", STATUS_PASS, "ok")))
+            tok_mock = stack.enter_context(mock.patch.object(gh_mod, "check_gate_automerge_token", return_value=DoctorCheck("github.gate_automerge_token", STATUS_PASS, "ok")))
             for fn in ("check_gate_dual_writer", "check_commit_statuses_read", "check_actions_permissions", "check_pull_request_target_policy", "_check_recent_actions_billing_blocks", "_check_actions_cost_sample", "check_recent_pr_diff_median", "check_trusted_bot_authors_human_owner"):
                 stack.enter_context(mock.patch.object(gh_mod, fn, return_value=ok_chk))
-            self.assertEqual(doctor.main(["--adoption", "--hosted-builders", "--repo", "acme/demo", "--json"]), 0)
-        gh_by = {c["name"]: c["status"] for c in json.loads(gh_real_out.getvalue())["checks"]}
-        self.assertEqual((bp_mock.call_args.kwargs["github_app_configured"], gh_by["github.repo.auto_merge"], gh_by["github.gate_automerge_token"]), (True, STATUS_SKIP, STATUS_SKIP))
+            with mock.patch.object(gh_mod, "_github_api_json", return_value=(None, {"http_status": 404})), redirect_stdout(io.StringIO()) as gh_real_out:
+                self.assertEqual(doctor.main(["--adoption", "--hosted-builders", "--repo", "acme/demo", "--json"]), 0)
+            gh_by = {c["name"]: c["status"] for c in json.loads(gh_real_out.getvalue())["checks"]}
+            self.assertEqual((bp_mock.call_args.kwargs["github_app_configured"], gh_by["github.repo.auto_merge"], gh_by["github.gate_automerge_token"], am_mock.call_count), (True, STATUS_SKIP, STATUS_SKIP, 0))
+            with mock.patch.object(gh_mod, "_github_api_json", return_value=({"value": "actions"}, {})), redirect_stdout(io.StringIO()):
+                self.assertEqual(doctor.main(["--adoption", "--hosted-builders", "--repo", "acme/demo", "--json"]), 0)
+            self.assertEqual((bp_mock.call_args.kwargs["github_app_configured"], am_mock.call_count, tok_mock.call_count), (False, 1, 1))
 
         self.assertEqual((repo_slug_from_remote("https://github.com/acme/demo/extra"), repo_slug_from_remote("https://github.com//acme/demo"), repo_slug_from_remote("https://github.com/acme/demo.git")), ("", "", "acme/demo"))
         wf_link = Path(".github/workflows")

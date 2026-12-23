@@ -279,14 +279,15 @@ def check_github_setup(
         except ValueError as exc:
             bp_config, bp_config_error = code_mower_config.BranchProtectionConfig(), str(exc)
         effective_bp_stage = branch_protection_stage if branch_protection_stage is not None else bp_config.require_gate
-        gate_publisher = _resolve_effective_gate_publisher(gh_path, slug, config, target_repo_root, http_timeout) if (fix_branch_protection and effective_bp_stage == "auto") else None
-        app_secrets = probe_github_app_secrets(gh_path=gh_path, slug=slug, http_timeout=http_timeout)
-        github_app_secrets_present = bool(app_secrets.get("configured"))
         try:
             configured_publisher = code_mower_config.gate_publisher_from_config(config)
         except ValueError:
             configured_publisher = None
-        effective_publisher = gate_publisher if gate_publisher in code_mower_config.ALLOWED_GATE_PUBLISHERS else configured_publisher
+        resolve_pub = (fix_branch_protection and effective_bp_stage == "auto") or skip_legacy_automerge or configured_publisher == "cloud_app"
+        gate_publisher = _resolve_effective_gate_publisher(gh_path, slug, config, target_repo_root, http_timeout) if resolve_pub else None
+        app_secrets = probe_github_app_secrets(gh_path=gh_path, slug=slug, http_timeout=http_timeout)
+        github_app_secrets_present = bool(app_secrets.get("configured"))
+        effective_publisher = gate_publisher if gate_publisher is not None else configured_publisher
         github_app_configured = effective_gate_app_id is not None or effective_publisher == "cloud_app"
         branch_protection_check = (
             DoctorCheck(
@@ -329,7 +330,7 @@ def check_github_setup(
                 repo_root=target_repo_root,
             )
         )
-        cost_publisher = effective_publisher
+        cost_publisher = effective_publisher if effective_publisher in code_mower_config.ALLOWED_GATE_PUBLISHERS else configured_publisher
         checks.extend(
             [
                 check_repo_permissions(slug=slug, repo_payload=metadata.payload),

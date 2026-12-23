@@ -291,8 +291,9 @@ def run_doctor(
                 message=str(exc),
                 remediation=(
                     "Choose an existing profile from `code-mower.yml`, or "
-                    "remove legacy `code-mower.yml` and run "
-                    "`code-mower init --preset team --apply` for `.code-mower/policy.yml`."
+                    "migrate to `.code-mower/policy.yml` (`code-mower init "
+                    "--preset team --apply`, transfer custom settings, and "
+                    "remove legacy `code-mower.yml`)."
                 ),
             )
         )
