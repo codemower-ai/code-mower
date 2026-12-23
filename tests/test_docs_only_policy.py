@@ -222,6 +222,20 @@ class DocsOnlyVerdictAndPreflightTests(unittest.TestCase):
             blk_art = json.loads(out_agy_blk.read_text(encoding="utf-8"))
             self.assertEqual((blk_art["verdict"], [f["severity"] for f in blk_art["findings"]]), ("BLOCKED", ["P1"]))
 
+            # Standalone Antigravity CLI keeps verdict, blocker_count, and summary.json consistent after narrowing
+            out_dir = Path(tmp) / "agy-out"
+            out_dir.mkdir()
+            summary_file = out_dir / "run.summary.json"
+            def _fake_cli_p2(**_kw: Any) -> dict[str, Any]:
+                return {"repo": "acme/demo", "pr_number": 9, "head_sha": head_sha, "head_sha_end": head_sha, "returncode": 0, "diagnostics": {"diff_truncated": False}, "output_paths": {"summary": str(summary_file)}, "verdict": {"verdict": "blocked", "blocker_count": 1, "summary": "p2", "findings": [{"severity": "P2", "file": "docs/guide.md", "line": 1, "title": "nit"}], "parse_failed": False}}
+            buf = io.StringIO()
+            with mock.patch("code_mower.gemini_cli_audit_pr.fetch_pull_request", return_value=meta), mock.patch("code_mower.provider_runners.github_pr.fetch_branch_head_sha", return_value=base_sha), mock.patch("code_mower.provider_runners.pr_worktree.fetch_base_ref_sha", return_value=base_sha), mock.patch.object(antigravity_cli_audit_pr, "run_antigravity_cli_audit", side_effect=_fake_cli_p2), mock.patch.object(antigravity_cli_audit_pr, "_post_audit_comment", return_value=({"html_url": "https://example.test/c/1"}, "body")), mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok-123"}, clear=False), contextlib.redirect_stdout(buf):
+                rc = antigravity_cli_audit_pr.main(["--repo", "acme/demo", "--pr", "9", "--repo-path", str(repo), "--publication", "direct", "--output-dir", str(out_dir), "--json"])
+            self.assertEqual(rc, 0)
+            cli_out, saved = json.loads(buf.getvalue()), json.loads(summary_file.read_text(encoding="utf-8"))
+            self.assertEqual((cli_out["verdict"]["verdict"], cli_out["verdict"]["blocker_count"]), ("pass", 0))
+            self.assertEqual((saved["verdict"]["verdict"], saved["verdict"]["blocker_count"]), ("pass", 0))
+
 
 if __name__ == "__main__":
     unittest.main()
