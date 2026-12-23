@@ -581,7 +581,7 @@ def render_update_summary(report: Mapping[str, Any]) -> str:
     lines.extend(f"{k}: {report[k]}" for k in ("guidance", "error") if report.get(k))
     return "\n".join(lines) + "\n"
 def run_self_update(
-    *, version: str | None = None, check: bool = False, dry_run: bool = False, skip_runner_venv: bool = False,
+    *, version: str | None = None, check: bool = False, dry_run: bool = False, no_downgrade: bool = False, skip_runner_venv: bool = False,
     sync_rules: bool = False, runners_host: str | None = None, runners_user: str | None = None,
     runners_root: str | Path | None = None, runners_venv_path: str | Path | None = None,
     current_version: str | None = None, install_info: InstallInfo | None = None,
@@ -590,7 +590,7 @@ def run_self_update(
     env: Mapping[str, str] | None = None, home: Path | None = None,
     _sync_pending_out: dict[str, str] | None = None, _sync_lock_stack: ExitStack | None = None,
 ) -> dict[str, Any]:
-    current_version, validated = (__version__ if current_version is None else current_version), (validate_version(version) if version is not None else None)
+    current_version, validated = (__version__ if current_version is None else current_version), (validate_version(version) if version is not None else None); allow_dg = validated is not None and not no_downgrade  # noqa: E702
     remote_host, remote_root, remote_venv = _resolve_remote_runners_target(runners_host=runners_host, runners_user=runners_user, runners_root=runners_root, runners_venv_path=runners_venv_path)
     info, runner, resolver, env_map = (install_info if install_info is not None else detect_installation()), (subprocess.run if run is None else run), (shutil.which if which is None else which), (os.environ if env is None else env)
 
@@ -606,15 +606,16 @@ def run_self_update(
     if check:
         target = fetch_pypi_version(validated, opener=opener)
         cur_v, tgt_v = _parse_version(current_version), _parse_version(target)
-        cli_avail = (cur_v != tgt_v) if validated is not None else (tgt_v > cur_v)
-        rv, sr, rh = _run_chained(target, allow_downgrade=validated is not None, cli_version=current_version, cli_changing=cli_avail)
+        cli_avail = (cur_v != tgt_v) if allow_dg else (tgt_v > cur_v)
+        rv, sr, rh = _run_chained(target, allow_downgrade=allow_dg, cli_version=current_version, cli_changing=cli_avail)
         cli_status = "unmanaged" if info.method in {"editable", "unmanaged"} else ("update_available" if cli_avail else "up_to_date")
         return _finalize_chained_report(info=info, current_version=current_version, target_version=target, new_version=target if cli_avail else current_version, check_only=True, dry_run=dry_run, cli_status=cli_status, cli_avail=cli_avail, command=None, cwd=cwd, runner_venv=rv, sync_rules=sr, runners_host=rh)
 
     if info.method in {"editable", "unmanaged"}:
         raise SelfUpdateError(f"cannot self-update ({info.reason}). {manual_update_guidance(info)}")
     target = fetch_pypi_version(validated, opener=opener)
-    if validated is None and _parse_version(current_version) >= _parse_version(target):
+    if validated is not None and no_downgrade and _parse_version(current_version) > _parse_version(target): raise SelfUpdateError(f"refusing downgrade from {current_version} to {target}; omit --no-downgrade to downgrade explicitly")  # noqa: E701
+    if not allow_dg and _parse_version(current_version) >= _parse_version(target):
         up_ver = current_version
         if not dry_run and sync_rules:
             from . import runners as _runners
@@ -648,15 +649,16 @@ def run_self_update(
 
     if dry_run:
         argv, cmd_env, _ = _plan_install()
-        rv, sr, rh = _run_chained(target, allow_downgrade=validated is not None, cli_changing=_parse_version(current_version) != _parse_version(target))
-        return _finalize_chained_report(info=info, current_version=current_version, target_version=target, new_version=target, check_only=False, dry_run=True, cli_status="dry_run", cli_avail=True, command=argv, command_env=cmd_env, cwd=cwd, runner_venv=rv, sync_rules=sr, runners_host=rh, allow_downgrade=validated is not None)
+        rv, sr, rh = _run_chained(target, allow_downgrade=allow_dg, cli_changing=_parse_version(current_version) != _parse_version(target))
+        return _finalize_chained_report(info=info, current_version=current_version, target_version=target, new_version=target, check_only=False, dry_run=True, cli_status="dry_run", cli_avail=True, command=argv, command_env=cmd_env, cwd=cwd, runner_venv=rv, sync_rules=sr, runners_host=rh, allow_downgrade=allow_dg)
     cli_venv, live_already, verified, argv = _cli_venv_root(info), None, None, []
     try:
         from . import runners as _runners
         with (_runners._venv_upgrade_lock(cli_venv, timeout_seconds=INSTALLER_TIMEOUT) if cli_venv is not None else ExitStack()):
-            if cli_venv is not None and (cli_venv / "pyvenv.cfg").is_file() and validated is None:
+            if cli_venv is not None and (cli_venv / "pyvenv.cfg").is_file() and not allow_dg:
                 if (lv := _verify_installed_version(info, run=runner, env=env_map)) is None:
                     raise SelfUpdateError(f"unable to verify installed code-mower version in {cli_venv}; pass --version {target} to pin explicitly")
+                if validated is not None and _parse_version(lv) > _parse_version(target): raise SelfUpdateError(f"refusing downgrade from {lv} to {target}; omit --no-downgrade to downgrade explicitly")  # noqa: E701
                 if _parse_version(lv) >= _parse_version(target):
                     live_already = lv
             if live_already is None:
@@ -674,8 +676,8 @@ def run_self_update(
     if verified is None or _parse_version(verified) != _parse_version(target):
         msg = f"installer succeeded, but post-install version verification failed (expected {target})" if verified is None else f"installer succeeded, but post-install verification {'still reported old version ' if _parse_version(verified) == _parse_version(current_version) else 'reported '}{verified} instead of target {target}"
         return _ver_fail_report(target, verified, msg, argv)
-    rv, sr, rh = _run_chained(target, allow_downgrade=validated is not None, post_install=True)
-    return _finalize_chained_report(info=info, current_version=current_version, target_version=target, new_version=verified, check_only=False, dry_run=False, cli_status="updated" if _parse_version(verified) != _parse_version(current_version) else "up_to_date", cli_avail=None, command=argv, command_env=cmd_env, cwd=cwd, runner_venv=rv, sync_rules=sr, runners_host=rh, allow_downgrade=validated is not None)
+    rv, sr, rh = _run_chained(target, allow_downgrade=allow_dg, post_install=True)
+    return _finalize_chained_report(info=info, current_version=current_version, target_version=target, new_version=verified, check_only=False, dry_run=False, cli_status="updated" if _parse_version(verified) != _parse_version(current_version) else "up_to_date", cli_avail=None, command=argv, command_env=cmd_env, cwd=cwd, runner_venv=rv, sync_rules=sr, runners_host=rh, allow_downgrade=allow_dg)
 def _emit_with_hosted_state(report: dict[str, Any], pending: dict[str, str], *, as_json: bool, out_stream: Any) -> int:
     from . import agent_sync_rules as _agent_sync_rules
     sp, emitted = _agent_sync_rules.resolve_state_path(), [False]
@@ -701,12 +703,12 @@ def _emit_with_hosted_state(report: dict[str, Any], pending: dict[str, str], *, 
     return 0 if report["ok"] else 1
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="code-mower self-update", description="Check for or install updates to the packaged code-mower CLI.")
-    for flag, kw in (("--version", {"default": None, "help": "Install or check a specific PyPI version (e.g. 1.9.0)"}), ("--check", {"action": "store_true", "help": "Query PyPI and report update status without mutating"}), ("--dry-run", {"action": "store_true", "help": "Plan CLI, rule-sync, and remote runner updates without mutating"}), ("--skip-runner-venv", {"action": "store_true", "help": "Skip upgrading the local shared audit-runner-venv if present"}), ("--sync-rules", {"action": "store_true", "help": "Sync global AI client builder rules after updating the CLI"}), ("--runners-host", {"default": None, "help": "Upgrade self-hosted audit runners on an SSH host (host or user@host)"}), ("--runners-user", {"default": None, "help": "SSH username for --runners-host when host omits user@"}), ("--runners-root", {"default": None, "help": "Remote runners directory forwarded to `runners upgrade --runners-dir`"}), ("--runners-venv-path", {"default": None, "help": "Remote shared runner venv path forwarded to `runners upgrade --venv-path`"}), ("--json", {"action": "store_true", "help": "Emit structured JSON output"})):
+    for flag, kw in (("--version", {"default": None, "help": "Install or check a specific PyPI version (e.g. 1.9.0)"}), ("--check", {"action": "store_true", "help": "Query PyPI and report update status without mutating"}), ("--dry-run", {"action": "store_true", "help": "Plan CLI, rule-sync, and remote runner updates without mutating"}), ("--no-downgrade", {"action": "store_true", "help": "Refuse downgrading below the installed version even when --version is specified"}), ("--skip-runner-venv", {"action": "store_true", "help": "Skip upgrading the local shared audit-runner-venv if present"}), ("--sync-rules", {"action": "store_true", "help": "Sync global AI client builder rules after updating the CLI"}), ("--runners-host", {"default": None, "help": "Upgrade self-hosted audit runners on an SSH host (host or user@host)"}), ("--runners-user", {"default": None, "help": "SSH username for --runners-host when host omits user@"}), ("--runners-root", {"default": None, "help": "Remote runners directory forwarded to `runners upgrade --runners-dir`"}), ("--runners-venv-path", {"default": None, "help": "Remote shared runner venv path forwarded to `runners upgrade --venv-path`"}), ("--json", {"action": "store_true", "help": "Emit structured JSON output"})):
         parser.add_argument(flag, **kw)
     args, pending_hosted = parser.parse_args(argv), {}
     with ExitStack() as sync_lock:
         try:
-            report = run_self_update(version=args.version, check=args.check, dry_run=args.dry_run, skip_runner_venv=args.skip_runner_venv, sync_rules=args.sync_rules, runners_host=args.runners_host, runners_user=args.runners_user, runners_root=args.runners_root, runners_venv_path=args.runners_venv_path, _sync_pending_out=pending_hosted, _sync_lock_stack=sync_lock)
+            report = run_self_update(version=args.version, check=args.check, dry_run=args.dry_run, no_downgrade=bool(args.no_downgrade), skip_runner_venv=args.skip_runner_venv, sync_rules=args.sync_rules, runners_host=args.runners_host, runners_user=args.runners_user, runners_root=args.runners_root, runners_venv_path=args.runners_venv_path, _sync_pending_out=pending_hosted, _sync_lock_stack=sync_lock)
         except (ValueError, SelfUpdateError) as exc:
             print(json.dumps({"schema_version": SCHEMA_VERSION, "ok": False, "status": "error", "error": str(exc)}, indent=2, sort_keys=True) if args.json else f"error: {exc}", file=sys.stdout if args.json else sys.stderr)
             return 1
