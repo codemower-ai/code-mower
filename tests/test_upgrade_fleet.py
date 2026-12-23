@@ -48,7 +48,7 @@ class UpgradeFleetTests(unittest.TestCase):
         with self.assertRaises(upgrade_fleet.FleetUpgradeError): upgrade_fleet.run_fleet_upgrade(worker_hosts=[HOST_A], env={})  # noqa: E701
         with self.assertRaises(upgrade_fleet.FleetUpgradeError): upgrade_fleet.run_fleet_upgrade(cloud_gate_url="http://127.0.0.1:8787", worker_hosts=[HOST_A], env={})  # noqa: E701
         with self.assertRaises(upgrade_fleet.FleetUpgradeError): upgrade_fleet.run_fleet_upgrade(apply=True, cloud_gate_url="https://gate.example.com", worker_hosts=[HOST_A], env={})  # noqa: E701
-        with self.assertRaises(upgrade_fleet.FleetUpgradeError): upgrade_fleet.run_fleet_upgrade(apply=True, cloud_gate_url="https://gate.example.com", worker_hosts=[HOST_A], skip_cloud_gate=True, worker_token_stdin=True, stdin=io.StringIO(f"{TOKEN_FIXTURE}\n"), env={})  # noqa: E701
+        with self.assertRaises(upgrade_fleet.FleetUpgradeError): upgrade_fleet.run_fleet_upgrade(cloud_gate_url="https://gate.example.com", worker_hosts=[HOST_A], skip_cloud_gate=True, env={})  # noqa: E701
         with tempfile.TemporaryDirectory() as tmp:
             env_f, link_f, empty_f = Path(tmp) / "worker.env", Path(tmp) / "link.env", Path(tmp) / "empty.env"
             env_f.write_text(f"CODE_MOWER_WORKER_TOKEN={TOKEN_FIXTURE}\n", encoding="utf-8"); os.chmod(env_f, 0o644)  # noqa: E702
@@ -149,7 +149,7 @@ class UpgradeFleetTests(unittest.TestCase):
                         ws = workers_list if workers_list is not None else [{"worker_id": "w-1", "version": "3.1.0", "stale": False, "draining": False, "last_seen_at": 100.0 if owner[0] else 200.0}]
                         return 200, json.dumps({"schema": upgrade_fleet.WORKER_STATUS_SCHEMA, "draining": bool(dws), "global_draining": bool(dws), "draining_workers": dws, "in_flight_jobs": in_flight, "drained": bool(dws) and in_flight == 0, "workers": ws, "queue": {}}).encode(), None
                     owner[0] = ""
-                    return (resume_code, resume_payload if resume_payload is not None else json.dumps({"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": in_flight}).encode(), None)
+                    return (resume_code, resume_payload if resume_payload is not None else json.dumps({"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": in_flight, "resumed_at": 150.0}).encode(), None)
                 return _fn
             ok_ssh = lambda argv, **_k: _cp(argv, 0, _status_json(url_g, wid="w-1", ver="3.1.0") if "service" in argv[-1] else '{"action":"self-update","ok":true}')  # noqa: E731
             r1, c1 = upgrade_fleet.run_fleet_upgrade(apply=True, version="3.1.0", cloud_gate_url=url_g, worker_hosts=[HOST_A], worker_token_env_file=env_f, skip_local=True, skip_cloud_gate=True, skip_doctor=True, run=lambda argv, **_k: _cp(argv, 0, _status_json("https://other.example.com", ver="3.1.0")), http_request=lambda *_a: self.fail("must not drain"), env={})

@@ -321,7 +321,7 @@ class GateStateStore:
                 effective_draining = self._is_worker_draining_tx(conn, wid)
                 in_flight = self._count_in_flight_jobs_tx(conn, None if wid == GLOBAL_DRAIN_TARGET else wid, ts)
             self._job_available.notify_all()
-            return {"worker_id": wid, "draining": effective_draining, "reason": clean_reason if draining else "", "requested_at": ts if draining else None, "requested_by": clean_by if draining else "", "in_flight_jobs": in_flight, "drained": effective_draining and in_flight == 0}
+            return {"worker_id": wid, "draining": effective_draining, "reason": clean_reason if draining else "", "requested_at": ts if draining else None, "requested_by": clean_by if draining else "", "in_flight_jobs": in_flight, "drained": effective_draining and in_flight == 0, **({} if draining else {"resumed_at": ts})}
     def is_worker_draining(self, worker_id: str) -> bool:
         wid = _req_worker_id(worker_id, allow_wildcard=True)
         with self._lock:

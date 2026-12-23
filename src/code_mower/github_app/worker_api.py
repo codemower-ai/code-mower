@@ -107,10 +107,11 @@ def handle_worker_drain_control(path: str, auth_headers: Sequence[str], raw_body
         pl = _parse_optional_json(raw_body, _RESUME_KEYS)
         if "expected_requested_by" in pl and not isinstance(pl["expected_requested_by"], str):
             raise ValueError("invalid expected_requested_by")
-        res = state_store.set_worker_drain(pl.get("worker_id", "*"), draining=False, expected_requested_by=pl.get("expected_requested_by"))
+        exp_by = pl.get("expected_requested_by")
+        res = state_store.set_worker_drain(pl.get("worker_id", "*"), draining=False, expected_requested_by=exp_by)
         if res.get("conflict"):
             return 409, {"ok": False, "error": res["conflict"], "worker_id": res["worker_id"], "draining": res["draining"], "in_flight_jobs": res["in_flight_jobs"]}, None
-        return 200, {"ok": True, "worker_id": res["worker_id"], "draining": res["draining"], "in_flight_jobs": res["in_flight_jobs"]}, None
+        return 200, {"ok": True, "worker_id": res["worker_id"], "draining": res["draining"], "in_flight_jobs": res["in_flight_jobs"], **({"resumed_at": res["resumed_at"]} if (exp_by is not None and "resumed_at" in res) else {})}, None
     except (GateStateStoreValidationError, ValueError, TypeError, RecursionError):
         return 400, {"error": f"invalid_{path.strip('/').replace('/', '_').replace('-', '_')}"}, None
     except _STORE_ERRORS:
