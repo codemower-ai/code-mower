@@ -79,7 +79,6 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
             by_name = {c["name"]: c for c in json.loads(out.getvalue())["checks"]}
             for name in ("config.validate", "policy.v2_zero_workflow", "runtime.python", "runtime.github_auth", "runtime.local_cli", "runtime.local_cli.probe", "github.branch_protection"):
                 self.assertIn(name, by_name)
-            self.assertEqual((by_name["github.repo.auto_merge"]["status"], by_name["github.gate_automerge_token"]["status"]), (STATUS_SKIP, STATUS_SKIP))
             self.assertTrue(gh_mock.call_args.kwargs["skip_legacy_automerge"])
             self.assertEqual((cli_mock.call_count, probe_mock.call_count), (2, 2))
             self.assertTrue(all(c.args[1]["provider_config"]["command"] in {"claude", "codex"} for c in probe_mock.call_args_list))
@@ -147,7 +146,7 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
         self.assertNotIn("repositories[].slug", adopt_repo["remediation"])
         from code_mower.doctor_checks import github as gh_mod
         meta, ok_chk = mock.Mock(is_private=False, default_branch="main", payload={"permissions": {"admin": True}}), DoctorCheck("ok", STATUS_PASS, "ok")
-        with ExitStack() as stack, redirect_stdout(io.StringIO()):
+        with ExitStack() as stack, redirect_stdout(io.StringIO()) as gh_real_out:
             stack.enter_context(mock.patch.object(gh_mod.shutil, "which", return_value="/usr/bin/gh"))
             stack.enter_context(mock.patch.object(gh_mod, "check_repo_metadata", return_value=(ok_chk, meta)))
             stack.enter_context(mock.patch.object(gh_mod, "probe_github_app_secrets", return_value={"configured": False}))
@@ -155,7 +154,8 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
             for fn in ("check_gate_dual_writer", "check_commit_statuses_read", "check_actions_permissions", "check_pull_request_target_policy", "_check_recent_actions_billing_blocks", "_check_actions_cost_sample", "check_recent_pr_diff_median", "check_trusted_bot_authors_human_owner"):
                 stack.enter_context(mock.patch.object(gh_mod, fn, return_value=ok_chk))
             self.assertEqual(doctor.main(["--adoption", "--hosted-builders", "--repo", "acme/demo", "--json"]), 0)
-        self.assertTrue(bp_mock.call_args.kwargs["github_app_configured"])
+        gh_by = {c["name"]: c["status"] for c in json.loads(gh_real_out.getvalue())["checks"]}
+        self.assertEqual((bp_mock.call_args.kwargs["github_app_configured"], gh_by["github.repo.auto_merge"], gh_by["github.gate_automerge_token"]), (True, STATUS_SKIP, STATUS_SKIP))
 
         self.assertEqual((repo_slug_from_remote("https://github.com/acme/demo/extra"), repo_slug_from_remote("https://github.com//acme/demo"), repo_slug_from_remote("https://github.com/acme/demo.git")), ("", "", "acme/demo"))
         wf_link = Path(".github/workflows")

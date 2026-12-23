@@ -10,7 +10,7 @@ from .adoption import detect_repo_slug
 from .audit_limits import check_effective_audit_limits
 from .common import ACTIONS_COST_SAMPLE_DEFAULT, OBSERVER_ADOPTION_POSTURES
 from .github import check_github_setup
-from .models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_WARN, DoctorCheck, DoctorReport
+from .models import STATUS_FAIL, STATUS_PASS, STATUS_WARN, DoctorCheck, DoctorReport
 from .provider_local_cli import check_local_cli, check_local_cli_probe
 from .runtime import check_github_auth_surface, check_python_runtime, check_ripgrep
 
@@ -20,7 +20,6 @@ _V2_TRUSTED_CLI_SPECS: Mapping[str, Mapping[str, Any]] = {
     "claude": {"provider": "claude", "driver": "local_cli", "provider_config": {"command": "claude", "command_env": "CLAUDE_CLI_PATH", "doctor_probe_args": ["--version"]}},
     "antigravity": {"provider": "antigravity", "driver": "local_cli", "provider_config": {"command": "agy", "alternate_commands": ["antigravity"], "command_env": "ANTIGRAVITY_CLI_COMMAND", "doctor_probe_args": ["--version"]}},
 }
-_CLOUD_APP_SKIPPED_GITHUB_CHECKS = frozenset({"github.gate_automerge_token", "github.repo.auto_merge"})
 _V2_CLI_ENV_VARS: Mapping[str, tuple[str, ...]] = {"codex": ("CODEX_CLI_PATH",), "claude": ("CLAUDE_CLI_PATH",), "antigravity": ("ANTIGRAVITY_CLI_COMMAND", "ANTIGRAVITY_CLI_PATH")}
 
 
@@ -147,6 +146,8 @@ def run_policy_v2_doctor(
     if (adoption and adoption_posture == "reviewer-gate") or probe_runtime:
         checks.extend((check_python_runtime(), check_github_auth_surface(probe_runtime=probe_runtime, http_timeout=http_timeout), check_ripgrep()))
         try:
+            if provider_templates_path.is_symlink() or not provider_templates_path.is_file() or provider_templates_path.stat().st_size > config.MAX_TRUSTED_CONFIG_BYTES:
+                raise config.ConfigError(f"{provider_templates_path} must be a regular file <= {config.MAX_TRUSTED_CONFIG_BYTES}B")
             package.load_provider_templates(provider_templates_path)
         except (OSError, config.ConfigError, ValueError, TypeError) as exc:
             checks.append(DoctorCheck("provider_templates.load", STATUS_FAIL, f"cannot load provider templates: {exc}", remediation="Run from the repository root, install the packaged templates, or pass a readable --provider-templates path."))
@@ -191,8 +192,6 @@ def run_policy_v2_doctor(
             fix_branch_protection_dry_run=fix_branch_protection_dry_run and not placeholder_repo_target,
             branch_protection_stage=branch_protection_stage, skip_legacy_automerge=is_cloud_app,
         ))
-        if is_cloud_app and target_slug:
-            checks.extend(DoctorCheck(name, STATUS_SKIP, "Cloud Gate GitHub App manages merge posture directly; legacy Actions auto-merge settings are not required", detail={"config_format": "policy_v2", "gate_publisher": "cloud_app"}) for name in sorted(_CLOUD_APP_SKIPPED_GITHUB_CHECKS))
         if fix_branch_protection and placeholder_repo_target:
             checks.append(DoctorCheck(
                 name="github.branch_protection", status=STATUS_FAIL,

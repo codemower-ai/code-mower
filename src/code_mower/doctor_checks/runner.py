@@ -290,8 +290,9 @@ def run_doctor(
                 status=STATUS_FAIL,
                 message=str(exc),
                 remediation=(
-                    "Choose an existing profile from code-mower.yml or run "
-                    "`code-mower init --preset team --apply` to initialize `.code-mower/policy.yml`."
+                    "Choose an existing profile from `code-mower.yml`, or "
+                    "remove legacy `code-mower.yml` and run "
+                    "`code-mower init --preset team --apply` for `.code-mower/policy.yml`."
                 ),
             )
         )

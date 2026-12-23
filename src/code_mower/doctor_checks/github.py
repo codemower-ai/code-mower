@@ -17,6 +17,7 @@ from .common import (
     DoctorCheck,
     STATUS_FAIL,
     STATUS_PASS,
+    STATUS_SKIP,
     STATUS_WARN,
 )
 from .audit_limits import check_recent_pr_diff_median
@@ -385,7 +386,9 @@ def check_github_setup(
                 github_app_secrets_present=github_app_secrets_present,
             )
         )
-        if has_merge_authority and not skip_legacy_automerge:
+        if has_merge_authority and skip_legacy_automerge and effective_publisher == "cloud_app":
+            checks.extend(DoctorCheck(name, STATUS_SKIP, "Cloud Gate GitHub App manages merge posture directly; legacy Actions auto-merge settings are not required", detail={"repo": slug, "gate_publisher": "cloud_app"}) for name in ("github.repo.auto_merge", "github.gate_automerge_token"))
+        elif has_merge_authority:
             checks.append(
                 check_repo_auto_merge(
                     slug=slug,
