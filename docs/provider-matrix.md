@@ -11,10 +11,11 @@ provider's cost, privacy, and merge authority clear before it runs.
 | Codex audit | `local_cli` | structured peer audit | eligible | Requires local Codex auth and GitHub label/comment access. |
 | Claude audit | `local_cli` | structured peer audit | eligible | Normal Claude lane is `*-audit`; prose `*-review` is manual. |
 
-The initial builder loop also defaults to Codex and Claude. Choose additional
-participants explicitly with `init --interactive` or `init --with`; selecting
-them does not promote their review authority. Gitar remains available in
-`saas_research` and the optional reviewer selections. See [sessions](sessions.md).
+The initial builder loop also defaults to Codex and Claude. Configure additional
+reviewer lanes in `.code-mower/policy.yml` or pass session participants via
+`code-mower session start --with ...`; selecting them does not promote their
+review authority. Gitar remains available in `saas_research` and the optional
+reviewer selections. See [sessions](sessions.md).
 
 ## Orchestrator Hosts
 

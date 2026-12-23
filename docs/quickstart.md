@@ -66,10 +66,11 @@ For the reference multi-agent adoption loop, the agent hosting the session is
 the default orchestrator. Codex, Claude Code, and Grok Build (formerly Cursor;
 legacy `cursor*` identifiers remain permanently supported) are qualified session
 hosts; the default builder and peer-review pair remains Claude Code plus Codex.
-Other providers are opt-in selections through `init --interactive` or
-`init --with`, and retain their existing calibration and promotion
-requirements. See [Participants And Sessions](sessions.md) for the role and
-transport distinctions. On shared machines, read
+Other providers are opt-in selections configured in `.code-mower/policy.yml`
+(`lanes`) or passed via `code-mower session start --with ...`, and retain their
+existing calibration and promotion requirements. See
+[Participants And Sessions](sessions.md) for the role and transport
+distinctions. On shared machines, read
 [Multi-Agent Coexistence](install.md#multi-agent-coexistence) before running
 multiple builders against the same repository.
 
@@ -83,17 +84,17 @@ saved read-only brief. Devin orchestration is unqualified and acquires no lease.
 
 Graphify is a shipped optional local repository-graph provider. It is
 separately installed into an operator-owned environment, explicitly activated,
-and outside the base dependency set. `code-mower init --graphify` renders the
-acquisition and pin guidance only: it adds no dependency, no indexing step and
-no default context. See [Optional Graphify Setup](graphify-setup.md) for the
-ramp-up flow.
+and outside the base dependency set. `code-mower context-graph doctor` and
+`code-mower context-graph status --json` check readiness without adding any
+dependency, indexing step, or default context. See
+[Optional Graphify Setup](graphify-setup.md) for the ramp-up flow.
 
 For a Hosted GitHub App setup without copied control-plane workflows, follow
-[Zero-Workflow Onboarding](v2-zero-workflow-onboarding.md). As of v2.2.0,
-`code-mower init --preset <solo|team|regulated>` defaults to v2 zero-workflow
-`.code-mower/policy.yml` (preview `code-mower init --preset team` before
-applying changes; `--legacy-v1` multi-workflow scaffolding is deprecated). The
-remaining steps cover the workflow-based setup.
+[Zero-Workflow Onboarding](v2-zero-workflow-onboarding.md). As of `v3.0.0`,
+`code-mower init --preset <solo|team|regulated>` emits zero-workflow
+`.code-mower/policy.yml` exclusively (preview `code-mower init --preset team`
+before applying changes; legacy multi-workflow scaffolding was removed in
+`v3.0.0`).
 
 ## 2. Authenticate GitHub
 
@@ -291,115 +292,79 @@ be needed to refresh its signal. It is never required for the default Code
 Mower gate. Devin's hosted transport is a builder lane; `devin_cli` can run
 local build or audit commands, but it remains informational until calibrated.
 
-## 5. Run Easy Mode
+## 5. Initialize Zero-Workflow Policy
 
 From a clean checkout of the repository you want to pilot:
 
 ```bash
-code-mower init --easy
-code-mower init --easy --apply --output-dir .code-mower.generated
+code-mower init --preset team
+code-mower init --preset team --apply --output-dir .code-mower.generated
+code-mower smoke
 code-mower next-steps --profile recommended --repo OWNER/REPO
 ```
 
-`init --easy` is non-mutating by default. `--apply` writes a generated tree for
-review; it does not edit live workflows or trigger paid providers. The
-generated tree includes owner-surface templates for a configurable
-`needs-owner` escalation label, an `owner-sitting` physical-step convention,
-and a weekly pinned-issue status digest.
-It also includes `.code-mower.generated/code-mower.yml`; edit the repository
-slug, owner login, decision authorities, status issue, and trusted audit-comment
-authors before copying it to the repository root.
+`code-mower init` is non-mutating by default. `--apply` writes `.code-mower/policy.yml`
+under `--output-dir` for review; it does not edit live workflows or trigger
+paid providers. Review the preset (`solo`, `team`, or `regulated`), lanes, and
+protected paths before copying `.code-mower/policy.yml` into the repository
+root and validating with `code-mower policy validate`.
 When `doctor --adoption --github` can read the repository, it verifies the
 trusted-author repository variables by name/status only and never prints their
 values.
-The generated `smoke-tests.sh` should run without leaving bytecode caches or
-other setup noise in your first PR.
-If this repository already has Code Mower generated support, use
-[Upgrade An Existing Repository](upgrade-existing-repo.md) before copying a new
-generated tree over existing workflows, wrappers, or pins.
+If this repository already has legacy `code-mower.yml` or generated workflows,
+use [Upgrade An Existing Repository](upgrade-existing-repo.md) to migrate cleanly
+to `.code-mower/policy.yml`.
 
-For direct local audit wrapper runs, pass a GitHub posting token with
-`GITHUB_TOKEN` or `--read-token-from-stdin`, and pass repository paths as
-`--repo-paths OWNER/REPO:/absolute/path/to/pr-head-checkout`. The path must be
-a separate PR-head checkout, not the Code Mower support checkout or the current
-working directory. See [Local Audit Runner](local-audit-runner.md).
-
-To extend the same lane/label/workflow setup to a sibling repository, run the
-same init command from that checkout and add the target repo slug to the
-rendered plan:
-
-```bash
-code-mower init ../control-repo/code-mower.yml \
-  --add-repo OWNER/SIBLING_REPO \
-  --profile recommended \
-  --apply \
-  --repo OWNER/SIBLING_REPO \
-  --output-dir .code-mower.generated
-code-mower doctor ../control-repo/code-mower.yml --preflight --json
-```
-
-Apply mode creates missing labels in `--repo`, or in the current checkout's
-GitHub repository when `--repo` is omitted. `doctor` reports whether the config
-is single-repo or multi-repo so CI-only sibling repos are easy to spot before
-they drift from the merge gate. For a
-permanent rollout, add the sibling slug to `repositories:` in the control
-config after reviewing the generated plan.
+For multi-repository rollouts, commit `.code-mower/policy.yml` in each target
+repository and verify the full fleet with `code-mower doctor --fleet`.
 
 ## 6. Configure Branch Protection And Auto-Merge
 
-If the selected profile has merge-authority lanes, Code Mower publishes the
-`code-mower/gate` commit status. It asks GitHub to enable auto-merge only after
-that status is green and the PR has the explicit `code-mower:auto-merge` label.
-Repository-wide auto-merge capability alone never authorizes a PR merge. Two
-GitHub settings must also match that behavior.
+When the Cloud Gate GitHub App is installed and active, it publishes the
+`code-mower/gate` commit status on every PR head. Both `auto_approve` and
+`auto_merge` are **off by default** in `.code-mower/policy.yml`:
 
-During the initial informational pilot, leave this section as a promotion todo:
-do not require `code-mower/gate`, do not enable repository auto-merge, and merge
-manually only after clean audit evidence for the current PR head. A
-`doctor --adoption` failure for `allow_auto_merge` is expected in that posture;
-promote the setting only after the reviewer lane meets
+- **Default (status-only):** Leave `auto_merge.enabled: false` (or omitted).
+  The gate publishes `code-mower/gate` and humans (or explicitly authorized
+  automation) merge manually after green CI and peer audits.
+- **Opt-in Cloud Gate squash auto-merge:** Setting `auto_merge: { enabled: true }`
+  in `.code-mower/policy.yml` (on a control plane with
+  `CODE_MOWER_GITHUB_APP_ALLOW_AUTO_MERGE=1`) lets Cloud Gate squash-merge
+  non-protected PRs automatically once `code-mower/gate`, required CI, and
+  builder provenance (`builder:<vendor>` label / commit trailer) pass. When
+  `auto_merge.require_label` is omitted, no extra per-PR `code-mower:auto-merge`
+  label is required (set `auto_merge.require_label` to opt into per-PR label
+  gating). Protected paths always fail closed and require human approval.
+  Withholding `code-mower:auto-merge` only prevents label-gated auto-merge; it
+  does not override `auto_merge.enabled: true` when `require_label` is unset.
+
+During the initial informational pilot, leave branch protection enforcement as
+a promotion step: do not require `code-mower/gate`, keep `auto_merge.enabled: false`,
+and merge manually only after clean audit evidence for the current PR head.
+Promote enforcement only after your reviewer lanes meet
 [Lane Promotion Policy](lane-promotion-policy.md).
 
-For unattended merges, add a merge-capable machine-user or GitHub App token as
-`CODE_MOWER_GATE_AUTOMERGE_TOKEN`. If this secret is absent, the generated gate
-falls back to `DISPATCH_TOKEN` and then to the default Actions token, which may
-publish the green status but fail to enable auto-merge.
+When ready to enforce on the default branch, bind `code-mower/gate` directly to
+your **Code Mower GitHub App** publisher (never GitHub Actions `app_id: 15368`,
+and do not leave it on `"app_id": null` / **Any source**, which weakens source
+enforcement):
 
-If you enable local CLI audit lanes, also set
-`CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED=true` only after the self-hosted runner
-is online and authenticated. Leaving it unset keeps those jobs skipped instead
-of queued.
+1. Open GitHub repository settings → Branches → edit the default branch
+   protection rule.
+2. Enable **Require status checks to pass before merging**.
+3. Add your CI checks (bound to GitHub Actions) and `code-mower/gate` bound to
+   your Code Mower GitHub App after a live PR has received a `code-mower/gate`
+   status from the App (see
+   [Zero-Workflow Onboarding](v2-zero-workflow-onboarding.md)).
 
-First, enable repository auto-merge:
-
-```bash
-gh api -X PATCH repos/OWNER/REPO -f allow_auto_merge=true
-```
-
-Add `code-mower:auto-merge` only to a PR that is authorized for unattended
-merge. Removing or withholding the label keeps the gate status-only even when
-the repository and token can auto-merge.
-
-Then protect the default branch and require the Code Mower gate status from
-Any source:
-
-1. Open GitHub repository settings.
-2. Go to Branches, then edit the default branch protection rule.
-3. Enable "Require status checks to pass before merging".
-4. Add `code-mower/gate` to the required checks.
-5. Confirm the source shown next to `code-mower/gate` is **Any source**.
-
-Do not select GitHub Actions as the source for `code-mower/gate`. That binds
-branch protection to the Actions check-run app (`app_id: 15368`) instead of the
-Code Mower commit status, which can leave every check green while auto-merge
-never happens. The API shape for the correct binding is:
+Verify the exact API binding:
 
 ```bash
 gh api repos/OWNER/REPO/branches/main/protection/required_status_checks
 ```
 
-For `code-mower/gate`, the `checks[]` entry must show `"app_id": null`. If it
-shows `"app_id": 15368`, remove and re-add the required check from Any source.
+For `code-mower/gate`, `checks[]` should show your Code Mower GitHub App's
+numeric `app_id` (never `15368` and not `null`).
 
 Now run the preflight:
 

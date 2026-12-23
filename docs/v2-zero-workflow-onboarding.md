@@ -62,13 +62,11 @@ verdicts to evaluate. Choose one path from
 
 ### Step 2: Commit `.code-mower/policy.yml` (The 6 Control Knobs)
 
-As of `v2.2.0`, `code-mower init --preset <solo|team|regulated>` (and bare
-`code-mower init` in a clean checkout without `code-mower.yml`) defaults to v2
-zero-workflow `.code-mower/policy.yml` without passing `--v2` (which remains
-supported as an explicit alias). Pass `--thin` (`code-mower init --preset team --thin`)
-to also emit the single thin reusable `.github/workflows/code-mower.yml` caller.
-Legacy multi-workflow scaffolding (`--legacy-v1` or an existing root
-`code-mower.yml`) is deprecated in `v2.2.0` and emits a deprecation warning.
+As of `v3.0.0`, `code-mower init --preset <solo|team|regulated>` (and bare
+`code-mower init`) emits zero-workflow `.code-mower/policy.yml` exclusively
+(`--v2` remains accepted as a hidden compatibility no-op alias, while legacy
+multi-workflow scaffolding flags `--thin`, `--legacy-v1`, `--easy`,
+`--interactive`, `--with`, and `--graphify` were removed in `v3.0.0`).
 
 Preview `code-mower init --preset team` in a new checkout, then review the plan
 before adding `--apply`. For an existing cloud setup, preview

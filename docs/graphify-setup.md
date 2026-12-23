@@ -2,7 +2,7 @@
 
 Graphify's bounded provider foundation landed in v1.4.0; its complete qualified
 integration, scorecard and query behavior shipped in v1.4.1, were extended in
-v1.5.0, and remain available in current v2.3.0. It is an **optional** local
+v1.5.0, and remain available in current v3.0.0. It is an **optional** local
 repository-graph provider, separately installed into
 an operator-owned environment, explicitly activated, and outside the base
 dependency set: a default Claude + Codex installation adds no Graphify
@@ -20,18 +20,16 @@ What a graph covers, and what it does not:
   service; a graph becomes stale the moment `HEAD` moves, and you refresh it
   explicitly.
 
-To inspect the guidance from a fresh directory or your selected repository
-configuration:
+To inspect the local Graphify posture without building or indexing anything:
 
 ```bash
-code-mower init --graphify
-code-mower init code-mower.yml --profile recommended --graphify --json
+code-mower context-graph doctor
+code-mower context-graph status --json
 ```
 
-This selector only adds guidance to the init plan. It does not install or invoke
-Graphify, build an index, change participants, or enable a context connection.
-`--apply` still stages the ordinary reviewed setup; Graphify guidance adds no
-files or config changes. Existing configuration and profile choices are retained.
+These read-only checks do not install or invoke Graphify, build an index,
+change participants, or enable a context connection. Existing repository
+policy and preset choices are retained.
 
 ## Separate acquisition environment
 

@@ -81,8 +81,9 @@ promotion requirements.
   `code-mower runners smoke` runs an isolated Claude/Codex canary.
 - **11 core CLI commands** appear in `code-mower --help` (`init`, `doctor`,
   `policy`, `preflight`, `upgrade`, `gate`, `replay`, `runners`, `board`, `mcp`, and
-  `smoke`). Use `code-mower --help-all` to find lazy-loaded integrations such as
-  `slack`, `tracker`, `context-graph`, `cloud`, and `calibration`.
+  `smoke`). Use `code-mower --help-all` for Cloud Gate bootstrap (`app create`,
+  `worker pair`) and lazy-loaded integrations such as `slack`, `tracker`,
+  `context-graph`, `cloud`, and `calibration`.
 - **PR-size guardrails.** `preflight` warns above 75% of the line budget and
   fails closed on oversized PRs. `code-mower agent install-hooks` adds a local
   `pre-push` check. The hosted gate enforces configured `max_pr_lines` and
@@ -108,7 +109,7 @@ Use the maintained journey for the task you are doing:
 
 For a cloud gate without copied control-plane workflows, follow the
 [zero-workflow onboarding guide](https://github.com/codemower-ai/code-mower/blob/main/docs/v2-zero-workflow-onboarding.md).
-Preview `code-mower init --v2 --preset team` and run `code-mower smoke` locally
+Preview `code-mower init --preset team` and run `code-mower smoke` locally
 before enabling branch protection.
 
 The install guide owns exact package commands. The quickstart owns the first
@@ -121,15 +122,17 @@ To inspect representative output before installing, use the
 
 ## Participants And Sessions
 
-Choose participants interactively or explicitly:
+Initialize zero-workflow repository policy with a preset, then select session
+participants when starting a work session:
 
 ```bash
-code-mower init --interactive
-code-mower init --with claude,codex,devin
+code-mower init --preset team
+code-mower init --preset team --apply
 ```
 
-Both commands preview by default. Add `--apply` only when you are ready to
-write the generated setup.
+`code-mower init` previews by default. Add `--apply` only when you are ready to
+write `.code-mower/policy.yml` (configure reviewer `lanes` there, and pass
+additional session participants with `session start --with ...`).
 
 The agent that starts a session is the implicit orchestrator:
 
@@ -338,13 +341,12 @@ default Claude + Codex install adds no Graphify dependency, no indexer, no
 background service, and no watcher.
 
 ```bash
-code-mower init --graphify
 code-mower context-graph doctor
 code-mower context-graph status --json
 ```
 
-`init --graphify` only renders acquisition and pin guidance; it installs and
-indexes nothing. Start with
+`context-graph doctor` and `status` are read-only checks; they install and
+index nothing. Start with
 [Optional Graphify Setup](https://github.com/codemower-ai/code-mower/blob/main/docs/graphify-setup.md) for the acquisition and
 ramp-up flow, [Local Repository Graph Lifecycle](https://github.com/codemower-ai/code-mower/blob/main/docs/context-graph-lifecycle.md)
 for what a build is allowed to see and where its state lives, and

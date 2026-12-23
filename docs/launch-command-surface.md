@@ -14,13 +14,11 @@ The default `code-mower next-steps` and `code-mower --help` focus on this path.
 | Command | Purpose | Writes? | Network? |
 | --- | --- | --- | --- |
 | `code-mower --version` | Confirm install. | no | no |
-| `code-mower init --preset team` | Preview v2 zero-workflow `.code-mower/policy.yml` (default on clean checkouts; add `--thin` for a thin workflow caller, or `--apply` to write). | no | no |
-| `code-mower init --legacy-v1 --easy` | Preview legacy v1 multi-workflow setup (deprecated in `v2.2.0`). | no | no |
-| `code-mower init --interactive` | Choose participants with a checkbox menu and preview their setup. | no | no |
-| `code-mower init --with claude,codex,devin` | Preview an explicit participant selection without a terminal menu. | no | no |
-| `code-mower session start --repo OWNER/REPO --host codex` | Save an operating brief for the current agent and saved participants. | local session file | no |
+| `code-mower init --preset team` | Preview zero-workflow `.code-mower/policy.yml` (`solo`, `team`, or `regulated`; add `--apply` to write). | no | no |
+| `code-mower init --preset team --apply --output-dir .code-mower.generated` | Stage `.code-mower/policy.yml` for review before copying into the repository root. | local files only | no |
+| `code-mower smoke` | Verify end-to-end `red -> fixed -> green` seeded-defect gate enforcement offline by default. | temporary scratch dir | no |
+| `code-mower session start --repo OWNER/REPO --with claude,codex,devin --host codex` | Save an operating brief for the current agent and selected participants. | local session file | no |
 | `code-mower session show --current` | Resolve this checkout's live orchestrator lease to its saved brief; nonzero with bounded guidance when none is current. | no | no |
-| `code-mower init --easy --apply --output-dir .code-mower.generated` | Write reviewable setup for Codex and Claude. | local files; missing GitHub labels when allowed | GitHub labels unless `--skip-github-labels` |
 | `code-mower lanes status --repo OWNER/REPO` | Show active PR lanes, gate/check state, local board/process hints, stale audit requeue guidance, and the next action. | no | GitHub optional |
 | `code-mower productivity report --repo OWNER/REPO` | Summarize local Board history, reviewer spend, provider scorecards, promotion caveats, quality catches, fix rounds, owner actions, and optional cloud aggregate productivity events. | no | no |
 | `code-mower board serve --repo OWNER/REPO` | Serve redacted lane status plus owner queue and local verdict/spend timelines in a local read-only browser board. | no | GitHub optional |
@@ -36,7 +34,7 @@ Select any additional builder or reviewer explicitly.
 
 | Command | Purpose | Writes? | Network? |
 | --- | --- | --- | --- |
-| `code-mower init code-mower.yml --add-repo OWNER/REPO --apply` | Render the same lane/label/workflow setup for a sibling repo target. | yes, local only | no |
+| `code-mower app create --webhook-url https://gate.example.com/webhook --profile active_pr_ops --allow-checks-write --allow-actions-read --allow-contents-read` | Preview (or `--apply` to run) the local GitHub App Manifest flow and optional Railway deployment bootstrap. | local env / manifest preview (writes credentials with `--apply`) | GitHub App Manifest API with `--apply` |
 | `code-mower project-context init --project-name "My Product"` | Create editable local project doctrine docs. | yes, local only | no |
 | `code-mower context add --external path/to/doc.md` | Record external planning context as a metadata-only local manifest. | yes, local only | no |
 | `code-mower plan from-github-issue owner/repo#123 --post` | Turn a GitHub issue into a plan and post a structured plan comment back to the issue. | optional local output | GitHub |
