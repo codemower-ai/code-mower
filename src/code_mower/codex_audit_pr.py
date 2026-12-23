@@ -2578,6 +2578,14 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
         print(f"  policy profile: {policy_res.profile.name} ({policy_res.reason})", file=sys.stderr, flush=True)
     if updated_blockers is not None:
         config = replace(config, blocker_severities=updated_blockers)
+    docs_only_blockers, docs_only_applied = code_mower_config.resolve_docs_only_blocker_severities(
+        local_repo, config.base_ref, head_sha_start, _run_git_text,
+        effective_blockers=effective_blockers, path_profile_rules=config.path_profile_rules or None,
+    )
+    if docs_only_applied:
+        effective_blockers, effective_policy_profile = docs_only_blockers, None
+        config = replace(config, policy_profile=None, blocker_severities=effective_blockers)
+        print(f"  docs-only blocker policy: {code_mower_config.format_blocker_policy(effective_blockers)}", file=sys.stderr, flush=True)
 
     # Codex round 6 of #234 — P3: handle the force-push race where
     # `head_sha_start` was read before the user force-pushed and our

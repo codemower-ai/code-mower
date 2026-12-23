@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import subprocess
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -236,6 +238,149 @@ def configured_docs_only_severities(
         raise ValueError("audit must be a mapping")
     base = blocking_severities if blocking_severities is not None else effective_blocker_severities_from_config(config, include_path_escalations=False)
     return parse_docs_only_severities(raw_audit["docs_only_severities"], blocking_severities=base, field_name="audit.docs_only_severities")
+
+
+_DOCS_ONLY_ROOT_FILES = frozenset({"LICENSE", "NOTICE"})
+_GIT_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def is_docs_only_path(path: str) -> bool:
+    """Return True iff `path` is a safe repo-relative pure-docs path (matching classify_ci_scope)."""
+    if not isinstance(path, str) or not path or path != path.strip() or "\\" in path or any(ord(c) < 32 or ord(c) == 127 for c in path):
+        return False
+    parts = path.split("/")
+    if any(p in {"", ".", ".."} or p.startswith(".") for p in parts):
+        return False
+    if len(parts) == 1:
+        return path in _DOCS_ONLY_ROOT_FILES or (path.endswith(".md") and len(path) > 3)
+    return parts[0] == "docs" and (path == "docs/docs-manifest.yml" or (parts[-1].endswith(".md") and len(parts[-1]) > 3))
+
+
+def classify_raw_git_diff_docs_only(
+    raw: bytes,
+    *,
+    protected_paths: Iterable[str] = DEFAULT_PROTECTED_PATHS,
+    path_profile_rules: Mapping[str, str] | None = None,
+) -> bool:
+    """Fail-closed classifier for `git diff --no-renames --raw -z` output (100644 A/M pure docs only)."""
+    if not isinstance(raw, (bytes, bytearray)) or not raw or not raw.endswith(b"\x00"):
+        return False
+    tokens = bytes(raw[:-1]).split(b"\x00")
+    if not tokens or len(tokens) % 2 != 0:
+        return False
+    paths: list[str] = []
+    seen_cf: set[str] = set()
+    for idx in range(0, len(tokens), 2):
+        try:
+            meta, rel_path = tokens[idx].decode("utf-8"), tokens[idx + 1].decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+        if not meta.startswith(":"):
+            return False
+        parts = meta[1:].split()
+        if len(parts) != 5:
+            return False
+        old_mode, new_mode, _old_oid, _new_oid, status = parts
+        if not ((status == "A" and old_mode == "000000" and new_mode == "100644") or (status == "M" and old_mode == "100644" and new_mode == "100644")):
+            return False
+        if not is_docs_only_path(rel_path):
+            return False
+        cf = rel_path.casefold()
+        if cf in seen_cf:
+            return False
+        seen_cf.add(cf)
+        paths.append(rel_path)
+    if not paths:
+        return False
+    try:
+        merged_protected = tuple(dict.fromkeys((*DEFAULT_PROTECTED_PATHS, *protected_paths)))
+        if matched_protected_paths(paths, merged_protected):
+            return False
+        parsed_rules = policy_profiles.parse_path_profile_rules(path_profile_rules) if path_profile_rules else {}
+        rule_patterns = (*policy_profiles.DEFAULT_CRITICAL_REGULATED_PATH_PROFILES, *parsed_rules)
+        if any(policy_profiles._pattern_matches_path(pat, p) for p in paths for pat in rule_patterns):
+            return False
+    except ValueError:
+        return False
+    return True
+
+
+def is_git_diff_docs_only(
+    repo_root: Path | str,
+    base_ref: str,
+    head_ref: str,
+    *,
+    protected_paths: Iterable[str] = DEFAULT_PROTECTED_PATHS,
+    path_profile_rules: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True iff `merge_base(base_ref, head_ref)..head_ref` is non-empty 100644 A/M pure docs with zero protected hits."""
+    if not isinstance(base_ref, str) or not isinstance(head_ref, str):
+        return False
+    base_clean, head_clean = base_ref.strip(), head_ref.strip()
+    if not base_clean or not head_clean or base_clean != base_ref or head_clean != head_ref or base_clean.startswith("-") or head_clean.startswith("-"):
+        return False
+    env = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"}
+    try:
+        def _git(args: list[str], *, text: bool = True) -> subprocess.CompletedProcess[Any]:
+            return subprocess.run(
+                ["git", "-C", str(repo_root), *args],
+                capture_output=True, text=text, check=False, timeout=30, stdin=subprocess.DEVNULL, env=env,
+            )
+        base_res = _git(["rev-parse", "--verify", "--quiet", f"{base_clean}^{{commit}}"])
+        head_res = _git(["rev-parse", "--verify", "--quiet", f"{head_clean}^{{commit}}"])
+        base_sha, head_sha = str(base_res.stdout or "").strip().lower(), str(head_res.stdout or "").strip().lower()
+        if base_res.returncode != 0 or head_res.returncode != 0 or not _GIT_SHA40_RE.fullmatch(base_sha) or not _GIT_SHA40_RE.fullmatch(head_sha):
+            return False
+        mb_res = _git(["merge-base", "--all", base_sha, head_sha])
+        mb_lines = [ln.strip().lower() for ln in str(mb_res.stdout or "").splitlines() if ln.strip()]
+        if mb_res.returncode != 0 or len(mb_lines) != 1 or not _GIT_SHA40_RE.fullmatch(mb_lines[0]):
+            return False
+        diff_res = _git(
+            ["diff", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", "--no-renames", "--raw", "-z", mb_lines[0], head_sha, "--"],
+            text=False,
+        )
+        if diff_res.returncode != 0:
+            return False
+        return classify_raw_git_diff_docs_only(diff_res.stdout, protected_paths=protected_paths, path_profile_rules=path_profile_rules)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+
+
+def resolve_docs_only_blocker_severities(
+    local_repo: Path | str,
+    trusted_ref: str,
+    head_ref: str,
+    run_git: Any,
+    *,
+    effective_blockers: frozenset[str],
+    path_profile_rules: Mapping[str, str] | None = None,
+) -> tuple[frozenset[str], bool]:
+    """Return `(narrowed_blockers, True)` iff trusted base config opts into `docs_only_severities` and git diff is strictly docs-only."""
+    try:
+        cfg, _ = read_trusted_repo_config(Path(local_repo), trusted_ref, run_git)
+        if cfg is None:
+            return effective_blockers, False
+        docs_only = configured_docs_only_severities(cfg)
+        if docs_only is None:
+            return effective_blockers, False
+        narrowed = frozenset(docs_only)
+        if not (narrowed < effective_blockers):
+            return effective_blockers, False
+        prot = protected_paths_from_config(cfg)
+        raw_audit = cfg.get("audit")
+        cfg_rules = raw_audit.get("path_profile_rules") if isinstance(raw_audit, Mapping) else None
+        merged_rules: dict[str, str] = {}
+        if cfg_rules is not None:
+            if not isinstance(cfg_rules, Mapping):
+                return effective_blockers, False
+            merged_rules.update(policy_profiles.parse_path_profile_rules(cfg_rules))
+        if path_profile_rules:
+            merged_rules.update(policy_profiles.parse_path_profile_rules(path_profile_rules))
+    except Exception:
+        return effective_blockers, False
+    if not is_git_diff_docs_only(local_repo, trusted_ref, head_ref, protected_paths=prot, path_profile_rules=merged_rules or None):
+        return effective_blockers, False
+    return narrowed, True
 
 
 @dataclass(frozen=True)
@@ -1217,8 +1362,7 @@ def validate_config(config: Mapping[str, Any]) -> list[ConfigIssue]:
                 issues.append(ConfigIssue("audit.blocker_severities", str(exc)))
         if "docs_only_severities" in audit_map:
             try:
-                if configured_docs_only_severities({"audit": audit_map}) is not None and gate_publisher_from_config(config) != "cloud_app":
-                    issues.append(ConfigIssue("audit.docs_only_severities", "requires gate.publisher: cloud_app"))
+                configured_docs_only_severities({"audit": audit_map})
             except ValueError as exc:
                 issues.append(ConfigIssue("audit.docs_only_severities", str(exc)))
         for key, parser in (

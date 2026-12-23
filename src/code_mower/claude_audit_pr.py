@@ -1952,6 +1952,14 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
         print(f"  policy profile: {policy_res.profile.name} ({policy_res.reason})", file=sys.stderr, flush=True)
     if updated_blockers is not None:
         config = replace(config, blocker_severities=updated_blockers)
+    docs_only_blockers, docs_only_applied = code_mower_config.resolve_docs_only_blocker_severities(
+        local_repo, config.base_ref, head_sha_start, _run_git,
+        effective_blockers=effective_blockers, path_profile_rules=config.path_profile_rules or None,
+    )
+    if docs_only_applied:
+        effective_blockers, effective_policy_profile = docs_only_blockers, None
+        config = replace(config, policy_profile=None, blocker_severities=effective_blockers)
+        print(f"  docs-only blocker policy: {code_mower_config.format_blocker_policy(effective_blockers)}", file=sys.stderr, flush=True)
 
     from code_mower.provider_runners.verdict_artifacts import collect_path_roots
     repo_roots = collect_path_roots(local_repo)
