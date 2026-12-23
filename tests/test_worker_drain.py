@@ -67,9 +67,10 @@ class WorkerDrainStateStoreTests(unittest.TestCase):
                     with self.assertRaises(GateStateStoreValidationError): store.set_worker_drain(bad_id, draining=True)  # type: ignore[arg-type]  # noqa: E701
                 for bad_claim_id in ("*", "../w1", "w1/foo"):
                     with self.assertRaises(GateStateStoreValidationError): store.claim_job(bad_claim_id, ["codex"])  # noqa: E701
-                for bad_reason in ("ghp_" + "A" * 36, "tok_X9kP2mQ7vL4nR8wZ3yB6cF1hJ5tD0sA", "bad\nreason", " leading", "x" * 257, 123):
+                high_entropy = "tok_" + "".join(chr(65 + (i * 7) % 26) + chr(97 + (i * 11) % 26) + str((i * 3) % 10) for i in range(12))
+                for bad_reason in ("ghp_" + "A" * 36, high_entropy, "bad\nreason", " leading", "x" * 257, 123):
                     with self.assertRaises(GateStateStoreValidationError): store.set_worker_drain("*", draining=True, reason=bad_reason)  # type: ignore[arg-type]  # noqa: E701
-                with self.assertRaises(GateStateStoreValidationError): store.set_worker_drain("*", draining=True, requested_by="tok_X9kP2mQ7vL4nR8wZ3yB6cF1hJ5tD0sA")  # noqa: E701
+                with self.assertRaises(GateStateStoreValidationError): store.set_worker_drain("*", draining=True, requested_by=high_entropy)  # noqa: E701
                 with self.assertRaises(GateStateStoreValidationError): store.set_worker_drain("*", draining="yes")  # type: ignore[arg-type]  # noqa: E701
             with GateStateStore(db_path, lease_ttl_seconds=60.0, clock=lambda: now[0]) as reopened:
                 self.assertTrue(reopened.is_worker_draining("w-2"))
@@ -153,8 +154,11 @@ class WorkerDrainHttpTests(unittest.TestCase):
                 self.assertEqual(self._req(port, "POST", "/worker/drain", {}, bearer=TOKEN_FIXTURE)[:2], (503, {"error": "state_store_unavailable", "retryable": True}))
             with mock.patch.object(store, "set_worker_drain", side_effect=GateStateStoreError("closed")):
                 self.assertEqual(self._req(port, "POST", "/worker/resume", {}, bearer=TOKEN_FIXTURE)[0], 503)
-            # Corrupt persisted repo_policies row still fails closed with 503 on GET /worker/status.
+            # Corrupt persisted repo_policies or worker_drain_state row fails closed with 503 on GET /worker/status.
             store._conn_or_raise().execute("INSERT INTO repo_policies (repo, policy_json, updated_at, updated_by) VALUES ('acme/widget', '{bad-json', 1.0, 'operator')")
+            self.assertEqual(self._req(port, "GET", "/worker/status", bearer=TOKEN_FIXTURE)[:2], (503, {"error": "state_store_unavailable", "retryable": True}))
+            store._conn_or_raise().execute("DELETE FROM repo_policies")
+            store._conn_or_raise().execute("INSERT OR REPLACE INTO worker_drain_state (worker_id, reason, requested_at, requested_by) VALUES ('w-bad', 'ok', 'nan-ts', 'ops')")
             self.assertEqual(self._req(port, "GET", "/worker/status", bearer=TOKEN_FIXTURE)[:2], (503, {"error": "state_store_unavailable", "retryable": True}))
 
     def test_end_to_end_drain_lifecycle_status_and_worker_client_compat(self) -> None:

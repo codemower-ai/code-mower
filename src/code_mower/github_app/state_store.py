@@ -282,9 +282,21 @@ class GateStateStore:
             row = conn.execute("SELECT COUNT(*) FROM audit_jobs WHERE status='leased' AND worker_id=? AND lease_expires_at IS NOT NULL AND lease_expires_at>?", (worker_id, ts)).fetchone()
         return int(row[0]) if row is not None else 0
     @staticmethod
-    def _list_draining_workers_tx(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    def _decode_drain_row(row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            wid = _req_worker_id(row["worker_id"], allow_wildcard=True)
+            reason = _req_str("reason", row["reason"], max_len=256, allow_empty=True)
+            requested_by = _req_str("requested_by", row["requested_by"], max_len=128, allow_empty=True)
+            requested_at = _req_float("requested_at", row["requested_at"])
+        except (GateStateStoreValidationError, TypeError, ValueError) as exc:
+            raise GateStateStoreCorruptError(f"corrupt persisted worker drain row: {exc}") from None
+        if publication.contains_unsafe_finding_text(reason) or publication.contains_unsafe_finding_text(requested_by):
+            raise GateStateStoreCorruptError("corrupt persisted worker drain row: unsafe metadata")
+        return {"worker_id": wid, "reason": reason, "requested_at": requested_at, "requested_by": requested_by}
+    @classmethod
+    def _list_draining_workers_tx(cls, conn: sqlite3.Connection) -> list[dict[str, Any]]:
         rows = conn.execute("SELECT worker_id, reason, requested_at, requested_by FROM worker_drain_state ORDER BY worker_id ASC").fetchall()
-        return [{"worker_id": r["worker_id"], "reason": r["reason"], "requested_at": float(r["requested_at"]), "requested_by": r["requested_by"]} for r in rows]
+        return [cls._decode_drain_row(r) for r in rows]
     def set_worker_drain(self, worker_id: str, *, draining: bool, reason: str = "", requested_by: str = "", now: float | None = None) -> dict[str, Any]:
         wid = _req_worker_id(worker_id, allow_wildcard=True)
         _req(type(draining) is bool, "draining must be a boolean")
