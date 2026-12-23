@@ -1280,10 +1280,18 @@ def render_upgrade_text(report: Mapping[str, Any]) -> str:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    head_argv = raw_argv[: raw_argv.index("--")] if "--" in raw_argv else raw_argv
+    if "--fleet" in head_argv:
+        from . import upgrade_fleet
+
+        return upgrade_fleet.main(raw_argv)
     p = argparse.ArgumentParser(
         prog="code-mower upgrade",
         description="Migrate legacy repositories to Code Mower zero-workflow (.code-mower/policy.yml).",
+        allow_abbrev=False,
     )
+    p.add_argument("--fleet", action="store_true", help="Orchestrate a full fleet upgrade (local CLI, Cloud Gate, drained workers, doctor --fleet)")
     p.add_argument("--repo", default=".", help="Target repo root")
     p.add_argument("--config", default=None, help="Path to code-mower.yml")
     p.add_argument("--profile", default=None, help="Config profile to evaluate")
