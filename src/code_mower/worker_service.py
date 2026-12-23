@@ -770,7 +770,7 @@ def run_worker_self_update(*, version: str | None = None, host: str | None = Non
         if apply and require_drain_owner is not None: _check_drain(pl_prog, check_target_ver=chk_ver)  # noqa: E701
         try: upd = self_update_fn(version=version, dry_run=not apply, skip_runner_venv=True, run=runner, env=env, home=home, **({"no_downgrade": True} if no_downgrade else {}))  # noqa: E701
         except (self_update.SelfUpdateError, ValueError) as exc: raise WorkerServiceError(str(exc)) from exc  # noqa: E701
-        mutated = bool(apply and upd.get("ok") and upd.get("status") == "updated")
+        mutated = bool(apply and (upd.get("status") == "updated" or not upd.get("ok")))
     else:
         d_py = Path(os.path.abspath(pl_prog[0]))
         try: chk_ver = target_ver = version if version is not None else self_update.fetch_pypi_version()  # noqa: E701
@@ -790,7 +790,7 @@ def run_worker_self_update(*, version: str | None = None, host: str | None = Non
         if apply and require_drain_owner is not None: _check_drain(pl_prog, check_target_ver=target_ver)  # noqa: E701
         try: proc = None if (not apply or already_ok or inst_argv is None) else _run_cmd(inst_argv, run=runner, timeout=self_update.INSTALLER_TIMEOUT, env=inst_env)  # noqa: E701
         except WorkerServiceError as exc: return {"schema_version": SCHEMA_VERSION, "action": "self-update", "host": "local", "dry_run": False, "ok": False, "status": "post_install_failed", "mutated": True, "before_version": before_ver or __version__, "after_version": target_ver, "error": str(exc), "restart": None, "service": None}  # noqa: E701
-        mutated = bool(proc is not None and (proc.returncode == 0 or proc.returncode < 0 or proc.returncode >= 128))
+        mutated = proc is not None
         upd = {"ok": True if proc is None else proc.returncode == 0, "status": ("up_to_date" if already_ok else "dry_run") if proc is None else (("updated" if before_ver != target_ver else "up_to_date") if proc.returncode == 0 else "error"), "current_version": before_ver or "unknown", "new_version": before_ver if already_ok else target_ver, "command": inst_argv, "daemon_python": str(d_py), **({"error": f"worker upgrade failed (exit {proc.returncode})"} if (proc is not None and proc.returncode != 0) else {})}
     base = {"schema_version": SCHEMA_VERSION, "action": "self-update", "host": "local", "dry_run": not apply, "before_version": str(upd.get("current_version") or __version__), "after_version": str(upd.get("new_version") or upd.get("target_version") or __version__), "update": upd}
     if not apply or not upd.get("ok"): return {**base, "ok": bool(upd.get("ok", True)) if not apply else False, "status": "dry_run" if not apply else "error", **({"mutated": True} if (apply and mutated) else {}), **({"error": str(upd.get("error") or "self-update failed")} if apply else {}), "restart": None, "service": None}  # noqa: E701
