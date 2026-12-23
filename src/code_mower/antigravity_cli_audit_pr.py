@@ -1203,30 +1203,34 @@ def main(argv: list[str] | None = None) -> int:
             base_branch = raw_base_branch.strip() if isinstance(raw_base_branch, str) else ""
             base_sha = str((pr_base or {}).get("sha") or "").strip() if isinstance(pr_base, Mapping) else ""
             resolved_base_ref = resolved_base_ref or (f"origin/{base_branch}" if base_branch else gemini_cli_audit_pr.DEFAULT_BASE_REF)
-            if publication_mode != "none":
+            if publication_mode != "none" or (base_branch and base_sha):
                 from code_mower import config as cm_config, policy_profiles as cm_policy_profiles
                 from code_mower.provider_runners import github_pr, pr_worktree
-                if not pr_worktree.is_safe_branch_ref(raw_base_branch) or not base_sha:
-                    raise ValueError("GitHub pull request response did not include a valid base.ref and base.sha")
-                base_branch = str(raw_base_branch)
-                allowed_base_refs = {base_branch, f"origin/{base_branch}", f"refs/remotes/origin/{base_branch}", f"refs/heads/{base_branch}"}
-                if args.base_ref is not None and args.base_ref.strip() not in allowed_base_refs:
-                    raise ValueError(f"--base-ref {args.base_ref!r} does not match PR base branch {base_branch!r}")
-                live_base_sha = github_pr.fetch_branch_head_sha(args.repo, base_branch, token=token)
-                if not isinstance(live_base_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", live_base_sha.strip()):
-                    raise ValueError("GitHub base branch head SHA unavailable")
-                verified_base = pr_worktree.fetch_base_ref_sha(resolved_repo_path, f"origin/{base_branch}", expected_base_sha=live_base_sha, expected_base_ref=base_branch)
-                if not pr_worktree.verify_base_sha_is_ancestor(resolved_repo_path, base_sha, verified_base, authoritative_base_sha=live_base_sha):
-                    raise ValueError(f"local base revision {verified_base} does not match PR base SHA {base_sha}")
-                resolved_base_ref = verified_base
-                run_git = lambda rp, a: pr_worktree.run_git_text(rp, a)  # noqa: E731
-                t_blockers, t_profile = cm_config.load_trusted_audit_policy(resolved_repo_path, verified_base, run_git)
-                raw_cfg, _ = cm_config.read_trusted_repo_config(resolved_repo_path, verified_base, run_git)
-                raw_rules = (raw_cfg.get("audit") or {}).get("path_profile_rules") if isinstance(raw_cfg, Mapping) and isinstance(raw_cfg.get("audit"), Mapping) else None
-                path_rules = cm_policy_profiles.parse_path_profile_rules(raw_rules) if raw_rules else None
-                changed_paths = [p for p in pr_worktree.run_git_text(resolved_repo_path, ["diff", "--no-renames", "--name-only", "-z", f"{verified_base}...HEAD"]).split("\0") if p]
-                _, effective_blockers, _ = cm_config.resolve_live_blocker_policy(t_profile, path_rules, t_blockers, changed_paths)
-                docs_ctx = (verified_base, run_git, path_rules)
+                try:
+                    if not pr_worktree.is_safe_branch_ref(raw_base_branch) or not base_sha:
+                        raise ValueError("GitHub pull request response did not include a valid base.ref and base.sha")
+                    base_branch = str(raw_base_branch)
+                    allowed_base_refs = {base_branch, f"origin/{base_branch}", f"refs/remotes/origin/{base_branch}", f"refs/heads/{base_branch}"}
+                    if args.base_ref is not None and args.base_ref.strip() not in allowed_base_refs:
+                        raise ValueError(f"--base-ref {args.base_ref!r} does not match PR base branch {base_branch!r}")
+                    live_base_sha = github_pr.fetch_branch_head_sha(args.repo, base_branch, token=token)
+                    if not isinstance(live_base_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", live_base_sha.strip()):
+                        raise ValueError("GitHub base branch head SHA unavailable")
+                    verified_base = pr_worktree.fetch_base_ref_sha(resolved_repo_path, f"origin/{base_branch}", expected_base_sha=live_base_sha, expected_base_ref=base_branch)
+                    if not pr_worktree.verify_base_sha_is_ancestor(resolved_repo_path, base_sha, verified_base, authoritative_base_sha=live_base_sha):
+                        raise ValueError(f"local base revision {verified_base} does not match PR base SHA {base_sha}")
+                    resolved_base_ref = verified_base
+                    run_git = lambda rp, a: pr_worktree.run_git_text(rp, a)  # noqa: E731
+                    t_blockers, t_profile = cm_config.load_trusted_audit_policy(resolved_repo_path, verified_base, run_git)
+                    raw_cfg, _ = cm_config.read_trusted_repo_config(resolved_repo_path, verified_base, run_git)
+                    raw_rules = (raw_cfg.get("audit") or {}).get("path_profile_rules") if isinstance(raw_cfg, Mapping) and isinstance(raw_cfg.get("audit"), Mapping) else None
+                    path_rules = cm_policy_profiles.parse_path_profile_rules(raw_rules) if raw_rules else None
+                    changed_paths = [p for p in pr_worktree.run_git_text(resolved_repo_path, ["diff", "--no-renames", "--name-only", "-z", f"{verified_base}...HEAD"]).split("\0") if p]
+                    _, effective_blockers, _ = cm_config.resolve_live_blocker_policy(t_profile, path_rules, t_blockers, changed_paths)
+                    docs_ctx = (verified_base, run_git, path_rules)
+                except Exception:
+                    if publication_mode != "none":
+                        raise
         elif resolved_base_ref is None:
             resolved_base_ref = gemini_cli_audit_pr.DEFAULT_BASE_REF
         context_pack_text = "\n\n".join(
@@ -1281,22 +1285,22 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     usable = payload.get("returncode") == 0 and gemini_cli_audit_pr._verdict_is_usable(payload.get("verdict"))
+    docs_only_applied = False
+    if effective_blockers is not None and docs_ctx is not None and resolved_repo_path is not None:
+        from code_mower import config as cm_config
+        effective_blockers, docs_only_applied = cm_config.resolve_docs_only_blocker_severities(
+            resolved_repo_path, docs_ctx[0], str(payload.get("head_sha") or ""), docs_ctx[1],
+            effective_blockers=effective_blockers, path_profile_rules=docs_ctx[2],
+        )
+    if usable and effective_blockers is not None and isinstance(payload.get("verdict"), dict):
+        raw_f = payload["verdict"].get("findings")
+        new_blk_count = sum(1 for f in raw_f if isinstance(f, Mapping) and str(f.get("severity") or "").strip().upper() in effective_blockers) if isinstance(raw_f, list) else payload["verdict"].get("blocker_count", 0)
+        v_eff = ("blocked" if new_blk_count > 0 else "pass") if isinstance(raw_f, list) and raw_f else str(payload["verdict"].get("verdict") or "").strip().lower()
+        payload["verdict"] = {**payload["verdict"], "verdict": v_eff, "blocker_count": new_blk_count}
     if publication_mode != "none":
-        docs_only_applied = False
-        if effective_blockers is not None and docs_ctx is not None and resolved_repo_path is not None:
-            from code_mower import config as cm_config
-            effective_blockers, docs_only_applied = cm_config.resolve_docs_only_blocker_severities(
-                resolved_repo_path, docs_ctx[0], str(payload.get("head_sha") or ""), docs_ctx[1],
-                effective_blockers=effective_blockers, path_profile_rules=docs_ctx[2],
-            )
         actions_run_id = os.environ.get("GITHUB_RUN_ID", "").strip() or None if publication_mode == "direct" else None
         verdict_upper, trailer_text, comment_body = format_antigravity_audit_comment(payload, merge_authority=True, actions_run_id=actions_run_id, blocker_severities=effective_blockers)
         publishable = usable and verdict_upper in ("PASS", "BLOCKED")
-        if publishable and isinstance(payload.get("verdict"), dict):
-            raw_f = payload["verdict"].get("findings")
-            blk_set = effective_blockers if effective_blockers is not None else frozenset({"P0", "P1", "P2"})
-            new_blk_count = sum(1 for f in raw_f if isinstance(f, Mapping) and str(f.get("severity") or "").strip().upper() in blk_set) if isinstance(raw_f, list) else payload["verdict"].get("blocker_count", 0)
-            payload["verdict"] = {**payload["verdict"], "verdict": verdict_upper.lower(), "blocker_count": new_blk_count}
         verdict_obj = payload.get("verdict") if isinstance(payload.get("verdict"), Mapping) else {}
         duration_val = payload.get("duration_seconds")
         omit_p2 = docs_only_applied and verdict_upper == "BLOCKED" and effective_blockers is not None and "P2" not in effective_blockers
@@ -1321,8 +1325,8 @@ def main(argv: list[str] | None = None) -> int:
             print("error: workflow publication failed closed; inspect the publication run" if publication_mode == "workflow" else f"error: failed to post Antigravity CLI audit comment: {exc}", file=sys.stderr)
             return 1
         usable = publishable
-        if args.output_dir is not None and isinstance(payload.get("output_paths"), Mapping) and isinstance(summary_path := payload["output_paths"].get("summary"), str):
-            Path(summary_path).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if args.output_dir is not None and isinstance(payload.get("output_paths"), Mapping) and isinstance(summary_path := payload["output_paths"].get("summary"), str):
+        Path(summary_path).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
     if args.json:
         print(json.dumps(payload, indent=2, sort_keys=True))

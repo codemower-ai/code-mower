@@ -335,6 +335,7 @@ class AuditConfig:
     path_profile_rules: Dict[str, str] = field(default_factory=dict)
     blocker_severities: Optional[frozenset[str]] = None
     allow_docs_only_narrowing: Optional[bool] = None
+    omit_advisory_p2_marker: bool = False
     decision_authorities: Tuple[str, ...] = ()
     # Whether this lane is allowed to block the merge gate. Defaults to the
     # reference provider catalog's Codex audit posture; pass --informational
@@ -614,6 +615,7 @@ def parse_structured_codex_verdict(
     policy_profile: Optional[str | code_mower_policy_profiles.PolicyProfile] = None,
     blocker_severities: Optional[Iterable[str]] = None,
     worktree_roots: Tuple[str, ...] = (),
+    omit_advisory_p2_marker: bool = False,
 ) -> CodexVerdict:
     """Validate and classify a structured Codex audit verdict.
 
@@ -733,7 +735,7 @@ def parse_structured_codex_verdict(
         blocking_slash = code_mower_config.blocker_severity_terms(effective_blockers)[0]
         return _unknown_structured_verdict(f"verdict declared blocked but no {blocking_slash} findings were present")
 
-    omit_marker = frozenset({"P2"}) if (verdict == "BLOCKED" and "P2" not in effective_blockers) else frozenset()
+    omit_marker = frozenset({"P2"}) if (omit_advisory_p2_marker and verdict == "BLOCKED" and "P2" not in effective_blockers) else frozenset()
     return CodexVerdict(
         verdict=verdict,
         prose=_render_structured_prose(summary, rendered_findings, len(raw_findings), omit_marker_severities=omit_marker),
@@ -755,6 +757,7 @@ def parse_structured_codex_verdict_text(
     policy_profile: Optional[str | code_mower_policy_profiles.PolicyProfile] = None,
     blocker_severities: Optional[Iterable[str]] = None,
     worktree_roots: Tuple[str, ...] = (),
+    omit_advisory_p2_marker: bool = False,
 ) -> CodexVerdict:
     active_profile = code_mower_policy_profiles.coerce_optional_policy_profile(policy_profile)
     try:
@@ -762,7 +765,7 @@ def parse_structured_codex_verdict_text(
     except json.JSONDecodeError as exc:
         return _unknown_structured_verdict(f"invalid JSON: {exc}")
     return parse_structured_codex_verdict(
-        data, policy_profile=active_profile, blocker_severities=blocker_severities, worktree_roots=worktree_roots
+        data, policy_profile=active_profile, blocker_severities=blocker_severities, worktree_roots=worktree_roots, omit_advisory_p2_marker=omit_advisory_p2_marker,
     )
 
 
@@ -772,6 +775,7 @@ def load_structured_codex_verdict(
     policy_profile: Optional[str | code_mower_policy_profiles.PolicyProfile] = None,
     blocker_severities: Optional[Iterable[str]] = None,
     worktree_roots: Tuple[str, ...] = (),
+    omit_advisory_p2_marker: bool = False,
 ) -> CodexVerdict:
     active_profile = code_mower_policy_profiles.coerce_optional_policy_profile(policy_profile)
     if not path.exists():
@@ -795,7 +799,7 @@ def load_structured_codex_verdict(
     except OSError as exc:
         return _unknown_structured_verdict(f"could not read verdict file: {exc}")
     return parse_structured_codex_verdict_text(
-        text, policy_profile=active_profile, blocker_severities=blocker_severities, worktree_roots=worktree_roots
+        text, policy_profile=active_profile, blocker_severities=blocker_severities, worktree_roots=worktree_roots, omit_advisory_p2_marker=omit_advisory_p2_marker,
     )
 
 
@@ -2158,6 +2162,7 @@ def run_codex_verdict_structuring(
                 policy_profile=config.policy_profile,
                 blocker_severities=config.blocker_severities,
                 worktree_roots=worktree_roots or config.worktree_roots,
+                omit_advisory_p2_marker=config.omit_advisory_p2_marker,
             ),
             result.stdout,
             result.stderr,
@@ -2585,7 +2590,7 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
         )
         if docs_only_applied:
             effective_blockers, effective_policy_profile = docs_only_blockers, None
-            config = replace(config, policy_profile=None, blocker_severities=effective_blockers)
+            config = replace(config, policy_profile=None, blocker_severities=effective_blockers, omit_advisory_p2_marker=True)
             print(f"  docs-only blocker policy: {code_mower_config.format_blocker_policy(effective_blockers)}", file=sys.stderr, flush=True)
 
     # Codex round 6 of #234 — P3: handle the force-push race where

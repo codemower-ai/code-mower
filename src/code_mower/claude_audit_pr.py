@@ -329,6 +329,7 @@ class ClaudeAuditConfig:
     path_profile_rules: Dict[str, str] = field(default_factory=dict)
     blocker_severities: Optional[frozenset[str]] = None
     allow_docs_only_narrowing: Optional[bool] = None
+    omit_advisory_p2_marker: bool = False
     decision_authorities: Tuple[str, ...] = ()
     merge_authority: bool = True
     # When set, `merge_authority` above is only the fail-closed value used until
@@ -510,6 +511,7 @@ def parse_structured_claude_verdict(
     policy_profile: Optional[str | code_mower_policy_profiles.PolicyProfile] = None,
     blocker_severities: Optional[Iterable[str]] = None,
     worktree_roots: Tuple[str, ...] = (),
+    omit_advisory_p2_marker: bool = False,
 ) -> ClaudeVerdict:
     active_profile = code_mower_policy_profiles.coerce_optional_policy_profile(policy_profile)
     parsed_blockers, effective_blockers = code_mower_config.resolve_effective_blocker_severities(blocker_severities, active_profile)
@@ -599,7 +601,7 @@ def parse_structured_claude_verdict(
         blocking_slash = code_mower_config.blocker_severity_terms(effective_blockers)[0]
         return _unknown_structured_verdict(f"structured verdict declared blocked but no {blocking_slash} findings were present")
 
-    omit_marker = frozenset({"P2"}) if (verdict == "BLOCKED" and "P2" not in effective_blockers) else frozenset()
+    omit_marker = frozenset({"P2"}) if (omit_advisory_p2_marker and verdict == "BLOCKED" and "P2" not in effective_blockers) else frozenset()
     return ClaudeVerdict(
         verdict=verdict,
         prose=_render_structured_prose(summary, rendered_findings, len(raw_findings), omit_marker_severities=omit_marker),
@@ -1413,6 +1415,7 @@ def _extract_structured_output(
     policy_profile: Optional[str | code_mower_policy_profiles.PolicyProfile] = None,
     blocker_severities: Optional[Iterable[str]] = None,
     worktree_roots: Tuple[str, ...] = (),
+    omit_advisory_p2_marker: bool = False,
 ) -> ClaudeVerdict:
     active_profile = code_mower_policy_profiles.coerce_optional_policy_profile(policy_profile)
     try:
@@ -1431,7 +1434,7 @@ def _extract_structured_output(
         "findings",
     } <= data.keys():
         return parse_structured_claude_verdict(
-            data, policy_profile=active_profile, blocker_severities=blocker_severities, worktree_roots=worktree_roots
+            data, policy_profile=active_profile, blocker_severities=blocker_severities, worktree_roots=worktree_roots, omit_advisory_p2_marker=omit_advisory_p2_marker,
         )
     structured = data.get("structured_output")
     if structured is None:
@@ -1451,7 +1454,7 @@ def _extract_structured_output(
             f"Claude output did not include structured_output (subtype={subtype!r})"
         )
     return parse_structured_claude_verdict(
-        structured, policy_profile=active_profile, blocker_severities=blocker_severities, worktree_roots=worktree_roots
+        structured, policy_profile=active_profile, blocker_severities=blocker_severities, worktree_roots=worktree_roots, omit_advisory_p2_marker=omit_advisory_p2_marker,
     )
 
 
@@ -1619,6 +1622,7 @@ def _run_claude_audit_once(
             policy_profile=config.policy_profile,
             blocker_severities=config.blocker_severities,
             worktree_roots=effective_roots,
+            omit_advisory_p2_marker=config.omit_advisory_p2_marker,
         ),
         result.stdout,
         result.stderr,
@@ -1959,7 +1963,7 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
         )
         if docs_only_applied:
             effective_blockers, effective_policy_profile = docs_only_blockers, None
-            config = replace(config, policy_profile=None, blocker_severities=effective_blockers)
+            config = replace(config, policy_profile=None, blocker_severities=effective_blockers, omit_advisory_p2_marker=True)
             print(f"  docs-only blocker policy: {code_mower_config.format_blocker_policy(effective_blockers)}", file=sys.stderr, flush=True)
 
     from code_mower.provider_runners.verdict_artifacts import collect_path_roots
