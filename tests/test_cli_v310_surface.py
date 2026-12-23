@@ -3,41 +3,28 @@
 from __future__ import annotations
 
 import io, json, os, tempfile, unittest  # noqa: E401
-from contextlib import chdir, redirect_stdout
+from contextlib import ExitStack, chdir, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
 from code_mower import cli, controller, doctor
 from code_mower.doctor_checks.models import STATUS_PASS, STATUS_SKIP, DoctorCheck
 
-SUPPRESSED_DOCTOR_FLAGS = (
-    "--v05", "--preflight", "--easy", "--packaged-starter",
-    "--campaign", "--supervised-pilot", "--manual-pilot", "--promoted-pilot",
-)
+SUPPRESSED_DOCTOR_FLAGS = ("--v05", "--preflight", "--easy", "--packaged-starter", "--campaign", "--supervised-pilot", "--manual-pilot", "--promoted-pilot")
 
 
 class CliV310SurfaceTests(unittest.TestCase):
     def test_top_level_help_promotes_app_and_worker_and_retires_runners(self) -> None:
         help_text = cli.build_help_text(show_all=False)
-        self.assertIn("app", cli.CORE_COMMANDS)
-        self.assertIn("worker", cli.CORE_COMMANDS)
-        self.assertNotIn("runners", cli.CORE_COMMANDS)
+        self.assertTrue({"app", "worker"}.issubset(cli.CORE_COMMANDS) and "runners" not in cli.CORE_COMMANDS)
         self.assertIn("Provision the Cloud Gate GitHub App and Railway deployment.", help_text)
         self.assertIn("Pair, run, and manage self-hosted audit worker daemons.", help_text)
-        self.assertIn(".code-mower/policy.yml", cli.COMMAND_DESCRIPTIONS["policy"])
-        self.assertNotIn("code-mower.yml", cli.COMMAND_DESCRIPTIONS["policy"])
-        self.assertIn(".code-mower/policy.yml", cli.COMMAND_DESCRIPTIONS["upgrade"])
-        self.assertNotIn("Upgrade managed workflows in place", cli.COMMAND_DESCRIPTIONS["upgrade"])
+        self.assertTrue(".code-mower/policy.yml" in cli.COMMAND_DESCRIPTIONS["policy"] and "code-mower.yml" not in cli.COMMAND_DESCRIPTIONS["policy"])
+        self.assertTrue(".code-mower/policy.yml" in cli.COMMAND_DESCRIPTIONS["upgrade"] and "Upgrade managed workflows in place" not in cli.COMMAND_DESCRIPTIONS["upgrade"])
         self.assertNotIn("  runners ", help_text)
-        for example in (
-            "code-mower init --apply", "code-mower policy validate", "code-mower smoke",
-            "code-mower doctor", "code-mower preflight --builder BUILDER",
-            "code-mower worker pair --control-plane-url https://CLOUD-GATE-URL",
-        ):
-            self.assertIn(example, help_text)
-        self.assertIn("  runners ", cli.build_help_text(show_all=True))
-        self.assertIn("runners", cli._legacy_internal_commands())
-
+        for snippet in ("code-mower init --apply", "code-mower policy validate", "code-mower smoke", "code-mower doctor", "code-mower preflight --builder BUILDER", "code-mower worker pair --control-plane-url https://CLOUD-GATE-URL"):
+            self.assertIn(snippet, help_text)
+        self.assertTrue("  runners " in cli.build_help_text(show_all=True) and "runners" in cli._legacy_internal_commands())
         handler = mock.Mock(return_value=0)
         with mock.patch.dict(cli.COMMAND_HANDLERS, {"runners": handler}):
             self.assertEqual(cli.main(["runners", "status", "--json"]), 0)
@@ -49,11 +36,8 @@ class CliV310SurfaceTests(unittest.TestCase):
             doctor.main(["--help"])
         self.assertEqual(raised.exception.code, 0)
         help_text = buf.getvalue()
-        for flag in SUPPRESSED_DOCTOR_FLAGS:
-            self.assertNotIn(flag, help_text)
-        for visible in ("--adoption", "--fix-branch-protection", "--github", "--repo", "--fleet"):
-            self.assertIn(visible, help_text)
-
+        self.assertTrue(all(f not in help_text for f in SUPPRESSED_DOCTOR_FLAGS))
+        self.assertTrue(all(v in help_text for v in ("--adoption", "--fix-branch-protection", "--github", "--repo", "--fleet")))
         stub = doctor.DoctorReport(config_path="code-mower.yml", provider_templates_path="providers.yml", profile="recommended", checks=())
         for argv, expected_kw in (
             (["--easy", "--packaged-starter"], {"github": False}),
@@ -147,12 +131,32 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
         self.assertTrue("--repo" in err.getvalue() and "code-mower.yml" not in err.getvalue())
         gh_empty.assert_not_called()
 
-        # Without a verified .git root (or when git fails), never infer an enclosing parent checkout's origin remote.
-        with mock.patch(f"{p2}.detect_repo_slug", return_value="parent/repo") as slug_mock, mock.patch(f"{p2}.check_github_setup", return_value=[]) as gh_nested, redirect_stdout(io.StringIO()):
-            self.assertEqual(doctor.main(["--fix-branch-protection", "--dry-run", "--json"]), 0)
+        # Without a verified .git root, never infer a parent remote; emit v2-accurate unresolved-repo guidance.
+        with mock.patch(f"{p2}.detect_repo_slug", return_value="parent/repo") as slug_mock, mock.patch(f"{p2}.check_github_setup") as gh_nested:
+            with redirect_stdout(io.StringIO()) as out_fix:
+                self.assertEqual(doctor.main(["--fix-branch-protection", "--dry-run", "--json"]), 1)
+            with redirect_stdout(io.StringIO()) as out_adopt:
+                self.assertEqual(doctor.main(["--adoption", "--hosted-builders", "--json"]), 0)
         slug_mock.assert_not_called()
-        nkw = gh_nested.call_args.kwargs
-        self.assertEqual((nkw["config"]["repositories"], nkw["repo_root"], nkw["checkout_repo_slug"], nkw["fallback_checkout_root"]), ([], None, "", None))
+        gh_nested.assert_not_called()
+        fix_repo = {c["name"]: c for c in json.loads(out_fix.getvalue())["checks"]}["github.repositories"]
+        adopt_repo = {c["name"]: c for c in json.loads(out_adopt.getvalue())["checks"]}["github.repositories"]
+        self.assertEqual((fix_repo["status"], fix_repo["detail"]["reason"], adopt_repo["status"]), ("fail", "repo_slug_unresolved", "warn"))
+        self.assertNotIn("repositories[].slug", adopt_repo["remediation"])
+
+        # Cloud Gate adoption passes github_app_configured=True so Actions-only (app_id=15368) gate bindings fail hard.
+        from code_mower.doctor_checks import github as gh_mod
+        meta = mock.Mock(is_private=False, default_branch="main", payload={"permissions": {"admin": True}})
+        ok_chk = DoctorCheck("ok", STATUS_PASS, "ok")
+        with ExitStack() as stack, redirect_stdout(io.StringIO()):
+            stack.enter_context(mock.patch.object(gh_mod.shutil, "which", return_value="/usr/bin/gh"))
+            stack.enter_context(mock.patch.object(gh_mod, "check_repo_metadata", return_value=(ok_chk, meta)))
+            stack.enter_context(mock.patch.object(gh_mod, "probe_github_app_secrets", return_value={"configured": False}))
+            bp_mock = stack.enter_context(mock.patch.object(gh_mod, "check_branch_protection", return_value=ok_chk))
+            for fn in ("check_gate_dual_writer", "check_commit_statuses_read", "check_actions_permissions", "check_pull_request_target_policy", "_check_recent_actions_billing_blocks", "_check_actions_cost_sample", "check_recent_pr_diff_median", "check_trusted_bot_authors_human_owner"):
+                stack.enter_context(mock.patch.object(gh_mod, fn, return_value=ok_chk))
+            self.assertEqual(doctor.main(["--adoption", "--hosted-builders", "--repo", "acme/demo", "--json"]), 0)
+        self.assertTrue(bp_mock.call_args.kwargs["github_app_configured"])
 
         self.policy.write_text("version: 2\ngate_publisher: invalid\n", encoding="utf-8")
         with mock.patch("code_mower.doctor_checks.policy_v2.check_github_setup") as gh_bad, redirect_stdout(io.StringIO()) as out_bad:
@@ -180,9 +184,10 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
 
         self.policy.unlink()
         self.policy.symlink_to("policy.yml")
-        with mock.patch("sys.stderr", new_callable=io.StringIO) as loop_err:
-            self.assertEqual(controller.main(["run", "--repo", "acme/demo"], gh_json_runner=lambda _a: [], command_runner=quiet), 1)  # type: ignore[arg-type]
-        self.assertIn("error:", loop_err.getvalue())
+        for ctrl_args in (["run", "--repo", "acme/demo"], ["run", "--repo", "acme/demo", "--config", str(self.policy)]):
+            with mock.patch("sys.stderr", new_callable=io.StringIO) as loop_err:
+                self.assertEqual(controller.main(ctrl_args, gh_json_runner=lambda _a: [], command_runner=quiet), 1)  # type: ignore[arg-type]
+            self.assertIn("error:", loop_err.getvalue())
 
         src_root = Path(__file__).resolve().parents[1] / "src/code_mower"
         for rel in ("controller.py", "doctor.py", "doctor_checks/adoption.py", "doctor_checks/common.py", "doctor_checks/policy_v2.py", "doctor_checks/provider_review_hygiene.py", "doctor_checks/runner.py", "doctor_checks/self_hosted_runner.py"):

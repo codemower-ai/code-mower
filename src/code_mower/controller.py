@@ -758,7 +758,10 @@ def _load_controller_config(config_arg: Path | None) -> tuple[Mapping[str, Any],
         except (code_mower_config.ConfigError, OSError, RuntimeError):
             is_v2 = False
     if is_v2:
-        return code_mower_config.load_repo_config_with_source(Path.cwd(), config_path=target)[:2]
+        try:
+            return code_mower_config.load_repo_config_with_source(Path.cwd(), config_path=target)[:2]
+        except (OSError, RuntimeError) as exc:
+            raise code_mower_config.ConfigError(str(exc)) from exc
     return code_mower_config.load_config(target), target
 
 

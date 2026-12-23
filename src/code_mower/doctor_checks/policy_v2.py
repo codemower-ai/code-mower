@@ -158,10 +158,18 @@ def run_policy_v2_doctor(
         is_checkout_root = _is_git_checkout_root(repo_root)
         inferred_slug = detect_repo_slug(repo_root) if is_checkout_root else ""
         target_slug = repo_slug or inferred_slug
-        resolved_repo_source = repo_source or ("git_remote" if target_slug else "")
+        if not target_slug:
+            checks.append(DoctorCheck(
+                "github.repositories", STATUS_FAIL if fix_branch_protection else STATUS_WARN,
+                "no target repository could be inferred for GitHub checks",
+                detail={"config_format": "policy_v2", **({"fix_aborted": True, "reason": "repo_slug_unresolved"} if fix_branch_protection else {})},
+                remediation="Pass `--repo OWNER/REPO` or run from a verified Git repository root with an `origin` remote.",
+            ))
+            return DoctorReport(str(policy_path), str(provider_templates_path), profile, tuple(checks))
+        resolved_repo_source = repo_source or "git_remote"
         norm_slug = target_slug.strip().lower()
-        placeholder_repo_target = bool(norm_slug) and (norm_slug == "owner/example" or "todo_" in norm_slug)
-        effective_config: dict[str, Any] = {**dict(compiled), "repositories": [{"slug": target_slug, "default_branch": "main"}]} if target_slug else dict(compiled)
+        placeholder_repo_target = norm_slug == "owner/example" or "todo_" in norm_slug
+        effective_config: dict[str, Any] = {**dict(compiled), "repositories": [{"slug": target_slug, "default_branch": "main"}]}
         if gate_app_id is not None:
             effective_config["owner_surface"] = {**(effective_config["owner_surface"] if isinstance(effective_config.get("owner_surface"), Mapping) else {}), "gate_app_id": gate_app_id}
         gate_cfg = effective_config.get("gate")

@@ -281,7 +281,11 @@ def check_github_setup(
         gate_publisher = _resolve_effective_gate_publisher(gh_path, slug, config, target_repo_root, http_timeout) if (fix_branch_protection and effective_bp_stage == "auto") else None
         app_secrets = probe_github_app_secrets(gh_path=gh_path, slug=slug, http_timeout=http_timeout)
         github_app_secrets_present = bool(app_secrets.get("configured"))
-        github_app_configured = effective_gate_app_id is not None
+        try:
+            configured_publisher = code_mower_config.gate_publisher_from_config(config)
+        except ValueError:
+            configured_publisher = None
+        github_app_configured = effective_gate_app_id is not None or configured_publisher == "cloud_app"
         branch_protection_check = (
             DoctorCheck(
                 name="github.branch_protection",
@@ -323,12 +327,7 @@ def check_github_setup(
                 repo_root=target_repo_root,
             )
         )
-        cost_publisher = gate_publisher
-        if cost_publisher not in code_mower_config.ALLOWED_GATE_PUBLISHERS:
-            try:
-                cost_publisher = code_mower_config.gate_publisher_from_config(config)
-            except ValueError:
-                cost_publisher = None
+        cost_publisher = gate_publisher if gate_publisher in code_mower_config.ALLOWED_GATE_PUBLISHERS else configured_publisher
         checks.extend(
             [
                 check_repo_permissions(slug=slug, repo_payload=metadata.payload),
