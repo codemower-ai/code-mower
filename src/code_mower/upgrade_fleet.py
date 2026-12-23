@@ -15,7 +15,7 @@ SEMVER_RE, _VERSION_OUT_RE, _TOKEN_SCRUB_RE = re.compile(r"^(?:0|[1-9][0-9]*)\.(
 RunFn, HttpRequestFn = Callable[..., subprocess.CompletedProcess[str]], Callable[[str, str, Mapping[str, str], bytes | None, float], tuple[int | None, bytes, str | None]]
 class FleetUpgradeError(RuntimeError): ...
 def validate_semver(raw: str | None) -> str | None:
-    if raw is not None and (not isinstance(raw, str) or raw != raw.strip() or not SEMVER_RE.fullmatch(raw)): raise FleetUpgradeError(f"invalid --version {raw!r}; expected strict semver X.Y.Z")  # noqa: E701
+    if raw is not None and (not isinstance(raw, str) or len(raw) > 64 or raw != raw.strip() or not SEMVER_RE.fullmatch(raw)): raise FleetUpgradeError(f"invalid --version {raw!r}; expected strict semver X.Y.Z")  # noqa: E701
     return raw
 def validate_cloud_gate_url(raw: str | None) -> str | None:
     if raw is None: return None  # noqa: E701
@@ -71,41 +71,41 @@ def _run_subprocess(argv: Sequence[str], *, run: RunFn, timeout: float, token: s
     except OSError as exc: return None, "", _sanitize_text(f"{argv[0]} failed ({type(exc).__name__})", token), True  # noqa: E701
     except (subprocess.SubprocessError, UnicodeError) as exc: return None, "", _sanitize_text(f"{argv[0]} failed ({type(exc).__name__})", token), False  # noqa: E701
     return int(proc.returncode), (out := proc.stdout or ""), (_sanitize_text(proc.stderr or out, token) if proc.returncode != 0 else None), False
-def _ssh_worker_commands(host: str, version: str | None, cloud_gate_url: str, *, no_downgrade: bool = False) -> tuple[list[str], list[str]]:
+def _ssh_worker_commands(host: str, version: str | None, cloud_gate_url: str, *, no_downgrade: bool = False, check_control_plane: bool = True) -> tuple[list[str], list[str]]:
     mk = lambda argv: ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host, runners._build_remote_ssh_command(argv)]  # noqa: E731
-    return mk(["code-mower", "worker", "self-update", "--apply", "--json", *(["--version", version] if version else ()), *(["--no-downgrade"] if (version and no_downgrade) else ())]), mk(["code-mower", "worker", "service", "status", "--json", "--check-control-plane", "--control-plane-url", cloud_gate_url])
+    return mk(["code-mower", "worker", "self-update", "--apply", "--json", *(["--version", version] if version else ()), *(["--no-downgrade"] if (version and no_downgrade) else ())]), mk(["code-mower", "worker", "service", "status", "--json", *(["--check-control-plane", "--control-plane-url", cloud_gate_url] if check_control_plane else ())])
 def _semver_tuple(ver: str) -> tuple[int, int, int]: a, b, c = ver.split("."); return int(a), int(b), int(c)  # noqa: E702, E704
-def _verify_remote_worker_status(host: str, status_cmd: list[str], *, cloud_gate_url: str, expected_version: str | None, require_healthy: bool, run: RunFn, token: str | None) -> tuple[bool, str | None, str | None, str | None]:
+def _verify_remote_worker_status(host: str, status_cmd: list[str], *, cloud_gate_url: str, expected_version: str | None, require_healthy: bool, check_control_plane: bool = True, run: RunFn, token: str | None) -> tuple[bool, str | None, str | None, str | None]:
     rc, out, err, _ = _run_subprocess(status_cmd, run=run, timeout=SSH_CHECK_TIMEOUT, token=token)
     if rc != 0 or (payload := _parse_json_dict(out)) is None or payload.get("action") != "service.status": return False, err or (f"worker status failed on {host} (exit {rc})" if rc != 0 else f"malformed worker status JSON from {host}"), None, None  # noqa: E701
     norm_url = raw_url.strip().rstrip("/") if isinstance(raw_url := payload.get("control_plane_url"), str) and raw_url.strip() else None
-    if payload.get("control_plane_ok") is not True or norm_url != cloud_gate_url: return False, f"worker on {host} is not paired to control plane {cloud_gate_url}", None, None  # noqa: E701
+    if (payload.get("control_plane_ok") if check_control_plane else payload.get("control_plane_auth_ready")) is not True or payload.get("control_plane_url_conflict") is True or norm_url != cloud_gate_url: return False, f"worker on {host} is not paired to control plane {cloud_gate_url}", None, None  # noqa: E701
     wid: str | None = None
     if (raw_wid := payload.get("worker_id")) is not None:
         try: wid = worker.validate_worker_id(raw_wid)  # noqa: E701
         except worker.WorkerError: return False, f"worker status on {host} reported an invalid worker_id", None, None  # noqa: E701
         if (token and token in wid) or _TOKEN_SCRUB_RE.search(wid): return False, f"worker status on {host} reported a redacted secret-like worker_id", None, None  # noqa: E701
-    norm_ver = v if (isinstance(raw_ver := payload.get("version"), str) and (v := raw_ver.strip().lstrip("vV")) and SEMVER_RE.fullmatch(v)) else None
+    norm_ver = v if (isinstance(raw_ver := payload.get("version"), str) and (v := raw_ver.strip().lstrip("vV")) and len(v) <= 64 and SEMVER_RE.fullmatch(v)) else None
     if require_healthy:
         if payload.get("ok") is not True or payload.get("healthy") is not True: return False, f"worker service unhealthy on {host}", None, None  # noqa: E701
         if payload.get("running") is False or (payload.get("launchctl_checked") is True and payload.get("running") is not True): return False, f"worker daemon is not running on {host}", None, None  # noqa: E701
         if wid is None: return False, f"worker status on {host} did not report a worker_id", None, None  # noqa: E701
         if expected_version is not None and norm_ver != expected_version: return False, f"worker version on {host} ({norm_ver or 'unknown'}) != expected {expected_version}", None, None  # noqa: E701
     return True, None, wid, norm_ver
-def _check_host_pre_upgrade(host: str, st_cmd: list[str], *, cloud_gate_url: str, version: str | None, explicit_version: bool, seen_wids: set[str] | list[str], run: RunFn, token: str | None) -> tuple[bool, str | None, str | None]:
-    ok, err, wid, ver = _verify_remote_worker_status(host, st_cmd, cloud_gate_url=cloud_gate_url, expected_version=None, require_healthy=False, run=run, token=token)
+def _check_host_pre_upgrade(host: str, st_cmd: list[str], *, cloud_gate_url: str, version: str | None, explicit_version: bool, check_control_plane: bool, seen_wids: set[str] | list[str], run: RunFn, token: str | None) -> tuple[bool, str | None, str | None]:
+    ok, err, wid, ver = _verify_remote_worker_status(host, st_cmd, cloud_gate_url=cloud_gate_url, expected_version=None, require_healthy=False, check_control_plane=check_control_plane, run=run, token=token)
     if ok and version is not None and not explicit_version and (ver is None or _semver_tuple(version) < _semver_tuple(ver)): return False, f"refusing implicit worker update on {host} from {ver or 'unknown'} to {version}; pass --version {version} explicitly", wid  # noqa: E701
     if ok and wid is not None and wid in seen_wids: return False, f"duplicate worker_id {wid!r} across --worker-hosts", wid  # noqa: E701
     return ok, err, wid
 def _check_local_downgrade(version: str | None, *, explicit_version: bool, run: RunFn, token: str | None) -> tuple[str | None, str | None]:
     if version is None or explicit_version: return None, None  # noqa: E701
     p_rc, p_out, _, _ = _run_subprocess(["code-mower", "--version"], run=run, timeout=30.0, token=token)
-    probed, cur_clean = (m.group(1) if (p_rc == 0 and (m := _VERSION_OUT_RE.search(p_out))) else None), __version__.strip().lstrip("vV")
-    if not SEMVER_RE.fullmatch(cur_clean) or probed is None or _semver_tuple(version) < max(_semver_tuple(cur_clean), _semver_tuple(probed)): return probed or cur_clean, f"refusing implicit local CLI update from {probed or cur_clean or 'unknown'} to {version}; pass --version {version} explicitly"  # noqa: E701
+    probed, cur_clean = (m.group(1) if (p_rc == 0 and (m := _VERSION_OUT_RE.search(p_out)) and len(m.group(1)) <= 64) else None), __version__.strip().lstrip("vV")
+    if len(cur_clean) > 64 or not SEMVER_RE.fullmatch(cur_clean) or probed is None or _semver_tuple(version) < max(_semver_tuple(cur_clean), _semver_tuple(probed)): return probed or cur_clean, f"refusing implicit local CLI update from {probed or cur_clean or 'unknown'} to {version}; pass --version {version} explicitly"  # noqa: E701
     return None, None
 def _step_local_cli(*, apply: bool, version: str | None, explicit_version: bool, skip: bool, earlier_failed: bool, run: RunFn, token: str | None) -> dict[str, Any]:
     if skip or (apply and earlier_failed): return {"step": "local_cli", "ok": True, "status": "skipped", "reason": "--skip-local" if skip else "earlier step failed"}  # noqa: E701
-    cmd = ["code-mower", "self-update", *(["--version", version] if version else ()), *(["--no-downgrade", "--skip-runner-venv"] if (version and not explicit_version) else ())]
+    cmd = ["code-mower", "self-update", *(["--version", version] if version else ()), *(["--no-downgrade"] if (version and not explicit_version) else ())]
     if not apply: return {"step": "local_cli", "ok": True, "status": "planned", "current_version": __version__, "target_version": version, "command": cmd}  # noqa: E701
     dg_cur, dg_err = _check_local_downgrade(version, explicit_version=explicit_version, run=run, token=token)
     if dg_err is not None: return {"step": "local_cli", "ok": False, "status": "downgrade_refused", "command": cmd, "current_version": dg_cur, "target_version": version, "error": dg_err}  # noqa: E701
@@ -125,7 +125,7 @@ def _step_cloud_gate(*, cloud_gate_url: str | None, version: str | None, skip: b
     if err is not None or code != 200 or not schema_ok or health != "ok" or owner_action or body is None:
         reason = err or (f"HTTP {code}" if code != 200 else ("invalid /readyz schema" if not schema_ok else ("owner_action required" if owner_action else f"status={health or 'unknown'}")))
         return {"step": "cloud_gate", "ok": False, "status": "unhealthy", "url": cloud_gate_url, "http_status": code, "error": f"Cloud Gate /readyz unhealthy ({_sanitize_text(reason)})"}, version
-    current_ver = v if (isinstance(rv := body.get("version"), str) and (v := rv.strip().lstrip("vV")) and SEMVER_RE.fullmatch(v)) else None
+    current_ver = v if (isinstance(rv := body.get("version"), str) and (v := rv.strip().lstrip("vV")) and len(v) <= 64 and SEMVER_RE.fullmatch(v)) else None
     if require_worker_api and body.get("worker_api_enabled") is False: return {"step": "cloud_gate", "ok": False, "status": "worker_api_disabled", "url": cloud_gate_url, "http_status": code, "current_version": current_ver, "error": "Cloud Gate /readyz reports worker_api_enabled=false"}, version  # noqa: E701
     if version is None:
         if current_ver is None: return {"step": "cloud_gate", "ok": False, "status": "version_unknown", "url": cloud_gate_url, "http_status": code, "current_version": None, "error": "Cloud Gate /readyz did not report a valid semver version; pass --version X.Y.Z"}, None  # noqa: E701
@@ -170,7 +170,7 @@ def _wait_worker_pool_ready(cloud_gate_url: str, auth_hdrs: Mapping[str, str], *
             code, raw, err = http_request("GET", f"{cloud_gate_url}/readyz", hdrs, None, max(0.1, min(http_timeout, max(deadline - clock(), 0.1))))
             body = _parse_json_dict(raw) if (err is None and code == 200) else None
             schema_ok = body is not None and body.get("schema") == CLOUD_GATE_HEALTH_SCHEMA
-            health, wp, gate_ver = (str(body.get("status") or "").strip().lower() if (schema_ok and body is not None) else None), (body.get("worker_pool") if (schema_ok and body is not None and isinstance(body.get("worker_pool"), Mapping)) else None), (v if (schema_ok and body is not None and isinstance(raw_v := body.get("version"), str) and (v := raw_v.strip().lstrip("vV")) and SEMVER_RE.fullmatch(v)) else None)
+            health, wp, gate_ver = (str(body.get("status") or "").strip().lower() if (schema_ok and body is not None) else None), (body.get("worker_pool") if (schema_ok and body is not None and isinstance(body.get("worker_pool"), Mapping)) else None), (v if (schema_ok and body is not None and isinstance(raw_v := body.get("version"), str) and (v := raw_v.strip().lstrip("vV")) and len(v) <= 64 and SEMVER_RE.fullmatch(v)) else None)
             if body is None: last_detail = f"/readyz failed ({_sanitize_text(err or f'HTTP {code}', token)})"  # noqa: E701
             elif not schema_ok or health != "ok" or bool(body.get("owner_action")): last_detail = f"/readyz unhealthy (status={_sanitize_text(health or 'invalid', token)})"  # noqa: E701
             elif expected_version is not None and gate_ver != expected_version: last_detail = f"/readyz version ({gate_ver or 'unknown'}) != target {expected_version}"  # noqa: E701
@@ -187,14 +187,14 @@ def _step_workers(*, worker_hosts: tuple[str, ...], cloud_gate_url: str | None, 
     assert cloud_gate_url is not None
     if not apply:
         warn = "worker bearer token not supplied; --apply will require --worker-token-stdin or --worker-token-env-file" if token_source == "missing" else None
-        return {"step": "workers", "ok": True, "status": "planned", "hosts": list(worker_hosts), "target_version": version, "token_source": token_source, "drain_timeout": drain_timeout, **({"warning": warn} if warn else {}), "plan": {"drain": {"method": "POST", "url": f"{cloud_gate_url}/worker/drain", "body": {"worker_id": "*", "reason": "upgrade --fleet", "requested_by": "<run-owner>", "if_not_draining": True}}, "poll_status": {"method": "GET", "url": f"{cloud_gate_url}/worker/status", "until": "in_flight_jobs == 0"}, "hosts": [{"host": h, "upgrade_command": u, "verify_command": s} for h in worker_hosts for u, s in (_ssh_worker_commands(h, version, cloud_gate_url, no_downgrade=not explicit_version),)], "resume": {"method": "POST", "url": f"{cloud_gate_url}/worker/resume", "body": {"worker_id": "*", "expected_requested_by": "<run-owner>"}}}}
+        return {"step": "workers", "ok": True, "status": "planned", "hosts": list(worker_hosts), "target_version": version, "token_source": token_source, "drain_timeout": drain_timeout, **({"warning": warn} if warn else {}), "plan": {"drain": {"method": "POST", "url": f"{cloud_gate_url}/worker/drain", "body": {"worker_id": "*", "reason": "upgrade --fleet", "requested_by": "<run-owner>", "if_not_draining": True}}, "poll_status": {"method": "GET", "url": f"{cloud_gate_url}/worker/status", "until": "in_flight_jobs == 0"}, "hosts": [{"host": h, "upgrade_command": u, "verify_command": s} for h in worker_hosts for u, s in (_ssh_worker_commands(h, version, cloud_gate_url, no_downgrade=not explicit_version, check_control_plane=not skip_cloud_gate),)], "resume": {"method": "POST", "url": f"{cloud_gate_url}/worker/resume", "body": {"worker_id": "*", "expected_requested_by": "<run-owner>"}}}}
     assert token is not None
     auth_hdrs = {"Authorization": f"Bearer {token}", "Accept": "application/json", "User-Agent": f"code-mower/{__version__}"}
     post_hdrs, run_owner = {**auth_hdrs, "Content-Type": "application/json"}, f"upgrade fleet pid {os.getpid()} seq {time.monotonic_ns() % 1_000_000_000}"
     drain_body, resume_body = json.dumps({"worker_id": "*", "reason": "upgrade --fleet", "requested_by": run_owner, "if_not_draining": True}, separators=(",", ":")).encode("utf-8"), json.dumps({"worker_id": "*", "expected_requested_by": run_owner}, separators=(",", ":")).encode("utf-8")
     drain_info, wait_info, host_results, resume_info, upgraded_wids, pre_wids, pre_seen_at, should_resume, remote_update_uncertain, step_ok, step_status, step_error, resumed_at = {"ok": False}, {"ok": False, "polls": 0}, [], {"attempted": False, "ok": False}, [], set(), {}, False, False, False, "failed", None, None
     for host in worker_hosts:
-        paired_ok, pair_err, pre_wid = _check_host_pre_upgrade(host, _ssh_worker_commands(host, version, cloud_gate_url)[1], cloud_gate_url=cloud_gate_url, version=version, explicit_version=explicit_version, seen_wids=pre_wids, run=run, token=token)
+        paired_ok, pair_err, pre_wid = _check_host_pre_upgrade(host, _ssh_worker_commands(host, version, cloud_gate_url, check_control_plane=not skip_cloud_gate)[1], cloud_gate_url=cloud_gate_url, version=version, explicit_version=explicit_version, check_control_plane=not skip_cloud_gate, seen_wids=pre_wids, run=run, token=token)
         if pre_wid is not None: pre_wids.add(pre_wid)  # noqa: E701
         if paired_ok and version is not None and not explicit_version:
             pr_rc, pr_out, pr_err, _ = _run_subprocess(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host, runners._build_remote_ssh_command(["code-mower", "worker", "self-update", "--json", "--version", version, "--no-downgrade"])], run=run, timeout=SSH_CHECK_TIMEOUT, token=token)
@@ -227,7 +227,7 @@ def _step_workers(*, worker_hosts: tuple[str, ...], cloud_gate_url: str | None, 
             if drained_ok:
                 post_wids: set[str] = set()
                 for host in worker_hosts:
-                    p_ok, p_err, p_wid = _check_host_pre_upgrade(host, _ssh_worker_commands(host, version, cloud_gate_url)[1], cloud_gate_url=cloud_gate_url, version=version, explicit_version=explicit_version, seen_wids=post_wids, run=run, token=token)
+                    p_ok, p_err, p_wid = _check_host_pre_upgrade(host, _ssh_worker_commands(host, version, cloud_gate_url, check_control_plane=not skip_cloud_gate)[1], cloud_gate_url=cloud_gate_url, version=version, explicit_version=explicit_version, check_control_plane=not skip_cloud_gate, seen_wids=post_wids, run=run, token=token)
                     if p_wid is not None: post_wids.add(p_wid)  # noqa: E701
                     if not p_ok: host_results.append({"host": host, "ok": False, "status": "pairing_failed", "error": p_err}); step_status, step_error, drained_ok = "host_pairing_failed", p_err, False; break  # noqa: E701, E702
             if drained_ok and on_drained is not None:
@@ -241,9 +241,9 @@ def _step_workers(*, worker_hosts: tuple[str, ...], cloud_gate_url: str | None, 
             if drained_ok:
                 all_hosts_ok = True
                 for idx, host in enumerate(worker_hosts):
-                    up_cmd, st_cmd = _ssh_worker_commands(host, version, cloud_gate_url, no_downgrade=not explicit_version)
+                    up_cmd, st_cmd = _ssh_worker_commands(host, version, cloud_gate_url, no_downgrade=not explicit_version, check_control_plane=not skip_cloud_gate)
                     if idx > 0 or on_drained is not None or len(worker_hosts) > 1:
-                        p_ok, p_err, _ = _check_host_pre_upgrade(host, st_cmd, cloud_gate_url=cloud_gate_url, version=version, explicit_version=explicit_version, seen_wids=upgraded_wids, run=run, token=token)
+                        p_ok, p_err, _ = _check_host_pre_upgrade(host, st_cmd, cloud_gate_url=cloud_gate_url, version=version, explicit_version=explicit_version, check_control_plane=not skip_cloud_gate, seen_wids=upgraded_wids, run=run, token=token)
                         if not p_ok: host_results.append({"host": host, "ok": False, "status": "pairing_failed", "error": p_err}); all_hosts_ok, step_status, step_error = False, "host_pairing_failed", p_err; break  # noqa: E701, E702
                     re_st, keep_res, re_err = _check_drain_active(cloud_gate_url, auth_hdrs, run_owner=run_owner, http_request=http_request, timeout=http_timeout, token=token)
                     if re_st is None: should_resume = should_resume and keep_res; all_hosts_ok, step_status, step_error = False, "drain_interrupted", re_err or "worker pool drain lost before upgrading next host"; break  # noqa: E701, E702
@@ -254,7 +254,7 @@ def _step_workers(*, worker_hosts: tuple[str, ...], cloud_gate_url: str | None, 
                     if up_rc != 0 or not up_valid or up_json.get("ok") is not True:
                         msg = (_sanitize_text(up_json["error"], token) if (up_valid and isinstance(up_json.get("error"), str) and up_json["error"].strip()) else None) or up_err or (f"SSH worker self-update failed (exit {up_rc})" if up_rc != 0 else "malformed worker self-update JSON")
                         host_results.append({"host": host, "ok": False, "status": "upgrade_failed", "exit_code": up_rc, "error": msg}); all_hosts_ok, step_status, step_error = False, "host_upgrade_failed", f"worker upgrade failed on {host}: {msg}"; break  # noqa: E702
-                    ver_ok, ver_err, wid, _ = _verify_remote_worker_status(host, st_cmd, cloud_gate_url=cloud_gate_url, expected_version=version, require_healthy=True, run=run, token=token)
+                    ver_ok, ver_err, wid, _ = _verify_remote_worker_status(host, st_cmd, cloud_gate_url=cloud_gate_url, expected_version=version, require_healthy=True, check_control_plane=not skip_cloud_gate, run=run, token=token)
                     if ver_ok and wid in upgraded_wids: ver_ok, ver_err = False, f"duplicate worker_id {wid!r} reported across worker hosts"  # noqa: E701
                     if not ver_ok or wid is None: host_results.append({"host": host, "ok": False, "status": "verify_failed", "error": ver_err}); all_hosts_ok, step_status, step_error = False, "host_verify_failed", f"worker verification failed on {host}: {ver_err}"; break  # noqa: E701, E702
                     upgraded_wids.append(wid); host_results.append({"host": host, "ok": True, "status": "ok", "worker_id": wid})  # noqa: E702
