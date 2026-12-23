@@ -144,22 +144,22 @@ def _check_drain_active(cloud_gate_url: str, auth_hdrs: Mapping[str, str], *, ru
     if st is None: return None, True, err  # noqa: E701
     has_o, owner = _global_drain_owner(st)
     return (st, True, None) if (st["draining"] and st["global_draining"] and has_o and owner == run_owner and (not require_zero or _remaining_jobs(st, target_wids) == 0)) else (None, not (has_o and owner != run_owner), None)
-def _wait_worker_pool_ready(cloud_gate_url: str, auth_hdrs: Mapping[str, str], *, expected_worker_ids: Sequence[str], pre_seen_at: Mapping[str, float], resumed_at: float, expected_count: int, expected_version: str | None, check_readyz: bool, timeout: float, http_request: HttpRequestFn, http_timeout: float, poll_interval: float, token: str, clock: Callable[[], float], sleep_fn: Callable[[float], None]) -> tuple[bool, str | None]:
+def _wait_worker_pool_ready(cloud_gate_url: str, auth_hdrs: Mapping[str, str], *, expected_worker_ids: Sequence[str], pre_seen_at: Mapping[str, float], resumed_at: float, expected_count: int, expected_version: str | None, check_readyz: bool, timeout: float, http_request: HttpRequestFn, http_timeout: float, poll_interval: float, token: str, clock: Callable[[], float], sleep_fn: Callable[[float], None], replaced_worker_ids: set[str] | frozenset[str] = frozenset()) -> tuple[bool, str | None]:
     hdrs, deadline, last_detail, exp_ids = {"Accept": "application/json", "User-Agent": f"code-mower/{__version__}"}, clock() + timeout, "workers have not rejoined control plane", tuple(expected_worker_ids)
     while True:
         ws, _, ws_err = _fetch_worker_status(cloud_gate_url, auth_hdrs, http_request=http_request, timeout=max(0.1, min(http_timeout, max(deadline - clock(), 0.1))), token=token)
-        readyz_ok, status_ok = not check_readyz, False
+        readyz_ok, status_ok, other_v = not check_readyz, False, set()
         if ws is None: last_detail = ws_err or "GET /worker/status failed"  # noqa: E701
         elif not isinstance(workers := ws.get("workers"), list): last_detail = "GET /worker/status missing workers list"  # noqa: E701
         else:
-            by_id = {str(w["worker_id"]): w for w in workers if isinstance(w, Mapping) and isinstance(w.get("worker_id"), str)}
-            missing = []
+            by_id, missing = {str(w["worker_id"]): w for w in workers if isinstance(w, Mapping) and isinstance(w.get("worker_id"), str)}, []
             for wid in exp_ids:
                 w = by_id.get(wid); seen = w.get("last_seen_at") if w is not None else None  # noqa: E702
                 fresh = not isinstance(seen, bool) and isinstance(seen, (int, float)) and math.isfinite(seen) and float(seen) > max(pre_seen_at.get(wid, -math.inf), resumed_at)
                 if not (w is not None and w.get("stale") is False and w.get("draining") is False and fresh and (expected_version is None or (isinstance(w.get("version"), str) and w["version"].strip().lstrip("vV") == expected_version))): missing.append(wid)  # noqa: E701
-            if missing: last_detail = f"upgraded worker(s) not online with fresh heartbeat: {', '.join(missing)}"  # noqa: E701
-            else: status_ok = True  # noqa: E701
+            still_old = [wid for wid in replaced_worker_ids if (rw := by_id.get(wid)) is not None and rw.get("stale") is not True]
+            if missing or still_old: last_detail = (f"upgraded worker(s) not online with fresh heartbeat: {', '.join(missing)}" if missing else f"replaced worker(s) still online: {', '.join(sorted(still_old))}")  # noqa: E701
+            else: status_ok, other_v = True, {w["version"].strip().lstrip("vV") for wid, w in by_id.items() if wid not in exp_ids and w.get("stale") is False and isinstance(w.get("version"), str) and w["version"].strip()}  # noqa: E701
         if status_ok and check_readyz:
             code, raw, err = http_request("GET", f"{cloud_gate_url}/readyz", hdrs, None, max(0.1, min(http_timeout, max(deadline - clock(), 0.1))))
             body = _parse_json_dict(raw) if (err is None and code == 200) else None
@@ -172,7 +172,7 @@ def _wait_worker_pool_ready(cloud_gate_url: str, auth_hdrs: Mapping[str, str], *
             else:
                 online, versions = wp.get("online_workers"), wp.get("versions")
                 clean_v = [v.strip().lstrip("vV") for v in versions if isinstance(v, str) and v.strip()] if isinstance(versions, list) else []
-                if type(online) is int and online >= expected_count and (expected_version is None or (expected_version in clean_v and len(clean_v) == len(versions) and (online > expected_count or set(clean_v) == {expected_version}))): readyz_ok = True  # noqa: E701
+                if type(online) is int and online >= expected_count and (expected_version is None or (expected_version in clean_v and len(clean_v) == len(versions) and set(clean_v) <= (other_v | {expected_version}))): readyz_ok = True  # noqa: E701
                 else: last_detail = f"worker_pool not converged (online={online if type(online) is int else 'invalid'}, expected>={expected_count})"  # noqa: E701
         if status_ok and readyz_ok: return True, None  # noqa: E701
         if (rem := deadline - clock()) <= 0: return False, f"timed out waiting for upgraded workers to rejoin: {last_detail}"  # noqa: E701
@@ -288,7 +288,7 @@ def _step_workers(*, worker_hosts: tuple[str, ...], cloud_gate_url: str | None, 
         finally:
             if sys.exc_info()[0] is not None and should_resume and not resume_info.get("ok"): print(f"warning: fleet may remain globally drained ({resume_info.get('error') or 'interrupted before resume completed'}); inspect workers and resume when safe", file=sys.stderr)  # noqa: E701
     if step_ok and resumed_at is not None:
-        pool_ok, pool_err = _wait_worker_pool_ready(cloud_gate_url, auth_hdrs, expected_worker_ids=upgraded_wids, pre_seen_at=pre_seen_at, resumed_at=resumed_at, expected_count=len(worker_hosts), expected_version=version, check_readyz=not skip_cloud_gate, timeout=rejoin_timeout, http_request=http_request, http_timeout=http_timeout, poll_interval=poll_interval, token=token, clock=clock, sleep_fn=sleep_fn)
+        pool_ok, pool_err = _wait_worker_pool_ready(cloud_gate_url, auth_hdrs, expected_worker_ids=upgraded_wids, pre_seen_at=pre_seen_at, resumed_at=resumed_at, expected_count=len(worker_hosts), expected_version=version, check_readyz=not skip_cloud_gate, timeout=rejoin_timeout, http_request=http_request, http_timeout=http_timeout, poll_interval=poll_interval, token=token, clock=clock, sleep_fn=sleep_fn, replaced_worker_ids=(pre_wids | post_wids) - set(upgraded_wids))
         if not pool_ok: step_ok, step_status, step_error = False, "worker_pool_not_ready", pool_err  # noqa: E701
     return {"step": "workers", "ok": step_ok, "status": step_status, "hosts": list(worker_hosts), "target_version": version, "token_source": token_source, "drain": drain_info, "wait": wait_info, "host_results": host_results, "resume": resume_info, **({"error": step_error} if step_error else {})}
 def _step_doctor(*, apply: bool, skip: bool, skip_cloud_gate: bool, earlier_failed: bool, fleet_repos: tuple[str, ...] | None, cloud_gate_url: str | None, gate_app_slug: str | None, version: str | None, run: RunFn, token: str | None) -> dict[str, Any]:
