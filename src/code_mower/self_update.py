@@ -583,7 +583,7 @@ def render_update_summary(report: Mapping[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 def _non_venv_lock_key(py_exe: str | Path, *, is_user: bool = False, run: Callable[..., subprocess.CompletedProcess[str]] | None = None, env: Mapping[str, str] | None = None) -> str:
     if is_user: return os.path.realpath(site.getusersitepackages())  # noqa: E701
-    if (real_exe := os.path.realpath(str(py_exe))) == os.path.realpath(sys.executable): return os.path.realpath(sysconfig.get_path("purelib") or real_exe)  # noqa: E701
+    if (real_exe := os.path.realpath(str(py_exe))) and os.path.abspath(str(py_exe)) == os.path.abspath(sys.executable) and sys.prefix == sys.base_prefix: return os.path.realpath(sysconfig.get_path("purelib") or real_exe)  # noqa: E701
     with suppress(OSError, subprocess.SubprocessError, UnicodeError, ValueError):
         if os.path.isfile(real_exe) and (p := (subprocess.run if run is None else run)([str(py_exe), "-P", "-c", "import os, sysconfig; print(os.path.realpath(sysconfig.get_path('purelib') or ''))"], shell=False, capture_output=True, text=True, check=False, timeout=15.0, env=env)).returncode == 0 and (out := (p.stdout or "").strip()): return os.path.realpath(out)  # noqa: E701
     return real_exe
