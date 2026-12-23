@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from code_mower import cli, controller, doctor
+from code_mower.doctor_checks.adoption import repo_slug_from_remote
 from code_mower.doctor_checks.models import STATUS_PASS, STATUS_SKIP, DoctorCheck
 
 SUPPRESSED_DOCTOR_FLAGS = ("--v05", "--preflight", "--easy", "--packaged-starter", "--campaign", "--supervised-pilot", "--manual-pilot", "--promoted-pilot")
@@ -133,8 +134,6 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
             self.assertEqual(doctor.main(["--fix-branch-protection", "--repo", ""]), 1)
         self.assertTrue("--repo" in err.getvalue() and "code-mower.yml" not in err.getvalue())
         gh_empty.assert_not_called()
-
-        # Without a verified .git root, never infer a parent remote; emit v2-accurate unresolved-repo guidance.
         with mock.patch(f"{p2}.detect_repo_slug", return_value="parent/repo") as slug_mock, mock.patch(f"{p2}.check_github_setup") as gh_nested:
             with redirect_stdout(io.StringIO()) as out_fix:
                 self.assertEqual(doctor.main(["--fix-branch-protection", "--dry-run", "--json"]), 1)
@@ -146,11 +145,8 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
         adopt_repo = {c["name"]: c for c in json.loads(out_adopt.getvalue())["checks"]}["github.repositories"]
         self.assertEqual((fix_repo["status"], fix_repo["detail"]["reason"], adopt_repo["status"]), ("fail", "repo_slug_unresolved", "warn"))
         self.assertNotIn("repositories[].slug", adopt_repo["remediation"])
-
-        # Cloud Gate adoption passes github_app_configured=True so Actions-only (app_id=15368) gate bindings fail hard.
         from code_mower.doctor_checks import github as gh_mod
-        meta = mock.Mock(is_private=False, default_branch="main", payload={"permissions": {"admin": True}})
-        ok_chk = DoctorCheck("ok", STATUS_PASS, "ok")
+        meta, ok_chk = mock.Mock(is_private=False, default_branch="main", payload={"permissions": {"admin": True}}), DoctorCheck("ok", STATUS_PASS, "ok")
         with ExitStack() as stack, redirect_stdout(io.StringIO()):
             stack.enter_context(mock.patch.object(gh_mod.shutil, "which", return_value="/usr/bin/gh"))
             stack.enter_context(mock.patch.object(gh_mod, "check_repo_metadata", return_value=(ok_chk, meta)))
@@ -161,37 +157,34 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
             self.assertEqual(doctor.main(["--adoption", "--hosted-builders", "--repo", "acme/demo", "--json"]), 0)
         self.assertTrue(bp_mock.call_args.kwargs["github_app_configured"])
 
+        self.assertEqual((repo_slug_from_remote("https://github.com/acme/demo/extra"), repo_slug_from_remote("https://github.com//acme/demo"), repo_slug_from_remote("https://github.com/acme/demo.git")), ("", "", "acme/demo"))
+        wf_link = Path(".github/workflows")
+        wf_link.parent.mkdir(exist_ok=True)
+        wf_link.symlink_to(self.policy.parent.resolve(), target_is_directory=True)
+        with mock.patch(f"{p2}._is_git_checkout_root", return_value=True), mock.patch(f"{p2}.detect_repo_slug", return_value="acme/demo"), mock.patch(f"{p2}.check_github_setup", return_value=[]) as gh_sym, redirect_stdout(io.StringIO()):
+            self.assertEqual(doctor.main(["--github", "--json"]), 0)
+        self.assertEqual((gh_sym.call_args.kwargs["repo_root"], gh_sym.call_args.kwargs["fallback_checkout_root"]), (None, None))
+        wf_link.unlink()
         self.policy.write_text("version: 2\ngate_publisher: invalid\n", encoding="utf-8")
-        with mock.patch("code_mower.doctor_checks.policy_v2.check_github_setup") as gh_bad, redirect_stdout(io.StringIO()) as out_bad:
+        with mock.patch(f"{p2}.check_github_setup") as gh_bad, redirect_stdout(io.StringIO()) as out_bad:
             self.assertEqual(doctor.main(["--fix-branch-protection", "--repo", "acme/demo", "--json"]), 1)
         gh_bad.assert_not_called()
         self.assertEqual(json.loads(out_bad.getvalue())["checks"][0]["status"], "fail")
 
     def test_controller_loads_policy_v2_and_legacy_v1_and_no_init_easy_hints(self) -> None:
         quiet = lambda _args: mock.Mock(returncode=1, stdout="", stderr="")  # noqa: E731
-        with redirect_stdout(io.StringIO()) as v2_out:
-            self.assertEqual(controller.main(["run", "--repo", "acme/demo", "--json"], gh_json_runner=lambda _a: [], command_runner=quiet), 0)  # type: ignore[arg-type]
-        self.assertEqual(json.loads(v2_out.getvalue())["repo"], "acme/demo")
-
-        explicit_v2 = Path("custom-policy.yml")
-        explicit_v2.write_text("version: 2\npreset: team\nlanes: [claude, codex]\n", encoding="utf-8")
-        with redirect_stdout(io.StringIO()) as v2_exp_out:
-            self.assertEqual(controller.main(["run", "--repo", "acme/demo", "--config", str(explicit_v2), "--json"], gh_json_runner=lambda _a: [], command_runner=quiet), 0)  # type: ignore[arg-type]
-        self.assertEqual(json.loads(v2_exp_out.getvalue())["repo"], "acme/demo")
-
-        legacy = Path("legacy.yml")
-        legacy.write_text("version: 1\nproject:\n  name: demo\n  state_dir: .cache\nrepositories:\n  - slug: acme/demo\n    default_branch: main\nlanes:\n  codex:\n    type: audit\n    driver: local_cli\n    provider: codex\n    merge_authority: true\n    labels:\n      needs: needs-codex-audit\n      done: codex-audit-done\n      blocked: codex-audit-blocked\n", encoding="utf-8")
-        with redirect_stdout(io.StringIO()) as v1_out:
-            self.assertEqual(controller.main(["run", "--repo", "acme/demo", "--config", str(legacy), "--json"], gh_json_runner=lambda _a: [], command_runner=quiet), 0)  # type: ignore[arg-type]
-        self.assertEqual(json.loads(v1_out.getvalue())["repo"], "acme/demo")
-
+        Path("custom-policy.yml").write_text("version: 2\npreset: team\nlanes: [claude, codex]\n", encoding="utf-8")
+        Path("legacy.yml").write_text("version: 1\nproject:\n  name: demo\n  state_dir: .cache\nrepositories:\n  - slug: acme/demo\n    default_branch: main\nlanes:\n  codex:\n    type: audit\n    driver: local_cli\n    provider: codex\n    merge_authority: true\n    labels:\n      needs: needs-codex-audit\n      done: codex-audit-done\n      blocked: codex-audit-blocked\n", encoding="utf-8")
+        for extra in ([], ["--config", "custom-policy.yml"], ["--config", "legacy.yml"]):
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(controller.main(["run", "--repo", "acme/demo", *extra, "--json"], gh_json_runner=lambda _a: [], command_runner=quiet), 0)  # type: ignore[arg-type]
+            self.assertEqual(json.loads(out.getvalue())["repo"], "acme/demo")
         self.policy.unlink()
         self.policy.symlink_to("policy.yml")
         for ctrl_args in (["run", "--repo", "acme/demo"], ["run", "--repo", "acme/demo", "--config", str(self.policy)]):
             with mock.patch("sys.stderr", new_callable=io.StringIO) as loop_err:
                 self.assertEqual(controller.main(ctrl_args, gh_json_runner=lambda _a: [], command_runner=quiet), 1)  # type: ignore[arg-type]
             self.assertIn("error:", loop_err.getvalue())
-
         src_root = Path(__file__).resolve().parents[1] / "src/code_mower"
         for rel in ("controller.py", "doctor.py", "doctor_checks/adoption.py", "doctor_checks/common.py", "doctor_checks/policy_v2.py", "doctor_checks/provider_review_hygiene.py", "doctor_checks/runner.py", "doctor_checks/self_hosted_runner.py"):
             self.assertNotIn("init --easy", (src_root / rel).read_text(encoding="utf-8"), rel)

@@ -79,9 +79,9 @@ def repo_slug_from_remote(remote_url: str) -> str:
         remote = remote.removeprefix("ssh://git@github.com/")
     else:
         return ""
-    remote = remote.removesuffix(".git").strip("/")
+    remote = remote.removesuffix(".git") if remote.endswith(".git") else remote.rstrip("/")
     parts = remote.split("/")
-    if len(parts) < 2:
+    if len(parts) != 2:
         return ""
     slug = f"{parts[0]}/{parts[1]}"
     return slug if OWNER_REPO_RE.fullmatch(slug) else ""
