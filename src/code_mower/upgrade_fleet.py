@@ -78,32 +78,48 @@ def _verify_remote_worker_status(host: str, status_cmd: list[str], *, cloud_gate
     return True, None, wid, norm_ver
 def _check_host_pre_upgrade(host: str, st_cmd: list[str], *, cloud_gate_url: str, version: str | None, explicit_version: bool, check_control_plane: bool, seen_wids: set[str] | list[str], run: RunFn, token: str | None) -> tuple[bool, str | None, str | None]:
     ok, err, wid, ver = _verify_remote_worker_status(host, st_cmd, cloud_gate_url=cloud_gate_url, expected_version=None, require_healthy=False, check_control_plane=check_control_plane, run=run, token=token)
-    if ok and version is not None and not explicit_version and (ver is None or _semver_tuple(version) < _semver_tuple(ver)): return False, f"refusing implicit worker update on {host} from {ver or 'unknown'} to {version}; pass --version {version} explicitly", wid  # noqa: E701
+    if ok and version is not None and not explicit_version and (wid is None or ver is None or _semver_tuple(version) < _semver_tuple(ver)): return False, (f"worker status on {host} did not report a worker_id; pass --version {version} explicitly" if wid is None else f"refusing implicit worker update on {host} from {ver or 'unknown'} to {version}; pass --version {version} explicitly"), wid  # noqa: E701
     if ok and wid is not None and wid in seen_wids: return False, f"duplicate worker_id {wid!r} across --worker-hosts", wid  # noqa: E701
     return ok, err, wid
 def _check_running_worker_versions(st: Mapping[str, Any], target_wids: set[str] | frozenset[str], version: str | None, *, explicit_version: bool) -> str | None:
     if version is None or explicit_version or not isinstance(ws := st.get("workers"), list): return None  # noqa: E701
     if any(not isinstance(x, Mapping) or not isinstance(x.get("worker_id"), str) for x in ws): return "GET /worker/status reported invalid worker_id entry"  # noqa: E701
-    for w in (x for x in ws if x["worker_id"] in target_wids):
-        pv = v if (isinstance(raw := w.get("version"), str) and (v := raw.strip().lstrip("vV")) and len(v) <= 64 and SEMVER_RE.fullmatch(v)) else None
-        if pv is None or _semver_tuple(version) < _semver_tuple(pv): return f"refusing implicit worker update: running worker process {w['worker_id']} reports version {pv or 'unknown'} vs target {version}; pass --version {version} explicitly"  # noqa: E701
-    return None
-def _check_local_worker_conflict(env: Mapping[str, str]) -> str | None:
-    if (base_home := runners._resolve_home(None, env)) is None or not os.path.lexists(pl_path := worker_service._plist_path(None, home=base_home)): return None  # noqa: E701
-    _, pl, pl_err = runners._load_plist_checked(pl_path)
-    if pl_err or pl is None or (pl.get("Label") == worker_service.LAUNCHAGENT_LABEL and not worker_service._is_worker_prog(pl.get("ProgramArguments"))): return f"unreadable or invalid local worker LaunchAgent plist ({pl_path}); rerun with --skip-local after inspecting local worker service"  # noqa: E701
-    if not worker_service._is_worker_prog(prog := pl.get("ProgramArguments")): return None  # noqa: E701
+    return next((f"refusing implicit worker update: running worker process {w['worker_id']} reports version {pv or 'unknown'} vs target {version}; pass --version {version} explicitly" for w in ws if w["worker_id"] in target_wids and ((pv := (v if (isinstance(raw := w.get("version"), str) and (v := raw.strip().lstrip("vV")) and len(v) <= 64 and SEMVER_RE.fullmatch(v)) else None)) is None or _semver_tuple(version) < _semver_tuple(pv))), None)
+def _shares_local_install(py_path: str, *, env: Mapping[str, str], base_home: Path | None) -> tuple[bool, str | None]:
     try: rv = runners.detect_local_runner_venv(env=env, home=base_home)  # noqa: E701
-    except runners.RunnerError as exc: return f"unable to inspect local shared runner venv ({exc}); rerun with --skip-local"  # noqa: E701
-    cli_v, w_v, rv_v = (*(Path(os.path.realpath(str(p.parent.parent))) if (p.parent.parent / "pyvenv.cfg").is_file() else None for p in (Path(sys.executable), Path(os.path.abspath(str(prog[0]))))), (Path(os.path.realpath(str(rv))) if rv is not None else None))
-    return "local worker LaunchAgent shares this CLI or shared runner Python installation; rerun with --skip-local and upgrade the worker via --worker-hosts or `code-mower worker self-update --apply` while drained" if ((w_v is not None and rv_v is not None and w_v == rv_v) or ((cli_v == w_v) if (cli_v is not None or w_v is not None) else (os.path.realpath(sys.executable) == os.path.realpath(str(prog[0]))))) else None
+    except runners.RunnerError as exc: return True, f"unable to inspect local shared runner venv ({exc}); rerun with --skip-local"  # noqa: E701
+    cli_v, w_v, rv_v = (*(Path(os.path.realpath(str(p.parent.parent))) if (p.parent.parent / "pyvenv.cfg").is_file() else None for p in (Path(sys.executable), Path(os.path.abspath(py_path)))), (Path(os.path.realpath(str(rv))) if rv is not None else None))
+    return ((w_v is not None and rv_v is not None and w_v == rv_v) or ((cli_v == w_v) if (cli_v is not None or w_v is not None) else (os.path.realpath(sys.executable) == os.path.realpath(py_path)))), None
+def _check_local_worker_conflict(env: Mapping[str, str], *, check_launchd: bool, run: RunFn) -> str | None:
+    base_home, conflict_msg = runners._resolve_home(None, env), "local worker LaunchAgent shares this CLI or shared runner Python installation; rerun with --skip-local and upgrade the worker via --worker-hosts or `code-mower worker self-update --apply` while drained"
+    if base_home is not None and os.path.lexists(pl_dir := worker_service._plist_path(None, home=base_home).parent):
+        if os.path.islink(pl_dir) or not os.path.isdir(pl_dir): return f"invalid LaunchAgents directory ({pl_dir}); rerun with --skip-local"  # noqa: E701
+        try: cands = [c for c in sorted(pl_dir.iterdir()) if c.suffix == ".plist"]  # noqa: E701
+        except OSError as exc: return f"unable to inspect LaunchAgents directory ({exc}); rerun with --skip-local"  # noqa: E701
+        for cand in cands:
+            is_own = cand.name.startswith(worker_service.LAUNCHAGENT_LABEL)
+            if cand.is_symlink() and is_own: return f"symlinked worker LaunchAgent plist ({cand}); rerun with --skip-local after inspecting local worker service"  # noqa: E701
+            if not (tp := Path(os.path.realpath(cand)) if cand.is_symlink() else cand).is_file(): continue  # noqa: E701
+            _, pl, pl_err = runners._load_plist_checked(tp)
+            if pl_err or pl is None:
+                if is_own: return f"unreadable local worker LaunchAgent plist ({cand}); rerun with --skip-local after inspecting local worker service"  # noqa: E701
+                continue
+            if pl.get("Label") == worker_service.LAUNCHAGENT_LABEL and not worker_service._is_worker_prog(pl.get("ProgramArguments")): return f"invalid local worker LaunchAgent plist ({cand}); rerun with --skip-local after inspecting local worker service"  # noqa: E701
+            if worker_service._is_worker_prog(prog := pl.get("ProgramArguments")) and (sh := _shares_local_install(str(prog[0]), env=env, base_home=base_home))[0]: return sh[1] or conflict_msg  # noqa: E701
+    if check_launchd and sys.platform == "darwin":
+        for dom in worker_service._launchd_domains():
+            rc, out, err, _ = _run_subprocess(["launchctl", "print", f"{dom}/{worker_service.LAUNCHAGENT_LABEL}"], run=run, timeout=15.0)
+            if rc == 0:
+                l_args = ([ln.strip() for ln in m_a.group(1).splitlines() if ln.strip()] if (m_a := worker_service._LAUNCHD_ARGS_RE.search(out)) else []) or ((lp.get("ProgramArguments") or []) if ((m_p := worker_service._LAUNCHD_PATH_RE.search(out)) and (lp := runners._load_plist_checked(Path(m_p.group(1).strip()))[1])) else [])
+                if not worker_service._is_worker_prog(l_args): return f"loaded LaunchAgent {worker_service.LAUNCHAGENT_LABEL} in {dom} has unverifiable arguments; rerun with --skip-local"  # noqa: E701
+                if (sh := _shares_local_install(str(l_args[0]), env=env, base_home=base_home))[0]: return sh[1] or conflict_msg  # noqa: E701
+            elif rc is None or (rc not in {3, 112, 113, 125} and not worker_service._NOT_LOADED_RE.search(f"{err or ''}\n{out}") and not worker_service._GUI_DOMAIN_UNAVAILABLE_RE.search(f"{err or ''}\n{out}")): return f"unable to inspect launchd domain {dom} for local worker ({err or f'exit {rc}'}); rerun with --skip-local"  # noqa: E701
+    return None
 def _local_cli_cmd(*args: str) -> list[str]: return [sys.executable, "-P", "-m", "code_mower.cli", *args]  # noqa: E704
 def _check_local_downgrade(version: str | None, *, explicit_version: bool, run: RunFn, token: str | None) -> tuple[str | None, str | None]:
     if version is None or explicit_version: return None, None  # noqa: E701
-    p_rc, p_out, _, _ = _run_subprocess(_local_cli_cmd("--version"), run=run, timeout=30.0, token=token)
-    probed, cur_clean = (m.group(1) if (p_rc == 0 and (m := _VERSION_OUT_RE.search(p_out)) and len(m.group(1)) <= 64) else None), __version__.strip().lstrip("vV")
-    if len(cur_clean) > 64 or not SEMVER_RE.fullmatch(cur_clean) or probed is None or _semver_tuple(version) < max(_semver_tuple(cur_clean), _semver_tuple(probed)): return probed or cur_clean, f"refusing implicit local CLI update from {probed or cur_clean or 'unknown'} to {version}; pass --version {version} explicitly"  # noqa: E701
-    return None, None
+    p_rc, p_out, _, _ = _run_subprocess(_local_cli_cmd("--version"), run=run, timeout=30.0, token=token); probed, cur_clean = (m.group(1) if (p_rc == 0 and (m := _VERSION_OUT_RE.search(p_out)) and len(m.group(1)) <= 64) else None), __version__.strip().lstrip("vV")  # noqa: E702
+    return (probed or cur_clean, f"refusing implicit local CLI update from {probed or cur_clean or 'unknown'} to {version}; pass --version {version} explicitly") if (len(cur_clean) > 64 or not SEMVER_RE.fullmatch(cur_clean) or probed is None or _semver_tuple(version) < max(_semver_tuple(cur_clean), _semver_tuple(probed))) else (None, None)
 def _step_local_cli(*, apply: bool, version: str | None, explicit_version: bool, skip: bool, earlier_failed: bool, run: RunFn, token: str | None, install_hook: Callable[..., tuple[str, str] | None] | None = None) -> dict[str, Any]:
     if skip or (apply and earlier_failed): return {"step": "local_cli", "ok": True, "status": "skipped", "reason": "--skip-local" if skip else "earlier step failed"}  # noqa: E701
     cmd = _local_cli_cmd("self-update", *(["--version", version] if version else ()), *(["--no-downgrade"] if (version and not explicit_version) else ()))
@@ -132,11 +148,8 @@ def _step_cloud_gate(*, cloud_gate_url: str | None, version: str | None, skip: b
     if current_ver != version: return {"step": "cloud_gate", "ok": False, "status": "version_mismatch", "url": cloud_gate_url, "http_status": code, "current_version": current_ver, "target_version": version, "version_matches": False, "error": f"Cloud Gate version ({current_ver or 'unknown'}) != target {version}; deploy Cloud Gate before upgrading workers"}, version  # noqa: E701
     return {"step": "cloud_gate", "ok": True, "status": "ok", "url": cloud_gate_url, "http_status": code, "current_version": current_ver, "target_version": version, "version_matches": True}, version
 def _fetch_worker_status(cloud_gate_url: str, auth_hdrs: Mapping[str, str], *, http_request: HttpRequestFn, timeout: float, token: str) -> tuple[dict[str, Any] | None, int | None, str | None]:
-    code, raw, err = http_request("GET", f"{cloud_gate_url}/worker/status", auth_hdrs, None, timeout)
-    body = _parse_json_dict(raw) if (err is None and code == 200) else None
-    if body is None or body.get("schema") != WORKER_STATUS_SCHEMA or type(inflight := body.get("in_flight_jobs")) is not int or inflight < 0 or not isinstance(body.get("global_draining"), bool) or not isinstance(body.get("draining"), bool):
-        return None, code, f"GET /worker/status failed ({_sanitize_text(err or (f'HTTP {code}' if code != 200 else 'invalid /worker/status response'), token)})"
-    return body, 200, None
+    code, raw, err = http_request("GET", f"{cloud_gate_url}/worker/status", auth_hdrs, None, timeout); body = _parse_json_dict(raw) if (err is None and code == 200) else None  # noqa: E702
+    return (None, code, f"GET /worker/status failed ({_sanitize_text(err or (f'HTTP {code}' if code != 200 else 'invalid /worker/status response'), token)})") if (body is None or body.get("schema") != WORKER_STATUS_SCHEMA or type(inflight := body.get("in_flight_jobs")) is not int or inflight < 0 or not isinstance(body.get("global_draining"), bool) or not isinstance(body.get("draining"), bool)) else (body, 200, None)
 def _global_drain_owner(status_json: Mapping[str, Any]) -> tuple[bool, str | None]:
     if not isinstance(dws := status_json.get("draining_workers"), list): return False, None  # noqa: E701
     return next(((True, str(i["requested_by"]) if isinstance(i.get("requested_by"), str) else "") for i in dws if isinstance(i, Mapping) and i.get("worker_id") == "*"), (True, None))
@@ -186,12 +199,8 @@ def _wait_worker_pool_ready(cloud_gate_url: str, auth_hdrs: Mapping[str, str], *
 def _step_workers(*, worker_hosts: tuple[str, ...], cloud_gate_url: str | None, token: str | None, token_source: str, apply: bool, version: str | None, explicit_version: bool, skip: bool, skip_cloud_gate: bool, drain_timeout: int, rejoin_timeout: float, http_request: HttpRequestFn, http_timeout: float, poll_interval: float, run: RunFn, clock: Callable[[], float], sleep_fn: Callable[[float], None], on_drained: Callable[[Callable[..., tuple[str, str] | None]], dict[str, Any]] | None = None) -> dict[str, Any]:
     if skip or not worker_hosts: return {"step": "workers", "ok": True, "status": "skipped", "reason": "--skip-workers" if skip else "no --worker-hosts provided"}  # noqa: E701
     assert cloud_gate_url is not None
-    if not apply:
-        warn = "worker bearer token not supplied; --apply will require --worker-token-stdin or --worker-token-env-file" if token_source == "missing" else None
-        return {"step": "workers", "ok": True, "status": "planned", "hosts": list(worker_hosts), "target_version": version, "token_source": token_source, "drain_timeout": drain_timeout, **({"warning": warn} if warn else {}), "plan": {"drain": {"method": "POST", "url": f"{cloud_gate_url}/worker/drain", "body": {"worker_id": "*", "reason": "upgrade --fleet", "requested_by": "<run-owner>", "if_not_draining": True}}, "poll_status": {"method": "GET", "url": f"{cloud_gate_url}/worker/status", "until": "in_flight_jobs == 0"}, "hosts": [{"host": h, "upgrade_command": u, "verify_command": s} for h in worker_hosts for u, s in (_ssh_worker_commands(h, version, cloud_gate_url, no_downgrade=not explicit_version, check_control_plane=not skip_cloud_gate),)], "resume": {"method": "POST", "url": f"{cloud_gate_url}/worker/resume", "body": {"worker_id": "*", "expected_requested_by": "<run-owner>"}}}}
-    assert token is not None
-    auth_hdrs = {"Authorization": f"Bearer {token}", "Accept": "application/json", "User-Agent": f"code-mower/{__version__}"}
-    post_hdrs, run_owner = {**auth_hdrs, "Content-Type": "application/json"}, f"upgrade fleet pid {os.getpid()} seq {time.monotonic_ns() % 1_000_000_000}"
+    if not apply: return {"step": "workers", "ok": True, "status": "planned", "hosts": list(worker_hosts), "target_version": version, "token_source": token_source, "drain_timeout": drain_timeout, **({"warning": "worker bearer token not supplied; --apply will require --worker-token-stdin or --worker-token-env-file"} if token_source == "missing" else {}), "plan": {"drain": {"method": "POST", "url": f"{cloud_gate_url}/worker/drain", "body": {"worker_id": "*", "reason": "upgrade --fleet", "requested_by": "<run-owner>", "if_not_draining": True}}, "poll_status": {"method": "GET", "url": f"{cloud_gate_url}/worker/status", "until": "in_flight_jobs == 0"}, "hosts": [{"host": h, "upgrade_command": u, "verify_command": s} for h in worker_hosts for u, s in (_ssh_worker_commands(h, version, cloud_gate_url, no_downgrade=not explicit_version, check_control_plane=not skip_cloud_gate),)], "resume": {"method": "POST", "url": f"{cloud_gate_url}/worker/resume", "body": {"worker_id": "*", "expected_requested_by": "<run-owner>"}}}}  # noqa: E701
+    assert token is not None; auth_hdrs = {"Authorization": f"Bearer {token}", "Accept": "application/json", "User-Agent": f"code-mower/{__version__}"}; post_hdrs, run_owner = {**auth_hdrs, "Content-Type": "application/json"}, f"upgrade fleet pid {os.getpid()} seq {time.monotonic_ns() % 1_000_000_000}"  # noqa: E702
     drain_body, resume_body = json.dumps({"worker_id": "*", "reason": "upgrade --fleet", "requested_by": run_owner, "if_not_draining": True}, separators=(",", ":")).encode("utf-8"), json.dumps({"worker_id": "*", "expected_requested_by": run_owner}, separators=(",", ":")).encode("utf-8")
     drain_info, wait_info, host_results, resume_info, upgraded_wids, pre_wids, pre_seen_at, should_resume, drain_confirmed, remote_update_uncertain, step_ok, step_status, step_error, resumed_at = {"ok": False}, {"ok": False, "polls": 0}, [], {"attempted": False, "ok": False}, [], set(), {}, False, False, False, False, "failed", None, None
     for host in worker_hosts:
@@ -317,7 +326,7 @@ def run_fleet_upgrade(*, apply: bool = False, version: str | None = None, cloud_
         if gate_url is None or (not gate_url.startswith("https://") and not allow_insecure_localhost): raise FleetUpgradeError("--worker-hosts requires --cloud-gate-url for control-plane drain/resume" if gate_url is None else "--cloud-gate-url must use https:// when upgrading remote --worker-hosts")  # noqa: E701
         if (apply and token is None) or (skip_cloud_gate and target_ver is None): raise FleetUpgradeError("worker bearer token is required for --apply with --worker-hosts (pass --worker-token-stdin or --worker-token-env-file)" if (apply and token is None) else "--skip-cloud-gate with --worker-hosts requires explicit --version X.Y.Z")  # noqa: E701
     gate_res, eff_ver = _step_cloud_gate(cloud_gate_url=gate_url, version=target_ver, skip=skip_cloud_gate, require_worker_api=active_workers, http_request=requester, http_timeout=req_timeout, token=token)
-    lw_err = _check_local_worker_conflict(eff_env) if not skip_local else None
+    lw_err = _check_local_worker_conflict(eff_env, check_launchd=bool(apply and (raw_runner is subprocess.run or runners._resolve_home(None, eff_env) is not None)), run=runner) if not skip_local else None
     dg_cur, dg_err = (_check_local_downgrade(eff_ver, explicit_version=target_ver is not None, run=runner, token=token) if (lw_err is None and active_workers and apply and gate_res["ok"] and not skip_local) else (None, None))
     if lw_err is not None or dg_err is not None:
         local_res = {"step": "local_cli", "ok": False, "status": "local_worker_conflict" if lw_err else "downgrade_refused", **({"current_version": dg_cur} if dg_err else {}), "target_version": eff_ver, "error": lw_err or dg_err}
