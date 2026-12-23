@@ -1203,8 +1203,9 @@ def main(argv: list[str] | None = None) -> int:
             base_branch = raw_base_branch.strip() if isinstance(raw_base_branch, str) else ""
             base_sha = str((pr_base or {}).get("sha") or "").strip() if isinstance(pr_base, Mapping) else ""
             resolved_base_ref = resolved_base_ref or (f"origin/{base_branch}" if base_branch else gemini_cli_audit_pr.DEFAULT_BASE_REF)
-            allowed_base_refs = {base_branch, f"origin/{base_branch}", f"refs/remotes/origin/{base_branch}", f"refs/heads/{base_branch}"} if base_branch else set()
-            if publication_mode != "none" or (base_branch and base_sha and (args.base_ref is None or args.base_ref.strip() in allowed_base_refs)):
+            remote_base_refs = {f"origin/{base_branch}", f"refs/remotes/origin/{base_branch}"} if base_branch else set()
+            allowed_base_refs = ({base_branch, f"refs/heads/{base_branch}"} | remote_base_refs) if base_branch else set()
+            if publication_mode != "none" or (base_branch and base_sha and (args.base_ref is None or args.base_ref.strip() in remote_base_refs)):
                 from code_mower import config as cm_config, policy_profiles as cm_policy_profiles
                 from code_mower.provider_runners import github_pr, pr_worktree
                 try:
@@ -1219,7 +1220,8 @@ def main(argv: list[str] | None = None) -> int:
                     verified_base = pr_worktree.fetch_base_ref_sha(resolved_repo_path, f"origin/{base_branch}", expected_base_sha=live_base_sha, expected_base_ref=base_branch)
                     if not pr_worktree.verify_base_sha_is_ancestor(resolved_repo_path, base_sha, verified_base, authoritative_base_sha=live_base_sha):
                         raise ValueError(f"local base revision {verified_base} does not match PR base SHA {base_sha}")
-                    resolved_base_ref = verified_base
+                    if publication_mode != "none":
+                        resolved_base_ref = verified_base
                     run_git = lambda rp, a: pr_worktree.run_git_text(rp, a)  # noqa: E731
                     t_blockers, t_profile = cm_config.load_trusted_audit_policy(resolved_repo_path, verified_base, run_git)
                     raw_cfg, _ = cm_config.read_trusted_repo_config(resolved_repo_path, verified_base, run_git)

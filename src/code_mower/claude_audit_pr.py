@@ -604,7 +604,11 @@ def parse_structured_claude_verdict(
         blocking_slash = code_mower_config.blocker_severity_terms(effective_blockers)[0]
         return _unknown_structured_verdict(f"structured verdict declared blocked but no {blocking_slash} findings were present")
 
-    marker_source = [f for f in normalized_findings if f["severity"] != "P2"] if (omit_advisory_p2_marker and verdict == "BLOCKED" and "P2" not in effective_blockers) else None
+    if omit_advisory_p2_marker and verdict == "BLOCKED" and "P2" not in effective_blockers:
+        marker_source = [f for f in normalized_findings if f["severity"] != "P2"]
+        rendered_findings = (marker_source + [f for f in normalized_findings if f["severity"] == "P2"])[:MAX_RENDERED_FINDINGS]
+    else:
+        marker_source = None
     return ClaudeVerdict(
         verdict=verdict,
         prose=_render_structured_prose(summary, rendered_findings, len(raw_findings), marker_source=marker_source),
