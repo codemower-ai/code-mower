@@ -72,7 +72,8 @@ class UpgradeFleetTests(unittest.TestCase):
         self.assertEqual((by_step["workers"]["plan"]["drain"]["body"]["if_not_draining"], by_step["workers"]["plan"]["resume"]["body"]["expected_requested_by"]), (True, "<run-owner>"))
         self.assertIn("warning", by_step["workers"])
         bad_rep, bad_rc = upgrade_fleet.run_fleet_upgrade(cloud_gate_url="https://gate.example.com", http_request=lambda *_a: (503, b'{"status":"degraded"}', None), env={})
-        self.assertEqual((bad_rc, bad_rep["ok"], bad_rep["steps"][1]["status"]), (1, False, "unhealthy"))
+        emp_rep, emp_rc = upgrade_fleet.run_fleet_upgrade(fleet_repos="", env={})
+        self.assertEqual((bad_rc, bad_rep["ok"], bad_rep["steps"][1]["status"], emp_rc, emp_rep["steps"][3]["command"]), (1, False, "unhealthy", 0, ["code-mower", "doctor", "--fleet", "--fleet-repos", ""]))
 
     def test_live_http_end_to_end_atomic_drain_ownership_and_rejoin(self) -> None:
         with GateStateStore(":memory:") as store:
