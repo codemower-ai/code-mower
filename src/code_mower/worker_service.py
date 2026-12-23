@@ -749,7 +749,8 @@ def run_worker_self_update(*, version: str | None = None, host: str | None = Non
         except (self_update.SelfUpdateError, ValueError) as exc: raise WorkerServiceError(str(exc)) from exc  # noqa: E701
         inst_env = {**{k: v for k, v in (os.environ if env is None else env).items() if not k.upper().startswith(("PIP_", "PYTHON", "UV_")) and k.upper() not in {"VIRTUAL_ENV", "CONDA_PREFIX"}}, "PIP_CONFIG_FILE": os.devnull, "PIP_USER": "0", "PYTHONNOUSERSITE": "1", "UV_NO_CACHE": "1", "UV_NO_CONFIG": "1"}
         try:
-            with (runners._venv_upgrade_lock(d_py.parent.parent, timeout_seconds=self_update.INSTALLER_TIMEOUT) if (apply and (d_py.parent.parent / "pyvenv.cfg").is_file()) else nullcontext()):
+            from hashlib import sha256
+            with (runners._venv_upgrade_lock(d_py.parent.parent, timeout_seconds=self_update.INSTALLER_TIMEOUT) if (apply and (d_py.parent.parent / "pyvenv.cfg").is_file()) else (file_locks.exclusive_file_lock(base_home / ".local/state/code-mower" / f"self-update-{sha256(os.path.realpath(str(d_py)).encode('utf-8')).hexdigest()[:16]}.lock", timeout_seconds=self_update.INSTALLER_TIMEOUT) if apply else nullcontext())):
                 before_ver = runners._probe_python_version(d_py, run=runner, env=inst_env)
                 if no_downgrade: _req(before_ver is not None and self_update._parse_version(before_ver) <= self_update._parse_version(target_ver), f"refusing worker downgrade from {before_ver or 'unknown'} to {target_ver}; omit --no-downgrade to downgrade explicitly")  # noqa: E701
                 already_ok = (version is None or no_downgrade) and before_ver is not None and self_update._parse_version(before_ver) >= self_update._parse_version(target_ver)

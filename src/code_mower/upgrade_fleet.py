@@ -64,7 +64,7 @@ def _parse_json_dict(raw: bytes | str) -> dict[str, Any] | None:
     try: return p if isinstance(p := (json.loads(t) if (t := (raw.decode("utf-8") if isinstance(raw, bytes) else raw)).strip() else None), dict) else None  # noqa: E701
     except (UnicodeDecodeError, ValueError, RecursionError): return None  # noqa: E701
 def _run_subprocess(argv: Sequence[str], *, run: RunFn, timeout: float, token: str | None = None) -> tuple[int | None, str, str | None, bool]:
-    sub_env = {k: v for k, v in os.environ.items() if k != worker.WORKER_TOKEN_ENV_KEY and (not token or token not in v)}
+    sub_env = {k: v for k, v in os.environ.items() if k not in {worker.WORKER_TOKEN_ENV_KEY, "PYTHONPATH"} and (not token or token not in v)}
     try: proc = run(list(argv), shell=False, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=timeout, stdin=subprocess.DEVNULL, env=sub_env)  # noqa: E701
     except OSError as exc: return None, "", _sanitize_text(f"{argv[0]} failed ({type(exc).__name__})", token), True  # noqa: E701
     except (subprocess.SubprocessError, UnicodeError) as exc: return None, "", _sanitize_text(f"{argv[0]} failed ({type(exc).__name__})", token), False  # noqa: E701
@@ -305,7 +305,7 @@ def run_fleet_upgrade(*, apply: bool = False, version: str | None = None, cloud_
     try: repos, app_slug = (tuple(doctor_fleet._parse_repo_list(fleet_repos)) if fleet_repos is not None else None), (doctor_fleet._validate_app_slug(gate_app_slug) if gate_app_slug is not None else None)  # noqa: E701
     except (ValueError, runners.RunnerError) as exc: raise FleetUpgradeError(str(exc)) from None  # noqa: E701
     token, token_source = _resolve_worker_token(worker_token_stdin=worker_token_stdin, worker_token_env_file=worker_token_env_file, env=eff_env, stdin=stdin)
-    sub_env, active_workers = {k: v for k, v in eff_env.items() if k != worker.WORKER_TOKEN_ENV_KEY and (not token or token not in v)}, (bool(hosts) and not skip_workers)
+    sub_env, active_workers = {k: v for k, v in eff_env.items() if k not in {worker.WORKER_TOKEN_ENV_KEY, "PYTHONPATH"} and (not token or token not in v)}, (bool(hosts) and not skip_workers)
     runner: RunFn = lambda argv, **kw: raw_runner(argv, **{**kw, "env": sub_env})  # noqa: E731
     if active_workers:
         if gate_url is None: raise FleetUpgradeError("--worker-hosts requires --cloud-gate-url for control-plane drain/resume")  # noqa: E701
