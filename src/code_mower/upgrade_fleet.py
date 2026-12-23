@@ -207,17 +207,17 @@ def _step_workers(*, worker_hosts: tuple[str, ...], cloud_gate_url: str | None, 
         else:
             drain_confirmed, drain_info, polls, drained_ok, last_inflight = True, {"ok": True, "http_status": 200, "draining": True, "in_flight_jobs": d_inflight}, 0, False, d_inflight
             while True:
-                polls += 1
-                s_json, s_code, s_err = _fetch_worker_status(cloud_gate_url, auth_hdrs, http_request=http_request, timeout=max(0.1, min(http_timeout, max(deadline - clock(), 0.1))), token=token)
+                if (rem_t := deadline - clock()) < 0: step_status, step_error = "drain_timeout", f"timed out after {drain_timeout}s waiting for in_flight_jobs to reach 0 (remaining: {last_inflight})"; wait_info = {"ok": False, "polls": polls, "in_flight_jobs": last_inflight, "error": step_error}; break  # noqa: E701, E702
+                polls += 1; s_json, s_code, s_err = _fetch_worker_status(cloud_gate_url, auth_hdrs, http_request=http_request, timeout=max(0.1, min(http_timeout, max(rem_t, 0.1))), token=token)  # noqa: E702
                 if s_json is None: step_status, step_error, wait_info = "status_failed", s_err, {"ok": False, "polls": polls, "http_status": s_code, "error": s_err}; break  # noqa: E701, E702
                 has_owner, cur_owner = _global_drain_owner(s_json)
                 if not (s_json["draining"] and s_json["global_draining"] and has_owner and cur_owner == run_owner):
                     if has_owner and cur_owner != run_owner: should_resume = False  # noqa: E701
                     step_status, step_error = "drain_interrupted", "worker pool global drain lost, unowned, or taken over by another run"; wait_info = {"ok": False, "polls": polls, "in_flight_jobs": s_json["in_flight_jobs"], "error": step_error}; break  # noqa: E702
                 if (rem_jobs := _remaining_jobs(s_json, pre_wids)) is None: step_status, step_error = "status_failed", "GET /worker/status reported invalid workers or active_jobs"; wait_info = {"ok": False, "polls": polls, "error": step_error}; break  # noqa: E701, E702
-                last_inflight = rem_jobs
-                if last_inflight == 0: drained_ok, wait_info = True, {"ok": True, "polls": polls, "in_flight_jobs": 0}; break  # noqa: E701, E702
-                if (remaining := deadline - clock()) <= 0: step_status, step_error = "drain_timeout", f"timed out after {drain_timeout}s waiting for in_flight_jobs to reach 0 (remaining: {last_inflight})"; wait_info = {"ok": False, "polls": polls, "in_flight_jobs": last_inflight, "error": step_error}; break  # noqa: E701, E702
+                last_inflight, remaining = rem_jobs, deadline - clock()
+                if last_inflight == 0 and remaining >= 0: drained_ok, wait_info = True, {"ok": True, "polls": polls, "in_flight_jobs": 0}; break  # noqa: E701, E702
+                if remaining <= 0: step_status, step_error = "drain_timeout", f"timed out after {drain_timeout}s waiting for in_flight_jobs to reach 0 (remaining: {last_inflight})"; wait_info = {"ok": False, "polls": polls, "in_flight_jobs": last_inflight, "error": step_error}; break  # noqa: E701, E702
                 sleep_fn(min(poll_interval, remaining))
             if drained_ok:
                 post_wids: set[str] = set()
