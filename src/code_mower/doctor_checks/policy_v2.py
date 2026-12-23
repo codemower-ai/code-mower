@@ -10,11 +10,14 @@ from .common import ACTIONS_COST_SAMPLE_DEFAULT, OBSERVER_ADOPTION_POSTURES
 from .github import check_github_setup
 from .models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_WARN, DoctorCheck, DoctorReport
 from .provider_local_cli import check_local_cli, check_local_cli_probe
-from .providers import effective_lane
 from .runtime import check_github_auth_surface, check_python_runtime, check_ripgrep
 
 _CHECK = "policy.v2_zero_workflow"
-_V2_TEMPLATE_IDS = {"claude": "claude_audit", "antigravity": "antigravity_cli"}
+_V2_TRUSTED_CLI_SPECS: Mapping[str, Mapping[str, Any]] = {
+    "codex": {"provider": "codex", "driver": "local_cli", "provider_config": {"command": "codex", "command_env": "CODEX_CLI_PATH", "doctor_probe_args": ["--version"]}},
+    "claude": {"provider": "claude", "driver": "local_cli", "provider_config": {"command": "claude", "command_env": "CLAUDE_CLI_PATH", "doctor_probe_args": ["--version"]}},
+    "antigravity": {"provider": "antigravity", "driver": "local_cli", "provider_config": {"command": "agy", "alternate_commands": ["antigravity"], "command_env": "ANTIGRAVITY_CLI_COMMAND", "doctor_probe_args": ["--version"]}},
+}
 _CLOUD_APP_SKIPPED_GITHUB_CHECKS = frozenset({"github.gate_automerge_token", "github.repo.auto_merge"})
 
 
@@ -135,13 +138,17 @@ def run_policy_v2_doctor(
             check_ripgrep(),
         ))
         try:
-            templates = package.load_provider_templates(provider_templates_path).get("provider_templates", {})
-        except (OSError, config.ConfigError):
-            templates = {}
-        provider_templates = templates if isinstance(templates, Mapping) else {}
+            package.load_provider_templates(provider_templates_path)
+        except (OSError, config.ConfigError) as exc:
+            checks.append(DoctorCheck(
+                "provider_templates.load", STATUS_FAIL, f"cannot load provider templates: {exc}",
+                remediation="Run from the repository root, install the packaged templates, or pass a readable --provider-templates path.",
+            ))
         local_cli_lanes = () if adoption_posture in OBSERVER_ADOPTION_POSTURES else effective_lanes
-        for lane_id, lane_cfg in local_cli_lanes:
-            cli_lane = effective_lane(_V2_TEMPLATE_IDS.get(lane_id, lane_id), lane_cfg, provider_templates)
+        for lane_id, _lane_cfg in local_cli_lanes:
+            cli_lane = _V2_TRUSTED_CLI_SPECS.get(lane_id)
+            if cli_lane is None:
+                continue
             checks.append(check_local_cli(lane_id, cli_lane))
             if probe_runtime:
                 checks.append(check_local_cli_probe(lane_id, cli_lane, probe_runtime=True, http_timeout=http_timeout))

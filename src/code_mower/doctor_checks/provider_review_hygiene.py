@@ -382,9 +382,10 @@ def check_review_hygiene(
             detail={**detail, "missing": missing},
             remediation=(
                 "Add review_hygiene.workflow and review_hygiene.token_env to this "
-                "lane, or switch to zero-workflow Cloud Gate by removing legacy "
-                "code-mower.yml and stale workflows before running "
-                "`code-mower init --preset team --apply`."
+                "lane, or migrate to zero-workflow Cloud Gate by generating "
+                "`.code-mower/policy.yml` with `code-mower init --preset team --apply`, "
+                "preserving custom settings from `code-mower.yml`, and removing "
+                "legacy `code-mower.yml` and stale workflows."
             ),
         )
 
@@ -435,12 +436,15 @@ def check_review_hygiene(
         )
         remediation = (
             "This is expected before generated workflows are applied. For "
-            "zero-workflow Cloud Gate, remove any legacy code-mower.yml and "
-            "run `code-mower init --preset team --apply`, then rerun doctor."
+            "zero-workflow Cloud Gate, generate `.code-mower/policy.yml` with "
+            "`code-mower init --preset team --apply`, preserve custom settings "
+            "from `code-mower.yml`, remove legacy `code-mower.yml`, and rerun doctor."
             if missing_workflow_is_warning
-            else "Commit the configured clear-stale workflow, or switch to "
-            "zero-workflow Cloud Gate by removing legacy code-mower.yml and "
-            "stale workflows before running `code-mower init --preset team --apply`."
+            else "Commit the configured clear-stale workflow, or migrate to "
+            "zero-workflow Cloud Gate by generating `.code-mower/policy.yml` "
+            "with `code-mower init --preset team --apply`, preserving custom "
+            "settings from `code-mower.yml`, and removing legacy "
+            "`code-mower.yml` and stale workflows."
         )
         missing_detail = {
             **detail,

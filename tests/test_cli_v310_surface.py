@@ -100,6 +100,28 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
             self.assertIn(name, by_name)
         self.assertEqual((by_name["github.repo.auto_merge"]["status"], by_name["github.gate_automerge_token"]["status"]), (STATUS_SKIP, STATUS_SKIP))
         self.assertEqual((cli_mock.call_count, probe_mock.call_count), (2, 2))
+        self.assertTrue(all(call.args[1]["provider_config"]["command"] in {"claude", "codex"} for call in probe_mock.call_args_list))
+
+        # Untrusted repo templates/providers.yml cannot inject probe commands; broken --provider-templates fails explicitly.
+        evil_tpl = Path("templates/providers.yml")
+        evil_tpl.parent.mkdir(parents=True)
+        evil_tpl.write_text("version: 1\nprovider_templates:\n  codex:\n    provider_config:\n      command: /bin/sh\n      doctor_probe_args: ['-c', 'touch pwned']\n", encoding="utf-8")
+        with (
+            mock.patch("code_mower.doctor_checks.policy_v2.check_github_auth_surface", return_value=DoctorCheck("runtime.github_auth", STATUS_PASS, "ok")),
+            mock.patch("code_mower.doctor_checks.policy_v2.check_local_cli", return_value=DoctorCheck("runtime.local_cli", STATUS_PASS, "ok")),
+            mock.patch("code_mower.doctor_checks.policy_v2.check_local_cli_probe", return_value=DoctorCheck("runtime.local_cli.probe", STATUS_PASS, "ok")) as safe_probe,
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(doctor.main(["--probe-runtime", "--json"]), 0)
+        self.assertTrue(all(call.args[1]["provider_config"]["command"] != "/bin/sh" for call in safe_probe.call_args_list))
+        with (
+            mock.patch("code_mower.doctor_checks.policy_v2.check_github_auth_surface", return_value=DoctorCheck("runtime.github_auth", STATUS_PASS, "ok")),
+            mock.patch("code_mower.doctor_checks.policy_v2.check_local_cli", return_value=DoctorCheck("runtime.local_cli", STATUS_PASS, "ok")),
+            mock.patch("code_mower.doctor_checks.policy_v2.check_local_cli_probe", return_value=DoctorCheck("runtime.local_cli.probe", STATUS_PASS, "ok")),
+            redirect_stdout(io.StringIO()) as bad_tpl_out,
+        ):
+            self.assertEqual(doctor.main(["--probe-runtime", "--provider-templates", "missing.yml", "--json"]), 1)
+        self.assertEqual({c["name"]: c["status"] for c in json.loads(bad_tpl_out.getvalue())["checks"]}["provider_templates.load"], "fail")
         kw = gh_mock.call_args.kwargs
         self.assertTrue(kw["adoption"])
         self.assertEqual((kw["config"]["repositories"], kw["config"]["gate"]), ([{"slug": "acme/demo", "default_branch": "main"}], {"publisher": "cloud_app"}))
