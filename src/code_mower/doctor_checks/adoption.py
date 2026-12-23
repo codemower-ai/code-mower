@@ -79,9 +79,9 @@ def repo_slug_from_remote(remote_url: str) -> str:
         remote = remote.removeprefix("ssh://git@github.com/")
     else:
         return ""
-    remote = remote.removesuffix(".git").strip("/")
+    remote = remote.rstrip("/").removesuffix(".git")
     parts = remote.split("/")
-    if len(parts) < 2:
+    if len(parts) != 2:
         return ""
     slug = f"{parts[0]}/{parts[1]}"
     return slug if OWNER_REPO_RE.fullmatch(slug) else ""
@@ -372,8 +372,8 @@ def check_adoption_setup(
                     "Review the generated setup, commit an edited code-mower.yml "
                     "at the repository root, then rerun doctor."
                     if source_state == "generated_without_root_config"
-                    else "Run `code-mower init --easy --apply`, review the generated "
-                    "setup, and commit an edited code-mower.yml before relying "
+                    else "Run `code-mower init --preset team --apply`, review the generated "
+                    "setup, and commit `.code-mower/policy.yml` before relying "
                     "on recurring workflows."
                 ),
             )

@@ -382,7 +382,10 @@ def check_review_hygiene(
             detail={**detail, "missing": missing},
             remediation=(
                 "Add review_hygiene.workflow and review_hygiene.token_env to this "
-                "lane, or regenerate workflows with `code-mower init --easy --apply`."
+                "lane, or migrate to zero-workflow Cloud Gate by generating "
+                "`.code-mower/policy.yml` with `code-mower init --preset team --apply`, "
+                "preserving custom settings from `code-mower.yml`, and removing "
+                "legacy `code-mower.yml` and stale workflows."
             ),
         )
 
@@ -432,13 +435,16 @@ def check_review_hygiene(
             f"configured but missing from the repo: {workflow}"
         )
         remediation = (
-            "This is expected before generated workflows are applied. Run "
-            "`code-mower init --easy --apply` from the repository root, review "
-            "and commit the generated clear-stale workflow, then rerun doctor."
+            "This is expected before generated workflows are applied. For "
+            "zero-workflow Cloud Gate, generate `.code-mower/policy.yml` with "
+            "`code-mower init --preset team --apply`, preserve custom settings "
+            "from `code-mower.yml`, remove legacy `code-mower.yml`, and rerun doctor."
             if missing_workflow_is_warning
-            else "Run `code-mower init --easy --apply` from the repository "
-            "root, commit the generated clear-stale workflow, then rerun "
-            "doctor before relying on this lane as merge authority."
+            else "Commit the configured clear-stale workflow, or migrate to "
+            "zero-workflow Cloud Gate by generating `.code-mower/policy.yml` "
+            "with `code-mower init --preset team --apply`, preserving custom "
+            "settings from `code-mower.yml`, and removing legacy "
+            "`code-mower.yml` and stale workflows."
         )
         missing_detail = {
             **detail,

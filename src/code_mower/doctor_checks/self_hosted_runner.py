@@ -863,8 +863,10 @@ def check_runner_generated_workflows_actionlint(
             message="generated workflows did not pass actionlint",
             detail={"error": str(exc)},
             remediation=(
-                "Fix the workflow template or config, run "
-                "`code-mower init --easy --apply`, and rerun actionlint."
+                "Fix the workflow syntax error and rerun actionlint, or retire "
+                "legacy Actions workflows by migrating to `.code-mower/policy.yml` "
+                "(`code-mower init --preset team --apply`, transfer custom "
+                "settings, and remove legacy `code-mower.yml` and stale workflows)."
             ),
         )
     if result.workflow_count == 0:

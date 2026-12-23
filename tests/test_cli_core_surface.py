@@ -10,8 +10,8 @@ from code_mower import cli
 
 
 CORE = (
-    "init", "doctor", "policy", "preflight", "upgrade", "gate",
-    "replay", "runners", "board", "mcp", "smoke",
+    "init", "doctor", "policy", "preflight", "app", "worker", "upgrade", "gate",
+    "replay", "board", "mcp", "smoke",
 )
 OPTIONAL = (
     "slack", "tracker", "context-graph", "context-packs", "cloud", "calibration",
