@@ -51,23 +51,35 @@ class RepoEnvironment:
         return asdict(self)
 
 
-def _is_regular_non_symlink_file(root: Path, rel_path: str) -> bool:
-    """Return True iff `rel_path` under `root` resolves to a regular file with no symlink segments."""
-    parts = Path(rel_path).parts
-    if not parts:
-        return False
+def _has_regular_ci_file(root: Path, parent_rel: str, filename_lower: str) -> bool:
+    """Return True iff `parent_rel` under `root` has a non-symlink regular file matching `filename_lower`."""
     cur = root
-    for idx, part in enumerate(parts):
+    for part in Path(parent_rel).parts if parent_rel else ():
         cur = cur / part
         try:
             st = os.lstat(cur)
         except OSError:
             return False
-        if stat.S_ISLNK(st.st_mode):
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
             return False
-        if idx < len(parts) - 1 and not stat.S_ISDIR(st.st_mode):
-            return False
-    return stat.S_ISREG(st.st_mode)
+    try:
+        with os.scandir(cur) as entries:
+            return any(
+                entry.name.lower() == filename_lower
+                and not entry.is_symlink()
+                and entry.is_file(follow_symlinks=False)
+                for entry in entries
+            )
+    except OSError:
+        return False
+
+
+def _has_security_md(root: Path) -> bool:
+    return _has_regular_ci_file(root, "docs", "security.md")
+
+
+def _has_root_security_policy(root: Path) -> bool:
+    return _has_regular_ci_file(root, "", "security.md") or _has_regular_ci_file(root, ".github", "security.md")
 
 
 def _default_branch(root: Path, git_bin: str) -> str:
@@ -121,11 +133,8 @@ def detect_repo_environment(
         has_legacy_config=not config.is_symlink() and config.is_file(),
         has_policy_yml=not policy.parent.is_symlink() and not policy.is_symlink() and policy.is_file(),
         legacy_workflows=tuple(legacy), thin_workflows=tuple(thin),
-        has_security_md=_is_regular_non_symlink_file(root, security_templates.SECURITY_THREAT_MODEL_PATH),
-        has_root_security_policy=(
-            _is_regular_non_symlink_file(root, "SECURITY.md")
-            or _is_regular_non_symlink_file(root, ".github/SECURITY.md")
-        ),
+        has_security_md=_has_security_md(root),
+        has_root_security_policy=_has_root_security_policy(root),
     )
 
 
@@ -189,8 +198,9 @@ def build_zero_guesswork_plan(
         commit = f"Commit {policy_spec.POLICY_SPEC_PATH}" + (" and prune obsolete workflows" if prune else "")
     shadow_note = (
         (
-            "Review docs/SECURITY.md Vulnerability Reporting (GitHub shows docs/SECURITY.md in the Security tab "
-            "unless a root SECURITY.md or .github/SECURITY.md exists; pass --no-security-md to keep an inherited org policy)",
+            "Review docs/SECURITY.md Vulnerability Reporting before committing (GitHub shows docs/SECURITY.md "
+            "in the Security tab unless a root SECURITY.md or .github/SECURITY.md exists; delete docs/SECURITY.md "
+            "before committing or rerun with --no-security-md to keep an inherited org policy)",
         )
         if security_md_status == "planned" and not env.has_root_security_policy
         else ()

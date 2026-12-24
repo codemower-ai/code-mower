@@ -141,8 +141,8 @@ def render_security_threat_model(
             "(or your organization's security contact) rather than public issues. "
             "GitHub displays `docs/SECURITY.md` as the repository Security Policy when "
             "neither `SECURITY.md` nor `.github/SECURITY.md` exists; add a root "
-            "`SECURITY.md` (or pass `--no-security-md`) to avoid shadowing an inherited "
-            "organization policy.\n"
+            "`SECURITY.md`, delete `docs/SECURITY.md` before committing, or rerun with "
+            "`--no-security-md` to avoid shadowing an inherited organization policy.\n"
         )
     )
     rendered = (

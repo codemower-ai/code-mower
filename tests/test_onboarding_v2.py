@@ -116,8 +116,9 @@ class OnboardingTests(unittest.TestCase):
                 plan.next_steps,
                 (
                     "Install the Code Mower GitHub App on this repository",
-                    "Review docs/SECURITY.md Vulnerability Reporting (GitHub shows docs/SECURITY.md in the Security tab "
-                    "unless a root SECURITY.md or .github/SECURITY.md exists; pass --no-security-md to keep an inherited org policy)",
+                    "Review docs/SECURITY.md Vulnerability Reporting before committing (GitHub shows docs/SECURITY.md "
+                    "in the Security tab unless a root SECURITY.md or .github/SECURITY.md exists; delete docs/SECURITY.md "
+                    "before committing or rerun with --no-security-md to keep an inherited org policy)",
                     "Commit .code-mower/policy.yml and docs/SECURITY.md",
                     "Run code-mower doctor --packaged-starter --fix-branch-protection",
                     "Run code-mower smoke",

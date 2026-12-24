@@ -113,6 +113,7 @@ class InitSecurityScaffoldingTests(unittest.TestCase):
         review_idx = next(i for i, step in enumerate(applied["next_steps"]) if "Vulnerability Reporting" in step)
         commit_idx = next(i for i, step in enumerate(applied["next_steps"]) if step.startswith("Commit "))
         self.assertLess(review_idx, commit_idx)
+        self.assertIn("delete docs/SECURITY.md before committing", applied["next_steps"][review_idx])
 
     def test_existing_security_md_is_preserved_and_no_security_md_flag_skips(self) -> None:
         self.security_md.parent.mkdir()
@@ -176,22 +177,22 @@ class InitSecurityScaffoldingTests(unittest.TestCase):
         self.assertEqual(list(self.repo.iterdir()), [])
 
     def test_output_dir_determines_security_md_existence_independently_of_repo_root(self) -> None:
-        # Repo lacks docs/SECURITY.md, but output-dir already has one -> preserve & omit from next_steps
+        # Repo lacks docs/SECURITY.md, but output-dir already has a case variant -> preserve & omit from next_steps
         out_existing = Path("out_existing")
         (out_existing / "docs").mkdir(parents=True)
-        (out_existing / self.security_md).write_text("# Preexisting in output dir\n", encoding="utf-8")
+        (out_existing / "docs/security.md").write_text("# Preexisting in output dir\n", encoding="utf-8")
         res_existing = json.loads(self._invoke("init", "--apply", "--output-dir", str(out_existing), "--json")[0])
         self.assertEqual(res_existing["security_md_status"], "exists")
         self.assertEqual(res_existing["written_files"], [str(self.policy)])
         self.assertEqual(res_existing["next_steps"][1], "Commit .code-mower/policy.yml")
-        self.assertEqual((out_existing / self.security_md).read_text(encoding="utf-8"), "# Preexisting in output dir\n")
+        self.assertEqual((out_existing / "docs/security.md").read_text(encoding="utf-8"), "# Preexisting in output dir\n")
 
-        # Repo has docs/SECURITY.md, but fresh output-dir lacks one -> scaffold into output-dir
+        # Repo has docs/SECURITY.md, but fresh output-dir lacks one (and has lowercase .github/security.md)
         self.security_md.parent.mkdir()
         self.security_md.write_text("# Root Threat Model\n", encoding="utf-8")
         out_fresh = Path("out_fresh")
-        out_fresh.mkdir()
-        (out_fresh / "SECURITY.md").write_text("# Top-level Policy\n", encoding="utf-8")
+        (out_fresh / ".github").mkdir(parents=True)
+        (out_fresh / ".github/security.md").write_text("# Top-level Policy\n", encoding="utf-8")
         res_fresh = json.loads(self._invoke("init", "--apply", "--output-dir", str(out_fresh), "--json")[0])
         self.assertEqual(res_fresh["security_md_status"], "written")
         self.assertEqual(res_fresh["written_files"], [str(self.policy), str(self.security_md)])

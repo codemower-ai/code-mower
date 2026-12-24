@@ -569,7 +569,7 @@ def _auth_main(argv: list[str]) -> int:
 def _init_v2(args: argparse.Namespace) -> None:
     from dataclasses import replace
 
-    from code_mower import onboarding_v2, security_templates, upgrade
+    from code_mower import onboarding_v2, upgrade
 
     if args.apply and args.dry_run:
         raise ValueError("choose either --dry-run or --apply")
@@ -591,13 +591,8 @@ def _init_v2(args: argparse.Namespace) -> None:
     plan_env = (
         replace(
             env,
-            has_security_md=onboarding_v2._is_regular_non_symlink_file(
-                target, security_templates.SECURITY_THREAT_MODEL_PATH,
-            ),
-            has_root_security_policy=(
-                onboarding_v2._is_regular_non_symlink_file(target, "SECURITY.md")
-                or onboarding_v2._is_regular_non_symlink_file(target, ".github/SECURITY.md")
-            ),
+            has_security_md=onboarding_v2._has_security_md(target),
+            has_root_security_policy=onboarding_v2._has_root_security_policy(target),
         )
         if target != repo_root
         else env
