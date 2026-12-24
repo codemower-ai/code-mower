@@ -428,6 +428,7 @@ PACKAGE_FILES = (
     ("src/code_mower/security_templates.py", "src/code_mower/security_templates.py", "core"),
     ("src/code_mower/runners.py", "src/code_mower/runners.py", "core"),
     ("src/code_mower/worker.py", "src/code_mower/worker.py", "core"),
+    ("src/code_mower/worker_drain.py", "src/code_mower/worker_drain.py", "core"),
     ("src/code_mower/app_create.py", "src/code_mower/app_create.py", "core"),
     ("src/code_mower/worker_service.py", "src/code_mower/worker_service.py", "core"),
     ("src/code_mower/self_update.py", "src/code_mower/self_update.py", "core"),
