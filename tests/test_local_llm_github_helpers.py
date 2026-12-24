@@ -38,6 +38,38 @@ class LocalLlmGitHubHelperTests(unittest.TestCase):
             per_page=100,
         )
 
+    def test_fetch_file_content_encodes_path_and_ref(self) -> None:
+        path = "a.py?ref=main&x="
+        meta = {"type": "file", "path": path, "encoding": "base64", "content": "aGk="}
+        with mock.patch.object(local_llm_audit_pr, "_gh_request", return_value=meta) as req:
+            content = local_llm_audit_pr.fetch_file_content(
+                "owner/repo", path, "abc123", token="ghs_token"
+            )
+
+        self.assertEqual(content, b"hi")
+        url = req.call_args.args[1]
+        self.assertEqual(url, "/repos/owner/repo/contents/a.py%3Fref%3Dmain%26x%3D?ref=abc123")
+
+    def test_fetch_file_content_encodes_hash_and_keeps_directories(self) -> None:
+        path = "src/a b#frag.py"
+        meta = {"type": "file", "path": path, "encoding": "base64", "content": ""}
+        with mock.patch.object(local_llm_audit_pr, "_gh_request", return_value=meta) as req:
+            local_llm_audit_pr.fetch_file_content("owner/repo", path, "x&y=z", token="t")
+
+        self.assertEqual(
+            req.call_args.args[1],
+            "/repos/owner/repo/contents/src/a%20b%23frag.py?ref=x%26y%3Dz",
+        )
+
+    def test_fetch_file_content_rejects_mismatched_response_path(self) -> None:
+        meta = {"type": "file", "path": "app.py", "encoding": "base64", "content": "aGk="}
+        with mock.patch.object(local_llm_audit_pr, "_gh_request", return_value=meta):
+            content = local_llm_audit_pr.fetch_file_content(
+                "owner/repo", "evil/../app.py", "abc123", token="t"
+            )
+
+        self.assertIsNone(content)
+
 
 if __name__ == "__main__":
     unittest.main()
