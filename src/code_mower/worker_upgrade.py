@@ -358,7 +358,7 @@ def _wait_draining_worker_ready(
     status_fn: Callable[..., dict[str, Any]], cp_url: str, token: str, *, wid: str, old_wid: str, new_wid: str,
     target_version: str, drain_resp: Mapping[str, Any], pre_upgrade_seen: Mapping[str, float],
     allow_insecure_localhost: bool, deadline: float, sleep: Callable[[float], Any], monotonic: Callable[[], float],
-) -> tuple[float | None, str | None, bool]:
+) -> tuple[float | None, float | None, str | None, bool]:
     """Wait while drain is active until upgraded worker reports a fresh idle heartbeat at target_version (and old_wid is offline if rotated)."""
     min_seen: float | None = pre_upgrade_seen.get(new_wid)
     max_old_seen: float | None = pre_upgrade_seen.get(old_wid)
@@ -366,7 +366,7 @@ def _wait_draining_worker_ready(
     last_err = f"upgraded worker {new_wid!r} did not report a fresh draining heartbeat at version {target_version} before resume"
     while True:
         if (rem := deadline - float(monotonic())) <= 0:
-            return None, last_err, False
+            return None, max_old_seen, last_err, False
         try:
             req_kw = {"timeout_seconds": min(worker_drain.DEFAULT_REQUEST_TIMEOUT_SECONDS, rem), "_deadline": deadline, "_monotonic": monotonic} if status_fn is worker_drain.fetch_worker_status else {}
             st = status_fn(cp_url, token, allow_insecure_localhost=allow_insecure_localhost, **req_kw)
@@ -374,12 +374,12 @@ def _wait_draining_worker_ready(
             last_err = str(exc)
         else:
             if float(monotonic()) > deadline:
-                return None, last_err, False
+                return None, max_old_seen, last_err, False
             markers = worker_drain._drain_markers(st.get("draining_workers")) if isinstance(st, Mapping) else None
             if not isinstance(st, Mapping) or markers is None:
                 last_err = "control-plane /worker/status returned invalid payload after worker restart"
             elif wid not in markers or not worker_drain._marker_matches(markers[wid], drain_resp):
-                return None, f"worker drain ({wid}) was cleared or replaced before post-restart verification completed", True
+                return None, max_old_seen, f"worker drain ({wid}) was cleared or replaced before post-restart verification completed", True
             else:
                 all_rows = [w for w in (st.get("workers") or ()) if isinstance(w, Mapping)]
                 old_row = next((w for w in all_rows if w.get("worker_id") == old_wid), None)
@@ -398,9 +398,9 @@ def _wait_draining_worker_ready(
                     min_seen = seen if min_seen is None else max(min_seen, seen)
                     need_barrier = False
                 elif min_seen is None or (seen is not None and seen > min_seen):
-                    return seen, None, False
+                    return seen, max_old_seen, None, False
         if (rem_s := deadline - float(monotonic())) <= 0:
-            return None, last_err, False
+            return None, max_old_seen, last_err, False
         sleep(min(worker_drain.DEFAULT_POLL_INTERVAL_SECONDS, rem_s))
 
 
@@ -468,7 +468,7 @@ def upgrade_worker_safely(
                     _record_tok(d_res)
                 if not isinstance(d_res, Mapping) or d_res.get("ok") is not True or d_res.get("drained") is not True or drain_token is None or (d_res.get("reason") is not None and d_res.get("reason") != drain_reason):
                     raise worker_drain.WorkerDrainError("worker drain did not complete cleanly")
-                if float(monotonic()) > drain_deadline:
+                if float(monotonic()) >= drain_deadline:
                     raise worker_drain.WorkerDrainError(f"drain_timeout ({valid_drain_timeout:g}s) exceeded during drain acquisition")
                 drain_out = {k: d_res[k] for k in ("ok", "worker_id", "draining", "drained", "in_flight_jobs", "waited", "polls", "elapsed_seconds") if k in d_res}
             except worker_drain.WorkerDrainConflictError as exc:
@@ -547,9 +547,11 @@ def upgrade_worker_safely(
                         else:
                             settle_deadline = float(monotonic()) + valid_settle_timeout
                             assert old_wid is not None and d_res is not None
-                            ready_seen, ready_err, lost_post = _wait_draining_worker_ready(eff_status_fn, norm_cp_url, clean_tok, wid=wid, old_wid=old_wid, new_wid=cand_wid, target_version=valid_ver, drain_resp=d_res, pre_upgrade_seen=pre_upgrade_seen, allow_insecure_localhost=eff_allow_loc, deadline=settle_deadline, sleep=sleep, monotonic=monotonic)
+                            ready_seen, obs_old_seen, ready_err, lost_post = _wait_draining_worker_ready(eff_status_fn, norm_cp_url, clean_tok, wid=wid, old_wid=old_wid, new_wid=cand_wid, target_version=valid_ver, drain_resp=d_res, pre_upgrade_seen=pre_upgrade_seen, allow_insecure_localhost=eff_allow_loc, deadline=settle_deadline, sleep=sleep, monotonic=monotonic)
                             if lost_post:
                                 drain_lost = True
+                            if obs_old_seen is not None:
+                                pre_upgrade_seen[old_wid] = max(pre_upgrade_seen.get(old_wid, obs_old_seen), obs_old_seen)
                             if ready_err is not None or ready_seen is None:
                                 u_err = _scrub(ready_err or "upgraded worker failed pre-resume draining verification", clean_tok, env_token, drain_token)
                                 upd_out, w_errors = {"ok": False, "status": "error", "error": u_err}, [*w_errors, f"self_update: {u_err}"]

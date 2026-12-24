@@ -245,6 +245,9 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
                 rot_ord.append("pre_resume_rotated_ready")
                 return _status_snap([_wrow("mac-1", "3.1.0", 101.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 115.0, draining=True, drained=True)], draining=d_mk, global_draining=True)
             if rot_p[0] == 6:
+                # Regressing old_wid timestamp (100.0 < 101.0 observed pre-resume) must NOT satisfy post-resume convergence!
+                return _status_snap([_wrow("mac-1", "3.1.0", 100.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 118.0)])
+            if rot_p[0] == 7:
                 return _status_snap([_wrow("mac-1", "3.1.0", 101.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 120.0)])
             return _status_snap([_wrow("mac-1", "3.1.0", 101.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 125.0)])
         res_rot = worker_upgrade.upgrade_worker_safely(
@@ -255,7 +258,7 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
             resume_fn=lambda *_a, **_kw: (rot_ord.append("resume"), {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0})[1],
             status_fn=_rot_st, sleep=lambda s: rot_now.__setitem__(0, rot_now[0] + s), monotonic=lambda: rot_now[0],
         )
-        self.assertEqual((res_rot["ok"], rot_ord), (True, ["old_still_online", "pre_resume_rotated_ready", "resume"]))
+        self.assertEqual((res_rot["ok"], rot_ord, rot_p[0]), (True, ["old_still_online", "pre_resume_rotated_ready", "resume"], 8))
 
         # Failed/timeout dicts, unverified restart/runtime, post-restart CP mismatch, missing/invalid post-restart worker_id, and rotated-ID collision all fail closed AND keep drain active.
         for bad_upd, exp_u, host_u in (({"ok": False, "error": "remote ssh timed out"}, "remote ssh timed out", "mac-mini.local"), (_upd_ok("mac-1", "3.2.0", restarted=False), "restart.restarted!=true", None), (_upd_ok("mac-1", "3.2.0", running=False), "runtime verification failed", None), (_upd_ok("mac-1", "3.2.0", auth_ready=False), "not auth-ready", None), (_upd_ok("mac-1", "3.2.0", cp_url="https://other.example.com"), "control-plane URL mismatch", None), (_upd_ok("", "3.2.0"), "valid post-restart worker_id", None), (_upd_ok("*", "3.2.0"), "valid post-restart worker_id", None), (_upd_ok("other-1", "3.2.0"), "already active on another worker", None)):
@@ -284,7 +287,17 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
             res_fp = worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", settle_timeout=5.0, worker_status_fn=lambda **_kw: _host_ok(ver="3.2.0"), drain_fn=lambda *_a, _sr=sr_p, **kw: (_sr.__setitem__(0, kw["reason"]), _dres("*", kw["reason"]))[1], worker_update_fn=lambda **_kw: _upd_ok("mac-1", "3.2.0"), resume_fn=lambda *_a, **_kw: self.fail("must not resume before draining heartbeat ready or after lost drain"), status_fn=_st_bp, sleep=lambda s, _c=clk_p: _c.__setitem__(0, _c[0] + s), monotonic=lambda _c=clk_p: _c[0])
             self.assertEqual((res_fp["ok"], expected_err in res_fp["error"], res_fp["resume"]["skipped"], bool(res_fp.get("drain_lost")), bool(res_fp.get("drain_retained"))), (False, True, True, exp_lost, exp_ret))
 
-        # Drain deadline is enforced across drain acquisition and post-drain host recheck.
+        # Drain deadline is enforced across drain acquisition (subtracting POST latency from wait budget) and post-drain host recheck.
+        clk_acq, acq_sr, acq_p = [0.0], [""], [0]
+        def _acq_st(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            acq_p[0] += 1
+            if acq_p[0] == 1:
+                return _status_snap([_wrow("mac-1", "3.1.0", 95.0)])
+            return _status_snap([{**_wrow("mac-1", "3.1.0", 96.0, draining=True), "in_flight_jobs": 1}], draining=[{"worker_id": "*", "reason": acq_sr[0], "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": DRAIN_ID}], global_draining=True)
+        with mock.patch.object(worker_drain, "request_worker_drain", side_effect=lambda *_a, **kw: (clk_acq.__setitem__(0, 4.0), acq_sr.__setitem__(0, kw["reason"]), _dres("*", kw["reason"], drained=False, in_flight=1))[2]), mock.patch.object(worker_drain, "fetch_worker_status", side_effect=_acq_st):
+            res_acq_to = worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", drain_timeout=5.0, worker_status_fn=lambda **_kw: _host_ok(), worker_update_fn=lambda **_kw: self.fail("must not update after drain_and_wait timeout"), resume_fn=lambda *_a, **_kw: {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 1}, sleep=lambda s: clk_acq.__setitem__(0, clk_acq[0] + s), monotonic=lambda: clk_acq[0])
+        self.assertEqual((res_acq_to["ok"], "timed out" in res_acq_to["error"], clk_acq[0] <= 5.0, res_acq_to["resume"]["ok"]), (False, True, True, True))
+
         clk_dl = [0.0]
         res_dl = worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", drain_timeout=5.0, worker_status_fn=lambda **_kw: (clk_dl.__setitem__(0, clk_dl[0] + 6.0), _host_ok())[1] if clk_dl[0] > 0 else _host_ok(), status_fn=lambda *_a, **_kw: _status_snap([_wrow("mac-1", "3.1.0", 95.0)]), drain_fn=lambda *_a, **kw: (clk_dl.__setitem__(0, 1.0), _dres("*", kw["reason"]))[1], worker_update_fn=lambda **_kw: self.fail("must not update after drain deadline exceeded"), resume_fn=lambda *_a, **_kw: {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0}, monotonic=lambda: clk_dl[0])
         self.assertEqual((res_dl["ok"], "drain_timeout" in res_dl["error"], res_dl["resume"]["ok"]), (False, True, True))
