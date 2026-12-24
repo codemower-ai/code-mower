@@ -125,9 +125,11 @@ class PrStewardBranchUpdateTests(unittest.TestCase):
             self.assertEqual((len(srv.update_calls), store.get_steward_branch_update(REPO, 18)), (6, (1, frozenset({SHA_A}))))
             srv.setup_pr(28, head_sha=SHA_A)
             rec_ambig = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
+            ambig_ops: list[int] = []
+            rec_ambig._reconcile_active_pr_ops = lambda snap, *a, **k: (ambig_ops.append(snap.pr_number), None)[1]  # type: ignore[method-assign]
             rec_ambig._client.update_pr_branch = lambda *a, **k: (_ for _ in ()).throw(GitHubAppAuthError("reset"))  # type: ignore[method-assign]
             rec_ambig.reconcile_pr(REPO, 28)
-            self.assertEqual(store.get_steward_branch_update(REPO, 28), (1, frozenset({SHA_A})))
+            self.assertEqual((store.get_steward_branch_update(REPO, 28), ambig_ops), ((1, frozenset({SHA_A})), []))
             # Prose mentioning CODE_MOWER_BUILDER_LINEAGE does NOT block branch update; parsed authority directive (even posted post-mint!) DOES!
             srv.setup_pr(31, head_sha=SHA_A)
             srv.comments[(REPO, 31)] = [{"id": 501, "body": "Just discussing `CODE_MOWER_BUILDER_LINEAGE` in prose.", "user": {"login": "random", "type": "User"}}]
@@ -155,11 +157,12 @@ class PrStewardBranchUpdateTests(unittest.TestCase):
             rec_ctrl._client.token_provider.mint_auto_merge_token = _mint_and_add_ctrl  # type: ignore[method-assign]
             snap37 = PullRequestSnapshot(repo=REPO, repo_id=101, pr_number=37, head_sha=SHA_A, state="open", draft=False, author="contributor", labels=("builder:cursor",), head_ref="cursor/steward-demo", base_ref="main", default_branch="main", updated_at="", changed_files=("src/app.py",), repo_policy=pol)
             self.assertEqual(rec_ctrl._reconcile_pr_steward_branch_update(snap37, confirmed37, repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0), ("drifted", None))
-            # Base SHA, draft, or label drift returns ("drifted", SHA_A) so stale PR ops never run!
+            # Base SHA, draft, label, or changed_files drift returns ("drifted", SHA_A) so stale PR ops never run!
             for pr_n, mut in (
                 (33, lambda p: p["base"].__setitem__("sha", SHA_B)),
                 (34, lambda p: p.__setitem__("draft", True)),
                 (35, lambda p: p.__setitem__("labels", [{"name": "builder:codex"}])),
+                (39, lambda p: p.__setitem__("changed_files", 2)),
             ):
                 srv.setup_pr(pr_n, head_sha=SHA_A)
                 srv.prs[(REPO, pr_n)]["base"]["sha"] = SHA_A

@@ -3799,6 +3799,8 @@ class Reconciler:
             return raw if policy_parity._FULL_SHA_RE.fullmatch(raw) else None
 
         snap_labels_norm = frozenset(str(lbl).strip().lower() for lbl in snapshot.labels if str(lbl).strip())
+        exp_base_sha = snapshot.base_sha or (str(confirmed_pr["base"].get("sha") or "").strip().lower() if isinstance(confirmed_pr.get("base"), Mapping) else "")
+        exp_files_cnt = snapshot.changed_files_count if snapshot.changed_files_count is not None else (confirmed_pr.get("changed_files") if type(confirmed_pr.get("changed_files")) is int else (len(snapshot.changed_files) if snapshot.changed_files is not None else None))
 
         def _pr_drifted(pr_obj: Mapping[str, Any] | None) -> bool:
             if not isinstance(pr_obj, Mapping):
@@ -3812,13 +3814,15 @@ class Reconciler:
             raw_lbls = pr_obj.get("labels")
             live_labels = frozenset(s.strip().lower() for it in raw_lbls if isinstance(s := (it.get("name") if isinstance(it, Mapping) else it), str) and s.strip()) if isinstance(raw_lbls, (list, tuple)) else None
             live_author = str(pr_obj["user"].get("login") or "").strip().lower() if isinstance(pr_obj.get("user"), Mapping) else ""
+            live_base_sha = str(lb.get("sha") or "").strip().lower()
+            files_drifted = (exp_files_cnt is not None and (type(pr_obj.get("changed_files")) is not int or pr_obj.get("changed_files") != exp_files_cnt)) or any(pr_obj.get(k) != confirmed_pr.get(k) for k in ("changed_files", "additions", "deletions", "commits") if k in confirmed_pr)
             return (
                 str(pr_obj.get("state") or "").lower() != "open" or bool(pr_obj.get("merged_at"))
-                or pr_obj.get("draft") is not False or _is_fork(pr_obj)
+                or pr_obj.get("draft") is not False or _is_fork(pr_obj) or files_drifted
                 or str(lh.get("sha") or "").strip().lower() != head_sha
                 or str(lh.get("ref") or "").strip() != snapshot.head_ref.strip()
                 or str(lb.get("ref") or "").strip() != snapshot.base_ref
-                or (bool(snapshot.base_sha) and str(lb.get("sha") or "").strip().lower() != snapshot.base_sha)
+                or policy_parity._FULL_SHA_RE.fullmatch(exp_base_sha) is None or live_base_sha != exp_base_sha
                 or (bool(snapshot.default_branch) and live_def != str(snapshot.default_branch).strip())
                 or live_labels != snap_labels_norm
                 or (bool(snapshot.author) and live_author != snapshot.author.strip().lower())
@@ -3885,27 +3889,35 @@ class Reconciler:
                 except GitHubAPIError as exc:
                     if not update_attempted or exc.status == 429:
                         _release(live_plan.expected_head_sha)
-                    elif exc.status in {404, 409, 422}:
-                        try:
-                            after_pr = self._client.get_pull_request(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)
-                        except _FATAL_AUTH_ERRORS:
-                            raise
-                        except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, ValueError):
-                            return "drifted", None
-                        if _pr_drifted(after_pr):
-                            return "drifted", _obs_sha(after_pr)
-                    elif exc.status != 403:
-                        return "drifted", None
-                    raise
+                        raise
+                    if exc.status == 403:
+                        raise
+                    try:
+                        after_pr = self._client.get_pull_request(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)
+                    except _FATAL_AUTH_ERRORS:
+                        raise
+                    except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, ValueError, OSError):
+                        return "ambiguous", None
+                    if _pr_drifted(after_pr):
+                        return "drifted", _obs_sha(after_pr)
+                    if exc.status in {404, 409, 422}:
+                        raise
+                    return "ambiguous", None
                 except _FATAL_AUTH_ERRORS:
                     if not update_attempted:
                         _release(live_plan.expected_head_sha)
                     raise
-                except (GitHubAppAuthError, PermissionProfileError, ValueError):
+                except (GitHubAppAuthError, PermissionProfileError, ValueError, OSError):
                     if not update_attempted:
                         _release(live_plan.expected_head_sha)
                         raise
-                    return "drifted", None
+                    try:
+                        after_pr = self._client.get_pull_request(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)
+                    except _FATAL_AUTH_ERRORS:
+                        raise
+                    except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, ValueError, OSError):
+                        return "ambiguous", None
+                    return ("drifted", _obs_sha(after_pr)) if _pr_drifted(after_pr) else ("ambiguous", None)
         except _FATAL_AUTH_ERRORS:
             raise
         except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, GateStateStoreError, sqlite3.Error, ValueError) as exc:
@@ -4836,7 +4848,7 @@ class Reconciler:
                                 return _HeadMoved(head_sha=steward_head or expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
                         if steward_upd == "drifted":
                             return _HeadMoved(head_sha=steward_head or expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
-                        branch_updated = steward_upd == "updated"
+                        branch_updated = steward_upd in {"updated", "ambiguous"}
                         if not branch_updated:
                             size_exceeded = "pr_size_exceeded" in verdict.reasons or (
                                 (sv := _pr_size_guardrail(snapshot, slug.split("/", 1)[0] if "/" in slug else "")) is not None
