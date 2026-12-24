@@ -110,14 +110,15 @@ class ThreatModelLoaderTests(unittest.TestCase):
             self.assertIsNone(threat_model.resolve_verified_pr_default_branch_sha(meta_rel, repo_root=repo, fetch_branch_head_sha=lambda _: (_ for _ in ()).throw(RuntimeError("net"))))
             self.assertIsNone(threat_model.load_trusted_threat_model(repo, verified_commit_sha="f" * 40))
 
-            fetched: list[tuple[str, ...]] = []
-            def fake_fetch(_root: Path, args: tuple[str, ...]) -> subprocess.CompletedProcess[bytes]:
-                if args[:1] == ("fetch",):
-                    fetched.append(tuple(args))
-                    return subprocess.CompletedProcess(["git", *args], 0, b"", b"")
+            fetched: list[list[str]] = []
+            def fake_pr_fetch(_rp: Path, args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                fetched.append(list(args))
+                return subprocess.CompletedProcess(["git", *args], 0, "", "")
+            def fake_git(_root: Path, args: tuple[str, ...]) -> subprocess.CompletedProcess[bytes]:
                 return subprocess.CompletedProcess(["git", *args], 0 if fetched else 1, b"commit\n" if fetched else b"", b"")
-            self.assertEqual(threat_model.resolve_verified_pr_default_branch_sha(meta_rel, repo_root=repo, fetch_branch_head_sha=lambda _: "a" * 40, run_git=fake_fetch), "a" * 40)
-            self.assertEqual(fetched, [("fetch", "--no-tags", "origin", "refs/heads/main")])
+            with mock.patch.object(threat_model, "_default_run_git", side_effect=fake_git), mock.patch.object(threat_model.pr_worktree, "run_git", side_effect=fake_pr_fetch):
+                self.assertEqual(threat_model.resolve_verified_pr_default_branch_sha(meta_rel, repo_root=repo, fetch_branch_head_sha=lambda _: "a" * 40), "a" * 40)
+            self.assertEqual(fetched, [["fetch", "--no-tags", "origin", "refs/heads/main"]])
 
             self.assertEqual(threat_model.load_trusted_threat_model(repo, trusted_git_ref=release_sha), "# Default Main\n")
             _git(repo, "symbolic-ref", "-d", "refs/remotes/origin/HEAD")
@@ -167,13 +168,19 @@ class ThreatModelSurfaceWiringTests(unittest.TestCase):
             with mock.patch.object(codex_audit_pr, "_resolve_executable_path", return_value="/usr/bin/codex"), mock.patch.object(
                 codex_audit_pr, "run_subprocess_with_progress", side_effect=fake_run
             ):
-                codex_audit_pr.run_codex_review(codex_audit_pr.AuditConfig(github_token="tok", repo_paths={"owner/repo": repo}, base_ref=base_sha), repo, "", threat_model_text="# Codex Threat Model\n")
-                oversized_cfg = codex_audit_pr.AuditConfig(github_token="tok", repo_paths={"owner/repo": repo}, base_ref=base_sha, max_diff_bytes=1, max_diff_hard_limit_bytes=1)
-                _, diag = codex_audit_pr.run_codex_review(oversized_cfg, repo, "", threat_model_text="# Codex Threat Model\n")
+                # Threat-model-only review preserves worktree access (no diff inlining) even on oversized diffs.
+                with mock.patch.object(codex_audit_pr, "_build_codex_wrapper_review_context", side_effect=AssertionError("must not inline diff")):
+                    codex_audit_pr.run_codex_review(codex_audit_pr.AuditConfig(github_token="tok", repo_paths={"owner/repo": repo}, base_ref=base_sha), repo, "", threat_model_text="# Codex Threat Model\n")
+                # Wrapper context + threat model injects threat model, and truncated wrapper falls back to checkout-inspecting prompt with threat model intact.
+                codex_audit_pr.run_codex_review(codex_audit_pr.AuditConfig(github_token="tok", repo_paths={"owner/repo": repo}, base_ref=base_sha), repo, "Plan context", threat_model_text="# Codex Threat Model\n")
+                trunc_cfg = codex_audit_pr.AuditConfig(github_token="tok", repo_paths={"owner/repo": repo}, base_ref=base_sha, max_diff_bytes=1, max_diff_hard_limit_bytes=1)
+                _, trunc_diag = codex_audit_pr.run_codex_review(trunc_cfg, repo, "Plan context", threat_model_text="# Codex Threat Model\n")
             self.assertNotIn("review", seen_cmds[0])
-            self.assertNotIn("review", seen_cmds[1])
-            self.assertNotIn(codex_audit_pr.CODEX_CONTEXT_OMISSION_DIAGNOSTIC_PREFIX, diag)
-            for prompt in (seen_prompts[0], seen_prompts[1], codex_audit_pr._codex_delta_review_prompt(base_ref=base_sha, trusted_context="", delta_prompt_section="## Prior", threat_model_text="# Codex Threat Model\n")):
+            self.assertNotIn("review", seen_cmds[2])
+            self.assertIn(f"read-only checkout `{repo}`", seen_prompts[0])
+            self.assertIn(f"read-only checkout `{repo}`", seen_prompts[2])
+            self.assertIn(codex_audit_pr.CODEX_CONTEXT_OMISSION_DIAGNOSTIC_PREFIX, trunc_diag)
+            for prompt in (seen_prompts[0], seen_prompts[1], seen_prompts[2], codex_audit_pr._codex_delta_review_prompt(base_ref=base_sha, trusted_context="", delta_prompt_section="## Prior", threat_model_text="# Codex Threat Model\n")):
                 self.assertIn("BEGIN TRUSTED REPOSITORY THREAT MODEL", prompt)
                 self.assertIn("# Codex Threat Model", prompt)
 

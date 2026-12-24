@@ -10,6 +10,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from .provider_runners import pr_worktree
 from .provider_runners.pr_worktree import is_safe_branch_ref
 
 THREAT_MODEL_REL_PATH = "docs/SECURITY.md"
@@ -48,7 +49,14 @@ def resolve_verified_pr_default_branch_sha(
     root, runner = Path(repo_root), (_default_run_git if run_git is None else run_git)
     if _verify_commit_object(root, norm, runner) is not None:
         return norm
-    runner(root, ("fetch", "--no-tags", "origin", f"refs/heads/{default_branch}"))
+    fetch_args = ("fetch", "--no-tags", "origin", f"refs/heads/{default_branch}")
+    if run_git is not None:
+        runner(root, fetch_args)
+    else:
+        try:
+            pr_worktree.run_git(root, list(fetch_args), check=False)
+        except Exception:  # noqa: BLE001 - fail closed if authenticated fetch errors.
+            return None
     return _verify_commit_object(root, norm, runner)
 
 

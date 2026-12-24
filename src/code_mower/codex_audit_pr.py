@@ -1608,7 +1608,7 @@ def run_codex_review(
             config.blocker_severities,
             code_mower_policy_profiles.coerce_optional_policy_profile(config.policy_profile),
         )
-        has_context = bool(trusted_context.strip() or config.private_evidence or delta_context_text.strip() or threat_model_text.strip())
+        has_context = bool(trusted_context.strip() or config.private_evidence or delta_context_text.strip())
         if delta_prompt_section.strip() and not config.private_evidence:
             command = _codex_exec_command(config, "--sandbox", "read-only", "--output-last-message", str(review_path), "-", skip_git_repo_check=True)
             cwd, env = tmp_dir, _build_subprocess_env(None, temp_dir=scratch_tmp)
@@ -1621,10 +1621,9 @@ def run_codex_review(
             if wrapper_context.was_truncated:
                 if config.private_evidence:
                     raise ContextError("private evidence cannot be omitted from the review")
-                context_omission_notice = (
-                    _codex_context_omission_notice(diff_bytes=wrapper_context.full_diff_bytes, hard_limit_bytes=wrapper_context.hard_limit_bytes)
-                    if (trusted_context.strip() or delta_context_text.strip())
-                    else ""
+                context_omission_notice = _codex_context_omission_notice(
+                    diff_bytes=wrapper_context.full_diff_bytes,
+                    hard_limit_bytes=wrapper_context.hard_limit_bytes,
                 )
             else:
                 command = _codex_exec_command(
