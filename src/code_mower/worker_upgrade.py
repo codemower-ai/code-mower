@@ -571,7 +571,7 @@ def upgrade_worker_safely(
                     d_res = drain_fn(norm_cp_url, clean_tok, **d_kw)
                 if isinstance(d_res, Mapping):
                     _record_tok(d_res)
-                if not isinstance(d_res, Mapping) or d_res.get("ok") is not True or d_res.get("draining") is not True or (not use_default_drain and d_res.get("drained") is not True) or drain_token is None or (d_res.get("reason") is not None and d_res.get("reason") != drain_reason):
+                if not isinstance(d_res, Mapping) or d_res.get("ok") is not True or d_res.get("draining") is not True or (not use_default_drain and d_res.get("drained") is not True) or drain_token is None or d_res.get("reason") != drain_reason or d_res.get("requested_by") != clean_requested_by or d_res.get("worker_id") != wid:
                     raise worker_drain.WorkerDrainError("worker drain did not complete cleanly")
                 if float(monotonic()) >= drain_deadline:
                     raise worker_drain.WorkerDrainError(f"drain_timeout ({valid_drain_timeout:g}s) exceeded during drain acquisition")
@@ -594,7 +594,9 @@ def upgrade_worker_safely(
                     if own_err is not None:
                         w_errors.append(f"drain: {_scrub(own_err, clean_tok, env_token, drain_token)}")
                     elif seen_map is not None:
-                        pre_upgrade_seen, pre_upgrade_online = seen_map, online_ids
+                        for k_w, v_s in seen_map.items():
+                            pre_upgrade_seen[k_w] = max(pre_upgrade_seen.get(k_w, v_s), v_s)
+                        pre_upgrade_online = pre_upgrade_online | online_ids
                         if drain_out is not None:
                             drain_out = {**drain_out, "drained": True, "in_flight_jobs": 0}
                 except (worker_drain.WorkerDrainError, ValueError, OSError, runners.RunnerError) as exc:

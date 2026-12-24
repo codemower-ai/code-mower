@@ -377,17 +377,21 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
                 return _status_snap([_wrow("mac-1", "3.1.0", 95.0)])
             if polls[0] == 2:
                 return _status_snap([_wrow("mac-1", "3.1.0", 0.5, draining=True, drained=True, active_jobs=1)], draining=d_mk, global_draining=True)
-            if polls[0] in (3, 4):
+            if polls[0] == 3:
+                return _status_snap([_wrow("mac-1", "3.1.0", 105.0, draining=True, drained=True)], draining=d_mk, global_draining=True)
+            if polls[0] == 4:
                 return _status_snap([_wrow("mac-1", "3.1.0", 100.0, draining=True, drained=True)], draining=d_mk, global_draining=True)
             if polls[0] == 5:
                 order.append("revalidate_drain")
                 return _status_snap([_wrow("mac-1", "3.1.0", 100.0, draining=True, drained=True)], draining=d_mk, global_draining=True)
             if polls[0] == 6:
-                return _status_snap([_wrow("mac-1", "3.2.0", 110.0, draining=True, drained=True)], draining=d_mk, global_draining=True)
+                return _status_snap([_wrow("mac-1", "3.2.0", 103.0, draining=True, drained=True)], draining=d_mk, global_draining=True)
             if polls[0] == 7:
+                return _status_snap([_wrow("mac-1", "3.2.0", 104.0, draining=True, drained=True)], draining=d_mk, global_draining=True)
+            if polls[0] == 8:
                 order.append("pre_resume_ready")
                 return _status_snap([_wrow("mac-1", "3.2.0", 112.0, draining=True, drained=True)], draining=d_mk, global_draining=True)
-            if polls[0] == 8:
+            if polls[0] == 9:
                 return _status_snap([_wrow("mac-1", "3.2.0", 115.0)])
             return _status_snap([_wrow("mac-1", "3.2.0", 120.0)])
 
@@ -399,7 +403,7 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
             resume_fn=lambda *_a, **kw: (order.append("resume"), self.assertEqual((kw["expected_drain_token"], kw["expected_reason"]), (DRAIN_TOKEN, seen_reason[0])), {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0})[2],
             status_fn=_status, sleep=lambda s: now.__setitem__(0, now[0] + s), monotonic=lambda: now[0],
         )
-        self.assertEqual((res["ok"], order, polls[0]), (True, ["preflight_status", "drain", "revalidate_drain", "update", "pre_resume_ready", "resume"], 9))
+        self.assertEqual((res["ok"], order, polls[0]), (True, ["preflight_status", "drain", "revalidate_drain", "update", "pre_resume_ready", "resume"], 10))
         for secret in (SECRET_TOKEN, DRAIN_TOKEN):
             self.assertNotIn(secret, json.dumps(res))
 
@@ -559,6 +563,16 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
             resume_fn=lambda *_a, **kw: (oa_res.append(kw["expected_drain_token"]), {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 1})[1],
         )
         self.assertEqual((res_oa["ok"], oa_res, res_oa["resume"]["ok"]), (False, [DRAIN_TOKEN], True))
+        # Injected drain_fn returning a mismatched requested_by owner fails closed before update.
+        own_res: list[str] = []
+        res_own = worker_upgrade.upgrade_worker_safely(
+            cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0",
+            worker_status_fn=lambda **_kw: _host_ok(), status_fn=ok_st,
+            drain_fn=lambda *_a, **kw: {**_dres("*", kw["reason"]), "requested_by": "other-op"},
+            worker_update_fn=lambda **_kw: self.fail("must not update with mismatched drain owner"),
+            resume_fn=lambda *_a, **kw: (own_res.append(kw["expected_drain_token"]), {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0})[1],
+        )
+        self.assertEqual((res_own["ok"], "did not complete cleanly" in res_own["error"], own_res), (False, True, [DRAIN_TOKEN]))
 
 
 if __name__ == "__main__":
