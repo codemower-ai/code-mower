@@ -647,6 +647,7 @@ class PullRequestSnapshot:
     actions_read_enabled: bool = False
     owner_approved: bool = False
     invalid_gate_override_reason: str | None = None
+    gate_override_label: str = DEFAULT_GATE_OVERRIDE_LABEL
     verified_check_workflows: Mapping[tuple[int, int], str] = field(default_factory=dict)
     verified_housekeeping_passing_workflows: Mapping[int, int | None] = field(default_factory=dict)
     verified_non_housekeeping_workflows: Mapping[int, int | None] = field(default_factory=dict)
@@ -1537,7 +1538,7 @@ def default_metadata_gate_evaluator(
     )
 
 
-def _pr_size_guardrail(snapshot: PullRequestSnapshot, owner_approval_labels: frozenset[str], repo_owner: str) -> GateVerdict | None:
+def _pr_size_guardrail(snapshot: PullRequestSnapshot, repo_owner: str) -> GateVerdict | None:
     policy = snapshot.repo_policy
     if policy is None or (policy.max_pr_lines is None and policy.max_pr_files is None):
         return None
@@ -1561,8 +1562,8 @@ def _pr_size_guardrail(snapshot: PullRequestSnapshot, owner_approval_labels: fro
     if all(limit is None or (count is not None and count <= limit) for count, limit, _, _ in limits):
         return None
     if not snapshot.owner_changes_requested and not snapshot.invalid_gate_override_reason:
-        override = any(lbl.strip().lower() == DEFAULT_GATE_OVERRIDE_LABEL for lbl in snapshot.labels)
-        if (snapshot.owner_approved and override) or (owner_approval_labels and set(snapshot.labels) & owner_approval_labels):
+        override_label = snapshot.gate_override_label.strip().lower()
+        if snapshot.owner_approved and override_label and any(lbl.strip().lower() == override_label for lbl in snapshot.labels):
             return None
         owners = policy_parity.merge_decision_authorities(policy.owner_logins, snapshot.owner_logins)
         if policy_parity.has_exact_head_pr_size_waiver(
@@ -1619,7 +1620,7 @@ def _evaluate_metadata_gate_core(
     if snapshot.repo_policy is not None and snapshot.repo_policy.policy_error and not snapshot.invalid_gate_override_reason:
         return GateVerdict(repo=snapshot.repo, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, state="pending", description=f"Default-branch code-mower.yml policy unavailable ({snapshot.repo_policy.policy_error})."[:140], reasons=(snapshot.repo_policy.policy_error,))
     repo_owner = snapshot.repo.split("/", 1)[0].lower() if "/" in snapshot.repo else ""
-    size_verdict = _pr_size_guardrail(snapshot, owner_approval_labels, repo_owner)
+    size_verdict = _pr_size_guardrail(snapshot, repo_owner)
     if size_verdict and (not snapshot.invalid_gate_override_reason or "pr_size_exceeded" in size_verdict.reasons):
         return size_verdict
     if snapshot.invalid_gate_override_reason:
@@ -3505,6 +3506,7 @@ class Reconciler:
             owner_approved=owner_approved,
             reviews=tuple(reviews) if eff_owners else None,
             invalid_gate_override_reason=invalid_gate_override_reason,
+            gate_override_label=self._gate_override_label,
             verified_check_workflows=verified_check_workflows,
             verified_housekeeping_passing_workflows=verified_housekeeping_passing_workflows,
             verified_non_housekeeping_workflows=verified_non_housekeeping_workflows,
@@ -4298,7 +4300,7 @@ class Reconciler:
                             and self._client.token_provider.config.profile.name == profile.name
                             and publish_context == GATE_STATUS_CONTEXT and not self._client.token_provider.is_halted_for(repo=slug)):
                         size_exceeded = "pr_size_exceeded" in verdict.reasons or (
-                            (sv := _pr_size_guardrail(snapshot, frozenset(), slug.split("/", 1)[0] if "/" in slug else "")) is not None
+                            (sv := _pr_size_guardrail(snapshot, slug.split("/", 1)[0] if "/" in slug else "")) is not None
                             and "pr_size_exceeded" in sv.reasons
                         )
                         graduated = "p2_round_limit_graduated" in verdict.reasons or (bool(grad_written) and verdict.state == "pending" and verdict.reasons == ("p2_cap_followup_logging_required",))
