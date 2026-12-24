@@ -3763,17 +3763,14 @@ class Reconciler:
                                 update_attempted = True
                                 self._client.update_pr_branch(slug, pr_number, expected_head_sha=live_plan.expected_head_sha, token_override=tok)
                                 branch_updated = True
-                        except _FATAL_AUTH_ERRORS:
-                            _release(live_plan.expected_head_sha)
-                            raise
                         except (RateLimitExceededError, GitHubAppRateLimitError):
                             _release(live_plan.expected_head_sha)
                             raise
                         except GitHubAPIError as exc:
                             if not update_attempted or exc.status == 429: _release(live_plan.expected_head_sha)  # noqa: E701
                             raise
-                        except (GitHubAppAuthError, PermissionProfileError, ValueError):
-                            _release(live_plan.expected_head_sha)
+                        except (*_FATAL_AUTH_ERRORS, GitHubAppAuthError, PermissionProfileError, ValueError):
+                            if not update_attempted: _release(live_plan.expected_head_sha)  # noqa: E701
                             raise
                 except _FATAL_AUTH_ERRORS: raise  # noqa: E701
                 except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, GateStateStoreError, sqlite3.Error, ValueError) as exc:
@@ -3793,14 +3790,15 @@ class Reconciler:
                     continue
                 status, conc = str(run.get("status") or "").lower(), str(run.get("conclusion") or "").lower()
                 if status in NON_TERMINAL_CHECK_STATUSES or status != "completed": pend = True  # noqa: E701
-                elif conc in FAILING_CHECK_CONCLUSIONS: fail_list.append({"name": name or "check", "conclusion": conc, "html_url": str(run.get("html_url") or ""), "details_url": str(run.get("details_url") or "")})  # noqa: E701
+                elif conc in steward.ALLOWED_FAILURE_CONCLUSIONS: fail_list.append({"name": name or "check", "conclusion": conc, "html_url": str(run.get("html_url") or ""), "details_url": str(run.get("details_url") or "")})  # noqa: E701
                 elif conc in PASSING_CHECK_CONCLUSIONS and not (app_slug == "github-actions" and _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(name.lower()) is not None and run_id not in snapshot.verified_non_housekeeping_workflows): passed = True  # noqa: E701
                 elif conc not in PASSING_CHECK_CONCLUSIONS: pend = True  # noqa: E701
             seen_ctx: set[str] = set()
             for st in statuses:
                 ctx = str(st.get("context") or "").strip()
-                if _is_internal_code_mower_check(ctx, is_check_run=False) or ctx in seen_ctx: continue  # noqa: E701
-                seen_ctx.add(ctx); state = str(st.get("state") or "").lower()  # noqa: E702
+                ctx_key = ctx.lower()
+                if _is_internal_code_mower_check(ctx, is_check_run=False) or ctx_key in seen_ctx: continue  # noqa: E701
+                seen_ctx.add(ctx_key); state = str(st.get("state") or "").lower()  # noqa: E702
                 if state in {"failure", "error"}: fail_list.append({"name": ctx or "status", "conclusion": state, "html_url": str(st.get("target_url") or "")})  # noqa: E701
                 elif state == "success": passed = True  # noqa: E701
                 else: pend = True  # noqa: E701

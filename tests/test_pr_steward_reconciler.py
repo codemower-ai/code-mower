@@ -7,7 +7,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any
 
-from code_mower.github_app import GateVerdict, GitHubAppClient, InstallationToken, InstallationTokenProvider, PermissionProfileError, PullRequestSnapshot, RawHttpResponse, Reconciler, policy_parity, steward
+from code_mower.github_app import GateVerdict, GitHubAppAuthError, GitHubAppClient, InstallationToken, InstallationTokenProvider, PermissionProfileError, PullRequestSnapshot, RawHttpResponse, Reconciler, policy_parity, steward
 from code_mower.github_app.state_store import GateStateStore
 from tests.test_github_app import FakeGitHubServer, _dummy_signer, _json_response, _make_config, _token_response
 
@@ -195,6 +195,18 @@ class PrStewardReconcilerTests(unittest.TestCase):
             srv.setup_pr(25, head_sha=SHA_A)
             Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=None).reconcile_pr(REPO, 25)  # No durable store -> auto-update fails closed!
             self.assertEqual(len(srv.update_calls), before_u)
+            # Ambiguous transport error during update_pr_branch preserves the reservation (never burns double updates)!
+            srv.setup_pr(28, head_sha=SHA_A)
+            rec_ambig = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
+            rec_ambig._client.update_pr_branch = lambda *a, **k: (_ for _ in ()).throw(GitHubAppAuthError("connection reset"))  # type: ignore[method-assign]
+            rec_ambig.reconcile_pr(REPO, 28)
+            self.assertEqual(store.get_steward_branch_update(REPO, 28), (1, frozenset({SHA_A})))
+            # Commit status contexts deduplicate case-insensitively (newer "CI/Lint" success masks older "ci/lint" failure)!
+            srv.setup_pr(29, head_sha=SHA_A, checks=[])
+            srv.statuses[(REPO, SHA_A)] = [{"context": "CI/Lint", "state": "success"}, {"context": "ci/lint", "state": "failure"}]
+            before_c29 = len(srv.posted_comments)
+            rec_restarted.reconcile_pr(REPO, 29)
+            self.assertEqual(len(srv.posted_comments), before_c29)
 
 
 if __name__ == "__main__":
