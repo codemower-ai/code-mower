@@ -378,6 +378,11 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
             obs_dl.fetch_status(GATE_URL, SECRET_TOKEN, timeout_seconds=10.0, _deadline=12.0)
         self.assertEqual([(k["timeout_seconds"], k["_deadline"]) for k in seen_kw], [(4.0, 14.0), (1.5, 14.0), (2.0, 12.0)])
         self.assertEqual(obs_dl.seen["mac-1"], 120.0)
+        # Wrapped custom status_fn also enforces observer.deadline before and after returning.
+        late_clk = [10.0]
+        obs_cust = worker_upgrade._UpgradeStatusObserver(status_fn=lambda *_a, **_k: (late_clk.__setitem__(0, 15.0), _status_snap([_wrow("mac-1", "3.1.0", 999.0)]))[1], monotonic=lambda: late_clk[0], deadline=14.0)
+        self.assertRaisesRegex(worker_drain.WorkerDrainError, "drain_timeout exceeded", obs_cust.fetch_status, GATE_URL, SECRET_TOKEN)
+        self.assertEqual(obs_cust.seen, {})
 
     def test_acquire_verified_drain_validation_token_preservation_and_regressions(self) -> None:
         tok = f"drain-test-tok-{'0' * 16}"
@@ -476,11 +481,13 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         )
         self.assertEqual((s_bad_post.drain_lost, "invalid payload during post-drain host check" in str(s_bad_post.error)), (False, True))
         # Deadline expiring right after final _verify_idle fails closed on session.
-        fin_calls = [0]
-        def _fin_mono() -> float:
-            fin_calls[0] += 1
-            return 10.0 if fin_calls[0] >= 12 else 0.0
-        s_fin_to, _ = _run_acq(drain_fn=lambda *_a, **_k: d_ok, drain_deadline=10.0, monotonic=_fin_mono)
+        fin_t, fin_n = [0.0], [0]
+        def _fin_st(*_a: Any, **_k: Any) -> dict[str, Any]:
+            fin_n[0] += 1
+            if fin_n[0] == 3:
+                fin_t[0] = 10.0
+            return _status_snap([_wrow("mac-1", "3.1.0", 100.0, draining=True, drained=True)], draining=d_mk, global_draining=True)
+        s_fin_to, _ = _run_acq(drain_fn=lambda *_a, **_k: d_ok, status_fn=_fin_st, drain_deadline=10.0, monotonic=lambda: fin_t[0])
         self.assertEqual((s_fin_to.drain_token, "exceeded after final drain verification" in str(s_fin_to.error)), (tok, True))
 
 

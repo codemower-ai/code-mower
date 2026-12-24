@@ -556,21 +556,24 @@ class _UpgradeStatusObserver:
                 self._record_heartbeat(wid, ws_seen)
 
     def fetch_status(self, url: str, tok: str, **kw: Any) -> dict[str, Any]:
+        eff_dl: float | None = None
+        eff_mono = kw.get("_monotonic", self.monotonic)
         if self.deadline is not None:
-            if (valid_dl := _finite_float(self.deadline)) is None:
+            if (eff_dl := _finite_float(self.deadline)) is None:
                 raise worker_drain.WorkerDrainError("invalid non-finite deadline")
+            if (raw_cdl := kw.get("_deadline")) is not None:
+                if (caller_dl := _finite_float(raw_cdl)) is None:
+                    raise worker_drain.WorkerDrainError("invalid non-finite deadline")
+                eff_dl = min(eff_dl, caller_dl)
+            if (rem_o := eff_dl - float(eff_mono())) <= 0:
+                raise worker_drain.WorkerDrainError("drain_timeout exceeded")
             if self.status_fn is worker_drain.fetch_worker_status:
-                eff_mono = kw.get("_monotonic", self.monotonic)
-                if (raw_cdl := kw.get("_deadline")) is not None:
-                    if (caller_dl := _finite_float(raw_cdl)) is None:
-                        raise worker_drain.WorkerDrainError("invalid non-finite deadline")
-                    valid_dl = min(valid_dl, caller_dl)
-                if (rem_o := valid_dl - float(eff_mono())) <= 0:
-                    raise worker_drain.WorkerDrainError("drain_timeout exceeded")
                 raw_to = kw.get("timeout_seconds")
                 base_to = worker_drain.DEFAULT_REQUEST_TIMEOUT_SECONDS if raw_to is None else worker_drain._validate_timeout(raw_to, "timeout_seconds", allow_zero=False, max_value=worker_drain.MAX_TIMEOUT_SECONDS)
-                kw = {**kw, "timeout_seconds": min(base_to, rem_o), "_deadline": valid_dl, "_monotonic": eff_mono}
+                kw = {**kw, "timeout_seconds": min(base_to, rem_o), "_deadline": eff_dl, "_monotonic": eff_mono}
         st = self.status_fn(url, tok, **kw)
+        if eff_dl is not None and float(eff_mono()) > eff_dl:
+            raise worker_drain.WorkerDrainError("drain_timeout exceeded")
         self.observe_status(st)
         return st
 
