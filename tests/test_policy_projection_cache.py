@@ -170,6 +170,9 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
             self.assertEqual(stale_cloud_pol.gate_publisher, "cloud_app")
             store.upsert_repo_policy(REPO, gha_proj, updated_by=cur_actor, now=server.clock())
             self.assertEqual((rec_db._effective_publish_context(REPO, GATE_STATUS_CONTEXT, stale_cloud_pol), rec_db._effective_publish_context(REPO, GATE_STATUS_CONTEXT, policy_parity.RepoPolicy(policy_error="repo_policy_read_forbidden"))), (None, None))
+            # Even after a concurrent refresh clears _stale_version_policy_repos, a caller's older stale_cloud_pol is revalidated against current memory.
+            self.assertNotIn(REPO, rec_db._stale_version_policy_repos)
+            self.assertIsNone(rec_db._effective_publish_context(REPO, GATE_STATUS_CONTEXT, stale_cloud_pol))
 
             store.upsert_repo_policy(REPO, docs_proj, updated_by=f"github_api_auto_read:v1:{tag}", now=server.clock())
             rec_err = Reconciler(cli_on, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=300.0)
@@ -224,6 +227,8 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
             with mock.patch.object(store, "upsert_repo_policy", side_effect=GateStateStoreError("busy")), mock.patch.object(store, "get_repo_policy", side_effect=[v1_row, GateStateStoreError("busy"), GateStateStoreError("busy")]):
                 rw_res = rec_rw._resolve_repo_policy(REPO, default_branch="main", repo_private=True)
                 self.assertEqual((rw_res.policy_error, rw_res.gate_publisher, rec_rw._effective_publish_context(REPO, GATE_STATUS_CONTEXT, None)), (None, "actions", None))
+            # After SQLite recovers with the older stale v1 cloud_app row, the freshly fetched actions restriction still holds.
+            self.assertEqual((rec_rw.get_repo_policy(REPO).gate_publisher, rec_rw._effective_publish_context(REPO, GATE_STATUS_CONTEXT, None)), ("actions", None))
             server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_WITH_DOCS, sha=BLOB_1)
 
             # get_repo_policy with stale cached default_branch drops memory without deleting a shared SQLite row.
