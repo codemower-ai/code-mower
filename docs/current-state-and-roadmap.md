@@ -22,13 +22,20 @@ dry-run-first.
 
 ## Current Source And Published Baseline
 
-This source defines Code Mower `v3.0.0`, with package spec
-`code-mower==3.0.0`. Confirm the release tag on GitHub Releases and the package
+This source defines Code Mower `v3.1.0`, with package spec
+`code-mower==3.1.0`. Confirm the release tag on GitHub Releases and the package
 version on the selected index before using an index install command; source
 version and publication state are separate facts.
 
 <!-- code-mower:historical:start -->
 The previous published baseline is
+[v3.0.0](https://github.com/codemower-ai/code-mower/releases/tag/v3.0.0)
+(`5595e4834bc645610baf453c5bd006cb0f15c9c5`,
+[PR #1464](https://github.com/codemower-ai/code-mower/pull/1464), closed
+[Epic #1441](https://github.com/codemower-ai/code-mower/issues/1441); see
+[release notes](v300-release-notes.md),
+[qualification contract](v300-qualification.md), and
+[publication runbook](v300-release-runbook.md)), building on
 [v2.3.0](https://github.com/codemower-ai/code-mower/releases/tag/v2.3.0)
 (`aea8b50ba927c4b745de4bbc84c778c7231fae54`,
 [PR #1438](https://github.com/codemower-ai/code-mower/pull/1438), published on
@@ -47,7 +54,7 @@ and [v2.0.0](https://github.com/codemower-ai/code-mower/releases/tag/v2.0.0)
 [Epic #1160](https://github.com/codemower-ai/code-mower/issues/1160)).
 <!-- code-mower:historical:end -->
 
-Live `v3.0.0` deployment posture ([v3.0.0](https://github.com/codemower-ai/code-mower/releases/tag/v3.0.0),
+Live published deployment posture (prior published baseline `v3.0.0`,
 `5595e4834bc645610baf453c5bd006cb0f15c9c5`,
 [PR #1464](https://github.com/codemower-ai/code-mower/pull/1464), closed
 [Epic #1441](https://github.com/codemower-ai/code-mower/issues/1441)):

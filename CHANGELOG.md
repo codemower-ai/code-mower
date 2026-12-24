@@ -7,6 +7,36 @@ later entries are regular releases.
 
 ## Unreleased
 
+## 3.1.0 — Rolling PR Comment Findings Mirror, Worker Drain Control Plane, v2-First CLI/Doctor, Docs-Only Policy, and Zero-Drift Contracts
+
+Code Mower 3.1.0 hardens Pure Cloud Gate operations, simplifies the CLI and
+`doctor` for `.code-mower/policy.yml`, mirrors sanitized blocked findings into
+rolling PR comments for hosted agents without `checks: read`, and adds
+zero-drift CI/doc contracts. See [release notes](docs/v310-release-notes.md)
+and [qualification contract](docs/v310-qualification.md) for all 11 merges
+since v3.0.0 (Ref #1467).
+
+- **Cloud Gate visibility & control-plane worker drain:** Added rolling PR
+  comment mirror (`<!-- CODE_MOWER_BLOCKED_FINDINGS:<lane> -->`) for sanitized
+  blocked findings when `publication.include_structured_findings: true`,
+  auto-updating to `RESOLVED` on `PASS` (#1476); added durable
+  `POST /worker/drain`, `POST /worker/resume`, atomic zero-TOCTOU claim checks,
+  and `GET /worker/status` drain/in-flight telemetry (#1468).
+- **v2-first CLI, `doctor`, and docs-only policy:** Promoted `app` and `worker`
+  to core `--help`, enabled native `.code-mower/policy.yml` support in `doctor`
+  and `controller`, suppressed legacy v0.5–v1.x `doctor` flags, and removed
+  stale `init --easy` hints (#1470); added opt-in
+  `blocking.docs_only_severities` with fail-closed `git diff --raw -z`
+  enforcement across `worker`, `codex`, `claude`, `antigravity`, and `preflight`
+  (#1469).
+- **Zero-drift contracts, P2 polish, and security hardening:** Added CI test-ref
+  and canonical doc CLI parser contract tests (#1475), reconciled 13 active docs
+  and fixed `ci.yml`'s docs-only fast path (#1466), resolved graduated P2 items
+  across `app_create`, `doctor_fleet`, and `render_release` (#1471, closing
+  #1446 and #1461), enabled repo Cloud Gate squash auto-merge (#1465), and
+  hardened size-guardrail override labels (#1480), context-pack symlink writes
+  (#1479), and `local_llm` API path percent-encoding (#1481).
+
 ## 3.0.0 — Pure Cloud Gate, 1-Click App Setup, Check Run Parity, Auto-Filed P2 Issues, and Legacy v1 Retirement
 
 Code Mower 3.0.0 completes Pure Cloud Gate (`.code-mower/policy.yml` + Hosted
