@@ -326,8 +326,12 @@ def _lstat_or_none(path: Path) -> os.stat_result | None:
         return None
 
 
-def _prepare_output_dir(output_dir: Path, untrusted_roots: Iterable[Path]) -> None:
-    """Create ``output_dir`` without following symlinks planted under an untrusted root."""
+def _prepare_output_dir(output_dir: Path, untrusted_roots: Iterable[Path]) -> Path:
+    """Create ``output_dir`` without following symlinks planted under an untrusted root.
+
+    Returns the lexically normalized absolute directory that was checked; all
+    writes must go through it so ``..`` never re-enters an unchecked symlink.
+    """
 
     roots = [root.resolve() for root in untrusted_roots]
     absolute = Path(os.path.abspath(output_dir))
@@ -345,6 +349,7 @@ def _prepare_output_dir(output_dir: Path, untrusted_roots: Iterable[Path]) -> No
             continue
         if not stat.S_ISDIR(st.st_mode):
             raise ValueError(f"context pack output path is not a directory: {current}")
+    return absolute
 
 
 def _write_output_file(output_dir: Path, relative_path: PurePosixPath, data: bytes) -> None:
@@ -409,7 +414,9 @@ def materialize_context_pack_plan(
     }
     if not default_repo and len(non_default_plan_file_repos) == 1:
         resolved_repo_roots.setdefault(next(iter(non_default_plan_file_repos)), repo_root)
-    _prepare_output_dir(output_dir, [Path.cwd(), *resolved_repo_roots.values()])
+    safe_output_dir = _prepare_output_dir(
+        output_dir, [Path.cwd(), repo_root, *resolved_repo_roots.values()]
+    )
     warnings = list(plan.get("warnings", [])) if isinstance(plan.get("warnings"), list) else []
     materialized_packs: list[dict[str, Any]] = []
 
@@ -504,7 +511,7 @@ def materialize_context_pack_plan(
             else:
                 artifact_relative_path = PurePosixPath(pack_id) / relative_artifact_path
             artifact_path = output_dir / artifact_relative_path
-            _write_output_file(output_dir, artifact_relative_path, data)
+            _write_output_file(safe_output_dir, artifact_relative_path, data)
             materialized_entry = {
                 "path": relative_path,
                 "exists": True,
@@ -545,7 +552,7 @@ def materialize_context_pack_plan(
     }
     manifest_path = output_dir / "context-pack-manifest.json"
     _write_output_file(
-        output_dir,
+        safe_output_dir,
         PurePosixPath(manifest_path.name),
         (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"),
     )
