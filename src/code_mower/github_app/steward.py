@@ -15,7 +15,7 @@ MAX_STEWARD_CI_COMMENT_CHARS, MAX_CHECK_NAME_CHARS, MAX_URL_CHARS = 8192, 120, 5
 
 _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 ALLOWED_FAILURE_CONCLUSIONS = frozenset({"failure", "timed_out", "action_required", "cancelled", "startup_failure", "stale", "error"})
-_SAFE_MENTION_RE = re.compile(r"^@[A-Za-z0-9][A-Za-z0-9._-]{0,62}(?:\[bot\])?$")
+_SAFE_MENTION_RE = re.compile(r"^@[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}\Z")
 _FORBIDDEN_DIRECTIVE_RE = re.compile(r"(?i)CODE_MOWER_(?:DECISION|AUDIT_VERDICT|BUILDER)\b")
 _SAFE_GH_CHECK_PATH_RE = re.compile(r"^/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/(?:actions/runs/[1-9][0-9]*(?:/job/[1-9][0-9]*)?|runs/[1-9][0-9]*|checks/[1-9][0-9]*|commit/[0-9a-fA-F]{40}(?:/checks)?)$")
 _TABLE_META_RE = re.compile(r"[|`\[\]<>]+")
@@ -72,11 +72,14 @@ def format_steward_ci_comment(
     if resolved:
         return f"### Code Mower PR Steward — CI Green ({short})\n\nAll CI checks on PR #{pr_number} (`{short}`) are now passing.{footer}"
     prefix = f"{m} — " if (m := _sanitize_mention(builder_mention)) else ""
-    rows_set = {
-        (_sanitize_check_name(it.get("name") or it.get("context")), raw_c if (raw_c := str(it.get("conclusion") or it.get("state") or "").strip().lower()) in ALLOWED_FAILURE_CONCLUSIONS else "failed", f"[details]({u})" if (u := next((s for k in ("html_url", "details_url", "target_url") if (s := _sanitize_github_url(it.get(k)))), None)) else "—")
+    ordered = sorted(
+        (
+            _sanitize_check_name(it.get("name") or it.get("context")),
+            raw_c if (raw_c := str(it.get("conclusion") or it.get("state") or "").strip().lower()) in ALLOWED_FAILURE_CONCLUSIONS else "failed",
+            f"[details]({u})" if (u := next((s for k in ("html_url", "details_url", "target_url") if (s := _sanitize_github_url(it.get(k)))), None)) else "—",
+        )
         for it in failing_checks if isinstance(it, Mapping)
-    }
-    ordered = sorted(rows_set) or [("(failing check)", "failure", "—")]
+    ) or [("(failing check)", "failure", "—")]
     lines = [f"### Code Mower PR Steward — CI Failure ({short})\n\n{prefix}CI failed on PR #{pr_number} (`{short}`). Fix the failing checks below and push an update.\n\n| Check | Conclusion | Link |\n| --- | --- | --- |"]
     included = 0
     for idx, (name, conc, link) in enumerate(ordered):
