@@ -11,13 +11,14 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import tempfile
 import time
 import unittest
 from unittest.mock import Mock, patch
 from urllib import error as url_error, parse as url_parse
 
-from code_mower import cli, doctor, doctor_fleet
+from code_mower import cli, doctor, doctor_fleet, worker, worker_service
 from code_mower.doctor_checks.models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_WARN
 
 SHA_LATEST, SHA_OLD, SHA_MERGE = "a" * 40, "b" * 40, "c" * 40
@@ -1151,6 +1152,62 @@ class DoctorFleetTests(unittest.TestCase):
         self.assertFalse(doctor_fleet._workflow_has_cm_invocation(_wf("echo $((" + "(" * 10000 + "1" + ")" * 10000 + "))")))
         self.assertFalse(doctor_fleet._workflow_has_cm_invocation(_wf("echo " + "a" * 20000 + " (" * 2000)))
         self.assertLess(time.monotonic() - t0, 0.5)
+
+    def test_worker_host_isolation_and_ssh_token_sanitization(self) -> None:
+        secret = "cmw-doctor-secret-999"
+        seen_envs: list[object] = []
+
+        def _fake_sub(cmd: object, *_a: object, **kw: object) -> subprocess.CompletedProcess[str]:
+            seen_envs.append(kw.get("env"))
+            is_smoke = isinstance(cmd, list) and any("smoke" in str(x) for x in cmd)
+            payload = {"schema_version": worker_service.SCHEMA_VERSION, "action": "smoke", "host": "mac-mini.local", "ok": True, "checks": [{"provider": "codex", "ok": True, "status": "ok"}]} if is_smoke else {"schema_version": worker_service.SCHEMA_VERSION, "action": "service.status", "host": "mac-mini.local", "ok": True, "healthy": True, "running": True, "version": "3.2.0"}
+            return subprocess.CompletedProcess(["ssh"], 0, stdout=json.dumps(payload), stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            with self.assertRaisesRegex(ValueError, "worker_host must not be empty"):
+                doctor_fleet.run_fleet_doctor(fleet_repos=[], worker_host="  ", target_version="3.2.0", offline=True, rules_check_fn=_OK_RULES, env={"HOME": str(home)}, home=home)
+
+            with patch.object(subprocess, "run", side_effect=_fake_sub):
+                rep = doctor_fleet.run_fleet_doctor(
+                    fleet_repos=[], cloud_gate_url="https://gate.example.com", worker_host="mac-mini.local",
+                    target_version="3.2.0", skip_smoke=False, env={"HOME": str(home), worker.WORKER_TOKEN_ENV_KEY: secret}, home=home,
+                    rules_check_fn=_OK_RULES, gh_api=lambda *_a, **_kw: (None, 404, None),
+                    runner_status_fn=lambda *_a, **_kw: self.fail("worker_host must not trigger legacy runners probe"),
+                    http_probe=lambda _u, _t: (200, json.dumps({"schema": doctor_fleet.CLOUD_GATE_HEALTH_SCHEMA, "status": "ok", "version": "3.2.0", "worker_pool": {"online_workers": 1, "versions": ["3.2.0"]}}), None),
+                )
+            by_name = _cmap(rep)
+            self.assertEqual((by_name["fleet.worker_host"].status, by_name["fleet.worker_smoke"].status, len(seen_envs)), (STATUS_PASS, STATUS_PASS, 2))
+            for e in seen_envs:
+                self.assertIsInstance(e, dict)
+                assert isinstance(e, dict)
+                self.assertEqual((e.get("HOME"), worker.WORKER_TOKEN_ENV_KEY in e), (str(home), False))
+
+            # Local smoke probe keeps run=None (preserving process-group timeout cleanup), while local worker status passes sanitized run env.
+            smoke_calls: list[tuple[object, object]] = []
+            status_calls: list[tuple[object, object]] = []
+            with patch.object(worker_service, "run_worker_smoke", side_effect=lambda **kw: (smoke_calls.append((kw.get("run"), kw.get("env"))), {"ok": True, "checks": [{"provider": "codex", "ok": True, "status": "ok"}]})[1]), patch.object(worker_service, "run_worker_service_status", side_effect=lambda **kw: (status_calls.append((kw.get("run"), kw.get("env"))), {"ok": True, "healthy": True, "running": True, "version": "3.2.0"})[1]):
+                (home / worker.DEFAULT_WORKER_ENV_REL).parent.mkdir(parents=True, exist_ok=True)
+                (home / worker.DEFAULT_WORKER_ENV_REL).write_text("CODE_MOWER_WORKER_TOKEN=x\n", encoding="utf-8")
+                doctor_fleet.run_fleet_doctor(fleet_repos=[], worker_host="local", target_version="3.2.0", skip_smoke=False, rules_check_fn=_OK_RULES, gh_api=lambda *_a, **_kw: (None, 404, None), env={"HOME": str(home), worker.WORKER_TOKEN_ENV_KEY: secret}, home=home)
+            self.assertEqual((len(smoke_calls), smoke_calls[0][0], isinstance(smoke_calls[0][1], dict)), (1, None, True))
+            assert isinstance(smoke_calls[0][1], dict)
+            self.assertEqual((smoke_calls[0][1].get("HOME"), worker.WORKER_TOKEN_ENV_KEY in smoke_calls[0][1]), (str(home), False))
+            self.assertEqual((len(status_calls), callable(status_calls[0][0])), (1, True))
+            local_st_envs: list[object] = []
+            with patch.object(subprocess, "run", side_effect=lambda *_a, **kw: (local_st_envs.append(kw.get("env")), subprocess.CompletedProcess(["launchctl"], 0, stdout="", stderr=""))[1]):
+                status_calls[0][0](["launchctl", "print", "gui/501/com.codemower.worker"])  # type: ignore[operator]
+            self.assertEqual((len(local_st_envs), isinstance(local_st_envs[0], dict)), (1, True))
+            assert isinstance(local_st_envs[0], dict)
+            self.assertEqual((local_st_envs[0].get("HOME"), worker.WORKER_TOKEN_ENV_KEY in local_st_envs[0]), (str(home), False))
+
+            # Legacy remote runner status probe also strips CODE_MOWER_WORKER_TOKEN with an explicit env dict.
+            runner_envs: list[object] = []
+            with patch.object(subprocess, "run", side_effect=lambda *_a, **kw: (runner_envs.append(kw.get("env")), subprocess.CompletedProcess(["ssh"], 0, stdout=json.dumps({"ok": True, "venv_version": "3.2.0", "runners": []}), stderr=""))[1]):
+                doctor_fleet._default_runner_status("mac-mini.local", "3.2.0", 5.0, env={"HOME": str(home), worker.WORKER_TOKEN_ENV_KEY: secret}, home=home)
+            self.assertEqual((len(runner_envs), isinstance(runner_envs[0], dict)), (1, True))
+            assert isinstance(runner_envs[0], dict)
+            self.assertEqual((runner_envs[0].get("HOME"), worker.WORKER_TOKEN_ENV_KEY in runner_envs[0]), (str(home), False))
 
 if __name__ == "__main__":
     unittest.main()
