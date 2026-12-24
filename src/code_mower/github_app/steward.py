@@ -72,14 +72,14 @@ def format_steward_ci_comment(
     if resolved:
         return f"### Code Mower PR Steward — CI Green ({short})\n\nAll CI checks on PR #{pr_number} (`{short}`) are now passing.{footer}"
     prefix = f"{m} — " if (m := _sanitize_mention(builder_mention)) else ""
-    ordered = sorted(
+    ordered = sorted({
         (
             _sanitize_check_name(it.get("name") or it.get("context")),
             raw_c if (raw_c := str(it.get("conclusion") or it.get("state") or "").strip().lower()) in ALLOWED_FAILURE_CONCLUSIONS else "failed",
             f"[details]({u})" if (u := next((s for k in ("html_url", "details_url", "target_url") if (s := _sanitize_github_url(it.get(k)))), None)) else "—",
         )
         for it in failing_checks if isinstance(it, Mapping)
-    ) or [("(failing check)", "failure", "—")]
+    }) or [("(failing check)", "failure", "—")]
     lines = [f"### Code Mower PR Steward — CI Failure ({short})\n\n{prefix}CI failed on PR #{pr_number} (`{short}`). Fix the failing checks below and push an update.\n\n| Check | Conclusion | Link |\n| --- | --- | --- |"]
     included = 0
     for idx, (name, conc, link) in enumerate(ordered):

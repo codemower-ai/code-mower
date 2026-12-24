@@ -44,8 +44,12 @@ class PrStewardPolicyAndPlannerTests(unittest.TestCase):
         for bad in ("evil.example", "ghp_", "CODE_MOWER_DECISION", "secret123", "#frag", "custom_unlisted_status"): self.assertNotIn(bad, body)  # noqa: E701
         for bad_m in ("@ok <!-- x -->", "@foo--bar", "@-foo", "@foo-", "@" + "a" * 40, "@cursor[bot]", "@foo.bar"):
             self.assertNotIn("@", steward.format_steward_ci_comment(pr_number=42, head_sha=SHA_A, builder_mention=bad_m, failing_checks=[{"name": "lint", "conclusion": "failure"}]))
-        collided = steward.format_steward_ci_comment(pr_number=42, head_sha=SHA_A, failing_checks=[{"name": "a|b", "conclusion": "failure"}, {"name": "a`b", "conclusion": "failure"}])
-        self.assertEqual(collided.count("| `a b` | `failure` | — |"), 2)
+        collided = steward.format_steward_ci_comment(pr_number=42, head_sha=SHA_A, failing_checks=[
+            {"name": "a|b", "conclusion": "failure", "html_url": "https://github.com/acme/widget/runs/1"},
+            {"name": "a|b", "conclusion": "failure", "html_url": "https://github.com/acme/widget/runs/1"},
+            {"name": "a`b", "conclusion": "timed_out", "html_url": "https://github.com/acme/widget/runs/2"},
+        ])
+        self.assertEqual((collided.count("| `a b` | `failure` |"), collided.count("| `a b` | `timed_out` |")), (1, 1))
         capped = steward.format_steward_ci_comment(pr_number=42, head_sha=SHA_A, failing_checks=[{"name": f"chk-{i:04d}-" + "x" * 60, "conclusion": "failure", "html_url": f"https://github.com/acme/widget/runs/{i}"} for i in range(120)])
         self.assertLessEqual(len(capped), steward.MAX_STEWARD_CI_COMMENT_CHARS)
         self.assertTrue(capped.endswith(steward.STEWARD_CI_COMMENT_MARKER) and "omitted" in capped)
