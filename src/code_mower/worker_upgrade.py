@@ -904,7 +904,7 @@ def upgrade_worker_safely(
                             raw_st, raw_bv = u_res.get("status"), u_res.get("before_version")
                             safe_st = _scrub(raw_st.strip(), clean_tok, env_token, session.drain_token) if isinstance(raw_st, str) and raw_st.strip() else "updated"
                             safe_bv = doctor_fleet._norm_ver(raw_bv) if isinstance(raw_bv, str) else None
-                            upd_out = {"ok": True, "status": safe_st, "host": host_label, **({"before_version": safe_bv} if safe_bv else {}), "after_version": valid_ver}
+                            upd_out = {"ok": True, "status": safe_st, "host": _scrub(host_label, clean_tok, env_token, session.drain_token), **({"before_version": safe_bv} if safe_bv else {}), "after_version": valid_ver}
                             new_wid = cand_wid
                 except (worker_service.WorkerServiceError, runners.RunnerError, ValueError, OSError, subprocess.SubprocessError) as exc:
                     u_err = _scrub(str(exc), clean_tok, env_token, session.drain_token)
@@ -941,13 +941,9 @@ def upgrade_worker_safely(
                         r_res = eff_resume(norm_cp_url, clean_tok, **r_kw)
                         r_inf = worker_drain._non_neg_int(r_res.get("in_flight_jobs")) if isinstance(r_res, Mapping) else None
                         if not isinstance(r_res, Mapping) or r_res.get("ok") is not True or r_res.get("worker_id") != wid or r_res.get("draining") is not False or r_inf is None:
-                            still_dr = isinstance(r_res, Mapping) and r_res.get("ok") is True and r_res.get("worker_id") == wid and r_res.get("draining") is True
-                            if still_dr:
-                                drain_retained = True
-                            else:
-                                drain_uncertain = True
-                            r_msg = "worker is still draining after resume" if still_dr else "control-plane returned invalid resume response"
-                            resume_out, w_errors = {"ok": False, **({"drain_retained": True} if still_dr else {"drain_uncertain": True}), "error": r_msg}, [*w_errors, f"resume: {r_msg}"]
+                            drain_uncertain, drain_retained = True, False
+                            r_msg = "control-plane returned invalid resume response"
+                            resume_out, w_errors = {"ok": False, "drain_uncertain": True, "drain_retained": False, "error": r_msg}, [*w_errors, f"resume: {r_msg}"]
                         else:
                             resume_out = {"ok": True, "worker_id": wid, "draining": False, "in_flight_jobs": r_inf}
                     except worker_drain.WorkerDrainConflictError:
@@ -970,5 +966,6 @@ def upgrade_worker_safely(
                 w_errors.append(f"convergence: worker did not report a fresh online heartbeat at version {valid_ver} within {valid_settle_timeout:g}s")
 
     w_ok = not w_errors
+    safe_host = _scrub(host_label, clean_tok, env_token, session.drain_token)
     safe_err = _scrub("; ".join(w_errors), clean_tok, env_token, session.drain_token) if w_errors else None
-    return {"step": "worker", "ok": w_ok, "status": "updated" if w_ok else "error", "host": host_label, "worker_id": wid, "control_plane_url": norm_cp_url, "drain": session.drain_out, "self_update": upd_out, "resume": resume_out, **({"drain_uncertain": True} if drain_uncertain else {}), **({"drain_lost": True, "drain_retained": False} if drain_lost else ({"drain_retained": True} if drain_retained else {})), **({"error": safe_err} if safe_err else {})}
+    return {"step": "worker", "ok": w_ok, "status": "updated" if w_ok else "error", "host": safe_host, "worker_id": wid, "control_plane_url": norm_cp_url, "drain": session.drain_out, "self_update": upd_out, "resume": resume_out, **({"drain_uncertain": True} if drain_uncertain else {}), **({"drain_lost": True, "drain_retained": False} if drain_lost else ({"drain_retained": True} if drain_retained else {})), **({"error": safe_err} if safe_err else {})}
