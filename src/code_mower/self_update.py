@@ -430,7 +430,7 @@ def _resolve_remote_runners_target(*, runners_host: str | None, runners_user: st
     except _runners.RunnerError as exc:
         raise SelfUpdateError(str(exc)) from exc
     return effective_host, _validate_remote_path("--runners-root", runners_root), _validate_remote_path("--runners-venv-path", runners_venv_path)
-def _maybe_runner_venv(*, target: str, check: bool, dry_run: bool = False, skip_runner_venv: bool, allow_downgrade: bool, run: Callable[..., subprocess.CompletedProcess[str]], env: Mapping[str, str] | None, home: Path | None, cli_version: str | None = None) -> dict[str, Any] | None:
+def _maybe_runner_venv(*, target: str, check: bool, dry_run: bool = False, skip_runner_venv: bool, allow_downgrade: bool, run: Callable[..., subprocess.CompletedProcess[str]], env: Mapping[str, str] | None, home: Path | None, cli_version: str | None = None, drain_check: Callable[[], None] | None = None) -> dict[str, Any] | None:
     if skip_runner_venv:
         return {"status": "skipped", "reason": "--skip-runner-venv"}
     from . import runners as _runners
@@ -442,8 +442,9 @@ def _maybe_runner_venv(*, target: str, check: bool, dry_run: bool = False, skip_
             if chk.get("ok") is False:
                 return chk
             return ({**chk, "target_version": target} if check else {"schema_version": _runners.SCHEMA_VERSION, "action": "upgrade", "host": "local", "venv_path": str(venv_path), "target": target, "dry_run": dry_run, "before_version": chk["current_version"], "after_version": chk["current_version"], "command": None, "affected_runners": [], "ok": True, "status": "up_to_date"}) if not chk["update_available"] else {"ok": False, "status": "version_mismatch", "venv_path": str(venv_path), "current_version": chk["current_version"], "target_version": cli_version, "pypi_version": target, "update_available": True, "error": f"installed CLI ({cli_version}) is ahead of PyPI latest ({target}) while runner venv ({venv_path}) is at {chk['current_version'] or 'missing'}; PyPI cannot synchronize runner venv to {cli_version} — install {cli_version} from your wheel/source checkout, pass `--version {target}`, or pass --skip-runner-venv"}
+        if not check and not dry_run and drain_check is not None: drain_check()  # noqa: E701
         return _runners.check_runner_venv_update(venv_path, target=target, allow_downgrade=allow_downgrade, run=run, env=env, home=home) if check else _runners.upgrade_runner_venv(venv_path=venv_path, target=target, dry_run=dry_run, run=run, env=env, home=home, include_runners=False, allow_downgrade=allow_downgrade)
-    except _runners.RunnerError as exc:
+    except (_runners.RunnerError, SelfUpdateError) as exc:
         return {"ok": False, "status": "error", "error": str(exc)}
 
 
@@ -604,8 +605,10 @@ def run_self_update(
     remote_host, remote_root, remote_venv = _resolve_remote_runners_target(runners_host=runners_host, runners_user=runners_user, runners_root=runners_root, runners_venv_path=runners_venv_path)
     info, runner, resolver, env_map = (install_info if install_info is not None else detect_installation()), (subprocess.run if run is None else run), (shutil.which if which is None else which), (os.environ if env is None else env)
 
+    def _check_drain() -> None:
+        if require_drain_owner is not None: from . import upgrade_fleet as _uf; _uf._verify_self_update_drain(control_plane_url, drain_token, require_drain_owner)  # noqa: E701, E702
     def _run_chained(target: str, *, allow_downgrade: bool, cli_version: str | None = None, post_install: bool = False, cli_changing: bool = False) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
-        rv = _maybe_runner_venv(target=target, check=check, dry_run=dry_run, skip_runner_venv=skip_runner_venv, allow_downgrade=allow_downgrade, run=runner, env=env, home=home, cli_version=cli_version)
+        rv = _maybe_runner_venv(target=target, check=check, dry_run=dry_run, skip_runner_venv=skip_runner_venv, allow_downgrade=allow_downgrade, run=runner, env=env, home=home, cli_version=cli_version, drain_check=_check_drain)
         rh = _run_runners_host_stage(host=remote_host, target=target, check=check, dry_run=dry_run, allow_downgrade=allow_downgrade, runners_root=remote_root, runners_venv_path=remote_venv, run=runner, env=env, home=home, cli_version=cli_version) if remote_host is not None else None
         sr = _run_sync_rules_stage(check=check, dry_run=dry_run, env=env, home=home, post_install_info=info if post_install else None, verify_info=None if post_install else info, run=runner, _pending_out=_sync_pending_out, _lock_stack=_sync_lock_stack, preview_from_version=current_version if cli_changing else None, target_version=target if (check or dry_run) else (cli_version or target)) if sync_rules else None
         return rv, sr, rh
@@ -669,7 +672,7 @@ def run_self_update(
         lk_home, lk_target = (None if lk_venv is not None else _resolve_sync_home(home, env)), ("" if lk_venv is not None else (_non_venv_lock_key(info.executable, is_user=is_user_pip, run=runner, env=env_map) if info.method == "pip" else os.path.realpath(info.executable)))
         if lk_venv is None and (is_user_pip or not os.path.isdir(lk_target)) and lk_home is None and no_downgrade: raise SelfUpdateError("unable to resolve lock directory for --no-downgrade self-update")  # noqa: E701
         with (_runners._venv_upgrade_lock(lk_venv, timeout_seconds=INSTALLER_TIMEOUT) if lk_venv is not None else _non_venv_lock_cm(lk_target, is_user=is_user_pip, lk_home=lk_home, timeout_seconds=INSTALLER_TIMEOUT)):
-            if require_drain_owner is not None: __import__("code_mower.upgrade_fleet", fromlist=["_verify_self_update_drain"])._verify_self_update_drain(control_plane_url, drain_token, require_drain_owner)  # noqa: E701
+            _check_drain()
             if ((lk_venv is not None and (lk_venv / "pyvenv.cfg").is_file()) or (lk_venv is None and (os.path.isdir(lk_target) or lk_home is not None)) or no_downgrade) and not allow_dg:
                 if (lv := _verify_installed_version(info, run=runner, env=env_map)) is None:
                     raise SelfUpdateError(f"unable to verify installed code-mower version in {cli_venv or info.executable}; pass --version {target} to pin explicitly")
@@ -723,7 +726,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args, pending_hosted = parser.parse_args(argv), {}
     with ExitStack() as sync_lock:
         try:
-            report = run_self_update(version=args.version, check=args.check, dry_run=args.dry_run, no_downgrade=bool(args.no_downgrade), skip_runner_venv=args.skip_runner_venv, sync_rules=args.sync_rules, runners_host=args.runners_host, runners_user=args.runners_user, runners_root=args.runners_root, runners_venv_path=args.runners_venv_path, require_drain_owner=args.require_drain_owner, control_plane_url=args.control_plane_url, drain_token=(__import__("code_mower.upgrade_fleet", fromlist=["_read_drain_token"])._read_drain_token() if args.drain_token_stdin else None), _sync_pending_out=pending_hosted, _sync_lock_stack=sync_lock)
+            from . import upgrade_fleet as _uf
+            report = run_self_update(version=args.version, check=args.check, dry_run=args.dry_run, no_downgrade=bool(args.no_downgrade), skip_runner_venv=args.skip_runner_venv, sync_rules=args.sync_rules, runners_host=args.runners_host, runners_user=args.runners_user, runners_root=args.runners_root, runners_venv_path=args.runners_venv_path, require_drain_owner=args.require_drain_owner, control_plane_url=args.control_plane_url, drain_token=(_uf._read_drain_token() if args.drain_token_stdin else None), _sync_pending_out=pending_hosted, _sync_lock_stack=sync_lock)
         except (ValueError, SelfUpdateError) as exc:
             print(json.dumps({"schema_version": SCHEMA_VERSION, "ok": False, "status": "error", "error": str(exc)}, indent=2, sort_keys=True) if args.json else f"error: {exc}", file=sys.stdout if args.json else sys.stderr)
             return 1
