@@ -107,12 +107,18 @@ def preflight_worker_host(
     eff_env = os.environ if env is None else env
     safe_env = {k: v for k, v in eff_env.items() if k != worker.WORKER_TOKEN_ENV_KEY}
     runner = _sanitized_runner(run, safe_env)
-    # Always pass env_file=None so run_worker_service_status validates the worker's actual plist env.
-    eff_w_status = worker_status_fn or (lambda **kw: worker_service.run_worker_service_status(host=kw["host"], env_file=None, run=runner, env=safe_env, home=home))
     old_wid: str | None = None
     eff_allow_loc = allow_insecure_localhost and ssh_host is None
     try:
         norm_cp_url = _validate_cp_url(cp_url, ssh_host=ssh_host, allow_insecure_localhost=allow_insecure_localhost)
+        # Always pass env_file=None so run_worker_service_status validates the worker's actual plist env & credentials.
+        eff_w_status = worker_status_fn or (
+            lambda **kw: worker_service.run_worker_service_status(
+                host=kw["host"], env_file=None, check_control_plane=check_control_plane,
+                control_plane_url=(norm_cp_url if check_control_plane else None),
+                run=runner, env=safe_env, home=home,
+            )
+        )
         st_host = eff_w_status(host=ssh_host)
         if not isinstance(st_host, Mapping):
             raise ValueError("invalid worker service status payload")
@@ -120,11 +126,16 @@ def preflight_worker_host(
             return None, "worker host has conflicting control_plane_url between LaunchAgent plist and worker.env"
         if st_host.get("ok") is not True or st_host.get("healthy") is not True:
             issues = [str(i) for i in (st_host.get("issues") or ()) if isinstance(i, str) and i.strip()]
-            return None, f"worker host unhealthy: {_scrub('; '.join(issues) or 'worker service is unhealthy', token, env_token)}"
+            cp_err = str(st_host.get("control_plane_error") or "").strip()
+            detail = "; ".join([*issues, *([cp_err] if cp_err else [])]) or "worker service is unhealthy"
+            return None, f"worker host unhealthy: {_scrub(detail, token, env_token)}"
         if st_host.get("running") is not True:
             return None, "worker host runtime is not verified running (running!=true)"
         if st_host.get("control_plane_auth_ready") is not True:
             return None, "worker host service environment is not auth-ready for its configured LaunchAgent plist"
+        if check_control_plane and (st_host.get("control_plane_checked") is not True or st_host.get("control_plane_ok") is not True):
+            cp_err = str(st_host.get("control_plane_error") or "LaunchAgent control-plane credential check failed")
+            return None, f"worker host credential check failed: {_scrub(cp_err, token, env_token)}"
         host_cp = _validate_cp_url(str(st_host.get("control_plane_url") or ""), ssh_host=ssh_host, allow_insecure_localhost=allow_insecure_localhost)
         if host_cp != norm_cp_url:
             return None, f"control-plane mismatch: drain target {norm_cp_url} != worker host {host_cp}"
@@ -205,7 +216,7 @@ def wait_worker_converged(
                 for old_row in old_rows:
                     if (old_seen := _finite_float(old_row.get("last_seen_at"))) is not None:
                         min_seen = old_seen if min_seen is None else max(min_seen, old_seen)
-                old_alive = bool(rotated and any(not _is_confirmed_offline(w) for w in old_rows))
+                old_alive = bool(rotated and (not old_rows or any(not _is_confirmed_offline(w) for w in old_rows)))
                 target_row = next((w for w in online if w.get("worker_id") == target_id), None)
                 seen = _finite_float(target_row.get("last_seen_at")) if target_row is not None else None
                 markers = worker_drain._drain_markers(st.get("draining_workers"))

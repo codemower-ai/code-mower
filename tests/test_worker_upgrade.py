@@ -17,8 +17,8 @@ from code_mower import worker, worker_drain, worker_service, worker_upgrade  # n
 SECRET_TOKEN, GATE_URL, OTHER_DRAIN_ID = "cmw-secret-tok-999", "https://gate.example.com", "aaaa222233334444"
 
 
-def _host_ok(wid: str = "mac-1", ver: str = "3.1.0", url: str = GATE_URL) -> dict[str, Any]:
-    return {"ok": True, "healthy": True, "running": True, "control_plane_auth_ready": True, "worker_id": wid, "control_plane_url": url, "version": ver}
+def _host_ok(wid: str = "mac-1", ver: str = "3.1.0", url: str = GATE_URL, *, cp_ok: bool = True) -> dict[str, Any]:
+    return {"ok": True, "healthy": True, "running": True, "control_plane_auth_ready": True, "control_plane_checked": cp_ok, "control_plane_ok": cp_ok, "worker_id": wid, "control_plane_url": url, "version": ver}
 
 
 def _status_snap(workers: list[dict[str, Any]], *, draining: list[dict[str, Any]] | None = None, global_draining: bool = False) -> dict[str, Any]:
@@ -36,10 +36,13 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
 
     def test_preflight_checks_service_env_loopback_running_version_and_ssh_env(self) -> None:
-        seen_env_file, cp_called = [], [0]
-        with mock.patch.object(worker_service, "run_worker_service_status", side_effect=lambda **kw: (seen_env_file.append(kw.get("env_file")), _host_ok())[1]), mock.patch.object(worker_drain, "fetch_worker_status", side_effect=lambda *_a, **_kw: (cp_called.__setitem__(0, cp_called[0] + 1), _status_snap([_wrow("mac-1", "3.1.0", 50.0)]))[1]):
+        seen_kw, cp_called = [], [0]
+        with mock.patch.object(worker_service, "run_worker_service_status", side_effect=lambda **kw: (seen_kw.append((kw.get("env_file"), kw.get("check_control_plane"), kw.get("control_plane_url"))), _host_ok())[1]), mock.patch.object(worker_drain, "fetch_worker_status", side_effect=lambda *_a, **_kw: (cp_called.__setitem__(0, cp_called[0] + 1), _status_snap([_wrow("mac-1", "3.1.0", 50.0)]))[1]):
             wid, err = worker_upgrade.preflight_worker_host(ssh_host=None, cp_url=f"{GATE_URL}/", token=SECRET_TOKEN, worker_id="*", target_version="3.2.0", env={}, home=self.tmp)
-        self.assertEqual((wid, err, seen_env_file, cp_called[0]), ("mac-1", None, [None], 1))
+        self.assertEqual((wid, err, seen_kw, cp_called[0]), ("mac-1", None, [(None, True, GATE_URL)], 1))
+        # Unverified or failing LaunchAgent control-plane credentials fail closed when check_control_plane=True.
+        _, err_cred = worker_upgrade.preflight_worker_host(ssh_host=None, cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.2.0", worker_status_fn=lambda **_kw: _host_ok(cp_ok=False), status_fn=lambda *_a, **_kw: self.fail("must fail before drain check"))
+        self.assertIn("credential check failed", err_cred or "")
 
         for bad_st, expected in (
             ({**_host_ok(), "healthy": False, "issues": ["launchd down"]}, "launchd down"),
@@ -87,10 +90,11 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         ok = worker_upgrade.wait_worker_converged(lambda *_a, **_kw: snaps.pop(0), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-2", target_version="3.2.0", pre_upgrade_seen={"mac-1": 90.0}, pre_upgrade_online={"mac-1"}, timeout_seconds=20.0, sleep=lambda s: now.__setitem__(0, now[0] + s), monotonic=lambda: now[0])
         self.assertEqual((ok, snaps), (True, []))
 
-        # Ambiguous old_wid liveness (missing/non-stale status) never converges even across multiple fresh polls.
-        amb_now, amb_seen = [0.0], [140.0]
-        self.assertFalse(worker_upgrade.wait_worker_converged(lambda *_a, **_kw: (amb_seen.__setitem__(0, amb_seen[0] + 5.0), _status_snap([{"worker_id": "mac-1", "version": "3.1.0", "last_seen_at": 90.0, "stale": None, "status": "unknown"}, _wrow("mac-2", "3.2.0", amb_seen[0])]))[1], GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-2", target_version="3.2.0", pre_upgrade_seen={"mac-1": 90.0}, pre_upgrade_online={"mac-1"}, timeout_seconds=8.0, sleep=lambda s: amb_now.__setitem__(0, amb_now[0] + s), monotonic=lambda: amb_now[0]))
-        self.assertGreaterEqual(amb_seen[0], 160.0)
+        # Ambiguous OR omitted old_wid record never converges on rotated worker IDs (codex:6bf423b5073e84438b8a).
+        for bad_old_rows in ([{"worker_id": "mac-1", "version": "3.1.0", "last_seen_at": 90.0, "stale": None, "status": "unknown"}], []):
+            amb_now, amb_seen = [0.0], [140.0]
+            self.assertFalse(worker_upgrade.wait_worker_converged(lambda *_a, _br=bad_old_rows, _as=amb_seen, **_kw: (_as.__setitem__(0, _as[0] + 5.0), _status_snap([*_br, _wrow("mac-2", "3.2.0", _as[0])]))[1], GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-2", target_version="3.2.0", pre_upgrade_seen={"mac-1": 90.0}, pre_upgrade_online={"mac-1"}, timeout_seconds=8.0, sleep=lambda s, _an=amb_now: _an.__setitem__(0, _an[0] + s), monotonic=lambda _an=amb_now: _an[0]))
+            self.assertGreaterEqual(amb_seen[0], 160.0)
 
         # Active target drain marker in draining_workers blocks convergence even if row.draining is False, requiring a fresh heartbeat after marker clears.
         mk_snaps = [
@@ -108,11 +112,14 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         self.assertTrue(worker_upgrade.wait_worker_converged(lambda *_a, **_kw: same_snaps.pop(0), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-1", target_version="3.2.0", pre_upgrade_seen={"mac-1": 100.0}, timeout_seconds=10.0, sleep=lambda s: same_now.__setitem__(0, same_now[0] + s), monotonic=lambda: same_now[0]))
         self.assertEqual(same_snaps, [])
 
-        # 2. Same worker_id without baseline, rotated ID without pre_upgrade_online, active collision, or heartbeat older than old_wid all fail closed; stale historical ID allowed once fresher.
-        self.assertFalse(worker_upgrade.wait_worker_converged(lambda *_a, **_kw: _status_snap([_wrow("mac-1", "3.2.0", 200.0)]), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-1", target_version="3.2.0", pre_upgrade_seen={}, timeout_seconds=5.0))
-        self.assertFalse(worker_upgrade.wait_worker_converged(lambda *_a, **_kw: _status_snap([_wrow("mac-2", "3.2.0", 200.0)]), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-2", target_version="3.2.0", pre_upgrade_seen={"mac-1": 90.0}, pre_upgrade_online=None, timeout_seconds=5.0))
-        self.assertFalse(worker_upgrade.wait_worker_converged(lambda *_a, **_kw: _status_snap([_wrow("mac-1", "3.1.0", 95.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 90.0)]), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-2", target_version="3.2.0", pre_upgrade_seen={"mac-1": 90.0}, pre_upgrade_online={"mac-1"}, timeout_seconds=2.0, sleep=lambda _s: None, monotonic=iter([0.0, 0.5, 1.0, 3.0]).__next__))
-        self.assertFalse(worker_upgrade.wait_worker_converged(lambda *_a, **_kw: _status_snap([_wrow("other-1", "3.2.0", 200.0)]), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="other-1", target_version="3.2.0", pre_upgrade_seen={"mac-1": 100.0, "other-1": 105.0}, pre_upgrade_online={"mac-1", "other-1"}, timeout_seconds=5.0))
+        # 2. Pre-loop guards (missing same-ID baseline, missing pre_upgrade_online, active collision) fail closed BEFORE polling; heartbeat <= old_wid fails across multiple increasing polls; stale historical ID allowed once fresher.
+        fail_poll = lambda *_a, **_kw: self.fail("must fail closed before polling")  # noqa: E731
+        self.assertFalse(worker_upgrade.wait_worker_converged(fail_poll, GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-1", target_version="3.2.0", pre_upgrade_seen={}, timeout_seconds=5.0))
+        self.assertFalse(worker_upgrade.wait_worker_converged(fail_poll, GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-2", target_version="3.2.0", pre_upgrade_seen={"mac-1": 90.0}, pre_upgrade_online=None, timeout_seconds=5.0))
+        self.assertFalse(worker_upgrade.wait_worker_converged(fail_poll, GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="other-1", target_version="3.2.0", pre_upgrade_seen={"mac-1": 100.0, "other-1": 105.0}, pre_upgrade_online={"mac-1", "other-1"}, timeout_seconds=5.0))
+        old_clk, old_seen_seq = [0.0], [85.0, 90.0, 94.0, 95.0]
+        self.assertFalse(worker_upgrade.wait_worker_converged(lambda *_a, **_kw: _status_snap([_wrow("mac-1", "3.1.0", 95.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", old_seen_seq.pop(0) if old_seen_seq else 95.0)]), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-2", target_version="3.2.0", pre_upgrade_seen={"mac-1": 90.0}, pre_upgrade_online={"mac-1"}, timeout_seconds=8.0, sleep=lambda s: old_clk.__setitem__(0, old_clk[0] + s), monotonic=lambda: old_clk[0]))
+        self.assertEqual(old_seen_seq, [])
         old_snaps = [_status_snap([_wrow("mac-1", "3.1.0", 90.0, stale=True, status="stale"), _wrow("mac-old", "3.2.0", 130.0)]), _status_snap([_wrow("mac-1", "3.1.0", 90.0, stale=True, status="stale"), _wrow("mac-old", "3.2.0", 135.0)])]
         old_now = [0.0]
         self.assertTrue(worker_upgrade.wait_worker_converged(lambda *_a, **_kw: old_snaps.pop(0), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-old", target_version="3.2.0", pre_upgrade_seen={"mac-1": 90.0, "mac-old": 10.0}, pre_upgrade_online={"mac-1"}, timeout_seconds=10.0, sleep=lambda s: old_now.__setitem__(0, old_now[0] + s), monotonic=lambda: old_now[0]))
