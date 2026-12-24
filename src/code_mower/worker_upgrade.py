@@ -5,6 +5,7 @@ import http.client
 import ipaddress
 import math
 import os
+import secrets
 import socket
 import subprocess
 import time
@@ -499,3 +500,239 @@ def _wait_draining_worker_ready(
         if (rem_s := deadline - float(monotonic())) <= 0:
             return None, max_old_seen, last_err, False, confirmed_drain
         sleep(min(worker_drain.DEFAULT_POLL_INTERVAL_SECONDS, rem_s))
+
+
+def upgrade_worker_safely(
+    *, cp_url: str, token: str, target_version: str, ssh_host: str | None = None,
+    worker_id: str = worker_drain.GLOBAL_DRAIN_TARGET, explicit_version: bool = False,
+    drain_timeout: float = worker_drain.DEFAULT_WAIT_TIMEOUT_SECONDS,
+    settle_timeout: float = DEFAULT_WORKER_SETTLE_TIMEOUT_SECONDS, requested_by: str = DEFAULT_REQUESTED_BY,
+    allow_insecure_localhost: bool = False, env_token: str | None = None,
+    drain_fn: Callable[..., dict[str, Any]] | None = None, worker_update_fn: Callable[..., dict[str, Any]] | None = None,
+    resume_fn: Callable[..., dict[str, Any]] | None = None, status_fn: Callable[..., dict[str, Any]] | None = None,
+    worker_status_fn: Callable[..., dict[str, Any]] | None = None, run: RunFn | None = None,
+    sleep: Callable[[float], Any] = time.sleep, monotonic: Callable[[], float] = time.monotonic,
+    env: Mapping[str, str] | None = None, home: Path | None = None,
+) -> dict[str, Any]:
+    """Drain globally with atomic CAS, verify idle baseline, upgrade, verify readiness, resume CAS, and converge."""
+    eff_allow_loc = allow_insecure_localhost and ssh_host is None
+    norm_cp_url = _validate_cp_url(cp_url, ssh_host=ssh_host, allow_insecure_localhost=allow_insecure_localhost)
+    clean_tok = worker._validate_secret_token(token, worker.WORKER_TOKEN_ENV_KEY)
+    wid = worker_drain._validate_worker_id(worker_id)
+    if wid != worker_drain.GLOBAL_DRAIN_TARGET:
+        raise ValueError(f"upgrade_worker_safely requires global drain ('*'); targeted drain {wid!r} is unsupported across worker restarts")
+    clean_requested_by = worker_drain._validate_text(requested_by, name="requested_by", max_len=worker_drain.MAX_REQUESTED_BY_LEN)
+    valid_ver = self_update.validate_version(target_version)
+    valid_drain_timeout = worker_drain._validate_timeout(drain_timeout, "drain_timeout", allow_zero=False, max_value=worker_drain.MAX_TIMEOUT_SECONDS)
+    valid_settle_timeout = worker_drain._validate_timeout(settle_timeout, "settle_timeout", allow_zero=False, max_value=worker_drain.MAX_TIMEOUT_SECONDS)
+    eff_env = os.environ if env is None else env
+    safe_env = {k: v for k, v in eff_env.items() if k != worker.WORKER_TOKEN_ENV_KEY}
+    runner = _sanitized_runner(run, safe_env)
+    host_label = ssh_host or "local"
+    eff_resume = resume_fn or worker_drain.request_worker_resume
+    eff_status_fn = status_fn or worker_drain.fetch_worker_status
+    eff_upd = worker_update_fn or (lambda **kw: worker_service.run_worker_self_update(version=kw["version"], host=kw["host"], env_file=None, apply=True, run=runner, env=safe_env, home=home))
+    drain_reason = f"fleet upgrade to {valid_ver} [{secrets.token_hex(8)}]"
+    drain_out, upd_out, resume_out, w_errors = None, None, None, []
+    drain_token, d_res, new_wid, pre_upgrade_seen, pre_upgrade_online = None, None, None, {}, set()
+    drain_attempted, update_uncertain, drain_uncertain, drain_lost, drain_retained, drain_confirmed_post = False, False, False, False, False, False
+    settle_deadline: float | None = None
+
+    old_wid, pre_err = preflight_worker_host(
+        ssh_host=ssh_host, cp_url=norm_cp_url, token=clean_tok, worker_id=wid, target_version=valid_ver,
+        explicit_version=explicit_version, allow_insecure_localhost=allow_insecure_localhost, check_control_plane=True,
+        env_token=env_token, worker_status_fn=worker_status_fn, status_fn=eff_status_fn, run=runner, env=safe_env, home=home,
+    )
+    if pre_err is not None:
+        w_errors.append(pre_err)
+    else:
+        drain_deadline = float(monotonic()) + valid_drain_timeout
+        try:
+            def _record_tok(resp: Mapping[str, Any]) -> None:
+                nonlocal drain_token
+                if isinstance(dt := resp.get("drain_token"), str) and dt.strip():
+                    drain_token = dt.strip()
+
+            try:
+                rem_acq = drain_deadline - float(monotonic())
+                if rem_acq <= 0:
+                    raise worker_drain.WorkerDrainError(f"drain_timeout ({valid_drain_timeout:g}s) exceeded before drain acquisition")
+                drain_attempted = True
+                if drain_fn is None:
+                    d_res = worker_drain.request_worker_drain(
+                        norm_cp_url, clean_tok, worker_id=wid, reason=drain_reason,
+                        requested_by=clean_requested_by, if_not_draining=True,
+                        timeout_seconds=min(worker_drain.DEFAULT_REQUEST_TIMEOUT_SECONDS, rem_acq),
+                        allow_insecure_localhost=eff_allow_loc,
+                    )
+                else:
+                    d_kw: dict[str, Any] = {"worker_id": wid, "reason": drain_reason, "requested_by": clean_requested_by, "if_not_draining": True, "wait": True, "timeout_seconds": rem_acq, "allow_insecure_localhost": eff_allow_loc}
+                    d_res = drain_fn(norm_cp_url, clean_tok, **d_kw)
+                if isinstance(d_res, Mapping):
+                    _record_tok(d_res)
+                if not isinstance(d_res, Mapping) or d_res.get("ok") is not True or d_res.get("draining") is not True or (drain_fn is not None and d_res.get("drained") is not True) or drain_token is None or (d_res.get("reason") is not None and d_res.get("reason") != drain_reason):
+                    raise worker_drain.WorkerDrainError("worker drain did not complete cleanly")
+                if float(monotonic()) >= drain_deadline:
+                    raise worker_drain.WorkerDrainError(f"drain_timeout ({valid_drain_timeout:g}s) exceeded during drain acquisition")
+                drain_out = {k: d_res[k] for k in ("ok", "worker_id", "draining", "drained", "in_flight_jobs", "waited", "polls", "elapsed_seconds") if k in d_res}
+            except worker_drain.WorkerDrainConflictError as exc:
+                drain_attempted = False
+                w_errors.append(f"drain: {_scrub(str(exc), clean_tok, env_token)}")
+            except (worker_drain.WorkerDrainError, ValueError, OSError, runners.RunnerError) as exc:
+                if isinstance(et := getattr(exc, "drain_token", None), str) and et.strip():
+                    drain_token = et.strip()
+                w_errors.append(f"drain: {_scrub(str(exc), clean_tok, env_token, drain_token)}")
+
+            if not w_errors:
+                if float(monotonic()) >= drain_deadline:
+                    w_errors.append(f"drain: drain_timeout ({valid_drain_timeout:g}s) exceeded before post-drain host check")
+                else:
+                    post_wid, post_err = preflight_worker_host(
+                        ssh_host=ssh_host, cp_url=norm_cp_url, token=clean_tok, worker_id=wid, target_version=valid_ver,
+                        explicit_version=explicit_version, allow_insecure_localhost=allow_insecure_localhost, check_control_plane=True,
+                        check_active_drains=False, env_token=env_token, worker_status_fn=worker_status_fn, status_fn=eff_status_fn,
+                        run=runner, env=safe_env, home=home, deadline=drain_deadline, monotonic=monotonic,
+                    )
+                    if post_err is not None:
+                        w_errors.append(post_err)
+                    elif post_wid != old_wid:
+                        w_errors.append(f"worker_id changed during drain from {old_wid!r} to {post_wid!r}; aborting before update")
+                    elif float(monotonic()) >= drain_deadline:
+                        w_errors.append(f"drain: drain_timeout ({valid_drain_timeout:g}s) exceeded during post-drain host check")
+
+            if not w_errors and d_res is not None:
+                try:
+                    seen_map, online_ids, own_err, lost = _verify_active_drain_and_baseline(eff_status_fn, norm_cp_url, clean_tok, wid=wid, target_worker_id=old_wid, target_version=valid_ver, explicit_version=explicit_version, drain_resp=d_res, allow_insecure_localhost=eff_allow_loc, deadline=drain_deadline, sleep=sleep, monotonic=monotonic)
+                    if lost:
+                        drain_lost = True
+                    if own_err is not None:
+                        w_errors.append(f"drain: {_scrub(own_err, clean_tok, env_token, drain_token)}")
+                    elif seen_map is not None:
+                        pre_upgrade_seen, pre_upgrade_online = seen_map, online_ids
+                        if drain_out is not None:
+                            drain_out = {**drain_out, "drained": True, "in_flight_jobs": 0}
+                except (worker_drain.WorkerDrainError, ValueError, OSError, runners.RunnerError) as exc:
+                    w_errors.append(f"drain: {_scrub(str(exc), clean_tok, env_token, drain_token)}")
+
+            if not w_errors and float(monotonic()) >= drain_deadline:
+                w_errors.append(f"drain: drain_timeout ({valid_drain_timeout:g}s) exceeded before worker update")
+
+            if not w_errors:
+                try:
+                    update_uncertain = True
+                    u_res = eff_upd(version=valid_ver, host=ssh_host, apply=True)
+                    rst = u_res.get("restart") if isinstance(u_res, Mapping) else None
+                    svc = u_res.get("service") if isinstance(u_res, Mapping) else None
+                    if not isinstance(u_res, Mapping) or u_res.get("ok") is not True:
+                        u_err = _scrub(str((u_res.get("error") if isinstance(u_res, Mapping) else None) or "worker self-update failed"), clean_tok, env_token, drain_token)
+                        upd_out, w_errors = {"ok": False, "status": "error", "error": u_err}, [*w_errors, f"self_update: {u_err}"]
+                    elif not isinstance(rst, Mapping) or rst.get("ok") is not True or rst.get("restarted") is not True:
+                        u_err = "worker self-update did not verify a daemon restart (restart.restarted!=true)"
+                        upd_out, w_errors = {"ok": False, "status": "error", "error": u_err}, [*w_errors, f"self_update: {u_err}"]
+                    elif not isinstance(svc, Mapping) or svc.get("ok") is not True or svc.get("healthy") is not True or svc.get("running") is not True or not _ver_matches(svc, valid_ver):
+                        u_err = f"worker runtime verification failed after restart (expected healthy running v{valid_ver})"
+                        upd_out, w_errors = {"ok": False, "status": "error", "error": u_err}, [*w_errors, f"self_update: {u_err}"]
+                    elif svc.get("control_plane_url_conflict") or svc.get("control_plane_auth_ready") is not True:
+                        u_err = "worker post-restart control-plane configuration is not auth-ready or has a URL conflict"
+                        upd_out, w_errors = {"ok": False, "status": "error", "error": u_err}, [*w_errors, f"self_update: {u_err}"]
+                    else:
+                        try:
+                            post_cp = _validate_cp_url(str(svc.get("control_plane_url") or ""), ssh_host=ssh_host, allow_insecure_localhost=allow_insecure_localhost)
+                        except (worker_drain.WorkerDrainError, worker.WorkerError, ValueError):
+                            post_cp = None
+                        raw_sw = svc.get("worker_id")
+                        try:
+                            cand_wid: str | None = worker_drain._validate_worker_id(raw_sw.strip() if isinstance(raw_sw, str) else raw_sw)
+                        except worker_drain.WorkerDrainError:
+                            cand_wid = None
+                        if post_cp != norm_cp_url:
+                            u_err = f"worker post-restart control-plane URL mismatch (expected {norm_cp_url})"
+                            upd_out, w_errors = {"ok": False, "status": "error", "error": u_err}, [*w_errors, f"self_update: {u_err}"]
+                        elif cand_wid is None or cand_wid == worker_drain.GLOBAL_DRAIN_TARGET:
+                            u_err = "worker self-update did not report a valid post-restart worker_id"
+                            upd_out, w_errors = {"ok": False, "status": "error", "error": u_err}, [*w_errors, f"self_update: {u_err}"]
+                        elif old_wid and cand_wid != old_wid and cand_wid in pre_upgrade_online:
+                            u_err = f"rotated worker_id {cand_wid!r} was already active on another worker before upgrade"
+                            upd_out, w_errors = {"ok": False, "status": "error", "error": u_err}, [*w_errors, f"self_update: {u_err}"]
+                        else:
+                            settle_deadline = float(monotonic()) + valid_settle_timeout
+                            assert old_wid is not None and d_res is not None
+                            ready_seen, obs_old_seen, ready_err, lost_post, drain_confirmed_post = _wait_draining_worker_ready(eff_status_fn, norm_cp_url, clean_tok, wid=wid, old_wid=old_wid, new_wid=cand_wid, target_version=valid_ver, drain_resp=d_res, pre_upgrade_seen=pre_upgrade_seen, pre_upgrade_online=pre_upgrade_online, allow_insecure_localhost=eff_allow_loc, deadline=settle_deadline, sleep=sleep, monotonic=monotonic)
+                            if lost_post:
+                                drain_lost = True
+                            if obs_old_seen is not None:
+                                pre_upgrade_seen[old_wid] = max(pre_upgrade_seen.get(old_wid, obs_old_seen), obs_old_seen)
+                            if ready_err is not None or ready_seen is None:
+                                u_err = _scrub(ready_err or "upgraded worker failed pre-resume draining verification", clean_tok, env_token, drain_token)
+                                upd_out, w_errors = {"ok": False, "status": "error", "error": u_err}, [*w_errors, f"self_update: {u_err}"]
+                            else:
+                                pre_upgrade_seen[cand_wid] = max(pre_upgrade_seen.get(cand_wid, ready_seen), ready_seen)
+                                update_uncertain = False
+                                raw_st, raw_bv = u_res.get("status"), u_res.get("before_version")
+                                safe_st = _scrub(raw_st.strip(), clean_tok, env_token, drain_token) if isinstance(raw_st, str) and raw_st.strip() else "updated"
+                                safe_bv = doctor_fleet._norm_ver(raw_bv) if isinstance(raw_bv, str) else None
+                                upd_out = {"ok": True, "status": safe_st, "host": host_label, **({"before_version": safe_bv} if safe_bv else {}), "after_version": valid_ver}
+                                new_wid = cand_wid
+                except (worker_service.WorkerServiceError, runners.RunnerError, ValueError, OSError, subprocess.SubprocessError) as exc:
+                    u_err = _scrub(str(exc), clean_tok, env_token, drain_token)
+                    upd_out, w_errors = {"ok": False, "status": "error", "error": u_err}, [*w_errors, f"self_update: {u_err}"]
+        finally:
+            if drain_lost:
+                r_msg = "drain ownership was already lost (cleared or replaced by another operator); skipping resume"
+                resume_out, w_errors = {"ok": False, "skipped": True, "drain_lost": True, "drain_retained": False, "error": r_msg}, [*w_errors, f"resume: {r_msg}"]
+            elif update_uncertain:
+                if drain_confirmed_post:
+                    drain_retained = True
+                    r_msg = "worker self-update did not verify a clean restart and runtime; leaving confirmed drain active until worker host is verified"
+                    resume_out, w_errors = {"ok": False, "skipped": True, "drain_retained": True, "error": r_msg}, [*w_errors, f"resume: {r_msg}"]
+                else:
+                    drain_uncertain = True
+                    r_msg = "worker self-update did not verify a clean restart and runtime, and current drain ownership is unverified; skipping resume"
+                    resume_out, w_errors = {"ok": False, "skipped": True, "drain_uncertain": True, "drain_retained": False, "error": r_msg}, [*w_errors, f"resume: {r_msg}"]
+            elif drain_token is None and drain_attempted:
+                drain_uncertain = True
+                r_msg = "drain acquisition was ambiguous (no drain_token); skipping resume to preserve drain ownership"
+                resume_out, w_errors = {"ok": False, "skipped": True, "drain_uncertain": True, "error": r_msg}, [*w_errors, f"resume: {r_msg}"]
+            elif drain_token is not None:
+                rem_res = (settle_deadline - float(monotonic())) if settle_deadline is not None else None
+                if rem_res is not None and rem_res <= 0:
+                    drain_retained, drain_uncertain = drain_confirmed_post, not drain_confirmed_post
+                    r_msg = f"settle_timeout ({valid_settle_timeout:g}s) exceeded before worker resume"
+                    resume_out, w_errors = {"ok": False, "skipped": True, **({"drain_retained": True} if drain_retained else {"drain_uncertain": True, "drain_retained": False}), "error": r_msg}, [*w_errors, f"resume: {r_msg}"]
+                else:
+                    try:
+                        r_kw: dict[str, Any] = {"worker_id": wid, "expected_drain_token": drain_token, "expected_reason": drain_reason, "expected_requested_by": clean_requested_by, "allow_insecure_localhost": eff_allow_loc}
+                        if rem_res is not None and eff_resume is worker_drain.request_worker_resume:
+                            r_kw["timeout_seconds"] = min(worker_drain.DEFAULT_REQUEST_TIMEOUT_SECONDS, rem_res)
+                        r_res = eff_resume(norm_cp_url, clean_tok, **r_kw)
+                        if not isinstance(r_res, Mapping) or r_res.get("ok") is not True or r_res.get("draining") is not False:
+                            still_dr = isinstance(r_res, Mapping) and r_res.get("ok") is True and r_res.get("draining") is True
+                            if still_dr:
+                                drain_retained = True
+                            else:
+                                drain_uncertain = True
+                            r_msg = "worker is still draining after resume" if still_dr else "control-plane returned invalid resume response"
+                            resume_out, w_errors = {"ok": False, **({"drain_retained": True} if still_dr else {"drain_uncertain": True}), "error": r_msg}, [*w_errors, f"resume: {r_msg}"]
+                        else:
+                            resume_out = {k: r_res[k] for k in ("ok", "worker_id", "draining", "in_flight_jobs") if k in r_res}
+                    except worker_drain.WorkerDrainConflictError:
+                        drain_lost = True
+                        r_msg = "drain was already cleared or replaced by another operator"
+                        resume_out, w_errors = {"ok": False, "conflict": True, "drain_lost": True, "drain_retained": False, "error": r_msg}, [*w_errors, f"resume: {r_msg}"]
+                    except (worker_drain.WorkerDrainError, ValueError, OSError, runners.RunnerError) as exc:
+                        drain_uncertain = True
+                        r_err = _scrub(str(exc), clean_tok, env_token, drain_token)
+                        resume_out, w_errors = {"ok": False, "drain_uncertain": True, "error": r_err}, [*w_errors, f"resume: {r_err}"]
+
+    if not w_errors:
+        rem_wait = (settle_deadline if settle_deadline is not None else float(monotonic()) + valid_settle_timeout) - float(monotonic())
+        try:
+            converged = rem_wait > 0 and wait_worker_converged(eff_status_fn, norm_cp_url, clean_tok, wid=wid, old_wid=old_wid, expected_wid=new_wid, target_version=valid_ver, pre_upgrade_seen=pre_upgrade_seen, pre_upgrade_online=pre_upgrade_online, allow_insecure_localhost=eff_allow_loc, timeout_seconds=rem_wait, sleep=sleep, monotonic=monotonic)
+        except (worker_drain.WorkerDrainError, ValueError, OSError, runners.RunnerError) as exc:
+            w_errors.append(f"convergence: {_scrub(str(exc), clean_tok, env_token, drain_token)}")
+        else:
+            if not converged:
+                w_errors.append(f"convergence: worker did not report a fresh online heartbeat at version {valid_ver} within {valid_settle_timeout:g}s")
+
+    w_ok = not w_errors
+    return {"step": "worker", "ok": w_ok, "status": "updated" if w_ok else "error", "host": host_label, "worker_id": wid, "control_plane_url": norm_cp_url, "drain": drain_out, "self_update": upd_out, "resume": resume_out, **({"drain_uncertain": True} if drain_uncertain else {}), **({"drain_lost": True, "drain_retained": False} if drain_lost else ({"drain_retained": True} if drain_retained else {})), **({"error": "; ".join(w_errors)} if w_errors else {})}

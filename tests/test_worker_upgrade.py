@@ -12,9 +12,18 @@ from unittest import mock
 if str(p := Path(__file__).resolve().parents[1] / "src") not in sys.path:
     sys.path.insert(0, str(p))
 
-from code_mower import worker, worker_drain, worker_service, worker_upgrade  # noqa: E402
+from code_mower import runners, worker, worker_drain, worker_service, worker_upgrade  # noqa: E402
 
-SECRET_TOKEN, GATE_URL, OTHER_DRAIN_ID = "cmw-secret-tok-999", "https://gate.example.com", "aaaa222233334444"
+SECRET_TOKEN, DRAIN_TOKEN, GATE_URL = "cmw-secret-tok-999", "drain-cas-tok-777", "https://gate.example.com"
+DRAIN_ID, OTHER_DRAIN_ID = "1111222233334444", "aaaa222233334444"
+
+
+def _dres(wid: str = "*", reason: str = "r", *, drained: bool = True, in_flight: int = 0, tok: str = DRAIN_TOKEN, did: str = DRAIN_ID) -> dict[str, Any]:
+    return {"ok": True, "worker_id": wid, "draining": True, "drained": drained, "in_flight_jobs": in_flight, "reason": reason, "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": did, "drain_token": tok}
+
+
+def _upd_ok(wid: str = "mac-1", ver: str = "3.2.0", host: str | None = "mac-mini.local", *, restarted: bool = True, running: bool = True, cp_url: str = GATE_URL, auth_ready: bool = True, status: str = "updated") -> dict[str, Any]:
+    return {"ok": True, "status": status, "host": host or "local", "before_version": "3.1.0", "after_version": ver, "restart": {"ok": True, "restarted": restarted}, "service": {"ok": True, "healthy": True, "running": running, "version": ver, "worker_id": wid, "control_plane_url": cp_url, "control_plane_auth_ready": auth_ready}}
 
 
 def _host_ok(wid: str = "mac-1", ver: str = "3.1.0", url: str = GATE_URL, *, cp_ok: bool = True, worker_online: bool = True) -> dict[str, Any]:
@@ -355,6 +364,180 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
             self.assertIn("non-finite deadline", str(worker_upgrade.preflight_worker_host(ssh_host=None, cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.2.0", deadline=bad_dl, worker_status_fn=lambda **_kw: self.fail("must not probe"))[1]))  # type: ignore[arg-type]
             self.assertIn("non-finite deadline", str(worker_upgrade._verify_active_drain_and_baseline(lambda *_a, **_kw: self.fail("must not poll"), GATE_URL, SECRET_TOKEN, wid="*", target_worker_id="mac-1", target_version="3.2.0", explicit_version=False, drain_resp=d_resp, allow_insecure_localhost=False, deadline=bad_dl, sleep=lambda _s: None, monotonic=lambda: 0.0)[2]))  # type: ignore[arg-type]
             self.assertIn("non-finite deadline", str(worker_upgrade._wait_draining_worker_ready(lambda *_a, **_kw: self.fail("must not poll"), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", new_wid="mac-1", target_version="3.2.0", drain_resp=d_resp, pre_upgrade_seen={"mac-1": 15.0}, allow_insecure_localhost=False, deadline=bad_dl, sleep=lambda _s: None, monotonic=lambda: 0.0)[2]))  # type: ignore[arg-type]
+
+    def test_upgrade_worker_safely_happy_path_rotation_and_resume_guards(self) -> None:
+        order: list[str] = []
+        seen_reason, polls, now = [""], [0], [0.0]
+
+        def _status(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            polls[0] += 1
+            d_mk = [{"worker_id": "*", "reason": seen_reason[0], "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": DRAIN_ID}]
+            if polls[0] == 1:
+                order.append("preflight_status")
+                return _status_snap([_wrow("mac-1", "3.1.0", 95.0)])
+            if polls[0] == 2:
+                return _status_snap([_wrow("mac-1", "3.1.0", 95.0, draining=True, drained=True)], draining=d_mk, global_draining=True)
+            if polls[0] == 3:
+                return _status_snap([_wrow("mac-1", "3.1.0", 0.5, draining=True, drained=True, active_jobs=1)], draining=d_mk, global_draining=True)
+            if polls[0] == 4:
+                order.append("revalidate_drain")
+                return _status_snap([_wrow("mac-1", "3.1.0", 100.0, draining=True, drained=True)], draining=d_mk, global_draining=True)
+            if polls[0] == 5:
+                return _status_snap([_wrow("mac-1", "3.2.0", 110.0, draining=True, drained=True)], draining=d_mk, global_draining=True)
+            if polls[0] == 6:
+                order.append("pre_resume_ready")
+                return _status_snap([_wrow("mac-1", "3.2.0", 112.0, draining=True, drained=True)], draining=d_mk, global_draining=True)
+            if polls[0] == 7:
+                return _status_snap([_wrow("mac-1", "3.2.0", 115.0)])
+            return _status_snap([_wrow("mac-1", "3.2.0", 120.0)])
+
+        res = worker_upgrade.upgrade_worker_safely(
+            cp_url=f"{GATE_URL}/", token=SECRET_TOKEN, target_version="3.2.0", ssh_host="mac-mini.local",
+            worker_status_fn=lambda **_kw: _host_ok(ver="3.1.0"),
+            drain_fn=lambda *_a, **kw: (order.append("drain"), seen_reason.__setitem__(0, kw["reason"]), self.assertTrue(kw["if_not_draining"]), _dres("*", kw["reason"]))[3],
+            worker_update_fn=lambda **kw: (order.append("update"), {**_upd_ok("mac-1", "3.2.0", kw["host"], status=f"updated {SECRET_TOKEN}"), "before_version": f"bad {DRAIN_TOKEN}"})[1],
+            resume_fn=lambda *_a, **kw: (order.append("resume"), self.assertEqual((kw["expected_drain_token"], kw["expected_reason"]), (DRAIN_TOKEN, seen_reason[0])), {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0})[2],
+            status_fn=_status, sleep=lambda s: now.__setitem__(0, now[0] + s), monotonic=lambda: now[0],
+        )
+        self.assertEqual((res["ok"], order, polls[0]), (True, ["preflight_status", "drain", "revalidate_drain", "update", "pre_resume_ready", "resume"], 8))
+        for secret in (SECRET_TOKEN, DRAIN_TOKEN):
+            self.assertNotIn(secret, json.dumps(res))
+
+        # Rotated worker_id waits for old_wid offline before resume and rejects regressing old_wid timestamps after resume.
+        rot_ord, rot_sr, rot_p, rot_now = [], [""], [0], [0.0]
+
+        def _rot_st(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            rot_p[0] += 1
+            d_mk = [{"worker_id": "*", "reason": rot_sr[0], "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": DRAIN_ID}]
+            if rot_p[0] == 1:
+                return _status_snap([_wrow("mac-1", "3.1.0", 95.0)])
+            if rot_p[0] in (2, 3):
+                return _status_snap([_wrow("mac-1", "3.1.0", 100.0, draining=True, drained=True)], draining=d_mk, global_draining=True)
+            if rot_p[0] == 4:
+                rot_ord.append("old_online")
+                return _status_snap([_wrow("mac-1", "3.1.0", 101.0, draining=True, drained=True), _wrow("mac-2", "3.2.0", 108.0, draining=True, drained=True)], draining=d_mk, global_draining=True)
+            if rot_p[0] == 5:
+                return _status_snap([_wrow("mac-1", "3.1.0", 101.0, stale=True, status="stale", draining=True, drained=True), _wrow("mac-2", "3.2.0", 110.0, draining=True, drained=True)], draining=d_mk, global_draining=True)
+            if rot_p[0] == 6:
+                rot_ord.append("pre_resume_ready")
+                return _status_snap([_wrow("mac-1", "3.1.0", 101.0, stale=True, status="stale", draining=True, drained=True), _wrow("mac-2", "3.2.0", 115.0, draining=True, drained=True)], draining=d_mk, global_draining=True)
+            if rot_p[0] == 7:
+                return _status_snap([_wrow("mac-1", "3.1.0", 100.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 118.0)])
+            if rot_p[0] == 8:
+                return _status_snap([_wrow("mac-1", "3.1.0", 101.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 120.0)])
+            return _status_snap([_wrow("mac-1", "3.1.0", 101.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 125.0)])
+
+        res_rot = worker_upgrade.upgrade_worker_safely(
+            cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0",
+            worker_status_fn=lambda **_kw: _host_ok(wid="mac-1", ver="3.1.0"),
+            drain_fn=lambda *_a, **kw: (rot_sr.__setitem__(0, kw["reason"]), _dres("*", kw["reason"]))[1],
+            worker_update_fn=lambda **_kw: _upd_ok("mac-2", "3.2.0"),
+            resume_fn=lambda *_a, **_kw: (rot_ord.append("resume"), {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0})[1],
+            status_fn=_rot_st, sleep=lambda s: rot_now.__setitem__(0, rot_now[0] + s), monotonic=lambda: rot_now[0],
+        )
+        self.assertEqual((res_rot["ok"], rot_ord, rot_p[0]), (True, ["old_online", "pre_resume_ready", "resume"], 9))
+
+        # Resume request timeout is capped to remaining settle_timeout (and aborts cleanly when already expired).
+        for end_t, exp_cap in ((6.0, None), (3.5, 2.5)):
+            clk_sr, sr_rs, sc_rs, cap_to = [0.0], [""], [0], []
+
+            def _st_rs(*_a: Any, _et: float = end_t, _c: list[float] = clk_sr, _sr: list[str] = sr_rs, _sc: list[int] = sc_rs, **_kw: Any) -> dict[str, Any]:
+                _sc[0] += 1
+                d_mk = [{"worker_id": "*", "reason": _sr[0], "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": DRAIN_ID}]
+                if _sc[0] == 1:
+                    return _status_snap([_wrow("mac-1", "3.1.0", 95.0)])
+                if _sc[0] == 5:
+                    _c[0] = _et
+                if _sc[0] >= 6:
+                    return _status_snap([_wrow("mac-1", "3.2.0", 110.0 + _sc[0] * 3.0)])
+                return _status_snap([_wrow("mac-1", "3.1.0" if _sc[0] <= 3 else "3.2.0", 98.0 + _sc[0] * 3.0, draining=True, drained=True)], draining=d_mk, global_draining=True)
+
+            with mock.patch.object(worker_drain, "request_worker_resume", side_effect=lambda *_a, _ct=cap_to, **kw: (_ct.append(kw.get("timeout_seconds")), {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0})[1]):
+                res_rs = worker_upgrade.upgrade_worker_safely(
+                    cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", settle_timeout=6.0,
+                    worker_status_fn=lambda **_kw: _host_ok(), status_fn=_st_rs,
+                    drain_fn=lambda *_a, _sr=sr_rs, **kw: (_sr.__setitem__(0, kw["reason"]), _dres("*", kw["reason"]))[1],
+                    worker_update_fn=lambda **_kw: _upd_ok("mac-1", "3.2.0"),
+                    sleep=lambda s, _c=clk_sr: _c.__setitem__(0, _c[0] + s), monotonic=lambda _c=clk_sr: _c[0],
+                )
+            self.assertEqual((res_rs["ok"], cap_to), (exp_cap is not None, [] if exp_cap is None else [exp_cap]))
+
+    def test_upgrade_worker_safely_fail_closed_ownership_and_deadlines(self) -> None:
+        with self.assertRaisesRegex(ValueError, "requires global drain"):
+            worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="mac-1", target_version="3.2.0", worker_status_fn=lambda **_kw: self.fail("must fail before host probe"))
+
+        # Unverified update dicts & exceptions leave drain untouched (reporting drain_uncertain=True, drain_retained=False).
+        for bad_upd, exp_u in (({"ok": False, "error": "ssh timed out"}, "ssh timed out"), (_upd_ok("mac-1", "3.2.0", restarted=False), "restart.restarted!=true"), (_upd_ok("mac-1", "3.2.0", cp_url="https://other.example.com"), "control-plane URL mismatch"), (_upd_ok("*", "3.2.0"), "valid post-restart worker_id"), (runners.RunnerError("ssh closed"), "ssh closed")):
+            sr_u, sc_u = [""], [0]
+            res_bu = worker_upgrade.upgrade_worker_safely(
+                cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", ssh_host="mac-mini.local",
+                worker_status_fn=lambda **_kw: _host_ok(),
+                drain_fn=lambda *_a, _sr=sr_u, **kw: (_sr.__setitem__(0, kw["reason"]), _dres("*", kw["reason"]))[1],
+                worker_update_fn=(lambda _u=bad_upd, **_kw: (_ for _ in ()).throw(_u) if isinstance(_u, BaseException) else _u),
+                resume_fn=lambda *_a, **_kw: self.fail("must not resume on unverified update"),
+                status_fn=lambda *_a, _sr=sr_u, _sc=sc_u, **_kw: (_sc.__setitem__(0, _sc[0] + 1), _status_snap([_wrow("mac-1", "3.1.0", 95.0)]) if _sc[0] == 1 else _status_snap([_wrow("mac-1", "3.1.0", 100.0, draining=True, drained=True)], draining=[{"worker_id": "*", "reason": _sr[0], "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": DRAIN_ID}], global_draining=True))[1],
+            )
+            self.assertEqual((res_bu["ok"], exp_u in res_bu["error"], res_bu["resume"]["skipped"], bool(res_bu.get("drain_uncertain")), bool(res_bu.get("drain_retained"))), (False, True, True, True, False))
+
+        # Post-drain host change / cred failure abort before update and release drain.
+        for post_st, exp_post in ((_host_ok(wid="mac-rotated"), "worker_id changed during drain"), (_host_ok(cp_ok=False), "credential check failed")):
+            ws_q, res_toks = [_host_ok(), post_st], []
+            res_p = worker_upgrade.upgrade_worker_safely(
+                cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0",
+                worker_status_fn=lambda _q=ws_q, **_kw: _q.pop(0),
+                status_fn=lambda *_a, **_kw: _status_snap([_wrow("mac-1", "3.1.0", 95.0), _wrow("mac-rotated", "3.1.0", 95.0)]),
+                drain_fn=lambda *_a, **kw: _dres("*", kw["reason"]),
+                worker_update_fn=lambda **_kw: self.fail("must not update"),
+                resume_fn=lambda *_a, _rt=res_toks, **kw: (_rt.append(kw["expected_drain_token"]), {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0})[1],
+            )
+            self.assertEqual((res_p["ok"], exp_post in res_p["error"], res_toks), (False, True, [DRAIN_TOKEN]))
+
+        # Ambiguous drain acquisition (no token) never calls resume and sets drain_uncertain=True; 409 never calls resume; exc.drain_token releases exact token; pre-acquisition timeout does NOT set drain_uncertain.
+        ok_st = lambda *_a, **_kw: _status_snap([_wrow("mac-1", "3.1.0", 95.0)])  # noqa: E731
+        res_amb = worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", worker_status_fn=lambda **_kw: _host_ok(), status_fn=ok_st, drain_fn=lambda *_a, **_kw: (_ for _ in ()).throw(worker_drain.WorkerDrainError("connection reset")), resume_fn=lambda *_a, **_kw: self.fail("must not resume without drain_token"))
+        self.assertEqual((res_amb["ok"], res_amb.get("drain_uncertain")), (False, True))
+
+        res_409 = worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", worker_status_fn=lambda **_kw: _host_ok(), status_fn=ok_st, drain_fn=lambda *_a, **_kw: (_ for _ in ()).throw(worker_drain.WorkerDrainConflictError("HTTP 409", status_code=409)), resume_fn=lambda *_a, **_kw: self.fail("must not resume on 409"))
+        self.assertEqual((res_409["ok"], res_409["resume"], res_409.get("drain_uncertain")), (False, None, None))
+
+        to_tok: list[str] = []
+        res_to = worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", worker_status_fn=lambda **_kw: _host_ok(), status_fn=ok_st, drain_fn=lambda *_a, **_kw: (_ for _ in ()).throw(worker_drain.WorkerDrainError("timed out", drain_token=DRAIN_TOKEN)), resume_fn=lambda *_a, **kw: (to_tok.append(kw["expected_drain_token"]), {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 1})[1])
+        self.assertEqual((res_to["ok"], to_tok, res_to["resume"]["ok"]), (False, [DRAIN_TOKEN], True))
+
+        pre_clk = iter([0.0, 10.0]).__next__
+        res_pre_exp = worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", drain_timeout=5.0, worker_status_fn=lambda **_kw: _host_ok(), status_fn=ok_st, drain_fn=lambda *_a, **_kw: self.fail("must not dispatch drain after deadline"), resume_fn=lambda *_a, **_kw: self.fail("must not resume when drain was never dispatched"), monotonic=pre_clk)
+        self.assertEqual((res_pre_exp["ok"], "exceeded before drain acquisition" in res_pre_exp["error"], res_pre_exp.get("drain_uncertain")), (False, True, None))
+
+        # Lost drain ownership during pre-resume wait sets drain_lost=True, drain_retained=False without calling resume.
+        sr_l, sc_l, clk_l = [""], [0], [0.0]
+        res_lost = worker_upgrade.upgrade_worker_safely(
+            cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", settle_timeout=5.0,
+            worker_status_fn=lambda **_kw: _host_ok(),
+            drain_fn=lambda *_a, **kw: (sr_l.__setitem__(0, kw["reason"]), _dres("*", kw["reason"]))[1],
+            worker_update_fn=lambda **_kw: _upd_ok("mac-1", "3.2.0"),
+            resume_fn=lambda *_a, **_kw: self.fail("must not resume after lost drain"),
+            status_fn=lambda *_a, **_kw: (sc_l.__setitem__(0, sc_l[0] + 1), _status_snap([_wrow("mac-1", "3.1.0", 95.0)]) if sc_l[0] == 1 else (_status_snap([_wrow("mac-1", "3.1.0", 100.0, draining=True, drained=True)], draining=[{"worker_id": "*", "reason": sr_l[0], "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": DRAIN_ID}], global_draining=True) if sc_l[0] <= 3 else _status_snap([_wrow("mac-1", "3.2.0", 110.0)])))[1],
+            sleep=lambda s: clk_l.__setitem__(0, clk_l[0] + s), monotonic=lambda: clk_l[0],
+        )
+        self.assertEqual((res_lost["ok"], res_lost.get("drain_lost"), res_lost.get("drain_retained")), (False, True, False))
+
+        # Default drain path shares one drain_deadline across POST /worker/drain and in-flight drain polling.
+        sh_clk, sh_sr, sh_res = [0.0], [""], []
+        def _slow_post(*_a: Any, **kw: Any) -> dict[str, Any]:
+            self.assertEqual(kw["timeout_seconds"], 5.0)
+            sh_sr[0] = kw["reason"]
+            sh_clk[0] = 4.0
+            return {**_dres("*", kw["reason"]), "drained": False, "in_flight_jobs": 1}
+        with mock.patch.object(worker_drain, "request_worker_drain", side_effect=_slow_post):
+            res_sh = worker_upgrade.upgrade_worker_safely(
+                cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", drain_timeout=5.0,
+                worker_status_fn=lambda **_kw: _host_ok(),
+                worker_update_fn=lambda **_kw: self.fail("must time out before update"),
+                resume_fn=lambda *_a, **kw: (sh_res.append(kw["expected_drain_token"]), {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 1})[1],
+                status_fn=lambda *_a, **_kw: _status_snap([_wrow("mac-1", "3.1.0", 95.0)]) if not sh_sr[0] else _status_snap([{**_wrow("mac-1", "3.1.0", 100.0, draining=True, drained=False), "in_flight_jobs": 1}], draining=[{"worker_id": "*", "reason": sh_sr[0], "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": DRAIN_ID}], global_draining=True),
+                sleep=lambda s: sh_clk.__setitem__(0, sh_clk[0] + s), monotonic=lambda: sh_clk[0],
+            )
+        self.assertEqual((res_sh["ok"], sh_clk[0], sh_res), (False, 5.0, [DRAIN_TOKEN]))
 
 
 if __name__ == "__main__":
