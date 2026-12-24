@@ -12,12 +12,7 @@ from tests.test_github_app import FakeGitHubServer, _dummy_signer, _json_respons
 
 REPO = "acme/widget"
 SHA_A, SHA_B = "a" * 40, "b" * 40
-FAIL_A = [{
-    "name": "ci/unit", "head_sha": SHA_A, "status": "completed", "conclusion": "failure",
-    "html_url": "https://evil.example/run",
-    "details_url": "https://github.com/acme/widget/actions/runs/77",
-    "app": {"slug": "github-actions"},
-}]
+FAIL_A = [{"name": "ci/unit", "head_sha": SHA_A, "status": "completed", "conclusion": "failure", "html_url": "https://evil.example/run", "details_url": "https://github.com/acme/widget/actions/runs/77", "app": {"slug": "github-actions"}}]
 
 
 class _StewardCommentServer(FakeGitHubServer):
@@ -25,6 +20,7 @@ class _StewardCommentServer(FakeGitHubServer):
         super().__init__(profile_name="active_pr_ops", allow_actions_read=True)
         self.posted_comments: list[tuple[str, str]] = []
         self.patched_comments: list[tuple[int, str]] = []
+        self.commit_messages: dict[int, str] = {}
         self._next_cid = 200
 
     def api_transport(self, method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float) -> RawHttpResponse:
@@ -33,11 +29,7 @@ class _StewardCommentServer(FakeGitHubServer):
         pl = json.loads(body.decode("utf-8")) if body else {}
         if method == "POST" and len(tail) == 3 and tail[0] == "issues" and tail[2] == "comments":
             self._next_cid += 1
-            cm = {
-                "id": self._next_cid, "body": pl["body"],
-                "issue_url": f"https://api.github.com/repos/{REPO}/issues/{int(tail[1])}",
-                "user": {"login": "code-mower-app[bot]", "type": "Bot"},
-            }
+            cm = {"id": self._next_cid, "body": pl["body"], "issue_url": f"https://api.github.com/repos/{REPO}/issues/{int(tail[1])}", "user": {"login": "code-mower-app[bot]", "type": "Bot"}}
             self.posted_comments.append((path, pl["body"]))
             self.comments.setdefault((REPO, int(tail[1])), []).append(cm)
             return _json_response(201, cm)
@@ -51,7 +43,7 @@ class _StewardCommentServer(FakeGitHubServer):
                 self.patched_comments.append((cid, pl["body"]))
             return _json_response(200, hit)
         if method == "GET" and len(tail) == 3 and tail[0] == "pulls" and tail[2] in {"commits", "reviews"}:
-            return _json_response(200, [] if tail[2] == "reviews" else [{"sha": self.prs[(REPO, int(tail[1]))]["head"]["sha"], "commit": {"message": "feat: x"}}])
+            return _json_response(200, [] if tail[2] == "reviews" else [{"sha": self.prs[(REPO, int(tail[1]))]["head"]["sha"], "commit": {"message": self.commit_messages.get(int(tail[1]), "feat: x")}}])
         return super().api_transport(method, url, headers, body, timeout)
 
     def setup_pr(self, pr_num: int, *, head_sha: str = SHA_A, labels: tuple[str, ...] = ("builder:cursor",), checks: list[dict[str, Any]] | None = None) -> None:
@@ -67,12 +59,7 @@ def _make_client(srv: _StewardCommentServer) -> GitHubAppClient:
 
 
 def _snap(pr_num: int, pol: policy_parity.RepoPolicy, **kw: Any) -> PullRequestSnapshot:
-    base = dict(
-        repo=REPO, repo_id=101, pr_number=pr_num, head_sha=SHA_A, state="open", draft=False, author="dev",
-        labels=("builder:cursor",), head_ref="cursor/steward-demo", base_ref="main", default_branch="main",
-        updated_at="", changed_files=("src/app.py",), check_runs=tuple(FAIL_A), repo_policy=pol,
-        app_bot_login="code-mower-app[bot]",
-    )
+    base: dict[str, Any] = dict(repo=REPO, repo_id=101, pr_number=pr_num, head_sha=SHA_A, state="open", draft=False, author="dev", labels=("builder:cursor",), head_ref="cursor/steward-demo", base_ref="main", default_branch="main", updated_at="", changed_files=("src/app.py",), check_runs=tuple(FAIL_A), repo_policy=pol, app_bot_login="code-mower-app[bot]")
     base.update(kw)
     return PullRequestSnapshot(**base)
 
@@ -96,13 +83,14 @@ class PrStewardCiCommentsTests(unittest.TestCase):
             srv.prs[(REPO, 20)]["head"]["ref"] = "feat/custom-bot"
             Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol_alias}, state_store=store).reconcile_pr(REPO, 20, event_action="edited")
             self.assertEqual((len(srv.posted_comments), srv.posted_comments[-1][0], "@cursor" in srv.posted_comments[-1][1]), (2, f"/repos/{REPO}/issues/20/comments", True))
-            # Conflicting canonical mentions and lineage failure (resolved_builder=None) both omit @mention cleanly.
+            # Conflicting canonical mentions and commit-trailer vs label conflicts omit @mention cleanly.
             pol_conflict = policy_parity.RepoPolicy(steward_surface_ci_failures=True, pr_ops_config={"builder_identity": {"fix_round_mentions": {"claude": "@claude-a", "claude_audit": "@claude-b"}}})
             srv.setup_pr(21, head_sha=SHA_A, labels=("builder:claude",), checks=FAIL_A)
             Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol_conflict}, state_store=store).reconcile_pr(REPO, 21)
             self.assertEqual((len(srv.posted_comments), "@claude" in srv.posted_comments[-1][1]), (3, False))
             srv.setup_pr(22, head_sha=SHA_A, checks=FAIL_A)
-            rec._reconcile_pr_steward_ci_comments(_snap(22, pol), srv.prs[(REPO, 22)], repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0, resolved_labels=("builder:cursor",), resolved_builder=None)
+            srv.commit_messages[22] = "feat: x\n\nCODE_MOWER_BUILDER:codex"
+            rec.reconcile_pr(REPO, 22)
             self.assertEqual((len(srv.posted_comments), "@cursor" in srv.posted_comments[-1][1]), (4, False))
 
     def test_fail_closed_drift_claims_deleted_recovery_and_housekeeping(self) -> None:
@@ -195,13 +183,11 @@ class PrStewardCiCommentsTests(unittest.TestCase):
             self.assertEqual(len(srv.patched_comments), patches_before)
             dedup_snap = _snap(27, pol, check_runs=(), commit_statuses=({"context": "CI/Build", "state": "success"}, {"context": "ci/build", "state": "failure"}))
             self.assertEqual(len(rec._summarize_snapshot_ci_for_steward(dedup_snap)[0]), 1)
-            # Failed live comment listing + 404 persisted_cid clears stale ID without posting a duplicate comment!
+            # Failed live comment listing + 404 persisted_cid clears stale ID without posting a duplicate comment, and preserves watermark against older snapshots!
             srv.comments[(REPO, 26)] = []
             cli_list_err = _make_client(srv)
             cli_list_err.list_issue_comments = lambda *a, **k: (_ for _ in ()).throw(GitHubAPIError("GET", "/comments", 500, "err"))  # type: ignore[method-assign]
-            Reconciler(cli_list_err, clock=srv.clock, repo_policies={REPO: pol}, state_store=store)._reconcile_pr_steward_ci_comments(_snap(26, pol, comments=()), srv.prs[(REPO, 26)], repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0)
+            srv.clock.advance(5.0)
+            Reconciler(cli_list_err, clock=srv.clock, repo_policies={REPO: pol}, state_store=store)._reconcile_pr_steward_ci_comments(_snap(26, pol, comments=()), srv.prs[(REPO, 26)], repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0, snapshot_started_at=srv.clock())
+            rec._reconcile_pr_steward_ci_comments(_snap(26, pol, comments=()), srv.prs[(REPO, 26)], repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0, snapshot_started_at=srv.clock() - 2.0)
             self.assertEqual((len(srv.posted_comments), store.get_steward_ci_comment_id(REPO, 26)), (2, None))
-
-
-if __name__ == "__main__":
-    unittest.main()

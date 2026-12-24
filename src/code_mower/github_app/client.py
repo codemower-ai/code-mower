@@ -1170,12 +1170,12 @@ class GitHubAppClient:
         self._record_repo_meta(repo, (resp.payload.get("base") or {}).get("repo"))
         return resp.payload
 
-    def _list_pr_ops(self, path: str, per_page: int, max_pages: int) -> list[dict[str, Any]]:
+    def _list_pr_ops(self, path: str, per_page: int, max_pages: int, *, halt_on_forbidden: bool = True, halt_on_unauthorized: bool = True, allow_retry: bool = True) -> list[dict[str, Any]]:
         if type(per_page) is not int or not 1 <= per_page <= 100:
             raise ValueError("per_page must be between 1 and 100")
         items: list[dict[str, Any]] = []
         for page in range(1, max_pages + 1):
-            resp = self.request("GET", f"{path}?per_page={per_page}&page={page}")
+            resp = self.request("GET", f"{path}?per_page={per_page}&page={page}", halt_on_forbidden=halt_on_forbidden, halt_on_unauthorized=halt_on_unauthorized, allow_retry=allow_retry)
             if not isinstance(resp.payload, list) or not all(isinstance(row, dict) for row in resp.payload):
                 raise GitHubAPIError("GET", path, 502, "expected an array of objects")
             items.extend(resp.payload)
@@ -1183,8 +1183,8 @@ class GitHubAppClient:
                 return items
         raise GitHubAPIError("GET", path, 502, f"PR metadata exceeded max_pages={max_pages}")
 
-    def list_pull_commits(self, repo: str, pr_number: int, *, per_page: int = 100, max_pages: int = 10) -> list[dict[str, Any]]:
-        return self._list_pr_ops(f"{self._repo_prefix(repo)}/pulls/{_positive_id(pr_number)}/commits", per_page, max_pages)
+    def list_pull_commits(self, repo: str, pr_number: int, *, per_page: int = 100, max_pages: int = 10, halt_on_forbidden: bool = True, halt_on_unauthorized: bool = True, allow_retry: bool = True) -> list[dict[str, Any]]:
+        return self._list_pr_ops(f"{self._repo_prefix(repo)}/pulls/{_positive_id(pr_number)}/commits", per_page, max_pages, halt_on_forbidden=halt_on_forbidden, halt_on_unauthorized=halt_on_unauthorized, allow_retry=allow_retry)
 
     def list_pull_review_comments(self, repo: str, pr_number: int, review_id: int, *, per_page: int = 100, max_pages: int = 10) -> list[dict[str, Any]]:
         path = f"{self._repo_prefix(repo)}/pulls/{_positive_id(pr_number)}/reviews/{_positive_id(review_id)}/comments"

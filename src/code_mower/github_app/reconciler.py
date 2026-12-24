@@ -3831,14 +3831,34 @@ class Reconciler:
         exp_builder_labels = _builder_label_set(eff_labels)
 
         def _resolve_mention() -> str | None:
-            if resolved_builder is None:
-                return None
             raw_m = ident.get("fix_round_mentions") if isinstance(ident.get("fix_round_mentions"), Mapping) else None
+            if resolved_builder is None or not isinstance(raw_m, Mapping):
+                return None
             present_l = {str(lbl).strip().lower() for lbl in eff_labels}
             unmapped = tuple(lbl for lbl in eff_labels if str(lbl).strip().lower() not in mapped_keys)
-            raw_cands = [resolved_builder.strip().lower()] if resolved_builder.strip() else [str(v).strip().lower() for k, v in cfg_lbls.items() if isinstance(k, str) and isinstance(v, str) and k.strip().lower() in present_l] + list(_builder_vendors(unmapped))
+            label_cands = [str(v).strip().lower() for k, v in cfg_lbls.items() if isinstance(k, str) and isinstance(v, str) and k.strip().lower() in present_l] + list(_builder_vendors(unmapped))
+            raw_cands = ([resolved_builder.strip().lower()] if resolved_builder.strip() else []) + label_cands
+            if not resolved_builder.strip() and label_cands:
+                try:
+                    commits = self._client.list_pull_commits(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)
+                    if (confirmed_pr.get("commits", len(commits)) != len(commits) or (commits and str(commits[-1].get("sha") or "").lower() != head_sha)
+                            or any(not isinstance(row.get("commit"), Mapping) or not isinstance(row["commit"].get("message"), str) for row in commits)):
+                        return None
+                    _, lin = pr_ops_parity.lib.lineage_decision(
+                        pr_ops_parity.lineage_core.Target(slug, pr_number, snapshot.head_ref, head_sha), pr_ops_parity.lib.lineage_identity(cfg),
+                        pr_ops_parity.lineage_core.Authorities(policy_parity.effective_decision_authorities(snapshot, owners=policy_parity.merge_decision_authorities(policy.owner_logins, snapshot.owner_logins))),
+                        pr_ops_parity.lineage_core.History(list(snapshot.comments)), author=snapshot.author, labels=tuple(eff_labels),
+                        commit_messages=tuple(row["commit"]["message"] for row in commits),
+                    )
+                except _FATAL_AUTH_ERRORS:
+                    raise
+                except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, ValueError, KeyError, TypeError, pr_ops_parity.lineage_core.ContractError):
+                    return None
+                if lin.status != "ready":
+                    return None
+                raw_cands.extend(c.strip().lower() for c in (lin.current_writer, *lin.contributors) if isinstance(c, str) and c.strip())
             canon_builders = {vendor_families.canonicalize_lane_alias(c) for c in raw_cands if c}
-            if not (isinstance(raw_m, Mapping) and len(canon_builders) == 1 and "" not in canon_builders and "human" not in canon_builders):
+            if not (len(canon_builders) == 1 and "" not in canon_builders and "human" not in canon_builders):
                 return None
             b_canon = next(iter(canon_builders))
             canon_hits = {v.strip() for k, v in raw_m.items() if isinstance(k, str) and isinstance(v, str) and v.strip() and vendor_families.canonicalize_lane_alias(k) == b_canon}
@@ -3895,7 +3915,7 @@ class Reconciler:
                 and isinstance(raw_live_labels, (list, tuple)) and _builder_label_set(raw_live_labels) == exp_builder_labels
             )
 
-        key, claimed_local, claim_tok, created_cid, clear_cid, wrote_comment = (slug, pr_number), False, None, None, False, False
+        key, claimed_local, claim_tok, created_cid, clear_cid, wrote_comment, head_verified = (slug, pr_number), False, None, None, False, False, False
         with self._steward_comment_lock:
             if key not in self._steward_comment_inflight:
                 self._steward_comment_inflight.add(key)
@@ -3916,6 +3936,7 @@ class Reconciler:
 
             if not _claim_live():
                 return
+            head_verified = True
             live_existing: tuple[int, str] | None = None
             list_ok = False
             try:
@@ -3966,6 +3987,8 @@ class Reconciler:
                     self._state_store.finish_steward_ci_comment(slug, pr_number, claim_tok, comment_id=created_cid, clear_comment_id=(clear_cid and created_cid is None), wrote_comment=wrote_comment, now=self._clock())
                 except (GateStateStoreError, sqlite3.Error):
                     pass
+            if head_verified and not wrote_comment:
+                _record_observed()
             with self._steward_comment_lock:
                 self._steward_comment_inflight.discard(key)
 
