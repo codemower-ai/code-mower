@@ -3556,7 +3556,7 @@ class Reconciler:
             if auto_read and not self._auto_read_privacy_ok(repo_private): return policy_parity.RepoPolicy(policy_error="repo_policy_private_config_required")  # noqa: E701
             if not branch: return policy_parity.RepoPolicy(policy_error="repo_policy_invalid")  # noqa: E701
             try:
-                if not auto_read: return policy_parity.parse_repo_policy_text(self._client.get_default_branch_config_text(slug, branch, repo_private=repo_private))  # noqa: E701
+                if not auto_read: return policy_parity.parse_repo_policy_text(self._client.get_default_branch_config_text(slug, branch, repo_private=repo_private, halt_on_unauthorized=halt_on_unauthorized, allow_retry=allow_retry) if (not halt_on_unauthorized or not allow_retry) else self._client.get_default_branch_config_text(slug, branch, repo_private=repo_private))  # noqa: E701
                 fetched = self._client.get_default_branch_policy_text(slug, branch, repo_private=repo_private, halt_on_unauthorized=halt_on_unauthorized, allow_retry=allow_retry) if (not halt_on_unauthorized or not allow_retry) else self._client.get_default_branch_policy_text(slug, branch, repo_private=repo_private)
             except PermissionProfileError: return policy_parity.RepoPolicy(policy_error="repo_policy_private_config_required" if repo_private is not False else "repo_policy_invalid")  # noqa: E701
             except GitHubAPIError as exc:
@@ -3841,7 +3841,7 @@ class Reconciler:
                                 live_existing = _find_steward_comment((cm,)) if cm_ok else None
                                 if live_existing is None: clear_cid = True  # noqa: E701
                             if live_existing is None:
-                                live_existing = _find_steward_comment(self._client.list_issue_comments(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False))
+                                live_existing = _find_steward_comment(self._client.list_issue_comments(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False))
                             live_ci = _summarize_ci(
                                 self._client.list_check_runs(slug, head_sha, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False),
                                 self._client.list_commit_statuses(slug, head_sha, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False),

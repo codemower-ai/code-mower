@@ -141,6 +141,17 @@ class PrStewardCiCommentsTests(unittest.TestCase):
             srv.setup_pr(33, head_sha=SHA_A, checks=fail_a)
             Reconciler(_make_client(srv), clock=srv.clock, repo_policies={}, state_store=store)._reconcile_pr_steward_ci_comments(replace(snap19, pr_number=33), srv.prs[(REPO, 33)], repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0)
             self.assertEqual(len(srv.posted_comments), before_c32)
+            # Non-halting best-effort flags are forwarded on single-file policy read AND comment rediscovery (allow_retry=False)!
+            cli_cfg = _make_client(srv); seen_cfg: list[tuple[bool, bool]] = []; seen_list: list[bool] = []  # noqa: E702
+            cli_cfg._allow_single_file_config_read = True
+            cli_cfg.get_default_branch_config_text = lambda r, b, **k: (seen_cfg.append((bool(k.get("halt_on_unauthorized", True)), bool(k.get("allow_retry", True)))), "steward:\n  surface_ci_failures: true\n")[1]  # type: ignore[method-assign]
+            rec_cfg = Reconciler(cli_cfg, clock=srv.clock, repo_policies={}, state_store=store)
+            rec_cfg._reconcile_pr_steward_ci_comments(replace(snap19, pr_number=33), srv.prs[(REPO, 33)], repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0)
+            orig_list = rec._client.list_issue_comments
+            rec._client.list_issue_comments = lambda *a, **k: (seen_list.append(bool(k.get("allow_retry", True))), orig_list(*a, **k))[1]  # type: ignore[method-assign]
+            srv.setup_pr(34, head_sha=SHA_A, checks=fail_a)
+            rec._reconcile_pr_steward_ci_comments(replace(snap19, pr_number=34), srv.prs[(REPO, 34)], repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0)
+            self.assertEqual((seen_cfg[:1], seen_list), ([(False, False)], [False]))
 
 
 if __name__ == "__main__":

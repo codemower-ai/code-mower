@@ -1776,10 +1776,10 @@ class GitHubAppClient:
         except (ValueError, UnicodeError) as exc:
             raise ValueError(f"invalid default-branch {expected_path} payload") from exc
 
-    def get_default_branch_config_text(self, repo: str, default_branch: str, *, max_bytes: int = MAX_SINGLE_FILE_CONFIG_BYTES, repo_private: bool | None = None) -> str:
+    def get_default_branch_config_text(self, repo: str, default_branch: str, *, max_bytes: int = MAX_SINGLE_FILE_CONFIG_BYTES, repo_private: bool | None = None, halt_on_unauthorized: bool = True, allow_retry: bool = True) -> str:
         slug = self._allowlist.assert_allowed(repo)
         self._assert_policy_read_allowed(slug, default_branch, max_bytes=max_bytes, repo_private=repo_private)
-        pl = self.request("GET", f"{self._repo_prefix(slug)}/contents/code-mower.yml?ref={quote(default_branch, safe='/')}", halt_on_not_found=False, halt_on_forbidden=False).payload
+        pl = self.request("GET", f"{self._repo_prefix(slug)}/contents/code-mower.yml?ref={quote(default_branch, safe='/')}", halt_on_not_found=False, halt_on_forbidden=False, halt_on_unauthorized=halt_on_unauthorized, allow_retry=allow_retry).payload
         return self._decode_policy_file_payload(pl, "code-mower.yml", max_bytes=max_bytes)[0]
 
     def get_default_branch_policy_text(self, repo: str, default_branch: str, *, max_bytes: int = MAX_SINGLE_FILE_CONFIG_BYTES, repo_private: bool | None = None, halt_on_unauthorized: bool = True, allow_retry: bool = True) -> tuple[str, str, str] | None:
