@@ -70,7 +70,7 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         ssh_envs: list[dict[str, str]] = []
         wid_ssh, err_ssh = worker_upgrade.preflight_worker_host(ssh_host="mac-mini.local", cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.2.0", check_control_plane=False, run=lambda cmd, **kw: (ssh_envs.append(dict(kw.get("env") or {})), mock.Mock(returncode=0, stdout=json.dumps({"action": "service.status", **_host_ok()}), stderr=""))[1], env={"PATH": "/usr/bin", worker.WORKER_TOKEN_ENV_KEY: SECRET_TOKEN}, home=self.tmp)
         self.assertEqual((wid_ssh, err_ssh, worker.WORKER_TOKEN_ENV_KEY in ssh_envs[0]), ("mac-1", None, False))
-        for loop_url in ("http://127.0.0.1:8080", "https://127.0.0.1:8443", "https://localhost:8443", "https://127.1:8443", "https://2130706433:8443", "https://[::ffff:127.0.0.1]:8443", "https://[::1]:8443"):
+        for loop_url in ("http://127.0.0.1:8080", "https://127.0.0.1:8443", "https://localhost.:8443", "https://foo.localhost.:8443", "https://%6cocalhost:8443", "https://127%2e0%2e0%2e1:8443", "https://0.0.0.0:8443", "https://[::]:8443", "https://[::ffff:0.0.0.0]:8443", "https://127.1:8443", "https://2130706433:8443", "https://[::ffff:127.0.0.1]:8443", "https://[::1]:8443"):
             _, err_loop = worker_upgrade.preflight_worker_host(ssh_host="mac-mini.local", cp_url=loop_url, token=SECRET_TOKEN, worker_id="*", target_version="3.2.0", allow_insecure_localhost=True, check_control_plane=False, worker_status_fn=lambda _u=loop_url, **_kw: _host_ok(url=_u))
             self.assertIsNotNone(err_loop, msg=f"url={loop_url}")
 
@@ -87,8 +87,20 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         ok = worker_upgrade.wait_worker_converged(lambda *_a, **_kw: snaps.pop(0), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-2", target_version="3.2.0", pre_upgrade_seen={"mac-1": 90.0}, pre_upgrade_online={"mac-1"}, timeout_seconds=20.0, sleep=lambda s: now.__setitem__(0, now[0] + s), monotonic=lambda: now[0])
         self.assertEqual((ok, snaps), (True, []))
 
-        # Ambiguous old_wid liveness (missing/non-stale status) never converges.
-        self.assertFalse(worker_upgrade.wait_worker_converged(lambda *_a, **_kw: _status_snap([{"worker_id": "mac-1", "version": "3.1.0", "last_seen_at": 90.0, "stale": None, "status": "unknown"}, _wrow("mac-2", "3.2.0", 150.0)]), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-2", target_version="3.2.0", pre_upgrade_seen={"mac-1": 90.0}, pre_upgrade_online={"mac-1"}, timeout_seconds=2.0, sleep=lambda _s: None, monotonic=iter([0.0, 0.5, 1.0, 3.0]).__next__))
+        # Ambiguous old_wid liveness (missing/non-stale status) never converges even across multiple fresh polls.
+        amb_now, amb_seen = [0.0], [140.0]
+        self.assertFalse(worker_upgrade.wait_worker_converged(lambda *_a, **_kw: (amb_seen.__setitem__(0, amb_seen[0] + 5.0), _status_snap([{"worker_id": "mac-1", "version": "3.1.0", "last_seen_at": 90.0, "stale": None, "status": "unknown"}, _wrow("mac-2", "3.2.0", amb_seen[0])]))[1], GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-2", target_version="3.2.0", pre_upgrade_seen={"mac-1": 90.0}, pre_upgrade_online={"mac-1"}, timeout_seconds=8.0, sleep=lambda s: amb_now.__setitem__(0, amb_now[0] + s), monotonic=lambda: amb_now[0]))
+        self.assertGreaterEqual(amb_seen[0], 160.0)
+
+        # Active target drain marker in draining_workers blocks convergence even if row.draining is False, requiring a fresh heartbeat after marker clears.
+        mk_snaps = [
+            _status_snap([_wrow("mac-1", "3.2.0", 110.0, draining=False)], draining=[{"worker_id": "mac-1", "reason": "ops", "requested_by": "alice", "requested_at": 5.0, "drain_id": OTHER_DRAIN_ID}]),
+            _status_snap([_wrow("mac-1", "3.2.0", 115.0, draining=False)]),
+            _status_snap([_wrow("mac-1", "3.2.0", 120.0, draining=False)]),
+        ]
+        mk_now = [0.0]
+        self.assertTrue(worker_upgrade.wait_worker_converged(lambda *_a, **_kw: mk_snaps.pop(0), GATE_URL, SECRET_TOKEN, wid="mac-1", old_wid="mac-1", expected_wid="mac-1", target_version="3.2.0", pre_upgrade_seen={"mac-1": 100.0}, timeout_seconds=15.0, sleep=lambda s: mk_now.__setitem__(0, mk_now[0] + s), monotonic=lambda: mk_now[0]))
+        self.assertEqual(mk_snaps, [])
 
         # Same-ID convergence succeeds strictly after baseline and rejects stale/equal timestamps.
         same_snaps = [_status_snap([_wrow("mac-1", "3.2.0", 100.0)]), _status_snap([_wrow("mac-1", "3.2.0", 105.0)])]
@@ -110,8 +122,15 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         for bad_to in (0.0, -1.0, float("nan")):
             with self.assertRaises(worker_drain.WorkerDrainError):
                 worker_upgrade.wait_worker_converged(lambda *_a, **_kw: _status_snap([]), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-1", target_version="3.2.0", pre_upgrade_seen={"mac-1": 10.0}, timeout_seconds=bad_to)
-        clk = [0.0]
-        self.assertFalse(worker_upgrade.wait_worker_converged(lambda *_a, **_kw: (clk.__setitem__(0, clk[0] + 10.0), _status_snap([_wrow("mac-1", "3.2.0", 200.0)]))[1], GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-1", target_version="3.2.0", pre_upgrade_seen={"mac-1": 100.0}, timeout_seconds=5.0, sleep=lambda _s: None, monotonic=lambda: clk[0]))
+        clk, late_calls = [0.0], [0]
+        def _late_status(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            late_calls[0] += 1
+            if late_calls[0] == 1:
+                return _status_snap([_wrow("mac-1", "3.2.0", 105.0)])
+            clk[0] += 10.0
+            return _status_snap([_wrow("mac-1", "3.2.0", 200.0)])
+        self.assertFalse(worker_upgrade.wait_worker_converged(_late_status, GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-1", target_version="3.2.0", pre_upgrade_seen={"mac-1": 100.0}, timeout_seconds=5.0, sleep=lambda s: clk.__setitem__(0, clk[0] + s), monotonic=lambda: clk[0]))
+        self.assertEqual(late_calls[0], 2)
 
     def test_drain_and_wait_on_acquired_fires_before_poll_interrupt(self) -> None:
         captured: list[str] = []

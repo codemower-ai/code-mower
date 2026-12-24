@@ -50,25 +50,36 @@ def _heartbeat_map(status_payload: Mapping[str, Any]) -> dict[str, float]:
     return out
 
 
+def _is_local_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return ip.is_loopback or ip.is_unspecified or (isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None and (ip.ipv4_mapped.is_loopback or ip.ipv4_mapped.is_unspecified))
+
+
 def _is_loopback_host(host: str | None) -> bool:
-    h = (host or "").strip().rstrip(".").lower()
+    raw = (host or "").strip()
+    if not raw or "%" in raw:
+        return True
+    try:
+        h = raw.encode("ascii").decode("idna").rstrip(".").lower()
+    except UnicodeError:
+        return True
     if h in {"localhost", "ip6-localhost", "ip6-loopback"} or h.endswith(".localhost"):
         return True
     try:
-        ip = ipaddress.ip_address(h)
-        return ip.is_loopback or (isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None and ip.ipv4_mapped.is_loopback)
+        return _is_local_ip(ipaddress.ip_address(h))
     except ValueError:
         pass
     try:
-        return ipaddress.IPv4Address(socket.inet_aton(h)).is_loopback
+        return _is_local_ip(ipaddress.IPv4Address(socket.inet_aton(h)))
     except OSError:
         return False
 
 
 def _validate_cp_url(raw_url: str, *, ssh_host: str | None, allow_insecure_localhost: bool) -> str:
     norm = worker_drain._validate_base_url(raw_url, allow_insecure_localhost=(allow_insecure_localhost and ssh_host is None))
-    if ssh_host is not None and _is_loopback_host(urlparse.urlsplit(norm).hostname):
-        raise worker_drain.WorkerDrainError(f"refusing loopback control-plane URL {norm!r} for remote worker host {ssh_host!r}")
+    if ssh_host is not None:
+        parsed = urlparse.urlsplit(norm)
+        if "%" in parsed.netloc or _is_loopback_host(parsed.hostname):
+            raise worker_drain.WorkerDrainError(f"refusing loopback or encoded control-plane URL {norm!r} for remote worker host {ssh_host!r}")
     return norm
 
 
@@ -197,7 +208,15 @@ def wait_worker_converged(
                 old_alive = bool(rotated and any(not _is_confirmed_offline(w) for w in old_rows))
                 target_row = next((w for w in online if w.get("worker_id") == target_id), None)
                 seen = _finite_float(target_row.get("last_seen_at")) if target_row is not None else None
-                is_draining = (st.get("global_draining") is not False) or (target_row is not None and target_row.get("draining") is not False)
+                markers = worker_drain._drain_markers(st.get("draining_workers"))
+                is_draining = (
+                    markers is None
+                    or wid in markers
+                    or target_id in markers
+                    or worker_drain.GLOBAL_DRAIN_TARGET in markers
+                    or st.get("global_draining") is not False
+                    or (target_row is not None and target_row.get("draining") is not False)
+                )
                 if old_alive or is_draining:
                     saw_blocked = True
                     if seen is not None:
