@@ -8,21 +8,22 @@ description: Fast, deterministic pre-push verification checklist for codemower-a
 Run these checks before every commit/push. Fix every failure at the root cause.
 
 ## 1. Fast Gate
+Run with the repository virtual environment (`.venv/bin/python`, per `CONTRIBUTING.md`):
 ```bash
-ruff check src tests scripts
-python3 scripts/privacy_scan.py
-PYTHONPATH=src python3 -m unittest tests/test_ci_and_doc_contracts.py tests/test_docs_lifecycle.py
+.venv/bin/ruff check src tests scripts
+.venv/bin/python scripts/privacy_scan.py
+PYTHONPATH=src .venv/bin/python -m unittest tests/test_ci_and_doc_contracts.py tests/test_docs_lifecycle.py
 ```
-Plus focused `PYTHONPATH=src python3 -m unittest <relevant test modules>` for every changed area.
+Plus focused `PYTHONPATH=src .venv/bin/python -m unittest <relevant test modules>` for every changed area.
 
 ## 2. Real End-to-End Proof
-- **CLI / Policy / Gate / Audit changes:** `PYTHONPATH=src python3 -m code_mower.cli smoke` (`red -> fixed -> green`) and `PYTHONPATH=src python3 -m code_mower.cli policy validate` (also required for policy-only changes).
+- **CLI / Policy / Gate / Audit changes:** `PYTHONPATH=src .venv/bin/python -m code_mower.cli smoke` (`red -> fixed -> green`) and `PYTHONPATH=src .venv/bin/python -m code_mower.cli policy validate` (also required for policy-only changes).
 - **Docs or release-metadata changes:**
   ```bash
-  PYTHONPATH=src python3 -m code_mower.docs_lifecycle
-  PYTHONPATH=src python3 -m code_mower.migration release-readiness --json
-  PYTHONPATH=src python3 scripts/render_release.py --check
-  PYTHONPATH=src python3 -m unittest tests/test_documentation.py tests/test_documented_commands.py tests/test_release_contract.py tests/test_release_hygiene.py tests/test_release_identity.py
+  PYTHONPATH=src .venv/bin/python -m code_mower.docs_lifecycle
+  PYTHONPATH=src .venv/bin/python -m code_mower.migration release-readiness --json
+  PYTHONPATH=src .venv/bin/python scripts/render_release.py --check
+  PYTHONPATH=src .venv/bin/python -m unittest tests/test_documentation.py tests/test_documented_commands.py tests/test_release_contract.py tests/test_release_hygiene.py tests/test_release_identity.py
   ```
 - **Workflow changes:** `actionlint .github/workflows/*.yml`.
 - **Always before push (after committing with `CODE_MOWER_BUILDER:<vendor>`):**

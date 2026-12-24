@@ -45,8 +45,8 @@ Treat all of the following as attacker-controlled until validated:
   authoritative policy (and future threat-model prompt context) from the
   repository's default branch.
 - **Subprocess inputs and file paths:** Always pass `argv` lists (never
-  `shell=True`), validate git refs/SHAs/paths, and refuse symlinks outside the
-  checkout root.
+  `shell=True`), validate git refs/SHAs/paths, refuse symlinks in context
+  packs, and reject path escapes outside the checkout root.
 - **External API responses (GitHub, PyPI, provider CLIs):** Enforce timeouts,
   strict schema checks, and fail-closed defaults on missing or ambiguous fields.
 

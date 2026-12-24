@@ -204,11 +204,11 @@ sharpens Day-2 operations, CLI ergonomics, and builder visibility on top of
 Pure Cloud Gate:
 
 - **Rolling PR comment mirror for blocked findings (`#1476`):** When
-  `publication.include_structured_findings: true` (enabled by default in
-  `solo`/`team` presets and opt-in under `regulated`), Cloud Gate mirrors
-  sanitized blocked findings into one rolling PR comment per lane (and marks
-  it resolved on `PASS`) so hosted/CLI builders without `checks: read` never
-  hit a blind spot.
+  `publication.include_structured_findings: true` (default in
+  `code-mower init --preset solo|team` and opt-in under `regulated`), Cloud
+  Gate best-effort mirrors sanitized blocked findings into one rolling PR
+  comment per lane (and marks it resolved on `PASS`) so hosted/CLI builders
+  without `checks: read` never hit a blind spot.
 - **Durable worker drain/resume (`#1468`):** Adds `POST /worker/drain`,
   `POST /worker/resume`, atomic lease-claim drain enforcement, and live
   drain/in-flight telemetry on `GET /worker/status`.
