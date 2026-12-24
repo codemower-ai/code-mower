@@ -3629,13 +3629,13 @@ class Reconciler:
                     return (), ""
                 messages = tuple(row["commit"]["message"] for row in commits)
             owners = policy_parity.merge_decision_authorities(policy.owner_logins if policy else (), snapshot.owner_logins)
+            plan_kw = dict(repo=slug, pr_number=number, cfg=cfg, head_sha=sha, head_ref=snapshot.head_ref, base_ref=snapshot.base_ref,
+                pr_author=snapshot.author, current_labels=snapshot.labels, comments=snapshot.comments, commit_messages=messages,
+                decision_authorities=policy_parity.effective_decision_authorities(snapshot, owners=owners), trusted_checkin_authors=trusted, fresh_verdicts=fresh)
             plan = pr_ops_parity.reconcile_cloud_gate_pr_ops(
                 profile=client.profile, client=GitHubAppPrOpsClient(client), allowlist=client.allowlist, repo_modes=self._repo_modes,
-                repo=slug, pr_number=number, cfg=cfg, head_sha=sha, head_ref=snapshot.head_ref, base_ref=snapshot.base_ref,
-                pr_author=snapshot.author, current_labels=snapshot.labels, comments=snapshot.comments, commit_messages=messages,
-                decision_authorities=policy_parity.effective_decision_authorities(snapshot, owners=owners), trusted_checkin_authors=trusted,
-                event_action=event_action if event_action in pr_ops_parity.SUPPORTED_PR_OPS_ACTIONS else "poll", fresh_verdicts=fresh,
-                previous_head_sha=previous_head_sha, base_ref_changed=base_ref_changed, changed_label=label_name)
+                event_action=event_action if event_action in pr_ops_parity.SUPPORTED_PR_OPS_ACTIONS else "poll",
+                previous_head_sha=previous_head_sha, base_ref_changed=base_ref_changed, changed_label=label_name, **plan_kw)
             if plan.status == "skipped" and plan.has_mutations:  # Live PR drifted before application.
                 return (), ""
             if plan.applied:
@@ -3656,7 +3656,10 @@ class Reconciler:
                 if notify.comment_body:
                     client.post_managed_issue_comment(slug, number, notify.comment_body)
         if plan is not None and plan.status != "ok":
-            return (tuple(labels), "") if (plan.status == "skipped" and not plan.has_mutations and not plan.lineage_status) else ((), "")
+            if plan.status == "skipped" and not plan.has_mutations and not plan.lineage_status:
+                chk = pr_ops_parity.plan_pr_ops(event_action="poll", **plan_kw)
+                return (tuple(labels), chk.current_writer) if chk.status == "ok" else ((), "")
+            return (), ""
         if not skip_fix_round_dispatch:
             for lane in lanes:
                 if fresh.get(lane.id, fresh.get(lane.dispatch_lane)) == "BLOCKED":
@@ -3701,7 +3704,8 @@ class Reconciler:
             return False
         slug, pr_number, head_sha = snapshot.repo, snapshot.pr_number, snapshot.head_sha.lower()
         snap_branch_tag = self._branch_tag(snapshot.default_branch) if snapshot.default_branch else ""
-        def _policy_current() -> bool:
+        def _policy_current(expected_branch_tag: str = "") -> bool:
+            tag = expected_branch_tag or snap_branch_tag
             if self._client.token_provider.is_halted_for(repo=slug): return False  # noqa: E701
             with self._policy_lock:
                 if self._policy_generations.get(slug, 0) != snapshot_policy_gen: return False  # noqa: E701
@@ -3710,7 +3714,7 @@ class Reconciler:
                 if cur.policy_error is not None or cur != policy: return False  # noqa: E701
                 if slug not in self._pinned_policy_repos:
                     if self._is_auto_read_expired(self._policy_cached_at.get(slug)): return False  # noqa: E701
-                    if snap_branch_tag and self._policy_branches.get(slug) != snap_branch_tag: return False  # noqa: E701
+                    if tag and self._policy_branches.get(slug) != tag: return False  # noqa: E701
                 return True
         def _is_fork(pr_obj: Mapping[str, Any]) -> bool:
             hr = pr_obj["head"].get("repo") if isinstance(pr_obj.get("head"), Mapping) else None
@@ -3808,22 +3812,34 @@ class Reconciler:
         def _find_steward_comment(items: Sequence[Mapping[str, Any]]) -> tuple[int, str] | None:
             return max(((cid, bt) for cm in items if bot and isinstance(cm, Mapping) and type(cid := cm.get("id")) is int and cid > 0 and isinstance(u := cm.get("user"), Mapping) and str(u.get("login") or "").strip().lower() == bot and str(u.get("type") or "").strip().lower() in {"", "bot"} and isinstance(bt := cm.get("body"), str) and bt.count("<!--") == 1 and bt.count("-->") == 1 and re.findall(r"<!--.*?-->", bt, re.S) == [steward.STEWARD_CI_COMMENT_MARKER]), default=None, key=lambda x: x[0])
         existing = _find_steward_comment(snapshot.comments)
+        cfg = policy.pr_ops_config if isinstance(policy.pr_ops_config, Mapping) else {}
+        ident = cfg.get("builder_identity") if isinstance(cfg.get("builder_identity"), Mapping) else {}
+        cfg_lbls = ident.get("labels") if isinstance(ident.get("labels"), Mapping) else {}
+        mapped_keys = {k.strip().lower() for k in cfg_lbls if isinstance(k, str)}
+        eff_labels = resolved_labels if resolved_labels is not None else snapshot.labels
+        def _builder_label_set(raw_items: Sequence[Any]) -> frozenset[str]:
+            names = [s.strip().lower() for it in raw_items if isinstance(s := (it.get("name") if isinstance(it, Mapping) else it), str) and s.strip()]
+            return frozenset(n for n in names if n.startswith("builder:") or n in mapped_keys)
+        exp_builder_labels = _builder_label_set(eff_labels)
         def _live_head_current() -> bool:
             if not _policy_current(): return False  # noqa: E701
             try: cur_pr = self._client.get_pull_request(slug, pr_number)  # noqa: E701
             except _FATAL_AUTH_ERRORS: raise  # noqa: E701
             except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, ValueError): return False  # noqa: E701
-            return (_policy_current() and isinstance(cur_pr, Mapping) and str(cur_pr.get("state") or "").lower() == "open"
+            if not isinstance(cur_pr, Mapping): return False  # noqa: E701
+            cb = cur_pr.get("base") if isinstance(cur_pr.get("base"), Mapping) else {}
+            live_def = str(cb["repo"].get("default_branch") or "").strip() if isinstance(cb.get("repo"), Mapping) else ""
+            live_tag = self._branch_tag(live_def) if live_def else ""
+            raw_live_labels = cur_pr.get("labels")
+            return (bool(live_tag) and (not snap_branch_tag or live_tag == snap_branch_tag)
+                    and _policy_current(expected_branch_tag=live_tag)
+                    and str(cur_pr.get("state") or "").lower() == "open"
                     and not bool(cur_pr.get("draft")) and not _is_fork(cur_pr)
-                    and isinstance(ch := cur_pr.get("head"), Mapping) and str(ch.get("sha") or "").strip().lower() == head_sha)
+                    and isinstance(ch := cur_pr.get("head"), Mapping) and str(ch.get("sha") or "").strip().lower() == head_sha
+                    and isinstance(raw_live_labels, (list, tuple)) and _builder_label_set(raw_live_labels) == exp_builder_labels)
         def _resolve_mention() -> str | None:
-            cfg = policy.pr_ops_config if isinstance(policy.pr_ops_config, Mapping) else {}
-            ident = cfg.get("builder_identity") if isinstance(cfg.get("builder_identity"), Mapping) else {}
             raw_m = ident.get("fix_round_mentions") if isinstance(ident.get("fix_round_mentions"), Mapping) else None
-            eff_labels = resolved_labels if resolved_labels is not None else snapshot.labels
             present_l = {str(lbl).strip().lower() for lbl in eff_labels}
-            cfg_lbls = ident.get("labels") if isinstance(ident.get("labels"), Mapping) else {}
-            mapped_keys = {k.strip().lower() for k in cfg_lbls if isinstance(k, str)}
             unmapped = tuple(lbl for lbl in eff_labels if str(lbl).strip().lower() not in mapped_keys)
             raw_cands = [resolved_builder.strip().lower()] if resolved_builder.strip() else [str(v).strip().lower() for k, v in cfg_lbls.items() if isinstance(k, str) and isinstance(v, str) and k.strip().lower() in present_l] + list(_builder_vendors(unmapped))
             clean_cands = [c for c in raw_cands if c and c != "human"]
