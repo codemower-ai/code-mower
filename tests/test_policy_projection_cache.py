@@ -272,15 +272,19 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
                 self.assertEqual((st3, body3["status"], rec.get_repo_policy(REPO).docs_only_severities), (202, "completed", ("P0", "P1")))
                 create_mock.assert_called_once()
 
-            # Expired cached policy refreshes live repo metadata (default_branch main -> release) before reading policy.
+            # Expired cached policy refreshes live repo metadata (default_branch main -> release) before reading policy;
+            # missing default_branch or private flag in live PR payload fails closed without falling back to stale metadata.
             server.set_pr(REPO, 14, head_sha=SHA_A, labels=("builder:antigravity",), repo_private=True)
-            server.prs[(REPO, 14)]["base"]["repo"]["default_branch"] = "release"
+            server.prs[(REPO, 14)]["base"]["repo"]["default_branch"] = ""
             server.set_policy_file(REPO, ".code-mower/policy.yml", "release", POLICY_GHA_PUBLISHER, sha=BLOB_1)
             self.assertEqual(rec.get_repo_policy_snapshot(REPO)[1], False)
             server.clock.sleep(rec._policy_auto_read_ttl_seconds + 1.0)
             self.assertEqual(rec.get_repo_policy_snapshot(REPO)[1], True)
             sig3, raw3 = _claim_verdict(store, 14)
             with mock.patch.object(cli, "create_audit_check_run") as create_mock:
+                st_miss, body_miss = worker_api.handle_audit_verdict(sig3, raw3, reconciler=rec, audit_verdict_secret="", worker_token=worker_token, state_store=store, trusted_lanes=("codex",), audit_dispatch_ledger=None, on_audit_verdict=cb)
+                self.assertEqual((st_miss, body_miss["retryable"]), (503, True))
+                server.prs[(REPO, 14)]["base"]["repo"]["default_branch"] = "release"
                 st4, body4 = worker_api.handle_audit_verdict(sig3, raw3, reconciler=rec, audit_verdict_secret="", worker_token=worker_token, state_store=store, trusted_lanes=("codex",), audit_dispatch_ledger=None, on_audit_verdict=cb)
                 self.assertEqual((st4, body4["reason"], rec.get_repo_policy_snapshot(REPO)[1]), (409, "shadow_mode_blocked", False))
                 create_mock.assert_not_called()

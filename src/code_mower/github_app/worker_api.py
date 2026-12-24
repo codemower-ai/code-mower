@@ -289,16 +289,14 @@ def _flush_deferred_pr_comments(deferred: Sequence[tuple[Reconciler, AuditVerdic
     ])
 
 def _refresh_repo_policy_for_verdict(reconciler: Reconciler, verdict: AuditVerdictPayload) -> Any:
-    if not callable(resolve_fn := getattr(reconciler, "_resolve_repo_policy", None)): return None  # noqa: E701
-    client, branch, repo_private = reconciler.client, None, None
-    if callable(get_pr := getattr(client, "get_pull_request", None)):
-        pr = get_pr(verdict.repo, verdict.pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False) if isinstance(client, GitHubAppClient) else get_pr(verdict.repo, verdict.pr_number)
-        if not isinstance(pr, Mapping) or not isinstance(base_repo := (pr.get("base") or {}).get("repo"), Mapping): return None  # noqa: E701
-        if isinstance(br := base_repo.get("default_branch"), str): branch = br.strip() or None  # noqa: E701
-        if type(priv := base_repo.get("private")) is bool: repo_private = priv  # noqa: E701
-    elif callable(known_meta := getattr(client, "_known_repo_meta", None)):
-        branch, repo_private = known_meta(verdict.repo)
-    return resolve_fn(verdict.repo, default_branch=branch, repo_private=repo_private)
+    if not callable(resolve_fn := getattr(reconciler, "_resolve_repo_policy", None)) or not callable(get_pr := getattr(client := reconciler.client, "get_pull_request", None)):
+        return None
+    pr = get_pr(verdict.repo, verdict.pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False) if isinstance(client, GitHubAppClient) else get_pr(verdict.repo, verdict.pr_number)
+    if not isinstance(pr, Mapping) or not isinstance(base := pr.get("base"), Mapping) or not isinstance(base_repo := base.get("repo"), Mapping):
+        return None
+    if not isinstance(br := base_repo.get("default_branch"), str) or not (branch := br.strip()) or type(priv := base_repo.get("private")) is not bool:
+        return None
+    return resolve_fn(verdict.repo, default_branch=branch, repo_private=priv)
 
 def make_verdict_callback(reconciler: Reconciler, *, include_structured_findings: bool | None = None) -> Callable[[AuditVerdictPayload], dict[str, Any]]:
     def _on_verdict(verdict: AuditVerdictPayload) -> dict[str, Any]:
