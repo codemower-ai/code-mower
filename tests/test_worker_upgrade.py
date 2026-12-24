@@ -209,6 +209,7 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         clk = [0.0]
         snaps = [
             _status_snap([_wrow("mac-1", "3.1.0", 5.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+            _status_snap([_wrow("mac-1", "3.1.0", 10.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
             _status_snap([_wrow("mac-1", "3.1.0", 12.0, draining=True, drained=True, active_jobs=1)], draining=d_mk, global_draining=True),
             _status_snap([_wrow("mac-1", "3.1.0", 15.0, draining=True, drained=True), {"worker_id": "ambig-1", "version": "3.1.0", "last_seen_at": 15.0, "in_flight_jobs": 0, "draining": True, "drained": True}], draining=d_mk, global_draining=True),
         ]
@@ -251,8 +252,8 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         r_clk = [0.0]
         r_snaps = [
             _status_snap([_wrow("mac-1", "3.1.0", 16.0, draining=True, drained=True), _wrow("mac-2", "3.2.0", 18.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
-            _status_snap([_wrow("mac-1", "3.1.0", 16.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 20.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
-            _status_snap([_wrow("mac-1", "3.1.0", 16.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 25.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+            _status_snap([_wrow("mac-1", "3.1.0", 16.0, stale=True, status="stale", draining=True, drained=True), _wrow("mac-2", "3.2.0", 20.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+            _status_snap([_wrow("mac-1", "3.1.0", 16.0, stale=True, status="stale", draining=True, drained=True), _wrow("mac-2", "3.2.0", 25.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
         ]
         ready_seen, max_old, r_err, r_lost, r_conf = worker_upgrade._wait_draining_worker_ready(
             lambda *_a, **_kw: r_snaps.pop(0), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", new_wid="mac-2",
@@ -299,16 +300,25 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         self.assertIn("heartbeat baseline", str(no_base_err))
         stale_clk = [0.0]
         stale_snaps = [
-            _status_snap([_wrow("mac-1", "3.1.0", 16.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 12.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
-            _status_snap([_wrow("mac-1", "3.1.0", 16.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 14.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+            _status_snap([_wrow("mac-1", "3.1.0", 16.0, stale=True, status="stale", draining=True, drained=True), _wrow("mac-2", "3.2.0", 12.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+            _status_snap([_wrow("mac-1", "3.1.0", 16.0, stale=True, status="stale", draining=True, drained=True), _wrow("mac-2", "3.2.0", 14.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
         ]
         stale_seen, stale_old, stale_err, _, _ = worker_upgrade._wait_draining_worker_ready(
-            lambda *_a, **_kw: stale_snaps.pop(0) if stale_snaps else _status_snap([_wrow("mac-1", "3.1.0", 16.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 14.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+            lambda *_a, **_kw: stale_snaps.pop(0) if stale_snaps else _status_snap([_wrow("mac-1", "3.1.0", 16.0, stale=True, status="stale", draining=True, drained=True), _wrow("mac-2", "3.2.0", 14.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
             GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", new_wid="mac-2", target_version="3.2.0",
             drain_resp=d_resp, pre_upgrade_seen={"mac-1": 15.0}, pre_upgrade_online={"mac-1"},
             allow_insecure_localhost=False, deadline=4.0, sleep=lambda s: stale_clk.__setitem__(0, stale_clk[0] + s), monotonic=lambda: stale_clk[0],
         )
         self.assertEqual((stale_seen, stale_old, stale_err is not None), (None, 16.0, True))
+        # Malformed/inconsistent drain snapshot fails closed without confirming drain ownership.
+        bad_clk = [0.0]
+        bad_seen, _, bad_err, _, bad_conf = worker_upgrade._wait_draining_worker_ready(
+            lambda *_a, **_kw: {**_status_snap([_wrow("mac-1", "3.2.0", 25.0, draining=True, drained=True)], draining=d_mk, global_draining=True), "schema": "wrong.v1"},
+            GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", new_wid="mac-1", target_version="3.2.0",
+            drain_resp=d_resp, pre_upgrade_seen={"mac-1": 15.0}, allow_insecure_localhost=False,
+            deadline=2.0, sleep=lambda s: bad_clk.__setitem__(0, bad_clk[0] + s), monotonic=lambda: bad_clk[0],
+        )
+        self.assertEqual((bad_seen, bad_conf, "invalid payload" in str(bad_err)), (None, False, True))
 
         # Late response past deadline never reports confirmed_drain=True; local HTTP preflight caps opener deadline and rejects late host status.
         late_c = [0.0]

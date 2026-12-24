@@ -413,7 +413,7 @@ def _verify_active_drain_and_baseline(
                             return None, set(), f"running worker version {rnv} is ahead of target {target_version}; pass --version {target_version} to pin", False
                     if not is_drained:
                         last_err = f"worker drain ({wid}) still has {remaining} in-flight job(s) before worker update"
-                    elif target_row.get("draining") is True and target_row.get("drained") is True and type(target_row.get("in_flight_jobs")) is int and target_row["in_flight_jobs"] == 0 and type(target_row.get("active_jobs")) is int and target_row["active_jobs"] == 0 and seen_map[target_worker_id] >= req_at:
+                    elif target_row.get("draining") is True and target_row.get("drained") is True and type(target_row.get("in_flight_jobs")) is int and target_row["in_flight_jobs"] == 0 and type(target_row.get("active_jobs")) is int and target_row["active_jobs"] == 0 and seen_map[target_worker_id] > req_at:
                         return seen_map, online_ids, None, False
                     else:
                         last_err = f"targeted worker {target_worker_id!r} has not reported a fresh idle post-drain heartbeat before worker update"
@@ -460,14 +460,15 @@ def _wait_draining_worker_ready(
         else:
             if float(monotonic()) > deadline:
                 return None, max_old_seen, last_err, False, False
-            markers = worker_drain._drain_markers(st.get("draining_workers")) if isinstance(st, Mapping) else None
-            if not isinstance(st, Mapping) or markers is None or not isinstance(st.get("workers"), list):
+            parsed_st = worker_drain._parse_status_snapshot(st) if isinstance(st, Mapping) else None
+            if parsed_st is None:
                 confirmed_drain, last_err = False, "control-plane /worker/status returned invalid payload after worker restart"
-            elif wid not in markers or not worker_drain._marker_matches(markers[wid], drain_resp):
+            elif wid not in parsed_st[0] or not worker_drain._marker_matches(parsed_st[0][wid], drain_resp):
                 return None, max_old_seen, f"worker drain ({wid}) was cleared or replaced before post-restart verification completed", True, False
             else:
                 confirmed_drain = True
-                all_rows = [w for w in (st.get("workers") or ()) if isinstance(w, Mapping)]
+                is_drained, _ = worker_drain.is_target_drained(st, worker_id=wid)
+                all_rows = [w for w in st["workers"] if isinstance(w, Mapping)]
                 old_row = next((w for w in all_rows if new_wid != old_wid and w.get("worker_id") == old_wid), None)
                 if old_row is not None and (o_seen := _finite_float(old_row.get("last_seen_at"))) is not None:
                     max_old_seen = max(max_old_seen, o_seen)
@@ -475,7 +476,7 @@ def _wait_draining_worker_ready(
                 old_offline = (new_wid == old_wid) or (old_row is not None and _is_confirmed_offline(old_row) and (o_seen := _finite_float(old_row.get("last_seen_at"))) is not None and o_seen >= max_old_seen)
                 target_row = next((w for w in all_rows if w.get("worker_id") == new_wid), None)
                 seen = _finite_float(target_row.get("last_seen_at")) if target_row is not None else None
-                ready = bool(old_offline and target_row is not None and seen is not None and _is_online_row(target_row) and target_row.get("draining") is True and type(target_row.get("in_flight_jobs")) is int and target_row["in_flight_jobs"] == 0 and type(target_row.get("active_jobs")) is int and target_row["active_jobs"] == 0 and _ver_matches(target_row, target_version))
+                ready = bool(is_drained and old_offline and target_row is not None and seen is not None and _is_online_row(target_row) and target_row.get("draining") is True and target_row.get("drained") is True and type(target_row.get("in_flight_jobs")) is int and target_row["in_flight_jobs"] == 0 and type(target_row.get("active_jobs")) is int and target_row["active_jobs"] == 0 and _ver_matches(target_row, target_version))
                 if not ready:
                     if seen is not None:
                         min_seen = max(min_seen, seen)
