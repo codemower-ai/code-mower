@@ -182,16 +182,16 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
             self.assertNotIn("secret-token-xyz", "\n".join(logs.output))
         gh.fail_comments = {"GET": (429, {"Retry-After": "120"}, b'{"message":"rate limit"}')}
         self.assertFalse(worker_api.sync_blocked_findings_pr_comment(rec, _verdict("blocked", findings=(FINDING_1,))))
-        # Transient 401 on comment list refreshes installation token once instead of halting the installation.
-        seen_401 = [False]
-        orig_tr = gh.transport
+        # Transient 401 on comment list fails open without retrying or halting the installation.
+        seen_401, orig_tr = [0], gh.transport
         def _tr_once_401(m: str, u: str, h: Any, b: bytes | None, t: float) -> RawHttpResponse:
-            if m == "GET" and "/comments" in u and not seen_401[0]:
-                seen_401[0] = True; return RawHttpResponse(401, {}, b'{"message":"Bad credentials"}')  # noqa: E702
+            if m == "GET" and "/comments" in u:
+                seen_401[0] += 1; return RawHttpResponse(401, {}, b'{"message":"Bad credentials"}')  # noqa: E702
             return orig_tr(m, u, h, b, t)
         gh.fail_comments, rec_401 = {}, _make_reconciler(gh)
         rec_401.client._transport = _tr_once_401
-        self.assertEqual((worker_api.sync_blocked_findings_pr_comment(rec_401, _verdict("blocked", findings=(FINDING_1,))), seen_401[0], rec_401.client.token_provider.is_halted), (True, True, False))
+        self.assertEqual((worker_api.sync_blocked_findings_pr_comment(rec_401, _verdict("blocked", findings=(FINDING_1,))), seen_401[0], rec_401.client.token_provider.is_halted), (False, 1, False))
+        rec_401.client._transport = orig_tr
         stub_rec = SimpleNamespace(client=SimpleNamespace(status_creator_login=BOT_LOGIN), get_repo_policy=lambda _r: SimpleNamespace(include_structured_findings=True))
         self.assertFalse(worker_api.sync_blocked_findings_pr_comment(stub_rec, _verdict("blocked", findings=(FINDING_1,))))  # type: ignore[arg-type]
         wrapped_called, inner_cb = [False], worker_api.make_verdict_callback(rec_401)
@@ -227,6 +227,9 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
         self.assertRaises(PermissionProfileError, active_client.request, "PATCH", f"/repos/{REPO}/issues/comments/{posted_bot['id']}", body={"body": f"Reused\n{marker}"})
         for fn, args in ((active_client.update_managed_issue_comment, (REPO, 10, f"Hi\n{marker}")), (active_client.update_managed_issue_comment, (REPO, 11, f"Hi\n{marker}")), (shadow_repo_client.post_managed_issue_comment, (REPO, 30, f"Hi\n{marker}")), (shadow_repo_client.update_managed_issue_comment, (REPO, 11, "Hi\n<!-- CODE_MOWER_BLOCKED_FINDINGS:claude -->"))):
             self.assertRaises(PermissionProfileError, fn, *args)
+        no_chk_client = GitHubAppClient(active_client.token_provider, transport=gh.transport, allow_checks_write=False)
+        self.assertRaises(PermissionProfileError, no_chk_client.post_managed_issue_comment, REPO, 30, f"Hi\n{marker}")
+        self.assertRaises(PermissionProfileError, no_chk_client.update_managed_issue_comment, REPO, posted_bot["id"], f"Hi\n{marker}")
 
 
 if __name__ == "__main__":

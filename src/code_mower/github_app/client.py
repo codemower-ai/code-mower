@@ -419,8 +419,10 @@ def _pr_ops_mutation(method: str, parts: list[str], body: Mapping[str, Any] | No
                     and re.fullmatch(r"(?!-)(?!.*--)[A-Za-z0-9-]{1,39}(?<!-)", users[0])):
                 return "assign_owner"
         case "POST", ["issues", num, "comments"], {"body": text, **extra} if not extra:
-            return _comment_mutation(text, issue_number=int(num))
-        case "PATCH", ["issues", "comments", cid], {"body": text, **extra} if not extra and re.fullmatch(r"[1-9][0-9]*", cid):
+            op = _comment_mutation(text, issue_number=int(num))
+            if op != "publish_audit_check_run" or checks_write is True:
+                return op
+        case "PATCH", ["issues", "comments", cid], {"body": text, **extra} if not extra and checks_write is True and re.fullmatch(r"[1-9][0-9]*", cid):
             if _comment_mutation(text) == "publish_audit_check_run":
                 return "publish_audit_check_run"
         case "POST", ["check-runs"], {"name": str(name), "head_sha": str(sha), **options} if checks_write is True:
@@ -830,9 +832,9 @@ class GitHubAppClient:
         accept: str = "application/vnd.github+json",
         halt_on_not_found: bool = False,
         halt_on_forbidden: bool = True,
+        halt_on_unauthorized: bool = True,
         token_override: InstallationToken | None = None,
         allow_retry: bool = True,
-        allow_rate_limit_retry: bool | None = None,
     ) -> GitHubAPIResponse:
         """Issue one authenticated GitHub REST request with boundary enforcement."""
 
@@ -853,7 +855,6 @@ class GitHubAppClient:
             ):
                 raise PermissionProfileError("merge request requires an uncached single-repository auto-merge token")
             allow_retry = False
-            allow_rate_limit_retry = False
 
         self._token_provider.assert_not_halted(repo=slug)
         self._check_shared_rate_limit(upper_method, path, repo=slug)
@@ -957,8 +958,7 @@ class GitHubAppClient:
                 )
                 if delay > 0:
                     self._record_rate_limit_deadline(delay, repo=slug, installation_id=req_iid)
-                can_rl_retry = allow_retry if allow_rate_limit_retry is None else (allow_retry and allow_rate_limit_retry)
-                if not can_rl_retry or rate_limit_attempt >= self._max_rate_limit_retries:
+                if not allow_retry or rate_limit_attempt >= self._max_rate_limit_retries:
                     raise RateLimitExceededError(upper_method, path, raw_response.status, delay)
                 self._backoff_events.append(
                     {
@@ -990,7 +990,7 @@ class GitHubAppClient:
                 force_refresh_next = True
                 continue
 
-            if raw_response.status == 401 or (halt_on_forbidden and raw_response.status == 403) or (
+            if (halt_on_unauthorized and raw_response.status == 401) or (halt_on_forbidden and raw_response.status == 403) or (
                 halt_on_not_found and raw_response.status == 404
             ):
                 diagnostic = self._token_provider.record_auth_failure(
@@ -1147,11 +1147,11 @@ class GitHubAppClient:
         *,
         use_etag: bool = False,
         halt_on_forbidden: bool = True,
+        halt_on_unauthorized: bool = True,
         allow_retry: bool = True,
-        allow_rate_limit_retry: bool | None = None,
     ) -> dict[str, Any] | None:
         prefix = self._repo_prefix(repo)
-        resp = self.request("GET", f"{prefix}/pulls/{int(pr_number)}", use_etag=use_etag, halt_on_forbidden=halt_on_forbidden, allow_retry=allow_retry, allow_rate_limit_retry=allow_rate_limit_retry)
+        resp = self.request("GET", f"{prefix}/pulls/{int(pr_number)}", use_etag=use_etag, halt_on_forbidden=halt_on_forbidden, halt_on_unauthorized=halt_on_unauthorized, allow_retry=allow_retry)
         if resp.not_modified:
             return None
         if not isinstance(resp.payload, dict):
@@ -1183,8 +1183,8 @@ class GitHubAppClient:
         if isinstance(payload, Mapping) and isinstance(actor := payload.get(field), Mapping) and (learned := str(actor.get("login") or "").strip().lower()):
             with self._status_creator_lock: self._status_creator_login = self._status_creator_login or learned  # noqa: E701
 
-    def _post_pr_ops[T](self, path: str, body: Mapping[str, Any], expected: type[T], *, halt_on_forbidden: bool = True, allow_retry: bool = True, allow_rate_limit_retry: bool | None = None) -> T:
-        payload = self.request("POST", path, body=body, halt_on_forbidden=halt_on_forbidden, allow_retry=allow_retry, allow_rate_limit_retry=allow_rate_limit_retry).payload
+    def _post_pr_ops[T](self, path: str, body: Mapping[str, Any], expected: type[T], *, halt_on_forbidden: bool = True, halt_on_unauthorized: bool = True, allow_retry: bool = True) -> T:
+        payload = self.request("POST", path, body=body, halt_on_forbidden=halt_on_forbidden, halt_on_unauthorized=halt_on_unauthorized, allow_retry=allow_retry).payload
         if not isinstance(payload, expected) or (isinstance(payload, list) and not all(isinstance(row, dict) for row in payload)):
             raise GitHubAPIError("POST", path, 502, "invalid PR ops response")
         return payload
@@ -1223,8 +1223,8 @@ class GitHubAppClient:
             raise
         if not (isinstance(it := resp.payload, Mapping) and "pull_request" not in it and str(it.get("state") or "").lower() == "open" and it.get("number") == num): return False  # noqa: E701
         return self._body_matches_p2_followup(it, marker=marker, safe_ids=safe_ids, trusted=trusted) or (check_comments and any(self._body_matches_p2_followup(c, marker=marker, safe_ids=safe_ids, trusted=trusted) for c in self.list_issue_comments(repo, num)))
-    def get_issue_comment(self, repo: str, comment_id: int, *, allow_retry: bool = True, allow_rate_limit_retry: bool | None = None) -> dict[str, Any] | None:
-        try: resp = self.request("GET", f"{self._repo_prefix(repo)}/issues/comments/{_positive_id(comment_id)}", halt_on_forbidden=False, halt_on_not_found=False, allow_retry=allow_retry, allow_rate_limit_retry=allow_rate_limit_retry)  # noqa: E701
+    def get_issue_comment(self, repo: str, comment_id: int, *, halt_on_unauthorized: bool = True, allow_retry: bool = True) -> dict[str, Any] | None:
+        try: resp = self.request("GET", f"{self._repo_prefix(repo)}/issues/comments/{_positive_id(comment_id)}", halt_on_forbidden=False, halt_on_not_found=False, halt_on_unauthorized=halt_on_unauthorized, allow_retry=allow_retry)  # noqa: E701
         except GitHubAPIError as exc:
             if exc.status in {404, 410}: return None  # noqa: E701
             raise
@@ -1247,23 +1247,23 @@ class GitHubAppClient:
     def assign_issue(self, repo: str, issue_number: int, owner_login: str) -> dict[str, Any]:
         return self._post_pr_ops(f"{self._repo_prefix(repo)}/issues/{_positive_id(issue_number)}/assignees", {"assignees": [owner_login]}, dict)
 
-    def post_managed_issue_comment(self, repo: str, issue_number: int, body: str, *, halt_on_forbidden: bool = True, allow_retry: bool = True, allow_rate_limit_retry: bool | None = None) -> dict[str, Any]:
-        posted = self._post_pr_ops(f"{self._repo_prefix(repo)}/issues/{_positive_id(issue_number)}/comments", {"body": body}, dict, halt_on_forbidden=halt_on_forbidden, allow_retry=allow_retry, allow_rate_limit_retry=allow_rate_limit_retry)
+    def post_managed_issue_comment(self, repo: str, issue_number: int, body: str, *, halt_on_forbidden: bool = True, halt_on_unauthorized: bool = True, allow_retry: bool = True) -> dict[str, Any]:
+        posted = self._post_pr_ops(f"{self._repo_prefix(repo)}/issues/{_positive_id(issue_number)}/comments", {"body": body}, dict, halt_on_forbidden=halt_on_forbidden, halt_on_unauthorized=halt_on_unauthorized, allow_retry=allow_retry)
         self._learn_creator_login(posted, field="user")
         return posted
 
-    def update_managed_issue_comment(self, repo: str, comment_id: int, body: str, *, halt_on_forbidden: bool = True, allow_retry: bool = True, allow_rate_limit_retry: bool | None = None, before_patch: Callable[[], bool] | None = None) -> dict[str, Any]:
+    def update_managed_issue_comment(self, repo: str, comment_id: int, body: str, *, halt_on_forbidden: bool = True, halt_on_unauthorized: bool = True, allow_retry: bool = True, before_patch: Callable[[], bool] | None = None) -> dict[str, Any]:
         slug, cid = self._allowlist.assert_allowed(repo), _positive_id(comment_id)
         if _comment_mutation(body) != "publish_audit_check_run" or not (marker := _blocked_findings_marker_from_body(body)):
             raise PermissionProfileError("PATCH only permits blocked-findings managed comments")
         pr_ops = self._profile.name == self._token_provider.config.profile.name == "active_pr_ops" and self._profile.allows_pr_ops
         repo_active = self._repo_status_contexts is None or self._repo_status_contexts.get(slug) == GATE_STATUS_CONTEXT
-        if not pr_ops or not repo_active:
-            raise PermissionProfileError(f"PATCH requires active_pr_ops and active publish mode for {slug!r}")
+        if not pr_ops or not self._allow_checks_write or not repo_active:
+            raise PermissionProfileError(f"PATCH requires active_pr_ops with allow_checks_write and active publish mode for {slug!r}")
         expected_bot = self.status_creator_login
         if not expected_bot:
             raise PermissionProfileError("PATCH requires known app bot login to verify comment ownership")
-        existing = self.get_issue_comment(slug, cid, allow_retry=allow_retry, allow_rate_limit_retry=allow_rate_limit_retry)
+        existing = self.get_issue_comment(slug, cid, halt_on_unauthorized=halt_on_unauthorized, allow_retry=allow_retry)
         user = existing.get("user") if isinstance(existing, Mapping) else None
         login = str(user.get("login") or "").strip().lower() if isinstance(user, Mapping) else ""
         user_type = str(user.get("type") or "").strip().lower() if isinstance(user, Mapping) else ""
@@ -1276,7 +1276,7 @@ class GitHubAppClient:
         with self._status_creator_lock:
             self._active_patch_auth[tid] = (slug, cid, marker)
         try:
-            payload = self.request("PATCH", path, body={"body": body}, halt_on_forbidden=halt_on_forbidden, allow_retry=allow_retry, allow_rate_limit_retry=allow_rate_limit_retry).payload
+            payload = self.request("PATCH", path, body={"body": body}, halt_on_forbidden=halt_on_forbidden, halt_on_unauthorized=halt_on_unauthorized, allow_retry=allow_retry).payload
         finally:
             with self._status_creator_lock:
                 self._active_patch_auth.pop(tid, None)
@@ -1561,15 +1561,15 @@ class GitHubAppClient:
         per_page: int = 100,
         max_pages: int = 20,
         halt_on_forbidden: bool = True,
+        halt_on_unauthorized: bool = True,
         allow_retry: bool = True,
-        allow_rate_limit_retry: bool | None = None,
     ) -> list[dict[str, Any]]:
         prefix = self._repo_prefix(repo)
         comments: list[dict[str, Any]] = []
         reached_terminal_page = False
         for page in range(1, max_pages + 1):
             path = f"{prefix}/issues/{int(pr_number)}/comments?per_page={per_page}&page={page}"
-            resp = self.request("GET", path, halt_on_forbidden=halt_on_forbidden, allow_retry=allow_retry, allow_rate_limit_retry=allow_rate_limit_retry)
+            resp = self.request("GET", path, halt_on_forbidden=halt_on_forbidden, halt_on_unauthorized=halt_on_unauthorized, allow_retry=allow_retry)
             if not isinstance(resp.payload, list):
                 raise GitHubAPIError("GET", path, 502, "issue comments response was not a JSON array")
             page_items = resp.payload
