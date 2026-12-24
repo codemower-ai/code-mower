@@ -19,11 +19,12 @@
    secrets, worker bearer tokens, short-lived clone tokens, and provider CLI
    session tokens must never enter git history, logs, PR comments, Check Runs,
    cloud exports, or error traces.
-3. **Repository source and raw reviewer output:** Local CLI wrappers transmit
-   only the diff, prompt, and bounded context pack needed by the configured
-   provider CLI; full checkouts, raw transcripts, raw stdout/stderr, and
-   unredacted provider output stay on the local or self-hosted worker host and
-   are excluded from default cloud exports, PR comments, and Check Runs.
+3. **Repository source and raw reviewer output:** Local CLI wrappers pass the
+   diff, prompt, and bounded context pack to the configured provider CLI, and
+   agentic provider CLIs may read additional files inside the active checkout
+   during review; raw transcripts, raw stdout/stderr, and unredacted provider
+   output stay on the local or self-hosted worker host and are excluded from
+   default cloud exports, PR comments, and Check Runs.
 4. **Control-plane state:** The Cloud Gate SQLite state store, lease queue,
    policy cache, and installation allowlist must fail closed on corruption,
    invalid webhooks, or unauthorized callers.
@@ -38,9 +39,10 @@ Treat all of the following as attacker-controlled until validated:
 - **Unauthenticated HTTP ingress (`/webhook`):** Must verify GitHub HMAC-SHA256
   signatures in constant time before parsing or mutating state, and enforce
   bounded request body sizes.
-- **Repository `.code-mower/policy.yml` from PR branches:** Never trust a PR's
-  unmerged policy file for merge authority; always read authoritative policy
-  from the repository's default branch.
+- **Repository `.code-mower/policy.yml` and `docs/SECURITY.md` from PR branches:**
+  Never trust a PR's unmerged policy or threat-model edits for merge authority
+  or audit suppression; always load authoritative policy and threat-model
+  context from the repository's default branch.
 - **Subprocess inputs and file paths:** Always pass `argv` lists (never
   `shell=True`), validate git refs/SHAs/paths, and refuse symlinks outside the
   checkout root.

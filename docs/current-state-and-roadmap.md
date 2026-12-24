@@ -254,10 +254,11 @@ see [Code Mower v2 Strategy Synthesis And Roadmap](v2-strategy-synthesis.md).
 
 1. **Threat-model-aware audits (`docs/SECURITY.md`).**
    Auto-inject a repository's concise threat model (`docs/SECURITY.md`, capped
-   at 8 KB) into `codex`, `claude`, `antigravity`, and `preflight` audit
-   prompts so peer reviewers focus on real trust boundaries and skip declared
-   non-goals; scaffold tier-appropriate `docs/SECURITY.md` templates during
-   `code-mower init`.
+   at 8 KB, loaded strictly from the repository's default branch — never from
+   the unmerged PR head) into `codex`, `claude`, `antigravity`, and `preflight`
+   audit prompts so peer reviewers focus on real trust boundaries and skip
+   declared non-goals without letting a PR suppress its own findings; scaffold
+   tier-appropriate `docs/SECURITY.md` templates during `code-mower init`.
 2. **PR stewarding loop.**
    Automatically update behind-base PRs with zero conflicts and wake the owning
    builder with structured blocking findings or failing CI logs so PRs flow
@@ -278,10 +279,10 @@ see [Code Mower v2 Strategy Synthesis And Roadmap](v2-strategy-synthesis.md).
    Supervised Operator execution and additional ACP provider pilots remain
    deferred pending qualification.
 
-[Epic #1467](https://github.com/codemower-ai/code-mower/issues/1467)
-tracks the `v3.1.0` release (`f0f84076`,
-[PR #1483](https://github.com/codemower-ai/code-mower/pull/1483)) and fleet
-rollout. Closed [Epic #1441](https://github.com/codemower-ai/code-mower/issues/1441)
+Closed [Epic #1467](https://github.com/codemower-ai/code-mower/issues/1467)
+records the completed `v3.1.0` release (`f0f84076`,
+[PR #1483](https://github.com/codemower-ai/code-mower/pull/1483)) and full
+7-repo fleet rollout (`code-mower doctor --fleet`: zero failures). Closed [Epic #1441](https://github.com/codemower-ai/code-mower/issues/1441)
 records the completed `v3.0.0` release (`5595e483`,
 [PR #1464](https://github.com/codemower-ai/code-mower/pull/1464)) and full
 7-repo fleet rollout (`code-mower doctor --fleet`: zero failures). Closed

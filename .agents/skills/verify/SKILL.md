@@ -25,7 +25,7 @@ Plus focused `PYTHONPATH=src python3 -m unittest <relevant test modules>` for ev
 - **Workflow changes:** `actionlint .github/workflows/*.yml`.
 - **Always before push (after committing with `CODE_MOWER_BUILDER:<vendor>`):**
   ```bash
-  code-mower preflight --builder <vendor>
+  code-mower preflight --builder <vendor>  # pass --base <target-ref> for non-default base branches
   ```
 
 ## 3. Anti-Shortcuts
