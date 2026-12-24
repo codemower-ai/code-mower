@@ -342,7 +342,10 @@ def _dir_fd_is_inside(fd: int, roots: set[tuple[int, int]]) -> bool:
             identity = _dir_identity(current)
             if identity in roots:
                 return True
-            parent = os.open("..", _DIR_OPEN_FLAGS, dir_fd=current)
+            try:
+                parent = os.open("..", _DIR_OPEN_FLAGS, dir_fd=current)
+            except PermissionError:
+                return True
             os.close(current)
             current = parent
             if _dir_identity(current) == identity:
@@ -367,6 +370,8 @@ def _open_child_dir(parent_fd: int, name: str) -> int | None:
                 os.mkdir(name, dir_fd=parent_fd)
             except FileExistsError:
                 pass
+        except PermissionError:
+            raise
         except OSError as exc:
             st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
             if stat.S_ISLNK(st.st_mode):
@@ -399,19 +404,31 @@ def _open_output_dir(output_dir: Path, untrusted_roots: Iterable[Path]) -> int:
     absolute = Path(os.path.abspath(output_dir))
     pending = list(absolute.parts[1:])
     followed = 0
+    # Search-only directories (no read access, no O_PATH/O_SEARCH) cannot be
+    # opened; they are traversed by name from the last opened directory.
+    unopened = ""
     fd = os.open(absolute.anchor, _DIR_OPEN_FLAGS)
     try:
         while pending:
             part = pending.pop(0)
             if part in {"", "."}:
                 continue
+            name = os.path.join(unopened, part) if unopened else part
             if part == "..":
+                if unopened:
+                    raise ValueError(f"cannot resolve .. below unreadable directory {unopened}")
                 child = os.open("..", _DIR_OPEN_FLAGS, dir_fd=fd)
             else:
-                child = _open_child_dir(fd, part)
+                try:
+                    child = _open_child_dir(fd, name)
+                except PermissionError:
+                    if not pending or _dir_fd_is_inside(fd, roots):
+                        raise
+                    unopened = name
+                    continue
             if child is None:
-                if _dir_fd_is_inside(fd, roots):
-                    raise ValueError(f"refusing to write context pack output through symlink {part}")
+                if unopened or _dir_fd_is_inside(fd, roots):
+                    raise ValueError(f"refusing to write context pack output through symlink {name}")
                 followed += 1
                 if followed > _MAX_OUTPUT_SYMLINKS:
                     raise ValueError(f"too many symlinks in context pack output directory: {output_dir}")
@@ -421,6 +438,7 @@ def _open_output_dir(output_dir: Path, untrusted_roots: Iterable[Path]) -> int:
                     child = os.open(target.anchor, _DIR_OPEN_FLAGS)
                 else:
                     continue
+            unopened = ""
             os.close(fd)
             fd = child
     except BaseException:

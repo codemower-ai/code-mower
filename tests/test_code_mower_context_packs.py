@@ -128,8 +128,11 @@ class MaterializeSymlinkTests(unittest.TestCase):
         (locked / "out").mkdir()
         locked.chmod(0o311)
         self.addCleanup(locked.chmod, 0o755)
-        self._materialize(locked / "out")
-        self.assertTrue((locked / "out" / "context-pack-manifest.json").is_file())
+        read_only_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        for flags in (packs._DIR_OPEN_FLAGS, read_only_flags):
+            with self.subTest(flags=flags), mock.patch.object(packs, "_DIR_OPEN_FLAGS", flags):
+                self._materialize(locked / "out")
+                self.assertTrue((locked / "out" / "context-pack-manifest.json").is_file())
 
     def test_tolerates_concurrent_directory_creation(self) -> None:
         real_mkdir = os.mkdir
