@@ -558,7 +558,8 @@ def upgrade_worker_safely(
                 if rem_acq <= 0:
                     raise worker_drain.WorkerDrainError(f"drain_timeout ({valid_drain_timeout:g}s) exceeded before drain acquisition")
                 drain_attempted = True
-                if drain_fn is None:
+                use_default_drain = drain_fn is None or drain_fn is worker_drain.drain_and_wait
+                if use_default_drain:
                     d_res = worker_drain.request_worker_drain(
                         norm_cp_url, clean_tok, worker_id=wid, reason=drain_reason,
                         requested_by=clean_requested_by, if_not_draining=True,
@@ -566,11 +567,11 @@ def upgrade_worker_safely(
                         allow_insecure_localhost=eff_allow_loc,
                     )
                 else:
-                    d_kw: dict[str, Any] = {"worker_id": wid, "reason": drain_reason, "requested_by": clean_requested_by, "if_not_draining": True, "wait": True, "timeout_seconds": rem_acq, "allow_insecure_localhost": eff_allow_loc}
+                    d_kw: dict[str, Any] = {"worker_id": wid, "reason": drain_reason, "requested_by": clean_requested_by, "if_not_draining": True, "wait": True, "timeout_seconds": rem_acq, "allow_insecure_localhost": eff_allow_loc, "on_acquired": _record_tok}
                     d_res = drain_fn(norm_cp_url, clean_tok, **d_kw)
                 if isinstance(d_res, Mapping):
                     _record_tok(d_res)
-                if not isinstance(d_res, Mapping) or d_res.get("ok") is not True or d_res.get("draining") is not True or (drain_fn is not None and d_res.get("drained") is not True) or drain_token is None or (d_res.get("reason") is not None and d_res.get("reason") != drain_reason):
+                if not isinstance(d_res, Mapping) or d_res.get("ok") is not True or d_res.get("draining") is not True or (not use_default_drain and d_res.get("drained") is not True) or drain_token is None or (d_res.get("reason") is not None and d_res.get("reason") != drain_reason):
                     raise worker_drain.WorkerDrainError("worker drain did not complete cleanly")
                 if float(monotonic()) >= drain_deadline:
                     raise worker_drain.WorkerDrainError(f"drain_timeout ({valid_drain_timeout:g}s) exceeded during drain acquisition")
@@ -582,6 +583,25 @@ def upgrade_worker_safely(
                 if isinstance(et := getattr(exc, "drain_token", None), str) and et.strip():
                     drain_token = et.strip()
                 w_errors.append(f"drain: {_scrub(str(exc), clean_tok, env_token, drain_token)}")
+
+            def _check_drain_baseline() -> None:
+                nonlocal drain_lost, drain_out, pre_upgrade_seen, pre_upgrade_online
+                assert d_res is not None
+                try:
+                    seen_map, online_ids, own_err, lost = _verify_active_drain_and_baseline(eff_status_fn, norm_cp_url, clean_tok, wid=wid, target_worker_id=old_wid, target_version=valid_ver, explicit_version=explicit_version, drain_resp=d_res, allow_insecure_localhost=eff_allow_loc, deadline=drain_deadline, sleep=sleep, monotonic=monotonic)
+                    if lost:
+                        drain_lost = True
+                    if own_err is not None:
+                        w_errors.append(f"drain: {_scrub(own_err, clean_tok, env_token, drain_token)}")
+                    elif seen_map is not None:
+                        pre_upgrade_seen, pre_upgrade_online = seen_map, online_ids
+                        if drain_out is not None:
+                            drain_out = {**drain_out, "drained": True, "in_flight_jobs": 0}
+                except (worker_drain.WorkerDrainError, ValueError, OSError, runners.RunnerError) as exc:
+                    w_errors.append(f"drain: {_scrub(str(exc), clean_tok, env_token, drain_token)}")
+
+            if not w_errors and d_res is not None:
+                _check_drain_baseline()
 
             if not w_errors:
                 if float(monotonic()) >= drain_deadline:
@@ -601,18 +621,7 @@ def upgrade_worker_safely(
                         w_errors.append(f"drain: drain_timeout ({valid_drain_timeout:g}s) exceeded during post-drain host check")
 
             if not w_errors and d_res is not None:
-                try:
-                    seen_map, online_ids, own_err, lost = _verify_active_drain_and_baseline(eff_status_fn, norm_cp_url, clean_tok, wid=wid, target_worker_id=old_wid, target_version=valid_ver, explicit_version=explicit_version, drain_resp=d_res, allow_insecure_localhost=eff_allow_loc, deadline=drain_deadline, sleep=sleep, monotonic=monotonic)
-                    if lost:
-                        drain_lost = True
-                    if own_err is not None:
-                        w_errors.append(f"drain: {_scrub(own_err, clean_tok, env_token, drain_token)}")
-                    elif seen_map is not None:
-                        pre_upgrade_seen, pre_upgrade_online = seen_map, online_ids
-                        if drain_out is not None:
-                            drain_out = {**drain_out, "drained": True, "in_flight_jobs": 0}
-                except (worker_drain.WorkerDrainError, ValueError, OSError, runners.RunnerError) as exc:
-                    w_errors.append(f"drain: {_scrub(str(exc), clean_tok, env_token, drain_token)}")
+                _check_drain_baseline()
 
             if not w_errors and float(monotonic()) >= drain_deadline:
                 w_errors.append(f"drain: drain_timeout ({valid_drain_timeout:g}s) exceeded before worker update")
