@@ -154,7 +154,8 @@ def resolve_trusted_effort_for_git_diff(local_repo: Path | str, trusted_ref: str
     """Resolve effective effort tier from trusted base repo config (`None` when unconfigured)."""
     cm_config = _import_config()
     try:
-        cfg, _ = cm_config.read_trusted_repo_config(Path(local_repo), trusted_ref, run_git)
+        safe_git = lambda rp, args: run_git(rp, ["--no-replace-objects", *args])  # noqa: E731
+        cfg, _ = cm_config.read_trusted_repo_config(Path(local_repo), trusted_ref, safe_git)
         if cfg is None or (configured := cm_config.configured_audit_effort(cfg)) is None: return None  # noqa: E701
         prot, raw_audit = cm_config.protected_paths_from_config(cfg), cfg.get("audit")
         # Mirror config.resolve_docs_only_blocker_severities: honor legacy raw audit.path_profile_rules fail-closed.
