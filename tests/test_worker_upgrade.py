@@ -123,16 +123,23 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         self.assertTrue(worker_upgrade.wait_worker_converged(lambda *_a, **_kw: mk_snaps.pop(0), GATE_URL, SECRET_TOKEN, wid="mac-1", old_wid="mac-1", expected_wid="mac-1", target_version="3.2.0", pre_upgrade_seen={"mac-1": 100.0}, timeout_seconds=15.0, sleep=lambda s: mk_now.__setitem__(0, mk_now[0] + s), monotonic=lambda: mk_now[0]))
         self.assertEqual(mk_snaps, [])
 
-        # Same-ID convergence succeeds strictly after baseline and rejects stale/equal timestamps.
-        same_snaps = [_status_snap([_wrow("mac-1", "3.2.0", 100.0)]), _status_snap([_wrow("mac-1", "3.2.0", 105.0)])]
+        # Same-ID convergence advances min_seen across version mismatches, rejecting regressing timestamps, and succeeds strictly after target_version barrier.
+        same_snaps = [
+            _status_snap([_wrow("mac-1", "3.1.0", 115.0)]),  # wrong version advances min_seen=115.0 and keeps barrier blocked
+            _status_snap([_wrow("mac-1", "3.2.0", 110.0)]),  # regressing timestamp clears barrier at 115.0 (max(115, 110))
+            _status_snap([_wrow("mac-1", "3.2.0", 114.0)]),  # still <= 115.0 -> rejected!
+            _status_snap([_wrow("mac-1", "3.2.0", 120.0)]),  # strictly > 115.0 -> converges!
+        ]
         same_now = [0.0]
-        self.assertTrue(worker_upgrade.wait_worker_converged(lambda *_a, **_kw: same_snaps.pop(0), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-1", target_version="3.2.0", pre_upgrade_seen={"mac-1": 100.0}, timeout_seconds=10.0, sleep=lambda s: same_now.__setitem__(0, same_now[0] + s), monotonic=lambda: same_now[0]))
+        self.assertTrue(worker_upgrade.wait_worker_converged(lambda *_a, **_kw: same_snaps.pop(0), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-1", target_version="3.2.0", pre_upgrade_seen={"mac-1": 100.0}, timeout_seconds=15.0, sleep=lambda s: same_now.__setitem__(0, same_now[0] + s), monotonic=lambda: same_now[0]))
         self.assertEqual(same_snaps, [])
 
         # 2. Pre-loop guards (missing same-ID baseline, missing pre_upgrade_online, active collision) fail closed BEFORE polling; heartbeat <= old_wid fails across multiple increasing polls; stale historical ID allowed once fresher.
         fail_poll = lambda *_a, **_kw: self.fail("must fail closed before polling")  # noqa: E731
         self.assertFalse(worker_upgrade.wait_worker_converged(fail_poll, GATE_URL, SECRET_TOKEN, wid="*", old_wid=None, expected_wid="mac-2", target_version="3.2.0", pre_upgrade_seen={"mac-1": 90.0}, pre_upgrade_online={"mac-1"}, timeout_seconds=5.0))
         self.assertIsNone(worker_upgrade._finite_float(10**400))
+        for bad_base in ({"mac-1": float("nan")}, {"mac-1": True}, {"mac-1": "bad"}, {"mac-1": None}):
+            self.assertFalse(worker_upgrade.wait_worker_converged(fail_poll, GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-1", target_version="3.2.0", pre_upgrade_seen=bad_base, timeout_seconds=5.0))
         self.assertFalse(worker_upgrade.wait_worker_converged(fail_poll, GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-1", target_version="3.2.0", pre_upgrade_seen={}, timeout_seconds=5.0))
         self.assertFalse(worker_upgrade.wait_worker_converged(fail_poll, GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-2", target_version="3.2.0", pre_upgrade_seen={"mac-1": 90.0}, pre_upgrade_online=None, timeout_seconds=5.0))
         self.assertFalse(worker_upgrade.wait_worker_converged(fail_poll, GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="other-1", target_version="3.2.0", pre_upgrade_seen={"mac-1": 100.0, "other-1": 105.0}, pre_upgrade_online={"mac-1", "other-1"}, timeout_seconds=5.0))

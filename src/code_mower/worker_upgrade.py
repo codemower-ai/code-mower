@@ -227,7 +227,14 @@ def wait_worker_converged(
     target_id = expected_wid or (clean_old_wid if wid == worker_drain.GLOBAL_DRAIN_TARGET else wid)
     if not target_id:
         return False
-    baseline = dict(pre_upgrade_seen or {})
+    baseline: dict[str, float] = {}
+    if pre_upgrade_seen is not None:
+        if not isinstance(pre_upgrade_seen, Mapping):
+            return False
+        for k, v in pre_upgrade_seen.items():
+            if not isinstance(k, str) or (fv := _finite_float(v)) is None:
+                return False
+            baseline[k] = fv
     if target_id == clean_old_wid and target_id not in baseline:
         return False
     if target_id != clean_old_wid:
@@ -265,7 +272,8 @@ def wait_worker_converged(
                     or st.get("global_draining") is not False
                     or (target_row is not None and target_row.get("draining") is not False)
                 )
-                if old_alive or is_draining:
+                ver_mismatch = target_row is not None and not _ver_matches(target_row, target_version)
+                if old_alive or is_draining or ver_mismatch:
                     saw_blocked = True
                     if seen is not None:
                         min_seen = seen if min_seen is None else max(min_seen, seen)
