@@ -801,7 +801,7 @@ def _extract_verified_update_wid(
     except (worker_drain.WorkerDrainError, worker.WorkerError, ValueError):
         post_cp = None
     if post_cp != norm_cp_url:
-        return None, f"worker post-restart control-plane URL mismatch (expected {norm_cp_url})"
+        return None, _scrub(f"worker post-restart control-plane URL mismatch (expected {norm_cp_url})", clean_tok, env_token, drain_token)
     raw_sw = svc.get("worker_id")
     try:
         cand_wid = worker_drain._validate_worker_id(raw_sw.strip() if isinstance(raw_sw, str) else raw_sw)
@@ -967,5 +967,6 @@ def upgrade_worker_safely(
 
     w_ok = not w_errors
     safe_host = _scrub(host_label, clean_tok, env_token, session.drain_token)
+    safe_cp_url = _scrub(norm_cp_url, clean_tok, env_token, session.drain_token)
     safe_err = _scrub("; ".join(w_errors), clean_tok, env_token, session.drain_token) if w_errors else None
-    return {"step": "worker", "ok": w_ok, "status": "updated" if w_ok else "error", "host": safe_host, "worker_id": wid, "control_plane_url": norm_cp_url, "drain": session.drain_out, "self_update": upd_out, "resume": resume_out, **({"drain_uncertain": True} if drain_uncertain else {}), **({"drain_lost": True, "drain_retained": False} if drain_lost else ({"drain_retained": True} if drain_retained else {})), **({"error": safe_err} if safe_err else {})}
+    return {"step": "worker", "ok": w_ok, "status": "updated" if w_ok else "error", "host": safe_host, "worker_id": wid, "control_plane_url": safe_cp_url, "drain": session.drain_out, "self_update": upd_out, "resume": resume_out, **({"drain_uncertain": True} if drain_uncertain else {}), **({"drain_lost": True, "drain_retained": False} if drain_lost else ({"drain_retained": True} if drain_retained else {})), **({"error": safe_err} if safe_err else {})}

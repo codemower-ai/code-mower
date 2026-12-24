@@ -561,11 +561,12 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         self.assertEqual((res_409["ok"], res_409["resume"], res_409.get("drain_uncertain")), (False, None, None))
         for bad_res in ({"ok": True, "worker_id": "mac-1", "draining": False, "in_flight_jobs": 0}, {"ok": True, "worker_id": "*", "draining": True, "in_flight_jobs": 0}, {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": -1}):
             rm_sr, rm_p = [""], [0]
+            sec_url = f"https://gate.example.com/{SECRET_TOKEN}"
             res_rm = worker_upgrade.upgrade_worker_safely(
-                cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", ssh_host=f"ops@{SECRET_TOKEN}.example.com",
-                worker_status_fn=lambda **_kw: _host_ok(),
+                cp_url=sec_url, token=SECRET_TOKEN, target_version="3.2.0", ssh_host=f"ops@{SECRET_TOKEN}.example.com",
+                worker_status_fn=lambda _u=sec_url, **_kw: _host_ok(url=_u),
                 drain_fn=lambda *_a, _sr=rm_sr, **kw: (_sr.__setitem__(0, kw["reason"]), dres(kw["reason"]))[1],
-                worker_update_fn=lambda **_kw: updok("mac-1", "3.2.0"),
+                worker_update_fn=lambda _u=sec_url, **_kw: updok("mac-1", "3.2.0", cp_url=_u),
                 resume_fn=lambda *_a, _br=bad_res, **_kw: _br,
                 status_fn=lambda *_a, _sr=rm_sr, _p=rm_p, **_kw: (_p.__setitem__(0, _p[0] + 1), _status_snap([_wrow("mac-1", "3.1.0", 95.0)]) if _p[0] == 1 else _status_snap([_wrow("mac-1", "3.1.0" if _p[0] <= 4 else "3.2.0", 98.0 + _p[0] * 3.0, draining=True, drained=True)], draining=[{"worker_id": "*", "reason": _sr[0], "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": did}], global_draining=True))[1],
                 sleep=lambda _s: None, monotonic=lambda: 0.0,
