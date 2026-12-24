@@ -320,6 +320,19 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
         # Even if blocked's comment sync runs first, pass's higher pub_seq is ALREADY recorded, so blocked is superseded!
         self.assertFalse(worker_api.sync_blocked_findings_pr_comment(rec2, deferred_blocked[0][1], check_run_payload=deferred_blocked[0][2], sync_seq=deferred_blocked[0][4]))
         self.assertEqual(gh2.comments, [])
+        # Policy flip while waiting on _verdict_publish_lock blocks publication on recheck.
+        err_box: list[BaseException] = []
+        runs_before = len(gh2.check_runs)
+        with worker_api._verdict_publish_lock(REPO, 30, SHA_B, "codex"):
+            def _wait_and_publish() -> None:
+                try: cb2(_verdict("pass", head_sha=SHA_B))  # noqa: E701
+                except BaseException as exc: err_box.append(exc)  # noqa: E701
+            t3 = threading.Thread(target=_wait_and_publish)
+            t3.start()
+            threading.Event().wait(0.05)
+            rec2.set_repo_policy(REPO, policy_parity.parse_repo_policy_text("version: 2\npreset: solo\ngate_publisher: github_actions\n"))
+        t3.join(timeout=3.0)
+        self.assertEqual((len(err_box), isinstance(err_box[0], worker_api._ShadowModeBlockedError), len(gh2.check_runs)), (1, True, runs_before))
 
 
 if __name__ == "__main__":

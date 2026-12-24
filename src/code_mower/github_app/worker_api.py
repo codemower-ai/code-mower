@@ -305,15 +305,20 @@ def _flush_deferred_pr_comments(deferred: Sequence[tuple[Reconciler, AuditVerdic
     ])
 
 def make_verdict_callback(reconciler: Reconciler, *, include_structured_findings: bool | None = None) -> Callable[[AuditVerdictPayload], dict[str, Any]]:
-    def _on_verdict(verdict: AuditVerdictPayload) -> dict[str, Any]:
-        if not _can_publish_verdict(reconciler, verdict.repo):
-            if reconciler.client.profile.name == "shadow" or reconciler.repo_publish_mode(verdict.repo) != "active" or reconciler._effective_publish_context(verdict.repo, reconciler.publish_context_for_repo(verdict.repo), reconciler.get_repo_policy(verdict.repo)) != "code-mower/gate": raise _ShadowModeBlockedError("shadow_mode_blocked")  # noqa: E701
+    def _assert_publish_allowed(repo: str) -> None:
+        if not _can_publish_verdict(reconciler, repo):
+            if reconciler.client.profile.name == "shadow" or reconciler.repo_publish_mode(repo) != "active" or reconciler._effective_publish_context(repo, reconciler.publish_context_for_repo(repo), reconciler.get_repo_policy(repo)) != "code-mower/gate": raise _ShadowModeBlockedError("shadow_mode_blocked")  # noqa: E701
             raise RuntimeError("audit check-run publication requires active_pr_ops with allow_checks_write and trusted app_slug")
+    def _on_verdict(verdict: AuditVerdictPayload) -> dict[str, Any]:
+        _assert_publish_allowed(verdict.repo)
         payload, app_slug = verdict.to_check_run_payload(), (getattr(reconciler.client.token_provider.config, "app_slug", None) or "").strip().lower()
         with _verdict_publish_lock(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane):
+            _assert_publish_allowed(verdict.repo)
             try: exists, should_sync = _check_run_publication_state(reconciler.client, verdict.repo, verdict.pr_number, payload, app_slug)  # noqa: E701
             except Exception as exc: raise _PrePublishLookupError(str(exc)) from exc  # noqa: E701
-            if not exists: reconciler.client.create_audit_check_run(verdict.repo, **payload)  # noqa: E701
+            if not exists:
+                _assert_publish_allowed(verdict.repo)
+                reconciler.client.create_audit_check_run(verdict.repo, **payload)
             pub_seq = _next_comment_sync_seq(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane) if should_sync else None
         reconciler.invalidate_poll_freshness(verdict.repo, verdict.pr_number)
         try: reconciler.dispatcher.dispatch(ReconciliationTask.create(repo=verdict.repo, pr_number=verdict.pr_number, head_sha=verdict.head_sha, source="webhook", lane=verdict.lane, action="audit_verdict"))  # noqa: E701

@@ -325,7 +325,7 @@ def check_gate_dual_writer(
             f"could not inspect .github/workflows for {slug}; cannot statically confirm effective publisher"
             if unreadable_workflows
             else (
-                f"could not verify effective gate publisher for cross-repository target {slug}"
+                f"could not verify effective gate publisher for {slug}"
                 if unknown_gate_publisher
                 else (f"could not read CODE_MOWER_GATE_PUBLISHER variable for {slug}" if unreadable_var is not None else f"{slug} uses a dynamic workflow expression for gate_publisher; cannot statically confirm effective publisher")
             )

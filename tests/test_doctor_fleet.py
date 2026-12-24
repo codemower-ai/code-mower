@@ -1000,21 +1000,6 @@ class DoctorFleetTests(unittest.TestCase):
             "code-mower \\\n  codex-audit --pr 1",
             "cat <<'EOF'\nit's a note\nEOF\ncode-mower codex-audit --pr 1",
             'set -e; CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh "unclosed',
-            "timeout 300 bash <<'EOF'\ncode-mower codex-audit --pr 1\nEOF",
-            "gtimeout -s KILL 60 env FOO=1 bash -eu <<'EOF'\nCODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh\nEOF",
-            "cat <<'EOF' |& bash\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' |&\ncode-mower codex-audit --pr 1\nEOF\n  timeout 300 bash",
-            "code-mower <&0 codex-audit --pr 1",
-            "code-mower 3<&- codex-audit --pr 1",
-            'bash <<< "code-mower codex-audit --pr 1"',
-            "timeout 300 env FOO=1 bash -s arg1 <<< 'CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh'",
-            "bash -s 1 <<< 'code-mower codex-audit --pr 1'",
-            "bash -euo pipefail <<< 'code-mower codex-audit --pr 1'",
-            "bash -euo pipefail <<'EOF'\ncode-mower codex-audit --pr 1\nEOF",
-            "<<< 'code-mower codex-audit --pr 1' bash",
-            "0<<< 'code-mower codex-audit --pr 1' bash",
-            "cat <<< 'code-mower codex-audit --pr 1' | bash",
-            "cat <<< 'code-mower codex-audit --pr 1' |& timeout 300 bash",
         ):
             self.assertTrue(doctor_fleet._workflow_has_cm_invocation(_wf(positive)), positive)
         for negative in (
@@ -1054,16 +1039,6 @@ class DoctorFleetTests(unittest.TestCase):
             "cat <<'EOF' |\ncode-mower codex-audit --pr 1\nEOF\n  grep foo",
             "bash <<'EOF' script.sh\ncode-mower codex-audit --pr 1\nEOF",
             "bash <<'EOF' -c 'cat'\ncode-mower codex-audit --pr 1\nEOF",
-            'grep foo <<< "code-mower codex-audit --pr 1"',
-            "bash -c 'cat' <<< 'code-mower codex-audit --pr 1'",
-            "bash script.sh <<< 'code-mower codex-audit --pr 1'",
-            "bash 3<<< 'code-mower codex-audit --pr 1'",
-            "cat 3<<< 'code-mower codex-audit --pr 1' | bash",
-            "echo ok <<< 'code-mower codex-audit --pr 1' | bash",
-            "cat file.txt <<< 'code-mower codex-audit --pr 1' | bash",
-            "cat <<< 'code-mower codex-audit --pr 1' | grep foo",
-            "cat <<< 'code-mower codex-audit --pr 1' || bash",
-            'bash <<< "bash <<< \'bash <<< \\"code-mower codex-audit --pr 1\\"\'"',
         ):
             self.assertFalse(doctor_fleet._workflow_has_cm_invocation(_wf(negative)), negative)
         t0 = time.monotonic()
