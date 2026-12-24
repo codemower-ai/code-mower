@@ -60,22 +60,23 @@ def resolve_verified_pr_default_branch_sha(
     return _verify_commit_object(root, norm, runner)
 
 
-def _decode_utf8(raw: bytes) -> str | None:
+def _decode_utf8(raw: bytes, *, strip: bool = True) -> str | None:
     if b"\x00" in raw:
         return None
     try:
-        return raw.decode("utf-8").strip()
+        text = raw.decode("utf-8")
     except UnicodeDecodeError:
         return None
+    return text.strip() if strip else text
 
 
 def _default_run_git(repo_root: Path, args: Sequence[str], *, timeout: int = _GIT_TIMEOUT_SECONDS) -> subprocess.CompletedProcess[bytes]:
     if not repo_root.is_dir():
         return subprocess.CompletedProcess(["git", *args], 1, b"", b"")
-    env = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1", "GIT_TERMINAL_PROMPT": "0"}
+    env = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1", "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1"}
     try:
         return subprocess.run(
-            ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", *args],
+            ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "protocol.allow=never", *args],
             cwd=repo_root, capture_output=True, text=False, check=False, timeout=timeout, env=env, stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.SubprocessError):
@@ -104,9 +105,15 @@ def _target_remote_for_ref(repo_root: Path, base_ref: str | None, runner: GitRun
     proc = runner(repo_root, ("remote",))
     if proc.returncode != 0:
         return None, True
-    remotes = tuple(r for r in (_decode_utf8(proc.stdout) or "").splitlines() if r and is_safe_branch_ref(r))
-    if not remotes:
+    if proc.stdout == b"":
         return None, False
+    raw_text = _decode_utf8(proc.stdout, strip=False)
+    if raw_text is None:
+        return None, True
+    raw_remotes = raw_text.splitlines()
+    remotes = tuple(r for r in raw_remotes if r and is_safe_branch_ref(r))
+    if not remotes or len(remotes) != len(raw_remotes):
+        return None, True
     if not isinstance(base_ref, str) or not base_ref:
         return ("origin" if remotes == ("origin",) else None), True
     if not base_ref.startswith("refs/heads/"):
@@ -118,9 +125,9 @@ def _target_remote_for_ref(repo_root: Path, base_ref: str | None, runner: GitRun
     branch = base_ref[len("refs/heads/") :] if base_ref.startswith("refs/heads/") else ("" if base_ref.startswith("refs/") else base_ref)
     if branch and is_safe_branch_ref(branch):
         cfg = runner(repo_root, ("config", "--get", f"branch.{branch}.remote"))
-        tracked = _decode_utf8(cfg.stdout) if cfg.returncode == 0 else None
-        if tracked in remotes:
-            return tracked, True
+        if cfg.returncode != 1:
+            tracked = _decode_utf8(cfg.stdout) if cfg.returncode == 0 else None
+            return (tracked if tracked in remotes else None), True
     return ("origin" if remotes == ("origin",) else None), True
 
 
@@ -136,9 +143,7 @@ def resolve_default_branch_ref(
     if verified_commit_sha is not None:
         return _verify_commit_object(root, verified_commit_sha, runner)
     if explicit_default_branch is not None:
-        if not is_safe_branch_ref(explicit_default_branch):
-            return None
-        return _resolve_exact_ref(root, f"{_REMOTE_ORIGIN_PREFIX}{explicit_default_branch}", prefix=_REMOTE_ORIGIN_PREFIX, runner=runner)
+        return _resolve_exact_ref(root, f"{_REMOTE_ORIGIN_PREFIX}{explicit_default_branch}", prefix=_REMOTE_ORIGIN_PREFIX, runner=runner) if isinstance(explicit_default_branch, str) else None
     remote, has_remotes = _target_remote_for_ref(root, fallback_base_ref, runner)
     if remote is not None:
         remote_prefix = f"refs/remotes/{remote}/"
@@ -154,16 +159,14 @@ def resolve_default_branch_ref(
     return None
 
 
-def _ls_tree_single_entry(repo_root: Path, commit_sha: str, rel_path: str, runner: GitRunner) -> tuple[bytes, bytes, bytes] | None:
-    proc = runner(repo_root, ("--literal-pathspecs", "ls-tree", "-z", "--full-tree", commit_sha, "--", rel_path))
-    if proc.returncode != 0:
-        return None
-    records = [rec for rec in proc.stdout.split(b"\x00") if rec]
+def _ls_tree_single_entry(repo_root: Path, commit_sha: str, rel_path: str, runner: GitRunner) -> tuple[bytes, bytes, bytes, bytes] | None:
+    proc = runner(repo_root, ("--literal-pathspecs", "ls-tree", "-z", "-l", "--full-tree", commit_sha, "--", rel_path))
+    records = [rec for rec in proc.stdout.split(b"\x00") if rec] if proc.returncode == 0 else []
     if len(records) != 1 or b"\t" not in records[0]:
         return None
     meta_b, path_b = records[0].split(b"\t", 1)
     parts = meta_b.split()
-    return (parts[0], parts[1], parts[2]) if path_b == rel_path.encode("ascii") and len(parts) == 3 else None
+    return (parts[0], parts[1], parts[2], parts[3]) if path_b == rel_path.encode("ascii") and len(parts) == 4 else None
 
 
 def load_trusted_threat_model(
@@ -188,22 +191,19 @@ def load_trusted_threat_model(
     file_entry = _ls_tree_single_entry(root, commit_sha, THREAT_MODEL_REL_PATH, runner)
     if file_entry is None or file_entry[:2] != (b"100644", b"blob"):
         return None
-    blob_oid = _decode_utf8(file_entry[2])
-    if blob_oid is None or _HEX_SHA_RE.fullmatch(blob_oid := blob_oid.lower()) is None:
-        return None
-    size_proc = runner(root, ("cat-file", "-s", blob_oid))
-    size_text = _decode_utf8(size_proc.stdout) if size_proc.returncode == 0 else None
-    if size_text is None or not size_text.isascii() or not size_text.isdigit() or not (0 < (size := int(size_text)) <= MAX_THREAT_MODEL_BYTES):
+    blob_oid, size_text = _decode_utf8(file_entry[2]), _decode_utf8(file_entry[3])
+    if (
+        blob_oid is None or _HEX_SHA_RE.fullmatch(blob_oid := blob_oid.lower()) is None
+        or size_text is None or not size_text.isascii() or not size_text.isdigit()
+        or not (0 < (size := int(size_text)) <= MAX_THREAT_MODEL_BYTES)
+    ):
         return None
     blob_proc = runner(root, ("cat-file", "blob", blob_oid))
     raw = blob_proc.stdout
-    if blob_proc.returncode != 0 or len(raw) != size or len(raw) > MAX_THREAT_MODEL_BYTES or b"\x00" in raw:
+    if blob_proc.returncode != 0 or len(raw) != size or len(raw) > MAX_THREAT_MODEL_BYTES:
         return None
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return None
-    return text if text.strip() else None
+    text = _decode_utf8(raw, strip=False)
+    return text if text and text.strip() else None
 
 
 def format_threat_model_prompt_block(text: str, *, nonce: str | None = None) -> str:

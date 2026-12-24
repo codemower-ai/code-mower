@@ -15,10 +15,7 @@ from code_mower import antigravity_cli_audit_pr, claude_audit_pr, codex_audit_pr
 
 
 def _git(repo: Path, *args: str) -> str:
-    env = {
-        **os.environ, "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.com",
-        "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.com",
-    }
+    env = {**os.environ, "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@e", "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@e"}
     return subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, check=True, env=env).stdout.strip()
 
 
@@ -75,6 +72,12 @@ class ThreatModelLoaderTests(unittest.TestCase):
                 return orig(root, args)
             self.assertIsNone(threat_model.load_trusted_threat_model(repo, verified_commit_sha=sha, run_git=spy))
             self.assertFalse(any(c[:2] == ("cat-file", "blob") for c in calls))
+            _git(repo, "config", "uploadpack.allowFilter", "true")
+            blob_oid = _git(repo, "rev-parse", f"{sha}:docs/SECURITY.md")
+            partial = repo.parent / "partial"
+            subprocess.run(["git", "clone", "--no-checkout", "--filter=blob:none", f"file://{repo}", str(partial)], check=True, capture_output=True)
+            self.assertIsNone(threat_model.load_trusted_threat_model(partial, verified_commit_sha=sha))
+            self.assertNotEqual(subprocess.run(["git", "cat-file", "-e", blob_oid], cwd=partial, capture_output=True, env={**os.environ, "GIT_NO_LAZY_FETCH": "1"}).returncode, 0)
 
     def test_rejects_symlinks_executable_nul_invalid_utf8_and_whitespace(self) -> None:
         for mode, content in (("symlink_file", None), ("symlink_dir", None), ("chmod_755", b"# Exec\n"), ("nul", b"a\x00b"), ("bad_utf8", b"\xff\xfe#"), ("ws", b" \n\t")):
@@ -124,6 +127,8 @@ class ThreatModelLoaderTests(unittest.TestCase):
             _git(repo, "symbolic-ref", "-d", "refs/remotes/upstream/HEAD")
             self.assertIsNone(threat_model.load_trusted_threat_model(repo, trusted_git_ref="upstream/main"))
             _git(repo, "remote", "remove", "upstream")
+            _git(repo, "config", "branch.release/3.x.remote", ".")
+            self.assertIsNone(threat_model.load_trusted_threat_model(repo, trusted_git_ref="refs/heads/release/3.x"))
             _git(repo, "symbolic-ref", "-d", "refs/remotes/origin/HEAD")
             self.assertIsNone(threat_model.load_trusted_threat_model(repo, trusted_git_ref="refs/heads/main", allow_fallback_base_ref=True))
             _git(repo, "update-ref", "-d", "refs/remotes/origin/main")
@@ -131,6 +136,9 @@ class ThreatModelLoaderTests(unittest.TestCase):
             self.assertIsNone(threat_model.load_trusted_threat_model(repo, default_branch="main"))
             _git(repo, "remote", "remove", "origin")
             self.assertIsNone(threat_model.resolve_default_branch_ref(repo, fallback_base_ref="HEAD", allow_fallback_base_ref=True))
+            for bad_remote in (b"--bad-remote\n", b"origin\n--bad-remote\n", b"\xff\n"):
+                fake_rem = lambda r, a, out=bad_remote: subprocess.CompletedProcess(["git", *a], 0, out, b"") if tuple(a) == ("remote",) else threat_model._default_run_git(r, a)  # noqa: E731
+                self.assertIsNone(threat_model.resolve_default_branch_ref(repo, fallback_base_ref="refs/heads/main", allow_fallback_base_ref=True, run_git=fake_rem))
 
         with _temp_repo(branch="मुख्य", security_md=b"# UTF8 Branch\n") as (repo_utf8, _):
             self.assertEqual(threat_model.load_trusted_threat_model(repo_utf8), "# UTF8 Branch\n")
@@ -197,11 +205,6 @@ class ThreatModelSurfaceWiringTests(unittest.TestCase):
             with mock.patch.object(gemini_cli_audit_pr, "run_gemini_cli_audit", side_effect=fake_gemini):
                 antigravity_cli_audit_pr.run_antigravity_cli_audit(repo="owner/repo", pr_number=7, github_token="tok", expected_head_sha=head_sha, repo_path=repo, base_ref=base_sha, verified_default_branch_sha=base_sha, allow_ambient_home=True)
                 antigravity_cli_audit_pr.run_antigravity_cli_audit(repo="owner/repo", pr_number=7, github_token="tok", expected_head_sha=head_sha, repo_path=repo, base_ref=base_sha, allow_ambient_home=True)
-            self.assertIn("BEGIN TRUSTED REPOSITORY THREAT MODEL", captured[0])
-            self.assertEqual(captured[1], "")
+            self.assertTrue("BEGIN TRUSTED REPOSITORY THREAT MODEL" in captured[0] and captured[1] == "")
             built, _ = gemini_cli_audit_pr.build_prompt(repo="owner/repo", pr_number=7, pr_meta={"title": "T", "body": "B"}, head_sha=head_sha, diff="+x", prompt_lenses=("base-audit",), threat_model_block=captured[0])
             self.assertLess(built.index("BEGIN TRUSTED REPOSITORY THREAT MODEL"), built.index("# Pull Request"))
-
-
-if __name__ == "__main__":
-    unittest.main()
