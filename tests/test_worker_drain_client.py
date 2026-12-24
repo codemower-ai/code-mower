@@ -94,6 +94,8 @@ class WorkerDrainClientTests(unittest.TestCase):
             sock_cls.return_value.connect.side_effect = lambda _sa: (mt.__setitem__(0, 2.0), (_ for _ in ()).throw(OSError("refused")))
             self.assertRaisesRegex(urlerror.URLError, "deadline exceeded", retry_opener.open, urlrequest.Request("http://127.0.0.1:9/worker/status"), timeout=5.0)
             self.assertEqual(sock_cls.return_value.connect.call_count, 1)
+        with mock.patch("socket.getaddrinfo", return_value=[(socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("::1", 9)), (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 9))]), mock.patch("socket.socket", side_effect=[OSError("eafnosupport"), OSError("refused")]):
+            self.assertRaisesRegex(urlerror.URLError, "refused", worker_drain._build_deadline_opener(1.0, lambda: 0.0).open, urlrequest.Request("http://127.0.0.1:9/worker/status"), timeout=5.0)
         gate = threading.Event()
         with mock.patch("socket.getaddrinfo", side_effect=lambda *_a: gate.wait(5.0)):
             self.assertRaisesRegex(urlerror.URLError, "deadline exceeded", worker_drain._build_deadline_opener(time.monotonic() + 0.05, time.monotonic).open, urlrequest.Request("http://127.0.0.1:9/worker/status"), timeout=5.0)
@@ -143,9 +145,9 @@ class WorkerDrainClientTests(unittest.TestCase):
     def test_security_redirects_https_json_limits_validation_and_redaction(self) -> None:
         self.assertGreaterEqual(worker_drain.MAX_RESPONSE_BYTES, 1_048_576)
         self.assertRaisesRegex(worker_drain.WorkerDrainError, "_NoRedirectHandler", worker_drain.request_worker_drain, BASE_URL, TOKEN, opener=urlrequest.build_opener())
-        self.assertRaisesRegex(worker_drain.WorkerDrainError, "HTTP proxies", worker_drain.request_worker_drain, "http://127.0.0.1:8080", TOKEN, allow_insecure_localhost=True, opener=urlrequest.build_opener(urlrequest.ProxyHandler({"http": "http://proxy.invalid:8080"}), worker._NoRedirectHandler()))
-        with mock.patch.dict(os.environ, {"HTTP_PROXY": "http://proxy.invalid:8080"}):
-            self.assertFalse(any(isinstance(h, urlrequest.ProxyHandler) for h in worker_drain._build_deadline_opener(1.0, lambda: 0.0, disable_proxies=True).handlers))
+        self.assertRaisesRegex(worker_drain.WorkerDrainError, "HTTP proxies", worker_drain.request_worker_drain, "HTTP://127.0.0.1:8080", TOKEN, allow_insecure_localhost=True, opener=urlrequest.build_opener(urlrequest.ProxyHandler({"http": "http://proxy.invalid:8080"}), worker._NoRedirectHandler()))
+        with mock.patch.dict(os.environ, {"HTTP_PROXY": "http://proxy.invalid:8080"}), mock.patch.object(worker_drain, "_build_deadline_opener", side_effect=lambda *a, _orig=worker_drain._build_deadline_opener, **kw: (self.assertFalse(any(isinstance(h, urlrequest.ProxyHandler) for h in _orig(*a, **kw).handlers)), _StubOpener([_drain_resp()]))[1]):
+            worker_drain.request_worker_drain("HTTP://127.0.0.1:8080", TOKEN, allow_insecure_localhost=True)
         self.assertRaisesRegex(worker_drain.WorkerDrainError, "incomplete response body", worker_drain.request_worker_drain, BASE_URL, TOKEN, opener=_StubOpener([_FakeResp(_drain_resp()._bio.getvalue(), headers={"Content-Length": "999"})]))
         for err in (worker.WorkerControlPlaneError("redirect", status_code=302), urlerror.HTTPError(f"{BASE_URL}/worker/drain", 302, f"Found {TOKEN}", {}, io.BytesIO(b"")), _FakeResp(b"{}", status=302)):
             with self.assertRaisesRegex(worker_drain.WorkerDrainError, "redirect") as ctx:

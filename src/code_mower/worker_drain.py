@@ -147,14 +147,14 @@ def _build_deadline_opener(deadline: float, monotonic: Callable[[], float], *, d
     def _connect(self: Any, *, tls: bool) -> None:
         self.timeout, last_err = _rem(self.timeout), None
         for af, st, pr, _, sa in _resolve_addrinfo(self.host, self.port, self.timeout):
-            rem = _rem(self.timeout)
-            sock = socket.socket(af, st, pr)
+            rem, sock = _rem(self.timeout), None
             try:
+                sock = socket.socket(af, st, pr)
                 sock.settimeout(rem)
                 if self.source_address: sock.bind(self.source_address)  # noqa: E701
                 sock.connect(sa); self.sock = sock; break  # noqa: E702
             except OSError as exc:
-                sock.close()
+                if sock is not None: sock.close()  # noqa: E701
                 if isinstance(exc, TimeoutError) and float(monotonic()) >= deadline: raise  # noqa: E701
                 last_err = exc
         else: raise last_err or OSError("getaddrinfo returned no addresses")  # noqa: E701
@@ -199,11 +199,11 @@ def _control_plane_request(
         err_3xx = [h for c in (301, 302, 303, 307, 308) for h in opener.handle_error.get("http", {}).get(c, ())]
         if not redir or any(not isinstance(h, worker._NoRedirectHandler) for h in (*redir, *err_3xx)):
             raise WorkerDrainError("refusing OpenerDirector without _NoRedirectHandler")
-        if base_url.startswith("http://") and any(isinstance(h, urlrequest.ProxyHandler) and getattr(h, "proxies", None) for h in getattr(opener, "handlers", ())):
+        if base_url.lower().startswith("http://") and any(isinstance(h, urlrequest.ProxyHandler) and getattr(h, "proxies", None) for h in getattr(opener, "handlers", ())):
             raise WorkerDrainError("refusing OpenerDirector with HTTP proxies for localhost")
     now = float(_monotonic())
     eff_deadline = now + valid_timeout if _deadline is None else min(now + valid_timeout, _deadline)
-    http_opener = _build_deadline_opener(eff_deadline, _monotonic, disable_proxies=base_url.startswith("http://")) if opener is None else opener
+    http_opener = _build_deadline_opener(eff_deadline, _monotonic, disable_proxies=base_url.lower().startswith("http://")) if opener is None else opener
     try:
         open_rem = valid_timeout if _deadline is None else min(valid_timeout, eff_deadline - float(_monotonic()))
         if open_rem <= 0:
