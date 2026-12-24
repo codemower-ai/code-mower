@@ -112,6 +112,25 @@ def _opt_value(tokens: Sequence[str], names: set[str], default: str) -> str:
     return value
 
 
+def _is_discoverable_under(path: Path, root: Path) -> bool:
+    if any(part.startswith(".") or part == "__pycache__" for part in path.relative_to(root).parts):
+        return False
+    parent = path.parent
+    while parent != root:
+        if not (parent / "__init__.py").is_file():
+            return False
+        parent = parent.parent
+    return True
+
+
+def _resolve_pattern_module(base: str, pattern: str, repo_root: Path | None) -> str:
+    direct = (Path(base) / pattern).as_posix()
+    if repo_root is not None and "/" not in pattern and (base_dir := repo_root / base).is_dir():
+        if matches := sorted(p.relative_to(repo_root).as_posix() for p in base_dir.rglob(pattern) if p.is_file() and _is_discoverable_under(p, base_dir)):
+            return matches[0]
+    return direct
+
+
 def extract_workflow_test_modules(workflow_text: str, *, repo_root: Path | None = ROOT) -> set[str]:
     """Extract repo-relative test file paths from workflow ``run`` blocks using each runner's start dir."""
     data = yaml.safe_load(workflow_text)
@@ -145,8 +164,20 @@ def extract_workflow_test_modules(workflow_text: str, *, repo_root: Path | None 
                     cmd = tokens[idx:]
                     if any(tok.endswith("run_unittest_parallel.py") for tok in cmd):
                         base = _opt_value(cmd, {"--start-dir", "-s"}, "tests")
+                        pattern = _opt_value(cmd, {"--pattern", "-p"}, "")
+                        if pattern and TEST_FILE_RE.match(pattern) and Path(pattern).name not in IGNORED_TEST_FILENAMES:
+                            paths.add(_resolve_pattern_module(base, pattern, repo_root))
+                        skip_next = False
                         for tok in cmd:
-                            cand = tok.split("=", 1)[1] if tok.startswith(("--modules=", "--pattern=", "-p=")) else tok
+                            if skip_next:
+                                skip_next = False
+                                continue
+                            if tok in {"--pattern", "-p", "--start-dir", "-s"}:
+                                skip_next = True
+                                continue
+                            if tok.startswith(("--pattern=", "-p=", "--start-dir=", "-s=")):
+                                continue
+                            cand = tok.split("=", 1)[1] if tok.startswith("--modules=") else tok
                             if TEST_FILE_RE.match(cand) and Path(cand).name not in IGNORED_TEST_FILENAMES:
                                 paths.add((Path(base) / cand).as_posix())
                     elif "unittest" in cmd:
@@ -154,7 +185,7 @@ def extract_workflow_test_modules(workflow_text: str, *, repo_root: Path | None 
                             base = _opt_value(cmd, {"-s", "--start-directory"}, ".")
                             pattern = _opt_value(cmd, {"-p", "--pattern"}, "")
                             if pattern and TEST_FILE_RE.match(pattern):
-                                paths.add((Path(base) / pattern).as_posix())
+                                paths.add(_resolve_pattern_module(base, pattern, repo_root))
                         else:
                             raw_pp = env.get("PYTHONPATH", "")
                             search_dirs = list(dict.fromkeys([*(seg or "." for seg in raw_pp.split(":")), "."])) if raw_pp else ["."]
@@ -347,12 +378,18 @@ class CIWorkflowTestContractTests(unittest.TestCase):
             repo_root = Path(tmp)
             (repo_root / "src").mkdir()
             (repo_root / "tests" / "sub").mkdir(parents=True)
+            (repo_root / "tests" / "sub" / "__init__.py").write_text("", encoding="utf-8")
+            (repo_root / "tests" / "no_init").mkdir()
+            (repo_root / "tests" / "no_init" / "test_hidden.py").write_text("", encoding="utf-8")
             (repo_root / "tests" / "test_present_ok.py").write_text("", encoding="utf-8")
             (repo_root / "tests" / "sub" / "test_nested_ok.py").write_text("", encoding="utf-8")
             synthetic = (
                 "name: Synthetic Extended\njobs:\n  unit:\n    steps:\n      - run: |\n"
                 "          python scripts/run_unittest_parallel.py --modules=test_present_ok.py\n"
                 "          python scripts/run_unittest_parallel.py --modules=sub/test_nested_ok.py\n"
+                "          python scripts/run_unittest_parallel.py --pattern=test_nested_ok.py\n"
+                "          python scripts/run_unittest_parallel.py -p test_nested_ok.py\n"
+                "          python scripts/run_unittest_parallel.py --pattern=test_hidden.py\n"
                 "          python scripts/run_unittest_parallel.py --modules=test_missing_eq.py\n"
                 "          PYTHONPATH=src:tests python -m unittest test_present_ok.OkTests.test_case test_missing_pp.Cases\n"
                 "          PYTHONPATH=src python -m unittest tests.sub.test_nested_ok.NestedTests\n"
@@ -362,9 +399,9 @@ class CIWorkflowTestContractTests(unittest.TestCase):
             modules = extract_workflow_test_modules(synthetic, repo_root=repo_root)
             self.assertEqual(
                 modules,
-                {"tests/test_present_ok.py", "tests/sub/test_nested_ok.py", "tests/test_missing_eq.py", "src/test_missing_pp.py"},
+                {"tests/test_present_ok.py", "tests/sub/test_nested_ok.py", "tests/test_hidden.py", "tests/test_missing_eq.py", "src/test_missing_pp.py"},
             )
-            self.assertEqual(find_missing_test_modules(modules, repo_root), ["src/test_missing_pp.py", "tests/test_missing_eq.py"])
+            self.assertEqual(find_missing_test_modules(modules, repo_root), ["src/test_missing_pp.py", "tests/test_hidden.py", "tests/test_missing_eq.py"])
         classifier_src = (
             'REFS = ("test_present_ok.py", "sub/test_nested_ok.py", "tests/test_present_ok.py", '
             '"tests/sub/test_nested_ok.py", "./tests/sub/test_nested_ok.py", "scripts/run_unittest_parallel.py")\n'

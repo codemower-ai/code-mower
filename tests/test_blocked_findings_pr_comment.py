@@ -267,6 +267,13 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
         rec._policy_cached_at[REPO] = 0.0
         policy_body["fail"] = True
         self.assertFalse(worker_api.sync_blocked_findings_pr_comment(rec, _verdict("blocked", head_sha=SHA_A, findings=(FINDING_1,))))
+        # Stale cached public repo meta must re-check live privacy before auto-read refresh.
+        policy_body["fail"] = False
+        rec._policy_cached_at[REPO] = 0.0
+        gh.base_repo = {"default_branch": "main", "private": True}
+        calls_before_priv = policy_body["calls"]
+        self.assertEqual((worker_api.sync_blocked_findings_pr_comment(rec, _verdict("blocked", head_sha=SHA_A, findings=(FINDING_1,))), policy_body["calls"]), (False, calls_before_priv))
+        gh.base_repo = {"default_branch": "main", "private": False}
         # Deferred flush does not synchronously call _resolve_repo_policy on the request thread.
         calls_before_defer = policy_body["calls"]
         self.assertTrue(worker_api._include_structured_findings_enabled(rec, REPO, None, defer_refresh=True))
