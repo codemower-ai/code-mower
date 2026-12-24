@@ -288,7 +288,7 @@ auto_approve:
         proj = policy_spec.export_cloud_gate_projection(spec)
         self.assertEqual(
             set(proj),
-            {"p2_round_limit", "p2_limit_require_owner", "p2_followup_issue", "protected_paths", "decision_authorities", "owner_logins", "gate_publisher", "auto_approve", "auto_merge", "max_pr_lines", "pr_ops_config"},
+            {"p2_round_limit", "p2_limit_require_owner", "p2_followup_issue", "protected_paths", "decision_authorities", "owner_logins", "gate_publisher", "auto_approve", "auto_merge", "max_pr_lines", "pr_ops_config", "include_structured_findings"},
         )
         parsed = policy_parity.parse_repo_policy_projection(proj)
         self.assertEqual(parsed, policy_parity.parse_repo_policy_text(yml))

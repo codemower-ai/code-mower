@@ -364,6 +364,14 @@ def _is_valid_p2_followup_issue(title: str, text: str, extra: Mapping[str, Any])
     return pl is not None and set(pl) == {"head_sha", "pr_number", "remaining_finding_ids"} and isinstance(pl["head_sha"], str) and _SHA40_RE.fullmatch(pl["head_sha"]) is not None and type(pl["pr_number"]) is int and pl["pr_number"] >= 1 and _is_valid_finding_id_list(pl["remaining_finding_ids"])
 
 
+_BLOCKED_FINDINGS_MARKER_RE = re.compile(r"<!-- CODE_MOWER_BLOCKED_FINDINGS:[a-z0-9][a-z0-9_-]{0,31} -->")
+
+def _blocked_findings_marker_from_body(text: object) -> str | None:
+    if not isinstance(text, str) or text.count("<!--") != 1 or text.count("-->") != 1:
+        return None
+    comments = re.findall(r"<!--.*?-->", text, re.S)
+    return comments[0] if len(comments) == 1 and _BLOCKED_FINDINGS_MARKER_RE.fullmatch(comments[0]) else None
+
 def _comment_mutation(text: object, *, issue_number: int | None = None) -> str:
     if not isinstance(text, str) or not 0 < len(text) <= 16_384:
         raise PermissionProfileError("invalid managed comment length or type")
@@ -387,10 +395,12 @@ def _comment_mutation(text: object, *, issue_number: int | None = None) -> str:
         pl = _strict_json_object(comments[0][len(grad_prefix) : -4])
         if _is_valid_p2_graduation_payload(pl, expected_pr_number=issue_number):
             return "post_p2_graduation_comment"
+    if count == 1 and _BLOCKED_FINDINGS_MARKER_RE.fullmatch(comments[0]):
+        return "publish_audit_check_run"
     raise PermissionProfileError("expected one managed comment family")
 
 def _pr_ops_mutation(method: str, parts: list[str], body: Mapping[str, Any] | None, checks_write: bool) -> str:
-    if len(parts) > 1 and not re.fullmatch(r"[1-9][0-9]*", parts[1]):
+    if len(parts) > 1 and not (method == "PATCH" and parts[0] == "issues" and parts[1] == "comments") and not re.fullmatch(r"[1-9][0-9]*", parts[1]):
         raise PermissionProfileError("invalid issue number")
     match method, parts, body:
         case "POST", ["issues"], {"title": str(title), "body": str(text), **extra}:
@@ -409,7 +419,12 @@ def _pr_ops_mutation(method: str, parts: list[str], body: Mapping[str, Any] | No
                     and re.fullmatch(r"(?!-)(?!.*--)[A-Za-z0-9-]{1,39}(?<!-)", users[0])):
                 return "assign_owner"
         case "POST", ["issues", num, "comments"], {"body": text, **extra} if not extra:
-            return _comment_mutation(text, issue_number=int(num))
+            op = _comment_mutation(text, issue_number=int(num))
+            if op != "publish_audit_check_run" or checks_write is True:
+                return op
+        case "PATCH", ["issues", "comments", cid], {"body": text, **extra} if not extra and checks_write is True and re.fullmatch(r"[1-9][0-9]*", cid):
+            if _comment_mutation(text) == "publish_audit_check_run":
+                return "publish_audit_check_run"
         case "POST", ["check-runs"], {"name": str(name), "head_sha": str(sha), **options} if checks_write is True:
             status, conclusion = options.get("status", "queued"), options.get("conclusion")
             output, url = options.get("output", {}), options.get("details_url")
@@ -494,6 +509,7 @@ class GitHubAppClient:
         self._default_branch_lock, self._repo_private = threading.Lock(), {}
         self._repo_default_branches: dict[str, str] = {self._allowlist.assert_allowed(r): b for r, b in (repo_default_branches or {}).items() if _is_safe_default_branch_ref(b)}
         self._status_creator_lock = threading.Lock()
+        self._active_patch_auth: dict[int, tuple[str, int, str]] = {}
         self._status_creator_login: str | None = self._resolve_initial_status_creator(
             status_creator_login, token_provider.config.app_slug
         )
@@ -720,12 +736,18 @@ class GitHubAppClient:
                     and isinstance(body.get("commit_message"), str) and bool(body["commit_message"].strip())):
                 return
             raise PermissionProfileError(f"PUT {path!r} is forbidden or invalid under auto-merge policy")
-        if upper_method in {"POST", "DELETE"} and repo_subpath and repo_subpath[0] in {"issues", "check-runs"}:
+        if upper_method in {"POST", "PATCH", "DELETE"} and repo_subpath and repo_subpath[0] in {"issues", "check-runs"}:
             if not pr_ops or "?" in path:
                 raise PermissionProfileError("PR ops writes require active_pr_ops and no query")
             op = _pr_ops_mutation(upper_method, repo_subpath, body, self._allow_checks_write)
-            if op in {"create_p2_followup_issue", "post_p2_graduation_comment"} and not repo_active:
+            if (op in {"create_p2_followup_issue", "post_p2_graduation_comment"} or (op == "publish_audit_check_run" and repo_subpath[0] == "issues")) and not repo_active:
                 raise PermissionProfileError(f"{op} requires active publish mode for {slug!r}")
+            if upper_method == "PATCH":
+                marker = _blocked_findings_marker_from_body(body.get("body") if isinstance(body, Mapping) else None)
+                with self._status_creator_lock:
+                    auth = self._active_patch_auth.get(threading.get_ident())
+                if not marker or auth != (slug, int(repo_subpath[2]), marker):
+                    raise PermissionProfileError("PATCH requires live verified bot-authored blocked-findings comment ownership")
             self._profile.assert_mutation_allowed(op)
             return
         if upper_method in {"GET", "HEAD"}:
@@ -810,6 +832,7 @@ class GitHubAppClient:
         accept: str = "application/vnd.github+json",
         halt_on_not_found: bool = False,
         halt_on_forbidden: bool = True,
+        halt_on_unauthorized: bool = True,
         token_override: InstallationToken | None = None,
         allow_retry: bool = True,
     ) -> GitHubAPIResponse:
@@ -967,7 +990,7 @@ class GitHubAppClient:
                 force_refresh_next = True
                 continue
 
-            if raw_response.status == 401 or (halt_on_forbidden and raw_response.status == 403) or (
+            if (halt_on_unauthorized and raw_response.status == 401) or (halt_on_forbidden and raw_response.status == 403) or (
                 halt_on_not_found and raw_response.status == 404
             ):
                 diagnostic = self._token_provider.record_auth_failure(
@@ -1123,9 +1146,12 @@ class GitHubAppClient:
         pr_number: int,
         *,
         use_etag: bool = False,
+        halt_on_forbidden: bool = True,
+        halt_on_unauthorized: bool = True,
+        allow_retry: bool = True,
     ) -> dict[str, Any] | None:
         prefix = self._repo_prefix(repo)
-        resp = self.request("GET", f"{prefix}/pulls/{int(pr_number)}", use_etag=use_etag)
+        resp = self.request("GET", f"{prefix}/pulls/{int(pr_number)}", use_etag=use_etag, halt_on_forbidden=halt_on_forbidden, halt_on_unauthorized=halt_on_unauthorized, allow_retry=allow_retry)
         if resp.not_modified:
             return None
         if not isinstance(resp.payload, dict):
@@ -1157,8 +1183,8 @@ class GitHubAppClient:
         if isinstance(payload, Mapping) and isinstance(actor := payload.get(field), Mapping) and (learned := str(actor.get("login") or "").strip().lower()):
             with self._status_creator_lock: self._status_creator_login = self._status_creator_login or learned  # noqa: E701
 
-    def _post_pr_ops[T](self, path: str, body: Mapping[str, Any], expected: type[T], *, halt_on_forbidden: bool = True, allow_retry: bool = True) -> T:
-        payload = self.request("POST", path, body=body, halt_on_forbidden=halt_on_forbidden, allow_retry=allow_retry).payload
+    def _post_pr_ops[T](self, path: str, body: Mapping[str, Any], expected: type[T], *, halt_on_forbidden: bool = True, halt_on_unauthorized: bool = True, allow_retry: bool = True) -> T:
+        payload = self.request("POST", path, body=body, halt_on_forbidden=halt_on_forbidden, halt_on_unauthorized=halt_on_unauthorized, allow_retry=allow_retry).payload
         if not isinstance(payload, expected) or (isinstance(payload, list) and not all(isinstance(row, dict) for row in payload)):
             raise GitHubAPIError("POST", path, 502, "invalid PR ops response")
         return payload
@@ -1197,8 +1223,8 @@ class GitHubAppClient:
             raise
         if not (isinstance(it := resp.payload, Mapping) and "pull_request" not in it and str(it.get("state") or "").lower() == "open" and it.get("number") == num): return False  # noqa: E701
         return self._body_matches_p2_followup(it, marker=marker, safe_ids=safe_ids, trusted=trusted) or (check_comments and any(self._body_matches_p2_followup(c, marker=marker, safe_ids=safe_ids, trusted=trusted) for c in self.list_issue_comments(repo, num)))
-    def get_issue_comment(self, repo: str, comment_id: int) -> dict[str, Any] | None:
-        try: resp = self.request("GET", f"{self._repo_prefix(repo)}/issues/comments/{_positive_id(comment_id)}", halt_on_forbidden=False, halt_on_not_found=False)  # noqa: E701
+    def get_issue_comment(self, repo: str, comment_id: int, *, halt_on_unauthorized: bool = True, allow_retry: bool = True) -> dict[str, Any] | None:
+        try: resp = self.request("GET", f"{self._repo_prefix(repo)}/issues/comments/{_positive_id(comment_id)}", halt_on_forbidden=False, halt_on_not_found=False, halt_on_unauthorized=halt_on_unauthorized, allow_retry=allow_retry)  # noqa: E701
         except GitHubAPIError as exc:
             if exc.status in {404, 410}: return None  # noqa: E701
             raise
@@ -1221,10 +1247,43 @@ class GitHubAppClient:
     def assign_issue(self, repo: str, issue_number: int, owner_login: str) -> dict[str, Any]:
         return self._post_pr_ops(f"{self._repo_prefix(repo)}/issues/{_positive_id(issue_number)}/assignees", {"assignees": [owner_login]}, dict)
 
-    def post_managed_issue_comment(self, repo: str, issue_number: int, body: str, *, halt_on_forbidden: bool = True, allow_retry: bool = True) -> dict[str, Any]:
-        posted = self._post_pr_ops(f"{self._repo_prefix(repo)}/issues/{_positive_id(issue_number)}/comments", {"body": body}, dict, halt_on_forbidden=halt_on_forbidden, allow_retry=allow_retry)
+    def post_managed_issue_comment(self, repo: str, issue_number: int, body: str, *, halt_on_forbidden: bool = True, halt_on_unauthorized: bool = True, allow_retry: bool = True) -> dict[str, Any]:
+        posted = self._post_pr_ops(f"{self._repo_prefix(repo)}/issues/{_positive_id(issue_number)}/comments", {"body": body}, dict, halt_on_forbidden=halt_on_forbidden, halt_on_unauthorized=halt_on_unauthorized, allow_retry=allow_retry)
         self._learn_creator_login(posted, field="user")
         return posted
+
+    def update_managed_issue_comment(self, repo: str, comment_id: int, body: str, *, halt_on_forbidden: bool = True, halt_on_unauthorized: bool = True, allow_retry: bool = True, before_patch: Callable[[], bool] | None = None) -> dict[str, Any]:
+        slug, cid = self._allowlist.assert_allowed(repo), _positive_id(comment_id)
+        if _comment_mutation(body) != "publish_audit_check_run" or not (marker := _blocked_findings_marker_from_body(body)):
+            raise PermissionProfileError("PATCH only permits blocked-findings managed comments")
+        pr_ops = self._profile.name == self._token_provider.config.profile.name == "active_pr_ops" and self._profile.allows_pr_ops
+        repo_active = self._repo_status_contexts is None or self._repo_status_contexts.get(slug) == GATE_STATUS_CONTEXT
+        if not pr_ops or not self._allow_checks_write or not repo_active:
+            raise PermissionProfileError(f"PATCH requires active_pr_ops with allow_checks_write and active publish mode for {slug!r}")
+        expected_bot = self.status_creator_login
+        if not expected_bot:
+            raise PermissionProfileError("PATCH requires known app bot login to verify comment ownership")
+        existing = self.get_issue_comment(slug, cid, halt_on_unauthorized=halt_on_unauthorized, allow_retry=allow_retry)
+        user = existing.get("user") if isinstance(existing, Mapping) else None
+        login = str(user.get("login") or "").strip().lower() if isinstance(user, Mapping) else ""
+        user_type = str(user.get("type") or "").strip().lower() if isinstance(user, Mapping) else ""
+        existing_marker = _blocked_findings_marker_from_body(existing.get("body") if isinstance(existing, Mapping) else None)
+        if not existing or login != expected_bot or (user_type and user_type != "bot") or existing_marker != marker:
+            raise PermissionProfileError("PATCH denied: target comment is not an existing app-authored comment for this lane")
+        if before_patch is not None and before_patch() is not True:
+            raise PermissionProfileError("PATCH denied: publication authorization revoked before write")
+        path, tid = f"{self._repo_prefix(slug)}/issues/comments/{cid}", threading.get_ident()
+        with self._status_creator_lock:
+            self._active_patch_auth[tid] = (slug, cid, marker)
+        try:
+            payload = self.request("PATCH", path, body={"body": body}, halt_on_forbidden=halt_on_forbidden, halt_on_unauthorized=halt_on_unauthorized, allow_retry=allow_retry).payload
+        finally:
+            with self._status_creator_lock:
+                self._active_patch_auth.pop(tid, None)
+        if not isinstance(payload, dict):
+            raise GitHubAPIError("PATCH", path, 502, "invalid PR ops response")
+        self._learn_creator_login(payload, field="user")
+        return payload
 
     def create_audit_check_run(self, repo: str, *, name: str, head_sha: str, status: str = "completed", conclusion: str | None = None,
                                output: Mapping[str, Any] | None = None, details_url: str | None = None) -> dict[str, Any]:
@@ -1501,13 +1560,16 @@ class GitHubAppClient:
         *,
         per_page: int = 100,
         max_pages: int = 20,
+        halt_on_forbidden: bool = True,
+        halt_on_unauthorized: bool = True,
+        allow_retry: bool = True,
     ) -> list[dict[str, Any]]:
         prefix = self._repo_prefix(repo)
         comments: list[dict[str, Any]] = []
         reached_terminal_page = False
         for page in range(1, max_pages + 1):
             path = f"{prefix}/issues/{int(pr_number)}/comments?per_page={per_page}&page={page}"
-            resp = self.request("GET", path)
+            resp = self.request("GET", path, halt_on_forbidden=halt_on_forbidden, halt_on_unauthorized=halt_on_unauthorized, allow_retry=allow_retry)
             if not isinstance(resp.payload, list):
                 raise GitHubAPIError("GET", path, 502, "issue comments response was not a JSON array")
             page_items = resp.payload
