@@ -17,6 +17,7 @@ MAX_WAIT_SECONDS, MAX_POLICY_BYTES, _SUPERSEDED_TTL, _CROSS_CONN_POLL_SECONDS = 
 _JOB_STATUSES, _SIDECARS = ("queued", "leased", "completed", "superseded", "failed"), ("-wal", "-shm", "-journal")
 _LANE_RE, _PRINTABLE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z"), re.compile(r"^[ -~]+\Z")
 _ERROR_CODE_RE, _WORKER_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,47}\Z"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
+_DRAIN_TOKEN_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}\Z")
 GLOBAL_DRAIN_TARGET = "*"
 _DRAIN_COLUMNS = frozenset({"worker_id", "reason", "requested_at", "requested_by"})
 _REQUIRED_COLUMNS: dict[str, frozenset[str]] = {
@@ -28,7 +29,8 @@ _REQUIRED_COLUMNS: dict[str, frozenset[str]] = {
 }
 _PUB_TABLE_SQL = "CREATE TABLE IF NOT EXISTS audit_job_publications (lease_token TEXT PRIMARY KEY, worker_id TEXT NOT NULL, reserved_at REAL NOT NULL, expires_at REAL NOT NULL)"
 _P2_FOLLOWUP_TABLE_SQL = "CREATE TABLE IF NOT EXISTS p2_followup_claims (repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK (pr_number >= 1), head_sha TEXT NOT NULL, findings_digest TEXT NOT NULL, claim_token TEXT NOT NULL, issue_number INTEGER, comment_id INTEGER, expires_at REAL NOT NULL, PRIMARY KEY (repo, pr_number, head_sha, findings_digest))"
-_DRAIN_TABLE_SQL = "CREATE TABLE IF NOT EXISTS worker_drain_state (worker_id TEXT PRIMARY KEY, reason TEXT NOT NULL DEFAULT '', requested_at REAL NOT NULL, requested_by TEXT NOT NULL DEFAULT '')"
+_DRAIN_TABLE_SQL = "CREATE TABLE IF NOT EXISTS worker_drain_state (worker_id TEXT PRIMARY KEY, reason TEXT NOT NULL DEFAULT '', requested_at REAL NOT NULL, requested_by TEXT NOT NULL DEFAULT '', drain_token TEXT NOT NULL DEFAULT '')"
+_DRAIN_TOKEN_TRIGGER_SQL = "CREATE TRIGGER IF NOT EXISTS trg_worker_drain_clear_stale_token AFTER UPDATE OF reason, requested_at, requested_by ON worker_drain_state WHEN NEW.drain_token = OLD.drain_token AND OLD.drain_token != '' BEGIN UPDATE worker_drain_state SET drain_token = '' WHERE worker_id = NEW.worker_id; END"
 _SCHEMA_STMTS = (
     "CREATE TABLE audit_jobs (dispatch_id TEXT NOT NULL UNIQUE, repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK (pr_number >= 1), head_sha TEXT NOT NULL, lane TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('queued','leased','completed','superseded','failed')), lease_token TEXT, worker_id TEXT, leased_at REAL, lease_expires_at REAL, attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0), infra_retries INTEGER NOT NULL DEFAULT 0 CHECK (infra_retries >= 0), verdict TEXT, digest TEXT, summary TEXT, findings_count INTEGER, error_code TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY (repo, pr_number, head_sha, lane))",
     "CREATE INDEX idx_audit_jobs_queue ON audit_jobs (status, lane, created_at)",
@@ -70,6 +72,9 @@ def _req_worker_id(value: Any, *, allow_wildcard: bool = False) -> str:
     if allow_wildcard and value == GLOBAL_DRAIN_TARGET:
         return GLOBAL_DRAIN_TARGET
     _req(_WORKER_ID_RE.fullmatch(value) is not None and ".." not in value, "invalid worker_id")
+    return value
+def _req_drain_token(name: str, value: Any) -> str:
+    _req(isinstance(value, str) and _DRAIN_TOKEN_RE.fullmatch(value) is not None, f"invalid {name}")
     return value
 def _normalize_lanes(lanes: Sequence[str]) -> tuple[str, ...]:
     _req(isinstance(lanes, Iterable) and not isinstance(lanes, (str, bytes)), "lanes must be a sequence")
@@ -224,8 +229,12 @@ class GateStateStore:
             tx.execute(_PUB_TABLE_SQL)
             tx.execute(_P2_FOLLOWUP_TABLE_SQL)
             tx.execute(_DRAIN_TABLE_SQL)
-            if not _DRAIN_COLUMNS.issubset({r[1] for r in tx.execute("PRAGMA table_info(worker_drain_state)").fetchall()}):
+            drain_cols = {r[1] for r in tx.execute("PRAGMA table_info(worker_drain_state)").fetchall()}
+            if not _DRAIN_COLUMNS.issubset(drain_cols):
                 raise GateStateStoreError("incomplete schema for table 'worker_drain_state'")
+            if "drain_token" not in drain_cols:
+                tx.execute("ALTER TABLE worker_drain_state ADD COLUMN drain_token TEXT NOT NULL DEFAULT ''")
+            tx.execute(_DRAIN_TOKEN_TRIGGER_SQL)
             if "comment_id" not in {r[1] for r in tx.execute("PRAGMA table_info(p2_followup_claims)").fetchall()}: tx.execute("ALTER TABLE p2_followup_claims ADD COLUMN comment_id INTEGER")  # noqa: E701
     @staticmethod
     def _job_dict(row: sqlite3.Row, *, include_lease_token: bool = False) -> dict[str, Any]:
@@ -314,24 +323,27 @@ class GateStateStore:
         if_not_draining: bool = False,
         expected_reason: str | None = None,
         expected_requested_by: str | None = None,
+        expected_drain_token: str | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
         wid = _req_worker_id(worker_id, allow_wildcard=True)
         _req(type(draining) is bool, "draining must be a boolean")
         _req(type(if_not_draining) is bool, "if_not_draining must be a boolean")
         _req(not (if_not_draining and not draining), "if_not_draining requires draining=True")
-        _req(not (draining and (expected_reason is not None or expected_requested_by is not None)), "expected_reason/expected_requested_by require draining=False")
+        _req(not (draining and (expected_reason is not None or expected_requested_by is not None or expected_drain_token is not None)), "expected_* checks require draining=False")
         clean_reason = _req_str("reason", reason, max_len=256, allow_empty=True)
         clean_by = _req_str("requested_by", requested_by, max_len=128, allow_empty=True)
         _req(not publication.contains_unsafe_finding_text(clean_reason), "invalid reason")
         _req(not publication.contains_unsafe_finding_text(clean_by), "invalid requested_by")
         clean_exp_reason = None if expected_reason is None else _req_str("expected_reason", expected_reason, max_len=256, allow_empty=True)
         clean_exp_by = None if expected_requested_by is None else _req_str("expected_requested_by", expected_requested_by, max_len=128, allow_empty=True)
+        clean_exp_token = None if expected_drain_token is None else _req_drain_token("expected_drain_token", expected_drain_token)
         _req(clean_exp_reason is None or not publication.contains_unsafe_finding_text(clean_exp_reason), "invalid expected_reason")
         _req(clean_exp_by is None or not publication.contains_unsafe_finding_text(clean_exp_by), "invalid expected_requested_by")
         with self._lock:
             with self._write_tx() as conn:
                 ts = self._now_ts(now)
+                drain_token = ""
                 if draining:
                     if if_not_draining:
                         conflicts = (
@@ -341,20 +353,28 @@ class GateStateStore:
                         )
                         if conflicts:
                             raise WorkerDrainConflictError("worker drain already active", draining_workers=conflicts)
-                    conn.execute("INSERT INTO worker_drain_state (worker_id, reason, requested_at, requested_by) VALUES (?, ?, ?, ?) ON CONFLICT(worker_id) DO UPDATE SET reason=excluded.reason, requested_at=excluded.requested_at, requested_by=excluded.requested_by", (wid, clean_reason, ts, clean_by))
+                    drain_token = secrets.token_hex(16)
+                    conn.execute("INSERT INTO worker_drain_state (worker_id, reason, requested_at, requested_by, drain_token) VALUES (?, ?, ?, ?, ?) ON CONFLICT(worker_id) DO UPDATE SET reason=excluded.reason, requested_at=excluded.requested_at, requested_by=excluded.requested_by, drain_token=excluded.drain_token", (wid, clean_reason, ts, clean_by, drain_token))
                 else:
-                    if clean_exp_reason is not None or clean_exp_by is not None:
-                        row = conn.execute("SELECT worker_id, reason, requested_at, requested_by FROM worker_drain_state WHERE worker_id=?", (wid,)).fetchone()
+                    if clean_exp_reason is not None or clean_exp_by is not None or clean_exp_token is not None:
+                        row = conn.execute("SELECT worker_id, reason, requested_at, requested_by, drain_token FROM worker_drain_state WHERE worker_id=?", (wid,)).fetchone()
                         if row is None:
                             raise WorkerDrainConflictError("worker drain not active for target", draining_workers=())
                         current = self._decode_drain_row(row)
-                        if (clean_exp_reason is not None and current["reason"] != clean_exp_reason) or (clean_exp_by is not None and current["requested_by"] != clean_exp_by):
+                        persisted_tok = row["drain_token"]
+                        if not isinstance(persisted_tok, str) or (persisted_tok and _DRAIN_TOKEN_RE.fullmatch(persisted_tok) is None):
+                            raise GateStateStoreCorruptError("corrupt persisted worker drain row: invalid drain_token")
+                        token_mismatch = clean_exp_token is not None and (not persisted_tok or not hmac.compare_digest(persisted_tok, clean_exp_token))
+                        if token_mismatch or (clean_exp_reason is not None and current["reason"] != clean_exp_reason) or (clean_exp_by is not None and current["requested_by"] != clean_exp_by):
                             raise WorkerDrainConflictError("worker drain ownership mismatch", draining_workers=(current,))
                     conn.execute("DELETE FROM worker_drain_state WHERE worker_id=?", (wid,))
                 effective_draining = self._is_worker_draining_tx(conn, wid)
                 in_flight = self._count_in_flight_jobs_tx(conn, None if wid == GLOBAL_DRAIN_TARGET else wid, ts)
             self._job_available.notify_all()
-            return {"worker_id": wid, "draining": effective_draining, "reason": clean_reason if draining else "", "requested_at": ts if draining else None, "requested_by": clean_by if draining else "", "in_flight_jobs": in_flight, "drained": effective_draining and in_flight == 0}
+            out: dict[str, Any] = {"worker_id": wid, "draining": effective_draining, "reason": clean_reason if draining else "", "requested_at": ts if draining else None, "requested_by": clean_by if draining else "", "in_flight_jobs": in_flight, "drained": effective_draining and in_flight == 0}
+            if draining:
+                out["drain_token"] = drain_token
+            return out
     def is_worker_draining(self, worker_id: str) -> bool:
         wid = _req_worker_id(worker_id, allow_wildcard=True)
         with self._lock:

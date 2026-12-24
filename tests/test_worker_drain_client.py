@@ -190,27 +190,44 @@ class WorkerDrainClientTests(unittest.TestCase):
             self.assertRaisesRegex(worker_drain.WorkerDrainError, "unsafe owner/mode", worker_drain.resolve_drain_connection, env_file=env_path, env={}, home=home)
 
     def test_cas_payload_backcompat_409_conflict_and_validation(self) -> None:
+        tok = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        d_tok = _FakeResp({"ok": True, "draining": True, "in_flight_jobs": 0, "drained": True, "drain_token": tok, **_marker("*", reason="r1", by="ops")})
         opener = _StubOpener([
             _drain_resp(reason="r1", by="ops"),
-            _drain_resp(reason="r1", by="ops"),
+            d_tok,
             _FakeResp({"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0}),
             _FakeResp({"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0}),
         ])
-        worker_drain.drain_and_wait(BASE_URL, TOKEN, reason="r1", requested_by="ops", opener=opener)
-        worker_drain.drain_and_wait(BASE_URL, TOKEN, reason="r1", requested_by="ops", if_not_draining=True, opener=opener)
+        r0 = worker_drain.drain_and_wait(BASE_URL, TOKEN, reason="r1", requested_by="ops", opener=opener)
+        r1 = worker_drain.drain_and_wait(BASE_URL, TOKEN, reason="r1", requested_by="ops", if_not_draining=True, opener=opener)
+        self.assertNotIn("drain_token", r0)
+        self.assertEqual(r1["drain_token"], tok)
         worker_drain.request_worker_resume(BASE_URL, TOKEN, opener=opener)
-        worker_drain.request_worker_resume(BASE_URL, TOKEN, expected_reason="", expected_requested_by="ops", opener=opener)
+        worker_drain.request_worker_resume(BASE_URL, TOKEN, expected_reason="", expected_requested_by="ops", expected_drain_token=tok, opener=opener)
         bodies = [json.loads(req.data.decode("utf-8")) for req, _ in opener.requests]
         self.assertNotIn("if_not_draining", bodies[0])
         self.assertEqual(bodies[1]["if_not_draining"], True)
         self.assertEqual(bodies[2], {"worker_id": "*"})
-        self.assertEqual(bodies[3], {"expected_reason": "", "expected_requested_by": "ops", "worker_id": "*"})
+        self.assertEqual(bodies[3], {"expected_drain_token": tok, "expected_reason": "", "expected_requested_by": "ops", "worker_id": "*"})
+        for bad_tok in ("", "bad token", 123, None):
+            bad_resp = _FakeResp({"ok": True, "draining": True, "in_flight_jobs": 0, "drained": True, "drain_token": bad_tok, **_marker("*")})
+            self.assertRaisesRegex(worker_drain.WorkerDrainError, "invalid response payload", worker_drain.request_worker_drain, BASE_URL, TOKEN, opener=_StubOpener([bad_resp]))
+        # Conditional acquisition (if_not_draining=True) requires drain_token from server.
+        self.assertRaisesRegex(worker_drain.WorkerDrainError, "invalid response payload", worker_drain.request_worker_drain, BASE_URL, TOKEN, if_not_draining=True, opener=_StubOpener([_drain_resp()]))
+        # Failed waits preserve acquired drain_token on WorkerDrainError for safe CAS cleanup without leaking it in str(exc).
+        d_inflight = lambda: _FakeResp({"ok": True, "draining": True, "in_flight_jobs": 1, "drained": False, "drain_token": tok, **_marker("*")})  # noqa: E731
+        with self.assertRaises(worker_drain.WorkerDrainError) as ctx_to:
+            worker_drain.drain_and_wait(BASE_URL, TOKEN, if_not_draining=True, timeout_seconds=0.0, opener=_StubOpener([d_inflight()]))
+        self.assertEqual((ctx_to.exception.drain_token, tok in str(ctx_to.exception)), (tok, False))
+        with self.assertRaises(worker_drain.WorkerDrainError) as ctx_poll:
+            worker_drain.drain_and_wait(BASE_URL, TOKEN, if_not_draining=True, timeout_seconds=5.0, opener=_StubOpener([d_inflight(), _FakeResp(b"{}", status=503)]), monotonic=lambda: 0.0)
+        self.assertEqual((ctx_poll.exception.drain_token, ctx_poll.exception.status_code, tok in str(ctx_poll.exception)), (tok, 503, False))
         for err in (urlerror.HTTPError(f"{BASE_URL}/worker/drain", 409, f"Conflict {TOKEN}", {}, io.BytesIO(TOKEN.encode())), _FakeResp(b"{}", status=409)):
             with self.assertRaises(worker_drain.WorkerDrainConflictError) as ctx_d:
                 worker_drain.drain_and_wait(BASE_URL, TOKEN, if_not_draining=True, opener=_StubOpener([err]))
-            self.assertEqual((ctx_d.exception.status_code, TOKEN in str(ctx_d.exception)), (409, False))
+            self.assertEqual((ctx_d.exception.status_code, ctx_d.exception.drain_token, TOKEN in str(ctx_d.exception)), (409, None, False))
             with self.assertRaises(worker_drain.WorkerDrainConflictError) as ctx_r:
-                worker_drain.request_worker_resume(BASE_URL, TOKEN, expected_reason="r1", opener=_StubOpener([err]))
+                worker_drain.request_worker_resume(BASE_URL, TOKEN, expected_reason="r1", expected_drain_token=tok, opener=_StubOpener([err]))
             self.assertEqual((ctx_r.exception.status_code, TOKEN in str(ctx_r.exception)), (409, False))
         # GET /worker/status 409 stays plain WorkerDrainError (not conflict subclass).
         with self.assertRaises(worker_drain.WorkerDrainError) as ctx_s:
@@ -219,7 +236,7 @@ class WorkerDrainClientTests(unittest.TestCase):
         for bad_flag in (1, "true", None):
             self.assertRaises(worker_drain.WorkerDrainError, worker_drain.request_worker_drain, BASE_URL, TOKEN, if_not_draining=bad_flag)  # type: ignore[arg-type]
             self.assertRaises(worker_drain.WorkerDrainError, worker_drain.drain_and_wait, BASE_URL, TOKEN, if_not_draining=bad_flag)  # type: ignore[arg-type]
-        for bad_kw in ({"expected_reason": 123}, {"expected_reason": "bad\nline"}, {"expected_reason": "a" * 257}, {"expected_requested_by": "b" * 129}):
+        for bad_kw in ({"expected_reason": 123}, {"expected_reason": "bad\nline"}, {"expected_reason": "a" * 257}, {"expected_requested_by": "b" * 129}, {"expected_drain_token": ""}, {"expected_drain_token": "bad tok"}, {"expected_drain_token": 123}):
             self.assertRaises(worker_drain.WorkerDrainError, worker_drain.request_worker_resume, BASE_URL, TOKEN, **bad_kw)  # type: ignore[arg-type]
 
 if __name__ == "__main__": unittest.main()  # noqa: E701

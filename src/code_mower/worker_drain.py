@@ -13,13 +13,14 @@ from . import __version__, worker
 MAX_RESPONSE_BYTES, WORKER_STATUS_SCHEMA, GLOBAL_DRAIN_TARGET = worker.MAX_RESPONSE_BYTES, "code_mower.workerStatus.v1", "*"
 DEFAULT_REQUEST_TIMEOUT_SECONDS, DEFAULT_WAIT_TIMEOUT_SECONDS, DEFAULT_POLL_INTERVAL_SECONDS = 15.0, 120.0, 2.0
 MAX_TIMEOUT_SECONDS, MAX_REASON_LEN, MAX_REQUESTED_BY_LEN = 86_400.0, 256, 128
-_PRINTABLE_ASCII_RE = re.compile(r"^[ -~]+\Z")
+_PRINTABLE_ASCII_RE, _DRAIN_TOKEN_RE = re.compile(r"^[ -~]+\Z"), re.compile(r"^[A-Za-z0-9._-]{1,128}\Z")
 
 class WorkerDrainError(RuntimeError):
     """Raised when a worker drain/resume control-plane operation fails."""
-    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+    def __init__(self, message: str, *, status_code: int | None = None, drain_token: str | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.drain_token = drain_token
 
 class WorkerDrainConflictError(WorkerDrainError):
     """Raised when a control-plane drain/resume CAS precondition fails (HTTP 409)."""
@@ -32,6 +33,11 @@ def _validate_worker_id(raw: Any) -> str:
 def _validate_text(raw: Any, *, name: str, max_len: int) -> str:
     if not isinstance(raw, str) or len(raw) > max_len or (raw and (raw != raw.strip() or _PRINTABLE_ASCII_RE.fullmatch(raw) is None)):
         raise WorkerDrainError(f"invalid {name}: must be trimmed printable ASCII <= {max_len} chars")
+    return raw
+
+def _validate_drain_token(raw: Any, *, name: str) -> str:
+    if not isinstance(raw, str) or _DRAIN_TOKEN_RE.fullmatch(raw) is None:
+        raise WorkerDrainError(f"invalid {name}: must be 1..128 safe ASCII token chars")
     return raw
 
 def _validate_timeout(raw: Any, name: str, *, allow_zero: bool, max_value: float | None = None) -> float:
@@ -257,13 +263,18 @@ def request_worker_drain(
         if resp.get("ok") is not True or resp.get("worker_id") != wid or resp.get("draining") is not True or in_flight is None or type(drained) is not bool or drained != (in_flight == 0) or resp.get("reason") != clean_reason or resp.get("requested_by") != clean_by:
             raise WorkerDrainError("invalid")
         req_at = _validate_timeout(resp.get("requested_at"), "requested_at", allow_zero=True)
-        return {"ok": True, "worker_id": wid, "draining": True, "reason": clean_reason, "requested_at": req_at, "requested_by": clean_by, "in_flight_jobs": in_flight, "drained": drained}
+        out: dict[str, Any] = {"ok": True, "worker_id": wid, "draining": True, "reason": clean_reason, "requested_at": req_at, "requested_by": clean_by, "in_flight_jobs": in_flight, "drained": drained}
+        if "drain_token" in resp:
+            out["drain_token"] = _validate_drain_token(resp.get("drain_token"), name="drain_token")
+        elif if_not_draining:
+            raise WorkerDrainError("missing drain_token")
+        return out
     except WorkerDrainError:
         raise WorkerDrainError("control-plane POST /worker/drain returned invalid response payload") from None
 
 def request_worker_resume(
     control_plane_url: str, token: str, *, worker_id: str = GLOBAL_DRAIN_TARGET,
-    expected_reason: str | None = None, expected_requested_by: str | None = None,
+    expected_reason: str | None = None, expected_requested_by: str | None = None, expected_drain_token: str | None = None,
     timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS, allow_insecure_localhost: bool = False, opener: Any = None,
 ) -> dict[str, Any]:
     """Send POST /worker/resume for global ('*') or a specific worker_id."""
@@ -273,6 +284,8 @@ def request_worker_resume(
         payload["expected_reason"] = _validate_text(expected_reason, name="expected_reason", max_len=MAX_REASON_LEN)
     if expected_requested_by is not None:
         payload["expected_requested_by"] = _validate_text(expected_requested_by, name="expected_requested_by", max_len=MAX_REQUESTED_BY_LEN)
+    if expected_drain_token is not None:
+        payload["expected_drain_token"] = _validate_drain_token(expected_drain_token, name="expected_drain_token")
     resp = _control_plane_request(control_plane_url, token, method="POST", endpoint="/worker/resume", payload=payload, timeout_seconds=timeout_seconds, allow_insecure_localhost=allow_insecure_localhost, opener=opener, conflict_on_409=True)
     in_flight = _non_neg_int(resp.get("in_flight_jobs"))
     if resp.get("ok") is not True or resp.get("worker_id") != wid or type(resp.get("draining")) is not bool or (wid == GLOBAL_DRAIN_TARGET and resp["draining"]) or in_flight is None:
@@ -371,24 +384,30 @@ def drain_and_wait(
         return base
     started, polls, remaining = float(monotonic()), 0, int(drain_resp["in_flight_jobs"])
     deadline = started + wait_timeout
+    acquired_token = drain_resp.get("drain_token") if isinstance(drain_resp.get("drain_token"), str) else None
     def _timeout_err() -> WorkerDrainError:
-        return WorkerDrainError(f"timed out after {wait_timeout:g}s waiting for worker drain ({wid}); {remaining} in-flight job(s) remaining")
-    while True:
-        if (rem := deadline - float(monotonic())) <= 0:
-            raise _timeout_err()
-        status = fetch_worker_status(control_plane_url, token, timeout_seconds=min(req_timeout, rem), allow_insecure_localhost=allow_insecure_localhost, opener=opener, _deadline=deadline, _monotonic=monotonic)
-        polls += 1
-        is_drained, remaining = is_target_drained(status, worker_id=wid)
-        if (now_after := float(monotonic())) > deadline:
-            raise _timeout_err()
-        markers = _drain_markers(status.get("draining_workers"))
-        if markers is None or wid not in markers or not _marker_matches(markers[wid], drain_resp):
-            raise WorkerDrainError(f"worker drain ({wid}) was cleared or replaced before draining completed; {remaining} in-flight job(s) remaining")
-        if is_drained:
-            return {**base, "drained": True, "in_flight_jobs": 0, "waited": True, "polls": polls, "elapsed_seconds": round(max(0.0, now_after - started), 3)}
-        if (rem_sleep := deadline - float(monotonic())) <= 0:
-            raise _timeout_err()
-        sleep(min(poll_interval, rem_sleep))
+        return WorkerDrainError(f"timed out after {wait_timeout:g}s waiting for worker drain ({wid}); {remaining} in-flight job(s) remaining", drain_token=acquired_token)
+    try:
+        while True:
+            if (rem := deadline - float(monotonic())) <= 0:
+                raise _timeout_err()
+            status = fetch_worker_status(control_plane_url, token, timeout_seconds=min(req_timeout, rem), allow_insecure_localhost=allow_insecure_localhost, opener=opener, _deadline=deadline, _monotonic=monotonic)
+            polls += 1
+            is_drained, remaining = is_target_drained(status, worker_id=wid)
+            if (now_after := float(monotonic())) > deadline:
+                raise _timeout_err()
+            markers = _drain_markers(status.get("draining_workers"))
+            if markers is None or wid not in markers or not _marker_matches(markers[wid], drain_resp):
+                raise WorkerDrainError(f"worker drain ({wid}) was cleared or replaced before draining completed; {remaining} in-flight job(s) remaining", drain_token=acquired_token)
+            if is_drained:
+                return {**base, "drained": True, "in_flight_jobs": 0, "waited": True, "polls": polls, "elapsed_seconds": round(max(0.0, now_after - started), 3)}
+            if (rem_sleep := deadline - float(monotonic())) <= 0:
+                raise _timeout_err()
+            sleep(min(poll_interval, rem_sleep))
+    except WorkerDrainError as exc:
+        if acquired_token is not None and exc.drain_token is None:
+            exc.drain_token = acquired_token
+        raise
 
 def resolve_drain_connection(
     *, control_plane_url: str | None = None, env_file: str | Path | None = None,

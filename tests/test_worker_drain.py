@@ -137,17 +137,61 @@ class WorkerDrainStateStoreTests(unittest.TestCase):
                 store.set_worker_drain("w-1", draining=False, expected_requested_by="ops")
             store.set_worker_drain("*", draining=False, expected_reason="", expected_requested_by="ops")
             self.assertEqual(store.list_draining_workers(), [])
+            # ABA race: identical reason/requested_by/now gets a fresh drain_token; stale token fails closed.
+            d_a = store.set_worker_drain("*", draining=True, reason="same", requested_by="ops", if_not_draining=True, now=50.0)
+            tok_a = d_a["drain_token"]
+            self.assertEqual(len(tok_a), 32)
+            self.assertNotIn("drain_token", store.list_draining_workers()[0])
+            store.set_worker_drain("*", draining=False, expected_drain_token=tok_a)
+            d_b = store.set_worker_drain("*", draining=True, reason="same", requested_by="ops", if_not_draining=True, now=50.0)
+            tok_b = d_b["drain_token"]
+            self.assertNotEqual(tok_a, tok_b)
+            with self.assertRaises(WorkerDrainConflictError):
+                store.set_worker_drain("*", draining=False, expected_reason="same", expected_requested_by="ops", expected_drain_token=tok_a)
+            self.assertTrue(store.is_worker_draining("*"))
+            # In-place overwrite also rotates drain_token, invalidating tok_b.
+            tok_c = store.set_worker_drain("*", draining=True, reason="same", requested_by="ops", now=50.0)["drain_token"]
+            self.assertNotEqual(tok_b, tok_c)
+            with self.assertRaises(WorkerDrainConflictError):
+                store.set_worker_drain("*", draining=False, expected_drain_token=tok_b)
+            store.set_worker_drain("*", draining=False, expected_reason="same", expected_requested_by="ops", expected_drain_token=tok_c)
+            self.assertEqual(store.list_draining_workers(), [])
             # Strict validation for CAS flags & expected_* fields.
             secret = "ghp_" + "A" * 36
             for call_kw in (
                 {"draining": True, "if_not_draining": "yes"}, {"draining": True, "if_not_draining": 1}, {"draining": False, "if_not_draining": True},
-                {"draining": True, "expected_reason": "r1"}, {"draining": True, "expected_requested_by": "u1"},
+                {"draining": True, "expected_reason": "r1"}, {"draining": True, "expected_requested_by": "u1"}, {"draining": True, "expected_drain_token": "tok1"},
                 {"draining": False, "expected_reason": 123}, {"draining": False, "expected_reason": "bad\nline"}, {"draining": False, "expected_reason": "x" * 257},
                 {"draining": False, "expected_reason": secret}, {"draining": False, "expected_requested_by": 123}, {"draining": False, "expected_requested_by": "y" * 129},
-                {"draining": False, "expected_requested_by": secret},
+                {"draining": False, "expected_requested_by": secret}, {"draining": False, "expected_drain_token": ""}, {"draining": False, "expected_drain_token": 123},
+                {"draining": False, "expected_drain_token": "bad token"}, {"draining": False, "expected_drain_token": "z" * 129},
             ):
                 with self.assertRaises(GateStateStoreValidationError):
                     store.set_worker_drain("*", **call_kw)  # type: ignore[arg-type]
+        # Legacy v3.1.0 SQLite DB without drain_token migrates seamlessly; token-checked resume fails closed on empty-token row.
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy_path = Path(tmp) / "legacy_v310.db"
+            with GateStateStore(legacy_path) as s_init:
+                conn = s_init._conn_or_raise()
+                conn.execute("DROP TABLE worker_drain_state")
+                conn.execute("CREATE TABLE worker_drain_state (worker_id TEXT PRIMARY KEY, reason TEXT NOT NULL DEFAULT '', requested_at REAL NOT NULL, requested_by TEXT NOT NULL DEFAULT '')")
+                conn.execute("INSERT INTO worker_drain_state (worker_id, reason, requested_at, requested_by) VALUES ('*', 'legacy', 100.0, 'ops')")
+                conn.commit()
+            with GateStateStore(legacy_path) as migrated:
+                self.assertEqual(migrated.list_draining_workers()[0]["reason"], "legacy")
+                with self.assertRaises(WorkerDrainConflictError):
+                    migrated.set_worker_drain("*", draining=False, expected_drain_token="a" * 32)
+                self.assertTrue(migrated.is_worker_draining("*"))
+                migrated.set_worker_drain("*", draining=False, expected_reason="legacy")
+                self.assertFalse(migrated.is_worker_draining("*"))
+                # Legacy writer ON CONFLICT DO UPDATE (omitting drain_token) must clear stale token via SQLite trigger.
+                tok_live = migrated.set_worker_drain("*", draining=True, reason="same", requested_by="ops", if_not_draining=True, now=101.0)["drain_token"]
+                conn = migrated._conn_or_raise()
+                conn.execute("INSERT INTO worker_drain_state (worker_id, reason, requested_at, requested_by) VALUES ('*', 'same', 101.0, 'ops') ON CONFLICT(worker_id) DO UPDATE SET reason=excluded.reason, requested_at=excluded.requested_at, requested_by=excluded.requested_by")
+                conn.commit()
+                with self.assertRaises(WorkerDrainConflictError):
+                    migrated.set_worker_drain("*", draining=False, expected_drain_token=tok_live)
+                self.assertTrue(migrated.is_worker_draining("*"))
         # Multi-connection BEGIN IMMEDIATE race: exactly one acquirer wins.
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "cas.db"
@@ -289,9 +333,12 @@ class WorkerDrainHttpTests(unittest.TestCase):
             port = self._start_server(_make_reconciler(), store)
             url = f"http://127.0.0.1:{port}"
             first = worker_drain.drain_and_wait(url, TOKEN_FIXTURE, reason="fleet-1", requested_by="cli-a", if_not_draining=True, allow_insecure_localhost=True)
-            self.assertTrue(first["drained"])
+            self.assertTrue(first["drained"] and len(first["drain_token"]) == 32)
+            # GET /worker/status and 409 responses must never leak drain_token.
+            st_st, body_st, _ = self._req(port, "GET", "/worker/status", bearer=TOKEN_FIXTURE)
+            self.assertEqual((st_st, first["drain_token"] in json.dumps(body_st), "drain_token" in json.dumps(body_st)), (200, False, False))
             st_c, body_c, _ = self._req(port, "POST", "/worker/drain", {"reason": "fleet-2", "requested_by": "cli-b", "if_not_draining": True}, bearer=TOKEN_FIXTURE)
-            self.assertEqual((st_c, body_c["ok"], body_c["error"], body_c["draining_workers"][0]["reason"]), (409, False, "drain_conflict", "fleet-1"))
+            self.assertEqual((st_c, body_c["ok"], body_c["error"], body_c["draining_workers"][0]["reason"], first["drain_token"] in json.dumps(body_c)), (409, False, "drain_conflict", "fleet-1", False))
             with self.assertRaises(worker_drain.WorkerDrainConflictError) as ctx_d:
                 worker_drain.drain_and_wait(url, TOKEN_FIXTURE, reason="fleet-2", requested_by="cli-b", if_not_draining=True, allow_insecure_localhost=True)
             self.assertEqual(ctx_d.exception.status_code, 409)
@@ -299,14 +346,22 @@ class WorkerDrainHttpTests(unittest.TestCase):
                 worker_drain.request_worker_resume(url, TOKEN_FIXTURE, expected_reason="fleet-2", expected_requested_by="cli-a", allow_insecure_localhost=True)
             self.assertEqual(ctx_r.exception.status_code, 409)
             self.assertTrue(store.is_worker_draining("*"))
-            resumed = worker_drain.request_worker_resume(url, TOKEN_FIXTURE, expected_reason="fleet-1", expected_requested_by="cli-a", allow_insecure_localhost=True)
+            resumed = worker_drain.request_worker_resume(url, TOKEN_FIXTURE, expected_reason="fleet-1", expected_requested_by="cli-a", expected_drain_token=first["drain_token"], allow_insecure_localhost=True)
             self.assertEqual((resumed["ok"], resumed["draining"]), (True, False))
+            # ABA end-to-end: re-acquiring same reason/requested_by yields new token; stale token gets 409 and preserves active drain.
+            second = worker_drain.drain_and_wait(url, TOKEN_FIXTURE, reason="fleet-1", requested_by="cli-a", if_not_draining=True, allow_insecure_localhost=True)
+            self.assertNotEqual(first["drain_token"], second["drain_token"])
             with self.assertRaises(worker_drain.WorkerDrainConflictError):
-                worker_drain.request_worker_resume(url, TOKEN_FIXTURE, expected_reason="fleet-1", allow_insecure_localhost=True)
+                worker_drain.request_worker_resume(url, TOKEN_FIXTURE, expected_reason="fleet-1", expected_requested_by="cli-a", expected_drain_token=first["drain_token"], allow_insecure_localhost=True)
+            self.assertTrue(store.is_worker_draining("*"))
+            self.assertTrue(worker_drain.request_worker_resume(url, TOKEN_FIXTURE, expected_drain_token=second["drain_token"], allow_insecure_localhost=True)["ok"])
+            with self.assertRaises(worker_drain.WorkerDrainConflictError):
+                worker_drain.request_worker_resume(url, TOKEN_FIXTURE, expected_drain_token=second["drain_token"], allow_insecure_localhost=True)
             for path, bad in (
                 ("/worker/drain", {"if_not_draining": None}), ("/worker/drain", {"if_not_draining": 1}), ("/worker/drain", {"if_not_draining": "true"}),
                 ("/worker/resume", {"expected_reason": None}), ("/worker/resume", {"expected_reason": 123}),
                 ("/worker/resume", {"expected_requested_by": None}), ("/worker/resume", {"expected_requested_by": "ghp_" + "A" * 36}),
+                ("/worker/resume", {"expected_drain_token": None}), ("/worker/resume", {"expected_drain_token": ""}), ("/worker/resume", {"expected_drain_token": 123}),
             ):
                 self.assertEqual(self._req(port, "POST", path, bad, bearer=TOKEN_FIXTURE)[0], 400)
             secret = "ghp_" + "A" * 36

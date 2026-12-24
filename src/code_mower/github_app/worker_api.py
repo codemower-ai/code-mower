@@ -101,7 +101,7 @@ WORKER_POST_LIMITS: Mapping[str, int] = {
 }
 WORKER_CONTROL_PATHS: frozenset[str] = frozenset({"/worker/drain", "/worker/resume"})
 _CLAIM_KEYS, _HEARTBEAT_KEYS = frozenset({"worker_id", "version", "lanes", "host", "active_jobs", "wait_seconds"}), frozenset({"lease_token", "worker_id", "version", "lanes", "host", "active_jobs"})
-_DRAIN_KEYS, _RESUME_KEYS = frozenset({"worker_id", "reason", "requested_by", "if_not_draining"}), frozenset({"worker_id", "expected_reason", "expected_requested_by"})
+_DRAIN_KEYS, _RESUME_KEYS = frozenset({"worker_id", "reason", "requested_by", "if_not_draining"}), frozenset({"worker_id", "expected_reason", "expected_requested_by", "expected_drain_token"})
 _KEY_FIELDS = ("repo", "pr_number", "head_sha", "lane")
 _INFRA_ERR_KEYS, _STORE_ERRORS = frozenset({"lease_token", "worker_id", "infra_error", "error_code", *_KEY_FIELDS}), (GateStateStoreError, sqlite3.Error)
 _STORE_503 = (503, {"error": "state_store_unavailable", "retryable": True})
@@ -394,10 +394,12 @@ def handle_worker_drain_control(path: str, auth_headers: Sequence[str], raw_body
             res = state_store.set_worker_drain(pl.get("worker_id", "*"), draining=True, reason=pl.get("reason", ""), requested_by=pl.get("requested_by", "operator"), if_not_draining=if_not_draining)
             return 200, {"ok": True, **res}, None
         pl = _parse_optional_json(raw_body, _RESUME_KEYS)
-        for key in ("expected_reason", "expected_requested_by"):
+        for key in ("expected_reason", "expected_requested_by", "expected_drain_token"):
             if key in pl and not isinstance(pl[key], str):
                 raise ValueError(f"invalid {key}")
-        res = state_store.set_worker_drain(pl.get("worker_id", "*"), draining=False, expected_reason=pl.get("expected_reason"), expected_requested_by=pl.get("expected_requested_by"))
+        if "expected_drain_token" in pl and not pl["expected_drain_token"]:
+            raise ValueError("invalid expected_drain_token")
+        res = state_store.set_worker_drain(pl.get("worker_id", "*"), draining=False, expected_reason=pl.get("expected_reason"), expected_requested_by=pl.get("expected_requested_by"), expected_drain_token=pl.get("expected_drain_token"))
         return 200, {"ok": True, "worker_id": res["worker_id"], "draining": res["draining"], "in_flight_jobs": res["in_flight_jobs"]}, None
     except WorkerDrainConflictError as exc:
         return _drain_conflict_409(exc)
