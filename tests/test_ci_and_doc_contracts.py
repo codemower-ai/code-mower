@@ -25,7 +25,10 @@ CI_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "ci.yml"
 CLASSIFY_CI_SCOPE_PATH = ROOT / "scripts" / "classify_ci_scope.py"
 TEST_FILE_RE = re.compile(r"^(?:[A-Za-z0-9_.-]+/)*test_[A-Za-z0-9_]+\.py$")
 LITERAL_TEST_FILE_RE = re.compile(r"\btest_[A-Za-z0-9_]+\.py\b")
-DOTTED_TEST_RE = re.compile(r"^((?:[A-Za-z0-9_]+\.)*test_[A-Za-z0-9_]+)(?:\.[A-Z][A-Za-z0-9_]*)*$")
+DOTTED_TEST_RE = re.compile(
+    r"^((?:[a-z_][a-z0-9_]*\.)*test_[A-Za-z0-9_]+)(?:\.[A-Z][A-Za-z0-9_]*(?:\.test_[A-Za-z0-9_]*)?)?$"
+)
+MAX_CHOICE_EXPANSIONS = 32
 IGNORED_TEST_FILENAMES = frozenset({"run_unittest_parallel.py"})
 CANONICAL_DOCS = (
     "README.md",
@@ -178,13 +181,16 @@ def find_missing_test_modules(paths: Iterable[str], repo_root: Path) -> list[str
     return sorted(rel for rel in set(paths) if not (repo_root / rel).is_file())
 
 
-def _expand_choice_placeholders(line: str) -> list[str]:
-    """Expand every ``<a|b|...>`` choice placeholder in ``line`` before shell tokenization."""
+def _expand_choice_placeholders(line: str, *, max_expansions: int = MAX_CHOICE_EXPANSIONS) -> list[str]:
+    """Expand ``<a|b|...>`` choice placeholders up to ``max_expansions`` (fail closed if exceeded)."""
     pending, expanded = [line], []
     while pending:
         cur = pending.pop(0)
         if match := CHOICE_PLACEHOLDER_RE.search(cur):
-            pending.extend(cur[: match.start()] + alt + cur[match.end() :] for alt in match.group(1).split("|"))
+            alts = match.group(1).split("|")
+            if len(expanded) + len(pending) + len(alts) > max_expansions:
+                raise ValueError(f"choice placeholder expansion exceeds limit ({max_expansions}): {line!r}")
+            pending.extend(cur[: match.start()] + alt + cur[match.end() :] for alt in alts)
         else:
             expanded.append(cur)
     return expanded
@@ -311,7 +317,7 @@ class CIWorkflowTestContractTests(unittest.TestCase):
             "name: Synthetic CI\njobs:\n  unit:\n    steps:\n      - run: |\n"
             "          python scripts/run_unittest_parallel.py --modules test_present_ok.py tests/test_present_ok.py\n"
             "          python -m unittest discover -s tests/sub -p test_present_ok.py\n"
-            "          PYTHONPATH=tests python -m unittest test_missing_dotted.DocTests\n"
+            "          PYTHONPATH=tests python -m unittest test_present_ok.OkTests.test_case test_missing_dotted.DocTests.test_case\n"
         )
         modules = extract_workflow_test_modules(synthetic)
         self.assertEqual(
@@ -389,6 +395,8 @@ class CanonicalDocCLIContractTests(unittest.TestCase):
             self.assertIsNone(validate_cli_command(cmd), msg=cmd)
         with self.assertRaises(ValueError):
             extract_doc_cli_commands("```bash\ncode-mower init --preset team\n")
+        with self.assertRaises(ValueError):
+            _expand_choice_placeholders("code-mower init " + " ".join("<a|b>" for _ in range(6)))
 
 
 if __name__ == "__main__":
