@@ -100,8 +100,13 @@ class ThreatModelLoaderTests(unittest.TestCase):
     def test_verified_pr_default_branch_exact_refs_and_utf8_branch_names(self) -> None:
         with _temp_repo(security_md=b"# Default Main\n") as (repo, main_sha):
             release_sha = _commit_branch(repo, "release/3.x", {"docs/SECURITY.md": "# Release Override\n"})
-            meta_rel = {"base": {"ref": "release/3.x", "repo": {"default_branch": "main"}}}
+            meta_rel = {"head": {"sha": release_sha}, "base": {"ref": "release/3.x", "repo": {"default_branch": "main"}}}
             self.assertEqual(threat_model.resolve_verified_pr_default_branch_sha(meta_rel, repo_root=repo, fetch_branch_head_sha=lambda b: main_sha if b == "main" else None), main_sha)
+            meta_main = {"head": {"sha": main_sha}, "base": meta_rel["base"]}
+            self.assertIsNone(threat_model.resolve_verified_pr_default_branch_sha(meta_main, repo_root=repo, fetch_branch_head_sha=lambda _: main_sha))
+            self.assertIsNone(threat_model.resolve_verified_pr_default_branch_sha(meta_main, repo_root=repo, fetch_branch_head_sha=lambda _: release_sha))
+            with mock.patch.object(threat_model.subprocess, "run", side_effect=subprocess.TimeoutExpired(["git"], 1)):
+                self.assertEqual(threat_model._default_run_git(repo, ("merge-base", "--is-ancestor", release_sha, main_sha)).returncode, 128)
             self.assertIsNone(threat_model.resolve_verified_pr_default_branch_sha(meta_rel, repo_root=repo, fetch_branch_head_sha=lambda _: (_ for _ in ()).throw(RuntimeError("net"))))
             self.assertIsNone(threat_model.load_trusted_threat_model(repo, verified_commit_sha="f" * 40))
 
@@ -110,7 +115,7 @@ class ThreatModelLoaderTests(unittest.TestCase):
                 fetched.append(list(args))
                 return subprocess.CompletedProcess(["git", *args], 0, "", "")
             def fake_git(_root: Path, args: tuple[str, ...]) -> subprocess.CompletedProcess[bytes]:
-                return subprocess.CompletedProcess(["git", *args], 0 if fetched else 1, b"commit\n" if fetched else b"", b"")
+                return subprocess.CompletedProcess(["git", *args], 1, b"", b"") if args[:2] == ("merge-base", "--is-ancestor") else subprocess.CompletedProcess(["git", *args], 0 if fetched else 1, b"commit\n" if fetched else b"", b"")
             with mock.patch.object(threat_model, "_default_run_git", side_effect=fake_git), mock.patch.object(threat_model.pr_worktree, "run_git", side_effect=fake_pr_fetch):
                 self.assertEqual(threat_model.resolve_verified_pr_default_branch_sha(meta_rel, repo_root=repo, fetch_branch_head_sha=lambda _: "a" * 40), "a" * 40)
             self.assertEqual(fetched, [["fetch", "--no-tags", "origin", "refs/heads/main"]])
@@ -161,7 +166,9 @@ class ThreatModelSurfaceWiringTests(unittest.TestCase):
             trusted_part = prompt.split("----- BEGIN UNTRUSTED DIFF", 1)[0]
             self.assertTrue("BEGIN TRUSTED REPOSITORY THREAT MODEL" in trusted_part and "Workstation root." in trusted_part and "PR Weakened" not in trusted_part)
             stale_diff = preflight.LocalDiff(base_ref="main", base_sha="0" * 40, head_sha=diff.head_sha, diff_text=diff.diff_text, files=1, insertions=1, deletions=1, diff_bytes=diff.diff_bytes)
-            self.assertNotIn("BEGIN TRUSTED REPOSITORY THREAT MODEL", preflight.build_preflight_prompt(stale_diff, lane="claude", repo_root=repo).split("----- BEGIN UNTRUSTED DIFF", 1)[0])
+            head_on_default = preflight.LocalDiff(base_ref="main", base_sha=diff.base_sha, head_sha=diff.base_sha, diff_text=diff.diff_text, files=1, insertions=1, deletions=1, diff_bytes=diff.diff_bytes)
+            for bad_diff in (stale_diff, head_on_default):
+                self.assertNotIn("BEGIN TRUSTED REPOSITORY THREAT MODEL", preflight.build_preflight_prompt(bad_diff, lane="claude", repo_root=repo).split("----- BEGIN UNTRUSTED DIFF", 1)[0])
             _git(repo, "update-ref", "refs/tags/main", _git(repo, "rev-parse", "HEAD"))
             _git(repo, "branch", "-D", "main")
             self.assertNotIn("BEGIN TRUSTED REPOSITORY THREAT MODEL", preflight.build_preflight_prompt(preflight.collect_local_diff(repo, "main"), lane="claude", repo_root=repo).split("----- BEGIN UNTRUSTED DIFF", 1)[0])
@@ -169,23 +176,20 @@ class ThreatModelSurfaceWiringTests(unittest.TestCase):
     def test_codex_injects_threat_model_in_wrapper_delta_and_oversized_p2_modes(self) -> None:
         with _temp_repo(security_md=b"# Codex Threat Model\n") as (repo, base_sha):
             _commit_branch(repo, "feat/codex", {"app.py": "def run():\n    return 2\n"})
-            seen_cmds, seen_prompts = [], []
+            seen: list[tuple[list[str], str]] = []
             def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-                seen_cmds.append(list(cmd))
-                seen_prompts.append(str(kwargs.get("input") or ""))
+                seen.append((list(cmd), str(kwargs.get("input") or "")))
                 return subprocess.CompletedProcess(cmd, 0, "No merge-blocking regressions were found.\n", "")
-            with mock.patch.object(codex_audit_pr, "_resolve_executable_path", return_value="/usr/bin/codex"), mock.patch.object(
-                codex_audit_pr, "run_subprocess_with_progress", side_effect=fake_run
-            ):
+            with mock.patch.object(codex_audit_pr, "_resolve_executable_path", return_value="/usr/bin/codex"), mock.patch.object(codex_audit_pr, "run_subprocess_with_progress", side_effect=fake_run):
                 with mock.patch.object(codex_audit_pr, "_build_codex_wrapper_review_context", side_effect=AssertionError("must not inline diff")):
                     codex_audit_pr.run_codex_review(codex_audit_pr.AuditConfig(github_token="tok", repo_paths={"owner/repo": repo}, base_ref=base_sha), repo, "", threat_model_text="# Codex Threat Model\n")
                 codex_audit_pr.run_codex_review(codex_audit_pr.AuditConfig(github_token="tok", repo_paths={"owner/repo": repo}, base_ref=base_sha), repo, "Plan context", threat_model_text="# Codex Threat Model\n")
                 trunc_cfg = codex_audit_pr.AuditConfig(github_token="tok", repo_paths={"owner/repo": repo}, base_ref=base_sha, max_diff_bytes=1, max_diff_hard_limit_bytes=1)
                 _, trunc_diag = codex_audit_pr.run_codex_review(trunc_cfg, repo, "Plan context", threat_model_text="# Codex Threat Model\n")
-            self.assertTrue("review" not in seen_cmds[0] and "review" not in seen_cmds[2])
-            self.assertTrue(f"read-only checkout `{repo}`" in seen_prompts[0] and f"read-only checkout `{repo}`" in seen_prompts[2])
+            self.assertTrue("review" not in seen[0][0] and "review" not in seen[2][0])
+            self.assertTrue(f"read-only checkout `{repo}`" in seen[0][1] and f"read-only checkout `{repo}`" in seen[2][1])
             self.assertIn(codex_audit_pr.CODEX_CONTEXT_OMISSION_DIAGNOSTIC_PREFIX, trunc_diag)
-            for prompt in (seen_prompts[0], seen_prompts[1], seen_prompts[2], codex_audit_pr._codex_delta_review_prompt(base_ref=base_sha, trusted_context="", delta_prompt_section="## Prior", threat_model_text="# Codex Threat Model\n")):
+            for prompt in (seen[0][1], seen[1][1], seen[2][1], codex_audit_pr._codex_delta_review_prompt(base_ref=base_sha, trusted_context="", delta_prompt_section="## Prior", threat_model_text="# Codex Threat Model\n")):
                 self.assertTrue("BEGIN TRUSTED REPOSITORY THREAT MODEL" in prompt and "# Codex Threat Model" in prompt)
 
     def test_claude_and_antigravity_require_verified_default_branch_context(self) -> None:
@@ -194,8 +198,7 @@ class ThreatModelSurfaceWiringTests(unittest.TestCase):
                 repo="owner/repo", pr_number=1, head_sha="a" * 40, base_ref="origin/main", branch_name="feat/x",
                 title="T", diff_stat="app.py | 1 +", diff_text="+x", was_truncated=False, threat_model_text="# Claude Threat Model\n", **extra,
             )
-            self.assertIn("BEGIN TRUSTED REPOSITORY THREAT MODEL", prompt)
-            self.assertIn("# Claude Threat Model", prompt)
+            self.assertTrue("BEGIN TRUSTED REPOSITORY THREAT MODEL" in prompt and "# Claude Threat Model" in prompt)
         with _temp_repo(security_md=b"# Antigravity Threat Model\n") as (repo, base_sha):
             head_sha = _commit_branch(repo, "feat/agy", {"app.py": "def run():\n    return 2\n"})
             captured: list[str] = []
@@ -203,8 +206,8 @@ class ThreatModelSurfaceWiringTests(unittest.TestCase):
                 captured.append(str(kwargs.get("threat_model_block") or ""))
                 return {"returncode": 0, "head_sha": head_sha, "verdict": {"verdict": "pass", "findings": []}, "diagnostics": {}}
             with mock.patch.object(gemini_cli_audit_pr, "run_gemini_cli_audit", side_effect=fake_gemini):
-                antigravity_cli_audit_pr.run_antigravity_cli_audit(repo="owner/repo", pr_number=7, github_token="tok", expected_head_sha=head_sha, repo_path=repo, base_ref=base_sha, verified_default_branch_sha=base_sha, allow_ambient_home=True)
-                antigravity_cli_audit_pr.run_antigravity_cli_audit(repo="owner/repo", pr_number=7, github_token="tok", expected_head_sha=head_sha, repo_path=repo, base_ref=base_sha, allow_ambient_home=True)
+                for v_sha in (base_sha, None):
+                    antigravity_cli_audit_pr.run_antigravity_cli_audit(repo="owner/repo", pr_number=7, github_token="tok", expected_head_sha=head_sha, repo_path=repo, base_ref=base_sha, verified_default_branch_sha=v_sha, allow_ambient_home=True)
             self.assertTrue("BEGIN TRUSTED REPOSITORY THREAT MODEL" in captured[0] and captured[1] == "")
             built, _ = gemini_cli_audit_pr.build_prompt(repo="owner/repo", pr_number=7, pr_meta={"title": "T", "body": "B"}, head_sha=head_sha, diff="+x", prompt_lenses=("base-audit",), threat_model_block=captured[0])
             self.assertLess(built.index("BEGIN TRUSTED REPOSITORY THREAT MODEL"), built.index("# Pull Request"))

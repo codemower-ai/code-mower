@@ -38,26 +38,29 @@ def resolve_verified_pr_default_branch_sha(
 ) -> str | None:
     """Resolve and fetch (if missing locally) the GitHub-verified default-branch commit SHA."""
     default_branch = extract_pr_default_branch(pr_meta)
-    if not default_branch or not is_safe_branch_ref(default_branch) or not isinstance(repo_root, (str, os.PathLike)):
+    pr_head = pr_meta.get("head") if isinstance(pr_meta, Mapping) else None
+    raw_head_sha = pr_head.get("sha") if isinstance(pr_head, Mapping) else None
+    if not default_branch or not is_safe_branch_ref(default_branch) or not isinstance(repo_root, (str, os.PathLike)) or not isinstance(raw_head_sha, str) or _HEX_SHA_RE.fullmatch(head_sha := raw_head_sha.strip().lower()) is None:
         return None
     try:
         live_sha = fetch_branch_head_sha(default_branch)
     except Exception:  # noqa: BLE001 - fail closed when live default-branch lookup fails.
         return None
-    if not isinstance(live_sha, str) or _HEX_SHA_RE.fullmatch(norm := live_sha.strip().lower()) is None:
+    if not isinstance(live_sha, str) or _HEX_SHA_RE.fullmatch(norm := live_sha.strip().lower()) is None or norm == head_sha:
         return None
     root, runner = Path(repo_root), (_default_run_git if run_git is None else run_git)
-    if _verify_commit_object(root, norm, runner) is not None:
-        return norm
-    fetch_args = ("fetch", "--no-tags", "origin", f"refs/heads/{default_branch}")
-    if run_git is not None:
-        runner(root, fetch_args)
-    else:
-        try:
-            pr_worktree.run_git(root, list(fetch_args), check=False)
-        except Exception:  # noqa: BLE001 - fail closed if authenticated fetch errors.
+    if _verify_commit_object(root, norm, runner) is None:
+        fetch_args = ("fetch", "--no-tags", "origin", f"refs/heads/{default_branch}")
+        if run_git is not None:
+            runner(root, fetch_args)
+        else:
+            try:
+                pr_worktree.run_git(root, list(fetch_args), check=False)
+            except Exception:  # noqa: BLE001 - fail closed if authenticated fetch errors.
+                return None
+        if _verify_commit_object(root, norm, runner) is None:
             return None
-    return _verify_commit_object(root, norm, runner)
+    return norm if _head_not_in_commit(root, head_sha, norm, runner) else None
 
 
 def _decode_utf8(raw: bytes, *, strip: bool = True) -> str | None:
@@ -72,7 +75,7 @@ def _decode_utf8(raw: bytes, *, strip: bool = True) -> str | None:
 
 def _default_run_git(repo_root: Path, args: Sequence[str], *, timeout: int = _GIT_TIMEOUT_SECONDS) -> subprocess.CompletedProcess[bytes]:
     if not repo_root.is_dir():
-        return subprocess.CompletedProcess(["git", *args], 1, b"", b"")
+        return subprocess.CompletedProcess(["git", *args], 128, b"", b"")
     env = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1", "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1"}
     try:
         return subprocess.run(
@@ -80,7 +83,13 @@ def _default_run_git(repo_root: Path, args: Sequence[str], *, timeout: int = _GI
             cwd=repo_root, capture_output=True, text=False, check=False, timeout=timeout, env=env, stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.SubprocessError):
-        return subprocess.CompletedProcess(["git", *args], 1, b"", b"")
+        return subprocess.CompletedProcess(["git", *args], 128, b"", b"")
+
+
+def _head_not_in_commit(repo_root: Path, head_sha: str, commit_sha: str, runner: GitRunner) -> bool:
+    if not isinstance(head_sha, str) or _HEX_SHA_RE.fullmatch(norm := head_sha.strip().lower()) is None or norm == commit_sha:
+        return False
+    return runner(repo_root, ("merge-base", "--is-ancestor", norm, commit_sha)).returncode == 1
 
 
 def _verify_commit_object(repo_root: Path, sha: object, runner: GitRunner) -> str | None:
@@ -172,18 +181,19 @@ def _ls_tree_single_entry(repo_root: Path, commit_sha: str, rel_path: str, runne
 def load_trusted_threat_model(
     repo_root: str | Path, *, verified_commit_sha: str | None = None, trusted_git_ref: str | None = None,
     default_branch: str | None = None, expected_fallback_sha: str | None = None,
-    allow_fallback_base_ref: bool = False, run_git: GitRunner | None = None,
+    allow_fallback_base_ref: bool = False, exclude_head_sha: str | None = None, run_git: GitRunner | None = None,
 ) -> str | None:
     """Load `docs/SECURITY.md` strictly from the default-branch Git tree, failing closed."""
-    if not isinstance(repo_root, (str, os.PathLike)):
-        return None
-    root, runner = Path(repo_root), (_default_run_git if run_git is None else run_git)
+    runner = _default_run_git if run_git is None else run_git
     commit_sha = resolve_default_branch_ref(
-        root, verified_commit_sha=verified_commit_sha, explicit_default_branch=default_branch,
+        repo_root, verified_commit_sha=verified_commit_sha, explicit_default_branch=default_branch,
         fallback_base_ref=trusted_git_ref, expected_fallback_sha=expected_fallback_sha,
         allow_fallback_base_ref=allow_fallback_base_ref, run_git=runner,
     )
     if commit_sha is None:
+        return None
+    root = Path(repo_root)
+    if exclude_head_sha is not None and not _head_not_in_commit(root, exclude_head_sha, commit_sha, runner):
         return None
     dir_entry = _ls_tree_single_entry(root, commit_sha, _THREAT_MODEL_DIR, runner)
     if dir_entry is None or dir_entry[:2] != (b"040000", b"tree"):
@@ -192,11 +202,7 @@ def load_trusted_threat_model(
     if file_entry is None or file_entry[:2] != (b"100644", b"blob"):
         return None
     blob_oid, size_text = _decode_utf8(file_entry[2]), _decode_utf8(file_entry[3])
-    if (
-        blob_oid is None or _HEX_SHA_RE.fullmatch(blob_oid := blob_oid.lower()) is None
-        or size_text is None or not size_text.isascii() or not size_text.isdigit()
-        or not (0 < (size := int(size_text)) <= MAX_THREAT_MODEL_BYTES)
-    ):
+    if blob_oid is None or _HEX_SHA_RE.fullmatch(blob_oid := blob_oid.lower()) is None or size_text is None or not size_text.isascii() or not size_text.isdigit() or not (0 < (size := int(size_text)) <= MAX_THREAT_MODEL_BYTES):
         return None
     blob_proc = runner(root, ("cat-file", "blob", blob_oid))
     raw = blob_proc.stdout

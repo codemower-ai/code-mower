@@ -960,16 +960,10 @@ def build_preflight_prompt(diff: LocalDiff, *, lane: str, repo_root: Path, fail_
         else (diff.base_ref if diff.base_ref in {"refs/heads/main", "refs/heads/master"} else None)
     )
     threat_model_text = code_mower_threat_model.load_trusted_threat_model(
-        repo_root,
-        trusted_git_ref=local_default_ref or diff.base_ref,
-        expected_fallback_sha=diff.base_sha,
-        allow_fallback_base_ref=(local_default_ref is not None),
+        repo_root, trusted_git_ref=local_default_ref or diff.base_ref, expected_fallback_sha=diff.base_sha,
+        allow_fallback_base_ref=(local_default_ref is not None), exclude_head_sha=diff.head_sha,
     )
-    threat_model_block = (
-        code_mower_threat_model.format_threat_model_prompt_block(threat_model_text).rstrip()
-        if threat_model_text
-        else ""
-    )
+    threat_model_block = code_mower_threat_model.format_threat_model_prompt_block(threat_model_text).rstrip() if threat_model_text else ""
     sections = [section for section in (doctrine, threat_model_block) if section]
     if sections:
         return f"{header}\n" + "\n\n".join(sections) + f"\n\n{diff_block}"
