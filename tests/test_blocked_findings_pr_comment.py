@@ -342,6 +342,13 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
         # Even if blocked's comment sync runs first, pass's higher pub_seq is ALREADY recorded, so blocked is superseded!
         self.assertFalse(worker_api.sync_blocked_findings_pr_comment(rec2, deferred_blocked[0][1], check_run_payload=deferred_blocked[0][2], sync_seq=deferred_blocked[0][4]))
         self.assertEqual(gh2.comments, [])
+        # Duplicate deferred verdict that cannot be scheduled must not supersede an earlier pending sync.
+        dup_bucket: list[Any] = []
+        _run_deferred(_verdict("pass", head_sha=SHA_A), dup_bucket)
+        orig_slots = worker_api._COMMENT_SYNC_SLOTS
+        worker_api._COMMENT_SYNC_SLOTS = threading.Semaphore(0)
+        try: self.assertEqual((worker_api._flush_deferred_pr_comments(dup_bucket), worker_api._is_superseded_comment_sync(REPO, 30, SHA_A, "codex", deferred_pass[0][4])), (False, False))  # noqa: E701
+        finally: worker_api._COMMENT_SYNC_SLOTS = orig_slots  # noqa: E701
         # Policy flip while waiting on _verdict_publish_lock blocks publication on recheck.
         err_box: list[BaseException] = []
         runs_before = len(gh2.check_runs)

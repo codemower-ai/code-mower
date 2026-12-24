@@ -237,7 +237,7 @@ def _include_structured_findings_enabled(reconciler: Reconciler, repo: str, expl
             if pol is None: return None, True  # noqa: E701
             if getattr(pol, "policy_error", None) is not None: return None, False  # noqa: E701
             if slug in pinned: return pol, False  # noqa: E701
-            if callable(privacy_ok) and not privacy_ok(repo_private): return None, False  # noqa: E701
+            if callable(privacy_ok) and not privacy_ok(repo_private): return None, (repo_private is None)  # noqa: E701
             if is_expired(cached_at.get(slug)) or (isinstance(branches, Mapping) and callable(branch_tag) and (not cur_branch or branches.get(slug) != branch_tag(cur_branch))):
                 return None, True
             return pol, False
@@ -333,7 +333,9 @@ def make_verdict_callback(reconciler: Reconciler, *, include_structured_findings
             if not exists:
                 _assert_publish_allowed(verdict.repo)
                 reconciler.client.create_audit_check_run(verdict.repo, **payload)
-            pub_seq = _next_comment_sync_seq(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane) if should_sync else None
+                pub_seq = _next_comment_sync_seq(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane) if should_sync else None
+            else:
+                pub_seq = _alloc_comment_sync_seq() if should_sync else None
         reconciler.invalidate_poll_freshness(verdict.repo, verdict.pr_number)
         try: reconciler.dispatcher.dispatch(ReconciliationTask.create(repo=verdict.repo, pr_number=verdict.pr_number, head_sha=verdict.head_sha, source="webhook", lane=verdict.lane, action="audit_verdict"))  # noqa: E701
         except Exception: pass  # noqa: E701
@@ -342,6 +344,7 @@ def make_verdict_callback(reconciler: Reconciler, *, include_structured_findings
         if isinstance(pending := getattr(_DEFER_PR_COMMENT_SYNC, "pending", None), list):
             pending.append((reconciler, verdict, payload, include_structured_findings, pub_seq))
             return {"pr_comment_synced": False}
+        if exists: _record_comment_sync_seq(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane, pub_seq)  # noqa: E701
         return {"pr_comment_synced": sync_blocked_findings_pr_comment(reconciler, verdict, check_run_payload=payload, include_structured_findings=include_structured_findings, sync_seq=pub_seq)}
     return _on_verdict
 def wire_state_store(reconciler: Reconciler, state_store: GateStateStore, on_audit_verdict: Callable[[AuditVerdictPayload], Any] | None, *, enable_dispatch: bool = True, trusted_lanes: Sequence[str] | None = None) -> Callable[[AuditVerdictPayload], Any]:
