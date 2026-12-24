@@ -36,6 +36,11 @@ class _StewardBranchServer(FakeGitHubServer):
         if method == "PUT" and len(tail) == 3 and tail[0] == "pulls" and tail[2] == "update-branch":
             self.update_calls.append((path, pl))
             return _json_response(202, {"message": "Updating pull request branch."}) if self.update_status == 202 else _json_response(self.update_status, {"message": "conflict"}, headers=self.update_headers)
+        if method == "GET" and len(tail) == 2 and tail[0] == "pulls" and tail[1].isdigit():
+            pr = self.prs.get((REPO, int(tail[1])))
+            if pr is not None and "comments" not in pr:
+                pr = {**pr, "comments": len(self.comments.get((REPO, int(tail[1])), ()))}
+                return _json_response(200, pr)
         return super().api_transport(method, url, headers, body, timeout)
 
     def setup_pr(self, pr_num: int, *, head_sha: str = SHA_A, mergeable: bool | None = True, mergeable_state: str | None = "behind", files: list[dict[str, Any]] | None = None) -> None:
@@ -73,16 +78,17 @@ class PrStewardBranchUpdateTests(unittest.TestCase):
         pol = policy_parity.RepoPolicy(steward_auto_update_branch=True, owner_logins=("owner",))
         with GateStateStore(":memory:", clock=srv.clock) as store:
             rec = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
-            ops_called: list[int] = []
+            ops_called: list[tuple[int, str, str]] = []
             orig_ops = rec._reconcile_active_pr_ops
-            rec._reconcile_active_pr_ops = lambda snap, *a, **k: (ops_called.append(snap.pr_number), orig_ops(snap, *a, **k))[1]  # type: ignore[method-assign]
+            rec._reconcile_active_pr_ops = lambda snap, *a, **k: (ops_called.append((snap.pr_number, str(k.get("event_action")), str(k.get("previous_head_sha")))), orig_ops(snap, *a, **k))[1]  # type: ignore[method-assign]
             srv.setup_pr(11, head_sha=SHA_A)
-            rec.reconcile_pr(REPO, 11)
+            rec.reconcile_pr(REPO, 11, event_action="synchronize", previous_head_sha=SHA_D)
+            self.assertEqual(rec._pr_poll_freshness[f"{REPO}#11"][2], "code-mower/gate:branch_update_pending")
             rec.reconcile_pr(REPO, 11)  # Pending 202 window still suppresses PR ops on pre-update head!
             self.assertEqual((len(srv.update_calls), ops_called), (1, []))
             srv.clock.sleep(61.0)
-            rec.reconcile_pr(REPO, 11)  # Pending window expired -> PR ops resume cleanly!
-            self.assertEqual((len(srv.update_calls), ops_called), (1, [11]))
+            rec.reconcile_pr(REPO, 11)  # Pending window expired -> replays deferred synchronize event to rearm audits!
+            self.assertEqual((len(srv.update_calls), ops_called), (1, [(11, "synchronize", SHA_D)]))
             for sha in (SHA_B, SHA_C):
                 srv.setup_pr(11, head_sha=sha)
                 rec.reconcile_pr(REPO, 11)
@@ -127,50 +133,49 @@ class PrStewardBranchUpdateTests(unittest.TestCase):
             self.assertEqual(len(srv.update_calls), 7)
             for pr_n, body, author in ((32, _lineage_body(32, SHA_A), "owner"), (37, '<!-- CODE_MOWER_BUILDER_LINEAGE {"v":1} -->', "random")):
                 srv.setup_pr(pr_n, head_sha=SHA_A)
-                confirmed = json.loads(json.dumps(srv.prs[(REPO, pr_n)]))
+                confirmed = {**json.loads(json.dumps(srv.prs[(REPO, pr_n)])), "comments": 0}
                 rec_m = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
                 orig_mint = rec_m._client.token_provider.mint_auto_merge_token
                 rec_m._client.token_provider.mint_auto_merge_token = lambda slug_arg, n=pr_n, b=body, a=author, m=orig_mint: (srv.comments.__setitem__((REPO, n), [{"id": 500 + n, "body": b, "user": {"login": a, "type": "User"}}]), m(slug_arg))[1]  # type: ignore[method-assign]
                 self.assertEqual(_run_upd(rec_m, _snap(pr_n, pol), confirmed), ("drifted", None))
             self.assertEqual((len(srv.update_calls), store.get_steward_branch_update(REPO, 32)), (7, (0, frozenset())))
-            for pr_n, mut in ((33, lambda p: p["base"].__setitem__("sha", SHA_B)), (34, lambda p: p.__setitem__("draft", True)), (35, lambda p: p.__setitem__("labels", [{"name": "builder:codex"}])), (39, lambda p: p.__setitem__("changed_files", 2))):
+            for pr_n, mut in ((33, lambda p: p["base"].__setitem__("sha", SHA_B)), (34, lambda p: p.__setitem__("draft", True)), (35, lambda p: p.__setitem__("labels", [{"name": "builder:codex"}])), (39, lambda p: p.__setitem__("changed_files", 2)), (42, lambda p: p.__setitem__("updated_at", "2026-12-08T00:00:00Z"))):
                 srv.setup_pr(pr_n, head_sha=SHA_A)
                 srv.prs[(REPO, pr_n)]["base"]["sha"] = SHA_A
-                confirmed = json.loads(json.dumps(srv.prs[(REPO, pr_n)]))
+                confirmed = {**json.loads(json.dumps(srv.prs[(REPO, pr_n)])), "comments": 0}
                 mut(srv.prs[(REPO, pr_n)])
                 self.assertEqual(_run_upd(rec2, _snap(pr_n, pol, base_sha=SHA_A), confirmed), ("drifted", SHA_A))
             srv.setup_pr(36, head_sha=SHA_A)
-            confirmed36 = json.loads(json.dumps(srv.prs[(REPO, 36)]))
             rec_stale = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
             orig_put = rec_stale._client.update_pr_branch
             def _move_head_and_422(*a: Any, **k: Any) -> dict[str, Any]:
-                srv.prs[(REPO, 36)]["head"]["sha"] = SHA_B
-                srv.update_status = 422
+                srv.prs[(REPO, 36)]["head"]["sha"], srv.update_status = SHA_B, 422
                 return orig_put(*a, **k)
             rec_stale._client.update_pr_branch = _move_head_and_422  # type: ignore[method-assign]
-            self.assertEqual(_run_upd(rec_stale, _snap(36, pol), confirmed36), ("drifted", SHA_B))
+            self.assertEqual(_run_upd(rec_stale, _snap(36, pol), {**json.loads(json.dumps(srv.prs[(REPO, 36)])), "comments": 0}), ("drifted", SHA_B))
             srv.update_status = 202
             srv.setup_pr(38, head_sha=SHA_A, mergeable_state="clean")
             srv.prs[(REPO, 38)]["base"]["repo"]["private"] = False
             cli_cfg, cfg_reads = _make_client(srv), []
             cli_cfg._allow_single_file_config_read = True
             cli_cfg.get_default_branch_config_text = lambda *a, **k: (cfg_reads.append(a), (_ for _ in ()).throw(GitHubAppAuthError("transient")))[1]  # type: ignore[method-assign]
-            rec_cfg = Reconciler(cli_cfg, clock=srv.clock, repo_policies={}, state_store=store)
-            self.assertEqual(_run_upd(rec_cfg, _snap(38, pol), srv.prs[(REPO, 38)]), ("skipped", None))
-            self.assertEqual(cfg_reads, [])
-            srv.prs[(REPO, 38)]["mergeable_state"] = "behind"
-            self.assertEqual(_run_upd(rec_cfg, _snap(38, pol), srv.prs[(REPO, 38)]), ("skipped", None))
-            self.assertEqual(len(cfg_reads), 1)
+            rec_cfg, pr38_conf = Reconciler(cli_cfg, clock=srv.clock, repo_policies={}, state_store=store), {**srv.prs[(REPO, 38)], "comments": 0}
+            self.assertEqual((_run_upd(rec_cfg, _snap(38, pol), pr38_conf), cfg_reads), (("skipped", None), []))
+            srv.prs[(REPO, 38)]["mergeable_state"] = pr38_conf["mergeable_state"] = "behind"
+            self.assertEqual((_run_upd(rec_cfg, _snap(38, pol), pr38_conf), len(cfg_reads)), (("skipped", None), 1))
+            cli_auto, auto_reads = _make_client(srv), []
+            cli_auto._allow_single_file_config_read = cli_auto._allow_policy_auto_read = True
+            cli_auto.get_default_branch_policy_text = lambda *a, **k: (auto_reads.append(a), ("version: 2\nsteward:\n  auto_update_branch: false\n", ".code-mower/policy.yml", SHA_A))[1]  # type: ignore[method-assign]
+            rec_auto = Reconciler(cli_auto, clock=srv.clock, repo_policies={}, state_store=store)
+            rec_auto._repo_policies[REPO], rec_auto._policy_branches[REPO], rec_auto._policy_cached_at[REPO] = pol, rec_auto._branch_tag("main"), srv.clock()
+            self.assertEqual((_run_upd(rec_auto, _snap(38, pol), pr38_conf), len(auto_reads), REPO in rec_auto._repo_policies), (("drifted", SHA_A), 1, False))
+            srv.setup_pr(41, head_sha=SHA_A)
+            srv.prs[(REPO, 41)]["comments"] = 2
+            self.assertEqual(_run_upd(rec2, _snap(41, pol), {**srv.prs[(REPO, 41)], "comments": 0}), ("drifted", SHA_A))
+            self.assertEqual(_run_upd(rec2, _snap(41, pol, comments=({"id": 1, "body": "a", "user": {"login": "u"}}, {"id": 2, "body": "b", "user": {"login": "u"}})), srv.prs[(REPO, 41)]), ("skipped", None))
             store.try_reserve_steward_branch_update(REPO, 38, head_sha=SHA_A, now=srv.clock())
-            # Active pending update suppresses PR ops BEFORE lineage/policy checks!
-            self.assertEqual(_run_upd(rec2, _snap(38, pol, comments=({"id": 599, "body": _lineage_body(38, SHA_A), "user": {"login": "owner"}},)), srv.prs[(REPO, 38)]), ("ambiguous", None))
-            # Metadata-only drift during ambiguous PUT keeps the pending row intact (still pending, not marked completed)!
+            self.assertEqual(_run_upd(rec2, _snap(38, pol, comments=({"id": 599, "body": _lineage_body(38, SHA_A), "user": {"login": "owner"}},)), pr38_conf), ("ambiguous", None))
             srv.setup_pr(40, head_sha=SHA_A)
-            confirmed40 = json.loads(json.dumps(srv.prs[(REPO, 40)]))
-            rec_meta = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
-            def _drift_label_and_reset(*a: Any, **k: Any) -> dict[str, Any]:
-                srv.prs[(REPO, 40)]["labels"] = [{"name": "builder:codex"}]
-                raise GitHubAppAuthError("reset")
-            rec_meta._client.update_pr_branch = _drift_label_and_reset  # type: ignore[method-assign]
-            self.assertEqual(_run_upd(rec_meta, _snap(40, pol), confirmed40), ("drifted", SHA_A))
-            self.assertEqual(store.get_steward_branch_update_status(REPO, 40, head_sha=SHA_A, now=srv.clock()), "pending")
+            confirmed40, rec_meta = {**json.loads(json.dumps(srv.prs[(REPO, 40)])), "comments": 0}, Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
+            rec_meta._client.update_pr_branch = lambda *a, **k: (srv.prs[(REPO, 40)].__setitem__("labels", [{"name": "builder:codex"}]), (_ for _ in ()).throw(GitHubAppAuthError("reset")))[1]  # type: ignore[method-assign]
+            self.assertEqual((_run_upd(rec_meta, _snap(40, pol), confirmed40), store.get_steward_branch_update_status(REPO, 40, head_sha=SHA_A, now=srv.clock())), (("drifted", SHA_A), "pending"))
