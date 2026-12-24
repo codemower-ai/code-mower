@@ -33,6 +33,7 @@ class SecurityTemplateTests(unittest.TestCase):
                 self.assertTrue(rendered.startswith("# Security Threat Model (`acme/widgets`)\n"))
                 self.assertIn(expected_tier, rendered)
                 self.assertIn("## Vulnerability Reporting", rendered)
+                self.assertIn("private reporting channel", rendered)
                 for section in REQUIRED_SECTIONS:
                     self.assertIn(section, rendered)
         with_root = security_templates.render_security_threat_model("team", has_root_security_policy=True)
@@ -114,6 +115,7 @@ class InitSecurityScaffoldingTests(unittest.TestCase):
         commit_idx = next(i for i, step in enumerate(applied["next_steps"]) if step.startswith("Commit "))
         self.assertLess(review_idx, commit_idx)
         self.assertIn("delete docs/SECURITY.md before committing", applied["next_steps"][review_idx])
+        self.assertNotIn("rerun with --no-security-md", applied["next_steps"][review_idx])
 
     def test_existing_security_md_is_preserved_and_no_security_md_flag_skips(self) -> None:
         self.security_md.parent.mkdir()

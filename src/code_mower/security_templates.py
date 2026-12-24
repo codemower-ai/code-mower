@@ -137,12 +137,11 @@ def render_security_threat_model(
         if has_root_security_policy
         else (
             "\n## Vulnerability Reporting\n\n"
-            "Report security vulnerabilities privately via GitHub Security Advisories "
-            "(or your organization's security contact) rather than public issues. "
-            "GitHub displays `docs/SECURITY.md` as the repository Security Policy when "
-            "neither `SECURITY.md` nor `.github/SECURITY.md` exists; add a root "
-            "`SECURITY.md`, delete `docs/SECURITY.md` before committing, or rerun with "
-            "`--no-security-md` to avoid shadowing an inherited organization policy.\n"
+            "Do **not** open public issues for security vulnerabilities. Maintainers: "
+            "before committing `docs/SECURITY.md`, configure a private reporting channel "
+            "(enable GitHub Private Vulnerability Reporting or add a dedicated security "
+            "contact email here), or add a root `SECURITY.md` / delete `docs/SECURITY.md` "
+            "to keep an inherited GitHub organization security policy.\n"
         )
     )
     rendered = (
