@@ -93,14 +93,15 @@ class PrStewardCiCommentsTests(unittest.TestCase):
             store.finish_steward_ci_comment(REPO, 26, tok26 or "")
             rec.reconcile_pr(REPO, 26)
             self.assertEqual(len(srv.posted_comments), before_c + 1)
-            srv.set_checks(REPO, SHA_A, [{"name": "ci/unit", "head_sha": SHA_A, "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}}])
+            srv.set_checks(REPO, SHA_A, [{"name": "ci/unit", "head_sha": SHA_A, "status": "completed", "conclusion": "success", "details_url": "https://github.com/acme/widget/actions/runs/77", "app": {"slug": "github-actions"}}])
             snap26 = PullRequestSnapshot(repo=REPO, repo_id=101, pr_number=26, head_sha=SHA_A, state="open", draft=False, author="dev", labels=("builder:cursor",), head_ref="cursor/steward-demo", base_ref="main", default_branch="main", updated_at="", changed_files=("src/app.py",), check_runs=tuple(fail_a), comments=(), repo_policy=pol, app_bot_login="code-mower-app[bot]")
             before_p = len(srv.patched_comments)
             rec._reconcile_pr_steward_ci_comments(snap26, srv.prs[(REPO, 26)], repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0)
             self.assertEqual((len(srv.posted_comments), len(srv.patched_comments), "CI Green" in srv.patched_comments[-1][1]), (before_c + 1, before_p + 1, True))
             saved26 = list(srv.comments[(REPO, 26)]); srv.comments[(REPO, 26)] = []; srv.comments[(REPO, 999)] = saved26  # noqa: E702
-            srv.set_checks(REPO, SHA_A, [{"name": "ci/lint", "head_sha": SHA_A, "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}}])
-            rec._reconcile_pr_steward_ci_comments(snap26, srv.prs[(REPO, 26)], repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0)
+            lint_fail = [{"name": "ci/lint", "head_sha": SHA_A, "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}}]
+            srv.set_checks(REPO, SHA_A, lint_fail)
+            rec._reconcile_pr_steward_ci_comments(replace(snap26, check_runs=tuple(lint_fail)), srv.prs[(REPO, 26)], repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0)
             self.assertEqual((len(srv.posted_comments), len(srv.patched_comments), "ci/lint" in srv.patched_comments[-1][1]), (before_c + 1, before_p + 2, True))
             srv.set_checks(REPO, SHA_A, [{"name": "ci/lint", "head_sha": SHA_A, "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}}])
             rec.reconcile_pr(REPO, 26)
@@ -133,10 +134,12 @@ class PrStewardCiCommentsTests(unittest.TestCase):
             srv.setup_pr(31, head_sha=SHA_A, labels=("builder:claude",), checks=fail_a)
             Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol_conflict}, state_store=store).reconcile_pr(REPO, 31)
             self.assertEqual((len(srv.posted_comments), "@claude" in srv.posted_comments[-1][1]), (before_c30 + 2, False))
-            # Newly appeared unverified github-actions run_id after snapshot fails closed (waits for full snapshot verification)!
-            srv.setup_pr(32, head_sha=SHA_A, checks=[{"name": "ci/new", "head_sha": SHA_A, "status": "completed", "conclusion": "failure", "details_url": "https://github.com/acme/widget/actions/runs/999", "app": {"slug": "github-actions"}}])
+            # Newly appeared job within an existing Actions run_id (e.g. housekeeping job) OR uncached missing policy both fail closed!
+            srv.setup_pr(32, head_sha=SHA_A, checks=[*fail_a, {"name": "labeler", "head_sha": SHA_A, "status": "completed", "conclusion": "failure", "details_url": "https://github.com/acme/widget/actions/runs/77", "app": {"slug": "github-actions"}}])
             before_c32 = len(srv.posted_comments)
             rec._reconcile_pr_steward_ci_comments(replace(snap19, pr_number=32, check_runs=tuple(fail_a)), srv.prs[(REPO, 32)], repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0)
+            srv.setup_pr(33, head_sha=SHA_A, checks=fail_a)
+            Reconciler(_make_client(srv), clock=srv.clock, repo_policies={}, state_store=store)._reconcile_pr_steward_ci_comments(replace(snap19, pr_number=33), srv.prs[(REPO, 33)], repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0)
             self.assertEqual(len(srv.posted_comments), before_c32)
 
 

@@ -1382,6 +1382,9 @@ class GitHubAppClient:
         max_pages: int = 10,
         check_name: str | None = None,
         filter_mode: str | None = None,
+        halt_on_forbidden: bool = True,
+        halt_on_unauthorized: bool = True,
+        allow_retry: bool = True,
     ) -> list[dict[str, Any]]:
         prefix = self._repo_prefix(repo)
         if not _SHA40_RE.match(str(head_sha or "")):
@@ -1396,7 +1399,7 @@ class GitHubAppClient:
                 f"{prefix}/commits/{head_sha}/check-runs"
                 f"?per_page={per_page}&page={page}{extra_q}"
             )
-            resp = self.request("GET", path)
+            resp = self.request("GET", path, halt_on_forbidden=halt_on_forbidden, halt_on_unauthorized=halt_on_unauthorized, allow_retry=allow_retry)
             if not isinstance(resp.payload, dict) or not isinstance(
                 resp.payload.get("check_runs"), list
             ):
@@ -1436,6 +1439,9 @@ class GitHubAppClient:
         *,
         per_page: int = 100,
         max_pages: int = 10,
+        halt_on_forbidden: bool = True,
+        halt_on_unauthorized: bool = True,
+        allow_retry: bool = True,
     ) -> list[dict[str, Any]]:
         prefix = self._repo_prefix(repo)
         if not _SHA40_RE.match(str(head_sha or "")):
@@ -1447,7 +1453,7 @@ class GitHubAppClient:
                 f"{prefix}/commits/{head_sha}/statuses"
                 f"?per_page={per_page}&page={page}"
             )
-            resp = self.request("GET", path)
+            resp = self.request("GET", path, halt_on_forbidden=halt_on_forbidden, halt_on_unauthorized=halt_on_unauthorized, allow_retry=allow_retry)
             if not isinstance(resp.payload, list):
                 raise GitHubAPIError("GET", path, 502, "commit statuses response was not a JSON array")
             page_items = resp.payload

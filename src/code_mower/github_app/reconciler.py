@@ -3705,28 +3705,37 @@ class Reconciler:
             return
         slug, pr_number, head_sha = snapshot.repo, snapshot.pr_number, snapshot.head_sha.lower()
         snap_branch_tag = self._branch_tag(snapshot.default_branch) if snapshot.default_branch else ""
-        def _policy_current(expected_branch_tag: str = "") -> bool:
-            tag = expected_branch_tag or snap_branch_tag
+        snap_priv = confirmed_pr["base"]["repo"].get("private") if isinstance(confirmed_pr.get("base"), Mapping) and isinstance(confirmed_pr["base"].get("repo"), Mapping) and isinstance(confirmed_pr["base"]["repo"].get("private"), bool) else None
+        def _policy_current(expected_branch_tag: str = "", *, live_def: str = "", live_private: bool | None = None) -> bool:
+            tag, eff_priv = (expected_branch_tag or snap_branch_tag), (live_private if live_private is not None else snap_priv)
             if self._client.token_provider.is_halted_for(repo=slug): return False  # noqa: E701
             with self._policy_lock:
                 if self._policy_generations.get(slug, 0) != snapshot_policy_gen: return False  # noqa: E701
                 cur = self._repo_policies.get(slug)
-                if cur is None: return not self._is_policy_auto_read_enabled()  # noqa: E701
-                if cur.policy_error is not None or cur != policy: return False  # noqa: E701
-                if slug not in self._pinned_policy_repos:
-                    if self._is_auto_read_expired(self._policy_cached_at.get(slug)): return False  # noqa: E701
-                    if tag and self._policy_branches.get(slug) != tag: return False  # noqa: E701
-                return True
+                if cur is not None:
+                    if cur.policy_error is not None or cur != policy: return False  # noqa: E701
+                    if slug not in self._pinned_policy_repos:
+                        if not self._auto_read_privacy_ok(eff_priv) or self._is_auto_read_expired(self._policy_cached_at.get(slug)): return False  # noqa: E701
+                        if tag and self._policy_branches.get(slug) != tag: return False  # noqa: E701
+                    return True
+            if self._is_policy_auto_read_enabled() or not getattr(self._client, "allow_single_file_config_read", False):
+                return False
+            branch_arg = live_def or str(snapshot.default_branch or "").strip()
+            try: live_pol = self._resolve_repo_policy(slug, branch_arg, repo_private=eff_priv, halt_on_unauthorized=False, allow_retry=False)  # noqa: E701
+            except _FATAL_AUTH_ERRORS: raise  # noqa: E701
+            except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, ValueError): return False  # noqa: E701
+            return live_pol is not None and live_pol.policy_error is None and live_pol == policy
         def _is_fork(pr_obj: Mapping[str, Any]) -> bool:
             hr = pr_obj["head"].get("repo") if isinstance(pr_obj.get("head"), Mapping) else None
             return not isinstance(hr, Mapping) or str(hr.get("full_name") or "").strip().lower() != slug or (snapshot.repo_id is not None and type(hr.get("id")) is int and hr["id"] != snapshot.repo_id)
         if _is_fork(confirmed_pr) or bool(confirmed_pr.get("draft")) or not _policy_current(): return  # noqa: E701
         bot = (snapshot.app_bot_login or self._client.status_creator_login or "").strip().lower()
         if not bot: return  # noqa: E701
-        snap_actions_ids: set[int] = set()
+        snap_actions_jobs: set[tuple[int | None, int | None, str]] = set()
         for run in snapshot.check_runs:
             if isinstance(run.get("app"), Mapping) and str(run["app"].get("slug") or "").strip().lower() == "github-actions":
-                if (rid := _extract_actions_run_id(run, slug)) is not None: snap_actions_ids.add(rid)  # noqa: E701
+                rsid = run["check_suite"].get("id") if isinstance(run.get("check_suite"), Mapping) else None
+                snap_actions_jobs.add((_extract_actions_run_id(run, slug), rsid if type(rsid) is int and rsid > 0 else None, str(run.get("name") or "").strip().lower()))
         def _summarize_ci(runs: Sequence[Mapping[str, Any]], statuses: Sequence[Mapping[str, Any]], *, require_verified_actions: bool = False) -> tuple[list[dict[str, str]], bool, bool] | None:
             fail_list: list[dict[str, str]] = []
             pend = passed = False
@@ -3738,7 +3747,7 @@ class Reconciler:
                 sid = raw_sid if type(raw_sid) is int and raw_sid > 0 else None
                 if (rsha := str(run.get("head_sha") or "").strip().lower()) and rsha != head_sha:
                     continue
-                if require_verified_actions and self._client.actions_read_enabled and app_slug == "github-actions" and run_id is not None and run_id not in snap_actions_ids:
+                if require_verified_actions and self._client.actions_read_enabled and app_slug == "github-actions" and (run_id, sid, name.lower()) not in snap_actions_jobs:
                     return None
                 wf_path = snapshot.verified_check_workflows.get((run_id, sid)) if (run_id is not None and sid is not None) else None
                 if _is_internal_code_mower_check(name, app_slug=app_slug, is_check_run=True, verified_workflow_path=wf_path):
@@ -3746,7 +3755,9 @@ class Reconciler:
                 status, conc = str(run.get("status") or "").lower(), str(run.get("conclusion") or "").lower()
                 if status in NON_TERMINAL_CHECK_STATUSES or status != "completed": pend = True  # noqa: E701
                 elif conc in FAILING_CHECK_CONCLUSIONS: fail_list.append({"name": name or "check", "conclusion": conc, "html_url": str(run.get("html_url") or ""), "details_url": str(run.get("details_url") or "")})  # noqa: E701
-                elif conc in PASSING_CHECK_CONCLUSIONS and not (app_slug == "github-actions" and _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(name.lower()) is not None and run_id not in snapshot.verified_non_housekeeping_workflows): passed = True  # noqa: E701
+                elif conc in PASSING_CHECK_CONCLUSIONS:
+                    if not (app_slug == "github-actions" and _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(name.lower()) is not None) or (run_id is not None and run_id not in snapshot.verified_housekeeping_passing_workflows and run_id in snapshot.verified_non_housekeeping_workflows and snapshot.verified_non_housekeeping_workflows[run_id] in (None, sid)):
+                        passed = True
                 elif conc not in PASSING_CHECK_CONCLUSIONS: pend = True  # noqa: E701
             seen_ctx: set[str] = set()
             for st in statuses:
@@ -3775,17 +3786,19 @@ class Reconciler:
         exp_builder_labels = _builder_label_set(eff_labels)
         def _live_head_current() -> bool:
             if not _policy_current(): return False  # noqa: E701
-            try: cur_pr = self._client.get_pull_request(slug, pr_number)  # noqa: E701
+            try: cur_pr = self._client.get_pull_request(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)  # noqa: E701
             except _FATAL_AUTH_ERRORS: raise  # noqa: E701
             except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, ValueError): return False  # noqa: E701
             if not isinstance(cur_pr, Mapping): return False  # noqa: E701
             cb = cur_pr.get("base") if isinstance(cur_pr.get("base"), Mapping) else {}
             live_base_ref = str(cb.get("ref") or "").strip()
-            live_def = str(cb["repo"].get("default_branch") or "").strip() if isinstance(cb.get("repo"), Mapping) else ""
+            cb_repo = cb.get("repo") if isinstance(cb.get("repo"), Mapping) else {}
+            live_def = str(cb_repo.get("default_branch") or "").strip()
+            live_priv = cb_repo.get("private") if isinstance(cb_repo.get("private"), bool) else None
             live_tag = self._branch_tag(live_def) if live_def else ""
             raw_live_labels = cur_pr.get("labels")
             return (bool(live_tag) and (not snap_branch_tag or live_tag == snap_branch_tag)
-                    and _policy_current(expected_branch_tag=live_tag)
+                    and _policy_current(expected_branch_tag=live_tag, live_def=live_def, live_private=live_priv)
                     and str(cur_pr.get("state") or "").lower() == "open"
                     and not bool(cur_pr.get("draft")) and not _is_fork(cur_pr)
                     and bool(live_base_ref) and live_base_ref == snapshot.base_ref
@@ -3829,7 +3842,11 @@ class Reconciler:
                                 if live_existing is None: clear_cid = True  # noqa: E701
                             if live_existing is None:
                                 live_existing = _find_steward_comment(self._client.list_issue_comments(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False))
-                            live_ci = _summarize_ci(self._client.list_check_runs(slug, head_sha), self._client.list_commit_statuses(slug, head_sha), require_verified_actions=True)
+                            live_ci = _summarize_ci(
+                                self._client.list_check_runs(slug, head_sha, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False),
+                                self._client.list_commit_statuses(slug, head_sha, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False),
+                                require_verified_actions=True,
+                            )
                             if live_ci is not None:
                                 live_failing, live_pending, live_passing = live_ci
                                 live_body = steward.format_steward_ci_comment(pr_number=pr_number, head_sha=head_sha, failing_checks=live_failing, builder_mention=_resolve_mention(), resolved=False) if live_failing else (steward.format_steward_ci_comment(pr_number=pr_number, head_sha=head_sha, failing_checks=(), resolved=True) if (not live_pending and live_passing and live_existing is not None) else None)
