@@ -45,7 +45,7 @@ from .. import auto_approve as cm_auto_approve, pr_ops
 from ..participants import ALIASES as PARTICIPANT_ALIASES
 from ..provider_registry import REFERENCE_PROVIDERS
 from . import policy_parity
-from . import audit_dispatch, owner_and_fix_ops, pr_ops_parity
+from . import audit_dispatch, owner_and_fix_ops, pr_ops_parity, steward
 from .auth import (
     GitHubAppAuthError,
     GitHubAppRateLimitError,
@@ -2363,6 +2363,8 @@ class Reconciler:
         self._open_pulls_cache: dict[str, tuple[str, tuple[Mapping[str, Any], ...]]] = {}
         self._workflow_meta_lock = threading.Lock()
         self._workflow_meta_cache: OrderedDict[tuple[str, int], tuple[Mapping[str, Any] | None, float | None]] = OrderedDict()
+        self._steward_comment_lock = threading.Lock()
+        self._steward_comment_inflight: set[tuple[str, int]] = set()
         with self._checkpoint_lock:
             self._prune_checkpoint_bounds_locked()
             if self._checkpoint.etags:
@@ -3591,7 +3593,7 @@ class Reconciler:
         self, snapshot: PullRequestSnapshot, pr: Mapping[str, Any], *, source: str, delivery_id: str | None,
         event_action: str, previous_head_sha: str, base_ref_changed: bool, label_name: str,
         skip_audit_dispatch: bool = False, skip_fix_round_dispatch: bool = False,
-    ) -> None:
+    ) -> tuple[tuple[str, ...], str | None] | None:
         if self._dry_run: return  # noqa: E701
         client, policy = self._client, snapshot.repo_policy
         slug, number, sha = snapshot.repo, snapshot.pr_number, snapshot.head_sha
@@ -3624,18 +3626,22 @@ class Reconciler:
                 commits = client.list_pull_commits(slug, number)
                 if (pr.get("commits", len(commits)) != len(commits) or (commits and str(commits[-1].get("sha") or "").lower() != sha.lower())
                         or any(not isinstance(row.get("commit"), Mapping) or not isinstance(row["commit"].get("message"), str) for row in commits)):
-                    return
+                    return tuple(labels), None
                 messages = tuple(row["commit"]["message"] for row in commits)
             owners = policy_parity.merge_decision_authorities(policy.owner_logins if policy else (), snapshot.owner_logins)
-            plan = pr_ops_parity.reconcile_cloud_gate_pr_ops(
-                profile=client.profile, client=GitHubAppPrOpsClient(client), allowlist=client.allowlist, repo_modes=self._repo_modes,
+            plan_kw = dict(
                 repo=slug, pr_number=number, cfg=cfg, head_sha=sha, head_ref=snapshot.head_ref, base_ref=snapshot.base_ref,
                 pr_author=snapshot.author, current_labels=snapshot.labels, comments=snapshot.comments, commit_messages=messages,
-                decision_authorities=policy_parity.effective_decision_authorities(snapshot, owners=owners), trusted_checkin_authors=trusted,
-                event_action=event_action if event_action in pr_ops_parity.SUPPORTED_PR_OPS_ACTIONS else "poll", fresh_verdicts=fresh,
-                previous_head_sha=previous_head_sha, base_ref_changed=base_ref_changed, changed_label=label_name)
+                decision_authorities=policy_parity.effective_decision_authorities(snapshot, owners=owners),
+                trusted_checkin_authors=trusted, fresh_verdicts=fresh,
+            )
+            plan = pr_ops_parity.reconcile_cloud_gate_pr_ops(
+                profile=client.profile, client=GitHubAppPrOpsClient(client), allowlist=client.allowlist, repo_modes=self._repo_modes,
+                event_action=event_action if event_action in pr_ops_parity.SUPPORTED_PR_OPS_ACTIONS else "poll",
+                previous_head_sha=previous_head_sha, base_ref_changed=base_ref_changed, changed_label=label_name, **plan_kw,
+            )
             if plan.status == "skipped" and plan.has_mutations:  # Live PR drifted before application.
-                return
+                return tuple(labels), None
             if plan.applied:
                 labels.difference_update(plan.labels_to_remove)
                 labels.update(plan.labels_to_add, plan.p2_checkin_labels_to_add)
@@ -3654,7 +3660,14 @@ class Reconciler:
                 if notify.comment_body:
                     client.post_managed_issue_comment(slug, number, notify.comment_body)
         if plan is not None and plan.status != "ok":
-            return
+            if (plan.status == "skipped" and not plan.has_mutations and not plan.lineage_status
+                    and bool(getattr(policy, "steward_surface_ci_failures", False))):
+                try:
+                    chk = pr_ops_parity.plan_pr_ops(event_action="poll", app_bot_login=snapshot.app_bot_login, **plan_kw)
+                except (ValueError, KeyError, TypeError, pr_ops_parity.lineage_core.ContractError):
+                    return tuple(labels), None
+                return (tuple(labels), chk.current_writer or None) if chk.status == "ok" else (tuple(labels), None)
+            return tuple(labels), None
         if not skip_fix_round_dispatch:
             for lane in lanes:
                 if fresh.get(lane.id, fresh.get(lane.dispatch_lane)) == "BLOCKED":
@@ -3664,7 +3677,7 @@ class Reconciler:
                         client.post_managed_issue_comment(slug, number, fix.comment_body)
 
         if self._audit_dispatcher is None or skip_audit_dispatch:
-            return
+            return tuple(labels), ((plan.current_writer or None) if plan is not None else "")
         excluded = set(_builder_vendors(tuple(labels)))
         if plan is not None:
             excluded.update(plan.contributors, (plan.current_writer,))
@@ -3686,6 +3699,275 @@ class Reconciler:
                 raise TaskDispatchError(f"audit dispatch failed for {req.lane}: {type(exc).__name__}") from exc
             if not receipt.accepted and receipt.mode != "deduped":
                 raise TaskDispatchError(f"audit dispatch rejected for {req.lane}")
+        return tuple(labels), ((plan.current_writer or None) if plan is not None else "")
+
+    def _summarize_snapshot_ci_for_steward(self, snapshot: PullRequestSnapshot) -> tuple[list[dict[str, str]], bool, bool]:
+        """Summarize snapshot check runs and commit statuses with exact gate semantics."""
+        slug, head_sha = snapshot.repo, snapshot.head_sha.lower()
+        failing: list[dict[str, str]] = []
+        pending_ci = passing_ci = False
+        for run in snapshot.check_runs:
+            name = str(run.get("name") or "").strip()
+            app_slug = str(run["app"].get("slug") or "").strip().lower() if isinstance(run.get("app"), Mapping) else None
+            run_id = _extract_actions_run_id(run, slug) if app_slug == "github-actions" else None
+            raw_sid = run["check_suite"].get("id") if isinstance(run.get("check_suite"), Mapping) else None
+            sid = raw_sid if type(raw_sid) is int and raw_sid > 0 else None
+            rsha = str(run.get("head_sha") or "").strip().lower()
+            wf_path = snapshot.verified_check_workflows.get((run_id, sid)) if (run_id is not None and sid is not None) else None
+            if (rsha and rsha != head_sha) or _is_internal_code_mower_check(name, app_slug=app_slug, is_check_run=True, verified_workflow_path=wf_path):
+                continue
+            status, conc = str(run.get("status") or "").lower(), str(run.get("conclusion") or "").lower()
+            if status in NON_TERMINAL_CHECK_STATUSES or status != "completed":
+                pending_ci = True
+            elif conc in FAILING_CHECK_CONCLUSIONS:
+                failing.append({"name": name or "check", "conclusion": conc, "html_url": str(run.get("html_url") or ""), "details_url": str(run.get("details_url") or "")})
+            elif conc in PASSING_CHECK_CONCLUSIONS:
+                is_hk = app_slug == "github-actions" and _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(name.lower()) is not None
+                if not is_hk or (run_id is not None and run_id not in snapshot.verified_housekeeping_passing_workflows and run_id in snapshot.verified_non_housekeeping_workflows and (sid is None or snapshot.verified_non_housekeeping_workflows[run_id] in (None, sid))):
+                    passing_ci = True
+            else:
+                pending_ci = True
+        seen_ctx: set[str] = set()
+        for st in snapshot.commit_statuses:
+            ctx = str(st.get("context") or "").strip()
+            if _is_internal_code_mower_check(ctx, is_check_run=False) or ctx in seen_ctx:
+                continue
+            seen_ctx.add(ctx)
+            state = str(st.get("state") or "").lower()
+            if state in {"failure", "error"}:
+                failing.append({"name": ctx or "status", "conclusion": state, "html_url": str(st.get("target_url") or "")})
+            elif state == "success":
+                passing_ci = True
+            else:
+                pending_ci = True
+        return failing, pending_ci, passing_ci
+
+    def _reconcile_pr_steward_ci_comments(
+        self, snapshot: PullRequestSnapshot, confirmed_pr: Mapping[str, Any], *,
+        repo_mode: str, publish_context: str | None, snapshot_policy_gen: int,
+        resolved_labels: Sequence[str] | None = None, resolved_builder: str | None = "",
+        snapshot_started_at: float | None = None,
+    ) -> None:
+        """Best-effort fail-closed rolling PR steward comment driven purely by snapshot CI."""
+        policy = snapshot.repo_policy
+        if (self._dry_run or policy is None or policy.policy_error is not None
+                or not bool(getattr(policy, "steward_surface_ci_failures", False))
+                or repo_mode != "active" or publish_context != GATE_STATUS_CONTEXT or not self._fetch_comments_metadata
+                or self._client.profile.name != "active_pr_ops" or not self._client.profile.allows_pr_ops
+                or self._client.token_provider.config.profile.name != "active_pr_ops"
+                or self._client.token_provider.is_halted_for(repo=snapshot.repo)):
+            return
+        slug, pr_number, head_sha = snapshot.repo, snapshot.pr_number, snapshot.head_sha.lower()
+        snap_branch_tag = self._branch_tag(snapshot.default_branch) if snapshot.default_branch else ""
+
+        def _policy_current(expected_branch_tag: str = "", *, live_def: str = "", live_private: bool | None = None) -> bool:
+            tag = expected_branch_tag or snap_branch_tag
+            if self._client.token_provider.is_halted_for(repo=slug):
+                return False
+            with self._policy_lock:
+                if self._policy_generations.get(slug, 0) != snapshot_policy_gen:
+                    return False
+                cur = self._repo_policies.get(slug)
+                if cur is not None:
+                    if cur.policy_error is not None or cur != policy:
+                        return False
+                    if slug not in self._pinned_policy_repos:
+                        if not isinstance(live_private, bool) or not self._auto_read_privacy_ok(live_private) or self._is_auto_read_expired(self._policy_cached_at.get(slug)):
+                            return False
+                        if tag and self._policy_branches.get(slug) != tag:
+                            return False
+                    return True
+            if self._is_policy_auto_read_enabled() or not getattr(self._client, "allow_single_file_config_read", False) or not isinstance(live_private, bool):
+                return False
+            branch_arg = live_def or str(snapshot.default_branch or "").strip()
+            if not branch_arg:
+                return False
+            try:
+                cfg_text = self._client.get_default_branch_config_text(slug, branch_arg, repo_private=live_private, halt_on_unauthorized=False, allow_retry=False)
+                live_pol = policy_parity.parse_repo_policy_text(cfg_text)
+            except _FATAL_AUTH_ERRORS:
+                raise
+            except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, ValueError, UnicodeError):
+                return False
+            if self._client.token_provider.is_halted_for(repo=slug):
+                return False
+            with self._policy_lock:
+                if self._policy_generations.get(slug, 0) != snapshot_policy_gen:
+                    return False
+                if (cur_after := self._repo_policies.get(slug)) is not None and (cur_after.policy_error is not None or cur_after != policy):
+                    return False
+            return live_pol.policy_error is None and live_pol == policy
+
+        def _is_fork(pr_obj: Mapping[str, Any]) -> bool:
+            hr = pr_obj["head"].get("repo") if isinstance(pr_obj.get("head"), Mapping) else None
+            return not isinstance(hr, Mapping) or str(hr.get("full_name") or "").strip().lower() != slug or (snapshot.repo_id is not None and type(hr.get("id")) is int and hr["id"] != snapshot.repo_id)
+
+        bot = (snapshot.app_bot_login or self._client.status_creator_login or "").strip().lower()
+        if not bot or _is_fork(confirmed_pr) or confirmed_pr.get("draft") is not False:
+            return
+        failing, pending_ci, passing_ci = self._summarize_snapshot_ci_for_steward(snapshot)
+
+        def _find_steward_comment(items: Sequence[Mapping[str, Any]]) -> tuple[int, str] | None:
+            matches = [
+                (cid, bt) for cm in items
+                if isinstance(cm, Mapping) and type(cid := cm.get("id")) is int and cid > 0
+                and isinstance(u := cm.get("user"), Mapping) and str(u.get("login") or "").strip().lower() == bot
+                and str(u.get("type") or "").strip().lower() in {"", "bot"} and isinstance(bt := cm.get("body"), str)
+                and bt.count("<!--") == 1 and bt.count("-->") == 1 and re.findall(r"<!--.*?-->", bt, re.S) == [steward.STEWARD_CI_COMMENT_MARKER]
+            ]
+            return max(matches, default=None, key=lambda item: item[0])
+
+        existing = _find_steward_comment(snapshot.comments)
+        cfg = policy.pr_ops_config if isinstance(policy.pr_ops_config, Mapping) else {}
+        ident = cfg.get("builder_identity") if isinstance(cfg.get("builder_identity"), Mapping) else {}
+        cfg_lbls = ident.get("labels") if isinstance(ident.get("labels"), Mapping) else {}
+        mapped_keys = {k.strip().lower() for k in cfg_lbls if isinstance(k, str)}
+        eff_labels = resolved_labels if resolved_labels is not None else snapshot.labels
+
+        def _builder_label_set(raw_items: Sequence[Any]) -> frozenset[str]:
+            names = [s.strip().lower() for it in raw_items if isinstance(s := (it.get("name") if isinstance(it, Mapping) else it), str) and s.strip()]
+            return frozenset(n for n in names if n.startswith("builder:") or n in mapped_keys)
+
+        exp_builder_labels = _builder_label_set(eff_labels)
+
+        def _resolve_mention() -> str | None:
+            if resolved_builder is None:
+                return None
+            raw_m = ident.get("fix_round_mentions") if isinstance(ident.get("fix_round_mentions"), Mapping) else None
+            present_l = {str(lbl).strip().lower() for lbl in eff_labels}
+            unmapped = tuple(lbl for lbl in eff_labels if str(lbl).strip().lower() not in mapped_keys)
+            raw_cands = [resolved_builder.strip().lower()] if resolved_builder.strip() else [str(v).strip().lower() for k, v in cfg_lbls.items() if isinstance(k, str) and isinstance(v, str) and k.strip().lower() in present_l] + list(_builder_vendors(unmapped))
+            canon_builders = {vendor_families.canonicalize_lane_alias(c) for c in raw_cands if c}
+            if not (isinstance(raw_m, Mapping) and len(canon_builders) == 1 and "" not in canon_builders and "human" not in canon_builders):
+                return None
+            b_canon = next(iter(canon_builders))
+            canon_hits = {v.strip() for k, v in raw_m.items() if isinstance(k, str) and isinstance(v, str) and v.strip() and vendor_families.canonicalize_lane_alias(k) == b_canon}
+            return next(iter(canon_hits)) if len(canon_hits) == 1 else None
+
+        has_persisted_cid = False
+        if existing is None and not failing and not pending_ci and passing_ci and self._state_store is not None:
+            try:
+                has_persisted_cid = self._state_store.get_steward_ci_comment_id(slug, pr_number) is not None
+            except (GateStateStoreError, sqlite3.Error):
+                has_persisted_cid = False
+        snap_ts = self._clock() if snapshot_started_at is None else snapshot_started_at
+
+        def _record_observed() -> None:
+            if self._state_store is not None:
+                try:
+                    self._state_store.record_steward_ci_observed(slug, pr_number, observed_at=snap_ts)
+                except (GateStateStoreError, sqlite3.Error):
+                    pass
+
+        if failing:
+            target_body = steward.format_steward_ci_comment(pr_number=pr_number, head_sha=head_sha, failing_checks=failing, builder_mention=_resolve_mention(), resolved=False)
+        elif not pending_ci and passing_ci and (existing is not None or has_persisted_cid):
+            target_body = steward.format_steward_ci_comment(pr_number=pr_number, head_sha=head_sha, failing_checks=(), resolved=True)
+        else:
+            if pending_ci or passing_ci:
+                _record_observed()
+            return
+        if existing is not None and existing[1] == target_body:
+            _record_observed()
+            return
+
+        def _live_head_current() -> bool:
+            try:
+                cur_pr = self._client.get_pull_request(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)
+            except _FATAL_AUTH_ERRORS:
+                raise
+            except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, ValueError):
+                return False
+            if not isinstance(cur_pr, Mapping):
+                return False
+            cb = cur_pr.get("base") if isinstance(cur_pr.get("base"), Mapping) else {}
+            cb_repo = cb.get("repo") if isinstance(cb.get("repo"), Mapping) else {}
+            live_base_ref, live_def = str(cb.get("ref") or "").strip(), str(cb_repo.get("default_branch") or "").strip()
+            live_priv = cb_repo.get("private") if isinstance(cb_repo.get("private"), bool) else None
+            live_tag = self._branch_tag(live_def) if live_def else ""
+            raw_live_labels = cur_pr.get("labels")
+            return (
+                bool(live_tag) and (not snap_branch_tag or live_tag == snap_branch_tag)
+                and _policy_current(expected_branch_tag=live_tag, live_def=live_def, live_private=live_priv)
+                and str(cur_pr.get("state") or "").lower() == "open" and cur_pr.get("draft") is False and not _is_fork(cur_pr)
+                and bool(live_base_ref) and live_base_ref == snapshot.base_ref
+                and isinstance(ch := cur_pr.get("head"), Mapping) and str(ch.get("sha") or "").strip().lower() == head_sha
+                and isinstance(raw_live_labels, (list, tuple)) and _builder_label_set(raw_live_labels) == exp_builder_labels
+            )
+
+        key, claimed_local, claim_tok, created_cid, clear_cid, wrote_comment = (slug, pr_number), False, None, None, False, False
+        with self._steward_comment_lock:
+            if key not in self._steward_comment_inflight:
+                self._steward_comment_inflight.add(key)
+                claimed_local = True
+        if not claimed_local:
+            _record_observed()
+            return
+        try:
+            persisted_cid = None
+            if self._state_store is not None:
+                claim_tok, persisted_cid = self._state_store.claim_steward_ci_comment(slug, pr_number, min_snapshot_ts=snap_ts, now=self._clock())
+            if self._state_store is not None and claim_tok is None:
+                _record_observed()
+                return
+
+            def _claim_live() -> bool:
+                return _live_head_current() and (self._state_store is None or (claim_tok is not None and self._state_store.verify_steward_ci_comment_claim(slug, pr_number, claim_tok, now=self._clock())))
+
+            if not _claim_live():
+                return
+            live_existing: tuple[int, str] | None = None
+            list_ok = False
+            try:
+                live_existing = _find_steward_comment(self._client.list_issue_comments(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False))
+                list_ok = True
+            except GitHubAPIError:
+                if persisted_cid is None:
+                    raise
+            if live_existing is None and persisted_cid is not None:
+                try:
+                    cm = self._client.get_issue_comment(slug, persisted_cid, halt_on_unauthorized=False, allow_retry=False)
+                except GitHubAPIError as exc:
+                    if exc.status not in {404, 410}:
+                        raise
+                    cm = None
+                cm_ok = isinstance(cm, Mapping) and isinstance(cm.get("issue_url"), str) and cm["issue_url"].strip().lower().rstrip("/").endswith(f"/repos/{slug}/issues/{pr_number}")
+                live_existing = _find_steward_comment((cm,)) if cm_ok else None
+                if live_existing is None:
+                    clear_cid = True
+            if live_existing != existing and not (existing is None and live_existing is not None and persisted_cid is not None and live_existing[0] == persisted_cid):
+                if live_existing is not None:
+                    created_cid = live_existing[0]
+                return
+            if live_existing is not None:
+                created_cid = live_existing[0]
+                if live_existing[1] != target_body:
+                    try:
+                        self._client.update_managed_issue_comment(slug, live_existing[0], target_body, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False, before_patch=_claim_live)
+                        wrote_comment = True
+                    except GitHubAPIError as exc:
+                        if exc.status not in {404, 410}:
+                            raise
+                        created_cid, clear_cid = None, True
+                else:
+                    wrote_comment = True
+            elif failing and list_ok and _claim_live():
+                posted = self._client.post_managed_issue_comment(slug, pr_number, target_body, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)
+                wrote_comment = True
+                if isinstance(posted, Mapping) and type(pcid := posted.get("id")) is int and pcid > 0:
+                    created_cid, clear_cid = pcid, False
+        except _FATAL_AUTH_ERRORS:
+            raise
+        except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, GateStateStoreError, sqlite3.Error, ValueError) as exc:
+            LOGGER.warning("PR steward CI comment skipped for %s#%d (%s)", slug, pr_number, type(exc).__name__)
+        finally:
+            if self._state_store is not None and claim_tok is not None:
+                try:
+                    self._state_store.finish_steward_ci_comment(slug, pr_number, claim_tok, comment_id=created_cid, clear_comment_id=(clear_cid and created_cid is None), wrote_comment=wrote_comment, now=self._clock())
+                except (GateStateStoreError, sqlite3.Error):
+                    pass
+            with self._steward_comment_lock:
+                self._steward_comment_inflight.discard(key)
 
     def _maybe_auto_merge_pr(self, snapshot: PullRequestSnapshot, confirmed_pr: Mapping[str, Any], *, effective_verdict: GateVerdict, publish_result: StatusPublishResult, repo_mode: str, publish_context: str | None, snapshot_policy_gen: int) -> bool:
         """Strictly fail-closed opt-in squash auto-merge for clean, non-protected PRs."""
@@ -4089,6 +4371,7 @@ class Reconciler:
                     override_recheck_failed = False
                     with self._policy_lock:
                         snapshot_policy_gen = self._policy_generations.get(slug, 0)
+                    snapshot_started_at = self._clock()
                     try:
                         snapshot = self._build_snapshot(slug, fresh_pr)
                         last_policy[0] = snapshot.repo_policy
@@ -4305,10 +4588,16 @@ class Reconciler:
                             and "pr_size_exceeded" in sv.reasons
                         )
                         graduated = "p2_round_limit_graduated" in verdict.reasons or (bool(grad_written) and verdict.state == "pending" and verdict.reasons == ("p2_cap_followup_logging_required",))
-                        self._reconcile_active_pr_ops(snapshot, confirmed_pr, source=source, delivery_id=delivery_id,
+                        ops_res = self._reconcile_active_pr_ops(snapshot, confirmed_pr, source=source, delivery_id=delivery_id,
                             skip_audit_dispatch=size_exceeded or graduated, skip_fix_round_dispatch=graduated,
                             event_action="poll" if pass_count > 1 else event_action, previous_head_sha="" if pass_count > 1 else previous_head_sha,
                             base_ref_changed=False if pass_count > 1 else base_ref_changed, label_name="" if pass_count > 1 else label_name)
+                        res_labels, res_builder = ops_res if isinstance(ops_res, tuple) and len(ops_res) == 2 else (snapshot.labels, "")
+                        self._reconcile_pr_steward_ci_comments(
+                            snapshot, confirmed_pr, repo_mode=repo_mode, publish_context=publish_context,
+                            snapshot_policy_gen=snapshot_policy_gen, resolved_labels=res_labels, resolved_builder=res_builder,
+                            snapshot_started_at=snapshot_started_at,
+                        )
                     auto_merged = self._maybe_auto_merge_pr(
                         snapshot, confirmed_pr, effective_verdict=effective_verdict, publish_result=pub,
                         repo_mode=repo_mode, publish_context=publish_context, snapshot_policy_gen=snapshot_policy_gen,
