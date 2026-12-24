@@ -1,7 +1,7 @@
 """Control-plane client for draining and resuming audit workers."""
 from __future__ import annotations
 
-import http.client, io, json, math, os, re, time  # noqa: E401
+import http.client, io, json, math, os, re, socket, threading, time  # noqa: E401
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from pathlib import Path
@@ -15,14 +15,11 @@ DEFAULT_REQUEST_TIMEOUT_SECONDS, DEFAULT_WAIT_TIMEOUT_SECONDS, DEFAULT_POLL_INTE
 MAX_TIMEOUT_SECONDS, MAX_REASON_LEN, MAX_REQUESTED_BY_LEN = 86_400.0, 256, 128
 _PRINTABLE_ASCII_RE = re.compile(r"^[ -~]+\Z")
 
-
 class WorkerDrainError(RuntimeError):
     """Raised when a worker drain/resume control-plane operation fails."""
-
     def __init__(self, message: str, *, status_code: int | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
-
 
 def _validate_worker_id(raw: Any) -> str:
     if isinstance(raw, str) and (raw == GLOBAL_DRAIN_TARGET or (worker._WORKER_ID_RE.fullmatch(raw) is not None and ".." not in raw)):
@@ -35,12 +32,10 @@ def _validate_text(raw: Any, *, name: str, max_len: int) -> str:
     return raw
 
 def _validate_timeout(raw: Any, name: str, *, allow_zero: bool, max_value: float | None = None) -> float:
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-        raise WorkerDrainError(f"{name} must be a finite number")
     try:
-        val = float(raw)
+        val = float(raw) if not isinstance(raw, bool) and isinstance(raw, (int, float)) else math.nan
     except OverflowError:
-        raise WorkerDrainError(f"{name} must be a finite number") from None
+        val = math.nan
     if not math.isfinite(val) or (val < 0.0 if allow_zero else val <= 0.0) or (max_value is not None and val > max_value):
         raise WorkerDrainError(f"{name} must be finite and within supported bounds")
     return val
@@ -80,16 +75,13 @@ def _validate_base_url(url: str, *, allow_insecure_localhost: bool) -> str:
 
 def _expected_content_length(resp: Any, *, context: str) -> int | None:
     hdrs = getattr(resp, "headers", None)
-    if hdrs is None or not callable(getattr(hdrs, "get", None)):
-        return None
-    vals = hdrs.get_all("Content-Length") if callable(getattr(hdrs, "get_all", None)) else ([v] if (v := hdrs.get("Content-Length")) is not None else None)
+    vals = hdrs.get_all("Content-Length") if callable(getattr(hdrs, "get_all", None)) else ([v] if callable(getattr(hdrs, "get", None)) and (v := hdrs.get("Content-Length")) is not None else None)
     if not vals:
         return None
     cleaned = [v.strip() for v in vals if isinstance(v, str) and v.strip().isascii() and v.strip().isdigit()]
     if len(cleaned) != len(vals) or len(set(cleaned)) != 1:
         raise WorkerDrainError(f"{context} returned invalid Content-Length")
-    expected = int(cleaned[0])
-    if expected > MAX_RESPONSE_BYTES:
+    if (expected := int(cleaned[0])) > MAX_RESPONSE_BYTES:
         raise WorkerDrainError(f"{context} response exceeded {MAX_RESPONSE_BYTES} bytes")
     return expected
 
@@ -136,17 +128,51 @@ class _DeadlineRawIO(io.RawIOBase):
         try: super().close()  # noqa: E701
         finally: self._raw.close()  # noqa: E701
 
-def _build_deadline_opener(deadline: float, monotonic: Callable[[], float]) -> urlrequest.OpenerDirector:
+def _resolve_addrinfo(host: str, port: int, timeout: float) -> list[Any]:
+    out: list[tuple[bool, Any]] = []
+    def _lookup() -> None:
+        try: out.append((True, socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)))  # noqa: E701
+        except BaseException as exc: out.append((False, exc))  # noqa: E701
+    t = threading.Thread(target=_lookup, daemon=True)
+    t.start(); t.join(timeout)  # noqa: E702
+    if not out: raise TimeoutError("deadline exceeded")  # noqa: E701
+    if not out[0][0]: raise out[0][1]  # noqa: E701
+    return out[0][1]
+
+def _build_deadline_opener(deadline: float, monotonic: Callable[[], float], *, disable_proxies: bool = False) -> urlrequest.OpenerDirector:
+    def _rem(cur: Any) -> float:
+        if (rem := deadline - float(monotonic())) <= 0:
+            raise TimeoutError("deadline exceeded")
+        return min(float(cur), rem) if isinstance(cur, (int, float)) else rem
+    def _connect(self: Any, *, tls: bool) -> None:
+        self.timeout, last_err = _rem(self.timeout), None
+        for af, st, pr, _, sa in _resolve_addrinfo(self.host, self.port, self.timeout):
+            rem = _rem(self.timeout)
+            sock = socket.socket(af, st, pr)
+            try:
+                sock.settimeout(rem)
+                if self.source_address: sock.bind(self.source_address)  # noqa: E701
+                sock.connect(sa); self.sock = sock; break  # noqa: E702
+            except OSError as exc:
+                sock.close()
+                if isinstance(exc, TimeoutError) and float(monotonic()) >= deadline: raise  # noqa: E701
+                last_err = exc
+        else: raise last_err or OSError("getaddrinfo returned no addresses")  # noqa: E701
+        try:
+            if self._tunnel_host: self.sock.settimeout(_rem(self.timeout)); self._tunnel()  # noqa: E701, E702
+            if tls: self.sock.settimeout(_rem(self.timeout)); self.sock = self._context.wrap_socket(self.sock, server_hostname=self._tunnel_host or self.host)  # noqa: E701, E702
+            self.sock.settimeout(_rem(self.timeout))
+        except BaseException:
+            self.close(); raise  # noqa: E702
     class _Resp(http.client.HTTPResponse):
         def __init__(self, sock: Any, *args: Any, **kwargs: Any) -> None:
             super().__init__(sock, *args, **kwargs)
             self.fp = io.BufferedReader(_DeadlineRawIO(self.fp.detach(), sock, deadline, monotonic))
-    http_conn = type("_DeadlineHTTPConn", (http.client.HTTPConnection,), {"response_class": _Resp})
-    https_conn = type("_DeadlineHTTPSConn", (http.client.HTTPSConnection,), {"response_class": _Resp})
+    http_conn = type("_DeadlineHTTPConn", (http.client.HTTPConnection,), {"response_class": _Resp, "connect": lambda self: _connect(self, tls=False)})
+    https_conn = type("_DeadlineHTTPSConn", (http.client.HTTPSConnection,), {"response_class": _Resp, "connect": lambda self: _connect(self, tls=True)})
     http_h = type("_DeadlineHTTPHandler", (urlrequest.HTTPHandler,), {"http_open": lambda self, req: self.do_open(http_conn, req)})
     https_h = type("_DeadlineHTTPSHandler", (urlrequest.HTTPSHandler,), {"https_open": lambda self, req: self.do_open(https_conn, req, context=self._context)})
-    return urlrequest.build_opener(http_h(), https_h(), worker._NoRedirectHandler())
-
+    return urlrequest.build_opener(http_h(), https_h(), worker._NoRedirectHandler(), *([urlrequest.ProxyHandler({})] if disable_proxies else []))
 
 def _control_plane_request(
     control_plane_url: str, token: str, *, method: str, endpoint: str,
@@ -173,9 +199,11 @@ def _control_plane_request(
         err_3xx = [h for c in (301, 302, 303, 307, 308) for h in opener.handle_error.get("http", {}).get(c, ())]
         if not redir or any(not isinstance(h, worker._NoRedirectHandler) for h in (*redir, *err_3xx)):
             raise WorkerDrainError("refusing OpenerDirector without _NoRedirectHandler")
+        if base_url.startswith("http://") and any(isinstance(h, urlrequest.ProxyHandler) and getattr(h, "proxies", None) for h in getattr(opener, "handlers", ())):
+            raise WorkerDrainError("refusing OpenerDirector with HTTP proxies for localhost")
     now = float(_monotonic())
     eff_deadline = now + valid_timeout if _deadline is None else min(now + valid_timeout, _deadline)
-    http_opener = _build_deadline_opener(eff_deadline, _monotonic) if opener is None else opener
+    http_opener = _build_deadline_opener(eff_deadline, _monotonic, disable_proxies=base_url.startswith("http://")) if opener is None else opener
     try:
         open_rem = valid_timeout if _deadline is None else min(valid_timeout, eff_deadline - float(_monotonic()))
         if open_rem <= 0:
@@ -186,10 +214,9 @@ def _control_plane_request(
             status_val = getattr(resp, "status", None)
             if status_val is None and callable(getattr(resp, "getcode", None)):
                 status_val = resp.getcode()
-            if status_val is not None and (isinstance(status_val, bool) or not isinstance(status_val, int)):
+            if status_val is not None and type(status_val) is not int:
                 raise WorkerDrainError(f"{context} returned invalid HTTP status")
-            status = 200 if status_val is None else status_val
-            if status != 200:
+            if (status := 200 if status_val is None else status_val) != 200:
                 raise _http_status_error(context, status)
             raw_resp = _read_response_body(resp, context=context, deadline=eff_deadline, monotonic=_monotonic)
     except WorkerDrainError:
@@ -205,7 +232,6 @@ def _control_plane_request(
         raise WorkerDrainError(f"{context} failed: {type(exc).__name__}") from None
     return _parse_strict_json_dict(raw_resp, context=context)
 
-
 def request_worker_drain(
     control_plane_url: str, token: str, *, worker_id: str = GLOBAL_DRAIN_TARGET, reason: str = "",
     requested_by: str = "operator", timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
@@ -218,9 +244,7 @@ def request_worker_drain(
     resp = _control_plane_request(control_plane_url, token, method="POST", endpoint="/worker/drain", payload={"worker_id": wid, "reason": clean_reason, "requested_by": clean_by}, timeout_seconds=timeout_seconds, allow_insecure_localhost=allow_insecure_localhost, opener=opener)
     in_flight, drained = _non_neg_int(resp.get("in_flight_jobs")), resp.get("drained")
     try:
-        if resp.get("ok") is not True or resp.get("worker_id") != wid or resp.get("draining") is not True or in_flight is None or type(drained) is not bool or drained != (in_flight == 0):
-            raise WorkerDrainError("invalid")
-        if _validate_text(resp.get("reason"), name="reason", max_len=MAX_REASON_LEN) != clean_reason or _validate_text(resp.get("requested_by"), name="requested_by", max_len=MAX_REQUESTED_BY_LEN) != clean_by:
+        if resp.get("ok") is not True or resp.get("worker_id") != wid or resp.get("draining") is not True or in_flight is None or type(drained) is not bool or drained != (in_flight == 0) or resp.get("reason") != clean_reason or resp.get("requested_by") != clean_by:
             raise WorkerDrainError("invalid")
         req_at = _validate_timeout(resp.get("requested_at"), "requested_at", allow_zero=True)
         return {"ok": True, "worker_id": wid, "draining": True, "reason": clean_reason, "requested_at": req_at, "requested_by": clean_by, "in_flight_jobs": in_flight, "drained": drained}
@@ -239,6 +263,18 @@ def request_worker_resume(
         raise WorkerDrainError("control-plane POST /worker/resume returned invalid response payload")
     return {"ok": True, "worker_id": wid, "draining": resp["draining"], "in_flight_jobs": in_flight}
 
+def _parse_status_snapshot(payload: Any) -> tuple[dict[str, tuple[str, str, float]], dict[str, tuple[int, bool, bool]], int, bool, bool, bool, int] | None:
+    if not isinstance(payload, Mapping) or payload.get("schema") != WORKER_STATUS_SCHEMA:
+        return None
+    markers, workers, g_inf = _drain_markers(payload.get("draining_workers")), _parse_workers(payload.get("workers")), _non_neg_int(payload.get("in_flight_jobs"))
+    top_dr, glob_dr, top_dn = payload.get("draining"), payload.get("global_draining"), payload.get("drained")
+    if markers is None or workers is None or g_inf is None or type(top_dr) is not bool or type(glob_dr) is not bool or type(top_dn) is not bool:
+        return None
+    known_inf = sum(inf for inf, _, _ in workers.values())
+    if known_inf > g_inf or top_dr != bool(markers) or glob_dr != (GLOBAL_DRAIN_TARGET in markers) or top_dn != (glob_dr and g_inf == 0) or any(w_dr != (glob_dr or w_id in markers) for w_id, (_, w_dr, _) in workers.items()):
+        return None
+    return markers, workers, g_inf, top_dr, glob_dr, top_dn, known_inf
+
 def fetch_worker_status(
     control_plane_url: str, token: str, *, timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
     allow_insecure_localhost: bool = False, opener: Any = None,
@@ -246,7 +282,7 @@ def fetch_worker_status(
 ) -> dict[str, Any]:
     """Fetch and validate GET /worker/status."""
     resp = _control_plane_request(control_plane_url, token, method="GET", endpoint="/worker/status", timeout_seconds=timeout_seconds, allow_insecure_localhost=allow_insecure_localhost, opener=opener, _deadline=_deadline, _monotonic=_monotonic)
-    if resp.get("schema") != WORKER_STATUS_SCHEMA or _parse_workers(resp.get("workers")) is None or _drain_markers(resp.get("draining_workers")) is None or type(resp.get("draining")) is not bool or type(resp.get("global_draining")) is not bool or _non_neg_int(resp.get("in_flight_jobs")) is None or type(resp.get("drained")) is not bool:
+    if _parse_status_snapshot(resp) is None:
         raise WorkerDrainError("control-plane GET /worker/status returned invalid response payload")
     return resp
 
@@ -259,14 +295,12 @@ def _drain_markers(raw: Any) -> dict[str, tuple[str, str, float]] | None:
             return None
         try:
             mid = _validate_worker_id(item.get("worker_id"))
-            reason = _validate_text(item.get("reason"), name="reason", max_len=MAX_REASON_LEN)
-            by = _validate_text(item.get("requested_by"), name="requested_by", max_len=MAX_REQUESTED_BY_LEN)
-            at = _validate_timeout(item.get("requested_at"), "requested_at", allow_zero=True)
+            val = (_validate_text(item.get("reason"), name="reason", max_len=MAX_REASON_LEN), _validate_text(item.get("requested_by"), name="requested_by", max_len=MAX_REQUESTED_BY_LEN), _validate_timeout(item.get("requested_at"), "requested_at", allow_zero=True))
         except WorkerDrainError:
             return None
         if mid in out:
             return None
-        out[mid] = (reason, by, at)
+        out[mid] = val
     return out
 
 def _marker_matches(marker: tuple[str, str, float], expected: Mapping[str, Any]) -> bool:
@@ -285,31 +319,19 @@ def _parse_workers(raw: Any) -> dict[str, tuple[int, bool, bool]] | None:
         out[wid] = (inf, dr, dn)
     return out
 
-
 def is_target_drained(status_payload: Mapping[str, Any], *, worker_id: str = GLOBAL_DRAIN_TARGET) -> tuple[bool, int]:
     """Return (drained, in_flight_jobs) for '*' or a specific worker_id, failing closed."""
     wid = _validate_worker_id(worker_id)
-    if not isinstance(status_payload, Mapping) or status_payload.get("schema") != WORKER_STATUS_SCHEMA:
+    if (parsed := _parse_status_snapshot(status_payload)) is None:
         return False, 0
-    markers, workers = _drain_markers(status_payload.get("draining_workers")), _parse_workers(status_payload.get("workers"))
-    g_inf = _non_neg_int(status_payload.get("in_flight_jobs"))
-    top_dr, glob_dr, top_dn = status_payload.get("draining"), status_payload.get("global_draining"), status_payload.get("drained")
-    if markers is None or workers is None or g_inf is None or type(top_dr) is not bool or type(glob_dr) is not bool or type(top_dn) is not bool:
-        return False, 0
-    known_inf = sum(inf for inf, _, _ in workers.values())
-    if known_inf > g_inf:
-        return False, known_inf
+    markers, workers, g_inf, top_dr, glob_dr, top_dn, known_inf = parsed
     if wid == GLOBAL_DRAIN_TARGET:
-        w_vals = list(workers.values())
-        ok = top_dr and glob_dr and top_dn and g_inf == 0 and GLOBAL_DRAIN_TARGET in markers and all(inf == 0 and dr and dn for inf, dr, dn in w_vals)
-        return ok, max([g_inf, *(inf for inf, _, _ in w_vals)])
+        return (top_dr and glob_dr and top_dn and g_inf == 0), g_inf
     marked = wid in markers or (GLOBAL_DRAIN_TARGET in markers and glob_dr)
     if wid in workers:
         w_inf, w_dr, w_dn = workers[wid]
         return (top_dr and w_dr and w_dn and w_inf == 0 and marked), w_inf
-    unaccounted = g_inf - known_inf
-    return (top_dr and marked and unaccounted == 0), unaccounted
-
+    return (top_dr and marked and g_inf == known_inf), g_inf - known_inf
 
 def drain_and_wait(
     control_plane_url: str, token: str, *, worker_id: str = GLOBAL_DRAIN_TARGET, reason: str = "",
@@ -324,20 +346,15 @@ def drain_and_wait(
     wait_timeout = _validate_timeout(timeout_seconds, "timeout_seconds", allow_zero=True, max_value=MAX_TIMEOUT_SECONDS)
     poll_interval = _validate_timeout(poll_interval_seconds, "poll_interval_seconds", allow_zero=False, max_value=MAX_TIMEOUT_SECONDS)
     req_timeout = _validate_timeout(request_timeout_seconds, "request_timeout_seconds", allow_zero=False, max_value=MAX_TIMEOUT_SECONDS)
-    drain_resp = request_worker_drain(
-        control_plane_url, token, worker_id=worker_id, reason=reason, requested_by=requested_by,
-        timeout_seconds=req_timeout, allow_insecure_localhost=allow_insecure_localhost, opener=opener,
-    )
+    drain_resp = request_worker_drain(control_plane_url, token, worker_id=worker_id, reason=reason, requested_by=requested_by, timeout_seconds=req_timeout, allow_insecure_localhost=allow_insecure_localhost, opener=opener)
     wid = drain_resp["worker_id"]
     base: dict[str, Any] = {**drain_resp, "waited": False, "polls": 0, "elapsed_seconds": 0.0}
     if not wait or drain_resp["drained"]:
         return base
     started, polls, remaining = float(monotonic()), 0, int(drain_resp["in_flight_jobs"])
     deadline = started + wait_timeout
-
     def _timeout_err() -> WorkerDrainError:
         return WorkerDrainError(f"timed out after {wait_timeout:g}s waiting for worker drain ({wid}); {remaining} in-flight job(s) remaining")
-
     while True:
         if (rem := deadline - float(monotonic())) <= 0:
             raise _timeout_err()
@@ -355,14 +372,12 @@ def drain_and_wait(
             raise _timeout_err()
         sleep(min(poll_interval, rem_sleep))
 
-
 def resolve_drain_connection(
     *, control_plane_url: str | None = None, env_file: str | Path | None = None,
     env: Mapping[str, str] | None = None, home: Path | None = None, allow_insecure_localhost: bool = False,
 ) -> tuple[str, str]:
     """Resolve (control_plane_url, worker_token) from worker.env, env vars, or fleet.json."""
     from . import worker_service
-
     if control_plane_url is not None and (not isinstance(control_plane_url, str) or not control_plane_url.strip()):
         raise WorkerDrainError("control-plane URL must be a valid non-empty URL")
     eff_env = os.environ if env is None else env
@@ -377,11 +392,9 @@ def resolve_drain_connection(
             parsed_env = {worker.WORKER_TOKEN_ENV_KEY: worker._validate_secret_token(raw_env_token, worker.WORKER_TOKEN_ENV_KEY)}
         else:
             raise WorkerDrainError(f"missing required {worker.WORKER_TOKEN_ENV_KEY} in {target_env} or environment")
-        resolved_url = worker_service._resolve_control_plane_url(
-            control_plane_url, existing_env=parsed_env, env=eff_env, home=base_home, allow_insecure_localhost=allow_insecure_localhost,
-        )
+        resolved_url = worker_service._resolve_control_plane_url(control_plane_url, existing_env=parsed_env, env=eff_env, home=base_home, allow_insecure_localhost=allow_insecure_localhost)
     except (worker.WorkerError, worker_service.WorkerServiceError, ValueError) as exc:
         raise WorkerDrainError(worker._redact_secret(str(exc), raw_env_token, parsed_env.get(worker.WORKER_TOKEN_ENV_KEY))) from None
     if resolved_url is None:
-        raise WorkerDrainError("control-plane URL is required (pass --control-plane-url or set CODE_MOWER_CLOUD_GATE_URL)")
+        raise WorkerDrainError("control-plane URL is required (pass control_plane_url or set CODE_MOWER_CLOUD_GATE_URL)")
     return _validate_base_url(resolved_url, allow_insecure_localhost=allow_insecure_localhost), parsed_env[worker.WORKER_TOKEN_ENV_KEY]

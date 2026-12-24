@@ -1,8 +1,7 @@
 """Offline unit tests for control-plane worker drain/resume client."""
 from __future__ import annotations
 
-import http.client, io, json, math, os, socket, sys, tempfile, unittest  # noqa: E401
-from contextlib import suppress
+import http.client, io, json, math, os, socket, sys, tempfile, threading, time, unittest  # noqa: E401
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -14,7 +13,6 @@ if str(p := Path(__file__).resolve().parents[1] / "src") not in sys.path:
 from code_mower import worker, worker_drain  # noqa: E402
 
 TOKEN, BASE_URL = "cmw-drain-tok-1", "https://gate.example.com"
-
 
 class _FakeResp:
     def __init__(self, body: bytes | dict[str, Any], status: int = 200, *, on_read: Any = None, headers: dict[str, str] | None = None) -> None:
@@ -40,13 +38,9 @@ def _marker(wid: str = "*", *, reason: str = "", by: str = "operator", at: float
 def _drain_resp(wid: str = "*", *, in_flight: int = 0, reason: str = "", by: str = "operator", at: float = 10.0) -> _FakeResp:
     return _FakeResp({"ok": True, "draining": True, "in_flight_jobs": in_flight, "drained": in_flight == 0, **_marker(wid, reason=reason, by=by, at=at)})
 
-def _status(
-    *, global_draining: bool = True, in_flight: int = 0, drained: bool = True,
-    workers: list[dict[str, Any]] | None = None, draining_workers: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
+def _status(*, global_draining: bool = True, in_flight: int = 0, drained: bool = True, workers: list[dict[str, Any]] | None = None, draining_workers: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     dw = [_marker("*")] if draining_workers is None and global_draining else (draining_workers or [])
     return {"schema": worker_drain.WORKER_STATUS_SCHEMA, "workers": [] if workers is None else workers, "draining": bool(dw or global_draining), "global_draining": global_draining, "draining_workers": dw, "in_flight_jobs": in_flight, "drained": drained}
-
 
 class WorkerDrainClientTests(unittest.TestCase):
     def test_drain_immediate_no_wait_and_wire_headers(self) -> None:
@@ -93,6 +87,17 @@ class WorkerDrainClientTests(unittest.TestCase):
         with self.assertRaisesRegex(worker_drain.WorkerDrainError, r"timed out after 0s.*1 in-flight"):
             worker_drain.drain_and_wait(BASE_URL, TOKEN, timeout_seconds=0.0, opener=_StubOpener([_drain_resp(in_flight=1)]), sleep=lambda _s: self.fail("should not sleep"))
         self.assertRaisesRegex(worker_drain.WorkerDrainError, r"timed out", worker_drain.fetch_worker_status, BASE_URL, TOKEN, opener=mock.Mock(open=lambda *_a, **_kw: self.fail("should not open past deadline")), _deadline=1.0, _monotonic=iter([0.5, 1.5]).__next__)
+        conn_opener = worker_drain._build_deadline_opener(1.0, iter([2.0]).__next__)
+        self.assertRaisesRegex(urlerror.URLError, "deadline exceeded", conn_opener.open, urlrequest.Request("http://127.0.0.1:9/worker/status"), timeout=5.0)
+        mt, retry_opener = [0.0], worker_drain._build_deadline_opener(1.0, lambda: mt[0])
+        with mock.patch("socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 9)), (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 10))]), mock.patch("socket.socket") as sock_cls:
+            sock_cls.return_value.connect.side_effect = lambda _sa: (mt.__setitem__(0, 2.0), (_ for _ in ()).throw(OSError("refused")))
+            self.assertRaisesRegex(urlerror.URLError, "deadline exceeded", retry_opener.open, urlrequest.Request("http://127.0.0.1:9/worker/status"), timeout=5.0)
+            self.assertEqual(sock_cls.return_value.connect.call_count, 1)
+        gate = threading.Event()
+        with mock.patch("socket.getaddrinfo", side_effect=lambda *_a: gate.wait(5.0)):
+            self.assertRaisesRegex(urlerror.URLError, "deadline exceeded", worker_drain._build_deadline_opener(time.monotonic() + 0.05, time.monotonic).open, urlrequest.Request("http://127.0.0.1:9/worker/status"), timeout=5.0)
+        gate.set()
         s1, s2 = socket.socketpair()
         with s1, s2:
             s2.sendall(b"HTTP/1.1 200 OK\r\nX-A: 1\r\n")
@@ -115,50 +120,45 @@ class WorkerDrainClientTests(unittest.TestCase):
         self.assertEqual(worker_drain.request_worker_resume(BASE_URL, TOKEN, worker_id="mac-mini-1", opener=opener)["draining"], False)
         self.assertEqual(worker_drain.request_worker_resume(BASE_URL, TOKEN, worker_id="mac-mini-1", opener=opener)["draining"], True)
         self.assertRaisesRegex(worker_drain.WorkerDrainError, "invalid response payload", worker_drain.request_worker_resume, BASE_URL, TOKEN, worker_id="*", opener=_StubOpener([_FakeResp({"ok": True, "worker_id": "*", "draining": True, "in_flight_jobs": 0})]))
-
         self.assertEqual(worker_drain.is_target_drained(_status(global_draining=False, in_flight=0, drained=False, workers=[], draining_workers=[_marker("w-new")]), worker_id="w-new"), (True, 0))
         self.assertEqual(worker_drain.is_target_drained(_status(global_draining=False, in_flight=1, drained=False, workers=[], draining_workers=[_marker("w-new")]), worker_id="w-new"), (False, 1))
         other_busy, w_ok = {"worker_id": "w-other", "draining": False, "in_flight_jobs": 2, "drained": False}, {"worker_id": "w1", "draining": True, "in_flight_jobs": 0, "drained": True}
         self.assertEqual(worker_drain.is_target_drained(_status(global_draining=False, in_flight=2, drained=False, workers=[other_busy], draining_workers=[_marker("w-new")]), worker_id="w-new"), (True, 0))
         self.assertEqual(worker_drain.is_target_drained(_status(global_draining=False, in_flight=3, drained=False, workers=[other_busy], draining_workers=[_marker("w-new")]), worker_id="w-new"), (False, 1))
-        self.assertEqual(worker_drain.is_target_drained(_status(global_draining=False, in_flight=1, drained=False, workers=[other_busy], draining_workers=[_marker("w-new")]), worker_id="w-new"), (False, 2))
-        self.assertEqual(worker_drain.is_target_drained(_status(global_draining=False, in_flight=1, drained=False, workers=[w_ok, other_busy], draining_workers=[_marker("w1")]), worker_id="w1"), (False, 2))
+        self.assertEqual(worker_drain.is_target_drained(_status(global_draining=False, in_flight=1, drained=False, workers=[other_busy], draining_workers=[_marker("w-new")]), worker_id="w-new"), (False, 0))
+        self.assertEqual(worker_drain.is_target_drained(_status(global_draining=False, in_flight=1, drained=False, workers=[w_ok, other_busy], draining_workers=[_marker("w1")]), worker_id="w1"), (False, 0))
+        st_g, st_w = _status(in_flight=0, drained=True), _status(global_draining=False, in_flight=0, drained=False, workers=[w_ok], draining_workers=[_marker("w1")])
         for bad_payload, target in (
-            ("not-a-dict", "*"), ({"global_draining": True, "drained": True, "in_flight_jobs": True}, "*"),
-            ({"global_draining": "yes", "drained": True, "in_flight_jobs": 0}, "*"), ({"schema": "wrong.v1", "global_draining": True, "drained": True, "in_flight_jobs": 0}, "*"),
-            ({"global_draining": True, "drained": True, "in_flight_jobs": 0}, "*"),
-            ({**_status(in_flight=0, drained=True), "draining": False}, "*"),
-            ({**_status(in_flight=0, drained=True), "draining_workers": []}, "*"),
-            ({**_status(in_flight=0, drained=True), "workers": [{"worker_id": "w1", "in_flight_jobs": 1, "draining": True, "drained": False}]}, "*"),
-            ({**_status(in_flight=0, drained=True), "workers": [{"worker_id": "w1"}]}, "*"),
-            ({**_status(global_draining=False, in_flight=0, drained=False), "workers": "bad"}, "w1"),
-            (_status(global_draining=False, in_flight=0, drained=False, workers=[{"worker_id": "other"}], draining_workers=[_marker("w1")]), "w1"),
-            (_status(global_draining=False, in_flight=0, drained=False, workers=[], draining_workers=[{"worker_id": ["unhashable"]}]), "w1"),
-            (_status(global_draining=False, in_flight=0, drained=False, workers=[{**w_ok, "draining": False}], draining_workers=[_marker("w1")]), "w1"),
-            (_status(global_draining=False, in_flight=0, drained=False, workers=[{**w_ok, "drained": False}], draining_workers=[_marker("w1")]), "w1"),
-            (_status(global_draining=False, in_flight=0, drained=False, workers=[w_ok], draining_workers=[]), "w1"),
-            (_status(global_draining=False, in_flight=0, drained=False, workers=[w_ok, w_ok], draining_workers=[_marker("w1")]), "w1"),
+            ("not-a-dict", "*"), ({"global_draining": True, "drained": True, "in_flight_jobs": True}, "*"), ({"global_draining": True, "drained": True, "in_flight_jobs": 0}, "*"),
+            ({**st_g, "schema": "wrong.v1"}, "*"), ({**st_g, "draining": False}, "*"), ({**st_g, "draining_workers": []}, "*"),
+            ({**st_g, "workers": [{"worker_id": "w1", "in_flight_jobs": 1, "draining": True, "drained": False}]}, "*"), ({**st_g, "workers": [{"worker_id": "w1"}]}, "*"),
+            ({**st_w, "drained": True}, "w1"), ({**st_w, "workers": "bad"}, "w1"), ({**st_w, "workers": [{"worker_id": "other"}]}, "w1"),
+            ({**st_w, "draining_workers": [{"worker_id": ["unhashable"]}]}, "w1"), ({**st_w, "workers": [{**w_ok, "draining": False}]}, "w1"),
+            ({**st_w, "workers": [{**w_ok, "drained": False}]}, "w1"), ({**st_w, "draining_workers": []}, "w1"), ({**st_w, "workers": [w_ok, w_ok]}, "w1"),
         ):
             self.assertFalse(worker_drain.is_target_drained(bad_payload, worker_id=target)[0])  # type: ignore[arg-type]
+            if isinstance(bad_payload, dict):
+                self.assertRaisesRegex(worker_drain.WorkerDrainError, "invalid response payload", worker_drain.fetch_worker_status, BASE_URL, TOKEN, opener=_StubOpener([_FakeResp(bad_payload)]))
 
     def test_security_redirects_https_json_limits_validation_and_redaction(self) -> None:
         self.assertGreaterEqual(worker_drain.MAX_RESPONSE_BYTES, 1_048_576)
         self.assertRaisesRegex(worker_drain.WorkerDrainError, "_NoRedirectHandler", worker_drain.request_worker_drain, BASE_URL, TOKEN, opener=urlrequest.build_opener())
+        self.assertRaisesRegex(worker_drain.WorkerDrainError, "HTTP proxies", worker_drain.request_worker_drain, "http://127.0.0.1:8080", TOKEN, allow_insecure_localhost=True, opener=urlrequest.build_opener(urlrequest.ProxyHandler({"http": "http://proxy.invalid:8080"}), worker._NoRedirectHandler()))
+        with mock.patch.dict(os.environ, {"HTTP_PROXY": "http://proxy.invalid:8080"}):
+            self.assertFalse(any(isinstance(h, urlrequest.ProxyHandler) for h in worker_drain._build_deadline_opener(1.0, lambda: 0.0, disable_proxies=True).handlers))
         self.assertRaisesRegex(worker_drain.WorkerDrainError, "incomplete response body", worker_drain.request_worker_drain, BASE_URL, TOKEN, opener=_StubOpener([_FakeResp(_drain_resp()._bio.getvalue(), headers={"Content-Length": "999"})]))
         for err in (worker.WorkerControlPlaneError("redirect", status_code=302), urlerror.HTTPError(f"{BASE_URL}/worker/drain", 302, f"Found {TOKEN}", {}, io.BytesIO(b"")), _FakeResp(b"{}", status=302)):
             with self.assertRaisesRegex(worker_drain.WorkerDrainError, "redirect") as ctx:
                 worker_drain.request_worker_drain(BASE_URL, TOKEN, opener=_StubOpener([err]))
             self.assertNotIn(TOKEN, str(ctx.exception))
-
         for bad_url in ("http://gate.example.com", "http://127.0.0.1:8080", f"{BASE_URL}?", f"{BASE_URL}#"):
             self.assertRaises(worker_drain.WorkerDrainError, worker_drain.request_worker_drain, bad_url, TOKEN)
         self.assertTrue(worker_drain.request_worker_resume("http://127.0.0.1:8080", TOKEN, allow_insecure_localhost=True, opener=_StubOpener([_FakeResp({"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0})]))["ok"])
+        ok_d = {"ok": True, "draining": True, "in_flight_jobs": 0, "drained": True, **_marker("*")}
         for bad_body in (
             b"x" * (worker_drain.MAX_RESPONSE_BYTES + 1), b"not-json", b"[1, 2]", b'{"ok": true, "ok": false}', b'{"ok": true, "in_flight_jobs": NaN}',
-            json.dumps({"ok": True, "draining": True, "in_flight_jobs": 1, "drained": True, **_marker("*")}).encode(),
-            json.dumps({"ok": True, "draining": True, "in_flight_jobs": 0, "drained": True, **_marker("*", reason="bad\nline")}).encode(),
-            json.dumps({"ok": True, "draining": True, "in_flight_jobs": 0, "drained": True, **_marker("*", by="other-op")}).encode(),
-            json.dumps({"ok": True, "draining": True, "in_flight_jobs": 0, "drained": True, **_marker("*"), "requested_at": True}).encode(),
+            json.dumps({**ok_d, "in_flight_jobs": 1}).encode(), json.dumps({**ok_d, "reason": "bad\nline"}).encode(),
+            json.dumps({**ok_d, "requested_by": "other-op"}).encode(), json.dumps({**ok_d, "requested_at": True}).encode(),
             f'{{"ok":true,"worker_id":"*","draining":true,"reason":"","requested_at":{"9" * 400},"requested_by":"operator","in_flight_jobs":0,"drained":true}}'.encode(),
         ):
             self.assertRaises(worker_drain.WorkerDrainError, worker_drain.request_worker_drain, BASE_URL, TOKEN, opener=_StubOpener([_FakeResp(bad_body)]))
@@ -184,10 +184,7 @@ class WorkerDrainClientTests(unittest.TestCase):
             self.assertEqual(worker_drain.resolve_drain_connection(env={}, home=home), (BASE_URL, TOKEN))
             self.assertRaises(worker_drain.WorkerDrainError, worker_drain.resolve_drain_connection, control_plane_url="https://[invalid", env_file=env_path, env={}, home=home)
             self.assertRaises(worker_drain.WorkerDrainError, worker_drain.resolve_drain_connection, control_plane_url="   ", env_file=env_path, env={}, home=home)
-            with suppress(OSError):
-                os.chmod(env_path, 0o644)
+            os.chmod(env_path, 0o644)
             self.assertRaisesRegex(worker_drain.WorkerDrainError, "unsafe owner/mode", worker_drain.resolve_drain_connection, env_file=env_path, env={}, home=home)
 
-
-if __name__ == "__main__":
-    unittest.main()
+if __name__ == "__main__": unittest.main()  # noqa: E701
