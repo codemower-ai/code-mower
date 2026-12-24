@@ -168,21 +168,19 @@ def _control_plane_request(
     req = urlrequest.Request(f"{base_url}{endpoint}", data=raw_body, method=method, headers=headers)
     req.add_unredirected_header("Authorization", f"Bearer {clean_token}")
     context = f"control-plane {method} {endpoint}"
+    if opener is not None and isinstance(opener, urlrequest.OpenerDirector):
+        redir = [h for h in getattr(opener, "handlers", ()) if isinstance(h, urlrequest.HTTPRedirectHandler)]
+        err_3xx = [h for c in (301, 302, 303, 307, 308) for h in opener.handle_error.get("http", {}).get(c, ())]
+        if not redir or any(not isinstance(h, worker._NoRedirectHandler) for h in (*redir, *err_3xx)):
+            raise WorkerDrainError("refusing OpenerDirector without _NoRedirectHandler")
     now = float(_monotonic())
     eff_deadline = now + valid_timeout if _deadline is None else min(now + valid_timeout, _deadline)
-    if opener is None:
-        http_opener = _build_deadline_opener(eff_deadline, _monotonic)
-    else:
-        if isinstance(opener, urlrequest.OpenerDirector):
-            redir = [h for h in getattr(opener, "handlers", ()) if isinstance(h, urlrequest.HTTPRedirectHandler)]
-            err_3xx = [h for c in (301, 302, 303, 307, 308) for h in opener.handle_error.get("http", {}).get(c, ())]
-            if not redir or any(not isinstance(h, worker._NoRedirectHandler) for h in (*redir, *err_3xx)):
-                raise WorkerDrainError("refusing OpenerDirector without _NoRedirectHandler")
-        http_opener = opener
+    http_opener = _build_deadline_opener(eff_deadline, _monotonic) if opener is None else opener
     try:
-        if (open_rem := eff_deadline - now) <= 0:
+        open_rem = valid_timeout if _deadline is None else min(valid_timeout, eff_deadline - float(_monotonic()))
+        if open_rem <= 0:
             raise WorkerDrainError(f"{context} timed out")
-        with http_opener.open(req, timeout=min(valid_timeout, open_rem)) as resp:
+        with http_opener.open(req, timeout=open_rem) as resp:
             if float(_monotonic()) > eff_deadline:
                 raise WorkerDrainError(f"{context} timed out")
             status_val = getattr(resp, "status", None)
@@ -298,6 +296,9 @@ def is_target_drained(status_payload: Mapping[str, Any], *, worker_id: str = GLO
     top_dr, glob_dr, top_dn = status_payload.get("draining"), status_payload.get("global_draining"), status_payload.get("drained")
     if markers is None or workers is None or g_inf is None or type(top_dr) is not bool or type(glob_dr) is not bool or type(top_dn) is not bool:
         return False, 0
+    known_inf = sum(inf for inf, _, _ in workers.values())
+    if known_inf > g_inf:
+        return False, known_inf
     if wid == GLOBAL_DRAIN_TARGET:
         w_vals = list(workers.values())
         ok = top_dr and glob_dr and top_dn and g_inf == 0 and GLOBAL_DRAIN_TARGET in markers and all(inf == 0 and dr and dn for inf, dr, dn in w_vals)
@@ -306,9 +307,6 @@ def is_target_drained(status_payload: Mapping[str, Any], *, worker_id: str = GLO
     if wid in workers:
         w_inf, w_dr, w_dn = workers[wid]
         return (top_dr and w_dr and w_dn and w_inf == 0 and marked), w_inf
-    known_inf = sum(inf for inf, _, _ in workers.values())
-    if known_inf > g_inf:
-        return False, g_inf
     unaccounted = g_inf - known_inf
     return (top_dr and marked and unaccounted == 0), unaccounted
 
