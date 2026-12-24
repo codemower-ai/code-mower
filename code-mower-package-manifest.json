@@ -1799,6 +1799,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/effort_tier.py",
+      "target": "src/code_mower/effort_tier.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/execution_sandbox.py",
       "target": "src/code_mower/execution_sandbox.py"
     },

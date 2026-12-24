@@ -41,7 +41,7 @@ ALLOWED_LANE_TYPES = {"audit", "review"}
 ALLOWED_DRIVERS = {"local_cli", "manual", "hosted_bridge", "saas_event", "api_model"}
 ALLOWED_EVENTS = {"issue_comment", "pull_request_review", "check_run"}
 ALLOWED_SPEND_POLICIES = {"none", "local", "included", "paid"}
-ALLOWED_AUDIT_KEYS = {"budget_usd", "max_diff_bytes", "max_diff_hard_limit_bytes", "max_pr_lines", "policy_profile", "blocker_severities", "docs_only_severities", "p2_round_limit", "p2_limit_require_owner", "p2_followup_issue", "protected_paths"}
+ALLOWED_AUDIT_KEYS = {"budget_usd", "max_diff_bytes", "max_diff_hard_limit_bytes", "max_pr_lines", "policy_profile", "blocker_severities", "docs_only_severities", "effort", "p2_round_limit", "p2_limit_require_owner", "p2_followup_issue", "protected_paths"}
 DEFAULT_P2_ROUND_LIMIT, DEFAULT_P2_LIMIT_REQUIRE_OWNER, DEFAULT_P2_FOLLOWUP_ISSUE = 6, False, "auto"
 DEFAULT_PROTECTED_PATHS: tuple[str, ...] = (".github/workflows/", "code-mower.yml", "CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS", ".code-mower/")
 _POSITIVE_INT_STR_RE = re.compile(r"^[1-9][0-9]*$")
@@ -143,6 +143,11 @@ def _import_policy_spec() -> Any:
     from . import policy_spec; return policy_spec  # noqa: E702
 
 
+def _import_effort_tier() -> Any:
+    if __package__ in {None, "", "tools"}: import effort_tier; return effort_tier  # type: ignore  # noqa: E701, E702
+    from . import effort_tier; return effort_tier  # noqa: E702
+
+
 def _assert_v1_or_omitted_version(raw: Mapping[str, Any]) -> None:
     if "version" in raw and (type(raw["version"]) not in {int, str} or raw["version"] not in {1, "1"}): raise ConfigError("unsupported config version; expected 1 or 2")  # noqa: E701
 
@@ -238,6 +243,17 @@ def configured_docs_only_severities(
         raise ValueError("audit must be a mapping")
     base = blocking_severities if blocking_severities is not None else effective_blocker_severities_from_config(config, include_path_escalations=False)
     return parse_docs_only_severities(raw_audit["docs_only_severities"], blocking_severities=base, field_name="audit.docs_only_severities")
+
+
+def configured_audit_effort(config: Mapping[str, Any]) -> str | None:
+    if not isinstance(config, Mapping):
+        raise ValueError("config must be a mapping")
+    raw_audit = config.get("audit")
+    if raw_audit is None or (isinstance(raw_audit, Mapping) and "effort" not in raw_audit):
+        return None
+    if not isinstance(raw_audit, Mapping):
+        raise ValueError("audit must be a mapping")
+    return _import_effort_tier().parse_audit_effort(raw_audit["effort"], field_name="audit.effort")
 
 
 _DOCS_ONLY_ROOT_FILES = frozenset({"LICENSE", "NOTICE"})
@@ -1306,6 +1322,11 @@ def validate_config(config: Mapping[str, Any]) -> list[ConfigIssue]:
                 configured_docs_only_severities({"audit": audit_map})
             except ValueError as exc:
                 issues.append(ConfigIssue("audit.docs_only_severities", str(exc)))
+        if "effort" in audit_map:
+            try:
+                configured_audit_effort({"audit": audit_map})
+            except ValueError as exc:
+                issues.append(ConfigIssue("audit.effort", str(exc)))
         for key, parser in (
             ("p2_round_limit", parse_p2_round_limit),
             ("p2_limit_require_owner", parse_p2_limit_require_owner),
