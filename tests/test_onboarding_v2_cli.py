@@ -68,6 +68,7 @@ class OnboardingCliTests(unittest.TestCase):
         (parent / "repo").mkdir()
         self.enterContext(chdir(parent / "repo"))
         self.policy = Path(policy_spec.POLICY_SPEC_PATH)
+        self.security_md = Path("docs/SECURITY.md")
         self.workflows = Path(".github/workflows")
 
     def invoke(self, *args, code=0):
@@ -100,10 +101,11 @@ class OnboardingCliTests(unittest.TestCase):
 
     def test_v2_policy_only(self):
         result = self.invoke("init", "--v2", "--preset", "team", "--apply")
-        self.assertEqual(result["written_files"], [str(self.policy)])
+        self.assertEqual(result["written_files"], [str(self.policy), str(self.security_md)])
+        self.assertEqual(result["security_md_status"], "written")
         self.assertEqual(policy_spec.load_policy_spec(self.policy).preset, "team")
         self.assertLessEqual(len(self.policy.read_text().splitlines()), 18)
-        self.assertEqual([p for p in Path().rglob("*") if p.is_file()], [self.policy])
+        self.assertCountEqual([p for p in Path().rglob("*") if p.is_file()], [self.policy, self.security_md])
         self.policy.write_text("custom policy")
         self.assertIn("refusing to overwrite", self.invoke("init", "--v2", "--apply", code=1))
         self.invoke("init", "--v2", "--apply", "--output-dir", ".code-mower.generated")
@@ -131,7 +133,8 @@ class OnboardingCliTests(unittest.TestCase):
     def test_preset_defaults_to_zero_workflow_and_rejects_legacy_flags(self):
         result = self.invoke("init", "--preset", "solo", "--apply")
         self.assertEqual(result["workflow_mode"], "zero_workflow")
-        self.assertEqual(result["written_files"], [str(self.policy)])
+        self.assertEqual(result["written_files"], [str(self.policy), str(self.security_md)])
+        self.assertEqual(result["security_md_status"], "written")
         self.assertEqual(policy_spec.load_policy_spec(self.policy).preset, "solo")
         self.assertFalse((self.workflows / "code-mower.yml").exists())
         for removed_flag in ("--legacy-v1", "--easy", "--thin", "--builders"):
@@ -350,8 +353,9 @@ class OnboardingCliTests(unittest.TestCase):
 
         applied = self.invoke("init", "--apply")
         self.assertEqual((applied["mode"], applied["workflow_mode"]), ("apply", "zero_workflow"))
-        self.assertEqual(applied["written_files"], [str(self.policy)])
-        self.assertEqual([p for p in Path().rglob("*") if p.is_file()], [self.policy])
+        self.assertEqual(applied["written_files"], [str(self.policy), str(self.security_md)])
+        self.assertEqual(applied["security_md_status"], "written")
+        self.assertCountEqual([p for p in Path().rglob("*") if p.is_file()], [self.policy, self.security_md])
         self.assertEqual(policy_spec.load_policy_spec(self.policy).preset, "team")
         self.assertIn("Run code-mower smoke", applied["next_steps"])
         self.assertIn("choose either", self.invoke("init", "--dry-run", "--apply", code=1))

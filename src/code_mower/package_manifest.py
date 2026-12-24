@@ -425,6 +425,7 @@ PACKAGE_FILES = (
     ("src/code_mower/init.py", "src/code_mower/init.py", "core"),
     ("src/code_mower/integration_plugins.py", "src/code_mower/integration_plugins.py", "core"),
     ("src/code_mower/onboarding_v2.py", "src/code_mower/onboarding_v2.py", "core"),
+    ("src/code_mower/security_templates.py", "src/code_mower/security_templates.py", "core"),
     ("src/code_mower/runners.py", "src/code_mower/runners.py", "core"),
     ("src/code_mower/worker.py", "src/code_mower/worker.py", "core"),
     ("src/code_mower/app_create.py", "src/code_mower/app_create.py", "core"),

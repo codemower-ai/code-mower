@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import shutil
+import stat
 import subprocess
 import sys
 from collections.abc import Callable
@@ -10,7 +12,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from . import policy_spec
+from . import policy_spec, security_templates
 from .policy_profiles import POLICY_PROFILE_NAMES, POLICY_PROFILES, resolve_policy_profile
 
 ZERO_WORKFLOW_OBSOLETE_WORKFLOWS: frozenset[str] = frozenset({
@@ -38,6 +40,7 @@ class RepoEnvironment:
     has_policy_yml: bool
     legacy_workflows: tuple[str, ...]
     thin_workflows: tuple[str, ...] = ()
+    has_security_md: bool = False
 
     @property
     def has_legacy_workflows(self) -> bool:
@@ -45,6 +48,25 @@ class RepoEnvironment:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _is_regular_non_symlink_file(root: Path, rel_path: str) -> bool:
+    """Return True iff `rel_path` under `root` resolves to a regular file with no symlink segments."""
+    parts = Path(rel_path).parts
+    if not parts:
+        return False
+    cur = root
+    for idx, part in enumerate(parts):
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return False
+        if stat.S_ISLNK(st.st_mode):
+            return False
+        if idx < len(parts) - 1 and not stat.S_ISDIR(st.st_mode):
+            return False
+    return stat.S_ISREG(st.st_mode)
 
 
 def _default_branch(root: Path, git_bin: str) -> str:
@@ -98,6 +120,7 @@ def detect_repo_environment(
         has_legacy_config=not config.is_symlink() and config.is_file(),
         has_policy_yml=not policy.parent.is_symlink() and not policy.is_symlink() and policy.is_file(),
         legacy_workflows=tuple(legacy), thin_workflows=tuple(thin),
+        has_security_md=_is_regular_non_symlink_file(root, security_templates.SECURITY_THREAT_MODEL_PATH),
     )
 
 
@@ -112,13 +135,20 @@ class ZeroGuessworkPlan:
     workflows_to_write: tuple[tuple[str, str], ...]
     workflows_to_prune: tuple[str, ...]
     next_steps: tuple[str, ...]
+    security_md_path: str = security_templates.SECURITY_THREAT_MODEL_PATH
+    security_md_status: str = "planned"
+    security_md_content: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
 def build_zero_guesswork_plan(
-    env: RepoEnvironment, *, preset: str = "team", workflow_mode: str = "zero_workflow",
+    env: RepoEnvironment,
+    *,
+    preset: str = "team",
+    workflow_mode: str = "zero_workflow",
+    include_security_md: bool = True,
 ) -> ZeroGuessworkPlan:
     """Describe the proposed policy and workflow changes without applying them."""
     if not isinstance(env, RepoEnvironment):
@@ -130,11 +160,26 @@ def build_zero_guesswork_plan(
     policy = policy_spec.render_policy_yml(
         preset=profile.name, p2_round_limit=None if profile.name == "solo" else 6, gate_publisher="cloud_app",
     )
+    if not include_security_md:
+        security_md_status, security_md_content = "skipped", ""
+    elif env.has_security_md:
+        security_md_status, security_md_content = "exists", ""
+    else:
+        security_md_status = "planned"
+        security_md_content = security_templates.render_security_threat_model(
+            profile.name, repo_slug=env.repo_slug or None,
+        )
     writes: tuple[tuple[str, str], ...] = ()
     prune = set(env.legacy_workflows).union(env.thin_workflows)
-    commit = f"Commit {policy_spec.POLICY_SPEC_PATH}"
-    if prune:
-        commit += " and prune obsolete workflows"
+    if security_md_status == "planned":
+        commit = (
+            f"Commit {policy_spec.POLICY_SPEC_PATH}, {security_templates.SECURITY_THREAT_MODEL_PATH}, "
+            "and prune obsolete workflows"
+            if prune
+            else f"Commit {policy_spec.POLICY_SPEC_PATH} and {security_templates.SECURITY_THREAT_MODEL_PATH}"
+        )
+    else:
+        commit = f"Commit {policy_spec.POLICY_SPEC_PATH}" + (" and prune obsolete workflows" if prune else "")
     return ZeroGuessworkPlan(
         preset=profile.name, workflow_mode=mode, repo_slug=env.repo_slug,
         default_branch=env.default_branch, policy_path=policy_spec.POLICY_SPEC_PATH, policy_yml=policy,
@@ -146,6 +191,9 @@ def build_zero_guesswork_plan(
             "Run code-mower smoke",
             "Optional: run code-mower replay --last 5 (sends recent commit diffs to configured reviewer CLIs)",
         ),
+        security_md_path=security_templates.SECURITY_THREAT_MODEL_PATH,
+        security_md_status=security_md_status,
+        security_md_content=security_md_content,
     )
 
 
