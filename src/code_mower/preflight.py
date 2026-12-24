@@ -39,6 +39,7 @@ from . import gemini_cli_audit_pr
 from . import policy_profiles
 from . import pr_budget
 from . import prompts as review_prompts
+from . import threat_model as code_mower_threat_model
 from . import vendor_families
 from .builder_lineage import extract_commit_builder_trailers
 from .claude_cli_environment import clean_claude_cli_env
@@ -953,7 +954,20 @@ def build_preflight_prompt(diff: LocalDiff, *, lane: str, repo_root: Path, fail_
         "concise summary, and findings[] (severity P0|P1|P2|P3, concise plain-English title, repo-relative file, integer line, detail).\n"
     )
     diff_block = format_untrusted_diff_block(diff.diff_text)
-    return f"{header}\n{doctrine}\n\n{diff_block}" if doctrine else f"{header}\n{diff_block}"
+    threat_model_text = code_mower_threat_model.load_trusted_threat_model(
+        repo_root,
+        trusted_git_ref=diff.base_sha,
+        allow_fallback_base_ref=(diff.base_ref in {"main", "master", "refs/heads/main", "refs/heads/master"}),
+    )
+    threat_model_block = (
+        code_mower_threat_model.format_threat_model_prompt_block(threat_model_text).rstrip()
+        if threat_model_text
+        else ""
+    )
+    sections = [section for section in (doctrine, threat_model_block) if section]
+    if sections:
+        return f"{header}\n" + "\n\n".join(sections) + f"\n\n{diff_block}"
+    return f"{header}\n{diff_block}"
 
 
 def _parse_json_object(raw_text: str, *, lane: str) -> dict[str, Any]:
