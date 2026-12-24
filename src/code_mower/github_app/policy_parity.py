@@ -125,6 +125,8 @@ def _read_strict_json_map(raw: str, fp: str) -> dict[str, Any]:
     if not isinstance(pl := _strict_json_obj(raw), Mapping) or any(not str(k).strip() for k in pl) or len(norm := {str(k).strip().lower(): v for k, v in pl.items()}) != len(pl):
         raise ValueError("config must be a JSON object with unique non-empty repo keys")
     return norm
+# Bump whenever _POLICY_PROJECTION_KEYS or projection defaults change.
+POLICY_PROJECTION_VERSION: int = 2
 _POLICY_PROJECTION_KEYS = frozenset({
     *_PR_SIZE_KEYS,
     "p2_round_limit",

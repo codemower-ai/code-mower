@@ -1,0 +1,114 @@
+"""Focused tests for versioned SQLite auto-read policy projections (Ref #1485)."""
+from __future__ import annotations
+
+import unittest
+from unittest import mock
+
+from code_mower.github_app import GATE_STATUS_CONTEXT, GitHubAPIError, Reconciler, policy_parity, worker_api
+from code_mower.github_app.state_store import GateStateStore
+from tests.test_github_app_policy_auto_read import BLOB_1, POLICY_V1, POLICY_V2_A, REPO, _AutoReadServer, _make_client
+
+POLICY_WITH_FINDINGS = POLICY_V2_A + "publication:\n  include_structured_findings: true\n"
+POLICY_GH_ACTIONS = POLICY_V2_A.replace("gate_publisher: cloud_app", "gate_publisher: github_actions")
+
+
+class PolicyProjectionCacheVersionTests(unittest.TestCase):
+    def test_auto_read_actor_parsing(self) -> None:
+        tag = Reconciler._branch_tag("main")
+        self.assertEqual(policy_parity.POLICY_PROJECTION_VERSION, 2)
+        self.assertEqual(Reconciler._auto_read_actor(tag), f"github_api_auto_read:v2:{tag}")
+        self.assertEqual(Reconciler._auto_read_actor(tag, version=1), f"github_api_auto_read:v1:{tag}")
+        self.assertEqual(Reconciler._auto_read_actor_tag("github_api_auto_read"), (True, "", 1))
+        self.assertEqual(Reconciler._auto_read_actor_tag(f"github_api_auto_read:{tag}"), (True, tag, 1))
+        self.assertEqual(Reconciler._auto_read_actor_tag(f"github_api_auto_read:v1:{tag}"), (True, tag, 1))
+        self.assertEqual(Reconciler._auto_read_actor_tag(f"github_api_auto_read:v2:{tag}"), (True, tag, 2))
+        self.assertEqual(Reconciler._auto_read_actor_tag(f"github_api_auto_read:v99:{tag}"), (True, tag, 99))
+        for bad in ("github_api_auto_read:", "github_api_auto_read:bad", f"github_api_auto_read:v0:{tag}", f"github_api_auto_read:v02:{tag}", f"github_api_auto_read:v2:{tag}\n"):
+            self.assertEqual(Reconciler._auto_read_actor_tag(bad), (True, "", None), bad)
+        for non_auto in (None, 123, "", "operator", "policy-sync", f"GITHUB_API_AUTO_READ:v2:{tag}", f"github_api_auto_read_x:{tag}"):
+            self.assertEqual(Reconciler._auto_read_actor_tag(non_auto), (False, "", None), repr(non_auto))
+
+    def test_stale_and_malformed_auto_read_rows_miss_and_upgrade_to_v2(self) -> None:
+        tag = Reconciler._branch_tag("main")
+        expected_v2 = Reconciler._auto_read_actor(tag)
+        stale_proj = policy_parity.export_repo_policy_projection(POLICY_V2_A)
+        stale_actors = ("github_api_auto_read", f"github_api_auto_read:{tag}", f"github_api_auto_read:v1:{tag}", f"github_api_auto_read:v99:{tag}", "github_api_auto_read:bad")
+        for stale_actor in stale_actors:
+            server = _AutoReadServer()
+            server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_WITH_FINDINGS, sha=BLOB_1)
+            cli = _make_client(server, allow_private=True, default_branches={REPO: "main"})
+            with GateStateStore(":memory:", clock=server.clock) as store:
+                store.upsert_repo_policy(REPO, stale_proj, updated_by=stale_actor, now=server.clock())
+                rec = Reconciler(cli, clock=server.clock, policy_auto_read_ttl_seconds=3600.0)
+                worker_api.wire_state_store(rec, store, None)
+                self.assertNotIn(REPO, rec._repo_policies, stale_actor)
+                self.assertNotIn(REPO, rec._pinned_policy_repos, stale_actor)
+                if stale_actor == "github_api_auto_read:bad":
+                    self.assertIsNone(rec.get_repo_policy(REPO))
+                resolved = rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True)
+                assert resolved is not None and resolved.policy_error is None
+                row = store.get_repo_policy(REPO)
+                assert row is not None
+                self.assertEqual((resolved.include_structured_findings, len(server.content_calls), row["updated_by"], row["policy"].get("include_structured_findings")), (True, 1, expected_v2, True), stale_actor)
+
+    def test_stale_v1_preserves_gate_publisher_guard_and_startup_concurrent_refresh(self) -> None:
+        tag = Reconciler._branch_tag("main")
+        v1_actor, v2_actor = f"github_api_auto_read:{tag}", Reconciler._auto_read_actor(tag)
+        server = _AutoReadServer()
+        server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_WITH_FINDINGS, sha=BLOB_1)
+        cli = _make_client(server, allow_private=True, default_branches={REPO: "main"})
+        cli._allow_checks_write = True
+        with GateStateStore(":memory:", clock=server.clock) as store:
+            rec = Reconciler(cli, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=3600.0, trusted_audit_app_slugs=("code-mower-app",))
+            self.assertTrue(worker_api._can_publish_verdict(rec, REPO))
+            store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_GH_ACTIONS), updated_by=v1_actor, now=server.clock())
+            pre = rec.get_repo_policy(REPO)
+            assert pre is not None
+            self.assertEqual((pre.gate_publisher, REPO in rec._repo_policies, rec._effective_publish_context(REPO, GATE_STATUS_CONTEXT, pre), worker_api._can_publish_verdict(rec, REPO)), ("actions", False, None, False))
+            orig_list = store.list_repo_policies
+            def _race_list() -> dict[str, dict[str, object]]:
+                rows = orig_list()
+                store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_WITH_FINDINGS), updated_by=v2_actor, now=server.clock())
+                return rows
+            rec_start = Reconciler(cli, clock=server.clock, policy_auto_read_ttl_seconds=3600.0)
+            with mock.patch.object(store, "list_repo_policies", side_effect=_race_list):
+                worker_api.wire_state_store(rec_start, store, None)
+            loaded = rec_start.get_repo_policy(REPO)
+            assert loaded is not None
+            self.assertEqual((REPO in rec_start._pinned_policy_repos, loaded.include_structured_findings, server.content_calls), (False, True, []))
+
+    def test_fresh_v2_cache_hit_operator_pin_and_transient_fetch_failure(self) -> None:
+        tag = Reconciler._branch_tag("main")
+        v1_actor, v2_actor = f"github_api_auto_read:{tag}", Reconciler._auto_read_actor(tag)
+        server = _AutoReadServer()
+        server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_V2_A, sha=BLOB_1)
+        cli = _make_client(server, allow_private=True, default_branches={REPO: "main"})
+        with GateStateStore(":memory:", clock=server.clock) as store:
+            store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_WITH_FINDINGS), updated_by=v2_actor, now=server.clock())
+            rec_direct = Reconciler(cli, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=3600.0)
+            rec_wired = Reconciler(cli, clock=server.clock, policy_auto_read_ttl_seconds=3600.0)
+            worker_api.wire_state_store(rec_wired, store, None)
+            p_dir = rec_direct._resolve_repo_policy(REPO, default_branch="main", repo_private=True)
+            p_wir = rec_wired._resolve_repo_policy(REPO, default_branch="main", repo_private=True)
+            assert p_dir is not None and p_wir is not None
+            self.assertEqual((p_dir.include_structured_findings, p_wir.include_structured_findings, server.content_calls), (True, True, []))
+            store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_V1), updated_by="operator", now=server.clock())
+            rec_pin = Reconciler(cli, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=60.0)
+            server.clock.sleep(120.0)
+            p_pin = rec_pin._resolve_repo_policy(REPO, default_branch="main", repo_private=True)
+            assert p_pin is not None
+            self.assertEqual((p_pin.p2_round_limit, store.get_repo_policy(REPO)["updated_by"], server.content_calls), (5, "operator", []))
+            store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_V2_A), updated_by=v1_actor, now=server.clock())
+            server.files_by_key[(REPO, ".code-mower/policy.yml", "main")] = (503, {"message": "Service Unavailable"})
+            rec_fail = Reconciler(cli, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=3600.0)
+            with self.assertRaises(GitHubAPIError):
+                rec_fail._resolve_repo_policy(REPO, default_branch="main", repo_private=True, allow_retry=False)
+            self.assertEqual(store.get_repo_policy(REPO)["updated_by"], v1_actor)
+            server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_WITH_FINDINGS, sha=BLOB_1)
+            upgraded = rec_fail._resolve_repo_policy(REPO, default_branch="main", repo_private=True)
+            assert upgraded is not None
+            self.assertEqual((upgraded.include_structured_findings, store.get_repo_policy(REPO)["updated_by"]), (True, v2_actor))
+
+
+if __name__ == "__main__":
+    unittest.main()
