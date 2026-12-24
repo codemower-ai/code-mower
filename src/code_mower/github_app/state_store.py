@@ -788,6 +788,11 @@ class GateStateStore:
         slug, num, sha, lim, ttl, ts = _normalize_repo(repo), _req_int("pr_number", pr_number, minimum=1), _req_str("head_sha", head_sha, max_len=40).lower(), _req_int("max_updates", max_updates, minimum=1), _req_float("pending_ttl_seconds", pending_ttl_seconds, positive=True), self._now_ts(now)
         _req(len(sha) == 40 and all(c in "0123456789abcdef" for c in sha), "invalid head_sha")
         with self._lock, self._write_tx() as conn:
+            conn.execute(
+                "UPDATE steward_branch_updates SET status='completed', expires_at=0 "
+                "WHERE repo=? AND pr_number=? AND status='pending' AND expires_at <= ?",
+                (slug, num, ts),
+            )
             shas = {str(r["head_sha"]) for r in conn.execute("SELECT head_sha FROM steward_branch_updates WHERE repo=? AND pr_number=?", (slug, num)).fetchall()}
             if sha in shas or len(shas) >= lim:
                 return False

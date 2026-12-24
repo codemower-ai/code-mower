@@ -95,7 +95,8 @@ class PrStewardBranchStoreAndClientTests(unittest.TestCase):
             self.assertEqual(store.get_steward_branch_update_status(REPO, 5, head_sha=SHA_B, now=1114.0), "completed")
             with self.assertRaises(ValueError):
                 store.try_reserve_steward_branch_update(REPO, 5, head_sha="not-a-sha", now=1114.0)
-            # Per-PR cap of 3 blocks a 4th distinct head.
+            # Per-PR cap of 3 blocks a 4th distinct head; expired reservations are also retired during reservation attempts.
             self.assertTrue(store.try_reserve_steward_branch_update(REPO, 5, head_sha=SHA_C, max_updates=3, now=1115.0))
-            self.assertFalse(store.try_reserve_steward_branch_update(REPO, 5, head_sha=SHA_D, max_updates=3, now=1116.0))
+            self.assertFalse(store.try_reserve_steward_branch_update(REPO, 5, head_sha=SHA_D, max_updates=3, now=1180.0))
+            self.assertEqual(store.get_steward_branch_update_status(REPO, 5, head_sha=SHA_C, now=1120.0), "completed")
             self.assertEqual(store.get_steward_branch_update(REPO, 5), (3, frozenset({SHA_A, SHA_B, SHA_C})))
