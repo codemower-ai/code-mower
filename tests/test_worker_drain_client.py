@@ -17,12 +17,12 @@ TOKEN, BASE_URL = "cmw-drain-tok-1", "https://gate.example.com"
 
 
 class _FakeResp:
-    def __init__(self, body: bytes | dict[str, Any], status: int = 200) -> None:
-        self.status = status
-        self._raw = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
+    def __init__(self, body: bytes | dict[str, Any], status: int = 200, *, on_read: Any = None) -> None:
+        self.status, self._on_read = status, on_read
+        self._bio = io.BytesIO(body if isinstance(body, bytes) else json.dumps(body).encode("utf-8"))
 
     def read(self, limit: int = -1) -> bytes:
-        return self._raw if limit < 0 else self._raw[:limit]
+        return self._bio.read(self._on_read(limit) if self._on_read else limit)
 
     def __enter__(self) -> _FakeResp: return self  # noqa: E704
     def __exit__(self, *_exc: object) -> None: return None  # noqa: E704
@@ -103,6 +103,10 @@ class WorkerDrainClientTests(unittest.TestCase):
         slow_opener = mock.Mock(open=lambda req, timeout=0.0: _drain_resp(in_flight=1) if req.full_url.endswith("/worker/drain") else (now3.__setitem__(0, now3[0] + 5.0) or _FakeResp(_status(in_flight=0, drained=True))))
         with self.assertRaisesRegex(worker_drain.WorkerDrainError, r"timed out"):
             worker_drain.drain_and_wait(BASE_URL, TOKEN, timeout_seconds=3.0, poll_interval_seconds=1.0, opener=slow_opener, sleep=lambda s: now3.__setitem__(0, now3[0] + s), monotonic=lambda: now3[0])
+        now4 = [0.0]
+        trickle = _FakeResp(_status(in_flight=0, drained=True), on_read=lambda _n: (now4.__setitem__(0, now4[0] + 2.0), 1)[1])
+        with self.assertRaisesRegex(worker_drain.WorkerDrainError, r"timed out"):
+            worker_drain.drain_and_wait(BASE_URL, TOKEN, timeout_seconds=3.0, opener=_StubOpener([_drain_resp(in_flight=1), trickle]), monotonic=lambda: now4[0])
         with self.assertRaisesRegex(worker_drain.WorkerDrainError, r"timed out after 0s.*1 in-flight"):
             worker_drain.drain_and_wait(BASE_URL, TOKEN, timeout_seconds=0.0, opener=_StubOpener([_drain_resp(in_flight=1)]), sleep=lambda _s: self.fail("should not sleep"))
 
@@ -149,8 +153,8 @@ class WorkerDrainClientTests(unittest.TestCase):
                 worker_drain.request_worker_drain(BASE_URL, TOKEN, opener=_StubOpener([err]))
             self.assertNotIn(TOKEN, str(ctx.exception))
 
-        for bad_url in ("http://gate.example.com", "http://127.0.0.1:8080"):
-            self.assertRaisesRegex(worker_drain.WorkerDrainError, "https://", worker_drain.request_worker_drain, bad_url, TOKEN)
+        for bad_url in ("http://gate.example.com", "http://127.0.0.1:8080", f"{BASE_URL}?", f"{BASE_URL}#"):
+            self.assertRaises(worker_drain.WorkerDrainError, worker_drain.request_worker_drain, bad_url, TOKEN)
         self.assertTrue(worker_drain.request_worker_resume("http://127.0.0.1:8080", TOKEN, allow_insecure_localhost=True, opener=_StubOpener([_FakeResp({"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0})]))["ok"])
 
         for bad_body in (

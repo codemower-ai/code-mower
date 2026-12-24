@@ -1,12 +1,7 @@
 """Control-plane client for draining and resuming audit workers."""
 from __future__ import annotations
 
-import http.client
-import json
-import math
-import os
-import re
-import time
+import http.client, json, math, os, re, time  # noqa: E401
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from pathlib import Path
@@ -86,17 +81,48 @@ def _http_status_error(context: str, code: int) -> WorkerDrainError:
     return WorkerDrainError(f"{context} {detail}", status_code=code)
 
 
+def _validate_base_url(url: str, *, allow_insecure_localhost: bool) -> str:
+    base_url = worker._validate_control_plane_url(url, allow_insecure_localhost=allow_insecure_localhost)
+    if "?" in base_url or "#" in base_url:
+        raise WorkerDrainError("control-plane URL must not include query or fragment delimiters")
+    return base_url
+
+
+def _read_response_body(resp: Any, *, context: str, deadline: float, monotonic: Callable[[], float]) -> bytes:
+    buf, sock = bytearray(), getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+    read_chunk = resp.read1 if callable(getattr(resp, "read1", None)) else resp.read
+    while True:
+        if (rem := deadline - float(monotonic())) <= 0:
+            raise WorkerDrainError(f"{context} timed out")
+        if callable(getattr(sock, "settimeout", None)):
+            with suppress(OSError):
+                sock.settimeout(rem)
+        chunk = read_chunk(min(65_536, MAX_RESPONSE_BYTES + 1 - len(buf)))
+        if not isinstance(chunk, (bytes, bytearray)):
+            raise WorkerDrainError(f"{context} returned unreadable response body")
+        if float(monotonic()) > deadline:
+            raise WorkerDrainError(f"{context} timed out")
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > MAX_RESPONSE_BYTES:
+            raise WorkerDrainError(f"{context} response exceeded {MAX_RESPONSE_BYTES} bytes")
+    return bytes(buf)
+
+
 def _control_plane_request(
     control_plane_url: str, token: str, *, method: str, endpoint: str,
     payload: Mapping[str, Any] | None = None, timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
     allow_insecure_localhost: bool = False, opener: Any = None,
+    _deadline: float | None = None, _monotonic: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     try:
-        base_url = worker._validate_control_plane_url(control_plane_url, allow_insecure_localhost=allow_insecure_localhost)
+        base_url = _validate_base_url(control_plane_url, allow_insecure_localhost=allow_insecure_localhost)
         clean_token = worker._validate_secret_token(token, worker.WORKER_TOKEN_ENV_KEY)
     except (worker.WorkerError, ValueError) as exc:
         raise WorkerDrainError(worker._redact_secret(str(exc), token)) from None
     valid_timeout = _validate_timeout(timeout_seconds, "timeout_seconds", allow_zero=False, max_value=MAX_TIMEOUT_SECONDS)
+    eff_deadline = float(_monotonic()) + valid_timeout if _deadline is None else min(float(_monotonic()) + valid_timeout, _deadline)
     headers = {"Authorization": f"Bearer {clean_token}", "Accept": "application/json", "User-Agent": f"code-mower-worker/{__version__}"}
     raw_body: bytes | None = None
     if payload is not None:
@@ -115,7 +141,7 @@ def _control_plane_request(
             status = 200 if status_val is None else status_val
             if status != 200:
                 raise _http_status_error(context, status)
-            raw_resp = resp.read(MAX_RESPONSE_BYTES + 1)
+            raw_resp = _read_response_body(resp, context=context, deadline=eff_deadline, monotonic=_monotonic)
     except WorkerDrainError:
         raise
     except worker.WorkerControlPlaneError as exc:
@@ -127,9 +153,7 @@ def _control_plane_request(
         raise _http_status_error(context, code) from None
     except (urlerror.URLError, http.client.HTTPException, OSError, TimeoutError, ValueError, RuntimeError) as exc:
         raise WorkerDrainError(f"{context} failed: {type(exc).__name__}") from None
-    if not isinstance(raw_resp, (bytes, bytearray)):
-        raise WorkerDrainError(f"{context} returned unreadable response body")
-    return _parse_strict_json_dict(bytes(raw_resp), context=context)
+    return _parse_strict_json_dict(raw_resp, context=context)
 
 
 def request_worker_drain(
@@ -155,11 +179,8 @@ def request_worker_drain(
             or _validate_text(resp.get("requested_by"), name="requested_by", max_len=MAX_REQUESTED_BY_LEN) != clean_by
         ):
             raise WorkerDrainError("invalid")
-        return {
-            "ok": True, "worker_id": wid, "draining": True, "reason": clean_reason,
-            "requested_at": _validate_timeout(resp.get("requested_at"), "requested_at", allow_zero=True),
-            "requested_by": clean_by, "in_flight_jobs": in_flight, "drained": drained,
-        }
+        req_at = _validate_timeout(resp.get("requested_at"), "requested_at", allow_zero=True)
+        return {"ok": True, "worker_id": wid, "draining": True, "reason": clean_reason, "requested_at": req_at, "requested_by": clean_by, "in_flight_jobs": in_flight, "drained": drained}
     except WorkerDrainError:
         raise WorkerDrainError("control-plane POST /worker/drain returned invalid response payload") from None
 
@@ -180,9 +201,10 @@ def request_worker_resume(
 def fetch_worker_status(
     control_plane_url: str, token: str, *, timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
     allow_insecure_localhost: bool = False, opener: Any = None,
+    _deadline: float | None = None, _monotonic: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     """Fetch and validate GET /worker/status."""
-    resp = _control_plane_request(control_plane_url, token, method="GET", endpoint="/worker/status", timeout_seconds=timeout_seconds, allow_insecure_localhost=allow_insecure_localhost, opener=opener)
+    resp = _control_plane_request(control_plane_url, token, method="GET", endpoint="/worker/status", timeout_seconds=timeout_seconds, allow_insecure_localhost=allow_insecure_localhost, opener=opener, _deadline=_deadline, _monotonic=_monotonic)
     if (
         resp.get("schema") != WORKER_STATUS_SCHEMA or _parse_workers(resp.get("workers")) is None
         or _drain_markers(resp.get("draining_workers")) is None or type(resp.get("draining")) is not bool
@@ -214,11 +236,7 @@ def _drain_markers(raw: Any) -> dict[str, tuple[str, str, float]] | None:
 
 
 def _marker_matches(marker: tuple[str, str, float], expected: Mapping[str, Any]) -> bool:
-    return (
-        marker[0] == expected["reason"]
-        and marker[1] == expected["requested_by"]
-        and math.isclose(marker[2], expected["requested_at"], rel_tol=0.0, abs_tol=1e-6)
-    )
+    return marker[0] == expected["reason"] and marker[1] == expected["requested_by"] and math.isclose(marker[2], expected["requested_at"], rel_tol=0.0, abs_tol=1e-6)
 
 
 def _parse_workers(raw: Any) -> dict[str, tuple[int, bool, bool]] | None:
@@ -288,7 +306,7 @@ def drain_and_wait(
     while True:
         if (rem := deadline - float(monotonic())) <= 0:
             raise _timeout_err()
-        status = fetch_worker_status(control_plane_url, token, timeout_seconds=min(req_timeout, rem), allow_insecure_localhost=allow_insecure_localhost, opener=opener)
+        status = fetch_worker_status(control_plane_url, token, timeout_seconds=min(req_timeout, rem), allow_insecure_localhost=allow_insecure_localhost, opener=opener, _deadline=deadline, _monotonic=monotonic)
         polls += 1
         is_drained, remaining = is_target_drained(status, worker_id=wid)
         if (now_after := float(monotonic())) > deadline:
@@ -331,4 +349,4 @@ def resolve_drain_connection(
         raise WorkerDrainError(worker._redact_secret(str(exc), raw_env_token, parsed_env.get(worker.WORKER_TOKEN_ENV_KEY))) from None
     if resolved_url is None:
         raise WorkerDrainError("control-plane URL is required (pass --control-plane-url or set CODE_MOWER_CLOUD_GATE_URL)")
-    return resolved_url, parsed_env[worker.WORKER_TOKEN_ENV_KEY]
+    return _validate_base_url(resolved_url, allow_insecure_localhost=allow_insecure_localhost), parsed_env[worker.WORKER_TOKEN_ENV_KEY]
