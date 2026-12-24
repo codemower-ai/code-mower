@@ -115,9 +115,13 @@ class PrStewardCiCommentsTests(unittest.TestCase):
             _run(rec_pol, _snap(23, pol), confirmed23)
             self.assertEqual(len(srv.posted_comments), 0)
             srv.setup_pr(26, head_sha=SHA_A, checks=FAIL_A)
+            srv.comments[(REPO, 26)] = [{"id": 500, "body": "<!-- CODE_MOWER_BUILDER_LINEAGE {\"v\":1} -->", "user": {"login": "owner"}}]
+            _run(rec, _snap(26, pol, comments=()), srv.prs[(REPO, 26)])
+            self.assertEqual(len(srv.posted_comments), 0)
+            srv.comments[(REPO, 26)] = []
             tok26, _ = store.claim_steward_ci_comment(REPO, 26, min_snapshot_ts=srv.clock() - 2.0, now=srv.clock())
             rec.reconcile_pr(REPO, 26)
-            self.assertEqual((len(srv.posted_comments), store.verify_steward_ci_comment_claim(REPO, 26, tok26 or "", now=srv.clock())), (0, False))
+            self.assertEqual((len(srv.posted_comments), store.verify_steward_ci_comment_claim(REPO, 26, tok26 or "", now=srv.clock())), (0, True))
             store.finish_steward_ci_comment(REPO, 26, tok26 or "")
             rec.reconcile_pr(REPO, 26)
             persisted_26 = store.get_steward_ci_comment_id(REPO, 26)

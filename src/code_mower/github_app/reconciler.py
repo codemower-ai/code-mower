@@ -3864,8 +3864,8 @@ class Reconciler:
             if not (len(canon_builders) == 1 and "" not in canon_builders and "human" not in canon_builders):
                 return None
             b_canon = next(iter(canon_builders))
-            canon_hits = {v.strip() for k, v in raw_m.items() if isinstance(k, str) and isinstance(v, str) and v.strip() and vendor_families.canonicalize_lane_alias(k) == b_canon}
-            return next(iter(canon_hits)) if len(canon_hits) == 1 else None
+            canon_hits = {v.strip() for k, v in raw_m.items() if isinstance(k, str) and isinstance(v, str) and vendor_families.canonicalize_lane_alias(k) == b_canon}
+            return hit if len(canon_hits) == 1 and (hit := next(iter(canon_hits))) else None
 
         has_persisted_cid = False
         if existing is None and not failing and not pending_ci and passing_ci and self._state_store is not None:
@@ -3882,8 +3882,9 @@ class Reconciler:
                 except (GateStateStoreError, sqlite3.Error):
                     pass
 
+        mention = _resolve_mention() if failing else None
         if failing:
-            target_body = steward.format_steward_ci_comment(pr_number=pr_number, head_sha=head_sha, failing_checks=failing, builder_mention=_resolve_mention(), resolved=False)
+            target_body = steward.format_steward_ci_comment(pr_number=pr_number, head_sha=head_sha, failing_checks=failing, builder_mention=mention, resolved=False)
         elif not pending_ci and passing_ci and (existing is not None or has_persisted_cid):
             target_body = steward.format_steward_ci_comment(pr_number=pr_number, head_sha=head_sha, failing_checks=(), resolved=True)
         else:
@@ -3924,14 +3925,12 @@ class Reconciler:
                 self._steward_comment_inflight.add(key)
                 claimed_local = True
         if not claimed_local:
-            _record_observed()
             return
         try:
             persisted_cid = None
             if self._state_store is not None:
                 claim_tok, persisted_cid = self._state_store.claim_steward_ci_comment(slug, pr_number, min_snapshot_ts=snap_ts, now=self._clock())
             if self._state_store is not None and claim_tok is None:
-                _record_observed()
                 return
 
             def _claim_live() -> bool:
@@ -3941,9 +3940,11 @@ class Reconciler:
                 return
             head_verified = True
             live_existing: tuple[int, str] | None = None
+            live_comments: list[dict[str, Any]] | None = None
             list_ok = False
             try:
-                live_existing = _find_steward_comment(self._client.list_issue_comments(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False))
+                live_comments = self._client.list_issue_comments(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)
+                live_existing = _find_steward_comment(live_comments)
                 list_ok = True
             except GitHubAPIError:
                 if persisted_cid is None and existing is None:
@@ -3962,6 +3963,16 @@ class Reconciler:
                         break
                     if fallback_cid == persisted_cid:
                         clear_cid = True
+            if mention is not None:
+                if not list_ok or live_comments is None:
+                    return
+
+                def _lin_ctrl(items: Sequence[Mapping[str, Any]]) -> tuple[tuple[Any, str, tuple[str, ...]], ...]:
+                    return tuple((cm.get("id"), str((cm.get("user") or {}).get("login") if isinstance(cm.get("user"), Mapping) else "").strip().lower(), ct) for cm in items if isinstance(cm, Mapping) and (ct := pr_ops_parity.lineage_core.lineage_control_comments(cm.get("body", ""))))
+
+                if _lin_ctrl(live_comments) != _lin_ctrl(snapshot.comments):
+                    head_verified = False
+                    return
             if live_existing is not None:
                 created_cid = live_existing[0]
                 if live_existing[1] != target_body:
