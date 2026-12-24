@@ -34,6 +34,7 @@ _PR_OPS = (
     "add_managed_label", "remove_managed_label", "post_p2_checkin_comment",
     "assign_owner", "post_owner_notify_comment", "post_fix_round_comment", "publish_audit_check_run",
     "create_p2_followup_issue", "post_p2_graduation_comment",
+    "update_pr_branch", "post_steward_ci_comment",
 )
 PR_OPS_MUTATIONS: frozenset[str] = frozenset(_PR_OPS)
 MANAGED_PR_OPS_LABEL_PATTERNS: tuple[str, ...] = (
