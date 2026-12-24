@@ -98,6 +98,13 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
             server.prs[(REPO, 10)]["base"]["repo"]["default_branch"] = "release"
             rec_sw = Reconciler(cli, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=3600.0)
             self.assertEqual((rec_sw.reconcile_pr(REPO, 10).status, len(server.posted_statuses)), ("error", 1))
+            # Stale cached branch metadata in get_repo_policy() must not evict a valid SQLite v2 row.
+            store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_WITH_FINDINGS), updated_by=v2_actor, now=server.clock())
+            cli_stale_br = _make_client(server, allow_private=True, default_branches={REPO: "master"})
+            rec_ro = Reconciler(cli_stale_br, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=3600.0)
+            self.assertIsNone(rec_ro.get_repo_policy(REPO))
+            self.assertIsNotNone(store.get_repo_policy(REPO))
+            self.assertTrue(rec_ro.get_repo_policy(REPO, default_branch="main").include_structured_findings)
             cli._record_repo_meta(REPO, {"default_branch": "main", "private": True})
             # A successful refresh to cloud_app must take effect even if later snapshot collection fails.
             server.posted_statuses.clear()

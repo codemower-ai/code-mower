@@ -2801,7 +2801,7 @@ class Reconciler:
             self._dirty_store_policy_repos.discard(slug)
         try: stored = self._state_store.get_repo_policy(slug)  # noqa: E701
         except (GateStateStoreError, sqlite3.Error):
-            if self._is_policy_auto_read_enabled() and slug not in self._pinned_policy_repos:
+            if require_current_version and self._is_policy_auto_read_enabled() and slug not in self._pinned_policy_repos:
                 try:
                     if self._state_store.delete_repo_policy(slug, auto_read_only=True): return None  # noqa: E701
                 except (GateStateStoreError, sqlite3.Error): pass  # noqa: E701
@@ -2814,11 +2814,11 @@ class Reconciler:
             if stale_version and require_current_version: return None  # noqa: E701
             branch_mismatch = bool(default_branch) and stored_tag != self._branch_tag(default_branch) and (not stale_version or bool(stored_tag))
             if self._is_auto_read_expired(float(stored["updated_at"])) or branch_mismatch:
-                if not stale_version: self._evict_store_policy_locked(slug, auto_read_only=True)  # noqa: E701
+                if require_current_version and not stale_version: self._evict_store_policy_locked(slug, auto_read_only=True)  # noqa: E701
                 return None
         parsed = policy_parity.parse_repo_policy_projection(stored["policy"])
         if parsed.policy_error is not None:
-            if is_auto and self._is_policy_auto_read_enabled() and not stale_version:
+            if require_current_version and is_auto and self._is_policy_auto_read_enabled() and not stale_version:
                 self._evict_store_policy_locked(slug, auto_read_only=True); return None  # noqa: E702
             return parsed if fail_closed else None
         if stale_version: return parsed  # noqa: E701
