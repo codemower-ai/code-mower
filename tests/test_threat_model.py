@@ -105,8 +105,8 @@ class ThreatModelLoaderTests(unittest.TestCase):
             meta_rel = {"head": {"sha": release_sha}, "base": {"ref": "release/3.x", "repo": {"default_branch": "main"}}}
             meta_main = {"head": {"sha": main_sha}, "base": meta_rel["base"]}
             self.assertEqual(threat_model.resolve_verified_pr_default_branch_sha(meta_rel, repo_root=repo, fetch_branch_head_sha=lambda b: main_sha if b == "main" else None), main_sha)
-            for meta, fetcher in ((meta_main, lambda _: main_sha), (meta_main, lambda _: release_sha), (meta_rel, lambda _: (_ for _ in ()).throw(RuntimeError("net")))):
-                self.assertIsNone(threat_model.resolve_verified_pr_default_branch_sha(meta, repo_root=repo, fetch_branch_head_sha=fetcher))
+            for meta, fetcher, a_head in ((meta_main, lambda _: main_sha, None), (meta_main, lambda _: release_sha, None), (meta_rel, lambda _: main_sha, main_sha), (meta_rel, lambda _: (_ for _ in ()).throw(RuntimeError("net")), None)):
+                self.assertIsNone(threat_model.resolve_verified_pr_default_branch_sha(meta, repo_root=repo, fetch_branch_head_sha=fetcher, audited_head_sha=a_head))
             self.assertIsNone(threat_model.load_trusted_threat_model(repo, verified_commit_sha="f" * 40))
             with mock.patch.object(threat_model.subprocess, "run", side_effect=subprocess.TimeoutExpired(["git"], 1)):
                 self.assertEqual(threat_model._default_run_git(repo, ("merge-base", "--is-ancestor", release_sha, main_sha)).returncode, 128)
@@ -127,6 +127,8 @@ class ThreatModelLoaderTests(unittest.TestCase):
             _git(repo, "config", "branch.main.remote", "upstream")
             self.assertTrue(threat_model.load_trusted_threat_model(repo, trusted_git_ref="upstream/main") == "# Release Override\n" and threat_model.load_trusted_threat_model(repo, trusted_git_ref="refs/heads/main") == "# Release Override\n")
             for git_args, kwargs in (
+                (("update-ref", "refs/heads/upstream/main", main_sha), {"trusted_git_ref": "upstream/main"}),
+                (("update-ref", "-d", "refs/heads/upstream/main"), {}),
                 (("config", "--unset", "branch.main.remote"), {"trusted_git_ref": "refs/heads/main"}),
                 (("symbolic-ref", "-d", "refs/remotes/upstream/HEAD"), {"trusted_git_ref": "upstream/main"}),
                 (("remote", "remove", "upstream"), {}),
@@ -161,10 +163,7 @@ class ThreatModelSurfaceWiringTests(unittest.TestCase):
             diff = preflight.collect_local_diff(repo, "main")
             trusted = _preflight_trusted(repo, diff)
             self.assertTrue("BEGIN TRUSTED REPOSITORY THREAT MODEL" in trusted and "Workstation root." in trusted and "PR Weakened" not in trusted)
-            for bad_diff in (
-                preflight.LocalDiff("main", "0" * 40, diff.head_sha, diff.diff_text, 1, 1, 1, diff.diff_bytes),
-                preflight.LocalDiff("main", diff.base_sha, diff.base_sha, diff.diff_text, 1, 1, 1, diff.diff_bytes),
-            ):
+            for bad_diff in (preflight.LocalDiff("main", "0" * 40, diff.head_sha, diff.diff_text, 1, 1, 1, diff.diff_bytes), preflight.LocalDiff("main", diff.base_sha, diff.base_sha, diff.diff_text, 1, 1, 1, diff.diff_bytes)):
                 self.assertNotIn("BEGIN TRUSTED REPOSITORY THREAT MODEL", _preflight_trusted(repo, bad_diff))
             _git(repo, "update-ref", "refs/heads/master", diff.head_sha)
             self.assertNotIn("BEGIN TRUSTED REPOSITORY THREAT MODEL", _preflight_trusted(repo, diff))

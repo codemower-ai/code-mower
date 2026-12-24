@@ -915,7 +915,7 @@ def run_antigravity_cli_audit(
     extra_args = (*ANTIGRAVITY_REQUIRED_FLAGS, "--json-schema", str(resolved_schema_path), *(("--effort", resolved_effort) if resolved_effort is not None else ()))
     help_sentinels = (*ANTIGRAVITY_HELP_SENTINELS, ANTIGRAVITY_EFFORT_HELP_SENTINEL) if resolved_effort is not None else ANTIGRAVITY_HELP_SENTINELS
     combined_context_text = context_pack_text
-    threat_text = code_mower_threat_model.load_trusted_threat_model(repo_path, verified_commit_sha=verified_default_branch_sha) if (repo_path is not None and not historical_calibration and verified_default_branch_sha is not None) else None
+    threat_text = code_mower_threat_model.load_trusted_threat_model(repo_path, verified_commit_sha=verified_default_branch_sha, exclude_head_sha=expected_head_sha) if (repo_path is not None and not historical_calibration and verified_default_branch_sha is not None) else None
     threat_block = code_mower_threat_model.format_threat_model_prompt_block(threat_text).rstrip() if threat_text else ""
     if resolved_delta_text:
         delta_section = _wrap_delta_context_for_prompt(resolved_delta_text)
@@ -1235,7 +1235,7 @@ def main(argv: list[str] | None = None) -> int:
                         raise ValueError("dry-run base ref unavailable")
                 resolved_base_ref = verified_base
                 resolved_default_sha = code_mower_threat_model.resolve_verified_pr_default_branch_sha(
-                    pr_meta, repo_root=resolved_repo_path, fetch_branch_head_sha=lambda b: github_pr.fetch_branch_head_sha(args.repo, b, token=token),
+                    pr_meta, repo_root=resolved_repo_path, fetch_branch_head_sha=lambda b: github_pr.fetch_branch_head_sha(args.repo, b, token=token), audited_head_sha=args.expected_head_sha or pr_worktree.run_git_text(resolved_repo_path, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).strip(),
                 )
                 run_git = lambda rp, a: pr_worktree.run_git_text(rp, a)  # noqa: E731
                 t_blockers, t_profile = cm_config.load_trusted_audit_policy(resolved_repo_path, verified_base, run_git)

@@ -34,7 +34,7 @@ def extract_pr_default_branch(pr_meta: Mapping[str, Any] | None) -> str | None:
 
 
 def resolve_verified_pr_default_branch_sha(
-    pr_meta: Mapping[str, Any] | None, *, repo_root: str | Path, fetch_branch_head_sha: Callable[[str], str | None], run_git: GitRunner | None = None,
+    pr_meta: Mapping[str, Any] | None, *, repo_root: str | Path, fetch_branch_head_sha: Callable[[str], str | None], audited_head_sha: str | None = None, run_git: GitRunner | None = None,
 ) -> str | None:
     """Resolve and fetch (if missing locally) the GitHub-verified default-branch commit SHA."""
     default_branch = extract_pr_default_branch(pr_meta)
@@ -60,7 +60,8 @@ def resolve_verified_pr_default_branch_sha(
                 return None
         if _verify_commit_object(root, norm, runner) is None:
             return None
-    return norm if _head_not_in_commit(root, head_sha, norm, runner) else None
+    heads = (head_sha, audited_head_sha) if audited_head_sha is not None else (head_sha,)
+    return norm if all(_head_not_in_commit(root, h, norm, runner) for h in heads) else None
 
 
 def load_verified_pr_threat_model(
@@ -139,14 +140,20 @@ def _target_remote_for_ref(repo_root: Path, base_ref: str | None, runner: GitRun
         return None, True
     if not isinstance(base_ref, str) or not base_ref:
         return ("origin" if remotes == ("origin",) else None), True
-    if not base_ref.startswith("refs/heads/"):
-        rest = base_ref[len("refs/remotes/") :] if base_ref.startswith("refs/remotes/") else ("" if base_ref.startswith("refs/") else base_ref)
-        if matched := next((r for r in sorted(remotes, key=len, reverse=True) if rest.startswith(f"{r}/")), None):
-            return matched, True
-        if base_ref.startswith("refs/remotes/"):
+    full_ref: str | None = base_ref if base_ref.startswith("refs/") else None
+    if full_ref is None and is_safe_branch_ref(base_ref):
+        cands = (f"refs/heads/{base_ref}", f"refs/remotes/{base_ref}", f"refs/tags/{base_ref}")
+        ref_proc = runner(repo_root, ("for-each-ref", "--format=%(refname)", *cands))
+        if ref_proc.returncode != 0:
             return None, True
-    branch = base_ref[len("refs/heads/") :] if base_ref.startswith("refs/heads/") else ("" if base_ref.startswith("refs/") else base_ref)
-    if branch and is_safe_branch_ref(branch):
+        found = {line for line in (_decode_utf8(ref_proc.stdout, strip=False) or "").splitlines() if line in cands}
+        if len(found) > 1:
+            return None, True
+        full_ref = next(iter(found), None)
+    if full_ref and full_ref.startswith("refs/remotes/"):
+        rest = full_ref[len("refs/remotes/") :]
+        return next((r for r in sorted(remotes, key=len, reverse=True) if rest.startswith(f"{r}/")), None), True
+    if full_ref and full_ref.startswith("refs/heads/") and is_safe_branch_ref(branch := full_ref[len("refs/heads/") :]):
         cfg = runner(repo_root, ("config", "--get", f"branch.{branch}.remote"))
         if cfg.returncode != 1:
             tracked = _decode_utf8(cfg.stdout) if cfg.returncode == 0 else None
@@ -175,15 +182,19 @@ def resolve_default_branch_ref(
             sym_ref = _decode_utf8(sym_proc.stdout)
             return _resolve_exact_ref(root, sym_ref, prefix=remote_prefix, runner=runner) if sym_ref else None
         return None
-    if not has_remotes and allow_fallback_base_ref and fallback_base_ref in _LOCAL_DEFAULT_REFS:
-        proc = runner(root, ("for-each-ref", "--format=%(refname) %(objectname)", *_LOCAL_DEFAULT_REFS))
-        text = _decode_utf8(proc.stdout, strip=False) if proc.returncode == 0 else None
-        entries = {p[0]: p[1].lower() for line in (text.splitlines() if text else ()) if len(p := line.split(" ", 1)) == 2 and p[0] in _LOCAL_DEFAULT_REFS}
-        if fallback_base_ref not in entries or len(set(entries.values())) != 1:
-            return None
-        sha = _verify_commit_object(root, entries[fallback_base_ref], runner)
-        if sha is not None and (expected_fallback_sha is None or sha == expected_fallback_sha.strip().lower()):
-            return sha
+    if not has_remotes and allow_fallback_base_ref and isinstance(fallback_base_ref, str):
+        local_ref = f"refs/heads/{fallback_base_ref}" if fallback_base_ref in {"main", "master"} else fallback_base_ref
+        if local_ref in _LOCAL_DEFAULT_REFS:
+            tag_ref = f"refs/tags/{fallback_base_ref}" if fallback_base_ref in {"main", "master"} else None
+            query = (*_LOCAL_DEFAULT_REFS, tag_ref) if tag_ref else _LOCAL_DEFAULT_REFS
+            proc = runner(root, ("for-each-ref", "--format=%(refname) %(objectname)", *query))
+            text = _decode_utf8(proc.stdout, strip=False) if proc.returncode == 0 else None
+            entries = {p[0]: p[1].lower() for line in (text.splitlines() if text else ()) if len(p := line.split(" ", 1)) == 2 and p[0] in query}
+            if (tag_ref and tag_ref in entries) or local_ref not in entries or len(set(entries.values())) != 1:
+                return None
+            sha = _verify_commit_object(root, entries[local_ref], runner)
+            if sha is not None and (expected_fallback_sha is None or sha == expected_fallback_sha.strip().lower()):
+                return sha
     return None
 
 
