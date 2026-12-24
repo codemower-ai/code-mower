@@ -122,21 +122,43 @@ class PrStewardReconcilerTests(unittest.TestCase):
             # Custom mapped builder label alias (builder:custom-bot -> cursor) resolves @cursor without double-counting,
             # and unrelated PR events (e.g. edited without base change) preserve valid builder mentions!
             pol_alias = policy_parity.RepoPolicy(steward_surface_ci_failures=True, pr_ops_config={"lanes": {"codex": {"author_lane": "codex"}}, "builder_identity": {"enabled": True, "labels": {"builder:custom-bot": "cursor"}, "fix_round_mentions": {"cursor": "@cursor"}}})
+            before_alias_c = len(srv.posted_comments)
             srv.setup_pr(20, head_sha=SHA_A, labels=("builder:custom-bot",), checks=[{"name": "ci/unit", "head_sha": SHA_A, "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}}])
             Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol_alias}, state_store=store).reconcile_pr(REPO, 20, event_action="edited")
-            self.assertIn("@cursor", srv.posted_comments[-1][1])
+            self.assertEqual((len(srv.posted_comments), srv.posted_comments[-1][0], "@cursor" in srv.posted_comments[-1][1]), (before_alias_c + 1, f"/repos/{REPO}/issues/20/comments", True))
             # Missing live head.sha fails closed (never falls back to snapshot.head_sha); draft PR skips CI comment!
             srv.setup_pr(21, head_sha=SHA_A); stale21 = json.loads(json.dumps(srv.prs[(REPO, 21)]))  # noqa: E702
             srv.prs[(REPO, 21)]["head"].pop("sha", None)
             snap21 = PullRequestSnapshot(repo=REPO, repo_id=101, pr_number=21, head_sha=SHA_A, state="open", draft=False, author="dev", labels=(), head_ref="cursor/steward-demo", base_ref="main", default_branch="main", updated_at="", changed_files=("src/app.py",), repo_policy=pol)
             rec_restarted._reconcile_pr_steward(snap21, stale21, verdict=GateVerdict(repo=REPO, pr_number=21, head_sha=SHA_A, state="pending", description="p"), repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0)
             self.assertEqual(len(srv.update_calls), 6)
-            # Stale evaluation (live head moved to SHA_B) must NOT overwrite or post CI comment for SHA_A!
+            # Stale evaluation (live head moved to SHA_B) or PR converted to draft must NOT post CI comment!
             srv.setup_pr(19, head_sha=SHA_B)
             before_c = len(srv.posted_comments)
             snap19 = PullRequestSnapshot(repo=REPO, repo_id=101, pr_number=19, head_sha=SHA_A, state="open", draft=False, author="dev", labels=(), head_ref="cursor/steward-demo", base_ref="main", default_branch="main", updated_at="", changed_files=("src/app.py",), check_runs=({"name": "ci/unit", "head_sha": SHA_A, "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}},), repo_policy=pol)
             rec_restarted._reconcile_pr_steward(snap19, srv.prs[(REPO, 19)], verdict=GateVerdict(repo=REPO, pr_number=19, head_sha=SHA_A, state="failure", description="f", reasons=("ci_failed",)), repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0, resolved_builder="cursor")
+            srv.setup_pr(22, head_sha=SHA_A); confirmed22 = json.loads(json.dumps(srv.prs[(REPO, 22)])); srv.prs[(REPO, 22)]["draft"] = True  # noqa: E702
+            snap22 = PullRequestSnapshot(repo=REPO, repo_id=101, pr_number=22, head_sha=SHA_A, state="open", draft=False, author="dev", labels=(), head_ref="cursor/steward-demo", base_ref="main", default_branch="main", updated_at="", changed_files=("src/app.py",), check_runs=({"name": "ci/unit", "head_sha": SHA_A, "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}},), repo_policy=pol)
+            rec_restarted._reconcile_pr_steward(snap22, confirmed22, verdict=GateVerdict(repo=REPO, pr_number=22, head_sha=SHA_A, state="failure", description="f", reasons=("ci_failed",)), repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0, resolved_builder="cursor")
             self.assertEqual(len(srv.posted_comments), before_c)
+            # Post-mint live PR drift (converted to draft during token mint) aborts update and releases budget slot!
+            srv.setup_pr(23, head_sha=SHA_A); confirmed23 = json.loads(json.dumps(srv.prs[(REPO, 23)]))  # noqa: E702
+            rec_drift = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
+            orig_mint = rec_drift._client.token_provider.mint_auto_merge_token
+            def _mint_and_drift(slug_arg: str) -> Any:
+                srv.prs[(REPO, 23)]["draft"] = True
+                return orig_mint(slug_arg)
+            rec_drift._client.token_provider.mint_auto_merge_token = _mint_and_drift  # type: ignore[method-assign]
+            snap23 = PullRequestSnapshot(repo=REPO, repo_id=101, pr_number=23, head_sha=SHA_A, state="open", draft=False, author="dev", labels=(), head_ref="cursor/steward-demo", base_ref="main", default_branch="main", updated_at="", changed_files=("src/app.py",), repo_policy=pol)
+            rec_drift._reconcile_pr_steward(snap23, confirmed23, verdict=GateVerdict(repo=REPO, pr_number=23, head_sha=SHA_A, state="pending", description="p"), repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0)
+            self.assertEqual((len(srv.update_calls), store.get_steward_branch_update(REPO, 23)), (6, (0, "")))
+            # Automatic policy refresh disabling steward without bumping generation fails closed!
+            srv.setup_pr(24, head_sha=SHA_A); confirmed24 = json.loads(json.dumps(srv.prs[(REPO, 24)]))  # noqa: E702
+            rec_pol = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
+            rec_pol._repo_policies[REPO] = policy_parity.RepoPolicy(steward_auto_update_branch=False, steward_surface_ci_failures=False)
+            snap24 = PullRequestSnapshot(repo=REPO, repo_id=101, pr_number=24, head_sha=SHA_A, state="open", draft=False, author="dev", labels=(), head_ref="cursor/steward-demo", base_ref="main", default_branch="main", updated_at="", changed_files=("src/app.py",), check_runs=({"name": "ci/unit", "head_sha": SHA_A, "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}},), repo_policy=pol)
+            rec_pol._reconcile_pr_steward(snap24, confirmed24, verdict=GateVerdict(repo=REPO, pr_number=24, head_sha=SHA_A, state="failure", description="f", reasons=("ci_failed",)), repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0)
+            self.assertEqual((len(srv.update_calls), len(srv.posted_comments)), (6, before_c))
 
 
 if __name__ == "__main__":

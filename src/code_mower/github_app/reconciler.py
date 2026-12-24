@@ -3700,10 +3700,18 @@ class Reconciler:
                 or self._client.token_provider.config.profile.name != "active_pr_ops" or self._client.token_provider.is_halted_for(repo=snapshot.repo)):
             return False
         slug, pr_number, head_sha = snapshot.repo, snapshot.pr_number, snapshot.head_sha.lower()
+        snap_branch_tag = self._branch_tag(snapshot.default_branch) if snapshot.default_branch else ""
         def _policy_current() -> bool:
+            if self._client.token_provider.is_halted_for(repo=slug): return False  # noqa: E701
             with self._policy_lock:
+                if self._policy_generations.get(slug, 0) != snapshot_policy_gen: return False  # noqa: E701
                 cur = self._repo_policies.get(slug)
-                return self._policy_generations.get(slug, 0) == snapshot_policy_gen and (cur is None or cur.policy_error is None)
+                if cur is None: return not self._is_policy_auto_read_enabled()  # noqa: E701
+                if cur.policy_error is not None or cur != policy: return False  # noqa: E701
+                if slug not in self._pinned_policy_repos:
+                    if self._is_auto_read_expired(self._policy_cached_at.get(slug)): return False  # noqa: E701
+                    if snap_branch_tag and self._policy_branches.get(slug) != snap_branch_tag: return False  # noqa: E701
+                return True
         def _is_fork(pr_obj: Mapping[str, Any]) -> bool:
             hr = pr_obj["head"].get("repo") if isinstance(pr_obj.get("head"), Mapping) else None
             return not isinstance(hr, Mapping) or str(hr.get("full_name") or "").strip().lower() != slug or (snapshot.repo_id is not None and type(hr.get("id")) is int and hr["id"] != snapshot.repo_id)
@@ -3764,11 +3772,14 @@ class Reconciler:
                 try:
                     live_plan = _plan_for(self._client.get_pull_request(slug, pr_number), require_live_default=True)
                     if live_plan.should_update and live_plan.expected_head_sha and _policy_current() and _try_reserve(live_plan.expected_head_sha):
+                        update_attempted = False
                         try:
                             tok = self._client.token_provider.mint_auto_merge_token(slug)
-                            if not _policy_current():
+                            post_plan = _plan_for(self._client.get_pull_request(slug, pr_number), require_live_default=True) if _policy_current() else steward.StewardBranchUpdatePlan(False, "policy_stale")
+                            if not (post_plan.should_update and post_plan.expected_head_sha == live_plan.expected_head_sha and _policy_current()):
                                 _release(live_plan.expected_head_sha, clear_sha_only=False)
                             else:
+                                update_attempted = True
                                 self._client.update_pr_branch(slug, pr_number, expected_head_sha=live_plan.expected_head_sha, token_override=tok)
                                 branch_updated = True
                         except _FATAL_AUTH_ERRORS:
@@ -3778,7 +3789,7 @@ class Reconciler:
                             _release(live_plan.expected_head_sha, clear_sha_only=False)
                             raise
                         except GitHubAPIError as exc:
-                            if exc.status == 429: _release(live_plan.expected_head_sha, clear_sha_only=False)  # noqa: E701
+                            if not update_attempted or exc.status == 429: _release(live_plan.expected_head_sha, clear_sha_only=False)  # noqa: E701
                             elif exc.status >= 500: _release(live_plan.expected_head_sha, clear_sha_only=True)  # noqa: E701
                             raise
                         except (GitHubAppAuthError, PermissionProfileError, ValueError):
@@ -3819,7 +3830,9 @@ class Reconciler:
             try: cur_pr = self._client.get_pull_request(slug, pr_number)  # noqa: E701
             except _FATAL_AUTH_ERRORS: raise  # noqa: E701
             except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, ValueError): return False  # noqa: E701
-            return _policy_current() and isinstance(cur_pr, Mapping) and str(cur_pr.get("state") or "").lower() == "open" and isinstance(ch := cur_pr.get("head"), Mapping) and str(ch.get("sha") or "").strip().lower() == head_sha
+            return (_policy_current() and isinstance(cur_pr, Mapping) and str(cur_pr.get("state") or "").lower() == "open"
+                    and not bool(cur_pr.get("draft")) and not _is_fork(cur_pr)
+                    and isinstance(ch := cur_pr.get("head"), Mapping) and str(ch.get("sha") or "").strip().lower() == head_sha)
         try:
             if failing:
                 cfg = policy.pr_ops_config if isinstance(policy.pr_ops_config, Mapping) else {}
