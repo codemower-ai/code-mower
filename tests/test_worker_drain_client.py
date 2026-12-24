@@ -45,7 +45,7 @@ def _status(*, global_draining: bool = True, in_flight: int = 0, drained: bool =
 class WorkerDrainClientTests(unittest.TestCase):
     def test_drain_immediate_no_wait_and_wire_headers(self) -> None:
         opener = _StubOpener([_drain_resp(reason="release", by="ops"), _drain_resp(in_flight=2)])
-        res = worker_drain.drain_and_wait(BASE_URL, TOKEN, reason="release", requested_by="ops", opener=opener)
+        res = worker_drain.drain_and_wait(BASE_URL, TOKEN, reason="release", requested_by="ops", opener=opener, monotonic=lambda: 0.0)
         self.assertEqual((res["ok"], res["drained"], res["in_flight_jobs"], res["waited"], res["polls"]), (True, True, 0, False, 0))
         req, timeout = opener.requests[0]
         self.assertEqual((req.full_url, req.get_method(), timeout), (f"{BASE_URL}/worker/drain", "POST", 15.0))

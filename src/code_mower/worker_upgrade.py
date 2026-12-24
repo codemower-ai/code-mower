@@ -355,6 +355,8 @@ def _verify_active_drain_and_baseline(
     """Poll until our drain is verified active and the target worker reports a fresh post-drain idle heartbeat."""
     if not target_worker_id or not target_worker_id.strip():
         return None, set(), "missing target_worker_id before worker update", False
+    if wid not in (worker_drain.GLOBAL_DRAIN_TARGET, target_worker_id):
+        return None, set(), f"worker drain ({wid}) does not cover target worker_id {target_worker_id!r}", False
     if not all(k in drain_resp for k in ("reason", "requested_by", "requested_at")):
         return None, set(), "worker drain response missing ownership marker fields", False
     req_at = _finite_float(drain_resp.get("requested_at"))
@@ -373,7 +375,7 @@ def _verify_active_drain_and_baseline(
             if float(monotonic()) > deadline:
                 return None, set(), last_err, False
             markers = worker_drain._drain_markers(st.get("draining_workers")) if isinstance(st, Mapping) else None
-            if not isinstance(st, Mapping) or markers is None:
+            if not isinstance(st, Mapping) or markers is None or not isinstance(st.get("workers"), list):
                 last_err = "control-plane /worker/status returned invalid payload before worker update"
             elif wid not in markers or not worker_drain._marker_matches(markers[wid], drain_resp):
                 return None, set(), f"worker drain ({wid}) was cleared or replaced before worker update started", True
@@ -419,6 +421,8 @@ def _wait_draining_worker_ready(
     req_at = _finite_float(drain_resp.get("requested_at"))
     min_seen: float = max(v for v in (old_base, new_base, req_at) if v is not None)
     max_old_seen: float = old_base
+    if wid not in (worker_drain.GLOBAL_DRAIN_TARGET, new_wid):
+        return None, max_old_seen, f"worker drain ({wid}) does not cover target worker_id {new_wid!r}", False, False
     if new_wid != old_wid:
         if pre_upgrade_online is None or isinstance(pre_upgrade_online, (str, bytes)) or any(not isinstance(x, str) or not x.strip() for x in pre_upgrade_online):
             return None, max_old_seen, "missing or invalid pre_upgrade_online worker collection for rotated worker_id", False, False
@@ -438,7 +442,7 @@ def _wait_draining_worker_ready(
             if float(monotonic()) > deadline:
                 return None, max_old_seen, last_err, False, False
             markers = worker_drain._drain_markers(st.get("draining_workers")) if isinstance(st, Mapping) else None
-            if not isinstance(st, Mapping) or markers is None:
+            if not isinstance(st, Mapping) or markers is None or not isinstance(st.get("workers"), list):
                 confirmed_drain, last_err = False, "control-plane /worker/status returned invalid payload after worker restart"
             elif wid not in markers or not worker_drain._marker_matches(markers[wid], drain_resp):
                 return None, max_old_seen, f"worker drain ({wid}) was cleared or replaced before post-restart verification completed", True, False

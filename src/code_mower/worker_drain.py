@@ -221,7 +221,7 @@ def _control_plane_request(
     eff_deadline = now + valid_timeout if _deadline is None else min(now + valid_timeout, _deadline)
     http_opener = _build_deadline_opener(eff_deadline, _monotonic, disable_proxies=base_url.lower().startswith("http://")) if opener is None else opener
     try:
-        open_rem = valid_timeout if _deadline is None else min(valid_timeout, _deadline - float(_monotonic()))
+        open_rem = valid_timeout if _deadline is None else min(valid_timeout, eff_deadline - float(_monotonic()))
         if open_rem <= 0:
             raise WorkerDrainError(f"{context} timed out")
         with http_opener.open(req, timeout=open_rem) as resp:

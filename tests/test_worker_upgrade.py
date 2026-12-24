@@ -200,6 +200,8 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         slow_op = mock.Mock(open=lambda req, timeout=0.0: (slow_t.__setitem__(0, 13.0), mock.MagicMock(__enter__=lambda s: s, __exit__=lambda *_a: None, status=200, read=lambda *_a: self.fail("must not read past deadline")))[1])
         with self.assertRaisesRegex(worker_drain.WorkerDrainError, "timed out"):
             worker_drain.drain_and_wait(GATE_URL, SECRET_TOKEN, wait=True, timeout_seconds=2.0, request_timeout_seconds=12.0, opener=slow_op, monotonic=lambda: slow_t[0])
+        with self.assertRaisesRegex(worker_drain.WorkerDrainError, "timed out"):
+            worker_drain.request_worker_drain(GATE_URL, SECRET_TOKEN, timeout_seconds=5.0, opener=mock.Mock(open=lambda *_a, **_kw: self.fail("must not open past per-request deadline")), _deadline=180.0, _monotonic=iter([0.0, 6.0]).__next__)
 
     def test_verify_active_drain_and_wait_draining_worker_ready_helpers(self) -> None:
         d_resp = {"reason": "upg [1]", "requested_by": "fleet-upgrade", "requested_at": 10.0, "drain_id": "1111222233334444"}
@@ -217,7 +219,13 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         )
         self.assertEqual((err, lost, seen_map, "ambig-1" in online_ids), (None, False, {"mac-1": 15.0, "ambig-1": 15.0}, True))
 
-        # Lost drain ownership and running-version downgrade fail immediately.
+        # Lost drain ownership, uncovered drain target, and running-version downgrade fail immediately.
+        _, _, err_cov, lost_cov = worker_upgrade._verify_active_drain_and_baseline(
+            lambda *_a, **_kw: self.fail("must reject uncovered target before polling"), GATE_URL, SECRET_TOKEN, wid="mac-2",
+            target_worker_id="mac-1", target_version="3.2.0", explicit_version=False, drain_resp=d_resp,
+            allow_insecure_localhost=False, deadline=10.0, sleep=lambda _s: None, monotonic=lambda: 0.0,
+        )
+        self.assertEqual((lost_cov, "does not cover" in str(err_cov)), (False, True))
         _, _, err_lost, is_lost = worker_upgrade._verify_active_drain_and_baseline(
             lambda *_a, **_kw: _status_snap([_wrow("mac-1", "3.1.0", 15.0)]), GATE_URL, SECRET_TOKEN, wid="*",
             target_worker_id="mac-1", target_version="3.2.0", explicit_version=False, drain_resp=d_resp,
@@ -266,7 +274,14 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         )
         self.assertEqual((same_seen, same_old, same_err, same_lost, same_conf), (25.0, 15.0, None, False, True))
 
-        # Rotated worker readiness requires old_wid baseline and rejects rotated heartbeats older than old_wid.
+        # Rotated worker readiness requires drain coverage, old_wid baseline, and rejects rotated heartbeats older than old_wid.
+        _, _, cov_err, _, _ = worker_upgrade._wait_draining_worker_ready(
+            lambda *_a, **_kw: self.fail("must reject uncovered rotated worker_id before polling"), GATE_URL, SECRET_TOKEN,
+            wid="mac-1", old_wid="mac-1", new_wid="mac-2", target_version="3.2.0", drain_resp=d_resp,
+            pre_upgrade_seen={"mac-1": 15.0}, pre_upgrade_online={"mac-1"}, allow_insecure_localhost=False,
+            deadline=10.0, sleep=lambda _s: None, monotonic=lambda: 0.0,
+        )
+        self.assertIn("does not cover", str(cov_err))
         _, _, no_base_err, _, _ = worker_upgrade._wait_draining_worker_ready(
             lambda *_a, **_kw: self.fail("must reject missing old_wid baseline before polling"), GATE_URL, SECRET_TOKEN,
             wid="*", old_wid="mac-1", new_wid="mac-2", target_version="3.2.0", drain_resp=d_resp,
