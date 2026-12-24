@@ -2285,6 +2285,7 @@ class Reconciler:
         self._policy_generations: dict[str, int] = {}
         self._policy_branches: dict[str, str] = {}
         self._policy_cached_at: dict[str, float] = {}
+        self._stale_version_policy_repos: dict[str, float] = {}
         self._dirty_store_policy_repos: set[str] = set()
         if budget_thresholds is not None and not isinstance(budget_thresholds, pr_budget.PrBudgetThresholds):
             raise TypeError("budget_thresholds must be a PrBudgetThresholds instance")
@@ -2787,7 +2788,7 @@ class Reconciler:
         return (True, None, None)
     def _is_auto_read_expired(self, cached_at: float | None) -> bool: return cached_at is None or (self._clock() - cached_at) >= self._policy_auto_read_ttl_seconds  # noqa: E701
     def _drop_mem_policy_locked(self, slug: str) -> None:
-        self._repo_policies.pop(slug, None); self._policy_branches.pop(slug, None); self._policy_cached_at.pop(slug, None)  # noqa: E702
+        self._repo_policies.pop(slug, None); self._policy_branches.pop(slug, None); self._policy_cached_at.pop(slug, None); self._stale_version_policy_repos.pop(slug, None)  # noqa: E702
     def _evict_store_policy_locked(self, slug: str, *, auto_read_only: bool) -> Exception | None:
         if self._state_store is None: return None  # noqa: E701
         try:
@@ -2816,24 +2817,28 @@ class Reconciler:
         if is_auto:
             if slug in self._pinned_policy_repos or not self._is_policy_auto_read_enabled() or not self._auto_read_privacy_ok(repo_private): return None  # noqa: E701
             stale_ver = stored_ver != policy_parity.POLICY_PROJECTION_VERSION or stored_tag is None
-            if self._is_auto_read_expired(float(stored["updated_at"])) or (default_branch and stored_tag != self._branch_tag(default_branch)):
+            if self._is_auto_read_expired(float(stored["updated_at"])):
                 self._evict_store_policy_locked(slug, auto_read_only=True); return None  # noqa: E702
-            if fail_closed and stale_ver:
-                return None
+            if not stale_ver and default_branch and stored_tag != self._branch_tag(default_branch):
+                self._evict_store_policy_locked(slug, auto_read_only=True); return None  # noqa: E702
         parsed = policy_parity.parse_repo_policy_projection(stored["policy"])
         if parsed.policy_error is not None:
             if is_auto and self._is_policy_auto_read_enabled():
                 self._evict_store_policy_locked(slug, auto_read_only=True); return None  # noqa: E702
             return parsed if fail_closed else None
         self._repo_policies[slug] = parsed
-        if not is_auto: self._pinned_policy_repos.add(slug)  # noqa: E701
-        elif stale_ver: self._policy_branches[slug] = ""; self._policy_cached_at.pop(slug, None)  # noqa: E701,E702
-        else: self._policy_branches[slug], self._policy_cached_at[slug] = stored_tag, float(stored["updated_at"])  # noqa: E701
+        if not is_auto: self._pinned_policy_repos.add(slug); self._stale_version_policy_repos.pop(slug, None)  # noqa: E701,E702
+        elif stale_ver:
+            self._policy_branches[slug] = ""; self._policy_cached_at.pop(slug, None); self._stale_version_policy_repos[slug] = float(stored["updated_at"])  # noqa: E702
+            if fail_closed: return None  # noqa: E701
+        else: self._policy_branches[slug], self._policy_cached_at[slug] = stored_tag, float(stored["updated_at"]); self._stale_version_policy_repos.pop(slug, None)  # noqa: E701,E702
         return parsed
     def get_repo_policy(self, repo: str) -> policy_parity.RepoPolicy | None:
         slug, known_meta = normalize_repo_slug(repo), getattr(self._client, "_known_repo_meta", None)
         repo_private = known_meta(slug)[1] if callable(known_meta) else None
         with self._policy_lock:
+            if (stale_ts := self._stale_version_policy_repos.get(slug)) is not None and self._is_auto_read_expired(stale_ts):
+                self._drop_mem_policy_locked(slug); self._evict_store_policy_locked(slug, auto_read_only=True); return None  # noqa: E702
             if slug in self._repo_policies: return None if (slug not in self._pinned_policy_repos and not self._auto_read_privacy_ok(repo_private)) else self._repo_policies[slug]  # noqa: E701
             return self._load_policy_from_store_locked(slug, fail_closed=False, repo_private=repo_private)
     def set_repo_policy(self, repo: str, policy: policy_parity.RepoPolicy, *, source_actor: object = None) -> None:
@@ -2861,8 +2866,8 @@ class Reconciler:
                 if slug in self._pinned_policy_repos or not self._is_policy_auto_read_enabled() or self._is_auto_read_expired(float(row["updated_at"])): return  # noqa: E701
                 stale_ver = info[2] != policy_parity.POLICY_PROJECTION_VERSION or info[1] is None
                 self._repo_policies[slug], self._policy_branches[slug] = policy, ("" if stale_ver else info[1])
-                if stale_ver: self._policy_cached_at.pop(slug, None)  # noqa: E701
-                else: self._policy_cached_at[slug] = float(row["updated_at"])  # noqa: E701
+                if stale_ver: self._policy_cached_at.pop(slug, None); self._stale_version_policy_repos[slug] = float(row["updated_at"])  # noqa: E701,E702
+                else: self._policy_cached_at[slug] = float(row["updated_at"]); self._stale_version_policy_repos.pop(slug, None)  # noqa: E701,E702
                 self._pinned_policy_repos.discard(slug)
             else:
                 self._drop_mem_policy_locked(slug); self._repo_policies[slug] = policy; self._pinned_policy_repos.add(slug)  # noqa: E702
@@ -3571,7 +3576,15 @@ class Reconciler:
                     self._workflow_meta_cache.popitem(last=False)
         return wf
     def _effective_publish_context(self, slug: str, publish_context: str | None, repo_policy: policy_parity.RepoPolicy | None) -> str | None:
-        return (self._shadow_status_context if (self._shadow_status_context and ((rc := getattr(self._client, "_repo_status_contexts", None)) is None or rc.get(slug) == self._shadow_status_context)) else None) if (publish_context == GATE_STATUS_CONTEXT and repo_policy is not None and repo_policy.policy_error is None and repo_policy.gate_publisher_explicit and repo_policy.gate_publisher != "cloud_app") else publish_context
+        pol = repo_policy
+        if pol is not None and pol.policy_error is not None:
+            norm_slug = normalize_repo_slug(slug)
+            with self._policy_lock:
+                stale_ts = self._stale_version_policy_repos.get(norm_slug)
+                cached = self._repo_policies.get(norm_slug) if stale_ts is not None and not self._is_auto_read_expired(stale_ts) else None
+            if cached is not None and cached.policy_error is None:
+                pol = cached
+        return (self._shadow_status_context if (self._shadow_status_context and ((rc := getattr(self._client, "_repo_status_contexts", None)) is None or rc.get(slug) == self._shadow_status_context)) else None) if (publish_context == GATE_STATUS_CONTEXT and pol is not None and pol.policy_error is None and pol.gate_publisher_explicit and pol.gate_publisher != "cloud_app") else publish_context
 
     def _resolve_repo_policy(self, slug: str, default_branch: str | None = None, *, repo_private: bool | None = None) -> policy_parity.RepoPolicy | None:
         slug, known_meta = normalize_repo_slug(slug), getattr(self._client, "_known_repo_meta", None)
@@ -3582,7 +3595,8 @@ class Reconciler:
                 if slug in self._repo_policies:
                     if slug in self._pinned_policy_repos: return self._repo_policies[slug]  # noqa: E701
                     if not self._auto_read_privacy_ok(repo_private): self._drop_mem_policy_locked(slug)  # noqa: E701
-                    elif self._policy_cached_at.get(slug) is None: pass  # noqa: E701
+                    elif (stale_ts := self._stale_version_policy_repos.get(slug)) is not None:
+                        if self._is_auto_read_expired(stale_ts): self._drop_mem_policy_locked(slug); self._evict_store_policy_locked(slug, auto_read_only=True)  # noqa: E701,E702
                     elif self._is_auto_read_expired(self._policy_cached_at.get(slug)) or (bool(branch_tag) and self._policy_branches.get(slug) != branch_tag):
                         self._drop_mem_policy_locked(slug); self._evict_store_policy_locked(slug, auto_read_only=True)  # noqa: E702
                     else: return self._repo_policies[slug]  # noqa: E701
@@ -3615,12 +3629,17 @@ class Reconciler:
                     try:
                         saved = self._state_store.upsert_repo_policy(slug, projection, updated_by=actor, now=now_ts, preserve_pinned=True)
                         self._dirty_store_policy_repos.discard(slug)
-                    except (GateStateStoreError, sqlite3.Error) as exc: return policy_parity.RepoPolicy(policy_error="repo_policy_invalid") if isinstance(exc, GateStateStoreCorruptError) else policy  # noqa: E701
+                    except (GateStateStoreError, sqlite3.Error) as exc:
+                        if isinstance(exc, GateStateStoreCorruptError): return policy_parity.RepoPolicy(policy_error="repo_policy_invalid")  # noqa: E701
+                        self._stale_version_policy_repos.pop(slug, None); self._dirty_store_policy_repos.add(slug)  # noqa: E702
+                        self._repo_policies[slug], self._policy_branches[slug], self._policy_cached_at[slug] = policy, branch_tag, now_ts
+                        return policy
                     if not self._auto_read_actor_tag(saved.get("updated_by"))[0]:
                         synced = policy_parity.parse_repo_policy_projection(saved["policy"])
                         if synced.policy_error is not None: return synced  # noqa: E701
                         self._drop_mem_policy_locked(slug); self._repo_policies[slug] = synced; self._pinned_policy_repos.add(slug)  # noqa: E702
                         return synced
+                self._stale_version_policy_repos.pop(slug, None)
                 self._repo_policies[slug], self._policy_branches[slug], self._policy_cached_at[slug] = policy, branch_tag, now_ts
                 return policy
         return policy_parity.RepoPolicy(policy_error="repo_policy_invalidated")

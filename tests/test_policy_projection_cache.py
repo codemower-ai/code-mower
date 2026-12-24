@@ -65,13 +65,14 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
                 with rec._policy_lock:
                     self.assertIsNone(rec._load_policy_from_store_locked(REPO, fail_closed=True, default_branch="main", repo_private=True), stale_actor)
 
-                # Failed refresh preserves the stale v1 gate_publisher=actions restriction; successful refresh upgrades to v2.
+                # Failed refresh (even with empty in-memory cache and bare/malformed actors) preserves the SQLite
+                # gate_publisher=actions fallback row; subsequent successful refresh atomically upgrades it to v2.
                 store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_GHA_PUBLISHER), updated_by=stale_actor, now=server.clock())
                 rec_read = Reconciler(cli, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=300.0)
-                self.assertEqual((rec_read.get_repo_policy(REPO).gate_publisher, REPO in rec_read._policy_cached_at), ("actions", False), stale_actor)
                 server.files_by_key[(REPO, ".code-mower/policy.yml", "main")] = (403, {"message": "Forbidden"})
-                self.assertEqual(rec_read._resolve_repo_policy(REPO, default_branch="main", repo_private=True).policy_error, "repo_policy_read_forbidden")
-                self.assertIsNone(rec_read._effective_publish_context(REPO, GATE_STATUS_CONTEXT, rec_read.get_repo_policy(REPO)), stale_actor)
+                err_pol = rec_read._resolve_repo_policy(REPO, default_branch="main", repo_private=True)
+                self.assertEqual((err_pol.policy_error, store.get_repo_policy(REPO) is not None, rec_read.get_repo_policy(REPO).gate_publisher, REPO in rec_read._policy_cached_at), ("repo_policy_read_forbidden", True, "actions", False), stale_actor)
+                self.assertEqual((rec_read._effective_publish_context(REPO, GATE_STATUS_CONTEXT, err_pol), rec_read._effective_publish_context(REPO, GATE_STATUS_CONTEXT, rec_read.get_repo_policy(REPO))), (None, None), stale_actor)
                 server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_WITH_DOCS, sha=BLOB_1)
                 resolved = rec_read._resolve_repo_policy(REPO, default_branch="main", repo_private=True)
                 assert resolved is not None
