@@ -178,8 +178,11 @@ def preflight_worker_host(
         old_wid = worker_drain._validate_worker_id(raw_wid.strip() if isinstance(raw_wid, str) else raw_wid)
         if old_wid == worker_drain.GLOBAL_DRAIN_TARGET:
             return None, "worker host status reported invalid wildcard worker_id '*'"
-        if valid_wid != worker_drain.GLOBAL_DRAIN_TARGET and old_wid != valid_wid:
-            return None, f"worker_id mismatch: --worker-id {valid_wid!r} != target host ({old_wid})"
+        if valid_wid != worker_drain.GLOBAL_DRAIN_TARGET:
+            if old_wid != valid_wid:
+                return None, f"worker_id mismatch: --worker-id {valid_wid!r} != target host ({old_wid})"
+            if isinstance(pid := st_host.get("pid"), int) and not isinstance(pid, bool) and old_wid.endswith(f"-{pid}"):
+                return None, f"worker {old_wid!r} uses a PID-derived worker_id that rotates on restart; use global drain ('*') or configure a static worker_id"
         if not explicit_version:
             hv = st_host.get("version")
             nv = doctor_fleet._norm_ver(hv) if isinstance(hv, str) else None
@@ -423,8 +426,6 @@ def upgrade_worker_safely(
                 try:
                     update_uncertain = True
                     u_res = eff_upd(version=valid_ver, host=ssh_host, apply=True)
-                    if isinstance(u_res, Mapping):
-                        update_uncertain = False
                     rst = u_res.get("restart") if isinstance(u_res, Mapping) else None
                     svc = u_res.get("service") if isinstance(u_res, Mapping) else None
                     if not isinstance(u_res, Mapping) or u_res.get("ok") is not True:
@@ -437,15 +438,23 @@ def upgrade_worker_safely(
                         u_err = f"worker runtime verification failed after restart (expected healthy running v{valid_ver})"
                         upd_out, w_errors = {"ok": False, "status": "error", "error": u_err}, [*w_errors, f"self_update: {u_err}"]
                     else:
-                        upd_out = {k: u_res[k] for k in ("ok", "status", "host", "before_version", "after_version") if k in u_res}
-                        if isinstance(sw := svc.get("worker_id"), str) and sw.strip():
-                            new_wid = sw.strip()
+                        cand_wid = sw.strip() if isinstance(sw := svc.get("worker_id"), str) and sw.strip() else None
+                        if cand_wid and old_wid and cand_wid != old_wid and cand_wid in pre_upgrade_online:
+                            u_err = f"rotated worker_id {cand_wid!r} was already active on another worker before upgrade"
+                            upd_out, w_errors = {"ok": False, "status": "error", "error": u_err}, [*w_errors, f"self_update: {u_err}"]
+                        elif wid != worker_drain.GLOBAL_DRAIN_TARGET and cand_wid and cand_wid != wid:
+                            u_err = f"worker_id rotated from {wid!r} to {cand_wid!r} under targeted drain"
+                            upd_out, w_errors = {"ok": False, "status": "error", "error": u_err}, [*w_errors, f"self_update: {u_err}"]
+                        else:
+                            update_uncertain = False
+                            upd_out = {k: u_res[k] for k in ("ok", "status", "host", "before_version", "after_version") if k in u_res}
+                            new_wid = cand_wid
                 except (worker_service.WorkerServiceError, runners.RunnerError, ValueError, OSError, subprocess.SubprocessError) as exc:
                     u_err = _scrub(str(exc), clean_tok, env_token, drain_token)
                     upd_out, w_errors = {"ok": False, "status": "error", "error": u_err}, [*w_errors, f"self_update: {u_err}"]
         finally:
             if update_uncertain:
-                r_msg = "worker self-update was interrupted, timed out, or disconnected; leaving drain active until worker host is verified"
+                r_msg = "worker self-update did not verify a clean restart and runtime; leaving drain active until worker host is verified"
                 resume_out, w_errors = {"ok": False, "skipped": True, "error": r_msg}, [*w_errors, f"resume: {r_msg}"]
             elif drain_token is not None or drain_attempted:
                 r_kw: dict[str, Any] = {"worker_id": wid, "expected_reason": drain_reason, "expected_requested_by": requested_by, "allow_insecure_localhost": eff_allow_loc}
@@ -471,8 +480,6 @@ def upgrade_worker_safely(
     if not w_errors:
         settle_deadline = float(monotonic()) + valid_settle_timeout
         target_id = new_wid or (old_wid if wid == worker_drain.GLOBAL_DRAIN_TARGET else wid)
-        if target_id and old_wid and target_id != old_wid and target_id in pre_upgrade_online:
-            w_errors.append(f"convergence: rotated worker_id {target_id!r} was already active on another worker before upgrade")
         if not w_errors and target_id and target_id == old_wid:
             last_b_err: str | None = None
             while True:

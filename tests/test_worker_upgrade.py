@@ -221,11 +221,15 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         for secret in (SECRET_TOKEN, DRAIN_TOKEN):
             self.assertNotIn(secret, json.dumps(res))
 
-        # Unverified restart/runtime and missing/failed post-restart baseline all fail closed while releasing drain.
-        for bad_upd, exp_u in ((_upd_ok("mac-1", "3.2.0", restarted=False), "restart.restarted!=true"), (_upd_ok("mac-1", "3.2.0", running=False), "runtime verification failed")):
+        # Failed/timeout dicts, unverified restart/runtime, and rotated-ID collision all fail closed AND keep drain active.
+        for bad_upd, exp_u, host_u in (({"ok": False, "error": "remote ssh timed out"}, "remote ssh timed out", "mac-mini.local"), (_upd_ok("mac-1", "3.2.0", restarted=False), "restart.restarted!=true", None), (_upd_ok("mac-1", "3.2.0", running=False), "runtime verification failed", None), (_upd_ok("other-1", "3.2.0"), "already active on another worker", None)):
             sr_u, sc_u = [""], [0]
-            res_bu = worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", worker_status_fn=lambda **_kw: _host_ok(), drain_fn=lambda *_a, _sr=sr_u, **kw: (_sr.__setitem__(0, kw["reason"]), _dres("*", kw["reason"]))[1], worker_update_fn=lambda _u=bad_upd, **_kw: _u, resume_fn=lambda *_a, **_kw: {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0}, status_fn=lambda *_a, _sr=sr_u, _sc=sc_u, **_kw: (_sc.__setitem__(0, _sc[0] + 1), _status_snap([_wrow("mac-1", "3.1.0", 95.0)]) if _sc[0] == 1 else _status_snap([_wrow("mac-1", "3.1.0", 100.0, draining=True, drained=True)], draining=[{"worker_id": "*", "reason": _sr[0], "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": DRAIN_ID}], global_draining=True))[1])
-            self.assertEqual((res_bu["ok"], exp_u in res_bu["error"], res_bu["resume"]["ok"]), (False, True, True))
+            res_bu = worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", ssh_host=host_u, worker_status_fn=lambda **_kw: _host_ok(), drain_fn=lambda *_a, _sr=sr_u, **kw: (_sr.__setitem__(0, kw["reason"]), _dres("*", kw["reason"]))[1], worker_update_fn=lambda _u=bad_upd, **_kw: _u, resume_fn=lambda *_a, **_kw: self.fail("must leave drain active on failed or unverified update"), status_fn=lambda *_a, _sr=sr_u, _sc=sc_u, **_kw: (_sc.__setitem__(0, _sc[0] + 1), _status_snap([_wrow("mac-1", "3.1.0", 95.0), _wrow("other-1", "3.1.0", 95.0)]) if _sc[0] == 1 else _status_snap([_wrow("mac-1", "3.1.0", 100.0, draining=True, drained=True), _wrow("other-1", "3.1.0", 100.0, draining=True, drained=True)], draining=[{"worker_id": "*", "reason": _sr[0], "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": DRAIN_ID}], global_draining=True))[1])
+            self.assertEqual((res_bu["ok"], exp_u in res_bu["error"], res_bu["resume"]["skipped"]), (False, True, True))
+
+        # Targeted drain rejects PID-derived worker IDs before draining.
+        res_pid = worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="mac-4242", target_version="3.2.0", worker_status_fn=lambda **_kw: {**_host_ok(wid="mac-4242"), "pid": 4242}, status_fn=lambda *_a, **_kw: _status_snap([_wrow("mac-4242", "3.1.0", 95.0)]), drain_fn=lambda *_a, **_kw: self.fail("must reject PID-derived targeted drain"))
+        self.assertEqual((res_pid["ok"], "PID-derived" in res_pid["error"]), (False, True))
 
         for bad_post, expected_err in ((worker_drain.WorkerDrainError("status unreachable"), "post-restart heartbeat baseline"), (_status_snap([]), "missing post-restart heartbeat baseline")):
             sr_p, sc_p, clk_p = [""], [0], [0.0]
