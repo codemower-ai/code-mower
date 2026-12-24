@@ -173,7 +173,7 @@ def preflight_worker_host(
                     exc.close()
                 return code, b"", None
             except (worker.WorkerControlPlaneError, worker_drain.WorkerDrainError, urlerror.URLError, http.client.HTTPException, OSError, TimeoutError) as exc:
-                return getattr(exc, "status_code", None), b"", str(exc) or type(exc).__name__
+                return getattr(exc, "status_code", None), b"", type(exc).__name__
             return code, raw, None
 
         eff_http = _bounded_get if (check_control_plane and deadline is not None) else (_no_proxy_http_get if (check_control_plane and norm_cp_url.lower().startswith("http://")) else None)

@@ -310,10 +310,10 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
             deadline=10.0, sleep=lambda _s: None, monotonic=lambda: late_c[0],
         )
         self.assertFalse(late_conf)
-        seen_op_dl: list[float] = []
-        with mock.patch.object(worker_service, "run_worker_service_status", side_effect=lambda **kw: (kw["http_get"](f"{GATE_URL}/readyz", {}, 15.0), _host_ok())[1]), mock.patch.object(worker_drain, "_build_deadline_opener", side_effect=lambda dl, *_a, **_kw: (seen_op_dl.append(dl), mock.Mock(open=lambda *_oa, **_okw: (_ for _ in ()).throw(TimeoutError("t"))))[1]):
+        seen_op_dl, seen_http_err = [], []
+        with mock.patch.object(worker_service, "run_worker_service_status", side_effect=lambda **kw: (seen_http_err.append(kw["http_get"](f"{GATE_URL}/readyz", {}, 15.0)[2]), _host_ok())[1]), mock.patch.object(worker_drain, "_build_deadline_opener", side_effect=lambda dl, *_a, **_kw: (seen_op_dl.append(dl), mock.Mock(open=lambda *_oa, **_okw: (_ for _ in ()).throw(OSError("raw-secret-http-detail"))))[1]):
             worker_upgrade.preflight_worker_host(ssh_host=None, cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.2.0", check_control_plane=True, check_active_drains=False, deadline=300.0, monotonic=lambda: 10.0)
-        self.assertEqual(seen_op_dl, [25.0, 25.0])
+        self.assertEqual((seen_op_dl, seen_http_err), ([25.0, 25.0], ["OSError"]))
         pf_clk = [0.0]
         pf_wid, pf_err = worker_upgrade.preflight_worker_host(
             ssh_host=None, cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.2.0",
