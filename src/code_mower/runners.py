@@ -751,7 +751,7 @@ def check_runner_venv_update(venv_path: Path, *, target: str, allow_downgrade: b
     return {"venv_path": str(venv_path), "status": "update_available" if avail else "up_to_date", "current_version": cur_ver, "target_version": validated_target or target, "update_available": avail, **extra}
 
 
-def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None = None, target: str | None = "latest", dry_run: bool = False, runners_dir: str | Path | None = None, home: Path | None = None, run: RunFn | None = None, env: Mapping[str, str] | None = None, include_runners: bool = True, allow_downgrade: bool = True, no_cache_dir: bool = True) -> dict[str, Any]:
+def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None = None, target: str | None = "latest", dry_run: bool = False, runners_dir: str | Path | None = None, home: Path | None = None, run: RunFn | None = None, env: Mapping[str, str] | None = None, include_runners: bool = True, allow_downgrade: bool = True, no_cache_dir: bool = True, before_mutate: Callable[[], None] | None = None) -> dict[str, Any]:
     validated_target, runner = validate_target(target), (subprocess.run if run is None else run)
     if not allow_downgrade and validated_target is None:
         raise RunnerError("--no-downgrade requires an explicit --target version (not 'latest')")
@@ -803,6 +803,7 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
                 if ro.get("ok") is False and ro.get("status") in {"ahead_of_target", "probe_failed"}:
                     return {**ro, "dry_run": False}
             raise RunnerError(f"unable to lock runner venv {resolved_venv}: {exc}") from exc
+        if before_mutate is not None: before_mutate()  # noqa: E701
         return _execute_local_venv_upgrade(resolved_venv, validated_target, False, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout, no_cache_dir=no_cache_dir)
 
 
