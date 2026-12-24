@@ -442,9 +442,9 @@ def _fd_path_num(target: str | None) -> int | None:
     return None
 
 
-def _strip_redirections_and_stdin(scanned: Sequence[tuple[str, str, int]]) -> tuple[list[str], tuple[str, Any]]:
+def _strip_redirections_and_fds(scanned: Sequence[tuple[str, str, int]]) -> tuple[list[str], dict[int, tuple[str, Any]]]:
     words: list[str] = []
-    fd_map: dict[int, tuple[str, Any]] = {0: ("pipe", None)}
+    fd_map: dict[int, tuple[str, Any]] = {0: ("pipe", None), 1: ("stdout", None), 2: ("stderr", None)}
     i, n = 0, len(scanned)
     while i < n:
         tok, kind, _ = scanned[i]
@@ -474,13 +474,15 @@ def _strip_redirections_and_stdin(scanned: Sequence[tuple[str, str, int]]) -> tu
                         fd_map[fd] = ("other", None)
                 elif op in {"<", "<>"} and (src_fd := _fd_path_num(target)) is not None:
                     fd_map[fd] = fd_map.get(src_fd, ("other", None))
+                elif op in {">", ">>"} and fd != 0 and (src_fd := _fd_path_num(target)) is not None and fd_map.get(src_fd) in {("stdout", None), ("stderr", None)}:
+                    fd_map[fd] = fd_map[src_fd]
                 else:
                     fd_map[fd] = ("other", None)
             i = op_idx + (2 if target is not None else 1)
         else:
             words.append(tok)
             i += 1
-    return words, fd_map[0]
+    return words, fd_map
 
 
 def _parse_shell_opts(toks: Sequence[str], idx: int) -> tuple[int, bool, bool, bool]:
@@ -509,12 +511,16 @@ def _parse_shell_opts(toks: Sequence[str], idx: int) -> tuple[int, bool, bool, b
     return j, saw_c, saw_s, noexec
 
 
-def _is_stdin_shell_tokens(toks: Sequence[str]) -> bool:
+def _shell_input_fd(toks: Sequence[str]) -> int | None:
     idx, _ = _skip_shell_prefixes(toks)
     if idx >= len(toks) or _tok_basename(toks[idx]) not in {"sh", "bash", "zsh", "dash"}:
-        return False
+        return None
     j, saw_c, saw_s, noexec = _parse_shell_opts(toks, idx)
-    return not saw_c and not noexec and (saw_s or j >= len(toks))
+    if saw_c or noexec:
+        return None
+    if saw_s or j >= len(toks):
+        return 0
+    return 0 if toks[j] == "-" else _fd_path_num(toks[j])
 
 
 def _mask_gha_exprs(text: str) -> str:
@@ -605,19 +611,23 @@ def _split_shell_segments(run_s: str, *, _hd_depth: int = 0) -> list[str]:
                 segs.append(s)
                 if seg_heredocs or (after_pipe and pipe_heredocs):
                     try:
-                        words, src = _strip_redirections_and_stdin(_scan_segment(raw_s))
+                        words, fd_map = _strip_redirections_and_fds(_scan_segment(raw_s))
                     except ValueError:
-                        words, src = [], ("other", None)
-                    if _is_stdin_shell_tokens(words):
-                        if src[0] == "heredoc" and (hd := seg_heredocs.get(src[1])) is not None:
+                        words, fd_map = [], {0: ("other", None), 1: ("other", None), 2: ("other", None)}
+                    if (in_fd := _shell_input_fd(words)) is not None and (in_src := fd_map.get(in_fd)) is not None:
+                        if in_src[0] == "heredoc" and (hd := seg_heredocs.get(in_src[1])) is not None:
                             hd[2] = True
-                        elif src[0] == "pipe" and after_pipe:
+                        elif in_src[0] == "pipe" and after_pipe:
                             for hd in pipe_heredocs: hd[2] = True  # noqa: E701
                     if not end_pipeline:
-                        if src[0] != "pipe":
+                        if fd_map[1] != ("stdout", None):
                             pipe_heredocs.clear()
-                        if src[0] == "heredoc" and (hd := seg_heredocs.get(src[1])) is not None:
-                            pipe_heredocs.append(hd)
+                        else:
+                            stdin_src = fd_map[0]
+                            if stdin_src[0] != "pipe":
+                                pipe_heredocs.clear()
+                            if stdin_src[0] == "heredoc" and (hd := seg_heredocs.get(stdin_src[1])) is not None:
+                                pipe_heredocs.append(hd)
             cur.clear()
         seg_heredocs.clear()
         if end_pipeline:
@@ -807,7 +817,7 @@ def _segment_has_cm_invocation(seg: Sequence[str], *, _depth: int = 0) -> bool:
 def _run_has_legacy_cm_cmd(run_s: str, *, _depth: int = 0) -> bool:
     for seg in _split_shell_segments(run_s):
         try:
-            words, stdin_src = _strip_redirections_and_stdin(_scan_segment(seg))
+            words, fd_map = _strip_redirections_and_fds(_scan_segment(seg))
         except ValueError:
             if _INLINE_STANDALONE_ASSIGN_RE.search(seg):
                 return True
@@ -816,7 +826,14 @@ def _run_has_legacy_cm_cmd(run_s: str, *, _depth: int = 0) -> bool:
             continue
         if _segment_has_cm_invocation(words, _depth=_depth):
             return True
-        if stdin_src[0] == "herestring" and stdin_src[1] and _depth < 2 and _is_stdin_shell_tokens(words) and _run_has_legacy_cm_cmd(stdin_src[1], _depth=_depth + 1):
+        if (
+            _depth < 2
+            and (in_fd := _shell_input_fd(words)) is not None
+            and (in_src := fd_map.get(in_fd)) is not None
+            and in_src[0] == "herestring"
+            and in_src[1]
+            and _run_has_legacy_cm_cmd(in_src[1], _depth=_depth + 1)
+        ):
             return True
     return False
 
