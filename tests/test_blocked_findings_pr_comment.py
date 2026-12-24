@@ -82,9 +82,10 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
         self.assertIn("| F2 | P2 | `src/api.py` | 44 | Missing timeout on outbound request |", gh.comments[0]["body"])
         self.assertNotIn("Fix Hint", gh.comments[0]["body"])
         self.assertEqual((cb(_verdict("blocked", head_sha=SHA_B, lane="claude", findings=(FINDING_1,))), len(gh.comments)), ({"pr_comment_synced": True}, 2))
+        # Round 3: PASS updates codex comment in place to RESOLVED without touching claude; replayed older BLOCKED does not revert it.
         gh.head_sha = SHA_C
-        self.assertEqual((cb(_verdict("pass", head_sha=SHA_C, lane="codex")), len(gh.comments)), ({"pr_comment_synced": True}, 2))
-        self.assertEqual(gh.comments[0]["body"], f"### Code Mower `codex` audit — RESOLVED (`{SHA_C[:7]}`)\n\nAll blocking findings resolved on {SHA_C}.\n\n<!-- CODE_MOWER_BLOCKED_FINDINGS:codex -->")
+        self.assertEqual((cb(_verdict("blocked", head_sha=SHA_C, lane="codex", findings=(FINDING_1,))), cb(_verdict("pass", head_sha=SHA_C, lane="codex")), len(gh.comments)), ({"pr_comment_synced": True}, {"pr_comment_synced": True}, 2))
+        self.assertEqual((cb(_verdict("blocked", head_sha=SHA_C, lane="codex", findings=(FINDING_1,))), gh.comments[0]["body"]), ({"pr_comment_synced": False}, f"### Code Mower `codex` audit — RESOLVED (`{SHA_C[:7]}`)\n\nAll blocking findings resolved on {SHA_C}.\n\n<!-- CODE_MOWER_BLOCKED_FINDINGS:codex -->"))
         self.assertIn("<!-- CODE_MOWER_BLOCKED_FINDINGS:claude -->", gh.comments[1]["body"])
 
     def test_opt_in_gate_unavailable_regulated_projection_and_clean_pass(self) -> None:
@@ -208,9 +209,9 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
     def test_marker_truncation_escaping_and_client_patch_ownership_boundary(self) -> None:
         for bad_lane in ("", "Codex", "../x", "a/b", "-bad"): self.assertRaises(ValueError, worker_api.blocked_findings_comment_marker, bad_lane)  # noqa: E701
         v = _verdict("blocked", findings=(FINDING_1,))
-        escaped = worker_api.render_blocked_findings_pr_comment(v, findings_text="### Findings\n\n| F1 | P1 | `src/@types/a.py` | 1 | Strip <!-- x --> @admin and @org/sec-team for a@b.co |\n| F2 | P2 | `b.py` | 2 | Unbalanced ` @ghost mention |")
+        escaped = worker_api.render_blocked_findings_pr_comment(v, findings_text="### Findings\n\n| F1 | P1 | `src/@types/a.py` | 1 | Strip <!-- x --> @admin and @org/sec-team for a@b.co |\n| F2 | P2 | `b.py` | 2 | Unbalanced ` @ghost | @cross ` mention |")
         assert escaped is not None
-        self.assertEqual((escaped.count("<!--"), escaped.count("-->"), "&lt;!--" in escaped, "&#64;admin" in escaped, "&#64;org/sec-team" in escaped, "&#64;ghost" in escaped, "@ghost" not in escaped, "`src/@types/a.py`" in escaped, "a@b.co" in escaped), (1, 1, True, True, True, True, True, True, True))
+        self.assertEqual((escaped.count("<!--"), escaped.count("-->"), "&lt;!--" in escaped, "&#64;admin" in escaped, "&#64;org/sec-team" in escaped, "&#64;ghost" in escaped, "&#64;cross" in escaped, "@ghost" not in escaped, "@cross" not in escaped, "`src/@types/a.py`" in escaped, "a@b.co" in escaped), (1, 1, True, True, True, True, True, True, True, True, True))
         self.assertIsNone(worker_api.render_blocked_findings_pr_comment(v, findings_text="CODE_MOWER_DECISION: waive"))
         bounded = worker_api.render_blocked_findings_pr_comment(v, findings_text="\n".join(f"| F{i} | P2 | `src/mod_{i}.py` | {i} | " + ("x" * 180) + " |" for i in range(120)))
         assert bounded is not None
