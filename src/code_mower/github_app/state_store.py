@@ -216,7 +216,7 @@ class GateStateStore:
                 raise GateStateStoreError(f"unsupported schema_version: {version}")
             tx.execute(_PUB_TABLE_SQL)
             tx.execute(_P2_FOLLOWUP_TABLE_SQL)
-            tx.execute(_DRAIN_TABLE_SQL)
+            tx.execute(_DRAIN_TABLE_SQL); tx.execute("CREATE TABLE IF NOT EXISTS worker_drain_cancellations (worker_id TEXT NOT NULL, requested_by TEXT NOT NULL, canceled_at REAL NOT NULL, PRIMARY KEY (worker_id, requested_by))")  # noqa: E702
             if not _DRAIN_COLUMNS.issubset({r[1] for r in tx.execute("PRAGMA table_info(worker_drain_state)").fetchall()}):
                 raise GateStateStoreError("incomplete schema for table 'worker_drain_state'")
             if "comment_id" not in {r[1] for r in tx.execute("PRAGMA table_info(p2_followup_claims)").fetchall()}: tx.execute("ALTER TABLE p2_followup_claims ADD COLUMN comment_id INTEGER")  # noqa: E701
@@ -309,14 +309,16 @@ class GateStateStore:
             with self._write_tx() as conn:
                 ts = self._now_ts(now)
                 if draining:
+                    if if_not_draining and clean_by:
+                        conn.execute("DELETE FROM worker_drain_cancellations WHERE canceled_at < ?", (ts - 86400.0,))
+                        if conn.execute("SELECT 1 FROM worker_drain_cancellations WHERE worker_id=? AND requested_by=?", (wid, clean_by)).fetchone() is not None: return {"conflict": "drain_canceled", "worker_id": wid, "draining": self._is_worker_draining_tx(conn, wid), "in_flight_jobs": self._count_in_flight_jobs_tx(conn, None if wid == GLOBAL_DRAIN_TARGET else wid, ts)}  # noqa: E701
                     if if_not_draining and (conn.execute("SELECT 1 FROM worker_drain_state LIMIT 1").fetchone() if wid == GLOBAL_DRAIN_TARGET else conn.execute("SELECT 1 FROM worker_drain_state WHERE worker_id IN (?, ?) LIMIT 1", (GLOBAL_DRAIN_TARGET, wid)).fetchone()) is not None:
                         return {"conflict": "already_draining", "worker_id": wid, "draining": self._is_worker_draining_tx(conn, wid), "in_flight_jobs": self._count_in_flight_jobs_tx(conn, None if wid == GLOBAL_DRAIN_TARGET else wid, ts)}
                     conn.execute("INSERT INTO worker_drain_state (worker_id, reason, requested_at, requested_by) VALUES (?, ?, ?, ?) ON CONFLICT(worker_id) DO UPDATE SET reason=excluded.reason, requested_at=excluded.requested_at, requested_by=excluded.requested_by", (wid, clean_reason, ts, clean_by))
                 else:
                     if clean_exp is not None:
-                        row = conn.execute("SELECT requested_by FROM worker_drain_state WHERE worker_id=?", (wid,)).fetchone()
-                        if row is None or str(row["requested_by"]) != clean_exp:
-                            return {"conflict": "not_draining" if row is None else "drain_owner_mismatch", "worker_id": wid, "draining": self._is_worker_draining_tx(conn, wid), "in_flight_jobs": self._count_in_flight_jobs_tx(conn, None if wid == GLOBAL_DRAIN_TARGET else wid, ts)}
+                        conn.execute("DELETE FROM worker_drain_cancellations WHERE canceled_at < ?", (ts - 86400.0,)); conn.execute("INSERT OR REPLACE INTO worker_drain_cancellations (worker_id, requested_by, canceled_at) VALUES (?, ?, ?)", (wid, clean_exp, ts)); row = conn.execute("SELECT requested_by FROM worker_drain_state WHERE worker_id=?", (wid,)).fetchone()  # noqa: E702
+                        if row is None or str(row["requested_by"]) != clean_exp: return {"conflict": "not_draining" if row is None else "drain_owner_mismatch", "canceled": True, "worker_id": wid, "draining": self._is_worker_draining_tx(conn, wid), "in_flight_jobs": self._count_in_flight_jobs_tx(conn, None if wid == GLOBAL_DRAIN_TARGET else wid, ts)}  # noqa: E701
                     conn.execute("DELETE FROM worker_drain_state WHERE worker_id=?", (wid,))
                 effective_draining = self._is_worker_draining_tx(conn, wid)
                 in_flight = self._count_in_flight_jobs_tx(conn, None if wid == GLOBAL_DRAIN_TARGET else wid, ts)

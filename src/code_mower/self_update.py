@@ -19,7 +19,7 @@ import tomllib
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path
@@ -588,9 +588,17 @@ def _non_venv_lock_key(py_exe: str | Path, *, is_user: bool = False, run: Callab
     with suppress(OSError, subprocess.SubprocessError, UnicodeError, ValueError):
         if not is_self and os.path.isfile(real_exe) and (p := (subprocess.run if run is None else run)([str(py_exe), "-P", "-c", "import os, sysconfig; print(os.path.realpath(sysconfig.get_path('purelib') or ''))"], shell=False, capture_output=True, text=True, check=False, timeout=15.0, env=env)).returncode == 0 and (out := (p.stdout or "").strip()) and os.path.isabs(out) and (not strict or os.path.isdir(out)): return os.path.realpath(out)  # noqa: E701
     return (_ for _ in ()).throw(SelfUpdateError(f"unable to resolve shared installation lock directory for {py_exe}")) if (strict and (is_self or os.path.isfile(real_exe))) else real_exe
-def _non_venv_lock_cm(lk_target: str, *, is_user: bool = False, lk_home: Path | None = None, timeout_seconds: float = INSTALLER_TIMEOUT) -> Any:
-    from hashlib import sha256; from . import runners as _runners  # noqa: E401, E702
-    return _runners._venv_upgrade_lock(Path(lk_target) / "code_mower", timeout_seconds=timeout_seconds) if (not is_user and os.path.isdir(lk_target)) else (file_locks.exclusive_file_lock(lk_home / ".local/state/code-mower" / f"self-update-{sha256(lk_target.encode('utf-8')).hexdigest()[:16]}.lock", timeout_seconds=timeout_seconds) if lk_home is not None else ExitStack())
+@contextmanager
+def _non_venv_lock_cm(lk_target: str, *, is_user: bool = False, lk_home: Path | None = None, fallback_key: str | None = None, timeout_seconds: float = INSTALLER_TIMEOUT) -> Any:
+    import errno; from hashlib import sha256; from . import runners as _runners  # noqa: E401, E702
+    with ExitStack() as stack:
+        locked = False
+        if not is_user and os.path.isdir(lk_target) and os.access(lk_target, os.W_OK):
+            try: stack.enter_context(_runners._venv_upgrade_lock(Path(lk_target) / "code_mower", timeout_seconds=timeout_seconds)); locked = True  # noqa: E701, E702
+            except OSError as exc:
+                if exc.errno not in {errno.EACCES, errno.EPERM, errno.EROFS} or lk_home is None: raise  # noqa: E701
+        if not locked and lk_home is not None: stack.enter_context(file_locks.exclusive_file_lock(lk_home / ".local/state/code-mower" / f"self-update-{sha256((fallback_key or lk_target).encode('utf-8')).hexdigest()[:16]}.lock", timeout_seconds=timeout_seconds))  # noqa: E701
+        yield
 def run_self_update(
     *, version: str | None = None, check: bool = False, dry_run: bool = False, no_downgrade: bool = False, skip_runner_venv: bool = False, require_drain_owner: str | None = None, control_plane_url: str | None = None, drain_token: str | None = None, check_gate_version: bool = False, check_local_worker: bool = False,
     sync_rules: bool = False, runners_host: str | None = None, runners_user: str | None = None,
@@ -671,8 +679,9 @@ def run_self_update(
         from . import runners as _runners
         lk_venv = None if (is_user_pip := info.method == "pip" and os.path.abspath(info.executable) == os.path.abspath(sys.executable) and _path_under(Path(__file__), site.getusersitepackages())) else cli_venv
         lk_home, lk_target = (None if lk_venv is not None else _resolve_sync_home(home, env)), ("" if lk_venv is not None else (_non_venv_lock_key(info.executable, is_user=is_user_pip, run=runner, env=env_map, strict=True) if info.method == "pip" else os.path.realpath(info.executable)))
-        if lk_venv is None and (is_user_pip or not os.path.isdir(lk_target)) and lk_home is None and (no_downgrade or require_drain_owner is not None or check_gate_version or check_local_worker or os.path.isfile(info.executable)): raise SelfUpdateError("unable to resolve lock directory for non-venv self-update")  # noqa: E701
-        with (_runners._venv_upgrade_lock(lk_venv, timeout_seconds=INSTALLER_TIMEOUT) if lk_venv is not None else _non_venv_lock_cm(lk_target, is_user=is_user_pip, lk_home=lk_home, timeout_seconds=INSTALLER_TIMEOUT)):
+        if lk_venv is None and (is_user_pip or not (os.path.isdir(lk_target) and os.access(lk_target, os.W_OK))) and lk_home is None and (no_downgrade or require_drain_owner is not None or check_gate_version or check_local_worker or os.path.isfile(info.executable)): raise SelfUpdateError("unable to resolve lock directory for non-venv self-update")  # noqa: E701
+        fb_key = os.path.realpath(us) if (lk_venv is None and not is_user_pip and info.method == "pip" and os.path.abspath(info.executable) == os.path.abspath(sys.executable) and site.ENABLE_USER_SITE and (us := site.getusersitepackages())) else None
+        with (_runners._venv_upgrade_lock(lk_venv, timeout_seconds=INSTALLER_TIMEOUT) if lk_venv is not None else _non_venv_lock_cm(lk_target, is_user=is_user_pip, lk_home=lk_home, fallback_key=fb_key, timeout_seconds=INSTALLER_TIMEOUT)):
             if ((lk_venv is not None and (lk_venv / "pyvenv.cfg").is_file()) or (lk_venv is None and (os.path.isdir(lk_target) or lk_home is not None)) or no_downgrade) and not allow_dg:
                 if (lv := _verify_installed_version(info, run=runner, env=env_map)) is None:
                     raise SelfUpdateError(f"unable to verify installed code-mower version in {cli_venv or info.executable}; pass --version {target} to pin explicitly")
