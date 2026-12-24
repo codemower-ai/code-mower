@@ -1684,7 +1684,7 @@ def _check_worker_fleet(*, worker_pool: Mapping[str, Any] | None, worker_enabled
             out.extend([DoctorCheck("fleet.worker_host", STATUS_SKIP, f"skipped remote worker host {remote_host} in --offline mode")] if worker_pool is not None else [DoctorCheck("fleet.worker_online", STATUS_SKIP, f"skipped remote worker host {remote_host} in --offline mode"), DoctorCheck("fleet.worker_version", STATUS_SKIP, f"skipped remote worker host {remote_host} in --offline mode")])
         else:
             try:
-                st = worker_status_fn(remote_host, timeout) if worker_status_fn is not None else worker_service.run_worker_service_status(host=remote_host, run=(_safe_run if remote_host is not None else None), env=safe_env, home=home)
+                st = worker_status_fn(remote_host, timeout) if worker_status_fn is not None else worker_service.run_worker_service_status(host=remote_host, run=_safe_run, env=safe_env, home=home)
             except (worker_service.WorkerServiceError, runners.RunnerError) as exc:
                 st = {"ok": False, "healthy": False, "error": str(exc)}
             host_lbl = remote_host or "local"
