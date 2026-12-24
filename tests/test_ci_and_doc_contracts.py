@@ -125,10 +125,19 @@ def _is_discoverable_under(path: Path, root: Path) -> bool:
 
 def _resolve_pattern_module(base: str, pattern: str, repo_root: Path | None) -> str:
     direct = (Path(base) / pattern).as_posix()
-    if repo_root is not None and "/" not in pattern and (base_dir := repo_root / base).is_dir():
-        if matches := sorted(p.relative_to(repo_root).as_posix() for p in base_dir.rglob(pattern) if p.is_file() and _is_discoverable_under(p, base_dir)):
-            return matches[0]
-    return direct
+    if any(sep in pattern for sep in ("/", "\\")) or ".." in Path(pattern).parts:
+        return f"{direct}#invalid_pattern"
+    if repo_root is None or Path(base).is_absolute():
+        return direct
+    root_res, base_dir = repo_root.resolve(), (repo_root / base).resolve()
+    if not base_dir.is_relative_to(root_res) or not base_dir.is_dir():
+        return direct
+    matches = sorted(
+        p.resolve().relative_to(root_res).as_posix()
+        for p in base_dir.rglob(pattern)
+        if p.is_file() and p.resolve().is_relative_to(base_dir) and _is_discoverable_under(p.resolve(), base_dir)
+    )
+    return matches[0] if matches else direct
 
 
 def extract_workflow_test_modules(workflow_text: str, *, repo_root: Path | None = ROOT) -> set[str]:
@@ -179,7 +188,11 @@ def extract_workflow_test_modules(workflow_text: str, *, repo_root: Path | None 
                                 continue
                             cand = tok.split("=", 1)[1] if tok.startswith("--modules=") else tok
                             if TEST_FILE_RE.match(cand) and Path(cand).name not in IGNORED_TEST_FILENAMES:
-                                paths.add((Path(base) / cand).as_posix())
+                                rel = (Path(base) / cand).as_posix()
+                                if repo_root is not None and not Path(base).is_absolute() and (base_dir := (repo_root / base).resolve()).is_relative_to(repo_root.resolve()) and (cand_path := (base_dir / cand).resolve()).is_file() and not (cand_path.is_relative_to(base_dir) and _is_discoverable_under(cand_path, base_dir)):
+                                    paths.add(f"{rel}#undiscoverable")
+                                else:
+                                    paths.add(rel)
                     elif "unittest" in cmd:
                         if "discover" in cmd:
                             base = _opt_value(cmd, {"-s", "--start-directory"}, ".")
@@ -216,7 +229,11 @@ def extract_python_literal_test_modules(source_text: str) -> set[str]:
 
 
 def find_missing_test_modules(paths: Iterable[str], repo_root: Path) -> list[str]:
-    return sorted(rel for rel in set(paths) if not (repo_root / rel).is_file())
+    root_res = repo_root.resolve()
+    return sorted(
+        rel for rel in set(paths)
+        if Path(rel).is_absolute() or not (p := (repo_root / rel).resolve()).is_relative_to(root_res) or not p.is_file()
+    )
 
 
 def _expand_choice_placeholders(line: str, *, max_expansions: int = MAX_CHOICE_EXPANSIONS) -> list[str]:
@@ -402,6 +419,16 @@ class CIWorkflowTestContractTests(unittest.TestCase):
                 {"tests/test_present_ok.py", "tests/sub/test_nested_ok.py", "tests/test_hidden.py", "tests/test_missing_eq.py", "src/test_missing_pp.py"},
             )
             self.assertEqual(find_missing_test_modules(modules, repo_root), ["src/test_missing_pp.py", "tests/test_hidden.py", "tests/test_missing_eq.py"])
+            escaped = extract_workflow_test_modules(
+                "name: Escape\njobs:\n  u:\n    steps:\n      - run: python scripts/run_unittest_parallel.py -s .. -p test_present_ok.py\n",
+                repo_root=repo_root / "tests",
+            )
+            self.assertEqual((escaped, find_missing_test_modules(escaped, repo_root / "tests")), ({"../test_present_ok.py"}, ["../test_present_ok.py"]))
+            undisc = extract_workflow_test_modules(
+                "name: Undisc\njobs:\n  u:\n    steps:\n      - run: python scripts/run_unittest_parallel.py --modules=no_init/test_hidden.py\n",
+                repo_root=repo_root,
+            )
+            self.assertEqual(find_missing_test_modules(undisc, repo_root), ["tests/no_init/test_hidden.py#undiscoverable"])
         classifier_src = (
             'REFS = ("test_present_ok.py", "sub/test_nested_ok.py", "tests/test_present_ok.py", '
             '"tests/sub/test_nested_ok.py", "./tests/sub/test_nested_ok.py", "scripts/run_unittest_parallel.py")\n'
