@@ -8,10 +8,10 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from code_mower import worker
+from code_mower import worker, worker_drain
 from code_mower.github_app import GitHubAppClient, GitHubAppConfig, InstallationTokenProvider, RawHttpResponse, Reconciler, RepositoryAllowlist, cli, compute_webhook_signature, get_profile, worker_api
 from code_mower.github_app.audit_dispatch import AuditDispatchKey
-from code_mower.github_app.state_store import GateStateStore, GateStateStoreError, GateStateStoreValidationError
+from code_mower.github_app.state_store import GateStateStore, GateStateStoreError, GateStateStoreValidationError, WorkerDrainConflictError
 
 REPO, SHA_A, DIGEST = "acme/widget", "a" * 40, "c" * 64
 TOKEN_FIXTURE = "worker-drain-test-token"
@@ -105,6 +105,66 @@ class WorkerDrainStateStoreTests(unittest.TestCase):
             self.assertFalse(t.is_alive())
             self.assertLess(time.monotonic() - t1, 1.5)
             self.assertEqual((out[0][1], out[0][0]["pr_number"]), (False, 7))
+
+    def test_cas_drain_and_resume_atomicity_and_validation(self) -> None:
+        with GateStateStore(":memory:") as store:
+            store.set_worker_drain("w-1", draining=True, reason="r1", requested_by="u1", if_not_draining=True, now=10.0)
+            # Per-worker CAS allows disjoint worker, blocks same worker and global "*".
+            store.set_worker_drain("w-2", draining=True, reason="r2", requested_by="u2", if_not_draining=True, now=11.0)
+            with self.assertRaises(WorkerDrainConflictError) as ctx_w1:
+                store.set_worker_drain("w-1", draining=True, reason="other", requested_by="u3", if_not_draining=True, now=12.0)
+            self.assertEqual([r["worker_id"] for r in ctx_w1.exception.draining_workers], ["w-1"])
+            self.assertEqual(ctx_w1.exception.detail["draining_workers"][0]["reason"], "r1")
+            with self.assertRaises(WorkerDrainConflictError) as ctx_g:
+                store.set_worker_drain("*", draining=True, reason="global", requested_by="u3", if_not_draining=True, now=12.0)
+            self.assertEqual([r["worker_id"] for r in ctx_g.exception.draining_workers], ["w-1", "w-2"])
+            # Ownership-checked resume rejects mismatch / missing row and leaves rows intact.
+            for kw in ({"expected_reason": "wrong"}, {"expected_requested_by": "wrong"}, {"expected_reason": "r1", "expected_requested_by": "wrong"}):
+                with self.assertRaises(WorkerDrainConflictError):
+                    store.set_worker_drain("w-1", draining=False, **kw)
+            self.assertEqual([r["worker_id"] for r in store.list_draining_workers()], ["w-1", "w-2"])
+            with self.assertRaises(WorkerDrainConflictError):
+                store.set_worker_drain("*", draining=False, expected_reason="r1")
+            store.set_worker_drain("w-1", draining=False, expected_reason="r1", expected_requested_by="u1")
+            store.set_worker_drain("w-2", draining=False, expected_reason="r2")
+            self.assertEqual(store.list_draining_workers(), [])
+            # Global drain blocks per-worker CAS and per-worker CAS resume must not delete "*".
+            store.set_worker_drain("*", draining=True, reason="", requested_by="ops", if_not_draining=True, now=20.0)
+            with self.assertRaises(WorkerDrainConflictError) as ctx_sub:
+                store.set_worker_drain("w-1", draining=True, reason="sub", requested_by="ops", if_not_draining=True)
+            self.assertEqual([r["worker_id"] for r in ctx_sub.exception.draining_workers], ["*"])
+            with self.assertRaises(WorkerDrainConflictError):
+                store.set_worker_drain("w-1", draining=False, expected_requested_by="ops")
+            store.set_worker_drain("*", draining=False, expected_reason="", expected_requested_by="ops")
+            self.assertEqual(store.list_draining_workers(), [])
+            # Strict validation for CAS flags & expected_* fields.
+            secret = "ghp_" + "A" * 36
+            for call_kw in (
+                {"draining": True, "if_not_draining": "yes"}, {"draining": True, "if_not_draining": 1}, {"draining": False, "if_not_draining": True},
+                {"draining": True, "expected_reason": "r1"}, {"draining": True, "expected_requested_by": "u1"},
+                {"draining": False, "expected_reason": 123}, {"draining": False, "expected_reason": "bad\nline"}, {"draining": False, "expected_reason": "x" * 257},
+                {"draining": False, "expected_reason": secret}, {"draining": False, "expected_requested_by": 123}, {"draining": False, "expected_requested_by": "y" * 129},
+                {"draining": False, "expected_requested_by": secret},
+            ):
+                with self.assertRaises(GateStateStoreValidationError):
+                    store.set_worker_drain("*", **call_kw)  # type: ignore[arg-type]
+        # Multi-connection BEGIN IMMEDIATE race: exactly one acquirer wins.
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "cas.db"
+            with GateStateStore(db_path) as s1, GateStateStore(db_path) as s2:
+                barrier, winners, conflicts = threading.Barrier(2), [], []
+                def _acquire(st: GateStateStore, tag: str) -> None:
+                    barrier.wait()
+                    try:
+                        st.set_worker_drain("*", draining=True, reason=tag, requested_by="cli", if_not_draining=True)
+                        winners.append(tag)
+                    except WorkerDrainConflictError:
+                        conflicts.append(tag)
+                threads = [threading.Thread(target=_acquire, args=(s1, "owner-1")), threading.Thread(target=_acquire, args=(s2, "owner-2"))]
+                for t in threads: t.start()  # noqa: E701
+                for t in threads: t.join(timeout=3.0)  # noqa: E701
+                self.assertEqual((len(winners), len(conflicts)), (1, 1))
+                self.assertEqual(s1.list_draining_workers()[0]["reason"], winners[0])
 
 
 class WorkerDrainHttpTests(unittest.TestCase):
@@ -223,6 +283,38 @@ class WorkerDrainHttpTests(unittest.TestCase):
             self.assertGreater(store.queue_summary()["counts"]["queued"], 0)
             self.assertEqual(store.count_in_flight_jobs(), res["in_flight_jobs"])
             self.assertEqual(sum(claimed_counts), res["in_flight_jobs"])
+
+    def test_cas_drain_resume_http_409_validation_and_client_e2e(self) -> None:
+        with GateStateStore(":memory:") as store:
+            port = self._start_server(_make_reconciler(), store)
+            url = f"http://127.0.0.1:{port}"
+            first = worker_drain.drain_and_wait(url, TOKEN_FIXTURE, reason="fleet-1", requested_by="cli-a", if_not_draining=True, allow_insecure_localhost=True)
+            self.assertTrue(first["drained"])
+            st_c, body_c, _ = self._req(port, "POST", "/worker/drain", {"reason": "fleet-2", "requested_by": "cli-b", "if_not_draining": True}, bearer=TOKEN_FIXTURE)
+            self.assertEqual((st_c, body_c["ok"], body_c["error"], body_c["draining_workers"][0]["reason"]), (409, False, "drain_conflict", "fleet-1"))
+            with self.assertRaises(worker_drain.WorkerDrainConflictError) as ctx_d:
+                worker_drain.drain_and_wait(url, TOKEN_FIXTURE, reason="fleet-2", requested_by="cli-b", if_not_draining=True, allow_insecure_localhost=True)
+            self.assertEqual(ctx_d.exception.status_code, 409)
+            with self.assertRaises(worker_drain.WorkerDrainConflictError) as ctx_r:
+                worker_drain.request_worker_resume(url, TOKEN_FIXTURE, expected_reason="fleet-2", expected_requested_by="cli-a", allow_insecure_localhost=True)
+            self.assertEqual(ctx_r.exception.status_code, 409)
+            self.assertTrue(store.is_worker_draining("*"))
+            resumed = worker_drain.request_worker_resume(url, TOKEN_FIXTURE, expected_reason="fleet-1", expected_requested_by="cli-a", allow_insecure_localhost=True)
+            self.assertEqual((resumed["ok"], resumed["draining"]), (True, False))
+            with self.assertRaises(worker_drain.WorkerDrainConflictError):
+                worker_drain.request_worker_resume(url, TOKEN_FIXTURE, expected_reason="fleet-1", allow_insecure_localhost=True)
+            for path, bad in (
+                ("/worker/drain", {"if_not_draining": None}), ("/worker/drain", {"if_not_draining": 1}), ("/worker/drain", {"if_not_draining": "true"}),
+                ("/worker/resume", {"expected_reason": None}), ("/worker/resume", {"expected_reason": 123}),
+                ("/worker/resume", {"expected_requested_by": None}), ("/worker/resume", {"expected_requested_by": "ghp_" + "A" * 36}),
+            ):
+                self.assertEqual(self._req(port, "POST", path, bad, bearer=TOKEN_FIXTURE)[0], 400)
+            secret = "ghp_" + "A" * 36
+            with mock.patch.object(store, "set_worker_drain", side_effect=WorkerDrainConflictError(f"bad {secret}", draining_workers=[])):
+                st_s, body_s, _ = self._req(port, "POST", "/worker/drain", {"if_not_draining": True}, bearer=TOKEN_FIXTURE)
+                self.assertEqual((st_s, body_s["message"], secret in json.dumps(body_s)), (409, "worker drain conflict", False))
+            with mock.patch.object(store, "set_worker_drain", side_effect=WorkerDrainConflictError("conflict", draining_workers=[{"worker_id": "../bad", "reason": "ok", "requested_at": 1.0, "requested_by": "ops"}])):
+                self.assertEqual(self._req(port, "POST", "/worker/drain", {"if_not_draining": True}, bearer=TOKEN_FIXTURE)[0], 503)
 
 
 if __name__ == "__main__":

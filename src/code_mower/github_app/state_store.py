@@ -45,6 +45,13 @@ class GateStateStoreError(RuntimeError): ...
 class GateStateStoreCorruptError(GateStateStoreError): ...
 class GateStateStoreSecurityError(GateStateStoreError): ...
 class GateStateStoreValidationError(GateStateStoreError, ValueError): ...
+class WorkerDrainConflictError(GateStateStoreError):
+    def __init__(self, message: str, *, detail: Mapping[str, Any] | None = None, draining_workers: Sequence[Mapping[str, Any]] | None = None) -> None:
+        super().__init__(message)
+        raw_rows = draining_workers if draining_workers is not None else (detail.get("draining_workers") if isinstance(detail, Mapping) and isinstance(detail.get("draining_workers"), Sequence) and not isinstance(detail.get("draining_workers"), (str, bytes)) else ())
+        rows = [dict(row) for row in raw_rows if isinstance(row, Mapping)]
+        self.draining_workers: list[dict[str, Any]] = rows
+        self.detail: dict[str, Any] = {**(dict(detail) if isinstance(detail, Mapping) else {}), "draining_workers": [dict(row) for row in rows]}
 
 def _req(cond: object, msg: str) -> None:
     if not cond:
@@ -282,13 +289,13 @@ class GateStateStore:
             row = conn.execute("SELECT COUNT(*) FROM audit_jobs WHERE status='leased' AND worker_id=? AND lease_expires_at IS NOT NULL AND lease_expires_at>?", (worker_id, ts)).fetchone()
         return int(row[0]) if row is not None else 0
     @staticmethod
-    def _decode_drain_row(row: sqlite3.Row) -> dict[str, Any]:
+    def _decode_drain_row(row: sqlite3.Row | Mapping[str, Any]) -> dict[str, Any]:
         try:
             wid = _req_worker_id(row["worker_id"], allow_wildcard=True)
             reason = _req_str("reason", row["reason"], max_len=256, allow_empty=True)
             requested_by = _req_str("requested_by", row["requested_by"], max_len=128, allow_empty=True)
             requested_at = _req_float("requested_at", row["requested_at"])
-        except (GateStateStoreValidationError, TypeError, ValueError) as exc:
+        except (GateStateStoreValidationError, KeyError, TypeError, ValueError) as exc:
             raise GateStateStoreCorruptError(f"corrupt persisted worker drain row: {exc}") from None
         if publication.contains_unsafe_finding_text(reason) or publication.contains_unsafe_finding_text(requested_by):
             raise GateStateStoreCorruptError("corrupt persisted worker drain row: unsafe metadata")
@@ -297,19 +304,52 @@ class GateStateStore:
     def _list_draining_workers_tx(cls, conn: sqlite3.Connection) -> list[dict[str, Any]]:
         rows = conn.execute("SELECT worker_id, reason, requested_at, requested_by FROM worker_drain_state ORDER BY worker_id ASC").fetchall()
         return [cls._decode_drain_row(r) for r in rows]
-    def set_worker_drain(self, worker_id: str, *, draining: bool, reason: str = "", requested_by: str = "", now: float | None = None) -> dict[str, Any]:
+    def set_worker_drain(
+        self,
+        worker_id: str,
+        *,
+        draining: bool,
+        reason: str = "",
+        requested_by: str = "",
+        if_not_draining: bool = False,
+        expected_reason: str | None = None,
+        expected_requested_by: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
         wid = _req_worker_id(worker_id, allow_wildcard=True)
         _req(type(draining) is bool, "draining must be a boolean")
+        _req(type(if_not_draining) is bool, "if_not_draining must be a boolean")
+        _req(not (if_not_draining and not draining), "if_not_draining requires draining=True")
+        _req(not (draining and (expected_reason is not None or expected_requested_by is not None)), "expected_reason/expected_requested_by require draining=False")
         clean_reason = _req_str("reason", reason, max_len=256, allow_empty=True)
         clean_by = _req_str("requested_by", requested_by, max_len=128, allow_empty=True)
         _req(not publication.contains_unsafe_finding_text(clean_reason), "invalid reason")
         _req(not publication.contains_unsafe_finding_text(clean_by), "invalid requested_by")
+        clean_exp_reason = None if expected_reason is None else _req_str("expected_reason", expected_reason, max_len=256, allow_empty=True)
+        clean_exp_by = None if expected_requested_by is None else _req_str("expected_requested_by", expected_requested_by, max_len=128, allow_empty=True)
+        _req(clean_exp_reason is None or not publication.contains_unsafe_finding_text(clean_exp_reason), "invalid expected_reason")
+        _req(clean_exp_by is None or not publication.contains_unsafe_finding_text(clean_exp_by), "invalid expected_requested_by")
         with self._lock:
             with self._write_tx() as conn:
                 ts = self._now_ts(now)
                 if draining:
+                    if if_not_draining:
+                        conflicts = (
+                            self._list_draining_workers_tx(conn)
+                            if wid == GLOBAL_DRAIN_TARGET
+                            else [self._decode_drain_row(r) for r in conn.execute("SELECT worker_id, reason, requested_at, requested_by FROM worker_drain_state WHERE worker_id IN (?, ?) ORDER BY worker_id ASC", (GLOBAL_DRAIN_TARGET, wid)).fetchall()]
+                        )
+                        if conflicts:
+                            raise WorkerDrainConflictError("worker drain already active", draining_workers=conflicts)
                     conn.execute("INSERT INTO worker_drain_state (worker_id, reason, requested_at, requested_by) VALUES (?, ?, ?, ?) ON CONFLICT(worker_id) DO UPDATE SET reason=excluded.reason, requested_at=excluded.requested_at, requested_by=excluded.requested_by", (wid, clean_reason, ts, clean_by))
                 else:
+                    if clean_exp_reason is not None or clean_exp_by is not None:
+                        row = conn.execute("SELECT worker_id, reason, requested_at, requested_by FROM worker_drain_state WHERE worker_id=?", (wid,)).fetchone()
+                        if row is None:
+                            raise WorkerDrainConflictError("worker drain not active for target", draining_workers=())
+                        current = self._decode_drain_row(row)
+                        if (clean_exp_reason is not None and current["reason"] != clean_exp_reason) or (clean_exp_by is not None and current["requested_by"] != clean_exp_by):
+                            raise WorkerDrainConflictError("worker drain ownership mismatch", draining_workers=(current,))
                     conn.execute("DELETE FROM worker_drain_state WHERE worker_id=?", (wid,))
                 effective_draining = self._is_worker_draining_tx(conn, wid)
                 in_flight = self._count_in_flight_jobs_tx(conn, None if wid == GLOBAL_DRAIN_TARGET else wid, ts)

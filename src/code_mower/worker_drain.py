@@ -21,6 +21,9 @@ class WorkerDrainError(RuntimeError):
         super().__init__(message)
         self.status_code = status_code
 
+class WorkerDrainConflictError(WorkerDrainError):
+    """Raised when a control-plane drain/resume CAS precondition fails (HTTP 409)."""
+
 def _validate_worker_id(raw: Any) -> str:
     if isinstance(raw, str) and (raw == GLOBAL_DRAIN_TARGET or (worker._WORKER_ID_RE.fullmatch(raw) is not None and ".." not in raw)):
         return raw
@@ -63,7 +66,9 @@ def _parse_strict_json_dict(raw: bytes, *, context: str) -> dict[str, Any]:
         raise WorkerDrainError(f"{context} returned non-object JSON")
     return parsed
 
-def _http_status_error(context: str, code: int) -> WorkerDrainError:
+def _http_status_error(context: str, code: int, *, conflict_on_409: bool = False) -> WorkerDrainError:
+    if conflict_on_409 and code == 409:
+        return WorkerDrainConflictError(f"{context} failed with HTTP 409 (drain conflict)", status_code=409)
     detail = f"unexpected redirect (HTTP {code})" if 300 <= code < 400 else f"failed with HTTP {code}"
     return WorkerDrainError(f"{context} {detail}", status_code=code)
 
@@ -177,7 +182,7 @@ def _build_deadline_opener(deadline: float, monotonic: Callable[[], float], *, d
 def _control_plane_request(
     control_plane_url: str, token: str, *, method: str, endpoint: str,
     payload: Mapping[str, Any] | None = None, timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
-    allow_insecure_localhost: bool = False, opener: Any = None,
+    allow_insecure_localhost: bool = False, opener: Any = None, conflict_on_409: bool = False,
     _deadline: float | None = None, _monotonic: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     try:
@@ -217,7 +222,7 @@ def _control_plane_request(
             if status_val is not None and type(status_val) is not int:
                 raise WorkerDrainError(f"{context} returned invalid HTTP status")
             if (status := 200 if status_val is None else status_val) != 200:
-                raise _http_status_error(context, status)
+                raise _http_status_error(context, status, conflict_on_409=conflict_on_409)
             raw_resp = _read_response_body(resp, context=context, deadline=eff_deadline, monotonic=_monotonic)
     except WorkerDrainError:
         raise
@@ -227,21 +232,26 @@ def _control_plane_request(
         code = int(exc.code)
         with suppress(Exception):
             exc.close()
-        raise _http_status_error(context, code) from None
+        raise _http_status_error(context, code, conflict_on_409=conflict_on_409) from None
     except (urlerror.URLError, http.client.HTTPException, OSError, TimeoutError, ValueError, RuntimeError) as exc:
         raise WorkerDrainError(f"{context} failed: {type(exc).__name__}") from None
     return _parse_strict_json_dict(raw_resp, context=context)
 
 def request_worker_drain(
     control_plane_url: str, token: str, *, worker_id: str = GLOBAL_DRAIN_TARGET, reason: str = "",
-    requested_by: str = "operator", timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    requested_by: str = "operator", if_not_draining: bool = False, timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
     allow_insecure_localhost: bool = False, opener: Any = None,
 ) -> dict[str, Any]:
     """Send POST /worker/drain for global ('*') or a specific worker_id."""
     wid = _validate_worker_id(worker_id)
+    if type(if_not_draining) is not bool:
+        raise WorkerDrainError("if_not_draining must be a boolean")
     clean_reason = _validate_text(reason, name="reason", max_len=MAX_REASON_LEN)
     clean_by = _validate_text(requested_by, name="requested_by", max_len=MAX_REQUESTED_BY_LEN)
-    resp = _control_plane_request(control_plane_url, token, method="POST", endpoint="/worker/drain", payload={"worker_id": wid, "reason": clean_reason, "requested_by": clean_by}, timeout_seconds=timeout_seconds, allow_insecure_localhost=allow_insecure_localhost, opener=opener)
+    payload: dict[str, Any] = {"worker_id": wid, "reason": clean_reason, "requested_by": clean_by}
+    if if_not_draining:
+        payload["if_not_draining"] = True
+    resp = _control_plane_request(control_plane_url, token, method="POST", endpoint="/worker/drain", payload=payload, timeout_seconds=timeout_seconds, allow_insecure_localhost=allow_insecure_localhost, opener=opener, conflict_on_409=True)
     in_flight, drained = _non_neg_int(resp.get("in_flight_jobs")), resp.get("drained")
     try:
         if resp.get("ok") is not True or resp.get("worker_id") != wid or resp.get("draining") is not True or in_flight is None or type(drained) is not bool or drained != (in_flight == 0) or resp.get("reason") != clean_reason or resp.get("requested_by") != clean_by:
@@ -253,11 +263,17 @@ def request_worker_drain(
 
 def request_worker_resume(
     control_plane_url: str, token: str, *, worker_id: str = GLOBAL_DRAIN_TARGET,
+    expected_reason: str | None = None, expected_requested_by: str | None = None,
     timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS, allow_insecure_localhost: bool = False, opener: Any = None,
 ) -> dict[str, Any]:
     """Send POST /worker/resume for global ('*') or a specific worker_id."""
     wid = _validate_worker_id(worker_id)
-    resp = _control_plane_request(control_plane_url, token, method="POST", endpoint="/worker/resume", payload={"worker_id": wid}, timeout_seconds=timeout_seconds, allow_insecure_localhost=allow_insecure_localhost, opener=opener)
+    payload: dict[str, Any] = {"worker_id": wid}
+    if expected_reason is not None:
+        payload["expected_reason"] = _validate_text(expected_reason, name="expected_reason", max_len=MAX_REASON_LEN)
+    if expected_requested_by is not None:
+        payload["expected_requested_by"] = _validate_text(expected_requested_by, name="expected_requested_by", max_len=MAX_REQUESTED_BY_LEN)
+    resp = _control_plane_request(control_plane_url, token, method="POST", endpoint="/worker/resume", payload=payload, timeout_seconds=timeout_seconds, allow_insecure_localhost=allow_insecure_localhost, opener=opener, conflict_on_409=True)
     in_flight = _non_neg_int(resp.get("in_flight_jobs"))
     if resp.get("ok") is not True or resp.get("worker_id") != wid or type(resp.get("draining")) is not bool or (wid == GLOBAL_DRAIN_TARGET and resp["draining"]) or in_flight is None:
         raise WorkerDrainError("control-plane POST /worker/resume returned invalid response payload")
@@ -335,7 +351,7 @@ def is_target_drained(status_payload: Mapping[str, Any], *, worker_id: str = GLO
 
 def drain_and_wait(
     control_plane_url: str, token: str, *, worker_id: str = GLOBAL_DRAIN_TARGET, reason: str = "",
-    requested_by: str = "operator", wait: bool = True, timeout_seconds: float = DEFAULT_WAIT_TIMEOUT_SECONDS,
+    requested_by: str = "operator", if_not_draining: bool = False, wait: bool = True, timeout_seconds: float = DEFAULT_WAIT_TIMEOUT_SECONDS,
     poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS, request_timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
     allow_insecure_localhost: bool = False, opener: Any = None,
     sleep: Callable[[float], Any] = time.sleep, monotonic: Callable[[], float] = time.monotonic,
@@ -343,10 +359,12 @@ def drain_and_wait(
     """Request worker drain and optionally wait until target reports 0 in-flight jobs."""
     if type(wait) is not bool:
         raise WorkerDrainError("wait must be a boolean")
+    if type(if_not_draining) is not bool:
+        raise WorkerDrainError("if_not_draining must be a boolean")
     wait_timeout = _validate_timeout(timeout_seconds, "timeout_seconds", allow_zero=True, max_value=MAX_TIMEOUT_SECONDS)
     poll_interval = _validate_timeout(poll_interval_seconds, "poll_interval_seconds", allow_zero=False, max_value=MAX_TIMEOUT_SECONDS)
     req_timeout = _validate_timeout(request_timeout_seconds, "request_timeout_seconds", allow_zero=False, max_value=MAX_TIMEOUT_SECONDS)
-    drain_resp = request_worker_drain(control_plane_url, token, worker_id=worker_id, reason=reason, requested_by=requested_by, timeout_seconds=req_timeout, allow_insecure_localhost=allow_insecure_localhost, opener=opener)
+    drain_resp = request_worker_drain(control_plane_url, token, worker_id=worker_id, reason=reason, requested_by=requested_by, if_not_draining=if_not_draining, timeout_seconds=req_timeout, allow_insecure_localhost=allow_insecure_localhost, opener=opener)
     wid = drain_resp["worker_id"]
     base: dict[str, Any] = {**drain_resp, "waited": False, "polls": 0, "elapsed_seconds": 0.0}
     if not wait or drain_resp["drained"]:

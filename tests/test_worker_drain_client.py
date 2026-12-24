@@ -189,4 +189,37 @@ class WorkerDrainClientTests(unittest.TestCase):
             os.chmod(env_path, 0o644)
             self.assertRaisesRegex(worker_drain.WorkerDrainError, "unsafe owner/mode", worker_drain.resolve_drain_connection, env_file=env_path, env={}, home=home)
 
+    def test_cas_payload_backcompat_409_conflict_and_validation(self) -> None:
+        opener = _StubOpener([
+            _drain_resp(reason="r1", by="ops"),
+            _drain_resp(reason="r1", by="ops"),
+            _FakeResp({"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0}),
+            _FakeResp({"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0}),
+        ])
+        worker_drain.drain_and_wait(BASE_URL, TOKEN, reason="r1", requested_by="ops", opener=opener)
+        worker_drain.drain_and_wait(BASE_URL, TOKEN, reason="r1", requested_by="ops", if_not_draining=True, opener=opener)
+        worker_drain.request_worker_resume(BASE_URL, TOKEN, opener=opener)
+        worker_drain.request_worker_resume(BASE_URL, TOKEN, expected_reason="", expected_requested_by="ops", opener=opener)
+        bodies = [json.loads(req.data.decode("utf-8")) for req, _ in opener.requests]
+        self.assertNotIn("if_not_draining", bodies[0])
+        self.assertEqual(bodies[1]["if_not_draining"], True)
+        self.assertEqual(bodies[2], {"worker_id": "*"})
+        self.assertEqual(bodies[3], {"expected_reason": "", "expected_requested_by": "ops", "worker_id": "*"})
+        for err in (urlerror.HTTPError(f"{BASE_URL}/worker/drain", 409, f"Conflict {TOKEN}", {}, io.BytesIO(TOKEN.encode())), _FakeResp(b"{}", status=409)):
+            with self.assertRaises(worker_drain.WorkerDrainConflictError) as ctx_d:
+                worker_drain.drain_and_wait(BASE_URL, TOKEN, if_not_draining=True, opener=_StubOpener([err]))
+            self.assertEqual((ctx_d.exception.status_code, TOKEN in str(ctx_d.exception)), (409, False))
+            with self.assertRaises(worker_drain.WorkerDrainConflictError) as ctx_r:
+                worker_drain.request_worker_resume(BASE_URL, TOKEN, expected_reason="r1", opener=_StubOpener([err]))
+            self.assertEqual((ctx_r.exception.status_code, TOKEN in str(ctx_r.exception)), (409, False))
+        # GET /worker/status 409 stays plain WorkerDrainError (not conflict subclass).
+        with self.assertRaises(worker_drain.WorkerDrainError) as ctx_s:
+            worker_drain.fetch_worker_status(BASE_URL, TOKEN, opener=_StubOpener([_FakeResp(b"{}", status=409)]))
+        self.assertNotIsInstance(ctx_s.exception, worker_drain.WorkerDrainConflictError)
+        for bad_flag in (1, "true", None):
+            self.assertRaises(worker_drain.WorkerDrainError, worker_drain.request_worker_drain, BASE_URL, TOKEN, if_not_draining=bad_flag)  # type: ignore[arg-type]
+            self.assertRaises(worker_drain.WorkerDrainError, worker_drain.drain_and_wait, BASE_URL, TOKEN, if_not_draining=bad_flag)  # type: ignore[arg-type]
+        for bad_kw in ({"expected_reason": 123}, {"expected_reason": "bad\nline"}, {"expected_reason": "a" * 257}, {"expected_requested_by": "b" * 129}):
+            self.assertRaises(worker_drain.WorkerDrainError, worker_drain.request_worker_resume, BASE_URL, TOKEN, **bad_kw)  # type: ignore[arg-type]
+
 if __name__ == "__main__": unittest.main()  # noqa: E701
