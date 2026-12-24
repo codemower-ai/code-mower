@@ -604,6 +604,7 @@ def run_self_update(
     remote_host, remote_root, remote_venv = _resolve_remote_runners_target(runners_host=runners_host, runners_user=runners_user, runners_root=runners_root, runners_venv_path=runners_venv_path)
     info, runner, resolver, env_map = (install_info if install_info is not None else detect_installation()), (subprocess.run if run is None else run), (shutil.which if which is None else which), (os.environ if env is None else env)
 
+    if remote_host is not None and (require_drain_owner is not None or check_gate_version or check_local_worker): raise SelfUpdateError("--runners-host cannot be combined with fleet drain/gate guards")  # noqa: E701
     def _check_drain(target_ver: str | None = None) -> None:
         if require_drain_owner is not None or check_gate_version or check_local_worker: from . import upgrade_fleet as _uf; _uf._verify_self_update_drain(control_plane_url, drain_token, require_drain_owner, target_version=target_ver, check_gate_version=check_gate_version, env=env_map, run=runner, check_local_worker=check_local_worker)  # noqa: E701, E702
     def _run_chained(target: str, *, allow_downgrade: bool, cli_version: str | None = None, post_install: bool = False, cli_changing: bool = False) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
