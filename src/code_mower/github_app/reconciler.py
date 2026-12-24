@@ -2837,25 +2837,69 @@ class Reconciler:
         with self._policy_lock:
             if slug in self._repo_policies: return None if (slug not in self._pinned_policy_repos and not self._auto_read_privacy_ok(repo_private)) else self._repo_policies[slug]  # noqa: E701
             return self._load_policy_from_store_locked(slug, fail_closed=False, repo_private=repo_private)
-    def set_repo_policy(self, repo: str, policy: policy_parity.RepoPolicy) -> None:
+    def set_repo_policy(
+        self,
+        repo: str,
+        policy: policy_parity.RepoPolicy,
+        *,
+        source_actor: object = None,
+        source_updated_at: float | None = None,
+    ) -> None:
         if not isinstance(policy, policy_parity.RepoPolicy) or policy.policy_error is not None: raise ValueError("policy must be a valid RepoPolicy without policy_error")  # noqa: E701
         slug = self._client.allowlist.assert_allowed(repo)
         with self._policy_lock:
-            try: row = self._state_store.get_repo_policy(slug) if self._state_store is not None else None  # noqa: E701
-            except (GateStateStoreError, sqlite3.Error): row = None  # noqa: E701
-            if row is not None and (info := self._auto_read_actor_tag(row.get("updated_by")))[0] and policy_parity.parse_repo_policy_projection(row["policy"]) == policy:
-                if (
-                    slug in self._pinned_policy_repos
-                    or not self._is_policy_auto_read_enabled()
-                    or info[2] != policy_parity.POLICY_PROJECTION_VERSION
-                    or info[1] is None
-                    or self._is_auto_read_expired(float(row["updated_at"]))
-                ):
+            if source_actor is not None:
+                if not isinstance(source_actor, str) or not source_actor.strip():
                     return
-                self._repo_policies[slug], self._policy_branches[slug], self._policy_cached_at[slug] = policy, info[1], float(row["updated_at"])
-                self._pinned_policy_repos.discard(slug)
+                orig_is_auto, orig_tag, orig_ver = self._auto_read_actor_tag(source_actor)
+                if orig_is_auto:
+                    if (
+                        slug in self._pinned_policy_repos
+                        or not self._is_policy_auto_read_enabled()
+                        or orig_ver != policy_parity.POLICY_PROJECTION_VERSION
+                        or orig_tag is None
+                    ):
+                        return
+                    if self._state_store is not None:
+                        try: row = self._state_store.get_repo_policy(slug)  # noqa: E701
+                        except (GateStateStoreError, sqlite3.Error): return  # noqa: E701
+                        if row is None:
+                            return
+                        live_is_auto, live_tag, live_ver = self._auto_read_actor_tag(row.get("updated_by"))
+                        if (
+                            not live_is_auto
+                            or live_ver != policy_parity.POLICY_PROJECTION_VERSION
+                            or live_tag is None
+                            or policy_parity.parse_repo_policy_projection(row["policy"]) != policy
+                        ):
+                            return
+                        branch_tag, cached_at = live_tag, float(row["updated_at"])
+                    else:
+                        if source_updated_at is None:
+                            return
+                        branch_tag, cached_at = orig_tag, float(source_updated_at)
+                    if self._is_auto_read_expired(cached_at):
+                        return
+                    self._repo_policies[slug], self._policy_branches[slug], self._policy_cached_at[slug] = policy, branch_tag, cached_at
+                    self._pinned_policy_repos.discard(slug)
+                else:
+                    self._drop_mem_policy_locked(slug); self._repo_policies[slug] = policy; self._pinned_policy_repos.add(slug)  # noqa: E702
             else:
-                self._drop_mem_policy_locked(slug); self._repo_policies[slug] = policy; self._pinned_policy_repos.add(slug)  # noqa: E702
+                try: row = self._state_store.get_repo_policy(slug) if self._state_store is not None else None  # noqa: E701
+                except (GateStateStoreError, sqlite3.Error): row = None  # noqa: E701
+                if row is not None and (info := self._auto_read_actor_tag(row.get("updated_by")))[0] and policy_parity.parse_repo_policy_projection(row["policy"]) == policy:
+                    if (
+                        slug in self._pinned_policy_repos
+                        or not self._is_policy_auto_read_enabled()
+                        or info[2] != policy_parity.POLICY_PROJECTION_VERSION
+                        or info[1] is None
+                        or self._is_auto_read_expired(float(row["updated_at"]))
+                    ):
+                        return
+                    self._repo_policies[slug], self._policy_branches[slug], self._policy_cached_at[slug] = policy, info[1], float(row["updated_at"])
+                    self._pinned_policy_repos.discard(slug)
+                else:
+                    self._drop_mem_policy_locked(slug); self._repo_policies[slug] = policy; self._pinned_policy_repos.add(slug)  # noqa: E702
             self._policy_generations[slug] = self._policy_generations.get(slug, 0) + 1; self._dirty_store_policy_repos.discard(slug)  # noqa: E702
             self._clear_repo_etags(slug); self.invalidate_poll_freshness(slug)  # noqa: E702
     def invalidate_repo_policy(self, repo: str, *, auto_read_only: bool = False) -> bool:
