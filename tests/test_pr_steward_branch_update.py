@@ -141,16 +141,34 @@ class PrStewardBranchUpdateTests(unittest.TestCase):
                 srv.comments[(REPO, 32)] = [{"id": 502, "body": _lineage_body(32, SHA_A), "user": {"login": "owner", "type": "User"}}]
                 return orig_mint(slug_arg)
             rec_post._client.token_provider.mint_auto_merge_token = _mint_and_record_lineage  # type: ignore[method-assign]
-            snap32 = PullRequestSnapshot(repo=REPO, repo_id=101, pr_number=32, head_sha=SHA_A, state="open", draft=False, author="dev", labels=("builder:cursor",), head_ref="cursor/steward-demo", base_ref="main", default_branch="main", updated_at="", changed_files=("src/app.py",), repo_policy=pol)
+            snap32 = PullRequestSnapshot(repo=REPO, repo_id=101, pr_number=32, head_sha=SHA_A, state="open", draft=False, author="contributor", labels=("builder:cursor",), head_ref="cursor/steward-demo", base_ref="main", default_branch="main", updated_at="", changed_files=("src/app.py",), repo_policy=pol)
             self.assertEqual(rec_post._reconcile_pr_steward_branch_update(snap32, confirmed32, repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0), "drifted")
             self.assertEqual((len(srv.update_calls), store.get_steward_branch_update(REPO, 32)), (7, (0, frozenset())))
-            # Base SHA drift between snapshot and live PR returns "drifted" so stale PR ops never run!
-            srv.setup_pr(33, head_sha=SHA_A)
-            srv.prs[(REPO, 33)]["base"]["sha"] = SHA_B
-            confirmed33 = json.loads(json.dumps(srv.prs[(REPO, 33)]))
-            confirmed33["base"]["sha"] = SHA_A
-            snap33 = PullRequestSnapshot(repo=REPO, repo_id=101, pr_number=33, head_sha=SHA_A, base_sha=SHA_A, state="open", draft=False, author="dev", labels=("builder:cursor",), head_ref="cursor/steward-demo", base_ref="main", default_branch="main", updated_at="", changed_files=("src/app.py",), repo_policy=pol)
-            self.assertEqual(rec2._reconcile_pr_steward_branch_update(snap33, confirmed33, repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0), "drifted")
+            # Base SHA, draft, or label drift returns "drifted" so stale PR ops never run!
+            for pr_n, mut in (
+                (33, lambda p: p["base"].__setitem__("sha", SHA_B)),
+                (34, lambda p: p.__setitem__("draft", True)),
+                (35, lambda p: p.__setitem__("labels", [{"name": "builder:codex"}])),
+            ):
+                srv.setup_pr(pr_n, head_sha=SHA_A)
+                srv.prs[(REPO, pr_n)]["base"]["sha"] = SHA_A
+                confirmed = json.loads(json.dumps(srv.prs[(REPO, pr_n)]))
+                mut(srv.prs[(REPO, pr_n)])
+                snap_d = PullRequestSnapshot(repo=REPO, repo_id=101, pr_number=pr_n, head_sha=SHA_A, base_sha=SHA_A, state="open", draft=False, author="contributor", labels=("builder:cursor",), head_ref="cursor/steward-demo", base_ref="main", default_branch="main", updated_at="", changed_files=("src/app.py",), repo_policy=pol)
+                self.assertEqual(rec2._reconcile_pr_steward_branch_update(snap_d, confirmed, repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0), "drifted")
+            # 422 due to stale head moving mid-PUT returns "drifted" so reconcile_pr re-runs on the fresh head!
+            srv.setup_pr(36, head_sha=SHA_A)
+            confirmed36 = json.loads(json.dumps(srv.prs[(REPO, 36)]))
+            rec_stale = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
+            orig_put = rec_stale._client.update_pr_branch
+            def _move_head_and_422(*a: Any, **k: Any) -> dict[str, Any]:
+                srv.prs[(REPO, 36)]["head"]["sha"] = SHA_B
+                srv.update_status = 422
+                return orig_put(*a, **k)
+            rec_stale._client.update_pr_branch = _move_head_and_422  # type: ignore[method-assign]
+            snap36 = PullRequestSnapshot(repo=REPO, repo_id=101, pr_number=36, head_sha=SHA_A, state="open", draft=False, author="contributor", labels=("builder:cursor",), head_ref="cursor/steward-demo", base_ref="main", default_branch="main", updated_at="", changed_files=("src/app.py",), repo_policy=pol)
+            self.assertEqual(rec_stale._reconcile_pr_steward_branch_update(snap36, confirmed36, repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0), "drifted")
+            srv.update_status = 202
 
 
 if __name__ == "__main__":

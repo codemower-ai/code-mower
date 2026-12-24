@@ -3790,16 +3790,32 @@ class Reconciler:
         except (GateStateStoreError, sqlite3.Error):
             return "skipped"
 
+        snap_labels_norm = frozenset(str(lbl).strip().lower() for lbl in snapshot.labels if str(lbl).strip())
+
         def _pr_drifted(pr_obj: Mapping[str, Any] | None) -> bool:
             if not isinstance(pr_obj, Mapping):
                 return True
             lh = pr_obj.get("head") if isinstance(pr_obj.get("head"), Mapping) else {}
             lb = pr_obj.get("base") if isinstance(pr_obj.get("base"), Mapping) else {}
-            return (str(pr_obj.get("state") or "").lower() != "open" or bool(pr_obj.get("merged_at"))
-                    or str(lh.get("sha") or "").strip().lower() != head_sha
-                    or str(lh.get("ref") or "").strip() != snapshot.head_ref.strip()
-                    or str(lb.get("ref") or "").strip() != snapshot.base_ref
-                    or (bool(snapshot.base_sha) and str(lb.get("sha") or "").strip().lower() != snapshot.base_sha))
+            lb_repo = lb.get("repo") if isinstance(lb.get("repo"), Mapping) else {}
+            live_def = str(lb_repo.get("default_branch") or "").strip()
+            live_priv = lb_repo.get("private") if isinstance(lb_repo.get("private"), bool) else None
+            live_tag = self._branch_tag(live_def) if live_def else ""
+            raw_lbls = pr_obj.get("labels")
+            live_labels = frozenset(s.strip().lower() for it in raw_lbls if isinstance(s := (it.get("name") if isinstance(it, Mapping) else it), str) and s.strip()) if isinstance(raw_lbls, (list, tuple)) else None
+            live_author = str(pr_obj["user"].get("login") or "").strip().lower() if isinstance(pr_obj.get("user"), Mapping) else ""
+            return (
+                str(pr_obj.get("state") or "").lower() != "open" or bool(pr_obj.get("merged_at"))
+                or pr_obj.get("draft") is not False or _is_fork(pr_obj)
+                or str(lh.get("sha") or "").strip().lower() != head_sha
+                or str(lh.get("ref") or "").strip() != snapshot.head_ref.strip()
+                or str(lb.get("ref") or "").strip() != snapshot.base_ref
+                or (bool(snapshot.base_sha) and str(lb.get("sha") or "").strip().lower() != snapshot.base_sha)
+                or (bool(snapshot.default_branch) and live_def != str(snapshot.default_branch).strip())
+                or live_labels != snap_labels_norm
+                or (bool(snapshot.author) and live_author != snapshot.author.strip().lower())
+                or not _policy_current(expected_branch_tag=live_tag, live_def=live_def, live_private=live_priv)
+            )
 
         def _plan_for(pr_obj: Mapping[str, Any] | None, *, require_live_default: bool = False) -> steward.StewardBranchUpdatePlan:
             if not isinstance(pr_obj, Mapping):
@@ -3863,7 +3879,16 @@ class Reconciler:
                 except GitHubAPIError as exc:
                     if not update_attempted or exc.status == 429:
                         _release(live_plan.expected_head_sha)
-                    elif exc.status not in {403, 404, 409, 422}:
+                    elif exc.status in {404, 409, 422}:
+                        try:
+                            after_pr = self._client.get_pull_request(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)
+                        except _FATAL_AUTH_ERRORS:
+                            raise
+                        except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, ValueError):
+                            return "drifted"
+                        if _pr_drifted(after_pr):
+                            return "drifted"
+                    elif exc.status != 403:
                         return "drifted"
                     raise
                 except _FATAL_AUTH_ERRORS:
