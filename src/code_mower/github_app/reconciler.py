@@ -3713,7 +3713,7 @@ class Reconciler:
                 if self._state_store.get_steward_branch_update_status(slug, pr_number, head_sha=head_sha, now=self._clock()) == "pending":
                     return "ambiguous", None
             except (GateStateStoreError, sqlite3.Error):
-                return ("ambiguous", None) if (policy is not None and bool(getattr(policy, "steward_auto_update_branch", False))) else ("skipped", None)
+                return "ambiguous", None
         if (self._dry_run or policy is None or policy.policy_error is not None
                 or not bool(getattr(policy, "steward_auto_update_branch", False))
                 or self._state_store is None or not self._fetch_comments_metadata
@@ -3819,7 +3819,7 @@ class Reconciler:
         try:
             recent_count, seen_shas = self._state_store.get_steward_branch_update(slug, pr_number)
         except (GateStateStoreError, sqlite3.Error):
-            return "skipped", None
+            return "ambiguous", None
 
         def _obs_sha(pr_obj: Mapping[str, Any] | None) -> str | None:
             raw = str(pr_obj["head"].get("sha") or "").strip().lower() if isinstance(pr_obj, Mapping) and isinstance(pr_obj.get("head"), Mapping) else ""
@@ -3993,7 +3993,10 @@ class Reconciler:
                     return ("ambiguous", None) if res[0] == "confirmed" else res
         except _FATAL_AUTH_ERRORS:
             raise
-        except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, GateStateStoreError, sqlite3.Error, ValueError, OSError) as exc:
+        except (GateStateStoreError, sqlite3.Error) as exc:
+            LOGGER.warning("PR steward branch update store error for %s#%d (%s)", slug, pr_number, type(exc).__name__)
+            return "ambiguous", None
+        except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, ValueError, OSError) as exc:
             LOGGER.warning("PR steward branch update skipped for %s#%d (%s)", slug, pr_number, type(exc).__name__)
         return "skipped", None
 

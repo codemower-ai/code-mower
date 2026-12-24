@@ -10,7 +10,7 @@ from typing import Any
 
 from code_mower import builder_lineage as lineage_core
 from code_mower.github_app import GitHubAppAuthError, GitHubAppClient, InstallationTokenProvider, PermissionProfileError, PullRequestSnapshot, RawHttpResponse, Reconciler, policy_parity
-from code_mower.github_app.state_store import GateStateStore
+from code_mower.github_app.state_store import GateStateStore, GateStateStoreError
 from tests.test_github_app import FakeGitHubServer, _dummy_signer, _json_response, _make_config, _token_response
 
 REPO = "acme/widget"
@@ -187,6 +187,9 @@ class PrStewardBranchUpdateTests(unittest.TestCase):
             rec_local = _mk_rec()
             rec_local._client.update_pr_branch = lambda *a, **k: (_ for _ in ()).throw(PermissionProfileError("expired_token"))  # type: ignore[method-assign]
             self.assertEqual((store.get_steward_branch_update_status(REPO, 44, head_sha=SHA_A, now=srv.clock() + 45.0), _run_upd(rec_local, _snap(46, pol), _conf(46)), store.get_steward_branch_update(REPO, 46)), ("pending", ("skipped", None), (0, frozenset())))
+            rec_err = _mk_rec()
+            rec_err._state_store = type("_BadStore", (), {"get_steward_branch_update_status": lambda *a, **k: (_ for _ in ()).throw(GateStateStoreError("locked"))})()  # type: ignore[assignment]
+            self.assertEqual(_run_upd(rec_err, _snap(46, policy_parity.RepoPolicy(steward_auto_update_branch=False)), _conf(46)), ("ambiguous", None))
             srv.setup_pr(47, head_sha=SHA_E)
             [srv.add_attested_audit(REPO, SHA_E, lane=ln, verdict="PASS", pr_numbers=(47,)) for ln in ("codex", "claude")]
             rec_ok, ok_calls, ok_events = _mk_rec(), [], []
