@@ -508,11 +508,12 @@ class WorkerServiceTests(unittest.TestCase):
             ev.write_text("CODE_MOWER_WORKER_TOKEN=cmw-drain-test-tok\nCODE_MOWER_CONTROL_PLANE_URL=https://gate.example.com\n", encoding="utf-8")
             os.chmod(ev, 0o600)
             pl.write_bytes(plistlib.dumps({"Label": worker_service.LAUNCHAGENT_LABEL, "ProgramArguments": [str(py), "-m", "code_mower.worker", "--control-plane-url", "https://gate.example.com", "--env-file", str(ev)]}))
-            # 1) Explicit --version without --no-downgrade repairs a broken worker installation.
-            installed = [False]
+            # 1) Explicit --version without --no-downgrade repairs a corrupt worker package using --force-reinstall.
+            installed, repair_cmds = [False], []
             def repair_run(a: list[str], **_k: object) -> subprocess.CompletedProcess[str]:
                 if "install" in a:
                     installed[0] = True
+                    repair_cmds.append(list(a))
                     return cp(a, 0)
                 if "--version" in a and "pip" in a:
                     return cp(a, 0, "pip 24.0\n")
@@ -520,7 +521,7 @@ class WorkerServiceTests(unittest.TestCase):
                     return cp(a, 0, "code-mower 3.1.0\n") if installed[0] else cp(a, 1, err="ImportError: corrupt")
                 return cp(a, 0)
             rep = worker_service.run_worker_self_update(version="3.1.0", apply=True, no_launchctl=True, plist_path=pl, home=h, run=repair_run, env={})
-            self.assertTrue(rep["ok"] and installed[0] and rep["after_version"] == "3.1.0")
+            self.assertTrue(rep["ok"] and installed[0] and "--force-reinstall" in repair_cmds[0] and rep["after_version"] == "3.1.0")
             # 2) --verify-release fails closed during dry-run even when the requested version is already installed.
             with mock.patch.object(self_update, "fetch_pypi_version", side_effect=self_update.SelfUpdateError("version 3.1.0 yanked")):
                 self.assertRaisesRegex(worker_service.WorkerServiceError, "3.1.0 yanked", worker_service.run_worker_self_update, version="3.1.0", no_downgrade=True, verify_release=True, apply=False, no_launchctl=True, plist_path=pl, home=h, run=lambda a, **_k: cp(a, 0, "code-mower 3.1.0\n") if "code_mower.cli" in a else cp(a, 0), env={})
@@ -559,6 +560,16 @@ class WorkerServiceTests(unittest.TestCase):
             self.assertRaisesRegex(self_update.SelfUpdateError, "global drain ownership lost", worker_service._verify_self_update_drain, "https://gate.example.com", "tok-123", "owner-1", http_get=lost_http)
             with mock.patch.object(worker_service, "_default_http_get", side_effect=lost_http), mock.patch.object(self_update, "fetch_pypi_version", return_value="3.1.0"):
                 self.assertRaisesRegex(self_update.SelfUpdateError, "global drain ownership lost", self_update.run_self_update, current_version="3.1.0", sync_rules=True, require_drain_owner="owner-1", control_plane_url="https://gate.example.com", drain_token="tok-123", install_info=self_update.InstallInfo("pip", str(py), "pip"), home=h, run=lambda a, **_k: cp(a, 0, "code-mower 3.1.0\n"), env={})
+            # Revalidates drain after acquiring rule-sync lock before writing rule files.
+            (h / ".codex").mkdir(exist_ok=True)
+            sr_calls = [0]
+            def _sr_drain_drop(_u: str, _h: dict[str, str], _t: float) -> tuple[int, bytes, str | None]:
+                sr_calls[0] += 1
+                ok_d = sr_calls[0] == 1
+                return 200, json.dumps({"schema": worker_service._WORKER_STATUS_SCHEMA, "draining": ok_d, "global_draining": ok_d, "draining_workers": ([{"worker_id": "*", "requested_by": "owner-1"}] if ok_d else []), "in_flight_jobs": 0, "workers": []}).encode(), None
+            with mock.patch.object(worker_service, "_default_http_get", side_effect=_sr_drain_drop), mock.patch.object(self_update, "fetch_pypi_version", return_value="3.1.0"):
+                self.assertRaisesRegex(self_update.SelfUpdateError, "global drain ownership lost", self_update.run_self_update, current_version="3.1.0", sync_rules=True, require_drain_owner="owner-1", control_plane_url="https://gate.example.com", drain_token="tok-123", install_info=self_update.InstallInfo("pip", str(py), "pip"), home=h, run=lambda a, **_k: cp(a, 0, "code-mower 3.1.0\n"), env={})
+            self.assertFalse((h / ".codex/AGENTS.md").exists())
             ro_us = h / "ro_user_site"
             with mock.patch.object(worker_service.sys, "executable", str(h / "sys_py")), mock.patch.object(self_update, "_non_venv_lock_key", return_value=str(shared_pl)), mock.patch.object(self_update.site, "ENABLE_USER_SITE", True), mock.patch.object(self_update.site, "getusersitepackages", return_value=str(ro_us)), mock.patch.object(os, "access", return_value=False):
                 self.assertTrue(worker_service._shares_local_install("/usr/local/bin/python3", env={"HOME": str(h)}, base_home=h, probe_python=True, run=lambda a, **_k: cp(a, 0, f"{os.path.realpath(str(ro_us))}\n"))[0])

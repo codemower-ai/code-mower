@@ -320,12 +320,13 @@ def handle_worker_drain_control(path: str, auth_headers: Sequence[str], raw_body
     try:
         if path == "/worker/drain":
             pl = _parse_optional_json(raw_body, _DRAIN_KEYS)
+            if_not_dr = pl.get("if_not_draining", False)
             res = state_store.set_worker_drain(
                 pl.get("worker_id", "*"),
                 draining=True,
                 reason=pl.get("reason", ""),
-                requested_by=pl.get("requested_by", "operator"),
-                if_not_draining=pl.get("if_not_draining", False),
+                requested_by=pl.get("requested_by", "" if if_not_dr else "operator"),
+                if_not_draining=if_not_dr,
             )
             if res.get("conflict"):
                 return 409, {"ok": False, "error": res["conflict"], "worker_id": res["worker_id"], "draining": res["draining"], "in_flight_jobs": res["in_flight_jobs"]}, None
