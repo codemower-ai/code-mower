@@ -142,6 +142,18 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
             rec_race.set_repo_policy(REPO, policy_parity.parse_repo_policy_projection(gha_proj), source_actor=f"github_api_auto_read:v1:{tag}")
             self.assertNotIn(REPO, rec_race._pinned_policy_repos)
 
+            # Expired stale-memory fallback must not delete a fresh v2 row written concurrently to SQLite,
+            # and a failed refresh error policy still honors a concurrently refreshed fresh v2 gate_publisher=actions.
+            store.upsert_repo_policy(REPO, gha_proj, updated_by=f"github_api_auto_read:v1:{tag}", now=server.clock())
+            rec_exp = Reconciler(cli_on, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=300.0)
+            self.assertEqual(rec_exp.get_repo_policy(REPO).gate_publisher, "actions")
+            server.clock.sleep(250.0)
+            store.upsert_repo_policy(REPO, gha_proj, updated_by=cur_actor, now=server.clock())
+            server.clock.sleep(60.0)
+            loaded_fresh = rec_exp.get_repo_policy(REPO)
+            self.assertEqual((loaded_fresh.gate_publisher, store.get_repo_policy(REPO)["updated_by"]), ("actions", cur_actor))
+            self.assertIsNone(rec_exp._effective_publish_context(REPO, GATE_STATUS_CONTEXT, policy_parity.RepoPolicy(policy_error="repo_policy_read_forbidden")))
+
             # Operator-pinned row is hydrated and pinned.
             store.upsert_repo_policy(REPO, gha_proj, updated_by="operator", now=server.clock())
             rec_op = Reconciler(cli_on, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock)
