@@ -2765,7 +2765,8 @@ class Reconciler:
     def _is_policy_auto_read_enabled(self) -> bool: return bool(getattr(self._client, "allow_policy_auto_read", False) or getattr(self._client, "allow_private_policy_read", False))  # noqa: E701
     def _auto_read_privacy_ok(self, repo_private: bool | None) -> bool: return bool(getattr(self._client, "allow_private_policy_read", False)) or repo_private is False  # noqa: E701
     @staticmethod
-    def _branch_tag(branch: str) -> str: return hashlib.sha256(branch.encode("utf-8")).hexdigest()[:24]  # noqa: E701
+    def _branch_tag(branch: str) -> str:
+        return hashlib.sha256(f"v{policy_parity.POLICY_PROJECTION_VERSION}:{branch}".encode("utf-8")).hexdigest()[:24]
     @staticmethod
     def _auto_read_actor_tag(updated_by: object) -> tuple[bool, str]:
         a = str(updated_by or "")
