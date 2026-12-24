@@ -86,7 +86,7 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
         # Round 3: PASS updates codex comment in place to RESOLVED without touching claude; replayed older BLOCKED does not revert it.
         gh.head_sha = SHA_C
         self.assertEqual((cb(_verdict("blocked", head_sha=SHA_C, lane="codex", findings=(FINDING_1,))), cb(_verdict("pass", head_sha=SHA_C, lane="codex")), len(gh.comments)), ({"pr_comment_synced": True}, {"pr_comment_synced": True}, 2))
-        self.assertEqual((cb(_verdict("blocked", head_sha=SHA_C, lane="codex", findings=(FINDING_1,))), gh.comments[0]["body"]), ({"pr_comment_synced": False}, f"### Code Mower `codex` audit — RESOLVED (`{SHA_C[:7]}`)\n\nAll blocking findings resolved on {SHA_C}.\n\n<!-- CODE_MOWER_BLOCKED_FINDINGS:codex -->"))
+        self.assertEqual((cb(_verdict("blocked", head_sha=SHA_C, lane="codex", findings=(FINDING_1,))), worker_api.sync_blocked_findings_pr_comment(rec, _verdict("blocked", head_sha=SHA_C, lane="codex", findings=(FINDING_2,))), gh.comments[0]["body"]), ({"pr_comment_synced": False}, False, f"### Code Mower `codex` audit — RESOLVED (`{SHA_C[:7]}`)\n\nAll blocking findings resolved on {SHA_C}.\n\n<!-- CODE_MOWER_BLOCKED_FINDINGS:codex -->"))
         self.assertIn("<!-- CODE_MOWER_BLOCKED_FINDINGS:claude -->", gh.comments[1]["body"])
 
     def test_opt_in_gate_unavailable_regulated_projection_and_clean_pass(self) -> None:

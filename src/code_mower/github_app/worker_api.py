@@ -138,7 +138,8 @@ class _StateStoreAuditDispatcher(IdempotentAuditDispatcher):
 def build_state_store_audit_dispatcher(state_store: GateStateStore, reconciler: Reconciler | None = None, trusted_lanes: Sequence[str] | None = None) -> IdempotentAuditDispatcher: return _StateStoreAuditDispatcher(state_store, reconciler, trusted_lanes)  # noqa: E701
 def _has_matching_check_run(client: Any, repo: str, payload: Mapping[str, Any], app_slug: str) -> bool:
     out = payload.get("output") or {}
-    return any(isinstance(r, Mapping) and isinstance(app := r.get("app"), Mapping) and str(app.get("slug") or "").strip().lower() == app_slug and r.get("name") == payload["name"] and r.get("status") == payload["status"] and r.get("conclusion") == payload["conclusion"] and (r.get("details_url") or "") == (payload.get("details_url") or "") and isinstance(ro := r.get("output"), Mapping) and ro.get("title") == out.get("title") and ro.get("summary") == out.get("summary") and (ro.get("text") or "") == (out.get("text") or "") for r in client.list_check_runs(repo, payload["head_sha"]))
+    runs = client.list_check_runs(repo, payload["head_sha"], check_name=payload["name"], filter_mode="all") if isinstance(client, GitHubAppClient) else client.list_check_runs(repo, payload["head_sha"])
+    return any(isinstance(r, Mapping) and isinstance(app := r.get("app"), Mapping) and str(app.get("slug") or "").strip().lower() == app_slug and r.get("name") == payload["name"] and r.get("status") == payload["status"] and r.get("conclusion") == payload["conclusion"] and (r.get("details_url") or "") == (payload.get("details_url") or "") and isinstance(ro := r.get("output"), Mapping) and ro.get("title") == out.get("title") and ro.get("summary") == out.get("summary") and (ro.get("text") or "") == (out.get("text") or "") for r in runs)
 def blocked_findings_comment_marker(lane: str) -> str:
     if not isinstance(lane, str) or _BLOCKED_FINDINGS_LANE_RE.fullmatch(lane) is None:
         raise ValueError(f"invalid blocked findings comment lane: {lane!r}")
@@ -240,11 +241,12 @@ def sync_blocked_findings_pr_comment(reconciler: Reconciler, verdict: AuditVerdi
         seq, is_gh = (sync_seq if sync_seq is not None else _next_comment_sync_seq(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane)), isinstance(client, GitHubAppClient)
         with _lane_comment_lock(verdict.repo, verdict.pr_number, verdict.lane):
             if _is_superseded_comment_sync(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane, seq) or not _include_structured_findings_enabled(reconciler, verdict.repo, include_structured_findings): return False  # noqa: E701
-            comments = list_fn(verdict.repo, verdict.pr_number, max_pages=5, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False) if is_gh else list_fn(verdict.repo, verdict.pr_number)
+            comments = list_fn(verdict.repo, verdict.pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False) if is_gh else list_fn(verdict.repo, verdict.pr_number)
             existing = _find_bot_blocked_findings_comment(comments, app_bot_login=app_bot_login, marker=marker)
             if (verdict.verdict == "pass" and existing is None) or not _is_current_pr_head(reconciler, verdict) or _is_superseded_comment_sync(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane, seq) or not _include_structured_findings_enabled(reconciler, verdict.repo, include_structured_findings): return False  # noqa: E701
             if existing is not None:
                 comment_id, existing_body = existing
+                if verdict.verdict == "blocked" and f"All blocking findings resolved on {verdict.head_sha}." in existing_body: return False  # noqa: E701
                 if existing_body == body: return True  # noqa: E701
                 if not callable(update_fn := getattr(client, "update_managed_issue_comment", None)):
                     _LOGGER.warning("Blocked findings PR comment mirror skipped for %s#%d lane=%s verdict=%s (missing_update_callback)", verdict.repo, verdict.pr_number, verdict.lane, verdict.verdict)
