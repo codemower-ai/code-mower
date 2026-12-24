@@ -23,7 +23,7 @@ from code_mower import cli, init as code_mower_init  # noqa: E402
 
 CI_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "ci.yml"
 CLASSIFY_CI_SCOPE_PATH = ROOT / "scripts" / "classify_ci_scope.py"
-TEST_FILE_RE = re.compile(r"^(?:[A-Za-z0-9_.-]+/)*test_[A-Za-z0-9_]+\.py$")
+TEST_FILE_RE = re.compile(r"^/?(?:[A-Za-z0-9_.-]+/)*test_[A-Za-z0-9_]+\.py$")
 LITERAL_TEST_FILE_RE = re.compile(r"(?<![A-Za-z0-9_./-])(?:[A-Za-z0-9_.-]+/)*test_[A-Za-z0-9_]+\.py\b")
 DOTTED_TEST_RE = re.compile(
     r"^((?:[a-z_][a-z0-9_]*\.)*test_[A-Za-z0-9_]+)(?:\.[A-Z][A-Za-z0-9_]*(?:\.test_[A-Za-z0-9_]*)?)?$"
@@ -123,9 +123,9 @@ def _is_discoverable_under(path: Path, root: Path) -> bool:
     return True
 
 
-def _resolve_pattern_module(base: str, pattern: str, repo_root: Path | None) -> str:
+def _resolve_pattern_module(base: str, pattern: str, repo_root: Path | None, *, allow_nested: bool = False) -> str:
     direct = (Path(base) / pattern).as_posix()
-    if any(sep in pattern for sep in ("/", "\\")) or ".." in Path(pattern).parts:
+    if Path(pattern).is_absolute() or "\\" in pattern or ".." in Path(pattern).parts or (not allow_nested and "/" in pattern):
         return f"{direct}#invalid_pattern"
     if repo_root is None or Path(base).is_absolute():
         return direct
@@ -137,7 +137,9 @@ def _resolve_pattern_module(base: str, pattern: str, repo_root: Path | None) -> 
         for p in base_dir.rglob(pattern)
         if p.is_file() and p.resolve().is_relative_to(base_dir) and _is_discoverable_under(p.resolve(), base_dir)
     )
-    return matches[0] if matches else direct
+    if matches:
+        return matches[0]
+    return f"{direct}#undiscoverable" if (cand := (base_dir / pattern).resolve()).is_relative_to(base_dir) and cand.is_file() else direct
 
 
 def extract_workflow_test_modules(workflow_text: str, *, repo_root: Path | None = ROOT) -> set[str]:
@@ -175,7 +177,7 @@ def extract_workflow_test_modules(workflow_text: str, *, repo_root: Path | None 
                         base = _opt_value(cmd, {"--start-dir", "-s"}, "tests")
                         pattern = _opt_value(cmd, {"--pattern", "-p"}, "")
                         if pattern and TEST_FILE_RE.match(pattern) and Path(pattern).name not in IGNORED_TEST_FILENAMES:
-                            paths.add(_resolve_pattern_module(base, pattern, repo_root))
+                            paths.add(_resolve_pattern_module(base, pattern, repo_root, allow_nested=True))
                         skip_next = False
                         for tok in cmd:
                             if skip_next:
@@ -405,6 +407,7 @@ class CIWorkflowTestContractTests(unittest.TestCase):
                 "          python scripts/run_unittest_parallel.py --modules=test_present_ok.py\n"
                 "          python scripts/run_unittest_parallel.py --modules=sub/test_nested_ok.py\n"
                 "          python scripts/run_unittest_parallel.py --pattern=test_nested_ok.py\n"
+                "          python scripts/run_unittest_parallel.py --pattern=sub/test_nested_ok.py\n"
                 "          python scripts/run_unittest_parallel.py -p test_nested_ok.py\n"
                 "          python scripts/run_unittest_parallel.py --pattern=test_hidden.py\n"
                 "          python scripts/run_unittest_parallel.py --modules=test_missing_eq.py\n"
