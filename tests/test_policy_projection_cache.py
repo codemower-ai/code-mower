@@ -197,6 +197,21 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
                 fresh_mem = rec_wr._resolve_repo_policy(REPO, default_branch="main", repo_private=True)
             assert fresh_mem is not None
             self.assertEqual((fresh_mem.gate_publisher, REPO in rec_wr._policy_cached_at, REPO in rec_wr._stale_version_policy_repos, worker_api._include_structured_findings_enabled(rec_wr, REPO, None)), ("cloud_app", True, False, True))
+            # Unpersisted fallback still revalidates against SQLite (picking up a concurrent newer v2 actions row) and enforces TTL expiry.
+            store.upsert_repo_policy(REPO, gha_proj, updated_by=cur_actor, now=server.clock() + 1.0)
+            self.assertEqual((rec_wr.get_repo_policy(REPO).gate_publisher, rec_wr._effective_publish_context(REPO, GATE_STATUS_CONTEXT, fresh_mem)), ("actions", None))
+
+            # Successful refresh adopts a newer concurrent v2 row written while GitHub fetch was in flight instead of overwriting SQLite.
+            store.upsert_repo_policy(REPO, docs_proj, updated_by=f"github_api_auto_read:v1:{tag}", now=server.clock())
+            rec_conc = Reconciler(cli_on, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=300.0)
+            orig_fetch = cli_on.get_default_branch_policy_text
+            def _fetch_with_concurrent_v2(*a: object, **kw: object) -> object:
+                res = orig_fetch(*a, **kw)
+                store.upsert_repo_policy(REPO, gha_proj, updated_by=cur_actor, now=server.clock() + 2.0)
+                return res
+            with mock.patch.object(cli_on, "get_default_branch_policy_text", side_effect=_fetch_with_concurrent_v2):
+                conc_res = rec_conc._resolve_repo_policy(REPO, default_branch="main", repo_private=True)
+            self.assertEqual((conc_res.gate_publisher, policy_parity.parse_repo_policy_projection(store.get_repo_policy(REPO)["policy"]).gate_publisher), ("actions", "actions"))
 
             store.upsert_repo_policy(REPO, docs_proj, updated_by=f"github_api_auto_read:v1:{tag}", now=server.clock())
             rec_v2_wr = Reconciler(cli_on, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=300.0)
@@ -227,8 +242,10 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
             with mock.patch.object(store, "upsert_repo_policy", side_effect=GateStateStoreError("busy")), mock.patch.object(store, "get_repo_policy", side_effect=[v1_row, GateStateStoreError("busy"), GateStateStoreError("busy")]):
                 rw_res = rec_rw._resolve_repo_policy(REPO, default_branch="main", repo_private=True)
                 self.assertEqual((rw_res.policy_error, rw_res.gate_publisher, rec_rw._effective_publish_context(REPO, GATE_STATUS_CONTEXT, None)), (None, "actions", None))
-            # After SQLite recovers with the older stale v1 cloud_app row, the freshly fetched actions restriction still holds.
+            # After SQLite recovers with the older stale v1 cloud_app row, the freshly fetched actions restriction still holds until TTL expires.
             self.assertEqual((rec_rw.get_repo_policy(REPO).gate_publisher, rec_rw._effective_publish_context(REPO, GATE_STATUS_CONTEXT, None)), ("actions", None))
+            server.clock.sleep(301.0)
+            self.assertEqual((rec_rw.get_repo_policy(REPO), rec_rw._effective_publish_context(REPO, GATE_STATUS_CONTEXT, None)), (None, GATE_STATUS_CONTEXT))
             server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_WITH_DOCS, sha=BLOB_1)
 
             # get_repo_policy with stale cached default_branch drops memory without deleting a shared SQLite row.

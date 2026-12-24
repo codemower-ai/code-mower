@@ -2799,10 +2799,24 @@ class Reconciler:
             self._dirty_store_policy_repos.discard(slug); return None  # noqa: E702
         except (GateStateStoreError, sqlite3.Error) as exc:
             self._dirty_store_policy_repos.add(slug); return exc  # noqa: E702
+    def _unpersisted_ts_locked(self, slug: str) -> float | None:
+        return (self._stale_version_policy_repos.get(slug) if slug in self._stale_version_policy_repos else self._policy_cached_at.get(slug)) if slug in self._unpersisted_fallback_repos else None
+    def _adopt_live_store_row_locked(self, slug: str, live: Mapping[str, Any] | None, branch_tag: str, fetch_ts: float) -> policy_parity.RepoPolicy | None:
+        if live is None: return None  # noqa: E701
+        live_is_auto, live_tag, live_ver = self._auto_read_actor_tag(live.get("updated_by"))
+        if not live_is_auto:
+            synced = policy_parity.parse_repo_policy_projection(live["policy"])
+            if synced.policy_error is not None: return synced  # noqa: E701
+            self._drop_mem_policy_locked(slug); self._repo_policies[slug] = synced; self._pinned_policy_repos.add(slug)  # noqa: E702
+            return synced
+        if live_ver == policy_parity.POLICY_PROJECTION_VERSION and live_tag is not None and float(live["updated_at"]) >= fetch_ts and not self._is_auto_read_expired(float(live["updated_at"])) and (not branch_tag or live_tag == branch_tag) and (synced := policy_parity.parse_repo_policy_projection(live["policy"])).policy_error is None:
+            self._stale_version_policy_repos.pop(slug, None); self._unpersisted_fallback_repos.discard(slug)  # noqa: E702
+            self._repo_policies[slug], self._policy_branches[slug], self._policy_cached_at[slug] = synced, live_tag, float(live["updated_at"])
+            return synced
+        return None
     def _load_policy_from_store_locked(self, slug: str, *, fail_closed: bool, default_branch: str = "", repo_private: bool | None = None, evict_on_branch_mismatch: bool = True) -> policy_parity.RepoPolicy | None:
         if self._state_store is None: return None  # noqa: E701
-        fb_ts = self._stale_version_policy_repos.get(slug) if slug in self._unpersisted_fallback_repos else None
-        fb_br = self._policy_branches.get(slug) or ""
+        fb_ts, fb_br = self._unpersisted_ts_locked(slug), self._policy_branches.get(slug) or ""
         has_unpersisted = fb_ts is not None and not self._is_auto_read_expired(fb_ts) and self._auto_read_privacy_ok(repo_private) and (not default_branch or not fb_br or fb_br == self._branch_tag(default_branch))
         if slug in self._dirty_store_policy_repos:
             if self._evict_store_policy_locked(slug, auto_read_only=True) is not None: return policy_parity.RepoPolicy(policy_error="repo_policy_invalid") if fail_closed else None  # noqa: E701
@@ -2817,7 +2831,7 @@ class Reconciler:
             return policy_parity.RepoPolicy(policy_error="repo_policy_invalid") if fail_closed else (self._repo_policies.get(slug) if has_unpersisted else None)
         if stored is None:
             if has_unpersisted: return None if fail_closed else self._repo_policies.get(slug)  # noqa: E701
-            if slug in self._stale_version_policy_repos: self._drop_mem_policy_locked(slug)  # noqa: E701
+            if slug in self._stale_version_policy_repos or slug in self._unpersisted_fallback_repos: self._drop_mem_policy_locked(slug)  # noqa: E701
             return None
         is_auto, stored_tag, stored_ver = self._auto_read_actor_tag(stored.get("updated_by"))
         stale_ver = False
@@ -2853,7 +2867,7 @@ class Reconciler:
         slug, known_meta = normalize_repo_slug(repo), getattr(self._client, "_known_repo_meta", None)
         cur_branch, repo_private = known_meta(slug) if callable(known_meta) else (None, None)
         with self._policy_lock:
-            if (stale_ts := self._stale_version_policy_repos.get(slug)) is not None:
+            if (stale_ts := (self._stale_version_policy_repos.get(slug) if slug in self._stale_version_policy_repos else self._unpersisted_ts_locked(slug))) is not None:
                 stale_br = self._policy_branches.get(slug) or ""
                 if self._is_auto_read_expired(stale_ts) or (cur_branch and stale_br and stale_br != self._branch_tag(cur_branch)):
                     self._drop_mem_policy_locked(slug)
@@ -3601,7 +3615,7 @@ class Reconciler:
         known_meta = getattr(self._client, "_known_repo_meta", None)
         cur_branch, repo_private = known_meta(norm_slug) if callable(known_meta) else (None, None)
         with self._policy_lock:
-            stale_mem = norm_slug in self._stale_version_policy_repos
+            stale_mem = norm_slug in self._stale_version_policy_repos or norm_slug in self._unpersisted_fallback_repos
             cur_mem = self._repo_policies.get(norm_slug)
             mem_fresh = cur_mem is not None and not stale_mem and self._auto_read_privacy_ok(repo_private) and not self._is_auto_read_expired(self._policy_cached_at.get(norm_slug)) and (not cur_branch or self._policy_branches.get(norm_slug) == self._branch_tag(cur_branch))
             if pol is None or pol.policy_error is not None or stale_mem or cur_mem != pol or not (norm_slug in self._pinned_policy_repos or mem_fresh):
@@ -3629,7 +3643,7 @@ class Reconciler:
                 if slug in self._repo_policies:
                     if slug in self._pinned_policy_repos: return self._repo_policies[slug]  # noqa: E701
                     if not self._auto_read_privacy_ok(repo_private): self._drop_mem_policy_locked(slug)  # noqa: E701
-                    elif (stale_ts := self._stale_version_policy_repos.get(slug)) is not None:
+                    elif (stale_ts := (self._stale_version_policy_repos.get(slug) if slug in self._stale_version_policy_repos else self._unpersisted_ts_locked(slug))) is not None:
                         stale_br = self._policy_branches.get(slug) or ""
                         if self._is_auto_read_expired(stale_ts) or (bool(branch_tag) and bool(stale_br) and stale_br != branch_tag):
                             self._drop_mem_policy_locked(slug)
@@ -3659,12 +3673,12 @@ class Reconciler:
             with self._policy_lock:
                 if slug in self._pinned_policy_repos and slug in self._repo_policies: return self._repo_policies[slug]  # noqa: E701
                 if self._policy_generations.get(slug, 0) != gen: continue  # noqa: E701
-                if slug in self._repo_policies and self._policy_cached_at.get(slug) is not None:
+                if slug in self._repo_policies and self._policy_cached_at.get(slug) is not None and slug not in self._unpersisted_fallback_repos:
                     if self._policy_branches.get(slug) == branch_tag and not self._is_auto_read_expired(self._policy_cached_at.get(slug)) and self._auto_read_privacy_ok(repo_private): return self._repo_policies[slug]  # noqa: E701
                     continue
                 if self._state_store is not None:
                     try:
-                        saved = self._state_store.upsert_repo_policy(slug, projection, updated_by=actor, now=now_ts, preserve_pinned=True)
+                        saved = self._state_store.upsert_repo_policy(slug, projection, updated_by=actor, now=now_ts, preserve_pinned=True, min_existing_updated_at=fetch_ts)
                         self._dirty_store_policy_repos.discard(slug)
                     except (GateStateStoreError, sqlite3.Error) as exc:
                         if isinstance(exc, GateStateStoreCorruptError): return policy_parity.RepoPolicy(policy_error="repo_policy_invalid")  # noqa: E701
@@ -3676,32 +3690,14 @@ class Reconciler:
                                 self._policy_cached_at.pop(slug, None)
                                 self._unpersisted_fallback_repos.add(slug)
                             return policy
-                        if live is not None:
-                            live_is_auto, live_tag, live_ver = self._auto_read_actor_tag(live.get("updated_by"))
-                            if not live_is_auto:
-                                synced = policy_parity.parse_repo_policy_projection(live["policy"])
-                                if synced.policy_error is not None: return synced  # noqa: E701
-                                self._drop_mem_policy_locked(slug); self._repo_policies[slug] = synced; self._pinned_policy_repos.add(slug)  # noqa: E702
-                                return synced
-                            if (
-                                live_ver == policy_parity.POLICY_PROJECTION_VERSION
-                                and live_tag is not None
-                                and float(live["updated_at"]) >= fetch_ts
-                                and not self._is_auto_read_expired(float(live["updated_at"]))
-                                and (not branch_tag or live_tag == branch_tag)
-                                and (synced := policy_parity.parse_repo_policy_projection(live["policy"])).policy_error is None
-                            ):
-                                self._stale_version_policy_repos.pop(slug, None); self._unpersisted_fallback_repos.discard(slug)  # noqa: E702
-                                self._repo_policies[slug], self._policy_branches[slug], self._policy_cached_at[slug] = synced, live_tag, float(live["updated_at"])
-                                return synced
-                        self._stale_version_policy_repos.pop(slug, None); self._unpersisted_fallback_repos.discard(slug)  # noqa: E702
+                        if (adopted := self._adopt_live_store_row_locked(slug, live, branch_tag, fetch_ts)) is not None:
+                            return adopted
+                        self._stale_version_policy_repos.pop(slug, None)
                         self._repo_policies[slug], self._policy_branches[slug], self._policy_cached_at[slug] = policy, branch_tag, now_ts
+                        self._unpersisted_fallback_repos.add(slug)
                         return policy
-                    if not self._auto_read_actor_tag(saved.get("updated_by"))[0]:
-                        synced = policy_parity.parse_repo_policy_projection(saved["policy"])
-                        if synced.policy_error is not None: return synced  # noqa: E701
-                        self._drop_mem_policy_locked(slug); self._repo_policies[slug] = synced; self._pinned_policy_repos.add(slug)  # noqa: E702
-                        return synced
+                    if (adopted := self._adopt_live_store_row_locked(slug, saved, branch_tag, fetch_ts)) is not None:
+                        return adopted
                 self._stale_version_policy_repos.pop(slug, None); self._unpersisted_fallback_repos.discard(slug)  # noqa: E702
                 self._repo_policies[slug], self._policy_branches[slug], self._policy_cached_at[slug] = policy, branch_tag, now_ts
                 return policy
