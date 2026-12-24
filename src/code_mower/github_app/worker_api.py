@@ -124,8 +124,8 @@ def _can_publish_verdict(reconciler: Reconciler, repo: str | None = None) -> boo
     app_slug = (getattr(c.token_provider.config, "app_slug", None) or "").strip().lower()
     if c.profile.name == "shadow" or not (getattr(c, "_allow_checks_write", False) and "publish_audit_check_run" in c.profile.allowed_mutations) or app_slug not in reconciler.trusted_audit_app_slugs: return False  # noqa: E701
     if repo is None: return True  # noqa: E701
-    repo_policy, refresh_required = _policy_snapshot(reconciler, repo)
-    if refresh_required: return False  # noqa: E701
+    repo_policy, _ = _policy_snapshot(reconciler, repo)
+    if (repo_policy is None and bool(getattr(reconciler, "_is_policy_auto_read_enabled", lambda: False)())) or getattr(repo_policy, "policy_error", None) is not None: return False  # noqa: E701
     return reconciler.repo_publish_mode(repo) == "active" and reconciler._effective_publish_context(repo, reconciler.publish_context_for_repo(repo), repo_policy) == "code-mower/gate"
 def build_readyz_worker_pool(state_store: GateStateStore) -> dict[str, Any]:
     online = [w for w in state_store.list_workers() if not w.get("stale")]
@@ -288,15 +288,25 @@ def _flush_deferred_pr_comments(deferred: Sequence[tuple[Reconciler, AuditVerdic
         for d_rec, d_v, d_pl, d_inc, d_seq in deferred
     ])
 
+def _clear_verdict_repo_meta(client: Any, repo: str) -> None:
+    if callable(rec_meta := getattr(client, "_record_repo_meta", None)):
+        try: rec_meta(repo, None)  # noqa: E701
+        except Exception: pass  # noqa: E701
+
 def _refresh_repo_policy_for_verdict(reconciler: Reconciler, verdict: AuditVerdictPayload) -> Any:
     if not callable(resolve_fn := getattr(reconciler, "_resolve_repo_policy", None)) or not callable(get_pr := getattr(client := reconciler.client, "get_pull_request", None)):
         return None
     pr = get_pr(verdict.repo, verdict.pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False) if isinstance(client, GitHubAppClient) else get_pr(verdict.repo, verdict.pr_number)
     if not isinstance(pr, Mapping) or not isinstance(base := pr.get("base"), Mapping) or not isinstance(base_repo := base.get("repo"), Mapping):
+        _clear_verdict_repo_meta(client, verdict.repo)
         return None
     if not isinstance(br := base_repo.get("default_branch"), str) or not (branch := br.strip()) or type(priv := base_repo.get("private")) is not bool:
+        _clear_verdict_repo_meta(client, verdict.repo)
         return None
-    return resolve_fn(verdict.repo, default_branch=branch, repo_private=priv)
+    pol = resolve_fn(verdict.repo, default_branch=branch, repo_private=priv)
+    if pol is None or getattr(pol, "policy_error", None) is not None:
+        _clear_verdict_repo_meta(client, verdict.repo)
+    return pol
 
 def make_verdict_callback(reconciler: Reconciler, *, include_structured_findings: bool | None = None) -> Callable[[AuditVerdictPayload], dict[str, Any]]:
     def _on_verdict(verdict: AuditVerdictPayload) -> dict[str, Any]:
@@ -306,8 +316,12 @@ def make_verdict_callback(reconciler: Reconciler, *, include_structured_findings
         if refresh_required:
             if not _can_publish_verdict(reconciler):
                 raise _PrePublishLookupError("audit check-run publication requires active_pr_ops with allow_checks_write and trusted app_slug")
+            if not getattr(reconciler, "_is_policy_auto_read_enabled", lambda: False)():
+                raise _PrePublishLookupError("repo_policy_unavailable")
             try: repo_policy = _refresh_repo_policy_for_verdict(reconciler, verdict)  # noqa: E701
-            except Exception as exc: raise _PrePublishLookupError(str(exc)) from exc  # noqa: E701
+            except Exception as exc:
+                _clear_verdict_repo_meta(reconciler.client, verdict.repo)
+                raise _PrePublishLookupError(str(exc)) from exc
             if repo_policy is None or getattr(repo_policy, "policy_error", None) is not None:
                 raise _PrePublishLookupError("repo_policy_refresh_required")
         if reconciler._effective_publish_context(verdict.repo, reconciler.publish_context_for_repo(verdict.repo), repo_policy) != "code-mower/gate":

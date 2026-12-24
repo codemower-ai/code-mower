@@ -2848,12 +2848,13 @@ class Reconciler:
                     return None, auto_read
                 pol = self._repo_policies[slug]
             else:
-                pol = self._load_policy_from_store_locked(slug, fail_closed=False, default_branch=cur_branch or "", repo_private=repo_private)
+                pol = self._load_policy_from_store_locked(slug, fail_closed=True, default_branch=cur_branch or "", repo_private=repo_private)
                 is_pinned = slug in self._pinned_policy_repos
+            if pol is not None and pol.policy_error is not None: return pol, True  # noqa: E701
             if not auto_read: return pol, False  # noqa: E701
-            if pol is None or pol.policy_error is not None: return pol, True  # noqa: E701
+            if pol is None: return None, True  # noqa: E701
             if is_pinned: return pol, False  # noqa: E701
-            return pol, (self._is_auto_read_expired(self._policy_cached_at.get(slug)) or not cur_branch or self._policy_branches.get(slug) != self._branch_tag(cur_branch))
+            return pol, (self._is_auto_read_expired(self._policy_cached_at.get(slug)) or not cur_branch or type(repo_private) is not bool or self._policy_branches.get(slug) != self._branch_tag(cur_branch))
     def set_repo_policy(
         self,
         repo: str,

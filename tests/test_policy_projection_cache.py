@@ -284,9 +284,16 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
             with mock.patch.object(cli, "create_audit_check_run") as create_mock:
                 st_miss, body_miss = worker_api.handle_audit_verdict(sig3, raw3, reconciler=rec, audit_verdict_secret="", worker_token=worker_token, state_store=store, trusted_lanes=("codex",), audit_dispatch_ledger=None, on_audit_verdict=cb)
                 self.assertEqual((st_miss, body_miss["retryable"]), (503, True))
+                # Missing private flag keeps refresh_required=True across retries even when default_branch is populated.
                 server.prs[(REPO, 14)]["base"]["repo"]["default_branch"] = "release"
+                server.prs[(REPO, 14)]["base"]["repo"].pop("private", None)
+                st_nopriv, body_nopriv = worker_api.handle_audit_verdict(sig3, raw3, reconciler=rec, audit_verdict_secret="", worker_token=worker_token, state_store=store, trusted_lanes=("codex",), audit_dispatch_ledger=None, on_audit_verdict=cb)
+                self.assertEqual((st_nopriv, body_nopriv["retryable"], rec.get_repo_policy_snapshot(REPO)[1]), (503, True, True))
+                server.prs[(REPO, 14)]["base"]["repo"]["private"] = True
                 st4, body4 = worker_api.handle_audit_verdict(sig3, raw3, reconciler=rec, audit_verdict_secret="", worker_token=worker_token, state_store=store, trusted_lanes=("codex",), audit_dispatch_ledger=None, on_audit_verdict=cb)
                 self.assertEqual((st4, body4["reason"], rec.get_repo_policy_snapshot(REPO)[1]), (409, "shadow_mode_blocked", False))
+                cli._record_repo_meta(REPO, {"default_branch": "release"})
+                self.assertEqual(rec.get_repo_policy_snapshot(REPO)[1], True)
                 create_mock.assert_not_called()
 
     def test_startup_hydration_validates_original_cache_actor_on_concurrent_eviction(self) -> None:
