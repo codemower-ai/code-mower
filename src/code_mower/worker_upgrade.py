@@ -150,16 +150,18 @@ def preflight_worker_host(
         norm_cp_url = _validate_cp_url(cp_url, ssh_host=ssh_host, allow_insecure_localhost=allow_insecure_localhost)
         def _bounded_get(u: str, h: Mapping[str, str], t: float) -> tuple[int | None, bytes, str | None]:
             assert deadline is not None
-            if (rem := deadline - float(monotonic())) <= 0:
+            now_req = float(monotonic())
+            if (rem := deadline - now_req) <= 0:
                 return None, b"", "drain_timeout exceeded"
+            req_deadline = min(deadline, now_req + t)
             req = urlrequest.Request(u, method="GET")
             for k, v in h.items():
                 (req.add_unredirected_header if k.lower() == "authorization" else req.add_header)(k, v)
-            opener = worker_drain._build_deadline_opener(deadline, monotonic, disable_proxies=norm_cp_url.lower().startswith("http://"))
+            opener = worker_drain._build_deadline_opener(req_deadline, monotonic, disable_proxies=norm_cp_url.lower().startswith("http://"))
             try:
                 with opener.open(req, timeout=min(t, rem)) as resp:
                     code = int(getattr(resp, "status", 200))
-                    raw = worker_drain._read_response_body(resp, context="worker_status", deadline=deadline, monotonic=monotonic)
+                    raw = worker_drain._read_response_body(resp, context="worker_status", deadline=req_deadline, monotonic=monotonic)
             except urlerror.HTTPError as exc:
                 code = int(exc.code)
                 with suppress(Exception):
@@ -536,6 +538,9 @@ def upgrade_worker_safely(
                         pre_upgrade_seen, pre_upgrade_online = seen_map, online_ids
                 except (worker_drain.WorkerDrainError, ValueError, OSError, runners.RunnerError) as exc:
                     w_errors.append(f"drain: {_scrub(str(exc), clean_tok, env_token, drain_token)}")
+
+            if not w_errors and float(monotonic()) >= drain_deadline:
+                w_errors.append(f"drain: drain_timeout ({valid_drain_timeout:g}s) exceeded before worker update")
 
             if not w_errors:
                 try:
