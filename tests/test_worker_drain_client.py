@@ -85,10 +85,13 @@ class WorkerDrainClientTests(unittest.TestCase):
             worker_drain.drain_and_wait(BASE_URL, TOKEN, timeout_seconds=3.0, poll_interval_seconds=2.0, opener=_StubOpener([_drain_resp(in_flight=3), _FakeResp(_status(in_flight=2, drained=False))]), sleep=lambda s: (sleeps2.append(s), now2.__setitem__(0, now2[0] + s)), monotonic=lambda: now2[0])
         self.assertEqual(sleeps2, [2.0, 1.0])
 
-        # Externally cleared drain fails fast instead of waiting for timeout
+        # Externally cleared drain (global or per-worker replaced only by global '*') fails fast
         now_resumed = [0.0]
         with self.assertRaisesRegex(worker_drain.WorkerDrainError, r"was cleared"):
             worker_drain.drain_and_wait(BASE_URL, TOKEN, timeout_seconds=10.0, poll_interval_seconds=1.0, opener=_StubOpener([_drain_resp(in_flight=1), _FakeResp(_status(global_draining=False, in_flight=1, drained=False, draining_workers=[]))]), sleep=lambda s: now_resumed.__setitem__(0, now_resumed[0] + s), monotonic=lambda: now_resumed[0])
+        now_w = [0.0]
+        with self.assertRaisesRegex(worker_drain.WorkerDrainError, r"was cleared"):
+            worker_drain.drain_and_wait(BASE_URL, TOKEN, worker_id="w1", timeout_seconds=10.0, poll_interval_seconds=1.0, opener=_StubOpener([_drain_resp("w1", in_flight=1), _FakeResp(_status(global_draining=True, in_flight=0, drained=True, workers=[{"worker_id": "w1", "draining": True, "in_flight_jobs": 0, "drained": True}], draining_workers=[{"worker_id": "*"}]))]), sleep=lambda s: now_w.__setitem__(0, now_w[0] + s), monotonic=lambda: now_w[0])
 
         # Slow fetch finishing after deadline fails closed even if payload reports drained=True
         now3 = [0.0]
@@ -126,8 +129,10 @@ class WorkerDrainClientTests(unittest.TestCase):
             ({"schema": "wrong.v1", "global_draining": True, "drained": True, "in_flight_jobs": 0}, "*"),
             ({"global_draining": True, "drained": True, "in_flight_jobs": 0, "draining": False}, "*"),
             ({"global_draining": True, "drained": True, "in_flight_jobs": 0, "draining_workers": []}, "*"),
-            ({"global_draining": True, "drained": True, "in_flight_jobs": 0, "workers": [{"worker_id": "w1", "in_flight_jobs": 1, "draining": True}]}, "*"),
+            ({"global_draining": True, "drained": True, "in_flight_jobs": 0, "workers": [{"worker_id": "w1", "in_flight_jobs": 1, "draining": True, "drained": False}]}, "*"),
+            ({"global_draining": True, "drained": True, "in_flight_jobs": 0, "workers": [{"worker_id": "w1"}]}, "*"),
             ({"workers": "bad", "draining_workers": [], "in_flight_jobs": 0}, "w1"),
+            ({"workers": [{"worker_id": "other"}], "draining_workers": [{"worker_id": "w1"}], "in_flight_jobs": 0}, "w1"),
             ({"workers": [], "draining_workers": [{"worker_id": ["unhashable"]}], "in_flight_jobs": 0}, "w1"),
             ({"workers": [{"worker_id": "w1", "draining": False, "in_flight_jobs": 0}], "draining_workers": []}, "w1"),
             ({"workers": [{"worker_id": "w1", "draining": True, "in_flight_jobs": 0, "drained": False}], "draining_workers": [{"worker_id": "w1"}]}, "w1"),
@@ -146,7 +151,12 @@ class WorkerDrainClientTests(unittest.TestCase):
         self.assertRaisesRegex(worker_drain.WorkerDrainError, "https://", worker_drain.request_worker_drain, "http://127.0.0.1:8080", TOKEN)
         self.assertTrue(worker_drain.request_worker_resume("http://127.0.0.1:8080", TOKEN, allow_insecure_localhost=True, opener=_StubOpener([_FakeResp({"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0})]))["ok"])
 
-        for bad_body in (b"x" * (worker_drain.MAX_RESPONSE_BYTES + 1), b"not-json", b"[1, 2]", b'{"ok": true, "ok": false}', b'{"ok": true, "in_flight_jobs": NaN}', json.dumps({"ok": True, "worker_id": "*", "draining": True, "in_flight_jobs": 1, "drained": True}).encode()):
+        for bad_body in (
+            b"x" * (worker_drain.MAX_RESPONSE_BYTES + 1), b"not-json", b"[1, 2]", b'{"ok": true, "ok": false}', b'{"ok": true, "in_flight_jobs": NaN}',
+            json.dumps({"ok": True, "worker_id": "*", "draining": True, "reason": "", "requested_at": 1.0, "requested_by": "op", "in_flight_jobs": 1, "drained": True}).encode(),
+            json.dumps({"ok": True, "worker_id": "*", "draining": True, "reason": "bad\nline", "requested_at": 1.0, "requested_by": "op", "in_flight_jobs": 0, "drained": True}).encode(),
+            json.dumps({"ok": True, "worker_id": "*", "draining": True, "reason": "", "requested_at": True, "requested_by": "op", "in_flight_jobs": 0, "drained": True}).encode(),
+        ):
             self.assertRaises(worker_drain.WorkerDrainError, worker_drain.request_worker_drain, BASE_URL, TOKEN, opener=_StubOpener([_FakeResp(bad_body)]))
 
         for exc_obj in (urlerror.URLError(f"proxy failed with Bearer {TOKEN}"), urlerror.HTTPError(f"{BASE_URL}/worker/drain", 401, f"Unauthorized {TOKEN}", {}, io.BytesIO(TOKEN.encode()))):

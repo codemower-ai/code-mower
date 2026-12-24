@@ -155,9 +155,16 @@ def request_worker_drain(
         timeout_seconds=timeout_seconds, allow_insecure_localhost=allow_insecure_localhost, opener=opener,
     )
     in_flight, drained = _non_neg_int(resp.get("in_flight_jobs")), resp.get("drained")
+    resp_reason, resp_by, resp_at = resp.get("reason"), resp.get("requested_by"), resp.get("requested_at")
+    try:
+        valid_reason = _validate_text(resp_reason, name="reason", max_len=MAX_REASON_LEN)
+        valid_by = _validate_text(resp_by, name="requested_by", max_len=MAX_REQUESTED_BY_LEN)
+        valid_at = _validate_timeout(resp_at, "requested_at", allow_zero=True)
+    except WorkerDrainError:
+        raise WorkerDrainError("control-plane POST /worker/drain returned invalid response payload") from None
     if resp.get("ok") is not True or resp.get("worker_id") != wid or resp.get("draining") is not True or in_flight is None or type(drained) is not bool or drained != (in_flight == 0):
         raise WorkerDrainError("control-plane POST /worker/drain returned invalid response payload")
-    return resp
+    return {"ok": True, "worker_id": wid, "draining": True, "reason": valid_reason, "requested_at": valid_at, "requested_by": valid_by, "in_flight_jobs": in_flight, "drained": drained}
 
 
 def request_worker_resume(
@@ -171,9 +178,10 @@ def request_worker_resume(
         control_plane_url, token, method="POST", endpoint="/worker/resume", payload={"worker_id": wid},
         timeout_seconds=timeout_seconds, allow_insecure_localhost=allow_insecure_localhost, opener=opener,
     )
-    if resp.get("ok") is not True or resp.get("worker_id") != wid or type(resp.get("draining")) is not bool or _non_neg_int(resp.get("in_flight_jobs")) is None:
+    in_flight = _non_neg_int(resp.get("in_flight_jobs"))
+    if resp.get("ok") is not True or resp.get("worker_id") != wid or type(resp.get("draining")) is not bool or in_flight is None:
         raise WorkerDrainError("control-plane POST /worker/resume returned invalid response payload")
-    return resp
+    return {"ok": True, "worker_id": wid, "draining": resp["draining"], "in_flight_jobs": in_flight}
 
 
 def fetch_worker_status(
@@ -201,6 +209,20 @@ def _marker_ids(raw: Any) -> set[str] | None:
     return {d["worker_id"] for d in raw}
 
 
+def _parse_workers(raw: Any) -> list[tuple[str, int, bool, bool]] | None:
+    if not isinstance(raw, list):
+        return None
+    out: list[tuple[str, int, bool, bool]] = []
+    for item in raw:
+        if not isinstance(item, Mapping) or not isinstance(wid := item.get("worker_id"), str) or not wid:
+            return None
+        inf, dr, dn = _non_neg_int(item.get("in_flight_jobs")), item.get("draining"), item.get("drained")
+        if inf is None or type(dr) is not bool or type(dn) is not bool:
+            return None
+        out.append((wid, inf, dr, dn))
+    return out
+
+
 def is_target_drained(status_payload: Mapping[str, Any], *, worker_id: str = GLOBAL_DRAIN_TARGET) -> tuple[bool, int]:
     """Return (drained, in_flight_jobs) for '*' or a specific worker_id, failing closed."""
     wid = _validate_worker_id(worker_id)
@@ -210,35 +232,32 @@ def is_target_drained(status_payload: Mapping[str, Any], *, worker_id: str = GLO
     if "draining_workers" in status_payload and markers is None:
         return False, 0
     top_ok = status_payload.get("draining", True) is True
-    workers_raw = status_payload.get("workers")
-    if workers_raw is not None and (not isinstance(workers_raw, list) or not all(isinstance(w, Mapping) and isinstance(w.get("worker_id"), str) for w in workers_raw)):
+    parsed_workers = _parse_workers(status_payload["workers"]) if "workers" in status_payload else None
+    if "workers" in status_payload and parsed_workers is None:
         return False, 0
     if wid == GLOBAL_DRAIN_TARGET:
         in_flight = _non_neg_int(status_payload.get("in_flight_jobs"))
         if in_flight is None:
             return False, 0
-        busy_w = [w for w in (workers_raw or ()) if (_non_neg_int(w.get("in_flight_jobs", 0)) or 0) > 0 or _non_neg_int(w.get("in_flight_jobs", 0)) is None or w.get("draining") is False or w.get("drained") is False]
-        ok = top_ok and status_payload.get("global_draining") is True and status_payload.get("drained") is True and in_flight == 0 and (markers is None or GLOBAL_DRAIN_TARGET in markers) and not busy_w
-        max_inf = max([in_flight, *(w["in_flight_jobs"] for w in busy_w if type(w.get("in_flight_jobs")) is int)])
-        return ok, max_inf
-    if workers_raw is None:
+        w_list = parsed_workers or []
+        all_w_drained = all(w_inf == 0 and w_dr and w_dn for _, w_inf, w_dr, w_dn in w_list)
+        ok = top_ok and status_payload.get("global_draining") is True and status_payload.get("drained") is True and in_flight == 0 and (markers is None or GLOBAL_DRAIN_TARGET in markers) and all_w_drained
+        return ok, max([in_flight, *(w_inf for _, w_inf, _, _ in w_list)])
+    if parsed_workers is None:
         return False, 0
-    matches = [w for w in workers_raw if w["worker_id"] == wid]
+    matches = [w for w in parsed_workers if w[0] == wid]
     if len(matches) > 1:
         return False, 0
     if len(matches) == 1:
-        entry = matches[0]
-        w_inf = _non_neg_int(entry.get("in_flight_jobs"))
-        if w_inf is None:
-            return False, 0
-        ok = entry.get("draining") is True and w_inf == 0 and entry.get("drained", True) is True and top_ok and (markers is None or bool(markers & {wid, GLOBAL_DRAIN_TARGET}))
+        _, w_inf, w_dr, w_dn = matches[0]
+        ok = w_dr and w_dn and w_inf == 0 and top_ok and (markers is None or bool(markers & {wid, GLOBAL_DRAIN_TARGET}))
         return ok, w_inf
     g_inf = _non_neg_int(status_payload.get("in_flight_jobs"))
     if markers is None or g_inf is None:
         return False, 0
-    any_busy = any((_non_neg_int(w.get("in_flight_jobs", 0)) or 0) > 0 for w in workers_raw)
+    max_inf = max([g_inf, *(w_inf for _, w_inf, _, _ in parsed_workers)])
     marked = wid in markers or (GLOBAL_DRAIN_TARGET in markers and status_payload.get("global_draining") is not False)
-    return (marked and top_ok and g_inf == 0 and not any_busy), max(g_inf, 1 if any_busy else 0)
+    return (marked and top_ok and max_inf == 0), max_inf
 
 
 def drain_and_wait(
@@ -249,28 +268,20 @@ def drain_and_wait(
     sleep: Callable[[float], Any] = time.sleep, monotonic: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     """Request worker drain and optionally wait until target reports 0 in-flight jobs."""
-    wid = _validate_worker_id(worker_id)
-    clean_reason = _validate_text(reason, name="reason", max_len=MAX_REASON_LEN)
-    clean_by = _validate_text(requested_by, name="requested_by", max_len=MAX_REQUESTED_BY_LEN)
     if type(wait) is not bool:
         raise WorkerDrainError("wait must be a boolean")
     wait_timeout = _validate_timeout(timeout_seconds, "timeout_seconds", allow_zero=True)
     poll_interval = _validate_timeout(poll_interval_seconds, "poll_interval_seconds", allow_zero=False)
     req_timeout = _validate_timeout(request_timeout_seconds, "request_timeout_seconds", allow_zero=False)
     drain_resp = request_worker_drain(
-        control_plane_url, token, worker_id=wid, reason=clean_reason, requested_by=clean_by,
+        control_plane_url, token, worker_id=worker_id, reason=reason, requested_by=requested_by,
         timeout_seconds=req_timeout, allow_insecure_localhost=allow_insecure_localhost, opener=opener,
     )
-    in_flight = int(drain_resp["in_flight_jobs"])
-    drained = drain_resp["drained"] is True and in_flight == 0
-    base: dict[str, Any] = {
-        "ok": True, "worker_id": wid, "draining": True, "drained": drained, "in_flight_jobs": in_flight,
-        "reason": drain_resp.get("reason", clean_reason), "requested_at": drain_resp.get("requested_at"),
-        "requested_by": drain_resp.get("requested_by", clean_by), "waited": False, "polls": 0, "elapsed_seconds": 0.0,
-    }
-    if not wait or drained:
+    wid = drain_resp["worker_id"]
+    base: dict[str, Any] = {**drain_resp, "waited": False, "polls": 0, "elapsed_seconds": 0.0}
+    if not wait or drain_resp["drained"]:
         return base
-    started, polls, remaining = float(monotonic()), 0, in_flight
+    started, polls, remaining = float(monotonic()), 0, int(drain_resp["in_flight_jobs"])
     deadline = started + wait_timeout
 
     def _timeout_err() -> WorkerDrainError:
@@ -290,11 +301,13 @@ def drain_and_wait(
         now_after = float(monotonic())
         if now_after > deadline:
             raise _timeout_err()
+        markers = _marker_ids(status.get("draining_workers"))
+        if markers is None:
+            raise WorkerDrainError("control-plane GET /worker/status returned invalid draining_workers")
+        if wid not in markers:
+            raise WorkerDrainError(f"worker drain ({wid}) was cleared before draining completed; {remaining} in-flight job(s) remaining")
         if is_drained:
             return {**base, "drained": True, "in_flight_jobs": 0, "waited": True, "polls": polls, "elapsed_seconds": round(max(0.0, now_after - started), 3)}
-        markers = _marker_ids(status.get("draining_workers"))
-        if markers is not None and not (markers & {wid, GLOBAL_DRAIN_TARGET}):
-            raise WorkerDrainError(f"worker drain ({wid}) was cleared before draining completed; {remaining} in-flight job(s) remaining")
 
 
 def resolve_drain_connection(
