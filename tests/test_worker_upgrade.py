@@ -376,7 +376,7 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         self.assertEqual((seen_kw[0]["timeout_seconds"], seen_kw[0]["_deadline"], obs_dl.seen["mac-1"]), (4.0, 14.0, 120.0))
 
     def test_acquire_verified_drain_validation_token_preservation_and_regressions(self) -> None:
-        tok, did, reason = "a1b2c3d4e5f60718293a4b5c6d7e8f90", "1111222233334444", "fleet upgrade to 3.2.0 [deadbeef]"
+        tok, did, reason = f"drain-test-tok-{'0' * 16}", "1111222233334444", "fleet upgrade to 3.2.0 [deadbeef]"
         d_ok = {"ok": True, "worker_id": "*", "draining": True, "drained": True, "in_flight_jobs": 0, "reason": reason, "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": did, "drain_token": tok}
         d_mk = [{"worker_id": "*", "reason": reason, "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": did}]
 
@@ -397,9 +397,11 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         # Invalid drain_token from injected drain_fn is rejected; valid on_acquired token is preserved across response mismatch.
         s_bad_tok, _ = _run_acq(drain_fn=lambda *_a, **_k: {**d_ok, "drain_token": "bad token with spaces"})
         self.assertEqual((s_bad_tok.drain_token, "did not complete cleanly" in str(s_bad_tok.error)), (None, True))
-        for bad_dr in ({**d_ok, "requested_by": "other"}, {**d_ok, "drain_token": "fedcba9876543210fedcba9876543210"}):
+        for bad_dr in ({**d_ok, "requested_by": "other"}, {**d_ok, "drain_token": f"drain-other-tok-{'9' * 16}"}, {**d_ok, "drain_id": "fedcba9876543210"}):
             s_mis, _ = _run_acq(drain_fn=lambda *_a, _bd=bad_dr, **kw: (kw["on_acquired"](d_ok), _bd)[1])
             self.assertEqual((s_mis.drain_token, "did not complete cleanly" in str(s_mis.error)), (tok, True))
+        s_bad_oa, _ = _run_acq(drain_fn=lambda *_a, **kw: (kw["on_acquired"]({**d_ok, "requested_by": "other"}), {**d_ok, "requested_by": "other"})[1])
+        self.assertEqual((s_bad_oa.drain_token, "did not complete cleanly" in str(s_bad_oa.error)), (None, True))
         s_409, _ = _run_acq(drain_fn=lambda *_a, **_k: (_ for _ in ()).throw(worker_drain.WorkerDrainConflictError("HTTP 409", status_code=409)))
         self.assertEqual((s_409.drain_attempted, s_409.drain_token), (False, None))
 
@@ -420,9 +422,9 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         )
         self.assertEqual((s_hreg.drain_token, "heartbeat regressed" in str(s_hreg.error)), (tok, True))
 
-        # Happy path succeeds with valid drain_out, preserved observer observations, and zero errors.
+        # Happy path succeeds with valid drain_out, redacted session repr, preserved observer observations, and zero errors.
         s_ok, obs_ok = _run_acq(drain_fn=lambda *_a, **_k: d_ok)
-        self.assertEqual((s_ok.error, s_ok.drain_token, s_ok.drain_out and s_ok.drain_out["drained"], obs_ok.seen["mac-1"]), (None, tok, True, 100.0))
+        self.assertEqual((s_ok.error, s_ok.drain_token, s_ok.drain_out and s_ok.drain_out["drained"], obs_ok.seen["mac-1"], tok in repr(s_ok), "drain_token" in (s_ok.drain_resp or {})), (None, tok, True, 100.0, False, False))
 
         # Tighter observer.deadline caps initial drain acquisition; drain cleared during post-drain host revalidation sets drain_lost=True.
         tight_obs = worker_upgrade._UpgradeStatusObserver(status_fn=lambda *_a, **_k: self.fail("must not poll"), monotonic=lambda: 5.0, deadline=4.0)

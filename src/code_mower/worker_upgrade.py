@@ -571,8 +571,8 @@ class _UpgradeStatusObserver:
 class _DrainSession:
     """Result of acquiring and revalidating a global worker drain before update."""
 
-    drain_token: str | None = None
-    drain_resp: Mapping[str, Any] | None = None
+    drain_token: str | None = field(default=None, repr=False)
+    drain_resp: Mapping[str, Any] | None = field(default=None, repr=False)
     drain_out: dict[str, Any] | None = None
     drain_attempted: bool = False
     drain_lost: bool = False
@@ -604,9 +604,25 @@ def _acquire_verified_drain(
     observer.deadline = eff_deadline
     observer.monotonic = monotonic
 
+    acquired_marker: tuple[str, str, str, float] | None = None
+    saw_unowned_marker = False
+
+    def _extract_owned_marker(resp: Any) -> tuple[str, str, str, float] | None:
+        if not isinstance(resp, Mapping) or resp.get("worker_id") != wid or resp.get("reason") != drain_reason or resp.get("requested_by") != clean_requested_by:
+            return None
+        req_at, own_err = _validate_drain_ownership(resp, wid)
+        if own_err is not None or req_at is None:
+            return None
+        return str(resp["drain_id"]), drain_reason, clean_requested_by, req_at
+
     def _record_tok(resp: Mapping[str, Any]) -> None:
+        nonlocal acquired_marker, saw_unowned_marker
+        if (marker := _extract_owned_marker(resp)) is None:
+            saw_unowned_marker = True
+            return
         if session.drain_token is None and (valid_tok := _validate_token_opt(resp.get("drain_token"))) is not None:
             session.drain_token = valid_tok
+            acquired_marker = marker
 
     try:
         rem_acq = eff_deadline - float(monotonic())
@@ -624,21 +640,26 @@ def _acquire_verified_drain(
         else:
             d_kw: dict[str, Any] = {"worker_id": wid, "reason": drain_reason, "requested_by": clean_requested_by, "if_not_draining": True, "wait": True, "timeout_seconds": rem_acq, "allow_insecure_localhost": eff_allow_loc, "on_acquired": _record_tok}
             d_res = drain_fn(norm_cp_url, clean_tok, **d_kw)
+        resp_marker = _extract_owned_marker(d_res)
         resp_tok = _validate_token_opt(d_res.get("drain_token")) if isinstance(d_res, Mapping) else None
-        if session.drain_token is None and resp_tok is not None:
+        if session.drain_token is None and resp_marker is not None and resp_tok is not None:
             session.drain_token = resp_tok
-        if not isinstance(d_res, Mapping) or d_res.get("ok") is not True or d_res.get("draining") is not True or (not use_default and d_res.get("drained") is not True) or resp_tok is None or session.drain_token is None or resp_tok != session.drain_token or d_res.get("reason") != drain_reason or d_res.get("requested_by") != clean_requested_by or d_res.get("worker_id") != wid:
+            acquired_marker = resp_marker
+        if not isinstance(d_res, Mapping) or d_res.get("ok") is not True or d_res.get("draining") is not True or (not use_default and d_res.get("drained") is not True) or resp_marker is None or resp_tok is None or session.drain_token is None or resp_tok != session.drain_token or (acquired_marker is not None and resp_marker != acquired_marker):
+            if resp_marker is None:
+                saw_unowned_marker = True
             raise worker_drain.WorkerDrainError("worker drain did not complete cleanly")
         if float(monotonic()) >= eff_deadline:
             raise worker_drain.WorkerDrainError(f"drain_timeout ({valid_drain_timeout:g}s) exceeded during drain acquisition")
-        session.drain_resp = d_res
+        session.drain_resp = {k: v for k, v in d_res.items() if k != "drain_token"}
         session.drain_out = {k: d_res[k] for k in ("ok", "worker_id", "draining", "drained", "in_flight_jobs", "waited", "polls", "elapsed_seconds") if k in d_res}
     except worker_drain.WorkerDrainConflictError as exc:
-        session.drain_attempted = False
-        session.error = f"drain: {_scrub(str(exc), clean_tok, env_token)}"
+        if session.drain_token is None:
+            session.drain_attempted = False
+        session.error = f"drain: {_scrub(str(exc), clean_tok, env_token, session.drain_token)}"
         return session
     except (worker_drain.WorkerDrainError, ValueError, OSError, runners.RunnerError) as exc:
-        if session.drain_token is None and (exc_tok := _validate_token_opt(getattr(exc, "drain_token", None))) is not None:
+        if session.drain_token is None and not saw_unowned_marker and isinstance(exc, worker_drain.WorkerDrainError) and (exc_tok := _validate_token_opt(getattr(exc, "drain_token", None))) is not None:
             session.drain_token = exc_tok
         session.error = f"drain: {_scrub(str(exc), clean_tok, env_token, session.drain_token)}"
         return session
@@ -687,7 +708,7 @@ def _acquire_verified_drain(
         session.error = f"drain: worker drain ({wid}) was cleared or replaced during post-drain host check"
         return session
     if post_err is not None:
-        session.error = post_err
+        session.error = _scrub(post_err, clean_tok, env_token, session.drain_token)
         return session
     if post_wid != old_wid:
         session.error = f"worker_id changed during drain from {old_wid!r} to {post_wid!r}; aborting before update"
