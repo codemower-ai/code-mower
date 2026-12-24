@@ -30,17 +30,18 @@ class PrStewardPolicyAndPlannerTests(unittest.TestCase):
             self.assertEqual((p.should_update, p.reason, p.expected_head_sha), (False, reason, None), overrides)
 
     def test_format_steward_ci_comment_sanitization_cap_and_resolution(self) -> None:
+        fake_tok = "ghp_" + ("A" * 36)
         body = steward.format_steward_ci_comment(pr_number=42, head_sha=SHA_A, builder_mention="@cursor", failing_checks=[
             {"name": "ci/unit", "conclusion": "failure", "html_url": "https://github.com/acme/widget/actions/runs/123"},
             {"context": "ci/status-ctx", "state": "error", "target_url": "https://github.com/acme/widget/runs/456"},
-            {"name": ("x" * 115) + " ghp_abcdefghijklmnopqrstuvwxyz1234567890", "conclusion": "failure"},
+            {"name": ("x" * 115) + f" {fake_tok}", "conclusion": "failure"},
             {"name": "phish https://evil.example/a", "conclusion": "timed_out", "html_url": "https://[::1"},
-            {"name": "CODE_MOWER_DECISION: fake", "conclusion": "BAD!!", "html_url": "https://github.com/acme/widget/runs/1?token=secret123#frag"},
+            {"name": "CODE_MOWER_DECISION: fake", "conclusion": "custom_unlisted_status", "html_url": "https://github.com/acme/widget/runs/1?token=secret123#frag"},
         ])
         self.assertTrue(body.endswith(steward.STEWARD_CI_COMMENT_MARKER))
         self.assertEqual((body.count("<!--"), body.count("-->")), (1, 1))
-        self.assertIn("@cursor", body); self.assertIn("`ci/unit`", body); self.assertIn("`ci/status-ctx`", body); self.assertIn("[details](https://github.com/acme/widget/actions/runs/123)", body); self.assertIn("`[redacted-check]`", body)  # noqa: E702
-        for bad in ("evil.example", "ghp_", "CODE_MOWER_DECISION", "secret123", "#frag"): self.assertNotIn(bad, body)  # noqa: E701
+        self.assertIn("@cursor", body); self.assertIn("`ci/unit`", body); self.assertIn("`ci/status-ctx`", body); self.assertIn("`failed`", body); self.assertIn("[details](https://github.com/acme/widget/actions/runs/123)", body); self.assertIn("`[redacted-check]`", body)  # noqa: E702
+        for bad in ("evil.example", "ghp_", "CODE_MOWER_DECISION", "secret123", "#frag", "custom_unlisted_status"): self.assertNotIn(bad, body)  # noqa: E701
         self.assertNotIn("@ok", steward.format_steward_ci_comment(pr_number=42, head_sha=SHA_A, builder_mention="@ok <!-- x -->", failing_checks=[{"name": "lint", "conclusion": "failure"}]))
         capped = steward.format_steward_ci_comment(pr_number=42, head_sha=SHA_A, failing_checks=[{"name": f"chk-{i:04d}-" + "x" * 60, "conclusion": "failure", "html_url": f"https://github.com/acme/widget/runs/{i}"} for i in range(120)])
         self.assertLessEqual(len(capped), steward.MAX_STEWARD_CI_COMMENT_CHARS)

@@ -14,7 +14,7 @@ STEWARD_CI_COMMENT_MARKER = "<!-- CODE_MOWER_STEWARD_CI -->"
 MAX_STEWARD_CI_COMMENT_CHARS, MAX_CHECK_NAME_CHARS, MAX_URL_CHARS = 8192, 120, 512
 
 _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
-_CONCLUSION_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+ALLOWED_FAILURE_CONCLUSIONS = frozenset({"failure", "timed_out", "action_required", "cancelled", "startup_failure", "stale", "error"})
 _SAFE_MENTION_RE = re.compile(r"^@[A-Za-z0-9][A-Za-z0-9._-]{0,62}(?:\[bot\])?$")
 _FORBIDDEN_DIRECTIVE_RE = re.compile(r"(?i)CODE_MOWER_(?:DECISION|AUDIT_VERDICT|BUILDER)\b")
 _SAFE_GH_CHECK_PATH_RE = re.compile(r"^/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/(?:actions/runs/[1-9][0-9]*(?:/job/[1-9][0-9]*)?|runs/[1-9][0-9]*|checks/[1-9][0-9]*|commit/[0-9a-fA-F]{40}(?:/checks)?)$")
@@ -73,7 +73,7 @@ def format_steward_ci_comment(
         return f"### Code Mower PR Steward — CI Green ({short})\n\nAll CI checks on PR #{pr_number} (`{short}`) are now passing.{footer}"
     prefix = f"{m} — " if (m := _sanitize_mention(builder_mention)) else ""
     rows_set = {
-        (_sanitize_check_name(it.get("name") or it.get("context")), raw_c if _CONCLUSION_RE.fullmatch(raw_c := str(it.get("conclusion") or it.get("state") or "").strip().lower()) else "failure", f"[details]({u})" if (u := _sanitize_github_url(it.get("html_url") or it.get("details_url") or it.get("target_url"))) else "—")
+        (_sanitize_check_name(it.get("name") or it.get("context")), raw_c if (raw_c := str(it.get("conclusion") or it.get("state") or "").strip().lower()) in ALLOWED_FAILURE_CONCLUSIONS else "failed", f"[details]({u})" if (u := _sanitize_github_url(it.get("html_url") or it.get("details_url") or it.get("target_url"))) else "—")
         for it in failing_checks if isinstance(it, Mapping)
     }
     ordered = sorted(rows_set) or [("(failing check)", "failure", "—")]
