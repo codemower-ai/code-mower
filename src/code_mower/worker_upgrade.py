@@ -227,24 +227,27 @@ def preflight_worker_host(
                 return None, f"worker version {nv} is ahead of target {target_version}; pass --version {target_version} to pin"
     except (worker.WorkerError, worker_drain.WorkerDrainError, worker_service.WorkerServiceError, runners.RunnerError, subprocess.SubprocessError, ValueError, OSError) as exc:
         return None, f"worker_status: {_scrub(str(exc), token, env_token)}"
-    if check_control_plane and check_active_drains:
+    if check_control_plane:
         eff_status_fn = status_fn or worker_drain.fetch_worker_status
         try:
             st_kw: dict[str, Any] = {}
             if deadline is not None:
                 if (rem_s := deadline - float(monotonic())) <= 0:
-                    return None, "drain: deadline exceeded before active-drain check"
+                    return None, "drain: deadline exceeded before control-plane status check"
                 if eff_status_fn is worker_drain.fetch_worker_status:
                     st_kw = {"timeout_seconds": min(worker_drain.DEFAULT_REQUEST_TIMEOUT_SECONDS, rem_s), "_deadline": deadline, "_monotonic": monotonic}
             pre_st = eff_status_fn(norm_cp_url, token, allow_insecure_localhost=eff_allow_loc, **st_kw)
             if deadline is not None and float(monotonic()) > deadline:
-                return None, "drain: deadline exceeded during active-drain check"
-            markers = worker_drain._drain_markers(pre_st.get("draining_workers")) if isinstance(pre_st, Mapping) else None
-            if markers is None:
-                return None, "drain: control-plane /worker/status returned invalid drain markers"
-            if worker_id in markers or worker_drain.GLOBAL_DRAIN_TARGET in markers or bool(pre_st.get("global_draining")) or (worker_id == worker_drain.GLOBAL_DRAIN_TARGET and bool(markers)):
-                return None, f"drain: refusing to start upgrade while drain is already active for {worker_id}"
-            live_row = next((w for w in (pre_st.get("workers") or ()) if _is_online_row(w) and w.get("worker_id") == old_wid), None)
+                return None, "drain: deadline exceeded during control-plane status check"
+            if not isinstance(pre_st, Mapping) or not isinstance(pre_st.get("workers"), list):
+                return None, "drain: control-plane /worker/status returned invalid payload"
+            if check_active_drains:
+                markers = worker_drain._drain_markers(pre_st.get("draining_workers"))
+                if markers is None:
+                    return None, "drain: control-plane /worker/status returned invalid drain markers"
+                if worker_id in markers or worker_drain.GLOBAL_DRAIN_TARGET in markers or bool(pre_st.get("global_draining")) or (worker_id == worker_drain.GLOBAL_DRAIN_TARGET and bool(markers)):
+                    return None, f"drain: refusing to start upgrade while drain is already active for {worker_id}"
+            live_row = next((w for w in pre_st["workers"] if _is_online_row(w) and w.get("worker_id") == old_wid), None)
             if old_wid not in _heartbeat_map(pre_st) or live_row is None:
                 return None, f"targeted worker {old_wid!r} is not registered online in control-plane /worker/status"
             if not explicit_version:
@@ -347,6 +350,22 @@ def wait_worker_converged(
         sleep(min(worker_drain.DEFAULT_POLL_INTERVAL_SECONDS, rem_sleep))
 
 
+def _validate_drain_ownership(drain_resp: Any, wid: str) -> tuple[float | None, str | None]:
+    if not isinstance(drain_resp, Mapping) or not all(k in drain_resp for k in ("reason", "requested_by", "requested_at", "drain_id")):
+        return None, "worker drain response missing ownership marker fields"
+    try:
+        worker_drain._validate_worker_id(wid)
+        if "worker_id" in drain_resp and drain_resp.get("worker_id") != wid:
+            return None, f"worker drain response worker_id mismatch ({drain_resp.get('worker_id')!r} != {wid!r})"
+        worker_drain._validate_text(drain_resp.get("reason"), name="reason", max_len=worker_drain.MAX_REASON_LEN)
+        worker_drain._validate_text(drain_resp.get("requested_by"), name="requested_by", max_len=worker_drain.MAX_REQUESTED_BY_LEN)
+        worker_drain._validate_drain_id(drain_resp.get("drain_id"))
+        req_at = worker_drain._validate_timeout(drain_resp.get("requested_at"), "requested_at", allow_zero=True)
+    except worker_drain.WorkerDrainError as exc:
+        return None, f"worker drain response invalid ownership marker: {exc}"
+    return req_at, None
+
+
 def _verify_active_drain_and_baseline(
     status_fn: Callable[..., dict[str, Any]], cp_url: str, token: str, *, wid: str, target_worker_id: str | None,
     target_version: str, explicit_version: bool, drain_resp: Mapping[str, Any], allow_insecure_localhost: bool,
@@ -357,11 +376,9 @@ def _verify_active_drain_and_baseline(
         return None, set(), "missing target_worker_id before worker update", False
     if wid not in (worker_drain.GLOBAL_DRAIN_TARGET, target_worker_id):
         return None, set(), f"worker drain ({wid}) does not cover target worker_id {target_worker_id!r}", False
-    if not all(k in drain_resp for k in ("reason", "requested_by", "requested_at")):
-        return None, set(), "worker drain response missing ownership marker fields", False
-    req_at = _finite_float(drain_resp.get("requested_at"))
-    if req_at is None:
-        return None, set(), "worker drain response missing valid requested_at timestamp", False
+    req_at, own_err = _validate_drain_ownership(drain_resp, wid)
+    if own_err is not None or req_at is None:
+        return None, set(), own_err or "worker drain response missing valid ownership fields", False
     last_err = f"targeted worker {target_worker_id or wid!r} did not report a fresh idle post-drain heartbeat before deadline"
     while True:
         if (rem := deadline - float(monotonic())) <= 0:
@@ -418,7 +435,9 @@ def _wait_draining_worker_ready(
     new_base = _finite_float(pre_upgrade_seen.get(new_wid)) if new_wid in pre_upgrade_seen else None
     if new_wid in pre_upgrade_seen and new_base is None:
         return None, old_base, f"invalid pre-upgrade heartbeat baseline for worker {new_wid!r}", False, False
-    req_at = _finite_float(drain_resp.get("requested_at"))
+    req_at, own_err = _validate_drain_ownership(drain_resp, wid)
+    if own_err is not None or req_at is None:
+        return None, old_base, own_err or "worker drain response missing valid ownership fields", False, False
     min_seen: float = max(v for v in (old_base, new_base, req_at) if v is not None)
     max_old_seen: float = old_base
     if wid not in (worker_drain.GLOBAL_DRAIN_TARGET, new_wid):

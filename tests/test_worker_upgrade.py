@@ -274,7 +274,15 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         )
         self.assertEqual((same_seen, same_old, same_err, same_lost, same_conf), (25.0, 15.0, None, False, True))
 
-        # Rotated worker readiness requires drain coverage, old_wid baseline, and rejects rotated heartbeats older than old_wid.
+        # Rotated worker readiness validates drain_resp ownership fields, drain coverage, old_wid baseline, and heartbeat anchoring.
+        for bad_dr in ({"reason": "r"}, {**d_resp, "drain_id": "bad"}, {**d_resp, "worker_id": "mac-9"}, {**d_resp, "requested_at": "bad"}):
+            _, _, own_err, _, _ = worker_upgrade._wait_draining_worker_ready(
+                lambda *_a, **_kw: self.fail("must reject invalid drain ownership before polling"), GATE_URL, SECRET_TOKEN,
+                wid="*", old_wid="mac-1", new_wid="mac-1", target_version="3.2.0", drain_resp=bad_dr,
+                pre_upgrade_seen={"mac-1": 15.0}, allow_insecure_localhost=False,
+                deadline=10.0, sleep=lambda _s: None, monotonic=lambda: 0.0,
+            )
+            self.assertIn("worker drain response", str(own_err))
         _, _, cov_err, _, _ = worker_upgrade._wait_draining_worker_ready(
             lambda *_a, **_kw: self.fail("must reject uncovered rotated worker_id before polling"), GATE_URL, SECRET_TOKEN,
             wid="mac-1", old_wid="mac-1", new_wid="mac-2", target_version="3.2.0", drain_resp=d_resp,
@@ -314,7 +322,7 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         seen_op_dl: list[float] = []
         with mock.patch.object(worker_service, "run_worker_service_status", side_effect=lambda **kw: (kw["http_get"](f"{GATE_URL}/readyz", {}, 15.0), _host_ok())[1]), mock.patch.object(worker_drain, "_build_deadline_opener", side_effect=lambda dl, *_a, **_kw: (seen_op_dl.append(dl), mock.Mock(open=lambda *_oa, **_okw: (_ for _ in ()).throw(TimeoutError("t"))))[1]):
             worker_upgrade.preflight_worker_host(ssh_host=None, cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.2.0", check_control_plane=True, check_active_drains=False, deadline=300.0, monotonic=lambda: 10.0)
-        self.assertEqual(seen_op_dl, [25.0])
+        self.assertEqual(seen_op_dl, [25.0, 25.0])
         pf_clk = [0.0]
         pf_wid, pf_err = worker_upgrade.preflight_worker_host(
             ssh_host=None, cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.2.0",
@@ -322,6 +330,13 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
             worker_status_fn=lambda **_kw: (pf_clk.__setitem__(0, 12.0), _host_ok())[1],
         )
         self.assertEqual((pf_wid, "deadline exceeded during host preflight" in str(pf_err)), (None, True))
+        # check_active_drains=False still enforces running-worker registration and downgrade checks even while drained.
+        skip_wid, skip_err = worker_upgrade.preflight_worker_host(
+            ssh_host=None, cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.2.0",
+            check_control_plane=True, check_active_drains=False, worker_status_fn=lambda **_kw: _host_ok(),
+            status_fn=lambda *_a, **_kw: _status_snap([_wrow("mac-1", "3.5.0", 20.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+        )
+        self.assertEqual((skip_wid, "running worker version 3.5.0 is ahead of target 3.2.0" in str(skip_err)), (None, True))
 
 
 if __name__ == "__main__":
