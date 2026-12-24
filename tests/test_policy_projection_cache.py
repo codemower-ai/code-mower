@@ -169,7 +169,8 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
             store.upsert_repo_policy(REPO, gha_proj, updated_by=cur_actor, now=server.clock())
             self.assertIsNone(rec_db._effective_publish_context(REPO, GATE_STATUS_CONTEXT, policy_parity.RepoPolicy(policy_error="repo_policy_read_forbidden")))
 
-            # Transient SQLite write failure after a successful refresh preserves in-memory freshness metadata.
+            # Transient SQLite write failure after a successful refresh preserves in-memory freshness metadata
+            # when unpinned, but honors a concurrent operator pin instead of overwriting memory.
             store.upsert_repo_policy(REPO, gha_proj, updated_by=f"github_api_auto_read:v1:{tag}", now=server.clock())
             rec_wr = Reconciler(cli_on, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock, state_store=store, trusted_audit_app_slugs=("code-mower-app",), policy_auto_read_ttl_seconds=300.0)
             self.assertEqual(rec_wr.get_repo_policy(REPO).gate_publisher, "actions")
@@ -177,6 +178,23 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
                 fresh_mem = rec_wr._resolve_repo_policy(REPO, default_branch="main", repo_private=True)
             assert fresh_mem is not None
             self.assertEqual((fresh_mem.gate_publisher, REPO in rec_wr._policy_cached_at, REPO in rec_wr._stale_version_policy_repos, worker_api._include_structured_findings_enabled(rec_wr, REPO, None)), ("cloud_app", True, False, True))
+
+            store.upsert_repo_policy(REPO, gha_proj, updated_by=f"github_api_auto_read:v1:{tag}", now=server.clock())
+            rec_pin_wr = Reconciler(cli_on, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=300.0)
+            orig_upsert = store.upsert_repo_policy
+            def _pin_then_fail(*_a: object, **_kw: object) -> None:
+                orig_upsert(REPO, gha_proj, updated_by="operator", now=server.clock())
+                raise GateStateStoreError("busy")
+            with mock.patch.object(store, "upsert_repo_policy", side_effect=_pin_then_fail):
+                pin_res = rec_pin_wr._resolve_repo_policy(REPO, default_branch="main", repo_private=True)
+            assert pin_res is not None
+            self.assertEqual((pin_res.gate_publisher, REPO in rec_pin_wr._pinned_policy_repos), ("actions", True))
+
+            # get_repo_policy with stale cached default_branch drops memory without deleting a shared SQLite row.
+            rel_actor = f"github_api_auto_read:v{policy_parity.POLICY_PROJECTION_VERSION}:{Reconciler._branch_tag('release')}"
+            store.upsert_repo_policy(REPO, gha_proj, updated_by=rel_actor, now=server.clock())
+            rec_cached_br = Reconciler(cli_on, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=300.0)
+            self.assertEqual((rec_cached_br.get_repo_policy(REPO), store.get_repo_policy(REPO)["updated_by"]), (None, rel_actor))
 
             # Operator-pinned row is hydrated and pinned.
             store.upsert_repo_policy(REPO, gha_proj, updated_by="operator", now=server.clock())
