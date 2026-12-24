@@ -18,7 +18,7 @@ import secrets
 import stat
 import sys
 from pathlib import PurePosixPath
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Iterable, Mapping
 from pathlib import Path
 
 
@@ -319,9 +319,15 @@ def _path_is_relative_to(path: Path, root: Path) -> bool:
     return True
 
 
-_DIR_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+_DIR_OPEN_FLAGS = (
+    (getattr(os, "O_PATH", 0) or getattr(os, "O_SEARCH", 0) or os.O_RDONLY)
+    | getattr(os, "O_DIRECTORY", 0)
+)
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
-_DIR_FD_SUPPORTED = {os.open, os.mkdir, os.stat, os.unlink, os.rename} <= os.supports_dir_fd
+_DIR_FD_SUPPORTED = {
+    os.open, os.mkdir, os.stat, os.unlink, os.rename, os.readlink
+} <= os.supports_dir_fd
+_MAX_OUTPUT_SYMLINKS = 40
 
 
 def _dir_identity(fd: int) -> tuple[int, int]:
@@ -345,8 +351,11 @@ def _dir_fd_is_inside(fd: int, roots: set[tuple[int, int]]) -> bool:
         os.close(current)
 
 
-def _open_child_dir(parent_fd: int, name: str, *, allow_symlink: Callable[[], bool]) -> int:
-    """Open (creating if needed) directory ``name`` under ``parent_fd`` without following symlinks."""
+def _open_child_dir(parent_fd: int, name: str) -> int | None:
+    """Open (creating if needed) directory ``name`` under ``parent_fd``.
+
+    Symlinks are never followed; ``None`` is returned when ``name`` is one.
+    """
 
     for attempt in range(2):
         try:
@@ -360,20 +369,20 @@ def _open_child_dir(parent_fd: int, name: str, *, allow_symlink: Callable[[], bo
                 pass
         except OSError as exc:
             st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-            if not stat.S_ISLNK(st.st_mode):
-                raise ValueError(f"context pack output path is not a directory: {name}") from exc
-            if not allow_symlink():
-                raise ValueError(f"refusing to write context pack output through symlink {name}") from exc
-            return os.open(name, _DIR_OPEN_FLAGS, dir_fd=parent_fd)
+            if stat.S_ISLNK(st.st_mode):
+                return None
+            raise ValueError(f"context pack output path is not a directory: {name}") from exc
     raise AssertionError("unreachable")
 
 
 def _open_output_dir(output_dir: Path, untrusted_roots: Iterable[Path]) -> int:
     """Open ``output_dir`` as a pinned directory fd, refusing symlinks inside untrusted roots.
 
-    Containment is decided by directory identity (device and inode), not path
-    spelling, so case or alias differences cannot bypass it. ``..`` is refused
-    so the checked path and the reported path are always the same.
+    Symlinks outside the untrusted roots are resolved one hop at a time so each
+    target component gets the same check. Containment is decided by directory
+    identity (device and inode), not path spelling, so case or alias
+    differences cannot bypass it. ``..`` is refused in ``output_dir`` so the
+    checked path and the reported path are always the same.
     """
 
     if not _DIR_FD_SUPPORTED:
@@ -388,12 +397,30 @@ def _open_output_dir(output_dir: Path, untrusted_roots: Iterable[Path]) -> int:
             continue
         roots.add((st.st_dev, st.st_ino))
     absolute = Path(os.path.abspath(output_dir))
+    pending = list(absolute.parts[1:])
+    followed = 0
     fd = os.open(absolute.anchor, _DIR_OPEN_FLAGS)
     try:
-        for part in absolute.parts[1:]:
-            child = _open_child_dir(
-                fd, part, allow_symlink=lambda parent=fd: not _dir_fd_is_inside(parent, roots)
-            )
+        while pending:
+            part = pending.pop(0)
+            if part in {"", "."}:
+                continue
+            if part == "..":
+                child = os.open("..", _DIR_OPEN_FLAGS, dir_fd=fd)
+            else:
+                child = _open_child_dir(fd, part)
+            if child is None:
+                if _dir_fd_is_inside(fd, roots):
+                    raise ValueError(f"refusing to write context pack output through symlink {part}")
+                followed += 1
+                if followed > _MAX_OUTPUT_SYMLINKS:
+                    raise ValueError(f"too many symlinks in context pack output directory: {output_dir}")
+                target = Path(os.readlink(part, dir_fd=fd))
+                pending[:0] = target.parts[1:] if target.is_absolute() else target.parts
+                if target.is_absolute():
+                    child = os.open(target.anchor, _DIR_OPEN_FLAGS)
+                else:
+                    continue
             os.close(fd)
             fd = child
     except BaseException:
@@ -408,7 +435,9 @@ def _write_output_file(output_fd: int, relative_path: PurePosixPath, data: bytes
     fd = os.dup(output_fd)
     try:
         for part in relative_path.parts[:-1]:
-            child = _open_child_dir(fd, part, allow_symlink=lambda: False)
+            child = _open_child_dir(fd, part)
+            if child is None:
+                raise ValueError(f"refusing to write context pack output through symlink {relative_path}")
             os.close(fd)
             fd = child
         name = relative_path.parts[-1]

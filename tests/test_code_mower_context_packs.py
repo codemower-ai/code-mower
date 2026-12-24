@@ -114,6 +114,23 @@ class MaterializeSymlinkTests(unittest.TestCase):
             self._materialize(alias / ".code-mower" / "context-packs")
         self.assertEqual(list(self.victim.iterdir()), [])
 
+    def test_refuses_external_symlink_into_planted_repo_symlink(self) -> None:
+        (self.repo / ".code-mower").symlink_to(self.victim, target_is_directory=True)
+        chain = self.victim.parent / "chain"
+        chain.symlink_to(self.repo / ".code-mower", target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            self._materialize(chain / "context-packs")
+        self.assertEqual(list(self.victim.iterdir()), [])
+
+    def test_allows_output_under_unreadable_searchable_ancestor(self) -> None:
+        locked = self.victim.parent / "locked"
+        locked.mkdir()
+        (locked / "out").mkdir()
+        locked.chmod(0o311)
+        self.addCleanup(locked.chmod, 0o755)
+        self._materialize(locked / "out")
+        self.assertTrue((locked / "out" / "context-pack-manifest.json").is_file())
+
     def test_tolerates_concurrent_directory_creation(self) -> None:
         real_mkdir = os.mkdir
 
