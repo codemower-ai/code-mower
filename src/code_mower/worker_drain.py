@@ -221,7 +221,7 @@ def _control_plane_request(
     eff_deadline = now + valid_timeout if _deadline is None else min(now + valid_timeout, _deadline)
     http_opener = _build_deadline_opener(eff_deadline, _monotonic, disable_proxies=base_url.lower().startswith("http://")) if opener is None else opener
     try:
-        open_rem = valid_timeout if _deadline is None else min(valid_timeout, eff_deadline - float(_monotonic()))
+        open_rem = valid_timeout if _deadline is None else min(valid_timeout, _deadline - float(_monotonic()))
         if open_rem <= 0:
             raise WorkerDrainError(f"{context} timed out")
         with http_opener.open(req, timeout=open_rem) as resp:
@@ -252,6 +252,7 @@ def request_worker_drain(
     control_plane_url: str, token: str, *, worker_id: str = GLOBAL_DRAIN_TARGET, reason: str = "",
     requested_by: str = "operator", if_not_draining: bool = False, timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
     allow_insecure_localhost: bool = False, opener: Any = None,
+    _deadline: float | None = None, _monotonic: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     """Send POST /worker/drain for global ('*') or a specific worker_id."""
     wid = _validate_worker_id(worker_id)
@@ -262,7 +263,7 @@ def request_worker_drain(
     payload: dict[str, Any] = {"worker_id": wid, "reason": clean_reason, "requested_by": clean_by}
     if if_not_draining:
         payload["if_not_draining"] = True
-    resp = _control_plane_request(control_plane_url, token, method="POST", endpoint="/worker/drain", payload=payload, timeout_seconds=timeout_seconds, allow_insecure_localhost=allow_insecure_localhost, opener=opener, conflict_on_409=True)
+    resp = _control_plane_request(control_plane_url, token, method="POST", endpoint="/worker/drain", payload=payload, timeout_seconds=timeout_seconds, allow_insecure_localhost=allow_insecure_localhost, opener=opener, conflict_on_409=True, _deadline=_deadline, _monotonic=_monotonic)
     in_flight, drained = _non_neg_int(resp.get("in_flight_jobs")), resp.get("drained")
     try:
         if resp.get("ok") is not True or resp.get("worker_id") != wid or resp.get("draining") is not True or in_flight is None or type(drained) is not bool or drained != (in_flight == 0) or resp.get("reason") != clean_reason or resp.get("requested_by") != clean_by:
@@ -393,7 +394,13 @@ def drain_and_wait(
     req_timeout = _validate_timeout(request_timeout_seconds, "request_timeout_seconds", allow_zero=False, max_value=MAX_TIMEOUT_SECONDS)
     started = float(monotonic())
     deadline = started + wait_timeout
-    drain_resp = request_worker_drain(control_plane_url, token, worker_id=worker_id, reason=reason, requested_by=requested_by, if_not_draining=if_not_draining, timeout_seconds=req_timeout, allow_insecure_localhost=allow_insecure_localhost, opener=opener)
+    init_timeout = min(req_timeout, wait_timeout) if (wait and wait_timeout > 0) else req_timeout
+    drain_kw: dict[str, Any] = {"_deadline": deadline, "_monotonic": monotonic} if (wait and wait_timeout > 0) else {}
+    drain_resp = request_worker_drain(
+        control_plane_url, token, worker_id=worker_id, reason=reason, requested_by=requested_by,
+        if_not_draining=if_not_draining, timeout_seconds=init_timeout,
+        allow_insecure_localhost=allow_insecure_localhost, opener=opener, **drain_kw,
+    )
     if on_acquired is not None:
         on_acquired(drain_resp)
     wid = drain_resp["worker_id"]

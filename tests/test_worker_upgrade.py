@@ -190,11 +190,16 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
             worker_drain.drain_and_wait(GATE_URL, SECRET_TOKEN, wait=True, timeout_seconds=5.0, if_not_draining=True, monotonic=lambda: clk_imm[0])
         self.assertEqual((ctx.exception.drain_token, "timed out" in str(ctx.exception)), ("tok-123", True))
 
-        # wait=False preserves full request_timeout_seconds even if timeout_seconds is smaller.
-        seen_req_to: list[float] = []
-        with mock.patch.object(worker_drain, "request_worker_drain", side_effect=lambda *_a, **kw: (seen_req_to.append(float(kw["timeout_seconds"])), d_imm)[1]):
-            worker_drain.drain_and_wait(GATE_URL, SECRET_TOKEN, wait=False, timeout_seconds=1.0, request_timeout_seconds=12.0, monotonic=lambda: 0.0)
-        self.assertEqual(seen_req_to, [12.0])
+        # wait=False preserves full request_timeout_seconds; wait=True bounds initial POST by wait_timeout and deadline.
+        seen_calls: list[tuple[float, float | None]] = []
+        with mock.patch.object(worker_drain, "request_worker_drain", side_effect=lambda *_a, **kw: (seen_calls.append((float(kw["timeout_seconds"]), kw.get("_deadline"))), d_imm)[1]):
+            worker_drain.drain_and_wait(GATE_URL, SECRET_TOKEN, wait=False, timeout_seconds=1.0, request_timeout_seconds=12.0, monotonic=lambda: 10.0)
+            worker_drain.drain_and_wait(GATE_URL, SECRET_TOKEN, wait=True, timeout_seconds=2.0, request_timeout_seconds=12.0, monotonic=lambda: 10.0)
+        self.assertEqual(seen_calls, [(12.0, None), (2.0, 12.0)])
+        slow_t = [10.0]
+        slow_op = mock.Mock(open=lambda req, timeout=0.0: (slow_t.__setitem__(0, 13.0), mock.MagicMock(__enter__=lambda s: s, __exit__=lambda *_a: None, status=200, read=lambda *_a: self.fail("must not read past deadline")))[1])
+        with self.assertRaisesRegex(worker_drain.WorkerDrainError, "timed out"):
+            worker_drain.drain_and_wait(GATE_URL, SECRET_TOKEN, wait=True, timeout_seconds=2.0, request_timeout_seconds=12.0, opener=slow_op, monotonic=lambda: slow_t[0])
 
     def test_verify_active_drain_and_wait_draining_worker_ready_helpers(self) -> None:
         d_resp = {"reason": "upg [1]", "requested_by": "fleet-upgrade", "requested_at": 10.0, "drain_id": "1111222233334444"}
@@ -248,7 +253,41 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         )
         self.assertEqual((ready_seen, max_old, r_err, r_lost, r_conf), (25.0, 16.0, None, False, True))
 
-        # Late response past deadline never reports confirmed_drain=True; local HTTP preflight caps opener deadline.
+        # Same-ID worker upgrade passes readiness after barrier + strictly newer heartbeat.
+        same_clk = [0.0]
+        same_snaps = [
+            _status_snap([_wrow("mac-1", "3.2.0", 20.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+            _status_snap([_wrow("mac-1", "3.2.0", 25.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+        ]
+        same_seen, same_old, same_err, same_lost, same_conf = worker_upgrade._wait_draining_worker_ready(
+            lambda *_a, **_kw: same_snaps.pop(0), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", new_wid="mac-1",
+            target_version="3.2.0", drain_resp=d_resp, pre_upgrade_seen={"mac-1": 15.0},
+            allow_insecure_localhost=False, deadline=10.0, sleep=lambda s: same_clk.__setitem__(0, same_clk[0] + s), monotonic=lambda: same_clk[0],
+        )
+        self.assertEqual((same_seen, same_old, same_err, same_lost, same_conf), (25.0, 15.0, None, False, True))
+
+        # Rotated worker readiness requires old_wid baseline and rejects rotated heartbeats older than old_wid.
+        _, _, no_base_err, _, _ = worker_upgrade._wait_draining_worker_ready(
+            lambda *_a, **_kw: self.fail("must reject missing old_wid baseline before polling"), GATE_URL, SECRET_TOKEN,
+            wid="*", old_wid="mac-1", new_wid="mac-2", target_version="3.2.0", drain_resp=d_resp,
+            pre_upgrade_seen={}, pre_upgrade_online={"mac-1"}, allow_insecure_localhost=False,
+            deadline=10.0, sleep=lambda _s: None, monotonic=lambda: 0.0,
+        )
+        self.assertIn("heartbeat baseline", str(no_base_err))
+        stale_clk = [0.0]
+        stale_snaps = [
+            _status_snap([_wrow("mac-1", "3.1.0", 16.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 12.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+            _status_snap([_wrow("mac-1", "3.1.0", 16.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 14.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+        ]
+        stale_seen, stale_old, stale_err, _, _ = worker_upgrade._wait_draining_worker_ready(
+            lambda *_a, **_kw: stale_snaps.pop(0) if stale_snaps else _status_snap([_wrow("mac-1", "3.1.0", 16.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 14.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+            GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", new_wid="mac-2", target_version="3.2.0",
+            drain_resp=d_resp, pre_upgrade_seen={"mac-1": 15.0}, pre_upgrade_online={"mac-1"},
+            allow_insecure_localhost=False, deadline=4.0, sleep=lambda s: stale_clk.__setitem__(0, stale_clk[0] + s), monotonic=lambda: stale_clk[0],
+        )
+        self.assertEqual((stale_seen, stale_old, stale_err is not None), (None, 16.0, True))
+
+        # Late response past deadline never reports confirmed_drain=True; local HTTP preflight caps opener deadline and rejects late host status.
         late_c = [0.0]
         _, _, _, _, late_conf = worker_upgrade._wait_draining_worker_ready(
             lambda *_a, **_kw: (late_c.__setitem__(0, 11.0), _status_snap([_wrow("mac-1", "3.2.0", 25.0, draining=True, drained=True)], draining=d_mk, global_draining=True))[1],
@@ -261,6 +300,13 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         with mock.patch.object(worker_service, "run_worker_service_status", side_effect=lambda **kw: (kw["http_get"](f"{GATE_URL}/readyz", {}, 15.0), _host_ok())[1]), mock.patch.object(worker_drain, "_build_deadline_opener", side_effect=lambda dl, *_a, **_kw: (seen_op_dl.append(dl), mock.Mock(open=lambda *_oa, **_okw: (_ for _ in ()).throw(TimeoutError("t"))))[1]):
             worker_upgrade.preflight_worker_host(ssh_host=None, cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.2.0", check_control_plane=True, check_active_drains=False, deadline=300.0, monotonic=lambda: 10.0)
         self.assertEqual(seen_op_dl, [25.0])
+        pf_clk = [0.0]
+        pf_wid, pf_err = worker_upgrade.preflight_worker_host(
+            ssh_host=None, cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.2.0",
+            check_control_plane=True, check_active_drains=False, deadline=10.0, monotonic=lambda: pf_clk[0],
+            worker_status_fn=lambda **_kw: (pf_clk.__setitem__(0, 12.0), _host_ok())[1],
+        )
+        self.assertEqual((pf_wid, "deadline exceeded during host preflight" in str(pf_err)), (None, True))
 
 
 if __name__ == "__main__":

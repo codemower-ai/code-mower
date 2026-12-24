@@ -182,7 +182,11 @@ def preflight_worker_host(
                 http_get=eff_http, run=runner, env=safe_env, home=home,
             )
         )
+        if deadline is not None and float(monotonic()) >= deadline:
+            return None, "worker_status: deadline exceeded before host preflight"
         st_host = eff_w_status(host=ssh_host)
+        if deadline is not None and float(monotonic()) > deadline:
+            return None, "worker_status: deadline exceeded during host preflight"
         if not isinstance(st_host, Mapping):
             raise ValueError("invalid worker service status payload")
         if st_host.get("control_plane_url_conflict"):
@@ -406,8 +410,15 @@ def _wait_draining_worker_ready(
     allow_insecure_localhost: bool, deadline: float, sleep: Callable[[float], Any], monotonic: Callable[[], float],
 ) -> tuple[float | None, float | None, str | None, bool, bool]:
     """Wait while drain is active until upgraded worker reports a fresh idle heartbeat at target_version."""
-    min_seen: float | None = pre_upgrade_seen.get(new_wid)
-    max_old_seen: float | None = pre_upgrade_seen.get(old_wid)
+    old_base = _finite_float(pre_upgrade_seen.get(old_wid))
+    if old_base is None:
+        return None, None, f"missing valid pre-upgrade heartbeat baseline for worker {old_wid!r}", False, False
+    new_base = _finite_float(pre_upgrade_seen.get(new_wid)) if new_wid in pre_upgrade_seen else None
+    if new_wid in pre_upgrade_seen and new_base is None:
+        return None, old_base, f"invalid pre-upgrade heartbeat baseline for worker {new_wid!r}", False, False
+    req_at = _finite_float(drain_resp.get("requested_at"))
+    min_seen: float = max(v for v in (old_base, new_base, req_at) if v is not None)
+    max_old_seen: float = old_base
     if new_wid != old_wid:
         if pre_upgrade_online is None or isinstance(pre_upgrade_online, (str, bytes)) or any(not isinstance(x, str) or not x.strip() for x in pre_upgrade_online):
             return None, max_old_seen, "missing or invalid pre_upgrade_online worker collection for rotated worker_id", False, False
@@ -434,22 +445,23 @@ def _wait_draining_worker_ready(
             else:
                 confirmed_drain = True
                 all_rows = [w for w in (st.get("workers") or ()) if isinstance(w, Mapping)]
-                old_row = next((w for w in all_rows if w.get("worker_id") == old_wid), None)
+                old_row = next((w for w in all_rows if new_wid != old_wid and w.get("worker_id") == old_wid), None)
                 if old_row is not None and (o_seen := _finite_float(old_row.get("last_seen_at"))) is not None:
-                    max_old_seen = o_seen if max_old_seen is None else max(max_old_seen, o_seen)
-                old_offline = (new_wid == old_wid) or (old_row is not None and _is_confirmed_offline(old_row) and (o_seen := _finite_float(old_row.get("last_seen_at"))) is not None and (max_old_seen is None or o_seen >= max_old_seen))
+                    max_old_seen = max(max_old_seen, o_seen)
+                    min_seen = max(min_seen, o_seen)
+                old_offline = (new_wid == old_wid) or (old_row is not None and _is_confirmed_offline(old_row) and (o_seen := _finite_float(old_row.get("last_seen_at"))) is not None and o_seen >= max_old_seen)
                 target_row = next((w for w in all_rows if w.get("worker_id") == new_wid), None)
                 seen = _finite_float(target_row.get("last_seen_at")) if target_row is not None else None
                 ready = bool(old_offline and target_row is not None and seen is not None and _is_online_row(target_row) and target_row.get("draining") is True and type(target_row.get("in_flight_jobs")) is int and target_row["in_flight_jobs"] == 0 and type(target_row.get("active_jobs")) is int and target_row["active_jobs"] == 0 and _ver_matches(target_row, target_version))
                 if not ready:
                     if seen is not None:
-                        min_seen = seen if min_seen is None else max(min_seen, seen)
+                        min_seen = max(min_seen, seen)
                     need_barrier = True
                 elif need_barrier:
                     assert seen is not None
-                    min_seen = seen if min_seen is None else max(min_seen, seen)
+                    min_seen = max(min_seen, seen)
                     need_barrier = False
-                elif min_seen is None or (seen is not None and seen > min_seen):
+                elif seen is not None and seen > min_seen:
                     return seen, max_old_seen, None, False, True
         if (rem_s := deadline - float(monotonic())) <= 0:
             return None, max_old_seen, last_err, False, confirmed_drain
