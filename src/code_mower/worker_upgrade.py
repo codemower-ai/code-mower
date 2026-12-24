@@ -828,15 +828,19 @@ def upgrade_worker_safely(
 ) -> dict[str, Any]:
     """Drain globally with atomic CAS, verify idle baseline, upgrade, verify readiness, resume CAS, and converge."""
     eff_allow_loc = allow_insecure_localhost and ssh_host is None
-    norm_cp_url = _validate_cp_url(cp_url, ssh_host=ssh_host, allow_insecure_localhost=allow_insecure_localhost)
-    clean_tok = worker._validate_secret_token(token, worker.WORKER_TOKEN_ENV_KEY)
-    wid = worker_drain._validate_worker_id(worker_id)
-    if wid != worker_drain.GLOBAL_DRAIN_TARGET:
-        raise ValueError(f"upgrade_worker_safely requires global drain ('*'); targeted drain {wid!r} is unsupported across worker restarts")
-    clean_requested_by = worker_drain._validate_text(requested_by, name="requested_by", max_len=worker_drain.MAX_REQUESTED_BY_LEN)
-    valid_ver = self_update.validate_version(target_version)
-    valid_drain_timeout = worker_drain._validate_timeout(drain_timeout, "drain_timeout", allow_zero=False, max_value=worker_drain.MAX_TIMEOUT_SECONDS)
-    valid_settle_timeout = worker_drain._validate_timeout(settle_timeout, "settle_timeout", allow_zero=False, max_value=worker_drain.MAX_TIMEOUT_SECONDS)
+    raw_tok = token if isinstance(token, str) else None
+    try:
+        norm_cp_url = _validate_cp_url(cp_url, ssh_host=ssh_host, allow_insecure_localhost=allow_insecure_localhost)
+        clean_tok = worker._validate_secret_token(token, worker.WORKER_TOKEN_ENV_KEY)
+        wid = worker_drain._validate_worker_id(worker_id)
+        if wid != worker_drain.GLOBAL_DRAIN_TARGET:
+            raise ValueError(f"upgrade_worker_safely requires global drain ('*'); targeted drain {wid!r} is unsupported across worker restarts")
+        clean_requested_by = worker_drain._validate_text(requested_by, name="requested_by", max_len=worker_drain.MAX_REQUESTED_BY_LEN)
+        valid_ver = self_update.validate_version(target_version)
+        valid_drain_timeout = worker_drain._validate_timeout(drain_timeout, "drain_timeout", allow_zero=False, max_value=worker_drain.MAX_TIMEOUT_SECONDS)
+        valid_settle_timeout = worker_drain._validate_timeout(settle_timeout, "settle_timeout", allow_zero=False, max_value=worker_drain.MAX_TIMEOUT_SECONDS)
+    except (worker_drain.WorkerDrainError, worker.WorkerError, ValueError) as exc:
+        raise type(exc)(_scrub(str(exc), raw_tok, env_token)) from None
     eff_env = os.environ if env is None else env
     safe_env = {k: v for k, v in eff_env.items() if k != worker.WORKER_TOKEN_ENV_KEY}
     runner = _sanitized_runner(run, safe_env)

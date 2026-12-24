@@ -538,9 +538,13 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         for secret in (SECRET_TOKEN, tok):
             self.assertNotIn(secret, json.dumps(res_rot))
 
-        # Targeted drain raises ValueError; unverified update leaves drain untouched (drain_uncertain=True, drain_retained=False).
-        with self.assertRaisesRegex(ValueError, "requires global drain"):
-            worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="mac-1", target_version="3.2.0", worker_status_fn=lambda **_kw: self.fail("must fail before probe"))
+        # Targeted drain and invalid remote URL raise scrubbed validation errors without leaking secrets.
+        with self.assertRaisesRegex(ValueError, "requires global drain") as vctx:
+            worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, worker_id=SECRET_TOKEN, target_version="3.2.0", worker_status_fn=lambda **_kw: self.fail("must fail before probe"))
+        self.assertNotIn(SECRET_TOKEN, str(vctx.exception))
+        with self.assertRaises(worker_drain.WorkerDrainError) as uctx:
+            worker_upgrade.upgrade_worker_safely(cp_url=f"https://127.0.0.1/{SECRET_TOKEN}", token=SECRET_TOKEN, ssh_host=f"ops@{SECRET_TOKEN}.local", target_version="3.2.0")
+        self.assertNotIn(SECRET_TOKEN, str(uctx.exception))
         for bad_upd, exp_u in (({"ok": False, "error": "ssh timed out"}, "ssh timed out"), (updok("mac-1", "3.2.0", restarted=False), "restart.restarted!=true"), (updok("mac-1", "3.2.0", cp_url="https://other.example.com"), "control-plane URL mismatch"), (updok("*", "3.2.0"), "valid post-restart worker_id")):
             sr_u, sc_u = [""], [0]
             res_bu = worker_upgrade.upgrade_worker_safely(
