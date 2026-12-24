@@ -36,7 +36,7 @@ class _StewardServer(FakeGitHubServer):
             return _json_response(202, {"message": "Updating pull request branch."}) if self.update_status == 202 else _json_response(self.update_status, {"message": "conflict"}, headers=self.update_headers)
         if method == "POST" and len(tail) == 3 and tail[0] == "issues" and tail[2] == "comments":
             self._next_cid += 1
-            cm = {"id": self._next_cid, "body": pl["body"], "user": {"login": "code-mower-app[bot]", "type": "Bot"}}
+            cm = {"id": self._next_cid, "body": pl["body"], "issue_url": f"https://api.github.com/repos/{REPO}/issues/{int(tail[1])}", "user": {"login": "code-mower-app[bot]", "type": "Bot"}}
             self.posted_comments.append((path, pl["body"])); self.comments.setdefault((REPO, int(tail[1])), []).append(cm)  # noqa: E702
             return _json_response(201, cm)
         if method in {"GET", "PATCH"} and len(tail) == 3 and tail[0] == "issues" and tail[1] == "comments":
@@ -164,19 +164,31 @@ class PrStewardReconcilerTests(unittest.TestCase):
             snap24 = PullRequestSnapshot(repo=REPO, repo_id=101, pr_number=24, head_sha=SHA_A, state="open", draft=False, author="dev", labels=(), head_ref="cursor/steward-demo", base_ref="main", default_branch="main", updated_at="", changed_files=("src/app.py",), check_runs=({"name": "ci/unit", "head_sha": SHA_A, "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}},), repo_policy=pol)
             rec_pol._reconcile_pr_steward(snap24, confirmed24, verdict=GateVerdict(repo=REPO, pr_number=24, head_sha=SHA_A, state="failure", description="f", reasons=("ci_failed",)), repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0)
             self.assertEqual((len(srv.update_calls), len(srv.posted_comments)), (6, before_c))
-            # Cross-worker CI comment claim + CAS prevent duplicates AND stale same-head overwrites; non-default base / no-store fail closed!
+            # Cross-worker CI comment claim, live CI revalidation, and persisted comment-ID fallback prevent duplicates & stale overwrites!
             srv.setup_pr(26, head_sha=SHA_A, checks=[{"name": "ci/unit", "head_sha": SHA_A, "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}}])
             tok26, _ = store.claim_steward_ci_comment(REPO, 26, now=srv.clock())
             self.assertIsNotNone(tok26)
             rec_restarted.reconcile_pr(REPO, 26)  # Active claim held by another worker -> skips POST!
             self.assertEqual(len(srv.posted_comments), before_c)
             store.finish_steward_ci_comment(REPO, 26, tok26 or "")
-            rec_restarted.reconcile_pr(REPO, 26)  # Claim released -> posts once!
+            rec_restarted.reconcile_pr(REPO, 26)  # Claim released -> posts once & persists comment_id!
             self.assertEqual(len(srv.posted_comments), before_c + 1)
+            # Live CI already turned green on SHA_A -> stale failing snapshot updates to CI Green (never overwrites with stale failure)!
+            srv.set_checks(REPO, SHA_A, [{"name": "ci/unit", "head_sha": SHA_A, "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}}])
             snap26_stale = PullRequestSnapshot(repo=REPO, repo_id=101, pr_number=26, head_sha=SHA_A, state="open", draft=False, author="dev", labels=("builder:cursor",), head_ref="cursor/steward-demo", base_ref="main", default_branch="main", updated_at="", changed_files=("src/app.py",), check_runs=({"name": "ci/lint", "head_sha": SHA_A, "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}},), comments=(), repo_policy=pol, app_bot_login="code-mower-app[bot]")
             before_patch = len(srv.patched_comments)
             rec_restarted._reconcile_pr_steward(snap26_stale, srv.prs[(REPO, 26)], verdict=GateVerdict(repo=REPO, pr_number=26, head_sha=SHA_A, state="failure", description="f", reasons=("ci_failed",)), repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0)
-            self.assertEqual((len(srv.posted_comments), len(srv.patched_comments)), (before_c + 1, before_patch))
+            self.assertEqual((len(srv.posted_comments), len(srv.patched_comments), "CI Green" in srv.patched_comments[-1][1]), (before_c + 1, before_patch + 1, True))
+            # Truncated comment listing (list_issue_comments hides steward comment) falls back to persisted comment_id for BOTH failing updates AND CI Green resolution!
+            saved26 = list(srv.comments[(REPO, 26)])
+            srv.comments[(REPO, 26)] = []
+            srv.comments[(REPO, 999)] = saved26  # Still reachable via GET /issues/comments/{id}, hidden from PR #26 list!
+            srv.set_checks(REPO, SHA_A, [{"name": "ci/lint", "head_sha": SHA_A, "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}}])
+            rec_restarted._reconcile_pr_steward(snap26_stale, srv.prs[(REPO, 26)], verdict=GateVerdict(repo=REPO, pr_number=26, head_sha=SHA_A, state="failure", description="f", reasons=("ci_failed",)), repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0)
+            self.assertEqual((len(srv.posted_comments), len(srv.patched_comments), "ci/lint" in srv.patched_comments[-1][1]), (before_c + 1, before_patch + 2, True))
+            srv.set_checks(REPO, SHA_A, [{"name": "ci/lint", "head_sha": SHA_A, "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}}])
+            rec_restarted.reconcile_pr(REPO, 26)
+            self.assertEqual((len(srv.posted_comments), len(srv.patched_comments), "CI Green" in srv.patched_comments[-1][1]), (before_c + 1, before_patch + 3, True))
             before_u = len(srv.update_calls)
             srv.setup_pr(27, head_sha=SHA_A); srv.prs[(REPO, 27)]["base"]["ref"] = "release/v1"  # Non-default base fails closed!  # noqa: E702
             rec_restarted.reconcile_pr(REPO, 27)

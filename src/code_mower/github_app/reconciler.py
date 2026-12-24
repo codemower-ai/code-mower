@@ -3779,30 +3779,33 @@ class Reconciler:
                 except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, GateStateStoreError, sqlite3.Error, ValueError) as exc:
                     LOGGER.warning("PR steward branch update skipped for %s#%d (%s)", slug, pr_number, type(exc).__name__)
         if not surface_ci or is_fork or bool(confirmed_pr.get("draft")) or not self._fetch_comments_metadata or not _policy_current(): return branch_updated  # noqa: E701
-        failing: list[dict[str, str]] = []
-        pending_ci = passing_ci = False
-        for run in snapshot.check_runs:
-            name = str(run.get("name") or "").strip()
-            app_slug = str(run["app"].get("slug") or "").strip().lower() if isinstance(run.get("app"), Mapping) else None
-            run_id = _extract_actions_run_id(run, slug) if app_slug == "github-actions" else None
-            raw_sid = run["check_suite"].get("id") if isinstance(run.get("check_suite"), Mapping) else None
-            sid = raw_sid if type(raw_sid) is int and raw_sid > 0 else None
-            wf_path = snapshot.verified_check_workflows.get((run_id, sid)) if (run_id is not None and sid is not None) else None
-            if _is_internal_code_mower_check(name, app_slug=app_slug, is_check_run=True, verified_workflow_path=wf_path) or ((rsha := str(run.get("head_sha") or "").strip().lower()) and rsha != head_sha):
-                continue
-            status, conc = str(run.get("status") or "").lower(), str(run.get("conclusion") or "").lower()
-            if status in NON_TERMINAL_CHECK_STATUSES or status != "completed": pending_ci = True  # noqa: E701
-            elif conc in FAILING_CHECK_CONCLUSIONS: failing.append({"name": name or "check", "conclusion": conc, "html_url": str(run.get("html_url") or ""), "details_url": str(run.get("details_url") or "")})  # noqa: E701
-            elif conc in PASSING_CHECK_CONCLUSIONS and not (app_slug == "github-actions" and _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(name.lower()) is not None and run_id not in snapshot.verified_non_housekeeping_workflows): passing_ci = True  # noqa: E701
-            elif conc not in PASSING_CHECK_CONCLUSIONS: pending_ci = True  # noqa: E701
-        seen_ctx: set[str] = set()
-        for st in snapshot.commit_statuses:
-            ctx = str(st.get("context") or "").strip()
-            if _is_internal_code_mower_check(ctx, is_check_run=False) or ctx in seen_ctx: continue  # noqa: E701
-            seen_ctx.add(ctx); state = str(st.get("state") or "").lower()  # noqa: E702
-            if state in {"failure", "error"}: failing.append({"name": ctx or "status", "conclusion": state, "html_url": str(st.get("target_url") or "")})  # noqa: E701
-            elif state == "success": passing_ci = True  # noqa: E701
-            else: pending_ci = True  # noqa: E701
+        def _summarize_ci(runs: Sequence[Mapping[str, Any]], statuses: Sequence[Mapping[str, Any]]) -> tuple[list[dict[str, str]], bool, bool]:
+            fail_list: list[dict[str, str]] = []
+            pend = passed = False
+            for run in runs:
+                name = str(run.get("name") or "").strip()
+                app_slug = str(run["app"].get("slug") or "").strip().lower() if isinstance(run.get("app"), Mapping) else None
+                run_id = _extract_actions_run_id(run, slug) if app_slug == "github-actions" else None
+                raw_sid = run["check_suite"].get("id") if isinstance(run.get("check_suite"), Mapping) else None
+                sid = raw_sid if type(raw_sid) is int and raw_sid > 0 else None
+                wf_path = snapshot.verified_check_workflows.get((run_id, sid)) if (run_id is not None and sid is not None) else None
+                if _is_internal_code_mower_check(name, app_slug=app_slug, is_check_run=True, verified_workflow_path=wf_path) or ((rsha := str(run.get("head_sha") or "").strip().lower()) and rsha != head_sha):
+                    continue
+                status, conc = str(run.get("status") or "").lower(), str(run.get("conclusion") or "").lower()
+                if status in NON_TERMINAL_CHECK_STATUSES or status != "completed": pend = True  # noqa: E701
+                elif conc in FAILING_CHECK_CONCLUSIONS: fail_list.append({"name": name or "check", "conclusion": conc, "html_url": str(run.get("html_url") or ""), "details_url": str(run.get("details_url") or "")})  # noqa: E701
+                elif conc in PASSING_CHECK_CONCLUSIONS and not (app_slug == "github-actions" and _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(name.lower()) is not None and run_id not in snapshot.verified_non_housekeeping_workflows): passed = True  # noqa: E701
+                elif conc not in PASSING_CHECK_CONCLUSIONS: pend = True  # noqa: E701
+            seen_ctx: set[str] = set()
+            for st in statuses:
+                ctx = str(st.get("context") or "").strip()
+                if _is_internal_code_mower_check(ctx, is_check_run=False) or ctx in seen_ctx: continue  # noqa: E701
+                seen_ctx.add(ctx); state = str(st.get("state") or "").lower()  # noqa: E702
+                if state in {"failure", "error"}: fail_list.append({"name": ctx or "status", "conclusion": state, "html_url": str(st.get("target_url") or "")})  # noqa: E701
+                elif state == "success": passed = True  # noqa: E701
+                else: pend = True  # noqa: E701
+            return fail_list, pend, passed
+        failing, pending_ci, passing_ci = _summarize_ci(snapshot.check_runs, snapshot.commit_statuses)
         bot = (snapshot.app_bot_login or self._client.status_creator_login or "").strip().lower()
         def _find_steward_comment(items: Sequence[Mapping[str, Any]]) -> tuple[int, str] | None:
             return max(((cid, bt) for cm in items if bot and isinstance(cm, Mapping) and type(cid := cm.get("id")) is int and cid > 0 and isinstance(u := cm.get("user"), Mapping) and str(u.get("login") or "").strip().lower() == bot and str(u.get("type") or "").strip().lower() in {"", "bot"} and isinstance(bt := cm.get("body"), str) and bt.count("<!--") == 1 and bt.count("-->") == 1 and re.findall(r"<!--.*?-->", bt, re.S) == [steward.STEWARD_CI_COMMENT_MARKER]), default=None, key=lambda x: x[0])
@@ -3815,8 +3818,7 @@ class Reconciler:
             return (_policy_current() and isinstance(cur_pr, Mapping) and str(cur_pr.get("state") or "").lower() == "open"
                     and not bool(cur_pr.get("draft")) and not _is_fork(cur_pr)
                     and isinstance(ch := cur_pr.get("head"), Mapping) and str(ch.get("sha") or "").strip().lower() == head_sha)
-        target_body: str | None = None
-        if failing:
+        def _resolve_mention() -> str | None:
             cfg = policy.pr_ops_config if isinstance(policy.pr_ops_config, Mapping) else {}
             ident = cfg.get("builder_identity") if isinstance(cfg.get("builder_identity"), Mapping) else {}
             raw_m = ident.get("fix_round_mentions") if isinstance(ident.get("fix_round_mentions"), Mapping) else None
@@ -3828,38 +3830,52 @@ class Reconciler:
             raw_cands = [resolved_builder.strip().lower()] if resolved_builder.strip() else [str(v).strip().lower() for k, v in cfg_lbls.items() if isinstance(k, str) and isinstance(v, str) and k.strip().lower() in present_l] + list(_builder_vendors(unmapped))
             clean_cands = [c for c in raw_cands if c and c != "human"]
             canon_builders = {vendor_families.canonicalize_lane_alias(c) for c in clean_cands} - {""}
-            mention = None
-            if isinstance(raw_m, Mapping) and len(canon_builders) == 1:
-                b_canon, raw_set = next(iter(canon_builders)), set(clean_cands)
-                mention = next((v for k, v in raw_m.items() if isinstance(k, str) and isinstance(v, str) and k.strip().lower() in raw_set), None) or next((v for k, v in raw_m.items() if isinstance(k, str) and isinstance(v, str) and vendor_families.canonicalize_lane_alias(k) == b_canon), None)
-            target_body = steward.format_steward_ci_comment(pr_number=pr_number, head_sha=head_sha, failing_checks=failing, builder_mention=mention, resolved=False)
-        elif not pending_ci and passing_ci and existing is not None:
-            target_body = steward.format_steward_ci_comment(pr_number=pr_number, head_sha=head_sha, failing_checks=(), resolved=True)
-        if target_body is not None and (existing is None or existing[1] != target_body):
-            key, claimed_local, claim_tok, created_cid = (slug, pr_number), False, None, (existing[0] if existing is not None else None)
+            if not (isinstance(raw_m, Mapping) and len(canon_builders) == 1): return None  # noqa: E701
+            b_canon, raw_set = next(iter(canon_builders)), set(clean_cands)
+            return next((v for k, v in raw_m.items() if isinstance(k, str) and isinstance(v, str) and k.strip().lower() in raw_set), None) or next((v for k, v in raw_m.items() if isinstance(k, str) and isinstance(v, str) and vendor_families.canonicalize_lane_alias(k) == b_canon), None)
+        has_persisted_cid = False
+        if existing is None and not failing and not pending_ci and passing_ci and self._state_store is not None:
+            try: has_persisted_cid = self._state_store.get_steward_ci_comment_id(slug, pr_number) is not None  # noqa: E701
+            except (GateStateStoreError, sqlite3.Error): has_persisted_cid = False  # noqa: E701
+        snap_body = steward.format_steward_ci_comment(pr_number=pr_number, head_sha=head_sha, failing_checks=failing, builder_mention=_resolve_mention(), resolved=False) if failing else (steward.format_steward_ci_comment(pr_number=pr_number, head_sha=head_sha, failing_checks=(), resolved=True) if (not pending_ci and passing_ci and (existing is not None or has_persisted_cid)) else None)
+        if snap_body is not None and (existing is None or existing[1] != snap_body):
+            key, claimed_local, claim_tok, created_cid, clear_cid = (slug, pr_number), False, None, (existing[0] if existing is not None else None), False
             with self._steward_update_lock:
                 if key not in self._steward_comment_inflight:
                     self._steward_comment_inflight.add(key); claimed_local = True  # noqa: E702
             if claimed_local:
                 try:
+                    persisted_cid = None
                     if self._state_store is not None:
-                        claim_tok, _ = self._state_store.claim_steward_ci_comment(slug, pr_number, now=self._clock())
+                        claim_tok, persisted_cid = self._state_store.claim_steward_ci_comment(slug, pr_number, now=self._clock())
                     if self._state_store is None or claim_tok is not None:
-                        live_existing = _find_steward_comment(self._client.list_issue_comments(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False))
                         def _claim_live() -> bool:
                             return _live_head_current() and (self._state_store is None or (claim_tok is not None and self._state_store.verify_steward_ci_comment_claim(slug, pr_number, claim_tok, now=self._clock())))
-                        if live_existing == existing:
-                            if existing is not None:
-                                self._client.update_managed_issue_comment(slug, existing[0], target_body, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False, before_patch=_claim_live)
-                            elif _claim_live():
-                                posted = self._client.post_managed_issue_comment(slug, pr_number, target_body, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)
-                                if isinstance(posted, Mapping) and type(pcid := posted.get("id")) is int and pcid > 0: created_cid = pcid  # noqa: E701
+                        if _claim_live():
+                            live_existing = _find_steward_comment(self._client.list_issue_comments(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False))
+                            if live_existing is None and persisted_cid is not None:
+                                cm = self._client.get_issue_comment(slug, persisted_cid, halt_on_unauthorized=False, allow_retry=False)
+                                cm_ok = isinstance(cm, Mapping) and isinstance(cm.get("issue_url"), str) and cm["issue_url"].strip().lower().rstrip("/").endswith(f"/repos/{slug}/issues/{pr_number}")
+                                live_existing = _find_steward_comment((cm,)) if cm_ok else None
+                                if live_existing is None: clear_cid = True  # noqa: E701
+                            live_failing, live_pending, live_passing = _summarize_ci(self._client.list_check_runs(slug, head_sha), self._client.list_commit_statuses(slug, head_sha))
+                            live_body = steward.format_steward_ci_comment(pr_number=pr_number, head_sha=head_sha, failing_checks=live_failing, builder_mention=_resolve_mention(), resolved=False) if live_failing else (steward.format_steward_ci_comment(pr_number=pr_number, head_sha=head_sha, failing_checks=(), resolved=True) if (not live_pending and live_passing and live_existing is not None) else None)
+                            if live_existing is not None:
+                                created_cid = live_existing[0]
+                                if live_body is not None and live_existing[1] != live_body:
+                                    try: self._client.update_managed_issue_comment(slug, live_existing[0], live_body, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False, before_patch=_claim_live)  # noqa: E701
+                                    except GitHubAPIError as exc:
+                                        if exc.status in {404, 410}: created_cid, clear_cid = None, True  # noqa: E701
+                                        else: raise  # noqa: E701
+                            elif live_body is not None and live_failing and _claim_live():
+                                posted = self._client.post_managed_issue_comment(slug, pr_number, live_body, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)
+                                if isinstance(posted, Mapping) and type(pcid := posted.get("id")) is int and pcid > 0: created_cid, clear_cid = pcid, False  # noqa: E701
                 except _FATAL_AUTH_ERRORS: raise  # noqa: E701
                 except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, GateStateStoreError, sqlite3.Error, ValueError) as exc:
                     LOGGER.warning("PR steward CI comment skipped for %s#%d (%s)", slug, pr_number, type(exc).__name__)
                 finally:
                     if self._state_store is not None and claim_tok is not None:
-                        try: self._state_store.finish_steward_ci_comment(slug, pr_number, claim_tok, comment_id=created_cid)  # noqa: E701
+                        try: self._state_store.finish_steward_ci_comment(slug, pr_number, claim_tok, comment_id=created_cid, clear_comment_id=(clear_cid and created_cid is None))  # noqa: E701
                         except (GateStateStoreError, sqlite3.Error): pass  # noqa: E701
                     with self._steward_update_lock:
                         self._steward_comment_inflight.discard(key)

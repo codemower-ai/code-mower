@@ -701,6 +701,10 @@ class GateStateStore:
         slug, num, sha = _normalize_repo(repo), _req_int("pr_number", pr_number, minimum=1), _req_str("head_sha", head_sha.lower(), max_len=64)
         with self._lock, self._write_tx() as conn:
             conn.execute("DELETE FROM steward_branch_updates WHERE repo=? AND pr_number=? AND head_sha=?", (slug, num, sha))
+    def get_steward_ci_comment_id(self, repo: str, pr_number: int) -> int | None:
+        with self._lock:
+            row = self._conn_or_raise().execute("SELECT comment_id FROM steward_ci_comment_claims WHERE repo=? AND pr_number=?", (_normalize_repo(repo), _req_int("pr_number", pr_number, minimum=1))).fetchone()
+            return int(row["comment_id"]) if row is not None and row["comment_id"] is not None else None
     def claim_steward_ci_comment(self, repo: str, pr_number: int, *, ttl_seconds: float = 60.0, now: float | None = None) -> tuple[str | None, int | None]:
         slug, num, ts, ttl = _normalize_repo(repo), _req_int("pr_number", pr_number, minimum=1), self._now_ts(now), _req_float("ttl_seconds", ttl_seconds, positive=True)
         with self._lock, self._write_tx() as conn:
@@ -712,7 +716,9 @@ class GateStateStore:
     def verify_steward_ci_comment_claim(self, repo: str, pr_number: int, claim_token: str, *, now: float | None = None) -> bool:
         with self._lock:
             return self._conn_or_raise().execute("SELECT 1 FROM steward_ci_comment_claims WHERE repo=? AND pr_number=? AND claim_token=? AND expires_at > ?", (_normalize_repo(repo), _req_int("pr_number", pr_number, minimum=1), claim_token, self._now_ts(now))).fetchone() is not None
-    def finish_steward_ci_comment(self, repo: str, pr_number: int, claim_token: str, *, comment_id: int | None = None) -> None:
-        cid = None if comment_id is None else _req_int("comment_id", comment_id, minimum=1)
+    def finish_steward_ci_comment(self, repo: str, pr_number: int, claim_token: str, *, comment_id: int | None = None, clear_comment_id: bool = False) -> None:
+        cid = None if (comment_id is None or clear_comment_id) else _req_int("comment_id", comment_id, minimum=1)
+        sql = "UPDATE steward_ci_comment_claims SET comment_id=NULL, expires_at=0 WHERE repo=? AND pr_number=? AND claim_token=?" if clear_comment_id else "UPDATE steward_ci_comment_claims SET comment_id=COALESCE(?, comment_id), expires_at=0 WHERE repo=? AND pr_number=? AND claim_token=?"
+        args = (_normalize_repo(repo), _req_int("pr_number", pr_number, minimum=1), claim_token)
         with self._lock, self._write_tx() as conn:
-            conn.execute("UPDATE steward_ci_comment_claims SET comment_id=COALESCE(?, comment_id), expires_at=0 WHERE repo=? AND pr_number=? AND claim_token=?", (cid, _normalize_repo(repo), _req_int("pr_number", pr_number, minimum=1), claim_token))
+            conn.execute(sql, args if clear_comment_id else (cid, *args))
