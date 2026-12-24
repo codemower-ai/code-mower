@@ -17,7 +17,7 @@ MAX_WAIT_SECONDS, MAX_POLICY_BYTES, _SUPERSEDED_TTL, _CROSS_CONN_POLL_SECONDS = 
 _JOB_STATUSES, _SIDECARS = ("queued", "leased", "completed", "superseded", "failed"), ("-wal", "-shm", "-journal")
 _LANE_RE, _PRINTABLE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z"), re.compile(r"^[ -~]+\Z")
 _ERROR_CODE_RE, _WORKER_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,47}\Z"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
-_DRAIN_TOKEN_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}\Z")
+_DRAIN_TOKEN_RE, _DRAIN_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}\Z"), re.compile(r"^[0-9a-f]{16}\Z")
 GLOBAL_DRAIN_TARGET = "*"
 _DRAIN_COLUMNS = frozenset({"worker_id", "reason", "requested_at", "requested_by"})
 _REQUIRED_COLUMNS: dict[str, frozenset[str]] = {
@@ -76,6 +76,8 @@ def _req_worker_id(value: Any, *, allow_wildcard: bool = False) -> str:
 def _req_drain_token(name: str, value: Any) -> str:
     _req(isinstance(value, str) and _DRAIN_TOKEN_RE.fullmatch(value) is not None, f"invalid {name}")
     return value
+def _drain_id_for_token(token: str) -> str:
+    return hashlib.sha256(token.encode("ascii")).hexdigest()[:16] if token else ""
 def _normalize_lanes(lanes: Sequence[str]) -> tuple[str, ...]:
     _req(isinstance(lanes, Iterable) and not isinstance(lanes, (str, bytes)), "lanes must be a sequence")
     raw_list = list(lanes)
@@ -308,10 +310,23 @@ class GateStateStore:
             raise GateStateStoreCorruptError(f"corrupt persisted worker drain row: {exc}") from None
         if publication.contains_unsafe_finding_text(reason) or publication.contains_unsafe_finding_text(requested_by):
             raise GateStateStoreCorruptError("corrupt persisted worker drain row: unsafe metadata")
-        return {"worker_id": wid, "reason": reason, "requested_at": requested_at, "requested_by": requested_by}
+        keys = row.keys()
+        if "drain_token" in keys:
+            raw_tok = row["drain_token"]
+            if not isinstance(raw_tok, str) or (raw_tok and _DRAIN_TOKEN_RE.fullmatch(raw_tok) is None):
+                raise GateStateStoreCorruptError("corrupt persisted worker drain row: invalid drain_token")
+            drain_id = _drain_id_for_token(raw_tok)
+        elif "drain_id" in keys:
+            raw_id = row["drain_id"]
+            if not isinstance(raw_id, str) or (raw_id and _DRAIN_ID_RE.fullmatch(raw_id) is None):
+                raise GateStateStoreCorruptError("corrupt persisted worker drain row: invalid drain_id")
+            drain_id = raw_id
+        else:
+            drain_id = ""
+        return {"worker_id": wid, "reason": reason, "requested_at": requested_at, "requested_by": requested_by, "drain_id": drain_id}
     @classmethod
     def _list_draining_workers_tx(cls, conn: sqlite3.Connection) -> list[dict[str, Any]]:
-        rows = conn.execute("SELECT worker_id, reason, requested_at, requested_by FROM worker_drain_state ORDER BY worker_id ASC").fetchall()
+        rows = conn.execute("SELECT worker_id, reason, requested_at, requested_by, drain_token FROM worker_drain_state ORDER BY worker_id ASC").fetchall()
         return [cls._decode_drain_row(r) for r in rows]
     def set_worker_drain(
         self,
@@ -349,7 +364,7 @@ class GateStateStore:
                         conflicts = (
                             self._list_draining_workers_tx(conn)
                             if wid == GLOBAL_DRAIN_TARGET
-                            else [self._decode_drain_row(r) for r in conn.execute("SELECT worker_id, reason, requested_at, requested_by FROM worker_drain_state WHERE worker_id IN (?, ?) ORDER BY worker_id ASC", (GLOBAL_DRAIN_TARGET, wid)).fetchall()]
+                            else [self._decode_drain_row(r) for r in conn.execute("SELECT worker_id, reason, requested_at, requested_by, drain_token FROM worker_drain_state WHERE worker_id IN (?, ?) ORDER BY worker_id ASC", (GLOBAL_DRAIN_TARGET, wid)).fetchall()]
                         )
                         if conflicts:
                             raise WorkerDrainConflictError("worker drain already active", draining_workers=conflicts)
@@ -362,8 +377,6 @@ class GateStateStore:
                             raise WorkerDrainConflictError("worker drain not active for target", draining_workers=())
                         current = self._decode_drain_row(row)
                         persisted_tok = row["drain_token"]
-                        if not isinstance(persisted_tok, str) or (persisted_tok and _DRAIN_TOKEN_RE.fullmatch(persisted_tok) is None):
-                            raise GateStateStoreCorruptError("corrupt persisted worker drain row: invalid drain_token")
                         token_mismatch = clean_exp_token is not None and (not persisted_tok or not hmac.compare_digest(persisted_tok, clean_exp_token))
                         if token_mismatch or (clean_exp_reason is not None and current["reason"] != clean_exp_reason) or (clean_exp_by is not None and current["requested_by"] != clean_exp_by):
                             raise WorkerDrainConflictError("worker drain ownership mismatch", draining_workers=(current,))
@@ -373,7 +386,7 @@ class GateStateStore:
             self._job_available.notify_all()
             out: dict[str, Any] = {"worker_id": wid, "draining": effective_draining, "reason": clean_reason if draining else "", "requested_at": ts if draining else None, "requested_by": clean_by if draining else "", "in_flight_jobs": in_flight, "drained": effective_draining and in_flight == 0}
             if draining:
-                out["drain_token"] = drain_token
+                out["drain_token"], out["drain_id"] = drain_token, _drain_id_for_token(drain_token)
             return out
     def is_worker_draining(self, worker_id: str) -> bool:
         wid = _req_worker_id(worker_id, allow_wildcard=True)

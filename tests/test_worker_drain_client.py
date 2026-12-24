@@ -190,8 +190,8 @@ class WorkerDrainClientTests(unittest.TestCase):
             self.assertRaisesRegex(worker_drain.WorkerDrainError, "unsafe owner/mode", worker_drain.resolve_drain_connection, env_file=env_path, env={}, home=home)
 
     def test_cas_payload_backcompat_409_conflict_and_validation(self) -> None:
-        tok = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
-        d_tok = _FakeResp({"ok": True, "draining": True, "in_flight_jobs": 0, "drained": True, "drain_token": tok, **_marker("*", reason="r1", by="ops")})
+        tok, did, did_other = "a1b2c3d4e5f60718293a4b5c6d7e8f90", "0123456789abcdef", "fedcba9876543210"
+        d_tok = _FakeResp({"ok": True, "draining": True, "in_flight_jobs": 0, "drained": True, "drain_token": tok, "drain_id": did, **_marker("*", reason="r1", by="ops")})
         opener = _StubOpener([
             _drain_resp(reason="r1", by="ops"),
             d_tok,
@@ -200,8 +200,7 @@ class WorkerDrainClientTests(unittest.TestCase):
         ])
         r0 = worker_drain.drain_and_wait(BASE_URL, TOKEN, reason="r1", requested_by="ops", opener=opener)
         r1 = worker_drain.drain_and_wait(BASE_URL, TOKEN, reason="r1", requested_by="ops", if_not_draining=True, opener=opener)
-        self.assertNotIn("drain_token", r0)
-        self.assertEqual(r1["drain_token"], tok)
+        self.assertEqual(("drain_token" in r0, "drain_id" in r0, r1["drain_token"], r1["drain_id"]), (False, False, tok, did))
         worker_drain.request_worker_resume(BASE_URL, TOKEN, opener=opener)
         worker_drain.request_worker_resume(BASE_URL, TOKEN, expected_reason="", expected_requested_by="ops", expected_drain_token=tok, opener=opener)
         bodies = [json.loads(req.data.decode("utf-8")) for req, _ in opener.requests]
@@ -210,18 +209,26 @@ class WorkerDrainClientTests(unittest.TestCase):
         self.assertEqual(bodies[2], {"worker_id": "*"})
         self.assertEqual(bodies[3], {"expected_drain_token": tok, "expected_reason": "", "expected_requested_by": "ops", "worker_id": "*"})
         for bad_tok in ("", "bad token", 123, None):
-            bad_resp = _FakeResp({"ok": True, "draining": True, "in_flight_jobs": 0, "drained": True, "drain_token": bad_tok, **_marker("*")})
+            bad_resp = _FakeResp({"ok": True, "draining": True, "in_flight_jobs": 0, "drained": True, "drain_token": bad_tok, "drain_id": did, **_marker("*")})
             self.assertRaisesRegex(worker_drain.WorkerDrainError, "invalid response payload", worker_drain.request_worker_drain, BASE_URL, TOKEN, opener=_StubOpener([bad_resp]))
-        # Conditional acquisition (if_not_draining=True) requires drain_token from server.
+        # Conditional acquisition (if_not_draining=True) requires both drain_token and drain_id from server.
         self.assertRaisesRegex(worker_drain.WorkerDrainError, "invalid response payload", worker_drain.request_worker_drain, BASE_URL, TOKEN, if_not_draining=True, opener=_StubOpener([_drain_resp()]))
-        # Failed waits preserve acquired drain_token on WorkerDrainError for safe CAS cleanup without leaking it in str(exc).
-        d_inflight = lambda: _FakeResp({"ok": True, "draining": True, "in_flight_jobs": 1, "drained": False, "drain_token": tok, **_marker("*")})  # noqa: E731
+        self.assertRaisesRegex(worker_drain.WorkerDrainError, "invalid response payload", worker_drain.request_worker_drain, BASE_URL, TOKEN, if_not_draining=True, opener=_StubOpener([_FakeResp({"ok": True, "draining": True, "in_flight_jobs": 0, "drained": True, "drain_token": tok, **_marker("*")})]))
+        # Failed waits preserve acquired drain_token on WorkerDrainError for safe CAS cleanup without leaking it in str(exc),
+        # and abort immediately if polled drain_id changes (same reason/requested_by/requested_at ABA replacement).
+        d_inflight = lambda: _FakeResp({"ok": True, "draining": True, "in_flight_jobs": 1, "drained": False, "drain_token": tok, "drain_id": did, **_marker("*")})  # noqa: E731
         with self.assertRaises(worker_drain.WorkerDrainError) as ctx_to:
             worker_drain.drain_and_wait(BASE_URL, TOKEN, if_not_draining=True, timeout_seconds=0.0, opener=_StubOpener([d_inflight()]))
         self.assertEqual((ctx_to.exception.drain_token, tok in str(ctx_to.exception)), (tok, False))
         with self.assertRaises(worker_drain.WorkerDrainError) as ctx_poll:
             worker_drain.drain_and_wait(BASE_URL, TOKEN, if_not_draining=True, timeout_seconds=5.0, opener=_StubOpener([d_inflight(), _FakeResp(b"{}", status=503)]), monotonic=lambda: 0.0)
         self.assertEqual((ctx_poll.exception.drain_token, ctx_poll.exception.status_code, tok in str(ctx_poll.exception)), (tok, 503, False))
+        for replaced_marker in ({**_marker("*"), "drain_id": did_other}, {**_marker("*"), "drain_id": ""}, _marker("*")):
+            with self.assertRaisesRegex(worker_drain.WorkerDrainError, "cleared or replaced") as ctx_rep:
+                worker_drain.drain_and_wait(BASE_URL, TOKEN, if_not_draining=True, timeout_seconds=5.0, opener=_StubOpener([d_inflight(), _FakeResp(_status(in_flight=0, drained=True, draining_workers=[replaced_marker]))]), monotonic=lambda: 0.0)
+            self.assertEqual(ctx_rep.exception.drain_token, tok)
+        ok_wait = worker_drain.drain_and_wait(BASE_URL, TOKEN, if_not_draining=True, timeout_seconds=5.0, opener=_StubOpener([d_inflight(), _FakeResp(_status(in_flight=0, drained=True, draining_workers=[{**_marker("*"), "drain_id": did}]))]), monotonic=lambda: 0.0)
+        self.assertEqual((ok_wait["drained"], ok_wait["drain_id"], ok_wait["drain_token"]), (True, did, tok))
         for err in (urlerror.HTTPError(f"{BASE_URL}/worker/drain", 409, f"Conflict {TOKEN}", {}, io.BytesIO(TOKEN.encode())), _FakeResp(b"{}", status=409)):
             with self.assertRaises(worker_drain.WorkerDrainConflictError) as ctx_d:
                 worker_drain.drain_and_wait(BASE_URL, TOKEN, if_not_draining=True, opener=_StubOpener([err]))

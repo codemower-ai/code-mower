@@ -13,7 +13,7 @@ from . import __version__, worker
 MAX_RESPONSE_BYTES, WORKER_STATUS_SCHEMA, GLOBAL_DRAIN_TARGET = worker.MAX_RESPONSE_BYTES, "code_mower.workerStatus.v1", "*"
 DEFAULT_REQUEST_TIMEOUT_SECONDS, DEFAULT_WAIT_TIMEOUT_SECONDS, DEFAULT_POLL_INTERVAL_SECONDS = 15.0, 120.0, 2.0
 MAX_TIMEOUT_SECONDS, MAX_REASON_LEN, MAX_REQUESTED_BY_LEN = 86_400.0, 256, 128
-_PRINTABLE_ASCII_RE, _DRAIN_TOKEN_RE = re.compile(r"^[ -~]+\Z"), re.compile(r"^[A-Za-z0-9._-]{1,128}\Z")
+_PRINTABLE_ASCII_RE, _DRAIN_TOKEN_RE, _DRAIN_ID_RE = re.compile(r"^[ -~]+\Z"), re.compile(r"^[A-Za-z0-9._-]{1,128}\Z"), re.compile(r"^[0-9a-f]{16}\Z")
 
 class WorkerDrainError(RuntimeError):
     """Raised when a worker drain/resume control-plane operation fails."""
@@ -39,6 +39,11 @@ def _validate_drain_token(raw: Any, *, name: str) -> str:
     if not isinstance(raw, str) or _DRAIN_TOKEN_RE.fullmatch(raw) is None:
         raise WorkerDrainError(f"invalid {name}: must be 1..128 safe ASCII token chars")
     return raw
+
+def _validate_drain_id(raw: Any, *, allow_empty: bool = False) -> str:
+    if isinstance(raw, str) and ((allow_empty and raw == "") or _DRAIN_ID_RE.fullmatch(raw) is not None):
+        return raw
+    raise WorkerDrainError("invalid drain_id: must be 16 lowercase hex chars")
 
 def _validate_timeout(raw: Any, name: str, *, allow_zero: bool, max_value: float | None = None) -> float:
     try:
@@ -268,6 +273,10 @@ def request_worker_drain(
             out["drain_token"] = _validate_drain_token(resp.get("drain_token"), name="drain_token")
         elif if_not_draining:
             raise WorkerDrainError("missing drain_token")
+        if "drain_id" in resp:
+            out["drain_id"] = _validate_drain_id(resp.get("drain_id"))
+        elif if_not_draining:
+            raise WorkerDrainError("missing drain_id")
         return out
     except WorkerDrainError:
         raise WorkerDrainError("control-plane POST /worker/drain returned invalid response payload") from None
@@ -292,7 +301,7 @@ def request_worker_resume(
         raise WorkerDrainError("control-plane POST /worker/resume returned invalid response payload")
     return {"ok": True, "worker_id": wid, "draining": resp["draining"], "in_flight_jobs": in_flight}
 
-def _parse_status_snapshot(payload: Any) -> tuple[dict[str, tuple[str, str, float]], dict[str, tuple[int, bool, bool]], int, bool, bool, bool, int] | None:
+def _parse_status_snapshot(payload: Any) -> tuple[dict[str, tuple[str, str, float, str | None]], dict[str, tuple[int, bool, bool]], int, bool, bool, bool, int] | None:
     if not isinstance(payload, Mapping) or payload.get("schema") != WORKER_STATUS_SCHEMA:
         return None
     markers, workers, g_inf = _drain_markers(payload.get("draining_workers")), _parse_workers(payload.get("workers")), _non_neg_int(payload.get("in_flight_jobs"))
@@ -315,16 +324,17 @@ def fetch_worker_status(
         raise WorkerDrainError("control-plane GET /worker/status returned invalid response payload")
     return resp
 
-def _drain_markers(raw: Any) -> dict[str, tuple[str, str, float]] | None:
+def _drain_markers(raw: Any) -> dict[str, tuple[str, str, float, str | None]] | None:
     if not isinstance(raw, list):
         return None
-    out: dict[str, tuple[str, str, float]] = {}
+    out: dict[str, tuple[str, str, float, str | None]] = {}
     for item in raw:
         if not isinstance(item, Mapping):
             return None
         try:
             mid = _validate_worker_id(item.get("worker_id"))
-            val = (_validate_text(item.get("reason"), name="reason", max_len=MAX_REASON_LEN), _validate_text(item.get("requested_by"), name="requested_by", max_len=MAX_REQUESTED_BY_LEN), _validate_timeout(item.get("requested_at"), "requested_at", allow_zero=True))
+            did = _validate_drain_id(item.get("drain_id"), allow_empty=True) if "drain_id" in item else None
+            val = (_validate_text(item.get("reason"), name="reason", max_len=MAX_REASON_LEN), _validate_text(item.get("requested_by"), name="requested_by", max_len=MAX_REQUESTED_BY_LEN), _validate_timeout(item.get("requested_at"), "requested_at", allow_zero=True), did)
         except WorkerDrainError:
             return None
         if mid in out:
@@ -332,7 +342,10 @@ def _drain_markers(raw: Any) -> dict[str, tuple[str, str, float]] | None:
         out[mid] = val
     return out
 
-def _marker_matches(marker: tuple[str, str, float], expected: Mapping[str, Any]) -> bool:
+def _marker_matches(marker: tuple[str, str, float, str | None], expected: Mapping[str, Any]) -> bool:
+    exp_id = expected.get("drain_id")
+    if exp_id is not None and marker[3] != exp_id:
+        return False
     return marker[0] == expected["reason"] and marker[1] == expected["requested_by"] and math.isclose(marker[2], expected["requested_at"], rel_tol=0.0, abs_tol=1e-6)
 
 def _parse_workers(raw: Any) -> dict[str, tuple[int, bool, bool]] | None:

@@ -137,15 +137,16 @@ class WorkerDrainStateStoreTests(unittest.TestCase):
                 store.set_worker_drain("w-1", draining=False, expected_requested_by="ops")
             store.set_worker_drain("*", draining=False, expected_reason="", expected_requested_by="ops")
             self.assertEqual(store.list_draining_workers(), [])
-            # ABA race: identical reason/requested_by/now gets a fresh drain_token; stale token fails closed.
+            # ABA race: identical reason/requested_by/now gets a fresh drain_token & drain_id; stale token fails closed.
             d_a = store.set_worker_drain("*", draining=True, reason="same", requested_by="ops", if_not_draining=True, now=50.0)
-            tok_a = d_a["drain_token"]
-            self.assertEqual(len(tok_a), 32)
-            self.assertNotIn("drain_token", store.list_draining_workers()[0])
+            tok_a, id_a = d_a["drain_token"], d_a["drain_id"]
+            self.assertEqual((len(tok_a), len(id_a), id_a != tok_a), (32, 16, True))
+            listed_a = store.list_draining_workers()[0]
+            self.assertEqual((listed_a["drain_id"], "drain_token" in listed_a), (id_a, False))
             store.set_worker_drain("*", draining=False, expected_drain_token=tok_a)
             d_b = store.set_worker_drain("*", draining=True, reason="same", requested_by="ops", if_not_draining=True, now=50.0)
-            tok_b = d_b["drain_token"]
-            self.assertNotEqual(tok_a, tok_b)
+            tok_b, id_b = d_b["drain_token"], d_b["drain_id"]
+            self.assertTrue(tok_a != tok_b and id_a != id_b)
             with self.assertRaises(WorkerDrainConflictError):
                 store.set_worker_drain("*", draining=False, expected_reason="same", expected_requested_by="ops", expected_drain_token=tok_a)
             self.assertTrue(store.is_worker_draining("*"))
@@ -333,10 +334,10 @@ class WorkerDrainHttpTests(unittest.TestCase):
             port = self._start_server(_make_reconciler(), store)
             url = f"http://127.0.0.1:{port}"
             first = worker_drain.drain_and_wait(url, TOKEN_FIXTURE, reason="fleet-1", requested_by="cli-a", if_not_draining=True, allow_insecure_localhost=True)
-            self.assertTrue(first["drained"] and len(first["drain_token"]) == 32)
-            # GET /worker/status and 409 responses must never leak drain_token.
+            self.assertEqual((first["drained"], len(first["drain_token"]), len(first["drain_id"]), first["drain_id"] != first["drain_token"]), (True, 32, 16, True))
+            # GET /worker/status exposes public drain_id and never leaks drain_token; 409 never leaks drain_token.
             st_st, body_st, _ = self._req(port, "GET", "/worker/status", bearer=TOKEN_FIXTURE)
-            self.assertEqual((st_st, first["drain_token"] in json.dumps(body_st), "drain_token" in json.dumps(body_st)), (200, False, False))
+            self.assertEqual((st_st, body_st["draining_workers"][0]["drain_id"], first["drain_token"] in json.dumps(body_st), "drain_token" in json.dumps(body_st)), (200, first["drain_id"], False, False))
             st_c, body_c, _ = self._req(port, "POST", "/worker/drain", {"reason": "fleet-2", "requested_by": "cli-b", "if_not_draining": True}, bearer=TOKEN_FIXTURE)
             self.assertEqual((st_c, body_c["ok"], body_c["error"], body_c["draining_workers"][0]["reason"], first["drain_token"] in json.dumps(body_c)), (409, False, "drain_conflict", "fleet-1", False))
             with self.assertRaises(worker_drain.WorkerDrainConflictError) as ctx_d:
