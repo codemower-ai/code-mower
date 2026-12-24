@@ -3856,7 +3856,13 @@ class Reconciler:
                     return None
                 if lin.status != "ready":
                     return None
-                raw_cands.extend(c.strip().lower() for c in (lin.current_writer, *lin.contributors) if isinstance(c, str) and c.strip())
+                if lin.current_writer:
+                    known = {vendor_families.canonicalize_lane_alias(c.strip().lower()) for c in (lin.current_writer, *lin.contributors) if isinstance(c, str) and c.strip()}
+                    if any(vendor_families.canonicalize_lane_alias(c) not in known for c in label_cands if c):
+                        return None
+                    raw_cands = [lin.current_writer.strip().lower()]
+                else:
+                    raw_cands.extend(c.strip().lower() for c in lin.contributors if isinstance(c, str) and c.strip())
             canon_builders = {vendor_families.canonicalize_lane_alias(c) for c in raw_cands if c}
             if not (len(canon_builders) == 1 and "" not in canon_builders and "human" not in canon_builders):
                 return None
@@ -3884,8 +3890,7 @@ class Reconciler:
         elif not pending_ci and passing_ci and (existing is not None or has_persisted_cid):
             target_body = steward.format_steward_ci_comment(pr_number=pr_number, head_sha=head_sha, failing_checks=(), resolved=True)
         else:
-            if pending_ci or passing_ci:
-                _record_observed()
+            _record_observed()
             return
         if existing is not None and existing[1] == target_body:
             _record_observed()
@@ -3911,8 +3916,9 @@ class Reconciler:
                 and _policy_current(expected_branch_tag=live_tag, live_def=live_def, live_private=live_priv)
                 and str(cur_pr.get("state") or "").lower() == "open" and cur_pr.get("draft") is False and not _is_fork(cur_pr)
                 and bool(live_base_ref) and live_base_ref == snapshot.base_ref
-                and isinstance(ch := cur_pr.get("head"), Mapping) and str(ch.get("sha") or "").strip().lower() == head_sha
+                and isinstance(ch := cur_pr.get("head"), Mapping) and str(ch.get("sha") or "").strip().lower() == head_sha and str(ch.get("ref") or "").strip() == snapshot.head_ref
                 and isinstance(raw_live_labels, (list, tuple)) and _builder_label_set(raw_live_labels) == exp_builder_labels
+                and str((cur_pr.get("user") or {}).get("login") if isinstance(cur_pr.get("user"), Mapping) else "").strip().lower() == snapshot.author.strip().lower()
             )
 
         key, claimed_local, claim_tok, created_cid, clear_cid, wrote_comment, head_verified = (slug, pr_number), False, None, None, False, False, False
@@ -3943,19 +3949,22 @@ class Reconciler:
                 live_existing = _find_steward_comment(self._client.list_issue_comments(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False))
                 list_ok = True
             except GitHubAPIError:
-                if persisted_cid is None:
+                if persisted_cid is None and existing is None:
                     raise
-            if live_existing is None and persisted_cid is not None:
-                try:
-                    cm = self._client.get_issue_comment(slug, persisted_cid, halt_on_unauthorized=False, allow_retry=False)
-                except GitHubAPIError as exc:
-                    if exc.status not in {404, 410}:
-                        raise
-                    cm = None
-                cm_ok = isinstance(cm, Mapping) and isinstance(cm.get("issue_url"), str) and cm["issue_url"].strip().lower().rstrip("/").endswith(f"/repos/{slug}/issues/{pr_number}")
-                live_existing = _find_steward_comment((cm,)) if cm_ok else None
-                if live_existing is None:
-                    clear_cid = True
+            if live_existing is None:
+                for fallback_cid in dict.fromkeys(cid for cid in (persisted_cid, existing[0] if existing is not None else None) if cid is not None):
+                    try:
+                        cm = self._client.get_issue_comment(slug, fallback_cid, halt_on_unauthorized=False, allow_retry=False)
+                    except GitHubAPIError as exc:
+                        if exc.status not in {404, 410}:
+                            raise
+                        cm = None
+                    cm_ok = isinstance(cm, Mapping) and isinstance(cm.get("issue_url"), str) and cm["issue_url"].strip().lower().rstrip("/").endswith(f"/repos/{slug}/issues/{pr_number}")
+                    if (found := _find_steward_comment((cm,)) if cm_ok else None) is not None:
+                        live_existing = found
+                        break
+                    if fallback_cid == persisted_cid:
+                        clear_cid = True
             if live_existing is not None:
                 created_cid = live_existing[0]
                 if live_existing[1] != target_body:
