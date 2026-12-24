@@ -27,8 +27,8 @@ def _status_snap(workers: list[dict[str, Any]], *, draining: list[dict[str, Any]
     return {"schema": worker_drain.WORKER_STATUS_SCHEMA, "draining": bool(d_list), "global_draining": global_draining, "drained": global_draining and in_flight == 0, "in_flight_jobs": in_flight, "draining_workers": d_list, "workers": workers}
 
 
-def _wrow(wid: str, ver: str, seen: float, *, stale: bool = False, status: str = "online", draining: bool = False, drained: bool = False) -> dict[str, Any]:
-    return {"worker_id": wid, "version": ver, "last_seen_at": seen, "stale": stale, "status": status, "in_flight_jobs": 0, "draining": draining, "drained": drained}
+def _wrow(wid: str, ver: str, seen: float, *, stale: bool = False, status: str = "online", draining: bool = False, drained: bool = False, active_jobs: int = 0) -> dict[str, Any]:
+    return {"worker_id": wid, "version": ver, "last_seen_at": seen, "stale": stale, "status": status, "in_flight_jobs": 0, "active_jobs": active_jobs, "draining": draining, "drained": drained}
 
 
 class WorkerUpgradeChecksTests(unittest.TestCase):
@@ -182,6 +182,85 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         with mock.patch.object(worker_drain, "request_worker_drain", return_value=d_resp), mock.patch.object(worker_drain, "fetch_worker_status", side_effect=KeyboardInterrupt("sigint")), self.assertRaises(KeyboardInterrupt):
             worker_drain.drain_and_wait(GATE_URL, SECRET_TOKEN, if_not_draining=True, on_acquired=lambda r: captured.append(str(r["drain_token"])))
         self.assertEqual(captured, ["tok-123"])
+
+        # Immediately drained POST response that exceeds wait_timeout still raises timeout carrying drain_token.
+        clk_imm = [0.0]
+        d_imm = {**d_resp, "drained": True, "in_flight_jobs": 0}
+        with mock.patch.object(worker_drain, "request_worker_drain", side_effect=lambda *_a, **_kw: (clk_imm.__setitem__(0, 6.0), d_imm)[1]), self.assertRaises(worker_drain.WorkerDrainError) as ctx:
+            worker_drain.drain_and_wait(GATE_URL, SECRET_TOKEN, wait=True, timeout_seconds=5.0, if_not_draining=True, monotonic=lambda: clk_imm[0])
+        self.assertEqual((ctx.exception.drain_token, "timed out" in str(ctx.exception)), ("tok-123", True))
+
+        # wait=False preserves full request_timeout_seconds even if timeout_seconds is smaller.
+        seen_req_to: list[float] = []
+        with mock.patch.object(worker_drain, "request_worker_drain", side_effect=lambda *_a, **kw: (seen_req_to.append(float(kw["timeout_seconds"])), d_imm)[1]):
+            worker_drain.drain_and_wait(GATE_URL, SECRET_TOKEN, wait=False, timeout_seconds=1.0, request_timeout_seconds=12.0, monotonic=lambda: 0.0)
+        self.assertEqual(seen_req_to, [12.0])
+
+    def test_verify_active_drain_and_wait_draining_worker_ready_helpers(self) -> None:
+        d_resp = {"reason": "upg [1]", "requested_by": "fleet-upgrade", "requested_at": 10.0, "drain_id": "1111222233334444"}
+        d_mk = [{**d_resp, "worker_id": "*"}]
+        clk = [0.0]
+        snaps = [
+            _status_snap([_wrow("mac-1", "3.1.0", 5.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+            _status_snap([_wrow("mac-1", "3.1.0", 12.0, draining=True, drained=True, active_jobs=1)], draining=d_mk, global_draining=True),
+            _status_snap([_wrow("mac-1", "3.1.0", 15.0, draining=True, drained=True), {"worker_id": "ambig-1", "version": "3.1.0", "last_seen_at": 15.0, "in_flight_jobs": 0, "draining": True, "drained": True}], draining=d_mk, global_draining=True),
+        ]
+        seen_map, online_ids, err, lost = worker_upgrade._verify_active_drain_and_baseline(
+            lambda *_a, **_kw: snaps.pop(0), GATE_URL, SECRET_TOKEN, wid="*", target_worker_id="mac-1",
+            target_version="3.2.0", explicit_version=False, drain_resp=d_resp, allow_insecure_localhost=False,
+            deadline=10.0, sleep=lambda s: clk.__setitem__(0, clk[0] + s), monotonic=lambda: clk[0],
+        )
+        self.assertEqual((err, lost, seen_map, "ambig-1" in online_ids), (None, False, {"mac-1": 15.0, "ambig-1": 15.0}, True))
+
+        # Lost drain ownership and running-version downgrade fail immediately.
+        _, _, err_lost, is_lost = worker_upgrade._verify_active_drain_and_baseline(
+            lambda *_a, **_kw: _status_snap([_wrow("mac-1", "3.1.0", 15.0)]), GATE_URL, SECRET_TOKEN, wid="*",
+            target_worker_id="mac-1", target_version="3.2.0", explicit_version=False, drain_resp=d_resp,
+            allow_insecure_localhost=False, deadline=10.0, sleep=lambda _s: None, monotonic=lambda: 0.0,
+        )
+        self.assertEqual((is_lost, "cleared or replaced" in str(err_lost)), (True, True))
+        _, _, err_dg, lost_dg = worker_upgrade._verify_active_drain_and_baseline(
+            lambda *_a, **_kw: _status_snap([_wrow("mac-1", "3.5.0", 15.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+            GATE_URL, SECRET_TOKEN, wid="*", target_worker_id="mac-1", target_version="3.2.0",
+            explicit_version=False, drain_resp=d_resp, allow_insecure_localhost=False, deadline=10.0,
+            sleep=lambda _s: None, monotonic=lambda: 0.0,
+        )
+        self.assertEqual((lost_dg, "ahead of target 3.2.0" in str(err_dg)), (False, True))
+
+        # _wait_draining_worker_ready rejects rotated IDs already online before upgrade, requires old_wid offline + barrier, and preserves max_old_seen.
+        _, _, col_err, _, _ = worker_upgrade._wait_draining_worker_ready(
+            lambda *_a, **_kw: self.fail("must reject colliding rotated ID before polling"), GATE_URL, SECRET_TOKEN,
+            wid="*", old_wid="mac-1", new_wid="other-1", target_version="3.2.0", drain_resp=d_resp,
+            pre_upgrade_seen={"mac-1": 15.0}, pre_upgrade_online={"mac-1", "other-1"},
+            allow_insecure_localhost=False, deadline=10.0, sleep=lambda _s: None, monotonic=lambda: 0.0,
+        )
+        self.assertIn("already active before upgrade", str(col_err))
+        r_clk = [0.0]
+        r_snaps = [
+            _status_snap([_wrow("mac-1", "3.1.0", 16.0, draining=True, drained=True), _wrow("mac-2", "3.2.0", 18.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+            _status_snap([_wrow("mac-1", "3.1.0", 16.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 20.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+            _status_snap([_wrow("mac-1", "3.1.0", 16.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 25.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+        ]
+        ready_seen, max_old, r_err, r_lost, r_conf = worker_upgrade._wait_draining_worker_ready(
+            lambda *_a, **_kw: r_snaps.pop(0), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", new_wid="mac-2",
+            target_version="3.2.0", drain_resp=d_resp, pre_upgrade_seen={"mac-1": 15.0}, pre_upgrade_online={"mac-1"},
+            allow_insecure_localhost=False, deadline=10.0, sleep=lambda s: r_clk.__setitem__(0, r_clk[0] + s), monotonic=lambda: r_clk[0],
+        )
+        self.assertEqual((ready_seen, max_old, r_err, r_lost, r_conf), (25.0, 16.0, None, False, True))
+
+        # Late response past deadline never reports confirmed_drain=True; local HTTP preflight caps opener deadline.
+        late_c = [0.0]
+        _, _, _, _, late_conf = worker_upgrade._wait_draining_worker_ready(
+            lambda *_a, **_kw: (late_c.__setitem__(0, 11.0), _status_snap([_wrow("mac-1", "3.2.0", 25.0, draining=True, drained=True)], draining=d_mk, global_draining=True))[1],
+            GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", new_wid="mac-1", target_version="3.2.0",
+            drain_resp=d_resp, pre_upgrade_seen={"mac-1": 15.0}, allow_insecure_localhost=False,
+            deadline=10.0, sleep=lambda _s: None, monotonic=lambda: late_c[0],
+        )
+        self.assertFalse(late_conf)
+        seen_op_dl: list[float] = []
+        with mock.patch.object(worker_service, "run_worker_service_status", side_effect=lambda **kw: (kw["http_get"](f"{GATE_URL}/readyz", {}, 15.0), _host_ok())[1]), mock.patch.object(worker_drain, "_build_deadline_opener", side_effect=lambda dl, *_a, **_kw: (seen_op_dl.append(dl), mock.Mock(open=lambda *_oa, **_okw: (_ for _ in ()).throw(TimeoutError("t"))))[1]):
+            worker_upgrade.preflight_worker_host(ssh_host=None, cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.2.0", check_control_plane=True, check_active_drains=False, deadline=300.0, monotonic=lambda: 10.0)
+        self.assertEqual(seen_op_dl, [25.0])
 
 
 if __name__ == "__main__":
