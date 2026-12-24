@@ -134,7 +134,11 @@ class DoctorPolicyV2Tests(unittest.TestCase):
         (self.workflows / "gate-a.yml").write_text("jobs:\n  g:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.14.0\n    with:\n      gate_publisher: cloud_app\n")
         (self.workflows / "gate-b.yml").write_text("jobs:\n  g:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.14.0\n    with:\n      gate_publisher: actions\n")
         self.assertEqual(github_repo.check_gate_dual_writer(gh_path="/usr/bin/gh", slug="acme/demo", default_branch="main", config={}, http_timeout=1, repo_root=Path.cwd()).status, "fail")
-        for f in ("link.yml", "gate-a.yml", "gate-b.yml"):
+        (self.workflows / "gate-a.yml").unlink(); (self.workflows / "gate-b.yml").unlink()  # noqa: E702
+        (self.workflows / "code-mower-gate.yml").write_text("name: Code Mower gate\njobs:\n  gate:\n    runs-on: ubuntu-latest\n")
+        with patch("code_mower.doctor_checks.github_repo._github_api_json", return_value=(None, {"http_status": 404})):
+            self.assertEqual(github_repo.check_gate_dual_writer(gh_path="/usr/bin/gh", slug="acme/demo", default_branch="main", config={"gate": {"publisher": "cloud_app"}}, http_timeout=1, repo_root=Path.cwd()).status, "fail")
+        for f in ("link.yml", "code-mower-gate.yml"):
             (self.workflows / f).unlink()
         with patch("code_mower.doctor_checks.github_repo._github_api_list", side_effect=[([], {}), ([], {})]):
             cross_chk = github_repo.check_gate_dual_writer(gh_path="/usr/bin/gh", slug="other/repo", default_branch="main", config={}, http_timeout=1, repo_root=None, unknown_gate_publisher=True)

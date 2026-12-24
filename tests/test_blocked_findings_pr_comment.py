@@ -246,7 +246,7 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
         rec.client._allow_single_file_config_read = True
         rec.client._allow_policy_auto_read = True
         rec.client._record_repo_meta(REPO, {"default_branch": "main", "private": False})
-        def _fake_fetch(_slug: str, _branch: str, *, repo_private: bool | None = None) -> tuple[str, str] | None:
+        def _fake_fetch(_slug: str, _branch: str, *, repo_private: bool | None = None, **_kw: Any) -> tuple[str, str] | None:
             policy_body["calls"] += 1
             if policy_body["fail"]:
                 raise RuntimeError("boom")
@@ -271,6 +271,17 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
         calls_before_defer = policy_body["calls"]
         self.assertTrue(worker_api._include_structured_findings_enabled(rec, REPO, None, defer_refresh=True))
         self.assertEqual(policy_body["calls"], calls_before_defer)
+        # Transient HTTP 401 during comment policy refresh must not retry or halt gate mutations.
+        seen_pol_401, orig_pol_tr = [0], gh.transport
+        def _tr_pol_401(m: str, u: str, h: Any, b: bytes | None, t: float) -> RawHttpResponse:
+            if m == "GET" and "/contents/" in u:
+                seen_pol_401[0] += 1; return RawHttpResponse(401, {}, b'{"message":"Bad credentials"}')  # noqa: E702
+            return orig_pol_tr(m, u, h, b, t)
+        rec_401p = _make_reconciler(gh, policy_yml=None)
+        rec_401p.client._allow_single_file_config_read = rec_401p.client._allow_policy_auto_read = True
+        rec_401p.client._record_repo_meta(REPO, {"default_branch": "main", "private": False})
+        rec_401p.client._transport = _tr_pol_401
+        self.assertEqual((worker_api.sync_blocked_findings_pr_comment(rec_401p, _verdict("blocked", head_sha=SHA_A, findings=(FINDING_1,))), seen_pol_401[0], rec_401p.client.token_provider.is_halted), (False, 1, False))
 
         # Concurrent verdict publication serializes check-run creation + pub_seq recording so older blocked cannot clobber newer pass.
         gh2 = _FakeGitHub(head_sha=SHA_A)

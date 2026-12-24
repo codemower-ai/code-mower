@@ -245,7 +245,7 @@ def _include_structured_findings_enabled(reconciler: Reconciler, repo: str, expl
             repo_policy, needs_refresh = _valid_locked()
         if needs_refresh and callable(resolve_pol := getattr(reconciler, "_resolve_repo_policy", None)) and callable(auto_en := getattr(reconciler, "_is_policy_auto_read_enabled", None)) and getattr(getattr(reconciler, "client", None), "allow_single_file_config_read", False) and auto_en():
             if defer_refresh: return True  # noqa: E701
-            try: refreshed = resolve_pol(slug, cur_branch, repo_private=repo_private)  # noqa: E701
+            try: refreshed = resolve_pol(slug, cur_branch, repo_private=repo_private, halt_on_unauthorized=False, allow_retry=False) if isinstance(reconciler, Reconciler) else resolve_pol(slug, cur_branch, repo_private=repo_private)  # noqa: E701
             except Exception: return False  # noqa: E701
             if refreshed is None or getattr(refreshed, "policy_error", None) is not None: return False  # noqa: E701
             with lock:

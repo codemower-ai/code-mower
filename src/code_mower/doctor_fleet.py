@@ -364,20 +364,29 @@ def _strip_redirections(tokens: Sequence[str]) -> list[str]:
     return out
 
 
-def _extract_here_strings(tokens: Sequence[str]) -> list[str]:
-    out, i, n = [], 0, len(tokens)
+def _extract_stdin_here_strings(seg: str) -> list[str]:
+    out, in_sq, in_dq, esc, i, n = [], False, False, False, 0, len(seg)
     while i < n:
-        tok = tokens[i]
-        if tok.isdigit() and i + 1 < n and _REDIR_OP_RE.match(tokens[i + 1]):
-            if tokens[i + 1] == "<<<" and i + 2 < n:
-                out.append(tokens[i + 2])
-            i += 3
-        elif _REDIR_OP_RE.match(tok):
-            if tok == "<<<" and i + 1 < n:
-                out.append(tokens[i + 1])
-            i += 2
-        else:
-            i += 1
+        ch = seg[i]
+        if esc: esc = False  # noqa: E701
+        elif ch == "\\" and not in_sq: esc = True  # noqa: E701
+        elif ch == "'" and not in_dq: in_sq = not in_sq  # noqa: E701
+        elif ch == '"' and not in_sq: in_dq = not in_dq  # noqa: E701
+        elif not in_sq and not in_dq and seg[i : i + 3] == "<<<":
+            k = i
+            while k > 0 and seg[k - 1].isdigit(): k -= 1  # noqa: E701
+            is_non_stdin_fd = k < i and (k == 0 or seg[k - 1] in " \t;&|()<>") and int(seg[k:i]) != 0
+            if not is_non_stdin_fd:
+                try:
+                    rest = seg[i + 3 :].lstrip()
+                    is_ansic = rest.startswith("$'")
+                    lx = shlex.shlex(rest[1:] if is_ansic else rest, posix=True, punctuation_chars="<>&")
+                    lx.whitespace_split, lx.commenters = True, ""
+                    if (word := lx.get_token()) is not None and not _REDIR_OP_RE.match(word):
+                        out.append(word.replace("\\n", "\n").replace("\\t", "\t") if is_ansic else word)
+                except ValueError: pass  # noqa: E701
+            i += 3; continue  # noqa: E702
+        i += 1
     return out
 
 
@@ -537,7 +546,7 @@ def _split_shell_segments(run_s: str, *, _hd_depth: int = 0) -> list[str]:
                     try: hs_toks = _tokenize_segment(s)  # noqa: E701
                     except ValueError: hs_toks = []  # noqa: E701
                     if _is_stdin_passthrough_cat(hs_toks):
-                        for hs in _extract_here_strings(hs_toks):
+                        for hs in _extract_stdin_here_strings(s):
                             hd_entry = ["", False, False, True, [hs]]
                             pipe_heredocs.append(hd_entry)
                             deferred_heredocs.append(hd_entry)
@@ -655,8 +664,7 @@ def _split_shell_segments(run_s: str, *, _hd_depth: int = 0) -> list[str]:
     return segs
 
 
-def _segment_has_cm_invocation(seg: Sequence[str], *, _depth: int = 0) -> bool:
-    here_strings = _extract_here_strings(seg)
+def _segment_has_cm_invocation(seg: Sequence[str], *, _depth: int = 0, here_strings: Sequence[str] = ()) -> bool:
     seg = _strip_redirections(seg)
     idx, standalone_hit = _skip_shell_prefixes(seg, check_standalone=True)
     if standalone_hit: return True  # noqa: E701
@@ -703,7 +711,7 @@ def _run_has_legacy_cm_cmd(run_s: str, *, _depth: int = 0) -> bool:
             if _INLINE_STANDALONE_ASSIGN_RE.search(seg):
                 return True
             continue
-        if tokens and _segment_has_cm_invocation(tokens, _depth=_depth):
+        if tokens and _segment_has_cm_invocation(tokens, _depth=_depth, here_strings=_extract_stdin_here_strings(seg) if "<<<" in seg else ()):
             return True
     return False
 

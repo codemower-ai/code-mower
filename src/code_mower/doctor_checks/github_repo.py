@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import re
+import stat
 from typing import Any, Mapping
 import urllib.parse
 
@@ -248,10 +249,11 @@ def _reusable_caller_gate_publishers(repo_root: Path | None) -> tuple[frozenset[
         if wf.suffix.lower() not in {".yml", ".yaml"}:
             continue
         try:
-            if wf.is_symlink():
+            mode = wf.lstat().st_mode
+            if stat.S_ISLNK(mode):
                 pubs.add("__unresolved__")
                 continue
-            if not wf.is_file():
+            if not stat.S_ISREG(mode):
                 continue
             text = wf.read_text(encoding="utf-8")
             parsed = yaml.safe_load(text)
@@ -276,19 +278,10 @@ def check_gate_dual_writer(
     known_pubs = caller_pubs - {"__unresolved__"}
     dynamic_pub = any(p and "${{" in p for p in known_pubs)
     unreadable_var, gate_publisher, publisher_source = None, None, "workflow_input"
-    if unreadable_workflows and not unknown_gate_publisher:
-        try:
-            literal_pubs = {code_mower_config.parse_gate_publisher(p, field_name="gate_publisher") for p in known_pubs if p is not None and "${{" not in p}
-        except ValueError as exc:
-            return _chk(STATUS_FAIL, f"{slug} has invalid gate publisher configuration: {exc}", {"owner_action": True}, "Set `gate.publisher` (or `CODE_MOWER_GATE_PUBLISHER`) to `actions` or `cloud_app`.")
-        if len(literal_pubs) > 1:
-            return _chk(STATUS_FAIL, f"{slug} has conflicting gate_publisher settings across reusable gate workflows", {"publisher_source": "workflow_input", "owner_action": True, "owner_action_kind": "gate_publisher_conflict"}, "Ensure all reusable gate callers resolve to the same `gate_publisher` setting.")
-        if "cloud_app" in literal_pubs and (has_standalone or has_legacy_reusable):
-            return _chk(STATUS_FAIL, f"{slug} sets gate.publisher=cloud_app while an Actions gate workflow without cloud deferral is still active", {"gate_publisher": "cloud_app", "publisher_source": "workflow_input", "standalone_actions_gate_active": has_standalone, "legacy_reusable_gate_active": has_legacy_reusable, "owner_action": True, "owner_action_kind": "standalone_gate_conflict"}, "Upgrade to `code-mower-gate-reusable.yml@v1.14.0+` (which honors `gate.publisher: cloud_app`) or remove `.github/workflows/code-mower-gate.yml`.")
-    if not dynamic_pub and not unreadable_workflows and not unknown_gate_publisher:
+    if not unknown_gate_publisher:
         try:
             fallback_pub, fallback_src = None, "workflow_input"
-            if not caller_pubs or None in caller_pubs:
+            if (not known_pubs or None in known_pubs) and (not unreadable_workflows or None in known_pubs or has_standalone or has_legacy_reusable):
                 var_payload, var_detail = _github_api_json(gh_path, f"repos/{slug}/actions/variables/CODE_MOWER_GATE_PUBLISHER", http_timeout=http_timeout)
                 if var_payload is None and var_detail.get("http_status") != 404:
                     unreadable_var = var_detail
@@ -296,15 +289,21 @@ def check_gate_dual_writer(
                     fallback_pub, fallback_src = code_mower_config.parse_gate_publisher(raw_var, field_name="CODE_MOWER_GATE_PUBLISHER"), "repo_variable"
                 else:
                     fallback_pub, fallback_src = code_mower_config.gate_publisher_from_config(config), ("config" if isinstance(config, Mapping) and isinstance(config.get("gate"), Mapping) and "publisher" in config["gate"] else "default")
-            resolved_pubs = {code_mower_config.parse_gate_publisher(p, field_name="gate_publisher") if p is not None else fallback_pub for p in caller_pubs} if unreadable_var is None else set()
+            resolved_pubs = {
+                code_mower_config.parse_gate_publisher(p, field_name="gate_publisher") if p is not None else fallback_pub
+                for p in known_pubs
+                if (p is None and unreadable_var is None and fallback_pub is not None) or (p is not None and "${{" not in p)
+            }
         except ValueError as exc:
             return _chk(STATUS_FAIL, f"{slug} has invalid gate publisher configuration: {exc}", {"owner_action": True}, "Set `gate.publisher` (or `CODE_MOWER_GATE_PUBLISHER`) to `actions` or `cloud_app`.")
-        if unreadable_var is None:
-            if len(resolved_pubs) > 1:
-                return _chk(STATUS_FAIL, f"{slug} has conflicting gate_publisher settings across reusable gate workflows", {"publisher_source": "workflow_input", "owner_action": True, "owner_action_kind": "gate_publisher_conflict"}, "Ensure all reusable gate callers resolve to the same `gate_publisher` setting.")
-            gate_publisher, publisher_source = (next(iter(resolved_pubs)) if resolved_pubs else str(fallback_pub)), ("workflow_input" if caller_pubs and None not in caller_pubs else fallback_src)
-            if gate_publisher == "cloud_app" and (has_standalone or has_legacy_reusable):
-                return _chk(STATUS_FAIL, f"{slug} sets gate.publisher=cloud_app while an Actions gate workflow without cloud deferral is still active", {"gate_publisher": "cloud_app", "publisher_source": publisher_source, "standalone_actions_gate_active": has_standalone, "legacy_reusable_gate_active": has_legacy_reusable, "owner_action": True, "owner_action_kind": "standalone_gate_conflict"}, "Upgrade to `code-mower-gate-reusable.yml@v1.14.0+` (which honors `gate.publisher: cloud_app`) or remove `.github/workflows/code-mower-gate.yml`.")
+        if len(resolved_pubs) > 1:
+            return _chk(STATUS_FAIL, f"{slug} has conflicting gate_publisher settings across reusable gate workflows", {"publisher_source": "workflow_input", "owner_action": True, "owner_action_kind": "gate_publisher_conflict"}, "Ensure all reusable gate callers resolve to the same `gate_publisher` setting.")
+        eff_known_pub = next(iter(resolved_pubs)) if resolved_pubs else (str(fallback_pub) if (unreadable_var is None and fallback_pub is not None and not dynamic_pub) else None)
+        eff_known_src = "workflow_input" if (known_pubs and None not in known_pubs and not dynamic_pub) else fallback_src
+        if eff_known_pub == "cloud_app" and (has_standalone or has_legacy_reusable):
+            return _chk(STATUS_FAIL, f"{slug} sets gate.publisher=cloud_app while an Actions gate workflow without cloud deferral is still active", {"gate_publisher": "cloud_app", "publisher_source": eff_known_src, "standalone_actions_gate_active": has_standalone, "legacy_reusable_gate_active": has_legacy_reusable, "owner_action": True, "owner_action_kind": "standalone_gate_conflict"}, "Upgrade to `code-mower-gate-reusable.yml@v1.14.0+` (which honors `gate.publisher: cloud_app`) or remove `.github/workflows/code-mower-gate.yml`.")
+        if not dynamic_pub and not unreadable_workflows and unreadable_var is None:
+            gate_publisher, publisher_source = eff_known_pub, eff_known_src
     pulls, pulls_detail = _github_api_list(gh_path, f"repos/{slug}/pulls?state=open&sort=updated&direction=desc&per_page=5", http_timeout=http_timeout)
     if pulls is None:
         return _chk(STATUS_WARN, f"could not list pull requests to inspect {gate_context} commit statuses for {slug}", {"gate_publisher": gate_publisher, **pulls_detail}, f"Verify the active GitHub token can read pull requests and commit statuses for `{slug}`.")

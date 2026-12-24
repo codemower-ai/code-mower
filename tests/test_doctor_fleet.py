@@ -1057,6 +1057,8 @@ class DoctorFleetTests(unittest.TestCase):
             'grep foo <<< "code-mower codex-audit --pr 1"',
             "bash -c 'cat' <<< 'code-mower codex-audit --pr 1'",
             "bash script.sh <<< 'code-mower codex-audit --pr 1'",
+            "bash 3<<< 'code-mower codex-audit --pr 1'",
+            "cat 3<<< 'code-mower codex-audit --pr 1' | bash",
             "echo ok <<< 'code-mower codex-audit --pr 1' | bash",
             "cat file.txt <<< 'code-mower codex-audit --pr 1' | bash",
             "cat <<< 'code-mower codex-audit --pr 1' | grep foo",
