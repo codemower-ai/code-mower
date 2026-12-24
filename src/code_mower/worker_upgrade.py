@@ -242,6 +242,7 @@ def wait_worker_converged(
             return False
     anchors = [v for v in (baseline.get(target_id), baseline.get(clean_old_wid)) if v is not None]
     min_seen: float | None = max(anchors) if anchors else None
+    max_old_seen: float | None = baseline.get(clean_old_wid)
     rotated = target_id != clean_old_wid
     saw_blocked = True
     deadline = float(monotonic()) + valid_timeout
@@ -255,13 +256,18 @@ def wait_worker_converged(
                 return False
             if isinstance(st, Mapping):
                 all_rows = [w for w in (st.get("workers") or ()) if isinstance(w, Mapping)]
-                online = [w for w in all_rows if _is_online_row(w)]
                 old_rows = [w for w in all_rows if rotated and w.get("worker_id") == clean_old_wid]
                 for old_row in old_rows:
                     if (old_seen := _finite_float(old_row.get("last_seen_at"))) is not None:
                         min_seen = old_seen if min_seen is None else max(min_seen, old_seen)
-                old_alive = bool(rotated and (not old_rows or any(not _is_confirmed_offline(w) for w in old_rows)))
-                target_row = next((w for w in online if w.get("worker_id") == target_id), None)
+                        max_old_seen = old_seen if max_old_seen is None else max(max_old_seen, old_seen)
+                old_alive = bool(rotated and (not old_rows or any(not (_is_confirmed_offline(w) and (os_v := _finite_float(w.get("last_seen_at"))) is not None and (max_old_seen is None or os_v >= max_old_seen)) for w in old_rows)))
+                target_rows = [w for w in all_rows if w.get("worker_id") == target_id]
+                target_row = next((w for w in target_rows if _is_online_row(w)), None)
+                target_not_online = bool(target_rows) and any(not _is_online_row(w) for w in target_rows)
+                for tr in target_rows:
+                    if not _is_online_row(tr) and (tr_seen := _finite_float(tr.get("last_seen_at"))) is not None:
+                        min_seen = tr_seen if min_seen is None else max(min_seen, tr_seen)
                 seen = _finite_float(target_row.get("last_seen_at")) if target_row is not None else None
                 markers = worker_drain._drain_markers(st.get("draining_workers"))
                 is_draining = (
@@ -273,7 +279,7 @@ def wait_worker_converged(
                     or (target_row is not None and target_row.get("draining") is not False)
                 )
                 ver_mismatch = target_row is not None and not _ver_matches(target_row, target_version)
-                if old_alive or is_draining or ver_mismatch:
+                if old_alive or is_draining or ver_mismatch or target_not_online:
                     saw_blocked = True
                     if seen is not None:
                         min_seen = seen if min_seen is None else max(min_seen, seen)

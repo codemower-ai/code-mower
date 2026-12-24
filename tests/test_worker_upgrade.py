@@ -91,22 +91,24 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
     def test_convergence_requires_fresh_post_offline_non_draining_heartbeat_and_blocks_collisions(self) -> None:
         # 1. Rotated worker_id waits for old_wid confirmed offline AND drain cleared AND valid target heartbeat barrier before accepting strictly newer heartbeat.
         snaps = [
-            _status_snap([_wrow("mac-1", "3.1.0", 90.0)]),  # old still online
-            _status_snap([_wrow("mac-1", "3.1.0", 90.0, stale=False, status="unknown"), _wrow("mac-2", "3.2.0", 120.0)]),  # ambiguous old_wid liveness fails closed
-            _status_snap([_wrow("mac-1", "3.1.0", 90.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 130.0, draining=True, drained=True)]),  # draining records min_seen=130.0
-            _status_snap([_wrow("mac-1", "3.1.0", 90.0, stale=True, status="stale")]),  # target_row absent -> barrier MUST NOT clear yet!
-            _status_snap([_wrow("mac-1", "3.1.0", 90.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 135.0, draining=False)]),  # valid heartbeat clears barrier & snapshots min_seen=135.0
-            _status_snap([_wrow("mac-1", "3.1.0", 90.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 140.0, draining=False)]),  # strictly fresher AFTER barrier cleared!
+            _status_snap([_wrow("mac-1", "3.1.0", 95.0)]),  # old still online at 95.0 (max_old_seen=95.0)
+            _status_snap([_wrow("mac-1", "3.1.0", 90.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 120.0)]),  # regressing offline timestamp 90 < 95 fails closed!
+            _status_snap([_wrow("mac-1", "3.1.0", 95.0, stale=False, status="unknown"), _wrow("mac-2", "3.2.0", 120.0)]),  # ambiguous old_wid liveness fails closed
+            _status_snap([_wrow("mac-1", "3.1.0", 95.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 130.0, draining=True, drained=True)]),  # draining records min_seen=130.0
+            _status_snap([_wrow("mac-1", "3.1.0", 95.0, stale=True, status="stale")]),  # target_row absent -> barrier MUST NOT clear yet!
+            _status_snap([_wrow("mac-1", "3.1.0", 95.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 135.0, draining=False)]),  # valid heartbeat clears barrier & snapshots min_seen=135.0
+            _status_snap([_wrow("mac-1", "3.1.0", 95.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 140.0, draining=False)]),  # strictly fresher AFTER barrier cleared!
         ]
         now = [0.0]
         ok = worker_upgrade.wait_worker_converged(lambda *_a, **_kw: snaps.pop(0), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-2", target_version="3.2.0", pre_upgrade_seen={"mac-1": 90.0}, pre_upgrade_online={"mac-1"}, timeout_seconds=20.0, sleep=lambda s: now.__setitem__(0, now[0] + s), monotonic=lambda: now[0])
         self.assertEqual((ok, snaps), (True, []))
         self.assertGreaterEqual(worker_upgrade.DEFAULT_WORKER_SETTLE_TIMEOUT_SECONDS, 180.0)
 
-        # Ambiguous, omitted, or invalid-timestamp old_wid record never converges on rotated worker IDs.
+        # Ambiguous, omitted, invalid-timestamp, or regressing-timestamp old_wid never converges on rotated worker IDs.
         for bad_old_rows in (
             [{"worker_id": "mac-1", "version": "3.1.0", "last_seen_at": 90.0, "stale": None, "status": "unknown"}],
             [{"worker_id": "mac-1", "version": "3.1.0", "last_seen_at": float("nan"), "stale": True, "status": "stale"}],
+            [{"worker_id": "mac-1", "version": "3.1.0", "last_seen_at": 85.0, "stale": True, "status": "stale"}],  # 85.0 < baseline 90.0
             [],
         ):
             amb_now, amb_seen = [0.0], [140.0]
@@ -123,16 +125,17 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         self.assertTrue(worker_upgrade.wait_worker_converged(lambda *_a, **_kw: mk_snaps.pop(0), GATE_URL, SECRET_TOKEN, wid="mac-1", old_wid="mac-1", expected_wid="mac-1", target_version="3.2.0", pre_upgrade_seen={"mac-1": 100.0}, timeout_seconds=15.0, sleep=lambda s: mk_now.__setitem__(0, mk_now[0] + s), monotonic=lambda: mk_now[0]))
         self.assertEqual(mk_snaps, [])
 
-        # Same-ID convergence advances min_seen across version mismatches, rejecting regressing timestamps, and succeeds strictly after target_version barrier.
-        same_snaps = [
-            _status_snap([_wrow("mac-1", "3.1.0", 115.0)]),  # wrong version advances min_seen=115.0 and keeps barrier blocked
-            _status_snap([_wrow("mac-1", "3.2.0", 110.0)]),  # regressing timestamp clears barrier at 115.0 (max(115, 110))
-            _status_snap([_wrow("mac-1", "3.2.0", 114.0)]),  # still <= 115.0 -> rejected!
-            _status_snap([_wrow("mac-1", "3.2.0", 120.0)]),  # strictly > 115.0 -> converges!
-        ]
-        same_now = [0.0]
-        self.assertTrue(worker_upgrade.wait_worker_converged(lambda *_a, **_kw: same_snaps.pop(0), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-1", target_version="3.2.0", pre_upgrade_seen={"mac-1": 100.0}, timeout_seconds=15.0, sleep=lambda s: same_now.__setitem__(0, same_now[0] + s), monotonic=lambda: same_now[0]))
-        self.assertEqual(same_snaps, [])
+        # Same-ID convergence advances min_seen independently on version mismatches AND on non-online target rows, rejecting regressing timestamps.
+        for block_row in (_wrow("mac-1", "3.1.0", 115.0), _wrow("mac-1", "3.2.0", 115.0, stale=True, status="stale")):
+            same_snaps = [
+                _status_snap([block_row]),  # wrong version OR non-online target advances min_seen=115.0 and holds barrier
+                _status_snap([_wrow("mac-1", "3.2.0", 110.0)]),  # regressing timestamp clears barrier at 115.0 (max(115, 110))
+                _status_snap([_wrow("mac-1", "3.2.0", 114.0)]),  # still <= 115.0 -> rejected!
+                _status_snap([_wrow("mac-1", "3.2.0", 120.0)]),  # strictly > 115.0 -> converges!
+            ]
+            same_now = [0.0]
+            self.assertTrue(worker_upgrade.wait_worker_converged(lambda *_a, _s=same_snaps, **_kw: _s.pop(0), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-1", target_version="3.2.0", pre_upgrade_seen={"mac-1": 100.0}, timeout_seconds=15.0, sleep=lambda s, _n=same_now: _n.__setitem__(0, _n[0] + s), monotonic=lambda _n=same_now: _n[0]))
+            self.assertEqual(same_snaps, [])
 
         # 2. Pre-loop guards (missing same-ID baseline, missing pre_upgrade_online, active collision) fail closed BEFORE polling; heartbeat <= old_wid fails across multiple increasing polls; stale historical ID allowed once fresher.
         fail_poll = lambda *_a, **_kw: self.fail("must fail closed before polling")  # noqa: E731
