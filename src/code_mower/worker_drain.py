@@ -184,8 +184,8 @@ def fetch_worker_status(
     """Fetch and validate GET /worker/status."""
     resp = _control_plane_request(control_plane_url, token, method="GET", endpoint="/worker/status", timeout_seconds=timeout_seconds, allow_insecure_localhost=allow_insecure_localhost, opener=opener)
     if (
-        resp.get("schema") != WORKER_STATUS_SCHEMA or not isinstance(resp.get("workers"), list)
-        or not isinstance(resp.get("draining_workers"), list) or type(resp.get("draining")) is not bool
+        resp.get("schema") != WORKER_STATUS_SCHEMA or _parse_workers(resp.get("workers")) is None
+        or _drain_markers(resp.get("draining_workers")) is None or type(resp.get("draining")) is not bool
         or type(resp.get("global_draining")) is not bool or _non_neg_int(resp.get("in_flight_jobs")) is None
         or type(resp.get("drained")) is not bool
     ):
@@ -193,26 +193,31 @@ def fetch_worker_status(
     return resp
 
 
-def _drain_markers(raw: Any) -> dict[str, Mapping[str, Any]] | None:
+def _drain_markers(raw: Any) -> dict[str, tuple[str, str, float]] | None:
     if not isinstance(raw, list):
         return None
-    out: dict[str, Mapping[str, Any]] = {}
+    out: dict[str, tuple[str, str, float]] = {}
     for item in raw:
-        if not isinstance(item, Mapping) or not isinstance(mid := item.get("worker_id"), str) or mid in out:
+        if not isinstance(item, Mapping):
             return None
-        out[mid] = item
+        try:
+            mid = _validate_worker_id(item.get("worker_id"))
+            reason = _validate_text(item.get("reason"), name="reason", max_len=MAX_REASON_LEN)
+            by = _validate_text(item.get("requested_by"), name="requested_by", max_len=MAX_REQUESTED_BY_LEN)
+            at = _validate_timeout(item.get("requested_at"), "requested_at", allow_zero=True)
+        except WorkerDrainError:
+            return None
+        if mid in out:
+            return None
+        out[mid] = (reason, by, at)
     return out
 
 
-def _marker_matches(marker: Mapping[str, Any], expected: Mapping[str, Any]) -> bool:
-    try:
-        m_at = _validate_timeout(marker.get("requested_at"), "requested_at", allow_zero=True)
-    except WorkerDrainError:
-        return False
+def _marker_matches(marker: tuple[str, str, float], expected: Mapping[str, Any]) -> bool:
     return (
-        marker.get("reason") == expected["reason"]
-        and marker.get("requested_by") == expected["requested_by"]
-        and math.isclose(m_at, expected["requested_at"], rel_tol=0.0, abs_tol=1e-6)
+        marker[0] == expected["reason"]
+        and marker[1] == expected["requested_by"]
+        and math.isclose(marker[2], expected["requested_at"], rel_tol=0.0, abs_tol=1e-6)
     )
 
 
@@ -221,7 +226,7 @@ def _parse_workers(raw: Any) -> dict[str, tuple[int, bool, bool]] | None:
         return None
     out: dict[str, tuple[int, bool, bool]] = {}
     for item in raw:
-        if not isinstance(item, Mapping) or not isinstance(wid := item.get("worker_id"), str) or not wid or wid in out:
+        if not isinstance(item, Mapping) or not isinstance(wid := item.get("worker_id"), str) or worker._WORKER_ID_RE.fullmatch(wid) is None or ".." in wid or wid in out:
             return None
         inf, dr, dn = _non_neg_int(item.get("in_flight_jobs")), item.get("draining"), item.get("drained")
         if inf is None or type(dr) is not bool or type(dn) is not bool:
@@ -283,21 +288,19 @@ def drain_and_wait(
     while True:
         if (rem := deadline - float(monotonic())) <= 0:
             raise _timeout_err()
-        sleep(min(poll_interval, rem))
-        if (rem_after := deadline - float(monotonic())) <= 0:
-            raise _timeout_err()
-        status = fetch_worker_status(control_plane_url, token, timeout_seconds=min(req_timeout, rem_after), allow_insecure_localhost=allow_insecure_localhost, opener=opener)
+        status = fetch_worker_status(control_plane_url, token, timeout_seconds=min(req_timeout, rem), allow_insecure_localhost=allow_insecure_localhost, opener=opener)
         polls += 1
         is_drained, remaining = is_target_drained(status, worker_id=wid)
         if (now_after := float(monotonic())) > deadline:
             raise _timeout_err()
         markers = _drain_markers(status.get("draining_workers"))
-        if markers is None:
-            raise WorkerDrainError("control-plane GET /worker/status returned invalid draining_workers")
-        if wid not in markers or not _marker_matches(markers[wid], drain_resp):
+        if markers is None or wid not in markers or not _marker_matches(markers[wid], drain_resp):
             raise WorkerDrainError(f"worker drain ({wid}) was cleared or replaced before draining completed; {remaining} in-flight job(s) remaining")
         if is_drained:
             return {**base, "drained": True, "in_flight_jobs": 0, "waited": True, "polls": polls, "elapsed_seconds": round(max(0.0, now_after - started), 3)}
+        if (rem_sleep := deadline - float(monotonic())) <= 0:
+            raise _timeout_err()
+        sleep(min(poll_interval, rem_sleep))
 
 
 def resolve_drain_connection(

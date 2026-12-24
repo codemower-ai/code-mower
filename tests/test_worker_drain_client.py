@@ -73,12 +73,21 @@ class WorkerDrainClientTests(unittest.TestCase):
         now, sleeps = [10.0], []
         opener = _StubOpener([_drain_resp(in_flight=2), _FakeResp(_status(in_flight=1, drained=False)), _FakeResp(_status(in_flight=0, drained=True))])
         res = worker_drain.drain_and_wait(BASE_URL, TOKEN, timeout_seconds=10.0, poll_interval_seconds=2.5, opener=opener, sleep=lambda s: (sleeps.append(s), now.__setitem__(0, now[0] + s)), monotonic=lambda: now[0])
-        self.assertEqual((res["drained"], res["in_flight_jobs"], res["waited"], res["polls"], res["elapsed_seconds"], sleeps), (True, 0, True, 2, 5.0, [2.5, 2.5]))
+        self.assertEqual((res["drained"], res["in_flight_jobs"], res["waited"], res["polls"], res["elapsed_seconds"], sleeps), (True, 0, True, 2, 2.5, [2.5]))
+
+        # Short timeout (< poll_interval) still performs a status poll within remaining budget
+        short_opener = _StubOpener([_drain_resp(in_flight=1), _FakeResp(_status(in_flight=0, drained=True))])
+        short_res = worker_drain.drain_and_wait(BASE_URL, TOKEN, timeout_seconds=0.5, poll_interval_seconds=2.0, opener=short_opener, sleep=lambda _s: self.fail("should not sleep"), monotonic=lambda: 0.0)
+        self.assertEqual((short_res["drained"], short_res["polls"], short_opener.requests[1][1]), (True, 1, 0.5))
 
         now2, sleeps2 = [0.0], []
         with self.assertRaisesRegex(worker_drain.WorkerDrainError, r"timed out.*2 in-flight"):
-            worker_drain.drain_and_wait(BASE_URL, TOKEN, timeout_seconds=3.0, poll_interval_seconds=2.0, opener=_StubOpener([_drain_resp(in_flight=3), _FakeResp(_status(in_flight=2, drained=False))]), sleep=lambda s: (sleeps2.append(s), now2.__setitem__(0, now2[0] + s)), monotonic=lambda: now2[0])
+            worker_drain.drain_and_wait(BASE_URL, TOKEN, timeout_seconds=3.0, poll_interval_seconds=2.0, opener=_StubOpener([_drain_resp(in_flight=3), _FakeResp(_status(in_flight=2, drained=False)), _FakeResp(_status(in_flight=2, drained=False))]), sleep=lambda s: (sleeps2.append(s), now2.__setitem__(0, now2[0] + s)), monotonic=lambda: now2[0])
         self.assertEqual(sleeps2, [2.0, 1.0])
+
+        # Malformed worker record during polling is rejected immediately by fetch_worker_status
+        bad_status = _status(in_flight=0, drained=True, workers=[{"worker_id": "w1"}])
+        self.assertRaisesRegex(worker_drain.WorkerDrainError, "invalid response payload", worker_drain.drain_and_wait, BASE_URL, TOKEN, timeout_seconds=5.0, opener=_StubOpener([_drain_resp(in_flight=1), _FakeResp(bad_status)]), monotonic=lambda: 0.0)
 
         # Cleared, replaced by another actor, or per-worker marker lost under global '*' all fail closed
         for wid, status_obj in (
