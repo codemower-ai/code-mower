@@ -2811,8 +2811,9 @@ class Reconciler:
         stale_version = is_auto and stored_ver != policy_parity.POLICY_PROJECTION_VERSION
         if is_auto:
             if slug in self._pinned_policy_repos or not self._is_policy_auto_read_enabled() or not self._auto_read_privacy_ok(repo_private): return None  # noqa: E701
-            if stored_ver is None or (stale_version and require_current_version): return None  # noqa: E701
-            if self._is_auto_read_expired(float(stored["updated_at"])) or (default_branch and stored_tag != self._branch_tag(default_branch)):
+            if stale_version and require_current_version: return None  # noqa: E701
+            branch_mismatch = bool(default_branch) and stored_tag != self._branch_tag(default_branch) and (not stale_version or bool(stored_tag))
+            if self._is_auto_read_expired(float(stored["updated_at"])) or branch_mismatch:
                 if not stale_version: self._evict_store_policy_locked(slug, auto_read_only=True)  # noqa: E701
                 return None
         parsed = policy_parity.parse_repo_policy_projection(stored["policy"])
@@ -2827,10 +2828,10 @@ class Reconciler:
         return parsed
     def get_repo_policy(self, repo: str) -> policy_parity.RepoPolicy | None:
         slug, known_meta = normalize_repo_slug(repo), getattr(self._client, "_known_repo_meta", None)
-        repo_private = known_meta(slug)[1] if callable(known_meta) else None
+        known_branch, repo_private = known_meta(slug) if callable(known_meta) else (None, None)
         with self._policy_lock:
             if slug in self._repo_policies: return None if (slug not in self._pinned_policy_repos and not self._auto_read_privacy_ok(repo_private)) else self._repo_policies[slug]  # noqa: E701
-            return self._load_policy_from_store_locked(slug, fail_closed=False, repo_private=repo_private, require_current_version=False)
+            return self._load_policy_from_store_locked(slug, fail_closed=False, default_branch=known_branch or "", repo_private=repo_private, require_current_version=False)
     def set_repo_policy(self, repo: str, policy: policy_parity.RepoPolicy) -> None:
         if not isinstance(policy, policy_parity.RepoPolicy) or policy.policy_error is not None: raise ValueError("policy must be a valid RepoPolicy without policy_error")  # noqa: E701
         slug = self._client.allowlist.assert_allowed(repo)
@@ -3548,6 +3549,8 @@ class Reconciler:
                     self._workflow_meta_cache.popitem(last=False)
         return wf
     def _effective_publish_context(self, slug: str, publish_context: str | None, repo_policy: policy_parity.RepoPolicy | None) -> str | None:
+        if publish_context == GATE_STATUS_CONTEXT and repo_policy is not None and repo_policy.policy_error is not None:
+            repo_policy = self.get_repo_policy(slug)
         return (self._shadow_status_context if (self._shadow_status_context and ((rc := getattr(self._client, "_repo_status_contexts", None)) is None or rc.get(slug) == self._shadow_status_context)) else None) if (publish_context == GATE_STATUS_CONTEXT and repo_policy is not None and repo_policy.policy_error is None and repo_policy.gate_publisher_explicit and repo_policy.gate_publisher != "cloud_app") else publish_context
 
     def _resolve_repo_policy(self, slug: str, default_branch: str | None = None, *, repo_private: bool | None = None, halt_on_unauthorized: bool = True, allow_retry: bool = True) -> policy_parity.RepoPolicy | None:
@@ -4130,6 +4133,8 @@ class Reconciler:
                     except _FATAL_AUTH_ERRORS:
                         raise
                     except (GitHubAPIError, GitHubAppAuthError) as exc:
+                        if not effective_dry_run:
+                            publish_context = self._effective_publish_context(slug, self.publish_context_for_repo(slug), self.get_repo_policy(slug))
                         # Fail closed: invalidate any stale code-mower/gate 'success' standing
                         # on expected_lock_head before returning status="error".
                         err_label = _transient_error_label(exc)

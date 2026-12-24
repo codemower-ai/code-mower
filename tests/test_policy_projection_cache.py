@@ -6,7 +6,7 @@ from unittest import mock
 
 from code_mower.github_app import GATE_STATUS_CONTEXT, GitHubAPIError, Reconciler, policy_parity, worker_api
 from code_mower.github_app.state_store import GateStateStore
-from tests.test_github_app_policy_auto_read import BLOB_1, POLICY_V1, POLICY_V2_A, REPO, _AutoReadServer, _make_client
+from tests.test_github_app_policy_auto_read import BLOB_1, POLICY_V1, POLICY_V2_A, REPO, SHA_A, _AutoReadServer, _make_client
 
 POLICY_WITH_FINDINGS = POLICY_V2_A + "publication:\n  include_structured_findings: true\n"
 POLICY_GH_ACTIONS = POLICY_V2_A.replace("gate_publisher: cloud_app", "gate_publisher: github_actions")
@@ -43,8 +43,6 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
                 worker_api.wire_state_store(rec, store, None)
                 self.assertNotIn(REPO, rec._repo_policies, stale_actor)
                 self.assertNotIn(REPO, rec._pinned_policy_repos, stale_actor)
-                if stale_actor == "github_api_auto_read:bad":
-                    self.assertIsNone(rec.get_repo_policy(REPO))
                 resolved = rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True)
                 assert resolved is not None and resolved.policy_error is None
                 row = store.get_repo_policy(REPO)
@@ -65,6 +63,37 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
             pre = rec.get_repo_policy(REPO)
             assert pre is not None
             self.assertEqual((pre.gate_publisher, REPO in rec._repo_policies, rec._effective_publish_context(REPO, GATE_STATUS_CONTEXT, pre), worker_api._can_publish_verdict(rec, REPO)), ("actions", False, None, False))
+            # Malformed auto-read tags must also preserve publication guards read-only while still refreshing on resolve.
+            store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_GH_ACTIONS), updated_by="github_api_auto_read:bad", now=server.clock())
+            pre_bad = rec.get_repo_policy(REPO)
+            assert pre_bad is not None
+            self.assertEqual((pre_bad.gate_publisher, REPO in rec._repo_policies, worker_api._can_publish_verdict(rec, REPO)), ("actions", False, False))
+            # Refresh failures (403 policy_error and 503 exception, including public-only before repo_private is cached) must preserve gate_publisher guard.
+            server.set_pr(REPO, 9, head_sha=SHA_A, labels=("builder:antigravity",), repo_private=False)
+            for status_code, body in ((403, {"message": "Forbidden"}), (503, {"message": "Service Unavailable"})):
+                server.files_by_key[(REPO, ".code-mower/policy.yml", "main")] = (status_code, body)
+                server.posted_statuses.clear()
+                store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_GH_ACTIONS), updated_by=v1_actor, now=server.clock())
+                cli_pub = _make_client(server, allow_auto=True, allow_private=False)
+                rec_fail = Reconciler(cli_pub, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=3600.0)
+                self.assertEqual(rec_fail.publish_context_for_repo(REPO), GATE_STATUS_CONTEXT)
+                res = rec_fail.reconcile_pr(REPO, 9)
+                self.assertEqual((res.publish_result, server.posted_statuses), (None, []), status_code)
+            # Stale projection from a different default branch must not suppress gate invalidation.
+            cli_other_br = _make_client(server, allow_private=True, default_branches={REPO: "release"})
+            self.assertIsNone(Reconciler(cli_other_br, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=3600.0).get_repo_policy(REPO))
+            # A successful refresh to cloud_app must take effect even if later snapshot collection fails.
+            server.posted_statuses.clear()
+            server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_WITH_FINDINGS, sha=BLOB_1)
+            store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_GH_ACTIONS), updated_by=v1_actor, now=server.clock())
+            rec_mid = Reconciler(cli, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=3600.0)
+            with mock.patch.object(cli, "list_pull_reviews", side_effect=GitHubAPIError(503, "GET", "/reviews", "down")):
+                rec_mid._owner_logins = ("repo-owner",)
+                res_mid = rec_mid.reconcile_pr(REPO, 9)
+            self.assertEqual((res_mid.status, len(server.posted_statuses)), ("error", 1))
+            server.content_calls.clear()
+            server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_WITH_FINDINGS, sha=BLOB_1)
+            store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_GH_ACTIONS), updated_by=v1_actor, now=server.clock())
             orig_list = store.list_repo_policies
             def _race_list() -> dict[str, dict[str, object]]:
                 rows = orig_list()
