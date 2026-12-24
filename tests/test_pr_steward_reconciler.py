@@ -85,9 +85,9 @@ class PrStewardReconcilerTests(unittest.TestCase):
         pol = policy_parity.RepoPolicy(steward_auto_update_branch=True, steward_surface_ci_failures=True, pr_ops_config={"builder_identity": {"fix_round_mentions": {"cursor": "@cursor"}}})
         with GateStateStore(":memory:", clock=srv.clock) as store:
             rec = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
-            srv.setup_pr(11, head_sha=SHA_A, checks=[{"name": "ci/unit", "head_sha": SHA_A, "status": "completed", "conclusion": "failure", "html_url": "https://github.com/acme/widget/actions/runs/77", "app": {"slug": "github-actions"}}])
+            srv.setup_pr(11, head_sha=SHA_A, checks=[{"name": "ci/unit", "head_sha": SHA_A, "status": "completed", "conclusion": "failure", "html_url": "https://evil.example/run", "details_url": "https://github.com/acme/widget/actions/runs/77", "app": {"slug": "github-actions"}}])
             rec.reconcile_pr(REPO, 11); rec.reconcile_pr(REPO, 11)  # Idempotent on same SHA.  # noqa: E702
-            self.assertEqual((len(srv.update_calls), len(srv.posted_comments), len(srv.patched_comments), "@cursor" in srv.posted_comments[0][1]), (1, 1, 0, True))
+            self.assertEqual((len(srv.update_calls), len(srv.posted_comments), len(srv.patched_comments), "@cursor" in srv.posted_comments[0][1], "actions/runs/77" in srv.posted_comments[0][1]), (1, 1, 0, True, True))
             for sha in (SHA_B, SHA_C):
                 srv.setup_pr(11, head_sha=sha, checks=[{"name": "ci/unit", "head_sha": sha, "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}}])
                 rec.reconcile_pr(REPO, 11)
@@ -95,7 +95,7 @@ class PrStewardReconcilerTests(unittest.TestCase):
             rec_restarted = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
             srv.setup_pr(11, head_sha=SHA_D, checks=[{"name": "ci/unit", "head_sha": SHA_D, "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}}])
             rec_restarted.reconcile_pr(REPO, 11)
-            self.assertEqual((len(srv.update_calls), store.get_steward_branch_update(REPO, 11), "CI Green" in srv.patched_comments[-1][1]), (3, (3, SHA_C), True))
+            self.assertEqual((len(srv.update_calls), store.get_steward_branch_update(REPO, 11), "CI Green" in srv.patched_comments[-1][1]), (3, (3, frozenset({SHA_A, SHA_B, SHA_C})), True))
             # Protected path + missing rename source path fail closed; 422 counts against cap and suppresses retry.
             srv.setup_pr(12, head_sha=SHA_A, files=[{"filename": ".github/workflows/ci.yml", "status": "modified", "additions": 1, "deletions": 0}])
             srv.setup_pr(14, head_sha=SHA_A, files=[{"filename": "src/new.py", "status": "renamed", "additions": 1, "deletions": 0}])
@@ -103,15 +103,20 @@ class PrStewardReconcilerTests(unittest.TestCase):
             self.assertEqual(len(srv.update_calls), 3)
             srv.update_status = 422; srv.setup_pr(13, head_sha=SHA_A)  # noqa: E702
             rec_restarted.reconcile_pr(REPO, 13); rec_restarted.reconcile_pr(REPO, 13)  # noqa: E702
-            self.assertEqual((len(srv.update_calls), store.get_steward_branch_update(REPO, 13)), (4, (1, SHA_A)))
+            self.assertEqual((len(srv.update_calls), store.get_steward_branch_update(REPO, 13)), (4, (1, frozenset({SHA_A}))))
             # HTTP 429 rate-limited branch update does NOT burn cap or suppress retry!
             srv.update_status, srv.update_headers = 429, {"retry-after": "1"}
             srv.setup_pr(18, head_sha=SHA_A)
             rec_restarted.reconcile_pr(REPO, 18)
-            self.assertEqual((len(srv.update_calls), store.get_steward_branch_update(REPO, 18)), (5, (0, "")))
+            self.assertEqual((len(srv.update_calls), store.get_steward_branch_update(REPO, 18)), (5, (0, frozenset())))
             srv.clock.sleep(2.0); srv.update_status, srv.update_headers = 202, {}  # noqa: E702
             rec_restarted.reconcile_pr(REPO, 18)
-            self.assertEqual((len(srv.update_calls), store.get_steward_branch_update(REPO, 18)), (6, (1, SHA_A)))
+            self.assertEqual((len(srv.update_calls), store.get_steward_branch_update(REPO, 18)), (6, (1, frozenset({SHA_A}))))
+            # Independent per-head reservations: releasing SHA_A never collides with or drops concurrent SHA_B!
+            self.assertTrue(store.try_reserve_steward_branch_update(REPO, 25, head_sha=SHA_A, max_updates=3, now=srv.clock()))
+            self.assertTrue(store.try_reserve_steward_branch_update(REPO, 25, head_sha=SHA_B, max_updates=3, now=srv.clock()))
+            store.release_steward_branch_update(REPO, 25, head_sha=SHA_A)
+            self.assertEqual(store.get_steward_branch_update(REPO, 25), (1, frozenset({SHA_B})))
             # Live default branch drift blocks branch update (even when confirmed_pr had stale default_branch="main").
             srv.setup_pr(16, head_sha=SHA_A)
             stale_confirmed = json.loads(json.dumps(srv.prs[(REPO, 16)]))
@@ -151,7 +156,7 @@ class PrStewardReconcilerTests(unittest.TestCase):
             rec_drift._client.token_provider.mint_auto_merge_token = _mint_and_drift  # type: ignore[method-assign]
             snap23 = PullRequestSnapshot(repo=REPO, repo_id=101, pr_number=23, head_sha=SHA_A, state="open", draft=False, author="dev", labels=(), head_ref="cursor/steward-demo", base_ref="main", default_branch="main", updated_at="", changed_files=("src/app.py",), repo_policy=pol)
             rec_drift._reconcile_pr_steward(snap23, confirmed23, verdict=GateVerdict(repo=REPO, pr_number=23, head_sha=SHA_A, state="pending", description="p"), repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0)
-            self.assertEqual((len(srv.update_calls), store.get_steward_branch_update(REPO, 23)), (6, (0, "")))
+            self.assertEqual((len(srv.update_calls), store.get_steward_branch_update(REPO, 23)), (6, (0, frozenset())))
             # Automatic policy refresh disabling steward without bumping generation fails closed!
             srv.setup_pr(24, head_sha=SHA_A); confirmed24 = json.loads(json.dumps(srv.prs[(REPO, 24)]))  # noqa: E702
             rec_pol = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
@@ -159,6 +164,25 @@ class PrStewardReconcilerTests(unittest.TestCase):
             snap24 = PullRequestSnapshot(repo=REPO, repo_id=101, pr_number=24, head_sha=SHA_A, state="open", draft=False, author="dev", labels=(), head_ref="cursor/steward-demo", base_ref="main", default_branch="main", updated_at="", changed_files=("src/app.py",), check_runs=({"name": "ci/unit", "head_sha": SHA_A, "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}},), repo_policy=pol)
             rec_pol._reconcile_pr_steward(snap24, confirmed24, verdict=GateVerdict(repo=REPO, pr_number=24, head_sha=SHA_A, state="failure", description="f", reasons=("ci_failed",)), repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0)
             self.assertEqual((len(srv.update_calls), len(srv.posted_comments)), (6, before_c))
+            # Cross-worker CI comment claim + CAS prevent duplicates AND stale same-head overwrites; non-default base / no-store fail closed!
+            srv.setup_pr(26, head_sha=SHA_A, checks=[{"name": "ci/unit", "head_sha": SHA_A, "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}}])
+            tok26, _ = store.claim_steward_ci_comment(REPO, 26, now=srv.clock())
+            self.assertIsNotNone(tok26)
+            rec_restarted.reconcile_pr(REPO, 26)  # Active claim held by another worker -> skips POST!
+            self.assertEqual(len(srv.posted_comments), before_c)
+            store.finish_steward_ci_comment(REPO, 26, tok26 or "")
+            rec_restarted.reconcile_pr(REPO, 26)  # Claim released -> posts once!
+            self.assertEqual(len(srv.posted_comments), before_c + 1)
+            snap26_stale = PullRequestSnapshot(repo=REPO, repo_id=101, pr_number=26, head_sha=SHA_A, state="open", draft=False, author="dev", labels=("builder:cursor",), head_ref="cursor/steward-demo", base_ref="main", default_branch="main", updated_at="", changed_files=("src/app.py",), check_runs=({"name": "ci/lint", "head_sha": SHA_A, "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}},), comments=(), repo_policy=pol, app_bot_login="code-mower-app[bot]")
+            before_patch = len(srv.patched_comments)
+            rec_restarted._reconcile_pr_steward(snap26_stale, srv.prs[(REPO, 26)], verdict=GateVerdict(repo=REPO, pr_number=26, head_sha=SHA_A, state="failure", description="f", reasons=("ci_failed",)), repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0)
+            self.assertEqual((len(srv.posted_comments), len(srv.patched_comments)), (before_c + 1, before_patch))
+            before_u = len(srv.update_calls)
+            srv.setup_pr(27, head_sha=SHA_A); srv.prs[(REPO, 27)]["base"]["ref"] = "release/v1"  # Non-default base fails closed!  # noqa: E702
+            rec_restarted.reconcile_pr(REPO, 27)
+            srv.setup_pr(25, head_sha=SHA_A)
+            Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=None).reconcile_pr(REPO, 25)  # No durable store -> auto-update fails closed!
+            self.assertEqual(len(srv.update_calls), before_u)
 
 
 if __name__ == "__main__":

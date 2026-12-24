@@ -2364,7 +2364,7 @@ class Reconciler:
         self._workflow_meta_lock = threading.Lock()
         self._workflow_meta_cache: OrderedDict[tuple[str, int], tuple[Mapping[str, Any] | None, float | None]] = OrderedDict()
         self._steward_update_lock = threading.Lock()
-        self._steward_branch_updates: OrderedDict[tuple[str, int], tuple[int, str]] = OrderedDict()
+        self._steward_comment_inflight: set[tuple[str, int]] = set()
         with self._checkpoint_lock:
             self._prune_checkpoint_bounds_locked()
             if self._checkpoint.etags:
@@ -3716,7 +3716,7 @@ class Reconciler:
             hr = pr_obj["head"].get("repo") if isinstance(pr_obj.get("head"), Mapping) else None
             return not isinstance(hr, Mapping) or str(hr.get("full_name") or "").strip().lower() != slug or (snapshot.repo_id is not None and type(hr.get("id")) is int and hr["id"] != snapshot.repo_id)
         is_fork = _is_fork(confirmed_pr)
-        if auto_update and self._client.token_provider.config.allow_auto_merge is True and getattr(self._client, "allow_auto_merge", False) is True:
+        if auto_update and self._state_store is not None and self._client.token_provider.config.allow_auto_merge is True and getattr(self._client, "allow_auto_merge", False) is True:
             has_protected = True
             if snapshot.changed_files is not None and not snapshot.changed_files_incomplete:
                 norm_files = [e for raw in snapshot.changed_files if (e := _normalize_changed_file_entry(raw)) is not None]
@@ -3726,12 +3726,8 @@ class Reconciler:
                     try: has_protected = bool(policy_parity.cm_config.matched_protected_paths(paths, eff_prot))  # noqa: E701
                     except ValueError: has_protected = True  # noqa: E701
             store_ok = True
-            if self._state_store is not None:
-                try: recent_count, last_sha = self._state_store.get_steward_branch_update(slug, pr_number)  # noqa: E701
-                except (GateStateStoreError, sqlite3.Error): recent_count, last_sha, store_ok = 0, "", False  # noqa: E701
-            else:
-                with self._steward_update_lock:
-                    recent_count, last_sha = self._steward_branch_updates.get((slug, pr_number), (0, ""))
+            try: recent_count, seen_shas = self._state_store.get_steward_branch_update(slug, pr_number)  # noqa: E701
+            except (GateStateStoreError, sqlite3.Error): recent_count, seen_shas, store_ok = 0, frozenset(), False  # noqa: E701
             def _plan_for(pr_obj: Mapping[str, Any] | None, *, require_live_default: bool = False) -> steward.StewardBranchUpdatePlan:
                 if not isinstance(pr_obj, Mapping): return steward.StewardBranchUpdatePlan(False, "pr_not_open")  # noqa: E701
                 lh = pr_obj.get("head") if isinstance(pr_obj.get("head"), Mapping) else {}
@@ -3739,9 +3735,10 @@ class Reconciler:
                 lsha, lhref, lbref = str(lh.get("sha") or "").strip().lower(), str(lh.get("ref") or "").strip(), str(lb.get("ref") or "").strip()
                 live_def = str(lb["repo"].get("default_branch") or "").strip() if isinstance(lb.get("repo"), Mapping) else ""
                 snap_def = str(snapshot.default_branch or "").strip()
-                def_ok = (bool(live_def) and (not snap_def or live_def == snap_def)) if require_live_default else bool(live_def or snap_def)
+                exp_def = live_def if require_live_default else (live_def or snap_def)
+                def_ok = bool(exp_def) and (not require_live_default or not snap_def or live_def == snap_def)
                 base_sha_ok = not snapshot.base_sha or str(lb.get("sha") or "").strip().lower() == snapshot.base_sha
-                safe_refs = def_ok and bool(lhref and lbref) and lhref == snapshot.head_ref.strip() and lbref == snapshot.base_ref and base_sha_ok and lhref != lbref and lhref not in {live_def, snap_def}
+                safe_refs = def_ok and bool(lhref and lbref) and lhref == snapshot.head_ref.strip() and lbref == snapshot.base_ref and lbref == exp_def and base_sha_ok and lhref != lbref and lhref not in {live_def, snap_def}
                 return steward.plan_behind_base_update(
                     enabled=auto_update and _policy_current(), repo_mode=repo_mode,
                     is_open=(snapshot.state == "open" and str(pr_obj.get("state") or "").lower() == "open" and not bool(pr_obj.get("merged_at")) and lsha == head_sha and safe_refs),
@@ -3749,51 +3746,34 @@ class Reconciler:
                     mergeable=pr_obj.get("mergeable"), mergeable_state=pr_obj.get("mergeable_state"),
                     head_sha=lsha, has_protected_paths=has_protected, recent_update_count=recent_count,
                 )
-            if store_ok and last_sha != head_sha and _plan_for(confirmed_pr).should_update:
-                def _try_reserve(sha_val: str) -> bool:
-                    if self._state_store is not None:
-                        return self._state_store.try_reserve_steward_branch_update(slug, pr_number, head_sha=sha_val, max_updates=3, now=self._clock())
-                    with self._steward_update_lock:
-                        cur_c, cur_s = self._steward_branch_updates.get((slug, pr_number), (0, ""))
-                        if cur_c >= 3 or cur_s == sha_val: return False  # noqa: E701
-                        self._steward_branch_updates.pop((slug, pr_number), None)
-                        self._steward_branch_updates[(slug, pr_number)] = (cur_c + 1, sha_val)
-                        while len(self._steward_branch_updates) > self._max_checkpoint_pr_entries:
-                            self._steward_branch_updates.popitem(last=False)
-                        return True
-                def _release(sha_val: str, *, clear_sha_only: bool = False) -> None:
-                    if self._state_store is not None:
-                        self._state_store.release_steward_branch_update(slug, pr_number, head_sha=sha_val, clear_sha_only=clear_sha_only, now=self._clock())
-                        return
-                    with self._steward_update_lock:
-                        cur_c, cur_s = self._steward_branch_updates.get((slug, pr_number), (0, ""))
-                        if cur_s == sha_val:
-                            self._steward_branch_updates[(slug, pr_number)] = (cur_c if clear_sha_only else max(0, cur_c - 1), "")
+            if store_ok and head_sha not in seen_shas and _plan_for(confirmed_pr).should_update:
+                def _release(sha_val: str) -> None:
+                    try: self._state_store.release_steward_branch_update(slug, pr_number, head_sha=sha_val)  # noqa: E701
+                    except (GateStateStoreError, sqlite3.Error): pass  # noqa: E701
                 try:
                     live_plan = _plan_for(self._client.get_pull_request(slug, pr_number), require_live_default=True)
-                    if live_plan.should_update and live_plan.expected_head_sha and _policy_current() and _try_reserve(live_plan.expected_head_sha):
+                    if live_plan.should_update and live_plan.expected_head_sha and _policy_current() and self._state_store.try_reserve_steward_branch_update(slug, pr_number, head_sha=live_plan.expected_head_sha, max_updates=3, now=self._clock()):
                         update_attempted = False
                         try:
                             tok = self._client.token_provider.mint_auto_merge_token(slug)
                             post_plan = _plan_for(self._client.get_pull_request(slug, pr_number), require_live_default=True) if _policy_current() else steward.StewardBranchUpdatePlan(False, "policy_stale")
                             if not (post_plan.should_update and post_plan.expected_head_sha == live_plan.expected_head_sha and _policy_current()):
-                                _release(live_plan.expected_head_sha, clear_sha_only=False)
+                                _release(live_plan.expected_head_sha)
                             else:
                                 update_attempted = True
                                 self._client.update_pr_branch(slug, pr_number, expected_head_sha=live_plan.expected_head_sha, token_override=tok)
                                 branch_updated = True
                         except _FATAL_AUTH_ERRORS:
-                            _release(live_plan.expected_head_sha, clear_sha_only=False)
+                            _release(live_plan.expected_head_sha)
                             raise
                         except (RateLimitExceededError, GitHubAppRateLimitError):
-                            _release(live_plan.expected_head_sha, clear_sha_only=False)
+                            _release(live_plan.expected_head_sha)
                             raise
                         except GitHubAPIError as exc:
-                            if not update_attempted or exc.status == 429: _release(live_plan.expected_head_sha, clear_sha_only=False)  # noqa: E701
-                            elif exc.status >= 500: _release(live_plan.expected_head_sha, clear_sha_only=True)  # noqa: E701
+                            if not update_attempted or exc.status == 429: _release(live_plan.expected_head_sha)  # noqa: E701
                             raise
                         except (GitHubAppAuthError, PermissionProfileError, ValueError):
-                            _release(live_plan.expected_head_sha, clear_sha_only=False)
+                            _release(live_plan.expected_head_sha)
                             raise
                 except _FATAL_AUTH_ERRORS: raise  # noqa: E701
                 except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, GateStateStoreError, sqlite3.Error, ValueError) as exc:
@@ -3812,7 +3792,7 @@ class Reconciler:
                 continue
             status, conc = str(run.get("status") or "").lower(), str(run.get("conclusion") or "").lower()
             if status in NON_TERMINAL_CHECK_STATUSES or status != "completed": pending_ci = True  # noqa: E701
-            elif conc in FAILING_CHECK_CONCLUSIONS: failing.append({"name": name or "check", "conclusion": conc, "html_url": str(run.get("html_url") or run.get("details_url") or "")})  # noqa: E701
+            elif conc in FAILING_CHECK_CONCLUSIONS: failing.append({"name": name or "check", "conclusion": conc, "html_url": str(run.get("html_url") or ""), "details_url": str(run.get("details_url") or "")})  # noqa: E701
             elif conc in PASSING_CHECK_CONCLUSIONS and not (app_slug == "github-actions" and _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(name.lower()) is not None and run_id not in snapshot.verified_non_housekeeping_workflows): passing_ci = True  # noqa: E701
             elif conc not in PASSING_CHECK_CONCLUSIONS: pending_ci = True  # noqa: E701
         seen_ctx: set[str] = set()
@@ -3824,7 +3804,9 @@ class Reconciler:
             elif state == "success": passing_ci = True  # noqa: E701
             else: pending_ci = True  # noqa: E701
         bot = (snapshot.app_bot_login or self._client.status_creator_login or "").strip().lower()
-        existing = max(((cid, bt) for cm in snapshot.comments if bot and isinstance(cm, Mapping) and type(cid := cm.get("id")) is int and cid > 0 and isinstance(u := cm.get("user"), Mapping) and str(u.get("login") or "").strip().lower() == bot and str(u.get("type") or "").strip().lower() in {"", "bot"} and isinstance(bt := cm.get("body"), str) and bt.count("<!--") == 1 and bt.count("-->") == 1 and re.findall(r"<!--.*?-->", bt, re.S) == [steward.STEWARD_CI_COMMENT_MARKER]), default=None, key=lambda x: x[0])
+        def _find_steward_comment(items: Sequence[Mapping[str, Any]]) -> tuple[int, str] | None:
+            return max(((cid, bt) for cm in items if bot and isinstance(cm, Mapping) and type(cid := cm.get("id")) is int and cid > 0 and isinstance(u := cm.get("user"), Mapping) and str(u.get("login") or "").strip().lower() == bot and str(u.get("type") or "").strip().lower() in {"", "bot"} and isinstance(bt := cm.get("body"), str) and bt.count("<!--") == 1 and bt.count("-->") == 1 and re.findall(r"<!--.*?-->", bt, re.S) == [steward.STEWARD_CI_COMMENT_MARKER]), default=None, key=lambda x: x[0])
+        existing = _find_steward_comment(snapshot.comments)
         def _live_head_current() -> bool:
             if not _policy_current(): return False  # noqa: E701
             try: cur_pr = self._client.get_pull_request(slug, pr_number)  # noqa: E701
@@ -3833,33 +3815,54 @@ class Reconciler:
             return (_policy_current() and isinstance(cur_pr, Mapping) and str(cur_pr.get("state") or "").lower() == "open"
                     and not bool(cur_pr.get("draft")) and not _is_fork(cur_pr)
                     and isinstance(ch := cur_pr.get("head"), Mapping) and str(ch.get("sha") or "").strip().lower() == head_sha)
-        try:
-            if failing:
-                cfg = policy.pr_ops_config if isinstance(policy.pr_ops_config, Mapping) else {}
-                ident = cfg.get("builder_identity") if isinstance(cfg.get("builder_identity"), Mapping) else {}
-                raw_m = ident.get("fix_round_mentions") if isinstance(ident.get("fix_round_mentions"), Mapping) else None
-                eff_labels = resolved_labels if resolved_labels is not None else snapshot.labels
-                present_l = {str(lbl).strip().lower() for lbl in eff_labels}
-                cfg_lbls = ident.get("labels") if isinstance(ident.get("labels"), Mapping) else {}
-                mapped_keys = {k.strip().lower() for k in cfg_lbls if isinstance(k, str)}
-                unmapped = tuple(lbl for lbl in eff_labels if str(lbl).strip().lower() not in mapped_keys)
-                raw_cands = [resolved_builder.strip().lower()] if resolved_builder.strip() else [str(v).strip().lower() for k, v in cfg_lbls.items() if isinstance(k, str) and isinstance(v, str) and k.strip().lower() in present_l] + list(_builder_vendors(unmapped))
-                clean_cands = [c for c in raw_cands if c and c != "human"]
-                canon_builders = {vendor_families.canonicalize_lane_alias(c) for c in clean_cands} - {""}
-                mention = None
-                if isinstance(raw_m, Mapping) and len(canon_builders) == 1:
-                    b_canon, raw_set = next(iter(canon_builders)), set(clean_cands)
-                    mention = next((v for k, v in raw_m.items() if isinstance(k, str) and isinstance(v, str) and k.strip().lower() in raw_set), None) or next((v for k, v in raw_m.items() if isinstance(k, str) and isinstance(v, str) and vendor_families.canonicalize_lane_alias(k) == b_canon), None)
-                body = steward.format_steward_ci_comment(pr_number=pr_number, head_sha=head_sha, failing_checks=failing, builder_mention=mention, resolved=False)
-                if existing is not None:
-                    if existing[1] != body: self._client.update_managed_issue_comment(slug, existing[0], body, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False, before_patch=_live_head_current)  # noqa: E701
-                elif _live_head_current(): self._client.post_managed_issue_comment(slug, pr_number, body, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)  # noqa: E701
-            elif not failing and not pending_ci and passing_ci and existing is not None:
-                res_body = steward.format_steward_ci_comment(pr_number=pr_number, head_sha=head_sha, failing_checks=(), resolved=True)
-                if existing[1] != res_body: self._client.update_managed_issue_comment(slug, existing[0], res_body, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False, before_patch=_live_head_current)  # noqa: E701
-        except _FATAL_AUTH_ERRORS: raise  # noqa: E701
-        except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, ValueError) as exc:
-            LOGGER.warning("PR steward CI comment skipped for %s#%d (%s)", slug, pr_number, type(exc).__name__)
+        target_body: str | None = None
+        if failing:
+            cfg = policy.pr_ops_config if isinstance(policy.pr_ops_config, Mapping) else {}
+            ident = cfg.get("builder_identity") if isinstance(cfg.get("builder_identity"), Mapping) else {}
+            raw_m = ident.get("fix_round_mentions") if isinstance(ident.get("fix_round_mentions"), Mapping) else None
+            eff_labels = resolved_labels if resolved_labels is not None else snapshot.labels
+            present_l = {str(lbl).strip().lower() for lbl in eff_labels}
+            cfg_lbls = ident.get("labels") if isinstance(ident.get("labels"), Mapping) else {}
+            mapped_keys = {k.strip().lower() for k in cfg_lbls if isinstance(k, str)}
+            unmapped = tuple(lbl for lbl in eff_labels if str(lbl).strip().lower() not in mapped_keys)
+            raw_cands = [resolved_builder.strip().lower()] if resolved_builder.strip() else [str(v).strip().lower() for k, v in cfg_lbls.items() if isinstance(k, str) and isinstance(v, str) and k.strip().lower() in present_l] + list(_builder_vendors(unmapped))
+            clean_cands = [c for c in raw_cands if c and c != "human"]
+            canon_builders = {vendor_families.canonicalize_lane_alias(c) for c in clean_cands} - {""}
+            mention = None
+            if isinstance(raw_m, Mapping) and len(canon_builders) == 1:
+                b_canon, raw_set = next(iter(canon_builders)), set(clean_cands)
+                mention = next((v for k, v in raw_m.items() if isinstance(k, str) and isinstance(v, str) and k.strip().lower() in raw_set), None) or next((v for k, v in raw_m.items() if isinstance(k, str) and isinstance(v, str) and vendor_families.canonicalize_lane_alias(k) == b_canon), None)
+            target_body = steward.format_steward_ci_comment(pr_number=pr_number, head_sha=head_sha, failing_checks=failing, builder_mention=mention, resolved=False)
+        elif not pending_ci and passing_ci and existing is not None:
+            target_body = steward.format_steward_ci_comment(pr_number=pr_number, head_sha=head_sha, failing_checks=(), resolved=True)
+        if target_body is not None and (existing is None or existing[1] != target_body):
+            key, claimed_local, claim_tok, created_cid = (slug, pr_number), False, None, (existing[0] if existing is not None else None)
+            with self._steward_update_lock:
+                if key not in self._steward_comment_inflight:
+                    self._steward_comment_inflight.add(key); claimed_local = True  # noqa: E702
+            if claimed_local:
+                try:
+                    if self._state_store is not None:
+                        claim_tok, _ = self._state_store.claim_steward_ci_comment(slug, pr_number, now=self._clock())
+                    if self._state_store is None or claim_tok is not None:
+                        live_existing = _find_steward_comment(self._client.list_issue_comments(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False))
+                        def _claim_live() -> bool:
+                            return _live_head_current() and (self._state_store is None or (claim_tok is not None and self._state_store.verify_steward_ci_comment_claim(slug, pr_number, claim_tok, now=self._clock())))
+                        if live_existing == existing:
+                            if existing is not None:
+                                self._client.update_managed_issue_comment(slug, existing[0], target_body, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False, before_patch=_claim_live)
+                            elif _claim_live():
+                                posted = self._client.post_managed_issue_comment(slug, pr_number, target_body, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)
+                                if isinstance(posted, Mapping) and type(pcid := posted.get("id")) is int and pcid > 0: created_cid = pcid  # noqa: E701
+                except _FATAL_AUTH_ERRORS: raise  # noqa: E701
+                except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, GateStateStoreError, sqlite3.Error, ValueError) as exc:
+                    LOGGER.warning("PR steward CI comment skipped for %s#%d (%s)", slug, pr_number, type(exc).__name__)
+                finally:
+                    if self._state_store is not None and claim_tok is not None:
+                        try: self._state_store.finish_steward_ci_comment(slug, pr_number, claim_tok, comment_id=created_cid)  # noqa: E701
+                        except (GateStateStoreError, sqlite3.Error): pass  # noqa: E701
+                    with self._steward_update_lock:
+                        self._steward_comment_inflight.discard(key)
         return branch_updated
 
     def _maybe_auto_merge_pr(self, snapshot: PullRequestSnapshot, confirmed_pr: Mapping[str, Any], *, effective_verdict: GateVerdict, publish_result: StatusPublishResult, repo_mode: str, publish_context: str | None, snapshot_policy_gen: int) -> bool:
