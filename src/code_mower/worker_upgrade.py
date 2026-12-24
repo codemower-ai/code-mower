@@ -768,7 +768,8 @@ def _acquire_verified_drain(
         if float(monotonic()) >= eff_deadline:
             session.error = f"drain: drain_timeout ({valid_drain_timeout:g}s) exceeded during post-drain host check"
             return session
-        _verify_idle()
+        if _verify_idle() and float(monotonic()) >= eff_deadline:
+            session.error = f"drain: drain_timeout ({valid_drain_timeout:g}s) exceeded after final drain verification"
     except Exception as exc:
         detail = _scrub_drain(str(exc))
         session.error = f"drain: {detail or type(exc).__name__}"

@@ -475,6 +475,13 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
             status_fn=lambda *_a, **_k: (bad_p.__setitem__(0, bad_p[0] + 1), _status_snap([_wrow("mac-1", "3.1.0", 100.0, draining=True, drained=True)], draining=d_mk, global_draining=True) if bad_p[0] == 1 else {"schema": "wrong.v1", "workers": [_wrow("mac-1", "3.1.0", 105.0)]})[1],
         )
         self.assertEqual((s_bad_post.drain_lost, "invalid payload during post-drain host check" in str(s_bad_post.error)), (False, True))
+        # Deadline expiring right after final _verify_idle fails closed on session.
+        fin_calls = [0]
+        def _fin_mono() -> float:
+            fin_calls[0] += 1
+            return 10.0 if fin_calls[0] >= 12 else 0.0
+        s_fin_to, _ = _run_acq(drain_fn=lambda *_a, **_k: d_ok, drain_deadline=10.0, monotonic=_fin_mono)
+        self.assertEqual((s_fin_to.drain_token, "exceeded after final drain verification" in str(s_fin_to.error)), (tok, True))
 
 
 if __name__ == "__main__":
