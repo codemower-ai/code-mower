@@ -411,9 +411,16 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         self.assertEqual((s_dup_oa.drain_token, "did not complete cleanly" in str(s_dup_oa.error)), (tok, True))
         s_unver_exc, _ = _run_acq(drain_fn=lambda *_a, **_k: (_ for _ in ()).throw(worker_drain.WorkerDrainError("timed out", drain_token=tok)))
         self.assertEqual((s_unver_exc.drain_attempted, s_unver_exc.drain_token), (True, None))
-        # Unexpected exception raised after verified on_acquired still preserves session.drain_token for cleanup.
+        # Unexpected exception raised after verified on_acquired still preserves session.drain_token; rejected callback tokens are scrubbed; BaseException interrupt preserves caller-owned session.
         s_unexp, _ = _run_acq(drain_fn=lambda *_a, **kw: (kw["on_acquired"](d_ok), (_ for _ in ()).throw(RuntimeError(f"unexpected {tok}")))[1])
         self.assertEqual((s_unexp.drain_token, tok in str(s_unexp.error), "unexpected" in str(s_unexp.error)), (tok, False, True))
+        rej_tok = f"drain-rej-tok-{'7' * 16}"
+        s_rej, _ = _run_acq(drain_fn=lambda *_a, **kw: (kw["on_acquired"]({**d_ok, "requested_by": "other", "drain_token": rej_tok}), (_ for _ in ()).throw(RuntimeError(f"boom {rej_tok}")))[1])
+        self.assertEqual((s_rej.drain_token, rej_tok in str(s_rej.error)), (None, False))
+        shared_sess = worker_upgrade._DrainSession()
+        with self.assertRaises(KeyboardInterrupt):
+            _run_acq(session=shared_sess, drain_fn=lambda *_a, **_k: d_ok, status_fn=lambda *_a, **_k: (_ for _ in ()).throw(KeyboardInterrupt("sigint")))
+        self.assertEqual((shared_sess.drain_attempted, shared_sess.drain_token), (True, tok))
         s_409, _ = _run_acq(drain_fn=lambda *_a, **_k: (_ for _ in ()).throw(worker_drain.WorkerDrainConflictError("HTTP 409", status_code=409)))
         self.assertEqual((s_409.drain_attempted, s_409.drain_token), (False, None))
 

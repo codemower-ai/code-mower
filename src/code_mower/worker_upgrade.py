@@ -584,13 +584,22 @@ def _acquire_verified_drain(
     *, norm_cp_url: str, clean_tok: str, wid: str, old_wid: str, valid_ver: str, explicit_version: bool,
     drain_reason: str, clean_requested_by: str, ssh_host: str | None, allow_insecure_localhost: bool,
     valid_drain_timeout: float, drain_deadline: float, observer: _UpgradeStatusObserver,
+    session: _DrainSession | None = None,
     drain_fn: Callable[..., dict[str, Any]] | None = None, worker_status_fn: Callable[..., dict[str, Any]] | None = None,
     run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None,
     env_token: str | None = None, sleep: Callable[[float], Any] = time.sleep,
     monotonic: Callable[[], float] = time.monotonic,
 ) -> _DrainSession:
     """Acquire global CAS drain, wait for idle baseline, revalidate host, and reconfirm ownership."""
-    session = _DrainSession()
+    session = _DrainSession() if session is None else session
+    seen_tokens: list[str] = []
+
+    def _scrub_drain(msg: str) -> str:
+        return _scrub(msg, clean_tok, env_token, session.drain_token, *seen_tokens)
+
+    def _track_secret(raw: Any) -> None:
+        if isinstance(raw, str) and raw.strip() and raw.strip() not in seen_tokens:
+            seen_tokens.append(raw.strip())
     eff_allow_loc = allow_insecure_localhost and ssh_host is None
     if wid != worker_drain.GLOBAL_DRAIN_TARGET:
         session.error = f"drain: requires global drain ('*'); targeted drain {wid!r} is unsupported"
@@ -627,6 +636,8 @@ def _acquire_verified_drain(
 
     def _record_tok(resp: Mapping[str, Any]) -> None:
         nonlocal acquired_marker, callback_conflict
+        if isinstance(resp, Mapping):
+            _track_secret(resp.get("drain_token"))
         parsed_own = _extract_owned_marker(resp)
         if parsed_own is None:
             callback_conflict = True
@@ -655,6 +666,8 @@ def _acquire_verified_drain(
             req_to = min(worker_drain.DEFAULT_REQUEST_TIMEOUT_SECONDS, rem_acq)
             d_kw: dict[str, Any] = {"worker_id": wid, "reason": drain_reason, "requested_by": clean_requested_by, "if_not_draining": True, "wait": False, "timeout_seconds": req_to, "request_timeout_seconds": req_to, "allow_insecure_localhost": eff_allow_loc, "on_acquired": _record_tok}
             d_res = drain_fn(norm_cp_url, clean_tok, **d_kw)
+        if isinstance(d_res, Mapping):
+            _track_secret(d_res.get("drain_token"))
         parsed_resp = _extract_owned_marker(d_res)
         resp_marker, resp_tok = parsed_resp if parsed_resp is not None else (None, None)
         if not callback_conflict and session.drain_token is None and resp_marker is not None and resp_tok is not None:
@@ -680,12 +693,12 @@ def _acquire_verified_drain(
     except worker_drain.WorkerDrainConflictError as exc:
         if session.drain_token is None:
             session.drain_attempted = False
-        raw_et = getattr(exc, "drain_token", None)
-        session.error = f"drain: {_scrub(str(exc), clean_tok, env_token, session.drain_token, raw_et if isinstance(raw_et, str) else None)}"
+        _track_secret(getattr(exc, "drain_token", None))
+        session.error = f"drain: {_scrub_drain(str(exc))}"
         return session
     except Exception as exc:
-        raw_et = getattr(exc, "drain_token", None)
-        detail = _scrub(str(exc), clean_tok, env_token, session.drain_token, raw_et if isinstance(raw_et, str) else None)
+        _track_secret(getattr(exc, "drain_token", None))
+        detail = _scrub_drain(str(exc))
         session.error = f"drain: {detail or type(exc).__name__}"
         return session
 
@@ -694,13 +707,13 @@ def _acquire_verified_drain(
         try:
             seen_map, _, own_err, lost = _verify_active_drain_and_baseline(observer.fetch_status, norm_cp_url, clean_tok, wid=wid, target_worker_id=old_wid, target_version=valid_ver, explicit_version=explicit_version, drain_resp=session.drain_resp, allow_insecure_localhost=eff_allow_loc, deadline=eff_deadline, sleep=sleep, monotonic=monotonic)
         except Exception as exc:
-            detail = _scrub(str(exc), clean_tok, env_token, session.drain_token)
+            detail = _scrub_drain(str(exc))
             session.error = f"drain: {detail or type(exc).__name__}"
             return False
         if lost:
             session.drain_lost = True
         if own_err is not None:
-            session.error = f"drain: {_scrub(own_err, clean_tok, env_token, session.drain_token)}"
+            session.error = f"drain: {_scrub_drain(own_err)}"
             return False
         if old_wid in observer.regressed or (seen_map is not None and old_wid in observer.seen and seen_map.get(old_wid, -math.inf) < observer.seen[old_wid]):
             session.error = f"drain: targeted worker {old_wid!r} heartbeat regressed during pre-update verification"
@@ -737,7 +750,7 @@ def _acquire_verified_drain(
             session.error = f"drain: worker drain ({wid}) was cleared or replaced during post-drain host check"
             return session
         if post_err is not None:
-            session.error = _scrub(post_err, clean_tok, env_token, session.drain_token)
+            session.error = _scrub_drain(post_err)
             return session
         if post_wid != old_wid:
             session.error = f"worker_id changed during drain from {old_wid!r} to {post_wid!r}; aborting before update"
@@ -747,6 +760,6 @@ def _acquire_verified_drain(
             return session
         _verify_idle()
     except Exception as exc:
-        detail = _scrub(str(exc), clean_tok, env_token, session.drain_token)
+        detail = _scrub_drain(str(exc))
         session.error = f"drain: {detail or type(exc).__name__}"
     return session
