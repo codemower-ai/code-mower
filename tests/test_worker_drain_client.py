@@ -100,7 +100,7 @@ class WorkerDrainClientTests(unittest.TestCase):
                 worker_drain.drain_and_wait(BASE_URL, TOKEN, worker_id=wid, timeout_seconds=10.0, poll_interval_seconds=1.0, opener=_StubOpener([_drain_resp(wid, in_flight=1), _FakeResp(status_obj)]), sleep=lambda s, _t=t: _t.__setitem__(0, _t[0] + s), monotonic=lambda _t=t: _t[0])
 
         now3 = [0.0]
-        slow_opener = mock.Mock(open=lambda req, timeout=0.0: _drain_resp(in_flight=1) if req.full_url.endswith("/worker/drain") else (now3.__setitem__(0, now3[0] + 5.0) or _FakeResp(_status(in_flight=0, drained=True))))
+        slow_opener = mock.Mock(open=lambda req, timeout=0.0: _drain_resp(in_flight=1) if req.full_url.endswith("/worker/drain") else (now3.__setitem__(0, now3[0] + 5.0) or _FakeResp(_status(in_flight=0, drained=True), on_read=lambda _n: self.fail("should not read body after header timeout"))))
         with self.assertRaisesRegex(worker_drain.WorkerDrainError, r"timed out"):
             worker_drain.drain_and_wait(BASE_URL, TOKEN, timeout_seconds=3.0, poll_interval_seconds=1.0, opener=slow_opener, sleep=lambda s: now3.__setitem__(0, now3[0] + s), monotonic=lambda: now3[0])
         now4 = [0.0]
@@ -127,6 +127,10 @@ class WorkerDrainClientTests(unittest.TestCase):
 
         self.assertEqual(worker_drain.is_target_drained(_status(global_draining=False, in_flight=0, drained=False, workers=[], draining_workers=[_marker("w-new")]), worker_id="w-new"), (True, 0))
         self.assertEqual(worker_drain.is_target_drained(_status(global_draining=False, in_flight=1, drained=False, workers=[], draining_workers=[_marker("w-new")]), worker_id="w-new"), (False, 1))
+        other_busy = {"worker_id": "w-other", "draining": False, "in_flight_jobs": 2, "drained": False}
+        self.assertEqual(worker_drain.is_target_drained(_status(global_draining=False, in_flight=2, drained=False, workers=[other_busy], draining_workers=[_marker("w-new")]), worker_id="w-new"), (True, 0))
+        self.assertEqual(worker_drain.is_target_drained(_status(global_draining=False, in_flight=3, drained=False, workers=[other_busy], draining_workers=[_marker("w-new")]), worker_id="w-new"), (False, 1))
+        self.assertEqual(worker_drain.is_target_drained(_status(global_draining=False, in_flight=1, drained=False, workers=[other_busy], draining_workers=[_marker("w-new")]), worker_id="w-new"), (False, 1))
         w_ok = {"worker_id": "w1", "draining": True, "in_flight_jobs": 0, "drained": True}
         for bad_payload, target in (
             ("not-a-dict", "*"), ({"global_draining": True, "drained": True, "in_flight_jobs": True}, "*"),

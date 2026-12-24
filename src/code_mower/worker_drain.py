@@ -122,7 +122,6 @@ def _control_plane_request(
     except (worker.WorkerError, ValueError) as exc:
         raise WorkerDrainError(worker._redact_secret(str(exc), token)) from None
     valid_timeout = _validate_timeout(timeout_seconds, "timeout_seconds", allow_zero=False, max_value=MAX_TIMEOUT_SECONDS)
-    eff_deadline = float(_monotonic()) + valid_timeout if _deadline is None else min(float(_monotonic()) + valid_timeout, _deadline)
     headers = {"Authorization": f"Bearer {clean_token}", "Accept": "application/json", "User-Agent": f"code-mower-worker/{__version__}"}
     raw_body: bytes | None = None
     if payload is not None:
@@ -131,8 +130,14 @@ def _control_plane_request(
     req = urlrequest.Request(f"{base_url}{endpoint}", data=raw_body, method=method, headers=headers)
     http_opener = urlrequest.build_opener(worker._NoRedirectHandler()) if opener is None else opener
     context = f"control-plane {method} {endpoint}"
+    now = float(_monotonic())
+    eff_deadline = now + valid_timeout if _deadline is None else min(now + valid_timeout, _deadline)
     try:
-        with http_opener.open(req, timeout=valid_timeout) as resp:
+        if (open_rem := eff_deadline - now) <= 0:
+            raise WorkerDrainError(f"{context} timed out")
+        with http_opener.open(req, timeout=min(valid_timeout, open_rem)) as resp:
+            if float(_monotonic()) > eff_deadline:
+                raise WorkerDrainError(f"{context} timed out")
             status_val = getattr(resp, "status", None)
             if status_val is None and callable(getattr(resp, "getcode", None)):
                 status_val = resp.getcode()
@@ -271,9 +276,12 @@ def is_target_drained(status_payload: Mapping[str, Any], *, worker_id: str = GLO
         w_inf, w_dr, w_dn = workers[wid]
         marked = wid in markers or (GLOBAL_DRAIN_TARGET in markers and glob_dr)
         return (top_dr and w_dr and w_dn and w_inf == 0 and marked), w_inf
-    max_inf = max([g_inf, *(inf for inf, _, _ in workers.values())])
+    known_inf = sum(inf for inf, _, _ in workers.values())
+    if known_inf > g_inf:
+        return False, g_inf
+    unaccounted = g_inf - known_inf
     marked = wid in markers or (GLOBAL_DRAIN_TARGET in markers and glob_dr)
-    return (top_dr and marked and max_inf == 0), max_inf
+    return (top_dr and marked and unaccounted == 0), unaccounted
 
 
 def drain_and_wait(
