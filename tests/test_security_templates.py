@@ -34,6 +34,7 @@ class SecurityTemplateTests(unittest.TestCase):
                 self.assertIn(expected_tier, rendered)
                 self.assertIn("## Vulnerability Reporting", rendered)
                 self.assertIn("private reporting channel", rendered)
+                self.assertNotIn("add a root `SECURITY.md`", rendered)
                 for section in REQUIRED_SECTIONS:
                     self.assertIn(section, rendered)
         with_root = security_templates.render_security_threat_model("team", has_root_security_policy=True)

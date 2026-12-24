@@ -188,11 +188,13 @@ def build_zero_guesswork_plan(
     writes: tuple[tuple[str, str], ...] = ()
     prune = set(env.legacy_workflows).union(env.thin_workflows)
     if security_md_status == "planned":
-        commit = (
-            f"Commit {policy_spec.POLICY_SPEC_PATH}, {security_templates.SECURITY_THREAT_MODEL_PATH}, "
-            "and prune obsolete workflows"
-            if prune
-            else f"Commit {policy_spec.POLICY_SPEC_PATH} and {security_templates.SECURITY_THREAT_MODEL_PATH}"
+        sec_ref = (
+            f"and {security_templates.SECURITY_THREAT_MODEL_PATH}"
+            if env.has_root_security_policy
+            else f"(and {security_templates.SECURITY_THREAT_MODEL_PATH} if kept)"
+        )
+        commit = f"Commit {policy_spec.POLICY_SPEC_PATH} {sec_ref}" + (
+            " and prune obsolete workflows" if prune else ""
         )
     else:
         commit = f"Commit {policy_spec.POLICY_SPEC_PATH}" + (" and prune obsolete workflows" if prune else "")

@@ -84,7 +84,7 @@ class OnboardingTests(unittest.TestCase):
         plan = onboarding.build_zero_guesswork_plan(env, preset="solo")
         self.assertEqual(plan.workflows_to_prune, env.legacy_workflows)
         self.assertEqual(plan.workflows_to_write, ())
-        self.assertEqual(plan.next_steps[2], "Commit .code-mower/policy.yml, docs/SECURITY.md, and prune obsolete workflows")
+        self.assertEqual(plan.next_steps[2], "Commit .code-mower/policy.yml (and docs/SECURITY.md if kept) and prune obsolete workflows")
         self.assertRaises(ValueError, onboarding.build_zero_guesswork_plan, env, preset="solo", workflow_mode="thin")
 
     def test_existing_thin_callers(self):
@@ -119,7 +119,7 @@ class OnboardingTests(unittest.TestCase):
                     "Review docs/SECURITY.md Vulnerability Reporting before committing (configure a private reporting "
                     "channel, or delete docs/SECURITY.md before committing to keep an inherited GitHub organization "
                     "security policy)",
-                    "Commit .code-mower/policy.yml and docs/SECURITY.md",
+                    "Commit .code-mower/policy.yml (and docs/SECURITY.md if kept)",
                     "Run code-mower doctor --packaged-starter --fix-branch-protection",
                     "Run code-mower smoke",
                     "Optional: run code-mower replay --last 5 (sends recent commit diffs to configured reviewer CLIs)",
