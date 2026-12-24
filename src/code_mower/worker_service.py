@@ -259,7 +259,7 @@ def run_worker_service_status(*, env_file: str | Path | None = None, plist_path:
                 env_cp_ok = env_cp_val == safe_url
             except (worker.WorkerError, ValueError): cp_url_conflict = True  # noqa: E701
         except (worker.WorkerError, ValueError) as exc: issues.append(f"LaunchAgent control-plane URL invalid: {exc}")  # noqa: E701
-    launchctl_checked, loaded, running, pid, launchd_domain, loaded_args = False, None, None, None, None, None
+    launchctl_checked, loaded, running, pid, launchd_domain = False, None, None, None, None
     if sys.platform == "darwin" and not no_launchctl:
         launchctl_checked, loaded_domains, probe_errors = True, [], []
         for domain in _launchd_domains():
@@ -267,33 +267,29 @@ def run_worker_service_status(*, env_file: str | Path | None = None, plist_path:
             if proc.returncode == 0:
                 out = proc.stdout or ""
                 d_pid = int(m.group(1)) if (m := _PID_RE.search(out)) else None
-                d_args = [ln.strip() for ln in ma.group(1).splitlines() if ln.strip()] if (ma := _LAUNCHD_ARGS_RE.search(out)) else None
-                loaded_domains.append((domain, bool(_RUN_STATE_RE.search(out) or d_pid is not None), d_pid, d_args))
+                loaded_domains.append((domain, bool(_RUN_STATE_RE.search(out) or d_pid is not None), d_pid))
                 continue
             detail = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
             clean_absent = proc.returncode in {3, 112, 113, 125} or bool(_NOT_LOADED_RE.search(detail) or _GUI_DOMAIN_UNAVAILABLE_RE.search(detail))
             if not clean_absent and domain.startswith("gui/"): clean_absent = _is_gui_domain_unavailable(proc, gui_domain=domain, run=runner)  # noqa: E701
             if not clean_absent: probe_errors.append(f"launchctl print failed for {domain}/{LAUNCHAGENT_LABEL} (exit {proc.returncode}): {detail or 'unknown error'}")  # noqa: E701
         if loaded_domains:
-            launchd_domain, running, pid, loaded_args = loaded_domains[0]
+            launchd_domain, running, pid = loaded_domains[0]
             loaded = True
             if not running: issues.append(f"LaunchAgent {LAUNCHAGENT_LABEL} is loaded but not running")  # noqa: E701
-            if len(loaded_domains) > 1: issues.append(f"LaunchAgent {LAUNCHAGENT_LABEL} is loaded in multiple launchd domains ({', '.join(d for d, _, _, _ in loaded_domains)}); run `code-mower worker service restart` to deduplicate")  # noqa: E701
+            if len(loaded_domains) > 1: issues.append(f"LaunchAgent {LAUNCHAGENT_LABEL} is loaded in multiple launchd domains ({', '.join(d for d, _, _ in loaded_domains)}); run `code-mower worker service restart` to deduplicate")  # noqa: E701
             issues.extend(probe_errors)
         else:
             loaded, running = False, False
             issues.extend(probe_errors or [f"LaunchAgent {LAUNCHAGENT_LABEL} is not loaded in launchctl"])
     raw_wid = _plist_flag(prog, "--worker-id") if prog else None
-    configured_wid = (raw_wid.strip() or None) if isinstance(raw_wid, str) else None
-    loaded_wid = (lw.strip() or None) if (loaded_args is not None and isinstance(lw := _plist_flag(loaded_args, "--worker-id"), str)) else None
-    wid_configured = configured_wid is not None and (not launchctl_checked or (loaded_args is not None and loaded_wid == configured_wid))
-    worker_id, cp_rep, cp_auth_ready = configured_wid or (f"{(re.sub(r'[^A-Za-z0-9._-]+', '-', socket.gethostname()).strip('.-') or 'worker')[:96]}-{pid}" if pid is not None else None), None, bool(plist_ok and env_ok and token_present and safe_url and not cp_url_conflict and env_cp_ok and os.path.realpath(target_env) == os.path.realpath(_env_path(plist_env_arg, home=base_home)))
+    worker_id, cp_rep, cp_auth_ready = ((raw_wid.strip() or None) if isinstance(raw_wid, str) else None) or (f"{(re.sub(r'[^A-Za-z0-9._-]+', '-', socket.gethostname()).strip('.-') or 'worker')[:96]}-{pid}" if pid is not None else None), None, bool(plist_ok and env_ok and token_present and safe_url and not cp_url_conflict and env_cp_ok and os.path.realpath(target_env) == os.path.realpath(_env_path(plist_env_arg, home=base_home)))
     if check_control_plane:
         try: exp_cp_url = worker._validate_control_plane_url(control_plane_url, allow_insecure_localhost=allow_loc) if control_plane_url is not None else None  # noqa: E701
         except (worker.WorkerError, ValueError) as exc: cp_rep = {"ok": False, "error": f"invalid control-plane URL: {exc}"}  # noqa: E701
         else: cp_rep = verify_control_plane_pairing(safe_url, token=parsed_env[worker.WORKER_TOKEN_ENV_KEY], check_auth=True, allow_insecure_localhost=allow_loc, http_get=http_get, worker_id=worker_id) if (cp_auth_ready and (exp_cp_url is None or safe_url == exp_cp_url)) else {"ok": False, "error": "refusing control-plane auth check: invalid worker config or control_plane_url mismatch"}  # noqa: E701
     cp_err = (str((cp_rep["readyz"].get("detail") if (isinstance(cp_rep.get("readyz"), Mapping) and not cp_rep["readyz"].get("ok")) else None) or (cp_rep.get("worker_status") or {}).get("detail") or (cp_rep.get("readyz") or {}).get("detail") or cp_rep.get("error") or "control-plane auth check failed") if (cp_rep is not None and not cp_rep.get("ok")) else None)
-    return {"schema_version": SCHEMA_VERSION, "action": "service.status", "ok": cp_rep is None or bool(cp_rep.get("ok")), "healthy": not issues, "host": "local", "label": LAUNCHAGENT_LABEL, "worker_id": worker_id, "worker_id_configured": wid_configured, "version": daemon_ver, "cli_version": __version__, "daemon_python": daemon_py, "plist_path": str(target_plist), "plist_exists": plist_exists, "plist_ok": plist_ok, "session_create": session_create, "lanes": plist_lanes, "concurrency": plist_conc, "control_plane_url": safe_url, "control_plane_auth_ready": cp_auth_ready, **({"control_plane_url_conflict": True} if cp_url_conflict else {}), "env_file": str(target_env), "env_exists": env_exists, "env_ok": env_ok, "token_present": token_present, "env_keys": env_keys, "launchctl_checked": launchctl_checked, "loaded": loaded, "running": running, "pid": pid, "launchd_domain": launchd_domain, **({"control_plane_checked": True, "control_plane_ok": bool(cp_rep.get("ok")), "control_plane": cp_rep, **({"control_plane_error": cp_err} if cp_err else {})} if cp_rep is not None else {}), "issues": issues}
+    return {"schema_version": SCHEMA_VERSION, "action": "service.status", "ok": cp_rep is None or bool(cp_rep.get("ok")), "healthy": not issues, "host": "local", "label": LAUNCHAGENT_LABEL, "worker_id": worker_id, "version": daemon_ver, "cli_version": __version__, "daemon_python": daemon_py, "plist_path": str(target_plist), "plist_exists": plist_exists, "plist_ok": plist_ok, "session_create": session_create, "lanes": plist_lanes, "concurrency": plist_conc, "control_plane_url": safe_url, "control_plane_auth_ready": cp_auth_ready, **({"control_plane_url_conflict": True} if cp_url_conflict else {}), "env_file": str(target_env), "env_exists": env_exists, "env_ok": env_ok, "token_present": token_present, "env_keys": env_keys, "launchctl_checked": launchctl_checked, "loaded": loaded, "running": running, "pid": pid, "launchd_domain": launchd_domain, **({"control_plane_checked": True, "control_plane_ok": bool(cp_rep.get("ok")), "control_plane": cp_rep, **({"control_plane_error": cp_err} if cp_err else {})} if cp_rep is not None else {}), "issues": issues}
 def run_worker_service_restart(*, plist_path: str | Path | None = None, host: str | None = None, no_launchctl: bool = False, run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> dict[str, Any]:
     runner = subprocess.run if run is None else run
     if host is not None: return _run_remote(host, ["code-mower", "worker", "service", "restart", "--json", *(["--no-launchctl"] if no_launchctl else [])], run=runner, extras={"--plist-path": plist_path}, expected_action="service.restart")  # noqa: E701
