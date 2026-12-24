@@ -400,8 +400,12 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         for bad_dr in ({**d_ok, "requested_by": "other"}, {**d_ok, "drain_token": f"drain-other-tok-{'9' * 16}"}, {**d_ok, "drain_id": "fedcba9876543210"}):
             s_mis, _ = _run_acq(drain_fn=lambda *_a, _bd=bad_dr, **kw: (kw["on_acquired"](d_ok), _bd)[1])
             self.assertEqual((s_mis.drain_token, "did not complete cleanly" in str(s_mis.error)), (tok, True))
-        s_bad_oa, _ = _run_acq(drain_fn=lambda *_a, **kw: (kw["on_acquired"]({**d_ok, "requested_by": "other"}), {**d_ok, "requested_by": "other"})[1])
+        s_bad_oa, _ = _run_acq(drain_fn=lambda *_a, **kw: (kw["on_acquired"]({**d_ok, "requested_by": "other"}), d_ok)[1])
         self.assertEqual((s_bad_oa.drain_token, "did not complete cleanly" in str(s_bad_oa.error)), (None, True))
+        s_dup_oa, _ = _run_acq(drain_fn=lambda *_a, **kw: (kw["on_acquired"](d_ok), kw["on_acquired"]({**d_ok, "drain_id": "fedcba9876543210"}), d_ok)[2])
+        self.assertEqual((s_dup_oa.drain_token, "did not complete cleanly" in str(s_dup_oa.error)), (tok, True))
+        s_unver_exc, _ = _run_acq(drain_fn=lambda *_a, **_k: (_ for _ in ()).throw(worker_drain.WorkerDrainError("timed out", drain_token=tok)))
+        self.assertEqual((s_unver_exc.drain_attempted, s_unver_exc.drain_token), (True, None))
         s_409, _ = _run_acq(drain_fn=lambda *_a, **_k: (_ for _ in ()).throw(worker_drain.WorkerDrainConflictError("HTTP 409", status_code=409)))
         self.assertEqual((s_409.drain_attempted, s_409.drain_token), (False, None))
 

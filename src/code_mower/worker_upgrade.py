@@ -605,7 +605,7 @@ def _acquire_verified_drain(
     observer.monotonic = monotonic
 
     acquired_marker: tuple[str, str, str, float] | None = None
-    saw_unowned_marker = False
+    callback_conflict = False
 
     def _extract_owned_marker(resp: Any) -> tuple[str, str, str, float] | None:
         if not isinstance(resp, Mapping) or resp.get("worker_id") != wid or resp.get("reason") != drain_reason or resp.get("requested_by") != clean_requested_by:
@@ -616,13 +616,17 @@ def _acquire_verified_drain(
         return str(resp["drain_id"]), drain_reason, clean_requested_by, req_at
 
     def _record_tok(resp: Mapping[str, Any]) -> None:
-        nonlocal acquired_marker, saw_unowned_marker
-        if (marker := _extract_owned_marker(resp)) is None:
-            saw_unowned_marker = True
+        nonlocal acquired_marker, callback_conflict
+        marker = _extract_owned_marker(resp)
+        valid_tok = _validate_token_opt(resp.get("drain_token")) if isinstance(resp, Mapping) else None
+        if marker is None or valid_tok is None:
+            callback_conflict = True
             return
-        if session.drain_token is None and (valid_tok := _validate_token_opt(resp.get("drain_token"))) is not None:
+        if session.drain_token is None:
             session.drain_token = valid_tok
             acquired_marker = marker
+        elif valid_tok != session.drain_token or marker != acquired_marker:
+            callback_conflict = True
 
     try:
         rem_acq = eff_deadline - float(monotonic())
@@ -642,12 +646,10 @@ def _acquire_verified_drain(
             d_res = drain_fn(norm_cp_url, clean_tok, **d_kw)
         resp_marker = _extract_owned_marker(d_res)
         resp_tok = _validate_token_opt(d_res.get("drain_token")) if isinstance(d_res, Mapping) else None
-        if session.drain_token is None and resp_marker is not None and resp_tok is not None:
+        if not callback_conflict and session.drain_token is None and resp_marker is not None and resp_tok is not None:
             session.drain_token = resp_tok
             acquired_marker = resp_marker
-        if not isinstance(d_res, Mapping) or d_res.get("ok") is not True or d_res.get("draining") is not True or (not use_default and d_res.get("drained") is not True) or resp_marker is None or resp_tok is None or session.drain_token is None or resp_tok != session.drain_token or (acquired_marker is not None and resp_marker != acquired_marker):
-            if resp_marker is None:
-                saw_unowned_marker = True
+        if callback_conflict or not isinstance(d_res, Mapping) or d_res.get("ok") is not True or d_res.get("draining") is not True or (not use_default and d_res.get("drained") is not True) or resp_marker is None or resp_tok is None or session.drain_token is None or resp_tok != session.drain_token or (acquired_marker is not None and resp_marker != acquired_marker):
             raise worker_drain.WorkerDrainError("worker drain did not complete cleanly")
         if float(monotonic()) >= eff_deadline:
             raise worker_drain.WorkerDrainError(f"drain_timeout ({valid_drain_timeout:g}s) exceeded during drain acquisition")
@@ -659,9 +661,8 @@ def _acquire_verified_drain(
         session.error = f"drain: {_scrub(str(exc), clean_tok, env_token, session.drain_token)}"
         return session
     except (worker_drain.WorkerDrainError, ValueError, OSError, runners.RunnerError) as exc:
-        if session.drain_token is None and not saw_unowned_marker and isinstance(exc, worker_drain.WorkerDrainError) and (exc_tok := _validate_token_opt(getattr(exc, "drain_token", None))) is not None:
-            session.drain_token = exc_tok
-        session.error = f"drain: {_scrub(str(exc), clean_tok, env_token, session.drain_token)}"
+        raw_et = getattr(exc, "drain_token", None)
+        session.error = f"drain: {_scrub(str(exc), clean_tok, env_token, session.drain_token, raw_et if isinstance(raw_et, str) else None)}"
         return session
 
     def _verify_idle() -> bool:
