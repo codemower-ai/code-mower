@@ -116,9 +116,9 @@ class OnboardingTests(unittest.TestCase):
                 plan.next_steps,
                 (
                     "Install the Code Mower GitHub App on this repository",
-                    "Review docs/SECURITY.md Vulnerability Reporting before committing (configure a private reporting "
-                    "channel, or delete docs/SECURITY.md before committing to keep an inherited GitHub organization "
-                    "security policy)",
+                    "Review the generated docs/SECURITY.md Vulnerability Reporting before committing (configure a private "
+                    "reporting channel, or delete the generated docs/SECURITY.md before committing to keep an inherited "
+                    "GitHub organization security policy)",
                     "Commit .code-mower/policy.yml (and docs/SECURITY.md if kept)",
                     "Run code-mower doctor --packaged-starter --fix-branch-protection",
                     "Run code-mower smoke",

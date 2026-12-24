@@ -138,10 +138,10 @@ def render_security_threat_model(
         else (
             "\n## Vulnerability Reporting\n\n"
             "Do **not** open public issues for security vulnerabilities. Maintainers: "
-            "before committing `docs/SECURITY.md`, configure a private reporting channel "
+            "before committing this file, configure a private reporting channel "
             "(enable GitHub Private Vulnerability Reporting or add a dedicated security "
-            "contact email here), or delete `docs/SECURITY.md` before committing to keep "
-            "an inherited GitHub organization security policy.\n"
+            "contact email here), or delete this generated `docs/SECURITY.md` before "
+            "committing to keep an inherited GitHub organization security policy.\n"
         )
     )
     rendered = (

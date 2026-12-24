@@ -200,9 +200,9 @@ def build_zero_guesswork_plan(
         commit = f"Commit {policy_spec.POLICY_SPEC_PATH}" + (" and prune obsolete workflows" if prune else "")
     shadow_note = (
         (
-            "Review docs/SECURITY.md Vulnerability Reporting before committing (configure a private reporting "
-            "channel, or delete docs/SECURITY.md before committing to keep an inherited GitHub organization "
-            "security policy)",
+            "Review the generated docs/SECURITY.md Vulnerability Reporting before committing (configure a private "
+            "reporting channel, or delete the generated docs/SECURITY.md before committing to keep an inherited "
+            "GitHub organization security policy)",
         )
         if security_md_status == "planned" and not env.has_root_security_policy
         else ()
