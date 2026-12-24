@@ -3631,7 +3631,7 @@ class Reconciler:
             owners = policy_parity.merge_decision_authorities(policy.owner_logins if policy else (), snapshot.owner_logins)
             plan_kw = dict(repo=slug, pr_number=number, cfg=cfg, head_sha=sha, head_ref=snapshot.head_ref, base_ref=snapshot.base_ref,
                 pr_author=snapshot.author, current_labels=snapshot.labels, comments=snapshot.comments, commit_messages=messages,
-                decision_authorities=policy_parity.effective_decision_authorities(snapshot, owners=owners), trusted_checkin_authors=trusted, fresh_verdicts=fresh)
+                decision_authorities=policy_parity.effective_decision_authorities(snapshot, owners=owners), trusted_checkin_authors=trusted, app_bot_login=snapshot.app_bot_login, fresh_verdicts=fresh)
             plan = pr_ops_parity.reconcile_cloud_gate_pr_ops(
                 profile=client.profile, client=GitHubAppPrOpsClient(client), allowlist=client.allowlist, repo_modes=self._repo_modes,
                 event_action=event_action if event_action in pr_ops_parity.SUPPORTED_PR_OPS_ACTIONS else "poll",
@@ -3720,7 +3720,11 @@ class Reconciler:
             hr = pr_obj["head"].get("repo") if isinstance(pr_obj.get("head"), Mapping) else None
             return not isinstance(hr, Mapping) or str(hr.get("full_name") or "").strip().lower() != slug or (snapshot.repo_id is not None and type(hr.get("id")) is int and hr["id"] != snapshot.repo_id)
         is_fork = _is_fork(confirmed_pr)
-        if auto_update and self._state_store is not None and self._client.token_provider.config.allow_auto_merge is True and getattr(self._client, "allow_auto_merge", False) is True:
+        has_lineage_hold = (not self._fetch_comments_metadata) or resolved_builder is None or any(
+            isinstance(cm, Mapping) and isinstance(bt := cm.get("body"), str) and "CODE_MOWER_BUILDER_LINEAGE" in bt
+            for cm in snapshot.comments
+        )
+        if auto_update and not has_lineage_hold and self._state_store is not None and self._client.token_provider.config.allow_auto_merge is True and getattr(self._client, "allow_auto_merge", False) is True:
             has_protected = True
             if snapshot.changed_files is not None and not snapshot.changed_files_incomplete:
                 norm_files = [e for raw in snapshot.changed_files if (e := _normalize_changed_file_entry(raw)) is not None]
@@ -3848,9 +3852,7 @@ class Reconciler:
             clean_cands = [c for c in raw_cands if c and c != "human"]
             canon_builders = {vendor_families.canonicalize_lane_alias(c) for c in clean_cands} - {""}
             if not (isinstance(raw_m, Mapping) and len(canon_builders) == 1): return None  # noqa: E701
-            b_canon, raw_set = next(iter(canon_builders)), set(clean_cands)
-            raw_hits = {v.strip() for k, v in raw_m.items() if isinstance(k, str) and isinstance(v, str) and v.strip() and k.strip().lower() in raw_set}
-            if raw_hits: return next(iter(raw_hits)) if len(raw_hits) == 1 else None  # noqa: E701
+            b_canon = next(iter(canon_builders))
             canon_hits = {v.strip() for k, v in raw_m.items() if isinstance(k, str) and isinstance(v, str) and v.strip() and vendor_families.canonicalize_lane_alias(k) == b_canon}
             return next(iter(canon_hits)) if len(canon_hits) == 1 else None
         has_persisted_cid = False
@@ -3859,7 +3861,7 @@ class Reconciler:
             except (GateStateStoreError, sqlite3.Error): has_persisted_cid = False  # noqa: E701
         snap_body = steward.format_steward_ci_comment(pr_number=pr_number, head_sha=head_sha, failing_checks=failing, builder_mention=_resolve_mention(), resolved=False) if failing else (steward.format_steward_ci_comment(pr_number=pr_number, head_sha=head_sha, failing_checks=(), resolved=True) if (not pending_ci and passing_ci and (existing is not None or has_persisted_cid)) else None)
         if snap_body is not None and (existing is None or existing[1] != snap_body):
-            key, claimed_local, claim_tok, created_cid, clear_cid = (slug, pr_number), False, None, (existing[0] if existing is not None else None), False
+            key, claimed_local, claim_tok, created_cid, clear_cid = (slug, pr_number), False, None, None, False
             with self._steward_update_lock:
                 if key not in self._steward_comment_inflight:
                     self._steward_comment_inflight.add(key); claimed_local = True  # noqa: E702
@@ -3877,7 +3879,7 @@ class Reconciler:
                                 cm = self._client.get_issue_comment(slug, persisted_cid, halt_on_unauthorized=False, allow_retry=False)
                                 cm_ok = isinstance(cm, Mapping) and isinstance(cm.get("issue_url"), str) and cm["issue_url"].strip().lower().rstrip("/").endswith(f"/repos/{slug}/issues/{pr_number}")
                                 live_existing = _find_steward_comment((cm,)) if cm_ok else None
-                                if live_existing is None: clear_cid = True  # noqa: E701
+                                if live_existing is None and (cm is None or bool(bot)): clear_cid = True  # noqa: E701
                             live_failing, live_pending, live_passing = _summarize_ci(self._client.list_check_runs(slug, head_sha), self._client.list_commit_statuses(slug, head_sha))
                             live_body = steward.format_steward_ci_comment(pr_number=pr_number, head_sha=head_sha, failing_checks=live_failing, builder_mention=_resolve_mention(), resolved=False) if live_failing else (steward.format_steward_ci_comment(pr_number=pr_number, head_sha=head_sha, failing_checks=(), resolved=True) if (not live_pending and live_passing and live_existing is not None) else None)
                             if live_existing is not None:

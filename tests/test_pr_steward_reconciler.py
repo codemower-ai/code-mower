@@ -225,9 +225,20 @@ class PrStewardReconcilerTests(unittest.TestCase):
             srv.prs[(REPO, 30)]["base"]["ref"] = "main"
             rec_restarted._reconcile_pr_steward(snap30, confirmed30, verdict=GateVerdict(repo=REPO, pr_number=30, head_sha=SHA_A, state="failure", description="f", reasons=("ci_failed",)), repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0, resolved_labels=("builder:cursor",), resolved_builder=None)
             self.assertEqual((len(srv.posted_comments), "@cursor" in srv.posted_comments[-1][1]), (before_c30 + 1, False))
-            srv.setup_pr(31, head_sha=SHA_A, mergeable_state="clean", labels=("builder:claude", "builder:claude_audit"), checks=fail_a)
+            srv.setup_pr(31, head_sha=SHA_A, mergeable_state="clean", labels=("builder:claude",), checks=fail_a)
             Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol_conflict}, state_store=store).reconcile_pr(REPO, 31)
             self.assertEqual((len(srv.posted_comments), "@claude" in srv.posted_comments[-1][1]), (before_c30 + 2, False))
+            # Stale snapshot comment ID must NEVER overwrite a newer persisted comment_id when live verification aborts!
+            persisted_id_26 = store.get_steward_ci_comment_id(REPO, 26)
+            stale_cm = ({"id": 9999, "body": f"old\n{steward.STEWARD_CI_COMMENT_MARKER}", "user": {"login": "code-mower-app[bot]", "type": "Bot"}},)
+            snap26_wrong_base = replace(snap26_stale, base_ref="other", comments=stale_cm)
+            rec_restarted._reconcile_pr_steward(snap26_wrong_base, srv.prs[(REPO, 26)], verdict=GateVerdict(repo=REPO, pr_number=26, head_sha=SHA_A, state="failure", description="f", reasons=("ci_failed",)), repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0)
+            self.assertEqual(store.get_steward_ci_comment_id(REPO, 26), persisted_id_26)
+            # Recorded builder lineage comment skips auto-update so head SHA never invalidates verified lineage!
+            srv.setup_pr(32, head_sha=SHA_A); before_u32 = len(srv.update_calls)  # noqa: E702
+            srv.comments[(REPO, 32)] = [{"id": 500, "body": "<!-- CODE_MOWER_BUILDER_LINEAGE: {} -->", "user": {"login": "owner", "type": "User"}}]
+            rec_restarted.reconcile_pr(REPO, 32)
+            self.assertEqual(len(srv.update_calls), before_u32)
 
 
 if __name__ == "__main__":
