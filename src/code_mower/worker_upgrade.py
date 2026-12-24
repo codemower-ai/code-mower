@@ -126,7 +126,7 @@ def _ver_matches(worker_row: Mapping[str, Any], target_version: str) -> bool:
 def preflight_worker_host(
     *, ssh_host: str | None, cp_url: str, token: str, worker_id: str, target_version: str,
     explicit_version: bool = False, allow_insecure_localhost: bool = False, check_control_plane: bool = True,
-    env_token: str | None = None, worker_status_fn: Callable[..., dict[str, Any]] | None = None,
+    check_active_drains: bool = True, env_token: str | None = None, worker_status_fn: Callable[..., dict[str, Any]] | None = None,
     status_fn: Callable[..., dict[str, Any]] | None = None,
     run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None,
 ) -> tuple[str | None, str | None]:
@@ -189,7 +189,7 @@ def preflight_worker_host(
                 return None, f"worker version {nv} is ahead of target {target_version}; pass --version {target_version} to pin"
     except (worker.WorkerError, worker_drain.WorkerDrainError, worker_service.WorkerServiceError, runners.RunnerError, ValueError, OSError) as exc:
         return None, f"worker_status: {_scrub(str(exc), token, env_token)}"
-    if check_control_plane:
+    if check_control_plane and check_active_drains:
         eff_status_fn = status_fn or worker_drain.fetch_worker_status
         try:
             pre_st = eff_status_fn(norm_cp_url, token, allow_insecure_localhost=eff_allow_loc)
@@ -404,13 +404,15 @@ def upgrade_worker_safely(
                 w_errors.append(f"drain: {_scrub(str(exc), clean_tok, env_token, drain_token)}")
 
             if not w_errors:
-                old_wid, post_err = preflight_worker_host(
+                post_wid, post_err = preflight_worker_host(
                     ssh_host=ssh_host, cp_url=norm_cp_url, token=clean_tok, worker_id=wid, target_version=valid_ver,
-                    explicit_version=explicit_version, allow_insecure_localhost=allow_insecure_localhost, check_control_plane=False,
-                    env_token=env_token, worker_status_fn=worker_status_fn, run=runner, env=safe_env, home=home,
+                    explicit_version=explicit_version, allow_insecure_localhost=allow_insecure_localhost, check_control_plane=True,
+                    check_active_drains=False, env_token=env_token, worker_status_fn=worker_status_fn, run=runner, env=safe_env, home=home,
                 )
                 if post_err is not None:
                     w_errors.append(post_err)
+                elif post_wid != old_wid:
+                    w_errors.append(f"worker_id changed during drain from {old_wid!r} to {post_wid!r}; aborting before update")
 
             if not w_errors and d_res is not None:
                 try:

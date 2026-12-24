@@ -250,9 +250,10 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         res_unreg = worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", worker_status_fn=lambda **_kw: _host_ok(), status_fn=lambda *_a, **_kw: _status_snap([_wrow("other-1", "3.1.0", 100.0)]), drain_fn=lambda *_a, **_kw: self.fail("must not drain unregistered worker"), worker_update_fn=lambda **_kw: self.fail("must not update"))
         self.assertEqual((res_unreg["ok"], "not registered" in res_unreg["error"]), (False, True))
 
-        ws_imm, imm_res = [_host_ok(), {**_host_ok(), "running": False}], []
-        res_imm = worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", worker_status_fn=lambda **_kw: ws_imm.pop(0), status_fn=lambda *_a, **_kw: _status_snap([_wrow("mac-1", "3.1.0", 95.0)]), drain_fn=lambda *_a, **kw: {**_dres("*", kw["reason"]), "waited": False}, worker_update_fn=lambda **_kw: self.fail("must not update"), resume_fn=lambda *_a, **kw: (imm_res.append(kw["expected_drain_token"]), {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0})[1])
-        self.assertEqual((res_imm["ok"], "not verified running" in res_imm["error"], imm_res), (False, True, [DRAIN_TOKEN]))
+        for post_st, exp_post in (({**_host_ok(), "running": False}, "not verified running"), (_host_ok(wid="mac-rotated"), "worker_id changed during drain"), (_host_ok(cp_ok=False), "credential check failed")):
+            ws_imm, imm_res = [_host_ok(), post_st], []
+            res_imm = worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", worker_status_fn=lambda _q=ws_imm, **_kw: _q.pop(0), status_fn=lambda *_a, **_kw: _status_snap([_wrow("mac-1", "3.1.0", 95.0)]), drain_fn=lambda *_a, **kw: {**_dres("*", kw["reason"]), "waited": False}, worker_update_fn=lambda **_kw: self.fail("must not update"), resume_fn=lambda *_a, _r=imm_res, **kw: (_r.append(kw["expected_drain_token"]), {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0})[1])
+            self.assertEqual((res_imm["ok"], exp_post in res_imm["error"], imm_res), (False, True, [DRAIN_TOKEN]))
 
         # Post-drain live running-version downgrade guard blocks update cleanly and releases drain.
         sr_dg, sc_dg = [""], [0]
