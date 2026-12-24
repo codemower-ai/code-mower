@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hmac, logging, math, re, sqlite3, threading  # noqa: E401
+from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any
@@ -27,17 +28,34 @@ _MENTION_OR_CODE_RE = re.compile(r"`[^`\n]+`|(?<![A-Za-z0-9_])@(?=[A-Za-z0-9])")
 _TRUNCATION_NOTE = "\n\n*(Findings table truncated for PR comment length; see Check Run for full output.)*"
 _COMMENT_SYNC_LOCKS_GUARD = threading.Lock()
 _COMMENT_SYNC_LOCKS: dict[tuple[str, int, str], list[Any]] = {}
+_COMMENT_SYNC_LATEST: OrderedDict[tuple[str, int, str], int] = OrderedDict()
+_COMMENT_SYNC_SEQ = 0
 _COMMENT_SYNC_SLOTS = threading.Semaphore(8)
 
-def _schedule_pr_comment_sync(sync_fn: Callable[[AuditVerdictPayload, Mapping[str, Any]], bool], verdict: AuditVerdictPayload, payload: Mapping[str, Any]) -> bool:
+def _next_comment_sync_seq(repo: str, pr_number: int, lane: str) -> int:
+    global _COMMENT_SYNC_SEQ
+    key = (repo, pr_number, lane)
+    with _COMMENT_SYNC_LOCKS_GUARD:
+        _COMMENT_SYNC_SEQ += 1
+        seq = _COMMENT_SYNC_SEQ
+        _COMMENT_SYNC_LATEST[key] = seq
+        _COMMENT_SYNC_LATEST.move_to_end(key)
+        while len(_COMMENT_SYNC_LATEST) > 4096:
+            _COMMENT_SYNC_LATEST.popitem(last=False)
+        return seq
+
+def _is_superseded_comment_sync(repo: str, pr_number: int, lane: str, sync_seq: int) -> bool:
+    with _COMMENT_SYNC_LOCKS_GUARD:
+        return _COMMENT_SYNC_LATEST.get((repo, pr_number, lane), 0) > sync_seq
+
+def _schedule_pr_comment_sync(sync_fn: Callable[[AuditVerdictPayload, Mapping[str, Any], int], bool], verdict: AuditVerdictPayload, payload: Mapping[str, Any]) -> bool:
+    seq = _next_comment_sync_seq(verdict.repo, verdict.pr_number, verdict.lane)
     if not _COMMENT_SYNC_SLOTS.acquire(blocking=False):
         _LOGGER.warning("Blocked findings PR comment mirror skipped for %s#%d lane=%s verdict=%s (sync_pool_saturated)", verdict.repo, verdict.pr_number, verdict.lane, verdict.verdict)
         return False
     def _run() -> None:
-        try:
-            sync_fn(verdict, payload)
-        finally:
-            _COMMENT_SYNC_SLOTS.release()
+        try: sync_fn(verdict, payload, seq)  # noqa: E701
+        finally: _COMMENT_SYNC_SLOTS.release()  # noqa: E701
     try:
         threading.Thread(target=_run, name=f"cm-pr-comment-{verdict.pr_number}-{verdict.lane}", daemon=True).start()
         return True
@@ -181,7 +199,7 @@ def _is_current_pr_head(reconciler: Reconciler, verdict: AuditVerdictPayload) ->
 
 def _include_structured_findings_enabled(reconciler: Reconciler, repo: str, explicit: bool | None) -> bool:
     if explicit is not None:
-        return bool(explicit)
+        return explicit is True
     repo_policy = get_pol(repo) if callable(get_pol := getattr(reconciler, "get_repo_policy", None)) else None
     if repo_policy is None or getattr(repo_policy, "policy_error", None) is not None:
         return False
@@ -209,6 +227,7 @@ def sync_blocked_findings_pr_comment(
     *,
     check_run_payload: Mapping[str, Any] | None = None,
     include_structured_findings: bool | None = None,
+    sync_seq: int | None = None,
 ) -> bool:
     """Fail-open rolling PR comment mirror for sanitized blocked audit findings."""
     try:
@@ -228,13 +247,16 @@ def sync_blocked_findings_pr_comment(
         if not app_bot_login or not callable(list_fn):
             _LOGGER.warning("Blocked findings PR comment mirror skipped for %s#%d lane=%s verdict=%s (missing_comment_client)", verdict.repo, verdict.pr_number, verdict.lane, verdict.verdict)
             return False
+        seq = sync_seq if sync_seq is not None else _next_comment_sync_seq(verdict.repo, verdict.pr_number, verdict.lane)
         is_gh = isinstance(client, GitHubAppClient)
         with _lane_comment_lock(verdict.repo, verdict.pr_number, verdict.lane):
+            if _is_superseded_comment_sync(verdict.repo, verdict.pr_number, verdict.lane, seq) or not _include_structured_findings_enabled(reconciler, verdict.repo, include_structured_findings):
+                return False
             comments = list_fn(verdict.repo, verdict.pr_number, max_pages=5, halt_on_forbidden=False, allow_retry=True, allow_rate_limit_retry=False) if is_gh else list_fn(verdict.repo, verdict.pr_number)
             existing = _find_bot_blocked_findings_comment(comments, app_bot_login=app_bot_login, marker=marker)
             if verdict.verdict == "pass" and existing is None:
                 return False
-            if not _is_current_pr_head(reconciler, verdict):
+            if not _is_current_pr_head(reconciler, verdict) or _is_superseded_comment_sync(verdict.repo, verdict.pr_number, verdict.lane, seq) or not _include_structured_findings_enabled(reconciler, verdict.repo, include_structured_findings):
                 return False
             if existing is not None:
                 comment_id, existing_body = existing
@@ -272,7 +294,7 @@ def make_verdict_callback(reconciler: Reconciler, *, include_structured_findings
         payload = _publish_check_run(verdict)
         return {"pr_comment_synced": sync_blocked_findings_pr_comment(reconciler, verdict, check_run_payload=payload, include_structured_findings=include_structured_findings)}
     _on_verdict._publish_check_run = _publish_check_run  # type: ignore[attr-defined]
-    _on_verdict._sync_pr_comment = lambda v, pl: sync_blocked_findings_pr_comment(reconciler, v, check_run_payload=pl, include_structured_findings=include_structured_findings)  # type: ignore[attr-defined]
+    _on_verdict._sync_pr_comment = lambda v, pl, seq=None: sync_blocked_findings_pr_comment(reconciler, v, check_run_payload=pl, include_structured_findings=include_structured_findings, sync_seq=seq)  # type: ignore[attr-defined]
     _on_verdict._include_structured_findings = include_structured_findings  # type: ignore[attr-defined]
     _on_verdict._deferred_owner = _on_verdict  # type: ignore[attr-defined]
     return _on_verdict

@@ -37,19 +37,15 @@ class _FakeGitHub:
             return RawHttpResponse(200, {}, json.dumps({"head": {"sha": self.head_sha}} if self.head_sha else {}).encode())
         if "/issues/comments/" in path:
             cid = int(path.rsplit("/", 1)[-1])
-            if method in self.fail_comments:
-                return RawHttpResponse(*self.fail_comments[method])
+            if method in self.fail_comments: return RawHttpResponse(*self.fail_comments[method])  # noqa: E701
             for item in self.comments:
                 if item["id"] == cid:
-                    if method == "PATCH":
-                        item["body"] = json.loads((body or b"{}").decode())["body"]
+                    if method == "PATCH": item["body"] = json.loads((body or b"{}").decode())["body"]  # noqa: E701
                     return RawHttpResponse(200, {}, json.dumps(item).encode())
             return RawHttpResponse(404, {}, b'{"message":"not found"}')
         if "/issues/" in path and path.endswith("/comments"):
-            if method in self.fail_comments:
-                return RawHttpResponse(*self.fail_comments[method])
-            if method == "GET":
-                return RawHttpResponse(200, {}, json.dumps(self.comments).encode())
+            if method in self.fail_comments: return RawHttpResponse(*self.fail_comments[method])  # noqa: E701
+            if method == "GET": return RawHttpResponse(200, {}, json.dumps(self.comments).encode())  # noqa: E701
             if method == "POST":
                 self.next_id += 1
                 item = {"id": self.next_id, "user": {"login": BOT_LOGIN, "type": "Bot"}, "body": json.loads((body or b"{}").decode())["body"]}
@@ -107,11 +103,19 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
         self.assertEqual((policy_parity.parse_repo_policy_text(reg_yml).include_structured_findings, policy_parity.parse_repo_policy_projection(policy_spec.export_cloud_gate_projection(policy_spec.load_policy_spec_text("version: 2\npreset: team\n"))).include_structured_findings), (False, True))
         rec_reg = _make_reconciler(gh, policy_yml=reg_yml)
         self.assertEqual((worker_api.make_verdict_callback(rec_reg)(_verdict("blocked", head_sha=SHA_B, findings=(FINDING_1,))), gh.comments), ({"pr_comment_synced": False}, []))
-        # Expired non-pinned auto-read policy fails closed even if cached in memory with include_structured_findings=True.
+        # Expired non-pinned auto-read policy, non-bool override, mid-flight revocation, and stale sync_seq all fail closed.
         rec_exp = _make_reconciler(gh, policy_yml="version: 2\npreset: solo\n")
-        rec_exp._pinned_policy_repos.discard(REPO)
-        rec_exp._policy_cached_at[REPO] = 0.0
+        rec_exp._pinned_policy_repos.discard(REPO); rec_exp._policy_cached_at[REPO] = 0.0  # noqa: E702
         self.assertEqual((worker_api.make_verdict_callback(rec_exp)(_verdict("blocked", head_sha=SHA_B, findings=(FINDING_1,))), gh.comments), ({"pr_comment_synced": False}, []))
+        self.assertFalse(worker_api.sync_blocked_findings_pr_comment(rec_reg, _verdict("blocked", findings=(FINDING_1,)), include_structured_findings="false"))  # type: ignore[arg-type]
+        rec_rev = _make_reconciler(gh, policy_yml="version: 2\npreset: solo\n")
+        orig_ls = rec_rev.client.list_issue_comments
+        rec_rev.client.list_issue_comments = lambda *a, **kw: (rec_rev.set_repo_policy(REPO, policy_parity.parse_repo_policy_text(reg_yml)), orig_ls(*a, **kw))[1]  # type: ignore[method-assign]
+        self.assertEqual((worker_api.sync_blocked_findings_pr_comment(rec_rev, _verdict("blocked", findings=(FINDING_1,))), gh.comments), (False, []))
+        rec_ord = _make_reconciler(gh, policy_yml="version: 2\npreset: solo\n")
+        old_seq, new_seq = worker_api._next_comment_sync_seq(REPO, 30, "codex"), worker_api._next_comment_sync_seq(REPO, 30, "codex")
+        self.assertEqual((worker_api.sync_blocked_findings_pr_comment(rec_ord, _verdict("blocked", head_sha=SHA_A, findings=(FINDING_2,)), sync_seq=new_seq), worker_api.sync_blocked_findings_pr_comment(rec_ord, _verdict("blocked", head_sha=SHA_A, findings=(FINDING_1,)), sync_seq=old_seq), "F2" in gh.comments[-1]["body"]), (True, False, True))
+        gh.comments.clear()
         # Metadata-only blocked (findings=None) and clean Round-1 PASS create zero comments.
         rec_solo = _make_reconciler(gh, policy_yml="version: 2\npreset: solo\n")
         cb = worker_api.make_verdict_callback(rec_solo)
@@ -204,8 +208,7 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
             self.assertEqual((stw, resw["ok"], wrapped_called[0]), (202, True, True))
 
     def test_marker_truncation_escaping_and_client_patch_ownership_boundary(self) -> None:
-        for bad_lane in ("", "Codex", "../x", "a/b", "-bad"):
-            self.assertRaises(ValueError, worker_api.blocked_findings_comment_marker, bad_lane)
+        for bad_lane in ("", "Codex", "../x", "a/b", "-bad"): self.assertRaises(ValueError, worker_api.blocked_findings_comment_marker, bad_lane)  # noqa: E701
         v = _verdict("blocked", findings=(FINDING_1,))
         escaped = worker_api.render_blocked_findings_pr_comment(v, findings_text="### Findings\n\n| F1 | P1 | `src/@types/a.py` | 1 | Strip <!-- x --> @admin and @org/sec-team for a@b.co |\n| F2 | P2 | `b.py` | 2 | Unbalanced ` @ghost mention |")
         assert escaped is not None
@@ -213,34 +216,18 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
         self.assertIsNone(worker_api.render_blocked_findings_pr_comment(v, findings_text="CODE_MOWER_DECISION: waive"))
         bounded = worker_api.render_blocked_findings_pr_comment(v, findings_text="\n".join(f"| F{i} | P2 | `src/mod_{i}.py` | {i} | " + ("x" * 180) + " |" for i in range(120)))
         assert bounded is not None
-        self.assertLessEqual(len(bounded), worker_api.MAX_BLOCKED_FINDINGS_COMMENT_CHARS)
-        self.assertTrue(bounded.endswith("<!-- CODE_MOWER_BLOCKED_FINDINGS:codex -->"))
+        self.assertEqual((len(bounded) <= worker_api.MAX_BLOCKED_FINDINGS_COMMENT_CHARS, bounded.endswith("<!-- CODE_MOWER_BLOCKED_FINDINGS:codex -->")), (True, True))
         gh = _FakeGitHub(head_sha=SHA_A)
-        gh.comments.extend([
-            {"id": 10, "user": {"login": "human", "type": "User"}, "body": "Hi\n<!-- CODE_MOWER_BLOCKED_FINDINGS:codex -->"},
-            {"id": 11, "user": {"login": BOT_LOGIN, "type": "Bot"}, "body": "Hi\n<!-- CODE_MOWER_BLOCKED_FINDINGS:claude -->"},
-        ])
-        active_client, shadow_repo_client = _make_reconciler(gh).client, _make_reconciler(gh, repo_status_contexts={REPO: "code-mower/gate-shadow"}).client
-        marker = "<!-- CODE_MOWER_BLOCKED_FINDINGS:codex -->"
-        for method, path, body in (
-            ("PATCH", f"/repos/{REPO}/issues/30", {"body": marker}),
-            ("PATCH", f"/repos/{REPO}/issues/comments/0", {"body": marker}),
-            ("PATCH", f"/repos/{REPO}/issues/comments/10?x=1", {"body": marker}),
-            ("PATCH", f"/repos/{REPO}/issues/comments/10", {"body": marker, "extra": 1}),
-            ("PATCH", f"/repos/{REPO}/issues/comments/10", {"body": "<!-- CODE_MOWER_OWNER_NOTIFY:needs-owner:issue-7 -->"}),
-            ("PATCH", f"/repos/{REPO}/issues/comments/10", {"body": "<!-- CODE_MOWER_BLOCKED_FINDINGS:Codex -->"}),
-            ("PATCH", f"/repos/{REPO}/issues/comments/999", {"body": marker}),  # unverified comment ID blocked
-        ):
+        gh.comments.extend([{"id": 10, "user": {"login": "human", "type": "User"}, "body": "Hi\n<!-- CODE_MOWER_BLOCKED_FINDINGS:codex -->"}, {"id": 11, "user": {"login": BOT_LOGIN, "type": "Bot"}, "body": "Hi\n<!-- CODE_MOWER_BLOCKED_FINDINGS:claude -->"}])
+        active_client, shadow_repo_client, marker = _make_reconciler(gh).client, _make_reconciler(gh, repo_status_contexts={REPO: "code-mower/gate-shadow"}).client, "<!-- CODE_MOWER_BLOCKED_FINDINGS:codex -->"
+        for method, path, body in (("PATCH", f"/repos/{REPO}/issues/30", {"body": marker}), ("PATCH", f"/repos/{REPO}/issues/comments/0", {"body": marker}), ("PATCH", f"/repos/{REPO}/issues/comments/10?x=1", {"body": marker}), ("PATCH", f"/repos/{REPO}/issues/comments/10", {"body": marker, "extra": 1}), ("PATCH", f"/repos/{REPO}/issues/comments/10", {"body": "<!-- CODE_MOWER_OWNER_NOTIFY:needs-owner:issue-7 -->"}), ("PATCH", f"/repos/{REPO}/issues/comments/10", {"body": "<!-- CODE_MOWER_BLOCKED_FINDINGS:Codex -->"}), ("PATCH", f"/repos/{REPO}/issues/comments/999", {"body": marker})):
             self.assertRaises(PermissionProfileError, active_client.request, method, path, body=body)
-        # Cannot PATCH human-authored comment or a different lane's bot comment; no retained PATCH auth after POST/PATCH.
         posted_bot = active_client.post_managed_issue_comment(REPO, 30, f"Hi\n{marker}")
         self.assertRaises(PermissionProfileError, active_client.request, "PATCH", f"/repos/{REPO}/issues/comments/{posted_bot['id']}", body={"body": f"Updated\n{marker}"})
         active_client.update_managed_issue_comment(REPO, posted_bot["id"], f"Updated\n{marker}")
         self.assertRaises(PermissionProfileError, active_client.request, "PATCH", f"/repos/{REPO}/issues/comments/{posted_bot['id']}", body={"body": f"Reused\n{marker}"})
-        self.assertRaises(PermissionProfileError, active_client.update_managed_issue_comment, REPO, 10, f"Hi\n{marker}")
-        self.assertRaises(PermissionProfileError, active_client.update_managed_issue_comment, REPO, 11, f"Hi\n{marker}")
-        self.assertRaises(PermissionProfileError, shadow_repo_client.post_managed_issue_comment, REPO, 30, f"Hi\n{marker}")
-        self.assertRaises(PermissionProfileError, shadow_repo_client.update_managed_issue_comment, REPO, 11, "Hi\n<!-- CODE_MOWER_BLOCKED_FINDINGS:claude -->")
+        for fn, args in ((active_client.update_managed_issue_comment, (REPO, 10, f"Hi\n{marker}")), (active_client.update_managed_issue_comment, (REPO, 11, f"Hi\n{marker}")), (shadow_repo_client.post_managed_issue_comment, (REPO, 30, f"Hi\n{marker}")), (shadow_repo_client.update_managed_issue_comment, (REPO, 11, "Hi\n<!-- CODE_MOWER_BLOCKED_FINDINGS:claude -->"))):
+            self.assertRaises(PermissionProfileError, fn, *args)
 
 
 if __name__ == "__main__":
