@@ -16,7 +16,7 @@ AutoMergePolicy = policy_spec.AutoMergePolicy
 RepoPolicy = make_dataclass("RepoPolicy", [("p2_round_limit", int | None, None), ("p2_limit_require_owner", bool, False), ("protected_paths", tuple[str, ...], cm_config.DEFAULT_PROTECTED_PATHS), ("decision_authorities", tuple[str, ...], ()), ("owner_logins", tuple[str, ...], ()), ("gate_publisher", str, cm_config.DEFAULT_GATE_PUBLISHER), ("gate_publisher_explicit", bool, False), ("from_default_branch_config", bool, False), ("policy_error", str | None, None),
     ("pr_ops_config", Mapping[str, Any] | None, None), ("auto_approve", cm_auto_approve.AutoApprovePolicy | None, None),
     ("max_pr_lines", int | None, None), ("max_pr_files", int | None, None),
-    ("auto_merge", AutoMergePolicy, AutoMergePolicy()), ("blocker_severities", tuple[str, ...], cm_config.VALID_BLOCKER_SEVERITIES), ("docs_only_severities", tuple[str, ...] | None, None), ("policy_profile", str | None, None), ("p2_followup_issue", str | int | None, None), ("include_structured_findings", bool, False), ("effort", str | None, None)], frozen=True)
+    ("auto_merge", AutoMergePolicy, AutoMergePolicy()), ("blocker_severities", tuple[str, ...], cm_config.VALID_BLOCKER_SEVERITIES), ("docs_only_severities", tuple[str, ...] | None, None), ("policy_profile", str | None, None), ("p2_followup_issue", str | int | None, None), ("include_structured_findings", bool, False), ("effort", str | None, None), ("steward_auto_update_branch", bool, False), ("steward_surface_ci_failures", bool, False)], frozen=True)
 _PR_SIZE_KEYS, _PR_SIZE_TARGETS = ("max_pr_lines", "max_pr_files"), frozenset({"pr_size", "pr-size", "pr_size_exceeded", "max_pr_lines", "max_pr_files"})
 _AUDIT_CHECK_PREFIX, _MAX_CHECK_RUN_HINT_CHARS = "code-mower/audit/", 200
 _CHECK_RUN_TITLE_RE = re.compile(r"^PR #(?P<pr>[1-9][0-9]{0,9}) (?P<lane>[a-z0-9][a-z0-9_-]{0,31}) audit - (?P<verdict>pass|blocked)$")
@@ -116,7 +116,8 @@ def _policy_from_config(parsed: Mapping[str, Any]) -> RepoPolicy:
     resolved_prof = policy_profiles.resolve_policy_profile(audit["policy_profile"]).name if (isinstance(audit, Mapping) and audit.get("policy_profile") is not None) else None
     pol_prof = resolved_prof if (resolved_prof == "solo" or norm_bsevs != cm_config.VALID_BLOCKER_SEVERITIES) else None
     inc_findings = cm_config.publication_settings_from_config(parsed)["include_structured_findings"]
-    return RepoPolicy(None if "P2" not in bsevs else p2_cfg.p2_round_limit, p2_cfg.p2_limit_require_owner, p2_cfg.protected_paths, tuple(dict.fromkeys(a.strip().lower() for a in auth if a.strip())), tuple(dict.fromkeys(o.strip().lower() for o in owners if o.strip())), pub, isinstance(parsed.get("gate"), Mapping) and "publisher" in parsed["gate"], True, None, pr_ops_cfg, auto_approve, auto_merge=auto_merge, blocker_severities=norm_bsevs, docs_only_severities=docs_only_sevs, effort=effort, policy_profile=pol_prof, p2_followup_issue=p2_cfg.p2_followup_issue, include_structured_findings=inc_findings, **limits)
+    steward_cfg = cm_config.steward_settings_from_config(parsed)
+    return RepoPolicy(None if "P2" not in bsevs else p2_cfg.p2_round_limit, p2_cfg.p2_limit_require_owner, p2_cfg.protected_paths, tuple(dict.fromkeys(a.strip().lower() for a in auth if a.strip())), tuple(dict.fromkeys(o.strip().lower() for o in owners if o.strip())), pub, isinstance(parsed.get("gate"), Mapping) and "publisher" in parsed["gate"], True, None, pr_ops_cfg, auto_approve, auto_merge=auto_merge, blocker_severities=norm_bsevs, docs_only_severities=docs_only_sevs, effort=effort, policy_profile=pol_prof, p2_followup_issue=p2_cfg.p2_followup_issue, include_structured_findings=inc_findings, steward_auto_update_branch=steward_cfg["auto_update_branch"], steward_surface_ci_failures=steward_cfg["surface_ci_failures"], **limits)
 def _read_strict_json_map(raw: str, fp: str) -> dict[str, Any]:
     if not raw:
         try:
@@ -126,7 +127,7 @@ def _read_strict_json_map(raw: str, fp: str) -> dict[str, Any]:
     if not isinstance(pl := _strict_json_obj(raw), Mapping) or any(not str(k).strip() for k in pl) or len(norm := {str(k).strip().lower(): v for k, v in pl.items()}) != len(pl):
         raise ValueError("config must be a JSON object with unique non-empty repo keys")
     return norm
-POLICY_PROJECTION_VERSION: int = 2  # Bump whenever _POLICY_PROJECTION_KEYS or projection defaults change.
+POLICY_PROJECTION_VERSION: int = 3  # Bump whenever _POLICY_PROJECTION_KEYS or projection defaults change.
 _POLICY_PROJECTION_KEYS = frozenset({
     *_PR_SIZE_KEYS,
     "p2_round_limit",
@@ -136,7 +137,7 @@ _POLICY_PROJECTION_KEYS = frozenset({
     "decision_authorities",
     "owner_logins",
     "gate_publisher",
-    "pr_ops_config", "auto_approve", "auto_merge", "blocker_severities", "docs_only_severities", "effort", "policy_profile", "include_structured_findings",
+    "pr_ops_config", "auto_approve", "auto_merge", "blocker_severities", "docs_only_severities", "effort", "policy_profile", "include_structured_findings", "steward",
 })
 
 
@@ -213,6 +214,12 @@ def parse_repo_policy_projection(data: Mapping[str, Any]) -> RepoPolicy:
                 raise ValueError("include_structured_findings must be a boolean")
         else:
             inc_findings = False
+        if "steward" in data:
+            if not isinstance(data["steward"], Mapping):
+                raise ValueError("steward must be a mapping")
+            steward_pol = policy_spec.parse_steward_policy(data["steward"])
+        else:
+            steward_pol = policy_spec.StewardPolicy()
     except (cm_config.ConfigError, ValueError, TypeError):
         return RepoPolicy(policy_error="repo_policy_invalid")
     return RepoPolicy(
@@ -234,6 +241,8 @@ def parse_repo_policy_projection(data: Mapping[str, Any]) -> RepoPolicy:
         policy_profile=policy_profile,
         p2_followup_issue=p2_followup_issue,
         include_structured_findings=inc_findings,
+        steward_auto_update_branch=steward_pol.auto_update_branch,
+        steward_surface_ci_failures=steward_pol.surface_ci_failures,
         **limits,
     )
 
@@ -269,6 +278,8 @@ def export_repo_policy_projection(config_text: str) -> dict[str, Any]:
     if policy.policy_profile is not None and (policy.policy_profile == "solo" or policy.blocker_severities != cm_config.VALID_BLOCKER_SEVERITIES): projection["policy_profile"] = policy.policy_profile  # noqa: E701
     if policy.p2_followup_issue is not None: projection["p2_followup_issue"] = policy.p2_followup_issue  # noqa: E701
     if policy.include_structured_findings: projection["include_structured_findings"] = True  # noqa: E701
+    if policy.steward_auto_update_branch or policy.steward_surface_ci_failures:
+        projection["steward"] = {"auto_update_branch": policy.steward_auto_update_branch, "surface_ci_failures": policy.steward_surface_ci_failures}
     if parse_repo_policy_projection(projection).policy_error is not None:
         raise ValueError("repo_policy_invalid")
     return projection

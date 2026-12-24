@@ -36,7 +36,7 @@ _MAX_CONFIG_BYTES = 131072
 _SAFE_POLICY_PATH_RE = re.compile(r"^[A-Za-z0-9._/+-]+$")
 _V2_TOP_LEVEL_KEYS = frozenset({
     "version", "preset", "blocking", "lanes", "gate_publisher",
-    "protected_paths", "budgets", "auto_approve", "auto_merge", "publication", "effort",
+    "protected_paths", "budgets", "auto_approve", "auto_merge", "publication", "effort", "steward",
 })
 
 
@@ -112,6 +112,10 @@ def _validate_stdlib_v2(cfg: dict[str, Any], target: Path) -> None:
     if "effort" in cfg and cfg["effort"] is not None:
         if not isinstance(cfg["effort"], str) or cfg["effort"].strip().lower() not in {"auto", "low", "medium", "high"}:
             raise yaml_subset.ConfigError(f"invalid effort {cfg['effort']!r}: {target}")
+    if "steward" in cfg:
+        st = cfg["steward"]
+        if not isinstance(st, dict) or not (set(st) <= {"auto_update_branch", "surface_ci_failures"}) or any(type(v) is not bool for v in st.values()):
+            raise yaml_subset.ConfigError(f"invalid steward section: {target}")
 
 
 def _default_builder_identity() -> dict[str, dict[str, str]]:

@@ -14,13 +14,13 @@ POLICY_WITH_NEW_FIELDS = POLICY_V2_A + "effort: low\npublication:\n  include_str
 class PolicyProjectionCacheVersionTests(unittest.TestCase):
     def test_branch_tag_incorporates_policy_projection_version(self) -> None:
         legacy_tag = hashlib.sha256(b"main").hexdigest()[:24]
-        v2_tag = Reconciler._branch_tag("main")
-        self.assertEqual(policy_parity.POLICY_PROJECTION_VERSION, 2)
-        self.assertEqual(v2_tag, hashlib.sha256(b"v2:main").hexdigest()[:24])
-        self.assertNotEqual(v2_tag, legacy_tag)
-        with mock.patch.object(policy_parity, "POLICY_PROJECTION_VERSION", 3):
-            self.assertEqual(Reconciler._branch_tag("main"), hashlib.sha256(b"v3:main").hexdigest()[:24])
-            self.assertNotEqual(Reconciler._branch_tag("main"), v2_tag)
+        v3_tag = Reconciler._branch_tag("main")
+        self.assertEqual(policy_parity.POLICY_PROJECTION_VERSION, 3)
+        self.assertEqual(v3_tag, hashlib.sha256(b"v3:main").hexdigest()[:24])
+        self.assertNotEqual(v3_tag, legacy_tag)
+        with mock.patch.object(policy_parity, "POLICY_PROJECTION_VERSION", 4):
+            self.assertEqual(Reconciler._branch_tag("main"), hashlib.sha256(b"v4:main").hexdigest()[:24])
+            self.assertNotEqual(Reconciler._branch_tag("main"), v3_tag)
 
     def test_legacy_unexpired_rows_refresh_and_upgrade_immediately(self) -> None:
         legacy_tag = hashlib.sha256(b"main").hexdigest()[:24]

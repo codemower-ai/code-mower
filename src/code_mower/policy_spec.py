@@ -28,9 +28,10 @@ else:
 
 POLICY_SPEC_PATH, POLICY_SPEC_VERSION, REGULATED_BASELINE_PROTECTED_PATHS = ".code-mower/policy.yml", 2, ("migrations/", "auth/", "security/")
 POLICY_SPEC_SCHEMA, TRANSLATE_PREVIEW_SCHEMA = "code_mower.policySpec.v2", "code_mower.policyTranslatePreview.v1"
-ALLOWED_TOP_LEVEL_KEYS = frozenset({"version", "preset", "blocking", "lanes", "gate_publisher", "protected_paths", "budgets", "auto_approve", "auto_merge", "publication", "effort"})
+ALLOWED_TOP_LEVEL_KEYS = frozenset({"version", "preset", "blocking", "lanes", "gate_publisher", "protected_paths", "budgets", "auto_approve", "auto_merge", "publication", "effort", "steward"})
 ALLOWED_AUTO_MERGE_KEYS = frozenset({"enabled", "method", "require_label", "delete_branch"})
 ALLOWED_PUBLICATION_KEYS = frozenset({"include_structured_findings"})
+ALLOWED_STEWARD_KEYS = frozenset({"auto_update_branch", "surface_ci_failures"})
 ALLOWED_AUTO_MERGE_METHODS, DEFAULT_AUTO_MERGE_METHOD, MAX_AUTO_MERGE_LABEL_LEN = frozenset({"squash"}), "squash", 50
 ALLOWED_BLOCKING_KEYS, ALLOWED_BUDGET_KEYS = frozenset({"severities", "docs_only_severities", "p2_round_limit"}), frozenset({"max_diff_bytes", "max_pr_lines", "max_budget_usd"})
 ALLOWED_POLICY_GATE_PUBLISHERS, DEFAULT_POLICY_GATE_PUBLISHER = frozenset({"cloud_app", "github_actions"}), "cloud_app"
@@ -144,6 +145,29 @@ def parse_publication_policy(raw: Mapping[str, Any] | None, *, default_include_s
         include_structured_findings=raw.get("include_structured_findings", default_include_structured_findings),
     )
 
+
+@dataclass(frozen=True)
+class StewardPolicy:
+    """Opt-in PR stewarding policy (both flags disabled by default)."""
+
+    auto_update_branch: bool = False
+    surface_ci_failures: bool = False
+
+    def __post_init__(self) -> None:
+        if type(self.auto_update_branch) is not bool: raise PolicySpecError("steward.auto_update_branch must be a boolean")  # noqa: E701
+        if type(self.surface_ci_failures) is not bool: raise PolicySpecError("steward.surface_ci_failures must be a boolean")  # noqa: E701
+
+    def to_dict(self) -> dict[str, bool]:
+        return {"auto_update_branch": self.auto_update_branch, "surface_ci_failures": self.surface_ci_failures}
+
+
+def parse_steward_policy(raw: Mapping[str, Any] | None) -> StewardPolicy:
+    """Strictly parse an opt-in `steward` mapping, failing closed on unknown keys or invalid types."""
+    if raw is None: return StewardPolicy()  # noqa: E701
+    if not isinstance(raw, Mapping): raise PolicySpecError("steward must be a mapping")  # noqa: E701
+    _reject_unknown(raw, ALLOWED_STEWARD_KEYS, "steward")
+    return StewardPolicy(auto_update_branch=raw.get("auto_update_branch", False), surface_ci_failures=raw.get("surface_ci_failures", False))
+
 _UNSET_PUBLICATION: Any = object()
 
 @dataclass(frozen=True)
@@ -157,6 +181,7 @@ class PolicySpec:
     publication: PublicationPolicy = field(default=_UNSET_PUBLICATION)
     docs_only_severities: tuple[str, ...] | None = None
     effort: str | None = None
+    steward: StewardPolicy = field(default_factory=StewardPolicy)
 
     def __post_init__(self) -> None:
         if self.publication is _UNSET_PUBLICATION:
@@ -183,6 +208,8 @@ class PolicySpec:
             raise PolicySpecError("auto_merge must be an AutoMergePolicy")
         if not isinstance(self.publication, PublicationPolicy):
             raise PolicySpecError("publication must be a PublicationPolicy")
+        if not isinstance(self.steward, StewardPolicy):
+            raise PolicySpecError("steward must be a StewardPolicy")
         try:
             normalized = cm_auto_approve.parse_auto_approve_policy(
                 self.auto_approve.to_dict(), protected_paths=self.protected_paths
@@ -210,6 +237,7 @@ class PolicySpec:
             "auto_merge": self.auto_merge.to_dict(),
             "publication": self.publication.to_dict(),
             **({"effort": self.effort} if self.effort is not None else {}),
+            "steward": self.steward.to_dict(),
         }
 
 
@@ -352,6 +380,10 @@ def parse_policy_spec(raw: Mapping[str, Any]) -> PolicySpec:
         if "publication" in raw and not isinstance(raw_publication, Mapping):
             raise PolicySpecError("publication must be a mapping")
         publication = parse_publication_policy(raw_publication, default_include_structured_findings=default_include_structured_findings_for_preset(profile.name, gate_publisher=gate_pub))
+        raw_steward = raw.get("steward")
+        if "steward" in raw and not isinstance(raw_steward, Mapping):
+            raise PolicySpecError("steward must be a mapping")
+        steward = parse_steward_policy(raw_steward)
         if "budgets" in raw and raw["budgets"] is None: raise PolicySpecError("budgets must be a mapping")  # noqa: E701
         max_diff, max_lines, max_budget = _parse_budgets(raw.get("budgets"))
         max_pr_lines_explicit = isinstance(raw_budgets := raw.get("budgets"), Mapping) and "max_pr_lines" in raw_budgets
@@ -362,7 +394,7 @@ def parse_policy_spec(raw: Mapping[str, Any]) -> PolicySpec:
         POLICY_SPEC_VERSION, profile.name, severities, p2_limit, lanes, gate_pub,
         effective_protected_paths, max_diff, max_lines, max_budget, auto_approve=auto_approve,
         auto_merge=auto_merge, publication=publication, max_pr_lines_explicit=max_pr_lines_explicit,
-        docs_only_severities=docs_only_severities, effort=effort,
+        docs_only_severities=docs_only_severities, effort=effort, steward=steward,
     )
 
 
@@ -393,6 +425,7 @@ def compile_policy_spec_to_config(spec_or_mapping: PolicySpec | Mapping[str, Any
         "auto_approve": spec.auto_approve.to_dict(),
         "auto_merge": spec.auto_merge.to_dict(),
         "publication": spec.publication.to_dict(),
+        "steward": spec.steward.to_dict(),
         "gate": {"publisher": "actions" if spec.gate_publisher == "github_actions" else "cloud_app"},
         "merge_authority_excludes_author": True,
         "builder_identity": _canonical_builder_identity(),
@@ -435,6 +468,8 @@ def export_cloud_gate_projection(spec_or_mapping: PolicySpec | Mapping[str, Any]
         projection["effort"] = spec.effort
     if spec.publication.include_structured_findings:
         projection["include_structured_findings"] = True
+    if spec.steward.auto_update_branch or spec.steward.surface_ci_failures:
+        projection["steward"] = spec.steward.to_dict()
     if spec.preset == "solo" or spec.blocking_severities != cm_config.VALID_BLOCKER_SEVERITIES:
         projection["policy_profile"] = spec.preset
     return projection

@@ -48,6 +48,7 @@ _POSITIVE_INT_STR_RE = re.compile(r"^[1-9][0-9]*$")
 ALL_SEVERITIES, VALID_BLOCKER_SEVERITIES, DEFAULT_BLOCKER_SEVERITIES = ("P0", "P1", "P2", "P3"), ("P0", "P1", "P2"), ("P0", "P1", "P2")
 MANDATORY_BLOCKER_SEVERITIES, MAX_TRUSTED_CONFIG_BYTES = frozenset({"P0", "P1"}), 128 * 1024
 ALLOWED_PUBLICATION_KEYS = {"include_structured_findings"}
+ALLOWED_STEWARD_KEYS = frozenset({"auto_update_branch", "surface_ci_failures"})
 ALLOWED_GATE_KEYS, ALLOWED_GATE_PUBLISHERS, DEFAULT_GATE_PUBLISHER = frozenset({"publisher"}), frozenset({"actions", "cloud_app"}), "actions"
 ALLOWED_BRANCH_PROTECTION_KEYS = frozenset({"enabled", "strict", "require_pr", "required_approvals", "required_checks", "require_gate"})
 ALLOWED_BRANCH_PROTECTION_STAGES = ("auto", "ci", "gate")
@@ -950,6 +951,19 @@ def publication_settings_from_config(config: Mapping[str, Any]) -> dict[str, boo
     return {"include_structured_findings": value}
 
 
+def steward_settings_from_config(config: Mapping[str, Any]) -> dict[str, bool]:
+    """Return normalized PR steward policy flags (both disabled by default)."""
+    if not isinstance(config, Mapping): raise ValueError("config must be a mapping")  # noqa: E701
+    if "steward" not in config: return {"auto_update_branch": False, "surface_ci_failures": False}  # noqa: E701
+    if not isinstance(raw := config.get("steward"), Mapping): raise ValueError("steward must be a mapping")  # noqa: E701
+    if extra := sorted(set(raw) - ALLOWED_STEWARD_KEYS): raise ValueError(f"steward.{extra[0]} must be one of {', '.join(sorted(ALLOWED_STEWARD_KEYS))}")  # noqa: E701
+    out: dict[str, bool] = {}
+    for key in ("auto_update_branch", "surface_ci_failures"):
+        if type(val := raw.get(key, False)) is not bool: raise ValueError(f"steward.{key} must be true or false")  # noqa: E701
+        out[key] = val
+    return out
+
+
 def parse_gate_publisher(raw: Any, *, field_name: str = "gate.publisher") -> str:
     if not isinstance(raw, str) or raw not in ALLOWED_GATE_PUBLISHERS:
         raise ValueError(f"{field_name} must be one of {', '.join(sorted(ALLOWED_GATE_PUBLISHERS))}")
@@ -1404,6 +1418,12 @@ def validate_config(config: Mapping[str, Any]) -> list[ConfigIssue]:
                 parse_gate_publisher(gate_map.get("publisher"))
             except ValueError as exc:
                 issues.append(ConfigIssue("gate.publisher", str(exc)))
+
+    if "steward" in config:
+        steward_map = _as_mapping(config.get("steward"), "steward", issues)
+        allowed_st = ", ".join(sorted(ALLOWED_STEWARD_KEYS))
+        issues.extend(ConfigIssue(f"steward.{k}", f"must be one of {allowed_st}") for k in steward_map if k not in ALLOWED_STEWARD_KEYS)
+        issues.extend(ConfigIssue(f"steward.{k}", "must be true or false") for k in ("auto_update_branch", "surface_ci_failures") if k in steward_map and type(steward_map.get(k)) is not bool)
 
     if (raw_bp := config.get("branch_protection")) is not None:
         bp_map, allowed_bp = _as_mapping(raw_bp, "branch_protection", issues), ", ".join(sorted(ALLOWED_BRANCH_PROTECTION_KEYS))

@@ -54,6 +54,7 @@ from .profiles import (
     assert_managed_pr_ops_label,
     validate_shadow_status_context,
 )
+from .steward import STEWARD_CI_COMMENT_MARKER
 
 MAX_API_RESPONSE_BYTES = 8 * 1024 * 1024
 DEFAULT_MAX_ETAG_ENTRIES = 4096
@@ -372,6 +373,13 @@ def _blocked_findings_marker_from_body(text: object) -> str | None:
     comments = re.findall(r"<!--.*?-->", text, re.S)
     return comments[0] if len(comments) == 1 and _BLOCKED_FINDINGS_MARKER_RE.fullmatch(comments[0]) else None
 
+def _rolling_comment_marker_from_body(text: object) -> str | None:
+    if (bf := _blocked_findings_marker_from_body(text)) is not None:
+        return bf
+    if isinstance(text, str) and text.count("<!--") == 1 and text.count("-->") == 1 and re.findall(r"<!--.*?-->", text, re.S) == [STEWARD_CI_COMMENT_MARKER]:
+        return STEWARD_CI_COMMENT_MARKER
+    return None
+
 def _comment_mutation(text: object, *, issue_number: int | None = None) -> str:
     if not isinstance(text, str) or not 0 < len(text) <= 16_384:
         raise PermissionProfileError("invalid managed comment length or type")
@@ -397,6 +405,8 @@ def _comment_mutation(text: object, *, issue_number: int | None = None) -> str:
             return "post_p2_graduation_comment"
     if count == 1 and _BLOCKED_FINDINGS_MARKER_RE.fullmatch(comments[0]):
         return "publish_audit_check_run"
+    if count == 1 and comments[0] == STEWARD_CI_COMMENT_MARKER:
+        return "post_steward_ci_comment"
     raise PermissionProfileError("expected one managed comment family")
 
 def _pr_ops_mutation(method: str, parts: list[str], body: Mapping[str, Any] | None, checks_write: bool) -> str:
@@ -422,9 +432,10 @@ def _pr_ops_mutation(method: str, parts: list[str], body: Mapping[str, Any] | No
             op = _comment_mutation(text, issue_number=int(num))
             if op != "publish_audit_check_run" or checks_write is True:
                 return op
-        case "PATCH", ["issues", "comments", cid], {"body": text, **extra} if not extra and checks_write is True and re.fullmatch(r"[1-9][0-9]*", cid):
-            if _comment_mutation(text) == "publish_audit_check_run":
-                return "publish_audit_check_run"
+        case "PATCH", ["issues", "comments", cid], {"body": text, **extra} if not extra and re.fullmatch(r"[1-9][0-9]*", cid):
+            op = _comment_mutation(text)
+            if op == "post_steward_ci_comment" or (op == "publish_audit_check_run" and checks_write is True):
+                return op
         case "POST", ["check-runs"], {"name": str(name), "head_sha": str(sha), **options} if checks_write is True:
             status, conclusion = options.get("status", "queued"), options.get("conclusion")
             output, url = options.get("output", {}), options.get("details_url")
@@ -740,14 +751,14 @@ class GitHubAppClient:
             if not pr_ops or "?" in path:
                 raise PermissionProfileError("PR ops writes require active_pr_ops and no query")
             op = _pr_ops_mutation(upper_method, repo_subpath, body, self._allow_checks_write)
-            if (op in {"create_p2_followup_issue", "post_p2_graduation_comment"} or (op == "publish_audit_check_run" and repo_subpath[0] == "issues")) and not repo_active:
+            if (op in {"create_p2_followup_issue", "post_p2_graduation_comment", "post_steward_ci_comment"} or (op == "publish_audit_check_run" and repo_subpath[0] == "issues")) and not repo_active:
                 raise PermissionProfileError(f"{op} requires active publish mode for {slug!r}")
             if upper_method == "PATCH":
-                marker = _blocked_findings_marker_from_body(body.get("body") if isinstance(body, Mapping) else None)
+                marker = _rolling_comment_marker_from_body(body.get("body") if isinstance(body, Mapping) else None)
                 with self._status_creator_lock:
                     auth = self._active_patch_auth.get(threading.get_ident())
                 if not marker or auth != (slug, int(repo_subpath[2]), marker):
-                    raise PermissionProfileError("PATCH requires live verified bot-authored blocked-findings comment ownership")
+                    raise PermissionProfileError("PATCH requires live verified bot-authored rolling comment ownership")
             self._profile.assert_mutation_allowed(op)
             return
         if upper_method in {"GET", "HEAD"}:
@@ -1254,12 +1265,13 @@ class GitHubAppClient:
 
     def update_managed_issue_comment(self, repo: str, comment_id: int, body: str, *, halt_on_forbidden: bool = True, halt_on_unauthorized: bool = True, allow_retry: bool = True, before_patch: Callable[[], bool] | None = None) -> dict[str, Any]:
         slug, cid = self._allowlist.assert_allowed(repo), _positive_id(comment_id)
-        if _comment_mutation(body) != "publish_audit_check_run" or not (marker := _blocked_findings_marker_from_body(body)):
-            raise PermissionProfileError("PATCH only permits blocked-findings managed comments")
+        op = _comment_mutation(body)
+        if op not in {"publish_audit_check_run", "post_steward_ci_comment"} or not (marker := _rolling_comment_marker_from_body(body)):
+            raise PermissionProfileError("PATCH only permits rolling managed comments")
         pr_ops = self._profile.name == self._token_provider.config.profile.name == "active_pr_ops" and self._profile.allows_pr_ops
         repo_active = self._repo_status_contexts is None or self._repo_status_contexts.get(slug) == GATE_STATUS_CONTEXT
-        if not pr_ops or not self._allow_checks_write or not repo_active:
-            raise PermissionProfileError(f"PATCH requires active_pr_ops with allow_checks_write and active publish mode for {slug!r}")
+        if not pr_ops or (op == "publish_audit_check_run" and not self._allow_checks_write) or not repo_active:
+            raise PermissionProfileError(f"PATCH requires active_pr_ops and active publish mode for {slug!r}")
         expected_bot = self.status_creator_login
         if not expected_bot:
             raise PermissionProfileError("PATCH requires known app bot login to verify comment ownership")
@@ -1267,9 +1279,9 @@ class GitHubAppClient:
         user = existing.get("user") if isinstance(existing, Mapping) else None
         login = str(user.get("login") or "").strip().lower() if isinstance(user, Mapping) else ""
         user_type = str(user.get("type") or "").strip().lower() if isinstance(user, Mapping) else ""
-        existing_marker = _blocked_findings_marker_from_body(existing.get("body") if isinstance(existing, Mapping) else None)
+        existing_marker = _rolling_comment_marker_from_body(existing.get("body") if isinstance(existing, Mapping) else None)
         if not existing or login != expected_bot or (user_type and user_type != "bot") or existing_marker != marker:
-            raise PermissionProfileError("PATCH denied: target comment is not an existing app-authored comment for this lane")
+            raise PermissionProfileError("PATCH denied: target comment is not an existing app-authored rolling comment")
         if before_patch is not None and before_patch() is not True:
             raise PermissionProfileError("PATCH denied: publication authorization revoked before write")
         path, tid = f"{self._repo_prefix(slug)}/issues/comments/{cid}", threading.get_ident()
