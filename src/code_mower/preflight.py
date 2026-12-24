@@ -138,6 +138,7 @@ class PreflightLaneRequest:
     diff_incomplete_reason: str | None = None
     mode_change_line_counts: Mapping[str, tuple[int, int]] | None = None
     effort: str | None = None
+    effort_resolved: bool = False
 
 
 RunnerCallable = Callable[[PreflightLaneRequest], Mapping[str, Any]]
@@ -1014,6 +1015,27 @@ def _resolve_antigravity_cli() -> str:
     raise PreflightError("RUNNER_UNAVAILABLE", "agy CLI not found in PATH or ANTIGRAVITY_CLI_COMMAND/ANTIGRAVITY_CLI_PATH")
 
 
+def _resolve_effective_lane_effort(lane: str, policy_effort: str | None, *, env: Mapping[str, str] | None = None) -> str | None:
+    """Resolve effective reasoning effort for a preflight lane, applying provider env overrides."""
+    src_env = os.environ if env is None else env
+    try:
+        if lane == "claude":
+            from . import claude_audit_pr
+            if claude_audit_pr.CLAUDE_EFFORT_ENV_VAR in src_env:
+                return claude_audit_pr.validate_claude_effort(src_env[claude_audit_pr.CLAUDE_EFFORT_ENV_VAR])
+            return claude_audit_pr.validate_claude_effort(policy_effort) if policy_effort is not None else None
+        if lane == "antigravity":
+            env_eff = antigravity_cli_audit_pr.resolve_antigravity_effort(env=src_env)
+            if env_eff is not None:
+                return env_eff
+            return antigravity_cli_audit_pr.validate_antigravity_effort(policy_effort) if policy_effort is not None else None
+        if policy_effort is not None and policy_effort not in effort_tier.EFFORT_TIERS:
+            raise ValueError(f"unsupported preflight effort tier {policy_effort!r}")
+        return policy_effort
+    except ValueError as exc:
+        raise PreflightError("INVALID_EFFORT", str(exc)) from exc
+
+
 def run_antigravity_lane_subprocess(
     request: PreflightLaneRequest,
     *,
@@ -1036,15 +1058,7 @@ def run_antigravity_lane_subprocess(
         model = antigravity_cli_audit_pr.resolve_antigravity_model(env=model_env)
     except ValueError as exc:
         raise PreflightError("INVALID_MODEL", str(exc)) from exc
-    try:
-        env_effort = antigravity_cli_audit_pr.resolve_antigravity_effort(env=os.environ)
-        effort = env_effort if env_effort is not None else (
-            antigravity_cli_audit_pr.validate_antigravity_effort(request.effort)
-            if request.effort is not None
-            else None
-        )
-    except ValueError as exc:
-        raise PreflightError("INVALID_EFFORT", str(exc)) from exc
+    effort = _resolve_effective_lane_effort("antigravity", request.effort, env={} if request.effort_resolved else None)
     env = gemini_cli_audit_pr.build_gemini_child_env(
         tmp_path / "home",
         gemini_api_key=None,
@@ -1271,9 +1285,8 @@ def default_lane_runner(request: PreflightLaneRequest) -> Mapping[str, Any]:
             tmp_path = Path(tmp)
             _wire_scratch_tmpdir(env, tmp_path)
             out_path = tmp_path / "verdict.json"
-            if request.effort is not None and request.effort not in effort_tier.EFFORT_TIERS:
-                raise PreflightError("INVALID_EFFORT", f"unsupported preflight effort tier {request.effort!r}")
-            effort_args = ["-c", f"model_reasoning_effort={request.effort}"] if request.effort is not None else []
+            codex_effort = _resolve_effective_lane_effort("codex", request.effort, env={} if request.effort_resolved else None)
+            effort_args = ["-c", f"model_reasoning_effort={codex_effort}"] if codex_effort is not None else []
             cmd = [
                 cli, "exec", "--ignore-user-config", "--skip-git-repo-check",
                 "-c", "project_doc_max_bytes=0", *effort_args, "--sandbox", "read-only",
@@ -1299,16 +1312,7 @@ def default_lane_runner(request: PreflightLaneRequest) -> Mapping[str, Any]:
             compact_schema = json.dumps(json.loads(VERDICT_SCHEMA_PATH.read_text(encoding="utf-8")), separators=(",", ":"))
         except (OSError, ValueError) as exc:
             raise PreflightError("RUNNER_FAILED", "preflight verdict schema could not be loaded") from exc
-        from . import claude_audit_pr
-        if claude_audit_pr.CLAUDE_EFFORT_ENV_VAR in os.environ:
-            try:
-                claude_effort = claude_audit_pr.validate_claude_effort(os.environ[claude_audit_pr.CLAUDE_EFFORT_ENV_VAR])
-            except ValueError as exc:
-                raise PreflightError("INVALID_EFFORT", str(exc)) from exc
-        else:
-            if request.effort is not None and request.effort not in effort_tier.EFFORT_TIERS:
-                raise PreflightError("INVALID_EFFORT", f"unsupported preflight effort tier {request.effort!r}")
-            claude_effort = request.effort
+        claude_effort = _resolve_effective_lane_effort("claude", request.effort, env={} if request.effort_resolved else None)
         effort_args = ["--effort", claude_effort] if claude_effort is not None else []
         cmd = [
             cli, "--print", "--output-format", "json", "--no-session-persistence",
@@ -1595,7 +1599,7 @@ def _load_repo_policy(repo_root: Path, *, trusted_ref: str, load_profile: bool =
     try:
         configured_effort = code_mower_config.configured_audit_effort(raw)
         effort_prot = code_mower_config.protected_paths_from_config(raw) if configured_effort is not None else None
-        raw_rules = raw_audit.get("path_profile_rules") if (configured_effort is not None and isinstance(raw_audit, Mapping)) else None
+        raw_rules = raw_audit.get("path_profile_rules") if isinstance(raw_audit, Mapping) else None
         if raw_rules is not None and not isinstance(raw_rules, Mapping):
             raise ValueError("audit.path_profile_rules must be a mapping")
         effort_rules = policy_profiles.parse_path_profile_rules(raw_rules) if raw_rules is not None else None
@@ -1671,13 +1675,13 @@ def run_preflight(
     resolved_profile = (max((explicit_profile, repo_profile), key=lambda p: policy_profiles.POLICY_PROFILE_STRICTNESS[p.name]) if (explicit_profile is not None and repo_profile is not None) else (explicit_profile or repo_profile or policy_profiles.resolve_policy_profile(None)))
     active_prof, default_fail_on = (resolved_profile.name if (explicit_profile is not None or repo_profile is not None) else None), resolved_profile.default_fail_on
     protected_paths = repo_policy.protected_paths
-    if repo_blockers is not None or active_prof is not None or protected_paths is not None or repo_policy.docs_only_severities is not None:
+    if repo_blockers is not None or active_prof is not None or protected_paths is not None or repo_policy.docs_only_severities is not None or repo_policy.effort_path_rules is not None:
         changed = _collect_changed_paths_for_policy(root, diff.base_sha, diff.head_sha)
         if changed == () and diff.files == 0:
             eff_blockers = (repo_blockers or frozenset()) | frozenset(resolved_profile.blocking_severities)
         else:
             changed_for_policy = None if not changed else changed
-            policy_res, eff_blockers, _ = code_mower_config.resolve_live_blocker_policy(active_prof, None, repo_blockers, changed_for_policy)
+            policy_res, eff_blockers, _ = code_mower_config.resolve_live_blocker_policy(active_prof, repo_policy.effort_path_rules, repo_blockers, changed_for_policy)
             if policy_res is not None:
                 resolved_profile = policy_res.profile
             if protected_paths:
@@ -1701,16 +1705,24 @@ def run_preflight(
                 )
         default_fail_on = "P2" if "P2" in eff_blockers else "P1"
     fail_on_upper = fail_on_explicit if fail_on_explicit is not None else default_fail_on
+    builder_providers, builder_families, builder_source = resolve_builder_identities(
+        repo_root=root, builder=builder, env=env, head_sha=diff.head_sha
+    )
+    selected_lanes = select_preflight_lanes(lane, builder_families, policy_lanes=repo_policy.lanes)
     resolved_effort = effort_tier.resolve_effort_for_git_diff(
         root, diff.base_sha, diff.head_sha, None,
         configured_effort=repo_policy.effort,
         protected_paths=repo_policy.effort_protected_paths or repo_policy.protected_paths or (),
         path_profile_rules=repo_policy.effort_path_rules or (),
     )
-    builder_providers, builder_families, builder_source = resolve_builder_identities(
-        repo_root=root, builder=builder, env=env, head_sha=diff.head_sha
-    )
-    selected_lanes = select_preflight_lanes(lane, builder_families, policy_lanes=repo_policy.lanes)
+    effort_env = {**os.environ, **env} if env is not None else os.environ
+    lane_efforts = {ln: _resolve_effective_lane_effort(ln, resolved_effort, env=effort_env) for ln in selected_lanes}
+    unique_efforts = {lane_efforts[ln] for ln in selected_lanes}
+    if len(unique_efforts) == 1:
+        only_effort = next(iter(unique_efforts))
+        effort_report_fields: dict[str, Any] = {"effort": only_effort} if only_effort is not None else {}
+    else:
+        effort_report_fields = {"lane_efforts": dict(lane_efforts)}
     if not diff.diff_text.strip() and not allow_empty:
         raise PreflightError("EMPTY_DIFF", "local diff against base ref is empty; commit changes or pass --allow-empty")
     if diff.diff_bytes > MAX_PROMPT_DIFF_BYTES:
@@ -1740,7 +1752,7 @@ def run_preflight(
         "builder": ",".join(builder_providers),
         "builders": list(builder_providers), "builder_families": list(builder_families), "builder_source": builder_source,
         "policy_profile": resolved_profile.name, "fail_on": fail_on_upper,
-        **({"effort": resolved_effort} if resolved_effort is not None else {}),
+        **effort_report_fields,
         **({"policy_source": repo_policy.source} if repo_policy.source is not None else {}),
         "diff_summary": diff.summary_dict(), "pr_budget": budget_report.to_dict(),
     }
@@ -1785,7 +1797,8 @@ def run_preflight(
             repo_root=root, timeout_seconds=timeout_seconds,
             diff_incomplete_reason=gitlink_incomplete_reason,
             mode_change_line_counts=diff.mode_change_line_counts,
-            effort=resolved_effort,
+            effort=lane_efforts[selected_lane],
+            effort_resolved=True,
         )
         try:
             raw_result = invoke(request)
@@ -1801,6 +1814,8 @@ def run_preflight(
             diff_incomplete_reason=gitlink_incomplete_reason,
             mode_change_line_counts=diff.mode_change_line_counts,
         )
+        if lane_efforts[selected_lane] is not None:
+            lane_payload["effort"] = lane_efforts[selected_lane]
         lane_results.append(lane_payload)
         combined_prepared.extend(prepared)
 

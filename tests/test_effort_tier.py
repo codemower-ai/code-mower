@@ -86,6 +86,10 @@ class EffortTierTests(unittest.TestCase):
             compiled, proj = policy_spec.compile_policy_spec_to_config(spec), policy_spec.export_cloud_gate_projection(spec)
             self.assertEqual((spec.effort, spec.to_dict()["effort"], cm_config.configured_audit_effort(compiled), proj["effort"], policy_parity.parse_repo_policy_projection(proj).effort, policy_parity.export_repo_policy_projection(rendered)["effort"]), (val,) * 6)
             self.assertEqual(cm_config.validate_config(compiled), [])
+            compiled_rules = {**compiled, "audit": {**compiled["audit"], "policy_profile": "solo", "blocker_severities": ["P0", "P1"], "path_profile_rules": {"docs/guide.md": "regulated"}}}
+            self.assertEqual((cm_config.validate_config(compiled_rules), "P2" in cm_config.effective_blocker_severities_from_config(compiled_rules)), ([], True))
+            compiled_bad_rules = {**compiled, "audit": {**compiled["audit"], "path_profile_rules": {"docs/guide.md": "invalid"}}}
+            self.assertTrue(any(i.path == "audit.path_profile_rules" for i in cm_config.validate_config(compiled_bad_rules)))
             antigravity_shadow_helper._validate_stdlib_v2({"version": 2, "preset": "team", "effort": val}, Path(".code-mower/policy.yml"))
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / ".code-mower" / "policy.yml"
@@ -132,7 +136,15 @@ class EffortTierTests(unittest.TestCase):
 
             seen_req: list[preflight.PreflightLaneRequest] = []
             rep = preflight.run_preflight(repo_root=repo, base_ref=base_sha, builder="antigravity", lane="codex", runner=lambda req: (seen_req.append(req), {"verdict": "pass", "summary": "clean", "findings": []})[1])
-            self.assertEqual((rep["effort"], seen_req[0].effort), ("low", "low"))
+            self.assertEqual((rep["effort"], rep["lanes"][0]["effort"], seen_req[0].effort), ("low", "low", "low"))
+            rep_ov = preflight.run_preflight(repo_root=repo, base_ref=base_sha, builder="antigravity", lane="claude", env={"CLAUDE_AUDIT_EFFORT": "high"}, runner=lambda _r: {"verdict": "pass", "summary": "clean", "findings": []})
+            self.assertEqual((rep_ov["effort"], rep_ov["lanes"][0]["effort"]), ("high", "high"))
+            rep_mix = preflight.run_preflight(repo_root=repo, base_ref=base_sha, builder="antigravity", lane="codex,claude", env={"CLAUDE_AUDIT_EFFORT": "high"}, runner=lambda _r: {"verdict": "pass", "summary": "clean", "findings": []})
+            self.assertNotIn("effort", rep_mix)
+            self.assertEqual(rep_mix["lane_efforts"], {"codex": "low", "claude": "high"})
+            rep_omit = preflight.run_preflight(repo_root=repo, base_ref=base_sha, builder="antigravity", lane="claude", env={"CLAUDE_AUDIT_EFFORT": ""}, runner=lambda _r: {"verdict": "pass", "summary": "clean", "findings": []})
+            self.assertNotIn("effort", rep_omit)
+            self.assertNotIn("effort", rep_omit["lanes"][0])
             v1_repo, _ = _init_repo(str(Path(tmp) / "v1"))
             (v1_repo / "code-mower.yml").write_text("version: 1\naudit:\n  effort: auto\n  protected_paths: [\"docs/\"]\n", encoding="utf-8")
             _git(v1_repo, "add", "code-mower.yml"); _git(v1_repo, "commit", "-m", "v1 cfg")  # noqa: E702
@@ -159,8 +171,9 @@ class EffortTierTests(unittest.TestCase):
                     preflight.default_lane_runner(mk_req("claude", None))
                 with mock.patch.dict(os.environ, {"CLAUDE_AUDIT_EFFORT": "high"}, clear=False):
                     preflight.default_lane_runner(mk_req("claude", "low"))
+                    preflight.default_lane_runner(preflight.PreflightLaneRequest("claude", base_sha, base_sha, head_sha, "diff", {"files": 1, "insertions": 1, "deletions": 0, "diff_bytes": 4}, "prompt", repo, 60, effort=None, effort_resolved=True))
             self.assertIn("model_reasoning_effort=low", cmds[0])
-            self.assertEqual((cmds[1][cmds[1].index("--effort") + 1], "--effort" in cmds[2], cmds[3][cmds[3].index("--effort") + 1]), ("low", False, "high"))
+            self.assertEqual((cmds[1][cmds[1].index("--effort") + 1], "--effort" in cmds[2], cmds[3][cmds[3].index("--effort") + 1], "--effort" in cmds[4]), ("low", False, "high", False))
 
             meta = {"base": {"ref": "main", "sha": base_sha, "repo": {"default_branch": "main"}}, "head": {"sha": head_sha}}
             agy_efforts: list[str | None] = []
