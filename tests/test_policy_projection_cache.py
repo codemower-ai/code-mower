@@ -154,6 +154,20 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
             self.assertEqual((loaded_fresh.gate_publisher, store.get_repo_policy(REPO)["updated_by"]), ("actions", cur_actor))
             self.assertIsNone(rec_exp._effective_publish_context(REPO, GATE_STATUS_CONTEXT, policy_parity.RepoPolicy(policy_error="repo_policy_read_forbidden")))
 
+            # Branch-mismatched stale v1 row (cached for main, default_branch now release) must be evicted, not retained.
+            store.upsert_repo_policy(REPO, gha_proj, updated_by=f"github_api_auto_read:v1:{tag}", now=server.clock())
+            rec_br = Reconciler(cli_on, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=300.0)
+            with rec_br._policy_lock:
+                self.assertIsNone(rec_br._load_policy_from_store_locked(REPO, fail_closed=True, default_branch="release", repo_private=True))
+            self.assertEqual((store.get_repo_policy(REPO), REPO in rec_br._repo_policies), (None, False))
+
+            # _effective_publish_context rechecks SQLite before using an in-memory stale fallback (picks up concurrent v2 actions row).
+            store.upsert_repo_policy(REPO, docs_proj, updated_by=f"github_api_auto_read:v1:{tag}", now=server.clock())
+            rec_db = Reconciler(cli_on, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=300.0)
+            self.assertEqual(rec_db.get_repo_policy(REPO).gate_publisher, "cloud_app")
+            store.upsert_repo_policy(REPO, gha_proj, updated_by=cur_actor, now=server.clock())
+            self.assertIsNone(rec_db._effective_publish_context(REPO, GATE_STATUS_CONTEXT, policy_parity.RepoPolicy(policy_error="repo_policy_read_forbidden")))
+
             # Operator-pinned row is hydrated and pinned.
             store.upsert_repo_policy(REPO, gha_proj, updated_by="operator", now=server.clock())
             rec_op = Reconciler(cli_on, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock)
