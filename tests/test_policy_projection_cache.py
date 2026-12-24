@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import unittest
+from unittest import mock
 
 from code_mower.github_app import GATE_STATUS_CONTEXT, Reconciler, policy_parity, worker_api
-from code_mower.github_app.state_store import GateStateStore
+from code_mower.github_app.state_store import GateStateStore, GateStateStoreError
 from tests.test_github_app import WEBHOOK_HMAC_FIXTURE
 from tests.test_github_app_policy_auto_read import BLOB_1, POLICY_V1, POLICY_V2_A, REPO, _AutoReadServer, _make_client
 
@@ -167,6 +168,15 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
             self.assertEqual(rec_db.get_repo_policy(REPO).gate_publisher, "cloud_app")
             store.upsert_repo_policy(REPO, gha_proj, updated_by=cur_actor, now=server.clock())
             self.assertIsNone(rec_db._effective_publish_context(REPO, GATE_STATUS_CONTEXT, policy_parity.RepoPolicy(policy_error="repo_policy_read_forbidden")))
+
+            # Transient SQLite write failure after a successful refresh preserves in-memory freshness metadata.
+            store.upsert_repo_policy(REPO, gha_proj, updated_by=f"github_api_auto_read:v1:{tag}", now=server.clock())
+            rec_wr = Reconciler(cli_on, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock, state_store=store, trusted_audit_app_slugs=("code-mower-app",), policy_auto_read_ttl_seconds=300.0)
+            self.assertEqual(rec_wr.get_repo_policy(REPO).gate_publisher, "actions")
+            with mock.patch.object(store, "upsert_repo_policy", side_effect=GateStateStoreError("busy")):
+                fresh_mem = rec_wr._resolve_repo_policy(REPO, default_branch="main", repo_private=True)
+            assert fresh_mem is not None
+            self.assertEqual((fresh_mem.gate_publisher, REPO in rec_wr._policy_cached_at, REPO in rec_wr._stale_version_policy_repos, worker_api._include_structured_findings_enabled(rec_wr, REPO, None)), ("cloud_app", True, False, True))
 
             # Operator-pinned row is hydrated and pinned.
             store.upsert_repo_policy(REPO, gha_proj, updated_by="operator", now=server.clock())

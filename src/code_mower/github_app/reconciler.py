@@ -2805,8 +2805,8 @@ class Reconciler:
             if slug not in self._pinned_policy_repos: return None  # noqa: E701
             self._dirty_store_policy_repos.discard(slug)
         try: stored = self._state_store.get_repo_policy(slug)  # noqa: E701
-        except (GateStateStoreError, sqlite3.Error):
-            if self._is_policy_auto_read_enabled() and slug not in self._pinned_policy_repos:
+        except (GateStateStoreError, sqlite3.Error) as exc:
+            if isinstance(exc, GateStateStoreCorruptError) and self._is_policy_auto_read_enabled() and slug not in self._pinned_policy_repos:
                 try:
                     if self._state_store.delete_repo_policy(slug, auto_read_only=True): return None  # noqa: E701
                 except (GateStateStoreError, sqlite3.Error): pass  # noqa: E701
@@ -3581,7 +3581,7 @@ class Reconciler:
         return wf
     def _effective_publish_context(self, slug: str, publish_context: str | None, repo_policy: policy_parity.RepoPolicy | None) -> str | None:
         pol = repo_policy
-        if pol is not None and pol.policy_error is not None:
+        if pol is None or pol.policy_error is not None:
             norm_slug, known_meta = normalize_repo_slug(slug), getattr(self._client, "_known_repo_meta", None)
             cur_branch, repo_private = known_meta(norm_slug) if callable(known_meta) else (None, None)
             with self._policy_lock:
@@ -3646,8 +3646,8 @@ class Reconciler:
                         self._dirty_store_policy_repos.discard(slug)
                     except (GateStateStoreError, sqlite3.Error) as exc:
                         if isinstance(exc, GateStateStoreCorruptError): return policy_parity.RepoPolicy(policy_error="repo_policy_invalid")  # noqa: E701
-                        self._stale_version_policy_repos.pop(slug, None); self._policy_cached_at.pop(slug, None)  # noqa: E702
-                        self._repo_policies[slug], self._policy_branches[slug] = policy, branch_tag
+                        self._stale_version_policy_repos.pop(slug, None)
+                        self._repo_policies[slug], self._policy_branches[slug], self._policy_cached_at[slug] = policy, branch_tag, now_ts
                         return policy
                     if not self._auto_read_actor_tag(saved.get("updated_by"))[0]:
                         synced = policy_parity.parse_repo_policy_projection(saved["policy"])
