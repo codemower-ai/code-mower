@@ -13,7 +13,10 @@ import argparse
 import fnmatch
 import hashlib
 import json
+import os
+import stat
 import sys
+import tempfile
 from pathlib import PurePosixPath
 from typing import Any, Iterable, Mapping
 from pathlib import Path
@@ -316,6 +319,64 @@ def _path_is_relative_to(path: Path, root: Path) -> bool:
     return True
 
 
+def _lstat_or_none(path: Path) -> os.stat_result | None:
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+
+
+def _prepare_output_dir(output_dir: Path, untrusted_roots: Iterable[Path]) -> None:
+    """Create ``output_dir`` without following symlinks planted under an untrusted root."""
+
+    roots = [root.resolve() for root in untrusted_roots]
+    absolute = Path(os.path.abspath(output_dir))
+    current = Path(absolute.anchor)
+    for part in absolute.parts[1:]:
+        current = current / part
+        st = _lstat_or_none(current)
+        if st is None:
+            os.mkdir(current)
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            parent = current.parent.resolve()
+            if any(_path_is_relative_to(parent, root) for root in roots):
+                raise ValueError(f"refusing symlinked context pack output directory {current}")
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"context pack output path is not a directory: {current}")
+
+
+def _write_output_file(output_dir: Path, relative_path: PurePosixPath, data: bytes) -> None:
+    """Write ``data`` under ``output_dir`` refusing symlinks at every path component."""
+
+    current = output_dir
+    for part in relative_path.parts[:-1]:
+        current = current / part
+        st = _lstat_or_none(current)
+        if st is None:
+            os.mkdir(current)
+        elif stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"refusing to write context pack output through symlink {current}")
+        elif not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"context pack output path is not a directory: {current}")
+    target = current / relative_path.parts[-1]
+    st = _lstat_or_none(target)
+    if st is not None and not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"refusing to overwrite non-regular context pack output {target}")
+    fd, tmp_name = tempfile.mkstemp(dir=current, prefix=".tmp-", suffix=".part")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except FileNotFoundError:
+            pass
+        raise
+
+
 def materialize_context_pack_plan(
     plan: Mapping[str, Any],
     *,
@@ -348,7 +409,7 @@ def materialize_context_pack_plan(
     }
     if not default_repo and len(non_default_plan_file_repos) == 1:
         resolved_repo_roots.setdefault(next(iter(non_default_plan_file_repos)), repo_root)
-    output_dir.mkdir(parents=True, exist_ok=True)
+    _prepare_output_dir(output_dir, [Path.cwd(), *resolved_repo_roots.values()])
     warnings = list(plan.get("warnings", [])) if isinstance(plan.get("warnings"), list) else []
     materialized_packs: list[dict[str, Any]] = []
 
@@ -443,8 +504,7 @@ def materialize_context_pack_plan(
             else:
                 artifact_relative_path = PurePosixPath(pack_id) / relative_artifact_path
             artifact_path = output_dir / artifact_relative_path
-            artifact_path.parent.mkdir(parents=True, exist_ok=True)
-            artifact_path.write_bytes(data)
+            _write_output_file(output_dir, artifact_relative_path, data)
             materialized_entry = {
                 "path": relative_path,
                 "exists": True,
@@ -484,7 +544,11 @@ def materialize_context_pack_plan(
         "warnings": warnings,
     }
     manifest_path = output_dir / "context-pack-manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _write_output_file(
+        output_dir,
+        PurePosixPath(manifest_path.name),
+        (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+    )
     manifest["manifest_path"] = str(manifest_path)
     return manifest
 
