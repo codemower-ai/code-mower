@@ -359,17 +359,18 @@ def _decode_ansic_body(body: str) -> str:
     return _ANSIC_ESC_RE.sub(_rep, body)
 
 
-def _scan_segment(seg: str) -> list[tuple[str, str]]:
-    tokens: list[tuple[str, str]] = []
+def _scan_segment(seg: str) -> list[tuple[str, str, int]]:
+    tokens: list[tuple[str, str, int]] = []
     i, n = 0, len(seg)
     while i < n:
         while i < n and seg[i].isspace():
             i += 1
         if i >= n:
             break
+        start = i
         if seg[i] in "<>" or (seg[i] == "&" and i + 1 < n and seg[i + 1] == ">"):
             op = next(o for o in _REDIR_OPS if seg.startswith(o, i))
-            tokens.append((op, "op"))
+            tokens.append((op, "op", start))
             i += len(op)
             continue
         buf: list[str] = []
@@ -418,67 +419,87 @@ def _scan_segment(seg: str) -> list[tuple[str, str]]:
                 i += 1
         word = "".join(buf)
         kind = "fd" if (not quoted and word.isascii() and word.isdigit() and i < n and seg[i] in "<>") else "word"
-        tokens.append((word, kind))
+        tokens.append((word, kind, start))
     return tokens
 
 
-def _is_fd0_token(tok: str | None) -> bool:
-    return bool(tok) and tok.isascii() and tok.isdigit() and not tok.lstrip("0")
+def _parse_fd_num(tok: str | None) -> int | None:
+    if tok and tok.isascii() and tok.isdigit() and len(tok) <= 9:
+        return int(tok)
+    return None
 
 
-def _strip_redirections_and_stdin(scanned: Sequence[tuple[str, str]]) -> tuple[list[str], tuple[str, Any]]:
+def _strip_redirections_and_stdin(scanned: Sequence[tuple[str, str, int]]) -> tuple[list[str], tuple[str, Any]]:
     words: list[str] = []
-    stdin_src: tuple[str, Any] = ("pipe", None)
-    i, n, hd_idx = 0, len(scanned), 0
+    fd_map: dict[int, tuple[str, Any]] = {0: ("pipe", None)}
+    i, n = 0, len(scanned)
     while i < n:
-        tok, kind = scanned[i]
+        tok, kind, _ = scanned[i]
         is_fd = kind == "fd" and i + 1 < n and scanned[i + 1][1] == "op"
         if is_fd or kind == "op":
             op_idx = i + 1 if is_fd else i
-            op = scanned[op_idx][0]
+            op, _, op_pos = scanned[op_idx]
             target = scanned[op_idx + 1][0] if (op_idx + 1 < n and scanned[op_idx + 1][1] != "op") else None
-            is_hd = op in {"<<", "<<-"} and target is not None
-            is_fd0 = (not is_fd and (op == "<<<" or op in _STDIN_OVERRIDE_OPS)) or (is_fd and _is_fd0_token(tok))
-            if is_fd0:
+            if op in {"&>", "&>>"} and not is_fd:
+                fd_map[1] = fd_map[2] = ("other", None)
+            elif (fd := _parse_fd_num(tok) if is_fd else (0 if (op == "<<<" or op in _STDIN_OVERRIDE_OPS) else 1)) is not None:
                 if op == "<<<":
-                    stdin_src = ("herestring", target)
-                elif is_hd:
-                    stdin_src = ("heredoc", hd_idx)
-                elif not (op in {"<&", ">&"} and _is_fd0_token(target)):
-                    stdin_src = ("other", None)
-            if is_hd:
-                hd_idx += 1
+                    fd_map[fd] = ("herestring", target)
+                elif op in {"<<", "<<-"} and target is not None:
+                    fd_map[fd] = ("heredoc", op_pos)
+                elif op in {"<&", ">&"} and target is not None:
+                    if (src_fd := _parse_fd_num(target)) is not None:
+                        fd_map[fd] = fd_map.get(src_fd, ("other", None))
+                    elif target.endswith("-") and (src_fd := _parse_fd_num(target[:-1])) is not None:
+                        src_val = fd_map.get(src_fd, ("other", None))
+                        if src_fd != fd:
+                            fd_map[src_fd] = ("other", None)
+                        fd_map[fd] = src_val
+                    elif not is_fd and op == ">&" and target != "-":
+                        fd_map[1] = fd_map[2] = ("other", None)
+                    else:
+                        fd_map[fd] = ("other", None)
+                else:
+                    fd_map[fd] = ("other", None)
             i = op_idx + (2 if target is not None else 1)
         else:
             words.append(tok)
             i += 1
-    return words, stdin_src
+    return words, fd_map[0]
 
 
-def _parse_shell_opts(toks: Sequence[str], idx: int) -> tuple[int, bool, bool]:
-    base, j, n, saw_c, saw_s = _tok_basename(toks[idx]), idx + 1, len(toks), False, False
-    arg_chars = "oO" if base == "bash" else "o"
+def _parse_shell_opts(toks: Sequence[str], idx: int) -> tuple[int, bool, bool, bool]:
+    base, j, n, saw_c, saw_s, noexec = _tok_basename(toks[idx]), idx + 1, len(toks), False, False, False
     while j < n and toks[j].startswith(("-", "+")):
         opt = toks[j]
         if opt in {"--", "-"}:
-            return j + 1, saw_c, saw_s
+            return j + 1, saw_c, saw_s, noexec
         if opt.startswith("--"):
+            if base == "bash" and opt == "--noexec":
+                noexec = True
             j += 2 if (base == "bash" and opt in {"--rcfile", "--init-file"}) else 1
             continue
-        flags = opt[1:]
-        if opt.startswith("-"):
-            if "c" in flags: saw_c = True  # noqa: E701
-            if "s" in flags: saw_s = True  # noqa: E701
-        j += 1 + sum(c in arg_chars for c in flags)
-    return j, saw_c, saw_s
+        enabling, arg_pos = opt.startswith("-"), j + 1
+        for c in opt[1:]:
+            if enabling and c == "c": saw_c = True  # noqa: E701
+            elif enabling and c == "s": saw_s = True  # noqa: E701
+            elif c == "n": noexec = enabling  # noqa: E701
+            elif c == "o":
+                if arg_pos < n and toks[arg_pos].lower().replace("_", "") == "noexec":
+                    noexec = enabling
+                arg_pos += 1
+            elif c == "O" and base == "bash":
+                arg_pos += 1
+        j = arg_pos
+    return j, saw_c, saw_s, noexec
 
 
 def _is_stdin_shell_tokens(toks: Sequence[str]) -> bool:
     idx, _ = _skip_shell_prefixes(toks)
     if idx >= len(toks) or _tok_basename(toks[idx]) not in {"sh", "bash", "zsh", "dash"}:
         return False
-    j, saw_c, saw_s = _parse_shell_opts(toks, idx)
-    return not saw_c and (saw_s or j >= len(toks))
+    j, saw_c, saw_s, noexec = _parse_shell_opts(toks, idx)
+    return not saw_c and not noexec and (saw_s or j >= len(toks))
 
 
 def _mask_gha_exprs(text: str) -> str:
@@ -532,14 +553,23 @@ def _extract_unquoted_heredoc_cmdsubs(line: str) -> list[str]:
 
 def _split_shell_segments(run_s: str, *, _hd_depth: int = 0) -> list[str]:
     text = _mask_gha_exprs(run_s).replace("\r\n", "\n").replace("\r", "\n")
+    class _SegBuf(list[str]):
+        size: int = 0
+        def append(self, s: str) -> None:
+            self.size += len(s)
+            super().append(s)
+        def clear(self) -> None:
+            self.size = 0
+            super().clear()
+
     segs: list[str] = []
-    cur: list[str] = []
+    cur = _SegBuf()
     heredocs: list[list[Any]] = []
-    seg_heredocs: list[list[Any]] = []
+    seg_heredocs: dict[int, list[Any]] = {}
     pipe_heredocs: list[list[Any]] = []
     deferred_heredocs: list[list[Any]] = []
     pstack: list[str] = []
-    cmd_stack: list[tuple[list[str], bool, bool, list[list[Any]], list[list[Any]]]] = []
+    cmd_stack: list[tuple[_SegBuf, bool, bool, dict[int, list[Any]], list[list[Any]]]] = []
     in_sq = in_dq = in_ansic = after_pipe = pending_cont = pending_pipe = False
     arr_depth = 0
 
@@ -555,23 +585,24 @@ def _split_shell_segments(run_s: str, *, _hd_depth: int = 0) -> list[str]:
     def _flush(*, end_pipeline: bool = False) -> None:
         nonlocal after_pipe
         if cur:
-            if s := "".join(cur).strip():
+            raw_s = "".join(cur)
+            if s := raw_s.strip():
                 segs.append(s)
                 if seg_heredocs or (after_pipe and pipe_heredocs):
                     try:
-                        words, src = _strip_redirections_and_stdin(_scan_segment(s))
+                        words, src = _strip_redirections_and_stdin(_scan_segment(raw_s))
                     except ValueError:
                         words, src = [], ("other", None)
                     if _is_stdin_shell_tokens(words):
-                        if src[0] == "heredoc" and 0 <= src[1] < len(seg_heredocs):
-                            seg_heredocs[src[1]][2] = True
+                        if src[0] == "heredoc" and (hd := seg_heredocs.get(src[1])) is not None:
+                            hd[2] = True
                         elif src[0] == "pipe" and after_pipe:
                             for hd in pipe_heredocs: hd[2] = True  # noqa: E701
                     if not end_pipeline:
                         if src[0] != "pipe":
                             pipe_heredocs.clear()
-                        if src[0] == "heredoc" and 0 <= src[1] < len(seg_heredocs):
-                            pipe_heredocs.append(seg_heredocs[src[1]])
+                        if src[0] == "heredoc" and (hd := seg_heredocs.get(src[1])) is not None:
+                            pipe_heredocs.append(hd)
             cur.clear()
         seg_heredocs.clear()
         if end_pipeline:
@@ -618,14 +649,14 @@ def _split_shell_segments(run_s: str, *, _hd_depth: int = 0) -> list[str]:
                     _flush(end_pipeline=True); pstack.pop(); cur, in_dq, after_pipe, seg_heredocs, pipe_heredocs = cmd_stack.pop()  # noqa: E702
                 else:
                     if not _in_arr(): cur.append("__SUB__")  # noqa: E701
-                    cmd_stack.append((cur, in_dq, after_pipe, seg_heredocs, pipe_heredocs)); cur, in_dq, after_pipe, seg_heredocs, pipe_heredocs = [], False, False, [], []; pstack.append("bt")  # noqa: E702
+                    cmd_stack.append((cur, in_dq, after_pipe, seg_heredocs, pipe_heredocs)); cur, in_dq, after_pipe, seg_heredocs, pipe_heredocs = _SegBuf(), False, False, {}, []; pstack.append("bt")  # noqa: E702
             elif not in_sq and ch == "$" and i + 1 < n and raw[i + 1] == "(":
                 if i + 2 < n and raw[i + 2] == "(":
                     if not in_dq: pstack.extend(("arith", "arith"))  # noqa: E701
-                    if not _in_arr(): cur.append("((" if not in_dq else "$((")  # noqa: E701
+                    if not _in_arr(): cur.append("__ARITH__" if not in_dq else "$((")  # noqa: E701
                     i += 3; continue  # noqa: E702
                 if not _in_arr(): cur.append("__SUB__")  # noqa: E701
-                cmd_stack.append((cur, in_dq, after_pipe, seg_heredocs, pipe_heredocs)); cur, in_dq, after_pipe, seg_heredocs, pipe_heredocs = [], False, False, [], []; pstack.append("cmdsub")  # noqa: E702
+                cmd_stack.append((cur, in_dq, after_pipe, seg_heredocs, pipe_heredocs)); cur, in_dq, after_pipe, seg_heredocs, pipe_heredocs = _SegBuf(), False, False, {}, []; pstack.append("cmdsub")  # noqa: E702
                 i += 2; continue  # noqa: E702
             elif ch == "'" and not in_dq:
                 in_sq = not in_sq
@@ -638,14 +669,13 @@ def _split_shell_segments(run_s: str, *, _hd_depth: int = 0) -> list[str]:
                 if _in_arith():
                     if ch == "(": pstack.append("arith")  # noqa: E701
                     elif ch == ")": pstack.pop()  # noqa: E701
-                    if arr_depth == 0: cur.append(ch)  # noqa: E701
                 elif _in_arr():
                     if ch == "(": pstack.append("arr"); arr_depth += 1  # noqa: E701, E702
                     elif ch == ")":
                         pstack.pop(); arr_depth -= 1  # noqa: E702
                         if not _in_arr(): cur.append(")")  # noqa: E701
                 elif ch == "(" and i + 1 < n and raw[i + 1] == "(":
-                    pstack.extend(("arith", "arith")); cur.append("(("); i += 2; continue  # noqa: E702
+                    pstack.extend(("arith", "arith")); cur.append("__ARITH__"); i += 2; continue  # noqa: E702
                 elif ch == "(" and cur and cur[-1] == "=" and _ARRAY_LHS_RE.search("".join(cur[-256:])):
                     cur.append("("); pstack.append("arr"); arr_depth += 1  # noqa: E702
                 elif ch == "(": _flush(end_pipeline=True); pstack.append("cmd")  # noqa: E701, E702
@@ -672,7 +702,7 @@ def _split_shell_segments(run_s: str, *, _hd_depth: int = 0) -> list[str]:
                     if delim and not all(c in ";&|()<>" for c in delim):
                         hd_entry: list[Any] = [delim, strip_tabs, False, any(c in raw_d for c in ("'", '"', "\\")), []]
                         heredocs.append(hd_entry)
-                        seg_heredocs.append(hd_entry)
+                        seg_heredocs[cur.size] = hd_entry
                     cur.append(raw[i:j]); i = j; continue  # noqa: E702
                 else: cur.append(ch)  # noqa: E701
             else:
@@ -753,9 +783,9 @@ def _segment_has_cm_invocation(seg: Sequence[str], *, _depth: int = 0) -> bool:
             j += 2 if opt in {"-W", "-X", "--check-hash-based-pycs"} else 1
         return False
     if cmd_base in {"sh", "bash", "zsh", "dash"}:
-        j, saw_c, _ = _parse_shell_opts(seg, idx)
-        if j >= n: return False  # noqa: E701
-        return (_depth < 2 and _run_has_legacy_cm_cmd(seg[j], _depth=_depth + 1)) if saw_c else (_tok_basename(seg[j]) in _LEGACY_AUDIT_SCRIPT_NAMES)
+        j, saw_c, saw_s, noexec = _parse_shell_opts(seg, idx)
+        if noexec or j >= n: return False  # noqa: E701
+        return (_depth < 2 and _run_has_legacy_cm_cmd(seg[j], _depth=_depth + 1)) if saw_c else (not saw_s and _tok_basename(seg[j]) in _LEGACY_AUDIT_SCRIPT_NAMES)
     return cmd_base in _LEGACY_AUDIT_SCRIPT_NAMES
 
 

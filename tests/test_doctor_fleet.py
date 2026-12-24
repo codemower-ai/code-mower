@@ -1029,6 +1029,15 @@ class DoctorFleetTests(unittest.TestCase):
             "bash -eO extglob -c 'code-mower codex-audit --pr 1'",
             "bash +O extglob --rcfile /tmp/rc <<'EOF'\ncode-mower codex-audit --pr 1\nEOF",
             "bash --init-file /tmp/rc -c 'code-mower codex-audit --pr 1'",
+            "FOO=$((1 << 2)) bash <<'EOF'\ncode-mower codex-audit --pr 1\nEOF",
+            "bash -s $((1 << 2)) <<'EOF'\ncode-mower codex-audit --pr 1\nEOF",
+            "bash -n +n <<< 'code-mower codex-audit --pr 1'",
+            "bash -o noexec +o noexec <<< 'code-mower codex-audit --pr 1'",
+            "bash 3<<< 'code-mower codex-audit --pr 1' <&3",
+            "bash 3<<'EOF' <&3\ncode-mower codex-audit --pr 1\nEOF",
+            "bash <<< 'code-mower codex-audit --pr 1' 3<&0 < /dev/null <&3",
+            "cat <<'EOF' | bash 3<&0 < /dev/null <&3\ncode-mower codex-audit --pr 1\nEOF",
+            "bash <<< 'code-mower codex-audit --pr 1' 0<&0-",
         ):
             self.assertTrue(doctor_fleet._workflow_has_cm_invocation(_wf(positive)), positive)
         for negative in (
@@ -1096,6 +1105,12 @@ class DoctorFleetTests(unittest.TestCase):
             "cat <<'EOF' < /dev/null | bash\ncode-mower codex-audit --pr 1\nEOF",
             "cat <<'EOF' | cat < /dev/null | bash\ncode-mower codex-audit --pr 1\nEOF",
             "bash --rcfile /tmp/rc script.sh <<< 'code-mower codex-audit --pr 1'",
+            "bash -n <<< 'code-mower codex-audit --pr 1'",
+            "bash --noexec <<'EOF'\ncode-mower codex-audit --pr 1\nEOF",
+            "sh -euo noexec <<< 'code-mower codex-audit --pr 1'",
+            "bash -n -c 'code-mower codex-audit --pr 1'",
+            "bash -s tools/run_codex_audit_pr.sh <<< 'echo ok'",
+            "bash <<< 'code-mower codex-audit --pr 1' 3<&0-",
         ):
             self.assertFalse(doctor_fleet._workflow_has_cm_invocation(_wf(negative)), negative)
         t0 = time.monotonic()
