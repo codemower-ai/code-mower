@@ -521,14 +521,18 @@ class WorkerServiceTests(unittest.TestCase):
                 return cp(a, 0)
             rep = worker_service.run_worker_self_update(version="3.1.0", apply=True, no_launchctl=True, plist_path=pl, home=h, run=repair_run, env={})
             self.assertTrue(rep["ok"] and installed[0] and rep["after_version"] == "3.1.0")
-            # 2) --verify-release fails closed during dry-run when PyPI release is missing/yanked.
-            with mock.patch.object(self_update, "fetch_pypi_version", side_effect=self_update.SelfUpdateError("version 9.9.9 not found")):
-                self.assertRaisesRegex(worker_service.WorkerServiceError, "9.9.9 not found", worker_service.run_worker_self_update, version="9.9.9", verify_release=True, apply=False, no_launchctl=True, plist_path=pl, home=h, run=lambda a, **_k: cp(a, 0, "code-mower 3.0.0\n") if "code_mower.cli" in a else cp(a, 0), env={})
-            # 3) --no-downgrade refuses downgrade and --require-drain-owner refuses lost drain.
+            # 2) --verify-release fails closed during dry-run even when the requested version is already installed.
+            with mock.patch.object(self_update, "fetch_pypi_version", side_effect=self_update.SelfUpdateError("version 3.1.0 yanked")):
+                self.assertRaisesRegex(worker_service.WorkerServiceError, "3.1.0 yanked", worker_service.run_worker_self_update, version="3.1.0", no_downgrade=True, verify_release=True, apply=False, no_launchctl=True, plist_path=pl, home=h, run=lambda a, **_k: cp(a, 0, "code-mower 3.1.0\n") if "code_mower.cli" in a else cp(a, 0), env={})
+            # 3) Retained ahead-of-latest worker checks Cloud Gate /readyz against the retained version (3.2.0).
+            rz_310 = lambda u, _h, _t: (200, json.dumps({"schema": worker_service._CLOUD_GATE_HEALTH_SCHEMA, "status": "ok", "version": "3.1.0"}).encode(), None)  # noqa: E731
+            with mock.patch.object(self_update, "fetch_pypi_version", return_value="3.1.0"):
+                self.assertRaisesRegex(worker_service.WorkerServiceError, "3.1.0 != 3.2.0", worker_service.run_worker_self_update, version=None, check_gate_version=True, control_plane_url="https://gate.example.com", apply=True, no_launchctl=True, plist_path=pl, home=h, run=lambda a, **_k: cp(a, 0, "code-mower 3.2.0\n") if "code_mower.cli" in a else cp(a, 0), http_get=rz_310, env={})
+            # 4) --no-downgrade refuses downgrade and --require-drain-owner refuses lost drain.
             self.assertRaisesRegex(worker_service.WorkerServiceError, "refusing worker downgrade", worker_service.run_worker_self_update, version="3.0.0", no_downgrade=True, apply=True, no_launchctl=True, plist_path=pl, home=h, run=lambda a, **_k: cp(a, 0, "code-mower 3.1.0\n") if "--version" in a else cp(a, 0), env={})
             lost_http = lambda _u, _h, _t: (200, json.dumps({"schema": worker_service._WORKER_STATUS_SCHEMA, "draining": False, "global_draining": False, "draining_workers": [], "in_flight_jobs": 0, "workers": []}).encode(), None)  # noqa: E731
             self.assertRaisesRegex(worker_service.WorkerServiceError, "global drain ownership lost", worker_service.run_worker_self_update, version="3.1.0", require_drain_owner="owner-1", control_plane_url="https://gate.example.com", apply=True, no_launchctl=True, plist_path=pl, home=h, run=lambda a, **_k: cp(a, 0, "code-mower 3.0.0\n") if "code_mower.cli" in a else (cp(a, 0, "/p/cm.py\n") if "-c" in a else cp(a, 0)), http_get=lost_http, env={})
-            # 4) Local worker LaunchAgent conflict detection catches Program overrides and shared runner venvs.
+            # 5) Local worker LaunchAgent conflict detection catches Program overrides and shared runner venvs.
             lpl, rv_p = h / "Library/LaunchAgents/com.custom.worker.plist", h / "rv"
             lpl.parent.mkdir(parents=True, exist_ok=True)
             (rv_p / "bin").mkdir(parents=True)
@@ -538,15 +542,18 @@ class WorkerServiceTests(unittest.TestCase):
             lpl.write_bytes(plistlib.dumps({"Label": "com.custom.worker", "Program": str(rv_p / "bin/python"), "ProgramArguments": [str(py), "-m", "code_mower.worker"]}))
             self.assertIsNotNone(worker_service._check_local_worker_conflict({"HOME": str(h), "CODE_MOWER_RUNNER_VENV": str(rv_p)}, check_launchd=False, run=lambda *_a, **_k: self.fail("no exec")))
             self.assertRaisesRegex(self_update.SelfUpdateError, "local worker LaunchAgent shares", worker_service._verify_self_update_drain, None, None, None, check_local_worker=True, env={"HOME": str(h), "CODE_MOWER_RUNNER_VENV": str(rv_p)})
-            # 5) _non_venv_lock_cm falls back cleanly to lk_home when purelib is non-writable or raises EACCES.
+            # 6) _non_venv_lock_cm uses user fallback only when purelib is non-writable, and fails closed when writable lock is denied.
             shared_pl = h / "shared_purelib"
             shared_pl.mkdir()
-            with mock.patch.object(os, "access", return_value=False), self_update._non_venv_lock_cm(str(shared_pl), lk_home=h, fallback_key="ro-key"):
+            with mock.patch.object(os, "access", return_value=False), self_update._non_venv_lock_cm(str(shared_pl), lk_home=h, user_fallback_key="ro-key"):
                 ro_exists = (h / ".local/state/code-mower" / f"self-update-{__import__('hashlib').sha256(b'ro-key').hexdigest()[:16]}.lock").is_file()
-            with mock.patch.object(worker_service.runners, "_venv_upgrade_lock", side_effect=PermissionError(13, "denied")), self_update._non_venv_lock_cm(str(shared_pl), lk_home=h, fallback_key="eacces-key"):
-                eacces_exists = (h / ".local/state/code-mower" / f"self-update-{__import__('hashlib').sha256(b'eacces-key').hexdigest()[:16]}.lock").is_file()
-            self.assertEqual((ro_exists, eacces_exists), (True, True))
-            # 6) _verify_self_update_drain fails closed on /readyz version mismatch and lost drain.
+            with mock.patch.object(worker_service.runners, "_venv_upgrade_lock", side_effect=PermissionError(13, "denied")), self.assertRaises(PermissionError):
+                with self_update._non_venv_lock_cm(str(shared_pl), lk_home=h, user_fallback_key="ro-key"):
+                    pass
+            self.assertTrue(ro_exists)
+            # 7) _verify_self_update_drain and run_self_update reject empty drain owners, gate mismatch, and lost drain.
+            self.assertRaisesRegex(self_update.SelfUpdateError, "invalid --require-drain-owner", worker_service._verify_self_update_drain, "https://gate.example.com", "tok-123", "   ")
+            self.assertRaisesRegex(self_update.SelfUpdateError, "invalid --require-drain-owner", self_update.run_self_update, version="3.1.0", dry_run=True, require_drain_owner="", install_info=self_update.InstallInfo("pip", str(py), "pip"), env={})
             bad_rz = lambda u, _h, _t: (200, json.dumps({"schema": worker_service._CLOUD_GATE_HEALTH_SCHEMA, "status": "ok", "version": "3.0.0"}).encode(), None)  # noqa: E731
             self.assertRaisesRegex(self_update.SelfUpdateError, "Cloud Gate /readyz", worker_service._verify_self_update_drain, "https://gate.example.com", None, None, target_version="3.1.0", check_gate_version=True, http_get=bad_rz)
             self.assertRaisesRegex(self_update.SelfUpdateError, "global drain ownership lost", worker_service._verify_self_update_drain, "https://gate.example.com", "tok-123", "owner-1", http_get=lost_http)

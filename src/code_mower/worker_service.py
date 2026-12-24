@@ -911,6 +911,8 @@ def _verify_self_update_drain(
         if rz is None or rz.get("schema") != _CLOUD_GATE_HEALTH_SCHEMA or str(rz.get("status") or "").strip().lower() != "ok" or bool(rz.get("owner_action")) or (run_owner is not None and rz.get("worker_api_enabled") is False) or not ver_ok:
             raise self_update.SelfUpdateError(f"Cloud Gate /readyz unhealthy or version mismatch ({rz.get('version') if rz else 'unknown'} != {target_version or 'unknown'})")
     if run_owner is not None:
+        if not isinstance(run_owner, str) or not run_owner.strip() or len(run_owner) > 128 or any(ord(c) < 32 or ord(c) == 127 for c in run_owner):
+            raise self_update.SelfUpdateError("invalid --require-drain-owner value")
         if not cg or not drain_token:
             raise self_update.SelfUpdateError("global drain ownership lost while waiting for local upgrade lock")
         sc, raw, err = getter(f"{cg}/worker/status", {"Accept": "application/json", "Authorization": f"Bearer {drain_token}", "User-Agent": f"{self_update.PACKAGE_NAME}/{__version__}"}, self_update.DEFAULT_HTTP_TIMEOUT)
@@ -984,7 +986,7 @@ def run_worker_self_update(*, version: str | None = None, host: str | None = Non
         mutated = bool(apply and (upd.get("status") == "updated" or not upd.get("ok")))
     else:
         d_py = Path(os.path.abspath(pl_prog[0])); d_v, d_real = (Path(os.path.realpath(str(d_py.parent.parent))) if (d_py.parent.parent / "pyvenv.cfg").is_file() else None), os.path.realpath(str(d_py))  # noqa: E702
-        try: chk_ver = target_ver = version if version is not None else self_update.fetch_pypi_version()  # noqa: E701
+        try: chk_ver = target_ver = self_update.fetch_pypi_version(version) if (version is None or verify_release) else version  # noqa: E701
         except (self_update.SelfUpdateError, ValueError) as exc: raise WorkerServiceError(str(exc)) from exc  # noqa: E701
         inst_env = {**{k: v for k, v in (os.environ if env is None else env).items() if not k.upper().startswith(("PIP_", "PYTHON", "UV_")) and k.upper() not in {"VIRTUAL_ENV", "CONDA_PREFIX"}}, "PIP_CONFIG_FILE": os.devnull, "PIP_USER": "0", "PYTHONNOUSERSITE": "1", "UV_NO_CACHE": "1", "UV_NO_CONFIG": "1"}
         try:
@@ -1012,14 +1014,9 @@ def run_worker_self_update(*, version: str | None = None, host: str | None = Non
                 _req(before_ok and before_ver == eff_ver and ((ip := _probe_path(inst_env))[1] and (ep := _probe_path(eff_probe_env))[1] and ip[0] == ep[0] and (runner is not subprocess.run or bool(ip[0]))), f"worker effective environment ({eff_ver}) shadows isolated target ({before_ver or 'missing'}); upgrade the active installation or use a dedicated worker venv")
             elif before_ok and before_ver is not None and not eff_ok:
                 _req(False, "worker effective environment failed probe while isolated target is installed; inspect LaunchAgent PYTHONPATH/user-site before updating")
-            if verify_release and version is not None:
-                try:
-                    self_update.fetch_pypi_version(target_ver)
-                except (self_update.SelfUpdateError, ValueError) as exc:
-                    raise WorkerServiceError(str(exc)) from exc
         inst_argv = None if already_ok else ([str(d_py), "-P", "-m", "pip", "install", "--upgrade", "--no-cache-dir", f"{self_update.PACKAGE_NAME}=={target_ver}"] if _run_cmd([str(d_py), "-P", "-m", "pip", "--version"], run=runner, timeout=15.0, env=inst_env).returncode == 0 else ([uv_bin, "pip", "install", "--python", str(d_py), "--no-cache", "--upgrade", f"{self_update.PACKAGE_NAME}=={target_ver}"] if (uv_bin := shutil.which("uv", path=inst_env.get("PATH"))) else _req(False, f"pip and uv unavailable for worker interpreter {d_py}")))
         live_after = (eff_ver or before_ver) if already_ok else target_ver
-        if apply and (require_drain_owner is not None or check_gate_version): _check_drain(pl_prog, check_target_ver=target_ver, forbid_downgrade=(no_downgrade or version is None), live_target_ver=live_after)  # noqa: E701
+        if apply and (require_drain_owner is not None or check_gate_version): _check_drain(pl_prog, check_target_ver=live_after, forbid_downgrade=(no_downgrade or version is None), live_target_ver=live_after)  # noqa: E701
         try: proc = None if (not apply or already_ok or inst_argv is None) else _run_cmd(inst_argv, run=runner, timeout=self_update.INSTALLER_TIMEOUT, env=inst_env)  # noqa: E701
         except WorkerServiceError as exc: return {"schema_version": SCHEMA_VERSION, "action": "self-update", "host": "local", "dry_run": False, "ok": False, "status": "post_install_failed", "mutated": True, "before_version": before_ver or eff_ver or __version__, "after_version": target_ver, "error": str(exc), "restart": None, "service": None}  # noqa: E701
         mutated = proc is not None
@@ -1028,7 +1025,7 @@ def run_worker_self_update(*, version: str | None = None, host: str | None = Non
     if not apply or not upd.get("ok"): return {**base, "ok": bool(upd.get("ok", True)) if not apply else False, "status": "dry_run" if not apply else "error", **({"mutated": True} if (apply and mutated) else {}), **({"error": str(upd.get("error") or "self-update failed")} if apply else {}), "restart": None, "service": None}  # noqa: E701
     try:
         if self_update_fn is None: post_eff = _probe_ver(eff_probe_env)[0]; _req(post_eff is not None and self_update._parse_version(post_eff) == self_update._parse_version(base["after_version"]), f"effective worker daemon version ({post_eff or 'unknown'}) != expected {base['after_version']} before restart")  # noqa: E701, E702
-        if require_drain_owner is not None or check_gate_version: post_pl = _load_owned_plist(tp, "update"); _req(post_pl == pl_dict, f"LaunchAgent plist changed before worker restart: {tp}"); _check_drain(pl_prog, check_target_ver=chk_ver, forbid_downgrade=((no_downgrade or version is None) if self_update_fn is None else None), live_target_ver=(live_after if self_update_fn is None else None))  # noqa: E701, E702
+        if require_drain_owner is not None or check_gate_version: post_pl = _load_owned_plist(tp, "update"); _req(post_pl == pl_dict, f"LaunchAgent plist changed before worker restart: {tp}"); _check_drain(pl_prog, check_target_ver=(live_after if self_update_fn is None else chk_ver), forbid_downgrade=((no_downgrade or version is None) if self_update_fn is None else None), live_target_ver=(live_after if self_update_fn is None else None))  # noqa: E701, E702
         restart, svc = run_worker_service_restart(plist_path=plist_path, no_launchctl=no_launchctl, run=runner, env=env, home=home), run_worker_service_status(env_file=env_file, plist_path=plist_path, no_launchctl=no_launchctl, run=runner, env=env, home=home)
     except WorkerServiceError as exc: return {**base, "ok": False, "status": "post_install_failed", "mutated": mutated, "error": str(exc), "restart": None, "service": None}  # noqa: E701
     ver_mismatch = self_update_fn is None and (not isinstance(svc_ver := svc.get("version"), str) or self_update._parse_version(svc_ver) != self_update._parse_version(base["after_version"]))
