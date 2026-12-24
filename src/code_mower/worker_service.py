@@ -744,17 +744,9 @@ def _venv_incl_sys(venv_root: Path | None) -> bool:
         return True
 
 
-def _shares_local_install(
-    py_path: str,
-    *,
-    env: Mapping[str, str],
-    base_home: Path | None,
-    pl_env: Mapping[str, Any] | None = None,
-    run: RunFn = subprocess.run,
-    probe_python: bool = False,
-) -> tuple[bool, str | None]:
+def _shares_local_install(py_path: str, *, env: Mapping[str, str], base_home: Path | None, pl_env: Mapping[str, Any] | None = None, run: RunFn = subprocess.run, probe_python: bool = False, check_runner_venv: bool = True) -> tuple[bool, str | None]:
     try:
-        rv = runners.detect_local_runner_venv(env=env, home=base_home)
+        rv = runners.detect_local_runner_venv(env=env, home=base_home) if check_runner_venv else None
     except runners.RunnerError as exc:
         return True, f"unable to inspect local shared runner venv ({exc}); rerun with --skip-local"
     cli_p, w_p = Path(sys.executable), Path(os.path.abspath(py_path))
@@ -794,13 +786,7 @@ def _shares_local_install(
     return bool(cli_tgts & {os.path.realpath(ln.strip()) for ln in (proc.stdout or "").splitlines() if ln.strip()}), None
 
 
-def _check_local_worker_conflict(
-    env: Mapping[str, str],
-    *,
-    check_launchd: bool,
-    run: RunFn,
-    probe_python: bool = False,
-) -> str | None:
+def _check_local_worker_conflict(env: Mapping[str, str], *, check_launchd: bool, run: RunFn, probe_python: bool = False, check_runner_venv: bool = True) -> str | None:
     conflict_msg = "local worker LaunchAgent shares this CLI or shared runner Python installation; rerun with --skip-local and upgrade the worker via --worker-hosts or `code-mower worker self-update --apply` while drained"
     try:
         base_home = runners._resolve_home(None, None if env is os.environ else env)
@@ -830,11 +816,7 @@ def _check_local_worker_conflict(
             ):
                 return f"{'unreadable' if (pl_err or pl is None) else 'invalid'} local worker LaunchAgent plist ({cand}); rerun with --skip-local after inspecting local worker service"
             if pl is not None and _is_worker_prog(eff_p):
-                shared, sh_err = _shares_local_install(
-                    str(eff_p[0]), env=env, base_home=base_home,
-                    pl_env=pl.get("EnvironmentVariables") if isinstance(pl.get("EnvironmentVariables"), Mapping) else None,
-                    run=run, probe_python=probe_python,
-                )
+                shared, sh_err = _shares_local_install(str(eff_p[0]), env=env, base_home=base_home, pl_env=pl.get("EnvironmentVariables") if isinstance(pl.get("EnvironmentVariables"), Mapping) else None, run=run, probe_python=probe_python, check_runner_venv=check_runner_venv)
                 if shared:
                     return sh_err or conflict_msg
     if check_launchd and sys.platform == "darwin":
@@ -851,11 +833,7 @@ def _check_local_worker_conflict(
                 l_eff = [m_p.group(1).strip(), *l_args[1:]] if (m_p and l_args) else l_args
                 if not _is_worker_prog(l_eff):
                     return f"loaded LaunchAgent {LAUNCHAGENT_LABEL} in {dom} has unverifiable arguments; rerun with --skip-local"
-                shared, sh_err = _shares_local_install(
-                    str(l_eff[0]), env=env, base_home=base_home,
-                    pl_env={"PYTHONPATH": "1"} if re.search(r"\bPYTHONPATH\s*=>\s*\S", out) else None,
-                    run=run, probe_python=probe_python,
-                )
+                shared, sh_err = _shares_local_install(str(l_eff[0]), env=env, base_home=base_home, pl_env={"PYTHONPATH": "1"} if re.search(r"\bPYTHONPATH\s*=>\s*\S", out) else None, run=run, probe_python=probe_python, check_runner_venv=check_runner_venv)
                 if shared:
                     return sh_err or conflict_msg
             elif not (
@@ -875,20 +853,9 @@ def _read_drain_token(stream: TextIO | None = None) -> str:
         raise self_update.SelfUpdateError(str(exc)) from exc
 
 
-def _verify_self_update_drain(
-    control_plane_url: str | None,
-    drain_token: str | None,
-    run_owner: str | None,
-    *,
-    target_version: str | None = None,
-    check_gate_version: bool = False,
-    env: Mapping[str, str] | None = None,
-    run: RunFn | None = None,
-    check_local_worker: bool = False,
-    http_get: HttpGetFn | None = None,
-) -> None:
+def _verify_self_update_drain(control_plane_url: str | None, drain_token: str | None, run_owner: str | None, *, target_version: str | None = None, check_gate_version: bool = False, env: Mapping[str, str] | None = None, run: RunFn | None = None, check_local_worker: bool = False, check_runner_venv: bool = True, http_get: HttpGetFn | None = None) -> None:
     if check_local_worker:
-        lw_err = _check_local_worker_conflict(os.environ if env is None else env, check_launchd=True, run=(subprocess.run if run is None else run), probe_python=True)
+        lw_err = _check_local_worker_conflict(os.environ if env is None else env, check_launchd=True, run=(subprocess.run if run is None else run), probe_python=True, check_runner_venv=check_runner_venv)
         if lw_err is not None:
             raise self_update.SelfUpdateError(lw_err)
     cg: str | None = None
@@ -960,7 +927,15 @@ def run_worker_self_update(*, version: str | None = None, host: str | None = Non
         if sys.platform == "darwin" and not no_launchctl:
             svc_st = run_worker_service_status(env_file=pl_env, plist_path=tp, no_launchctl=False, run=runner, env=env, home=base_home); svc_running, svc_stopped = (svc_st.get("running") is not False), (svc_st.get("running") is False)  # noqa: E702
             _req((svc_st.get("healthy") is True if svc_running else not any(isinstance(i, str) and ("launchctl print failed" in i or "multiple launchd domains" in i) for i in (svc_st.get("issues") or ()))), f"loaded LaunchAgent unhealthy or ambiguous before worker upgrade: {'; '.join(svc_st.get('issues') or ())}")
-            _req(svc_st.get("loaded") is not True or (isinstance(dom := svc_st.get("launchd_domain"), str) and (lp := _run_cmd(["launchctl", "print", f"{dom}/{LAUNCHAGENT_LABEL}"], run=runner)).returncode == 0 and (ma := _LAUNCHD_ARGS_RE.search(lp.stdout or "")) is not None and [ln.strip() for ln in ma.group(1).splitlines() if ln.strip()] == [str(x) for x in cur_prog] and ((mp_exe := re.search(r"^\s*program\s*=\s*(\S.*)", lp.stdout or "", re.MULTILINE)) is None or mp_exe.group(1).strip() == str(cur_prog[0])) and (not svc_running or ((mp := _PID_RE.search(lp.stdout or "")) is not None and int(mp.group(1)) == svc_st.get("pid") and isinstance(svc_st.get("worker_id"), str) and bool(svc_st["worker_id"])))), f"loaded LaunchAgent {LAUNCHAGENT_LABEL} arguments or identity drifted from plist {tp}")
+            if svc_st.get("loaded") is True:
+                dom = svc_st.get("launchd_domain")
+                lp = _run_cmd(["launchctl", "print", f"{dom}/{LAUNCHAGENT_LABEL}"], run=runner) if isinstance(dom, str) else None
+                lp_out = lp.stdout or "" if (lp is not None and lp.returncode == 0) else ""
+                ma, mp_exe, mp_pid, me = (_LAUNCHD_ARGS_RE.search(lp_out), re.search(r"^\s*program\s*=\s*(\S.*)", lp_out, re.MULTILINE), _PID_RE.search(lp_out), re.search(r"environment\s*=\s*\{([^}]*)\}", lp_out, re.S))
+                pl_ev = {k: str(v) for k, v in raw_ev.items() if isinstance(k, str) and isinstance(v, str)} if isinstance(raw_ev := pl_dict.get("EnvironmentVariables"), Mapping) else {}
+                ld_ev = {m.group(1).strip(): m.group(2).strip() for ln in me.group(1).splitlines() if (m := re.match(r"^\s*([^=\s]+)\s*=>\s*(.*)$", ln))} if me else {}
+                env_ok = (not pl_ev if me is None else all(ld_ev.get(k) == pl_ev.get(k) for k in ({*pl_ev} | {k for k in ld_ev if k.upper().startswith(("PYTHON", "CODE_MOWER_"))})))
+                _req(lp is not None and lp.returncode == 0 and ma is not None and [ln.strip() for ln in ma.group(1).splitlines() if ln.strip()] == [str(x) for x in cur_prog] and (mp_exe is None or mp_exe.group(1).strip() == str(cur_prog[0])) and env_ok and (not svc_running or (mp_pid is not None and int(mp_pid.group(1)) == svc_st.get("pid") and isinstance(svc_st.get("worker_id"), str) and bool(svc_st["worker_id"]))), f"loaded LaunchAgent {LAUNCHAGENT_LABEL} arguments, environment, or identity drifted from plist {tp}")
             eff_wid = eff_wid or svc_st.get("worker_id")
         if check_gate_version:
             rc, rraw, rerr = (http_get or _default_http_get)(f"{cp_u}/readyz", {"Accept": "application/json", "User-Agent": f"code-mower-worker/{__version__}"}, worker.DEFAULT_HTTP_TIMEOUT_SECONDS); rz = _parse_json_object(rraw) if (rerr is None and rc == 200) else None  # noqa: E702

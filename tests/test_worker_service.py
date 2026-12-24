@@ -542,6 +542,7 @@ class WorkerServiceTests(unittest.TestCase):
             os.chmod(rv_p / "bin/python", 0o755)
             lpl.write_bytes(plistlib.dumps({"Label": "com.custom.worker", "Program": str(rv_p / "bin/python"), "ProgramArguments": [str(py), "-m", "code_mower.worker"]}))
             self.assertIsNotNone(worker_service._check_local_worker_conflict({"HOME": str(h), "CODE_MOWER_RUNNER_VENV": str(rv_p)}, check_launchd=False, run=lambda *_a, **_k: self.fail("no exec")))
+            self.assertIsNone(worker_service._check_local_worker_conflict({"HOME": str(h), "CODE_MOWER_RUNNER_VENV": str(rv_p)}, check_launchd=False, check_runner_venv=False, run=lambda *_a, **_k: self.fail("no exec")))
             self.assertRaisesRegex(self_update.SelfUpdateError, "local worker LaunchAgent shares", worker_service._verify_self_update_drain, None, None, None, check_local_worker=True, env={"HOME": str(h), "CODE_MOWER_RUNNER_VENV": str(rv_p)})
             # 6) _non_venv_lock_cm uses user fallback only when purelib is non-writable, and fails closed when writable lock is denied.
             shared_pl = h / "shared_purelib"
@@ -559,8 +560,9 @@ class WorkerServiceTests(unittest.TestCase):
             self.assertRaisesRegex(self_update.SelfUpdateError, "Cloud Gate /readyz", worker_service._verify_self_update_drain, "https://gate.example.com", None, None, target_version="3.1.0", check_gate_version=True, http_get=bad_rz)
             self.assertRaisesRegex(self_update.SelfUpdateError, "global drain ownership lost", worker_service._verify_self_update_drain, "https://gate.example.com", "tok-123", "owner-1", http_get=lost_http)
             with mock.patch.object(worker_service, "_default_http_get", side_effect=lost_http), mock.patch.object(self_update, "fetch_pypi_version", return_value="3.1.0"):
-                self.assertRaisesRegex(self_update.SelfUpdateError, "global drain ownership lost", self_update.run_self_update, current_version="3.1.0", sync_rules=True, require_drain_owner="owner-1", control_plane_url="https://gate.example.com", drain_token="tok-123", install_info=self_update.InstallInfo("pip", str(py), "pip"), home=h, run=lambda a, **_k: cp(a, 0, "code-mower 3.1.0\n"), env={})
-            # Revalidates drain after acquiring rule-sync lock before writing rule files.
+                sr_fail = self_update.run_self_update(current_version="3.1.0", sync_rules=True, require_drain_owner="owner-1", control_plane_url="https://gate.example.com", drain_token="tok-123", install_info=self_update.InstallInfo("pip", str(py), "pip"), home=h, run=lambda a, **_k: cp(a, 0, "code-mower 3.1.0\n"), env={})
+            self.assertTrue(not sr_fail["ok"] and sr_fail["new_version"] == "3.1.0" and "global drain ownership lost" in sr_fail["sync_rules"]["error"])
+            # Revalidates drain after acquiring rule-sync lock before writing rule files, preserving upgrade report.
             (h / ".codex").mkdir(exist_ok=True)
             sr_calls = [0]
             def _sr_drain_drop(_u: str, _h: dict[str, str], _t: float) -> tuple[int, bytes, str | None]:
@@ -568,8 +570,12 @@ class WorkerServiceTests(unittest.TestCase):
                 ok_d = sr_calls[0] == 1
                 return 200, json.dumps({"schema": worker_service._WORKER_STATUS_SCHEMA, "draining": ok_d, "global_draining": ok_d, "draining_workers": ([{"worker_id": "*", "requested_by": "owner-1"}] if ok_d else []), "in_flight_jobs": 0, "workers": []}).encode(), None
             with mock.patch.object(worker_service, "_default_http_get", side_effect=_sr_drain_drop), mock.patch.object(self_update, "fetch_pypi_version", return_value="3.1.0"):
-                self.assertRaisesRegex(self_update.SelfUpdateError, "global drain ownership lost", self_update.run_self_update, current_version="3.1.0", sync_rules=True, require_drain_owner="owner-1", control_plane_url="https://gate.example.com", drain_token="tok-123", install_info=self_update.InstallInfo("pip", str(py), "pip"), home=h, run=lambda a, **_k: cp(a, 0, "code-mower 3.1.0\n"), env={})
-            self.assertFalse((h / ".codex/AGENTS.md").exists())
+                sr_drop = self_update.run_self_update(current_version="3.1.0", sync_rules=True, require_drain_owner="owner-1", control_plane_url="https://gate.example.com", drain_token="tok-123", install_info=self_update.InstallInfo("pip", str(py), "pip"), home=h, run=lambda a, **_k: cp(a, 0, "code-mower 3.1.0\n"), env={})
+            self.assertTrue(not sr_drop["ok"] and "global drain ownership lost" in sr_drop["sync_rules"]["error"] and not (h / ".codex/AGENTS.md").exists())
+            # Rejects loaded LaunchAgent environment drift (e.g. stale PYTHONPATH) before upgrading worker.
+            lc_env_drift = f"state = running\npid = 42\narguments = {{\n\t{py}\n\t-m\n\tcode_mower.worker\n\t--control-plane-url\n\thttps://gate.example.com\n\t--env-file\n\t{ev}\n}}\nenvironment = {{\n\tPYTHONPATH => /tmp/stale\n}}\n"
+            with mock.patch.object(worker_service.sys, "platform", "darwin"):
+                self.assertRaisesRegex(worker_service.WorkerServiceError, "arguments, environment, or identity drifted", worker_service.run_worker_self_update, version="3.1.0", require_drain_owner="owner-1", control_plane_url="https://gate.example.com", apply=True, plist_path=pl, home=h, run=lambda a, **_k: cp(a, 0 if a[-1].startswith("gui/") else 113, lc_env_drift if a[-1].startswith("gui/") else "") if a[0] == "launchctl" else (cp(a, 0, "code-mower 3.0.0\n") if "code_mower.cli" in a else (cp(a, 0, "/p/cm.py\n") if "-c" in a else cp(a, 0))), http_get=lost_http, env={})
             ro_us = h / "ro_user_site"
             with mock.patch.object(worker_service.sys, "executable", str(h / "sys_py")), mock.patch.object(self_update, "_non_venv_lock_key", return_value=str(shared_pl)), mock.patch.object(self_update.site, "ENABLE_USER_SITE", True), mock.patch.object(self_update.site, "getusersitepackages", return_value=str(ro_us)), mock.patch.object(os, "access", return_value=False):
                 self.assertTrue(worker_service._shares_local_install("/usr/local/bin/python3", env={"HOME": str(h)}, base_home=h, probe_python=True, run=lambda a, **_k: cp(a, 0, f"{os.path.realpath(str(ro_us))}\n"))[0])

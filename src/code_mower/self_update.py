@@ -487,7 +487,7 @@ def _run_sync_rules_stage(*, check: bool, dry_run: bool, env: Mapping[str, str] 
                 if before_mutate is not None:
                     before_mutate()
                 proc = runner_fn(argv, shell=False, capture_output=True, text=True, check=False, timeout=30.0, env=probe_env, **({"cwd": str(global_cwd)} if global_cwd is not None else {}))
-            except _agent_sync_rules.AgentSyncError as exc:
+            except (_agent_sync_rules.AgentSyncError, SelfUpdateError) as exc:
                 return err_rep(str(exc), getattr(exc, "code", None))
             except (file_locks.FileLockError, OSError, subprocess.SubprocessError) as exc:
                 return err_rep(f"post-upgrade agent sync-rules failed: {exc}")
@@ -507,12 +507,12 @@ def _run_sync_rules_stage(*, check: bool, dry_run: bool, env: Mapping[str, str] 
                     return err_rep(f"installed CLI version changed before --sync-rules (expected {target_version}, got {lv or 'unknown'})")
             except (file_locks.FileLockError, OSError) as exc:
                 return err_rep(f"unable to lock CLI venv for --sync-rules: {exc}")
-        if not check and not dry_run and before_mutate is not None:
-            before_mutate()
         try:
+            if not check and not dry_run and before_mutate is not None:
+                before_mutate()
             payload, rc = _agent_sync_rules.run_sync_rules(dry_run=dry_run, check=check, env=env, home=home, cwd=global_cwd, _pending_out=_pending_out, _lock_stack=_lock_stack, before_mutate=before_mutate)
-        except _agent_sync_rules.AgentSyncError as exc:
-            return err_rep(exc.message, exc.code)
+        except (_agent_sync_rules.AgentSyncError, SelfUpdateError) as exc:
+            return err_rep(getattr(exc, "message", str(exc)), getattr(exc, "code", None))
     stage = _summarize_sync_rules_payload(payload, rc=rc, check=check, dry_run=dry_run, exit_drift=_agent_sync_rules.EXIT_DRIFT)
     stage.update({"template_version": preview_from_version, "preview_note": f"preview uses currently installed CLI ({preview_from_version}) rule templates; target ({target_version}) rules apply after CLI upgrade"}) if ((check or dry_run) and preview_from_version and target_version) else None
     return stage
@@ -625,16 +625,7 @@ def run_self_update(
     def _check_drain(target_ver: str | None = None) -> None:
         if require_drain_owner is not None or check_gate_version or check_local_worker:
             from . import worker_service as _ws
-            _ws._verify_self_update_drain(
-                control_plane_url,
-                drain_token,
-                require_drain_owner,
-                target_version=target_ver,
-                check_gate_version=check_gate_version,
-                env=env_map,
-                run=runner,
-                check_local_worker=check_local_worker,
-            )
+            _ws._verify_self_update_drain(control_plane_url, drain_token, require_drain_owner, target_version=target_ver, check_gate_version=check_gate_version, env=env_map, run=runner, check_local_worker=check_local_worker, check_runner_venv=not skip_runner_venv)
     def _run_chained(target: str, *, allow_downgrade: bool, cli_version: str | None = None, post_install: bool = False, cli_changing: bool = False) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
         rv = _maybe_runner_venv(target=target, check=check, dry_run=dry_run, skip_runner_venv=skip_runner_venv, allow_downgrade=allow_downgrade, run=runner, env=env, home=home, cli_version=cli_version, drain_check=(lambda: _check_drain(target)) if (require_drain_owner is not None or check_gate_version or check_local_worker) else None)
         rh = _run_runners_host_stage(host=remote_host, target=target, check=check, dry_run=dry_run, allow_downgrade=allow_downgrade, runners_root=remote_root, runners_venv_path=remote_venv, run=runner, env=env, home=home, cli_version=cli_version) if remote_host is not None else None
