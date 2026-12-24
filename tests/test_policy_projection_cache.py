@@ -15,22 +15,10 @@ from code_mower.github_app.state_store import GateStateStore, GateStateStoreErro
 from tests.test_github_app import WEBHOOK_HMAC_FIXTURE
 from tests.test_github_app_policy_auto_read import BLOB_1, POLICY_V1, POLICY_V2_A, REPO, SHA_A, _AutoReadServer, _make_client
 
-POLICY_GHA_PUBLISHER = (
-    "version: 2\n"
-    "preset: solo\n"
-    "lanes: [codex, claude]\n"
-    "gate_publisher: github_actions\n"
-)
-
+POLICY_GHA_PUBLISHER = "version: 2\npreset: solo\nlanes: [codex, claude]\ngate_publisher: github_actions\n"
 POLICY_WITH_DOCS = (
-    "version: 2\n"
-    "preset: solo\n"
-    "blocking:\n"
-    "  severities: [P0, P1, P2]\n"
-    "  docs_only_severities: [P0, P1]\n"
-    "  p2_round_limit: 6\n"
-    "lanes: [codex, claude]\n"
-    "gate_publisher: cloud_app\n"
+    "version: 2\npreset: solo\nblocking:\n  severities: [P0, P1, P2]\n"
+    "  docs_only_severities: [P0, P1]\n  p2_round_limit: 6\nlanes: [codex, claude]\ngate_publisher: cloud_app\n"
 )
 
 
@@ -38,34 +26,24 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
     def test_actor_tag_parsing_and_validation(self) -> None:
         tag = Reconciler._branch_tag("main")
         self.assertGreaterEqual(policy_parity.POLICY_PROJECTION_VERSION, 2)
-        self.assertEqual(Reconciler._auto_read_actor_tag("github_api_auto_read"), (True, None, 1))
-        self.assertEqual(Reconciler._auto_read_actor_tag(f"github_api_auto_read:{tag}"), (True, tag, 1))
-        self.assertEqual(Reconciler._auto_read_actor_tag(f"github_api_auto_read:v1:{tag}"), (True, tag, 1))
-        self.assertEqual(Reconciler._auto_read_actor_tag(f"github_api_auto_read:v2:{tag}"), (True, tag, 2))
-        self.assertEqual(Reconciler._auto_read_actor_tag(f"github_api_auto_read:v42:{tag}"), (True, tag, 42))
+        for raw, expected in (
+            ("github_api_auto_read", (True, None, 1)),
+            (f"github_api_auto_read:{tag}", (True, tag, 1)),
+            (f"github_api_auto_read:v1:{tag}", (True, tag, 1)),
+            (f"github_api_auto_read:v2:{tag}", (True, tag, 2)),
+            (f"github_api_auto_read:v42:{tag}", (True, tag, 42)),
+        ):
+            self.assertEqual(Reconciler._auto_read_actor_tag(raw), expected)
         for malformed in (
-            "github_api_auto_read:",
-            f"github_api_auto_read:v0:{tag}",
-            f"github_api_auto_read:v02:{tag}",
-            f"github_api_auto_read:v-1:{tag}",
-            f"github_api_auto_read:vX:{tag}",
-            "github_api_auto_read:v2:not-a-branch-tag",
-            f"github_api_auto_read:v2:{tag.upper()}",
-            f"github_api_auto_read:v2:{tag}:extra",
-            f"github_api_auto_read:v2:{tag}\n",
-            "github_api_auto_read:short",
+            "github_api_auto_read:", f"github_api_auto_read:v0:{tag}", f"github_api_auto_read:v02:{tag}",
+            f"github_api_auto_read:v-1:{tag}", f"github_api_auto_read:vX:{tag}", "github_api_auto_read:v2:not-a-branch-tag",
+            f"github_api_auto_read:v2:{tag.upper()}", f"github_api_auto_read:v2:{tag}:extra",
+            f"github_api_auto_read:v2:{tag}\n", "github_api_auto_read:short",
         ):
             self.assertEqual(Reconciler._auto_read_actor_tag(malformed), (True, None, None), malformed)
         for non_auto in (
-            None,
-            "",
-            123,
-            "operator",
-            "operator-pin",
-            "policy-sync",
-            f"github-api-auto-read:v2:{tag}",
-            f"GITHUB_API_AUTO_READ:v2:{tag}",
-            f"github_api_auto_read_extra:{tag}",
+            None, "", 123, "operator", "operator-pin", "policy-sync",
+            f"github-api-auto-read:v2:{tag}", f"GITHUB_API_AUTO_READ:v2:{tag}", f"github_api_auto_read_extra:{tag}",
         ):
             self.assertEqual(Reconciler._auto_read_actor_tag(non_auto), (False, None, None), repr(non_auto))
 
@@ -74,31 +52,25 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
         proj = policy_parity.export_repo_policy_projection(POLICY_V2_A)
         cur_ver = policy_parity.POLICY_PROJECTION_VERSION
         with GateStateStore(":memory:") as store:
-            store.upsert_repo_policy("acme/legacy-bare", proj, updated_by="github_api_auto_read")
-            store.upsert_repo_policy("acme/legacy-tag", proj, updated_by=f"github_api_auto_read:{tag}")
-            store.upsert_repo_policy("acme/older-v1", proj, updated_by=f"github_api_auto_read:v1:{tag}")
-            store.upsert_repo_policy("acme/newer-v99", proj, updated_by=f"github_api_auto_read:v99:{tag}")
-            store.upsert_repo_policy("acme/malformed-ver", proj, updated_by=f"github_api_auto_read:vX:{tag}")
-            store.upsert_repo_policy("acme/malformed-tag", proj, updated_by=f"github_api_auto_read:v{cur_ver}:badtag")
-            store.upsert_repo_policy("acme/current-v2", proj, updated_by=f"github_api_auto_read:v{cur_ver}:{tag}")
-            store.upsert_repo_policy("acme/pinned-op", proj, updated_by="operator")
-            store.upsert_repo_policy("acme/pinned-sync", proj, updated_by="policy-sync")
-            store.upsert_repo_policy("acme/lookalike", proj, updated_by=f"GITHUB_API_AUTO_READ:v1:{tag}")
+            for slug, actor in (
+                ("acme/legacy-bare", "github_api_auto_read"),
+                ("acme/legacy-tag", f"github_api_auto_read:{tag}"),
+                ("acme/older-v1", f"github_api_auto_read:v1:{tag}"),
+                ("acme/newer-v99", f"github_api_auto_read:v99:{tag}"),
+                ("acme/malformed-ver", f"github_api_auto_read:vX:{tag}"),
+                ("acme/malformed-tag", f"github_api_auto_read:v{cur_ver}:badtag"),
+                ("acme/current-v2", f"github_api_auto_read:v{cur_ver}:{tag}"),
+                ("acme/pinned-op", "operator"),
+                ("acme/pinned-sync", "policy-sync"),
+                ("acme/lookalike", f"GITHUB_API_AUTO_READ:v1:{tag}"),
+            ):
+                store.upsert_repo_policy(slug, proj, updated_by=actor)
 
-            purged = store.purge_stale_auto_read_policies()
-            self.assertEqual(purged, 6)
-            self.assertEqual(
-                sorted(store.list_repo_policies()),
-                ["acme/current-v2", "acme/lookalike", "acme/pinned-op", "acme/pinned-sync"],
-            )
-            # Idempotent on second call.
+            self.assertEqual(store.purge_stale_auto_read_policies(), 6)
+            self.assertEqual(sorted(store.list_repo_policies()), ["acme/current-v2", "acme/lookalike", "acme/pinned-op", "acme/pinned-sync"])
             self.assertEqual(store.purge_stale_auto_read_policies(), 0)
-            # Explicit future expected_version purges current v2 while preserving pinned rows.
             self.assertEqual(store.purge_stale_auto_read_policies(expected_version=cur_ver + 1), 1)
-            self.assertEqual(
-                sorted(store.list_repo_policies()),
-                ["acme/lookalike", "acme/pinned-op", "acme/pinned-sync"],
-            )
+            self.assertEqual(sorted(store.list_repo_policies()), ["acme/lookalike", "acme/pinned-op", "acme/pinned-sync"])
             for bad_ver in (0, -1, True, False, "2", None):
                 with self.assertRaises(GateStateStoreValidationError):
                     store.purge_stale_auto_read_policies(expected_version=bad_ver)  # type: ignore[arg-type]
@@ -300,13 +272,17 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
                 self.assertEqual((st3, body3["status"], rec.get_repo_policy(REPO).docs_only_severities), (202, "completed", ("P0", "P1")))
                 create_mock.assert_called_once()
 
-            # Expired cached policy also refreshes on demand (catching gate_publisher change to actions).
-            server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_GHA_PUBLISHER, sha=BLOB_1)
+            # Expired cached policy refreshes live repo metadata (default_branch main -> release) before reading policy.
+            server.set_pr(REPO, 14, head_sha=SHA_A, labels=("builder:antigravity",), repo_private=True)
+            server.prs[(REPO, 14)]["base"]["repo"]["default_branch"] = "release"
+            server.set_policy_file(REPO, ".code-mower/policy.yml", "release", POLICY_GHA_PUBLISHER, sha=BLOB_1)
+            self.assertEqual(rec.get_repo_policy_snapshot(REPO)[1], False)
             server.clock.sleep(rec._policy_auto_read_ttl_seconds + 1.0)
+            self.assertEqual(rec.get_repo_policy_snapshot(REPO)[1], True)
             sig3, raw3 = _claim_verdict(store, 14)
             with mock.patch.object(cli, "create_audit_check_run") as create_mock:
                 st4, body4 = worker_api.handle_audit_verdict(sig3, raw3, reconciler=rec, audit_verdict_secret="", worker_token=worker_token, state_store=store, trusted_lanes=("codex",), audit_dispatch_ledger=None, on_audit_verdict=cb)
-                self.assertEqual((st4, body4["reason"]), (409, "shadow_mode_blocked"))
+                self.assertEqual((st4, body4["reason"], rec.get_repo_policy_snapshot(REPO)[1]), (409, "shadow_mode_blocked", False))
                 create_mock.assert_not_called()
 
     def test_startup_hydration_validates_original_cache_actor_on_concurrent_eviction(self) -> None:

@@ -2837,6 +2837,23 @@ class Reconciler:
         with self._policy_lock:
             if slug in self._repo_policies: return None if (slug not in self._pinned_policy_repos and not self._auto_read_privacy_ok(repo_private)) else self._repo_policies[slug]  # noqa: E701
             return self._load_policy_from_store_locked(slug, fail_closed=False, repo_private=repo_private)
+    def get_repo_policy_snapshot(self, repo: str) -> tuple[policy_parity.RepoPolicy | None, bool]:
+        slug, known_meta = normalize_repo_slug(repo), getattr(self._client, "_known_repo_meta", None)
+        cur_branch, repo_private = known_meta(slug) if callable(known_meta) else (None, None)
+        auto_read = self._is_policy_auto_read_enabled()
+        with self._policy_lock:
+            if slug in self._repo_policies:
+                is_pinned = slug in self._pinned_policy_repos
+                if not is_pinned and not self._auto_read_privacy_ok(repo_private):
+                    return None, auto_read
+                pol = self._repo_policies[slug]
+            else:
+                pol = self._load_policy_from_store_locked(slug, fail_closed=False, default_branch=cur_branch or "", repo_private=repo_private)
+                is_pinned = slug in self._pinned_policy_repos
+            if not auto_read: return pol, False  # noqa: E701
+            if pol is None or pol.policy_error is not None: return pol, True  # noqa: E701
+            if is_pinned: return pol, False  # noqa: E701
+            return pol, (self._is_auto_read_expired(self._policy_cached_at.get(slug)) or not cur_branch or self._policy_branches.get(slug) != self._branch_tag(cur_branch))
     def set_repo_policy(
         self,
         repo: str,
