@@ -23,6 +23,7 @@ _BLOCKED_FINDINGS_LANE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _FORBIDDEN_COMMENT_DIRECTIVE_RE = re.compile(r"(?i)^\s*CODE_MOWER_(?:DECISION|AUDIT_VERDICT|BUILDER)\b")
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z0-9][A-Za-z0-9_/-]{0,63})")
 _TRUNCATION_NOTE = "\n\n*(Findings table truncated for PR comment length; see Check Run for full output.)*"
 _COMMENT_SYNC_LOCKS_GUARD = threading.Lock()
 _COMMENT_SYNC_LOCKS: dict[tuple[str, int, str], list[Any]] = {}
@@ -31,20 +32,14 @@ _COMMENT_SYNC_LOCKS: dict[tuple[str, int, str], list[Any]] = {}
 def _lane_comment_lock(repo: str, pr_number: int, lane: str) -> Iterator[None]:
     key = (repo, pr_number, lane)
     with _COMMENT_SYNC_LOCKS_GUARD:
-        entry = _COMMENT_SYNC_LOCKS.get(key)
-        if entry is None:
-            entry = [threading.Lock(), 0]
-            _COMMENT_SYNC_LOCKS[key] = entry
+        entry = _COMMENT_SYNC_LOCKS.setdefault(key, [threading.Lock(), 0])
         entry[1] += 1
-        lock = entry[0]
     try:
-        with lock:
-            yield
+        with entry[0]: yield  # noqa: E701
     finally:
         with _COMMENT_SYNC_LOCKS_GUARD:
             entry[1] -= 1
-            if entry[1] <= 0 and _COMMENT_SYNC_LOCKS.get(key) is entry:
-                _COMMENT_SYNC_LOCKS.pop(key, None)
+            if entry[1] <= 0 and _COMMENT_SYNC_LOCKS.get(key) is entry: _COMMENT_SYNC_LOCKS.pop(key, None)  # noqa: E701
 
 WORKER_STATUS_SCHEMA, MAX_WORKER_REQUEST_BYTES = "code_mower.workerStatus.v1", 65_536
 MAX_CLAIM_WAIT_SECONDS, DEFAULT_INFRA_ERROR_CODE = 25.0, "worker_infra_error"
@@ -106,6 +101,12 @@ def blocked_findings_comment_marker(lane: str) -> str:
         raise ValueError(f"invalid blocked findings comment lane: {lane!r}")
     return f"<!-- {BLOCKED_FINDINGS_MARKER_PREFIX}:{lane} -->"
 
+def _neutralize_mentions(text: str) -> str:
+    parts = text.split("`")
+    for idx in range(0, len(parts), 2):
+        parts[idx] = _MENTION_RE.sub(lambda m: f"`@{m.group(1)}`", parts[idx])
+    return "`".join(parts)
+
 def render_blocked_findings_pr_comment(verdict: AuditVerdictPayload, *, findings_text: str | None = None) -> str | None:
     marker, short_sha, full_sha = blocked_findings_comment_marker(verdict.lane), verdict.head_sha[:7], verdict.head_sha
     if verdict.verdict == "pass":
@@ -113,7 +114,7 @@ def render_blocked_findings_pr_comment(verdict: AuditVerdictPayload, *, findings
     raw_text = findings_text if findings_text is not None else (verdict.to_check_run_payload().get("output") or {}).get("text")
     if not isinstance(raw_text, str) or not raw_text.strip():
         return None
-    safe_table = raw_text.strip().replace("<!--", "&lt;!--").replace("-->", "--&gt;")
+    safe_table = _neutralize_mentions(raw_text.strip().replace("<!--", "&lt;!--").replace("-->", "--&gt;"))
     if any(_FORBIDDEN_COMMENT_DIRECTIVE_RE.match(line) for line in safe_table.splitlines()):
         return None
     header = f"### Code Mower `{verdict.lane}` audit — BLOCKED (`{short_sha}`)"
@@ -159,20 +160,10 @@ def _find_bot_blocked_findings_comment(comments: Sequence[Any], *, app_bot_login
 
 def _is_current_pr_head(reconciler: Reconciler, verdict: AuditVerdictPayload) -> bool:
     client = reconciler.client
-    if callable(get_pr := getattr(client, "get_pull_request", None)):
-        pr = get_pr(verdict.repo, verdict.pr_number, halt_on_forbidden=False, allow_retry=False) if isinstance(client, GitHubAppClient) else get_pr(verdict.repo, verdict.pr_number)
-        if isinstance(pr, Mapping) and isinstance(head := pr.get("head"), Mapping) and _SHA40_RE.fullmatch(live_sha := str(head.get("sha") or "").strip().lower()):
-            return live_sha == verdict.head_sha.lower()
-    freshness = getattr(reconciler, "_pr_poll_freshness", None)
-    if isinstance(freshness, Mapping):
-        lock, key = getattr(reconciler, "_checkpoint_lock", None), f"{verdict.repo}#{verdict.pr_number}"
-        if lock is not None:
-            with lock: entry = freshness.get(key)  # noqa: E701
-        else:
-            entry = freshness.get(key)
-        if isinstance(entry, tuple) and entry and isinstance(entry[0], str) and _SHA40_RE.fullmatch(entry[0].strip()):
-            return entry[0].strip().lower() == verdict.head_sha.lower()
-    return False
+    if not callable(get_pr := getattr(client, "get_pull_request", None)):
+        return False
+    pr = get_pr(verdict.repo, verdict.pr_number, halt_on_forbidden=False, allow_retry=True, allow_rate_limit_retry=False) if isinstance(client, GitHubAppClient) else get_pr(verdict.repo, verdict.pr_number)
+    return isinstance(pr, Mapping) and isinstance(head := pr.get("head"), Mapping) and bool(_SHA40_RE.fullmatch(live_sha := str(head.get("sha") or "").strip().lower())) and live_sha == verdict.head_sha.lower()
 
 def _include_structured_findings_enabled(reconciler: Reconciler, repo: str, explicit: bool | None) -> bool:
     if explicit is not None:
@@ -212,7 +203,7 @@ def sync_blocked_findings_pr_comment(
             return False
         is_gh = isinstance(client, GitHubAppClient)
         with _lane_comment_lock(verdict.repo, verdict.pr_number, verdict.lane):
-            comments = list_fn(verdict.repo, verdict.pr_number, max_pages=5, halt_on_forbidden=False, allow_retry=False) if is_gh else list_fn(verdict.repo, verdict.pr_number)
+            comments = list_fn(verdict.repo, verdict.pr_number, max_pages=5, halt_on_forbidden=False, allow_retry=True, allow_rate_limit_retry=False) if is_gh else list_fn(verdict.repo, verdict.pr_number)
             existing = _find_bot_blocked_findings_comment(comments, app_bot_login=app_bot_login, marker=marker)
             if verdict.verdict == "pass" and existing is None:
                 return False
@@ -225,12 +216,12 @@ def sync_blocked_findings_pr_comment(
                 if not callable(update_fn := getattr(client, "update_managed_issue_comment", None)):
                     _LOGGER.warning("Blocked findings PR comment mirror skipped for %s#%d lane=%s verdict=%s (missing_update_callback)", verdict.repo, verdict.pr_number, verdict.lane, verdict.verdict)
                     return False
-                update_fn(verdict.repo, comment_id, body, halt_on_forbidden=False, allow_retry=False) if is_gh else update_fn(verdict.repo, comment_id, body)
+                update_fn(verdict.repo, comment_id, body, halt_on_forbidden=False, allow_retry=True, allow_rate_limit_retry=False) if is_gh else update_fn(verdict.repo, comment_id, body)
                 return True
             if not callable(post_fn := getattr(client, "post_managed_issue_comment", None)):
                 _LOGGER.warning("Blocked findings PR comment mirror skipped for %s#%d lane=%s verdict=%s (missing_post_callback)", verdict.repo, verdict.pr_number, verdict.lane, verdict.verdict)
                 return False
-            post_fn(verdict.repo, verdict.pr_number, body, halt_on_forbidden=False, allow_retry=False) if is_gh else post_fn(verdict.repo, verdict.pr_number, body)
+            post_fn(verdict.repo, verdict.pr_number, body, halt_on_forbidden=False, allow_retry=True, allow_rate_limit_retry=False) if is_gh else post_fn(verdict.repo, verdict.pr_number, body)
             return True
     except Exception as exc:
         status_part = f" status={exc.status}" if isinstance(exc, GitHubAPIError) else ""
@@ -382,7 +373,7 @@ def handle_audit_verdict(sig_headers: Sequence[str], raw_body: bytes, *, reconci
         except _STORE_ERRORS: return _STORE_503  # noqa: E701
         if not res["ok"]:
             return _lease_409(res)
-        pr_comment_synced = bool(defer_sync(verdict, published_payload)) if callable(defer_sync) and published_payload is not None else (bool(cb_res.get("pr_comment_synced", False)) if isinstance(cb_res, Mapping) else bool(cb_res))
+        pr_comment_synced = bool(defer_sync(verdict, published_payload)) if callable(defer_sync) and published_payload is not None else (bool(cb_res.get("pr_comment_synced", False)) if isinstance(cb_res, Mapping) else False)
         return 202, {"ok": True, "status": res["status"], "lane": verdict.lane, "verdict": verdict.verdict, "head_sha": verdict.head_sha, "pr_comment_synced": pr_comment_synced}
     if not audit_verdict_secret or not sig_audit: return (400, {"error": "invalid_audit_verdict"}) if not audit_verdict_secret else (403, {"error": "invalid_signature"})  # noqa: E701
     try:

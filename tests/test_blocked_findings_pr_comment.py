@@ -128,14 +128,13 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
         self.assertFalse(any(m == "PATCH" for m, _ in gh.calls))
         self.assertEqual(cb(_verdict("blocked", head_sha=SHA_A, lane="codex", findings=(FINDING_1,))), {"pr_comment_synced": True})
         self.assertEqual((len(gh.comments), gh.comments[0]["body"].startswith("spoof"), gh.comments[1]["body"].startswith("spoof")), (4, True, True))
-        # Stale SHA (live PR head is SHA_B) and unknown PR head (head_sha=None, no freshness entry) both fail closed.
+        # Stale SHA (live PR head is SHA_B) and unknown PR head (even with cached poll freshness) both fail closed.
         gh.head_sha = SHA_B
         self.assertEqual(cb(_verdict("blocked", head_sha=SHA_A, lane="codex", findings=(FINDING_2,))), {"pr_comment_synced": False})
         self.assertIn(f"Exact head SHA: {SHA_A}", gh.comments[-1]["body"])
         gh.head_sha = None
+        rec._pr_poll_freshness[f"{REPO}#30"] = (SHA_A, "2026-01-01T00:00:00Z", "error", 1.0)
         self.assertEqual(cb(_verdict("pass", head_sha=SHA_A, lane="codex")), {"pr_comment_synced": False})
-        rec._pr_poll_freshness[f"{REPO}#30"] = (SHA_C, "2026-01-01T00:00:00Z", "ok", 1.0)
-        self.assertEqual(cb(_verdict("pass", head_sha=SHA_B, lane="codex")), {"pr_comment_synced": False})
         self.assertIn("BLOCKED", gh.comments[-1]["body"])
 
     def test_fail_open_post_complete_job_ordering_and_missing_callbacks(self) -> None:
@@ -157,6 +156,19 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
             self.assertNotIn("secret-token-xyz", "\n".join(logs.output))
         gh.fail_comments = {"GET": (429, {"Retry-After": "120"}, b'{"message":"rate limit"}')}
         self.assertFalse(worker_api.sync_blocked_findings_pr_comment(rec, _verdict("blocked", findings=(FINDING_1,))))
+        # Transient 401 on comment list refreshes installation token once instead of halting the installation.
+        seen_401 = [False]
+        orig_tr = gh.transport
+        def _tr_once_401(m: str, u: str, h: Any, b: bytes | None, t: float) -> RawHttpResponse:
+            if m == "GET" and "/comments" in u and not seen_401[0]:
+                seen_401[0] = True
+                return RawHttpResponse(401, {}, b'{"message":"Bad credentials"}')
+            return orig_tr(m, u, h, b, t)
+        gh.fail_comments = {}
+        rec_401 = _make_reconciler(gh)
+        rec_401.client._transport = _tr_once_401
+        self.assertTrue(worker_api.sync_blocked_findings_pr_comment(rec_401, _verdict("blocked", findings=(FINDING_1,))))
+        self.assertEqual((seen_401[0], rec_401.client.token_provider.is_halted), (True, False))
         stub_rec = SimpleNamespace(client=SimpleNamespace(status_creator_login=BOT_LOGIN), get_repo_policy=lambda _r: SimpleNamespace(include_structured_findings=True))
         self.assertFalse(worker_api.sync_blocked_findings_pr_comment(stub_rec, _verdict("blocked", findings=(FINDING_1,))))  # type: ignore[arg-type]
 
@@ -164,9 +176,9 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
         for bad_lane in ("", "Codex", "../x", "a/b", "-bad"):
             self.assertRaises(ValueError, worker_api.blocked_findings_comment_marker, bad_lane)
         v = _verdict("blocked", findings=(FINDING_1,))
-        escaped = worker_api.render_blocked_findings_pr_comment(v, findings_text="### Findings\n\n| F1 | P1 | `a.py` | 1 | Strip <!-- x --> tag |")
+        escaped = worker_api.render_blocked_findings_pr_comment(v, findings_text="### Findings\n\n| F1 | P1 | `src/@types/a.py` | 1 | Strip <!-- x --> @admin and @org/sec-team for a@b.co |")
         assert escaped is not None
-        self.assertEqual((escaped.count("<!--"), escaped.count("-->"), "&lt;!--" in escaped), (1, 1, True))
+        self.assertEqual((escaped.count("<!--"), escaped.count("-->"), "&lt;!--" in escaped, "`@admin`" in escaped, "`@org/sec-team`" in escaped, "`src/@types/a.py`" in escaped, "a@b.co" in escaped), (1, 1, True, True, True, True, True))
         self.assertIsNone(worker_api.render_blocked_findings_pr_comment(v, findings_text="CODE_MOWER_DECISION: waive"))
         bounded = worker_api.render_blocked_findings_pr_comment(v, findings_text="\n".join(f"| F{i} | P2 | `src/mod_{i}.py` | {i} | " + ("x" * 180) + " |" for i in range(120)))
         assert bounded is not None

@@ -832,6 +832,7 @@ class GitHubAppClient:
         halt_on_forbidden: bool = True,
         token_override: InstallationToken | None = None,
         allow_retry: bool = True,
+        allow_rate_limit_retry: bool | None = None,
     ) -> GitHubAPIResponse:
         """Issue one authenticated GitHub REST request with boundary enforcement."""
 
@@ -955,7 +956,8 @@ class GitHubAppClient:
                 )
                 if delay > 0:
                     self._record_rate_limit_deadline(delay, repo=slug, installation_id=req_iid)
-                if not allow_retry or rate_limit_attempt >= self._max_rate_limit_retries:
+                can_rl_retry = allow_retry if allow_rate_limit_retry is None else allow_rate_limit_retry
+                if not can_rl_retry or rate_limit_attempt >= self._max_rate_limit_retries:
                     raise RateLimitExceededError(upper_method, path, raw_response.status, delay)
                 self._backoff_events.append(
                     {
@@ -1145,9 +1147,10 @@ class GitHubAppClient:
         use_etag: bool = False,
         halt_on_forbidden: bool = True,
         allow_retry: bool = True,
+        allow_rate_limit_retry: bool | None = None,
     ) -> dict[str, Any] | None:
         prefix = self._repo_prefix(repo)
-        resp = self.request("GET", f"{prefix}/pulls/{int(pr_number)}", use_etag=use_etag, halt_on_forbidden=halt_on_forbidden, allow_retry=allow_retry)
+        resp = self.request("GET", f"{prefix}/pulls/{int(pr_number)}", use_etag=use_etag, halt_on_forbidden=halt_on_forbidden, allow_retry=allow_retry, allow_rate_limit_retry=allow_rate_limit_retry)
         if resp.not_modified:
             return None
         if not isinstance(resp.payload, dict):
@@ -1179,8 +1182,8 @@ class GitHubAppClient:
         if isinstance(payload, Mapping) and isinstance(actor := payload.get(field), Mapping) and (learned := str(actor.get("login") or "").strip().lower()):
             with self._status_creator_lock: self._status_creator_login = self._status_creator_login or learned  # noqa: E701
 
-    def _post_pr_ops[T](self, path: str, body: Mapping[str, Any], expected: type[T], *, halt_on_forbidden: bool = True, allow_retry: bool = True) -> T:
-        payload = self.request("POST", path, body=body, halt_on_forbidden=halt_on_forbidden, allow_retry=allow_retry).payload
+    def _post_pr_ops[T](self, path: str, body: Mapping[str, Any], expected: type[T], *, halt_on_forbidden: bool = True, allow_retry: bool = True, allow_rate_limit_retry: bool | None = None) -> T:
+        payload = self.request("POST", path, body=body, halt_on_forbidden=halt_on_forbidden, allow_retry=allow_retry, allow_rate_limit_retry=allow_rate_limit_retry).payload
         if not isinstance(payload, expected) or (isinstance(payload, list) and not all(isinstance(row, dict) for row in payload)):
             raise GitHubAPIError("POST", path, 502, "invalid PR ops response")
         return payload
@@ -1219,8 +1222,8 @@ class GitHubAppClient:
             raise
         if not (isinstance(it := resp.payload, Mapping) and "pull_request" not in it and str(it.get("state") or "").lower() == "open" and it.get("number") == num): return False  # noqa: E701
         return self._body_matches_p2_followup(it, marker=marker, safe_ids=safe_ids, trusted=trusted) or (check_comments and any(self._body_matches_p2_followup(c, marker=marker, safe_ids=safe_ids, trusted=trusted) for c in self.list_issue_comments(repo, num)))
-    def get_issue_comment(self, repo: str, comment_id: int, *, allow_retry: bool = True) -> dict[str, Any] | None:
-        try: resp = self.request("GET", f"{self._repo_prefix(repo)}/issues/comments/{_positive_id(comment_id)}", halt_on_forbidden=False, halt_on_not_found=False, allow_retry=allow_retry)  # noqa: E701
+    def get_issue_comment(self, repo: str, comment_id: int, *, allow_retry: bool = True, allow_rate_limit_retry: bool | None = None) -> dict[str, Any] | None:
+        try: resp = self.request("GET", f"{self._repo_prefix(repo)}/issues/comments/{_positive_id(comment_id)}", halt_on_forbidden=False, halt_on_not_found=False, allow_retry=allow_retry, allow_rate_limit_retry=allow_rate_limit_retry)  # noqa: E701
         except GitHubAPIError as exc:
             if exc.status in {404, 410}: return None  # noqa: E701
             raise
@@ -1250,22 +1253,22 @@ class GitHubAppClient:
             while len(self._verified_comment_markers) > 1024:
                 self._verified_comment_markers.popitem(last=False)
 
-    def post_managed_issue_comment(self, repo: str, issue_number: int, body: str, *, halt_on_forbidden: bool = True, allow_retry: bool = True) -> dict[str, Any]:
+    def post_managed_issue_comment(self, repo: str, issue_number: int, body: str, *, halt_on_forbidden: bool = True, allow_retry: bool = True, allow_rate_limit_retry: bool | None = None) -> dict[str, Any]:
         slug = self._allowlist.assert_allowed(repo)
-        posted = self._post_pr_ops(f"{self._repo_prefix(slug)}/issues/{_positive_id(issue_number)}/comments", {"body": body}, dict, halt_on_forbidden=halt_on_forbidden, allow_retry=allow_retry)
+        posted = self._post_pr_ops(f"{self._repo_prefix(slug)}/issues/{_positive_id(issue_number)}/comments", {"body": body}, dict, halt_on_forbidden=halt_on_forbidden, allow_retry=allow_retry, allow_rate_limit_retry=allow_rate_limit_retry)
         self._learn_creator_login(posted, field="user")
         if (marker := _blocked_findings_marker_from_body(body)) and type(cid := posted.get("id")) is int and cid > 0:
             self._remember_verified_comment(slug, cid, marker)
         return posted
 
-    def update_managed_issue_comment(self, repo: str, comment_id: int, body: str, *, halt_on_forbidden: bool = True, allow_retry: bool = True) -> dict[str, Any]:
+    def update_managed_issue_comment(self, repo: str, comment_id: int, body: str, *, halt_on_forbidden: bool = True, allow_retry: bool = True, allow_rate_limit_retry: bool | None = None) -> dict[str, Any]:
         slug, cid = self._allowlist.assert_allowed(repo), _positive_id(comment_id)
         if _comment_mutation(body) != "publish_audit_check_run" or not (marker := _blocked_findings_marker_from_body(body)):
             raise PermissionProfileError("PATCH only permits blocked-findings managed comments")
         expected_bot = self.status_creator_login
         if not expected_bot:
             raise PermissionProfileError("PATCH requires known app bot login to verify comment ownership")
-        existing = self.get_issue_comment(slug, cid, allow_retry=allow_retry)
+        existing = self.get_issue_comment(slug, cid, allow_retry=allow_retry, allow_rate_limit_retry=allow_rate_limit_retry)
         user = existing.get("user") if isinstance(existing, Mapping) else None
         login = str(user.get("login") or "").strip().lower() if isinstance(user, Mapping) else ""
         user_type = str(user.get("type") or "").strip().lower() if isinstance(user, Mapping) else ""
@@ -1274,7 +1277,7 @@ class GitHubAppClient:
             raise PermissionProfileError("PATCH denied: target comment is not an existing app-authored comment for this lane")
         self._remember_verified_comment(slug, cid, marker)
         path = f"{self._repo_prefix(slug)}/issues/comments/{cid}"
-        payload = self.request("PATCH", path, body={"body": body}, halt_on_forbidden=halt_on_forbidden, allow_retry=allow_retry).payload
+        payload = self.request("PATCH", path, body={"body": body}, halt_on_forbidden=halt_on_forbidden, allow_retry=allow_retry, allow_rate_limit_retry=allow_rate_limit_retry).payload
         if not isinstance(payload, dict):
             raise GitHubAPIError("PATCH", path, 502, "invalid PR ops response")
         self._learn_creator_login(payload, field="user")
@@ -1557,13 +1560,14 @@ class GitHubAppClient:
         max_pages: int = 20,
         halt_on_forbidden: bool = True,
         allow_retry: bool = True,
+        allow_rate_limit_retry: bool | None = None,
     ) -> list[dict[str, Any]]:
         prefix = self._repo_prefix(repo)
         comments: list[dict[str, Any]] = []
         reached_terminal_page = False
         for page in range(1, max_pages + 1):
             path = f"{prefix}/issues/{int(pr_number)}/comments?per_page={per_page}&page={page}"
-            resp = self.request("GET", path, halt_on_forbidden=halt_on_forbidden, allow_retry=allow_retry)
+            resp = self.request("GET", path, halt_on_forbidden=halt_on_forbidden, allow_retry=allow_retry, allow_rate_limit_retry=allow_rate_limit_retry)
             if not isinstance(resp.payload, list):
                 raise GitHubAPIError("GET", path, 502, "issue comments response was not a JSON array")
             page_items = resp.payload
