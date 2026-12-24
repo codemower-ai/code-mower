@@ -387,10 +387,12 @@ def _comment_mutation(text: object, *, issue_number: int | None = None) -> str:
         pl = _strict_json_object(comments[0][len(grad_prefix) : -4])
         if _is_valid_p2_graduation_payload(pl, expected_pr_number=issue_number):
             return "post_p2_graduation_comment"
+    if count == 1 and re.fullmatch(r"<!-- CODE_MOWER_BLOCKED_FINDINGS:[a-z0-9][a-z0-9_-]{0,31} -->", comments[0]):
+        return "publish_audit_check_run"
     raise PermissionProfileError("expected one managed comment family")
 
 def _pr_ops_mutation(method: str, parts: list[str], body: Mapping[str, Any] | None, checks_write: bool) -> str:
-    if len(parts) > 1 and not re.fullmatch(r"[1-9][0-9]*", parts[1]):
+    if len(parts) > 1 and not (method == "PATCH" and parts[0] == "issues" and parts[1] == "comments") and not re.fullmatch(r"[1-9][0-9]*", parts[1]):
         raise PermissionProfileError("invalid issue number")
     match method, parts, body:
         case "POST", ["issues"], {"title": str(title), "body": str(text), **extra}:
@@ -410,6 +412,9 @@ def _pr_ops_mutation(method: str, parts: list[str], body: Mapping[str, Any] | No
                 return "assign_owner"
         case "POST", ["issues", num, "comments"], {"body": text, **extra} if not extra:
             return _comment_mutation(text, issue_number=int(num))
+        case "PATCH", ["issues", "comments", cid], {"body": text, **extra} if not extra and re.fullmatch(r"[1-9][0-9]*", cid):
+            if _comment_mutation(text) == "publish_audit_check_run":
+                return "publish_audit_check_run"
         case "POST", ["check-runs"], {"name": str(name), "head_sha": str(sha), **options} if checks_write is True:
             status, conclusion = options.get("status", "queued"), options.get("conclusion")
             output, url = options.get("output", {}), options.get("details_url")
@@ -720,11 +725,11 @@ class GitHubAppClient:
                     and isinstance(body.get("commit_message"), str) and bool(body["commit_message"].strip())):
                 return
             raise PermissionProfileError(f"PUT {path!r} is forbidden or invalid under auto-merge policy")
-        if upper_method in {"POST", "DELETE"} and repo_subpath and repo_subpath[0] in {"issues", "check-runs"}:
+        if upper_method in {"POST", "PATCH", "DELETE"} and repo_subpath and repo_subpath[0] in {"issues", "check-runs"}:
             if not pr_ops or "?" in path:
                 raise PermissionProfileError("PR ops writes require active_pr_ops and no query")
             op = _pr_ops_mutation(upper_method, repo_subpath, body, self._allow_checks_write)
-            if op in {"create_p2_followup_issue", "post_p2_graduation_comment"} and not repo_active:
+            if (op in {"create_p2_followup_issue", "post_p2_graduation_comment"} or (op == "publish_audit_check_run" and repo_subpath[0] == "issues")) and not repo_active:
                 raise PermissionProfileError(f"{op} requires active publish mode for {slug!r}")
             self._profile.assert_mutation_allowed(op)
             return
@@ -1123,9 +1128,10 @@ class GitHubAppClient:
         pr_number: int,
         *,
         use_etag: bool = False,
+        halt_on_forbidden: bool = True,
     ) -> dict[str, Any] | None:
         prefix = self._repo_prefix(repo)
-        resp = self.request("GET", f"{prefix}/pulls/{int(pr_number)}", use_etag=use_etag)
+        resp = self.request("GET", f"{prefix}/pulls/{int(pr_number)}", use_etag=use_etag, halt_on_forbidden=halt_on_forbidden)
         if resp.not_modified:
             return None
         if not isinstance(resp.payload, dict):
@@ -1225,6 +1231,14 @@ class GitHubAppClient:
         posted = self._post_pr_ops(f"{self._repo_prefix(repo)}/issues/{_positive_id(issue_number)}/comments", {"body": body}, dict, halt_on_forbidden=halt_on_forbidden, allow_retry=allow_retry)
         self._learn_creator_login(posted, field="user")
         return posted
+
+    def update_managed_issue_comment(self, repo: str, comment_id: int, body: str, *, halt_on_forbidden: bool = True, allow_retry: bool = True) -> dict[str, Any]:
+        path = f"{self._repo_prefix(repo)}/issues/comments/{_positive_id(comment_id)}"
+        payload = self.request("PATCH", path, body={"body": body}, halt_on_forbidden=halt_on_forbidden, allow_retry=allow_retry).payload
+        if not isinstance(payload, dict):
+            raise GitHubAPIError("PATCH", path, 502, "invalid PR ops response")
+        self._learn_creator_login(payload, field="user")
+        return payload
 
     def create_audit_check_run(self, repo: str, *, name: str, head_sha: str, status: str = "completed", conclusion: str | None = None,
                                output: Mapping[str, Any] | None = None, details_url: str | None = None) -> dict[str, Any]:
@@ -1501,13 +1515,14 @@ class GitHubAppClient:
         *,
         per_page: int = 100,
         max_pages: int = 20,
+        halt_on_forbidden: bool = True,
     ) -> list[dict[str, Any]]:
         prefix = self._repo_prefix(repo)
         comments: list[dict[str, Any]] = []
         reached_terminal_page = False
         for page in range(1, max_pages + 1):
             path = f"{prefix}/issues/{int(pr_number)}/comments?per_page={per_page}&page={page}"
-            resp = self.request("GET", path)
+            resp = self.request("GET", path, halt_on_forbidden=halt_on_forbidden)
             if not isinstance(resp.payload, list):
                 raise GitHubAPIError("GET", path, 502, "issue comments response was not a JSON array")
             page_items = resp.payload

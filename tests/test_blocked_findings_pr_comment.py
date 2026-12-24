@@ -1,0 +1,175 @@
+"""Unit tests for the rolling PR comment mirror of sanitized blocked audit findings."""
+from __future__ import annotations
+
+import json, logging, sys, unittest  # noqa: E401
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from urllib.parse import urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from code_mower.github_app import GitHubAppClient, GitHubAppConfig, InstallationTokenProvider, PermissionProfileError, RawHttpResponse, Reconciler, RepositoryAllowlist, compute_webhook_signature, get_profile, worker_api
+from code_mower.github_app.audit_dispatch import AuditDispatchKey, AuditVerdictPayload
+from code_mower.github_app.state_store import GateStateStore
+
+REPO, SHA_A, SHA_B, SHA_C, DIGEST = "acme/widget", "a" * 40, "b" * 40, "c" * 40, "d" * 64
+BOT_LOGIN, WORKER_TOKEN = "code-mower-gate[bot]", "worker-comment-mirror-tok"
+FINDING_1 = {"finding_id": "F1", "severity": "P1", "file": "src/app.py", "line": 12, "title": "Null dereference on empty body", "fix_hint": "Guard against None before decoding"}
+FINDING_2 = {"finding_id": "F2", "severity": "P2", "file": "src/api.py", "line": 44, "title": "Missing timeout on outbound request"}
+
+
+class _FakeGitHub:
+    def __init__(self, *, head_sha: str | None = SHA_A) -> None:
+        self.head_sha, self.check_runs, self.comments, self.calls, self.next_id = head_sha, [], [], [], 100
+        self.fail_comments: dict[str, tuple[int, dict[str, str], bytes]] = {}
+
+    def transport(self, method: str, url: str, _hdrs: Any, body: bytes | None, _timeout: float) -> RawHttpResponse:
+        path = urlparse(url).path
+        self.calls.append((method, path))
+        if method == "POST" and path.endswith("/check-runs"):
+            self.check_runs.append(json.loads((body or b"{}").decode()))
+            return RawHttpResponse(201, {}, b'{"id": 1}')
+        if method == "GET" and "/check-runs" in path:
+            matched = [{"app": {"slug": "code-mower-gate"}, **r} for r in self.check_runs if f"/commits/{r['head_sha']}/check-runs" in path]
+            return RawHttpResponse(200, {}, json.dumps({"total_count": len(matched), "check_runs": matched}).encode())
+        if method == "GET" and "/pulls/" in path:
+            return RawHttpResponse(200, {}, json.dumps({"head": {"sha": self.head_sha}} if self.head_sha else {}).encode())
+        if "/issues/" in path and "/comments" in path:
+            if method in self.fail_comments:
+                return RawHttpResponse(*self.fail_comments[method])
+            if method == "GET":
+                return RawHttpResponse(200, {}, json.dumps(self.comments).encode())
+            if method == "POST":
+                self.next_id += 1
+                item = {"id": self.next_id, "user": {"login": BOT_LOGIN, "type": "Bot"}, "body": json.loads((body or b"{}").decode())["body"]}
+                self.comments.append(item)
+                return RawHttpResponse(201, {}, json.dumps(item).encode())
+            if method == "PATCH":
+                cid, new_body = int(path.rsplit("/", 1)[-1]), json.loads((body or b"{}").decode())["body"]
+                for item in self.comments:
+                    if item["id"] == cid:
+                        item["body"] = new_body
+                        return RawHttpResponse(200, {}, json.dumps(item).encode())
+                return RawHttpResponse(404, {}, b'{"message":"not found"}')
+        return RawHttpResponse(200, {}, b"{}")
+
+
+def _make_reconciler(gh: _FakeGitHub, *, profile: str = "active_pr_ops", repo_status_contexts: dict[str, str | None] | None = None) -> Reconciler:
+    cfg = GitHubAppConfig(app_id="123", installation_id=456, private_key_pem="dummy-pem", repository_allowlist=RepositoryAllowlist((REPO,)), profile=get_profile(profile), app_slug="code-mower-gate", allow_checks_write=(profile == "active_pr_ops"))
+    auth_body = json.dumps({"token": "ghs_test", "expires_at": "2099-01-01T00:00:00Z", "permissions": {"metadata": "read", "pull_requests": "write", "issues": "write", "statuses": "write", "checks": "write"}}).encode()
+    provider = InstallationTokenProvider(cfg, transport=lambda *_a: RawHttpResponse(201, {}, auth_body), signer=lambda _d: b"sig")
+    client = GitHubAppClient(provider, transport=gh.transport, allow_checks_write=(profile == "active_pr_ops"), repo_status_contexts=repo_status_contexts, shadow_status_context="code-mower/gate-shadow" if repo_status_contexts else None, max_rate_limit_retries=0)
+    rec = Reconciler(client, webhook_secret="wh-sec", trusted_audit_app_slugs=("code-mower-gate",))
+    rec._dispatcher = SimpleNamespace(dispatch=lambda _task: None)  # type: ignore[assignment]
+    return rec
+
+
+def _verdict(verdict: str, *, head_sha: str = SHA_A, lane: str = "codex", findings: tuple[dict[str, Any], ...] | None = None, pr_number: int = 30) -> AuditVerdictPayload:
+    return AuditVerdictPayload(repo=REPO, pr_number=pr_number, head_sha=head_sha, lane=lane, verdict=verdict, digest=DIGEST, summary="Blocked with findings" if verdict == "blocked" else "All checks clean", findings_count=len(findings) if findings is not None else 0, findings=findings)
+
+
+class BlockedFindingsPrCommentTests(unittest.TestCase):
+    def test_rolling_create_idempotent_update_multi_lane_and_resolve(self) -> None:
+        gh = _FakeGitHub(head_sha=SHA_A)
+        cb = worker_api.make_verdict_callback(_make_reconciler(gh))
+        self.assertEqual((cb(_verdict("blocked", head_sha=SHA_A, lane="codex", findings=(FINDING_1,))), len(gh.check_runs), len(gh.comments)), ({"pr_comment_synced": True}, 1, 1))
+        first_id, body1 = gh.comments[0]["id"], gh.comments[0]["body"]
+        for expected in (f"### Code Mower `codex` audit — BLOCKED (`{SHA_A[:7]}`)", gh.check_runs[0]["output"]["text"], f"Exact head SHA: {SHA_A}", "<!-- CODE_MOWER_BLOCKED_FINDINGS:codex -->"):
+            self.assertIn(expected, body1)
+        patches_before = sum(1 for m, _ in gh.calls if m == "PATCH")
+        self.assertEqual(cb(_verdict("blocked", head_sha=SHA_A, lane="codex", findings=(FINDING_1,))), {"pr_comment_synced": True})
+        self.assertEqual(sum(1 for m, _ in gh.calls if m == "PATCH"), patches_before)
+        gh.head_sha = SHA_B
+        self.assertEqual((cb(_verdict("blocked", head_sha=SHA_B, lane="codex", findings=(FINDING_2,))), len(gh.comments), gh.comments[0]["id"]), ({"pr_comment_synced": True}, 1, first_id))
+        self.assertIn(f"### Code Mower `codex` audit — BLOCKED (`{SHA_B[:7]}`)", gh.comments[0]["body"])
+        self.assertIn("| F2 | P2 | `src/api.py` | 44 | Missing timeout on outbound request |", gh.comments[0]["body"])
+        self.assertNotIn("Fix Hint", gh.comments[0]["body"])
+        self.assertEqual((cb(_verdict("blocked", head_sha=SHA_B, lane="claude", findings=(FINDING_1,))), len(gh.comments)), ({"pr_comment_synced": True}, 2))
+        gh.head_sha = SHA_C
+        self.assertEqual((cb(_verdict("pass", head_sha=SHA_C, lane="codex")), len(gh.comments)), ({"pr_comment_synced": True}, 2))
+        self.assertEqual(gh.comments[0]["body"], f"### Code Mower `codex` audit — RESOLVED (`{SHA_C[:7]}`)\n\nAll blocking findings resolved on {SHA_C}.\n\n<!-- CODE_MOWER_BLOCKED_FINDINGS:codex -->")
+        self.assertIn("<!-- CODE_MOWER_BLOCKED_FINDINGS:claude -->", gh.comments[1]["body"])
+
+    def test_opt_in_gate_regulated_and_clean_pass_zero_noise(self) -> None:
+        gh = _FakeGitHub(head_sha=SHA_A)
+        rec = _make_reconciler(gh)
+        cb = worker_api.make_verdict_callback(rec)
+        self.assertEqual((cb(_verdict("blocked", head_sha=SHA_A, findings=None)), len(gh.check_runs), gh.comments), ({"pr_comment_synced": False}, 1, []))
+        self.assertFalse(any("/issues/" in p for _, p in gh.calls))
+        rec.get_repo_policy = lambda _r: SimpleNamespace(policy_error=None, gate_publisher_explicit=False, include_structured_findings=False)  # type: ignore[method-assign]
+        self.assertEqual((cb(_verdict("blocked", head_sha=SHA_B, findings=(FINDING_1,))), gh.comments), ({"pr_comment_synced": False}, []))
+        rec.get_repo_policy = lambda _r: SimpleNamespace(policy_error=None, gate_publisher_explicit=False, include_structured_findings=True)  # type: ignore[method-assign]
+        self.assertEqual((worker_api.make_verdict_callback(rec, include_structured_findings=False)(_verdict("blocked", head_sha=SHA_B, findings=(FINDING_1,))), gh.comments), ({"pr_comment_synced": False}, []))
+        gh.calls.clear()
+        self.assertEqual((cb(_verdict("pass", head_sha=SHA_B, lane="codex")), gh.comments), ({"pr_comment_synced": False}, []))
+        self.assertFalse(any((m in {"POST", "PATCH"} and "/issues/" in p) or "/pulls/" in p for m, p in gh.calls))
+
+    def test_spoof_protection_and_stale_sha_guard(self) -> None:
+        gh = _FakeGitHub(head_sha=SHA_A)
+        gh.comments.extend([
+            {"id": 10, "user": {"login": "attacker", "type": "User"}, "body": "spoof\n<!-- CODE_MOWER_BLOCKED_FINDINGS:codex -->"},
+            {"id": 11, "user": {"login": "other-bot[bot]", "type": "Bot"}, "body": "spoof\n<!-- CODE_MOWER_BLOCKED_FINDINGS:codex -->"},
+            {"id": 12, "user": {"login": BOT_LOGIN, "type": "Bot"}, "body": "bad\n<!-- CODE_MOWER_BLOCKED_FINDINGS:codex -->\n<!-- extra -->"},
+        ])
+        rec = _make_reconciler(gh)
+        cb = worker_api.make_verdict_callback(rec)
+        self.assertEqual(cb(_verdict("pass", head_sha=SHA_A, lane="codex")), {"pr_comment_synced": False})
+        self.assertFalse(any(m == "PATCH" for m, _ in gh.calls))
+        self.assertEqual(cb(_verdict("blocked", head_sha=SHA_A, lane="codex", findings=(FINDING_1,))), {"pr_comment_synced": True})
+        self.assertEqual((len(gh.comments), gh.comments[0]["body"].startswith("spoof"), gh.comments[1]["body"].startswith("spoof")), (4, True, True))
+        gh.head_sha = SHA_B
+        self.assertEqual(cb(_verdict("blocked", head_sha=SHA_A, lane="codex", findings=(FINDING_2,))), {"pr_comment_synced": False})
+        self.assertIn(f"Exact head SHA: {SHA_A}", gh.comments[-1]["body"])
+        gh.head_sha = None
+        rec._pr_poll_freshness[f"{REPO}#30"] = (SHA_C, "2026-01-01T00:00:00Z", "ok", 1.0)
+        self.assertEqual(cb(_verdict("pass", head_sha=SHA_B, lane="codex")), {"pr_comment_synced": False})
+        self.assertIn("BLOCKED", gh.comments[-1]["body"])
+
+    def test_fail_open_locked_rate_limit_missing_callbacks_and_http_response(self) -> None:
+        gh = _FakeGitHub(head_sha=SHA_A)
+        gh.fail_comments["POST"] = (403, {}, b'{"message":"Conversation is locked secret-token-xyz"}')
+        rec = _make_reconciler(gh)
+        with GateStateStore(":memory:") as store:
+            store.enqueue_job(AuditDispatchKey(REPO, 30, SHA_A, "codex"))
+            job = store.claim_job("w1", ["codex"])
+            assert job is not None
+            raw = json.dumps({"lease_token": job["lease_token"], "worker_id": "w1", "repo": REPO, "pr_number": 30, "head_sha": SHA_A, "lane": "codex", "verdict": "blocked", "digest": DIGEST, "summary": "Blocked with findings", "findings": [FINDING_1]}).encode()
+            with self.assertLogs("code_mower.github_app.worker_api", level=logging.WARNING) as logs:
+                st, resp = worker_api.handle_audit_verdict([compute_webhook_signature(raw, WORKER_TOKEN)], raw, reconciler=rec, audit_verdict_secret="", worker_token=WORKER_TOKEN, state_store=store, trusted_lanes=("codex",), audit_dispatch_ledger=None, on_audit_verdict=None)
+            self.assertEqual((st, resp["ok"], resp["status"], resp["pr_comment_synced"], len(gh.check_runs), rec.client.token_provider.is_halted), (202, True, "completed", False, 1, False))
+            self.assertNotIn("secret-token-xyz", "\n".join(logs.output))
+        gh.fail_comments = {"GET": (429, {"Retry-After": "120"}, b'{"message":"rate limit"}')}
+        self.assertFalse(worker_api.sync_blocked_findings_pr_comment(rec, _verdict("blocked", findings=(FINDING_1,))))
+        stub_rec = SimpleNamespace(client=SimpleNamespace(status_creator_login=BOT_LOGIN), get_repo_policy=lambda _r: None)
+        self.assertFalse(worker_api.sync_blocked_findings_pr_comment(stub_rec, _verdict("blocked", findings=(FINDING_1,))))  # type: ignore[arg-type]
+
+    def test_marker_truncation_escaping_and_client_patch_boundary(self) -> None:
+        for bad_lane in ("", "Codex", "../x", "a/b", "-bad"):
+            self.assertRaises(ValueError, worker_api.blocked_findings_comment_marker, bad_lane)
+        v = _verdict("blocked", findings=(FINDING_1,))
+        escaped = worker_api.render_blocked_findings_pr_comment(v, findings_text="### Findings\n\n| F1 | P1 | `a.py` | 1 | Strip <!-- x --> tag |")
+        assert escaped is not None
+        self.assertEqual((escaped.count("<!--"), escaped.count("-->"), "&lt;!--" in escaped), (1, 1, True))
+        self.assertIsNone(worker_api.render_blocked_findings_pr_comment(v, findings_text="CODE_MOWER_DECISION: waive"))
+        bounded = worker_api.render_blocked_findings_pr_comment(v, findings_text="\n".join(f"| F{i} | P2 | `src/mod_{i}.py` | {i} | " + ("x" * 180) + " |" for i in range(120)))
+        assert bounded is not None
+        self.assertLessEqual(len(bounded), worker_api.MAX_BLOCKED_FINDINGS_COMMENT_CHARS)
+        self.assertTrue(bounded.endswith("<!-- CODE_MOWER_BLOCKED_FINDINGS:codex -->"))
+        gh = _FakeGitHub(head_sha=SHA_A)
+        active_client, shadow_repo_client = _make_reconciler(gh).client, _make_reconciler(gh, repo_status_contexts={REPO: "code-mower/gate-shadow"}).client
+        marker = "<!-- CODE_MOWER_BLOCKED_FINDINGS:codex -->"
+        for method, path, body in (
+            ("PATCH", f"/repos/{REPO}/issues/30", {"body": marker}),
+            ("PATCH", f"/repos/{REPO}/issues/comments/0", {"body": marker}),
+            ("PATCH", f"/repos/{REPO}/issues/comments/10?x=1", {"body": marker}),
+            ("PATCH", f"/repos/{REPO}/issues/comments/10", {"body": marker, "extra": 1}),
+            ("PATCH", f"/repos/{REPO}/issues/comments/10", {"body": "<!-- CODE_MOWER_OWNER_NOTIFY:needs-owner:issue-7 -->"}),
+            ("PATCH", f"/repos/{REPO}/issues/comments/10", {"body": "<!-- CODE_MOWER_BLOCKED_FINDINGS:Codex -->"}),
+        ):
+            self.assertRaises(PermissionProfileError, active_client.request, method, path, body=body)
+        self.assertRaises(PermissionProfileError, shadow_repo_client.post_managed_issue_comment, REPO, 30, f"Hi\n{marker}")
+        self.assertRaises(PermissionProfileError, shadow_repo_client.update_managed_issue_comment, REPO, 10, f"Hi\n{marker}")
+
+
+if __name__ == "__main__":
+    unittest.main()
