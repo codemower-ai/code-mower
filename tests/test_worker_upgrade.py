@@ -506,7 +506,7 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         res_to = worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", worker_status_fn=lambda **_kw: _host_ok(), status_fn=ok_st, drain_fn=lambda *_a, **_kw: (_ for _ in ()).throw(worker_drain.WorkerDrainError("timed out", drain_token=DRAIN_TOKEN)), resume_fn=lambda *_a, **kw: (to_tok.append(kw["expected_drain_token"]), {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 1})[1])
         self.assertEqual((res_to["ok"], to_tok, res_to["resume"]["ok"]), (False, [DRAIN_TOKEN], True))
 
-        pre_clk = iter([0.0, 10.0]).__next__
+        pre_clk = iter([0.0, 0.0, 0.0, 0.0, 0.0, 10.0]).__next__
         res_pre_exp = worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", drain_timeout=5.0, worker_status_fn=lambda **_kw: _host_ok(), status_fn=ok_st, drain_fn=lambda *_a, **_kw: self.fail("must not dispatch drain after deadline"), resume_fn=lambda *_a, **_kw: self.fail("must not resume when drain was never dispatched"), monotonic=pre_clk)
         self.assertEqual((res_pre_exp["ok"], "exceeded before drain acquisition" in res_pre_exp["error"], res_pre_exp.get("drain_uncertain")), (False, True, None))
 
@@ -561,16 +561,28 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
             resume_fn=lambda *_a, **kw: (oa_res.append(kw["expected_drain_token"]), {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 1})[1],
         )
         self.assertEqual((res_oa["ok"], oa_res, res_oa["resume"]["ok"]), (False, [DRAIN_TOKEN], True))
-        # Injected drain_fn returning a mismatched requested_by owner fails closed before update.
-        own_res: list[str] = []
-        res_own = worker_upgrade.upgrade_worker_safely(
+        # Injected drain_fn returning mismatched owner or mismatched drain_token preserves acquired token for cleanup; mid-poll regression aborts before update.
+        for bad_dr in (lambda r: {**_dres("*", r), "requested_by": "other-op"}, lambda r: {**_dres("*", r), "drain_token": "wrong-tok-999"}):
+            own_res: list[str] = []
+            res_own = worker_upgrade.upgrade_worker_safely(
+                cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0",
+                worker_status_fn=lambda **_kw: _host_ok(), status_fn=ok_st,
+                drain_fn=lambda *_a, _bd=bad_dr, **kw: (kw["on_acquired"](_dres("*", kw["reason"])), _bd(kw["reason"]))[1],
+                worker_update_fn=lambda **_kw: self.fail("must not update with mismatched drain response"),
+                resume_fn=lambda *_a, _or=own_res, **kw: (_or.append(kw["expected_drain_token"]), {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0})[1],
+            )
+            self.assertEqual((res_own["ok"], "did not complete cleanly" in res_own["error"], own_res), (False, True, [DRAIN_TOKEN]))
+        rg_sr, rg_p, rg_res = [""], [0], []
+        res_rg = worker_upgrade.upgrade_worker_safely(
             cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0",
-            worker_status_fn=lambda **_kw: _host_ok(), status_fn=ok_st,
-            drain_fn=lambda *_a, **kw: {**_dres("*", kw["reason"]), "requested_by": "other-op"},
-            worker_update_fn=lambda **_kw: self.fail("must not update with mismatched drain owner"),
-            resume_fn=lambda *_a, **kw: (own_res.append(kw["expected_drain_token"]), {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0})[1],
+            worker_status_fn=lambda **_kw: _host_ok(),
+            drain_fn=lambda *_a, **kw: (rg_sr.__setitem__(0, kw["reason"]), _dres("*", kw["reason"]))[1],
+            worker_update_fn=lambda **_kw: self.fail("must abort on mid-poll heartbeat regression"),
+            resume_fn=lambda *_a, **kw: (rg_res.append(kw["expected_drain_token"]), {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0})[1],
+            status_fn=lambda *_a, **_kw: (rg_p.__setitem__(0, rg_p[0] + 1), _status_snap([_wrow("mac-1", "3.1.0", 95.0)]) if rg_p[0] == 1 else (_status_snap([_wrow("mac-1", "3.1.0", 110.0, draining=True, drained=True, active_jobs=1)], draining=[{"worker_id": "*", "reason": rg_sr[0], "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": DRAIN_ID}], global_draining=True) if rg_p[0] == 2 else _status_snap([_wrow("mac-1", "3.1.0", 100.0, draining=True, drained=True)], draining=[{"worker_id": "*", "reason": rg_sr[0], "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": DRAIN_ID}], global_draining=True)))[1],
+            sleep=lambda _s: None, monotonic=lambda: 0.0,
         )
-        self.assertEqual((res_own["ok"], "did not complete cleanly" in res_own["error"], own_res), (False, True, [DRAIN_TOKEN]))
+        self.assertEqual((res_rg["ok"], "heartbeat regressed" in res_rg["error"], rg_res), (False, True, [DRAIN_TOKEN]))
         # Worker seen on an intermediate drain poll is preserved in pre_upgrade_online; mismatched resume worker_id fails closed.
         ob_sr, ob_p = [""], [0]
         res_ob = worker_upgrade.upgrade_worker_safely(
