@@ -27,8 +27,8 @@ def _status_snap(workers: list[dict[str, Any]], *, draining: list[dict[str, Any]
     return {"schema": worker_drain.WORKER_STATUS_SCHEMA, "draining": bool(d_list), "global_draining": global_draining, "drained": global_draining and in_flight == 0, "in_flight_jobs": in_flight, "draining_workers": d_list, "workers": workers}
 
 
-def _wrow(wid: str, ver: str, seen: float, *, stale: bool = False, status: str = "online", draining: bool = False, drained: bool = False) -> dict[str, Any]:
-    return {"worker_id": wid, "version": ver, "last_seen_at": seen, "stale": stale, "status": status, "in_flight_jobs": 0, "draining": draining, "drained": drained}
+def _wrow(wid: str, ver: str, seen: float, *, stale: bool = False, status: str = "online", draining: bool = False, drained: bool = False, active_jobs: int = 0) -> dict[str, Any]:
+    return {"worker_id": wid, "version": ver, "last_seen_at": seen, "stale": stale, "status": status, "in_flight_jobs": 0, "active_jobs": active_jobs, "draining": draining, "drained": drained}
 
 
 class WorkerUpgradeChecksTests(unittest.TestCase):
@@ -182,6 +182,179 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         with mock.patch.object(worker_drain, "request_worker_drain", return_value=d_resp), mock.patch.object(worker_drain, "fetch_worker_status", side_effect=KeyboardInterrupt("sigint")), self.assertRaises(KeyboardInterrupt):
             worker_drain.drain_and_wait(GATE_URL, SECRET_TOKEN, if_not_draining=True, on_acquired=lambda r: captured.append(str(r["drain_token"])))
         self.assertEqual(captured, ["tok-123"])
+
+    def test_verify_active_drain_and_wait_draining_worker_ready_helpers(self) -> None:
+        d_resp = {"reason": "upg [1]", "requested_by": "fleet-upgrade", "requested_at": 10.0, "drain_id": "1111222233334444"}
+        d_mk = [{**d_resp, "worker_id": "*"}]
+        clk = [0.0]
+        snaps = [
+            _status_snap([_wrow("mac-1", "3.1.0", 5.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+            _status_snap([_wrow("mac-1", "3.1.0", 10.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+            _status_snap([_wrow("mac-1", "3.1.0", 12.0, draining=True, drained=True, active_jobs=1)], draining=d_mk, global_draining=True),
+            _status_snap([_wrow("mac-1", "3.1.0", 15.0, draining=True, drained=True), {"worker_id": "ambig-1", "version": "3.1.0", "last_seen_at": 15.0, "in_flight_jobs": 0, "draining": True, "drained": True}], draining=d_mk, global_draining=True),
+        ]
+        seen_map, online_ids, err, lost = worker_upgrade._verify_active_drain_and_baseline(
+            lambda *_a, **_kw: snaps.pop(0), GATE_URL, SECRET_TOKEN, wid="*", target_worker_id="mac-1",
+            target_version="3.2.0", explicit_version=False, drain_resp=d_resp, allow_insecure_localhost=False,
+            deadline=10.0, sleep=lambda s: clk.__setitem__(0, clk[0] + s), monotonic=lambda: clk[0],
+        )
+        self.assertEqual((err, lost, seen_map, "ambig-1" in online_ids), (None, False, {"mac-1": 15.0, "ambig-1": 15.0}, True))
+
+        # Lost drain ownership, uncovered drain target, and running-version downgrade fail immediately.
+        _, _, err_cov, lost_cov = worker_upgrade._verify_active_drain_and_baseline(
+            lambda *_a, **_kw: self.fail("must reject uncovered target before polling"), GATE_URL, SECRET_TOKEN, wid="mac-2",
+            target_worker_id="mac-1", target_version="3.2.0", explicit_version=False, drain_resp=d_resp,
+            allow_insecure_localhost=False, deadline=10.0, sleep=lambda _s: None, monotonic=lambda: 0.0,
+        )
+        self.assertEqual((lost_cov, "does not cover" in str(err_cov)), (False, True))
+        _, _, err_lost, is_lost = worker_upgrade._verify_active_drain_and_baseline(
+            lambda *_a, **_kw: _status_snap([_wrow("mac-1", "3.1.0", 15.0)]), GATE_URL, SECRET_TOKEN, wid="*",
+            target_worker_id="mac-1", target_version="3.2.0", explicit_version=False, drain_resp=d_resp,
+            allow_insecure_localhost=False, deadline=10.0, sleep=lambda _s: None, monotonic=lambda: 0.0,
+        )
+        self.assertEqual((is_lost, "cleared or replaced" in str(err_lost)), (True, True))
+        # Malformed snapshot before update never reports drain_lost=True; polling errors scrub bearer token.
+        m_clk = [0.0]
+        _, _, m_err, m_lost = worker_upgrade._verify_active_drain_and_baseline(
+            lambda *_a, **_kw: {"schema": "wrong.v1", "draining_workers": [], "workers": []}, GATE_URL, SECRET_TOKEN, wid="*",
+            target_worker_id="mac-1", target_version="3.2.0", explicit_version=False, drain_resp=d_resp,
+            allow_insecure_localhost=False, deadline=2.0, sleep=lambda s: m_clk.__setitem__(0, m_clk[0] + s), monotonic=lambda: m_clk[0],
+        )
+        self.assertEqual((m_lost, "invalid payload" in str(m_err)), (False, True))
+        e_clk = [0.0]
+        _, _, e_err, _ = worker_upgrade._verify_active_drain_and_baseline(
+            lambda *_a, **_kw: (_ for _ in ()).throw(worker_drain.WorkerDrainError(f"boom {SECRET_TOKEN}")), GATE_URL, SECRET_TOKEN, wid="*",
+            target_worker_id="mac-1", target_version="3.2.0", explicit_version=False, drain_resp=d_resp,
+            allow_insecure_localhost=False, deadline=2.0, sleep=lambda s: e_clk.__setitem__(0, e_clk[0] + s), monotonic=lambda: e_clk[0],
+        )
+        self.assertNotIn(SECRET_TOKEN, str(e_err))
+        r_eclk = [0.0]
+        _, _, re_err, _, _ = worker_upgrade._wait_draining_worker_ready(
+            lambda *_a, **_kw: (_ for _ in ()).throw(worker_drain.WorkerDrainError(f"boom {SECRET_TOKEN}")), GATE_URL, SECRET_TOKEN, wid="*",
+            old_wid="mac-1", new_wid="mac-1", target_version="3.2.0", drain_resp=d_resp, pre_upgrade_seen={"mac-1": 15.0},
+            allow_insecure_localhost=False, deadline=2.0, sleep=lambda s: r_eclk.__setitem__(0, r_eclk[0] + s), monotonic=lambda: r_eclk[0],
+        )
+        self.assertNotIn(SECRET_TOKEN, str(re_err))
+        _, _, err_dg, lost_dg = worker_upgrade._verify_active_drain_and_baseline(
+            lambda *_a, **_kw: _status_snap([_wrow("mac-1", "3.5.0", 15.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+            GATE_URL, SECRET_TOKEN, wid="*", target_worker_id="mac-1", target_version="3.2.0",
+            explicit_version=False, drain_resp=d_resp, allow_insecure_localhost=False, deadline=10.0,
+            sleep=lambda _s: None, monotonic=lambda: 0.0,
+        )
+        self.assertEqual((lost_dg, "ahead of target 3.2.0" in str(err_dg)), (False, True))
+
+        # _wait_draining_worker_ready rejects rotated IDs already online before upgrade, requires old_wid offline + barrier, and preserves max_old_seen.
+        _, _, col_err, _, _ = worker_upgrade._wait_draining_worker_ready(
+            lambda *_a, **_kw: self.fail("must reject colliding rotated ID before polling"), GATE_URL, SECRET_TOKEN,
+            wid="*", old_wid="mac-1", new_wid="other-1", target_version="3.2.0", drain_resp=d_resp,
+            pre_upgrade_seen={"mac-1": 15.0}, pre_upgrade_online={"mac-1", "other-1"},
+            allow_insecure_localhost=False, deadline=10.0, sleep=lambda _s: None, monotonic=lambda: 0.0,
+        )
+        self.assertIn("already active before upgrade", str(col_err))
+        r_clk = [0.0]
+        r_snaps = [
+            _status_snap([_wrow("mac-1", "3.1.0", 16.0, draining=True, drained=True), _wrow("mac-2", "3.2.0", 18.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+            _status_snap([_wrow("mac-1", "3.1.0", 16.0, stale=True, status="stale", draining=True, drained=True), _wrow("mac-2", "3.2.0", 20.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+            _status_snap([_wrow("mac-1", "3.1.0", 16.0, stale=True, status="stale", draining=True, drained=True), _wrow("mac-2", "3.2.0", 25.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+        ]
+        ready_seen, max_old, r_err, r_lost, r_conf = worker_upgrade._wait_draining_worker_ready(
+            lambda *_a, **_kw: r_snaps.pop(0), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", new_wid="mac-2",
+            target_version="3.2.0", drain_resp=d_resp, pre_upgrade_seen={"mac-1": 15.0}, pre_upgrade_online={"mac-1"},
+            allow_insecure_localhost=False, deadline=10.0, sleep=lambda s: r_clk.__setitem__(0, r_clk[0] + s), monotonic=lambda: r_clk[0],
+        )
+        self.assertEqual((ready_seen, max_old, r_err, r_lost, r_conf), (25.0, 16.0, None, False, True))
+
+        # Same-ID worker upgrade passes readiness after barrier + strictly newer heartbeat.
+        same_clk = [0.0]
+        same_snaps = [
+            _status_snap([_wrow("mac-1", "3.2.0", 20.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+            _status_snap([_wrow("mac-1", "3.2.0", 25.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+        ]
+        same_seen, same_old, same_err, same_lost, same_conf = worker_upgrade._wait_draining_worker_ready(
+            lambda *_a, **_kw: same_snaps.pop(0), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", new_wid="mac-1",
+            target_version="3.2.0", drain_resp=d_resp, pre_upgrade_seen={"mac-1": 15.0},
+            allow_insecure_localhost=False, deadline=10.0, sleep=lambda s: same_clk.__setitem__(0, same_clk[0] + s), monotonic=lambda: same_clk[0],
+        )
+        self.assertEqual((same_seen, same_old, same_err, same_lost, same_conf), (25.0, 15.0, None, False, True))
+
+        # Rotated worker readiness validates drain_resp ownership fields, drain coverage, old_wid baseline, and heartbeat anchoring.
+        for bad_dr in ({"reason": "r"}, {**d_resp, "drain_id": "bad"}, {**d_resp, "worker_id": "mac-9"}, {**d_resp, "requested_at": "bad"}):
+            _, _, own_err, _, _ = worker_upgrade._wait_draining_worker_ready(
+                lambda *_a, **_kw: self.fail("must reject invalid drain ownership before polling"), GATE_URL, SECRET_TOKEN,
+                wid="*", old_wid="mac-1", new_wid="mac-1", target_version="3.2.0", drain_resp=bad_dr,
+                pre_upgrade_seen={"mac-1": 15.0}, allow_insecure_localhost=False,
+                deadline=10.0, sleep=lambda _s: None, monotonic=lambda: 0.0,
+            )
+            self.assertIn("worker drain response", str(own_err))
+        for bad_wid in ("mac-1", "mac-2"):
+            _, _, cov_err, _, _ = worker_upgrade._wait_draining_worker_ready(
+                lambda *_a, **_kw: self.fail("must reject uncovered rotated worker_id before polling"), GATE_URL, SECRET_TOKEN,
+                wid=bad_wid, old_wid="mac-1", new_wid="mac-2", target_version="3.2.0", drain_resp=d_resp,
+                pre_upgrade_seen={"mac-1": 15.0}, pre_upgrade_online={"mac-1"}, allow_insecure_localhost=False,
+                deadline=10.0, sleep=lambda _s: None, monotonic=lambda: 0.0,
+            )
+            self.assertIn("must cover both", str(cov_err))
+        _, _, no_base_err, _, _ = worker_upgrade._wait_draining_worker_ready(
+            lambda *_a, **_kw: self.fail("must reject missing old_wid baseline before polling"), GATE_URL, SECRET_TOKEN,
+            wid="*", old_wid="mac-1", new_wid="mac-2", target_version="3.2.0", drain_resp=d_resp,
+            pre_upgrade_seen={}, pre_upgrade_online={"mac-1"}, allow_insecure_localhost=False,
+            deadline=10.0, sleep=lambda _s: None, monotonic=lambda: 0.0,
+        )
+        self.assertIn("heartbeat baseline", str(no_base_err))
+        stale_clk = [0.0]
+        stale_snaps = [
+            _status_snap([_wrow("mac-1", "3.1.0", 16.0, stale=True, status="stale", draining=True, drained=True), _wrow("mac-2", "3.2.0", 12.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+            _status_snap([_wrow("mac-1", "3.1.0", 16.0, stale=True, status="stale", draining=True, drained=True), _wrow("mac-2", "3.2.0", 14.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+        ]
+        stale_seen, stale_old, stale_err, _, _ = worker_upgrade._wait_draining_worker_ready(
+            lambda *_a, **_kw: stale_snaps.pop(0) if stale_snaps else _status_snap([_wrow("mac-1", "3.1.0", 16.0, stale=True, status="stale", draining=True, drained=True), _wrow("mac-2", "3.2.0", 14.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+            GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", new_wid="mac-2", target_version="3.2.0",
+            drain_resp=d_resp, pre_upgrade_seen={"mac-1": 15.0}, pre_upgrade_online={"mac-1"},
+            allow_insecure_localhost=False, deadline=4.0, sleep=lambda s: stale_clk.__setitem__(0, stale_clk[0] + s), monotonic=lambda: stale_clk[0],
+        )
+        self.assertEqual((stale_seen, stale_old, stale_err is not None), (None, 16.0, True))
+        # Malformed/inconsistent drain snapshot fails closed without confirming drain ownership.
+        bad_clk = [0.0]
+        bad_seen, _, bad_err, _, bad_conf = worker_upgrade._wait_draining_worker_ready(
+            lambda *_a, **_kw: {**_status_snap([_wrow("mac-1", "3.2.0", 25.0, draining=True, drained=True)], draining=d_mk, global_draining=True), "schema": "wrong.v1"},
+            GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", new_wid="mac-1", target_version="3.2.0",
+            drain_resp=d_resp, pre_upgrade_seen={"mac-1": 15.0}, allow_insecure_localhost=False,
+            deadline=2.0, sleep=lambda s: bad_clk.__setitem__(0, bad_clk[0] + s), monotonic=lambda: bad_clk[0],
+        )
+        self.assertEqual((bad_seen, bad_conf, "invalid payload" in str(bad_err)), (None, False, True))
+
+        # Late response past deadline never reports confirmed_drain=True; local HTTP preflight caps opener deadline and rejects late host status.
+        late_c = [0.0]
+        _, _, _, _, late_conf = worker_upgrade._wait_draining_worker_ready(
+            lambda *_a, **_kw: (late_c.__setitem__(0, 11.0), _status_snap([_wrow("mac-1", "3.2.0", 25.0, draining=True, drained=True)], draining=d_mk, global_draining=True))[1],
+            GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", new_wid="mac-1", target_version="3.2.0",
+            drain_resp=d_resp, pre_upgrade_seen={"mac-1": 15.0}, allow_insecure_localhost=False,
+            deadline=10.0, sleep=lambda _s: None, monotonic=lambda: late_c[0],
+        )
+        self.assertFalse(late_conf)
+        seen_op_dl, seen_http_err = [], []
+        with mock.patch.object(worker_service, "run_worker_service_status", side_effect=lambda **kw: (seen_http_err.append(kw["http_get"](f"{GATE_URL}/readyz", {}, 15.0)[2]), _host_ok())[1]), mock.patch.object(worker_drain, "_build_deadline_opener", side_effect=lambda dl, *_a, **_kw: (seen_op_dl.append(dl), mock.Mock(open=lambda *_oa, **_okw: (_ for _ in ()).throw(OSError("raw-secret-http-detail"))))[1]):
+            worker_upgrade.preflight_worker_host(ssh_host=None, cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.2.0", check_control_plane=True, check_active_drains=False, deadline=300.0, monotonic=lambda: 10.0)
+        self.assertEqual((seen_op_dl, seen_http_err), ([25.0, 25.0], ["OSError"]))
+        pf_clk = [0.0]
+        pf_wid, pf_err = worker_upgrade.preflight_worker_host(
+            ssh_host=None, cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.2.0",
+            check_control_plane=True, check_active_drains=False, deadline=10.0, monotonic=lambda: pf_clk[0],
+            worker_status_fn=lambda **_kw: (pf_clk.__setitem__(0, 12.0), _host_ok())[1],
+        )
+        self.assertEqual((pf_wid, "deadline exceeded during host preflight" in str(pf_err)), (None, True))
+        # check_active_drains=False still enforces running-worker registration and downgrade checks even while drained.
+        skip_wid, skip_err = worker_upgrade.preflight_worker_host(
+            ssh_host=None, cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.2.0",
+            check_control_plane=True, check_active_drains=False, worker_status_fn=lambda **_kw: _host_ok(),
+            status_fn=lambda *_a, **_kw: _status_snap([_wrow("mac-1", "3.5.0", 20.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+        )
+        self.assertEqual((skip_wid, "running worker version 3.5.0 is ahead of target 3.2.0" in str(skip_err)), (None, True))
+        # Non-finite deadlines fail closed before any host probe or /worker/status polling.
+        for bad_dl in (float("nan"), float("inf"), float("-inf"), True):
+            self.assertIn("non-finite deadline", str(worker_upgrade.preflight_worker_host(ssh_host=None, cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.2.0", deadline=bad_dl, worker_status_fn=lambda **_kw: self.fail("must not probe"))[1]))  # type: ignore[arg-type]
+            self.assertIn("non-finite deadline", str(worker_upgrade._verify_active_drain_and_baseline(lambda *_a, **_kw: self.fail("must not poll"), GATE_URL, SECRET_TOKEN, wid="*", target_worker_id="mac-1", target_version="3.2.0", explicit_version=False, drain_resp=d_resp, allow_insecure_localhost=False, deadline=bad_dl, sleep=lambda _s: None, monotonic=lambda: 0.0)[2]))  # type: ignore[arg-type]
+            self.assertIn("non-finite deadline", str(worker_upgrade._wait_draining_worker_ready(lambda *_a, **_kw: self.fail("must not poll"), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", new_wid="mac-1", target_version="3.2.0", drain_resp=d_resp, pre_upgrade_seen={"mac-1": 15.0}, allow_insecure_localhost=False, deadline=bad_dl, sleep=lambda _s: None, monotonic=lambda: 0.0)[2]))  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":
