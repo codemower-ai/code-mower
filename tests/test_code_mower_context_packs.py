@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from code_mower import code_mower_context_packs as packs
@@ -104,6 +105,25 @@ class MaterializeSymlinkTests(unittest.TestCase):
                 repo_roots={"acme/widget": other},
             )
         self.assertEqual(list(self.victim.iterdir()), [])
+
+    def test_refuses_planted_symlink_reached_through_repo_alias(self) -> None:
+        alias = self.victim.parent / "alias"
+        alias.symlink_to(self.repo, target_is_directory=True)
+        (self.repo / ".code-mower").symlink_to(self.victim, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            self._materialize(alias / ".code-mower" / "context-packs")
+        self.assertEqual(list(self.victim.iterdir()), [])
+
+    def test_tolerates_concurrent_directory_creation(self) -> None:
+        real_mkdir = os.mkdir
+
+        def racing_mkdir(name, *args, **kwargs):
+            real_mkdir(name, *args, **kwargs)
+            raise FileExistsError(name)
+
+        with mock.patch.object(packs.os, "mkdir", side_effect=racing_mkdir):
+            self._materialize()
+        self.assertTrue((self.output_dir / packs.DEFAULT_PACK_ID / ".bashrc").is_file())
 
     def test_allows_symlinked_ancestor_outside_untrusted_roots(self) -> None:
         link = self.victim.parent / "out-link"

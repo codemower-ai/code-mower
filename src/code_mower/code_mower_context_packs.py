@@ -14,11 +14,11 @@ import fnmatch
 import hashlib
 import json
 import os
+import secrets
 import stat
 import sys
-import tempfile
 from pathlib import PurePosixPath
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 from pathlib import Path
 
 
@@ -319,69 +319,121 @@ def _path_is_relative_to(path: Path, root: Path) -> bool:
     return True
 
 
-def _lstat_or_none(path: Path) -> os.stat_result | None:
+_DIR_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_DIR_FD_SUPPORTED = {os.open, os.mkdir, os.stat, os.unlink, os.rename} <= os.supports_dir_fd
+
+
+def _dir_identity(fd: int) -> tuple[int, int]:
+    st = os.fstat(fd)
+    return st.st_dev, st.st_ino
+
+
+def _dir_fd_is_inside(fd: int, roots: set[tuple[int, int]]) -> bool:
+    current = os.dup(fd)
     try:
-        return os.lstat(path)
-    except FileNotFoundError:
-        return None
+        while True:
+            identity = _dir_identity(current)
+            if identity in roots:
+                return True
+            parent = os.open("..", _DIR_OPEN_FLAGS, dir_fd=current)
+            os.close(current)
+            current = parent
+            if _dir_identity(current) == identity:
+                return False
+    finally:
+        os.close(current)
 
 
-def _prepare_output_dir(output_dir: Path, untrusted_roots: Iterable[Path]) -> Path:
-    """Create ``output_dir`` without following symlinks planted under an untrusted root.
+def _open_child_dir(parent_fd: int, name: str, *, allow_symlink: Callable[[], bool]) -> int:
+    """Open (creating if needed) directory ``name`` under ``parent_fd`` without following symlinks."""
 
-    Returns the absolute directory that was checked. ``..`` is refused so the
-    checked path, the written path and the reported path are always the same.
+    for attempt in range(2):
+        try:
+            return os.open(name, _DIR_OPEN_FLAGS | _NOFOLLOW, dir_fd=parent_fd)
+        except FileNotFoundError:
+            if attempt:
+                raise
+            try:
+                os.mkdir(name, dir_fd=parent_fd)
+            except FileExistsError:
+                pass
+        except OSError as exc:
+            st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            if not stat.S_ISLNK(st.st_mode):
+                raise ValueError(f"context pack output path is not a directory: {name}") from exc
+            if not allow_symlink():
+                raise ValueError(f"refusing to write context pack output through symlink {name}") from exc
+            return os.open(name, _DIR_OPEN_FLAGS, dir_fd=parent_fd)
+    raise AssertionError("unreachable")
+
+
+def _open_output_dir(output_dir: Path, untrusted_roots: Iterable[Path]) -> int:
+    """Open ``output_dir`` as a pinned directory fd, refusing symlinks inside untrusted roots.
+
+    Containment is decided by directory identity (device and inode), not path
+    spelling, so case or alias differences cannot bypass it. ``..`` is refused
+    so the checked path and the reported path are always the same.
     """
 
+    if not _DIR_FD_SUPPORTED:
+        raise ValueError("context pack materialization requires dir_fd support on this platform")
     if ".." in output_dir.parts:
         raise ValueError(f"context pack output directory must not contain ..: {output_dir}")
-    roots = [root.resolve() for root in untrusted_roots]
-    absolute = Path(os.path.abspath(output_dir))
-    current = Path(absolute.anchor)
-    for part in absolute.parts[1:]:
-        current = current / part
-        st = _lstat_or_none(current)
-        if st is None:
-            os.mkdir(current)
-            continue
-        if stat.S_ISLNK(st.st_mode):
-            parent = current.parent.resolve()
-            if any(_path_is_relative_to(parent, root) for root in roots):
-                raise ValueError(f"refusing symlinked context pack output directory {current}")
-            continue
-        if not stat.S_ISDIR(st.st_mode):
-            raise ValueError(f"context pack output path is not a directory: {current}")
-    return absolute
-
-
-def _write_output_file(output_dir: Path, relative_path: PurePosixPath, data: bytes) -> None:
-    """Write ``data`` under ``output_dir`` refusing symlinks at every path component."""
-
-    current = output_dir
-    for part in relative_path.parts[:-1]:
-        current = current / part
-        st = _lstat_or_none(current)
-        if st is None:
-            os.mkdir(current)
-        elif stat.S_ISLNK(st.st_mode):
-            raise ValueError(f"refusing to write context pack output through symlink {current}")
-        elif not stat.S_ISDIR(st.st_mode):
-            raise ValueError(f"context pack output path is not a directory: {current}")
-    target = current / relative_path.parts[-1]
-    st = _lstat_or_none(target)
-    if st is not None and not stat.S_ISREG(st.st_mode):
-        raise ValueError(f"refusing to overwrite non-regular context pack output {target}")
-    fd, tmp_name = tempfile.mkstemp(dir=current, prefix=".tmp-", suffix=".part")
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-        os.replace(tmp_name, target)
-    except BaseException:
+    roots: set[tuple[int, int]] = set()
+    for root in untrusted_roots:
         try:
-            os.unlink(tmp_name)
-        except FileNotFoundError:
-            pass
+            st = os.stat(root)
+        except OSError:
+            continue
+        roots.add((st.st_dev, st.st_ino))
+    absolute = Path(os.path.abspath(output_dir))
+    fd = os.open(absolute.anchor, _DIR_OPEN_FLAGS)
+    try:
+        for part in absolute.parts[1:]:
+            child = _open_child_dir(
+                fd, part, allow_symlink=lambda parent=fd: not _dir_fd_is_inside(parent, roots)
+            )
+            os.close(fd)
+            fd = child
+    except BaseException:
+        os.close(fd)
         raise
+    return fd
+
+
+def _write_output_file(output_fd: int, relative_path: PurePosixPath, data: bytes) -> None:
+    """Write ``data`` under the pinned ``output_fd`` refusing symlinks at every component."""
+
+    fd = os.dup(output_fd)
+    try:
+        for part in relative_path.parts[:-1]:
+            child = _open_child_dir(fd, part, allow_symlink=lambda: False)
+            os.close(fd)
+            fd = child
+        name = relative_path.parts[-1]
+        try:
+            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            st = None
+        if st is not None and not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"refusing to overwrite non-regular context pack output {relative_path}")
+        tmp_name = f".tmp-{secrets.token_hex(8)}.part"
+        tmp_fd = os.open(
+            tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600, dir_fd=fd
+        )
+        try:
+            with os.fdopen(tmp_fd, "wb") as handle:
+                handle.write(data)
+            os.replace(tmp_name, name, src_dir_fd=fd, dst_dir_fd=fd)
+        except BaseException:
+            try:
+                os.unlink(tmp_name, dir_fd=fd)
+            except FileNotFoundError:
+                pass
+            raise
+    finally:
+        os.close(fd)
 
 
 def materialize_context_pack_plan(
@@ -416,9 +468,33 @@ def materialize_context_pack_plan(
     }
     if not default_repo and len(non_default_plan_file_repos) == 1:
         resolved_repo_roots.setdefault(next(iter(non_default_plan_file_repos)), repo_root)
-    safe_output_dir = _prepare_output_dir(
+    output_fd = _open_output_dir(
         output_dir, [Path.cwd(), repo_root, *resolved_repo_roots.values()]
     )
+    try:
+        return _materialize_into(
+            plan,
+            output_fd=output_fd,
+            output_dir=output_dir,
+            repo_root=repo_root,
+            default_repo=default_repo,
+            resolved_repo_roots=resolved_repo_roots,
+            require_files=require_files,
+        )
+    finally:
+        os.close(output_fd)
+
+
+def _materialize_into(
+    plan: Mapping[str, Any],
+    *,
+    output_fd: int,
+    output_dir: Path,
+    repo_root: Path,
+    default_repo: str,
+    resolved_repo_roots: dict[str, Path],
+    require_files: bool,
+) -> dict[str, Any]:
     warnings = list(plan.get("warnings", [])) if isinstance(plan.get("warnings"), list) else []
     materialized_packs: list[dict[str, Any]] = []
 
@@ -513,7 +589,7 @@ def materialize_context_pack_plan(
             else:
                 artifact_relative_path = PurePosixPath(pack_id) / relative_artifact_path
             artifact_path = output_dir / artifact_relative_path
-            _write_output_file(safe_output_dir, artifact_relative_path, data)
+            _write_output_file(output_fd, artifact_relative_path, data)
             materialized_entry = {
                 "path": relative_path,
                 "exists": True,
@@ -554,7 +630,7 @@ def materialize_context_pack_plan(
     }
     manifest_path = output_dir / "context-pack-manifest.json"
     _write_output_file(
-        safe_output_dir,
+        output_fd,
         PurePosixPath(manifest_path.name),
         (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"),
     )
