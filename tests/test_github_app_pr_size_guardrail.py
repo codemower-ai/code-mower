@@ -105,6 +105,30 @@ class PrSizeGuardrailTests(unittest.TestCase):
             self.assertEqual(rec.reconcile_pr(REPO, PR).verdict.reasons, ("audit_pending",) if allowed else BLOCKED)
             self.assertEqual(len(server.sent), int(allowed))
 
+    def test_custom_override_label_ignores_unvalidated_default_label(self):
+        owner_review = [dict(user={"login": "owner"}, state="APPROVED", commit_id=SHA_A)]
+        for name, actor, allowed in (("gate:override", "mallory", False), ("gate:override", "owner", False),
+                                     ("owner:override", "owner", True)):
+            server = OpsServer()
+            server.pr.update(labels=[{"name": "builder:codex"}, {"name": "needs-claude-audit"}],
+                             additions=1669, deletions=100, changed_files=1)
+            server.files[REPO, PR] = [{"filename": "src/0.py"}]
+            server.comments[REPO, PR] = []
+            server.set_checks(REPO, SHA_A, [dict(name="ci", status="completed", conclusion="success")])
+            server.reviews[REPO, PR] = owner_review
+            label = {"name": name}
+            server.pr["labels"].append(label)
+            server.timelines[REPO, PR] = [dict(event="committed", sha=SHA_A),
+                                          dict(event="labeled", actor={"login": actor}, label=label)]
+            rec = server.reconciler(repo_policies={REPO: LIMIT}, owner_logins=("owner",),
+                                    decision_authorities=("delegate",), gate_override_label="owner:override")
+            snap = rec._build_snapshot(REPO, server.pr)
+            self.assertTrue(snap.owner_approved)
+            self.assertEqual(rec.reconcile_pr(REPO, PR).verdict.reasons, ("audit_pending",) if allowed else BLOCKED)
+            self.assertEqual(len(server.sent), int(allowed))
+        snap = replace(snap, labels=("builder:codex", "gate:override"), gate_override_label="")
+        self.assertEqual(default_metadata_gate_evaluator(snap).reasons, BLOCKED)
+
     def test_solo_owner_needs_agent_provenance_and_explicit_waiver(self):
         server, rec = active(LIMIT)
         snap = replace(rec._build_snapshot(REPO, server.pr), author="owner", owner_approved=True)
