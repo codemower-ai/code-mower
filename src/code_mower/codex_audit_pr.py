@@ -68,7 +68,7 @@ Trailer protocol (mirrors Devin/local LLM):
 
 from __future__ import annotations
 
-from code_mower import context_audit, context_delivery, context_review, delta_audit as code_mower_delta_audit, delta_prompt as code_mower_delta_prompt, policy_profiles as code_mower_policy_profiles, threat_model as code_mower_threat_model
+from code_mower import context_audit, context_delivery, context_review, delta_audit as code_mower_delta_audit, delta_prompt as code_mower_delta_prompt, effort_tier as code_mower_effort_tier, policy_profiles as code_mower_policy_profiles, threat_model as code_mower_threat_model
 from code_mower.audit_retry import run_with_infra_retry
 from code_mower.context_contract import ContextError
 from code_mower.review_authority import AuthorityRequest as ReviewAuthorityRequest
@@ -353,6 +353,7 @@ class AuditConfig:
     context_state_dir: Optional[Path] = None
     private_evidence: str = field(default="", repr=False)
     worktree_roots: Tuple[str, ...] = ()
+    effort: Optional[str] = None
     verified_base_sha: Optional[str] = None
 
 
@@ -1517,6 +1518,14 @@ def _codex_exec_command(
     if skip_git_repo_check:
         command.append("--skip-git-repo-check")
     command.extend(["-c", "project_doc_max_bytes=0"])
+    if config.effort is not None:
+        parsed_effort = code_mower_effort_tier.parse_audit_effort(config.effort, field_name="effort")
+        if parsed_effort not in code_mower_effort_tier.EFFORT_TIERS:
+            raise ValueError(
+                f"Codex exec requires a resolved effort tier ({', '.join(code_mower_effort_tier.EFFORT_TIERS)}), "
+                f"got {config.effort!r}"
+            )
+        command.extend(["-c", f"model_reasoning_effort={parsed_effort}"])
     command.extend(args)
     return command
 
@@ -2614,6 +2623,14 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
             effective_blockers, effective_policy_profile = docs_only_blockers, None
             config = replace(config, policy_profile=None, blocker_severities=effective_blockers, omit_advisory_p2_marker=True)
             print(f"  docs-only blocker policy: {code_mower_config.format_blocker_policy(effective_blockers)}", file=sys.stderr, flush=True)
+    if config.effort is None:
+        resolved_effort = code_mower_effort_tier.resolve_trusted_effort_for_git_diff(
+            local_repo, config.base_ref, head_sha_start, _run_git_text,
+            path_profile_rules=config.path_profile_rules or None,
+        )
+        if resolved_effort is not None:
+            config = replace(config, effort=resolved_effort)
+            print(f"  audit effort tier: {resolved_effort}", file=sys.stderr, flush=True)
 
     # Codex round 6 of #234 — P3: handle the force-push race where
     # `head_sha_start` was read before the user force-pushed and our
@@ -2675,7 +2692,7 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
         current_policy_digest = code_mower_delta_prompt.compute_live_policy_digest(
             lane="codex", blocker_severities=effective_blockers, policy_profile=config.policy_profile,
             prompt_inputs=(trusted_audit_context, *((threat_model_text,) if threat_model_text else ()), CODEX_P2_VS_P3_RUBRIC),
-            audit_config={"schema": CODEX_AUDIT_SCHEMA_ID, "merge_authority": config.merge_authority, "ignore_user_config": config.ignore_user_config},
+            audit_config={"schema": CODEX_AUDIT_SCHEMA_ID, "merge_authority": config.merge_authority, "ignore_user_config": config.ignore_user_config, **({"effort": config.effort} if config.effort is not None else {})},
         )
         private_evidence_active = private_context is not None or bool(config.private_evidence)
         delta_plan = (

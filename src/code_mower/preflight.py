@@ -35,6 +35,7 @@ from . import agent_setup
 from . import antigravity_cli_audit_pr
 from . import audit_publication
 from . import config as code_mower_config
+from . import effort_tier
 from . import gemini_cli_audit_pr
 from . import policy_profiles
 from . import pr_budget
@@ -136,6 +137,7 @@ class PreflightLaneRequest:
     timeout_seconds: int
     diff_incomplete_reason: str | None = None
     mode_change_line_counts: Mapping[str, tuple[int, int]] | None = None
+    effort: str | None = None
 
 
 RunnerCallable = Callable[[PreflightLaneRequest], Mapping[str, Any]]
@@ -1035,7 +1037,12 @@ def run_antigravity_lane_subprocess(
     except ValueError as exc:
         raise PreflightError("INVALID_MODEL", str(exc)) from exc
     try:
-        effort = antigravity_cli_audit_pr.resolve_antigravity_effort(env=os.environ)
+        env_effort = antigravity_cli_audit_pr.resolve_antigravity_effort(env=os.environ)
+        effort = env_effort if env_effort is not None else (
+            antigravity_cli_audit_pr.validate_antigravity_effort(request.effort)
+            if request.effort is not None
+            else None
+        )
     except ValueError as exc:
         raise PreflightError("INVALID_EFFORT", str(exc)) from exc
     env = gemini_cli_audit_pr.build_gemini_child_env(
@@ -1264,9 +1271,12 @@ def default_lane_runner(request: PreflightLaneRequest) -> Mapping[str, Any]:
             tmp_path = Path(tmp)
             _wire_scratch_tmpdir(env, tmp_path)
             out_path = tmp_path / "verdict.json"
+            if request.effort is not None and request.effort not in effort_tier.EFFORT_TIERS:
+                raise PreflightError("INVALID_EFFORT", f"unsupported preflight effort tier {request.effort!r}")
+            effort_args = ["-c", f"model_reasoning_effort={request.effort}"] if request.effort is not None else []
             cmd = [
                 cli, "exec", "--ignore-user-config", "--skip-git-repo-check",
-                "-c", "project_doc_max_bytes=0", "--sandbox", "read-only",
+                "-c", "project_doc_max_bytes=0", *effort_args, "--sandbox", "read-only",
                 "--output-schema", str(VERDICT_SCHEMA_PATH), "--output-last-message", str(out_path), "-",
             ]
             with _detached_head_worktree(repo_cwd, request.head_sha, tmp_path) as worktree_cwd:
@@ -1289,6 +1299,17 @@ def default_lane_runner(request: PreflightLaneRequest) -> Mapping[str, Any]:
             compact_schema = json.dumps(json.loads(VERDICT_SCHEMA_PATH.read_text(encoding="utf-8")), separators=(",", ":"))
         except (OSError, ValueError) as exc:
             raise PreflightError("RUNNER_FAILED", "preflight verdict schema could not be loaded") from exc
+        from . import claude_audit_pr
+        if claude_audit_pr.CLAUDE_EFFORT_ENV_VAR in os.environ:
+            try:
+                claude_effort = claude_audit_pr.validate_claude_effort(os.environ[claude_audit_pr.CLAUDE_EFFORT_ENV_VAR])
+            except ValueError as exc:
+                raise PreflightError("INVALID_EFFORT", str(exc)) from exc
+        else:
+            if request.effort is not None and request.effort not in effort_tier.EFFORT_TIERS:
+                raise PreflightError("INVALID_EFFORT", f"unsupported preflight effort tier {request.effort!r}")
+            claude_effort = request.effort
+        effort_args = ["--effort", claude_effort] if claude_effort is not None else []
         cmd = [
             cli, "--print", "--output-format", "json", "--no-session-persistence",
             "--setting-sources", "",
@@ -1297,6 +1318,7 @@ def default_lane_runner(request: PreflightLaneRequest) -> Mapping[str, Any]:
             "--permission-mode", "plan",
             "--tools", "Read,Grep,Glob",
             "--allowedTools", "Read,Grep,Glob",
+            *effort_args,
             "--json-schema", compact_schema,
         ]
         with tempfile.TemporaryDirectory(prefix="cm-preflight-claude-") as tmp:
@@ -1491,6 +1513,9 @@ class _RepoAuditPolicy:
     max_pr_lines: int | None = None
     max_diff_bytes: int | None = None
     docs_only_severities: tuple[str, ...] | None = None
+    effort: str | None = None
+    effort_protected_paths: tuple[str, ...] | None = None
+    effort_path_rules: Mapping[str, str] | None = None
 
 
 def _policy_from_spec(spec: Any, *, source: str) -> _RepoAuditPolicy:
@@ -1503,6 +1528,7 @@ def _policy_from_spec(spec: Any, *, source: str) -> _RepoAuditPolicy:
         max_pr_lines=spec.max_pr_lines,
         max_diff_bytes=spec.max_diff_bytes,
         docs_only_severities=spec.docs_only_severities,
+        effort=spec.effort,
     )
 
 
@@ -1566,7 +1592,16 @@ def _load_repo_policy(repo_root: Path, *, trusted_ref: str, load_profile: bool =
         docs_only = code_mower_config.configured_docs_only_severities(raw, blocking_severities=blockers)
     except ValueError as exc:
         raise PreflightError("INVALID_CONFIG", f"invalid audit.docs_only_severities in {rel}: {exc}") from exc
-    return _RepoAuditPolicy(source=rel, profile=repo_profile, blockers=blockers, docs_only_severities=docs_only)
+    try:
+        configured_effort = code_mower_config.configured_audit_effort(raw)
+        effort_prot = code_mower_config.protected_paths_from_config(raw) if configured_effort is not None else None
+        raw_rules = raw_audit.get("path_profile_rules") if (configured_effort is not None and isinstance(raw_audit, Mapping)) else None
+        if raw_rules is not None and not isinstance(raw_rules, Mapping):
+            raise ValueError("audit.path_profile_rules must be a mapping")
+        effort_rules = policy_profiles.parse_path_profile_rules(raw_rules) if raw_rules is not None else None
+    except ValueError as exc:
+        raise PreflightError("INVALID_CONFIG", f"invalid audit.effort in {rel}: {exc}") from exc
+    return _RepoAuditPolicy(source=rel, profile=repo_profile, blockers=blockers, docs_only_severities=docs_only, effort=configured_effort, effort_protected_paths=effort_prot, effort_path_rules=effort_rules)
 
 
 def _load_repo_audit_policy(repo_root: Path, *, trusted_ref: str, load_profile: bool = True) -> tuple[policy_profiles.PolicyProfile | None, frozenset[str] | None]:
@@ -1666,6 +1701,12 @@ def run_preflight(
                 )
         default_fail_on = "P2" if "P2" in eff_blockers else "P1"
     fail_on_upper = fail_on_explicit if fail_on_explicit is not None else default_fail_on
+    resolved_effort = effort_tier.resolve_effort_for_git_diff(
+        root, diff.base_sha, diff.head_sha, None,
+        configured_effort=repo_policy.effort,
+        protected_paths=repo_policy.effort_protected_paths or repo_policy.protected_paths or (),
+        path_profile_rules=repo_policy.effort_path_rules or (),
+    )
     builder_providers, builder_families, builder_source = resolve_builder_identities(
         repo_root=root, builder=builder, env=env, head_sha=diff.head_sha
     )
@@ -1699,6 +1740,7 @@ def run_preflight(
         "builder": ",".join(builder_providers),
         "builders": list(builder_providers), "builder_families": list(builder_families), "builder_source": builder_source,
         "policy_profile": resolved_profile.name, "fail_on": fail_on_upper,
+        **({"effort": resolved_effort} if resolved_effort is not None else {}),
         **({"policy_source": repo_policy.source} if repo_policy.source is not None else {}),
         "diff_summary": diff.summary_dict(), "pr_budget": budget_report.to_dict(),
     }
@@ -1743,6 +1785,7 @@ def run_preflight(
             repo_root=root, timeout_seconds=timeout_seconds,
             diff_incomplete_reason=gitlink_incomplete_reason,
             mode_change_line_counts=diff.mode_change_line_counts,
+            effort=resolved_effort,
         )
         try:
             raw_result = invoke(request)

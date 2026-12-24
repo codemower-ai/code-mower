@@ -6,7 +6,7 @@ from dataclasses import make_dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NamedTuple
-from .. import audit_publication, config as cm_config, decisions as cm_decisions, p2_cap, vendor_families
+from .. import audit_publication, config as cm_config, decisions as cm_decisions, effort_tier, p2_cap, vendor_families
 from .. import audit_labeler_lib, auto_approve as cm_auto_approve, policy_profiles, policy_spec, pr_ops
 from .auth import GitHubAppAuthError, InstallationPermissionError, InstallationRevokedError, MutationsHaltedError, RepositoryNotAllowedError
 from .client import GitHubAPIError
@@ -16,7 +16,7 @@ AutoMergePolicy = policy_spec.AutoMergePolicy
 RepoPolicy = make_dataclass("RepoPolicy", [("p2_round_limit", int | None, None), ("p2_limit_require_owner", bool, False), ("protected_paths", tuple[str, ...], cm_config.DEFAULT_PROTECTED_PATHS), ("decision_authorities", tuple[str, ...], ()), ("owner_logins", tuple[str, ...], ()), ("gate_publisher", str, cm_config.DEFAULT_GATE_PUBLISHER), ("gate_publisher_explicit", bool, False), ("from_default_branch_config", bool, False), ("policy_error", str | None, None),
     ("pr_ops_config", Mapping[str, Any] | None, None), ("auto_approve", cm_auto_approve.AutoApprovePolicy | None, None),
     ("max_pr_lines", int | None, None), ("max_pr_files", int | None, None),
-    ("auto_merge", AutoMergePolicy, AutoMergePolicy()), ("blocker_severities", tuple[str, ...], cm_config.VALID_BLOCKER_SEVERITIES), ("docs_only_severities", tuple[str, ...] | None, None), ("policy_profile", str | None, None), ("p2_followup_issue", str | int | None, None), ("include_structured_findings", bool, False)], frozen=True)
+    ("auto_merge", AutoMergePolicy, AutoMergePolicy()), ("blocker_severities", tuple[str, ...], cm_config.VALID_BLOCKER_SEVERITIES), ("docs_only_severities", tuple[str, ...] | None, None), ("effort", str | None, None), ("policy_profile", str | None, None), ("p2_followup_issue", str | int | None, None), ("include_structured_findings", bool, False)], frozen=True)
 _PR_SIZE_KEYS, _PR_SIZE_TARGETS = ("max_pr_lines", "max_pr_files"), frozenset({"pr_size", "pr-size", "pr_size_exceeded", "max_pr_lines", "max_pr_files"})
 _AUDIT_CHECK_PREFIX, _MAX_CHECK_RUN_HINT_CHARS = "code-mower/audit/", 200
 _CHECK_RUN_TITLE_RE = re.compile(r"^PR #(?P<pr>[1-9][0-9]{0,9}) (?P<lane>[a-z0-9][a-z0-9_-]{0,31}) audit - (?P<verdict>pass|blocked)$")
@@ -112,10 +112,11 @@ def _policy_from_config(parsed: Mapping[str, Any]) -> RepoPolicy:
     # code-mower.yml forbids P3 in audit.blocker_severities (cm_config.VALID_BLOCKER_SEVERITIES); delta_envelope P3 blockers are enforced in decisions.py and extract_p2_round_findings.
     norm_bsevs = tuple(s for s in cm_config.VALID_BLOCKER_SEVERITIES if s in cm_config.effective_blocker_severities_from_config(parsed, include_path_escalations=False))
     docs_only_sevs = cm_config.configured_docs_only_severities(parsed, blocking_severities=norm_bsevs)
+    effort = cm_config.configured_audit_effort(parsed)
     resolved_prof = policy_profiles.resolve_policy_profile(audit["policy_profile"]).name if (isinstance(audit, Mapping) and audit.get("policy_profile") is not None) else None
     pol_prof = resolved_prof if (resolved_prof == "solo" or norm_bsevs != cm_config.VALID_BLOCKER_SEVERITIES) else None
     inc_findings = cm_config.publication_settings_from_config(parsed)["include_structured_findings"]
-    return RepoPolicy(None if "P2" not in bsevs else p2_cfg.p2_round_limit, p2_cfg.p2_limit_require_owner, p2_cfg.protected_paths, tuple(dict.fromkeys(a.strip().lower() for a in auth if a.strip())), tuple(dict.fromkeys(o.strip().lower() for o in owners if o.strip())), pub, isinstance(parsed.get("gate"), Mapping) and "publisher" in parsed["gate"], True, None, pr_ops_cfg, auto_approve, auto_merge=auto_merge, blocker_severities=norm_bsevs, docs_only_severities=docs_only_sevs, policy_profile=pol_prof, p2_followup_issue=p2_cfg.p2_followup_issue, include_structured_findings=inc_findings, **limits)
+    return RepoPolicy(None if "P2" not in bsevs else p2_cfg.p2_round_limit, p2_cfg.p2_limit_require_owner, p2_cfg.protected_paths, tuple(dict.fromkeys(a.strip().lower() for a in auth if a.strip())), tuple(dict.fromkeys(o.strip().lower() for o in owners if o.strip())), pub, isinstance(parsed.get("gate"), Mapping) and "publisher" in parsed["gate"], True, None, pr_ops_cfg, auto_approve, auto_merge=auto_merge, blocker_severities=norm_bsevs, docs_only_severities=docs_only_sevs, effort=effort, policy_profile=pol_prof, p2_followup_issue=p2_cfg.p2_followup_issue, include_structured_findings=inc_findings, **limits)
 def _read_strict_json_map(raw: str, fp: str) -> dict[str, Any]:
     if not raw:
         try:
@@ -134,7 +135,7 @@ _POLICY_PROJECTION_KEYS = frozenset({
     "decision_authorities",
     "owner_logins",
     "gate_publisher",
-    "pr_ops_config", "auto_approve", "auto_merge", "blocker_severities", "docs_only_severities", "policy_profile", "include_structured_findings",
+    "pr_ops_config", "auto_approve", "auto_merge", "blocker_severities", "docs_only_severities", "effort", "policy_profile", "include_structured_findings",
 })
 
 
@@ -204,6 +205,7 @@ def parse_repo_policy_projection(data: Mapping[str, Any]) -> RepoPolicy:
             blocker_severities = tuple(s for s in cm_config.VALID_BLOCKER_SEVERITIES if s in cm_config.parse_blocker_severities(raw_bs, field_name="blocker_severities"))
         else: blocker_severities = cm_config.VALID_BLOCKER_SEVERITIES  # noqa: E701
         docs_only_severities = cm_config.parse_docs_only_severities(data["docs_only_severities"], blocking_severities=blocker_severities, field_name="docs_only_severities") if "docs_only_severities" in data else None
+        effort = effort_tier.parse_audit_effort(data["effort"], field_name="effort") if "effort" in data else None
         policy_profile = policy_profiles.resolve_policy_profile(data["policy_profile"]).name if data.get("policy_profile") is not None else None
         if "include_structured_findings" in data:
             if type(inc_findings := data["include_structured_findings"]) is not bool:
@@ -227,6 +229,7 @@ def parse_repo_policy_projection(data: Mapping[str, Any]) -> RepoPolicy:
         auto_merge=auto_merge,
         blocker_severities=blocker_severities,
         docs_only_severities=docs_only_severities,  # Projection parity; git-mode docs-only narrowing & waiver filtering run in git-checkout runners/workers.
+        effort=effort,
         policy_profile=policy_profile,
         p2_followup_issue=p2_followup_issue,
         include_structured_findings=inc_findings,
@@ -261,6 +264,7 @@ def export_repo_policy_projection(config_text: str) -> dict[str, Any]:
         projection["auto_merge"] = policy.auto_merge.to_dict()
     if policy.blocker_severities != cm_config.VALID_BLOCKER_SEVERITIES: projection["blocker_severities"] = list(policy.blocker_severities)  # noqa: E701
     if policy.docs_only_severities is not None: projection["docs_only_severities"] = list(policy.docs_only_severities)  # noqa: E701
+    if policy.effort is not None: projection["effort"] = policy.effort  # noqa: E701
     if policy.policy_profile is not None and (policy.policy_profile == "solo" or policy.blocker_severities != cm_config.VALID_BLOCKER_SEVERITIES): projection["policy_profile"] = policy.policy_profile  # noqa: E701
     if policy.p2_followup_issue is not None: projection["p2_followup_issue"] = policy.p2_followup_issue  # noqa: E701
     if policy.include_structured_findings: projection["include_structured_findings"] = True  # noqa: E701
