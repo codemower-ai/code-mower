@@ -559,10 +559,17 @@ class _UpgradeStatusObserver:
         if self.deadline is not None:
             if (valid_dl := _finite_float(self.deadline)) is None:
                 raise worker_drain.WorkerDrainError("invalid non-finite deadline")
-            if self.status_fn is worker_drain.fetch_worker_status and "_deadline" not in kw:
-                if (rem_o := valid_dl - float(self.monotonic())) <= 0:
+            if self.status_fn is worker_drain.fetch_worker_status:
+                eff_mono = kw.get("_monotonic", self.monotonic)
+                if (raw_cdl := kw.get("_deadline")) is not None:
+                    if (caller_dl := _finite_float(raw_cdl)) is None:
+                        raise worker_drain.WorkerDrainError("invalid non-finite deadline")
+                    valid_dl = min(valid_dl, caller_dl)
+                if (rem_o := valid_dl - float(eff_mono())) <= 0:
                     raise worker_drain.WorkerDrainError("drain_timeout exceeded")
-                kw = {**kw, "timeout_seconds": min(worker_drain.DEFAULT_REQUEST_TIMEOUT_SECONDS, rem_o), "_deadline": valid_dl, "_monotonic": self.monotonic}
+                raw_to = kw.get("timeout_seconds")
+                base_to = worker_drain.DEFAULT_REQUEST_TIMEOUT_SECONDS if raw_to is None else worker_drain._validate_timeout(raw_to, "timeout_seconds", allow_zero=False, max_value=worker_drain.MAX_TIMEOUT_SECONDS)
+                kw = {**kw, "timeout_seconds": min(base_to, rem_o), "_deadline": valid_dl, "_monotonic": eff_mono}
         st = self.status_fn(url, tok, **kw)
         self.observe_status(st)
         return st

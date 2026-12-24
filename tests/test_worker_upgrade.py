@@ -369,12 +369,15 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         self.assertEqual((obs.seen["mac-1"], "ghost-1" in obs.online, obs.regressed), (110.0, True, set()))
         obs.observe_status(_status_snap([_wrow("mac-1", "3.1.0", 105.0)]))
         self.assertEqual((obs.seen["mac-1"], "mac-1" in obs.regressed), (110.0, True))
-        # fetch_status forwards deadline/timeout when wrapping worker_drain.fetch_worker_status.
+        # fetch_status preserves tighter caller timeout_seconds and tighter of self.deadline vs caller _deadline.
         seen_kw: list[dict[str, Any]] = []
         with mock.patch.object(worker_drain, "fetch_worker_status", side_effect=lambda *_a, **kw: (seen_kw.append(kw), _status_snap([_wrow("mac-1", "3.1.0", 120.0)]))[1]):
             obs_dl = worker_upgrade._UpgradeStatusObserver(status_fn=worker_drain.fetch_worker_status, monotonic=lambda: 10.0, deadline=14.0)
             obs_dl.fetch_status(GATE_URL, SECRET_TOKEN, allow_insecure_localhost=False)
-        self.assertEqual((seen_kw[0]["timeout_seconds"], seen_kw[0]["_deadline"], obs_dl.seen["mac-1"]), (4.0, 14.0, 120.0))
+            obs_dl.fetch_status(GATE_URL, SECRET_TOKEN, timeout_seconds=1.5, _deadline=20.0)
+            obs_dl.fetch_status(GATE_URL, SECRET_TOKEN, timeout_seconds=10.0, _deadline=12.0)
+        self.assertEqual([(k["timeout_seconds"], k["_deadline"]) for k in seen_kw], [(4.0, 14.0), (1.5, 14.0), (2.0, 12.0)])
+        self.assertEqual(obs_dl.seen["mac-1"], 120.0)
 
     def test_acquire_verified_drain_validation_token_preservation_and_regressions(self) -> None:
         tok = f"drain-test-tok-{'0' * 16}"
@@ -402,6 +405,8 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         # Invalid drain_token from injected drain_fn is rejected; valid on_acquired token is preserved across response mismatch.
         s_bad_tok, _ = _run_acq(drain_fn=lambda *_a, **_k: {**d_ok, "drain_token": "bad token with spaces"})
         self.assertEqual((s_bad_tok.drain_token, "did not complete cleanly" in str(s_bad_tok.error)), (None, True))
+        s_bad_id, _ = _run_acq(drain_fn=lambda *_a, **_k: {**d_ok, "drain_id": "fedcba9876543210"})
+        self.assertEqual((s_bad_id.drain_token, "did not complete cleanly" in str(s_bad_id.error)), (None, True))
         for bad_dr in ({**d_ok, "requested_by": "other"}, {**d_ok, "drain_token": f"drain-other-tok-{'9' * 16}"}, {**d_ok, "drain_id": "fedcba9876543210"}):
             s_mis, _ = _run_acq(drain_fn=lambda *_a, _bd=bad_dr, **kw: (kw["on_acquired"](d_ok), _bd)[1])
             self.assertEqual((s_mis.drain_token, "did not complete cleanly" in str(s_mis.error)), (tok, True))
