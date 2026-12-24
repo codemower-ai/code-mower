@@ -115,3 +115,27 @@ class DoctorPolicyV2Tests(unittest.TestCase):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
             doctor.main([legacy, "--config", str(self.policy)])
         self.assertEqual(error.exception.code, 2)
+
+    def test_unreadable_workflows_and_cross_repo_publisher_fail_closed(self):
+        from code_mower.doctor_checks import github as gh_mod, github_repo
+
+        self.workflows.mkdir(exist_ok=True)
+        with patch.object(Path, "iterdir", side_effect=PermissionError("denied")):
+            self.assertEqual(github_repo._reusable_caller_gate_publishers(Path.cwd()), (frozenset({"__unresolved__"}), False, False))
+            self.assertEqual(gh_mod._resolve_effective_gate_publisher("/usr/bin/gh", "acme/demo", {"gate": {"publisher": "cloud_app"}}, Path.cwd(), 1), "__unresolved__")
+            with patch("code_mower.doctor_checks.github_repo._github_api_list", side_effect=[([], {}), ([], {})]):
+                chk = github_repo.check_gate_dual_writer(gh_path="/usr/bin/gh", slug="acme/demo", default_branch="main", config={"gate": {"publisher": "cloud_app"}}, http_timeout=1, repo_root=Path.cwd())
+            self.assertEqual(chk.status, "warn")
+        (self.workflows / "bad-utf8.yml").write_bytes(b"\xff\xfe")
+        self.assertEqual(github_repo._reusable_caller_gate_publishers(Path.cwd()), (frozenset({"__unresolved__"}), False, False))
+        (self.workflows / "bad-utf8.yml").unlink()
+        (self.workflows / "link.yml").symlink_to("missing.yml")
+        self.assertEqual(github_repo._reusable_caller_gate_publishers(Path.cwd()), (frozenset({"__unresolved__"}), False, False))
+        (self.workflows / "gate-a.yml").write_text("jobs:\n  g:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.14.0\n    with:\n      gate_publisher: cloud_app\n")
+        (self.workflows / "gate-b.yml").write_text("jobs:\n  g:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.14.0\n    with:\n      gate_publisher: actions\n")
+        self.assertEqual(github_repo.check_gate_dual_writer(gh_path="/usr/bin/gh", slug="acme/demo", default_branch="main", config={}, http_timeout=1, repo_root=Path.cwd()).status, "fail")
+        for f in ("link.yml", "gate-a.yml", "gate-b.yml"):
+            (self.workflows / f).unlink()
+        with patch("code_mower.doctor_checks.github_repo._github_api_list", side_effect=[([], {}), ([], {})]):
+            cross_chk = github_repo.check_gate_dual_writer(gh_path="/usr/bin/gh", slug="other/repo", default_branch="main", config={}, http_timeout=1, repo_root=None, unknown_gate_publisher=True)
+        self.assertEqual(cross_chk.status, "warn")

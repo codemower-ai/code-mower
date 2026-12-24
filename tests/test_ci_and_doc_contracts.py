@@ -24,7 +24,7 @@ from code_mower import cli, init as code_mower_init  # noqa: E402
 CI_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "ci.yml"
 CLASSIFY_CI_SCOPE_PATH = ROOT / "scripts" / "classify_ci_scope.py"
 TEST_FILE_RE = re.compile(r"^(?:[A-Za-z0-9_.-]+/)*test_[A-Za-z0-9_]+\.py$")
-LITERAL_TEST_FILE_RE = re.compile(r"\btest_[A-Za-z0-9_]+\.py\b")
+LITERAL_TEST_FILE_RE = re.compile(r"(?<![A-Za-z0-9_./-])(?:[A-Za-z0-9_.-]+/)*test_[A-Za-z0-9_]+\.py\b")
 DOTTED_TEST_RE = re.compile(
     r"^((?:[a-z_][a-z0-9_]*\.)*test_[A-Za-z0-9_]+)(?:\.[A-Z][A-Za-z0-9_]*(?:\.test_[A-Za-z0-9_]*)?)?$"
 )
@@ -112,7 +112,7 @@ def _opt_value(tokens: Sequence[str], names: set[str], default: str) -> str:
     return value
 
 
-def extract_workflow_test_modules(workflow_text: str) -> set[str]:
+def extract_workflow_test_modules(workflow_text: str, *, repo_root: Path | None = ROOT) -> set[str]:
     """Extract repo-relative test file paths from workflow ``run`` blocks using each runner's start dir."""
     data = yaml.safe_load(workflow_text)
     if not isinstance(data, dict) or not isinstance(data.get("jobs"), dict):
@@ -146,8 +146,9 @@ def extract_workflow_test_modules(workflow_text: str) -> set[str]:
                     if any(tok.endswith("run_unittest_parallel.py") for tok in cmd):
                         base = _opt_value(cmd, {"--start-dir", "-s"}, "tests")
                         for tok in cmd:
-                            if TEST_FILE_RE.match(tok) and Path(tok).name not in IGNORED_TEST_FILENAMES:
-                                paths.add((Path(base) / tok).as_posix())
+                            cand = tok.split("=", 1)[1] if tok.startswith(("--modules=", "--pattern=", "-p=")) else tok
+                            if TEST_FILE_RE.match(cand) and Path(cand).name not in IGNORED_TEST_FILENAMES:
+                                paths.add((Path(base) / cand).as_posix())
                     elif "unittest" in cmd:
                         if "discover" in cmd:
                             base = _opt_value(cmd, {"-s", "--start-directory"}, ".")
@@ -155,26 +156,32 @@ def extract_workflow_test_modules(workflow_text: str) -> set[str]:
                             if pattern and TEST_FILE_RE.match(pattern):
                                 paths.add((Path(base) / pattern).as_posix())
                         else:
-                            base = (env.get("PYTHONPATH") or ".").split(":")[0] or "."
+                            raw_pp = env.get("PYTHONPATH", "")
+                            search_dirs = list(dict.fromkeys([*(seg or "." for seg in raw_pp.split(":")), "."])) if raw_pp else ["."]
                             for tok in cmd[cmd.index("unittest") + 1 :]:
                                 if tok.startswith("-"):
                                     continue
                                 if TEST_FILE_RE.match(tok):
                                     paths.add(Path(tok).as_posix())
                                 elif m := DOTTED_TEST_RE.match(tok):
-                                    paths.add((Path(base) / (m.group(1).replace(".", "/") + ".py")).as_posix())
+                                    rel_mod = m.group(1).replace(".", "/") + ".py"
+                                    cands = list(dict.fromkeys((Path(d) / rel_mod).as_posix() for d in search_dirs))
+                                    paths.add(next((c for c in cands if repo_root is not None and (repo_root / c).is_file()), cands[0]))
     return paths
 
 
 def extract_python_literal_test_modules(source_text: str) -> set[str]:
     """Extract literal ``test_<name>.py`` filenames (under ``tests/``) from Python string constants."""
-    return {
-        f"tests/{match}"
-        for node in ast.walk(ast.parse(source_text))
-        if isinstance(node, ast.Constant) and isinstance(node.value, str)
-        for match in LITERAL_TEST_FILE_RE.findall(node.value)
-        if match not in IGNORED_TEST_FILENAMES
-    }
+    found: set[str] = set()
+    for node in ast.walk(ast.parse(source_text)):
+        if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+            continue
+        for match in LITERAL_TEST_FILE_RE.findall(node.value):
+            norm = Path(match).as_posix()
+            if Path(norm).name in IGNORED_TEST_FILENAMES:
+                continue
+            found.add(norm if norm.startswith("tests/") else f"tests/{norm}")
+    return found
 
 
 def find_missing_test_modules(paths: Iterable[str], repo_root: Path) -> list[str]:
@@ -334,6 +341,38 @@ class CIWorkflowTestContractTests(unittest.TestCase):
             )
         with self.assertRaises(ValueError):
             extract_workflow_test_modules("name: Missing Jobs\n")
+
+    def test_equals_syntax_classifier_subdirs_and_multi_entry_pythonpath(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            (repo_root / "src").mkdir()
+            (repo_root / "tests" / "sub").mkdir(parents=True)
+            (repo_root / "tests" / "test_present_ok.py").write_text("", encoding="utf-8")
+            (repo_root / "tests" / "sub" / "test_nested_ok.py").write_text("", encoding="utf-8")
+            synthetic = (
+                "name: Synthetic Extended\njobs:\n  unit:\n    steps:\n      - run: |\n"
+                "          python scripts/run_unittest_parallel.py --modules=test_present_ok.py\n"
+                "          python scripts/run_unittest_parallel.py --modules=sub/test_nested_ok.py\n"
+                "          python scripts/run_unittest_parallel.py --modules=test_missing_eq.py\n"
+                "          PYTHONPATH=src:tests python -m unittest test_present_ok.OkTests.test_case test_missing_pp.Cases\n"
+                "          PYTHONPATH=src python -m unittest tests.sub.test_nested_ok.NestedTests\n"
+                "          PYTHONPATH=:src python -m unittest tests.test_present_ok\n"
+                "          PYTHONPATH=src: python -m unittest tests.sub.test_nested_ok\n"
+            )
+            modules = extract_workflow_test_modules(synthetic, repo_root=repo_root)
+            self.assertEqual(
+                modules,
+                {"tests/test_present_ok.py", "tests/sub/test_nested_ok.py", "tests/test_missing_eq.py", "src/test_missing_pp.py"},
+            )
+            self.assertEqual(find_missing_test_modules(modules, repo_root), ["src/test_missing_pp.py", "tests/test_missing_eq.py"])
+        classifier_src = (
+            'REFS = ("test_present_ok.py", "sub/test_nested_ok.py", "tests/test_present_ok.py", '
+            '"tests/sub/test_nested_ok.py", "./tests/sub/test_nested_ok.py", "scripts/run_unittest_parallel.py")\n'
+        )
+        self.assertEqual(
+            extract_python_literal_test_modules(classifier_src),
+            {"tests/test_present_ok.py", "tests/sub/test_nested_ok.py"},
+        )
 
 
 class CanonicalDocCLIContractTests(unittest.TestCase):

@@ -20,8 +20,8 @@ FINDING_2 = {"finding_id": "F2", "severity": "P2", "file": "src/api.py", "line":
 
 
 class _FakeGitHub:
-    def __init__(self, *, head_sha: str | None = SHA_A) -> None:
-        self.head_sha, self.check_runs, self.comments, self.calls, self.next_id = head_sha, [], [], [], 100
+    def __init__(self, *, head_sha: str | None = SHA_A, base_repo: dict[str, Any] | None = None) -> None:
+        self.head_sha, self.base_repo, self.check_runs, self.comments, self.calls, self.next_id = head_sha, base_repo, [], [], [], 100
         self.fail_comments: dict[str, tuple[int, dict[str, str], bytes]] = {}
 
     def transport(self, method: str, url: str, _hdrs: Any, body: bytes | None, _timeout: float) -> RawHttpResponse:
@@ -31,7 +31,11 @@ class _FakeGitHub:
         if method == "GET" and "/check-runs" in path:
             matched = [{"app": {"slug": "code-mower-gate"}, **r} for r in self.check_runs if f"/commits/{r['head_sha']}/check-runs" in path]
             return RawHttpResponse(200, {}, json.dumps({"total_count": len(matched), "check_runs": matched}).encode())
-        if method == "GET" and "/pulls/" in path: return RawHttpResponse(200, {}, json.dumps({"head": {"sha": self.head_sha}} if self.head_sha else {}).encode())  # noqa: E701
+        if method == "GET" and "/pulls/" in path:
+            pr_body: dict[str, Any] = {"head": {"sha": self.head_sha}} if self.head_sha else {}
+            if self.base_repo is not None:
+                pr_body["base"] = {"repo": self.base_repo}
+            return RawHttpResponse(200, {}, json.dumps(pr_body).encode())
         if "/issues/comments/" in path:
             cid = int(path.rsplit("/", 1)[-1])
             if method in self.fail_comments: return RawHttpResponse(*self.fail_comments[method])  # noqa: E701
@@ -234,6 +238,77 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
         no_chk_client = GitHubAppClient(active_client.token_provider, transport=gh.transport, allow_checks_write=False)
         self.assertRaises(PermissionProfileError, no_chk_client.post_managed_issue_comment, REPO, 30, f"Hi\n{marker}")
         self.assertRaises(PermissionProfileError, no_chk_client.update_managed_issue_comment, REPO, posted_bot["id"], f"Hi\n{marker}")
+
+    def test_auto_read_policy_refresh_and_concurrent_verdict_publication_ordering(self) -> None:
+        gh = _FakeGitHub(head_sha=SHA_A, base_repo={"default_branch": "main", "private": False})
+        policy_body = {"text": "version: 2\npreset: solo\n", "calls": 0, "fail": False}
+        rec = _make_reconciler(gh, policy_yml=None)
+        rec.client._allow_single_file_config_read = True
+        rec.client._allow_policy_auto_read = True
+        rec.client._record_repo_meta(REPO, {"default_branch": "main", "private": False})
+        def _fake_fetch(_slug: str, _branch: str, *, repo_private: bool | None = None) -> tuple[str, str] | None:
+            policy_body["calls"] += 1
+            if policy_body["fail"]:
+                raise RuntimeError("boom")
+            return (policy_body["text"], "policy_v2")
+        rec.client.get_default_branch_policy_text = _fake_fetch  # type: ignore[method-assign]
+        cb = worker_api.make_verdict_callback(rec)
+        # Missing unpinned policy refreshes via auto-read and syncs comment.
+        self.assertEqual((cb(_verdict("blocked", head_sha=SHA_A, findings=(FINDING_1,))), policy_body["calls"], len(gh.comments)), ({"pr_comment_synced": True}, 1, 1))
+        # Expired unpinned policy refreshes and honors updated policy (regulated -> skips comment).
+        rec._policy_cached_at[REPO] = 0.0
+        policy_body["text"] = "version: 2\npreset: regulated\n"
+        self.assertEqual((worker_api.sync_blocked_findings_pr_comment(rec, _verdict("blocked", head_sha=SHA_A, findings=(FINDING_2,))), policy_body["calls"]), (False, 2))
+        # Branch-stale unpinned policy refreshes to solo and syncs comment.
+        rec._policy_branches[REPO] = rec._branch_tag("old-main")
+        policy_body["text"] = "version: 2\npreset: solo\n"
+        self.assertEqual((worker_api.sync_blocked_findings_pr_comment(rec, _verdict("blocked", head_sha=SHA_A, findings=(FINDING_2,))), policy_body["calls"], "F2" in gh.comments[0]["body"]), (True, 3, True))
+        # Failed refresh fails closed.
+        rec._policy_cached_at[REPO] = 0.0
+        policy_body["fail"] = True
+        self.assertFalse(worker_api.sync_blocked_findings_pr_comment(rec, _verdict("blocked", head_sha=SHA_A, findings=(FINDING_1,))))
+        # Deferred flush does not synchronously call _resolve_repo_policy on the request thread.
+        calls_before_defer = policy_body["calls"]
+        self.assertTrue(worker_api._include_structured_findings_enabled(rec, REPO, None, defer_refresh=True))
+        self.assertEqual(policy_body["calls"], calls_before_defer)
+
+        # Concurrent verdict publication serializes check-run creation + pub_seq recording so older blocked cannot clobber newer pass.
+        gh2 = _FakeGitHub(head_sha=SHA_A)
+        rec2 = _make_reconciler(gh2, policy_yml="version: 2\npreset: solo\n")
+        cb2 = worker_api.make_verdict_callback(rec2)
+        orig_create = rec2.client.create_audit_check_run
+        blocked_in_create, allow_blocked_finish = threading.Event(), threading.Event()
+        publish_order: list[str] = []
+        def _gated_create(repo: str, **kw: Any) -> Any:
+            conc = kw.get("conclusion")
+            if conc == "failure":
+                blocked_in_create.set()
+                allow_blocked_finish.wait(timeout=3.0)
+            res = orig_create(repo, **kw)
+            publish_order.append(str(conc))
+            return res
+        rec2.client.create_audit_check_run = _gated_create  # type: ignore[method-assign]
+        deferred_blocked: list[Any] = []
+        deferred_pass: list[Any] = []
+        def _run_deferred(v: AuditVerdictPayload, bucket: list[Any]) -> None:
+            worker_api._DEFER_PR_COMMENT_SYNC.pending = bucket
+            try: cb2(v)  # noqa: E701
+            finally: worker_api._DEFER_PR_COMMENT_SYNC.pending = None  # noqa: E701
+        t1 = threading.Thread(target=_run_deferred, args=(_verdict("blocked", head_sha=SHA_A, findings=(FINDING_1,)), deferred_blocked))
+        t2 = threading.Thread(target=_run_deferred, args=(_verdict("pass", head_sha=SHA_A), deferred_pass))
+        t1.start()
+        self.assertTrue(blocked_in_create.wait(timeout=3.0))
+        t2.start()
+        threading.Event().wait(0.05)
+        self.assertEqual(publish_order, [])  # t2 serialized behind t1's publication lock
+        allow_blocked_finish.set()
+        t1.join(timeout=3.0); t2.join(timeout=3.0)  # noqa: E702
+        self.assertEqual(publish_order, ["failure", "success"])
+        self.assertEqual((len(deferred_blocked), len(deferred_pass)), (1, 1))
+        self.assertLess(deferred_blocked[0][4], deferred_pass[0][4])
+        # Even if blocked's comment sync runs first, pass's higher pub_seq is ALREADY recorded, so blocked is superseded!
+        self.assertFalse(worker_api.sync_blocked_findings_pr_comment(rec2, deferred_blocked[0][1], check_run_payload=deferred_blocked[0][2], sync_seq=deferred_blocked[0][4]))
+        self.assertEqual(gh2.comments, [])
 
 
 if __name__ == "__main__":

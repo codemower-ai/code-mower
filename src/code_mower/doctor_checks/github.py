@@ -123,7 +123,7 @@ def _resolve_repo_checkout(
 def _resolve_effective_gate_publisher(gh_path: str, slug: str, config: Mapping[str, Any], repo_root: Path | None, http_timeout: int) -> str:
     if repo_root is None: return "__unresolved__"  # noqa: E701
     caller_pubs, has_standalone, has_legacy = _reusable_caller_gate_publishers(repo_root)
-    if any(p and "${{" in p for p in caller_pubs): return "__unresolved__"  # noqa: E701
+    if "__unresolved__" in caller_pubs or any(p and "${{" in p for p in caller_pubs): return "__unresolved__"  # noqa: E701
     try:
         fallback = None
         if not caller_pubs or None in caller_pubs:
@@ -171,6 +171,7 @@ def check_github_setup(
     fix_branch_protection_dry_run: bool = False,
     branch_protection_stage: str | None = None,
     skip_legacy_automerge: bool = False,
+    unknown_gate_publisher: bool = False,
 ) -> list[DoctorCheck]:
     checks: list[DoctorCheck] = []
     gh_path = shutil.which("gh")
@@ -280,11 +281,11 @@ def check_github_setup(
             bp_config, bp_config_error = code_mower_config.BranchProtectionConfig(), str(exc)
         effective_bp_stage = branch_protection_stage if branch_protection_stage is not None else bp_config.require_gate
         try:
-            configured_publisher = code_mower_config.gate_publisher_from_config(config)
+            configured_publisher = None if unknown_gate_publisher else code_mower_config.gate_publisher_from_config(config)
         except ValueError:
             configured_publisher = None
-        resolve_pub = (fix_branch_protection and effective_bp_stage == "auto") or skip_legacy_automerge or configured_publisher == "cloud_app"
-        gate_publisher = _resolve_effective_gate_publisher(gh_path, slug, config, target_repo_root, http_timeout) if resolve_pub else None
+        resolve_pub = unknown_gate_publisher or (fix_branch_protection and effective_bp_stage == "auto") or skip_legacy_automerge or configured_publisher == "cloud_app"
+        gate_publisher = "__unresolved__" if unknown_gate_publisher else (_resolve_effective_gate_publisher(gh_path, slug, config, target_repo_root, http_timeout) if resolve_pub else None)
         app_secrets = probe_github_app_secrets(gh_path=gh_path, slug=slug, http_timeout=http_timeout)
         github_app_secrets_present = bool(app_secrets.get("configured"))
         effective_publisher = gate_publisher if gate_publisher is not None else configured_publisher
@@ -330,7 +331,7 @@ def check_github_setup(
                 repo_root=target_repo_root,
             )
         )
-        cost_publisher = effective_publisher if effective_publisher in code_mower_config.ALLOWED_GATE_PUBLISHERS else configured_publisher
+        cost_publisher = effective_publisher if effective_publisher in code_mower_config.ALLOWED_GATE_PUBLISHERS else None
         checks.extend(
             [
                 check_repo_permissions(slug=slug, repo_payload=metadata.payload),
@@ -374,7 +375,7 @@ def check_github_setup(
             ]
         )
         if adoption:
-            checks.append(check_gate_dual_writer(gh_path=gh_path, slug=slug, default_branch=metadata.default_branch, config=config, http_timeout=http_timeout, repo_root=target_repo_root))
+            checks.append(check_gate_dual_writer(gh_path=gh_path, slug=slug, default_branch=metadata.default_branch, config=config, http_timeout=http_timeout, repo_root=target_repo_root, unknown_gate_publisher=unknown_gate_publisher))
         token_config = {k: v for k, v in config.items() if k != "builder_identity"} if (skip_legacy_automerge and effective_publisher == "cloud_app") else config
         checks.append(
             check_human_automation_token(
@@ -390,7 +391,7 @@ def check_github_setup(
         )
         if has_merge_authority and skip_legacy_automerge and effective_publisher == "cloud_app":
             checks.extend(DoctorCheck(name, STATUS_SKIP, "Cloud Gate GitHub App manages merge posture directly; legacy Actions auto-merge settings are not required", detail={"repo": slug, "gate_publisher": "cloud_app"}) for name in ("github.repo.auto_merge", "github.gate_automerge_token"))
-        elif has_merge_authority and skip_legacy_automerge and effective_publisher == "__unresolved__":
+        elif has_merge_authority and (skip_legacy_automerge or unknown_gate_publisher) and effective_publisher == "__unresolved__":
             checks.extend(DoctorCheck(name, STATUS_WARN, f"could not verify effective gate publisher for {slug}; skipping legacy Actions auto-merge checks", detail={"repo": slug, "gate_publisher": "unresolved"}, remediation="Rerun from a verified repository checkout with `CODE_MOWER_GATE_PUBLISHER` readable to confirm whether legacy Actions auto-merge checks apply.") for name in ("github.repo.auto_merge", "github.gate_automerge_token"))
         elif has_merge_authority:
             checks.append(

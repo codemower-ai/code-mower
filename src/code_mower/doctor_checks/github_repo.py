@@ -231,11 +231,32 @@ def _is_actions_gate_status(item: Mapping[str, Any], login: str) -> bool:
     return low in {"github-actions[bot]", "code-mower-actions-gate[bot]"} or low.endswith("-actions-gate[bot]") or _ACTIONS_RUN_URL_RE.match(url) is not None
 
 def _reusable_caller_gate_publishers(repo_root: Path | None) -> tuple[frozenset[str | None], bool, bool]:
-    wf_dir, pubs, has_standalone, has_legacy_reusable = (repo_root / ".github" / "workflows") if repo_root is not None else None, set(), False, False
-    for wf in sorted(p for p in wf_dir.iterdir() if p.is_file() and not p.is_symlink() and p.suffix.lower() in {".yml", ".yaml"}) if wf_dir is not None and wf_dir.is_dir() else ():
+    if repo_root is None:
+        return frozenset(), False, False
+    wf_dir = repo_root / ".github" / "workflows"
+    try:
+        if wf_dir.parent.is_symlink() or wf_dir.is_symlink():
+            return frozenset({"__unresolved__"}), False, False
+        entries = sorted(wf_dir.iterdir())
+    except FileNotFoundError:
+        return frozenset(), False, False
+    except OSError:
+        return frozenset({"__unresolved__"}), False, False
+    pubs: set[str | None] = set()
+    has_standalone = has_legacy_reusable = False
+    for wf in entries:
+        if wf.suffix.lower() not in {".yml", ".yaml"}:
+            continue
         try:
-            text, parsed = (t := wf.read_text(encoding="utf-8")), yaml.safe_load(t)
-        except (OSError, yaml.YAMLError):
+            if wf.is_symlink():
+                pubs.add("__unresolved__")
+                continue
+            if not wf.is_file():
+                continue
+            text = wf.read_text(encoding="utf-8")
+            parsed = yaml.safe_load(text)
+        except (OSError, UnicodeError, yaml.YAMLError):
+            pubs.add("__unresolved__")
             continue
         reusable = [j for j in (parsed.get("jobs").values() if isinstance(parsed, Mapping) and isinstance(parsed.get("jobs"), Mapping) else ()) if isinstance(j, Mapping) and "code-mower-gate-reusable.yml" in str(j.get("uses") or "")]
         pubs.update((str(w["gate_publisher"]).strip() or None) if isinstance(w := j.get("with"), Mapping) and w.get("gate_publisher") is not None else None for j in reusable)
@@ -245,14 +266,26 @@ def _reusable_caller_gate_publishers(repo_root: Path | None) -> tuple[frozenset[
 
 
 def check_gate_dual_writer(
-    *, gh_path: str, slug: str, default_branch: str, config: Mapping[str, Any], http_timeout: int, gate_context: str = "code-mower/gate", repo_root: Path | None = None,
+    *, gh_path: str, slug: str, default_branch: str, config: Mapping[str, Any], http_timeout: int, gate_context: str = "code-mower/gate", repo_root: Path | None = None, unknown_gate_publisher: bool = False,
 ) -> DoctorCheck:
     """Fail red when >1 writer posts code-mower/gate on any active PR head SHA or publisher/writer mismatch."""
     def _chk(status: str, message: str, detail: dict[str, Any], remediation: str | None = None) -> DoctorCheck:
         return DoctorCheck(name="github.gate.single_writer", status=status, message=message, detail={"repo": slug, "gate_context": gate_context, **detail}, remediation=remediation)
     caller_pubs, has_standalone, has_legacy_reusable = _reusable_caller_gate_publishers(repo_root)
-    dynamic_pub, unreadable_var, gate_publisher, publisher_source = any(p and "${{" in p for p in caller_pubs), None, None, "workflow_input"
-    if not dynamic_pub:
+    unreadable_workflows = "__unresolved__" in caller_pubs
+    known_pubs = caller_pubs - {"__unresolved__"}
+    dynamic_pub = any(p and "${{" in p for p in known_pubs)
+    unreadable_var, gate_publisher, publisher_source = None, None, "workflow_input"
+    if unreadable_workflows and not unknown_gate_publisher:
+        try:
+            literal_pubs = {code_mower_config.parse_gate_publisher(p, field_name="gate_publisher") for p in known_pubs if p is not None and "${{" not in p}
+        except ValueError as exc:
+            return _chk(STATUS_FAIL, f"{slug} has invalid gate publisher configuration: {exc}", {"owner_action": True}, "Set `gate.publisher` (or `CODE_MOWER_GATE_PUBLISHER`) to `actions` or `cloud_app`.")
+        if len(literal_pubs) > 1:
+            return _chk(STATUS_FAIL, f"{slug} has conflicting gate_publisher settings across reusable gate workflows", {"publisher_source": "workflow_input", "owner_action": True, "owner_action_kind": "gate_publisher_conflict"}, "Ensure all reusable gate callers resolve to the same `gate_publisher` setting.")
+        if "cloud_app" in literal_pubs and (has_standalone or has_legacy_reusable):
+            return _chk(STATUS_FAIL, f"{slug} sets gate.publisher=cloud_app while an Actions gate workflow without cloud deferral is still active", {"gate_publisher": "cloud_app", "publisher_source": "workflow_input", "standalone_actions_gate_active": has_standalone, "legacy_reusable_gate_active": has_legacy_reusable, "owner_action": True, "owner_action_kind": "standalone_gate_conflict"}, "Upgrade to `code-mower-gate-reusable.yml@v1.14.0+` (which honors `gate.publisher: cloud_app`) or remove `.github/workflows/code-mower-gate.yml`.")
+    if not dynamic_pub and not unreadable_workflows and not unknown_gate_publisher:
         try:
             fallback_pub, fallback_src = None, "workflow_input"
             if not caller_pubs or None in caller_pubs:
@@ -288,8 +321,17 @@ def check_gate_dual_writer(
         if len(ref_writers) > 1 or (ref_actions and ref_non_actions):
             return _chk(STATUS_FAIL, f"{slug} detected dual writers for {gate_context} on {ref[:12]}: {', '.join(sorted(ref_writers))}", {"gate_publisher": gate_publisher, "publisher_source": publisher_source, "observed_creators": sorted(ref_writers), "inspected_refs": refs[: idx + 1], "dual_writer_detected": True, "collision_ref": ref, "bot_creators": sorted(ref_writers), "mixed_actions_and_app_writers": bool(ref_actions and ref_non_actions), "owner_action": True, "owner_action_kind": "gate_dual_writer"}, "Enforce a single writer for `code-mower/gate`: set `gate.publisher: cloud_app` in `code-mower.yml` (or `CODE_MOWER_GATE_PUBLISHER=cloud_app`) when Hosted Cloud Gate is active, or disable Hosted Cloud Gate when using Actions Gate (push a new commit after cutover if this SHA predates the switch).")
     base = {"gate_publisher": gate_publisher, "publisher_source": publisher_source, "observed_creators": sorted(all_writers), "inspected_refs": refs}
-    if unreadable_var is not None or dynamic_pub:
-        return _chk(STATUS_WARN, f"could not read CODE_MOWER_GATE_PUBLISHER variable for {slug}" if unreadable_var is not None else f"{slug} uses a dynamic workflow expression for gate_publisher; cannot statically confirm effective publisher", {**base, **(unreadable_var or {})}, "Grant Actions variables read access or verify `CODE_MOWER_GATE_PUBLISHER` / `gate_publisher` manually.")
+    if unreadable_var is not None or dynamic_pub or unreadable_workflows or unknown_gate_publisher:
+        msg = (
+            f"could not inspect .github/workflows for {slug}; cannot statically confirm effective publisher"
+            if unreadable_workflows
+            else (
+                f"could not verify effective gate publisher for cross-repository target {slug}"
+                if unknown_gate_publisher
+                else (f"could not read CODE_MOWER_GATE_PUBLISHER variable for {slug}" if unreadable_var is not None else f"{slug} uses a dynamic workflow expression for gate_publisher; cannot statically confirm effective publisher")
+            )
+        )
+        return _chk(STATUS_WARN, msg, {**base, **(unreadable_var or {})}, "Ensure `.github/workflows` is readable and non-symlinked, or verify `CODE_MOWER_GATE_PUBLISHER` / `gate_publisher` manually.")
     if gate_publisher == "cloud_app":
         if all_actions:
             return _chk(STATUS_FAIL, f"{slug} sets gate.publisher=cloud_app but Actions Gate wrote {gate_context} ({', '.join(sorted(all_actions))})", {**base, "cloud_gate_active": bool(all_cloud), "dual_writer_detected": False, "mixed_rollout_detected": bool(all_cloud), "publisher_mismatch": True, "owner_action": True, "owner_action_kind": "gate_publisher_mismatch"}, "Ensure all active PRs defer Actions Gate to Hosted Cloud Gate (`code-mower-gate-reusable.yml@v1.14.0+`) and re-run on affected PR heads.")
