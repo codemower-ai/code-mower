@@ -136,10 +136,22 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
             with mock.patch.object(store, "upsert_repo_policy", side_effect=GateStateStoreError("busy")), mock.patch.object(cli, "list_pull_reviews", side_effect=GitHubAPIError(503, "GET", "/reviews", "down")):
                 res_mid_unpersisted = rec_mid_unpersisted.reconcile_pr(REPO, 9)
             self.assertEqual((res_recheck.status, res_recheck.publish_result, res_mid_unpersisted.status, res_mid_unpersisted.publish_result, server.posted_statuses), ("error", None, "error", None, []))
-            # Once SQLite recovers, the very next resolve (at the same timestamp) retries and persists v2.
+            # Double fault: if retry hits GitHub 503 while SQLite still holds stale v1 cloud_app, unpersisted github_actions stays in memory until a healthy refresh persists v2.
+            server.files_by_key[(REPO, ".code-mower/policy.yml", "main")] = (503, {"message": "Service Unavailable"})
+            res_retry_503 = rec_recheck.reconcile_pr(REPO, 9)
+            self.assertEqual((res_retry_503.status, res_retry_503.publish_result, rec_recheck.get_repo_policy(REPO).gate_publisher, worker_api._can_publish_verdict(rec_recheck, REPO), server.posted_statuses), ("error", None, "actions", False, []))
+            server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_GH_ACTIONS, sha=BLOB_1)
+            # Once SQLite and GitHub recover, the very next resolve (at the same timestamp) retries and persists v2.
             retried = rec_recheck._resolve_repo_policy(REPO, default_branch="main", repo_private=True)
             assert retried is not None
             self.assertEqual((retried.gate_publisher, rec_recheck._policy_cached_at.get(REPO) is not None, store.get_repo_policy(REPO)["updated_by"]), ("actions", True, v2_actor))
+            # Definitive missing policy (404) evicts stale auto-read cache from memory and SQLite so reconcile_pr and get_repo_policy align.
+            server.files_by_key.pop((REPO, ".code-mower/policy.yml", "main"), None)
+            server.files_by_key.pop((REPO, "code-mower.yml", "main"), None)
+            store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_GH_ACTIONS), updated_by=v1_actor, now=server.clock())
+            rec_404 = Reconciler(cli, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=3600.0, trusted_audit_app_slugs=("code-mower-app",))
+            res_404 = rec_404.reconcile_pr(REPO, 9)
+            self.assertEqual((res_404.publish_result is not None, rec_404.get_repo_policy(REPO), store.get_repo_policy(REPO), worker_api._can_publish_verdict(rec_404, REPO)), (True, None, None, True))
             server.content_calls.clear()
             server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_WITH_FINDINGS, sha=BLOB_1)
             store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_GH_ACTIONS), updated_by=v1_actor, now=server.clock())

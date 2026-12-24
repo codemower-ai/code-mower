@@ -238,9 +238,9 @@ def _include_structured_findings_enabled(reconciler: Reconciler, repo: str, expl
             if pol is None: return None, True  # noqa: E701
             if getattr(pol, "policy_error", None) is not None: return None, False  # noqa: E701
             if slug in pinned: return pol, False  # noqa: E701
-            if callable(privacy_ok) and not privacy_ok(repo_private): return None, (repo_private is None)  # noqa: E701
             if is_expired(cached_at.get(slug)) or (isinstance(branches, Mapping) and callable(branch_tag) and (not cur_branch or branches.get(slug) != branch_tag(cur_branch))):
                 return None, True
+            if callable(privacy_ok) and not privacy_ok(repo_private): return None, (repo_private is None)  # noqa: E701
             return pol, False
         with lock:
             repo_policy, needs_refresh = _valid_locked()

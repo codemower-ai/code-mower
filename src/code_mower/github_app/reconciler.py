@@ -3566,8 +3566,7 @@ class Reconciler:
                     if not self._auto_read_privacy_ok(repo_private): self._drop_mem_policy_locked(slug)  # noqa: E701
                     elif bool(branch_tag) and self._policy_branches.get(slug) != branch_tag:
                         self._drop_mem_policy_locked(slug); self._evict_store_policy_locked(slug, auto_read_only=True)  # noqa: E702
-                    elif self._is_auto_read_expired(self._policy_cached_at.get(slug)): self._drop_mem_policy_locked(slug)  # noqa: E701
-                    else: return self._repo_policies[slug]  # noqa: E701
+                    elif not self._is_auto_read_expired(self._policy_cached_at.get(slug)): return self._repo_policies[slug]  # noqa: E701
                 if (from_db := self._load_policy_from_store_locked(slug, fail_closed=True, default_branch=branch, repo_private=repo_private)) is not None: return from_db  # noqa: E701
                 if not getattr(self._client, "allow_single_file_config_read", False): return None  # noqa: E701
                 auto_read, gen = self._is_policy_auto_read_enabled(), self._policy_generations.get(slug, 0)
@@ -3578,10 +3577,15 @@ class Reconciler:
                 fetched = self._client.get_default_branch_policy_text(slug, branch, repo_private=repo_private, halt_on_unauthorized=halt_on_unauthorized, allow_retry=allow_retry) if (not halt_on_unauthorized or not allow_retry) else self._client.get_default_branch_policy_text(slug, branch, repo_private=repo_private)
             except PermissionProfileError: return policy_parity.RepoPolicy(policy_error="repo_policy_private_config_required" if repo_private is not False else "repo_policy_invalid")  # noqa: E701
             except GitHubAPIError as exc:
-                if exc.status in {403, 404}: return policy_parity.RepoPolicy(policy_error="repo_policy_read_forbidden" if exc.status == 403 else "repo_policy_not_found")  # noqa: E701
-                raise
+                if exc.status == 403: return policy_parity.RepoPolicy(policy_error="repo_policy_read_forbidden")  # noqa: E701
+                if exc.status != 404: raise  # noqa: E701
+                fetched = None
             except (ValueError, UnicodeError): return policy_parity.RepoPolicy(policy_error="repo_policy_invalid")  # noqa: E701
-            if fetched is None: return policy_parity.RepoPolicy(policy_error="repo_policy_not_found")  # noqa: E701
+            if fetched is None:
+                with self._policy_lock:
+                    if slug not in self._pinned_policy_repos and self._policy_generations.get(slug, 0) == gen and not (slug in self._repo_policies and not self._is_auto_read_expired(self._policy_cached_at.get(slug))):
+                        self._drop_mem_policy_locked(slug); self._evict_store_policy_locked(slug, auto_read_only=True)  # noqa: E702
+                return policy_parity.RepoPolicy(policy_error="repo_policy_not_found")
             policy = policy_parity.parse_repo_policy_text(text := fetched[0])
             if policy.policy_error is not None: return policy  # noqa: E701
             try: projection = policy_parity.export_repo_policy_projection(text)  # noqa: E701
@@ -3592,7 +3596,7 @@ class Reconciler:
                 if self._policy_generations.get(slug, 0) != gen: continue  # noqa: E701
                 if slug in self._repo_policies:
                     if self._policy_branches.get(slug) == branch_tag and not self._is_auto_read_expired(self._policy_cached_at.get(slug)) and self._auto_read_privacy_ok(repo_private): return self._repo_policies[slug]  # noqa: E701
-                    continue
+                    if not self._auto_read_privacy_ok(repo_private) or self._policy_branches.get(slug) != branch_tag: continue  # noqa: E701
                 if self._state_store is not None:
                     try:
                         saved = self._state_store.upsert_repo_policy(slug, projection, updated_by=actor, now=now_ts, preserve_pinned=True)
@@ -4144,7 +4148,7 @@ class Reconciler:
                     except _FATAL_AUTH_ERRORS:
                         raise
                     except (GitHubAPIError, GitHubAppAuthError) as exc:
-                        if not effective_dry_run and resolved_policy and (rp := resolved_policy[0]) is not None and rp.policy_error is None:
+                        if not effective_dry_run and resolved_policy and (rp := resolved_policy[0]) is not None and rp.policy_error not in {"repo_policy_read_forbidden", "repo_policy_invalidated"}:
                             publish_context = self._effective_publish_context(slug, self.publish_context_for_repo(slug), rp)
                         # Fail closed: invalidate any stale code-mower/gate 'success' standing
                         # on expected_lock_head before returning status="error".
