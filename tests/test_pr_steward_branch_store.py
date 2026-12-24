@@ -71,14 +71,15 @@ class PrStewardBranchStoreAndClientTests(unittest.TestCase):
             self.assertEqual((store.get_steward_branch_update(REPO, 5), store.get_steward_branch_update_status(REPO, 5, head_sha=SHA_A, now=1000.0)), ((0, frozenset()), None))
             self.assertTrue(store.try_reserve_steward_branch_update(REPO, 5, head_sha=SHA_A, max_updates=3, now=1000.0))
             self.assertFalse(store.try_reserve_steward_branch_update(REPO, 5, head_sha=SHA_A, max_updates=3, now=1005.0))
-            self.assertEqual(store.get_steward_branch_update_status(REPO, 5, head_sha=SHA_A, pending_ttl_seconds=60.0, now=1050.0), "pending")
-            # Refreshing pending window at dispatch time extends the 60s TTL; once expired, it cannot be revived or released!
-            self.assertTrue(store.mark_steward_branch_update_pending(REPO, 5, head_sha=SHA_A, now=1050.0))
-            self.assertEqual(store.get_steward_branch_update_status(REPO, 5, head_sha=SHA_A, pending_ttl_seconds=60.0, now=1080.0), "pending")
-            self.assertEqual(store.get_steward_branch_update_status(REPO, 5, head_sha=SHA_A, pending_ttl_seconds=60.0, now=1111.0), "completed")
-            self.assertFalse(store.mark_steward_branch_update_pending(REPO, 5, head_sha=SHA_A, pending_ttl_seconds=60.0, now=1111.0))
-            store.release_steward_branch_update(REPO, 5, head_sha=SHA_A, pending_ttl_seconds=60.0, now=1111.0)
-            self.assertEqual(store.get_steward_branch_update_status(REPO, 5, head_sha=SHA_A, pending_ttl_seconds=60.0, now=1111.0), "completed")
+            self.assertEqual(store.get_steward_branch_update_status(REPO, 5, head_sha=SHA_A, now=1050.0), "pending")
+            # Refreshing pending window at dispatch time extends expires_at; once expired, it transitions to completed and cannot be revived (even by a larger TTL or lagging clock) or released!
+            self.assertTrue(store.mark_steward_branch_update_pending(REPO, 5, head_sha=SHA_A, pending_ttl_seconds=60.0, now=1050.0))
+            self.assertEqual(store.get_steward_branch_update_status(REPO, 5, head_sha=SHA_A, now=1080.0), "pending")
+            self.assertEqual(store.get_steward_branch_update_status(REPO, 5, head_sha=SHA_A, now=1111.0), "completed")
+            self.assertEqual(store.get_steward_branch_update_status(REPO, 5, head_sha=SHA_A, now=1080.0), "completed")
+            self.assertFalse(store.mark_steward_branch_update_pending(REPO, 5, head_sha=SHA_A, pending_ttl_seconds=600.0, now=1111.0))
+            store.release_steward_branch_update(REPO, 5, head_sha=SHA_A, now=1111.0)
+            self.assertEqual(store.get_steward_branch_update_status(REPO, 5, head_sha=SHA_A, now=1111.0), "completed")
             # Pre-PUT release deletes only live pending rows; completed rows cannot be released or refreshed.
             self.assertTrue(store.try_reserve_steward_branch_update(REPO, 5, head_sha=SHA_B, max_updates=3, now=1112.0))
             store.release_steward_branch_update(REPO, 5, head_sha=SHA_B, now=1113.0)
