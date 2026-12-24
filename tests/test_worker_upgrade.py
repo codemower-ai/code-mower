@@ -37,9 +37,14 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
 
     def test_preflight_checks_service_env_loopback_running_version_and_ssh_env(self) -> None:
         seen_kw, cp_called = [], [0]
-        with mock.patch.object(worker_service, "run_worker_service_status", side_effect=lambda **kw: (seen_kw.append((kw.get("env_file"), kw.get("check_control_plane"), kw.get("control_plane_url"))), _host_ok())[1]), mock.patch.object(worker_drain, "fetch_worker_status", side_effect=lambda *_a, **_kw: (cp_called.__setitem__(0, cp_called[0] + 1), _status_snap([_wrow("mac-1", "3.1.0", 50.0)]))[1]):
+        with mock.patch.object(worker_service, "run_worker_service_status", side_effect=lambda **kw: (seen_kw.append((kw.get("env_file"), kw.get("check_control_plane"), kw.get("control_plane_url"), kw.get("http_get"))), _host_ok())[1]), mock.patch.object(worker_drain, "fetch_worker_status", side_effect=lambda *_a, **_kw: (cp_called.__setitem__(0, cp_called[0] + 1), _status_snap([_wrow("mac-1", "3.1.0", 50.0)]))[1]):
             wid, err = worker_upgrade.preflight_worker_host(ssh_host=None, cp_url=f"{GATE_URL}/", token=SECRET_TOKEN, worker_id="*", target_version="3.2.0", env={}, home=self.tmp)
-        self.assertEqual((wid, err, seen_kw, cp_called[0]), ("mac-1", None, [(None, True, GATE_URL)], 1))
+        self.assertEqual((wid, err, seen_kw, cp_called[0]), ("mac-1", None, [(None, True, GATE_URL, None)], 1))
+        # Local http://localhost credential verification disables HTTP proxies via _no_proxy_http_get.
+        loc_getters: list[Any] = []
+        with mock.patch.object(worker_service, "run_worker_service_status", side_effect=lambda **kw: (loc_getters.append(kw.get("http_get")), _host_ok(url="http://127.0.0.1:8080"))[1]), mock.patch.object(worker_drain, "fetch_worker_status", return_value=_status_snap([_wrow("mac-1", "3.1.0", 50.0)])):
+            wid_loc, err_loc = worker_upgrade.preflight_worker_host(ssh_host=None, cp_url="http://127.0.0.1:8080", token=SECRET_TOKEN, worker_id="*", target_version="3.2.0", allow_insecure_localhost=True, env={}, home=self.tmp)
+        self.assertEqual((wid_loc, err_loc, loc_getters), ("mac-1", None, [worker_upgrade._no_proxy_http_get]))
         # Unverified or failing LaunchAgent control-plane credentials fail closed when check_control_plane=True.
         _, err_cred = worker_upgrade.preflight_worker_host(ssh_host=None, cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.2.0", worker_status_fn=lambda **_kw: _host_ok(cp_ok=False), status_fn=lambda *_a, **_kw: self.fail("must fail before drain check"))
         self.assertIn("credential check failed", err_cred or "")
@@ -116,6 +121,8 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
 
         # 2. Pre-loop guards (missing same-ID baseline, missing pre_upgrade_online, active collision) fail closed BEFORE polling; heartbeat <= old_wid fails across multiple increasing polls; stale historical ID allowed once fresher.
         fail_poll = lambda *_a, **_kw: self.fail("must fail closed before polling")  # noqa: E731
+        self.assertFalse(worker_upgrade.wait_worker_converged(fail_poll, GATE_URL, SECRET_TOKEN, wid="*", old_wid=None, expected_wid="mac-2", target_version="3.2.0", pre_upgrade_seen={"mac-1": 90.0}, pre_upgrade_online={"mac-1"}, timeout_seconds=5.0))
+        self.assertIsNone(worker_upgrade._finite_float(10**400))
         self.assertFalse(worker_upgrade.wait_worker_converged(fail_poll, GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-1", target_version="3.2.0", pre_upgrade_seen={}, timeout_seconds=5.0))
         self.assertFalse(worker_upgrade.wait_worker_converged(fail_poll, GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-2", target_version="3.2.0", pre_upgrade_seen={"mac-1": 90.0}, pre_upgrade_online=None, timeout_seconds=5.0))
         self.assertFalse(worker_upgrade.wait_worker_converged(fail_poll, GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="other-1", target_version="3.2.0", pre_upgrade_seen={"mac-1": 100.0, "other-1": 105.0}, pre_upgrade_online={"mac-1", "other-1"}, timeout_seconds=5.0))

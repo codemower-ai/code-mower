@@ -1,6 +1,7 @@
 """Fail-closed worker host preflight and post-upgrade convergence checks."""
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import math
 import os
@@ -11,7 +12,7 @@ from collections.abc import Callable, Collection, Mapping
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
-from urllib import parse as urlparse
+from urllib import error as urlerror, parse as urlparse, request as urlrequest
 
 from . import doctor_fleet, runners, self_update, upgrade, worker, worker_drain, worker_service
 
@@ -19,6 +20,25 @@ from . import doctor_fleet, runners, self_update, upgrade, worker, worker_drain,
 DEFAULT_WORKER_SETTLE_TIMEOUT_SECONDS = 210.0
 DEFAULT_REQUESTED_BY = "fleet-upgrade"
 RunFn = Callable[..., subprocess.CompletedProcess[str]]
+
+
+def _no_proxy_http_get(url: str, headers: Mapping[str, str], timeout: float) -> tuple[int | None, bytes, str | None]:
+    req = urlrequest.Request(url, method="GET")
+    for k, v in headers.items():
+        (req.add_unredirected_header if k.lower() == "authorization" else req.add_header)(k, v)
+    try:
+        with urlrequest.build_opener(urlrequest.ProxyHandler({}), worker._NoRedirectHandler()).open(req, timeout=timeout) as resp:
+            status, raw = int(getattr(resp, "status", 200)), resp.read(worker.MAX_RESPONSE_BYTES + 1)
+    except urlerror.HTTPError as exc:
+        code = int(exc.code)
+        with suppress(Exception):
+            exc.close()
+        return code, b"", None
+    except worker.WorkerControlPlaneError as exc:
+        return exc.status_code, b"", str(exc)
+    except (urlerror.URLError, http.client.HTTPException, OSError, TimeoutError) as exc:
+        return None, b"", type(exc).__name__
+    return (status, b"", f"response exceeded {worker.MAX_RESPONSE_BYTES} bytes") if len(raw) > worker.MAX_RESPONSE_BYTES else (status, raw, None)
 
 
 def _sanitized_runner(run: RunFn | None, safe_env: Mapping[str, str]) -> RunFn:
@@ -37,8 +57,13 @@ def _scrub(msg: str, *secret_vals: str | None) -> str:
 
 
 def _finite_float(val: Any) -> float | None:
-    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
-        return float(val)
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        try:
+            fval = float(val)
+        except (OverflowError, TypeError, ValueError):
+            return None
+        if math.isfinite(fval):
+            return fval
     return None
 
 
@@ -117,6 +142,7 @@ def preflight_worker_host(
             lambda **kw: worker_service.run_worker_service_status(
                 host=kw["host"], env_file=None, check_control_plane=check_control_plane,
                 control_plane_url=(norm_cp_url if check_control_plane else None),
+                http_get=(_no_proxy_http_get if (check_control_plane and norm_cp_url.lower().startswith("http://")) else None),
                 run=runner, env=safe_env, home=home,
             )
         )
@@ -188,18 +214,21 @@ def wait_worker_converged(
 ) -> bool:
     """Wait until the upgraded worker reports a fresh non-draining online heartbeat at target_version before deadline."""
     valid_timeout = worker_drain._validate_timeout(timeout_seconds, "settle_timeout", allow_zero=False, max_value=worker_drain.MAX_TIMEOUT_SECONDS)
-    target_id = expected_wid or (old_wid if wid == worker_drain.GLOBAL_DRAIN_TARGET else wid)
+    clean_old_wid = old_wid.strip() if isinstance(old_wid, str) and old_wid.strip() else None
+    if not clean_old_wid:
+        return False
+    target_id = expected_wid or (clean_old_wid if wid == worker_drain.GLOBAL_DRAIN_TARGET else wid)
     if not target_id:
         return False
     baseline = dict(pre_upgrade_seen or {})
-    if old_wid and target_id == old_wid and target_id not in baseline:
+    if target_id == clean_old_wid and target_id not in baseline:
         return False
-    if old_wid and target_id != old_wid:
+    if target_id != clean_old_wid:
         if pre_upgrade_online is None or target_id in set(pre_upgrade_online):
             return False
-    anchors = [v for v in (baseline.get(target_id), baseline.get(old_wid) if old_wid else None) if v is not None]
+    anchors = [v for v in (baseline.get(target_id), baseline.get(clean_old_wid)) if v is not None]
     min_seen: float | None = max(anchors) if anchors else None
-    rotated = bool(old_wid and old_wid != target_id)
+    rotated = target_id != clean_old_wid
     saw_blocked = True
     deadline = float(monotonic()) + valid_timeout
     while True:
@@ -213,7 +242,7 @@ def wait_worker_converged(
             if isinstance(st, Mapping):
                 all_rows = [w for w in (st.get("workers") or ()) if isinstance(w, Mapping)]
                 online = [w for w in all_rows if _is_online_row(w)]
-                old_rows = [w for w in all_rows if rotated and w.get("worker_id") == old_wid]
+                old_rows = [w for w in all_rows if rotated and w.get("worker_id") == clean_old_wid]
                 for old_row in old_rows:
                     if (old_seen := _finite_float(old_row.get("last_seen_at"))) is not None:
                         min_seen = old_seen if min_seen is None else max(min_seen, old_seen)
@@ -241,8 +270,8 @@ def wait_worker_converged(
                     target_row is not None
                     and _ver_matches(target_row, target_version)
                     and seen is not None
-                    and (min_seen is not None if old_wid else True)
-                    and (min_seen is None or seen > min_seen)
+                    and min_seen is not None
+                    and seen > min_seen
                 ):
                     return True
         if (rem_sleep := deadline - float(monotonic())) <= 0:
