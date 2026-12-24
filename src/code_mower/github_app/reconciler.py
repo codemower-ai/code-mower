@@ -56,7 +56,7 @@ from .auth import (
     RepositoryNotAllowedError,
     normalize_repo_slug,
 )
-from .client import GitHubAPIError, GitHubAppClient, StatusPublishResult
+from .client import GitHubAPIError, GitHubAppClient, RateLimitExceededError, StatusPublishResult
 from .client import GitHubAppPrOpsClient
 from .dispatcher import (
     DispatchReceipt,
@@ -3701,6 +3701,186 @@ class Reconciler:
                 raise TaskDispatchError(f"audit dispatch rejected for {req.lane}")
         return tuple(labels), (plan.current_writer if plan is not None else "")
 
+    def _reconcile_pr_steward_branch_update(
+        self, snapshot: PullRequestSnapshot, confirmed_pr: Mapping[str, Any], *,
+        repo_mode: str, publish_context: str | None, snapshot_policy_gen: int,
+    ) -> str:
+        """Best-effort fail-closed behind-base PR branch update ('updated', 'drifted', or 'skipped')."""
+        policy = snapshot.repo_policy
+        if (self._dry_run or policy is None or policy.policy_error is not None
+                or not bool(getattr(policy, "steward_auto_update_branch", False))
+                or self._state_store is None or not self._fetch_comments_metadata
+                or repo_mode != "active" or publish_context != GATE_STATUS_CONTEXT
+                or self._client.profile.name != "active_pr_ops" or not self._client.profile.allows_pr_ops
+                or self._client.token_provider.config.profile.name != "active_pr_ops"
+                or self._client.token_provider.config.allow_auto_merge is not True
+                or getattr(self._client, "allow_auto_merge", False) is not True
+                or self._client.token_provider.is_halted_for(repo=snapshot.repo)):
+            return "skipped"
+        slug, pr_number, head_sha = snapshot.repo, snapshot.pr_number, snapshot.head_sha.lower()
+        snap_branch_tag = self._branch_tag(snapshot.default_branch) if snapshot.default_branch else ""
+
+        def _policy_current(expected_branch_tag: str = "", *, live_def: str = "", live_private: bool | None = None) -> bool:
+            tag = expected_branch_tag or snap_branch_tag
+            if self._client.token_provider.is_halted_for(repo=slug):
+                return False
+            with self._policy_lock:
+                if self._policy_generations.get(slug, 0) != snapshot_policy_gen:
+                    return False
+                cur = self._repo_policies.get(slug)
+                if cur is not None:
+                    if cur.policy_error is not None or cur != policy:
+                        return False
+                    if slug not in self._pinned_policy_repos:
+                        if not isinstance(live_private, bool) or not self._auto_read_privacy_ok(live_private) or self._is_auto_read_expired(self._policy_cached_at.get(slug)):
+                            return False
+                        if tag and self._policy_branches.get(slug) != tag:
+                            return False
+                    return True
+            if self._is_policy_auto_read_enabled() or not getattr(self._client, "allow_single_file_config_read", False) or not isinstance(live_private, bool):
+                return False
+            branch_arg = live_def or str(snapshot.default_branch or "").strip()
+            if not branch_arg:
+                return False
+            try:
+                cfg_text = self._client.get_default_branch_config_text(slug, branch_arg, repo_private=live_private, halt_on_unauthorized=False, allow_retry=False)
+                live_pol = policy_parity.parse_repo_policy_text(cfg_text)
+            except _FATAL_AUTH_ERRORS:
+                raise
+            except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, ValueError, UnicodeError):
+                return False
+            if self._client.token_provider.is_halted_for(repo=slug):
+                return False
+            with self._policy_lock:
+                if self._policy_generations.get(slug, 0) != snapshot_policy_gen:
+                    return False
+                if (cur_after := self._repo_policies.get(slug)) is not None and (cur_after.policy_error is not None or cur_after != policy):
+                    return False
+            return live_pol.policy_error is None and live_pol == policy
+
+        def _is_fork(pr_obj: Mapping[str, Any]) -> bool:
+            hr = pr_obj["head"].get("repo") if isinstance(pr_obj.get("head"), Mapping) else None
+            return not isinstance(hr, Mapping) or str(hr.get("full_name") or "").strip().lower() != slug or (snapshot.repo_id is not None and type(hr.get("id")) is int and hr["id"] != snapshot.repo_id)
+
+        owners = policy_parity.merge_decision_authorities(policy.owner_logins, snapshot.owner_logins)
+        auth_accounts = policy_parity.effective_decision_authorities(snapshot, owners=owners)
+
+        def _has_recorded_lineage(raw_comments: Sequence[Mapping[str, Any]]) -> bool:
+            try:
+                hist = pr_ops_parity.lineage_core.History(list(raw_comments))
+                auths = pr_ops_parity.lineage_core.Authorities(auth_accounts)
+                return any(True for _ in pr_ops_parity.lineage_core.parse_markers(hist, auths))
+            except pr_ops_parity.lineage_core.ContractError:
+                return True
+
+        if _has_recorded_lineage(snapshot.comments):
+            return "skipped"
+        has_protected = True
+        if snapshot.changed_files is not None and not snapshot.changed_files_incomplete:
+            norm_files = [e for raw in snapshot.changed_files if (e := _normalize_changed_file_entry(raw)) is not None]
+            if len(norm_files) == len(snapshot.changed_files) and snapshot.changed_files_count in (None, len(norm_files)) and not any(e.status == "renamed" and not e.previous_filename for e in norm_files):
+                paths = [p for e in norm_files for p in ((e.filename, e.previous_filename) if e.previous_filename else (e.filename,)) if p]
+                eff_prot = tuple(dict.fromkeys((*DEFAULT_PROTECTED_PATH_PREFIXES, *policy_parity.cm_config.DEFAULT_PROTECTED_PATHS, *_AUTO_MERGE_GATE_PROTECTED_PATHS, *policy.protected_paths)))
+                try:
+                    has_protected = bool(policy_parity.cm_config.matched_protected_paths(paths, eff_prot))
+                except ValueError:
+                    has_protected = True
+        try:
+            recent_count, seen_shas = self._state_store.get_steward_branch_update(slug, pr_number)
+        except (GateStateStoreError, sqlite3.Error):
+            return "skipped"
+
+        def _pr_drifted(pr_obj: Mapping[str, Any] | None) -> bool:
+            if not isinstance(pr_obj, Mapping):
+                return True
+            lh = pr_obj.get("head") if isinstance(pr_obj.get("head"), Mapping) else {}
+            lb = pr_obj.get("base") if isinstance(pr_obj.get("base"), Mapping) else {}
+            return (str(pr_obj.get("state") or "").lower() != "open" or bool(pr_obj.get("merged_at"))
+                    or str(lh.get("sha") or "").strip().lower() != head_sha
+                    or str(lh.get("ref") or "").strip() != snapshot.head_ref.strip()
+                    or str(lb.get("ref") or "").strip() != snapshot.base_ref
+                    or (bool(snapshot.base_sha) and str(lb.get("sha") or "").strip().lower() != snapshot.base_sha))
+
+        def _plan_for(pr_obj: Mapping[str, Any] | None, *, require_live_default: bool = False) -> steward.StewardBranchUpdatePlan:
+            if not isinstance(pr_obj, Mapping):
+                return steward.StewardBranchUpdatePlan(False, "pr_not_open")
+            lh = pr_obj.get("head") if isinstance(pr_obj.get("head"), Mapping) else {}
+            lb = pr_obj.get("base") if isinstance(pr_obj.get("base"), Mapping) else {}
+            lb_repo = lb.get("repo") if isinstance(lb.get("repo"), Mapping) else {}
+            lsha, lhref, lbref = str(lh.get("sha") or "").strip().lower(), str(lh.get("ref") or "").strip(), str(lb.get("ref") or "").strip()
+            live_def = str(lb_repo.get("default_branch") or "").strip()
+            live_priv = lb_repo.get("private") if isinstance(lb_repo.get("private"), bool) else None
+            snap_def = str(snapshot.default_branch or "").strip()
+            exp_def = live_def if require_live_default else (live_def or snap_def)
+            live_tag = self._branch_tag(exp_def) if exp_def else ""
+            def_ok = bool(exp_def) and (not require_live_default or not snap_def or live_def == snap_def)
+            base_sha_ok = not snapshot.base_sha or str(lb.get("sha") or "").strip().lower() == snapshot.base_sha
+            safe_refs = def_ok and bool(lhref and lbref) and lhref == snapshot.head_ref.strip() and lbref == snapshot.base_ref and lbref == exp_def and base_sha_ok and lhref != lbref and lhref not in {live_def, snap_def}
+            return steward.plan_behind_base_update(
+                enabled=_policy_current(expected_branch_tag=live_tag, live_def=exp_def, live_private=live_priv), repo_mode=repo_mode,
+                is_open=(snapshot.state == "open" and str(pr_obj.get("state") or "").lower() == "open" and not bool(pr_obj.get("merged_at")) and lsha == head_sha and safe_refs),
+                is_draft=(snapshot.draft or pr_obj.get("draft") is not False), is_fork=_is_fork(pr_obj),
+                mergeable=pr_obj.get("mergeable"), mergeable_state=pr_obj.get("mergeable_state"),
+                head_sha=lsha, has_protected_paths=has_protected, recent_update_count=recent_count,
+            )
+
+        if head_sha in seen_shas or not _plan_for(confirmed_pr).should_update:
+            return "skipped"
+
+        def _release(sha_val: str) -> None:
+            try:
+                self._state_store.release_steward_branch_update(slug, pr_number, head_sha=sha_val)
+            except (GateStateStoreError, sqlite3.Error):
+                pass
+
+        try:
+            live_pr = self._client.get_pull_request(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)
+            if _pr_drifted(live_pr):
+                return "drifted"
+            live_plan = _plan_for(live_pr, require_live_default=True)
+            if live_plan.should_update and live_plan.expected_head_sha and self._state_store.try_reserve_steward_branch_update(slug, pr_number, head_sha=live_plan.expected_head_sha, max_updates=3, now=self._clock()):
+                update_attempted = False
+                try:
+                    tok = self._client.token_provider.mint_auto_merge_token(slug)
+                    live_comments = self._client.list_issue_comments(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)
+                    if _has_recorded_lineage(live_comments):
+                        _release(live_plan.expected_head_sha)
+                        return "drifted"
+                    post_pr = self._client.get_pull_request(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)
+                    if _pr_drifted(post_pr):
+                        _release(live_plan.expected_head_sha)
+                        return "drifted"
+                    post_plan = _plan_for(post_pr, require_live_default=True)
+                    if not (post_plan.should_update and post_plan.expected_head_sha == live_plan.expected_head_sha):
+                        _release(live_plan.expected_head_sha)
+                        return "skipped"
+                    update_attempted = True
+                    self._client.update_pr_branch(slug, pr_number, expected_head_sha=live_plan.expected_head_sha, token_override=tok)
+                    return "updated"
+                except (RateLimitExceededError, GitHubAppRateLimitError):
+                    _release(live_plan.expected_head_sha)
+                    raise
+                except GitHubAPIError as exc:
+                    if not update_attempted or exc.status == 429:
+                        _release(live_plan.expected_head_sha)
+                    elif exc.status not in {403, 404, 409, 422}:
+                        return "drifted"
+                    raise
+                except _FATAL_AUTH_ERRORS:
+                    if not update_attempted:
+                        _release(live_plan.expected_head_sha)
+                    raise
+                except (GitHubAppAuthError, PermissionProfileError, ValueError):
+                    if not update_attempted:
+                        _release(live_plan.expected_head_sha)
+                        raise
+                    return "drifted"
+        except _FATAL_AUTH_ERRORS:
+            raise
+        except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, GateStateStoreError, sqlite3.Error, ValueError) as exc:
+            LOGGER.warning("PR steward branch update skipped for %s#%d (%s)", slug, pr_number, type(exc).__name__)
+        return "skipped"
+
     def _summarize_snapshot_ci_for_steward(self, snapshot: PullRequestSnapshot) -> tuple[list[dict[str, str]], bool, bool]:
         """Summarize snapshot check runs and commit statuses with exact gate semantics."""
         slug, head_sha = snapshot.repo, snapshot.head_sha.lower()
@@ -4615,26 +4795,34 @@ class Reconciler:
                     with self._policy_lock:
                         if self._policy_generations.get(slug, 0) != snapshot_policy_gen:
                             return _HeadMoved(head_sha=expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
-                    profile = self._client.profile
+                    profile, branch_updated = self._client.profile, False
                     if (profile.name == "active_pr_ops" and profile.allows_pr_ops and repo_mode == "active"
                             and self._client.token_provider.config.profile.name == profile.name
                             and publish_context == GATE_STATUS_CONTEXT and not self._client.token_provider.is_halted_for(repo=slug)):
-                        size_exceeded = "pr_size_exceeded" in verdict.reasons or (
-                            (sv := _pr_size_guardrail(snapshot, slug.split("/", 1)[0] if "/" in slug else "")) is not None
-                            and "pr_size_exceeded" in sv.reasons
-                        )
-                        graduated = "p2_round_limit_graduated" in verdict.reasons or (bool(grad_written) and verdict.state == "pending" and verdict.reasons == ("p2_cap_followup_logging_required",))
-                        ops_res = self._reconcile_active_pr_ops(snapshot, confirmed_pr, source=source, delivery_id=delivery_id,
-                            skip_audit_dispatch=size_exceeded or graduated, skip_fix_round_dispatch=graduated,
-                            event_action="poll" if pass_count > 1 else event_action, previous_head_sha="" if pass_count > 1 else previous_head_sha,
-                            base_ref_changed=False if pass_count > 1 else base_ref_changed, label_name="" if pass_count > 1 else label_name)
-                        res_labels, res_builder = ops_res if isinstance(ops_res, tuple) and len(ops_res) == 2 else (snapshot.labels, "")
-                        self._reconcile_pr_steward_ci_comments(
-                            snapshot, confirmed_pr, repo_mode=repo_mode, publish_context=publish_context,
-                            snapshot_policy_gen=snapshot_policy_gen, resolved_labels=res_labels, resolved_builder=res_builder,
-                            snapshot_started_at=snapshot_started_at,
-                        )
-                    auto_merged = self._maybe_auto_merge_pr(
+                        steward_upd = self._reconcile_pr_steward_branch_update(snapshot, confirmed_pr, repo_mode=repo_mode, publish_context=publish_context, snapshot_policy_gen=snapshot_policy_gen)
+                        with self._policy_lock:
+                            if self._policy_generations.get(slug, 0) != snapshot_policy_gen:
+                                return _HeadMoved(head_sha=expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
+                        if steward_upd == "drifted":
+                            return _HeadMoved(head_sha=expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
+                        branch_updated = steward_upd == "updated"
+                        if not branch_updated:
+                            size_exceeded = "pr_size_exceeded" in verdict.reasons or (
+                                (sv := _pr_size_guardrail(snapshot, slug.split("/", 1)[0] if "/" in slug else "")) is not None
+                                and "pr_size_exceeded" in sv.reasons
+                            )
+                            graduated = "p2_round_limit_graduated" in verdict.reasons or (bool(grad_written) and verdict.state == "pending" and verdict.reasons == ("p2_cap_followup_logging_required",))
+                            ops_res = self._reconcile_active_pr_ops(snapshot, confirmed_pr, source=source, delivery_id=delivery_id,
+                                skip_audit_dispatch=size_exceeded or graduated, skip_fix_round_dispatch=graduated,
+                                event_action="poll" if pass_count > 1 else event_action, previous_head_sha="" if pass_count > 1 else previous_head_sha,
+                                base_ref_changed=False if pass_count > 1 else base_ref_changed, label_name="" if pass_count > 1 else label_name)
+                            res_labels, res_builder = ops_res if isinstance(ops_res, tuple) and len(ops_res) == 2 else (snapshot.labels, "")
+                            self._reconcile_pr_steward_ci_comments(
+                                snapshot, confirmed_pr, repo_mode=repo_mode, publish_context=publish_context,
+                                snapshot_policy_gen=snapshot_policy_gen, resolved_labels=res_labels, resolved_builder=res_builder,
+                                snapshot_started_at=snapshot_started_at,
+                            )
+                    auto_merged = False if branch_updated else self._maybe_auto_merge_pr(
                         snapshot, confirmed_pr, effective_verdict=effective_verdict, publish_result=pub,
                         repo_mode=repo_mode, publish_context=publish_context, snapshot_policy_gen=snapshot_policy_gen,
                     )
