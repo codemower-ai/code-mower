@@ -142,7 +142,7 @@ def _target_remote_for_ref(repo_root: Path, base_ref: str | None, runner: GitRun
         return ("origin" if remotes == ("origin",) else None), True
     full_ref: str | None = base_ref if base_ref.startswith("refs/") else None
     if full_ref is None and is_safe_branch_ref(base_ref):
-        cands = (f"refs/heads/{base_ref}", f"refs/remotes/{base_ref}", f"refs/tags/{base_ref}")
+        cands = (f"refs/heads/{base_ref}", f"refs/remotes/{base_ref}", f"refs/remotes/{base_ref}/HEAD", f"refs/tags/{base_ref}")
         ref_proc = runner(repo_root, ("for-each-ref", "--format=%(refname)", *cands))
         if ref_proc.returncode != 0:
             return None, True
@@ -152,7 +152,8 @@ def _target_remote_for_ref(repo_root: Path, base_ref: str | None, runner: GitRun
         full_ref = next(iter(found), None)
     if full_ref and full_ref.startswith("refs/remotes/"):
         rest = full_ref[len("refs/remotes/") :]
-        return next((r for r in sorted(remotes, key=len, reverse=True) if rest.startswith(f"{r}/")), None), True
+        matches = [r for r in remotes if rest.startswith(f"{r}/")]
+        return (matches[0] if len(matches) == 1 else None), True
     if full_ref and full_ref.startswith("refs/heads/") and is_safe_branch_ref(branch := full_ref[len("refs/heads/") :]):
         cfg = runner(repo_root, ("config", "--get", f"branch.{branch}.remote"))
         if cfg.returncode != 1:
