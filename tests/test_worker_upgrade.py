@@ -65,6 +65,15 @@ class WorkerUpgradeTests(unittest.TestCase):
 
         _, err_dr = worker_upgrade.preflight_worker_host(ssh_host=None, cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="mac-1", target_version="3.2.0", worker_status_fn=lambda **_kw: _host_ok(), status_fn=lambda *_a, **_kw: _status_snap([], draining=[{"worker_id": "*", "reason": "ops", "requested_by": "alice", "requested_at": 5.0, "drain_id": OTHER_DRAIN_ID}], global_draining=True))
         self.assertIn("already active", err_dr or "")
+        # Unregistered worker fails closed in preflight; SSH subprocess receives sanitized env without worker token.
+        _, err_unreg = worker_upgrade.preflight_worker_host(ssh_host=None, cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="mac-1", target_version="3.2.0", worker_status_fn=lambda **_kw: _host_ok(), status_fn=lambda *_a, **_kw: _status_snap([_wrow("other-1", "3.1.0", 50.0)]))
+        self.assertIn("not registered", err_unreg or "")
+        ssh_envs: list[dict[str, str]] = []
+        def _fake_ssh(cmd: list[str], **kw: Any) -> Any:
+            ssh_envs.append(dict(kw.get("env") or {}))
+            return mock.Mock(returncode=0, stdout=json.dumps({"action": "service.status", **_host_ok()}), stderr="")
+        wid_ssh, err_ssh = worker_upgrade.preflight_worker_host(ssh_host="mac-mini.local", cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.2.0", run=_fake_ssh, env={"PATH": "/usr/bin", worker.WORKER_TOKEN_ENV_KEY: SECRET_TOKEN}, home=self.tmp)
+        self.assertEqual((wid_ssh, err_ssh, worker.WORKER_TOKEN_ENV_KEY in ssh_envs[0]), ("mac-1", None, False))
         # Remote SSH workers must reject both HTTP and HTTPS loopback control-plane URLs.
         for loop_url in ("http://127.0.0.1:8080", "https://127.0.0.1:8443", "https://localhost:8443", "https://127.1:8443", "https://2130706433:8443", "https://[::ffff:127.0.0.1]:8443", "https://[::1]:8443"):
             _, err_loop = worker_upgrade.preflight_worker_host(ssh_host="mac-mini.local", cp_url=loop_url, token=SECRET_TOKEN, worker_id="*", target_version="3.2.0", allow_insecure_localhost=True, worker_status_fn=lambda _u=loop_url, **_kw: _host_ok(url=_u))
@@ -134,6 +143,11 @@ class WorkerUpgradeTests(unittest.TestCase):
             self.assertEqual((res_bu["ok"], exp_u in res_bu["error"], res_bu["resume"]["ok"]), (False, True, True))
 
     def test_revalidation_failure_aborts_before_update_and_cas_resume_handles_conflicts_and_interrupts(self) -> None:
+        # Unregistered targeted worker in /worker/status aborts BEFORE update and releases drain via CAS.
+        sr_nr, nr_res = [""], []
+        res_nr = worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", worker_status_fn=lambda **_kw: _host_ok(), drain_fn=lambda *_a, **kw: (sr_nr.__setitem__(0, kw["reason"]), _dres("*", kw["reason"]))[1], status_fn=lambda *_a, **_kw: _status_snap([_wrow("other-1", "3.1.0", 100.0, draining=True, drained=True)], draining=[{"worker_id": "*", "reason": sr_nr[0], "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": DRAIN_ID}], global_draining=True), worker_update_fn=lambda **_kw: self.fail("must not update unregistered worker"), resume_fn=lambda *_a, **kw: (nr_res.append(kw["expected_drain_token"]), {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0})[1])
+        self.assertEqual((res_nr["ok"], "not registered" in res_nr["error"], nr_res), (False, True, [DRAIN_TOKEN]))
+
         res_lost = worker_upgrade.upgrade_worker_safely(
             cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0",
             worker_status_fn=lambda **_kw: _host_ok(),
