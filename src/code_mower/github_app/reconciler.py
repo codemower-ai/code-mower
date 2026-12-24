@@ -3138,6 +3138,8 @@ class Reconciler:
         self,
         slug: str,
         pr_payload: Mapping[str, Any],
+        *,
+        resolved_policy_out: list[policy_parity.RepoPolicy | None] | None = None,
     ) -> PullRequestSnapshot:
         pr_number = int(pr_payload["number"])
         head_obj = pr_payload.get("head") or {}
@@ -3415,6 +3417,7 @@ class Reconciler:
 
         base_sha = str(base_obj.get("sha") or "").strip().lower()
         repo_policy = self._resolve_repo_policy(slug, default_branch, repo_private=repo_private)
+        if resolved_policy_out is not None: resolved_policy_out[:] = [repo_policy]  # noqa: E701
         eff_owners = policy_parity.merge_decision_authorities(self._owner_logins, repo_policy.owner_logins if repo_policy is not None else ())
         eff_auth = self._decision_authorities if self._decision_authorities_override else (policy_parity.merge_decision_authorities(policy_parity.cm_decisions.decision_authorities_from_env(raw_ov)) if (raw_ov := os.environ.get("CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE", "").strip()) else policy_parity.merge_decision_authorities(repo_policy.decision_authorities if repo_policy is not None else (), self._decision_authorities, eff_owners))
         base_touched, hist_wf_runs = (None if (changed_files is None or changed_files_incomplete) else frozenset(p.strip().lower() for e in changed_files for p in ((e.filename, e.previous_filename) if e.previous_filename else (e.filename,)) if p.strip())), {}
@@ -4104,10 +4107,11 @@ class Reconciler:
                         return _HeadMoved(head_sha=fresh_head, repo_id=fresh_repo_id)
 
                     override_recheck_failed = False
+                    resolved_policy: list[policy_parity.RepoPolicy | None] = []
                     with self._policy_lock:
                         snapshot_policy_gen = self._policy_generations.get(slug, 0)
                     try:
-                        snapshot = self._build_snapshot(slug, fresh_pr)
+                        snapshot = self._build_snapshot(slug, fresh_pr, resolved_policy_out=resolved_policy)
                         last_policy[0] = snapshot.repo_policy
                         publish_context = None if effective_dry_run else self._effective_publish_context(slug, self.publish_context_for_repo(slug), snapshot.repo_policy)
                         # Revalidate PR state and head.sha AFTER collecting checks, statuses,
@@ -4134,7 +4138,8 @@ class Reconciler:
                         raise
                     except (GitHubAPIError, GitHubAppAuthError) as exc:
                         if not effective_dry_run:
-                            publish_context = self._effective_publish_context(slug, self.publish_context_for_repo(slug), self.get_repo_policy(slug))
+                            err_policy = resolved_policy[0] if resolved_policy else self.get_repo_policy(slug)
+                            publish_context = self._effective_publish_context(slug, self.publish_context_for_repo(slug), err_policy)
                         # Fail closed: invalidate any stale code-mower/gate 'success' standing
                         # on expected_lock_head before returning status="error".
                         err_label = _transient_error_label(exc)

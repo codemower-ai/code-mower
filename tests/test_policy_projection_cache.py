@@ -5,7 +5,7 @@ import unittest
 from unittest import mock
 
 from code_mower.github_app import GATE_STATUS_CONTEXT, GitHubAPIError, Reconciler, policy_parity, worker_api
-from code_mower.github_app.state_store import GateStateStore
+from code_mower.github_app.state_store import GateStateStore, GateStateStoreError
 from tests.test_github_app_policy_auto_read import BLOB_1, POLICY_V1, POLICY_V2_A, REPO, SHA_A, _AutoReadServer, _make_client
 
 POLICY_WITH_FINDINGS = POLICY_V2_A + "publication:\n  include_structured_findings: true\n"
@@ -91,6 +91,24 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
                 rec_mid._owner_logins = ("repo-owner",)
                 res_mid = rec_mid.reconcile_pr(REPO, 9)
             self.assertEqual((res_mid.status, len(server.posted_statuses)), ("error", 1))
+            # Snapshot recheck and mid-snapshot errors after resolving gate_publisher=github_actions (unpersisted) must preserve publisher guard.
+            server.posted_statuses.clear()
+            server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_GH_ACTIONS, sha=BLOB_1)
+            store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_V2_A), updated_by=v1_actor, now=server.clock())
+            rec_recheck = Reconciler(cli, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=3600.0)
+            orig_get_pr, pr_calls = cli.get_pull_request, [0]
+            def _fail_recheck(r: str, n: int) -> dict[str, object] | None:
+                pr_calls[0] += 1
+                if pr_calls[0] == 3:
+                    raise GitHubAPIError(503, "GET", f"/repos/{r}/pulls/{n}", "down")
+                return orig_get_pr(r, n)
+            with mock.patch.object(store, "upsert_repo_policy", side_effect=GateStateStoreError("busy")), mock.patch.object(cli, "get_pull_request", side_effect=_fail_recheck):
+                res_recheck = rec_recheck.reconcile_pr(REPO, 9)
+            rec_mid_unpersisted = Reconciler(cli, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=3600.0)
+            rec_mid_unpersisted._owner_logins = ("repo-owner",)
+            with mock.patch.object(store, "upsert_repo_policy", side_effect=GateStateStoreError("busy")), mock.patch.object(cli, "list_pull_reviews", side_effect=GitHubAPIError(503, "GET", "/reviews", "down")):
+                res_mid_unpersisted = rec_mid_unpersisted.reconcile_pr(REPO, 9)
+            self.assertEqual((res_recheck.status, res_recheck.publish_result, res_mid_unpersisted.status, res_mid_unpersisted.publish_result, server.posted_statuses), ("error", None, "error", None, []))
             server.content_calls.clear()
             server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_WITH_FINDINGS, sha=BLOB_1)
             store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_GH_ACTIONS), updated_by=v1_actor, now=server.clock())
