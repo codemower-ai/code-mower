@@ -1,6 +1,7 @@
 """Fail-closed worker host preflight and post-upgrade convergence checks."""
 from __future__ import annotations
 
+import hashlib
 import http.client
 import ipaddress
 import math
@@ -607,21 +608,30 @@ def _acquire_verified_drain(
     acquired_marker: tuple[str, str, str, float] | None = None
     callback_conflict = False
 
-    def _extract_owned_marker(resp: Any) -> tuple[str, str, str, float] | None:
-        if not isinstance(resp, Mapping) or resp.get("worker_id") != wid or resp.get("reason") != drain_reason or resp.get("requested_by") != clean_requested_by:
+    def _extract_owned_marker(resp: Any) -> tuple[tuple[str, str, str, float], str] | None:
+        if not isinstance(resp, Mapping) or resp.get("ok") is not True or resp.get("draining") is not True:
+            return None
+        in_fl = worker_drain._non_neg_int(resp.get("in_flight_jobs"))
+        if in_fl is None or type(resp.get("drained")) is not bool or resp["drained"] != (in_fl == 0):
+            return None
+        if resp.get("worker_id") != wid or resp.get("reason") != drain_reason or resp.get("requested_by") != clean_requested_by:
             return None
         req_at, own_err = _validate_drain_ownership(resp, wid)
-        if own_err is not None or req_at is None:
+        valid_tok = _validate_token_opt(resp.get("drain_token"))
+        if own_err is not None or req_at is None or valid_tok is None:
             return None
-        return str(resp["drain_id"]), drain_reason, clean_requested_by, req_at
+        drain_id = str(resp["drain_id"])
+        if hashlib.sha256(valid_tok.encode("ascii")).hexdigest()[:16] != drain_id:
+            return None
+        return (drain_id, drain_reason, clean_requested_by, req_at), valid_tok
 
     def _record_tok(resp: Mapping[str, Any]) -> None:
         nonlocal acquired_marker, callback_conflict
-        marker = _extract_owned_marker(resp)
-        valid_tok = _validate_token_opt(resp.get("drain_token")) if isinstance(resp, Mapping) else None
-        if marker is None or valid_tok is None:
+        parsed_own = _extract_owned_marker(resp)
+        if parsed_own is None:
             callback_conflict = True
             return
+        marker, valid_tok = parsed_own
         if session.drain_token is None:
             session.drain_token = valid_tok
             acquired_marker = marker
@@ -644,12 +654,12 @@ def _acquire_verified_drain(
         else:
             d_kw: dict[str, Any] = {"worker_id": wid, "reason": drain_reason, "requested_by": clean_requested_by, "if_not_draining": True, "wait": True, "timeout_seconds": rem_acq, "allow_insecure_localhost": eff_allow_loc, "on_acquired": _record_tok}
             d_res = drain_fn(norm_cp_url, clean_tok, **d_kw)
-        resp_marker = _extract_owned_marker(d_res)
-        resp_tok = _validate_token_opt(d_res.get("drain_token")) if isinstance(d_res, Mapping) else None
+        parsed_resp = _extract_owned_marker(d_res)
+        resp_marker, resp_tok = parsed_resp if parsed_resp is not None else (None, None)
         if not callback_conflict and session.drain_token is None and resp_marker is not None and resp_tok is not None:
             session.drain_token = resp_tok
             acquired_marker = resp_marker
-        if callback_conflict or not isinstance(d_res, Mapping) or d_res.get("ok") is not True or d_res.get("draining") is not True or (not use_default and d_res.get("drained") is not True) or resp_marker is None or resp_tok is None or session.drain_token is None or resp_tok != session.drain_token or (acquired_marker is not None and resp_marker != acquired_marker):
+        if callback_conflict or not isinstance(d_res, Mapping) or (not use_default and d_res.get("drained") is not True) or resp_marker is None or resp_tok is None or session.drain_token is None or resp_tok != session.drain_token or (acquired_marker is not None and resp_marker != acquired_marker):
             raise worker_drain.WorkerDrainError("worker drain did not complete cleanly")
         if float(monotonic()) >= eff_deadline:
             raise worker_drain.WorkerDrainError(f"drain_timeout ({valid_drain_timeout:g}s) exceeded during drain acquisition")
@@ -658,7 +668,8 @@ def _acquire_verified_drain(
     except worker_drain.WorkerDrainConflictError as exc:
         if session.drain_token is None:
             session.drain_attempted = False
-        session.error = f"drain: {_scrub(str(exc), clean_tok, env_token, session.drain_token)}"
+        raw_et = getattr(exc, "drain_token", None)
+        session.error = f"drain: {_scrub(str(exc), clean_tok, env_token, session.drain_token, raw_et if isinstance(raw_et, str) else None)}"
         return session
     except (worker_drain.WorkerDrainError, ValueError, OSError, runners.RunnerError) as exc:
         raw_et = getattr(exc, "drain_token", None)
@@ -694,7 +705,9 @@ def _acquire_verified_drain(
         st = observer.fetch_status(url, tok, **kw)
         assert session.drain_resp is not None
         parsed = worker_drain._parse_status_snapshot(st) if isinstance(st, Mapping) else None
-        if parsed is not None and (wid not in parsed[0] or not worker_drain._marker_matches(parsed[0][wid], session.drain_resp)):
+        if parsed is None:
+            raise worker_drain.WorkerDrainError("control-plane /worker/status returned invalid payload during post-drain host check")
+        if wid not in parsed[0] or not worker_drain._marker_matches(parsed[0][wid], session.drain_resp):
             session.drain_lost = True
         return st
 

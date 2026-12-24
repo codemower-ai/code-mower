@@ -1,6 +1,7 @@
 """Offline unit tests for `code_mower.worker_upgrade` preflight and convergence checks."""
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import tempfile
@@ -376,7 +377,9 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         self.assertEqual((seen_kw[0]["timeout_seconds"], seen_kw[0]["_deadline"], obs_dl.seen["mac-1"]), (4.0, 14.0, 120.0))
 
     def test_acquire_verified_drain_validation_token_preservation_and_regressions(self) -> None:
-        tok, did, reason = f"drain-test-tok-{'0' * 16}", "1111222233334444", "fleet upgrade to 3.2.0 [deadbeef]"
+        tok = f"drain-test-tok-{'0' * 16}"
+        did = hashlib.sha256(tok.encode("ascii")).hexdigest()[:16]
+        reason = "fleet upgrade to 3.2.0 [deadbeef]"
         d_ok = {"ok": True, "worker_id": "*", "draining": True, "drained": True, "in_flight_jobs": 0, "reason": reason, "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": did, "drain_token": tok}
         d_mk = [{"worker_id": "*", "reason": reason, "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": did}]
 
@@ -402,6 +405,8 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
             self.assertEqual((s_mis.drain_token, "did not complete cleanly" in str(s_mis.error)), (tok, True))
         s_bad_oa, _ = _run_acq(drain_fn=lambda *_a, **kw: (kw["on_acquired"]({**d_ok, "requested_by": "other"}), d_ok)[1])
         self.assertEqual((s_bad_oa.drain_token, "did not complete cleanly" in str(s_bad_oa.error)), (None, True))
+        s_fail_ok, _ = _run_acq(drain_fn=lambda *_a, **kw: (kw["on_acquired"]({**d_ok, "ok": False}), {**d_ok, "ok": False})[1])
+        self.assertEqual((s_fail_ok.drain_token, "did not complete cleanly" in str(s_fail_ok.error)), (None, True))
         s_dup_oa, _ = _run_acq(drain_fn=lambda *_a, **kw: (kw["on_acquired"](d_ok), kw["on_acquired"]({**d_ok, "drain_id": "fedcba9876543210"}), d_ok)[2])
         self.assertEqual((s_dup_oa.drain_token, "did not complete cleanly" in str(s_dup_oa.error)), (tok, True))
         s_unver_exc, _ = _run_acq(drain_fn=lambda *_a, **_k: (_ for _ in ()).throw(worker_drain.WorkerDrainError("timed out", drain_token=tok)))
@@ -441,6 +446,12 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
             status_fn=lambda *_a, **_k: (lost_p.__setitem__(0, lost_p[0] + 1), _status_snap([_wrow("mac-1", "3.1.0", 100.0, draining=True, drained=True)], draining=d_mk, global_draining=True) if lost_p[0] == 1 else _status_snap([_wrow("mac-1", "3.1.0", 105.0), _wrow("mac-rotated", "3.1.0", 105.0)]))[1],
         )
         self.assertEqual((s_lost_post.drain_lost, "cleared or replaced during post-drain host check" in str(s_lost_post.error)), (True, True))
+        bad_p = [0]
+        s_bad_post, _ = _run_acq(
+            drain_fn=lambda *_a, **_k: d_ok,
+            status_fn=lambda *_a, **_k: (bad_p.__setitem__(0, bad_p[0] + 1), _status_snap([_wrow("mac-1", "3.1.0", 100.0, draining=True, drained=True)], draining=d_mk, global_draining=True) if bad_p[0] == 1 else {"schema": "wrong.v1", "workers": [_wrow("mac-1", "3.1.0", 105.0)]})[1],
+        )
+        self.assertEqual((s_bad_post.drain_lost, "invalid payload during post-drain host check" in str(s_bad_post.error)), (False, True))
 
 
 if __name__ == "__main__":
