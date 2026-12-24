@@ -78,9 +78,9 @@ class PrStewardCiCommentsTests(unittest.TestCase):
             srv.setup_pr(11, head_sha=SHA_B, checks=[{"name": "ci/unit", "head_sha": SHA_B, "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}}])
             rec.reconcile_pr(REPO, 11)
             self.assertEqual((len(srv.posted_comments), len(srv.patched_comments), "CI Green" in srv.patched_comments[-1][1]), (1, 1, True))
-            pol_alias = policy_parity.RepoPolicy(steward_surface_ci_failures=True, pr_ops_config={"lanes": {"codex": {"author_lane": "codex"}}, "builder_identity": {"labels": {"builder:custom-bot": "cursor"}, "fix_round_mentions": {"cursor": "@cursor"}}})
-            srv.setup_pr(20, head_sha=SHA_A, labels=("builder:custom-bot",), checks=FAIL_A)
-            srv.prs[(REPO, 20)]["head"]["ref"] = "feat/custom-bot"
+            pol_alias = policy_parity.RepoPolicy(steward_surface_ci_failures=True, pr_ops_config={"lanes": {"codex": {"author_lane": "codex"}}, "builder_identity": {"labels": {"builder:custom-bot": "cursor"}, "fix_round_mentions": {"cursor": "@cursor", "codex": "@codex"}}})
+            srv.setup_pr(20, head_sha=SHA_A, labels=("builder:cursor",), checks=FAIL_A)
+            srv.prs[(REPO, 20)]["head"]["ref"] = "feat/label-only-with-lanes"
             Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol_alias}, state_store=store).reconcile_pr(REPO, 20, event_action="edited")
             self.assertEqual((len(srv.posted_comments), srv.posted_comments[-1][0], "@cursor" in srv.posted_comments[-1][1]), (2, f"/repos/{REPO}/issues/20/comments", True))
             pol_conflict = policy_parity.RepoPolicy(steward_surface_ci_failures=True, pr_ops_config={"builder_identity": {"fix_round_mentions": {"claude": "@claude-a", "claude_audit": "@claude-b"}}})
@@ -89,8 +89,8 @@ class PrStewardCiCommentsTests(unittest.TestCase):
             self.assertEqual((len(srv.posted_comments), "@claude" in srv.posted_comments[-1][1]), (3, False))
             srv.setup_pr(22, head_sha=SHA_A, checks=FAIL_A)
             srv.commit_messages[22] = "feat: x\n\nCODE_MOWER_BUILDER:codex"
-            rec.reconcile_pr(REPO, 22)
-            self.assertEqual((len(srv.posted_comments), "@cursor" in srv.posted_comments[-1][1]), (4, False))
+            Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol_alias}, state_store=store).reconcile_pr(REPO, 22, event_action="edited")
+            self.assertEqual((len(srv.posted_comments), "@codex" in srv.posted_comments[-1][1], "@cursor" in srv.posted_comments[-1][1]), (4, True, False))
             srv.setup_pr(24, head_sha=SHA_A, labels=(), checks=FAIL_A)
             srv.commit_messages[24] = "feat: y\n\nCODE_MOWER_BUILDER:cursor"
             rec.reconcile_pr(REPO, 24)

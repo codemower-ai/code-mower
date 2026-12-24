@@ -3666,7 +3666,7 @@ class Reconciler:
                     chk = pr_ops_parity.plan_pr_ops(event_action="poll", app_bot_login=snapshot.app_bot_login, **plan_kw)
                 except (ValueError, KeyError, TypeError, pr_ops_parity.lineage_core.ContractError):
                     return tuple(labels), None
-                return (tuple(labels), chk.current_writer or None) if chk.status == "ok" else (tuple(labels), None)
+                return (tuple(labels), chk.current_writer or "") if chk.status == "ok" else (tuple(labels), None)
             return tuple(labels), None
         if not skip_fix_round_dispatch:
             for lane in lanes:
@@ -3677,7 +3677,7 @@ class Reconciler:
                         client.post_managed_issue_comment(slug, number, fix.comment_body)
 
         if self._audit_dispatcher is None or skip_audit_dispatch:
-            return tuple(labels), ((plan.current_writer or None) if plan is not None else "")
+            return tuple(labels), (plan.current_writer if plan is not None else "")
         excluded = set(_builder_vendors(tuple(labels)))
         if plan is not None:
             excluded.update(plan.contributors, (plan.current_writer,))
@@ -3699,7 +3699,7 @@ class Reconciler:
                 raise TaskDispatchError(f"audit dispatch failed for {req.lane}: {type(exc).__name__}") from exc
             if not receipt.accepted and receipt.mode != "deduped":
                 raise TaskDispatchError(f"audit dispatch rejected for {req.lane}")
-        return tuple(labels), ((plan.current_writer or None) if plan is not None else "")
+        return tuple(labels), (plan.current_writer if plan is not None else "")
 
     def _summarize_snapshot_ci_for_steward(self, snapshot: PullRequestSnapshot) -> tuple[list[dict[str, str]], bool, bool]:
         """Summarize snapshot check runs and commit statuses with exact gate semantics."""
@@ -3834,11 +3834,9 @@ class Reconciler:
             raw_m = ident.get("fix_round_mentions") if isinstance(ident.get("fix_round_mentions"), Mapping) else None
             if resolved_builder is None or not isinstance(raw_m, Mapping):
                 return None
-            present_l = {str(lbl).strip().lower() for lbl in eff_labels}
-            unmapped = tuple(lbl for lbl in eff_labels if str(lbl).strip().lower() not in mapped_keys)
-            label_cands = [str(v).strip().lower() for k, v in cfg_lbls.items() if isinstance(k, str) and isinstance(v, str) and k.strip().lower() in present_l] + list(_builder_vendors(unmapped))
-            raw_cands = ([resolved_builder.strip().lower()] if resolved_builder.strip() else []) + label_cands
-            if not resolved_builder.strip():
+            if resolved_builder.strip():
+                raw_cands = [resolved_builder.strip().lower()]
+            else:
                 try:
                     commits = self._client.list_pull_commits(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)
                     if (confirmed_pr.get("commits", len(commits)) != len(commits) or (commits and str(commits[-1].get("sha") or "").lower() != head_sha)
@@ -3857,12 +3855,11 @@ class Reconciler:
                 if lin.status != "ready":
                     return None
                 if lin.current_writer:
-                    known = {vendor_families.canonicalize_lane_alias(c.strip().lower()) for c in (lin.current_writer, *lin.contributors) if isinstance(c, str) and c.strip()}
-                    if any(vendor_families.canonicalize_lane_alias(c) not in known for c in label_cands if c):
-                        return None
                     raw_cands = [lin.current_writer.strip().lower()]
                 else:
-                    raw_cands.extend(c.strip().lower() for c in lin.contributors if isinstance(c, str) and c.strip())
+                    present_l = {str(lbl).strip().lower() for lbl in eff_labels}
+                    unmapped = tuple(lbl for lbl in eff_labels if str(lbl).strip().lower() not in mapped_keys)
+                    raw_cands = [str(v).strip().lower() for k, v in cfg_lbls.items() if isinstance(k, str) and isinstance(v, str) and k.strip().lower() in present_l] + list(_builder_vendors(unmapped)) + [c.strip().lower() for c in lin.contributors if isinstance(c, str) and c.strip()]
             canon_builders = {vendor_families.canonicalize_lane_alias(c) for c in raw_cands if c}
             if not (len(canon_builders) == 1 and "" not in canon_builders and "human" not in canon_builders):
                 return None
