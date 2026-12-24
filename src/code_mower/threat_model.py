@@ -102,7 +102,8 @@ def _resolve_exact_ref(repo_root: Path, full_ref: str, *, prefix: str, runner: G
 
 def resolve_default_branch_ref(
     repo_root: str | Path, *, verified_commit_sha: str | None = None, explicit_default_branch: str | None = None,
-    fallback_base_ref: str | None = None, allow_fallback_base_ref: bool = False, run_git: GitRunner | None = None,
+    fallback_base_ref: str | None = None, expected_fallback_sha: str | None = None,
+    allow_fallback_base_ref: bool = False, run_git: GitRunner | None = None,
 ) -> str | None:
     """Resolve the repository default branch to a verified 40-hex commit SHA, failing closed."""
     if not isinstance(repo_root, (str, os.PathLike)):
@@ -121,7 +122,9 @@ def resolve_default_branch_ref(
     if allow_fallback_base_ref and fallback_base_ref in _LOCAL_DEFAULT_REFS:
         origin_proc = runner(root, ("config", "--get", "remote.origin.url"))
         if origin_proc.returncode != 0 or not origin_proc.stdout.strip():
-            return _resolve_exact_ref(root, fallback_base_ref, prefix="refs/heads/", runner=runner)
+            sha = _resolve_exact_ref(root, fallback_base_ref, prefix="refs/heads/", runner=runner)
+            if sha is not None and (expected_fallback_sha is None or sha == expected_fallback_sha.strip().lower()):
+                return sha
     return None
 
 
@@ -139,7 +142,8 @@ def _ls_tree_single_entry(repo_root: Path, commit_sha: str, rel_path: str, runne
 
 def load_trusted_threat_model(
     repo_root: str | Path, *, verified_commit_sha: str | None = None, trusted_git_ref: str | None = None,
-    default_branch: str | None = None, allow_fallback_base_ref: bool = False, run_git: GitRunner | None = None,
+    default_branch: str | None = None, expected_fallback_sha: str | None = None,
+    allow_fallback_base_ref: bool = False, run_git: GitRunner | None = None,
 ) -> str | None:
     """Load `docs/SECURITY.md` strictly from the default-branch Git tree, failing closed."""
     if not isinstance(repo_root, (str, os.PathLike)):
@@ -147,7 +151,8 @@ def load_trusted_threat_model(
     root, runner = Path(repo_root), (_default_run_git if run_git is None else run_git)
     commit_sha = resolve_default_branch_ref(
         root, verified_commit_sha=verified_commit_sha, explicit_default_branch=default_branch,
-        fallback_base_ref=trusted_git_ref, allow_fallback_base_ref=allow_fallback_base_ref, run_git=runner,
+        fallback_base_ref=trusted_git_ref, expected_fallback_sha=expected_fallback_sha,
+        allow_fallback_base_ref=allow_fallback_base_ref, run_git=runner,
     )
     if commit_sha is None:
         return None

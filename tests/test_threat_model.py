@@ -147,11 +147,15 @@ class ThreatModelSurfaceWiringTests(unittest.TestCase):
     def test_preflight_exact_local_ref_and_default_branch_only(self) -> None:
         with _temp_repo(security_md=b"# Preflight Threat Model\n## Explicit Non-Goals\n- Workstation root.\n", set_origin_head=False) as (repo, _):
             _commit_branch(repo, "feat/work", {"app.py": "def run():\n    return 2\n", "docs/SECURITY.md": "# PR Weakened\n"})
-            prompt = preflight.build_preflight_prompt(preflight.collect_local_diff(repo, "main"), lane="claude", repo_root=repo)
+            diff = preflight.collect_local_diff(repo, "main")
+            prompt = preflight.build_preflight_prompt(diff, lane="claude", repo_root=repo)
             trusted_part = prompt.split("----- BEGIN UNTRUSTED DIFF", 1)[0]
             self.assertIn("BEGIN TRUSTED REPOSITORY THREAT MODEL", trusted_part)
             self.assertIn("Workstation root.", trusted_part)
             self.assertNotIn("PR Weakened", trusted_part)
+            # Local fallback must fail closed if refs/heads/main no longer matches diff.base_sha.
+            stale_diff = preflight.LocalDiff(base_ref="main", base_sha="0" * 40, head_sha=diff.head_sha, diff_text=diff.diff_text, files=1, insertions=1, deletions=1, diff_bytes=diff.diff_bytes)
+            self.assertNotIn("BEGIN TRUSTED REPOSITORY THREAT MODEL", preflight.build_preflight_prompt(stale_diff, lane="claude", repo_root=repo).split("----- BEGIN UNTRUSTED DIFF", 1)[0])
             _git(repo, "update-ref", "refs/tags/main", _git(repo, "rev-parse", "HEAD"))
             _git(repo, "branch", "-D", "main")
             tag_prompt = preflight.build_preflight_prompt(preflight.collect_local_diff(repo, "main"), lane="claude", repo_root=repo)
