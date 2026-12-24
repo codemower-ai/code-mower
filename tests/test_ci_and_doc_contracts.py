@@ -38,7 +38,8 @@ TOP_LEVEL_FLAGS = frozenset({"--version", "--help", "-h", "--help-all"})
 REMOVED_INIT_FLAGS = frozenset(
     {"--easy", "--thin", "--legacy-v1", "--interactive", "--with", "--graphify", "--add-repo"}
 )
-SHELL_FENCE_LANGS = frozenset({"bash", "sh"})
+SHELL_FENCE_LANGS = frozenset({"", "sh", "bash", "shell", "zsh", "console", "shell-session", "terminal"})
+SHELL_SEPARATORS = frozenset({"&&", "||", ";", "|", "&"})
 FENCE_RE = re.compile(r"^[ \t]*(```+|~~~+)[ \t]*([^\s`~]*)(.*)$")
 TABLE_CMD_RE = re.compile(r"^\|\s*`(code-mower(?:\s+[^`]+)?)`\s*\|")
 INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
@@ -78,7 +79,7 @@ def find_missing_test_modules(modules: Iterable[str], tests_dir: Path) -> list[s
 
 
 def _strip_shell_comment(line: str) -> str:
-    """Strip an unquoted shell comment starting at a word boundary before ``shlex.split``."""
+    """Strip an unquoted shell comment starting at a word boundary before ``shlex`` tokenization."""
     quote, escaped = None, False
     for idx, ch in enumerate(line):
         if escaped:
@@ -101,23 +102,36 @@ def _expand_choice_placeholders(line: str) -> list[str]:
     return [line[: match.start()] + alt + line[match.end() :] for alt in match.group(1).split("|")]
 
 
-def _extract_code_mower_tokens(line: str) -> list[str] | None:
-    """Parse a command line and normalize ``[$] [ENV=1 ...] [path/]code-mower ...`` invocations."""
+def _extract_code_mower_commands(line: str) -> list[list[str]]:
+    """Split shell pipelines/lists and normalize ``[$] [ENV=1 ...] [path/]code-mower`` commands."""
     cleaned = _strip_shell_comment(line.strip())
     if "code-mower" not in cleaned:
-        return None
+        return []
     if cleaned.startswith("$ "):
         cleaned = cleaned[2:].lstrip()
-    tokens = shlex.split(cleaned)
-    idx = 0
-    while idx < len(tokens) and ENV_ASSIGN_RE.match(tokens[idx]):
-        idx += 1
-    if idx >= len(tokens):
-        return None
-    executable = tokens[idx]
-    if executable == "code-mower" or executable.endswith("/code-mower"):
-        return ["code-mower", *tokens[idx + 1 :]]
-    return None
+    lexer = shlex.shlex(cleaned, posix=True, punctuation_chars=";&|")
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    segments: list[list[str]] = []
+    current: list[str] = []
+    for token in lexer:
+        if token in SHELL_SEPARATORS:
+            if current:
+                segments.append(current)
+                current = []
+        else:
+            current.append(token)
+    if current:
+        segments.append(current)
+
+    commands: list[list[str]] = []
+    for seg in segments:
+        idx = 0
+        while idx < len(seg) and ENV_ASSIGN_RE.match(seg[idx]):
+            idx += 1
+        if idx < len(seg) and (seg[idx] == "code-mower" or seg[idx].endswith("/code-mower")):
+            commands.append(["code-mower", *seg[idx + 1 :]])
+    return commands
 
 
 def extract_doc_cli_commands(markdown_text: str) -> list[list[str]]:
@@ -154,13 +168,13 @@ def extract_doc_cli_commands(markdown_text: str) -> list[list[str]]:
         for span in INLINE_CODE_RE.findall(raw):
             cand = span.strip()
             if cand != table_cmd and (cand == "code-mower init" or cand.startswith("code-mower init ")):
-                raw_lines.extend(_expand_choice_placeholders(cand))
+                raw_lines.append(cand)
     if fence_marker is not None:
         raise ValueError("unclosed fenced code block in Markdown document")
     commands: list[list[str]] = []
     for line in raw_lines:
-        if (tokens := _extract_code_mower_tokens(line)) is not None:
-            commands.append(tokens)
+        for expanded in _expand_choice_placeholders(line):
+            commands.extend(_extract_code_mower_commands(expanded))
     return commands
 
 
@@ -250,8 +264,9 @@ class CanonicalDocCLIContractTests(unittest.TestCase):
 
     def test_doc_contract_catches_removed_init_flags_inline_shell_forms_and_choices(self) -> None:
         synthetic = (
-            "Run `code-mower init --easy` or `code-mower init --preset <solo|bogus>`.\n```bash\n"
-            "# code-mower init --easy\n$ code-mower init --easy\nFOO=1 .venv/bin/code-mower init --thin\n"
+            "Run `code-mower init --easy` or `code-mower init --preset <solo|bogus>`.\n"
+            "```\ncd repo && code-mower init --easy\n```\n"
+            "```zsh\nFOO=1 .venv/bin/code-mower init --thin\n"
             "code-mower init \\\n  --preset team --unknown-flag\ncode-mower nonexistent-subcommand --json\n```\n"
         )
         commands = extract_doc_cli_commands(synthetic)
@@ -269,19 +284,21 @@ class CanonicalDocCLIContractTests(unittest.TestCase):
             self.assertIsNotNone(validate_cli_command(["code-mower", "init", "project-context", "--project-name", "X"]))
             self.assertFalse(target.exists())
 
-    def test_doc_contract_handles_comments_continuations_vars_hashes_and_unclosed_fences(self) -> None:
+    def test_doc_contract_handles_chaining_comments_continuations_vars_hashes_and_fences(self) -> None:
         valid = (
-            "Preview `code-mower init --preset <solo|team|regulated>` first.\n```sh\n"
-            "code-mower init \\\n  --preset team --apply --output-dir \"$OUT_DIR\" # don't overwrite\n"
-            "code-mower init --preset solo #preview\n"
+            "Preview `code-mower init --preset <solo|team|regulated>` first.\n```console\n"
+            "$ code-mower init \\\n  --preset team --apply --output-dir \"$OUT_DIR\" && code-mower smoke # don't fail\n"
+            "code-mower init --preset solo; code-mower doctor #preview\n"
             "code-mower plan from-github-issue owner/repo#123 --post\n"
             "code-mower plan from-issue --title \"#123\" # quoted hash stays\n```\n"
         )
         commands = extract_doc_cli_commands(valid)
-        self.assertEqual(len(commands), 7)
+        self.assertEqual(len(commands), 9)
         self.assertEqual([c[3] for c in commands[:3]], ["solo", "team", "regulated"])
-        self.assertIn("owner/repo#123", commands[5])
-        self.assertIn("#123", commands[6])
+        self.assertEqual(commands[4], ["code-mower", "smoke"])
+        self.assertEqual(commands[6], ["code-mower", "doctor"])
+        self.assertIn("owner/repo#123", commands[7])
+        self.assertIn("#123", commands[8])
         for cmd in commands:
             self.assertIsNone(validate_cli_command(cmd), msg=cmd)
         with self.assertRaises(ValueError):
