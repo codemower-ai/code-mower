@@ -726,8 +726,10 @@ class GateStateStore:
         with self._lock, self._write_tx() as conn:
             if clear_comment_id:
                 conn.execute(
-                    "UPDATE steward_ci_comment_claims SET comment_id=NULL, claim_token='', expires_at=0 WHERE repo=? AND pr_number=? AND claim_token=? AND expires_at > ? AND last_written_at <= claim_snapshot_ts",
-                    (slug, num, tok, ts),
+                    "UPDATE steward_ci_comment_claims SET "
+                    "comment_id=CASE WHEN expires_at > ? AND last_written_at <= claim_snapshot_ts THEN NULL ELSE comment_id END, "
+                    "claim_token='', expires_at=0 WHERE repo=? AND pr_number=? AND claim_token=?",
+                    (ts, slug, num, tok),
                 )
             elif wrote_comment:
                 conn.execute(
@@ -739,8 +741,10 @@ class GateStateStore:
                 )
             else:
                 conn.execute(
-                    "UPDATE steward_ci_comment_claims SET comment_id=COALESCE(?, comment_id), claim_token='', expires_at=0 WHERE repo=? AND pr_number=? AND claim_token=? AND expires_at > ? AND last_written_at <= claim_snapshot_ts",
-                    (cid, slug, num, tok, ts),
+                    "UPDATE steward_ci_comment_claims SET "
+                    "comment_id=CASE WHEN expires_at > ? AND last_written_at <= claim_snapshot_ts THEN COALESCE(?, comment_id) ELSE comment_id END, "
+                    "claim_token='', expires_at=0 WHERE repo=? AND pr_number=? AND claim_token=?",
+                    (ts, cid, slug, num, tok),
                 )
 
     def record_steward_ci_observed(self, repo: str, pr_number: int, *, observed_at: float) -> None:
@@ -748,7 +752,6 @@ class GateStateStore:
         with self._lock, self._write_tx() as conn:
             conn.execute(
                 "INSERT INTO steward_ci_comment_claims (repo, pr_number, claim_token, comment_id, expires_at, last_written_at, claim_snapshot_ts) VALUES (?, ?, '', NULL, 0, ?, 0) "
-                "ON CONFLICT(repo, pr_number) DO UPDATE SET last_written_at=MAX(last_written_at, excluded.last_written_at), "
-                "expires_at=CASE WHEN excluded.last_written_at > steward_ci_comment_claims.claim_snapshot_ts THEN 0 ELSE steward_ci_comment_claims.expires_at END",
+                "ON CONFLICT(repo, pr_number) DO UPDATE SET last_written_at=MAX(last_written_at, excluded.last_written_at)",
                 (slug, num, ts),
             )

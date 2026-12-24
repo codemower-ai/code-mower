@@ -59,16 +59,22 @@ class PrStewardStoreAndClientTests(unittest.TestCase):
             # An even older observation does not disrupt the in-flight claim.
             store.record_steward_ci_observed(REPO, 9, observed_at=1999.0)
             self.assertTrue(store.verify_steward_ci_comment_claim(REPO, 9, tok_old or "", now=2003.0))
-            # A newer observation invalidates the in-flight older claim and unblocks newer claims immediately.
+            # A newer observation invalidates verify() while preserving the active lease so an in-flight POST cannot race with a duplicate claim!
             store.record_steward_ci_observed(REPO, 9, observed_at=2005.0)
             self.assertFalse(store.verify_steward_ci_comment_claim(REPO, 9, tok_old or "", now=2006.0))
-            # Superseded claim's non-write finish cannot mutate state, while a late wrote_comment fills NULL comment_id without blocking newer claims.
-            store.finish_steward_ci_comment(REPO, 9, tok_old or "", comment_id=999, wrote_comment=False, now=2006.0)
-            self.assertIsNone(store.get_steward_ci_comment_id(REPO, 9))
+            self.assertEqual(store.claim_steward_ci_comment(REPO, 9, min_snapshot_ts=2005.0, now=2006.0), (None, None))
+            # Finishing the in-flight POST records the newly created comment_id and releases the lease for newer snapshots.
             store.finish_steward_ci_comment(REPO, 9, tok_old or "", comment_id=305, wrote_comment=True, now=2006.0)
             self.assertEqual(store.get_steward_ci_comment_id(REPO, 9), 305)
             tok_new, cid_new = store.claim_steward_ci_comment(REPO, 9, min_snapshot_ts=2005.0, now=2006.0)
             self.assertEqual((tok_new is not None, cid_new), (True, 305))
+            # If the superseded claim instead aborts (wrote_comment=False), it leaves comment_id untouched and releases the lease immediately.
+            tok_abort, _ = store.claim_steward_ci_comment(REPO, 10, ttl_seconds=60.0, min_snapshot_ts=2000.0, now=2001.0)
+            store.record_steward_ci_observed(REPO, 10, observed_at=2005.0)
+            store.finish_steward_ci_comment(REPO, 10, tok_abort or "", comment_id=999, wrote_comment=False, now=2006.0)
+            self.assertIsNone(store.get_steward_ci_comment_id(REPO, 10))
+            tok_next, cid_next = store.claim_steward_ci_comment(REPO, 10, min_snapshot_ts=2005.0, now=2006.0)
+            self.assertEqual((tok_next is not None, cid_next), (True, None))
 
     def test_client_non_halting_single_file_config_read_and_comment_hooks(self) -> None:
         srv = FakeGitHubServer(profile_name="active_pr_ops")
