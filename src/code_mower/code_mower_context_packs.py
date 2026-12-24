@@ -351,8 +351,8 @@ def _dir_fd_is_inside(fd: int, roots: set[tuple[int, int]]) -> bool:
         os.close(current)
 
 
-def _open_child_dir(parent_fd: int, name: str) -> int | None:
-    """Open (creating if needed) directory ``name`` under ``parent_fd``.
+def _open_child_dir(parent_fd: int, name: str, *, create: bool = True) -> int | None:
+    """Open (creating if needed and ``create``) directory ``name`` under ``parent_fd``.
 
     Symlinks are never followed; ``None`` is returned when ``name`` is one.
     """
@@ -360,7 +360,9 @@ def _open_child_dir(parent_fd: int, name: str) -> int | None:
     for attempt in range(2):
         try:
             return os.open(name, _DIR_OPEN_FLAGS | _NOFOLLOW, dir_fd=parent_fd)
-        except FileNotFoundError:
+        except FileNotFoundError as exc:
+            if not create:
+                raise ValueError(f"context pack output symlink target does not exist: {name}") from exc
             if attempt:
                 raise
             try:
@@ -393,22 +395,25 @@ def _open_output_dir(output_dir: Path, untrusted_roots: Iterable[Path]) -> int:
     for root in untrusted_roots:
         try:
             st = os.stat(root)
-        except OSError:
+        except FileNotFoundError:
             continue
+        except OSError as exc:
+            raise ValueError(f"cannot inspect untrusted root for context pack output: {root}") from exc
         roots.add((st.st_dev, st.st_ino))
     absolute = Path(os.path.abspath(output_dir))
-    pending = list(absolute.parts[1:])
+    # Components of symlink targets are never created: (part, create) pairs.
+    pending = [(part, True) for part in absolute.parts[1:]]
     followed = 0
     fd = os.open(absolute.anchor, _DIR_OPEN_FLAGS)
     try:
         while pending:
-            part = pending.pop(0)
+            part, create = pending.pop(0)
             if part in {"", "."}:
                 continue
             if part == "..":
                 child = os.open("..", _DIR_OPEN_FLAGS, dir_fd=fd)
             else:
-                child = _open_child_dir(fd, part)
+                child = _open_child_dir(fd, part, create=create)
             if child is None:
                 if _dir_fd_is_inside(fd, roots):
                     raise ValueError(f"refusing to write context pack output through symlink {part}")
@@ -416,7 +421,8 @@ def _open_output_dir(output_dir: Path, untrusted_roots: Iterable[Path]) -> int:
                 if followed > _MAX_OUTPUT_SYMLINKS:
                     raise ValueError(f"too many symlinks in context pack output directory: {output_dir}")
                 target = Path(os.readlink(part, dir_fd=fd))
-                pending[:0] = target.parts[1:] if target.is_absolute() else target.parts
+                target_parts = target.parts[1:] if target.is_absolute() else target.parts
+                pending[:0] = [(target_part, False) for target_part in target_parts]
                 if target.is_absolute():
                     child = os.open(target.anchor, _DIR_OPEN_FLAGS)
                 else:

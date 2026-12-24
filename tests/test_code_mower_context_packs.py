@@ -122,6 +122,17 @@ class MaterializeSymlinkTests(unittest.TestCase):
             self._materialize(chain / "context-packs")
         self.assertEqual(list(self.victim.iterdir()), [])
 
+    def test_does_not_create_missing_external_symlink_target(self) -> None:
+        dangling = self.victim.parent / "dangling"
+        dangling.symlink_to(self.victim / "missing", target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "does not exist"):
+            self._materialize(dangling / "context-packs")
+        self.assertEqual(list(self.victim.iterdir()), [])
+
+    @unittest.skipUnless(
+        hasattr(os, "O_PATH") or hasattr(os, "O_SEARCH"), "needs search-only directory opens"
+    )
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root bypasses permissions")
     def test_allows_output_under_unreadable_searchable_ancestor(self) -> None:
         locked = self.victim.parent / "locked"
         locked.mkdir()
