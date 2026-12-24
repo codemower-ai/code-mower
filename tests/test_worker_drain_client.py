@@ -6,7 +6,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 from unittest import mock
-from urllib import error as urlerror
+from urllib import error as urlerror, request as urlrequest
 
 if str(p := Path(__file__).resolve().parents[1] / "src") not in sys.path:
     sys.path.insert(0, str(p))
@@ -17,8 +17,8 @@ TOKEN, BASE_URL = "cmw-drain-tok-1", "https://gate.example.com"
 
 
 class _FakeResp:
-    def __init__(self, body: bytes | dict[str, Any], status: int = 200, *, on_read: Any = None) -> None:
-        self.status, self._on_read = status, on_read
+    def __init__(self, body: bytes | dict[str, Any], status: int = 200, *, on_read: Any = None, headers: dict[str, str] | None = None) -> None:
+        self.status, self._on_read, self.headers = status, on_read, headers
         self._bio = io.BytesIO(body if isinstance(body, bytes) else json.dumps(body).encode("utf-8"))
     def read(self, limit: int = -1) -> bytes: return self._bio.read(self._on_read(limit) if self._on_read else limit)  # noqa: E704
     def __enter__(self) -> _FakeResp: return self  # noqa: E704
@@ -55,9 +55,8 @@ class WorkerDrainClientTests(unittest.TestCase):
         self.assertEqual((res["ok"], res["drained"], res["in_flight_jobs"], res["waited"], res["polls"]), (True, True, 0, False, 0))
         req, timeout = opener.requests[0]
         self.assertEqual((req.full_url, req.get_method(), timeout), (f"{BASE_URL}/worker/drain", "POST", 15.0))
-        self.assertEqual((req.get_header("Authorization"), req.get_header("Content-type"), req.get_header("Content-length"), req.get_header("Transfer-encoding")), (f"Bearer {TOKEN}", "application/json", str(len(req.data)), None))
+        self.assertEqual((req.get_header("Authorization"), req.get_header("Content-type"), req.get_header("Content-length"), req.get_header("Transfer-encoding"), "Authorization" in req.headers), (f"Bearer {TOKEN}", "application/json", str(len(req.data)), None, False))
         self.assertEqual(json.loads(req.data.decode("utf-8")), {"reason": "release", "requested_by": "ops", "worker_id": "*"})
-
         no_wait = worker_drain.drain_and_wait(BASE_URL, TOKEN, wait=False, opener=opener)
         self.assertEqual((no_wait["ok"], no_wait["draining"], no_wait["drained"], no_wait["in_flight_jobs"], no_wait["waited"], len(opener.requests)), (True, True, False, 2, False, 2))
 
@@ -66,22 +65,15 @@ class WorkerDrainClientTests(unittest.TestCase):
         opener = _StubOpener([_drain_resp(in_flight=2), _FakeResp(_status(in_flight=1, drained=False)), _FakeResp(_status(in_flight=0, drained=True))])
         res = worker_drain.drain_and_wait(BASE_URL, TOKEN, timeout_seconds=10.0, poll_interval_seconds=2.5, opener=opener, sleep=lambda s: (sleeps.append(s), now.__setitem__(0, now[0] + s)), monotonic=lambda: now[0])
         self.assertEqual((res["drained"], res["in_flight_jobs"], res["waited"], res["polls"], res["elapsed_seconds"], sleeps), (True, 0, True, 2, 2.5, [2.5]))
-
-        # Short timeout (< poll_interval) still performs a status poll within remaining budget
         short_opener = _StubOpener([_drain_resp(in_flight=1), _FakeResp(_status(in_flight=0, drained=True))])
         short_res = worker_drain.drain_and_wait(BASE_URL, TOKEN, timeout_seconds=0.5, poll_interval_seconds=2.0, opener=short_opener, sleep=lambda _s: self.fail("should not sleep"), monotonic=lambda: 0.0)
         self.assertEqual((short_res["drained"], short_res["polls"], short_opener.requests[1][1]), (True, 1, 0.5))
-
         now2, sleeps2 = [0.0], []
         with self.assertRaisesRegex(worker_drain.WorkerDrainError, r"timed out.*2 in-flight"):
             worker_drain.drain_and_wait(BASE_URL, TOKEN, timeout_seconds=3.0, poll_interval_seconds=2.0, opener=_StubOpener([_drain_resp(in_flight=3), _FakeResp(_status(in_flight=2, drained=False)), _FakeResp(_status(in_flight=2, drained=False))]), sleep=lambda s: (sleeps2.append(s), now2.__setitem__(0, now2[0] + s)), monotonic=lambda: now2[0])
         self.assertEqual(sleeps2, [2.0, 1.0])
-
-        # Malformed worker record during polling is rejected immediately by fetch_worker_status
         bad_status = _status(in_flight=0, drained=True, workers=[{"worker_id": "w1"}])
         self.assertRaisesRegex(worker_drain.WorkerDrainError, "invalid response payload", worker_drain.drain_and_wait, BASE_URL, TOKEN, timeout_seconds=5.0, opener=_StubOpener([_drain_resp(in_flight=1), _FakeResp(bad_status)]), monotonic=lambda: 0.0)
-
-        # Cleared, replaced by another actor, or per-worker marker lost under global '*' all fail closed
         for wid, status_obj in (
             ("*", _status(global_draining=False, in_flight=1, drained=False, draining_workers=[])),
             ("*", _status(global_draining=True, in_flight=0, drained=True, draining_workers=[_marker("*", reason="other", by="bob", at=99.0)])),
@@ -90,7 +82,6 @@ class WorkerDrainClientTests(unittest.TestCase):
             t = [0.0]
             with self.assertRaisesRegex(worker_drain.WorkerDrainError, r"cleared or replaced"):
                 worker_drain.drain_and_wait(BASE_URL, TOKEN, worker_id=wid, timeout_seconds=10.0, poll_interval_seconds=1.0, opener=_StubOpener([_drain_resp(wid, in_flight=1), _FakeResp(status_obj)]), sleep=lambda s, _t=t: _t.__setitem__(0, _t[0] + s), monotonic=lambda _t=t: _t[0])
-
         now3 = [0.0]
         slow_opener = mock.Mock(open=lambda req, timeout=0.0: _drain_resp(in_flight=1) if req.full_url.endswith("/worker/drain") else (now3.__setitem__(0, now3[0] + 5.0) or _FakeResp(_status(in_flight=0, drained=True), on_read=lambda _n: self.fail("should not read body after header timeout"))))
         with self.assertRaisesRegex(worker_drain.WorkerDrainError, r"timed out"):
@@ -151,6 +142,8 @@ class WorkerDrainClientTests(unittest.TestCase):
 
     def test_security_redirects_https_json_limits_validation_and_redaction(self) -> None:
         self.assertGreaterEqual(worker_drain.MAX_RESPONSE_BYTES, 1_048_576)
+        self.assertRaisesRegex(worker_drain.WorkerDrainError, "_NoRedirectHandler", worker_drain.request_worker_drain, BASE_URL, TOKEN, opener=urlrequest.build_opener())
+        self.assertRaisesRegex(worker_drain.WorkerDrainError, "incomplete response body", worker_drain.request_worker_drain, BASE_URL, TOKEN, opener=_StubOpener([_FakeResp(_drain_resp()._bio.getvalue(), headers={"Content-Length": "999"})]))
         for err in (worker.WorkerControlPlaneError("redirect", status_code=302), urlerror.HTTPError(f"{BASE_URL}/worker/drain", 302, f"Found {TOKEN}", {}, io.BytesIO(b"")), _FakeResp(b"{}", status=302)):
             with self.assertRaisesRegex(worker_drain.WorkerDrainError, "redirect") as ctx:
                 worker_drain.request_worker_drain(BASE_URL, TOKEN, opener=_StubOpener([err]))
@@ -159,7 +152,6 @@ class WorkerDrainClientTests(unittest.TestCase):
         for bad_url in ("http://gate.example.com", "http://127.0.0.1:8080", f"{BASE_URL}?", f"{BASE_URL}#"):
             self.assertRaises(worker_drain.WorkerDrainError, worker_drain.request_worker_drain, bad_url, TOKEN)
         self.assertTrue(worker_drain.request_worker_resume("http://127.0.0.1:8080", TOKEN, allow_insecure_localhost=True, opener=_StubOpener([_FakeResp({"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0})]))["ok"])
-
         for bad_body in (
             b"x" * (worker_drain.MAX_RESPONSE_BYTES + 1), b"not-json", b"[1, 2]", b'{"ok": true, "ok": false}', b'{"ok": true, "in_flight_jobs": NaN}',
             json.dumps({"ok": True, "draining": True, "in_flight_jobs": 1, "drained": True, **_marker("*")}).encode(),
@@ -169,12 +161,10 @@ class WorkerDrainClientTests(unittest.TestCase):
             f'{{"ok":true,"worker_id":"*","draining":true,"reason":"","requested_at":{"9" * 400},"requested_by":"operator","in_flight_jobs":0,"drained":true}}'.encode(),
         ):
             self.assertRaises(worker_drain.WorkerDrainError, worker_drain.request_worker_drain, BASE_URL, TOKEN, opener=_StubOpener([_FakeResp(bad_body)]))
-
         for exc_obj in (urlerror.URLError(f"proxy failed with Bearer {TOKEN}"), urlerror.HTTPError(f"{BASE_URL}/worker/drain", 401, f"Unauthorized {TOKEN}", {}, io.BytesIO(TOKEN.encode())), ValueError(f"bad redirect Location with {TOKEN}")):
             with self.assertRaises(worker_drain.WorkerDrainError) as ctx:
                 worker_drain.request_worker_drain(BASE_URL, TOKEN, opener=_StubOpener([exc_obj]))
             self.assertNotIn(TOKEN, str(ctx.exception))
-
         for bad_kw in ({"worker_id": ""}, {"worker_id": "../evil"}, {"worker_id": "bad..id"}, {"worker_id": "bad id"}, {"worker_id": "-leading"}, {"reason": "a" * 257}, {"reason": "bad\nline"}, {"requested_by": "b" * 129}):
             self.assertRaises(worker_drain.WorkerDrainError, worker_drain.request_worker_drain, BASE_URL, TOKEN, **bad_kw)  # type: ignore[arg-type]
         for bad_num in (True, False, -1.0, math.nan, math.inf, 10**400, 1e308, worker_drain.MAX_TIMEOUT_SECONDS + 1.0):
