@@ -2,7 +2,7 @@
 
 This guide takes a cold adopter from an unprotected repository to an enforced
 `code-mower/gate` merge bar in under 15 minutes, without copying control-plane
-workflows into the repository. Verify the v3.0.0 tag and `code-mower==3.0.0` on
+workflows into the repository. Verify the v3.1.0 tag and `code-mower==3.1.0` on
 the selected index before following [Install And Bootstrap](install.md).
 For prepublication work, use the [contributor checkout](install.md#contributor-checkout).
 The direction behind these defaults is in

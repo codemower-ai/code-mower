@@ -1,9 +1,9 @@
 schema: code_mower.release.v1
-version: 3.0.0
-previous_version: 2.3.0
-previous_wheel_sha256: c52e63fa58fc7bf2b110cf3131022cbfb1f95bd4b05b3d1903a3228bbdd9b468
-tag: v3.0.0
-package_spec: code-mower==3.0.0
+version: 3.1.0
+previous_version: 3.0.0
+previous_wheel_sha256: 458846d9bc75a4a5b3a21f4d477c24e384c3fec349a32bec15e698c62b901a90
+tag: v3.1.0
+package_spec: code-mower==3.1.0
 stage: stable
 python:
   minimum: "3.12"
@@ -12,9 +12,9 @@ python:
     - "3.13"
     - "3.14"
 documents:
-  notes: docs/v300-release-notes.md
-  qualification: docs/v300-qualification.md
-  runbook: docs/v300-release-runbook.md
+  notes: docs/v310-release-notes.md
+  qualification: docs/v310-qualification.md
+  runbook: docs/v310-release-runbook.md
   installation: docs/install.md
   publication: docs/pypi-release.md
 required_modules:
@@ -104,9 +104,9 @@ required_modules:
   - supervisor_contract_v2.py
   - templates/slack/hosted-app-manifest.json
 required_docs:
-  - docs/v300-release-notes.md
-  - docs/v300-qualification.md
-  - docs/v300-release-runbook.md
+  - docs/v310-release-notes.md
+  - docs/v310-qualification.md
+  - docs/v310-release-runbook.md
   - docs/v2-zero-workflow-onboarding.md
   - docs/thin-onboarding.md
   - docs/linux-container-runtime.md
