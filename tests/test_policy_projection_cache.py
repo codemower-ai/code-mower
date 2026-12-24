@@ -80,16 +80,17 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
                 with mock.patch.object(cli_pub, "_known_repo_meta", return_value=(None, None)):
                     res = rec_fail.reconcile_pr(REPO, 9)
                 self.assertEqual((res.publish_result, server.posted_statuses), (None, []), status_code)
-            # TTL-expired v2 row evicted before a 403 or 503 refresh failure must also preserve the cached publisher guard.
-            for exp_code, exp_body in ((403, {"message": "Forbidden"}), (503, {"message": "Service Unavailable"})):
-                server.files_by_key[(REPO, ".code-mower/policy.yml", "main")] = (exp_code, exp_body)
-                server.posted_statuses.clear()
-                store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_GH_ACTIONS), updated_by=v2_actor, now=server.clock())
-                rec_exp = Reconciler(cli, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=60.0)
-                self.assertIsNotNone(rec_exp.get_repo_policy(REPO))
-                server.clock.sleep(120.0)
-                res_exp = rec_exp.reconcile_pr(REPO, 9)
-                self.assertEqual((res_exp.publish_result, server.posted_statuses, store.get_repo_policy(REPO)), (None, [], None), exp_code)
+            # TTL-expired SQLite-only (v1 and v2) rows must preserve publisher guards on 403/503 without populating _repo_policies.
+            for exp_actor in (v2_actor, v1_actor):
+                for exp_code, exp_body in ((403, {"message": "Forbidden"}), (503, {"message": "Service Unavailable"})):
+                    server.files_by_key[(REPO, ".code-mower/policy.yml", "main")] = (exp_code, exp_body)
+                    server.posted_statuses.clear()
+                    store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_GH_ACTIONS), updated_by=exp_actor, now=server.clock())
+                    server.clock.sleep(120.0)
+                    rec_exp = Reconciler(cli, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=60.0)
+                    self.assertEqual((rec_exp.get_repo_policy(REPO).gate_publisher, REPO in rec_exp._repo_policies), ("actions", False), (exp_actor, exp_code))
+                    res_exp = rec_exp.reconcile_pr(REPO, 9)
+                    self.assertEqual((res_exp.publish_result, server.posted_statuses), (None, []), (exp_actor, exp_code))
             # Stale projection from a previous default branch must not suppress gate invalidation after refresh failure.
             server.posted_statuses.clear()
             server.files_by_key[(REPO, ".code-mower/policy.yml", "release")] = (503, {"message": "Service Unavailable"})
@@ -98,13 +99,12 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
             server.prs[(REPO, 10)]["base"]["repo"]["default_branch"] = "release"
             rec_sw = Reconciler(cli, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=3600.0)
             self.assertEqual((rec_sw.reconcile_pr(REPO, 10).status, len(server.posted_statuses)), ("error", 1))
-            # Stale cached branch metadata in get_repo_policy() must not evict a valid SQLite v2 row.
-            store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_WITH_FINDINGS), updated_by=v2_actor, now=server.clock())
+            # Stale cached _known_repo_meta branch must not disable worker publication guard or evict SQLite v2 rows; explicit default_branch still filters read-only.
+            store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_GH_ACTIONS), updated_by=v2_actor, now=server.clock())
             cli_stale_br = _make_client(server, allow_private=True, default_branches={REPO: "master"})
-            rec_ro = Reconciler(cli_stale_br, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=3600.0)
-            self.assertIsNone(rec_ro.get_repo_policy(REPO))
-            self.assertIsNotNone(store.get_repo_policy(REPO))
-            self.assertTrue(rec_ro.get_repo_policy(REPO, default_branch="main").include_structured_findings)
+            cli_stale_br._allow_checks_write = True
+            rec_ro = Reconciler(cli_stale_br, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=3600.0, trusted_audit_app_slugs=("code-mower-app",))
+            self.assertEqual((rec_ro.get_repo_policy(REPO).gate_publisher, worker_api._can_publish_verdict(rec_ro, REPO), rec_ro.get_repo_policy(REPO, default_branch="release"), store.get_repo_policy(REPO) is not None), ("actions", False, None, True))
             cli._record_repo_meta(REPO, {"default_branch": "main", "private": True})
             # A successful refresh to cloud_app must take effect even if later snapshot collection fails.
             server.posted_statuses.clear()
