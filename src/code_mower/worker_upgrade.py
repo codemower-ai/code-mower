@@ -15,7 +15,8 @@ from urllib import parse as urlparse
 
 from . import doctor_fleet, runners, self_update, upgrade, worker, worker_drain, worker_service
 
-DEFAULT_WORKER_SETTLE_TIMEOUT_SECONDS = 150.0
+# Covers 120s worker staleness window + restart + two 30s heartbeat intervals (barrier + fresh confirmation).
+DEFAULT_WORKER_SETTLE_TIMEOUT_SECONDS = 210.0
 DEFAULT_REQUESTED_BY = "fleet-upgrade"
 RunFn = Callable[..., subprocess.CompletedProcess[str]]
 
@@ -233,8 +234,8 @@ def wait_worker_converged(
                     if seen is not None:
                         min_seen = seen if min_seen is None else max(min_seen, seen)
                 elif saw_blocked:
-                    saw_blocked = False
                     if seen is not None:
+                        saw_blocked = False
                         min_seen = seen if min_seen is None else max(min_seen, seen)
                 elif (
                     target_row is not None
