@@ -4,7 +4,9 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import threading
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +25,7 @@ _TEST_CODE_EXTS: tuple[str, ...] = (".py", ".ts", ".tsx", ".js", ".jsx", ".go", 
 _REGULAR_MODES = frozenset({"100644", "100755"})
 _GIT_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 _GIT_OID_RE = re.compile(r"^[0-9a-f]{4,64}$")
+_MAX_RAW_DIFF_BYTES = 2 * 1024 * 1024
 
 
 def _import_config() -> Any:
@@ -98,6 +101,32 @@ def classify_diff_effort_tier(raw_git_diff_z: bytes, *, protected_paths: Sequenc
     return "low" if all_low else "medium"
 
 
+def _read_bounded_git_bytes(repo_root: Path | str, args: Sequence[str], *, env: Mapping[str, str], max_bytes: int | None = None, timeout: float = 30.0) -> bytes | None:
+    limit = _MAX_RAW_DIFF_BYTES if max_bytes is None else max_bytes
+    proc = subprocess.Popen(["git", "-C", str(repo_root), *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, env=env)
+    buf, exceeded = bytearray(), [False]
+    def _drain() -> None:
+        assert proc.stdout is not None
+        with suppress(OSError):
+            try:
+                while chunk := proc.stdout.read(min(65536, limit - len(buf) + 1)):
+                    buf.extend(chunk)
+                    if len(buf) > limit:
+                        exceeded[0] = True
+                        with suppress(OSError): proc.kill()  # noqa: E701
+                        break
+            finally: proc.stdout.close()  # noqa: E701
+    reader = threading.Thread(target=_drain, daemon=True)
+    reader.start()
+    try: rc = proc.wait(timeout=timeout)  # noqa: E701
+    except subprocess.TimeoutExpired: return None  # noqa: E701
+    finally:
+        if proc.poll() is None:
+            with suppress(OSError, subprocess.SubprocessError): proc.kill(); proc.wait(timeout=5)  # noqa: E701, E702
+        reader.join(timeout=2)
+    return bytes(buf) if (rc == 0 and not exceeded[0] and not reader.is_alive()) else None
+
+
 def resolve_effort_for_git_diff(repo_root: Path | str, trusted_ref: str, head_ref: str, run_git: Any = None, *, configured_effort: str | None, protected_paths: Sequence[str] = (), path_profile_rules: Sequence[Any] | Mapping[str, str] | None = ()) -> str | None:
     """Resolve effective effort tier for a git diff, failing closed to `high` on git errors."""
     parsed = parse_audit_effort(configured_effort, field_name="effort")
@@ -105,15 +134,15 @@ def resolve_effort_for_git_diff(repo_root: Path | str, trusted_ref: str, head_re
     if not isinstance(trusted_ref, str) or not isinstance(head_ref, str) or not (base_clean := trusted_ref.strip()) or not (head_clean := head_ref.strip()) or base_clean != trusted_ref or head_clean != head_ref or base_clean.startswith("-") or head_clean.startswith("-"): return "high"  # noqa: E701
     env = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"}
     try:
-        _git = lambda args, text=True: subprocess.run(["git", "-C", str(repo_root), *args], capture_output=True, text=text, check=False, timeout=30, stdin=subprocess.DEVNULL, env=env)  # noqa: E731
+        _git = lambda args: subprocess.run(["git", "-C", str(repo_root), *args], capture_output=True, text=True, check=False, timeout=30, stdin=subprocess.DEVNULL, env=env)  # noqa: E731
         b_res, h_res = _git(["rev-parse", "--verify", "--quiet", f"{base_clean}^{{commit}}"]), _git(["rev-parse", "--verify", "--quiet", f"{head_clean}^{{commit}}"])
         b_sha, h_sha = str(b_res.stdout or "").strip().lower(), str(h_res.stdout or "").strip().lower()
         if b_res.returncode != 0 or h_res.returncode != 0 or not _GIT_SHA40_RE.fullmatch(b_sha) or not _GIT_SHA40_RE.fullmatch(h_sha): return "high"  # noqa: E701
         mb_res = _git(["merge-base", "--all", b_sha, h_sha])
         mb_lines = [ln.strip().lower() for ln in str(mb_res.stdout or "").splitlines() if ln.strip()]
         if mb_res.returncode != 0 or len(mb_lines) != 1 or not _GIT_SHA40_RE.fullmatch(mb_lines[0]): return "high"  # noqa: E701
-        diff_res = _git(["diff", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", "--no-renames", "--no-abbrev", "--raw", "-z", mb_lines[0], h_sha, "--"], False)
-        return classify_diff_effort_tier(diff_res.stdout, protected_paths=protected_paths, path_profile_rules=path_profile_rules) if diff_res.returncode == 0 else "high"
+        raw_diff = _read_bounded_git_bytes(repo_root, ["diff", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", "--no-renames", "--no-abbrev", "--raw", "-z", mb_lines[0], h_sha, "--"], env=env)
+        return classify_diff_effort_tier(raw_diff, protected_paths=protected_paths, path_profile_rules=path_profile_rules) if raw_diff is not None else "high"
     except (OSError, subprocess.SubprocessError, ValueError):
         return "high"
 
