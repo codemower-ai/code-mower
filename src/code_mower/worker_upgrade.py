@@ -323,8 +323,9 @@ def _verify_active_drain_and_baseline(
     target_row = next((w for w in (st.get("workers") or ()) if _is_online_row(w) and w.get("worker_id") == target_worker_id), None)
     if not target_worker_id or target_worker_id not in seen_map or target_row is None:
         return None, set(), f"targeted worker {target_worker_id or wid!r} is not registered online in control-plane /worker/status before worker update"
-    if target_row.get("draining") is not True or target_row.get("drained") is not True or target_row.get("in_flight_jobs") != 0:
-        return None, set(), f"targeted worker {target_worker_id!r} is not drained in control-plane /worker/status before worker update"
+    req_at = _finite_float(drain_resp.get("requested_at"))
+    if target_row.get("draining") is not True or target_row.get("drained") is not True or type(target_row.get("in_flight_jobs")) is not int or target_row["in_flight_jobs"] != 0 or type(target_row.get("active_jobs")) is not int or target_row["active_jobs"] != 0 or (req_at is not None and seen_map[target_worker_id] < req_at):
+        return None, set(), f"targeted worker {target_worker_id!r} has not reported a fresh idle post-drain heartbeat before worker update"
     if not explicit_version:
         rv = target_row.get("version")
         rnv = doctor_fleet._norm_ver(rv) if isinstance(rv, str) else None
@@ -475,29 +476,24 @@ def upgrade_worker_safely(
             if update_uncertain:
                 r_msg = "worker self-update did not verify a clean restart and runtime; leaving drain active until worker host is verified"
                 resume_out, w_errors = {"ok": False, "skipped": True, "error": r_msg}, [*w_errors, f"resume: {r_msg}"]
-            elif drain_token is not None or drain_attempted:
-                r_kw: dict[str, Any] = {"worker_id": wid, "expected_reason": drain_reason, "expected_requested_by": clean_requested_by, "allow_insecure_localhost": eff_allow_loc}
-                if drain_token is not None:
-                    r_kw["expected_drain_token"] = drain_token
+            elif drain_token is None and drain_attempted:
+                drain_uncertain = True
+                r_msg = "drain acquisition was ambiguous (no drain_token); skipping resume to preserve drain ownership"
+                resume_out, w_errors = {"ok": False, "skipped": True, "drain_uncertain": True, "error": r_msg}, [*w_errors, f"resume: {r_msg}"]
+            elif drain_token is not None:
                 try:
-                    r_res = eff_resume(norm_cp_url, clean_tok, **r_kw)
+                    r_res = eff_resume(norm_cp_url, clean_tok, worker_id=wid, expected_drain_token=drain_token, expected_reason=drain_reason, expected_requested_by=clean_requested_by, allow_insecure_localhost=eff_allow_loc)
                     if not isinstance(r_res, Mapping) or r_res.get("ok") is not True or r_res.get("draining") is not False:
                         r_msg = "worker is still draining after resume" if (isinstance(r_res, Mapping) and r_res.get("ok") is True and r_res.get("draining") is True) else "control-plane returned invalid resume response"
                         resume_out, w_errors = {"ok": False, "error": r_msg}, [*w_errors, f"resume: {r_msg}"]
                     else:
                         resume_out = {k: r_res[k] for k in ("ok", "worker_id", "draining", "in_flight_jobs") if k in r_res}
                 except worker_drain.WorkerDrainConflictError:
-                    if drain_token is None:
-                        drain_uncertain = True
-                        resume_out = {"ok": False, "skipped": True, "drain_uncertain": True, "reason": "drain acquisition was ambiguous and no matching drain was found during cleanup"}
-                    else:
-                        r_msg = "drain was already cleared or replaced by another operator"
-                        resume_out, w_errors = {"ok": False, "conflict": True, "error": r_msg}, [*w_errors, f"resume: {r_msg}"]
+                    r_msg = "drain was already cleared or replaced by another operator"
+                    resume_out, w_errors = {"ok": False, "conflict": True, "error": r_msg}, [*w_errors, f"resume: {r_msg}"]
                 except (worker_drain.WorkerDrainError, ValueError, OSError, runners.RunnerError) as exc:
-                    if drain_token is None:
-                        drain_uncertain = True
                     r_err = _scrub(str(exc), clean_tok, env_token, drain_token)
-                    resume_out, w_errors = {"ok": False, **({"drain_uncertain": True} if drain_token is None else {}), "error": r_err}, [*w_errors, f"resume: {r_err}"]
+                    resume_out, w_errors = {"ok": False, "error": r_err}, [*w_errors, f"resume: {r_err}"]
 
     if not w_errors:
         settle_deadline = float(monotonic()) + valid_settle_timeout
