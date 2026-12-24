@@ -421,6 +421,8 @@ def export_cloud_gate_projection(spec_or_mapping: PolicySpec | Mapping[str, Any]
         projection["blocker_severities"] = list(spec.blocking_severities)
     if spec.docs_only_severities is not None:
         projection["docs_only_severities"] = list(spec.docs_only_severities)
+    if spec.publication.include_structured_findings:
+        projection["include_structured_findings"] = True
     if spec.preset == "solo" or spec.blocking_severities != cm_config.VALID_BLOCKER_SEVERITIES:
         projection["policy_profile"] = spec.preset
     return projection

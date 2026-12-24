@@ -364,6 +364,14 @@ def _is_valid_p2_followup_issue(title: str, text: str, extra: Mapping[str, Any])
     return pl is not None and set(pl) == {"head_sha", "pr_number", "remaining_finding_ids"} and isinstance(pl["head_sha"], str) and _SHA40_RE.fullmatch(pl["head_sha"]) is not None and type(pl["pr_number"]) is int and pl["pr_number"] >= 1 and _is_valid_finding_id_list(pl["remaining_finding_ids"])
 
 
+_BLOCKED_FINDINGS_MARKER_RE = re.compile(r"<!-- CODE_MOWER_BLOCKED_FINDINGS:[a-z0-9][a-z0-9_-]{0,31} -->")
+
+def _blocked_findings_marker_from_body(text: object) -> str | None:
+    if not isinstance(text, str) or text.count("<!--") != 1 or text.count("-->") != 1:
+        return None
+    comments = re.findall(r"<!--.*?-->", text, re.S)
+    return comments[0] if len(comments) == 1 and _BLOCKED_FINDINGS_MARKER_RE.fullmatch(comments[0]) else None
+
 def _comment_mutation(text: object, *, issue_number: int | None = None) -> str:
     if not isinstance(text, str) or not 0 < len(text) <= 16_384:
         raise PermissionProfileError("invalid managed comment length or type")
@@ -387,7 +395,7 @@ def _comment_mutation(text: object, *, issue_number: int | None = None) -> str:
         pl = _strict_json_object(comments[0][len(grad_prefix) : -4])
         if _is_valid_p2_graduation_payload(pl, expected_pr_number=issue_number):
             return "post_p2_graduation_comment"
-    if count == 1 and re.fullmatch(r"<!-- CODE_MOWER_BLOCKED_FINDINGS:[a-z0-9][a-z0-9_-]{0,31} -->", comments[0]):
+    if count == 1 and _BLOCKED_FINDINGS_MARKER_RE.fullmatch(comments[0]):
         return "publish_audit_check_run"
     raise PermissionProfileError("expected one managed comment family")
 
@@ -499,6 +507,7 @@ class GitHubAppClient:
         self._default_branch_lock, self._repo_private = threading.Lock(), {}
         self._repo_default_branches: dict[str, str] = {self._allowlist.assert_allowed(r): b for r, b in (repo_default_branches or {}).items() if _is_safe_default_branch_ref(b)}
         self._status_creator_lock = threading.Lock()
+        self._verified_comment_markers: OrderedDict[tuple[str, int], str] = OrderedDict()
         self._status_creator_login: str | None = self._resolve_initial_status_creator(
             status_creator_login, token_provider.config.app_slug
         )
@@ -731,6 +740,12 @@ class GitHubAppClient:
             op = _pr_ops_mutation(upper_method, repo_subpath, body, self._allow_checks_write)
             if (op in {"create_p2_followup_issue", "post_p2_graduation_comment"} or (op == "publish_audit_check_run" and repo_subpath[0] == "issues")) and not repo_active:
                 raise PermissionProfileError(f"{op} requires active publish mode for {slug!r}")
+            if upper_method == "PATCH":
+                marker = _blocked_findings_marker_from_body(body.get("body") if isinstance(body, Mapping) else None)
+                with self._status_creator_lock:
+                    verified = self._verified_comment_markers.get((slug, int(repo_subpath[2])))
+                if not marker or verified != marker:
+                    raise PermissionProfileError("PATCH requires verified bot-authored blocked-findings comment ownership")
             self._profile.assert_mutation_allowed(op)
             return
         if upper_method in {"GET", "HEAD"}:
@@ -1129,9 +1144,10 @@ class GitHubAppClient:
         *,
         use_etag: bool = False,
         halt_on_forbidden: bool = True,
+        allow_retry: bool = True,
     ) -> dict[str, Any] | None:
         prefix = self._repo_prefix(repo)
-        resp = self.request("GET", f"{prefix}/pulls/{int(pr_number)}", use_etag=use_etag, halt_on_forbidden=halt_on_forbidden)
+        resp = self.request("GET", f"{prefix}/pulls/{int(pr_number)}", use_etag=use_etag, halt_on_forbidden=halt_on_forbidden, allow_retry=allow_retry)
         if resp.not_modified:
             return None
         if not isinstance(resp.payload, dict):
@@ -1203,8 +1219,8 @@ class GitHubAppClient:
             raise
         if not (isinstance(it := resp.payload, Mapping) and "pull_request" not in it and str(it.get("state") or "").lower() == "open" and it.get("number") == num): return False  # noqa: E701
         return self._body_matches_p2_followup(it, marker=marker, safe_ids=safe_ids, trusted=trusted) or (check_comments and any(self._body_matches_p2_followup(c, marker=marker, safe_ids=safe_ids, trusted=trusted) for c in self.list_issue_comments(repo, num)))
-    def get_issue_comment(self, repo: str, comment_id: int) -> dict[str, Any] | None:
-        try: resp = self.request("GET", f"{self._repo_prefix(repo)}/issues/comments/{_positive_id(comment_id)}", halt_on_forbidden=False, halt_on_not_found=False)  # noqa: E701
+    def get_issue_comment(self, repo: str, comment_id: int, *, allow_retry: bool = True) -> dict[str, Any] | None:
+        try: resp = self.request("GET", f"{self._repo_prefix(repo)}/issues/comments/{_positive_id(comment_id)}", halt_on_forbidden=False, halt_on_not_found=False, allow_retry=allow_retry)  # noqa: E701
         except GitHubAPIError as exc:
             if exc.status in {404, 410}: return None  # noqa: E701
             raise
@@ -1227,13 +1243,37 @@ class GitHubAppClient:
     def assign_issue(self, repo: str, issue_number: int, owner_login: str) -> dict[str, Any]:
         return self._post_pr_ops(f"{self._repo_prefix(repo)}/issues/{_positive_id(issue_number)}/assignees", {"assignees": [owner_login]}, dict)
 
+    def _remember_verified_comment(self, slug: str, comment_id: int, marker: str) -> None:
+        with self._status_creator_lock:
+            self._verified_comment_markers[(slug, comment_id)] = marker
+            self._verified_comment_markers.move_to_end((slug, comment_id))
+            while len(self._verified_comment_markers) > 1024:
+                self._verified_comment_markers.popitem(last=False)
+
     def post_managed_issue_comment(self, repo: str, issue_number: int, body: str, *, halt_on_forbidden: bool = True, allow_retry: bool = True) -> dict[str, Any]:
-        posted = self._post_pr_ops(f"{self._repo_prefix(repo)}/issues/{_positive_id(issue_number)}/comments", {"body": body}, dict, halt_on_forbidden=halt_on_forbidden, allow_retry=allow_retry)
+        slug = self._allowlist.assert_allowed(repo)
+        posted = self._post_pr_ops(f"{self._repo_prefix(slug)}/issues/{_positive_id(issue_number)}/comments", {"body": body}, dict, halt_on_forbidden=halt_on_forbidden, allow_retry=allow_retry)
         self._learn_creator_login(posted, field="user")
+        if (marker := _blocked_findings_marker_from_body(body)) and type(cid := posted.get("id")) is int and cid > 0:
+            self._remember_verified_comment(slug, cid, marker)
         return posted
 
     def update_managed_issue_comment(self, repo: str, comment_id: int, body: str, *, halt_on_forbidden: bool = True, allow_retry: bool = True) -> dict[str, Any]:
-        path = f"{self._repo_prefix(repo)}/issues/comments/{_positive_id(comment_id)}"
+        slug, cid = self._allowlist.assert_allowed(repo), _positive_id(comment_id)
+        if _comment_mutation(body) != "publish_audit_check_run" or not (marker := _blocked_findings_marker_from_body(body)):
+            raise PermissionProfileError("PATCH only permits blocked-findings managed comments")
+        expected_bot = self.status_creator_login
+        if not expected_bot:
+            raise PermissionProfileError("PATCH requires known app bot login to verify comment ownership")
+        existing = self.get_issue_comment(slug, cid, allow_retry=allow_retry)
+        user = existing.get("user") if isinstance(existing, Mapping) else None
+        login = str(user.get("login") or "").strip().lower() if isinstance(user, Mapping) else ""
+        user_type = str(user.get("type") or "").strip().lower() if isinstance(user, Mapping) else ""
+        existing_marker = _blocked_findings_marker_from_body(existing.get("body") if isinstance(existing, Mapping) else None)
+        if not existing or login != expected_bot or (user_type and user_type != "bot") or existing_marker != marker:
+            raise PermissionProfileError("PATCH denied: target comment is not an existing app-authored comment for this lane")
+        self._remember_verified_comment(slug, cid, marker)
+        path = f"{self._repo_prefix(slug)}/issues/comments/{cid}"
         payload = self.request("PATCH", path, body={"body": body}, halt_on_forbidden=halt_on_forbidden, allow_retry=allow_retry).payload
         if not isinstance(payload, dict):
             raise GitHubAPIError("PATCH", path, 502, "invalid PR ops response")
@@ -1516,13 +1556,14 @@ class GitHubAppClient:
         per_page: int = 100,
         max_pages: int = 20,
         halt_on_forbidden: bool = True,
+        allow_retry: bool = True,
     ) -> list[dict[str, Any]]:
         prefix = self._repo_prefix(repo)
         comments: list[dict[str, Any]] = []
         reached_terminal_page = False
         for page in range(1, max_pages + 1):
             path = f"{prefix}/issues/{int(pr_number)}/comments?per_page={per_page}&page={page}"
-            resp = self.request("GET", path, halt_on_forbidden=halt_on_forbidden)
+            resp = self.request("GET", path, halt_on_forbidden=halt_on_forbidden, allow_retry=allow_retry)
             if not isinstance(resp.payload, list):
                 raise GitHubAPIError("GET", path, 502, "issue comments response was not a JSON array")
             page_items = resp.payload

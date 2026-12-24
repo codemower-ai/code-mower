@@ -1,8 +1,9 @@
 """Worker pool HTTP endpoints and state-store wiring."""
 from __future__ import annotations
 
-import hmac, logging, math, re, sqlite3  # noqa: E401
-from collections.abc import Callable, Mapping, Sequence
+import hmac, logging, math, re, sqlite3, threading  # noqa: E401
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from typing import Any
 
 from ..context_store import strict_json
@@ -23,6 +24,27 @@ _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _FORBIDDEN_COMMENT_DIRECTIVE_RE = re.compile(r"(?i)^\s*CODE_MOWER_(?:DECISION|AUDIT_VERDICT|BUILDER)\b")
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
 _TRUNCATION_NOTE = "\n\n*(Findings table truncated for PR comment length; see Check Run for full output.)*"
+_COMMENT_SYNC_LOCKS_GUARD = threading.Lock()
+_COMMENT_SYNC_LOCKS: dict[tuple[str, int, str], list[Any]] = {}
+
+@contextmanager
+def _lane_comment_lock(repo: str, pr_number: int, lane: str) -> Iterator[None]:
+    key = (repo, pr_number, lane)
+    with _COMMENT_SYNC_LOCKS_GUARD:
+        entry = _COMMENT_SYNC_LOCKS.get(key)
+        if entry is None:
+            entry = [threading.Lock(), 0]
+            _COMMENT_SYNC_LOCKS[key] = entry
+        entry[1] += 1
+        lock = entry[0]
+    try:
+        with lock:
+            yield
+    finally:
+        with _COMMENT_SYNC_LOCKS_GUARD:
+            entry[1] -= 1
+            if entry[1] <= 0 and _COMMENT_SYNC_LOCKS.get(key) is entry:
+                _COMMENT_SYNC_LOCKS.pop(key, None)
 
 WORKER_STATUS_SCHEMA, MAX_WORKER_REQUEST_BYTES = "code_mower.workerStatus.v1", 65_536
 MAX_CLAIM_WAIT_SECONDS, DEFAULT_INFRA_ERROR_CODE = 25.0, "worker_infra_error"
@@ -135,12 +157,12 @@ def _find_bot_blocked_findings_comment(comments: Sequence[Any], *, app_bot_login
             matched = cand
     return (matched[0], matched[2]) if matched is not None else None
 
-def _is_stale_pr_head(reconciler: Reconciler, verdict: AuditVerdictPayload) -> bool:
+def _is_current_pr_head(reconciler: Reconciler, verdict: AuditVerdictPayload) -> bool:
     client = reconciler.client
     if callable(get_pr := getattr(client, "get_pull_request", None)):
-        pr = get_pr(verdict.repo, verdict.pr_number, halt_on_forbidden=False) if isinstance(client, GitHubAppClient) else get_pr(verdict.repo, verdict.pr_number)
+        pr = get_pr(verdict.repo, verdict.pr_number, halt_on_forbidden=False, allow_retry=False) if isinstance(client, GitHubAppClient) else get_pr(verdict.repo, verdict.pr_number)
         if isinstance(pr, Mapping) and isinstance(head := pr.get("head"), Mapping) and _SHA40_RE.fullmatch(live_sha := str(head.get("sha") or "").strip().lower()):
-            return live_sha != verdict.head_sha.lower()
+            return live_sha == verdict.head_sha.lower()
     freshness = getattr(reconciler, "_pr_poll_freshness", None)
     if isinstance(freshness, Mapping):
         lock, key = getattr(reconciler, "_checkpoint_lock", None), f"{verdict.repo}#{verdict.pr_number}"
@@ -149,19 +171,19 @@ def _is_stale_pr_head(reconciler: Reconciler, verdict: AuditVerdictPayload) -> b
         else:
             entry = freshness.get(key)
         if isinstance(entry, tuple) and entry and isinstance(entry[0], str) and _SHA40_RE.fullmatch(entry[0].strip()):
-            return entry[0].strip().lower() != verdict.head_sha.lower()
+            return entry[0].strip().lower() == verdict.head_sha.lower()
     return False
 
-def _include_structured_findings_policy(reconciler: Reconciler, repo: str, explicit: bool | None) -> bool | None:
+def _include_structured_findings_enabled(reconciler: Reconciler, repo: str, explicit: bool | None) -> bool:
     if explicit is not None:
         return bool(explicit)
     repo_policy = get_pol(repo) if callable(get_pol := getattr(reconciler, "get_repo_policy", None)) else None
     if repo_policy is None:
-        return None
+        return False
     if type(direct := getattr(repo_policy, "include_structured_findings", None)) is bool:
         return direct
     nested = getattr(pub, "include_structured_findings", None) if (pub := getattr(repo_policy, "publication", None)) is not None else None
-    return nested if type(nested) is bool else None
+    return nested is True
 
 def sync_blocked_findings_pr_comment(
     reconciler: Reconciler,
@@ -172,7 +194,7 @@ def sync_blocked_findings_pr_comment(
 ) -> bool:
     """Fail-open rolling PR comment mirror for sanitized blocked audit findings."""
     try:
-        if _include_structured_findings_policy(reconciler, verdict.repo, include_structured_findings) is False:
+        if not _include_structured_findings_enabled(reconciler, verdict.repo, include_structured_findings):
             return False
         payload = check_run_payload if check_run_payload is not None else verdict.to_check_run_payload()
         out = payload.get("output") if isinstance(payload, Mapping) else None
@@ -189,31 +211,34 @@ def sync_blocked_findings_pr_comment(
             _LOGGER.warning("Blocked findings PR comment mirror skipped for %s#%d lane=%s verdict=%s (missing_comment_client)", verdict.repo, verdict.pr_number, verdict.lane, verdict.verdict)
             return False
         is_gh = isinstance(client, GitHubAppClient)
-        comments = list_fn(verdict.repo, verdict.pr_number, halt_on_forbidden=False) if is_gh else list_fn(verdict.repo, verdict.pr_number)
-        existing = _find_bot_blocked_findings_comment(comments, app_bot_login=app_bot_login, marker=marker)
-        if (verdict.verdict == "pass" and existing is None) or _is_stale_pr_head(reconciler, verdict):
-            return False
-        if existing is not None:
-            comment_id, existing_body = existing
-            if existing_body == body:
-                return True
-            if not callable(update_fn := getattr(client, "update_managed_issue_comment", None)):
-                _LOGGER.warning("Blocked findings PR comment mirror skipped for %s#%d lane=%s verdict=%s (missing_update_callback)", verdict.repo, verdict.pr_number, verdict.lane, verdict.verdict)
+        with _lane_comment_lock(verdict.repo, verdict.pr_number, verdict.lane):
+            comments = list_fn(verdict.repo, verdict.pr_number, max_pages=5, halt_on_forbidden=False, allow_retry=False) if is_gh else list_fn(verdict.repo, verdict.pr_number)
+            existing = _find_bot_blocked_findings_comment(comments, app_bot_login=app_bot_login, marker=marker)
+            if verdict.verdict == "pass" and existing is None:
                 return False
-            update_fn(verdict.repo, comment_id, body, halt_on_forbidden=False, allow_retry=False) if is_gh else update_fn(verdict.repo, comment_id, body)
+            if not _is_current_pr_head(reconciler, verdict):
+                return False
+            if existing is not None:
+                comment_id, existing_body = existing
+                if existing_body == body:
+                    return True
+                if not callable(update_fn := getattr(client, "update_managed_issue_comment", None)):
+                    _LOGGER.warning("Blocked findings PR comment mirror skipped for %s#%d lane=%s verdict=%s (missing_update_callback)", verdict.repo, verdict.pr_number, verdict.lane, verdict.verdict)
+                    return False
+                update_fn(verdict.repo, comment_id, body, halt_on_forbidden=False, allow_retry=False) if is_gh else update_fn(verdict.repo, comment_id, body)
+                return True
+            if not callable(post_fn := getattr(client, "post_managed_issue_comment", None)):
+                _LOGGER.warning("Blocked findings PR comment mirror skipped for %s#%d lane=%s verdict=%s (missing_post_callback)", verdict.repo, verdict.pr_number, verdict.lane, verdict.verdict)
+                return False
+            post_fn(verdict.repo, verdict.pr_number, body, halt_on_forbidden=False, allow_retry=False) if is_gh else post_fn(verdict.repo, verdict.pr_number, body)
             return True
-        if not callable(post_fn := getattr(client, "post_managed_issue_comment", None)):
-            _LOGGER.warning("Blocked findings PR comment mirror skipped for %s#%d lane=%s verdict=%s (missing_post_callback)", verdict.repo, verdict.pr_number, verdict.lane, verdict.verdict)
-            return False
-        post_fn(verdict.repo, verdict.pr_number, body, halt_on_forbidden=False, allow_retry=False) if is_gh else post_fn(verdict.repo, verdict.pr_number, body)
-        return True
     except Exception as exc:
         status_part = f" status={exc.status}" if isinstance(exc, GitHubAPIError) else ""
         _LOGGER.warning("Blocked findings PR comment mirror failed for %s#%d lane=%s verdict=%s (%s%s)", verdict.repo, verdict.pr_number, verdict.lane, verdict.verdict, type(exc).__name__, status_part)
         return False
 
 def make_verdict_callback(reconciler: Reconciler, *, include_structured_findings: bool | None = None) -> Callable[[AuditVerdictPayload], dict[str, Any]]:
-    def _on_verdict(verdict: AuditVerdictPayload) -> dict[str, Any]:
+    def _publish_check_run(verdict: AuditVerdictPayload) -> dict[str, Any]:
         if not _can_publish_verdict(reconciler, verdict.repo):
             if reconciler.client.profile.name == "shadow" or reconciler.repo_publish_mode(verdict.repo) != "active" or reconciler._effective_publish_context(verdict.repo, reconciler.publish_context_for_repo(verdict.repo), reconciler.get_repo_policy(verdict.repo)) != "code-mower/gate": raise _ShadowModeBlockedError("shadow_mode_blocked")  # noqa: E701
             raise RuntimeError("audit check-run publication requires active_pr_ops with allow_checks_write and trusted app_slug")
@@ -221,11 +246,15 @@ def make_verdict_callback(reconciler: Reconciler, *, include_structured_findings
         try: exists = _has_matching_check_run(reconciler.client, verdict.repo, payload, app_slug)  # noqa: E701
         except Exception as exc: raise _PrePublishLookupError(str(exc)) from exc  # noqa: E701
         if not exists: reconciler.client.create_audit_check_run(verdict.repo, **payload)  # noqa: E701
-        pr_comment_synced = sync_blocked_findings_pr_comment(reconciler, verdict, check_run_payload=payload, include_structured_findings=include_structured_findings)
         reconciler.invalidate_poll_freshness(verdict.repo, verdict.pr_number)
         try: reconciler.dispatcher.dispatch(ReconciliationTask.create(repo=verdict.repo, pr_number=verdict.pr_number, head_sha=verdict.head_sha, source="webhook", lane=verdict.lane, action="audit_verdict"))  # noqa: E701
         except Exception: pass  # noqa: E701
-        return {"pr_comment_synced": pr_comment_synced}
+        return payload
+    def _on_verdict(verdict: AuditVerdictPayload) -> dict[str, Any]:
+        payload = _publish_check_run(verdict)
+        return {"pr_comment_synced": sync_blocked_findings_pr_comment(reconciler, verdict, check_run_payload=payload, include_structured_findings=include_structured_findings)}
+    _on_verdict._publish_check_run = _publish_check_run  # type: ignore[attr-defined]
+    _on_verdict._sync_pr_comment = lambda v, pl: sync_blocked_findings_pr_comment(reconciler, v, check_run_payload=pl, include_structured_findings=include_structured_findings)  # type: ignore[attr-defined]
     return _on_verdict
 def wire_state_store(reconciler: Reconciler, state_store: GateStateStore, on_audit_verdict: Callable[[AuditVerdictPayload], Any] | None, *, enable_dispatch: bool = True, trusted_lanes: Sequence[str] | None = None) -> Callable[[AuditVerdictPayload], Any]:
     if reconciler.state_store is None: reconciler.attach_state_store(state_store)  # noqa: E701
@@ -337,15 +366,24 @@ def handle_audit_verdict(sig_headers: Sequence[str], raw_body: bytes, *, reconci
             if not (rsv := state_store.reserve_lease_for_completion(lease_token, worker_id, expected_key=ekey))["ok"]: return _lease_409(rsv)  # noqa: E701
         except (GateStateStoreValidationError, ValueError, TypeError, RepositoryNotAllowedError, RecursionError): return 400, {"error": "invalid_audit_verdict"}  # noqa: E701
         except _STORE_ERRORS: return _STORE_503  # noqa: E701
-        try: cb_res = (on_audit_verdict or make_verdict_callback(reconciler))(verdict)  # noqa: E701
+        cb = on_audit_verdict or make_verdict_callback(reconciler)
+        defer_publish = getattr(cb, "_publish_check_run", None)
+        defer_sync = getattr(cb, "_sync_pr_comment", None)
+        try:
+            if callable(defer_publish) and callable(defer_sync):
+                published_payload, cb_res = defer_publish(verdict), None
+            else:
+                published_payload, cb_res = None, cb(verdict)
         except _ShadowModeBlockedError: return (409, {"ok": False, "status": "superseded", "reason": "shadow_mode_blocked"}) if _release(state_store, lease_token, worker_id, "shadow_mode_blocked") else _STORE_503  # noqa: E701
         except _PrePublishLookupError: return (503, {"error": "audit_verdict_handler_failed", "retryable": True}) if _release(state_store, lease_token, worker_id) else _STORE_503  # noqa: E701
         except Exception: return 503, {"error": "audit_verdict_handler_failed", "retryable": False}  # noqa: E701
-        pr_comment_synced = bool(cb_res.get("pr_comment_synced", False)) if isinstance(cb_res, Mapping) else bool(cb_res)
         try: res = state_store.complete_job(lease_token, worker_id, verdict=verdict.verdict, digest=verdict.digest, summary=verdict.summary, findings_count=verdict.findings_count if verdict.findings_count is not None else len(verdict.findings or ()), expected_key=ekey, from_publishing=True)  # noqa: E701
         except (GateStateStoreValidationError, ValueError): return 400, {"error": "invalid_audit_verdict"}  # noqa: E701
         except _STORE_ERRORS: return _STORE_503  # noqa: E701
-        return (202, {"ok": True, "status": res["status"], "lane": verdict.lane, "verdict": verdict.verdict, "head_sha": verdict.head_sha, "pr_comment_synced": pr_comment_synced}) if res["ok"] else _lease_409(res)
+        if not res["ok"]:
+            return _lease_409(res)
+        pr_comment_synced = bool(defer_sync(verdict, published_payload)) if callable(defer_sync) and published_payload is not None else (bool(cb_res.get("pr_comment_synced", False)) if isinstance(cb_res, Mapping) else bool(cb_res))
+        return 202, {"ok": True, "status": res["status"], "lane": verdict.lane, "verdict": verdict.verdict, "head_sha": verdict.head_sha, "pr_comment_synced": pr_comment_synced}
     if not audit_verdict_secret or not sig_audit: return (400, {"error": "invalid_audit_verdict"}) if not audit_verdict_secret else (403, {"error": "invalid_signature"})  # noqa: E701
     try:
         verdict = _validate_verdict(reconciler, pl, trusted_lanes, audit_dispatch_ledger)
