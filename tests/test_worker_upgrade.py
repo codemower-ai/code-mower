@@ -424,6 +424,18 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         s_ok, obs_ok = _run_acq(drain_fn=lambda *_a, **_k: d_ok)
         self.assertEqual((s_ok.error, s_ok.drain_token, s_ok.drain_out and s_ok.drain_out["drained"], obs_ok.seen["mac-1"]), (None, tok, True, 100.0))
 
+        # Tighter observer.deadline caps initial drain acquisition; drain cleared during post-drain host revalidation sets drain_lost=True.
+        tight_obs = worker_upgrade._UpgradeStatusObserver(status_fn=lambda *_a, **_k: self.fail("must not poll"), monotonic=lambda: 5.0, deadline=4.0)
+        s_tight, _ = _run_acq(observer=tight_obs, drain_deadline=10.0, monotonic=lambda: 5.0, drain_fn=lambda *_a, **_k: self.fail("must not acquire past observer.deadline"))
+        self.assertEqual((s_tight.drain_attempted, "exceeded before drain acquisition" in str(s_tight.error)), (False, True))
+        lost_p = [0]
+        s_lost_post, _ = _run_acq(
+            drain_fn=lambda *_a, **_k: d_ok,
+            worker_status_fn=lambda **_k: _host_ok(wid="mac-rotated"),
+            status_fn=lambda *_a, **_k: (lost_p.__setitem__(0, lost_p[0] + 1), _status_snap([_wrow("mac-1", "3.1.0", 100.0, draining=True, drained=True)], draining=d_mk, global_draining=True) if lost_p[0] == 1 else _status_snap([_wrow("mac-1", "3.1.0", 105.0), _wrow("mac-rotated", "3.1.0", 105.0)]))[1],
+        )
+        self.assertEqual((s_lost_post.drain_lost, "cleared or replaced during post-drain host check" in str(s_lost_post.error)), (True, True))
+
 
 if __name__ == "__main__":
     unittest.main()

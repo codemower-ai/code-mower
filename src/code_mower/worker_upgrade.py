@@ -594,11 +594,14 @@ def _acquire_verified_drain(
     if wid != worker_drain.GLOBAL_DRAIN_TARGET:
         session.error = f"drain: requires global drain ('*'); targeted drain {wid!r} is unsupported"
         return session
-    if _finite_float(drain_deadline) is None:
+    if (valid_dl := _finite_float(drain_deadline)) is None:
         session.error = "drain: invalid non-finite drain_deadline"
         return session
-    obs_dl = _finite_float(observer.deadline) if observer.deadline is not None else None
-    observer.deadline = drain_deadline if obs_dl is None else min(obs_dl, drain_deadline)
+    if observer.deadline is not None and _finite_float(observer.deadline) is None:
+        session.error = "drain: invalid non-finite observer deadline"
+        return session
+    eff_deadline = valid_dl if observer.deadline is None else min(float(observer.deadline), valid_dl)
+    observer.deadline = eff_deadline
     observer.monotonic = monotonic
 
     def _record_tok(resp: Mapping[str, Any]) -> None:
@@ -606,7 +609,7 @@ def _acquire_verified_drain(
             session.drain_token = valid_tok
 
     try:
-        rem_acq = drain_deadline - float(monotonic())
+        rem_acq = eff_deadline - float(monotonic())
         if rem_acq <= 0:
             raise worker_drain.WorkerDrainError(f"drain_timeout ({valid_drain_timeout:g}s) exceeded before drain acquisition")
         session.drain_attempted = True
@@ -626,7 +629,7 @@ def _acquire_verified_drain(
             session.drain_token = resp_tok
         if not isinstance(d_res, Mapping) or d_res.get("ok") is not True or d_res.get("draining") is not True or (not use_default and d_res.get("drained") is not True) or resp_tok is None or session.drain_token is None or resp_tok != session.drain_token or d_res.get("reason") != drain_reason or d_res.get("requested_by") != clean_requested_by or d_res.get("worker_id") != wid:
             raise worker_drain.WorkerDrainError("worker drain did not complete cleanly")
-        if float(monotonic()) >= drain_deadline:
+        if float(monotonic()) >= eff_deadline:
             raise worker_drain.WorkerDrainError(f"drain_timeout ({valid_drain_timeout:g}s) exceeded during drain acquisition")
         session.drain_resp = d_res
         session.drain_out = {k: d_res[k] for k in ("ok", "worker_id", "draining", "drained", "in_flight_jobs", "waited", "polls", "elapsed_seconds") if k in d_res}
@@ -643,7 +646,7 @@ def _acquire_verified_drain(
     def _verify_idle() -> bool:
         assert session.drain_resp is not None
         try:
-            seen_map, _, own_err, lost = _verify_active_drain_and_baseline(observer.fetch_status, norm_cp_url, clean_tok, wid=wid, target_worker_id=old_wid, target_version=valid_ver, explicit_version=explicit_version, drain_resp=session.drain_resp, allow_insecure_localhost=eff_allow_loc, deadline=drain_deadline, sleep=sleep, monotonic=monotonic)
+            seen_map, _, own_err, lost = _verify_active_drain_and_baseline(observer.fetch_status, norm_cp_url, clean_tok, wid=wid, target_worker_id=old_wid, target_version=valid_ver, explicit_version=explicit_version, drain_resp=session.drain_resp, allow_insecure_localhost=eff_allow_loc, deadline=eff_deadline, sleep=sleep, monotonic=monotonic)
         except (worker_drain.WorkerDrainError, ValueError, OSError, runners.RunnerError) as exc:
             session.error = f"drain: {_scrub(str(exc), clean_tok, env_token, session.drain_token)}"
             return False
@@ -661,23 +664,35 @@ def _acquire_verified_drain(
 
     if not _verify_idle():
         return session
-    if float(monotonic()) >= drain_deadline:
+    if float(monotonic()) >= eff_deadline:
         session.error = f"drain: drain_timeout ({valid_drain_timeout:g}s) exceeded before post-drain host check"
         return session
+
+    def _post_status_fn(url: str, tok: str, **kw: Any) -> dict[str, Any]:
+        st = observer.fetch_status(url, tok, **kw)
+        assert session.drain_resp is not None
+        parsed = worker_drain._parse_status_snapshot(st) if isinstance(st, Mapping) else None
+        if parsed is not None and (wid not in parsed[0] or not worker_drain._marker_matches(parsed[0][wid], session.drain_resp)):
+            session.drain_lost = True
+        return st
+
     post_wid, post_err = preflight_worker_host(
         ssh_host=ssh_host, cp_url=norm_cp_url, token=clean_tok, worker_id=wid, target_version=valid_ver,
         explicit_version=explicit_version, allow_insecure_localhost=allow_insecure_localhost, check_control_plane=True,
         check_active_drains=False, env_token=env_token, worker_status_fn=worker_status_fn,
-        status_fn=observer.fetch_status, on_host_status=observer.observe_host_status,
-        run=run, env=env, home=home, deadline=drain_deadline, monotonic=monotonic,
+        status_fn=_post_status_fn, on_host_status=observer.observe_host_status,
+        run=run, env=env, home=home, deadline=eff_deadline, monotonic=monotonic,
     )
+    if session.drain_lost:
+        session.error = f"drain: worker drain ({wid}) was cleared or replaced during post-drain host check"
+        return session
     if post_err is not None:
         session.error = post_err
         return session
     if post_wid != old_wid:
         session.error = f"worker_id changed during drain from {old_wid!r} to {post_wid!r}; aborting before update"
         return session
-    if float(monotonic()) >= drain_deadline:
+    if float(monotonic()) >= eff_deadline:
         session.error = f"drain: drain_timeout ({valid_drain_timeout:g}s) exceeded during post-drain host check"
         return session
     _verify_idle()
