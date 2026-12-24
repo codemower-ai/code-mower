@@ -17,6 +17,7 @@ _THREAT_MODEL_DIR = "docs"
 MAX_THREAT_MODEL_BYTES = 8192
 _GIT_TIMEOUT_SECONDS = 10
 _REMOTE_ORIGIN_PREFIX = "refs/remotes/origin/"
+_LOCAL_DEFAULT_REFS = frozenset({"refs/heads/main", "refs/heads/master"})
 _HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
 _SAFE_NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
 
@@ -51,9 +52,11 @@ def resolve_verified_pr_default_branch_sha(
     return _verify_commit_object(root, norm, runner)
 
 
-def _decode_ascii(raw: bytes) -> str | None:
+def _decode_utf8(raw: bytes) -> str | None:
+    if b"\x00" in raw:
+        return None
     try:
-        return raw.decode("ascii").strip()
+        return raw.decode("utf-8").strip()
     except UnicodeDecodeError:
         return None
 
@@ -75,14 +78,14 @@ def _verify_commit_object(repo_root: Path, sha: object, runner: GitRunner) -> st
     if not isinstance(sha, str) or sha != sha.strip() or _HEX_SHA_RE.fullmatch(norm := sha.lower()) is None:
         return None
     proc = runner(repo_root, ("cat-file", "-t", norm))
-    return norm if proc.returncode == 0 and _decode_ascii(proc.stdout) == "commit" else None
+    return norm if proc.returncode == 0 and _decode_utf8(proc.stdout) == "commit" else None
 
 
-def _resolve_exact_remote_ref(repo_root: Path, full_ref: str, runner: GitRunner) -> str | None:
-    if not full_ref.startswith(_REMOTE_ORIGIN_PREFIX) or not is_safe_branch_ref(full_ref[len(_REMOTE_ORIGIN_PREFIX) :]):
+def _resolve_exact_ref(repo_root: Path, full_ref: str, *, prefix: str, runner: GitRunner) -> str | None:
+    if not full_ref.startswith(prefix) or not is_safe_branch_ref(full_ref[len(prefix) :]):
         return None
     proc = runner(repo_root, ("show-ref", "--verify", "--", full_ref))
-    line = _decode_ascii(proc.stdout) if proc.returncode == 0 else None
+    line = _decode_utf8(proc.stdout) if proc.returncode == 0 else None
     if not line or "\n" in line:
         return None
     parts = line.split(" ", 1)
@@ -102,15 +105,15 @@ def resolve_default_branch_ref(
     if explicit_default_branch is not None:
         if not is_safe_branch_ref(explicit_default_branch):
             return None
-        return _resolve_exact_remote_ref(root, f"{_REMOTE_ORIGIN_PREFIX}{explicit_default_branch}", runner)
+        return _resolve_exact_ref(root, f"{_REMOTE_ORIGIN_PREFIX}{explicit_default_branch}", prefix=_REMOTE_ORIGIN_PREFIX, runner=runner)
     sym_proc = runner(root, ("symbolic-ref", "-q", "refs/remotes/origin/HEAD"))
     if sym_proc.returncode == 0:
-        sym_ref = _decode_ascii(sym_proc.stdout)
-        return _resolve_exact_remote_ref(root, sym_ref, runner) if sym_ref else None
-    if allow_fallback_base_ref and fallback_base_ref is not None:
+        sym_ref = _decode_utf8(sym_proc.stdout)
+        return _resolve_exact_ref(root, sym_ref, prefix=_REMOTE_ORIGIN_PREFIX, runner=runner) if sym_ref else None
+    if allow_fallback_base_ref and fallback_base_ref in _LOCAL_DEFAULT_REFS:
         origin_proc = runner(root, ("config", "--get", "remote.origin.url"))
         if origin_proc.returncode != 0 or not origin_proc.stdout.strip():
-            return _verify_commit_object(root, fallback_base_ref, runner)
+            return _resolve_exact_ref(root, fallback_base_ref, prefix="refs/heads/", runner=runner)
     return None
 
 
@@ -146,12 +149,12 @@ def load_trusted_threat_model(
     file_entry = _ls_tree_single_entry(root, commit_sha, THREAT_MODEL_REL_PATH, runner)
     if file_entry is None or file_entry[:2] != (b"100644", b"blob"):
         return None
-    blob_oid = _decode_ascii(file_entry[2])
+    blob_oid = _decode_utf8(file_entry[2])
     if blob_oid is None or _HEX_SHA_RE.fullmatch(blob_oid := blob_oid.lower()) is None:
         return None
     size_proc = runner(root, ("cat-file", "-s", blob_oid))
-    size_text = _decode_ascii(size_proc.stdout) if size_proc.returncode == 0 else None
-    if size_text is None or not size_text.isdigit() or not (0 < (size := int(size_text)) <= MAX_THREAT_MODEL_BYTES):
+    size_text = _decode_utf8(size_proc.stdout) if size_proc.returncode == 0 else None
+    if size_text is None or not size_text.isascii() or not size_text.isdigit() or not (0 < (size := int(size_text)) <= MAX_THREAT_MODEL_BYTES):
         return None
     blob_proc = runner(root, ("cat-file", "blob", blob_oid))
     raw = blob_proc.stdout

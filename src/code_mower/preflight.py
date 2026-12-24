@@ -954,10 +954,15 @@ def build_preflight_prompt(diff: LocalDiff, *, lane: str, repo_root: Path, fail_
         "concise summary, and findings[] (severity P0|P1|P2|P3, concise plain-English title, repo-relative file, integer line, detail).\n"
     )
     diff_block = format_untrusted_diff_block(diff.diff_text)
+    local_default_ref = (
+        f"refs/heads/{diff.base_ref}"
+        if diff.base_ref in {"main", "master"}
+        else (diff.base_ref if diff.base_ref in {"refs/heads/main", "refs/heads/master"} else None)
+    )
     threat_model_text = code_mower_threat_model.load_trusted_threat_model(
         repo_root,
-        trusted_git_ref=diff.base_sha,
-        allow_fallback_base_ref=(diff.base_ref in {"main", "master", "refs/heads/main", "refs/heads/master"}),
+        trusted_git_ref=local_default_ref,
+        allow_fallback_base_ref=(local_default_ref is not None),
     )
     threat_model_block = (
         code_mower_threat_model.format_threat_model_prompt_block(threat_model_text).rstrip()

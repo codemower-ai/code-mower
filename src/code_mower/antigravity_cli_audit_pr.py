@@ -875,7 +875,6 @@ def run_antigravity_cli_audit(
     antigravity_api_key: str | None = None,
     repo_path: Path | None = None,
     base_ref: str = gemini_cli_audit_pr.DEFAULT_BASE_REF,
-    default_branch: str | None = None,
     verified_default_branch_sha: str | None = None,
     allow_historical_head: bool = False,
     historical_calibration: bool = False,
@@ -916,15 +915,13 @@ def run_antigravity_cli_audit(
     extra_args = (*ANTIGRAVITY_REQUIRED_FLAGS, "--json-schema", str(resolved_schema_path), *(("--effort", resolved_effort) if resolved_effort is not None else ()))
     help_sentinels = (*ANTIGRAVITY_HELP_SENTINELS, ANTIGRAVITY_EFFORT_HELP_SENTINEL) if resolved_effort is not None else ANTIGRAVITY_HELP_SENTINELS
     combined_context_text = context_pack_text
-    if repo_path is not None and not historical_calibration:
-        threat_model_text = (
-            code_mower_threat_model.load_trusted_threat_model(repo_path, verified_commit_sha=verified_default_branch_sha)
-            if verified_default_branch_sha is not None
-            else (code_mower_threat_model.load_trusted_threat_model(repo_path) if default_branch is None else None)
+    threat_block = ""
+    if repo_path is not None and not historical_calibration and verified_default_branch_sha is not None:
+        threat_model_text = code_mower_threat_model.load_trusted_threat_model(
+            repo_path, verified_commit_sha=verified_default_branch_sha,
         )
         if threat_model_text:
             threat_block = code_mower_threat_model.format_threat_model_prompt_block(threat_model_text).rstrip()
-            combined_context_text = f"{threat_block}\n\n{combined_context_text.strip()}" if combined_context_text.strip() else threat_block
     if resolved_delta_text:
         delta_section = _wrap_delta_context_for_prompt(resolved_delta_text)
         combined_context_text = f"{combined_context_text.rstrip()}\n\n{delta_section}" if combined_context_text.strip() else delta_section
@@ -963,6 +960,7 @@ def run_antigravity_cli_audit(
         ephemeral_home_provider="antigravity" if use_ephemeral_home else None,
         ephemeral_home_source=resolved_source_home if use_ephemeral_home else None,
         context_pack_text=combined_context_text,
+        **({"threat_model_block": threat_block} if threat_block else {}),
         extra_args=extra_args,
         required_help_sentinels=help_sentinels,
         model=resolved_model,
@@ -1208,11 +1206,10 @@ def main(argv: list[str] | None = None) -> int:
             resolved_repo_path = repo_paths[args.repo]
         if publication_mode != "none" and resolved_repo_path is None:
             raise ValueError("publishing Antigravity verdicts requires --repo-path or --repo-paths")
-        resolved_base_ref, effective_blockers, resolved_default_branch, resolved_default_sha = args.base_ref, None, None, None
+        resolved_base_ref, effective_blockers, resolved_default_sha = args.base_ref, None, None
         docs_ctx: tuple[str, Any, Any] | None = None
         if resolved_repo_path is not None and not (args.historical_calibration or args.allow_historical_head):
             pr_meta = gemini_cli_audit_pr.fetch_pull_request(args.repo, args.pr, token=token)
-            resolved_default_branch = code_mower_threat_model.extract_pr_default_branch(pr_meta)
             pr_base = pr_meta.get("base") if isinstance(pr_meta, Mapping) else None
             raw_base_branch = pr_base.get("ref") if isinstance(pr_base, Mapping) else None
             base_branch = raw_base_branch.strip() if isinstance(raw_base_branch, str) else ""
@@ -1285,7 +1282,6 @@ def main(argv: list[str] | None = None) -> int:
             antigravity_api_key=antigravity_api_key,
             repo_path=resolved_repo_path,
             base_ref=resolved_base_ref,
-            default_branch=resolved_default_branch,
             verified_default_branch_sha=resolved_default_sha,
             allow_historical_head=args.allow_historical_head,
             historical_calibration=args.historical_calibration,
