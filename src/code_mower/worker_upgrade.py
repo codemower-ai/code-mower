@@ -537,16 +537,32 @@ def upgrade_worker_safely(
     drain_token, d_res, new_wid, pre_upgrade_seen, pre_upgrade_online = None, None, None, {}, set()
     drain_attempted, update_uncertain, drain_uncertain, drain_lost, drain_retained, drain_confirmed_post = False, False, False, False, False, False
     settle_deadline: float | None = None
+    obs_deadline: list[float | None] = [None]
+
+    def _obs_status_fn(url: str, tok: str, **kw: Any) -> dict[str, Any]:
+        if eff_status_fn is worker_drain.fetch_worker_status and obs_deadline[0] is not None and "_deadline" not in kw:
+            if (rem_o := obs_deadline[0] - float(monotonic())) <= 0:
+                raise worker_drain.WorkerDrainError("drain_timeout exceeded")
+            kw = {**kw, "timeout_seconds": min(worker_drain.DEFAULT_REQUEST_TIMEOUT_SECONDS, rem_o), "_deadline": obs_deadline[0], "_monotonic": monotonic}
+        st = eff_status_fn(url, tok, **kw)
+        if isinstance(st, Mapping):
+            for k_w, v_s in _heartbeat_map(st).items():
+                pre_upgrade_seen[k_w] = max(pre_upgrade_seen.get(k_w, v_s), v_s)
+            for w_row in st.get("workers") or ():
+                if isinstance(w_row, Mapping) and not _is_confirmed_offline(w_row) and isinstance(w_id := w_row.get("worker_id"), str) and w_id.strip():
+                    pre_upgrade_online.add(w_id.strip())
+        return st
 
     old_wid, pre_err = preflight_worker_host(
         ssh_host=ssh_host, cp_url=norm_cp_url, token=clean_tok, worker_id=wid, target_version=valid_ver,
         explicit_version=explicit_version, allow_insecure_localhost=allow_insecure_localhost, check_control_plane=True,
-        env_token=env_token, worker_status_fn=worker_status_fn, status_fn=eff_status_fn, run=runner, env=safe_env, home=home,
+        env_token=env_token, worker_status_fn=worker_status_fn, status_fn=_obs_status_fn, run=runner, env=safe_env, home=home,
     )
     if pre_err is not None:
         w_errors.append(pre_err)
     else:
         drain_deadline = float(monotonic()) + valid_drain_timeout
+        obs_deadline[0] = drain_deadline
         try:
             def _record_tok(resp: Mapping[str, Any]) -> None:
                 nonlocal drain_token
@@ -569,9 +585,11 @@ def upgrade_worker_safely(
                 else:
                     d_kw: dict[str, Any] = {"worker_id": wid, "reason": drain_reason, "requested_by": clean_requested_by, "if_not_draining": True, "wait": True, "timeout_seconds": rem_acq, "allow_insecure_localhost": eff_allow_loc, "on_acquired": _record_tok}
                     d_res = drain_fn(norm_cp_url, clean_tok, **d_kw)
+                prior_tok = drain_token
                 if isinstance(d_res, Mapping):
                     _record_tok(d_res)
-                if not isinstance(d_res, Mapping) or d_res.get("ok") is not True or d_res.get("draining") is not True or (not use_default_drain and d_res.get("drained") is not True) or drain_token is None or d_res.get("reason") != drain_reason or d_res.get("requested_by") != clean_requested_by or d_res.get("worker_id") != wid:
+                resp_tok = d_res.get("drain_token").strip() if isinstance(d_res, Mapping) and isinstance(d_res.get("drain_token"), str) else ""
+                if not isinstance(d_res, Mapping) or d_res.get("ok") is not True or d_res.get("draining") is not True or (not use_default_drain and d_res.get("drained") is not True) or not resp_tok or (prior_tok is not None and resp_tok != prior_tok) or drain_token is None or d_res.get("reason") != drain_reason or d_res.get("requested_by") != clean_requested_by or d_res.get("worker_id") != wid:
                     raise worker_drain.WorkerDrainError("worker drain did not complete cleanly")
                 if float(monotonic()) >= drain_deadline:
                     raise worker_drain.WorkerDrainError(f"drain_timeout ({valid_drain_timeout:g}s) exceeded during drain acquisition")
@@ -587,13 +605,17 @@ def upgrade_worker_safely(
             def _check_drain_baseline() -> None:
                 nonlocal drain_lost, drain_out, pre_upgrade_seen, pre_upgrade_online
                 assert d_res is not None
+                prev_old_seen = pre_upgrade_seen.get(old_wid) if old_wid else None
                 try:
-                    seen_map, online_ids, own_err, lost = _verify_active_drain_and_baseline(eff_status_fn, norm_cp_url, clean_tok, wid=wid, target_worker_id=old_wid, target_version=valid_ver, explicit_version=explicit_version, drain_resp=d_res, allow_insecure_localhost=eff_allow_loc, deadline=drain_deadline, sleep=sleep, monotonic=monotonic)
+                    seen_map, online_ids, own_err, lost = _verify_active_drain_and_baseline(_obs_status_fn, norm_cp_url, clean_tok, wid=wid, target_worker_id=old_wid, target_version=valid_ver, explicit_version=explicit_version, drain_resp=d_res, allow_insecure_localhost=eff_allow_loc, deadline=drain_deadline, sleep=sleep, monotonic=monotonic)
                     if lost:
                         drain_lost = True
                     if own_err is not None:
                         w_errors.append(f"drain: {_scrub(own_err, clean_tok, env_token, drain_token)}")
                     elif seen_map is not None:
+                        if old_wid and prev_old_seen is not None and seen_map.get(old_wid, -math.inf) < prev_old_seen:
+                            w_errors.append(f"drain: targeted worker {old_wid!r} heartbeat regressed during pre-update verification")
+                            return
                         for k_w, v_s in seen_map.items():
                             pre_upgrade_seen[k_w] = max(pre_upgrade_seen.get(k_w, v_s), v_s)
                         pre_upgrade_online = pre_upgrade_online | online_ids
@@ -612,7 +634,7 @@ def upgrade_worker_safely(
                     post_wid, post_err = preflight_worker_host(
                         ssh_host=ssh_host, cp_url=norm_cp_url, token=clean_tok, worker_id=wid, target_version=valid_ver,
                         explicit_version=explicit_version, allow_insecure_localhost=allow_insecure_localhost, check_control_plane=True,
-                        check_active_drains=False, env_token=env_token, worker_status_fn=worker_status_fn, status_fn=eff_status_fn,
+                        check_active_drains=False, env_token=env_token, worker_status_fn=worker_status_fn, status_fn=_obs_status_fn,
                         run=runner, env=safe_env, home=home, deadline=drain_deadline, monotonic=monotonic,
                     )
                     if post_err is not None:
@@ -716,8 +738,8 @@ def upgrade_worker_safely(
                         if rem_res is not None and eff_resume is worker_drain.request_worker_resume:
                             r_kw["timeout_seconds"] = min(worker_drain.DEFAULT_REQUEST_TIMEOUT_SECONDS, rem_res)
                         r_res = eff_resume(norm_cp_url, clean_tok, **r_kw)
-                        if not isinstance(r_res, Mapping) or r_res.get("ok") is not True or r_res.get("draining") is not False:
-                            still_dr = isinstance(r_res, Mapping) and r_res.get("ok") is True and r_res.get("draining") is True
+                        if not isinstance(r_res, Mapping) or r_res.get("ok") is not True or r_res.get("worker_id") != wid or r_res.get("draining") is not False:
+                            still_dr = isinstance(r_res, Mapping) and r_res.get("ok") is True and r_res.get("worker_id") == wid and r_res.get("draining") is True
                             if still_dr:
                                 drain_retained = True
                             else:

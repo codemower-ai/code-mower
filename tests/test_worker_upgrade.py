@@ -377,13 +377,11 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
                 return _status_snap([_wrow("mac-1", "3.1.0", 95.0)])
             if polls[0] == 2:
                 return _status_snap([_wrow("mac-1", "3.1.0", 0.5, draining=True, drained=True, active_jobs=1)], draining=d_mk, global_draining=True)
-            if polls[0] == 3:
+            if polls[0] in (3, 4):
                 return _status_snap([_wrow("mac-1", "3.1.0", 105.0, draining=True, drained=True)], draining=d_mk, global_draining=True)
-            if polls[0] == 4:
-                return _status_snap([_wrow("mac-1", "3.1.0", 100.0, draining=True, drained=True)], draining=d_mk, global_draining=True)
             if polls[0] == 5:
                 order.append("revalidate_drain")
-                return _status_snap([_wrow("mac-1", "3.1.0", 100.0, draining=True, drained=True)], draining=d_mk, global_draining=True)
+                return _status_snap([_wrow("mac-1", "3.1.0", 105.0, draining=True, drained=True)], draining=d_mk, global_draining=True)
             if polls[0] == 6:
                 return _status_snap([_wrow("mac-1", "3.2.0", 103.0, draining=True, drained=True)], draining=d_mk, global_draining=True)
             if polls[0] == 7:
@@ -573,6 +571,29 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
             resume_fn=lambda *_a, **kw: (own_res.append(kw["expected_drain_token"]), {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0})[1],
         )
         self.assertEqual((res_own["ok"], "did not complete cleanly" in res_own["error"], own_res), (False, True, [DRAIN_TOKEN]))
+        # Worker seen on an intermediate drain poll is preserved in pre_upgrade_online; mismatched resume worker_id fails closed.
+        ob_sr, ob_p = [""], [0]
+        res_ob = worker_upgrade.upgrade_worker_safely(
+            cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0",
+            worker_status_fn=lambda **_kw: _host_ok(),
+            drain_fn=lambda *_a, **kw: (ob_sr.__setitem__(0, kw["reason"]), _dres("*", kw["reason"]))[1],
+            worker_update_fn=lambda **_kw: _upd_ok("ghost-1", "3.2.0"),
+            resume_fn=lambda *_a, **_kw: self.fail("must not resume after colliding rotation"),
+            status_fn=lambda *_a, **_kw: (ob_p.__setitem__(0, ob_p[0] + 1), _status_snap([_wrow("mac-1", "3.1.0", 95.0)]) if ob_p[0] == 1 else (_status_snap([_wrow("mac-1", "3.1.0", 96.0, draining=True, drained=True, active_jobs=1), _wrow("ghost-1", "3.1.0", 96.0, draining=True, drained=True)], draining=[{"worker_id": "*", "reason": ob_sr[0], "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": DRAIN_ID}], global_draining=True) if ob_p[0] == 2 else _status_snap([_wrow("mac-1", "3.1.0", 100.0, draining=True, drained=True)], draining=[{"worker_id": "*", "reason": ob_sr[0], "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": DRAIN_ID}], global_draining=True)))[1],
+            sleep=lambda _s: None, monotonic=lambda: 0.0,
+        )
+        self.assertEqual((res_ob["ok"], "already active on another worker" in res_ob["error"]), (False, True))
+        rm_sr, rm_p = [""], [0]
+        res_rm = worker_upgrade.upgrade_worker_safely(
+            cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0",
+            worker_status_fn=lambda **_kw: _host_ok(),
+            drain_fn=lambda *_a, **kw: (rm_sr.__setitem__(0, kw["reason"]), _dres("*", kw["reason"]))[1],
+            worker_update_fn=lambda **_kw: _upd_ok("mac-1", "3.2.0"),
+            resume_fn=lambda *_a, **_kw: {"ok": True, "worker_id": "mac-1", "draining": False, "in_flight_jobs": 0},
+            status_fn=lambda *_a, **_kw: (rm_p.__setitem__(0, rm_p[0] + 1), _status_snap([_wrow("mac-1", "3.1.0", 95.0)]) if rm_p[0] == 1 else _status_snap([_wrow("mac-1", "3.1.0" if rm_p[0] <= 4 else "3.2.0", 98.0 + rm_p[0] * 3.0, draining=True, drained=True)], draining=[{"worker_id": "*", "reason": rm_sr[0], "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": DRAIN_ID}], global_draining=True))[1],
+            sleep=lambda _s: None, monotonic=lambda: 0.0,
+        )
+        self.assertEqual((res_rm["ok"], res_rm.get("drain_uncertain"), "invalid resume response" in res_rm["error"]), (False, True, True))
 
 
 if __name__ == "__main__":
