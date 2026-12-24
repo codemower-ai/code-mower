@@ -17,7 +17,7 @@ from . import __version__, worker
 
 MAX_RESPONSE_BYTES, WORKER_STATUS_SCHEMA, GLOBAL_DRAIN_TARGET = worker.MAX_RESPONSE_BYTES, "code_mower.workerStatus.v1", "*"
 DEFAULT_REQUEST_TIMEOUT_SECONDS, DEFAULT_WAIT_TIMEOUT_SECONDS, DEFAULT_POLL_INTERVAL_SECONDS = 15.0, 120.0, 2.0
-MAX_REASON_LEN, MAX_REQUESTED_BY_LEN = 256, 128
+MAX_TIMEOUT_SECONDS, MAX_REASON_LEN, MAX_REQUESTED_BY_LEN = 86_400.0, 256, 128
 _PRINTABLE_ASCII_RE = re.compile(r"^[ -~]+\Z")
 
 
@@ -41,15 +41,15 @@ def _validate_text(raw: Any, *, name: str, max_len: int) -> str:
     return raw
 
 
-def _validate_timeout(raw: Any, name: str, *, allow_zero: bool) -> float:
+def _validate_timeout(raw: Any, name: str, *, allow_zero: bool, max_value: float | None = None) -> float:
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         raise WorkerDrainError(f"{name} must be a finite number")
     try:
         val = float(raw)
     except OverflowError:
         raise WorkerDrainError(f"{name} must be a finite number") from None
-    if not math.isfinite(val) or (val < 0.0 if allow_zero else val <= 0.0):
-        raise WorkerDrainError(f"{name} must be finite and {'>= 0' if allow_zero else '> 0'}")
+    if not math.isfinite(val) or (val < 0.0 if allow_zero else val <= 0.0) or (max_value is not None and val > max_value):
+        raise WorkerDrainError(f"{name} must be finite and within supported bounds")
     return val
 
 
@@ -96,7 +96,7 @@ def _control_plane_request(
         clean_token = worker._validate_secret_token(token, worker.WORKER_TOKEN_ENV_KEY)
     except (worker.WorkerError, ValueError) as exc:
         raise WorkerDrainError(worker._redact_secret(str(exc), token)) from None
-    valid_timeout = _validate_timeout(timeout_seconds, "timeout_seconds", allow_zero=False)
+    valid_timeout = _validate_timeout(timeout_seconds, "timeout_seconds", allow_zero=False, max_value=MAX_TIMEOUT_SECONDS)
     headers = {"Authorization": f"Bearer {clean_token}", "Accept": "application/json", "User-Agent": f"code-mower-worker/{__version__}"}
     raw_body: bytes | None = None
     if payload is not None:
@@ -125,7 +125,7 @@ def _control_plane_request(
         with suppress(Exception):
             exc.close()
         raise _http_status_error(context, code) from None
-    except (urlerror.URLError, http.client.HTTPException, OSError, TimeoutError) as exc:
+    except (urlerror.URLError, http.client.HTTPException, OSError, TimeoutError, ValueError, RuntimeError) as exc:
         raise WorkerDrainError(f"{context} failed: {type(exc).__name__}") from None
     if not isinstance(raw_resp, (bytes, bytearray)):
         raise WorkerDrainError(f"{context} returned unreadable response body")
@@ -172,7 +172,7 @@ def request_worker_resume(
     wid = _validate_worker_id(worker_id)
     resp = _control_plane_request(control_plane_url, token, method="POST", endpoint="/worker/resume", payload={"worker_id": wid}, timeout_seconds=timeout_seconds, allow_insecure_localhost=allow_insecure_localhost, opener=opener)
     in_flight = _non_neg_int(resp.get("in_flight_jobs"))
-    if resp.get("ok") is not True or resp.get("worker_id") != wid or type(resp.get("draining")) is not bool or in_flight is None:
+    if resp.get("ok") is not True or resp.get("worker_id") != wid or type(resp.get("draining")) is not bool or (wid == GLOBAL_DRAIN_TARGET and resp["draining"]) or in_flight is None:
         raise WorkerDrainError("control-plane POST /worker/resume returned invalid response payload")
     return {"ok": True, "worker_id": wid, "draining": resp["draining"], "in_flight_jobs": in_flight}
 
@@ -268,9 +268,9 @@ def drain_and_wait(
     """Request worker drain and optionally wait until target reports 0 in-flight jobs."""
     if type(wait) is not bool:
         raise WorkerDrainError("wait must be a boolean")
-    wait_timeout = _validate_timeout(timeout_seconds, "timeout_seconds", allow_zero=True)
-    poll_interval = _validate_timeout(poll_interval_seconds, "poll_interval_seconds", allow_zero=False)
-    req_timeout = _validate_timeout(request_timeout_seconds, "request_timeout_seconds", allow_zero=False)
+    wait_timeout = _validate_timeout(timeout_seconds, "timeout_seconds", allow_zero=True, max_value=MAX_TIMEOUT_SECONDS)
+    poll_interval = _validate_timeout(poll_interval_seconds, "poll_interval_seconds", allow_zero=False, max_value=MAX_TIMEOUT_SECONDS)
+    req_timeout = _validate_timeout(request_timeout_seconds, "request_timeout_seconds", allow_zero=False, max_value=MAX_TIMEOUT_SECONDS)
     drain_resp = request_worker_drain(
         control_plane_url, token, worker_id=worker_id, reason=reason, requested_by=requested_by,
         timeout_seconds=req_timeout, allow_insecure_localhost=allow_insecure_localhost, opener=opener,

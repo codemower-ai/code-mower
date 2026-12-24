@@ -119,6 +119,7 @@ class WorkerDrainClientTests(unittest.TestCase):
         self.assertEqual((res["worker_id"], res["drained"], res["polls"]), ("mac-mini-1", True, 2))
         self.assertEqual(worker_drain.request_worker_resume(BASE_URL, TOKEN, worker_id="mac-mini-1", opener=opener)["draining"], False)
         self.assertEqual(worker_drain.request_worker_resume(BASE_URL, TOKEN, worker_id="mac-mini-1", opener=opener)["draining"], True)
+        self.assertRaisesRegex(worker_drain.WorkerDrainError, "invalid response payload", worker_drain.request_worker_resume, BASE_URL, TOKEN, worker_id="*", opener=_StubOpener([_FakeResp({"ok": True, "worker_id": "*", "draining": True, "in_flight_jobs": 0})]))
 
         self.assertEqual(worker_drain.is_target_drained(_status(global_draining=False, in_flight=0, drained=False, workers=[], draining_workers=[_marker("w-new")]), worker_id="w-new"), (True, 0))
         self.assertEqual(worker_drain.is_target_drained(_status(global_draining=False, in_flight=1, drained=False, workers=[], draining_workers=[_marker("w-new")]), worker_id="w-new"), (False, 1))
@@ -162,14 +163,14 @@ class WorkerDrainClientTests(unittest.TestCase):
         ):
             self.assertRaises(worker_drain.WorkerDrainError, worker_drain.request_worker_drain, BASE_URL, TOKEN, opener=_StubOpener([_FakeResp(bad_body)]))
 
-        for exc_obj in (urlerror.URLError(f"proxy failed with Bearer {TOKEN}"), urlerror.HTTPError(f"{BASE_URL}/worker/drain", 401, f"Unauthorized {TOKEN}", {}, io.BytesIO(TOKEN.encode()))):
+        for exc_obj in (urlerror.URLError(f"proxy failed with Bearer {TOKEN}"), urlerror.HTTPError(f"{BASE_URL}/worker/drain", 401, f"Unauthorized {TOKEN}", {}, io.BytesIO(TOKEN.encode())), ValueError(f"bad redirect Location with {TOKEN}")):
             with self.assertRaises(worker_drain.WorkerDrainError) as ctx:
                 worker_drain.request_worker_drain(BASE_URL, TOKEN, opener=_StubOpener([exc_obj]))
             self.assertNotIn(TOKEN, str(ctx.exception))
 
         for bad_kw in ({"worker_id": ""}, {"worker_id": "../evil"}, {"worker_id": "bad..id"}, {"worker_id": "bad id"}, {"worker_id": "-leading"}, {"reason": "a" * 257}, {"reason": "bad\nline"}, {"requested_by": "b" * 129}):
             self.assertRaises(worker_drain.WorkerDrainError, worker_drain.request_worker_drain, BASE_URL, TOKEN, **bad_kw)  # type: ignore[arg-type]
-        for bad_num in (True, False, -1.0, math.nan, math.inf, 10**400):
+        for bad_num in (True, False, -1.0, math.nan, math.inf, 10**400, 1e308, worker_drain.MAX_TIMEOUT_SECONDS + 1.0):
             self.assertRaises(worker_drain.WorkerDrainError, worker_drain.drain_and_wait, BASE_URL, TOKEN, timeout_seconds=bad_num)
             self.assertRaises(worker_drain.WorkerDrainError, worker_drain.drain_and_wait, BASE_URL, TOKEN, poll_interval_seconds=bad_num)
         self.assertRaises(worker_drain.WorkerDrainError, worker_drain.drain_and_wait, BASE_URL, TOKEN, poll_interval_seconds=0.0)
