@@ -59,6 +59,7 @@ import subprocess
 import sys
 import textwrap
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -240,7 +241,8 @@ def fetch_file_content(repo: str, path: str, ref: str, *, token: str) -> Optiona
     try:
         meta = _gh_request(
             "GET",
-            f"/repos/{repo}/contents/{path}?ref={ref}",
+            f"/repos/{repo}/contents/{urllib.parse.quote(path, safe='/')}"
+            f"?ref={urllib.parse.quote(ref, safe='')}",
             token=token,
         )
     except urllib.error.HTTPError as exc:
@@ -251,6 +253,8 @@ def fetch_file_content(repo: str, path: str, ref: str, *, token: str) -> Optiona
         # Directory listing — we asked for a path that's actually a directory.
         return None
     if meta.get("type") != "file":
+        return None
+    if meta.get("path") != path:
         return None
     encoding = meta.get("encoding", "")
     content = meta.get("content", "")
