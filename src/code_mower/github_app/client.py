@@ -1338,6 +1338,7 @@ class GitHubAppClient:
         return resp.payload
 
     def _is_valid_put_token(self, token_override: InstallationToken | None, slug: str) -> bool:
+        allowed_perms = {"contents": "write", "pull_requests": "write", "metadata": "read"}
         return (
             isinstance(token_override, InstallationToken)
             and isinstance(token_override.token, str) and bool(token_override.token.strip())
@@ -1345,8 +1346,10 @@ class GitHubAppClient:
             and not token_override.is_expiring(now=datetime.fromtimestamp(self._clock(), tz=timezone.utc), refresh_skew_seconds=0)
             and token_override.repository_selection == "selected"
             and token_override.repositories == (slug,)
+            and isinstance(token_override.permissions, Mapping)
             and token_override.permissions.get("contents") == "write"
             and token_override.permissions.get("pull_requests") == "write"
+            and all(isinstance(k, str) and isinstance(v, str) and allowed_perms.get(k) == v for k, v in token_override.permissions.items())
         )
 
     def update_pr_branch(self, repo: str, pr_number: int, *, expected_head_sha: str, token_override: InstallationToken | None = None) -> dict[str, Any]:
@@ -1362,7 +1365,7 @@ class GitHubAppClient:
         path, body = f"{self._repo_prefix(slug)}/pulls/{num}/update-branch", {"expected_head_sha": cleaned_sha}
         self._validate_request_policy("PUT", path, body)
         self._token_provider.assert_not_halted(repo=slug)
-        resp = self.request("PUT", path, body=body, halt_on_forbidden=False, token_override=token_override, allow_retry=False)
+        resp = self.request("PUT", path, body=body, halt_on_unauthorized=False, halt_on_forbidden=False, token_override=token_override, allow_retry=False)
         if not isinstance(resp.payload, dict):
             raise GitHubAPIError("PUT", path, 502, "update-branch response was not a JSON object")
         return resp.payload

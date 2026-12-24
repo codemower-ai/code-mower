@@ -8,7 +8,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any
 
-from code_mower.github_app import GitHubAppClient, InstallationToken, InstallationTokenProvider, PermissionProfileError, RawHttpResponse
+from code_mower.github_app import GitHubAPIError, GitHubAppClient, InstallationToken, InstallationTokenProvider, PermissionProfileError, RawHttpResponse
 from code_mower.github_app.state_store import GateStateStore
 from tests.test_github_app import FakeClock, FakeGitHubServer, _dummy_signer, _json_response, _make_config, _token_response
 
@@ -20,6 +20,7 @@ class _BranchClientServer(FakeGitHubServer):
     def __init__(self) -> None:
         super().__init__(profile_name="active_pr_ops", allow_actions_read=True)
         self.update_calls: list[tuple[str, dict[str, Any]]] = []
+        self.update_status: int = 202
 
     def auth_transport(self, method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float) -> RawHttpResponse:
         exp = datetime.fromtimestamp(self.clock() + 3600, tz=timezone.utc)
@@ -30,6 +31,8 @@ class _BranchClientServer(FakeGitHubServer):
         tail, pl = path.strip("/").split("/")[3:], (json.loads(body.decode("utf-8")) if body else {})
         if method == "PUT" and len(tail) == 3 and tail[0] == "pulls" and tail[2] == "update-branch":
             self.update_calls.append((path, pl))
+            if self.update_status >= 400:
+                return _json_response(self.update_status, {"message": "auth error"})
             return _json_response(202, {"message": "Updating pull request branch."})
         return super().api_transport(method, url, headers, body, timeout)
 
@@ -50,9 +53,10 @@ class PrStewardBranchStoreAndClientTests(unittest.TestCase):
         srv = _BranchClientServer()
         future = datetime.fromtimestamp(srv.clock() + 3600, tz=timezone.utc)
         expired = datetime.fromtimestamp(srv.clock() - 1, tz=timezone.utc)
-        ok = InstallationToken(token="ghs_ok", expires_at=future, permissions={"contents": "write", "pull_requests": "write"}, repositories=(REPO,))
+        ok = InstallationToken(token="ghs_ok", expires_at=future, permissions={"contents": "write", "pull_requests": "write", "metadata": "read"}, repositories=(REPO,))
         bad_expired = InstallationToken(token="ghs_exp", expires_at=expired, permissions={"contents": "write", "pull_requests": "write"}, repositories=(REPO,))
         bad_all = InstallationToken(token="ghs_all", expires_at=future, permissions={"contents": "write", "pull_requests": "write"}, repository_selection="all", repositories=(REPO,))
+        bad_extra = InstallationToken(token="ghs_extra", expires_at=future, permissions={"contents": "write", "pull_requests": "write", "workflows": "write"}, repositories=(REPO,))
         bad_no_pr = InstallationToken(token="ghs_bad", expires_at=future, permissions={"contents": "write"}, repositories=(REPO,))
         bad_no_contents = InstallationToken(token="ghs_bad_c", expires_at=future, permissions={"pull_requests": "write"}, repositories=(REPO,))
         bad_repo = InstallationToken(token="ghs_bad2", expires_at=future, permissions={"contents": "write", "pull_requests": "write"}, repositories=(OTHER_REPO,))
@@ -61,13 +65,19 @@ class PrStewardBranchStoreAndClientTests(unittest.TestCase):
         with self.assertRaises(PermissionProfileError):
             _make_client(srv, profile_name="active", allow_auto_merge=False).update_pr_branch(REPO, 7, expected_head_sha=SHA_A, token_override=ok)
         cli = _make_client(srv)
-        for bad in (None, bad_expired, bad_all, bad_no_pr, bad_no_contents, bad_repo):
+        for bad in (None, bad_expired, bad_all, bad_extra, bad_no_pr, bad_no_contents, bad_repo):
             with self.assertRaises(PermissionProfileError):
                 cli.update_pr_branch(REPO, 7, expected_head_sha=SHA_A, token_override=bad)
         with self.assertRaises(ValueError):
             cli.update_pr_branch(REPO, 7, expected_head_sha="bad", token_override=ok)
         res = cli.update_pr_branch(REPO, 7, expected_head_sha=SHA_A, token_override=ok)
         self.assertEqual((res["message"], srv.update_calls), ("Updating pull request branch.", [(f"/repos/{REPO}/pulls/7/update-branch", {"expected_head_sha": SHA_A})]))
+        for status in (401, 403):
+            srv.update_status = status
+            with self.assertRaises(GitHubAPIError) as cm:
+                cli.update_pr_branch(REPO, 7, expected_head_sha=SHA_A, token_override=ok)
+            self.assertEqual(cm.exception.status, status)
+            cli.token_provider.assert_not_halted(repo=REPO)
 
     def test_store_pending_refresh_ttl_release_complete_and_cap(self) -> None:
         clock = FakeClock(1000.0)
