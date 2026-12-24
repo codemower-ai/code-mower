@@ -133,6 +133,10 @@ class PrStewardBranchUpdateTests(unittest.TestCase):
             srv.comments[(REPO, 31)] = [{"id": 501, "body": "Just discussing `CODE_MOWER_BUILDER_LINEAGE` in prose.", "user": {"login": "random", "type": "User"}}]
             rec2.reconcile_pr(REPO, 31)
             self.assertEqual(len(srv.update_calls), 7)
+            srv.setup_pr(45, head_sha=SHA_A)
+            srv.comments[(REPO, 45)] = [{"id": 545, "body": _lineage_body(45, SHA_A), "user": {"login": "owner", "type": "User"}}]
+            rec2.reconcile_pr(REPO, 45)
+            self.assertEqual((len(srv.update_calls), store.get_steward_branch_update(REPO, 45)), (7, (0, frozenset())))
             for pr_n, body, author in ((32, _lineage_body(32, SHA_A), "owner"), (37, '<!-- CODE_MOWER_BUILDER_LINEAGE {"v":1} -->', "random")):
                 srv.setup_pr(pr_n, head_sha=SHA_A)
                 confirmed = {**json.loads(json.dumps(srv.prs[(REPO, pr_n)])), "comments": 0}
@@ -181,3 +185,17 @@ class PrStewardBranchUpdateTests(unittest.TestCase):
             confirmed40, rec_meta = {**json.loads(json.dumps(srv.prs[(REPO, 40)])), "comments": 0}, Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
             rec_meta._client.update_pr_branch = lambda *a, **k: (srv.prs[(REPO, 40)].__setitem__("labels", [{"name": "builder:codex"}]), (_ for _ in ()).throw(GitHubAppAuthError("reset")))[1]  # type: ignore[method-assign]
             self.assertEqual((_run_upd(rec_meta, _snap(40, pol), confirmed40), store.get_steward_branch_update_status(REPO, 40, head_sha=SHA_A, now=srv.clock())), (("drifted", SHA_A), "pending"))
+            # Same-head metadata drift during PR ops does NOT replay PR ops; slow PUT refreshes pending TTL post-submit!
+            srv.setup_pr(43, head_sha=SHA_A)
+            rec_nr, nr_ops, nr_merges = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store), [], []
+            rec_nr._reconcile_active_pr_ops = lambda snap, *a, **k: (nr_ops.append(snap.pr_number), srv.prs[(REPO, 43)].__setitem__("labels", [{"name": "builder:codex"}]), None)[2]  # type: ignore[method-assign]
+            rec_nr._maybe_auto_merge_pr = lambda snap, *a, **k: (nr_merges.append(snap.pr_number), False)[1]  # type: ignore[method-assign]
+            rec_nr.reconcile_pr(REPO, 43)
+            self.assertEqual((nr_ops, nr_merges, rec_nr._pr_poll_freshness[f"{REPO}#43"][2]), ([43], [], "code-mower/gate:steward_metadata_drifted"))
+            srv.setup_pr(44, head_sha=SHA_A)
+            rec_slow = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
+            rec_slow._client._timeout_seconds = 90.0
+            orig_slow_put = rec_slow._client.update_pr_branch
+            rec_slow._client.update_pr_branch = lambda *a, **k: (srv.clock.sleep(75.0), orig_slow_put(*a, **k))[1]  # type: ignore[method-assign]
+            rec_slow.reconcile_pr(REPO, 44)
+            self.assertEqual(store.get_steward_branch_update_status(REPO, 44, head_sha=SHA_A, now=srv.clock() + 45.0), "pending")

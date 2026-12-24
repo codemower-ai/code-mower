@@ -3920,7 +3920,8 @@ class Reconciler:
                 post_plan = _plan_for(post_pr, require_live_default=True)
                 if not (post_plan.should_update and post_plan.expected_head_sha == live_plan.expected_head_sha):
                     return "skipped", None
-                if not self._state_store.try_reserve_steward_branch_update(slug, pr_number, head_sha=live_plan.expected_head_sha, max_updates=3, now=self._clock()):
+                put_ttl = max(60.0, float(getattr(self._client, "_timeout_seconds", 30.0)) + 15.0)
+                if not self._state_store.try_reserve_steward_branch_update(slug, pr_number, head_sha=live_plan.expected_head_sha, max_updates=3, pending_ttl_seconds=put_ttl, now=self._clock()):
                     if self._state_store.get_steward_branch_update_status(slug, pr_number, head_sha=live_plan.expected_head_sha, now=self._clock()) == "pending":
                         return "ambiguous", None
                     return "skipped", None
@@ -3950,6 +3951,10 @@ class Reconciler:
                             return "drifted", None
                     update_attempted = True
                     self._client.update_pr_branch(slug, pr_number, expected_head_sha=live_plan.expected_head_sha, token_override=tok)
+                    try:
+                        self._state_store.mark_steward_branch_update_pending(slug, pr_number, head_sha=live_plan.expected_head_sha, now=self._clock())
+                    except (GateStateStoreError, sqlite3.Error):
+                        pass
                     return "updated", None
                 except (RateLimitExceededError, GitHubAppRateLimitError):
                     _release(live_plan.expected_head_sha)
@@ -4896,7 +4901,7 @@ class Reconciler:
                     with self._policy_lock:
                         if self._policy_generations.get(slug, 0) != snapshot_policy_gen:
                             return _HeadMoved(head_sha=expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
-                    profile, branch_updated = self._client.profile, False
+                    profile, branch_updated, steward_upd = self._client.profile, False, "skipped"
                     if (profile.name == "active_pr_ops" and profile.allows_pr_ops and repo_mode == "active"
                             and self._client.token_provider.config.profile.name == profile.name
                             and publish_context == GATE_STATUS_CONTEXT and not self._client.token_provider.is_halted_for(repo=slug)):
@@ -4916,12 +4921,9 @@ class Reconciler:
                             snapshot_started_at=snapshot_started_at,
                         )
                         steward_upd, steward_head = self._reconcile_pr_steward_branch_update(snapshot, confirmed_pr, repo_mode=repo_mode, publish_context=publish_context, snapshot_policy_gen=snapshot_policy_gen)
-                        with self._policy_lock:
-                            if self._policy_generations.get(slug, 0) != snapshot_policy_gen:
-                                return _HeadMoved(head_sha=steward_head or expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
-                        if steward_upd == "drifted":
-                            return _HeadMoved(head_sha=steward_head or expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
-                        branch_updated = steward_upd in {"updated", "ambiguous"}
+                        if steward_upd == "drifted" and steward_head and steward_head != snapshot.head_sha:
+                            return _HeadMoved(head_sha=steward_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
+                        branch_updated = steward_upd in {"updated", "ambiguous", "drifted"}
                     auto_merged = False if branch_updated else self._maybe_auto_merge_pr(
                         snapshot, confirmed_pr, effective_verdict=effective_verdict, publish_result=pub,
                         repo_mode=repo_mode, publish_context=publish_context, snapshot_policy_gen=snapshot_policy_gen,
@@ -4929,7 +4931,12 @@ class Reconciler:
                     if auto_merged:
                         self._forget_open_pr(slug, pr_number)
                     else:
-                        freshness_state = f"{publish_context}:branch_update_pending" if branch_updated else f"{publish_context}:{effective_verdict.state}"
+                        if steward_upd == "drifted":
+                            freshness_state = f"{publish_context}:steward_metadata_drifted"
+                        elif branch_updated:
+                            freshness_state = f"{publish_context}:branch_update_pending"
+                        else:
+                            freshness_state = f"{publish_context}:{effective_verdict.state}"
                         if not self._record_pr_freshness_for_policy(slug, pr_number, snapshot.head_sha, snapshot.updated_at, freshness_state, snapshot_policy_gen):
                             return _HeadMoved(head_sha=expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
                     return PrReconcileResult(
