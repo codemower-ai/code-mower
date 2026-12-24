@@ -131,6 +131,9 @@ def preflight_worker_host(
     deadline: float | None = None, monotonic: Callable[[], float] = time.monotonic,
 ) -> tuple[str | None, str | None]:
     """Validate worker service health/config against its actual LaunchAgent env and check active drains."""
+    if deadline is not None:
+        if (deadline := _finite_float(deadline)) is None:
+            return None, "worker_status: invalid non-finite deadline"
     eff_env = os.environ if env is None else env
     safe_env = {k: v for k, v in eff_env.items() if k != worker.WORKER_TOKEN_ENV_KEY}
     base_runner = _sanitized_runner(run, safe_env)
@@ -372,6 +375,9 @@ def _verify_active_drain_and_baseline(
     deadline: float, sleep: Callable[[float], Any], monotonic: Callable[[], float],
 ) -> tuple[dict[str, float] | None, set[str], str | None, bool]:
     """Poll until our drain is verified active and the target worker reports a fresh post-drain idle heartbeat."""
+    if (valid_dl := _finite_float(deadline)) is None:
+        return None, set(), "invalid non-finite deadline before worker update", False
+    deadline = valid_dl
     if not target_worker_id or not target_worker_id.strip():
         return None, set(), "missing target_worker_id before worker update", False
     if wid not in (worker_drain.GLOBAL_DRAIN_TARGET, target_worker_id):
@@ -429,6 +435,9 @@ def _wait_draining_worker_ready(
     allow_insecure_localhost: bool, deadline: float, sleep: Callable[[float], Any], monotonic: Callable[[], float],
 ) -> tuple[float | None, float | None, str | None, bool, bool]:
     """Wait while drain is active until upgraded worker reports a fresh idle heartbeat at target_version."""
+    if (valid_dl := _finite_float(deadline)) is None:
+        return None, None, "invalid non-finite deadline before post-restart verification", False, False
+    deadline = valid_dl
     old_base = _finite_float(pre_upgrade_seen.get(old_wid))
     if old_base is None:
         return None, None, f"missing valid pre-upgrade heartbeat baseline for worker {old_wid!r}", False, False

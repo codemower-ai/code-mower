@@ -328,6 +328,11 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
             status_fn=lambda *_a, **_kw: _status_snap([_wrow("mac-1", "3.5.0", 20.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
         )
         self.assertEqual((skip_wid, "running worker version 3.5.0 is ahead of target 3.2.0" in str(skip_err)), (None, True))
+        # Non-finite deadlines fail closed before any host probe or /worker/status polling.
+        for bad_dl in (float("nan"), float("inf"), float("-inf"), True):
+            self.assertIn("non-finite deadline", str(worker_upgrade.preflight_worker_host(ssh_host=None, cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.2.0", deadline=bad_dl, worker_status_fn=lambda **_kw: self.fail("must not probe"))[1]))  # type: ignore[arg-type]
+            self.assertIn("non-finite deadline", str(worker_upgrade._verify_active_drain_and_baseline(lambda *_a, **_kw: self.fail("must not poll"), GATE_URL, SECRET_TOKEN, wid="*", target_worker_id="mac-1", target_version="3.2.0", explicit_version=False, drain_resp=d_resp, allow_insecure_localhost=False, deadline=bad_dl, sleep=lambda _s: None, monotonic=lambda: 0.0)[2]))  # type: ignore[arg-type]
+            self.assertIn("non-finite deadline", str(worker_upgrade._wait_draining_worker_ready(lambda *_a, **_kw: self.fail("must not poll"), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", new_wid="mac-1", target_version="3.2.0", drain_resp=d_resp, pre_upgrade_seen={"mac-1": 15.0}, allow_insecure_localhost=False, deadline=bad_dl, sleep=lambda _s: None, monotonic=lambda: 0.0)[2]))  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":
