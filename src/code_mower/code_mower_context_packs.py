@@ -13,6 +13,9 @@ import argparse
 import fnmatch
 import hashlib
 import json
+import os
+import secrets
+import stat
 import sys
 from pathlib import PurePosixPath
 from typing import Any, Iterable, Mapping
@@ -316,6 +319,158 @@ def _path_is_relative_to(path: Path, root: Path) -> bool:
     return True
 
 
+_DIR_OPEN_FLAGS = (
+    (getattr(os, "O_PATH", 0) or getattr(os, "O_SEARCH", 0) or os.O_RDONLY)
+    | getattr(os, "O_DIRECTORY", 0)
+)
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_DIR_FD_SUPPORTED = {
+    os.open, os.mkdir, os.stat, os.unlink, os.rename, os.readlink
+} <= os.supports_dir_fd
+_MAX_OUTPUT_SYMLINKS = 40
+
+
+def _dir_identity(fd: int) -> tuple[int, int]:
+    st = os.fstat(fd)
+    return st.st_dev, st.st_ino
+
+
+def _dir_fd_is_inside(fd: int, roots: set[tuple[int, int]]) -> bool:
+    current = os.dup(fd)
+    try:
+        while True:
+            identity = _dir_identity(current)
+            if identity in roots:
+                return True
+            parent = os.open("..", _DIR_OPEN_FLAGS, dir_fd=current)
+            os.close(current)
+            current = parent
+            if _dir_identity(current) == identity:
+                return False
+    finally:
+        os.close(current)
+
+
+def _open_child_dir(parent_fd: int, name: str, *, create: bool = True) -> int | None:
+    """Open (creating if needed and ``create``) directory ``name`` under ``parent_fd``.
+
+    Symlinks are never followed; ``None`` is returned when ``name`` is one.
+    """
+
+    for attempt in range(2):
+        try:
+            return os.open(name, _DIR_OPEN_FLAGS | _NOFOLLOW, dir_fd=parent_fd)
+        except FileNotFoundError as exc:
+            if not create:
+                raise ValueError(f"context pack output symlink target does not exist: {name}") from exc
+            if attempt:
+                raise
+            try:
+                os.mkdir(name, dir_fd=parent_fd)
+            except FileExistsError:
+                pass
+        except OSError as exc:
+            st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            if stat.S_ISLNK(st.st_mode):
+                return None
+            raise ValueError(f"context pack output path is not a directory: {name}") from exc
+    raise AssertionError("unreachable")
+
+
+def _open_output_dir(output_dir: Path, untrusted_roots: Iterable[Path]) -> int:
+    """Open ``output_dir`` as a pinned directory fd, refusing symlinks inside untrusted roots.
+
+    Symlinks outside the untrusted roots are resolved one hop at a time so each
+    target component gets the same check. Containment is decided by directory
+    identity (device and inode), not path spelling, so case or alias
+    differences cannot bypass it. ``..`` is refused in ``output_dir`` so the
+    checked path and the reported path are always the same.
+    """
+
+    if not _DIR_FD_SUPPORTED:
+        raise ValueError("context pack materialization requires dir_fd support on this platform")
+    if ".." in output_dir.parts:
+        raise ValueError(f"context pack output directory must not contain ..: {output_dir}")
+    roots: set[tuple[int, int]] = set()
+    for root in untrusted_roots:
+        try:
+            st = os.stat(root)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ValueError(f"cannot inspect untrusted root for context pack output: {root}") from exc
+        roots.add((st.st_dev, st.st_ino))
+    absolute = Path(os.path.abspath(output_dir))
+    # Components of symlink targets are never created: (part, create) pairs.
+    pending = [(part, True) for part in absolute.parts[1:]]
+    followed = 0
+    fd = os.open(absolute.anchor, _DIR_OPEN_FLAGS)
+    try:
+        while pending:
+            part, create = pending.pop(0)
+            if part in {"", "."}:
+                continue
+            if part == "..":
+                child = os.open("..", _DIR_OPEN_FLAGS, dir_fd=fd)
+            else:
+                child = _open_child_dir(fd, part, create=create)
+            if child is None:
+                if _dir_fd_is_inside(fd, roots):
+                    raise ValueError(f"refusing to write context pack output through symlink {part}")
+                followed += 1
+                if followed > _MAX_OUTPUT_SYMLINKS:
+                    raise ValueError(f"too many symlinks in context pack output directory: {output_dir}")
+                target = Path(os.readlink(part, dir_fd=fd))
+                target_parts = target.parts[1:] if target.is_absolute() else target.parts
+                pending[:0] = [(target_part, False) for target_part in target_parts]
+                if target.is_absolute():
+                    child = os.open(target.anchor, _DIR_OPEN_FLAGS)
+                else:
+                    continue
+            os.close(fd)
+            fd = child
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _write_output_file(output_fd: int, relative_path: PurePosixPath, data: bytes) -> None:
+    """Write ``data`` under the pinned ``output_fd`` refusing symlinks at every component."""
+
+    fd = os.dup(output_fd)
+    try:
+        for part in relative_path.parts[:-1]:
+            child = _open_child_dir(fd, part)
+            if child is None:
+                raise ValueError(f"refusing to write context pack output through symlink {relative_path}")
+            os.close(fd)
+            fd = child
+        name = relative_path.parts[-1]
+        try:
+            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            st = None
+        if st is not None and not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"refusing to overwrite non-regular context pack output {relative_path}")
+        tmp_name = f".tmp-{secrets.token_hex(8)}.part"
+        tmp_fd = os.open(
+            tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600, dir_fd=fd
+        )
+        try:
+            with os.fdopen(tmp_fd, "wb") as handle:
+                handle.write(data)
+            os.replace(tmp_name, name, src_dir_fd=fd, dst_dir_fd=fd)
+        except BaseException:
+            try:
+                os.unlink(tmp_name, dir_fd=fd)
+            except FileNotFoundError:
+                pass
+            raise
+    finally:
+        os.close(fd)
+
+
 def materialize_context_pack_plan(
     plan: Mapping[str, Any],
     *,
@@ -348,7 +503,33 @@ def materialize_context_pack_plan(
     }
     if not default_repo and len(non_default_plan_file_repos) == 1:
         resolved_repo_roots.setdefault(next(iter(non_default_plan_file_repos)), repo_root)
-    output_dir.mkdir(parents=True, exist_ok=True)
+    output_fd = _open_output_dir(
+        output_dir, [Path.cwd(), repo_root, *resolved_repo_roots.values()]
+    )
+    try:
+        return _materialize_into(
+            plan,
+            output_fd=output_fd,
+            output_dir=output_dir,
+            repo_root=repo_root,
+            default_repo=default_repo,
+            resolved_repo_roots=resolved_repo_roots,
+            require_files=require_files,
+        )
+    finally:
+        os.close(output_fd)
+
+
+def _materialize_into(
+    plan: Mapping[str, Any],
+    *,
+    output_fd: int,
+    output_dir: Path,
+    repo_root: Path,
+    default_repo: str,
+    resolved_repo_roots: dict[str, Path],
+    require_files: bool,
+) -> dict[str, Any]:
     warnings = list(plan.get("warnings", [])) if isinstance(plan.get("warnings"), list) else []
     materialized_packs: list[dict[str, Any]] = []
 
@@ -443,8 +624,7 @@ def materialize_context_pack_plan(
             else:
                 artifact_relative_path = PurePosixPath(pack_id) / relative_artifact_path
             artifact_path = output_dir / artifact_relative_path
-            artifact_path.parent.mkdir(parents=True, exist_ok=True)
-            artifact_path.write_bytes(data)
+            _write_output_file(output_fd, artifact_relative_path, data)
             materialized_entry = {
                 "path": relative_path,
                 "exists": True,
@@ -484,7 +664,11 @@ def materialize_context_pack_plan(
         "warnings": warnings,
     }
     manifest_path = output_dir / "context-pack-manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _write_output_file(
+        output_fd,
+        PurePosixPath(manifest_path.name),
+        (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+    )
     manifest["manifest_path"] = str(manifest_path)
     return manifest
 
