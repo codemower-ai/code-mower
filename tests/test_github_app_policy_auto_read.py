@@ -1,7 +1,7 @@
 """Unit tests for Wave 2 PR-G1: policy auto-read, SQLite caching, and push invalidation (Ref #1420)."""
 from __future__ import annotations
 
-import base64, hashlib, json, socket, unittest  # noqa: E401
+import base64, json, socket, unittest  # noqa: E401
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -74,7 +74,7 @@ class PolicyAutoReadTests(unittest.TestCase):
     def test_sqlite_cache_ttl_corrupt_eviction_privacy_and_race_guards(self) -> None:
         server = _AutoReadServer(); server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_V2_A, sha=BLOB_1)  # noqa: E702
         cli, ckpt = _make_client(server, allow_private=True, default_branches={REPO: "main"}), ReconciliationCheckpoint()
-        main_actor, proj_v1 = f"github_api_auto_read:{hashlib.sha256(b'main').hexdigest()[:24]}", policy_parity.export_repo_policy_projection(POLICY_V1)
+        main_actor, proj_v1 = f"github_api_auto_read:{Reconciler._branch_tag('main')}", policy_parity.export_repo_policy_projection(POLICY_V1)
         with GateStateStore(":memory:", clock=server.clock) as store:
             rec = Reconciler(cli, webhook_secret=WEBHOOK_HMAC_FIXTURE, checkpoint=ckpt, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=60.0)
             self.assertEqual(rec._effective_publish_context(REPO, GATE_STATUS_CONTEXT, rec.get_repo_policy(REPO)), GATE_STATUS_CONTEXT)
