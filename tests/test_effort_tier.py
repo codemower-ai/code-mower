@@ -12,7 +12,8 @@ from tools import antigravity_shadow_helper
 
 
 def _raw(old_mode: str, new_mode: str, status: str, path: str) -> bytes:
-    return f":{old_mode} {new_mode} {'0' * 40} {'1' * 40} {status}\x00{path}\x00".encode("utf-8")
+    o1, o2 = ("0" * 40 if status == "A" else "a" * 40), ("0" * 40 if status == "D" else "b" * 40)
+    return f":{old_mode} {new_mode} {o1} {o2} {status}\x00{path}\x00".encode("utf-8")
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -55,12 +56,12 @@ class EffortTierTests(unittest.TestCase):
             self.assertEqual(effort_tier.classify_diff_effort_tier(raw), "low")
         for raw in (_raw("100644", "100644", "M", "src/app.py"), _raw("000000", "100644", "A", "tests/.hidden/test_x.py"), _raw("100644", "000000", "D", "tests/test_old.py")):
             self.assertEqual(effort_tier.classify_diff_effort_tier(raw), "medium")
-        for path in ("auth/login.py", "src/security/policy.py", "db/migrations/001.sql", ".github/workflows/ci.yml", ".code-mower/policy.yml", "code-mower.yml", "CODEOWNERS", "src/code_mower/github_app/reconciler.py", "src/code_mower/config.py", "tests/auth/test_login.py"):
+        for path in ("auth/login.py", "src/security/policy.py", "db/migrations/001.sql", ".github/workflows/ci.yml", ".code-mower/policy.yml", "code-mower.yml", "CODEOWNERS", "gate/check.py", "src/code_mower/github_app/reconciler.py", "src/code_mower/config.py", "tools/helper.py", "tests/auth/test_login.py"):
             self.assertEqual(effort_tier.classify_diff_effort_tier(_raw("100644", "100644", "M", path)), "high")
         self.assertEqual(effort_tier.classify_diff_effort_tier(_raw("100644", "100644", "M", "billing/pay.py"), protected_paths=("billing/",)), "high")
         self.assertEqual(effort_tier.classify_diff_effort_tier(_raw("100644", "100644", "M", "docs/guide.md"), path_profile_rules={"docs/guide.md": "regulated"}), "high")
         self.assertEqual(effort_tier.classify_diff_effort_tier(_raw("100644", "100644", "M", "docs/guide.md"), path_profile_rules=["docs/guide.md"]), "high")
-        for bad_raw in (b"", b"bad", b":100644 100644\x00x\x00", _raw("100644", "000000", "D", "src/app.py"), _raw("100644", "100755", "M", "src/app.py"), _raw("000000", "120000", "A", "docs/link.md"), _raw("160000", "160000", "M", "submod"), b"\xff\x00\xff\x00"):
+        for bad_raw in (b"", b"bad", b":100644 100644\x00x\x00", b":100644 100644 " + b"z" * 40 + b" " + b"b" * 40 + b" M\x00docs/guide.md\x00", b":100644 100644 " + b"0" * 40 + b" " + b"b" * 40 + b" M\x00docs/guide.md\x00", _raw("100644", "000000", "D", "src/app.py"), _raw("100644", "100755", "M", "src/app.py"), _raw("000000", "120000", "A", "docs/link.md"), _raw("160000", "160000", "M", "submod"), b"\xff\x00\xff\x00"):
             self.assertEqual(effort_tier.classify_diff_effort_tier(bad_raw), "high")
 
     def test_resolve_effort_for_git_diff_on_real_repo(self) -> None:
@@ -70,6 +71,8 @@ class EffortTierTests(unittest.TestCase):
             docs_sha = _commit(repo, "docs/guide.md", "updated\n", "docs")
             self.assertIsNone(effort_tier.resolve_effort_for_git_diff(repo, base_sha, docs_sha, None, configured_effort=None))
             self.assertEqual(effort_tier.resolve_effort_for_git_diff(repo, base_sha, docs_sha, None, configured_effort="medium"), "medium")
+            self.assertEqual(effort_tier.resolve_effort_for_git_diff(repo, base_sha, docs_sha, None, configured_effort="auto"), "low")
+            _git(repo, "config", "core.abbrev", "4")
             self.assertEqual(effort_tier.resolve_effort_for_git_diff(repo, base_sha, docs_sha, None, configured_effort="auto"), "low")
             self.assertEqual(effort_tier.resolve_trusted_effort_for_git_diff(repo, base_sha, docs_sha, lambda rp, a: _git(rp, *a)), "low")
             self.assertEqual(effort_tier.resolve_trusted_effort_for_git_diff(repo, base_sha, docs_sha, mock.Mock(side_effect=OSError("git fail"))), "high")
@@ -117,7 +120,8 @@ class EffortTierTests(unittest.TestCase):
         captured_claude: list[list[str]] = []
         with mock.patch("shutil.which", return_value="/usr/bin/claude"), mock.patch.object(claude_audit_pr, "_run_claude_audit_once", side_effect=lambda cfg, cmd, prompt, **kw: (captured_claude.append(list(cmd)), (claude_audit_pr.ClaudeVerdict("PASS", "ok"), "{}", "", 0, None))[1]):
             claude_audit_pr.run_claude_audit(claude_audit_pr.ClaudeAuditConfig(github_token="tok", repo_paths={"a/b": Path(".")}, effort="low"), "prompt")
-        self.assertEqual((captured_claude[0][captured_claude[0].index("--effort") + 1], claude_audit_pr.ClaudeAuditConfig("tok", {}).effort_explicit, claude_audit_pr.ClaudeAuditConfig("tok", {}, effort="high").effort_explicit, claude_audit_pr.replace(claude_audit_pr.ClaudeAuditConfig("tok", {}), max_budget_usd="2.00").effort_explicit), ("low", False, True, False))
+        base_claude = claude_audit_pr.ClaudeAuditConfig("tok", {})
+        self.assertEqual((captured_claude[0][captured_claude[0].index("--effort") + 1], base_claude.effort_explicit, claude_audit_pr.ClaudeAuditConfig("tok", {}, effort="high").effort_explicit, claude_audit_pr.replace(base_claude, max_budget_usd="2.00").effort_explicit, claude_audit_pr.replace(base_claude, effort="low").effort_explicit, claude_audit_pr.replace(base_claude, effort="high").effort_explicit, claude_audit_pr.replace(base_claude, effort=None).effort_explicit), ("low", False, True, False, True, True, True))
         agy_argv = antigravity_cli_audit_pr.build_antigravity_audit_argv(workspace_dir=Path("."), prompt_instruction="audit", effort="low", env={})
         self.assertEqual(agy_argv[agy_argv.index("--effort") + 1], "low")
 
@@ -132,12 +136,19 @@ class EffortTierTests(unittest.TestCase):
             rep_ov = preflight.run_preflight(repo_root=repo, base_ref=base_sha, builder="antigravity", lane="claude", env={"CLAUDE_AUDIT_EFFORT": "high"}, runner=_ok)
             rep_mix = preflight.run_preflight(repo_root=repo, base_ref=base_sha, builder="antigravity", lane="codex,claude", env={"CLAUDE_AUDIT_EFFORT": "high"}, runner=_ok)
             rep_omit = preflight.run_preflight(repo_root=repo, base_ref=base_sha, builder="antigravity", lane="claude", env={"CLAUDE_AUDIT_EFFORT": ""}, runner=_ok)
-            self.assertEqual((rep_ov["effort"], rep_ov["lanes"][0]["effort"], "effort" in rep_mix, rep_mix["lane_efforts"], "effort" in rep_omit, "effort" in rep_omit["lanes"][0]), ("high", "high", False, {"codex": "low", "claude": "high"}, False, False))
+            with mock.patch.dict(os.environ, {"CLAUDE_AUDIT_EFFORT": "high", antigravity_cli_audit_pr.ANTIGRAVITY_EFFORT_ENV_VAR: "high"}, clear=False):
+                rep_iso = preflight.run_preflight(repo_root=repo, base_ref=base_sha, builder="antigravity", lane="claude", env={}, runner=_ok)
+                rep_iso_agy = preflight.run_preflight(repo_root=repo, base_ref=base_sha, builder="codex", lane="antigravity", env={}, runner=_ok)
+            self.assertEqual((rep_ov["effort"], rep_ov["lanes"][0]["effort"], "effort" in rep_mix, rep_mix["lane_efforts"], "effort" in rep_omit, "effort" in rep_omit["lanes"][0], rep_iso["effort"], rep_iso_agy["effort"]), ("high", "high", False, {"codex": "low", "claude": "high"}, False, False, "low", "low"))
 
             v1_repo, _ = _init_repo(str(Path(tmp) / "v1"))
             v1_base = _commit(v1_repo, "code-mower.yml", "version: 1\naudit:\n  effort: auto\n  protected_paths: [\"docs/\"]\n", "v1 cfg")
             _commit(v1_repo, "docs/guide.md", "protected doc\n", "doc edit\n\nCODE_MOWER_BUILDER:antigravity")
             self.assertEqual(preflight.run_preflight(repo_root=v1_repo, base_ref=v1_base, builder="antigravity", lane="codex", runner=_ok)["effort"], "high")
+            r_repo, _ = _init_repo(str(Path(tmp) / "v1r"))
+            r_base = _commit(r_repo, "code-mower.yml", "version: 1\naudit:\n  effort: auto\n  path_profile_rules:\n    docs/: regulated\n", "v1 rules")
+            r_head = _commit(r_repo, "docs/guide.md", "regulated doc\n", "doc edit\n\nCODE_MOWER_BUILDER:antigravity")
+            self.assertEqual((effort_tier.resolve_trusted_effort_for_git_diff(r_repo, r_base, r_head, lambda rp, a: _git(rp, *a)), preflight.run_preflight(repo_root=r_repo, base_ref=r_base, builder="antigravity", lane="codex", runner=_ok)["effort"]), ("high", "high"))
 
             cmds: list[list[str]] = []
             def _fake_exec(lane: str, cmd: Any, **kw: Any) -> subprocess.CompletedProcess[str]:

@@ -17,11 +17,12 @@ EFFORT_TIERS: tuple[str, ...] = ("low", "medium", "high")
 EFFORT_POLICY_VALUES: tuple[str, ...] = ("auto", "low", "medium", "high")
 HIGH_RISK_PATH_PATTERNS: tuple[str, ...] = (
     "auth/", "security/", "migrations/", ".github/workflows/",
-    ".code-mower/", "code-mower.yml", "CODEOWNERS", "src/code_mower/github_app/",
+    ".code-mower/", "code-mower.yml", "CODEOWNERS", "gate/", "src/code_mower/", "tools/",
 )
 _TEST_CODE_EXTS: tuple[str, ...] = (".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs")
 _REGULAR_MODES = frozenset({"100644", "100755"})
 _GIT_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+_GIT_OID_RE = re.compile(r"^[0-9a-f]{4,64}$")
 
 
 def _import_config() -> Any:
@@ -71,8 +72,10 @@ def classify_diff_effort_tier(raw_git_diff_z: bytes, *, protected_paths: Sequenc
         try: meta, rel_path = tokens[idx].decode("utf-8"), tokens[idx + 1].decode("utf-8")  # noqa: E701
         except UnicodeDecodeError: return "high"  # noqa: E701
         if not meta.startswith(":") or len(parts := meta[1:].split()) != 5: return "high"  # noqa: E701
-        old_mode, new_mode, _o1, _o2, status = parts
-        valid_regular = (status == "A" and old_mode == "000000" and new_mode in _REGULAR_MODES) or (status == "M" and old_mode in _REGULAR_MODES and new_mode in _REGULAR_MODES) or (status == "D" and old_mode in _REGULAR_MODES and new_mode == "000000")
+        old_mode, new_mode, old_oid, new_oid, status = parts
+        if not (_GIT_OID_RE.fullmatch(old_oid) and _GIT_OID_RE.fullmatch(new_oid)): return "high"  # noqa: E701
+        z1, z2 = set(old_oid) == {"0"}, set(new_oid) == {"0"}
+        valid_regular = (status == "A" and old_mode == "000000" and new_mode in _REGULAR_MODES and z1 and not z2) or (status == "M" and old_mode in _REGULAR_MODES and new_mode in _REGULAR_MODES and not z1 and not z2) or (status == "D" and old_mode in _REGULAR_MODES and new_mode == "000000" and not z1 and z2)
         norm_path = policy_profiles._normalize_changed_path(rel_path) if valid_regular else None
         if norm_path is None or (cf := norm_path.casefold()) in seen_cf: return "high"  # noqa: E701
         seen_cf.add(cf); entries.append((norm_path, status, old_mode, new_mode))  # noqa: E702
@@ -109,7 +112,7 @@ def resolve_effort_for_git_diff(repo_root: Path | str, trusted_ref: str, head_re
         mb_res = _git(["merge-base", "--all", b_sha, h_sha])
         mb_lines = [ln.strip().lower() for ln in str(mb_res.stdout or "").splitlines() if ln.strip()]
         if mb_res.returncode != 0 or len(mb_lines) != 1 or not _GIT_SHA40_RE.fullmatch(mb_lines[0]): return "high"  # noqa: E701
-        diff_res = _git(["diff", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", "--no-renames", "--raw", "-z", mb_lines[0], h_sha, "--"], False)
+        diff_res = _git(["diff", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", "--no-renames", "--no-abbrev", "--raw", "-z", mb_lines[0], h_sha, "--"], False)
         return classify_diff_effort_tier(diff_res.stdout, protected_paths=protected_paths, path_profile_rules=path_profile_rules) if diff_res.returncode == 0 else "high"
     except (OSError, subprocess.SubprocessError, ValueError):
         return "high"
@@ -121,8 +124,15 @@ def resolve_trusted_effort_for_git_diff(local_repo: Path | str, trusted_ref: str
     try:
         cfg, _ = cm_config.read_trusted_repo_config(Path(local_repo), trusted_ref, run_git)
         if cfg is None or (configured := cm_config.configured_audit_effort(cfg)) is None: return None  # noqa: E701
-        prot = cm_config.protected_paths_from_config(cfg)
-        merged_rules = policy_profiles.parse_path_profile_rules(path_profile_rules) if path_profile_rules else {}
+        prot, raw_audit = cm_config.protected_paths_from_config(cfg), cfg.get("audit")
+        # Mirror config.resolve_docs_only_blocker_severities: honor legacy raw audit.path_profile_rules fail-closed.
+        cfg_rules = raw_audit.get("path_profile_rules") if isinstance(raw_audit, Mapping) else None
+        merged_rules: dict[str, str] = {}
+        if cfg_rules is not None:
+            if not isinstance(cfg_rules, Mapping): return "high"  # noqa: E701
+            merged_rules.update(policy_profiles.parse_path_profile_rules(cfg_rules))
+        if path_profile_rules:
+            merged_rules.update(policy_profiles.parse_path_profile_rules(path_profile_rules))
     except Exception:
         return "high"
     return resolve_effort_for_git_diff(local_repo, trusted_ref, head_ref, run_git, configured_effort=configured, protected_paths=prot, path_profile_rules=merged_rules or ())

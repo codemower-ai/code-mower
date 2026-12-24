@@ -1519,7 +1519,6 @@ class _RepoAuditPolicy:
     max_diff_bytes: int | None = None
     docs_only_severities: tuple[str, ...] | None = None
     effort: str | None = None
-    effort_protected_paths: tuple[str, ...] | None = None
 
 
 def _policy_from_spec(spec: Any, *, source: str) -> _RepoAuditPolicy:
@@ -1598,10 +1597,9 @@ def _load_repo_policy(repo_root: Path, *, trusted_ref: str, load_profile: bool =
         raise PreflightError("INVALID_CONFIG", f"invalid audit.docs_only_severities in {rel}: {exc}") from exc
     try:
         configured_effort = code_mower_config.configured_audit_effort(raw)
-        effort_prot = code_mower_config.protected_paths_from_config(raw) if configured_effort is not None else None
     except ValueError as exc:
         raise PreflightError("INVALID_CONFIG", f"invalid audit.effort in {rel}: {exc}") from exc
-    return _RepoAuditPolicy(source=rel, profile=repo_profile, blockers=blockers, docs_only_severities=docs_only, effort=configured_effort, effort_protected_paths=effort_prot)
+    return _RepoAuditPolicy(source=rel, profile=repo_profile, blockers=blockers, docs_only_severities=docs_only, effort=configured_effort)
 
 
 def _load_repo_audit_policy(repo_root: Path, *, trusted_ref: str, load_profile: bool = True) -> tuple[policy_profiles.PolicyProfile | None, frozenset[str] | None]:
@@ -1671,6 +1669,12 @@ def run_preflight(
     resolved_profile = (max((explicit_profile, repo_profile), key=lambda p: policy_profiles.POLICY_PROFILE_STRICTNESS[p.name]) if (explicit_profile is not None and repo_profile is not None) else (explicit_profile or repo_profile or policy_profiles.resolve_policy_profile(None)))
     active_prof, default_fail_on = (resolved_profile.name if (explicit_profile is not None or repo_profile is not None) else None), resolved_profile.default_fail_on
     protected_paths = repo_policy.protected_paths
+    def _preflight_git_text(rp: Path, args: Sequence[str]) -> str:
+        proc = _run_git(rp, tuple(args))
+        if proc.returncode != 0:
+            raise ValueError("git command failed")
+        return proc.stdout
+
     if repo_blockers is not None or active_prof is not None or protected_paths is not None or repo_policy.docs_only_severities is not None:
         changed = _collect_changed_paths_for_policy(root, diff.base_sha, diff.head_sha)
         if changed == () and diff.files == 0:
@@ -1691,11 +1695,6 @@ def run_preflight(
                     resolved_profile = policy_profiles.resolve_policy_profile("regulated")
                     eff_blockers = eff_blockers | frozenset(resolved_profile.blocking_severities)
             if explicit_profile is None and repo_policy.docs_only_severities is not None:
-                def _preflight_git_text(rp: Path, args: Sequence[str]) -> str:
-                    proc = _run_git(rp, tuple(args))
-                    if proc.returncode != 0:
-                        raise ValueError("git command failed")
-                    return proc.stdout
                 eff_blockers, _ = code_mower_config.resolve_docs_only_blocker_severities(
                     root, diff.base_sha, diff.head_sha, _preflight_git_text, effective_blockers=eff_blockers,
                 )
@@ -1705,13 +1704,22 @@ def run_preflight(
         repo_root=root, builder=builder, env=env, head_sha=diff.head_sha
     )
     selected_lanes = select_preflight_lanes(lane, builder_families, policy_lanes=repo_policy.lanes)
-    resolved_effort = effort_tier.resolve_effort_for_git_diff(
-        root, diff.base_sha, diff.head_sha, None,
-        configured_effort=repo_policy.effort,
-        protected_paths=repo_policy.effort_protected_paths or repo_policy.protected_paths or (),
+    resolved_effort = (
+        effort_tier.resolve_trusted_effort_for_git_diff(root, diff.base_sha, diff.head_sha, _preflight_git_text)
+        if repo_policy.effort is not None
+        else None
     )
-    effort_env = {**os.environ, **env} if env is not None else os.environ
-    lane_efforts = {ln: _resolve_effective_lane_effort(ln, resolved_effort, env=effort_env) for ln in selected_lanes}
+    effort_env = os.environ if env is None else env
+    lane_efforts = {
+        ln: _resolve_effective_lane_effort(
+            ln,
+            resolved_effort,
+            # Preserve legacy `_run_main(..., env={})` compatibility for default Antigravity subprocesses
+            # when no policy effort is configured and the subprocess runner already reads os.environ.
+            env=(os.environ if (ln == "antigravity" and resolved_effort is None and runner is None and env is not None and not env) else effort_env),
+        )
+        for ln in selected_lanes
+    }
     unique_efforts = {lane_efforts[ln] for ln in selected_lanes}
     if len(unique_efforts) == 1:
         only_effort = next(iter(unique_efforts))
