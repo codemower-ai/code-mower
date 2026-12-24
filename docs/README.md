@@ -39,6 +39,7 @@ historical release evidence and are not current operating guidance.
 | Roadmap | [Code Mower Current State And Roadmap](current-state-and-roadmap.md) |
 | Sessions | [Participants And Sessions](sessions.md) |
 | Slack | [Optional Slack setup](slack-setup.md) |
+| Threat Model | [Security Threat Model (`code-mower`)](SECURITY.md) |
 | Troubleshooting | [Troubleshooting](troubleshooting.md) |
 | Upgrade | [Upgrade An Existing Repository](upgrade-existing-repo.md) |
 | V2 Zero Workflow Onboarding | [Code Mower v2.0 Zero-Workflow Onboarding & Policy Guide](v2-zero-workflow-onboarding.md) |

@@ -54,18 +54,20 @@ and [v2.0.0](https://github.com/codemower-ai/code-mower/releases/tag/v2.0.0)
 [Epic #1160](https://github.com/codemower-ai/code-mower/issues/1160)).
 <!-- code-mower:historical:end -->
 
-Live published deployment posture (prior published baseline `v3.0.0`,
-`5595e4834bc645610baf453c5bd006cb0f15c9c5`,
-[PR #1464](https://github.com/codemower-ai/code-mower/pull/1464), closed
-[Epic #1441](https://github.com/codemower-ai/code-mower/issues/1441)):
+Live published deployment posture (`v3.1.0`,
+`f0f840763c1f4de05d3de102f63a0ca649dfc899`,
+[PR #1483](https://github.com/codemower-ai/code-mower/pull/1483),
+[Epic #1467](https://github.com/codemower-ai/code-mower/issues/1467)):
 
 - Railway Hosted Cloud Gate runs multi-installation `active_pr_ops` on the
   3-credential minimum with automatic `.code-mower/policy.yml` reading,
   short-lived per-lease read-only worker clone tokens, Check Run finding
-  waiver/P2-graduation parity, and opt-in non-protected squash `auto_merge`;
-- a single supervised `code-mower worker` daemon runs live on the Mac Studio
-  worker host (`codex` + `claude`) with zero self-hosted GitHub Actions audit
-  runners remaining; and
+  waiver/P2-graduation parity, a rolling PR comment mirror for sanitized
+  blocked findings, durable `POST /worker/drain` and `POST /worker/resume`
+  controls, and opt-in non-protected squash `auto_merge`;
+- a single supervised `code-mower worker` daemon runs live on the worker host
+  (`codex` + `claude`) with zero self-hosted GitHub Actions audit runners
+  remaining; and
 - all fleet repositories enforce zero-workflow `.code-mower/policy.yml` with
   required CI and `code-mower/gate` bound to the Cloud Gate GitHub App
   (`code-mower doctor --fleet`: zero failed checks).
@@ -101,7 +103,7 @@ and feedback retain explicit authorization, expiry, and refresh checks.
 | Seeded-defect verification | `code-mower smoke` verifies `red -> fixed -> green` offline by default |
 | Calibration-earned `auto_approve` | Off by default and advisory only. Protected paths always require human approval. |
 | PR-size guardrails | `preflight` warns above 75% of the line budget and blocks oversized PRs by default. `code-mower agent install-hooks` adds a local pre-push check. The hosted gate checks configured `max_pr_lines` and `max_pr_files` before audit dispatch. |
-| CLI | `code-mower --help` lists 11 core commands (`init`, `doctor`, `policy`, `preflight`, `upgrade`, `gate`, `replay`, `runners`, `board`, `mcp`, `smoke`). Use `--help-all` for optional integrations. |
+| CLI | `code-mower --help` lists 12 core commands (`init`, `doctor`, `policy`, `preflight`, `app`, `worker`, `upgrade`, `gate`, `replay`, `board`, `mcp`, `smoke`). Use `--help-all` for optional integrations and legacy `runners`. |
 | Default participants | Claude Code and Codex |
 | Participant selection | `lanes` in `.code-mower/policy.yml` and `--with` on `code-mower session start` |
 | Session orchestration | Host-led operating brief and local lease; the command does not launch every provider |
@@ -195,6 +197,36 @@ future hosted-service work.
 - Broad unattended rollout and uncalibrated merge gates are outside the current
   product posture.
 
+## What Changed In v3.1.0
+
+`v3.1.0` (`f0f84076`, [PR #1483](https://github.com/codemower-ai/code-mower/pull/1483))
+sharpens Day-2 operations, CLI ergonomics, and builder visibility on top of
+Pure Cloud Gate:
+
+- **Rolling PR comment mirror for blocked findings (`#1476`):** When
+  `publication.include_structured_findings: true` (default in
+  `code-mower init --preset solo|team` and opt-in under `regulated`), Cloud
+  Gate best-effort mirrors sanitized blocked findings into one rolling PR
+  comment per lane (and marks it resolved on `PASS`) so hosted/CLI builders
+  without `checks: read` never hit a blind spot.
+- **Durable worker drain/resume (`#1468`):** Adds `POST /worker/drain`,
+  `POST /worker/resume`, atomic lease-claim drain enforcement, and live
+  drain/in-flight telemetry on `GET /worker/status`.
+- **Opt-in docs-only severity override (`#1469`):** `blocking.docs_only_severities`
+  enforced fail-closed via `git diff --raw -z` across `worker`, `codex`,
+  `claude`, `antigravity`, and `preflight`.
+- **Core CLI & native policy alignment (`#1470`, `#1471`, `#1475`):** Promotes
+  `app` and `worker` into top-level `code-mower --help` (demoting legacy
+  `runners` to `--help-all`), aligns `doctor` and `controller` natively with
+  `.code-mower/policy.yml`, resolves graduated P2 follow-ups (`#1446`, `#1461`),
+  and adds automated CI/doc contract verification (`tests/test_ci_and_doc_contracts.py`).
+- **Security & hygiene hardening (`#1479`, `#1480`, `#1481`):** Refuses
+  symlinks in context packs, validates size-guardrail override labels, and
+  percent-encodes `local_llm` contents API paths.
+
+See [v3.1.0 release notes](v310-release-notes.md) and
+[v3.1.0 qualification](v310-qualification.md).
+
 ## What Changed In v3.0.0
 
 `v3.0.0` completes the Pure Cloud Gate architecture and ends v1/v2 split-brain:
@@ -218,37 +250,39 @@ release tests. See [v3.0.0 release notes](v300-release-notes.md) and
 For the historical multi-model `v1.6.2` through `v2.0` strategy synthesis,
 see [Code Mower v2 Strategy Synthesis And Roadmap](v2-strategy-synthesis.md).
 
-### Active `v3.1.0` Priorities
+### Active `v3.2.0` Priorities
 
-1. **One-command Day-2 fleet upgrades ([#1458](https://github.com/codemower-ai/code-mower/issues/1458)).**
-   Ship `code-mower upgrade --fleet` (local CLI + Railway Cloud Gate + SSH
-   workers) backed by a control-plane `POST /worker/drain` endpoint (lease-stop
-   plus in-flight job drain) so worker upgrades run with zero TOCTOU claim race
-   and a single verification command.
-2. **CLI & onboarding surface simplification.**
-   Promote `app` and `worker` into top-level `code-mower --help` core commands
-   (demoting legacy Actions `runners` to `--help-all`), make `doctor --adoption`,
-   `doctor --fix-branch-protection`, and `controller` natively support
-   `.code-mower/policy.yml`, replace remaining `init --easy` remediation hints
-   in `doctor`/`cli.py` with `init --preset`, collapse legacy `doctor` flag
-   sprawl into clear modes (`--local`, `--fleet`, `--adoption`,
-   `--fix-branch-protection`), and add an automated CI check verifying CLI
-   examples in active docs against live parser help.
-3. **Graduated P2 polish & strict-subset hardening ([#1446](https://github.com/codemower-ai/code-mower/issues/1446), [#1461](https://github.com/codemower-ai/code-mower/issues/1461)).**
-   Accept Railway snake_case domain fields and default port-80 `Host` headers
-   in `app_create.py`, detect custom-workflow direct audit commands and
-   shell-separated assignments in `doctor_fleet.py`, and tighten package/git
-   pin detection in `scripts/render_release.py`.
-4. **Repository & maintenance simplification.**
-   Audit remaining legacy `tools/` scripts (`audit_labeler_lib.py`,
-   `audit_publication.py`, `run_*_audit_pr.sh`) for retirement or consolidation,
-   and slim active documentation overlap so canonical guides stay accurate
-   without release-time churn.
+1. **Threat-model-aware audits (`docs/SECURITY.md`).**
+   Auto-inject a repository's concise threat model (`docs/SECURITY.md`, capped
+   at 8 KB, loaded strictly from the repository's default branch — never from
+   the unmerged PR head) into `codex`, `claude`, `antigravity`, and `preflight`
+   audit prompts so peer reviewers focus on real trust boundaries and skip
+   declared non-goals without letting a PR suppress its own findings; scaffold
+   tier-appropriate `docs/SECURITY.md` templates during `code-mower init`.
+2. **PR stewarding loop.**
+   Automatically update behind-base PRs with zero conflicts and wake the owning
+   builder with structured blocking findings or failing CI logs so PRs flow
+   from draft to merge with minimal manual babysitting.
+3. **Effort-tiered audits (`low` / `medium` / `high`).**
+   Route review reasoning effort by touched path scope (fast low-effort passes
+   for docs/tests, full high-effort depth for auth, gate, workflow, and
+   security-sensitive paths) to cut latency and cost without weakening safety.
+4. **One-command Day-2 fleet upgrades ([#1458](https://github.com/codemower-ai/code-mower/issues/1458)).**
+   Ship `code-mower upgrade --fleet` on top of `v3.1.0`'s `POST /worker/drain`
+   in two focused PRs (`<=300` LOC each: control-plane/worker drain client +
+   fleet CLI orchestrator), plus resolve graduated `v3.1.0` P2 follow-ups
+   ([#1473](https://github.com/codemower-ai/code-mower/issues/1473),
+   [#1474](https://github.com/codemower-ai/code-mower/issues/1474),
+   [#1477](https://github.com/codemower-ai/code-mower/issues/1477),
+   [#1478](https://github.com/codemower-ai/code-mower/issues/1478)).
 5. **Deferred platform tracks.**
    Supervised Operator execution and additional ACP provider pilots remain
    deferred pending qualification.
 
-Closed [Epic #1441](https://github.com/codemower-ai/code-mower/issues/1441)
+Closed [Epic #1467](https://github.com/codemower-ai/code-mower/issues/1467)
+records the completed `v3.1.0` release (`f0f84076`,
+[PR #1483](https://github.com/codemower-ai/code-mower/pull/1483)) and full
+7-repo fleet rollout (`code-mower doctor --fleet`: zero failures). Closed [Epic #1441](https://github.com/codemower-ai/code-mower/issues/1441)
 records the completed `v3.0.0` release (`5595e483`,
 [PR #1464](https://github.com/codemower-ai/code-mower/pull/1464)) and full
 7-repo fleet rollout (`code-mower doctor --fleet`: zero failures). Closed
