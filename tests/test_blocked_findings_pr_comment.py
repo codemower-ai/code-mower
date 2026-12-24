@@ -282,6 +282,21 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
         rec_401p.client._record_repo_meta(REPO, {"default_branch": "main", "private": False})
         rec_401p.client._transport = _tr_pol_401
         self.assertEqual((worker_api.sync_blocked_findings_pr_comment(rec_401p, _verdict("blocked", head_sha=SHA_A, findings=(FINDING_1,))), seen_pol_401[0], rec_401p.client.token_provider.is_halted), (False, 1, False))
+        # PR head advancing during in-flight policy refresh must fail closed before posting/patching.
+        gh_race = _FakeGitHub(head_sha=SHA_A, base_repo={"default_branch": "main", "private": False})
+        rec_race = _make_reconciler(gh_race, policy_yml=None)
+        rec_race.client._allow_single_file_config_read = rec_race.client._allow_policy_auto_read = True
+        rec_race.client._record_repo_meta(REPO, {"default_branch": "main", "private": False})
+        orig_race_ls = rec_race.client.list_issue_comments
+        rec_race.client.list_issue_comments = lambda *a, **kw: (rec_race._policy_cached_at.__setitem__(REPO, 0.0), orig_race_ls(*a, **kw))[1]  # type: ignore[method-assign]
+        race_calls = [0]
+        def _race_fetch(*_a: Any, **_kw: Any) -> tuple[str, str]:
+            race_calls[0] += 1
+            if race_calls[0] >= 2:
+                gh_race.head_sha = SHA_B
+            return ("version: 2\npreset: solo\n", "policy_v2")
+        rec_race.client.get_default_branch_policy_text = _race_fetch  # type: ignore[method-assign]
+        self.assertEqual((worker_api.sync_blocked_findings_pr_comment(rec_race, _verdict("blocked", head_sha=SHA_A, findings=(FINDING_1,))), gh_race.comments), (False, []))
 
         # Concurrent verdict publication serializes check-run creation + pub_seq recording so older blocked cannot clobber newer pass.
         gh2 = _FakeGitHub(head_sha=SHA_A)
