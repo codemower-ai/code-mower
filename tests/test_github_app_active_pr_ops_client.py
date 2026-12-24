@@ -104,6 +104,13 @@ class ActivePrOpsTests(unittest.TestCase):
         self.transport.assert_not_called()
         self.assertTrue(self.api.allow_checks_write)
         self.assertEqual(self.api.create_audit_check_run(REPO, **CHECK, conclusion="success", output={"summary": "OK"}, details_url=CHECK_URL), {"id": 7})
+        no_checks = self.client(checks=False)
+        steward_body = "### Code Mower PR Steward — CI Green (aaaaaaa)\n\nAll CI checks passing.\n\n<!-- CODE_MOWER_STEWARD_CI -->"
+        self.transport.side_effect = [_json_response(201, {"id": 88, "user": {"login": "test-app[bot]", "type": "Bot"}}), _json_response(200, {"id": 88, "body": steward_body, "user": {"login": "test-app[bot]", "type": "Bot"}}), _json_response(200, {"id": 88, "body": steward_body})]
+        self.assertEqual(no_checks.post_managed_issue_comment(REPO, 7, steward_body)["id"], 88)
+        self.assertEqual(no_checks.update_managed_issue_comment(REPO, 88, steward_body)["id"], 88)
+        self.transport.side_effect = [_json_response(200, {"id": 88, "body": steward_body, "user": {"login": "other-user", "type": "User"}})]
+        self.assertRaises(PermissionProfileError, no_checks.update_managed_issue_comment, REPO, 88, steward_body)
 
     def test_pagination_and_stripping(self) -> None:
         page = _json_response(200, [{"patch": "secret", "nested": {"diff_hunk": "secret"}}])

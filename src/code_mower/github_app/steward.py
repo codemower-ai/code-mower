@@ -73,7 +73,7 @@ def format_steward_ci_comment(
         return f"### Code Mower PR Steward — CI Green ({short})\n\nAll CI checks on PR #{pr_number} (`{short}`) are now passing.{footer}"
     prefix = f"{m} — " if (m := _sanitize_mention(builder_mention)) else ""
     rows_set = {
-        (_sanitize_check_name(it.get("name") or it.get("context")), raw_c if (raw_c := str(it.get("conclusion") or it.get("state") or "").strip().lower()) in ALLOWED_FAILURE_CONCLUSIONS else "failed", f"[details]({u})" if (u := _sanitize_github_url(it.get("html_url") or it.get("details_url") or it.get("target_url"))) else "—")
+        (_sanitize_check_name(it.get("name") or it.get("context")), raw_c if (raw_c := str(it.get("conclusion") or it.get("state") or "").strip().lower()) in ALLOWED_FAILURE_CONCLUSIONS else "failed", f"[details]({u})" if (u := next((s for k in ("html_url", "details_url", "target_url") if (s := _sanitize_github_url(it.get(k)))), None)) else "—")
         for it in failing_checks if isinstance(it, Mapping)
     }
     ordered = sorted(rows_set) or [("(failing check)", "failure", "—")]

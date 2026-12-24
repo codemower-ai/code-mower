@@ -32,7 +32,7 @@ class PrStewardPolicyAndPlannerTests(unittest.TestCase):
     def test_format_steward_ci_comment_sanitization_cap_and_resolution(self) -> None:
         fake_tok = "ghp_" + ("A" * 36)
         body = steward.format_steward_ci_comment(pr_number=42, head_sha=SHA_A, builder_mention="@cursor", failing_checks=[
-            {"name": "ci/unit", "conclusion": "failure", "html_url": "https://github.com/acme/widget/actions/runs/123"},
+            {"name": "ci/unit", "conclusion": "failure", "html_url": "https://evil.example/bad", "details_url": "https://github.com/acme/widget/actions/runs/123"},
             {"context": "ci/status-ctx", "state": "error", "target_url": "https://github.com/acme/widget/runs/456"},
             {"name": ("x" * 115) + f" {fake_tok}", "conclusion": "failure"},
             {"name": "phish https://evil.example/a", "conclusion": "timed_out", "html_url": "https://[::1"},
