@@ -1210,6 +1210,7 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("publishing Antigravity verdicts requires --repo-path or --repo-paths")
         resolved_base_ref, effective_blockers, resolved_default_sha = args.base_ref, None, None
         docs_ctx: tuple[str, Any, Any] | None = None
+        explicit_effort = (args.effort.strip() or None) if isinstance(args.effort, str) else args.effort
         resolved_policy_effort: str | None = None
         if resolved_repo_path is not None and not (args.historical_calibration or args.allow_historical_head):
             pr_meta = gemini_cli_audit_pr.fetch_pull_request(args.repo, args.pr, token=token)
@@ -1253,7 +1254,7 @@ def main(argv: list[str] | None = None) -> int:
                 changed_paths = [p for p in pr_worktree.run_git_text(resolved_repo_path, ["diff", "--no-renames", "--name-only", "-z", f"{verified_base}...HEAD"]).split("\0") if p]
                 _, effective_blockers, _ = cm_config.resolve_live_blocker_policy(t_profile, path_rules, t_blockers, changed_paths)
                 docs_ctx = (verified_base, run_git, path_rules)
-                if args.effort is None and not os.environ.get(ANTIGRAVITY_EFFORT_ENV_VAR, "").strip():
+                if explicit_effort is None and not os.environ.get(ANTIGRAVITY_EFFORT_ENV_VAR, "").strip():
                     from code_mower import effort_tier as cm_effort_tier
                     resolved_policy_effort = cm_effort_tier.resolve_trusted_effort_for_git_diff(
                         resolved_repo_path, verified_base, args.expected_head_sha or "HEAD", run_git, path_profile_rules=path_rules,
@@ -1299,7 +1300,7 @@ def main(argv: list[str] | None = None) -> int:
             delta_context_file=args.delta_context_file,
             include_delta_context=args.delta_context,
             model=args.model,
-            effort=args.effort if args.effort is not None else resolved_policy_effort,
+            effort=explicit_effort if explicit_effort is not None else resolved_policy_effort,
         )
     except AntigravityCliHeadChangedError as exc:
         print(f"error: {exc}", file=sys.stderr)

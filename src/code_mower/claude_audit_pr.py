@@ -1986,14 +1986,17 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
             effective_blockers, effective_policy_profile = docs_only_blockers, None
             config = replace(config, policy_profile=None, blocker_severities=effective_blockers, omit_advisory_p2_marker=True)
             print(f"  docs-only blocker policy: {code_mower_config.format_blocker_policy(effective_blockers)}", file=sys.stderr, flush=True)
-    if not config.effort_explicit and CLAUDE_EFFORT_ENV_VAR not in os.environ:
-        resolved_effort = code_mower_effort_tier.resolve_trusted_effort_for_git_diff(
-            local_repo, config.base_ref, head_sha_start, _run_git,
-            path_profile_rules=config.path_profile_rules or None,
-        )
-        if resolved_effort is not None:
-            config = replace(config, effort=resolved_effort)
-            print(f"  audit effort tier: {resolved_effort}", file=sys.stderr, flush=True)
+    if not config.effort_explicit:
+        if CLAUDE_EFFORT_ENV_VAR in os.environ:
+            config = replace(config, effort=resolve_claude_effort(None))
+        else:
+            resolved_effort = code_mower_effort_tier.resolve_trusted_effort_for_git_diff(
+                local_repo, config.base_ref, head_sha_start, _run_git,
+                path_profile_rules=config.path_profile_rules or None,
+            )
+            if resolved_effort is not None:
+                config = replace(config, effort=resolved_effort)
+                print(f"  audit effort tier: {resolved_effort}", file=sys.stderr, flush=True)
 
     from code_mower.provider_runners.verdict_artifacts import collect_path_roots
     repo_roots = collect_path_roots(local_repo)

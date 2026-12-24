@@ -181,16 +181,25 @@ class EffortTierTests(unittest.TestCase):
             self.assertNotIn("--effort", agy_cmds[-1][0])
             self.assertNotIn("CODE_MOWER_ANTIGRAVITY_EFFORT", agy_cmds[-1][1])
 
-            meta = {"base": {"ref": "main", "sha": base_sha, "repo": {"default_branch": "main"}}, "head": {"sha": head_sha}}
+            meta = {"number": 7, "title": "Docs", "user": {"login": "bot"}, "labels": [], "base": {"ref": "main", "sha": base_sha, "repo": {"full_name": "acme/demo", "default_branch": "main"}}, "head": {"sha": head_sha, "ref": "docs"}}
             agy_efforts: list[str | None] = []
             _fake_agy = lambda **kw: (agy_efforts.append(kw.get("effort")), {"repo": "acme/demo", "pr_number": 7, "head_sha": head_sha, "head_sha_end": head_sha, "returncode": 0, "diagnostics": {"diff_truncated": False}, "verdict": {"verdict": "pass", "summary": "ok", "findings": [], "parse_failed": False}})[1]  # noqa: E731
             with mock.patch("code_mower.provider_runners.github_pr.fetch_pull_request", return_value=meta), mock.patch("code_mower.provider_runners.github_pr.fetch_branch_head_sha", return_value=base_sha), mock.patch("code_mower.provider_runners.pr_worktree.fetch_base_ref_sha", return_value=base_sha), mock.patch.object(antigravity_cli_audit_pr, "run_antigravity_cli_audit", side_effect=_fake_agy):
                 with mock.patch.dict(os.environ, {}, clear=False):
                     os.environ.pop(antigravity_cli_audit_pr.ANTIGRAVITY_EFFORT_ENV_VAR, None)
                     self.assertEqual(worker._exec_lane_job_with_token("antigravity", token="tok-123", gh_cfg=None, repo="acme/demo", pr_number=7, head_sha=head_sha, repo_path=repo, verdict_out=Path(tmp) / "a1.json"), 0)
+                    with mock.patch("code_mower.gemini_cli_audit_pr.fetch_pull_request", return_value=meta), mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok-123"}, clear=False):
+                        self.assertEqual(antigravity_cli_audit_pr.main(["--repo", "acme/demo", "--pr", "7", "--repo-path", str(repo), "--base-ref", base_sha, "--expected-head-sha", head_sha, "--effort", "   ", "--publication", "none"]), 0)
                 with mock.patch.dict(os.environ, {antigravity_cli_audit_pr.ANTIGRAVITY_EFFORT_ENV_VAR: "high"}, clear=False):
                     self.assertEqual(worker._exec_lane_job_with_token("antigravity", token="tok-123", gh_cfg=None, repo="acme/demo", pr_number=7, head_sha=head_sha, repo_path=repo, verdict_out=Path(tmp) / "a2.json"), 0)
-            self.assertEqual(agy_efforts, ["low", None])
+            self.assertEqual(agy_efforts, ["low", "low", None])
+
+            seen_c: list[str | None] = []
+            diff_ctx = claude_audit_pr.DiffContext("docs/guide.md | 1 +", "diff", ("docs/guide.md",), False, 1000, 1000, 10, 10, fetched_base_ref=base_sha)
+            with mock.patch.object(claude_audit_pr, "fetch_pull_request", return_value=meta), mock.patch.object(claude_audit_pr, "fetch_branch_head_sha", return_value=base_sha), mock.patch.object(claude_audit_pr, "fetch_issue_comments", return_value=[]), mock.patch.object(claude_audit_pr, "_build_diff_context", return_value=diff_ctx), mock.patch.object(claude_audit_pr, "run_claude_audit", side_effect=lambda cfg, *a, **k: (seen_c.append(cfg.effort), (claude_audit_pr.ClaudeVerdict("PASS", "ok"), "{}", ""))[1]), mock.patch.dict(os.environ, {claude_audit_pr.CLAUDE_EFFORT_ENV_VAR: "medium"}, clear=False):
+                claude_audit_pr.audit_pr(claude_audit_pr.ClaudeAuditConfig("tok", {"acme/demo": repo}, base_ref=base_sha, dry_run=True, include_plan_context=False, include_decision_context=False, include_delta_context=False), "acme/demo", 7)
+            self.assertEqual(seen_c, ["medium"])
+            self.assertEqual(worker.build_auditor_env("claude", home_env={}, artifact_dir=Path(tmp), worker_env={"CLAUDE_AUDIT_EFFORT": ""}, ambient_env={}).get("CLAUDE_AUDIT_EFFORT"), "")
 
 
 if __name__ == "__main__":
