@@ -1,15 +1,18 @@
 """Fail-closed atomic-CAS worker drain, upgrade, convergence, and resume helper."""
 from __future__ import annotations
 
+import ipaddress
 import math
 import os
 import secrets
+import socket
 import subprocess
 import time
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
+from urllib import parse as urlparse
 
 from . import doctor_fleet, runners, self_update, upgrade, worker, worker_drain, worker_service
 
@@ -37,6 +40,28 @@ def _heartbeat_map(status_payload: Mapping[str, Any]) -> dict[str, float]:
     return out
 
 
+def _is_loopback_host(host: str | None) -> bool:
+    h = (host or "").strip().rstrip(".").lower()
+    if h in {"localhost", "ip6-localhost", "ip6-loopback"} or h.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        return ip.is_loopback or (isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None and ip.ipv4_mapped.is_loopback)
+    except ValueError:
+        pass
+    try:
+        return ipaddress.IPv4Address(socket.inet_aton(h)).is_loopback
+    except OSError:
+        return False
+
+
+def _validate_cp_url(raw_url: str, *, ssh_host: str | None, allow_insecure_localhost: bool) -> str:
+    norm = worker_drain._validate_base_url(raw_url, allow_insecure_localhost=(allow_insecure_localhost and ssh_host is None))
+    if ssh_host is not None and _is_loopback_host(urlparse.urlsplit(norm).hostname):
+        raise worker_drain.WorkerDrainError(f"refusing loopback control-plane URL {norm!r} for remote worker host {ssh_host!r}")
+    return norm
+
+
 def _ver_matches(worker_row: Mapping[str, Any], target_version: str) -> bool:
     v = worker_row.get("version")
     return isinstance(v, str) and (nv := doctor_fleet._norm_ver(v)) is not None and doctor_fleet._vers_equal(nv, target_version)
@@ -57,7 +82,7 @@ def preflight_worker_host(
     old_wid: str | None = None
     eff_allow_loc = allow_insecure_localhost and ssh_host is None
     try:
-        norm_cp_url = worker_drain._validate_base_url(cp_url, allow_insecure_localhost=eff_allow_loc)
+        norm_cp_url = _validate_cp_url(cp_url, ssh_host=ssh_host, allow_insecure_localhost=allow_insecure_localhost)
         st_host = eff_w_status(host=ssh_host)
         if not isinstance(st_host, Mapping):
             raise ValueError("invalid worker service status payload")
@@ -66,9 +91,11 @@ def preflight_worker_host(
         if st_host.get("ok") is not True or st_host.get("healthy") is not True:
             issues = [str(i) for i in (st_host.get("issues") or ()) if isinstance(i, str) and i.strip()]
             return None, f"worker host unhealthy: {_scrub('; '.join(issues) or 'worker service is unhealthy', token, env_token)}"
+        if st_host.get("running") is not True:
+            return None, "worker host runtime is not verified running (running!=true)"
         if st_host.get("control_plane_auth_ready") is not True:
             return None, "worker host service environment is not auth-ready for its configured LaunchAgent plist"
-        host_cp = worker_drain._validate_base_url(str(st_host.get("control_plane_url") or ""), allow_insecure_localhost=eff_allow_loc)
+        host_cp = _validate_cp_url(str(st_host.get("control_plane_url") or ""), ssh_host=ssh_host, allow_insecure_localhost=allow_insecure_localhost)
         if host_cp != norm_cp_url:
             return None, f"control-plane mismatch: drain target {norm_cp_url} != worker host {host_cp}"
         raw_wid = st_host.get("worker_id")
@@ -81,7 +108,7 @@ def preflight_worker_host(
         return None, f"worker_status: {_scrub(str(exc), token, env_token)}"
     if status_fn is not None:
         try:
-            pre_st = status_fn(norm_cp_url, token, allow_insecure_localhost=allow_insecure_localhost)
+            pre_st = status_fn(norm_cp_url, token, allow_insecure_localhost=eff_allow_loc)
             markers = worker_drain._drain_markers(pre_st.get("draining_workers")) if isinstance(pre_st, Mapping) else None
             if markers is None:
                 return None, "drain: control-plane /worker/status returned invalid drain markers"
@@ -160,7 +187,7 @@ def upgrade_worker_safely(
 ) -> dict[str, Any]:
     """Drain with atomic CAS, revalidate ownership, upgrade worker, resume CAS, and verify fresh heartbeat."""
     eff_allow_loc = allow_insecure_localhost and ssh_host is None
-    norm_cp_url = worker_drain._validate_base_url(cp_url, allow_insecure_localhost=eff_allow_loc)
+    norm_cp_url = _validate_cp_url(cp_url, ssh_host=ssh_host, allow_insecure_localhost=allow_insecure_localhost)
     clean_tok = worker._validate_secret_token(token, worker.WORKER_TOKEN_ENV_KEY)
     wid = worker_drain._validate_worker_id(worker_id)
     valid_ver = self_update.validate_version(target_version)
@@ -193,7 +220,7 @@ def upgrade_worker_safely(
                     drain_token = dt.strip()
 
             try:
-                d_kw: dict[str, Any] = {"worker_id": wid, "reason": drain_reason, "requested_by": requested_by, "if_not_draining": True, "wait": True, "timeout_seconds": valid_drain_timeout, "allow_insecure_localhost": allow_insecure_localhost}
+                d_kw: dict[str, Any] = {"worker_id": wid, "reason": drain_reason, "requested_by": requested_by, "if_not_draining": True, "wait": True, "timeout_seconds": valid_drain_timeout, "allow_insecure_localhost": eff_allow_loc}
                 if drain_fn is None:
                     d_kw.update({"on_acquired": _record_tok, "sleep": sleep, "monotonic": monotonic})
                 d_res = eff_drain(norm_cp_url, clean_tok, **d_kw)
@@ -220,7 +247,7 @@ def upgrade_worker_safely(
 
             if not w_errors and d_res is not None:
                 try:
-                    seen_map, own_err = _verify_active_drain_and_baseline(eff_status_fn, norm_cp_url, clean_tok, wid=wid, drain_resp=d_res, allow_insecure_localhost=allow_insecure_localhost)
+                    seen_map, own_err = _verify_active_drain_and_baseline(eff_status_fn, norm_cp_url, clean_tok, wid=wid, drain_resp=d_res, allow_insecure_localhost=eff_allow_loc)
                     if own_err is not None:
                         w_errors.append(f"drain: {_scrub(own_err, clean_tok, env_token, drain_token)}")
                     elif seen_map is not None:
@@ -231,12 +258,20 @@ def upgrade_worker_safely(
             if not w_errors:
                 try:
                     u_res = eff_upd(version=valid_ver, host=ssh_host, apply=True)
+                    rst = u_res.get("restart") if isinstance(u_res, Mapping) else None
+                    svc = u_res.get("service") if isinstance(u_res, Mapping) else None
                     if not isinstance(u_res, Mapping) or u_res.get("ok") is not True:
                         u_err = _scrub(str((u_res or {}).get("error") or "worker self-update failed"), clean_tok, env_token, drain_token)
                         upd_out, w_errors = {"ok": False, "status": "error", "error": u_err}, [*w_errors, f"self_update: {u_err}"]
+                    elif not isinstance(rst, Mapping) or rst.get("ok") is not True or rst.get("restarted") is not True:
+                        u_err = "worker self-update did not verify a daemon restart (restart.restarted!=true)"
+                        upd_out, w_errors = {"ok": False, "status": "error", "error": u_err}, [*w_errors, f"self_update: {u_err}"]
+                    elif not isinstance(svc, Mapping) or svc.get("ok") is not True or svc.get("healthy") is not True or svc.get("running") is not True or not _ver_matches(svc, valid_ver):
+                        u_err = f"worker runtime verification failed after restart (expected healthy running v{valid_ver})"
+                        upd_out, w_errors = {"ok": False, "status": "error", "error": u_err}, [*w_errors, f"self_update: {u_err}"]
                     else:
                         upd_out = {k: u_res[k] for k in ("ok", "status", "host", "before_version", "after_version") if k in u_res}
-                        if isinstance(svc := u_res.get("service"), Mapping) and isinstance(sw := svc.get("worker_id"), str) and sw.strip():
+                        if isinstance(sw := svc.get("worker_id"), str) and sw.strip():
                             new_wid = sw.strip()
                 except (worker_service.WorkerServiceError, ValueError, OSError) as exc:
                     u_err = _scrub(str(exc), clean_tok, env_token, drain_token)
@@ -244,7 +279,7 @@ def upgrade_worker_safely(
         finally:
             if drain_token is not None:
                 try:
-                    r_res = eff_resume(norm_cp_url, clean_tok, worker_id=wid, expected_drain_token=drain_token, expected_reason=drain_reason, expected_requested_by=requested_by, allow_insecure_localhost=allow_insecure_localhost)
+                    r_res = eff_resume(norm_cp_url, clean_tok, worker_id=wid, expected_drain_token=drain_token, expected_reason=drain_reason, expected_requested_by=requested_by, allow_insecure_localhost=eff_allow_loc)
                     if not isinstance(r_res, Mapping) or r_res.get("ok") is not True or r_res.get("draining") is not False:
                         r_msg = "worker is still draining after resume" if (isinstance(r_res, Mapping) and r_res.get("ok") is True and r_res.get("draining") is True) else "control-plane returned invalid resume response"
                         resume_out, w_errors = {"ok": False, "error": r_msg}, [*w_errors, f"resume: {r_msg}"]
@@ -258,19 +293,29 @@ def upgrade_worker_safely(
                     resume_out, w_errors = {"ok": False, "error": r_err}, [*w_errors, f"resume: {r_err}"]
 
     if not w_errors:
-        # When worker_id does not rotate across restart, require a post-restart baseline sample so heartbeats emitted during install cannot satisfy convergence.
+        # When worker_id does not rotate across restart, require a post-restart baseline sample within settle_timeout so heartbeats emitted during install cannot satisfy convergence.
+        settle_deadline = float(monotonic()) + valid_settle_timeout
         target_id = new_wid or (old_wid if wid == worker_drain.GLOBAL_DRAIN_TARGET else wid)
         if target_id and target_id == old_wid:
             try:
-                post_st = eff_status_fn(norm_cp_url, clean_tok, allow_insecure_localhost=eff_allow_loc)
+                if (rem_b := settle_deadline - float(monotonic())) <= 0:
+                    raise worker_drain.WorkerDrainError("convergence timeout exceeded before post-restart baseline")
+                b_kw = {"timeout_seconds": min(worker_drain.DEFAULT_REQUEST_TIMEOUT_SECONDS, rem_b), "_deadline": settle_deadline, "_monotonic": monotonic} if eff_status_fn is worker_drain.fetch_worker_status else {}
+                post_st = eff_status_fn(norm_cp_url, clean_tok, allow_insecure_localhost=eff_allow_loc, **b_kw)
+                if float(monotonic()) > settle_deadline:
+                    raise worker_drain.WorkerDrainError("convergence timeout exceeded during post-restart baseline")
                 if not isinstance(post_st, Mapping):
                     raise ValueError("invalid /worker/status payload after worker restart")
-                if (post_seen := _heartbeat_map(post_st).get(target_id)) is not None:
-                    pre_upgrade_seen[target_id] = max(pre_upgrade_seen.get(target_id, post_seen), post_seen)
+                post_seen = _heartbeat_map(post_st).get(target_id)
+                if post_seen is None:
+                    raise ValueError(f"missing post-restart heartbeat baseline for worker {target_id!r}")
+                pre_upgrade_seen[target_id] = max(pre_upgrade_seen.get(target_id, post_seen), post_seen)
             except (worker_drain.WorkerDrainError, ValueError) as exc:
                 w_errors.append(f"convergence: failed to capture post-restart heartbeat baseline: {_scrub(str(exc), clean_tok, env_token, drain_token)}")
-        if not w_errors and not wait_worker_converged(eff_status_fn, norm_cp_url, clean_tok, wid=wid, old_wid=old_wid, expected_wid=new_wid, target_version=valid_ver, pre_upgrade_seen=pre_upgrade_seen, allow_insecure_localhost=eff_allow_loc, timeout_seconds=valid_settle_timeout, sleep=sleep, monotonic=monotonic):
-            w_errors.append(f"convergence: worker did not report a fresh online heartbeat at version {valid_ver} within {valid_settle_timeout:g}s")
+        if not w_errors:
+            rem_wait = settle_deadline - float(monotonic())
+            if rem_wait <= 0 or not wait_worker_converged(eff_status_fn, norm_cp_url, clean_tok, wid=wid, old_wid=old_wid, expected_wid=new_wid, target_version=valid_ver, pre_upgrade_seen=pre_upgrade_seen, allow_insecure_localhost=eff_allow_loc, timeout_seconds=rem_wait, sleep=sleep, monotonic=monotonic):
+                w_errors.append(f"convergence: worker did not report a fresh online heartbeat at version {valid_ver} within {valid_settle_timeout:g}s")
 
     w_ok = not w_errors
     return {"step": "worker", "ok": w_ok, "status": "updated" if w_ok else "error", "host": host_label, "worker_id": wid, "control_plane_url": norm_cp_url, "drain": drain_out, "self_update": upd_out, "resume": resume_out, **({"error": "; ".join(w_errors)} if w_errors else {})}
