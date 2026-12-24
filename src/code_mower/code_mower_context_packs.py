@@ -329,10 +329,12 @@ def _lstat_or_none(path: Path) -> os.stat_result | None:
 def _prepare_output_dir(output_dir: Path, untrusted_roots: Iterable[Path]) -> Path:
     """Create ``output_dir`` without following symlinks planted under an untrusted root.
 
-    Returns the lexically normalized absolute directory that was checked; all
-    writes must go through it so ``..`` never re-enters an unchecked symlink.
+    Returns the absolute directory that was checked. ``..`` is refused so the
+    checked path, the written path and the reported path are always the same.
     """
 
+    if ".." in output_dir.parts:
+        raise ValueError(f"context pack output directory must not contain ..: {output_dir}")
     roots = [root.resolve() for root in untrusted_roots]
     absolute = Path(os.path.abspath(output_dir))
     current = Path(absolute.anchor)

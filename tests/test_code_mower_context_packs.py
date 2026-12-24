@@ -84,13 +84,12 @@ class MaterializeSymlinkTests(unittest.TestCase):
             self._materialize(Path(".code-mower/context-packs"))
         self.assertEqual(list(self.victim.iterdir()), [])
 
-    def test_dotdot_in_output_dir_does_not_traverse_symlink(self) -> None:
-        (self.repo / "link").symlink_to(self.victim / "sub", target_is_directory=False)
-        (self.victim / "sub").mkdir()
-        self._materialize(self.repo / "link" / ".." / "out")
-        self.assertTrue((self.repo / "out" / packs.DEFAULT_PACK_ID / ".bashrc").is_file())
-        self.assertEqual(list(self.victim.iterdir()), [self.victim / "sub"])
-        self.assertEqual(list((self.victim / "sub").iterdir()), [])
+    def test_refuses_dotdot_in_output_dir(self) -> None:
+        (self.repo / "link").symlink_to(self.victim, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, r"\.\."):
+            self._materialize(self.repo / "link" / ".." / "out")
+        self.assertEqual(list(self.victim.iterdir()), [])
+        self.assertFalse((self.repo / "out").exists())
 
     def test_repo_root_override_keeps_primary_checkout_protected(self) -> None:
         other = self.victim.parent / "other"
