@@ -267,7 +267,7 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requires global drain"):
             worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="mac-1", target_version="3.2.0", worker_status_fn=lambda **_kw: self.fail("must fail before host probe"), drain_fn=lambda *_a, **_kw: self.fail("must fail before drain"))
 
-        for bad_post, expected_err in ((worker_drain.WorkerDrainError("status unreachable"), "status unreachable"), ("empty_draining", "did not report a fresh draining heartbeat")):
+        for bad_post, expected_err, exp_lost, exp_ret in ((worker_drain.WorkerDrainError("status unreachable"), "status unreachable", False, True), ("empty_draining", "did not report a fresh draining heartbeat", False, True), ("lost_drain", "cleared or replaced", True, False)):
             sr_p, sc_p, clk_p = [""], [0], [0.0]
             def _st_bp(*_a: Any, _bp: Any = bad_post, _sr: list[str] = sr_p, _sc: list[int] = sc_p, **_kw: Any) -> dict[str, Any]:
                 _sc[0] += 1
@@ -278,9 +278,16 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
                     return _status_snap([_wrow("mac-1", "3.2.0", 100.0, draining=True, drained=True)], draining=d_mk, global_draining=True)
                 if isinstance(_bp, BaseException):
                     raise _bp
+                if _bp == "lost_drain":
+                    return _status_snap([_wrow("mac-1", "3.2.0", 110.0)])
                 return _status_snap([], draining=d_mk, global_draining=True)
-            res_fp = worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", settle_timeout=5.0, worker_status_fn=lambda **_kw: _host_ok(ver="3.2.0"), drain_fn=lambda *_a, _sr=sr_p, **kw: (_sr.__setitem__(0, kw["reason"]), _dres("*", kw["reason"]))[1], worker_update_fn=lambda **_kw: _upd_ok("mac-1", "3.2.0"), resume_fn=lambda *_a, **_kw: self.fail("must not resume before draining heartbeat ready"), status_fn=_st_bp, sleep=lambda s, _c=clk_p: _c.__setitem__(0, _c[0] + s), monotonic=lambda _c=clk_p: _c[0])
-            self.assertEqual((res_fp["ok"], expected_err in res_fp["error"], res_fp["resume"]["skipped"], sc_p[0] > 3), (False, True, True, True))
+            res_fp = worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", settle_timeout=5.0, worker_status_fn=lambda **_kw: _host_ok(ver="3.2.0"), drain_fn=lambda *_a, _sr=sr_p, **kw: (_sr.__setitem__(0, kw["reason"]), _dres("*", kw["reason"]))[1], worker_update_fn=lambda **_kw: _upd_ok("mac-1", "3.2.0"), resume_fn=lambda *_a, **_kw: self.fail("must not resume before draining heartbeat ready or after lost drain"), status_fn=_st_bp, sleep=lambda s, _c=clk_p: _c.__setitem__(0, _c[0] + s), monotonic=lambda _c=clk_p: _c[0])
+            self.assertEqual((res_fp["ok"], expected_err in res_fp["error"], res_fp["resume"]["skipped"], bool(res_fp.get("drain_lost")), bool(res_fp.get("drain_retained"))), (False, True, True, exp_lost, exp_ret))
+
+        # Drain deadline is enforced across drain acquisition and post-drain host recheck.
+        clk_dl = [0.0]
+        res_dl = worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", drain_timeout=5.0, worker_status_fn=lambda **_kw: (clk_dl.__setitem__(0, clk_dl[0] + 6.0), _host_ok())[1] if clk_dl[0] > 0 else _host_ok(), status_fn=lambda *_a, **_kw: _status_snap([_wrow("mac-1", "3.1.0", 95.0)]), drain_fn=lambda *_a, **kw: (clk_dl.__setitem__(0, 1.0), _dres("*", kw["reason"]))[1], worker_update_fn=lambda **_kw: self.fail("must not update after drain deadline exceeded"), resume_fn=lambda *_a, **_kw: {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0}, monotonic=lambda: clk_dl[0])
+        self.assertEqual((res_dl["ok"], "drain_timeout" in res_dl["error"], res_dl["resume"]["ok"]), (False, True, True))
 
     def test_upgrade_worker_safely_guards_conflicts_lost_response_and_remote_interrupts(self) -> None:
         # Unregistered worker aborts BEFORE acquiring global drain; immediate drain still revalidates host before update.
