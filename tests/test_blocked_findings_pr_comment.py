@@ -309,6 +309,10 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
             return ("version: 2\npreset: solo\n", "policy_v2")
         rec_race.client.get_default_branch_policy_text = _race_fetch  # type: ignore[method-assign]
         self.assertEqual((worker_api.sync_blocked_findings_pr_comment(rec_race, _verdict("blocked", head_sha=SHA_A, findings=(FINDING_1,))), gh_race.comments), (False, []))
+        # Concurrent newer sync arriving during initial policy refresh supersedes the older sync.
+        rec_race.client.list_issue_comments = orig_race_ls; gh_race.head_sha = SHA_A; rec_race._policy_cached_at[REPO] = 0.0  # type: ignore[method-assign]  # noqa: E702
+        rec_race.client.get_default_branch_policy_text = lambda *_a, **_kw: (worker_api._next_comment_sync_seq(REPO, 30, SHA_A, "codex"), ("version: 2\npreset: solo\n", "policy_v2"))[1]  # type: ignore[method-assign]
+        self.assertEqual((worker_api.sync_blocked_findings_pr_comment(rec_race, _verdict("blocked", head_sha=SHA_A, findings=(FINDING_1,))), gh_race.comments), (False, []))
 
         # Concurrent verdict publication serializes check-run creation + pub_seq recording so older blocked cannot clobber newer pass.
         gh2 = _FakeGitHub(head_sha=SHA_A)

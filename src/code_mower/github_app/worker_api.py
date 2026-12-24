@@ -273,6 +273,8 @@ def _include_structured_findings_enabled(reconciler: Reconciler, repo: str, expl
 def sync_blocked_findings_pr_comment(reconciler: Reconciler, verdict: AuditVerdictPayload, *, check_run_payload: Mapping[str, Any] | None = None, include_structured_findings: bool | None = None, sync_seq: int | None = None) -> bool:
     """Fail-open rolling PR comment mirror for sanitized blocked audit findings."""
     try:
+        seq = sync_seq if sync_seq is not None else _alloc_comment_sync_seq()
+        if _is_superseded_comment_sync(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane, seq): return False  # noqa: E701
         if not _include_structured_findings_enabled(reconciler, verdict.repo, include_structured_findings, pr_number=verdict.pr_number): return False  # noqa: E701
         payload = check_run_payload if check_run_payload is not None else verdict.to_check_run_payload()
         out = payload.get("output") if isinstance(payload, Mapping) else None
@@ -284,7 +286,8 @@ def sync_blocked_findings_pr_comment(reconciler: Reconciler, verdict: AuditVerdi
         if not app_bot_login or not callable(list_fn):
             _LOGGER.warning("Blocked findings PR comment mirror skipped for %s#%d lane=%s verdict=%s (missing_comment_client)", verdict.repo, verdict.pr_number, verdict.lane, verdict.verdict)
             return False
-        seq, is_gh = (sync_seq if sync_seq is not None else _next_comment_sync_seq(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane)), isinstance(client, GitHubAppClient)
+        is_gh = isinstance(client, GitHubAppClient)
+        if sync_seq is None: _record_comment_sync_seq(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane, seq)  # noqa: E701
         with _lane_comment_lock(verdict.repo, verdict.pr_number, verdict.lane):
             if _is_superseded_comment_sync(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane, seq) or not _include_structured_findings_enabled(reconciler, verdict.repo, include_structured_findings, pr_number=verdict.pr_number): return False  # noqa: E701
             comments = list_fn(verdict.repo, verdict.pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False) if is_gh else list_fn(verdict.repo, verdict.pr_number)
