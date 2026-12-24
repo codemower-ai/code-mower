@@ -31,6 +31,7 @@ _PUB_TABLE_SQL = "CREATE TABLE IF NOT EXISTS audit_job_publications (lease_token
 _P2_FOLLOWUP_TABLE_SQL = "CREATE TABLE IF NOT EXISTS p2_followup_claims (repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK (pr_number >= 1), head_sha TEXT NOT NULL, findings_digest TEXT NOT NULL, claim_token TEXT NOT NULL, issue_number INTEGER, comment_id INTEGER, expires_at REAL NOT NULL, PRIMARY KEY (repo, pr_number, head_sha, findings_digest))"
 _DRAIN_TABLE_SQL = "CREATE TABLE IF NOT EXISTS worker_drain_state (worker_id TEXT PRIMARY KEY, reason TEXT NOT NULL DEFAULT '', requested_at REAL NOT NULL, requested_by TEXT NOT NULL DEFAULT '', drain_token TEXT NOT NULL DEFAULT '')"
 _STEWARD_COMMENT_TABLE_SQL = "CREATE TABLE IF NOT EXISTS steward_ci_comment_claims (repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK (pr_number >= 1), claim_token TEXT NOT NULL, comment_id INTEGER, expires_at REAL NOT NULL, last_written_at REAL NOT NULL DEFAULT 0, claim_snapshot_ts REAL NOT NULL DEFAULT 0, PRIMARY KEY (repo, pr_number))"
+_STEWARD_UPDATE_TABLE_SQL = "CREATE TABLE IF NOT EXISTS steward_branch_updates (repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK (pr_number >= 1), head_sha TEXT NOT NULL, updated_at REAL NOT NULL, status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'completed')), expires_at REAL NOT NULL DEFAULT 0, PRIMARY KEY (repo, pr_number, head_sha))"
 _DRAIN_TOKEN_TRIGGER_SQL = "CREATE TRIGGER IF NOT EXISTS trg_worker_drain_clear_stale_token AFTER UPDATE OF reason, requested_at, requested_by ON worker_drain_state WHEN NEW.drain_token = OLD.drain_token AND OLD.drain_token != '' BEGIN UPDATE worker_drain_state SET drain_token = '' WHERE worker_id = NEW.worker_id; END"
 _SCHEMA_STMTS = (
     "CREATE TABLE audit_jobs (dispatch_id TEXT NOT NULL UNIQUE, repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK (pr_number >= 1), head_sha TEXT NOT NULL, lane TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('queued','leased','completed','superseded','failed')), lease_token TEXT, worker_id TEXT, leased_at REAL, lease_expires_at REAL, attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0), infra_retries INTEGER NOT NULL DEFAULT 0 CHECK (infra_retries >= 0), verdict TEXT, digest TEXT, summary TEXT, findings_count INTEGER, error_code TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY (repo, pr_number, head_sha, lane))",
@@ -233,6 +234,7 @@ class GateStateStore:
             tx.execute(_P2_FOLLOWUP_TABLE_SQL)
             tx.execute(_DRAIN_TABLE_SQL)
             tx.execute(_STEWARD_COMMENT_TABLE_SQL)
+            tx.execute(_STEWARD_UPDATE_TABLE_SQL)
             drain_cols = {r[1] for r in tx.execute("PRAGMA table_info(worker_drain_state)").fetchall()}
             if not _DRAIN_COLUMNS.issubset(drain_cols):
                 raise GateStateStoreError("incomplete schema for table 'worker_drain_state'")
@@ -755,3 +757,74 @@ class GateStateStore:
                 "ON CONFLICT(repo, pr_number) DO UPDATE SET last_written_at=MAX(last_written_at, excluded.last_written_at)",
                 (slug, num, ts),
             )
+
+    def get_steward_branch_update(self, repo: str, pr_number: int) -> tuple[int, frozenset[str]]:
+        with self._lock:
+            rows = self._conn_or_raise().execute(
+                "SELECT head_sha FROM steward_branch_updates WHERE repo=? AND pr_number=?",
+                (_normalize_repo(repo), _req_int("pr_number", pr_number, minimum=1)),
+            ).fetchall()
+            shas = frozenset(str(r["head_sha"]) for r in rows)
+            return len(shas), shas
+
+    def get_steward_branch_update_status(self, repo: str, pr_number: int, *, head_sha: str, now: float | None = None) -> str | None:
+        slug, num = _normalize_repo(repo), _req_int("pr_number", pr_number, minimum=1)
+        sha = _req_str("head_sha", head_sha, max_len=40).lower()
+        _req(len(sha) == 40 and all(c in "0123456789abcdef" for c in sha), "invalid head_sha")
+        with self._lock, self._write_tx() as conn:
+            ts = self._now_ts(now)
+            row = conn.execute(
+                "SELECT status, expires_at FROM steward_branch_updates WHERE repo=? AND pr_number=? AND head_sha=?",
+                (slug, num, sha),
+            ).fetchone()
+            if row is None:
+                return None
+            if str(row["status"]) == "pending" and float(row["expires_at"]) > ts:
+                return "pending"
+            if str(row["status"]) == "pending":
+                conn.execute("UPDATE steward_branch_updates SET status='completed', expires_at=0 WHERE repo=? AND pr_number=? AND head_sha=? AND status='pending' AND expires_at <= ?", (slug, num, sha, ts))
+            return "completed"
+
+    def try_reserve_steward_branch_update(self, repo: str, pr_number: int, *, head_sha: str, max_updates: int = 3, pending_ttl_seconds: float = 60.0, now: float | None = None) -> bool:
+        slug, num, sha, lim, ttl = _normalize_repo(repo), _req_int("pr_number", pr_number, minimum=1), _req_str("head_sha", head_sha, max_len=40).lower(), _req_int("max_updates", max_updates, minimum=1), _req_float("pending_ttl_seconds", pending_ttl_seconds, positive=True)
+        _req(len(sha) == 40 and all(c in "0123456789abcdef" for c in sha), "invalid head_sha")
+        with self._lock, self._write_tx() as conn:
+            ts = self._now_ts(now)
+            conn.execute(
+                "UPDATE steward_branch_updates SET status='completed', expires_at=0 "
+                "WHERE repo=? AND pr_number=? AND status='pending' AND expires_at <= ?",
+                (slug, num, ts),
+            )
+            shas = {str(r["head_sha"]) for r in conn.execute("SELECT head_sha FROM steward_branch_updates WHERE repo=? AND pr_number=?", (slug, num)).fetchall()}
+            if sha in shas or len(shas) >= lim:
+                return False
+            conn.execute("INSERT INTO steward_branch_updates (repo, pr_number, head_sha, updated_at, status, expires_at) VALUES (?, ?, ?, ?, 'pending', ?)", (slug, num, sha, ts, ts + ttl))
+            return True
+
+    def mark_steward_branch_update_pending(self, repo: str, pr_number: int, *, head_sha: str, pending_ttl_seconds: float = 60.0, now: float | None = None) -> bool:
+        slug, num, sha, ttl = _normalize_repo(repo), _req_int("pr_number", pr_number, minimum=1), _req_str("head_sha", head_sha, max_len=40).lower(), _req_float("pending_ttl_seconds", pending_ttl_seconds, positive=True)
+        _req(len(sha) == 40 and all(c in "0123456789abcdef" for c in sha), "invalid head_sha")
+        with self._lock, self._write_tx() as conn:
+            ts = self._now_ts(now)
+            cur = conn.execute(
+                "UPDATE steward_branch_updates SET updated_at=MAX(updated_at, ?), expires_at=MAX(expires_at, ?) WHERE repo=? AND pr_number=? AND head_sha=? AND status='pending' AND expires_at > ?",
+                (ts, ts + ttl, slug, num, sha, ts),
+            )
+            if cur.rowcount == 0:
+                conn.execute("UPDATE steward_branch_updates SET status='completed', expires_at=0 WHERE repo=? AND pr_number=? AND head_sha=? AND status='pending' AND expires_at <= ?", (slug, num, sha, ts))
+            return cur.rowcount > 0
+
+    def complete_steward_branch_update(self, repo: str, pr_number: int, *, head_sha: str) -> None:
+        slug, num, sha = _normalize_repo(repo), _req_int("pr_number", pr_number, minimum=1), _req_str("head_sha", head_sha, max_len=40).lower()
+        _req(len(sha) == 40 and all(c in "0123456789abcdef" for c in sha), "invalid head_sha")
+        with self._lock, self._write_tx() as conn:
+            conn.execute("UPDATE steward_branch_updates SET status='completed', expires_at=0 WHERE repo=? AND pr_number=? AND head_sha=?", (slug, num, sha))
+
+    def release_steward_branch_update(self, repo: str, pr_number: int, *, head_sha: str, now: float | None = None) -> None:
+        slug, num, sha = _normalize_repo(repo), _req_int("pr_number", pr_number, minimum=1), _req_str("head_sha", head_sha, max_len=40).lower()
+        _req(len(sha) == 40 and all(c in "0123456789abcdef" for c in sha), "invalid head_sha")
+        with self._lock, self._write_tx() as conn:
+            ts = self._now_ts(now)
+            cur = conn.execute("DELETE FROM steward_branch_updates WHERE repo=? AND pr_number=? AND head_sha=? AND status='pending' AND expires_at > ?", (slug, num, sha, ts))
+            if cur.rowcount == 0:
+                conn.execute("UPDATE steward_branch_updates SET status='completed', expires_at=0 WHERE repo=? AND pr_number=? AND head_sha=? AND status='pending' AND expires_at <= ?", (slug, num, sha, ts))
