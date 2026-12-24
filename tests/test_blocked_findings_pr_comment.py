@@ -274,6 +274,11 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
         calls_before_priv = policy_body["calls"]
         self.assertEqual((worker_api.sync_blocked_findings_pr_comment(rec, _verdict("blocked", head_sha=SHA_A, findings=(FINDING_1,))), policy_body["calls"]), (False, calls_before_priv))
         gh.base_repo = {"default_branch": "main", "private": False}
+        # Flipping consent to regulated during authority check (after initial policy read) fails closed.
+        rec_flip = _make_reconciler(gh, policy_yml="version: 2\npreset: solo\n")
+        orig_eff_ctx = rec_flip._effective_publish_context
+        rec_flip._effective_publish_context = lambda *a: (rec_flip.set_repo_policy(REPO, policy_parity.parse_repo_policy_text("version: 2\npreset: regulated\n")), orig_eff_ctx(*a))[1]  # type: ignore[method-assign]
+        self.assertFalse(worker_api._include_structured_findings_enabled(rec_flip, REPO, None))
         # Deferred flush does not synchronously call _resolve_repo_policy on the request thread.
         calls_before_defer = policy_body["calls"]
         self.assertTrue(worker_api._include_structured_findings_enabled(rec, REPO, None, defer_refresh=True))

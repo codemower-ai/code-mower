@@ -263,6 +263,10 @@ def _include_structured_findings_enabled(reconciler: Reconciler, repo: str, expl
         repo_policy = get_pol(repo) if callable(get_pol := getattr(reconciler, "get_repo_policy", None)) else None
         if repo_policy is None or getattr(repo_policy, "policy_error", None) is not None: return False  # noqa: E701
     if isinstance(reconciler, Reconciler) and not _can_publish_verdict(reconciler, repo): return False  # noqa: E701
+    if lock is not None and isinstance(policies, Mapping) and isinstance(pinned, (set, frozenset)) and isinstance(cached_at, Mapping) and callable(is_expired):
+        with lock:
+            repo_policy, _ = _valid_locked()
+        if repo_policy is None or (isinstance(reconciler, Reconciler) and reconciler._effective_publish_context(repo, reconciler.publish_context_for_repo(repo), repo_policy) != "code-mower/gate"): return False  # noqa: E701
     if type(direct := getattr(repo_policy, "include_structured_findings", None)) is bool: return direct  # noqa: E701
     return (getattr(pub, "include_structured_findings", None) if (pub := getattr(repo_policy, "publication", None)) is not None else None) is True
 

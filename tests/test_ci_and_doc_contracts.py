@@ -24,7 +24,7 @@ from code_mower import cli, init as code_mower_init  # noqa: E402
 CI_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "ci.yml"
 CLASSIFY_CI_SCOPE_PATH = ROOT / "scripts" / "classify_ci_scope.py"
 TEST_FILE_RE = re.compile(r"^/?(?:[A-Za-z0-9_.-]+/)*test_[A-Za-z0-9_]+\.py$")
-LITERAL_TEST_FILE_RE = re.compile(r"(?<![A-Za-z0-9_./-])(?:[A-Za-z0-9_.-]+/)*test_[A-Za-z0-9_]+\.py\b")
+LITERAL_TEST_FILE_RE = re.compile(r"(?<![A-Za-z0-9_./-])/?(?:[A-Za-z0-9_.-]+/)*test_[A-Za-z0-9_]+\.py\b")
 DOTTED_TEST_RE = re.compile(
     r"^((?:[a-z_][a-z0-9_]*\.)*test_[A-Za-z0-9_]+)(?:\.[A-Z][A-Za-z0-9_]*(?:\.test_[A-Za-z0-9_]*)?)?$"
 )
@@ -226,7 +226,7 @@ def extract_python_literal_test_modules(source_text: str) -> set[str]:
             norm = Path(match).as_posix()
             if Path(norm).name in IGNORED_TEST_FILENAMES:
                 continue
-            found.add(norm if norm.startswith("tests/") else f"tests/{norm}")
+            found.add(norm if (norm.startswith("tests/") or Path(norm).is_absolute()) else f"tests/{norm}")
     return found
 
 
@@ -434,11 +434,11 @@ class CIWorkflowTestContractTests(unittest.TestCase):
             self.assertEqual(find_missing_test_modules(undisc, repo_root), ["tests/no_init/test_hidden.py#undiscoverable"])
         classifier_src = (
             'REFS = ("test_present_ok.py", "sub/test_nested_ok.py", "tests/test_present_ok.py", '
-            '"tests/sub/test_nested_ok.py", "./tests/sub/test_nested_ok.py", "scripts/run_unittest_parallel.py")\n'
+            '"tests/sub/test_nested_ok.py", "./tests/sub/test_nested_ok.py", "/etc/test_abs.py", "scripts/run_unittest_parallel.py")\n'
         )
         self.assertEqual(
             extract_python_literal_test_modules(classifier_src),
-            {"tests/test_present_ok.py", "tests/sub/test_nested_ok.py"},
+            {"tests/test_present_ok.py", "tests/sub/test_nested_ok.py", "/etc/test_abs.py"},
         )
 
 
