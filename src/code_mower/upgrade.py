@@ -1284,7 +1284,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         prog="code-mower upgrade",
         description="Migrate legacy repositories to Code Mower zero-workflow (.code-mower/policy.yml).",
     )
-    p.add_argument("--repo", default=".", help="Target repo root")
+    p.add_argument("--repo", default=None, help="Target repo root")
     p.add_argument("--config", default=None, help="Path to code-mower.yml")
     p.add_argument("--profile", default=None, help="Config profile to evaluate")
     p.add_argument("--pin", default=None, help="Standalone version tag or commit SHA (for --pin-only)")
@@ -1317,12 +1317,36 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Safely add missing antigravity entries to code-mower.yml builder_identity",
     )
+    for flags, kw in (
+        (("--fleet",), {"action": "store_true", "help": "Orchestrate a dry-run-first fleet upgrade (CLI, Cloud Gate verify, worker, doctor)"}),
+        (("--version", "--target-version"), {"dest": "version", "default": None, "help": "Target PyPI version for --fleet upgrade"}),
+        (("--fleet-config",), {"type": Path, "default": None, "help": "Path to fleet.json for --fleet upgrade"}),
+        (("--cloud-gate-url",), {"default": None, "help": "Cloud Gate URL for --fleet verification, worker drain, and doctor"}),
+        (("--cloud-gate-timeout",), {"type": float, "default": None, "help": "Seconds to wait for Cloud Gate /readyz target version during --fleet"}),
+        (("--worker-host",), {"default": None, "help": "Worker SSH host (or 'local') for --fleet worker upgrade"}),
+        (("--worker-id",), {"default": None, "help": "Worker ID to drain/resume during --fleet (default: '*')"}),
+        (("--drain-timeout",), {"type": float, "default": None, "help": "Drain wait timeout in seconds for --fleet"}),
+        (("--env-file",), {"type": Path, "default": None, "help": "Path to worker.env for --fleet Cloud Gate URL / drain auth"}),
+        (("--allow-insecure-localhost",), {"action": "store_true", "help": "Allow http://localhost control-plane URL during --fleet"}),
+        (("--skip-local",), {"action": "store_true", "help": "Skip local CLI upgrade during --fleet"}),
+        (("--skip-cloud-gate",), {"action": "store_true", "help": "Skip Cloud Gate /readyz version verification during --fleet"}),
+        (("--skip-worker",), {"action": "store_true", "help": "Skip worker drain/upgrade/resume during --fleet"}),
+        (("--skip-doctor",), {"action": "store_true", "help": "Skip post-upgrade fleet doctor during --fleet"}),
+    ):
+        p.add_argument(*flags, **kw)
     p.add_argument("--json", action="store_true", help="Emit JSON report")
     args = p.parse_args(argv)
+    if args.fleet:
+        from . import upgrade_fleet
+
+        return upgrade_fleet.main_fleet_upgrade(args)
+    fleet_only = [f for f, v in (("--version", args.version is not None), ("--fleet-config", args.fleet_config is not None), ("--cloud-gate-url", args.cloud_gate_url is not None), ("--cloud-gate-timeout", args.cloud_gate_timeout is not None), ("--worker-host", args.worker_host is not None), ("--worker-id", args.worker_id is not None), ("--drain-timeout", args.drain_timeout is not None), ("--env-file", args.env_file is not None), ("--allow-insecure-localhost", args.allow_insecure_localhost), ("--skip-local", args.skip_local), ("--skip-cloud-gate", args.skip_cloud_gate), ("--skip-worker", args.skip_worker), ("--skip-doctor", args.skip_doctor)) if v]
     mode = "check" if args.check else ("apply" if args.apply else ("dry-run" if (args.dry_run or args.to_zero_workflow) else "apply"))
     try:
+        if fleet_only:
+            raise UpgradeError(f"{', '.join(fleet_only)} require --fleet")
         report, code = run_upgrade(
-            repo=args.repo,
+            repo="." if args.repo is None else args.repo,
             config=args.config,
             profile=args.profile,
             pin=args.pin,

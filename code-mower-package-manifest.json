@@ -2679,6 +2679,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/upgrade_fleet.py",
+      "target": "src/code_mower/upgrade_fleet.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/vendor_families.py",
       "target": "src/code_mower/vendor_families.py"
     },
