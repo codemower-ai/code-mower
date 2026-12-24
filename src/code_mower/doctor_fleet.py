@@ -520,7 +520,24 @@ def _shell_input_fd(toks: Sequence[str]) -> int | None:
         return None
     if saw_s or j >= len(toks):
         return 0
-    return 0 if toks[j] == "-" else _fd_path_num(toks[j])
+    return _fd_path_num(toks[j])
+
+
+def _pipe_input_sources(words: Sequence[str], fd_map: Mapping[int, tuple[str, Any]]) -> list[tuple[str, Any]]:
+    idx, _ = _skip_shell_prefixes(words)
+    if idx < len(words) and _tok_basename(words[idx]) == "cat":
+        args: list[str] = []
+        end_opts = False
+        for w in words[idx + 1 :]:
+            if not end_opts and w == "--":
+                end_opts = True
+            elif not end_opts and w.startswith("-") and w != "-":
+                continue
+            else:
+                args.append(w)
+        if args:
+            return [src for a in args if (fd := (0 if a == "-" else _fd_path_num(a))) is not None and (src := fd_map.get(fd)) is not None]
+    return [fd_map[0]]
 
 
 def _mask_gha_exprs(text: str) -> str:
@@ -623,11 +640,12 @@ def _split_shell_segments(run_s: str, *, _hd_depth: int = 0) -> list[str]:
                         if fd_map[1] != ("stdout", None):
                             pipe_heredocs.clear()
                         else:
-                            stdin_src = fd_map[0]
-                            if stdin_src[0] != "pipe":
+                            sources = _pipe_input_sources(words, fd_map)
+                            if not any(src[0] == "pipe" for src in sources):
                                 pipe_heredocs.clear()
-                            if stdin_src[0] == "heredoc" and (hd := seg_heredocs.get(stdin_src[1])) is not None:
-                                pipe_heredocs.append(hd)
+                            for src in sources:
+                                if src[0] == "heredoc" and (hd := seg_heredocs.get(src[1])) is not None:
+                                    pipe_heredocs.append(hd)
             cur.clear()
         seg_heredocs.clear()
         if end_pipeline:
