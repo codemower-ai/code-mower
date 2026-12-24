@@ -181,8 +181,8 @@ def preflight_worker_host(
         if valid_wid != worker_drain.GLOBAL_DRAIN_TARGET:
             if old_wid != valid_wid:
                 return None, f"worker_id mismatch: --worker-id {valid_wid!r} != target host ({old_wid})"
-            if isinstance(pid := st_host.get("pid"), int) and not isinstance(pid, bool) and old_wid.endswith(f"-{pid}"):
-                return None, f"worker {old_wid!r} uses a PID-derived worker_id that rotates on restart; use global drain ('*') or configure a static worker_id"
+            if st_host.get("worker_id_configured") is not True:
+                return None, f"targeted drain for {old_wid!r} requires a statically configured LaunchAgent --worker-id (worker_id_configured=true); use global drain ('*') or configure a static worker_id"
         if not explicit_version:
             hv = st_host.get("version")
             nv = doctor_fleet._norm_ver(hv) if isinstance(hv, str) else None
@@ -438,11 +438,18 @@ def upgrade_worker_safely(
                         u_err = f"worker runtime verification failed after restart (expected healthy running v{valid_ver})"
                         upd_out, w_errors = {"ok": False, "status": "error", "error": u_err}, [*w_errors, f"self_update: {u_err}"]
                     else:
-                        cand_wid = sw.strip() if isinstance(sw := svc.get("worker_id"), str) and sw.strip() else None
-                        if cand_wid and old_wid and cand_wid != old_wid and cand_wid in pre_upgrade_online:
+                        raw_sw = svc.get("worker_id")
+                        try:
+                            cand_wid: str | None = worker_drain._validate_worker_id(raw_sw.strip() if isinstance(raw_sw, str) else raw_sw)
+                        except worker_drain.WorkerDrainError:
+                            cand_wid = None
+                        if cand_wid is None or cand_wid == worker_drain.GLOBAL_DRAIN_TARGET:
+                            u_err = "worker self-update did not report a valid post-restart worker_id"
+                            upd_out, w_errors = {"ok": False, "status": "error", "error": u_err}, [*w_errors, f"self_update: {u_err}"]
+                        elif old_wid and cand_wid != old_wid and cand_wid in pre_upgrade_online:
                             u_err = f"rotated worker_id {cand_wid!r} was already active on another worker before upgrade"
                             upd_out, w_errors = {"ok": False, "status": "error", "error": u_err}, [*w_errors, f"self_update: {u_err}"]
-                        elif wid != worker_drain.GLOBAL_DRAIN_TARGET and cand_wid and cand_wid != wid:
+                        elif wid != worker_drain.GLOBAL_DRAIN_TARGET and cand_wid != wid:
                             u_err = f"worker_id rotated from {wid!r} to {cand_wid!r} under targeted drain"
                             upd_out, w_errors = {"ok": False, "status": "error", "error": u_err}, [*w_errors, f"self_update: {u_err}"]
                         else:
@@ -479,7 +486,7 @@ def upgrade_worker_safely(
 
     if not w_errors:
         settle_deadline = float(monotonic()) + valid_settle_timeout
-        target_id = new_wid or (old_wid if wid == worker_drain.GLOBAL_DRAIN_TARGET else wid)
+        target_id = new_wid
         if not w_errors and target_id and target_id == old_wid:
             last_b_err: str | None = None
             while True:
