@@ -49,6 +49,8 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
             (_host_ok(url="https://other.example.com"), "control-plane mismatch"),
             (_host_ok(wid="mac-2"), "worker_id mismatch"),
             (_host_ok(ver="9.0.0"), "ahead of target"),
+            ({k: v for k, v in _host_ok().items() if k != "version"}, "missing or invalid version"),
+            (_host_ok(ver="not-a-ver"), "missing or invalid version"),
         ):
             _, err_bad = worker_upgrade.preflight_worker_host(ssh_host=None, cp_url=GATE_URL, token=SECRET_TOKEN, worker_id=("mac-1" if "worker_id" in expected else "*"), target_version="3.2.0", check_control_plane=False, worker_status_fn=lambda _st=bad_st, **_kw: _st)
             self.assertIn(expected, err_bad or "")
@@ -73,16 +75,20 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
             self.assertIsNotNone(err_loop, msg=f"url={loop_url}")
 
     def test_convergence_requires_fresh_post_offline_non_draining_heartbeat_and_blocks_collisions(self) -> None:
-        # 1. Rotated worker_id waits for old_wid offline AND a strictly newer heartbeat emitted AFTER old_wid is confirmed offline, and rejects draining rows.
+        # 1. Rotated worker_id waits for old_wid confirmed offline AND drain cleared AND a strictly newer heartbeat emitted AFTER both clear.
         snaps = [
-            _status_snap([_wrow("mac-1", "3.1.0", 90.0)]),  # old still online; mac-2 not yet seen
-            _status_snap([_wrow("mac-1", "3.1.0", 90.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 120.0)]),  # first post-offline poll snapshots min_seen=120.0
-            _status_snap([_wrow("mac-1", "3.1.0", 90.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 130.0, draining=True, drained=True)]),  # still draining!
-            _status_snap([_wrow("mac-1", "3.1.0", 90.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 135.0, draining=False)]),  # fresh & non-draining!
+            _status_snap([_wrow("mac-1", "3.1.0", 90.0)]),  # old still online
+            _status_snap([_wrow("mac-1", "3.1.0", 90.0, stale=False, status="unknown"), _wrow("mac-2", "3.2.0", 120.0)]),  # ambiguous old_wid liveness fails closed
+            _status_snap([_wrow("mac-1", "3.1.0", 90.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 130.0, draining=True, drained=True)]),  # draining records min_seen=130.0
+            _status_snap([_wrow("mac-1", "3.1.0", 90.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 135.0, draining=False)]),  # first post-clear poll snapshots min_seen=135.0
+            _status_snap([_wrow("mac-1", "3.1.0", 90.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 140.0, draining=False)]),  # strictly fresher AFTER drain cleared!
         ]
         now = [0.0]
         ok = worker_upgrade.wait_worker_converged(lambda *_a, **_kw: snaps.pop(0), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-2", target_version="3.2.0", pre_upgrade_seen={"mac-1": 90.0}, pre_upgrade_online={"mac-1"}, timeout_seconds=20.0, sleep=lambda s: now.__setitem__(0, now[0] + s), monotonic=lambda: now[0])
         self.assertEqual((ok, snaps), (True, []))
+
+        # Ambiguous old_wid liveness (missing/non-stale status) never converges.
+        self.assertFalse(worker_upgrade.wait_worker_converged(lambda *_a, **_kw: _status_snap([{"worker_id": "mac-1", "version": "3.1.0", "last_seen_at": 90.0, "stale": None, "status": "unknown"}, _wrow("mac-2", "3.2.0", 150.0)]), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-2", target_version="3.2.0", pre_upgrade_seen={"mac-1": 90.0}, pre_upgrade_online={"mac-1"}, timeout_seconds=2.0, sleep=lambda _s: None, monotonic=iter([0.0, 0.5, 1.0, 3.0]).__next__))
 
         # Same-ID convergence succeeds strictly after baseline and rejects stale/equal timestamps.
         same_snaps = [_status_snap([_wrow("mac-1", "3.2.0", 100.0)]), _status_snap([_wrow("mac-1", "3.2.0", 105.0)])]
@@ -95,7 +101,10 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         self.assertFalse(worker_upgrade.wait_worker_converged(lambda *_a, **_kw: _status_snap([_wrow("mac-2", "3.2.0", 200.0)]), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-2", target_version="3.2.0", pre_upgrade_seen={"mac-1": 90.0}, pre_upgrade_online=None, timeout_seconds=5.0))
         self.assertFalse(worker_upgrade.wait_worker_converged(lambda *_a, **_kw: _status_snap([_wrow("mac-1", "3.1.0", 95.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 90.0)]), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-2", target_version="3.2.0", pre_upgrade_seen={"mac-1": 90.0}, pre_upgrade_online={"mac-1"}, timeout_seconds=2.0, sleep=lambda _s: None, monotonic=iter([0.0, 0.5, 1.0, 3.0]).__next__))
         self.assertFalse(worker_upgrade.wait_worker_converged(lambda *_a, **_kw: _status_snap([_wrow("other-1", "3.2.0", 200.0)]), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="other-1", target_version="3.2.0", pre_upgrade_seen={"mac-1": 100.0, "other-1": 105.0}, pre_upgrade_online={"mac-1", "other-1"}, timeout_seconds=5.0))
-        self.assertTrue(worker_upgrade.wait_worker_converged(lambda *_a, **_kw: _status_snap([_wrow("mac-1", "3.1.0", 90.0, stale=True, status="stale"), _wrow("mac-old", "3.2.0", 130.0)]), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-old", target_version="3.2.0", pre_upgrade_seen={"mac-1": 90.0, "mac-old": 10.0}, pre_upgrade_online={"mac-1"}, timeout_seconds=5.0))
+        old_snaps = [_status_snap([_wrow("mac-1", "3.1.0", 90.0, stale=True, status="stale"), _wrow("mac-old", "3.2.0", 130.0)]), _status_snap([_wrow("mac-1", "3.1.0", 90.0, stale=True, status="stale"), _wrow("mac-old", "3.2.0", 135.0)])]
+        old_now = [0.0]
+        self.assertTrue(worker_upgrade.wait_worker_converged(lambda *_a, **_kw: old_snaps.pop(0), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-old", target_version="3.2.0", pre_upgrade_seen={"mac-1": 90.0, "mac-old": 10.0}, pre_upgrade_online={"mac-1"}, timeout_seconds=10.0, sleep=lambda s: old_now.__setitem__(0, old_now[0] + s), monotonic=lambda: old_now[0]))
+        self.assertEqual(old_snaps, [])
 
         # 3. Invalid/nonpositive timeouts and post-deadline responses fail closed.
         for bad_to in (0.0, -1.0, float("nan")):

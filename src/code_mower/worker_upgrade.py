@@ -76,6 +76,10 @@ def _is_online_row(row: Any) -> bool:
     return isinstance(row, Mapping) and row.get("stale") is False and row.get("status") == "online"
 
 
+def _is_confirmed_offline(row: Mapping[str, Any]) -> bool:
+    return row.get("stale") is True and row.get("status") == "stale"
+
+
 def _ver_matches(worker_row: Mapping[str, Any], target_version: str) -> bool:
     v = worker_row.get("version")
     return isinstance(v, str) and (nv := doctor_fleet._norm_ver(v)) is not None and doctor_fleet._vers_equal(nv, target_version)
@@ -119,8 +123,13 @@ def preflight_worker_host(
             return None, "worker host status did not report a valid worker_id"
         if worker_id != worker_drain.GLOBAL_DRAIN_TARGET and old_wid != worker_id:
             return None, f"worker_id mismatch: --worker-id {worker_id!r} != target host ({old_wid})"
-        if not explicit_version and isinstance(hv := st_host.get("version"), str) and (nv := doctor_fleet._norm_ver(hv)) and self_update._parse_version(nv) > self_update._parse_version(target_version):
-            return None, f"worker version {nv} is ahead of target {target_version}; pass --version {target_version} to pin"
+        if not explicit_version:
+            hv = st_host.get("version")
+            nv = doctor_fleet._norm_ver(hv) if isinstance(hv, str) else None
+            if nv is None:
+                return None, f"worker host reported missing or invalid version; pass --version {target_version} to pin"
+            if self_update._parse_version(nv) > self_update._parse_version(target_version):
+                return None, f"worker version {nv} is ahead of target {target_version}; pass --version {target_version} to pin"
     except (worker.WorkerError, worker_drain.WorkerDrainError, worker_service.WorkerServiceError, runners.RunnerError, ValueError, OSError) as exc:
         return None, f"worker_status: {_scrub(str(exc), token, env_token)}"
     if check_control_plane:
@@ -168,7 +177,7 @@ def wait_worker_converged(
     anchors = [v for v in (baseline.get(target_id), baseline.get(old_wid) if old_wid else None) if v is not None]
     min_seen: float | None = max(anchors) if anchors else None
     rotated = bool(old_wid and old_wid != target_id)
-    saw_old_online = False
+    saw_blocked = True
     deadline = float(monotonic()) + valid_timeout
     while True:
         if (rem := deadline - float(monotonic())) <= 0:
@@ -181,25 +190,24 @@ def wait_worker_converged(
             if isinstance(st, Mapping):
                 all_rows = [w for w in (st.get("workers") or ()) if isinstance(w, Mapping)]
                 online = [w for w in all_rows if _is_online_row(w)]
-                if rotated:
-                    old_row = next((w for w in all_rows if w.get("worker_id") == old_wid), None)
-                    if old_row is not None and (old_seen := _finite_float(old_row.get("last_seen_at"))) is not None:
+                old_rows = [w for w in all_rows if rotated and w.get("worker_id") == old_wid]
+                for old_row in old_rows:
+                    if (old_seen := _finite_float(old_row.get("last_seen_at"))) is not None:
                         min_seen = old_seen if min_seen is None else max(min_seen, old_seen)
-                old_online = bool(rotated and any(w.get("worker_id") == old_wid for w in online))
+                old_alive = bool(rotated and any(not _is_confirmed_offline(w) for w in old_rows))
                 target_row = next((w for w in online if w.get("worker_id") == target_id), None)
                 seen = _finite_float(target_row.get("last_seen_at")) if target_row is not None else None
-                if old_online:
-                    saw_old_online = True
+                is_draining = (st.get("global_draining") is not False) or (target_row is not None and target_row.get("draining") is not False)
+                if old_alive or is_draining:
+                    saw_blocked = True
                     if seen is not None:
                         min_seen = seen if min_seen is None else max(min_seen, seen)
-                elif saw_old_online:
-                    saw_old_online = False
+                elif saw_blocked:
+                    saw_blocked = False
                     if seen is not None:
                         min_seen = seen if min_seen is None else max(min_seen, seen)
                 elif (
-                    st.get("global_draining") is not True
-                    and target_row is not None
-                    and target_row.get("draining") is False
+                    target_row is not None
                     and _ver_matches(target_row, target_version)
                     and seen is not None
                     and (min_seen is not None if old_wid else True)
