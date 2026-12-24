@@ -172,6 +172,8 @@ def wait_worker_converged(
     if not target_id:
         return False
     baseline = dict(pre_upgrade_seen or {})
+    if old_wid and target_id != old_wid and target_id in baseline:
+        return False
     deadline = float(monotonic()) + valid_timeout
     while True:
         if (rem := deadline - float(monotonic())) <= 0:
@@ -231,7 +233,7 @@ def upgrade_worker_safely(
     old_wid, pre_err = preflight_worker_host(
         ssh_host=ssh_host, cp_url=norm_cp_url, token=clean_tok, worker_id=wid, target_version=valid_ver,
         explicit_version=explicit_version, allow_insecure_localhost=allow_insecure_localhost, env_token=env_token,
-        worker_status_fn=worker_status_fn, status_fn=None, run=runner, env=safe_env, home=home,
+        worker_status_fn=worker_status_fn, status_fn=eff_status_fn, run=runner, env=safe_env, home=home,
     )
     if pre_err is not None:
         w_errors.append(pre_err)
@@ -244,7 +246,7 @@ def upgrade_worker_safely(
 
             try:
                 d_kw: dict[str, Any] = {"worker_id": wid, "reason": drain_reason, "requested_by": requested_by, "if_not_draining": True, "wait": True, "timeout_seconds": valid_drain_timeout, "allow_insecure_localhost": eff_allow_loc}
-                if drain_fn is None:
+                if eff_drain is worker_drain.drain_and_wait:
                     d_kw.update({"on_acquired": _record_tok, "sleep": sleep, "monotonic": monotonic})
                 d_res = eff_drain(norm_cp_url, clean_tok, **d_kw)
                 if isinstance(d_res, Mapping):
@@ -319,7 +321,9 @@ def upgrade_worker_safely(
         # When worker_id does not rotate across restart, require a post-restart baseline sample within settle_timeout so heartbeats emitted during install cannot satisfy convergence.
         settle_deadline = float(monotonic()) + valid_settle_timeout
         target_id = new_wid or (old_wid if wid == worker_drain.GLOBAL_DRAIN_TARGET else wid)
-        if target_id and target_id == old_wid:
+        if target_id and old_wid and target_id != old_wid and target_id in pre_upgrade_seen:
+            w_errors.append(f"convergence: rotated worker_id {target_id!r} was already active on another worker before upgrade")
+        if not w_errors and target_id and target_id == old_wid:
             try:
                 if (rem_b := settle_deadline - float(monotonic())) <= 0:
                     raise worker_drain.WorkerDrainError("convergence timeout exceeded before post-restart baseline")
