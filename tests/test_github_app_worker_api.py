@@ -128,7 +128,7 @@ class WorkerApiIntegrationTests(unittest.TestCase):
                 self.assertEqual(((st_gone1, body_gone1), (st_gone2, body_gone2), (st_gone3, body_gone3)), (expected_404, expected_404, expected_404))
                 default_pin = store.upsert_repo_policy(REPO, {"p2_round_limit": 4})
                 self.assertEqual((default_pin["updated_by"], store.delete_repo_policy(REPO, auto_read_only=True)), ("operator", False))
-                store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(pol_file.read_text(encoding="utf-8")), updated_by=f"github_api_auto_read:{rec._branch_tag('main')}")
+                store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(pol_file.read_text(encoding="utf-8")), updated_by=f"github_api_auto_read:v{policy_parity.POLICY_PROJECTION_VERSION}:{rec._branch_tag('main')}")
             with GateStateStore(db_path) as reopened, GateStateStore(db_path) as peer_conn:
                 rec2, shadow_rec = _make_reconciler(allow_policy_auto_read=True), _make_reconciler(profile="shadow")
                 worker_api.wire_state_store(rec2, reopened, None); worker_api.wire_state_store(shadow_rec, reopened, None)  # noqa: E702

@@ -2157,6 +2157,13 @@ def main(
             if state_store is not None:
                 try: state_store.purge_corrupt_auto_read_policies()  # noqa: E701
                 except (GateStateStoreError, sqlite3.Error): pass  # noqa: E701
+                try: purged_stale = state_store.purge_stale_auto_read_policies()  # noqa: E701
+                except (GateStateStoreError, sqlite3.Error): purged_stale = 0  # noqa: E701
+                if purged_stale:
+                    print(
+                        f"info: purged {purged_stale} stale auto-read SQLite policy row(s) (expected projection v{policy_parity.POLICY_PROJECTION_VERSION})",
+                        file=sys.stderr,
+                    )
                 if private_auto_read_enabled:
                     pinned_repos = set(getattr(active_reconciler, "_pinned_policy_repos", ()))
                     migrated_repos = [

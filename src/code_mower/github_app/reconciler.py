@@ -2764,12 +2764,28 @@ class Reconciler:
             for k in [k for k in self._checkpoint.etags if k.lower().startswith(prefix)]: self._checkpoint.etags.pop(k, None)  # noqa: E701
     def _is_policy_auto_read_enabled(self) -> bool: return bool(getattr(self._client, "allow_policy_auto_read", False) or getattr(self._client, "allow_private_policy_read", False))  # noqa: E701
     def _auto_read_privacy_ok(self, repo_private: bool | None) -> bool: return bool(getattr(self._client, "allow_private_policy_read", False)) or repo_private is False  # noqa: E701
+    _BRANCH_TAG_RE = re.compile(r"^[0-9a-f]{24}\Z")
+    _VERSIONED_AUTO_READ_TAIL_RE = re.compile(r"^v([1-9][0-9]{0,9}):([0-9a-f]{24})\Z")
     @staticmethod
     def _branch_tag(branch: str) -> str: return hashlib.sha256(branch.encode("utf-8")).hexdigest()[:24]  # noqa: E701
     @staticmethod
-    def _auto_read_actor_tag(updated_by: object) -> tuple[bool, str]:
-        a = str(updated_by or "")
-        return (True, a.split(":", 1)[1] if ":" in a else "") if (a == "github_api_auto_read" or a.startswith("github_api_auto_read:")) else (False, "")
+    def _auto_read_actor(branch_tag: str, *, version: int | None = None) -> str:
+        ver = policy_parity.POLICY_PROJECTION_VERSION if version is None else version
+        return f"github_api_auto_read:v{ver}:{branch_tag}"
+    @classmethod
+    def _auto_read_actor_tag(cls, updated_by: object) -> tuple[bool, str | None, int | None]:
+        if not isinstance(updated_by, str):
+            return (False, None, None)
+        if updated_by == "github_api_auto_read":
+            return (True, None, 1)
+        if not updated_by.startswith("github_api_auto_read:"):
+            return (False, None, None)
+        tail = updated_by[len("github_api_auto_read:"):]
+        if cls._BRANCH_TAG_RE.fullmatch(tail):
+            return (True, tail, 1)
+        if (match := cls._VERSIONED_AUTO_READ_TAIL_RE.fullmatch(tail)) is not None:
+            return (True, match.group(2), int(match.group(1)))
+        return (True, None, None)
     def _is_auto_read_expired(self, cached_at: float | None) -> bool: return cached_at is None or (self._clock() - cached_at) >= self._policy_auto_read_ttl_seconds  # noqa: E701
     def _drop_mem_policy_locked(self, slug: str) -> None:
         self._repo_policies.pop(slug, None); self._policy_branches.pop(slug, None); self._policy_cached_at.pop(slug, None)  # noqa: E702
@@ -2796,10 +2812,15 @@ class Reconciler:
                 except (GateStateStoreError, sqlite3.Error): pass  # noqa: E701
             return policy_parity.RepoPolicy(policy_error="repo_policy_invalid") if fail_closed else None
         if stored is None: return None  # noqa: E701
-        is_auto, stored_tag = self._auto_read_actor_tag(stored.get("updated_by"))
+        is_auto, stored_tag, stored_ver = self._auto_read_actor_tag(stored.get("updated_by"))
         if is_auto:
             if slug in self._pinned_policy_repos or not self._is_policy_auto_read_enabled() or not self._auto_read_privacy_ok(repo_private): return None  # noqa: E701
-            if self._is_auto_read_expired(float(stored["updated_at"])) or (default_branch and stored_tag != self._branch_tag(default_branch)):
+            if (
+                stored_ver != policy_parity.POLICY_PROJECTION_VERSION
+                or stored_tag is None
+                or self._is_auto_read_expired(float(stored["updated_at"]))
+                or (default_branch and stored_tag != self._branch_tag(default_branch))
+            ):
                 self._evict_store_policy_locked(slug, auto_read_only=True); return None  # noqa: E702
         parsed = policy_parity.parse_repo_policy_projection(stored["policy"])
         if parsed.policy_error is not None:
@@ -2823,7 +2844,14 @@ class Reconciler:
             try: row = self._state_store.get_repo_policy(slug) if self._state_store is not None else None  # noqa: E701
             except (GateStateStoreError, sqlite3.Error): row = None  # noqa: E701
             if row is not None and (info := self._auto_read_actor_tag(row.get("updated_by")))[0] and policy_parity.parse_repo_policy_projection(row["policy"]) == policy:
-                if slug in self._pinned_policy_repos or not self._is_policy_auto_read_enabled() or self._is_auto_read_expired(float(row["updated_at"])): return  # noqa: E701
+                if (
+                    slug in self._pinned_policy_repos
+                    or not self._is_policy_auto_read_enabled()
+                    or info[2] != policy_parity.POLICY_PROJECTION_VERSION
+                    or info[1] is None
+                    or self._is_auto_read_expired(float(row["updated_at"]))
+                ):
+                    return
                 self._repo_policies[slug], self._policy_branches[slug], self._policy_cached_at[slug] = policy, info[1], float(row["updated_at"])
                 self._pinned_policy_repos.discard(slug)
             else:
@@ -3565,7 +3593,7 @@ class Reconciler:
             if policy.policy_error is not None: return policy  # noqa: E701
             try: projection = policy_parity.export_repo_policy_projection(text)  # noqa: E701
             except ValueError: return policy_parity.RepoPolicy(policy_error="repo_policy_invalid")  # noqa: E701
-            now_ts, actor = self._clock(), f"github_api_auto_read:{branch_tag}"
+            now_ts, actor = self._clock(), self._auto_read_actor(branch_tag)
             with self._policy_lock:
                 if slug in self._pinned_policy_repos and slug in self._repo_policies: return self._repo_policies[slug]  # noqa: E701
                 if self._policy_generations.get(slug, 0) != gen: continue  # noqa: E701

@@ -10,7 +10,7 @@ from typing import Any
 from .. import audit_publication as publication, vendor_families as vendors
 from .audit_dispatch import AuditDispatchError, AuditDispatchKey, AuditVerdictPayload
 from .auth import GitHubAppAuthError, normalize_repo_slug
-from .policy_parity import parse_repo_policy_projection
+from .policy_parity import POLICY_PROJECTION_VERSION, parse_repo_policy_projection
 
 SCHEMA_VERSION, BUSY_TIMEOUT_MS, DEFAULT_LEASE_TTL_SECONDS, DEFAULT_MAX_INFRA_RETRIES, DEFAULT_WORKER_STALE_SECONDS = 1, 5000, 90.0, 1, 120.0
 MAX_WAIT_SECONDS, MAX_POLICY_BYTES, _SUPERSEDED_TTL, _CROSS_CONN_POLL_SECONDS = 30.0, 128 * 1024, 86_400.0, 0.25
@@ -565,6 +565,23 @@ class GateStateStore:
                 except GateStateStoreError: bad.append((r["repo"],))  # noqa: E701
             if bad: conn.executemany("DELETE FROM repo_policies WHERE repo=?", bad)  # noqa: E701
             return len(bad)
+    def purge_stale_auto_read_policies(self, *, expected_version: int = POLICY_PROJECTION_VERSION) -> int:
+        ver = _req_int("expected_version", expected_version, minimum=1, maximum=9_999_999_999)
+        valid_re = re.compile(rf"^github_api_auto_read:v{ver}:[0-9a-f]{{24}}\Z")
+        with self._lock, self._write_tx() as conn:
+            stale = [
+                (r["repo"],)
+                for r in conn.execute(
+                    "SELECT repo, updated_by FROM repo_policies WHERE updated_by='github_api_auto_read' OR substr(updated_by, 1, 21)='github_api_auto_read:'"
+                ).fetchall()
+                if not isinstance(r["updated_by"], str) or valid_re.fullmatch(r["updated_by"]) is None
+            ]
+            if stale:
+                conn.executemany(
+                    "DELETE FROM repo_policies WHERE repo=? AND (updated_by='github_api_auto_read' OR substr(updated_by, 1, 21)='github_api_auto_read:')",
+                    stale,
+                )
+            return len(stale)
     def purge_legacy_policy_sync_policies(self, repos: Iterable[str]) -> int:
         slugs = sorted({_normalize_repo(r) for r in repos})
         if not slugs: return 0  # noqa: E701
