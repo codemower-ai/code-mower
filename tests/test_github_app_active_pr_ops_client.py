@@ -34,7 +34,7 @@ class ActivePrOpsTests(unittest.TestCase):
     def test_profiles(self) -> None:
         self.assertEqual(PR_OPS_MUTATIONS, {"add_managed_label", "remove_managed_label", "post_p2_checkin_comment",
                          "assign_owner", "post_owner_notify_comment", "post_fix_round_comment", "publish_audit_check_run",
-                         "create_p2_followup_issue", "post_p2_graduation_comment"})
+                         "create_p2_followup_issue", "post_p2_graduation_comment", "update_pr_branch", "post_steward_ci_comment"})
         self.assertEqual(set(DB_FREE_PR_OPS_ADDENDUM["exempted_mutations"]), {"post_bounded_status", *PR_OPS_MUTATIONS})
         self.assertEqual(PROFILE_ACTIVE_PR_OPS.allowed_mutations, set(DB_FREE_PR_OPS_ADDENDUM["exempted_mutations"]))
         for op in ("approve_own_work", "merge_pull_request"):

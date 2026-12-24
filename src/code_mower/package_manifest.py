@@ -157,6 +157,7 @@ PACKAGE_FILES = (
     ("src/code_mower/github_app/profiles.py", "src/code_mower/github_app/profiles.py", "core"),
     ("src/code_mower/github_app/reconciler.py", "src/code_mower/github_app/reconciler.py", "core"),
     ("src/code_mower/github_app/state_store.py", "src/code_mower/github_app/state_store.py", "core"),
+    ("src/code_mower/github_app/steward.py", "src/code_mower/github_app/steward.py", "core"),
     ("src/code_mower/github_app/webhook.py", "src/code_mower/github_app/webhook.py", "core"),
     ("src/code_mower/github_app/worker_api.py", "src/code_mower/github_app/worker_api.py", "core"),
     ("src/code_mower/git_identity.py", "src/code_mower/git_identity.py", "core"),

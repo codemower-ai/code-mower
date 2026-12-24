@@ -105,7 +105,7 @@ class OnboardingTests(unittest.TestCase):
             self.assertEqual(plan.workflows_to_write, ())
             self.assertEqual(plan.to_dict()["workflow_mode"], "zero_workflow")
             self.assertLessEqual(len(plan.policy_yml.splitlines()), 18)
-            self.assertEqual(yaml.safe_load(plan.policy_yml).keys(), policy_spec.ALLOWED_TOP_LEVEL_KEYS - {"publication", "effort"})
+            self.assertEqual(yaml.safe_load(plan.policy_yml).keys(), policy_spec.ALLOWED_TOP_LEVEL_KEYS - {"publication", "effort", "steward"})
             extra = policy_spec.REGULATED_BASELINE_PROTECTED_PATHS if name == "regulated" else ()
             self.assertEqual(policy_spec.load_policy_spec_text(plan.policy_yml), policy_spec.PolicySpec(
                 version=2, preset=name, blocking_severities=profile.blocking_severities,
