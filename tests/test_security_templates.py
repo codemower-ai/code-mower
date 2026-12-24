@@ -110,7 +110,9 @@ class InitSecurityScaffoldingTests(unittest.TestCase):
         os.umask(umask)
         self.assertEqual(stat.S_IMODE(self.security_md.stat().st_mode), 0o644 & ~umask)
         self.assertIn("Tier 3", self.security_md.read_text(encoding="utf-8"))
-        self.assertTrue(any("Vulnerability Reporting" in step for step in applied["next_steps"]))
+        review_idx = next(i for i, step in enumerate(applied["next_steps"]) if "Vulnerability Reporting" in step)
+        commit_idx = next(i for i, step in enumerate(applied["next_steps"]) if step.startswith("Commit "))
+        self.assertLess(review_idx, commit_idx)
 
     def test_existing_security_md_is_preserved_and_no_security_md_flag_skips(self) -> None:
         self.security_md.parent.mkdir()
