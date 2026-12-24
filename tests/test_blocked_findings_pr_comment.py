@@ -1,7 +1,7 @@
 """Unit tests for the rolling PR comment mirror of sanitized blocked audit findings."""
 from __future__ import annotations
 
-import json, logging, sys, unittest  # noqa: E401
+import functools, json, logging, sys, unittest  # noqa: E401
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -171,14 +171,28 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
         self.assertEqual((seen_401[0], rec_401.client.token_provider.is_halted), (True, False))
         stub_rec = SimpleNamespace(client=SimpleNamespace(status_creator_login=BOT_LOGIN), get_repo_policy=lambda _r: SimpleNamespace(include_structured_findings=True))
         self.assertFalse(worker_api.sync_blocked_findings_pr_comment(stub_rec, _verdict("blocked", findings=(FINDING_1,))))  # type: ignore[arg-type]
+        # functools.wraps around default callback must not be bypassed by deferred sync.
+        wrapped_called = [False]
+        inner_cb = worker_api.make_verdict_callback(rec_401)
+        @functools.wraps(inner_cb)
+        def _wrapped_cb(v: AuditVerdictPayload) -> dict[str, Any]:
+            wrapped_called[0] = True
+            return inner_cb(v)
+        with GateStateStore(":memory:") as store_w:
+            store_w.enqueue_job(AuditDispatchKey(REPO, 31, SHA_A, "codex"))
+            jw = store_w.claim_job("w1", ["codex"])
+            assert jw is not None
+            rw = json.dumps({"lease_token": jw["lease_token"], "worker_id": "w1", "repo": REPO, "pr_number": 31, "head_sha": SHA_A, "lane": "codex", "verdict": "blocked", "digest": DIGEST, "summary": "Blocked with findings", "findings": [FINDING_1]}).encode()
+            stw, resw = worker_api.handle_audit_verdict([compute_webhook_signature(rw, WORKER_TOKEN)], rw, reconciler=rec_401, audit_verdict_secret="", worker_token=WORKER_TOKEN, state_store=store_w, trusted_lanes=("codex",), audit_dispatch_ledger=None, on_audit_verdict=_wrapped_cb)
+            self.assertEqual((stw, resw["ok"], wrapped_called[0]), (202, True, True))
 
     def test_marker_truncation_escaping_and_client_patch_ownership_boundary(self) -> None:
         for bad_lane in ("", "Codex", "../x", "a/b", "-bad"):
             self.assertRaises(ValueError, worker_api.blocked_findings_comment_marker, bad_lane)
         v = _verdict("blocked", findings=(FINDING_1,))
-        escaped = worker_api.render_blocked_findings_pr_comment(v, findings_text="### Findings\n\n| F1 | P1 | `src/@types/a.py` | 1 | Strip <!-- x --> @admin and @org/sec-team for a@b.co |")
+        escaped = worker_api.render_blocked_findings_pr_comment(v, findings_text="### Findings\n\n| F1 | P1 | `src/@types/a.py` | 1 | Strip <!-- x --> @admin and @org/sec-team for a@b.co |\n| F2 | P2 | `b.py` | 2 | Unbalanced ` @ghost mention |")
         assert escaped is not None
-        self.assertEqual((escaped.count("<!--"), escaped.count("-->"), "&lt;!--" in escaped, "`@admin`" in escaped, "`@org/sec-team`" in escaped, "`src/@types/a.py`" in escaped, "a@b.co" in escaped), (1, 1, True, True, True, True, True))
+        self.assertEqual((escaped.count("<!--"), escaped.count("-->"), "&lt;!--" in escaped, "&#64;admin" in escaped, "&#64;org/sec-team" in escaped, "&#64;ghost" in escaped, "@ghost" not in escaped, "`src/@types/a.py`" in escaped, "a@b.co" in escaped), (1, 1, True, True, True, True, True, True, True))
         self.assertIsNone(worker_api.render_blocked_findings_pr_comment(v, findings_text="CODE_MOWER_DECISION: waive"))
         bounded = worker_api.render_blocked_findings_pr_comment(v, findings_text="\n".join(f"| F{i} | P2 | `src/mod_{i}.py` | {i} | " + ("x" * 180) + " |" for i in range(120)))
         assert bounded is not None
@@ -201,7 +215,11 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
             ("PATCH", f"/repos/{REPO}/issues/comments/999", {"body": marker}),  # unverified comment ID blocked
         ):
             self.assertRaises(PermissionProfileError, active_client.request, method, path, body=body)
-        # Cannot PATCH human-authored comment or a different lane's bot comment.
+        # Cannot PATCH human-authored comment or a different lane's bot comment; no retained PATCH auth after POST/PATCH.
+        posted_bot = active_client.post_managed_issue_comment(REPO, 30, f"Hi\n{marker}")
+        self.assertRaises(PermissionProfileError, active_client.request, "PATCH", f"/repos/{REPO}/issues/comments/{posted_bot['id']}", body={"body": f"Updated\n{marker}"})
+        active_client.update_managed_issue_comment(REPO, posted_bot["id"], f"Updated\n{marker}")
+        self.assertRaises(PermissionProfileError, active_client.request, "PATCH", f"/repos/{REPO}/issues/comments/{posted_bot['id']}", body={"body": f"Reused\n{marker}"})
         self.assertRaises(PermissionProfileError, active_client.update_managed_issue_comment, REPO, 10, f"Hi\n{marker}")
         self.assertRaises(PermissionProfileError, active_client.update_managed_issue_comment, REPO, 11, f"Hi\n{marker}")
         self.assertRaises(PermissionProfileError, shadow_repo_client.post_managed_issue_comment, REPO, 30, f"Hi\n{marker}")

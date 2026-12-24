@@ -23,7 +23,7 @@ _BLOCKED_FINDINGS_LANE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _FORBIDDEN_COMMENT_DIRECTIVE_RE = re.compile(r"(?i)^\s*CODE_MOWER_(?:DECISION|AUDIT_VERDICT|BUILDER)\b")
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
-_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z0-9][A-Za-z0-9_/-]{0,63})")
+_MENTION_OR_CODE_RE = re.compile(r"`[^`\n]+`|(?<![A-Za-z0-9_])@(?=[A-Za-z0-9])")
 _TRUNCATION_NOTE = "\n\n*(Findings table truncated for PR comment length; see Check Run for full output.)*"
 _COMMENT_SYNC_LOCKS_GUARD = threading.Lock()
 _COMMENT_SYNC_LOCKS: dict[tuple[str, int, str], list[Any]] = {}
@@ -102,10 +102,7 @@ def blocked_findings_comment_marker(lane: str) -> str:
     return f"<!-- {BLOCKED_FINDINGS_MARKER_PREFIX}:{lane} -->"
 
 def _neutralize_mentions(text: str) -> str:
-    parts = text.split("`")
-    for idx in range(0, len(parts), 2):
-        parts[idx] = _MENTION_RE.sub(lambda m: f"`@{m.group(1)}`", parts[idx])
-    return "`".join(parts)
+    return _MENTION_OR_CODE_RE.sub(lambda m: m.group(0) if m.group(0).startswith("`") else "&#64;", text)
 
 def render_blocked_findings_pr_comment(verdict: AuditVerdictPayload, *, findings_text: str | None = None) -> str | None:
     marker, short_sha, full_sha = blocked_findings_comment_marker(verdict.lane), verdict.head_sha[:7], verdict.head_sha
@@ -246,6 +243,7 @@ def make_verdict_callback(reconciler: Reconciler, *, include_structured_findings
         return {"pr_comment_synced": sync_blocked_findings_pr_comment(reconciler, verdict, check_run_payload=payload, include_structured_findings=include_structured_findings)}
     _on_verdict._publish_check_run = _publish_check_run  # type: ignore[attr-defined]
     _on_verdict._sync_pr_comment = lambda v, pl: sync_blocked_findings_pr_comment(reconciler, v, check_run_payload=pl, include_structured_findings=include_structured_findings)  # type: ignore[attr-defined]
+    _on_verdict._deferred_owner = _on_verdict  # type: ignore[attr-defined]
     return _on_verdict
 def wire_state_store(reconciler: Reconciler, state_store: GateStateStore, on_audit_verdict: Callable[[AuditVerdictPayload], Any] | None, *, enable_dispatch: bool = True, trusted_lanes: Sequence[str] | None = None) -> Callable[[AuditVerdictPayload], Any]:
     if reconciler.state_store is None: reconciler.attach_state_store(state_store)  # noqa: E701
@@ -360,8 +358,9 @@ def handle_audit_verdict(sig_headers: Sequence[str], raw_body: bytes, *, reconci
         cb = on_audit_verdict or make_verdict_callback(reconciler)
         defer_publish = getattr(cb, "_publish_check_run", None)
         defer_sync = getattr(cb, "_sync_pr_comment", None)
+        use_deferred = getattr(cb, "_deferred_owner", None) is cb and callable(defer_publish) and callable(defer_sync)
         try:
-            if callable(defer_publish) and callable(defer_sync):
+            if use_deferred:
                 published_payload, cb_res = defer_publish(verdict), None
             else:
                 published_payload, cb_res = None, cb(verdict)
