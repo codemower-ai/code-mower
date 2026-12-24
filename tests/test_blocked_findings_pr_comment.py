@@ -245,7 +245,7 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
         rec = _make_reconciler(gh, policy_yml=None)
         rec.client._allow_single_file_config_read = True
         rec.client._allow_policy_auto_read = True
-        rec.client._record_repo_meta(REPO, {"default_branch": "main", "private": False})
+        # Cold-cache (no prior _known_repo_meta): hydrates repo meta from PR before auto-read refresh.
         def _fake_fetch(_slug: str, _branch: str, *, repo_private: bool | None = None, **_kw: Any) -> tuple[str, str] | None:
             policy_body["calls"] += 1
             if policy_body["fail"]:

@@ -223,7 +223,7 @@ def _is_current_pr_head(reconciler: Reconciler, verdict: AuditVerdictPayload) ->
     pr = get_pr(verdict.repo, verdict.pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False) if isinstance(client, GitHubAppClient) else get_pr(verdict.repo, verdict.pr_number)
     return isinstance(pr, Mapping) and isinstance(head := pr.get("head"), Mapping) and bool(_SHA40_RE.fullmatch(live_sha := str(head.get("sha") or "").strip().lower())) and live_sha == verdict.head_sha.lower()
 
-def _include_structured_findings_enabled(reconciler: Reconciler, repo: str, explicit: bool | None, *, defer_refresh: bool = False, allow_refresh: bool = True) -> bool:
+def _include_structured_findings_enabled(reconciler: Reconciler, repo: str, explicit: bool | None, *, defer_refresh: bool = False, allow_refresh: bool = True, pr_number: int | None = None) -> bool:
     if (explicit is not None and explicit is not True) or (isinstance(reconciler, Reconciler) and (not _can_publish_verdict(reconciler) or reconciler.repo_publish_mode(repo) != "active")): return False  # noqa: E701
     slug, lock, policies = repo.strip().lower(), getattr(reconciler, "_policy_lock", None), getattr(reconciler, "_repo_policies", None)
     pinned, cached_at, is_expired = getattr(reconciler, "_pinned_policy_repos", None), getattr(reconciler, "_policy_cached_at", None), getattr(reconciler, "_is_auto_read_expired", None)
@@ -245,6 +245,11 @@ def _include_structured_findings_enabled(reconciler: Reconciler, repo: str, expl
             repo_policy, needs_refresh = _valid_locked()
         if allow_refresh and needs_refresh and callable(resolve_pol := getattr(reconciler, "_resolve_repo_policy", None)) and callable(auto_en := getattr(reconciler, "_is_policy_auto_read_enabled", None)) and getattr(getattr(reconciler, "client", None), "allow_single_file_config_read", False) and auto_en():
             if defer_refresh: return True  # noqa: E701
+            if (not cur_branch or repo_private is None) and pr_number is not None and callable(get_pr := getattr(client := getattr(reconciler, "client", None), "get_pull_request", None)):
+                try: get_pr(repo, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False) if isinstance(client, GitHubAppClient) else get_pr(repo, pr_number)  # noqa: E701
+                except Exception: return False  # noqa: E701
+                cur_branch, repo_private = known_meta(slug) if callable(known_meta) else (cur_branch, repo_private)
+                if callable(privacy_ok) and not privacy_ok(repo_private): return False  # noqa: E701
             try: refreshed = resolve_pol(slug, cur_branch, repo_private=repo_private, halt_on_unauthorized=False, allow_retry=False) if isinstance(reconciler, Reconciler) else resolve_pol(slug, cur_branch, repo_private=repo_private)  # noqa: E701
             except Exception: return False  # noqa: E701
             if refreshed is None or getattr(refreshed, "policy_error", None) is not None: return False  # noqa: E701
@@ -261,7 +266,7 @@ def _include_structured_findings_enabled(reconciler: Reconciler, repo: str, expl
 def sync_blocked_findings_pr_comment(reconciler: Reconciler, verdict: AuditVerdictPayload, *, check_run_payload: Mapping[str, Any] | None = None, include_structured_findings: bool | None = None, sync_seq: int | None = None) -> bool:
     """Fail-open rolling PR comment mirror for sanitized blocked audit findings."""
     try:
-        if not _include_structured_findings_enabled(reconciler, verdict.repo, include_structured_findings): return False  # noqa: E701
+        if not _include_structured_findings_enabled(reconciler, verdict.repo, include_structured_findings, pr_number=verdict.pr_number): return False  # noqa: E701
         payload = check_run_payload if check_run_payload is not None else verdict.to_check_run_payload()
         out = payload.get("output") if isinstance(payload, Mapping) else None
         findings_text = out.get("text") if isinstance(out, Mapping) else None
@@ -274,12 +279,12 @@ def sync_blocked_findings_pr_comment(reconciler: Reconciler, verdict: AuditVerdi
             return False
         seq, is_gh = (sync_seq if sync_seq is not None else _next_comment_sync_seq(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane)), isinstance(client, GitHubAppClient)
         with _lane_comment_lock(verdict.repo, verdict.pr_number, verdict.lane):
-            if _is_superseded_comment_sync(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane, seq) or not _include_structured_findings_enabled(reconciler, verdict.repo, include_structured_findings): return False  # noqa: E701
+            if _is_superseded_comment_sync(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane, seq) or not _include_structured_findings_enabled(reconciler, verdict.repo, include_structured_findings, pr_number=verdict.pr_number): return False  # noqa: E701
             comments = list_fn(verdict.repo, verdict.pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False) if is_gh else list_fn(verdict.repo, verdict.pr_number)
             existing = _find_bot_blocked_findings_comment(comments, app_bot_login=app_bot_login, marker=marker)
             def _can_write() -> bool:
                 return (
-                    _include_structured_findings_enabled(reconciler, verdict.repo, include_structured_findings)
+                    _include_structured_findings_enabled(reconciler, verdict.repo, include_structured_findings, pr_number=verdict.pr_number)
                     and _is_current_pr_head(reconciler, verdict)
                     and not _is_superseded_comment_sync(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane, seq)
                     and _include_structured_findings_enabled(reconciler, verdict.repo, include_structured_findings, allow_refresh=False)
