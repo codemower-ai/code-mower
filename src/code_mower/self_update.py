@@ -587,6 +587,9 @@ def _non_venv_lock_key(py_exe: str | Path, *, is_user: bool = False, run: Callab
     with suppress(OSError, subprocess.SubprocessError, UnicodeError, ValueError):
         if os.path.isfile(real_exe) and (p := (subprocess.run if run is None else run)([str(py_exe), "-P", "-c", "import os, sysconfig; print(os.path.realpath(sysconfig.get_path('purelib') or ''))"], shell=False, capture_output=True, text=True, check=False, timeout=15.0, env=env)).returncode == 0 and (out := (p.stdout or "").strip()): return os.path.realpath(out)  # noqa: E701
     return real_exe
+def _non_venv_lock_cm(lk_target: str, *, is_user: bool = False, lk_home: Path | None = None, timeout_seconds: float = INSTALLER_TIMEOUT) -> Any:
+    from hashlib import sha256; from . import runners as _runners  # noqa: E401, E702
+    return _runners._venv_upgrade_lock(Path(lk_target) / "code_mower", timeout_seconds=timeout_seconds) if (not is_user and os.path.isdir(lk_target)) else (file_locks.exclusive_file_lock(lk_home / ".local/state/code-mower" / f"self-update-{sha256(lk_target.encode('utf-8')).hexdigest()[:16]}.lock", timeout_seconds=timeout_seconds) if lk_home is not None else ExitStack())
 def run_self_update(
     *, version: str | None = None, check: bool = False, dry_run: bool = False, no_downgrade: bool = False, skip_runner_venv: bool = False,
     sync_rules: bool = False, runners_host: str | None = None, runners_user: str | None = None,
@@ -661,13 +664,12 @@ def run_self_update(
         return _finalize_chained_report(info=info, current_version=current_version, target_version=target, new_version=target, check_only=False, dry_run=True, cli_status="dry_run", cli_avail=True, command=argv, command_env=cmd_env, cwd=cwd, runner_venv=rv, sync_rules=sr, runners_host=rh, allow_downgrade=allow_dg)
     cli_venv, live_already, verified, argv = _cli_venv_root(info), None, None, []
     try:
-        from hashlib import sha256
         from . import runners as _runners
         lk_venv = None if (is_user_pip := info.method == "pip" and os.path.abspath(info.executable) == os.path.abspath(sys.executable) and _path_under(Path(__file__), site.getusersitepackages())) else cli_venv
         lk_home, lk_target = (None if lk_venv is not None else _resolve_sync_home(home, env)), (_non_venv_lock_key(info.executable, is_user=is_user_pip, run=runner, env=env_map) if info.method == "pip" else os.path.realpath(info.executable))
-        if lk_venv is None and lk_home is None and no_downgrade: raise SelfUpdateError("unable to resolve lock directory for --no-downgrade self-update")  # noqa: E701
-        with (_runners._venv_upgrade_lock(lk_venv, timeout_seconds=INSTALLER_TIMEOUT) if lk_venv is not None else (file_locks.exclusive_file_lock(lk_home / ".local/state/code-mower" / f"self-update-{sha256(lk_target.encode('utf-8')).hexdigest()[:16]}.lock", timeout_seconds=INSTALLER_TIMEOUT) if lk_home is not None else ExitStack())):
-            if ((lk_venv is not None and (lk_venv / "pyvenv.cfg").is_file()) or lk_home is not None or no_downgrade) and not allow_dg:
+        if lk_venv is None and (is_user_pip or not os.path.isdir(lk_target)) and lk_home is None and no_downgrade: raise SelfUpdateError("unable to resolve lock directory for --no-downgrade self-update")  # noqa: E701
+        with (_runners._venv_upgrade_lock(lk_venv, timeout_seconds=INSTALLER_TIMEOUT) if lk_venv is not None else _non_venv_lock_cm(lk_target, is_user=is_user_pip, lk_home=lk_home, timeout_seconds=INSTALLER_TIMEOUT)):
+            if ((lk_venv is not None and (lk_venv / "pyvenv.cfg").is_file()) or (lk_venv is None and (os.path.isdir(lk_target) or lk_home is not None)) or no_downgrade) and not allow_dg:
                 if (lv := _verify_installed_version(info, run=runner, env=env_map)) is None:
                     raise SelfUpdateError(f"unable to verify installed code-mower version in {cli_venv or info.executable}; pass --version {target} to pin explicitly")
                 if validated is not None and _parse_version(lv) > _parse_version(target): raise SelfUpdateError(f"refusing downgrade from {lv} to {target}; omit --no-downgrade to downgrade explicitly")  # noqa: E701
