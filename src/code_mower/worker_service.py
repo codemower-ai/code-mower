@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, TextIO
 from urllib import error as urlerror, parse as urlparse, request as urlrequest
 
-from . import __version__, runners, self_update, worker
+from . import __version__, runners, self_update, worker, worker_drain
 
 SCHEMA_VERSION, LAUNCHAGENT_LABEL, DEFAULT_PLIST_REL, DEFAULT_LOG_DIR_REL = "code_mower.worker_service.v1", "com.codemower.worker", Path("Library/LaunchAgents/com.codemower.worker.plist"), Path(".local/state/code-mower")
 DEFAULT_LANES, CLOUD_GATE_URL_ENV_KEY, DEFAULT_AGY_COMMAND = worker.DEFAULT_LANES, "CODE_MOWER_CLOUD_GATE_URL", "agy"
@@ -760,6 +760,18 @@ def run_worker_self_update(*, version: str | None = None, host: str | None = Non
     ok = bool(upd.get("ok") and restart.get("ok") and svc.get("healthy") and not ver_mismatch)
     err = f"worker daemon version ({svc.get('version') or 'unknown'}) != expected {base['after_version']}" if ver_mismatch else ("; ".join(svc.get("issues") or ()) or "worker service unhealthy after restart" if not svc.get("healthy") else None)
     return {**base, "ok": ok, "status": str(upd.get("status") or "updated") if ok else ("verification_failed" if ver_mismatch else "unhealthy"), **({"error": err} if err else {}), "restart": restart, "service": svc}
+def run_worker_drain(*, worker_id: str = worker_drain.GLOBAL_DRAIN_TARGET, reason: str = "", requested_by: str = "operator", wait: bool = True, timeout: float = worker_drain.DEFAULT_WAIT_TIMEOUT_SECONDS, poll_interval: float = worker_drain.DEFAULT_POLL_INTERVAL_SECONDS, control_plane_url: str | None = None, env_file: str | Path | None = None, allow_insecure_localhost: bool = False, env: Mapping[str, str] | None = None, home: Path | None = None, opener: Any = None) -> dict[str, Any]:
+    try:
+        url, token = worker_drain.resolve_drain_connection(control_plane_url=control_plane_url, env_file=env_file, env=env, home=home, allow_insecure_localhost=allow_insecure_localhost)
+        res = worker_drain.drain_and_wait(url, token, worker_id=worker_id, reason=reason, requested_by=requested_by, wait=wait, timeout_seconds=timeout, poll_interval_seconds=poll_interval, allow_insecure_localhost=allow_insecure_localhost, opener=opener)
+    except worker_drain.WorkerDrainError as exc: raise WorkerServiceError(str(exc)) from None  # noqa: E701
+    return {**res, "schema_version": SCHEMA_VERSION, "action": "drain", "host": "local", "control_plane_url": url}
+def run_worker_resume(*, worker_id: str = worker_drain.GLOBAL_DRAIN_TARGET, control_plane_url: str | None = None, env_file: str | Path | None = None, allow_insecure_localhost: bool = False, env: Mapping[str, str] | None = None, home: Path | None = None, opener: Any = None) -> dict[str, Any]:
+    try:
+        url, token = worker_drain.resolve_drain_connection(control_plane_url=control_plane_url, env_file=env_file, env=env, home=home, allow_insecure_localhost=allow_insecure_localhost)
+        res = worker_drain.request_worker_resume(url, token, worker_id=worker_id, allow_insecure_localhost=allow_insecure_localhost, opener=opener)
+    except worker_drain.WorkerDrainError as exc: raise WorkerServiceError(str(exc)) from None  # noqa: E701
+    return {"schema_version": SCHEMA_VERSION, "action": "resume", "host": "local", "control_plane_url": url, "ok": True, "worker_id": res["worker_id"], "draining": res["draining"], "in_flight_jobs": res["in_flight_jobs"]}
 def render_worker_text(report: Mapping[str, Any]) -> str:
     action, lines = str(report.get("action") or "worker"), [f"code-mower worker {report.get('action') or 'worker'} ({report.get('host') or 'local'})"]
     if report.get("error"):
@@ -777,6 +789,8 @@ def render_worker_text(report: Mapping[str, Any]) -> str:
     elif action == "smoke":
         sm = report.get("summary") if isinstance(report.get("summary"), Mapping) else {}
         lines.extend([f"Status: {report.get('status')} ({sm.get('passed', 0)}/{sm.get('total', 0)} passed)", *(f"- {c.get('provider')}: {c.get('status')} - {c.get('detail')}" for c in (report.get("checks") or ()) if isinstance(c, Mapping))])
+    elif action == "drain": lines.extend([f"Target: {report.get('worker_id')}  Draining: {report.get('draining')}  Drained: {report.get('drained')}  In-flight: {report.get('in_flight_jobs')}", f"Control plane: {report.get('control_plane_url') or 'unset'}", *([f"Reason: {report['reason']}"] if report.get("reason") else [])])  # noqa: E701
+    elif action == "resume": lines.extend([f"Target: {report.get('worker_id')}  Draining: {report.get('draining')}  In-flight: {report.get('in_flight_jobs')}", f"Control plane: {report.get('control_plane_url') or 'unset'}"])  # noqa: E701
     else: lines.append(f"Status: {report.get('status', 'ok' if report.get('ok') else 'failed')}")  # noqa: E701
     return "\n".join(lines) + "\n"
 def _emit(report: Mapping[str, Any], *, as_json: bool) -> int:
@@ -789,7 +803,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     sub = (parser := argparse.ArgumentParser(prog="code-mower worker", description="Manage the single-process Code Mower audit worker daemon.")).add_subparsers(dest="command", required=True)
     sub.add_parser("run", add_help=False, help="Run the worker daemon in the foreground.")
     ep, lc = (("--env-file", {"type": Path, "default": None}), ("--plist-path", {"type": Path, "default": None}), ("--no-launchctl", {"action": "store_true"}), ("--json", {"action": "store_true"})), (("--lanes", {"default": ",".join(DEFAULT_LANES)}), ("--concurrency", {"type": int, "default": worker.DEFAULT_CONCURRENCY}))
-    for name, hlp, specs in (("init", "Initialize 0600 worker.env, install LaunchAgent, and run smoke probes.", (("--control-plane-url", {"default": None}), *lc, *ep, ("--import-env", {"type": Path, "default": None}), ("--rotate-token", {"action": "store_true"}), ("--apply", {"action": "store_true"}), ("--skip-smoke", {"action": "store_true"}), ("--allow-insecure-localhost", {"action": "store_true"}))), ("pair", "Pair a worker host with a Cloud Gate control plane, verify /worker/status, install LaunchAgent, and run smoke probes.", (("--control-plane-url", {"default": None}), *lc, *ep, ("--railway-service", {"default": None}), ("--railway-env", {"default": None}), ("--sync-railway", {"action": "store_true"}), ("--apply", {"action": "store_true"}), ("--skip-smoke", {"action": "store_true"}), ("--allow-insecure-localhost", {"action": "store_true"}))), ("smoke", "Run isolated provider smoke probes for worker lanes.", (("--lanes", {"default": None}), ("--env-file", {"type": Path, "default": None}), ("--host", {"default": None}), ("--timeout", {"type": float, "default": runners.DEFAULT_SMOKE_TIMEOUT}), ("--json", {"action": "store_true"}))), ("self-update", "Upgrade code-mower and restart the worker LaunchAgent.", (("--version", {"default": None}), ("--host", {"default": None}), *ep, ("--apply", {"action": "store_true"})))):
+    for name, hlp, specs in (("init", "Initialize 0600 worker.env, install LaunchAgent, and run smoke probes.", (("--control-plane-url", {"default": None}), *lc, *ep, ("--import-env", {"type": Path, "default": None}), ("--rotate-token", {"action": "store_true"}), ("--apply", {"action": "store_true"}), ("--skip-smoke", {"action": "store_true"}), ("--allow-insecure-localhost", {"action": "store_true"}))), ("pair", "Pair a worker host with a Cloud Gate control plane, verify /worker/status, install LaunchAgent, and run smoke probes.", (("--control-plane-url", {"default": None}), *lc, *ep, ("--railway-service", {"default": None}), ("--railway-env", {"default": None}), ("--sync-railway", {"action": "store_true"}), ("--apply", {"action": "store_true"}), ("--skip-smoke", {"action": "store_true"}), ("--allow-insecure-localhost", {"action": "store_true"}))), ("smoke", "Run isolated provider smoke probes for worker lanes.", (("--lanes", {"default": None}), ("--env-file", {"type": Path, "default": None}), ("--host", {"default": None}), ("--timeout", {"type": float, "default": runners.DEFAULT_SMOKE_TIMEOUT}), ("--json", {"action": "store_true"}))), ("self-update", "Upgrade code-mower and restart the worker LaunchAgent.", (("--version", {"default": None}), ("--host", {"default": None}), *ep, ("--apply", {"action": "store_true"}))), ("drain", "Drain the worker pool or a specific worker and optionally wait for in-flight jobs to finish.", (("--worker-id", {"default": worker_drain.GLOBAL_DRAIN_TARGET}), ("--reason", {"default": ""}), ("--requested-by", {"default": "operator"}), ("--wait", {"action": argparse.BooleanOptionalAction, "default": True}), ("--timeout", {"type": float, "default": worker_drain.DEFAULT_WAIT_TIMEOUT_SECONDS}), ("--poll-interval", {"type": float, "default": worker_drain.DEFAULT_POLL_INTERVAL_SECONDS}), ("--control-plane-url", {"default": None}), ("--env-file", {"type": Path, "default": None}), ("--allow-insecure-localhost", {"action": "store_true"}), ("--json", {"action": "store_true"}))), ("resume", "Resume the worker pool or a specific worker after draining.", (("--worker-id", {"default": worker_drain.GLOBAL_DRAIN_TARGET}), ("--control-plane-url", {"default": None}), ("--env-file", {"type": Path, "default": None}), ("--allow-insecure-localhost", {"action": "store_true"}), ("--json", {"action": "store_true"})))):
         p = sub.add_parser(name, help=hlp)
         for fl, kw in specs: p.add_argument(fl, **kw)  # noqa: E701
         if name == "pair":
@@ -803,7 +817,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         for fl, kw in specs: p.add_argument(fl, **kw)  # noqa: E701
     args = parser.parse_args(raw)
     action = f"service.{args.service_cmd}" if args.command == "service" else args.command
-    dispatch: dict[str, Callable[..., dict[str, Any]]] = {"init": run_worker_init, "pair": run_worker_pair, "smoke": run_worker_smoke, "self-update": run_worker_self_update, "service.install": run_worker_service_install, "service.status": run_worker_service_status, "service.restart": run_worker_service_restart, "service.remove": run_worker_service_remove}
+    dispatch: dict[str, Callable[..., dict[str, Any]]] = {"init": run_worker_init, "pair": run_worker_pair, "smoke": run_worker_smoke, "self-update": run_worker_self_update, "drain": run_worker_drain, "resume": run_worker_resume, "service.install": run_worker_service_install, "service.status": run_worker_service_status, "service.restart": run_worker_service_restart, "service.remove": run_worker_service_remove}
     try: rep = dispatch[action](**{k: v for k, v in vars(args).items() if k not in {"command", "service_cmd", "json"}})  # noqa: E701
     except WorkerServiceError as exc: return _emit({"schema_version": SCHEMA_VERSION, "action": action, "ok": False, "error": str(exc)}, as_json=bool(getattr(args, "json", False)))  # noqa: E701
     return _emit(rep, as_json=bool(getattr(args, "json", False)))
