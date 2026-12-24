@@ -915,7 +915,14 @@ def run_antigravity_cli_audit(
     extra_args = (*ANTIGRAVITY_REQUIRED_FLAGS, "--json-schema", str(resolved_schema_path), *(("--effort", resolved_effort) if resolved_effort is not None else ()))
     help_sentinels = (*ANTIGRAVITY_HELP_SENTINELS, ANTIGRAVITY_EFFORT_HELP_SENTINEL) if resolved_effort is not None else ANTIGRAVITY_HELP_SENTINELS
     combined_context_text = context_pack_text
-    threat_text = code_mower_threat_model.load_trusted_threat_model(repo_path, verified_commit_sha=verified_default_branch_sha, exclude_head_sha=expected_head_sha) if (repo_path is not None and not historical_calibration and verified_default_branch_sha is not None) else None
+    threat_text = None
+    if repo_path is not None and not historical_calibration and verified_default_branch_sha is not None:
+        try:
+            audit_head = gemini_cli_audit_pr._local_head_sha(repo_path.expanduser().resolve()).strip()
+        except Exception:  # noqa: BLE001 - fail closed when audited head cannot be resolved.
+            audit_head = ""
+        if not (expected_head_sha and expected_head_sha.strip()) or audit_head.lower() == expected_head_sha.strip().lower():
+            threat_text = code_mower_threat_model.load_trusted_threat_model(repo_path, verified_commit_sha=verified_default_branch_sha, exclude_head_sha=audit_head)
     threat_block = code_mower_threat_model.format_threat_model_prompt_block(threat_text).rstrip() if threat_text else ""
     if resolved_delta_text:
         delta_section = _wrap_delta_context_for_prompt(resolved_delta_text)

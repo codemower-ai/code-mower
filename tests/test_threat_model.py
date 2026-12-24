@@ -71,10 +71,7 @@ class ThreatModelLoaderTests(unittest.TestCase):
             self.assertEqual(threat_model.load_trusted_threat_model(repo, verified_commit_sha=sha), "A" * threat_model.MAX_THREAT_MODEL_BYTES)
         with _temp_repo(security_md=b"B" * (threat_model.MAX_THREAT_MODEL_BYTES + 1)) as (repo, sha):
             calls: list[tuple[str, ...]] = []
-            def spy(root: Path, args: tuple[str, ...]) -> subprocess.CompletedProcess[bytes]:
-                calls.append(tuple(args))
-                return threat_model._default_run_git(root, args)
-            self.assertIsNone(threat_model.load_trusted_threat_model(repo, verified_commit_sha=sha, run_git=spy))
+            self.assertIsNone(threat_model.load_trusted_threat_model(repo, verified_commit_sha=sha, run_git=lambda r, a: calls.append(tuple(a)) or threat_model._default_run_git(r, a)))
             self.assertFalse(any(c[:2] == ("cat-file", "blob") for c in calls))
             _git(repo, "config", "uploadpack.allowFilter", "true")
             blob_oid, partial = _git(repo, "rev-parse", f"{sha}:docs/SECURITY.md"), repo.parent / "partial"
@@ -177,12 +174,9 @@ class ThreatModelSurfaceWiringTests(unittest.TestCase):
         with _temp_repo(security_md=b"# Codex Threat Model\n") as (repo, base_sha):
             _commit_branch(repo, "feat/codex", {"app.py": "def run():\n    return 2\n"})
             seen: list[tuple[list[str], str]] = []
-            def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-                seen.append((list(cmd), str(kwargs.get("input") or "")))
-                return subprocess.CompletedProcess(cmd, 0, "No merge-blocking regressions were found.\n", "")
             cfg = codex_audit_pr.AuditConfig(github_token="tok", repo_paths={"owner/repo": repo}, base_ref=base_sha)
             trunc_cfg = codex_audit_pr.AuditConfig(github_token="tok", repo_paths={"owner/repo": repo}, base_ref=base_sha, max_diff_bytes=1, max_diff_hard_limit_bytes=1)
-            with mock.patch.object(codex_audit_pr, "_resolve_executable_path", return_value="/usr/bin/codex"), mock.patch.object(codex_audit_pr, "run_subprocess_with_progress", side_effect=fake_run):
+            with mock.patch.object(codex_audit_pr, "_resolve_executable_path", return_value="/usr/bin/codex"), mock.patch.object(codex_audit_pr, "run_subprocess_with_progress", side_effect=lambda cmd, **kw: seen.append((list(cmd), str(kw.get("input") or ""))) or subprocess.CompletedProcess(cmd, 0, "No merge-blocking regressions were found.\n", "")):
                 with mock.patch.object(codex_audit_pr, "_build_codex_wrapper_review_context", side_effect=AssertionError("must not inline diff")):
                     codex_audit_pr.run_codex_review(cfg, repo, "", threat_model_text="# Codex Threat Model\n")
                 _, trunc_diag = [codex_audit_pr.run_codex_review(c, repo, "Plan context", threat_model_text="# Codex Threat Model\n") for c in (cfg, trunc_cfg)][-1]
@@ -197,12 +191,11 @@ class ThreatModelSurfaceWiringTests(unittest.TestCase):
         with _temp_repo(security_md=b"# Antigravity Threat Model\n") as (repo, base_sha):
             head_sha = _commit_branch(repo, "feat/agy", {"app.py": "def run():\n    return 2\n"})
             captured: list[str] = []
-            def fake_gemini(**kwargs: object) -> dict[str, object]:
-                captured.append(str(kwargs.get("threat_model_block") or ""))
-                return {"returncode": 0, "head_sha": head_sha, "verdict": {"verdict": "pass", "findings": []}, "diagnostics": {}}
-            with mock.patch.object(gemini_cli_audit_pr, "run_gemini_cli_audit", side_effect=fake_gemini):
-                for v_sha in (base_sha, None):
-                    antigravity_cli_audit_pr.run_antigravity_cli_audit(repo="owner/repo", pr_number=7, github_token="tok", expected_head_sha=head_sha, repo_path=repo, base_ref=base_sha, verified_default_branch_sha=v_sha, allow_ambient_home=True)
-            self.assertTrue("BEGIN TRUSTED REPOSITORY THREAT MODEL" in captured[0] and captured[1] == "")
+            with mock.patch.object(gemini_cli_audit_pr, "run_gemini_cli_audit", side_effect=lambda **kw: captured.append(str(kw.get("threat_model_block") or "")) or {"returncode": 0, "head_sha": head_sha, "verdict": {"verdict": "pass", "findings": []}, "diagnostics": {}}), mock.patch.object(gemini_cli_audit_pr, "fetch_pull_request", return_value={"head": {"sha": head_sha}}):
+                for exp_sha, v_sha in ((head_sha, base_sha), (None, base_sha), (head_sha, None)):
+                    antigravity_cli_audit_pr.run_antigravity_cli_audit(repo="owner/repo", pr_number=7, github_token="tok", expected_head_sha=exp_sha, repo_path=repo, base_ref=base_sha, verified_default_branch_sha=v_sha, allow_ambient_home=True)
+                _git(repo, "checkout", "main")
+                antigravity_cli_audit_pr.run_antigravity_cli_audit(repo="owner/repo", pr_number=7, github_token="tok", expected_head_sha=None, repo_path=repo, base_ref=base_sha, verified_default_branch_sha=base_sha, allow_ambient_home=True)
+            self.assertTrue("BEGIN TRUSTED REPOSITORY THREAT MODEL" in captured[0] and "BEGIN TRUSTED REPOSITORY THREAT MODEL" in captured[1] and captured[2] == "" and captured[3] == "")
             built, _ = gemini_cli_audit_pr.build_prompt(repo="owner/repo", pr_number=7, pr_meta={"title": "T", "body": "B"}, head_sha=head_sha, diff="+x", prompt_lenses=("base-audit",), threat_model_block=captured[0])
             self.assertLess(built.index("BEGIN TRUSTED REPOSITORY THREAT MODEL"), built.index("# Pull Request"))
