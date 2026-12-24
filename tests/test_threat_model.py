@@ -125,10 +125,12 @@ class ThreatModelLoaderTests(unittest.TestCase):
             self.assertEqual(threat_model.load_trusted_threat_model(repo, trusted_git_ref=release_sha), "# Default Main\n")
             _add_remote(repo, "upstream", "main", release_sha)
             _git(repo, "config", "branch.main.remote", "upstream")
-            self.assertEqual([threat_model.load_trusted_threat_model(repo, trusted_git_ref=r) for r in ("upstream", "upstream/main", "refs/heads/main")], ["# Release Override\n"] * 3)
+            self.assertEqual([threat_model.load_trusted_threat_model(repo, trusted_git_ref=r) for r in ("upstream", "upstream/main", "remotes/upstream/main", "refs/heads/main")], ["# Release Override\n"] * 4)
             for git_args, kwargs in (
-                (("remote", "add", "upstream/sub", "https://example.invalid/sub/repo.git"), {"trusted_git_ref": "refs/remotes/upstream/sub/main"}),
-                (("remote", "remove", "upstream/sub"), {}),
+                (("config", "remote.upstream/sub.url", "https://example.invalid/sub/repo.git"), {"trusted_git_ref": "refs/remotes/upstream/sub/main"}),
+                (("symbolic-ref", "refs/remotes/upstream/HEAD", "refs/remotes/upstream/sub/main"), {"trusted_git_ref": "refs/remotes/upstream/main"}),
+                (("symbolic-ref", "refs/remotes/upstream/HEAD", "refs/remotes/upstream/main"), {}),
+                (("config", "--remove-section", "remote.upstream/sub"), {}),
                 (("update-ref", "refs/heads/upstream/main", main_sha), {"trusted_git_ref": "upstream/main"}),
                 (("update-ref", "-d", "refs/heads/upstream/main"), {}),
                 (("config", "--unset", "branch.main.remote"), {"trusted_git_ref": "refs/heads/main"}),

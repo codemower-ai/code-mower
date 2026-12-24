@@ -125,41 +125,37 @@ def _resolve_exact_ref(repo_root: Path, full_ref: str, *, prefix: str, runner: G
     return _verify_commit_object(repo_root, parts[0], runner) if len(parts) == 2 and parts[1] == full_ref else None
 
 
-def _target_remote_for_ref(repo_root: Path, base_ref: str | None, runner: GitRunner) -> tuple[str | None, bool]:
+def _target_remote_for_ref(repo_root: Path, base_ref: str | None, runner: GitRunner) -> tuple[str | None, tuple[str, ...] | None]:
     proc = runner(repo_root, ("remote",))
     if proc.returncode != 0:
-        return None, True
+        return None, None
     if proc.stdout == b"":
-        return None, False
+        return None, ()
     raw_text = _decode_utf8(proc.stdout, strip=False)
     if raw_text is None:
-        return None, True
+        return None, None
     raw_remotes = raw_text.splitlines()
     remotes = tuple(r for r in raw_remotes if r and is_safe_branch_ref(r))
     if not remotes or len(remotes) != len(raw_remotes):
-        return None, True
+        return None, None
     if not isinstance(base_ref, str) or not base_ref:
-        return ("origin" if remotes == ("origin",) else None), True
+        return ("origin" if remotes == ("origin",) else None), remotes
     full_ref: str | None = base_ref if base_ref.startswith("refs/") else None
-    if full_ref is None and is_safe_branch_ref(base_ref):
-        cands = (f"refs/heads/{base_ref}", f"refs/remotes/{base_ref}", f"refs/remotes/{base_ref}/HEAD", f"refs/tags/{base_ref}")
-        ref_proc = runner(repo_root, ("for-each-ref", "--format=%(refname)", *cands))
-        if ref_proc.returncode != 0:
-            return None, True
-        found = {line for line in (_decode_utf8(ref_proc.stdout, strip=False) or "").splitlines() if line in cands}
-        if len(found) > 1:
-            return None, True
-        full_ref = next(iter(found), None)
+    if full_ref is None:
+        ref_proc = runner(repo_root, ("-c", "core.warnAmbiguousRefs=true", "rev-parse", "--verify", "--symbolic-full-name", "--end-of-options", base_ref))
+        if ref_proc.returncode != 0 or ref_proc.stderr:
+            return None, remotes
+        full_ref = _decode_utf8(ref_proc.stdout) or None
     if full_ref and full_ref.startswith("refs/remotes/"):
         rest = full_ref[len("refs/remotes/") :]
         matches = [r for r in remotes if rest.startswith(f"{r}/")]
-        return (matches[0] if len(matches) == 1 else None), True
+        return (matches[0] if len(matches) == 1 else None), remotes
     if full_ref and full_ref.startswith("refs/heads/") and is_safe_branch_ref(branch := full_ref[len("refs/heads/") :]):
         cfg = runner(repo_root, ("config", "--get", f"branch.{branch}.remote"))
         if cfg.returncode != 1:
             tracked = _decode_utf8(cfg.stdout) if cfg.returncode == 0 else None
-            return (tracked if tracked in remotes else None), True
-    return ("origin" if remotes == ("origin",) else None), True
+            return (tracked if tracked in remotes else None), remotes
+    return ("origin" if remotes == ("origin",) else None), remotes
 
 
 def resolve_default_branch_ref(
@@ -175,15 +171,15 @@ def resolve_default_branch_ref(
         return _verify_commit_object(root, verified_commit_sha, runner)
     if explicit_default_branch is not None:
         return _resolve_exact_ref(root, f"{_REMOTE_ORIGIN_PREFIX}{explicit_default_branch}", prefix=_REMOTE_ORIGIN_PREFIX, runner=runner) if isinstance(explicit_default_branch, str) else None
-    remote, has_remotes = _target_remote_for_ref(root, fallback_base_ref, runner)
-    if remote is not None:
+    remote, remotes = _target_remote_for_ref(root, fallback_base_ref, runner)
+    if remote is not None and remotes is not None:
         remote_prefix = f"refs/remotes/{remote}/"
         sym_proc = runner(root, ("symbolic-ref", "-q", f"{remote_prefix}HEAD"))
-        if sym_proc.returncode == 0:
-            sym_ref = _decode_utf8(sym_proc.stdout)
-            return _resolve_exact_ref(root, sym_ref, prefix=remote_prefix, runner=runner) if sym_ref else None
+        sym_ref = _decode_utf8(sym_proc.stdout) if sym_proc.returncode == 0 else None
+        if sym_ref and sum(1 for r in remotes if sym_ref.startswith(f"refs/remotes/{r}/")) == 1:
+            return _resolve_exact_ref(root, sym_ref, prefix=remote_prefix, runner=runner)
         return None
-    if not has_remotes and allow_fallback_base_ref and isinstance(fallback_base_ref, str):
+    if remotes == () and allow_fallback_base_ref and isinstance(fallback_base_ref, str):
         local_ref = f"refs/heads/{fallback_base_ref}" if fallback_base_ref in {"main", "master"} else fallback_base_ref
         if local_ref in _LOCAL_DEFAULT_REFS:
             tag_ref = f"refs/tags/{fallback_base_ref}" if fallback_base_ref in {"main", "master"} else None
