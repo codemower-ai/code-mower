@@ -15,15 +15,9 @@ from urllib import error as urlerror, request as urlrequest
 
 from . import __version__, worker
 
-MAX_RESPONSE_BYTES = 128 * 1024
-WORKER_STATUS_SCHEMA = "code_mower.workerStatus.v1"
-GLOBAL_DRAIN_TARGET = "*"
-DEFAULT_REQUEST_TIMEOUT_SECONDS = 15.0
-DEFAULT_WAIT_TIMEOUT_SECONDS = 120.0
-DEFAULT_POLL_INTERVAL_SECONDS = 2.0
-MAX_REASON_LEN = 256
-MAX_REQUESTED_BY_LEN = 128
-_WORKER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
+MAX_RESPONSE_BYTES, WORKER_STATUS_SCHEMA, GLOBAL_DRAIN_TARGET = worker.MAX_RESPONSE_BYTES, "code_mower.workerStatus.v1", "*"
+DEFAULT_REQUEST_TIMEOUT_SECONDS, DEFAULT_WAIT_TIMEOUT_SECONDS, DEFAULT_POLL_INTERVAL_SECONDS = 15.0, 120.0, 2.0
+MAX_REASON_LEN, MAX_REQUESTED_BY_LEN = 256, 128
 _PRINTABLE_ASCII_RE = re.compile(r"^[ -~]+\Z")
 
 
@@ -36,27 +30,24 @@ class WorkerDrainError(RuntimeError):
 
 
 def _validate_worker_id(raw: Any) -> str:
-    if not isinstance(raw, str):
-        raise WorkerDrainError("worker_id must be a string")
-    if raw == GLOBAL_DRAIN_TARGET:
-        return GLOBAL_DRAIN_TARGET
-    if _WORKER_ID_RE.fullmatch(raw) is None or ".." in raw:
-        raise WorkerDrainError(f"invalid worker_id: {raw!r}")
-    return raw
+    if isinstance(raw, str) and (raw == GLOBAL_DRAIN_TARGET or (worker._WORKER_ID_RE.fullmatch(raw) is not None and ".." not in raw)):
+        return raw
+    raise WorkerDrainError(f"invalid worker_id: {raw!r}")
 
 
 def _validate_text(raw: Any, *, name: str, max_len: int) -> str:
-    if not isinstance(raw, str) or len(raw) > max_len:
-        raise WorkerDrainError(f"invalid {name}: must be printable ASCII <= {max_len} chars")
-    if raw and (raw != raw.strip() or _PRINTABLE_ASCII_RE.fullmatch(raw) is None):
-        raise WorkerDrainError(f"invalid {name}: must be trimmed printable ASCII")
+    if not isinstance(raw, str) or len(raw) > max_len or (raw and (raw != raw.strip() or _PRINTABLE_ASCII_RE.fullmatch(raw) is None)):
+        raise WorkerDrainError(f"invalid {name}: must be trimmed printable ASCII <= {max_len} chars")
     return raw
 
 
 def _validate_timeout(raw: Any, name: str, *, allow_zero: bool) -> float:
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         raise WorkerDrainError(f"{name} must be a finite number")
-    val = float(raw)
+    try:
+        val = float(raw)
+    except OverflowError:
+        raise WorkerDrainError(f"{name} must be a finite number") from None
     if not math.isfinite(val) or (val < 0.0 if allow_zero else val <= 0.0):
         raise WorkerDrainError(f"{name} must be finite and {'>= 0' if allow_zero else '> 0'}")
     return val
@@ -72,22 +63,27 @@ def _parse_strict_json_dict(raw: bytes, *, context: str) -> dict[str, Any]:
 
     def _no_dupes(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         out: dict[str, Any] = {}
-        for key, val in pairs:
-            if key in out:
+        for k, v in pairs:
+            if k in out:
                 raise ValueError("duplicate field")
-            out[key] = val
+            out[k] = v
         return out
 
-    def _reject_constant(_val: str) -> Any:
+    def _reject_const(_val: str) -> Any:
         raise ValueError("non-finite JSON constant")
 
     try:
-        parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_dupes, parse_constant=_reject_constant)
+        parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_dupes, parse_constant=_reject_const)
     except (UnicodeDecodeError, ValueError, RecursionError):
         raise WorkerDrainError(f"{context} returned invalid JSON") from None
     if not isinstance(parsed, dict):
         raise WorkerDrainError(f"{context} returned non-object JSON")
     return parsed
+
+
+def _http_status_error(context: str, code: int) -> WorkerDrainError:
+    detail = f"unexpected redirect (HTTP {code})" if 300 <= code < 400 else f"failed with HTTP {code}"
+    return WorkerDrainError(f"{context} {detail}", status_code=code)
 
 
 def _control_plane_request(
@@ -105,8 +101,7 @@ def _control_plane_request(
     raw_body: bytes | None = None
     if payload is not None:
         raw_body = json.dumps(dict(payload), sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-        headers["Content-Length"] = str(len(raw_body))
+        headers.update({"Content-Type": "application/json", "Content-Length": str(len(raw_body))})
     req = urlrequest.Request(f"{base_url}{endpoint}", data=raw_body, method=method, headers=headers)
     http_opener = urlrequest.build_opener(worker._NoRedirectHandler()) if opener is None else opener
     context = f"control-plane {method} {endpoint}"
@@ -118,10 +113,8 @@ def _control_plane_request(
             if status_val is not None and (isinstance(status_val, bool) or not isinstance(status_val, int)):
                 raise WorkerDrainError(f"{context} returned invalid HTTP status")
             status = 200 if status_val is None else status_val
-            if 300 <= status < 400:
-                raise WorkerDrainError(f"{context} unexpected redirect (HTTP {status})", status_code=status)
             if status != 200:
-                raise WorkerDrainError(f"{context} failed with HTTP {status}", status_code=status)
+                raise _http_status_error(context, status)
             raw_resp = resp.read(MAX_RESPONSE_BYTES + 1)
     except WorkerDrainError:
         raise
@@ -131,8 +124,7 @@ def _control_plane_request(
         code = int(exc.code)
         with suppress(Exception):
             exc.close()
-        detail = f"unexpected redirect (HTTP {code})" if 300 <= code < 400 else f"failed with HTTP {code}"
-        raise WorkerDrainError(f"{context} {detail}", status_code=code) from None
+        raise _http_status_error(context, code) from None
     except (urlerror.URLError, http.client.HTTPException, OSError, TimeoutError) as exc:
         raise WorkerDrainError(f"{context} failed: {type(exc).__name__}") from None
     if not isinstance(raw_resp, (bytes, bytearray)):
@@ -155,29 +147,30 @@ def request_worker_drain(
         timeout_seconds=timeout_seconds, allow_insecure_localhost=allow_insecure_localhost, opener=opener,
     )
     in_flight, drained = _non_neg_int(resp.get("in_flight_jobs")), resp.get("drained")
-    resp_reason, resp_by, resp_at = resp.get("reason"), resp.get("requested_by"), resp.get("requested_at")
     try:
-        valid_reason = _validate_text(resp_reason, name="reason", max_len=MAX_REASON_LEN)
-        valid_by = _validate_text(resp_by, name="requested_by", max_len=MAX_REQUESTED_BY_LEN)
-        valid_at = _validate_timeout(resp_at, "requested_at", allow_zero=True)
+        if (
+            resp.get("ok") is not True or resp.get("worker_id") != wid or resp.get("draining") is not True
+            or in_flight is None or type(drained) is not bool or drained != (in_flight == 0)
+            or _validate_text(resp.get("reason"), name="reason", max_len=MAX_REASON_LEN) != clean_reason
+            or _validate_text(resp.get("requested_by"), name="requested_by", max_len=MAX_REQUESTED_BY_LEN) != clean_by
+        ):
+            raise WorkerDrainError("invalid")
+        return {
+            "ok": True, "worker_id": wid, "draining": True, "reason": clean_reason,
+            "requested_at": _validate_timeout(resp.get("requested_at"), "requested_at", allow_zero=True),
+            "requested_by": clean_by, "in_flight_jobs": in_flight, "drained": drained,
+        }
     except WorkerDrainError:
         raise WorkerDrainError("control-plane POST /worker/drain returned invalid response payload") from None
-    if resp.get("ok") is not True or resp.get("worker_id") != wid or resp.get("draining") is not True or in_flight is None or type(drained) is not bool or drained != (in_flight == 0):
-        raise WorkerDrainError("control-plane POST /worker/drain returned invalid response payload")
-    return {"ok": True, "worker_id": wid, "draining": True, "reason": valid_reason, "requested_at": valid_at, "requested_by": valid_by, "in_flight_jobs": in_flight, "drained": drained}
 
 
 def request_worker_resume(
     control_plane_url: str, token: str, *, worker_id: str = GLOBAL_DRAIN_TARGET,
-    timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS, allow_insecure_localhost: bool = False,
-    opener: Any = None,
+    timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS, allow_insecure_localhost: bool = False, opener: Any = None,
 ) -> dict[str, Any]:
     """Send POST /worker/resume for global ('*') or a specific worker_id."""
     wid = _validate_worker_id(worker_id)
-    resp = _control_plane_request(
-        control_plane_url, token, method="POST", endpoint="/worker/resume", payload={"worker_id": wid},
-        timeout_seconds=timeout_seconds, allow_insecure_localhost=allow_insecure_localhost, opener=opener,
-    )
+    resp = _control_plane_request(control_plane_url, token, method="POST", endpoint="/worker/resume", payload={"worker_id": wid}, timeout_seconds=timeout_seconds, allow_insecure_localhost=allow_insecure_localhost, opener=opener)
     in_flight = _non_neg_int(resp.get("in_flight_jobs"))
     if resp.get("ok") is not True or resp.get("worker_id") != wid or type(resp.get("draining")) is not bool or in_flight is None:
         raise WorkerDrainError("control-plane POST /worker/resume returned invalid response payload")
@@ -189,10 +182,7 @@ def fetch_worker_status(
     allow_insecure_localhost: bool = False, opener: Any = None,
 ) -> dict[str, Any]:
     """Fetch and validate GET /worker/status."""
-    resp = _control_plane_request(
-        control_plane_url, token, method="GET", endpoint="/worker/status",
-        timeout_seconds=timeout_seconds, allow_insecure_localhost=allow_insecure_localhost, opener=opener,
-    )
+    resp = _control_plane_request(control_plane_url, token, method="GET", endpoint="/worker/status", timeout_seconds=timeout_seconds, allow_insecure_localhost=allow_insecure_localhost, opener=opener)
     if (
         resp.get("schema") != WORKER_STATUS_SCHEMA or not isinstance(resp.get("workers"), list)
         or not isinstance(resp.get("draining_workers"), list) or type(resp.get("draining")) is not bool
@@ -203,61 +193,64 @@ def fetch_worker_status(
     return resp
 
 
-def _marker_ids(raw: Any) -> set[str] | None:
-    if not isinstance(raw, list) or not all(isinstance(d, Mapping) and isinstance(d.get("worker_id"), str) for d in raw):
-        return None
-    return {d["worker_id"] for d in raw}
-
-
-def _parse_workers(raw: Any) -> list[tuple[str, int, bool, bool]] | None:
+def _drain_markers(raw: Any) -> dict[str, Mapping[str, Any]] | None:
     if not isinstance(raw, list):
         return None
-    out: list[tuple[str, int, bool, bool]] = []
+    out: dict[str, Mapping[str, Any]] = {}
     for item in raw:
-        if not isinstance(item, Mapping) or not isinstance(wid := item.get("worker_id"), str) or not wid:
+        if not isinstance(item, Mapping) or not isinstance(mid := item.get("worker_id"), str) or mid in out:
+            return None
+        out[mid] = item
+    return out
+
+
+def _marker_matches(marker: Mapping[str, Any], expected: Mapping[str, Any]) -> bool:
+    try:
+        m_at = _validate_timeout(marker.get("requested_at"), "requested_at", allow_zero=True)
+    except WorkerDrainError:
+        return False
+    return (
+        marker.get("reason") == expected["reason"]
+        and marker.get("requested_by") == expected["requested_by"]
+        and math.isclose(m_at, expected["requested_at"], rel_tol=0.0, abs_tol=1e-6)
+    )
+
+
+def _parse_workers(raw: Any) -> dict[str, tuple[int, bool, bool]] | None:
+    if not isinstance(raw, list):
+        return None
+    out: dict[str, tuple[int, bool, bool]] = {}
+    for item in raw:
+        if not isinstance(item, Mapping) or not isinstance(wid := item.get("worker_id"), str) or not wid or wid in out:
             return None
         inf, dr, dn = _non_neg_int(item.get("in_flight_jobs")), item.get("draining"), item.get("drained")
         if inf is None or type(dr) is not bool or type(dn) is not bool:
             return None
-        out.append((wid, inf, dr, dn))
+        out[wid] = (inf, dr, dn)
     return out
 
 
 def is_target_drained(status_payload: Mapping[str, Any], *, worker_id: str = GLOBAL_DRAIN_TARGET) -> tuple[bool, int]:
     """Return (drained, in_flight_jobs) for '*' or a specific worker_id, failing closed."""
     wid = _validate_worker_id(worker_id)
-    if not isinstance(status_payload, Mapping) or status_payload.get("schema", WORKER_STATUS_SCHEMA) != WORKER_STATUS_SCHEMA:
+    if not isinstance(status_payload, Mapping) or status_payload.get("schema") != WORKER_STATUS_SCHEMA:
         return False, 0
-    markers = _marker_ids(status_payload["draining_workers"]) if "draining_workers" in status_payload else None
-    if "draining_workers" in status_payload and markers is None:
-        return False, 0
-    top_ok = status_payload.get("draining", True) is True
-    parsed_workers = _parse_workers(status_payload["workers"]) if "workers" in status_payload else None
-    if "workers" in status_payload and parsed_workers is None:
+    markers, workers = _drain_markers(status_payload.get("draining_workers")), _parse_workers(status_payload.get("workers"))
+    g_inf = _non_neg_int(status_payload.get("in_flight_jobs"))
+    top_dr, glob_dr, top_dn = status_payload.get("draining"), status_payload.get("global_draining"), status_payload.get("drained")
+    if markers is None or workers is None or g_inf is None or type(top_dr) is not bool or type(glob_dr) is not bool or type(top_dn) is not bool:
         return False, 0
     if wid == GLOBAL_DRAIN_TARGET:
-        in_flight = _non_neg_int(status_payload.get("in_flight_jobs"))
-        if in_flight is None:
-            return False, 0
-        w_list = parsed_workers or []
-        all_w_drained = all(w_inf == 0 and w_dr and w_dn for _, w_inf, w_dr, w_dn in w_list)
-        ok = top_ok and status_payload.get("global_draining") is True and status_payload.get("drained") is True and in_flight == 0 and (markers is None or GLOBAL_DRAIN_TARGET in markers) and all_w_drained
-        return ok, max([in_flight, *(w_inf for _, w_inf, _, _ in w_list)])
-    if parsed_workers is None:
-        return False, 0
-    matches = [w for w in parsed_workers if w[0] == wid]
-    if len(matches) > 1:
-        return False, 0
-    if len(matches) == 1:
-        _, w_inf, w_dr, w_dn = matches[0]
-        ok = w_dr and w_dn and w_inf == 0 and top_ok and (markers is None or bool(markers & {wid, GLOBAL_DRAIN_TARGET}))
-        return ok, w_inf
-    g_inf = _non_neg_int(status_payload.get("in_flight_jobs"))
-    if markers is None or g_inf is None:
-        return False, 0
-    max_inf = max([g_inf, *(w_inf for _, w_inf, _, _ in parsed_workers)])
-    marked = wid in markers or (GLOBAL_DRAIN_TARGET in markers and status_payload.get("global_draining") is not False)
-    return (marked and top_ok and max_inf == 0), max_inf
+        w_vals = list(workers.values())
+        ok = top_dr and glob_dr and top_dn and g_inf == 0 and GLOBAL_DRAIN_TARGET in markers and all(inf == 0 and dr and dn for inf, dr, dn in w_vals)
+        return ok, max([g_inf, *(inf for inf, _, _ in w_vals)])
+    if wid in workers:
+        w_inf, w_dr, w_dn = workers[wid]
+        marked = wid in markers or (GLOBAL_DRAIN_TARGET in markers and glob_dr)
+        return (top_dr and w_dr and w_dn and w_inf == 0 and marked), w_inf
+    max_inf = max([g_inf, *(inf for inf, _, _ in workers.values())])
+    marked = wid in markers or (GLOBAL_DRAIN_TARGET in markers and glob_dr)
+    return (top_dr and marked and max_inf == 0), max_inf
 
 
 def drain_and_wait(
@@ -288,24 +281,21 @@ def drain_and_wait(
         return WorkerDrainError(f"timed out after {wait_timeout:g}s waiting for worker drain ({wid}); {remaining} in-flight job(s) remaining")
 
     while True:
-        rem = deadline - float(monotonic())
-        if rem <= 0:
+        if (rem := deadline - float(monotonic())) <= 0:
             raise _timeout_err()
         sleep(min(poll_interval, rem))
-        rem_after = deadline - float(monotonic())
-        if rem_after <= 0:
+        if (rem_after := deadline - float(monotonic())) <= 0:
             raise _timeout_err()
         status = fetch_worker_status(control_plane_url, token, timeout_seconds=min(req_timeout, rem_after), allow_insecure_localhost=allow_insecure_localhost, opener=opener)
         polls += 1
         is_drained, remaining = is_target_drained(status, worker_id=wid)
-        now_after = float(monotonic())
-        if now_after > deadline:
+        if (now_after := float(monotonic())) > deadline:
             raise _timeout_err()
-        markers = _marker_ids(status.get("draining_workers"))
+        markers = _drain_markers(status.get("draining_workers"))
         if markers is None:
             raise WorkerDrainError("control-plane GET /worker/status returned invalid draining_workers")
-        if wid not in markers:
-            raise WorkerDrainError(f"worker drain ({wid}) was cleared before draining completed; {remaining} in-flight job(s) remaining")
+        if wid not in markers or not _marker_matches(markers[wid], drain_resp):
+            raise WorkerDrainError(f"worker drain ({wid}) was cleared or replaced before draining completed; {remaining} in-flight job(s) remaining")
         if is_drained:
             return {**base, "drained": True, "in_flight_jobs": 0, "waited": True, "polls": polls, "elapsed_seconds": round(max(0.0, now_after - started), 3)}
 
@@ -327,10 +317,10 @@ def resolve_drain_connection(
         target_env = worker_service._env_path(env_file, home=base_home)
         if env_file is not None or os.path.lexists(target_env):
             parsed_env = worker.load_worker_env(target_env, env=eff_env, require_token=True)
-        else:
-            if not raw_env_token:
-                raise WorkerDrainError(f"missing required {worker.WORKER_TOKEN_ENV_KEY} in {target_env} or environment")
+        elif raw_env_token:
             parsed_env = {worker.WORKER_TOKEN_ENV_KEY: worker._validate_secret_token(raw_env_token, worker.WORKER_TOKEN_ENV_KEY)}
+        else:
+            raise WorkerDrainError(f"missing required {worker.WORKER_TOKEN_ENV_KEY} in {target_env} or environment")
         resolved_url = worker_service._resolve_control_plane_url(
             control_plane_url, existing_env=parsed_env, env=eff_env, home=base_home, allow_insecure_localhost=allow_insecure_localhost,
         )
