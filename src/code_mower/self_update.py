@@ -581,12 +581,13 @@ def render_update_summary(report: Mapping[str, Any]) -> str:
             lines.append(str(item["diff"]).rstrip("\n")) if (isinstance(item, Mapping) and report.get("dry_run") and item.get("kind") == "local" and item.get("diff")) else (lines.extend([f"--- Copy into {item.get('display_name', item.get('tool', 'hosted'))} ---", str(item["snippet"]).rstrip("\n"), "--- End snippet ---"]) if (isinstance(item, Mapping) and item.get("kind") == "hosted" and item.get("printed") and item.get("snippet")) else None)
     lines.extend(f"{k}: {report[k]}" for k in ("guidance", "error") if report.get(k))
     return "\n".join(lines) + "\n"
-def _non_venv_lock_key(py_exe: str | Path, *, is_user: bool = False, run: Callable[..., subprocess.CompletedProcess[str]] | None = None, env: Mapping[str, str] | None = None) -> str:
-    if is_user: return os.path.realpath(site.getusersitepackages())  # noqa: E701
-    if (real_exe := os.path.realpath(str(py_exe))) and os.path.abspath(str(py_exe)) == os.path.abspath(sys.executable) and sys.prefix == sys.base_prefix: return os.path.realpath(sysconfig.get_path("purelib") or real_exe)  # noqa: E701
+def _non_venv_lock_key(py_exe: str | Path, *, is_user: bool = False, run: Callable[..., subprocess.CompletedProcess[str]] | None = None, env: Mapping[str, str] | None = None, strict: bool = False) -> str:
+    if is_user: return os.path.realpath(us) if (us := site.getusersitepackages()) else (_ for _ in ()).throw(SelfUpdateError("unable to resolve user site-packages for shared installation lock"))  # noqa: E701
+    real_exe, is_self = os.path.realpath(str(py_exe)), (os.path.abspath(str(py_exe)) == os.path.abspath(sys.executable) and sys.prefix == sys.base_prefix)
+    if is_self and (pl := sysconfig.get_path("purelib")) and (not strict or os.path.isdir(pl)): return os.path.realpath(pl)  # noqa: E701
     with suppress(OSError, subprocess.SubprocessError, UnicodeError, ValueError):
-        if os.path.isfile(real_exe) and (p := (subprocess.run if run is None else run)([str(py_exe), "-P", "-c", "import os, sysconfig; print(os.path.realpath(sysconfig.get_path('purelib') or ''))"], shell=False, capture_output=True, text=True, check=False, timeout=15.0, env=env)).returncode == 0 and (out := (p.stdout or "").strip()): return os.path.realpath(out)  # noqa: E701
-    return real_exe
+        if not is_self and os.path.isfile(real_exe) and (p := (subprocess.run if run is None else run)([str(py_exe), "-P", "-c", "import os, sysconfig; print(os.path.realpath(sysconfig.get_path('purelib') or ''))"], shell=False, capture_output=True, text=True, check=False, timeout=15.0, env=env)).returncode == 0 and (out := (p.stdout or "").strip()) and os.path.isabs(out) and (not strict or os.path.isdir(out)): return os.path.realpath(out)  # noqa: E701
+    return (_ for _ in ()).throw(SelfUpdateError(f"unable to resolve shared installation lock directory for {py_exe}")) if (strict and (is_self or os.path.isfile(real_exe))) else real_exe
 def _non_venv_lock_cm(lk_target: str, *, is_user: bool = False, lk_home: Path | None = None, timeout_seconds: float = INSTALLER_TIMEOUT) -> Any:
     from hashlib import sha256; from . import runners as _runners  # noqa: E401, E702
     return _runners._venv_upgrade_lock(Path(lk_target) / "code_mower", timeout_seconds=timeout_seconds) if (not is_user and os.path.isdir(lk_target)) else (file_locks.exclusive_file_lock(lk_home / ".local/state/code-mower" / f"self-update-{sha256(lk_target.encode('utf-8')).hexdigest()[:16]}.lock", timeout_seconds=timeout_seconds) if lk_home is not None else ExitStack())
@@ -669,8 +670,8 @@ def run_self_update(
     try:
         from . import runners as _runners
         lk_venv = None if (is_user_pip := info.method == "pip" and os.path.abspath(info.executable) == os.path.abspath(sys.executable) and _path_under(Path(__file__), site.getusersitepackages())) else cli_venv
-        lk_home, lk_target = (None if lk_venv is not None else _resolve_sync_home(home, env)), ("" if lk_venv is not None else (_non_venv_lock_key(info.executable, is_user=is_user_pip, run=runner, env=env_map) if info.method == "pip" else os.path.realpath(info.executable)))
-        if lk_venv is None and (is_user_pip or not os.path.isdir(lk_target)) and lk_home is None and no_downgrade: raise SelfUpdateError("unable to resolve lock directory for --no-downgrade self-update")  # noqa: E701
+        lk_home, lk_target = (None if lk_venv is not None else _resolve_sync_home(home, env)), ("" if lk_venv is not None else (_non_venv_lock_key(info.executable, is_user=is_user_pip, run=runner, env=env_map, strict=True) if info.method == "pip" else os.path.realpath(info.executable)))
+        if lk_venv is None and (is_user_pip or not os.path.isdir(lk_target)) and lk_home is None and (no_downgrade or require_drain_owner is not None or check_gate_version or check_local_worker or os.path.isfile(info.executable)): raise SelfUpdateError("unable to resolve lock directory for non-venv self-update")  # noqa: E701
         with (_runners._venv_upgrade_lock(lk_venv, timeout_seconds=INSTALLER_TIMEOUT) if lk_venv is not None else _non_venv_lock_cm(lk_target, is_user=is_user_pip, lk_home=lk_home, timeout_seconds=INSTALLER_TIMEOUT)):
             if ((lk_venv is not None and (lk_venv / "pyvenv.cfg").is_file()) or (lk_venv is None and (os.path.isdir(lk_target) or lk_home is not None)) or no_downgrade) and not allow_dg:
                 if (lv := _verify_installed_version(info, run=runner, env=env_map)) is None:
