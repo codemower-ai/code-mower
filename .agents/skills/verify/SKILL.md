@@ -20,6 +20,7 @@ Plus focused `PYTHONPATH=src python3 -m unittest <relevant test modules>` for ev
 - **Docs or release-metadata changes:**
   ```bash
   PYTHONPATH=src python3 -m code_mower.docs_lifecycle
+  PYTHONPATH=src python3 -m code_mower.migration release-readiness --json
   PYTHONPATH=src python3 scripts/render_release.py --check
   PYTHONPATH=src python3 -m unittest tests/test_documentation.py tests/test_documented_commands.py tests/test_release_contract.py tests/test_release_hygiene.py tests/test_release_identity.py
   ```
