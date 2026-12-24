@@ -129,23 +129,52 @@ def preflight_worker_host(
     check_active_drains: bool = True, env_token: str | None = None, worker_status_fn: Callable[..., dict[str, Any]] | None = None,
     status_fn: Callable[..., dict[str, Any]] | None = None,
     run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None,
+    deadline: float | None = None, monotonic: Callable[[], float] = time.monotonic,
 ) -> tuple[str | None, str | None]:
     """Validate worker service health/config against its actual LaunchAgent env and check active drains."""
     eff_env = os.environ if env is None else env
     safe_env = {k: v for k, v in eff_env.items() if k != worker.WORKER_TOKEN_ENV_KEY}
-    runner = _sanitized_runner(run, safe_env)
+    base_runner = _sanitized_runner(run, safe_env)
+    def _bounded_runner(*a: Any, **kw: Any) -> subprocess.CompletedProcess[str]:
+        if deadline is not None:
+            if (rem := deadline - float(monotonic())) <= 0:
+                raise subprocess.TimeoutExpired(a[0] if a else "worker_status", 0.0)
+            raw_to = kw.get("timeout")
+            kw["timeout"] = min(float(raw_to), rem) if isinstance(raw_to, (int, float)) else rem
+        return base_runner(*a, **kw)
+    runner = _bounded_runner if deadline is not None else base_runner
     old_wid: str | None = None
     eff_allow_loc = allow_insecure_localhost and ssh_host is None
     try:
         valid_wid = worker_drain._validate_worker_id(worker_id)
         norm_cp_url = _validate_cp_url(cp_url, ssh_host=ssh_host, allow_insecure_localhost=allow_insecure_localhost)
+        def _bounded_get(u: str, h: Mapping[str, str], t: float) -> tuple[int | None, bytes, str | None]:
+            assert deadline is not None
+            if (rem := deadline - float(monotonic())) <= 0:
+                return None, b"", "drain_timeout exceeded"
+            req = urlrequest.Request(u, method="GET")
+            for k, v in h.items():
+                (req.add_unredirected_header if k.lower() == "authorization" else req.add_header)(k, v)
+            opener = worker_drain._build_deadline_opener(deadline, monotonic, disable_proxies=norm_cp_url.lower().startswith("http://"))
+            try:
+                with opener.open(req, timeout=min(t, rem)) as resp:
+                    code = int(getattr(resp, "status", 200))
+                    raw = worker_drain._read_response_body(resp, context="worker_status", deadline=deadline, monotonic=monotonic)
+            except urlerror.HTTPError as exc:
+                code = int(exc.code)
+                with suppress(Exception):
+                    exc.close()
+                return code, b"", None
+            except (worker.WorkerControlPlaneError, worker_drain.WorkerDrainError, urlerror.URLError, http.client.HTTPException, OSError, TimeoutError) as exc:
+                return getattr(exc, "status_code", None), b"", str(exc) or type(exc).__name__
+            return code, raw, None
+        eff_http = _bounded_get if (check_control_plane and deadline is not None) else (_no_proxy_http_get if (check_control_plane and norm_cp_url.lower().startswith("http://")) else None)
         # Always pass env_file=None so run_worker_service_status validates the worker's actual plist env & credentials.
         eff_w_status = worker_status_fn or (
             lambda **kw: worker_service.run_worker_service_status(
                 host=kw["host"], env_file=None, check_control_plane=check_control_plane,
                 control_plane_url=(norm_cp_url if check_control_plane else None),
-                http_get=(_no_proxy_http_get if (check_control_plane and norm_cp_url.lower().startswith("http://")) else None),
-                run=runner, env=safe_env, home=home,
+                http_get=eff_http, run=runner, env=safe_env, home=home,
             )
         )
         st_host = eff_w_status(host=ssh_host)
@@ -187,7 +216,7 @@ def preflight_worker_host(
                 return None, f"worker host reported missing or invalid version; pass --version {target_version} to pin"
             if self_update._parse_version(nv) > self_update._parse_version(target_version):
                 return None, f"worker version {nv} is ahead of target {target_version}; pass --version {target_version} to pin"
-    except (worker.WorkerError, worker_drain.WorkerDrainError, worker_service.WorkerServiceError, runners.RunnerError, ValueError, OSError) as exc:
+    except (worker.WorkerError, worker_drain.WorkerDrainError, worker_service.WorkerServiceError, runners.RunnerError, subprocess.SubprocessError, ValueError, OSError) as exc:
         return None, f"worker_status: {_scrub(str(exc), token, env_token)}"
     if check_control_plane and check_active_drains:
         eff_status_fn = status_fn or worker_drain.fetch_worker_status
@@ -480,19 +509,20 @@ def upgrade_worker_safely(
                 w_errors.append(f"drain: {_scrub(str(exc), clean_tok, env_token, drain_token)}")
 
             if not w_errors:
-                if float(monotonic()) > drain_deadline:
+                if float(monotonic()) >= drain_deadline:
                     w_errors.append(f"drain: drain_timeout ({valid_drain_timeout:g}s) exceeded before post-drain host check")
                 else:
                     post_wid, post_err = preflight_worker_host(
                         ssh_host=ssh_host, cp_url=norm_cp_url, token=clean_tok, worker_id=wid, target_version=valid_ver,
                         explicit_version=explicit_version, allow_insecure_localhost=allow_insecure_localhost, check_control_plane=True,
                         check_active_drains=False, env_token=env_token, worker_status_fn=worker_status_fn, run=runner, env=safe_env, home=home,
+                        deadline=drain_deadline, monotonic=monotonic,
                     )
                     if post_err is not None:
                         w_errors.append(post_err)
                     elif post_wid != old_wid:
                         w_errors.append(f"worker_id changed during drain from {old_wid!r} to {post_wid!r}; aborting before update")
-                    elif float(monotonic()) > drain_deadline:
+                    elif float(monotonic()) >= drain_deadline:
                         w_errors.append(f"drain: drain_timeout ({valid_drain_timeout:g}s) exceeded during post-drain host check")
 
             if not w_errors and d_res is not None:
@@ -582,8 +612,13 @@ def upgrade_worker_safely(
                 try:
                     r_res = eff_resume(norm_cp_url, clean_tok, worker_id=wid, expected_drain_token=drain_token, expected_reason=drain_reason, expected_requested_by=clean_requested_by, allow_insecure_localhost=eff_allow_loc)
                     if not isinstance(r_res, Mapping) or r_res.get("ok") is not True or r_res.get("draining") is not False:
-                        r_msg = "worker is still draining after resume" if (isinstance(r_res, Mapping) and r_res.get("ok") is True and r_res.get("draining") is True) else "control-plane returned invalid resume response"
-                        resume_out, w_errors = {"ok": False, "error": r_msg}, [*w_errors, f"resume: {r_msg}"]
+                        still_dr = isinstance(r_res, Mapping) and r_res.get("ok") is True and r_res.get("draining") is True
+                        if still_dr:
+                            drain_retained = True
+                        else:
+                            drain_uncertain = True
+                        r_msg = "worker is still draining after resume" if still_dr else "control-plane returned invalid resume response"
+                        resume_out, w_errors = {"ok": False, **({"drain_retained": True} if still_dr else {"drain_uncertain": True}), "error": r_msg}, [*w_errors, f"resume: {r_msg}"]
                     else:
                         resume_out = {k: r_res[k] for k in ("ok", "worker_id", "draining", "in_flight_jobs") if k in r_res}
                 except worker_drain.WorkerDrainConflictError:
@@ -591,8 +626,9 @@ def upgrade_worker_safely(
                     r_msg = "drain was already cleared or replaced by another operator"
                     resume_out, w_errors = {"ok": False, "conflict": True, "drain_lost": True, "drain_retained": False, "error": r_msg}, [*w_errors, f"resume: {r_msg}"]
                 except (worker_drain.WorkerDrainError, ValueError, OSError, runners.RunnerError) as exc:
+                    drain_uncertain = True
                     r_err = _scrub(str(exc), clean_tok, env_token, drain_token)
-                    resume_out, w_errors = {"ok": False, "error": r_err}, [*w_errors, f"resume: {r_err}"]
+                    resume_out, w_errors = {"ok": False, "drain_uncertain": True, "error": r_err}, [*w_errors, f"resume: {r_err}"]
 
     if not w_errors:
         rem_wait = (settle_deadline if settle_deadline is not None else float(monotonic()) + valid_settle_timeout) - float(monotonic())

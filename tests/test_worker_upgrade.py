@@ -302,6 +302,15 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         res_dl = worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", drain_timeout=5.0, worker_status_fn=lambda **_kw: (clk_dl.__setitem__(0, clk_dl[0] + 6.0), _host_ok())[1] if clk_dl[0] > 0 else _host_ok(), status_fn=lambda *_a, **_kw: _status_snap([_wrow("mac-1", "3.1.0", 95.0)]), drain_fn=lambda *_a, **kw: (clk_dl.__setitem__(0, 1.0), _dres("*", kw["reason"]))[1], worker_update_fn=lambda **_kw: self.fail("must not update after drain deadline exceeded"), resume_fn=lambda *_a, **_kw: {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0}, monotonic=lambda: clk_dl[0])
         self.assertEqual((res_dl["ok"], "drain_timeout" in res_dl["error"], res_dl["resume"]["ok"]), (False, True, True))
 
+        # Post-drain SSH host probe timeout is capped to the remaining drain_deadline, and failed resume reports drain_uncertain=True (never drain_retained=True).
+        seen_to: list[float] = []
+        clk_b = [0.0]
+        def _fake_ssh_run(_cmd: Any, **kw: Any) -> Any:
+            seen_to.append(float(kw.get("timeout", 999.0)))
+            return mock.Mock(returncode=0, stdout=json.dumps({"action": "service.status", **(_host_ok() if len(seen_to) == 1 else _host_ok(cp_ok=False))}), stderr="")
+        res_b = worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", ssh_host="mac-mini.local", drain_timeout=5.0, run=_fake_ssh_run, status_fn=lambda *_a, **_kw: _status_snap([_wrow("mac-1", "3.1.0", 95.0)]), drain_fn=lambda *_a, **kw: (clk_b.__setitem__(0, 3.5), _dres("*", kw["reason"]))[1], worker_update_fn=lambda **_kw: self.fail("must not update"), resume_fn=lambda *_a, **_kw: (_ for _ in ()).throw(worker_drain.WorkerDrainError("resume network timeout")), monotonic=lambda: clk_b[0], sleep=lambda s: clk_b.__setitem__(0, clk_b[0] + s))
+        self.assertEqual((res_b["ok"], len(seen_to) >= 2 and seen_to[1] <= 1.5, res_b.get("drain_uncertain"), res_b.get("drain_retained")), (False, True, True, None))
+
     def test_upgrade_worker_safely_guards_conflicts_lost_response_and_remote_interrupts(self) -> None:
         # Unregistered worker aborts BEFORE acquiring global drain; immediate drain still revalidates host before update.
         res_unreg = worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", worker_status_fn=lambda **_kw: _host_ok(), status_fn=lambda *_a, **_kw: _status_snap([_wrow("other-1", "3.1.0", 100.0)]), drain_fn=lambda *_a, **_kw: self.fail("must not drain unregistered worker"), worker_update_fn=lambda **_kw: self.fail("must not update"))
