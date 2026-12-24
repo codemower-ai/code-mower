@@ -16,11 +16,12 @@ PYTHONPATH=src python3 -m unittest tests/test_ci_and_doc_contracts.py tests/test
 Plus focused `PYTHONPATH=src python3 -m unittest <relevant test modules>` for every changed area.
 
 ## 2. Real End-to-End Proof
-- **CLI / Gate / Audit changes:** `code-mower smoke` (must pass `red -> fixed -> green`) and `code-mower policy validate`.
+- **CLI / Policy / Gate / Audit changes:** `PYTHONPATH=src python3 -m code_mower.cli smoke` (`red -> fixed -> green`) and `PYTHONPATH=src python3 -m code_mower.cli policy validate` (also required for policy-only changes).
 - **Docs or release-metadata changes:**
   ```bash
   PYTHONPATH=src python3 -m code_mower.docs_lifecycle
   PYTHONPATH=src python3 scripts/render_release.py --check
+  PYTHONPATH=src python3 -m unittest tests/test_documentation.py tests/test_documented_commands.py tests/test_release_contract.py tests/test_release_hygiene.py tests/test_release_identity.py
   ```
 - **Workflow changes:** `actionlint .github/workflows/*.yml`.
 - **Always before push (after committing with `CODE_MOWER_BUILDER:<vendor>`):**
