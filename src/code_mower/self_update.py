@@ -468,17 +468,16 @@ def _run_sync_rules_stage(*, check: bool, dry_run: bool, env: Mapping[str, str] 
     sync_home = _resolve_sync_home(home, env)
     global_cwd, err_rep = (sync_home if (sync_home is not None and sync_home.is_absolute()) else None), (lambda msg, code=None: {"ok": False, "status": "error", "dry_run": dry_run, "check": check, **({"error_code": code} if code else {}), "error": msg})  # noqa: E731
     from . import agent_sync_rules as _agent_sync_rules
-    from . import runners as _runners
     if post_install_info is not None and not check and not dry_run:
         code = "import sys, code_mower, code_mower.agent_setup as _a, code_mower.agent_sync_rules as _s, code_mower.self_update as _u; from importlib import metadata as _m; exp, cur = sys.argv[1], getattr(code_mower, '__version__', ''); dist = _m.version('code-mower') if exp else ''; pv = getattr(_u, '_parse_version', lambda v: v); sys.exit(f'installed CLI version changed before --sync-rules (expected {exp}, got {cur or \"unknown\"}/{dist})') if (exp and not (pv(cur) == pv(exp) == pv(dist))) else sys.exit(_a.main(sys.argv[3:]))"
         argv = [post_install_info.executable, "-P", "-c", code, target_version or "", "agent", "sync-rules", "--json"] if post_install_info.method in {"pip", "uv", "pipx"} else _installed_cli_argv(post_install_info, "agent", "sync-rules", "--json")
         if argv is None:
             return err_rep("updated code-mower executable not found for --sync-rules")
-        probe_env, runner_fn, cli_venv = {k: v for k, v in (os.environ if env is None else env).items() if k != "PYTHONPATH"}, (subprocess.run if run is None else run), _cli_venv_root(post_install_info)
+        probe_env, runner_fn = {k: v for k, v in (os.environ if env is None else env).items() if k != "PYTHONPATH"}, (subprocess.run if run is None else run)
         probe_env.update({"HOME": str(home), **({"USERPROFILE": str(home)} if os.name == "nt" else {})}) if home is not None else None
         with ExitStack() as tmp_stack:
             try:
-                tmp_stack.enter_context(_runners._venv_upgrade_lock(cli_venv, timeout_seconds=30.0)) if cli_venv is not None else None
+                tmp_stack.enter_context(_install_lock_cm(post_install_info, run=runner_fn, env=probe_env, home=home, timeout_seconds=30.0)[0])
                 if _pending_out is not None:
                     tmp_cfg, real_sp = str(Path(tmp_stack.enter_context(tempfile.TemporaryDirectory(prefix="cm-sync-state-"))).resolve()), _agent_sync_rules.resolve_state_path(env=probe_env, home=home)
                     _lock_stack.enter_context(_agent_sync_rules._sync_lock(real_sp.parent / _agent_sync_rules.LOCK_FILENAME)) if _lock_stack is not None else None
@@ -502,10 +501,10 @@ def _run_sync_rules_stage(*, check: bool, dry_run: bool, env: Mapping[str, str] 
     with ExitStack() as sync_stack:
         if not check and not dry_run and verify_info is not None:
             try:
-                sync_stack.enter_context(_runners._venv_upgrade_lock(v_venv, timeout_seconds=30.0)) if (v_venv := _cli_venv_root(verify_info)) is not None else None
+                sync_stack.enter_context(_install_lock_cm(verify_info, run=run, env=env, home=home, timeout_seconds=30.0)[0])
                 if target_version and ((lv := _verify_installed_version(verify_info, run=run, env=env)) is None or _parse_version(lv) != _parse_version(target_version)):
                     return err_rep(f"installed CLI version changed before --sync-rules (expected {target_version}, got {lv or 'unknown'})")
-            except (file_locks.FileLockError, OSError) as exc:
+            except (SelfUpdateError, file_locks.FileLockError, OSError) as exc:
                 return err_rep(f"unable to lock CLI venv for --sync-rules: {exc}")
         try:
             if not check and not dry_run and before_mutate is not None:
@@ -605,6 +604,17 @@ def _non_venv_lock_cm(lk_target: str, *, is_user: bool = False, lk_home: Path | 
         elif lk_home is not None:
             stack.enter_context(file_locks.exclusive_file_lock(lk_home / ".local/state/code-mower" / f"self-update-{sha256(lk_target.encode('utf-8')).hexdigest()[:16]}.lock", timeout_seconds=timeout_seconds))
         yield
+def _install_lock_cm(info: InstallInfo, *, run: Callable[..., subprocess.CompletedProcess[str]] | None, env: Mapping[str, str] | None, home: Path | None, require_lock: bool = False, timeout_seconds: float = INSTALLER_TIMEOUT) -> tuple[Any, Path | None, str, Path | None]:
+    from . import runners as _runners
+    env_map = os.environ if env is None else env
+    is_user_pip = info.method == "pip" and os.path.abspath(info.executable) == os.path.abspath(sys.executable) and _path_under(Path(__file__), site.getusersitepackages())
+    if (lk_venv := None if is_user_pip else _cli_venv_root(info)) is not None:
+        return _runners._venv_upgrade_lock(lk_venv, timeout_seconds=timeout_seconds), lk_venv, "", None
+    lk_home, lk_target = _resolve_sync_home(home, env), (_non_venv_lock_key(info.executable, is_user=is_user_pip, run=run, env=env_map, strict=True) if info.method == "pip" else os.path.realpath(info.executable))
+    fb_key = os.path.realpath(us) if (not is_user_pip and info.method == "pip" and os.path.abspath(info.executable) == os.path.abspath(sys.executable) and site.ENABLE_USER_SITE and (us := site.getusersitepackages())) else None
+    if (is_user_pip or not os.path.isdir(lk_target) or (fb_key is not None and not os.access(lk_target, os.W_OK))) and lk_home is None and (require_lock or os.path.isfile(info.executable)):
+        raise SelfUpdateError("unable to resolve lock directory for non-venv self-update")
+    return _non_venv_lock_cm(lk_target, is_user=is_user_pip, lk_home=lk_home, user_fallback_key=fb_key, timeout_seconds=timeout_seconds), None, lk_target, lk_home
 def run_self_update(
     *, version: str | None = None, check: bool = False, dry_run: bool = False, no_downgrade: bool = False, skip_runner_venv: bool = False, require_drain_owner: str | None = None, control_plane_url: str | None = None, drain_token: str | None = None, check_gate_version: bool = False, check_local_worker: bool = False,
     sync_rules: bool = False, runners_host: str | None = None, runners_user: str | None = None,
@@ -652,11 +662,10 @@ def run_self_update(
     if (validated is None or (no_downgrade and dry_run)) and _parse_version(current_version) >= _parse_version(target):
         up_ver = current_version
         if not dry_run and sync_rules:
-            from . import runners as _runners
             try:
-                with (_runners._venv_upgrade_lock(up_venv, timeout_seconds=30.0) if (up_venv := _cli_venv_root(info)) is not None else ExitStack()):
+                with _install_lock_cm(info, run=runner, env=env_map, home=home, timeout_seconds=30.0)[0]:
                     lv = _verify_installed_version(info, run=runner, env=env_map)
-            except (file_locks.FileLockError, OSError) as exc:
+            except (SelfUpdateError, file_locks.FileLockError, OSError) as exc:
                 return _ver_fail_report(target, None, f"unable to lock CLI venv for --sync-rules: {exc}", None)
             if lv is None:
                 return _ver_fail_report(target, None, f"unable to verify installed code-mower version before --sync-rules (expected {current_version})", None)
@@ -687,12 +696,8 @@ def run_self_update(
         return _finalize_chained_report(info=info, current_version=current_version, target_version=target, new_version=target, check_only=False, dry_run=True, cli_status="dry_run", cli_avail=True, command=argv, command_env=cmd_env, cwd=cwd, runner_venv=rv, sync_rules=sr, runners_host=rh, allow_downgrade=allow_dg)
     cli_venv, live_already, verified, argv = _cli_venv_root(info), None, None, []
     try:
-        from . import runners as _runners
-        lk_venv = None if (is_user_pip := info.method == "pip" and os.path.abspath(info.executable) == os.path.abspath(sys.executable) and _path_under(Path(__file__), site.getusersitepackages())) else cli_venv
-        lk_home, lk_target = (None if lk_venv is not None else _resolve_sync_home(home, env)), ("" if lk_venv is not None else (_non_venv_lock_key(info.executable, is_user=is_user_pip, run=runner, env=env_map, strict=True) if info.method == "pip" else os.path.realpath(info.executable)))
-        fb_key = os.path.realpath(us) if (lk_venv is None and not is_user_pip and info.method == "pip" and os.path.abspath(info.executable) == os.path.abspath(sys.executable) and site.ENABLE_USER_SITE and (us := site.getusersitepackages())) else None
-        if lk_venv is None and (is_user_pip or not os.path.isdir(lk_target) or (fb_key is not None and not os.access(lk_target, os.W_OK))) and lk_home is None and (no_downgrade or require_drain_owner is not None or check_gate_version or check_local_worker or os.path.isfile(info.executable)): raise SelfUpdateError("unable to resolve lock directory for non-venv self-update")  # noqa: E701
-        with (_runners._venv_upgrade_lock(lk_venv, timeout_seconds=INSTALLER_TIMEOUT) if lk_venv is not None else _non_venv_lock_cm(lk_target, is_user=is_user_pip, lk_home=lk_home, user_fallback_key=fb_key, timeout_seconds=INSTALLER_TIMEOUT)):
+        lk_cm, lk_venv, lk_target, lk_home = _install_lock_cm(info, run=runner, env=env_map, home=home, require_lock=bool(no_downgrade or require_drain_owner is not None or check_gate_version or check_local_worker), timeout_seconds=INSTALLER_TIMEOUT)
+        with lk_cm:
             if ((lk_venv is not None and (lk_venv / "pyvenv.cfg").is_file()) or (lk_venv is None and (os.path.isdir(lk_target) or lk_home is not None)) or no_downgrade) and not allow_dg:
                 if (lv := _verify_installed_version(info, run=runner, env=env_map)) is None:
                     raise SelfUpdateError(f"unable to verify installed code-mower version in {cli_venv or info.executable}; pass --version {target} to pin explicitly")

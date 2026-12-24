@@ -734,16 +734,10 @@ def _venv_incl_sys(venv_root: Path | None) -> bool:
     if venv_root is None:
         return False
     try:
-        for line in (venv_root / "pyvenv.cfg").read_text(encoding="utf-8", errors="ignore").splitlines():
-            if "=" in line:
-                k, v = line.split("=", 1)
-                if k.strip().lower() == "include-system-site-packages" and v.strip().lower() == "true":
-                    return True
-        return False
+        lines = (venv_root / "pyvenv.cfg").read_text(encoding="utf-8", errors="ignore").splitlines()
+        return any(k.strip().lower() == "include-system-site-packages" and v.strip().lower() == "true" for ln in lines if "=" in ln for k, v in (ln.split("=", 1),))
     except OSError:
         return True
-
-
 def _shares_local_install(py_path: str, *, env: Mapping[str, str], base_home: Path | None, pl_env: Mapping[str, Any] | None = None, run: RunFn = subprocess.run, probe_python: bool = False, check_runner_venv: bool = True) -> tuple[bool, str | None]:
     try:
         rv = runners.detect_local_runner_venv(env=env, home=base_home) if check_runner_venv else None
@@ -752,50 +746,27 @@ def _shares_local_install(py_path: str, *, env: Mapping[str, str], base_home: Pa
     cli_p, w_p = Path(sys.executable), Path(os.path.abspath(py_path))
     cli_v = Path(os.path.realpath(str(cli_p.parent.parent))) if (cli_p.parent.parent / "pyvenv.cfg").is_file() else None
     w_v = Path(os.path.realpath(str(w_p.parent.parent))) if (w_p.parent.parent / "pyvenv.cfg").is_file() else None
-    rv_v = Path(os.path.realpath(str(rv))) if rv is not None else None
-    us_dir = self_update.site.getusersitepackages()
+    rv_v, us_dir = (Path(os.path.realpath(str(rv))) if rv is not None else None), self_update.site.getusersitepackages()
     cli_is_user = self_update._path_under(Path(__file__), us_dir)
-    if (
-        (w_v is not None and rv_v is not None and w_v == rv_v)
-        or (cli_v is not None and w_v is not None and cli_v == w_v)
-        or ((cli_v is None or cli_is_user) and (w_v is None or _venv_incl_sys(w_v)) and os.path.realpath(sys.executable) == os.path.realpath(py_path))
-        or (probe_python and isinstance(pl_env, Mapping) and str(pl_env.get("PYTHONPATH") or "").strip())
-    ):
+    if (w_v is not None and rv_v is not None and w_v == rv_v) or (cli_v is not None and w_v is not None and cli_v == w_v) or ((cli_v is None or cli_is_user) and (w_v is None or _venv_incl_sys(w_v)) and os.path.realpath(sys.executable) == os.path.realpath(py_path)) or (probe_python and isinstance(pl_env, Mapping) and str(pl_env.get("PYTHONPATH") or "").strip()):
         return True, None
     if not probe_python or not (cli_v is None or cli_is_user) or (w_v is not None and not _venv_incl_sys(w_v)):
         return False, None
     try:
         sys_pl = self_update._non_venv_lock_key(sys.executable, is_user=False, run=run, env=env, strict=True)
-        cli_tgts = {sys_pl}
-        if us_dir and (cli_is_user or (cli_v is None and self_update.site.ENABLE_USER_SITE and not os.access(sys_pl, os.W_OK))):
-            cli_tgts.add(os.path.realpath(us_dir))
+        cli_tgts = {sys_pl, *([os.path.realpath(us_dir)] if (us_dir and (cli_is_user or (cli_v is None and self_update.site.ENABLE_USER_SITE and not os.access(sys_pl, os.W_OK)))) else ())}
     except self_update.SelfUpdateError:
         return True, None
-    p_env = {k: v for k, v in env.items() if not k.upper().startswith("PYTHON")}
-    if isinstance(pl_env, Mapping):
-        p_env.update({k: str(v) for k, v in pl_env.items() if isinstance(k, str) and isinstance(v, str)})
+    p_env = {**{k: v for k, v in env.items() if not k.upper().startswith("PYTHON")}, **({k: str(v) for k, v in pl_env.items() if isinstance(k, str) and isinstance(v, str)} if isinstance(pl_env, Mapping) else {})}
     try:
-        proc = run(
-            [py_path, "-P", "-c", "import os, site, sys; print('\\n'.join(os.path.realpath(p) for p in [*sys.path, *(site.getsitepackages() if hasattr(site, 'getsitepackages') else ()), *([site.getusersitepackages()] if site.ENABLE_USER_SITE else ())] if p))"],
-            shell=False, capture_output=True, text=True, check=False, timeout=15.0, env=p_env,
-        )
+        proc = run([py_path, "-P", "-c", "import os, site, sys; print('\\n'.join(os.path.realpath(p) for p in [*sys.path, *(site.getsitepackages() if hasattr(site, 'getsitepackages') else ()), *([site.getusersitepackages()] if site.ENABLE_USER_SITE else ())] if p))"], shell=False, capture_output=True, text=True, check=False, timeout=15.0, env=p_env)
     except (OSError, subprocess.SubprocessError, UnicodeError):
         return True, None
-    if proc.returncode != 0:
-        return True, None
-    return bool(cli_tgts & {os.path.realpath(ln.strip()) for ln in (proc.stdout or "").splitlines() if ln.strip()}), None
-
-
+    return (True, None) if proc.returncode != 0 else (bool(cli_tgts & {os.path.realpath(ln.strip()) for ln in (proc.stdout or "").splitlines() if ln.strip()}), None)
 def _looks_like_worker_invocation(argv: Any) -> bool:
     if not (isinstance(argv, list) and argv and all(isinstance(x, str) and x.strip() for x in argv)):
         return False
-    if _is_worker_prog(argv) or "code_mower.worker" in argv:
-        return True
-    if any(Path(a).name == "code-mower" or a == "code_mower.cli" for a in argv) and "worker" in argv and "run" in argv:
-        return True
-    return any("code_mower.worker" in a or ("code-mower" in a and "worker" in a and "run" in a) for a in argv)
-
-
+    return _is_worker_prog(argv) or "code_mower.worker" in argv or (any(Path(a).name == "code-mower" or a == "code_mower.cli" for a in argv) and "worker" in argv and "run" in argv) or any("code_mower.worker" in a or ("code-mower" in a and "worker" in a and "run" in a) for a in argv)
 def _check_local_worker_conflict(env: Mapping[str, str], *, check_launchd: bool, run: RunFn, probe_python: bool = False, check_runner_venv: bool = True) -> str | None:
     conflict_msg = "local worker LaunchAgent shares this CLI or shared runner Python installation; rerun with --skip-local and upgrade the worker via --worker-hosts or `code-mower worker self-update --apply` while drained"
     try:
@@ -818,12 +789,7 @@ def _check_local_worker_conflict(env: Mapping[str, str], *, check_launchd: bool,
             _, pl, pl_err = runners._load_plist_checked(tp)
             raw_p, pa = (pl.get("Program"), pl.get("ProgramArguments")) if pl is not None else (None, None)
             eff_p = [raw_p, *pa[1:]] if (isinstance(raw_p, str) and raw_p.strip() and isinstance(pa, list) and pa) else pa
-            if ((pl_err or pl is None) and cand.name.startswith(LAUNCHAGENT_LABEL)) or (
-                pl is not None and (
-                    (pl.get("Label") == LAUNCHAGENT_LABEL and (raw_p is not None or not _is_worker_prog(pa)))
-                    or (raw_p is not None and not _is_worker_prog(eff_p) and _is_worker_prog(pa))
-                )
-            ):
+            if ((pl_err or pl is None) and cand.name.startswith(LAUNCHAGENT_LABEL)) or (pl is not None and ((pl.get("Label") == LAUNCHAGENT_LABEL and (raw_p is not None or not _is_worker_prog(pa))) or (raw_p is not None and not _is_worker_prog(eff_p) and _is_worker_prog(pa)))):
                 return f"{'unreadable' if (pl_err or pl is None) else 'invalid'} local worker LaunchAgent plist ({cand}); rerun with --skip-local after inspecting local worker service"
             if pl is not None and _looks_like_worker_invocation(eff_p):
                 exe0 = str(eff_p[0])
@@ -934,7 +900,7 @@ def run_worker_self_update(*, version: str | None = None, host: str | None = Non
     tp, mutated, pl_prog = _plist_path(plist_path, home=base_home), False, []
     def _check_drain(cur_prog: Sequence[Any], *, check_target_ver: str | None = None, forbid_downgrade: bool | None = None, live_target_ver: str | None = None) -> None:
         pl_env = _env_path(_plist_flag(cur_prog, "--env-file"), home=base_home); _req(env_file is None or os.path.realpath(_env_path(env_file, home=base_home)) == os.path.realpath(pl_env), "worker --env-file does not match LaunchAgent plist --env-file"); w_env, allow_loc = _load_env(pl_env), ("--allow-insecure-localhost" in cur_prog)  # noqa: E702
-        try: cp_u, env_cp = worker._validate_control_plane_url(str(_plist_flag(cur_prog, "--control-plane-url") or w_env.get(worker.CONTROL_PLANE_URL_ENV_KEY) or ""), allow_insecure_localhost=allow_loc), worker._validate_control_plane_url(str(w_env.get(worker.CONTROL_PLANE_URL_ENV_KEY) or ""), allow_insecure_localhost=allow_loc); chk_u = [env_cp, *(worker._validate_control_plane_url(raw.strip(), allow_insecure_localhost=allow_loc) for raw in (w_env.get(CLOUD_GATE_URL_ENV_KEY), control_plane_url) if isinstance(raw, str) and raw.strip())]  # noqa: E701, E702
+        try: cp_u = worker._validate_control_plane_url(str(_plist_flag(cur_prog, "--control-plane-url") or w_env.get(worker.CONTROL_PLANE_URL_ENV_KEY) or w_env.get(CLOUD_GATE_URL_ENV_KEY) or ""), allow_insecure_localhost=allow_loc); chk_u = [worker._validate_control_plane_url(raw.strip(), allow_insecure_localhost=allow_loc) for raw in (w_env.get(worker.CONTROL_PLANE_URL_ENV_KEY), w_env.get(CLOUD_GATE_URL_ENV_KEY), control_plane_url) if isinstance(raw, str) and raw.strip()]  # noqa: E701, E702
         except (worker.WorkerError, ValueError) as exc: raise WorkerServiceError(f"unable to revalidate drain ownership: {exc}") from exc  # noqa: E701
         _req(all(u == cp_u for u in chk_u), "worker control-plane URL conflicts with worker.env or requested gate before sending credentials")
         h_pref, eff_wid, svc_running, svc_stopped = (re.sub(r"[^A-Za-z0-9._-]+", "-", socket.gethostname()).strip(".-") or "worker")[:96], _plist_flag(cur_prog, "--worker-id"), False, False
@@ -1017,6 +983,7 @@ def run_worker_self_update(*, version: str | None = None, host: str | None = Non
     try:
         if self_update_fn is None: post_eff = _probe_ver(eff_probe_env)[0]; _req(post_eff is not None and self_update._parse_version(post_eff) == self_update._parse_version(base["after_version"]), f"effective worker daemon version ({post_eff or 'unknown'}) != expected {base['after_version']} before restart")  # noqa: E701, E702
         if require_drain_owner is not None or check_gate_version: post_pl = _load_owned_plist(tp, "update"); _req(post_pl == pl_dict, f"LaunchAgent plist changed before worker restart: {tp}"); _check_drain(pl_prog, check_target_ver=(live_after if self_update_fn is None else chk_ver), forbid_downgrade=((no_downgrade or version is None) if self_update_fn is None else None), live_target_ver=(live_after if self_update_fn is None else None))  # noqa: E701, E702
+        mutated = True
         restart, svc = run_worker_service_restart(plist_path=plist_path, no_launchctl=no_launchctl, run=runner, env=env, home=home), run_worker_service_status(env_file=env_file, plist_path=plist_path, no_launchctl=no_launchctl, run=runner, env=env, home=home)
     except WorkerServiceError as exc: return {**base, "ok": False, "status": "post_install_failed", "mutated": mutated, "error": str(exc), "restart": None, "service": None}  # noqa: E701
     ver_mismatch = self_update_fn is None and (not isinstance(svc_ver := svc.get("version"), str) or self_update._parse_version(svc_ver) != self_update._parse_version(base["after_version"]))
