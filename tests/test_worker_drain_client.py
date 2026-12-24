@@ -1,7 +1,7 @@
 """Offline unit tests for control-plane worker drain/resume client."""
 from __future__ import annotations
 
-import io, json, math, os, sys, tempfile, unittest  # noqa: E401
+import http.client, io, json, math, os, socket, sys, tempfile, unittest  # noqa: E401
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -20,18 +20,13 @@ class _FakeResp:
     def __init__(self, body: bytes | dict[str, Any], status: int = 200, *, on_read: Any = None) -> None:
         self.status, self._on_read = status, on_read
         self._bio = io.BytesIO(body if isinstance(body, bytes) else json.dumps(body).encode("utf-8"))
-
-    def read(self, limit: int = -1) -> bytes:
-        return self._bio.read(self._on_read(limit) if self._on_read else limit)
-
+    def read(self, limit: int = -1) -> bytes: return self._bio.read(self._on_read(limit) if self._on_read else limit)  # noqa: E704
     def __enter__(self) -> _FakeResp: return self  # noqa: E704
     def __exit__(self, *_exc: object) -> None: return None  # noqa: E704
-
 
 class _StubOpener:
     def __init__(self, steps: list[Any]) -> None:
         self.steps, self.requests = list(steps), []
-
     def open(self, req: Any, timeout: float = 0.0) -> Any:
         self.requests.append((req, timeout))
         nxt = self.steps.pop(0)
@@ -39,14 +34,11 @@ class _StubOpener:
             raise nxt
         return nxt
 
-
 def _marker(wid: str = "*", *, reason: str = "", by: str = "operator", at: float = 10.0) -> dict[str, Any]:
     return {"worker_id": wid, "reason": reason, "requested_at": at, "requested_by": by}
 
-
 def _drain_resp(wid: str = "*", *, in_flight: int = 0, reason: str = "", by: str = "operator", at: float = 10.0) -> _FakeResp:
     return _FakeResp({"ok": True, "draining": True, "in_flight_jobs": in_flight, "drained": in_flight == 0, **_marker(wid, reason=reason, by=by, at=at)})
-
 
 def _status(
     *, global_draining: bool = True, in_flight: int = 0, drained: bool = True,
@@ -109,6 +101,13 @@ class WorkerDrainClientTests(unittest.TestCase):
             worker_drain.drain_and_wait(BASE_URL, TOKEN, timeout_seconds=3.0, opener=_StubOpener([_drain_resp(in_flight=1), trickle]), monotonic=lambda: now4[0])
         with self.assertRaisesRegex(worker_drain.WorkerDrainError, r"timed out after 0s.*1 in-flight"):
             worker_drain.drain_and_wait(BASE_URL, TOKEN, timeout_seconds=0.0, opener=_StubOpener([_drain_resp(in_flight=1)]), sleep=lambda _s: self.fail("should not sleep"))
+        s1, s2 = socket.socketpair()
+        with s1, s2:
+            s2.sendall(b"HTTP/1.1 200 OK\r\nX-A: 1\r\n")
+            hdr_t, hresp = [0.0], http.client.HTTPResponse(s1)
+            hresp.fp = io.BufferedReader(worker_drain._DeadlineRawIO(hresp.fp.detach(), s1, 1.0, lambda: (hdr_t.__setitem__(0, hdr_t[0] + 2.0), hdr_t[0])[1]))
+            try: self.assertRaises(TimeoutError, hresp.begin)  # noqa: E701
+            finally: hresp.close()  # noqa: E701
 
     def test_specific_worker_drain_resume_and_fail_closed_status(self) -> None:
         now, w_mark = [0.0], _marker("mac-mini-1", reason="upgrade", by="ops")

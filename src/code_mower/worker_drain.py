@@ -1,7 +1,7 @@
 """Control-plane client for draining and resuming audit workers."""
 from __future__ import annotations
 
-import http.client, json, math, os, re, time  # noqa: E401
+import http.client, io, json, math, os, re, time  # noqa: E401
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from pathlib import Path
@@ -29,12 +29,10 @@ def _validate_worker_id(raw: Any) -> str:
         return raw
     raise WorkerDrainError(f"invalid worker_id: {raw!r}")
 
-
 def _validate_text(raw: Any, *, name: str, max_len: int) -> str:
     if not isinstance(raw, str) or len(raw) > max_len or (raw and (raw != raw.strip() or _PRINTABLE_ASCII_RE.fullmatch(raw) is None)):
         raise WorkerDrainError(f"invalid {name}: must be trimmed printable ASCII <= {max_len} chars")
     return raw
-
 
 def _validate_timeout(raw: Any, name: str, *, allow_zero: bool, max_value: float | None = None) -> float:
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
@@ -47,15 +45,12 @@ def _validate_timeout(raw: Any, name: str, *, allow_zero: bool, max_value: float
         raise WorkerDrainError(f"{name} must be finite and within supported bounds")
     return val
 
-
 def _non_neg_int(val: Any) -> int | None:
     return val if type(val) is int and val >= 0 else None
-
 
 def _parse_strict_json_dict(raw: bytes, *, context: str) -> dict[str, Any]:
     if len(raw) > MAX_RESPONSE_BYTES:
         raise WorkerDrainError(f"{context} response exceeded {MAX_RESPONSE_BYTES} bytes")
-
     def _no_dupes(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for k, v in pairs:
@@ -63,10 +58,8 @@ def _parse_strict_json_dict(raw: bytes, *, context: str) -> dict[str, Any]:
                 raise ValueError("duplicate field")
             out[k] = v
         return out
-
     def _reject_const(_val: str) -> Any:
         raise ValueError("non-finite JSON constant")
-
     try:
         parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_dupes, parse_constant=_reject_const)
     except (UnicodeDecodeError, ValueError, RecursionError):
@@ -75,18 +68,15 @@ def _parse_strict_json_dict(raw: bytes, *, context: str) -> dict[str, Any]:
         raise WorkerDrainError(f"{context} returned non-object JSON")
     return parsed
 
-
 def _http_status_error(context: str, code: int) -> WorkerDrainError:
     detail = f"unexpected redirect (HTTP {code})" if 300 <= code < 400 else f"failed with HTTP {code}"
     return WorkerDrainError(f"{context} {detail}", status_code=code)
-
 
 def _validate_base_url(url: str, *, allow_insecure_localhost: bool) -> str:
     base_url = worker._validate_control_plane_url(url, allow_insecure_localhost=allow_insecure_localhost)
     if "?" in base_url or "#" in base_url:
         raise WorkerDrainError("control-plane URL must not include query or fragment delimiters")
     return base_url
-
 
 def _read_response_body(resp: Any, *, context: str, deadline: float, monotonic: Callable[[], float]) -> bytes:
     buf, sock = bytearray(), getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
@@ -109,6 +99,35 @@ def _read_response_body(resp: Any, *, context: str, deadline: float, monotonic: 
             raise WorkerDrainError(f"{context} response exceeded {MAX_RESPONSE_BYTES} bytes")
     return bytes(buf)
 
+class _DeadlineRawIO(io.RawIOBase):
+    def __init__(self, raw: Any, sock: Any, deadline: float, monotonic: Callable[[], float]) -> None:
+        self._raw, self._sock, self._deadline, self._monotonic = raw, sock, deadline, monotonic
+    def readable(self) -> bool: return True  # noqa: E704
+    def readinto(self, b: Any) -> int:
+        if (rem := self._deadline - float(self._monotonic())) <= 0:
+            raise TimeoutError("deadline exceeded")
+        if callable(getattr(self._sock, "settimeout", None)):
+            with suppress(OSError):
+                self._sock.settimeout(rem)
+        n = self._raw.readinto(b)
+        if float(self._monotonic()) > self._deadline:
+            raise TimeoutError("deadline exceeded")
+        return 0 if n is None else int(n)
+    def close(self) -> None:
+        try: super().close()  # noqa: E701
+        finally: self._raw.close()  # noqa: E701
+
+def _build_deadline_opener(deadline: float, monotonic: Callable[[], float]) -> urlrequest.OpenerDirector:
+    class _Resp(http.client.HTTPResponse):
+        def __init__(self, sock: Any, *args: Any, **kwargs: Any) -> None:
+            super().__init__(sock, *args, **kwargs)
+            self.fp = io.BufferedReader(_DeadlineRawIO(self.fp.detach(), sock, deadline, monotonic))
+    http_conn = type("_DeadlineHTTPConn", (http.client.HTTPConnection,), {"response_class": _Resp})
+    https_conn = type("_DeadlineHTTPSConn", (http.client.HTTPSConnection,), {"response_class": _Resp})
+    http_h = type("_DeadlineHTTPHandler", (urlrequest.HTTPHandler,), {"http_open": lambda self, req: self.do_open(http_conn, req)})
+    https_h = type("_DeadlineHTTPSHandler", (urlrequest.HTTPSHandler,), {"https_open": lambda self, req: self.do_open(https_conn, req, context=self._context)})
+    return urlrequest.build_opener(http_h(), https_h(), worker._NoRedirectHandler())
+
 
 def _control_plane_request(
     control_plane_url: str, token: str, *, method: str, endpoint: str,
@@ -128,10 +147,10 @@ def _control_plane_request(
         raw_body = json.dumps(dict(payload), sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
         headers.update({"Content-Type": "application/json", "Content-Length": str(len(raw_body))})
     req = urlrequest.Request(f"{base_url}{endpoint}", data=raw_body, method=method, headers=headers)
-    http_opener = urlrequest.build_opener(worker._NoRedirectHandler()) if opener is None else opener
     context = f"control-plane {method} {endpoint}"
     now = float(_monotonic())
     eff_deadline = now + valid_timeout if _deadline is None else min(now + valid_timeout, _deadline)
+    http_opener = _build_deadline_opener(eff_deadline, _monotonic) if opener is None else opener
     try:
         if (open_rem := eff_deadline - now) <= 0:
             raise WorkerDrainError(f"{context} timed out")
@@ -272,15 +291,14 @@ def is_target_drained(status_payload: Mapping[str, Any], *, worker_id: str = GLO
         w_vals = list(workers.values())
         ok = top_dr and glob_dr and top_dn and g_inf == 0 and GLOBAL_DRAIN_TARGET in markers and all(inf == 0 and dr and dn for inf, dr, dn in w_vals)
         return ok, max([g_inf, *(inf for inf, _, _ in w_vals)])
+    marked = wid in markers or (GLOBAL_DRAIN_TARGET in markers and glob_dr)
     if wid in workers:
         w_inf, w_dr, w_dn = workers[wid]
-        marked = wid in markers or (GLOBAL_DRAIN_TARGET in markers and glob_dr)
         return (top_dr and w_dr and w_dn and w_inf == 0 and marked), w_inf
     known_inf = sum(inf for inf, _, _ in workers.values())
     if known_inf > g_inf:
         return False, g_inf
     unaccounted = g_inf - known_inf
-    marked = wid in markers or (GLOBAL_DRAIN_TARGET in markers and glob_dr)
     return (top_dr and marked and unaccounted == 0), unaccounted
 
 
