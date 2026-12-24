@@ -296,7 +296,7 @@ _SHELL_LEAD_KEYWORDS = frozenset({"!", "{", "if", "then", "elif", "else", "do", 
 _SHELL_ASSIGN_RE, _STANDALONE_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*="), re.compile(r"^CODE_MOWER_STANDALONE_[A-Z0-9_]*=")
 _ARRAY_LHS_RE = re.compile(r"(?:^|[ \t])[A-Za-z_][A-Za-z0-9_]*\+?=\Z")
 _ANSIC_ESCAPES = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
-_ANSIC_ESC_RE = re.compile(r"""\\(?:([abefnrtv\\'"?E])|x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8})|([0-7]{1,3}))""")
+_ANSIC_ESC_RE = re.compile(r"""\\(?:([abefnrtv\\'"?E])|x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8})|([0-7]{1,3})|c(.))""", re.DOTALL)
 _STDIN_OVERRIDE_OPS = frozenset({"<", "<<", "<<-", "<&", "<>"})
 _REDIR_OPS = ("<<<", "<<-", "&>>", "<<", "<>", "<&", "&>", ">>", ">&", "<", ">")
 _PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?\Z")
@@ -354,9 +354,11 @@ def _decode_ansic_body(body: str) -> str:
             return _ANSIC_ESCAPES[s]
         if (o := m.group(5)) is not None:
             return chr(int(o, 8) & 0xFF)
+        if (c := m.group(6)) is not None:
+            return "\x7f" if c == "?" else chr(ord(c) & 0x1F)
         val = int(m.group(2) or m.group(3) or m.group(4), 16)
         return chr(val) if (val <= 0x10FFFF and not (0xD800 <= val <= 0xDFFF)) else m.group(0)
-    return _ANSIC_ESC_RE.sub(_rep, body)
+    return _ANSIC_ESC_RE.sub(_rep, body).split("\x00", 1)[0]
 
 
 def _scan_segment(seg: str) -> list[tuple[str, str, int]]:
@@ -429,6 +431,17 @@ def _parse_fd_num(tok: str | None) -> int | None:
     return None
 
 
+def _fd_path_num(target: str | None) -> int | None:
+    if not target:
+        return None
+    if (std := {"/dev/stdin": 0, "/dev/stdout": 1, "/dev/stderr": 2}.get(target)) is not None:
+        return std
+    for prefix in ("/dev/fd/", "/proc/self/fd/"):
+        if target.startswith(prefix):
+            return _parse_fd_num(target[len(prefix) :])
+    return None
+
+
 def _strip_redirections_and_stdin(scanned: Sequence[tuple[str, str, int]]) -> tuple[list[str], tuple[str, Any]]:
     words: list[str] = []
     fd_map: dict[int, tuple[str, Any]] = {0: ("pipe", None)}
@@ -459,6 +472,8 @@ def _strip_redirections_and_stdin(scanned: Sequence[tuple[str, str, int]]) -> tu
                         fd_map[1] = fd_map[2] = ("other", None)
                     else:
                         fd_map[fd] = ("other", None)
+                elif op in {"<", "<>"} and (src_fd := _fd_path_num(target)) is not None:
+                    fd_map[fd] = fd_map.get(src_fd, ("other", None))
                 else:
                     fd_map[fd] = ("other", None)
             i = op_idx + (2 if target is not None else 1)
