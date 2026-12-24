@@ -130,12 +130,16 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
                 return orig_get_pr(r, n)
             with mock.patch.object(store, "upsert_repo_policy", side_effect=GateStateStoreError("busy")), mock.patch.object(cli, "get_pull_request", side_effect=_fail_recheck):
                 res_recheck = rec_recheck.reconcile_pr(REPO, 9)
-            self.assertFalse(worker_api._can_publish_verdict(rec_recheck, REPO))
+            self.assertEqual((REPO in rec_recheck._repo_policies, store.get_repo_policy(REPO)["updated_by"]), (False, v1_actor))
             rec_mid_unpersisted = Reconciler(cli, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=3600.0)
             rec_mid_unpersisted._owner_logins = ("repo-owner",)
             with mock.patch.object(store, "upsert_repo_policy", side_effect=GateStateStoreError("busy")), mock.patch.object(cli, "list_pull_reviews", side_effect=GitHubAPIError(503, "GET", "/reviews", "down")):
                 res_mid_unpersisted = rec_mid_unpersisted.reconcile_pr(REPO, 9)
             self.assertEqual((res_recheck.status, res_recheck.publish_result, res_mid_unpersisted.status, res_mid_unpersisted.publish_result, server.posted_statuses), ("error", None, "error", None, []))
+            # Once SQLite recovers, the next resolve retries and persists v2.
+            retried = rec_recheck._resolve_repo_policy(REPO, default_branch="main", repo_private=True)
+            assert retried is not None
+            self.assertEqual((retried.gate_publisher, REPO in rec_recheck._repo_policies, store.get_repo_policy(REPO)["updated_by"]), ("actions", True, v2_actor))
             server.content_calls.clear()
             server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_WITH_FINDINGS, sha=BLOB_1)
             store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_GH_ACTIONS), updated_by=v1_actor, now=server.clock())

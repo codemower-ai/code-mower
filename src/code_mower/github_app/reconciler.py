@@ -3597,9 +3597,10 @@ class Reconciler:
                     try:
                         saved = self._state_store.upsert_repo_policy(slug, projection, updated_by=actor, now=now_ts, preserve_pinned=True)
                         self._dirty_store_policy_repos.discard(slug)
-                    except GateStateStoreCorruptError: return policy_parity.RepoPolicy(policy_error="repo_policy_invalid")  # noqa: E701
-                    except (GateStateStoreError, sqlite3.Error): saved = None  # noqa: E701
-                    if saved is not None and not self._auto_read_actor_tag(saved.get("updated_by"))[0]:
+                    except (GateStateStoreError, sqlite3.Error) as exc:
+                        if isinstance(exc, GateStateStoreCorruptError): return policy_parity.RepoPolicy(policy_error="repo_policy_invalid")  # noqa: E701
+                        self._drop_mem_policy_locked(slug); return policy  # noqa: E702
+                    if not self._auto_read_actor_tag(saved.get("updated_by"))[0]:
                         synced = policy_parity.parse_repo_policy_projection(saved["policy"])
                         if synced.policy_error is not None: return synced  # noqa: E701
                         self._drop_mem_policy_locked(slug); self._repo_policies[slug] = synced; self._pinned_policy_repos.add(slug)  # noqa: E702
