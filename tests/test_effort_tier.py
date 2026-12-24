@@ -76,11 +76,16 @@ class EffortTierTests(unittest.TestCase):
             _raw("100644", "100644", "M", "docs/guide.md"),
             _raw("000000", "100644", "A", "tests/test_new.py"),
             _raw("100644", "100644", "M", "web/app.spec.tsx"),
+            _raw("000000", "100644", "A", "pkg/foo_test.go"),
             _raw("100644", "100644", "M", "README.md") + _raw("000000", "100644", "A", "pkg/mod_test.py"),
         ):
             self.assertEqual(effort_tier.classify_diff_effort_tier(raw), "low")
         for raw in (
             _raw("100644", "100644", "M", "src/app.py"),
+            _raw("100644", "100644", "M", "pkg/app.spec.py"),
+            _raw("100644", "100644", "M", "pkg/app.test.go"),
+            _raw("000000", "100644", "A", "pkg/foo_TEST.go"),
+            _raw("000000", "100644", "A", "tests/test_schema.sql"),
             _raw("000000", "100644", "A", "tests/.hidden/test_x.py"),
             _raw("100644", "000000", "D", "tests/test_old.py"),
         ):
@@ -136,9 +141,11 @@ class EffortTierTests(unittest.TestCase):
                 self.assertEqual(effort_tier.resolve_effort_for_git_diff(repo, base_sha, docs_sha, None, configured_effort="auto"), "low")
                 with mock.patch.object(effort_tier, "_default_git_text", side_effect=_rec_git):
                     self.assertEqual(effort_tier.resolve_trusted_effort_for_git_diff(repo, "trusted-base", docs_sha, lambda rp, a: _git(rp, *a)), "low")
-            self.assertTrue(len(seen_git_args) >= 3 and all(a and a[0] == "--no-replace-objects" for a in seen_git_args))
-            self.assertEqual(seen_git_args[0][1:4], ["rev-parse", "--verify", "--quiet"])
-            self.assertTrue(all(base_sha in " ".join(a) and "trusted-base" not in " ".join(a) for a in seen_git_args[1:]))
+            self.assertTrue(len(seen_git_args) >= 2 and all(a and a[0] == "--no-replace-objects" for a in seen_git_args))
+            self.assertTrue(all(base_sha in " ".join(a) and "trusted-base" not in " ".join(a) for a in seen_git_args))
+            _git(repo, "tag", "trusted-base", docs_sha)
+            self.assertEqual(effort_tier.resolve_trusted_effort_for_git_diff(repo, "trusted-base", docs_sha), "high")
+            self.assertEqual(effort_tier.resolve_effort_for_git_diff(repo, "trusted-base", docs_sha, None, configured_effort="auto"), "high")
             self.assertEqual(effort_tier.resolve_trusted_effort_for_git_diff(repo, "nonexistent", docs_sha), "high")
             with mock.patch.object(effort_tier, "_default_git_text", side_effect=OSError("git fail")):
                 self.assertEqual(effort_tier.resolve_trusted_effort_for_git_diff(repo, base_sha, docs_sha), "high")

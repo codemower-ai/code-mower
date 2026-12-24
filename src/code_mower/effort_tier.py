@@ -21,7 +21,8 @@ HIGH_RISK_PATH_PATTERNS: tuple[str, ...] = (
     "auth/", "security/", "migrations/", ".github/workflows/",
     ".code-mower/", "code-mower.yml", "CODEOWNERS", "gate/", "src/code_mower/", "tools/",
 )
-_TEST_CODE_EXTS: tuple[str, ...] = (".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs")
+_JS_TEST_EXTS: tuple[str, ...] = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")
+_TEST_CODE_EXTS: tuple[str, ...] = (".py", ".go", ".rs", *_JS_TEST_EXTS)
 _REGULAR_MODES = frozenset({"100644", "100755"})
 _GIT_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 _GIT_OID_RE = re.compile(r"^[0-9a-f]{4,64}$")
@@ -50,11 +51,12 @@ def is_test_only_path(path: str) -> bool:
     if not isinstance(path, str) or not path or path != path.strip() or "\\" in path or any(ord(c) < 32 or ord(c) == 127 for c in path): return False  # noqa: E701
     parts = path.split("/")
     if any(p in {"", ".", ".."} or p.startswith(".") for p in parts): return False  # noqa: E701
-    name_cf = parts[-1].casefold()
+    name = parts[-1]
     if len(parts) >= 2 and parts[0] == "tests":
-        return any(name_cf.endswith(ext) and len(name_cf) > len(ext) for ext in _TEST_CODE_EXTS)
-    if (name_cf.startswith("test_") and name_cf.endswith(".py") and len(name_cf) > 8) or (name_cf.endswith("_test.py") and len(name_cf) > 8): return True  # noqa: E701
-    return any(name_cf.endswith(f".{tag}{ext}") and len(name_cf) > len(tag) + len(ext) + 1 for tag in ("test", "spec") for ext in _TEST_CODE_EXTS)
+        return any(name.endswith(ext) and len(name) > len(ext) for ext in _TEST_CODE_EXTS)
+    if (name.startswith("test_") and name.endswith(".py") and len(name) > 8) or (name.endswith("_test.py") and len(name) > 8): return True  # noqa: E701
+    if name.endswith("_test.go") and len(name) > 8: return True  # noqa: E701
+    return any(name.endswith(f".{tag}{ext}") and len(name) > len(tag) + len(ext) + 1 for tag in ("test", "spec") for ext in _JS_TEST_EXTS)
 
 
 def _extract_rule_patterns(path_profile_rules: Sequence[Any] | Mapping[str, str] | None) -> tuple[str, ...]:
@@ -143,18 +145,22 @@ def _default_git_text(repo_root: Path, args: Sequence[str]) -> str:
     return proc.stdout
 
 
+def _resolve_unambiguous_commit(repo_root: Path | str, ref: str, *, env: Mapping[str, str]) -> str | None:
+    if not isinstance(ref, str) or not (clean := ref.strip()) or clean != ref or clean.startswith("-"): return None  # noqa: E701
+    proc = subprocess.run(["git", "-C", str(repo_root), "--no-replace-objects", "-c", "core.warnAmbiguousRefs=true", "rev-parse", "--verify", "--end-of-options", f"{clean}^{{commit}}"], capture_output=True, text=True, check=False, timeout=30, stdin=subprocess.DEVNULL, env=env)
+    sha = str(proc.stdout or "").strip().lower()
+    return sha if proc.returncode == 0 and not proc.stderr and _GIT_SHA40_RE.fullmatch(sha) else None
+
+
 def resolve_effort_for_git_diff(repo_root: Path | str, trusted_ref: str, head_ref: str, run_git: Any = None, *, configured_effort: str | None, protected_paths: Sequence[str] = (), path_profile_rules: Sequence[Any] | Mapping[str, str] | None = ()) -> str | None:
     """Resolve effective effort tier for a git diff, failing closed to `high` on git errors."""
     parsed = parse_audit_effort(configured_effort, field_name="effort")
     if parsed is None or parsed in EFFORT_TIERS: return parsed  # noqa: E701
-    if not isinstance(trusted_ref, str) or not isinstance(head_ref, str) or not (base_clean := trusted_ref.strip()) or not (head_clean := head_ref.strip()) or base_clean != trusted_ref or head_clean != head_ref or base_clean.startswith("-") or head_clean.startswith("-"): return "high"  # noqa: E701
     env = _clean_git_env()
     try:
-        _git = lambda args: subprocess.run(["git", "-C", str(repo_root), "--no-replace-objects", *args], capture_output=True, text=True, check=False, timeout=30, stdin=subprocess.DEVNULL, env=env)  # noqa: E731
-        b_res, h_res = _git(["rev-parse", "--verify", "--quiet", f"{base_clean}^{{commit}}"]), _git(["rev-parse", "--verify", "--quiet", f"{head_clean}^{{commit}}"])
-        b_sha, h_sha = str(b_res.stdout or "").strip().lower(), str(h_res.stdout or "").strip().lower()
-        if b_res.returncode != 0 or h_res.returncode != 0 or not _GIT_SHA40_RE.fullmatch(b_sha) or not _GIT_SHA40_RE.fullmatch(h_sha): return "high"  # noqa: E701
-        mb_res = _git(["merge-base", "--all", b_sha, h_sha])
+        b_sha, h_sha = _resolve_unambiguous_commit(repo_root, trusted_ref, env=env), _resolve_unambiguous_commit(repo_root, head_ref, env=env)
+        if b_sha is None or h_sha is None: return "high"  # noqa: E701
+        mb_res = subprocess.run(["git", "-C", str(repo_root), "--no-replace-objects", "merge-base", "--all", b_sha, h_sha], capture_output=True, text=True, check=False, timeout=30, stdin=subprocess.DEVNULL, env=env)
         mb_lines = [ln.strip().lower() for ln in str(mb_res.stdout or "").splitlines() if ln.strip()]
         if mb_res.returncode != 0 or len(mb_lines) != 1 or not _GIT_SHA40_RE.fullmatch(mb_lines[0]): return "high"  # noqa: E701
         raw_diff = _read_bounded_git_bytes(repo_root, ["--no-replace-objects", "diff", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", "--no-renames", "--no-abbrev", "--raw", "-z", mb_lines[0], h_sha, "--"], env=env)
@@ -167,10 +173,9 @@ def resolve_trusted_effort_for_git_diff(local_repo: Path | str, trusted_ref: str
     """Resolve effective effort tier from trusted base repo config (`None` when unconfigured)."""
     cm_config = _import_config()
     try:
-        if not isinstance(trusted_ref, str) or not (ref_clean := trusted_ref.strip()) or ref_clean != trusted_ref or ref_clean.startswith("-"): return "high"  # noqa: E701
+        pinned_base = _resolve_unambiguous_commit(local_repo, trusted_ref, env=_clean_git_env())
+        if pinned_base is None: return "high"  # noqa: E701
         safe_git = lambda rp, args: _default_git_text(rp, ["--no-replace-objects", *args])  # noqa: E731
-        pinned_base = str(safe_git(Path(local_repo), ["rev-parse", "--verify", "--quiet", f"{ref_clean}^{{commit}}"]) or "").strip().lower()
-        if not _GIT_SHA40_RE.fullmatch(pinned_base): return "high"  # noqa: E701
         cfg, _ = cm_config.read_trusted_repo_config(Path(local_repo), pinned_base, safe_git)
         if cfg is None or (configured := cm_config.configured_audit_effort(cfg)) is None: return None  # noqa: E701
         prot, raw_audit = cm_config.protected_paths_from_config(cfg), cfg.get("audit")
