@@ -723,3 +723,12 @@ class GateStateStore:
                 conn.execute("UPDATE steward_ci_comment_claims SET comment_id=COALESCE(?, comment_id), expires_at=0, last_written_at=MAX(last_written_at, ?) WHERE repo=? AND pr_number=? AND claim_token=?", (cid, ts, slug, num, claim_token))
             else:
                 conn.execute("UPDATE steward_ci_comment_claims SET comment_id=COALESCE(?, comment_id), expires_at=0 WHERE repo=? AND pr_number=? AND claim_token=?", (cid, slug, num, claim_token))
+
+    def record_steward_ci_observed(self, repo: str, pr_number: int, *, observed_at: float) -> None:
+        slug, num, ts = _normalize_repo(repo), _req_int("pr_number", pr_number, minimum=1), _req_float("observed_at", observed_at)
+        with self._lock, self._write_tx() as conn:
+            conn.execute(
+                "INSERT INTO steward_ci_comment_claims (repo, pr_number, claim_token, comment_id, expires_at, last_written_at) VALUES (?, ?, '', NULL, 0, ?) "
+                "ON CONFLICT(repo, pr_number) DO UPDATE SET last_written_at=MAX(last_written_at, excluded.last_written_at)",
+                (slug, num, ts),
+            )

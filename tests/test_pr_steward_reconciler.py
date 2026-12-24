@@ -157,7 +157,29 @@ class PrStewardCiCommentsTests(unittest.TestCase):
             # Deleted persisted comment (404) clears stale ID and posts fresh instead of wedging!
             srv.comments[(REPO, 999)] = []
             rec._reconcile_pr_steward_ci_comments(_snap(26, pol, comments=()), srv.prs[(REPO, 26)], repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0)
-            self.assertEqual((len(srv.posted_comments), store.get_steward_ci_comment_id(REPO, 26) != persisted_26), (2, True))
+            newest_26 = store.get_steward_ci_comment_id(REPO, 26)
+            self.assertEqual((len(srv.posted_comments), newest_26 != persisted_26), (2, True))
+            # Newer steward comment supersedes older stored ID (and unchanged comment skips redundant single-file policy reads; missing live privacy fails closed)!
+            older_cm = {"id": (newest_26 or 0) - 1, "body": f"stale\n{steward.STEWARD_CI_COMMENT_MARKER}", "issue_url": f"https://api.github.com/repos/{REPO}/issues/26", "user": {"login": "code-mower-app[bot]", "type": "Bot"}}
+            srv.comments[(REPO, 26)].insert(0, older_cm)
+            tok_sup, _ = store.claim_steward_ci_comment(REPO, 26, now=srv.clock())
+            store.finish_steward_ci_comment(REPO, 26, tok_sup or "", comment_id=older_cm["id"])
+            rec._reconcile_pr_steward_ci_comments(_snap(26, pol, check_runs=lint_fail, comments=tuple(srv.comments[(REPO, 26)])), srv.prs[(REPO, 26)], repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0)
+            self.assertEqual((store.get_steward_ci_comment_id(REPO, 26), srv.patched_comments[-1][0]), (newest_26, newest_26))
+            cli_cfg, cfg_reads = _make_client(srv), []
+            cli_cfg._allow_single_file_config_read = True
+            cli_cfg.get_default_branch_config_text = lambda *a, **k: (cfg_reads.append(k.get("repo_private")), "steward:\n  surface_ci_failures: true\n")[1]  # type: ignore[method-assign]
+            rec_cfg = Reconciler(cli_cfg, clock=srv.clock, repo_policies={}, state_store=store)
+            srv.prs[(REPO, 26)]["base"]["repo"]["private"] = False
+            rec_cfg._reconcile_pr_steward_ci_comments(_snap(26, pol, check_runs=lint_fail, comments=tuple(srv.comments[(REPO, 26)])), srv.prs[(REPO, 26)], repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0)
+            srv.prs[(REPO, 26)]["base"]["repo"].pop("private", None)
+            rec_cfg._reconcile_pr_steward_ci_comments(_snap(26, pol, check_runs=hk_pass, comments=tuple(srv.comments[(REPO, 26)]), verified_non_housekeeping_workflows={77: 555}), srv.prs[(REPO, 26)], repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0)
+            self.assertEqual(cfg_reads, [])  # Unchanged comment skipped read (with private=False) AND missing live private failed closed!
+            # Newer green snapshot with no prior comment blocks an older stale failure snapshot from posting!
+            srv.setup_pr(27, head_sha=SHA_A)
+            rec._reconcile_pr_steward_ci_comments(_snap(27, pol, check_runs=hk_pass, comments=(), verified_non_housekeeping_workflows={77: 555}), srv.prs[(REPO, 27)], repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0, snapshot_started_at=srv.clock())
+            rec._reconcile_pr_steward_ci_comments(_snap(27, pol, comments=()), srv.prs[(REPO, 27)], repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0, snapshot_started_at=srv.clock() - 5.0)
+            self.assertEqual(len(srv.posted_comments), 2)
 
 
 if __name__ == "__main__":

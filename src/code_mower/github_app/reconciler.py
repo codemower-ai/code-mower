@@ -3759,11 +3759,9 @@ class Reconciler:
             return
         slug, pr_number, head_sha = snapshot.repo, snapshot.pr_number, snapshot.head_sha.lower()
         snap_branch_tag = self._branch_tag(snapshot.default_branch) if snapshot.default_branch else ""
-        snap_base_repo = confirmed_pr["base"].get("repo") if isinstance(confirmed_pr.get("base"), Mapping) else None
-        snap_priv = snap_base_repo.get("private") if isinstance(snap_base_repo, Mapping) and isinstance(snap_base_repo.get("private"), bool) else None
 
         def _policy_current(expected_branch_tag: str = "", *, live_def: str = "", live_private: bool | None = None) -> bool:
-            tag, eff_priv = (expected_branch_tag or snap_branch_tag), (live_private if live_private is not None else snap_priv)
+            tag = expected_branch_tag or snap_branch_tag
             if self._client.token_provider.is_halted_for(repo=slug):
                 return False
             with self._policy_lock:
@@ -3774,23 +3772,30 @@ class Reconciler:
                     if cur.policy_error is not None or cur != policy:
                         return False
                     if slug not in self._pinned_policy_repos:
-                        if not self._auto_read_privacy_ok(eff_priv) or self._is_auto_read_expired(self._policy_cached_at.get(slug)):
+                        if not isinstance(live_private, bool) or not self._auto_read_privacy_ok(live_private) or self._is_auto_read_expired(self._policy_cached_at.get(slug)):
                             return False
                         if tag and self._policy_branches.get(slug) != tag:
                             return False
                     return True
-            if self._is_policy_auto_read_enabled() or not getattr(self._client, "allow_single_file_config_read", False):
+            if self._is_policy_auto_read_enabled() or not getattr(self._client, "allow_single_file_config_read", False) or not isinstance(live_private, bool):
                 return False
             branch_arg = live_def or str(snapshot.default_branch or "").strip()
             if not branch_arg:
                 return False
             try:
-                cfg_text = self._client.get_default_branch_config_text(slug, branch_arg, repo_private=eff_priv, halt_on_unauthorized=False, allow_retry=False)
+                cfg_text = self._client.get_default_branch_config_text(slug, branch_arg, repo_private=live_private, halt_on_unauthorized=False, allow_retry=False)
                 live_pol = policy_parity.parse_repo_policy_text(cfg_text)
             except _FATAL_AUTH_ERRORS:
                 raise
             except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, ValueError, UnicodeError):
                 return False
+            if self._client.token_provider.is_halted_for(repo=slug):
+                return False
+            with self._policy_lock:
+                if self._policy_generations.get(slug, 0) != snapshot_policy_gen:
+                    return False
+                if (cur_after := self._repo_policies.get(slug)) is not None and (cur_after.policy_error is not None or cur_after != policy):
+                    return False
             return live_pol.policy_error is None and live_pol == policy
 
         def _is_fork(pr_obj: Mapping[str, Any]) -> bool:
@@ -3798,7 +3803,7 @@ class Reconciler:
             return not isinstance(hr, Mapping) or str(hr.get("full_name") or "").strip().lower() != slug or (snapshot.repo_id is not None and type(hr.get("id")) is int and hr["id"] != snapshot.repo_id)
 
         bot = (snapshot.app_bot_login or self._client.status_creator_login or "").strip().lower()
-        if not bot or _is_fork(confirmed_pr) or confirmed_pr.get("draft") is not False or not _policy_current():
+        if not bot or _is_fork(confirmed_pr) or confirmed_pr.get("draft") is not False:
             return
         failing, pending_ci, passing_ci = self._summarize_snapshot_ci_for_steward(snapshot)
 
@@ -3845,18 +3850,22 @@ class Reconciler:
                 has_persisted_cid = self._state_store.get_steward_ci_comment_id(slug, pr_number) is not None
             except (GateStateStoreError, sqlite3.Error):
                 has_persisted_cid = False
+        snap_ts = self._clock() if snapshot_started_at is None else snapshot_started_at
         if failing:
             target_body = steward.format_steward_ci_comment(pr_number=pr_number, head_sha=head_sha, failing_checks=failing, builder_mention=_resolve_mention(), resolved=False)
         elif not pending_ci and passing_ci and (existing is not None or has_persisted_cid):
             target_body = steward.format_steward_ci_comment(pr_number=pr_number, head_sha=head_sha, failing_checks=(), resolved=True)
         else:
+            if not failing and not pending_ci and passing_ci and self._state_store is not None:
+                try:
+                    self._state_store.record_steward_ci_observed(slug, pr_number, observed_at=snap_ts)
+                except (GateStateStoreError, sqlite3.Error):
+                    pass
             return
         if existing is not None and existing[1] == target_body:
             return
 
         def _live_head_current() -> bool:
-            if not _policy_current():
-                return False
             try:
                 cur_pr = self._client.get_pull_request(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)
             except _FATAL_AUTH_ERRORS:
@@ -3881,7 +3890,6 @@ class Reconciler:
             )
 
         key, claimed_local, claim_tok, created_cid, clear_cid, wrote_comment = (slug, pr_number), False, None, None, False, False
-        snap_ts = self._clock() if snapshot_started_at is None else snapshot_started_at
         with self._steward_comment_lock:
             if key not in self._steward_comment_inflight:
                 self._steward_comment_inflight.add(key)
@@ -3901,7 +3909,12 @@ class Reconciler:
             if not _claim_live():
                 return
             live_existing: tuple[int, str] | None = None
-            if persisted_cid is not None:
+            try:
+                live_existing = _find_steward_comment(self._client.list_issue_comments(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False))
+            except GitHubAPIError:
+                if persisted_cid is None:
+                    raise
+            if live_existing is None and persisted_cid is not None:
                 try:
                     cm = self._client.get_issue_comment(slug, persisted_cid, halt_on_unauthorized=False, allow_retry=False)
                 except GitHubAPIError as exc:
@@ -3912,8 +3925,6 @@ class Reconciler:
                 live_existing = _find_steward_comment((cm,)) if cm_ok else None
                 if live_existing is None:
                     clear_cid = True
-            if live_existing is None:
-                live_existing = _find_steward_comment(self._client.list_issue_comments(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False))
             if live_existing != existing and not (existing is None and live_existing is not None and persisted_cid is not None and live_existing[0] == persisted_cid):
                 if live_existing is not None:
                     created_cid = live_existing[0]
