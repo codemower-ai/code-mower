@@ -136,10 +136,21 @@ class _StateStoreAuditDispatcher(IdempotentAuditDispatcher):
         enqueued, job = self._store.enqueue_job(key, force_retry=force_retry)
         return DispatchReceipt(True, "queued" if enqueued else "deduped", task.task_id, result=job)
 def build_state_store_audit_dispatcher(state_store: GateStateStore, reconciler: Reconciler | None = None, trusted_lanes: Sequence[str] | None = None) -> IdempotentAuditDispatcher: return _StateStoreAuditDispatcher(state_store, reconciler, trusted_lanes)  # noqa: E701
-def _has_matching_check_run(client: Any, repo: str, payload: Mapping[str, Any], app_slug: str) -> bool:
+def _check_run_matches(run: Any, payload: Mapping[str, Any], app_slug: str) -> bool:
     out = payload.get("output") or {}
+    return isinstance(run, Mapping) and isinstance(app := run.get("app"), Mapping) and str(app.get("slug") or "").strip().lower() == app_slug and run.get("name") == payload["name"] and run.get("status") == payload["status"] and run.get("conclusion") == payload["conclusion"] and (run.get("details_url") or "") == (payload.get("details_url") or "") and isinstance(ro := run.get("output"), Mapping) and ro.get("title") == out.get("title") and ro.get("summary") == out.get("summary") and (ro.get("text") or "") == (out.get("text") or "")
+
+def _has_matching_check_run(client: Any, repo: str, payload: Mapping[str, Any], app_slug: str) -> bool:
     runs = client.list_check_runs(repo, payload["head_sha"], check_name=payload["name"], filter_mode="all") if isinstance(client, GitHubAppClient) else client.list_check_runs(repo, payload["head_sha"])
-    return any(isinstance(r, Mapping) and isinstance(app := r.get("app"), Mapping) and str(app.get("slug") or "").strip().lower() == app_slug and r.get("name") == payload["name"] and r.get("status") == payload["status"] and r.get("conclusion") == payload["conclusion"] and (r.get("details_url") or "") == (payload.get("details_url") or "") and isinstance(ro := r.get("output"), Mapping) and ro.get("title") == out.get("title") and ro.get("summary") == out.get("summary") and (ro.get("text") or "") == (out.get("text") or "") for r in runs)
+    return any(_check_run_matches(r, payload, app_slug) for r in runs)
+
+def _check_run_publication_state(client: Any, repo: str, pr_number: int, payload: Mapping[str, Any], app_slug: str) -> tuple[bool, bool]:
+    runs = list(client.list_check_runs(repo, payload["head_sha"], check_name=payload["name"], filter_mode="all") if isinstance(client, GitHubAppClient) else client.list_check_runs(repo, payload["head_sha"]))
+    pr_prefix = f"PR #{pr_number} "
+    pr_runs = [(idx, r) for idx, r in enumerate(runs) if isinstance(r, Mapping) and isinstance(app := r.get("app"), Mapping) and str(app.get("slug") or "").strip().lower() == app_slug and r.get("name") == payload["name"] and isinstance(ro := r.get("output"), Mapping) and str(ro.get("title") or "").startswith(pr_prefix)]
+    if not any(_check_run_matches(r, payload, app_slug) for _, r in pr_runs): return False, True  # noqa: E701
+    latest = max(pr_runs, key=lambda pair: (str(pair[1].get("completed_at") or pair[1].get("started_at") or ""), pair[1].get("id") if type(pair[1].get("id")) is int else 0, pair[0]))[1]
+    return True, _check_run_matches(latest, payload, app_slug)
 def blocked_findings_comment_marker(lane: str) -> str:
     if not isinstance(lane, str) or _BLOCKED_FINDINGS_LANE_RE.fullmatch(lane) is None:
         raise ValueError(f"invalid blocked findings comment lane: {lane!r}")
@@ -246,7 +257,6 @@ def sync_blocked_findings_pr_comment(reconciler: Reconciler, verdict: AuditVerdi
             if (verdict.verdict == "pass" and existing is None) or not _is_current_pr_head(reconciler, verdict) or _is_superseded_comment_sync(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane, seq) or not _include_structured_findings_enabled(reconciler, verdict.repo, include_structured_findings): return False  # noqa: E701
             if existing is not None:
                 comment_id, existing_body = existing
-                if verdict.verdict == "blocked" and f"All blocking findings resolved on {verdict.head_sha}." in existing_body: return False  # noqa: E701
                 if existing_body == body: return True  # noqa: E701
                 if not callable(update_fn := getattr(client, "update_managed_issue_comment", None)):
                     _LOGGER.warning("Blocked findings PR comment mirror skipped for %s#%d lane=%s verdict=%s (missing_update_callback)", verdict.repo, verdict.pr_number, verdict.lane, verdict.verdict)
@@ -277,14 +287,14 @@ def make_verdict_callback(reconciler: Reconciler, *, include_structured_findings
             if reconciler.client.profile.name == "shadow" or reconciler.repo_publish_mode(verdict.repo) != "active" or reconciler._effective_publish_context(verdict.repo, reconciler.publish_context_for_repo(verdict.repo), reconciler.get_repo_policy(verdict.repo)) != "code-mower/gate": raise _ShadowModeBlockedError("shadow_mode_blocked")  # noqa: E701
             raise RuntimeError("audit check-run publication requires active_pr_ops with allow_checks_write and trusted app_slug")
         payload, app_slug = verdict.to_check_run_payload(), (getattr(reconciler.client.token_provider.config, "app_slug", None) or "").strip().lower()
-        try: exists = _has_matching_check_run(reconciler.client, verdict.repo, payload, app_slug)  # noqa: E701
+        try: exists, should_sync = _check_run_publication_state(reconciler.client, verdict.repo, verdict.pr_number, payload, app_slug)  # noqa: E701
         except Exception as exc: raise _PrePublishLookupError(str(exc)) from exc  # noqa: E701
         if not exists: reconciler.client.create_audit_check_run(verdict.repo, **payload)  # noqa: E701
-        pub_seq = _alloc_comment_sync_seq() if not exists else None
+        pub_seq = _alloc_comment_sync_seq() if should_sync else None
         reconciler.invalidate_poll_freshness(verdict.repo, verdict.pr_number)
         try: reconciler.dispatcher.dispatch(ReconciliationTask.create(repo=verdict.repo, pr_number=verdict.pr_number, head_sha=verdict.head_sha, source="webhook", lane=verdict.lane, action="audit_verdict"))  # noqa: E701
         except Exception: pass  # noqa: E701
-        if exists or pub_seq is None:
+        if not should_sync or pub_seq is None:
             return {"pr_comment_synced": False}
         if isinstance(pending := getattr(_DEFER_PR_COMMENT_SYNC, "pending", None), list):
             pending.append((reconciler, verdict, payload, include_structured_findings, pub_seq))
