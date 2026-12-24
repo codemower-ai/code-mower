@@ -1050,6 +1050,8 @@ class DoctorFleetTests(unittest.TestCase):
             "cat <<'EOF' | bash /dev/stdin\ncode-mower codex-audit --pr 1\nEOF",
             "cat /dev/fd/3 3<<'EOF' | bash\ncode-mower codex-audit --pr 1\nEOF",
             "cat - <<'EOF' | bash\ncode-mower codex-audit --pr 1\nEOF",
+            "cat <<'EOF' &>/dev/stdout | bash\ncode-mower codex-audit --pr 1\nEOF",
+            "cat <<'EOF' &>>/dev/fd/1 | bash\ncode-mower codex-audit --pr 1\nEOF",
         ):
             self.assertTrue(doctor_fleet._workflow_has_cm_invocation(_wf(positive)), positive)
         for negative in (
@@ -1136,6 +1138,10 @@ class DoctorFleetTests(unittest.TestCase):
             "bash /dev/fd/3 <<< 'code-mower codex-audit --pr 1'",
             "bash -- - <<< 'code-mower codex-audit --pr 1'",
             "cat file.txt <<'EOF' | bash\ncode-mower codex-audit --pr 1\nEOF",
+            "bash -D <<< 'code-mower codex-audit --pr 1'",
+            "bash --dump-strings <<< 'code-mower codex-audit --pr 1'",
+            "bash --version <<< 'code-mower codex-audit --pr 1'",
+            "bash --help -c 'code-mower codex-audit --pr 1'",
         ):
             self.assertFalse(doctor_fleet._workflow_has_cm_invocation(_wf(negative)), negative)
         t0 = time.monotonic()

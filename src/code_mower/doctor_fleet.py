@@ -454,7 +454,8 @@ def _strip_redirections_and_fds(scanned: Sequence[tuple[str, str, int]]) -> tupl
             op, _, op_pos = scanned[op_idx]
             target = scanned[op_idx + 1][0] if (op_idx + 1 < n and scanned[op_idx + 1][1] != "op") else None
             if op in {"&>", "&>>"} and not is_fd:
-                fd_map[1] = fd_map[2] = ("other", None)
+                dst = fd_map[src_fd] if ((src_fd := _fd_path_num(target)) is not None and fd_map.get(src_fd) in {("stdout", None), ("stderr", None)}) else ("other", None)
+                fd_map[1] = fd_map[2] = dst
             elif (fd := _parse_fd_num(tok) if is_fd else (0 if (op == "<<<" or op in _STDIN_OVERRIDE_OPS) else 1)) is not None:
                 if op == "<<<":
                     fd_map[fd] = ("herestring", target)
@@ -469,7 +470,8 @@ def _strip_redirections_and_fds(scanned: Sequence[tuple[str, str, int]]) -> tupl
                             fd_map[src_fd] = ("other", None)
                         fd_map[fd] = src_val
                     elif not is_fd and op == ">&" and target != "-":
-                        fd_map[1] = fd_map[2] = ("other", None)
+                        dst = fd_map[src_fd] if ((src_fd := _fd_path_num(target)) is not None and fd_map.get(src_fd) in {("stdout", None), ("stderr", None)}) else ("other", None)
+                        fd_map[1] = fd_map[2] = dst
                     else:
                         fd_map[fd] = ("other", None)
                 elif op in {"<", "<>"} and (src_fd := _fd_path_num(target)) is not None:
@@ -486,14 +488,16 @@ def _strip_redirections_and_fds(scanned: Sequence[tuple[str, str, int]]) -> tupl
 
 
 def _parse_shell_opts(toks: Sequence[str], idx: int) -> tuple[int, bool, bool, bool]:
-    base, j, n, saw_c, saw_s, noexec = _tok_basename(toks[idx]), idx + 1, len(toks), False, False, False
+    base, j, n, saw_c, saw_s, noexec, non_exec = _tok_basename(toks[idx]), idx + 1, len(toks), False, False, False, False
     while j < n and toks[j].startswith(("-", "+")):
         opt = toks[j]
         if opt in {"--", "-"}:
-            return j + 1, saw_c, saw_s, noexec
+            return j + 1, saw_c, saw_s, noexec or non_exec
         if opt.startswith("--"):
             if base == "bash" and opt == "--noexec":
                 noexec = True
+            elif base == "bash" and opt in {"--dump-strings", "--dump-po-strings", "--version", "--help"}:
+                non_exec = True
             j += 2 if (base == "bash" and opt in {"--rcfile", "--init-file"}) else 1
             continue
         enabling, arg_pos = opt.startswith("-"), j + 1
@@ -501,6 +505,7 @@ def _parse_shell_opts(toks: Sequence[str], idx: int) -> tuple[int, bool, bool, b
             if enabling and c == "c": saw_c = True  # noqa: E701
             elif enabling and c == "s": saw_s = True  # noqa: E701
             elif c == "n": noexec = enabling  # noqa: E701
+            elif enabling and c == "D" and base == "bash": non_exec = True  # noqa: E701
             elif c == "o":
                 if arg_pos < n and toks[arg_pos].lower().replace("_", "") == "noexec":
                     noexec = enabling
@@ -508,7 +513,7 @@ def _parse_shell_opts(toks: Sequence[str], idx: int) -> tuple[int, bool, bool, b
             elif c == "O" and base == "bash":
                 arg_pos += 1
         j = arg_pos
-    return j, saw_c, saw_s, noexec
+    return j, saw_c, saw_s, noexec or non_exec
 
 
 def _shell_input_fd(toks: Sequence[str]) -> int | None:
