@@ -1,0 +1,169 @@
+"""Offline unit tests for `code_mower.worker_upgrade` and `doctor_fleet` worker_host isolation."""
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+if str(p := Path(__file__).resolve().parents[1] / "src") not in sys.path:
+    sys.path.insert(0, str(p))
+
+from code_mower import doctor_fleet, worker_drain, worker_service, worker_upgrade  # noqa: E402
+
+SECRET_TOKEN, DRAIN_TOKEN, GATE_URL = "cmw-secret-tok-999", "drain-cas-tok-777", "https://gate.example.com"
+DRAIN_ID, OTHER_DRAIN_ID = "1111222233334444", "aaaa222233334444"
+
+
+def _dres(wid: str = "*", reason: str = "r", *, drained: bool = True, in_flight: int = 0, tok: str = DRAIN_TOKEN, did: str = DRAIN_ID) -> dict[str, Any]:
+    return {"ok": True, "worker_id": wid, "draining": True, "drained": drained, "in_flight_jobs": in_flight, "reason": reason, "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": did, "drain_token": tok}
+
+
+def _host_ok(wid: str = "mac-1", ver: str = "3.1.0", url: str = GATE_URL) -> dict[str, Any]:
+    return {"ok": True, "healthy": True, "control_plane_auth_ready": True, "worker_id": wid, "control_plane_url": url, "version": ver}
+
+
+def _status_snap(workers: list[dict[str, Any]], *, draining: list[dict[str, Any]] | None = None, global_draining: bool = False) -> dict[str, Any]:
+    d_list = draining or []
+    in_flight = sum(int(w.get("in_flight_jobs", 0)) for w in workers)
+    return {"schema": worker_drain.WORKER_STATUS_SCHEMA, "draining": bool(d_list), "global_draining": global_draining, "drained": global_draining and in_flight == 0, "in_flight_jobs": in_flight, "draining_workers": d_list, "workers": workers}
+
+
+def _wrow(wid: str, ver: str, seen: float, *, stale: bool = False, status: str = "online", draining: bool = False, drained: bool = False) -> dict[str, Any]:
+    return {"worker_id": wid, "version": ver, "last_seen_at": seen, "stale": stale, "status": status, "in_flight_jobs": 0, "draining": draining, "drained": drained}
+
+
+class WorkerUpgradeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+
+    def test_preflight_validates_actual_local_service_env_url_normalization_and_auth_ready(self) -> None:
+        seen_env_file: list[Any] = []
+        with mock.patch.object(worker_service, "run_worker_service_status", side_effect=lambda **kw: (seen_env_file.append(kw.get("env_file")), _host_ok())[1]):
+            wid, err = worker_upgrade.preflight_worker_host(ssh_host=None, cp_url=f"{GATE_URL}/", token=SECRET_TOKEN, worker_id="*", target_version="3.2.0", env={}, home=self.tmp)
+        self.assertEqual((wid, err, seen_env_file), ("mac-1", None, [None]))
+
+        for bad_st, expected in (
+            ({**_host_ok(), "healthy": False, "issues": ["launchd down"]}, "launchd down"),
+            ({**_host_ok(), "control_plane_url_conflict": True}, "conflicting control_plane_url"),
+            ({k: v for k, v in _host_ok().items() if k != "control_plane_auth_ready"}, "not auth-ready"),
+            ({**_host_ok(), "control_plane_auth_ready": False}, "not auth-ready"),
+            (_host_ok(url="https://other.example.com"), "control-plane mismatch"),
+            (_host_ok(wid="mac-2"), "worker_id mismatch"),
+            (_host_ok(ver="9.0.0"), "ahead of target"),
+        ):
+            _, err_bad = worker_upgrade.preflight_worker_host(ssh_host=None, cp_url=GATE_URL, token=SECRET_TOKEN, worker_id=("mac-1" if "worker_id" in expected else "*"), target_version="3.2.0", worker_status_fn=lambda _st=bad_st, **_kw: _st)
+            self.assertIn(expected, err_bad or "")
+
+        _, err_dr = worker_upgrade.preflight_worker_host(ssh_host=None, cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="mac-1", target_version="3.2.0", worker_status_fn=lambda **_kw: _host_ok(), status_fn=lambda *_a, **_kw: _status_snap([], draining=[{"worker_id": "*", "reason": "ops", "requested_by": "alice", "requested_at": 5.0, "drain_id": OTHER_DRAIN_ID}], global_draining=True))
+        self.assertIn("already active", err_dr or "")
+        # Remote SSH workers must reject loopback control-plane URLs even with allow_insecure_localhost=True.
+        _, err_loop = worker_upgrade.preflight_worker_host(ssh_host="mac-mini.local", cp_url="http://127.0.0.1:8080", token=SECRET_TOKEN, worker_id="*", target_version="3.2.0", allow_insecure_localhost=True, worker_status_fn=lambda **_kw: _host_ok(url="http://127.0.0.1:8080"))
+        self.assertIsNotNone(err_loop)
+
+    def test_happy_path_revalidates_drain_ownership_and_rejects_pre_restart_heartbeats(self) -> None:
+        order, seen_reason, polls, now = [], [""], [0], [0.0]
+
+        def _status(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            polls[0] += 1
+            if polls[0] == 1:
+                order.append("revalidate_drain")
+                return _status_snap([_wrow("mac-1", "3.2.0", 100.0, draining=True, drained=True)], draining=[{"worker_id": "*", "reason": seen_reason[0], "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": DRAIN_ID}], global_draining=True)
+            if polls[0] == 2:
+                # Post-update baseline sample sees an in-install heartbeat at t=112.0 from the old process.
+                return _status_snap([_wrow("mac-1", "3.2.0", 112.0)])
+            if polls[0] == 3:
+                # Still at t=112.0 -> MUST NOT satisfy convergence!
+                return _status_snap([_wrow("mac-1", "3.2.0", 112.0)])
+            return _status_snap([_wrow("mac-1", "3.2.0", 120.0)])
+
+        res = worker_upgrade.upgrade_worker_safely(
+            cp_url=f"{GATE_URL}/", token=SECRET_TOKEN, target_version="3.2.0", ssh_host="mac-mini.local",
+            worker_status_fn=lambda **_kw: _host_ok(ver="3.2.0"),
+            drain_fn=lambda *_a, **kw: (order.append("drain"), seen_reason.__setitem__(0, kw["reason"]), self.assertTrue(kw["if_not_draining"]), _dres("*", kw["reason"]))[3],
+            worker_update_fn=lambda **kw: (order.append("update"), {"ok": True, "status": "updated", "host": kw["host"], "before_version": "3.2.0", "after_version": "3.2.0", "service": {"worker_id": "mac-1"}})[1],
+            resume_fn=lambda *_a, **kw: (order.append("resume"), self.assertEqual((kw["expected_drain_token"], kw["expected_reason"]), (DRAIN_TOKEN, seen_reason[0])), {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0})[2],
+            status_fn=_status, sleep=lambda s: now.__setitem__(0, now[0] + s), monotonic=lambda: now[0],
+        )
+        self.assertEqual((res["ok"], order, polls[0]), (True, ["drain", "revalidate_drain", "update", "resume"], 4))
+        for secret in (SECRET_TOKEN, DRAIN_TOKEN):
+            self.assertNotIn(secret, json.dumps(res))
+
+        # Convergence rejects nonpositive/NaN timeouts and responses arriving past deadline.
+        for bad_to in (0.0, -5.0, float("nan")):
+            with self.assertRaises(worker_drain.WorkerDrainError):
+                worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", settle_timeout=bad_to, worker_status_fn=lambda **_kw: _host_ok())
+        clk = [0.0]
+        def _slow_status(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            clk[0] += 10.0
+            return _status_snap([_wrow("mac-1", "3.2.0", 200.0)])
+        self.assertFalse(worker_upgrade.wait_worker_converged(_slow_status, GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-1", target_version="3.2.0", pre_upgrade_seen={"mac-1": 100.0}, timeout_seconds=5.0, sleep=lambda _s: None, monotonic=lambda: clk[0]))
+
+        # Failed post-restart baseline sample fails closed instead of accepting stale pre-restart heartbeats.
+        seen_r2, st_calls = [""], [0]
+        def _st_fail_post(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            st_calls[0] += 1
+            if st_calls[0] == 1:
+                return _status_snap([_wrow("mac-1", "3.2.0", 100.0, draining=True, drained=True)], draining=[{"worker_id": "*", "reason": seen_r2[0], "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": DRAIN_ID}], global_draining=True)
+            raise worker_drain.WorkerDrainError("status unreachable")
+        res_fp = worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", worker_status_fn=lambda **_kw: _host_ok(ver="3.2.0"), drain_fn=lambda *_a, **kw: (seen_r2.__setitem__(0, kw["reason"]), _dres("*", kw["reason"]))[1], worker_update_fn=lambda **_kw: {"ok": True, "status": "updated", "service": {"worker_id": "mac-1"}}, resume_fn=lambda *_a, **_kw: {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0}, status_fn=_st_fail_post)
+        self.assertEqual((res_fp["ok"], "post-restart heartbeat baseline" in res_fp["error"]), (False, True))
+
+    def test_revalidation_failure_aborts_before_update_and_cas_resume_handles_conflicts_and_interrupts(self) -> None:
+        res_lost = worker_upgrade.upgrade_worker_safely(
+            cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0",
+            worker_status_fn=lambda **_kw: _host_ok(),
+            drain_fn=lambda *_a, **kw: _dres("*", kw["reason"], did=DRAIN_ID),
+            status_fn=lambda *_a, **_kw: _status_snap([], draining=[{"worker_id": "*", "reason": "other", "requested_by": "ops", "requested_at": 2.0, "drain_id": OTHER_DRAIN_ID}], global_draining=True),
+            worker_update_fn=lambda **_kw: self.fail("must not update when drain ownership was lost"),
+            resume_fn=lambda *_a, **_kw: (_ for _ in ()).throw(worker_drain.WorkerDrainConflictError("HTTP 409", status_code=409)),
+        )
+        self.assertEqual((res_lost["ok"], res_lost["self_update"], res_lost["resume"]["conflict"]), (False, None, True))
+        self.assertIn("cleared or replaced", res_lost["error"])
+
+        res_409 = worker_upgrade.upgrade_worker_safely(
+            cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", worker_status_fn=lambda **_kw: _host_ok(),
+            drain_fn=lambda *_a, **_kw: (_ for _ in ()).throw(worker_drain.WorkerDrainConflictError("HTTP 409", status_code=409)),
+            worker_update_fn=lambda **_kw: self.fail("must not update"), resume_fn=lambda *_a, **_kw: self.fail("must not resume on 409 acquire"),
+        )
+        self.assertEqual((res_409["ok"], res_409["resume"]), (False, None))
+
+        res_tok: list[str] = []
+        res_to = worker_upgrade.upgrade_worker_safely(
+            cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", worker_status_fn=lambda **_kw: _host_ok(),
+            drain_fn=lambda *_a, **_kw: (_ for _ in ()).throw(worker_drain.WorkerDrainError(f"timed out {SECRET_TOKEN}", drain_token=DRAIN_TOKEN)),
+            worker_update_fn=lambda **_kw: self.fail("must not update"),
+            resume_fn=lambda *_a, **kw: (res_tok.append(kw["expected_drain_token"]), {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 1})[1],
+        )
+        self.assertEqual((res_to["ok"], res_tok, res_to["resume"]["ok"]), (False, [DRAIN_TOKEN], True))
+        for secret in (SECRET_TOKEN, DRAIN_TOKEN):
+            self.assertNotIn(secret, json.dumps(res_to))
+
+        int_tok: list[str] = []
+        with mock.patch.object(worker_drain, "request_worker_drain", side_effect=lambda *_a, **kw: _dres("*", kw["reason"], drained=False, in_flight=1)), mock.patch.object(worker_drain, "fetch_worker_status", side_effect=KeyboardInterrupt("sigint")), self.assertRaises(KeyboardInterrupt):
+            worker_upgrade.upgrade_worker_safely(
+                cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", worker_status_fn=lambda **_kw: _host_ok(),
+                resume_fn=lambda *_a, **kw: (int_tok.append(kw["expected_drain_token"]), {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 1})[1],
+            )
+        self.assertEqual(int_tok, [DRAIN_TOKEN])
+
+    def test_doctor_fleet_explicit_worker_host_probed_even_with_readyz_worker_pool(self) -> None:
+        probed_w: list[str | None] = []
+        rep = doctor_fleet.run_fleet_doctor(
+            fleet_repos=[], worker_host="worker-only.local", cloud_gate_url=GATE_URL, target_version="3.2.0",
+            offline=False, skip_smoke=True, rules_check_fn=lambda: ({"status": "ok"}, 0),
+            gh_api=lambda *_a, **_kw: (None, 404, None),
+            http_probe=lambda url, _t: (200, json.dumps({"schema": worker_service._CLOUD_GATE_HEALTH_SCHEMA, "status": "ok", "version": "3.2.0", "worker_pool": {"online_workers": 1, "versions": ["3.2.0"]}}), None),
+            runner_status_fn=lambda *_a, **_kw: self.fail("must not probe legacy Actions runners"),
+            worker_status_fn=lambda h, _t: (probed_w.append(h), {"ok": True, "healthy": True, "running": True, "version": "3.1.0"})[1],
+            env={}, home=self.tmp,
+        )
+        host_chks = [c for c in rep.checks if c.name == "fleet.worker_host"]
+        self.assertEqual((probed_w, len(host_chks), host_chks[0].status), (["worker-only.local"], 1, doctor_fleet.STATUS_FAIL))
+
+
+if __name__ == "__main__":
+    unittest.main()

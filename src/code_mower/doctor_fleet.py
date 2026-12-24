@@ -1653,7 +1653,7 @@ def _check_cloud_gate(cloud_gate_url: str | None, *, timeout: float, offline: bo
     if probed and gh_api is not None:
         checks.append(_check_cloud_gate_app_permissions(gh_api, app_slug=gate_app_slug, profile=readyz_profile, repos=repos, timeout=timeout, gh_host=gh_host, owner_types=owner_types))
     return checks
-def _check_worker_fleet(*, worker_pool: Mapping[str, Any] | None, worker_enabled: bool, runners_host: str | None, target_ver: str, timeout: float, offline: bool, skip_smoke: bool, worker_status_fn: WorkerProbeFn | None, worker_smoke_fn: WorkerProbeFn | None, env: Mapping[str, str], home: Path | None) -> list[DoctorCheck]:
+def _check_worker_fleet(*, worker_pool: Mapping[str, Any] | None, worker_enabled: bool, runners_host: str | None, explicit_worker_host: bool = False, target_ver: str, timeout: float, offline: bool, skip_smoke: bool, worker_status_fn: WorkerProbeFn | None, worker_smoke_fn: WorkerProbeFn | None, env: Mapping[str, str], home: Path | None) -> list[DoctorCheck]:
     remote_host = None if runners_host in {None, "local"} else runners_host
     base_home = home if home is not None else (Path(h) if (h := str(env.get("HOME") or "").strip()) else None)
     has_local_plist = bool(runners_host in {None, "local"} and base_home is not None and (base_home / worker_service.DEFAULT_PLIST_REL).is_file())
@@ -1673,6 +1673,15 @@ def _check_worker_fleet(*, worker_pool: Mapping[str, Any] | None, worker_enabled
             safe_vers = [nv if (nv := _norm_ver(v)) else "<invalid>" for v in vers]
             drifted = [sv for sv in safe_vers if sv == "<invalid>" or not _vers_equal(sv, target_ver)]
             out.append(DoctorCheck("fleet.worker_version", STATUS_FAIL, f"worker version drift vs v{target_ver}: {', '.join(drifted)}", detail={"source": "readyz", "target_version": target_ver, "versions": safe_vers, "drifted": drifted}, remediation="Run `code-mower worker self-update --apply` on the worker host.") if drifted else DoctorCheck("fleet.worker_version", STATUS_PASS, f"worker version aligned at v{target_ver}", detail={"source": "readyz", "target_version": target_ver, "versions": safe_vers}))
+        if explicit_worker_host and not (offline and remote_host is not None):
+            try:
+                st = worker_status_fn(remote_host, timeout) if worker_status_fn is not None else worker_service.run_worker_service_status(host=remote_host, env=env, home=home)
+            except (worker_service.WorkerServiceError, runners.RunnerError) as exc:
+                st = {"ok": False, "healthy": False, "error": str(exc)}
+            host_lbl, w_ver = remote_host or "local", (_norm_ver(st.get("version")) if isinstance(st.get("version"), str) else None)
+            ok_host = st.get("ok") is True and st.get("healthy") is True and st.get("running") is True and bool(w_ver and _vers_equal(w_ver, target_ver))
+            reason = st.get("error") or "; ".join(st.get("issues") or ()) or (f"worker version ({w_ver or 'unknown'}) != v{target_ver}" if not (w_ver and _vers_equal(w_ver, target_ver)) else "not running")
+            out.append(DoctorCheck("fleet.worker_host", STATUS_PASS, f"worker host {host_lbl} healthy at v{w_ver}", detail={"host": host_lbl, "version": w_ver}) if ok_host else DoctorCheck("fleet.worker_host", STATUS_FAIL, f"worker host {host_lbl} check failed: {reason}", detail={"host": host_lbl, "version": w_ver, "target_version": target_ver}, remediation="Run `code-mower worker service status` or `code-mower worker self-update --apply`."))
     elif offline and remote_host is not None:
         out.extend([DoctorCheck("fleet.worker_online", STATUS_SKIP, f"skipped remote worker host {remote_host} in --offline mode"), DoctorCheck("fleet.worker_version", STATUS_SKIP, f"skipped remote worker host {remote_host} in --offline mode")])
     else:
@@ -1701,7 +1710,7 @@ def _check_worker_fleet(*, worker_pool: Mapping[str, Any] | None, worker_enabled
             summary_txt = ", ".join(f"{k}:{v}" for k, v in lanes_map.items()) or str(sm.get("status") or "unknown")
             out.append(DoctorCheck("fleet.worker_smoke", STATUS_PASS, f"worker smoke passed ({summary_txt})", detail={"lanes": lanes_map}) if sm.get("ok") is True else DoctorCheck("fleet.worker_smoke", STATUS_FAIL, f"worker smoke failed ({summary_txt})", detail={"lanes": lanes_map}, remediation="Run `code-mower worker smoke` to diagnose failing provider lanes."))
     return out
-def run_fleet_doctor(*, fleet_repos: Sequence[str] | str | None = None, fleet_config: Path | None = None, prune_merged_branches: bool = False, runners_host: str | None = None, cloud_gate_url: str | None = None, gate_app_slug: str | None = None, target_version: str | None = None, offline: bool = False, skip_smoke: bool = False, timeout: float = DEFAULT_TIMEOUT, gh_api: GhApiFn | None = None, http_probe: HttpProbeFn | None = None, pypi_fetcher: Callable[[float], str] | None = None, rules_check_fn: RulesCheckFn | None = None, runner_status_fn: RunnerStatusFn | None = None, prune_branch_fn: PruneBranchFn | None = None, worker_status_fn: WorkerProbeFn | None = None, worker_smoke_fn: WorkerProbeFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None, cwd: Path | None = None) -> FleetReport:
+def run_fleet_doctor(*, fleet_repos: Sequence[str] | str | None = None, fleet_config: Path | None = None, prune_merged_branches: bool = False, runners_host: str | None = None, worker_host: str | None = None, cloud_gate_url: str | None = None, gate_app_slug: str | None = None, target_version: str | None = None, offline: bool = False, skip_smoke: bool = False, timeout: float = DEFAULT_TIMEOUT, gh_api: GhApiFn | None = None, http_probe: HttpProbeFn | None = None, pypi_fetcher: Callable[[float], str] | None = None, rules_check_fn: RulesCheckFn | None = None, runner_status_fn: RunnerStatusFn | None = None, prune_branch_fn: PruneBranchFn | None = None, worker_status_fn: WorkerProbeFn | None = None, worker_smoke_fn: WorkerProbeFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None, cwd: Path | None = None) -> FleetReport:
     started, eff_env, eff_http, gh_host = time.monotonic(), (os.environ if env is None else env), (_default_http_probe if http_probe is None else http_probe), runners.validate_host(str((os.environ if env is None else env).get("GH_HOST") or "github.com").strip() or "github.com")
     eff_gh, upstream_gh, eff_prune_fn = ((lambda ep, *, method="GET", timeout=DEFAULT_TIMEOUT: _default_gh_api(ep, method=method, timeout=timeout, hostname=gh_host, env=eff_env)) if gh_api is None else gh_api), ((lambda ep, *, method="GET", timeout=DEFAULT_TIMEOUT: _default_gh_api(ep, method=method, timeout=timeout, hostname="github.com", env={**eff_env, "GH_HOST": "github.com"})) if gh_api is None else gh_api), ((lambda r, b, s, t, h: _default_prune_branch(r, b, s, t, h, env=eff_env)) if prune_branch_fn is None else prune_branch_fn)
     if not math.isfinite(timeout) or timeout <= 0 or timeout > MAX_TIMEOUT or (offline and prune_merged_branches):
@@ -1712,6 +1721,7 @@ def run_fleet_doctor(*, fleet_repos: Sequence[str] | str | None = None, fleet_co
     if not repos and not explicit_empty and cfg_err is None and not prune_merged_branches and (detected := detect_repo_slug(cwd or Path.cwd())):
         repos = [detected]
     eff_runners, eff_gate = (runners_host if runners_host is not None else (str(eff_env.get("CODE_MOWER_FLEET_RUNNERS_HOST") or cfg.get("runners_host") or "").strip() or None)), (cloud_gate_url if cloud_gate_url is not None else (str(eff_env.get("CODE_MOWER_CLOUD_GATE_URL") or cfg.get("cloud_gate_url") or "").strip() or None))
+    eff_worker_host = (worker_host.strip() or None) if worker_host is not None else eff_runners
     raw_cfg_slug = cfg.get("gate_app_slug")
     eff_app_slug: Any = gate_app_slug if gate_app_slug is not None else (str(eff_env.get("CODE_MOWER_GATE_APP_SLUG") or "").strip() or (raw_cfg_slug if (raw_cfg_slug is not None and not isinstance(raw_cfg_slug, str)) else (str(raw_cfg_slug or "").strip() or DEFAULT_GATE_APP_SLUG)))
     target_ver, target_sha, target_check = _resolve_target_release(target_version=target_version, offline=offline, timeout=timeout, gh_api=upstream_gh, pypi_fetcher=pypi_fetcher)
@@ -1725,7 +1735,8 @@ def run_fleet_doctor(*, fleet_repos: Sequence[str] | str | None = None, fleet_co
         if gate_probed:
             owner_types = {res["repo"].split("/", 1)[0].lower(): str(res.get("owner_type") or "") for res in repo_results if "/" in res["repo"] and res.get("owner_type")}
             gate_checks.append(_check_cloud_gate_app_permissions(eff_gh, app_slug=eff_app_slug, profile=readyz_profile, repos=repos, timeout=timeout, gh_host=gh_host, owner_types=owner_types))
-        worker_checks = _check_worker_fleet(worker_pool=readyz_worker_pool, worker_enabled=bool(cfg.get("worker_enabled") is True), runners_host=eff_runners, target_ver=target_ver, timeout=timeout, offline=offline, skip_smoke=skip_smoke, worker_status_fn=worker_status_fn, worker_smoke_fn=worker_smoke_fn, env=eff_env, home=home)
+        has_explicit_worker = worker_host is not None and bool(worker_host.strip())
+        worker_checks = _check_worker_fleet(worker_pool=readyz_worker_pool, worker_enabled=(bool(cfg.get("worker_enabled") is True) or has_explicit_worker), runners_host=eff_worker_host, explicit_worker_host=has_explicit_worker, target_ver=target_ver, timeout=timeout, offline=offline, skip_smoke=skip_smoke, worker_status_fn=worker_status_fn, worker_smoke_fn=worker_smoke_fn, env=eff_env, home=home)
         oauth_chk = _check_claude_oauth_expiry(runners_status=runners_payload, runners_host=eff_runners, offline=offline, env=eff_env, home=home)
         checks.extend(([DoctorCheck("fleet.repos", STATUS_SKIP, f"skipped {len(repos)} repo check(s) in --offline mode")] if (offline and repos) else ([DoctorCheck("fleet.repos", STATUS_WARN, "no fleet repos configured", remediation="Pass --fleet-repos owner/repo,owner/other-repo or configure fleet.json.")] if (not repos and cfg_err is None) else [])) + [c for res in repo_results for c in res["checks"]] + _evaluate_fleet_vars(repo_results) + [rules_fut.result(), runners_chk, oauth_chk, *gate_checks, *worker_checks])
     return FleetReport(target_ver, target_sha, tuple(repos), tuple(checks), int((time.monotonic() - started) * 1000))

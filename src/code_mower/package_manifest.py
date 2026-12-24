@@ -432,6 +432,7 @@ PACKAGE_FILES = (
     ("src/code_mower/worker_drain.py", "src/code_mower/worker_drain.py", "core"),
     ("src/code_mower/app_create.py", "src/code_mower/app_create.py", "core"),
     ("src/code_mower/worker_service.py", "src/code_mower/worker_service.py", "core"),
+    ("src/code_mower/worker_upgrade.py", "src/code_mower/worker_upgrade.py", "core"),
     ("src/code_mower/self_update.py", "src/code_mower/self_update.py", "core"),
     ("src/code_mower/upgrade.py", "src/code_mower/upgrade.py", "core"),
     ("src/code_mower/code_mower_merge.py", "src/code_mower/code_mower_merge.py", "core"),
