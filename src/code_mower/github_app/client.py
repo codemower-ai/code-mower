@@ -1252,10 +1252,14 @@ class GitHubAppClient:
         self._learn_creator_login(posted, field="user")
         return posted
 
-    def update_managed_issue_comment(self, repo: str, comment_id: int, body: str, *, halt_on_forbidden: bool = True, allow_retry: bool = True, allow_rate_limit_retry: bool | None = None) -> dict[str, Any]:
+    def update_managed_issue_comment(self, repo: str, comment_id: int, body: str, *, halt_on_forbidden: bool = True, allow_retry: bool = True, allow_rate_limit_retry: bool | None = None, before_patch: Callable[[], bool] | None = None) -> dict[str, Any]:
         slug, cid = self._allowlist.assert_allowed(repo), _positive_id(comment_id)
         if _comment_mutation(body) != "publish_audit_check_run" or not (marker := _blocked_findings_marker_from_body(body)):
             raise PermissionProfileError("PATCH only permits blocked-findings managed comments")
+        pr_ops = self._profile.name == self._token_provider.config.profile.name == "active_pr_ops" and self._profile.allows_pr_ops
+        repo_active = self._repo_status_contexts is None or self._repo_status_contexts.get(slug) == GATE_STATUS_CONTEXT
+        if not pr_ops or not repo_active:
+            raise PermissionProfileError(f"PATCH requires active_pr_ops and active publish mode for {slug!r}")
         expected_bot = self.status_creator_login
         if not expected_bot:
             raise PermissionProfileError("PATCH requires known app bot login to verify comment ownership")
@@ -1266,6 +1270,8 @@ class GitHubAppClient:
         existing_marker = _blocked_findings_marker_from_body(existing.get("body") if isinstance(existing, Mapping) else None)
         if not existing or login != expected_bot or (user_type and user_type != "bot") or existing_marker != marker:
             raise PermissionProfileError("PATCH denied: target comment is not an existing app-authored comment for this lane")
+        if before_patch is not None and before_patch() is not True:
+            raise PermissionProfileError("PATCH denied: publication authorization revoked before write")
         path, tid = f"{self._repo_prefix(slug)}/issues/comments/{cid}", threading.get_ident()
         with self._status_creator_lock:
             self._active_patch_auth[tid] = (slug, cid, marker)

@@ -25,16 +25,13 @@ class _FakeGitHub:
         self.fail_comments: dict[str, tuple[int, dict[str, str], bytes]] = {}
 
     def transport(self, method: str, url: str, _hdrs: Any, body: bytes | None, _timeout: float) -> RawHttpResponse:
-        path = urlparse(url).path
-        self.calls.append((method, path))
+        path = urlparse(url).path; self.calls.append((method, path))  # noqa: E702
         if method == "POST" and path.endswith("/check-runs"):
-            self.check_runs.append(json.loads((body or b"{}").decode()))
-            return RawHttpResponse(201, {}, b'{"id": 1}')
+            self.check_runs.append(json.loads((body or b"{}").decode())); return RawHttpResponse(201, {}, b'{"id": 1}')  # noqa: E702
         if method == "GET" and "/check-runs" in path:
             matched = [{"app": {"slug": "code-mower-gate"}, **r} for r in self.check_runs if f"/commits/{r['head_sha']}/check-runs" in path]
             return RawHttpResponse(200, {}, json.dumps({"total_count": len(matched), "check_runs": matched}).encode())
-        if method == "GET" and "/pulls/" in path:
-            return RawHttpResponse(200, {}, json.dumps({"head": {"sha": self.head_sha}} if self.head_sha else {}).encode())
+        if method == "GET" and "/pulls/" in path: return RawHttpResponse(200, {}, json.dumps({"head": {"sha": self.head_sha}} if self.head_sha else {}).encode())  # noqa: E701
         if "/issues/comments/" in path:
             cid = int(path.rsplit("/", 1)[-1])
             if method in self.fail_comments: return RawHttpResponse(*self.fail_comments[method])  # noqa: E701
@@ -47,10 +44,8 @@ class _FakeGitHub:
             if method in self.fail_comments: return RawHttpResponse(*self.fail_comments[method])  # noqa: E701
             if method == "GET": return RawHttpResponse(200, {}, json.dumps(self.comments).encode())  # noqa: E701
             if method == "POST":
-                self.next_id += 1
-                item = {"id": self.next_id, "user": {"login": BOT_LOGIN, "type": "Bot"}, "body": json.loads((body or b"{}").decode())["body"]}
-                self.comments.append(item)
-                return RawHttpResponse(201, {}, json.dumps(item).encode())
+                self.next_id += 1; item = {"id": self.next_id, "user": {"login": BOT_LOGIN, "type": "Bot"}, "body": json.loads((body or b"{}").decode())["body"]}  # noqa: E702
+                self.comments.append(item); return RawHttpResponse(201, {}, json.dumps(item).encode())  # noqa: E702
         return RawHttpResponse(200, {}, b"{}")
 
 
@@ -103,11 +98,11 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
         self.assertEqual((policy_parity.parse_repo_policy_text(reg_yml).include_structured_findings, policy_parity.parse_repo_policy_projection(policy_spec.export_cloud_gate_projection(policy_spec.load_policy_spec_text("version: 2\npreset: team\n"))).include_structured_findings), (False, True))
         rec_reg = _make_reconciler(gh, policy_yml=reg_yml)
         self.assertEqual((worker_api.make_verdict_callback(rec_reg)(_verdict("blocked", head_sha=SHA_B, findings=(FINDING_1,))), gh.comments), ({"pr_comment_synced": False}, []))
-        # Expired non-pinned auto-read policy, non-bool override, mid-flight revocation, and stale sync_seq all fail closed.
+        # Explicit True/non-bool overrides cannot bypass regulated/missing policy; mid-flight revocation and stale seq fail closed.
         rec_exp = _make_reconciler(gh, policy_yml="version: 2\npreset: solo\n")
         rec_exp._pinned_policy_repos.discard(REPO); rec_exp._policy_cached_at[REPO] = 0.0  # noqa: E702
         self.assertEqual((worker_api.make_verdict_callback(rec_exp)(_verdict("blocked", head_sha=SHA_B, findings=(FINDING_1,))), gh.comments), ({"pr_comment_synced": False}, []))
-        self.assertFalse(worker_api.sync_blocked_findings_pr_comment(rec_reg, _verdict("blocked", findings=(FINDING_1,)), include_structured_findings="false"))  # type: ignore[arg-type]
+        self.assertEqual((worker_api.sync_blocked_findings_pr_comment(rec_reg, _verdict("blocked", findings=(FINDING_1,)), include_structured_findings=True), worker_api.sync_blocked_findings_pr_comment(rec_reg, _verdict("blocked", findings=(FINDING_1,)), include_structured_findings="false")), (False, False))  # type: ignore[arg-type]
         rec_rev = _make_reconciler(gh, policy_yml="version: 2\npreset: solo\n")
         orig_ls = rec_rev.client.list_issue_comments
         rec_rev.client.list_issue_comments = lambda *a, **kw: (rec_rev.set_repo_policy(REPO, policy_parity.parse_repo_policy_text(reg_yml)), orig_ls(*a, **kw))[1]  # type: ignore[method-assign]
@@ -115,6 +110,12 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
         rec_ord = _make_reconciler(gh, policy_yml="version: 2\npreset: solo\n")
         old_seq, new_seq = worker_api._next_comment_sync_seq(REPO, 30, "codex"), worker_api._next_comment_sync_seq(REPO, 30, "codex")
         self.assertEqual((worker_api.sync_blocked_findings_pr_comment(rec_ord, _verdict("blocked", head_sha=SHA_A, findings=(FINDING_2,)), sync_seq=new_seq), worker_api.sync_blocked_findings_pr_comment(rec_ord, _verdict("blocked", head_sha=SHA_A, findings=(FINDING_1,)), sync_seq=old_seq), "F2" in gh.comments[-1]["body"]), (True, False, True))
+        # Saturated sync pool must not advance _COMMENT_SYNC_LATEST and supersede active syncs.
+        prev_latest = worker_api._COMMENT_SYNC_LATEST[(REPO, 30, "codex")]
+        orig_slots = worker_api._COMMENT_SYNC_SLOTS
+        worker_api._COMMENT_SYNC_SLOTS = threading.Semaphore(0)
+        try: self.assertEqual((worker_api._schedule_pr_comment_sync(lambda *_a: True, _verdict("blocked", findings=(FINDING_1,)), {}), worker_api._COMMENT_SYNC_LATEST[(REPO, 30, "codex")]), (False, prev_latest))  # noqa: E701
+        finally: worker_api._COMMENT_SYNC_SLOTS = orig_slots  # noqa: E701
         gh.comments.clear()
         # Metadata-only blocked (findings=None) and clean Round-1 PASS create zero comments.
         rec_solo = _make_reconciler(gh, policy_yml="version: 2\npreset: solo\n")
@@ -182,27 +183,20 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
         orig_tr = gh.transport
         def _tr_once_401(m: str, u: str, h: Any, b: bytes | None, t: float) -> RawHttpResponse:
             if m == "GET" and "/comments" in u and not seen_401[0]:
-                seen_401[0] = True
-                return RawHttpResponse(401, {}, b'{"message":"Bad credentials"}')
+                seen_401[0] = True; return RawHttpResponse(401, {}, b'{"message":"Bad credentials"}')  # noqa: E702
             return orig_tr(m, u, h, b, t)
-        gh.fail_comments = {}
-        rec_401 = _make_reconciler(gh)
+        gh.fail_comments, rec_401 = {}, _make_reconciler(gh)
         rec_401.client._transport = _tr_once_401
-        self.assertTrue(worker_api.sync_blocked_findings_pr_comment(rec_401, _verdict("blocked", findings=(FINDING_1,))))
-        self.assertEqual((seen_401[0], rec_401.client.token_provider.is_halted), (True, False))
+        self.assertEqual((worker_api.sync_blocked_findings_pr_comment(rec_401, _verdict("blocked", findings=(FINDING_1,))), seen_401[0], rec_401.client.token_provider.is_halted), (True, True, False))
         stub_rec = SimpleNamespace(client=SimpleNamespace(status_creator_login=BOT_LOGIN), get_repo_policy=lambda _r: SimpleNamespace(include_structured_findings=True))
         self.assertFalse(worker_api.sync_blocked_findings_pr_comment(stub_rec, _verdict("blocked", findings=(FINDING_1,))))  # type: ignore[arg-type]
-        # functools.wraps around default callback must not be bypassed by deferred sync.
-        wrapped_called = [False]
-        inner_cb = worker_api.make_verdict_callback(rec_401)
+        wrapped_called, inner_cb = [False], worker_api.make_verdict_callback(rec_401)
         @functools.wraps(inner_cb)
         def _wrapped_cb(v: AuditVerdictPayload) -> dict[str, Any]:
-            wrapped_called[0] = True
-            return inner_cb(v)
+            wrapped_called[0] = True; return inner_cb(v)  # noqa: E702
         with GateStateStore(":memory:") as store_w:
             store_w.enqueue_job(AuditDispatchKey(REPO, 31, SHA_A, "codex"))
-            jw = store_w.claim_job("w1", ["codex"])
-            assert jw is not None
+            jw = store_w.claim_job("w1", ["codex"]); assert jw is not None  # noqa: E702
             rw = json.dumps({"lease_token": jw["lease_token"], "worker_id": "w1", "repo": REPO, "pr_number": 31, "head_sha": SHA_A, "lane": "codex", "verdict": "blocked", "digest": DIGEST, "summary": "Blocked with findings", "findings": [FINDING_1]}).encode()
             stw, resw = worker_api.handle_audit_verdict([compute_webhook_signature(rw, WORKER_TOKEN)], rw, reconciler=rec_401, audit_verdict_secret="", worker_token=WORKER_TOKEN, state_store=store_w, trusted_lanes=("codex",), audit_dispatch_ledger=None, on_audit_verdict=_wrapped_cb)
             self.assertEqual((stw, resw["ok"], wrapped_called[0]), (202, True, True))
@@ -225,6 +219,7 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
         posted_bot = active_client.post_managed_issue_comment(REPO, 30, f"Hi\n{marker}")
         self.assertRaises(PermissionProfileError, active_client.request, "PATCH", f"/repos/{REPO}/issues/comments/{posted_bot['id']}", body={"body": f"Updated\n{marker}"})
         active_client.update_managed_issue_comment(REPO, posted_bot["id"], f"Updated\n{marker}")
+        self.assertRaises(PermissionProfileError, active_client.update_managed_issue_comment, REPO, posted_bot["id"], f"Blocked\n{marker}", before_patch=lambda: False)
         self.assertRaises(PermissionProfileError, active_client.request, "PATCH", f"/repos/{REPO}/issues/comments/{posted_bot['id']}", body={"body": f"Reused\n{marker}"})
         for fn, args in ((active_client.update_managed_issue_comment, (REPO, 10, f"Hi\n{marker}")), (active_client.update_managed_issue_comment, (REPO, 11, f"Hi\n{marker}")), (shadow_repo_client.post_managed_issue_comment, (REPO, 30, f"Hi\n{marker}")), (shadow_repo_client.update_managed_issue_comment, (REPO, 11, "Hi\n<!-- CODE_MOWER_BLOCKED_FINDINGS:claude -->"))):
             self.assertRaises(PermissionProfileError, fn, *args)

@@ -49,17 +49,26 @@ def _is_superseded_comment_sync(repo: str, pr_number: int, lane: str, sync_seq: 
         return _COMMENT_SYNC_LATEST.get((repo, pr_number, lane), 0) > sync_seq
 
 def _schedule_pr_comment_sync(sync_fn: Callable[[AuditVerdictPayload, Mapping[str, Any], int], bool], verdict: AuditVerdictPayload, payload: Mapping[str, Any]) -> bool:
-    seq = _next_comment_sync_seq(verdict.repo, verdict.pr_number, verdict.lane)
     if not _COMMENT_SYNC_SLOTS.acquire(blocking=False):
         _LOGGER.warning("Blocked findings PR comment mirror skipped for %s#%d lane=%s verdict=%s (sync_pool_saturated)", verdict.repo, verdict.pr_number, verdict.lane, verdict.verdict)
         return False
+    seq_box: list[int] = []
     def _run() -> None:
-        try: sync_fn(verdict, payload, seq)  # noqa: E701
+        try: sync_fn(verdict, payload, seq_box[0])  # noqa: E701
         finally: _COMMENT_SYNC_SLOTS.release()  # noqa: E701
+    key = (verdict.repo, verdict.pr_number, verdict.lane)
+    with _COMMENT_SYNC_LOCKS_GUARD:
+        prev_seq = _COMMENT_SYNC_LATEST.get(key)
+    seq = _next_comment_sync_seq(*key)
+    seq_box.append(seq)
     try:
         threading.Thread(target=_run, name=f"cm-pr-comment-{verdict.pr_number}-{verdict.lane}", daemon=True).start()
         return True
     except Exception:
+        with _COMMENT_SYNC_LOCKS_GUARD:
+            if _COMMENT_SYNC_LATEST.get(key) == seq:
+                if prev_seq is None: _COMMENT_SYNC_LATEST.pop(key, None)  # noqa: E701
+                else: _COMMENT_SYNC_LATEST[key] = prev_seq  # noqa: E701
         _COMMENT_SYNC_SLOTS.release()
         return False
 
@@ -198,8 +207,10 @@ def _is_current_pr_head(reconciler: Reconciler, verdict: AuditVerdictPayload) ->
     return isinstance(pr, Mapping) and isinstance(head := pr.get("head"), Mapping) and bool(_SHA40_RE.fullmatch(live_sha := str(head.get("sha") or "").strip().lower())) and live_sha == verdict.head_sha.lower()
 
 def _include_structured_findings_enabled(reconciler: Reconciler, repo: str, explicit: bool | None) -> bool:
-    if explicit is not None:
-        return explicit is True
+    if explicit is not None and explicit is not True:
+        return False
+    if isinstance(reconciler, Reconciler) and not _can_publish_verdict(reconciler, repo):
+        return False
     repo_policy = get_pol(repo) if callable(get_pol := getattr(reconciler, "get_repo_policy", None)) else None
     if repo_policy is None or getattr(repo_policy, "policy_error", None) is not None:
         return False
@@ -265,7 +276,8 @@ def sync_blocked_findings_pr_comment(
                 if not callable(update_fn := getattr(client, "update_managed_issue_comment", None)):
                     _LOGGER.warning("Blocked findings PR comment mirror skipped for %s#%d lane=%s verdict=%s (missing_update_callback)", verdict.repo, verdict.pr_number, verdict.lane, verdict.verdict)
                     return False
-                update_fn(verdict.repo, comment_id, body, halt_on_forbidden=False, allow_retry=True, allow_rate_limit_retry=False) if is_gh else update_fn(verdict.repo, comment_id, body)
+                can_write = lambda: (not _is_superseded_comment_sync(verdict.repo, verdict.pr_number, verdict.lane, seq)) and _include_structured_findings_enabled(reconciler, verdict.repo, include_structured_findings)  # noqa: E731
+                update_fn(verdict.repo, comment_id, body, halt_on_forbidden=False, allow_retry=True, allow_rate_limit_retry=False, before_patch=can_write) if is_gh else update_fn(verdict.repo, comment_id, body)
                 return True
             if not callable(post_fn := getattr(client, "post_managed_issue_comment", None)):
                 _LOGGER.warning("Blocked findings PR comment mirror skipped for %s#%d lane=%s verdict=%s (missing_post_callback)", verdict.repo, verdict.pr_number, verdict.lane, verdict.verdict)
