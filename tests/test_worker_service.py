@@ -575,26 +575,23 @@ class WorkerServiceTests(unittest.TestCase):
             with mock.patch.object(worker_service, "_default_http_get", side_effect=_sr_drain_drop), mock.patch.object(self_update, "fetch_pypi_version", return_value="3.1.0"):
                 sr_drop = self_update.run_self_update(current_version="3.1.0", sync_rules=True, require_drain_owner="owner-1", control_plane_url="https://gate.example.com", drain_token="tok-123", install_info=self_update.InstallInfo("pip", str(py), "pip"), home=h, run=lambda a, **_k: cp(a, 0, "code-mower 3.1.0\n"), env={})
             self.assertTrue(not sr_drop["ok"] and "global drain ownership lost" in sr_drop["sync_rules"]["error"] and not (h / ".codex/AGENTS.md").exists())
-            # Rejects loaded LaunchAgent environment drift in either `environment` or inherited `default environment`.
-            for lc_env_drift in (
-                f"state = running\npid = 42\ndefault environment = {{\n\tPATH => /usr/bin:/bin\n}}\narguments = {{\n\t{py}\n\t-m\n\tcode_mower.worker\n\t--control-plane-url\n\thttps://gate.example.com\n\t--env-file\n\t{ev}\n}}\nenvironment = {{\n\tPYTHONPATH => /tmp/stale\n}}\n",
-                f"state = running\npid = 42\ndefault environment = {{\n\tPYTHONPATH => /tmp/inherited\n}}\narguments = {{\n\t{py}\n\t-m\n\tcode_mower.worker\n\t--control-plane-url\n\thttps://gate.example.com\n\t--env-file\n\t{ev}\n}}\n",
-            ):
+            # Rejects LaunchAgent env drift in `environment`, `default environment`, or `inherited environment`.
+            for env_blk in ("default environment = {\n\tPATH => /usr/bin\n}\nenvironment = {\n\tPYTHONPATH => /tmp/stale\n}", "default environment = {\n\tPYTHONPATH => /tmp/def\n}", "inherited environment = {\n\tPYTHONPATH => /tmp/inh\n}"):
+                lc_d = f"state = running\npid = 42\narguments = {{\n\t{py}\n\t-m\n\tcode_mower.worker\n\t--control-plane-url\n\thttps://gate.example.com\n\t--env-file\n\t{ev}\n}}\n{env_blk}\n"
                 with mock.patch.object(worker_service.sys, "platform", "darwin"):
-                    self.assertRaisesRegex(worker_service.WorkerServiceError, "arguments, environment, or identity drifted", worker_service.run_worker_self_update, version="3.1.0", require_drain_owner="owner-1", control_plane_url="https://gate.example.com", apply=True, plist_path=pl, home=h, run=lambda a, _lc=lc_env_drift, **_k: cp(a, 0 if a[-1].startswith("gui/") else 113, _lc if a[-1].startswith("gui/") else "") if a[0] == "launchctl" else (cp(a, 0, "code-mower 3.0.0\n") if "code_mower.cli" in a else (cp(a, 0, "/p/cm.py\n") if "-c" in a else cp(a, 0))), http_get=lost_http, env={})
-            # Orphaned non-venv dist-info with missing module triggers --force-reinstall on explicit repair.
+                    self.assertRaisesRegex(worker_service.WorkerServiceError, "arguments, environment, or identity drifted", worker_service.run_worker_self_update, version="3.1.0", require_drain_owner="owner-1", control_plane_url="https://gate.example.com", apply=True, plist_path=pl, home=h, run=lambda a, _lc=lc_d, **_k: cp(a, 0 if a[-1].startswith("gui/") else 113, _lc if a[-1].startswith("gui/") else "") if a[0] == "launchctl" else (cp(a, 0, "code-mower 3.0.0\n") if "code_mower.cli" in a else (cp(a, 0, "/p/cm.py\n") if "-c" in a else cp(a, 0))), http_get=lost_http, env={})
+            # Orphaned non-venv dist-info with missing module triggers --force-reinstall on both dry-run and apply.
             (shared_pl / "code_mower-3.1.0.dist-info").mkdir()
             nv_py, nv_pl, nv_cmds = h / "sysbin/python3", h / "nv.plist", []
-            nv_py.parent.mkdir(exist_ok=True)
-            nv_py.write_text("", encoding="utf-8")
+            nv_py.parent.mkdir(exist_ok=True); nv_py.write_text("", encoding="utf-8")  # noqa: E702
             nv_pl.write_bytes(plistlib.dumps({"Label": worker_service.LAUNCHAGENT_LABEL, "ProgramArguments": [str(nv_py), "-m", "code_mower.worker", "--control-plane-url", "https://gate.example.com", "--env-file", str(ev)]}))
             def _nv_run(a: list[str], **_k: object) -> subprocess.CompletedProcess[str]:
                 if "install" in a: nv_cmds.append(list(a)); return cp(a, 0)  # noqa: E701, E702
                 if "sysconfig" in " ".join(a): return cp(a, 0, f"{shared_pl}\n")  # noqa: E701
                 if "--version" in a and "pip" in a: return cp(a, 0, "pip 24.0\n")  # noqa: E701
-                if "--version" in a: return cp(a, 0, "code-mower 3.1.0\n") if nv_cmds else cp(a, 1, err="No module named 'code_mower'")  # noqa: E701
-                return cp(a, 0)
-            self.assertTrue(worker_service.run_worker_self_update(version="3.1.0", apply=True, no_launchctl=True, plist_path=nv_pl, home=h, run=_nv_run, env={})["ok"] and "--force-reinstall" in nv_cmds[0])
+                return cp(a, 0, "code-mower 3.1.0\n") if ("--version" in a and nv_cmds) else (cp(a, 1, err="No module named 'code_mower'") if "--version" in a else cp(a, 0))
+            dry_nv = worker_service.run_worker_self_update(version="3.1.0", apply=False, no_launchctl=True, plist_path=nv_pl, home=h, run=_nv_run, env={})
+            self.assertTrue("--force-reinstall" in (dry_nv["update"]["command"] or ()) and worker_service.run_worker_self_update(version="3.1.0", apply=True, no_launchctl=True, plist_path=nv_pl, home=h, run=_nv_run, env={})["ok"] and "--force-reinstall" in nv_cmds[0])
             # Plist-only control-plane URL works, and post-restart failure on already_ok still reports mutated=True.
             ev.write_text("CODE_MOWER_WORKER_TOKEN=cmw-drain-test-tok\n", encoding="utf-8")
             os.chmod(ev, 0o600)
