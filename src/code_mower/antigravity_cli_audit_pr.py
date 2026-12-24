@@ -1210,6 +1210,9 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("publishing Antigravity verdicts requires --repo-path or --repo-paths")
         resolved_base_ref, effective_blockers, resolved_default_sha = args.base_ref, None, None
         docs_ctx: tuple[str, Any, Any] | None = None
+        explicit_effort = (args.effort.strip() or None) if isinstance(args.effort, str) else args.effort
+        resolved_expected_head_sha: str | None = (args.expected_head_sha or "").strip() or None
+        resolved_policy_effort: str | None = None
         if resolved_repo_path is not None and not (args.historical_calibration or args.allow_historical_head):
             pr_meta = gemini_cli_audit_pr.fetch_pull_request(args.repo, args.pr, token=token)
             pr_base = pr_meta.get("base") if isinstance(pr_meta, Mapping) else None
@@ -1252,9 +1255,20 @@ def main(argv: list[str] | None = None) -> int:
                 changed_paths = [p for p in pr_worktree.run_git_text(resolved_repo_path, ["diff", "--no-renames", "--name-only", "-z", f"{verified_base}...HEAD"]).split("\0") if p]
                 _, effective_blockers, _ = cm_config.resolve_live_blocker_policy(t_profile, path_rules, t_blockers, changed_paths)
                 docs_ctx = (verified_base, run_git, path_rules)
+                pr_head_sha = str(((pr_meta.get("head") if isinstance(pr_meta, Mapping) else None) or {}).get("sha") or "").strip()
+                audited_head_sha = resolved_expected_head_sha or pr_head_sha
+                if explicit_effort is None and not os.environ.get(ANTIGRAVITY_EFFORT_ENV_VAR, "").strip():
+                    from code_mower import effort_tier as cm_effort_tier
+                    resolved_policy_effort = cm_effort_tier.resolve_trusted_effort_for_git_diff(
+                        resolved_repo_path, verified_base, audited_head_sha, run_git, path_profile_rules=path_rules,
+                    )
+                    if resolved_policy_effort is not None and audited_head_sha:
+                        resolved_expected_head_sha = audited_head_sha
             except Exception:
                 if publication_mode != "none":
                     raise
+                if explicit_effort is None and not os.environ.get(ANTIGRAVITY_EFFORT_ENV_VAR, "").strip():
+                    resolved_policy_effort = "high"
         elif resolved_base_ref is None:
             resolved_base_ref = gemini_cli_audit_pr.DEFAULT_BASE_REF
         context_pack_text = "\n\n".join(
@@ -1275,7 +1289,7 @@ def main(argv: list[str] | None = None) -> int:
             pr_number=args.pr,
             github_token=token,
             command=args.command,
-            expected_head_sha=args.expected_head_sha,
+            expected_head_sha=resolved_expected_head_sha,
             prompt_lenses=code_mower_prompts.split_lenses(args.prompt_lenses),
             prompt_dir=args.prompt_dir,
             max_diff_bytes=effective_max_diff_bytes,
@@ -1293,7 +1307,7 @@ def main(argv: list[str] | None = None) -> int:
             delta_context_file=args.delta_context_file,
             include_delta_context=args.delta_context,
             model=args.model,
-            effort=args.effort,
+            effort=explicit_effort if explicit_effort is not None else resolved_policy_effort,
         )
     except AntigravityCliHeadChangedError as exc:
         print(f"error: {exc}", file=sys.stderr)
