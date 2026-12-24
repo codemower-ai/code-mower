@@ -746,6 +746,11 @@ class GitHubAppClient:
                     and isinstance(body.get("commit_title"), str) and bool(body["commit_title"].strip())
                     and isinstance(body.get("commit_message"), str) and bool(body["commit_message"].strip())):
                 return
+            if (auto_merge_ok and "?" not in path and len(repo_subpath) == 3 and repo_subpath[0] == "pulls"
+                    and re.fullmatch(r"[1-9][0-9]*", repo_subpath[1]) is not None and repo_subpath[2] == "update-branch"
+                    and isinstance(body, Mapping) and set(body) == {"expected_head_sha"}
+                    and isinstance(body.get("expected_head_sha"), str) and _SHA40_RE.fullmatch(body["expected_head_sha"]) is not None):
+                return
             raise PermissionProfileError(f"PUT {path!r} is forbidden or invalid under auto-merge policy")
         if upper_method in {"POST", "PATCH", "DELETE"} and repo_subpath and repo_subpath[0] in {"issues", "check-runs"}:
             if not pr_ops or "?" in path:
@@ -860,11 +865,12 @@ class GitHubAppClient:
         slug = f"{unquote(segs[2])}/{unquote(segs[3])}".lower()
         if upper_method == "PUT":
             if (
-                token_override is None
+                not isinstance(token_override, InstallationToken)
                 or token_override.repositories != (slug,)
                 or token_override.permissions.get("contents") != "write"
+                or token_override.permissions.get("pull_requests") != "write"
             ):
-                raise PermissionProfileError("merge request requires an uncached single-repository auto-merge token")
+                raise PermissionProfileError("PUT request requires an uncached single-repository contents:write + pull_requests:write token")
             allow_retry = False
 
         self._token_provider.assert_not_halted(repo=slug)
@@ -1333,6 +1339,24 @@ class GitHubAppClient:
             raise
         if not isinstance(resp.payload, dict):
             raise GitHubAPIError("PUT", path, 502, "merge response was not a JSON object")
+        return resp.payload
+
+    def update_pr_branch(self, repo: str, pr_number: int, *, expected_head_sha: str, token_override: InstallationToken | None = None) -> dict[str, Any]:
+        """Update a conflict-free behind-base PR branch using an ephemeral single-repo token."""
+        if not self._allow_auto_merge:
+            raise PermissionProfileError("update_pr_branch requires allow_auto_merge=True on profile 'active_pr_ops'")
+        slug, num = self._allowlist.assert_allowed(repo), _positive_id(pr_number)
+        cleaned_sha = str(expected_head_sha or "").strip().lower()
+        if _SHA40_RE.fullmatch(cleaned_sha) is None:
+            raise ValueError(f"expected_head_sha must be a 40-char hex SHA: {expected_head_sha!r}")
+        if not isinstance(token_override, InstallationToken) or token_override.repositories != (slug,) or token_override.permissions.get("contents") != "write" or token_override.permissions.get("pull_requests") != "write":
+            raise PermissionProfileError("update_pr_branch requires an uncached single-repository contents:write + pull_requests:write InstallationToken")
+        path, body = f"{self._repo_prefix(slug)}/pulls/{num}/update-branch", {"expected_head_sha": cleaned_sha}
+        self._validate_request_policy("PUT", path, body)
+        self._token_provider.assert_not_halted(repo=slug)
+        resp = self.request("PUT", path, body=body, halt_on_forbidden=False, token_override=token_override, allow_retry=False)
+        if not isinstance(resp.payload, dict):
+            raise GitHubAPIError("PUT", path, 502, "update-branch response was not a JSON object")
         return resp.payload
 
     def list_pull_files_metadata(
