@@ -224,6 +224,34 @@ class WorkerDrainHttpTests(unittest.TestCase):
             self.assertEqual(store.count_in_flight_jobs(), res["in_flight_jobs"])
             self.assertEqual(sum(claimed_counts), res["in_flight_jobs"])
 
+    def test_conditional_drain_ownership_and_cancellation_tombstones(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "gate.db"
+            with GateStateStore(db_path) as store:
+                port = self._start_server(_make_reconciler(), store)
+                # Conditional resume before delayed drain records tombstone and returns 409 with canceled=True.
+                st_r, body_r, _ = self._req(port, "POST", "/worker/resume", {"worker_id": "*", "expected_requested_by": "run-delayed"}, bearer=TOKEN_FIXTURE)
+                self.assertEqual((st_r, body_r["ok"], body_r["error"], body_r.get("canceled")), (409, False, "not_draining", True))
+                # Delayed conditional drain with the canceled owner is rejected and leaves fleet online.
+                st_d, body_d, _ = self._req(port, "POST", "/worker/drain", {"worker_id": "*", "requested_by": "run-delayed", "if_not_draining": True}, bearer=TOKEN_FIXTURE)
+                self.assertEqual((st_d, body_d["ok"], body_d["error"], store.is_worker_draining("*")), (409, False, "drain_canceled", False))
+                # Fresh owner succeeds; concurrent conditional drain returns 409 already_draining.
+                st_ok, body_ok, _ = self._req(port, "POST", "/worker/drain", {"worker_id": "*", "requested_by": "run-a", "if_not_draining": True}, bearer=TOKEN_FIXTURE)
+                self.assertEqual((st_ok, body_ok["ok"], body_ok["draining"]), (200, True, True))
+                st_c, body_c, _ = self._req(port, "POST", "/worker/drain", {"worker_id": "*", "requested_by": "run-b", "if_not_draining": True}, bearer=TOKEN_FIXTURE)
+                self.assertEqual((st_c, body_c["error"]), (409, "already_draining"))
+                # Wrong-owner conditional resume returns 409 drain_owner_mismatch + canceled=True without releasing run-a.
+                st_mm, body_mm, _ = self._req(port, "POST", "/worker/resume", {"worker_id": "*", "expected_requested_by": "run-b"}, bearer=TOKEN_FIXTURE)
+                self.assertEqual((st_mm, body_mm["error"], body_mm.get("canceled"), store.is_worker_draining("*")), (409, "drain_owner_mismatch", True, True))
+                # Matching owner resumes cleanly with resumed_at; tombstoned run-b still cannot re-drain after reopen.
+                st_res, body_res, _ = self._req(port, "POST", "/worker/resume", {"worker_id": "*", "expected_requested_by": "run-a"}, bearer=TOKEN_FIXTURE)
+                self.assertTrue(st_res == 200 and body_res["ok"] and not body_res["draining"] and isinstance(body_res.get("resumed_at"), (int, float)))
+            with GateStateStore(db_path) as reopened:
+                delayed = reopened.set_worker_drain("*", draining=True, requested_by="run-b", if_not_draining=True)
+                self.assertEqual((delayed.get("conflict"), reopened.is_worker_draining("*")), ("drain_canceled", False))
+                manual = reopened.set_worker_drain("*", draining=True, requested_by="operator")
+                self.assertTrue(manual["draining"])
+
 
 if __name__ == "__main__":
     unittest.main()

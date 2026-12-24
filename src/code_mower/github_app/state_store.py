@@ -217,6 +217,11 @@ class GateStateStore:
             tx.execute(_PUB_TABLE_SQL)
             tx.execute(_P2_FOLLOWUP_TABLE_SQL)
             tx.execute(_DRAIN_TABLE_SQL)
+            tx.execute(
+                "CREATE TABLE IF NOT EXISTS worker_drain_cancellations ("
+                "worker_id TEXT NOT NULL, requested_by TEXT NOT NULL, canceled_at REAL NOT NULL, "
+                "PRIMARY KEY (worker_id, requested_by))"
+            )
             if not _DRAIN_COLUMNS.issubset({r[1] for r in tx.execute("PRAGMA table_info(worker_drain_state)").fetchall()}):
                 raise GateStateStoreError("incomplete schema for table 'worker_drain_state'")
             if "comment_id" not in {r[1] for r in tx.execute("PRAGMA table_info(p2_followup_claims)").fetchall()}: tx.execute("ALTER TABLE p2_followup_claims ADD COLUMN comment_id INTEGER")  # noqa: E701
@@ -297,24 +302,37 @@ class GateStateStore:
     def _list_draining_workers_tx(cls, conn: sqlite3.Connection) -> list[dict[str, Any]]:
         rows = conn.execute("SELECT worker_id, reason, requested_at, requested_by FROM worker_drain_state ORDER BY worker_id ASC").fetchall()
         return [cls._decode_drain_row(r) for r in rows]
-    def set_worker_drain(self, worker_id: str, *, draining: bool, reason: str = "", requested_by: str = "", now: float | None = None) -> dict[str, Any]:
+    def set_worker_drain(self, worker_id: str, *, draining: bool, reason: str = "", requested_by: str = "", if_not_draining: bool = False, expected_requested_by: str | None = None, now: float | None = None) -> dict[str, Any]:
         wid = _req_worker_id(worker_id, allow_wildcard=True)
-        _req(type(draining) is bool, "draining must be a boolean")
+        _req(type(draining) is bool and type(if_not_draining) is bool, "draining flags must be booleans")
+        _req(not (draining and expected_requested_by is not None) and not ((not draining) and if_not_draining), "invalid conditional drain option")
         clean_reason = _req_str("reason", reason, max_len=256, allow_empty=True)
         clean_by = _req_str("requested_by", requested_by, max_len=128, allow_empty=True)
-        _req(not publication.contains_unsafe_finding_text(clean_reason), "invalid reason")
-        _req(not publication.contains_unsafe_finding_text(clean_by), "invalid requested_by")
+        clean_exp = None if expected_requested_by is None else _req_str("expected_requested_by", expected_requested_by, max_len=128)
+        _req(not publication.contains_unsafe_finding_text(clean_reason) and not publication.contains_unsafe_finding_text(clean_by) and (clean_exp is None or not publication.contains_unsafe_finding_text(clean_exp)), "invalid drain metadata")
         with self._lock:
             with self._write_tx() as conn:
                 ts = self._now_ts(now)
                 if draining:
+                    if if_not_draining and clean_by:
+                        conn.execute("DELETE FROM worker_drain_cancellations WHERE canceled_at < ?", (ts - 86400.0,))
+                        if conn.execute("SELECT 1 FROM worker_drain_cancellations WHERE worker_id=? AND requested_by=?", (wid, clean_by)).fetchone() is not None:
+                            return {"conflict": "drain_canceled", "worker_id": wid, "draining": self._is_worker_draining_tx(conn, wid), "in_flight_jobs": self._count_in_flight_jobs_tx(conn, None if wid == GLOBAL_DRAIN_TARGET else wid, ts)}
+                    if if_not_draining and (conn.execute("SELECT 1 FROM worker_drain_state LIMIT 1").fetchone() if wid == GLOBAL_DRAIN_TARGET else conn.execute("SELECT 1 FROM worker_drain_state WHERE worker_id IN (?, ?) LIMIT 1", (GLOBAL_DRAIN_TARGET, wid)).fetchone()) is not None:
+                        return {"conflict": "already_draining", "worker_id": wid, "draining": self._is_worker_draining_tx(conn, wid), "in_flight_jobs": self._count_in_flight_jobs_tx(conn, None if wid == GLOBAL_DRAIN_TARGET else wid, ts)}
                     conn.execute("INSERT INTO worker_drain_state (worker_id, reason, requested_at, requested_by) VALUES (?, ?, ?, ?) ON CONFLICT(worker_id) DO UPDATE SET reason=excluded.reason, requested_at=excluded.requested_at, requested_by=excluded.requested_by", (wid, clean_reason, ts, clean_by))
                 else:
+                    if clean_exp is not None:
+                        conn.execute("DELETE FROM worker_drain_cancellations WHERE canceled_at < ?", (ts - 86400.0,))
+                        conn.execute("INSERT OR REPLACE INTO worker_drain_cancellations (worker_id, requested_by, canceled_at) VALUES (?, ?, ?)", (wid, clean_exp, ts))
+                        row = conn.execute("SELECT requested_by FROM worker_drain_state WHERE worker_id=?", (wid,)).fetchone()
+                        if row is None or str(row["requested_by"]) != clean_exp:
+                            return {"conflict": "not_draining" if row is None else "drain_owner_mismatch", "canceled": True, "worker_id": wid, "draining": self._is_worker_draining_tx(conn, wid), "in_flight_jobs": self._count_in_flight_jobs_tx(conn, None if wid == GLOBAL_DRAIN_TARGET else wid, ts)}
                     conn.execute("DELETE FROM worker_drain_state WHERE worker_id=?", (wid,))
                 effective_draining = self._is_worker_draining_tx(conn, wid)
                 in_flight = self._count_in_flight_jobs_tx(conn, None if wid == GLOBAL_DRAIN_TARGET else wid, ts)
             self._job_available.notify_all()
-            return {"worker_id": wid, "draining": effective_draining, "reason": clean_reason if draining else "", "requested_at": ts if draining else None, "requested_by": clean_by if draining else "", "in_flight_jobs": in_flight, "drained": effective_draining and in_flight == 0}
+            return {"worker_id": wid, "draining": effective_draining, "reason": clean_reason if draining else "", "requested_at": ts if draining else None, "requested_by": clean_by if draining else "", "in_flight_jobs": in_flight, "drained": effective_draining and in_flight == 0, **({} if draining else {"resumed_at": ts})}
     def is_worker_draining(self, worker_id: str) -> bool:
         wid = _req_worker_id(worker_id, allow_wildcard=True)
         with self._lock:

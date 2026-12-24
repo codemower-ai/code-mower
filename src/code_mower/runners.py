@@ -751,7 +751,7 @@ def check_runner_venv_update(venv_path: Path, *, target: str, allow_downgrade: b
     return {"venv_path": str(venv_path), "status": "update_available" if avail else "up_to_date", "current_version": cur_ver, "target_version": validated_target or target, "update_available": avail, **extra}
 
 
-def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None = None, target: str | None = "latest", dry_run: bool = False, runners_dir: str | Path | None = None, home: Path | None = None, run: RunFn | None = None, env: Mapping[str, str] | None = None, include_runners: bool = True, allow_downgrade: bool = True, no_cache_dir: bool = True) -> dict[str, Any]:
+def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None = None, target: str | None = "latest", dry_run: bool = False, runners_dir: str | Path | None = None, home: Path | None = None, run: RunFn | None = None, env: Mapping[str, str] | None = None, include_runners: bool = True, allow_downgrade: bool = True, no_cache_dir: bool = True, before_mutate: Callable[[], None] | None = None) -> dict[str, Any]:
     validated_target, runner = validate_target(target), (subprocess.run if run is None else run)
     if not allow_downgrade and validated_target is None:
         raise RunnerError("--no-downgrade requires an explicit --target version (not 'latest')")
@@ -803,7 +803,7 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
                 if ro.get("ok") is False and ro.get("status") in {"ahead_of_target", "probe_failed"}:
                     return {**ro, "dry_run": False}
             raise RunnerError(f"unable to lock runner venv {resolved_venv}: {exc}") from exc
-        return _execute_local_venv_upgrade(resolved_venv, validated_target, False, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout, no_cache_dir=no_cache_dir)
+        return _execute_local_venv_upgrade(resolved_venv, validated_target, False, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout, no_cache_dir=no_cache_dir, before_mutate=before_mutate)
 
 
 def _venv_lock_path(venv_path: Path) -> Path:
@@ -841,7 +841,7 @@ def _venv_upgrade_lock(venv_path: Path, *, timeout_seconds: float) -> Iterator[N
             yield
 
 
-def _execute_local_venv_upgrade(resolved_venv: Path, validated_target: str | None, dry_run: bool, allow_downgrade: bool, affected: list[str], target_pys: list[Path], runner: RunFn, env_map: Mapping[str, str], _rem_timeout: Callable[[float], float], *, no_cache_dir: bool = True) -> dict[str, Any]:
+def _execute_local_venv_upgrade(resolved_venv: Path, validated_target: str | None, dry_run: bool, allow_downgrade: bool, affected: list[str], target_pys: list[Path], runner: RunFn, env_map: Mapping[str, str], _rem_timeout: Callable[[float], float], *, no_cache_dir: bool = True, before_mutate: Callable[[], None] | None = None) -> dict[str, Any]:
     before_probes = {str(p): _probe_python_version_checked(p, run=runner, env=env_map, timeout=_rem_timeout(VERIFY_TIMEOUT), venv_path=resolved_venv) for p in target_pys}
     before_versions = {k: v for k, (v, _) in before_probes.items()}
     probe_failed = [k for k, (v, ok_p) in before_probes.items() if v is None and not ok_p]
@@ -874,6 +874,7 @@ def _execute_local_venv_upgrade(resolved_venv: Path, validated_target: str | Non
             return {**base, "ok": False, "status": "ahead_of_target", "after_version": max_ahead, "command": None, "commands": [], "version_drift": True, "ahead_interpreters": ahead_before, "error": f"runner venv ({max_ahead}) is ahead of target ({validated_target}); refusing implicit downgrade — pass --version {validated_target} to pin explicitly or --skip-runner-venv"}
         return {**base, "ok": True, "status": "up_to_date", "after_version": before_version, "command": None, "commands": []}
     for argv in cmds:
+        if before_mutate is not None: before_mutate()  # noqa: E701
         proc = _run_proc(argv, run=runner, timeout=_rem_timeout(UPGRADE_TIMEOUT), label="runner venv upgrade", env={k: v for k, v in env_map.items() if k != "PYTHONPATH"})
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip().splitlines()

@@ -496,4 +496,58 @@ class WorkerServiceTests(unittest.TestCase):
             cp_nostale = worker_service.verify_control_plane_pairing(url, token="x" * 20, check_auth=True, worker_id="w-mac-1", http_get=lambda u, _h, _t: (200, rz_ok if u.endswith("/readyz") else ws_nostale, None))
             with redirect_stdout(io.StringIO()): rc_emit = worker_service._emit(cp_bad, as_json=True)  # noqa: E701
             self.assertEqual((hp, cp_bad["ok"], cp_bad["control_plane_checked"], cp_bad["control_plane_ok"], "invalid control-plane URL" in cp_bad["control_plane_error"], "Control plane: failed" in worker_service.render_worker_text(cp_bad), rc_emit, cp_wrong["ok"], cp_plain["control_plane_url"], cp_plain["healthy"], cp_plain["control_plane_auth_ready"], cp_plain["control_plane_url_conflict"], cp_conf["ok"], cp_cgonly["ok"], cp_cgonly["control_plane_auth_ready"], cp_nourl["ok"], cp_nourl["control_plane_auth_ready"], cp_rem["ok"], cp_rem["control_plane_ok"], cp_rem["control_plane_error"], cp_rem_to[0] >= worker_service.runners.SSH_TIMEOUT + 2 * worker.DEFAULT_HTTP_TIMEOUT_SECONDS + 10.0, cp_nostale["worker_status"]["worker_online"], cp_nostale["worker_status"]["online_workers"]), ([], False, True, False, True, True, 1, False, "https://other.example.invalid", True, False, True, False, False, False, False, False, False, False, "auth mismatch", True, False, 0))
+
+    def test_drain_guards_explicit_repair_verify_release_and_readonly_locks(self) -> None:
+        cp = lambda a, rc=0, out="", err="": subprocess.CompletedProcess(a, rc, out, err)  # noqa: E731
+        with tempfile.TemporaryDirectory() as tmp:
+            h, vp = Path(tmp), Path(tmp) / "venv"
+            (vp / "bin").mkdir(parents=True)
+            (vp / "pyvenv.cfg").write_text("", encoding="utf-8")
+            py, pl, ev = vp / "bin/python", h / "worker.plist", h / "worker.env"
+            py.write_text("", encoding="utf-8")
+            ev.write_text("CODE_MOWER_WORKER_TOKEN=cmw-drain-test-tok\nCODE_MOWER_CONTROL_PLANE_URL=https://gate.example.com\n", encoding="utf-8")
+            os.chmod(ev, 0o600)
+            pl.write_bytes(plistlib.dumps({"Label": worker_service.LAUNCHAGENT_LABEL, "ProgramArguments": [str(py), "-m", "code_mower.worker", "--control-plane-url", "https://gate.example.com", "--env-file", str(ev)]}))
+            # 1) Explicit --version without --no-downgrade repairs a broken worker installation.
+            installed = [False]
+            def repair_run(a: list[str], **_k: object) -> subprocess.CompletedProcess[str]:
+                if "install" in a:
+                    installed[0] = True
+                    return cp(a, 0)
+                if "--version" in a and "pip" in a:
+                    return cp(a, 0, "pip 24.0\n")
+                if "--version" in a:
+                    return cp(a, 0, "code-mower 3.1.0\n") if installed[0] else cp(a, 1, err="ImportError: corrupt")
+                return cp(a, 0)
+            rep = worker_service.run_worker_self_update(version="3.1.0", apply=True, no_launchctl=True, plist_path=pl, home=h, run=repair_run, env={})
+            self.assertTrue(rep["ok"] and installed[0] and rep["after_version"] == "3.1.0")
+            # 2) --verify-release fails closed during dry-run when PyPI release is missing/yanked.
+            with mock.patch.object(self_update, "fetch_pypi_version", side_effect=self_update.SelfUpdateError("version 9.9.9 not found")):
+                self.assertRaisesRegex(worker_service.WorkerServiceError, "9.9.9 not found", worker_service.run_worker_self_update, version="9.9.9", verify_release=True, apply=False, no_launchctl=True, plist_path=pl, home=h, run=lambda a, **_k: cp(a, 0, "code-mower 3.0.0\n") if "code_mower.cli" in a else cp(a, 0), env={})
+            # 3) --no-downgrade refuses downgrade and --require-drain-owner refuses lost drain.
+            self.assertRaisesRegex(worker_service.WorkerServiceError, "refusing worker downgrade", worker_service.run_worker_self_update, version="3.0.0", no_downgrade=True, apply=True, no_launchctl=True, plist_path=pl, home=h, run=lambda a, **_k: cp(a, 0, "code-mower 3.1.0\n") if "--version" in a else cp(a, 0), env={})
+            lost_http = lambda _u, _h, _t: (200, json.dumps({"schema": worker_service._WORKER_STATUS_SCHEMA, "draining": False, "global_draining": False, "draining_workers": [], "in_flight_jobs": 0, "workers": []}).encode(), None)  # noqa: E731
+            self.assertRaisesRegex(worker_service.WorkerServiceError, "global drain ownership lost", worker_service.run_worker_self_update, version="3.1.0", require_drain_owner="owner-1", control_plane_url="https://gate.example.com", apply=True, no_launchctl=True, plist_path=pl, home=h, run=lambda a, **_k: cp(a, 0, "code-mower 3.0.0\n") if "code_mower.cli" in a else (cp(a, 0, "/p/cm.py\n") if "-c" in a else cp(a, 0)), http_get=lost_http, env={})
+            # 4) Local worker LaunchAgent conflict detection catches Program overrides and shared runner venvs.
+            lpl, rv_p = h / "Library/LaunchAgents/com.custom.worker.plist", h / "rv"
+            lpl.parent.mkdir(parents=True, exist_ok=True)
+            (rv_p / "bin").mkdir(parents=True)
+            (rv_p / "pyvenv.cfg").write_text("", encoding="utf-8")
+            (rv_p / "bin/python").write_text("", encoding="utf-8")
+            os.chmod(rv_p / "bin/python", 0o755)
+            lpl.write_bytes(plistlib.dumps({"Label": "com.custom.worker", "Program": str(rv_p / "bin/python"), "ProgramArguments": [str(py), "-m", "code_mower.worker"]}))
+            self.assertIsNotNone(worker_service._check_local_worker_conflict({"HOME": str(h), "CODE_MOWER_RUNNER_VENV": str(rv_p)}, check_launchd=False, run=lambda *_a, **_k: self.fail("no exec")))
+            self.assertRaisesRegex(self_update.SelfUpdateError, "local worker LaunchAgent shares", worker_service._verify_self_update_drain, None, None, None, check_local_worker=True, env={"HOME": str(h), "CODE_MOWER_RUNNER_VENV": str(rv_p)})
+            # 5) _non_venv_lock_cm falls back cleanly to lk_home when purelib is non-writable or raises EACCES.
+            shared_pl = h / "shared_purelib"
+            shared_pl.mkdir()
+            with mock.patch.object(os, "access", return_value=False), self_update._non_venv_lock_cm(str(shared_pl), lk_home=h, fallback_key="ro-key"):
+                ro_exists = (h / ".local/state/code-mower" / f"self-update-{__import__('hashlib').sha256(b'ro-key').hexdigest()[:16]}.lock").is_file()
+            with mock.patch.object(worker_service.runners, "_venv_upgrade_lock", side_effect=PermissionError(13, "denied")), self_update._non_venv_lock_cm(str(shared_pl), lk_home=h, fallback_key="eacces-key"):
+                eacces_exists = (h / ".local/state/code-mower" / f"self-update-{__import__('hashlib').sha256(b'eacces-key').hexdigest()[:16]}.lock").is_file()
+            self.assertEqual((ro_exists, eacces_exists), (True, True))
+            # 6) _verify_self_update_drain fails closed on /readyz version mismatch and lost drain.
+            bad_rz = lambda u, _h, _t: (200, json.dumps({"schema": worker_service._CLOUD_GATE_HEALTH_SCHEMA, "status": "ok", "version": "3.0.0"}).encode(), None)  # noqa: E731
+            self.assertRaisesRegex(self_update.SelfUpdateError, "Cloud Gate /readyz", worker_service._verify_self_update_drain, "https://gate.example.com", None, None, target_version="3.1.0", check_gate_version=True, http_get=bad_rz)
+            self.assertRaisesRegex(self_update.SelfUpdateError, "global drain ownership lost", worker_service._verify_self_update_drain, "https://gate.example.com", "tok-123", "owner-1", http_get=lost_http)
 if __name__ == "__main__": unittest.main()  # noqa: E701

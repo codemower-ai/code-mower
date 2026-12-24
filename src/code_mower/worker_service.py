@@ -3,12 +3,12 @@ from __future__ import annotations
 
 import argparse, http.client, json, os, plistlib, re, secrets, shlex, shutil, socket, stat, subprocess, sys, time  # noqa: E401
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import Any, TextIO
 from urllib import error as urlerror, parse as urlparse, request as urlrequest
 
-from . import __version__, runners, self_update, worker
+from . import __version__, file_locks, runners, self_update, worker
 
 SCHEMA_VERSION, LAUNCHAGENT_LABEL, DEFAULT_PLIST_REL, DEFAULT_LOG_DIR_REL = "code_mower.worker_service.v1", "com.codemower.worker", Path("Library/LaunchAgents/com.codemower.worker.plist"), Path(".local/state/code-mower")
 DEFAULT_LANES, CLOUD_GATE_URL_ENV_KEY, DEFAULT_AGY_COMMAND = worker.DEFAULT_LANES, "CODE_MOWER_CLOUD_GATE_URL", "agy"
@@ -730,36 +730,311 @@ def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequen
         ok = bool(cp["ok"] and svc.get("ok"))
     report["ok"] = report["paired"] = ok
     return report
-def run_worker_self_update(*, version: str | None = None, host: str | None = None, plist_path: str | Path | None = None, env_file: str | Path | None = None, apply: bool = False, no_launchctl: bool = False, run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None, self_update_fn: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
+def _venv_incl_sys(venv_root: Path | None) -> bool:
+    if venv_root is None:
+        return False
+    try:
+        for line in (venv_root / "pyvenv.cfg").read_text(encoding="utf-8", errors="ignore").splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                if k.strip().lower() == "include-system-site-packages" and v.strip().lower() == "true":
+                    return True
+        return False
+    except OSError:
+        return True
+
+
+def _shares_local_install(
+    py_path: str,
+    *,
+    env: Mapping[str, str],
+    base_home: Path | None,
+    pl_env: Mapping[str, Any] | None = None,
+    run: RunFn = subprocess.run,
+    probe_python: bool = False,
+) -> tuple[bool, str | None]:
+    try:
+        rv = runners.detect_local_runner_venv(env=env, home=base_home)
+    except runners.RunnerError as exc:
+        return True, f"unable to inspect local shared runner venv ({exc}); rerun with --skip-local"
+    cli_p, w_p = Path(sys.executable), Path(os.path.abspath(py_path))
+    cli_v = Path(os.path.realpath(str(cli_p.parent.parent))) if (cli_p.parent.parent / "pyvenv.cfg").is_file() else None
+    w_v = Path(os.path.realpath(str(w_p.parent.parent))) if (w_p.parent.parent / "pyvenv.cfg").is_file() else None
+    rv_v = Path(os.path.realpath(str(rv))) if rv is not None else None
+    us_dir = self_update.site.getusersitepackages()
+    cli_is_user = self_update._path_under(Path(__file__), us_dir)
+    if (
+        (w_v is not None and rv_v is not None and w_v == rv_v)
+        or (cli_v is not None and w_v is not None and cli_v == w_v)
+        or ((cli_v is None or cli_is_user) and (w_v is None or _venv_incl_sys(w_v)) and os.path.realpath(sys.executable) == os.path.realpath(py_path))
+        or (probe_python and isinstance(pl_env, Mapping) and str(pl_env.get("PYTHONPATH") or "").strip())
+    ):
+        return True, None
+    if not probe_python or not (cli_v is None or cli_is_user) or (w_v is not None and not _venv_incl_sys(w_v)):
+        return False, None
+    try:
+        cli_tgts = {self_update._non_venv_lock_key(sys.executable, is_user=False, run=run, env=env, strict=True)}
+        if cli_is_user and us_dir:
+            cli_tgts.add(os.path.realpath(us_dir))
+    except self_update.SelfUpdateError:
+        return True, None
+    p_env = {k: v for k, v in env.items() if not k.upper().startswith("PYTHON")}
+    if isinstance(pl_env, Mapping):
+        p_env.update({k: str(v) for k, v in pl_env.items() if isinstance(k, str) and isinstance(v, str)})
+    try:
+        proc = run(
+            [py_path, "-P", "-c", "import os, site, sys; print('\\n'.join(os.path.realpath(p) for p in [*sys.path, *(site.getsitepackages() if hasattr(site, 'getsitepackages') else ()), *([site.getusersitepackages()] if site.ENABLE_USER_SITE else ())] if p))"],
+            shell=False, capture_output=True, text=True, check=False, timeout=15.0, env=p_env,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return True, None
+    if proc.returncode != 0:
+        return True, None
+    return bool(cli_tgts & {os.path.realpath(ln.strip()) for ln in (proc.stdout or "").splitlines() if ln.strip()}), None
+
+
+def _check_local_worker_conflict(
+    env: Mapping[str, str],
+    *,
+    check_launchd: bool,
+    run: RunFn,
+    probe_python: bool = False,
+) -> str | None:
+    conflict_msg = "local worker LaunchAgent shares this CLI or shared runner Python installation; rerun with --skip-local and upgrade the worker via --worker-hosts or `code-mower worker self-update --apply` while drained"
+    try:
+        base_home = runners._resolve_home(None, None if env is os.environ else env)
+    except runners.RunnerError as exc:
+        return f"unable to resolve home directory for local worker conflict check ({exc}); rerun with --skip-local"
+    if base_home is not None and os.path.lexists(pl_dir := _plist_path(None, home=base_home).parent):
+        if os.path.islink(pl_dir) or not os.path.isdir(pl_dir):
+            return f"invalid LaunchAgents directory ({pl_dir}); rerun with --skip-local"
+        try:
+            cands = [c for c in sorted(pl_dir.iterdir()) if c.suffix == ".plist"]
+        except OSError as exc:
+            return f"unable to inspect LaunchAgents directory ({exc}); rerun with --skip-local"
+        for cand in cands:
+            if cand.is_symlink() and cand.name.startswith(LAUNCHAGENT_LABEL):
+                return f"symlinked worker LaunchAgent plist ({cand}); rerun with --skip-local after inspecting local worker service"
+            tp = Path(os.path.realpath(cand)) if cand.is_symlink() else cand
+            if not tp.is_file():
+                continue
+            _, pl, pl_err = runners._load_plist_checked(tp)
+            raw_p, pa = (pl.get("Program"), pl.get("ProgramArguments")) if pl is not None else (None, None)
+            eff_p = [raw_p, *pa[1:]] if (isinstance(raw_p, str) and raw_p.strip() and isinstance(pa, list) and pa) else pa
+            if ((pl_err or pl is None) and cand.name.startswith(LAUNCHAGENT_LABEL)) or (
+                pl is not None and (
+                    (pl.get("Label") == LAUNCHAGENT_LABEL and (raw_p is not None or not _is_worker_prog(pa)))
+                    or (raw_p is not None and not _is_worker_prog(eff_p) and _is_worker_prog(pa))
+                )
+            ):
+                return f"{'unreadable' if (pl_err or pl is None) else 'invalid'} local worker LaunchAgent plist ({cand}); rerun with --skip-local after inspecting local worker service"
+            if pl is not None and _is_worker_prog(eff_p):
+                shared, sh_err = _shares_local_install(
+                    str(eff_p[0]), env=env, base_home=base_home,
+                    pl_env=pl.get("EnvironmentVariables") if isinstance(pl.get("EnvironmentVariables"), Mapping) else None,
+                    run=run, probe_python=probe_python,
+                )
+                if shared:
+                    return sh_err or conflict_msg
+    if check_launchd and sys.platform == "darwin":
+        for dom in _launchd_domains():
+            try:
+                proc = run(["launchctl", "print", f"{dom}/{LAUNCHAGENT_LABEL}"], shell=False, capture_output=True, text=True, check=False, timeout=15.0)
+            except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+                return f"unable to inspect launchd domain {dom} for local worker ({type(exc).__name__}); rerun with --skip-local"
+            out, err = proc.stdout or "", proc.stderr or ""
+            if proc.returncode == 0:
+                m_a = _LAUNCHD_ARGS_RE.search(out)
+                l_args = [ln.strip() for ln in m_a.group(1).splitlines() if ln.strip()] if m_a else []
+                m_p = re.search(r"^\s*program\s*=\s*(\S.*)", out, re.MULTILINE)
+                l_eff = [m_p.group(1).strip(), *l_args[1:]] if (m_p and l_args) else l_args
+                if not _is_worker_prog(l_eff):
+                    return f"loaded LaunchAgent {LAUNCHAGENT_LABEL} in {dom} has unverifiable arguments; rerun with --skip-local"
+                shared, sh_err = _shares_local_install(
+                    str(l_eff[0]), env=env, base_home=base_home,
+                    pl_env={"PYTHONPATH": "1"} if re.search(r"\bPYTHONPATH\s*=>\s*\S", out) else None,
+                    run=run, probe_python=probe_python,
+                )
+                if shared:
+                    return sh_err or conflict_msg
+            elif not (
+                proc.returncode in {3, 112, 113, 125}
+                or _NOT_LOADED_RE.search(f"{err}\n{out}")
+                or _GUI_DOMAIN_UNAVAILABLE_RE.search(f"{err}\n{out}")
+                or (dom.startswith("gui/") and _is_gui_domain_unavailable(proc, gui_domain=dom, run=run))
+            ):
+                return f"unable to inspect launchd domain {dom} for local worker ({err.strip() or f'exit {proc.returncode}'}); rerun with --skip-local"
+    return None
+
+
+def _read_drain_token(stream: TextIO | None = None) -> str:
+    try:
+        return _read_token_stdin(stream)
+    except WorkerServiceError as exc:
+        raise self_update.SelfUpdateError(str(exc)) from exc
+
+
+def _verify_self_update_drain(
+    control_plane_url: str | None,
+    drain_token: str | None,
+    run_owner: str | None,
+    *,
+    target_version: str | None = None,
+    check_gate_version: bool = False,
+    env: Mapping[str, str] | None = None,
+    run: RunFn | None = None,
+    check_local_worker: bool = False,
+    http_get: HttpGetFn | None = None,
+) -> None:
+    if check_local_worker:
+        lw_err = _check_local_worker_conflict(os.environ if env is None else env, check_launchd=True, run=(subprocess.run if run is None else run), probe_python=True)
+        if lw_err is not None:
+            raise self_update.SelfUpdateError(lw_err)
+    cg: str | None = None
+    if control_plane_url:
+        try:
+            cg = worker._validate_control_plane_url(control_plane_url, allow_insecure_localhost=True)
+        except (worker.WorkerError, ValueError) as exc:
+            raise self_update.SelfUpdateError(str(exc)) from exc
+    getter = _default_http_get if http_get is None else http_get
+    if check_gate_version:
+        if not cg:
+            raise self_update.SelfUpdateError("--check-gate-version requires --control-plane-url")
+        rc, raw, err = getter(f"{cg}/readyz", {"Accept": "application/json", "User-Agent": f"{self_update.PACKAGE_NAME}/{__version__}"}, self_update.DEFAULT_HTTP_TIMEOUT)
+        rz = _parse_json_object(raw) if (err is None and rc == 200) else None
+        try:
+            ver_ok = rz is not None and isinstance(rv := rz.get("version"), str) and (
+                target_version is None or self_update._parse_version(self_update.validate_version(rv.strip().lstrip("vV"))) == self_update._parse_version(target_version)
+            )
+        except ValueError:
+            ver_ok = False
+        if rz is None or rz.get("schema") != _CLOUD_GATE_HEALTH_SCHEMA or str(rz.get("status") or "").strip().lower() != "ok" or bool(rz.get("owner_action")) or (run_owner is not None and rz.get("worker_api_enabled") is False) or not ver_ok:
+            raise self_update.SelfUpdateError(f"Cloud Gate /readyz unhealthy or version mismatch ({rz.get('version') if rz else 'unknown'} != {target_version or 'unknown'})")
+    if run_owner is not None:
+        if not cg or not drain_token:
+            raise self_update.SelfUpdateError("global drain ownership lost while waiting for local upgrade lock")
+        sc, raw, err = getter(f"{cg}/worker/status", {"Accept": "application/json", "Authorization": f"Bearer {drain_token}", "User-Agent": f"{self_update.PACKAGE_NAME}/{__version__}"}, self_update.DEFAULT_HTTP_TIMEOUT)
+        st = _parse_json_object(raw) if (err is None and sc == 200) else None
+        ok_drain = (
+            st is not None
+            and st.get("schema") == _WORKER_STATUS_SCHEMA
+            and st.get("draining") is True
+            and st.get("global_draining") is True
+            and isinstance(dws := st.get("draining_workers"), list)
+            and len(dws) == 1
+            and isinstance(dws[0], Mapping)
+            and dws[0].get("worker_id") == "*"
+            and dws[0].get("requested_by") == run_owner
+            and type(st.get("in_flight_jobs")) is int
+            and st["in_flight_jobs"] == 0
+            and isinstance(ws := st.get("workers"), list)
+            and all(isinstance(w, Mapping) and isinstance(w.get("stale"), bool) and (w["stale"] or (type(w.get("active_jobs")) is int and w["active_jobs"] == 0)) for w in ws)
+        )
+        if not ok_drain:
+            raise self_update.SelfUpdateError("global drain ownership lost while waiting for local upgrade lock")
+
+
+def run_worker_self_update(*, version: str | None = None, host: str | None = None, plist_path: str | Path | None = None, env_file: str | Path | None = None, apply: bool = False, no_downgrade: bool = False, verify_release: bool = False, require_drain_owner: str | None = None, control_plane_url: str | None = None, check_gate_version: bool = False, no_launchctl: bool = False, run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None, self_update_fn: Callable[..., dict[str, Any]] | None = None, http_get: HttpGetFn | None = None, _lock_stack: ExitStack | None = None) -> dict[str, Any]:
+    if _lock_stack is None:
+        with ExitStack() as ls: return run_worker_self_update(version=version, host=host, plist_path=plist_path, env_file=env_file, apply=apply, no_downgrade=no_downgrade, verify_release=verify_release, require_drain_owner=require_drain_owner, control_plane_url=control_plane_url, check_gate_version=check_gate_version, no_launchctl=no_launchctl, run=run, env=env, home=home, self_update_fn=self_update_fn, http_get=http_get, _lock_stack=ls)  # noqa: E701
     if version is not None:
         try: version = self_update.validate_version(version)  # noqa: E701
         except ValueError as exc: raise WorkerServiceError(str(exc)) from exc  # noqa: E701
+    if require_drain_owner is not None: _req(isinstance(require_drain_owner, str) and bool(require_drain_owner.strip()) and len(require_drain_owner) <= 128 and not any(ord(c) < 32 or ord(c) == 127 for c in require_drain_owner), "invalid --require-drain-owner value")  # noqa: E701
+    if control_plane_url is not None:
+        try: worker._validate_control_plane_url(control_plane_url, allow_insecure_localhost=True)  # noqa: E701
+        except (worker.WorkerError, ValueError) as exc: raise WorkerServiceError(str(exc)) from exc  # noqa: E701
     runner = subprocess.run if run is None else run
-    if host is not None: return _run_remote(host, ["code-mower", "worker", "self-update", "--json", *(["--apply"] if apply else []), *(["--no-launchctl"] if no_launchctl else [])], run=runner, extras={"--version": version, "--plist-path": plist_path, "--env-file": env_file}, timeout=runners.REMOTE_UPGRADE_SSH_TIMEOUT, expected_action="self-update")  # noqa: E701
+    if host is not None: return _run_remote(host, ["code-mower", "worker", "self-update", "--json", *(["--apply"] if apply else []), *(["--no-downgrade"] if no_downgrade else []), *(["--verify-release"] if verify_release else []), *(["--check-gate-version"] if check_gate_version else []), *(["--no-launchctl"] if no_launchctl else [])], run=runner, extras={"--version": version, "--plist-path": plist_path, "--env-file": env_file, "--require-drain-owner": require_drain_owner, "--control-plane-url": control_plane_url}, timeout=runners.REMOTE_UPGRADE_SSH_TIMEOUT, expected_action="self-update")  # noqa: E701
     base_home = _home(home, env)
+    tp, mutated, pl_prog = _plist_path(plist_path, home=base_home), False, []
+    def _check_drain(cur_prog: Sequence[Any], *, check_target_ver: str | None = None, forbid_downgrade: bool | None = None, live_target_ver: str | None = None) -> None:
+        pl_env = _env_path(_plist_flag(cur_prog, "--env-file"), home=base_home); _req(env_file is None or os.path.realpath(_env_path(env_file, home=base_home)) == os.path.realpath(pl_env), "worker --env-file does not match LaunchAgent plist --env-file"); w_env, allow_loc = _load_env(pl_env), ("--allow-insecure-localhost" in cur_prog)  # noqa: E702
+        try: cp_u, env_cp = worker._validate_control_plane_url(str(_plist_flag(cur_prog, "--control-plane-url") or w_env.get(worker.CONTROL_PLANE_URL_ENV_KEY) or ""), allow_insecure_localhost=allow_loc), worker._validate_control_plane_url(str(w_env.get(worker.CONTROL_PLANE_URL_ENV_KEY) or ""), allow_insecure_localhost=allow_loc); chk_u = [env_cp, *(worker._validate_control_plane_url(raw.strip(), allow_insecure_localhost=allow_loc) for raw in (w_env.get(CLOUD_GATE_URL_ENV_KEY), control_plane_url) if isinstance(raw, str) and raw.strip())]  # noqa: E701, E702
+        except (worker.WorkerError, ValueError) as exc: raise WorkerServiceError(f"unable to revalidate drain ownership: {exc}") from exc  # noqa: E701
+        _req(all(u == cp_u for u in chk_u), "worker control-plane URL conflicts with worker.env or requested gate before sending credentials")
+        h_pref, eff_wid, svc_running, svc_stopped = (re.sub(r"[^A-Za-z0-9._-]+", "-", socket.gethostname()).strip(".-") or "worker")[:96], _plist_flag(cur_prog, "--worker-id"), False, False
+        if sys.platform == "darwin" and not no_launchctl:
+            svc_st = run_worker_service_status(env_file=pl_env, plist_path=tp, no_launchctl=False, run=runner, env=env, home=base_home); svc_running, svc_stopped = (svc_st.get("running") is not False), (svc_st.get("running") is False)  # noqa: E702
+            _req((svc_st.get("healthy") is True if svc_running else not any(isinstance(i, str) and ("launchctl print failed" in i or "multiple launchd domains" in i) for i in (svc_st.get("issues") or ()))), f"loaded LaunchAgent unhealthy or ambiguous before worker upgrade: {'; '.join(svc_st.get('issues') or ())}")
+            _req(svc_st.get("loaded") is not True or (isinstance(dom := svc_st.get("launchd_domain"), str) and (lp := _run_cmd(["launchctl", "print", f"{dom}/{LAUNCHAGENT_LABEL}"], run=runner)).returncode == 0 and (ma := _LAUNCHD_ARGS_RE.search(lp.stdout or "")) is not None and [ln.strip() for ln in ma.group(1).splitlines() if ln.strip()] == [str(x) for x in cur_prog] and ((mp_exe := re.search(r"^\s*program\s*=\s*(\S.*)", lp.stdout or "", re.MULTILINE)) is None or mp_exe.group(1).strip() == str(cur_prog[0])) and (not svc_running or ((mp := _PID_RE.search(lp.stdout or "")) is not None and int(mp.group(1)) == svc_st.get("pid") and isinstance(svc_st.get("worker_id"), str) and bool(svc_st["worker_id"])))), f"loaded LaunchAgent {LAUNCHAGENT_LABEL} arguments or identity drifted from plist {tp}")
+            eff_wid = eff_wid or svc_st.get("worker_id")
+        if check_gate_version:
+            rc, rraw, rerr = (http_get or _default_http_get)(f"{cp_u}/readyz", {"Accept": "application/json", "User-Agent": f"code-mower-worker/{__version__}"}, worker.DEFAULT_HTTP_TIMEOUT_SECONDS); rz = _parse_json_object(rraw) if (rerr is None and rc == 200) else None  # noqa: E702
+            try: rz_ver_ok = check_target_ver is not None and rz is not None and isinstance(rv := rz.get("version"), str) and self_update._parse_version(self_update.validate_version(rv.strip().lstrip("vV"))) == self_update._parse_version(check_target_ver)  # noqa: E701
+            except ValueError: rz_ver_ok = False  # noqa: E701
+            _req(rz is not None and rz.get("schema") == _CLOUD_GATE_HEALTH_SCHEMA and str(rz.get("status") or "").strip().lower() == "ok" and not bool(rz.get("owner_action")) and rz.get("worker_api_enabled") is not False and rz_ver_ok, f"Cloud Gate /readyz unhealthy or version mismatch ({rz.get('version') if rz else 'unknown'} != {check_target_ver or 'unknown'}) under worker lock")
+        if require_drain_owner is not None:
+            sc, sraw, serr = (http_get or _default_http_get)(f"{cp_u}/worker/status", {"Accept": "application/json", "Authorization": f"Bearer {w_env[worker.WORKER_TOKEN_ENV_KEY]}", "User-Agent": f"code-mower-worker/{__version__}"}, worker.DEFAULT_HTTP_TIMEOUT_SECONDS); st = _parse_json_object(sraw) if (serr is None and sc == 200) else None  # noqa: E702
+            _req(st is not None and st.get("schema") == _WORKER_STATUS_SCHEMA and st.get("draining") is True and st.get("global_draining") is True and isinstance(dws := st.get("draining_workers"), list) and len(dws) == 1 and isinstance(dws[0], Mapping) and dws[0].get("worker_id") == "*" and dws[0].get("requested_by") == require_drain_owner and type(st.get("in_flight_jobs")) is int and st["in_flight_jobs"] == 0 and isinstance(ws := st.get("workers"), list) and all(isinstance(w, Mapping) and isinstance(w.get("stale"), bool) and ((w["stale"] and (svc_stopped or (w.get("worker_id") != eff_wid if eff_wid is not None else not (isinstance(w.get("worker_id"), str) and w["worker_id"].startswith(f"{h_pref}-"))))) or (type(w.get("active_jobs")) is int and w["active_jobs"] == 0)) for w in ws), "global drain ownership lost or jobs in flight after acquiring worker upgrade lock")
+            _req((not svc_running) or (isinstance(eff_wid, str) and any(w.get("worker_id") == eff_wid and w.get("stale") is False for w in ws)), f"running worker {eff_wid or 'unknown'} is not online on control plane {cp_u}")
+            _req((not svc_stopped) or (not isinstance(eff_wid, str)) or (not any(w.get("worker_id") == eff_wid and w.get("stale") is False for w in ws)), f"stopped worker {eff_wid} collides with an active worker on control plane {cp_u}")
+            if (no_downgrade if forbid_downgrade is None else forbid_downgrade) and (lv_tgt := live_target_ver or check_target_ver) is not None:
+                for lw in (w for w in ws if not w["stale"] and (w.get("worker_id") == eff_wid if eff_wid is not None else (isinstance(w.get("worker_id"), str) and w["worker_id"].startswith(f"{h_pref}-")))):
+                    try: lv_ok = isinstance(raw_lv := lw.get("version"), str) and self_update._parse_version(self_update.validate_version(raw_lv.strip().lstrip("vV"))) <= self_update._parse_version(lv_tgt)  # noqa: E701
+                    except ValueError: lv_ok = False  # noqa: E701
+                    _req(lv_ok, f"refusing worker downgrade: live worker {lw.get('worker_id')} reports version {lw.get('version') or 'unknown'} vs target {lv_tgt}")
+    if self_update_fn is None or (apply and (require_drain_owner is not None or check_gate_version)):
+        pl_dict = _load_owned_plist(tp, "update"); pl_prog = pl_dict["ProgramArguments"] if (pl_dict.get("Program") is None and _is_worker_prog(pl_dict.get("ProgramArguments"))) else []; _req(bool(pl_prog), f"LaunchAgent plist invalid or missing worker ProgramArguments: {tp}")  # noqa: E702
+    chk_ver = version
     if self_update_fn is not None:
-        try: upd = self_update_fn(version=version, dry_run=not apply, skip_runner_venv=True, run=runner, env=env, home=home)  # noqa: E701
+        if apply and (require_drain_owner is not None or check_gate_version): _check_drain(pl_prog, check_target_ver=chk_ver)  # noqa: E701
+        try: upd = self_update_fn(version=version, dry_run=not apply, skip_runner_venv=True, run=runner, env=env, home=home, **({"no_downgrade": True} if no_downgrade else {}))  # noqa: E701
         except (self_update.SelfUpdateError, ValueError) as exc: raise WorkerServiceError(str(exc)) from exc  # noqa: E701
+        mutated = bool(apply and (upd.get("status") == "updated" or not upd.get("ok")))
     else:
-        pl_dict = _load_owned_plist(tp := _plist_path(plist_path, home=base_home), "update")
-        pl_prog = pl_dict["ProgramArguments"] if (pl_dict.get("Program") is None and _is_worker_prog(pl_dict.get("ProgramArguments"))) else []
-        _req(bool(pl_prog), f"LaunchAgent plist invalid or missing worker ProgramArguments: {tp}")
-        d_py = Path(os.path.abspath(pl_prog[0]))
-        try: target_ver = version if version is not None else self_update.fetch_pypi_version()  # noqa: E701
+        d_py = Path(os.path.abspath(pl_prog[0])); d_v, d_real = (Path(os.path.realpath(str(d_py.parent.parent))) if (d_py.parent.parent / "pyvenv.cfg").is_file() else None), os.path.realpath(str(d_py))  # noqa: E702
+        try: chk_ver = target_ver = version if version is not None else self_update.fetch_pypi_version()  # noqa: E701
         except (self_update.SelfUpdateError, ValueError) as exc: raise WorkerServiceError(str(exc)) from exc  # noqa: E701
         inst_env = {**{k: v for k, v in (os.environ if env is None else env).items() if not k.upper().startswith(("PIP_", "PYTHON", "UV_")) and k.upper() not in {"VIRTUAL_ENV", "CONDA_PREFIX"}}, "PIP_CONFIG_FILE": os.devnull, "PIP_USER": "0", "PYTHONNOUSERSITE": "1", "UV_NO_CACHE": "1", "UV_NO_CONFIG": "1"}
-        before_ver = runners._probe_python_version(d_py, run=runner, env=inst_env)
-        already_ok = version is None and before_ver is not None and self_update._parse_version(before_ver) >= self_update._parse_version(target_ver)
+        try:
+            d_lk = self_update._non_venv_lock_key(d_py, run=runner, env=inst_env, strict=True) if (apply and d_v is None) else ""; (apply and _lock_stack.enter_context(runners._venv_upgrade_lock(d_v, timeout_seconds=self_update.INSTALLER_TIMEOUT) if d_v is not None else self_update._non_venv_lock_cm(d_lk, lk_home=base_home, timeout_seconds=self_update.INSTALLER_TIMEOUT)))  # noqa: E702
+            if apply:
+                pl_dict = _load_owned_plist(tp, "update"); pl_prog = pl_dict["ProgramArguments"] if (pl_dict.get("Program") is None and _is_worker_prog(pl_dict.get("ProgramArguments"))) else []; n_py = Path(os.path.abspath(pl_prog[0])) if pl_prog else None  # noqa: E702
+                n_v = Path(os.path.realpath(str(n_py.parent.parent))) if (n_py is not None and (n_py.parent.parent / "pyvenv.cfg").is_file()) else None; _req(n_py is not None and os.path.realpath(str(n_py)) == d_real and ((d_v == n_v) if (d_v is not None or n_v is not None) else (self_update._non_venv_lock_key(n_py, run=runner, env=inst_env, strict=True) == d_lk)), f"LaunchAgent plist changed while waiting for worker upgrade lock: {tp}"); d_py = n_py  # noqa: E702
+        except (self_update.SelfUpdateError, file_locks.FileLockError, OSError) as exc: raise WorkerServiceError(f"unable to lock worker venv for self-update: {exc}") from exc  # noqa: E701
+        eff_probe_env = {**{k: v for k, v in (os.environ if env is None else env).items() if not k.upper().startswith("PYTHON")}, **({k: str(v) for k, v in pl_ev.items() if isinstance(k, str) and isinstance(v, str)} if isinstance(pl_ev := pl_dict.get("EnvironmentVariables"), Mapping) else {})}
+        def _probe_ver(pe: Mapping[str, str], *, check_dist: bool = False) -> tuple[str | None, bool]:
+            try: pv = _run_cmd([str(d_py), "-P", "-m", "code_mower.cli", "--version"], run=runner, timeout=runners.VERIFY_TIMEOUT, env=pe)  # noqa: E701
+            except WorkerServiceError: return None, False  # noqa: E701
+            if pv.returncode == 0 and (m := runners.VERSION_TOKEN_RE.search(pv.stdout or "")):
+                try: return runners.validate_version(m.group(1)), True  # noqa: E701
+                except ValueError: return None, False  # noqa: E701
+            return (None, False) if pv.returncode == 0 else (None, bool(re.search(r"No module named ['\"]code_mower['\"]", f"{pv.stderr or ''}\n{pv.stdout or ''}") and (not check_dist or not runners._venv_has_dist_info(d_v, d_py))))
+        def _probe_path(pe: Mapping[str, str]) -> tuple[str | None, bool]:
+            try: pp = _run_cmd([str(d_py), "-P", "-c", "import code_mower, os; print(os.path.realpath(code_mower.__file__ or ''))"], run=runner, timeout=runners.VERIFY_TIMEOUT, env=pe); return (pp.stdout.strip(), True) if pp.returncode == 0 else (None, False)  # noqa: E701, E702
+            except WorkerServiceError: return None, False  # noqa: E701
+        (before_ver, before_ok), (eff_ver, eff_ok) = _probe_ver(inst_env, check_dist=d_v is not None), _probe_ver(eff_probe_env)
+        already_ok = before_ok and eff_ok and eff_ver is not None and ((self_update._parse_version(eff_ver) >= self_update._parse_version(target_ver) and (before_ver is None or self_update._parse_version(before_ver) >= self_update._parse_version(target_ver))) if version is None else (no_downgrade and self_update._parse_version(eff_ver) == self_update._parse_version(target_ver) and (before_ver is None or self_update._parse_version(before_ver) == self_update._parse_version(target_ver)))); forbid_dg = (version is not None and no_downgrade) or (version is None and not already_ok)  # noqa: E702
+        if forbid_dg: _req(before_ok and eff_ok and (eff_ver is not None or not no_downgrade) and all(self_update._parse_version(v) <= self_update._parse_version(target_ver) for v in (before_ver, eff_ver) if v is not None), f"refusing worker downgrade from {max((v for v in (before_ver, eff_ver) if v is not None), key=self_update._parse_version, default='unknown')} to {target_ver}; omit --no-downgrade to downgrade explicitly")  # noqa: E701
+        if not already_ok:
+            if eff_ok and eff_ver is not None:
+                _req(before_ok and before_ver == eff_ver and ((ip := _probe_path(inst_env))[1] and (ep := _probe_path(eff_probe_env))[1] and ip[0] == ep[0] and (runner is not subprocess.run or bool(ip[0]))), f"worker effective environment ({eff_ver}) shadows isolated target ({before_ver or 'missing'}); upgrade the active installation or use a dedicated worker venv")
+            elif before_ok and before_ver is not None and not eff_ok:
+                _req(False, "worker effective environment failed probe while isolated target is installed; inspect LaunchAgent PYTHONPATH/user-site before updating")
+            if verify_release and version is not None:
+                try:
+                    self_update.fetch_pypi_version(target_ver)
+                except (self_update.SelfUpdateError, ValueError) as exc:
+                    raise WorkerServiceError(str(exc)) from exc
         inst_argv = None if already_ok else ([str(d_py), "-P", "-m", "pip", "install", "--upgrade", "--no-cache-dir", f"{self_update.PACKAGE_NAME}=={target_ver}"] if _run_cmd([str(d_py), "-P", "-m", "pip", "--version"], run=runner, timeout=15.0, env=inst_env).returncode == 0 else ([uv_bin, "pip", "install", "--python", str(d_py), "--no-cache", "--upgrade", f"{self_update.PACKAGE_NAME}=={target_ver}"] if (uv_bin := shutil.which("uv", path=inst_env.get("PATH"))) else _req(False, f"pip and uv unavailable for worker interpreter {d_py}")))
-        proc = None if (not apply or already_ok or inst_argv is None) else _run_cmd(inst_argv, run=runner, timeout=self_update.INSTALLER_TIMEOUT, env=inst_env)
-        upd = {"ok": True if proc is None else proc.returncode == 0, "status": ("up_to_date" if already_ok else "dry_run") if proc is None else (("updated" if before_ver != target_ver else "up_to_date") if proc.returncode == 0 else "error"), "current_version": before_ver or "unknown", "new_version": before_ver if already_ok else target_ver, "command": inst_argv, "daemon_python": str(d_py), **({"error": f"worker upgrade failed (exit {proc.returncode})"} if (proc is not None and proc.returncode != 0) else {})}
+        live_after = (eff_ver or before_ver) if already_ok else target_ver
+        if apply and (require_drain_owner is not None or check_gate_version): _check_drain(pl_prog, check_target_ver=target_ver, forbid_downgrade=(no_downgrade or version is None), live_target_ver=live_after)  # noqa: E701
+        try: proc = None if (not apply or already_ok or inst_argv is None) else _run_cmd(inst_argv, run=runner, timeout=self_update.INSTALLER_TIMEOUT, env=inst_env)  # noqa: E701
+        except WorkerServiceError as exc: return {"schema_version": SCHEMA_VERSION, "action": "self-update", "host": "local", "dry_run": False, "ok": False, "status": "post_install_failed", "mutated": True, "before_version": before_ver or eff_ver or __version__, "after_version": target_ver, "error": str(exc), "restart": None, "service": None}  # noqa: E701
+        mutated = proc is not None
+        upd = {"ok": True if proc is None else proc.returncode == 0, "status": ("up_to_date" if already_ok else "dry_run") if proc is None else (("updated" if before_ver != target_ver else "up_to_date") if proc.returncode == 0 else "error"), "current_version": before_ver or eff_ver or "unknown", "new_version": (eff_ver or before_ver) if already_ok else target_ver, "command": inst_argv, "daemon_python": str(d_py), **({"error": f"worker upgrade failed (exit {proc.returncode})"} if (proc is not None and proc.returncode != 0) else {})}
     base = {"schema_version": SCHEMA_VERSION, "action": "self-update", "host": "local", "dry_run": not apply, "before_version": str(upd.get("current_version") or __version__), "after_version": str(upd.get("new_version") or upd.get("target_version") or __version__), "update": upd}
-    if not apply or not upd.get("ok"): return {**base, "ok": bool(upd.get("ok", True)) if not apply else False, "status": "dry_run" if not apply else "error", **({"error": str(upd.get("error") or "self-update failed")} if apply else {}), "restart": None, "service": None}  # noqa: E701
-    restart, svc = run_worker_service_restart(plist_path=plist_path, no_launchctl=no_launchctl, run=runner, env=env, home=home), run_worker_service_status(env_file=env_file, plist_path=plist_path, no_launchctl=no_launchctl, run=runner, env=env, home=home)
+    if not apply or not upd.get("ok"): return {**base, "ok": bool(upd.get("ok", True)) if not apply else False, "status": "dry_run" if not apply else "error", **({"mutated": True} if (apply and mutated) else {}), **({"error": str(upd.get("error") or "self-update failed")} if apply else {}), "restart": None, "service": None}  # noqa: E701
+    try:
+        if self_update_fn is None: post_eff = _probe_ver(eff_probe_env)[0]; _req(post_eff is not None and self_update._parse_version(post_eff) == self_update._parse_version(base["after_version"]), f"effective worker daemon version ({post_eff or 'unknown'}) != expected {base['after_version']} before restart")  # noqa: E701, E702
+        if require_drain_owner is not None or check_gate_version: post_pl = _load_owned_plist(tp, "update"); _req(post_pl == pl_dict, f"LaunchAgent plist changed before worker restart: {tp}"); _check_drain(pl_prog, check_target_ver=chk_ver, forbid_downgrade=((no_downgrade or version is None) if self_update_fn is None else None), live_target_ver=(live_after if self_update_fn is None else None))  # noqa: E701, E702
+        restart, svc = run_worker_service_restart(plist_path=plist_path, no_launchctl=no_launchctl, run=runner, env=env, home=home), run_worker_service_status(env_file=env_file, plist_path=plist_path, no_launchctl=no_launchctl, run=runner, env=env, home=home)
+    except WorkerServiceError as exc: return {**base, "ok": False, "status": "post_install_failed", "mutated": mutated, "error": str(exc), "restart": None, "service": None}  # noqa: E701
     ver_mismatch = self_update_fn is None and (not isinstance(svc_ver := svc.get("version"), str) or self_update._parse_version(svc_ver) != self_update._parse_version(base["after_version"]))
     ok = bool(upd.get("ok") and restart.get("ok") and svc.get("healthy") and not ver_mismatch)
     err = f"worker daemon version ({svc.get('version') or 'unknown'}) != expected {base['after_version']}" if ver_mismatch else ("; ".join(svc.get("issues") or ()) or "worker service unhealthy after restart" if not svc.get("healthy") else None)
-    return {**base, "ok": ok, "status": str(upd.get("status") or "updated") if ok else ("verification_failed" if ver_mismatch else "unhealthy"), **({"error": err} if err else {}), "restart": restart, "service": svc}
+    return {**base, "ok": ok, "status": str(upd.get("status") or "updated") if ok else ("verification_failed" if ver_mismatch else "unhealthy"), **({"mutated": True} if (mutated and not ok) else {}), **({"error": err} if err else {}), "restart": restart, "service": svc}
 def render_worker_text(report: Mapping[str, Any]) -> str:
     action, lines = str(report.get("action") or "worker"), [f"code-mower worker {report.get('action') or 'worker'} ({report.get('host') or 'local'})"]
     if report.get("error"):
@@ -789,7 +1064,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     sub = (parser := argparse.ArgumentParser(prog="code-mower worker", description="Manage the single-process Code Mower audit worker daemon.")).add_subparsers(dest="command", required=True)
     sub.add_parser("run", add_help=False, help="Run the worker daemon in the foreground.")
     ep, lc = (("--env-file", {"type": Path, "default": None}), ("--plist-path", {"type": Path, "default": None}), ("--no-launchctl", {"action": "store_true"}), ("--json", {"action": "store_true"})), (("--lanes", {"default": ",".join(DEFAULT_LANES)}), ("--concurrency", {"type": int, "default": worker.DEFAULT_CONCURRENCY}))
-    for name, hlp, specs in (("init", "Initialize 0600 worker.env, install LaunchAgent, and run smoke probes.", (("--control-plane-url", {"default": None}), *lc, *ep, ("--import-env", {"type": Path, "default": None}), ("--rotate-token", {"action": "store_true"}), ("--apply", {"action": "store_true"}), ("--skip-smoke", {"action": "store_true"}), ("--allow-insecure-localhost", {"action": "store_true"}))), ("pair", "Pair a worker host with a Cloud Gate control plane, verify /worker/status, install LaunchAgent, and run smoke probes.", (("--control-plane-url", {"default": None}), *lc, *ep, ("--railway-service", {"default": None}), ("--railway-env", {"default": None}), ("--sync-railway", {"action": "store_true"}), ("--apply", {"action": "store_true"}), ("--skip-smoke", {"action": "store_true"}), ("--allow-insecure-localhost", {"action": "store_true"}))), ("smoke", "Run isolated provider smoke probes for worker lanes.", (("--lanes", {"default": None}), ("--env-file", {"type": Path, "default": None}), ("--host", {"default": None}), ("--timeout", {"type": float, "default": runners.DEFAULT_SMOKE_TIMEOUT}), ("--json", {"action": "store_true"}))), ("self-update", "Upgrade code-mower and restart the worker LaunchAgent.", (("--version", {"default": None}), ("--host", {"default": None}), *ep, ("--apply", {"action": "store_true"})))):
+    for name, hlp, specs in (("init", "Initialize 0600 worker.env, install LaunchAgent, and run smoke probes.", (("--control-plane-url", {"default": None}), *lc, *ep, ("--import-env", {"type": Path, "default": None}), ("--rotate-token", {"action": "store_true"}), ("--apply", {"action": "store_true"}), ("--skip-smoke", {"action": "store_true"}), ("--allow-insecure-localhost", {"action": "store_true"}))), ("pair", "Pair a worker host with a Cloud Gate control plane, verify /worker/status, install LaunchAgent, and run smoke probes.", (("--control-plane-url", {"default": None}), *lc, *ep, ("--railway-service", {"default": None}), ("--railway-env", {"default": None}), ("--sync-railway", {"action": "store_true"}), ("--apply", {"action": "store_true"}), ("--skip-smoke", {"action": "store_true"}), ("--allow-insecure-localhost", {"action": "store_true"}))), ("smoke", "Run isolated provider smoke probes for worker lanes.", (("--lanes", {"default": None}), ("--env-file", {"type": Path, "default": None}), ("--host", {"default": None}), ("--timeout", {"type": float, "default": runners.DEFAULT_SMOKE_TIMEOUT}), ("--json", {"action": "store_true"}))), ("self-update", "Upgrade code-mower and restart the worker LaunchAgent.", (("--version", {"default": None}), ("--host", {"default": None}), *ep, ("--apply", {"action": "store_true"}), ("--no-downgrade", {"action": "store_true"}), ("--verify-release", {"action": "store_true"}), ("--require-drain-owner", {"default": None}), ("--control-plane-url", {"default": None}), ("--check-gate-version", {"action": "store_true"})))):
         p = sub.add_parser(name, help=hlp)
         for fl, kw in specs: p.add_argument(fl, **kw)  # noqa: E701
         if name == "pair":
