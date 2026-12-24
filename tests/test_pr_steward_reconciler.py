@@ -36,7 +36,7 @@ class _StewardCommentServer(FakeGitHubServer):
             if method == "PATCH": hit["body"] = pl["body"]; self.patched_comments.append((cid, pl["body"]))  # noqa: E701, E702
             return _json_response(200, hit)
         if method == "GET" and len(tail) == 3 and tail[0] == "pulls" and tail[2] in {"commits", "reviews"}:
-            return _json_response(200, [] if tail[2] == "reviews" else [{"sha": self.prs[(REPO, int(tail[1]))]["head"]["sha"], "commit": {"message": "feat: x\n\nCODE_MOWER_BUILDER:cursor"}}])
+            return _json_response(200, [] if tail[2] == "reviews" else [{"sha": self.prs[(REPO, int(tail[1]))]["head"]["sha"], "commit": {"message": "feat: x"}}])
         return super().api_transport(method, url, headers, body, timeout)
 
     def setup_pr(self, pr_num: int, *, head_sha: str = SHA_A, labels: tuple[str, ...] = ("builder:cursor",), checks: list[dict[str, Any]] | None = None) -> None:
@@ -70,6 +70,7 @@ class PrStewardCiCommentsTests(unittest.TestCase):
             pol_alias = policy_parity.RepoPolicy(steward_surface_ci_failures=True, pr_ops_config={"lanes": {"codex": {"author_lane": "codex"}}, "builder_identity": {"labels": {"builder:custom-bot": "cursor"}, "fix_round_mentions": {"cursor": "@cursor"}}})
             before_alias = len(srv.posted_comments)
             srv.setup_pr(20, head_sha=SHA_A, labels=("builder:custom-bot",), checks=fail_a)
+            srv.prs[(REPO, 20)]["head"]["ref"] = "feat/custom-bot"  # No trailer or cursor/ prefix -> only label alias identifies cursor!
             Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol_alias}, state_store=store).reconcile_pr(REPO, 20, event_action="edited")
             self.assertEqual((len(srv.posted_comments), srv.posted_comments[-1][0], "@cursor" in srv.posted_comments[-1][1]), (before_alias + 1, f"/repos/{REPO}/issues/20/comments", True))
             # Stale head, draft PR, and automatic policy refresh disabling steward fail closed!
@@ -150,8 +151,21 @@ class PrStewardCiCommentsTests(unittest.TestCase):
             orig_list = rec._client.list_issue_comments
             rec._client.list_issue_comments = lambda *a, **k: (seen_list.append(bool(k.get("allow_retry", True))), orig_list(*a, **k))[1]  # type: ignore[method-assign]
             srv.setup_pr(34, head_sha=SHA_A, checks=fail_a)
-            rec._reconcile_pr_steward_ci_comments(replace(snap19, pr_number=34), srv.prs[(REPO, 34)], repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0)
+            self.assertTrue(rec._reconcile_pr_steward_ci_comments(replace(snap19, pr_number=34), srv.prs[(REPO, 34)], repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0))
             self.assertEqual((seen_cfg[:1], seen_list), ([(False, False)], [False]))
+            # Explicit draft=False required (missing draft fails closed); deleted persisted comment (404) recovers & posts fresh;
+            # housekeeping-named job with missing check_suite.id resolves CI Green when verified_non_housekeeping_workflows[run_id] matches!
+            srv.setup_pr(35, head_sha=SHA_A, checks=fail_a); srv.prs[(REPO, 35)].pop("draft", None); before_c35 = len(srv.posted_comments)  # noqa: E702
+            rec._reconcile_pr_steward_ci_comments(replace(snap19, pr_number=35), srv.prs[(REPO, 35)], repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0)
+            self.assertEqual(len(srv.posted_comments), before_c35)
+            srv.comments[(REPO, 999)] = []  # Delete PR #26's persisted comment on GitHub (404) -> recovers by posting fresh!
+            srv.set_checks(REPO, SHA_A, fail_a); before_c26_del = len(srv.posted_comments)  # noqa: E702
+            rec._reconcile_pr_steward_ci_comments(snap26, srv.prs[(REPO, 26)], repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0)
+            self.assertEqual((len(srv.posted_comments), store.get_steward_ci_comment_id(REPO, 26) != persisted_26), (before_c26_del + 1, True))
+            hk_pass = [{"name": "labeler", "head_sha": SHA_A, "status": "completed", "conclusion": "success", "details_url": "https://github.com/acme/widget/actions/runs/77", "app": {"slug": "github-actions"}}]
+            srv.statuses[(REPO, SHA_A)] = []; srv.set_checks(REPO, SHA_A, hk_pass); before_p26 = len(srv.patched_comments)  # noqa: E702
+            self.assertFalse(rec._reconcile_pr_steward_ci_comments(replace(snap26, check_runs=tuple(hk_pass), verified_non_housekeeping_workflows={77: 555}), srv.prs[(REPO, 26)], repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0))
+            self.assertEqual((len(srv.patched_comments), "CI Green" in srv.patched_comments[-1][1]), (before_p26 + 1, True))
 
 
 if __name__ == "__main__":

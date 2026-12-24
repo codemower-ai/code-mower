@@ -3694,15 +3694,15 @@ class Reconciler:
                 raise TaskDispatchError(f"audit dispatch rejected for {req.lane}")
         return tuple(labels), ((plan.current_writer or None) if plan is not None else "")
 
-    def _reconcile_pr_steward_ci_comments(self, snapshot: PullRequestSnapshot, confirmed_pr: Mapping[str, Any], *, repo_mode: str, publish_context: str | None, snapshot_policy_gen: int, resolved_labels: Sequence[str] | None = None, resolved_builder: str | None = "") -> None:
-        """Best-effort fail-closed rolling PR steward comment for actionable CI failures."""
+    def _reconcile_pr_steward_ci_comments(self, snapshot: PullRequestSnapshot, confirmed_pr: Mapping[str, Any], *, repo_mode: str, publish_context: str | None, snapshot_policy_gen: int, resolved_labels: Sequence[str] | None = None, resolved_builder: str | None = "") -> bool:
+        """Best-effort fail-closed rolling PR steward comment; returns True if live CI revalidation saw non-green/drifted CI."""
         policy = snapshot.repo_policy
-        if self._dry_run or policy is None or policy.policy_error is not None: return  # noqa: E701
+        if self._dry_run or policy is None or policy.policy_error is not None: return False  # noqa: E701
         if (not bool(getattr(policy, "steward_surface_ci_failures", False)) or repo_mode != "active"
                 or publish_context != GATE_STATUS_CONTEXT or not self._fetch_comments_metadata
                 or self._client.profile.name != "active_pr_ops" or not self._client.profile.allows_pr_ops
                 or self._client.token_provider.config.profile.name != "active_pr_ops" or self._client.token_provider.is_halted_for(repo=snapshot.repo)):
-            return
+            return False
         slug, pr_number, head_sha = snapshot.repo, snapshot.pr_number, snapshot.head_sha.lower()
         snap_branch_tag = self._branch_tag(snapshot.default_branch) if snapshot.default_branch else ""
         snap_priv = confirmed_pr["base"]["repo"].get("private") if isinstance(confirmed_pr.get("base"), Mapping) and isinstance(confirmed_pr["base"].get("repo"), Mapping) and isinstance(confirmed_pr["base"]["repo"].get("private"), bool) else None
@@ -3728,9 +3728,9 @@ class Reconciler:
         def _is_fork(pr_obj: Mapping[str, Any]) -> bool:
             hr = pr_obj["head"].get("repo") if isinstance(pr_obj.get("head"), Mapping) else None
             return not isinstance(hr, Mapping) or str(hr.get("full_name") or "").strip().lower() != slug or (snapshot.repo_id is not None and type(hr.get("id")) is int and hr["id"] != snapshot.repo_id)
-        if _is_fork(confirmed_pr) or bool(confirmed_pr.get("draft")) or not _policy_current(): return  # noqa: E701
+        if _is_fork(confirmed_pr) or confirmed_pr.get("draft") is not False or not _policy_current(): return False  # noqa: E701
         bot = (snapshot.app_bot_login or self._client.status_creator_login or "").strip().lower()
-        if not bot: return  # noqa: E701
+        if not bot: return False  # noqa: E701
         snap_actions_jobs: set[tuple[int | None, int | None, str]] = set()
         for run in snapshot.check_runs:
             if isinstance(run.get("app"), Mapping) and str(run["app"].get("slug") or "").strip().lower() == "github-actions":
@@ -3756,7 +3756,7 @@ class Reconciler:
                 if status in NON_TERMINAL_CHECK_STATUSES or status != "completed": pend = True  # noqa: E701
                 elif conc in FAILING_CHECK_CONCLUSIONS: fail_list.append({"name": name or "check", "conclusion": conc, "html_url": str(run.get("html_url") or ""), "details_url": str(run.get("details_url") or "")})  # noqa: E701
                 elif conc in PASSING_CHECK_CONCLUSIONS:
-                    if not (app_slug == "github-actions" and _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(name.lower()) is not None) or (run_id is not None and run_id not in snapshot.verified_housekeeping_passing_workflows and run_id in snapshot.verified_non_housekeeping_workflows and snapshot.verified_non_housekeeping_workflows[run_id] in (None, sid)):
+                    if not (app_slug == "github-actions" and _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(name.lower()) is not None) or (run_id is not None and run_id not in snapshot.verified_housekeeping_passing_workflows and run_id in snapshot.verified_non_housekeeping_workflows and (sid is None or snapshot.verified_non_housekeeping_workflows[run_id] in (None, sid))):
                         passed = True
                 elif conc not in PASSING_CHECK_CONCLUSIONS: pend = True  # noqa: E701
             seen_ctx: set[str] = set()
@@ -3770,7 +3770,7 @@ class Reconciler:
                 else: pend = True  # noqa: E701
             return fail_list, pend, passed
         snap_ci = _summarize_ci(snapshot.check_runs, snapshot.commit_statuses)
-        if snap_ci is None: return  # noqa: E701
+        if snap_ci is None: return False  # noqa: E701
         failing, pending_ci, passing_ci = snap_ci
         def _find_steward_comment(items: Sequence[Mapping[str, Any]]) -> tuple[int, str] | None:
             return max(((cid, bt) for cm in items if bot and isinstance(cm, Mapping) and type(cid := cm.get("id")) is int and cid > 0 and isinstance(u := cm.get("user"), Mapping) and str(u.get("login") or "").strip().lower() == bot and str(u.get("type") or "").strip().lower() in {"", "bot"} and isinstance(bt := cm.get("body"), str) and bt.count("<!--") == 1 and bt.count("-->") == 1 and re.findall(r"<!--.*?-->", bt, re.S) == [steward.STEWARD_CI_COMMENT_MARKER]), default=None, key=lambda x: x[0])
@@ -3800,7 +3800,7 @@ class Reconciler:
             return (bool(live_tag) and (not snap_branch_tag or live_tag == snap_branch_tag)
                     and _policy_current(expected_branch_tag=live_tag, live_def=live_def, live_private=live_priv)
                     and str(cur_pr.get("state") or "").lower() == "open"
-                    and not bool(cur_pr.get("draft")) and not _is_fork(cur_pr)
+                    and cur_pr.get("draft") is False and not _is_fork(cur_pr)
                     and bool(live_base_ref) and live_base_ref == snapshot.base_ref
                     and isinstance(ch := cur_pr.get("head"), Mapping) and str(ch.get("sha") or "").strip().lower() == head_sha
                     and isinstance(raw_live_labels, (list, tuple)) and _builder_label_set(raw_live_labels) == exp_builder_labels)
@@ -3820,6 +3820,7 @@ class Reconciler:
             try: has_persisted_cid = self._state_store.get_steward_ci_comment_id(slug, pr_number) is not None  # noqa: E701
             except (GateStateStoreError, sqlite3.Error): has_persisted_cid = False  # noqa: E701
         snap_body = steward.format_steward_ci_comment(pr_number=pr_number, head_sha=head_sha, failing_checks=failing, builder_mention=_resolve_mention(), resolved=False) if failing else (steward.format_steward_ci_comment(pr_number=pr_number, head_sha=head_sha, failing_checks=(), resolved=True) if (not pending_ci and passing_ci and (existing is not None or has_persisted_cid)) else None)
+        live_ci_drifted = False
         if snap_body is not None and (existing is None or existing[1] != snap_body):
             key, claimed_local, claim_tok, created_cid, clear_cid = (slug, pr_number), False, None, None, False
             with self._steward_comment_lock:
@@ -3836,7 +3837,10 @@ class Reconciler:
                         if _claim_live():
                             live_existing = None
                             if persisted_cid is not None:
-                                cm = self._client.get_issue_comment(slug, persisted_cid, halt_on_unauthorized=False, allow_retry=False)
+                                try: cm = self._client.get_issue_comment(slug, persisted_cid, halt_on_unauthorized=False, allow_retry=False)  # noqa: E701
+                                except GitHubAPIError as exc:
+                                    if exc.status in {404, 410}: cm = None  # noqa: E701
+                                    else: raise  # noqa: E701
                                 cm_ok = isinstance(cm, Mapping) and isinstance(cm.get("issue_url"), str) and cm["issue_url"].strip().lower().rstrip("/").endswith(f"/repos/{slug}/issues/{pr_number}")
                                 live_existing = _find_steward_comment((cm,)) if cm_ok else None
                                 if live_existing is None: clear_cid = True  # noqa: E701
@@ -3847,8 +3851,11 @@ class Reconciler:
                                 self._client.list_commit_statuses(slug, head_sha, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False),
                                 require_verified_actions=True,
                             )
-                            if live_ci is not None:
+                            if live_ci is None:
+                                live_ci_drifted = True
+                            else:
                                 live_failing, live_pending, live_passing = live_ci
+                                live_ci_drifted = bool(live_failing) or bool(live_pending) or (passing_ci and not live_passing)
                                 live_body = steward.format_steward_ci_comment(pr_number=pr_number, head_sha=head_sha, failing_checks=live_failing, builder_mention=_resolve_mention(), resolved=False) if live_failing else (steward.format_steward_ci_comment(pr_number=pr_number, head_sha=head_sha, failing_checks=(), resolved=True) if (not live_pending and live_passing and live_existing is not None) else None)
                                 if live_existing is not None:
                                     created_cid = live_existing[0]
@@ -3869,6 +3876,7 @@ class Reconciler:
                         except (GateStateStoreError, sqlite3.Error): pass  # noqa: E701
                     with self._steward_comment_lock:
                         self._steward_comment_inflight.discard(key)
+        return live_ci_drifted
 
     def _maybe_auto_merge_pr(self, snapshot: PullRequestSnapshot, confirmed_pr: Mapping[str, Any], *, effective_verdict: GateVerdict, publish_result: StatusPublishResult, repo_mode: str, publish_context: str | None, snapshot_policy_gen: int) -> bool:
         """Strictly fail-closed opt-in squash auto-merge for clean, non-protected PRs."""
@@ -4479,7 +4487,7 @@ class Reconciler:
                     with self._policy_lock:
                         if self._policy_generations.get(slug, 0) != snapshot_policy_gen:
                             return _HeadMoved(head_sha=expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
-                    profile = self._client.profile
+                    profile, live_ci_drifted = self._client.profile, False
                     if (profile.name == "active_pr_ops" and profile.allows_pr_ops and repo_mode == "active"
                             and self._client.token_provider.config.profile.name == profile.name
                             and publish_context == GATE_STATUS_CONTEXT and not self._client.token_provider.is_halted_for(repo=slug)):
@@ -4493,8 +4501,10 @@ class Reconciler:
                             event_action="poll" if pass_count > 1 else event_action, previous_head_sha="" if pass_count > 1 else previous_head_sha,
                             base_ref_changed=False if pass_count > 1 else base_ref_changed, label_name="" if pass_count > 1 else label_name)
                         res_labels, res_builder = ops_res if isinstance(ops_res, tuple) and len(ops_res) == 2 else (snapshot.labels, "")
-                        self._reconcile_pr_steward_ci_comments(snapshot, confirmed_pr, repo_mode=repo_mode, publish_context=publish_context, snapshot_policy_gen=snapshot_policy_gen, resolved_labels=res_labels, resolved_builder=res_builder)
-                    auto_merged = self._maybe_auto_merge_pr(
+                        live_ci_drifted = self._reconcile_pr_steward_ci_comments(snapshot, confirmed_pr, repo_mode=repo_mode, publish_context=publish_context, snapshot_policy_gen=snapshot_policy_gen, resolved_labels=res_labels, resolved_builder=res_builder)
+                    if live_ci_drifted and effective_verdict.state == "success":
+                        return _HeadMoved(head_sha=expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
+                    auto_merged = False if live_ci_drifted else self._maybe_auto_merge_pr(
                         snapshot, confirmed_pr, effective_verdict=effective_verdict, publish_result=pub,
                         repo_mode=repo_mode, publish_context=publish_context, snapshot_policy_gen=snapshot_policy_gen,
                     )
