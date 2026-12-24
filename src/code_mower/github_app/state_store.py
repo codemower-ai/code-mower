@@ -726,22 +726,20 @@ class GateStateStore:
         with self._lock, self._write_tx() as conn:
             if clear_comment_id:
                 conn.execute(
-                    "UPDATE steward_ci_comment_claims SET comment_id=NULL, expires_at=0 WHERE repo=? AND pr_number=? AND claim_token=? AND expires_at > ? AND last_written_at <= claim_snapshot_ts",
+                    "UPDATE steward_ci_comment_claims SET comment_id=NULL, claim_token='', expires_at=0 WHERE repo=? AND pr_number=? AND claim_token=? AND expires_at > ? AND last_written_at <= claim_snapshot_ts",
                     (slug, num, tok, ts),
                 )
             elif wrote_comment:
-                cur = conn.execute(
-                    "UPDATE steward_ci_comment_claims SET comment_id=COALESCE(?, comment_id), expires_at=0, last_written_at=MAX(last_written_at, claim_snapshot_ts) WHERE repo=? AND pr_number=? AND claim_token=? AND expires_at > ? AND last_written_at <= claim_snapshot_ts",
-                    (cid, slug, num, tok, ts),
+                conn.execute(
+                    "UPDATE steward_ci_comment_claims SET "
+                    "comment_id=CASE WHEN expires_at > ? AND last_written_at <= claim_snapshot_ts THEN COALESCE(?, comment_id) ELSE COALESCE(comment_id, ?) END, "
+                    "claim_token='', expires_at=0, last_written_at=MAX(last_written_at, claim_snapshot_ts) "
+                    "WHERE repo=? AND pr_number=? AND claim_token=?",
+                    (ts, cid, cid, slug, num, tok),
                 )
-                if cur.rowcount == 0 and cid is not None:
-                    conn.execute(
-                        "UPDATE steward_ci_comment_claims SET comment_id=? WHERE repo=? AND pr_number=? AND comment_id IS NULL",
-                        (cid, slug, num),
-                    )
             else:
                 conn.execute(
-                    "UPDATE steward_ci_comment_claims SET comment_id=COALESCE(?, comment_id), expires_at=0 WHERE repo=? AND pr_number=? AND claim_token=? AND expires_at > ? AND last_written_at <= claim_snapshot_ts",
+                    "UPDATE steward_ci_comment_claims SET comment_id=COALESCE(?, comment_id), claim_token='', expires_at=0 WHERE repo=? AND pr_number=? AND claim_token=? AND expires_at > ? AND last_written_at <= claim_snapshot_ts",
                     (cid, slug, num, tok, ts),
                 )
 

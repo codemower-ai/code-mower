@@ -32,13 +32,23 @@ class PrStewardStoreAndClientTests(unittest.TestCase):
             tok2, cid2 = store.claim_steward_ci_comment(REPO, 7, ttl_seconds=30.0, min_snapshot_ts=1005.0, now=1015.0)
             self.assertIsNotNone(tok2)
             self.assertEqual(cid2, 201)
-            # Expired lease cannot mutate comment_id on late finish and can be reclaimed and cleared.
+            # Expired lease late write does not overwrite existing comment_id, preserves its snapshot watermark (1005.0), and can be reclaimed and cleared.
             self.assertFalse(store.verify_steward_ci_comment_claim(REPO, 7, tok2 or "", now=1046.0))
             store.finish_steward_ci_comment(REPO, 7, tok2 or "", comment_id=999, wrote_comment=True, now=1046.0)
             self.assertEqual(store.get_steward_ci_comment_id(REPO, 7), 201)
+            self.assertEqual(store.claim_steward_ci_comment(REPO, 7, min_snapshot_ts=1004.0, now=1046.0), (None, 201))
             tok3, cid3 = store.claim_steward_ci_comment(REPO, 7, min_snapshot_ts=1046.0, now=1046.0)
             self.assertEqual((tok3 is not None, cid3), (True, 201))
             store.finish_steward_ci_comment(REPO, 7, tok3 or "", clear_comment_id=True, now=1047.0)
+            self.assertIsNone(store.get_steward_ci_comment_id(REPO, 7))
+            # A stale superseded claim finishing after clear_comment_id cannot restore the cleared comment_id!
+            store.finish_steward_ci_comment(REPO, 7, tok2 or "", comment_id=201, wrote_comment=True, now=1048.0)
+            self.assertIsNone(store.get_steward_ci_comment_id(REPO, 7))
+            # Even when an active claim's lease expires and a newer claim clears comment_id, the old claim's late finish cannot restore it.
+            tok4, _ = store.claim_steward_ci_comment(REPO, 7, ttl_seconds=10.0, min_snapshot_ts=1050.0, now=1050.0)
+            tok5, _ = store.claim_steward_ci_comment(REPO, 7, ttl_seconds=10.0, min_snapshot_ts=1065.0, now=1065.0)
+            store.finish_steward_ci_comment(REPO, 7, tok5 or "", clear_comment_id=True, now=1066.0)
+            store.finish_steward_ci_comment(REPO, 7, tok4 or "", comment_id=777, wrote_comment=True, now=1067.0)
             self.assertIsNone(store.get_steward_ci_comment_id(REPO, 7))
 
     def test_newer_ci_observation_supersedes_inflight_older_claim(self) -> None:
