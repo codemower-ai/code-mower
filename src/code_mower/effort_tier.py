@@ -130,32 +130,48 @@ def _read_bounded_git_bytes(repo_root: Path | str, args: Sequence[str], *, env: 
     return bytes(buf) if (rc == 0 and not failed[0] and not reader.is_alive()) else None
 
 
+def _clean_git_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update({"GIT_NO_REPLACE_OBJECTS": "1", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0"})
+    return env
+
+
+def _default_git_text(repo_root: Path, args: Sequence[str]) -> str:
+    proc = subprocess.run(["git", "-C", str(repo_root), *args], capture_output=True, text=True, check=False, timeout=30, stdin=subprocess.DEVNULL, env=_clean_git_env())
+    if proc.returncode != 0:
+        raise ValueError("git command failed")
+    return proc.stdout
+
+
 def resolve_effort_for_git_diff(repo_root: Path | str, trusted_ref: str, head_ref: str, run_git: Any = None, *, configured_effort: str | None, protected_paths: Sequence[str] = (), path_profile_rules: Sequence[Any] | Mapping[str, str] | None = ()) -> str | None:
     """Resolve effective effort tier for a git diff, failing closed to `high` on git errors."""
     parsed = parse_audit_effort(configured_effort, field_name="effort")
     if parsed is None or parsed in EFFORT_TIERS: return parsed  # noqa: E701
     if not isinstance(trusted_ref, str) or not isinstance(head_ref, str) or not (base_clean := trusted_ref.strip()) or not (head_clean := head_ref.strip()) or base_clean != trusted_ref or head_clean != head_ref or base_clean.startswith("-") or head_clean.startswith("-"): return "high"  # noqa: E701
-    env = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"}
+    env = _clean_git_env()
     try:
-        _git = lambda args: subprocess.run(["git", "-C", str(repo_root), *args], capture_output=True, text=True, check=False, timeout=30, stdin=subprocess.DEVNULL, env=env)  # noqa: E731
+        _git = lambda args: subprocess.run(["git", "-C", str(repo_root), "--no-replace-objects", *args], capture_output=True, text=True, check=False, timeout=30, stdin=subprocess.DEVNULL, env=env)  # noqa: E731
         b_res, h_res = _git(["rev-parse", "--verify", "--quiet", f"{base_clean}^{{commit}}"]), _git(["rev-parse", "--verify", "--quiet", f"{head_clean}^{{commit}}"])
         b_sha, h_sha = str(b_res.stdout or "").strip().lower(), str(h_res.stdout or "").strip().lower()
         if b_res.returncode != 0 or h_res.returncode != 0 or not _GIT_SHA40_RE.fullmatch(b_sha) or not _GIT_SHA40_RE.fullmatch(h_sha): return "high"  # noqa: E701
         mb_res = _git(["merge-base", "--all", b_sha, h_sha])
         mb_lines = [ln.strip().lower() for ln in str(mb_res.stdout or "").splitlines() if ln.strip()]
         if mb_res.returncode != 0 or len(mb_lines) != 1 or not _GIT_SHA40_RE.fullmatch(mb_lines[0]): return "high"  # noqa: E701
-        raw_diff = _read_bounded_git_bytes(repo_root, ["diff", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", "--no-renames", "--no-abbrev", "--raw", "-z", mb_lines[0], h_sha, "--"], env=env)
+        raw_diff = _read_bounded_git_bytes(repo_root, ["--no-replace-objects", "diff", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", "--no-renames", "--no-abbrev", "--raw", "-z", mb_lines[0], h_sha, "--"], env=env)
         return classify_diff_effort_tier(raw_diff, protected_paths=protected_paths, path_profile_rules=path_profile_rules) if raw_diff is not None else "high"
     except (OSError, subprocess.SubprocessError, ValueError):
         return "high"
 
 
-def resolve_trusted_effort_for_git_diff(local_repo: Path | str, trusted_ref: str, head_ref: str, run_git: Any, *, path_profile_rules: Mapping[str, str] | None = None) -> str | None:
+def resolve_trusted_effort_for_git_diff(local_repo: Path | str, trusted_ref: str, head_ref: str, run_git: Any = None, *, path_profile_rules: Mapping[str, str] | None = None) -> str | None:
     """Resolve effective effort tier from trusted base repo config (`None` when unconfigured)."""
     cm_config = _import_config()
     try:
-        safe_git = lambda rp, args: run_git(rp, ["--no-replace-objects", *args])  # noqa: E731
-        cfg, _ = cm_config.read_trusted_repo_config(Path(local_repo), trusted_ref, safe_git)
+        if not isinstance(trusted_ref, str) or not (ref_clean := trusted_ref.strip()) or ref_clean != trusted_ref or ref_clean.startswith("-"): return "high"  # noqa: E701
+        safe_git = lambda rp, args: _default_git_text(rp, ["--no-replace-objects", *args])  # noqa: E731
+        pinned_base = str(safe_git(Path(local_repo), ["rev-parse", "--verify", "--quiet", f"{ref_clean}^{{commit}}"]) or "").strip().lower()
+        if not _GIT_SHA40_RE.fullmatch(pinned_base): return "high"  # noqa: E701
+        cfg, _ = cm_config.read_trusted_repo_config(Path(local_repo), pinned_base, safe_git)
         if cfg is None or (configured := cm_config.configured_audit_effort(cfg)) is None: return None  # noqa: E701
         prot, raw_audit = cm_config.protected_paths_from_config(cfg), cfg.get("audit")
         # Mirror config.resolve_docs_only_blocker_severities: honor legacy raw audit.path_profile_rules fail-closed.
@@ -168,4 +184,4 @@ def resolve_trusted_effort_for_git_diff(local_repo: Path | str, trusted_ref: str
             merged_rules.update(policy_profiles.parse_path_profile_rules(path_profile_rules))
     except Exception:
         return "high"
-    return resolve_effort_for_git_diff(local_repo, trusted_ref, head_ref, run_git, configured_effort=configured, protected_paths=prot, path_profile_rules=merged_rules or ())
+    return resolve_effort_for_git_diff(local_repo, pinned_base, head_ref, run_git, configured_effort=configured, protected_paths=prot, path_profile_rules=merged_rules or ())
