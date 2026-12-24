@@ -911,10 +911,10 @@ def run_worker_self_update(*, version: str | None = None, host: str | None = Non
                 dom = svc_st.get("launchd_domain")
                 lp = _run_cmd(["launchctl", "print", f"{dom}/{LAUNCHAGENT_LABEL}"], run=runner) if isinstance(dom, str) else None
                 lp_out = lp.stdout or "" if (lp is not None and lp.returncode == 0) else ""
-                ma, mp_exe, mp_pid, me = (_LAUNCHD_ARGS_RE.search(lp_out), re.search(r"^\s*program\s*=\s*(\S.*)", lp_out, re.MULTILINE), _PID_RE.search(lp_out), re.search(r"^\s*environment\s*=\s*\{([^}]*)\}", lp_out, re.MULTILINE | re.S))
+                ma, mp_exe, mp_pid, m_de, me = (_LAUNCHD_ARGS_RE.search(lp_out), re.search(r"^\s*program\s*=\s*(\S.*)", lp_out, re.MULTILINE), _PID_RE.search(lp_out), re.search(r"^\s*default\s+environment\s*=\s*\{([^}]*)\}", lp_out, re.MULTILINE | re.S), re.search(r"^\s*environment\s*=\s*\{([^}]*)\}", lp_out, re.MULTILINE | re.S))
                 pl_ev = {k: str(v) for k, v in raw_ev.items() if isinstance(k, str) and isinstance(v, str)} if isinstance(raw_ev := pl_dict.get("EnvironmentVariables"), Mapping) else {}
-                ld_ev = {m.group(1).strip(): m.group(2).strip() for ln in me.group(1).splitlines() if (m := re.match(r"^\s*([^=\s]+)\s*=>\s*(.*)$", ln))} if me else {}
-                env_ok = (not pl_ev if me is None else all(ld_ev.get(k) == pl_ev.get(k) for k in ({*pl_ev} | {k for k in ld_ev if k.upper().startswith(("PYTHON", "CODE_MOWER_"))})))
+                ld_ev = {**({m.group(1).strip(): m.group(2).strip() for ln in m_de.group(1).splitlines() if (m := re.match(r"^\s*([^=\s]+)\s*=>\s*(.*)$", ln))} if m_de else {}), **({m.group(1).strip(): m.group(2).strip() for ln in me.group(1).splitlines() if (m := re.match(r"^\s*([^=\s]+)\s*=>\s*(.*)$", ln))} if me else {})}
+                env_ok = (not pl_ev or me is not None) and all(ld_ev.get(k) == pl_ev.get(k) for k in ({*pl_ev} | {k for k in ld_ev if k.upper().startswith(("PYTHON", "CODE_MOWER_"))}))
                 _req(lp is not None and lp.returncode == 0 and ma is not None and [ln.strip() for ln in ma.group(1).splitlines() if ln.strip()] == [str(x) for x in cur_prog] and (mp_exe is None or mp_exe.group(1).strip() == str(cur_prog[0])) and env_ok and (not svc_running or (mp_pid is not None and int(mp_pid.group(1)) == svc_st.get("pid") and isinstance(svc_st.get("worker_id"), str) and bool(svc_st["worker_id"]))), f"loaded LaunchAgent {LAUNCHAGENT_LABEL} arguments, environment, or identity drifted from plist {tp}")
             eff_wid = eff_wid or svc_st.get("worker_id")
         if check_gate_version:
@@ -958,11 +958,12 @@ def run_worker_self_update(*, version: str | None = None, host: str | None = Non
             if pv.returncode == 0 and (m := runners.VERSION_TOKEN_RE.search(pv.stdout or "")):
                 try: return runners.validate_version(m.group(1)), True  # noqa: E701
                 except ValueError: return None, False  # noqa: E701
-            return (None, False) if pv.returncode == 0 else (None, bool(re.search(r"No module named ['\"]code_mower['\"]", f"{pv.stderr or ''}\n{pv.stdout or ''}") and (not check_dist or not runners._venv_has_dist_info(d_v, d_py))))
+            has_dist = runners._venv_has_dist_info(d_v, d_py) if d_v is not None else (os.path.isdir(d_lk) and any(Path(d_lk).glob("code_mower-*.dist-info")))
+            return (None, False) if pv.returncode == 0 else (None, bool(re.search(r"No module named ['\"]code_mower['\"]", f"{pv.stderr or ''}\n{pv.stdout or ''}") and (not check_dist or not has_dist)))
         def _probe_path(pe: Mapping[str, str]) -> tuple[str | None, bool]:
             try: pp = _run_cmd([str(d_py), "-P", "-c", "import code_mower, os; print(os.path.realpath(code_mower.__file__ or ''))"], run=runner, timeout=runners.VERIFY_TIMEOUT, env=pe); return (pp.stdout.strip(), True) if pp.returncode == 0 else (None, False)  # noqa: E701, E702
             except WorkerServiceError: return None, False  # noqa: E701
-        (before_ver, before_ok), (eff_ver, eff_ok) = _probe_ver(inst_env, check_dist=d_v is not None), _probe_ver(eff_probe_env)
+        (before_ver, before_ok), (eff_ver, eff_ok) = _probe_ver(inst_env, check_dist=True), _probe_ver(eff_probe_env)
         already_ok = before_ok and eff_ok and eff_ver is not None and ((self_update._parse_version(eff_ver) >= self_update._parse_version(target_ver) and (before_ver is None or self_update._parse_version(before_ver) >= self_update._parse_version(target_ver))) if version is None else (no_downgrade and self_update._parse_version(eff_ver) == self_update._parse_version(target_ver) and (before_ver is None or self_update._parse_version(before_ver) == self_update._parse_version(target_ver)))); forbid_dg = (version is not None and no_downgrade) or (version is None and not already_ok)  # noqa: E702
         if forbid_dg: _req(before_ok and eff_ok and (eff_ver is not None or not no_downgrade) and all(self_update._parse_version(v) <= self_update._parse_version(target_ver) for v in (before_ver, eff_ver) if v is not None), f"refusing worker downgrade from {max((v for v in (before_ver, eff_ver) if v is not None), key=self_update._parse_version, default='unknown')} to {target_ver}; omit --no-downgrade to downgrade explicitly")  # noqa: E701
         if not already_ok:
@@ -974,6 +975,7 @@ def run_worker_self_update(*, version: str | None = None, host: str | None = Non
         inst_argv = None if already_ok else ([str(d_py), "-P", "-m", "pip", "install", "--upgrade", "--no-cache-dir", *(["--force-reinstall"] if repair else ()), f"{self_update.PACKAGE_NAME}=={target_ver}"] if _run_cmd([str(d_py), "-P", "-m", "pip", "--version"], run=runner, timeout=15.0, env=inst_env).returncode == 0 else ([uv_bin, "pip", "install", "--python", str(d_py), "--no-cache", "--upgrade", *(["--reinstall"] if repair else ()), f"{self_update.PACKAGE_NAME}=={target_ver}"] if (uv_bin := shutil.which("uv", path=inst_env.get("PATH"))) else _req(False, f"pip and uv unavailable for worker interpreter {d_py}")))
         live_after = (eff_ver or before_ver) if already_ok else target_ver
         if apply and (require_drain_owner is not None or check_gate_version): _check_drain(pl_prog, check_target_ver=live_after, forbid_downgrade=(no_downgrade or version is None), live_target_ver=live_after)  # noqa: E701
+        if apply and not already_ok and inst_argv is not None: _req(_load_owned_plist(tp, "update") == pl_dict, f"LaunchAgent plist changed before worker upgrade: {tp}")  # noqa: E701
         try: proc = None if (not apply or already_ok or inst_argv is None) else _run_cmd(inst_argv, run=runner, timeout=self_update.INSTALLER_TIMEOUT, env=inst_env)  # noqa: E701
         except WorkerServiceError as exc: return {"schema_version": SCHEMA_VERSION, "action": "self-update", "host": "local", "dry_run": False, "ok": False, "status": "post_install_failed", "mutated": True, "before_version": before_ver or eff_ver or __version__, "after_version": target_ver, "error": str(exc), "restart": None, "service": None}  # noqa: E701
         mutated = proc is not None
