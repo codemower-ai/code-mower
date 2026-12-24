@@ -3920,7 +3920,7 @@ class Reconciler:
                 post_plan = _plan_for(post_pr, require_live_default=True)
                 if not (post_plan.should_update and post_plan.expected_head_sha == live_plan.expected_head_sha):
                     return "skipped", None
-                put_ttl = max(60.0, float(getattr(self._client, "_timeout_seconds", 30.0)) + 15.0)
+                put_ttl = max(60.0, float(getattr(self._client, "_timeout_seconds", 30.0)) + float(getattr(self._client, "_max_backoff_seconds", 60.0)) + 15.0)
                 if not self._state_store.try_reserve_steward_branch_update(slug, pr_number, head_sha=live_plan.expected_head_sha, max_updates=3, pending_ttl_seconds=put_ttl, now=self._clock()):
                     if self._state_store.get_steward_branch_update_status(slug, pr_number, head_sha=live_plan.expected_head_sha, now=self._clock()) == "pending":
                         return "ambiguous", None
@@ -3975,7 +3975,10 @@ class Reconciler:
                     if not update_attempted:
                         _release(live_plan.expected_head_sha)
                     raise
-                except (GitHubAppAuthError, PermissionProfileError, ValueError, OSError):
+                except (PermissionProfileError, ValueError):
+                    _release(live_plan.expected_head_sha)
+                    raise
+                except (GitHubAppAuthError, OSError):
                     if not update_attempted:
                         _release(live_plan.expected_head_sha)
                         raise

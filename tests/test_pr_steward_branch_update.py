@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from code_mower import builder_lineage as lineage_core
-from code_mower.github_app import GitHubAppAuthError, GitHubAppClient, InstallationTokenProvider, PullRequestSnapshot, RawHttpResponse, Reconciler, policy_parity
+from code_mower.github_app import GitHubAppAuthError, GitHubAppClient, InstallationTokenProvider, PermissionProfileError, PullRequestSnapshot, RawHttpResponse, Reconciler, policy_parity
 from code_mower.github_app.state_store import GateStateStore
 from tests.test_github_app import FakeGitHubServer, _dummy_signer, _json_response, _make_config, _token_response
 
@@ -88,7 +88,7 @@ class PrStewardBranchUpdateTests(unittest.TestCase):
             self.assertEqual((rec._pr_poll_freshness[f"{REPO}#11"][2], ops_called), ("code-mower/gate:branch_update_pending", [(11, "synchronize", SHA_D)]))
             rec.reconcile_pr(REPO, 11)  # Pending 202 window suppresses auto-merge without dropping PR ops events!
             self.assertEqual((len(srv.update_calls), merge_called), (1, []))
-            srv.clock.sleep(61.0)
+            srv.clock.sleep(106.0)
             rec.reconcile_pr(REPO, 11)  # Pending window expired -> auto-merge evaluation resumes cleanly!
             self.assertEqual((len(srv.update_calls), merge_called), (1, [11]))
             for sha in (SHA_B, SHA_C):
@@ -194,8 +194,11 @@ class PrStewardBranchUpdateTests(unittest.TestCase):
             self.assertEqual((nr_ops, nr_merges, rec_nr._pr_poll_freshness[f"{REPO}#43"][2]), ([43], [], "code-mower/gate:steward_metadata_drifted"))
             srv.setup_pr(44, head_sha=SHA_A)
             rec_slow = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
-            rec_slow._client._timeout_seconds = 90.0
             orig_slow_put = rec_slow._client.update_pr_branch
-            rec_slow._client.update_pr_branch = lambda *a, **k: (srv.clock.sleep(75.0), orig_slow_put(*a, **k))[1]  # type: ignore[method-assign]
+            rec_slow._client.update_pr_branch = lambda *a, **k: (srv.clock.sleep(95.0), orig_slow_put(*a, **k))[1]  # type: ignore[method-assign]
             rec_slow.reconcile_pr(REPO, 44)
             self.assertEqual(store.get_steward_branch_update_status(REPO, 44, head_sha=SHA_A, now=srv.clock() + 45.0), "pending")
+            srv.setup_pr(46, head_sha=SHA_A)
+            rec_local = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
+            rec_local._client.update_pr_branch = lambda *a, **k: (_ for _ in ()).throw(PermissionProfileError("expired_token"))  # type: ignore[method-assign]
+            self.assertEqual((_run_upd(rec_local, _snap(46, pol), {**srv.prs[(REPO, 46)], "comments": 0}), store.get_steward_branch_update(REPO, 46)), (("skipped", None), (0, frozenset())))
