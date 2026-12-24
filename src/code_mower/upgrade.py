@@ -1284,7 +1284,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         prog="code-mower upgrade",
         description="Migrate legacy repositories to Code Mower zero-workflow (.code-mower/policy.yml).",
     )
-    p.add_argument("--repo", default=".", help="Target repo root")
+    p.add_argument("--repo", default=None, help="Target repo root")
     p.add_argument("--config", default=None, help="Path to code-mower.yml")
     p.add_argument("--profile", default=None, help="Config profile to evaluate")
     p.add_argument("--pin", default=None, help="Standalone version tag or commit SHA (for --pin-only)")
@@ -1317,12 +1317,44 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Safely add missing antigravity entries to code-mower.yml builder_identity",
     )
+    for flgs, kw in (
+        (("--fleet",), {"action": "store_true", "help": "Orchestrate a fleet upgrade (local CLI, Cloud Gate verify, drained worker, fleet doctor)"}),
+        (("--version", "--target-version"), {"dest": "version", "default": None, "help": "Target release version for --fleet (default: latest PyPI)"}),
+        (("--fleet-config",), {"type": Path, "default": None, "help": "Path to fleet.json for --fleet"}),
+        (("--cloud-gate-url",), {"default": None, "help": "Cloud Gate URL for --fleet"}),
+        (("--cloud-gate-timeout",), {"type": float, "default": None, "help": "Seconds to wait for Cloud Gate /readyz convergence (--fleet)"}),
+        (("--worker-host",), {"default": None, "help": "Worker host ('local' or SSH host) for --fleet"}),
+        (("--worker-id",), {"default": None, "help": "Drain target for --fleet (must be '*' when upgrading workers)"}),
+        (("--drain-timeout",), {"type": float, "default": None, "help": "Seconds to wait for in-flight worker jobs to drain (--fleet)"}),
+        (("--settle-timeout",), {"type": float, "default": None, "help": "Seconds to wait for upgraded worker heartbeat convergence (--fleet)"}),
+        (("--env-file",), {"type": Path, "default": None, "help": "Worker env file containing CODE_MOWER_WORKER_TOKEN (--fleet)"}),
+        (("--allow-insecure-localhost",), {"action": "store_true", "help": "Allow http://localhost control-plane URLs for local dev (--fleet)"}),
+        (("--skip-local",), {"action": "store_true", "help": "Skip local CLI upgrade (--fleet)"}),
+        (("--skip-cloud-gate",), {"action": "store_true", "help": "Skip Cloud Gate /readyz verification (--fleet)"}),
+        (("--skip-worker",), {"action": "store_true", "help": "Skip worker drain/upgrade (--fleet)"}),
+        (("--skip-doctor",), {"action": "store_true", "help": "Skip post-upgrade fleet doctor (--fleet)"}),
+        (("--skip-smoke",), {"action": "store_true", "help": "Skip worker provider smoke in post-upgrade fleet doctor (--fleet)"}),
+    ):
+        p.add_argument(*flgs, **kw)
     p.add_argument("--json", action="store_true", help="Emit JSON report")
     args = p.parse_args(argv)
+    fleet_only_used = any([args.version is not None, args.fleet_config is not None, args.cloud_gate_url is not None, args.worker_host is not None, args.worker_id is not None, args.env_file is not None, args.allow_insecure_localhost, args.skip_local, args.skip_cloud_gate, args.skip_worker, args.skip_doctor, args.skip_smoke, args.cloud_gate_timeout is not None, args.drain_timeout is not None, args.settle_timeout is not None])
+    if args.fleet:
+        bad_single = [f for f, u in (("--repo", args.repo is not None), ("--config", args.config is not None), ("--profile", args.profile is not None), ("--pin", args.pin is not None), ("--check", args.check), ("--to-zero-workflow", args.to_zero_workflow), ("--keep-local-cli-audits", args.keep_local_cli_audits), ("--pin-only", args.pin_only), ("--force", args.force), ("--sync-builder-identity", args.sync_builder_identity)) if u]
+        if bad_single:
+            msg = f"--fleet cannot be combined with single-repo flag(s): {', '.join(bad_single)}"
+            print(json.dumps({"schema_version": "code_mower.upgrade_fleet.v1", "mode": "apply" if args.apply else "dry-run", "ok": False, "status": "error", "error": msg}, indent=2, sort_keys=True) if args.json else f"error: {msg}", file=sys.stdout if args.json else sys.stderr)
+            return EXIT_ERROR
+        from . import upgrade_fleet
+        return upgrade_fleet.main_fleet_upgrade(args)
+    if fleet_only_used:
+        msg = "fleet-only upgrade flags require --fleet"
+        print(json.dumps({"schema": UPGRADE_REPORT_SCHEMA, "mode": "error", "status": "error", "error": msg}, indent=2, sort_keys=True) if args.json else f"error: {msg}", file=sys.stdout if args.json else sys.stderr)
+        return EXIT_ERROR
     mode = "check" if args.check else ("apply" if args.apply else ("dry-run" if (args.dry_run or args.to_zero_workflow) else "apply"))
     try:
         report, code = run_upgrade(
-            repo=args.repo,
+            repo=(args.repo if args.repo is not None else "."),
             config=args.config,
             profile=args.profile,
             pin=args.pin,
