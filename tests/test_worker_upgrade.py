@@ -395,7 +395,9 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
             )
             return sess, obs
 
-        # Targeted drain, non-finite deadline, and pre-acquisition timeout fail closed without marking drain_attempted.
+        # Targeted drain, non-finite deadline, and pre-acquisition timeout fail closed without marking drain_attempted; reused session raises ValueError before dispatch.
+        with self.assertRaisesRegex(ValueError, "fresh _DrainSession"):
+            _run_acq(session=worker_upgrade._DrainSession(drain_attempted=True), drain_fn=lambda *_a, **_k: self.fail("must reject reused session"))
         self.assertEqual((_run_acq(wid="mac-1")[0].drain_attempted, _run_acq(drain_deadline=float("nan"))[0].drain_attempted, _run_acq(monotonic=lambda: 15.0)[0].drain_attempted), (False, False, False))
         # Invalid drain_token from injected drain_fn is rejected; valid on_acquired token is preserved across response mismatch.
         s_bad_tok, _ = _run_acq(drain_fn=lambda *_a, **_k: {**d_ok, "drain_token": "bad token with spaces"})

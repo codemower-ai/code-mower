@@ -591,7 +591,10 @@ def _acquire_verified_drain(
     monotonic: Callable[[], float] = time.monotonic,
 ) -> _DrainSession:
     """Acquire global CAS drain, wait for idle baseline, revalidate host, and reconfirm ownership."""
-    session = _DrainSession() if session is None else session
+    if session is None:
+        session = _DrainSession()
+    elif not isinstance(session, _DrainSession) or session != _DrainSession():
+        raise ValueError("drain session must be a fresh _DrainSession()")
     seen_tokens: list[str] = []
 
     def _scrub_drain(msg: str) -> str:
