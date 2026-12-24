@@ -3579,12 +3579,18 @@ class Reconciler:
             except GitHubAPIError as exc:
                 if exc.status == 403: return policy_parity.RepoPolicy(policy_error="repo_policy_read_forbidden")  # noqa: E701
                 if exc.status != 404: raise  # noqa: E701
+                if not auto_read: return policy_parity.RepoPolicy(policy_error="repo_policy_not_found")  # noqa: E701
                 fetched = None
             except (ValueError, UnicodeError): return policy_parity.RepoPolicy(policy_error="repo_policy_invalid")  # noqa: E701
             if fetched is None:
                 with self._policy_lock:
-                    if slug not in self._pinned_policy_repos and self._policy_generations.get(slug, 0) == gen and not (slug in self._repo_policies and not self._is_auto_read_expired(self._policy_cached_at.get(slug))):
-                        self._drop_mem_policy_locked(slug); self._evict_store_policy_locked(slug, auto_read_only=True)  # noqa: E702
+                    if slug in self._pinned_policy_repos and slug in self._repo_policies: return self._repo_policies[slug]  # noqa: E701
+                    if self._policy_generations.get(slug, 0) != gen: continue  # noqa: E701
+                    if slug in self._repo_policies:
+                        if self._policy_branches.get(slug) == branch_tag and not self._is_auto_read_expired(self._policy_cached_at.get(slug)) and self._auto_read_privacy_ok(repo_private): return self._repo_policies[slug]  # noqa: E701
+                        if not self._auto_read_privacy_ok(repo_private) or self._policy_branches.get(slug) != branch_tag: continue  # noqa: E701
+                    self._drop_mem_policy_locked(slug); self._evict_store_policy_locked(slug, auto_read_only=True)  # noqa: E702
+                    if slug in self._pinned_policy_repos: continue  # noqa: E701
                 return policy_parity.RepoPolicy(policy_error="repo_policy_not_found")
             policy = policy_parity.parse_repo_policy_text(text := fetched[0])
             if policy.policy_error is not None: return policy  # noqa: E701

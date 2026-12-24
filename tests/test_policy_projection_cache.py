@@ -113,7 +113,7 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
             server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_WITH_FINDINGS, sha=BLOB_1)
             store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_GH_ACTIONS), updated_by=v1_actor, now=server.clock())
             rec_mid = Reconciler(cli, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=3600.0)
-            with mock.patch.object(cli, "list_pull_reviews", side_effect=GitHubAPIError(503, "GET", "/reviews", "down")):
+            with mock.patch.object(cli, "list_pull_reviews", side_effect=GitHubAPIError("GET", "/reviews", 502, "bad gateway")):
                 rec_mid._owner_logins = ("repo-owner",)
                 res_mid = rec_mid.reconcile_pr(REPO, 9)
             self.assertEqual((res_mid.status, len(server.posted_statuses)), ("error", 1))
@@ -126,14 +126,14 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
             def _fail_recheck(r: str, n: int) -> dict[str, object] | None:
                 pr_calls[0] += 1
                 if pr_calls[0] == 3:
-                    raise GitHubAPIError(503, "GET", f"/repos/{r}/pulls/{n}", "down")
+                    raise GitHubAPIError("GET", f"/repos/{r}/pulls/{n}", 503, "down")
                 return orig_get_pr(r, n)
             with mock.patch.object(store, "upsert_repo_policy", side_effect=GateStateStoreError("busy")), mock.patch.object(cli, "get_pull_request", side_effect=_fail_recheck):
                 res_recheck = rec_recheck.reconcile_pr(REPO, 9)
             self.assertEqual((rec_recheck.get_repo_policy(REPO).gate_publisher, worker_api._can_publish_verdict(rec_recheck, REPO), rec_recheck._policy_cached_at.get(REPO), store.get_repo_policy(REPO)["updated_by"]), ("actions", False, None, v1_actor))
             rec_mid_unpersisted = Reconciler(cli, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=3600.0)
             rec_mid_unpersisted._owner_logins = ("repo-owner",)
-            with mock.patch.object(store, "upsert_repo_policy", side_effect=GateStateStoreError("busy")), mock.patch.object(cli, "list_pull_reviews", side_effect=GitHubAPIError(503, "GET", "/reviews", "down")):
+            with mock.patch.object(store, "upsert_repo_policy", side_effect=GateStateStoreError("busy")), mock.patch.object(cli, "list_pull_reviews", side_effect=GitHubAPIError("GET", "/reviews", 503, "down")):
                 res_mid_unpersisted = rec_mid_unpersisted.reconcile_pr(REPO, 9)
             self.assertEqual((res_recheck.status, res_recheck.publish_result, res_mid_unpersisted.status, res_mid_unpersisted.publish_result, server.posted_statuses), ("error", None, "error", None, []))
             # Double fault: if retry hits GitHub 503 while SQLite still holds stale v1 cloud_app, unpersisted github_actions stays in memory until a healthy refresh persists v2.
@@ -152,6 +152,23 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
             rec_404 = Reconciler(cli, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=3600.0, trusted_audit_app_slugs=("code-mower-app",))
             res_404 = rec_404.reconcile_pr(REPO, 9)
             self.assertEqual((res_404.publish_result is not None, rec_404.get_repo_policy(REPO), store.get_repo_policy(REPO), worker_api._can_publish_verdict(rec_404, REPO)), (True, None, None, True))
+            # Delayed 404 must honor a concurrently refreshed in-memory policy without evicting it, and non-auto-read 404 must not evict auto-read cache.
+            fresh_pol = policy_parity.parse_repo_policy_text(POLICY_WITH_FINDINGS)
+            store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_WITH_FINDINGS), updated_by=v2_actor, now=server.clock())
+            cli._record_repo_meta(REPO, {"default_branch": "main", "private": True})
+            rec_race_404 = Reconciler(cli, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=3600.0)
+            server.on_content_fetch = lambda _rel, _ref: (rec_race_404._repo_policies.__setitem__(REPO, fresh_pol), rec_race_404._policy_branches.__setitem__(REPO, tag), rec_race_404._policy_cached_at.__setitem__(REPO, server.clock()))
+            store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_GH_ACTIONS), updated_by=v1_actor, now=server.clock())
+            try:
+                pol_404_race = rec_race_404._resolve_repo_policy(REPO, default_branch="main", repo_private=True)
+            finally:
+                server.on_content_fetch = None
+            self.assertEqual((pol_404_race, store.get_repo_policy(REPO) is not None), (fresh_pol, True))
+            cli_single = _make_client(server, allow_cfg=True, allow_auto=False, allow_private=False, default_branches={REPO: "main"})
+            rec_single = Reconciler(cli_single, clock=server.clock, state_store=store)
+            with mock.patch.object(cli_single, "get_default_branch_config_text", side_effect=GitHubAPIError("GET", "/contents/code-mower.yml", 404, "Not Found")):
+                pol_single_404 = rec_single._resolve_repo_policy(REPO, default_branch="main", repo_private=False)
+            self.assertEqual((pol_single_404.policy_error, store.get_repo_policy(REPO) is not None), ("repo_policy_not_found", True))
             server.content_calls.clear()
             server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_WITH_FINDINGS, sha=BLOB_1)
             store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_GH_ACTIONS), updated_by=v1_actor, now=server.clock())
