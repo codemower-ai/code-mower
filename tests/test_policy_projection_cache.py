@@ -77,11 +77,28 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
                 cli_pub = _make_client(server, allow_auto=True, allow_private=False)
                 rec_fail = Reconciler(cli_pub, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=3600.0)
                 self.assertEqual(rec_fail.publish_context_for_repo(REPO), GATE_STATUS_CONTEXT)
-                res = rec_fail.reconcile_pr(REPO, 9)
+                with mock.patch.object(cli_pub, "_known_repo_meta", return_value=(None, None)):
+                    res = rec_fail.reconcile_pr(REPO, 9)
                 self.assertEqual((res.publish_result, server.posted_statuses), (None, []), status_code)
-            # Stale projection from a different default branch must not suppress gate invalidation.
-            cli_other_br = _make_client(server, allow_private=True, default_branches={REPO: "release"})
-            self.assertIsNone(Reconciler(cli_other_br, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=3600.0).get_repo_policy(REPO))
+            # TTL-expired v2 row evicted before a 403 or 503 refresh failure must also preserve the cached publisher guard.
+            for exp_code, exp_body in ((403, {"message": "Forbidden"}), (503, {"message": "Service Unavailable"})):
+                server.files_by_key[(REPO, ".code-mower/policy.yml", "main")] = (exp_code, exp_body)
+                server.posted_statuses.clear()
+                store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_GH_ACTIONS), updated_by=v2_actor, now=server.clock())
+                rec_exp = Reconciler(cli, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=60.0)
+                self.assertIsNotNone(rec_exp.get_repo_policy(REPO))
+                server.clock.sleep(120.0)
+                res_exp = rec_exp.reconcile_pr(REPO, 9)
+                self.assertEqual((res_exp.publish_result, server.posted_statuses, store.get_repo_policy(REPO)), (None, [], None), exp_code)
+            # Stale projection from a previous default branch must not suppress gate invalidation after refresh failure.
+            server.posted_statuses.clear()
+            server.files_by_key[(REPO, ".code-mower/policy.yml", "release")] = (503, {"message": "Service Unavailable"})
+            store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_GH_ACTIONS), updated_by=v1_actor, now=server.clock())
+            server.set_pr(REPO, 10, head_sha=SHA_A, labels=("builder:antigravity",), repo_private=True)
+            server.prs[(REPO, 10)]["base"]["repo"]["default_branch"] = "release"
+            rec_sw = Reconciler(cli, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=3600.0)
+            self.assertEqual((rec_sw.reconcile_pr(REPO, 10).status, len(server.posted_statuses)), ("error", 1))
+            cli._record_repo_meta(REPO, {"default_branch": "main", "private": True})
             # A successful refresh to cloud_app must take effect even if later snapshot collection fails.
             server.posted_statuses.clear()
             server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_WITH_FINDINGS, sha=BLOB_1)

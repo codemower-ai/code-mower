@@ -2826,12 +2826,15 @@ class Reconciler:
         if not is_auto: self._pinned_policy_repos.add(slug)  # noqa: E701
         else: self._policy_branches[slug], self._policy_cached_at[slug] = stored_tag, float(stored["updated_at"])  # noqa: E701
         return parsed
-    def get_repo_policy(self, repo: str) -> policy_parity.RepoPolicy | None:
+    def get_repo_policy(self, repo: str, *, default_branch: str | None = None, repo_private: bool | None = None) -> policy_parity.RepoPolicy | None:
         slug, known_meta = normalize_repo_slug(repo), getattr(self._client, "_known_repo_meta", None)
-        known_branch, repo_private = known_meta(slug) if callable(known_meta) else (None, None)
+        known_branch, known_private = known_meta(slug) if callable(known_meta) else (None, None)
+        eff_branch, eff_private = (known_branch if default_branch is None else default_branch), (known_private if repo_private is None else repo_private)
         with self._policy_lock:
-            if slug in self._repo_policies: return None if (slug not in self._pinned_policy_repos and not self._auto_read_privacy_ok(repo_private)) else self._repo_policies[slug]  # noqa: E701
-            return self._load_policy_from_store_locked(slug, fail_closed=False, default_branch=known_branch or "", repo_private=repo_private, require_current_version=False)
+            if slug in self._repo_policies:
+                if slug not in self._pinned_policy_repos and (not self._auto_read_privacy_ok(eff_private) or (eff_branch and self._policy_branches.get(slug) != self._branch_tag(eff_branch))): return None  # noqa: E701
+                return self._repo_policies[slug]
+            return self._load_policy_from_store_locked(slug, fail_closed=False, default_branch=eff_branch or "", repo_private=eff_private, require_current_version=False)
     def set_repo_policy(self, repo: str, policy: policy_parity.RepoPolicy) -> None:
         if not isinstance(policy, policy_parity.RepoPolicy) or policy.policy_error is not None: raise ValueError("policy must be a valid RepoPolicy without policy_error")  # noqa: E701
         slug = self._client.allowlist.assert_allowed(repo)
@@ -3552,8 +3555,6 @@ class Reconciler:
                     self._workflow_meta_cache.popitem(last=False)
         return wf
     def _effective_publish_context(self, slug: str, publish_context: str | None, repo_policy: policy_parity.RepoPolicy | None) -> str | None:
-        if publish_context == GATE_STATUS_CONTEXT and repo_policy is not None and repo_policy.policy_error is not None:
-            repo_policy = self.get_repo_policy(slug)
         return (self._shadow_status_context if (self._shadow_status_context and ((rc := getattr(self._client, "_repo_status_contexts", None)) is None or rc.get(slug) == self._shadow_status_context)) else None) if (publish_context == GATE_STATUS_CONTEXT and repo_policy is not None and repo_policy.policy_error is None and repo_policy.gate_publisher_explicit and repo_policy.gate_publisher != "cloud_app") else publish_context
 
     def _resolve_repo_policy(self, slug: str, default_branch: str | None = None, *, repo_private: bool | None = None, halt_on_unauthorized: bool = True, allow_retry: bool = True) -> policy_parity.RepoPolicy | None:
@@ -4096,6 +4097,8 @@ class Reconciler:
                         )
                     fresh_head = str((fresh_pr.get("head") or {}).get("sha") or "").lower()
                     fresh_repo = (fresh_pr.get("base") or {}).get("repo") or {}
+                    fresh_branch = str(fresh_repo.get("default_branch") or "").strip() or None
+                    fresh_private = fresh_repo.get("private") if type(fresh_repo.get("private")) is bool else None
                     fresh_repo_id = (
                         fresh_repo.get("id")
                         if type(fresh_repo.get("id")) is int and fresh_repo.get("id") > 0
@@ -4106,14 +4109,17 @@ class Reconciler:
                         # this stale lock and re-coordinate under the actual snapshot HEAD.
                         return _HeadMoved(head_sha=fresh_head, repo_id=fresh_repo_id)
 
+                    pre_policy = self.get_repo_policy(slug, default_branch=fresh_branch, repo_private=fresh_private)
+                    publish_context = None if effective_dry_run else self._effective_publish_context(slug, self.publish_context_for_repo(slug), pre_policy)
                     override_recheck_failed = False
                     resolved_policy: list[policy_parity.RepoPolicy | None] = []
                     with self._policy_lock:
                         snapshot_policy_gen = self._policy_generations.get(slug, 0)
                     try:
                         snapshot = self._build_snapshot(slug, fresh_pr, resolved_policy_out=resolved_policy)
-                        last_policy[0] = snapshot.repo_policy
-                        publish_context = None if effective_dry_run else self._effective_publish_context(slug, self.publish_context_for_repo(slug), snapshot.repo_policy)
+                        eff_policy = pre_policy if (snapshot.repo_policy is not None and snapshot.repo_policy.policy_error is not None) else snapshot.repo_policy
+                        last_policy[0] = eff_policy
+                        publish_context = None if effective_dry_run else self._effective_publish_context(slug, self.publish_context_for_repo(slug), eff_policy)
                         # Revalidate PR state and head.sha AFTER collecting checks, statuses,
                         # comments, and changed-file metadata so a push racing with
                         # /pulls/{n}/files cannot publish a verdict from mixed-HEAD metadata.
@@ -4137,9 +4143,8 @@ class Reconciler:
                     except _FATAL_AUTH_ERRORS:
                         raise
                     except (GitHubAPIError, GitHubAppAuthError) as exc:
-                        if not effective_dry_run:
-                            err_policy = resolved_policy[0] if resolved_policy else self.get_repo_policy(slug)
-                            publish_context = self._effective_publish_context(slug, self.publish_context_for_repo(slug), err_policy)
+                        if not effective_dry_run and resolved_policy and (rp := resolved_policy[0]) is not None and rp.policy_error is None:
+                            publish_context = self._effective_publish_context(slug, self.publish_context_for_repo(slug), rp)
                         # Fail closed: invalidate any stale code-mower/gate 'success' standing
                         # on expected_lock_head before returning status="error".
                         err_label = _transient_error_label(exc)
