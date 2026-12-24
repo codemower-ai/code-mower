@@ -108,13 +108,14 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
         rec_rev.client.list_issue_comments = lambda *a, **kw: (rec_rev.set_repo_policy(REPO, policy_parity.parse_repo_policy_text(reg_yml)), orig_ls(*a, **kw))[1]  # type: ignore[method-assign]
         self.assertEqual((worker_api.sync_blocked_findings_pr_comment(rec_rev, _verdict("blocked", findings=(FINDING_1,))), gh.comments), (False, []))
         rec_ord = _make_reconciler(gh, policy_yml="version: 2\npreset: solo\n")
-        old_seq, new_seq = worker_api._next_comment_sync_seq(REPO, 30, "codex"), worker_api._next_comment_sync_seq(REPO, 30, "codex")
+        old_seq, new_seq = worker_api._next_comment_sync_seq(REPO, 30, SHA_A, "codex"), worker_api._next_comment_sync_seq(REPO, 30, SHA_A, "codex")
+        worker_api._next_comment_sync_seq(REPO, 30, SHA_B, "codex")  # different head SHA must not supersede SHA_A
         self.assertEqual((worker_api.sync_blocked_findings_pr_comment(rec_ord, _verdict("blocked", head_sha=SHA_A, findings=(FINDING_2,)), sync_seq=new_seq), worker_api.sync_blocked_findings_pr_comment(rec_ord, _verdict("blocked", head_sha=SHA_A, findings=(FINDING_1,)), sync_seq=old_seq), "F2" in gh.comments[-1]["body"]), (True, False, True))
         # Saturated sync pool must not advance _COMMENT_SYNC_LATEST and supersede active syncs.
-        prev_latest = worker_api._COMMENT_SYNC_LATEST[(REPO, 30, "codex")]
+        prev_latest = worker_api._COMMENT_SYNC_LATEST[(REPO, 30, SHA_A, "codex")]
         orig_slots = worker_api._COMMENT_SYNC_SLOTS
         worker_api._COMMENT_SYNC_SLOTS = threading.Semaphore(0)
-        try: self.assertEqual((worker_api._schedule_pr_comment_sync(lambda *_a: True, _verdict("blocked", findings=(FINDING_1,)), {}), worker_api._COMMENT_SYNC_LATEST[(REPO, 30, "codex")]), (False, prev_latest))  # noqa: E701
+        try: self.assertEqual((worker_api._schedule_pr_comment_sync(lambda *_a: True, _verdict("blocked", head_sha=SHA_A, findings=(FINDING_1,)), {}), worker_api._COMMENT_SYNC_LATEST[(REPO, 30, SHA_A, "codex")]), (False, prev_latest))  # noqa: E701
         finally: worker_api._COMMENT_SYNC_SLOTS = orig_slots  # noqa: E701
         gh.comments.clear()
         # Metadata-only blocked (findings=None) and clean Round-1 PASS create zero comments.
