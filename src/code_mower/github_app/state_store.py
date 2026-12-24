@@ -30,6 +30,7 @@ _REQUIRED_COLUMNS: dict[str, frozenset[str]] = {
 _PUB_TABLE_SQL = "CREATE TABLE IF NOT EXISTS audit_job_publications (lease_token TEXT PRIMARY KEY, worker_id TEXT NOT NULL, reserved_at REAL NOT NULL, expires_at REAL NOT NULL)"
 _P2_FOLLOWUP_TABLE_SQL = "CREATE TABLE IF NOT EXISTS p2_followup_claims (repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK (pr_number >= 1), head_sha TEXT NOT NULL, findings_digest TEXT NOT NULL, claim_token TEXT NOT NULL, issue_number INTEGER, comment_id INTEGER, expires_at REAL NOT NULL, PRIMARY KEY (repo, pr_number, head_sha, findings_digest))"
 _DRAIN_TABLE_SQL = "CREATE TABLE IF NOT EXISTS worker_drain_state (worker_id TEXT PRIMARY KEY, reason TEXT NOT NULL DEFAULT '', requested_at REAL NOT NULL, requested_by TEXT NOT NULL DEFAULT '', drain_token TEXT NOT NULL DEFAULT '')"
+_STEWARD_UPDATE_TABLE_SQL = "CREATE TABLE IF NOT EXISTS steward_branch_updates (repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK (pr_number >= 1), update_count INTEGER NOT NULL DEFAULT 0 CHECK (update_count >= 0), last_head_sha TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL, PRIMARY KEY (repo, pr_number))"
 _DRAIN_TOKEN_TRIGGER_SQL = "CREATE TRIGGER IF NOT EXISTS trg_worker_drain_clear_stale_token AFTER UPDATE OF reason, requested_at, requested_by ON worker_drain_state WHEN NEW.drain_token = OLD.drain_token AND OLD.drain_token != '' BEGIN UPDATE worker_drain_state SET drain_token = '' WHERE worker_id = NEW.worker_id; END"
 _SCHEMA_STMTS = (
     "CREATE TABLE audit_jobs (dispatch_id TEXT NOT NULL UNIQUE, repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK (pr_number >= 1), head_sha TEXT NOT NULL, lane TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('queued','leased','completed','superseded','failed')), lease_token TEXT, worker_id TEXT, leased_at REAL, lease_expires_at REAL, attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0), infra_retries INTEGER NOT NULL DEFAULT 0 CHECK (infra_retries >= 0), verdict TEXT, digest TEXT, summary TEXT, findings_count INTEGER, error_code TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY (repo, pr_number, head_sha, lane))",
@@ -231,6 +232,7 @@ class GateStateStore:
             tx.execute(_PUB_TABLE_SQL)
             tx.execute(_P2_FOLLOWUP_TABLE_SQL)
             tx.execute(_DRAIN_TABLE_SQL)
+            tx.execute(_STEWARD_UPDATE_TABLE_SQL)
             drain_cols = {r[1] for r in tx.execute("PRAGMA table_info(worker_drain_state)").fetchall()}
             if not _DRAIN_COLUMNS.issubset(drain_cols):
                 raise GateStateStoreError("incomplete schema for table 'worker_drain_state'")
@@ -681,3 +683,19 @@ class GateStateStore:
             else:
                 conn.execute("DELETE FROM p2_followup_claims WHERE repo=? AND pr_number=? AND head_sha=? AND findings_digest=? AND claim_token=? AND issue_number IS NULL AND comment_id IS NULL", k)
                 conn.execute("UPDATE p2_followup_claims SET expires_at=0 WHERE repo=? AND pr_number=? AND head_sha=? AND findings_digest=? AND claim_token=? AND issue_number IS NOT NULL AND comment_id IS NULL", k)
+    def get_steward_branch_update(self, repo: str, pr_number: int) -> tuple[int, str]:
+        with self._lock:
+            row = self._conn_or_raise().execute("SELECT update_count, last_head_sha FROM steward_branch_updates WHERE repo=? AND pr_number=?", (_normalize_repo(repo), _req_int("pr_number", pr_number, minimum=1))).fetchone()
+            return (int(row["update_count"]), str(row["last_head_sha"])) if row is not None else (0, "")
+    def try_reserve_steward_branch_update(self, repo: str, pr_number: int, *, head_sha: str, max_updates: int = 3, now: float | None = None) -> bool:
+        slug, num, sha, lim, ts = _normalize_repo(repo), _req_int("pr_number", pr_number, minimum=1), _req_str("head_sha", head_sha.lower(), max_len=64), _req_int("max_updates", max_updates, minimum=1), self._now_ts(now)
+        with self._lock, self._write_tx() as conn:
+            row = conn.execute("SELECT update_count, last_head_sha FROM steward_branch_updates WHERE repo=? AND pr_number=?", (slug, num)).fetchone()
+            if row is not None and (int(row["update_count"]) >= lim or str(row["last_head_sha"]) == sha): return False  # noqa: E701
+            conn.execute("INSERT INTO steward_branch_updates (repo, pr_number, update_count, last_head_sha, updated_at) VALUES (?, ?, 1, ?, ?) ON CONFLICT(repo, pr_number) DO UPDATE SET update_count=update_count+1, last_head_sha=excluded.last_head_sha, updated_at=excluded.updated_at", (slug, num, sha, ts))
+            return True
+    def release_steward_branch_update(self, repo: str, pr_number: int, *, head_sha: str, clear_sha_only: bool = False, now: float | None = None) -> None:
+        slug, num, sha, ts = _normalize_repo(repo), _req_int("pr_number", pr_number, minimum=1), _req_str("head_sha", head_sha.lower(), max_len=64), self._now_ts(now)
+        with self._lock, self._write_tx() as conn:
+            if clear_sha_only: conn.execute("UPDATE steward_branch_updates SET last_head_sha='', updated_at=? WHERE repo=? AND pr_number=? AND last_head_sha=?", (ts, slug, num, sha))  # noqa: E701
+            else: conn.execute("UPDATE steward_branch_updates SET update_count=MAX(0, update_count-1), last_head_sha='', updated_at=? WHERE repo=? AND pr_number=? AND last_head_sha=?", (ts, slug, num, sha))  # noqa: E701
