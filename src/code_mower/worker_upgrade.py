@@ -114,7 +114,7 @@ def _is_online_row(row: Any) -> bool:
 
 
 def _is_confirmed_offline(row: Mapping[str, Any]) -> bool:
-    return row.get("stale") is True and row.get("status") == "stale"
+    return row.get("stale") is True and row.get("status") == "stale" and _finite_float(row.get("last_seen_at")) is not None
 
 
 def _ver_matches(worker_row: Mapping[str, Any], target_version: str) -> bool:
@@ -153,7 +153,8 @@ def preflight_worker_host(
         if st_host.get("control_plane_url_conflict"):
             return None, "worker host has conflicting control_plane_url between LaunchAgent plist and worker.env"
         if st_host.get("ok") is not True or st_host.get("healthy") is not True:
-            issues = [str(i) for i in (st_host.get("issues") or ()) if isinstance(i, str) and i.strip()]
+            raw_issues = st_host.get("issues")
+            issues = [str(i) for i in raw_issues if isinstance(i, str) and i.strip()] if isinstance(raw_issues, (list, tuple)) else []
             cp_err = str(st_host.get("control_plane_error") or "").strip()
             detail = "; ".join([*issues, *([cp_err] if cp_err else [])]) or "worker service is unhealthy"
             return None, f"worker host unhealthy: {_scrub(detail, token, env_token)}"

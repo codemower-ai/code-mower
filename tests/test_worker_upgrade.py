@@ -103,8 +103,12 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         self.assertEqual((ok, snaps), (True, []))
         self.assertGreaterEqual(worker_upgrade.DEFAULT_WORKER_SETTLE_TIMEOUT_SECONDS, 180.0)
 
-        # Ambiguous OR omitted old_wid record never converges on rotated worker IDs (codex:6bf423b5073e84438b8a).
-        for bad_old_rows in ([{"worker_id": "mac-1", "version": "3.1.0", "last_seen_at": 90.0, "stale": None, "status": "unknown"}], []):
+        # Ambiguous, omitted, or invalid-timestamp old_wid record never converges on rotated worker IDs.
+        for bad_old_rows in (
+            [{"worker_id": "mac-1", "version": "3.1.0", "last_seen_at": 90.0, "stale": None, "status": "unknown"}],
+            [{"worker_id": "mac-1", "version": "3.1.0", "last_seen_at": float("nan"), "stale": True, "status": "stale"}],
+            [],
+        ):
             amb_now, amb_seen = [0.0], [140.0]
             self.assertFalse(worker_upgrade.wait_worker_converged(lambda *_a, _br=bad_old_rows, _as=amb_seen, **_kw: (_as.__setitem__(0, _as[0] + 5.0), _status_snap([*_br, _wrow("mac-2", "3.2.0", _as[0])]))[1], GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-2", target_version="3.2.0", pre_upgrade_seen={"mac-1": 90.0}, pre_upgrade_online={"mac-1"}, timeout_seconds=8.0, sleep=lambda s, _an=amb_now: _an.__setitem__(0, _an[0] + s), monotonic=lambda _an=amb_now: _an[0]))
             self.assertGreaterEqual(amb_seen[0], 160.0)
