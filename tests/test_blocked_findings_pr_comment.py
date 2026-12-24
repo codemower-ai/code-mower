@@ -68,13 +68,14 @@ def _verdict(verdict: str, *, head_sha: str = SHA_A, lane: str = "codex", findin
 class BlockedFindingsPrCommentTests(unittest.TestCase):
     def test_rolling_create_idempotent_update_multi_lane_and_resolve(self) -> None:
         gh = _FakeGitHub(head_sha=SHA_A)
-        cb = worker_api.make_verdict_callback(_make_reconciler(gh))
+        rec = _make_reconciler(gh)
+        cb = worker_api.make_verdict_callback(rec)
         self.assertEqual((cb(_verdict("blocked", head_sha=SHA_A, lane="codex", findings=(FINDING_1,))), len(gh.check_runs), len(gh.comments)), ({"pr_comment_synced": True}, 1, 1))
         first_id, body1 = gh.comments[0]["id"], gh.comments[0]["body"]
         for expected in (f"### Code Mower `codex` audit — BLOCKED (`{SHA_A[:7]}`)", gh.check_runs[0]["output"]["text"], f"Exact head SHA: {SHA_A}", "<!-- CODE_MOWER_BLOCKED_FINDINGS:codex -->"):
             self.assertIn(expected, body1)
         patches_before = sum(1 for m, _ in gh.calls if m == "PATCH")
-        self.assertEqual(cb(_verdict("blocked", head_sha=SHA_A, lane="codex", findings=(FINDING_1,))), {"pr_comment_synced": True})
+        self.assertEqual((cb(_verdict("blocked", head_sha=SHA_A, lane="codex", findings=(FINDING_1,))), worker_api.sync_blocked_findings_pr_comment(rec, _verdict("blocked", head_sha=SHA_A, lane="codex", findings=(FINDING_1,)))), ({"pr_comment_synced": False}, True))
         self.assertEqual(sum(1 for m, _ in gh.calls if m == "PATCH"), patches_before)
         gh.head_sha = SHA_B
         self.assertEqual((cb(_verdict("blocked", head_sha=SHA_B, lane="codex", findings=(FINDING_2,))), len(gh.comments), gh.comments[0]["id"]), ({"pr_comment_synced": True}, 1, first_id))
@@ -106,6 +107,8 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
         rec_br = _make_reconciler(gh, policy_yml="version: 2\npreset: solo\n")
         rec_br._pinned_policy_repos.discard(REPO); rec_br._policy_cached_at[REPO] = rec_br._clock(); rec_br._policy_branches[REPO] = rec_br._branch_tag("old-main"); rec_br.client._record_repo_meta(REPO, {"default_branch": "main", "private": False})  # noqa: E702
         self.assertEqual((worker_api.make_verdict_callback(rec_br)(_verdict("blocked", head_sha=SHA_B, findings=(FINDING_1,))), gh.comments), ({"pr_comment_synced": False}, []))
+        rec_br._policy_branches[REPO] = rec_br._branch_tag("main"); rec_br.client._record_repo_meta(REPO, {"default_branch": "main", "private": True})  # noqa: E702
+        self.assertEqual((worker_api.sync_blocked_findings_pr_comment(rec_br, _verdict("blocked", head_sha=SHA_A, findings=(FINDING_1,))), gh.comments), (False, []))
         self.assertEqual((worker_api.sync_blocked_findings_pr_comment(rec_reg, _verdict("blocked", findings=(FINDING_1,)), include_structured_findings=True), worker_api.sync_blocked_findings_pr_comment(rec_reg, _verdict("blocked", findings=(FINDING_1,)), include_structured_findings="false")), (False, False))  # type: ignore[arg-type]
         rec_rev = _make_reconciler(gh, policy_yml="version: 2\npreset: solo\n")
         orig_ls = rec_rev.client.list_issue_comments
