@@ -1,6 +1,7 @@
 """Offline unit tests for `code_mower.worker_upgrade` preflight and convergence checks."""
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import tempfile
@@ -355,6 +356,144 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
             self.assertIn("non-finite deadline", str(worker_upgrade.preflight_worker_host(ssh_host=None, cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.2.0", deadline=bad_dl, worker_status_fn=lambda **_kw: self.fail("must not probe"))[1]))  # type: ignore[arg-type]
             self.assertIn("non-finite deadline", str(worker_upgrade._verify_active_drain_and_baseline(lambda *_a, **_kw: self.fail("must not poll"), GATE_URL, SECRET_TOKEN, wid="*", target_worker_id="mac-1", target_version="3.2.0", explicit_version=False, drain_resp=d_resp, allow_insecure_localhost=False, deadline=bad_dl, sleep=lambda _s: None, monotonic=lambda: 0.0)[2]))  # type: ignore[arg-type]
             self.assertIn("non-finite deadline", str(worker_upgrade._wait_draining_worker_ready(lambda *_a, **_kw: self.fail("must not poll"), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", new_wid="mac-1", target_version="3.2.0", drain_resp=d_resp, pre_upgrade_seen={"mac-1": 15.0}, allow_insecure_localhost=False, deadline=bad_dl, sleep=lambda _s: None, monotonic=lambda: 0.0)[2]))  # type: ignore[arg-type]
+
+    def test_upgrade_status_observer_validates_rows_and_host_heartbeats(self) -> None:
+        obs = worker_upgrade._UpgradeStatusObserver(status_fn=lambda *_a, **_kw: {})
+        # Malformed status payloads (wrong schema or inconsistent rows) never pollute seen/online/regressed.
+        for bad_st in ("bad", {"schema": "wrong.v1", "workers": [_wrow("mac-1", "3.1.0", 500.0)]}, {**_status_snap([_wrow("mac-1", "3.1.0", 500.0)]), "draining": True}):
+            obs.observe_status(bad_st)
+        self.assertEqual((obs.seen, obs.online, obs.regressed), ({}, set(), set()))
+        # Valid status snapshots and host-side worker_seen observations both advance high-water marks and flag regressions.
+        obs.observe_status(_status_snap([_wrow("mac-1", "3.1.0", 95.0), _wrow("ghost-1", "3.1.0", 96.0)]))
+        obs.observe_host_status({**_host_ok(wid="mac-1"), "control_plane": {"ok": True, "worker_status": {"ok": True, "worker_online": True, "worker_seen": 110.0}}})
+        self.assertEqual((obs.seen["mac-1"], "ghost-1" in obs.online, obs.regressed), (110.0, True, set()))
+        obs.observe_status(_status_snap([_wrow("mac-1", "3.1.0", 105.0)]))
+        self.assertEqual((obs.seen["mac-1"], "mac-1" in obs.regressed), (110.0, True))
+        # fetch_status preserves tighter caller timeout_seconds and tighter of self.deadline vs caller _deadline.
+        seen_kw: list[dict[str, Any]] = []
+        with mock.patch.object(worker_drain, "fetch_worker_status", side_effect=lambda *_a, **kw: (seen_kw.append(kw), _status_snap([_wrow("mac-1", "3.1.0", 120.0)]))[1]):
+            obs_dl = worker_upgrade._UpgradeStatusObserver(status_fn=worker_drain.fetch_worker_status, monotonic=lambda: 10.0, deadline=14.0)
+            obs_dl.fetch_status(GATE_URL, SECRET_TOKEN, allow_insecure_localhost=False)
+            obs_dl.fetch_status(GATE_URL, SECRET_TOKEN, timeout_seconds=1.5, _deadline=20.0)
+            obs_dl.fetch_status(GATE_URL, SECRET_TOKEN, timeout_seconds=10.0, _deadline=12.0)
+        self.assertEqual([(k["timeout_seconds"], k["_deadline"]) for k in seen_kw], [(4.0, 14.0), (1.5, 14.0), (2.0, 12.0)])
+        self.assertEqual(obs_dl.seen["mac-1"], 120.0)
+        # Wrapped custom status_fn also enforces observer.deadline before and after returning.
+        late_clk = [10.0]
+        obs_cust = worker_upgrade._UpgradeStatusObserver(status_fn=lambda *_a, **_k: (late_clk.__setitem__(0, 15.0), _status_snap([_wrow("mac-1", "3.1.0", 999.0)]))[1], monotonic=lambda: late_clk[0], deadline=14.0)
+        self.assertRaisesRegex(worker_drain.WorkerDrainError, "drain_timeout exceeded", obs_cust.fetch_status, GATE_URL, SECRET_TOKEN)
+        self.assertEqual(obs_cust.seen, {})
+        # Caller-only _deadline is also enforced when observer.deadline is None.
+        cdl_clk = [10.0]
+        obs_nodl = worker_upgrade._UpgradeStatusObserver(status_fn=lambda *_a, **_k: (cdl_clk.__setitem__(0, 15.0), _status_snap([_wrow("mac-1", "3.1.0", 999.0)]))[1], monotonic=lambda: cdl_clk[0], deadline=None)
+        self.assertRaisesRegex(worker_drain.WorkerDrainError, "drain_timeout exceeded", obs_nodl.fetch_status, GATE_URL, SECRET_TOKEN, _deadline=14.0)
+        self.assertEqual(obs_nodl.seen, {})
+
+    def test_acquire_verified_drain_validation_token_preservation_and_regressions(self) -> None:
+        tok = f"drain-test-tok-{'0' * 16}"
+        did = hashlib.sha256(tok.encode("ascii")).hexdigest()[:16]
+        reason = "fleet upgrade to 3.2.0 [deadbeef]"
+        d_ok = {"ok": True, "worker_id": "*", "draining": True, "drained": True, "in_flight_jobs": 0, "reason": reason, "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": did, "drain_token": tok}
+        d_mk = [{"worker_id": "*", "reason": reason, "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": did}]
+
+        def _run_acq(**kw: Any) -> tuple[worker_upgrade._DrainSession, worker_upgrade._UpgradeStatusObserver]:
+            mono = kw.pop("monotonic", lambda: 0.0)
+            dl = kw.pop("drain_deadline", 10.0)
+            obs = kw.pop("observer", worker_upgrade._UpgradeStatusObserver(status_fn=kw.pop("status_fn", lambda *_a, **_k: _status_snap([_wrow("mac-1", "3.1.0", 100.0, draining=True, drained=True)], draining=d_mk, global_draining=True)), monotonic=mono, deadline=dl))
+            sess = worker_upgrade._acquire_verified_drain(
+                norm_cp_url=GATE_URL, clean_tok=SECRET_TOKEN, wid=kw.pop("wid", "*"), old_wid="mac-1", valid_ver="3.2.0",
+                explicit_version=False, drain_reason=reason, clean_requested_by="fleet-upgrade", ssh_host=None,
+                allow_insecure_localhost=False, valid_drain_timeout=10.0, drain_deadline=dl,
+                observer=obs, worker_status_fn=kw.pop("worker_status_fn", lambda **_k: _host_ok()), sleep=lambda _s: None, monotonic=mono, **kw,
+            )
+            return sess, obs
+
+        # Targeted drain, non-finite deadline, and pre-acquisition timeout fail closed without marking drain_attempted; reused session raises ValueError before dispatch.
+        with self.assertRaisesRegex(ValueError, "fresh _DrainSession"):
+            _run_acq(session=worker_upgrade._DrainSession(drain_attempted=True), drain_fn=lambda *_a, **_k: self.fail("must reject reused session"))
+        self.assertEqual((_run_acq(wid="mac-1")[0].drain_attempted, _run_acq(drain_deadline=float("nan"))[0].drain_attempted, _run_acq(monotonic=lambda: 15.0)[0].drain_attempted), (False, False, False))
+        # Invalid drain_token from injected drain_fn is rejected; valid on_acquired token is preserved across response mismatch.
+        s_bad_tok, _ = _run_acq(drain_fn=lambda *_a, **_k: {**d_ok, "drain_token": "bad token with spaces"})
+        self.assertEqual((s_bad_tok.drain_token, "did not complete cleanly" in str(s_bad_tok.error)), (None, True))
+        s_bad_id, _ = _run_acq(drain_fn=lambda *_a, **_k: {**d_ok, "drain_id": "fedcba9876543210"})
+        self.assertEqual((s_bad_id.drain_token, "did not complete cleanly" in str(s_bad_id.error)), (None, True))
+        for bad_dr in ({**d_ok, "requested_by": "other"}, {**d_ok, "drain_token": f"drain-other-tok-{'9' * 16}"}, {**d_ok, "drain_id": "fedcba9876543210"}):
+            s_mis, _ = _run_acq(drain_fn=lambda *_a, _bd=bad_dr, **kw: (kw["on_acquired"](d_ok), _bd)[1])
+            self.assertEqual((s_mis.drain_token, "did not complete cleanly" in str(s_mis.error)), (tok, True))
+        s_bad_oa, _ = _run_acq(drain_fn=lambda *_a, **kw: (kw["on_acquired"]({**d_ok, "requested_by": "other"}), d_ok)[1])
+        self.assertEqual((s_bad_oa.drain_token, "did not complete cleanly" in str(s_bad_oa.error)), (None, True))
+        s_fail_ok, _ = _run_acq(drain_fn=lambda *_a, **kw: (kw["on_acquired"]({**d_ok, "ok": False}), {**d_ok, "ok": False})[1])
+        self.assertEqual((s_fail_ok.drain_token, "did not complete cleanly" in str(s_fail_ok.error)), (None, True))
+        s_dup_oa, _ = _run_acq(drain_fn=lambda *_a, **kw: (kw["on_acquired"](d_ok), kw["on_acquired"]({**d_ok, "drain_id": "fedcba9876543210"}), d_ok)[2])
+        self.assertEqual((s_dup_oa.drain_token, "did not complete cleanly" in str(s_dup_oa.error)), (tok, True))
+        s_unver_exc, _ = _run_acq(drain_fn=lambda *_a, **_k: (_ for _ in ()).throw(worker_drain.WorkerDrainError("timed out", drain_token=tok)))
+        self.assertEqual((s_unver_exc.drain_attempted, s_unver_exc.drain_token), (True, None))
+        # Unexpected exception raised after verified on_acquired still preserves session.drain_token; rejected callback tokens are scrubbed; BaseException interrupt preserves caller-owned session.
+        s_unexp, _ = _run_acq(drain_fn=lambda *_a, **kw: (kw["on_acquired"](d_ok), (_ for _ in ()).throw(RuntimeError(f"unexpected {tok}")))[1])
+        self.assertEqual((s_unexp.drain_token, tok in str(s_unexp.error), "unexpected" in str(s_unexp.error)), (tok, False, True))
+        rej_tok = f"drain-rej-tok-{'7' * 16}"
+        s_rej, _ = _run_acq(drain_fn=lambda *_a, **kw: (kw["on_acquired"]({**d_ok, "requested_by": "other", "drain_token": rej_tok}), (_ for _ in ()).throw(RuntimeError(f"boom {rej_tok}")))[1])
+        self.assertEqual((s_rej.drain_token, rej_tok in str(s_rej.error)), (None, False))
+        shared_sess = worker_upgrade._DrainSession()
+        with self.assertRaises(KeyboardInterrupt):
+            _run_acq(session=shared_sess, drain_fn=lambda *_a, **_k: d_ok, status_fn=lambda *_a, **_k: (_ for _ in ()).throw(KeyboardInterrupt("sigint")))
+        self.assertEqual((shared_sess.drain_attempted, shared_sess.drain_token), (True, tok))
+        s_409, _ = _run_acq(drain_fn=lambda *_a, **_k: (_ for _ in ()).throw(worker_drain.WorkerDrainConflictError("HTTP 409", status_code=409)))
+        self.assertEqual((s_409.drain_attempted, s_409.drain_token), (False, None))
+
+        # Default drain path waits for in-flight jobs BEFORE host revalidation, catches host version drift, and preserves drain_token.
+        dr_ord, dr_p = [], [0]
+        with mock.patch.object(worker_drain, "request_worker_drain", return_value={**d_ok, "drained": False, "in_flight_jobs": 1}):
+            s_drift, _ = _run_acq(
+                worker_status_fn=lambda **_k: (dr_ord.append("host"), _host_ok(ver="3.5.0"))[1],
+                status_fn=lambda *_a, **_k: (dr_p.__setitem__(0, dr_p[0] + 1), _status_snap([{**_wrow("mac-1", "3.1.0", 100.0, draining=True, drained=False), "in_flight_jobs": 1}], draining=d_mk, global_draining=True) if dr_p[0] == 1 else (dr_ord.append("drained"), _status_snap([_wrow("mac-1", "3.1.0", 105.0, draining=True, drained=True)], draining=d_mk, global_draining=True))[1])[1],
+            )
+        self.assertEqual((dr_ord, s_drift.drain_token, "ahead of target 3.2.0" in str(s_drift.error)), (["drained", "host"], tok, True))
+
+        # Host-side worker_seen higher than final status poll flags regression and fails closed before update.
+        s_hreg, _ = _run_acq(
+            drain_fn=lambda *_a, **_k: d_ok,
+            worker_status_fn=lambda **_k: {**_host_ok(), "control_plane": {"ok": True, "worker_status": {"ok": True, "worker_online": True, "worker_seen": 120.0}}},
+            status_fn=lambda *_a, **_k: _status_snap([_wrow("mac-1", "3.1.0", 105.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+        )
+        self.assertEqual((s_hreg.drain_token, "heartbeat regressed" in str(s_hreg.error)), (tok, True))
+
+        # Happy path succeeds with validated drain_out (dropping invalid optional metrics & extra keys), redacted session repr, wait=False + capped timeout on injected drain_fn, and observed intermediate polls.
+        seen_dkw: list[dict[str, Any]] = []
+        inj_p = [0]
+        s_ok, obs_ok = _run_acq(
+            drain_deadline=6.0, monotonic=lambda: 2.0,
+            drain_fn=lambda *_a, **kw: (seen_dkw.append(kw), {**d_ok, "drained": False, "in_flight_jobs": 1, "waited": "yes", "polls": -1, "elapsed_seconds": float("nan"), "secret_extra": tok})[1],
+            status_fn=lambda *_a, **_k: (inj_p.__setitem__(0, inj_p[0] + 1), _status_snap([{**_wrow("mac-1", "3.1.0", 98.0, draining=True, drained=False), "in_flight_jobs": 1}, _wrow("peer-9", "3.1.0", 98.0, draining=True, drained=True)], draining=d_mk, global_draining=True) if inj_p[0] == 1 else _status_snap([_wrow("mac-1", "3.1.0", 100.0, draining=True, drained=True)], draining=d_mk, global_draining=True))[1],
+        )
+        self.assertEqual((s_ok.error, s_ok.drain_token, s_ok.drain_out and s_ok.drain_out["drained"], obs_ok.seen["mac-1"], "peer-9" in obs_ok.online, seen_dkw[0]["wait"], seen_dkw[0]["timeout_seconds"], seen_dkw[0]["request_timeout_seconds"], tok in repr(s_ok), "drain_token" in (s_ok.drain_resp or {}), "secret_extra" in (s_ok.drain_resp or {}), any(k in (s_ok.drain_out or {}) for k in ("waited", "polls", "elapsed_seconds"))), (None, tok, True, 100.0, True, False, 4.0, 4.0, False, False, False, False))
+
+        # Tighter observer.deadline caps initial drain acquisition; drain cleared during post-drain host revalidation sets drain_lost=True.
+        tight_obs = worker_upgrade._UpgradeStatusObserver(status_fn=lambda *_a, **_k: self.fail("must not poll"), monotonic=lambda: 5.0, deadline=4.0)
+        s_tight, _ = _run_acq(observer=tight_obs, drain_deadline=10.0, monotonic=lambda: 5.0, drain_fn=lambda *_a, **_k: self.fail("must not acquire past observer.deadline"))
+        self.assertEqual((s_tight.drain_attempted, "exceeded before drain acquisition" in str(s_tight.error)), (False, True))
+        lost_p = [0]
+        s_lost_post, _ = _run_acq(
+            drain_fn=lambda *_a, **_k: d_ok,
+            worker_status_fn=lambda **_k: _host_ok(wid="mac-rotated"),
+            status_fn=lambda *_a, **_k: (lost_p.__setitem__(0, lost_p[0] + 1), _status_snap([_wrow("mac-1", "3.1.0", 100.0, draining=True, drained=True)], draining=d_mk, global_draining=True) if lost_p[0] == 1 else _status_snap([_wrow("mac-1", "3.1.0", 105.0), _wrow("mac-rotated", "3.1.0", 105.0)]))[1],
+        )
+        self.assertEqual((s_lost_post.drain_lost, "cleared or replaced during post-drain host check" in str(s_lost_post.error)), (True, True))
+        bad_p = [0]
+        s_bad_post, _ = _run_acq(
+            drain_fn=lambda *_a, **_k: d_ok,
+            status_fn=lambda *_a, **_k: (bad_p.__setitem__(0, bad_p[0] + 1), _status_snap([_wrow("mac-1", "3.1.0", 100.0, draining=True, drained=True)], draining=d_mk, global_draining=True) if bad_p[0] == 1 else {"schema": "wrong.v1", "workers": [_wrow("mac-1", "3.1.0", 105.0)]})[1],
+        )
+        self.assertEqual((s_bad_post.drain_lost, "invalid payload during post-drain host check" in str(s_bad_post.error)), (False, True))
+        # Deadline expiring right after final _verify_idle fails closed on session.
+        fin_t, fin_n = [0.0], [0]
+        def _fin_st(*_a: Any, **_k: Any) -> dict[str, Any]:
+            fin_n[0] += 1
+            if fin_n[0] == 3:
+                fin_t[0] = 10.0
+            return _status_snap([_wrow("mac-1", "3.1.0", 100.0, draining=True, drained=True)], draining=d_mk, global_draining=True)
+        s_fin_to, _ = _run_acq(drain_fn=lambda *_a, **_k: d_ok, status_fn=_fin_st, drain_deadline=10.0, monotonic=lambda: fin_t[0])
+        self.assertEqual((s_fin_to.drain_token, "exceeded after final drain verification" in str(s_fin_to.error)), (tok, True))
 
 
 if __name__ == "__main__":
