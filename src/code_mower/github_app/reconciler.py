@@ -3704,8 +3704,8 @@ class Reconciler:
     def _reconcile_pr_steward_branch_update(
         self, snapshot: PullRequestSnapshot, confirmed_pr: Mapping[str, Any], *,
         repo_mode: str, publish_context: str | None, snapshot_policy_gen: int,
-    ) -> str:
-        """Best-effort fail-closed behind-base PR branch update ('updated', 'drifted', or 'skipped')."""
+    ) -> tuple[str, str | None]:
+        """Best-effort fail-closed behind-base PR branch update (('updated'|'drifted'|'skipped', observed_head_sha))."""
         policy = snapshot.repo_policy
         if (self._dry_run or policy is None or policy.policy_error is not None
                 or not bool(getattr(policy, "steward_auto_update_branch", False))
@@ -3716,7 +3716,7 @@ class Reconciler:
                 or self._client.token_provider.config.allow_auto_merge is not True
                 or getattr(self._client, "allow_auto_merge", False) is not True
                 or self._client.token_provider.is_halted_for(repo=snapshot.repo)):
-            return "skipped"
+            return "skipped", None
         slug, pr_number, head_sha = snapshot.repo, snapshot.pr_number, snapshot.head_sha.lower()
         snap_branch_tag = self._branch_tag(snapshot.default_branch) if snapshot.default_branch else ""
 
@@ -3765,6 +3765,9 @@ class Reconciler:
         owners = policy_parity.merge_decision_authorities(policy.owner_logins, snapshot.owner_logins)
         auth_accounts = policy_parity.effective_decision_authorities(snapshot, owners=owners)
 
+        def _lin_ctrl(items: Sequence[Mapping[str, Any]]) -> tuple[tuple[Any, str, tuple[str, ...]], ...]:
+            return tuple((cm.get("id"), str((cm.get("user") or {}).get("login") if isinstance(cm.get("user"), Mapping) else "").strip().lower(), ct) for cm in items if isinstance(cm, Mapping) and (ct := pr_ops_parity.lineage_core.lineage_control_comments(cm.get("body", ""))))
+
         def _has_recorded_lineage(raw_comments: Sequence[Mapping[str, Any]]) -> bool:
             try:
                 hist = pr_ops_parity.lineage_core.History(list(raw_comments))
@@ -3773,8 +3776,9 @@ class Reconciler:
             except pr_ops_parity.lineage_core.ContractError:
                 return True
 
+        snap_lin_ctrl = _lin_ctrl(snapshot.comments)
         if _has_recorded_lineage(snapshot.comments):
-            return "skipped"
+            return "skipped", None
         has_protected = True
         if snapshot.changed_files is not None and not snapshot.changed_files_incomplete:
             norm_files = [e for raw in snapshot.changed_files if (e := _normalize_changed_file_entry(raw)) is not None]
@@ -3788,7 +3792,11 @@ class Reconciler:
         try:
             recent_count, seen_shas = self._state_store.get_steward_branch_update(slug, pr_number)
         except (GateStateStoreError, sqlite3.Error):
-            return "skipped"
+            return "skipped", None
+
+        def _obs_sha(pr_obj: Mapping[str, Any] | None) -> str | None:
+            raw = str(pr_obj["head"].get("sha") or "").strip().lower() if isinstance(pr_obj, Mapping) and isinstance(pr_obj.get("head"), Mapping) else ""
+            return raw if policy_parity._FULL_SHA_RE.fullmatch(raw) else None
 
         snap_labels_norm = frozenset(str(lbl).strip().lower() for lbl in snapshot.labels if str(lbl).strip())
 
@@ -3825,15 +3833,13 @@ class Reconciler:
             lb_repo = lb.get("repo") if isinstance(lb.get("repo"), Mapping) else {}
             lsha, lhref, lbref = str(lh.get("sha") or "").strip().lower(), str(lh.get("ref") or "").strip(), str(lb.get("ref") or "").strip()
             live_def = str(lb_repo.get("default_branch") or "").strip()
-            live_priv = lb_repo.get("private") if isinstance(lb_repo.get("private"), bool) else None
             snap_def = str(snapshot.default_branch or "").strip()
             exp_def = live_def if require_live_default else (live_def or snap_def)
-            live_tag = self._branch_tag(exp_def) if exp_def else ""
             def_ok = bool(exp_def) and (not require_live_default or not snap_def or live_def == snap_def)
             base_sha_ok = not snapshot.base_sha or str(lb.get("sha") or "").strip().lower() == snapshot.base_sha
             safe_refs = def_ok and bool(lhref and lbref) and lhref == snapshot.head_ref.strip() and lbref == snapshot.base_ref and lbref == exp_def and base_sha_ok and lhref != lbref and lhref not in {live_def, snap_def}
             return steward.plan_behind_base_update(
-                enabled=_policy_current(expected_branch_tag=live_tag, live_def=exp_def, live_private=live_priv), repo_mode=repo_mode,
+                enabled=True, repo_mode=repo_mode,
                 is_open=(snapshot.state == "open" and str(pr_obj.get("state") or "").lower() == "open" and not bool(pr_obj.get("merged_at")) and lsha == head_sha and safe_refs),
                 is_draft=(snapshot.draft or pr_obj.get("draft") is not False), is_fork=_is_fork(pr_obj),
                 mergeable=pr_obj.get("mergeable"), mergeable_state=pr_obj.get("mergeable_state"),
@@ -3841,7 +3847,7 @@ class Reconciler:
             )
 
         if head_sha in seen_shas or not _plan_for(confirmed_pr).should_update:
-            return "skipped"
+            return "skipped", None
 
         def _release(sha_val: str) -> None:
             try:
@@ -3852,27 +3858,27 @@ class Reconciler:
         try:
             live_pr = self._client.get_pull_request(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)
             if _pr_drifted(live_pr):
-                return "drifted"
+                return "drifted", _obs_sha(live_pr)
             live_plan = _plan_for(live_pr, require_live_default=True)
             if live_plan.should_update and live_plan.expected_head_sha and self._state_store.try_reserve_steward_branch_update(slug, pr_number, head_sha=live_plan.expected_head_sha, max_updates=3, now=self._clock()):
                 update_attempted = False
                 try:
                     tok = self._client.token_provider.mint_auto_merge_token(slug)
                     live_comments = self._client.list_issue_comments(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)
-                    if _has_recorded_lineage(live_comments):
+                    if _has_recorded_lineage(live_comments) or _lin_ctrl(live_comments) != snap_lin_ctrl:
                         _release(live_plan.expected_head_sha)
-                        return "drifted"
+                        return "drifted", None
                     post_pr = self._client.get_pull_request(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)
                     if _pr_drifted(post_pr):
                         _release(live_plan.expected_head_sha)
-                        return "drifted"
+                        return "drifted", _obs_sha(post_pr)
                     post_plan = _plan_for(post_pr, require_live_default=True)
                     if not (post_plan.should_update and post_plan.expected_head_sha == live_plan.expected_head_sha):
                         _release(live_plan.expected_head_sha)
-                        return "skipped"
+                        return "skipped", None
                     update_attempted = True
                     self._client.update_pr_branch(slug, pr_number, expected_head_sha=live_plan.expected_head_sha, token_override=tok)
-                    return "updated"
+                    return "updated", None
                 except (RateLimitExceededError, GitHubAppRateLimitError):
                     _release(live_plan.expected_head_sha)
                     raise
@@ -3885,11 +3891,11 @@ class Reconciler:
                         except _FATAL_AUTH_ERRORS:
                             raise
                         except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, ValueError):
-                            return "drifted"
+                            return "drifted", None
                         if _pr_drifted(after_pr):
-                            return "drifted"
+                            return "drifted", _obs_sha(after_pr)
                     elif exc.status != 403:
-                        return "drifted"
+                        return "drifted", None
                     raise
                 except _FATAL_AUTH_ERRORS:
                     if not update_attempted:
@@ -3899,12 +3905,12 @@ class Reconciler:
                     if not update_attempted:
                         _release(live_plan.expected_head_sha)
                         raise
-                    return "drifted"
+                    return "drifted", None
         except _FATAL_AUTH_ERRORS:
             raise
         except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, GateStateStoreError, sqlite3.Error, ValueError) as exc:
             LOGGER.warning("PR steward branch update skipped for %s#%d (%s)", slug, pr_number, type(exc).__name__)
-        return "skipped"
+        return "skipped", None
 
     def _summarize_snapshot_ci_for_steward(self, snapshot: PullRequestSnapshot) -> tuple[list[dict[str, str]], bool, bool]:
         """Summarize snapshot check runs and commit statuses with exact gate semantics."""
@@ -4824,12 +4830,12 @@ class Reconciler:
                     if (profile.name == "active_pr_ops" and profile.allows_pr_ops and repo_mode == "active"
                             and self._client.token_provider.config.profile.name == profile.name
                             and publish_context == GATE_STATUS_CONTEXT and not self._client.token_provider.is_halted_for(repo=slug)):
-                        steward_upd = self._reconcile_pr_steward_branch_update(snapshot, confirmed_pr, repo_mode=repo_mode, publish_context=publish_context, snapshot_policy_gen=snapshot_policy_gen)
+                        steward_upd, steward_head = self._reconcile_pr_steward_branch_update(snapshot, confirmed_pr, repo_mode=repo_mode, publish_context=publish_context, snapshot_policy_gen=snapshot_policy_gen)
                         with self._policy_lock:
                             if self._policy_generations.get(slug, 0) != snapshot_policy_gen:
-                                return _HeadMoved(head_sha=expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
+                                return _HeadMoved(head_sha=steward_head or expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
                         if steward_upd == "drifted":
-                            return _HeadMoved(head_sha=expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
+                            return _HeadMoved(head_sha=steward_head or expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
                         branch_updated = steward_upd == "updated"
                         if not branch_updated:
                             size_exceeded = "pr_size_exceeded" in verdict.reasons or (

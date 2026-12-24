@@ -142,9 +142,20 @@ class PrStewardBranchUpdateTests(unittest.TestCase):
                 return orig_mint(slug_arg)
             rec_post._client.token_provider.mint_auto_merge_token = _mint_and_record_lineage  # type: ignore[method-assign]
             snap32 = PullRequestSnapshot(repo=REPO, repo_id=101, pr_number=32, head_sha=SHA_A, state="open", draft=False, author="contributor", labels=("builder:cursor",), head_ref="cursor/steward-demo", base_ref="main", default_branch="main", updated_at="", changed_files=("src/app.py",), repo_policy=pol)
-            self.assertEqual(rec_post._reconcile_pr_steward_branch_update(snap32, confirmed32, repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0), "drifted")
+            self.assertEqual(rec_post._reconcile_pr_steward_branch_update(snap32, confirmed32, repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0), ("drifted", None))
             self.assertEqual((len(srv.update_calls), store.get_steward_branch_update(REPO, 32)), (7, (0, frozenset())))
-            # Base SHA, draft, or label drift returns "drifted" so stale PR ops never run!
+            # Non-authority / malformed lineage control comment added post-mint also returns ("drifted", SHA_A) without updating!
+            srv.setup_pr(37, head_sha=SHA_A)
+            confirmed37 = json.loads(json.dumps(srv.prs[(REPO, 37)]))
+            rec_ctrl = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
+            orig_mint2 = rec_ctrl._client.token_provider.mint_auto_merge_token
+            def _mint_and_add_ctrl(slug_arg: str) -> Any:
+                srv.comments[(REPO, 37)] = [{"id": 503, "body": "<!-- CODE_MOWER_BUILDER_LINEAGE {\"v\":1} -->", "user": {"login": "random", "type": "User"}}]
+                return orig_mint2(slug_arg)
+            rec_ctrl._client.token_provider.mint_auto_merge_token = _mint_and_add_ctrl  # type: ignore[method-assign]
+            snap37 = PullRequestSnapshot(repo=REPO, repo_id=101, pr_number=37, head_sha=SHA_A, state="open", draft=False, author="contributor", labels=("builder:cursor",), head_ref="cursor/steward-demo", base_ref="main", default_branch="main", updated_at="", changed_files=("src/app.py",), repo_policy=pol)
+            self.assertEqual(rec_ctrl._reconcile_pr_steward_branch_update(snap37, confirmed37, repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0), ("drifted", None))
+            # Base SHA, draft, or label drift returns ("drifted", SHA_A) so stale PR ops never run!
             for pr_n, mut in (
                 (33, lambda p: p["base"].__setitem__("sha", SHA_B)),
                 (34, lambda p: p.__setitem__("draft", True)),
@@ -155,8 +166,8 @@ class PrStewardBranchUpdateTests(unittest.TestCase):
                 confirmed = json.loads(json.dumps(srv.prs[(REPO, pr_n)]))
                 mut(srv.prs[(REPO, pr_n)])
                 snap_d = PullRequestSnapshot(repo=REPO, repo_id=101, pr_number=pr_n, head_sha=SHA_A, base_sha=SHA_A, state="open", draft=False, author="contributor", labels=("builder:cursor",), head_ref="cursor/steward-demo", base_ref="main", default_branch="main", updated_at="", changed_files=("src/app.py",), repo_policy=pol)
-                self.assertEqual(rec2._reconcile_pr_steward_branch_update(snap_d, confirmed, repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0), "drifted")
-            # 422 due to stale head moving mid-PUT returns "drifted" so reconcile_pr re-runs on the fresh head!
+                self.assertEqual(rec2._reconcile_pr_steward_branch_update(snap_d, confirmed, repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0), ("drifted", SHA_A))
+            # 422 due to stale head moving mid-PUT returns ("drifted", SHA_B) preserving the newly observed head SHA!
             srv.setup_pr(36, head_sha=SHA_A)
             confirmed36 = json.loads(json.dumps(srv.prs[(REPO, 36)]))
             rec_stale = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
@@ -167,8 +178,17 @@ class PrStewardBranchUpdateTests(unittest.TestCase):
                 return orig_put(*a, **k)
             rec_stale._client.update_pr_branch = _move_head_and_422  # type: ignore[method-assign]
             snap36 = PullRequestSnapshot(repo=REPO, repo_id=101, pr_number=36, head_sha=SHA_A, state="open", draft=False, author="contributor", labels=("builder:cursor",), head_ref="cursor/steward-demo", base_ref="main", default_branch="main", updated_at="", changed_files=("src/app.py",), repo_policy=pol)
-            self.assertEqual(rec_stale._reconcile_pr_steward_branch_update(snap36, confirmed36, repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0), "drifted")
+            self.assertEqual(rec_stale._reconcile_pr_steward_branch_update(snap36, confirmed36, repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0), ("drifted", SHA_B))
             srv.update_status = 202
+            # Non-behind PR skips redundant single-file default-branch policy reads during early planning!
+            srv.setup_pr(38, head_sha=SHA_A, mergeable_state="clean")
+            cli_cfg, cfg_reads = _make_client(srv), []
+            cli_cfg._allow_single_file_config_read = True
+            cli_cfg.get_default_branch_config_text = lambda *a, **k: (cfg_reads.append(a), "steward:\n  auto_update_branch: true\n")[1]  # type: ignore[method-assign]
+            rec_cfg = Reconciler(cli_cfg, clock=srv.clock, repo_policies={}, state_store=store)
+            snap38 = PullRequestSnapshot(repo=REPO, repo_id=101, pr_number=38, head_sha=SHA_A, state="open", draft=False, author="contributor", labels=("builder:cursor",), head_ref="cursor/steward-demo", base_ref="main", default_branch="main", updated_at="", changed_files=("src/app.py",), repo_policy=pol)
+            self.assertEqual(rec_cfg._reconcile_pr_steward_branch_update(snap38, srv.prs[(REPO, 38)], repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0), ("skipped", None))
+            self.assertEqual(cfg_reads, [])
 
 
 if __name__ == "__main__":
