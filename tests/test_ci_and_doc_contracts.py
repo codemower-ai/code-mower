@@ -23,10 +23,9 @@ from code_mower import cli, init as code_mower_init  # noqa: E402
 
 CI_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "ci.yml"
 CLASSIFY_CI_SCOPE_PATH = ROOT / "scripts" / "classify_ci_scope.py"
-TESTS_DIR = ROOT / "tests"
-TEST_MODULE_RE = re.compile(
-    r"(?<![A-Za-z0-9_./-])(?:\./)?(?:tests/)?((?:[A-Za-z0-9_-]+/)*test_[A-Za-z0-9_]+)(?:\.py|\.[A-Z][A-Za-z0-9_]*)\b"
-)
+TEST_FILE_RE = re.compile(r"^(?:[A-Za-z0-9_.-]+/)*test_[A-Za-z0-9_]+\.py$")
+LITERAL_TEST_FILE_RE = re.compile(r"\btest_[A-Za-z0-9_]+\.py\b")
+DOTTED_TEST_RE = re.compile(r"^((?:[A-Za-z0-9_]+\.)*test_[A-Za-z0-9_]+)(?:\.[A-Z][A-Za-z0-9_]*)*$")
 IGNORED_TEST_FILENAMES = frozenset({"run_unittest_parallel.py"})
 CANONICAL_DOCS = (
     "README.md",
@@ -49,37 +48,6 @@ CHOICE_PLACEHOLDER_RE = re.compile(r"<([^<>|\s]+(?:\|[^<>|\s]+)+)>")
 ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 
 
-def extract_workflow_test_modules(workflow_text: str) -> set[str]:
-    """Extract ``test_<name>.py`` and dotted ``test_<name>.TestCase`` refs from workflow ``run`` blocks."""
-    data = yaml.safe_load(workflow_text)
-    if not isinstance(data, dict) or not isinstance(data.get("jobs"), dict):
-        raise ValueError("workflow YAML must define a top-level 'jobs' mapping")
-    modules: set[str] = set()
-    for job in data["jobs"].values():
-        if not isinstance(job, dict) or job.get("steps") is None:
-            continue
-        if not isinstance(job["steps"], list):
-            raise ValueError("workflow job 'steps' must be a list")
-        for step in job["steps"]:
-            if isinstance(step, dict) and isinstance(step.get("run"), str):
-                modules.update(f"{stem}.py" for stem in TEST_MODULE_RE.findall(step["run"]))
-    return modules - IGNORED_TEST_FILENAMES
-
-
-def extract_python_literal_test_modules(source_text: str) -> set[str]:
-    """Extract literal ``test_<name>.py`` filenames from Python string constants."""
-    return {
-        f"{stem}.py"
-        for node in ast.walk(ast.parse(source_text))
-        if isinstance(node, ast.Constant) and isinstance(node.value, str)
-        for stem in TEST_MODULE_RE.findall(node.value)
-    } - IGNORED_TEST_FILENAMES
-
-
-def find_missing_test_modules(modules: Iterable[str], tests_dir: Path) -> list[str]:
-    return sorted(name for name in set(modules) if not (tests_dir / name).is_file())
-
-
 def _strip_shell_comment(line: str) -> str:
     """Strip an unquoted shell comment starting at a word boundary before ``shlex`` tokenization."""
     quote, escaped = None, False
@@ -97,25 +65,28 @@ def _strip_shell_comment(line: str) -> str:
     return line
 
 
-def _expand_choice_placeholders(line: str) -> list[str]:
-    match = CHOICE_PLACEHOLDER_RE.search(line)
-    if not match:
-        return [line]
-    return [line[: match.start()] + alt + line[match.end() :] for alt in match.group(1).split("|")]
+def _join_shell_lines(block: str) -> list[str]:
+    lines, buf = [], ""
+    for raw in block.splitlines():
+        cleaned = _strip_shell_comment(raw.strip())
+        if not buf and not cleaned:
+            continue
+        if (len(cleaned) - len(cleaned.rstrip("\\"))) % 2 == 1:
+            buf += cleaned[:-1] + " "
+        else:
+            if combined := (buf + cleaned).strip():
+                lines.append(combined)
+            buf = ""
+    if buf.strip():
+        lines.append(buf.strip())
+    return lines
 
 
-def _extract_code_mower_commands(line: str) -> list[list[str]]:
-    """Split shell pipelines/lists and normalize ``[$] [ENV=1 ...] [path/]code-mower`` commands."""
-    cleaned = _strip_shell_comment(line.strip())
-    if "code-mower" not in cleaned:
-        return []
-    if cleaned.startswith("$ "):
-        cleaned = cleaned[2:].lstrip()
-    lexer = shlex.shlex(cleaned, posix=True, punctuation_chars=";&|")
+def _split_shell_segments(line: str) -> list[list[str]]:
+    lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|")
     lexer.whitespace_split = True
     lexer.commenters = ""
-    segments: list[list[str]] = []
-    current: list[str] = []
+    segments, current = [], []
     for token in lexer:
         if token in SHELL_SEPARATORS:
             if current:
@@ -125,9 +96,109 @@ def _extract_code_mower_commands(line: str) -> list[list[str]]:
             current.append(token)
     if current:
         segments.append(current)
+    return segments
 
+
+def _opt_value(tokens: Sequence[str], names: set[str], default: str) -> str:
+    value = default
+    for idx, tok in enumerate(tokens):
+        if tok in names and idx + 1 < len(tokens):
+            value = tokens[idx + 1]
+        elif any(tok.startswith(f"{name}=") for name in names):
+            value = tok.split("=", 1)[1]
+    return value
+
+
+def extract_workflow_test_modules(workflow_text: str) -> set[str]:
+    """Extract repo-relative test file paths from workflow ``run`` blocks using each runner's start dir."""
+    data = yaml.safe_load(workflow_text)
+    if not isinstance(data, dict) or not isinstance(data.get("jobs"), dict):
+        raise ValueError("workflow YAML must define a top-level 'jobs' mapping")
+    paths: set[str] = set()
+    for job in data["jobs"].values():
+        if not isinstance(job, dict) or job.get("steps") is None:
+            continue
+        if not isinstance(job["steps"], list):
+            raise ValueError("workflow job 'steps' must be a list")
+        job_pp = str((job.get("env") or {}).get("PYTHONPATH", "")) if isinstance(job.get("env"), dict) else ""
+        for step in job["steps"]:
+            if not isinstance(step, dict) or not isinstance(step.get("run"), str):
+                continue
+            step_pp = str((step.get("env") or {}).get("PYTHONPATH", job_pp)) if isinstance(step.get("env"), dict) else job_pp
+            for line in _join_shell_lines(step["run"]):
+                if "test_" not in line:
+                    continue
+                try:
+                    segments = _split_shell_segments(line)
+                except ValueError:
+                    continue
+                for tokens in segments:
+                    env: dict[str, str] = {"PYTHONPATH": step_pp} if step_pp else {}
+                    idx = 0
+                    while idx < len(tokens) and ENV_ASSIGN_RE.match(tokens[idx]):
+                        k, v = tokens[idx].split("=", 1)
+                        env[k] = v
+                        idx += 1
+                    cmd = tokens[idx:]
+                    if any(tok.endswith("run_unittest_parallel.py") for tok in cmd):
+                        base = _opt_value(cmd, {"--start-dir", "-s"}, "tests")
+                        for tok in cmd:
+                            if TEST_FILE_RE.match(tok) and Path(tok).name not in IGNORED_TEST_FILENAMES:
+                                paths.add((Path(base) / tok).as_posix())
+                    elif "unittest" in cmd:
+                        if "discover" in cmd:
+                            base = _opt_value(cmd, {"-s", "--start-directory"}, ".")
+                            pattern = _opt_value(cmd, {"-p", "--pattern"}, "")
+                            if pattern and TEST_FILE_RE.match(pattern):
+                                paths.add((Path(base) / pattern).as_posix())
+                        else:
+                            base = (env.get("PYTHONPATH") or ".").split(":")[0] or "."
+                            for tok in cmd[cmd.index("unittest") + 1 :]:
+                                if tok.startswith("-"):
+                                    continue
+                                if TEST_FILE_RE.match(tok):
+                                    paths.add(Path(tok).as_posix())
+                                elif m := DOTTED_TEST_RE.match(tok):
+                                    paths.add((Path(base) / (m.group(1).replace(".", "/") + ".py")).as_posix())
+    return paths
+
+
+def extract_python_literal_test_modules(source_text: str) -> set[str]:
+    """Extract literal ``test_<name>.py`` filenames (under ``tests/``) from Python string constants."""
+    return {
+        f"tests/{match}"
+        for node in ast.walk(ast.parse(source_text))
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        for match in LITERAL_TEST_FILE_RE.findall(node.value)
+        if match not in IGNORED_TEST_FILENAMES
+    }
+
+
+def find_missing_test_modules(paths: Iterable[str], repo_root: Path) -> list[str]:
+    return sorted(rel for rel in set(paths) if not (repo_root / rel).is_file())
+
+
+def _expand_choice_placeholders(line: str) -> list[str]:
+    """Expand every ``<a|b|...>`` choice placeholder in ``line`` before shell tokenization."""
+    pending, expanded = [line], []
+    while pending:
+        cur = pending.pop(0)
+        if match := CHOICE_PLACEHOLDER_RE.search(cur):
+            pending.extend(cur[: match.start()] + alt + cur[match.end() :] for alt in match.group(1).split("|"))
+        else:
+            expanded.append(cur)
+    return expanded
+
+
+def _extract_code_mower_commands(line: str) -> list[list[str]]:
+    """Split shell pipelines/lists and normalize ``[$] [ENV=1 ...] [path/]code-mower`` commands."""
+    cleaned = _strip_shell_comment(line.strip())
+    if "code-mower" not in cleaned:
+        return []
+    if cleaned.startswith("$ "):
+        cleaned = cleaned[2:].lstrip()
     commands: list[list[str]] = []
-    for seg in segments:
+    for seg in _split_shell_segments(cleaned):
         idx = 0
         while idx < len(seg) and ENV_ASSIGN_RE.match(seg[idx]):
             idx += 1
@@ -229,26 +300,31 @@ class CIWorkflowTestContractTests(unittest.TestCase):
     def test_ci_workflow_and_scope_classifier_test_modules_exist(self) -> None:
         ci_mods = extract_workflow_test_modules(CI_WORKFLOW_PATH.read_text(encoding="utf-8"))
         self.assertGreaterEqual(len(ci_mods), 10, msg=f"expected >=10 CI test modules, got {sorted(ci_mods)}")
-        self.assertIn("test_container_runtime.py", ci_mods)
-        self.assertEqual(find_missing_test_modules(ci_mods, TESTS_DIR), [])
+        self.assertIn("tests/test_container_runtime.py", ci_mods)
+        self.assertEqual(find_missing_test_modules(ci_mods, ROOT), [])
         scope_mods = extract_python_literal_test_modules(CLASSIFY_CI_SCOPE_PATH.read_text(encoding="utf-8"))
         self.assertGreaterEqual(len(scope_mods), 1)
-        self.assertEqual(find_missing_test_modules(scope_mods, TESTS_DIR), [])
+        self.assertEqual(find_missing_test_modules(scope_mods, ROOT), [])
 
-    def test_workflow_helper_catches_missing_relative_and_dotted_test_modules(self) -> None:
+    def test_workflow_helper_resolves_runner_start_dirs_and_catches_missing_modules(self) -> None:
         synthetic = (
             "name: Synthetic CI\njobs:\n  unit:\n    steps:\n      - run: |\n"
-            "          python scripts/run_unittest_parallel.py --modules test_present_ok.py tests/sub/test_present_ok.py\n"
+            "          python scripts/run_unittest_parallel.py --modules test_present_ok.py tests/test_present_ok.py\n"
+            "          python -m unittest discover -s tests/sub -p test_present_ok.py\n"
             "          PYTHONPATH=tests python -m unittest test_missing_dotted.DocTests\n"
         )
         modules = extract_workflow_test_modules(synthetic)
-        self.assertEqual(modules, {"test_present_ok.py", "sub/test_present_ok.py", "test_missing_dotted.py"})
+        self.assertEqual(
+            modules,
+            {"tests/test_present_ok.py", "tests/tests/test_present_ok.py", "tests/sub/test_present_ok.py", "tests/test_missing_dotted.py"},
+        )
         with tempfile.TemporaryDirectory() as tmp:
-            tests_dir = Path(tmp)
-            (tests_dir / "test_present_ok.py").write_text("", encoding="utf-8")
+            repo_root = Path(tmp)
+            (repo_root / "tests").mkdir()
+            (repo_root / "tests" / "test_present_ok.py").write_text("", encoding="utf-8")
             self.assertEqual(
-                find_missing_test_modules(modules, tests_dir),
-                ["sub/test_present_ok.py", "test_missing_dotted.py"],
+                find_missing_test_modules(modules, repo_root),
+                ["tests/sub/test_present_ok.py", "tests/test_missing_dotted.py", "tests/tests/test_present_ok.py"],
             )
         with self.assertRaises(ValueError):
             extract_workflow_test_modules("name: Missing Jobs\n")
@@ -271,16 +347,19 @@ class CanonicalDocCLIContractTests(unittest.TestCase):
 
     def test_doc_contract_catches_removed_init_flags_inline_shell_forms_and_choices(self) -> None:
         synthetic = (
-            "Run `FOO=1 .venv/bin/code-mower init --easy` or `cd repo && code-mower init --preset <solo|bogus>`.\n"
+            "Run `FOO=1 .venv/bin/code-mower init --easy` or `cd repo && code-mower init --preset <solo|bogus> --<apply|bogus-flag>`.\n"
             "```\ncd repo && code-mower init --easy\n```\n"
             "```zsh\nFOO=1 .venv/bin/code-mower init --thin\n"
             "code-mower init \\\n  --preset team --unknown-flag\ncode-mower nonexistent-subcommand --json\n```\n"
         )
         commands = extract_doc_cli_commands(synthetic)
         errors = [validate_cli_command(cmd) for cmd in commands]
-        self.assertEqual(len(commands), 7)
-        self.assertIsNone(errors[1])  # valid 'solo' branch of <solo|bogus>
-        for idx, expected in ((0, "--easy"), (2, "bogus"), (3, "--easy"), (4, "--thin"), (5, "--unknown-flag"), (6, "nonexistent-subcommand")):
+        self.assertEqual(len(commands), 9)
+        self.assertIsNone(errors[1])  # valid 'solo' + '--apply' combination
+        for idx, expected in (
+            (0, "--easy"), (2, "--bogus-flag"), (3, "bogus"), (4, "bogus"),
+            (5, "--easy"), (6, "--thin"), (7, "--unknown-flag"), (8, "nonexistent-subcommand"),
+        ):
             self.assertIn(expected, errors[idx] or "")
         for flag in sorted(REMOVED_INIT_FLAGS):
             with self.subTest(flag=flag):
