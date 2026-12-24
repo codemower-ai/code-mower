@@ -100,6 +100,27 @@ def _resolve_exact_ref(repo_root: Path, full_ref: str, *, prefix: str, runner: G
     return _verify_commit_object(repo_root, parts[0], runner) if len(parts) == 2 and parts[1] == full_ref else None
 
 
+def _target_remote_for_ref(repo_root: Path, base_ref: str | None, runner: GitRunner) -> str:
+    if not isinstance(base_ref, str) or not base_ref:
+        return "origin"
+    if not base_ref.startswith("refs/heads/"):
+        rest = base_ref[len("refs/remotes/") :] if base_ref.startswith("refs/remotes/") else ("" if base_ref.startswith("refs/") else base_ref)
+        if rest.startswith("origin/"):
+            return "origin"
+        if "/" in rest:
+            proc = runner(repo_root, ("remote",))
+            remotes = [r for r in (_decode_utf8(proc.stdout) or "").splitlines() if r and is_safe_branch_ref(r)] if proc.returncode == 0 else []
+            if matched := next((r for r in sorted(remotes, key=len, reverse=True) if rest.startswith(f"{r}/")), None):
+                return matched
+    branch = base_ref[len("refs/heads/") :] if base_ref.startswith("refs/heads/") else ("" if base_ref.startswith("refs/") else base_ref)
+    if branch and is_safe_branch_ref(branch):
+        cfg = runner(repo_root, ("config", "--get", f"branch.{branch}.remote"))
+        tracked = _decode_utf8(cfg.stdout) if cfg.returncode == 0 else None
+        if tracked and is_safe_branch_ref(tracked):
+            return tracked
+    return "origin"
+
+
 def resolve_default_branch_ref(
     repo_root: str | Path, *, verified_commit_sha: str | None = None, explicit_default_branch: str | None = None,
     fallback_base_ref: str | None = None, expected_fallback_sha: str | None = None,
@@ -115,13 +136,15 @@ def resolve_default_branch_ref(
         if not is_safe_branch_ref(explicit_default_branch):
             return None
         return _resolve_exact_ref(root, f"{_REMOTE_ORIGIN_PREFIX}{explicit_default_branch}", prefix=_REMOTE_ORIGIN_PREFIX, runner=runner)
-    sym_proc = runner(root, ("symbolic-ref", "-q", "refs/remotes/origin/HEAD"))
+    remote = _target_remote_for_ref(root, fallback_base_ref, runner)
+    remote_prefix = f"refs/remotes/{remote}/"
+    sym_proc = runner(root, ("symbolic-ref", "-q", f"{remote_prefix}HEAD"))
     if sym_proc.returncode == 0:
         sym_ref = _decode_utf8(sym_proc.stdout)
-        return _resolve_exact_ref(root, sym_ref, prefix=_REMOTE_ORIGIN_PREFIX, runner=runner) if sym_ref else None
+        return _resolve_exact_ref(root, sym_ref, prefix=remote_prefix, runner=runner) if sym_ref else None
     if allow_fallback_base_ref and fallback_base_ref in _LOCAL_DEFAULT_REFS:
-        origin_proc = runner(root, ("config", "--get", "remote.origin.url"))
-        if origin_proc.returncode != 0 or not origin_proc.stdout.strip():
+        rem_proc = runner(root, ("remote",))
+        if rem_proc.returncode == 0 and not rem_proc.stdout.strip():
             sha = _resolve_exact_ref(root, fallback_base_ref, prefix="refs/heads/", runner=runner)
             if sha is not None and (expected_fallback_sha is None or sha == expected_fallback_sha.strip().lower()):
                 return sha

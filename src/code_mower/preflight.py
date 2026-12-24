@@ -961,7 +961,7 @@ def build_preflight_prompt(diff: LocalDiff, *, lane: str, repo_root: Path, fail_
     )
     threat_model_text = code_mower_threat_model.load_trusted_threat_model(
         repo_root,
-        trusted_git_ref=local_default_ref,
+        trusted_git_ref=local_default_ref or diff.base_ref,
         expected_fallback_sha=diff.base_sha,
         allow_fallback_base_ref=(local_default_ref is not None),
     )
