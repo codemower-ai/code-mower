@@ -1,0 +1,211 @@
+"""Fail-closed worker host preflight and post-upgrade convergence checks."""
+from __future__ import annotations
+
+import ipaddress
+import math
+import os
+import socket
+import subprocess
+import time
+from collections.abc import Callable, Collection, Mapping
+from contextlib import suppress
+from pathlib import Path
+from typing import Any
+from urllib import parse as urlparse
+
+from . import doctor_fleet, runners, self_update, upgrade, worker, worker_drain, worker_service
+
+DEFAULT_WORKER_SETTLE_TIMEOUT_SECONDS = 150.0
+DEFAULT_REQUESTED_BY = "fleet-upgrade"
+RunFn = Callable[..., subprocess.CompletedProcess[str]]
+
+
+def _sanitized_runner(run: RunFn | None, safe_env: Mapping[str, str]) -> RunFn:
+    base_run = subprocess.run if run is None else run
+
+    def _wrapped(*args: Any, **kw: Any) -> subprocess.CompletedProcess[str]:
+        raw_env = kw.get("env")
+        kw["env"] = dict(safe_env) if raw_env is None else {k: v for k, v in raw_env.items() if k != worker.WORKER_TOKEN_ENV_KEY}
+        return base_run(*args, **kw)
+
+    return _wrapped
+
+
+def _scrub(msg: str, *secret_vals: str | None) -> str:
+    return upgrade._sanitize_error_message(worker._redact_secret(msg, *secret_vals))
+
+
+def _finite_float(val: Any) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+        return float(val)
+    return None
+
+
+def _heartbeat_map(status_payload: Mapping[str, Any]) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for w in status_payload.get("workers") or ():
+        if isinstance(w, Mapping) and isinstance(wid := w.get("worker_id"), str) and wid.strip():
+            if (seen := _finite_float(w.get("last_seen_at"))) is not None:
+                out[wid.strip()] = seen
+    return out
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    h = (host or "").strip().rstrip(".").lower()
+    if h in {"localhost", "ip6-localhost", "ip6-loopback"} or h.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        return ip.is_loopback or (isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None and ip.ipv4_mapped.is_loopback)
+    except ValueError:
+        pass
+    try:
+        return ipaddress.IPv4Address(socket.inet_aton(h)).is_loopback
+    except OSError:
+        return False
+
+
+def _validate_cp_url(raw_url: str, *, ssh_host: str | None, allow_insecure_localhost: bool) -> str:
+    norm = worker_drain._validate_base_url(raw_url, allow_insecure_localhost=(allow_insecure_localhost and ssh_host is None))
+    if ssh_host is not None and _is_loopback_host(urlparse.urlsplit(norm).hostname):
+        raise worker_drain.WorkerDrainError(f"refusing loopback control-plane URL {norm!r} for remote worker host {ssh_host!r}")
+    return norm
+
+
+def _is_online_row(row: Any) -> bool:
+    return isinstance(row, Mapping) and row.get("stale") is False and row.get("status") == "online"
+
+
+def _ver_matches(worker_row: Mapping[str, Any], target_version: str) -> bool:
+    v = worker_row.get("version")
+    return isinstance(v, str) and (nv := doctor_fleet._norm_ver(v)) is not None and doctor_fleet._vers_equal(nv, target_version)
+
+
+def preflight_worker_host(
+    *, ssh_host: str | None, cp_url: str, token: str, worker_id: str, target_version: str,
+    explicit_version: bool = False, allow_insecure_localhost: bool = False, check_control_plane: bool = True,
+    env_token: str | None = None, worker_status_fn: Callable[..., dict[str, Any]] | None = None,
+    status_fn: Callable[..., dict[str, Any]] | None = None,
+    run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None,
+) -> tuple[str | None, str | None]:
+    """Validate worker service health/config against its actual LaunchAgent env and check active drains."""
+    eff_env = os.environ if env is None else env
+    safe_env = {k: v for k, v in eff_env.items() if k != worker.WORKER_TOKEN_ENV_KEY}
+    runner = _sanitized_runner(run, safe_env)
+    # Always pass env_file=None so run_worker_service_status validates the worker's actual plist env.
+    eff_w_status = worker_status_fn or (lambda **kw: worker_service.run_worker_service_status(host=kw["host"], env_file=None, run=runner, env=safe_env, home=home))
+    old_wid: str | None = None
+    eff_allow_loc = allow_insecure_localhost and ssh_host is None
+    try:
+        norm_cp_url = _validate_cp_url(cp_url, ssh_host=ssh_host, allow_insecure_localhost=allow_insecure_localhost)
+        st_host = eff_w_status(host=ssh_host)
+        if not isinstance(st_host, Mapping):
+            raise ValueError("invalid worker service status payload")
+        if st_host.get("control_plane_url_conflict"):
+            return None, "worker host has conflicting control_plane_url between LaunchAgent plist and worker.env"
+        if st_host.get("ok") is not True or st_host.get("healthy") is not True:
+            issues = [str(i) for i in (st_host.get("issues") or ()) if isinstance(i, str) and i.strip()]
+            return None, f"worker host unhealthy: {_scrub('; '.join(issues) or 'worker service is unhealthy', token, env_token)}"
+        if st_host.get("running") is not True:
+            return None, "worker host runtime is not verified running (running!=true)"
+        if st_host.get("control_plane_auth_ready") is not True:
+            return None, "worker host service environment is not auth-ready for its configured LaunchAgent plist"
+        host_cp = _validate_cp_url(str(st_host.get("control_plane_url") or ""), ssh_host=ssh_host, allow_insecure_localhost=allow_insecure_localhost)
+        if host_cp != norm_cp_url:
+            return None, f"control-plane mismatch: drain target {norm_cp_url} != worker host {host_cp}"
+        raw_wid = st_host.get("worker_id")
+        old_wid = raw_wid.strip() if isinstance(raw_wid, str) and raw_wid.strip() else None
+        if not old_wid:
+            return None, "worker host status did not report a valid worker_id"
+        if worker_id != worker_drain.GLOBAL_DRAIN_TARGET and old_wid != worker_id:
+            return None, f"worker_id mismatch: --worker-id {worker_id!r} != target host ({old_wid})"
+        if not explicit_version and isinstance(hv := st_host.get("version"), str) and (nv := doctor_fleet._norm_ver(hv)) and self_update._parse_version(nv) > self_update._parse_version(target_version):
+            return None, f"worker version {nv} is ahead of target {target_version}; pass --version {target_version} to pin"
+    except (worker.WorkerError, worker_drain.WorkerDrainError, worker_service.WorkerServiceError, runners.RunnerError, ValueError, OSError) as exc:
+        return None, f"worker_status: {_scrub(str(exc), token, env_token)}"
+    if check_control_plane:
+        eff_status_fn = status_fn or worker_drain.fetch_worker_status
+        try:
+            pre_st = eff_status_fn(norm_cp_url, token, allow_insecure_localhost=eff_allow_loc)
+            markers = worker_drain._drain_markers(pre_st.get("draining_workers")) if isinstance(pre_st, Mapping) else None
+            if markers is None:
+                return None, "drain: control-plane /worker/status returned invalid drain markers"
+            if worker_id in markers or worker_drain.GLOBAL_DRAIN_TARGET in markers or bool(pre_st.get("global_draining")) or (worker_id == worker_drain.GLOBAL_DRAIN_TARGET and bool(markers)):
+                return None, f"drain: refusing to start upgrade while drain is already active for {worker_id}"
+            live_row = next((w for w in (pre_st.get("workers") or ()) if _is_online_row(w) and w.get("worker_id") == old_wid), None)
+            if old_wid not in _heartbeat_map(pre_st) or live_row is None:
+                return None, f"targeted worker {old_wid!r} is not registered online in control-plane /worker/status"
+            if not explicit_version:
+                rv = live_row.get("version")
+                rnv = doctor_fleet._norm_ver(rv) if isinstance(rv, str) else None
+                if rnv is None:
+                    return None, f"running worker {old_wid!r} reported invalid version; pass --version {target_version} to pin"
+                if self_update._parse_version(rnv) > self_update._parse_version(target_version):
+                    return None, f"running worker version {rnv} is ahead of target {target_version}; pass --version {target_version} to pin"
+        except (worker_drain.WorkerDrainError, ValueError, OSError, runners.RunnerError) as exc:
+            return None, f"drain: {_scrub(str(exc), token, env_token)}"
+    return old_wid, None
+
+
+def wait_worker_converged(
+    status_fn: Callable[..., dict[str, Any]], cp_url: str, token: str, *, wid: str, old_wid: str | None,
+    expected_wid: str | None, target_version: str, pre_upgrade_seen: Mapping[str, float] | None = None,
+    pre_upgrade_online: Collection[str] | None = None, allow_insecure_localhost: bool = False,
+    timeout_seconds: float = DEFAULT_WORKER_SETTLE_TIMEOUT_SECONDS,
+    sleep: Callable[[float], Any] = time.sleep, monotonic: Callable[[], float] = time.monotonic,
+) -> bool:
+    """Wait until the upgraded worker reports a fresh non-draining online heartbeat at target_version before deadline."""
+    valid_timeout = worker_drain._validate_timeout(timeout_seconds, "settle_timeout", allow_zero=False, max_value=worker_drain.MAX_TIMEOUT_SECONDS)
+    target_id = expected_wid or (old_wid if wid == worker_drain.GLOBAL_DRAIN_TARGET else wid)
+    if not target_id:
+        return False
+    baseline = dict(pre_upgrade_seen or {})
+    if old_wid and target_id == old_wid and target_id not in baseline:
+        return False
+    if old_wid and target_id != old_wid:
+        if pre_upgrade_online is None or target_id in set(pre_upgrade_online):
+            return False
+    anchors = [v for v in (baseline.get(target_id), baseline.get(old_wid) if old_wid else None) if v is not None]
+    min_seen: float | None = max(anchors) if anchors else None
+    rotated = bool(old_wid and old_wid != target_id)
+    saw_old_online = False
+    deadline = float(monotonic()) + valid_timeout
+    while True:
+        if (rem := deadline - float(monotonic())) <= 0:
+            return False
+        with suppress(worker_drain.WorkerDrainError, ValueError):
+            kw = {"timeout_seconds": min(worker_drain.DEFAULT_REQUEST_TIMEOUT_SECONDS, rem), "_deadline": deadline, "_monotonic": monotonic} if status_fn is worker_drain.fetch_worker_status else {}
+            st = status_fn(cp_url, token, allow_insecure_localhost=allow_insecure_localhost, **kw)
+            if float(monotonic()) > deadline:
+                return False
+            if isinstance(st, Mapping):
+                all_rows = [w for w in (st.get("workers") or ()) if isinstance(w, Mapping)]
+                online = [w for w in all_rows if _is_online_row(w)]
+                if rotated:
+                    old_row = next((w for w in all_rows if w.get("worker_id") == old_wid), None)
+                    if old_row is not None and (old_seen := _finite_float(old_row.get("last_seen_at"))) is not None:
+                        min_seen = old_seen if min_seen is None else max(min_seen, old_seen)
+                old_online = bool(rotated and any(w.get("worker_id") == old_wid for w in online))
+                target_row = next((w for w in online if w.get("worker_id") == target_id), None)
+                seen = _finite_float(target_row.get("last_seen_at")) if target_row is not None else None
+                if old_online:
+                    saw_old_online = True
+                    if seen is not None:
+                        min_seen = seen if min_seen is None else max(min_seen, seen)
+                elif saw_old_online:
+                    saw_old_online = False
+                    if seen is not None:
+                        min_seen = seen if min_seen is None else max(min_seen, seen)
+                elif (
+                    st.get("global_draining") is not True
+                    and target_row is not None
+                    and target_row.get("draining") is False
+                    and _ver_matches(target_row, target_version)
+                    and seen is not None
+                    and (min_seen is not None if old_wid else True)
+                    and (min_seen is None or seen > min_seen)
+                ):
+                    return True
+        if (rem_sleep := deadline - float(monotonic())) <= 0:
+            return False
+        sleep(min(worker_drain.DEFAULT_POLL_INTERVAL_SECONDS, rem_sleep))

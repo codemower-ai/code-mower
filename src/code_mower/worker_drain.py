@@ -380,6 +380,7 @@ def drain_and_wait(
     requested_by: str = "operator", if_not_draining: bool = False, wait: bool = True, timeout_seconds: float = DEFAULT_WAIT_TIMEOUT_SECONDS,
     poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS, request_timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
     allow_insecure_localhost: bool = False, opener: Any = None,
+    on_acquired: Callable[[Mapping[str, Any]], Any] | None = None,
     sleep: Callable[[float], Any] = time.sleep, monotonic: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     """Request worker drain and optionally wait until target reports 0 in-flight jobs."""
@@ -391,6 +392,8 @@ def drain_and_wait(
     poll_interval = _validate_timeout(poll_interval_seconds, "poll_interval_seconds", allow_zero=False, max_value=MAX_TIMEOUT_SECONDS)
     req_timeout = _validate_timeout(request_timeout_seconds, "request_timeout_seconds", allow_zero=False, max_value=MAX_TIMEOUT_SECONDS)
     drain_resp = request_worker_drain(control_plane_url, token, worker_id=worker_id, reason=reason, requested_by=requested_by, if_not_draining=if_not_draining, timeout_seconds=req_timeout, allow_insecure_localhost=allow_insecure_localhost, opener=opener)
+    if on_acquired is not None:
+        on_acquired(drain_resp)
     wid = drain_resp["worker_id"]
     base: dict[str, Any] = {**drain_resp, "waited": False, "polls": 0, "elapsed_seconds": 0.0}
     if not wait or drain_resp["drained"]:
