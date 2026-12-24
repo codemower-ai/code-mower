@@ -41,7 +41,7 @@ ALLOWED_LANE_TYPES = {"audit", "review"}
 ALLOWED_DRIVERS = {"local_cli", "manual", "hosted_bridge", "saas_event", "api_model"}
 ALLOWED_EVENTS = {"issue_comment", "pull_request_review", "check_run"}
 ALLOWED_SPEND_POLICIES = {"none", "local", "included", "paid"}
-ALLOWED_AUDIT_KEYS = {"budget_usd", "max_diff_bytes", "max_diff_hard_limit_bytes", "max_pr_lines", "policy_profile", "blocker_severities", "docs_only_severities", "effort", "p2_round_limit", "p2_limit_require_owner", "p2_followup_issue", "protected_paths", "path_profile_rules"}
+ALLOWED_AUDIT_KEYS = {"budget_usd", "max_diff_bytes", "max_diff_hard_limit_bytes", "max_pr_lines", "policy_profile", "blocker_severities", "docs_only_severities", "effort", "p2_round_limit", "p2_limit_require_owner", "p2_followup_issue", "protected_paths"}
 DEFAULT_P2_ROUND_LIMIT, DEFAULT_P2_LIMIT_REQUIRE_OWNER, DEFAULT_P2_FOLLOWUP_ISSUE = 6, False, "auto"
 DEFAULT_PROTECTED_PATHS: tuple[str, ...] = (".github/workflows/", "code-mower.yml", "CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS", ".code-mower/")
 _POSITIVE_INT_STR_RE = re.compile(r"^[1-9][0-9]*$")
@@ -436,12 +436,6 @@ def effective_blocker_severities_from_config(
     escalated = set(effective)
     rules = dict(policy_profiles.DEFAULT_CRITICAL_REGULATED_PATH_PROFILES)
     critical_cf = {pat.casefold() for pat in policy_profiles.DEFAULT_CRITICAL_REGULATED_PATH_PROFILES}
-    cfg_rules = raw_audit.get("path_profile_rules") if isinstance(raw_audit, Mapping) else None
-    if cfg_rules is not None:
-        if not isinstance(cfg_rules, Mapping):
-            raise ValueError("audit.path_profile_rules must be a mapping")
-        for pat, prof in policy_profiles.parse_path_profile_rules(cfg_rules).items():
-            rules[pat] = "regulated" if pat.casefold() in critical_cf else prof
     if path_profile_rules:
         for pat, prof in policy_profiles.parse_path_profile_rules(path_profile_rules).items():
             rules[pat] = "regulated" if pat.casefold() in critical_cf else prof
@@ -1333,15 +1327,6 @@ def validate_config(config: Mapping[str, Any]) -> list[ConfigIssue]:
                 configured_audit_effort({"audit": audit_map})
             except ValueError as exc:
                 issues.append(ConfigIssue("audit.effort", str(exc)))
-        if "path_profile_rules" in audit_map:
-            raw_rules = audit_map.get("path_profile_rules")
-            if not isinstance(raw_rules, Mapping):
-                issues.append(ConfigIssue("audit.path_profile_rules", "must be a mapping of path pattern to policy profile"))
-            else:
-                try:
-                    policy_profiles.parse_path_profile_rules(raw_rules)
-                except ValueError as exc:
-                    issues.append(ConfigIssue("audit.path_profile_rules", str(exc)))
         for key, parser in (
             ("p2_round_limit", parse_p2_round_limit),
             ("p2_limit_require_owner", parse_p2_limit_require_owner),

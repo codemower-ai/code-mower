@@ -1062,7 +1062,7 @@ def run_antigravity_lane_subprocess(
     env = gemini_cli_audit_pr.build_gemini_child_env(
         tmp_path / "home",
         gemini_api_key=None,
-        exclude_env=("GEMINI_API_KEY", "GOOGLE_API_KEY", "GEMINI_MODEL"),
+        exclude_env=("GEMINI_API_KEY", "GOOGLE_API_KEY", "GEMINI_MODEL", antigravity_cli_audit_pr.ANTIGRAVITY_EFFORT_ENV_VAR),
         preserve_ambient_home=True,
     )
     _wire_scratch_tmpdir(env, tmp_path)
@@ -1117,6 +1117,7 @@ def run_antigravity_lane_subprocess(
         timeout_seconds=request.timeout_seconds,
         model=model,
         effort=effort,
+        env={},
         schema_path=VERDICT_SCHEMA_PATH,
         settings_path=settings_path,
     )
@@ -1306,7 +1307,7 @@ def default_lane_runner(request: PreflightLaneRequest) -> Mapping[str, Any]:
     if request.lane == "claude":
         cli = _resolve_cli("CLAUDE_CLI_PATH", "claude")
         env, _ = clean_claude_cli_env(os.environ, unset_github_tokens=True, scrub_auth_overrides=True)
-        for key in SCRUBBED_ENV_KEYS:
+        for key in (*SCRUBBED_ENV_KEYS, "CLAUDE_AUDIT_EFFORT"):
             env.pop(key, None)
         try:
             compact_schema = json.dumps(json.loads(VERDICT_SCHEMA_PATH.read_text(encoding="utf-8")), separators=(",", ":"))
@@ -1519,7 +1520,6 @@ class _RepoAuditPolicy:
     docs_only_severities: tuple[str, ...] | None = None
     effort: str | None = None
     effort_protected_paths: tuple[str, ...] | None = None
-    effort_path_rules: Mapping[str, str] | None = None
 
 
 def _policy_from_spec(spec: Any, *, source: str) -> _RepoAuditPolicy:
@@ -1599,13 +1599,9 @@ def _load_repo_policy(repo_root: Path, *, trusted_ref: str, load_profile: bool =
     try:
         configured_effort = code_mower_config.configured_audit_effort(raw)
         effort_prot = code_mower_config.protected_paths_from_config(raw) if configured_effort is not None else None
-        raw_rules = raw_audit.get("path_profile_rules") if isinstance(raw_audit, Mapping) else None
-        if raw_rules is not None and not isinstance(raw_rules, Mapping):
-            raise ValueError("audit.path_profile_rules must be a mapping")
-        effort_rules = policy_profiles.parse_path_profile_rules(raw_rules) if raw_rules is not None else None
     except ValueError as exc:
         raise PreflightError("INVALID_CONFIG", f"invalid audit.effort in {rel}: {exc}") from exc
-    return _RepoAuditPolicy(source=rel, profile=repo_profile, blockers=blockers, docs_only_severities=docs_only, effort=configured_effort, effort_protected_paths=effort_prot, effort_path_rules=effort_rules)
+    return _RepoAuditPolicy(source=rel, profile=repo_profile, blockers=blockers, docs_only_severities=docs_only, effort=configured_effort, effort_protected_paths=effort_prot)
 
 
 def _load_repo_audit_policy(repo_root: Path, *, trusted_ref: str, load_profile: bool = True) -> tuple[policy_profiles.PolicyProfile | None, frozenset[str] | None]:
@@ -1675,13 +1671,13 @@ def run_preflight(
     resolved_profile = (max((explicit_profile, repo_profile), key=lambda p: policy_profiles.POLICY_PROFILE_STRICTNESS[p.name]) if (explicit_profile is not None and repo_profile is not None) else (explicit_profile or repo_profile or policy_profiles.resolve_policy_profile(None)))
     active_prof, default_fail_on = (resolved_profile.name if (explicit_profile is not None or repo_profile is not None) else None), resolved_profile.default_fail_on
     protected_paths = repo_policy.protected_paths
-    if repo_blockers is not None or active_prof is not None or protected_paths is not None or repo_policy.docs_only_severities is not None or repo_policy.effort_path_rules is not None:
+    if repo_blockers is not None or active_prof is not None or protected_paths is not None or repo_policy.docs_only_severities is not None:
         changed = _collect_changed_paths_for_policy(root, diff.base_sha, diff.head_sha)
         if changed == () and diff.files == 0:
             eff_blockers = (repo_blockers or frozenset()) | frozenset(resolved_profile.blocking_severities)
         else:
             changed_for_policy = None if not changed else changed
-            policy_res, eff_blockers, _ = code_mower_config.resolve_live_blocker_policy(active_prof, repo_policy.effort_path_rules, repo_blockers, changed_for_policy)
+            policy_res, eff_blockers, _ = code_mower_config.resolve_live_blocker_policy(active_prof, None, repo_blockers, changed_for_policy)
             if policy_res is not None:
                 resolved_profile = policy_res.profile
             if protected_paths:
@@ -1713,7 +1709,6 @@ def run_preflight(
         root, diff.base_sha, diff.head_sha, None,
         configured_effort=repo_policy.effort,
         protected_paths=repo_policy.effort_protected_paths or repo_policy.protected_paths or (),
-        path_profile_rules=repo_policy.effort_path_rules or (),
     )
     effort_env = {**os.environ, **env} if env is not None else os.environ
     lane_efforts = {ln: _resolve_effective_lane_effort(ln, resolved_effort, env=effort_env) for ln in selected_lanes}
