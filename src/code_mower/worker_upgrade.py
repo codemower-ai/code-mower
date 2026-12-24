@@ -8,7 +8,7 @@ import secrets
 import socket
 import subprocess
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -139,30 +139,32 @@ def preflight_worker_host(
 def _verify_active_drain_and_baseline(
     status_fn: Callable[..., dict[str, Any]], cp_url: str, token: str, *, wid: str, target_worker_id: str | None,
     drain_resp: Mapping[str, Any], allow_insecure_localhost: bool,
-) -> tuple[dict[str, float] | None, str | None]:
+) -> tuple[dict[str, float] | None, set[str], str | None]:
     st = status_fn(cp_url, token, allow_insecure_localhost=allow_insecure_localhost)
     if not isinstance(st, Mapping):
-        return None, "control-plane /worker/status returned invalid payload before worker update"
+        return None, set(), "control-plane /worker/status returned invalid payload before worker update"
     markers = worker_drain._drain_markers(st.get("draining_workers"))
     if markers is None:
-        return None, "control-plane /worker/status returned invalid drain markers before worker update"
+        return None, set(), "control-plane /worker/status returned invalid drain markers before worker update"
     if wid not in markers or not worker_drain._marker_matches(markers[wid], drain_resp):
-        return None, f"worker drain ({wid}) was cleared or replaced before worker update started"
+        return None, set(), f"worker drain ({wid}) was cleared or replaced before worker update started"
     is_drained, remaining = worker_drain.is_target_drained(st, worker_id=wid)
     if not is_drained:
-        return None, f"worker drain ({wid}) is no longer drained before worker update ({remaining} in-flight job(s))"
+        return None, set(), f"worker drain ({wid}) is no longer drained before worker update ({remaining} in-flight job(s))"
     seen_map = _heartbeat_map(st)
+    online_ids = {w["worker_id"].strip() for w in (st.get("workers") or ()) if _is_online_row(w) and isinstance(w.get("worker_id"), str) and w["worker_id"].strip()}
     target_row = next((w for w in (st.get("workers") or ()) if _is_online_row(w) and w.get("worker_id") == target_worker_id), None)
     if not target_worker_id or target_worker_id not in seen_map or target_row is None:
-        return None, f"targeted worker {target_worker_id or wid!r} is not registered online in control-plane /worker/status before worker update"
+        return None, set(), f"targeted worker {target_worker_id or wid!r} is not registered online in control-plane /worker/status before worker update"
     if target_row.get("draining") is not True or target_row.get("drained") is not True or target_row.get("in_flight_jobs") != 0:
-        return None, f"targeted worker {target_worker_id!r} is not drained in control-plane /worker/status before worker update"
-    return seen_map, None
+        return None, set(), f"targeted worker {target_worker_id!r} is not drained in control-plane /worker/status before worker update"
+    return seen_map, online_ids, None
 
 
 def wait_worker_converged(
     status_fn: Callable[..., dict[str, Any]], cp_url: str, token: str, *, wid: str, old_wid: str | None,
     expected_wid: str | None, target_version: str, pre_upgrade_seen: Mapping[str, float] | None = None,
+    pre_upgrade_online: Collection[str] | None = None,
     allow_insecure_localhost: bool = False, timeout_seconds: float = DEFAULT_WORKER_SETTLE_TIMEOUT_SECONDS,
     sleep: Callable[[float], Any] = time.sleep, monotonic: Callable[[], float] = time.monotonic,
 ) -> bool:
@@ -172,7 +174,8 @@ def wait_worker_converged(
     if not target_id:
         return False
     baseline = dict(pre_upgrade_seen or {})
-    if old_wid and target_id != old_wid and target_id in baseline:
+    collision_ids = set(pre_upgrade_online) if pre_upgrade_online is not None else set(baseline)
+    if old_wid and target_id != old_wid and target_id in collision_ids:
         return False
     deadline = float(monotonic()) + valid_timeout
     while True:
@@ -228,7 +231,7 @@ def upgrade_worker_safely(
     eff_upd = worker_update_fn or (lambda **kw: worker_service.run_worker_self_update(version=kw["version"], host=kw["host"], env_file=None, apply=True, run=runner, env=safe_env, home=home))
     drain_reason = f"fleet upgrade to {valid_ver} [{secrets.token_hex(4)}]"
     drain_out, upd_out, resume_out, w_errors = None, None, None, []
-    drain_token, d_res, new_wid, pre_upgrade_seen = None, None, None, {}
+    drain_token, d_res, new_wid, pre_upgrade_seen, pre_upgrade_online = None, None, None, {}, set()
 
     old_wid, pre_err = preflight_worker_host(
         ssh_host=ssh_host, cp_url=norm_cp_url, token=clean_tok, worker_id=wid, target_version=valid_ver,
@@ -261,7 +264,7 @@ def upgrade_worker_safely(
                     drain_token = et.strip()
                 w_errors.append(f"drain: {_scrub(str(exc), clean_tok, env_token, drain_token)}")
 
-            if not w_errors and (wid != worker_drain.GLOBAL_DRAIN_TARGET or (isinstance(drain_out, Mapping) and drain_out.get("waited"))):
+            if not w_errors:
                 old_wid, post_err = preflight_worker_host(
                     ssh_host=ssh_host, cp_url=norm_cp_url, token=clean_tok, worker_id=wid, target_version=valid_ver,
                     explicit_version=explicit_version, allow_insecure_localhost=allow_insecure_localhost, env_token=env_token,
@@ -272,11 +275,11 @@ def upgrade_worker_safely(
 
             if not w_errors and d_res is not None:
                 try:
-                    seen_map, own_err = _verify_active_drain_and_baseline(eff_status_fn, norm_cp_url, clean_tok, wid=wid, target_worker_id=old_wid, drain_resp=d_res, allow_insecure_localhost=eff_allow_loc)
+                    seen_map, online_ids, own_err = _verify_active_drain_and_baseline(eff_status_fn, norm_cp_url, clean_tok, wid=wid, target_worker_id=old_wid, drain_resp=d_res, allow_insecure_localhost=eff_allow_loc)
                     if own_err is not None:
                         w_errors.append(f"drain: {_scrub(own_err, clean_tok, env_token, drain_token)}")
                     elif seen_map is not None:
-                        pre_upgrade_seen = seen_map
+                        pre_upgrade_seen, pre_upgrade_online = seen_map, online_ids
                 except (worker_drain.WorkerDrainError, ValueError, OSError, runners.RunnerError) as exc:
                     w_errors.append(f"drain: {_scrub(str(exc), clean_tok, env_token, drain_token)}")
 
@@ -321,7 +324,7 @@ def upgrade_worker_safely(
         # When worker_id does not rotate across restart, require a post-restart baseline sample within settle_timeout so heartbeats emitted during install cannot satisfy convergence.
         settle_deadline = float(monotonic()) + valid_settle_timeout
         target_id = new_wid or (old_wid if wid == worker_drain.GLOBAL_DRAIN_TARGET else wid)
-        if target_id and old_wid and target_id != old_wid and target_id in pre_upgrade_seen:
+        if target_id and old_wid and target_id != old_wid and target_id in pre_upgrade_online:
             w_errors.append(f"convergence: rotated worker_id {target_id!r} was already active on another worker before upgrade")
         if not w_errors and target_id and target_id == old_wid:
             try:
@@ -341,7 +344,7 @@ def upgrade_worker_safely(
                 w_errors.append(f"convergence: failed to capture post-restart heartbeat baseline: {_scrub(str(exc), clean_tok, env_token, drain_token)}")
         if not w_errors:
             rem_wait = settle_deadline - float(monotonic())
-            if rem_wait <= 0 or not wait_worker_converged(eff_status_fn, norm_cp_url, clean_tok, wid=wid, old_wid=old_wid, expected_wid=new_wid, target_version=valid_ver, pre_upgrade_seen=pre_upgrade_seen, allow_insecure_localhost=eff_allow_loc, timeout_seconds=rem_wait, sleep=sleep, monotonic=monotonic):
+            if rem_wait <= 0 or not wait_worker_converged(eff_status_fn, norm_cp_url, clean_tok, wid=wid, old_wid=old_wid, expected_wid=new_wid, target_version=valid_ver, pre_upgrade_seen=pre_upgrade_seen, pre_upgrade_online=pre_upgrade_online, allow_insecure_localhost=eff_allow_loc, timeout_seconds=rem_wait, sleep=sleep, monotonic=monotonic):
                 w_errors.append(f"convergence: worker did not report a fresh online heartbeat at version {valid_ver} within {valid_settle_timeout:g}s")
 
     w_ok = not w_errors

@@ -123,6 +123,18 @@ class WorkerUpgradeTests(unittest.TestCase):
         self.assertEqual((res_rot["ok"], "already active on another worker" in res_rot["error"]), (False, True))
         self.assertFalse(worker_upgrade.wait_worker_converged(lambda *_a, **_kw: _status_snap([_wrow("other-1", "3.2.0", 200.0)]), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="other-1", target_version="3.2.0", pre_upgrade_seen={"mac-1": 100.0, "other-1": 105.0}, timeout_seconds=5.0))
 
+        # Stale historical worker_id is NOT treated as an active rotation collision, but still requires a fresher heartbeat (codex:26c09fb2a59ceef4cac3).
+        sr_st, st_calls_rot = [""], [0]
+        def _st_stale_rot(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            st_calls_rot[0] += 1
+            if st_calls_rot[0] == 1:
+                return _status_snap([_wrow("mac-1", "3.1.0", 90.0), _wrow("mac-old", "3.0.0", 10.0, stale=True, status="stale")])
+            if st_calls_rot[0] == 2:
+                return _status_snap([_wrow("mac-1", "3.1.0", 100.0, draining=True, drained=True), _wrow("mac-old", "3.0.0", 10.0, stale=True, status="stale", draining=True, drained=True)], draining=[{"worker_id": "*", "reason": sr_st[0], "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": DRAIN_ID}], global_draining=True)
+            return _status_snap([_wrow("mac-1", "3.1.0", 100.0, stale=True, status="stale"), _wrow("mac-old", "3.2.0", 130.0)])
+        res_srot = worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", worker_status_fn=lambda **_kw: _host_ok(), drain_fn=lambda *_a, **kw: (sr_st.__setitem__(0, kw["reason"]), _dres("*", kw["reason"]))[1], worker_update_fn=lambda **_kw: _upd_ok("mac-old", "3.2.0"), resume_fn=lambda *_a, **_kw: {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0}, status_fn=_st_stale_rot)
+        self.assertTrue(res_srot["ok"])
+
         for bad_to in (0.0, -5.0, float("nan")):
             with self.assertRaises((worker.WorkerError, worker_drain.WorkerDrainError)):
                 worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", settle_timeout=bad_to, worker_status_fn=lambda **_kw: _host_ok())
@@ -157,6 +169,11 @@ class WorkerUpgradeTests(unittest.TestCase):
         # Unregistered worker aborts BEFORE acquiring global drain (codex:d87762e923144c5bc5f7).
         res_unreg = worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", worker_status_fn=lambda **_kw: _host_ok(), status_fn=lambda *_a, **_kw: _status_snap([_wrow("other-1", "3.1.0", 100.0)]), drain_fn=lambda *_a, **_kw: self.fail("must not acquire global drain for unregistered worker"), worker_update_fn=lambda **_kw: self.fail("must not update"))
         self.assertEqual((res_unreg["ok"], "not registered" in res_unreg["error"]), (False, True))
+
+        # Host status is revalidated even after an immediate global drain (codex:b88e85615326715283f4).
+        ws_imm, imm_res = [_host_ok(), {**_host_ok(), "running": False}], []
+        res_imm = worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", worker_status_fn=lambda **_kw: ws_imm.pop(0), status_fn=lambda *_a, **_kw: _status_snap([_wrow("mac-1", "3.1.0", 95.0)]), drain_fn=lambda *_a, **kw: {**_dres("*", kw["reason"]), "waited": False}, worker_update_fn=lambda **_kw: self.fail("must not update after post-drain host failure"), resume_fn=lambda *_a, **kw: (imm_res.append(kw["expected_drain_token"]), {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0})[1])
+        self.assertEqual((res_imm["ok"], "not verified running" in res_imm["error"], imm_res), (False, True, [DRAIN_TOKEN]))
 
         # Worker disappearing from /worker/status between drain and update aborts before update & releases drain via CAS.
         sr_nr, nr_calls, nr_res = [""], [0], []
