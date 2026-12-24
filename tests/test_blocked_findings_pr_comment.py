@@ -1,7 +1,7 @@
 """Unit tests for the rolling PR comment mirror of sanitized blocked audit findings."""
 from __future__ import annotations
 
-import functools, json, logging, sys, unittest  # noqa: E401
+import functools, json, logging, sys, threading, unittest  # noqa: E401
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -107,6 +107,11 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
         self.assertEqual((policy_parity.parse_repo_policy_text(reg_yml).include_structured_findings, policy_parity.parse_repo_policy_projection(policy_spec.export_cloud_gate_projection(policy_spec.load_policy_spec_text("version: 2\npreset: team\n"))).include_structured_findings), (False, True))
         rec_reg = _make_reconciler(gh, policy_yml=reg_yml)
         self.assertEqual((worker_api.make_verdict_callback(rec_reg)(_verdict("blocked", head_sha=SHA_B, findings=(FINDING_1,))), gh.comments), ({"pr_comment_synced": False}, []))
+        # Expired non-pinned auto-read policy fails closed even if cached in memory with include_structured_findings=True.
+        rec_exp = _make_reconciler(gh, policy_yml="version: 2\npreset: solo\n")
+        rec_exp._pinned_policy_repos.discard(REPO)
+        rec_exp._policy_cached_at[REPO] = 0.0
+        self.assertEqual((worker_api.make_verdict_callback(rec_exp)(_verdict("blocked", head_sha=SHA_B, findings=(FINDING_1,))), gh.comments), ({"pr_comment_synced": False}, []))
         # Metadata-only blocked (findings=None) and clean Round-1 PASS create zero comments.
         rec_solo = _make_reconciler(gh, policy_yml="version: 2\npreset: solo\n")
         cb = worker_api.make_verdict_callback(rec_solo)
@@ -145,14 +150,26 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
             store.enqueue_job(AuditDispatchKey(REPO, 30, SHA_A, "codex"))
             job = store.claim_job("w1", ["codex"])
             assert job is not None
-            order: list[str] = []
+            order, release_list, sync_done = [], threading.Event(), threading.Event()
             orig_complete, orig_list = store.complete_job, rec.client.list_issue_comments
             store.complete_job = lambda *a, **kw: (order.append("complete_job"), orig_complete(*a, **kw))[1]  # type: ignore[method-assign]
-            rec.client.list_issue_comments = lambda *a, **kw: (order.append("list_comments"), orig_list(*a, **kw))[1]  # type: ignore[method-assign]
+            def _gated_list(*a: Any, **kw: Any) -> Any:
+                release_list.wait(timeout=3.0)
+                order.append("list_comments")
+                try: return orig_list(*a, **kw)  # noqa: E701
+                finally: sync_done.set()  # noqa: E701
+            rec.client.list_issue_comments = _gated_list  # type: ignore[method-assign]
             raw = json.dumps({"lease_token": job["lease_token"], "worker_id": "w1", "repo": REPO, "pr_number": 30, "head_sha": SHA_A, "lane": "codex", "verdict": "blocked", "digest": DIGEST, "summary": "Blocked with findings", "findings": [FINDING_1]}).encode()
             with self.assertLogs("code_mower.github_app.worker_api", level=logging.WARNING) as logs:
                 st, resp = worker_api.handle_audit_verdict([compute_webhook_signature(raw, WORKER_TOKEN)], raw, reconciler=rec, audit_verdict_secret="", worker_token=WORKER_TOKEN, state_store=store, trusted_lanes=("codex",), audit_dispatch_ledger=None, on_audit_verdict=worker_api.wire_state_store(rec, store, None, trusted_lanes=("codex",)))
-            self.assertEqual((st, resp["ok"], resp["status"], resp["pr_comment_synced"], len(gh.check_runs), rec.client.token_provider.is_halted, order), (202, True, "completed", False, 1, False, ["complete_job", "list_comments"]))
+                self.assertEqual((st, resp["ok"], resp["status"], resp["pr_comment_synced"], resp["pr_comment_sync_scheduled"], order), (202, True, "completed", False, True, ["complete_job"]))
+                release_list.set()
+                self.assertTrue(sync_done.wait(timeout=3.0))
+                # Wait briefly for POST 403 warning to finish on background thread.
+                for _ in range(50):
+                    if logs.output: break  # noqa: E701
+                    threading.Event().wait(0.02)
+            self.assertEqual((len(gh.check_runs), rec.client.token_provider.is_halted, order), (1, False, ["complete_job", "list_comments"]))
             self.assertNotIn("secret-token-xyz", "\n".join(logs.output))
         gh.fail_comments = {"GET": (429, {"Retry-After": "120"}, b'{"message":"rate limit"}')}
         self.assertFalse(worker_api.sync_blocked_findings_pr_comment(rec, _verdict("blocked", findings=(FINDING_1,))))

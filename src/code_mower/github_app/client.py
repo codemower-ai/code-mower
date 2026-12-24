@@ -853,6 +853,7 @@ class GitHubAppClient:
             ):
                 raise PermissionProfileError("merge request requires an uncached single-repository auto-merge token")
             allow_retry = False
+            allow_rate_limit_retry = False
 
         self._token_provider.assert_not_halted(repo=slug)
         self._check_shared_rate_limit(upper_method, path, repo=slug)
@@ -956,7 +957,7 @@ class GitHubAppClient:
                 )
                 if delay > 0:
                     self._record_rate_limit_deadline(delay, repo=slug, installation_id=req_iid)
-                can_rl_retry = allow_retry if allow_rate_limit_retry is None else allow_rate_limit_retry
+                can_rl_retry = allow_retry if allow_rate_limit_retry is None else (allow_retry and allow_rate_limit_retry)
                 if not can_rl_retry or rate_limit_attempt >= self._max_rate_limit_retries:
                     raise RateLimitExceededError(upper_method, path, raw_response.status, delay)
                 self._backoff_events.append(
