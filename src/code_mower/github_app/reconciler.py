@@ -2349,7 +2349,6 @@ class Reconciler:
         self._max_checkpoint_pr_entries = max(1, int(max_checkpoint_pr_entries))
         self._settled_pr_refresh_ttl_seconds = max(0.0, float(settled_pr_refresh_ttl_seconds))
         self._pr_poll_freshness: OrderedDict[str, tuple[str, str, str, float]] = OrderedDict()
-        self._deferred_steward_ops_events: OrderedDict[str, tuple[str, str, str, bool, str]] = OrderedDict()
         self._repo_poll_cursor = 0
         self._clock = clock if clock is not None else time.time
         self._fetch_files_metadata = fetch_files_metadata
@@ -2383,8 +2382,6 @@ class Reconciler:
             self._checkpoint.last_verdicts.pop(oldest_key, None)
         while len(self._pr_poll_freshness) > max_entries:
             self._pr_poll_freshness.popitem(last=False)
-        while len(self._deferred_steward_ops_events) > max_entries:
-            self._deferred_steward_ops_events.popitem(last=False)
 
     def _record_pr_freshness_locked(
         self,
@@ -4903,6 +4900,21 @@ class Reconciler:
                     if (profile.name == "active_pr_ops" and profile.allows_pr_ops and repo_mode == "active"
                             and self._client.token_provider.config.profile.name == profile.name
                             and publish_context == GATE_STATUS_CONTEXT and not self._client.token_provider.is_halted_for(repo=slug)):
+                        size_exceeded = "pr_size_exceeded" in verdict.reasons or (
+                            (sv := _pr_size_guardrail(snapshot, slug.split("/", 1)[0] if "/" in slug else "")) is not None
+                            and "pr_size_exceeded" in sv.reasons
+                        )
+                        graduated = "p2_round_limit_graduated" in verdict.reasons or (bool(grad_written) and verdict.state == "pending" and verdict.reasons == ("p2_cap_followup_logging_required",))
+                        ops_res = self._reconcile_active_pr_ops(snapshot, confirmed_pr, source=source, delivery_id=delivery_id,
+                            skip_audit_dispatch=size_exceeded or graduated, skip_fix_round_dispatch=graduated,
+                            event_action="poll" if pass_count > 1 else event_action, previous_head_sha="" if pass_count > 1 else previous_head_sha,
+                            base_ref_changed=False if pass_count > 1 else base_ref_changed, label_name="" if pass_count > 1 else label_name)
+                        res_labels, res_builder = ops_res if isinstance(ops_res, tuple) and len(ops_res) == 2 else (snapshot.labels, "")
+                        self._reconcile_pr_steward_ci_comments(
+                            snapshot, confirmed_pr, repo_mode=repo_mode, publish_context=publish_context,
+                            snapshot_policy_gen=snapshot_policy_gen, resolved_labels=res_labels, resolved_builder=res_builder,
+                            snapshot_started_at=snapshot_started_at,
+                        )
                         steward_upd, steward_head = self._reconcile_pr_steward_branch_update(snapshot, confirmed_pr, repo_mode=repo_mode, publish_context=publish_context, snapshot_policy_gen=snapshot_policy_gen)
                         with self._policy_lock:
                             if self._policy_generations.get(slug, 0) != snapshot_policy_gen:
@@ -4910,41 +4922,6 @@ class Reconciler:
                         if steward_upd == "drifted":
                             return _HeadMoved(head_sha=steward_head or expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
                         branch_updated = steward_upd in {"updated", "ambiguous"}
-                        pr_key = f"{slug}#{pr_number}"
-                        eff_action, eff_prev, eff_base_chg, eff_label = ("poll", "", False, "") if pass_count > 1 else (event_action, previous_head_sha, base_ref_changed, label_name)
-                        if branch_updated:
-                            if eff_action != "poll" or eff_prev or eff_base_chg or eff_label:
-                                with self._checkpoint_lock:
-                                    cur_def = self._deferred_steward_ops_events.get(pr_key)
-                                    same = cur_def is not None and cur_def[0] == snapshot.head_sha
-                                    self._deferred_steward_ops_events[pr_key] = (
-                                        snapshot.head_sha,
-                                        cur_def[1] if (same and cur_def[1] == "synchronize") else (eff_action if eff_action != "poll" else (cur_def[1] if same else "poll")),
-                                        (cur_def[2] if same else "") or eff_prev,
-                                        (cur_def[3] if same else False) or eff_base_chg,
-                                        eff_label or (cur_def[4] if same else ""),
-                                    )
-                                    self._prune_checkpoint_bounds_locked()
-                        else:
-                            with self._checkpoint_lock:
-                                saved_def = self._deferred_steward_ops_events.pop(pr_key, None)
-                            if saved_def is not None and saved_def[0] == snapshot.head_sha:
-                                eff_action = saved_def[1] if (eff_action == "poll" or saved_def[1] == "synchronize") else eff_action
-                                eff_prev, eff_base_chg, eff_label = eff_prev or saved_def[2], eff_base_chg or saved_def[3], eff_label or saved_def[4]
-                            size_exceeded = "pr_size_exceeded" in verdict.reasons or (
-                                (sv := _pr_size_guardrail(snapshot, slug.split("/", 1)[0] if "/" in slug else "")) is not None
-                                and "pr_size_exceeded" in sv.reasons
-                            )
-                            graduated = "p2_round_limit_graduated" in verdict.reasons or (bool(grad_written) and verdict.state == "pending" and verdict.reasons == ("p2_cap_followup_logging_required",))
-                            ops_res = self._reconcile_active_pr_ops(snapshot, confirmed_pr, source=source, delivery_id=delivery_id,
-                                skip_audit_dispatch=size_exceeded or graduated, skip_fix_round_dispatch=graduated,
-                                event_action=eff_action, previous_head_sha=eff_prev, base_ref_changed=eff_base_chg, label_name=eff_label)
-                            res_labels, res_builder = ops_res if isinstance(ops_res, tuple) and len(ops_res) == 2 else (snapshot.labels, "")
-                            self._reconcile_pr_steward_ci_comments(
-                                snapshot, confirmed_pr, repo_mode=repo_mode, publish_context=publish_context,
-                                snapshot_policy_gen=snapshot_policy_gen, resolved_labels=res_labels, resolved_builder=res_builder,
-                                snapshot_started_at=snapshot_started_at,
-                            )
                     auto_merged = False if branch_updated else self._maybe_auto_merge_pr(
                         snapshot, confirmed_pr, effective_verdict=effective_verdict, publish_result=pub,
                         repo_mode=repo_mode, publish_context=publish_context, snapshot_policy_gen=snapshot_policy_gen,
@@ -5092,7 +5069,6 @@ class Reconciler:
             self._checkpoint.pr_heads.pop(pr_key, None)
             self._checkpoint.last_verdicts.pop(pr_key, None)
             self._pr_poll_freshness.pop(pr_key, None)
-            self._deferred_steward_ops_events.pop(pr_key, None)
 
     def recommended_poll_interval_seconds(self, base_interval_seconds: int = 120) -> int:
         """Compute an adaptive poll interval bounded to stay inside installation rate limits."""

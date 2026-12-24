@@ -79,16 +79,18 @@ class PrStewardBranchUpdateTests(unittest.TestCase):
         with GateStateStore(":memory:", clock=srv.clock) as store:
             rec = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
             ops_called: list[tuple[int, str, str]] = []
-            orig_ops = rec._reconcile_active_pr_ops
+            merge_called: list[int] = []
+            orig_ops, orig_merge = rec._reconcile_active_pr_ops, rec._maybe_auto_merge_pr
             rec._reconcile_active_pr_ops = lambda snap, *a, **k: (ops_called.append((snap.pr_number, str(k.get("event_action")), str(k.get("previous_head_sha")))), orig_ops(snap, *a, **k))[1]  # type: ignore[method-assign]
+            rec._maybe_auto_merge_pr = lambda snap, *a, **k: (merge_called.append(snap.pr_number), orig_merge(snap, *a, **k))[1]  # type: ignore[method-assign]
             srv.setup_pr(11, head_sha=SHA_A)
             rec.reconcile_pr(REPO, 11, event_action="synchronize", previous_head_sha=SHA_D)
-            self.assertEqual(rec._pr_poll_freshness[f"{REPO}#11"][2], "code-mower/gate:branch_update_pending")
-            rec.reconcile_pr(REPO, 11)  # Pending 202 window still suppresses PR ops on pre-update head!
-            self.assertEqual((len(srv.update_calls), ops_called), (1, []))
+            self.assertEqual((rec._pr_poll_freshness[f"{REPO}#11"][2], ops_called), ("code-mower/gate:branch_update_pending", [(11, "synchronize", SHA_D)]))
+            rec.reconcile_pr(REPO, 11)  # Pending 202 window suppresses auto-merge without dropping PR ops events!
+            self.assertEqual((len(srv.update_calls), merge_called), (1, []))
             srv.clock.sleep(61.0)
-            rec.reconcile_pr(REPO, 11)  # Pending window expired -> replays deferred synchronize event to rearm audits!
-            self.assertEqual((len(srv.update_calls), ops_called), (1, [(11, "synchronize", SHA_D)]))
+            rec.reconcile_pr(REPO, 11)  # Pending window expired -> auto-merge evaluation resumes cleanly!
+            self.assertEqual((len(srv.update_calls), merge_called), (1, [11]))
             for sha in (SHA_B, SHA_C):
                 srv.setup_pr(11, head_sha=sha)
                 rec.reconcile_pr(REPO, 11)
@@ -121,11 +123,11 @@ class PrStewardBranchUpdateTests(unittest.TestCase):
             self.assertEqual((len(srv.update_calls), store.get_steward_branch_update(REPO, 18)), (6, (1, frozenset({SHA_A}))))
             srv.setup_pr(28, head_sha=SHA_A)
             rec_ambig = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
-            ambig_ops: list[int] = []
-            rec_ambig._reconcile_active_pr_ops = lambda snap, *a, **k: (ambig_ops.append(snap.pr_number), None)[1]  # type: ignore[method-assign]
+            ambig_merge: list[int] = []
+            rec_ambig._maybe_auto_merge_pr = lambda snap, *a, **k: (ambig_merge.append(snap.pr_number), False)[1]  # type: ignore[method-assign]
             rec_ambig._client.update_pr_branch = lambda *a, **k: (_ for _ in ()).throw(GitHubAppAuthError("reset"))  # type: ignore[method-assign]
             rec_ambig.reconcile_pr(REPO, 28)
-            self.assertEqual((store.get_steward_branch_update(REPO, 28), ambig_ops), ((1, frozenset({SHA_A})), []))
+            self.assertEqual((store.get_steward_branch_update(REPO, 28), ambig_merge), ((1, frozenset({SHA_A})), []))
             # Prose mentioning CODE_MOWER_BUILDER_LINEAGE does NOT block branch update; parsed authority directive (even posted post-mint!) DOES!
             srv.setup_pr(31, head_sha=SHA_A)
             srv.comments[(REPO, 31)] = [{"id": 501, "body": "Just discussing `CODE_MOWER_BUILDER_LINEAGE` in prose.", "user": {"login": "random", "type": "User"}}]
