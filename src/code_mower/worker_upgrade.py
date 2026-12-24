@@ -616,7 +616,7 @@ def _acquire_verified_drain(
             seen_tokens.append(raw.strip())
     eff_allow_loc = allow_insecure_localhost and ssh_host is None
     if wid != worker_drain.GLOBAL_DRAIN_TARGET:
-        session.error = f"drain: requires global drain ('*'); targeted drain {wid!r} is unsupported"
+        session.error = _scrub_drain(f"drain: requires global drain ('*'); targeted drain {wid!r} is unsupported")
         return session
     if (valid_dl := _finite_float(drain_deadline)) is None:
         session.error = "drain: invalid non-finite drain_deadline"
@@ -730,7 +730,7 @@ def _acquire_verified_drain(
             session.error = f"drain: {_scrub_drain(own_err)}"
             return False
         if old_wid in observer.regressed or (seen_map is not None and old_wid in observer.seen and seen_map.get(old_wid, -math.inf) < observer.seen[old_wid]):
-            session.error = f"drain: targeted worker {old_wid!r} heartbeat regressed during pre-update verification"
+            session.error = _scrub_drain(f"drain: targeted worker {old_wid!r} heartbeat regressed during pre-update verification")
             return False
         if session.drain_out is not None:
             session.drain_out = {**session.drain_out, "drained": True, "in_flight_jobs": 0}
@@ -761,13 +761,13 @@ def _acquire_verified_drain(
             run=run, env=env, home=home, deadline=eff_deadline, monotonic=monotonic,
         )
         if session.drain_lost:
-            session.error = f"drain: worker drain ({wid}) was cleared or replaced during post-drain host check"
+            session.error = _scrub_drain(f"drain: worker drain ({wid}) was cleared or replaced during post-drain host check")
             return session
         if post_err is not None:
             session.error = _scrub_drain(post_err)
             return session
         if post_wid != old_wid:
-            session.error = f"worker_id changed during drain from {old_wid!r} to {post_wid!r}; aborting before update"
+            session.error = _scrub_drain(f"worker_id changed during drain from {old_wid!r} to {post_wid!r}; aborting before update")
             return session
         if float(monotonic()) >= eff_deadline:
             session.error = f"drain: drain_timeout ({valid_drain_timeout:g}s) exceeded during post-drain host check"

@@ -494,6 +494,9 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
             return _status_snap([_wrow("mac-1", "3.1.0", 100.0, draining=True, drained=True)], draining=d_mk, global_draining=True)
         s_fin_to, _ = _run_acq(drain_fn=lambda *_a, **_k: d_ok, status_fn=_fin_st, drain_deadline=10.0, monotonic=lambda: fin_t[0])
         self.assertEqual((s_fin_to.drain_token, "exceeded after final drain verification" in str(s_fin_to.error)), (tok, True))
+        # Post-drain worker_id mismatch scrubs any secret/drain token embedded in worker_id.
+        s_wid_ch, _ = _run_acq(drain_fn=lambda *_a, **_k: d_ok, worker_status_fn=lambda **_k: _host_ok(wid=tok), status_fn=lambda *_a, **_k: _status_snap([_wrow("mac-1", "3.1.0", 100.0, draining=True, drained=True), _wrow(tok, "3.1.0", 100.0, draining=True, drained=True)], draining=d_mk, global_draining=True))
+        self.assertEqual(("worker_id changed during drain" in str(s_wid_ch.error), tok in str(s_wid_ch.error)), (True, False))
 
 
 if __name__ == "__main__":
