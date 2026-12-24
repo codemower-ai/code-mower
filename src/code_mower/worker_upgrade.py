@@ -652,14 +652,15 @@ def _acquire_verified_drain(
                 allow_insecure_localhost=eff_allow_loc,
             )
         else:
-            d_kw: dict[str, Any] = {"worker_id": wid, "reason": drain_reason, "requested_by": clean_requested_by, "if_not_draining": True, "wait": True, "timeout_seconds": rem_acq, "allow_insecure_localhost": eff_allow_loc, "on_acquired": _record_tok}
+            req_to = min(worker_drain.DEFAULT_REQUEST_TIMEOUT_SECONDS, rem_acq)
+            d_kw: dict[str, Any] = {"worker_id": wid, "reason": drain_reason, "requested_by": clean_requested_by, "if_not_draining": True, "wait": False, "timeout_seconds": req_to, "request_timeout_seconds": req_to, "allow_insecure_localhost": eff_allow_loc, "on_acquired": _record_tok}
             d_res = drain_fn(norm_cp_url, clean_tok, **d_kw)
         parsed_resp = _extract_owned_marker(d_res)
         resp_marker, resp_tok = parsed_resp if parsed_resp is not None else (None, None)
         if not callback_conflict and session.drain_token is None and resp_marker is not None and resp_tok is not None:
             session.drain_token = resp_tok
             acquired_marker = resp_marker
-        if callback_conflict or not isinstance(d_res, Mapping) or (not use_default and d_res.get("drained") is not True) or resp_marker is None or resp_tok is None or session.drain_token is None or resp_tok != session.drain_token or (acquired_marker is not None and resp_marker != acquired_marker):
+        if callback_conflict or not isinstance(d_res, Mapping) or resp_marker is None or resp_tok is None or session.drain_token is None or resp_tok != session.drain_token or (acquired_marker is not None and resp_marker != acquired_marker):
             raise worker_drain.WorkerDrainError("worker drain did not complete cleanly")
         if float(monotonic()) >= eff_deadline:
             raise worker_drain.WorkerDrainError(f"drain_timeout ({valid_drain_timeout:g}s) exceeded during drain acquisition")

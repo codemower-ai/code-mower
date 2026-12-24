@@ -431,9 +431,15 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         )
         self.assertEqual((s_hreg.drain_token, "heartbeat regressed" in str(s_hreg.error)), (tok, True))
 
-        # Happy path succeeds with valid drain_out, redacted session repr, preserved observer observations, and zero errors.
-        s_ok, obs_ok = _run_acq(drain_fn=lambda *_a, **_k: d_ok)
-        self.assertEqual((s_ok.error, s_ok.drain_token, s_ok.drain_out and s_ok.drain_out["drained"], obs_ok.seen["mac-1"], tok in repr(s_ok), "drain_token" in (s_ok.drain_resp or {})), (None, tok, True, 100.0, False, False))
+        # Happy path succeeds with valid drain_out, redacted session repr, wait=False + capped timeout on injected drain_fn, and observed intermediate polls.
+        seen_dkw: list[dict[str, Any]] = []
+        inj_p = [0]
+        s_ok, obs_ok = _run_acq(
+            drain_deadline=6.0, monotonic=lambda: 2.0,
+            drain_fn=lambda *_a, **kw: (seen_dkw.append(kw), {**d_ok, "drained": False, "in_flight_jobs": 1})[1],
+            status_fn=lambda *_a, **_k: (inj_p.__setitem__(0, inj_p[0] + 1), _status_snap([{**_wrow("mac-1", "3.1.0", 98.0, draining=True, drained=False), "in_flight_jobs": 1}, _wrow("peer-9", "3.1.0", 98.0, draining=True, drained=True)], draining=d_mk, global_draining=True) if inj_p[0] == 1 else _status_snap([_wrow("mac-1", "3.1.0", 100.0, draining=True, drained=True)], draining=d_mk, global_draining=True))[1],
+        )
+        self.assertEqual((s_ok.error, s_ok.drain_token, s_ok.drain_out and s_ok.drain_out["drained"], obs_ok.seen["mac-1"], "peer-9" in obs_ok.online, seen_dkw[0]["wait"], seen_dkw[0]["timeout_seconds"], seen_dkw[0]["request_timeout_seconds"], tok in repr(s_ok), "drain_token" in (s_ok.drain_resp or {})), (None, tok, True, 100.0, True, False, 4.0, 4.0, False, False))
 
         # Tighter observer.deadline caps initial drain acquisition; drain cleared during post-drain host revalidation sets drain_lost=True.
         tight_obs = worker_upgrade._UpgradeStatusObserver(status_fn=lambda *_a, **_k: self.fail("must not poll"), monotonic=lambda: 5.0, deadline=4.0)
