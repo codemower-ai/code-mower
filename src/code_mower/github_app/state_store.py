@@ -30,6 +30,7 @@ _REQUIRED_COLUMNS: dict[str, frozenset[str]] = {
 _PUB_TABLE_SQL = "CREATE TABLE IF NOT EXISTS audit_job_publications (lease_token TEXT PRIMARY KEY, worker_id TEXT NOT NULL, reserved_at REAL NOT NULL, expires_at REAL NOT NULL)"
 _P2_FOLLOWUP_TABLE_SQL = "CREATE TABLE IF NOT EXISTS p2_followup_claims (repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK (pr_number >= 1), head_sha TEXT NOT NULL, findings_digest TEXT NOT NULL, claim_token TEXT NOT NULL, issue_number INTEGER, comment_id INTEGER, expires_at REAL NOT NULL, PRIMARY KEY (repo, pr_number, head_sha, findings_digest))"
 _DRAIN_TABLE_SQL = "CREATE TABLE IF NOT EXISTS worker_drain_state (worker_id TEXT PRIMARY KEY, reason TEXT NOT NULL DEFAULT '', requested_at REAL NOT NULL, requested_by TEXT NOT NULL DEFAULT '', drain_token TEXT NOT NULL DEFAULT '')"
+_STEWARD_COMMENT_TABLE_SQL = "CREATE TABLE IF NOT EXISTS steward_ci_comment_claims (repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK (pr_number >= 1), claim_token TEXT NOT NULL, comment_id INTEGER, expires_at REAL NOT NULL, last_written_at REAL NOT NULL DEFAULT 0, claim_snapshot_ts REAL NOT NULL DEFAULT 0, PRIMARY KEY (repo, pr_number))"
 _DRAIN_TOKEN_TRIGGER_SQL = "CREATE TRIGGER IF NOT EXISTS trg_worker_drain_clear_stale_token AFTER UPDATE OF reason, requested_at, requested_by ON worker_drain_state WHEN NEW.drain_token = OLD.drain_token AND OLD.drain_token != '' BEGIN UPDATE worker_drain_state SET drain_token = '' WHERE worker_id = NEW.worker_id; END"
 _SCHEMA_STMTS = (
     "CREATE TABLE audit_jobs (dispatch_id TEXT NOT NULL UNIQUE, repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK (pr_number >= 1), head_sha TEXT NOT NULL, lane TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('queued','leased','completed','superseded','failed')), lease_token TEXT, worker_id TEXT, leased_at REAL, lease_expires_at REAL, attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0), infra_retries INTEGER NOT NULL DEFAULT 0 CHECK (infra_retries >= 0), verdict TEXT, digest TEXT, summary TEXT, findings_count INTEGER, error_code TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY (repo, pr_number, head_sha, lane))",
@@ -231,6 +232,7 @@ class GateStateStore:
             tx.execute(_PUB_TABLE_SQL)
             tx.execute(_P2_FOLLOWUP_TABLE_SQL)
             tx.execute(_DRAIN_TABLE_SQL)
+            tx.execute(_STEWARD_COMMENT_TABLE_SQL)
             drain_cols = {r[1] for r in tx.execute("PRAGMA table_info(worker_drain_state)").fetchall()}
             if not _DRAIN_COLUMNS.issubset(drain_cols):
                 raise GateStateStoreError("incomplete schema for table 'worker_drain_state'")
@@ -681,3 +683,74 @@ class GateStateStore:
             else:
                 conn.execute("DELETE FROM p2_followup_claims WHERE repo=? AND pr_number=? AND head_sha=? AND findings_digest=? AND claim_token=? AND issue_number IS NULL AND comment_id IS NULL", k)
                 conn.execute("UPDATE p2_followup_claims SET expires_at=0 WHERE repo=? AND pr_number=? AND head_sha=? AND findings_digest=? AND claim_token=? AND issue_number IS NOT NULL AND comment_id IS NULL", k)
+
+    def get_steward_ci_comment_id(self, repo: str, pr_number: int) -> int | None:
+        with self._lock:
+            row = self._conn_or_raise().execute("SELECT comment_id FROM steward_ci_comment_claims WHERE repo=? AND pr_number=?", (_normalize_repo(repo), _req_int("pr_number", pr_number, minimum=1))).fetchone()
+            return int(row["comment_id"]) if row is not None and row["comment_id"] is not None else None
+
+    def claim_steward_ci_comment(
+        self, repo: str, pr_number: int, *, ttl_seconds: float = 60.0,
+        min_snapshot_ts: float | None = None, now: float | None = None,
+    ) -> tuple[str | None, int | None]:
+        slug, num, ts, ttl = _normalize_repo(repo), _req_int("pr_number", pr_number, minimum=1), self._now_ts(now), _req_float("ttl_seconds", ttl_seconds, positive=True)
+        snap_ts = ts if min_snapshot_ts is None else _req_float("min_snapshot_ts", min_snapshot_ts)
+        with self._lock, self._write_tx() as conn:
+            row = conn.execute("SELECT comment_id, expires_at, last_written_at FROM steward_ci_comment_claims WHERE repo=? AND pr_number=?", (slug, num)).fetchone()
+            prev_cid = int(row["comment_id"]) if row is not None and row["comment_id"] is not None else None
+            prev_written = float(row["last_written_at"]) if row is not None else 0.0
+            if row is not None and (float(row["expires_at"]) > ts or prev_written > snap_ts):
+                return None, prev_cid
+            tok = secrets.token_hex(16)
+            conn.execute(
+                "INSERT OR REPLACE INTO steward_ci_comment_claims (repo, pr_number, claim_token, comment_id, expires_at, last_written_at, claim_snapshot_ts) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (slug, num, tok, prev_cid, ts + ttl, prev_written, snap_ts),
+            )
+            return tok, prev_cid
+
+    def verify_steward_ci_comment_claim(self, repo: str, pr_number: int, claim_token: str, *, now: float | None = None) -> bool:
+        tok = _req_str("claim_token", claim_token, max_len=64)
+        with self._lock:
+            return self._conn_or_raise().execute(
+                "SELECT 1 FROM steward_ci_comment_claims WHERE repo=? AND pr_number=? AND claim_token=? AND expires_at > ? AND last_written_at <= claim_snapshot_ts",
+                (_normalize_repo(repo), _req_int("pr_number", pr_number, minimum=1), tok, self._now_ts(now)),
+            ).fetchone() is not None
+
+    def finish_steward_ci_comment(
+        self, repo: str, pr_number: int, claim_token: str, *,
+        comment_id: int | None = None, clear_comment_id: bool = False,
+        wrote_comment: bool = False, now: float | None = None,
+    ) -> None:
+        slug, num, tok, ts = _normalize_repo(repo), _req_int("pr_number", pr_number, minimum=1), _req_str("claim_token", claim_token, max_len=64), self._now_ts(now)
+        cid = None if (comment_id is None or clear_comment_id) else _req_int("comment_id", comment_id, minimum=1)
+        with self._lock, self._write_tx() as conn:
+            if clear_comment_id:
+                conn.execute(
+                    "UPDATE steward_ci_comment_claims SET comment_id=NULL, expires_at=0 WHERE repo=? AND pr_number=? AND claim_token=? AND expires_at > ? AND last_written_at <= claim_snapshot_ts",
+                    (slug, num, tok, ts),
+                )
+            elif wrote_comment:
+                cur = conn.execute(
+                    "UPDATE steward_ci_comment_claims SET comment_id=COALESCE(?, comment_id), expires_at=0, last_written_at=MAX(last_written_at, claim_snapshot_ts) WHERE repo=? AND pr_number=? AND claim_token=? AND expires_at > ? AND last_written_at <= claim_snapshot_ts",
+                    (cid, slug, num, tok, ts),
+                )
+                if cur.rowcount == 0 and cid is not None:
+                    conn.execute(
+                        "UPDATE steward_ci_comment_claims SET comment_id=? WHERE repo=? AND pr_number=? AND comment_id IS NULL",
+                        (cid, slug, num),
+                    )
+            else:
+                conn.execute(
+                    "UPDATE steward_ci_comment_claims SET comment_id=COALESCE(?, comment_id), expires_at=0 WHERE repo=? AND pr_number=? AND claim_token=? AND expires_at > ? AND last_written_at <= claim_snapshot_ts",
+                    (cid, slug, num, tok, ts),
+                )
+
+    def record_steward_ci_observed(self, repo: str, pr_number: int, *, observed_at: float) -> None:
+        slug, num, ts = _normalize_repo(repo), _req_int("pr_number", pr_number, minimum=1), _req_float("observed_at", observed_at)
+        with self._lock, self._write_tx() as conn:
+            conn.execute(
+                "INSERT INTO steward_ci_comment_claims (repo, pr_number, claim_token, comment_id, expires_at, last_written_at, claim_snapshot_ts) VALUES (?, ?, '', NULL, 0, ?, 0) "
+                "ON CONFLICT(repo, pr_number) DO UPDATE SET last_written_at=MAX(last_written_at, excluded.last_written_at), "
+                "expires_at=CASE WHEN excluded.last_written_at > steward_ci_comment_claims.claim_snapshot_ts THEN 0 ELSE steward_ci_comment_claims.expires_at END",
+                (slug, num, ts),
+            )
