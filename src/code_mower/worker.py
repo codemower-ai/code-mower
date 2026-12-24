@@ -542,11 +542,12 @@ def _exec_lane_job_with_token(canonical: str, *, token: str, gh_cfg: str | None,
             findings = [normalize_structured_finding(it, lane=canonical, roots=wt_roots) if isinstance(it, Mapping) else it for it in raw_list if not (omit_p2 and isinstance(it, Mapping) and str(it.get("severity") or "").strip().upper() == "P2")]
             artifact = {"lane_id": canonical, "repo": res.repo, "pr_number": res.pr_number, "head_sha_start": res.head_sha_start, "head_sha_end": res.head_sha_end, "verdict": res.verdict, "findings": findings, "findings_total": len(findings), "include_structured_findings": include_findings}
         else:
-            from . import antigravity_cli_audit_pr as agy
+            from . import antigravity_cli_audit_pr as agy, threat_model as cm_threat_model
             changed = [p for p in pr_worktree.run_git_text(repo_path, ["diff", "--no-renames", "--name-only", "-z", f"{verified_base}...HEAD"]).split("\0") if p]
             _, eff_blockers, _ = cm_config.resolve_live_blocker_policy(t_profile, path_rules or None, t_blockers, changed)
             eff_blockers, docs_only_applied = cm_config.resolve_docs_only_blocker_severities(repo_path, verified_base, head_sha, run_git, effective_blockers=eff_blockers, path_profile_rules=path_rules or None)
-            payload = agy.run_antigravity_cli_audit(repo=repo, pr_number=pr_number, github_token=token, command=os.environ.get("ANTIGRAVITY_CLI_COMMAND", agy.DEFAULT_ANTIGRAVITY_COMMAND), expected_head_sha=head_sha, repo_path=repo_path, base_ref=verified_base, allow_ambient_home=allow_ambient_antigravity_home(os.environ), isolate_home=True)
+            default_sha = cm_threat_model.resolve_verified_pr_default_branch_sha(pr_meta, repo_root=repo_path, fetch_branch_head_sha=lambda b: github_pr.fetch_branch_head_sha(repo, b, token=token), audited_head_sha=head_sha)
+            payload = agy.run_antigravity_cli_audit(repo=repo, pr_number=pr_number, github_token=token, command=os.environ.get("ANTIGRAVITY_CLI_COMMAND", agy.DEFAULT_ANTIGRAVITY_COMMAND), expected_head_sha=head_sha, repo_path=repo_path, base_ref=verified_base, verified_default_branch_sha=default_sha, allow_ambient_home=allow_ambient_antigravity_home(os.environ), isolate_home=True)
             verdict_upper, _, _ = agy.format_antigravity_audit_comment(payload, merge_authority=True, blocker_severities=eff_blockers)
             v_obj, diag = (payload.get("verdict") if isinstance(payload.get("verdict"), Mapping) else {}), (payload.get("diagnostics") if isinstance(payload.get("diagnostics"), Mapping) else {})
             raw_list = list(v_obj.get("findings") or []) if isinstance(v_obj.get("findings"), list) else []

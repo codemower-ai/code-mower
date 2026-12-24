@@ -24,16 +24,18 @@ if __package__ in {None, ""}:
     module_dir = Path(__file__).resolve().parent
     sys.path.insert(0, str(module_dir.parent))
     if module_dir.name == "code_mower":  # pragma: no cover - extracted direct CLI.
-        from code_mower import gemini_cli_audit_pr, prompts as code_mower_prompts, provider_runners as _pr
+        from code_mower import gemini_cli_audit_pr, prompts as code_mower_prompts, provider_runners as _pr, threat_model as code_mower_threat_model
         from code_mower.audit_retry import is_transient_infra_failure, iter_json_objects, run_with_infra_retry
     else:
+        from code_mower import threat_model as code_mower_threat_model
         from code_mower.audit_retry import is_transient_infra_failure, iter_json_objects, run_with_infra_retry
         from tools import code_mower_prompts, gemini_cli_audit_pr, provider_runners as _pr
 elif __package__ == "tools":
+    from code_mower import threat_model as code_mower_threat_model
     from code_mower.audit_retry import is_transient_infra_failure, iter_json_objects, run_with_infra_retry
     from tools import code_mower_prompts, gemini_cli_audit_pr, provider_runners as _pr
 else:  # pragma: no cover - exercised after package extraction.
-    from . import gemini_cli_audit_pr, prompts as code_mower_prompts, provider_runners as _pr
+    from . import gemini_cli_audit_pr, prompts as code_mower_prompts, provider_runners as _pr, threat_model as code_mower_threat_model
     from .audit_retry import is_transient_infra_failure, iter_json_objects, run_with_infra_retry
 
 
@@ -873,6 +875,7 @@ def run_antigravity_cli_audit(
     antigravity_api_key: str | None = None,
     repo_path: Path | None = None,
     base_ref: str = gemini_cli_audit_pr.DEFAULT_BASE_REF,
+    verified_default_branch_sha: str | None = None,
     allow_historical_head: bool = False,
     historical_calibration: bool = False,
     allow_ambient_home: bool = False,
@@ -912,6 +915,15 @@ def run_antigravity_cli_audit(
     extra_args = (*ANTIGRAVITY_REQUIRED_FLAGS, "--json-schema", str(resolved_schema_path), *(("--effort", resolved_effort) if resolved_effort is not None else ()))
     help_sentinels = (*ANTIGRAVITY_HELP_SENTINELS, ANTIGRAVITY_EFFORT_HELP_SENTINEL) if resolved_effort is not None else ANTIGRAVITY_HELP_SENTINELS
     combined_context_text = context_pack_text
+    threat_text = None
+    if repo_path is not None and not historical_calibration and verified_default_branch_sha is not None:
+        try:
+            audit_head = gemini_cli_audit_pr._local_head_sha(repo_path.expanduser().resolve()).strip()
+        except Exception:  # noqa: BLE001 - fail closed when audited head cannot be resolved.
+            audit_head = ""
+        if not (expected_head_sha and expected_head_sha.strip()) or audit_head.lower() == expected_head_sha.strip().lower():
+            threat_text = code_mower_threat_model.load_trusted_threat_model(repo_path, verified_commit_sha=verified_default_branch_sha, exclude_head_sha=audit_head)
+    threat_block = code_mower_threat_model.format_threat_model_prompt_block(threat_text).rstrip() if threat_text else ""
     if resolved_delta_text:
         delta_section = _wrap_delta_context_for_prompt(resolved_delta_text)
         combined_context_text = f"{combined_context_text.rstrip()}\n\n{delta_section}" if combined_context_text.strip() else delta_section
@@ -950,6 +962,7 @@ def run_antigravity_cli_audit(
         ephemeral_home_provider="antigravity" if use_ephemeral_home else None,
         ephemeral_home_source=resolved_source_home if use_ephemeral_home else None,
         context_pack_text=combined_context_text,
+        **({"threat_model_block": threat_block} if threat_block else {}),
         extra_args=extra_args,
         required_help_sentinels=help_sentinels,
         model=resolved_model,
@@ -1195,7 +1208,7 @@ def main(argv: list[str] | None = None) -> int:
             resolved_repo_path = repo_paths[args.repo]
         if publication_mode != "none" and resolved_repo_path is None:
             raise ValueError("publishing Antigravity verdicts requires --repo-path or --repo-paths")
-        resolved_base_ref, effective_blockers = args.base_ref, None
+        resolved_base_ref, effective_blockers, resolved_default_sha = args.base_ref, None, None
         docs_ctx: tuple[str, Any, Any] | None = None
         if resolved_repo_path is not None and not (args.historical_calibration or args.allow_historical_head):
             pr_meta = gemini_cli_audit_pr.fetch_pull_request(args.repo, args.pr, token=token)
@@ -1228,6 +1241,9 @@ def main(argv: list[str] | None = None) -> int:
                     if not re.fullmatch(r"[0-9a-f]{40}", verified_base):
                         raise ValueError("dry-run base ref unavailable")
                 resolved_base_ref = verified_base
+                resolved_default_sha = code_mower_threat_model.resolve_verified_pr_default_branch_sha(
+                    pr_meta, repo_root=resolved_repo_path, fetch_branch_head_sha=lambda b: github_pr.fetch_branch_head_sha(args.repo, b, token=token), audited_head_sha=args.expected_head_sha or pr_worktree.run_git_text(resolved_repo_path, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).strip(),
+                )
                 run_git = lambda rp, a: pr_worktree.run_git_text(rp, a)  # noqa: E731
                 t_blockers, t_profile = cm_config.load_trusted_audit_policy(resolved_repo_path, verified_base, run_git)
                 raw_cfg, _ = cm_config.read_trusted_repo_config(resolved_repo_path, verified_base, run_git)
@@ -1268,6 +1284,7 @@ def main(argv: list[str] | None = None) -> int:
             antigravity_api_key=antigravity_api_key,
             repo_path=resolved_repo_path,
             base_ref=resolved_base_ref,
+            verified_default_branch_sha=resolved_default_sha,
             allow_historical_head=args.allow_historical_head,
             historical_calibration=args.historical_calibration,
             allow_ambient_home=_env_flag_enabled(ANTIGRAVITY_AMBIENT_HOME_ENV),

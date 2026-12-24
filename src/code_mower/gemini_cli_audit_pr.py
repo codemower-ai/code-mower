@@ -347,6 +347,7 @@ def build_prompt(
     historical_calibration: bool = False,
     display_name: str = DEFAULT_GEMINI_DISPLAY_NAME,
     context_pack_text: str = "",
+    threat_model_block: str = "",
     schema_name: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     review_prompt = code_mower_prompts.load_review_prompt(
@@ -383,6 +384,7 @@ classify the limitation as audit_input_insufficient instead of guessing.
 {context_pack_text.strip()}
 
 """
+    threat_model_section = f"\n\n{threat_model_block.strip()}" if threat_model_block.strip() else ""
     schema_line = f'  "schema": "{schema_name}",\n' if schema_name else ""
     prompt = f"""You are the {display_name} informational reviewer inside Code Mower.
 
@@ -392,7 +394,7 @@ the operator to run tests. Review the PR for bugs CI is unlikely to catch.
 
 # Code Mower Review Doctrine
 
-{review_prompt.strip()}
+{review_prompt.strip()}{threat_model_section}
 
 # Required Response
 
@@ -605,6 +607,7 @@ def run_gemini_cli_audit(
     ephemeral_home_source: Path | None = None,
     ephemeral_auth_relpaths: Sequence[str] | None = None,
     context_pack_text: str = "",
+    threat_model_block: str = "",
     extra_args: tuple[str, ...] = (),
     required_help_sentinels: tuple[str, ...] | None = None,
     model: str | None = None,
@@ -665,6 +668,7 @@ def run_gemini_cli_audit(
         historical_calibration=historical_calibration,
         display_name=display_name,
         context_pack_text=context_pack_text,
+        threat_model_block=threat_model_block,
         schema_name=schema_name,
     )
     if preserve_ambient_home and any(v is not None for v in (ephemeral_home_provider, ephemeral_home_source, ephemeral_auth_relpaths)):

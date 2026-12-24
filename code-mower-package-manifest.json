@@ -2659,6 +2659,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/threat_model.py",
+      "target": "src/code_mower/threat_model.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/tracker_contract.py",
       "target": "src/code_mower/tracker_contract.py"
     },
