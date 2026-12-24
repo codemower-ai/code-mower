@@ -18,7 +18,7 @@ _THREAT_MODEL_DIR = "docs"
 MAX_THREAT_MODEL_BYTES = 8192
 _GIT_TIMEOUT_SECONDS = 10
 _REMOTE_ORIGIN_PREFIX = "refs/remotes/origin/"
-_LOCAL_DEFAULT_REFS = frozenset({"refs/heads/main", "refs/heads/master"})
+_LOCAL_DEFAULT_REFS = ("refs/heads/main", "refs/heads/master")
 _HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
 _SAFE_NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
 
@@ -63,6 +63,14 @@ def resolve_verified_pr_default_branch_sha(
     return norm if _head_not_in_commit(root, head_sha, norm, runner) else None
 
 
+def load_verified_pr_threat_model(
+    pr_meta: Mapping[str, Any] | None, *, repo_root: str | Path, fetch_branch_head_sha: Callable[[str], str | None], run_git: GitRunner | None = None,
+) -> str:
+    """Resolve the verified default branch for a PR and load its threat model text (or empty string)."""
+    sha = resolve_verified_pr_default_branch_sha(pr_meta, repo_root=repo_root, fetch_branch_head_sha=fetch_branch_head_sha, run_git=run_git)
+    return (load_trusted_threat_model(repo_root, verified_commit_sha=sha, run_git=run_git) or "") if sha else ""
+
+
 def _decode_utf8(raw: bytes, *, strip: bool = True) -> str | None:
     if b"\x00" in raw:
         return None
@@ -89,7 +97,13 @@ def _default_run_git(repo_root: Path, args: Sequence[str], *, timeout: int = _GI
 def _head_not_in_commit(repo_root: Path, head_sha: str, commit_sha: str, runner: GitRunner) -> bool:
     if not isinstance(head_sha, str) or _HEX_SHA_RE.fullmatch(norm := head_sha.strip().lower()) is None or norm == commit_sha:
         return False
-    return runner(repo_root, ("merge-base", "--is-ancestor", norm, commit_sha)).returncode == 1
+    if runner(repo_root, ("merge-base", "--is-ancestor", norm, commit_sha)).returncode != 1:
+        return False
+    shallow = runner(repo_root, ("rev-parse", "--is-shallow-repository"))
+    state = _decode_utf8(shallow.stdout) if shallow.returncode == 0 else None
+    if state == "false":
+        return True
+    return state == "true" and runner(repo_root, ("merge-base", "--is-ancestor", commit_sha, norm)).returncode == 0
 
 
 def _verify_commit_object(repo_root: Path, sha: object, runner: GitRunner) -> str | None:
@@ -162,7 +176,12 @@ def resolve_default_branch_ref(
             return _resolve_exact_ref(root, sym_ref, prefix=remote_prefix, runner=runner) if sym_ref else None
         return None
     if not has_remotes and allow_fallback_base_ref and fallback_base_ref in _LOCAL_DEFAULT_REFS:
-        sha = _resolve_exact_ref(root, fallback_base_ref, prefix="refs/heads/", runner=runner)
+        proc = runner(root, ("for-each-ref", "--format=%(refname) %(objectname)", *_LOCAL_DEFAULT_REFS))
+        text = _decode_utf8(proc.stdout, strip=False) if proc.returncode == 0 else None
+        entries = {p[0]: p[1].lower() for line in (text.splitlines() if text else ()) if len(p := line.split(" ", 1)) == 2 and p[0] in _LOCAL_DEFAULT_REFS}
+        if fallback_base_ref not in entries or len(set(entries.values())) != 1:
+            return None
+        sha = _verify_commit_object(root, entries[fallback_base_ref], runner)
         if sha is not None and (expected_fallback_sha is None or sha == expected_fallback_sha.strip().lower()):
             return sha
     return None

@@ -2667,13 +2667,8 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
             rendered_plan_context,
             decision_registry_context,
         )
-        verified_default_sha = code_mower_threat_model.resolve_verified_pr_default_branch_sha(
+        threat_model_text = code_mower_threat_model.load_verified_pr_threat_model(
             pr_meta, repo_root=local_repo, fetch_branch_head_sha=lambda b: fetch_branch_head_sha(repo, b, token=config.github_token),
-        )
-        threat_model_text = (
-            code_mower_threat_model.load_trusted_threat_model(local_repo, verified_commit_sha=verified_default_sha) or ""
-            if verified_default_sha
-            else ""
         )
         if threat_model_text:
             print("  threat model: included", file=sys.stderr, flush=True)
@@ -2760,11 +2755,8 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
         pre_structured: Optional[Tuple[CodexVerdict, str, str]] = None
         if not private_input_unavailable:
             try:
-                delta_kwargs: Dict[str, str] = {"delta_prompt_section": delta_plan.prompt_section}
-                if threat_model_text.strip():
-                    delta_kwargs["threat_model_text"] = threat_model_text
                 review_text, review_stderr = (
-                    run_codex_review(config, worktree_path, effective_trusted_context, **delta_kwargs)
+                    run_codex_review(config, worktree_path, effective_trusted_context, delta_prompt_section=delta_plan.prompt_section, **({"threat_model_text": threat_model_text} if threat_model_text.strip() else {}))
                     if delta_plan.is_delta else _run_full_codex_review()
                 )
             except ContextError:

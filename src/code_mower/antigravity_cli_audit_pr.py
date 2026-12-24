@@ -915,13 +915,8 @@ def run_antigravity_cli_audit(
     extra_args = (*ANTIGRAVITY_REQUIRED_FLAGS, "--json-schema", str(resolved_schema_path), *(("--effort", resolved_effort) if resolved_effort is not None else ()))
     help_sentinels = (*ANTIGRAVITY_HELP_SENTINELS, ANTIGRAVITY_EFFORT_HELP_SENTINEL) if resolved_effort is not None else ANTIGRAVITY_HELP_SENTINELS
     combined_context_text = context_pack_text
-    threat_block = ""
-    if repo_path is not None and not historical_calibration and verified_default_branch_sha is not None:
-        threat_model_text = code_mower_threat_model.load_trusted_threat_model(
-            repo_path, verified_commit_sha=verified_default_branch_sha,
-        )
-        if threat_model_text:
-            threat_block = code_mower_threat_model.format_threat_model_prompt_block(threat_model_text).rstrip()
+    threat_text = code_mower_threat_model.load_trusted_threat_model(repo_path, verified_commit_sha=verified_default_branch_sha) if (repo_path is not None and not historical_calibration and verified_default_branch_sha is not None) else None
+    threat_block = code_mower_threat_model.format_threat_model_prompt_block(threat_text).rstrip() if threat_text else ""
     if resolved_delta_text:
         delta_section = _wrap_delta_context_for_prompt(resolved_delta_text)
         combined_context_text = f"{combined_context_text.rstrip()}\n\n{delta_section}" if combined_context_text.strip() else delta_section

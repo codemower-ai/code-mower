@@ -1238,11 +1238,7 @@ def _review_prompt(
             f"{plan_context_text.rstrip()}\n"
             "----- END TRUSTED PLAN CONTEXT -----\n"
         )
-    threat_model_block = (
-        f"\n{code_mower_threat_model.format_threat_model_prompt_block(threat_model_text, nonce=nonce)}"
-        if threat_model_text.strip()
-        else ""
-    )
+    threat_model_block = f"\n{code_mower_threat_model.format_threat_model_prompt_block(threat_model_text, nonce=nonce)}" if threat_model_text.strip() else ""
     decision_registry_block = ""
     if decision_registry_text.strip():
         decision_registry_block = (
@@ -2037,13 +2033,8 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
                 print("  decision registry: included", file=sys.stderr, flush=True)
 
         review_doctrine = code_mower_prompts.load_review_prompt(config.prompt_lenses, prompt_dir=config.prompt_dir, trusted_git_ref=None if config.prompt_dir else config.base_ref, repo_root=local_repo, missing_ok=True)
-        verified_default_sha = code_mower_threat_model.resolve_verified_pr_default_branch_sha(
+        threat_model_text = code_mower_threat_model.load_verified_pr_threat_model(
             pr_meta, repo_root=local_repo, fetch_branch_head_sha=lambda b: fetch_branch_head_sha(repo, b, token=config.github_token),
-        )
-        threat_model_text = (
-            code_mower_threat_model.load_trusted_threat_model(local_repo, verified_commit_sha=verified_default_sha) or ""
-            if verified_default_sha
-            else ""
         )
         if threat_model_text:
             print("  threat model: included", file=sys.stderr, flush=True)
