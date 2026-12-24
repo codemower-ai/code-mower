@@ -3599,7 +3599,7 @@ class Reconciler:
                         self._dirty_store_policy_repos.discard(slug)
                     except (GateStateStoreError, sqlite3.Error) as exc:
                         if isinstance(exc, GateStateStoreCorruptError): return policy_parity.RepoPolicy(policy_error="repo_policy_invalid")  # noqa: E701
-                        self._drop_mem_policy_locked(slug); return policy  # noqa: E702
+                        self._repo_policies[slug], self._policy_branches[slug] = policy, branch_tag; self._policy_cached_at.pop(slug, None); return policy  # noqa: E702
                     if not self._auto_read_actor_tag(saved.get("updated_by"))[0]:
                         synced = policy_parity.parse_repo_policy_projection(saved["policy"])
                         if synced.policy_error is not None: return synced  # noqa: E701
