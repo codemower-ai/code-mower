@@ -115,15 +115,24 @@ def _parse_json(raw_body: bytes, allowed: frozenset[str] | None = None) -> dict[
 def _parse_optional_json(raw_body: bytes, allowed: frozenset[str]) -> dict[str, Any]:
     return {} if not raw_body else _parse_json(raw_body, allowed)
 def _lease_409(res: Mapping[str, Any]) -> tuple[int, dict[str, Any]]: return 409, {"ok": False, "status": res["status"], "reason": res["reason"]}  # noqa: E701
-def _policy_refresh_required(reconciler: Reconciler, repo_policy: Any) -> bool:
-    return bool(getattr(reconciler, "_is_policy_auto_read_enabled", lambda: False)()) and (repo_policy is None or getattr(repo_policy, "policy_error", None) is not None)
+def _policy_refresh_required(reconciler: Reconciler, repo: str, repo_policy: Any) -> bool:
+    if not bool(getattr(reconciler, "_is_policy_auto_read_enabled", lambda: False)()): return False  # noqa: E701
+    if repo_policy is None or getattr(repo_policy, "policy_error", None) is not None: return True  # noqa: E701
+    if (lock := getattr(reconciler, "_policy_lock", None)) is None: return False  # noqa: E701
+    slug, known_meta = repo.strip().lower(), getattr(getattr(reconciler, "client", None), "_known_repo_meta", None)
+    cur_branch = known_meta(slug)[0] if callable(known_meta) else None
+    with lock:
+        if slug in getattr(reconciler, "_pinned_policy_repos", ()): return False  # noqa: E701
+        if callable(is_exp := getattr(reconciler, "_is_auto_read_expired", None)) and is_exp(getattr(reconciler, "_policy_cached_at", {}).get(slug)): return True  # noqa: E701
+        if cur_branch and callable(btag := getattr(reconciler, "_branch_tag", None)) and getattr(reconciler, "_policy_branches", {}).get(slug) != btag(cur_branch): return True  # noqa: E701
+    return False
 def _can_publish_verdict(reconciler: Reconciler, repo: str | None = None) -> bool:
     c = reconciler.client
     app_slug = (getattr(c.token_provider.config, "app_slug", None) or "").strip().lower()
     if c.profile.name == "shadow" or not (getattr(c, "_allow_checks_write", False) and "publish_audit_check_run" in c.profile.allowed_mutations) or app_slug not in reconciler.trusted_audit_app_slugs: return False  # noqa: E701
     if repo is None: return True  # noqa: E701
     repo_policy = reconciler.get_repo_policy(repo)
-    if _policy_refresh_required(reconciler, repo_policy): return False  # noqa: E701
+    if _policy_refresh_required(reconciler, repo, repo_policy): return False  # noqa: E701
     return reconciler.repo_publish_mode(repo) == "active" and reconciler._effective_publish_context(repo, reconciler.publish_context_for_repo(repo), repo_policy) == "code-mower/gate"
 def build_readyz_worker_pool(state_store: GateStateStore) -> dict[str, Any]:
     online = [w for w in state_store.list_workers() if not w.get("stale")]
@@ -286,15 +295,30 @@ def _flush_deferred_pr_comments(deferred: Sequence[tuple[Reconciler, AuditVerdic
         for d_rec, d_v, d_pl, d_inc, d_seq in deferred
     ])
 
+def _refresh_repo_policy_for_verdict(reconciler: Reconciler, verdict: AuditVerdictPayload) -> Any:
+    if not callable(resolve_fn := getattr(reconciler, "_resolve_repo_policy", None)): return None  # noqa: E701
+    client, known_meta = reconciler.client, getattr(reconciler.client, "_known_repo_meta", None)
+    branch, repo_private = known_meta(verdict.repo) if callable(known_meta) else (None, None)
+    if (not branch or (repo_private is None and not getattr(client, "allow_private_policy_read", False))) and callable(get_pr := getattr(client, "get_pull_request", None)):
+        pr = get_pr(verdict.repo, verdict.pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False) if isinstance(client, GitHubAppClient) else get_pr(verdict.repo, verdict.pr_number)
+        if callable(known_meta): branch, repo_private = known_meta(verdict.repo)  # noqa: E701
+        if isinstance(pr, Mapping) and isinstance(base_repo := (pr.get("base") or {}).get("repo"), Mapping):
+            if not branch and isinstance(br := base_repo.get("default_branch"), str): branch = br.strip() or None  # noqa: E701
+            if repo_private is None and type(priv := base_repo.get("private")) is bool: repo_private = priv  # noqa: E701
+    return resolve_fn(verdict.repo, default_branch=branch, repo_private=repo_private)
+
 def make_verdict_callback(reconciler: Reconciler, *, include_structured_findings: bool | None = None) -> Callable[[AuditVerdictPayload], dict[str, Any]]:
     def _on_verdict(verdict: AuditVerdictPayload) -> dict[str, Any]:
         if reconciler.client.profile.name == "shadow" or reconciler.repo_publish_mode(verdict.repo) != "active":
             raise _ShadowModeBlockedError("shadow_mode_blocked")
         repo_policy = reconciler.get_repo_policy(verdict.repo)
-        if _policy_refresh_required(reconciler, repo_policy):
+        if _policy_refresh_required(reconciler, verdict.repo, repo_policy):
             if not _can_publish_verdict(reconciler):
                 raise RuntimeError("audit check-run publication requires active_pr_ops with allow_checks_write and trusted app_slug")
-            raise _PrePublishLookupError("repo_policy_refresh_required")
+            try: repo_policy = _refresh_repo_policy_for_verdict(reconciler, verdict)  # noqa: E701
+            except Exception as exc: raise _PrePublishLookupError(str(exc)) from exc  # noqa: E701
+            if _policy_refresh_required(reconciler, verdict.repo, repo_policy):
+                raise _PrePublishLookupError("repo_policy_refresh_required")
         if reconciler._effective_publish_context(verdict.repo, reconciler.publish_context_for_repo(verdict.repo), repo_policy) != "code-mower/gate":
             raise _ShadowModeBlockedError("shadow_mode_blocked")
         if not _can_publish_verdict(reconciler):

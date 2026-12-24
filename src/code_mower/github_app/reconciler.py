@@ -2883,6 +2883,11 @@ class Reconciler:
                     self._repo_policies[slug], self._policy_branches[slug], self._policy_cached_at[slug] = policy, branch_tag, cached_at
                     self._pinned_policy_repos.discard(slug)
                 else:
+                    if self._state_store is not None:
+                        try: row = self._state_store.get_repo_policy(slug)  # noqa: E701
+                        except (GateStateStoreError, sqlite3.Error): return  # noqa: E701
+                        if row is None or not isinstance(live_actor := row.get("updated_by"), str) or not live_actor.strip() or self._auto_read_actor_tag(live_actor)[0] or policy_parity.parse_repo_policy_projection(row["policy"]) != policy:
+                            return
                     self._drop_mem_policy_locked(slug); self._repo_policies[slug] = policy; self._pinned_policy_repos.add(slug)  # noqa: E702
             else:
                 try: row = self._state_store.get_repo_policy(slug) if self._state_store is not None else None  # noqa: E701

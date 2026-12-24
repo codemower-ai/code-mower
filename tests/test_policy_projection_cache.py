@@ -254,62 +254,60 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
                 srv_mock.assert_not_called()
             self.assertIn("db busy", fail_err.getvalue())
 
-    def test_verdict_publication_blocked_until_purged_stale_policy_refreshes(self) -> None:
+    def test_verdict_publication_refreshes_purged_stale_policy_on_demand(self) -> None:
         server = _AutoReadServer()
-        server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_GHA_PUBLISHER, sha=BLOB_1)
-        cli = _make_client(server, allow_private=True, default_branches={REPO: "main"})
+        server.set_pr(REPO, 12, head_sha=SHA_A, labels=("builder:antigravity",), repo_private=True)
+        server.set_pr(REPO, 13, head_sha=SHA_A, labels=("builder:antigravity",), repo_private=True)
+        cli = _make_client(server, allow_private=True)
         cli._allow_checks_write = True
-        tag = Reconciler._branch_tag("main")
-        worker_token = "worker-secret"
-        digest = "c" * 64
+        tag, worker_token, digest = Reconciler._branch_tag("main"), "worker-secret", "c" * 64
+
+        def _claim_verdict(store: GateStateStore, pr_num: int) -> tuple[list[str], bytes]:
+            store.enqueue_job(AuditDispatchKey(REPO, pr_num, SHA_A, "codex"), now=server.clock())
+            job = store.claim_job("w-1", ["codex"], now=server.clock())
+            assert job is not None
+            raw = json.dumps({
+                "lease_token": job["lease_token"], "worker_id": "w-1", "repo": REPO, "pr_number": pr_num,
+                "head_sha": SHA_A, "lane": "codex", "verdict": "pass", "digest": digest, "summary": "All clean",
+            }).encode("utf-8")
+            return [compute_webhook_signature(raw, worker_token)], raw
 
         with GateStateStore(":memory:", clock=server.clock) as store:
-            # Seed stale v1 row (gate_publisher: github_actions) then purge on startup.
             store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_GHA_PUBLISHER), updated_by=f"github_api_auto_read:{tag}", now=server.clock())
             self.assertEqual(store.purge_stale_auto_read_policies(), 1)
             rec = Reconciler(cli, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock, trusted_audit_app_slugs=("code-mower-app",))
             cb = worker_api.wire_state_store(rec, store, None, trusted_lanes=("codex",))
-            store.enqueue_job(AuditDispatchKey(REPO, 12, SHA_A, "codex"), now=server.clock())
-            job = store.claim_job("w-1", ["codex"], now=server.clock())
-            assert job is not None
-            raw = json.dumps({
-                "lease_token": job["lease_token"], "worker_id": "w-1", "repo": REPO, "pr_number": 12,
-                "head_sha": SHA_A, "lane": "codex", "verdict": "pass", "digest": digest, "summary": "All clean",
-            }).encode("utf-8")
-            sig = [compute_webhook_signature(raw, worker_token)]
+            sig, raw = _claim_verdict(store, 12)
 
-            # Before policy refresh, verdict publication must fail closed (503 retryable) with zero check runs posted
-            # and no stranded publication reservation (even if a concurrent refresh happens right after the single policy read).
+            # When on-demand policy refresh fails (missing policy file), fail closed (503 retryable) with zero stranded reservations.
             with mock.patch.object(cli, "create_audit_check_run") as create_mock:
                 st1, body1 = worker_api.handle_audit_verdict(sig, raw, reconciler=rec, audit_verdict_secret="", worker_token=worker_token, state_store=store, trusted_lanes=("codex",), audit_dispatch_ledger=None, on_audit_verdict=cb)
                 self.assertEqual((st1, body1["retryable"], store._conn_or_raise().execute("SELECT COUNT(*) FROM audit_job_publications").fetchone()[0]), (503, True, 0))
                 create_mock.assert_not_called()
-                # Once refreshed as github_actions publisher, verdict is blocked as shadow_mode_blocked (409).
-                refreshed = rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True)
-                assert refreshed is not None and refreshed.gate_publisher == "actions"
+
+                # Once policy file is readable as github_actions publisher, verdict callback refreshes on demand and returns 409 shadow_mode_blocked.
+                server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_GHA_PUBLISHER, sha=BLOB_1)
                 st2, body2 = worker_api.handle_audit_verdict(sig, raw, reconciler=rec, audit_verdict_secret="", worker_token=worker_token, state_store=store, trusted_lanes=("codex",), audit_dispatch_ledger=None, on_audit_verdict=cb)
-                self.assertEqual((st2, body2["reason"]), (409, "shadow_mode_blocked"))
+                self.assertEqual((st2, body2["reason"], rec.get_repo_policy(REPO).gate_publisher), (409, "shadow_mode_blocked", "actions"))
                 create_mock.assert_not_called()
 
-            # For a cloud_app repo, once refreshed, retry succeeds and publishes the check run.
+            # For a cloud_app repo with purged stale cache, on-demand refresh succeeds and publishes on the first attempt.
             server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_WITH_DOCS, sha=BLOB_1)
             rec.invalidate_repo_policy(REPO)
-            store.enqueue_job(AuditDispatchKey(REPO, 13, SHA_A, "codex"), now=server.clock())
-            job2 = store.claim_job("w-1", ["codex"], now=server.clock())
-            assert job2 is not None
-            raw2 = json.dumps({
-                "lease_token": job2["lease_token"], "worker_id": "w-1", "repo": REPO, "pr_number": 13,
-                "head_sha": SHA_A, "lane": "codex", "verdict": "pass", "digest": digest, "summary": "All clean",
-            }).encode("utf-8")
-            sig2 = [compute_webhook_signature(raw2, worker_token)]
+            sig2, raw2 = _claim_verdict(store, 13)
             with mock.patch.object(cli, "list_check_runs", return_value=[]), mock.patch.object(cli, "create_audit_check_run") as create_mock:
-                st3, _ = worker_api.handle_audit_verdict(sig2, raw2, reconciler=rec, audit_verdict_secret="", worker_token=worker_token, state_store=store, trusted_lanes=("codex",), audit_dispatch_ledger=None, on_audit_verdict=cb)
-                self.assertEqual(st3, 503)
-                create_mock.assert_not_called()
-                rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True)
-                st4, body4 = worker_api.handle_audit_verdict(sig2, raw2, reconciler=rec, audit_verdict_secret="", worker_token=worker_token, state_store=store, trusted_lanes=("codex",), audit_dispatch_ledger=None, on_audit_verdict=cb)
-                self.assertEqual((st4, body4["status"]), (202, "completed"))
+                st3, body3 = worker_api.handle_audit_verdict(sig2, raw2, reconciler=rec, audit_verdict_secret="", worker_token=worker_token, state_store=store, trusted_lanes=("codex",), audit_dispatch_ledger=None, on_audit_verdict=cb)
+                self.assertEqual((st3, body3["status"], rec.get_repo_policy(REPO).docs_only_severities), (202, "completed", ("P0", "P1")))
                 create_mock.assert_called_once()
+
+            # Expired cached policy also refreshes on demand (catching gate_publisher change to actions).
+            server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_GHA_PUBLISHER, sha=BLOB_1)
+            server.clock.sleep(rec._policy_auto_read_ttl_seconds + 1.0)
+            sig3, raw3 = _claim_verdict(store, 14)
+            with mock.patch.object(cli, "create_audit_check_run") as create_mock:
+                st4, body4 = worker_api.handle_audit_verdict(sig3, raw3, reconciler=rec, audit_verdict_secret="", worker_token=worker_token, state_store=store, trusted_lanes=("codex",), audit_dispatch_ledger=None, on_audit_verdict=cb)
+                self.assertEqual((st4, body4["reason"]), (409, "shadow_mode_blocked"))
+                create_mock.assert_not_called()
 
     def test_startup_hydration_validates_original_cache_actor_on_concurrent_eviction(self) -> None:
         server = _AutoReadServer()
@@ -332,6 +330,13 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
             rec.set_repo_policy(REPO, fresh_pol, source_actor=cur_actor, source_updated_at=server.clock())
             self.assertNotIn(REPO, rec._pinned_policy_repos)
             self.assertIsNone(rec.get_repo_policy(REPO))
+
+            # Operator row concurrently deleted or replaced by an auto-read row must NOT be pinned.
+            rec.set_repo_policy(REPO, stale_pol, source_actor="operator", source_updated_at=server.clock())
+            self.assertNotIn(REPO, rec._pinned_policy_repos)
+            store.upsert_repo_policy(REPO, fresh_proj, updated_by=cur_actor, now=server.clock())
+            rec.set_repo_policy(REPO, stale_pol, source_actor="operator", source_updated_at=server.clock())
+            self.assertNotIn(REPO, rec._pinned_policy_repos)
 
             # Valid v2 row concurrently replaced by operator pin must NOT overwrite/pin stale auto-read policy.
             store.upsert_repo_policy(REPO, stale_proj, updated_by="operator", now=server.clock())
