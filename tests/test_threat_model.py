@@ -20,12 +20,7 @@ def _git(repo: Path, *args: str) -> str:
     return subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, check=True, env=env).stdout.strip()
 
 
-def _init_repo(
-    tmp: str,
-    *,
-    security_md: bytes | None = b"# Threat Model\n\n## Explicit Non-Goals\n- Local user attacks.\n",
-    set_origin_head: bool = True,
-) -> tuple[Path, str]:
+def _init_repo(tmp: str, *, security_md: bytes | None = b"# Threat Model\n\n## Explicit Non-Goals\n- Local user attacks.\n", set_origin_head: bool = True) -> tuple[Path, str]:
     repo = Path(tmp) / "repo"
     repo.mkdir()
     _git(repo, "init", "-b", "main")
@@ -60,7 +55,7 @@ class ThreatModelLoaderTests(unittest.TestCase):
             repo, base_sha = _init_repo(tmp)
             _commit_branch(repo, "feat/pr", {"docs/SECURITY.md": "# PR Forged\n"})
             (repo / "docs" / "SECURITY.md").write_text("# Dirty\n", encoding="utf-8")
-            loaded = threat_model.load_trusted_threat_model(repo, trusted_git_ref=base_sha)
+            loaded = threat_model.load_trusted_threat_model(repo, verified_commit_sha=base_sha)
             assert loaded is not None
             self.assertIn("Local user attacks.", loaded)
             self.assertNotIn("PR Forged", loaded)
@@ -69,13 +64,12 @@ class ThreatModelLoaderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo, base_sha = _init_repo(tmp, security_md=None)
             _commit_branch(repo, "feat/add-sec", {"docs/SECURITY.md": "# Forged on PR\n"})
-            self.assertIsNone(threat_model.load_trusted_threat_model(repo, trusted_git_ref=base_sha))
+            self.assertIsNone(threat_model.load_trusted_threat_model(repo, verified_commit_sha=base_sha))
 
     def test_size_boundary_8192_passes_and_8193_fails_closed_before_blob_read(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo_ok, sha_ok = _init_repo(tmp, security_md=b"A" * threat_model.MAX_THREAT_MODEL_BYTES)
-            self.assertEqual(threat_model.load_trusted_threat_model(repo_ok, trusted_git_ref=sha_ok), "A" * threat_model.MAX_THREAT_MODEL_BYTES)
-
+            self.assertEqual(threat_model.load_trusted_threat_model(repo_ok, verified_commit_sha=sha_ok), "A" * threat_model.MAX_THREAT_MODEL_BYTES)
         with tempfile.TemporaryDirectory() as tmp:
             repo_big, sha_big = _init_repo(tmp, security_md=b"B" * (threat_model.MAX_THREAT_MODEL_BYTES + 1))
             calls: list[tuple[str, ...]] = []
@@ -83,15 +77,11 @@ class ThreatModelLoaderTests(unittest.TestCase):
             def spy(root: Path, args: tuple[str, ...]) -> subprocess.CompletedProcess[bytes]:
                 calls.append(tuple(args))
                 return orig(root, args)
-            self.assertIsNone(threat_model.load_trusted_threat_model(repo_big, trusted_git_ref=sha_big, run_git=spy))
+            self.assertIsNone(threat_model.load_trusted_threat_model(repo_big, verified_commit_sha=sha_big, run_git=spy))
             self.assertFalse(any(c[:2] == ("cat-file", "blob") for c in calls))
 
     def test_rejects_symlinks_executable_nul_invalid_utf8_and_whitespace(self) -> None:
-        cases = (
-            ("symlink_file", None), ("symlink_dir", None), ("chmod_755", b"# Exec\n"),
-            ("nul", b"valid\x00nul"), ("bad_utf8", b"\xff\xfe# bad"), ("whitespace", b"  \n\t\n"),
-        )
-        for mode, content in cases:
+        for mode, content in (("symlink_file", None), ("symlink_dir", None), ("chmod_755", b"# Exec\n"), ("nul", b"a\x00b"), ("bad_utf8", b"\xff\xfe#"), ("ws", b" \n\t")):
             with tempfile.TemporaryDirectory() as tmp:
                 repo, _ = _init_repo(tmp, security_md=content, set_origin_head=False)
                 if mode == "symlink_file":
@@ -107,25 +97,39 @@ class ThreatModelLoaderTests(unittest.TestCase):
                 if mode in {"symlink_file", "symlink_dir", "chmod_755"}:
                     _git(repo, "add", ".")
                     _git(repo, "commit", "-m", mode)
-                sha = _git(repo, "rev-parse", "HEAD")
-                self.assertIsNone(threat_model.load_trusted_threat_model(repo, trusted_git_ref=sha, allow_fallback_base_ref=True), mode)
+                self.assertIsNone(threat_model.load_trusted_threat_model(repo, verified_commit_sha=_git(repo, "rev-parse", "HEAD")), mode)
 
-    def test_fail_closed_when_origin_head_missing_or_only_local_branch_exists(self) -> None:
+    def test_verified_pr_default_branch_and_exact_remote_ref_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            repo, _ = _init_repo(tmp, security_md=b"# Default Main\n")
+            repo, main_sha = _init_repo(tmp, security_md=b"# Default Main\n")
             release_sha = _commit_branch(repo, "release/3.x", {"docs/SECURITY.md": "# Release Override\n"})
+            meta_rel = {"base": {"ref": "release/3.x", "repo": {"default_branch": "main"}}}
+            self.assertEqual(
+                threat_model.resolve_verified_pr_default_branch_sha(meta_rel, repo_root=repo, fetch_branch_head_sha=lambda b: main_sha if b == "main" else None),
+                main_sha,
+            )
+            self.assertIsNone(threat_model.resolve_verified_pr_default_branch_sha(meta_rel, repo_root=repo, fetch_branch_head_sha=lambda _: (_ for _ in ()).throw(RuntimeError("net"))))
+            self.assertIsNone(threat_model.load_trusted_threat_model(repo, verified_commit_sha="f" * 40))
+
+            # Missing default-branch commit locally triggers fetch of refs/heads/<default_branch>.
+            fetched: list[tuple[str, ...]] = []
+            def fake_fetch(root: Path, args: tuple[str, ...]) -> subprocess.CompletedProcess[bytes]:
+                if args[:1] == ("fetch",):
+                    fetched.append(tuple(args))
+                    return subprocess.CompletedProcess(["git", *args], 0, b"", b"")
+                return subprocess.CompletedProcess(["git", *args], 0 if fetched else 1, b"commit\n" if fetched else b"", b"")
+            self.assertEqual(
+                threat_model.resolve_verified_pr_default_branch_sha(meta_rel, repo_root=repo, fetch_branch_head_sha=lambda _: "a" * 40, run_git=fake_fetch),
+                "a" * 40,
+            )
+            self.assertEqual(fetched, [("fetch", "--no-tags", "origin", "refs/heads/main")])
 
             self.assertEqual(threat_model.load_trusted_threat_model(repo, trusted_git_ref=release_sha), "# Default Main\n")
-            self.assertIsNone(threat_model.load_trusted_threat_model(repo, trusted_git_ref=release_sha, default_branch="nonexistent"))
-            self.assertIsNone(threat_model.load_trusted_threat_model(repo, trusted_git_ref=release_sha, default_branch="--bad"))
-
             _git(repo, "symbolic-ref", "-d", "refs/remotes/origin/HEAD")
             self.assertIsNone(threat_model.load_trusted_threat_model(repo, trusted_git_ref=release_sha, allow_fallback_base_ref=True))
-
             _git(repo, "update-ref", "-d", "refs/remotes/origin/main")
-            self.assertIsNone(threat_model.load_trusted_threat_model(repo, trusted_git_ref=release_sha, default_branch="main"))
-            self.assertIsNone(threat_model.load_trusted_threat_model(repo, trusted_git_ref="release/3.x", default_branch="main", allow_fallback_base_ref=True))
-
+            _git(repo, "update-ref", "refs/tags/origin/main", release_sha)
+            self.assertIsNone(threat_model.load_trusted_threat_model(repo, default_branch="main"))
             _git(repo, "remote", "remove", "origin")
             self.assertIsNone(threat_model.resolve_default_branch_ref(repo, fallback_base_ref="HEAD", allow_fallback_base_ref=True))
 
@@ -154,7 +158,7 @@ class ThreatModelSurfaceWiringTests(unittest.TestCase):
             arb_prompt = preflight.build_preflight_prompt(preflight.collect_local_diff(repo, "feat/work"), lane="claude", repo_root=repo)
             self.assertNotIn("BEGIN TRUSTED REPOSITORY THREAT MODEL", arb_prompt.split("----- BEGIN UNTRUSTED DIFF", 1)[0])
 
-    def test_codex_injects_threat_model_in_wrapper_delta_and_plain_modes(self) -> None:
+    def test_codex_injects_threat_model_in_wrapper_delta_and_oversized_p2_modes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo, base_sha = _init_repo(tmp, security_md=b"# Codex Threat Model\n")
             _commit_branch(repo, "feat/codex", {"app.py": "def run():\n    return 2\n"})
@@ -170,13 +174,12 @@ class ThreatModelSurfaceWiringTests(unittest.TestCase):
                 codex_audit_pr, "run_subprocess_with_progress", side_effect=fake_run
             ):
                 codex_audit_pr.run_codex_review(codex_audit_pr.AuditConfig(github_token="tok", repo_paths={"owner/repo": repo}, base_ref=base_sha), repo, "", threat_model_text="# Codex Threat Model\n")
-                plain_cfg = codex_audit_pr.AuditConfig(
-                    github_token="tok", repo_paths={"owner/repo": repo}, base_ref=base_sha,
-                    blocker_severities=frozenset({"P0", "P1"}), max_diff_bytes=1, max_diff_hard_limit_bytes=1,
-                )
-                codex_audit_pr.run_codex_review(plain_cfg, repo, "", threat_model_text="# Codex Threat Model\n")
+                oversized_cfg = codex_audit_pr.AuditConfig(github_token="tok", repo_paths={"owner/repo": repo}, base_ref=base_sha, max_diff_bytes=1, max_diff_hard_limit_bytes=1)
+                _, diag = codex_audit_pr.run_codex_review(oversized_cfg, repo, "", threat_model_text="# Codex Threat Model\n")
 
             self.assertNotIn("review", seen_cmds[0])
+            self.assertNotIn("review", seen_cmds[1])
+            self.assertNotIn(codex_audit_pr.CODEX_CONTEXT_OMISSION_DIAGNOSTIC_PREFIX, diag)
             for prompt in (
                 seen_prompts[0], seen_prompts[1],
                 codex_audit_pr._codex_delta_review_prompt(base_ref=base_sha, trusted_context="", delta_prompt_section="## Prior", threat_model_text="# Codex Threat Model\n"),
@@ -197,15 +200,13 @@ class ThreatModelSurfaceWiringTests(unittest.TestCase):
             repo, base_sha = _init_repo(tmp, security_md=b"# Antigravity Threat Model\n")
             head_sha = _commit_branch(repo, "feat/agy", {"app.py": "def run():\n    return 2\n"})
             captured: dict[str, str] = {}
-
             def fake_gemini(**kwargs: object) -> dict[str, object]:
                 captured["context_pack_text"] = str(kwargs.get("context_pack_text") or "")
                 return {"returncode": 0, "head_sha": head_sha, "verdict": {"verdict": "pass", "findings": []}, "diagnostics": {}}
-
             with mock.patch.object(gemini_cli_audit_pr, "run_gemini_cli_audit", side_effect=fake_gemini):
                 antigravity_cli_audit_pr.run_antigravity_cli_audit(
                     repo="owner/repo", pr_number=7, github_token="tok", expected_head_sha=head_sha,
-                    repo_path=repo, base_ref=base_sha, allow_ambient_home=True,
+                    repo_path=repo, base_ref=base_sha, verified_default_branch_sha=base_sha, allow_ambient_home=True,
                 )
             self.assertIn("BEGIN TRUSTED REPOSITORY THREAT MODEL", captured["context_pack_text"])
             self.assertIn("# Antigravity Threat Model", captured["context_pack_text"])

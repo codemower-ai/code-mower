@@ -2037,13 +2037,14 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
                 print("  decision registry: included", file=sys.stderr, flush=True)
 
         review_doctrine = code_mower_prompts.load_review_prompt(config.prompt_lenses, prompt_dir=config.prompt_dir, trusted_git_ref=None if config.prompt_dir else config.base_ref, repo_root=local_repo, missing_ok=True)
-        pr_default_branch = code_mower_threat_model.extract_pr_default_branch(pr_meta)
-        threat_model_text = code_mower_threat_model.load_trusted_threat_model(
-            local_repo,
-            trusted_git_ref=config.base_ref,
-            default_branch=pr_default_branch,
-            allow_fallback_base_ref=bool(pr_default_branch and pr_base_ref == pr_default_branch and re.fullmatch(r"[0-9a-fA-F]{40}", config.base_ref)),
-        ) or ""
+        verified_default_sha = code_mower_threat_model.resolve_verified_pr_default_branch_sha(
+            pr_meta, repo_root=local_repo, fetch_branch_head_sha=lambda b: fetch_branch_head_sha(repo, b, token=config.github_token),
+        )
+        threat_model_text = (
+            code_mower_threat_model.load_trusted_threat_model(local_repo, verified_commit_sha=verified_default_sha) or ""
+            if verified_default_sha
+            else ""
+        )
         if threat_model_text:
             print("  threat model: included", file=sys.stderr, flush=True)
         plan_text = rendered_plan_context.text if rendered_plan_context is not None else ""

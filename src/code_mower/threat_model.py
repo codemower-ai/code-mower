@@ -16,8 +16,8 @@ THREAT_MODEL_REL_PATH = "docs/SECURITY.md"
 _THREAT_MODEL_DIR = "docs"
 MAX_THREAT_MODEL_BYTES = 8192
 _GIT_TIMEOUT_SECONDS = 10
+_REMOTE_ORIGIN_PREFIX = "refs/remotes/origin/"
 _HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
-_SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9/_~.-]{0,199}\Z")
 _SAFE_NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
 
 GitRunner = Callable[[Path, Sequence[str]], subprocess.CompletedProcess[bytes]]
@@ -31,15 +31,24 @@ def extract_pr_default_branch(pr_meta: Mapping[str, Any] | None) -> str | None:
     return raw if isinstance(raw, str) and raw else None
 
 
-def _is_safe_git_ref(ref: object) -> bool:
-    if not isinstance(ref, str) or not ref or ref != ref.strip():
-        return False
-    if (
-        ref in {"HEAD", "@"} or ref.startswith(("HEAD~", "HEAD^", "@{", "-", "/"))
-        or _SAFE_GIT_REF_RE.fullmatch(ref) is None or ".." in ref or "//" in ref or "@{" in ref or ref.endswith(("/", "."))
-    ):
-        return False
-    return all(part and not part.startswith(".") and not part.endswith((".", ".lock")) for part in ref.split("/"))
+def resolve_verified_pr_default_branch_sha(
+    pr_meta: Mapping[str, Any] | None, *, repo_root: str | Path, fetch_branch_head_sha: Callable[[str], str | None], run_git: GitRunner | None = None,
+) -> str | None:
+    """Resolve and fetch (if missing locally) the GitHub-verified default-branch commit SHA."""
+    default_branch = extract_pr_default_branch(pr_meta)
+    if not default_branch or not is_safe_branch_ref(default_branch) or not isinstance(repo_root, (str, os.PathLike)):
+        return None
+    try:
+        live_sha = fetch_branch_head_sha(default_branch)
+    except Exception:  # noqa: BLE001 - fail closed when live default-branch lookup fails.
+        return None
+    if not isinstance(live_sha, str) or _HEX_SHA_RE.fullmatch(norm := live_sha.strip().lower()) is None:
+        return None
+    root, runner = Path(repo_root), (_default_run_git if run_git is None else run_git)
+    if _verify_commit_object(root, norm, runner) is not None:
+        return norm
+    runner(root, ("fetch", "--no-tags", "origin", f"refs/heads/{default_branch}"))
+    return _verify_commit_object(root, norm, runner)
 
 
 def _decode_ascii(raw: bytes) -> str | None:
@@ -62,49 +71,46 @@ def _default_run_git(repo_root: Path, args: Sequence[str], *, timeout: int = _GI
         return subprocess.CompletedProcess(["git", *args], 1, b"", b"")
 
 
-def _resolve_commit_sha(repo_root: Path, ref: str, runner: GitRunner) -> str | None:
-    if not _is_safe_git_ref(ref):
+def _verify_commit_object(repo_root: Path, sha: object, runner: GitRunner) -> str | None:
+    if not isinstance(sha, str) or sha != sha.strip() or _HEX_SHA_RE.fullmatch(norm := sha.lower()) is None:
         return None
-    proc = runner(repo_root, ("rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"))
-    sha = _decode_ascii(proc.stdout) if proc.returncode == 0 else None
-    return sha.lower() if sha is not None and _HEX_SHA_RE.fullmatch(sha.lower()) else None
+    proc = runner(repo_root, ("cat-file", "-t", norm))
+    return norm if proc.returncode == 0 and _decode_ascii(proc.stdout) == "commit" else None
+
+
+def _resolve_exact_remote_ref(repo_root: Path, full_ref: str, runner: GitRunner) -> str | None:
+    if not full_ref.startswith(_REMOTE_ORIGIN_PREFIX) or not is_safe_branch_ref(full_ref[len(_REMOTE_ORIGIN_PREFIX) :]):
+        return None
+    proc = runner(repo_root, ("show-ref", "--verify", "--", full_ref))
+    line = _decode_ascii(proc.stdout) if proc.returncode == 0 else None
+    if not line or "\n" in line:
+        return None
+    parts = line.split(" ", 1)
+    return _verify_commit_object(repo_root, parts[0], runner) if len(parts) == 2 and parts[1] == full_ref else None
 
 
 def resolve_default_branch_ref(
-    repo_root: str | Path,
-    *,
-    explicit_default_branch: str | None = None,
-    fallback_base_ref: str | None = None,
-    allow_fallback_base_ref: bool = False,
-    run_git: GitRunner | None = None,
+    repo_root: str | Path, *, verified_commit_sha: str | None = None, explicit_default_branch: str | None = None,
+    fallback_base_ref: str | None = None, allow_fallback_base_ref: bool = False, run_git: GitRunner | None = None,
 ) -> str | None:
-    """Resolve the repository default branch to a 40-hex commit SHA, failing closed."""
+    """Resolve the repository default branch to a verified 40-hex commit SHA, failing closed."""
     if not isinstance(repo_root, (str, os.PathLike)):
         return None
     root, runner = Path(repo_root), (_default_run_git if run_git is None else run_git)
-
+    if verified_commit_sha is not None:
+        return _verify_commit_object(root, verified_commit_sha, runner)
     if explicit_default_branch is not None:
         if not is_safe_branch_ref(explicit_default_branch):
             return None
-        sha = _resolve_commit_sha(root, f"refs/remotes/origin/{explicit_default_branch}", runner)
-        if sha is not None:
-            return sha
-        if allow_fallback_base_ref and isinstance(fallback_base_ref, str) and _HEX_SHA_RE.fullmatch(fallback_base_ref.lower()):
-            return _resolve_commit_sha(root, fallback_base_ref.lower(), runner)
-        return None
-
+        return _resolve_exact_remote_ref(root, f"{_REMOTE_ORIGIN_PREFIX}{explicit_default_branch}", runner)
     sym_proc = runner(root, ("symbolic-ref", "-q", "refs/remotes/origin/HEAD"))
     if sym_proc.returncode == 0:
         sym_ref = _decode_ascii(sym_proc.stdout)
-        prefix = "refs/remotes/origin/"
-        if not sym_ref or not sym_ref.startswith(prefix) or not is_safe_branch_ref(sym_ref[len(prefix) :]):
-            return None
-        return _resolve_commit_sha(root, sym_ref, runner)
-
+        return _resolve_exact_remote_ref(root, sym_ref, runner) if sym_ref else None
     if allow_fallback_base_ref and fallback_base_ref is not None:
         origin_proc = runner(root, ("config", "--get", "remote.origin.url"))
         if origin_proc.returncode != 0 or not origin_proc.stdout.strip():
-            return _resolve_commit_sha(root, fallback_base_ref, runner)
+            return _verify_commit_object(root, fallback_base_ref, runner)
     return None
 
 
@@ -121,39 +127,32 @@ def _ls_tree_single_entry(repo_root: Path, commit_sha: str, rel_path: str, runne
 
 
 def load_trusted_threat_model(
-    repo_root: str | Path,
-    *,
-    trusted_git_ref: str | None = None,
-    default_branch: str | None = None,
-    allow_fallback_base_ref: bool = False,
-    run_git: GitRunner | None = None,
+    repo_root: str | Path, *, verified_commit_sha: str | None = None, trusted_git_ref: str | None = None,
+    default_branch: str | None = None, allow_fallback_base_ref: bool = False, run_git: GitRunner | None = None,
 ) -> str | None:
     """Load `docs/SECURITY.md` strictly from the default-branch Git tree, failing closed."""
     if not isinstance(repo_root, (str, os.PathLike)):
         return None
     root, runner = Path(repo_root), (_default_run_git if run_git is None else run_git)
     commit_sha = resolve_default_branch_ref(
-        root, explicit_default_branch=default_branch, fallback_base_ref=trusted_git_ref,
-        allow_fallback_base_ref=allow_fallback_base_ref, run_git=runner,
+        root, verified_commit_sha=verified_commit_sha, explicit_default_branch=default_branch,
+        fallback_base_ref=trusted_git_ref, allow_fallback_base_ref=allow_fallback_base_ref, run_git=runner,
     )
     if commit_sha is None:
         return None
-
     dir_entry = _ls_tree_single_entry(root, commit_sha, _THREAT_MODEL_DIR, runner)
-    if dir_entry is None or dir_entry[0] != b"040000" or dir_entry[1] != b"tree":
+    if dir_entry is None or dir_entry[:2] != (b"040000", b"tree"):
         return None
     file_entry = _ls_tree_single_entry(root, commit_sha, THREAT_MODEL_REL_PATH, runner)
-    if file_entry is None or file_entry[0] != b"100644" or file_entry[1] != b"blob":
+    if file_entry is None or file_entry[:2] != (b"100644", b"blob"):
         return None
     blob_oid = _decode_ascii(file_entry[2])
     if blob_oid is None or _HEX_SHA_RE.fullmatch(blob_oid := blob_oid.lower()) is None:
         return None
-
     size_proc = runner(root, ("cat-file", "-s", blob_oid))
     size_text = _decode_ascii(size_proc.stdout) if size_proc.returncode == 0 else None
     if size_text is None or not size_text.isdigit() or not (0 < (size := int(size_text)) <= MAX_THREAT_MODEL_BYTES):
         return None
-
     blob_proc = runner(root, ("cat-file", "blob", blob_oid))
     raw = blob_proc.stdout
     if blob_proc.returncode != 0 or len(raw) != size or len(raw) > MAX_THREAT_MODEL_BYTES or b"\x00" in raw:

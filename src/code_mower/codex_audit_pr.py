@@ -1621,9 +1621,10 @@ def run_codex_review(
             if wrapper_context.was_truncated:
                 if config.private_evidence:
                     raise ContextError("private evidence cannot be omitted from the review")
-                context_omission_notice = _codex_context_omission_notice(
-                    diff_bytes=wrapper_context.full_diff_bytes,
-                    hard_limit_bytes=wrapper_context.hard_limit_bytes,
+                context_omission_notice = (
+                    _codex_context_omission_notice(diff_bytes=wrapper_context.full_diff_bytes, hard_limit_bytes=wrapper_context.hard_limit_bytes)
+                    if (trusted_context.strip() or delta_context_text.strip())
+                    else ""
                 )
             else:
                 command = _codex_exec_command(
@@ -1646,7 +1647,7 @@ def run_codex_review(
                     blocker_severities=effective_blockers,
                 )
                 env = _build_subprocess_env(None, temp_dir=scratch_tmp)
-        if not prompt and "P2" not in effective_blockers:
+        if not prompt and ("P2" not in effective_blockers or threat_model_text.strip()):
             blocking_slash, advisory_slash, policy_text = code_mower_config.blocker_severity_terms(effective_blockers)
             command = _codex_exec_command(config, "--sandbox", "read-only", "--output-last-message", str(review_path), "-", skip_git_repo_check=True)
             cwd, env = tmp_dir, _build_subprocess_env(None, temp_dir=scratch_tmp)
@@ -2667,13 +2668,14 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
             rendered_plan_context,
             decision_registry_context,
         )
-        pr_default_branch = code_mower_threat_model.extract_pr_default_branch(pr_meta)
-        threat_model_text = code_mower_threat_model.load_trusted_threat_model(
-            local_repo,
-            trusted_git_ref=config.base_ref,
-            default_branch=pr_default_branch,
-            allow_fallback_base_ref=bool(pr_default_branch and pr_base_ref == pr_default_branch and re.fullmatch(r"[0-9a-fA-F]{40}", config.base_ref)),
-        ) or ""
+        verified_default_sha = code_mower_threat_model.resolve_verified_pr_default_branch_sha(
+            pr_meta, repo_root=local_repo, fetch_branch_head_sha=lambda b: fetch_branch_head_sha(repo, b, token=config.github_token),
+        )
+        threat_model_text = (
+            code_mower_threat_model.load_trusted_threat_model(local_repo, verified_commit_sha=verified_default_sha) or ""
+            if verified_default_sha
+            else ""
+        )
         if threat_model_text:
             print("  threat model: included", file=sys.stderr, flush=True)
         current_policy_digest = code_mower_delta_prompt.compute_live_policy_digest(
@@ -2721,16 +2723,14 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
             print("  delta context: included", file=sys.stderr, flush=True)
         effective_trusted_context = trusted_audit_context
         effective_delta_context = delta_context
-        effective_threat_model_text = threat_model_text
 
         def _prepare_full_review_context() -> None:
-            nonlocal context_notice, effective_trusted_context, effective_delta_context, effective_threat_model_text, private_input_unavailable
+            nonlocal context_notice, effective_trusted_context, effective_delta_context, private_input_unavailable
             if (
                 (
                     trusted_audit_context.strip()
                     or config.private_evidence
                     or delta_context.strip()
-                    or threat_model_text.strip()
                 )
                 and review_context is not None
                 and review_context.was_truncated
@@ -2741,8 +2741,6 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
                 )
                 effective_trusted_context = ""
                 effective_delta_context = ""
-                if "P2" in effective_blockers:
-                    effective_threat_model_text = ""
                 if config.private_evidence:
                     private_input_unavailable = True
                 print(
@@ -2753,17 +2751,8 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
                 )
 
         def _run_full_codex_review() -> Tuple[str, str]:
-            extra_kwargs: Dict[str, str] = {}
-            if effective_delta_context.strip():
-                extra_kwargs["delta_context_text"] = effective_delta_context
-            if effective_threat_model_text.strip():
-                extra_kwargs["threat_model_text"] = effective_threat_model_text
-            return run_codex_review(
-                config,
-                worktree_path,
-                effective_trusted_context,
-                **extra_kwargs,
-            )
+            extra = {k: v for k, v in (("delta_context_text", effective_delta_context), ("threat_model_text", threat_model_text)) if v.strip()}
+            return run_codex_review(config, worktree_path, effective_trusted_context, **extra)
 
         if not delta_plan.is_delta:
             _prepare_full_review_context()
@@ -2773,8 +2762,8 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
         if not private_input_unavailable:
             try:
                 delta_kwargs: Dict[str, str] = {"delta_prompt_section": delta_plan.prompt_section}
-                if effective_threat_model_text.strip():
-                    delta_kwargs["threat_model_text"] = effective_threat_model_text
+                if threat_model_text.strip():
+                    delta_kwargs["threat_model_text"] = threat_model_text
                 review_text, review_stderr = (
                     run_codex_review(config, worktree_path, effective_trusted_context, **delta_kwargs)
                     if delta_plan.is_delta else _run_full_codex_review()

@@ -876,6 +876,7 @@ def run_antigravity_cli_audit(
     repo_path: Path | None = None,
     base_ref: str = gemini_cli_audit_pr.DEFAULT_BASE_REF,
     default_branch: str | None = None,
+    verified_default_branch_sha: str | None = None,
     allow_historical_head: bool = False,
     historical_calibration: bool = False,
     allow_ambient_home: bool = False,
@@ -916,10 +917,10 @@ def run_antigravity_cli_audit(
     help_sentinels = (*ANTIGRAVITY_HELP_SENTINELS, ANTIGRAVITY_EFFORT_HELP_SENTINEL) if resolved_effort is not None else ANTIGRAVITY_HELP_SENTINELS
     combined_context_text = context_pack_text
     if repo_path is not None and not historical_calibration:
-        threat_model_text = code_mower_threat_model.load_trusted_threat_model(
-            repo_path,
-            trusted_git_ref=base_ref,
-            default_branch=default_branch,
+        threat_model_text = (
+            code_mower_threat_model.load_trusted_threat_model(repo_path, verified_commit_sha=verified_default_branch_sha)
+            if verified_default_branch_sha is not None
+            else (code_mower_threat_model.load_trusted_threat_model(repo_path) if default_branch is None else None)
         )
         if threat_model_text:
             threat_block = code_mower_threat_model.format_threat_model_prompt_block(threat_model_text).rstrip()
@@ -1207,7 +1208,7 @@ def main(argv: list[str] | None = None) -> int:
             resolved_repo_path = repo_paths[args.repo]
         if publication_mode != "none" and resolved_repo_path is None:
             raise ValueError("publishing Antigravity verdicts requires --repo-path or --repo-paths")
-        resolved_base_ref, effective_blockers, resolved_default_branch = args.base_ref, None, None
+        resolved_base_ref, effective_blockers, resolved_default_branch, resolved_default_sha = args.base_ref, None, None, None
         docs_ctx: tuple[str, Any, Any] | None = None
         if resolved_repo_path is not None and not (args.historical_calibration or args.allow_historical_head):
             pr_meta = gemini_cli_audit_pr.fetch_pull_request(args.repo, args.pr, token=token)
@@ -1241,6 +1242,9 @@ def main(argv: list[str] | None = None) -> int:
                     if not re.fullmatch(r"[0-9a-f]{40}", verified_base):
                         raise ValueError("dry-run base ref unavailable")
                 resolved_base_ref = verified_base
+                resolved_default_sha = code_mower_threat_model.resolve_verified_pr_default_branch_sha(
+                    pr_meta, repo_root=resolved_repo_path, fetch_branch_head_sha=lambda b: github_pr.fetch_branch_head_sha(args.repo, b, token=token),
+                )
                 run_git = lambda rp, a: pr_worktree.run_git_text(rp, a)  # noqa: E731
                 t_blockers, t_profile = cm_config.load_trusted_audit_policy(resolved_repo_path, verified_base, run_git)
                 raw_cfg, _ = cm_config.read_trusted_repo_config(resolved_repo_path, verified_base, run_git)
@@ -1282,6 +1286,7 @@ def main(argv: list[str] | None = None) -> int:
             repo_path=resolved_repo_path,
             base_ref=resolved_base_ref,
             default_branch=resolved_default_branch,
+            verified_default_branch_sha=resolved_default_sha,
             allow_historical_head=args.allow_historical_head,
             historical_calibration=args.historical_calibration,
             allow_ambient_home=_env_flag_enabled(ANTIGRAVITY_AMBIENT_HOME_ENV),
