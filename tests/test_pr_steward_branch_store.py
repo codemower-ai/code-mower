@@ -48,16 +48,20 @@ def _make_client(srv: _BranchClientServer, *, profile_name: str = "active_pr_ops
 class PrStewardBranchStoreAndClientTests(unittest.TestCase):
     def test_client_update_pr_branch_policy_and_token_enforcement(self) -> None:
         srv = _BranchClientServer()
-        ok = InstallationToken(token="ghs_ok", expires_at=srv.clock() + 3600, permissions={"contents": "write", "pull_requests": "write"}, repositories=(REPO,))
-        bad_no_pr = InstallationToken(token="ghs_bad", expires_at=srv.clock() + 3600, permissions={"contents": "write"}, repositories=(REPO,))
-        bad_no_contents = InstallationToken(token="ghs_bad_c", expires_at=srv.clock() + 3600, permissions={"pull_requests": "write"}, repositories=(REPO,))
-        bad_repo = InstallationToken(token="ghs_bad2", expires_at=srv.clock() + 3600, permissions={"contents": "write", "pull_requests": "write"}, repositories=(OTHER_REPO,))
+        future = datetime.fromtimestamp(srv.clock() + 3600, tz=timezone.utc)
+        expired = datetime.fromtimestamp(srv.clock() - 1, tz=timezone.utc)
+        ok = InstallationToken(token="ghs_ok", expires_at=future, permissions={"contents": "write", "pull_requests": "write"}, repositories=(REPO,))
+        bad_expired = InstallationToken(token="ghs_exp", expires_at=expired, permissions={"contents": "write", "pull_requests": "write"}, repositories=(REPO,))
+        bad_all = InstallationToken(token="ghs_all", expires_at=future, permissions={"contents": "write", "pull_requests": "write"}, repository_selection="all", repositories=(REPO,))
+        bad_no_pr = InstallationToken(token="ghs_bad", expires_at=future, permissions={"contents": "write"}, repositories=(REPO,))
+        bad_no_contents = InstallationToken(token="ghs_bad_c", expires_at=future, permissions={"pull_requests": "write"}, repositories=(REPO,))
+        bad_repo = InstallationToken(token="ghs_bad2", expires_at=future, permissions={"contents": "write", "pull_requests": "write"}, repositories=(OTHER_REPO,))
         with self.assertRaises(PermissionProfileError):
             _make_client(srv, allow_auto_merge=False).update_pr_branch(REPO, 7, expected_head_sha=SHA_A, token_override=ok)
         with self.assertRaises(PermissionProfileError):
-            _make_client(srv, profile_name="active_status_only", allow_auto_merge=False).update_pr_branch(REPO, 7, expected_head_sha=SHA_A, token_override=ok)
+            _make_client(srv, profile_name="active", allow_auto_merge=False).update_pr_branch(REPO, 7, expected_head_sha=SHA_A, token_override=ok)
         cli = _make_client(srv)
-        for bad in (None, bad_no_pr, bad_no_contents, bad_repo):
+        for bad in (None, bad_expired, bad_all, bad_no_pr, bad_no_contents, bad_repo):
             with self.assertRaises(PermissionProfileError):
                 cli.update_pr_branch(REPO, 7, expected_head_sha=SHA_A, token_override=bad)
         with self.assertRaises(ValueError):

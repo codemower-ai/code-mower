@@ -28,6 +28,7 @@ import urllib.request
 from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import parse_qsl, quote, unquote
 
@@ -864,13 +865,8 @@ class GitHubAppClient:
         segs = path.partition("?")[0].split("/")
         slug = f"{unquote(segs[2])}/{unquote(segs[3])}".lower()
         if upper_method == "PUT":
-            if (
-                not isinstance(token_override, InstallationToken)
-                or token_override.repositories != (slug,)
-                or token_override.permissions.get("contents") != "write"
-                or token_override.permissions.get("pull_requests") != "write"
-            ):
-                raise PermissionProfileError("PUT request requires an uncached single-repository contents:write + pull_requests:write token")
+            if not self._is_valid_put_token(token_override, slug):
+                raise PermissionProfileError("PUT request requires a valid unexpired single-repository contents:write + pull_requests:write token")
             allow_retry = False
 
         self._token_provider.assert_not_halted(repo=slug)
@@ -1341,6 +1337,18 @@ class GitHubAppClient:
             raise GitHubAPIError("PUT", path, 502, "merge response was not a JSON object")
         return resp.payload
 
+    def _is_valid_put_token(self, token_override: InstallationToken | None, slug: str) -> bool:
+        return (
+            isinstance(token_override, InstallationToken)
+            and isinstance(token_override.token, str) and bool(token_override.token.strip())
+            and isinstance(token_override.expires_at, datetime) and token_override.expires_at.tzinfo is not None
+            and not token_override.is_expiring(now=datetime.fromtimestamp(self._clock(), tz=timezone.utc), refresh_skew_seconds=0)
+            and token_override.repository_selection == "selected"
+            and token_override.repositories == (slug,)
+            and token_override.permissions.get("contents") == "write"
+            and token_override.permissions.get("pull_requests") == "write"
+        )
+
     def update_pr_branch(self, repo: str, pr_number: int, *, expected_head_sha: str, token_override: InstallationToken | None = None) -> dict[str, Any]:
         """Update a conflict-free behind-base PR branch using an ephemeral single-repo token."""
         if not self._allow_auto_merge:
@@ -1349,8 +1357,8 @@ class GitHubAppClient:
         cleaned_sha = str(expected_head_sha or "").strip().lower()
         if _SHA40_RE.fullmatch(cleaned_sha) is None:
             raise ValueError(f"expected_head_sha must be a 40-char hex SHA: {expected_head_sha!r}")
-        if not isinstance(token_override, InstallationToken) or token_override.repositories != (slug,) or token_override.permissions.get("contents") != "write" or token_override.permissions.get("pull_requests") != "write":
-            raise PermissionProfileError("update_pr_branch requires an uncached single-repository contents:write + pull_requests:write InstallationToken")
+        if not self._is_valid_put_token(token_override, slug):
+            raise PermissionProfileError("update_pr_branch requires a valid unexpired single-repository contents:write + pull_requests:write InstallationToken")
         path, body = f"{self._repo_prefix(slug)}/pulls/{num}/update-branch", {"expected_head_sha": cleaned_sha}
         self._validate_request_policy("PUT", path, body)
         self._token_provider.assert_not_halted(repo=slug)
