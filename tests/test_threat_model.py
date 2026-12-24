@@ -120,6 +120,7 @@ class ThreatModelLoaderTests(unittest.TestCase):
             self.assertEqual(threat_model.load_trusted_threat_model(repo, trusted_git_ref="upstream/main"), "# Release Override\n")
             self.assertEqual(threat_model.load_trusted_threat_model(repo, trusted_git_ref="refs/heads/main"), "# Release Override\n")
             _git(repo, "config", "--unset", "branch.main.remote")
+            self.assertIsNone(threat_model.load_trusted_threat_model(repo, trusted_git_ref="refs/heads/main"))
             _git(repo, "symbolic-ref", "-d", "refs/remotes/upstream/HEAD")
             self.assertIsNone(threat_model.load_trusted_threat_model(repo, trusted_git_ref="upstream/main"))
             _git(repo, "remote", "remove", "upstream")

@@ -2679,7 +2679,7 @@ def audit_pr(config: AuditConfig, repo: str, pr_number: int) -> AuditResult:
             print("  threat model: included", file=sys.stderr, flush=True)
         current_policy_digest = code_mower_delta_prompt.compute_live_policy_digest(
             lane="codex", blocker_severities=effective_blockers, policy_profile=config.policy_profile,
-            prompt_inputs=(trusted_audit_context, threat_model_text, CODEX_P2_VS_P3_RUBRIC),
+            prompt_inputs=(trusted_audit_context, *((threat_model_text,) if threat_model_text else ()), CODEX_P2_VS_P3_RUBRIC),
             audit_config={"schema": CODEX_AUDIT_SCHEMA_ID, "merge_authority": config.merge_authority, "ignore_user_config": config.ignore_user_config},
         )
         private_evidence_active = private_context is not None or bool(config.private_evidence)
