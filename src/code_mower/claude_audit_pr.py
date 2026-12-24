@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
-from code_mower import context_audit, context_delivery, context_review, delta_audit as code_mower_delta_audit, delta_prompt as code_mower_delta_prompt, policy_profiles as code_mower_policy_profiles, threat_model as code_mower_threat_model
+from code_mower import context_audit, context_delivery, context_review, delta_audit as code_mower_delta_audit, delta_prompt as code_mower_delta_prompt, effort_tier as code_mower_effort_tier, policy_profiles as code_mower_policy_profiles, threat_model as code_mower_threat_model
 from code_mower.audit_retry import is_transient_infra_failure, iter_json_objects, run_with_infra_retry
 from code_mower.review_authority import AuthorityRequest as ReviewAuthorityRequest
 
@@ -162,6 +162,13 @@ CLAUDE_EFFORT_ENV_VAR = "CLAUDE_AUDIT_EFFORT"
 DEFAULT_CLAUDE_EFFORT = "high"
 CLAUDE_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 _CLAUDE_EFFORT_OMIT_VALUES = frozenset({"", "default"})
+
+
+class _DefaultEffortStr(str):
+    """Sentinel str subclass equal to DEFAULT_CLAUDE_EFFORT when effort was not explicitly supplied."""
+
+
+_DEFAULT_EFFORT_VALUE = _DefaultEffortStr(DEFAULT_CLAUDE_EFFORT)
 DEFAULT_CLAUDE_TIMEOUT = 900
 DEFAULT_BASE_REF = "origin/main"
 DEFAULT_MAX_DIFF_BYTES = code_mower_audit_limits.DEFAULT_MAX_DIFF_BYTES
@@ -340,11 +347,16 @@ class ClaudeAuditConfig:
     context_revision: Optional[str] = None
     context_state_dir: Optional[Path] = None
     worktree_roots: Tuple[str, ...] = ()
-    effort: Optional[str] = DEFAULT_CLAUDE_EFFORT
+    effort: Optional[str] = _DEFAULT_EFFORT_VALUE
     verified_base_sha: Optional[str] = None
 
+    @property
+    def effort_explicit(self) -> bool:
+        return not isinstance(self.effort, _DefaultEffortStr)
+
     def __post_init__(self) -> None:
-        self.effort = validate_claude_effort(self.effort) if self.effort is not None else None
+        if not isinstance(self.effort, _DefaultEffortStr) and self.effort is not None:
+            self.effort = validate_claude_effort(self.effort)
 
 
 @dataclass
@@ -1974,6 +1986,17 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
             effective_blockers, effective_policy_profile = docs_only_blockers, None
             config = replace(config, policy_profile=None, blocker_severities=effective_blockers, omit_advisory_p2_marker=True)
             print(f"  docs-only blocker policy: {code_mower_config.format_blocker_policy(effective_blockers)}", file=sys.stderr, flush=True)
+    if not config.effort_explicit:
+        if CLAUDE_EFFORT_ENV_VAR in os.environ:
+            config = replace(config, effort=resolve_claude_effort(None))
+        else:
+            resolved_effort = code_mower_effort_tier.resolve_trusted_effort_for_git_diff(
+                local_repo, config.base_ref, head_sha_start, _run_git,
+                path_profile_rules=config.path_profile_rules or None,
+            )
+            if resolved_effort is not None:
+                config = replace(config, effort=resolved_effort)
+                print(f"  audit effort tier: {resolved_effort}", file=sys.stderr, flush=True)
 
     from code_mower.provider_runners.verdict_artifacts import collect_path_roots
     repo_roots = collect_path_roots(local_repo)
@@ -2042,7 +2065,7 @@ def audit_pr(config: ClaudeAuditConfig, repo: str, pr_number: int) -> ClaudeAudi
         current_policy_digest = code_mower_delta_prompt.compute_live_policy_digest(
             lane="claude", blocker_severities=effective_blockers, policy_profile=config.policy_profile,
             prompt_inputs=(review_doctrine, plan_text, decision_registry_context, *((threat_model_text,) if threat_model_text else ()), CLAUDE_RECALL_FLOOR_GUIDANCE),
-            audit_config={"schema": CLAUDE_AUDIT_SCHEMA_ID, "model": config.model, "effort": config.effort, "prompt_lenses": list(config.prompt_lenses), "merge_authority": config.merge_authority},
+            audit_config={"schema": CLAUDE_AUDIT_SCHEMA_ID, "model": config.model, "effort": str(config.effort) if config.effort is not None else None, "prompt_lenses": list(config.prompt_lenses), "merge_authority": config.merge_authority},
         )
         delta_plan = (
             code_mower_delta_prompt.full_fallback_plan(reason_code="CONTEXT_REVIEW_ACTIVE", reason="attached context review active; running full audit", lane="claude", current_head_sha=head_sha_start.strip().lower(), policy_digest=current_policy_digest)
@@ -2732,7 +2755,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             repo_paths=repo_paths,
             claude_cli_path=args.claude_cli_path,
             model=args.model,
-            effort=resolve_claude_effort(args.effort),
+            effort=(resolve_claude_effort(args.effort) if (args.effort is not None or CLAUDE_EFFORT_ENV_VAR in os.environ) else _DEFAULT_EFFORT_VALUE),
             max_budget_usd=str(args.max_budget_usd) if args.max_budget_usd else None,
             base_ref=args.base_ref,
             timeout=args.timeout,

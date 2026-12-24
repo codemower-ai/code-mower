@@ -10,9 +10,10 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
-from code_mower import config as cm_config, effort_tier, policy_profiles, policy_spec
+from code_mower import antigravity_cli_audit_pr, claude_audit_pr, codex_audit_pr, config as cm_config, effort_tier, policy_profiles, policy_spec, preflight, worker
 from code_mower.github_app import policy_parity
 from tools import antigravity_shadow_helper
 
@@ -193,6 +194,94 @@ class EffortTierTests(unittest.TestCase):
             self.assertTrue(any(i.path == "audit.effort" for i in cm_config.validate_config({**policy_spec.compile_policy_spec_to_config(default_spec), "audit": {"effort": bad}})))
             with self.assertRaises(antigravity_shadow_helper.yaml_subset.ConfigError):
                 antigravity_shadow_helper._validate_stdlib_v2({"version": 2, "preset": "team", "effort": bad}, Path(".code-mower/policy.yml"))
+
+    def test_runner_argv_preflight_and_worker_overrides(self) -> None:
+        self.assertEqual([f.name for f in dataclasses.fields(codex_audit_pr.AuditConfig)][-1], "effort")
+        base_cfg = codex_audit_pr.AuditConfig(github_token="tok", repo_paths={"a/b": Path(".")})
+        low_cmd = codex_audit_pr._codex_exec_command(codex_audit_pr.AuditConfig(github_token="tok", repo_paths={"a/b": Path(".")}, effort="low"), "-")
+        self.assertEqual(("model_reasoning_effort=low" in codex_audit_pr._codex_exec_command(base_cfg, "-"), low_cmd[low_cmd.index("model_reasoning_effort=low") - 1]), (False, "-c"))
+        with self.assertRaises(ValueError):
+            codex_audit_pr._codex_exec_command(codex_audit_pr.AuditConfig(github_token="tok", repo_paths={"a/b": Path(".")}, effort="auto"), "-")
+
+        captured_claude: list[list[str]] = []
+        with mock.patch("shutil.which", return_value="/usr/bin/claude"), mock.patch.object(claude_audit_pr, "_run_claude_audit_once", side_effect=lambda cfg, cmd, prompt, **kw: (captured_claude.append(list(cmd)), (claude_audit_pr.ClaudeVerdict("PASS", "ok"), "{}", "", 0, None))[1]):
+            claude_audit_pr.run_claude_audit(claude_audit_pr.ClaudeAuditConfig(github_token="tok", repo_paths={"a/b": Path(".")}, effort="low"), "prompt")
+        base_claude = claude_audit_pr.ClaudeAuditConfig("tok", {})
+        agy_argv = antigravity_cli_audit_pr.build_antigravity_audit_argv(workspace_dir=Path("."), prompt_instruction="audit", effort="low", env={})
+        self.assertEqual((captured_claude[0][captured_claude[0].index("--effort") + 1], agy_argv[agy_argv.index("--effort") + 1], base_claude.effort_explicit, claude_audit_pr.ClaudeAuditConfig("tok", {}, effort="high").effort_explicit, claude_audit_pr.replace(base_claude, max_budget_usd="2.00").effort_explicit, claude_audit_pr.replace(base_claude, effort="low").effort_explicit, claude_audit_pr.replace(base_claude, effort="high").effort_explicit, claude_audit_pr.replace(base_claude, effort=None).effort_explicit), ("low", "low", False, True, False, True, True, True))
+
+        policy_yml = "version: 2\npreset: team\neffort: auto\nlanes: [codex, claude]\ngate_publisher: cloud_app\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base_sha = _init_repo(tmp, policy_text=policy_yml)
+            head_sha = _commit(repo, "docs/guide.md", "docs edit\n", "docs edit\n\nCODE_MOWER_BUILDER:antigravity")
+            seen_req: list[preflight.PreflightLaneRequest] = []
+            _ok = lambda _r: {"verdict": "pass", "summary": "clean", "findings": []}  # noqa: E731
+            pf = lambda lane, **kw: preflight.run_preflight(repo_root=repo, base_ref=base_sha, lane=lane, **{"builder": "antigravity", "runner": _ok, **kw})  # noqa: E731
+            rep = pf("codex", runner=lambda req: (seen_req.append(req), _ok(req))[1])
+            self.assertEqual((rep["effort"], rep["lanes"][0]["effort"], seen_req[0].effort), ("low", "low", "low"))
+            rep_ov, rep_mix, rep_omit = pf("claude", env={"CLAUDE_AUDIT_EFFORT": "high"}), pf("codex,claude", env={"CLAUDE_AUDIT_EFFORT": "high"}), pf("claude", env={"CLAUDE_AUDIT_EFFORT": ""})
+            with mock.patch.dict(os.environ, {"CLAUDE_AUDIT_EFFORT": "high", antigravity_cli_audit_pr.ANTIGRAVITY_EFFORT_ENV_VAR: "high"}, clear=False):
+                rep_iso, rep_iso_agy = pf("claude", env={}), pf("antigravity", builder="codex", env={})
+            self.assertEqual((rep_ov["effort"], rep_ov["lanes"][0]["effort"], "effort" in rep_mix, rep_mix["lane_efforts"], "effort" in rep_omit, "effort" in rep_omit["lanes"][0], rep_iso["effort"], rep_iso_agy["effort"]), ("high", "high", False, {"codex": "low", "claude": "high"}, False, False, "low", "low"))
+
+            v1_repo, _ = _init_repo(str(Path(tmp) / "v1"))
+            for sub, cfg_yml in (("p", 'version: 1\naudit:\n  effort: auto\n  protected_paths: ["docs/"]\n'), ("r", "version: 1\naudit:\n  effort: auto\n  path_profile_rules:\n    docs/: regulated\n")):
+                b = _commit(v1_repo, "code-mower.yml", cfg_yml, f"v1 {sub}")
+                _commit(v1_repo, "docs/guide.md", f"doc {sub}\n", f"doc {sub}\n\nCODE_MOWER_BUILDER:antigravity")
+                self.assertEqual(preflight.run_preflight(repo_root=v1_repo, base_ref=b, builder="antigravity", lane="codex", runner=_ok)["effort"], "high")
+
+            cmds: list[list[str]] = []
+            def _fake_exec(lane: str, cmd: Any, **kw: Any) -> subprocess.CompletedProcess[str]:
+                cmds.append(list(cmd))
+                if lane == "codex":
+                    Path(cmd[cmd.index("--output-last-message") + 1]).write_text(json.dumps({"verdict": "pass", "summary": "ok", "findings": []}), encoding="utf-8")
+                    return subprocess.CompletedProcess(list(cmd), 0, "", "")
+                return subprocess.CompletedProcess(list(cmd), 0, json.dumps({"structured_output": {"verdict": "pass", "summary": "ok", "findings": []}}), "")
+
+            mk_req = lambda lane, eff, res=False: preflight.PreflightLaneRequest(lane, base_sha, base_sha, head_sha, "diff", {"files": 1, "insertions": 1, "deletions": 0, "diff_bytes": 4}, "prompt", repo, 60, effort=eff, effort_resolved=res)  # noqa: E731
+            with mock.patch.object(preflight, "_resolve_cli", return_value="/usr/bin/fake"), mock.patch.object(preflight, "_exec_lane_subprocess", side_effect=_fake_exec):
+                preflight.default_lane_runner(mk_req("codex", "low"))
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("CLAUDE_AUDIT_EFFORT", None)
+                    preflight.default_lane_runner(mk_req("claude", "low"))
+                    preflight.default_lane_runner(mk_req("claude", None))
+                with mock.patch.dict(os.environ, {"CLAUDE_AUDIT_EFFORT": "high"}, clear=False):
+                    preflight.default_lane_runner(mk_req("claude", "low"))
+                    preflight.default_lane_runner(mk_req("claude", None, True))
+            self.assertIn("model_reasoning_effort=low", cmds[0])
+            self.assertEqual((cmds[1][cmds[1].index("--effort") + 1], "--effort" in cmds[2], cmds[3][cmds[3].index("--effort") + 1], "--effort" in cmds[4]), ("low", False, "high", False))
+
+            agy_cmds: list[tuple[list[str], dict[str, str]]] = []
+            def _fake_agy_sub(cmd: Any, **kw: Any) -> Any:
+                agy_cmds.append((list(cmd), dict(kw.get("env") or {})))
+                out = b"--print --print-timeout --sandbox --add-dir --new-project --model --settings --output-format --json-schema" if "--help" in cmd else json.dumps({"status": "SUCCESS", "structured_output": {"schema": "codeMower.codexAudit.v1", "verdict": "pass", "summary": "ok", "findings": []}}).encode()
+                return preflight._BoundedSubprocessResult(0, out, b"", False, False, False)
+            with mock.patch.object(preflight, "_resolve_antigravity_cli", return_value="/usr/bin/agy"), mock.patch.object(preflight, "_run_bounded_subprocess", side_effect=_fake_agy_sub), mock.patch.dict(os.environ, {"ANTIGRAVITY_CLI_USE_AMBIENT_HOME": "1", "CODE_MOWER_ANTIGRAVITY_EFFORT": "high"}, clear=False):
+                preflight.run_antigravity_lane_subprocess(mk_req("antigravity", None, True), cwd=Path(tmp), tmp_path=Path(tmp))
+            self.assertEqual(("--effort" in agy_cmds[-1][0], "CODE_MOWER_ANTIGRAVITY_EFFORT" in agy_cmds[-1][1]), (False, False))
+
+            meta = {"number": 7, "title": "Docs", "user": {"login": "bot"}, "labels": [], "base": {"ref": "main", "sha": base_sha, "repo": {"full_name": "acme/demo", "default_branch": "main"}}, "head": {"sha": head_sha, "ref": "docs"}}
+            agy_calls: list[tuple[str | None, str | None]] = []
+            _fake_agy = lambda **kw: (agy_calls.append((kw.get("effort"), kw.get("expected_head_sha"))), {"repo": "acme/demo", "pr_number": 7, "head_sha": head_sha, "head_sha_end": head_sha, "returncode": 0, "diagnostics": {"diff_truncated": False}, "verdict": {"verdict": "pass", "summary": "ok", "findings": [], "parse_failed": False}})[1]  # noqa: E731
+            with mock.patch("code_mower.provider_runners.github_pr.fetch_pull_request", return_value=meta), mock.patch("code_mower.provider_runners.github_pr.fetch_branch_head_sha", return_value=base_sha), mock.patch("code_mower.provider_runners.pr_worktree.fetch_base_ref_sha", return_value=base_sha), mock.patch.object(antigravity_cli_audit_pr, "run_antigravity_cli_audit", side_effect=_fake_agy):
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop(antigravity_cli_audit_pr.ANTIGRAVITY_EFFORT_ENV_VAR, None)
+                    self.assertEqual(worker._exec_lane_job_with_token("antigravity", token="tok-123", gh_cfg=None, repo="acme/demo", pr_number=7, head_sha=head_sha, repo_path=repo, verdict_out=Path(tmp) / "a1.json"), 0)
+                    with mock.patch("code_mower.gemini_cli_audit_pr.fetch_pull_request", return_value=meta), mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok-123"}, clear=False):
+                        _git(repo, "checkout", "--detach", base_sha)
+                        self.assertEqual(antigravity_cli_audit_pr.main(["--repo", "acme/demo", "--pr", "7", "--repo-path", str(repo), "--base-ref", base_sha, "--effort", "   ", "--publication", "none"]), 0)
+                        self.assertEqual(antigravity_cli_audit_pr.main(["--repo", "acme/demo", "--pr", "7", "--repo-path", str(repo), "--base-ref", "nonexistent", "--publication", "none"]), 0)
+                        _git(repo, "checkout", "main")
+                with mock.patch.dict(os.environ, {antigravity_cli_audit_pr.ANTIGRAVITY_EFFORT_ENV_VAR: "high"}, clear=False):
+                    self.assertEqual(worker._exec_lane_job_with_token("antigravity", token="tok-123", gh_cfg=None, repo="acme/demo", pr_number=7, head_sha=head_sha, repo_path=repo, verdict_out=Path(tmp) / "a2.json"), 0)
+            self.assertEqual(agy_calls, [("low", head_sha), ("low", head_sha), ("high", None), (None, head_sha)])
+
+            seen_c: list[str | None] = []
+            diff_ctx = claude_audit_pr.DiffContext("docs/guide.md | 1 +", "diff", ("docs/guide.md",), False, 1000, 1000, 10, 10, fetched_base_ref=base_sha)
+            with mock.patch.object(claude_audit_pr, "fetch_pull_request", return_value=meta), mock.patch.object(claude_audit_pr, "fetch_branch_head_sha", return_value=base_sha), mock.patch.object(claude_audit_pr, "fetch_issue_comments", return_value=[]), mock.patch.object(claude_audit_pr, "_build_diff_context", return_value=diff_ctx), mock.patch.object(claude_audit_pr, "run_claude_audit", side_effect=lambda cfg, *a, **k: (seen_c.append(cfg.effort), (claude_audit_pr.ClaudeVerdict("PASS", "ok"), "{}", ""))[1]), mock.patch.dict(os.environ, {claude_audit_pr.CLAUDE_EFFORT_ENV_VAR: "medium"}, clear=False):
+                claude_audit_pr.audit_pr(claude_audit_pr.ClaudeAuditConfig("tok", {"acme/demo": repo}, base_ref=base_sha, dry_run=True, include_plan_context=False, include_decision_context=False, include_delta_context=False), "acme/demo", 7)
+            self.assertEqual(seen_c, ["medium"])
+            self.assertEqual(worker.build_auditor_env("claude", home_env={}, artifact_dir=Path(tmp), worker_env={"CLAUDE_AUDIT_EFFORT": ""}, ambient_env={}).get("CLAUDE_AUDIT_EFFORT"), "")
 
 
 if __name__ == "__main__":
