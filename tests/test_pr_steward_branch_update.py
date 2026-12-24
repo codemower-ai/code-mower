@@ -14,7 +14,7 @@ from code_mower.github_app.state_store import GateStateStore
 from tests.test_github_app import FakeGitHubServer, _dummy_signer, _json_response, _make_config, _token_response
 
 REPO = "acme/widget"
-SHA_A, SHA_B, SHA_C, SHA_D = "a" * 40, "b" * 40, "c" * 40, "d" * 40
+SHA_A, SHA_B, SHA_C, SHA_D, SHA_E = "a" * 40, "b" * 40, "c" * 40, "d" * 40, "e" * 40
 
 
 class _StewardBranchServer(FakeGitHubServer):
@@ -185,7 +185,6 @@ class PrStewardBranchUpdateTests(unittest.TestCase):
             confirmed40, rec_meta = {**json.loads(json.dumps(srv.prs[(REPO, 40)])), "comments": 0}, Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
             rec_meta._client.update_pr_branch = lambda *a, **k: (srv.prs[(REPO, 40)].__setitem__("labels", [{"name": "builder:codex"}]), (_ for _ in ()).throw(GitHubAppAuthError("reset")))[1]  # type: ignore[method-assign]
             self.assertEqual((_run_upd(rec_meta, _snap(40, pol), confirmed40), store.get_steward_branch_update_status(REPO, 40, head_sha=SHA_A, now=srv.clock())), (("drifted", SHA_A), "pending"))
-            # Same-head metadata drift during PR ops does NOT replay PR ops; slow PUT refreshes pending TTL post-submit!
             srv.setup_pr(43, head_sha=SHA_A)
             rec_nr, nr_ops, nr_merges = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store), [], []
             rec_nr._reconcile_active_pr_ops = lambda snap, *a, **k: (nr_ops.append(snap.pr_number), srv.prs[(REPO, 43)].__setitem__("labels", [{"name": "builder:codex"}]), None)[2]  # type: ignore[method-assign]
@@ -202,3 +201,18 @@ class PrStewardBranchUpdateTests(unittest.TestCase):
             rec_local = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
             rec_local._client.update_pr_branch = lambda *a, **k: (_ for _ in ()).throw(PermissionProfileError("expired_token"))  # type: ignore[method-assign]
             self.assertEqual((_run_upd(rec_local, _snap(46, pol), {**srv.prs[(REPO, 46)], "comments": 0}), store.get_steward_branch_update(REPO, 46)), (("skipped", None), (0, frozenset())))
+            srv.setup_pr(47, head_sha=SHA_E)
+            [srv.add_attested_audit(REPO, SHA_E, lane=ln, verdict="PASS", pr_numbers=(47,)) for ln in ("codex", "claude")]
+            rec_ok, ok_calls = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store), []
+            orig_steward = rec_ok._reconcile_pr_steward_branch_update
+            rec_ok._reconcile_pr_steward_branch_update = lambda s, *a, **k: (ok_calls.append(s.pr_number), ("drifted", SHA_E) if len(ok_calls) == 1 else orig_steward(s, *a, **k))[1]  # type: ignore[method-assign]
+            rec_ok.reconcile_pr(REPO, 47)
+            self.assertEqual(len(ok_calls), 2)
+            srv.setup_pr(48, head_sha=SHA_A)
+            srv.prs[(REPO, 48)]["base"]["repo"]["private"] = False
+            cli_ord, ord_reads, pol48_txt = _make_client(srv), [], "version: 2\nsteward:\n  auto_update_branch: true\n"
+            cli_ord._allow_single_file_config_read = cli_ord._allow_policy_auto_read = True
+            cli_ord.get_default_branch_policy_text = lambda *a, **k: (ord_reads.append(1), srv.prs[(REPO, 48)].__setitem__("draft", True) if len(ord_reads) == 2 else None, (pol48_txt, ".code-mower/policy.yml", SHA_A))[2]  # type: ignore[method-assign]
+            rec_ord, pol48 = Reconciler(cli_ord, clock=srv.clock, repo_policies={}, state_store=store), policy_parity.parse_repo_policy_text(pol48_txt)
+            rec_ord._repo_policies[REPO], rec_ord._policy_branches[REPO], rec_ord._policy_cached_at[REPO] = pol48, rec_ord._branch_tag("main"), srv.clock()
+            self.assertEqual((_run_upd(rec_ord, _snap(48, pol48), {**srv.prs[(REPO, 48)], "comments": 0}), len(ord_reads)), (("drifted", SHA_A), 2))

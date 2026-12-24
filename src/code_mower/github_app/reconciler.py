@@ -3829,7 +3829,7 @@ class Reconciler:
         exp_base_sha = snapshot.base_sha or (str(confirmed_pr["base"].get("sha") or "").strip().lower() if isinstance(confirmed_pr.get("base"), Mapping) else "")
         exp_files_cnt = snapshot.changed_files_count if snapshot.changed_files_count is not None else (confirmed_pr.get("changed_files") if type(confirmed_pr.get("changed_files")) is int else (len(snapshot.changed_files) if snapshot.changed_files is not None else None))
 
-        def _pr_check(pr_obj: Mapping[str, Any] | None) -> str:
+        def _pr_check(pr_obj: Mapping[str, Any] | None, *, check_policy: bool = True) -> str:
             if not isinstance(pr_obj, Mapping):
                 return "drifted"
             lh = pr_obj.get("head") if isinstance(pr_obj.get("head"), Mapping) else {}
@@ -3855,6 +3855,8 @@ class Reconciler:
                 or (bool(snapshot.author) and live_author != snapshot.author.strip().lower())
             ):
                 return "drifted"
+            if not check_policy:
+                return "ok"
             pol_state = _policy_state(expected_branch_tag=live_tag, live_def=live_def, live_private=live_priv)
             return "ok" if pol_state == "current" else ("drifted" if pol_state == "changed" else "skipped")
 
@@ -3912,8 +3914,13 @@ class Reconciler:
                     return "skipped", None
                 if _has_recorded_lineage(live_comments) or _lin_ctrl(live_comments) != snap_lin_ctrl:
                     return "drifted", None
+                live_repo = (live_pr.get("base") or {}).get("repo") if isinstance(live_pr.get("base"), Mapping) else {}
+                live_def_ref = str(live_repo.get("default_branch") or "").strip() if isinstance(live_repo, Mapping) else ""
+                live_priv_flag = live_repo.get("private") if isinstance(live_repo, Mapping) and isinstance(live_repo.get("private"), bool) else None
+                if (pol_post := _policy_state(expected_branch_tag=self._branch_tag(live_def_ref) if live_def_ref else "", live_def=live_def_ref, live_private=live_priv_flag)) != "current":
+                    return ("drifted", _obs_sha(live_pr)) if pol_post == "changed" else ("skipped", None)
                 post_pr = self._client.get_pull_request(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)
-                if (post_state := _pr_check(post_pr)) != "ok":
+                if (post_state := _pr_check(post_pr, check_policy=False)) != "ok":
                     return (post_state, _obs_sha(post_pr)) if post_state == "drifted" else ("skipped", None)
                 if not _comments_complete(post_pr, live_comments):
                     return "drifted", _obs_sha(post_pr)
@@ -4924,8 +4931,8 @@ class Reconciler:
                             snapshot_started_at=snapshot_started_at,
                         )
                         steward_upd, steward_head = self._reconcile_pr_steward_branch_update(snapshot, confirmed_pr, repo_mode=repo_mode, publish_context=publish_context, snapshot_policy_gen=snapshot_policy_gen)
-                        if steward_upd == "drifted" and steward_head and steward_head != snapshot.head_sha:
-                            return _HeadMoved(head_sha=steward_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
+                        if steward_upd == "drifted" and (effective_verdict.state == "success" or (steward_head and steward_head != snapshot.head_sha)):
+                            return _HeadMoved(head_sha=steward_head or expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
                         branch_updated = steward_upd in {"updated", "ambiguous", "drifted"}
                     auto_merged = False if branch_updated else self._maybe_auto_merge_pr(
                         snapshot, confirmed_pr, effective_verdict=effective_verdict, publish_result=pub,
