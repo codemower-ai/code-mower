@@ -41,6 +41,7 @@ class RepoEnvironment:
     legacy_workflows: tuple[str, ...]
     thin_workflows: tuple[str, ...] = ()
     has_security_md: bool = False
+    has_root_security_policy: bool = False
 
     @property
     def has_legacy_workflows(self) -> bool:
@@ -121,6 +122,10 @@ def detect_repo_environment(
         has_policy_yml=not policy.parent.is_symlink() and not policy.is_symlink() and policy.is_file(),
         legacy_workflows=tuple(legacy), thin_workflows=tuple(thin),
         has_security_md=_is_regular_non_symlink_file(root, security_templates.SECURITY_THREAT_MODEL_PATH),
+        has_root_security_policy=(
+            _is_regular_non_symlink_file(root, "SECURITY.md")
+            or _is_regular_non_symlink_file(root, ".github/SECURITY.md")
+        ),
     )
 
 
@@ -167,7 +172,9 @@ def build_zero_guesswork_plan(
     else:
         security_md_status = "planned"
         security_md_content = security_templates.render_security_threat_model(
-            profile.name, repo_slug=env.repo_slug or None,
+            profile.name,
+            repo_slug=env.repo_slug or None,
+            has_root_security_policy=env.has_root_security_policy,
         )
     writes: tuple[tuple[str, str], ...] = ()
     prune = set(env.legacy_workflows).union(env.thin_workflows)
@@ -180,6 +187,14 @@ def build_zero_guesswork_plan(
         )
     else:
         commit = f"Commit {policy_spec.POLICY_SPEC_PATH}" + (" and prune obsolete workflows" if prune else "")
+    shadow_note = (
+        (
+            "Review docs/SECURITY.md Vulnerability Reporting (GitHub shows docs/SECURITY.md in the Security tab "
+            "unless a root SECURITY.md or .github/SECURITY.md exists; pass --no-security-md to keep an inherited org policy)",
+        )
+        if security_md_status == "planned" and not env.has_root_security_policy
+        else ()
+    )
     return ZeroGuessworkPlan(
         preset=profile.name, workflow_mode=mode, repo_slug=env.repo_slug,
         default_branch=env.default_branch, policy_path=policy_spec.POLICY_SPEC_PATH, policy_yml=policy,
@@ -187,6 +202,7 @@ def build_zero_guesswork_plan(
         next_steps=(
             f"Install the Code Mower GitHub App on {env.repo_slug or 'this repository'}",
             commit,
+            *shadow_note,
             "Run code-mower doctor --packaged-starter --fix-branch-protection",
             "Run code-mower smoke",
             "Optional: run code-mower replay --last 5 (sends recent commit diffs to configured reviewer CLIs)",

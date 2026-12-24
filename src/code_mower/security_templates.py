@@ -118,7 +118,12 @@ def sanitize_repo_slug(repo_slug: str | None) -> str | None:
     return slug
 
 
-def render_security_threat_model(preset: str, *, repo_slug: str | None = None) -> str:
+def render_security_threat_model(
+    preset: str,
+    *,
+    repo_slug: str | None = None,
+    has_root_security_policy: bool = False,
+) -> str:
     """Render a concise (<8 KB) tier-appropriate `docs/SECURITY.md` threat model."""
     if not isinstance(preset, str):
         raise ValueError("preset must be one of: solo, team, regulated")
@@ -127,12 +132,27 @@ def render_security_threat_model(preset: str, *, repo_slug: str | None = None) -
         raise ValueError(f"unknown security template preset {preset!r}; expected one of: solo, team, regulated")
     clean_slug = sanitize_repo_slug(repo_slug)
     heading = f"# Security Threat Model (`{clean_slug}`)" if clean_slug else "# Security Threat Model"
+    reporting_note = (
+        "> For vulnerability reporting, see the repository's `SECURITY.md` or `.github/SECURITY.md`.\n\n"
+        if has_root_security_policy
+        else (
+            "\n## Vulnerability Reporting\n\n"
+            "Report security vulnerabilities privately via GitHub Security Advisories "
+            "(or your organization's security contact) rather than public issues. "
+            "GitHub displays `docs/SECURITY.md` as the repository Security Policy when "
+            "neither `SECURITY.md` nor `.github/SECURITY.md` exists; add a root "
+            "`SECURITY.md` (or pass `--no-security-md`) to avoid shadowing an inherited "
+            "organization policy.\n"
+        )
+    )
     rendered = (
         f"{heading}\n\n"
         f"> **{SECURITY_PRESET_TIERS[key]}**\n"
         "> Kept intentionally under 8 KB so human reviewers and automated Code Mower\n"
-        "> peer audits calibrate findings against real trust boundaries.\n\n"
-        f"{_TEMPLATE_BODIES[key]}"
+        "> peer audits calibrate findings against real trust boundaries.\n"
+        + (reporting_note if has_root_security_policy else "\n")
+        + _TEMPLATE_BODIES[key]
+        + ("" if has_root_security_policy else reporting_note)
     )
     if len(rendered.encode("utf-8")) > MAX_SECURITY_THREAT_MODEL_BYTES:
         raise ValueError(f"rendered {SECURITY_THREAT_MODEL_PATH} exceeds {MAX_SECURITY_THREAT_MODEL_BYTES} bytes")

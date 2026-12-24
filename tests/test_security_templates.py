@@ -24,11 +24,7 @@ REQUIRED_SECTIONS = (
 
 class SecurityTemplateTests(unittest.TestCase):
     def test_all_three_presets_render_bounded_utf8_with_four_sections(self) -> None:
-        for preset, expected_tier in (
-            ("solo", "Tier 1"),
-            ("team", "Tier 2"),
-            ("regulated", "Tier 3"),
-        ):
+        for preset, expected_tier in (("solo", "Tier 1"), ("team", "Tier 2"), ("regulated", "Tier 3")):
             with self.subTest(preset=preset):
                 rendered = security_templates.render_security_threat_model(preset, repo_slug="acme/widgets")
                 encoded = rendered.encode("utf-8")
@@ -36,8 +32,12 @@ class SecurityTemplateTests(unittest.TestCase):
                 self.assertLessEqual(len(encoded), security_templates.MAX_SECURITY_THREAT_MODEL_BYTES)
                 self.assertTrue(rendered.startswith("# Security Threat Model (`acme/widgets`)\n"))
                 self.assertIn(expected_tier, rendered)
+                self.assertIn("## Vulnerability Reporting", rendered)
                 for section in REQUIRED_SECTIONS:
                     self.assertIn(section, rendered)
+        with_root = security_templates.render_security_threat_model("team", has_root_security_policy=True)
+        self.assertIn("`SECURITY.md`", with_root)
+        self.assertNotIn("## Vulnerability Reporting", with_root)
 
     def test_preset_validation_and_repo_slug_sanitization(self) -> None:
         self.assertEqual(
@@ -48,25 +48,16 @@ class SecurityTemplateTests(unittest.TestCase):
             with self.subTest(bad_preset=bad_preset), self.assertRaises(ValueError):
                 security_templates.render_security_threat_model(bad_preset)  # type: ignore[arg-type]
 
-        for unsafe_slug in (
-            None,
-            "",
-            "   ",
-            "acme/widgets\n## Injected",
-            "acme/widgets\r\nfoo",
-            "acme/`rm -rf`",
-            "[evil](https://example.test)/repo",
-            "../etc/passwd",
-            "acme/..",
-            "a/b/c",
-            "a" * 40 + "/repo",
-        ):
+        unsafe_slugs = (
+            None, "", "   ", "acme/widgets\n## Injected", "acme/widgets\r\nfoo",
+            "acme/`rm -rf`", "[evil](https://example.test)/repo", "../etc/passwd", "acme/..", "a/b/c", "a" * 40 + "/repo",
+        )
+        for unsafe_slug in unsafe_slugs:
             with self.subTest(unsafe_slug=unsafe_slug):
                 rendered = security_templates.render_security_threat_model("team", repo_slug=unsafe_slug)
                 self.assertTrue(rendered.startswith("# Security Threat Model\n"))
                 self.assertNotIn("Injected", rendered)
                 self.assertNotIn("example.test", rendered)
-
         self.assertEqual(security_templates.sanitize_repo_slug("  acme/.github  "), "acme/.github")
 
     def test_enforces_8kb_cap_fail_closed(self) -> None:
@@ -115,8 +106,11 @@ class InitSecurityScaffoldingTests(unittest.TestCase):
         self.assertEqual(applied["written_files"], [str(self.policy), str(self.security_md)])
         self.assertTrue(self.policy.is_file())
         self.assertTrue(self.security_md.is_file())
-        self.assertEqual(stat.S_IMODE(self.security_md.stat().st_mode), 0o644)
+        umask = os.umask(0o022)
+        os.umask(umask)
+        self.assertEqual(stat.S_IMODE(self.security_md.stat().st_mode), 0o644 & ~umask)
         self.assertIn("Tier 3", self.security_md.read_text(encoding="utf-8"))
+        self.assertTrue(any("Vulnerability Reporting" in step for step in applied["next_steps"]))
 
     def test_existing_security_md_is_preserved_and_no_security_md_flag_skips(self) -> None:
         self.security_md.parent.mkdir()
@@ -193,10 +187,14 @@ class InitSecurityScaffoldingTests(unittest.TestCase):
         # Repo has docs/SECURITY.md, but fresh output-dir lacks one -> scaffold into output-dir
         self.security_md.parent.mkdir()
         self.security_md.write_text("# Root Threat Model\n", encoding="utf-8")
-        res_fresh = json.loads(self._invoke("init", "--apply", "--output-dir", "out_fresh", "--json")[0])
+        out_fresh = Path("out_fresh")
+        out_fresh.mkdir()
+        (out_fresh / "SECURITY.md").write_text("# Top-level Policy\n", encoding="utf-8")
+        res_fresh = json.loads(self._invoke("init", "--apply", "--output-dir", str(out_fresh), "--json")[0])
         self.assertEqual(res_fresh["security_md_status"], "written")
         self.assertEqual(res_fresh["written_files"], [str(self.policy), str(self.security_md)])
-        self.assertTrue((Path("out_fresh") / self.security_md).is_file())
+        self.assertTrue((out_fresh / self.security_md).is_file())
+        self.assertFalse(any("Vulnerability Reporting" in step for step in res_fresh["next_steps"]))
         self.assertEqual(self.security_md.read_text(encoding="utf-8"), "# Root Threat Model\n")
 
 

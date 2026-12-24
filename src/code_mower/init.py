@@ -594,6 +594,10 @@ def _init_v2(args: argparse.Namespace) -> None:
             has_security_md=onboarding_v2._is_regular_non_symlink_file(
                 target, security_templates.SECURITY_THREAT_MODEL_PATH,
             ),
+            has_root_security_policy=(
+                onboarding_v2._is_regular_non_symlink_file(target, "SECURITY.md")
+                or onboarding_v2._is_regular_non_symlink_file(target, ".github/SECURITY.md")
+            ),
         )
         if target != repo_root
         else env

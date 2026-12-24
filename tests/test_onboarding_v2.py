@@ -117,6 +117,8 @@ class OnboardingTests(unittest.TestCase):
                 (
                     "Install the Code Mower GitHub App on this repository",
                     "Commit .code-mower/policy.yml and docs/SECURITY.md",
+                    "Review docs/SECURITY.md Vulnerability Reporting (GitHub shows docs/SECURITY.md in the Security tab "
+                    "unless a root SECURITY.md or .github/SECURITY.md exists; pass --no-security-md to keep an inherited org policy)",
                     "Run code-mower doctor --packaged-starter --fix-branch-protection",
                     "Run code-mower smoke",
                     "Optional: run code-mower replay --last 5 (sends recent commit diffs to configured reviewer CLIs)",
