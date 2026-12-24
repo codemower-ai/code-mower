@@ -286,21 +286,14 @@ def wait_worker_converged(
                     or (target_row is not None and target_row.get("draining") is not False)
                 )
                 ver_mismatch = target_row is not None and not _ver_matches(target_row, target_version)
-                if old_alive or is_draining or ver_mismatch or target_not_online:
+                if old_alive or is_draining or ver_mismatch or target_not_online or target_row is None or seen is None:
                     saw_blocked = True
                     if seen is not None:
                         min_seen = seen if min_seen is None else max(min_seen, seen)
                 elif saw_blocked:
-                    if seen is not None:
-                        saw_blocked = False
-                        min_seen = seen if min_seen is None else max(min_seen, seen)
-                elif (
-                    target_row is not None
-                    and _ver_matches(target_row, target_version)
-                    and seen is not None
-                    and min_seen is not None
-                    and seen > min_seen
-                ):
+                    saw_blocked = False
+                    min_seen = seen if min_seen is None else max(min_seen, seen)
+                elif min_seen is not None and seen > min_seen:
                     return True
         if (rem_sleep := deadline - float(monotonic())) <= 0:
             return False
