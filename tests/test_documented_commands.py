@@ -19,8 +19,12 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from code_mower import cli
+# Re-exported so docs-only CI executes CanonicalDocCLIContractTests via test_documented_commands.py.
+from test_ci_and_doc_contracts import CanonicalDocCLIContractTests  # noqa: F401
 
 
 ROOT = Path(__file__).resolve().parents[1]
