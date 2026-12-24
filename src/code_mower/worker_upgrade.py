@@ -235,10 +235,17 @@ def wait_worker_converged(
             if not isinstance(k, str) or (fv := _finite_float(v)) is None:
                 return False
             baseline[k] = fv
-    if target_id == clean_old_wid and target_id not in baseline:
+    if clean_old_wid not in baseline:
         return False
     if target_id != clean_old_wid:
-        if pre_upgrade_online is None or target_id in set(pre_upgrade_online):
+        if pre_upgrade_online is None or isinstance(pre_upgrade_online, (str, bytes, bytearray)) or not isinstance(pre_upgrade_online, Collection):
+            return False
+        online_set: set[str] = set()
+        for item in pre_upgrade_online:
+            if not isinstance(item, str) or not item.strip():
+                return False
+            online_set.add(item.strip())
+        if target_id in online_set:
             return False
     anchors = [v for v in (baseline.get(target_id), baseline.get(clean_old_wid)) if v is not None]
     min_seen: float | None = max(anchors) if anchors else None

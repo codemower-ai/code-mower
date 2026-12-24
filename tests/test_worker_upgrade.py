@@ -114,6 +114,10 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
             amb_now, amb_seen = [0.0], [140.0]
             self.assertFalse(worker_upgrade.wait_worker_converged(lambda *_a, _br=bad_old_rows, _as=amb_seen, **_kw: (_as.__setitem__(0, _as[0] + 5.0), _status_snap([*_br, _wrow("mac-2", "3.2.0", _as[0])]))[1], GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-2", target_version="3.2.0", pre_upgrade_seen={"mac-1": 90.0}, pre_upgrade_online={"mac-1"}, timeout_seconds=8.0, sleep=lambda s, _an=amb_now: _an.__setitem__(0, _an[0] + s), monotonic=lambda _an=amb_now: _an[0]))
             self.assertGreaterEqual(amb_seen[0], 160.0)
+        # Regressing below a dynamically observed high-water mark (92.0 < observed 95.0, even though 92.0 > baseline 90.0) also fails closed.
+        hw_now, hw_calls = [0.0], [0]
+        self.assertFalse(worker_upgrade.wait_worker_converged(lambda *_a, **_kw: (hw_calls.__setitem__(0, hw_calls[0] + 1), _status_snap([_wrow("mac-1", "3.1.0", 95.0)]) if hw_calls[0] == 1 else _status_snap([_wrow("mac-1", "3.1.0", 92.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 130.0 + hw_calls[0] * 5.0)]))[1], GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-2", target_version="3.2.0", pre_upgrade_seen={"mac-1": 90.0}, pre_upgrade_online={"mac-1"}, timeout_seconds=8.0, sleep=lambda s: hw_now.__setitem__(0, hw_now[0] + s), monotonic=lambda: hw_now[0]))
+        self.assertGreaterEqual(hw_calls[0], 4)
 
         # Active target drain marker in draining_workers blocks convergence even if row.draining is False, requiring a fresh heartbeat after marker clears.
         mk_snaps = [
@@ -145,6 +149,8 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
             self.assertFalse(worker_upgrade.wait_worker_converged(fail_poll, GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-1", target_version="3.2.0", pre_upgrade_seen=bad_base, timeout_seconds=5.0))
         self.assertFalse(worker_upgrade.wait_worker_converged(fail_poll, GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-1", target_version="3.2.0", pre_upgrade_seen={}, timeout_seconds=5.0))
         self.assertFalse(worker_upgrade.wait_worker_converged(fail_poll, GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-2", target_version="3.2.0", pre_upgrade_seen={"mac-1": 90.0}, pre_upgrade_online=None, timeout_seconds=5.0))
+        self.assertFalse(worker_upgrade.wait_worker_converged(fail_poll, GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-2", target_version="3.2.0", pre_upgrade_seen={}, pre_upgrade_online={"mac-1"}, timeout_seconds=5.0))
+        self.assertFalse(worker_upgrade.wait_worker_converged(fail_poll, GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-2", target_version="3.2.0", pre_upgrade_seen={"mac-1": 90.0}, pre_upgrade_online="mac-1", timeout_seconds=5.0))  # type: ignore[arg-type]
         self.assertFalse(worker_upgrade.wait_worker_converged(fail_poll, GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="other-1", target_version="3.2.0", pre_upgrade_seen={"mac-1": 100.0, "other-1": 105.0}, pre_upgrade_online={"mac-1", "other-1"}, timeout_seconds=5.0))
         old_clk, old_seen_seq = [0.0], [85.0, 90.0, 94.0, 95.0]
         self.assertFalse(worker_upgrade.wait_worker_converged(lambda *_a, **_kw: _status_snap([_wrow("mac-1", "3.1.0", 95.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", old_seen_seq.pop(0) if old_seen_seq else 95.0)]), GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-2", target_version="3.2.0", pre_upgrade_seen={"mac-1": 90.0}, pre_upgrade_online={"mac-1"}, timeout_seconds=8.0, sleep=lambda s: old_clk.__setitem__(0, old_clk[0] + s), monotonic=lambda: old_clk[0]))
