@@ -77,7 +77,7 @@ class ThreatModelLoaderTests(unittest.TestCase):
             partial = repo.parent / "partial"
             subprocess.run(["git", "clone", "--no-checkout", "--filter=blob:none", f"file://{repo}", str(partial)], check=True, capture_output=True)
             self.assertIsNone(threat_model.load_trusted_threat_model(partial, verified_commit_sha=sha))
-            self.assertNotEqual(subprocess.run(["git", "cat-file", "-e", blob_oid], cwd=partial, capture_output=True, env={**os.environ, "GIT_NO_LAZY_FETCH": "1"}).returncode, 0)
+            self.assertIn(f"?{blob_oid}", subprocess.run(["git", "-c", "protocol.allow=never", "rev-list", "--objects", "--missing=print", sha], cwd=partial, check=True, capture_output=True, text=True, env={**os.environ, "GIT_NO_LAZY_FETCH": "1"}).stdout.splitlines())
 
     def test_rejects_symlinks_executable_nul_invalid_utf8_and_whitespace(self) -> None:
         for mode, content in (("symlink_file", None), ("symlink_dir", None), ("chmod_755", b"# Exec\n"), ("nul", b"a\x00b"), ("bad_utf8", b"\xff\xfe#"), ("ws", b" \n\t")):
