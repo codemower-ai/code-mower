@@ -59,6 +59,14 @@ def _lineage_body(pr_num: int, head_sha: str) -> str:
     return lineage_core.render(lineage_core.Chain.from_arrivals(lineage_core.Target(REPO, pr_num, "cursor/steward-demo", head_sha), [ep]))
 
 
+def _snap(pr_num: int, pol: policy_parity.RepoPolicy, **kw: Any) -> PullRequestSnapshot:
+    return PullRequestSnapshot(**{**dict(repo=REPO, repo_id=101, pr_number=pr_num, head_sha=SHA_A, state="open", draft=False, author="contributor", labels=("builder:cursor",), head_ref="cursor/steward-demo", base_ref="main", default_branch="main", updated_at="", changed_files=("src/app.py",), repo_policy=pol), **kw})
+
+
+def _run_upd(rec: Reconciler, snap: PullRequestSnapshot, pr: dict[str, Any]) -> tuple[str, str | None]:
+    return rec._reconcile_pr_steward_branch_update(snap, pr, repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0)
+
+
 class PrStewardBranchUpdateTests(unittest.TestCase):
     def test_client_update_pr_branch_policy_and_token_enforcement(self) -> None:
         srv = _StewardBranchServer()
@@ -85,21 +93,20 @@ class PrStewardBranchUpdateTests(unittest.TestCase):
             ops_called: list[int] = []
             orig_ops = rec._reconcile_active_pr_ops
             rec._reconcile_active_pr_ops = lambda snap, *a, **k: (ops_called.append(snap.pr_number), orig_ops(snap, *a, **k))[1]  # type: ignore[method-assign]
-            # Behind-base update runs BEFORE _reconcile_active_pr_ops and skips audit/fix dispatch on updated cycle!
             srv.setup_pr(11, head_sha=SHA_A)
             rec.reconcile_pr(REPO, 11)
+            rec.reconcile_pr(REPO, 11)  # Pending 202 window still suppresses PR ops on pre-update head!
             self.assertEqual((len(srv.update_calls), ops_called), (1, []))
-            rec.reconcile_pr(REPO, 11)  # Idempotent on same SHA -> now runs pr_ops!
+            srv.clock.sleep(61.0)
+            rec.reconcile_pr(REPO, 11)  # Pending window expired -> PR ops resume cleanly!
             self.assertEqual((len(srv.update_calls), ops_called), (1, [11]))
             for sha in (SHA_B, SHA_C):
                 srv.setup_pr(11, head_sha=sha)
                 rec.reconcile_pr(REPO, 11)
-            # Restarted reconciler shares durable SQLite cap: 4th update on SHA_D is blocked!
             rec2 = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
             srv.setup_pr(11, head_sha=SHA_D)
             rec2.reconcile_pr(REPO, 11)
             self.assertEqual((len(srv.update_calls), store.get_steward_branch_update(REPO, 11)), (3, (3, frozenset({SHA_A, SHA_B, SHA_C}))))
-            # Protected path, missing rename source, non-default base, and missing state_store all fail closed!
             srv.setup_pr(12, head_sha=SHA_A, files=[{"filename": ".github/workflows/ci.yml", "status": "modified", "additions": 1, "deletions": 0}])
             srv.setup_pr(14, head_sha=SHA_A, files=[{"filename": "src/new.py", "status": "renamed", "additions": 1, "deletions": 0}])
             srv.setup_pr(15, head_sha=SHA_A)
@@ -135,42 +142,20 @@ class PrStewardBranchUpdateTests(unittest.TestCase):
             srv.comments[(REPO, 31)] = [{"id": 501, "body": "Just discussing `CODE_MOWER_BUILDER_LINEAGE` in prose.", "user": {"login": "random", "type": "User"}}]
             rec2.reconcile_pr(REPO, 31)
             self.assertEqual(len(srv.update_calls), 7)
-            srv.setup_pr(32, head_sha=SHA_A)
-            confirmed32 = json.loads(json.dumps(srv.prs[(REPO, 32)]))
-            rec_post = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
-            orig_mint = rec_post._client.token_provider.mint_auto_merge_token
-            def _mint_and_record_lineage(slug_arg: str) -> Any:
-                srv.comments[(REPO, 32)] = [{"id": 502, "body": _lineage_body(32, SHA_A), "user": {"login": "owner", "type": "User"}}]
-                return orig_mint(slug_arg)
-            rec_post._client.token_provider.mint_auto_merge_token = _mint_and_record_lineage  # type: ignore[method-assign]
-            snap32 = PullRequestSnapshot(repo=REPO, repo_id=101, pr_number=32, head_sha=SHA_A, state="open", draft=False, author="contributor", labels=("builder:cursor",), head_ref="cursor/steward-demo", base_ref="main", default_branch="main", updated_at="", changed_files=("src/app.py",), repo_policy=pol)
-            self.assertEqual(rec_post._reconcile_pr_steward_branch_update(snap32, confirmed32, repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0), ("drifted", None))
+            for pr_n, body, author in ((32, _lineage_body(32, SHA_A), "owner"), (37, '<!-- CODE_MOWER_BUILDER_LINEAGE {"v":1} -->', "random")):
+                srv.setup_pr(pr_n, head_sha=SHA_A)
+                confirmed = json.loads(json.dumps(srv.prs[(REPO, pr_n)]))
+                rec_m = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
+                orig_mint = rec_m._client.token_provider.mint_auto_merge_token
+                rec_m._client.token_provider.mint_auto_merge_token = lambda slug_arg, n=pr_n, b=body, a=author, m=orig_mint: (srv.comments.__setitem__((REPO, n), [{"id": 500 + n, "body": b, "user": {"login": a, "type": "User"}}]), m(slug_arg))[1]  # type: ignore[method-assign]
+                self.assertEqual(_run_upd(rec_m, _snap(pr_n, pol), confirmed), ("drifted", None))
             self.assertEqual((len(srv.update_calls), store.get_steward_branch_update(REPO, 32)), (7, (0, frozenset())))
-            # Non-authority / malformed lineage control comment added post-mint also returns ("drifted", SHA_A) without updating!
-            srv.setup_pr(37, head_sha=SHA_A)
-            confirmed37 = json.loads(json.dumps(srv.prs[(REPO, 37)]))
-            rec_ctrl = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
-            orig_mint2 = rec_ctrl._client.token_provider.mint_auto_merge_token
-            def _mint_and_add_ctrl(slug_arg: str) -> Any:
-                srv.comments[(REPO, 37)] = [{"id": 503, "body": "<!-- CODE_MOWER_BUILDER_LINEAGE {\"v\":1} -->", "user": {"login": "random", "type": "User"}}]
-                return orig_mint2(slug_arg)
-            rec_ctrl._client.token_provider.mint_auto_merge_token = _mint_and_add_ctrl  # type: ignore[method-assign]
-            snap37 = PullRequestSnapshot(repo=REPO, repo_id=101, pr_number=37, head_sha=SHA_A, state="open", draft=False, author="contributor", labels=("builder:cursor",), head_ref="cursor/steward-demo", base_ref="main", default_branch="main", updated_at="", changed_files=("src/app.py",), repo_policy=pol)
-            self.assertEqual(rec_ctrl._reconcile_pr_steward_branch_update(snap37, confirmed37, repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0), ("drifted", None))
-            # Base SHA, draft, label, or changed_files drift returns ("drifted", SHA_A) so stale PR ops never run!
-            for pr_n, mut in (
-                (33, lambda p: p["base"].__setitem__("sha", SHA_B)),
-                (34, lambda p: p.__setitem__("draft", True)),
-                (35, lambda p: p.__setitem__("labels", [{"name": "builder:codex"}])),
-                (39, lambda p: p.__setitem__("changed_files", 2)),
-            ):
+            for pr_n, mut in ((33, lambda p: p["base"].__setitem__("sha", SHA_B)), (34, lambda p: p.__setitem__("draft", True)), (35, lambda p: p.__setitem__("labels", [{"name": "builder:codex"}])), (39, lambda p: p.__setitem__("changed_files", 2))):
                 srv.setup_pr(pr_n, head_sha=SHA_A)
                 srv.prs[(REPO, pr_n)]["base"]["sha"] = SHA_A
                 confirmed = json.loads(json.dumps(srv.prs[(REPO, pr_n)]))
                 mut(srv.prs[(REPO, pr_n)])
-                snap_d = PullRequestSnapshot(repo=REPO, repo_id=101, pr_number=pr_n, head_sha=SHA_A, base_sha=SHA_A, state="open", draft=False, author="contributor", labels=("builder:cursor",), head_ref="cursor/steward-demo", base_ref="main", default_branch="main", updated_at="", changed_files=("src/app.py",), repo_policy=pol)
-                self.assertEqual(rec2._reconcile_pr_steward_branch_update(snap_d, confirmed, repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0), ("drifted", SHA_A))
-            # 422 due to stale head moving mid-PUT returns ("drifted", SHA_B) preserving the newly observed head SHA!
+                self.assertEqual(_run_upd(rec2, _snap(pr_n, pol, base_sha=SHA_A), confirmed), ("drifted", SHA_A))
             srv.setup_pr(36, head_sha=SHA_A)
             confirmed36 = json.loads(json.dumps(srv.prs[(REPO, 36)]))
             rec_stale = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
@@ -180,19 +165,18 @@ class PrStewardBranchUpdateTests(unittest.TestCase):
                 srv.update_status = 422
                 return orig_put(*a, **k)
             rec_stale._client.update_pr_branch = _move_head_and_422  # type: ignore[method-assign]
-            snap36 = PullRequestSnapshot(repo=REPO, repo_id=101, pr_number=36, head_sha=SHA_A, state="open", draft=False, author="contributor", labels=("builder:cursor",), head_ref="cursor/steward-demo", base_ref="main", default_branch="main", updated_at="", changed_files=("src/app.py",), repo_policy=pol)
-            self.assertEqual(rec_stale._reconcile_pr_steward_branch_update(snap36, confirmed36, repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0), ("drifted", SHA_B))
+            self.assertEqual(_run_upd(rec_stale, _snap(36, pol), confirmed36), ("drifted", SHA_B))
             srv.update_status = 202
-            # Non-behind PR skips redundant single-file default-branch policy reads during early planning!
             srv.setup_pr(38, head_sha=SHA_A, mergeable_state="clean")
+            srv.prs[(REPO, 38)]["base"]["repo"]["private"] = False
             cli_cfg, cfg_reads = _make_client(srv), []
             cli_cfg._allow_single_file_config_read = True
-            cli_cfg.get_default_branch_config_text = lambda *a, **k: (cfg_reads.append(a), "steward:\n  auto_update_branch: true\n")[1]  # type: ignore[method-assign]
+            cli_cfg.get_default_branch_config_text = lambda *a, **k: (cfg_reads.append(a), (_ for _ in ()).throw(GitHubAppAuthError("transient")))[1]  # type: ignore[method-assign]
             rec_cfg = Reconciler(cli_cfg, clock=srv.clock, repo_policies={}, state_store=store)
-            snap38 = PullRequestSnapshot(repo=REPO, repo_id=101, pr_number=38, head_sha=SHA_A, state="open", draft=False, author="contributor", labels=("builder:cursor",), head_ref="cursor/steward-demo", base_ref="main", default_branch="main", updated_at="", changed_files=("src/app.py",), repo_policy=pol)
-            self.assertEqual(rec_cfg._reconcile_pr_steward_branch_update(snap38, srv.prs[(REPO, 38)], repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0), ("skipped", None))
+            self.assertEqual(_run_upd(rec_cfg, _snap(38, pol), srv.prs[(REPO, 38)]), ("skipped", None))
             self.assertEqual(cfg_reads, [])
-
-
-if __name__ == "__main__":
-    unittest.main()
+            srv.prs[(REPO, 38)]["mergeable_state"] = "behind"
+            self.assertEqual(_run_upd(rec_cfg, _snap(38, pol), srv.prs[(REPO, 38)]), ("skipped", None))
+            self.assertEqual(len(cfg_reads), 1)
+            store.try_reserve_steward_branch_update(REPO, 38, head_sha=SHA_A, now=srv.clock())
+            self.assertEqual(_run_upd(rec2, _snap(38, pol), srv.prs[(REPO, 38)]), ("ambiguous", None))

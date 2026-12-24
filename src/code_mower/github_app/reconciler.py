@@ -3720,43 +3720,43 @@ class Reconciler:
         slug, pr_number, head_sha = snapshot.repo, snapshot.pr_number, snapshot.head_sha.lower()
         snap_branch_tag = self._branch_tag(snapshot.default_branch) if snapshot.default_branch else ""
 
-        def _policy_current(expected_branch_tag: str = "", *, live_def: str = "", live_private: bool | None = None) -> bool:
+        def _policy_state(expected_branch_tag: str = "", *, live_def: str = "", live_private: bool | None = None) -> str:
             tag = expected_branch_tag or snap_branch_tag
             if self._client.token_provider.is_halted_for(repo=slug):
-                return False
+                return "unverified"
             with self._policy_lock:
                 if self._policy_generations.get(slug, 0) != snapshot_policy_gen:
-                    return False
+                    return "changed"
                 cur = self._repo_policies.get(slug)
                 if cur is not None:
                     if cur.policy_error is not None or cur != policy:
-                        return False
+                        return "changed"
                     if slug not in self._pinned_policy_repos:
-                        if not isinstance(live_private, bool) or not self._auto_read_privacy_ok(live_private) or self._is_auto_read_expired(self._policy_cached_at.get(slug)):
-                            return False
-                        if tag and self._policy_branches.get(slug) != tag:
-                            return False
-                    return True
+                        if not isinstance(live_private, bool) or not self._auto_read_privacy_ok(live_private):
+                            return "unverified"
+                        if self._is_auto_read_expired(self._policy_cached_at.get(slug)) or (tag and self._policy_branches.get(slug) != tag):
+                            return "changed"
+                    return "current"
             if self._is_policy_auto_read_enabled() or not getattr(self._client, "allow_single_file_config_read", False) or not isinstance(live_private, bool):
-                return False
+                return "unverified"
             branch_arg = live_def or str(snapshot.default_branch or "").strip()
             if not branch_arg:
-                return False
+                return "unverified"
             try:
                 cfg_text = self._client.get_default_branch_config_text(slug, branch_arg, repo_private=live_private, halt_on_unauthorized=False, allow_retry=False)
                 live_pol = policy_parity.parse_repo_policy_text(cfg_text)
             except _FATAL_AUTH_ERRORS:
                 raise
             except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, ValueError, UnicodeError):
-                return False
+                return "unverified"
             if self._client.token_provider.is_halted_for(repo=slug):
-                return False
+                return "unverified"
             with self._policy_lock:
                 if self._policy_generations.get(slug, 0) != snapshot_policy_gen:
-                    return False
+                    return "changed"
                 if (cur_after := self._repo_policies.get(slug)) is not None and (cur_after.policy_error is not None or cur_after != policy):
-                    return False
-            return live_pol.policy_error is None and live_pol == policy
+                    return "changed"
+            return "current" if (live_pol.policy_error is None and live_pol == policy) else "changed"
 
         def _is_fork(pr_obj: Mapping[str, Any]) -> bool:
             hr = pr_obj["head"].get("repo") if isinstance(pr_obj.get("head"), Mapping) else None
@@ -3802,9 +3802,9 @@ class Reconciler:
         exp_base_sha = snapshot.base_sha or (str(confirmed_pr["base"].get("sha") or "").strip().lower() if isinstance(confirmed_pr.get("base"), Mapping) else "")
         exp_files_cnt = snapshot.changed_files_count if snapshot.changed_files_count is not None else (confirmed_pr.get("changed_files") if type(confirmed_pr.get("changed_files")) is int else (len(snapshot.changed_files) if snapshot.changed_files is not None else None))
 
-        def _pr_drifted(pr_obj: Mapping[str, Any] | None) -> bool:
+        def _pr_check(pr_obj: Mapping[str, Any] | None) -> str:
             if not isinstance(pr_obj, Mapping):
-                return True
+                return "drifted"
             lh = pr_obj.get("head") if isinstance(pr_obj.get("head"), Mapping) else {}
             lb = pr_obj.get("base") if isinstance(pr_obj.get("base"), Mapping) else {}
             lb_repo = lb.get("repo") if isinstance(lb.get("repo"), Mapping) else {}
@@ -3816,7 +3816,7 @@ class Reconciler:
             live_author = str(pr_obj["user"].get("login") or "").strip().lower() if isinstance(pr_obj.get("user"), Mapping) else ""
             live_base_sha = str(lb.get("sha") or "").strip().lower()
             files_drifted = (exp_files_cnt is not None and (type(pr_obj.get("changed_files")) is not int or pr_obj.get("changed_files") != exp_files_cnt)) or any(pr_obj.get(k) != confirmed_pr.get(k) for k in ("changed_files", "additions", "deletions", "commits") if k in confirmed_pr)
-            return (
+            if (
                 str(pr_obj.get("state") or "").lower() != "open" or bool(pr_obj.get("merged_at"))
                 or pr_obj.get("draft") is not False or _is_fork(pr_obj) or files_drifted
                 or str(lh.get("sha") or "").strip().lower() != head_sha
@@ -3826,8 +3826,10 @@ class Reconciler:
                 or (bool(snapshot.default_branch) and live_def != str(snapshot.default_branch).strip())
                 or live_labels != snap_labels_norm
                 or (bool(snapshot.author) and live_author != snapshot.author.strip().lower())
-                or not _policy_current(expected_branch_tag=live_tag, live_def=live_def, live_private=live_priv)
-            )
+            ):
+                return "drifted"
+            pol_state = _policy_state(expected_branch_tag=live_tag, live_def=live_def, live_private=live_priv)
+            return "ok" if pol_state == "current" else ("drifted" if pol_state == "changed" else "skipped")
 
         def _plan_for(pr_obj: Mapping[str, Any] | None, *, require_live_default: bool = False) -> steward.StewardBranchUpdatePlan:
             if not isinstance(pr_obj, Mapping):
@@ -3850,7 +3852,13 @@ class Reconciler:
                 head_sha=lsha, has_protected_paths=has_protected, recent_update_count=recent_count,
             )
 
-        if head_sha in seen_shas or not _plan_for(confirmed_pr).should_update:
+        if head_sha in seen_shas:
+            try:
+                head_status = self._state_store.get_steward_branch_update_status(slug, pr_number, head_sha=head_sha, now=self._clock())
+            except (GateStateStoreError, sqlite3.Error):
+                return "skipped", None
+            return ("ambiguous", None) if head_status == "pending" else ("skipped", None)
+        if not _plan_for(confirmed_pr).should_update:
             return "skipped", None
 
         def _release(sha_val: str) -> None:
@@ -3859,12 +3867,34 @@ class Reconciler:
             except (GateStateStoreError, sqlite3.Error):
                 pass
 
+        def _complete(sha_val: str) -> None:
+            try:
+                self._state_store.complete_steward_branch_update(slug, pr_number, head_sha=sha_val)
+            except (GateStateStoreError, sqlite3.Error):
+                pass
+
         try:
             live_pr = self._client.get_pull_request(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)
-            if _pr_drifted(live_pr):
-                return "drifted", _obs_sha(live_pr)
+            if (live_state := _pr_check(live_pr)) != "ok":
+                return (live_state, _obs_sha(live_pr)) if live_state == "drifted" else ("skipped", None)
             live_plan = _plan_for(live_pr, require_live_default=True)
-            if live_plan.should_update and live_plan.expected_head_sha and self._state_store.try_reserve_steward_branch_update(slug, pr_number, head_sha=live_plan.expected_head_sha, max_updates=3, now=self._clock()):
+            if live_plan.should_update and live_plan.expected_head_sha:
+                if not self._state_store.try_reserve_steward_branch_update(slug, pr_number, head_sha=live_plan.expected_head_sha, max_updates=3, now=self._clock()):
+                    if self._state_store.get_steward_branch_update_status(slug, pr_number, head_sha=live_plan.expected_head_sha, now=self._clock()) == "pending":
+                        return "ambiguous", None
+                    return "skipped", None
+                def _after_put_drift() -> tuple[str, str | None]:
+                    try:
+                        after_pr = self._client.get_pull_request(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)
+                    except _FATAL_AUTH_ERRORS:
+                        raise
+                    except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, ValueError, OSError):
+                        return "ambiguous", None
+                    if (st := _pr_check(after_pr)) == "drifted":
+                        _complete(live_plan.expected_head_sha)
+                        return "drifted", _obs_sha(after_pr)
+                    return ("confirmed", None) if st == "ok" else ("ambiguous", None)
+
                 update_attempted = False
                 try:
                     tok = self._client.token_provider.mint_auto_merge_token(slug)
@@ -3873,9 +3903,9 @@ class Reconciler:
                         _release(live_plan.expected_head_sha)
                         return "drifted", None
                     post_pr = self._client.get_pull_request(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)
-                    if _pr_drifted(post_pr):
+                    if (post_state := _pr_check(post_pr)) != "ok":
                         _release(live_plan.expected_head_sha)
-                        return "drifted", _obs_sha(post_pr)
+                        return (post_state, _obs_sha(post_pr)) if post_state == "drifted" else ("skipped", None)
                     post_plan = _plan_for(post_pr, require_live_default=True)
                     if not (post_plan.should_update and post_plan.expected_head_sha == live_plan.expected_head_sha):
                         _release(live_plan.expected_head_sha)
@@ -3891,18 +3921,13 @@ class Reconciler:
                         _release(live_plan.expected_head_sha)
                         raise
                     if exc.status == 403:
+                        _complete(live_plan.expected_head_sha)
                         raise
-                    try:
-                        after_pr = self._client.get_pull_request(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)
-                    except _FATAL_AUTH_ERRORS:
+                    res = _after_put_drift()
+                    if res[0] == "confirmed" and exc.status in {404, 409, 422}:
+                        _complete(live_plan.expected_head_sha)
                         raise
-                    except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, ValueError, OSError):
-                        return "ambiguous", None
-                    if _pr_drifted(after_pr):
-                        return "drifted", _obs_sha(after_pr)
-                    if exc.status in {404, 409, 422}:
-                        raise
-                    return "ambiguous", None
+                    return ("ambiguous", None) if res[0] == "confirmed" else res
                 except _FATAL_AUTH_ERRORS:
                     if not update_attempted:
                         _release(live_plan.expected_head_sha)
@@ -3911,16 +3936,11 @@ class Reconciler:
                     if not update_attempted:
                         _release(live_plan.expected_head_sha)
                         raise
-                    try:
-                        after_pr = self._client.get_pull_request(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)
-                    except _FATAL_AUTH_ERRORS:
-                        raise
-                    except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, ValueError, OSError):
-                        return "ambiguous", None
-                    return ("drifted", _obs_sha(after_pr)) if _pr_drifted(after_pr) else ("ambiguous", None)
+                    res = _after_put_drift()
+                    return ("ambiguous", None) if res[0] == "confirmed" else res
         except _FATAL_AUTH_ERRORS:
             raise
-        except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, GateStateStoreError, sqlite3.Error, ValueError) as exc:
+        except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, GateStateStoreError, sqlite3.Error, ValueError, OSError) as exc:
             LOGGER.warning("PR steward branch update skipped for %s#%d (%s)", slug, pr_number, type(exc).__name__)
         return "skipped", None
 
