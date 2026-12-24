@@ -102,6 +102,9 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
         rec_exp = _make_reconciler(gh, policy_yml="version: 2\npreset: solo\n")
         rec_exp._pinned_policy_repos.discard(REPO); rec_exp._policy_cached_at[REPO] = 0.0  # noqa: E702
         self.assertEqual((worker_api.make_verdict_callback(rec_exp)(_verdict("blocked", head_sha=SHA_B, findings=(FINDING_1,))), gh.comments), ({"pr_comment_synced": False}, []))
+        rec_br = _make_reconciler(gh, policy_yml="version: 2\npreset: solo\n")
+        rec_br._pinned_policy_repos.discard(REPO); rec_br._policy_cached_at[REPO] = rec_br._clock(); rec_br._policy_branches[REPO] = rec_br._branch_tag("old-main"); rec_br.client._record_repo_meta(REPO, {"default_branch": "main", "private": False})  # noqa: E702
+        self.assertEqual((worker_api.make_verdict_callback(rec_br)(_verdict("blocked", head_sha=SHA_B, findings=(FINDING_1,))), gh.comments), ({"pr_comment_synced": False}, []))
         self.assertEqual((worker_api.sync_blocked_findings_pr_comment(rec_reg, _verdict("blocked", findings=(FINDING_1,)), include_structured_findings=True), worker_api.sync_blocked_findings_pr_comment(rec_reg, _verdict("blocked", findings=(FINDING_1,)), include_structured_findings="false")), (False, False))  # type: ignore[arg-type]
         rec_rev = _make_reconciler(gh, policy_yml="version: 2\npreset: solo\n")
         orig_ls = rec_rev.client.list_issue_comments
@@ -200,7 +203,7 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
             jw = store_w.claim_job("w1", ["codex"]); assert jw is not None  # noqa: E702
             rw = json.dumps({"lease_token": jw["lease_token"], "worker_id": "w1", "repo": REPO, "pr_number": 31, "head_sha": SHA_A, "lane": "codex", "verdict": "blocked", "digest": DIGEST, "summary": "Blocked with findings", "findings": [FINDING_1]}).encode()
             stw, resw = worker_api.handle_audit_verdict([compute_webhook_signature(rw, WORKER_TOKEN)], rw, reconciler=rec_401, audit_verdict_secret="", worker_token=WORKER_TOKEN, state_store=store_w, trusted_lanes=("codex",), audit_dispatch_ledger=None, on_audit_verdict=_wrapped_cb)
-            self.assertEqual((stw, resw["ok"], wrapped_called[0]), (202, True, True))
+            self.assertEqual((stw, resw["ok"], resw["pr_comment_sync_scheduled"], wrapped_called[0]), (202, True, True, True))
 
     def test_marker_truncation_escaping_and_client_patch_ownership_boundary(self) -> None:
         for bad_lane in ("", "Codex", "../x", "a/b", "-bad"): self.assertRaises(ValueError, worker_api.blocked_findings_comment_marker, bad_lane)  # noqa: E701

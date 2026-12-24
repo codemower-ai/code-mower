@@ -31,6 +31,7 @@ _COMMENT_SYNC_LOCKS: dict[tuple[str, int, str], list[Any]] = {}
 _COMMENT_SYNC_LATEST: OrderedDict[tuple[str, int, str, str], int] = OrderedDict()
 _COMMENT_SYNC_SEQ = 0
 _COMMENT_SYNC_SLOTS = threading.Semaphore(8)
+_DEFER_PR_COMMENT_SYNC = threading.local()
 
 def _next_comment_sync_seq(repo: str, pr_number: int, head_sha: str, lane: str) -> int:
     global _COMMENT_SYNC_SEQ
@@ -221,11 +222,23 @@ def _include_structured_findings_enabled(reconciler: Reconciler, repo: str, expl
         and callable(is_expired := getattr(reconciler, "_is_auto_read_expired", None))
     ):
         lock = getattr(reconciler, "_policy_lock", None)
+        branches = getattr(reconciler, "_policy_branches", None)
+        branch_tag = getattr(reconciler, "_branch_tag", None)
+        known_meta = getattr(getattr(reconciler, "client", None), "_known_repo_meta", None)
+        cur_branch = known_meta(slug)[0] if callable(known_meta) else None
+        def _is_stale_auto_read() -> bool:
+            if slug in pinned:
+                return False
+            if is_expired(cached_at.get(slug)):
+                return True
+            if isinstance(branches, Mapping) and callable(branch_tag):
+                return not cur_branch or branches.get(slug) != branch_tag(cur_branch)
+            return False
         if lock is not None:
-            with lock: expired = slug not in pinned and is_expired(cached_at.get(slug))  # noqa: E701
+            with lock: stale = _is_stale_auto_read()  # noqa: E701
         else:
-            expired = slug not in pinned and is_expired(cached_at.get(slug))
-        if expired:
+            stale = _is_stale_auto_read()
+        if stale:
             return False
     if type(direct := getattr(repo_policy, "include_structured_findings", None)) is bool:
         return direct
@@ -276,7 +289,7 @@ def sync_blocked_findings_pr_comment(
                 if not callable(update_fn := getattr(client, "update_managed_issue_comment", None)):
                     _LOGGER.warning("Blocked findings PR comment mirror skipped for %s#%d lane=%s verdict=%s (missing_update_callback)", verdict.repo, verdict.pr_number, verdict.lane, verdict.verdict)
                     return False
-                can_write = lambda: (not _is_superseded_comment_sync(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane, seq)) and _include_structured_findings_enabled(reconciler, verdict.repo, include_structured_findings) and _is_current_pr_head(reconciler, verdict)  # noqa: E731
+                can_write = lambda: _is_current_pr_head(reconciler, verdict) and (not _is_superseded_comment_sync(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane, seq)) and _include_structured_findings_enabled(reconciler, verdict.repo, include_structured_findings)  # noqa: E731
                 update_fn(verdict.repo, comment_id, body, halt_on_forbidden=False, allow_retry=True, allow_rate_limit_retry=False, before_patch=can_write) if is_gh else update_fn(verdict.repo, comment_id, body)
                 return True
             if not callable(post_fn := getattr(client, "post_managed_issue_comment", None)):
@@ -290,7 +303,7 @@ def sync_blocked_findings_pr_comment(
         return False
 
 def make_verdict_callback(reconciler: Reconciler, *, include_structured_findings: bool | None = None) -> Callable[[AuditVerdictPayload], dict[str, Any]]:
-    def _publish_check_run(verdict: AuditVerdictPayload) -> dict[str, Any]:
+    def _on_verdict(verdict: AuditVerdictPayload) -> dict[str, Any]:
         if not _can_publish_verdict(reconciler, verdict.repo):
             if reconciler.client.profile.name == "shadow" or reconciler.repo_publish_mode(verdict.repo) != "active" or reconciler._effective_publish_context(verdict.repo, reconciler.publish_context_for_repo(verdict.repo), reconciler.get_repo_policy(verdict.repo)) != "code-mower/gate": raise _ShadowModeBlockedError("shadow_mode_blocked")  # noqa: E701
             raise RuntimeError("audit check-run publication requires active_pr_ops with allow_checks_write and trusted app_slug")
@@ -301,14 +314,10 @@ def make_verdict_callback(reconciler: Reconciler, *, include_structured_findings
         reconciler.invalidate_poll_freshness(verdict.repo, verdict.pr_number)
         try: reconciler.dispatcher.dispatch(ReconciliationTask.create(repo=verdict.repo, pr_number=verdict.pr_number, head_sha=verdict.head_sha, source="webhook", lane=verdict.lane, action="audit_verdict"))  # noqa: E701
         except Exception: pass  # noqa: E701
-        return payload
-    def _on_verdict(verdict: AuditVerdictPayload) -> dict[str, Any]:
-        payload = _publish_check_run(verdict)
+        if isinstance(pending := getattr(_DEFER_PR_COMMENT_SYNC, "pending", None), list):
+            pending.append((reconciler, verdict, payload, include_structured_findings))
+            return {"pr_comment_synced": False}
         return {"pr_comment_synced": sync_blocked_findings_pr_comment(reconciler, verdict, check_run_payload=payload, include_structured_findings=include_structured_findings)}
-    _on_verdict._publish_check_run = _publish_check_run  # type: ignore[attr-defined]
-    _on_verdict._sync_pr_comment = lambda v, pl, seq=None: sync_blocked_findings_pr_comment(reconciler, v, check_run_payload=pl, include_structured_findings=include_structured_findings, sync_seq=seq)  # type: ignore[attr-defined]
-    _on_verdict._include_structured_findings = include_structured_findings  # type: ignore[attr-defined]
-    _on_verdict._deferred_owner = _on_verdict  # type: ignore[attr-defined]
     return _on_verdict
 def wire_state_store(reconciler: Reconciler, state_store: GateStateStore, on_audit_verdict: Callable[[AuditVerdictPayload], Any] | None, *, enable_dispatch: bool = True, trusted_lanes: Sequence[str] | None = None) -> Callable[[AuditVerdictPayload], Any]:
     if reconciler.state_store is None: reconciler.attach_state_store(state_store)  # noqa: E701
@@ -420,25 +429,24 @@ def handle_audit_verdict(sig_headers: Sequence[str], raw_body: bytes, *, reconci
             if not (rsv := state_store.reserve_lease_for_completion(lease_token, worker_id, expected_key=ekey))["ok"]: return _lease_409(rsv)  # noqa: E701
         except (GateStateStoreValidationError, ValueError, TypeError, RepositoryNotAllowedError, RecursionError): return 400, {"error": "invalid_audit_verdict"}  # noqa: E701
         except _STORE_ERRORS: return _STORE_503  # noqa: E701
-        cb = on_audit_verdict or make_verdict_callback(reconciler)
-        defer_publish = getattr(cb, "_publish_check_run", None)
-        defer_sync = getattr(cb, "_sync_pr_comment", None)
-        use_deferred = getattr(cb, "_deferred_owner", None) is cb and callable(defer_publish) and callable(defer_sync)
-        try:
-            if use_deferred:
-                published_payload, cb_res = defer_publish(verdict), None
-            else:
-                published_payload, cb_res = None, cb(verdict)
+        cb, prev_pending, deferred = (on_audit_verdict or make_verdict_callback(reconciler)), getattr(_DEFER_PR_COMMENT_SYNC, "pending", None), []
+        _DEFER_PR_COMMENT_SYNC.pending = deferred
+        try: cb_res = cb(verdict)  # noqa: E701
         except _ShadowModeBlockedError: return (409, {"ok": False, "status": "superseded", "reason": "shadow_mode_blocked"}) if _release(state_store, lease_token, worker_id, "shadow_mode_blocked") else _STORE_503  # noqa: E701
         except _PrePublishLookupError: return (503, {"error": "audit_verdict_handler_failed", "retryable": True}) if _release(state_store, lease_token, worker_id) else _STORE_503  # noqa: E701
         except Exception: return 503, {"error": "audit_verdict_handler_failed", "retryable": False}  # noqa: E701
+        finally: _DEFER_PR_COMMENT_SYNC.pending = prev_pending  # noqa: E701
         try: res = state_store.complete_job(lease_token, worker_id, verdict=verdict.verdict, digest=verdict.digest, summary=verdict.summary, findings_count=verdict.findings_count if verdict.findings_count is not None else len(verdict.findings or ()), expected_key=ekey, from_publishing=True)  # noqa: E701
         except (GateStateStoreValidationError, ValueError): return 400, {"error": "invalid_audit_verdict"}  # noqa: E701
         except _STORE_ERRORS: return _STORE_503  # noqa: E701
         if not res["ok"]:
             return _lease_409(res)
-        if use_deferred and published_payload is not None:
-            scheduled = _include_structured_findings_enabled(reconciler, verdict.repo, getattr(cb, "_include_structured_findings", None)) and _schedule_pr_comment_sync(defer_sync, verdict, published_payload)
+        if deferred:
+            scheduled = any(
+                _include_structured_findings_enabled(d_rec, d_v.repo, d_inc)
+                and _schedule_pr_comment_sync(lambda v, pl, seq, _r=d_rec, _i=d_inc: sync_blocked_findings_pr_comment(_r, v, check_run_payload=pl, include_structured_findings=_i, sync_seq=seq), d_v, d_pl)
+                for d_rec, d_v, d_pl, d_inc in deferred
+            )
             return 202, {"ok": True, "status": res["status"], "lane": verdict.lane, "verdict": verdict.verdict, "head_sha": verdict.head_sha, "pr_comment_synced": False, "pr_comment_sync_scheduled": scheduled}
         pr_comment_synced = bool(cb_res.get("pr_comment_synced", False)) if isinstance(cb_res, Mapping) else False
         return 202, {"ok": True, "status": res["status"], "lane": verdict.lane, "verdict": verdict.verdict, "head_sha": verdict.head_sha, "pr_comment_synced": pr_comment_synced}
