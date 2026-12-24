@@ -13,11 +13,11 @@ Code Mower requires Python 3.12 or newer (and Git 2.41 or newer for local
 `preflight` and `replay` committed-attribute isolation). Use one install path per machine or
 agent, then verify the installed command before touching a repository.
 
-After installation, `code-mower init --interactive` lets you choose the initial
-participants with Claude Code and Codex preselected. Agents and scripts can
-use `code-mower init --with claude,codex,devin`. Both preview the configuration;
-add `--apply` to write reviewable setup files. See
-[Participants And Sessions](sessions.md) for the complete selection flow.
+After installation, `code-mower init --preset team` previews a zero-workflow
+`.code-mower/policy.yml` with Claude Code and Codex enabled (use `--preset solo`
+or `--preset regulated` to adjust strictness; add `--apply` to write the file).
+Pass additional session participants to `code-mower session start --with ...`.
+See [Participants And Sessions](sessions.md) for the complete selection flow.
 
 ## Choose An Install Path
 
@@ -370,14 +370,14 @@ doctor posture, Board URL, and owner-only setup needs in the same shape.
 
 After install, choose the path that matches the repository.
 
-**Cloud-first (v2.0).** Follow the [zero-workflow onboarding guide](v2-zero-workflow-onboarding.md)
+**Pure Cloud Gate (`v3.0.0`).** Follow the [zero-workflow onboarding guide](v2-zero-workflow-onboarding.md)
 to install the Hosted GitHub App and connect independent reviewers. Preview
 the team policy, then review it before using `--apply` to write
 `.code-mower/policy.yml`.
 
 ```bash
-code-mower init --v2 --preset team
-code-mower init --v2 --preset team --apply
+code-mower init --preset team
+code-mower init --preset team --apply
 code-mower policy validate
 code-mower smoke
 ```
@@ -385,16 +385,27 @@ code-mower smoke
 The smoke test runs offline by default. Follow the guide to verify the live
 gate and set up branch protection in two stages.
 
-**Legacy manual workflows.** Start with the manual reviewer gate and check
-the repository's adoption status.
+**Diagnostics & local Board.** If you staged `.code-mower/policy.yml` under
+`.code-mower.generated/`, validate the staged file first with
+`code-mower policy validate --config .code-mower.generated/.code-mower/policy.yml`.
+Once `.code-mower/policy.yml` is installed at the repository root, verify
+repository policy, local runtime readiness, lane status, and the optional local
+Board:
 
 ```bash
-code-mower init --easy
-code-mower doctor --adoption --repo OWNER/REPO --concise
-code-mower doctor --adoption --repo OWNER/REPO --json
+code-mower policy validate
+code-mower doctor --concise
 code-mower lanes status --repo OWNER/REPO
 code-mower board serve --repo OWNER/REPO
 ```
+
+After binding branch protection to your Cloud Gate App, run
+`code-mower doctor --fleet --fleet-repos OWNER/REPO --cloud-gate-url https://YOUR_GATE_HOST --gate-app-slug YOUR_APP_SLUG`
+for end-to-end fleet verification. For legacy `code-mower.yml` repositories
+still migrating to zero-workflow policy, lead with
+`code-mower doctor --adoption --repo OWNER/REPO --concise` (or
+`code-mower doctor --adoption --repo OWNER/REPO --json` for complete
+machine-readable output).
 
 Read `--concise` first: every check still runs, and the posture-scoped summary
 leads with active failures and owner actions and counts the remaining warnings
@@ -500,12 +511,10 @@ reviewer gate is working.
 Five boundaries survive install, upgrade, and reinstall. Adoption feedback keeps
 returning to them, so they are stated here rather than only in the reference:
 
-- **`init --easy` previews and changes nothing.** `--apply` writes a reviewable
-  generated tree under `.code-mower.generated/`; it does not copy files into
-  your repository, start a provider, enable auto-merge, or upload anything. In a
-  checkout with no `code-mower.yml`, init falls back to the packaged starter
-  configuration and says so (`Config source: packaged starter ...`), rather than
-  failing.
+- **`code-mower init` previews and changes nothing.** `--apply` writes
+  `.code-mower/policy.yml` (or stages it under `--output-dir .code-mower.generated`
+  for review); it does not start a provider, enable auto-merge, or upload
+  anything.
 - **A session lease is local, explicit, and releasable.** An eligible
   `code-mower session start` takes a mutating single-orchestrator lease with a
   12-hour default. `code-mower session show --current` and `code-mower session

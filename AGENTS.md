@@ -6,9 +6,9 @@ documentation maintenance, privacy rules, and safe GitHub message handling.
 ## Agent builder provenance and cross-vendor review
 
 - Every agent-authored commit must end with this commit trailer, separated from
-  the preceding message by a blank line (substituting your active vendor from
-  `builder_identity.trailers` in `code-mower.yml`: `antigravity`, `claude`,
-  `codex`, `cursor`, `devin`, `grok-bot`, `grok-build`, or `muse`):
+  the preceding message by a blank line (substituting your active vendor token:
+  `antigravity`, `claude`, `codex`, `cursor`, `devin`, `grok-bot`,
+  `grok-build`, or `muse`):
 
   ```text
   CODE_MOWER_BUILDER:<vendor>
@@ -36,7 +36,8 @@ documentation maintenance, privacy rules, and safe GitHub message handling.
 - Keep each PR single-vendor: do not mix commits from multiple builder vendors
   on the same PR branch, because `code-mower/gate` excludes every contributing
   vendor from merge-authority review (for example, mixing Claude and Codex on
-  one PR leaves no eligible merge-authority audit lane in `code-mower.yml`).
+  one PR leaves no eligible merge-authority audit lane in
+  `.code-mower/policy.yml`).
 - Commit the intended changes (with your `CODE_MOWER_BUILDER:<vendor>` trailer),
   then run local preflight from the repository checkout before every push,
   including fix-round pushes. Always pass `--builder` explicitly matching your
@@ -59,9 +60,10 @@ documentation maintenance, privacy rules, and safe GitHub message handling.
   (including `scripts/privacy_scan.py`, `ruff`, `unittest`, and `docs_lifecycle`
   when modifying docs).
 
-## Generated setup
+## Policy and workflows
 
-Follow [the upgrade guide](docs/upgrade-existing-repo.md) when refreshing
-workflows. Stage generated output separately, review differences, and retain
-repository-specific support paths, enabled builders, and token boundaries.
-Run `actionlint` on regenerated workflows before proposing a PR.
+Repository merge-gate policy lives in `.code-mower/policy.yml` (zero-workflow
+Cloud Gate). Validate edits with `code-mower policy validate`, and run
+`actionlint` on any modified `.github/workflows/*.yml` file before proposing a
+PR. For legacy repositories migrating off copied workflows, follow
+[the upgrade guide](docs/upgrade-existing-repo.md).

@@ -14,44 +14,30 @@ the historical `v1.4.0` artifacts remain unchanged.
 
 ## Choose During Setup
 
-After installing Code Mower, run this in the repository:
+After installing Code Mower, preview and write `.code-mower/policy.yml` in the
+repository:
 
 ```bash
-code-mower init --interactive
+code-mower init --preset team
+code-mower init --preset team --apply
 ```
 
-The terminal shows checkboxes with Claude and Codex selected. Type a number to
-toggle a participant, Enter to preview the configuration, or `q` to cancel.
-For example, toggle `3` to add Devin. To choose and write the reviewable setup
-in one pass, use `code-mower init --interactive --apply`.
+The generated `.code-mower/policy.yml` enables `codex` and `claude` review
+lanes by default (`solo`, `team`, and `regulated` presets are available). Add
+or adjust reviewer lanes directly in `.code-mower/policy.yml` and validate with
+`code-mower policy validate`.
 
-Agents and scripts use the same selection model without a terminal:
+Select session participants when starting a work session:
 
 ```bash
-code-mower init --with claude,codex,devin
-code-mower init --with claude,codex,devin --apply
+code-mower session start --repo OWNER/REPO --with claude,codex,devin --host codex
 ```
 
-The generated `.code-mower.generated/code-mower.yml` contains the selected
-reviewer profile and `session_defaults.participants`. Review and install it
-with the generated support files following [the first-audit guide](try-in-10-minutes.md).
-Later changes can start from your existing config:
-
-```bash
-code-mower init code-mower.yml --interactive --apply
-code-mower next-steps --config .code-mower.generated/code-mower.yml
-```
-
-Participant selection configures review lanes and remembers session defaults.
-Builder automation is enabled separately with the existing `init --builders`
-flow after the first review works. Existing lane definitions and their promotion
-flags are retained. The selected profile's active reviewer list changes to match
-your selection: the preview explicitly lists removed reviewers and flags any
-that currently have merge authority. Review those removals before installing the
-generated files, since they change which reviewers the generated gate requires.
-When editing interactively, known reviewers already active in the profile are
-preselected alongside saved participants. Custom lanes absent from the picker
-are still reported if the selection would remove them.
+Review `.code-mower/policy.yml` before committing it following
+[the first-audit guide](try-in-10-minutes.md). Selecting a participant in a
+session brief records participation and handoff expectations without granting
+reviewer merge authority — merge authority is controlled solely by repository
+policy.
 
 ## Start From Any Agent
 

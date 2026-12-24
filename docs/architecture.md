@@ -168,7 +168,7 @@ upload. See [Cloud Data Contract](cloud-data-contract.md).
 
 ```mermaid
 flowchart TD
-  A["Install pinned package"] --> B["Preview init --easy"]
+  A["Install pinned package"] --> B["Preview init --preset team"]
   B --> C["Generate reviewable setup"]
   C --> D["doctor --adoption"]
   D --> E["Open setup PR"]

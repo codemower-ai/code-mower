@@ -97,7 +97,7 @@ Keep changes focused. Prefer small PRs that improve one of:
 - provider setup clarity;
 - calibration evidence quality;
 - privacy/security guardrails;
-- package migration from repo-local mirrors; or
+- zero-workflow onboarding, Cloud Gate reliability, and fleet upgrades; or
 - reviewer value reporting.
 
 Markdown bodies are data, not shell syntax. Use `--body-file`, stdin, or API

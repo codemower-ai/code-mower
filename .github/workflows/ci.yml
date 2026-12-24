@@ -119,7 +119,6 @@ jobs:
             test_docs_lifecycle.py \
             test_documentation.py \
             test_documented_commands.py \
-            test_init_builders_cold_start.py \
             test_lane_delivery_contract.py \
             test_operator_contract_v1.py \
             test_release_contract.py \

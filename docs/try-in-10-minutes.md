@@ -9,12 +9,18 @@ setup behavior from drifting.
 1. Complete the install guide and verify `command -v code-mower` plus
    `code-mower --version`.
 2. Authenticate GitHub as described in the quickstart.
-3. Preview, generate, and review the default Claude + Codex setup:
+3. Preview, stage, and install the default Claude + Codex zero-workflow policy
+   on a clean repository (if `.code-mower/policy.yml` already exists, review
+   and merge differences manually rather than overwriting it):
 
    ```bash
-   code-mower init --easy
-   code-mower init --easy --apply --output-dir .code-mower.generated
-   code-mower doctor --adoption --repo OWNER/REPO --json --share-safe
+   code-mower init --preset team
+   code-mower init --preset team --apply --output-dir .code-mower.generated
+   mkdir -p .code-mower
+   cp -n .code-mower.generated/.code-mower/policy.yml .code-mower/policy.yml
+   code-mower policy validate
+   code-mower smoke
+   code-mower doctor --concise
    ```
 
 4. Open the setup pull request and request independent Claude and Codex audits
@@ -28,11 +34,11 @@ setup behavior from drifting.
    code-mower next-steps --repo OWNER/REPO --pr PR_NUMBER
    ```
 
-`init --easy` is a preview. `--apply` writes a generated tree for review; it
-does not copy files into the repository, launch providers, enable auto-merge,
-or upload data. Existing integrations should follow
-[Upgrade An Existing Repository](upgrade-existing-repo.md) before generating a
-new tree.
+`code-mower init` is a preview by default. `--apply` writes `.code-mower/policy.yml`
+under `--output-dir` for review; it does not copy files into the repository root,
+launch providers, enable auto-merge, or upload data. Existing integrations should
+follow [Upgrade An Existing Repository](upgrade-existing-repo.md) before migrating
+to zero-workflow policy.
 
 After the manual reviewer gate is useful, continue with
 [Build Loop In 30 Minutes](build-loop-in-30-minutes.md).
