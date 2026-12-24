@@ -786,6 +786,16 @@ def _shares_local_install(py_path: str, *, env: Mapping[str, str], base_home: Pa
     return bool(cli_tgts & {os.path.realpath(ln.strip()) for ln in (proc.stdout or "").splitlines() if ln.strip()}), None
 
 
+def _looks_like_worker_invocation(argv: Any) -> bool:
+    if not (isinstance(argv, list) and argv and all(isinstance(x, str) and x.strip() for x in argv)):
+        return False
+    if _is_worker_prog(argv) or "code_mower.worker" in argv:
+        return True
+    if any(Path(a).name == "code-mower" or a == "code_mower.cli" for a in argv) and "worker" in argv and "run" in argv:
+        return True
+    return any("code_mower.worker" in a or ("code-mower" in a and "worker" in a and "run" in a) for a in argv)
+
+
 def _check_local_worker_conflict(env: Mapping[str, str], *, check_launchd: bool, run: RunFn, probe_python: bool = False, check_runner_venv: bool = True) -> str | None:
     conflict_msg = "local worker LaunchAgent shares this CLI or shared runner Python installation; rerun with --skip-local and upgrade the worker via --worker-hosts or `code-mower worker self-update --apply` while drained"
     try:
@@ -815,8 +825,12 @@ def _check_local_worker_conflict(env: Mapping[str, str], *, check_launchd: bool,
                 )
             ):
                 return f"{'unreadable' if (pl_err or pl is None) else 'invalid'} local worker LaunchAgent plist ({cand}); rerun with --skip-local after inspecting local worker service"
-            if pl is not None and _is_worker_prog(eff_p):
-                shared, sh_err = _shares_local_install(str(eff_p[0]), env=env, base_home=base_home, pl_env=pl.get("EnvironmentVariables") if isinstance(pl.get("EnvironmentVariables"), Mapping) else None, run=run, probe_python=probe_python, check_runner_venv=check_runner_venv)
+            if pl is not None and _looks_like_worker_invocation(eff_p):
+                exe0 = str(eff_p[0])
+                can_check = os.path.isabs(exe0) and (_PY_NAME_RE.fullmatch(Path(exe0).name) is not None or (Path(exe0).name == "code-mower" and (Path(exe0).parent.parent / "pyvenv.cfg").is_file()))
+                if not can_check:
+                    return f"custom local worker LaunchAgent plist ({cand}) uses an alternate invocation that cannot be verified as isolated; rerun with --skip-local after inspecting local worker service"
+                shared, sh_err = _shares_local_install(exe0, env=env, base_home=base_home, pl_env=pl.get("EnvironmentVariables") if isinstance(pl.get("EnvironmentVariables"), Mapping) else None, run=run, probe_python=probe_python, check_runner_venv=check_runner_venv)
                 if shared:
                     return sh_err or conflict_msg
     if check_launchd and sys.platform == "darwin":
@@ -931,7 +945,7 @@ def run_worker_self_update(*, version: str | None = None, host: str | None = Non
                 dom = svc_st.get("launchd_domain")
                 lp = _run_cmd(["launchctl", "print", f"{dom}/{LAUNCHAGENT_LABEL}"], run=runner) if isinstance(dom, str) else None
                 lp_out = lp.stdout or "" if (lp is not None and lp.returncode == 0) else ""
-                ma, mp_exe, mp_pid, me = (_LAUNCHD_ARGS_RE.search(lp_out), re.search(r"^\s*program\s*=\s*(\S.*)", lp_out, re.MULTILINE), _PID_RE.search(lp_out), re.search(r"environment\s*=\s*\{([^}]*)\}", lp_out, re.S))
+                ma, mp_exe, mp_pid, me = (_LAUNCHD_ARGS_RE.search(lp_out), re.search(r"^\s*program\s*=\s*(\S.*)", lp_out, re.MULTILINE), _PID_RE.search(lp_out), re.search(r"^\s*environment\s*=\s*\{([^}]*)\}", lp_out, re.MULTILINE | re.S))
                 pl_ev = {k: str(v) for k, v in raw_ev.items() if isinstance(k, str) and isinstance(v, str)} if isinstance(raw_ev := pl_dict.get("EnvironmentVariables"), Mapping) else {}
                 ld_ev = {m.group(1).strip(): m.group(2).strip() for ln in me.group(1).splitlines() if (m := re.match(r"^\s*([^=\s]+)\s*=>\s*(.*)$", ln))} if me else {}
                 env_ok = (not pl_ev if me is None else all(ld_ev.get(k) == pl_ev.get(k) for k in ({*pl_ev} | {k for k in ld_ev if k.upper().startswith(("PYTHON", "CODE_MOWER_"))})))
