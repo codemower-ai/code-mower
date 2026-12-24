@@ -567,6 +567,8 @@ def _auth_main(argv: list[str]) -> int:
 
 
 def _init_v2(args: argparse.Namespace) -> None:
+    from dataclasses import replace
+
     from code_mower import onboarding_v2, upgrade
 
     if args.apply and args.dry_run:
@@ -578,18 +580,35 @@ def _init_v2(args: argparse.Namespace) -> None:
         output=sys.stderr,
         is_interactive=False if args.json else None,
     )
-    plan = onboarding_v2.build_zero_guesswork_plan(env, preset=preset, workflow_mode="zero_workflow")
-    mode = "apply" if args.apply else "dry-run"
-    workflows = [path for path, _ in plan.workflows_to_write]
-    written: list[str] = []
-    if args.apply:
-        raw_target = repo_root if args.output_dir is None else Path(args.output_dir).expanduser()
+    target = repo_root
+    if args.output_dir is not None:
+        raw_target = Path(args.output_dir).expanduser()
         if raw_target.is_symlink() or (
             not raw_target.is_absolute() and any(p.is_symlink() for p in raw_target.parents)
         ):
             raise ValueError(f"refusing symlink at output directory: {raw_target}")
         target = raw_target.resolve()
+    plan_env = (
+        replace(
+            env,
+            has_security_md=onboarding_v2._has_security_md(target),
+            has_root_security_policy=onboarding_v2._has_root_security_policy(target),
+        )
+        if target != repo_root
+        else env
+    )
+    include_security_md = not getattr(args, "no_security_md", False)
+    plan = onboarding_v2.build_zero_guesswork_plan(
+        plan_env, preset=preset, workflow_mode="zero_workflow", include_security_md=include_security_md,
+    )
+    mode = "apply" if args.apply else "dry-run"
+    workflows = [path for path, _ in plan.workflows_to_write]
+    security_md_status = plan.security_md_status
+    written: list[str] = []
+    if args.apply:
         files = [(plan.policy_path, plan.policy_yml), *plan.workflows_to_write]
+        if security_md_status == "planned":
+            files.append((plan.security_md_path, plan.security_md_content))
         created_dirs: list[Path] = []
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         try:
@@ -613,7 +632,12 @@ def _init_v2(args: argparse.Namespace) -> None:
                     created_dirs.append(parent)
                 fd = os.open(dest, flags, 0o644)
                 written.append(path)
-                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                try:
+                    stream = os.fdopen(fd, "w", encoding="utf-8")
+                except BaseException:
+                    os.close(fd)
+                    raise
+                with stream:
                     stream.write(content)
         except BaseException as exc:
             for path in reversed(written):
@@ -625,6 +649,8 @@ def _init_v2(args: argparse.Namespace) -> None:
             if isinstance(exc, upgrade.UpgradeError):
                 raise ConfigError(str(exc)) from exc
             raise
+        if plan.security_md_path in written:
+            security_md_status = "written"
     if args.json:
         print(
             json.dumps(
@@ -632,6 +658,7 @@ def _init_v2(args: argparse.Namespace) -> None:
                     **plan.to_dict(),
                     "schema": "code_mower.initV2.v1",
                     "mode": mode,
+                    "security_md_status": security_md_status,
                     "workflows_to_write": workflows,
                     "written_files": written,
                     "environment": env.to_dict(),
@@ -644,6 +671,17 @@ def _init_v2(args: argparse.Namespace) -> None:
     print(f"{'Wrote' if args.apply else 'Preview'} {plan.policy_path} ({len(plan.policy_yml.splitlines())} lines)")
     if not args.apply:
         print(plan.policy_yml.rstrip())
+    if security_md_status == "written":
+        print(f"Wrote {plan.security_md_path} ({len(plan.security_md_content.splitlines())} lines)")
+    elif security_md_status == "planned":
+        print(
+            f"Preview {plan.security_md_path} "
+            f"({len(plan.security_md_content.splitlines())} lines, {len(plan.security_md_content.encode('utf-8'))} bytes)"
+        )
+    elif security_md_status == "exists":
+        print(f"Preserved existing {plan.security_md_path} (not overwritten)")
+    else:
+        print(f"Skipped {plan.security_md_path} (--no-security-md)")
     print(f"Workflows to write ({len(workflows)}):", *workflows)
     print(f"Workflows to prune manually ({len(plan.workflows_to_prune)}):", *plan.workflows_to_prune)
     for index, step in enumerate(plan.next_steps, 1):
@@ -670,8 +708,17 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="choose a policy preset (default: team)",
     )
-    parser.add_argument("--dry-run", action="store_true", help="preview .code-mower/policy.yml without writing files")
-    parser.add_argument("--apply", action="store_true", help="write .code-mower/policy.yml")
+    parser.add_argument(
+        "--dry-run", action="store_true", help="preview .code-mower/policy.yml and docs/SECURITY.md without writing files",
+    )
+    parser.add_argument(
+        "--apply", action="store_true", help="write .code-mower/policy.yml and docs/SECURITY.md (when absent)",
+    )
+    parser.add_argument(
+        "--no-security-md",
+        action="store_true",
+        help="skip scaffolding docs/SECURITY.md threat model template",
+    )
     parser.add_argument(
         "--output-dir",
         default=None,

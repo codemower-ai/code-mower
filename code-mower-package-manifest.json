@@ -2394,6 +2394,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/security_templates.py",
+      "target": "src/code_mower/security_templates.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/seeded_corpus_controls.py",
       "target": "src/code_mower/seeded_corpus_controls.py"
     },
