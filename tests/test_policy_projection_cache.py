@@ -4,7 +4,7 @@ from __future__ import annotations
 import unittest
 from unittest import mock
 
-from code_mower.github_app import GATE_STATUS_CONTEXT, Reconciler, policy_parity, worker_api
+from code_mower.github_app import GATE_STATUS_CONTEXT, GitHubAPIError, Reconciler, policy_parity, worker_api
 from code_mower.github_app.state_store import GateStateStore, GateStateStoreError
 from tests.test_github_app import WEBHOOK_HMAC_FIXTURE
 from tests.test_github_app_policy_auto_read import BLOB_1, POLICY_V1, POLICY_V2_A, REPO, _AutoReadServer, _make_client
@@ -162,15 +162,31 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
                 self.assertIsNone(rec_br._load_policy_from_store_locked(REPO, fail_closed=True, default_branch="release", repo_private=True))
             self.assertEqual((store.get_repo_policy(REPO), REPO in rec_br._repo_policies), (None, False))
 
-            # _effective_publish_context rechecks SQLite before using an in-memory stale fallback (picks up concurrent v2 actions row).
+            # _effective_publish_context rechecks SQLite before using an in-memory stale fallback (picks up concurrent v2 actions row,
+            # and reconciles transient snapshot errors against fresh SQLite publisher policy rather than pre-snapshot cached_policy).
             store.upsert_repo_policy(REPO, docs_proj, updated_by=f"github_api_auto_read:v1:{tag}", now=server.clock())
             rec_db = Reconciler(cli_on, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=300.0)
-            self.assertEqual(rec_db.get_repo_policy(REPO).gate_publisher, "cloud_app")
+            stale_cloud_pol = rec_db.get_repo_policy(REPO)
+            self.assertEqual(stale_cloud_pol.gate_publisher, "cloud_app")
             store.upsert_repo_policy(REPO, gha_proj, updated_by=cur_actor, now=server.clock())
-            self.assertIsNone(rec_db._effective_publish_context(REPO, GATE_STATUS_CONTEXT, policy_parity.RepoPolicy(policy_error="repo_policy_read_forbidden")))
+            self.assertEqual((rec_db._effective_publish_context(REPO, GATE_STATUS_CONTEXT, stale_cloud_pol), rec_db._effective_publish_context(REPO, GATE_STATUS_CONTEXT, policy_parity.RepoPolicy(policy_error="repo_policy_read_forbidden"))), (None, None))
+
+            store.upsert_repo_policy(REPO, docs_proj, updated_by=f"github_api_auto_read:v1:{tag}", now=server.clock())
+            rec_err = Reconciler(cli_on, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=300.0)
+            def _fail_snapshot(*_a: object, **_kw: object) -> None:
+                store.upsert_repo_policy(REPO, gha_proj, updated_by=cur_actor, now=server.clock())
+                raise GitHubAPIError(500, "GET", "/snapshot", "transient")
+            pr_payload = {"state": "open", "head": {"sha": "a" * 40}, "base": {"repo": {"id": 1, "default_branch": "main", "private": True}}}
+            with (
+                mock.patch.object(cli_on, "get_pull_request", return_value=pr_payload),
+                mock.patch.object(rec_err, "_build_snapshot", side_effect=_fail_snapshot),
+                mock.patch.object(cli_on, "publish_commit_status_idempotent") as pub_mock,
+            ):
+                err_res = rec_err.reconcile_pr(REPO, 7)
+            self.assertEqual((err_res.status, err_res.publish_result, pub_mock.call_count), ("error", None, 0))
 
             # Transient SQLite write failure after a successful refresh preserves in-memory freshness metadata
-            # when unpinned, but honors a concurrent operator pin instead of overwriting memory.
+            # when unpinned, honors a concurrent newer v2 auto-read row, and honors a concurrent operator pin.
             store.upsert_repo_policy(REPO, gha_proj, updated_by=f"github_api_auto_read:v1:{tag}", now=server.clock())
             rec_wr = Reconciler(cli_on, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock, state_store=store, trusted_audit_app_slugs=("code-mower-app",), policy_auto_read_ttl_seconds=300.0)
             self.assertEqual(rec_wr.get_repo_policy(REPO).gate_publisher, "actions")
@@ -179,9 +195,19 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
             assert fresh_mem is not None
             self.assertEqual((fresh_mem.gate_publisher, REPO in rec_wr._policy_cached_at, REPO in rec_wr._stale_version_policy_repos, worker_api._include_structured_findings_enabled(rec_wr, REPO, None)), ("cloud_app", True, False, True))
 
+            store.upsert_repo_policy(REPO, docs_proj, updated_by=f"github_api_auto_read:v1:{tag}", now=server.clock())
+            rec_v2_wr = Reconciler(cli_on, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=300.0)
+            orig_upsert = store.upsert_repo_policy
+            def _v2_then_fail(*_a: object, **_kw: object) -> None:
+                orig_upsert(REPO, gha_proj, updated_by=cur_actor, now=server.clock() + 5.0)
+                raise GateStateStoreError("busy")
+            with mock.patch.object(store, "upsert_repo_policy", side_effect=_v2_then_fail):
+                v2_res = rec_v2_wr._resolve_repo_policy(REPO, default_branch="main", repo_private=True)
+            assert v2_res is not None
+            self.assertEqual((v2_res.gate_publisher, REPO in rec_v2_wr._pinned_policy_repos), ("actions", False))
+
             store.upsert_repo_policy(REPO, gha_proj, updated_by=f"github_api_auto_read:v1:{tag}", now=server.clock())
             rec_pin_wr = Reconciler(cli_on, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=300.0)
-            orig_upsert = store.upsert_repo_policy
             def _pin_then_fail(*_a: object, **_kw: object) -> None:
                 orig_upsert(REPO, gha_proj, updated_by="operator", now=server.clock())
                 raise GateStateStoreError("busy")
@@ -189,6 +215,16 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
                 pin_res = rec_pin_wr._resolve_repo_policy(REPO, default_branch="main", repo_private=True)
             assert pin_res is not None
             self.assertEqual((pin_res.gate_publisher, REPO in rec_pin_wr._pinned_policy_repos), ("actions", True))
+
+            # If both SQLite write and reread fail after fetching an actions policy, keep the actions restriction in fallback memory.
+            server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_GHA_PUBLISHER, sha=BLOB_1)
+            store.upsert_repo_policy(REPO, docs_proj, updated_by=f"github_api_auto_read:v1:{tag}", now=server.clock())
+            rec_rw = Reconciler(cli_on, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=300.0)
+            v1_row = store.get_repo_policy(REPO)
+            with mock.patch.object(store, "upsert_repo_policy", side_effect=GateStateStoreError("busy")), mock.patch.object(store, "get_repo_policy", side_effect=[v1_row, GateStateStoreError("busy"), GateStateStoreError("busy")]):
+                rw_res = rec_rw._resolve_repo_policy(REPO, default_branch="main", repo_private=True)
+                self.assertEqual((rw_res.policy_error, rw_res.gate_publisher, rec_rw._effective_publish_context(REPO, GATE_STATUS_CONTEXT, None)), (None, "actions", None))
+            server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_WITH_DOCS, sha=BLOB_1)
 
             # get_repo_policy with stale cached default_branch drops memory without deleting a shared SQLite row.
             rel_actor = f"github_api_auto_read:v{policy_parity.POLICY_PROJECTION_VERSION}:{Reconciler._branch_tag('release')}"
