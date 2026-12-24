@@ -213,6 +213,28 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
             allow_insecure_localhost=False, deadline=10.0, sleep=lambda _s: None, monotonic=lambda: 0.0,
         )
         self.assertEqual((is_lost, "cleared or replaced" in str(err_lost)), (True, True))
+        # Malformed snapshot before update never reports drain_lost=True; polling errors scrub bearer token.
+        m_clk = [0.0]
+        _, _, m_err, m_lost = worker_upgrade._verify_active_drain_and_baseline(
+            lambda *_a, **_kw: {"schema": "wrong.v1", "draining_workers": [], "workers": []}, GATE_URL, SECRET_TOKEN, wid="*",
+            target_worker_id="mac-1", target_version="3.2.0", explicit_version=False, drain_resp=d_resp,
+            allow_insecure_localhost=False, deadline=2.0, sleep=lambda s: m_clk.__setitem__(0, m_clk[0] + s), monotonic=lambda: m_clk[0],
+        )
+        self.assertEqual((m_lost, "invalid payload" in str(m_err)), (False, True))
+        e_clk = [0.0]
+        _, _, e_err, _ = worker_upgrade._verify_active_drain_and_baseline(
+            lambda *_a, **_kw: (_ for _ in ()).throw(worker_drain.WorkerDrainError(f"boom {SECRET_TOKEN}")), GATE_URL, SECRET_TOKEN, wid="*",
+            target_worker_id="mac-1", target_version="3.2.0", explicit_version=False, drain_resp=d_resp,
+            allow_insecure_localhost=False, deadline=2.0, sleep=lambda s: e_clk.__setitem__(0, e_clk[0] + s), monotonic=lambda: e_clk[0],
+        )
+        self.assertNotIn(SECRET_TOKEN, str(e_err))
+        r_eclk = [0.0]
+        _, _, re_err, _, _ = worker_upgrade._wait_draining_worker_ready(
+            lambda *_a, **_kw: (_ for _ in ()).throw(worker_drain.WorkerDrainError(f"boom {SECRET_TOKEN}")), GATE_URL, SECRET_TOKEN, wid="*",
+            old_wid="mac-1", new_wid="mac-1", target_version="3.2.0", drain_resp=d_resp, pre_upgrade_seen={"mac-1": 15.0},
+            allow_insecure_localhost=False, deadline=2.0, sleep=lambda s: r_eclk.__setitem__(0, r_eclk[0] + s), monotonic=lambda: r_eclk[0],
+        )
+        self.assertNotIn(SECRET_TOKEN, str(re_err))
         _, _, err_dg, lost_dg = worker_upgrade._verify_active_drain_and_baseline(
             lambda *_a, **_kw: _status_snap([_wrow("mac-1", "3.5.0", 15.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
             GATE_URL, SECRET_TOKEN, wid="*", target_worker_id="mac-1", target_version="3.2.0",

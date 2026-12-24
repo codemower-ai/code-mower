@@ -393,14 +393,14 @@ def _verify_active_drain_and_baseline(
             req_kw = {"timeout_seconds": min(worker_drain.DEFAULT_REQUEST_TIMEOUT_SECONDS, rem), "_deadline": deadline, "_monotonic": monotonic} if status_fn is worker_drain.fetch_worker_status else {}
             st = status_fn(cp_url, token, allow_insecure_localhost=allow_insecure_localhost, **req_kw)
         except (worker_drain.WorkerDrainError, ValueError, OSError, runners.RunnerError) as exc:
-            last_err = str(exc)
+            last_err = _scrub(str(exc), token)
         else:
             if float(monotonic()) > deadline:
                 return None, set(), last_err, False
-            markers = worker_drain._drain_markers(st.get("draining_workers")) if isinstance(st, Mapping) else None
-            if not isinstance(st, Mapping) or markers is None or not isinstance(st.get("workers"), list):
+            parsed_st = worker_drain._parse_status_snapshot(st) if isinstance(st, Mapping) else None
+            if parsed_st is None:
                 last_err = "control-plane /worker/status returned invalid payload before worker update"
-            elif wid not in markers or not worker_drain._marker_matches(markers[wid], drain_resp):
+            elif wid not in parsed_st[0] or not worker_drain._marker_matches(parsed_st[0][wid], drain_resp):
                 return None, set(), f"worker drain ({wid}) was cleared or replaced before worker update started", True
             else:
                 is_drained, remaining = worker_drain.is_target_drained(st, worker_id=wid)
@@ -465,7 +465,7 @@ def _wait_draining_worker_ready(
             req_kw = {"timeout_seconds": min(worker_drain.DEFAULT_REQUEST_TIMEOUT_SECONDS, rem), "_deadline": deadline, "_monotonic": monotonic} if status_fn is worker_drain.fetch_worker_status else {}
             st = status_fn(cp_url, token, allow_insecure_localhost=allow_insecure_localhost, **req_kw)
         except (worker_drain.WorkerDrainError, ValueError, OSError, runners.RunnerError) as exc:
-            confirmed_drain, last_err = False, str(exc)
+            confirmed_drain, last_err = False, _scrub(str(exc), token)
         else:
             if float(monotonic()) > deadline:
                 return None, max_old_seen, last_err, False, False
