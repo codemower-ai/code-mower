@@ -92,6 +92,11 @@ class PrStewardCiCommentsTests(unittest.TestCase):
             srv.commit_messages[22] = "feat: x\n\nCODE_MOWER_BUILDER:codex"
             rec.reconcile_pr(REPO, 22)
             self.assertEqual((len(srv.posted_comments), "@cursor" in srv.posted_comments[-1][1]), (4, False))
+            # Label-free PR still resolves @mention via commit-trailer lineage.
+            srv.setup_pr(24, head_sha=SHA_A, labels=(), checks=FAIL_A)
+            srv.commit_messages[24] = "feat: y\n\nCODE_MOWER_BUILDER:cursor"
+            rec.reconcile_pr(REPO, 24)
+            self.assertEqual((len(srv.posted_comments), "@cursor" in srv.posted_comments[-1][1]), (5, True))
 
     def test_fail_closed_drift_claims_deleted_recovery_and_housekeeping(self) -> None:
         srv = _StewardCommentServer()
@@ -148,12 +153,12 @@ class PrStewardCiCommentsTests(unittest.TestCase):
             rec._reconcile_pr_steward_ci_comments(_snap(26, pol, comments=()), srv.prs[(REPO, 26)], repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0)
             newest_26 = store.get_steward_ci_comment_id(REPO, 26)
             self.assertEqual((len(srv.posted_comments), newest_26 != persisted_26), (2, True))
-            # Newer steward comment supersedes older stored ID (and unchanged comment skips redundant single-file policy reads; missing live privacy fails closed)!
+            # Newer steward comment supersedes older stored ID (and newer CI update still PATCHes when live comment body changed since snapshot; unchanged comment skips single-file reads; missing privacy fails closed)!
             older_cm = {"id": (newest_26 or 0) - 1, "body": f"stale\n{steward.STEWARD_CI_COMMENT_MARKER}", "issue_url": f"https://api.github.com/repos/{REPO}/issues/26", "user": {"login": "code-mower-app[bot]", "type": "Bot"}}
             srv.comments[(REPO, 26)].insert(0, older_cm)
             tok_sup, _ = store.claim_steward_ci_comment(REPO, 26, now=srv.clock())
             store.finish_steward_ci_comment(REPO, 26, tok_sup or "", comment_id=older_cm["id"])
-            rec._reconcile_pr_steward_ci_comments(_snap(26, pol, check_runs=lint_fail, comments=tuple(srv.comments[(REPO, 26)])), srv.prs[(REPO, 26)], repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0)
+            rec._reconcile_pr_steward_ci_comments(_snap(26, pol, check_runs=lint_fail, comments=(older_cm,)), srv.prs[(REPO, 26)], repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0)
             self.assertEqual((store.get_steward_ci_comment_id(REPO, 26), srv.patched_comments[-1][0]), (newest_26, newest_26))
             cli_cfg, cfg_reads = _make_client(srv), []
             cli_cfg._allow_single_file_config_read = True

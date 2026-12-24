@@ -3838,7 +3838,7 @@ class Reconciler:
             unmapped = tuple(lbl for lbl in eff_labels if str(lbl).strip().lower() not in mapped_keys)
             label_cands = [str(v).strip().lower() for k, v in cfg_lbls.items() if isinstance(k, str) and isinstance(v, str) and k.strip().lower() in present_l] + list(_builder_vendors(unmapped))
             raw_cands = ([resolved_builder.strip().lower()] if resolved_builder.strip() else []) + label_cands
-            if not resolved_builder.strip() and label_cands:
+            if not resolved_builder.strip():
                 try:
                     commits = self._client.list_pull_commits(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)
                     if (confirmed_pr.get("commits", len(commits)) != len(commits) or (commits and str(commits[-1].get("sha") or "").lower() != head_sha)
@@ -3956,10 +3956,6 @@ class Reconciler:
                 live_existing = _find_steward_comment((cm,)) if cm_ok else None
                 if live_existing is None:
                     clear_cid = True
-            if live_existing != existing and not (existing is None and live_existing is not None and persisted_cid is not None and live_existing[0] == persisted_cid):
-                if live_existing is not None:
-                    created_cid = live_existing[0]
-                return
             if live_existing is not None:
                 created_cid = live_existing[0]
                 if live_existing[1] != target_body:
