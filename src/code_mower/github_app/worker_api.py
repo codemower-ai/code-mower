@@ -28,6 +28,7 @@ _MENTION_OR_CODE_RE = re.compile(r"`[^`\n|]+`|(?<![A-Za-z0-9_])@(?=[A-Za-z0-9])"
 _TRUNCATION_NOTE = "\n\n*(Findings table truncated for PR comment length; see Check Run for full output.)*"
 _COMMENT_SYNC_LOCKS_GUARD = threading.Lock()
 _COMMENT_SYNC_LOCKS: dict[tuple[str, int, str], list[Any]] = {}
+_VERDICT_PUBLISH_LOCKS: dict[tuple[str, int, str, str], list[Any]] = {}
 _COMMENT_SYNC_LATEST: OrderedDict[tuple[str, int, str, str], int] = OrderedDict()
 _COMMENT_SYNC_SEQ = 0
 _COMMENT_SYNC_SLOTS = threading.Semaphore(8)
@@ -72,17 +73,22 @@ def _schedule_pr_comment_sync(sync_fn: Callable[[AuditVerdictPayload, Mapping[st
         _COMMENT_SYNC_SLOTS.release(); return False  # noqa: E702
 
 @contextmanager
-def _lane_comment_lock(repo: str, pr_number: int, lane: str) -> Iterator[None]:
-    key = (repo, pr_number, lane)
+def _keyed_lock(table: dict[Any, list[Any]], key: Any) -> Iterator[None]:
     with _COMMENT_SYNC_LOCKS_GUARD:
-        entry = _COMMENT_SYNC_LOCKS.setdefault(key, [threading.Lock(), 0])
+        entry = table.setdefault(key, [threading.Lock(), 0])
         entry[1] += 1
     try:
         with entry[0]: yield  # noqa: E701
     finally:
         with _COMMENT_SYNC_LOCKS_GUARD:
             entry[1] -= 1
-            if entry[1] <= 0 and _COMMENT_SYNC_LOCKS.get(key) is entry: _COMMENT_SYNC_LOCKS.pop(key, None)  # noqa: E701
+            if entry[1] <= 0 and table.get(key) is entry: table.pop(key, None)  # noqa: E701
+
+def _lane_comment_lock(repo: str, pr_number: int, lane: str) -> Any:
+    return _keyed_lock(_COMMENT_SYNC_LOCKS, (repo, pr_number, lane))
+
+def _verdict_publish_lock(repo: str, pr_number: int, head_sha: str, lane: str) -> Any:
+    return _keyed_lock(_VERDICT_PUBLISH_LOCKS, (repo, pr_number, head_sha.lower(), lane))
 
 WORKER_STATUS_SCHEMA, MAX_WORKER_REQUEST_BYTES = "code_mower.workerStatus.v1", 65_536
 MAX_CLAIM_WAIT_SECONDS, DEFAULT_INFRA_ERROR_CODE = 25.0, "worker_infra_error"
@@ -217,8 +223,8 @@ def _is_current_pr_head(reconciler: Reconciler, verdict: AuditVerdictPayload) ->
     pr = get_pr(verdict.repo, verdict.pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False) if isinstance(client, GitHubAppClient) else get_pr(verdict.repo, verdict.pr_number)
     return isinstance(pr, Mapping) and isinstance(head := pr.get("head"), Mapping) and bool(_SHA40_RE.fullmatch(live_sha := str(head.get("sha") or "").strip().lower())) and live_sha == verdict.head_sha.lower()
 
-def _include_structured_findings_enabled(reconciler: Reconciler, repo: str, explicit: bool | None) -> bool:
-    if (explicit is not None and explicit is not True) or (isinstance(reconciler, Reconciler) and not _can_publish_verdict(reconciler, repo)): return False  # noqa: E701
+def _include_structured_findings_enabled(reconciler: Reconciler, repo: str, explicit: bool | None, *, defer_refresh: bool = False, allow_refresh: bool = True, pr_number: int | None = None) -> bool:
+    if (explicit is not None and explicit is not True) or (isinstance(reconciler, Reconciler) and (not _can_publish_verdict(reconciler) or reconciler.repo_publish_mode(repo) != "active")): return False  # noqa: E701
     slug, lock, policies = repo.strip().lower(), getattr(reconciler, "_policy_lock", None), getattr(reconciler, "_repo_policies", None)
     pinned, cached_at, is_expired = getattr(reconciler, "_pinned_policy_repos", None), getattr(reconciler, "_policy_cached_at", None), getattr(reconciler, "_is_auto_read_expired", None)
     branches, branch_tag = getattr(reconciler, "_policy_branches", None), getattr(reconciler, "_branch_tag", None)
@@ -226,19 +232,50 @@ def _include_structured_findings_enabled(reconciler: Reconciler, repo: str, expl
         known_meta, privacy_ok = getattr(getattr(reconciler, "client", None), "_known_repo_meta", None), getattr(reconciler, "_auto_read_privacy_ok", None)
         cur_branch, repo_private = known_meta(slug) if callable(known_meta) else (None, None)
         if slug not in policies and callable(get_pol := getattr(reconciler, "get_repo_policy", None)): get_pol(repo)  # noqa: E701
+        def _valid_locked() -> tuple[Any | None, bool]:
+            pol = policies.get(slug)
+            if pol is None: return None, True  # noqa: E701
+            if getattr(pol, "policy_error", None) is not None: return None, False  # noqa: E701
+            if slug in pinned: return pol, False  # noqa: E701
+            if callable(privacy_ok) and not privacy_ok(repo_private): return None, (repo_private is None)  # noqa: E701
+            if is_expired(cached_at.get(slug)) or (isinstance(branches, Mapping) and callable(branch_tag) and (not cur_branch or branches.get(slug) != branch_tag(cur_branch))):
+                return None, True
+            return pol, False
         with lock:
-            repo_policy = policies.get(slug)
-            if repo_policy is None or getattr(repo_policy, "policy_error", None) is not None or (slug not in pinned and (is_expired(cached_at.get(slug)) or (callable(privacy_ok) and not privacy_ok(repo_private)) or (isinstance(branches, Mapping) and callable(branch_tag) and (not cur_branch or branches.get(slug) != branch_tag(cur_branch))))): return False  # noqa: E701
+            repo_policy, needs_refresh = _valid_locked()
+        if allow_refresh and needs_refresh and callable(resolve_pol := getattr(reconciler, "_resolve_repo_policy", None)) and callable(auto_en := getattr(reconciler, "_is_policy_auto_read_enabled", None)) and getattr(getattr(reconciler, "client", None), "allow_single_file_config_read", False) and auto_en():
+            if defer_refresh: return True  # noqa: E701
+            if pr_number is None or not callable(get_pr := getattr(client := getattr(reconciler, "client", None), "get_pull_request", None)): return False  # noqa: E701
+            try: pr = get_pr(repo, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False) if isinstance(client, GitHubAppClient) else get_pr(repo, pr_number)  # noqa: E701
+            except Exception: return False  # noqa: E701
+            base_repo = pr.get("base", {}).get("repo") if isinstance(pr, Mapping) and isinstance(pr.get("base"), Mapping) else None
+            live_branch = base_repo.get("default_branch").strip() if isinstance(base_repo, Mapping) and isinstance(base_repo.get("default_branch"), str) else ""
+            live_private = base_repo.get("private") if isinstance(base_repo, Mapping) and type(base_repo.get("private")) is bool else None
+            if not live_branch or live_private is None or (callable(privacy_ok) and not privacy_ok(live_private)): return False  # noqa: E701
+            cur_branch, repo_private = live_branch, live_private
+            try: refreshed = resolve_pol(slug, live_branch, repo_private=live_private, halt_on_unauthorized=False, allow_retry=False) if isinstance(reconciler, Reconciler) else resolve_pol(slug, live_branch, repo_private=live_private)  # noqa: E701
+            except Exception: return False  # noqa: E701
+            if refreshed is None or getattr(refreshed, "policy_error", None) is not None: return False  # noqa: E701
+            with lock:
+                repo_policy, _ = _valid_locked()
+        if repo_policy is None: return False  # noqa: E701
     else:
         repo_policy = get_pol(repo) if callable(get_pol := getattr(reconciler, "get_repo_policy", None)) else None
         if repo_policy is None or getattr(repo_policy, "policy_error", None) is not None: return False  # noqa: E701
+    if isinstance(reconciler, Reconciler) and not _can_publish_verdict(reconciler, repo): return False  # noqa: E701
+    if lock is not None and isinstance(policies, Mapping) and isinstance(pinned, (set, frozenset)) and isinstance(cached_at, Mapping) and callable(is_expired):
+        with lock:
+            repo_policy, _ = _valid_locked()
+        if repo_policy is None or (isinstance(reconciler, Reconciler) and reconciler._effective_publish_context(repo, reconciler.publish_context_for_repo(repo), repo_policy) != "code-mower/gate"): return False  # noqa: E701
     if type(direct := getattr(repo_policy, "include_structured_findings", None)) is bool: return direct  # noqa: E701
     return (getattr(pub, "include_structured_findings", None) if (pub := getattr(repo_policy, "publication", None)) is not None else None) is True
 
 def sync_blocked_findings_pr_comment(reconciler: Reconciler, verdict: AuditVerdictPayload, *, check_run_payload: Mapping[str, Any] | None = None, include_structured_findings: bool | None = None, sync_seq: int | None = None) -> bool:
     """Fail-open rolling PR comment mirror for sanitized blocked audit findings."""
     try:
-        if not _include_structured_findings_enabled(reconciler, verdict.repo, include_structured_findings): return False  # noqa: E701
+        seq = sync_seq if sync_seq is not None else _alloc_comment_sync_seq()
+        if _is_superseded_comment_sync(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane, seq): return False  # noqa: E701
+        if not _include_structured_findings_enabled(reconciler, verdict.repo, include_structured_findings, pr_number=verdict.pr_number): return False  # noqa: E701
         payload = check_run_payload if check_run_payload is not None else verdict.to_check_run_payload()
         out = payload.get("output") if isinstance(payload, Mapping) else None
         findings_text = out.get("text") if isinstance(out, Mapping) else None
@@ -249,20 +286,27 @@ def sync_blocked_findings_pr_comment(reconciler: Reconciler, verdict: AuditVerdi
         if not app_bot_login or not callable(list_fn):
             _LOGGER.warning("Blocked findings PR comment mirror skipped for %s#%d lane=%s verdict=%s (missing_comment_client)", verdict.repo, verdict.pr_number, verdict.lane, verdict.verdict)
             return False
-        seq, is_gh = (sync_seq if sync_seq is not None else _next_comment_sync_seq(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane)), isinstance(client, GitHubAppClient)
+        is_gh = isinstance(client, GitHubAppClient)
+        if sync_seq is None: _record_comment_sync_seq(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane, seq)  # noqa: E701
         with _lane_comment_lock(verdict.repo, verdict.pr_number, verdict.lane):
-            if _is_superseded_comment_sync(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane, seq) or not _include_structured_findings_enabled(reconciler, verdict.repo, include_structured_findings): return False  # noqa: E701
+            if _is_superseded_comment_sync(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane, seq) or not _include_structured_findings_enabled(reconciler, verdict.repo, include_structured_findings, pr_number=verdict.pr_number): return False  # noqa: E701
             comments = list_fn(verdict.repo, verdict.pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False) if is_gh else list_fn(verdict.repo, verdict.pr_number)
             existing = _find_bot_blocked_findings_comment(comments, app_bot_login=app_bot_login, marker=marker)
-            if (verdict.verdict == "pass" and existing is None) or not _is_current_pr_head(reconciler, verdict) or _is_superseded_comment_sync(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane, seq) or not _include_structured_findings_enabled(reconciler, verdict.repo, include_structured_findings): return False  # noqa: E701
+            def _can_write() -> bool:
+                return (
+                    _include_structured_findings_enabled(reconciler, verdict.repo, include_structured_findings, pr_number=verdict.pr_number)
+                    and _is_current_pr_head(reconciler, verdict)
+                    and not _is_superseded_comment_sync(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane, seq)
+                    and _include_structured_findings_enabled(reconciler, verdict.repo, include_structured_findings, allow_refresh=False)
+                )
+            if (verdict.verdict == "pass" and existing is None) or not _can_write(): return False  # noqa: E701
             if existing is not None:
                 comment_id, existing_body = existing
                 if existing_body == body: return True  # noqa: E701
                 if not callable(update_fn := getattr(client, "update_managed_issue_comment", None)):
                     _LOGGER.warning("Blocked findings PR comment mirror skipped for %s#%d lane=%s verdict=%s (missing_update_callback)", verdict.repo, verdict.pr_number, verdict.lane, verdict.verdict)
                     return False
-                can_write = lambda: _is_current_pr_head(reconciler, verdict) and (not _is_superseded_comment_sync(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane, seq)) and _include_structured_findings_enabled(reconciler, verdict.repo, include_structured_findings)  # noqa: E731
-                update_fn(verdict.repo, comment_id, body, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False, before_patch=can_write) if is_gh else update_fn(verdict.repo, comment_id, body)
+                update_fn(verdict.repo, comment_id, body, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False, before_patch=_can_write) if is_gh else update_fn(verdict.repo, comment_id, body)
                 return True
             if not callable(post_fn := getattr(client, "post_managed_issue_comment", None)):
                 _LOGGER.warning("Blocked findings PR comment mirror skipped for %s#%d lane=%s verdict=%s (missing_post_callback)", verdict.repo, verdict.pr_number, verdict.lane, verdict.verdict)
@@ -276,21 +320,29 @@ def sync_blocked_findings_pr_comment(reconciler: Reconciler, verdict: AuditVerdi
 
 def _flush_deferred_pr_comments(deferred: Sequence[tuple[Reconciler, AuditVerdictPayload, Mapping[str, Any], bool | None, int]]) -> bool:
     return any([
-        _include_structured_findings_enabled(d_rec, d_v.repo, d_inc)
+        _include_structured_findings_enabled(d_rec, d_v.repo, d_inc, defer_refresh=True)
         and _schedule_pr_comment_sync(lambda v, pl, seq, _r=d_rec, _i=d_inc: sync_blocked_findings_pr_comment(_r, v, check_run_payload=pl, include_structured_findings=_i, sync_seq=seq), d_v, d_pl, pub_seq=d_seq)
         for d_rec, d_v, d_pl, d_inc, d_seq in deferred
     ])
 
 def make_verdict_callback(reconciler: Reconciler, *, include_structured_findings: bool | None = None) -> Callable[[AuditVerdictPayload], dict[str, Any]]:
-    def _on_verdict(verdict: AuditVerdictPayload) -> dict[str, Any]:
-        if not _can_publish_verdict(reconciler, verdict.repo):
-            if reconciler.client.profile.name == "shadow" or reconciler.repo_publish_mode(verdict.repo) != "active" or reconciler._effective_publish_context(verdict.repo, reconciler.publish_context_for_repo(verdict.repo), reconciler.get_repo_policy(verdict.repo)) != "code-mower/gate": raise _ShadowModeBlockedError("shadow_mode_blocked")  # noqa: E701
+    def _assert_publish_allowed(repo: str) -> None:
+        if not _can_publish_verdict(reconciler, repo):
+            if reconciler.client.profile.name == "shadow" or reconciler.repo_publish_mode(repo) != "active" or reconciler._effective_publish_context(repo, reconciler.publish_context_for_repo(repo), reconciler.get_repo_policy(repo)) != "code-mower/gate": raise _ShadowModeBlockedError("shadow_mode_blocked")  # noqa: E701
             raise RuntimeError("audit check-run publication requires active_pr_ops with allow_checks_write and trusted app_slug")
+    def _on_verdict(verdict: AuditVerdictPayload) -> dict[str, Any]:
+        _assert_publish_allowed(verdict.repo)
         payload, app_slug = verdict.to_check_run_payload(), (getattr(reconciler.client.token_provider.config, "app_slug", None) or "").strip().lower()
-        try: exists, should_sync = _check_run_publication_state(reconciler.client, verdict.repo, verdict.pr_number, payload, app_slug)  # noqa: E701
-        except Exception as exc: raise _PrePublishLookupError(str(exc)) from exc  # noqa: E701
-        if not exists: reconciler.client.create_audit_check_run(verdict.repo, **payload)  # noqa: E701
-        pub_seq = _alloc_comment_sync_seq() if should_sync else None
+        with _verdict_publish_lock(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane):
+            _assert_publish_allowed(verdict.repo)
+            try: exists, should_sync = _check_run_publication_state(reconciler.client, verdict.repo, verdict.pr_number, payload, app_slug)  # noqa: E701
+            except Exception as exc: raise _PrePublishLookupError(str(exc)) from exc  # noqa: E701
+            if not exists:
+                _assert_publish_allowed(verdict.repo)
+                reconciler.client.create_audit_check_run(verdict.repo, **payload)
+                pub_seq = _next_comment_sync_seq(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane) if should_sync else None
+            else:
+                pub_seq = _alloc_comment_sync_seq() if should_sync else None
         reconciler.invalidate_poll_freshness(verdict.repo, verdict.pr_number)
         try: reconciler.dispatcher.dispatch(ReconciliationTask.create(repo=verdict.repo, pr_number=verdict.pr_number, head_sha=verdict.head_sha, source="webhook", lane=verdict.lane, action="audit_verdict"))  # noqa: E701
         except Exception: pass  # noqa: E701
@@ -299,7 +351,7 @@ def make_verdict_callback(reconciler: Reconciler, *, include_structured_findings
         if isinstance(pending := getattr(_DEFER_PR_COMMENT_SYNC, "pending", None), list):
             pending.append((reconciler, verdict, payload, include_structured_findings, pub_seq))
             return {"pr_comment_synced": False}
-        _record_comment_sync_seq(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane, pub_seq)
+        if exists: _record_comment_sync_seq(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane, pub_seq)  # noqa: E701
         return {"pr_comment_synced": sync_blocked_findings_pr_comment(reconciler, verdict, check_run_payload=payload, include_structured_findings=include_structured_findings, sync_seq=pub_seq)}
     return _on_verdict
 def wire_state_store(reconciler: Reconciler, state_store: GateStateStore, on_audit_verdict: Callable[[AuditVerdictPayload], Any] | None, *, enable_dispatch: bool = True, trusted_lanes: Sequence[str] | None = None) -> Callable[[AuditVerdictPayload], Any]:

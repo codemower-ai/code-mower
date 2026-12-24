@@ -123,14 +123,20 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(gh_mod.shutil, "which", return_value="/usr/bin/gh"))
             bp_mock, hat_mock = stack.enter_context(mock.patch.object(gh_mod, "check_branch_protection", return_value=ok_chk)), stack.enter_context(mock.patch.object(gh_mod, "check_human_automation_token", return_value=ok_chk))
             am_mock, tok_mock = stack.enter_context(mock.patch.object(gh_mod, "check_repo_auto_merge", return_value=ok_chk)), stack.enter_context(mock.patch.object(gh_mod, "check_gate_automerge_token", return_value=ok_chk))
-            for fn in ("check_gate_dual_writer", "check_commit_statuses_read", "check_actions_permissions", "check_pull_request_target_policy", "_check_recent_actions_billing_blocks", "_check_actions_cost_sample", "check_recent_pr_diff_median", "check_trusted_bot_authors_human_owner"):
+            cost_mock = stack.enter_context(mock.patch.object(gh_mod, "_check_actions_cost_sample", return_value=ok_chk))
+            for fn in ("check_gate_dual_writer", "check_commit_statuses_read", "check_actions_permissions", "check_pull_request_target_policy", "_check_recent_actions_billing_blocks", "check_recent_pr_diff_median", "check_trusted_bot_authors_human_owner"):
                 stack.enter_context(mock.patch.object(gh_mod, fn, return_value=ok_chk))
             adopt_argv = ["--adoption", "--hosted-builders", "--repo", "acme/demo", "--json"]
-            for api_ret, exp in (((None, {"http_status": 404}), (True, False, STATUS_SKIP, STATUS_SKIP)), ((None, {"http_status": 500}), (False, True, STATUS_WARN, STATUS_WARN))):
+            for api_ret, exp in (((None, {"http_status": 404}), (True, False, STATUS_SKIP, STATUS_SKIP, "cloud_app")), ((None, {"http_status": 500}), (False, True, STATUS_WARN, STATUS_WARN, None))):
                 with mock.patch.object(gh_mod, "_github_api_json", return_value=api_ret), redirect_stdout(io.StringIO()) as gh_out:
                     self.assertEqual(doctor.main(adopt_argv), 0)
                 by = {c["name"]: c["status"] for c in json.loads(gh_out.getvalue())["checks"]}
-                self.assertEqual((bp_mock.call_args.kwargs["github_app_configured"], "builder_identity" in hat_mock.call_args.kwargs["config"], by["github.repo.auto_merge"], by["github.gate_automerge_token"]), exp)
+                self.assertEqual((bp_mock.call_args.kwargs["github_app_configured"], "builder_identity" in hat_mock.call_args.kwargs["config"], by["github.repo.auto_merge"], by["github.gate_automerge_token"], cost_mock.call_args.kwargs["gate_publisher"]), exp)
+            am_mock.reset_mock(); tok_mock.reset_mock()  # noqa: E702
+            with redirect_stdout(io.StringIO()) as cross_out:
+                self.assertEqual(doctor.main(["--adoption", "--hosted-builders", "--repo", "other/repo", "--json"]), 0)
+            cross_by = {c["name"]: c["status"] for c in json.loads(cross_out.getvalue())["checks"]}
+            self.assertEqual((bp_mock.call_args.kwargs["gate_publisher"], cost_mock.call_args.kwargs["gate_publisher"], cross_by["github.repo.auto_merge"], cross_by["github.gate_automerge_token"], am_mock.call_count, tok_mock.call_count), ("__unresolved__", None, STATUS_WARN, STATUS_WARN, 0, 0))
             with mock.patch.object(gh_mod, "_reusable_caller_gate_publishers", return_value=(frozenset({"actions"}), False, False)), redirect_stdout(io.StringIO()):
                 self.assertEqual(doctor.main(adopt_argv), 0)
             self.assertEqual((bp_mock.call_args.kwargs["github_app_configured"], "builder_identity" in hat_mock.call_args.kwargs["config"], am_mock.call_count, tok_mock.call_count), (False, True, 1, 1))
@@ -139,6 +145,16 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
                 self.assertEqual(doctor.main(adopt_argv), 0)
             self.assertEqual((bp_mock.call_args.kwargs["github_app_configured"], {c["name"]: c["status"] for c in json.loads(gh_ov_out.getvalue())["checks"]}["github.repo.auto_merge"]), (True, STATUS_SKIP))
             self.policy.write_text("version: 2\npreset: team\ngate_publisher: cloud_app\n", encoding="utf-8")
+            wf_dir = Path(".github/workflows")
+            wf_dir.mkdir(parents=True, exist_ok=True)
+            bad_wf = wf_dir / "broken.yml"
+            bad_wf.write_text("jobs: [\n", encoding="utf-8")
+            with redirect_stdout(io.StringIO()) as bad_wf_out:
+                self.assertEqual(doctor.main(adopt_argv), 0)
+            bad_by = {c["name"]: c["status"] for c in json.loads(bad_wf_out.getvalue())["checks"]}
+            self.assertEqual((bp_mock.call_args.kwargs["gate_publisher"], cost_mock.call_args.kwargs["gate_publisher"], bad_by["github.repo.auto_merge"], bad_by["github.gate_automerge_token"]), ("__unresolved__", None, STATUS_WARN, STATUS_WARN))
+            bad_wf.unlink()
+            wf_dir.rmdir()
 
         self.assertEqual((repo_slug_from_remote("https://github.com/acme/demo/extra"), repo_slug_from_remote("https://github.com//acme/demo"), repo_slug_from_remote("https://github.com/acme/demo.git")), ("", "", "acme/demo"))
         wf_link = Path(".github/workflows")
@@ -146,7 +162,7 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
         wf_link.symlink_to(self.policy.parent.resolve(), target_is_directory=True)
         with mock.patch(f"{p2}._is_git_checkout_root", return_value=True), mock.patch(f"{p2}.detect_repo_slug", return_value="acme/demo"), mock.patch(f"{p2}.check_github_setup", return_value=[]) as gh_sym, redirect_stdout(io.StringIO()):
             self.assertEqual(doctor.main(["--github", "--json"]), 0)
-        self.assertEqual((gh_sym.call_args.kwargs["repo_root"], gh_sym.call_args.kwargs["fallback_checkout_root"]), (None, None))
+        self.assertEqual((gh_sym.call_args.kwargs["repo_root"], gh_sym.call_args.kwargs["fallback_checkout_root"], gh_sym.call_args.kwargs["unknown_gate_publisher"]), (None, None, True))
         wf_link.unlink()
         self.policy.write_text("version: 2\ngate_publisher: invalid\n", encoding="utf-8")
         with mock.patch(f"{p2}.check_github_setup") as gh_bad, redirect_stdout(io.StringIO()) as out_bad:

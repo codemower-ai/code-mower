@@ -65,3 +65,7 @@ class ActionsCostTests(unittest.TestCase):
     def test_reject_noncanonical_runs(self):
         runs = [{"path": GATE.replace("workflows/", folder)} for folder in ("workflows/../", "workflows/sub/", "")]
         self.assertEqual(cost.find_lever3_obsolete_workflows(workflow_runs=runs), [])
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / ".github" / "workflows").mkdir(parents=True)
+        with patch.object(Path, "iterdir", side_effect=PermissionError("denied")):
+            self.assertEqual(cost.find_lever3_obsolete_workflows(repo_root=root, workflow_runs=[{"path": GATE}]), [])

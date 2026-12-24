@@ -1764,14 +1764,14 @@ class GitHubAppClient:
         pl = self.request("GET", f"{self._repo_prefix(slug)}/contents/code-mower.yml?ref={quote(default_branch, safe='/')}", halt_on_not_found=False, halt_on_forbidden=False).payload
         return self._decode_policy_file_payload(pl, "code-mower.yml", max_bytes=max_bytes)[0]
 
-    def get_default_branch_policy_text(self, repo: str, default_branch: str, *, max_bytes: int = MAX_SINGLE_FILE_CONFIG_BYTES, repo_private: bool | None = None) -> tuple[str, str, str] | None:
+    def get_default_branch_policy_text(self, repo: str, default_branch: str, *, max_bytes: int = MAX_SINGLE_FILE_CONFIG_BYTES, repo_private: bool | None = None, halt_on_unauthorized: bool = True, allow_retry: bool = True) -> tuple[str, str, str] | None:
         """Read bounded default-branch policy text (``.code-mower/policy.yml`` then ``code-mower.yml``)."""
         slug = self._allowlist.assert_allowed(repo)
         self._assert_policy_read_allowed(slug, default_branch, max_bytes=max_bytes, repo_private=repo_private)
         prefix, ref_q = self._repo_prefix(slug), quote(default_branch, safe="/")
         for rel_path in ALLOWED_POLICY_CONTENT_PATHS:
             try:
-                pl = self.request("GET", f"{prefix}/contents/{rel_path}?ref={ref_q}", halt_on_not_found=False, halt_on_forbidden=False).payload
+                pl = self.request("GET", f"{prefix}/contents/{rel_path}?ref={ref_q}", halt_on_not_found=False, halt_on_forbidden=False, halt_on_unauthorized=halt_on_unauthorized, allow_retry=allow_retry).payload
             except GitHubAPIError as exc:
                 if exc.status == 404: continue  # noqa: E701
                 raise

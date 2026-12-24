@@ -25,10 +25,13 @@ def find_lever3_obsolete_workflows(
     if repo_root is None:
         paths = (run.get("path") for run in workflow_runs if isinstance(run, Mapping))
     else:
-        workflows = Path(repo_root).resolve() / prefix
-        if any(p.is_symlink() or not p.is_dir() for p in (workflows.parent, workflows)):
+        try:
+            workflows = Path(repo_root).resolve() / prefix
+            if any(p.is_symlink() or not p.is_dir() for p in (workflows.parent, workflows)):
+                return []
+            paths = [prefix + p.name for p in sorted(workflows.iterdir()) if not p.is_symlink() and p.is_file()]
+        except OSError:
             return []
-        paths = (prefix + p.name for p in sorted(workflows.iterdir()) if not p.is_symlink() and p.is_file())
     found: dict[str, str] = {}
     for path in paths:
         if isinstance(path, str) and path.startswith(prefix):
