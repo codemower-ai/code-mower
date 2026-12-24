@@ -169,6 +169,27 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
             with mock.patch.object(cli_single, "get_default_branch_config_text", side_effect=GitHubAPIError("GET", "/contents/code-mower.yml", 404, "Not Found")):
                 pol_single_404 = rec_single._resolve_repo_policy(REPO, default_branch="main", repo_private=False)
             self.assertEqual((pol_single_404.policy_error, store.get_repo_policy(REPO) is not None), ("repo_policy_not_found", True))
+            # Delayed 404 must not delete a concurrently refreshed SQLite v2 row written by another process.
+            store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_GH_ACTIONS), updated_by=v1_actor, now=server.clock())
+            rec_sql_404 = Reconciler(cli, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=3600.0)
+            server.on_content_fetch = lambda _rel, _ref: store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_WITH_FINDINGS), updated_by=v2_actor, now=server.clock())
+            try:
+                pol_sql_404 = rec_sql_404._resolve_repo_policy(REPO, default_branch="main", repo_private=True)
+            finally:
+                server.on_content_fetch = None
+            self.assertEqual((pol_sql_404.include_structured_findings, store.get_repo_policy(REPO)["updated_by"]), (True, v2_actor))
+            # Failed refresh (403 or 503) in reconcile_pr must recheck latest publisher guard written concurrently during fetch.
+            for fail_code, fail_body in ((403, {"message": "Forbidden"}), (503, {"message": "Service Unavailable"})):
+                server.posted_statuses.clear()
+                server.files_by_key[(REPO, ".code-mower/policy.yml", "main")] = (fail_code, fail_body)
+                store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_V2_A), updated_by=v1_actor, now=server.clock())
+                rec_conc = Reconciler(cli, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=3600.0)
+                server.on_content_fetch = lambda _rel, _ref: store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_GH_ACTIONS), updated_by="operator", now=server.clock())
+                try:
+                    res_conc = rec_conc.reconcile_pr(REPO, 9)
+                finally:
+                    server.on_content_fetch = None
+                self.assertEqual((res_conc.publish_result, server.posted_statuses), (None, []), fail_code)
             server.content_calls.clear()
             server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_WITH_FINDINGS, sha=BLOB_1)
             store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_GH_ACTIONS), updated_by=v1_actor, now=server.clock())

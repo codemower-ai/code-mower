@@ -3574,6 +3574,7 @@ class Reconciler:
             if not branch: return policy_parity.RepoPolicy(policy_error="repo_policy_invalid")  # noqa: E701
             try:
                 if not auto_read: return policy_parity.parse_repo_policy_text(self._client.get_default_branch_config_text(slug, branch, repo_private=repo_private))  # noqa: E701
+                fetch_started_at = self._clock()
                 fetched = self._client.get_default_branch_policy_text(slug, branch, repo_private=repo_private, halt_on_unauthorized=halt_on_unauthorized, allow_retry=allow_retry) if (not halt_on_unauthorized or not allow_retry) else self._client.get_default_branch_policy_text(slug, branch, repo_private=repo_private)
             except PermissionProfileError: return policy_parity.RepoPolicy(policy_error="repo_policy_private_config_required" if repo_private is not False else "repo_policy_invalid")  # noqa: E701
             except GitHubAPIError as exc:
@@ -3589,6 +3590,15 @@ class Reconciler:
                     if slug in self._repo_policies:
                         if self._policy_branches.get(slug) == branch_tag and not self._is_auto_read_expired(self._policy_cached_at.get(slug)) and self._auto_read_privacy_ok(repo_private): return self._repo_policies[slug]  # noqa: E701
                         if not self._auto_read_privacy_ok(repo_private) or self._policy_branches.get(slug) != branch_tag: continue  # noqa: E701
+                    if self._state_store is not None:
+                        try: stored = self._state_store.get_repo_policy(slug)  # noqa: E701
+                        except (GateStateStoreError, sqlite3.Error): stored = None  # noqa: E701
+                        if stored is not None:
+                            s_auto, s_tag, s_ver = self._auto_read_actor_tag(stored.get("updated_by"))
+                            s_fresh = s_ver == policy_parity.POLICY_PROJECTION_VERSION and float(stored["updated_at"]) >= fetch_started_at and not self._is_auto_read_expired(float(stored["updated_at"]))
+                            if not s_auto or s_fresh:
+                                if (not s_auto or s_tag == branch_tag) and (loaded := self._load_policy_from_store_locked(slug, fail_closed=True, default_branch=branch, repo_private=repo_private)) is not None: return loaded  # noqa: E701
+                                return policy_parity.RepoPolicy(policy_error="repo_policy_not_found")
                     self._drop_mem_policy_locked(slug); self._evict_store_policy_locked(slug, auto_read_only=True)  # noqa: E702
                     if slug in self._pinned_policy_repos: continue  # noqa: E701
                 return policy_parity.RepoPolicy(policy_error="repo_policy_not_found")
@@ -4122,13 +4132,16 @@ class Reconciler:
 
                     pre_policy = self.get_repo_policy(slug, default_branch=fresh_branch, repo_private=fresh_private)
                     publish_context = None if effective_dry_run else self._effective_publish_context(slug, self.publish_context_for_repo(slug), pre_policy)
+                    def _fallback_policy() -> policy_parity.RepoPolicy | None:
+                        latest = self.get_repo_policy(slug, default_branch=fresh_branch, repo_private=fresh_private)
+                        return pre_policy if latest is None else latest
                     override_recheck_failed = False
                     resolved_policy: list[policy_parity.RepoPolicy | None] = []
                     with self._policy_lock:
                         snapshot_policy_gen = self._policy_generations.get(slug, 0)
                     try:
                         snapshot = self._build_snapshot(slug, fresh_pr, resolved_policy_out=resolved_policy)
-                        eff_policy = pre_policy if (snapshot.repo_policy is not None and snapshot.repo_policy.policy_error in {"repo_policy_read_forbidden", "repo_policy_invalidated"}) else snapshot.repo_policy
+                        eff_policy = _fallback_policy() if (snapshot.repo_policy is not None and snapshot.repo_policy.policy_error in {"repo_policy_read_forbidden", "repo_policy_invalidated"}) else snapshot.repo_policy
                         last_policy[0] = eff_policy
                         publish_context = None if effective_dry_run else self._effective_publish_context(slug, self.publish_context_for_repo(slug), eff_policy)
                         # Revalidate PR state and head.sha AFTER collecting checks, statuses,
@@ -4154,8 +4167,10 @@ class Reconciler:
                     except _FATAL_AUTH_ERRORS:
                         raise
                     except (GitHubAPIError, GitHubAppAuthError) as exc:
-                        if not effective_dry_run and resolved_policy and (rp := resolved_policy[0]) is not None and rp.policy_error not in {"repo_policy_read_forbidden", "repo_policy_invalidated"}:
-                            publish_context = self._effective_publish_context(slug, self.publish_context_for_repo(slug), rp)
+                        if not effective_dry_run:
+                            rp = resolved_policy[0] if resolved_policy else None
+                            err_pol = _fallback_policy() if (rp is None or rp.policy_error in {"repo_policy_read_forbidden", "repo_policy_invalidated"}) else rp
+                            publish_context = self._effective_publish_context(slug, self.publish_context_for_repo(slug), err_pol)
                         # Fail closed: invalidate any stale code-mower/gate 'success' standing
                         # on expected_lock_head before returning status="error".
                         err_label = _transient_error_label(exc)
