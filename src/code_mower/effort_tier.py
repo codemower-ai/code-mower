@@ -25,7 +25,7 @@ _JS_TEST_EXTS: tuple[str, ...] = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")
 _TEST_CODE_EXTS: tuple[str, ...] = (".py", ".go", ".rs", *_JS_TEST_EXTS)
 _REGULAR_MODES = frozenset({"100644", "100755"})
 _GIT_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
-_GIT_OID_RE = re.compile(r"^[0-9a-f]{4,64}$")
+_GIT_OID_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _MAX_RAW_DIFF_BYTES = 2 * 1024 * 1024
 
 
@@ -72,15 +72,17 @@ def classify_diff_effort_tier(raw_git_diff_z: bytes, *, protected_paths: Sequenc
     if not isinstance(raw_git_diff_z, (bytes, bytearray)) or not raw_git_diff_z or not raw_git_diff_z.endswith(b"\x00"): return "high"  # noqa: E701
     tokens = bytes(raw_git_diff_z[:-1]).split(b"\x00")
     if not tokens or len(tokens) % 2 != 0: return "high"  # noqa: E701
-    entries, seen_cf = [], set()
+    entries, seen_cf, oid_len = [], set(), None
     for idx in range(0, len(tokens), 2):
         try: meta, rel_path = tokens[idx].decode("utf-8"), tokens[idx + 1].decode("utf-8")  # noqa: E701
         except UnicodeDecodeError: return "high"  # noqa: E701
         if not meta.startswith(":") or len(parts := meta[1:].split()) != 5: return "high"  # noqa: E701
         old_mode, new_mode, old_oid, new_oid, status = parts
-        if not (_GIT_OID_RE.fullmatch(old_oid) and _GIT_OID_RE.fullmatch(new_oid)): return "high"  # noqa: E701
+        if not (_GIT_OID_RE.fullmatch(old_oid) and _GIT_OID_RE.fullmatch(new_oid)) or len(old_oid) != len(new_oid): return "high"  # noqa: E701
+        if oid_len is None: oid_len = len(old_oid)  # noqa: E701
+        elif len(old_oid) != oid_len: return "high"  # noqa: E701
         z1, z2 = set(old_oid) == {"0"}, set(new_oid) == {"0"}
-        valid_regular = (status == "A" and old_mode == "000000" and new_mode in _REGULAR_MODES and z1 and not z2) or (status == "M" and old_mode in _REGULAR_MODES and new_mode in _REGULAR_MODES and not z1 and not z2) or (status == "D" and old_mode in _REGULAR_MODES and new_mode == "000000" and not z1 and z2)
+        valid_regular = (status == "A" and old_mode == "000000" and new_mode in _REGULAR_MODES and z1 and not z2) or (status == "M" and old_mode in _REGULAR_MODES and new_mode in _REGULAR_MODES and not z1 and not z2 and (old_mode != new_mode or old_oid != new_oid)) or (status == "D" and old_mode in _REGULAR_MODES and new_mode == "000000" and not z1 and z2)
         norm_path = policy_profiles._normalize_changed_path(rel_path) if valid_regular else None
         if norm_path is None or (cf := norm_path.casefold()) in seen_cf: return "high"  # noqa: E701
         seen_cf.add(cf); entries.append((norm_path, status, old_mode, new_mode))  # noqa: E702
