@@ -634,6 +634,8 @@ def run_self_update(
     def _run_chained(target: str, *, allow_downgrade: bool, cli_version: str | None = None, post_install: bool = False, cli_changing: bool = False) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
         rv = _maybe_runner_venv(target=target, check=check, dry_run=dry_run, skip_runner_venv=skip_runner_venv, allow_downgrade=allow_downgrade, run=runner, env=env, home=home, cli_version=cli_version, drain_check=(lambda: _check_drain(target)) if (require_drain_owner is not None or check_gate_version or check_local_worker) else None)
         rh = _run_runners_host_stage(host=remote_host, target=target, check=check, dry_run=dry_run, allow_downgrade=allow_downgrade, runners_root=remote_root, runners_venv_path=remote_venv, run=runner, env=env, home=home, cli_version=cli_version) if remote_host is not None else None
+        if sync_rules and not check and not dry_run and (require_drain_owner is not None or check_gate_version or check_local_worker):
+            _check_drain(cli_version or target)
         sr = _run_sync_rules_stage(check=check, dry_run=dry_run, env=env, home=home, post_install_info=info if post_install else None, verify_info=None if post_install else info, run=runner, _pending_out=_sync_pending_out, _lock_stack=_sync_lock_stack, preview_from_version=current_version if cli_changing else None, target_version=target if (check or dry_run) else (cli_version or target)) if sync_rules else None
         return rv, sr, rh
 

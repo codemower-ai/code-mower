@@ -235,6 +235,9 @@ class WorkerDrainHttpTests(unittest.TestCase):
                 # Delayed conditional drain with the canceled owner is rejected and leaves fleet online.
                 st_d, body_d, _ = self._req(port, "POST", "/worker/drain", {"worker_id": "*", "requested_by": "run-delayed", "if_not_draining": True}, bearer=TOKEN_FIXTURE)
                 self.assertEqual((st_d, body_d["ok"], body_d["error"], store.is_worker_draining("*")), (409, False, "drain_canceled", False))
+                # Ownerless conditional drain is rejected (400).
+                st_empty, _, _ = self._req(port, "POST", "/worker/drain", {"worker_id": "*", "requested_by": "", "if_not_draining": True}, bearer=TOKEN_FIXTURE)
+                self.assertEqual(st_empty, 400)
                 # Fresh owner succeeds; concurrent conditional drain returns 409 already_draining.
                 st_ok, body_ok, _ = self._req(port, "POST", "/worker/drain", {"worker_id": "*", "requested_by": "run-a", "if_not_draining": True}, bearer=TOKEN_FIXTURE)
                 self.assertEqual((st_ok, body_ok["ok"], body_ok["draining"]), (200, True, True))

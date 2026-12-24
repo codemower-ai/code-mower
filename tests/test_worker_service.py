@@ -551,10 +551,15 @@ class WorkerServiceTests(unittest.TestCase):
                 with self_update._non_venv_lock_cm(str(shared_pl), lk_home=h, user_fallback_key="ro-key"):
                     pass
             self.assertTrue(ro_exists)
-            # 7) _verify_self_update_drain and run_self_update reject empty drain owners, gate mismatch, and lost drain.
+            # 7) _verify_self_update_drain, chained --sync-rules, and user-site fallback conflict checks fail closed.
             self.assertRaisesRegex(self_update.SelfUpdateError, "invalid --require-drain-owner", worker_service._verify_self_update_drain, "https://gate.example.com", "tok-123", "   ")
             self.assertRaisesRegex(self_update.SelfUpdateError, "invalid --require-drain-owner", self_update.run_self_update, version="3.1.0", dry_run=True, require_drain_owner="", install_info=self_update.InstallInfo("pip", str(py), "pip"), env={})
             bad_rz = lambda u, _h, _t: (200, json.dumps({"schema": worker_service._CLOUD_GATE_HEALTH_SCHEMA, "status": "ok", "version": "3.0.0"}).encode(), None)  # noqa: E731
             self.assertRaisesRegex(self_update.SelfUpdateError, "Cloud Gate /readyz", worker_service._verify_self_update_drain, "https://gate.example.com", None, None, target_version="3.1.0", check_gate_version=True, http_get=bad_rz)
             self.assertRaisesRegex(self_update.SelfUpdateError, "global drain ownership lost", worker_service._verify_self_update_drain, "https://gate.example.com", "tok-123", "owner-1", http_get=lost_http)
+            with mock.patch.object(worker_service, "_default_http_get", side_effect=lost_http), mock.patch.object(self_update, "fetch_pypi_version", return_value="3.1.0"):
+                self.assertRaisesRegex(self_update.SelfUpdateError, "global drain ownership lost", self_update.run_self_update, current_version="3.1.0", sync_rules=True, require_drain_owner="owner-1", control_plane_url="https://gate.example.com", drain_token="tok-123", install_info=self_update.InstallInfo("pip", str(py), "pip"), home=h, run=lambda a, **_k: cp(a, 0, "code-mower 3.1.0\n"), env={})
+            ro_us = h / "ro_user_site"
+            with mock.patch.object(worker_service.sys, "executable", str(h / "sys_py")), mock.patch.object(self_update, "_non_venv_lock_key", return_value=str(shared_pl)), mock.patch.object(self_update.site, "ENABLE_USER_SITE", True), mock.patch.object(self_update.site, "getusersitepackages", return_value=str(ro_us)), mock.patch.object(os, "access", return_value=False):
+                self.assertTrue(worker_service._shares_local_install("/usr/local/bin/python3", env={"HOME": str(h)}, base_home=h, probe_python=True, run=lambda a, **_k: cp(a, 0, f"{os.path.realpath(str(ro_us))}\n"))[0])
 if __name__ == "__main__": unittest.main()  # noqa: E701

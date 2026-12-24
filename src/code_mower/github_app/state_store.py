@@ -308,6 +308,7 @@ class GateStateStore:
         _req(not (draining and expected_requested_by is not None) and not ((not draining) and if_not_draining), "invalid conditional drain option")
         clean_reason = _req_str("reason", reason, max_len=256, allow_empty=True)
         clean_by = _req_str("requested_by", requested_by, max_len=128, allow_empty=True)
+        _req(not (draining and if_not_draining and not clean_by), "conditional drain requires non-empty requested_by")
         clean_exp = None if expected_requested_by is None else _req_str("expected_requested_by", expected_requested_by, max_len=128)
         _req(not publication.contains_unsafe_finding_text(clean_reason) and not publication.contains_unsafe_finding_text(clean_by) and (clean_exp is None or not publication.contains_unsafe_finding_text(clean_exp)), "invalid drain metadata")
         with self._lock:

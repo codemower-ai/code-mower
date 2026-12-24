@@ -773,8 +773,9 @@ def _shares_local_install(
     if not probe_python or not (cli_v is None or cli_is_user) or (w_v is not None and not _venv_incl_sys(w_v)):
         return False, None
     try:
-        cli_tgts = {self_update._non_venv_lock_key(sys.executable, is_user=False, run=run, env=env, strict=True)}
-        if cli_is_user and us_dir:
+        sys_pl = self_update._non_venv_lock_key(sys.executable, is_user=False, run=run, env=env, strict=True)
+        cli_tgts = {sys_pl}
+        if us_dir and (cli_is_user or (cli_v is None and self_update.site.ENABLE_USER_SITE and not os.access(sys_pl, os.W_OK))):
             cli_tgts.add(os.path.realpath(us_dir))
     except self_update.SelfUpdateError:
         return True, None
