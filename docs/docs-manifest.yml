@@ -5,6 +5,9 @@ documents:
 - path: docs/README.md
   status: canonical
   subject: index
+- path: docs/SECURITY.md
+  status: canonical
+  subject: threat-model
 - path: docs/acp-bridge-spike.md
   status: supporting
 - path: docs/acp-transport.md
