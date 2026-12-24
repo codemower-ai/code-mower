@@ -183,26 +183,6 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
             worker_drain.drain_and_wait(GATE_URL, SECRET_TOKEN, if_not_draining=True, on_acquired=lambda r: captured.append(str(r["drain_token"])))
         self.assertEqual(captured, ["tok-123"])
 
-        # Immediately drained POST response that exceeds wait_timeout still raises timeout carrying drain_token.
-        clk_imm = [0.0]
-        d_imm = {**d_resp, "drained": True, "in_flight_jobs": 0}
-        with mock.patch.object(worker_drain, "request_worker_drain", side_effect=lambda *_a, **_kw: (clk_imm.__setitem__(0, 6.0), d_imm)[1]), self.assertRaises(worker_drain.WorkerDrainError) as ctx:
-            worker_drain.drain_and_wait(GATE_URL, SECRET_TOKEN, wait=True, timeout_seconds=5.0, if_not_draining=True, monotonic=lambda: clk_imm[0])
-        self.assertEqual((ctx.exception.drain_token, "timed out" in str(ctx.exception)), ("tok-123", True))
-
-        # wait=False preserves full request_timeout_seconds; wait=True bounds initial POST by wait_timeout and deadline.
-        seen_calls: list[tuple[float, float | None]] = []
-        with mock.patch.object(worker_drain, "request_worker_drain", side_effect=lambda *_a, **kw: (seen_calls.append((float(kw["timeout_seconds"]), kw.get("_deadline"))), d_imm)[1]):
-            worker_drain.drain_and_wait(GATE_URL, SECRET_TOKEN, wait=False, timeout_seconds=1.0, request_timeout_seconds=12.0, monotonic=lambda: 10.0)
-            worker_drain.drain_and_wait(GATE_URL, SECRET_TOKEN, wait=True, timeout_seconds=2.0, request_timeout_seconds=12.0, monotonic=lambda: 10.0)
-        self.assertEqual(seen_calls, [(12.0, None), (2.0, 12.0)])
-        slow_t = [10.0]
-        slow_op = mock.Mock(open=lambda req, timeout=0.0: (slow_t.__setitem__(0, 13.0), mock.MagicMock(__enter__=lambda s: s, __exit__=lambda *_a: None, status=200, read=lambda *_a: self.fail("must not read past deadline")))[1])
-        with self.assertRaisesRegex(worker_drain.WorkerDrainError, "timed out"):
-            worker_drain.drain_and_wait(GATE_URL, SECRET_TOKEN, wait=True, timeout_seconds=2.0, request_timeout_seconds=12.0, opener=slow_op, monotonic=lambda: slow_t[0])
-        with self.assertRaisesRegex(worker_drain.WorkerDrainError, "timed out"):
-            worker_drain.request_worker_drain(GATE_URL, SECRET_TOKEN, timeout_seconds=5.0, opener=mock.Mock(open=lambda *_a, **_kw: self.fail("must not open past per-request deadline")), _deadline=180.0, _monotonic=iter([0.0, 6.0]).__next__)
-
     def test_verify_active_drain_and_wait_draining_worker_ready_helpers(self) -> None:
         d_resp = {"reason": "upg [1]", "requested_by": "fleet-upgrade", "requested_at": 10.0, "drain_id": "1111222233334444"}
         d_mk = [{**d_resp, "worker_id": "*"}]

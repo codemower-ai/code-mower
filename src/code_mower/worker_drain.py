@@ -252,7 +252,6 @@ def request_worker_drain(
     control_plane_url: str, token: str, *, worker_id: str = GLOBAL_DRAIN_TARGET, reason: str = "",
     requested_by: str = "operator", if_not_draining: bool = False, timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
     allow_insecure_localhost: bool = False, opener: Any = None,
-    _deadline: float | None = None, _monotonic: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     """Send POST /worker/drain for global ('*') or a specific worker_id."""
     wid = _validate_worker_id(worker_id)
@@ -263,7 +262,7 @@ def request_worker_drain(
     payload: dict[str, Any] = {"worker_id": wid, "reason": clean_reason, "requested_by": clean_by}
     if if_not_draining:
         payload["if_not_draining"] = True
-    resp = _control_plane_request(control_plane_url, token, method="POST", endpoint="/worker/drain", payload=payload, timeout_seconds=timeout_seconds, allow_insecure_localhost=allow_insecure_localhost, opener=opener, conflict_on_409=True, _deadline=_deadline, _monotonic=_monotonic)
+    resp = _control_plane_request(control_plane_url, token, method="POST", endpoint="/worker/drain", payload=payload, timeout_seconds=timeout_seconds, allow_insecure_localhost=allow_insecure_localhost, opener=opener, conflict_on_409=True)
     in_flight, drained = _non_neg_int(resp.get("in_flight_jobs")), resp.get("drained")
     try:
         if resp.get("ok") is not True or resp.get("worker_id") != wid or resp.get("draining") is not True or in_flight is None or type(drained) is not bool or drained != (in_flight == 0) or resp.get("reason") != clean_reason or resp.get("requested_by") != clean_by:
@@ -392,28 +391,18 @@ def drain_and_wait(
     wait_timeout = _validate_timeout(timeout_seconds, "timeout_seconds", allow_zero=True, max_value=MAX_TIMEOUT_SECONDS)
     poll_interval = _validate_timeout(poll_interval_seconds, "poll_interval_seconds", allow_zero=False, max_value=MAX_TIMEOUT_SECONDS)
     req_timeout = _validate_timeout(request_timeout_seconds, "request_timeout_seconds", allow_zero=False, max_value=MAX_TIMEOUT_SECONDS)
-    started = float(monotonic())
-    deadline = started + wait_timeout
-    init_timeout = min(req_timeout, wait_timeout) if (wait and wait_timeout > 0) else req_timeout
-    drain_kw: dict[str, Any] = {"_deadline": deadline, "_monotonic": monotonic} if (wait and wait_timeout > 0) else {}
-    drain_resp = request_worker_drain(
-        control_plane_url, token, worker_id=worker_id, reason=reason, requested_by=requested_by,
-        if_not_draining=if_not_draining, timeout_seconds=init_timeout,
-        allow_insecure_localhost=allow_insecure_localhost, opener=opener, **drain_kw,
-    )
+    drain_resp = request_worker_drain(control_plane_url, token, worker_id=worker_id, reason=reason, requested_by=requested_by, if_not_draining=if_not_draining, timeout_seconds=req_timeout, allow_insecure_localhost=allow_insecure_localhost, opener=opener)
     if on_acquired is not None:
         on_acquired(drain_resp)
     wid = drain_resp["worker_id"]
-    acquired_token = drain_resp.get("drain_token") if isinstance(drain_resp.get("drain_token"), str) else None
-    remaining = int(drain_resp["in_flight_jobs"])
-    def _timeout_err() -> WorkerDrainError:
-        return WorkerDrainError(f"timed out after {wait_timeout:g}s waiting for worker drain ({wid}); {remaining} in-flight job(s) remaining", drain_token=acquired_token)
     base: dict[str, Any] = {**drain_resp, "waited": False, "polls": 0, "elapsed_seconds": 0.0}
-    if wait and wait_timeout > 0 and float(monotonic()) > deadline:
-        raise _timeout_err()
     if not wait or drain_resp["drained"]:
         return base
-    polls = 0
+    started, polls, remaining = float(monotonic()), 0, int(drain_resp["in_flight_jobs"])
+    deadline = started + wait_timeout
+    acquired_token = drain_resp.get("drain_token") if isinstance(drain_resp.get("drain_token"), str) else None
+    def _timeout_err() -> WorkerDrainError:
+        return WorkerDrainError(f"timed out after {wait_timeout:g}s waiting for worker drain ({wid}); {remaining} in-flight job(s) remaining", drain_token=acquired_token)
     try:
         while True:
             if (rem := deadline - float(monotonic())) <= 0:
