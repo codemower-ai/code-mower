@@ -501,11 +501,20 @@ def run_fleet_upgrade_orchestrator(
         if self_update._parse_version(recheck_ver) != self_update._parse_version(valid_ver):
             raise self_update.SelfUpdateError(f"release {valid_ver} is no longer available on PyPI (got {recheck_ver})")
 
+    def _local_pre_install_check() -> None:
+        _revalidate_release()
+        if loc_w_err := _local_worker_active_error(ssh_host=target.ssh_host, worker_status_fn=worker_status_fn, runner=runner, safe_env=safe_env, home=home):
+            raise self_update.SelfUpdateError(loc_w_err)
+
     def _local_kw(*, dry: bool, cur_ver: str | None = None) -> dict[str, Any]:
         kw: dict[str, Any] = {"version": (valid_ver if explicit_ver else None), "dry_run": dry, "skip_runner_venv": True, "run": runner, "env": safe_env, "home": home}
         if cur_ver is not None:
             kw["current_version"] = cur_ver
-        return {**kw, "opener": _static_pypi_opener(valid_ver)} if self_update_fn is None else kw
+        if self_update_fn is None:
+            kw["opener"] = _static_pypi_opener(valid_ver)
+            if not dry:
+                kw["pre_install_check"] = _local_pre_install_check
+        return kw
 
     def _probe_live_cli(*, lock: bool = True) -> str:
         info = self_update.detect_installation()
