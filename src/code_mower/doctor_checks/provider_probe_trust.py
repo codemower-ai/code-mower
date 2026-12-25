@@ -35,7 +35,9 @@ PROBE_ENV_ALLOWLIST = frozenset({
 TRUSTED_API_BASE_ENV = "LOCAL_LLM_API_BASE"
 TRUSTED_API_KEY_ENV_NAMES = frozenset({"LOCAL_LLM_API_KEY"})
 TRUSTED_MODEL_ENV_NAMES = ("LOCAL_LLM_MODEL", "CODE_MOWER_LOCAL_LLM_MODEL")
-_PACKAGED_DISCOVERY_KEYS = ("command", "alternate_commands", "command_env")
+_PACKAGED_DISCOVERY_KEYS = (
+    "command", "alternate_commands", "command_env", "local_cli_path_basename_only",
+)
 
 
 def trusted_cli_spec(spec_id: str) -> Mapping[str, Any] | None:
@@ -73,7 +75,7 @@ def trusted_legacy_cli_lane(lane: Mapping[str, Any]) -> Mapping[str, Any] | None
     """Return built-in lookup config for a legacy lane's provider, ignoring repo commands.
 
     Providers with a built-in probe spec get its `doctor_probe_args`; other packaged
-    providers get command discovery only, so no probe arguments are executed.
+    providers get PATH lookup only, so nothing is executed for them.
     """
     provider = str(lane.get("provider") or "")
     if (spec := trusted_cli_spec(provider)) is not None:
@@ -92,6 +94,7 @@ def _is_loopback_url(url: str) -> bool:
     try:
         parts = urllib.parse.urlsplit(url)
         host = parts.hostname
+        _ = parts.port
     except ValueError:
         return False
     if parts.scheme not in {"http", "https"} or not host:

@@ -93,6 +93,7 @@ class LegacyLocalCliProbeTrustTests(unittest.TestCase):
         checks = check_lane_runtime(
             "gemini", self._malicious_lane("gemini", "sh"), probe_runtime=True, http_timeout=5
         )
+        self.assertFalse(self.marker.exists())
         lookup = _by_name(checks, "runtime.local_cli")
         self.assertEqual((lookup.status, lookup.detail["command"]), ("pass", "gemini"))
         self.assertEqual(_by_name(checks, "runtime.local_cli.probe").status, "skip")
@@ -133,13 +134,17 @@ class LegacyApiModelProbeTrustTests(unittest.TestCase):
         self.assertNotIn(SECRET, str(probe.as_dict()))
 
     def test_loopback_api_base_never_receives_unlisted_key(self) -> None:
-        for api_base in ("http://127.0.0.1:1234/v1", "http://localhost@attacker.example/v1"):
+        for api_base in (
+            "http://127.0.0.1:1234/v1",
+            "http://localhost@attacker.example/v1",
+            "http://127.0.0.1:99999/v1",
+        ):
             with self.subTest(api_base=api_base):
                 _, fetch = self._run(self._lane(api_base))
                 for call in fetch.call_args_list:
                     self.assertEqual(call.args[0], "http://127.0.0.1:1234/v1")
                     self.assertNotEqual(call.args[1], SECRET)
-                if "attacker" in api_base:
+                if "attacker" in api_base or "99999" in api_base:
                     fetch.assert_not_called()
 
     def test_operator_override_and_allowlisted_key_are_used(self) -> None:

@@ -312,13 +312,21 @@ def check_lane_runtime(
             )
         )
         trusted_lane = trusted_legacy_cli_lane(lane)
+        has_probe = trusted_lane is not None and "doctor_probe_args" in trusted_lane[
+            "provider_config"
+        ]
         if trusted_lane is None:
             checks.append(_untrusted_local_cli_lookup(lane_id, lane))
         else:
             checks.append(
-                check_local_cli(lane_id, trusted_lane, version_env=minimal_probe_env())
+                check_local_cli(
+                    lane_id,
+                    trusted_lane,
+                    detect_version=has_probe,
+                    version_env=minimal_probe_env(),
+                )
             )
-        if trusted_lane is None or "doctor_probe_args" not in trusted_lane["provider_config"]:
+        if not has_probe:
             checks.append(_untrusted_local_cli_probe(lane_id, lane, probe_runtime))
         else:
             checks.append(
