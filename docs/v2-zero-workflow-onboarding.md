@@ -259,18 +259,19 @@ code-mower doctor --packaged-starter --repo owner/repo --gate-app-id <app-id> --
 
 ## Slimmed v2 Core CLI Surface
 
-`code-mower --help` lists only the 11 core commands:
+`code-mower --help` lists only the 12 core commands:
 
 | Command | Purpose |
 | --- | --- |
-| `init` | Render safe easy-mode setup output. |
-| `doctor` | Check runtime, GitHub access, reviewer setup, and privacy settings. |
-| `policy` | Inspect the effective 6 control knobs. |
+| `init` | Render safe easy-mode setup output (`.code-mower/policy.yml`, agent rules, and tier-appropriate `docs/SECURITY.md` templates). |
+| `doctor` | Check runtime, GitHub access, reviewer setup, fleet alignment, and privacy settings. |
+| `policy` | Inspect and validate the 6 core control knobs plus optional `effort`, `steward`, `publication`, `auto_approve`, and `auto_merge`. |
 | `preflight` | Run local cross-vendor pre-flight audit (non-merge-authority). |
-| `upgrade` | Upgrade managed workflows in place while preserving repository settings. |
+| `app` | Provision a self-hosted Cloud Gate GitHub App (`code-mower app create`). |
+| `worker` | Pair, initialize, smoke-test, upgrade, and manage the outbound-HTTPS audit worker daemon. |
+| `upgrade` | Upgrade managed workflows or orchestrate a full Day-2 fleet upgrade (`code-mower upgrade --fleet`). |
 | `gate` | Explain a PR's current gate verdict or record an audit decision. |
 | `replay` | Run read-only local retroactive PR replay on recent commits. |
-| `runners` | Inspect, upgrade, and onboard self-hosted audit runners. |
 | `board` | Serve, record, or manage a persistent local lane visibility board. |
 | `mcp` | Run the read-only MCP server or look up sanitized local audit verdicts. |
 | `smoke` | Verify end-to-end red -> fixed -> green seeded-defect gate enforcement. |
@@ -278,7 +279,7 @@ code-mower doctor --packaged-starter --repo owner/repo --gate-app-id <app-id> --
 Run `code-mower --help-all` to list the optional plugin-ready integrations
 (`slack`, `tracker`, `context-graph`, `context-packs`, `cloud`, `calibration`,
 `release`, `builder-experiment`, `telemetry`, `productivity`,
-`reviewer-metrics`) and the legacy/internal workflow commands. Optional
+`reviewer-metrics`) and the legacy/internal workflow commands (including legacy `runners`). Optional
 integrations load lazily. A missing integration reports which one to install
 instead of breaking the core CLI. Cloud-first v2 workflows do not require
 the local Board LaunchAgent daemon.
@@ -333,7 +334,11 @@ code-mower worker service status
 code-mower worker service restart
 code-mower worker service install --control-plane-url https://<your-gate-host> --lanes codex,claude
 
-# Upgrade code-mower on the worker host and restart the LaunchAgent:
+# Orchestrate a Day-2 fleet upgrade from a workstation with SSH + CODE_MOWER_WORKER_TOKEN (globally drains worker pool '*' before upgrading the SSH worker):
+code-mower upgrade --fleet --worker-host <worker-host> --version 3.2.0
+code-mower upgrade --fleet --worker-host <worker-host> --version 3.2.0 --apply
+
+# Upgrade code-mower directly on the worker host and restart the LaunchAgent:
 code-mower worker self-update --apply
 
 # Run in the foreground without LaunchAgent (e.g., Linux/Docker or debugging):
