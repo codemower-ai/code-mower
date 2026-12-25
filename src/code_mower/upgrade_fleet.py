@@ -128,7 +128,10 @@ def resolve_fleet_connection(
                 resolved_token = worker._validate_secret_token(env_token, worker.WORKER_TOKEN_ENV_KEY)
         return FleetConnection(gate_url=norm_gate_url, worker_cp_url=(norm_gate_url if not skip_worker else None), worker_token=resolved_token)
     except (ValueError, worker.WorkerError, worker_drain.WorkerDrainError, worker_service.WorkerServiceError) as exc:
-        raise type(exc)(worker_upgrade._scrub(str(exc), *env_secrets)) from None
+        msg = worker_upgrade._scrub(str(exc), *env_secrets)
+        if isinstance(exc, worker_drain.WorkerDrainError):
+            raise type(exc)(msg, status_code=exc.status_code) from None
+        raise type(exc)(msg) from None
 
 
 def _venv_root(py_path: Path) -> Path | None:
@@ -136,24 +139,26 @@ def _venv_root(py_path: Path) -> Path | None:
     return root.resolve() if (root / "pyvenv.cfg").is_file() else None
 
 
+def _same_path(left: Path, right: Path) -> bool:
+    try:
+        return os.path.samefile(left, right)
+    except OSError:
+        return left.resolve() == right.resolve()
+
+
 _LAUNCHD_PROGRAM_RE = re.compile(r"^\s*program\s*=\s*(.+?)\s*$", re.MULTILINE)
 
 
 def _same_py_env(cli_py: Path, c_venv: Path | None, daemon_py: Path) -> str | None:
     d_venv = _venv_root(daemon_py) or _venv_root(daemon_py.resolve())
-    if (d_venv == c_venv) if (d_venv is not None or c_venv is not None) else (daemon_py.resolve() == cli_py.resolve()):
-        return (
-            f"local CLI ({cli_py}) and local worker LaunchAgent ({daemon_py}) share the same Python environment; "
-            "pass --skip-local to avoid mutating the running local worker environment without draining"
-        )
+    same = _same_path(d_venv, c_venv) if (d_venv is not None and c_venv is not None) else (_same_path(daemon_py, cli_py) if (d_venv is None and c_venv is None) else False)
+    if same:
+        return f"local CLI ({cli_py}) and local worker LaunchAgent ({daemon_py}) share the same Python environment; pass --skip-local to avoid mutating the running local worker environment without draining"
     return None
 
 
 def shared_local_worker_venv_error(
-    *,
-    home: Path | None,
-    env: Mapping[str, str],
-    cli_python: str | Path | None = None,
+    *, home: Path | None, env: Mapping[str, str], cli_python: str | Path | None = None,
     run: worker_upgrade.RunFn | None = None,
 ) -> str | None:
     """Return an error string if the local CLI and any local worker LaunchAgent share one Python environment."""
@@ -181,8 +186,7 @@ def shared_local_worker_venv_error(
         return _same_py_env(cli_py, c_venv, Path(os.path.abspath(str(prog[0]))))
 
     for plist_path in candidates:
-        is_worker_name = plist_path == default_plist or plist_path.name.startswith(worker_service.LAUNCHAGENT_LABEL)
-        if (err := _inspect_plist(plist_path, required=is_worker_name)) is not None:
+        if (err := _inspect_plist(plist_path, required=(plist_path == default_plist))) is not None:
             return err
     if sys.platform == "darwin":
         runner = subprocess.run if run is None else run
@@ -202,12 +206,17 @@ def shared_local_worker_venv_error(
                 if loaded_pl not in checked and (err := _inspect_plist(loaded_pl, required=True)) is not None:
                     return err
             m_args, m_prog = worker_service._LAUNCHD_ARGS_RE.search(out), _LAUNCHD_PROGRAM_RE.search(out)
-            args0 = next((ln.strip() for ln in m_args.group(1).splitlines() if ln.strip()), None) if m_args is not None else None
+            loaded_args = [ln.strip() for ln in m_args.group(1).splitlines() if ln.strip()] if m_args is not None else []
+            if loaded_args and not worker_service._is_worker_prog(loaded_args):
+                return f"loaded LaunchAgent {worker_service.LAUNCHAGENT_LABEL} in {domain} has unrecognized arguments; pass --skip-local"
             prog_val = m_prog.group(1).strip() if m_prog is not None else None
-            loaded_exes = [p for p in (args0, prog_val) if p]
+            loaded_exes = [p for p in (loaded_args[0] if loaded_args else None, prog_val) if p]
             if not loaded_exes:
                 return f"unable to verify loaded LaunchAgent {worker_service.LAUNCHAGENT_LABEL} interpreter in {domain} for shared-environment safety; pass --skip-local"
             for interp in dict.fromkeys(loaded_exes):
+                interp_path = Path(interp)
+                if not (os.path.isabs(interp) and worker_service._PY_NAME_RE.fullmatch(interp_path.name) and interp_path.exists()):
+                    return f"loaded LaunchAgent {worker_service.LAUNCHAGENT_LABEL} in {domain} uses unrecognized or unresolvable interpreter ({interp}); pass --skip-local"
                 if (err := _same_py_env(cli_py, c_venv, Path(os.path.abspath(interp)))) is not None:
                     return err
     return None

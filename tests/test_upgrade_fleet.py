@@ -170,17 +170,24 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             os.chmod(plist, 0o600)
 
             self.assertIn("share the same Python environment", upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=shared_py, run=not_loaded) or "")
+            # Sibling unrelated plist matching prefix does not trigger false failure.
+            sibling = plist.parent / f"{worker_service.LAUNCHAGENT_LABEL}.helper.plist"
+            sibling.write_bytes(plistlib.dumps({"Label": f"{worker_service.LAUNCHAGENT_LABEL}.helper", "ProgramArguments": ["/bin/true"]}))
+            os.chmod(sibling, 0o600)
             self.assertIsNone(upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=other_py, run=not_loaded))
-            # Custom on-disk plist pointing to other_py still fails closed if loaded launchctl program uses shared_py.
+            sibling.unlink()
+            # Custom on-disk plist pointing to other_py still fails closed if loaded launchctl program uses shared_py or an unrecognized shell wrapper.
             custom_plist = home / "outside-worker.plist"
             custom_plist.write_bytes(plistlib.dumps({"Label": worker_service.LAUNCHAGENT_LABEL, "ProgramArguments": [str(other_py), "-P", "-m", "code_mower.worker"]}))
             os.chmod(custom_plist, 0o600)
             plist.unlink()
             loaded_run = lambda *_a, **_kw: subprocess.CompletedProcess([], 0, f"\tpath = {custom_plist}\n\tprogram = {shared_py}\n", "")  # noqa: E731
+            shell_run = lambda *_a, **_kw: subprocess.CompletedProcess([], 0, f"\tpath = {custom_plist}\n\tprogram = /bin/sh\n", "")  # noqa: E731
             no_prog_run = lambda *_a, **_kw: subprocess.CompletedProcess([], 0, f"\tpath = {custom_plist}\n", "")  # noqa: E731
             err_run = lambda *_a, **_kw: subprocess.CompletedProcess([], 1, "", "permission denied")  # noqa: E731
             with mock.patch.object(sys, "platform", "darwin"):
                 self.assertIn("share the same Python environment", upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=shared_py, run=loaded_run) or "")
+                self.assertIn("unrecognized or unresolvable interpreter", upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=shared_py, run=shell_run) or "")
                 self.assertIn("unable to verify loaded LaunchAgent", upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=shared_py, run=no_prog_run) or "")
                 self.assertIn("launchctl exit 1", upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=other_py, run=err_run) or "")
             plist.write_text("corrupt", encoding="utf-8")
