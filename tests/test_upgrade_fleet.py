@@ -299,7 +299,7 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             def _dry_only_su(**kw: Any) -> dict[str, Any]:
                 if not kw.get("dry_run"):
                     raise AssertionError("must skip pip when shared CLI already upgraded")
-                order.append("local_preflight")
+                order.append(f"local_preflight:{kw.get('current_version')}")
                 return {"ok": True, "status": "dry_run"}
             @contextlib.contextmanager
             def _rec_lock(vp: Path, **kw: Any) -> Any:
@@ -307,7 +307,15 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
                 yield
             with mock.patch.object(self_update, "_cli_venv_root", return_value=home / "venv"), mock.patch.object(runners, "_venv_upgrade_lock", side_effect=_rec_lock), mock.patch.object(self_update, "_verify_installed_version", side_effect=["3.1.0", "3.2.0"]), mock.patch.object(self_update, "run_self_update", side_effect=_dry_only_su), mock.patch.object(worker_service, "run_worker_self_update", side_effect=lambda **kw: (seen_w_env.append(dict(kw["env"])), w_upd(**kw))[1]):
                 rep_loc = upgrade_fleet.run_fleet_upgrade(**{**common_kw, "worker_update_fn": None}, worker_host="local", status_fn=_mk_status("worker_update:local"))
-            self.assertEqual((rep_loc["ok"], next(s for s in rep_loc["steps"] if s["step"] == "local_cli")["status"], order, any(t == 0.0 for _, t in locked_venvs), worker.WORKER_TOKEN_ENV_KEY in seen_w_env[0]), (True, "up_to_date", ["cloud_gate", "local_preflight", "drain", "worker_update:local", "resume", "doctor:local"], True, False))
+            self.assertEqual((rep_loc["ok"], next(s for s in rep_loc["steps"] if s["step"] == "local_cli")["status"], order, any(t == 0.0 for _, t in locked_venvs), worker.WORKER_TOKEN_ENV_KEY in seen_w_env[0]), (True, "up_to_date", ["cloud_gate", "local_preflight:3.1.0", "drain", "worker_update:local", "resume", "doctor:local"], True, False))
+            # CLI venv lock contention fails BEFORE draining the local worker; explicit --version passes on-disk current_version.
+            drain_hit, exp_su = [], []
+            with mock.patch.object(self_update, "_cli_venv_root", return_value=home / "venv"), mock.patch.object(runners, "_venv_upgrade_lock", side_effect=runners.RunnerError("venv lock busy")), mock.patch.object(self_update, "_verify_installed_version", return_value="3.1.0"):
+                lock_fail = upgrade_fleet.run_fleet_upgrade(**{**common_kw, "worker_update_fn": None, "self_update_fn": lambda **_kw: {"ok": True, "status": "dry_run"}, "drain_fn": lambda *_a, **_kw: drain_hit.append(True)}, worker_host="local")
+            self.assertEqual((lock_fail["ok"], drain_hit, "venv lock busy" in next(s for s in lock_fail["steps"] if s["step"] == "worker")["error"]), (False, [], True))
+            with mock.patch.object(self_update, "_cli_venv_root", return_value=None), mock.patch.object(self_update, "_verify_installed_version", return_value="3.1.0"), mock.patch.object(self_update, "run_self_update", side_effect=lambda **kw: (exp_su.append((kw["version"], kw.get("current_version"))), {"ok": True, "status": "updated", "new_version": "3.2.0"})[1]):
+                exp_rep = upgrade_fleet.run_fleet_upgrade(apply=True, version="3.2.0", fleet_config=cfg, skip_cloud_gate=True, skip_worker=True, skip_doctor=True, fetch_version=lambda: "3.2.0", run=no_local_worker, env={"HOME": str(home)}, home=home)
+            self.assertEqual((exp_rep["ok"], exp_su), (True, [("3.2.0", "3.1.0")]))
 
             # Implicit upgrade probes live on-disk CLI BEFORE draining or running pip: refuses downgrade when disk > target, and passes current_version=disk when disk < target.
             w_called, seen_su = [], []

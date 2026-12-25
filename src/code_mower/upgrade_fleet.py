@@ -520,10 +520,9 @@ def run_fleet_upgrade_orchestrator(
                 if self_update._parse_version(live_cli) == self_update._parse_version(valid_ver):
                     steps.append({"step": "local_cli", "ok": True, "status": "up_to_date", "target_version": valid_ver, "new_version": live_cli})
                     return
-                if not explicit_ver:
-                    if self_update._parse_version(live_cli) > self_update._parse_version(valid_ver):
-                        raise self_update.SelfUpdateError(f"local CLI on disk ({live_cli}) is ahead of target {valid_ver}; pass --version {valid_ver} to pin")
-                    cur_override = live_cli
+                if not explicit_ver and self_update._parse_version(live_cli) > self_update._parse_version(valid_ver):
+                    raise self_update.SelfUpdateError(f"local CLI on disk ({live_cli}) is ahead of target {valid_ver}; pass --version {valid_ver} to pin")
+                cur_override = live_cli
             if apply and not local_worker_first:
                 if loc_w_err := _local_worker_active_error(ssh_host=target.ssh_host, worker_status_fn=worker_status_fn, runner=runner, safe_env=safe_env, home=home):
                     raise self_update.SelfUpdateError(loc_w_err)
@@ -554,22 +553,17 @@ def run_fleet_upgrade_orchestrator(
         elif not apply:
             steps.append({"step": "worker", "ok": True, "status": "planned", "host": safe_host, "worker_id": wid, "control_plane_url": safe_cp_url, "actions": ["drain", "self-update", "resume", "verify-convergence"]})
         else:
-            eff_worker_update_fn = worker_update_fn
-            if local_worker_first and eff_worker_update_fn is None:
-                def _locked_local_worker_update(**kw: Any) -> dict[str, Any]:
-                    cli_venv = self_update._cli_venv_root(self_update.detect_installation())
-                    with (runners._venv_upgrade_lock(cli_venv, timeout_seconds=0.0) if cli_venv is not None else nullcontext()):
-                        return worker_service.run_worker_self_update(**kw, run=runner, env=safe_env, home=home)
-                eff_worker_update_fn = _locked_local_worker_update
             try:
-                w_res = worker_upgrade.upgrade_worker_safely(
-                    cp_url=conn.worker_cp_url or "", token=conn.worker_token or "", target_version=valid_ver,
-                    explicit_version=explicit_ver, ssh_host=target.ssh_host, worker_id=wid, drain_timeout=valid_drain_timeout,
-                    settle_timeout=valid_settle_timeout, allow_insecure_localhost=allow_insecure_localhost,
-                    env_token=eff_env_token, worker_status_fn=worker_status_fn, worker_update_fn=eff_worker_update_fn,
-                    drain_fn=drain_fn, resume_fn=resume_fn, status_fn=status_fn, run=runner, env=safe_env,
-                    home=home, sleep=sleep, monotonic=monotonic,
-                )
+                cli_venv = self_update._cli_venv_root(self_update.detect_installation()) if (local_worker_first and worker_update_fn is None) else None
+                with (runners._venv_upgrade_lock(cli_venv, timeout_seconds=0.0) if cli_venv is not None else nullcontext()):
+                    w_res = worker_upgrade.upgrade_worker_safely(
+                        cp_url=conn.worker_cp_url or "", token=conn.worker_token or "", target_version=valid_ver,
+                        explicit_version=explicit_ver, ssh_host=target.ssh_host, worker_id=wid, drain_timeout=valid_drain_timeout,
+                        settle_timeout=valid_settle_timeout, allow_insecure_localhost=allow_insecure_localhost,
+                        env_token=eff_env_token, worker_status_fn=worker_status_fn, worker_update_fn=worker_update_fn,
+                        drain_fn=drain_fn, resume_fn=resume_fn, status_fn=status_fn, run=runner, env=safe_env,
+                        home=home, sleep=sleep, monotonic=monotonic,
+                    )
             except Exception as exc:
                 w_res = {"step": "worker", "ok": False, "status": "error", "host": safe_host, "worker_id": wid, "control_plane_url": safe_cp_url, "error": _scrub_all(str(exc)) or type(exc).__name__}
             steps.append(w_res)
@@ -587,7 +581,7 @@ def run_fleet_upgrade_orchestrator(
                     elif not explicit_ver and self_update._parse_version(pre_cur) > self_update._parse_version(valid_ver):
                         raise self_update.SelfUpdateError(f"local CLI on disk ({pre_cur}) is ahead of target {valid_ver}; pass --version {valid_ver} to pin")
                 if not pre_already:
-                    pre_loc = (self_update_fn or self_update.run_self_update)(**_local_kw(dry=True, cur_ver=(None if explicit_ver else pre_cur)))
+                    pre_loc = (self_update_fn or self_update.run_self_update)(**_local_kw(dry=True, cur_ver=pre_cur))
                     if not isinstance(pre_loc, Mapping) or pre_loc.get("ok") is not True:
                         raise self_update.SelfUpdateError(str((pre_loc.get("error") if isinstance(pre_loc, Mapping) else None) or "local CLI upgrade preflight failed"))
             except Exception as exc:
