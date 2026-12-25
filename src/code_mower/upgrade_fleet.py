@@ -485,8 +485,14 @@ def run_fleet_upgrade_orchestrator(
         steps.append(cg)
         failed = not cg["ok"]
 
+    isolated_inst_env = {
+        **{k: v for k, v in safe_env.items() if not k.upper().startswith(("PIP_", "PYTHON", "UV_")) and k.upper() not in {"VIRTUAL_ENV", "CONDA_PREFIX"}},
+        "PIP_CONFIG_FILE": os.devnull, "PIP_USER": "0", "PYTHONNOUSERSITE": "1",
+        "PYTHONSAFEPATH": "1", "UV_NO_CACHE": "1", "UV_NO_CONFIG": "1",
+    }
+
     def _local_kw(*, dry: bool, cur_ver: str | None = None) -> dict[str, Any]:
-        kw: dict[str, Any] = {"version": (valid_ver if explicit_ver else None), "dry_run": dry, "skip_runner_venv": True, "run": runner, "env": safe_env, "home": home}
+        kw: dict[str, Any] = {"version": (valid_ver if explicit_ver else None), "dry_run": dry, "skip_runner_venv": True, "run": runner, "env": isolated_inst_env, "home": home}
         if cur_ver is not None:
             kw["current_version"] = cur_ver
         return {**kw, "opener": _static_pypi_opener(valid_ver)} if self_update_fn is None else kw
@@ -573,7 +579,7 @@ def run_fleet_upgrade_orchestrator(
                         if installed is None or self_update._parse_version(installed) != self_update._parse_version(valid_ver):
                             return {"ok": False, "status": "error", "current_version": s_cur or __version__, "new_version": installed, "error": f"installed version verification reported {installed or 'unknown'} instead of target {valid_ver}"}
                         return {"ok": True, "status": "up_to_date", "current_version": s_cur or installed, "new_version": installed}
-                    inst_env = {**safe_env, "PYTHONSAFEPATH": "1", **(s_env or {})}
+                    inst_env = {**isolated_inst_env, **(s_env or {})}
                     proc = runner(s_cmd, shell=False, capture_output=True, text=True, check=False, timeout=self_update.INSTALLER_TIMEOUT, env=inst_env)
                     if proc.returncode != 0:
                         detail = (proc.stderr or proc.stdout or "").strip().splitlines()
@@ -630,15 +636,16 @@ def run_fleet_upgrade_orchestrator(
                         )
                         if not same_interp and not pre_already:
                             raise self_update.SelfUpdateError("local LaunchAgent worker uses a different Python environment than the local CLI; upgrade the worker and CLI separately (stop the local worker before mutating the local CLI)")
-                    if (not pre_already) or (apply and same_interp):
+                    if pre_already:
+                        if apply and self_update_fn is None and same_interp:
+                            shared_cli_plan = (None, None, "", pre_cur)
+                    else:
                         pre_loc = (self_update_fn or self_update.run_self_update)(**_local_kw(dry=True, cur_ver=pre_cur))
                         if not isinstance(pre_loc, Mapping) or pre_loc.get("ok") is not True:
                             raise self_update.SelfUpdateError(str((pre_loc.get("error") if isinstance(pre_loc, Mapping) else None) or "local CLI upgrade preflight failed"))
                         if apply and self_update_fn is None and same_interp:
                             cmd = pre_loc.get("command")
-                            if pre_already:
-                                shared_cli_plan = (None, None, str(pre_loc.get("installer") or ""), pre_cur)
-                            elif isinstance(cmd, list) and cmd:
+                            if isinstance(cmd, list) and cmd:
                                 shared_cli_plan = (list(cmd), dict(pre_loc["command_env"]) if isinstance(pre_loc.get("command_env"), Mapping) else None, str(pre_loc.get("installer") or ""), pre_cur)
             except Exception as exc:
                 steps.append({"step": "preflight", "ok": False, "status": "error", "error": _scrub_all(str(exc)) or type(exc).__name__})
