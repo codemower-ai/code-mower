@@ -147,10 +147,13 @@ def _strict_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
+def _strip_ctrl(val: object) -> str:
+    return " ".join("".join(ch if (32 <= ord(ch) < 127) else " " for ch in str(val or "")).split())
+
+
 def _sanitize_remote_text(val: object, *, fallback: str = "", extra_secrets: Sequence[str | None] = ()) -> str:
     all_secrets = (*_env_secret_values(os.environ), *extra_secrets)
-    scrubbed = worker_upgrade._scrub(str(val or ""), *all_secrets)
-    clean = " ".join("".join(ch if (32 <= ord(ch) < 127) else " " for ch in scrubbed).split())[:64]
+    clean = _strip_ctrl(worker_upgrade._scrub(str(val or ""), *all_secrets))[:64]
     return worker_upgrade._scrub(clean or fallback, *all_secrets)
 
 
@@ -243,11 +246,11 @@ def _static_pypi_opener(ver: str) -> Callable[..., Any]:
 
 
 _SUBPROCESS_DOCTOR_SCRIPT = (
-    "import json, sys; from pathlib import Path; from code_mower import __version__, doctor_fleet; "
-    "c = json.loads(sys.stdin.read()); r = doctor_fleet.run_fleet_doctor("
-    "fleet_config=Path(c['fleet_config']) if c['fleet_config'] else None, cloud_gate_url=c['cloud_gate_url'], "
-    "worker_host=c['worker_host'], target_version=c['target_version'], skip_smoke=bool(c['skip_smoke']), "
-    "home=Path(c['home']) if c['home'] else None); print(json.dumps({**r.as_dict(), 'cli_version': __version__}, sort_keys=True))"
+    "import inspect, json, sys; from pathlib import Path; from code_mower import __version__, doctor_fleet; "
+    "c = json.loads(sys.stdin.read()); hk = 'worker_host' if 'worker_host' in inspect.signature(doctor_fleet.run_fleet_doctor).parameters else 'runners_host'; "
+    "r = doctor_fleet.run_fleet_doctor(fleet_config=Path(c['fleet_config']) if c['fleet_config'] else None, cloud_gate_url=c['cloud_gate_url'], "
+    "target_version=c['target_version'], skip_smoke=bool(c['skip_smoke']), home=Path(c['home']) if c['home'] else None, **{hk: c['worker_host']}); "
+    "print(json.dumps({**r.as_dict(), 'cli_version': __version__}, sort_keys=True))"
 )
 _PY_ENV_OVERRIDE_KEYS = frozenset({"PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE", "PYTHONEXECUTABLE", "__PYVENV_LAUNCHER__"})
 
@@ -347,6 +350,8 @@ def run_fleet_upgrade_orchestrator(
         cfg, cfg_err = doctor_fleet._load_fleet_config(fleet_config=fleet_config, env=eff_env, home=home)
         if cfg_err is not None:
             raise ValueError(cfg_err.message)
+        raw_repos = cfg.get("repos") if fleet_config is not None else (eff_env.get("CODE_MOWER_FLEET_REPOS") or cfg.get("repos"))
+        valid_repos = doctor_fleet._parse_repo_list(raw_repos) if not skip_doctor else []
         def _checked_host(val: object, label: str) -> str:
             if not isinstance(val, str) or not val.strip():
                 raise ValueError(f"{label} must be a non-empty string")
@@ -380,9 +385,7 @@ def run_fleet_upgrade_orchestrator(
         return worker_upgrade._scrub(msg, conn.worker_token, *env_secrets)
 
     def _clean_text(val: object, *, max_len: int = 256) -> str:
-        scrubbed = _scrub_all(str(val or ""))
-        clean = " ".join("".join(ch if (32 <= ord(ch) < 127) else " " for ch in scrubbed).split())[:max_len]
-        return _scrub_all(clean)
+        return _scrub_all(_strip_ctrl(_scrub_all(str(val or "")))[:max_len])
     safe_host = _scrub_all(host_label)
     safe_gate_url = _scrub_all(conn.gate_url) if conn.gate_url is not None else None
     safe_cp_url = _scrub_all(conn.worker_cp_url) if conn.worker_cp_url is not None else None
@@ -495,8 +498,9 @@ def run_fleet_upgrade_orchestrator(
         _run_local_step()
         _run_worker_step()
 
-    doc_worker_host = host_label if (not skip_worker or worker_host is not None) else None
-    safe_doc_worker_host = safe_host if (not skip_worker or worker_host is not None) else None
+    has_doc_host = not skip_worker or worker_host is not None or cfg.get("worker_host") is not None
+    doc_worker_host = host_label if has_doc_host else None
+    safe_doc_worker_host = safe_host if has_doc_host else None
     if skip_doctor:
         steps.append({"step": "doctor", "ok": True, "status": "skipped"})
     elif failed:
@@ -511,8 +515,7 @@ def run_fleet_upgrade_orchestrator(
         doc_gate_url = "" if skip_cloud_gate else conn.gate_url
         try:
             if doctor_fn is None and not skip_local:
-                repo_cnt = len(cfg["repos"]) if isinstance(cfg.get("repos"), list) else 0
-                rep_dict = _run_installed_cli_doctor(cli_python=cli_python, fleet_config=fleet_config, cloud_gate_url=doc_gate_url, worker_host=doc_worker_host, target_version=valid_ver, skip_smoke=skip_smoke, doc_env=doc_env, home=home, runner=runner, timeout=600.0 + repo_cnt * 30.0)
+                rep_dict = _run_installed_cli_doctor(cli_python=cli_python, fleet_config=fleet_config, cloud_gate_url=doc_gate_url, worker_host=doc_worker_host, target_version=valid_ver, skip_smoke=skip_smoke, doc_env=doc_env, home=home, runner=runner, timeout=600.0 + len(valid_repos) * 30.0)
             else:
                 rep_dict = (doctor_fn or doctor_fleet.run_fleet_doctor)(fleet_config=fleet_config, cloud_gate_url=doc_gate_url, worker_host=doc_worker_host, target_version=valid_ver, skip_smoke=skip_smoke, env=doc_env, home=home).as_dict()
             summary = rep_dict["summary"]
@@ -546,16 +549,16 @@ run_fleet_upgrade = run_fleet_upgrade_orchestrator
 
 def render_fleet_upgrade_text(report: Mapping[str, Any]) -> str:
     lines = [
-        f"Code Mower upgrade --fleet ({report.get('mode')})",
-        f"Status: {report.get('status')} (target: v{report.get('target_version')}, worker_host: {report.get('worker_host')})",
-        *([f"error: {report['error']}"] if report.get("error") else []),
+        f"Code Mower upgrade --fleet ({_strip_ctrl(report.get('mode'))})",
+        f"Status: {_strip_ctrl(report.get('status'))} (target: v{_strip_ctrl(report.get('target_version'))}, worker_host: {_strip_ctrl(report.get('worker_host'))})",
+        *([f"error: {_strip_ctrl(report['error'])}"] if report.get("error") else []),
     ]
     for s in report.get("steps") or ():
         if isinstance(s, Mapping):
-            err_txt = f" - {s['error']}" if s.get("error") else ""
-            lines.append(f"- {s.get('step')}: {s.get('status')}{err_txt}")
+            err_txt = f" - {_strip_ctrl(s['error'])}" if s.get("error") else ""
+            lines.append(f"- {_strip_ctrl(s.get('step'))}: {_strip_ctrl(s.get('status'))}{err_txt}")
             if s.get("remediation"):
-                lines.append(f"  remediation: {s['remediation']}")
+                lines.append(f"  remediation: {_strip_ctrl(s['remediation'])}")
     return "\n".join(lines) + "\n"
 
 
@@ -572,7 +575,7 @@ def main_fleet_upgrade(args: Any) -> int:
         )
     except (ValueError, worker.WorkerError, worker_drain.WorkerDrainError, worker_service.WorkerServiceError, runners.RunnerError, self_update.SelfUpdateError) as exc:
         msg = worker_upgrade._scrub(str(exc), os.environ.get(worker.WORKER_TOKEN_ENV_KEY))
-        print(json.dumps({"schema_version": SCHEMA_VERSION, "mode": "apply" if args.apply else "dry-run", "ok": False, "status": "error", "error": msg}, indent=2, sort_keys=True) if args.json else f"error: {msg}", file=sys.stdout if args.json else sys.stderr)
+        print(json.dumps({"schema_version": SCHEMA_VERSION, "mode": "apply" if args.apply else "dry-run", "ok": False, "status": "error", "error": msg}, indent=2, sort_keys=True) if args.json else f"error: {_strip_ctrl(msg)}", file=sys.stdout if args.json else sys.stderr)
         return 2
     print(json.dumps(report, indent=2, sort_keys=True) if args.json else render_fleet_upgrade_text(report), end="\n" if args.json else "")
     return 0 if report["ok"] else 1
