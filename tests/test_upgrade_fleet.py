@@ -258,11 +258,13 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             doc_txt = upgrade_fleet.render_fleet_upgrade_text({**doc_rep, "steps": [*doc_rep["steps"], {"step": "worker", "status": "error", "error": "boom\x1b[31m\nraw"}]})
             self.assertEqual((doc_rep["ok"], seen_loc_vers, seen_doc, doc_step["failed_checks"][0]["name"], SECRET_TOKEN in json.dumps(doc_rep), "\x1b" in doc_step["failed_checks"][0]["message"], "\x1b" in doc_txt), (False, [None], [("", "mac-mini.local")], "fleet.worker_version", False, False, False))
             self.assertIn("fleet.worker_version", doc_txt)
-            # Implicit up_to_date no-op verifies on-disk CLI and re-runs explicit install when disk is stale.
-            seen_su: list[str | None] = []
-            with mock.patch.object(self_update, "_cli_venv_root", return_value=None), mock.patch.object(self_update, "_verify_installed_version", return_value="3.1.0"), mock.patch.object(self_update, "run_self_update", side_effect=lambda **kw: (seen_su.append(kw["version"]), {"ok": True, "status": "up_to_date" if kw["version"] is None else "updated", "command": None if kw["version"] is None else ["pip"], "new_version": "99.0.0"})[1]):
-                noop_rep = upgrade_fleet.run_fleet_upgrade(apply=True, fleet_config=cfg, skip_cloud_gate=True, skip_worker=True, skip_doctor=True, fetch_version=lambda: "99.0.0", run=no_local_worker, env={"HOME": str(home)}, home=home)
-            self.assertEqual((noop_rep["ok"], seen_su), (True, [None, "99.0.0"]))
+            # Implicit up_to_date no-op verifies on-disk CLI and retries with current_version=disk_ver (keeping version=None); empty CODE_MOWER_FLEET_REPOS overrides invalid default fleet.json repos.
+            seen_su: list[tuple[str | None, str | None]] = []
+            (home / ".config" / "code-mower").mkdir(parents=True, exist_ok=True)
+            (home / ".config" / "code-mower" / "fleet.json").write_text(json.dumps({"repos": ["not-a-repo"], "cloud_gate_url": GATE_URL}), encoding="utf-8")
+            with mock.patch.object(self_update, "_cli_venv_root", return_value=None), mock.patch.object(self_update, "_verify_installed_version", return_value="3.1.0"), mock.patch.object(self_update, "run_self_update", side_effect=lambda **kw: (seen_su.append((kw["version"], kw.get("current_version"))), {"ok": True, "status": "up_to_date" if kw.get("current_version") is None else "updated", "command": None if kw.get("current_version") is None else ["pip"], "new_version": "99.0.0"})[1]):
+                noop_rep = upgrade_fleet.run_fleet_upgrade(apply=True, skip_cloud_gate=True, skip_worker=True, skip_doctor=False, fetch_version=lambda: "99.0.0", doctor_fn=lambda **_kw: doctor_fleet.FleetReport("99.0.0", None, (), (), 5), run=no_local_worker, env={"HOME": str(home), "CODE_MOWER_FLEET_REPOS": ""}, home=home)
+            self.assertEqual((noop_rep["ok"], seen_su), (True, [(None, None), (None, "3.1.0")]))
 
             # Installed-CLI doctor subprocess strips PYTHONPATH/token, passes >=600s timeout, and verifies cli_version == target_version.
             seen_sub, sub_cli_ver = [], ["99.0.0"]

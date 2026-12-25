@@ -253,7 +253,7 @@ _SUBPROCESS_DOCTOR_SCRIPT = (
     "target_version=c['target_version'], skip_smoke=bool(c['skip_smoke']), home=Path(c['home']) if c['home'] else None, **kw); "
     "print(json.dumps({**r.as_dict(), 'cli_version': __version__}, sort_keys=True))"
 )
-_PY_ENV_OVERRIDE_KEYS = frozenset({"PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE", "PYTHONEXECUTABLE", "__PYVENV_LAUNCHER__"})
+_PY_ENV_OVERRIDE_KEYS = frozenset({"PYTHONPATH", "PYTHONHOME", "PYTHONEXECUTABLE", "__PYVENV_LAUNCHER__"})
 
 
 def _scrub_exc(exc: Exception, secrets: Sequence[str | None]) -> Exception:
@@ -348,7 +348,7 @@ def run_fleet_upgrade_orchestrator(
         cfg, cfg_err = doctor_fleet._load_fleet_config(fleet_config=fleet_config, env=eff_env, home=home)
         if cfg_err is not None:
             raise ValueError(cfg_err.message)
-        raw_repos = cfg.get("repos") if fleet_config is not None else (eff_env.get("CODE_MOWER_FLEET_REPOS") or cfg.get("repos"))
+        raw_repos = cfg.get("repos") if fleet_config is not None else (str(eff_env.get("CODE_MOWER_FLEET_REPOS") or "").strip() if "CODE_MOWER_FLEET_REPOS" in eff_env else cfg.get("repos"))
         valid_repos = doctor_fleet._parse_repo_list(raw_repos) if not skip_doctor else []
         def _checked_host(val: object, label: str) -> str:
             if not isinstance(val, str) or not val.strip():
@@ -426,7 +426,7 @@ def run_fleet_upgrade_orchestrator(
             if apply and self_update_fn is None and loc_ok and not explicit_ver and loc.get("command") is None:
                 live_cli = _probe_live_cli()
                 if self_update._parse_version(live_cli) < self_update._parse_version(valid_ver):
-                    loc = self_update.run_self_update(**{**_local_kw(dry=False), "version": valid_ver})
+                    loc = self_update.run_self_update(**{**_local_kw(dry=False), "current_version": live_cli})
                     loc_ok = isinstance(loc, Mapping) and loc.get("ok") is True
                 elif self_update._parse_version(live_cli) != self_update._parse_version(valid_ver):
                     loc = {**loc, "new_version": live_cli}
