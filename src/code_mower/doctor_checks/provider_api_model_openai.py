@@ -24,7 +24,7 @@ def fetch_openai_compatible_models(
             "Content-Type": "application/json",
         },
     )
-    opener = urllib.request.build_opener(_NoRedirect)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
     with opener.open(request, timeout=timeout) as response:
         payload = json.loads(response.read().decode("utf-8"))
     data = payload.get("data", []) if isinstance(payload, Mapping) else []
