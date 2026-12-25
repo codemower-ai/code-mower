@@ -491,9 +491,9 @@ def run_fleet_upgrade_orchestrator(
             kw["current_version"] = cur_ver
         return {**kw, "opener": _static_pypi_opener(valid_ver)} if self_update_fn is None else kw
 
-    def _probe_live_cli() -> str:
+    def _probe_live_cli(*, lock: bool = True) -> str:
         info = self_update.detect_installation()
-        cli_venv = self_update._cli_venv_root(info)
+        cli_venv = self_update._cli_venv_root(info) if lock else None
         with (runners._venv_upgrade_lock(cli_venv, timeout_seconds=30.0) if cli_venv is not None else nullcontext()):
             live = self_update._verify_installed_version(info, run=runner, env=safe_env)
         if live is None:
@@ -515,8 +515,8 @@ def run_fleet_upgrade_orchestrator(
                 steps.append({"step": "local_cli", "ok": True, "status": "up_to_date", "target_version": valid_ver, "new_version": valid_ver})
                 return
             cur_override: str | None = None
-            if apply and self_update_fn is None:
-                live_cli = _probe_live_cli()
+            if self_update_fn is None:
+                live_cli = _probe_live_cli(lock=apply)
                 if self_update._parse_version(live_cli) == self_update._parse_version(valid_ver):
                     steps.append({"step": "local_cli", "ok": True, "status": "up_to_date", "target_version": valid_ver, "new_version": live_cli})
                     return
@@ -554,12 +554,19 @@ def run_fleet_upgrade_orchestrator(
         elif not apply:
             steps.append({"step": "worker", "ok": True, "status": "planned", "host": safe_host, "worker_id": wid, "control_plane_url": safe_cp_url, "actions": ["drain", "self-update", "resume", "verify-convergence"]})
         else:
+            eff_worker_update_fn = worker_update_fn
+            if local_worker_first and eff_worker_update_fn is None:
+                def _locked_local_worker_update(**kw: Any) -> dict[str, Any]:
+                    cli_venv = self_update._cli_venv_root(self_update.detect_installation())
+                    with (runners._venv_upgrade_lock(cli_venv, timeout_seconds=0.0) if cli_venv is not None else nullcontext()):
+                        return worker_service.run_worker_self_update(**kw, run=runner, env=safe_env, home=home)
+                eff_worker_update_fn = _locked_local_worker_update
             try:
                 w_res = worker_upgrade.upgrade_worker_safely(
                     cp_url=conn.worker_cp_url or "", token=conn.worker_token or "", target_version=valid_ver,
                     explicit_version=explicit_ver, ssh_host=target.ssh_host, worker_id=wid, drain_timeout=valid_drain_timeout,
                     settle_timeout=valid_settle_timeout, allow_insecure_localhost=allow_insecure_localhost,
-                    env_token=eff_env_token, worker_status_fn=worker_status_fn, worker_update_fn=worker_update_fn,
+                    env_token=eff_env_token, worker_status_fn=worker_status_fn, worker_update_fn=eff_worker_update_fn,
                     drain_fn=drain_fn, resume_fn=resume_fn, status_fn=status_fn, run=runner, env=safe_env,
                     home=home, sleep=sleep, monotonic=monotonic,
                 )

@@ -254,6 +254,10 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             self.assertEqual(([s["step"] for s in dr_rem["steps"]], [s["step"] for s in dr_loc["steps"]]), (["cloud_gate", "local_cli", "worker", "doctor"], ["cloud_gate", "worker", "local_cli", "doctor"]))
             with self.assertRaisesRegex(ValueError, "does not match requested version 9.9.9"):
                 upgrade_fleet.run_fleet_upgrade(apply=False, version="9.9.9", fleet_config=cfg, fetch_version=lambda: "3.2.0", env={"HOME": str(home)}, home=home)
+            # Dry-run with self_update_fn=None probes on-disk CLI without creating/taking a venv lock and returns up_to_date without calling run_self_update.
+            with mock.patch.object(self_update, "_cli_venv_root", return_value=home / "venv"), mock.patch.object(runners, "_venv_upgrade_lock", side_effect=AssertionError("dry-run must not lock venv")), mock.patch.object(self_update, "_verify_installed_version", return_value="3.2.0"), mock.patch.object(self_update, "run_self_update", side_effect=AssertionError("must not call run_self_update when dry-run sees on-disk up_to_date")):
+                dr_noop = upgrade_fleet.run_fleet_upgrade(apply=False, version="3.2.0", fleet_config=cfg, fetch_version=lambda: "3.2.0", env={"HOME": str(home)}, home=home)
+            self.assertEqual(next(s for s in dr_noop["steps"] if s["step"] == "local_cli")["status"], "up_to_date")
 
             order: list[str] = []
             seen_reason, polls, now = [""], [0], [0.0]
@@ -287,17 +291,23 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             rendered = json.dumps(rep_rem) + upgrade_fleet.render_fleet_upgrade_text(rep_rem)
             self.assertTrue(SECRET_TOKEN not in rendered and DRAIN_TOKEN not in rendered)
 
-            # Local worker apply preflights local CLI (dry-run), upgrades drained worker FIRST, then skips pip when live CLI is at target_version.
+            # Local worker apply preflights local CLI (dry-run), locks CLI venv around local worker installation, and skips pip when live CLI is at target_version.
             order.clear()
             polls[0], now[0] = 0, 0.0
+            locked_venvs: list[tuple[Path, float | None]] = []
+            seen_w_env: list[dict[str, str]] = []
             def _dry_only_su(**kw: Any) -> dict[str, Any]:
                 if not kw.get("dry_run"):
                     raise AssertionError("must skip pip when shared CLI already upgraded")
                 order.append("local_preflight")
                 return {"ok": True, "status": "dry_run"}
-            with mock.patch.object(self_update, "_cli_venv_root", return_value=None), mock.patch.object(self_update, "_verify_installed_version", side_effect=["3.1.0", "3.2.0"]), mock.patch.object(self_update, "run_self_update", side_effect=_dry_only_su):
-                rep_loc = upgrade_fleet.run_fleet_upgrade(**common_kw, worker_host="local", status_fn=_mk_status("worker_update:local"))
-            self.assertEqual((rep_loc["ok"], next(s for s in rep_loc["steps"] if s["step"] == "local_cli")["status"], order), (True, "up_to_date", ["cloud_gate", "local_preflight", "drain", "worker_update:local", "resume", "doctor:local"]))
+            @contextlib.contextmanager
+            def _rec_lock(vp: Path, **kw: Any) -> Any:
+                locked_venvs.append((vp, kw.get("timeout_seconds")))
+                yield
+            with mock.patch.object(self_update, "_cli_venv_root", return_value=home / "venv"), mock.patch.object(runners, "_venv_upgrade_lock", side_effect=_rec_lock), mock.patch.object(self_update, "_verify_installed_version", side_effect=["3.1.0", "3.2.0"]), mock.patch.object(self_update, "run_self_update", side_effect=_dry_only_su), mock.patch.object(worker_service, "run_worker_self_update", side_effect=lambda **kw: (seen_w_env.append(dict(kw["env"])), w_upd(**kw))[1]):
+                rep_loc = upgrade_fleet.run_fleet_upgrade(**{**common_kw, "worker_update_fn": None}, worker_host="local", status_fn=_mk_status("worker_update:local"))
+            self.assertEqual((rep_loc["ok"], next(s for s in rep_loc["steps"] if s["step"] == "local_cli")["status"], order, any(t == 0.0 for _, t in locked_venvs), worker.WORKER_TOKEN_ENV_KEY in seen_w_env[0]), (True, "up_to_date", ["cloud_gate", "local_preflight", "drain", "worker_update:local", "resume", "doctor:local"], True, False))
 
             # Implicit upgrade probes live on-disk CLI BEFORE draining or running pip: refuses downgrade when disk > target, and passes current_version=disk when disk < target.
             w_called, seen_su = [], []
