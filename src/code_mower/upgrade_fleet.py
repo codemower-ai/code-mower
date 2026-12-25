@@ -5,7 +5,7 @@ import http.client
 import json
 import os
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -70,11 +70,11 @@ def resolve_fleet_connection(
         explicit_non_file_url = cli_url or (cfg_url if fleet_config is not None else (None if env_file is not None else (env_gate_url or cfg_url)))
         check_default_env = not skip_worker and explicit_non_file_url is None and env_file is None and fleet_config is None
         target_env: Path | None = None
-        if env_file is not None:
+        if env_file is not None and (need_file_token or explicit_non_file_url is None):
             raw_ef_str = os.fspath(env_file)
             target_env = runners._expand_path(env_file, home=(worker_service._home(home, env) if raw_ef_str.startswith("~") else None))
-        elif need_file_token or check_default_env:
-            target_env = worker_service._env_path(None, home=worker_service._home(home, env))
+        elif env_file is None and (need_file_token or check_default_env):
+            target_env = worker_service._home(home, env) / worker.DEFAULT_WORKER_ENV_REL
         need_file_url = explicit_non_file_url is None and (
             env_file is not None or (check_default_env and target_env is not None and os.path.lexists(target_env))
         )
@@ -145,22 +145,25 @@ def _strict_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
-def _sanitize_remote_text(val: object, *, fallback: str = "") -> str:
-    env_secrets = _env_secret_values(os.environ)
-    scrubbed = worker_upgrade._scrub(str(val or ""), *env_secrets)
+def _sanitize_remote_text(val: object, *, fallback: str = "", extra_secrets: Sequence[str | None] = ()) -> str:
+    all_secrets = (*_env_secret_values(os.environ), *extra_secrets)
+    scrubbed = worker_upgrade._scrub(str(val or ""), *all_secrets)
     clean = " ".join("".join(ch if (32 <= ord(ch) < 127) else " " for ch in scrubbed).split())[:64]
-    return worker_upgrade._scrub(clean or fallback, *env_secrets)
+    return worker_upgrade._scrub(clean or fallback, *all_secrets)
 
 
 def verify_control_plane_readyz(
     url: str, *, target_version: str, allow_insecure_localhost: bool = False,
     timeout_seconds: float = DEFAULT_CLOUD_GATE_TIMEOUT_SECONDS,
     poll_interval: float = worker_drain.DEFAULT_POLL_INTERVAL_SECONDS,
+    redact_secrets: Sequence[str | None] = (),
     http_get: HttpGetFn | None = None, sleep: Callable[[float], Any] = time.sleep,
     monotonic: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     """Poll Cloud Gate `/readyz` until healthy at `target_version` within a strict deadline."""
     norm_url = worker_upgrade._validate_cp_url(url, ssh_host=None, allow_insecure_localhost=allow_insecure_localhost)
+    all_secrets = (*_env_secret_values(os.environ), *redact_secrets)
+    safe_url = worker_upgrade._scrub(norm_url, *all_secrets)
     valid_ver = self_update.validate_version(target_version)
     valid_timeout = worker_drain._validate_timeout(timeout_seconds, "cloud_gate_timeout", allow_zero=False, max_value=worker_drain.MAX_TIMEOUT_SECONDS)
     valid_poll = worker_drain._validate_timeout(poll_interval, "poll_interval", allow_zero=False, max_value=worker_drain.MAX_TIMEOUT_SECONDS)
@@ -200,7 +203,7 @@ def verify_control_plane_readyz(
             last_err = f"/readyz timed out waiting for v{valid_ver}"
             break
         if err is not None:
-            last_err = f"/readyz unreachable ({_sanitize_remote_text(err, fallback='error')})"
+            last_err = f"/readyz unreachable ({_sanitize_remote_text(err, fallback='error', extra_secrets=redact_secrets)})"
         elif code != 200:
             last_err = f"/readyz returned HTTP {code}"
         else:
@@ -211,22 +214,22 @@ def verify_control_plane_readyz(
             if not isinstance(parsed, Mapping) or parsed.get("schema") != doctor_fleet.CLOUD_GATE_HEALTH_SCHEMA:
                 last_err = "/readyz returned invalid Cloud Gate health payload"
             elif str(parsed.get("status") or "").strip().lower() != "ok" or parsed.get("owner_action"):
-                last_err = f"/readyz unhealthy (status={_sanitize_remote_text(parsed.get('status'), fallback='unhealthy')})"
+                last_err = f"/readyz unhealthy (status={_sanitize_remote_text(parsed.get('status'), fallback='unhealthy', extra_secrets=redact_secrets)})"
             elif not isinstance(obs := parsed.get("version"), str) or not obs.strip():
                 last_err = "/readyz did not report a Cloud Gate version"
             else:
                 try:
                     obs_norm = self_update.validate_version(obs.strip())
                 except ValueError:
-                    last_err = f"/readyz reported invalid version {_sanitize_remote_text(obs, fallback='invalid')!r}"
+                    last_err = f"/readyz reported invalid version {_sanitize_remote_text(obs, fallback='invalid', extra_secrets=redact_secrets)!r}"
                 else:
                     if self_update._parse_version(obs_norm) == target_parsed:
                         if float(monotonic()) > deadline:
                             last_err = f"/readyz timed out waiting for v{valid_ver}"
                             break
-                        return {"step": "cloud_gate", "ok": True, "status": "verified", "mode": "verify_only", "url": norm_url, "version": obs_norm, "polls": polls}
+                        return {"step": "cloud_gate", "ok": True, "status": "verified", "mode": "verify_only", "url": safe_url, "version": obs_norm, "polls": polls}
                     last_err = f"/readyz is on v{obs_norm} (waiting for v{valid_ver})"
         if (rem_s := deadline - float(monotonic())) <= 0:
             break
         sleep(min(valid_poll, rem_s))
-    return {"step": "cloud_gate", "ok": False, "status": "error", "mode": "verify_only", "url": norm_url, "target_version": valid_ver, "polls": polls, "error": last_err, "remediation": CLOUD_GATE_REMEDIATION}
+    return {"step": "cloud_gate", "ok": False, "status": "error", "mode": "verify_only", "url": safe_url, "target_version": valid_ver, "polls": polls, "error": worker_upgrade._scrub(last_err, *all_secrets), "remediation": CLOUD_GATE_REMEDIATION}
