@@ -70,8 +70,8 @@ Live published deployment posture (`v3.2.0`,
   3-credential minimum with versioned SQLite `.code-mower/policy.yml` auto-read
   caching, short-lived per-lease read-only worker clone tokens, Check Run
   finding waiver/P2-graduation parity, a rolling PR comment mirror for sanitized
-  blocked findings, atomic-CAS `POST /worker/drain` and `POST /worker/resume`
-  controls, opt-in PR stewarding (rolling CI-failure comments and fail-closed
+  blocked findings, `POST /worker/drain` and `POST /worker/resume`
+  controls (with CAS resume ownership checks), opt-in PR stewarding (rolling CI-failure comments and fail-closed
   behind-base branch auto-updates), and opt-in non-protected squash `auto_merge`;
 - a single supervised `code-mower worker` daemon runs live on the worker host
   (`codex` + `claude`) with default-branch `docs/SECURITY.md` threat-model
@@ -110,7 +110,7 @@ and feedback retain explicit authorization, expiry, and refresh checks.
 | Policy | `.code-mower/policy.yml` exposes 6 core control knobs (`preset`, `blocking`, `lanes`, `gate_publisher`, `protected_paths`, `budgets`) plus optional `effort`, `steward`, `publication`, `auto_approve`, and `auto_merge` |
 | Threat-model & effort routing | Auto-injects default-branch `docs/SECURITY.md` (`<= 8 KB`) into peer audit prompts (`code-mower init` scaffolds tier templates) and routes `low` / `medium` / `high` reasoning effort by touched path scope |
 | Zero-workflow Hosted Cloud App | Publishes `code-mower/gate` without copied workflows. Optional `active_pr_ops` adds audit dispatch, owner notifications, opt-in PR stewarding (rolling CI comments + behind-base auto-updates), and fix coordination. |
-| Day-2 fleet upgrades | `code-mower upgrade --fleet` verifies Cloud Gate `/readyz`, updates local CLI, atomically drains/upgrades/resumes remote SSH workers via `POST /worker/drain`, and runs installed-CLI `doctor --fleet` |
+| Day-2 fleet upgrades | `code-mower upgrade --fleet` verifies Cloud Gate `/readyz`, updates local CLI, globally drains the worker pool (`worker_id: "*"`) via `POST /worker/drain` before upgrading/resuming remote SSH workers (with CAS resume checks), and runs installed-CLI `doctor --fleet` |
 | Seeded-defect verification | `code-mower smoke` verifies `red -> fixed -> green` offline by default |
 | Calibration-earned `auto_approve` | Off by default and advisory only. Protected paths always require human approval. |
 | PR-size guardrails | `preflight` warns above 75% of the line budget and blocks oversized PRs by default. `code-mower agent install-hooks` adds a local pre-push check. The hosted gate checks configured `max_pr_lines` and `max_pr_files` before audit dispatch. |
