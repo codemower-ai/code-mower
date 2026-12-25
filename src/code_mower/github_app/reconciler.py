@@ -3760,9 +3760,9 @@ class Reconciler:
                 raise
             except GitHubAPIError as exc:
                 if exc.status != 404:
-                    return "retry" if (isinstance(exc, RateLimitExceededError) or exc.status in {401, 429}) else "unverified"
+                    return "retry" if (isinstance(exc, RateLimitExceededError) or exc.status not in {403, 409, 422}) else "unverified"
             except (GitHubAppAuthError, PermissionProfileError, UnicodeError) as exc:
-                return "retry" if isinstance(exc, GitHubAppRateLimitError) else "unverified"
+                return "retry" if isinstance(exc, GitHubAppAuthError) else "unverified"
             except ValueError:
                 pass
             if self._client.token_provider.is_halted_for(repo=slug):
@@ -4000,7 +4000,7 @@ class Reconciler:
             return "ambiguous", None
         except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, ValueError, OSError) as exc:
             LOGGER.warning("PR steward branch update skipped for %s#%d (%s)", slug, pr_number, type(exc).__name__)
-            if isinstance(exc, (RateLimitExceededError, GitHubAppRateLimitError)) or (isinstance(exc, GitHubAPIError) and exc.status in {401, 429}):
+            if isinstance(exc, (GitHubAppAuthError, OSError)) or (isinstance(exc, GitHubAPIError) and (isinstance(exc, RateLimitExceededError) or exc.status not in {403, 404, 409, 422})):
                 return "retry", None
         return "skipped", None
 

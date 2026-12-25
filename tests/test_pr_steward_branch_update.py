@@ -151,7 +151,7 @@ class PrStewardBranchUpdateTests(unittest.TestCase):
             rec_cfg, pr38_conf = _mk_rec(cli=cli_cfg, policies={}), _conf(38)
             self.assertEqual((_run_upd(rec_cfg, _snap(38, pol), pr38_conf), cfg_reads), (("skipped", None), []))
             srv.prs[(REPO, 38)]["mergeable_state"] = pr38_conf["mergeable_state"] = "behind"
-            self.assertEqual((_run_upd(rec_cfg, _snap(38, pol), pr38_conf), len(cfg_reads)), (("skipped", None), 1))
+            self.assertEqual((_run_upd(rec_cfg, _snap(38, pol), pr38_conf), len(cfg_reads)), (("retry", None), 1))
             def _mk_auto(pol_obj: policy_parity.RepoPolicy, pol_fn: Any) -> Reconciler:
                 cli_a = _make_client(srv)
                 cli_a._allow_single_file_config_read = cli_a._allow_policy_auto_read = True
