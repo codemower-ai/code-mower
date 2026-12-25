@@ -174,18 +174,25 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
                 with self.assertRaises((ValueError, runners.RunnerError)):
                     upgrade_fleet._resolve_fleet_target_config(fleet_config=cfg, worker_host=None, skip_doctor=False, env={"HOME": str(home)}, home=home)
 
-            # _run_installed_cli_doctor checks __version__ BEFORE running doctor_fleet, strips ambient fleet overrides when fleet_config is set, preserves PYTHONUSERBASE, and strips PYTHONPATH/token.
+            # _run_installed_cli_doctor checks __version__ BEFORE running doctor_fleet, forwards validated fleet_repos, strips ambient overrides, preserves PYTHONUSERBASE, and skips workers cleanly when worker_host is None.
             sub_env = {**os.environ, "PYTHONPATH": "/stale/src", "PYTHONUSERBASE": "/custom/userbase", "CODE_MOWER_FLEET_REPOS": "other/repo", "CODE_MOWER_FLEET_RUNNERS_HOST": "other.local", worker.WORKER_TOKEN_ENV_KEY: SECRET_TOKEN}
             seen_envs: list[dict[str, str]] = []
+            seen_payloads: list[dict[str, Any]] = []
             def _real_py_mismatch(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
                 seen_envs.append(dict(kw["env"]))
+                seen_payloads.append(json.loads(kw["input"]))
                 # Inject current repo src so the real subprocess script runs and exits early on version mismatch without touching network/doctor_fleet.
                 return subprocess.run(argv, **{**kw, "env": {**kw["env"], "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}})
             with self.assertRaisesRegex(ValueError, f"ran code-mower {__version__} instead of target 99.9.9"):
-                upgrade_fleet._run_installed_cli_doctor(cli_python=sys.executable, fleet_config=cfg, cloud_gate_url="", worker_host=t1.host_label, target_version="99.9.9", skip_smoke=True, doc_env=sub_env, home=home, runner=_real_py_mismatch, timeout=60.0)
-            self.assertEqual(("PYTHONPATH" in seen_envs[0], worker.WORKER_TOKEN_ENV_KEY in seen_envs[0], "CODE_MOWER_FLEET_REPOS" in seen_envs[0], "CODE_MOWER_FLEET_RUNNERS_HOST" in seen_envs[0], seen_envs[0].get("PYTHONUSERBASE")), (False, False, False, False, "/custom/userbase"))
+                upgrade_fleet._run_installed_cli_doctor(cli_python=sys.executable, fleet_config=cfg, cloud_gate_url="", worker_host=t1.host_label, target_version="99.9.9", skip_smoke=True, doc_env=sub_env, home=home, runner=_real_py_mismatch, fleet_repos=t1.repos, timeout=60.0)
+            self.assertEqual(("PYTHONPATH" in seen_envs[0], worker.WORKER_TOKEN_ENV_KEY in seen_envs[0], "CODE_MOWER_FLEET_REPOS" in seen_envs[0], "CODE_MOWER_FLEET_RUNNERS_HOST" in seen_envs[0], seen_envs[0].get("PYTHONUSERBASE"), seen_payloads[0]["fleet_repos"]), (False, False, False, False, "/custom/userbase", ["owner/repo"]))
+            # doctor_fleet.run_fleet_doctor(skip_worker=True, worker_host=None) skips worker checks even when runners_host + worker_enabled are set in fleet.json.
+            cfg_rw = home / "runner-worker.json"
+            cfg_rw.write_text(json.dumps({"repos": [], "runners_host": "runner.local", "worker_enabled": True}), encoding="utf-8")
+            skip_w_rep = doctor_fleet.run_fleet_doctor(fleet_repos=[], fleet_config=cfg_rw, cloud_gate_url="", worker_host=None, skip_worker=True, target_version="3.2.0", offline=True, skip_smoke=True, rules_check_fn=lambda: ({"status": "ok", "drifted_count": 0}, 0), worker_status_fn=lambda *_a: (_ for _ in ()).throw(AssertionError("must not probe runners_host when worker skipped")), env={"HOME": str(home)}, home=home)
+            self.assertEqual({c.name: c.status for c in skip_w_rep.checks if c.name.startswith("fleet.worker_")}, {"fleet.worker_online": doctor_fleet.STATUS_SKIP, "fleet.worker_version": doctor_fleet.STATUS_SKIP})
             ok_rep = upgrade_fleet._run_installed_cli_doctor(
-                cli_python="/fake/py", fleet_config=None, cloud_gate_url="", worker_host="local", target_version="3.2.0", skip_smoke=True, doc_env={}, home=home,
+                cli_python="/fake/py", fleet_config=None, cloud_gate_url="", worker_host="local", target_version="3.2.0", skip_smoke=True, doc_env={}, home=home, fleet_repos=[],
                 runner=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, json.dumps({**doctor_fleet.FleetReport("3.2.0", None, (), (), 5).as_dict(), "cli_version": "3.2.0"}), ""),
             )
             self.assertEqual(ok_rep["summary"]["failures"], 0)

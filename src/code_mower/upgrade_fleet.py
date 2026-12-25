@@ -257,10 +257,13 @@ _SUBPROCESS_DOCTOR_SCRIPT = (
     "c = json.loads(sys.stdin.read()); "
     "sys.exit((print(json.dumps({'cli_version': __version__, 'version_mismatch': True}, sort_keys=True)), 0)[1]) "
     "if self_update._parse_version(__version__) != self_update._parse_version(c['target_version']) else None; "
-    "has_wh = 'worker_host' in inspect.signature(doctor_fleet.run_fleet_doctor).parameters; "
-    "kw = {'worker_host': c['worker_host']} if has_wh else ({} if c['worker_host'] is None else (_ for _ in ()).throw(ValueError('installed doctor_fleet does not support worker_host'))); "
-    "r = doctor_fleet.run_fleet_doctor(fleet_config=Path(c['fleet_config']) if c['fleet_config'] else None, cloud_gate_url=c['cloud_gate_url'], "
-    "target_version=c['target_version'], skip_smoke=bool(c['skip_smoke']), home=Path(c['home']) if c['home'] else None, **kw); "
+    "params = inspect.signature(doctor_fleet.run_fleet_doctor).parameters; "
+    "kw = ({'worker_host': c['worker_host']} if c['worker_host'] is not None else {'skip_worker': True}) "
+    "if ('worker_host' in params and 'skip_worker' in params) "
+    "else (_ for _ in ()).throw(ValueError('installed doctor_fleet does not support isolated worker verification')); "
+    "r = doctor_fleet.run_fleet_doctor(fleet_repos=c['fleet_repos'], fleet_config=Path(c['fleet_config']) if c['fleet_config'] else None, "
+    "cloud_gate_url=c['cloud_gate_url'], target_version=c['target_version'], skip_smoke=bool(c['skip_smoke']), "
+    "home=Path(c['home']) if c['home'] else None, **kw); "
     "print(json.dumps({**r.as_dict(), 'cli_version': __version__}, sort_keys=True))"
 )
 _PY_ENV_OVERRIDE_KEYS = frozenset({"PYTHONPATH", "PYTHONHOME", "PYTHONEXECUTABLE", "__PYVENV_LAUNCHER__", worker.WORKER_TOKEN_ENV_KEY})
@@ -327,22 +330,24 @@ def _local_worker_active_error(
 
 def _run_installed_cli_doctor(
     *, cli_python: str | Path | None, fleet_config: Path | None, cloud_gate_url: str | None, worker_host: str | None,
-    target_version: str, skip_smoke: bool, doc_env: Mapping[str, str], home: Path | None, runner: worker_upgrade.RunFn, timeout: float = 600.0,
+    target_version: str, skip_smoke: bool, doc_env: Mapping[str, str], home: Path | None, runner: worker_upgrade.RunFn,
+    fleet_repos: Sequence[str] | None = None, timeout: float = 600.0,
 ) -> dict[str, Any]:
     """Run `doctor_fleet.run_fleet_doctor` in a subprocess of the newly installed CLI after verifying its version.
 
     Callers verifying a local worker upgrade must pass `worker_host="local"` (from `FleetTargetConfig.host_label`);
-    `worker_host=None` is only for `--skip-worker` runs without a configured worker host.
+    `worker_host=None` passes `skip_worker=True` so skipped workers never fall back to legacy `runners_host`.
     """
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("doctor subprocess timeout must be a positive finite number")
     valid_target = self_update.validate_version(target_version)
+    valid_repos = doctor_fleet._parse_repo_list(fleet_repos) if fleet_repos is not None else None
     norm_wh = None if worker_host is None else ("local" if worker_host.strip() == "local" else runners.validate_host(worker_host.strip()))
     py_exe = str(cli_python) if cli_python is not None else self_update.detect_installation().executable
     secrets = _env_secret_values(doc_env)
     strip_keys = _PY_ENV_OVERRIDE_KEYS | (_FLEET_CONFIG_OVERRIDE_ENV_KEYS if fleet_config is not None else frozenset())
     sub_env = {k: v for k, v in doc_env.items() if k not in strip_keys}
-    payload = json.dumps({"fleet_config": str(fleet_config) if fleet_config is not None else None, "cloud_gate_url": cloud_gate_url, "worker_host": norm_wh, "target_version": valid_target, "skip_smoke": skip_smoke, "home": str(home) if home is not None else None})
+    payload = json.dumps({"fleet_repos": valid_repos, "fleet_config": str(fleet_config) if fleet_config is not None else None, "cloud_gate_url": cloud_gate_url, "worker_host": norm_wh, "target_version": valid_target, "skip_smoke": skip_smoke, "home": str(home) if home is not None else None})
     try:
         proc = runner([py_exe, "-P", "-c", _SUBPROCESS_DOCTOR_SCRIPT], input=payload, shell=False, capture_output=True, text=True, check=False, timeout=float(timeout), env=sub_env)
     except Exception as exc:
