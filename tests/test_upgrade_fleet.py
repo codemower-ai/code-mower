@@ -131,71 +131,62 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             plist.write_bytes(plistlib.dumps({"Label": worker_service.LAUNCHAGENT_LABEL, "ProgramArguments": [str(shared_py), "-P", "-m", "code_mower.worker"]}))
             os.chmod(plist, 0o600)
 
-            self.assertIn("share the same Python environment", upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=shared_py, run=not_loaded) or "")
-            # Worker venv with include-system-site-packages=true shares its base system Python with a non-venv CLI.
+            def _chk(py: Path, run_fn: object = not_loaded) -> str | None:
+                return upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=py, run=run_fn)  # type: ignore[arg-type]
+
+            self.assertIn("share the same Python environment", _chk(shared_py) or "")
+            # Worker venv with include-system-site-packages=true shares its base system Python (including symlinked CLI).
             sys_py = home / "sys" / "bin" / "python"
             sys_py.parent.mkdir(parents=True)
             sys_py.write_text("", encoding="utf-8")
+            brew_py = home / "brew" / "bin" / "python3"
+            brew_py.parent.mkdir(parents=True)
+            brew_py.symlink_to(sys_py)
             (home / "venv" / "pyvenv.cfg").write_text(f"home = {sys_py.parent}\ninclude-system-site-packages = true\n", encoding="utf-8")
-            self.assertIn("share the same Python environment", upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=sys_py, run=not_loaded) or "")
+            for cand_cli in (sys_py, brew_py):
+                self.assertIn("share the same Python environment", _chk(cand_cli) or "")
             (home / "venv" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
             # Sibling unrelated plist matching prefix does not trigger false failure.
             sibling = plist.parent / f"{worker_service.LAUNCHAGENT_LABEL}.helper.plist"
             sibling.write_bytes(plistlib.dumps({"Label": f"{worker_service.LAUNCHAGENT_LABEL}.helper", "ProgramArguments": ["/bin/true"]}))
             os.chmod(sibling, 0o600)
-            self.assertIsNone(upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=other_py, run=not_loaded))
+            self.assertIsNone(_chk(other_py))
             sibling.unlink()
-            # Custom on-disk plist pointing to other_py still fails closed if loaded launchctl program uses shared_py or an unrecognized shell wrapper.
+            # Custom on-disk plist pointing to other_py still fails closed on loaded shared/shell/missing/corrupt/error launchctl responses.
             custom_plist = home / "outside-worker.plist"
             custom_plist.write_bytes(plistlib.dumps({"Label": worker_service.LAUNCHAGENT_LABEL, "ProgramArguments": [str(other_py), "-P", "-m", "code_mower.worker"]}))
             os.chmod(custom_plist, 0o600)
             plist.unlink()
-            loaded_run = lambda *_a, **_kw: subprocess.CompletedProcess([], 0, f"\tpath = {custom_plist}\n\tprogram = {shared_py}\n", "")  # noqa: E731
-            shell_run = lambda *_a, **_kw: subprocess.CompletedProcess([], 0, f"\tpath = {custom_plist}\n\tprogram = /bin/sh\n", "")  # noqa: E731
-            no_prog_run = lambda *_a, **_kw: subprocess.CompletedProcess([], 0, f"\tpath = {custom_plist}\n", "")  # noqa: E731
-            err_run = lambda *_a, **_kw: subprocess.CompletedProcess([], 1, "", "permission denied")  # noqa: E731
-            with mock.patch.object(sys, "platform", "darwin"):
-                self.assertIn("share the same Python environment", upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=shared_py, run=loaded_run) or "")
-                self.assertIn("unrecognized or unresolvable interpreter", upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=shared_py, run=shell_run) or "")
-                self.assertIn("unable to verify loaded LaunchAgent", upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=shared_py, run=no_prog_run) or "")
-                self.assertIn("launchctl exit 1", upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=other_py, run=err_run) or "")
-            # Corrupt optional plist skipped in directory scan still fails closed if reported as loaded by launchctl.
             bad_opt = plist.parent / "custom-corrupt.plist"
             bad_opt.write_text("corrupt", encoding="utf-8")
-            bad_opt_run = lambda *_a, **_kw: subprocess.CompletedProcess([], 0, f"\tpath = {bad_opt}\n\tprogram = {other_py}\n", "")  # noqa: E731
             with mock.patch.object(sys, "platform", "darwin"):
-                self.assertIn("unable to inspect local worker LaunchAgent plist", upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=shared_py, run=bad_opt_run) or "")
+                for py_c, rc, out, err_s, exp in (
+                    (shared_py, 0, f"\tpath = {custom_plist}\n\tprogram = {shared_py}\n", "", "share the same Python environment"),
+                    (shared_py, 0, f"\tpath = {custom_plist}\n\tprogram = /bin/sh\n", "", "unrecognized or unresolvable interpreter"),
+                    (shared_py, 0, f"\tpath = {custom_plist}\n", "", "unable to verify loaded LaunchAgent"),
+                    (other_py, 1, "", "permission denied", "launchctl exit 1"),
+                    (shared_py, 0, f"\tpath = {bad_opt}\n\tprogram = {other_py}\n", "", "unable to inspect local worker LaunchAgent plist"),
+                ):
+                    self.assertIn(exp, _chk(py_c, lambda *_a, _rc=rc, _o=out, _e=err_s, **_kw: subprocess.CompletedProcess([], _rc, _o, _e)) or "")
             bad_opt.unlink()
             plist.write_text("corrupt", encoding="utf-8")
-            self.assertIn("unable to inspect local worker LaunchAgent plist", upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=other_py, run=not_loaded) or "")
+            self.assertIn("unable to inspect local worker LaunchAgent plist", _chk(other_py) or "")
 
     def test_verify_control_plane_readyz_convergence_and_timeout(self) -> None:
         now = [0.0]
-        resps: list[object] = [(503, b"", None), http.client.BadStatusLine("bad"), (200, _readyz("3.1.0"), None), (200, _readyz("3.2.0"), None)]
-        it = iter(resps)
-
-        def _seq_get(*_a: object) -> tuple[int | None, bytes, str | None]:
-            item = next(it)
-            if isinstance(item, BaseException):
-                raise item
-            return item  # type: ignore[return-value]
-
+        it = iter([(503, b"", None), http.client.BadStatusLine("bad"), (200, _readyz("3.1.0"), None), (200, _readyz("3.2.0"), None)])
         ok = upgrade_fleet.verify_control_plane_readyz(
             f"{GATE_URL}/", target_version="3.2.0", timeout_seconds=10.0, poll_interval=1.0,
-            http_get=_seq_get, sleep=lambda s: now.__setitem__(0, now[0] + s), monotonic=lambda: now[0],
+            http_get=lambda *_a: (_ for _ in ()).throw(x) if isinstance((x := next(it)), BaseException) else x,  # type: ignore[arg-type, return-value]
+            sleep=lambda s: now.__setitem__(0, now[0] + s), monotonic=lambda: now[0],
         )
         self.assertEqual((ok["ok"], ok["version"], ok["polls"]), (True, "3.2.0", 4))
-
         # Slow response arriving past deadline fails closed rather than succeeding past timeout.
         t_late = [0.0]
-
-        def _slow_get(*_a: object) -> tuple[int, bytes, None]:
-            t_late[0] += 5.0
-            return (200, _readyz("3.2.0"), None)
-
         late = upgrade_fleet.verify_control_plane_readyz(
             GATE_URL, target_version="3.2.0", timeout_seconds=3.0, poll_interval=1.0,
-            http_get=_slow_get, sleep=lambda s: t_late.__setitem__(0, t_late[0] + s), monotonic=lambda: t_late[0],
+            http_get=lambda *_a: (t_late.__setitem__(0, t_late[0] + 5.0), (200, _readyz("3.2.0"), None))[1],
+            sleep=lambda s: t_late.__setitem__(0, t_late[0] + s), monotonic=lambda: t_late[0],
         )
         self.assertEqual((late["ok"], "timed out" in late["error"], "docker/gate.Dockerfile" in late["remediation"]), (False, True, True))
         # Excessively nested, duplicate-key, or NaN JSON returns an invalid payload error instead of succeeding/crashing.

@@ -150,19 +150,10 @@ _LAUNCHD_PROGRAM_RE = re.compile(r"^\s*program\s*=\s*(.+?)\s*$", re.MULTILINE)
 
 def _venv_cfg_system(venv_root: Path) -> tuple[bool, Path | None]:
     try:
-        lines = (venv_root / "pyvenv.cfg").read_text(encoding="utf-8", errors="ignore").splitlines()
+        kv = {k.strip().lower(): v.strip() for ln in (venv_root / "pyvenv.cfg").read_text(encoding="utf-8", errors="ignore").splitlines() if "=" in ln for k, v in (ln.split("=", 1),)}
     except OSError:
         return True, None
-    inc_sys, cfg_home = False, None
-    for ln in lines:
-        if "=" in ln:
-            k, v = ln.split("=", 1)
-            kl, vs = k.strip().lower(), v.strip()
-            if kl == "include-system-site-packages":
-                inc_sys = vs.lower() == "true"
-            elif kl == "home" and vs:
-                cfg_home = Path(vs)
-    return inc_sys, cfg_home
+    return kv.get("include-system-site-packages", "").lower() == "true", (Path(h) if (h := kv.get("home")) else None)
 
 
 def _same_py_env(cli_py: Path, c_venv: Path | None, daemon_py: Path) -> str | None:
@@ -173,7 +164,8 @@ def _same_py_env(cli_py: Path, c_venv: Path | None, daemon_py: Path) -> str | No
         same = _same_path(daemon_py, cli_py)
     elif d_venv is not None:
         inc_sys, cfg_home = _venv_cfg_system(d_venv)
-        same = inc_sys and (_same_path(daemon_py, cli_py) or (cfg_home is not None and _same_path(cfg_home, cli_py.parent)))
+        cli_dirs = (cli_py.parent, cli_py.resolve().parent)
+        same = inc_sys and (_same_path(daemon_py, cli_py) or (cfg_home is not None and any(_same_path(cfg_home, d) for d in cli_dirs)))
     else:
         same = False
     if same:
