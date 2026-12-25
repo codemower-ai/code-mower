@@ -500,6 +500,13 @@ def run_fleet_upgrade_orchestrator(
             raise self_update.SelfUpdateError("unable to verify installed CLI version")
         return live
 
+    def _is_up_to_date_res(res: object) -> bool:
+        if not (isinstance(res, Mapping) and res.get("ok") is True and res.get("status") == "up_to_date"):
+            return False
+        raw_v = res.get("new_version") or res.get("version") or res.get("after_version")
+        norm_v = doctor_fleet._norm_ver(raw_v) if isinstance(raw_v, str) else None
+        return norm_v is not None and self_update._parse_version(norm_v) == self_update._parse_version(valid_ver)
+
     local_pre_up_to_date = False
 
     def _run_local_step() -> None:
@@ -511,7 +518,7 @@ def run_fleet_upgrade_orchestrator(
             steps.append({"step": "local_cli", "ok": False, "status": "aborted"})
             return
         try:
-            if apply and local_pre_up_to_date and self_update_fn is not None:
+            if apply and self_update_fn is not None and (local_pre_up_to_date or (local_worker_first and _is_up_to_date_res(self_update_fn(**_local_kw(dry=True))))):
                 steps.append({"step": "local_cli", "ok": True, "status": "up_to_date", "target_version": valid_ver, "new_version": valid_ver})
                 return
             cur_override: str | None = None
@@ -523,7 +530,7 @@ def run_fleet_upgrade_orchestrator(
                 if not explicit_ver and self_update._parse_version(live_cli) > self_update._parse_version(valid_ver):
                     raise self_update.SelfUpdateError(f"local CLI on disk ({live_cli}) is ahead of target {valid_ver}; pass --version {valid_ver} to pin")
                 cur_override = live_cli
-            if apply and not local_worker_first:
+            if apply:
                 if loc_w_err := _local_worker_active_error(ssh_host=target.ssh_host, worker_status_fn=worker_status_fn, runner=runner, safe_env=safe_env, home=home):
                     raise self_update.SelfUpdateError(loc_w_err)
             loc = (self_update_fn or self_update.run_self_update)(**_local_kw(dry=not apply, cur_ver=cur_override))
@@ -581,6 +588,18 @@ def run_fleet_upgrade_orchestrator(
                     elif not explicit_ver and self_update._parse_version(pre_cur) > self_update._parse_version(valid_ver):
                         raise self_update.SelfUpdateError(f"local CLI on disk ({pre_cur}) is ahead of target {valid_ver}; pass --version {valid_ver} to pin")
                 if not pre_already:
+                    if self_update_fn is None:
+                        w_probe = worker_status_fn if worker_status_fn is not None else worker_service.run_worker_service_status
+                        w_st = w_probe(host=None, check_control_plane=False, run=runner, env=safe_env, home=home)
+                        d_py = w_st.get("daemon_python") if isinstance(w_st, Mapping) else None
+                        cli_py = self_update.detect_installation().executable
+                        same_interp = (
+                            isinstance(d_py, str) and bool(d_py.strip())
+                            and os.path.realpath(Path(d_py).parent) == os.path.realpath(Path(cli_py).parent)
+                            and os.path.realpath(d_py) == os.path.realpath(cli_py)
+                        )
+                        if not same_interp:
+                            raise self_update.SelfUpdateError("local LaunchAgent worker uses a different Python environment than the local CLI; upgrade the worker and CLI separately (stop the local worker before mutating the local CLI)")
                     pre_loc = (self_update_fn or self_update.run_self_update)(**_local_kw(dry=True, cur_ver=pre_cur))
                     if not isinstance(pre_loc, Mapping) or pre_loc.get("ok") is not True:
                         raise self_update.SelfUpdateError(str((pre_loc.get("error") if isinstance(pre_loc, Mapping) else None) or "local CLI upgrade preflight failed"))
@@ -602,11 +621,8 @@ def run_fleet_upgrade_orchestrator(
                     pre_loc = self_update_fn(**_local_kw(dry=True))
                 except Exception:
                     pre_loc = None
-                if isinstance(pre_loc, Mapping) and pre_loc.get("ok") is True and pre_loc.get("status") == "up_to_date":
-                    raw_pre = pre_loc.get("new_version") or pre_loc.get("version") or pre_loc.get("after_version")
-                    norm_pre = doctor_fleet._norm_ver(raw_pre) if isinstance(raw_pre, str) else None
-                    if norm_pre is not None and self_update._parse_version(norm_pre) == self_update._parse_version(valid_ver):
-                        needs_local_update, local_pre_up_to_date = False, True
+                if _is_up_to_date_res(pre_loc):
+                    needs_local_update, local_pre_up_to_date = False, True
             if needs_local_update:
                 if loc_w_err := _local_worker_active_error(ssh_host=target.ssh_host, worker_status_fn=worker_status_fn, runner=runner, safe_env=safe_env, home=home):
                     steps.append({"step": "preflight", "ok": False, "status": "error", "error": _scrub_all(loc_w_err)})

@@ -275,7 +275,7 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
                     return _wsnap([_wrow("mac-1", "3.2.0", 160.0 + polls[0] * 5.0)])
                 return _status
 
-            w_st = lambda **_kw: {"ok": True, "healthy": True, "running": True, "version": "3.1.0", "worker_id": "mac-1", "control_plane_url": GATE_URL, "control_plane_auth_ready": True, "control_plane_checked": True, "control_plane_ok": True, "control_plane": {"ok": True, "worker_status": {"ok": True, "worker_online": True}}}  # noqa: E731
+            w_st = lambda **_kw: {"ok": True, "healthy": True, "running": True, "version": "3.1.0", "worker_id": "mac-1", "daemon_python": sys.executable, "control_plane_url": GATE_URL, "control_plane_auth_ready": True, "control_plane_checked": True, "control_plane_ok": True, "control_plane": {"ok": True, "worker_status": {"ok": True, "worker_online": True}}}  # noqa: E731
             w_upd = lambda **kw: (order.append(f"worker_update:{kw['host'] or 'local'}"), {"ok": True, "status": "updated", "host": kw["host"] or "local", "before_version": "3.1.0", "after_version": "3.2.0", "restart": {"ok": True, "restarted": True}, "service": {"ok": True, "healthy": True, "running": True, "version": "3.2.0", "worker_id": "mac-1", "control_plane_url": GATE_URL, "control_plane_auth_ready": True}})[1]  # noqa: E731
             common_kw: dict[str, Any] = {
                 "apply": True, "version": "3.2.0", "fleet_config": cfg, "fetch_version": lambda: "3.2.0", "env": bound_env, "home": home, "run": no_local_worker,
@@ -308,6 +308,16 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             with mock.patch.object(self_update, "_cli_venv_root", return_value=home / "venv"), mock.patch.object(runners, "_venv_upgrade_lock", side_effect=_rec_lock), mock.patch.object(self_update, "_verify_installed_version", side_effect=["3.1.0", "3.2.0"]), mock.patch.object(self_update, "run_self_update", side_effect=_dry_only_su), mock.patch.object(worker_service, "run_worker_self_update", side_effect=lambda **kw: (seen_w_env.append(dict(kw["env"])), w_upd(**kw))[1]):
                 rep_loc = upgrade_fleet.run_fleet_upgrade(**{**common_kw, "worker_update_fn": None}, worker_host="local", status_fn=_mk_status("worker_update:local"))
             self.assertEqual((rep_loc["ok"], next(s for s in rep_loc["steps"] if s["step"] == "local_cli")["status"], order, any(t == 0.0 for _, t in locked_venvs), worker.WORKER_TOKEN_ENV_KEY in seen_w_env[0]), (True, "up_to_date", ["cloud_gate", "local_preflight:3.1.0", "drain", "worker_update:local", "resume", "doctor:local"], True, False))
+            # Separate local worker/CLI interpreters fail closed in preflight BEFORE draining; defense-in-depth blocks post-resume CLI mutation too.
+            sep_drain: list[bool] = []
+            with mock.patch.object(self_update, "_cli_venv_root", return_value=None), mock.patch.object(self_update, "_verify_installed_version", return_value="3.1.0"):
+                sep_fail = upgrade_fleet.run_fleet_upgrade(**{**common_kw, "worker_status_fn": lambda **_kw: {**w_st(), "daemon_python": str(home / "other-venv" / "bin" / "python")}, "drain_fn": lambda *_a, **_kw: sep_drain.append(True)}, worker_host="local")
+            self.assertEqual((sep_fail["ok"], sep_drain, "different Python environment" in sep_fail["steps"][1]["error"]), (False, [], True))
+            order.clear()
+            polls[0], now[0] = 0, 0.0
+            with mock.patch.object(self_update, "_cli_venv_root", return_value=None), mock.patch.object(self_update, "_verify_installed_version", side_effect=["3.1.0", "3.1.0"]), mock.patch.object(self_update, "run_self_update", side_effect=_dry_only_su):
+                stale_after_w = upgrade_fleet.run_fleet_upgrade(**common_kw, worker_host="local", status_fn=_mk_status("worker_update:local"))
+            self.assertEqual((stale_after_w["ok"], "loaded/running" in next(s for s in stale_after_w["steps"] if s["step"] == "local_cli")["error"]), (False, True))
             # CLI venv lock contention fails BEFORE draining the local worker; explicit --version passes on-disk current_version.
             drain_hit, exp_su = [], []
             with mock.patch.object(self_update, "_cli_venv_root", return_value=home / "venv"), mock.patch.object(runners, "_venv_upgrade_lock", side_effect=runners.RunnerError("venv lock busy")), mock.patch.object(self_update, "_verify_installed_version", return_value="3.1.0"):
