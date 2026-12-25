@@ -3893,12 +3893,12 @@ class Reconciler:
         if not _plan_for(confirmed_pr).should_update:
             return "skipped", None
 
-        def _finish(sha_val: str, *, mode: str = "release") -> None:
+        def _finish(sha_val: str, *, mode: str = "release", ttl: float = 60.0) -> None:
             try:
                 if mode == "complete":
                     self._state_store.complete_steward_branch_update(slug, pr_number, head_sha=sha_val)
                 elif mode == "pending":
-                    self._state_store.mark_steward_branch_update_pending(slug, pr_number, head_sha=sha_val, now=self._clock())
+                    self._state_store.mark_steward_branch_update_pending(slug, pr_number, head_sha=sha_val, pending_ttl_seconds=ttl, now=self._clock())
                 else:
                     self._state_store.release_steward_branch_update(slug, pr_number, head_sha=sha_val, now=self._clock())
             except (GateStateStoreError, sqlite3.Error):
@@ -3911,16 +3911,16 @@ class Reconciler:
             live_plan = _plan_for(live_pr, require_live_default=True)
             if live_plan.should_update and live_plan.expected_head_sha:
                 tok = self._client.token_provider.mint_auto_merge_token(slug)
-                live_comments = self._client.list_issue_comments(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)
-                if not _comments_complete(live_pr, live_comments):
-                    return "skipped", None
-                if _has_recorded_lineage(live_comments) or _lin_ctrl(live_comments) != snap_lin_ctrl:
-                    return "drifted", None
                 live_repo = (live_pr.get("base") or {}).get("repo") if isinstance(live_pr.get("base"), Mapping) else {}
                 live_def_ref = str(live_repo.get("default_branch") or "").strip() if isinstance(live_repo, Mapping) else ""
                 live_priv_flag = live_repo.get("private") if isinstance(live_repo, Mapping) and isinstance(live_repo.get("private"), bool) else None
                 if (pol_post := _policy_state(expected_branch_tag=self._branch_tag(live_def_ref) if live_def_ref else "", live_def=live_def_ref, live_private=live_priv_flag)) != "current":
                     return ("drifted", _obs_sha(live_pr)) if pol_post == "changed" else ("skipped", None)
+                live_comments = self._client.list_issue_comments(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)
+                if not _comments_complete(live_pr, live_comments):
+                    return "skipped", None
+                if _has_recorded_lineage(live_comments) or _lin_ctrl(live_comments) != snap_lin_ctrl:
+                    return "drifted", None
                 post_pr = self._client.get_pull_request(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)
                 if (post_state := _pr_check(post_pr, check_policy=False, expected_private=live_priv_flag)) != "ok":
                     return (post_state, _obs_sha(post_pr)) if post_state == "drifted" else ("skipped", None)
@@ -3935,19 +3935,24 @@ class Reconciler:
                         return "ambiguous", None
                     return "skipped", None
 
-                def _after_put_drift() -> tuple[str, str | None]:
+                def _after_put_drift(*, complete_on_ok: bool = False) -> tuple[str, str | None]:
+                    _finish(live_plan.expected_head_sha, mode="pending", ttl=put_ttl)
                     try:
                         after_pr = self._client.get_pull_request(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)
                     except _FATAL_AUTH_ERRORS:
                         raise
                     except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, ValueError, OSError):
+                        _finish(live_plan.expected_head_sha, mode="pending")
                         return "ambiguous", None
                     if (st := _pr_check(after_pr)) == "drifted":
                         obs = _obs_sha(after_pr)
-                        if obs is not None and obs != head_sha:
-                            _finish(live_plan.expected_head_sha, mode="complete")
+                        _finish(live_plan.expected_head_sha, mode="complete" if (obs is not None and obs != head_sha) else "pending")
                         return "drifted", obs
-                    return ("confirmed", None) if st == "ok" else ("ambiguous", None)
+                    if st == "ok" and complete_on_ok:
+                        _finish(live_plan.expected_head_sha, mode="complete")
+                        return "confirmed", None
+                    _finish(live_plan.expected_head_sha, mode="pending")
+                    return "ambiguous", None
 
                 update_attempted = False
                 try:
@@ -3972,13 +3977,9 @@ class Reconciler:
                     if exc.status == 403:
                         _finish(live_plan.expected_head_sha, mode="complete")
                         raise
-                    res = _after_put_drift()
-                    if res[0] == "confirmed" and exc.status in {404, 409, 422}:
-                        _finish(live_plan.expected_head_sha, mode="complete")
+                    if (res := _after_put_drift(complete_on_ok=exc.status in {404, 409, 422}))[0] == "confirmed":
                         raise
-                    if res[0] != "drifted" or res[1] in (None, head_sha):
-                        _finish(live_plan.expected_head_sha, mode="pending")
-                    return ("ambiguous", None) if res[0] == "confirmed" else res
+                    return res
                 except _FATAL_AUTH_ERRORS:
                     if not update_attempted:
                         _finish(live_plan.expected_head_sha)
@@ -3990,10 +3991,7 @@ class Reconciler:
                     if not update_attempted:
                         _finish(live_plan.expected_head_sha)
                         raise
-                    res = _after_put_drift()
-                    if res[0] != "drifted" or res[1] in (None, head_sha):
-                        _finish(live_plan.expected_head_sha, mode="pending")
-                    return ("ambiguous", None) if res[0] == "confirmed" else res
+                    return _after_put_drift()
         except _FATAL_AUTH_ERRORS:
             raise
         except (GateStateStoreError, sqlite3.Error) as exc:

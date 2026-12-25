@@ -201,8 +201,8 @@ class PrStewardBranchUpdateTests(unittest.TestCase):
             self.assertEqual((len(ok_calls), ok_events), (2, [("synchronize", SHA_D), ("poll", "")]))
             pol48_txt = "version: 2\nsteward:\n  auto_update_branch: true\n"
             pol48 = policy_parity.parse_repo_policy_text(pol48_txt)
-            for pr_n, mut in ((48, lambda p: p.__setitem__("draft", True)), (49, lambda p: p["base"]["repo"].__setitem__("private", True))):
+            for pr_n, mut, exp in ((48, lambda p: p.__setitem__("draft", True), SHA_A), (49, lambda p: p["base"]["repo"].__setitem__("private", True), SHA_A), (50, lambda p: srv.comments.__setitem__((REPO, 50), [{"id": 550, "body": _lineage_body(50, SHA_A), "user": {"login": "owner"}}]), None)):
                 srv.setup_pr(pr_n, private=False)
                 ord_reads: list[int] = []
                 rec_ord = _mk_auto(pol48, lambda *a, n=pr_n, m=mut, r=ord_reads, **k: (r.append(1), m(srv.prs[(REPO, n)]) if len(r) == 2 else None, (pol48_txt, ".code-mower/policy.yml", SHA_A))[2])
-                self.assertEqual((_run_upd(rec_ord, _snap(pr_n, pol48), _conf(pr_n)), len(ord_reads)), (("drifted", SHA_A), 2))
+                self.assertEqual((_run_upd(rec_ord, _snap(pr_n, pol48), _conf(pr_n)), len(ord_reads)), (("drifted", exp), 2))
