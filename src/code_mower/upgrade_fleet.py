@@ -431,6 +431,7 @@ def run_fleet_upgrade_orchestrator(
     safe_env = {k: v for k, v in eff_env.items() if k != worker.WORKER_TOKEN_ENV_KEY}
     runner = worker_upgrade._sanitized_runner(run, safe_env)
     explicit_ver = version is not None
+    all_skipped = skip_cloud_gate and skip_worker and skip_local and skip_doctor
     try:
         if version is not None:
             valid_ver = self_update.validate_version(version)
@@ -439,6 +440,8 @@ def run_fleet_upgrade_orchestrator(
                 if self_update._parse_version(resolved_ver) != self_update._parse_version(valid_ver):
                     raise ValueError(f"resolved release {resolved_ver} does not match requested version {valid_ver}")
                 valid_ver = resolved_ver
+        elif all_skipped:
+            valid_ver = self_update.validate_version(__version__)
         else:
             valid_ver = self_update.validate_version((fetch_version or self_update.fetch_pypi_version)())
         wid = worker_drain._validate_worker_id(worker_id)
@@ -632,10 +635,28 @@ def run_fleet_upgrade_orchestrator(
             steps.append({"step": "doctor", "ok": False, "status": "error", "error": _scrub_all(str(exc)) or type(exc).__name__})
             failed = True
 
-    any_executed = any(s.get("status") != "skipped" for s in steps)
+    mut_steps = [s for s in steps if s.get("step") in {"local_cli", "worker"} and s.get("status") != "skipped"]
+
+    def _step_mutated(s: Mapping[str, Any]) -> bool:
+        if s.get("step") == "worker" and isinstance(su := s.get("self_update"), Mapping):
+            return su.get("status") not in {"up_to_date", "skipped", "planned"}
+        return s.get("status") not in {"up_to_date", "skipped", "planned"}
+
+    if failed:
+        top_status = "error"
+    elif not apply:
+        top_status = "planned"
+    elif any(_step_mutated(s) for s in mut_steps):
+        top_status = "upgraded"
+    elif mut_steps:
+        top_status = "up_to_date"
+    elif any(s.get("status") != "skipped" for s in steps):
+        top_status = "verified"
+    else:
+        top_status = "skipped"
     return {
         "schema_version": SCHEMA_VERSION, "mode": "apply" if apply else "dry-run", "ok": not failed,
-        "status": ("planned" if not apply else ("upgraded" if any_executed else "skipped")) if not failed else "error",
+        "status": top_status,
         "target_version": valid_ver, "worker_host": safe_host, "cloud_gate_url": safe_gate_url or safe_cp_url, "steps": steps,
     }
 
