@@ -98,12 +98,12 @@ class PrStewardBranchUpdateTests(unittest.TestCase):
             srv.setup_pr(11, head_sha=SHA_D)
             rec2.reconcile_pr(REPO, 11)
             self.assertEqual((len(srv.update_calls), store.get_steward_branch_update(REPO, 11)), (3, (3, frozenset({SHA_A, SHA_B, SHA_C}))))
-            srv.setup_pr(12, files=[{"filename": ".github/workflows/ci.yml", "status": "modified", "additions": 1, "deletions": 0}])
-            srv.setup_pr(14, files=[{"filename": "src/new.py", "status": "renamed", "additions": 1, "deletions": 0}])
+            for n, fl in ((12, [{"filename": ".github/workflows/ci.yml", "status": "modified", "additions": 1, "deletions": 0}]), (14, [{"filename": "src/new.py", "status": "renamed", "additions": 1, "deletions": 0}]), (51, [{"filename": "src/dup.py", "status": "modified", "additions": 1, "deletions": 0}] * 2)):
+                srv.setup_pr(n, files=fl)
             srv.setup_pr(15)
             srv.prs[(REPO, 15)]["base"]["ref"] = "release/v1"
             srv.setup_pr(16)
-            [rec2.reconcile_pr(REPO, pr_n) for pr_n in (12, 14, 15)]
+            [rec2.reconcile_pr(REPO, pr_n) for pr_n in (12, 14, 15, 51)]
             _mk_rec(st=None).reconcile_pr(REPO, 16)
             srv.update_status = 422
             srv.setup_pr(13)
@@ -111,17 +111,16 @@ class PrStewardBranchUpdateTests(unittest.TestCase):
             srv.update_status, srv.update_headers = 429, {"retry-after": "1"}
             srv.setup_pr(18)
             rec2.reconcile_pr(REPO, 18)
-            self.assertEqual((len(srv.update_calls), store.get_steward_branch_update(REPO, 13), store.get_steward_branch_update(REPO, 18)), (5, (1, frozenset({SHA_A})), (0, frozenset())))
+            self.assertEqual((len(srv.update_calls), store.get_steward_branch_update(REPO, 13), store.get_steward_branch_update(REPO, 18), rec2._pr_poll_freshness[f"{REPO}#18"][2]), (5, (1, frozenset({SHA_A})), (0, frozenset()), "code-mower/gate:steward_branch_update_retry"))
             srv.clock.sleep(2.0)
             srv.update_status, srv.update_headers = 202, {}
             rec2.reconcile_pr(REPO, 18)
-            self.assertEqual((len(srv.update_calls), store.get_steward_branch_update(REPO, 18)), (6, (1, frozenset({SHA_A}))))
             srv.setup_pr(28)
             rec_ambig, ambig_merge = _mk_rec(), []
             rec_ambig._maybe_auto_merge_pr = lambda snap, *a, **k: (ambig_merge.append(snap.pr_number), False)[1]  # type: ignore[method-assign]
             rec_ambig._client.update_pr_branch = lambda *a, **k: (_ for _ in ()).throw(GitHubAppAuthError("reset"))  # type: ignore[method-assign]
             rec_ambig.reconcile_pr(REPO, 28)
-            self.assertEqual((store.get_steward_branch_update(REPO, 28), ambig_merge), ((1, frozenset({SHA_A})), []))
+            self.assertEqual((len(srv.update_calls), store.get_steward_branch_update(REPO, 18), store.get_steward_branch_update(REPO, 28), ambig_merge), (6, (1, frozenset({SHA_A})), (1, frozenset({SHA_A})), []))
             srv.setup_pr(31, comments=[{"id": 501, "body": "Just discussing `CODE_MOWER_BUILDER_LINEAGE` in prose.", "user": {"login": "random", "type": "User"}}])
             srv.setup_pr(45, comments=[{"id": 545, "body": _lineage_body(45, SHA_A), "user": {"login": "owner", "type": "User"}}])
             [rec2.reconcile_pr(REPO, n) for n in (31, 45)]

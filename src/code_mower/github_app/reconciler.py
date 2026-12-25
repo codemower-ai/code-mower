@@ -3760,9 +3760,9 @@ class Reconciler:
                 raise
             except GitHubAPIError as exc:
                 if exc.status != 404:
-                    return "unverified"
-            except (GitHubAppAuthError, PermissionProfileError, UnicodeError):
-                return "unverified"
+                    return "retry" if (isinstance(exc, RateLimitExceededError) or exc.status in {401, 429}) else "unverified"
+            except (GitHubAppAuthError, PermissionProfileError, UnicodeError) as exc:
+                return "retry" if isinstance(exc, GitHubAppRateLimitError) else "unverified"
             except ValueError:
                 pass
             if self._client.token_provider.is_halted_for(repo=slug):
@@ -3809,7 +3809,8 @@ class Reconciler:
         has_protected = True
         if snapshot.changed_files is not None and not snapshot.changed_files_incomplete:
             norm_files = [e for raw in snapshot.changed_files if (e := _normalize_changed_file_entry(raw)) is not None]
-            if len(norm_files) == len(snapshot.changed_files) and snapshot.changed_files_count in (None, len(norm_files)) and not any(e.status == "renamed" and not e.previous_filename for e in norm_files):
+            distinct_names = {e.filename for e in norm_files if e.filename}
+            if len(norm_files) == len(snapshot.changed_files) and len(distinct_names) == len(norm_files) and snapshot.changed_files_count in (None, len(distinct_names)) and (type(confirmed_pr.get("changed_files")) is not int or len(distinct_names) == confirmed_pr["changed_files"]) and not any(e.status == "renamed" and not e.previous_filename for e in norm_files):
                 paths = [p for e in norm_files for p in ((e.filename, e.previous_filename) if e.previous_filename else (e.filename,)) if p]
                 eff_prot = tuple(dict.fromkeys((*DEFAULT_PROTECTED_PATH_PREFIXES, *policy_parity.cm_config.DEFAULT_PROTECTED_PATHS, *_AUTO_MERGE_GATE_PROTECTED_PATHS, *policy.protected_paths)))
                 try:
@@ -3862,7 +3863,7 @@ class Reconciler:
                     return "skipped"
                 return "ok"
             pol_state = _policy_state(expected_branch_tag=live_tag, live_def=live_def, live_private=live_priv)
-            return "ok" if pol_state == "current" else ("drifted" if pol_state == "changed" else "skipped")
+            return "ok" if pol_state == "current" else ("drifted" if pol_state == "changed" else ("retry" if pol_state == "retry" else "skipped"))
 
         def _plan_for(pr_obj: Mapping[str, Any] | None, *, require_live_default: bool = False) -> steward.StewardBranchUpdatePlan:
             if not isinstance(pr_obj, Mapping):
@@ -3907,7 +3908,7 @@ class Reconciler:
         try:
             live_pr = self._client.get_pull_request(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)
             if (live_state := _pr_check(live_pr)) != "ok":
-                return (live_state, _obs_sha(live_pr)) if live_state == "drifted" else ("skipped", None)
+                return (live_state, _obs_sha(live_pr)) if live_state == "drifted" else (live_state, None)
             live_plan = _plan_for(live_pr, require_live_default=True)
             if live_plan.should_update and live_plan.expected_head_sha:
                 tok = self._client.token_provider.mint_auto_merge_token(slug)
@@ -3915,7 +3916,7 @@ class Reconciler:
                 live_def_ref = str(live_repo.get("default_branch") or "").strip() if isinstance(live_repo, Mapping) else ""
                 live_priv_flag = live_repo.get("private") if isinstance(live_repo, Mapping) and isinstance(live_repo.get("private"), bool) else None
                 if (pol_post := _policy_state(expected_branch_tag=self._branch_tag(live_def_ref) if live_def_ref else "", live_def=live_def_ref, live_private=live_priv_flag)) != "current":
-                    return ("drifted", _obs_sha(live_pr)) if pol_post == "changed" else ("skipped", None)
+                    return ("drifted", _obs_sha(live_pr)) if pol_post == "changed" else ("retry" if pol_post == "retry" else "skipped", None)
                 live_comments = self._client.list_issue_comments(slug, pr_number, halt_on_forbidden=False, halt_on_unauthorized=False, allow_retry=False)
                 if not _comments_complete(live_pr, live_comments):
                     return "skipped", None
@@ -3999,6 +4000,8 @@ class Reconciler:
             return "ambiguous", None
         except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, ValueError, OSError) as exc:
             LOGGER.warning("PR steward branch update skipped for %s#%d (%s)", slug, pr_number, type(exc).__name__)
+            if isinstance(exc, (RateLimitExceededError, GitHubAppRateLimitError)) or (isinstance(exc, GitHubAPIError) and exc.status in {401, 429}):
+                return "retry", None
         return "skipped", None
 
     def _summarize_snapshot_ci_for_steward(self, snapshot: PullRequestSnapshot) -> tuple[list[dict[str, str]], bool, bool]:
@@ -4948,12 +4951,12 @@ class Reconciler:
                     if auto_merged:
                         self._forget_open_pr(slug, pr_number)
                     else:
-                        if steward_upd == "drifted":
-                            freshness_state = f"{publish_context}:steward_metadata_drifted"
-                        elif branch_updated:
-                            freshness_state = f"{publish_context}:branch_update_pending"
-                        else:
-                            freshness_state = f"{publish_context}:{effective_verdict.state}"
+                        freshness_state = (
+                            f"{publish_context}:steward_metadata_drifted" if steward_upd == "drifted"
+                            else f"{publish_context}:branch_update_pending" if branch_updated
+                            else f"{publish_context}:steward_branch_update_retry" if steward_upd == "retry"
+                            else f"{publish_context}:{effective_verdict.state}"
+                        )
                         if not self._record_pr_freshness_for_policy(slug, pr_number, snapshot.head_sha, snapshot.updated_at, freshness_state, snapshot_policy_gen):
                             return _HeadMoved(head_sha=expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
                     return PrReconcileResult(
