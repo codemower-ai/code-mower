@@ -35,7 +35,7 @@ def check_api_model(
     trusted_inputs_only: bool = False,
 ) -> list[DoctorCheck]:
     checks: list[DoctorCheck] = []
-    if trusted_inputs_only and isinstance(cfg := lane.get("provider_config"), Mapping):
+    if trusted_inputs_only and isinstance(cfg := lane.get("provider_config"), Mapping) and cfg.get("profile_env"):
         lane = {**lane, "provider_config": {**cfg, "profile_env": "LOCAL_LLM_PROFILE"}}
     try:
         profiles = local_llm_lane_profiles(lane)
