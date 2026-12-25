@@ -527,15 +527,15 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
             return _status_snap([_wrow("mac-1", "3.1.0", 101.0, stale=True, status="stale"), _wrow("mac-2", "3.2.0", 125.0)])
 
         res_rot = worker_upgrade.upgrade_worker_safely(
-            cp_url=f"{GATE_URL}/", token=SECRET_TOKEN, target_version="3.2.0", ssh_host="mac-mini.local",
+            cp_url=f"{GATE_URL}/", token=SECRET_TOKEN, env_token="3.1.0", target_version="3.2.0", ssh_host="mac-mini.local",
             worker_status_fn=lambda **_kw: _host_ok(wid="mac-1", ver="3.1.0"),
             drain_fn=lambda *_a, **kw: (rot_sr.__setitem__(0, kw["reason"]), dres(kw["reason"]))[1],
-            worker_update_fn=lambda **kw: {**updok("mac-2", "3.2.0", kw["host"], status=f"updated {SECRET_TOKEN}"), "before_version": f"bad {tok}"},
+            worker_update_fn=lambda **kw: {**updok("mac-2", "3.2.0", kw["host"], status=f"updated {SECRET_TOKEN}"), "before_version": "3.1.0"},
             resume_fn=lambda *_a, **kw: (rot_ord.append("resume"), self.assertEqual((kw["expected_drain_token"], kw["expected_reason"]), (tok, rot_sr[0])), {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0})[2],
             status_fn=_rot_st, sleep=lambda s: rot_now.__setitem__(0, rot_now[0] + s), monotonic=lambda: rot_now[0],
         )
         self.assertEqual((res_rot["ok"], rot_ord, rot_p[0]), (True, ["old_online", "pre_resume_ready", "resume"], 9))
-        for secret in (SECRET_TOKEN, tok):
+        for secret in (SECRET_TOKEN, tok, "3.1.0"):
             self.assertNotIn(secret, json.dumps(res_rot))
 
         # Targeted drain and invalid remote URL raise scrubbed validation errors without leaking secrets.
@@ -545,6 +545,10 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         with self.assertRaises(worker_drain.WorkerDrainError) as uctx:
             worker_upgrade.upgrade_worker_safely(cp_url=f"https://127.0.0.1/{SECRET_TOKEN}", token=SECRET_TOKEN, ssh_host=f"ops@{SECRET_TOKEN}.local", target_version="3.2.0")
         self.assertNotIn(SECRET_TOKEN, str(uctx.exception))
+        esc_tok = "cmw-esc\nsecret-1"
+        with self.assertRaises(worker_drain.WorkerDrainError) as ectx:
+            worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, env_token=esc_tok, worker_id=esc_tok, target_version="3.2.0")
+        self.assertNotIn("secret-1", str(ectx.exception))
         for bad_upd, exp_u in (({"ok": False, "error": "ssh timed out"}, "ssh timed out"), (updok("mac-1", "3.2.0", restarted=False), "restart.restarted!=true"), (updok("mac-1", "3.2.0", cp_url="https://other.example.com"), "control-plane URL mismatch"), (updok("*", "3.2.0"), "valid post-restart worker_id")):
             sr_u, sc_u = [""], [0]
             res_bu = worker_upgrade.upgrade_worker_safely(

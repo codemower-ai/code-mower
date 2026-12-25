@@ -56,7 +56,14 @@ def _sanitized_runner(run: RunFn | None, safe_env: Mapping[str, str]) -> RunFn:
 
 
 def _scrub(msg: str, *secret_vals: str | None) -> str:
-    return upgrade._sanitize_error_message(worker._redact_secret(msg, *secret_vals))
+    expanded: list[str] = []
+    for raw in secret_vals:
+        if not isinstance(raw, str) or not raw:
+            continue
+        for variant in (raw, raw.strip(), repr(raw)[1:-1], urlparse.quote(raw, safe="")):
+            if variant and variant not in expanded:
+                expanded.append(variant)
+    return upgrade._sanitize_error_message(worker._redact_secret(msg, *expanded))
 
 
 def _finite_float(val: Any) -> float | None:
@@ -793,7 +800,7 @@ def _extract_verified_update_wid(
     if not isinstance(rst, Mapping) or rst.get("ok") is not True or rst.get("restarted") is not True:
         return None, "worker self-update did not verify a daemon restart (restart.restarted!=true)"
     if not isinstance(svc, Mapping) or svc.get("ok") is not True or svc.get("healthy") is not True or svc.get("running") is not True or not _ver_matches(svc, valid_ver):
-        return None, f"worker runtime verification failed after restart (expected healthy running v{valid_ver})"
+        return None, _scrub(f"worker runtime verification failed after restart (expected healthy running v{valid_ver})", clean_tok, env_token, drain_token)
     if svc.get("control_plane_url_conflict") or svc.get("control_plane_auth_ready") is not True:
         return None, "worker post-restart control-plane configuration is not auth-ready or has a URL conflict"
     try:
@@ -907,8 +914,10 @@ def upgrade_worker_safely(
                             update_uncertain = False
                             raw_st, raw_bv = u_res.get("status"), u_res.get("before_version")
                             safe_st = _scrub(raw_st.strip(), clean_tok, env_token, session.drain_token) if isinstance(raw_st, str) and raw_st.strip() else "updated"
-                            safe_bv = doctor_fleet._norm_ver(raw_bv) if isinstance(raw_bv, str) else None
-                            upd_out = {"ok": True, "status": safe_st, "host": _scrub(host_label, clean_tok, env_token, session.drain_token), **({"before_version": safe_bv} if safe_bv else {}), "after_version": valid_ver}
+                            norm_bv = doctor_fleet._norm_ver(raw_bv) if isinstance(raw_bv, str) else None
+                            safe_bv = _scrub(norm_bv, clean_tok, env_token, session.drain_token) if norm_bv else None
+                            safe_ver = _scrub(valid_ver, clean_tok, env_token, session.drain_token)
+                            upd_out = {"ok": True, "status": safe_st, "host": _scrub(host_label, clean_tok, env_token, session.drain_token), **({"before_version": safe_bv} if safe_bv else {}), "after_version": safe_ver}
                             new_wid = cand_wid
                 except (worker_service.WorkerServiceError, runners.RunnerError, ValueError, OSError, subprocess.SubprocessError) as exc:
                     u_err = _scrub(str(exc), clean_tok, env_token, session.drain_token)
