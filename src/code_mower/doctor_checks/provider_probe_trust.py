@@ -100,7 +100,7 @@ def checkout_root(repo_root: Path | None = None) -> Path:
 
 
 def checkout_local(resolved: str, root: Path | None) -> bool:
-    return root is not None and Path(resolved).resolve().is_relative_to(root)
+    return root is not None and any(Path(os.path.realpath(p)).is_relative_to(root) for p in (resolved, os.path.dirname(resolved) or "."))
 
 
 def _http_host(url: str) -> str | None:
