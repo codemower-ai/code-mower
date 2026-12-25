@@ -39,10 +39,10 @@ Treat all of the following as attacker-controlled until validated:
 - **Unauthenticated HTTP ingress (`/webhook`):** Must verify GitHub HMAC-SHA256
   signatures in constant time before parsing or mutating state, and enforce
   bounded request body sizes.
-- **Repository `.code-mower/policy.yml` (and planned `v3.2.0` `docs/SECURITY.md`
-  injection) from PR branches:** Never trust a PR's unmerged policy or
-  threat-model edits for merge authority or audit suppression; always load
-  authoritative policy (and future threat-model prompt context) from the
+- **Repository `.code-mower/policy.yml` and `docs/SECURITY.md` threat-model
+  files from PR branches:** Never trust a PR's unmerged policy or threat-model
+  edits for merge authority or audit suppression; always load authoritative
+  policy and `docs/SECURITY.md` (`<= 8 KB`) prompt context strictly from the
   repository's default branch.
 - **Subprocess inputs and file paths:** Always pass `argv` lists (never
   `shell=True`), validate git refs/SHAs/paths, refuse symlinks in context

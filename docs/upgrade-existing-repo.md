@@ -59,6 +59,25 @@ that installer. If it does not, resolve the competing pipx/uv/checkout path
 before changing repository files. This is the tool upgrade; the reviewed
 repository setup upgrade follows below.
 
+For existing `pipx`, `uv`, or `pip` installs, `code-mower self-update --version 3.2.0 --sync-rules`
+automates the CLI upgrade, optional local runner-venv sync, and global agent rule sync.
+
+### Day-2 Fleet Upgrade (Cloud Gate + Remote SSH Worker)
+
+For repositories already running Pure Cloud Gate (`.code-mower/policy.yml` with zero copied workflows)
+and a remote SSH audit worker host, preview and execute the full Day-2 fleet upgrade from a workstation
+with SSH access to `<ssh-host>`, your Cloud Gate URL (`--cloud-gate-url` or `~/.config/code-mower/fleet.json`),
+and the shared `CODE_MOWER_WORKER_TOKEN` (from `~/.config/code-mower/worker.env` / `--env-file`, or
+set via `CODE_MOWER_WORKER_TOKEN` alongside matching `CODE_MOWER_CONTROL_PLANE_URL`).
+`upgrade --fleet --apply` verifies Cloud Gate `/readyz`, updates the local CLI, **globally drains the
+entire worker pool (`worker_id: "*"`) via `POST /worker/drain`**, upgrades and resumes the target SSH
+worker, and runs installed-CLI `doctor --fleet`:
+
+```bash
+code-mower upgrade --fleet --worker-host <ssh-host> --version 3.2.0
+code-mower upgrade --fleet --worker-host <ssh-host> --version 3.2.0 --apply
+```
+
 For migration to the Hosted GitHub App, preview
 `code-mower upgrade --to-zero-workflow` (add `--keep-local-cli-audits` when
 retaining self-hosted local-CLI audit workflows) separately. Follow the
