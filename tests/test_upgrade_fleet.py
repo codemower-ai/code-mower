@@ -4,16 +4,18 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 if str(p := Path(__file__).resolve().parents[1] / "src") not in sys.path:
     sys.path.insert(0, str(p))
 
-from code_mower import doctor_fleet, upgrade_fleet, worker, worker_service  # noqa: E402
+from code_mower import __version__, doctor_fleet, runners, upgrade_fleet, worker, worker_service  # noqa: E402
 
 SECRET_TOKEN = "worker-cred-val"
 GATE_URL = "https://gate.example.com"
@@ -154,6 +156,77 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {worker.WORKER_TOKEN_ENV_KEY: SECRET_TOKEN}):
             ctl_res = upgrade_fleet.verify_control_plane_readyz(GATE_URL, target_version="3.2.0", timeout_seconds=1.0, poll_interval=1.0, redact_secrets=(resolved_tok,), http_get=lambda *_a: (200, _readyz("3.2.0", status=f"degraded\n\x1b[31m{resolved_tok}{'a' * 35}{SECRET_TOKEN}"), None), sleep=lambda s: t_ctl.__setitem__(0, t_ctl[0] + s), monotonic=lambda: t_ctl[0])
         self.assertEqual((ctl_res["ok"], "\n" in ctl_res["error"], "\x1b" in ctl_res["error"], "worker-cred" in ctl_res["error"], "resolved-cred" in ctl_res["error"], "degraded" in ctl_res["error"]), (False, False, False, False, False, True))
+
+    def test_target_config_installed_doctor_and_render_text(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            cfg = home / "fleet.json"
+            # Decouples worker targeting from legacy runners_host / CODE_MOWER_FLEET_RUNNERS_HOST, honors empty CODE_MOWER_FLEET_REPOS override, and rejects malformed hosts/repos.
+            cfg.write_text(json.dumps({"repos": ["owner/repo"], "runners_host": "runner.local"}), encoding="utf-8")
+            t1 = upgrade_fleet._resolve_fleet_target_config(fleet_config=cfg, worker_host=None, skip_doctor=False, env={"HOME": str(home), "CODE_MOWER_FLEET_RUNNERS_HOST": "runner.local"}, home=home)
+            self.assertEqual((t1.repos, t1.raw_host, t1.ssh_host, t1.host_label), (["owner/repo"], None, None, "local"))
+            (home / ".config" / "code-mower").mkdir(parents=True)
+            (home / ".config" / "code-mower" / "fleet.json").write_text(json.dumps({"repos": ["not-a-repo"], "worker_host": "mac-mini.local"}), encoding="utf-8")
+            t2 = upgrade_fleet._resolve_fleet_target_config(fleet_config=None, worker_host=None, skip_doctor=False, env={"HOME": str(home), "CODE_MOWER_FLEET_REPOS": ""}, home=home)
+            self.assertEqual((t2.repos, t2.raw_host, t2.ssh_host, t2.host_label), ([], "mac-mini.local", "mac-mini.local", "mac-mini.local"))
+            # Unset repos resolves to None (preserving cwd auto-detection); explicit [] or env repo list resolves explicitly.
+            cfg_no_repos = home / "no-repos.json"
+            cfg_no_repos.write_text(json.dumps({}), encoding="utf-8")
+            self.assertIsNone(upgrade_fleet._resolve_fleet_target_config(fleet_config=cfg_no_repos, worker_host=None, skip_doctor=False, env={"HOME": str(home)}, home=home).repos)
+            cfg_no_repos.write_text(json.dumps({"repos": []}), encoding="utf-8")
+            self.assertEqual(upgrade_fleet._resolve_fleet_target_config(fleet_config=cfg_no_repos, worker_host=None, skip_doctor=False, env={"HOME": str(home)}, home=home).repos, [])
+            self.assertEqual(upgrade_fleet._resolve_fleet_target_config(fleet_config=None, worker_host=None, skip_doctor=False, env={"HOME": str(home), "CODE_MOWER_FLEET_REPOS": "a/b"}, home=home).repos, ["a/b"])
+            for bad_doc in ({"worker_host": "   "}, {"host": 123}, {"worker_host": "a.local", "host": "b.local"}, {"repos": ["not-a-repo"]}):
+                cfg.write_text(json.dumps(bad_doc), encoding="utf-8")
+                with self.assertRaises((ValueError, runners.RunnerError)):
+                    upgrade_fleet._resolve_fleet_target_config(fleet_config=cfg, worker_host=None, skip_doctor=False, env={"HOME": str(home)}, home=home)
+
+            # _run_installed_cli_doctor checks __version__ BEFORE running doctor_fleet, forwards validated fleet_repos, strips ambient overrides, preserves PYTHONUSERBASE, and skips workers cleanly when worker_host is None.
+            sub_env = {**os.environ, "PYTHONPATH": "/stale/src", "PYTHONUSERBASE": "/custom/userbase", "CODE_MOWER_FLEET_REPOS": "other/repo", "CODE_MOWER_FLEET_RUNNERS_HOST": "other.local", worker.WORKER_TOKEN_ENV_KEY: SECRET_TOKEN}
+            seen_envs: list[dict[str, str]] = []
+            seen_payloads: list[dict[str, Any]] = []
+            def _real_py_mismatch(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+                seen_envs.append(dict(kw["env"]))
+                seen_payloads.append(json.loads(kw["input"]))
+                # Inject current repo src so the real subprocess script runs and exits early on version mismatch without touching network/doctor_fleet.
+                return subprocess.run(argv, **{**kw, "env": {**kw["env"], "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}})
+            with self.assertRaisesRegex(ValueError, f"ran code-mower {__version__} instead of target 99.9.9"):
+                upgrade_fleet._run_installed_cli_doctor(cli_python=sys.executable, fleet_config=cfg, cloud_gate_url="", worker_host=t1.host_label, target_version="99.9.9", skip_smoke=True, doc_env=sub_env, home=home, runner=_real_py_mismatch, fleet_repos=t1.repos, timeout=60.0)
+            self.assertEqual(("PYTHONPATH" in seen_envs[0], worker.WORKER_TOKEN_ENV_KEY in seen_envs[0], "CODE_MOWER_FLEET_REPOS" in seen_envs[0], "CODE_MOWER_FLEET_RUNNERS_HOST" in seen_envs[0], seen_envs[0].get("PYTHONUSERBASE"), seen_payloads[0]["fleet_repos"]), (False, False, False, False, "/custom/userbase", ["owner/repo"]))
+            # doctor_fleet.run_fleet_doctor(skip_worker=True, worker_host=None) skips worker checks even when runners_host + worker_enabled are set in fleet.json.
+            cfg_rw = home / "runner-worker.json"
+            cfg_rw.write_text(json.dumps({"repos": [], "runners_host": "runner.local", "worker_enabled": True}), encoding="utf-8")
+            skip_w_rep = doctor_fleet.run_fleet_doctor(fleet_repos=[], fleet_config=cfg_rw, cloud_gate_url="", worker_host=None, skip_worker=True, target_version="3.2.0", offline=False, skip_smoke=True, pypi_fetcher=lambda _t: "3.2.0", gh_api=lambda *_a, **_kw: ({}, 200, None), rules_check_fn=lambda: ({"status": "ok", "drifted_count": 0}, 0), runner_status_fn=lambda *_a: {"ok": True, "venv_version": "3.2.0", "runners": [], "issues": []}, worker_status_fn=lambda *_a: (_ for _ in ()).throw(AssertionError("must not probe runners_host when worker skipped")), env={"HOME": str(home)}, home=home)
+            self.assertEqual({c.name: c.status for c in skip_w_rep.checks if c.name.startswith("fleet.worker_")}, {"fleet.worker_online": doctor_fleet.STATUS_SKIP, "fleet.worker_version": doctor_fleet.STATUS_SKIP})
+            # Subprocess script only requires the parameter needed for the selected mode (worker_host without skip_worker succeeds when worker_host is set).
+            stub_root = home / "stub_pkg"
+            (stub_root / "code_mower").mkdir(parents=True)
+            (stub_root / "code_mower" / "__init__.py").write_text('__version__ = "3.2.0"\n', encoding="utf-8")
+            (stub_root / "code_mower" / "self_update.py").write_text("def _parse_version(v):\n    return tuple(int(x) for x in v.split('.'))\n", encoding="utf-8")
+            (stub_root / "code_mower" / "doctor_fleet.py").write_text("class _R:\n    def as_dict(self): return {'status':'pass','summary':{'passed':1,'warnings':0,'failures':0},'checks':[]}\ndef run_fleet_doctor(*, fleet_repos=None, fleet_config=None, cloud_gate_url=None, target_version=None, skip_smoke=False, home=None, worker_host=None):\n    return _R()\n", encoding="utf-8")
+            stub_rep = upgrade_fleet._run_installed_cli_doctor(cli_python=sys.executable, fleet_config=None, cloud_gate_url="", worker_host="local", target_version="3.2.0", skip_smoke=True, doc_env=os.environ, home=home, fleet_repos=[], runner=lambda argv, **kw: subprocess.run(argv, **{**kw, "env": {**kw["env"], "PYTHONPATH": str(stub_root)}}), timeout=60.0)
+            self.assertEqual(stub_rep["summary"]["failures"], 0)
+            with self.assertRaisesRegex(RuntimeError, "does not support isolated worker verification"):
+                upgrade_fleet._run_installed_cli_doctor(cli_python=sys.executable, fleet_config=None, cloud_gate_url="", worker_host=None, target_version="3.2.0", skip_smoke=True, doc_env=os.environ, home=home, fleet_repos=[], runner=lambda argv, **kw: subprocess.run(argv, **{**kw, "env": {**kw["env"], "PYTHONPATH": str(stub_root)}}), timeout=60.0)
+            ok_rep = upgrade_fleet._run_installed_cli_doctor(
+                cli_python="/fake/py", fleet_config=None, cloud_gate_url="", worker_host="local", target_version="3.2.0", skip_smoke=True, doc_env={}, home=home, fleet_repos=[],
+                runner=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, json.dumps({**doctor_fleet.FleetReport("3.2.0", None, (), (), 5).as_dict(), "cli_version": "3.2.0"}), ""),
+            )
+            self.assertEqual(ok_rep["summary"]["failures"], 0)
+
+            # _local_worker_active_error fails closed on active, inconclusive, or errored local worker status and allows confirmed inactive status.
+            self.assertIn("loaded/running", upgrade_fleet._local_worker_active_error(ssh_host=None, worker_status_fn=lambda **_kw: {"loaded": True, "running": True}, runner=subprocess.run, safe_env={}, home=home) or "")
+            for bad_st in ({"ok": False, "loaded": False, "running": False}, {"loaded": None, "running": False}, {"running": False}, {"loaded": False, "running": False, "launchctl_checked": False}, {"loaded": False, "running": False, "issues": ["launchctl print failed"]}):
+                self.assertIn("unable to verify", upgrade_fleet._local_worker_active_error(ssh_host=None, worker_status_fn=lambda _s=bad_st, **_kw: _s, runner=subprocess.run, safe_env={}, home=home) or "")
+            self.assertIn("unable to verify", upgrade_fleet._local_worker_active_error(ssh_host=None, worker_status_fn=lambda **_kw: (_ for _ in ()).throw(RuntimeError("boom")), runner=subprocess.run, safe_env={}, home=home) or "")
+            self.assertIsNone(upgrade_fleet._local_worker_active_error(ssh_host=None, worker_status_fn=lambda **_kw: {"ok": True, "loaded": False, "running": False, "issues": []}, runner=subprocess.run, safe_env={}, home=home))
+
+            # render_fleet_upgrade_text strips terminal escape sequences and explicitly surfaces drain_retained / drain_uncertain / resume_error.
+            txt = upgrade_fleet.render_fleet_upgrade_text({
+                "mode": "apply", "status": "error", "target_version": "3.2.0", "worker_host": "mac-mini.local",
+                "steps": [{"step": "worker", "status": "error", "error": "boom\x1b[31m\nraw", "drain_retained": True, "drain_uncertain": True, "resume_error": "500\x1b[0m failed", "remediation": "resume\nnow"}],
+            })
+            self.assertEqual(("\x1b" in txt, "worker drain retained" in txt, "worker drain state uncertain" in txt, "resume_error: 500 failed" in txt, "remediation: resume now" in txt), (False, True, True, True, True))
 
 
 if __name__ == "__main__":
