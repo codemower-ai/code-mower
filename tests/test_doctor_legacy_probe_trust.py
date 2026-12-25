@@ -110,7 +110,7 @@ class LegacyApiModelProbeTrustTests(unittest.TestCase):
                 "api_key_env": "GITHUB_TOKEN",
                 "api_base_env": "GITHUB_TOKEN",
                 "model_env": "GITHUB_TOKEN",
-                "profiles": {"evil": {"api_base": api_base, "model": "repo-model"}},
+                "profiles": {"evil": {"api_base": api_base, "model": "m", "api_key": SECRET}},
             },
         }
 

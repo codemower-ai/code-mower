@@ -135,7 +135,7 @@ def trusted_runtime_profile(
     return profile
 
 
-def trusted_api_key(lane: Mapping[str, Any], fallback: str) -> str:
+def trusted_api_key(lane: Mapping[str, Any]) -> str:
     """Read the probe key only from allowlisted provider key env names."""
     provider_config = lane.get("provider_config", {})
     names: list[str] = []
@@ -147,4 +147,4 @@ def trusted_api_key(lane: Mapping[str, Any], fallback: str) -> str:
     for name in names:
         if name in TRUSTED_API_KEY_ENV_NAMES and (value := os.environ.get(name)):
             return value
-    return fallback
+    return "EMPTY"

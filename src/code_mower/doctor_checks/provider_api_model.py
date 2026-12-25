@@ -93,7 +93,7 @@ def check_api_model(
         if trusted_inputs_only:
             runtime = trusted_runtime_profile(profile)
             api_base = trusted_api_base(profile.api_base)
-            api_key = trusted_api_key(lane, profile.api_key)
+            api_key = trusted_api_key(lane)
         if api_base is None:
             checks.append(
                 DoctorCheck(
