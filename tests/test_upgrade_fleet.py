@@ -1,0 +1,160 @@
+"""Offline unit tests for `code_mower.upgrade_fleet` connection and readiness helpers."""
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+if str(p := Path(__file__).resolve().parents[1] / "src") not in sys.path:
+    sys.path.insert(0, str(p))
+
+from code_mower import doctor_fleet, upgrade_fleet, worker, worker_service  # noqa: E402
+
+SECRET_TOKEN = "worker-cred-val"
+GATE_URL = "https://gate.example.com"
+
+
+def _readyz(ver: str = "3.2.0", status: str = "ok", **extra: object) -> bytes:
+    return json.dumps({"schema": doctor_fleet.CLOUD_GATE_HEALTH_SCHEMA, "status": status, "version": ver, **extra}).encode("utf-8")
+
+
+class UpgradeFleetHelpersTests(unittest.TestCase):
+    def test_resolve_fleet_connection_single_read_and_url_binding(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            wenv = home / worker.DEFAULT_WORKER_ENV_REL
+            wenv.parent.mkdir(parents=True)
+            wenv.write_text(f"CODE_MOWER_CONTROL_PLANE_URL={GATE_URL}\n{worker.WORKER_TOKEN_ENV_KEY}={SECRET_TOKEN}\n", encoding="utf-8")
+            os.chmod(wenv, 0o600)
+
+            real_load = worker.load_worker_env
+            loads = 0
+
+            def _counting_load(*a: object, **kw: object) -> dict[str, str]:
+                nonlocal loads
+                loads += 1
+                return real_load(*a, **kw)  # type: ignore[arg-type]
+
+            def _conn(**ov: object) -> upgrade_fleet.FleetConnection:
+                base: dict[str, object] = {
+                    "cloud_gate_url": None, "cfg": {}, "fleet_config": None, "env_file": None, "ssh_host": None,
+                    "allow_insecure_localhost": False, "skip_cloud_gate": False, "skip_worker": False,
+                    "require_worker_token": True, "env": {"HOME": str(home)}, "home": home,
+                }
+                base.update(ov)
+                return upgrade_fleet.resolve_fleet_connection(**base)  # type: ignore[arg-type]
+
+            with mock.patch.object(worker, "load_worker_env", side_effect=_counting_load):
+                conn = _conn(cfg={"cloud_gate_url": GATE_URL}, fleet_config=home / "fleet.json", ssh_host="mac-mini.local")
+            self.assertEqual((loads, conn.gate_url, conn.worker_cp_url, conn.worker_token), (1, GATE_URL, GATE_URL, SECRET_TOKEN))
+            self.assertNotIn(SECRET_TOKEN, repr(conn))
+
+            # Explicit --fleet-config without URL rejects missing URL before ever loading default worker.env.
+            with mock.patch.object(worker, "load_worker_env", side_effect=AssertionError("must not read worker.env")):
+                for req_tok in (False, True):
+                    with self.assertRaisesRegex(ValueError, "cloud_gate_url is required"):
+                        _conn(fleet_config=home / "fleet.json", require_worker_token=req_tok, env={"HOME": str(home), "CODE_MOWER_CLOUD_GATE_URL": "https://ambient.example.com"})
+                # skip_worker=True with missing cloud_gate_url also never touches default worker.env.
+                with self.assertRaisesRegex(ValueError, "cloud_gate_url is required"):
+                    _conn(skip_worker=True)
+            # Ambient CODE_MOWER_CONTROL_PLANE_URL is honored when --fleet-config is not explicitly set.
+            conn_env = _conn(env={"HOME": str(home), worker.CONTROL_PLANE_URL_ENV_KEY: GATE_URL, worker.WORKER_TOKEN_ENV_KEY: SECRET_TOKEN})
+            self.assertEqual((conn_env.gate_url, conn_env.worker_token), (GATE_URL, SECRET_TOKEN))
+
+            # Default worker.env with mismatched or missing URL fails closed before sending credentials.
+            for content in (
+                f"CODE_MOWER_CONTROL_PLANE_URL=https://other.example.com\n{worker.WORKER_TOKEN_ENV_KEY}={SECRET_TOKEN}\n",
+                f"{worker.WORKER_TOKEN_ENV_KEY}={SECRET_TOKEN}\n",
+                f"CODE_MOWER_CONTROL_PLANE_URL={GATE_URL}\nCODE_MOWER_CLOUD_GATE_URL=https://other.example.com\n{worker.WORKER_TOKEN_ENV_KEY}={SECRET_TOKEN}\n",
+            ):
+                wenv.write_text(content, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    _conn(cloud_gate_url=GATE_URL)
+
+            # Explicit --env-file takes precedence over ambient URLs, never inherits ambient URLs/tokens, and resolves without HOME.
+            custom_env = home / "custom.env"
+            custom_env.write_text(f"CODE_MOWER_CLOUD_GATE_URL={GATE_URL}\n{worker.WORKER_TOKEN_ENV_KEY}={SECRET_TOKEN}\n", encoding="utf-8")
+            os.chmod(custom_env, 0o600)
+            conn_c = _conn(env_file=custom_env, env={"HOME": str(home), "CODE_MOWER_CLOUD_GATE_URL": "https://ambient.example.com"})
+            self.assertEqual((conn_c.gate_url, conn_c.worker_token), (GATE_URL, SECRET_TOKEN))
+            tok_only = home / "tok-only.env"
+            tok_only.write_text(f"{worker.WORKER_TOKEN_ENV_KEY}={SECRET_TOKEN}\n", encoding="utf-8")
+            os.chmod(tok_only, 0o600)
+            with self.assertRaisesRegex(ValueError, "cloud_gate_url is required"):
+                _conn(env_file=tok_only, env={"HOME": str(home), "CODE_MOWER_CLOUD_GATE_URL": "https://ambient.example.com"})
+            no_tok_env = home / "no-tok.env"
+            no_tok_env.write_text(f"CODE_MOWER_CONTROL_PLANE_URL={GATE_URL}\n", encoding="utf-8")
+            os.chmod(no_tok_env, 0o600)
+            with self.assertRaises(worker.WorkerError):
+                _conn(env_file=no_tok_env, env={"HOME": str(home), worker.WORKER_TOKEN_ENV_KEY: SECRET_TOKEN})
+            for amb_env in (
+                {"HOME": str(home), worker.WORKER_TOKEN_ENV_KEY: SECRET_TOKEN},
+                {"HOME": str(home), worker.CONTROL_PLANE_URL_ENV_KEY: "https://other.example.com", worker.WORKER_TOKEN_ENV_KEY: SECRET_TOKEN},
+            ):
+                with self.assertRaisesRegex(ValueError, "ambient CODE_MOWER_WORKER_TOKEN must be bound"):
+                    _conn(cloud_gate_url=GATE_URL, env=amb_env)
+            self.assertEqual(_conn(cloud_gate_url="http://not-a-valid-gate", env_file=home / "missing.env", ssh_host="mac-mini.local", skip_cloud_gate=True, skip_worker=True), upgrade_fleet.FleetConnection(None, None, None))
+            with mock.patch.object(worker_service, "_home", side_effect=AssertionError("no home")):
+                conn_no_home = _conn(env_file=custom_env, env={}, home=None)
+            self.assertEqual((conn_no_home.gate_url, conn_no_home.worker_token), (GATE_URL, SECRET_TOKEN))
+            # Symlinked --env-file is refused, and symlinked-parent '..' traversal preserves the real OS path.
+            link_env = home / "link.env"
+            link_env.symlink_to(custom_env)
+            with self.assertRaises(worker.WorkerError):
+                _conn(env_file=link_env, env={}, home=None)
+            other_root = home / "alt" / "nested"
+            other_root.mkdir(parents=True)
+            (home / "alt" / "real.env").write_text(f"CODE_MOWER_CONTROL_PLANE_URL=https://alt.example.com\n{worker.WORKER_TOKEN_ENV_KEY}={SECRET_TOKEN}\n", encoding="utf-8")
+            os.chmod(home / "alt" / "real.env", 0o600)
+            alt_link = home / "alt_link"
+            alt_link.symlink_to(other_root)
+            self.assertEqual(_conn(env_file=Path(f"{alt_link}/../real.env"), env={}, home=None).gate_url, "https://alt.example.com")
+            # Default worker.env under a symlinked HOME/.. traversal preserves OS path semantics too.
+            (home / "alt" / worker.DEFAULT_WORKER_ENV_REL).parent.mkdir(parents=True, exist_ok=True)
+            (home / "alt" / worker.DEFAULT_WORKER_ENV_REL).write_text(f"CODE_MOWER_CONTROL_PLANE_URL=https://def.example.com\n{worker.WORKER_TOKEN_ENV_KEY}={SECRET_TOKEN}\n", encoding="utf-8")
+            os.chmod(home / "alt" / worker.DEFAULT_WORKER_ENV_REL, 0o600)
+            self.assertEqual(_conn(home=Path(f"{alt_link}/.."), env={}).gate_url, "https://def.example.com")
+            bad_url_env = home / "bad-url.env"
+            bad_url_env.write_text(f"CODE_MOWER_CONTROL_PLANE_URL={GATE_URL}\n{worker.WORKER_TOKEN_ENV_KEY}={SECRET_TOKEN}\n", encoding="utf-8")
+            os.chmod(bad_url_env, 0o600)
+            with mock.patch.object(upgrade_fleet.worker_upgrade, "_validate_cp_url", side_effect=ValueError(f"bad url {SECRET_TOKEN}")), self.assertRaises(ValueError) as bad_ctx:
+                _conn(env_file=bad_url_env, env={}, home=None)
+            self.assertEqual(("bad url" in str(bad_ctx.exception), SECRET_TOKEN in str(bad_ctx.exception)), (True, False))
+
+    def test_verify_control_plane_readyz_convergence_and_timeout(self) -> None:
+        now = [0.0]
+        it = iter([(503, b"", None), http.client.BadStatusLine("bad"), (200, _readyz("3.1.0"), None), (200, _readyz("3.2.0"), None)])
+        ok = upgrade_fleet.verify_control_plane_readyz(
+            f"{GATE_URL}/", target_version="3.2.0", timeout_seconds=10.0, poll_interval=1.0,
+            http_get=lambda *_a: (_ for _ in ()).throw(x) if isinstance((x := next(it)), BaseException) else x,  # type: ignore[arg-type, return-value]
+            sleep=lambda s: now.__setitem__(0, now[0] + s), monotonic=lambda: now[0],
+        )
+        self.assertEqual((ok["ok"], ok["version"], ok["polls"]), (True, "3.2.0", 4))
+        t_late = [0.0]
+        late = upgrade_fleet.verify_control_plane_readyz(
+            GATE_URL, target_version="3.2.0", timeout_seconds=3.0, poll_interval=1.0,
+            http_get=lambda *_a: (t_late.__setitem__(0, t_late[0] + 5.0), (200, _readyz("3.2.0"), None))[1],
+            sleep=lambda s: t_late.__setitem__(0, t_late[0] + s), monotonic=lambda: t_late[0],
+        )
+        self.assertEqual((late["ok"], "timed out" in late["error"], "docker/gate.Dockerfile" in late["remediation"]), (False, True, True))
+        dup_json = f'{{"schema":"{doctor_fleet.CLOUD_GATE_HEALTH_SCHEMA}","status":"ok","version":"3.1.0","version":"3.2.0"}}'.encode()
+        nan_json = f'{{"schema":"{doctor_fleet.CLOUD_GATE_HEALTH_SCHEMA}","status":"ok","version":"3.2.0","x":NaN}}'.encode()
+        for raw_bad in ((b"[" * 2000) + (b"]" * 2000), dup_json, nan_json):
+            t_bad = [0.0]
+            bad_json = upgrade_fleet.verify_control_plane_readyz(GATE_URL, target_version="3.2.0", timeout_seconds=1.0, poll_interval=1.0, http_get=lambda *_a, _b=raw_bad: (200, _b, None), sleep=lambda s, _t=t_bad: _t.__setitem__(0, _t[0] + s), monotonic=lambda _t=t_bad: _t[0])
+            self.assertEqual((bad_json["ok"], "invalid Cloud Gate health payload" in bad_json["error"]), (False, True))
+        # Remote /readyz status control chars/newlines are sanitized and ambient/resolved secrets straddling 64 chars are redacted before truncation.
+        t_ctl = [0.0]
+        resolved_tok = "resolved-cred-val"
+        with mock.patch.dict(os.environ, {worker.WORKER_TOKEN_ENV_KEY: SECRET_TOKEN}):
+            ctl_res = upgrade_fleet.verify_control_plane_readyz(GATE_URL, target_version="3.2.0", timeout_seconds=1.0, poll_interval=1.0, redact_secrets=(resolved_tok,), http_get=lambda *_a: (200, _readyz("3.2.0", status=f"degraded\n\x1b[31m{resolved_tok}{'a' * 35}{SECRET_TOKEN}"), None), sleep=lambda s: t_ctl.__setitem__(0, t_ctl[0] + s), monotonic=lambda: t_ctl[0])
+        self.assertEqual((ctl_res["ok"], "\n" in ctl_res["error"], "\x1b" in ctl_res["error"], "worker-cred" in ctl_res["error"], "resolved-cred" in ctl_res["error"], "degraded" in ctl_res["error"]), (False, False, False, False, False, True))
+
+
+if __name__ == "__main__":
+    unittest.main()
