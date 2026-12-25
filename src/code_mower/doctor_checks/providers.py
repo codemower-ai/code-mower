@@ -22,7 +22,7 @@ from .provider_local_cli import (
     check_local_cli,
     check_local_cli_probe,
 )
-from .provider_probe_trust import minimal_probe_env, trusted_legacy_cli_lane
+from .provider_probe_trust import checkout_root, minimal_probe_env, trusted_legacy_cli_lane
 from .provider_local_audit_setup import check_local_audit_wrapper_setup
 from .provider_probe import (
     evaluate_json_probe,
@@ -312,9 +312,8 @@ def check_lane_runtime(
             )
         )
         trusted_lane = trusted_legacy_cli_lane(lane)
-        has_probe = trusted_lane is not None and "doctor_probe_args" in trusted_lane[
-            "provider_config"
-        ]
+        cfg = trusted_lane["provider_config"] if trusted_lane is not None else {}
+        has_probe = "doctor_probe_args" in cfg
         if trusted_lane is None:
             checks.append(_untrusted_local_cli_lookup(lane_id, lane))
         else:
@@ -324,6 +323,7 @@ def check_lane_runtime(
                     trusted_lane,
                     detect_version=has_probe,
                     version_env=minimal_probe_env(),
+                    checkout_root=checkout_root(repo_root),
                 )
             )
         if not has_probe:
@@ -336,6 +336,7 @@ def check_lane_runtime(
                     probe_runtime=probe_runtime,
                     http_timeout=http_timeout,
                     minimal_env=True,
+                    checkout_root=checkout_root(repo_root),
                 )
             )
     elif driver == "api_model":

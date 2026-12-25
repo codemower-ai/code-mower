@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+from pathlib import Path
 from typing import Any, Mapping
 
 from code_mower.providers import detect_local_cli_version
@@ -26,7 +27,7 @@ from .provider_local_cli_probe_config import (
     local_cli_probe_env,
     local_cli_probe_timeout,
 )
-from .provider_probe_trust import minimal_probe_env, trusted_probe_path
+from .provider_probe_trust import checkout_local, minimal_probe_env
 from .provider_probe import evaluate_json_probe, local_cli_probe_remediation
 from .privacy import auth_probe_output_detail
 
@@ -91,6 +92,7 @@ def check_local_cli(
     *,
     detect_version: bool = True,
     version_env: Mapping[str, str] | None = None,
+    checkout_root: Path | None = None,
 ) -> DoctorCheck:
     provider_config = lane.get("provider_config", {})
     commands = candidate_local_cli_commands(lane)
@@ -105,8 +107,8 @@ def check_local_cli(
     if isinstance(provider_config, Mapping) and provider_config.get("protocol"):
         detail["protocol"] = str(provider_config["protocol"])
     for command in commands:
-        resolved = shutil.which(command, path=None if version_env is None else version_env["PATH"])
-        if resolved:
+        resolved = shutil.which(command)
+        if resolved and not checkout_local(resolved, checkout_root):
             version_detail = (
                 _local_cli_version_detail(
                     lane, command, resolved, detect_local_cli_version(resolved, version_env)
@@ -151,6 +153,7 @@ def check_local_cli_probe(
     probe_runtime: bool,
     http_timeout: int,
     minimal_env: bool = False,
+    checkout_root: Path | None = None,
 ) -> DoctorCheck:
     if not probe_runtime:
         return DoctorCheck(
@@ -159,7 +162,9 @@ def check_local_cli_probe(
             lane=lane_id,
             message="local CLI probing skipped; pass --probe-runtime to run a harmless version/help command",
         )
-    resolved_pair = resolved_local_cli_command(lane, path=trusted_probe_path() if minimal_env else None)
+    resolved_pair = resolved_local_cli_command(lane)
+    if resolved_pair and checkout_local(resolved_pair[1], checkout_root):
+        resolved_pair = None
     if resolved_pair is None:
         command = local_cli_command(lane)
         reported_command = _local_cli_reported_value(lane, command)

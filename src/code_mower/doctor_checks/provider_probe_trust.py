@@ -89,17 +89,18 @@ def trusted_legacy_cli_lane(lane: Mapping[str, Any]) -> Mapping[str, Any] | None
 
 def minimal_probe_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
     source = os.environ if environ is None else environ
-    env = {name: value for name, value in source.items() if name in PROBE_ENV_ALLOWLIST}
-    return {**env, "PATH": trusted_probe_path(source)}
+    return {name: value for name, value in source.items() if name in PROBE_ENV_ALLOWLIST}
 
 
-def trusted_probe_path(environ: Mapping[str, str] | None = None) -> str:
-    """PATH without relative or checkout-local entries, so a repo cannot shadow a CLI."""
+def checkout_root(repo_root: Path | None = None) -> Path:
+    if repo_root is not None:
+        return repo_root.resolve()
     cwd = Path.cwd().resolve()
-    cwd = next((p for p in (cwd, *cwd.parents) if (p / ".git").exists()), cwd)
-    entries = (os.environ if environ is None else environ).get("PATH", "").split(os.pathsep)
-    safe = [p for p in entries if os.path.isabs(p) and not Path(p).resolve().is_relative_to(cwd)]
-    return os.pathsep.join(safe)
+    return next((p for p in (cwd, *cwd.parents) if (p / ".git").exists()), cwd)
+
+
+def checkout_local(resolved: str, root: Path | None) -> bool:
+    return root is not None and Path(resolved).resolve().is_relative_to(root)
 
 
 def _http_host(url: str) -> str | None:
