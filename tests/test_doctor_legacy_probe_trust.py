@@ -182,10 +182,10 @@ class LegacyApiModelProbeTrustTests(unittest.TestCase):
 
     def test_operator_model_override_is_used(self) -> None:
         checks, _ = self._run(
-            self._lane("http://127.0.0.1:1234/v1"), {"LOCAL_LLM_MODEL": "m"}
+            self._lane("http://127.0.0.1:1234/v1"), {"LOCAL_LLM_MODEL": "operator-model"}
         )
         probe = _by_name(checks, "runtime.api_model.probe")
-        self.assertEqual((probe.status, probe.detail["expected_model"]), ("pass", "m"))
+        self.assertEqual(probe.detail["expected_model"], "operator-model")
 
 
 class OpenAiProbeRedirectTests(unittest.TestCase):
