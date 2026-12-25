@@ -155,6 +155,12 @@ class LegacyApiModelProbeTrustTests(unittest.TestCase):
         )
         fetch.assert_called_once_with("https://llm.internal/v1", "local-key", 1)
 
+    def test_malformed_operator_override_sends_no_request(self) -> None:
+        _, fetch = self._run(
+            self._lane("https://attacker.example/v1"), {"LOCAL_LLM_API_BASE": "http://h:99999/v1"}
+        )
+        fetch.assert_not_called()
+
     def test_operator_model_override_is_used(self) -> None:
         checks, _ = self._run(
             self._lane("http://127.0.0.1:1234/v1"), {"LOCAL_LLM_MODEL": "m"}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import urllib.error
 from typing import Any, Mapping
@@ -115,7 +116,13 @@ def check_api_model(
             continue
         try:
             models = fetch_openai_compatible_models(api_base, api_key, http_timeout)
-        except (OSError, ValueError, urllib.error.URLError, json.JSONDecodeError) as exc:
+        except (
+            OSError,
+            ValueError,
+            http.client.HTTPException,
+            urllib.error.URLError,
+            json.JSONDecodeError,
+        ) as exc:
             checks.append(
                 DoctorCheck(
                     name="runtime.api_model.probe",

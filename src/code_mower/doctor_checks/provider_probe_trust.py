@@ -90,14 +90,19 @@ def minimal_probe_env(environ: Mapping[str, str] | None = None) -> dict[str, str
     return {name: value for name, value in source.items() if name in PROBE_ENV_ALLOWLIST}
 
 
-def _is_loopback_url(url: str) -> bool:
+def _http_host(url: str) -> str | None:
     try:
         parts = urllib.parse.urlsplit(url)
         host = parts.hostname
         _ = parts.port
     except ValueError:
-        return False
-    if parts.scheme not in {"http", "https"} or not host:
+        return None
+    return host if parts.scheme in {"http", "https"} and host else None
+
+
+def _is_loopback_url(url: str) -> bool:
+    host = _http_host(url)
+    if host is None:
         return False
     if host == "localhost":
         return True
@@ -110,7 +115,7 @@ def _is_loopback_url(url: str) -> bool:
 def trusted_api_base(repo_api_base: str) -> str | None:
     """Return the endpoint a probe may contact, or None when it is repo-chosen and remote."""
     if override := os.environ.get(TRUSTED_API_BASE_ENV, "").strip():
-        return override
+        return override if _http_host(override) else None
     packaged = {profile.api_base for profile in local_llm_profiles.LOCAL_LLM_PROFILES.values()}
     if repo_api_base in packaged or _is_loopback_url(repo_api_base):
         return repo_api_base
