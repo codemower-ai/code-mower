@@ -131,10 +131,11 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             t_bad = [0.0]
             bad_json = upgrade_fleet.verify_control_plane_readyz(GATE_URL, target_version="3.2.0", timeout_seconds=1.0, poll_interval=1.0, http_get=lambda *_a, _b=raw_bad: (200, _b, None), sleep=lambda s, _t=t_bad: _t.__setitem__(0, _t[0] + s), monotonic=lambda _t=t_bad: _t[0])
             self.assertEqual((bad_json["ok"], "invalid Cloud Gate health payload" in bad_json["error"]), (False, True))
-        # Remote /readyz status control chars/newlines are sanitized and length-clamped in error messages.
+        # Remote /readyz status control chars/newlines are sanitized and secrets straddling the 64-char limit are redacted before truncation.
         t_ctl = [0.0]
-        ctl_res = upgrade_fleet.verify_control_plane_readyz(GATE_URL, target_version="3.2.0", timeout_seconds=1.0, poll_interval=1.0, http_get=lambda *_a: (200, _readyz("3.2.0", status="degraded\n\x1b[31mfake"), None), sleep=lambda s: t_ctl.__setitem__(0, t_ctl[0] + s), monotonic=lambda: t_ctl[0])
-        self.assertEqual((ctl_res["ok"], "\n" in ctl_res["error"], "\x1b" in ctl_res["error"], "degraded" in ctl_res["error"]), (False, False, False, True))
+        with mock.patch.dict(os.environ, {worker.WORKER_TOKEN_ENV_KEY: SECRET_TOKEN}):
+            ctl_res = upgrade_fleet.verify_control_plane_readyz(GATE_URL, target_version="3.2.0", timeout_seconds=1.0, poll_interval=1.0, http_get=lambda *_a: (200, _readyz("3.2.0", status=f"degraded\n\x1b[31m{'a' * 50}{SECRET_TOKEN}"), None), sleep=lambda s: t_ctl.__setitem__(0, t_ctl[0] + s), monotonic=lambda: t_ctl[0])
+        self.assertEqual((ctl_res["ok"], "\n" in ctl_res["error"], "\x1b" in ctl_res["error"], "worker-cred" in ctl_res["error"], "degraded" in ctl_res["error"]), (False, False, False, False, True))
 
 
 if __name__ == "__main__":

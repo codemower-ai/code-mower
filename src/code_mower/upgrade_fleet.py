@@ -146,8 +146,10 @@ def _strict_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _sanitize_remote_text(val: object, *, fallback: str = "") -> str:
-    clean = " ".join("".join(ch if (32 <= ord(ch) < 127) else " " for ch in str(val or "")).split())[:64]
-    return worker_upgrade._scrub(clean or fallback, *_env_secret_values(os.environ))
+    env_secrets = _env_secret_values(os.environ)
+    scrubbed = worker_upgrade._scrub(str(val or ""), *env_secrets)
+    clean = " ".join("".join(ch if (32 <= ord(ch) < 127) else " " for ch in scrubbed).split())[:64]
+    return worker_upgrade._scrub(clean or fallback, *env_secrets)
 
 
 def verify_control_plane_readyz(
