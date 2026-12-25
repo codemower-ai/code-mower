@@ -197,8 +197,12 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             )
             self.assertEqual(ok_rep["summary"]["failures"], 0)
 
-            # _local_worker_active_error fails closed when a local worker is loaded/running.
+            # _local_worker_active_error fails closed on active, inconclusive, or errored local worker status and allows confirmed inactive status.
             self.assertIn("loaded/running", upgrade_fleet._local_worker_active_error(ssh_host=None, worker_status_fn=lambda **_kw: {"loaded": True, "running": True}, runner=subprocess.run, safe_env={}, home=home) or "")
+            for bad_st in ({"ok": False, "loaded": False, "running": False}, {"loaded": None, "running": False}, {"running": False}, {"loaded": False, "running": False, "issues": ["launchctl print failed"]}):
+                self.assertIn("unable to verify", upgrade_fleet._local_worker_active_error(ssh_host=None, worker_status_fn=lambda _s=bad_st, **_kw: _s, runner=subprocess.run, safe_env={}, home=home) or "")
+            self.assertIn("unable to verify", upgrade_fleet._local_worker_active_error(ssh_host=None, worker_status_fn=lambda **_kw: (_ for _ in ()).throw(RuntimeError("boom")), runner=subprocess.run, safe_env={}, home=home) or "")
+            self.assertIsNone(upgrade_fleet._local_worker_active_error(ssh_host=None, worker_status_fn=lambda **_kw: {"ok": True, "loaded": False, "running": False, "issues": []}, runner=subprocess.run, safe_env={}, home=home))
 
             # render_fleet_upgrade_text strips terminal escape sequences and explicitly surfaces drain_retained / drain_uncertain / resume_error.
             txt = upgrade_fleet.render_fleet_upgrade_text({

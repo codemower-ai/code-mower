@@ -323,8 +323,18 @@ def _local_worker_active_error(
         return "unable to verify local worker state before local CLI upgrade"
     if st.get("running") is True or st.get("loaded") is True:
         return "local LaunchAgent worker is loaded/running; refusing to mutate local CLI environment without draining it first (omit --skip-worker and target --worker-host local, or stop the local worker first)"
-    if st.get("launchctl_checked") is True and (st.get("loaded") is not False or any("launchctl print failed" in str(i) for i in (st.get("issues") or ()))):
-        return "unable to verify local LaunchAgent worker state via launchctl before local CLI upgrade"
+    issues = st.get("issues", ())
+    valid_issues = isinstance(issues, Sequence) and not isinstance(issues, (str, bytes))
+    probe_ok = (
+        st.get("ok") is not False
+        and st.get("loaded") is False
+        and st.get("running") is False
+        and (use_injected or st.get("launchctl_checked") is True)
+        and valid_issues
+        and not any("launchctl print failed" in str(i) for i in issues)
+    )
+    if not probe_ok:
+        return "unable to verify local LaunchAgent worker state before local CLI upgrade"
     return None
 
 
