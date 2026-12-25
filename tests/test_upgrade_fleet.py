@@ -174,14 +174,15 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
             cfg = home / "fleet.json"
-            cfg.write_text(json.dumps({"repos": [], "cloud_gate_url": GATE_URL, "runners_host": "mac-mini.local"}), encoding="utf-8")
+            cfg.write_text(json.dumps({"repos": [], "cloud_gate_url": GATE_URL, "worker_host": "mac-mini.local"}), encoding="utf-8")
             bound_env = {"HOME": str(home), worker.CONTROL_PLANE_URL_ENV_KEY: GATE_URL, worker.WORKER_TOKEN_ENV_KEY: SECRET_TOKEN}
 
-            # Dry-run step ordering: remote SSH puts local_cli before worker; local worker puts worker before local_cli.
+            # Dry-run step ordering: remote SSH puts local_cli before worker; local worker (and legacy runners_host-only config) puts worker before local_cli.
             dr_rem = upgrade_fleet.run_fleet_upgrade(apply=False, version="3.2.0", fleet_config=cfg, self_update_fn=lambda **_kw: {"ok": True, "status": "dry_run"}, env={"HOME": str(home)}, home=home)
-            dr_loc = upgrade_fleet.run_fleet_upgrade(apply=False, version="3.2.0", fleet_config=cfg, worker_host="local", self_update_fn=lambda **_kw: {"ok": True, "status": "dry_run"}, env={"HOME": str(home)}, home=home)
-            self.assertEqual([s["step"] for s in dr_rem["steps"]], ["cloud_gate", "local_cli", "worker", "doctor"])
-            self.assertEqual([s["step"] for s in dr_loc["steps"]], ["cloud_gate", "worker", "local_cli", "doctor"])
+            legacy_cfg = home / "legacy-runner.json"
+            legacy_cfg.write_text(json.dumps({"repos": [], "cloud_gate_url": GATE_URL, "runners_host": "runner.local"}), encoding="utf-8")
+            dr_loc = upgrade_fleet.run_fleet_upgrade(apply=False, version="3.2.0", fleet_config=legacy_cfg, self_update_fn=lambda **_kw: {"ok": True, "status": "dry_run"}, env={"HOME": str(home), "CODE_MOWER_FLEET_RUNNERS_HOST": "runner.local"}, home=home)
+            self.assertEqual(([s["step"] for s in dr_rem["steps"]], [s["step"] for s in dr_loc["steps"]], dr_loc["worker_host"]), (["cloud_gate", "local_cli", "worker", "doctor"], ["cloud_gate", "worker", "local_cli", "doctor"], "local"))
 
             # Remote SSH apply order: cloud_gate -> local_cli -> drain -> worker_update -> resume -> doctor.
             order: list[str] = []
@@ -235,7 +236,7 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             pre_loc_fail = upgrade_fleet.run_fleet_upgrade(**{**common_kw, "worker_host": "local", "drain_fn": lambda *_a, **_kw: w_called.append(True), "self_update_fn": lambda **_kw: {"ok": False, "error": "editable install"}})
             self.assertEqual((pre_loc_fail["ok"], w_called), (False, []))
             bad_cfg = home / "bad-host.json"
-            for bad_doc in ({"repos": [], "cloud_gate_url": GATE_URL, "runners_host": "   "}, {"repos": [], "cloud_gate_url": GATE_URL, "runners_host": 123}, {"repos": ["not-a-repo"], "cloud_gate_url": GATE_URL}):
+            for bad_doc in ({"repos": [], "cloud_gate_url": GATE_URL, "worker_host": "   "}, {"repos": [], "cloud_gate_url": GATE_URL, "host": 123}, {"repos": ["not-a-repo"], "cloud_gate_url": GATE_URL}):
                 bad_cfg.write_text(json.dumps(bad_doc), encoding="utf-8")
                 with self.assertRaises((ValueError, upgrade_fleet.runners.RunnerError)):
                     upgrade_fleet.run_fleet_upgrade(apply=False, version="3.2.0", fleet_config=bad_cfg, env={"HOME": str(home)}, home=home)
@@ -244,24 +245,24 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "--skip-local cannot be combined"):
                 upgrade_fleet.run_fleet_upgrade(apply=False, version="3.2.0", fleet_config=cfg, worker_host="local", skip_local=True, env={"HOME": str(home)}, home=home)
             local_mutated: list[bool] = []
-            active_w_rep = upgrade_fleet.run_fleet_upgrade(
-                apply=True, version="3.2.0", fleet_config=cfg, worker_host="local", skip_cloud_gate=True, skip_worker=True, skip_doctor=True,
-                fetch_version=lambda: "3.2.0", worker_status_fn=lambda **_kw: {"loaded": True, "running": True},
-                self_update_fn=lambda **_kw: (local_mutated.append(True), {"ok": True, "new_version": "3.2.0"})[1],
-                env=bound_env, home=home,
-            )
+            active_w_rep = upgrade_fleet.run_fleet_upgrade(apply=True, version="3.2.0", fleet_config=cfg, worker_host="local", skip_cloud_gate=True, skip_worker=True, skip_doctor=True, fetch_version=lambda: "3.2.0", worker_status_fn=lambda **_kw: {"loaded": True, "running": True}, self_update_fn=lambda **_kw: (local_mutated.append(True), {"ok": True, "new_version": "3.2.0"})[1], env=bound_env, home=home)
             self.assertEqual((active_w_rep["ok"], local_mutated, "local LaunchAgent worker is loaded/running" in active_w_rep["steps"][1]["error"]), (False, [], True))
 
-            # Implicit version passes version=None, preserves fleet.json worker_host under --skip-worker, honors --skip-cloud-gate, and sanitizes control chars.
+            # Implicit version passes version=None, preserves fleet.json host alias under --skip-worker, honors --skip-cloud-gate, and sanitizes control chars.
             seen_loc_vers, seen_doc = [], []
             fail_chk = doctor_fleet.DoctorCheck("fleet.worker_version", doctor_fleet.STATUS_FAIL, f"stale\x1b[31m\n{SECRET_TOKEN}", remediation="re-run\x1b[0m worker upgrade")
             cfg_wh = home / "fleet-wh.json"
-            cfg_wh.write_text(json.dumps({"repos": [], "cloud_gate_url": GATE_URL, "worker_host": "mac-mini.local"}), encoding="utf-8")
+            cfg_wh.write_text(json.dumps({"repos": [], "cloud_gate_url": GATE_URL, "host": "mac-mini.local"}), encoding="utf-8")
             doc_rep = upgrade_fleet.run_fleet_upgrade(apply=True, fleet_config=cfg_wh, skip_cloud_gate=True, skip_worker=True, fetch_version=lambda: "99.0.0", self_update_fn=lambda **kw: (seen_loc_vers.append(kw["version"]), {"ok": True, "status": "updated", "new_version": "99.0.0"})[1], doctor_fn=lambda **kw: (seen_doc.append((kw["cloud_gate_url"], kw["worker_host"])), doctor_fleet.FleetReport("99.0.0", None, (), (fail_chk,), 5))[1], run=no_local_worker, env=bound_env, home=home)
             doc_step = next(s for s in doc_rep["steps"] if s["step"] == "doctor")
             doc_txt = upgrade_fleet.render_fleet_upgrade_text({**doc_rep, "steps": [*doc_rep["steps"], {"step": "worker", "status": "error", "error": "boom\x1b[31m\nraw"}]})
             self.assertEqual((doc_rep["ok"], seen_loc_vers, seen_doc, doc_step["failed_checks"][0]["name"], SECRET_TOKEN in json.dumps(doc_rep), "\x1b" in doc_step["failed_checks"][0]["message"], "\x1b" in doc_txt), (False, [None], [("", "mac-mini.local")], "fleet.worker_version", False, False, False))
             self.assertIn("fleet.worker_version", doc_txt)
+            # Implicit up_to_date no-op verifies on-disk CLI and re-runs explicit install when disk is stale.
+            seen_su: list[str | None] = []
+            with mock.patch.object(self_update, "_cli_venv_root", return_value=None), mock.patch.object(self_update, "_verify_installed_version", return_value="3.1.0"), mock.patch.object(self_update, "run_self_update", side_effect=lambda **kw: (seen_su.append(kw["version"]), {"ok": True, "status": "up_to_date" if kw["version"] is None else "updated", "command": None if kw["version"] is None else ["pip"], "new_version": "99.0.0"})[1]):
+                noop_rep = upgrade_fleet.run_fleet_upgrade(apply=True, fleet_config=cfg, skip_cloud_gate=True, skip_worker=True, skip_doctor=True, fetch_version=lambda: "99.0.0", run=no_local_worker, env={"HOME": str(home)}, home=home)
+            self.assertEqual((noop_rep["ok"], seen_su), (True, [None, "99.0.0"]))
 
             # Installed-CLI doctor subprocess strips PYTHONPATH/token, passes >=600s timeout, and verifies cli_version == target_version.
             seen_sub, sub_cli_ver = [], ["99.0.0"]
@@ -283,12 +284,10 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
 
     def test_upgrade_cli_fleet_flag_conflicts(self) -> None:
         for argv, exp in ((["--fleet", "--repo", ".", "--json"], "--fleet cannot be combined"), (["--fleet", "--pin-only", "--json"], "--pin-only"), (["--worker-host", "mac-mini.local", "--json"], "require --fleet")):
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
+            with contextlib.redirect_stdout(buf := io.StringIO()):
                 rc = upgrade.main(argv)
             self.assertEqual((rc, exp in buf.getvalue()), (2, True))
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
+        with contextlib.redirect_stdout(buf := io.StringIO()):
             rc = upgrade.main(["--fleet", "--dry-run", "--version", "3.2.0", "--skip-local", "--skip-cloud-gate", "--skip-worker", "--skip-doctor", "--json"])
         self.assertEqual((rc, json.loads(buf.getvalue())["status"]), (0, "planned"))
 

@@ -247,9 +247,10 @@ def _static_pypi_opener(ver: str) -> Callable[..., Any]:
 
 _SUBPROCESS_DOCTOR_SCRIPT = (
     "import inspect, json, sys; from pathlib import Path; from code_mower import __version__, doctor_fleet; "
-    "c = json.loads(sys.stdin.read()); hk = 'worker_host' if 'worker_host' in inspect.signature(doctor_fleet.run_fleet_doctor).parameters else 'runners_host'; "
+    "c = json.loads(sys.stdin.read()); has_wh = 'worker_host' in inspect.signature(doctor_fleet.run_fleet_doctor).parameters; "
+    "kw = {'worker_host': c['worker_host']} if has_wh else ({} if c['worker_host'] is None else (_ for _ in ()).throw(ValueError('installed doctor_fleet does not support worker_host'))); "
     "r = doctor_fleet.run_fleet_doctor(fleet_config=Path(c['fleet_config']) if c['fleet_config'] else None, cloud_gate_url=c['cloud_gate_url'], "
-    "target_version=c['target_version'], skip_smoke=bool(c['skip_smoke']), home=Path(c['home']) if c['home'] else None, **{hk: c['worker_host']}); "
+    "target_version=c['target_version'], skip_smoke=bool(c['skip_smoke']), home=Path(c['home']) if c['home'] else None, **kw); "
     "print(json.dumps({**r.as_dict(), 'cli_version': __version__}, sort_keys=True))"
 )
 _PY_ENV_OVERRIDE_KEYS = frozenset({"PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE", "PYTHONEXECUTABLE", "__PYVENV_LAUNCHER__"})
@@ -287,9 +288,8 @@ def _local_worker_active_error(
 
 
 def _run_installed_cli_doctor(
-    *, cli_python: str | Path | None, fleet_config: Path | None, cloud_gate_url: str | None,
-    worker_host: str | None, target_version: str, skip_smoke: bool, doc_env: Mapping[str, str],
-    home: Path | None, runner: worker_upgrade.RunFn, timeout: float = 600.0,
+    *, cli_python: str | Path | None, fleet_config: Path | None, cloud_gate_url: str | None, worker_host: str | None,
+    target_version: str, skip_smoke: bool, doc_env: Mapping[str, str], home: Path | None, runner: worker_upgrade.RunFn, timeout: float = 600.0,
 ) -> dict[str, Any]:
     py_exe = str(cli_python) if cli_python is not None else self_update.detect_installation().executable
     sub_env = {k: v for k, v in doc_env.items() if k not in _PY_ENV_OVERRIDE_KEYS}
@@ -308,14 +308,12 @@ def _run_installed_cli_doctor(
 
 
 def run_fleet_upgrade_orchestrator(
-    *, apply: bool = False, version: str | None = None, fleet_config: Path | None = None,
-    cloud_gate_url: str | None = None, cloud_gate_timeout: float = DEFAULT_CLOUD_GATE_TIMEOUT_SECONDS,
-    worker_host: str | None = None, worker_id: str = worker_drain.GLOBAL_DRAIN_TARGET,
-    drain_timeout: float = worker_drain.DEFAULT_WAIT_TIMEOUT_SECONDS,
-    settle_timeout: float = worker_upgrade.DEFAULT_WORKER_SETTLE_TIMEOUT_SECONDS,
-    env_file: str | Path | None = None, allow_insecure_localhost: bool = False,
-    skip_local: bool = False, skip_cloud_gate: bool = False, skip_worker: bool = False,
-    skip_doctor: bool = False, skip_smoke: bool = False,
+    *, apply: bool = False, version: str | None = None, fleet_config: Path | None = None, cloud_gate_url: str | None = None,
+    cloud_gate_timeout: float = DEFAULT_CLOUD_GATE_TIMEOUT_SECONDS, worker_host: str | None = None,
+    worker_id: str = worker_drain.GLOBAL_DRAIN_TARGET, drain_timeout: float = worker_drain.DEFAULT_WAIT_TIMEOUT_SECONDS,
+    settle_timeout: float = worker_upgrade.DEFAULT_WORKER_SETTLE_TIMEOUT_SECONDS, env_file: str | Path | None = None,
+    allow_insecure_localhost: bool = False, skip_local: bool = False, skip_cloud_gate: bool = False,
+    skip_worker: bool = False, skip_doctor: bool = False, skip_smoke: bool = False,
     fetch_version: Callable[[], str] | None = None, self_update_fn: Callable[..., dict[str, Any]] | None = None,
     http_get: HttpGetFn | None = None, worker_status_fn: Callable[..., dict[str, Any]] | None = None,
     worker_update_fn: Callable[..., dict[str, Any]] | None = None, drain_fn: Callable[..., dict[str, Any]] | None = None,
@@ -357,23 +355,17 @@ def run_fleet_upgrade_orchestrator(
                 raise ValueError(f"{label} must be a non-empty string")
             return val.strip()
 
-        cfg_hosts = [_checked_host(cfg[k], f"fleet.json {k}") for k in ("worker_host", "runners_host", "host") if k in cfg and cfg[k] is not None]
+        cfg_hosts = [_checked_host(cfg[k], f"fleet.json {k}") for k in ("worker_host", "host") if k in cfg and cfg[k] is not None]
         if len(set(cfg_hosts)) > 1:
             raise ValueError("fleet.json declares conflicting host keys")
-        if worker_host is not None:
-            raw_host: str | None = _checked_host(worker_host, "--worker-host")
-        elif fleet_config is None and eff_env.get("CODE_MOWER_FLEET_RUNNERS_HOST") not in (None, ""):
-            raw_host = _checked_host(eff_env.get("CODE_MOWER_FLEET_RUNNERS_HOST"), "CODE_MOWER_FLEET_RUNNERS_HOST")
-        else:
-            raw_host = cfg_hosts[0] if cfg_hosts else None
+        raw_host: str | None = _checked_host(worker_host, "--worker-host") if worker_host is not None else (cfg_hosts[0] if cfg_hosts else None)
         ssh_host = None if (raw_host is None or raw_host == "local") else runners.validate_host(raw_host)
         if skip_local and ssh_host is None and not skip_worker:
             raise ValueError("--skip-local cannot be combined with a local worker upgrade (upgrading the local worker may update a shared CLI environment; omit --skip-local or target a remote --worker-host)")
         host_label = ssh_host or "local"
         conn = resolve_fleet_connection(
-            cloud_gate_url=cloud_gate_url, cfg=cfg, fleet_config=fleet_config, env_file=env_file,
-            ssh_host=ssh_host, allow_insecure_localhost=allow_insecure_localhost,
-            skip_cloud_gate=skip_cloud_gate, skip_worker=skip_worker,
+            cloud_gate_url=cloud_gate_url, cfg=cfg, fleet_config=fleet_config, env_file=env_file, ssh_host=ssh_host,
+            allow_insecure_localhost=allow_insecure_localhost, skip_cloud_gate=skip_cloud_gate, skip_worker=skip_worker,
             require_worker_token=(apply and not skip_worker), env=eff_env, home=home,
         )
         if not skip_local and not explicit_ver and self_update._parse_version(__version__) > self_update._parse_version(valid_ver):
@@ -406,6 +398,15 @@ def run_fleet_upgrade_orchestrator(
         kw: dict[str, Any] = {"version": (valid_ver if explicit_ver else None), "dry_run": dry, "skip_runner_venv": True, "run": runner, "env": safe_env, "home": home}
         return {**kw, "opener": _static_pypi_opener(valid_ver)} if self_update_fn is None else kw
 
+    def _probe_live_cli() -> str:
+        info = self_update.detect_installation()
+        cli_venv = self_update._cli_venv_root(info)
+        with (runners._venv_upgrade_lock(cli_venv, timeout_seconds=30.0) if cli_venv is not None else nullcontext()):
+            live = self_update._verify_installed_version(info, run=runner, env=safe_env)
+        if live is None:
+            raise self_update.SelfUpdateError("unable to verify installed CLI version")
+        return live
+
     def _run_local_step() -> None:
         nonlocal failed
         if skip_local:
@@ -416,17 +417,19 @@ def run_fleet_upgrade_orchestrator(
             return
         try:
             if apply and local_worker_first and self_update_fn is None:
-                info = self_update.detect_installation()
-                cli_venv = self_update._cli_venv_root(info)
-                with (runners._venv_upgrade_lock(cli_venv, timeout_seconds=30.0) if cli_venv is not None else nullcontext()):
-                    live_cli = self_update._verify_installed_version(info, run=runner, env=safe_env)
-                if live_cli is None:
-                    raise self_update.SelfUpdateError("unable to verify installed CLI version after local worker upgrade")
+                live_cli = _probe_live_cli()
                 if self_update._parse_version(live_cli) == self_update._parse_version(valid_ver):
                     steps.append({"step": "local_cli", "ok": True, "status": "up_to_date", "target_version": valid_ver, "new_version": live_cli})
                     return
             loc = (self_update_fn or self_update.run_self_update)(**_local_kw(dry=not apply))
             loc_ok = isinstance(loc, Mapping) and loc.get("ok") is True
+            if apply and self_update_fn is None and loc_ok and not explicit_ver and loc.get("command") is None:
+                live_cli = _probe_live_cli()
+                if self_update._parse_version(live_cli) < self_update._parse_version(valid_ver):
+                    loc = self_update.run_self_update(**{**_local_kw(dry=False), "version": valid_ver})
+                    loc_ok = isinstance(loc, Mapping) and loc.get("ok") is True
+                elif self_update._parse_version(live_cli) != self_update._parse_version(valid_ver):
+                    loc = {**loc, "new_version": live_cli}
             loc_err: str | None = None
             if loc_ok and apply:
                 raw_obs = loc.get("new_version") or loc.get("version") or loc.get("after_version")
@@ -498,7 +501,7 @@ def run_fleet_upgrade_orchestrator(
         _run_local_step()
         _run_worker_step()
 
-    has_doc_host = not skip_worker or worker_host is not None or cfg.get("worker_host") is not None
+    has_doc_host = not skip_worker or raw_host is not None
     doc_worker_host = host_label if has_doc_host else None
     safe_doc_worker_host = safe_host if has_doc_host else None
     if skip_doctor:
@@ -555,8 +558,7 @@ def render_fleet_upgrade_text(report: Mapping[str, Any]) -> str:
     ]
     for s in report.get("steps") or ():
         if isinstance(s, Mapping):
-            err_txt = f" - {_strip_ctrl(s['error'])}" if s.get("error") else ""
-            lines.append(f"- {_strip_ctrl(s.get('step'))}: {_strip_ctrl(s.get('status'))}{err_txt}")
+            lines.append(f"- {_strip_ctrl(s.get('step'))}: {_strip_ctrl(s.get('status'))}{(' - ' + _strip_ctrl(s['error'])) if s.get('error') else ''}")
             if s.get("remediation"):
                 lines.append(f"  remediation: {_strip_ctrl(s['remediation'])}")
     return "\n".join(lines) + "\n"
