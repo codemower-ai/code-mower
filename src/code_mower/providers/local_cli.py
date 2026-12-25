@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import subprocess
-from typing import Any
+from typing import Any, Mapping
 
 
 def safe_version_line(output: str) -> str:
@@ -15,7 +15,9 @@ def safe_version_line(output: str) -> str:
     return " ".join(line.split())[:180]
 
 
-def detect_local_cli_version(resolved: str) -> dict[str, Any]:
+def detect_local_cli_version(
+    resolved: str, env: Mapping[str, str] | None = None
+) -> dict[str, Any]:
     """Run a short version probe for display-only tool provenance."""
 
     try:
@@ -25,6 +27,7 @@ def detect_local_cli_version(resolved: str) -> dict[str, Any]:
             text=True,
             check=False,
             timeout=5,
+            env=None if env is None else dict(env),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"tool_version_available": False, "tool_version_error": str(exc)[:180]}

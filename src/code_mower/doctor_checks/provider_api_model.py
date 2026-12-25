@@ -91,6 +91,7 @@ def check_api_model(
         api_base: str | None = runtime.api_base
         api_key = api_model_key(lane, profile)
         if trusted_inputs_only:
+            runtime = profile
             api_base = trusted_api_base(profile.api_base)
             api_key = trusted_api_key(lane, profile.api_key)
         if api_base is None:
@@ -146,7 +147,7 @@ def check_api_model(
                 message=message,
                 detail={
                     "profile": runtime.profile_id,
-                    "api_base": runtime.api_base,
+                    "api_base": api_base,
                     "expected_model": expected,
                     "models": models,
                 },

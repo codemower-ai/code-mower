@@ -86,7 +86,11 @@ def _local_cli_version_detail(
 
 
 def check_local_cli(
-    lane_id: str, lane: Mapping[str, Any], *, detect_version: bool = True
+    lane_id: str,
+    lane: Mapping[str, Any],
+    *,
+    detect_version: bool = True,
+    version_env: Mapping[str, str] | None = None,
 ) -> DoctorCheck:
     provider_config = lane.get("provider_config", {})
     commands = candidate_local_cli_commands(lane)
@@ -105,7 +109,7 @@ def check_local_cli(
         if resolved:
             version_detail = (
                 _local_cli_version_detail(
-                    lane, command, resolved, detect_local_cli_version(resolved)
+                    lane, command, resolved, detect_local_cli_version(resolved, version_env)
                 )
                 if detect_version
                 else {}

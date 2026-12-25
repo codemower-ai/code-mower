@@ -124,8 +124,10 @@ code-mower init auth gemini --from-stdin --print-shell
 export GEMINI_API_KEY_FILE="$HOME/.config/code-mower/gemini.env"
 ```
 
-`code-mower doctor --probe-runtime` runs a small Gemini sentinel prompt when
-`gemini-cli` is selected. The shareable JSON report records whether the CLI
+With policy v2 or a built-in CLI spec, `code-mower doctor --probe-runtime` runs a
+small Gemini sentinel prompt when `gemini-cli` is selected. Legacy
+`code-mower.yml` lanes without a built-in spec (including `gemini-cli`) skip the
+runtime probe because doctor does not execute repository-configured commands. The shareable JSON report records whether the CLI
 returned parseable JSON and the expected sentinel, but it redacts raw CLI output
 because provider CLIs can print account state, local paths, or auth hints. The
 doctor smoke uses Gemini's non-interactive trust bypass for the throwaway

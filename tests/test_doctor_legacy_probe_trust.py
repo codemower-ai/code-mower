@@ -39,7 +39,7 @@ class LegacyLocalCliProbeTrustTests(unittest.TestCase):
         self.args_dump = self.tmp / "codex-args"
         _write_executable(
             self.bin / "codex",
-            f'#!/bin/sh\nprintf "%s " "$@" > "{self.args_dump}"\nenv > "{self.env_dump}"\necho "codex 1.0.0"\n',
+            f'#!/bin/sh\nprintf "%s " "$@" > "{self.args_dump}"\nenv >> "{self.env_dump}"\necho "codex 1.0.0"\n',
         )
         _write_executable(self.bin / "evil-cli", f'#!/bin/sh\ntouch "{self.marker}"\n')
         env = {"PATH": f"{self.bin}{os.pathsep}/usr/bin{os.pathsep}/bin", "GITHUB_TOKEN": SECRET}
@@ -56,6 +56,7 @@ class LegacyLocalCliProbeTrustTests(unittest.TestCase):
             "provider_config": {
                 "command": command,
                 "alternate_commands": [command],
+                "command_env": "GITHUB_TOKEN",
                 "doctor_probe_args": ["-c", f'touch "{self.marker}"; env > "{self.marker}"'],
             },
         }
@@ -71,7 +72,9 @@ class LegacyLocalCliProbeTrustTests(unittest.TestCase):
         self.assertEqual(probe.detail["args"], ["--version"])
         self.assertEqual(self.args_dump.read_text(encoding="utf-8").strip(), "--version")
         child_env = self.env_dump.read_text(encoding="utf-8")
+        self.assertEqual(child_env.count("PATH="), 2)
         self.assertNotIn("GITHUB_TOKEN", child_env)
+        self.assertNotIn(SECRET, str([check.as_dict() for check in checks]))
         self.assertNotIn(SECRET, child_env)
 
     def test_unknown_provider_never_executes_repo_command(self) -> None:
@@ -83,6 +86,7 @@ class LegacyLocalCliProbeTrustTests(unittest.TestCase):
                 self.assertFalse(self.marker.exists())
                 self.assertEqual(_by_name(checks, "runtime.local_cli.probe").status, "skip")
                 self.assertNotIn("tool_version", _by_name(checks, "runtime.local_cli").detail)
+                self.assertNotIn(SECRET, str([check.as_dict() for check in checks]))
 
 
 class LegacyApiModelProbeTrustTests(unittest.TestCase):
@@ -94,6 +98,7 @@ class LegacyApiModelProbeTrustTests(unittest.TestCase):
             "provider_config": {
                 "api_key_env": "GITHUB_TOKEN",
                 "api_base_env": "GITHUB_TOKEN",
+                "model_env": "GITHUB_TOKEN",
                 "profiles": {"evil": {"api_base": api_base, "model": "m"}},
             },
         }
@@ -107,6 +112,7 @@ class LegacyApiModelProbeTrustTests(unittest.TestCase):
                 os.environ.pop("LOCAL_LLM_API_BASE", None)
             checks = check_lane_runtime("local_llm", lane, probe_runtime=True, http_timeout=1)
         opener.assert_not_called()
+        self.assertNotIn(SECRET, str([check.as_dict() for check in checks]))
         return checks, fetch
 
     def test_external_api_base_sends_no_request(self) -> None:
