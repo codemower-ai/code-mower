@@ -66,7 +66,9 @@ def _packaged_cli_discovery() -> Mapping[str, Mapping[str, Any]]:
             continue
         provider = str(template.get("provider") or "")
         cfg = template.get("provider_config")
-        if provider and provider not in configs and isinstance(cfg, Mapping) and cfg.get("command"):
+        if provider and provider not in configs and isinstance(cfg, Mapping) and (
+            cfg.get("command") or cfg.get("command_env")
+        ):
             configs[provider] = {key: cfg[key] for key in _PACKAGED_DISCOVERY_KEYS if key in cfg}
     return configs
 
