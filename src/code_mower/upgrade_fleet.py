@@ -598,13 +598,13 @@ def run_fleet_upgrade_orchestrator(
                 elif not apply or not (isinstance(pre_loc, Mapping) and pre_loc.get("ok") is True):
                     loc = pre_loc if pre_loc is not None else {"ok": False, "error": "local CLI upgrade preview returned no result"}
             if cur_override != "":
+                if loc is None and self_update_fn is None and apply:
+                    _revalidate_release()
                 if (loc is None or (isinstance(loc, Mapping) and loc.get("ok") is True)) and (
                     loc_w_err := _local_worker_active_error(ssh_host=target.ssh_host, worker_status_fn=worker_status_fn, runner=runner, safe_env=safe_env, home=home)
                 ):
                     raise self_update.SelfUpdateError(loc_w_err)
                 if loc is None:
-                    if self_update_fn is None and apply:
-                        _revalidate_release()
                     loc = (self_update_fn or self_update.run_self_update)(**_local_kw(dry=not apply, cur_ver=cur_override))
                 loc_ok = isinstance(loc, Mapping) and loc.get("ok") is True
                 loc_err: str | None = None
