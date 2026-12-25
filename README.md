@@ -10,13 +10,13 @@ It is not a drop-in unattended merge gate. Humans still own credentials,
 repository policy, reviewer promotion, and exceptional decisions.
 
 <!-- code-mower:release-facts:start -->
-This source defines Code Mower `v3.1.0`, with package spec
-`code-mower==3.1.0`. Confirm the release tag on GitHub Releases and the package
+This source defines Code Mower `v3.2.0`, with package spec
+`code-mower==3.2.0`. Confirm the release tag on GitHub Releases and the package
 version on the selected index before using an index install command; source version
 and publication state are separate facts.
 Python 3.12 or newer is required.
-See the [release notes](https://github.com/codemower-ai/code-mower/blob/main/docs/v310-release-notes.md)
-and [qualification contract](https://github.com/codemower-ai/code-mower/blob/main/docs/v310-qualification.md).
+See the [release notes](https://github.com/codemower-ai/code-mower/blob/main/docs/v320-release-notes.md)
+and [qualification contract](https://github.com/codemower-ai/code-mower/blob/main/docs/v320-qualification.md).
 <!-- code-mower:release-facts:end -->
 Historical v1.4.x artifacts and qualification records remain unchanged.
 The v1.4.2 release did not claim the bounded hosted Devin canary tracked by
@@ -24,8 +24,8 @@ The v1.4.2 release did not claim the bounded hosted Devin canary tracked by
 not claimed by its immutable qualification record.
 
 Documentation on `main` follows the source on `main`. For an installed
-release, read its immutable versioned guide. After v3.1.0 publication, use the
-[`v3.1.0` guide](https://github.com/codemower-ai/code-mower/blob/v3.1.0/docs/try-in-10-minutes.md).
+release, read its immutable versioned guide. After v3.2.0 publication, use the
+[`v3.2.0` guide](https://github.com/codemower-ai/code-mower/blob/v3.2.0/docs/try-in-10-minutes.md).
 Confirm the tag and package exist before using pinned install commands.
 
 ## What Code Mower Adds
@@ -46,23 +46,21 @@ The default setup is deliberately small: Claude Code and Codex. Additional
 participants are opt-in and keep their own execution, privacy, cost, and
 promotion requirements.
 
-### What's New In v3.1.0
+### What's New In v3.2.0
 
-- **Rolling PR comment findings mirror & control-plane worker drain.**
-  Mirrors sanitized blocked audit findings into a single rolling PR comment per
-  lane when `publication.include_structured_findings: true` (marking `RESOLVED`
-  on `PASS` so hosted agents without `checks: read` see findings immediately),
-  and adds durable `POST /worker/drain`, `POST /worker/resume`, and
-  `GET /worker/status` in-flight drain telemetry.
-- **v2-first CLI, `doctor`, and opt-in docs-only policy.** Promotes `app` and
-  `worker` into core `code-mower --help`, enables native `.code-mower/policy.yml`
-  support in `doctor` and `controller`, suppresses legacy v0.5–v1.x `doctor`
-  flags, and adds opt-in `blocking.docs_only_severities` enforced via
-  fail-closed `git diff --raw -z`.
-- **Zero-drift contracts & security hardening.** Adds CI test-module existence
-  and canonical doc CLI parser contract tests, resolves graduated P2 polish
-  items (#1446, #1461), reconciles active onboarding docs, and hardens
-  size-guardrail labels, context-pack symlink checks, and API path encoding.
+- **Threat-model-aware audits (`docs/SECURITY.md`).** Auto-injects the
+  repository's concise threat model (`<= 8 KB`, loaded strictly from the
+  default branch — never the PR head) into `codex`, `claude`, `antigravity`,
+  and `preflight` prompts, and scaffolds tier-appropriate templates via
+  `code-mower init`.
+- **PR stewarding loop & versioned SQLite policy cache.** Activates newly added
+  policy fields immediately on upgrade, mirrors failing CI summaries in rolling
+  steward PR comments, and automatically updates conflict-free behind-base PR
+  branches in Cloud Gate when opted in.
+- **Effort-tiered audits & one-command fleet upgrades (`#1458`).** Routes
+  `low` / `medium` / `high` reasoning effort by touched path scope across peer
+  audit lanes, and ships `code-mower upgrade --fleet` (Cloud Gate `/readyz`,
+  local CLI, CAS-drained SSH workers, and installed-CLI `doctor --fleet`).
 
 ### Core v2.0 Platform Highlights
 
@@ -283,7 +281,7 @@ and the [Cloud Data Contract](https://github.com/codemower-ai/code-mower/blob/ma
 
 ## Optional Hosted Slack
 
-v3.1.0 retains the basic Slack control surface introduced in v1.5.0 for one
+v3.2.0 retains the basic Slack control surface introduced in v1.5.0 for one
 private workspace and one authorized private, unshared channel. A Code Mower
 team administrator opens
 **Setup → Manage Slack integration** in the hosted dashboard and completes OAuth
@@ -312,7 +310,7 @@ for both workflows, supported behavior, and the trust boundary.
 
 ## Current Capabilities And Limits
 
-| Area | v3.1.0 posture |
+| Area | v3.2.0 posture |
 | --- | --- |
 | Default builders and reviewers | Claude Code + Codex (plus opt-in calibrated Antigravity reviewer lane) |
 | Qualified session hosts | Codex, Claude Code, Grok Build (formerly Cursor), and Antigravity (owner-directed) |
@@ -327,7 +325,7 @@ for both workflows, supported behavior, and the trust boundary.
 
 GitLab, Bitbucket, broad unattended rollout, uncalibrated merge gates, Devin
 peer-orchestrator/reviewer parity, a hosted work-order CLI, a required Graphify
-dependency, Slack-to-Board links, and rich Slack UX are outside v3.1.0. The current priorities
+dependency, Slack-to-Board links, and rich Slack UX are outside v3.2.0. The current priorities
 and boundaries are recorded in
 [Current State And Roadmap](https://github.com/codemower-ai/code-mower/blob/main/docs/current-state-and-roadmap.md).
 
@@ -335,7 +333,7 @@ and boundaries are recorded in
 
 Graphify's optional bounded provider foundation landed in v1.4.0; its complete
 qualified integration, scorecard and query behavior shipped in v1.4.1 and
-remain available in v3.1.0. It is separately installed into an operator-owned
+remain available in v3.2.0. It is separately installed into an operator-owned
 environment, explicitly activated, and outside the base dependency set: a
 default Claude + Codex install adds no Graphify dependency, no indexer, no
 background service, and no watcher.

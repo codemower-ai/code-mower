@@ -7,6 +7,33 @@ later entries are regular releases.
 
 ## Unreleased
 
+## 3.2.0 — Threat-Model-Aware Audits, PR Stewarding Loop, Effort-Tiered Routing, and Fleet Upgrades
+
+Code Mower 3.2.0 adds default-branch `docs/SECURITY.md` threat-model injection
+and tier scaffolding, opt-in Cloud Gate PR stewarding (rolling CI-failure
+comments, fail-closed behind-base branch auto-update, and versioned SQLite
+policy-projection caching), effort-tiered audit routing (`low`/`medium`/`high`),
+and one-command Day-2 fleet upgrades (`code-mower upgrade --fleet`, closing
+#1458). See [release notes](docs/v320-release-notes.md) and
+[qualification contract](docs/v320-qualification.md) for all 23 merges since
+v3.1.0 (Ref #1485).
+
+- **Threat-model-aware audits (#1484, #1489, #1490):** Auto-injects
+  `docs/SECURITY.md` (`<= 8 KB`, strictly from the default branch, never PR
+  head) into `codex`, `claude`, `antigravity`, and `preflight` audit prompts
+  and scaffolds tier-appropriate threat models in `code-mower init`.
+- **PR stewarding & SQLite cache versioning (#1502, #1505, #1516, #1517, #1523, #1528):**
+  Versions SQLite auto-read policy cache tags for immediate schema activation
+  on upgrade, adds snapshot-driven rolling CI-failure steward comments, and
+  wires durable fail-closed behind-base PR branch auto-updates into Cloud Gate.
+- **Effort-tiered audit routing (#1500, #1503):** Routes `low`, `medium`, and
+  `high` reasoning effort by touched path scope across all peer audit lanes,
+  `preflight`, and `worker`.
+- **Day-2 fleet upgrades & P2 hardening (#1487, #1488, #1492, #1496, #1506, #1510, #1518, #1526, #1527, #1534, #1537, #1540):**
+  Ships `code-mower upgrade --fleet` with CAS-protected worker draining and
+  isolated post-upgrade `doctor --fleet` verification (closing #1458), plus
+  resolves v3.1.0 graduated P2 follow-ups (#1473, #1474, #1477, #1478).
+
 ## 3.1.0 — Rolling PR Comment Findings Mirror, Worker Drain Control Plane, v2-First CLI/Doctor, Docs-Only Policy, and Zero-Drift Contracts
 
 Code Mower 3.1.0 hardens Pure Cloud Gate operations, simplifies the CLI and

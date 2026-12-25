@@ -11,6 +11,9 @@ guidance; use [Install And Bootstrap](install.md) instead.
 
 ## Current Release Line
 
+- [v3.2.0 release notes](v320-release-notes.md)
+- [v3.2.0 qualification contract](v320-qualification.md)
+- [v3.2.0 candidate and publication runbook](v320-release-runbook.md)
 - [v3.1.0 release notes](v310-release-notes.md)
 - [v3.1.0 qualification contract](v310-qualification.md)
 - [v3.1.0 candidate and publication runbook](v310-release-runbook.md)
