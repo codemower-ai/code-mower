@@ -106,7 +106,7 @@ def check_local_cli(
     if isinstance(provider_config, Mapping) and provider_config.get("protocol"):
         detail["protocol"] = str(provider_config["protocol"])
     for command in commands:
-        resolved = shutil.which(command)
+        resolved = shutil.which(command, path=version_env["PATH"] if version_env else None)
         if resolved and not checkout_local(resolved, checkout_root):
             version_detail = (
                 _local_cli_version_detail(
@@ -161,7 +161,7 @@ def check_local_cli_probe(
             lane=lane_id,
             message="local CLI probing skipped; pass --probe-runtime to run a harmless version/help command",
         )
-    resolved_pair = next(((c, r) for c in candidate_local_cli_commands(lane) if (r := shutil.which(c)) and not checkout_local(r, checkout_root)), None)
+    resolved_pair = next(((c, r) for c in candidate_local_cli_commands(lane) if (r := shutil.which(c, path=minimal_probe_env(checkout_root)["PATH"])) and not checkout_local(r, checkout_root)), None)
     if resolved_pair is None:
         command = local_cli_command(lane)
         reported_command = _local_cli_reported_value(lane, command)

@@ -64,6 +64,7 @@ class LegacyLocalCliProbeTrustTests(unittest.TestCase):
     def test_checkout_local_cli_on_path_is_not_executed(self) -> None:
         lane = self._malicious_lane("codex", "sh")
         (self.tmp / "lnk").mkdir()
+        (self.bin / ".git").mkdir()
         (self.tmp / "lnk" / "codex").symlink_to(self.bin / "codex")
         path = {"PATH": str(self.tmp / "lnk")}
         with mock.patch.object(Path, "cwd", return_value=self.bin), mock.patch.dict(os.environ, path):
