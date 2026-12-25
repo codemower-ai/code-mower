@@ -488,6 +488,11 @@ def run_fleet_upgrade_orchestrator(
         steps.append(cg)
         failed = not cg["ok"]
 
+    def _revalidate_release() -> None:
+        recheck_ver = self_update.validate_version(fetch_version() if fetch_version is not None else self_update.fetch_pypi_version(valid_ver))
+        if self_update._parse_version(recheck_ver) != self_update._parse_version(valid_ver):
+            raise self_update.SelfUpdateError(f"release {valid_ver} is no longer available on PyPI (got {recheck_ver})")
+
     def _local_kw(*, dry: bool, cur_ver: str | None = None) -> dict[str, Any]:
         kw: dict[str, Any] = {"version": (valid_ver if explicit_ver else None), "dry_run": dry, "skip_runner_venv": True, "run": runner, "env": safe_env, "home": home}
         if cur_ver is not None:
@@ -590,6 +595,8 @@ def run_fleet_upgrade_orchestrator(
                 ):
                     raise self_update.SelfUpdateError(loc_w_err)
                 if loc is None:
+                    if self_update_fn is None and apply:
+                        _revalidate_release()
                     loc = (self_update_fn or self_update.run_self_update)(**_local_kw(dry=not apply, cur_ver=cur_override))
                 loc_ok = isinstance(loc, Mapping) and loc.get("ok") is True
                 loc_err: str | None = None
@@ -617,7 +624,7 @@ def run_fleet_upgrade_orchestrator(
     else:
         local_mutated = any(s.get("step") == "local_cli" and s.get("status") not in {"up_to_date", "skipped", "planned"} for s in steps)
         recheck_err: str | None = None
-        if worker_already_current and local_mutated:
+        if local_mutated:
             worker_already_current, recheck_err = _probe_worker_current()
         if recheck_err is not None:
             steps.append({"step": "worker", "ok": False, "status": "error", "host": safe_host, "worker_id": wid, "control_plane_url": safe_cp_url, "error": recheck_err})
@@ -626,6 +633,7 @@ def run_fleet_upgrade_orchestrator(
             steps.append({"step": "worker", "ok": True, "status": "up_to_date", "host": safe_host, "worker_id": wid, "control_plane_url": safe_cp_url, "version": valid_ver})
         else:
             try:
+                _revalidate_release()
                 w_res = worker_upgrade.upgrade_worker_safely(
                     cp_url=conn.worker_cp_url or "", token=conn.worker_token or "", target_version=valid_ver,
                     explicit_version=explicit_ver, ssh_host=target.ssh_host, worker_id=wid, drain_timeout=valid_drain_timeout,
