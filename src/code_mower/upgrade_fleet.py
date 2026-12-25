@@ -4,6 +4,8 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
+import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
@@ -134,6 +136,130 @@ def resolve_fleet_connection(
         if isinstance(exc, worker_drain.WorkerDrainError):
             raise type(exc)(msg, status_code=exc.status_code) from None
         raise type(exc)(msg) from None
+
+
+def _venv_root(py_path: Path) -> Path | None:
+    for root in (py_path.parent, py_path.parent.parent):
+        if (root / "pyvenv.cfg").is_file():
+            return root.resolve()
+    return None
+
+
+def _same_path(left: Path, right: Path) -> bool:
+    try:
+        return os.path.samefile(left, right)
+    except OSError:
+        return left.resolve() == right.resolve()
+
+
+_LAUNCHD_PROGRAM_RE, _PY_MM_RE = re.compile(r"^\s*program\s*=\s*(.+?)\s*$", re.MULTILINE), re.compile(r"(\d+\.\d+)")
+
+
+def _venv_cfg_system(venv_root: Path) -> tuple[bool, str | None]:
+    try:
+        kv = {k.strip().lower(): v.strip() for ln in (venv_root / "pyvenv.cfg").read_text(encoding="utf-8", errors="ignore").splitlines() if "=" in ln for k, v in (ln.split("=", 1),)}
+    except OSError:
+        return True, None
+    inc_sys = kv.get("include-system-site-packages", "").lower() != "false"
+    raw_ver = kv.get("version") or kv.get("version_info") or ""
+    return inc_sys, (m.group(1) if (m := _PY_MM_RE.search(raw_ver)) else None)
+
+
+def _py_major_minor(py_path: Path) -> str | None:
+    for cand in (py_path.name, py_path.resolve().name):
+        if (m := _PY_MM_RE.search(cand)):
+            return m.group(1)
+    return f"{sys.version_info.major}.{sys.version_info.minor}" if _same_path(py_path, Path(sys.executable)) else None
+
+
+def _same_py_env(cli_py: Path, c_venv: Path | None, daemon_py: Path) -> str | None:
+    d_venv = _venv_root(daemon_py) or _venv_root(daemon_py.resolve())
+    if d_venv is not None and c_venv is not None:
+        same = _same_path(d_venv, c_venv)
+    elif d_venv is None and c_venv is None:
+        d_mm, c_mm = _py_major_minor(daemon_py), _py_major_minor(cli_py)
+        same = _same_path(daemon_py, cli_py) or d_mm is None or c_mm is None or d_mm == c_mm
+    elif d_venv is not None:
+        inc_sys, cfg_mm = _venv_cfg_system(d_venv)
+        eff_d_mm, cli_mm = (_py_major_minor(daemon_py) or cfg_mm), _py_major_minor(cli_py)
+        same = inc_sys and (_same_path(daemon_py, cli_py) or eff_d_mm is None or cli_mm is None or eff_d_mm == cli_mm)
+    else:
+        same = False
+    if same:
+        return f"local CLI ({cli_py}) and local worker LaunchAgent ({daemon_py}) share the same Python environment; pass --skip-local to avoid mutating the running local worker environment without draining"
+    return None
+
+
+def shared_local_worker_venv_error(
+    *, home: Path | None, env: Mapping[str, str], cli_python: str | Path | None = None,
+    run: worker_upgrade.RunFn | None = None,
+) -> str | None:
+    """Return an error string if the local CLI and any local worker LaunchAgent share one Python environment."""
+    base_home = worker_service._home(home, env)
+    default_plist = worker_service._plist_path(None, home=base_home)
+    candidates: list[Path] = [default_plist] if os.path.lexists(default_plist) else []
+    agents_dir = default_plist.parent
+    if agents_dir.is_dir() and not os.path.islink(agents_dir):
+        candidates.extend(e for e in sorted(agents_dir.glob("*.plist")) if e != default_plist)
+    cli_py = Path(os.path.abspath(str(sys.executable if cli_python is None else cli_python)))
+    c_venv = _venv_root(cli_py) or _venv_root(cli_py.resolve())
+    checked: set[Path] = set()
+
+    def _inspect_plist(plist_path: Path, *, required: bool) -> str | None:
+        try:
+            pl_dict = worker_service._load_owned_plist(plist_path, "inspect")
+        except (worker_service.WorkerServiceError, OSError) as exc:
+            if not required:
+                return None
+            return f"unable to inspect local worker LaunchAgent plist ({plist_path}) for shared-environment safety: {exc}; pass --skip-local or repair the plist"
+        checked.add(plist_path)
+        prog = pl_dict.get("ProgramArguments")
+        if pl_dict.get("Program") is not None or not worker_service._is_worker_prog(prog):
+            return f"local worker LaunchAgent plist ({plist_path}) has unrecognized ProgramArguments; pass --skip-local or repair the plist"
+        pl_env = pl_dict.get("EnvironmentVariables")
+        if isinstance(pl_env, Mapping) and str(pl_env.get("PYTHONPATH") or "").strip() and "-P" not in prog[1:3]:
+            return f"local worker LaunchAgent plist ({plist_path}) sets PYTHONPATH without -P; pass --skip-local or repair the plist"
+        return _same_py_env(cli_py, c_venv, Path(os.path.abspath(str(prog[0]))))
+
+    for plist_path in candidates:
+        if (err := _inspect_plist(plist_path, required=(plist_path == default_plist))) is not None:
+            return err
+    if sys.platform == "darwin":
+        safe_env = {k: v for k, v in env.items() if k != worker.WORKER_TOKEN_ENV_KEY}
+        runner = worker_upgrade._sanitized_runner(run, safe_env)
+        for domain in worker_service._launchd_domains():
+            try:
+                proc = worker_service._run_cmd(["launchctl", "print", f"{domain}/{worker_service.LAUNCHAGENT_LABEL}"], run=runner)
+            except (worker_service.WorkerServiceError, OSError) as exc:
+                return f"unable to verify loaded LaunchAgent {worker_service.LAUNCHAGENT_LABEL} in {domain} ({exc}); pass --skip-local"
+            if proc.returncode != 0:
+                detail = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
+                clean_absent = proc.returncode in {3, 112, 113, 125} or bool(worker_service._NOT_LOADED_RE.search(detail) or worker_service._GUI_DOMAIN_UNAVAILABLE_RE.search(detail))
+                if not clean_absent and domain.startswith("gui/"):
+                    clean_absent = worker_service._is_gui_domain_unavailable(proc, gui_domain=domain, run=runner)
+                if clean_absent:
+                    continue
+                return f"unable to verify loaded LaunchAgent {worker_service.LAUNCHAGENT_LABEL} in {domain} (launchctl exit {proc.returncode}); pass --skip-local"
+            out = proc.stdout or ""
+            if (m_path := worker_service._LAUNCHD_PATH_RE.search(out)) is not None:
+                loaded_pl = Path(os.path.abspath(m_path.group(1).strip()))
+                if loaded_pl not in checked and (err := _inspect_plist(loaded_pl, required=True)) is not None:
+                    return err
+            m_args, m_prog = worker_service._LAUNCHD_ARGS_RE.search(out), _LAUNCHD_PROGRAM_RE.search(out)
+            loaded_args = [ln.strip() for ln in m_args.group(1).splitlines() if ln.strip()] if m_args is not None else []
+            if loaded_args and not worker_service._is_worker_prog(loaded_args):
+                return f"loaded LaunchAgent {worker_service.LAUNCHAGENT_LABEL} in {domain} has unrecognized arguments; pass --skip-local"
+            prog_val = m_prog.group(1).strip() if m_prog is not None else None
+            loaded_exes = [p for p in (loaded_args[0] if loaded_args else None, prog_val) if p]
+            if not loaded_exes:
+                return f"unable to verify loaded LaunchAgent {worker_service.LAUNCHAGENT_LABEL} interpreter in {domain} for shared-environment safety; pass --skip-local"
+            for interp in dict.fromkeys(loaded_exes):
+                interp_path = Path(interp)
+                if not (os.path.isabs(interp) and worker_service._PY_NAME_RE.fullmatch(interp_path.name) and interp_path.exists()):
+                    return f"loaded LaunchAgent {worker_service.LAUNCHAGENT_LABEL} in {domain} uses unrecognized or unresolvable interpreter ({interp}); pass --skip-local"
+                if (err := _same_py_env(cli_py, c_venv, Path(os.path.abspath(interp)))) is not None:
+                    return err
+    return None
 
 
 def _strict_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

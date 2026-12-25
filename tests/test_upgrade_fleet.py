@@ -4,6 +4,8 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import plistlib
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -125,6 +127,78 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             with mock.patch.object(upgrade_fleet.worker_upgrade, "_validate_cp_url", side_effect=ValueError(f"bad url {SECRET_TOKEN}")), self.assertRaises(ValueError) as bad_ctx:
                 _conn(env_file=bad_url_env, env={}, home=None)
             self.assertEqual(("bad url" in str(bad_ctx.exception), SECRET_TOKEN in str(bad_ctx.exception)), (True, False))
+
+    def test_shared_local_worker_venv_error(self) -> None:
+        not_loaded = lambda *_a, **_kw: subprocess.CompletedProcess([], 113, "", "Could not find service")  # noqa: E731
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            self.assertIsNone(upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, run=not_loaded))
+            plist = home / worker_service.DEFAULT_PLIST_REL
+            plist.parent.mkdir(parents=True)
+            shared_py = home / "venv" / "bin" / "python"
+            shared_py.parent.mkdir(parents=True)
+            (home / "venv" / "pyvenv.cfg").write_text("home = /usr/bin\ninclude-system-site-packages = false\n", encoding="utf-8")
+            shared_py.write_text("", encoding="utf-8")
+            other_py = home / "other-venv" / "bin" / "python"
+            other_py.parent.mkdir(parents=True)
+            (home / "other-venv" / "pyvenv.cfg").write_text("home = /usr/bin\ninclude-system-site-packages = false\n", encoding="utf-8")
+            other_py.symlink_to(shared_py)
+            # PEP 405 root-level pyvenv.cfg beside the Python executable is also recognized as a distinct venv.
+            root_py = home / "root-venv" / "python"
+            root_py.parent.mkdir(parents=True)
+            (home / "root-venv" / "pyvenv.cfg").write_text("home = /usr/bin\ninclude-system-site-packages = false\n", encoding="utf-8")
+            root_py.symlink_to(shared_py)
+            plist.write_bytes(plistlib.dumps({"Label": worker_service.LAUNCHAGENT_LABEL, "ProgramArguments": [str(shared_py), "-P", "-m", "code_mower.worker"]}))
+            os.chmod(plist, 0o600)
+
+            def _chk(py: Path, run_fn: object = not_loaded) -> str | None:
+                return upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=py, run=run_fn)  # type: ignore[arg-type]
+
+            self.assertIn("share the same Python environment", _chk(shared_py) or "")
+            self.assertIsNone(_chk(root_py))
+            # Worker venv defaults include-system-site-packages to enabled when omitted, distinguishes major.minor, and matches symlinked CLI.
+            sys_py, sys_py313 = home / "sys" / "bin" / "python3.12", home / "sys" / "bin" / "python3.13"
+            sys_py.parent.mkdir(parents=True)
+            sys_py.write_text("", encoding="utf-8")
+            sys_py313.write_text("", encoding="utf-8")
+            brew_py = home / "brew" / "bin" / "python3"
+            brew_py.parent.mkdir(parents=True)
+            brew_py.symlink_to(sys_py)
+            (home / "venv" / "pyvenv.cfg").write_text(f"home = {sys_py.parent}\nversion = 3.12.5\n", encoding="utf-8")
+            for cand_cli in (sys_py, brew_py):
+                self.assertIn("share the same Python environment", _chk(cand_cli) or "")
+            self.assertIsNone(_chk(sys_py313))
+            (home / "venv" / "pyvenv.cfg").write_text("home = /usr/bin\ninclude-system-site-packages = false\n", encoding="utf-8")
+            # Sibling unrelated plist matching prefix does not trigger false failure.
+            sibling = plist.parent / f"{worker_service.LAUNCHAGENT_LABEL}.helper.plist"
+            sibling.write_bytes(plistlib.dumps({"Label": f"{worker_service.LAUNCHAGENT_LABEL}.helper", "ProgramArguments": ["/bin/true"]}))
+            os.chmod(sibling, 0o600)
+            self.assertIsNone(_chk(other_py))
+            sibling.unlink()
+            # Custom on-disk plist pointing to other_py still fails closed on loaded shared/shell/missing/corrupt/error launchctl responses.
+            custom_plist = home / "outside-worker.plist"
+            custom_plist.write_bytes(plistlib.dumps({"Label": worker_service.LAUNCHAGENT_LABEL, "ProgramArguments": [str(other_py), "-P", "-m", "code_mower.worker"]}))
+            os.chmod(custom_plist, 0o600)
+            plist.unlink()
+            bad_opt = plist.parent / "custom-corrupt.plist"
+            bad_opt.write_text("corrupt", encoding="utf-8")
+            with mock.patch.object(sys, "platform", "darwin"):
+                for py_c, rc, out, err_s, exp in (
+                    (shared_py, 0, f"\tpath = {custom_plist}\n\tprogram = {shared_py}\n", "", "share the same Python environment"),
+                    (shared_py, 0, f"\tpath = {custom_plist}\n\tprogram = /bin/sh\n", "", "unrecognized or unresolvable interpreter"),
+                    (shared_py, 0, f"\tpath = {custom_plist}\n", "", "unable to verify loaded LaunchAgent"),
+                    (other_py, 1, "", "permission denied", "launchctl exit 1"),
+                    (shared_py, 0, f"\tpath = {bad_opt}\n\tprogram = {other_py}\n", "", "unable to inspect local worker LaunchAgent plist"),
+                ):
+                    self.assertIn(exp, _chk(py_c, lambda *_a, _rc=rc, _o=out, _e=err_s, **_kw: subprocess.CompletedProcess([], _rc, _o, _e)) or "")
+                self.assertIn("launchctl exit 1", _chk(other_py, lambda *_a, **_kw: subprocess.CompletedProcess([], 1, "", "permission denied")) or "")
+                self.assertIn("unable to verify loaded LaunchAgent", _chk(other_py, lambda *_a, **_kw: (_ for _ in ()).throw(OSError("launchctl missing"))) or "")
+            bad_opt.unlink()
+            plist.write_bytes(plistlib.dumps({"Label": worker_service.LAUNCHAGENT_LABEL, "ProgramArguments": [str(shared_py), "-m", "code_mower.worker"], "EnvironmentVariables": {"PYTHONPATH": "/tmp/custom"}}))
+            os.chmod(plist, 0o600)
+            self.assertIn("PYTHONPATH without -P", _chk(other_py) or "")
+            plist.write_text("corrupt", encoding="utf-8")
+            self.assertIn("unable to inspect local worker LaunchAgent plist", _chk(other_py) or "")
 
     def test_verify_control_plane_readyz_convergence_and_timeout(self) -> None:
         now = [0.0]
