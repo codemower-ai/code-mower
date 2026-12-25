@@ -58,6 +58,8 @@ def resolve_fleet_connection(
     home: Path | None,
 ) -> FleetConnection:
     """Resolve Cloud Gate URL and worker credentials atomically without re-reading worker.env."""
+    if skip_cloud_gate and skip_worker:
+        return FleetConnection(gate_url=None, worker_cp_url=None, worker_token=None)
     env_secrets = _env_secret_values(env)
     env_token = str(env.get(worker.WORKER_TOKEN_ENV_KEY) or "").strip() or None
     cp_ssh = ssh_host if not skip_worker else None
@@ -144,6 +146,16 @@ def resolve_fleet_connection(
                     )
                 resolved_token = file_token
             else:
+                env_declared = [
+                    worker_upgrade._validate_cp_url(raw_u, ssh_host=cp_ssh, allow_insecure_localhost=allow_insecure_localhost)
+                    for key in (worker.CONTROL_PLANE_URL_ENV_KEY, worker_service.CLOUD_GATE_URL_ENV_KEY)
+                    if (raw_u := str(env.get(key) or "").strip())
+                ]
+                if not env_declared or len(set(env_declared)) > 1 or any(u != norm_gate_url for u in env_declared):
+                    raise ValueError(
+                        "ambient CODE_MOWER_WORKER_TOKEN must be bound to the selected control-plane URL "
+                        "(set matching CODE_MOWER_CONTROL_PLANE_URL / CODE_MOWER_CLOUD_GATE_URL, or pass --env-file)"
+                    )
                 resolved_token = worker._validate_secret_token(env_token, worker.WORKER_TOKEN_ENV_KEY)
         return FleetConnection(
             gate_url=norm_gate_url,
@@ -162,31 +174,41 @@ def _venv_root(py_path: Path) -> Path | None:
 def shared_local_worker_venv_error(
     *, home: Path | None, env: Mapping[str, str], cli_python: str | Path | None = None
 ) -> str | None:
-    """Return an error string if the local CLI and local worker LaunchAgent share one Python environment."""
-    plist_path = worker_service._plist_path(None, home=worker_service._home(home, env))
-    if not os.path.lexists(plist_path):
-        return None
-    try:
-        pl_dict = worker_service._load_owned_plist(plist_path, "inspect")
-    except (worker_service.WorkerServiceError, OSError) as exc:
-        return (
-            f"unable to inspect local worker LaunchAgent plist ({plist_path}) for shared-environment safety: "
-            f"{exc}; pass --skip-local or repair the plist"
-        )
-    prog = pl_dict.get("ProgramArguments")
-    if pl_dict.get("Program") is not None or not worker_service._is_worker_prog(prog):
-        return (
-            f"local worker LaunchAgent plist ({plist_path}) has unrecognized ProgramArguments; "
-            "pass --skip-local or repair the plist"
-        )
-    daemon_py = Path(os.path.abspath(str(prog[0])))
+    """Return an error string if the local CLI and any local worker LaunchAgent share one Python environment."""
+    base_home = worker_service._home(home, env)
+    default_plist = worker_service._plist_path(None, home=base_home)
+    candidates: list[Path] = [default_plist] if os.path.lexists(default_plist) else []
+    agents_dir = default_plist.parent
+    if agents_dir.is_dir() and not os.path.islink(agents_dir):
+        for entry in sorted(agents_dir.glob("*.plist")):
+            if entry != default_plist:
+                candidates.append(entry)
     cli_py = Path(os.path.abspath(str(sys.executable if cli_python is None else cli_python)))
-    d_venv, c_venv = _venv_root(daemon_py), _venv_root(cli_py)
-    if (d_venv == c_venv) if (d_venv is not None or c_venv is not None) else (daemon_py.resolve() == cli_py.resolve()):
-        return (
-            f"local CLI ({cli_py}) and local worker LaunchAgent ({daemon_py}) share the same Python environment; "
-            "pass --skip-local to avoid mutating the running local worker environment without draining"
-        )
+    c_venv = _venv_root(cli_py) or _venv_root(cli_py.resolve())
+    for plist_path in candidates:
+        is_worker_name = plist_path == default_plist or plist_path.name.startswith(worker_service.LAUNCHAGENT_LABEL)
+        try:
+            pl_dict = worker_service._load_owned_plist(plist_path, "inspect")
+        except (worker_service.WorkerServiceError, OSError) as exc:
+            if not is_worker_name:
+                continue
+            return (
+                f"unable to inspect local worker LaunchAgent plist ({plist_path}) for shared-environment safety: "
+                f"{exc}; pass --skip-local or repair the plist"
+            )
+        prog = pl_dict.get("ProgramArguments")
+        if pl_dict.get("Program") is not None or not worker_service._is_worker_prog(prog):
+            return (
+                f"local worker LaunchAgent plist ({plist_path}) has unrecognized ProgramArguments; "
+                "pass --skip-local or repair the plist"
+            )
+        daemon_py = Path(os.path.abspath(str(prog[0])))
+        d_venv = _venv_root(daemon_py) or _venv_root(daemon_py.resolve())
+        if (d_venv == c_venv) if (d_venv is not None or c_venv is not None) else (daemon_py.resolve() == cli_py.resolve()):
+            return (
+                f"local CLI ({cli_py}) and local worker LaunchAgent ({daemon_py}) share the same Python environment; "
+                "pass --skip-local to avoid mutating the running local worker environment without draining"
+            )
     return None
 
 
@@ -256,7 +278,7 @@ def verify_control_plane_readyz(
         else:
             try:
                 parsed = json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError):
+            except (UnicodeDecodeError, ValueError, RecursionError):
                 parsed = None
             if not isinstance(parsed, Mapping) or parsed.get("schema") != doctor_fleet.CLOUD_GATE_HEALTH_SCHEMA:
                 last_err = "/readyz returned invalid Cloud Gate health payload"

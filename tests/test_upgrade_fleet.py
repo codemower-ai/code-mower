@@ -101,6 +101,24 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
                     ssh_host=None, allow_insecure_localhost=False, skip_cloud_gate=False, skip_worker=False,
                     require_worker_token=True, env={"HOME": str(home), worker.WORKER_TOKEN_ENV_KEY: SECRET_TOKEN}, home=home,
                 )
+            # Ambient CODE_MOWER_WORKER_TOKEN unbound or bound to another URL fails closed against a selected gate.
+            for amb_env in (
+                {"HOME": str(home), worker.WORKER_TOKEN_ENV_KEY: SECRET_TOKEN},
+                {"HOME": str(home), worker.CONTROL_PLANE_URL_ENV_KEY: "https://other.example.com", worker.WORKER_TOKEN_ENV_KEY: SECRET_TOKEN},
+            ):
+                with self.assertRaisesRegex(ValueError, "ambient CODE_MOWER_WORKER_TOKEN must be bound"):
+                    upgrade_fleet.resolve_fleet_connection(
+                        cloud_gate_url=GATE_URL, cfg={}, fleet_config=None, env_file=None,
+                        ssh_host=None, allow_insecure_localhost=False, skip_cloud_gate=False, skip_worker=False,
+                        require_worker_token=True, env=amb_env, home=home,
+                    )
+            # When both remote steps are skipped, connection resolution skips URL/file validation completely.
+            skipped = upgrade_fleet.resolve_fleet_connection(
+                cloud_gate_url="http://not-a-valid-gate", cfg={}, fleet_config=None, env_file=home / "missing.env",
+                ssh_host="mac-mini.local", allow_insecure_localhost=False, skip_cloud_gate=True, skip_worker=True,
+                require_worker_token=True, env={"HOME": str(home)}, home=home,
+            )
+            self.assertEqual(skipped, upgrade_fleet.FleetConnection(None, None, None))
 
     def test_shared_local_worker_venv_error(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -121,6 +139,13 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
 
             self.assertIn("share the same Python environment", upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=shared_py) or "")
             self.assertIsNone(upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=other_py))
+            # Custom worker LaunchAgent plist filename in ~/Library/LaunchAgents is also checked.
+            custom_plist = plist.parent / "custom-worker.plist"
+            custom_plist.write_bytes(plist.read_bytes())
+            os.chmod(custom_plist, 0o600)
+            plist.unlink()
+            self.assertIn("share the same Python environment", upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=shared_py) or "")
+            custom_plist.unlink()
             plist.write_text("corrupt", encoding="utf-8")
             self.assertIn("unable to inspect local worker LaunchAgent plist", upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=other_py) or "")
 
@@ -145,6 +170,14 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             http_get=_slow_get, sleep=lambda s: t_late.__setitem__(0, t_late[0] + s), monotonic=lambda: t_late[0],
         )
         self.assertEqual((late["ok"], "timed out" in late["error"], "docker/gate.Dockerfile" in late["remediation"]), (False, True, True))
+        # Excessively nested JSON returns an invalid payload error instead of raising RecursionError.
+        deep = (b"[" * 2000) + (b"]" * 2000)
+        t_deep = [0.0]
+        bad_json = upgrade_fleet.verify_control_plane_readyz(
+            GATE_URL, target_version="3.2.0", timeout_seconds=1.0, poll_interval=1.0,
+            http_get=lambda *_a: (200, deep, None), sleep=lambda s: t_deep.__setitem__(0, t_deep[0] + s), monotonic=lambda: t_deep[0],
+        )
+        self.assertEqual((bad_json["ok"], "invalid Cloud Gate health payload" in bad_json["error"]), (False, True))
 
 
 if __name__ == "__main__":
