@@ -135,17 +135,19 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
                 return upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=py, run=run_fn)  # type: ignore[arg-type]
 
             self.assertIn("share the same Python environment", _chk(shared_py) or "")
-            # Worker venv with include-system-site-packages=true shares its base system Python (including symlinked CLI).
-            sys_py = home / "sys" / "bin" / "python"
+            # Worker venv defaults include-system-site-packages to enabled when omitted, distinguishes major.minor in shared bin dirs, and matches symlinked CLI.
+            sys_py, sys_py313 = home / "sys" / "bin" / "python3.12", home / "sys" / "bin" / "python3.13"
             sys_py.parent.mkdir(parents=True)
             sys_py.write_text("", encoding="utf-8")
+            sys_py313.write_text("", encoding="utf-8")
             brew_py = home / "brew" / "bin" / "python3"
             brew_py.parent.mkdir(parents=True)
             brew_py.symlink_to(sys_py)
-            (home / "venv" / "pyvenv.cfg").write_text(f"home = {sys_py.parent}\ninclude-system-site-packages = true\n", encoding="utf-8")
+            (home / "venv" / "pyvenv.cfg").write_text(f"home = {sys_py.parent}\nversion = 3.12.5\n", encoding="utf-8")
             for cand_cli in (sys_py, brew_py):
                 self.assertIn("share the same Python environment", _chk(cand_cli) or "")
-            (home / "venv" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+            self.assertIsNone(_chk(sys_py313))
+            (home / "venv" / "pyvenv.cfg").write_text("home = /usr/bin\ninclude-system-site-packages = false\n", encoding="utf-8")
             # Sibling unrelated plist matching prefix does not trigger false failure.
             sibling = plist.parent / f"{worker_service.LAUNCHAGENT_LABEL}.helper.plist"
             sibling.write_bytes(plistlib.dumps({"Label": f"{worker_service.LAUNCHAGENT_LABEL}.helper", "ProgramArguments": ["/bin/true"]}))

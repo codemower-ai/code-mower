@@ -145,15 +145,24 @@ def _same_path(left: Path, right: Path) -> bool:
         return left.resolve() == right.resolve()
 
 
-_LAUNCHD_PROGRAM_RE = re.compile(r"^\s*program\s*=\s*(.+?)\s*$", re.MULTILINE)
+_LAUNCHD_PROGRAM_RE, _PY_MM_RE = re.compile(r"^\s*program\s*=\s*(.+?)\s*$", re.MULTILINE), re.compile(r"(\d+\.\d+)")
 
 
-def _venv_cfg_system(venv_root: Path) -> tuple[bool, Path | None]:
+def _venv_cfg_system(venv_root: Path) -> tuple[bool, str | None]:
     try:
         kv = {k.strip().lower(): v.strip() for ln in (venv_root / "pyvenv.cfg").read_text(encoding="utf-8", errors="ignore").splitlines() if "=" in ln for k, v in (ln.split("=", 1),)}
     except OSError:
         return True, None
-    return kv.get("include-system-site-packages", "").lower() == "true", (Path(h) if (h := kv.get("home")) else None)
+    inc_sys = kv.get("include-system-site-packages", "").lower() != "false"
+    raw_ver = kv.get("version") or kv.get("version_info") or ""
+    return inc_sys, (m.group(1) if (m := _PY_MM_RE.search(raw_ver)) else None)
+
+
+def _py_major_minor(py_path: Path) -> str | None:
+    for cand in (py_path.name, py_path.resolve().name):
+        if (m := _PY_MM_RE.search(cand)):
+            return m.group(1)
+    return f"{sys.version_info.major}.{sys.version_info.minor}" if _same_path(py_path, Path(sys.executable)) else None
 
 
 def _same_py_env(cli_py: Path, c_venv: Path | None, daemon_py: Path) -> str | None:
@@ -161,11 +170,12 @@ def _same_py_env(cli_py: Path, c_venv: Path | None, daemon_py: Path) -> str | No
     if d_venv is not None and c_venv is not None:
         same = _same_path(d_venv, c_venv)
     elif d_venv is None and c_venv is None:
-        same = _same_path(daemon_py, cli_py)
+        d_mm, c_mm = _py_major_minor(daemon_py), _py_major_minor(cli_py)
+        same = _same_path(daemon_py, cli_py) or d_mm is None or c_mm is None or d_mm == c_mm
     elif d_venv is not None:
-        inc_sys, cfg_home = _venv_cfg_system(d_venv)
-        cli_dirs = (cli_py.parent, cli_py.resolve().parent)
-        same = inc_sys and (_same_path(daemon_py, cli_py) or (cfg_home is not None and any(_same_path(cfg_home, d) for d in cli_dirs)))
+        inc_sys, cfg_mm = _venv_cfg_system(d_venv)
+        cli_mm = _py_major_minor(cli_py)
+        same = inc_sys and (cfg_mm is None or cli_mm is None or cfg_mm == cli_mm)
     else:
         same = False
     if same:
