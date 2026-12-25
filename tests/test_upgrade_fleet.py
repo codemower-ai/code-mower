@@ -217,13 +217,28 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             rendered = json.dumps(rep_rem) + upgrade_fleet.render_fleet_upgrade_text(rep_rem)
             self.assertTrue(SECRET_TOKEN not in rendered and DRAIN_TOKEN not in rendered)
 
-            # Local worker apply runs drained worker FIRST, then skips pip when live CLI probe is already at target_version.
+            # Local worker apply preflights local CLI (dry-run), upgrades drained worker FIRST, then skips pip when live CLI is at target_version.
             order.clear()
             polls[0], now[0] = 0, 0.0
-            with mock.patch.object(self_update, "_cli_venv_root", return_value=None), mock.patch.object(self_update, "_verify_installed_version", return_value="3.2.0"), mock.patch.object(self_update, "run_self_update", side_effect=AssertionError("must skip pip when shared CLI already upgraded")):
+            def _dry_only_self_update(**kw: Any) -> dict[str, Any]:
+                if not kw.get("dry_run"):
+                    raise AssertionError("must skip pip when shared CLI already upgraded")
+                order.append("local_preflight")
+                return {"ok": True, "status": "dry_run"}
+            with mock.patch.object(self_update, "_cli_venv_root", return_value=None), mock.patch.object(self_update, "_verify_installed_version", return_value="3.2.0"), mock.patch.object(self_update, "run_self_update", side_effect=_dry_only_self_update):
                 rep_loc = upgrade_fleet.run_fleet_upgrade(**common_kw, worker_host="local", status_fn=_mk_status("worker_update:local"))
             loc_step = next(s for s in rep_loc["steps"] if s["step"] == "local_cli")
-            self.assertEqual((rep_loc["ok"], loc_step["status"], order), (True, "up_to_date", ["cloud_gate", "drain", "worker_update:local", "resume", "doctor:local"]))
+            self.assertEqual((rep_loc["ok"], loc_step["status"], order), (True, "up_to_date", ["cloud_gate", "local_preflight", "drain", "worker_update:local", "resume", "doctor:local"]))
+
+            # Failing local CLI preflight aborts before draining/mutating local worker; malformed fleet hosts fail closed.
+            w_called: list[bool] = []
+            pre_loc_fail = upgrade_fleet.run_fleet_upgrade(**{**common_kw, "worker_host": "local", "drain_fn": lambda *_a, **_kw: w_called.append(True), "self_update_fn": lambda **_kw: {"ok": False, "error": "editable install"}})
+            self.assertEqual((pre_loc_fail["ok"], w_called), (False, []))
+            bad_cfg = home / "bad-host.json"
+            for bad_val in ("   ", 123):
+                bad_cfg.write_text(json.dumps({"repos": [], "cloud_gate_url": GATE_URL, "runners_host": bad_val}), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "must be a non-empty string"):
+                    upgrade_fleet.run_fleet_upgrade(apply=False, version="3.2.0", fleet_config=bad_cfg, env={"HOME": str(home)}, home=home)
 
             # Skipping local CLI with a local worker upgrade fails closed; skipping worker with an active local worker fails closed.
             with self.assertRaisesRegex(ValueError, "--skip-local cannot be combined"):
@@ -247,30 +262,26 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
                 run=no_local_worker, env=bound_env, home=home,
             )
             doc_step = next(s for s in doc_rep["steps"] if s["step"] == "doctor")
-            self.assertEqual((doc_rep["ok"], seen_loc_vers, seen_doc_gate, doc_step["failed_checks"][0]["name"], SECRET_TOKEN in json.dumps(doc_rep), "\x1b" in json.dumps(doc_rep)), (False, [None], [""], "fleet.worker_version", False, False))
-            self.assertIn("fleet.worker_version", upgrade_fleet.render_fleet_upgrade_text(doc_rep))
+            doc_txt = upgrade_fleet.render_fleet_upgrade_text(doc_rep)
+            self.assertEqual((doc_rep["ok"], seen_loc_vers, seen_doc_gate, doc_step["failed_checks"][0]["name"], SECRET_TOKEN in json.dumps(doc_rep), "\x1b" in doc_step["failed_checks"][0]["message"], "\x1b" in doc_txt), (False, [None], [""], "fleet.worker_version", False, False, False))
+            self.assertIn("fleet.worker_version", doc_txt)
 
-            # Installed-CLI doctor subprocess strips PYTHONPATH/token and passes >=600s timeout; skew/all-skip/remote-preflight behave cleanly.
-            seen_sub: list[tuple[float | None, dict[str, str]]] = []
-            def _sub_run(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
-                if argv and argv[0] == "launchctl":
-                    return subprocess.CompletedProcess(argv, 113, "", "Could not find service")
-                seen_sub.append((kw.get("timeout"), dict(kw.get("env") or {})))
-                return subprocess.CompletedProcess(argv, 0, json.dumps(doctor_fleet.FleetReport("99.0.0", None, (), (), 5).as_dict()), "")
-            sub_rep = upgrade_fleet.run_fleet_upgrade(apply=True, fleet_config=cfg, skip_cloud_gate=True, skip_worker=True, fetch_version=lambda: "99.0.0", self_update_fn=lambda **_kw: {"ok": True, "status": "updated", "new_version": "99.0.0"}, cli_python="/fake/bin/python", run=_sub_run, env={**bound_env, "PYTHONPATH": "/stale/src"}, home=home)
+            # Installed-CLI doctor subprocess strips PYTHONPATH/token, passes >=600s timeout, and verifies cli_version == target_version.
+            seen_sub, sub_cli_ver = [], ["99.0.0"]
+            _sub_run = lambda argv, **kw: subprocess.CompletedProcess(argv, 113, "", "Could not find service") if (argv and argv[0] == "launchctl") else (seen_sub.append((kw.get("timeout"), dict(kw.get("env") or {}))), subprocess.CompletedProcess(argv, 0, json.dumps({**doctor_fleet.FleetReport("99.0.0", None, (), (), 5).as_dict(), "cli_version": sub_cli_ver[0]}), ""))[1]  # noqa: E731
+            sub_kw: dict[str, Any] = {"apply": True, "fleet_config": cfg, "skip_cloud_gate": True, "skip_worker": True, "fetch_version": lambda: "99.0.0", "self_update_fn": lambda **_kw: {"ok": True, "status": "updated", "new_version": "99.0.0"}, "cli_python": "/fake/bin/python", "run": _sub_run, "home": home}
+            sub_rep = upgrade_fleet.run_fleet_upgrade(**sub_kw, env={**bound_env, "PYTHONPATH": "/stale/src"})
             self.assertEqual((sub_rep["ok"], seen_sub[0][0] >= 600.0, "PYTHONPATH" in seen_sub[0][1], worker.WORKER_TOKEN_ENV_KEY in seen_sub[0][1]), (True, True, False, False))
+            sub_cli_ver[0] = "98.0.0"
+            sub_stale = upgrade_fleet.run_fleet_upgrade(**sub_kw, env=bound_env)
+            self.assertEqual((sub_stale["ok"], "instead of target 99.0.0" in next(s for s in sub_stale["steps"] if s["step"] == "doctor")["error"]), (False, True))
 
             skew_rep = upgrade_fleet.run_fleet_upgrade(apply=True, fleet_config=cfg, skip_cloud_gate=True, skip_worker=True, skip_doctor=True, fetch_version=lambda: "99.0.0", self_update_fn=lambda **_kw: {"ok": True, "status": "up_to_date", "new_version": "100.0.0"}, run=no_local_worker, env={"HOME": str(home)}, home=home)
             self.assertEqual((skew_rep["ok"], "instead of target 99.0.0" in next(s for s in skew_rep["steps"] if s["step"] == "local_cli")["error"]), (False, True))
             skip_rep = upgrade_fleet.run_fleet_upgrade(apply=True, version="3.2.0", fleet_config=cfg, skip_local=True, skip_cloud_gate=True, skip_worker=True, skip_doctor=True, env={"HOME": str(home)}, home=home)
             self.assertEqual((skip_rep["ok"], skip_rep["status"]), (True, "skipped"))
             local_called: list[bool] = []
-            pre_rep = upgrade_fleet.run_fleet_upgrade(
-                apply=True, version="3.2.0", fleet_config=cfg, fetch_version=lambda: "3.2.0", env=bound_env, home=home, run=no_local_worker,
-                http_get=lambda *_a: (200, _readyz("3.2.0"), None),
-                worker_status_fn=lambda **_kw: (_ for _ in ()).throw(worker_service.WorkerServiceError(f"down {SECRET_TOKEN}")),
-                self_update_fn=lambda **_kw: (local_called.append(True), {"ok": True})[1],
-            )
+            pre_rep = upgrade_fleet.run_fleet_upgrade(apply=True, version="3.2.0", fleet_config=cfg, fetch_version=lambda: "3.2.0", env=bound_env, home=home, run=no_local_worker, http_get=lambda *_a: (200, _readyz("3.2.0"), None), worker_status_fn=lambda **_kw: (_ for _ in ()).throw(worker_service.WorkerServiceError(f"down {SECRET_TOKEN}")), self_update_fn=lambda **_kw: (local_called.append(True), {"ok": True})[1])
             self.assertEqual((pre_rep["ok"], local_called, SECRET_TOKEN not in json.dumps(pre_rep)), (False, [], True))
 
     def test_upgrade_cli_fleet_flag_conflicts(self) -> None:
