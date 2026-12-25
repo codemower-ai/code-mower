@@ -124,32 +124,18 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
                         require_worker_token=True, env=amb_env, home=home,
                     )
             # When both remote steps are skipped, connection resolution skips URL/file validation completely.
-            skipped = upgrade_fleet.resolve_fleet_connection(
-                cloud_gate_url="http://not-a-valid-gate", cfg={}, fleet_config=None, env_file=home / "missing.env",
-                ssh_host="mac-mini.local", allow_insecure_localhost=False, skip_cloud_gate=True, skip_worker=True,
-                require_worker_token=True, env={"HOME": str(home)}, home=home,
-            )
+            skipped = upgrade_fleet.resolve_fleet_connection(cloud_gate_url="http://not-a-valid-gate", cfg={}, fleet_config=None, env_file=home / "missing.env", ssh_host="mac-mini.local", allow_insecure_localhost=False, skip_cloud_gate=True, skip_worker=True, require_worker_token=True, env={"HOME": str(home)}, home=home)
             self.assertEqual(skipped, upgrade_fleet.FleetConnection(None, None, None))
             # Explicit absolute --env-file resolves without requiring HOME, and file-loaded tokens are scrubbed on URL errors.
             with mock.patch.object(worker_service, "_home", side_effect=AssertionError("no home")):
-                conn_no_home = upgrade_fleet.resolve_fleet_connection(
-                    cloud_gate_url=None, cfg={}, fleet_config=None, env_file=custom_env,
-                    ssh_host=None, allow_insecure_localhost=False, skip_cloud_gate=False, skip_worker=False,
-                    require_worker_token=True, env={}, home=None,
-                )
+                conn_no_home = upgrade_fleet.resolve_fleet_connection(cloud_gate_url=None, cfg={}, fleet_config=None, env_file=custom_env, ssh_host=None, allow_insecure_localhost=False, skip_cloud_gate=False, skip_worker=False, require_worker_token=True, env={}, home=None)
             self.assertEqual((conn_no_home.gate_url, conn_no_home.worker_token), (GATE_URL, SECRET_TOKEN))
             bad_url_env = home / "bad-url.env"
             bad_url_env.write_text(f"CODE_MOWER_CONTROL_PLANE_URL={GATE_URL}\n{worker.WORKER_TOKEN_ENV_KEY}={SECRET_TOKEN}\n", encoding="utf-8")
             os.chmod(bad_url_env, 0o600)
-            with mock.patch.object(upgrade_fleet.worker_upgrade, "_validate_cp_url", side_effect=ValueError(f"bad url {SECRET_TOKEN}")):
-                with self.assertRaises(ValueError) as bad_ctx:
-                    upgrade_fleet.resolve_fleet_connection(
-                        cloud_gate_url=None, cfg={}, fleet_config=None, env_file=bad_url_env,
-                        ssh_host=None, allow_insecure_localhost=False, skip_cloud_gate=False, skip_worker=False,
-                        require_worker_token=True, env={}, home=None,
-                    )
-            self.assertIn("bad url", str(bad_ctx.exception))
-            self.assertNotIn(SECRET_TOKEN, str(bad_ctx.exception))
+            with mock.patch.object(upgrade_fleet.worker_upgrade, "_validate_cp_url", side_effect=ValueError(f"bad url {SECRET_TOKEN}")), self.assertRaises(ValueError) as bad_ctx:
+                upgrade_fleet.resolve_fleet_connection(cloud_gate_url=None, cfg={}, fleet_config=None, env_file=bad_url_env, ssh_host=None, allow_insecure_localhost=False, skip_cloud_gate=False, skip_worker=False, require_worker_token=True, env={}, home=None)
+            self.assertEqual(("bad url" in str(bad_ctx.exception), SECRET_TOKEN in str(bad_ctx.exception)), (True, False))
 
     def test_shared_local_worker_venv_error(self) -> None:
         not_loaded = lambda *_a, **_kw: subprocess.CompletedProcess([], 113, "", "Could not find service")  # noqa: E731
@@ -190,6 +176,13 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
                 self.assertIn("unrecognized or unresolvable interpreter", upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=shared_py, run=shell_run) or "")
                 self.assertIn("unable to verify loaded LaunchAgent", upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=shared_py, run=no_prog_run) or "")
                 self.assertIn("launchctl exit 1", upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=other_py, run=err_run) or "")
+            # Corrupt optional plist skipped in directory scan still fails closed if reported as loaded by launchctl.
+            bad_opt = plist.parent / "custom-corrupt.plist"
+            bad_opt.write_text("corrupt", encoding="utf-8")
+            bad_opt_run = lambda *_a, **_kw: subprocess.CompletedProcess([], 0, f"\tpath = {bad_opt}\n\tprogram = {other_py}\n", "")  # noqa: E731
+            with mock.patch.object(sys, "platform", "darwin"):
+                self.assertIn("unable to inspect local worker LaunchAgent plist", upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=shared_py, run=bad_opt_run) or "")
+            bad_opt.unlink()
             plist.write_text("corrupt", encoding="utf-8")
             self.assertIn("unable to inspect local worker LaunchAgent plist", upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=other_py, run=not_loaded) or "")
 
@@ -214,14 +207,13 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             http_get=_slow_get, sleep=lambda s: t_late.__setitem__(0, t_late[0] + s), monotonic=lambda: t_late[0],
         )
         self.assertEqual((late["ok"], "timed out" in late["error"], "docker/gate.Dockerfile" in late["remediation"]), (False, True, True))
-        # Excessively nested JSON returns an invalid payload error instead of raising RecursionError.
-        deep = (b"[" * 2000) + (b"]" * 2000)
-        t_deep = [0.0]
-        bad_json = upgrade_fleet.verify_control_plane_readyz(
-            GATE_URL, target_version="3.2.0", timeout_seconds=1.0, poll_interval=1.0,
-            http_get=lambda *_a: (200, deep, None), sleep=lambda s: t_deep.__setitem__(0, t_deep[0] + s), monotonic=lambda: t_deep[0],
-        )
-        self.assertEqual((bad_json["ok"], "invalid Cloud Gate health payload" in bad_json["error"]), (False, True))
+        # Excessively nested, duplicate-key, or NaN JSON returns an invalid payload error instead of succeeding/crashing.
+        dup_json = f'{{"schema":"{doctor_fleet.CLOUD_GATE_HEALTH_SCHEMA}","status":"ok","version":"3.1.0","version":"3.2.0"}}'.encode()
+        nan_json = f'{{"schema":"{doctor_fleet.CLOUD_GATE_HEALTH_SCHEMA}","status":"ok","version":"3.2.0","x":NaN}}'.encode()
+        for raw_bad in ((b"[" * 2000) + (b"]" * 2000), dup_json, nan_json):
+            t_bad = [0.0]
+            bad_json = upgrade_fleet.verify_control_plane_readyz(GATE_URL, target_version="3.2.0", timeout_seconds=1.0, poll_interval=1.0, http_get=lambda *_a, _b=raw_bad: (200, _b, None), sleep=lambda s, _t=t_bad: _t.__setitem__(0, _t[0] + s), monotonic=lambda _t=t_bad: _t[0])
+            self.assertEqual((bad_json["ok"], "invalid Cloud Gate health payload" in bad_json["error"]), (False, True))
 
 
 if __name__ == "__main__":

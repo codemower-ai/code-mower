@@ -173,13 +173,13 @@ def shared_local_worker_venv_error(
     checked: set[Path] = set()
 
     def _inspect_plist(plist_path: Path, *, required: bool) -> str | None:
-        checked.add(plist_path)
         try:
             pl_dict = worker_service._load_owned_plist(plist_path, "inspect")
         except (worker_service.WorkerServiceError, OSError) as exc:
             if not required:
                 return None
             return f"unable to inspect local worker LaunchAgent plist ({plist_path}) for shared-environment safety: {exc}; pass --skip-local or repair the plist"
+        checked.add(plist_path)
         prog = pl_dict.get("ProgramArguments")
         if pl_dict.get("Program") is not None or not worker_service._is_worker_prog(prog):
             return f"local worker LaunchAgent plist ({plist_path}) has unrecognized ProgramArguments; pass --skip-local or repair the plist"
@@ -220,6 +220,15 @@ def shared_local_worker_venv_error(
                 if (err := _same_py_env(cli_py, c_venv, Path(os.path.abspath(interp)))) is not None:
                     return err
     return None
+
+
+def _strict_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError("duplicate JSON key")
+        out[k] = v
+    return out
 
 
 def verify_control_plane_readyz(
@@ -272,7 +281,7 @@ def verify_control_plane_readyz(
             last_err = f"/readyz returned HTTP {code}"
         else:
             try:
-                parsed = json.loads(raw.decode("utf-8"))
+                parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=_strict_json_pairs, parse_constant=lambda _c: (_ for _ in ()).throw(ValueError("invalid JSON constant")))
             except (UnicodeDecodeError, ValueError, RecursionError):
                 parsed = None
             if not isinstance(parsed, Mapping) or parsed.get("schema") != doctor_fleet.CLOUD_GATE_HEALTH_SCHEMA:
