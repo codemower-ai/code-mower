@@ -191,6 +191,16 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             cfg_rw.write_text(json.dumps({"repos": [], "runners_host": "runner.local", "worker_enabled": True}), encoding="utf-8")
             skip_w_rep = doctor_fleet.run_fleet_doctor(fleet_repos=[], fleet_config=cfg_rw, cloud_gate_url="", worker_host=None, skip_worker=True, target_version="3.2.0", offline=True, skip_smoke=True, rules_check_fn=lambda: ({"status": "ok", "drifted_count": 0}, 0), worker_status_fn=lambda *_a: (_ for _ in ()).throw(AssertionError("must not probe runners_host when worker skipped")), env={"HOME": str(home)}, home=home)
             self.assertEqual({c.name: c.status for c in skip_w_rep.checks if c.name.startswith("fleet.worker_")}, {"fleet.worker_online": doctor_fleet.STATUS_SKIP, "fleet.worker_version": doctor_fleet.STATUS_SKIP})
+            # Subprocess script only requires the parameter needed for the selected mode (worker_host without skip_worker succeeds when worker_host is set).
+            stub_root = home / "stub_pkg"
+            (stub_root / "code_mower").mkdir(parents=True)
+            (stub_root / "code_mower" / "__init__.py").write_text('__version__ = "3.2.0"\n', encoding="utf-8")
+            (stub_root / "code_mower" / "self_update.py").write_text("def _parse_version(v):\n    return tuple(int(x) for x in v.split('.'))\n", encoding="utf-8")
+            (stub_root / "code_mower" / "doctor_fleet.py").write_text("class _R:\n    def as_dict(self): return {'status':'pass','summary':{'passed':1,'warnings':0,'failures':0},'checks':[]}\ndef run_fleet_doctor(*, fleet_repos=None, fleet_config=None, cloud_gate_url=None, target_version=None, skip_smoke=False, home=None, worker_host=None):\n    return _R()\n", encoding="utf-8")
+            stub_rep = upgrade_fleet._run_installed_cli_doctor(cli_python=sys.executable, fleet_config=None, cloud_gate_url="", worker_host="local", target_version="3.2.0", skip_smoke=True, doc_env=os.environ, home=home, fleet_repos=[], runner=lambda argv, **kw: subprocess.run(argv, **{**kw, "env": {**kw["env"], "PYTHONPATH": str(stub_root)}}), timeout=60.0)
+            self.assertEqual(stub_rep["summary"]["failures"], 0)
+            with self.assertRaisesRegex(RuntimeError, "does not support isolated worker verification"):
+                upgrade_fleet._run_installed_cli_doctor(cli_python=sys.executable, fleet_config=None, cloud_gate_url="", worker_host=None, target_version="3.2.0", skip_smoke=True, doc_env=os.environ, home=home, fleet_repos=[], runner=lambda argv, **kw: subprocess.run(argv, **{**kw, "env": {**kw["env"], "PYTHONPATH": str(stub_root)}}), timeout=60.0)
             ok_rep = upgrade_fleet._run_installed_cli_doctor(
                 cli_python="/fake/py", fleet_config=None, cloud_gate_url="", worker_host="local", target_version="3.2.0", skip_smoke=True, doc_env={}, home=home, fleet_repos=[],
                 runner=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, json.dumps({**doctor_fleet.FleetReport("3.2.0", None, (), (), 5).as_dict(), "cli_version": "3.2.0"}), ""),
@@ -199,7 +209,7 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
 
             # _local_worker_active_error fails closed on active, inconclusive, or errored local worker status and allows confirmed inactive status.
             self.assertIn("loaded/running", upgrade_fleet._local_worker_active_error(ssh_host=None, worker_status_fn=lambda **_kw: {"loaded": True, "running": True}, runner=subprocess.run, safe_env={}, home=home) or "")
-            for bad_st in ({"ok": False, "loaded": False, "running": False}, {"loaded": None, "running": False}, {"running": False}, {"loaded": False, "running": False, "issues": ["launchctl print failed"]}):
+            for bad_st in ({"ok": False, "loaded": False, "running": False}, {"loaded": None, "running": False}, {"running": False}, {"loaded": False, "running": False, "launchctl_checked": False}, {"loaded": False, "running": False, "issues": ["launchctl print failed"]}):
                 self.assertIn("unable to verify", upgrade_fleet._local_worker_active_error(ssh_host=None, worker_status_fn=lambda _s=bad_st, **_kw: _s, runner=subprocess.run, safe_env={}, home=home) or "")
             self.assertIn("unable to verify", upgrade_fleet._local_worker_active_error(ssh_host=None, worker_status_fn=lambda **_kw: (_ for _ in ()).throw(RuntimeError("boom")), runner=subprocess.run, safe_env={}, home=home) or "")
             self.assertIsNone(upgrade_fleet._local_worker_active_error(ssh_host=None, worker_status_fn=lambda **_kw: {"ok": True, "loaded": False, "running": False, "issues": []}, runner=subprocess.run, safe_env={}, home=home))

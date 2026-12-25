@@ -258,9 +258,8 @@ _SUBPROCESS_DOCTOR_SCRIPT = (
     "sys.exit((print(json.dumps({'cli_version': __version__, 'version_mismatch': True}, sort_keys=True)), 0)[1]) "
     "if self_update._parse_version(__version__) != self_update._parse_version(c['target_version']) else None; "
     "params = inspect.signature(doctor_fleet.run_fleet_doctor).parameters; "
-    "kw = ({'worker_host': c['worker_host']} if c['worker_host'] is not None else {'skip_worker': True}) "
-    "if ('worker_host' in params and 'skip_worker' in params) "
-    "else (_ for _ in ()).throw(ValueError('installed doctor_fleet does not support isolated worker verification')); "
+    "kw = {'worker_host': c['worker_host']} if c['worker_host'] is not None else {'skip_worker': True}; "
+    "next(iter(kw)) in params or (_ for _ in ()).throw(ValueError('installed doctor_fleet does not support isolated worker verification')); "
     "r = doctor_fleet.run_fleet_doctor(fleet_repos=c['fleet_repos'], fleet_config=Path(c['fleet_config']) if c['fleet_config'] else None, "
     "cloud_gate_url=c['cloud_gate_url'], target_version=c['target_version'], skip_smoke=bool(c['skip_smoke']), "
     "home=Path(c['home']) if c['home'] else None, **kw); "
@@ -329,7 +328,7 @@ def _local_worker_active_error(
         st.get("ok") is not False
         and st.get("loaded") is False
         and st.get("running") is False
-        and (use_injected or st.get("launchctl_checked") is True)
+        and (st.get("launchctl_checked", True) is True if use_injected else st.get("launchctl_checked") is True)
         and valid_issues
         and not any("launchctl print failed" in str(i) for i in issues)
     )
