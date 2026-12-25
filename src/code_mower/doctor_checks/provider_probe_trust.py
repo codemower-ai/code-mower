@@ -9,11 +9,15 @@ allowlisted environment.
 
 from __future__ import annotations
 
+import dataclasses
+import functools
 import ipaddress
 import os
 import urllib.parse
+from pathlib import Path
 from typing import Any, Mapping
 
+from code_mower.package_paths import load_provider_templates
 from .common import local_llm_profiles
 
 _TRUSTED_CLI_SPECS: Mapping[str, Mapping[str, Any]] = {
@@ -30,6 +34,8 @@ PROBE_ENV_ALLOWLIST = frozenset({
 })
 TRUSTED_API_BASE_ENV = "LOCAL_LLM_API_BASE"
 TRUSTED_API_KEY_ENV_NAMES = frozenset({"LOCAL_LLM_API_KEY"})
+TRUSTED_MODEL_ENV_NAMES = ("LOCAL_LLM_MODEL", "CODE_MOWER_LOCAL_LLM_MODEL")
+_PACKAGED_DISCOVERY_KEYS = ("command", "alternate_commands", "command_env")
 
 
 def trusted_cli_spec(spec_id: str) -> Mapping[str, Any] | None:
@@ -45,9 +51,36 @@ def trusted_cli_spec(spec_id: str) -> Mapping[str, Any] | None:
     return {**base, "provider_config": cfg}
 
 
+@functools.lru_cache(maxsize=1)
+def _packaged_cli_discovery() -> Mapping[str, Mapping[str, Any]]:
+    path = Path(__file__).resolve().parent.parent / "templates" / "providers.yml"
+    try:
+        templates = load_provider_templates(path)
+    except (OSError, ValueError):
+        return {}
+    configs: dict[str, Mapping[str, Any]] = {}
+    for template in templates["provider_templates"].values():
+        if not isinstance(template, Mapping) or template.get("driver") != "local_cli":
+            continue
+        provider = str(template.get("provider") or "")
+        cfg = template.get("provider_config")
+        if provider and provider not in configs and isinstance(cfg, Mapping) and cfg.get("command"):
+            configs[provider] = {key: cfg[key] for key in _PACKAGED_DISCOVERY_KEYS if key in cfg}
+    return configs
+
+
 def trusted_legacy_cli_lane(lane: Mapping[str, Any]) -> Mapping[str, Any] | None:
-    """Return the built-in probe spec for a legacy lane's provider, ignoring repo commands."""
-    return trusted_cli_spec(str(lane.get("provider") or ""))
+    """Return built-in lookup config for a legacy lane's provider, ignoring repo commands.
+
+    Providers with a built-in probe spec get its `doctor_probe_args`; other packaged
+    providers get command discovery only, so no probe arguments are executed.
+    """
+    provider = str(lane.get("provider") or "")
+    if (spec := trusted_cli_spec(provider)) is not None:
+        return spec
+    if (cfg := _packaged_cli_discovery().get(provider)) is None:
+        return None
+    return {"provider": provider, "driver": "local_cli", "provider_config": dict(cfg)}
 
 
 def minimal_probe_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -79,6 +112,16 @@ def trusted_api_base(repo_api_base: str) -> str | None:
     if repo_api_base in packaged or _is_loopback_url(repo_api_base):
         return repo_api_base
     return None
+
+
+def trusted_runtime_profile(
+    profile: local_llm_profiles.LocalLlmProfile,
+) -> local_llm_profiles.LocalLlmProfile:
+    """Apply only operator model overrides, never repo-named env vars."""
+    for name in TRUSTED_MODEL_ENV_NAMES:
+        if model := os.environ.get(name, "").strip():
+            return dataclasses.replace(profile, model=model)
+    return profile
 
 
 def trusted_api_key(lane: Mapping[str, Any], fallback: str) -> str:

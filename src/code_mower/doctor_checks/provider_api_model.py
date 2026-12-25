@@ -18,6 +18,7 @@ from .provider_probe_trust import (
     TRUSTED_API_BASE_ENV,
     trusted_api_base,
     trusted_api_key,
+    trusted_runtime_profile,
 )
 from .provider_api_model_profiles import (
     api_model_key,
@@ -91,7 +92,7 @@ def check_api_model(
         api_base: str | None = runtime.api_base
         api_key = api_model_key(lane, profile)
         if trusted_inputs_only:
-            runtime = profile
+            runtime = trusted_runtime_profile(profile)
             api_base = trusted_api_base(profile.api_base)
             api_key = trusted_api_key(lane, profile.api_key)
         if api_base is None:

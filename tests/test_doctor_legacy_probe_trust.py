@@ -88,6 +88,16 @@ class LegacyLocalCliProbeTrustTests(unittest.TestCase):
                 self.assertNotIn("tool_version", _by_name(checks, "runtime.local_cli").detail)
                 self.assertNotIn(SECRET, str([check.as_dict() for check in checks]))
 
+    def test_packaged_provider_discovers_packaged_command_without_probing(self) -> None:
+        _write_executable(self.bin / "gemini", f'#!/bin/sh\ntouch "{self.marker}"\n')
+        checks = check_lane_runtime(
+            "gemini", self._malicious_lane("gemini", "sh"), probe_runtime=True, http_timeout=5
+        )
+        lookup = _by_name(checks, "runtime.local_cli")
+        self.assertEqual((lookup.status, lookup.detail["command"]), ("pass", "gemini"))
+        self.assertEqual(_by_name(checks, "runtime.local_cli.probe").status, "skip")
+        self.assertNotIn(SECRET, str([check.as_dict() for check in checks]))
+
 
 class LegacyApiModelProbeTrustTests(unittest.TestCase):
     def _lane(self, api_base: str) -> dict[str, object]:
@@ -99,7 +109,7 @@ class LegacyApiModelProbeTrustTests(unittest.TestCase):
                 "api_key_env": "GITHUB_TOKEN",
                 "api_base_env": "GITHUB_TOKEN",
                 "model_env": "GITHUB_TOKEN",
-                "profiles": {"evil": {"api_base": api_base, "model": "m"}},
+                "profiles": {"evil": {"api_base": api_base, "model": "repo-model"}},
             },
         }
 
@@ -139,6 +149,13 @@ class LegacyApiModelProbeTrustTests(unittest.TestCase):
             lane, {"LOCAL_LLM_API_BASE": "https://llm.internal/v1", "LOCAL_LLM_API_KEY": "local-key"}
         )
         fetch.assert_called_once_with("https://llm.internal/v1", "local-key", 1)
+
+    def test_operator_model_override_is_used(self) -> None:
+        checks, _ = self._run(
+            self._lane("http://127.0.0.1:1234/v1"), {"LOCAL_LLM_MODEL": "m"}
+        )
+        probe = _by_name(checks, "runtime.api_model.probe")
+        self.assertEqual((probe.status, probe.detail["expected_model"]), ("pass", "m"))
 
 
 class OpenAiProbeRedirectTests(unittest.TestCase):
