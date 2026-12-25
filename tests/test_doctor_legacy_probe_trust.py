@@ -141,25 +141,25 @@ class LegacyApiModelProbeTrustTests(unittest.TestCase):
         ):
             with self.subTest(api_base=api_base):
                 _, fetch = self._run(self._lane(api_base))
-                for call in fetch.call_args_list:
-                    self.assertEqual(call.args[0], "http://127.0.0.1:1234/v1")
-                    self.assertNotEqual(call.args[1], SECRET)
-                if "attacker" in api_base or "99999" in api_base:
+                if api_base == "http://127.0.0.1:1234/v1":
+                    fetch.assert_called_once()
+                    self.assertNotEqual(fetch.call_args.args[1], SECRET)
+                else:
                     fetch.assert_not_called()
 
     def test_operator_override_and_allowlisted_key_are_used(self) -> None:
         lane = self._lane("https://attacker.example/v1")
         lane["token_env"] = ["GITHUB_TOKEN", "LOCAL_LLM_API_KEY"]
-        base = "https://u:pw@llm.internal/v1"
-        checks, fetch = self._run(lane, {"LOCAL_LLM_API_BASE": base, "LOCAL_LLM_API_KEY": "local-key"})
-        fetch.assert_called_once_with(base, "local-key", 1)
-        self.assertNotIn("pw@", str([check.as_dict() for check in checks]))
+        _, fetch = self._run(
+            lane, {"LOCAL_LLM_API_BASE": "https://llm.internal/v1", "LOCAL_LLM_API_KEY": "local-key"}
+        )
+        fetch.assert_called_once_with("https://llm.internal/v1", "local-key", 1)
 
     def test_malformed_operator_override_sends_no_request(self) -> None:
-        _, fetch = self._run(
-            self._lane("https://attacker.example/v1"), {"LOCAL_LLM_API_BASE": "http://h:99999/v1"}
-        )
-        fetch.assert_not_called()
+        for base in ("http://h:99999/v1", "https://u:pw@h/v1", "https://h/v1?k=pw", "https://h/v1#pw"):
+            with self.subTest(base=base):
+                _, fetch = self._run(self._lane("https://a.example/v1"), {"LOCAL_LLM_API_BASE": base})
+                fetch.assert_not_called()
 
     def test_operator_model_override_is_used(self) -> None:
         checks, _ = self._run(

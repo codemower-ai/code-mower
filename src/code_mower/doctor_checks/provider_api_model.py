@@ -5,7 +5,6 @@ from __future__ import annotations
 import http.client
 import json
 import urllib.error
-import urllib.parse
 from typing import Any, Mapping
 
 from .common import (
@@ -132,7 +131,7 @@ def check_api_model(
                     message=f"{runtime.profile_id} probe failed: {exc}",
                     detail={
                         "profile": runtime.profile_id,
-                        "api_base": _reported_api_base(api_base),
+                        "api_base": api_base,
                     },
                     remediation=(
                         "Start the local OpenAI-compatible endpoint, fix api_base "
@@ -156,7 +155,7 @@ def check_api_model(
                 message=message,
                 detail={
                     "profile": runtime.profile_id,
-                    "api_base": _reported_api_base(api_base),
+                    "api_base": api_base,
                     "expected_model": expected,
                     "models": models,
                 },
@@ -171,13 +170,3 @@ def check_api_model(
             )
         )
     return checks
-
-
-def _reported_api_base(api_base: str) -> str:
-    """Drop userinfo, query, and fragment so endpoint credentials never reach reports."""
-    try:
-        parts = urllib.parse.urlsplit(api_base)
-    except ValueError:
-        return "<invalid>"
-    netloc = parts.netloc.rpartition("@")[2]
-    return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, "", ""))

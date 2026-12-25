@@ -99,7 +99,8 @@ def _http_host(url: str) -> str | None:
         _ = parts.port
     except ValueError:
         return None
-    return host if parts.scheme in {"http", "https"} and host else None
+    clean = "@" not in parts.netloc and not (parts.query or parts.fragment)
+    return host if parts.scheme in {"http", "https"} and host and clean else None
 
 
 def _is_loopback_url(url: str) -> bool:
