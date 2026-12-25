@@ -548,7 +548,7 @@ def run_fleet_upgrade_orchestrator(
                     steps.append({"step": "local_cli", "ok": True, "status": "up_to_date", "target_version": valid_ver, "new_version": valid_ver})
                     cur_override = ""
                 elif not apply or not (isinstance(pre_loc, Mapping) and pre_loc.get("ok") is True):
-                    loc = pre_loc
+                    loc = pre_loc if pre_loc is not None else {"ok": False, "error": "local CLI upgrade preview returned no result"}
             if cur_override != "":
                 if (loc is None or (isinstance(loc, Mapping) and loc.get("ok") is True)) and (
                     loc_w_err := _local_worker_active_error(ssh_host=target.ssh_host, worker_status_fn=worker_status_fn, runner=runner, safe_env=safe_env, home=home)
@@ -594,7 +594,7 @@ def run_fleet_upgrade_orchestrator(
         steps.append(w_res)
         failed = not w_res["ok"]
 
-    has_doc_host = not skip_worker or target.raw_host is not None
+    has_doc_host = not skip_worker
     doc_worker_host = target.host_label if has_doc_host else None
     safe_doc_worker_host = safe_host if has_doc_host else None
     if skip_doctor:
@@ -624,14 +624,15 @@ def run_fleet_upgrade_orchestrator(
             raw_doc_tv = rep_dict.get("target_version")
             obs_doc_tv = doctor_fleet._norm_ver(raw_doc_tv) if isinstance(raw_doc_tv, str) else None
             tv_match = obs_doc_tv is not None and self_update._parse_version(obs_doc_tv) == self_update._parse_version(valid_ver)
-            doc_ok = failures == 0 and not failed_checks and tv_match and str(rep_dict.get("status") or "").strip().lower() != doctor_fleet.STATUS_FAIL
+            doc_st = str(rep_dict.get("status") or "").strip().lower()
+            doc_ok = failures == 0 and not failed_checks and tv_match and doc_st in {doctor_fleet.STATUS_PASS, doctor_fleet.STATUS_WARN}
             doc_err = (
                 "; ".join(f"{c['name']}: {c['message']}" for c in failed_checks)
                 if failed_checks
-                else (None if doc_ok else (f"fleet doctor verified target {_clean_text(raw_doc_tv or 'unknown', max_len=64)} instead of requested {valid_ver}" if not tv_match else "fleet doctor reported failure"))
+                else (None if doc_ok else (f"fleet doctor verified target {_clean_text(raw_doc_tv or 'unknown', max_len=64)} instead of requested {valid_ver}" if not tv_match else f"fleet doctor reported status {_clean_text(doc_st or 'missing', max_len=32)}"))
             )
             steps.append({
-                "step": "doctor", "ok": doc_ok, "status": _clean_text(rep_dict.get("status") or doctor_fleet.STATUS_PASS, max_len=32) if doc_ok else doctor_fleet.STATUS_FAIL,
+                "step": "doctor", "ok": doc_ok, "status": _clean_text(doc_st, max_len=32) if doc_ok else doctor_fleet.STATUS_FAIL,
                 "passed": int(summary["passed"]), "warnings": int(summary["warnings"]), "failures": max(failures, len(failed_checks)),
                 **({"failed_checks": failed_checks} if failed_checks else {}), **({"error": doc_err} if doc_err else {}),
             })
