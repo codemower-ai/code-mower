@@ -26,7 +26,7 @@ from .provider_local_cli_probe_config import (
     local_cli_probe_env,
     local_cli_probe_timeout,
 )
-from .provider_probe_trust import minimal_probe_env
+from .provider_probe_trust import minimal_probe_env, trusted_probe_path
 from .provider_probe import evaluate_json_probe, local_cli_probe_remediation
 from .privacy import auth_probe_output_detail
 
@@ -105,7 +105,7 @@ def check_local_cli(
     if isinstance(provider_config, Mapping) and provider_config.get("protocol"):
         detail["protocol"] = str(provider_config["protocol"])
     for command in commands:
-        resolved = shutil.which(command)
+        resolved = shutil.which(command, path=None if version_env is None else version_env["PATH"])
         if resolved:
             version_detail = (
                 _local_cli_version_detail(
@@ -159,7 +159,7 @@ def check_local_cli_probe(
             lane=lane_id,
             message="local CLI probing skipped; pass --probe-runtime to run a harmless version/help command",
         )
-    resolved_pair = resolved_local_cli_command(lane)
+    resolved_pair = resolved_local_cli_command(lane, path=trusted_probe_path() if minimal_env else None)
     if resolved_pair is None:
         command = local_cli_command(lane)
         reported_command = _local_cli_reported_value(lane, command)
