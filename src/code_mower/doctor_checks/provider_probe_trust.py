@@ -83,7 +83,7 @@ def trusted_legacy_cli_lane(lane: Mapping[str, Any]) -> Mapping[str, Any] | None
     spec = trusted_cli_spec(provider)
     if spec is None and (cfg := _packaged_cli_discovery().get(provider)) is not None:
         spec = {"provider": provider, "driver": "local_cli", "provider_config": dict(cfg)}
-    redact = (lane.get("provider_config") or {}).get("local_cli_path_basename_only")
+    redact = isinstance(lc := lane.get("provider_config"), Mapping) and lc.get("local_cli_path_basename_only")
     return {**spec, "provider_config": {**spec["provider_config"], "local_cli_path_basename_only": True}} if spec and redact else spec
 
 
