@@ -93,10 +93,8 @@ def minimal_probe_env(environ: Mapping[str, str] | None = None) -> dict[str, str
 
 
 def checkout_root(repo_root: Path | None = None) -> Path:
-    if repo_root is not None:
-        return repo_root.resolve()
-    cwd = Path.cwd().resolve()
-    return next((p for p in (cwd, *cwd.parents) if (p / ".git").exists()), cwd)
+    start = (repo_root or Path.cwd()).resolve()
+    return next((p for p in (start, *start.parents) if (p / ".git").exists()), start)
 
 
 def checkout_local(resolved: str, root: Path | None) -> bool:
