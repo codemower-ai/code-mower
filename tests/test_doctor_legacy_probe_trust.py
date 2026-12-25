@@ -129,7 +129,7 @@ class LegacyApiModelProbeTrustTests(unittest.TestCase):
     def test_probe_error_does_not_echo_operator_key(self) -> None:
         env = {"LOCAL_LLM_API_BASE": "http://127.0.0.1:1/v1", "LOCAL_LLM_API_KEY": "k3y\nzz"}
         with mock.patch.dict(os.environ, env):
-            lane = self._lane("https://a.example/v1")
+            lane = {**self._lane("https://a.example/v1"), "token_env": ["LOCAL_LLM_API_KEY"]}
             checks = check_lane_runtime("local_llm", lane, probe_runtime=True, http_timeout=1)
         probe = _by_name(checks, "runtime.api_model.probe")
         self.assertEqual(probe.status, "warn")
