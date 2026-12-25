@@ -605,6 +605,7 @@ def _acquire_verified_drain(
     valid_drain_timeout: float, drain_deadline: float, observer: _UpgradeStatusObserver,
     session: _DrainSession | None = None,
     drain_fn: Callable[..., dict[str, Any]] | None = None, worker_status_fn: Callable[..., dict[str, Any]] | None = None,
+    pre_update_check: Callable[[float], Any] | None = None,
     run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None,
     env_token: str | None = None, sleep: Callable[[float], Any] = time.sleep,
     monotonic: Callable[[], float] = time.monotonic,
@@ -780,6 +781,11 @@ def _acquire_verified_drain(
         if float(monotonic()) >= eff_deadline:
             session.error = f"drain: drain_timeout ({valid_drain_timeout:g}s) exceeded during post-drain host check"
             return session
+        if pre_update_check is not None:
+            pre_update_check(eff_deadline - float(monotonic()))
+            if float(monotonic()) >= eff_deadline:
+                session.error = f"drain: drain_timeout ({valid_drain_timeout:g}s) exceeded during pre-update check"
+                return session
         if _verify_idle() and float(monotonic()) >= eff_deadline:
             session.error = f"drain: drain_timeout ({valid_drain_timeout:g}s) exceeded after final drain verification"
     except Exception as exc:
@@ -829,7 +835,8 @@ def upgrade_worker_safely(
     allow_insecure_localhost: bool = False, env_token: str | None = None,
     drain_fn: Callable[..., dict[str, Any]] | None = None, worker_update_fn: Callable[..., dict[str, Any]] | None = None,
     resume_fn: Callable[..., dict[str, Any]] | None = None, status_fn: Callable[..., dict[str, Any]] | None = None,
-    worker_status_fn: Callable[..., dict[str, Any]] | None = None, run: RunFn | None = None,
+    worker_status_fn: Callable[..., dict[str, Any]] | None = None,
+    pre_update_check: Callable[[float], Any] | None = None, run: RunFn | None = None,
     sleep: Callable[[float], Any] = time.sleep, monotonic: Callable[[], float] = time.monotonic,
     env: Mapping[str, str] | None = None, home: Path | None = None,
 ) -> dict[str, Any]:
@@ -888,8 +895,8 @@ def upgrade_worker_safely(
                 explicit_version=explicit_version, drain_reason=drain_reason, clean_requested_by=clean_requested_by,
                 ssh_host=ssh_host, allow_insecure_localhost=allow_insecure_localhost,
                 valid_drain_timeout=valid_drain_timeout, drain_deadline=drain_deadline, observer=observer,
-                session=session, drain_fn=drain_fn, worker_status_fn=worker_status_fn, run=runner,
-                env=safe_env, home=home, env_token=eff_env_token, sleep=sleep, monotonic=monotonic,
+                session=session, drain_fn=drain_fn, worker_status_fn=worker_status_fn, pre_update_check=pre_update_check,
+                run=runner, env=safe_env, home=home, env_token=eff_env_token, sleep=sleep, monotonic=monotonic,
             )
             drain_lost = session.drain_lost
             if session.error is not None:

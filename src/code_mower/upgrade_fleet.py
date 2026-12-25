@@ -488,8 +488,16 @@ def run_fleet_upgrade_orchestrator(
         steps.append(cg)
         failed = not cg["ok"]
 
-    def _revalidate_release() -> None:
-        recheck_ver = self_update.validate_version(fetch_version() if fetch_version is not None else self_update.fetch_pypi_version(valid_ver))
+    def _revalidate_release(timeout: float | None = None) -> None:
+        if fetch_version is not None:
+            recheck_ver = self_update.validate_version(fetch_version())
+        else:
+            kw: dict[str, Any] = {}
+            if timeout is not None:
+                req_to = min(self_update.DEFAULT_HTTP_TIMEOUT, timeout)
+                dl_opener = worker_drain._build_deadline_opener(float(monotonic()) + req_to, monotonic)
+                kw = {"timeout": req_to, "opener": lambda req, timeout=req_to, **_okw: dl_opener.open(req, timeout=timeout)}
+            recheck_ver = self_update.validate_version(self_update.fetch_pypi_version(valid_ver, **kw))
         if self_update._parse_version(recheck_ver) != self_update._parse_version(valid_ver):
             raise self_update.SelfUpdateError(f"release {valid_ver} is no longer available on PyPI (got {recheck_ver})")
 
@@ -639,8 +647,8 @@ def run_fleet_upgrade_orchestrator(
                     explicit_version=explicit_ver, ssh_host=target.ssh_host, worker_id=wid, drain_timeout=valid_drain_timeout,
                     settle_timeout=valid_settle_timeout, allow_insecure_localhost=allow_insecure_localhost,
                     env_token=eff_env_token, worker_status_fn=worker_status_fn, worker_update_fn=worker_update_fn,
-                    drain_fn=drain_fn, resume_fn=resume_fn, status_fn=status_fn, run=runner, env=safe_env,
-                    home=home, sleep=sleep, monotonic=monotonic,
+                    pre_update_check=_revalidate_release, drain_fn=drain_fn, resume_fn=resume_fn, status_fn=status_fn,
+                    run=runner, env=safe_env, home=home, sleep=sleep, monotonic=monotonic,
                 )
             except Exception as exc:
                 w_res = {"step": "worker", "ok": False, "status": "error", "host": safe_host, "worker_id": wid, "control_plane_url": safe_cp_url, "error": _scrub_all(str(exc)) or type(exc).__name__}
