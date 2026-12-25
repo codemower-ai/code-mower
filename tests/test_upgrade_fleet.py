@@ -290,17 +290,20 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             rendered = json.dumps(rep_rem) + upgrade_fleet.render_fleet_upgrade_text(rep_rem)
             self.assertTrue(SECRET_TOKEN not in rendered and DRAIN_TOKEN not in rendered)
 
-            # Local worker apply preflights local CLI (dry-run), locks CLI venv, executes planned installer command (preserving extras), and skips pip when live CLI is at target_version.
+            # Local worker apply preflights local CLI, locks CLI venv, rebuilds installer plan under the lock, isolates pip-in-venv env, and skips pip when live CLI is at target_version.
             order.clear()
             polls[0], now[0] = 0, 0.0
             locked_venvs: list[tuple[Path, float | None]] = []
             seen_w_env: list[dict[str, str]] = []
             seen_shared_cmd: list[list[str]] = []
+            plan_calls = [0]
             def _dry_only_su(**kw: Any) -> dict[str, Any]:
                 if not kw.get("dry_run"):
                     raise AssertionError("must skip pip when shared CLI already upgraded")
+                plan_calls[0] += 1
                 order.append(f"local_preflight:{kw.get('current_version')}")
-                return {"ok": True, "status": "dry_run", "installer": "uv", "command": ["uv", "tool", "install", "code-mower[github-app]==3.2.0"], "command_env": {"UV_NO_CACHE": "1"}}
+                cmd = ["stale-preflight-cmd"] if plan_calls[0] == 1 else ["uv", "tool", "install", "code-mower[github-app]==3.2.0"]
+                return {"ok": True, "status": "dry_run", "installer": "uv", "command": cmd, "command_env": {"UV_NO_CACHE": "1"}}
             @contextlib.contextmanager
             def _rec_lock(vp: Path, **kw: Any) -> Any:
                 locked_venvs.append((vp, kw.get("timeout_seconds")))
@@ -314,22 +317,29 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             def _shared_cmd_runner(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
                 seen_shared_cmd.append(list(argv))
                 e = kw["env"]
-                self.assertEqual((e.get("PIP_CONFIG_FILE"), e.get("PIP_USER"), e.get("PYTHONNOUSERSITE"), e.get("PYTHONSAFEPATH"), e.get("UV_NO_CACHE"), e.get("UV_NO_CONFIG"), e.get("PIPX_HOME"), "PIP_INDEX_URL" in e, "PYTHONPATH" in e, "UV_INDEX_URL" in e, "VIRTUAL_ENV" in e), (os.devnull, "0", "1", "1", "1", "1", "/opt/pipx", False, False, False, False))
+                self.assertEqual((e.get("PIP_CONFIG_FILE"), e.get("PIP_USER"), e.get("PYTHONNOUSERSITE"), e.get("PYTHONSAFEPATH"), e.get("UV_NO_CACHE"), e.get("UV_NO_CONFIG"), e.get("PIPX_HOME"), "PYTHONUSERBASE" in e, "PIP_INDEX_URL" in e, "PYTHONPATH" in e, "UV_INDEX_URL" in e, "VIRTUAL_ENV" in e), (os.devnull, "0", "1", "1", "1", "1", "/opt/pipx", False, False, False, False, False))
                 return subprocess.CompletedProcess(argv, 0, "ok", "")
-            noisy_env = {**bound_env, "PIP_INDEX_URL": "https://evil.example/simple", "PYTHONPATH": "/bad", "UV_INDEX_URL": "https://evil.example", "VIRTUAL_ENV": "/bad/venv", "PIPX_HOME": "/opt/pipx"}
-            with mock.patch.object(self_update, "_cli_venv_root", return_value=home / "venv"), mock.patch.object(runners, "_venv_upgrade_lock", side_effect=_rec_lock), mock.patch.object(self_update, "_verify_installed_version", side_effect=["3.1.0", "3.1.0", "3.2.0", "3.2.0"]), mock.patch.object(self_update, "run_self_update", side_effect=_dry_only_su), mock.patch.object(worker_service, "run_worker_self_update", side_effect=_run_shared_w):
+            noisy_env = {**bound_env, "PYTHONUSERBASE": "/u/base", "PIP_INDEX_URL": "https://evil.example/simple", "PYTHONPATH": "/bad", "UV_INDEX_URL": "https://evil.example", "VIRTUAL_ENV": "/bad/venv", "PIPX_HOME": "/opt/pipx"}
+            pip_info = self_update.InstallInfo(method="pip", executable=sys.executable, reason="venv")
+            pipx_info = self_update.InstallInfo(method="pipx", executable=sys.executable, reason="pipx")
+            with mock.patch.object(self_update, "detect_installation", return_value=pip_info), mock.patch.object(self_update, "_cli_venv_root", return_value=home / "venv"), mock.patch.object(runners, "_venv_upgrade_lock", side_effect=_rec_lock), mock.patch.object(self_update, "_verify_installed_version", side_effect=["3.1.0", "3.1.0", "3.2.0", "3.2.0"]), mock.patch.object(self_update, "run_self_update", side_effect=_dry_only_su), mock.patch.object(worker_service, "run_worker_self_update", side_effect=_run_shared_w):
                 rep_loc = upgrade_fleet.run_fleet_upgrade(**{**common_kw, "env": noisy_env, "worker_update_fn": None, "run": _shared_cmd_runner}, worker_host="local", status_fn=_mk_status("worker_update:local"))
-            self.assertEqual((rep_loc["ok"], next(s for s in rep_loc["steps"] if s["step"] == "local_cli")["status"], order, any(t == 0.0 for _, t in locked_venvs), worker.WORKER_TOKEN_ENV_KEY in seen_w_env[0], seen_shared_cmd), (True, "up_to_date", ["cloud_gate", "local_preflight:3.1.0", "drain", "worker_update:local", "resume", "doctor:local"], True, False, [["uv", "tool", "install", "code-mower[github-app]==3.2.0"]]))
-            # Already-current shared CLI skips run_self_update; under-lock revalidation catches drift before drain_fn; non-venv install env preserves user-site visibility.
+            self.assertEqual((rep_loc["ok"], next(s for s in rep_loc["steps"] if s["step"] == "local_cli")["status"], order, any(t == 0.0 for _, t in locked_venvs), worker.WORKER_TOKEN_ENV_KEY in seen_w_env[0], seen_shared_cmd), (True, "up_to_date", ["cloud_gate", "local_preflight:3.1.0", "local_preflight:3.1.0", "drain", "worker_update:local", "resume", "doctor:local"], True, False, [["uv", "tool", "install", "code-mower[github-app]==3.2.0"]]))
+            # Already-current shared CLI skips run_self_update; drift before lock rebuilds plan under lock and preserves user-site visibility for pipx.
             order.clear()
             polls[0], now[0] = 0, 0.0
-            with mock.patch.object(self_update, "_cli_venv_root", return_value=None), mock.patch.object(self_update, "_verify_installed_version", return_value="3.2.0"), mock.patch.object(self_update, "run_self_update", side_effect=AssertionError("must not call run_self_update when shared CLI already current")), mock.patch.object(worker_service, "run_worker_self_update", side_effect=_run_shared_w):
+            with mock.patch.object(self_update, "detect_installation", return_value=pip_info), mock.patch.object(self_update, "_cli_venv_root", return_value=None), mock.patch.object(self_update, "_verify_installed_version", return_value="3.2.0"), mock.patch.object(self_update, "run_self_update", side_effect=AssertionError("must not call run_self_update when shared CLI already current")), mock.patch.object(worker_service, "run_worker_self_update", side_effect=_run_shared_w):
                 cur_loc = upgrade_fleet.run_fleet_upgrade(**{**common_kw, "worker_update_fn": None}, worker_host="local", status_fn=_mk_status("worker_update:local"))
             self.assertEqual((cur_loc["ok"], next(s for s in cur_loc["steps"] if s["step"] == "local_cli")["status"]), (True, "up_to_date"))
-            drift_drain: list[bool] = []
-            with mock.patch.object(self_update, "_cli_venv_root", return_value=None), mock.patch.object(self_update, "_verify_installed_version", side_effect=["3.2.0", "3.1.0"]):
-                drift_rep = upgrade_fleet.run_fleet_upgrade(**{**common_kw, "worker_update_fn": None, "drain_fn": lambda *_a, **_kw: drift_drain.append(True)}, worker_host="local")
-            self.assertEqual((drift_rep["ok"], drift_drain, "changed to 3.1.0" in next(s for s in drift_rep["steps"] if s["step"] == "worker")["error"]), (False, [], True))
+            order.clear()
+            polls[0], now[0] = 0, 0.0
+            pipx_envs: list[dict[str, str]] = []
+            def _pipx_runner(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+                pipx_envs.append(dict(kw["env"]))
+                return subprocess.CompletedProcess(argv, 0, "ok", "")
+            with mock.patch.object(self_update, "detect_installation", return_value=pipx_info), mock.patch.object(self_update, "_cli_venv_root", return_value=home / "venv"), mock.patch.object(runners, "_venv_upgrade_lock", side_effect=_rec_lock), mock.patch.object(self_update, "_verify_installed_version", side_effect=["3.2.0", "3.1.0", "3.2.0", "3.2.0"]), mock.patch.object(self_update, "run_self_update", side_effect=lambda **kw: (order.append(f"locked_replan:{kw.get('current_version')}"), {"ok": True, "status": "dry_run", "command": ["pipx", "install", "--force", "code-mower==3.2.0"]})[1]), mock.patch.object(worker_service, "run_worker_self_update", side_effect=_run_shared_w):
+                drift_rep = upgrade_fleet.run_fleet_upgrade(**{**common_kw, "env": noisy_env, "worker_update_fn": None, "run": _pipx_runner}, worker_host="local", status_fn=_mk_status("worker_update:local"))
+            self.assertEqual((drift_rep["ok"], "locked_replan:3.1.0" in order, pipx_envs[0].get("PYTHONUSERBASE"), "PIP_USER" in pipx_envs[0], "PYTHONNOUSERSITE" in pipx_envs[0], "PYTHONPATH" in pipx_envs[0]), (True, True, "/u/base", False, False, False))
             # Separate local worker/CLI interpreters fail closed in BOTH dry-run and apply BEFORE draining; defense-in-depth blocks post-resume CLI mutation too.
             sep_drain: list[bool] = []
             with mock.patch.object(self_update, "_cli_venv_root", return_value=home / "venv"), mock.patch.object(runners, "_venv_upgrade_lock", side_effect=AssertionError("dry-run must not lock")), mock.patch.object(self_update, "_verify_installed_version", return_value="3.1.0"):

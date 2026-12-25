@@ -485,13 +485,14 @@ def run_fleet_upgrade_orchestrator(
         steps.append(cg)
         failed = not cg["ok"]
 
-    def _inst_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
-        in_venv = self_update._cli_venv_root(self_update.detect_installation()) is not None
-        base = {k: v for k, v in safe_env.items() if (k.upper() == "PYTHONUSERBASE" and not in_venv) or (not k.upper().startswith(("PIP_", "PYTHON", "UV_")) and k.upper() not in {"VIRTUAL_ENV", "CONDA_PREFIX"})}
-        return {**base, "PIP_CONFIG_FILE": os.devnull, "PYTHONSAFEPATH": "1", "UV_NO_CACHE": "1", "UV_NO_CONFIG": "1", **({"PIP_USER": "0", "PYTHONNOUSERSITE": "1"} if in_venv else {}), **(extra or {})}
+    def _inst_env(extra: Mapping[str, str] | None = None, *, info: self_update.InstallInfo | None = None) -> dict[str, str]:
+        inst = info if info is not None else self_update.detect_installation()
+        pip_in_venv = inst.method == "pip" and self_update._cli_venv_root(inst) is not None
+        base = {k: v for k, v in safe_env.items() if (k.upper() == "PYTHONUSERBASE" and not pip_in_venv) or (not k.upper().startswith(("PIP_", "PYTHON", "UV_")) and k.upper() not in {"VIRTUAL_ENV", "CONDA_PREFIX"})}
+        return {**base, "PIP_CONFIG_FILE": os.devnull, "PYTHONSAFEPATH": "1", "UV_NO_CACHE": "1", "UV_NO_CONFIG": "1", **({"PIP_USER": "0", "PYTHONNOUSERSITE": "1"} if pip_in_venv else {}), **(extra or {})}
 
-    def _local_kw(*, dry: bool, cur_ver: str | None = None) -> dict[str, Any]:
-        kw: dict[str, Any] = {"version": (valid_ver if explicit_ver else None), "dry_run": dry, "skip_runner_venv": True, "run": runner, "env": _inst_env(), "home": home}
+    def _local_kw(*, dry: bool, cur_ver: str | None = None, info: self_update.InstallInfo | None = None) -> dict[str, Any]:
+        kw: dict[str, Any] = {"version": (valid_ver if explicit_ver else None), "dry_run": dry, "skip_runner_venv": True, "run": runner, "env": _inst_env(info=info), "home": home}
         if cur_ver is not None:
             kw["current_version"] = cur_ver
         return {**kw, "opener": _static_pypi_opener(valid_ver)} if self_update_fn is None else kw
@@ -556,7 +557,7 @@ def run_fleet_upgrade_orchestrator(
             steps.append({"step": "local_cli", "ok": False, "status": "error", "error": _scrub_all(str(exc)) or type(exc).__name__})
             failed = True
 
-    shared_cli_plan: tuple[list[str] | None, dict[str, str] | None, str | None] | None = None
+    shared_local_worker = False
 
     def _run_worker_step() -> None:
         nonlocal failed
@@ -568,39 +569,44 @@ def run_fleet_upgrade_orchestrator(
             steps.append({"step": "worker", "ok": True, "status": "planned", "host": safe_host, "worker_id": wid, "control_plane_url": safe_cp_url, "actions": ["drain", "self-update", "resume", "verify-convergence"]})
         else:
             try:
-                info = self_update.detect_installation() if (local_worker_first and worker_update_fn is None) else None
-                cli_venv = self_update._cli_venv_root(info) if info is not None else None
+                cli_venv = self_update._cli_venv_root(self_update.detect_installation()) if (local_worker_first and worker_update_fn is None) else None
                 with (runners._venv_upgrade_lock(cli_venv, timeout_seconds=0.0) if cli_venv is not None else nullcontext()):
                     eff_worker_update_fn = worker_update_fn
-                    if local_worker_first and eff_worker_update_fn is None and shared_cli_plan is not None and info is not None:
-                        s_cmd, s_env, s_cur = shared_cli_plan
+                    if local_worker_first and eff_worker_update_fn is None and shared_local_worker:
+                        info = self_update.detect_installation()
                         locked_cur = self_update._verify_installed_version(info, run=runner, env=safe_env)
                         if locked_cur is None:
                             raise self_update.SelfUpdateError("unable to verify installed CLI version under upgrade lock")
                         if not explicit_ver and self_update._parse_version(locked_cur) > self_update._parse_version(valid_ver):
                             raise self_update.SelfUpdateError(f"local CLI on disk ({locked_cur}) is ahead of target {valid_ver}; pass --version {valid_ver} to pin")
-                        if self_update._parse_version(locked_cur) == self_update._parse_version(valid_ver):
-                            s_cmd, s_cur = None, locked_cur
-                        elif s_cmd is None:
-                            raise self_update.SelfUpdateError(f"local CLI version changed to {locked_cur} before acquiring upgrade lock")
-                        else:
-                            s_cur = locked_cur
+                        s_cmd: list[str] | None = None
+                        s_env: dict[str, str] | None = None
+                        if self_update._parse_version(locked_cur) != self_update._parse_version(valid_ver):
+                            locked_plan = self_update.run_self_update(**_local_kw(dry=True, cur_ver=locked_cur, info=info))
+                            if not isinstance(locked_plan, Mapping) or locked_plan.get("ok") is not True:
+                                raise self_update.SelfUpdateError(str((locked_plan.get("error") if isinstance(locked_plan, Mapping) else None) or "local CLI upgrade planning failed under upgrade lock"))
+                            cmd = locked_plan.get("command")
+                            if not isinstance(cmd, list) or not cmd or not all(isinstance(c, str) and c for c in cmd):
+                                raise self_update.SelfUpdateError("local CLI upgrade planner did not return an installer command under upgrade lock")
+                            s_cmd = list(cmd)
+                            raw_ce = locked_plan.get("command_env")
+                            s_env = {str(k): str(v) for k, v in raw_ce.items()} if isinstance(raw_ce, Mapping) else None
 
                         def _run_shared_cli_cmd(**_ukw: Any) -> dict[str, Any]:
                             if s_cmd is None:
                                 installed = self_update._verify_installed_version(info, run=runner, env=safe_env)
                                 if installed is None or self_update._parse_version(installed) != self_update._parse_version(valid_ver):
-                                    return {"ok": False, "status": "error", "current_version": s_cur or __version__, "new_version": installed, "error": f"installed version verification reported {installed or 'unknown'} instead of target {valid_ver}"}
-                                return {"ok": True, "status": "up_to_date", "current_version": s_cur or installed, "new_version": installed}
-                            proc = runner(s_cmd, shell=False, capture_output=True, text=True, check=False, timeout=self_update.INSTALLER_TIMEOUT, env=_inst_env(s_env))
+                                    return {"ok": False, "status": "error", "current_version": locked_cur, "new_version": installed, "error": f"installed version verification reported {installed or 'unknown'} instead of target {valid_ver}"}
+                                return {"ok": True, "status": "up_to_date", "current_version": locked_cur, "new_version": installed}
+                            proc = runner(s_cmd, shell=False, capture_output=True, text=True, check=False, timeout=self_update.INSTALLER_TIMEOUT, env=_inst_env(s_env, info=info))
                             if proc.returncode != 0:
                                 detail = (proc.stderr or proc.stdout or "").strip().splitlines()
-                                return {"ok": False, "status": "error", "current_version": s_cur or __version__, "new_version": None, "command": s_cmd, "error": f"shared CLI/worker installer failed: {detail[-1] if detail else f'exit code {proc.returncode}'}"}
+                                return {"ok": False, "status": "error", "current_version": locked_cur, "new_version": None, "command": s_cmd, "error": f"shared CLI/worker installer failed: {detail[-1] if detail else f'exit code {proc.returncode}'}"}
                             installed = self_update._verify_installed_version(info, run=runner, env=safe_env)
                             if installed is None or self_update._parse_version(installed) != self_update._parse_version(valid_ver):
-                                return {"ok": False, "status": "error", "current_version": s_cur or __version__, "new_version": installed, "command": s_cmd, "error": f"post-install version verification reported {installed or 'unknown'} instead of target {valid_ver}"}
-                            st = "up_to_date" if (s_cur is not None and self_update._parse_version(installed) == self_update._parse_version(s_cur)) else "updated"
-                            return {"ok": True, "status": st, "current_version": s_cur or __version__, "new_version": installed, "command": s_cmd}
+                                return {"ok": False, "status": "error", "current_version": locked_cur, "new_version": installed, "command": s_cmd, "error": f"post-install version verification reported {installed or 'unknown'} instead of target {valid_ver}"}
+                            st = "up_to_date" if self_update._parse_version(installed) == self_update._parse_version(locked_cur) else "updated"
+                            return {"ok": True, "status": st, "current_version": locked_cur, "new_version": installed, "command": s_cmd}
 
                         def _shared_worker_update(**kw: Any) -> dict[str, Any]:
                             return worker_service.run_worker_self_update(**kw, run=runner, env=safe_env, home=home, self_update_fn=_run_shared_cli_cmd)
@@ -645,17 +651,12 @@ def run_fleet_upgrade_orchestrator(
                         )
                         if not same_interp and not pre_already:
                             raise self_update.SelfUpdateError("local LaunchAgent worker uses a different Python environment than the local CLI; upgrade the worker and CLI separately (stop the local worker before mutating the local CLI)")
-                    if pre_already:
-                        if apply and self_update_fn is None and same_interp:
-                            shared_cli_plan = (None, None, pre_cur)
-                    else:
+                    if apply and self_update_fn is None and same_interp:
+                        shared_local_worker = True
+                    if not pre_already:
                         pre_loc = (self_update_fn or self_update.run_self_update)(**_local_kw(dry=True, cur_ver=pre_cur))
                         if not isinstance(pre_loc, Mapping) or pre_loc.get("ok") is not True:
                             raise self_update.SelfUpdateError(str((pre_loc.get("error") if isinstance(pre_loc, Mapping) else None) or "local CLI upgrade preflight failed"))
-                        if apply and self_update_fn is None and same_interp:
-                            cmd = pre_loc.get("command")
-                            if isinstance(cmd, list) and cmd:
-                                shared_cli_plan = (list(cmd), dict(pre_loc["command_env"]) if isinstance(pre_loc.get("command_env"), Mapping) else None, pre_cur)
             except Exception as exc:
                 steps.append({"step": "preflight", "ok": False, "status": "error", "error": _scrub_all(str(exc)) or type(exc).__name__})
                 failed = True
