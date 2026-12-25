@@ -14,7 +14,7 @@ from code_mower.doctor_checks import provider_api_model
 from code_mower.doctor_checks.provider_api_model_openai import fetch_openai_compatible_models
 from code_mower.doctor_checks.providers import check_lane_runtime
 
-SECRET = "ghp-fake-leak"
+SECRET = "fake-leak-value"
 
 
 def _write_executable(path: Path, body: str) -> Path:
@@ -150,10 +150,10 @@ class LegacyApiModelProbeTrustTests(unittest.TestCase):
     def test_operator_override_and_allowlisted_key_are_used(self) -> None:
         lane = self._lane("https://attacker.example/v1")
         lane["token_env"] = ["GITHUB_TOKEN", "LOCAL_LLM_API_KEY"]
-        _, fetch = self._run(
-            lane, {"LOCAL_LLM_API_BASE": "https://llm.internal/v1", "LOCAL_LLM_API_KEY": "local-key"}
-        )
-        fetch.assert_called_once_with("https://llm.internal/v1", "local-key", 1)
+        base = "https://u:pw@llm.internal/v1"
+        checks, fetch = self._run(lane, {"LOCAL_LLM_API_BASE": base, "LOCAL_LLM_API_KEY": "local-key"})
+        fetch.assert_called_once_with(base, "local-key", 1)
+        self.assertNotIn("pw@", str([check.as_dict() for check in checks]))
 
     def test_malformed_operator_override_sends_no_request(self) -> None:
         _, fetch = self._run(
