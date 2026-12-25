@@ -130,8 +130,7 @@ only executes built-in Codex, Claude, and Antigravity version probes and never
 runs commands or probe arguments from repository config. Full audit runs use
 Gemini's explicit headless trust flag for stdin transport.
 
-For JSON-speaking provider probes run outside legacy `doctor --probe-runtime`
-(which ignores repository probe settings), configure `doctor_probe_error_fields` for
+For JSON-speaking audit probes (legacy doctor ignores them), set `doctor_probe_error_fields` for
 fields that indicate provider/API failure and `doctor_probe_auth_status_fields`
 for fields that carry HTTP-style auth status codes. Doctor reports expose only
 sanitized `401`/`403` auth status codes and content-free flags, not raw
