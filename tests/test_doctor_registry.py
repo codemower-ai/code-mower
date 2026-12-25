@@ -1,3 +1,4 @@
+import os
 import subprocess
 import tempfile
 import unittest
@@ -370,17 +371,21 @@ class DoctorRegistryTests(unittest.TestCase):
         self.assertIn("hosted-builders", local_checks["runtime.local_cli"].message)
 
     def test_default_adoption_posture_checks_local_cli_runtime(self) -> None:
-        checks = check_lane_runtime(
-            "codex",
-            {
-                "driver": "local_cli",
-                "provider": "codex",
-                "token_env": ["MISSING_CODEX_TOKEN"],
-                "provider_config": {"command": "definitely-missing-code-mower"},
-            },
-            probe_runtime=True,
-            http_timeout=1,
-        )
+        with tempfile.TemporaryDirectory() as empty_path, mock.patch.dict(
+            "os.environ", {"PATH": empty_path}
+        ):
+            os.environ.pop("CODEX_CLI_PATH", None)
+            checks = check_lane_runtime(
+                "codex",
+                {
+                    "driver": "local_cli",
+                    "provider": "codex",
+                    "token_env": ["MISSING_CODEX_TOKEN"],
+                    "provider_config": {"command": "definitely-missing-code-mower"},
+                },
+                probe_runtime=True,
+                http_timeout=1,
+            )
 
         token_check = next(check for check in checks if check.name == "env.tokens")
         local_cli = next(check for check in checks if check.name == "runtime.local_cli")

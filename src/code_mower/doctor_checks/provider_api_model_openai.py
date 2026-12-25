@@ -7,6 +7,11 @@ import urllib.request
 from typing import Mapping
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        return None
+
+
 def fetch_openai_compatible_models(
     api_base: str,
     api_key: str,
@@ -19,7 +24,8 @@ def fetch_openai_compatible_models(
             "Content-Type": "application/json",
         },
     )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    opener = urllib.request.build_opener(_NoRedirect)
+    with opener.open(request, timeout=timeout) as response:
         payload = json.loads(response.read().decode("utf-8"))
     data = payload.get("data", []) if isinstance(payload, Mapping) else []
     return [

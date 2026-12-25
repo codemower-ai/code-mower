@@ -14,6 +14,11 @@ from .common import (
     STATUS_WARN,
 )
 from .provider_api_model_openai import fetch_openai_compatible_models
+from .provider_probe_trust import (
+    TRUSTED_API_BASE_ENV,
+    trusted_api_base,
+    trusted_api_key,
+)
 from .provider_api_model_profiles import (
     api_model_key,
     local_llm_lane_profiles,
@@ -27,6 +32,7 @@ def check_api_model(
     *,
     probe_runtime: bool,
     http_timeout: int,
+    trusted_inputs_only: bool = False,
 ) -> list[DoctorCheck]:
     checks: list[DoctorCheck] = []
     try:
@@ -82,12 +88,31 @@ def check_api_model(
 
     for profile in profiles:
         runtime = runtime_profile(lane, profile)
-        try:
-            models = fetch_openai_compatible_models(
-                runtime.api_base,
-                api_model_key(lane, profile),
-                http_timeout,
+        api_base: str | None = runtime.api_base
+        api_key = api_model_key(lane, profile)
+        if trusted_inputs_only:
+            api_base = trusted_api_base(profile.api_base)
+            api_key = trusted_api_key(lane, profile.api_key)
+        if api_base is None:
+            checks.append(
+                DoctorCheck(
+                    name="runtime.api_model.probe",
+                    status=STATUS_SKIP,
+                    lane=lane_id,
+                    message=(
+                        f"{runtime.profile_id} probe skipped: api_base from "
+                        "repository config is not a packaged or loopback endpoint"
+                    ),
+                    detail={"profile": runtime.profile_id, "trusted_probe": False},
+                    remediation=(
+                        f"Set {TRUSTED_API_BASE_ENV} to the endpoint you trust, "
+                        "then rerun doctor --probe-runtime."
+                    ),
+                )
             )
+            continue
+        try:
+            models = fetch_openai_compatible_models(api_base, api_key, http_timeout)
         except (OSError, ValueError, urllib.error.URLError, json.JSONDecodeError) as exc:
             checks.append(
                 DoctorCheck(
@@ -97,7 +122,7 @@ def check_api_model(
                     message=f"{runtime.profile_id} probe failed: {exc}",
                     detail={
                         "profile": runtime.profile_id,
-                        "api_base": runtime.api_base,
+                        "api_base": api_base,
                     },
                     remediation=(
                         "Start the local OpenAI-compatible endpoint, fix api_base "

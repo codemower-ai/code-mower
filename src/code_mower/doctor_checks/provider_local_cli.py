@@ -26,6 +26,7 @@ from .provider_local_cli_probe_config import (
     local_cli_probe_env,
     local_cli_probe_timeout,
 )
+from .provider_probe_trust import minimal_probe_env
 from .provider_probe import evaluate_json_probe, local_cli_probe_remediation
 from .privacy import auth_probe_output_detail
 
@@ -84,7 +85,9 @@ def _local_cli_version_detail(
     return sanitized
 
 
-def check_local_cli(lane_id: str, lane: Mapping[str, Any]) -> DoctorCheck:
+def check_local_cli(
+    lane_id: str, lane: Mapping[str, Any], *, detect_version: bool = True
+) -> DoctorCheck:
     provider_config = lane.get("provider_config", {})
     commands = candidate_local_cli_commands(lane)
     reported_commands = _local_cli_reported_commands(lane, commands)
@@ -100,11 +103,12 @@ def check_local_cli(lane_id: str, lane: Mapping[str, Any]) -> DoctorCheck:
     for command in commands:
         resolved = shutil.which(command)
         if resolved:
-            version_detail = _local_cli_version_detail(
-                lane,
-                command,
-                resolved,
-                detect_local_cli_version(resolved),
+            version_detail = (
+                _local_cli_version_detail(
+                    lane, command, resolved, detect_local_cli_version(resolved)
+                )
+                if detect_version
+                else {}
             )
             reported_command = _local_cli_reported_value(lane, command)
             detail.update(
@@ -142,6 +146,7 @@ def check_local_cli_probe(
     *,
     probe_runtime: bool,
     http_timeout: int,
+    minimal_env: bool = False,
 ) -> DoctorCheck:
     if not probe_runtime:
         return DoctorCheck(
@@ -167,7 +172,10 @@ def check_local_cli_probe(
     reported_path = _local_cli_reported_value(lane, resolved)
     probe_args = local_cli_probe_args(lane, command)
     timeout_seconds = local_cli_probe_timeout(lane, http_timeout)
-    child_env, env_detail = local_cli_probe_env(lane)
+    if minimal_env:
+        child_env, env_detail = minimal_probe_env(), {"probe_env": "allowlisted"}
+    else:
+        child_env, env_detail = local_cli_probe_env(lane)
     try:
         completed = subprocess.run(
             [resolved, *probe_args],

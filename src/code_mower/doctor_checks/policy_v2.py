@@ -1,6 +1,5 @@
 """Offline policy spec v2 validation and zero-workflow diagnostics."""
 
-import os
 from pathlib import Path
 import subprocess
 from typing import Any, Mapping, Sequence
@@ -12,28 +11,11 @@ from .common import ACTIONS_COST_SAMPLE_DEFAULT, OBSERVER_ADOPTION_POSTURES
 from .github import check_github_setup
 from .models import STATUS_FAIL, STATUS_PASS, STATUS_WARN, DoctorCheck, DoctorReport
 from .provider_local_cli import check_local_cli, check_local_cli_probe
+from .provider_probe_trust import trusted_cli_spec
 from .runtime import check_github_auth_surface, check_python_runtime, check_ripgrep
 
 _CHECK = "policy.v2_zero_workflow"
-_V2_TRUSTED_CLI_SPECS: Mapping[str, Mapping[str, Any]] = {
-    "codex": {"provider": "codex", "driver": "local_cli", "provider_config": {"command": "codex", "command_env": "CODEX_CLI_PATH", "doctor_probe_args": ["--version"]}},
-    "claude": {"provider": "claude", "driver": "local_cli", "provider_config": {"command": "claude", "command_env": "CLAUDE_CLI_PATH", "doctor_probe_args": ["--version"]}},
-    "antigravity": {"provider": "antigravity", "driver": "local_cli", "provider_config": {"command": "agy", "alternate_commands": ["antigravity"], "command_env": "ANTIGRAVITY_CLI_COMMAND", "doctor_probe_args": ["--version"]}},
-}
-_V2_CLI_ENV_VARS: Mapping[str, tuple[str, ...]] = {"codex": ("CODEX_CLI_PATH",), "claude": ("CLAUDE_CLI_PATH",), "antigravity": ("ANTIGRAVITY_CLI_COMMAND", "ANTIGRAVITY_CLI_PATH")}
-
-
-def _trusted_v2_cli_spec(lane_id: str) -> Mapping[str, Any] | None:
-    base = _V2_TRUSTED_CLI_SPECS.get(lane_id)
-    if base is None:
-        return None
-    cfg = dict(base["provider_config"])
-    for env_name in _V2_CLI_ENV_VARS.get(lane_id, ()):
-        if override := os.environ.get(env_name, "").strip():
-            expanded = os.path.expanduser(override)
-            unexpanded = expanded.startswith("~")
-            return {**base, "provider": "" if unexpanded else base["provider"], "provider_config": {"command": "" if unexpanded else expanded, "doctor_probe_args": cfg["doctor_probe_args"]}}
-    return {**base, "provider_config": cfg}
+_trusted_v2_cli_spec = trusted_cli_spec
 
 
 def _is_git_checkout_root(repo_root: Path) -> bool:

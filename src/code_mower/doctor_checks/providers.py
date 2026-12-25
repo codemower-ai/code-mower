@@ -22,6 +22,7 @@ from .provider_local_cli import (
     check_local_cli,
     check_local_cli_probe,
 )
+from .provider_probe_trust import trusted_legacy_cli_lane
 from .provider_local_audit_setup import check_local_audit_wrapper_setup
 from .provider_probe import (
     evaluate_json_probe,
@@ -168,6 +169,29 @@ def _skip_local_cli_checks(
     ]
 
 
+def _untrusted_local_cli_probe(
+    lane_id: str, lane: Mapping[str, Any], probe_runtime: bool
+) -> DoctorCheck:
+    provider = str(lane.get("provider") or lane_id)
+    return DoctorCheck(
+        name="runtime.local_cli.probe",
+        status=STATUS_SKIP,
+        lane=lane_id,
+        message=(
+            f"{provider} local CLI probe skipped: doctor does not execute commands "
+            "or probe arguments from repository config"
+            if probe_runtime
+            else "local CLI probing skipped; pass --probe-runtime to run a harmless version/help command"
+        ),
+        detail={"provider": provider, "trusted_probe": False},
+        remediation=(
+            f"Run the {provider} CLI's version command yourself to confirm it is installed."
+            if probe_runtime
+            else None
+        ),
+    )
+
+
 def _capability_remediation(brief: Mapping[str, Any]) -> str:
     """Describe the lane's real capability posture from its declared modes.
 
@@ -273,15 +297,21 @@ def check_lane_runtime(
                 repo_root=repo_root,
             )
         )
-        checks.append(check_local_cli(lane_id, lane))
-        checks.append(
-            check_local_cli_probe(
-                lane_id,
-                lane,
-                probe_runtime=probe_runtime,
-                http_timeout=http_timeout,
+        trusted_lane = trusted_legacy_cli_lane(lane)
+        if trusted_lane is None:
+            checks.append(check_local_cli(lane_id, lane, detect_version=False))
+            checks.append(_untrusted_local_cli_probe(lane_id, lane, probe_runtime))
+        else:
+            checks.append(check_local_cli(lane_id, trusted_lane))
+            checks.append(
+                check_local_cli_probe(
+                    lane_id,
+                    trusted_lane,
+                    probe_runtime=probe_runtime,
+                    http_timeout=http_timeout,
+                    minimal_env=True,
+                )
             )
-        )
     elif driver == "api_model":
         checks.extend(
             check_api_model(
@@ -289,6 +319,7 @@ def check_lane_runtime(
                 lane,
                 probe_runtime=probe_runtime,
                 http_timeout=http_timeout,
+                trusted_inputs_only=True,
             )
         )
     elif driver in {"manual", "hosted_bridge", "saas_event"}:

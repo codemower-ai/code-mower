@@ -7,6 +7,8 @@ later entries are regular releases.
 
 ## Unreleased
 
+- Security: legacy `code-mower.yml` `doctor --probe-runtime` no longer executes repository-supplied local CLI commands or probe arguments, probes built-in CLIs with an allowlisted environment, and only sends allowlisted API keys to packaged, loopback, or `LOCAL_LLM_API_BASE` endpoints without following redirects.
+
 ## 3.2.0 — Threat-Model-Aware Audits, PR Stewarding Loop, Effort-Tiered Routing, and Fleet Upgrades
 
 Code Mower 3.2.0 adds default-branch `docs/SECURITY.md` threat-model injection

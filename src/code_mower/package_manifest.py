@@ -366,6 +366,11 @@ PACKAGE_FILES = (
         "core",
     ),
     (
+        "src/code_mower/doctor_checks/provider_probe_trust.py",
+        "src/code_mower/doctor_checks/provider_probe_trust.py",
+        "core",
+    ),
+    (
         "src/code_mower/doctor_checks/provider_local_audit_setup.py",
         "src/code_mower/doctor_checks/provider_local_audit_setup.py",
         "core",
