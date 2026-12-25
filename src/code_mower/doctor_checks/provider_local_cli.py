@@ -161,7 +161,7 @@ def check_local_cli_probe(
             lane=lane_id,
             message="local CLI probing skipped; pass --probe-runtime to run a harmless version/help command",
         )
-    resolved_pair = next(((c, r) for c in candidate_local_cli_commands(lane) if (r := shutil.which(c, path=minimal_probe_env(checkout_root)["PATH"])) and not checkout_local(r, checkout_root)), None)
+    resolved_pair = next(((c, r) for c in candidate_local_cli_commands(lane) if (r := shutil.which(c, path=minimal_probe_env(checkout_root)["PATH"] if minimal_env else None)) and not checkout_local(r, checkout_root)), None)
     if resolved_pair is None:
         command = local_cli_command(lane)
         reported_command = _local_cli_reported_value(lane, command)
