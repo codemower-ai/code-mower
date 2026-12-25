@@ -20,7 +20,6 @@ from .common import (
 from .provider_local_cli_commands import (
     candidate_local_cli_commands,
     local_cli_command,
-    resolved_local_cli_command,
 )
 from .provider_local_cli_probe_config import (
     local_cli_probe_args,
@@ -162,9 +161,7 @@ def check_local_cli_probe(
             lane=lane_id,
             message="local CLI probing skipped; pass --probe-runtime to run a harmless version/help command",
         )
-    resolved_pair = resolved_local_cli_command(lane)
-    if resolved_pair and checkout_local(resolved_pair[1], checkout_root):
-        resolved_pair = None
+    resolved_pair = next(((c, r) for c in candidate_local_cli_commands(lane) if (r := shutil.which(c)) and not checkout_local(r, checkout_root)), None)
     if resolved_pair is None:
         command = local_cli_command(lane)
         reported_command = _local_cli_reported_value(lane, command)

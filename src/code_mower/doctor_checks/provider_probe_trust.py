@@ -26,18 +26,12 @@ _TRUSTED_CLI_SPECS: Mapping[str, Mapping[str, Any]] = {
     "antigravity": {"provider": "antigravity", "driver": "local_cli", "provider_config": {"command": "agy", "alternate_commands": ["antigravity"], "command_env": "ANTIGRAVITY_CLI_COMMAND", "doctor_probe_args": ["--version"]}},
 }
 _CLI_ENV_VARS: Mapping[str, tuple[str, ...]] = {"codex": ("CODEX_CLI_PATH",), "claude": ("CLAUDE_CLI_PATH",), "antigravity": ("ANTIGRAVITY_CLI_COMMAND", "ANTIGRAVITY_CLI_PATH")}
-PROBE_ENV_ALLOWLIST = frozenset({
-    "PATH", "HOME", "USER", "LOGNAME", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "TERM",
-    "TMPDIR", "TMP", "TEMP", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
-    "SYSTEMROOT", "COMSPEC", "PATHEXT", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
-    "CODEX_HOME", "CLAUDE_CONFIG_DIR",
-})
+PROBE_ENV_ALLOWLIST = frozenset({"PATH", "HOME", "USER", "LOGNAME", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR", "TMP", "TEMP", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+                                 "SYSTEMROOT", "COMSPEC", "PATHEXT", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "CODEX_HOME", "CLAUDE_CONFIG_DIR"})
 TRUSTED_API_BASE_ENV = "LOCAL_LLM_API_BASE"
 TRUSTED_API_KEY_ENV_NAMES = frozenset({"LOCAL_LLM_API_KEY"})
 TRUSTED_MODEL_ENV_NAMES = ("LOCAL_LLM_MODEL", "CODE_MOWER_LOCAL_LLM_MODEL")
-_PACKAGED_DISCOVERY_KEYS = (
-    "command", "alternate_commands", "command_env", "local_cli_path_basename_only",
-)
+_PACKAGED_DISCOVERY_KEYS = ("command", "alternate_commands", "command_env", "local_cli_path_basename_only")
 
 
 def trusted_cli_spec(spec_id: str) -> Mapping[str, Any] | None:
