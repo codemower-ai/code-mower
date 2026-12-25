@@ -296,6 +296,16 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             self.assertEqual((rep_rem["ok"], rep_rem["status"], order), (True, "upgraded", ["cloud_gate", "local_cli", "drain", "worker_update:mac-mini.local", "resume", "doctor:mac-mini.local"]))
             rendered = json.dumps(rep_rem) + upgrade_fleet.render_fleet_upgrade_text(rep_rem)
             self.assertTrue(SECRET_TOKEN not in rendered and DRAIN_TOKEN not in rendered)
+            # Already-current healthy online remote worker skips drain/update/resume and reports up_to_date; re-verifies after local CLI install if worker drifted.
+            cur_w_rep = upgrade_fleet.run_fleet_upgrade(
+                **{**common_kw, "skip_local": True, "worker_status_fn": lambda **_kw: {**w_st(), "version": "3.2.0"}, "status_fn": lambda *_a, **_kw: _wsnap([_wrow("mac-1", "3.2.0", 200.0)]), "drain_fn": lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not drain already-current worker")), "worker_update_fn": lambda **_kw: (_ for _ in ()).throw(AssertionError("must not update already-current worker")), "resume_fn": lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not resume already-current worker"))},
+            )
+            self.assertEqual((cur_w_rep["ok"], cur_w_rep["status"], next(s for s in cur_w_rep["steps"] if s["step"] == "worker")["status"]), (True, "up_to_date", "up_to_date"))
+            drift_calls = [0]
+            drift_w_rep = upgrade_fleet.run_fleet_upgrade(
+                **{**common_kw, "skip_cloud_gate": True, "skip_doctor": True, "self_update_fn": lambda **kw: {"ok": True, "status": "dry_run"} if kw.get("dry_run") else {"ok": True, "status": "updated", "new_version": "3.2.0"}, "worker_status_fn": lambda **_kw: (drift_calls.__setitem__(0, drift_calls[0] + 1), {**w_st(), "version": "3.2.0" if drift_calls[0] == 1 else "3.1.0"})[1], "status_fn": lambda *_a, **_kw: _wsnap([_wrow("mac-1", "3.2.0" if drift_calls[0] == 1 else "3.1.0", 200.0)]), "drain_fn": lambda *_a, **_kw: (_ for _ in ()).throw(worker_drain.WorkerDrainError("recheck triggered drain"))},
+            )
+            self.assertEqual((drift_w_rep["ok"], drift_calls[0] >= 2, "recheck triggered drain" in next(s for s in drift_w_rep["steps"] if s["step"] == "worker")["error"]), (False, True, True))
 
             # Implicit upgrade probes live on-disk CLI BEFORE draining or running pip: refuses downgrade when disk > target, and passes current_version=disk when disk < target.
             w_called, seen_su = [], []

@@ -510,18 +510,53 @@ def run_fleet_upgrade_orchestrator(
         norm_v = doctor_fleet._norm_ver(raw_v) if isinstance(raw_v, str) else None
         return norm_v is not None and self_update._parse_version(norm_v) == self_update._parse_version(valid_ver)
 
-    if not failed and not skip_worker and apply:
+    def _probe_worker_current() -> tuple[bool, str | None]:
+        pre_dl = float(monotonic()) + valid_drain_timeout
+        host_st: dict[str, Any] = {}
+        cp_st: dict[str, Any] = {}
+
+        def _pre_status(url: str, tok: str, **kw: Any) -> dict[str, Any]:
+            if status_fn is None:
+                rem_s = pre_dl - float(monotonic())
+                if rem_s <= 0:
+                    raise worker_drain.WorkerDrainError("deadline exceeded before control-plane status check")
+                res = worker_drain.fetch_worker_status(url, tok, **kw, timeout_seconds=min(worker_drain.DEFAULT_REQUEST_TIMEOUT_SECONDS, rem_s), _deadline=pre_dl, _monotonic=monotonic)
+            else:
+                res = status_fn(url, tok, **kw)
+            if isinstance(res, Mapping):
+                cp_st.clear()
+                cp_st.update(res)
+            return res
+
         try:
-            _, pre_err = worker_upgrade.preflight_worker_host(
+            pre_wid, pre_err = worker_upgrade.preflight_worker_host(
                 ssh_host=target.ssh_host, cp_url=conn.worker_cp_url or "", token=conn.worker_token or "", worker_id=wid,
                 target_version=valid_ver, explicit_version=explicit_ver, allow_insecure_localhost=allow_insecure_localhost,
-                check_control_plane=True, env_token=eff_env_token, worker_status_fn=worker_status_fn, status_fn=status_fn,
-                run=runner, env=safe_env, home=home, deadline=float(monotonic()) + valid_drain_timeout, monotonic=monotonic,
+                check_control_plane=True, env_token=eff_env_token, worker_status_fn=worker_status_fn, status_fn=_pre_status,
+                on_host_status=host_st.update, run=runner, env=safe_env, home=home, deadline=pre_dl, monotonic=monotonic,
             )
         except Exception as exc:
-            pre_err = _scrub_all(str(exc)) or type(exc).__name__
+            return False, _scrub_all(str(exc)) or type(exc).__name__
         if pre_err is not None:
-            steps.append({"step": "preflight", "ok": False, "status": "error", "error": _scrub_all(pre_err)})
+            return False, _scrub_all(pre_err)
+        if pre_wid is None:
+            return False, None
+        parsed_cp = worker_drain._parse_status_snapshot(cp_st)
+        cp_rows = [w for w in (cp_st.get("workers") or ()) if isinstance(w, Mapping) and w.get("worker_id") == pre_wid]
+        is_cur = (
+            host_st.get("ok") is True and host_st.get("healthy") is True and host_st.get("running") is True
+            and worker_upgrade._ver_matches(host_st, valid_ver)
+            and parsed_cp is not None and not parsed_cp[0] and not parsed_cp[3]
+            and len(cp_rows) == 1 and worker_upgrade._is_online_row(cp_rows[0])
+            and worker_upgrade._ver_matches(cp_rows[0], valid_ver) and pre_wid in worker_upgrade._heartbeat_map(cp_st)
+        )
+        return is_cur, None
+
+    worker_already_current = False
+    if not failed and not skip_worker and apply:
+        worker_already_current, pre_err = _probe_worker_current()
+        if pre_err is not None:
+            steps.append({"step": "preflight", "ok": False, "status": "error", "error": pre_err})
             failed = True
 
     if skip_local:
@@ -580,19 +615,29 @@ def run_fleet_upgrade_orchestrator(
     elif not apply:
         steps.append({"step": "worker", "ok": True, "status": "planned", "host": safe_host, "worker_id": wid, "control_plane_url": safe_cp_url, "actions": ["drain", "self-update", "resume", "verify-convergence"]})
     else:
-        try:
-            w_res = worker_upgrade.upgrade_worker_safely(
-                cp_url=conn.worker_cp_url or "", token=conn.worker_token or "", target_version=valid_ver,
-                explicit_version=explicit_ver, ssh_host=target.ssh_host, worker_id=wid, drain_timeout=valid_drain_timeout,
-                settle_timeout=valid_settle_timeout, allow_insecure_localhost=allow_insecure_localhost,
-                env_token=eff_env_token, worker_status_fn=worker_status_fn, worker_update_fn=worker_update_fn,
-                drain_fn=drain_fn, resume_fn=resume_fn, status_fn=status_fn, run=runner, env=safe_env,
-                home=home, sleep=sleep, monotonic=monotonic,
-            )
-        except Exception as exc:
-            w_res = {"step": "worker", "ok": False, "status": "error", "host": safe_host, "worker_id": wid, "control_plane_url": safe_cp_url, "error": _scrub_all(str(exc)) or type(exc).__name__}
-        steps.append(w_res)
-        failed = not w_res["ok"]
+        local_mutated = any(s.get("step") == "local_cli" and s.get("status") not in {"up_to_date", "skipped", "planned"} for s in steps)
+        recheck_err: str | None = None
+        if worker_already_current and local_mutated:
+            worker_already_current, recheck_err = _probe_worker_current()
+        if recheck_err is not None:
+            steps.append({"step": "worker", "ok": False, "status": "error", "host": safe_host, "worker_id": wid, "control_plane_url": safe_cp_url, "error": recheck_err})
+            failed = True
+        elif worker_already_current:
+            steps.append({"step": "worker", "ok": True, "status": "up_to_date", "host": safe_host, "worker_id": wid, "control_plane_url": safe_cp_url, "version": valid_ver})
+        else:
+            try:
+                w_res = worker_upgrade.upgrade_worker_safely(
+                    cp_url=conn.worker_cp_url or "", token=conn.worker_token or "", target_version=valid_ver,
+                    explicit_version=explicit_ver, ssh_host=target.ssh_host, worker_id=wid, drain_timeout=valid_drain_timeout,
+                    settle_timeout=valid_settle_timeout, allow_insecure_localhost=allow_insecure_localhost,
+                    env_token=eff_env_token, worker_status_fn=worker_status_fn, worker_update_fn=worker_update_fn,
+                    drain_fn=drain_fn, resume_fn=resume_fn, status_fn=status_fn, run=runner, env=safe_env,
+                    home=home, sleep=sleep, monotonic=monotonic,
+                )
+            except Exception as exc:
+                w_res = {"step": "worker", "ok": False, "status": "error", "host": safe_host, "worker_id": wid, "control_plane_url": safe_cp_url, "error": _scrub_all(str(exc)) or type(exc).__name__}
+            steps.append(w_res)
+            failed = not w_res["ok"]
 
     has_doc_host = not skip_worker
     doc_worker_host = target.host_label if has_doc_host else None
@@ -642,17 +687,11 @@ def run_fleet_upgrade_orchestrator(
             failed = True
 
     mut_steps = [s for s in steps if s.get("step") in {"local_cli", "worker"} and s.get("status") != "skipped"]
-
-    def _step_mutated(s: Mapping[str, Any]) -> bool:
-        if s.get("step") == "worker" and isinstance(su := s.get("self_update"), Mapping):
-            return su.get("status") not in {"up_to_date", "skipped", "planned"}
-        return s.get("status") not in {"up_to_date", "skipped", "planned"}
-
     if failed:
         top_status = "error"
     elif not apply:
         top_status = "planned"
-    elif any(_step_mutated(s) for s in mut_steps):
+    elif any(s.get("status") not in {"up_to_date", "skipped", "planned"} for s in mut_steps):
         top_status = "upgraded"
     elif mut_steps:
         top_status = "up_to_date"
