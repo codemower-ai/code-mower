@@ -1,7 +1,10 @@
 """Offline unit tests for `code_mower.upgrade_fleet` connection and readiness helpers."""
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import http.client
+import io
 import json
 import os
 import subprocess
@@ -15,14 +18,24 @@ from unittest import mock
 if str(p := Path(__file__).resolve().parents[1] / "src") not in sys.path:
     sys.path.insert(0, str(p))
 
-from code_mower import __version__, doctor_fleet, runners, upgrade_fleet, worker, worker_service  # noqa: E402
+from code_mower import __version__, doctor_fleet, runners, self_update, upgrade, upgrade_fleet, worker, worker_drain, worker_service  # noqa: E402
 
 SECRET_TOKEN = "worker-cred-val"
+DRAIN_TOKEN = "drain-cas-tok-" + ("8" * 16)
+DRAIN_ID = hashlib.sha256(DRAIN_TOKEN.encode("ascii")).hexdigest()[:16]
 GATE_URL = "https://gate.example.com"
 
 
 def _readyz(ver: str = "3.2.0", status: str = "ok", **extra: object) -> bytes:
     return json.dumps({"schema": doctor_fleet.CLOUD_GATE_HEALTH_SCHEMA, "status": status, "version": ver, **extra}).encode("utf-8")
+
+
+def _wrow(wid: str = "mac-1", ver: str = "3.1.0", seen: float = 100.0, *, draining: bool = False) -> dict[str, Any]:
+    return {"worker_id": wid, "status": "online", "stale": False, "version": ver, "last_seen_at": seen, "in_flight_jobs": 0, "active_jobs": 0, "draining": draining, "drained": draining}
+
+
+def _wsnap(workers: list[dict[str, Any]], *, draining: list[dict[str, Any]] | None = None, g: bool = False) -> dict[str, Any]:
+    return {"schema": worker_drain.WORKER_STATUS_SCHEMA, "ok": True, "draining": g, "global_draining": g, "drained": g, "in_flight_jobs": 0, "online_workers": len(workers), "draining_workers": list(draining or ()), "workers": workers}
 
 
 class UpgradeFleetHelpersTests(unittest.TestCase):
@@ -227,6 +240,130 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
                 "steps": [{"step": "worker", "status": "error", "error": "boom\x1b[31m\nraw", "drain_retained": True, "drain_uncertain": True, "resume_error": "500\x1b[0m failed", "remediation": "resume\nnow"}],
             })
             self.assertEqual(("\x1b" in txt, "worker drain retained" in txt, "worker drain state uncertain" in txt, "resume_error: 500 failed" in txt, "remediation: resume now" in txt), (False, True, True, True, True))
+
+    def test_orchestrator_flow_and_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            cfg = home / "fleet.json"
+            cfg.write_text(json.dumps({"repos": [], "cloud_gate_url": GATE_URL, "worker_host": "mac-mini.local"}), encoding="utf-8")
+            bound_env = {"HOME": str(home), worker.CONTROL_PLANE_URL_ENV_KEY: GATE_URL, worker.WORKER_TOKEN_ENV_KEY: SECRET_TOKEN}
+            no_local_worker = lambda argv, **_kw: subprocess.CompletedProcess(argv, 113, "", "Could not find service")  # noqa: E731
+
+            dr_rem = upgrade_fleet.run_fleet_upgrade(apply=False, version="3.2.0", fleet_config=cfg, fetch_version=lambda: "3.2.0", self_update_fn=lambda **_kw: {"ok": True, "status": "dry_run"}, run=no_local_worker, env={"HOME": str(home)}, home=home)
+            self.assertEqual([s["step"] for s in dr_rem["steps"]], ["cloud_gate", "local_cli", "worker", "doctor"])
+            # In-process local worker upgrades fail closed (both explicit "local" and unset worker_host without --skip-worker).
+            cfg_no_host = home / "no-host.json"
+            cfg_no_host.write_text(json.dumps({"repos": [], "cloud_gate_url": GATE_URL}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "in-process local worker upgrades are unsupported"):
+                upgrade_fleet.run_fleet_upgrade(apply=False, version="3.2.0", fleet_config=cfg, worker_host="local", fetch_version=lambda: "3.2.0", env={"HOME": str(home)}, home=home)
+            with self.assertRaisesRegex(ValueError, "in-process local worker upgrades are unsupported"):
+                upgrade_fleet.run_fleet_upgrade(apply=False, version="3.2.0", fleet_config=cfg_no_host, fetch_version=lambda: "3.2.0", env={"HOME": str(home)}, home=home)
+            with self.assertRaisesRegex(ValueError, "does not match requested version 9.9.9"):
+                upgrade_fleet.run_fleet_upgrade(apply=False, version="9.9.9", fleet_config=cfg, fetch_version=lambda: "3.2.0", env={"HOME": str(home)}, home=home)
+            # Dry-run with self_update_fn=None probes on-disk CLI without locking venv and returns up_to_date without calling run_self_update.
+            with mock.patch.object(self_update, "_cli_venv_root", return_value=home / "venv"), mock.patch.object(runners, "_venv_upgrade_lock", side_effect=AssertionError("dry-run must not lock venv")), mock.patch.object(self_update, "_verify_installed_version", return_value="3.2.0"), mock.patch.object(self_update, "run_self_update", side_effect=AssertionError("must not call run_self_update when dry-run sees on-disk up_to_date")):
+                dr_noop = upgrade_fleet.run_fleet_upgrade(apply=False, version="3.2.0", fleet_config=cfg, fetch_version=lambda: "3.2.0", run=no_local_worker, env={"HOME": str(home)}, home=home)
+            self.assertEqual(next(s for s in dr_noop["steps"] if s["step"] == "local_cli")["status"], "up_to_date")
+
+            order: list[str] = []
+            seen_reason, polls, now = [""], [0], [0.0]
+
+            def _mk_status(tag: str) -> Any:
+                def _status(*_a: Any, **_kw: Any) -> dict[str, Any]:
+                    polls[0] += 1
+                    d_mk = [{"worker_id": "*", "reason": seen_reason[0], "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": DRAIN_ID}]
+                    if "drain" not in order:
+                        return _wsnap([_wrow("mac-1", "3.1.0", 95.0)])
+                    if tag not in order:
+                        return _wsnap([_wrow("mac-1", "3.1.0", 98.0 + polls[0] * 2.0, draining=True)], draining=d_mk, g=True)
+                    if "resume" not in order:
+                        return _wsnap([_wrow("mac-1", "3.2.0", 120.0 + polls[0] * 2.0, draining=True)], draining=d_mk, g=True)
+                    return _wsnap([_wrow("mac-1", "3.2.0", 160.0 + polls[0] * 5.0)])
+                return _status
+
+            w_st = lambda **_kw: {"ok": True, "healthy": True, "running": True, "version": "3.1.0", "worker_id": "mac-1", "daemon_python": sys.executable, "control_plane_url": GATE_URL, "control_plane_auth_ready": True, "control_plane_checked": True, "control_plane_ok": True, "control_plane": {"ok": True, "worker_status": {"ok": True, "worker_online": True}}}  # noqa: E731
+            w_upd = lambda **kw: (order.append(f"worker_update:{kw['host'] or 'local'}"), {"ok": True, "status": "updated", "host": kw["host"] or "local", "before_version": "3.1.0", "after_version": "3.2.0", "restart": {"ok": True, "restarted": True}, "service": {"ok": True, "healthy": True, "running": True, "version": "3.2.0", "worker_id": "mac-1", "control_plane_url": GATE_URL, "control_plane_auth_ready": True}})[1]  # noqa: E731
+            common_kw: dict[str, Any] = {
+                "apply": True, "version": "3.2.0", "fleet_config": cfg, "fetch_version": lambda: "3.2.0", "env": bound_env, "home": home, "run": no_local_worker,
+                "http_get": lambda *_a: (order.append("cloud_gate"), (200, _readyz("3.2.0"), None))[1],
+                "worker_status_fn": w_st, "worker_update_fn": w_upd,
+                "drain_fn": lambda *_a, **kw: (order.append("drain"), seen_reason.__setitem__(0, kw["reason"]), {"ok": True, "worker_id": "*", "draining": True, "drained": True, "in_flight_jobs": 0, "reason": kw["reason"], "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": DRAIN_ID, "drain_token": DRAIN_TOKEN})[2],
+                "resume_fn": lambda *_a, **_kw: (order.append("resume"), {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0})[1],
+                "doctor_fn": lambda **kw: (order.append(f"doctor:{kw['worker_host']}"), doctor_fleet.FleetReport("3.2.0", None, (), (), 5))[1],
+                "sleep": lambda s: now.__setitem__(0, now[0] + s), "monotonic": lambda: now[0],
+            }
+            rep_rem = upgrade_fleet.run_fleet_upgrade(**common_kw, self_update_fn=lambda **kw: {"ok": True, "status": "dry_run"} if kw.get("dry_run") else (order.append("local_cli"), {"ok": True, "status": "updated", "new_version": kw["version"]})[1], status_fn=_mk_status("worker_update:mac-mini.local"))
+            self.assertEqual((rep_rem["ok"], rep_rem["status"], order), (True, "upgraded", ["cloud_gate", "local_cli", "drain", "worker_update:mac-mini.local", "resume", "doctor:mac-mini.local"]))
+            rendered = json.dumps(rep_rem) + upgrade_fleet.render_fleet_upgrade_text(rep_rem)
+            self.assertTrue(SECRET_TOKEN not in rendered and DRAIN_TOKEN not in rendered)
+            # Already-current healthy online remote worker skips drain/update/resume and reports up_to_date; re-verifies after local CLI install if worker drifted.
+            cur_w_rep = upgrade_fleet.run_fleet_upgrade(**{**common_kw, "skip_local": True, "worker_status_fn": lambda **_kw: {**w_st(), "version": "3.2.0"}, "status_fn": lambda *_a, **_kw: _wsnap([_wrow("mac-1", "3.2.0", 200.0)]), "drain_fn": lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not drain already-current worker")), "worker_update_fn": lambda **_kw: (_ for _ in ()).throw(AssertionError("must not update already-current worker")), "resume_fn": lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not resume already-current worker"))})
+            self.assertEqual((cur_w_rep["ok"], cur_w_rep["status"], next(s for s in cur_w_rep["steps"] if s["step"] == "worker")["status"]), (True, "up_to_date", "up_to_date"))
+            drift_calls = [0]
+            drift_w_rep = upgrade_fleet.run_fleet_upgrade(**{**common_kw, "skip_cloud_gate": True, "skip_doctor": True, "self_update_fn": lambda **kw: {"ok": True, "status": "dry_run"} if kw.get("dry_run") else {"ok": True, "status": "updated", "new_version": "3.2.0"}, "worker_status_fn": lambda **_kw: (drift_calls.__setitem__(0, drift_calls[0] + 1), {**w_st(), "version": "3.2.0" if drift_calls[0] == 1 else "3.1.0"})[1], "status_fn": lambda *_a, **_kw: _wsnap([_wrow("mac-1", "3.2.0" if drift_calls[0] == 1 else "3.1.0", 200.0)]), "drain_fn": lambda *_a, **_kw: (_ for _ in ()).throw(worker_drain.WorkerDrainError("recheck triggered drain"))})
+            self.assertEqual((drift_w_rep["ok"], drift_calls[0] >= 2, "recheck triggered drain" in next(s for s in drift_w_rep["steps"] if s["step"] == "worker")["error"]), (False, True, True))
+            # Implicit upgrade probes live on-disk CLI BEFORE draining or running pip: refuses downgrade when disk > target, revalidates PyPI before local worker check, and passes current_version=disk.
+            w_called, seen_su, cli_ord = [], [], []
+            with mock.patch.object(self_update, "_cli_venv_root", return_value=None), mock.patch.object(self_update, "_verify_installed_version", return_value="100.0.0"), mock.patch.object(self_update, "run_self_update", side_effect=AssertionError("must block implicit downgrade before run_self_update")):
+                block_dg = upgrade_fleet.run_fleet_upgrade(**{**common_kw, "version": None, "fetch_version": lambda: "99.0.0", "http_get": lambda *_a: (200, _readyz("99.0.0"), None), "drain_fn": lambda *_a, **_kw: w_called.append(True)}, status_fn=_mk_status("worker_update:mac-mini.local"))
+            self.assertEqual((block_dg["ok"], w_called, "ahead of target 99.0.0" in next(s for s in block_dg["steps"] if s["step"] == "local_cli")["error"]), (False, [], True))
+            with mock.patch.object(self_update, "_cli_venv_root", return_value=None), mock.patch.object(self_update, "_verify_installed_version", return_value="3.1.0"), mock.patch.object(self_update, "run_self_update", side_effect=lambda **kw: (cli_ord.append("install"), seen_su.append((kw["version"], kw.get("current_version"), worker.WORKER_TOKEN_ENV_KEY in kw["env"], callable(kw.get("pre_install_check")))), {"ok": True, "status": "updated", "new_version": "99.0.0"})[2]):
+                stale_rep = upgrade_fleet.run_fleet_upgrade(apply=True, fleet_config=cfg, worker_host="local", skip_cloud_gate=True, skip_worker=True, skip_doctor=True, fetch_version=lambda: (cli_ord.append("fetch"), "99.0.0")[1], worker_status_fn=lambda **_kw: (cli_ord.append("worker_check"), {"ok": True, "loaded": False, "running": False, "issues": []})[1], run=no_local_worker, env=bound_env, home=home)
+            self.assertEqual((stale_rep["ok"], seen_su, cli_ord), (True, [(None, "3.1.0", False, True)], ["fetch", "fetch", "worker_check", "install"]))
+            # Real run_self_update invokes pre_install_check inside _venv_upgrade_lock before running installer, aborting if local worker started while waiting for lock.
+            lock_ev, w_hits = [], [0]
+            @contextlib.contextmanager
+            def _track_lock(_vp: Path, **_kw: Any) -> Any:
+                lock_ev.append("lock_enter")
+                try:
+                    yield
+                finally:
+                    lock_ev.append("lock_exit")
+            pip_info = self_update.InstallInfo(method="pip", executable=sys.executable, reason="venv")
+            with mock.patch.object(self_update, "detect_installation", return_value=pip_info), mock.patch.object(self_update, "_cli_venv_root", return_value=home / "venv"), mock.patch.object(runners, "_venv_upgrade_lock", side_effect=_track_lock), mock.patch.object(self_update, "_verify_installed_version", return_value="3.1.0"):
+                lk_rep = upgrade_fleet.run_fleet_upgrade(apply=True, version="3.2.0", fleet_config=cfg, worker_host="local", skip_cloud_gate=True, skip_worker=True, skip_doctor=True, fetch_version=lambda: "3.2.0", worker_status_fn=lambda **_kw: (w_hits.__setitem__(0, w_hits[0] + 1), lock_ev.append(f"worker_check:{w_hits[0]}"), {"ok": True, "loaded": w_hits[0] >= 2, "running": w_hits[0] >= 2, "issues": []})[2], run=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not invoke installer when worker active under lock")), env=bound_env, home=home)
+            self.assertEqual((lk_rep["ok"], "loaded/running" in next(s for s in lk_rep["steps"] if s["step"] == "local_cli")["error"], lock_ev), (False, True, ["lock_enter", "lock_exit", "worker_check:1", "lock_enter", "worker_check:2", "lock_exit"]))
+            # Revalidates live PyPI availability right before installing CLI and after worker drain (resuming worker cleanly if yanked mid-drain).
+            with mock.patch.object(self_update, "_cli_venv_root", return_value=None), mock.patch.object(self_update, "_verify_installed_version", return_value="3.1.0"), mock.patch.object(self_update, "fetch_pypi_version", side_effect=["3.2.0", self_update.SelfUpdateError("version 3.2.0 has no downloadable non-yanked files on PyPI")]), mock.patch.object(self_update, "run_self_update", side_effect=AssertionError("must not install yanked release")):
+                yanked_rep = upgrade_fleet.run_fleet_upgrade(apply=True, version="3.2.0", fleet_config=cfg, skip_cloud_gate=True, skip_worker=True, skip_doctor=True, run=no_local_worker, env=bound_env, home=home)
+            self.assertEqual((yanked_rep["ok"], "non-yanked" in next(s for s in yanked_rep["steps"] if s["step"] == "local_cli")["error"]), (False, True))
+            order.clear()
+            polls[0], now[0] = 0, 0.0
+            with mock.patch.object(self_update, "fetch_pypi_version", side_effect=["3.2.0", "3.2.0", self_update.SelfUpdateError("version 3.2.0 has no downloadable non-yanked files on PyPI")]):
+                w_yank = upgrade_fleet.run_fleet_upgrade(**{**common_kw, "fetch_version": None, "skip_cloud_gate": True, "skip_local": True, "skip_doctor": True, "worker_update_fn": lambda **_kw: (_ for _ in ()).throw(AssertionError("must not update worker with yanked release"))}, status_fn=_mk_status("worker_update:mac-mini.local"))
+            self.assertEqual((w_yank["ok"], order, "non-yanked" in next(s for s in w_yank["steps"] if s["step"] == "worker")["error"]), (False, ["drain", "resume"], True))
+
+            # Active local worker under --skip-worker allows up_to_date no-op, but blocks actual mutation in BOTH dry-run and apply.
+            active_ok = upgrade_fleet.run_fleet_upgrade(apply=True, version="3.2.0", fleet_config=cfg, worker_host="local", skip_cloud_gate=True, skip_worker=True, skip_doctor=True, fetch_version=lambda: "3.2.0", worker_status_fn=lambda **_kw: {"loaded": True, "running": True}, self_update_fn=lambda **kw: {"ok": True, "status": "up_to_date", "new_version": "3.2.0"} if kw.get("dry_run") else (_ for _ in ()).throw(AssertionError("must not mutate")), env=bound_env, home=home)
+            self.assertEqual((active_ok["ok"], active_ok["status"]), (True, "up_to_date"))
+            for is_apply in (False, True):
+                active_rep = upgrade_fleet.run_fleet_upgrade(apply=is_apply, version="3.2.0", fleet_config=cfg, worker_host="local", skip_cloud_gate=True, skip_worker=True, skip_doctor=True, fetch_version=lambda: "3.2.0", worker_status_fn=lambda **_kw: {"loaded": True, "running": True}, self_update_fn=lambda **kw: {"ok": True, "status": "dry_run"} if kw.get("dry_run") else (_ for _ in ()).throw(AssertionError("must not mutate")), env=bound_env, home=home)
+                self.assertEqual((active_rep["ok"], "loaded/running" in next(s for s in active_rep["steps"] if s["step"] == "local_cli")["error"]), (False, True))
+            fail_chk = doctor_fleet.DoctorCheck("fleet.worker_version", doctor_fleet.STATUS_FAIL, f"stale\x1b[31m\n{SECRET_TOKEN}", remediation="re-run")
+            seen_doc: list[tuple[str | None, str | None, bool]] = []
+            doc_rep = upgrade_fleet.run_fleet_upgrade(apply=True, fleet_config=cfg, skip_cloud_gate=True, skip_worker=True, fetch_version=lambda: "99.0.0", self_update_fn=lambda **_kw: {"ok": True, "status": "updated", "new_version": "99.0.0"}, doctor_fn=lambda **kw: (seen_doc.append((kw["cloud_gate_url"], kw["worker_host"], kw["skip_worker"])), doctor_fleet.FleetReport("99.0.0", None, (), (fail_chk,), 5))[1], run=no_local_worker, env=bound_env, home=home)
+            self.assertEqual((doc_rep["ok"], seen_doc, SECRET_TOKEN in json.dumps(doc_rep), "\x1b" in next(s for s in doc_rep["steps"] if s["step"] == "doctor")["failed_checks"][0]["message"]), (False, [("", None, True)], False, False))
+            # Failed or None local preview aborts apply without mutating; doctor target_version mismatch fails closed.
+            for bad_prev, exp_err in (({"ok": False, "error": "editable install"}, "editable install"), (None, "returned no result")):
+                prev_fail = upgrade_fleet.run_fleet_upgrade(apply=True, version="3.2.0", fleet_config=cfg, skip_cloud_gate=True, skip_worker=True, skip_doctor=True, fetch_version=lambda: "3.2.0", self_update_fn=lambda _p=bad_prev, **kw: _p if kw.get("dry_run") else (_ for _ in ()).throw(AssertionError("must not apply after failed preview")), run=no_local_worker, env={"HOME": str(home)}, home=home)
+                self.assertEqual((prev_fail["ok"], exp_err in next(s for s in prev_fail["steps"] if s["step"] == "local_cli")["error"]), (False, True))
+            doc_mm = upgrade_fleet.run_fleet_upgrade(apply=True, version="3.2.0", fleet_config=cfg, skip_cloud_gate=True, skip_worker=True, skip_local=True, doctor_fn=lambda **_kw: doctor_fleet.FleetReport("3.1.0", None, (), (), 5), env={"HOME": str(home)}, home=home)
+            self.assertEqual((doc_mm["ok"], "verified target 3.1.0" in next(s for s in doc_mm["steps"] if s["step"] == "doctor")["error"]), (False, True))
+            doc_bad_st = upgrade_fleet.run_fleet_upgrade(apply=True, version="3.2.0", fleet_config=cfg, skip_cloud_gate=True, skip_worker=True, skip_local=True, doctor_fn=lambda **_kw: type("_R", (), {"as_dict": lambda _s: {"status": "error", "target_version": "3.2.0", "summary": {"passed": 1, "warnings": 0, "failures": 0}, "checks": []}})(), env={"HOME": str(home)}, home=home)
+            self.assertEqual((doc_bad_st["ok"], "reported status error" in next(s for s in doc_bad_st["steps"] if s["step"] == "doctor")["error"]), (False, True))
+            # All-skipped avoids PyPI lookup and reports 'skipped'; verification-only reports 'verified'; up-to-date mutations report 'up_to_date'.
+            self.assertEqual(upgrade_fleet.run_fleet_upgrade(apply=True, fleet_config=cfg, skip_local=True, skip_cloud_gate=True, skip_worker=True, skip_doctor=True, fetch_version=lambda: (_ for _ in ()).throw(AssertionError("must not query PyPI when all steps skipped")), env={"HOME": str(home)}, home=home)["status"], "skipped")
+            self.assertEqual(upgrade_fleet.run_fleet_upgrade(apply=True, version="3.2.0", fleet_config=cfg, skip_local=True, skip_worker=True, skip_doctor=True, http_get=lambda *_a: (200, _readyz("3.2.0"), None), env={"HOME": str(home)}, home=home)["status"], "verified")
+            self.assertEqual(upgrade_fleet.run_fleet_upgrade(apply=True, version="3.2.0", fleet_config=cfg, skip_cloud_gate=True, skip_worker=True, skip_doctor=True, fetch_version=lambda: "3.2.0", self_update_fn=lambda **_kw: {"ok": True, "status": "up_to_date", "new_version": "3.2.0"}, run=no_local_worker, env={"HOME": str(home)}, home=home)["status"], "up_to_date")
+
+    def test_upgrade_cli_fleet_flag_conflicts(self) -> None:
+        for argv, exp in ((["--fleet", "--repo", ".", "--json"], "--fleet cannot be combined"), (["--fleet", "--pin-only", "--json"], "--pin-only"), (["--worker-host", "mac-mini.local", "--json"], "require --fleet")):
+            with contextlib.redirect_stdout(buf := io.StringIO()):
+                rc = upgrade.main(argv)
+            self.assertEqual((rc, exp in buf.getvalue()), (2, True))
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"HOME": td}, clear=True), contextlib.redirect_stdout(buf := io.StringIO()):
+            rc = upgrade.main(["--fleet", "--dry-run", "--version", "3.2.0", "--skip-local", "--skip-cloud-gate", "--skip-worker", "--skip-doctor", "--json"])
+        self.assertEqual((rc, json.loads(buf.getvalue())["status"]), (0, "planned"))
 
 
 if __name__ == "__main__":

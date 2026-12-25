@@ -588,6 +588,7 @@ def run_self_update(
     opener: Callable[..., Any] | None = None, run: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     which: Callable[[str], str | None] | None = None, cwd: Path | None = None,
     env: Mapping[str, str] | None = None, home: Path | None = None,
+    pre_install_check: Callable[[], None] | None = None,
     _sync_pending_out: dict[str, str] | None = None, _sync_lock_stack: ExitStack | None = None,
 ) -> dict[str, Any]:
     current_version, validated = (__version__ if current_version is None else current_version), (validate_version(version) if version is not None else None)
@@ -661,6 +662,8 @@ def run_self_update(
                     live_already = lv
             if live_already is None:
                 argv, cmd_env, eff_run_env = _plan_install()
+                if pre_install_check is not None:
+                    pre_install_check()
                 proc = runner(argv, shell=False, capture_output=True, text=True, check=False, timeout=INSTALLER_TIMEOUT, env=eff_run_env)
                 if proc.returncode != 0:
                     detail = (proc.stderr or proc.stdout or "").strip().splitlines()
