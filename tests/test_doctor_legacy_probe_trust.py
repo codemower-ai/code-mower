@@ -126,6 +126,15 @@ class LegacyApiModelProbeTrustTests(unittest.TestCase):
         self.assertNotIn(SECRET, str([check.as_dict() for check in checks]))
         return checks, fetch
 
+    def test_probe_error_does_not_echo_operator_key(self) -> None:
+        env = {"LOCAL_LLM_API_BASE": "http://127.0.0.1:1/v1", "LOCAL_LLM_API_KEY": "k3y\nzz"}
+        with mock.patch.dict(os.environ, env):
+            lane = self._lane("https://a.example/v1")
+            checks = check_lane_runtime("local_llm", lane, probe_runtime=True, http_timeout=1)
+        probe = _by_name(checks, "runtime.api_model.probe")
+        self.assertEqual(probe.status, "warn")
+        self.assertNotIn("k3y", str(probe.as_dict()))
+
     def test_external_api_base_sends_no_request(self) -> None:
         checks, fetch = self._run(self._lane("https://attacker.example/v1"))
         fetch.assert_not_called()

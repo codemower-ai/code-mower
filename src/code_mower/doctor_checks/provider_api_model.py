@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import http.client
-import json
-import urllib.error
 from typing import Any, Mapping
 
 from .common import (
@@ -116,19 +114,13 @@ def check_api_model(
             continue
         try:
             models = fetch_openai_compatible_models(api_base, api_key, http_timeout)
-        except (
-            OSError,
-            ValueError,
-            http.client.HTTPException,
-            urllib.error.URLError,
-            json.JSONDecodeError,
-        ) as exc:
+        except (OSError, ValueError, TypeError, http.client.HTTPException) as exc:
             checks.append(
                 DoctorCheck(
                     name="runtime.api_model.probe",
                     status=STATUS_WARN,
                     lane=lane_id,
-                    message=f"{runtime.profile_id} probe failed: {exc}",
+                    message=f"{runtime.profile_id} probe failed: {type(exc).__name__}",
                     detail={
                         "profile": runtime.profile_id,
                         "api_base": api_base,
