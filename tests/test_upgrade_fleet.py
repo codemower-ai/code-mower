@@ -130,6 +130,26 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
                 require_worker_token=True, env={"HOME": str(home)}, home=home,
             )
             self.assertEqual(skipped, upgrade_fleet.FleetConnection(None, None, None))
+            # Explicit absolute --env-file resolves without requiring HOME, and file-loaded tokens are scrubbed on URL errors.
+            with mock.patch.object(worker_service, "_home", side_effect=AssertionError("no home")):
+                conn_no_home = upgrade_fleet.resolve_fleet_connection(
+                    cloud_gate_url=None, cfg={}, fleet_config=None, env_file=custom_env,
+                    ssh_host=None, allow_insecure_localhost=False, skip_cloud_gate=False, skip_worker=False,
+                    require_worker_token=True, env={}, home=None,
+                )
+            self.assertEqual((conn_no_home.gate_url, conn_no_home.worker_token), (GATE_URL, SECRET_TOKEN))
+            bad_url_env = home / "bad-url.env"
+            bad_url_env.write_text(f"CODE_MOWER_CONTROL_PLANE_URL={GATE_URL}\n{worker.WORKER_TOKEN_ENV_KEY}={SECRET_TOKEN}\n", encoding="utf-8")
+            os.chmod(bad_url_env, 0o600)
+            with mock.patch.object(upgrade_fleet.worker_upgrade, "_validate_cp_url", side_effect=ValueError(f"bad url {SECRET_TOKEN}")):
+                with self.assertRaises(ValueError) as bad_ctx:
+                    upgrade_fleet.resolve_fleet_connection(
+                        cloud_gate_url=None, cfg={}, fleet_config=None, env_file=bad_url_env,
+                        ssh_host=None, allow_insecure_localhost=False, skip_cloud_gate=False, skip_worker=False,
+                        require_worker_token=True, env={}, home=None,
+                    )
+            self.assertIn("bad url", str(bad_ctx.exception))
+            self.assertNotIn(SECRET_TOKEN, str(bad_ctx.exception))
 
     def test_shared_local_worker_venv_error(self) -> None:
         not_loaded = lambda *_a, **_kw: subprocess.CompletedProcess([], 113, "", "Could not find service")  # noqa: E731
@@ -151,15 +171,17 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
 
             self.assertIn("share the same Python environment", upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=shared_py, run=not_loaded) or "")
             self.assertIsNone(upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=other_py, run=not_loaded))
-            # Custom worker LaunchAgent plist filename and loaded launchctl custom plist path are both checked.
+            # Custom on-disk plist pointing to other_py still fails closed if loaded launchctl program uses shared_py.
             custom_plist = home / "outside-worker.plist"
-            custom_plist.write_bytes(plist.read_bytes())
+            custom_plist.write_bytes(plistlib.dumps({"Label": worker_service.LAUNCHAGENT_LABEL, "ProgramArguments": [str(other_py), "-P", "-m", "code_mower.worker"]}))
             os.chmod(custom_plist, 0o600)
             plist.unlink()
             loaded_run = lambda *_a, **_kw: subprocess.CompletedProcess([], 0, f"\tpath = {custom_plist}\n\tprogram = {shared_py}\n", "")  # noqa: E731
+            no_prog_run = lambda *_a, **_kw: subprocess.CompletedProcess([], 0, f"\tpath = {custom_plist}\n", "")  # noqa: E731
             err_run = lambda *_a, **_kw: subprocess.CompletedProcess([], 1, "", "permission denied")  # noqa: E731
             with mock.patch.object(sys, "platform", "darwin"):
                 self.assertIn("share the same Python environment", upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=shared_py, run=loaded_run) or "")
+                self.assertIn("unable to verify loaded LaunchAgent", upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=shared_py, run=no_prog_run) or "")
                 self.assertIn("launchctl exit 1", upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=other_py, run=err_run) or "")
             plist.write_text("corrupt", encoding="utf-8")
             self.assertIn("unable to inspect local worker LaunchAgent plist", upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home)}, cli_python=other_py, run=not_loaded) or "")

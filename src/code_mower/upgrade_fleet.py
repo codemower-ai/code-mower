@@ -49,7 +49,7 @@ def resolve_fleet_connection(
     """Resolve Cloud Gate URL and worker credentials atomically without re-reading worker.env."""
     if skip_cloud_gate and skip_worker:
         return FleetConnection(gate_url=None, worker_cp_url=None, worker_token=None)
-    env_secrets = _env_secret_values(env)
+    env_secrets = list(_env_secret_values(env))
     env_token = str(env.get(worker.WORKER_TOKEN_ENV_KEY) or "").strip() or None
     cp_ssh = ssh_host if not skip_worker else None
     try:
@@ -64,18 +64,25 @@ def resolve_fleet_connection(
             or str(env.get(worker.CONTROL_PLANE_URL_ENV_KEY) or "").strip()
             or None
         )
-        base_home = worker_service._home(home, env)
-        target_env = worker_service._env_path(env_file, home=base_home)
-
         need_file_token = require_worker_token and not skip_worker and (env_file is not None or env_token is None)
         explicit_non_file_url = cli_url or (cfg_url if fleet_config is not None else (None if env_file is not None else (env_gate_url or cfg_url)))
+        check_default_env = explicit_non_file_url is None and env_file is None and fleet_config is None and (not skip_cloud_gate or not skip_worker)
+        target_env: Path | None = None
+        if env_file is not None:
+            raw_ef = Path(env_file)
+            target_env = Path(os.path.abspath(str(raw_ef))) if (raw_ef.is_absolute() and not str(env_file).startswith("~")) else worker_service._env_path(env_file, home=worker_service._home(home, env))
+        elif need_file_token or check_default_env:
+            target_env = worker_service._env_path(None, home=worker_service._home(home, env))
         need_file_url = (not skip_cloud_gate or not skip_worker) and explicit_non_file_url is None and (
-            env_file is not None or (fleet_config is None and os.path.lexists(target_env))
+            env_file is not None or (target_env is not None and os.path.lexists(target_env))
         )
         file_url: str | None = None
         file_token: str | None = None
         if need_file_token or need_file_url:
+            assert target_env is not None
             parsed = worker.load_worker_env(target_env, env={}, require_token=need_file_token)
+            if isinstance(raw_ftok := parsed.get(worker.WORKER_TOKEN_ENV_KEY), str) and raw_ftok:
+                env_secrets.append(raw_ftok)
             declared = [
                 worker_upgrade._validate_cp_url(raw_u, ssh_host=cp_ssh, allow_insecure_localhost=allow_insecure_localhost)
                 for key in (worker.CONTROL_PLANE_URL_ENV_KEY, worker_service.CLOUD_GATE_URL_ENV_KEY)
@@ -190,23 +197,19 @@ def shared_local_worker_venv_error(
                     continue
                 return f"unable to verify loaded LaunchAgent {worker_service.LAUNCHAGENT_LABEL} in {domain} (launchctl exit {proc.returncode}); pass --skip-local"
             out = proc.stdout or ""
-            verified = False
             if (m_path := worker_service._LAUNCHD_PATH_RE.search(out)) is not None:
                 loaded_pl = Path(os.path.abspath(m_path.group(1).strip()))
-                verified = True
                 if loaded_pl not in checked and (err := _inspect_plist(loaded_pl, required=True)) is not None:
                     return err
-            prog0 = (
-                next((ln.strip() for ln in m_args.group(1).splitlines() if ln.strip()), None)
-                if (m_args := worker_service._LAUNCHD_ARGS_RE.search(out)) is not None
-                else None
-            ) or (m_prog.group(1).strip() if (m_prog := _LAUNCHD_PROGRAM_RE.search(out)) is not None else None)
-            if prog0:
-                verified = True
-                if (err := _same_py_env(cli_py, c_venv, Path(os.path.abspath(prog0)))) is not None:
+            m_args, m_prog = worker_service._LAUNCHD_ARGS_RE.search(out), _LAUNCHD_PROGRAM_RE.search(out)
+            args0 = next((ln.strip() for ln in m_args.group(1).splitlines() if ln.strip()), None) if m_args is not None else None
+            prog_val = m_prog.group(1).strip() if m_prog is not None else None
+            loaded_exes = [p for p in (args0, prog_val) if p]
+            if not loaded_exes:
+                return f"unable to verify loaded LaunchAgent {worker_service.LAUNCHAGENT_LABEL} interpreter in {domain} for shared-environment safety; pass --skip-local"
+            for interp in dict.fromkeys(loaded_exes):
+                if (err := _same_py_env(cli_py, c_venv, Path(os.path.abspath(interp)))) is not None:
                     return err
-            if not verified:
-                return f"unable to verify loaded LaunchAgent {worker_service.LAUNCHAGENT_LABEL} in {domain} for shared-environment safety; pass --skip-local"
     return None
 
 
