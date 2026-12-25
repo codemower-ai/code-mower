@@ -90,7 +90,7 @@ def trusted_legacy_cli_lane(lane: Mapping[str, Any]) -> Mapping[str, Any] | None
 def minimal_probe_env(root: Path | None = None) -> dict[str, str]:
     env = {name: value for name, value in os.environ.items() if name in PROBE_ENV_ALLOWLIST}
     paths = [p for p in env.get("PATH", "").split(os.pathsep) if os.path.isabs(p)]
-    env["PATH"] = os.pathsep.join(p for p in paths if not checkout_local(p, root))
+    env["PATH"] = os.pathsep.join(p for p in paths if not checkout_local(p, root)) or os.defpath
     return env
 
 
