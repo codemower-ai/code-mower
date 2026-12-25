@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib import error as urlerror, request as urlrequest
 
-from . import doctor_fleet, self_update, worker, worker_drain, worker_service, worker_upgrade
+from . import doctor_fleet, runners, self_update, worker, worker_drain, worker_service, worker_upgrade
 
 SCHEMA_VERSION = "code_mower.upgrade_fleet.v1"
 DEFAULT_CLOUD_GATE_TIMEOUT_SECONDS = 180.0
@@ -72,7 +72,7 @@ def resolve_fleet_connection(
         target_env: Path | None = None
         if env_file is not None:
             raw_ef_str = os.fspath(env_file)
-            target_env = worker_service._env_path(env_file, home=worker_service._home(home, env)) if raw_ef_str.startswith("~") else Path(os.path.abspath(raw_ef_str))
+            target_env = runners._expand_path(env_file, home=(worker_service._home(home, env) if raw_ef_str.startswith("~") else None))
         elif need_file_token or check_default_env:
             target_env = worker_service._env_path(None, home=worker_service._home(home, env))
         need_file_url = explicit_non_file_url is None and (
@@ -129,7 +129,7 @@ def resolve_fleet_connection(
                     raise ValueError("ambient CODE_MOWER_WORKER_TOKEN must be bound to the selected control-plane URL (set matching CODE_MOWER_CONTROL_PLANE_URL / CODE_MOWER_CLOUD_GATE_URL, or pass --env-file)")
                 resolved_token = worker._validate_secret_token(env_token, worker.WORKER_TOKEN_ENV_KEY)
         return FleetConnection(gate_url=norm_gate_url, worker_cp_url=(norm_gate_url if not skip_worker else None), worker_token=resolved_token)
-    except (ValueError, worker.WorkerError, worker_drain.WorkerDrainError, worker_service.WorkerServiceError) as exc:
+    except (ValueError, runners.RunnerError, worker.WorkerError, worker_drain.WorkerDrainError, worker_service.WorkerServiceError) as exc:
         msg = worker_upgrade._scrub(str(exc), *env_secrets)
         if isinstance(exc, worker_drain.WorkerDrainError):
             raise type(exc)(msg, status_code=exc.status_code) from None

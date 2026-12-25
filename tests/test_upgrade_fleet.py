@@ -102,6 +102,18 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             with mock.patch.object(worker_service, "_home", side_effect=AssertionError("no home")):
                 conn_no_home = _conn(env_file=custom_env, env={}, home=None)
             self.assertEqual((conn_no_home.gate_url, conn_no_home.worker_token), (GATE_URL, SECRET_TOKEN))
+            # Symlinked --env-file is refused, and symlinked-parent '..' traversal preserves the real OS path.
+            link_env = home / "link.env"
+            link_env.symlink_to(custom_env)
+            with self.assertRaises(worker.WorkerError):
+                _conn(env_file=link_env, env={}, home=None)
+            other_root = home / "alt" / "nested"
+            other_root.mkdir(parents=True)
+            (home / "alt" / "real.env").write_text(f"CODE_MOWER_CONTROL_PLANE_URL=https://alt.example.com\n{worker.WORKER_TOKEN_ENV_KEY}={SECRET_TOKEN}\n", encoding="utf-8")
+            os.chmod(home / "alt" / "real.env", 0o600)
+            alt_link = home / "alt_link"
+            alt_link.symlink_to(other_root)
+            self.assertEqual(_conn(env_file=Path(f"{alt_link}/../real.env"), env={}, home=None).gate_url, "https://alt.example.com")
             bad_url_env = home / "bad-url.env"
             bad_url_env.write_text(f"CODE_MOWER_CONTROL_PLANE_URL={GATE_URL}\n{worker.WORKER_TOKEN_ENV_KEY}={SECRET_TOKEN}\n", encoding="utf-8")
             os.chmod(bad_url_env, 0o600)
