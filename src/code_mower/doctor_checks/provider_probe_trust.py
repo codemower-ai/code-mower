@@ -80,16 +80,18 @@ def trusted_legacy_cli_lane(lane: Mapping[str, Any]) -> Mapping[str, Any] | None
     providers get PATH lookup only, so nothing is executed for them.
     """
     provider = str(lane.get("provider") or "")
-    if (spec := trusted_cli_spec(provider)) is not None:
-        return spec
-    if (cfg := _packaged_cli_discovery().get(provider)) is None:
-        return None
-    return {"provider": provider, "driver": "local_cli", "provider_config": dict(cfg)}
+    spec = trusted_cli_spec(provider)
+    if spec is None and (cfg := _packaged_cli_discovery().get(provider)) is not None:
+        spec = {"provider": provider, "driver": "local_cli", "provider_config": dict(cfg)}
+    redact = (lane.get("provider_config") or {}).get("local_cli_path_basename_only")
+    return {**spec, "provider_config": {**spec["provider_config"], "local_cli_path_basename_only": True}} if spec and redact else spec
 
 
-def minimal_probe_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
-    source = os.environ if environ is None else environ
-    return {name: value for name, value in source.items() if name in PROBE_ENV_ALLOWLIST}
+def minimal_probe_env(root: Path | None = None) -> dict[str, str]:
+    env = {name: value for name, value in os.environ.items() if name in PROBE_ENV_ALLOWLIST}
+    paths = [p for p in env.get("PATH", "").split(os.pathsep) if os.path.isabs(p)]
+    env["PATH"] = os.pathsep.join(p for p in paths if not checkout_local(p, root))
+    return env
 
 
 def checkout_root(repo_root: Path | None = None) -> Path:

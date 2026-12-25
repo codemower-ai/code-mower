@@ -322,7 +322,7 @@ def check_lane_runtime(
                     lane_id,
                     trusted_lane,
                     detect_version=has_probe,
-                    version_env=minimal_probe_env(),
+                    version_env=minimal_probe_env(checkout_root(repo_root)),
                     checkout_root=checkout_root(repo_root),
                 )
             )

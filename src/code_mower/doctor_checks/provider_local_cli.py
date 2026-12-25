@@ -182,7 +182,7 @@ def check_local_cli_probe(
     probe_args = local_cli_probe_args(lane, command)
     timeout_seconds = local_cli_probe_timeout(lane, http_timeout)
     if minimal_env:
-        child_env, env_detail = minimal_probe_env(), {"probe_env": "allowlisted"}
+        child_env, env_detail = minimal_probe_env(checkout_root), {"probe_env": "allowlisted"}
     else:
         child_env, env_detail = local_cli_probe_env(lane)
     try:
