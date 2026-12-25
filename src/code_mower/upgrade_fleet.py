@@ -152,7 +152,9 @@ def _same_path(left: Path, right: Path) -> bool:
         return left.resolve() == right.resolve()
 
 
-_LAUNCHD_PROGRAM_RE, _PY_MM_RE = re.compile(r"^\s*program\s*=\s*(.+?)\s*$", re.MULTILINE), re.compile(r"(\d+\.\d+)")
+_LAUNCHD_PROGRAM_RE = re.compile(r"^\s*program\s*=\s*(.+?)\s*$", re.MULTILINE)
+_LAUNCHD_ENV_RE = re.compile(r"\benvironment\s*=\s*\{([^}]*)\}", re.DOTALL)
+_PY_MM_RE = re.compile(r"(\d+\.\d+)")
 
 
 def _venv_cfg_system(venv_root: Path) -> tuple[bool, str | None]:
@@ -217,8 +219,8 @@ def shared_local_worker_venv_error(
         if pl_dict.get("Program") is not None or not worker_service._is_worker_prog(prog):
             return f"local worker LaunchAgent plist ({plist_path}) has unrecognized ProgramArguments; pass --skip-local or repair the plist"
         pl_env = pl_dict.get("EnvironmentVariables")
-        if isinstance(pl_env, Mapping) and str(pl_env.get("PYTHONPATH") or "").strip() and "-P" not in prog[1:3]:
-            return f"local worker LaunchAgent plist ({plist_path}) sets PYTHONPATH without -P; pass --skip-local or repair the plist"
+        if isinstance(pl_env, Mapping) and str(pl_env.get("PYTHONPATH") or "").strip():
+            return f"local worker LaunchAgent plist ({plist_path}) sets PYTHONPATH; pass --skip-local or repair the plist"
         return _same_py_env(cli_py, c_venv, Path(os.path.abspath(str(prog[0]))))
 
     for plist_path in candidates:
@@ -236,7 +238,10 @@ def shared_local_worker_venv_error(
                 detail = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
                 clean_absent = proc.returncode in {3, 112, 113, 125} or bool(worker_service._NOT_LOADED_RE.search(detail) or worker_service._GUI_DOMAIN_UNAVAILABLE_RE.search(detail))
                 if not clean_absent and domain.startswith("gui/"):
-                    clean_absent = worker_service._is_gui_domain_unavailable(proc, gui_domain=domain, run=runner)
+                    try:
+                        clean_absent = worker_service._is_gui_domain_unavailable(proc, gui_domain=domain, run=runner)
+                    except (worker_service.WorkerServiceError, OSError) as exc:
+                        return f"unable to verify loaded LaunchAgent {worker_service.LAUNCHAGENT_LABEL} in {domain} ({exc}); pass --skip-local"
                 if clean_absent:
                     continue
                 return f"unable to verify loaded LaunchAgent {worker_service.LAUNCHAGENT_LABEL} in {domain} (launchctl exit {proc.returncode}); pass --skip-local"
@@ -245,6 +250,9 @@ def shared_local_worker_venv_error(
                 loaded_pl = Path(os.path.abspath(m_path.group(1).strip()))
                 if loaded_pl not in checked and (err := _inspect_plist(loaded_pl, required=True)) is not None:
                     return err
+            if (m_env := _LAUNCHD_ENV_RE.search(out)) is not None:
+                if any("=>" in ln and ln.split("=>", 1)[0].strip() == "PYTHONPATH" and ln.split("=>", 1)[1].strip() for ln in m_env.group(1).splitlines()):
+                    return f"loaded LaunchAgent {worker_service.LAUNCHAGENT_LABEL} in {domain} sets PYTHONPATH; pass --skip-local"
             m_args, m_prog = worker_service._LAUNCHD_ARGS_RE.search(out), _LAUNCHD_PROGRAM_RE.search(out)
             loaded_args = [ln.strip() for ln in m_args.group(1).splitlines() if ln.strip()] if m_args is not None else []
             if loaded_args and not worker_service._is_worker_prog(loaded_args):

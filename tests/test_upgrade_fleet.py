@@ -186,6 +186,7 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
                 for py_c, rc, out, err_s, exp in (
                     (shared_py, 0, f"\tpath = {custom_plist}\n\tprogram = {shared_py}\n", "", "share the same Python environment"),
                     (shared_py, 0, f"\tpath = {custom_plist}\n\tprogram = /bin/sh\n", "", "unrecognized or unresolvable interpreter"),
+                    (shared_py, 0, f"\tpath = {custom_plist}\n\tprogram = {other_py}\n\tenvironment = {{\n\t\tPYTHONPATH => /tmp/x\n\t}}\n", "", "sets PYTHONPATH"),
                     (shared_py, 0, f"\tpath = {custom_plist}\n", "", "unable to verify loaded LaunchAgent"),
                     (other_py, 1, "", "permission denied", "launchctl exit 1"),
                     (shared_py, 0, f"\tpath = {bad_opt}\n\tprogram = {other_py}\n", "", "unable to inspect local worker LaunchAgent plist"),
@@ -193,10 +194,12 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
                     self.assertIn(exp, _chk(py_c, lambda *_a, _rc=rc, _o=out, _e=err_s, **_kw: subprocess.CompletedProcess([], _rc, _o, _e)) or "")
                 self.assertIn("launchctl exit 1", _chk(other_py, lambda *_a, **_kw: subprocess.CompletedProcess([], 1, "", "permission denied")) or "")
                 self.assertIn("unable to verify loaded LaunchAgent", _chk(other_py, lambda *_a, **_kw: (_ for _ in ()).throw(OSError("launchctl missing"))) or "")
+                # Secondary gui/<uid> domain probe failure also returns fail-closed error string instead of raising.
+                self.assertIn("unable to verify loaded LaunchAgent", _chk(other_py, lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 5, "", "input/output error") if len(cmd) == 3 and "/" in cmd[2] and cmd[2].count("/") == 2 else (_ for _ in ()).throw(OSError("gui probe failed"))) or "")
             bad_opt.unlink()
-            plist.write_bytes(plistlib.dumps({"Label": worker_service.LAUNCHAGENT_LABEL, "ProgramArguments": [str(shared_py), "-m", "code_mower.worker"], "EnvironmentVariables": {"PYTHONPATH": "/tmp/custom"}}))
+            plist.write_bytes(plistlib.dumps({"Label": worker_service.LAUNCHAGENT_LABEL, "ProgramArguments": [str(shared_py), "-P", "-m", "code_mower.worker"], "EnvironmentVariables": {"PYTHONPATH": "/tmp/custom"}}))
             os.chmod(plist, 0o600)
-            self.assertIn("PYTHONPATH without -P", _chk(other_py) or "")
+            self.assertIn("sets PYTHONPATH", _chk(other_py) or "")
             plist.write_text("corrupt", encoding="utf-8")
             self.assertIn("unable to inspect local worker LaunchAgent plist", _chk(other_py) or "")
 
