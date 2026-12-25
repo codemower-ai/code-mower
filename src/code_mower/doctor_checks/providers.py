@@ -173,7 +173,7 @@ def _untrusted_local_cli_lookup(lane_id: str, lane: Mapping[str, Any]) -> Doctor
     provider = str(lane.get("provider") or lane_id)
     return DoctorCheck(
         name="runtime.local_cli",
-        status=STATUS_SKIP,
+        status=STATUS_WARN,
         lane=lane_id,
         message=(
             f"{provider} has no built-in local CLI spec; doctor does not resolve "
