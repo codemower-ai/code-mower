@@ -328,7 +328,7 @@ def _local_worker_active_error(
     if not isinstance(st, Mapping):
         return "unable to verify local worker state before local CLI upgrade"
     if st.get("running") is True or st.get("loaded") is True:
-        return "local LaunchAgent worker is loaded/running; refusing to mutate local CLI environment without draining it first (omit --skip-worker and target --worker-host local, or stop the local worker first)"
+        return "local LaunchAgent worker is loaded/running; refusing to mutate local CLI environment while it is active (drain and stop the local worker before upgrading the local CLI)"
     issues = st.get("issues", ())
     valid_issues = isinstance(issues, Sequence) and not isinstance(issues, (str, bytes))
     probe_ok = (
@@ -451,8 +451,12 @@ def run_fleet_upgrade_orchestrator(
         valid_drain_timeout = worker_drain._validate_timeout(drain_timeout, "drain_timeout", allow_zero=False, max_value=worker_drain.MAX_TIMEOUT_SECONDS)
         valid_settle_timeout = worker_drain._validate_timeout(settle_timeout, "settle_timeout", allow_zero=False, max_value=worker_drain.MAX_TIMEOUT_SECONDS)
         target = _resolve_fleet_target_config(fleet_config=fleet_config, worker_host=worker_host, skip_doctor=skip_doctor, env=eff_env, home=home)
-        if skip_local and target.ssh_host is None and not skip_worker:
-            raise ValueError("--skip-local cannot be combined with a local worker upgrade (upgrading the local worker may update a shared CLI environment; omit --skip-local or target a remote --worker-host)")
+        if not skip_worker and target.ssh_host is None:
+            raise ValueError(
+                "in-process local worker upgrades are unsupported by upgrade --fleet; "
+                "target a remote SSH host via --worker-host <host> (or fleet.json worker_host), "
+                "or drain, upgrade, and resume the local worker separately and pass --skip-worker"
+            )
         conn = resolve_fleet_connection(
             cloud_gate_url=cloud_gate_url, cfg=target.cfg, fleet_config=fleet_config, env_file=env_file, ssh_host=target.ssh_host,
             allow_insecure_localhost=allow_insecure_localhost, skip_cloud_gate=skip_cloud_gate, skip_worker=skip_worker,
@@ -472,7 +476,6 @@ def run_fleet_upgrade_orchestrator(
     safe_host = _scrub_all(target.host_label)
     safe_gate_url = _scrub_all(conn.gate_url) if conn.gate_url is not None else None
     safe_cp_url = _scrub_all(conn.worker_cp_url) if conn.worker_cp_url is not None else None
-    local_worker_first = target.ssh_host is None and not skip_worker
     steps: list[dict[str, Any]] = []
     failed = False
 
@@ -485,14 +488,8 @@ def run_fleet_upgrade_orchestrator(
         steps.append(cg)
         failed = not cg["ok"]
 
-    def _inst_env(extra: Mapping[str, str] | None = None, *, info: self_update.InstallInfo | None = None) -> dict[str, str]:
-        inst = info if info is not None else self_update.detect_installation()
-        pip_in_venv = inst.method == "pip" and self_update._cli_venv_root(inst) is not None
-        base = {k: v for k, v in safe_env.items() if (k.upper() == "PYTHONUSERBASE" and not pip_in_venv) or (not k.upper().startswith(("PIP_", "PYTHON", "UV_")) and k.upper() not in {"VIRTUAL_ENV", "CONDA_PREFIX"})}
-        return {**base, "PIP_CONFIG_FILE": os.devnull, "PYTHONSAFEPATH": "1", "UV_NO_CACHE": "1", "UV_NO_CONFIG": "1", **({"PIP_USER": "0", "PYTHONNOUSERSITE": "1"} if pip_in_venv else {}), **(extra or {})}
-
-    def _local_kw(*, dry: bool, cur_ver: str | None = None, info: self_update.InstallInfo | None = None) -> dict[str, Any]:
-        kw: dict[str, Any] = {"version": (valid_ver if explicit_ver else None), "dry_run": dry, "skip_runner_venv": True, "run": runner, "env": _inst_env(info=info), "home": home}
+    def _local_kw(*, dry: bool, cur_ver: str | None = None) -> dict[str, Any]:
+        kw: dict[str, Any] = {"version": (valid_ver if explicit_ver else None), "dry_run": dry, "skip_runner_venv": True, "run": runner, "env": safe_env, "home": home}
         if cur_ver is not None:
             kw["current_version"] = cur_ver
         return {**kw, "opener": _static_pypi_opener(valid_ver)} if self_update_fn is None else kw
@@ -513,189 +510,89 @@ def run_fleet_upgrade_orchestrator(
         norm_v = doctor_fleet._norm_ver(raw_v) if isinstance(raw_v, str) else None
         return norm_v is not None and self_update._parse_version(norm_v) == self_update._parse_version(valid_ver)
 
-    local_pre_up_to_date = False
-
-    def _run_local_step() -> None:
-        nonlocal failed
-        if skip_local:
-            steps.append({"step": "local_cli", "ok": True, "status": "skipped"})
-            return
-        if failed:
-            steps.append({"step": "local_cli", "ok": False, "status": "aborted"})
-            return
+    if not failed and not skip_worker and apply:
         try:
-            if apply and self_update_fn is not None and (local_pre_up_to_date or (local_worker_first and _is_up_to_date_res(self_update_fn(**_local_kw(dry=True))))):
-                steps.append({"step": "local_cli", "ok": True, "status": "up_to_date", "target_version": valid_ver, "new_version": valid_ver})
-                return
+            _, pre_err = worker_upgrade.preflight_worker_host(
+                ssh_host=target.ssh_host, cp_url=conn.worker_cp_url or "", token=conn.worker_token or "", worker_id=wid,
+                target_version=valid_ver, explicit_version=explicit_ver, allow_insecure_localhost=allow_insecure_localhost,
+                check_control_plane=True, env_token=eff_env_token, worker_status_fn=worker_status_fn, status_fn=status_fn,
+                run=runner, env=safe_env, home=home, deadline=float(monotonic()) + valid_drain_timeout, monotonic=monotonic,
+            )
+        except Exception as exc:
+            pre_err = _scrub_all(str(exc)) or type(exc).__name__
+        if pre_err is not None:
+            steps.append({"step": "preflight", "ok": False, "status": "error", "error": _scrub_all(pre_err)})
+            failed = True
+
+    if skip_local:
+        steps.append({"step": "local_cli", "ok": True, "status": "skipped"})
+    elif failed:
+        steps.append({"step": "local_cli", "ok": False, "status": "aborted"})
+    else:
+        try:
+            loc: dict[str, Any] | None = None
             cur_override: str | None = None
             if self_update_fn is None:
                 live_cli = _probe_live_cli(lock=apply)
                 if self_update._parse_version(live_cli) == self_update._parse_version(valid_ver):
                     steps.append({"step": "local_cli", "ok": True, "status": "up_to_date", "target_version": valid_ver, "new_version": live_cli})
-                    return
-                if not explicit_ver and self_update._parse_version(live_cli) > self_update._parse_version(valid_ver):
-                    raise self_update.SelfUpdateError(f"local CLI on disk ({live_cli}) is ahead of target {valid_ver}; pass --version {valid_ver} to pin")
-                cur_override = live_cli
-            if apply:
-                if loc_w_err := _local_worker_active_error(ssh_host=target.ssh_host, worker_status_fn=worker_status_fn, runner=runner, safe_env=safe_env, home=home):
+                    loc = None
+                    cur_override = ""
+                else:
+                    if not explicit_ver and self_update._parse_version(live_cli) > self_update._parse_version(valid_ver):
+                        raise self_update.SelfUpdateError(f"local CLI on disk ({live_cli}) is ahead of target {valid_ver}; pass --version {valid_ver} to pin")
+                    cur_override = live_cli
+            else:
+                pre_loc = self_update_fn(**_local_kw(dry=True))
+                if _is_up_to_date_res(pre_loc):
+                    steps.append({"step": "local_cli", "ok": True, "status": "up_to_date", "target_version": valid_ver, "new_version": valid_ver})
+                    cur_override = ""
+                elif not apply or not (isinstance(pre_loc, Mapping) and pre_loc.get("ok") is True):
+                    loc = pre_loc
+            if cur_override != "":
+                if (loc is None or (isinstance(loc, Mapping) and loc.get("ok") is True)) and (
+                    loc_w_err := _local_worker_active_error(ssh_host=target.ssh_host, worker_status_fn=worker_status_fn, runner=runner, safe_env=safe_env, home=home)
+                ):
                     raise self_update.SelfUpdateError(loc_w_err)
-            loc = (self_update_fn or self_update.run_self_update)(**_local_kw(dry=not apply, cur_ver=cur_override))
-            loc_ok = isinstance(loc, Mapping) and loc.get("ok") is True
-            loc_err: str | None = None
-            if loc_ok and apply:
-                raw_obs = loc.get("new_version") or loc.get("version") or loc.get("after_version")
-                norm_obs = doctor_fleet._norm_ver(raw_obs) if isinstance(raw_obs, str) else None
-                if norm_obs is None or self_update._parse_version(norm_obs) != self_update._parse_version(valid_ver):
-                    loc_ok = False
-                    loc_err = _scrub_all(f"local CLI resolved to version {norm_obs or 'unknown'} instead of target {valid_ver}")
-            elif not loc_ok:
-                loc_err = _scrub_all(str((loc.get("error") if isinstance(loc, Mapping) else None) or "local CLI upgrade failed"))
-            loc_status = ("planned" if not apply else _scrub_all(str(loc.get("status") or "updated"))) if loc_ok else "error"
-            steps.append({"step": "local_cli", "ok": loc_ok, "status": loc_status, "target_version": valid_ver, **({"error": loc_err} if loc_err else {})})
-            failed = not loc_ok
+                if loc is None:
+                    loc = (self_update_fn or self_update.run_self_update)(**_local_kw(dry=not apply, cur_ver=cur_override))
+                loc_ok = isinstance(loc, Mapping) and loc.get("ok") is True
+                loc_err: str | None = None
+                if loc_ok and apply:
+                    raw_obs = loc.get("new_version") or loc.get("version") or loc.get("after_version")
+                    norm_obs = doctor_fleet._norm_ver(raw_obs) if isinstance(raw_obs, str) else None
+                    if norm_obs is None or self_update._parse_version(norm_obs) != self_update._parse_version(valid_ver):
+                        loc_ok = False
+                        loc_err = _scrub_all(f"local CLI resolved to version {norm_obs or 'unknown'} instead of target {valid_ver}")
+                elif not loc_ok:
+                    loc_err = _scrub_all(str((loc.get("error") if isinstance(loc, Mapping) else None) or "local CLI upgrade failed"))
+                loc_status = ("planned" if not apply else _scrub_all(str(loc.get("status") or "updated"))) if loc_ok else "error"
+                steps.append({"step": "local_cli", "ok": loc_ok, "status": loc_status, "target_version": valid_ver, **({"error": loc_err} if loc_err else {})})
+                failed = not loc_ok
         except Exception as exc:
             steps.append({"step": "local_cli", "ok": False, "status": "error", "error": _scrub_all(str(exc)) or type(exc).__name__})
             failed = True
 
-    shared_local_worker = False
-
-    def _run_worker_step() -> None:
-        nonlocal failed
-        if skip_worker:
-            steps.append({"step": "worker", "ok": True, "status": "skipped"})
-        elif failed:
-            steps.append({"step": "worker", "ok": False, "status": "aborted"})
-        elif not apply:
-            steps.append({"step": "worker", "ok": True, "status": "planned", "host": safe_host, "worker_id": wid, "control_plane_url": safe_cp_url, "actions": ["drain", "self-update", "resume", "verify-convergence"]})
-        else:
-            try:
-                cli_venv = self_update._cli_venv_root(self_update.detect_installation()) if (local_worker_first and worker_update_fn is None) else None
-                with (runners._venv_upgrade_lock(cli_venv, timeout_seconds=0.0) if cli_venv is not None else nullcontext()):
-                    eff_worker_update_fn = worker_update_fn
-                    if local_worker_first and eff_worker_update_fn is None and shared_local_worker:
-                        info = self_update.detect_installation()
-                        locked_cur = self_update._verify_installed_version(info, run=runner, env=safe_env)
-                        if locked_cur is None:
-                            raise self_update.SelfUpdateError("unable to verify installed CLI version under upgrade lock")
-                        if not explicit_ver and self_update._parse_version(locked_cur) > self_update._parse_version(valid_ver):
-                            raise self_update.SelfUpdateError(f"local CLI on disk ({locked_cur}) is ahead of target {valid_ver}; pass --version {valid_ver} to pin")
-                        s_cmd: list[str] | None = None
-                        s_env: dict[str, str] | None = None
-                        if self_update._parse_version(locked_cur) != self_update._parse_version(valid_ver):
-                            locked_plan = self_update.run_self_update(**_local_kw(dry=True, cur_ver=locked_cur, info=info))
-                            if not isinstance(locked_plan, Mapping) or locked_plan.get("ok") is not True:
-                                raise self_update.SelfUpdateError(str((locked_plan.get("error") if isinstance(locked_plan, Mapping) else None) or "local CLI upgrade planning failed under upgrade lock"))
-                            cmd = locked_plan.get("command")
-                            if not isinstance(cmd, list) or not cmd or not all(isinstance(c, str) and c for c in cmd):
-                                raise self_update.SelfUpdateError("local CLI upgrade planner did not return an installer command under upgrade lock")
-                            s_cmd = list(cmd)
-                            raw_ce = locked_plan.get("command_env")
-                            s_env = {str(k): str(v) for k, v in raw_ce.items()} if isinstance(raw_ce, Mapping) else None
-
-                        def _run_shared_cli_cmd(**_ukw: Any) -> dict[str, Any]:
-                            if s_cmd is None:
-                                installed = self_update._verify_installed_version(info, run=runner, env=safe_env)
-                                if installed is None or self_update._parse_version(installed) != self_update._parse_version(valid_ver):
-                                    return {"ok": False, "status": "error", "current_version": locked_cur, "new_version": installed, "error": f"installed version verification reported {installed or 'unknown'} instead of target {valid_ver}"}
-                                return {"ok": True, "status": "up_to_date", "current_version": locked_cur, "new_version": installed}
-                            proc = runner(s_cmd, shell=False, capture_output=True, text=True, check=False, timeout=self_update.INSTALLER_TIMEOUT, env=_inst_env(s_env, info=info))
-                            if proc.returncode != 0:
-                                detail = (proc.stderr or proc.stdout or "").strip().splitlines()
-                                return {"ok": False, "status": "error", "current_version": locked_cur, "new_version": None, "command": s_cmd, "error": f"shared CLI/worker installer failed: {detail[-1] if detail else f'exit code {proc.returncode}'}"}
-                            installed = self_update._verify_installed_version(info, run=runner, env=safe_env)
-                            if installed is None or self_update._parse_version(installed) != self_update._parse_version(valid_ver):
-                                return {"ok": False, "status": "error", "current_version": locked_cur, "new_version": installed, "command": s_cmd, "error": f"post-install version verification reported {installed or 'unknown'} instead of target {valid_ver}"}
-                            st = "up_to_date" if self_update._parse_version(installed) == self_update._parse_version(locked_cur) else "updated"
-                            return {"ok": True, "status": st, "current_version": locked_cur, "new_version": installed, "command": s_cmd}
-
-                        def _shared_worker_update(**kw: Any) -> dict[str, Any]:
-                            return worker_service.run_worker_self_update(**kw, run=runner, env=safe_env, home=home, self_update_fn=_run_shared_cli_cmd)
-
-                        eff_worker_update_fn = _shared_worker_update
-                    w_res = worker_upgrade.upgrade_worker_safely(
-                        cp_url=conn.worker_cp_url or "", token=conn.worker_token or "", target_version=valid_ver,
-                        explicit_version=explicit_ver, ssh_host=target.ssh_host, worker_id=wid, drain_timeout=valid_drain_timeout,
-                        settle_timeout=valid_settle_timeout, allow_insecure_localhost=allow_insecure_localhost,
-                        env_token=eff_env_token, worker_status_fn=worker_status_fn, worker_update_fn=eff_worker_update_fn,
-                        drain_fn=drain_fn, resume_fn=resume_fn, status_fn=status_fn, run=runner, env=safe_env,
-                        home=home, sleep=sleep, monotonic=monotonic,
-                    )
-            except Exception as exc:
-                w_res = {"step": "worker", "ok": False, "status": "error", "host": safe_host, "worker_id": wid, "control_plane_url": safe_cp_url, "error": _scrub_all(str(exc)) or type(exc).__name__}
-            steps.append(w_res)
-            failed = not w_res["ok"]
-
-    if local_worker_first:
-        if not failed and not skip_local and (apply or self_update_fn is None):
-            try:
-                pre_cur: str | None = None
-                pre_already = False
-                if self_update_fn is None:
-                    pre_cur = _probe_live_cli(lock=apply)
-                    if self_update._parse_version(pre_cur) == self_update._parse_version(valid_ver):
-                        pre_already = True
-                    elif not explicit_ver and self_update._parse_version(pre_cur) > self_update._parse_version(valid_ver):
-                        raise self_update.SelfUpdateError(f"local CLI on disk ({pre_cur}) is ahead of target {valid_ver}; pass --version {valid_ver} to pin")
-                need_shared_plan = not pre_already or (apply and self_update_fn is None)
-                if need_shared_plan:
-                    same_interp = False
-                    if self_update_fn is None:
-                        w_probe = worker_status_fn if worker_status_fn is not None else worker_service.run_worker_service_status
-                        w_st = w_probe(host=None, check_control_plane=False, run=runner, env=safe_env, home=home)
-                        d_py = w_st.get("daemon_python") if isinstance(w_st, Mapping) else None
-                        cli_py = self_update.detect_installation().executable
-                        same_interp = (
-                            isinstance(d_py, str) and bool(d_py.strip())
-                            and os.path.realpath(Path(d_py).parent) == os.path.realpath(Path(cli_py).parent)
-                            and os.path.realpath(d_py) == os.path.realpath(cli_py)
-                        )
-                        if not same_interp and not pre_already:
-                            raise self_update.SelfUpdateError("local LaunchAgent worker uses a different Python environment than the local CLI; upgrade the worker and CLI separately (stop the local worker before mutating the local CLI)")
-                    if apply and self_update_fn is None and same_interp:
-                        shared_local_worker = True
-                    if not pre_already:
-                        pre_loc = (self_update_fn or self_update.run_self_update)(**_local_kw(dry=True, cur_ver=pre_cur))
-                        if not isinstance(pre_loc, Mapping) or pre_loc.get("ok") is not True:
-                            raise self_update.SelfUpdateError(str((pre_loc.get("error") if isinstance(pre_loc, Mapping) else None) or "local CLI upgrade preflight failed"))
-            except Exception as exc:
-                steps.append({"step": "preflight", "ok": False, "status": "error", "error": _scrub_all(str(exc)) or type(exc).__name__})
-                failed = True
-        _run_worker_step()
-        _run_local_step()
+    if skip_worker:
+        steps.append({"step": "worker", "ok": True, "status": "skipped"})
+    elif failed:
+        steps.append({"step": "worker", "ok": False, "status": "aborted"})
+    elif not apply:
+        steps.append({"step": "worker", "ok": True, "status": "planned", "host": safe_host, "worker_id": wid, "control_plane_url": safe_cp_url, "actions": ["drain", "self-update", "resume", "verify-convergence"]})
     else:
-        if not failed and not skip_local and apply:
-            needs_local_update = True
-            if self_update_fn is None:
-                try:
-                    needs_local_update = self_update._parse_version(_probe_live_cli()) != self_update._parse_version(valid_ver)
-                except Exception:
-                    needs_local_update = True
-            else:
-                try:
-                    pre_loc = self_update_fn(**_local_kw(dry=True))
-                except Exception:
-                    pre_loc = None
-                if _is_up_to_date_res(pre_loc):
-                    needs_local_update, local_pre_up_to_date = False, True
-            if needs_local_update:
-                if loc_w_err := _local_worker_active_error(ssh_host=target.ssh_host, worker_status_fn=worker_status_fn, runner=runner, safe_env=safe_env, home=home):
-                    steps.append({"step": "preflight", "ok": False, "status": "error", "error": _scrub_all(loc_w_err)})
-                    failed = True
-        if not failed and not skip_worker and apply:
-            try:
-                _, pre_err = worker_upgrade.preflight_worker_host(
-                    ssh_host=target.ssh_host, cp_url=conn.worker_cp_url or "", token=conn.worker_token or "", worker_id=wid,
-                    target_version=valid_ver, explicit_version=explicit_ver, allow_insecure_localhost=allow_insecure_localhost,
-                    check_control_plane=True, env_token=eff_env_token, worker_status_fn=worker_status_fn, status_fn=status_fn,
-                    run=runner, env=safe_env, home=home, deadline=float(monotonic()) + valid_drain_timeout, monotonic=monotonic,
-                )
-            except Exception as exc:
-                pre_err = _scrub_all(str(exc)) or type(exc).__name__
-            if pre_err is not None:
-                steps.append({"step": "preflight", "ok": False, "status": "error", "error": _scrub_all(pre_err)})
-                failed = True
-        _run_local_step()
-        _run_worker_step()
+        try:
+            w_res = worker_upgrade.upgrade_worker_safely(
+                cp_url=conn.worker_cp_url or "", token=conn.worker_token or "", target_version=valid_ver,
+                explicit_version=explicit_ver, ssh_host=target.ssh_host, worker_id=wid, drain_timeout=valid_drain_timeout,
+                settle_timeout=valid_settle_timeout, allow_insecure_localhost=allow_insecure_localhost,
+                env_token=eff_env_token, worker_status_fn=worker_status_fn, worker_update_fn=worker_update_fn,
+                drain_fn=drain_fn, resume_fn=resume_fn, status_fn=status_fn, run=runner, env=safe_env,
+                home=home, sleep=sleep, monotonic=monotonic,
+            )
+        except Exception as exc:
+            w_res = {"step": "worker", "ok": False, "status": "error", "host": safe_host, "worker_id": wid, "control_plane_url": safe_cp_url, "error": _scrub_all(str(exc)) or type(exc).__name__}
+        steps.append(w_res)
+        failed = not w_res["ok"]
 
     has_doc_host = not skip_worker or target.raw_host is not None
     doc_worker_host = target.host_label if has_doc_host else None
@@ -724,11 +621,19 @@ def run_fleet_upgrade_orchestrator(
                 for c in rep_dict.get("checks") or ()
                 if isinstance(c, Mapping) and c.get("status") == doctor_fleet.STATUS_FAIL
             ]
-            doc_ok = failures == 0 and not failed_checks and str(rep_dict.get("status") or "").strip().lower() != doctor_fleet.STATUS_FAIL
+            raw_doc_tv = rep_dict.get("target_version")
+            obs_doc_tv = doctor_fleet._norm_ver(raw_doc_tv) if isinstance(raw_doc_tv, str) else None
+            tv_match = obs_doc_tv is not None and self_update._parse_version(obs_doc_tv) == self_update._parse_version(valid_ver)
+            doc_ok = failures == 0 and not failed_checks and tv_match and str(rep_dict.get("status") or "").strip().lower() != doctor_fleet.STATUS_FAIL
+            doc_err = (
+                "; ".join(f"{c['name']}: {c['message']}" for c in failed_checks)
+                if failed_checks
+                else (None if doc_ok else (f"fleet doctor verified target {_clean_text(raw_doc_tv or 'unknown', max_len=64)} instead of requested {valid_ver}" if not tv_match else "fleet doctor reported failure"))
+            )
             steps.append({
-                "step": "doctor", "ok": doc_ok, "status": _clean_text(rep_dict.get("status") or (doctor_fleet.STATUS_FAIL if not doc_ok else doctor_fleet.STATUS_PASS), max_len=32),
+                "step": "doctor", "ok": doc_ok, "status": _clean_text(rep_dict.get("status") or doctor_fleet.STATUS_PASS, max_len=32) if doc_ok else doctor_fleet.STATUS_FAIL,
                 "passed": int(summary["passed"]), "warnings": int(summary["warnings"]), "failures": max(failures, len(failed_checks)),
-                **({"failed_checks": failed_checks, "error": "; ".join(f"{c['name']}: {c['message']}" for c in failed_checks)} if failed_checks else ({} if doc_ok else {"error": "fleet doctor reported failure"})),
+                **({"failed_checks": failed_checks} if failed_checks else {}), **({"error": doc_err} if doc_err else {}),
             })
             failed = not doc_ok
         except Exception as exc:
