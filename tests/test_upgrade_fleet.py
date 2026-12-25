@@ -205,12 +205,14 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
                 # Secondary gui/<uid> domain probe failure also returns fail-closed error string instead of raising.
                 self.assertIn("unable to verify loaded LaunchAgent", _chk(other_py, lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 5, "", "input/output error") if len(cmd) == 3 and "/" in cmd[2] and cmd[2].count("/") == 2 else (_ for _ in ()).throw(OSError("gui probe failed"))) or "")
             bad_opt.unlink()
-            for bad_key in ("PYTHONPATH", "PYTHONHOME"):
+            for bad_key in ("PYTHONPATH", "PYTHONHOME", "__PYVENV_LAUNCHER__"):
                 plist.write_bytes(plistlib.dumps({"Label": worker_service.LAUNCHAGENT_LABEL, "ProgramArguments": [str(shared_py), "-P", "-m", "code_mower.worker"], "EnvironmentVariables": {bad_key: "/tmp/custom"}}))
                 os.chmod(plist, 0o600)
                 self.assertIn(f"sets {bad_key}", _chk(other_py) or "")
             plist.write_text("corrupt", encoding="utf-8")
-            self.assertIn("unable to inspect local worker LaunchAgent plist", _chk(other_py) or "")
+            with mock.patch.object(worker_service, "_load_owned_plist", side_effect=worker_service.WorkerServiceError(f"boom {SECRET_TOKEN}")):
+                scrub_err = upgrade_fleet.shared_local_worker_venv_error(home=home, env={"HOME": str(home), worker.WORKER_TOKEN_ENV_KEY: SECRET_TOKEN}, cli_python=other_py, run=not_loaded) or ""
+            self.assertEqual(("boom" in scrub_err, SECRET_TOKEN in scrub_err), (True, False))
 
     def test_verify_control_plane_readyz_convergence_and_timeout(self) -> None:
         now = [0.0]

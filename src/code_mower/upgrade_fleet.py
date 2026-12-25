@@ -153,9 +153,9 @@ def _same_path(left: Path, right: Path) -> bool:
 
 
 _LAUNCHD_PROGRAM_RE = re.compile(r"^\s*program\s*=\s*(.+?)\s*$", re.MULTILINE)
-_LAUNCHD_UNSAFE_ENV_RE = re.compile(r"^[ \t]*(PYTHONPATH|PYTHONHOME|PYTHONUSERBASE)[ \t]*=>[ \t]*\S", re.MULTILINE)
+_LAUNCHD_UNSAFE_ENV_RE = re.compile(r"^[ \t]*(PYTHONPATH|PYTHONHOME|PYTHONUSERBASE|__PYVENV_LAUNCHER__|PYTHONEXECUTABLE)[ \t]*=>[ \t]*\S", re.MULTILINE)
 _PY_MM_RE = re.compile(r"(\d+\.\d+)")
-_UNSAFE_PY_ENV_KEYS = frozenset({"PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE"})
+_UNSAFE_PY_ENV_KEYS = frozenset({"PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE", "__PYVENV_LAUNCHER__", "PYTHONEXECUTABLE"})
 
 
 def _venv_cfg_system(venv_root: Path) -> tuple[bool, str | None]:
@@ -195,9 +195,14 @@ def _same_py_env(cli_py: Path, c_venv: Path | None, daemon_py: Path) -> str | No
 
 def shared_local_worker_venv_error(
     *, home: Path | None, env: Mapping[str, str], cli_python: str | Path | None = None,
-    run: worker_upgrade.RunFn | None = None,
+    run: worker_upgrade.RunFn | None = None, redact_secrets: Sequence[str | None] = (),
 ) -> str | None:
     """Return an error string if the local CLI and any local worker LaunchAgent share one Python environment."""
+    all_secrets = (*_env_secret_values(env), *redact_secrets)
+
+    def _sc(msg: str | None) -> str | None:
+        return None if msg is None else worker_upgrade._scrub(msg, *all_secrets)
+
     base_home = worker_service._home(home, env)
     default_plist = worker_service._plist_path(None, home=base_home)
     candidates: list[Path] = [default_plist] if os.path.lexists(default_plist) else []
@@ -214,16 +219,16 @@ def shared_local_worker_venv_error(
         except (worker_service.WorkerServiceError, runners.RunnerError, OSError) as exc:
             if not required:
                 return None
-            return f"unable to inspect local worker LaunchAgent plist ({plist_path}) for shared-environment safety: {exc}; pass --skip-local or repair the plist"
+            return _sc(f"unable to inspect local worker LaunchAgent plist ({plist_path}) for shared-environment safety: {exc}; pass --skip-local or repair the plist")
         checked.add(plist_path)
         prog = pl_dict.get("ProgramArguments")
         if pl_dict.get("Program") is not None or not worker_service._is_worker_prog(prog):
-            return f"local worker LaunchAgent plist ({plist_path}) has unrecognized ProgramArguments; pass --skip-local or repair the plist"
+            return _sc(f"local worker LaunchAgent plist ({plist_path}) has unrecognized ProgramArguments; pass --skip-local or repair the plist")
         pl_env = pl_dict.get("EnvironmentVariables")
         if isinstance(pl_env, Mapping):
             if (bad_k := next((k for k in sorted(_UNSAFE_PY_ENV_KEYS) if str(pl_env.get(k) or "").strip()), None)) is not None:
-                return f"local worker LaunchAgent plist ({plist_path}) sets {bad_k}; pass --skip-local or repair the plist"
-        return _same_py_env(cli_py, c_venv, Path(os.path.abspath(str(prog[0]))))
+                return _sc(f"local worker LaunchAgent plist ({plist_path}) sets {bad_k}; pass --skip-local or repair the plist")
+        return _sc(_same_py_env(cli_py, c_venv, Path(os.path.abspath(str(prog[0])))))
 
     for plist_path in candidates:
         if (err := _inspect_plist(plist_path, required=(plist_path == default_plist))) is not None:
@@ -235,7 +240,7 @@ def shared_local_worker_venv_error(
             try:
                 proc = worker_service._run_cmd(["launchctl", "print", f"{domain}/{worker_service.LAUNCHAGENT_LABEL}"], run=runner)
             except (worker_service.WorkerServiceError, OSError) as exc:
-                return f"unable to verify loaded LaunchAgent {worker_service.LAUNCHAGENT_LABEL} in {domain} ({exc}); pass --skip-local"
+                return _sc(f"unable to verify loaded LaunchAgent {worker_service.LAUNCHAGENT_LABEL} in {domain} ({exc}); pass --skip-local")
             if proc.returncode != 0:
                 detail = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
                 clean_absent = proc.returncode in {3, 112, 113, 125} or bool(worker_service._NOT_LOADED_RE.search(detail) or worker_service._GUI_DOMAIN_UNAVAILABLE_RE.search(detail))
@@ -243,30 +248,30 @@ def shared_local_worker_venv_error(
                     try:
                         clean_absent = worker_service._is_gui_domain_unavailable(proc, gui_domain=domain, run=runner)
                     except (worker_service.WorkerServiceError, OSError) as exc:
-                        return f"unable to verify loaded LaunchAgent {worker_service.LAUNCHAGENT_LABEL} in {domain} ({exc}); pass --skip-local"
+                        return _sc(f"unable to verify loaded LaunchAgent {worker_service.LAUNCHAGENT_LABEL} in {domain} ({exc}); pass --skip-local")
                 if clean_absent:
                     continue
-                return f"unable to verify loaded LaunchAgent {worker_service.LAUNCHAGENT_LABEL} in {domain} (launchctl exit {proc.returncode}); pass --skip-local"
+                return _sc(f"unable to verify loaded LaunchAgent {worker_service.LAUNCHAGENT_LABEL} in {domain} (launchctl exit {proc.returncode}); pass --skip-local")
             out = proc.stdout or ""
             if (m_path := worker_service._LAUNCHD_PATH_RE.search(out)) is not None:
                 loaded_pl = Path(os.path.abspath(m_path.group(1).strip()))
                 if loaded_pl not in checked and (err := _inspect_plist(loaded_pl, required=True)) is not None:
                     return err
             if (m_env := _LAUNCHD_UNSAFE_ENV_RE.search(out)) is not None:
-                return f"loaded LaunchAgent {worker_service.LAUNCHAGENT_LABEL} in {domain} sets {m_env.group(1)}; pass --skip-local"
+                return _sc(f"loaded LaunchAgent {worker_service.LAUNCHAGENT_LABEL} in {domain} sets {m_env.group(1)}; pass --skip-local")
             m_args, m_prog = worker_service._LAUNCHD_ARGS_RE.search(out), _LAUNCHD_PROGRAM_RE.search(out)
             loaded_args = [ln.strip() for ln in m_args.group(1).splitlines() if ln.strip()] if m_args is not None else []
             if loaded_args and not worker_service._is_worker_prog(loaded_args):
-                return f"loaded LaunchAgent {worker_service.LAUNCHAGENT_LABEL} in {domain} has unrecognized arguments; pass --skip-local"
+                return _sc(f"loaded LaunchAgent {worker_service.LAUNCHAGENT_LABEL} in {domain} has unrecognized arguments; pass --skip-local")
             prog_val = m_prog.group(1).strip() if m_prog is not None else None
             loaded_exes = [p for p in (loaded_args[0] if loaded_args else None, prog_val) if p]
             if not loaded_exes:
-                return f"unable to verify loaded LaunchAgent {worker_service.LAUNCHAGENT_LABEL} interpreter in {domain} for shared-environment safety; pass --skip-local"
+                return _sc(f"unable to verify loaded LaunchAgent {worker_service.LAUNCHAGENT_LABEL} interpreter in {domain} for shared-environment safety; pass --skip-local")
             for interp in dict.fromkeys(loaded_exes):
                 interp_path = Path(interp)
                 if not (os.path.isabs(interp) and worker_service._PY_NAME_RE.fullmatch(interp_path.name) and interp_path.exists()):
-                    return f"loaded LaunchAgent {worker_service.LAUNCHAGENT_LABEL} in {domain} uses unrecognized or unresolvable interpreter ({interp}); pass --skip-local"
-                if (err := _same_py_env(cli_py, c_venv, Path(os.path.abspath(interp)))) is not None:
+                    return _sc(f"loaded LaunchAgent {worker_service.LAUNCHAGENT_LABEL} in {domain} uses unrecognized or unresolvable interpreter ({interp}); pass --skip-local")
+                if (err := _sc(_same_py_env(cli_py, c_venv, Path(os.path.abspath(interp))))) is not None:
                     return err
     return None
 
