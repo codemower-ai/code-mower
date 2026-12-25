@@ -22,13 +22,20 @@ dry-run-first.
 
 ## Current Source And Published Baseline
 
-This source defines Code Mower `v3.1.0`, with package spec
-`code-mower==3.1.0`. Confirm the release tag on GitHub Releases and the package
+This source defines Code Mower `v3.2.0`, with package spec
+`code-mower==3.2.0`. Confirm the release tag on GitHub Releases and the package
 version on the selected index before using an index install command; source
 version and publication state are separate facts.
 
 <!-- code-mower:historical:start -->
 The previous published baseline is
+[v3.1.0](https://github.com/codemower-ai/code-mower/releases/tag/v3.1.0)
+(`f0f840763c1f4de05d3de102f63a0ca649dfc899`,
+[PR #1483](https://github.com/codemower-ai/code-mower/pull/1483), closed
+[Epic #1467](https://github.com/codemower-ai/code-mower/issues/1467); see
+[release notes](v310-release-notes.md),
+[qualification contract](v310-qualification.md), and
+[publication runbook](v310-release-runbook.md)), building on
 [v3.0.0](https://github.com/codemower-ai/code-mower/releases/tag/v3.0.0)
 (`5595e4834bc645610baf453c5bd006cb0f15c9c5`,
 [PR #1464](https://github.com/codemower-ai/code-mower/pull/1464), closed
@@ -54,9 +61,9 @@ and [v2.0.0](https://github.com/codemower-ai/code-mower/releases/tag/v2.0.0)
 [Epic #1160](https://github.com/codemower-ai/code-mower/issues/1160)).
 <!-- code-mower:historical:end -->
 
-Live published deployment posture (`v3.1.0`,
+Live published deployment posture (prior published baseline `v3.1.0`,
 `f0f840763c1f4de05d3de102f63a0ca649dfc899`,
-[PR #1483](https://github.com/codemower-ai/code-mower/pull/1483),
+[PR #1483](https://github.com/codemower-ai/code-mower/pull/1483), closed
 [Epic #1467](https://github.com/codemower-ai/code-mower/issues/1467)):
 
 - Railway Hosted Cloud Gate runs multi-installation `active_pr_ops` on the
@@ -197,6 +204,18 @@ future hosted-service work.
 - Broad unattended rollout and uncalibrated merge gates are outside the current
   product posture.
 
+## What Changed In v3.2.0
+
+`v3.2.0` ([Epic #1485](https://github.com/codemower-ai/code-mower/issues/1485))
+delivers threat-model-aware audits (`docs/SECURITY.md` default-branch injection
+and `init` tier templates), opt-in Cloud Gate PR stewarding (rolling CI-failure
+comments, behind-base branch auto-updates, and versioned SQLite policy caching),
+effort-tiered audit routing (`low`/`medium`/`high`), one-command Day-2 fleet
+upgrades (`code-mower upgrade --fleet`, closing #1458), and graduated v3.1.0 P2
+follow-ups (#1473, #1474, #1477, #1478). See
+[v3.2.0 release notes](v320-release-notes.md) and
+[v3.2.0 qualification](v320-qualification.md).
+
 ## What Changed In v3.1.0
 
 `v3.1.0` (`f0f84076`, [PR #1483](https://github.com/codemower-ai/code-mower/pull/1483))
@@ -250,32 +269,16 @@ release tests. See [v3.0.0 release notes](v300-release-notes.md) and
 For the historical multi-model `v1.6.2` through `v2.0` strategy synthesis,
 see [Code Mower v2 Strategy Synthesis And Roadmap](v2-strategy-synthesis.md).
 
-### Active `v3.2.0` Priorities
+### Post-`v3.2.0` Priorities
 
-1. **Threat-model-aware audits (`docs/SECURITY.md`).**
-   Auto-inject a repository's concise threat model (`docs/SECURITY.md`, capped
-   at 8 KB, loaded strictly from the repository's default branch — never from
-   the unmerged PR head) into `codex`, `claude`, `antigravity`, and `preflight`
-   audit prompts so peer reviewers focus on real trust boundaries and skip
-   declared non-goals without letting a PR suppress its own findings; scaffold
-   tier-appropriate `docs/SECURITY.md` templates during `code-mower init`.
-2. **PR stewarding loop.**
-   Automatically update behind-base PRs with zero conflicts and wake the owning
-   builder with structured blocking findings or failing CI logs so PRs flow
-   from draft to merge with minimal manual babysitting.
-3. **Effort-tiered audits (`low` / `medium` / `high`).**
-   Route review reasoning effort by touched path scope (fast low-effort passes
-   for docs/tests, full high-effort depth for auth, gate, workflow, and
-   security-sensitive paths) to cut latency and cost without weakening safety.
-4. **One-command Day-2 fleet upgrades ([#1458](https://github.com/codemower-ai/code-mower/issues/1458)).**
-   Ship `code-mower upgrade --fleet` on top of `v3.1.0`'s `POST /worker/drain`
-   in two focused PRs (`<=300` LOC each: control-plane/worker drain client +
-   fleet CLI orchestrator), plus resolve graduated `v3.1.0` P2 follow-ups
-   ([#1473](https://github.com/codemower-ai/code-mower/issues/1473),
-   [#1474](https://github.com/codemower-ai/code-mower/issues/1474),
-   [#1477](https://github.com/codemower-ai/code-mower/issues/1477),
-   [#1478](https://github.com/codemower-ai/code-mower/issues/1478)).
-5. **Deferred platform tracks.**
+1. **Graduated `v3.2.0` P2 follow-ups.**
+   Address minor polish items logged during `v3.2.0` P2-cap graduation
+   (`#1494`, `#1520`, `#1529`, `#1531`, `#1541`) across `doctor_fleet`,
+   PR stewarding, and `upgrade --fleet`.
+2. **Expanded `docs/SECURITY.md` + verify-skill rollout.**
+   Roll out `docs/SECURITY.md` threat models and repo-local verification skills
+   across remaining fleet repositories and measure finding precision gains.
+3. **Deferred platform tracks.**
    Supervised Operator execution and additional ACP provider pilots remain
    deferred pending qualification.
 

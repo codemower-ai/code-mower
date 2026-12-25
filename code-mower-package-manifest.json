@@ -733,6 +733,21 @@
       "target": "docs/v310-release-runbook.md"
     },
     {
+      "kind": "doc",
+      "source": "docs/v320-qualification.md",
+      "target": "docs/v320-qualification.md"
+    },
+    {
+      "kind": "doc",
+      "source": "docs/v320-release-notes.md",
+      "target": "docs/v320-release-notes.md"
+    },
+    {
+      "kind": "doc",
+      "source": "docs/v320-release-runbook.md",
+      "target": "docs/v320-release-runbook.md"
+    },
+    {
       "kind": "template",
       "source": "integrations/devin-bot/playbook.md",
       "target": "integrations/devin-bot/playbook.md"
@@ -2940,6 +2955,6 @@
     "module": "code_mower",
     "name": "code-mower",
     "source_layout": "src/code_mower",
-    "version": "3.1.0"
+    "version": "3.2.0"
   }
 }
