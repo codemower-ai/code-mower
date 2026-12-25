@@ -156,6 +156,11 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
 
             self.assertIn("share the same Python environment", _chk(shared_py) or "")
             self.assertIsNone(_chk(root_py))
+            # Symlink outside a venv pointing to shared_py does not inherit venv isolation (PEP 405 uses unresolved path).
+            ext_link = home / "ext" / "python3.12"
+            ext_link.parent.mkdir(parents=True)
+            ext_link.symlink_to(shared_py)
+            self.assertIsNone(_chk(ext_link))
             # Worker venv defaults include-system-site-packages to enabled when omitted, distinguishes major.minor, and matches symlinked CLI.
             sys_py, sys_py313 = home / "sys" / "bin" / "python3.12", home / "sys" / "bin" / "python3.13"
             sys_py.parent.mkdir(parents=True)
@@ -183,6 +188,9 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             bad_opt = plist.parent / "custom-corrupt.plist"
             bad_opt.write_text("corrupt", encoding="utf-8")
             with mock.patch.object(sys, "platform", "darwin"):
+                # Empty PYTHONPATH followed by another env var on the next line must NOT false-match across newlines.
+                empty_env_out = f"\tpath = {custom_plist}\n\tprogram = {other_py}\n\tenvironment = {{\n\t\tPYTHONPATH =>\n\t\tFOO => bar\n\t}}\n"
+                self.assertIsNone(_chk(shared_py, lambda *_a, **_kw: subprocess.CompletedProcess([], 0, empty_env_out, "")))
                 for py_c, rc, out, err_s, exp in (
                     (shared_py, 0, f"\tpath = {custom_plist}\n\tprogram = {shared_py}\n", "", "share the same Python environment"),
                     (shared_py, 0, f"\tpath = {custom_plist}\n\tprogram = /bin/sh\n", "", "unrecognized or unresolvable interpreter"),

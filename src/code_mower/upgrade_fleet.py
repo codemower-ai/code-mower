@@ -153,7 +153,7 @@ def _same_path(left: Path, right: Path) -> bool:
 
 
 _LAUNCHD_PROGRAM_RE = re.compile(r"^\s*program\s*=\s*(.+?)\s*$", re.MULTILINE)
-_LAUNCHD_UNSAFE_ENV_RE = re.compile(r"^\s*(PYTHONPATH|PYTHONHOME|PYTHONUSERBASE)\s*=>\s*\S", re.MULTILINE)
+_LAUNCHD_UNSAFE_ENV_RE = re.compile(r"^[ \t]*(PYTHONPATH|PYTHONHOME|PYTHONUSERBASE)[ \t]*=>[ \t]*\S", re.MULTILINE)
 _PY_MM_RE = re.compile(r"(\d+\.\d+)")
 _UNSAFE_PY_ENV_KEYS = frozenset({"PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE"})
 
@@ -176,18 +176,18 @@ def _py_major_minor(py_path: Path) -> str | None:
 
 
 def _same_py_env(cli_py: Path, c_venv: Path | None, daemon_py: Path) -> str | None:
-    d_venv = _venv_root(daemon_py) or _venv_root(daemon_py.resolve())
+    d_venv = _venv_root(daemon_py)
     if d_venv is not None and c_venv is not None:
         same = _same_path(d_venv, c_venv)
     elif d_venv is None and c_venv is None:
         d_mm, c_mm = _py_major_minor(daemon_py), _py_major_minor(cli_py)
         same = _same_path(daemon_py, cli_py) or d_mm is None or c_mm is None or d_mm == c_mm
-    elif d_venv is not None:
-        inc_sys, cfg_mm = _venv_cfg_system(d_venv)
-        eff_d_mm, cli_mm = (_py_major_minor(daemon_py) or cfg_mm), _py_major_minor(cli_py)
-        same = inc_sys and (_same_path(daemon_py, cli_py) or eff_d_mm is None or cli_mm is None or eff_d_mm == cli_mm)
     else:
-        same = False
+        v_root, v_py, sys_py = (d_venv, daemon_py, cli_py) if d_venv is not None else (c_venv, cli_py, daemon_py)
+        assert v_root is not None
+        inc_sys, cfg_mm = _venv_cfg_system(v_root)
+        eff_v_mm, sys_mm = (_py_major_minor(v_py) or cfg_mm), _py_major_minor(sys_py)
+        same = inc_sys and (_same_path(daemon_py, cli_py) or eff_v_mm is None or sys_mm is None or eff_v_mm == sys_mm)
     if same:
         return f"local CLI ({cli_py}) and local worker LaunchAgent ({daemon_py}) share the same Python environment; pass --skip-local to avoid mutating the running local worker environment without draining"
     return None
@@ -205,7 +205,7 @@ def shared_local_worker_venv_error(
     if agents_dir.is_dir() and not os.path.islink(agents_dir):
         candidates.extend(e for e in sorted(agents_dir.glob("*.plist")) if e != default_plist)
     cli_py = Path(os.path.abspath(str(sys.executable if cli_python is None else cli_python)))
-    c_venv = _venv_root(cli_py) or _venv_root(cli_py.resolve())
+    c_venv = _venv_root(cli_py)
     checked: set[Path] = set()
 
     def _inspect_plist(plist_path: Path, *, required: bool) -> str | None:
