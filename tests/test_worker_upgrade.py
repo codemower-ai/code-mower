@@ -549,17 +549,20 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         with self.assertRaises(worker_drain.WorkerDrainError) as ectx:
             worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, env_token=esc_tok, worker_id=esc_tok, target_version="3.2.0")
         self.assertNotIn("secret-1", str(ectx.exception))
-        for bad_upd, exp_u in (({"ok": False, "error": "ssh timed out"}, "ssh timed out"), (updok("mac-1", "3.2.0", restarted=False), "restart.restarted!=true"), (updok("mac-1", "3.2.0", cp_url="https://other.example.com"), "control-plane URL mismatch"), (updok("*", "3.2.0"), "valid post-restart worker_id")):
+        with self.assertRaisesRegex(ValueError, "requires global drain") as evctx:
+            worker_upgrade.upgrade_worker_safely(cp_url=GATE_URL, token=SECRET_TOKEN, env={"CODE_MOWER_WORKER_TOKEN": "cmw-env-val-88"}, worker_id="cmw-env-val-88", target_version="3.2.0")
+        self.assertNotIn("cmw-env-val-88", str(evctx.exception))
+        for bad_upd, exp_u in (({"ok": False, "error": "ssh timed out"}, "ssh timed out"), (updok("mac-1", "3.2.0", restarted=False), "restart.restarted!=true"), (updok("mac-1", "3.2.0", cp_url="https://other.example.com"), "control-plane URL mismatch"), (updok("*", "3.2.0"), "valid post-restart worker_id"), (RuntimeError(f"boom {SECRET_TOKEN} cmw-env-tok-99"), "boom")):
             sr_u, sc_u = [""], [0]
             res_bu = worker_upgrade.upgrade_worker_safely(
-                cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0",
+                cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0", env={"CODE_MOWER_WORKER_TOKEN": "cmw-env-tok-99"},
                 worker_status_fn=lambda **_kw: _host_ok(),
                 drain_fn=lambda *_a, _sr=sr_u, **kw: (_sr.__setitem__(0, kw["reason"]), dres(kw["reason"]))[1],
-                worker_update_fn=lambda _u=bad_upd, **_kw: _u,
+                worker_update_fn=lambda _u=bad_upd, **_kw: (_ for _ in ()).throw(_u) if isinstance(_u, BaseException) else _u,
                 resume_fn=lambda *_a, **_kw: self.fail("must not resume on unverified update"),
                 status_fn=lambda *_a, _sr=sr_u, _sc=sc_u, **_kw: (_sc.__setitem__(0, _sc[0] + 1), _status_snap([_wrow("mac-1", "3.1.0", 95.0)]) if _sc[0] == 1 else _status_snap([_wrow("mac-1", "3.1.0", 100.0, draining=True, drained=True)], draining=[{"worker_id": "*", "reason": _sr[0], "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": did}], global_draining=True))[1],
             )
-            self.assertEqual((res_bu["ok"], exp_u in res_bu["error"], res_bu["resume"]["skipped"], bool(res_bu.get("drain_uncertain")), bool(res_bu.get("drain_retained"))), (False, True, True, True, False))
+            self.assertEqual((res_bu["ok"], exp_u in res_bu["error"], res_bu["drain"] is not None, res_bu["resume"]["skipped"], bool(res_bu.get("drain_uncertain")), bool(res_bu.get("drain_retained")), "cmw-env-tok-99" in json.dumps(res_bu)), (False, True, True, True, True, False, False))
 
         # Ambiguous acquire sets drain_uncertain; 409 skips resume; mismatched resume worker_id fails closed; lost drain sets drain_lost.
         ok_st = lambda *_a, **_kw: _status_snap([_wrow("mac-1", "3.1.0", 95.0)])  # noqa: E731
