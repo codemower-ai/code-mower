@@ -169,6 +169,13 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             (home / ".config" / "code-mower" / "fleet.json").write_text(json.dumps({"repos": ["not-a-repo"], "worker_host": "mac-mini.local"}), encoding="utf-8")
             t2 = upgrade_fleet._resolve_fleet_target_config(fleet_config=None, worker_host=None, skip_doctor=False, env={"HOME": str(home), "CODE_MOWER_FLEET_REPOS": ""}, home=home)
             self.assertEqual((t2.repos, t2.raw_host, t2.ssh_host, t2.host_label), ([], "mac-mini.local", "mac-mini.local", "mac-mini.local"))
+            # Unset repos resolves to None (preserving cwd auto-detection); explicit [] or env repo list resolves explicitly.
+            cfg_no_repos = home / "no-repos.json"
+            cfg_no_repos.write_text(json.dumps({}), encoding="utf-8")
+            self.assertIsNone(upgrade_fleet._resolve_fleet_target_config(fleet_config=cfg_no_repos, worker_host=None, skip_doctor=False, env={"HOME": str(home)}, home=home).repos)
+            cfg_no_repos.write_text(json.dumps({"repos": []}), encoding="utf-8")
+            self.assertEqual(upgrade_fleet._resolve_fleet_target_config(fleet_config=cfg_no_repos, worker_host=None, skip_doctor=False, env={"HOME": str(home)}, home=home).repos, [])
+            self.assertEqual(upgrade_fleet._resolve_fleet_target_config(fleet_config=None, worker_host=None, skip_doctor=False, env={"HOME": str(home), "CODE_MOWER_FLEET_REPOS": "a/b"}, home=home).repos, ["a/b"])
             for bad_doc in ({"worker_host": "   "}, {"host": 123}, {"worker_host": "a.local", "host": "b.local"}, {"repos": ["not-a-repo"]}):
                 cfg.write_text(json.dumps(bad_doc), encoding="utf-8")
                 with self.assertRaises((ValueError, runners.RunnerError)):
@@ -189,7 +196,7 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             # doctor_fleet.run_fleet_doctor(skip_worker=True, worker_host=None) skips worker checks even when runners_host + worker_enabled are set in fleet.json.
             cfg_rw = home / "runner-worker.json"
             cfg_rw.write_text(json.dumps({"repos": [], "runners_host": "runner.local", "worker_enabled": True}), encoding="utf-8")
-            skip_w_rep = doctor_fleet.run_fleet_doctor(fleet_repos=[], fleet_config=cfg_rw, cloud_gate_url="", worker_host=None, skip_worker=True, target_version="3.2.0", offline=True, skip_smoke=True, rules_check_fn=lambda: ({"status": "ok", "drifted_count": 0}, 0), worker_status_fn=lambda *_a: (_ for _ in ()).throw(AssertionError("must not probe runners_host when worker skipped")), env={"HOME": str(home)}, home=home)
+            skip_w_rep = doctor_fleet.run_fleet_doctor(fleet_repos=[], fleet_config=cfg_rw, cloud_gate_url="", worker_host=None, skip_worker=True, target_version="3.2.0", offline=False, skip_smoke=True, pypi_fetcher=lambda _t: "3.2.0", gh_api=lambda *_a, **_kw: ({}, 200, None), rules_check_fn=lambda: ({"status": "ok", "drifted_count": 0}, 0), runner_status_fn=lambda *_a: {"ok": True, "venv_version": "3.2.0", "runners": [], "issues": []}, worker_status_fn=lambda *_a: (_ for _ in ()).throw(AssertionError("must not probe runners_host when worker skipped")), env={"HOME": str(home)}, home=home)
             self.assertEqual({c.name: c.status for c in skip_w_rep.checks if c.name.startswith("fleet.worker_")}, {"fleet.worker_online": doctor_fleet.STATUS_SKIP, "fleet.worker_version": doctor_fleet.STATUS_SKIP})
             # Subprocess script only requires the parameter needed for the selected mode (worker_host without skip_worker succeeds when worker_host is set).
             stub_root = home / "stub_pkg"

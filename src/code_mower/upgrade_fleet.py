@@ -274,7 +274,7 @@ class FleetTargetConfig:
     """Validated fleet config, repo list, and worker host target (decoupled from legacy runners_host)."""
 
     cfg: dict[str, Any]
-    repos: list[str]
+    repos: list[str] | None
     raw_host: str | None
     ssh_host: str | None
     host_label: str
@@ -288,10 +288,16 @@ def _resolve_fleet_target_config(
     cfg, cfg_err = doctor_fleet._load_fleet_config(fleet_config=fleet_config, env=env, home=home)
     if cfg_err is not None:
         raise ValueError(cfg_err.message)
-    raw_repos = cfg.get("repos") if fleet_config is not None else (
-        str(env.get("CODE_MOWER_FLEET_REPOS") or "").strip() if "CODE_MOWER_FLEET_REPOS" in env else cfg.get("repos")
-    )
-    valid_repos = doctor_fleet._parse_repo_list(raw_repos) if not skip_doctor else []
+    if skip_doctor:
+        valid_repos: list[str] | None = None
+    elif fleet_config is not None:
+        valid_repos = doctor_fleet._parse_repo_list(cfg.get("repos")) if "repos" in cfg else None
+    elif "CODE_MOWER_FLEET_REPOS" in env:
+        valid_repos = doctor_fleet._parse_repo_list(str(env.get("CODE_MOWER_FLEET_REPOS") or "").strip())
+    elif "repos" in cfg:
+        valid_repos = doctor_fleet._parse_repo_list(cfg.get("repos"))
+    else:
+        valid_repos = None
 
     def _checked_host(val: object, label: str) -> str:
         if not isinstance(val, str) or not val.strip():
