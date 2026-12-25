@@ -163,15 +163,16 @@ class PrStewardBranchUpdateTests(unittest.TestCase):
             auto_reads: list[Any] = []
             rec_auto = _mk_auto(pol, lambda *a, **k: (auto_reads.append(a), ("version: 2\nsteward:\n  auto_update_branch: false\n", ".code-mower/policy.yml", SHA_A))[1])
             self.assertEqual((_run_upd(rec_auto, _snap(38, pol), pr38_conf), len(auto_reads), REPO in rec_auto._repo_policies), (("drifted", SHA_A), 1, False))
-            srv.setup_pr(41)
+            dup_c = [{"id": 1, "body": "a", "user": {"login": "u"}}, {"id": 1, "body": "dup", "user": {"login": "u"}}]
+            srv.setup_pr(41, comments=dup_c)
             srv.prs[(REPO, 41)]["comments"] = 2
-            self.assertEqual((_run_upd(rec2, _snap(41, pol), {**srv.prs[(REPO, 41)], "comments": 0}), _run_upd(rec2, _snap(41, pol, comments=({"id": 1, "body": "a", "user": {"login": "u"}}, {"id": 2, "body": "b", "user": {"login": "u"}})), srv.prs[(REPO, 41)])), (("drifted", SHA_A), ("skipped", None)))
+            self.assertEqual((_run_upd(rec2, _snap(41, pol), {**srv.prs[(REPO, 41)], "comments": 0}), _run_upd(rec2, _snap(41, pol, comments=tuple(dup_c)), srv.prs[(REPO, 41)]), _run_upd(rec2, _snap(41, pol, comments=({"id": 1, "body": "a", "user": {"login": "u"}}, {"id": 2, "body": "b", "user": {"login": "u"}})), srv.prs[(REPO, 41)])), (("drifted", SHA_A), ("skipped", None), ("skipped", None)))
             store.try_reserve_steward_branch_update(REPO, 38, head_sha=SHA_A, now=srv.clock())
             self.assertEqual(_run_upd(rec2, _snap(38, pol, comments=({"id": 599, "body": _lineage_body(38, SHA_A), "user": {"login": "owner"}},)), pr38_conf), ("ambiguous", None))
             srv.setup_pr(40)
             rec_meta = _mk_rec()
-            rec_meta._client.update_pr_branch = lambda *a, **k: (srv.prs[(REPO, 40)].__setitem__("labels", [{"name": "builder:codex"}]), (_ for _ in ()).throw(GitHubAppAuthError("reset")))[1]  # type: ignore[method-assign]
-            self.assertEqual((_run_upd(rec_meta, _snap(40, pol), _conf(40)), store.get_steward_branch_update_status(REPO, 40, head_sha=SHA_A, now=srv.clock())), (("drifted", SHA_A), "pending"))
+            rec_meta._client.update_pr_branch = lambda *a, **k: (srv.clock.sleep(95.0), srv.prs[(REPO, 40)].__setitem__("labels", [{"name": "builder:codex"}]), (_ for _ in ()).throw(GitHubAppAuthError("reset")))[2]  # type: ignore[method-assign]
+            self.assertEqual((_run_upd(rec_meta, _snap(40, pol), _conf(40)), store.get_steward_branch_update_status(REPO, 40, head_sha=SHA_A, now=srv.clock() + 45.0)), (("drifted", SHA_A), "pending"))
             srv.setup_pr(43)
             rec_nr, nr_ops, nr_merges = _mk_rec(), [], []
             rec_nr._reconcile_active_pr_ops = lambda snap, *a, **k: (nr_ops.append(snap.pr_number), srv.prs[(REPO, 43)].__setitem__("labels", [{"name": "builder:codex"}]), None)[2]  # type: ignore[method-assign]
