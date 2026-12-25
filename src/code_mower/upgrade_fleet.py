@@ -145,6 +145,11 @@ def _strict_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
+def _sanitize_remote_text(val: object, *, fallback: str = "") -> str:
+    clean = " ".join("".join(ch if (32 <= ord(ch) < 127) else " " for ch in str(val or "")).split())[:64]
+    return worker_upgrade._scrub(clean or fallback, *_env_secret_values(os.environ))
+
+
 def verify_control_plane_readyz(
     url: str, *, target_version: str, allow_insecure_localhost: bool = False,
     timeout_seconds: float = DEFAULT_CLOUD_GATE_TIMEOUT_SECONDS,
@@ -193,7 +198,7 @@ def verify_control_plane_readyz(
             last_err = f"/readyz timed out waiting for v{valid_ver}"
             break
         if err is not None:
-            last_err = f"/readyz unreachable ({err})"
+            last_err = f"/readyz unreachable ({_sanitize_remote_text(err, fallback='error')})"
         elif code != 200:
             last_err = f"/readyz returned HTTP {code}"
         else:
@@ -204,14 +209,14 @@ def verify_control_plane_readyz(
             if not isinstance(parsed, Mapping) or parsed.get("schema") != doctor_fleet.CLOUD_GATE_HEALTH_SCHEMA:
                 last_err = "/readyz returned invalid Cloud Gate health payload"
             elif str(parsed.get("status") or "").strip().lower() != "ok" or parsed.get("owner_action"):
-                last_err = f"/readyz unhealthy (status={str(parsed.get('status') or 'unhealthy').strip()[:64]})"
+                last_err = f"/readyz unhealthy (status={_sanitize_remote_text(parsed.get('status'), fallback='unhealthy')})"
             elif not isinstance(obs := parsed.get("version"), str) or not obs.strip():
                 last_err = "/readyz did not report a Cloud Gate version"
             else:
                 try:
                     obs_norm = self_update.validate_version(obs.strip())
                 except ValueError:
-                    last_err = f"/readyz reported invalid version {obs.strip()[:64]!r}"
+                    last_err = f"/readyz reported invalid version {_sanitize_remote_text(obs, fallback='invalid')!r}"
                 else:
                     if self_update._parse_version(obs_norm) == target_parsed:
                         if float(monotonic()) > deadline:

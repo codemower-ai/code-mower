@@ -15,7 +15,7 @@ if str(p := Path(__file__).resolve().parents[1] / "src") not in sys.path:
 
 from code_mower import doctor_fleet, upgrade_fleet, worker, worker_service  # noqa: E402
 
-SECRET_TOKEN = "cmw-fleet-tok-99"
+SECRET_TOKEN = "worker-cred-val"
 GATE_URL = "https://gate.example.com"
 
 
@@ -131,6 +131,10 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             t_bad = [0.0]
             bad_json = upgrade_fleet.verify_control_plane_readyz(GATE_URL, target_version="3.2.0", timeout_seconds=1.0, poll_interval=1.0, http_get=lambda *_a, _b=raw_bad: (200, _b, None), sleep=lambda s, _t=t_bad: _t.__setitem__(0, _t[0] + s), monotonic=lambda _t=t_bad: _t[0])
             self.assertEqual((bad_json["ok"], "invalid Cloud Gate health payload" in bad_json["error"]), (False, True))
+        # Remote /readyz status control chars/newlines are sanitized and length-clamped in error messages.
+        t_ctl = [0.0]
+        ctl_res = upgrade_fleet.verify_control_plane_readyz(GATE_URL, target_version="3.2.0", timeout_seconds=1.0, poll_interval=1.0, http_get=lambda *_a: (200, _readyz("3.2.0", status="degraded\n\x1b[31mfake"), None), sleep=lambda s: t_ctl.__setitem__(0, t_ctl[0] + s), monotonic=lambda: t_ctl[0])
+        self.assertEqual((ctl_res["ok"], "\n" in ctl_res["error"], "\x1b" in ctl_res["error"], "degraded" in ctl_res["error"]), (False, False, False, True))
 
 
 if __name__ == "__main__":
