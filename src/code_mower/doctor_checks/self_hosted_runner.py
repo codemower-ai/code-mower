@@ -254,7 +254,7 @@ _RUNNER_AUTH_PROBE_ENV_ALLOWLIST: Mapping[str, frozenset[str]] = {
 }
 _CLAUDE_RUNNER_AUTH_PROBE_ARGS: tuple[str, ...] = (
     "--print", "--output-format", "json", "--no-session-persistence",
-    "--setting-sources", "local", "--strict-mcp-config",
+    "--setting-sources", "", "--strict-mcp-config",
     "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands",
     "--tools", "", "--model", "sonnet", "--max-budget-usd", "0.25",
     "Reply with exactly: ok",
@@ -333,6 +333,7 @@ def _check_codex_auth_probe(
                 check=False,
                 timeout=timeout_seconds,
                 env=child_env,
+                cwd=raw,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             return DoctorCheck(
@@ -410,14 +411,16 @@ def _check_claude_auth_probe(
     timeout_seconds = max(1, _CLAUDE_RUNNER_AUTH_PROBE_TIMEOUT_SECONDS, int(http_timeout))
     env_detail: dict[str, Any] = {"probe_env": "allowlisted"}
     try:
-        completed = run(
-            [resolved, *probe_args],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=timeout_seconds,
-            env=child_env,
-        )
+        with tempfile.TemporaryDirectory(prefix="code-mower-claude-runner-probe-") as raw:
+            completed = run(
+                [resolved, *probe_args],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=timeout_seconds,
+                env=child_env,
+                cwd=raw,
+            )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return DoctorCheck(
             name="runtime.runner_cli_auth",

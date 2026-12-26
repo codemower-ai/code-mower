@@ -270,7 +270,7 @@ class SelfHostedRunnerDoctorTests(unittest.TestCase):
         self.assertNotIn("service-token", json.dumps(claude_check.detail))
 
     def test_runner_cli_auth_ignores_repo_command_args_and_unlisted_env(self) -> None:
-        observed: list[tuple[list[str], dict[str, str]]] = []
+        observed: list[tuple[list[str], dict[str, str], str]] = []
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir, repo_dir = Path(tmp) / "bin", Path(tmp) / "repo"
             bin_dir.mkdir()
@@ -280,7 +280,7 @@ class SelfHostedRunnerDoctorTests(unittest.TestCase):
                 (bin_dir / name).chmod(0o755)
 
             def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-                observed.append((list(command), dict(kwargs["env"])))
+                observed.append((list(command), dict(kwargs["env"]), str(kwargs.get("cwd") or "")))
                 out = "ok" if Path(command[0]).name == "codex" else json.dumps({"result": "ok"})
                 return subprocess.CompletedProcess(command, 0, out, "")
 
@@ -309,12 +309,14 @@ class SelfHostedRunnerDoctorTests(unittest.TestCase):
             )
 
         self.assertEqual([check.status for check in checks], ["pass", "pass"])
-        (codex_cmd, codex_env), (claude_cmd, claude_env) = observed
+        (codex_cmd, codex_env, codex_cwd), (claude_cmd, claude_env, claude_cwd) = observed
         self.assertEqual((Path(codex_cmd[0]).name, codex_cmd[1]), ("codex", "exec"))
         self.assertEqual(codex_env.get("OPENAI_API_KEY"), "fake-openai-value")
         self.assertFalse({"GITHUB_TOKEN", "DISPATCH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"} & set(codex_env))
         self.assertEqual(Path(claude_cmd[0]).name, "claude")
         self.assertIn("--no-session-persistence", claude_cmd)
+        self.assertEqual(claude_cmd[claude_cmd.index("--setting-sources") + 1], "")
+        self.assertTrue(codex_cwd and claude_cwd and repo_dir.name not in codex_cwd and repo_dir.name not in claude_cwd)
         self.assertNotIn("-c", claude_cmd)
         self.assertEqual(claude_env.get("CLAUDE_CODE_OAUTH_TOKEN"), "fake-oauth-value")
         self.assertFalse({"GITHUB_TOKEN", "DISPATCH_TOKEN", "OPENAI_API_KEY"} & set(claude_env))
