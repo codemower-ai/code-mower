@@ -280,7 +280,7 @@ def _resolve_trusted_runner_cli(
         extra_allowlist=_RUNNER_NETWORK_ENV_ALLOWLIST | _RUNNER_AUTH_PROBE_ENV_ALLOWLIST.get(provider, frozenset()),
     )
     resolved_pair = next(
-        ((c, os.path.realpath(r)) for c in candidate_local_cli_commands(trusted_lane, env=environ) if (r := which_trusted(c, path=child_env["PATH"], root=root))),
+        ((c, os.path.join(os.path.realpath(os.path.dirname(r) or "."), os.path.basename(r))) for c in candidate_local_cli_commands(trusted_lane, env=environ) if (r := which_trusted(c, path=child_env["PATH"], root=root))),
         None,
     )
     return trusted_lane, resolved_pair, child_env
