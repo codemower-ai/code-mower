@@ -488,17 +488,31 @@ def _strip_redirections_and_fds(scanned: Sequence[tuple[str, str, int]]) -> tupl
     return words, fd_map
 
 
-def _parse_shell_opts(toks: Sequence[str], idx: int) -> tuple[int, bool, bool, bool]:
-    base, j, n, saw_c, saw_s, noexec, non_exec = _tok_basename(toks[idx]), idx + 1, len(toks), False, False, False, False
+def _parse_shell_opts_detail(toks: Sequence[str], idx: int) -> tuple[int, bool, bool, bool, bool, bool]:
+    base, j, n = _tok_basename(toks[idx]), idx + 1, len(toks)
+    saw_c = saw_s = noexec = non_exec = verbose = info_exit = False
+
+    def _apply_named(name: str, enabling: bool) -> None:
+        nonlocal noexec, verbose
+        norm = name.lower().replace("_", "")
+        if base == "zsh":
+            norm = norm.replace("-", "")
+            if norm in {"exec", "nonoexec"}: noexec = not enabling; return  # noqa: E701, E702
+            if norm == "noverbose": verbose = not enabling; return  # noqa: E701, E702
+        if norm == "noexec": noexec = enabling  # noqa: E701
+        elif norm == "verbose": verbose = enabling  # noqa: E701
+
     while j < n and toks[j].startswith(("-", "+")):
         opt = toks[j]
         if opt in {"--", "-"}:
-            return j + 1, saw_c, saw_s, noexec or non_exec
+            return j + 1, saw_c, saw_s, noexec or non_exec, verbose, info_exit
         if opt.startswith("--"):
-            if base == "bash" and opt == "--noexec":
-                noexec = True
-            elif base == "bash" and opt in {"--dump-strings", "--dump-po-strings", "--version", "--help"}:
+            if base in {"bash", "zsh"} and opt in {"--version", "--help"}:
+                non_exec = info_exit = True
+            elif base == "bash" and opt in {"--dump-strings", "--dump-po-strings"}:
                 non_exec = True
+            elif base == "zsh" or (base == "bash" and opt in {"--noexec", "--verbose"}):
+                _apply_named(opt[2:], True)
             j += 2 if (base == "bash" and opt in {"--rcfile", "--init-file"}) else 1
             continue
         enabling, arg_pos = opt.startswith("-"), j + 1
@@ -506,15 +520,21 @@ def _parse_shell_opts(toks: Sequence[str], idx: int) -> tuple[int, bool, bool, b
             if enabling and c == "c": saw_c = True  # noqa: E701
             elif enabling and c == "s": saw_s = True  # noqa: E701
             elif c == "n": noexec = enabling  # noqa: E701
+            elif c == "v": verbose = enabling  # noqa: E701
             elif enabling and c == "D" and base == "bash": non_exec = True  # noqa: E701
             elif c == "o":
-                if arg_pos < n and toks[arg_pos].lower().replace("_", "") == "noexec":
-                    noexec = enabling
+                if arg_pos < n:
+                    _apply_named(toks[arg_pos], enabling)
                 arg_pos += 1
             elif c == "O" and base == "bash":
                 arg_pos += 1
         j = arg_pos
-    return j, saw_c, saw_s, noexec or non_exec
+    return j, saw_c, saw_s, noexec or non_exec, verbose, info_exit
+
+
+def _parse_shell_opts(toks: Sequence[str], idx: int) -> tuple[int, bool, bool, bool]:
+    j, saw_c, saw_s, noexec, _, _ = _parse_shell_opts_detail(toks, idx)
+    return j, saw_c, saw_s, noexec
 
 
 def _shell_input_fd(toks: Sequence[str]) -> int | None:
@@ -529,21 +549,52 @@ def _shell_input_fd(toks: Sequence[str]) -> int | None:
     return _fd_path_num(toks[j])
 
 
-def _pipe_input_sources(words: Sequence[str], fd_map: Mapping[int, tuple[str, Any]]) -> list[tuple[str, Any]]:
+def _pipe_propagated_sources(
+    words: Sequence[str],
+    fd_map: Mapping[int, tuple[str, Any]],
+    *,
+    pipe_stderr: bool = False,
+) -> list[tuple[str, Any]]:
     idx, _ = _skip_shell_prefixes(words)
-    if idx < len(words) and _tok_basename(words[idx]) == "cat":
-        args: list[str] = []
-        end_opts = False
-        for w in words[idx + 1 :]:
-            if not end_opts and w == "--":
-                end_opts = True
-            elif not end_opts and w.startswith("-") and w != "-":
-                continue
-            else:
-                args.append(w)
-        if args:
-            return [src for a in args if (fd := (0 if a == "-" else _fd_path_num(a))) is not None and (src := fd_map.get(fd)) is not None]
-    return [fd_map[0]]
+    stdout_to_pipe = fd_map.get(1) == ("stdout", None)
+    stderr_to_pipe = stdout_to_pipe if pipe_stderr else (fd_map.get(2) == ("stdout", None))
+    if idx < len(words):
+        base = _tok_basename(words[idx])
+        if base in {"sh", "bash", "zsh", "dash"}:
+            j, saw_c, saw_s, noexec, verbose, info_exit = _parse_shell_opts_detail(words, idx)
+            if noexec:
+                if verbose and not info_exit and not saw_c and stderr_to_pipe:
+                    in_fd = 0 if (saw_s or j >= len(words)) else _fd_path_num(words[j])
+                    return [src] if (in_fd is not None and (src := fd_map.get(in_fd)) is not None) else []
+                return []
+            return [fd_map[0]] if stdout_to_pipe else []
+        if base == "tee":
+            writes_pipe = stdout_to_pipe
+            end_opts = False
+            for w in words[idx + 1 :]:
+                if not end_opts and w == "--":
+                    end_opts = True
+                elif not end_opts and w.startswith("-") and w != "-":
+                    if w in {"--help", "--version"}:
+                        return []
+                elif (fd := _fd_path_num(w)) is not None and fd_map.get(fd) == ("stdout", None):
+                    writes_pipe = True
+            return [fd_map[0]] if writes_pipe else []
+        if base == "cat":
+            if not stdout_to_pipe:
+                return []
+            args: list[str] = []
+            end_opts = False
+            for w in words[idx + 1 :]:
+                if not end_opts and w == "--":
+                    end_opts = True
+                elif not end_opts and w.startswith("-") and w != "-":
+                    continue
+                else:
+                    args.append(w)
+            if args:
+                return [src for a in args if (fd := (0 if a == "-" else _fd_path_num(a))) is not None and (src := fd_map.get(fd)) is not None]
+    return [fd_map[0]] if stdout_to_pipe else []
 
 
 def _mask_gha_exprs(text: str) -> str:
@@ -626,7 +677,7 @@ def _split_shell_segments(run_s: str, *, _hd_depth: int = 0) -> list[str]:
                 for sub in _extract_unquoted_heredoc_cmdsubs(joined):
                     segs.extend(_split_shell_segments(sub, _hd_depth=_hd_depth + 1))
 
-    def _flush(*, end_pipeline: bool = False) -> None:
+    def _flush(*, end_pipeline: bool = False, pipe_stderr: bool = False) -> None:
         nonlocal after_pipe
         if cur:
             raw_s = "".join(cur)
@@ -643,15 +694,12 @@ def _split_shell_segments(run_s: str, *, _hd_depth: int = 0) -> list[str]:
                         elif in_src[0] == "pipe" and after_pipe:
                             for hd in pipe_heredocs: hd[2] = True  # noqa: E701
                     if not end_pipeline:
-                        if fd_map[1] != ("stdout", None):
+                        sources = _pipe_propagated_sources(words, fd_map, pipe_stderr=pipe_stderr)
+                        if not any(src[0] == "pipe" for src in sources):
                             pipe_heredocs.clear()
-                        else:
-                            sources = _pipe_input_sources(words, fd_map)
-                            if not any(src[0] == "pipe" for src in sources):
-                                pipe_heredocs.clear()
-                            for src in sources:
-                                if src[0] == "heredoc" and (hd := seg_heredocs.get(src[1])) is not None:
-                                    pipe_heredocs.append(hd)
+                        for src in sources:
+                            if src[0] == "heredoc" and (hd := seg_heredocs.get(src[1])) is not None:
+                                pipe_heredocs.append(hd)
             cur.clear()
         seg_heredocs.clear()
         if end_pipeline:
@@ -735,8 +783,9 @@ def _split_shell_segments(run_s: str, *, _hd_depth: int = 0) -> list[str]:
                 elif ch == ";": _flush(end_pipeline=True)  # noqa: E701
                 elif ch in "&|" and i + 1 < n and raw[i + 1] == ch: _flush(end_pipeline=True); i += 2; continue  # noqa: E701, E702
                 elif ch == "|":
-                    _flush(); after_pipe = ends_pipe = True  # noqa: E702
-                    if i + 1 < n and raw[i + 1] == "&": i += 2; continue  # noqa: E701, E702
+                    pipe_stderr = i + 1 < n and raw[i + 1] == "&"
+                    _flush(pipe_stderr=pipe_stderr); after_pipe = ends_pipe = True  # noqa: E702
+                    if pipe_stderr: i += 2; continue  # noqa: E701, E702
                 elif ch == "&" and (i == 0 or raw[i - 1] not in "<>") and (i + 1 >= n or raw[i + 1] != ">"):
                     _flush(end_pipeline=True)
                 elif ch == "<" and i + 1 < n and raw[i + 1] == "<":
