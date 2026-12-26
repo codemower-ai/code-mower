@@ -101,6 +101,29 @@ def _is_zero_legacy_runners_check(item: Any) -> bool:
     return _sanitize_id(name) == "fleet.runners" and st == STATUS_SKIP and isinstance(det, Mapping) and isinstance(rc := det.get("runner_count"), int) and not isinstance(rc, bool) and rc == 0
 
 
+def _smoke_from_doctor_worker_check(doc_checks: Any, providers: Sequence[str] | None = None) -> Mapping[str, Any] | None:
+    if not isinstance(doc_checks, Sequence) or isinstance(doc_checks, (str, bytes)):
+        return None
+    for item in doc_checks:
+        name = (item.get("name") or item.get("id")) if isinstance(item, Mapping) else getattr(item, "name", None)
+        if _sanitize_id(name) != "fleet.worker_smoke":
+            continue
+        st = str((item.get("status") if isinstance(item, Mapping) else getattr(item, "status", "")) or "").strip().lower()
+        if st == STATUS_SKIP:
+            return None
+        det = item.get("detail") if isinstance(item, Mapping) else getattr(item, "detail", None)
+        lanes = det.get("lanes") if isinstance(det, Mapping) and isinstance(det.get("lanes"), Mapping) else {}
+        checks = [{"provider": str(k).strip().lower(), "ok": str(v).strip().lower() == STATUS_OK, "status": str(v)} for k, v in lanes.items() if str(k).strip()]
+        if providers is not None:
+            req = {str(p).strip().lower() for p in providers}
+            if not req <= {c["provider"] for c in checks}:
+                return None
+            checks = [c for c in checks if c["provider"] in req]
+            return {"ok": bool(checks) and all(c["ok"] for c in checks), "status": STATUS_OK if (checks and all(c["ok"] for c in checks)) else "failed", "checks": checks}
+        return {"ok": st == STATUS_PASS, "status": STATUS_OK if st == STATUS_PASS else "failed", "checks": checks}
+    return None
+
+
 def _normalize_health(doctor_report: doctor_fleet.FleetReport | Mapping[str, Any], smoke_report: Mapping[str, Any] | None) -> tuple[str, str, list[str], list[str], dict[str, int], set[str]]:
     failing, warning, skipped, zero_legacy_runners = set(), set(), set(), False
     doc_checks = doctor_report.checks if isinstance(doctor_report, doctor_fleet.FleetReport) else doctor_report.get("checks")
@@ -145,9 +168,10 @@ def _valid_entry(data: Any) -> bool:
 def _scope_covers(cur: Mapping[str, Any], prev: Any) -> bool:
     if not isinstance(prev, Mapping): return False  # noqa: E701
     return set(prev.get("repos") or ()) <= set(cur.get("repos") or ()) and set(prev.get("smoke_providers") or ()) <= set(cur.get("smoke_providers") or ()) and (bool(prev.get("offline")) or not bool(cur.get("offline"))) and (bool(prev.get("skip_smoke")) or not bool(cur.get("skip_smoke"))) and _scope_runners_host(cur) == _scope_runners_host(prev) and str(cur.get("worker_host") or "") == str(prev.get("worker_host") or "") and (not prev.get("cloud_gate_url") or cur.get("cloud_gate_url") == prev.get("cloud_gate_url")) and str(cur.get("gh_host") or "github.com").lower() == str(prev.get("gh_host") or "github.com").lower()
-def _is_unverified(cid: str, cur: Mapping[str, Any], prev: Mapping[str, Any] | None, skipped: set[str]) -> bool:
+def _is_unverified(cid: str, cur: Mapping[str, Any], prev: Mapping[str, Any] | None, skipped: set[str], *, zero_legacy_runners: bool = False) -> bool:
     if cid in skipped or any(cid.startswith(f"{s}.") for s in skipped) or ("fleet.repos" in skipped and cid.startswith(("fleet.repo.", "fleet.credentials.", "fleet.vars."))): return True  # noqa: E701
-    if cid in {"smoke.runner", "smoke.venv"}: return bool(cur["skip_smoke"])  # noqa: E701
+    if cid == "smoke.venv": return False if zero_legacy_runners else bool(cur["skip_smoke"])  # noqa: E701
+    if cid == "smoke.runner": return bool(cur["skip_smoke"])  # noqa: E701
     if cid.startswith("smoke."): return bool(cur["skip_smoke"]) or cid[6:] not in set(cur["smoke_providers"])  # noqa: E701
     if cur["offline"] and not (isinstance(prev, Mapping) and prev.get("offline")):
         return (_scope_runners_host(cur) != "local") if cid == "fleet.runners" else (cid not in {"fleet.config", "fleet.release_target", "fleet.agent_rules"})
@@ -343,12 +367,16 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
             if runners_smoke_fn is not None:
                 smoke_report = runners_smoke_fn(host=smoke_host, providers=valid_providers, timeout=smoke_timeout)
             elif use_worker_smoke:
-                safe_env = {k: v for k, v in eff_env.items() if k != worker.WORKER_TOKEN_ENV_KEY}
-                def _safe_run(*a: Any, **kw: Any) -> subprocess.CompletedProcess[str]:
-                    raw_e = kw.get("env")
-                    kw["env"] = dict(safe_env) if raw_e is None else {k: v for k, v in raw_e.items() if k != worker.WORKER_TOKEN_ENV_KEY}
-                    return subprocess.run(*a, **kw)
-                smoke_report = worker_service.run_worker_smoke(host=smoke_host, lanes=(valid_providers if providers is not None else None), timeout=smoke_timeout, run=(_safe_run if smoke_host is not None else None), env=safe_env, home=home)
+                doc_ws = None if worker_only else _smoke_from_doctor_worker_check(doc_checks_seq, valid_providers if providers is not None else None)
+                if doc_ws is not None:
+                    smoke_report = doc_ws
+                else:
+                    safe_env = {k: v for k, v in eff_env.items() if k != worker.WORKER_TOKEN_ENV_KEY}
+                    def _safe_run(*a: Any, **kw: Any) -> subprocess.CompletedProcess[str]:
+                        raw_e = kw.get("env")
+                        kw["env"] = dict(safe_env) if raw_e is None else {k: v for k, v in raw_e.items() if k != worker.WORKER_TOKEN_ENV_KEY}
+                        return subprocess.run(*a, **kw)
+                    smoke_report = worker_service.run_worker_smoke(host=smoke_host, lanes=(valid_providers if providers is not None else None), timeout=smoke_timeout, run=(_safe_run if smoke_host is not None else None), env=safe_env, home=home)
             else:
                 smoke_report = runners.run_runners_smoke(host=smoke_host, providers=valid_providers, timeout=smoke_timeout, env=eff_env, home=home)
         except (runners.RunnerError, worker_service.WorkerServiceError): smoke_report = {"ok": False, "status": "error", "checks": []}  # noqa: E701
@@ -387,8 +415,8 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
         now = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
         now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
         prev_scope = prev_state.get("scope") if prev_state is not None else None
-        unv_fail = sorted({c for e in src_entries if e.get("status") != STATUS_OK for c in (e.get("failing_checks") or ()) if _is_unverified(c, cur_scope, e.get("scope"), skipped_checks)})
-        unv_warn = sorted({c for e in src_entries if e.get("status") != STATUS_OK for c in (e.get("warning_checks") or ()) if _is_unverified(c, cur_scope, e.get("scope"), skipped_checks)} - set(unv_fail))
+        unv_fail = sorted({c for e in src_entries if e.get("status") != STATUS_OK for c in (e.get("failing_checks") or ()) if _is_unverified(c, cur_scope, e.get("scope"), skipped_checks, zero_legacy_runners=zero_legacy_runners)})
+        unv_warn = sorted({c for e in src_entries if e.get("status") != STATUS_OK for c in (e.get("warning_checks") or ()) if _is_unverified(c, cur_scope, e.get("scope"), skipped_checks, zero_legacy_runners=zero_legacy_runners)} - set(unv_fail))
         incomplete_ok = status == STATUS_OK and bool(unv_fail or unv_warn)
         saved_scope = cur_scope
         if not incomplete_ok and (unv_fail or unv_warn):

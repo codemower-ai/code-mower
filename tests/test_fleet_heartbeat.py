@@ -297,15 +297,21 @@ class FleetHeartbeatTests(unittest.TestCase):
                 ws_calls[0]["run"](["ssh", "cfg-worker.local"])  # type: ignore[operator]
             self.assertEqual((len(ws_calls), ws_calls[0]["host"], ws_calls[0]["lanes"], "CODE_MOWER_WORKER_TOKEN" in ws_calls[0]["env"], "CODE_MOWER_WORKER_TOKEN" in ssh_envs[0]), (1, "cfg-worker.local", ["antigravity"], False, False))
 
-            # Probed 0-runner fleet.runners SKIP recovers cleanly without legacy smoke.venv warnings and routes dual-config smoke to worker_service.
+            # Probed 0-runner fleet.runners SKIP recovers prior fleet.runners & smoke.venv (even with --skip-smoke), suppresses legacy venv warnings, and reuses doctor fleet.worker_smoke on dual-host without running worker smoke twice.
             zero_state = root / "hb-zero.json"
             zero_doc = lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_SKIP, "skipped (0 legacy Actions runners registered on cfg-worker.local)", detail={"host": "cfg-worker.local", "runner_count": 0}))  # noqa: E731
-            fleet_heartbeat.run_fleet_heartbeat(state_file=zero_state, runners_host="cfg-worker.local", fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_FAIL, "stale")), runners_smoke_fn=ok_smoke, now_fn=lambda: T0, env={}, home=root)
-            r_zero_rec = fleet_heartbeat.run_fleet_heartbeat(state_file=zero_state, runners_host="cfg-worker.local", fleet_doctor_fn=zero_doc, runners_smoke_fn=lambda **_k: _smoke(("claude", True, "ok"), venv_issues=["shared runner venv missing"]), now_fn=lambda: T0 + timedelta(hours=1), env={}, home=root)
-            self.assertEqual((r_zero_rec["status"], r_zero_rec["transition"], r_zero_rec["warning_checks"]), ("ok", "recovered", []))
+            fleet_heartbeat.run_fleet_heartbeat(state_file=zero_state, runners_host="cfg-worker.local", fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_FAIL, "stale")), runners_smoke_fn=lambda **_k: _smoke(("claude", True, "ok"), venv_issues=["missing"]), now_fn=lambda: T0, env={}, home=root)
+            r_zero_skip = fleet_heartbeat.run_fleet_heartbeat(state_file=zero_state, runners_host="cfg-worker.local", skip_smoke=True, fleet_doctor_fn=zero_doc, now_fn=lambda: T0 + timedelta(hours=1), env={}, home=root)
+            self.assertEqual((r_zero_skip["status"], r_zero_skip["transition"], r_zero_skip["warning_checks"]), ("ok", "recovered", []))
+            r_zero_rec = fleet_heartbeat.run_fleet_heartbeat(state_file=zero_state, runners_host="cfg-worker.local", fleet_doctor_fn=zero_doc, runners_smoke_fn=lambda **_k: _smoke(("claude", True, "ok"), venv_issues=["shared runner venv missing"]), now_fn=lambda: T0 + timedelta(hours=2), env={}, home=root)
+            self.assertEqual((r_zero_rec["status"], r_zero_rec["warning_checks"]), ("ok", []))
+            zero_with_ws = lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_SKIP, "skipped (0 legacy Actions runners registered on legacy.local)", detail={"host": "legacy.local", "runner_count": 0}), DoctorCheck("fleet.worker_smoke", STATUS_PASS, "worker smoke passed (claude:ok, codex:ok)", detail={"lanes": {"claude": "ok", "codex": "ok"}}))  # noqa: E731
+            with patch.object(fleet_heartbeat.worker_service, "run_worker_smoke", side_effect=AssertionError("must reuse doctor fleet.worker_smoke on dual-host")), patch.object(runners, "run_runners_smoke", side_effect=AssertionError("must not call legacy runners smoke when 0 legacy runners and worker_host set")):
+                r_dual_reuse = fleet_heartbeat.run_fleet_heartbeat(state_file=zero_state, fleet_config=cfg, runners_host="legacy.local", fleet_doctor_fn=zero_with_ws, now_fn=lambda: T0 + timedelta(hours=3), env={}, home=root)
+            self.assertEqual((r_dual_reuse["status"], r_dual_reuse["counts"]["smoke_passed"]), ("ok", 2))
             dual_ws: list[object] = []
             with patch.object(fleet_heartbeat.worker_service, "run_worker_smoke", side_effect=lambda **kw: (dual_ws.append(kw["host"]), _smoke(("claude", True, "ok")))[1]), patch.object(runners, "run_runners_smoke", side_effect=AssertionError("must not call legacy runners smoke when 0 legacy runners and worker_host set")):
-                fleet_heartbeat.run_fleet_heartbeat(state_file=zero_state, fleet_config=cfg, runners_host="legacy.local", fleet_doctor_fn=zero_doc, now_fn=lambda: T0 + timedelta(hours=2), env={}, home=root)
+                fleet_heartbeat.run_fleet_heartbeat(state_file=zero_state, fleet_config=cfg, runners_host="legacy.local", fleet_doctor_fn=zero_doc, now_fn=lambda: T0 + timedelta(hours=4), env={}, home=root)
             self.assertEqual(dual_ws, ["cfg-worker.local"])
 
             # Partial worker smoke (--providers subset) cannot falsely clear a prior smoke failure; full worker smoke recovers it.
