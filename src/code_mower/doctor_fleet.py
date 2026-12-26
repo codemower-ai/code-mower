@@ -1590,6 +1590,7 @@ def _probe_runners(runners_host: str | None, *, target_ver: str, timeout: float,
         payload.get("runner_count"), payload.get("runners"), payload.get("issues"),
         payload.get("session_create_plists"), payload.get("healthy"),
     )
+    raw_action, raw_host, raw_schema = payload.get("action"), payload.get("host"), payload.get("schema_version")
     if (
         not isinstance(raw_runners, list)
         or not all(isinstance(r, Mapping) for r in raw_runners)
@@ -1599,11 +1600,17 @@ def _probe_runners(runners_host: str | None, *, target_ver: str, timeout: float,
         or (raw_issues is not None and not isinstance(raw_issues, list))
         or (raw_sc is not None and not isinstance(raw_sc, list))
         or (raw_healthy is not None and not isinstance(raw_healthy, bool))
+        or (raw_action is not None and raw_action != "status")
+        or (raw_host is not None and raw_host != host)
+        or (raw_schema is not None and raw_schema != runners.SCHEMA_VERSION)
     ):
         return DoctorCheck("fleet.runners", STATUS_FAIL, f"runner host {host} returned malformed status payload", detail={"host": host}), payload
     if raw_count == 0:
         if (
-            not raw_sc
+            raw_action == "status"
+            and raw_host == host
+            and raw_schema == runners.SCHEMA_VERSION
+            and not raw_sc
             and all(isinstance(it, str) and it.startswith(_SHARED_VENV_ISSUE_PREFIXES) for it in (raw_issues or ()))
             and (raw_healthy is not False or bool(raw_issues))
             and (raw_healthy is not True or not raw_issues)

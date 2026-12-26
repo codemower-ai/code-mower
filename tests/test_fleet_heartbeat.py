@@ -293,6 +293,10 @@ class FleetHeartbeatTests(unittest.TestCase):
             fleet_heartbeat.run_fleet_heartbeat(state_file=zp_state, runners_host="legacy.local", fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_PASS, "ok")), runners_smoke_fn=lambda **_k: (_ for _ in ()).throw(runners.RunnerError("ssh failed")), now_fn=lambda: T0, env={})
             zp_rec = fleet_heartbeat.run_fleet_heartbeat(state_file=zp_state, runners_host="legacy.local", fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_SKIP, "skipped (0 legacy Actions runners registered on legacy.local)", detail={"host": "legacy.local", "runner_count": 0})), runners_smoke_fn=lambda **_k: self.fail("zero-runner host must not run legacy runner smoke"), now_fn=lambda: T0 + timedelta(hours=1), env={})
             self.assertEqual((seen_skip, r1["transition"], r2["transition"], r2["should_notify"], r3["transition"], r4["transition"], r5["transition"], r5["should_notify"], r6["transition"], r7["transition"], w_inc_skip["transition"], z_rec["transition"], z_rec["status"], zp_rec["transition"], zp_rec["status"]), ([True, True, False, True, True], "degraded", "initial_ok", False, "initial_ok", "degraded", "initial_ok", False, "degraded", "initial_ok", "incomplete", "recovered", "ok", "recovered", "ok"))
+            with self.assertRaisesRegex(ValueError, "--providers requires active legacy self-hosted runners"):
+                fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_config=cfg_a, providers="claude", fleet_doctor_fn=ok_b, now_fn=lambda: T0 + timedelta(hours=7), env={})
+            with self.assertRaisesRegex(ValueError, "--providers requires active legacy self-hosted runners"):
+                fleet_heartbeat.run_fleet_heartbeat(state_file=z_state, runners_host="legacy.local", providers="codex", fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_SKIP, "skipped (0 legacy Actions runners registered on legacy.local)", detail={"host": "legacy.local", "runner_count": 0})), now_fn=lambda: T0 + timedelta(hours=2), env={})
 
 
 if __name__ == "__main__":

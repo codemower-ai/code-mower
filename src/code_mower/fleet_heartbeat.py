@@ -324,8 +324,11 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
         with suppress(ValueError): eff_gate = doctor_fleet._validate_cloud_gate_url(raw_gate)  # noqa: E701
     doc_checks_seq = doctor_report.checks if isinstance(doctor_report, doctor_fleet.FleetReport) else (doctor_report.get("checks") if isinstance(doctor_report, Mapping) else ())
     zero_legacy_runners = isinstance(doc_checks_seq, Sequence) and not isinstance(doc_checks_seq, (str, bytes)) and any(_is_zero_legacy_runners_check(it) for it in doc_checks_seq)
+    skip_legacy_smoke = zero_legacy_runners or (eff_runners is None and cfg_wh is not None)
+    if not eff_skip_smoke and providers is not None and skip_legacy_smoke:
+        raise ValueError("--providers requires active legacy self-hosted runners (not supported with worker-only or zero-runner configurations)")
     smoke_report: Mapping[str, Any] | None = None
-    if not eff_skip_smoke and not zero_legacy_runners and not (eff_runners is None and cfg_wh is not None):
+    if not eff_skip_smoke and not skip_legacy_smoke:
         try:
             smoke_host = None if eff_runners in {None, "local"} else runners.validate_host(eff_runners)
             smoke_report = runners_smoke_fn(host=smoke_host, providers=valid_providers, timeout=smoke_timeout) if runners_smoke_fn is not None else runners.run_runners_smoke(host=smoke_host, providers=valid_providers, timeout=smoke_timeout, env=eff_env, home=home)
