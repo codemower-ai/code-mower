@@ -953,6 +953,7 @@ _WORKSPACE_AGENT_CONFIG_EXCLUDES = (
     ".windsurfrules",
     ".windsurfignore",
     ".codeiumignore",
+    ".codeium",
     ".claude",
     ".claude-plugin",
     "CLAUDE.md",
@@ -1072,9 +1073,11 @@ def _prepare_isolated_devin_home(base_dir: Path) -> Dict[str, str]:
         if not raw_home:
             raise ValueError("HOME is unset")
         real_homes = {Path(raw_home), Path(raw_home).resolve()}
-        if any(
-            home.resolve().is_relative_to(real) or set(str(real)) & set("*?[]{}()")
-            for real in real_homes
+        logins = {home.resolve() / _DEVIN_CREDENTIALS_RELPATH}
+        for base in {data_home, data_home.resolve()} if data_home else ():
+            logins.add(base / _DEVIN_CREDENTIALS_RELPATH)
+        if any(home.resolve().is_relative_to(real) for real in real_homes) or any(
+            set(str(path)) & set("*?[]{}()") for path in real_homes | logins
         ):
             raise ValueError("isolated Devin home cannot be separated from HOME")
         config["permissions"] = {
@@ -1083,7 +1086,7 @@ def _prepare_isolated_devin_home(base_dir: Path) -> Dict[str, str]:
                 for real in sorted(real_homes)
                 for scope in ("Read", "Write")
             ]
-            + [f"Read({home.resolve() / _DEVIN_CREDENTIALS_RELPATH})"]
+            + [f"Read({login})" for login in sorted(logins)]
         }
         config_path = home / ".config" / "devin" / "config.json"
         config_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

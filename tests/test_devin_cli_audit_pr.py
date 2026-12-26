@@ -1199,6 +1199,8 @@ class TestDisposableHeadCheckout(_DevinCliAuditTestCase):
         self.assertIn(f"Read({operator_home.resolve()}/**)", isolated_config["permissions"]["deny"])
         isolated_home = Path(child_env["HOME"]).resolve()
         self.assertIn(f"Read({isolated_home}/devin/credentials.toml)", isolated_config["permissions"]["deny"])
+        operator_login = operator_home.resolve() / ".local/share/devin/credentials.toml"
+        self.assertIn(f"Read({operator_login})", isolated_config["permissions"]["deny"])
         imports = isolated_config["read_config_from"]
         self.assertEqual(set(imports), set(devin_cli_audit._DEVIN_CONFIG_IMPORT_SOURCES))
         self.assertTrue(imports and not any(imports.values()))
