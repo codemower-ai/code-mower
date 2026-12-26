@@ -5,9 +5,39 @@ project used alpha/beta prerelease tags while the first-user setup path,
 provider posture, and optional cloud sharing loop were hardening; v1.0 and
 later entries are regular releases.
 
-## Unreleased
+## 3.3.0 — Preset-Aware P2 Convergence, Unified Fleet `worker_host`, Self-Update Propagation Retry, Probe Trust Hardening, and Automated Active-Doc Rendering
 
-- Security: legacy `code-mower.yml` `doctor --probe-runtime` no longer executes repository-supplied local CLI commands or probe arguments, probes built-in CLIs with an allowlisted environment, and only sends allowlisted API keys to packaged, loopback, or `LOCAL_LLM_API_BASE` endpoints without following redirects.
+Code Mower 3.3.0 tunes preset-aware `p2_round_limit` defaults with fail-closed
+3-round single-lane P2 convergence, unifies `--worker-host` and
+`fleet.json:worker_host` across fleet setup and doctor checks, adds bounded
+PEP 691 PyPI propagation retry and `--refresh` to `code-mower self-update`,
+replaces the 500-PR closed-branch scan cap with targeted per-branch lookups,
+extends `scripts/render_release.py` to synchronize active-doc version pins,
+hardens legacy `--probe-runtime` and runner CLI auth probes, decomposes
+`reconciler.py` and `doctor_fleet.py`, and resolves all 6 `v3.2.0` graduated
+P2 follow-ups. See [release notes](docs/v330-release-notes.md) and
+[qualification contract](docs/v330-qualification.md) for all 14 merges since
+v3.2.0 (Ref #1545).
+
+- **Velocity & P2 convergence (#1548, #1549):** Tunes preset-aware
+  `p2_round_limit` defaults (`solo`: `3`, `team`: `4`, `regulated`: `6`), adds
+  fail-closed 3-round single-lane P2 convergence when `P0=0, P1=0` and
+  independent lanes pass, and defaults Antigravity preflight timeouts to `900s`
+  with actionable `--timeout` error hints.
+- **Unified Day-2 fleet UX & self-update resilience (#1551, #1554, #1560):**
+  Adds `--worker-host` and `fleet.json:worker_host` to `fleet init-config` and
+  `doctor --fleet`; adds `--refresh`, `pip --no-cache-dir`, and bounded PyPI
+  simple-index propagation retry to `code-mower self-update`; replaces the
+  500-PR closed-branch scan cap with targeted per-branch PR lookups.
+- **Security & probe trust hardening (#1544, #1556):** Legacy `code-mower.yml`
+  `doctor --probe-runtime` and runner CLI auth probes trust only built-in probe
+  inputs, allowlisted environment/PATH resolution, and packaged, loopback, or
+  `LOCAL_LLM_API_BASE` endpoints without following redirects.
+- **Release rendering, decomposition & v3.2.0 P2 follow-ups (#1543, #1546, #1547, #1550, #1553, #1555, #1561):**
+  Extends `scripts/render_release.py` to sync active canonical doc version
+  pins, extracts `github_app/coordination.py` and `fleet_web_metadata.py`, and
+  resolves all 6 `v3.2.0` graduated P2 issues (#1494, #1508, #1520, #1529,
+  #1531, #1541).
 
 ## 3.2.0 — Threat-Model-Aware Audits, PR Stewarding Loop, Effort-Tiered Routing, and Fleet Upgrades
 
