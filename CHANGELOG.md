@@ -7,6 +7,33 @@ later entries are regular releases.
 
 ## Unreleased
 
+## 3.3.1 — macOS `gui/<uid>` Antigravity Remote Smoke Probe & CLI/Docs Accuracy Patch
+
+Code Mower 3.3.1 fixes remote macOS SSH `antigravity` worker smoke probes by
+executing them inside an isolated, ephemeral `gui/<uid>` LaunchAgent with
+fail-closed `launchctl bootout`, replaces remaining obsolete v1/v2 `init` and
+`doctor` CLI hints in `next_steps.py` and `migration.py`, aligns `README.md`
+and active fleet/CLI docs with `v3.3.x`, and updates `.code-mower/policy.yml`
+for `codemower-ai/code-mower` (`docs_only_severities: [P0, P1]`, `effort: auto`,
+`p2_round_limit: 4`). See [release notes](docs/v331-release-notes.md) and
+[qualification contract](docs/v331-qualification.md) for all 6 merges since
+v3.3.0 (Ref #1569).
+
+- **macOS `gui/<uid>` Antigravity remote smoke probe (#1564):** Executes macOS
+  SSH `antigravity` smoke probes inside an ephemeral, isolated `gui/<uid>`
+  LaunchAgent (`0600` allowlisted env JSON, bounded output reads, guaranteed
+  fail-closed `launchctl bootout`) so `code-mower doctor --fleet` verifies
+  `codex`, `claude`, and `antigravity` over SSH without `--skip-smoke`.
+- **CLI & active-doc accuracy cleanup (#1563, #1565, #1566, #1567):** Replaces
+  removed `init --easy` / `--profile` / `--set-transport` hints in
+  `src/code_mower/next_steps.py` and `src/code_mower/migration.py` with valid
+  v3 commands and regression guards (#1566); aligns `README.md` (`12` core CLI
+  commands) and fleet/onboarding docs with `--worker-host`, `900s` Antigravity
+  preflight timeouts, and `v3.3.x` (#1563, #1565, #1567).
+- **Repository policy velocity tuning (#1570):** Enables
+  `docs_only_severities: [P0, P1]`, `effort: auto`, and `p2_round_limit: 4` in
+  `.code-mower/policy.yml`.
+
 ## 3.3.0 — Preset-Aware P2 Convergence, Unified Fleet `worker_host`, Self-Update Propagation Retry, Probe Trust Hardening, and Automated Active-Doc Rendering
 
 Code Mower 3.3.0 tunes preset-aware `p2_round_limit` defaults with fail-closed
