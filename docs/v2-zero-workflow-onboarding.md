@@ -354,15 +354,18 @@ code-mower worker service remove
 Verify worker liveness, version alignment, and provider smoke health across the
 fleet with `code-mower doctor --fleet`, which reports `fleet.worker_online`,
 `fleet.worker_version`, and `fleet.worker_smoke` checks. Supply
-`--cloud-gate-url` (or persist `cloud_gate_url` in `~/.config/code-mower/fleet.json`
-via `code-mower fleet init-config`, or export `CODE_MOWER_CLOUD_GATE_URL`) so
-`doctor --fleet` queries `/readyz` instead of skipping worker checks, and pass
-`--runners-host <worker-host>` when running from a different machine than the
-worker host so `fleet.worker_smoke` runs remotely (omit `--runners-host` on the
-worker host itself):
+`--cloud-gate-url` (or persist `cloud_gate_url` and `worker_host` in
+`~/.config/code-mower/fleet.json` via
+`code-mower fleet init-config --cloud-gate-url https://<your-gate-host> --worker-host <worker-host>`,
+or export `CODE_MOWER_CLOUD_GATE_URL`) so `doctor --fleet` queries `/readyz`
+instead of skipping worker checks, and pass `--worker-host <worker-host>` (or
+rely on `fleet.json:worker_host`) when running from a different machine than the
+worker host so `fleet.worker_smoke` runs remotely (omit `--worker-host` and leave
+`fleet.json:worker_host` unset when running on the worker host itself;
+`--runners-host` remains a legacy fallback only):
 
 ```sh
-code-mower doctor --fleet --cloud-gate-url https://<your-gate-host> --runners-host <worker-host>
+code-mower doctor --fleet --cloud-gate-url https://<your-gate-host> --worker-host <worker-host>
 ```
 
 For legacy GitHub-Actions-dispatched hosts, `code-mower runners smoke|status|add`
