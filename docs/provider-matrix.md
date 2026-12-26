@@ -281,10 +281,11 @@ and is disabled by default.
   or `--resume`. The wrapper posts an authoritative `DEVIN_CLI_AUDIT_STATE`
   trailer and a metadata-only artifact with no raw transcripts, prompts, or
   secrets. See `docs/privacy-threat-model.md`.
-- Upgrade/generated workflow: `code-mower init` copies
-  `tools/run_devin_cli_audit_pr.sh` to the product repo and includes
-  `needs-devin-cli-audit` in the generated
-  `.github/workflows/local-cli-audit.yml` matrix when `devin_cli` is selected.
+- Workflow setup: `code-mower init` emits zero-workflow `.code-mower/policy.yml`
+  only and does not copy `tools/run_devin_cli_audit_pr.sh` or modify
+  `.github/workflows/local-cli-audit.yml`. Repositories opting into `devin_cli`
+  invoke `code-mower devin-cli-audit` directly (or maintain a retained
+  `local-cli-audit.yml` matrix entry manually in a reviewed PR).
 
 ## Promotion Policy
 

@@ -71,11 +71,15 @@ reports candidate filenames only, never credential values or absolute paths.
 
 ## 2. Configuration (`code-mower.yml`)
 
-Add the optional `tracker:` block to your repository's `code-mower.yml`. You can
-generate this block automatically during initialization using `code-mower init --jira`.
+`code-mower init` scaffolds zero-workflow `.code-mower/policy.yml` for GitHub
+Issues only and does not generate a Jira `tracker:` block. To enable Jira Cloud
+integration, add the optional `tracker:` block manually to legacy
+`code-mower.yml` in a reviewed PR (do not commit both `.code-mower/policy.yml`
+and root `code-mower.yml` in the same repository, as dual config files fail
+closed as ambiguous).
 
-For an existing Code Mower repository, add the tracker block in a reviewed PR.
-First inspect generated-template drift without changing the checkout:
+For an existing Code Mower repository, inspect generated-template drift without
+changing the checkout before editing:
 
 ```bash
 code-mower migration setup-drift --repo-path .

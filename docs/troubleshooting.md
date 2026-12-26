@@ -437,18 +437,22 @@ whether GitHub returned stale Actions metadata.
 
 ## Init Used The Starter While The Repo Has Its Own Config
 
-Successful `code-mower init` output names its config source: `packaged starter`
-or `explicit repository config`. When a root `code-mower.yml` exists but the
-packaged starter was selected, the plan also prints a `Setup drift` next step:
-rerun with `code-mower init code-mower.yml --profile <profile> --dry-run`, or
-compare with `code-mower migration setup-drift --repo-path .` following
-[Upgrade An Existing Repository](upgrade-existing-repo.md). The default
-config-selection behavior is unchanged; only the diagnosis is new.
+`code-mower init` initializes zero-workflow `.code-mower/policy.yml`
+(`code-mower init --preset team --apply`, or `--dry-run` to preview). When a
+repository already tracks a legacy root `code-mower.yml`, keeping both
+`.code-mower/policy.yml` and `code-mower.yml` fails closed as ambiguous:
+pass `--config` explicitly to inspect either file (for example
+`code-mower policy show --config code-mower.yml` or
+`code-mower policy show --config .code-mower/policy.yml`), remove the unused
+config file, or compare legacy setup drift with
+`code-mower migration setup-drift --repo-path .` following
+[Upgrade An Existing Repository](upgrade-existing-repo.md).
 
 ## Controller Reports A Missing Or Invalid Config
 
 `code-mower controller run` names the requested config and working directory on
-local output only, then points at `code-mower init --easy --dry-run` for fresh
-checkouts or [Upgrade An Existing Repository](upgrade-existing-repo.md) for
-existing repos. Config failures return before any uploadable event is built, so
-local paths never leave the machine.
+local output only, then points at `code-mower init --preset team --apply` to
+initialize `.code-mower/policy.yml` for fresh checkouts or
+[Upgrade An Existing Repository](upgrade-existing-repo.md) for existing repos.
+Config failures return before any uploadable event is built, so local paths
+never leave the machine.

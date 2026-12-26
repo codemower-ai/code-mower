@@ -79,7 +79,7 @@ not know the original reference repos.
   reviewer: lane consistency, setup diagnostics, calibration, spend/latency, and
   evidence-gated promotion.
 - Standalone CI passes from a clean clone.
-- `code-mower init --easy` and
+- `code-mower init --preset team` and
   `code-mower doctor --adoption --repo OWNER/REPO` work in a fresh toy repo.
 - `code-mower --help` makes the first-user path obvious without exposing all
   advanced/operator commands by default.
