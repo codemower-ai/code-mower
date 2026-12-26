@@ -46,9 +46,9 @@ def resolve_webhook_debounce_seconds(raw_value: object, *, default: float = DEFA
         return validate_webhook_debounce_seconds(default)
     if isinstance(raw_value, str):
         if not (stripped := raw_value.strip()):
-            if not allow_blank_default:
-                raise ValueError(f"webhook_debounce_seconds cannot be blank: {raw_value!r}")
-            return validate_webhook_debounce_seconds(default)
+            if allow_blank_default:
+                return validate_webhook_debounce_seconds(default)
+            raise ValueError(f"webhook_debounce_seconds cannot be blank: {raw_value!r}")
         try:
             raw_value = float(stripped)
         except ValueError as exc:
@@ -85,16 +85,11 @@ class CommitShaWebhookDebouncer:
     """Trailing-edge debouncer keyed by ``(repo_slug.lower(), head_sha.lower())``."""
 
     def __init__(
-        self,
-        dispatch_fn: Callable[[ReconciliationTask], DispatchReceipt],
-        *,
-        debounce_seconds: float = DEFAULT_WEBHOOK_DEBOUNCE_SECONDS,
-        max_wait_seconds: float | None = None,
-        max_pending_keys: int = DEFAULT_MAX_PENDING_DEBOUNCE_KEYS,
-        forget_delivery: Callable[[str], None] | None = None,
+        self, dispatch_fn: Callable[[ReconciliationTask], DispatchReceipt], *,
+        debounce_seconds: float = DEFAULT_WEBHOOK_DEBOUNCE_SECONDS, max_wait_seconds: float | None = None,
+        max_pending_keys: int = DEFAULT_MAX_PENDING_DEBOUNCE_KEYS, forget_delivery: Callable[[str], None] | None = None,
         on_dispatch_error: Callable[[ReconciliationTask, tuple[str, ...], BaseException], None] | None = None,
-        clock: Callable[[], float] | None = None,
-        timer_factory: Callable[[float, Callable[[], None]], Any] | None = None,
+        clock: Callable[[], float] | None = None, timer_factory: Callable[[float, Callable[[], None]], Any] | None = None,
     ) -> None:
         if not callable(dispatch_fn) or type(max_pending_keys) is not int or max_pending_keys < 1:
             raise ValueError("dispatch_fn must be callable and max_pending_keys >= 1")
@@ -139,6 +134,8 @@ class CommitShaWebhookDebouncer:
                 self._inflight.pop(delivery_id, None)
 
     def _dec_inflight(self, count: int = 1) -> None:
+        if count <= 0:
+            return
         with self._cond:
             self._inflight_dispatches = max(0, self._inflight_dispatches - count)
             self._cond.notify_all()
@@ -229,12 +226,16 @@ class CommitShaWebhookDebouncer:
                     except Exception:
                         self._pending.pop(key, None)
                         flush_pair = (entry.task, tuple(entry.delivery_ids))
+            if flush_pair is not None:
+                self._inflight_dispatches += 1
         _cancel(old_timer)
-        return (
-            DebounceSubmitResult(False, self._dispatch_entry(flush_pair[0], flush_pair[1], raise_on_error=True), max(1, len(flush_pair[1])))
-            if flush_pair is not None
-            else DebounceSubmitResult(True, None, max(1, coalesced))
-        )
+        if flush_pair is None:
+            return DebounceSubmitResult(True, None, max(1, coalesced))
+        try:
+            receipt = self._dispatch_entry(flush_pair[0], flush_pair[1], raise_on_error=True)
+        finally:
+            self._dec_inflight()
+        return DebounceSubmitResult(False, receipt, max(1, len(flush_pair[1])))
 
     def _pop_and_flush(self, match: Callable[[tuple[str, str]], bool], *, flush: bool = True, mark_closed: bool = False, timeout: float = 5.0) -> int:
         with self._cond:
@@ -255,12 +256,11 @@ class CommitShaWebhookDebouncer:
 
             def _worker() -> None:
                 try:
-                    while pending:
-                        try:
-                            item = pending.popleft()
-                        except IndexError:
-                            return
+                    while True:
+                        item = pending.popleft()
                         self._dispatch_entry(item.task, tuple(item.delivery_ids), raise_on_error=False)
+                except IndexError:
+                    pass
                 finally:
                     self._dec_inflight()
 
@@ -271,13 +271,22 @@ class CommitShaWebhookDebouncer:
                     workers.append(w)
                 except Exception:
                     break
-            if unstarted := worker_budget - len(workers):
-                self._dec_inflight(unstarted)
+            self._dec_inflight(worker_budget - max(1, len(workers)))
             if not workers:
-                for item in entries:
-                    self._dispatch_entry(item.task, tuple(item.delivery_ids), raise_on_error=False)
-            for w in workers:
-                w.join(timeout=max(0.0, deadline - time.monotonic()))
+                try:
+                    for item in entries:
+                        self._dispatch_entry(item.task, tuple(item.delivery_ids), raise_on_error=False)
+                finally:
+                    self._dec_inflight()
+            else:
+                for w in workers:
+                    w.join(timeout=max(0.0, deadline - time.monotonic()))
+                if mark_closed:
+                    try:
+                        while True:
+                            self._forget_all(tuple(pending.popleft().delivery_ids))
+                    except IndexError:
+                        pass
         if mark_closed and flush:
             with self._cond:
                 while self._inflight_dispatches > 0 and (rem := deadline - time.monotonic()) > 0.0:
