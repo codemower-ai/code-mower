@@ -127,7 +127,15 @@ def _load_fleet_config(*, fleet_config: Path | None, env: Mapping[str, str], hom
         return {}, (DoctorCheck("fleet.config", STATUS_FAIL, f"fleet config not found: {path.name}") if fleet_config is not None else None)
     except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
         return {}, DoctorCheck("fleet.config", STATUS_FAIL, f"invalid fleet config: {exc}")
-    return (data, None) if isinstance(data, dict) else ({}, DoctorCheck("fleet.config", STATUS_FAIL, "fleet config root must be a JSON object"))
+    if not isinstance(data, dict):
+        return {}, DoctorCheck("fleet.config", STATUS_FAIL, "fleet config root must be a JSON object")
+    for key in ("runners_host", "worker_host"):
+        if key in data and data[key] is not None:
+            try:
+                _norm_fleet_host(data[key], f"fleet.json {key}")
+            except (ValueError, runners.RunnerError):
+                return {}, DoctorCheck("fleet.config", STATUS_FAIL, f"invalid fleet config: fleet.json {key} must be 'local' or a valid SSH host")
+    return data, None
 def _parse_repo_list(raw_values: Sequence[str] | str | None) -> list[str]:
     items = [] if raw_values is None else ([raw_values] if isinstance(raw_values, str) else (list(raw_values) if isinstance(raw_values, Sequence) else None))
     if items is None or any(not isinstance(it, str) for it in items): raise ValueError("fleet repos must be owner/repo strings")  # noqa: E701
@@ -1825,7 +1833,7 @@ def _norm_fleet_host(raw: Any, label: str, *, allow_blank_unset: bool = False, v
 def _resolve_explicit_worker_host(*, worker_host: str | None, cfg: Mapping[str, Any], env: Mapping[str, str]) -> str | None:
     return (
         _norm_fleet_host(worker_host, "worker_host")
-        or _norm_fleet_host(env.get("CODE_MOWER_FLEET_WORKER_HOST"), "CODE_MOWER_FLEET_WORKER_HOST", allow_blank_unset=True)
+        or _norm_fleet_host(env.get("CODE_MOWER_FLEET_WORKER_HOST"), "CODE_MOWER_FLEET_WORKER_HOST", allow_blank_unset=True, validate=False)
         or _norm_fleet_host(cfg.get("worker_host"), "fleet.json worker_host")
     )
 

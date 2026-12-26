@@ -309,18 +309,18 @@ class FleetHeartbeatTests(unittest.TestCase):
             fleet_heartbeat.run_fleet_heartbeat(state_file=s_mix, runners_host="local", fleet_doctor_fn=_doc_cap(True), runners_smoke_fn=lambda **_k: {"ok": False, "status": "error", "checks": []}, now_fn=lambda: T0, env={"CODE_MOWER_FLEET_WORKER_HOST": "mac-mini.local"})
             r_inc = fleet_heartbeat.run_fleet_heartbeat(state_file=s_mix, fleet_doctor_fn=_doc_cap(True), now_fn=lambda: T0 + timedelta(hours=1), env={"CODE_MOWER_FLEET_WORKER_HOST": "mac-mini.local"})
             self.assertEqual((r_inc["transition"], r_inc["state_updated"]), ("incomplete", False))
-            # Invalid configured runners_host reports fail/degraded notification instead of aborting, while launchd plist stays strict.
-            bad_cfg, posted_bad = Path(tmp) / "bad-runner.json", []
-            bad_cfg.write_text(json.dumps({"repos": [], "runners_host": "bad host!"}), encoding="utf-8")
-            with self.assertRaises(runners.RunnerError):
-                fleet_heartbeat.render_launchd_plist(program=["/opt/bin/code-mower"], fleet_config=bad_cfg, log_dir=Path(tmp), env={"PATH": "/usr/bin"})
-            r_bad = fleet_heartbeat.run_fleet_heartbeat(
-                state_file=Path(tmp) / "bad.json", fleet_config=bad_cfg, github_issue="owner/repo#7", apply=True,
-                fleet_doctor_fn=lambda **kw: doctor_fleet.run_fleet_doctor(**kw, rules_check_fn=lambda: ({"drifted_count": 0, "results": []}, 0), pypi_fetcher=lambda _t: "3.3.0", gh_api=lambda *_a, **_k: (None, 404, None)),
-                notify_issue_fn=lambda r, n, b, **_k: posted_bad.append((r, n, b)) or None, now_fn=lambda: T0, env={}, home=Path(tmp),
-            )
-            self.assertEqual((r_bad["status"], r_bad["transition"], r_bad["should_notify"], len(posted_bad)), ("fail", "degraded", True, 1))
-            self.assertTrue({"fleet.runners", "smoke.runner"} <= set(r_bad["failing_checks"]))
+            # Invalid fleet.json or env host reports fail/degraded notification instead of aborting, while launchd plist stays strict.
+            real_doc = lambda **kw: doctor_fleet.run_fleet_doctor(**kw, rules_check_fn=lambda: ({"drifted_count": 0, "results": []}, 0), pypi_fetcher=lambda _t: "3.3.0", gh_api=lambda *_a, **_k: (None, 404, None))  # noqa: E731
+            for idx, bad_doc in enumerate(({"repos": [], "runners_host": "   "}, {"repos": [], "worker_host": "bad host!"})):
+                bad_cfg, posted_bad = Path(tmp) / f"bad-{idx}.json", []
+                bad_cfg.write_text(json.dumps(bad_doc), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    fleet_heartbeat.render_launchd_plist(program=["/opt/bin/code-mower"], fleet_config=bad_cfg, log_dir=Path(tmp), env={"PATH": "/usr/bin"})
+                r_bad = fleet_heartbeat.run_fleet_heartbeat(state_file=Path(tmp) / f"bad-{idx}.state.json", fleet_config=bad_cfg, skip_smoke=True, github_issue="owner/repo#7", apply=True, fleet_doctor_fn=real_doc, notify_issue_fn=lambda r, n, b, _p=posted_bad, **_k: _p.append((r, n, b)) or None, now_fn=lambda: T0, env={}, home=Path(tmp))
+                self.assertEqual((r_bad["status"], r_bad["transition"], r_bad["should_notify"], len(posted_bad), "fleet.config" in r_bad["failing_checks"]), ("fail", "degraded", True, 1, True))
+            posted_env: list[tuple[str, int, str]] = []
+            r_env = fleet_heartbeat.run_fleet_heartbeat(state_file=Path(tmp) / "bad-env.json", fleet_repos=[], github_issue="owner/repo#8", apply=True, fleet_doctor_fn=real_doc, notify_issue_fn=lambda r, n, b, **_k: posted_env.append((r, n, b)) or None, now_fn=lambda: T0, env={"CODE_MOWER_FLEET_RUNNERS_HOST": "bad host!"}, home=Path(tmp))
+            self.assertEqual((r_env["status"], r_env["transition"], len(posted_env), {"fleet.runners", "smoke.runner"} <= set(r_env["failing_checks"])), ("fail", "degraded", 1, True))
 
 
 if __name__ == "__main__":

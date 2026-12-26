@@ -257,8 +257,10 @@ def _validated_launchd_env(eff_env: Mapping[str, str]) -> dict[str, str]:
         else: out[key] = _no_ctrl(key, val)  # noqa: E701
     return out
 
-def _resolve_heartbeat_hosts(*, runners_host: str | None, fleet_config: Path | None, providers: str | Sequence[str] | None, smoke_timeout: float, skip_smoke: bool, env: Mapping[str, str], home: Path | None) -> tuple[dict[str, Any], str | None, str | None, bool]:
-    cfg, _ = doctor_fleet._load_fleet_config(fleet_config=fleet_config, env=env, home=home)
+def _resolve_heartbeat_hosts(*, runners_host: str | None, fleet_config: Path | None, providers: str | Sequence[str] | None, smoke_timeout: float, skip_smoke: bool, env: Mapping[str, str], home: Path | None, strict_config: bool = False) -> tuple[dict[str, Any], str | None, str | None, bool]:
+    cfg, cfg_err = doctor_fleet._load_fleet_config(fleet_config=fleet_config, env=env, home=home)
+    if strict_config and cfg_err is not None and not cfg_err.message.startswith("fleet config not found:"):
+        raise ValueError(cfg_err.message)
     eff_runners, _ = doctor_fleet._resolve_fleet_hosts(runners_host=runners_host, worker_host=None, cfg=cfg, env=env)
     eff_worker_host = doctor_fleet._resolve_explicit_worker_host(worker_host=None, cfg=cfg, env=env)
     worker_only = eff_runners is None and eff_worker_host is not None
@@ -274,7 +276,7 @@ def render_launchd_plist(*, program: Sequence[str] | None = None, fleet_repos: S
     if not (skip_smoke or offline): runners.validate_smoke_timeout(smoke_timeout)  # noqa: E701
     if offline and apply and not dry_run and github_issue is not None and github_issue.strip(): raise ValueError("--offline cannot be combined with --github-issue --apply")  # noqa: E701
     eff_env = dict(os.environ if env is None else env)
-    _, eff_runners, _, _ = _resolve_heartbeat_hosts(runners_host=runners_host, fleet_config=fleet_config, providers=providers, smoke_timeout=smoke_timeout, skip_smoke=bool(skip_smoke or offline), env=eff_env, home=home)
+    _, eff_runners, _, _ = _resolve_heartbeat_hosts(runners_host=runners_host, fleet_config=fleet_config, providers=providers, smoke_timeout=smoke_timeout, skip_smoke=bool(skip_smoke or offline), env=eff_env, home=home, strict_config=True)
     if eff_runners not in {None, "local"}: runners.validate_host(eff_runners)  # noqa: E701
     base_prog = [_no_ctrl("program", str(a)) for a in program if str(a)] if program is not None else ([os.path.abspath(c)] if (c := shutil.which("code-mower")) else [sys.executable, "-m", "code_mower.cli"])
     if not base_prog: raise ValueError("launchd program must not be empty")  # noqa: E701
