@@ -469,7 +469,7 @@ def _discover_local_runners(*, home: Path | None, runners_dir: Path | None, syst
     if home is not None:
         launch_agents = home / "Library/LaunchAgents"
         try:
-            plists = sorted(launch_agents.glob("actions.runner.*.plist")) if stat.S_ISDIR(os.stat(launch_agents).st_mode) else []
+            plists = sorted(launch_agents / n for n in os.listdir(launch_agents) if n.startswith("actions.runner.") and n.endswith(".plist"))
         except FileNotFoundError:
             plists = []
         except OSError as exc:
@@ -499,7 +499,7 @@ def _discover_local_runners(*, home: Path | None, runners_dir: Path | None, syst
     allowed_users = {u for u in (cur_user, str(cur_uid) if cur_uid is not None else "") if u}
     for sd_dir in sd_dirs:
         try:
-            units = sorted(sd_dir.glob("actions.runner.*.service")) if stat.S_ISDIR(os.stat(sd_dir).st_mode) else []
+            units = sorted(sd_dir / n for n in os.listdir(sd_dir) if n.startswith("actions.runner.") and n.endswith(".service"))
         except FileNotFoundError:
             units = []
         except OSError as exc:
@@ -515,8 +515,7 @@ def _discover_local_runners(*, home: Path | None, runners_dir: Path | None, syst
                     continue
                 wd, svc_user = _parse_systemd_service(unit.read_text(encoding="utf-8"))
             except (OSError, UnicodeDecodeError) as exc:
-                if sd_dir != sys_sd or not isinstance(exc, FileNotFoundError):
-                    plist_errors.append(f"cannot inspect systemd unit {unit.name}: {exc.__class__.__name__}")
+                plist_errors.append(f"cannot inspect systemd unit {unit.name}: {exc.__class__.__name__}")
                 continue
             effective_user = svc_user if svc_user is not None else "root"
             if sd_dir == sys_sd and not is_root and effective_user not in allowed_users:

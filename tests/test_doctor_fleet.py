@@ -1292,14 +1292,18 @@ class DoctorFleetTests(unittest.TestCase):
             (sd_home / ".config/systemd/user/actions.runner.bad.service").write_bytes(b"\xff\xfe[Service]\n")
             chk_bad_sd, _ = doctor_fleet._probe_runners("local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=None, env={"HOME": str(sd_home)}, home=sd_home)
             sys_sd = home / "unreadable-etc-systemd"
-            real_stat = os.stat
-            with patch.object(doctor_fleet.runners, "SYSTEM_SYSTEMD_DIR", sys_sd), patch.object(doctor_fleet.runners.os, "stat", lambda p, *a, **kw: (_ for _ in ()).throw(PermissionError("denied")) if Path(p) == sys_sd else real_stat(p, *a, **kw)):
+            sys_sd.mkdir()
+            real_listdir = os.listdir
+            with patch.object(doctor_fleet.runners, "SYSTEM_SYSTEMD_DIR", sys_sd), patch.object(doctor_fleet.runners.os, "listdir", lambda p: (_ for _ in ()).throw(PermissionError("denied")) if Path(p) == sys_sd else real_listdir(p)):
                 chk_sys_sd, _ = doctor_fleet._probe_runners("local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=None, env={"HOME": str(home / "empty_home")}, home=home / "empty_home")
+            (sys_sd / "actions.runner.broken.service").symlink_to(home / "missing-target.service")
+            with patch.object(doctor_fleet.runners, "SYSTEM_SYSTEMD_DIR", sys_sd):
+                chk_sys_link, _ = doctor_fleet._probe_runners("local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=None, env={"HOME": str(home / "empty_home")}, home=home / "empty_home")
             pl_home = home / "empty-pl-home"
             (pl_home / "Library/LaunchAgents").mkdir(parents=True)
             (pl_home / "Library/LaunchAgents/actions.runner.empty.plist").write_bytes(b'<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>actions.runner.empty</string></dict></plist>')
             chk_empty_pl, _ = doctor_fleet._probe_runners("local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=None, env={"HOME": str(pl_home)}, home=pl_home)
-            self.assertEqual((chk_err.status, chk_disc.status, chk_unh.status, chk_mismatch.status, chk_bool.status, chk_no_ok.status, chk_no_list.status, chk_no_cnt.status, chk_bad_sc.status, chk_bad_iss.status, chk_bad_sd.status, chk_sys_sd.status, chk_empty_pl.status), (STATUS_FAIL,) * 13)
+            self.assertEqual((chk_err.status, chk_disc.status, chk_unh.status, chk_mismatch.status, chk_bool.status, chk_no_ok.status, chk_no_list.status, chk_no_cnt.status, chk_bad_sc.status, chk_bad_iss.status, chk_bad_sd.status, chk_sys_sd.status, chk_sys_link.status, chk_empty_pl.status), (STATUS_FAIL,) * 14)
             # Remote worker_host-only config skips OAuth expiry instead of reading local runner-shared.env.
             oauth_rem = doctor_fleet._check_claude_oauth_expiry(worker_host="mac-mini.local", env={"CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT": "2020-01-01"}, home=home)
             self.assertEqual((oauth_rem.status, oauth_rem.detail["host"]), (STATUS_SKIP, "mac-mini.local"))
