@@ -611,4 +611,73 @@ class WorkerServiceTests(unittest.TestCase):
             self.assertRaises(worker_service.WorkerServiceError, worker_service._read_bounded_regular_text, sym_dir / "smoke.out", name="smoke.out", dir_fd=None)
             (big_f := sym_dir / "big.out").write_bytes(b"x" * (worker_service._MAX_SMOKE_OUTPUT_BYTES + 1))
             self.assertRaisesRegex(worker_service.WorkerServiceError, "exceeds maximum size", worker_service._read_bounded_regular_text, big_f, name="big.out", dir_fd=None)
+
+    def test_service_status_worker_id_pid_fallback_and_skip_readyz(self) -> None:
+        self.assertEqual(
+            (worker_service._host_labels("MacStudio.local"), worker_service._host_labels("MacStudio.LOCAL."), worker_service._hosts_compatible("MacStudio.local", "macstudio"), worker_service._hosts_compatible("worker1.prod.example.com", "worker1.staging.example.com")),
+            (("macstudio",), ("macstudio",), True, False),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            h, url = Path(tmp), "https://gate.example.invalid"
+            worker_service.run_worker_init(control_plane_url=url, apply=True, skip_smoke=True, no_launchctl=True, home=h)
+            pl_path, env_path = h / worker_service.DEFAULT_PLIST_REL, h / ".config/code-mower/worker.env"
+            rz_ok = json.dumps({"schema": "code_mower.githubAppHealth.v1", "status": "ok", "version": "3.4.0"}).encode()
+            lz_ok = json.dumps({"schema": "code_mower.githubAppHealth.v1", "status": "ok", "owner_action": {"reason": "other_install_rate_limit"}}).encode()
+            gui_target = f"{worker_service._launchd_domain()}/{worker_service.LAUNCHAGENT_LABEL}"
+            def lc_run(argv: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                if "--version" in argv: return subprocess.CompletedProcess(argv, 0, f"code-mower {__version__}\n", "")  # noqa: E701
+                if argv == ["launchctl", "print", gui_target]: return subprocess.CompletedProcess(argv, 0, "state = running\npid = 48219\n", "")  # noqa: E701
+                if argv == ["scutil", "--get", "LocalHostName"]: return subprocess.CompletedProcess(argv, 0, "MacStudio\n", "")  # noqa: E701
+                return subprocess.CompletedProcess(argv, 113, "", "not found")
+            # 1. Unpinned plist + macOS gethostname() shift ("Mac") matches registered "MacStudio.local-48219" via verified scutil LocalHostName + PID + lanes (ignoring stale rows).
+            ws_shift = json.dumps({"schema": "code_mower.workerStatus.v1", "workers": [{"worker_id": "MacStudio.local-11111", "host": "MacStudio.local", "version": __version__, "stale": True, "status": "stale"}, {"worker_id": "MacStudio.local-48219", "host": "MacStudio.local", "version": __version__, "lanes": list(worker_service.DEFAULT_LANES), "last_seen_at": 200.5, "active_jobs": 0, "stale": False, "status": "online"}], "queue": {}, "policy_count": 1}).encode()
+            with mock.patch.object(worker_service.sys, "platform", "darwin"), mock.patch.object(worker_service.socket, "gethostname", return_value="Mac"):
+                st_shift = worker_service.run_worker_service_status(check_control_plane=True, control_plane_url=url, run=lc_run, home=h, http_get=lambda u, _h, _t: (200, rz_ok if u.endswith("/readyz") else ws_shift, None))
+            self.assertEqual((st_shift["ok"], st_shift["worker_id"], st_shift["registered_worker_id"], st_shift["worker_id_pinned"], st_shift["local_hosts"], st_shift["control_plane"]["worker_status"]["worker_online"], st_shift["control_plane"]["worker_status"]["registered_worker_id"]), (True, "MacStudio.local-48219", "MacStudio.local-48219", False, ["Mac", "MacStudio"], True, "MacStudio.local-48219"))
+            # Fail closed without a verified matching OS hostname (even for generic "Mac") or when lanes mismatch.
+            cp_no_host = worker_service.verify_control_plane_pairing(url, token="x" * 20, check_auth=True, worker_id="Mac-48219", inferred_pid=48219, local_host="Mac", expected_lanes=list(worker_service.DEFAULT_LANES), http_get=lambda u, _h, _t: (200, rz_ok if u.endswith("/readyz") else ws_shift, None))
+            cp_bad_lanes = worker_service.verify_control_plane_pairing(url, token="x" * 20, check_auth=True, worker_id="Mac-48219", inferred_pid=48219, local_host="Mac", local_hosts=["Mac", "MacStudio"], expected_lanes=["codex"], http_get=lambda u, _h, _t: (200, rz_ok if u.endswith("/readyz") else ws_shift, None))
+            self.assertEqual((cp_no_host["worker_status"]["worker_online"], cp_bad_lanes["worker_status"]["worker_online"]), (False, False))
+            # 2. Multi-host fleet: matches when normalized host matches; fails closed when >1 worker shares PID or host does not match.
+            ws_multi_match = json.dumps({"schema": "code_mower.workerStatus.v1", "workers": [{"worker_id": "MacStudio.local-48219", "host": "MacStudio.local", "version": "3.3.0", "stale": False, "status": "online"}, {"worker_id": "linux-ci-1001", "host": "linux-ci", "version": "3.3.0", "stale": False, "status": "online"}], "queue": {}}).encode()
+            ws_multi_dup_pid = json.dumps({"schema": "code_mower.workerStatus.v1", "workers": [{"worker_id": "MacStudio.local-48219", "host": "MacStudio.local", "version": "3.3.0", "stale": False, "status": "online"}, {"worker_id": "linux-ci-48219", "host": "linux-ci", "version": "3.3.0", "stale": False, "status": "online"}], "queue": {}}).encode()
+            cp_mm = worker_service.verify_control_plane_pairing(url, token="x" * 20, check_auth=True, worker_id="MacStudio-48219", inferred_pid=48219, local_host="MacStudio", http_get=lambda u, _h, _t: (200, rz_ok if u.endswith("/readyz") else ws_multi_match, None))
+            cp_m_mismatch = worker_service.verify_control_plane_pairing(url, token="x" * 20, check_auth=True, worker_id="Mac-48219", inferred_pid=48219, local_host="Mac", http_get=lambda u, _h, _t: (200, rz_ok if u.endswith("/readyz") else ws_multi_match, None))
+            cp_dup = worker_service.verify_control_plane_pairing(url, token="x" * 20, check_auth=True, worker_id="MacStudio-48219", inferred_pid=48219, local_host="MacStudio", http_get=lambda u, _h, _t: (200, rz_ok if u.endswith("/readyz") else ws_multi_dup_pid, None))
+            cp_pinned = worker_service.verify_control_plane_pairing(url, token="x" * 20, check_auth=True, worker_id="Mac-48219", inferred_pid=None, local_host="Mac", http_get=lambda u, _h, _t: (200, rz_ok if u.endswith("/readyz") else ws_shift, None))
+            # Unrelated non-generic host and distinct FQDNs with matching shortnames must fail closed even on single-host pairing.
+            ws_fqdn = json.dumps({"schema": "code_mower.workerStatus.v1", "workers": [{"worker_id": "worker1.prod.example.com-48219", "host": "worker1.prod.example.com", "version": "3.3.0", "stale": False, "status": "online"}], "queue": {}}).encode()
+            cp_unrel = worker_service.verify_control_plane_pairing(url, token="x" * 20, check_auth=True, worker_id="host-a-48219", inferred_pid=48219, local_host="host-a", http_get=lambda u, _h, _t: (200, rz_ok if u.endswith("/readyz") else ws_shift, None))
+            cp_fqdn_diff = worker_service.verify_control_plane_pairing(url, token="x" * 20, check_auth=True, worker_id="worker1.staging.example.com-48219", inferred_pid=48219, local_host="worker1.staging.example.com", local_hosts=["worker1.staging.example.com", "worker1"], http_get=lambda u, _h, _t: (200, rz_ok if u.endswith("/readyz") else ws_fqdn, None))
+            self.assertEqual((cp_mm["worker_status"]["worker_online"], cp_mm["worker_status"]["registered_worker_id"], cp_m_mismatch["worker_status"]["worker_online"], cp_dup["worker_status"]["worker_online"], cp_pinned["worker_status"]["worker_online"], cp_unrel["worker_status"]["worker_online"], cp_fqdn_diff["worker_status"]["worker_online"]), (True, "MacStudio.local-48219", False, False, False, False, False))
+            # 3. --skip-readyz checks /livez + /worker/status without calling /readyz, and fails closed on halted/non-200/malformed /livez or 401 /worker/status.
+            seen_urls: list[str] = []
+            def skip_rz_http(u: str, _h: dict[str, str], _t: float) -> tuple[int, bytes, str | None]:
+                seen_urls.append(u)
+                if u.endswith("/readyz"): return 503, b'{"status":"degraded"}', None  # noqa: E701
+                return (200, lz_ok, None) if u.endswith("/livez") else (200, ws_shift, None)
+            with mock.patch.object(worker_service.sys, "platform", "darwin"), mock.patch.object(worker_service.socket, "gethostname", return_value="Mac"):
+                st_skip = worker_service.run_worker_service_status(check_control_plane=True, control_plane_url=url, skip_readyz=True, run=lc_run, home=h, http_get=skip_rz_http)
+                st_strict = worker_service.run_worker_service_status(check_control_plane=True, control_plane_url=url, skip_readyz=False, run=lc_run, home=h, http_get=skip_rz_http)
+            self.assertEqual((st_skip["ok"], st_skip["control_plane_ok"], st_skip["control_plane"]["readyz"]["status"], st_skip["control_plane"]["livez"]["ok"], st_skip["registered_worker_id"], seen_urls[:2], st_strict["ok"]), (True, True, "skipped", True, "MacStudio.local-48219", [f"{url}/livez", f"{url}/worker/status"], False))
+            for bad_lz in ((503, json.dumps({"schema": "code_mower.githubAppHealth.v1", "status": "halted"}).encode()), (200, json.dumps({"schema": "code_mower.githubAppHealth.v1", "status": "halted"}).encode()), (200, b'{"schema":"code_mower.githubAppHealth.v1","status":"halted","status":"ok"}'), (200, b'{"status":"ok"}'), (200, b"not-json")):
+                res_bad = worker_service.verify_control_plane_pairing(url, token="x" * 20, check_auth=True, skip_readyz=True, http_get=lambda u, _h, _t, b=bad_lz: (b[0], b[1], None) if u.endswith("/livez") else (_ for _ in ()).throw(AssertionError("must not query /worker/status when /livez unhealthy")))
+                self.assertEqual((res_bad["ok"], res_bad["livez"]["ok"], res_bad["worker_status"]["status"]), (False, False, "skipped"))
+            res_401 = worker_service.verify_control_plane_pairing(url, token="x" * 20, check_auth=True, skip_readyz=True, http_get=lambda u, _h, _t: (200, lz_ok, None) if u.endswith("/livez") else (401, b"", None))
+            self.assertEqual((res_401["ok"], res_401["livez"]["ok"], res_401["worker_status"]["status"]), (False, True, "auth_mismatch"))
+            # 4. CLI --skip-readyz and remote SSH forwarding (only sent when check_control_plane and skip_readyz are both True).
+            ssh_cmds: list[list[str]] = []
+            def fake_ssh(a: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                ssh_cmds.append(list(a))
+                return subprocess.CompletedProcess(a, 0, json.dumps({"action": "service.status", "ok": True, "healthy": True, "control_plane_checked": True, "control_plane_ok": True, "control_plane": {"ok": True, "readyz": {"ok": None, "status": "skipped"}, "livez": {"ok": True, "status": "ok"}, "worker_status": {"ok": True, "status": "ok"}}}), "")
+            worker_service.run_worker_service_status(host="ops@mac.local", check_control_plane=True, skip_readyz=True, control_plane_url=url, run=fake_ssh)
+            worker_service.run_worker_service_status(host="ops@mac.local", check_control_plane=False, skip_readyz=True, run=fake_ssh)
+            self.assertRaisesRegex(worker_service.WorkerServiceError, "missing valid control-plane health and auth verification", worker_service.run_worker_service_status, host="ops@mac.local", check_control_plane=True, skip_readyz=False, control_plane_url=url, run=fake_ssh)
+            for bad_rem in ({"action": "service.status", "ok": True, "healthy": True, "control_plane_checked": True, "control_plane_ok": True, "control_plane": {"ok": True, "readyz": {"ok": True, "status": "ok"}, "worker_status": None}}, {"action": "service.status", "ok": True, "healthy": True, "control_plane_checked": True, "control_plane_ok": True, "control_plane": {"ok": True, "readyz": {"ok": True, "status": "ok"}, "worker_status": {"ok": False, "status": "auth_mismatch"}}}):
+                self.assertRaisesRegex(worker_service.WorkerServiceError, "health and auth verification", worker_service.run_worker_service_status, host="ops@mac.local", check_control_plane=True, control_plane_url=url, run=lambda a, b=bad_rem, **_kw: subprocess.CompletedProcess(a, 0, json.dumps(b), ""))
+            self.assertEqual((any("--skip-readyz" in tok for tok in ssh_cmds[0]), any("--skip-readyz" in tok for tok in ssh_cmds[1])), (True, False))
+            with mock.patch.object(worker_service, "_default_http_get", side_effect=skip_rz_http), redirect_stdout(out := io.StringIO()):
+                rc = cli.main(["worker", "service", "status", "--check-control-plane", "--skip-readyz", "--control-plane-url", url, "--env-file", str(env_path), "--plist-path", str(pl_path), "--no-launchctl", "--json"])
+            parsed_cli = json.loads(out.getvalue())
+            self.assertEqual((rc, parsed_cli["ok"], parsed_cli["control_plane"]["livez"]["ok"], parsed_cli["control_plane"]["readyz"]["status"]), (0, True, True, "skipped"))
 if __name__ == "__main__": unittest.main()  # noqa: E701

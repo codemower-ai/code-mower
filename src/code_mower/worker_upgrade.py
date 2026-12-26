@@ -149,7 +149,8 @@ def _ver_matches(worker_row: Mapping[str, Any], target_version: str) -> bool:
 def preflight_worker_host(
     *, ssh_host: str | None, cp_url: str, token: str, worker_id: str, target_version: str,
     explicit_version: bool = False, allow_insecure_localhost: bool = False, check_control_plane: bool = True,
-    check_active_drains: bool = True, env_token: str | None = None, worker_status_fn: Callable[..., dict[str, Any]] | None = None,
+    skip_readyz: bool = False, check_active_drains: bool = True, env_token: str | None = None,
+    worker_status_fn: Callable[..., dict[str, Any]] | None = None,
     status_fn: Callable[..., dict[str, Any]] | None = None, on_host_status: Callable[[Mapping[str, Any]], Any] | None = None,
     run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None,
     deadline: float | None = None, monotonic: Callable[[], float] = time.monotonic,
@@ -202,13 +203,32 @@ def preflight_worker_host(
 
         eff_http = _bounded_get if (check_control_plane and deadline is not None) else (_no_proxy_http_get if (check_control_plane and norm_cp_url.lower().startswith("http://")) else None)
         # Always pass env_file=None so run_worker_service_status validates the worker's actual plist env & credentials.
-        eff_w_status = worker_status_fn or (
-            lambda **kw: worker_service.run_worker_service_status(
-                host=kw["host"], env_file=None, check_control_plane=check_control_plane,
-                control_plane_url=(norm_cp_url if check_control_plane else None),
-                http_get=eff_http, run=runner, env=safe_env, home=home,
-            )
-        )
+        def _default_w_status(**kw: Any) -> dict[str, Any]:
+            try:
+                return worker_service.run_worker_service_status(
+                    host=kw["host"], env_file=None, check_control_plane=check_control_plane,
+                    control_plane_url=(norm_cp_url if check_control_plane else None),
+                    skip_readyz=(skip_readyz and check_control_plane),
+                    http_get=eff_http, run=runner, env=safe_env, home=home,
+                )
+            except worker_service.WorkerServiceError as exc:
+                if not (ssh_host is not None and check_control_plane and skip_readyz and "unrecognized arguments" in str(exc) and "--skip-readyz" in str(exc)):
+                    raise
+                rem = worker_service.run_worker_service_status(
+                    host=kw["host"], env_file=None, check_control_plane=True,
+                    control_plane_url=norm_cp_url, skip_readyz=False,
+                    http_get=eff_http, run=runner, env=safe_env, home=home,
+                )
+                rem_cp = rem.get("control_plane") if isinstance(rem, Mapping) else None
+                rem_rz = rem_cp.get("readyz") if isinstance(rem_cp, Mapping) else None
+                if isinstance(rem, Mapping) and rem.get("control_plane_ok") is not True and isinstance(rem_rz, Mapping) and rem_rz.get("ok") is not True:
+                    detail = str(rem_rz.get("detail") or rem.get("control_plane_error") or "/readyz unhealthy")
+                    raise worker_service.WorkerServiceError(
+                        f"remote worker CLI on {ssh_host} does not support --skip-readyz and strict /readyz check failed ({detail}); drain and upgrade the worker host or wait for /readyz to recover"
+                    ) from None
+                return rem
+
+        eff_w_status = worker_status_fn or _default_w_status
         if deadline is not None and float(monotonic()) >= deadline:
             return None, "worker_status: deadline exceeded before host preflight"
         st_host = eff_w_status(host=ssh_host)
@@ -228,6 +248,7 @@ def preflight_worker_host(
             return None, "worker host runtime is not verified running (running!=true)"
         if st_host.get("control_plane_auth_ready") is not True:
             return None, "worker host service environment is not auth-ready for its configured LaunchAgent plist"
+        cp_ws: Mapping[str, Any] | None = None
         if check_control_plane:
             if st_host.get("control_plane_checked") is not True or st_host.get("control_plane_ok") is not True:
                 cp_err = str(st_host.get("control_plane_error") or "LaunchAgent control-plane credential check failed")
@@ -236,10 +257,31 @@ def preflight_worker_host(
             cp_ws = cp_rep.get("worker_status") if isinstance(cp_rep, Mapping) else None
             if not isinstance(cp_rep, Mapping) or cp_rep.get("ok") is not True or not isinstance(cp_ws, Mapping) or cp_ws.get("ok") is not True or cp_ws.get("worker_online") is not True:
                 return None, "worker host control-plane check did not confirm worker is registered online"
+            cp_rz, cp_lz = cp_rep.get("readyz"), cp_rep.get("livez")
+            if "readyz" in cp_rep:
+                if not isinstance(cp_rz, Mapping):
+                    return None, "worker host control-plane check reported invalid /readyz payload"
+                if cp_rz.get("status") == "skipped":
+                    if not skip_readyz:
+                        return None, "worker host skipped /readyz verification without --skip-cloud-gate"
+                    if not isinstance(cp_lz, Mapping) or cp_lz.get("ok") is not True or cp_lz.get("status") != "ok":
+                        return None, "worker host skipped /readyz without verifying /livez"
+                elif cp_rz.get("ok") is not True or cp_rz.get("status") != "ok":
+                    return None, "worker host /readyz health check failed"
+            if "livez" in cp_rep and (not isinstance(cp_lz, Mapping) or cp_lz.get("ok") is not True or cp_lz.get("status") != "ok"):
+                return None, "worker host /livez health check failed"
         host_cp = _validate_cp_url(str(st_host.get("control_plane_url") or ""), ssh_host=ssh_host, allow_insecure_localhost=allow_insecure_localhost)
         if host_cp != norm_cp_url:
             return None, f"control-plane mismatch: drain target {norm_cp_url} != worker host {host_cp}"
-        raw_wid = st_host.get("worker_id")
+        cp_reg = cp_ws.get("registered_worker_id") if isinstance(cp_ws, Mapping) else None
+        host_reg = st_host.get("registered_worker_id")
+        if cp_reg is not None and host_reg is not None and cp_reg != host_reg:
+            return None, "worker host reported conflicting registered_worker_id values"
+        reg_wid = host_reg if host_reg is not None else cp_reg
+        host_wid = st_host.get("worker_id")
+        if reg_wid is not None and host_wid is not None and reg_wid != host_wid:
+            return None, "worker host registered_worker_id disagrees with worker_id"
+        raw_wid = reg_wid if reg_wid is not None else host_wid
         old_wid = worker_drain._validate_worker_id(raw_wid.strip() if isinstance(raw_wid, str) else raw_wid)
         if old_wid == worker_drain.GLOBAL_DRAIN_TARGET:
             return None, "worker host status reported invalid wildcard worker_id '*'"
@@ -469,6 +511,8 @@ def _wait_draining_worker_ready(
     status_fn: Callable[..., dict[str, Any]], cp_url: str, token: str, *, wid: str, old_wid: str, new_wid: str,
     target_version: str, drain_resp: Mapping[str, Any], pre_upgrade_seen: Mapping[str, float],
     pre_upgrade_online: Collection[str] | None = None,
+    inferred_new_pid: int | None = None, host_aliases: Collection[str] | None = None,
+    expected_lanes: Collection[str] | None = None, on_resolved_wid: Callable[[str], Any] | None = None,
     allow_insecure_localhost: bool, deadline: float, sleep: Callable[[float], Any], monotonic: Callable[[], float],
 ) -> tuple[float | None, float | None, str | None, bool, bool]:
     """Wait while drain is active until upgraded worker reports a fresh idle heartbeat at target_version."""
@@ -488,12 +532,14 @@ def _wait_draining_worker_ready(
     max_old_seen: float = old_base
     if wid != worker_drain.GLOBAL_DRAIN_TARGET and (new_wid != old_wid or wid != old_wid):
         return None, max_old_seen, f"worker drain ({wid}) must cover both {old_wid!r} and {new_wid!r}", False, False
+    pre_online_set: set[str] = set()
     if new_wid != old_wid:
         if pre_upgrade_online is None or isinstance(pre_upgrade_online, (str, bytes)) or any(not isinstance(x, str) or not x.strip() for x in pre_upgrade_online):
             return None, max_old_seen, "missing or invalid pre_upgrade_online worker collection for rotated worker_id", False, False
-        if new_wid in {x.strip() for x in pre_upgrade_online}:
+        pre_online_set = {x.strip() for x in pre_upgrade_online}
+        if new_wid in pre_online_set:
             return None, max_old_seen, f"rotated worker_id {new_wid!r} was already active before upgrade", False, False
-    need_barrier, confirmed_drain = True, False
+    need_barrier, confirmed_drain, locked_wid = True, False, new_wid
     last_err = f"upgraded worker {new_wid!r} did not report a fresh draining heartbeat at version {target_version} before resume"
     while True:
         if (rem := deadline - float(monotonic())) <= 0:
@@ -520,7 +566,29 @@ def _wait_draining_worker_ready(
                     max_old_seen = max(max_old_seen, o_seen)
                     min_seen = max(min_seen, o_seen)
                 old_offline = (new_wid == old_wid) or (old_row is not None and _is_confirmed_offline(old_row) and (o_seen := _finite_float(old_row.get("last_seen_at"))) is not None and o_seen >= max_old_seen)
-                target_row = next((w for w in all_rows if w.get("worker_id") == new_wid), None)
+                for row in all_rows:
+                    if row.get("worker_id") in (new_wid, locked_wid) and not _is_online_row(row) and (off_seen := _finite_float(row.get("last_seen_at"))) is not None:
+                        min_seen = max(min_seen, off_seen)
+                exact_rows = [w for w in all_rows if w.get("worker_id") == new_wid]
+                target_row = next((w for w in exact_rows if _is_online_row(w)), None)
+                resolved_wid: str | None = new_wid if target_row is not None else None
+                if target_row is None and new_wid != old_wid and type(inferred_new_pid) is int and inferred_new_pid > 0:
+                    old_parsed = worker_service._parse_worker_pid_suffix(old_wid)
+                    new_parsed = worker_service._parse_worker_pid_suffix(new_wid)
+                    alias_list = [h.strip() for h in host_aliases if isinstance(h, str) and h.strip()] if (host_aliases is not None and not isinstance(host_aliases, (str, bytes))) else []
+                    host_hints = tuple(dict.fromkeys([*alias_list, *(p[0] for p in (new_parsed, old_parsed) if p is not None)]))
+                    norm_lanes = ([x.strip() for x in expected_lanes if isinstance(x, str) and x.strip()] if not isinstance(expected_lanes, (str, bytes)) else []) if expected_lanes is not None else None
+                    fb_row, fb_wid, _ = worker_service._match_online_worker(all_rows, new_wid, inferred_pid=inferred_new_pid, local_hosts=host_hints, expected_lanes=norm_lanes)
+                    if fb_row is not None and fb_wid is not None and fb_wid != old_wid and fb_wid not in pre_online_set:
+                        if fb_wid in pre_upgrade_seen:
+                            if (fb_base := _finite_float(pre_upgrade_seen[fb_wid])) is None:
+                                return None, max_old_seen, f"invalid pre-upgrade heartbeat baseline for worker {fb_wid!r}", False, confirmed_drain
+                            min_seen = max(min_seen, fb_base)
+                        target_row, resolved_wid = fb_row, fb_wid
+                        if fb_wid != locked_wid:
+                            locked_wid, need_barrier = fb_wid, True
+                elif target_row is not None and locked_wid != new_wid:
+                    locked_wid, need_barrier = new_wid, True
                 seen = _finite_float(target_row.get("last_seen_at")) if target_row is not None else None
                 ready = bool(is_drained and old_offline and target_row is not None and seen is not None and _is_online_row(target_row) and target_row.get("draining") is True and target_row.get("drained") is True and type(target_row.get("in_flight_jobs")) is int and target_row["in_flight_jobs"] == 0 and type(target_row.get("active_jobs")) is int and target_row["active_jobs"] == 0 and _ver_matches(target_row, target_version))
                 if not ready:
@@ -532,6 +600,8 @@ def _wait_draining_worker_ready(
                     min_seen = max(min_seen, seen)
                     need_barrier = False
                 elif seen is not None and seen > min_seen:
+                    if on_resolved_wid is not None and resolved_wid is not None:
+                        on_resolved_wid(resolved_wid)
                     return seen, max_old_seen, None, False, True
         if (rem_s := deadline - float(monotonic())) <= 0:
             return None, max_old_seen, last_err, False, confirmed_drain
@@ -555,6 +625,8 @@ class _UpgradeStatusObserver:
     seen: dict[str, float] = field(default_factory=dict)
     online: set[str] = field(default_factory=set)
     regressed: set[str] = field(default_factory=set)
+    local_hosts: list[str] = field(default_factory=list)
+    lanes: list[str] | None = None
 
     def _record_heartbeat(self, wid: str, seen_v: float) -> None:
         if wid in self.seen and seen_v < self.seen[wid]:
@@ -574,15 +646,25 @@ class _UpgradeStatusObserver:
     def observe_host_status(self, st_host: Any) -> None:
         if not isinstance(st_host, Mapping):
             return
-        raw_wid = st_host.get("worker_id")
+        if isinstance(raw_lhs := st_host.get("local_hosts"), list):
+            for h in raw_lhs:
+                if isinstance(h, str) and (ch := h.strip()) and ch not in self.local_hosts:
+                    self.local_hosts.append(ch)
+        if "lanes" in st_host:
+            raw_ls = st_host["lanes"]
+            if isinstance(raw_ls, list) and raw_ls and all(isinstance(x, str) and x.strip() for x in raw_ls):
+                self.lanes = [x.strip() for x in raw_ls]
+            elif raw_ls is None:
+                self.lanes = list(worker_service.DEFAULT_LANES)
+        cp = st_host.get("control_plane")
+        ws = cp.get("worker_status") if isinstance(cp, Mapping) else None
+        raw_wid = st_host.get("registered_worker_id") or (ws.get("registered_worker_id") if isinstance(ws, Mapping) else None) or st_host.get("worker_id")
         try:
             wid = worker_drain._validate_worker_id(raw_wid.strip() if isinstance(raw_wid, str) else raw_wid)
         except worker_drain.WorkerDrainError:
             return
         if wid == worker_drain.GLOBAL_DRAIN_TARGET:
             return
-        cp = st_host.get("control_plane")
-        ws = cp.get("worker_status") if isinstance(cp, Mapping) else None
         if isinstance(ws, Mapping) and ws.get("ok") is True and ws.get("worker_online") is True:
             self.online.add(wid)
             if (ws_seen := _finite_float(ws.get("worker_seen"))) is not None:
@@ -627,6 +709,7 @@ class _DrainSession:
 def _acquire_verified_drain(
     *, norm_cp_url: str, clean_tok: str, wid: str, old_wid: str, valid_ver: str, explicit_version: bool,
     drain_reason: str, clean_requested_by: str, ssh_host: str | None, allow_insecure_localhost: bool,
+    skip_readyz: bool = False,
     valid_drain_timeout: float, drain_deadline: float, observer: _UpgradeStatusObserver,
     session: _DrainSession | None = None,
     drain_fn: Callable[..., dict[str, Any]] | None = None, worker_status_fn: Callable[..., dict[str, Any]] | None = None,
@@ -798,7 +881,7 @@ def _acquire_verified_drain(
         post_wid, post_err = preflight_worker_host(
             ssh_host=ssh_host, cp_url=norm_cp_url, token=clean_tok, worker_id=wid, target_version=valid_ver,
             explicit_version=explicit_version, allow_insecure_localhost=allow_insecure_localhost, check_control_plane=True,
-            check_active_drains=False, env_token=env_token, worker_status_fn=worker_status_fn,
+            skip_readyz=skip_readyz, check_active_drains=False, env_token=env_token, worker_status_fn=worker_status_fn,
             status_fn=_post_status_fn, on_host_status=observer.observe_host_status,
             run=run, env=env, home=home, deadline=eff_deadline, monotonic=monotonic,
         )
@@ -843,6 +926,10 @@ def _extract_verified_update_wid(
         post_cp = None
     if post_cp != norm_cp_url:
         return None, _scrub(f"worker post-restart control-plane URL mismatch (expected {norm_cp_url})", clean_tok, env_token, drain_token)
+    if "lanes" in svc:
+        raw_svc_lanes = svc["lanes"]
+        if raw_svc_lanes is not None and not (isinstance(raw_svc_lanes, list) and raw_svc_lanes and all(isinstance(x, str) and x.strip() for x in raw_svc_lanes)):
+            return None, "worker self-update reported invalid post-restart lanes"
     raw_sw = svc.get("worker_id")
     try:
         cand_wid = worker_drain._validate_worker_id(raw_sw.strip() if isinstance(raw_sw, str) else raw_sw)
@@ -860,7 +947,7 @@ def upgrade_worker_safely(
     worker_id: str = worker_drain.GLOBAL_DRAIN_TARGET, explicit_version: bool = False,
     drain_timeout: float = worker_drain.DEFAULT_WAIT_TIMEOUT_SECONDS,
     settle_timeout: float = DEFAULT_WORKER_SETTLE_TIMEOUT_SECONDS, requested_by: str = DEFAULT_REQUESTED_BY,
-    allow_insecure_localhost: bool = False, env_token: str | None = None,
+    allow_insecure_localhost: bool = False, skip_readyz: bool = False, env_token: str | None = None,
     drain_fn: Callable[..., dict[str, Any]] | None = None, worker_update_fn: Callable[..., dict[str, Any]] | None = None,
     resume_fn: Callable[..., dict[str, Any]] | None = None, status_fn: Callable[..., dict[str, Any]] | None = None,
     worker_status_fn: Callable[..., dict[str, Any]] | None = None,
@@ -911,7 +998,7 @@ def upgrade_worker_safely(
         old_wid, pre_err = preflight_worker_host(
             ssh_host=ssh_host, cp_url=norm_cp_url, token=clean_tok, worker_id=wid, target_version=valid_ver,
             explicit_version=explicit_version, allow_insecure_localhost=allow_insecure_localhost, check_control_plane=True,
-            env_token=eff_env_token, worker_status_fn=worker_status_fn, status_fn=observer.fetch_status,
+            skip_readyz=skip_readyz, env_token=eff_env_token, worker_status_fn=worker_status_fn, status_fn=observer.fetch_status,
             on_host_status=observer.observe_host_status, run=runner, env=safe_env, home=home,
             deadline=drain_deadline, monotonic=monotonic,
         )
@@ -924,7 +1011,7 @@ def upgrade_worker_safely(
             _acquire_verified_drain(
                 norm_cp_url=norm_cp_url, clean_tok=clean_tok, wid=wid, old_wid=old_wid, valid_ver=valid_ver,
                 explicit_version=explicit_version, drain_reason=drain_reason, clean_requested_by=clean_requested_by,
-                ssh_host=ssh_host, allow_insecure_localhost=allow_insecure_localhost,
+                ssh_host=ssh_host, allow_insecure_localhost=allow_insecure_localhost, skip_readyz=skip_readyz,
                 valid_drain_timeout=valid_drain_timeout, drain_deadline=drain_deadline, observer=observer,
                 session=session, drain_fn=drain_fn, worker_status_fn=worker_status_fn, pre_update_check=pre_update_check,
                 run=runner, env=safe_env, home=home, env_token=eff_env_token, sleep=sleep, monotonic=monotonic,
@@ -950,7 +1037,19 @@ def upgrade_worker_safely(
                     else:
                         settle_deadline = float(monotonic()) + valid_settle_timeout
                         assert session.drain_resp is not None
-                        ready_seen, obs_old_seen, ready_err, lost_post, drain_confirmed_post = _wait_draining_worker_ready(eff_status_fn, norm_cp_url, clean_tok, wid=wid, old_wid=old_wid, new_wid=cand_wid, target_version=valid_ver, drain_resp=session.drain_resp, pre_upgrade_seen=observer.seen, pre_upgrade_online=observer.online, allow_insecure_localhost=eff_allow_loc, deadline=settle_deadline, sleep=sleep, monotonic=monotonic)
+                        svc_post = u_res.get("service") if isinstance(u_res, Mapping) else None
+                        svc_pid = svc_post.get("pid") if isinstance(svc_post, Mapping) else None
+                        parsed_cand = worker_service._parse_worker_pid_suffix(cand_wid)
+                        inferred_new_pid = svc_pid if (isinstance(svc_post, Mapping) and svc_post.get("worker_id_pinned") is not True and type(svc_pid) is int and svc_pid > 0 and cand_wid != old_wid and parsed_cand is not None and parsed_cand[1] == svc_pid) else None
+                        post_hosts = [h.strip() for h in svc_post.get("local_hosts", ()) if isinstance(h, str) and h.strip()] if (isinstance(svc_post, Mapping) and isinstance(svc_post.get("local_hosts"), list)) else []
+                        host_aliases = list(dict.fromkeys([*post_hosts, *observer.local_hosts]))
+                        if isinstance(svc_post, Mapping) and "lanes" in svc_post:
+                            raw_pl = svc_post["lanes"]
+                            exp_lanes = list(worker_service.DEFAULT_LANES) if raw_pl is None else [x.strip() for x in raw_pl]
+                        else:
+                            exp_lanes = observer.lanes
+                        resolved_new: list[str] = []
+                        ready_seen, obs_old_seen, ready_err, lost_post, drain_confirmed_post = _wait_draining_worker_ready(eff_status_fn, norm_cp_url, clean_tok, wid=wid, old_wid=old_wid, new_wid=cand_wid, target_version=valid_ver, drain_resp=session.drain_resp, pre_upgrade_seen=observer.seen, pre_upgrade_online=observer.online, inferred_new_pid=inferred_new_pid, host_aliases=host_aliases, expected_lanes=exp_lanes, on_resolved_wid=resolved_new.append, allow_insecure_localhost=eff_allow_loc, deadline=settle_deadline, sleep=sleep, monotonic=monotonic)
                         if lost_post:
                             drain_lost = True
                         if obs_old_seen is not None:
@@ -959,14 +1058,15 @@ def upgrade_worker_safely(
                             u_err = _scrub_all(ready_err or "upgraded worker failed pre-resume draining verification")
                             upd_out, w_errors = {"ok": False, "status": "error", "error": u_err}, [*w_errors, f"self_update: {u_err}"]
                         else:
-                            observer.seen[cand_wid] = max(observer.seen.get(cand_wid, ready_seen), ready_seen)
+                            eff_new_wid = resolved_new[-1] if resolved_new else cand_wid
+                            observer.seen[eff_new_wid] = max(observer.seen.get(eff_new_wid, ready_seen), ready_seen)
                             update_uncertain = False
                             raw_st, raw_bv = u_res.get("status"), u_res.get("before_version")
                             safe_st = _scrub_all(raw_st.strip()) if isinstance(raw_st, str) and raw_st.strip() else "updated"
                             norm_bv = doctor_fleet._norm_ver(raw_bv) if isinstance(raw_bv, str) else None
                             safe_bv = _scrub_all(norm_bv) if norm_bv else None
                             upd_out = {"ok": True, "status": safe_st, "host": _scrub_all(host_label), **({"before_version": safe_bv} if safe_bv else {}), "after_version": _scrub_all(valid_ver)}
-                            new_wid = cand_wid
+                            new_wid = eff_new_wid
                 except Exception as exc:
                     u_err = _scrub_all(str(exc)) or type(exc).__name__
                     upd_out, w_errors = {"ok": False, "status": "error", "error": u_err}, [*w_errors, f"self_update: {u_err}"]

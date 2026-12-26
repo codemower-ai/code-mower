@@ -554,7 +554,7 @@ def run_fleet_upgrade_orchestrator(
             pre_wid, pre_err = worker_upgrade.preflight_worker_host(
                 ssh_host=target.ssh_host, cp_url=conn.worker_cp_url or "", token=conn.worker_token or "", worker_id=wid,
                 target_version=valid_ver, explicit_version=explicit_ver, allow_insecure_localhost=allow_insecure_localhost,
-                check_control_plane=True, env_token=eff_env_token, worker_status_fn=worker_status_fn, status_fn=_pre_status,
+                check_control_plane=True, skip_readyz=skip_cloud_gate, env_token=eff_env_token, worker_status_fn=worker_status_fn, status_fn=_pre_status,
                 on_host_status=host_st.update, run=runner, env=safe_env, home=home, deadline=pre_dl, monotonic=monotonic,
             )
         except Exception as exc:
@@ -655,7 +655,7 @@ def run_fleet_upgrade_orchestrator(
                     cp_url=conn.worker_cp_url or "", token=conn.worker_token or "", target_version=valid_ver,
                     explicit_version=explicit_ver, ssh_host=target.ssh_host, worker_id=wid, drain_timeout=valid_drain_timeout,
                     settle_timeout=valid_settle_timeout, allow_insecure_localhost=allow_insecure_localhost,
-                    env_token=eff_env_token, worker_status_fn=worker_status_fn, worker_update_fn=worker_update_fn,
+                    skip_readyz=skip_cloud_gate, env_token=eff_env_token, worker_status_fn=worker_status_fn, worker_update_fn=worker_update_fn,
                     pre_update_check=_revalidate_release, drain_fn=drain_fn, resume_fn=resume_fn, status_fn=status_fn,
                     run=runner, env=safe_env, home=home, sleep=sleep, monotonic=monotonic,
                 )

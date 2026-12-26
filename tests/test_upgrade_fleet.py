@@ -18,7 +18,7 @@ from unittest import mock
 if str(p := Path(__file__).resolve().parents[1] / "src") not in sys.path:
     sys.path.insert(0, str(p))
 
-from code_mower import __version__, doctor_fleet, runners, self_update, upgrade, upgrade_fleet, worker, worker_drain, worker_service  # noqa: E402
+from code_mower import __version__, doctor_fleet, runners, self_update, upgrade, upgrade_fleet, worker, worker_drain, worker_service, worker_upgrade  # noqa: E402
 
 SECRET_TOKEN = "worker-cred-val"
 DRAIN_TOKEN = "drain-cas-tok-" + ("8" * 16)
@@ -375,6 +375,113 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"HOME": td}, clear=True), contextlib.redirect_stdout(buf := io.StringIO()):
             rc = upgrade.main(["--fleet", "--dry-run", "--version", "3.2.0", "--skip-local", "--skip-cloud-gate", "--skip-worker", "--skip-doctor", "--json"])
         self.assertEqual((rc, json.loads(buf.getvalue())["status"]), (0, "planned"))
+
+    def test_fleet_upgrade_skip_cloud_gate_livez_and_worker_id_bonjour_shift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            cfg = home / "fleet.json"
+            cfg.write_text(json.dumps({"repos": [], "cloud_gate_url": GATE_URL, "worker_host": "mac-mini.local"}), encoding="utf-8")
+            bound_env = {"HOME": str(home), worker.CONTROL_PLANE_URL_ENV_KEY: GATE_URL, worker.WORKER_TOKEN_ENV_KEY: SECRET_TOKEN}
+            no_local_worker = lambda argv, **_kw: subprocess.CompletedProcess(argv, 113, "", "Could not find service")  # noqa: E731
+            seen_reason, polls, now, updated, last_old_seen = [""], [0], [0.0], [False], [95.0]
+            lz_ok = json.dumps({"schema": "code_mower.githubAppHealth.v1", "status": "ok"}).encode()
+
+            # 1. preflight_worker_host passes --skip-readyz ONLY when skip_readyz=True and fails closed if remote skipped /readyz unexpectedly.
+            seen_skip_flags: list[bool] = []
+            def fake_status_skip(**kw: Any) -> dict[str, Any]:
+                seen_skip_flags.append(bool(kw.get("skip_readyz")))
+                ws_bytes = json.dumps({"schema": "code_mower.workerStatus.v1", "workers": [{"worker_id": "MacStudio.local-48219", "host": "MacStudio.local", "version": "3.3.0", "lanes": ["codex", "claude"], "last_seen_at": last_old_seen[0], "active_jobs": 0, "stale": False, "status": "online"}], "queue": {}, "policy_count": 1}).encode()
+                cp = worker_service.verify_control_plane_pairing(
+                    GATE_URL, token=SECRET_TOKEN, check_auth=True, worker_id="Mac-48219", inferred_pid=48219, local_host="Mac",
+                    local_hosts=["Mac", "MacStudio"], expected_lanes=["codex", "claude"],
+                    skip_readyz=bool(kw.get("skip_readyz")),
+                    http_get=lambda u, _h, _t: (503, b'{"status":"degraded"}', None) if u.endswith("/readyz") else ((200, lz_ok, None) if u.endswith("/livez") else (200, ws_bytes, None)),
+                )
+                reg_wid = cp["worker_status"].get("registered_worker_id") if isinstance(cp.get("worker_status"), dict) else None
+                return {"ok": cp["ok"], "healthy": True, "running": True, "version": "3.3.0", "worker_id": reg_wid or "Mac-48219", **({"registered_worker_id": reg_wid} if reg_wid else {}), "control_plane_url": GATE_URL, "control_plane_auth_ready": True, "control_plane_checked": True, "control_plane_ok": cp["ok"], "control_plane": cp}
+
+            with mock.patch.object(worker_service, "run_worker_service_status", side_effect=fake_status_skip):
+                ok_wid, ok_err = worker_upgrade.preflight_worker_host(ssh_host="mac-mini.local", cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.4.0", skip_readyz=True, status_fn=lambda *_a, **_kw: _wsnap([_wrow("MacStudio.local-48219", "3.3.0", 95.0)]), env=bound_env, home=home)
+                fail_wid, fail_err = worker_upgrade.preflight_worker_host(ssh_host="mac-mini.local", cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.4.0", skip_readyz=False, status_fn=lambda *_a, **_kw: _wsnap([_wrow("MacStudio.local-48219", "3.3.0", 95.0)]), env=bound_env, home=home)
+            self.assertEqual((ok_wid, ok_err, fail_wid, fail_err is not None, seen_skip_flags), ("MacStudio.local-48219", None, None, True, [True, False]))
+            _, unauth_skip_err = worker_upgrade.preflight_worker_host(
+                ssh_host="mac-mini.local", cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.4.0", skip_readyz=False,
+                worker_status_fn=lambda **_kw: {"ok": True, "healthy": True, "running": True, "version": "3.3.0", "worker_id": "MacStudio.local-48219", "control_plane_url": GATE_URL, "control_plane_auth_ready": True, "control_plane_checked": True, "control_plane_ok": True, "control_plane": {"ok": True, "readyz": {"ok": None, "status": "skipped"}, "livez": {"ok": True, "status": "ok"}, "worker_status": {"ok": True, "worker_online": True, "registered_worker_id": "MacStudio.local-48219"}}},
+                status_fn=lambda *_a, **_kw: _wsnap([_wrow("MacStudio.local-48219", "3.3.0", 95.0)]), env=bound_env, home=home,
+            )
+            _, bad_rz_err = worker_upgrade.preflight_worker_host(
+                ssh_host="mac-mini.local", cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.4.0", skip_readyz=False,
+                worker_status_fn=lambda **_kw: {"ok": True, "healthy": True, "running": True, "version": "3.3.0", "worker_id": "MacStudio.local-48219", "control_plane_url": GATE_URL, "control_plane_auth_ready": True, "control_plane_checked": True, "control_plane_ok": True, "control_plane": {"ok": True, "readyz": {"ok": False, "status": "unhealthy"}, "worker_status": {"ok": True, "worker_online": True}}},
+                status_fn=lambda *_a, **_kw: _wsnap([_wrow("MacStudio.local-48219", "3.3.0", 95.0)]), env=bound_env, home=home,
+            )
+            _, pin_ovr_err = worker_upgrade.preflight_worker_host(
+                ssh_host="mac-mini.local", cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.4.0", skip_readyz=True,
+                worker_status_fn=lambda **_kw: {"ok": True, "healthy": True, "running": True, "version": "3.3.0", "worker_id": "pinned-1", "worker_id_pinned": True, "registered_worker_id": "other-2", "control_plane_url": GATE_URL, "control_plane_auth_ready": True, "control_plane_checked": True, "control_plane_ok": True, "control_plane": {"ok": True, "readyz": {"ok": None, "status": "skipped"}, "livez": {"ok": True, "status": "ok"}, "worker_status": {"ok": True, "worker_online": True, "registered_worker_id": "other-2"}}},
+                status_fn=lambda *_a, **_kw: _wsnap([_wrow("other-2", "3.3.0", 95.0)]), env=bound_env, home=home,
+            )
+            self.assertEqual(("skipped /readyz" in str(unauth_skip_err), "/readyz health check failed" in str(bad_rz_err), "disagrees with worker_id" in str(pin_ovr_err)), (True, True, True))
+            # Legacy remote worker CLI rejecting --skip-readyz retries with strict skip_readyz=False: passes if healthy, reports /readyz error if /readyz failed, and preserves HTTP 401 auth errors without misdiagnosis.
+            leg_calls: list[bool] = []
+            def _leg_status_ok(**kw: Any) -> dict[str, Any]:
+                leg_calls.append(bool(kw.get("skip_readyz")))
+                if kw.get("skip_readyz"):
+                    raise worker_service.WorkerServiceError("SSH command failed: code-mower worker service status: error: unrecognized arguments: --skip-readyz")
+                return {"ok": True, "healthy": True, "running": True, "version": "3.3.0", "worker_id": "MacStudio.local-48219", "control_plane_url": GATE_URL, "control_plane_auth_ready": True, "control_plane_checked": True, "control_plane_ok": True, "control_plane": {"ok": True, "readyz": {"ok": True, "status": "ok"}, "worker_status": {"ok": True, "status": "ok", "worker_online": True}}}
+            with mock.patch.object(worker_service, "run_worker_service_status", side_effect=_leg_status_ok):
+                leg_ok_wid, leg_ok_err = worker_upgrade.preflight_worker_host(ssh_host="mac-mini.local", cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.4.0", skip_readyz=True, status_fn=lambda *_a, **_kw: _wsnap([_wrow("MacStudio.local-48219", "3.3.0", 95.0)]), env=bound_env, home=home)
+            with mock.patch.object(worker_service, "run_worker_service_status", side_effect=lambda **kw: (_ for _ in ()).throw(worker_service.WorkerServiceError("SSH command failed: unrecognized arguments: --skip-readyz")) if kw.get("skip_readyz") else {"ok": False, "healthy": True, "running": True, "control_plane_checked": True, "control_plane_ok": False, "control_plane": {"ok": False, "readyz": {"ok": False, "detail": "/readyz unhealthy (HTTP 503)"}, "worker_status": {"ok": False, "status": "skipped"}}, "control_plane_error": "/readyz unhealthy (HTTP 503)"}):
+                leg_wid, leg_err = worker_upgrade.preflight_worker_host(ssh_host="mac-mini.local", cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.4.0", skip_readyz=True, status_fn=lambda *_a, **_kw: self.fail("must not bypass remote credential verification"), env=bound_env, home=home)
+            with mock.patch.object(worker_service, "run_worker_service_status", side_effect=lambda **kw: (_ for _ in ()).throw(worker_service.WorkerServiceError("SSH command failed: unrecognized arguments: --skip-readyz")) if kw.get("skip_readyz") else {"ok": False, "healthy": True, "running": True, "control_plane_checked": True, "control_plane_ok": False, "control_plane": {"ok": False, "readyz": {"ok": True, "status": "ok"}, "worker_status": {"ok": False, "status": "auth_mismatch"}}, "control_plane_error": "rejected worker token (HTTP 401)"}):
+                leg_auth_wid, leg_auth_err = worker_upgrade.preflight_worker_host(ssh_host="mac-mini.local", cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.4.0", skip_readyz=True, status_fn=lambda *_a, **_kw: self.fail("must not bypass remote credential verification"), env=bound_env, home=home)
+            self.assertEqual((leg_ok_wid, leg_ok_err, leg_calls, leg_wid, "does not support --skip-readyz" in str(leg_err), "drain and upgrade" in str(leg_err), leg_auth_wid, "HTTP 401" in str(leg_auth_err), "does not support --skip-readyz" in str(leg_auth_err)), ("MacStudio.local-48219", None, [True, False], None, True, True, None, True, False))
+            # Post-restart reconciliation: ignores unrelated host with same PID (fail closed), and reconciles past stale exact ID.
+            d_mk_t = [{"worker_id": "*", "reason": "up", "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": DRAIN_ID}]
+            d_resp_t = {"worker_id": "*", "reason": "up", "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": DRAIN_ID}
+            t_clk, t_p = [0.0], [0]
+            _, _, unrel_err, _, _ = worker_upgrade._wait_draining_worker_ready(
+                lambda *_a, **_kw: _wsnap([{**_wrow("host-a.local-48219", "3.3.0", 100.0, draining=True), "stale": True, "status": "stale"}, {**_wrow("host-b-51234", "3.4.0", 120.0 + t_clk[0], draining=True), "host": "host-b"}], draining=d_mk_t, g=True),
+                GATE_URL, SECRET_TOKEN, wid="*", old_wid="host-a.local-48219", new_wid="host-a-51234", target_version="3.4.0", drain_resp=d_resp_t, pre_upgrade_seen={"host-a.local-48219": 100.0}, pre_upgrade_online={"host-a.local-48219"}, inferred_new_pid=51234, allow_insecure_localhost=False, deadline=5.0, sleep=lambda s: t_clk.__setitem__(0, t_clk[0] + s), monotonic=lambda: t_clk[0],
+            )
+            stale_resolved: list[str] = []
+            t_clk[0] = 0.0
+            s_seen, _, stale_rec_err, _, _ = worker_upgrade._wait_draining_worker_ready(
+                lambda *_a, **_kw: (t_p.__setitem__(0, t_p[0] + 1), _wsnap([{**_wrow("Mac-48219", "3.3.0", 100.0, draining=True), "stale": True, "status": "stale"}, {**_wrow("Mac-51234", "3.2.0", 125.0, draining=True), "stale": True, "status": "stale"}, {**_wrow("MacStudio-51234", "3.4.0", 120.0 + t_p[0] * 4.0, draining=True), "host": "MacStudio.local", "lanes": ["codex", "claude"]}], draining=d_mk_t, g=True))[1],
+                GATE_URL, SECRET_TOKEN, wid="*", old_wid="Mac-48219", new_wid="Mac-51234", target_version="3.4.0", drain_resp=d_resp_t, pre_upgrade_seen={"Mac-48219": 100.0}, pre_upgrade_online={"Mac-48219"}, inferred_new_pid=51234, host_aliases=["Mac", "MacStudio"], expected_lanes=["codex", "claude"], on_resolved_wid=stale_resolved.append, allow_insecure_localhost=False, deadline=20.0, sleep=lambda s: t_clk.__setitem__(0, t_clk[0] + s), monotonic=lambda: t_clk[0],
+            )
+            t_clk[0] = 0.0
+            _, _, lane_mm_err, _, _ = worker_upgrade._wait_draining_worker_ready(
+                lambda *_a, **_kw: _wsnap([{**_wrow("Mac-48219", "3.3.0", 100.0, draining=True), "stale": True, "status": "stale"}, {**_wrow("MacStudio-51234", "3.4.0", 130.0 + t_clk[0], draining=True), "host": "MacStudio.local", "lanes": ["codex"]}], draining=d_mk_t, g=True),
+                GATE_URL, SECRET_TOKEN, wid="*", old_wid="Mac-48219", new_wid="Mac-51234", target_version="3.4.0", drain_resp=d_resp_t, pre_upgrade_seen={"Mac-48219": 100.0}, pre_upgrade_online={"Mac-48219"}, inferred_new_pid=51234, host_aliases=["Mac", "MacStudio"], expected_lanes=["codex", "claude"], allow_insecure_localhost=False, deadline=5.0, sleep=lambda s: t_clk.__setitem__(0, t_clk[0] + s), monotonic=lambda: t_clk[0],
+            )
+            self.assertEqual((unrel_err is not None, s_seen is not None and s_seen > 125.0, stale_rec_err, stale_resolved, lane_mm_err is not None), (True, True, None, ["MacStudio-51234"], True))
+
+            # 2. Full `upgrade --fleet --skip-cloud-gate`: /readyz=503 degraded, /livez=200 ok, pre-upgrade Bonjour shift ("Mac-48219" -> "MacStudio.local-48219"), and post-restart cross-version .local strip ("MacStudio.local-51234" -> "MacStudio-51234") converges cleanly.
+            def _status(*_a: Any, **_kw: Any) -> dict[str, Any]:
+                polls[0] += 1
+                d_mk = [{"worker_id": "*", "reason": seen_reason[0], "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": DRAIN_ID}]
+                if not seen_reason[0]:
+                    return _wsnap([_wrow("MacStudio.local-48219", "3.3.0", last_old_seen[0])])
+                if not updated[0]:
+                    last_old_seen[0] = 98.0 + polls[0] * 2.0
+                    return _wsnap([_wrow("MacStudio.local-48219", "3.3.0", last_old_seen[0], draining=True)], draining=d_mk, g=True)
+                old_stale = {**_wrow("MacStudio.local-48219", "3.3.0", last_old_seen[0], draining=(seen_reason[0] != "RESUMED")), "stale": True, "status": "stale"}
+                new_row = {**_wrow("MacStudio-51234", "3.4.0", last_old_seen[0] + 20.0 + polls[0] * 3.0, draining=(seen_reason[0] != "RESUMED")), "host": "MacStudio.local", "lanes": ["codex", "claude"]}
+                return _wsnap([old_stale, new_row], draining=([] if seen_reason[0] == "RESUMED" else d_mk), g=(seen_reason[0] != "RESUMED"))
+
+            with mock.patch.object(worker_service, "run_worker_service_status", side_effect=fake_status_skip):
+                rep = upgrade_fleet.run_fleet_upgrade(
+                    apply=True, version="3.4.0", fleet_config=cfg, skip_cloud_gate=True, skip_local=True, skip_doctor=True,
+                    fetch_version=lambda: "3.4.0", run=no_local_worker, env=bound_env, home=home, status_fn=_status,
+                    drain_fn=lambda *_a, **kw: (seen_reason.__setitem__(0, kw["reason"]), {"ok": True, "worker_id": "*", "draining": True, "drained": True, "in_flight_jobs": 0, "reason": kw["reason"], "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": DRAIN_ID, "drain_token": DRAIN_TOKEN})[1],
+                    worker_update_fn=lambda **kw: (updated.__setitem__(0, True), {"ok": True, "status": "updated", "host": kw["host"], "before_version": "3.3.0", "after_version": "3.4.0", "restart": {"ok": True, "restarted": True}, "service": {"ok": True, "healthy": True, "running": True, "version": "3.4.0", "pid": 51234, "worker_id": "Mac-51234", "local_hosts": ["Mac", "MacStudio"], "lanes": ["codex", "claude"], "control_plane_url": GATE_URL, "control_plane_auth_ready": True}})[1],
+                    resume_fn=lambda *_a, **_kw: (seen_reason.__setitem__(0, "RESUMED"), {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0})[1],
+                    sleep=lambda s: now.__setitem__(0, now[0] + s), monotonic=lambda: now[0],
+                )
+            w_step = next(s for s in rep["steps"] if s["step"] == "worker")
+            self.assertEqual((rep["ok"], rep["status"], w_step["ok"], w_step["status"]), (True, "upgraded", True, "updated"))
+            for bad_lanes in ("codex", [], [""], [123]):
+                cand_bad, err_bad = worker_upgrade._extract_verified_update_wid({"ok": True, "restart": {"ok": True, "restarted": True}, "service": {"ok": True, "healthy": True, "running": True, "version": "3.4.0", "worker_id": "Mac-51234", "lanes": bad_lanes, "control_plane_url": GATE_URL, "control_plane_auth_ready": True}}, ssh_host="mac-mini.local", norm_cp_url=GATE_URL, valid_ver="3.4.0", allow_insecure_localhost=False, old_wid="Mac-48219", pre_online={"Mac-48219"}, clean_tok=SECRET_TOKEN, env_token=None, drain_token=DRAIN_TOKEN)
+                self.assertEqual((cand_bad, "invalid post-restart lanes" in str(err_bad)), (None, True))
 
 
 if __name__ == "__main__":
