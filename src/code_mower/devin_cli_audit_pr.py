@@ -975,7 +975,7 @@ _WORKSPACE_AGENT_CONFIG_EXCLUDES = (
 _WORKSPACE_AGENT_CONFIG_SPARSE = "/*\n" + "".join(
     f"!{entry}\n" for entry in _WORKSPACE_AGENT_CONFIG_EXCLUDES
 )
-_WORKSPACE_AGENT_CONFIG_NAMES = frozenset(_WORKSPACE_AGENT_CONFIG_EXCLUDES)
+_WORKSPACE_AGENT_CONFIG_NAMES = frozenset(n.lower() for n in _WORKSPACE_AGENT_CONFIG_EXCLUDES)
 
 
 def _raise_walk_error(exc: OSError) -> None:
@@ -988,7 +988,9 @@ def _has_workspace_agent_config(clone_path: Path) -> bool:
     for dirpath, dirnames, filenames in os.walk(clone_path, onerror=_raise_walk_error):
         if Path(dirpath) == clone_path:
             dirnames[:] = [name for name in dirnames if name != ".git"]
-        if _WORKSPACE_AGENT_CONFIG_NAMES.intersection(dirnames + filenames):
+        if _WORKSPACE_AGENT_CONFIG_NAMES.intersection(
+            n.lower() for n in dirnames + filenames
+        ):
             return True
     return False
 
@@ -1011,8 +1013,6 @@ _DEVIN_CREDENTIALS_RELPATH = "devin/credentials.toml"
 # preferences, so leaving them out of the isolated home never loosens a
 # restriction. Any other key (``permissions``, ``sandbox``, ``hooks``, or one
 # this list does not know) fails closed rather than being dropped or relocated.
-# Configuration other agents would contribute through imports is out of
-# contract: the lane's restrictions are its fixed argv, never imported config.
 _DEVIN_DROPPABLE_OPERATOR_CONFIG_KEYS = frozenset(
     ("agent", "theme_mode", "read_config_from", "mcpServers")
 )
@@ -1069,15 +1069,18 @@ def _prepare_isolated_devin_home(base_dir: Path) -> Dict[str, str]:
         }
         # Relocating HOME retargets every ``~`` deny rule, so hide the real
         # home by absolute path instead; the audit's temp tree must lie outside
-        # it. Sandboxed commands may not read the copied login either.
+        # it. Sandboxed commands may not read any Devin login, copied or not.
         if not raw_home:
             raise ValueError("HOME is unset")
-        real_homes = {Path(raw_home), Path(raw_home).resolve()}
-        logins = {home.resolve() / _DEVIN_CREDENTIALS_RELPATH}
-        for base in {data_home, data_home.resolve()} if data_home else ():
-            logins.add(base / _DEVIN_CREDENTIALS_RELPATH)
-        if any(home.resolve().is_relative_to(real) for real in real_homes) or any(
-            set(str(path)) & set("*?[]{}()") for path in real_homes | logins
+        real_homes = {
+            path
+            for raw in (raw_home, raw_data_home, raw_config_home)
+            if raw
+            for path in (Path(raw), Path(raw).resolve())
+        }
+        if any(
+            home.resolve().is_relative_to(real) or set(str(real)) & set("*?[]{}()")
+            for real in real_homes
         ):
             raise ValueError("isolated Devin home cannot be separated from HOME")
         config["permissions"] = {
@@ -1086,7 +1089,7 @@ def _prepare_isolated_devin_home(base_dir: Path) -> Dict[str, str]:
                 for real in sorted(real_homes)
                 for scope in ("Read", "Write")
             ]
-            + [f"Read({login})" for login in sorted(logins)]
+            + [f"Read(/**/{_DEVIN_CREDENTIALS_RELPATH})"]
         }
         config_path = home / ".config" / "devin" / "config.json"
         config_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1144,14 +1147,7 @@ def _disposable_head_checkout(repo_path: Path, head_sha: str) -> Iterator[Path]:
             sparse_file.write_text(_WORKSPACE_AGENT_CONFIG_SPARSE, encoding="utf-8")
             run_git(
                 clone_path,
-                [
-                    "-c",
-                    "core.sparseCheckout=true",
-                    "checkout",
-                    "--quiet",
-                    "--detach",
-                    head_sha,
-                ],
+                ["-c", "core.sparseCheckout=true", "checkout", "--quiet", "--detach", head_sha],
                 timeout=120,
             )
             remotes = run_git(clone_path, ["remote"], timeout=30).stdout.strip()
