@@ -1008,9 +1008,13 @@ _DEVIN_CONFIG_IMPORT_SOURCES = (
     "cloud",
 )
 _DEVIN_CREDENTIALS_RELPATH = "devin/credentials.toml"
-# Operator restrictions kept from the real user config; hooks, MCP servers,
-# plugins, and every other key are dropped.
-_DEVIN_OPERATOR_CONFIG_KEYS = ("permissions", "sandbox")
+# Top-level operator user-config keys that only add capability or set
+# preferences, so leaving them out of the isolated home never loosens a
+# restriction. Any other key (``permissions``, ``sandbox``, or one this list
+# does not know) fails closed rather than being dropped or relocated.
+_DEVIN_DROPPABLE_OPERATOR_CONFIG_KEYS = frozenset(
+    ("agent", "theme_mode", "read_config_from", "hooks", "mcpServers")
+)
 
 
 def _prepare_isolated_devin_home(base_dir: Path) -> Dict[str, str]:
@@ -1019,9 +1023,10 @@ def _prepare_isolated_devin_home(base_dir: Path) -> Dict[str, str]:
     The operator's real home carries other agents' credentials and global
     hooks, MCP servers, and plugins. Only ``credentials.toml`` is copied from
     the operator's data directory; the child's ``XDG_DATA_HOME`` points at the
-    isolated home so the CLI finds it there. The operator's ``permissions``
-    and ``sandbox`` settings carry over so their restrictions still apply; an
-    unreadable user config fails closed. Failure text is metadata only.
+    isolated home so the CLI finds it there. An operator user config that is
+    not strict JSON, or that sets anything outside
+    ``_DEVIN_DROPPABLE_OPERATOR_CONFIG_KEYS``, fails closed so no operator
+    restriction is silently lost. Failure text is metadata only.
     """
 
     raw_data_home = os.environ.get("XDG_DATA_HOME", "").strip()
@@ -1042,26 +1047,29 @@ def _prepare_isolated_devin_home(base_dir: Path) -> Dict[str, str]:
             source_home=data_home,
             auth_relpaths=(_DEVIN_CREDENTIALS_RELPATH,),
         )
-        config: Dict[str, Any] = {}
         operator_config = (
             config_home / "devin" / "config.json" if config_home is not None else None
         )
-        if operator_config is not None and operator_config.is_file():
+        if operator_config is not None and os.path.lexists(operator_config):
             loaded = json.loads(operator_config.read_text(encoding="utf-8"))
-            if not isinstance(loaded, dict):
-                raise ValueError("Devin user config is not a JSON object")
-            config = {
-                key: loaded[key] for key in _DEVIN_OPERATOR_CONFIG_KEYS if key in loaded
-            }
-        config["read_config_from"] = dict.fromkeys(_DEVIN_CONFIG_IMPORT_SOURCES, False)
+            if not isinstance(loaded, dict) or not set(loaded).issubset(
+                _DEVIN_DROPPABLE_OPERATOR_CONFIG_KEYS
+            ):
+                raise ValueError("Devin user config sets non-droppable keys")
         home = Path(home_env["HOME"])
         config_path = home / ".config" / "devin" / "config.json"
         config_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        config_path.write_text(json.dumps(config), encoding="utf-8")
+        config_path.write_text(
+            json.dumps(
+                {"read_config_from": dict.fromkeys(_DEVIN_CONFIG_IMPORT_SOURCES, False)}
+            ),
+            encoding="utf-8",
+        )
     except (OSError, ValueError) as exc:
         raise NoTrustworthyVerdictError(
-            "could not prepare an isolated home for the Devin CLI review; no "
-            "trustworthy verdict available"
+            "could not prepare an isolated home for the Devin CLI review (the "
+            "Devin user config must be strict JSON setting only droppable "
+            "keys); no trustworthy verdict available"
         ) from exc
     home_env["XDG_DATA_HOME"] = str(home)
     return home_env
