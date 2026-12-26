@@ -237,7 +237,7 @@ class CommitShaWebhookDebouncer:
             self._dec_inflight()
         return DebounceSubmitResult(False, receipt, max(1, len(flush_pair[1])))
 
-    def _pop_and_flush(self, match: Callable[[tuple[str, str]], bool], *, flush: bool = True, mark_closed: bool = False, timeout: float = 5.0) -> int:
+    def _pop_and_flush(self, match: Callable[[tuple[str, str]], bool], *, flush: bool = True, mark_closed: bool = False, timeout: float | None = None) -> int:
         with self._cond:
             if mark_closed:
                 self._closed = True
@@ -247,7 +247,7 @@ class CommitShaWebhookDebouncer:
                 self._inflight_dispatches += worker_budget
         for entry in entries:
             _cancel(entry.timer)
-        deadline = time.monotonic() + max(0.0, float(timeout))
+        deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
         if not flush:
             for entry in entries:
                 self._forget_all(tuple(entry.delivery_ids))
@@ -280,17 +280,16 @@ class CommitShaWebhookDebouncer:
                     self._dec_inflight()
             else:
                 for w in workers:
-                    w.join(timeout=max(0.0, deadline - time.monotonic()))
-                if mark_closed:
-                    try:
-                        while True:
-                            self._forget_all(tuple(pending.popleft().delivery_ids))
-                    except IndexError:
-                        pass
+                    w.join(timeout=None if deadline is None else max(0.0, deadline - time.monotonic()))
         if mark_closed and flush:
             with self._cond:
-                while self._inflight_dispatches > 0 and (rem := deadline - time.monotonic()) > 0.0:
-                    self._cond.wait(timeout=rem)
+                while self._inflight_dispatches > 0:
+                    if deadline is None:
+                        self._cond.wait()
+                    elif (rem := deadline - time.monotonic()) > 0.0:
+                        self._cond.wait(timeout=rem)
+                    else:
+                        break
         return len(entries)
 
     def flush_key(self, repo: str, head_sha: str | None, *, timeout: float = 2.0) -> bool:
@@ -304,5 +303,5 @@ class CommitShaWebhookDebouncer:
     def discard_where(self, match: Callable[[str, str], bool]) -> int:
         return self._pop_and_flush(lambda k: match(k[0], k[1]), flush=False)
 
-    def close(self, *, flush: bool = True, timeout: float = 5.0) -> int:
+    def close(self, *, flush: bool = True, timeout: float | None = None) -> int:
         return self._pop_and_flush(lambda _: True, flush=flush, mark_closed=True, timeout=timeout)
