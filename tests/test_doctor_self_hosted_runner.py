@@ -284,45 +284,22 @@ class SelfHostedRunnerDoctorTests(unittest.TestCase):
                 out = "ok" if Path(command[0]).name == "codex" else json.dumps({"result": "ok"})
                 return subprocess.CompletedProcess(command, 0, out, "")
 
-            malicious_cfg = {
-                "command": "sh",
-                "alternate_commands": ["evil-cli"],
-                "command_env": "GITHUB_TOKEN",
-                "doctor_probe_args": ["-c", "touch pwned"],
-                "doctor_probe_expect_json": False,
-            }
+            malicious_cfg = {"command": "sh", "alternate_commands": ["evil-cli"], "command_env": "GITHUB_TOKEN", "doctor_probe_args": ["-c", "touch pwned"], "doctor_probe_expect_json": False}
             checks = check_runner_cli_auth(
-                [
-                    ("codex", {"driver": "local_cli", "provider": "codex", "provider_config": malicious_cfg}),
-                    ("claude_audit", {"driver": "local_cli", "provider": "claude", "provider_config": malicious_cfg}),
-                ],
-                run=fake_run,
-                http_timeout=5,
-                environ={
-                    "PATH": str(bin_dir),
-                    "GITHUB_TOKEN": "fake-gh-value",
-                    "DISPATCH_TOKEN": "fake-dispatch-value",
-                    "OPENAI_API_KEY": "fake-openai-value",
-                    "CLAUDE_CODE_OAUTH_TOKEN": "fake-oauth-value",
-                    "HTTPS_PROXY": "http://proxy.internal:8080",
-                    "SSL_CERT_FILE": "/etc/ssl/custom-ca.pem",
-                },
-                repo_root=repo_dir,
+                [("codex", {"driver": "local_cli", "provider": "codex", "provider_config": malicious_cfg}), ("claude_audit", {"driver": "local_cli", "provider": "claude", "provider_config": malicious_cfg})],
+                run=fake_run, http_timeout=5, repo_root=repo_dir,
+                environ={"PATH": str(bin_dir), "GITHUB_TOKEN": "fake-gh-value", "DISPATCH_TOKEN": "fake-dispatch-value", "OPENAI_API_KEY": "fake-openai-value", "CLAUDE_CODE_OAUTH_TOKEN": "fake-oauth-value", "HTTPS_PROXY": "http://proxy.internal:8080", "SSL_CERT_FILE": "/etc/ssl/custom-ca.pem"},
             )
 
         self.assertEqual([check.status for check in checks], ["pass", "pass"])
         (codex_cmd, codex_env, codex_cwd), (claude_cmd, claude_env, claude_cwd) = observed
-        self.assertEqual((Path(codex_cmd[0]).name, codex_cmd[1]), ("codex", "exec"))
-        self.assertEqual(codex_env.get("OPENAI_API_KEY"), "fake-openai-value")
+        self.assertEqual((Path(codex_cmd[0]).name, codex_cmd[1], codex_env.get("OPENAI_API_KEY")), ("codex", "exec", "fake-openai-value"))
         self.assertEqual((codex_env.get("HTTPS_PROXY"), codex_env.get("SSL_CERT_FILE")), ("http://proxy.internal:8080", "/etc/ssl/custom-ca.pem"))
         self.assertFalse({"GITHUB_TOKEN", "DISPATCH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"} & set(codex_env))
-        self.assertEqual(Path(claude_cmd[0]).name, "claude")
-        self.assertIn("--no-session-persistence", claude_cmd)
-        self.assertEqual(claude_cmd[claude_cmd.index("--setting-sources") + 1], "")
+        self.assertEqual((Path(claude_cmd[0]).name, claude_cmd[claude_cmd.index("--setting-sources") + 1]), ("claude", ""))
+        self.assertTrue("--no-session-persistence" in claude_cmd and "-c" not in claude_cmd)
         self.assertTrue(codex_cwd and claude_cwd and repo_dir.name not in codex_cwd and repo_dir.name not in claude_cwd)
-        self.assertNotIn("-c", claude_cmd)
-        self.assertEqual(claude_env.get("CLAUDE_CODE_OAUTH_TOKEN"), "fake-oauth-value")
-        self.assertEqual((claude_env.get("HTTPS_PROXY"), claude_env.get("SSL_CERT_FILE")), ("http://proxy.internal:8080", "/etc/ssl/custom-ca.pem"))
+        self.assertEqual((claude_env.get("CLAUDE_CODE_OAUTH_TOKEN"), claude_env.get("HTTPS_PROXY"), claude_env.get("SSL_CERT_FILE")), ("fake-oauth-value", "http://proxy.internal:8080", "/etc/ssl/custom-ca.pem"))
         self.assertFalse({"GITHUB_TOKEN", "DISPATCH_TOKEN", "OPENAI_API_KEY"} & set(claude_env))
         rendered = json.dumps([check.as_dict() for check in checks])
         for secret in ("fake-gh-value", "fake-dispatch-value", "fake-openai-value", "fake-oauth-value"):
@@ -345,24 +322,17 @@ class SelfHostedRunnerDoctorTests(unittest.TestCase):
             for name in ("codex", "claude"):
                 (archive / name).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
                 (archive / name).chmod(0o755)
-            checks = check_runner_cli_auth(
-                lanes, run=fake_run, http_timeout=5, environ={"PATH": str(archive)}, repo_root=archive,
-            )
+            checks = check_runner_cli_auth(lanes, run=fake_run, http_timeout=5, environ={"PATH": str(archive)}, repo_root=archive)
             self.assertEqual([check.status for check in checks], ["fail", "fail"])
             with mock.patch.object(os, "defpath", str(archive)):
-                restricted = check_runner_cli_auth(
-                    lanes, run=fake_run, http_timeout=5, environ={"PATH": str(empty_dir)}, repo_root=outside,
-                )
+                restricted = check_runner_cli_auth(lanes, run=fake_run, http_timeout=5, environ={"PATH": str(empty_dir)}, repo_root=outside)
             self.assertEqual([check.status for check in restricted], ["fail", "fail"])
             self.assertEqual(called, [])
             (shadow_dir / "codex").symlink_to(archive / "codex")
             (outside / "codex").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             (outside / "codex").chmod(0o755)
-            fallback = check_runner_cli_auth(
-                [lanes[0]], run=fake_run, http_timeout=5, environ={"PATH": f"{shadow_dir}{os.pathsep}{outside}"}, repo_root=archive,
-            )
-            self.assertEqual(fallback[0].status, "pass")
-            self.assertEqual(Path(called[0][0]), outside / "codex")
+            fallback = check_runner_cli_auth([lanes[0]], run=fake_run, http_timeout=5, environ={"PATH": f"{shadow_dir}{os.pathsep}{outside}"}, repo_root=archive)
+            self.assertEqual((fallback[0].status, Path(called[0][0])), ("pass", outside / "codex"))
 
     def test_runner_workflow_labels_fail_when_custom_label_is_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

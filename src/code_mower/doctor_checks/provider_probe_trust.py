@@ -16,7 +16,7 @@ import os
 import shutil
 import urllib.parse
 from pathlib import Path
-from typing import AbstractSet, Any, Mapping, Sequence
+from typing import AbstractSet, Any, Callable, Mapping, Sequence
 
 from code_mower.package_paths import load_provider_templates
 from .common import local_llm_profiles
@@ -149,13 +149,19 @@ def checkout_local(resolved: str, root: Path | None) -> bool:
     return real_target.is_relative_to(root) or real_dir.is_relative_to(root)
 
 
-def which_trusted(candidate: str, *, path: str | None, root: Path | None) -> str | None:
+def which_trusted(
+    candidate: str,
+    *,
+    path: str | None,
+    root: Path | None,
+    which: Callable[..., str | None] = shutil.which,
+) -> str | None:
     if os.path.dirname(candidate):
-        resolved = shutil.which(candidate, path=path)
+        resolved = which(candidate, path=path)
         return resolved if resolved and not checkout_local(resolved, root) else None
     raw_path = os.environ.get("PATH", os.defpath) if path is None else path
     for entry in raw_path.split(os.pathsep):
-        if entry and (resolved := shutil.which(candidate, path=entry)) and not checkout_local(resolved, root):
+        if entry and (resolved := which(candidate, path=entry)) and not checkout_local(resolved, root):
             return resolved
     return None
 

@@ -21,12 +21,7 @@ from .models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, DoctorCheck
 from .privacy import auth_probe_output_detail
 from .provider_local_cli_commands import candidate_local_cli_commands
 from .provider_probe import evaluate_json_probe, local_cli_probe_remediation
-from .provider_probe_trust import (
-    checkout_root,
-    minimal_probe_env,
-    trusted_cli_spec,
-    which_trusted,
-)
+from .provider_probe_trust import checkout_root, minimal_probe_env, trusted_cli_spec, which_trusted
 
 try:  # pragma: no cover - fallback supports extracted tools shims.
     from code_mower import config as code_mower_config
@@ -285,11 +280,7 @@ def _resolve_trusted_runner_cli(
         extra_allowlist=_RUNNER_NETWORK_ENV_ALLOWLIST | _RUNNER_AUTH_PROBE_ENV_ALLOWLIST.get(provider, frozenset()),
     )
     resolved_pair = next(
-        (
-            (candidate, resolved)
-            for candidate in candidate_local_cli_commands(trusted_lane, env=environ)
-            if (resolved := which_trusted(candidate, path=child_env["PATH"], root=root))
-        ),
+        ((c, r) for c in candidate_local_cli_commands(trusted_lane, env=environ) if (r := which_trusted(c, path=child_env["PATH"], root=root))),
         None,
     )
     return trusted_lane, resolved_pair, child_env

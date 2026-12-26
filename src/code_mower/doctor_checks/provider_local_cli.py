@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any, Mapping
@@ -106,7 +107,7 @@ def check_local_cli(
         detail["protocol"] = str(provider_config["protocol"])
     search_path = version_env.get("PATH") if version_env is not None else None
     for command in commands:
-        resolved = which_trusted(command, path=search_path, root=checkout_root)
+        resolved = which_trusted(command, path=search_path, root=checkout_root, which=shutil.which)
         if resolved:
             version_detail = (
                 _local_cli_version_detail(
@@ -163,7 +164,7 @@ def check_local_cli_probe(
         )
     probe_env = minimal_probe_env(checkout_root) if minimal_env else None
     search_path = probe_env["PATH"] if probe_env is not None else None
-    resolved_pair = next(((c, r) for c in candidate_local_cli_commands(lane) if (r := which_trusted(c, path=search_path, root=checkout_root))), None)
+    resolved_pair = next(((c, r) for c in candidate_local_cli_commands(lane) if (r := which_trusted(c, path=search_path, root=checkout_root, which=shutil.which))), None)
     if resolved_pair is None:
         command = local_cli_command(lane)
         reported_command = _local_cli_reported_value(lane, command)
