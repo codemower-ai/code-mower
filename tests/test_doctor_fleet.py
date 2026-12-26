@@ -152,6 +152,16 @@ class FakeFleetEnv:
         return None, 404, "HTTP 404"
 
 class DoctorFleetTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp_home = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_home.cleanup)
+        for p in (
+            patch.object(Path, "home", return_value=Path(tmp_home.name)),
+            patch.dict(os.environ, {k: "" for k in ("CODE_MOWER_CONFIG_DIR", "XDG_CONFIG_HOME", "CODE_MOWER_FLEET_WORKER_HOST", "CODE_MOWER_FLEET_RUNNERS_HOST")}),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
     def test_clean_fleet_all_pass_and_json_shape(self) -> None:
         env = FakeFleetEnv()
         thin_wf = f"jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@{SHA_LATEST} # v1.14.0 release pin\n    with:\n      runtime_ref: \"v1.14.0\"\n  other:\n    uses: other/repo/.github/workflows/ci.yml@v1\n    with:\n      runtime_ref: \"main\" # v1.11.0\n  doc:\n    steps:\n      - run: |\n          echo \"CODE_MOWER_STANDALONE_REF=v1.0.0\"\n          echo \"CODE_MOWER_STANDALONE_REPO_URL=https://evil.example/repo.git\"\n"
@@ -1347,6 +1357,63 @@ class DoctorFleetTests(unittest.TestCase):
             self.assertEqual((len(runner_envs), isinstance(runner_envs[0], dict)), (1, True))
             assert isinstance(runner_envs[0], dict)
             self.assertEqual((runner_envs[0].get("HOME"), worker.WORKER_TOKEN_ENV_KEY in runner_envs[0]), (str(home), False))
+
+    def test_worker_host_cli_config_env_precedence_and_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            cfg = home / "fleet.json"
+            # fleet init-config --worker-host writes worker_host; conflicting or whitespace hosts fail closed.
+            with redirect_stdout(buf := io.StringIO()):
+                self.assertEqual(cli.main(["fleet", "init-config", "--repos", "owner/repo", "--worker-host", "mac-mini.local", "--fleet-config", str(cfg), "--json"]), 0)
+            self.assertEqual(json.loads(cfg.read_text(encoding="utf-8")), {"repos": ["owner/repo"], "worker_host": "mac-mini.local"})
+            self.assertEqual(json.loads(buf.getvalue())["status"], STATUS_PASS)
+            with self.assertRaisesRegex(ValueError, "conflict"):
+                doctor_fleet.init_fleet_config(repos=["owner/repo"], worker_host="mac-mini.local", runners_host="other.local", fleet_config=home / "c.json", env={})
+            _, both_cfg = doctor_fleet.init_fleet_config(repos=["owner/repo"], worker_host="mac-mini.local", runners_host="mac-mini.local", fleet_config=home / "both.json", env={})
+            self.assertEqual((both_cfg["worker_host"], both_cfg["runners_host"]), ("mac-mini.local", "mac-mini.local"))
+            for kw in ({"worker_host": "   "}, {"runners_host": "   "}):
+                with self.assertRaisesRegex(ValueError, "must not be empty"):
+                    doctor_fleet.init_fleet_config(repos=["owner/repo"], fleet_config=home / "w.json", env={}, **kw)
+            # doctor --fleet reads fleet.json:worker_host, skips legacy fleet.runners & local OAuth expiry check.
+            (home / ".config" / "code-mower").mkdir(parents=True)
+            (home / ".config" / "code-mower" / "runner-shared.env").write_text("CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT=2020-01-01\n", encoding="utf-8")
+            with patch.dict(os.environ, {"HOME": str(home), "CODE_MOWER_CONFIG_DIR": str(home / ".config" / "code-mower")}, clear=False), patch.object(doctor_fleet, "agent_sync_rules") as mock_rules, patch.object(worker_service, "run_worker_service_status", return_value={"ok": True, "healthy": True, "running": True, "version": "3.3.0"}) as mock_ws, redirect_stdout(out := io.StringIO()):
+                mock_rules.run_sync_rules.return_value = _OK_RULES()
+                mock_rules.EXIT_OK = 0
+                rc = doctor_fleet.main(["--fleet-config", str(cfg), "--target-version", "3.3.0", "--offline", "--json"])
+            self.assertEqual(rc, 0)
+            checks = {c["name"]: c for c in json.loads(out.getvalue())["checks"]}
+            self.assertEqual((checks["fleet.runners"]["status"], checks["fleet.claude_oauth_expiry"]["status"], checks["fleet.worker_online"]["status"]), (STATUS_SKIP, STATUS_SKIP, STATUS_SKIP))
+            self.assertIn("no legacy --runners-host configured", checks["fleet.runners"]["message"])
+            self.assertIn("mac-mini.local", checks["fleet.worker_online"]["message"])
+            mock_ws.assert_not_called()
+            # Precedence: --worker-host > CODE_MOWER_FLEET_WORKER_HOST > fleet.json:worker_host; --skip-worker wins when no --worker-host.
+            fake_rep = doctor_fleet.FleetReport("3.3.0", None, (), (), 1)
+            with patch.object(doctor_fleet, "run_fleet_doctor", return_value=fake_rep) as mock_run, redirect_stdout(io.StringIO()):
+                with patch.dict(os.environ, {"CODE_MOWER_FLEET_WORKER_HOST": "env-worker.local"}):
+                    self.assertEqual(doctor_fleet.main(["--fleet-config", str(cfg), "--json"]), 0)
+                    self.assertEqual(mock_run.call_args.kwargs["worker_host"], "env-worker.local")
+                    self.assertEqual(doctor_fleet.main(["--fleet-config", str(cfg), "--worker-host", "cli-worker.local", "--json"]), 0)
+                    self.assertEqual(mock_run.call_args.kwargs["worker_host"], "cli-worker.local")
+                    self.assertEqual(doctor_fleet.main(["--fleet-config", str(cfg), "--skip-worker", "--json"]), 0)
+                    self.assertEqual((mock_run.call_args.kwargs["worker_host"], mock_run.call_args.kwargs["skip_worker"]), (None, True))
+            # Fail closed without echoing raw invalid host: --skip-worker + --worker-host, whitespace, and invalid host under --offline.
+            for bad_args in (["--skip-worker", "--worker-host", "mac-mini.local", "--json"], ["--worker-host", "   ", "--json"], ["--worker-host", "s3cr3t bad host!", "--offline", "--json"]):
+                with redirect_stdout(ebuf := io.StringIO()):
+                    self.assertEqual(doctor_fleet.main(bad_args), 1)
+                self.assertEqual(json.loads(ebuf.getvalue())["status"], STATUS_FAIL)
+                self.assertNotIn("s3cr3t", ebuf.getvalue())
+            bad_off = {c.name: c for c in doctor_fleet._check_worker_fleet(worker_pool=None, worker_enabled=False, runners_host="s3cr3t bad host!", explicit_worker_host=True, target_ver="3.3.0", timeout=5.0, offline=True, skip_smoke=True, worker_status_fn=None, worker_smoke_fn=None, env={}, home=home)}
+            self.assertEqual((bad_off["fleet.worker_online"].status, bad_off["fleet.worker_version"].status), (STATUS_FAIL, STATUS_FAIL))
+            self.assertNotIn("s3cr3t", bad_off["fleet.worker_online"].message)
+            # Invalid fleet.json:worker_host reports fleet.config failure without echoing raw secret.
+            bad_cfg = home / "bad-fleet.json"
+            bad_cfg.write_text(json.dumps({"repos": [], "worker_host": "s3cr3t bad host!"}), encoding="utf-8")
+            with patch.object(doctor_fleet.agent_sync_rules, "run_sync_rules", return_value=_OK_RULES()), redirect_stdout(bbuf := io.StringIO()):
+                self.assertEqual(doctor_fleet.main(["--fleet-config", str(bad_cfg), "--target-version", "3.3.0", "--offline", "--json"]), 1)
+            raw_bad = bbuf.getvalue()
+            self.assertEqual({c["name"]: c["status"] for c in json.loads(raw_bad)["checks"]}["fleet.config"], STATUS_FAIL)
+            self.assertNotIn("s3cr3t", raw_bad)
 
 if __name__ == "__main__":
     unittest.main()
