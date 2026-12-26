@@ -479,6 +479,9 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
                 )
             w_step = next(s for s in rep["steps"] if s["step"] == "worker")
             self.assertEqual((rep["ok"], rep["status"], w_step["ok"], w_step["status"]), (True, "upgraded", True, "updated"))
+            for bad_lanes in ("codex", [], [""], [123]):
+                cand_bad, err_bad = worker_upgrade._extract_verified_update_wid({"ok": True, "restart": {"ok": True, "restarted": True}, "service": {"ok": True, "healthy": True, "running": True, "version": "3.4.0", "worker_id": "Mac-51234", "lanes": bad_lanes, "control_plane_url": GATE_URL, "control_plane_auth_ready": True}}, ssh_host="mac-mini.local", norm_cp_url=GATE_URL, valid_ver="3.4.0", allow_insecure_localhost=False, old_wid="Mac-48219", pre_online={"Mac-48219"}, clean_tok=SECRET_TOKEN, env_token=None, drain_token=DRAIN_TOKEN)
+                self.assertEqual((cand_bad, "invalid post-restart lanes" in str(err_bad)), (None, True))
 
 
 if __name__ == "__main__":

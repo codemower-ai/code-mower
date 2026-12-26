@@ -577,7 +577,7 @@ def _wait_draining_worker_ready(
                     new_parsed = worker_service._parse_worker_pid_suffix(new_wid)
                     alias_list = [h.strip() for h in host_aliases if isinstance(h, str) and h.strip()] if (host_aliases is not None and not isinstance(host_aliases, (str, bytes))) else []
                     host_hints = tuple(dict.fromkeys([*alias_list, *(p[0] for p in (new_parsed, old_parsed) if p is not None)]))
-                    norm_lanes = [x.strip() for x in expected_lanes if isinstance(x, str) and x.strip()] if (expected_lanes is not None and not isinstance(expected_lanes, (str, bytes))) else None
+                    norm_lanes = ([x.strip() for x in expected_lanes if isinstance(x, str) and x.strip()] if not isinstance(expected_lanes, (str, bytes)) else []) if expected_lanes is not None else None
                     fb_row, fb_wid, _ = worker_service._match_online_worker(all_rows, new_wid, inferred_pid=inferred_new_pid, local_hosts=host_hints, expected_lanes=norm_lanes)
                     if fb_row is not None and fb_wid is not None and fb_wid != old_wid and fb_wid not in pre_online_set:
                         if fb_wid in pre_upgrade_seen:
@@ -652,10 +652,8 @@ class _UpgradeStatusObserver:
                     self.local_hosts.append(ch)
         if "lanes" in st_host:
             raw_ls = st_host["lanes"]
-            if isinstance(raw_ls, list):
-                cleaned = [x.strip() for x in raw_ls if isinstance(x, str) and x.strip()]
-                if cleaned:
-                    self.lanes = cleaned
+            if isinstance(raw_ls, list) and raw_ls and all(isinstance(x, str) and x.strip() for x in raw_ls):
+                self.lanes = [x.strip() for x in raw_ls]
             elif raw_ls is None:
                 self.lanes = list(worker_service.DEFAULT_LANES)
         cp = st_host.get("control_plane")
@@ -928,6 +926,10 @@ def _extract_verified_update_wid(
         post_cp = None
     if post_cp != norm_cp_url:
         return None, _scrub(f"worker post-restart control-plane URL mismatch (expected {norm_cp_url})", clean_tok, env_token, drain_token)
+    if "lanes" in svc:
+        raw_svc_lanes = svc["lanes"]
+        if raw_svc_lanes is not None and not (isinstance(raw_svc_lanes, list) and raw_svc_lanes and all(isinstance(x, str) and x.strip() for x in raw_svc_lanes)):
+            return None, "worker self-update reported invalid post-restart lanes"
     raw_sw = svc.get("worker_id")
     try:
         cand_wid = worker_drain._validate_worker_id(raw_sw.strip() if isinstance(raw_sw, str) else raw_sw)
@@ -1043,7 +1045,7 @@ def upgrade_worker_safely(
                         host_aliases = list(dict.fromkeys([*post_hosts, *observer.local_hosts]))
                         if isinstance(svc_post, Mapping) and "lanes" in svc_post:
                             raw_pl = svc_post["lanes"]
-                            exp_lanes = [x.strip() for x in raw_pl if isinstance(x, str) and x.strip()] if isinstance(raw_pl, list) else (list(worker_service.DEFAULT_LANES) if raw_pl is None else None)
+                            exp_lanes = list(worker_service.DEFAULT_LANES) if raw_pl is None else [x.strip() for x in raw_pl]
                         else:
                             exp_lanes = observer.lanes
                         resolved_new: list[str] = []
