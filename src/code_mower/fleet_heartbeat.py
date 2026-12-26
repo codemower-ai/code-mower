@@ -22,7 +22,7 @@ import sys
 import tempfile
 from typing import Any
 
-from . import doctor_fleet, file_locks, runners
+from . import doctor_fleet, file_locks, runners, worker, worker_service
 from .doctor_checks.github_api import _sanitized_http_status
 from .doctor_checks.models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_WARN
 
@@ -30,7 +30,7 @@ SCHEMA_VERSION, STATUS_OK, VALID_STATUSES = "code_mower.fleet_heartbeat.v1", "ok
 LAUNCHD_LABEL, DEFAULT_LAUNCHD_HOUR, DEFAULT_LAUNCHD_MINUTE = "ai.codemower.fleet-heartbeat", 9, 0
 MAX_STATE_BYTES, MAX_COMMENT_BYTES, MAX_COMMENT_CHECKS, MAX_TARGET_SLOTS = 64 * 1024, 32 * 1024, 30, 16
 _DEFAULT_LAUNCHD_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-_LAUNCHD_ENV_KEYS = ("CODE_MOWER_STATE_DIR", "CODE_MOWER_CONFIG_DIR", "XDG_CONFIG_HOME", "CODE_MOWER_FLEET_REPOS", "CODE_MOWER_FLEET_RUNNERS_HOST", "CODE_MOWER_CLOUD_GATE_URL", "GH_HOST")
+_LAUNCHD_ENV_KEYS = ("CODE_MOWER_STATE_DIR", "CODE_MOWER_CONFIG_DIR", "XDG_CONFIG_HOME", "CODE_MOWER_FLEET_REPOS", "CODE_MOWER_FLEET_WORKER_HOST", "CODE_MOWER_FLEET_RUNNERS_HOST", "CODE_MOWER_CLOUD_GATE_URL", "GH_HOST")
 _ISSUE_NUM_RE, _SAFE_CHECK_ID_RE, _SAFE_LABEL_RE = re.compile(r"^[1-9][0-9]{0,9}\Z"), re.compile(r"[^A-Za-z0-9._:/-]+"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 FleetDoctorFn, RunnersSmokeFn, NotifyIssueFn = Callable[..., doctor_fleet.FleetReport | Mapping[str, Any]], Callable[..., Mapping[str, Any]], Callable[..., str | None]
 
@@ -105,7 +105,10 @@ def _normalize_health(doctor_report: doctor_fleet.FleetReport | Mapping[str, Any
             counts["doctor_total"] += 1
             if st == STATUS_PASS: counts["doctor_passed"] += 1  # noqa: E701
             elif st == STATUS_WARN: counts["doctor_warnings"] += 1; warning.add(_sanitize_id(name))  # noqa: E701, E702
-            elif st == STATUS_SKIP: skipped.add(_sanitize_id(name))  # noqa: E701
+            elif st == STATUS_SKIP:
+                det = item.get("detail") if isinstance(item, Mapping) else getattr(item, "detail", None)
+                zero_legacy = _sanitize_id(name) == "fleet.runners" and isinstance(det, Mapping) and isinstance(rc := det.get("runner_count"), int) and not isinstance(rc, bool) and rc == 0
+                if not zero_legacy: skipped.add(_sanitize_id(name))  # noqa: E701
             else: counts["doctor_failures"] += 1; failing.add(_sanitize_id(name))  # noqa: E701, E702
     elif isinstance(doctor_report, Mapping) and str(doctor_report.get("status") or "").lower() not in {STATUS_PASS, STATUS_OK}:
         counts["doctor_failures"] += 1; failing.add("fleet.doctor")  # noqa: E702
@@ -126,19 +129,19 @@ def _normalize_health(doctor_report: doctor_fleet.FleetReport | Mapping[str, Any
 def _norm_host(h: Any) -> str: return "local" if (s := str(h or "").strip()) in {"", "local"} else s  # noqa: E701
 def _is_str_list(val: Any) -> bool: return val is None or (isinstance(val, list) and all(isinstance(x, str) for x in val))  # noqa: E701
 def _valid_scope(val: Any) -> bool:
-    return val is None or (isinstance(val, dict) and _is_str_list(val.get("repos")) and _is_str_list(val.get("smoke_providers")) and isinstance(val.get("runners_host", ""), str) and isinstance(val.get("cloud_gate_url", ""), str) and isinstance(val.get("gh_host", ""), str) and isinstance(val.get("offline", False), bool) and isinstance(val.get("skip_smoke", False), bool))
+    return val is None or (isinstance(val, dict) and _is_str_list(val.get("repos")) and _is_str_list(val.get("smoke_providers")) and isinstance(val.get("runners_host", ""), str) and isinstance(val.get("legacy_runners_host", ""), str) and isinstance(val.get("cloud_gate_url", ""), str) and isinstance(val.get("gh_host", ""), str) and isinstance(val.get("offline", False), bool) and isinstance(val.get("skip_smoke", False), bool))
 def _valid_entry(data: Any) -> bool:
     st_val = data.get("status") if isinstance(data, dict) else None
     return isinstance(data, dict) and isinstance(st_val, str) and st_val in VALID_STATUSES and isinstance(data.get("fingerprint"), str) and bool(data["fingerprint"]) and (data.get("last_notified_at") is None or _parse_utc(data.get("last_notified_at")) is not None) and (data.get("checked_at") is None or _parse_utc(data.get("checked_at")) is not None) and _is_str_list(data.get("failing_checks")) and _is_str_list(data.get("warning_checks")) and _valid_scope(data.get("scope")) and _valid_scope(data.get("verified_scope"))
 def _scope_covers(cur: Mapping[str, Any], prev: Any) -> bool:
     if not isinstance(prev, Mapping): return False  # noqa: E701
-    return set(prev.get("repos") or ()) <= set(cur.get("repos") or ()) and set(prev.get("smoke_providers") or ()) <= set(cur.get("smoke_providers") or ()) and (bool(prev.get("offline")) or not bool(cur.get("offline"))) and (bool(prev.get("skip_smoke")) or not bool(cur.get("skip_smoke"))) and _norm_host(cur.get("runners_host")) == _norm_host(prev.get("runners_host")) and (not prev.get("cloud_gate_url") or cur.get("cloud_gate_url") == prev.get("cloud_gate_url")) and str(cur.get("gh_host") or "github.com").lower() == str(prev.get("gh_host") or "github.com").lower()
+    return set(prev.get("repos") or ()) <= set(cur.get("repos") or ()) and set(prev.get("smoke_providers") or ()) <= set(cur.get("smoke_providers") or ()) and (bool(prev.get("offline")) or not bool(cur.get("offline"))) and (bool(prev.get("skip_smoke")) or not bool(cur.get("skip_smoke"))) and _norm_host(cur.get("runners_host")) == _norm_host(prev.get("runners_host")) and str(cur.get("legacy_runners_host") or "") == str(prev.get("legacy_runners_host") or "") and (not prev.get("cloud_gate_url") or cur.get("cloud_gate_url") == prev.get("cloud_gate_url")) and str(cur.get("gh_host") or "github.com").lower() == str(prev.get("gh_host") or "github.com").lower()
 def _is_unverified(cid: str, cur: Mapping[str, Any], prev: Mapping[str, Any] | None, skipped: set[str]) -> bool:
     if cid in skipped or any(cid.startswith(f"{s}.") for s in skipped) or ("fleet.repos" in skipped and cid.startswith(("fleet.repo.", "fleet.credentials.", "fleet.vars."))): return True  # noqa: E701
     if cid in {"smoke.runner", "smoke.venv"}: return bool(cur["skip_smoke"])  # noqa: E701
     if cid.startswith("smoke."): return bool(cur["skip_smoke"]) or cid[6:] not in set(cur["smoke_providers"])  # noqa: E701
     if cur["offline"] and not (isinstance(prev, Mapping) and prev.get("offline")):
-        return (cur["runners_host"] != "local") if cid == "fleet.runners" else (cid not in {"fleet.config", "fleet.release_target", "fleet.agent_rules"})
+        return ((cur.get("legacy_runners_host") or cur["runners_host"]) != "local") if cid == "fleet.runners" else (cid not in {"fleet.config", "fleet.release_target", "fleet.agent_rules"})
     return False
 def _merge_scope(cur: Mapping[str, Any], prev: Mapping[str, Any] | None) -> dict[str, Any]:
     if not isinstance(prev, Mapping): return dict(cur)  # noqa: E701
@@ -250,12 +253,12 @@ def _validated_launchd_env(eff_env: Mapping[str, str]) -> dict[str, str]:
     for key in _LAUNCHD_ENV_KEYS:
         if not (val := str(eff_env.get(key) or "").strip()): continue  # noqa: E701
         if key == "CODE_MOWER_CLOUD_GATE_URL": out[key] = doctor_fleet._validate_cloud_gate_url(val)  # noqa: E701
-        elif key == "CODE_MOWER_FLEET_RUNNERS_HOST": out[key] = "local" if val == "local" else runners.validate_host(val)  # noqa: E701
+        elif key in {"CODE_MOWER_FLEET_WORKER_HOST", "CODE_MOWER_FLEET_RUNNERS_HOST"}: out[key] = "local" if val == "local" else runners.validate_host(val)  # noqa: E701
         elif key == "GH_HOST": out[key] = runners.validate_host(val)  # noqa: E701
         else: out[key] = _no_ctrl(key, val)  # noqa: E701
     return out
 
-def render_launchd_plist(*, program: Sequence[str] | None = None, fleet_repos: Sequence[str] | str | None = None, fleet_config: Path | None = None, runners_host: str | None = None, cloud_gate_url: str | None = None, target_version: str | None = None, providers: str | Sequence[str] | None = None, skip_smoke: bool = False, offline: bool = False, timeout: float = doctor_fleet.DEFAULT_TIMEOUT, smoke_timeout: float = runners.DEFAULT_SMOKE_TIMEOUT, state_file: Path | None = None, remind_after_hours: float = 0.0, github_issue: str | None = None, apply: bool = False, dry_run: bool = False, strict: bool = False, hour: int = DEFAULT_LAUNCHD_HOUR, minute: int = DEFAULT_LAUNCHD_MINUTE, label: str = LAUNCHD_LABEL, log_dir: Path | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> str:
+def render_launchd_plist(*, program: Sequence[str] | None = None, fleet_repos: Sequence[str] | str | None = None, fleet_config: Path | None = None, worker_host: str | None = None, runners_host: str | None = None, cloud_gate_url: str | None = None, target_version: str | None = None, providers: str | Sequence[str] | None = None, skip_smoke: bool = False, offline: bool = False, timeout: float = doctor_fleet.DEFAULT_TIMEOUT, smoke_timeout: float = runners.DEFAULT_SMOKE_TIMEOUT, state_file: Path | None = None, remind_after_hours: float = 0.0, github_issue: str | None = None, apply: bool = False, dry_run: bool = False, strict: bool = False, hour: int = DEFAULT_LAUNCHD_HOUR, minute: int = DEFAULT_LAUNCHD_MINUTE, label: str = LAUNCHD_LABEL, log_dir: Path | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> str:
     if isinstance(hour, bool) or not isinstance(hour, int) or not (0 <= hour <= 23) or isinstance(minute, bool) or not isinstance(minute, int) or not (0 <= minute <= 59) or not _SAFE_LABEL_RE.fullmatch(label):
         raise ValueError("invalid launchd schedule or label")
     _validate_finite("--timeout", timeout, max_value=doctor_fleet.MAX_TIMEOUT, allow_zero=False)
@@ -265,17 +268,22 @@ def render_launchd_plist(*, program: Sequence[str] | None = None, fleet_repos: S
     eff_env = os.environ if env is None else env
     base_prog = [_no_ctrl("program", str(a)) for a in program if str(a)] if program is not None else ([os.path.abspath(c)] if (c := shutil.which("code-mower")) else [sys.executable, "-m", "code_mower.cli"])
     if not base_prog: raise ValueError("launchd program must not be empty")  # noqa: E701
-    rh = runners_host.strip() if runners_host is not None else ""
+    wh = doctor_fleet._normalize_fleet_host(worker_host, "worker_host") if worker_host is not None else ""
+    rh_raw = runners_host.strip() if runners_host is not None else ""
+    rh = ("local" if rh_raw == "local" else runners.validate_host(rh_raw)) if rh_raw else ""
+    if wh and rh and wh != rh:
+        raise ValueError(f"conflicting worker_host ({wh}) and runners_host ({rh})")
     tver = doctor_fleet._norm_ver(target_version) if target_version is not None else None
     if target_version is not None and tver is None: raise ValueError(f"invalid --target-version: {target_version!r}")  # noqa: E701
     issue_str = f"{rn[0]}#{rn[1]}" if (github_issue is not None and github_issue.strip() and (rn := parse_github_issue(github_issue))) else ""
     args = [*base_prog, "fleet", "heartbeat", *(tok for flag, val in (
         ("--fleet-repos", ",".join(doctor_fleet._parse_repo_list(fleet_repos)) if fleet_repos is not None else ""),
         ("--fleet-config", _no_ctrl("--fleet-config", os.path.abspath(str(fleet_config.expanduser()))) if fleet_config is not None else ""),
-        ("--runners-host", ("local" if rh == "local" else runners.validate_host(rh)) if rh else ""),
+        ("--worker-host", wh),
+        ("--runners-host", "" if wh else rh),
         ("--cloud-gate-url", doctor_fleet._validate_cloud_gate_url(cloud_gate_url) if (cloud_gate_url is not None and cloud_gate_url.strip()) else ""),
         ("--target-version", tver or ""),
-        ("--providers", ",".join(runners.validate_smoke_providers(providers)) if (not (skip_smoke or offline) and providers is not None) else ""),
+        ("--providers", ",".join(worker_service._validate_lanes(providers) if wh else runners.validate_smoke_providers(providers)) if (not (skip_smoke or offline) and providers is not None) else ""),
         ("--timeout", f"{timeout:g}" if timeout != doctor_fleet.DEFAULT_TIMEOUT else ""),
         ("--smoke-timeout", f"{smoke_timeout:g}" if (not (skip_smoke or offline) and smoke_timeout != runners.DEFAULT_SMOKE_TIMEOUT) else ""),
         ("--state-file", _no_ctrl("--state-file", os.path.abspath(str(state_file.expanduser()))) if state_file is not None else ""),
@@ -286,23 +294,28 @@ def render_launchd_plist(*, program: Sequence[str] | None = None, fleet_repos: S
     plist_env = {**_validated_launchd_env(eff_env), **({"PYTHONPATH": str(Path(__file__).resolve().parent.parent)} if "-m" in base_prog else {})}
     return plistlib.dumps({"Label": label, "ProgramArguments": args, "StartCalendarInterval": {"Hour": hour, "Minute": minute}, "RunAtLoad": False, "ProcessType": "Background", "EnvironmentVariables": plist_env, "StandardOutPath": _no_ctrl("StandardOutPath", str(resolved_log_dir / "code-mower-fleet-heartbeat.out.log")), "StandardErrorPath": _no_ctrl("StandardErrorPath", str(resolved_log_dir / "code-mower-fleet-heartbeat.err.log"))}, sort_keys=True).decode("utf-8")
 
-def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet_config: Path | None = None, runners_host: str | None = None, cloud_gate_url: str | None = None, target_version: str | None = None, providers: str | Sequence[str] | None = None, skip_smoke: bool = False, offline: bool = False, timeout: float = doctor_fleet.DEFAULT_TIMEOUT, smoke_timeout: float = runners.DEFAULT_SMOKE_TIMEOUT, state_file: Path | None = None, remind_after_hours: float = 0.0, github_issue: str | None = None, apply: bool = False, dry_run: bool = False, fleet_doctor_fn: FleetDoctorFn | None = None, runners_smoke_fn: RunnersSmokeFn | None = None, notify_issue_fn: NotifyIssueFn | None = None, now_fn: Callable[[], datetime] | None = None, env: Mapping[str, str] | None = None, home: Path | None = None, cwd: Path | None = None) -> dict[str, Any]:
+def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet_config: Path | None = None, worker_host: str | None = None, runners_host: str | None = None, cloud_gate_url: str | None = None, target_version: str | None = None, providers: str | Sequence[str] | None = None, skip_smoke: bool = False, offline: bool = False, timeout: float = doctor_fleet.DEFAULT_TIMEOUT, smoke_timeout: float = runners.DEFAULT_SMOKE_TIMEOUT, state_file: Path | None = None, remind_after_hours: float = 0.0, github_issue: str | None = None, apply: bool = False, dry_run: bool = False, fleet_doctor_fn: FleetDoctorFn | None = None, runners_smoke_fn: RunnersSmokeFn | None = None, notify_issue_fn: NotifyIssueFn | None = None, now_fn: Callable[[], datetime] | None = None, env: Mapping[str, str] | None = None, home: Path | None = None, cwd: Path | None = None) -> dict[str, Any]:
     _validate_finite("--timeout", timeout, max_value=doctor_fleet.MAX_TIMEOUT, allow_zero=False)
     _validate_finite("--remind-after-hours", remind_after_hours)
     eff_skip_smoke = bool(skip_smoke or offline)
-    valid_providers = None if eff_skip_smoke else runners.validate_smoke_providers(providers)
     if not eff_skip_smoke: runners.validate_smoke_timeout(smoke_timeout)  # noqa: E701
-    if runners_host is not None and runners_host.strip() and runners_host.strip() != "local": runners.validate_host(runners_host.strip())  # noqa: E701
+    norm_worker_host = doctor_fleet._normalize_fleet_host(worker_host, "worker_host") if worker_host is not None else None
+    norm_runners_host = ("local" if rh == "local" else runners.validate_host(rh)) if (runners_host is not None and (rh := runners_host.strip())) else None
+    if norm_worker_host is not None and norm_runners_host is not None and norm_worker_host != norm_runners_host:
+        raise ValueError(f"conflicting worker_host ({norm_worker_host}) and runners_host ({norm_runners_host})")
     issue_target = parse_github_issue(github_issue) if (github_issue is not None and github_issue.strip()) else None
     if offline and apply and not dry_run and issue_target is not None: raise ValueError("--offline cannot be combined with --github-issue --apply")  # noqa: E701
     eff_env = os.environ if env is None else env
+    cfg, _ = doctor_fleet._load_fleet_config(fleet_config=fleet_config, env=eff_env, home=home)
+    cfg_gate = cfg.get("cloud_gate_url") if isinstance(cfg.get("cloud_gate_url"), str) else ""
+    eff_runners, eff_worker_host, has_worker_host = doctor_fleet._resolve_fleet_hosts(worker_host=norm_worker_host, runners_host=norm_runners_host, env=eff_env, cfg=cfg)
+    worker_only = has_worker_host and eff_runners is None
+    valid_providers = None if eff_skip_smoke else ((worker_service._validate_lanes(providers) if providers is not None else None) if worker_only else runners.validate_smoke_providers(providers))
     resolved_state = default_state_path(state_file=state_file, env=eff_env, home=home)
     load_heartbeat_state(resolved_state)
-    doctor_report = (doctor_fleet.run_fleet_doctor if fleet_doctor_fn is None else fleet_doctor_fn)(fleet_repos=fleet_repos, fleet_config=fleet_config, runners_host=runners_host, cloud_gate_url=cloud_gate_url, target_version=target_version, offline=offline, timeout=timeout, env=eff_env, home=home, cwd=cwd)
-    cfg, _ = doctor_fleet._load_fleet_config(fleet_config=fleet_config, env=eff_env, home=home)
-    cfg_host = cfg.get("runners_host") if isinstance(cfg.get("runners_host"), str) else ""
-    cfg_gate = cfg.get("cloud_gate_url") if isinstance(cfg.get("cloud_gate_url"), str) else ""
-    eff_runners = runners_host.strip() if (runners_host is not None and runners_host.strip()) else (str(eff_env.get("CODE_MOWER_FLEET_RUNNERS_HOST") or cfg_host).strip() or None)
+    doctor_report = (doctor_fleet.run_fleet_doctor if fleet_doctor_fn is None else fleet_doctor_fn)(fleet_repos=fleet_repos, fleet_config=fleet_config, worker_host=worker_host, runners_host=runners_host, cloud_gate_url=cloud_gate_url, target_version=target_version, offline=offline, skip_smoke=(eff_skip_smoke or worker_only), timeout=timeout, env=eff_env, home=home, cwd=cwd)
+    eff_host = eff_worker_host
+    legacy_host = _norm_host(eff_runners) if (has_worker_host and eff_runners is not None and _norm_host(eff_runners) != _norm_host(eff_host)) else ""
     raw_gate = cloud_gate_url.strip() if (cloud_gate_url is not None and cloud_gate_url.strip()) else str(eff_env.get("CODE_MOWER_CLOUD_GATE_URL") or cfg_gate).strip()
     eff_gate = ""
     if raw_gate:
@@ -310,14 +323,25 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
     smoke_report: Mapping[str, Any] | None = None
     if not eff_skip_smoke:
         try:
-            smoke_host = None if eff_runners in {None, "local"} else runners.validate_host(eff_runners)
-            smoke_report = runners_smoke_fn(host=smoke_host, providers=valid_providers, timeout=smoke_timeout) if runners_smoke_fn is not None else runners.run_runners_smoke(host=smoke_host, providers=valid_providers, timeout=smoke_timeout, env=eff_env, home=home)
-        except runners.RunnerError: smoke_report = {"ok": False, "status": "error", "checks": []}  # noqa: E701
+            smoke_target = eff_runners if eff_runners is not None else eff_host
+            smoke_host = None if smoke_target in {None, "local"} else runners.validate_host(smoke_target)
+            if runners_smoke_fn is not None:
+                smoke_report = runners_smoke_fn(host=smoke_host, providers=valid_providers, timeout=smoke_timeout)
+            elif worker_only:
+                safe_env = {k: v for k, v in eff_env.items() if k != worker.WORKER_TOKEN_ENV_KEY}
+                def _safe_run(*a: Any, **kw: Any) -> subprocess.CompletedProcess[str]:
+                    raw_e = kw.get("env")
+                    kw["env"] = dict(safe_env) if raw_e is None else {k: v for k, v in raw_e.items() if k != worker.WORKER_TOKEN_ENV_KEY}
+                    return subprocess.run(*a, **kw)
+                smoke_report = worker_service.run_worker_smoke(host=smoke_host, lanes=valid_providers, timeout=smoke_timeout, run=(_safe_run if smoke_host is not None else None), env=safe_env, home=home)
+            else:
+                smoke_report = runners.run_runners_smoke(host=smoke_host, providers=valid_providers, timeout=smoke_timeout, env=eff_env, home=home)
+        except (runners.RunnerError, worker_service.WorkerServiceError): smoke_report = {"ok": False, "status": "error", "checks": []}  # noqa: E701
     raw_repos = doctor_report.repos if isinstance(doctor_report, doctor_fleet.FleetReport) else (doctor_report.get("repos") if isinstance(doctor_report, Mapping) else ())
     obs_provs = sorted({_sanitize_id(str(it.get("provider") or "").lower()) for it in (smoke_report.get("checks") or ()) if isinstance(it, Mapping) and str(it.get("provider") or "").strip()}) if (smoke_report is not None and isinstance(smoke_report.get("checks"), Sequence) and not isinstance(smoke_report.get("checks"), (str, bytes))) else []
     gh_host = runners.validate_host(str(eff_env.get("GH_HOST") or "github.com").strip() or "github.com").lower()
-    cur_scope = {"repos": sorted({str(r).strip().lower() for r in (raw_repos or ()) if isinstance(r, str) and r.strip()}), "runners_host": _norm_host(eff_runners), "cloud_gate_url": eff_gate, "gh_host": gh_host, "offline": bool(offline), "skip_smoke": eff_skip_smoke, "smoke_providers": obs_provs}
-    res_key = hashlib.sha256(json.dumps([cur_scope["repos"], cur_scope["runners_host"], cur_scope["cloud_gate_url"], gh_host], separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+    cur_scope = {"repos": sorted({str(r).strip().lower() for r in (raw_repos or ()) if isinstance(r, str) and r.strip()}), "runners_host": _norm_host(eff_host), **({"legacy_runners_host": legacy_host} if legacy_host else {}), "cloud_gate_url": eff_gate, "gh_host": gh_host, "offline": bool(offline), "skip_smoke": eff_skip_smoke, "smoke_providers": obs_provs}
+    res_key = hashlib.sha256(json.dumps([cur_scope["repos"], cur_scope["runners_host"], cur_scope["cloud_gate_url"], gh_host, *([legacy_host] if legacy_host else [])], separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
     target_str, read_only = (f"{issue_target[0]}#{issue_target[1]}" if issue_target is not None else None), bool(dry_run or (issue_target is not None and not apply))
     target_prefix = f"issue:{gh_host}/{target_str}" if target_str is not None else f"local:{gh_host}"
     legacy_prefix = ("local" if target_str is None else f"issue:{target_str}") if gh_host == "github.com" else ""
@@ -327,7 +351,9 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
         root_state = load_heartbeat_state(resolved_state)
         targets_map = dict(root_state.get("targets") or {}) if root_state is not None else {}
         status, fingerprint, failing_checks, warning_checks, counts, skipped_checks = _normalize_health(doctor_report, smoke_report)
-        same_res = lambda sc: isinstance(sc, Mapping) and sorted(sc.get("repos") or ()) == cur_scope["repos"] and _norm_host(sc.get("runners_host")) == cur_scope["runners_host"] and str(sc.get("cloud_gate_url") or "") == cur_scope["cloud_gate_url"] and str(sc.get("gh_host") or "github.com").lower() == gh_host  # noqa: E731
+        if worker_only and not eff_skip_smoke and smoke_report is not None:
+            skipped_checks.discard("fleet.worker_smoke")
+        same_res = lambda sc: isinstance(sc, Mapping) and sorted(sc.get("repos") or ()) == cur_scope["repos"] and _norm_host(sc.get("runners_host")) == cur_scope["runners_host"] and str(sc.get("legacy_runners_host") or "") == legacy_host and str(sc.get("cloud_gate_url") or "") == cur_scope["cloud_gate_url"] and str(sc.get("gh_host") or "github.com").lower() == gh_host  # noqa: E731
         legacy_same = [k for k, v in targets_map.items() if legacy_prefix and (k == legacy_prefix or k.startswith(f"{legacy_prefix}::")) and same_res(v.get("scope"))]
         covered_keys = [k for k, v in targets_map.items() if any(k == p or k.startswith(f"{p}::") for p in prefixes) and k not in {slot_key, *legacy_same} and v.get("status") != STATUS_OK and _scope_covers(cur_scope, v.get("scope"))]
         own_keys = list(dict.fromkeys(k for k in (slot_key, *legacy_same) if k in targets_map))
@@ -379,15 +405,15 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
 
 def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="code-mower fleet heartbeat", description="Run a transition-only daily fleet health heartbeat.")
-    for flags, kw in ((("--fleet-repos",), {"action": "append", "default": None}), (("--fleet-config",), {"type": Path, "default": None}), (("--runners-host",), {"default": None}), (("--cloud-gate-url",), {"default": None}), (("--target-version",), {"default": None}), (("--providers",), {"default": None}), (("--skip-smoke",), {"action": "store_true"}), (("--offline",), {"action": "store_true"}), (("--timeout", "--http-timeout"), {"dest": "timeout", "type": float, "default": doctor_fleet.DEFAULT_TIMEOUT}), (("--smoke-timeout",), {"type": float, "default": runners.DEFAULT_SMOKE_TIMEOUT}), (("--state-file",), {"type": Path, "default": None}), (("--remind-after-hours",), {"type": float, "default": 0.0}), (("--github-issue", "--status-issue"), {"dest": "github_issue", "default": None}), (("--apply",), {"action": "store_true"}), (("--dry-run",), {"action": "store_true"}), (("--print-launchd-plist",), {"action": "store_true"}), (("--strict",), {"action": "store_true"}), (("--json",), {"action": "store_true"})):
+    for flags, kw in ((("--fleet-repos",), {"action": "append", "default": None}), (("--fleet-config",), {"type": Path, "default": None}), (("--worker-host",), {"default": None, "help": "SSH host (or 'local') for the audit worker daemon."}), (("--runners-host",), {"default": None, "help": "Deprecated: SSH host (or 'local') for legacy self-hosted Actions runners (fallback for --worker-host)."}), (("--cloud-gate-url",), {"default": None}), (("--target-version",), {"default": None}), (("--providers",), {"default": None}), (("--skip-smoke",), {"action": "store_true"}), (("--offline",), {"action": "store_true"}), (("--timeout", "--http-timeout"), {"dest": "timeout", "type": float, "default": doctor_fleet.DEFAULT_TIMEOUT}), (("--smoke-timeout",), {"type": float, "default": runners.DEFAULT_SMOKE_TIMEOUT}), (("--state-file",), {"type": Path, "default": None}), (("--remind-after-hours",), {"type": float, "default": 0.0}), (("--github-issue", "--status-issue"), {"dest": "github_issue", "default": None}), (("--apply",), {"action": "store_true"}), (("--dry-run",), {"action": "store_true"}), (("--print-launchd-plist",), {"action": "store_true"}), (("--strict",), {"action": "store_true"}), (("--json",), {"action": "store_true"})):
         p.add_argument(*flags, **kw)
     args = p.parse_args(argv)
     try:
         if args.print_launchd_plist:
-            print(render_launchd_plist(fleet_repos=args.fleet_repos, fleet_config=args.fleet_config, runners_host=args.runners_host, cloud_gate_url=args.cloud_gate_url, target_version=args.target_version, providers=args.providers, skip_smoke=bool(args.skip_smoke), offline=bool(args.offline), timeout=float(args.timeout), smoke_timeout=float(args.smoke_timeout), state_file=args.state_file, remind_after_hours=float(args.remind_after_hours), github_issue=args.github_issue, apply=bool(args.apply), dry_run=bool(args.dry_run), strict=bool(args.strict)), end="")
+            print(render_launchd_plist(fleet_repos=args.fleet_repos, fleet_config=args.fleet_config, worker_host=args.worker_host, runners_host=args.runners_host, cloud_gate_url=args.cloud_gate_url, target_version=args.target_version, providers=args.providers, skip_smoke=bool(args.skip_smoke), offline=bool(args.offline), timeout=float(args.timeout), smoke_timeout=float(args.smoke_timeout), state_file=args.state_file, remind_after_hours=float(args.remind_after_hours), github_issue=args.github_issue, apply=bool(args.apply), dry_run=bool(args.dry_run), strict=bool(args.strict)), end="")
             return 0
-        payload = run_fleet_heartbeat(fleet_repos=args.fleet_repos, fleet_config=args.fleet_config, runners_host=args.runners_host, cloud_gate_url=args.cloud_gate_url, target_version=args.target_version, providers=args.providers, skip_smoke=bool(args.skip_smoke), offline=bool(args.offline), timeout=float(args.timeout), smoke_timeout=float(args.smoke_timeout), state_file=args.state_file, remind_after_hours=float(args.remind_after_hours), github_issue=args.github_issue, apply=bool(args.apply), dry_run=bool(args.dry_run))
-    except (ValueError, OSError, runners.RunnerError, file_locks.FileLockError) as exc:
+        payload = run_fleet_heartbeat(fleet_repos=args.fleet_repos, fleet_config=args.fleet_config, worker_host=args.worker_host, runners_host=args.runners_host, cloud_gate_url=args.cloud_gate_url, target_version=args.target_version, providers=args.providers, skip_smoke=bool(args.skip_smoke), offline=bool(args.offline), timeout=float(args.timeout), smoke_timeout=float(args.smoke_timeout), state_file=args.state_file, remind_after_hours=float(args.remind_after_hours), github_issue=args.github_issue, apply=bool(args.apply), dry_run=bool(args.dry_run))
+    except (ValueError, OSError, runners.RunnerError, worker_service.WorkerServiceError, file_locks.FileLockError) as exc:
         print(json.dumps({"schema_version": SCHEMA_VERSION, "status": STATUS_FAIL, "error": str(exc)}, indent=2, sort_keys=True) if (args.json and not args.print_launchd_plist) else f"error: {exc}", file=sys.stdout if (args.json and not args.print_launchd_plist) else sys.stderr)
         return 1
     print(json.dumps(payload, indent=2, sort_keys=True) if args.json else render_heartbeat_text(payload), end="\n" if args.json else "")

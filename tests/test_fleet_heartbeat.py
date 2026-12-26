@@ -30,6 +30,13 @@ def _smoke(*items: tuple[str, bool, str], venv_issues: list[str] | None = None) 
 
 
 class FleetHeartbeatTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._isolated_home = tempfile.TemporaryDirectory()
+        self.addCleanup(self._isolated_home.cleanup)
+        home_patch = patch.object(Path, "home", return_value=Path(self._isolated_home.name))
+        home_patch.start()
+        self.addCleanup(home_patch.stop)
+
     def test_all_transitions_and_remind_after_hours(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp) / "state.json"
@@ -262,6 +269,65 @@ class FleetHeartbeatTests(unittest.TestCase):
             fleet_heartbeat.save_heartbeat_state(mig_state, {"schema_version": fleet_heartbeat.SCHEMA_VERSION, "status": "ok", "fingerprint": "ok", "checked_at": T0.strftime("%Y-%m-%dT%H:%M:%SZ"), "targets": {"local::legacybroad": {"status": "ok", "fingerprint": "ok", "failing_checks": [], "warning_checks": [], "checked_at": T0.strftime("%Y-%m-%dT%H:%M:%SZ"), "scope": broad_scope}, "local::staleold": stale_old}})
             mig_dr = fleet_heartbeat.run_fleet_heartbeat(state_file=mig_state, dry_run=True, fleet_doctor_fn=broad_ok, runners_smoke_fn=ok_smoke, now_fn=lambda: T0 + timedelta(hours=1), env=base_env)
             self.assertEqual((mig_dr["transition"], mig_dr["should_notify"]), ("steady_ok", False))
+
+    def test_worker_host_flag_env_config_and_launchd_plist(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state, cfg = root / "hb-wh.json", root / "fleet.json"
+            cfg.write_text(json.dumps({"repos": ["owner/repo"], "worker_host": "cfg-worker.local"}), encoding="utf-8")
+            seen_doc: list[tuple[object, object, object]] = []
+            seen_smoke: list[object] = []
+            ok_doc = lambda **kw: (seen_doc.append((kw.get("worker_host"), kw.get("runners_host"), kw.get("skip_smoke"))), _doc(DoctorCheck("fleet.worker_online", STATUS_PASS, "ok")))[1]  # noqa: E731
+            ok_smoke = lambda **kw: (seen_smoke.append(kw.get("host")), _smoke(("claude", True, "ok")))[1]  # noqa: E731
+
+            # fleet.json worker_host -> smoke host + state scope (and skips duplicate doctor smoke); migrating from legacy runners_host keeps steady_ok continuity.
+            r1 = fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_config=cfg, fleet_doctor_fn=ok_doc, runners_smoke_fn=ok_smoke, now_fn=lambda: T0, env={}, home=root)
+            self.assertEqual((r1["transition"], seen_doc[-1], seen_smoke[-1]), ("initial_ok", (None, None, True), "cfg-worker.local"))
+            r2 = fleet_heartbeat.run_fleet_heartbeat(state_file=state, runners_host="cfg-worker.local", fleet_doctor_fn=ok_doc, runners_smoke_fn=ok_smoke, now_fn=lambda: T0 + timedelta(hours=1), env={}, home=root)
+            self.assertEqual((r2["transition"], seen_smoke[-1]), ("steady_ok", "cfg-worker.local"))
+
+            # --skip-smoke forwards skip_smoke=True to doctor_fleet; worker-only host uses worker_service.run_worker_smoke with sanitized SSH run env and supports antigravity lane.
+            fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_config=cfg, skip_smoke=True, fleet_doctor_fn=ok_doc, now_fn=lambda: T0 + timedelta(hours=1), env={}, home=root)
+            self.assertEqual(seen_doc[-1][2], True)
+            ws_calls: list[dict[str, object]] = []
+            ssh_envs: list[object] = []
+            with patch.object(fleet_heartbeat.worker_service, "run_worker_smoke", side_effect=lambda **kw: (ws_calls.append(kw), _smoke(("antigravity", True, "ok")))[1]), patch.object(runners, "run_runners_smoke", side_effect=AssertionError("must not call legacy runners smoke on worker-only host")):
+                fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_config=cfg, providers="antigravity", fleet_doctor_fn=ok_doc, now_fn=lambda: T0 + timedelta(hours=1), env={"CODE_MOWER_WORKER_TOKEN": "secret-tok"}, home=root)
+            with patch.object(subprocess, "run", side_effect=lambda *_a, **kw: (ssh_envs.append(kw.get("env")), subprocess.CompletedProcess(["ssh"], 0, "", ""))[1]):
+                ws_calls[0]["run"](["ssh", "cfg-worker.local"])  # type: ignore[operator]
+            self.assertEqual((len(ws_calls), ws_calls[0]["host"], ws_calls[0]["lanes"], "CODE_MOWER_WORKER_TOKEN" in ws_calls[0]["env"], "CODE_MOWER_WORKER_TOKEN" in ssh_envs[0]), (1, "cfg-worker.local", ["antigravity"], False, False))
+
+            # Probed 0-runner fleet.runners SKIP recovers cleanly from a prior fleet.runners failure.
+            zero_state = root / "hb-zero.json"
+            fleet_heartbeat.run_fleet_heartbeat(state_file=zero_state, runners_host="cfg-worker.local", fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_FAIL, "stale")), runners_smoke_fn=ok_smoke, now_fn=lambda: T0, env={}, home=root)
+            r_zero_rec = fleet_heartbeat.run_fleet_heartbeat(state_file=zero_state, runners_host="cfg-worker.local", fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_SKIP, "skipped (0 legacy Actions runners registered on cfg-worker.local)", detail={"host": "cfg-worker.local", "runner_count": 0})), runners_smoke_fn=ok_smoke, now_fn=lambda: T0 + timedelta(hours=1), env={}, home=root)
+            self.assertEqual((r_zero_rec["transition"], r_zero_rec["should_notify"]), ("recovered", True))
+
+            # CODE_MOWER_FLEET_WORKER_HOST overrides fleet.json worker_host; explicit --worker-host overrides env; distinct legacy runners_host gets distinct state slot.
+            fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_config=cfg, fleet_doctor_fn=ok_doc, runners_smoke_fn=ok_smoke, now_fn=lambda: T0 + timedelta(hours=2), env={"CODE_MOWER_FLEET_WORKER_HOST": "env-worker.local"}, home=root)
+            self.assertEqual(seen_smoke[-1], "env-worker.local")
+            fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_config=cfg, worker_host="cli-worker.local", fleet_doctor_fn=ok_doc, runners_smoke_fn=ok_smoke, now_fn=lambda: T0 + timedelta(hours=3), env={"CODE_MOWER_FLEET_WORKER_HOST": "env-worker.local"}, home=root)
+            self.assertEqual((seen_doc[-1][:2], seen_smoke[-1]), (("cli-worker.local", None), "cli-worker.local"))
+            split_state = root / "hb-split.json"
+            fail_doc = lambda **kw: _doc(DoctorCheck("fleet.runners", STATUS_FAIL, "down"))  # noqa: E731
+            fleet_heartbeat.run_fleet_heartbeat(state_file=split_state, fleet_config=cfg, fleet_doctor_fn=fail_doc, runners_smoke_fn=ok_smoke, now_fn=lambda: T0, env={"CODE_MOWER_FLEET_RUNNERS_HOST": "runner-a.local"}, home=root)
+            r_other_leg = fleet_heartbeat.run_fleet_heartbeat(state_file=split_state, fleet_config=cfg, fleet_doctor_fn=ok_doc, runners_smoke_fn=ok_smoke, now_fn=lambda: T0 + timedelta(hours=1), env={"CODE_MOWER_FLEET_RUNNERS_HOST": "runner-b.local"}, home=root)
+            self.assertEqual((r_other_leg["transition"], seen_smoke[-1]), ("initial_ok", "runner-b.local"))
+
+            # Conflicting explicit worker_host and runners_host fail closed in both run_fleet_heartbeat and render_launchd_plist.
+            with self.assertRaisesRegex(ValueError, "conflicting"):
+                fleet_heartbeat.run_fleet_heartbeat(state_file=state, worker_host="a.local", runners_host="b.local", fleet_doctor_fn=ok_doc, runners_smoke_fn=ok_smoke, now_fn=lambda: T0, env={}, home=root)
+            with self.assertRaisesRegex(ValueError, "conflicting"):
+                fleet_heartbeat.render_launchd_plist(program=["/opt/bin/code-mower"], worker_host="a.local", runners_host="b.local", log_dir=root, env={"PATH": "/usr/bin:/bin"})
+            with self.assertRaises(runners.RunnerError):
+                fleet_heartbeat.render_launchd_plist(program=["/opt/bin/code-mower"], log_dir=root, env={"PATH": "/usr/bin:/bin", "CODE_MOWER_FLEET_WORKER_HOST": "bad host"})
+
+            # launchd plist prefers --worker-host and preserves validated CODE_MOWER_FLEET_WORKER_HOST env.
+            plist_data = plistlib.loads(fleet_heartbeat.render_launchd_plist(program=["/opt/bin/code-mower"], worker_host="mac-mini.local", runners_host="mac-mini.local", log_dir=root, env={"PATH": "/usr/bin:/bin", "CODE_MOWER_FLEET_WORKER_HOST": "mac-mini.local"}).encode("utf-8"))
+            self.assertTrue("--worker-host" in plist_data["ProgramArguments"] and "mac-mini.local" in plist_data["ProgramArguments"] and "--runners-host" not in plist_data["ProgramArguments"] and plist_data["EnvironmentVariables"]["CODE_MOWER_FLEET_WORKER_HOST"] == "mac-mini.local")
+            with redirect_stdout(buf := io.StringIO()):
+                self.assertEqual(cli.main(["fleet", "heartbeat", "--print-launchd-plist", "--worker-host", "mac-mini.local", "--offline"]), 0)
+            self.assertTrue("<string>--worker-host</string>" in buf.getvalue() and "<string>mac-mini.local</string>" in buf.getvalue())
 
 
 if __name__ == "__main__":
