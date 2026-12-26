@@ -34,13 +34,25 @@ _CLI_DISPATCH_MODULE = "code_mower.cli"
 _CLI_BOUNDARY_GUARDS = frozenset({"code_mower.cli", "code_mower.integration_plugins"})
 _CLI_CORE_DEPS = frozenset({"code_mower", "code_mower.versioning"})
 _BASE_RUNTIME_IMPORTS = sys.stdlib_module_names | frozenset({"code_mower", "yaml", "packaging"})
+_PURE_BUILTINS = frozenset({
+    "bool", "bytes", "classmethod", "dict", "float", "frozenset", "int", "len", "list",
+    "max", "min", "object", "property", "set", "sorted", "staticmethod", "str", "sum", "tuple",
+})
+_PURE_QUALIFIED_CALLS = frozenset({
+    "contextlib.contextmanager", "dataclasses.dataclass", "dataclasses.field", "datetime.timedelta",
+    "logging.getLogger", "pathlib.Path", "re.compile", "re.escape", "threading.Lock", "threading.RLock",
+    "types.MappingProxyType", "typing.NamedTuple", "typing.TypeVar",
+    "code_mower.vendor_families.reconciler_lane_aliases", "code_mower.vendor_families.normalize_vendor_token",
+    "code_mower.participants.ALIASES.items", "code_mower.worker._LANE_PROVIDER_ENV_KEYS.values",
+})
+_PURE_CONTAINER_METHODS = frozenset({"get", "items", "keys", "setdefault", "union", "values"})
 _LAZY_BOUNDARY_EDGES: dict[str, frozenset[str]] = {
     "code_mower.policy_profiles": frozenset({"code_mower.github_app", "code_mower.github_app.reconciler", "code_mower.github_app.policy_parity"}),
     "code_mower.upgrade": frozenset({"code_mower.upgrade_fleet"}),
     "code_mower.doctor": frozenset({"code_mower.doctor_fleet"}),
 }
 _PARSE_CACHE_MAX = 2048
-_PARSE_CACHE: dict[tuple[bytes, str, str, tuple[object, ...]], tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str], frozenset[str], bool]] = {}
+_PARSE_CACHE: dict[tuple[bytes, str, str, tuple[object, ...]], tuple[frozenset[str], frozenset[str], frozenset[str], bool, bool]] = {}
 ALLOWED_EXCLUDE_TEST_PREFIXES = (
     "test_acp", "test_board", "test_context_graph", "test_devin",
     "test_github_app", "test_jira", "test_release_campaigns", "test_slack",
@@ -165,23 +177,23 @@ def _dotted_call_parts(expr: ast.expr) -> list[str] | None:
     return parts
 
 
-def _iter_import_time_nodes(tree: ast.Module) -> tuple[set[int], list[list[str]]]:
+def _iter_import_time_nodes(tree: ast.Module) -> tuple[set[int], list[ast.expr], set[str]]:
     fn_nodes: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             fn_nodes.setdefault(node.name, []).append(node)
     ids: set[int] = set()
-    calls: list[list[str]] = []
+    callees: list[ast.expr] = []
     seen_fns: set[str] = set()
     stack: list[ast.AST] = list(tree.body)
 
     def _enqueue_callee(expr: ast.expr) -> None:
-        if parts := _dotted_call_parts(expr):
-            calls.append(parts)
-            if (name := parts[-1]) in fn_nodes and name not in seen_fns:
-                seen_fns.add(name)
-                for fn in fn_nodes[name]:
-                    stack.extend(fn.body)
+        target = expr.func if isinstance(expr, ast.Call) else expr
+        callees.append(target)
+        if (parts := _dotted_call_parts(target)) and len(parts) == 1 and parts[0] in fn_nodes and parts[0] not in seen_fns:
+            seen_fns.add(parts[0])
+            for fn in fn_nodes[parts[0]]:
+                stack.extend(fn.body)
 
     while stack:
         node = stack.pop()
@@ -204,12 +216,23 @@ def _iter_import_time_nodes(tree: ast.Module) -> tuple[set[int], list[list[str]]
         if isinstance(node, ast.Call):
             _enqueue_callee(node.func)
         stack.extend(ast.iter_child_nodes(node))
-    return ids, calls
+    return ids, callees, set(fn_nodes)
+
+
+def _is_pure_startup_callee(expr: ast.expr, bindings: dict[str, str], local_fns: set[str]) -> bool:
+    if (parts := _dotted_call_parts(expr)) is None:
+        return isinstance(expr, ast.Attribute) and expr.attr in _PURE_CONTAINER_METHODS and isinstance(expr.value, ast.Call) and _is_pure_startup_callee(expr.value.func, bindings, local_fns)
+    head = parts[0]
+    if head in bindings:
+        return ".".join([bindings[head], *parts[1:]]) in _PURE_QUALIFIED_CALLS
+    if len(parts) == 1:
+        return head in _PURE_BUILTINS or head in local_fns
+    return parts[-1] in _PURE_CONTAINER_METHODS
 
 
 def _parse_module_imports(
     path: Path, mod: str, pkg: str, dynamic_dispatch: dict[tuple[str, str, tuple[str, ...]], tuple[tuple[str, ...], tuple[str, ...]]]
-) -> tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str], frozenset[str], bool]:
+) -> tuple[frozenset[str], frozenset[str], frozenset[str], bool, bool]:
     raw_bytes = path.read_bytes()
     mod_dispatch = tuple(sorted((k[1], k[2], v[0], v[1]) for k, v in dynamic_dispatch.items() if k[0] == mod))
     cache_key = (hashlib.blake2b(raw_bytes, digest_size=16).digest(), mod, pkg, mod_dispatch)
@@ -217,8 +240,8 @@ def _parse_module_imports(
         return cached
     source = raw_bytes.decode("utf-8")
     tree = ast.parse(source, filename=str(path))
-    import_time_ids, import_time_calls = _iter_import_time_nodes(tree)
-    imports, top_imports, prefixes, bindings, called_direct, called_owners, opaque = set(), set(), set(), {}, set(), set(), False
+    import_time_ids, import_time_callees, local_fns = _iter_import_time_nodes(tree)
+    imports, top_imports, prefixes, bindings, opaque, impure_startup = set(), set(), set(), {}, False, False
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             targets = {alias.name for alias in node.names}
@@ -240,18 +263,14 @@ def _parse_module_imports(
                     top_imports.update(targets)
                     for a in node.names:
                         if a.name == "*":
-                            called_owners.add(base)
+                            impure_startup = True
                         else:
                             bindings[a.asname or a.name] = f"{base}.{a.name}"
             if node.level == 0 and node.module in {"importlib", "importlib.util", "builtins"}:
                 if any(a.name in _DYNAMIC_IMPORT_NAMES and a.asname is not None for a in node.names):
                     opaque = True
-    for parts in import_time_calls:
-        if (bound := bindings.get(parts[0])) is not None:
-            if len(parts) == 1:
-                called_direct.add(bound)
-            else:
-                called_owners.add(".".join([bound, *parts[1:-1]]))
+    if not impure_startup:
+        impure_startup = any(not _is_pure_startup_callee(expr, bindings, local_fns) for expr in import_time_callees)
     if not opaque and (not source.isascii() or any(name in source for name in _DYNAMIC_IMPORT_NAMES)):
         consts = _collect_unshadowed_str_consts(tree)
         safe_ref_ids: set[int] = set()
@@ -275,7 +294,7 @@ def _parse_module_imports(
             for n in ast.walk(tree)
         ):
             opaque = True
-    result = (frozenset(imports), frozenset(top_imports), frozenset(prefixes), frozenset(called_direct), frozenset(called_owners), opaque)
+    result = (frozenset(imports), frozenset(top_imports), frozenset(prefixes), impure_startup, opaque)
     if len(_PARSE_CACHE) >= _PARSE_CACHE_MAX:
         _PARSE_CACHE.clear()
     _PARSE_CACHE[cache_key] = result
@@ -361,54 +380,52 @@ def _classify_code_scope(
         mod_files.setdefault(p.stem, p)
     known_mods, cache = set(mod_files) | changed_mods, {}
 
+    def has_startup_dep_risk() -> bool:
+        src_top_names = {p.stem for p in (src_root / "code_mower").iterdir() if p.suffix == ".py" or p.is_dir()}
+        transitive_allowed = _BASE_RUNTIME_IMPORTS | {"tools"} | src_top_names
+        visited: set[str] = set()
+        direct_mods = {m for m in changed_mods if m == "code_mower" or m.startswith("code_mower.")}
+        stack = list(direct_mods)
+        while stack:
+            cur = stack.pop()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            if (target := mod_files.get(cur)) is None:
+                return True
+            pkg = cur if target.name == "__init__.py" else (cur.rsplit(".", 1)[0] if "." in cur else "")
+            try:
+                raw_imps, top_imps, raw_pfxs, impure_startup, opaque = _parse_module_imports(target, cur, pkg, dynamic_dispatch)
+            except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
+                return True
+            is_direct = cur in direct_mods
+            check_imps = raw_imps if is_direct else top_imps
+            allowed = _BASE_RUNTIME_IMPORTS if is_direct else transitive_allowed
+            if opaque or (is_direct and impure_startup) or any(imp.split(".", 1)[0] not in allowed for imp in check_imps):
+                return True
+            stack.extend(_resolve_imports(check_imps, raw_pfxs if is_direct else frozenset(), known_mods) - visited)
+        return False
+
+    startup_risk = has_startup_dep_risk()
+
     def load_deps(mod: str, py_file: Path) -> tuple[set[str], bool] | None:
         key = str(py_file)
         if key not in cache:
             pkg = mod if py_file.name == "__init__.py" else (mod.rsplit(".", 1)[0] if "." in mod else "")
             try:
-                raw_imps, top_imps, raw_pfxs, _, _, opaque = _parse_module_imports(py_file, mod, pkg, dynamic_dispatch)
+                raw_imps, top_imps, raw_pfxs, _, opaque = _parse_module_imports(py_file, mod, pkg, dynamic_dispatch)
             except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
                 cache[key] = None
             else:
                 resolved = _resolve_imports(raw_imps, raw_pfxs, known_mods)
                 if not opaque and mod not in changed_mods:
-                    if mod == _CLI_DISPATCH_MODULE and not (changed_mods & _CLI_BOUNDARY_GUARDS):
+                    if not startup_risk and mod == _CLI_DISPATCH_MODULE and not (changed_mods & _CLI_BOUNDARY_GUARDS):
                         resolved &= _CLI_CORE_DEPS
                     elif (prunable := _LAZY_BOUNDARY_EDGES.get(mod)):
                         top_resolved = _resolve_imports(top_imps, frozenset(), known_mods)
                         resolved -= prunable - top_resolved
                 cache[key] = (resolved, opaque)
         return cache[key]
-
-    def has_startup_dep_risk() -> bool:
-        src_top_names = {p.stem for p in (src_root / "code_mower").iterdir() if p.suffix == ".py" or p.is_dir()}
-        transitive_allowed = _BASE_RUNTIME_IMPORTS | {"tools"} | src_top_names
-        visited: set[tuple[str, bool]] = set()
-        direct_mods = {m for m in changed_mods if m == "code_mower" or m.startswith("code_mower.")}
-        stack: list[tuple[str, bool]] = [(m, False) for m in direct_mods]
-        while stack:
-            cur, deep = stack.pop()
-            if (cur, deep) in visited:
-                continue
-            visited.add((cur, deep))
-            if (target := mod_files.get(cur)) is None:
-                return True
-            pkg = cur if target.name == "__init__.py" else (cur.rsplit(".", 1)[0] if "." in cur else "")
-            try:
-                raw_imps, top_imps, raw_pfxs, c_direct, c_owners, opaque = _parse_module_imports(target, cur, pkg, dynamic_dispatch)
-            except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
-                return True
-            is_direct = cur in direct_mods
-            check_imps = raw_imps if (is_direct or deep) else top_imps
-            allowed = _BASE_RUNTIME_IMPORTS if is_direct else transitive_allowed
-            if opaque or any(imp.split(".", 1)[0] not in allowed for imp in check_imps):
-                return True
-            called_mods = ({m for m in c_owners if m in known_mods} | _resolve_imports(c_direct, frozenset(), known_mods)) if is_direct else set()
-            for nxt in _resolve_imports(check_imps, raw_pfxs if (is_direct or deep) else frozenset(), known_mods):
-                stack.append((nxt, deep or nxt in called_mods))
-            for nxt in called_mods:
-                stack.append((nxt, True))
-        return False
 
     def seeds_affected(seed_files: list[Path]) -> bool:
         if any(sf.relative_to(repo_root).as_posix() in changed_paths for sf in seed_files) or not (existing := [p for p in seed_files if p.is_file()]):
@@ -446,7 +463,7 @@ def _classify_code_scope(
     return (
         has_non_py_code or seeds_affected(board_seeds),
         has_non_py_code or seeds_affected([tests_dir / "test_context_graph_lifecycle.py"]),
-        has_non_py_code or release_required is None or bool(release_guard_paths & release_required) or has_startup_dep_risk() or seeds_affected(rehearsal_seeds),
+        has_non_py_code or release_required is None or bool(release_guard_paths & release_required) or startup_risk or seeds_affected(rehearsal_seeds),
         tuple(p for p in ALLOWED_EXCLUDE_TEST_PREFIXES if only_scoped_py and not release_guard_paths and not any(s.startswith(p) for s in changed_test_stems) and not seeds_affected(sorted(f for f in tests_dir.rglob(f"{p}*.py") if _is_visible_rel(f, tests_dir)))),
     )
 

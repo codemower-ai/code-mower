@@ -90,7 +90,7 @@ class ClassifyCiScopeTests(unittest.TestCase):
             ("src/code_mower/acp/client.py", (False, False, False), _without("test_acp")),
             ("src/code_mower/init.py", (True, True, True), ()),
             ("src/code_mower/upgrade.py", (True, True, True), ()),
-            ("src/code_mower/code_mower_calibration.py", (False, True, True), _without("test_context_graph")),
+            ("src/code_mower/code_mower_calibration.py", (True, True, True), ("test_acp", "test_jira", "test_release_campaigns")),
             ("src/code_mower/integration_plugins.py", (True, True, True), ("test_acp", "test_jira", "test_release_campaigns")),
             ("src/code_mower/cli.py", (True, True, True), ("test_acp", "test_jira", "test_release_campaigns")),
         ):
@@ -145,6 +145,7 @@ class ClassifyCiScopeTests(unittest.TestCase):
                 "from . import init_helper\nVALUE = 1\n",
                 "from . import lazy_ext\nVAL = lazy_ext.load()\n",
                 "from .lazy_ext import load\nVAL = load()\n",
+                "import subprocess\nOUT = subprocess.run(['true'])\n",
             ):
                 (repo / "src" / "code_mower" / "isolated.py").write_text(body, encoding="utf-8")
                 sc_opt_dep = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/isolated.py")), repo)
