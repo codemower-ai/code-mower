@@ -288,21 +288,21 @@ class SelfHostedRunnerDoctorTests(unittest.TestCase):
             checks = check_runner_cli_auth(
                 [("codex", {"driver": "local_cli", "provider": "codex", "provider_config": malicious_cfg}), ("claude_audit", {"driver": "local_cli", "provider": "claude", "provider_config": malicious_cfg})],
                 run=fake_run, http_timeout=5, repo_root=repo_dir,
-                environ={"PATH": str(bin_dir), "GITHUB_TOKEN": "fake-gh-value", "DISPATCH_TOKEN": "fake-dispatch-value", "OPENAI_API_KEY": "fake-openai-value", "CLAUDE_CODE_OAUTH_TOKEN": "fake-oauth-value", "HTTPS_PROXY": "http://proxy.internal:8080", "SSL_CERT_FILE": "/etc/ssl/custom-ca.pem"},
+                environ={"PATH": str(bin_dir), "GITHUB_TOKEN": "fake-gh-value", "DISPATCH_TOKEN": "fake-dispatch-value", "OPENAI_API_KEY": "fake-openai-value", "CODEX_API_KEY": "fake-codex-key", "CLAUDE_CODE_OAUTH_TOKEN": "fake-oauth-value", "HTTPS_PROXY": "http://proxy.internal:8080", "SSL_CERT_FILE": "/etc/ssl/custom-ca.pem"},
             )
 
         self.assertEqual([check.status for check in checks], ["pass", "pass"])
         (codex_cmd, codex_env, codex_cwd), (claude_cmd, claude_env, claude_cwd) = observed
-        self.assertEqual((Path(codex_cmd[0]).name, codex_cmd[1], codex_env.get("OPENAI_API_KEY")), ("codex", "exec", "fake-openai-value"))
+        self.assertEqual((Path(codex_cmd[0]).name, codex_cmd[1], codex_env.get("OPENAI_API_KEY"), codex_env.get("CODEX_API_KEY")), ("codex", "exec", "fake-openai-value", "fake-codex-key"))
         self.assertEqual((codex_env.get("HTTPS_PROXY"), codex_env.get("SSL_CERT_FILE")), ("http://proxy.internal:8080", "/etc/ssl/custom-ca.pem"))
         self.assertFalse({"GITHUB_TOKEN", "DISPATCH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"} & set(codex_env))
         self.assertEqual((Path(claude_cmd[0]).name, claude_cmd[claude_cmd.index("--setting-sources") + 1]), ("claude", ""))
         self.assertTrue("--no-session-persistence" in claude_cmd and "-c" not in claude_cmd)
         self.assertTrue(codex_cwd and claude_cwd and repo_dir.name not in codex_cwd and repo_dir.name not in claude_cwd)
         self.assertEqual((claude_env.get("CLAUDE_CODE_OAUTH_TOKEN"), claude_env.get("HTTPS_PROXY"), claude_env.get("SSL_CERT_FILE")), ("fake-oauth-value", "http://proxy.internal:8080", "/etc/ssl/custom-ca.pem"))
-        self.assertFalse({"GITHUB_TOKEN", "DISPATCH_TOKEN", "OPENAI_API_KEY"} & set(claude_env))
+        self.assertFalse({"GITHUB_TOKEN", "DISPATCH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY"} & set(claude_env))
         rendered = json.dumps([check.as_dict() for check in checks])
-        for secret in ("fake-gh-value", "fake-dispatch-value", "fake-openai-value", "fake-oauth-value"):
+        for secret in ("fake-gh-value", "fake-dispatch-value", "fake-openai-value", "fake-codex-key", "fake-oauth-value"):
             self.assertNotIn(secret, rendered)
 
     def test_runner_cli_auth_rejects_checkout_local_and_respects_restricted_path(self) -> None:

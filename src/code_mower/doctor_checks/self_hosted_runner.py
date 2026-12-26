@@ -248,7 +248,7 @@ _RUNNER_NETWORK_ENV_ALLOWLIST = frozenset({
     "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
 })
 _RUNNER_AUTH_PROBE_ENV_ALLOWLIST: Mapping[str, frozenset[str]] = {
-    "codex": frozenset({"OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PROJECT"}),
+    "codex": frozenset({"OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PROJECT"}),
     "claude": frozenset({"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT", "ANTHROPIC_API_KEY"}),
 }
 _CLAUDE_RUNNER_AUTH_PROBE_ARGS: tuple[str, ...] = (
@@ -280,7 +280,7 @@ def _resolve_trusted_runner_cli(
         extra_allowlist=_RUNNER_NETWORK_ENV_ALLOWLIST | _RUNNER_AUTH_PROBE_ENV_ALLOWLIST.get(provider, frozenset()),
     )
     resolved_pair = next(
-        ((c, r) for c in candidate_local_cli_commands(trusted_lane, env=environ) if (r := which_trusted(c, path=child_env["PATH"], root=root))),
+        ((c, os.path.abspath(r)) for c in candidate_local_cli_commands(trusted_lane, env=environ) if (r := which_trusted(c, path=child_env["PATH"], root=root))),
         None,
     )
     return trusted_lane, resolved_pair, child_env
