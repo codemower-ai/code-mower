@@ -1884,6 +1884,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/github_app/coordination.py",
+      "target": "src/code_mower/github_app/coordination.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/github_app/dispatcher.py",
       "target": "src/code_mower/github_app/dispatcher.py"
     },

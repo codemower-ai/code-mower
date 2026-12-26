@@ -150,6 +150,7 @@ PACKAGE_FILES = (
     ("src/code_mower/github_app/auth.py", "src/code_mower/github_app/auth.py", "core"),
     ("src/code_mower/github_app/cli.py", "src/code_mower/github_app/cli.py", "core"),
     ("src/code_mower/github_app/client.py", "src/code_mower/github_app/client.py", "core"),
+    ("src/code_mower/github_app/coordination.py", "src/code_mower/github_app/coordination.py", "core"),
     ("src/code_mower/github_app/dispatcher.py", "src/code_mower/github_app/dispatcher.py", "core"),
     ("src/code_mower/github_app/owner_and_fix_ops.py", "src/code_mower/github_app/owner_and_fix_ops.py", "core"),
     ("src/code_mower/github_app/policy_parity.py", "src/code_mower/github_app/policy_parity.py", "core"),
