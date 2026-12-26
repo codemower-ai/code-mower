@@ -113,7 +113,7 @@ class SelfUpdateTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             (Path(tmp) / ".code-mower").mkdir()
             (Path(tmp) / ".code-mower/AGENT_RULES.md").write_text("# rules\n", encoding="utf-8")
-            rep = self_update.run_self_update(check=True, current_version="1.8.0", install_info=uv_info, opener=fake_opener, cwd=Path(tmp))
+            rep = self_update.run_self_update(check=True, current_version="1.8.0", install_info=uv_info, opener=fake_opener, cwd=Path(tmp), monotonic=lambda: 0.0)
         self.assertEqual((captured["url"], captured["timeout"], isinstance(captured["context"], ssl.SSLContext)), (self_update.PYPI_JSON_URL, self_update.DEFAULT_HTTP_TIMEOUT, True))
         self.assertEqual((rep["ok"], rep["status"], rep["update_available"], rep["agent_rules_present"]), (True, "update_available", True, True))
         text = self_update.render_update_summary(rep)
