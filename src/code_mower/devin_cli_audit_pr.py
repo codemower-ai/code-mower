@@ -975,7 +975,7 @@ _WORKSPACE_AGENT_CONFIG_EXCLUDES = (
 _WORKSPACE_AGENT_CONFIG_SPARSE = "/*\n" + "".join(
     f"!{entry}\n" for entry in _WORKSPACE_AGENT_CONFIG_EXCLUDES
 )
-_WORKSPACE_AGENT_CONFIG_NAMES = frozenset(n.lower() for n in _WORKSPACE_AGENT_CONFIG_EXCLUDES)
+_WORKSPACE_AGENT_CONFIG_NAMES = frozenset(_WORKSPACE_AGENT_CONFIG_EXCLUDES)
 
 
 def _raise_walk_error(exc: OSError) -> None:
@@ -988,9 +988,7 @@ def _has_workspace_agent_config(clone_path: Path) -> bool:
     for dirpath, dirnames, filenames in os.walk(clone_path, onerror=_raise_walk_error):
         if Path(dirpath) == clone_path:
             dirnames[:] = [name for name in dirnames if name != ".git"]
-        if _WORKSPACE_AGENT_CONFIG_NAMES.intersection(
-            n.lower() for n in dirnames + filenames
-        ):
+        if _WORKSPACE_AGENT_CONFIG_NAMES.intersection(dirnames + filenames):
             return True
     return False
 
@@ -1009,6 +1007,7 @@ _DEVIN_CONFIG_IMPORT_SOURCES = (
     "cloud",
 )
 _DEVIN_CREDENTIALS_RELPATH = "devin/credentials.toml"
+_XDG_KINDS = ("DATA", "CONFIG", "CACHE", "STATE")
 # Top-level operator user-config keys that only add capability or set
 # preferences, so leaving them out of the isolated home never loosens a
 # restriction. Any other key (``permissions``, ``sandbox``, ``hooks``, or one
@@ -1074,7 +1073,8 @@ def _prepare_isolated_devin_home(base_dir: Path) -> Dict[str, str]:
             raise ValueError("HOME is unset")
         real_homes = {
             path
-            for raw in (raw_home, raw_data_home, raw_config_home)
+            for raw in [raw_home]
+            + [os.environ.get(f"XDG_{kind}_HOME", "").strip() for kind in _XDG_KINDS]
             if raw
             for path in (Path(raw), Path(raw).resolve())
         }

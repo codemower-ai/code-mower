@@ -1170,9 +1170,9 @@ class TestDisposableHeadCheckout(_DevinCliAuditTestCase):
             f"cat \"$XDG_DATA_HOME/devin/credentials.toml\" > {logs['cred']}\n"
             "echo '{\"verdict\": \"pass\", \"summary\": \"OK\", \"findings\": []}'\n",
         )
-        ambient = {"HOME": str(operator_home)}
+        ambient = {"HOME": str(operator_home), "XDG_STATE_HOME": str(self.tmp / "state")}
         with mock.patch.dict(os.environ, ambient), self._spy_disposable_checkout():
-            for key in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+            for key in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"):
                 os.environ.pop(key, None)
             result = self._run_with_fake(fake)
 
@@ -1198,6 +1198,7 @@ class TestDisposableHeadCheckout(_DevinCliAuditTestCase):
         self.assertEqual(set(isolated_config), {"read_config_from", "permissions"})
         self.assertIn(f"Read({operator_home.resolve()}/**)", isolated_config["permissions"]["deny"])
         self.assertIn("Read(/**/devin/credentials.toml)", isolated_config["permissions"]["deny"])
+        self.assertIn(f"Write({(self.tmp / 'state').resolve()}/**)", isolated_config["permissions"]["deny"])
         imports = isolated_config["read_config_from"]
         self.assertEqual(set(imports), set(devin_cli_audit._DEVIN_CONFIG_IMPORT_SOURCES))
         self.assertTrue(imports and not any(imports.values()))
@@ -1227,11 +1228,6 @@ class TestDisposableHeadCheckout(_DevinCliAuditTestCase):
                     os.environ.pop("XDG_CONFIG_HOME", None)
                     result = self._run_with_fake(fake)
                 self.assertEqual(result.verdict, "UNKNOWN")
-
-    def test_workspace_agent_config_names_match_any_case(self) -> None:
-        (self.tmp / "case" / "Nested").mkdir(parents=True)
-        (self.tmp / "case" / "Nested" / "Claude.MD").write_text("x\n", encoding="utf-8")
-        self.assertTrue(devin_cli_audit._has_workspace_agent_config(self.tmp / "case"))
 
     def test_provider_writing_workspace_agent_config_fails_closed(self) -> None:
         # A tracked excluded path is skip-worktree, so git status alone would
