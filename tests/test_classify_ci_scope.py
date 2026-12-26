@@ -80,14 +80,28 @@ class ClassifyCiScopeTests(unittest.TestCase):
     def test_real_repo_and_synthetic_ast_reachability(self) -> None:
         for path, jobs, excluded in (
             ("src/code_mower/upgrade_fleet.py", (False, False, False), ALL_PREFIXES),
+            ("src/code_mower/doctor_fleet.py", (False, False, False), ALL_PREFIXES),
+            ("src/code_mower/fleet_health_checks.py", (False, False, False), ALL_PREFIXES),
+            ("src/code_mower/fleet_heartbeat.py", (False, False, False), ALL_PREFIXES),
+            ("src/code_mower/worker_service.py", (False, False, False), ALL_PREFIXES),
             ("src/code_mower/devin_review.py", (False, False, False), _without("test_devin")),
             ("src/code_mower/slack_ingress.py", (False, False, False), _without("test_slack")),
             ("src/code_mower/shadow_operator.py", (False, False, False), ALL_PREFIXES),
             ("src/code_mower/acp/client.py", (False, False, False), _without("test_acp")),
-            ("src/code_mower/github_app/reconciler.py", (True, True, True), ("test_acp", "test_jira", "test_release_campaigns")),
+            ("src/code_mower/github_app/reconciler.py", (False, False, False), _without("test_github_app")),
         ):
             sc = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", path)), REPO_ROOT)
             self.assertEqual((sc.docs_only, sc.run_board, sc.run_graph_containment, sc.run_release_rehearsal, sc.exclude_test_prefixes), (False, *jobs, excluded), msg=path)
+        sc_cli = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/cli.py")), REPO_ROOT)
+        self.assertEqual((sc_cli.run_board, sc_cli.run_graph_containment, sc_cli.run_release_rehearsal), (True, True, True))
+        for startup_path in (
+            "src/code_mower/init.py", "src/code_mower/doctor.py", "src/code_mower/smoke.py",
+            "src/code_mower/migration.py", "src/code_mower/versioning.py", "src/code_mower/integration_plugins.py",
+        ):
+            sc_startup = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", startup_path)), REPO_ROOT)
+            self.assertTrue(sc_startup.run_release_rehearsal, msg=startup_path)
+        sc_board = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/board.py")), REPO_ROOT)
+        self.assertTrue(sc_board.run_board and "test_board" not in sc_board.exclude_test_prefixes)
         sc_added_req = classifier.classify_raw_diff_scope(_raw_diff(("000000", "100644", "A", "src/code_mower/shadow_operator.py")), REPO_ROOT)
         self.assertEqual((sc_added_req.run_board, sc_added_req.run_graph_containment, sc_added_req.run_release_rehearsal, sc_added_req.exclude_test_prefixes), (False, False, True, ()))
         with tempfile.TemporaryDirectory() as td:
@@ -124,6 +138,17 @@ class ClassifyCiScopeTests(unittest.TestCase):
             sc_top_fail_closed = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/github_app/reconciler.py")), repo)
             self.assertEqual((sc_top_fail_closed.run_board, sc_top_fail_closed.exclude_test_prefixes), (True, _without("test_board", "test_github_app")))
             (repo / "src" / "code_mower" / "board_helper.py").write_text("B = 1\n", encoding="utf-8")
+            # Lazy cli boundary prunes function-local subcommand import, but fails closed on cli edit or top-level import.
+            (repo / "src" / "code_mower" / "cli.py").write_text("from . import versioning\ndef load():\n    from . import github_app\n    return github_app\n", encoding="utf-8")
+            (repo / "tests" / "test_context_graph_lifecycle.py").write_text("import code_mower.cli\nimport code_mower.context_graph\n", encoding="utf-8")
+            sc_cli_lazy = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/github_app/reconciler.py")), repo)
+            self.assertEqual((sc_cli_lazy.run_graph_containment, sc_cli_lazy.run_release_rehearsal, sc_cli_lazy.exclude_test_prefixes), (False, False, _without("test_github_app")))
+            sc_cli_mod = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/cli.py")), repo)
+            self.assertEqual((sc_cli_mod.run_graph_containment, sc_cli_mod.run_release_rehearsal, sc_cli_mod.exclude_test_prefixes), (True, True, _without("test_context_graph")))
+            (repo / "src" / "code_mower" / "cli.py").write_text("from . import versioning\nfrom . import github_app\n", encoding="utf-8")
+            sc_cli_top = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/github_app/reconciler.py")), repo)
+            self.assertEqual((sc_cli_top.run_graph_containment, sc_cli_top.run_release_rehearsal, sc_cli_top.exclude_test_prefixes), (True, True, _without("test_context_graph", "test_github_app")))
+            (repo / "tests" / "test_context_graph_lifecycle.py").write_text("import code_mower.context_graph\n", encoding="utf-8")
             # Escaped/exported dynamic import alias, match-case shadowed constant, fromlist dynamic, and prefix parents
             self.assertEqual(classifier._resolve_imports(set(), {"code_mower.plugins.sub"}, {"code_mower", "code_mower.plugins", "code_mower.plugins.sub", "code_mower.plugins.sub.x"}), {"code_mower", "code_mower.plugins", "code_mower.plugins.sub", "code_mower.plugins.sub.x"})
             (repo / "src" / "code_mower" / "cli.py").write_text("import importlib\nFNS = [importlib.import_module]\n", encoding="utf-8")
