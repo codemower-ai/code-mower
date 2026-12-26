@@ -152,6 +152,13 @@ class FakeFleetEnv:
         return None, 404, "HTTP 404"
 
 class DoctorFleetTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp_home = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp_home.cleanup)
+        hp = patch.object(Path, "home", return_value=Path(self._tmp_home.name))
+        hp.start()
+        self.addCleanup(hp.stop)
+
     def test_clean_fleet_all_pass_and_json_shape(self) -> None:
         env = FakeFleetEnv()
         thin_wf = f"jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@{SHA_LATEST} # v1.14.0 release pin\n    with:\n      runtime_ref: \"v1.14.0\"\n  other:\n    uses: other/repo/.github/workflows/ci.yml@v1\n    with:\n      runtime_ref: \"main\" # v1.11.0\n  doc:\n    steps:\n      - run: |\n          echo \"CODE_MOWER_STANDALONE_REF=v1.0.0\"\n          echo \"CODE_MOWER_STANDALONE_REPO_URL=https://evil.example/repo.git\"\n"
@@ -1347,6 +1354,54 @@ class DoctorFleetTests(unittest.TestCase):
             self.assertEqual((len(runner_envs), isinstance(runner_envs[0], dict)), (1, True))
             assert isinstance(runner_envs[0], dict)
             self.assertEqual((runner_envs[0].get("HOME"), worker.WORKER_TOKEN_ENV_KEY in runner_envs[0]), (str(home), False))
+
+    def test_worker_host_unification_init_config_doctor_and_oauth_skip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            cfg_dir = home / ".config" / "code-mower"
+            cfg_dir.mkdir(parents=True)
+            (cfg_dir / "runner-shared.env").write_text("CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT=2020-01-01T00:00:00Z\n", encoding="utf-8")
+            # init-config --worker-host writes worker_host; matching --runners-host writes worker_host; conflicting or blank fails closed.
+            _, cfg_w = doctor_fleet.init_fleet_config(repos=["owner/r"], worker_host="mac-mini.local", home=home, env={})
+            self.assertEqual(cfg_w, {"repos": ["owner/r"], "worker_host": "mac-mini.local"})
+            _, cfg_both = doctor_fleet.init_fleet_config(repos=["owner/r"], worker_host="mac-mini.local", runners_host="mac-mini.local", force=True, home=home, env={})
+            self.assertEqual(cfg_both, {"repos": ["owner/r"], "worker_host": "mac-mini.local"})
+            for bad_kw in ({"worker_host": "a.local", "runners_host": "b.local"}, {"worker_host": "   "}, {"runners_host": "   "}):
+                with self.assertRaises(ValueError):
+                    doctor_fleet.init_fleet_config(repos=["owner/r"], force=True, home=home, env={}, **bad_kw)
+            with redirect_stdout(buf := io.StringIO()):
+                self.assertEqual(cli.main(["fleet", "init-config", "--repos", "owner/r", "--worker-host", "mac-mini.local", "--fleet-config", str(home / "cli.json"), "--json"]), 0)
+            self.assertEqual(json.loads(buf.getvalue())["config"]["worker_host"], "mac-mini.local")
+
+            # fleet.json:worker_host auto-skips legacy fleet.runners, probes worker host, and skips local OAuth expiry check.
+            seen_w: list[object] = []
+            rep = doctor_fleet.run_fleet_doctor(
+                fleet_repos=[], target_version="3.3.0", skip_smoke=True, gh_api=lambda *_a, **_k: (None, 404, None),
+                rules_check_fn=_OK_RULES, runner_status_fn=lambda *_a, **_k: self.fail("must skip legacy runners"),
+                worker_status_fn=lambda h, _t: (seen_w.append(h), {"ok": True, "healthy": True, "running": True, "version": "3.3.0"})[1],
+                env={"HOME": str(home)}, home=home,
+            )
+            cm = _cmap(rep)
+            self.assertEqual((seen_w, cm["fleet.runners"].status, cm["fleet.worker_online"].status, cm["fleet.worker_version"].status, cm["fleet.claude_oauth_expiry"].status), (["mac-mini.local"], STATUS_SKIP, STATUS_PASS, STATUS_PASS, STATUS_SKIP))
+            self.assertEqual(cm["fleet.runners"].message, "skipped (no legacy --runners-host configured)")
+
+            # --skip-worker skips fleet.json:worker_host while still skipping local OAuth check, and fails closed with explicit --worker-host.
+            rep_sw = doctor_fleet.run_fleet_doctor(fleet_repos=[], skip_worker=True, target_version="3.3.0", gh_api=lambda *_a, **_k: (None, 404, None), rules_check_fn=_OK_RULES, worker_status_fn=lambda *_a: self.fail("must skip worker"), env={"HOME": str(home)}, home=home)
+            cm_sw = _cmap(rep_sw)
+            self.assertEqual((cm_sw["fleet.worker_online"].status, cm_sw["fleet.claude_oauth_expiry"].status), (STATUS_SKIP, STATUS_SKIP))
+            with self.assertRaisesRegex(ValueError, "--skip-worker"):
+                doctor_fleet.run_fleet_doctor(fleet_repos=[], worker_host="mac-mini.local", skip_worker=True, offline=True, rules_check_fn=_OK_RULES, env={}, home=home)
+            with self.assertRaises(ValueError):
+                doctor_fleet._resolve_fleet_hosts(runners_host=None, worker_host=None, cfg={}, env={"CODE_MOWER_FLEET_WORKER_HOST": "   "})
+            # CLI --worker-host / --skip-worker forwarding and updated worker_smoke skip wording.
+            fake_rep = doctor_fleet.FleetReport("3.3.0", SHA_LATEST, (), (), 1)
+            with patch.object(doctor_fleet, "run_fleet_doctor", return_value=fake_rep) as mock_doc, redirect_stdout(io.StringIO()):
+                self.assertEqual(doctor.main(["--fleet", "--worker-host", "mac-mini.local", "--json"]), 0)
+                self.assertEqual((mock_doc.call_args.kwargs["worker_host"], mock_doc.call_args.kwargs["skip_worker"]), ("mac-mini.local", False))
+                self.assertEqual(doctor.main(["--fleet", "--skip-worker", "--json"]), 0)
+                self.assertTrue(mock_doc.call_args.kwargs["skip_worker"])
+            smoke_skip = [c for c in doctor_fleet._check_worker_fleet(worker_pool={"online_workers": 1, "versions": ["3.3.0"]}, worker_enabled=False, runners_host=None, target_ver="3.3.0", timeout=5.0, offline=False, skip_smoke=False, worker_status_fn=None, worker_smoke_fn=None, env={"HOME": str(home)}, home=home) if c.name == "fleet.worker_smoke"][0]
+            self.assertEqual(smoke_skip.message, "skipped (no local worker.env or --worker-host configured)")
 
 if __name__ == "__main__":
     unittest.main()

@@ -30,6 +30,13 @@ def _smoke(*items: tuple[str, bool, str], venv_issues: list[str] | None = None) 
 
 
 class FleetHeartbeatTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp_home = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp_home.cleanup)
+        hp = patch.object(Path, "home", return_value=Path(self._tmp_home.name))
+        hp.start()
+        self.addCleanup(hp.stop)
+
     def test_all_transitions_and_remind_after_hours(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp) / "state.json"
@@ -262,6 +269,39 @@ class FleetHeartbeatTests(unittest.TestCase):
             fleet_heartbeat.save_heartbeat_state(mig_state, {"schema_version": fleet_heartbeat.SCHEMA_VERSION, "status": "ok", "fingerprint": "ok", "checked_at": T0.strftime("%Y-%m-%dT%H:%M:%SZ"), "targets": {"local::legacybroad": {"status": "ok", "fingerprint": "ok", "failing_checks": [], "warning_checks": [], "checked_at": T0.strftime("%Y-%m-%dT%H:%M:%SZ"), "scope": broad_scope}, "local::staleold": stale_old}})
             mig_dr = fleet_heartbeat.run_fleet_heartbeat(state_file=mig_state, dry_run=True, fleet_doctor_fn=broad_ok, runners_smoke_fn=ok_smoke, now_fn=lambda: T0 + timedelta(hours=1), env=base_env)
             self.assertEqual((mig_dr["transition"], mig_dr["should_notify"]), ("steady_ok", False))
+
+    def test_worker_host_env_skip_smoke_and_scope_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "wh.json"
+            plist = plistlib.loads(fleet_heartbeat.render_launchd_plist(program=["/opt/bin/code-mower"], log_dir=Path(tmp), env={"PATH": "/usr/bin", "CODE_MOWER_FLEET_WORKER_HOST": "mac-mini.local"}).encode("utf-8"))
+            self.assertEqual(plist["EnvironmentVariables"]["CODE_MOWER_FLEET_WORKER_HOST"], "mac-mini.local")
+            for bad_val, exc_t in (("bad host!", runners.RunnerError), ("   ", ValueError)):
+                with self.assertRaises(exc_t):
+                    fleet_heartbeat.render_launchd_plist(program=["/opt/bin/code-mower"], log_dir=Path(tmp), env={"PATH": "/usr/bin", "CODE_MOWER_FLEET_WORKER_HOST": bad_val})
+            seen: list[tuple[object, object, object]] = []
+            def _doc_cap(ok: bool):
+                return lambda **kw: (seen.append((kw["runners_host"], kw["worker_host"], kw["skip_smoke"])), _doc(DoctorCheck("fleet.worker_online", STATUS_PASS if ok else STATUS_FAIL, "st")))[1]
+            # Worker-only heartbeat skips legacy runners smoke, preserves legacy unset slot key, and isolates explicit "local" from unset None.
+            fleet_heartbeat.run_fleet_heartbeat(state_file=state, skip_smoke=False, fleet_doctor_fn=_doc_cap(False), runners_smoke_fn=lambda **_k: self.fail("must not run legacy smoke for worker-only fleet"), now_fn=lambda: T0, env={"CODE_MOWER_FLEET_WORKER_HOST": "local"})
+            r_unset = fleet_heartbeat.run_fleet_heartbeat(state_file=state, skip_smoke=True, fleet_doctor_fn=_doc_cap(True), now_fn=lambda: T0 + timedelta(hours=1), env={})
+            r_remote = fleet_heartbeat.run_fleet_heartbeat(state_file=state, skip_smoke=True, fleet_doctor_fn=_doc_cap(True), now_fn=lambda: T0 + timedelta(hours=2), env={"CODE_MOWER_FLEET_WORKER_HOST": "mac-mini.local"})
+            r_rec = fleet_heartbeat.run_fleet_heartbeat(state_file=state, skip_smoke=True, fleet_doctor_fn=_doc_cap(True), now_fn=lambda: T0 + timedelta(hours=3), env={"CODE_MOWER_FLEET_WORKER_HOST": "local"})
+            self.assertEqual(seen, [(None, "local", False), (None, None, True), (None, "mac-mini.local", True), (None, "local", True)])
+            self.assertEqual((r_unset["transition"], r_remote["transition"], r_rec["transition"]), ("initial_ok", "initial_ok", "recovered"))
+            targets = fleet_heartbeat.load_heartbeat_state(state)["targets"]
+            self.assertEqual(len(targets), 3)
+            # Legacy unset worker_host preserves the exact pre-v3.3.0 slot key hash.
+            import hashlib
+            legacy_hash = hashlib.sha256(json.dumps([["owner/repo"], "local", "", "github.com"], separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+            self.assertIn(f"local:github.com::{legacy_hash}", targets)
+            # Worker-only heartbeat rejects unused legacy smoke flags and never falsely recovers a legacy smoke failure.
+            for bad_kw in ({"providers": "codex"}, {"smoke_timeout": 10.0}):
+                with self.assertRaises(ValueError):
+                    fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_doctor_fn=_doc_cap(True), now_fn=lambda: T0, env={"CODE_MOWER_FLEET_WORKER_HOST": "mac-mini.local"}, **bad_kw)
+            s_mix = Path(tmp) / "mix.json"
+            fleet_heartbeat.run_fleet_heartbeat(state_file=s_mix, runners_host="local", fleet_doctor_fn=_doc_cap(True), runners_smoke_fn=lambda **_k: {"ok": False, "status": "error", "checks": []}, now_fn=lambda: T0, env={"CODE_MOWER_FLEET_WORKER_HOST": "mac-mini.local"})
+            r_inc = fleet_heartbeat.run_fleet_heartbeat(state_file=s_mix, fleet_doctor_fn=_doc_cap(True), now_fn=lambda: T0 + timedelta(hours=1), env={"CODE_MOWER_FLEET_WORKER_HOST": "mac-mini.local"})
+            self.assertEqual((r_inc["transition"], r_inc["state_updated"]), ("incomplete", False))
 
 
 if __name__ == "__main__":
