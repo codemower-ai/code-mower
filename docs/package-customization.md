@@ -124,15 +124,13 @@ code-mower init auth gemini --from-stdin --print-shell
 export GEMINI_API_KEY_FILE="$HOME/.config/code-mower/gemini.env"
 ```
 
-`code-mower doctor --probe-runtime` runs a small Gemini sentinel prompt when
-`gemini-cli` is selected. The shareable JSON report records whether the CLI
-returned parseable JSON and the expected sentinel, but it redacts raw CLI output
-because provider CLIs can print account state, local paths, or auth hints. The
-doctor smoke uses Gemini's non-interactive trust bypass for the throwaway
-working directory; full audit runs already use the same explicit headless trust
-flag for stdin transport.
+`code-mower doctor --probe-runtime` reports whether the packaged `gemini` command
+(or `GEMINI_CLI_COMMAND`) is installed but does not run a Gemini prompt: doctor
+only executes built-in Codex, Claude, and Antigravity version probes and never
+runs commands or probe arguments from repository config. Full audit runs use
+Gemini's explicit headless trust flag for stdin transport.
 
-For JSON-speaking provider probes, configure `doctor_probe_error_fields` for
+For JSON-speaking audit probes (legacy doctor ignores them), set `doctor_probe_error_fields` for
 fields that indicate provider/API failure and `doctor_probe_auth_status_fields`
 for fields that carry HTTP-style auth status codes. Doctor reports expose only
 sanitized `401`/`403` auth status codes and content-free flags, not raw

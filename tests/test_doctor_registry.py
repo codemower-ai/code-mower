@@ -369,6 +369,7 @@ class DoctorRegistryTests(unittest.TestCase):
         )
         self.assertIn("hosted-builders", local_checks["runtime.local_cli"].message)
 
+    @mock.patch.dict("os.environ", {"PATH": "", "CODEX_CLI_PATH": ""})
     def test_default_adoption_posture_checks_local_cli_runtime(self) -> None:
         checks = check_lane_runtime(
             "codex",

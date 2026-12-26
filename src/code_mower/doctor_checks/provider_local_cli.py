@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+from pathlib import Path
 from typing import Any, Mapping
 
 from code_mower.providers import detect_local_cli_version
@@ -19,13 +20,13 @@ from .common import (
 from .provider_local_cli_commands import (
     candidate_local_cli_commands,
     local_cli_command,
-    resolved_local_cli_command,
 )
 from .provider_local_cli_probe_config import (
     local_cli_probe_args,
     local_cli_probe_env,
     local_cli_probe_timeout,
 )
+from .provider_probe_trust import checkout_local, minimal_probe_env
 from .provider_probe import evaluate_json_probe, local_cli_probe_remediation
 from .privacy import auth_probe_output_detail
 
@@ -84,7 +85,14 @@ def _local_cli_version_detail(
     return sanitized
 
 
-def check_local_cli(lane_id: str, lane: Mapping[str, Any]) -> DoctorCheck:
+def check_local_cli(
+    lane_id: str,
+    lane: Mapping[str, Any],
+    *,
+    detect_version: bool = True,
+    version_env: Mapping[str, str] | None = None,
+    checkout_root: Path | None = None,
+) -> DoctorCheck:
     provider_config = lane.get("provider_config", {})
     commands = candidate_local_cli_commands(lane)
     reported_commands = _local_cli_reported_commands(lane, commands)
@@ -98,13 +106,14 @@ def check_local_cli(lane_id: str, lane: Mapping[str, Any]) -> DoctorCheck:
     if isinstance(provider_config, Mapping) and provider_config.get("protocol"):
         detail["protocol"] = str(provider_config["protocol"])
     for command in commands:
-        resolved = shutil.which(command)
-        if resolved:
-            version_detail = _local_cli_version_detail(
-                lane,
-                command,
-                resolved,
-                detect_local_cli_version(resolved),
+        resolved = shutil.which(command, path=version_env["PATH"] if version_env else None)
+        if resolved and not checkout_local(resolved, checkout_root):
+            version_detail = (
+                _local_cli_version_detail(
+                    lane, command, resolved, detect_local_cli_version(resolved, version_env)
+                )
+                if detect_version
+                else {}
             )
             reported_command = _local_cli_reported_value(lane, command)
             detail.update(
@@ -142,6 +151,8 @@ def check_local_cli_probe(
     *,
     probe_runtime: bool,
     http_timeout: int,
+    minimal_env: bool = False,
+    checkout_root: Path | None = None,
 ) -> DoctorCheck:
     if not probe_runtime:
         return DoctorCheck(
@@ -150,7 +161,7 @@ def check_local_cli_probe(
             lane=lane_id,
             message="local CLI probing skipped; pass --probe-runtime to run a harmless version/help command",
         )
-    resolved_pair = resolved_local_cli_command(lane)
+    resolved_pair = next(((c, r) for c in candidate_local_cli_commands(lane) if (r := shutil.which(c, path=minimal_probe_env(checkout_root)["PATH"] if minimal_env else None)) and not checkout_local(r, checkout_root)), None)
     if resolved_pair is None:
         command = local_cli_command(lane)
         reported_command = _local_cli_reported_value(lane, command)
@@ -167,7 +178,10 @@ def check_local_cli_probe(
     reported_path = _local_cli_reported_value(lane, resolved)
     probe_args = local_cli_probe_args(lane, command)
     timeout_seconds = local_cli_probe_timeout(lane, http_timeout)
-    child_env, env_detail = local_cli_probe_env(lane)
+    if minimal_env:
+        child_env, env_detail = minimal_probe_env(checkout_root), {"probe_env": "allowlisted"}
+    else:
+        child_env, env_detail = local_cli_probe_env(lane)
     try:
         completed = subprocess.run(
             [resolved, *probe_args],
