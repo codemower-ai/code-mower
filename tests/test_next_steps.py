@@ -224,6 +224,66 @@ class NextStepsTests(unittest.TestCase):
             self.assertEqual(cli.main(shlex.split(plan["steps"][0]["command"])[1:]), 0)
             self.assertEqual(cli.main(shlex.split(plan["steps"][1]["command"])[1:]), 0)
 
+    def test_custom_catalog_reusing_starter_profile_name_omits_profile_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_catalog = Path(tmp) / "custom-providers.yml"
+            prefix = CATALOG.read_text(encoding="utf-8").split("\nprofiles:\n", 1)[0]
+            custom_catalog.write_text(
+                prefix
+                + "\nprofiles:\n"
+                + "  recommended:\n"
+                + "    lanes:\n"
+                + "      - gitar\n"
+                + "      - devin_cli\n"
+                + "  saas_research:\n"
+                + "    lanes:\n"
+                + "      - gitar\n"
+                + "      - devin_cli\n",
+                encoding="utf-8",
+            )
+            custom_templates = package.load_provider_templates(custom_catalog)
+            for profile in ("recommended", "saas_research"):
+                with self.subTest(profile=profile):
+                    plan = next_steps.build_next_steps(
+                        custom_templates,
+                        profile=profile,
+                        repo="team/project",
+                        provider_templates_path=str(custom_catalog),
+                    )
+                    doctor_step = next(s for s in plan["steps"] if s["id"] == "doctor-easy")
+                    devin_step = next(s for s in plan["steps"] if s["id"] == "devin-readiness")
+                    self.assertNotIn("--profile", doctor_step["command"])
+                    self.assertIn(profile, doctor_step["why"])
+                    self.assertNotIn("--profile", devin_step["command"])
+                    self.assertIn("--adoption", devin_step["command"])
+                    self.assertIn(profile, devin_step["why"])
+            matching_plan = next_steps.build_next_steps(
+                self.templates,
+                profile="saas_research",
+                repo="team/project",
+                provider_templates_path=str(CATALOG),
+            )
+            matching_doctor = next(s for s in matching_plan["steps"] if s["id"] == "doctor-easy")
+            self.assertIn("--profile saas_research", matching_doctor["command"])
+
+    def test_generated_devin_readiness_command_succeeds_in_policy_v2_repo(self) -> None:
+        devin_templates = copy.deepcopy(self.templates)
+        devin_templates["profiles"]["recommended"]["lanes"].append("devin_cli")
+        plan = next_steps.build_next_steps(devin_templates, repo="team/project")
+        devin_step = next(s for s in plan["steps"] if s["id"] == "devin-readiness")
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
+            policy = Path(".code-mower/policy.yml")
+            policy.parent.mkdir()
+            policy.write_text("version: 2\npreset: team\ngate_publisher: cloud_app\n", encoding="utf-8")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = doctor.main(shlex.split(devin_step["command"])[2:])
+            self.assertEqual(rc, 0)
+            checks = {c["name"]: c for c in json.loads(out.getvalue())["checks"]}
+            self.assertEqual(checks["config.validate"]["status"], "pass")
+            self.assertEqual(checks["provider.devin.selection"]["status"], "skip")
+            self.assertIn("provider.devin.postures", checks)
+
 
 if __name__ == "__main__":
     unittest.main()

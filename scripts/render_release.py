@@ -23,6 +23,10 @@ END = "<!-- code-mower:release-facts:end -->"
 HIST_START = "<!-- code-mower:historical:start -->"
 HIST_END = "<!-- code-mower:historical:end -->"
 _EXCLUDED_DOC_RE = re.compile(r"(?:^docs/archive/|^docs/v[0-9]+(?:[-.][0-9]+)*-(?:release-notes|qualification|release-runbook|truth-baseline|effectiveness-assessment|context-qualification|guided-context-qualification)\.md\Z|^docs/release-history\.md\Z)")
+_ACTIVE_SUPPORTING_DOCS: frozenset[str] = frozenset({
+    "docs/early-adopter-invite-runbook.md",
+    "docs/thin-onboarding.md",
+})
 _PEP440_VER = r"(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)+(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview)[-_.]?[0-9]*)?(?:(?:-[0-9]+)|(?:[-_.]?(?:post|rev|r)[-_.]?[0-9]*))?(?:[-_.]?dev[-_.]?[0-9]*)?(?:\+[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*)?"
 _VER_END = r"(?![0-9A-Za-z_+-]|\.[0-9A-Za-z*])"
 _CLI_VAL = r"""(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s`'"|;&()-][^\s`'"|;&()]*)"""
@@ -33,6 +37,19 @@ _PIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("github-tag-url", re.compile(rf"(?<![A-Za-z0-9.-])github\.com/codemower-ai/code-mower/(?:blob|releases/tag)/v({_PEP440_VER})(?:/|{_VER_END})")),
     ("source-identity", re.compile(rf"This source defines Code Mower `?v({_PEP440_VER})`?{_VER_END}")),
     ("cli-version-flag", re.compile(rf"(?<![A-Za-z0-9_.-])code-mower[ \t]+(?:self-update|upgrade){_CLI_FLAGS}[ \t]+--(?:version(?:[ \t]+|=)[\"']?v?|pin(?:[ \t]+|=)[\"']?v)({_PEP440_VER}){_VER_END}")),
+    ("release-version-default", re.compile(rf"(?<![A-Za-z0-9_])RELEASE_VERSION=\"?\$\{{RELEASE_VERSION:-({_PEP440_VER})\}}\"?")),
+    ("release-identity-tag", re.compile(rf"(?<![A-Za-z0-9_.-])release_identity\.py[ \t]+--tag(?:[ \t]+|=)[\"']?v({_PEP440_VER}){_VER_END}")),
+    ("cli-version-output", re.compile(rf"(?<![A-Za-z0-9_])(?:must print|Expect)[ \t]+`code-mower[ \t]+({_PEP440_VER})`")),
+    ("invite-start-here", re.compile(rf"(?<!\S)Start here \(v({_PEP440_VER})\):")),
+    ("thin-onboarding-intro", re.compile(rf"(?<!\S)In `v({_PEP440_VER})`, Code Mower's standard onboarding\b")),
+    ("thin-onboarding-callout", re.compile(rf"^>[ \t]+\*\*v({_PEP440_VER}) zero-workflow\b")),
+    ("current-version-phrase", re.compile(rf"\band remain available in current v({_PEP440_VER}){_VER_END}")),
+    ("install-migration-intro", re.compile(rf"^In v({_PEP440_VER}), (?:new repositories use|legacy copied-workflow)\b")),
+    ("confirm-tag-published", re.compile(rf"\bConfirm `v({_PEP440_VER})` is published\b")),
+    ("use-tag-pin-below", re.compile(rf"\bbefore using the `v({_PEP440_VER})` pin below\b")),
+    ("verify-tag-and-spec", re.compile(rf"\bVerify the v({_PEP440_VER}) tag and `code-mower==")),
+    ("source-defines-entrypoint", re.compile(rf"\bThe v({_PEP440_VER}) source defines package-index entrypoint\b")),
+    ("github-tag-paren", re.compile(rf"\(GitHub tag `v({_PEP440_VER})`\)\. Confirm that the tag and package version are published\b")),
 )
 _MD_TAG_LINK_RE = re.compile(
     rf"\[([^\[\]\n]+)\]\((https?://github\.com/codemower-ai/code-mower/(?:blob|releases/tag)/v({_PEP440_VER})(?:/|{_VER_END})[^)\s]*)\)"
@@ -143,12 +160,14 @@ def _load_canonical_doc_paths(repo_root: Path) -> set[str] | None:
     for entry in docs:
         if not isinstance(entry, dict):
             raise ValueError("docs/docs-manifest.yml entries must be mappings")
-        if entry.get("status") != "canonical":
-            continue
+        status = entry.get("status")
         rel = entry.get("path")
-        if not isinstance(rel, str) or not rel.strip():
-            raise ValueError("docs/docs-manifest.yml canonical entry is missing path")
-        out.add(_resolve_doc_path(root, Path(rel)).relative_to(root).as_posix())
+        if status == "canonical":
+            if not isinstance(rel, str) or not rel.strip():
+                raise ValueError("docs/docs-manifest.yml canonical entry is missing path")
+            out.add(_resolve_doc_path(root, Path(rel)).relative_to(root).as_posix())
+        elif status == "supporting" and isinstance(rel, str) and Path(rel.strip()).as_posix() in _ACTIVE_SUPPORTING_DOCS:
+            out.add(_resolve_doc_path(root, Path(rel.strip())).relative_to(root).as_posix())
     return out
 
 

@@ -155,3 +155,23 @@ class DoctorPolicyV2Tests(unittest.TestCase):
         with patch("code_mower.doctor_checks.github_repo._github_api_list", side_effect=[([], {}), ([], {})]):
             cross_chk = github_repo.check_gate_dual_writer(gh_path="/usr/bin/gh", slug="other/repo", default_branch="main", config={}, http_timeout=1, repo_root=None, unknown_gate_publisher=True)
         self.assertEqual(cross_chk.status, "warn")
+
+    def test_devin_flag_supported_in_policy_v2(self):
+        for flags in (
+            ("--devin", "--repo", "acme/demo"),
+            ("--profile", "recommended", "--devin", "--repo", "acme/demo", "--strict"),
+        ):
+            checks = self.checks(*flags)
+            self.assertEqual(checks["config.validate"]["status"], "pass")
+            self.assertEqual(checks[CHECK]["status"], "pass")
+            self.assertEqual(checks["provider.devin.selection"]["status"], "skip")
+            self.assertEqual(checks["provider.devin.selection"]["detail"]["posture"], "unavailable")
+            self.assertEqual(checks["provider.devin.postures"]["status"], "skip")
+            for name in ("provider.devin.selection", "provider.devin.postures"):
+                rem = checks[name]["remediation"]
+                self.assertNotIn("--set-transport", rem)
+                self.assertNotIn("code-mower init", rem)
+                self.assertIn(".code-mower/policy.yml", rem)
+        with chdir(self.policy.parent):
+            sub_checks = self.checks("--config", "../.code-mower/policy.yml", "--devin", "--repo", "acme/demo")
+        self.assertEqual(sub_checks["provider.devin.selection"]["status"], "skip")

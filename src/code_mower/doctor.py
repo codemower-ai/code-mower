@@ -609,7 +609,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "config", "config_flag", "provider_templates", "profile", "easy", "operational_evidence",
                 "pr_budget", "base", "max_loc", "max_files", "max_diff_bytes", "concise", "advanced",
                 "share_safe", "include_local_paths", "strict", "json",
-                "adoption", "adoption_posture", "repo", "github", "probe_runtime",
+                "adoption", "adoption_posture", "repo", "devin", "github", "probe_runtime",
                 "fix_branch_protection", "dry_run", "branch_protection_stage", "gate_app_id",
                 "http_timeout", "actions_cost_sample",
             }
@@ -630,6 +630,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 repo_source=v2_repo_source,
                 adoption=args.adoption,
                 adoption_posture=args.adoption_posture,
+                devin=args.devin,
                 probe_runtime=runtime_probe_explicit or (args.probe_runtime and args.adoption_posture == "reviewer-gate"),
                 github=args.github,
                 http_timeout=args.http_timeout,

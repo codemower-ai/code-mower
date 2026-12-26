@@ -1,5 +1,6 @@
 """Offline policy spec v2 validation and zero-workflow diagnostics."""
 
+from dataclasses import replace
 from pathlib import Path
 import subprocess
 from typing import Any, Mapping, Sequence
@@ -8,6 +9,11 @@ from code_mower import config, package
 from .adoption import detect_repo_slug
 from .audit_limits import check_effective_audit_limits
 from .common import ACTIONS_COST_SAMPLE_DEFAULT, OBSERVER_ADOPTION_POSTURES
+from .devin import (
+    check_devin_readiness,
+    devin_readiness_selected,
+    devin_selection_ambiguity,
+)
 from .github import check_github_setup
 from .models import STATUS_FAIL, STATUS_PASS, STATUS_WARN, DoctorCheck, DoctorReport
 from .provider_local_cli import check_local_cli, check_local_cli_probe
@@ -85,7 +91,7 @@ def check_policy_v2_zero_workflow(compiled: Mapping[str, Any], *, repo_root: Pat
 def run_policy_v2_doctor(
     *, policy_path: Path, repo_root: Path, provider_templates_path: Path, profile: str | None = None,
     unsupported_flags: Sequence[str] = (), repo_slug: str = "", repo_source: str = "", adoption: bool = False,
-    adoption_posture: str = "reviewer-gate", probe_runtime: bool = False, github: bool = False, http_timeout: int = 5,
+    adoption_posture: str = "reviewer-gate", devin: bool = False, probe_runtime: bool = False, github: bool = False, http_timeout: int = 5,
     actions_cost_sample: int = ACTIONS_COST_SAMPLE_DEFAULT, gate_app_id: int | None = None,
     fix_branch_protection: bool = False, fix_branch_protection_dry_run: bool = False,
     branch_protection_stage: str | None = None, shareable: bool = False,
@@ -140,6 +146,37 @@ def run_policy_v2_doctor(
             checks.append(check_local_cli(lane_id, cli_lane))
             if probe_runtime:
                 checks.append(check_local_cli_probe(lane_id, cli_lane, probe_runtime=True, http_timeout=http_timeout))
+
+    lane_ids = tuple(lane_id for lane_id, _ in effective_lanes)
+    devin_transport = devin_readiness_selected(compiled, lanes=lane_ids, profile=profile)
+    devin_ambiguous = devin_transport is None and bool(devin_selection_ambiguity(compiled, lanes=lane_ids, profile=profile))
+    if devin or devin_transport or devin_ambiguous:
+        devin_repo_slug = repo_slug or (detect_repo_slug(repo_root) if (adoption and _is_git_checkout_root(repo_root)) else "")
+        devin_checks = check_devin_readiness(
+            config=compiled, lanes=lane_ids, repo_slug=devin_repo_slug, transport=devin_transport,
+            include_unselected=devin and not (devin_transport or devin_ambiguous),
+            config_profile=profile, config_path=str(policy_path), config_source="policy_v2",
+            effective_lanes=effective_lanes, adoption_posture=adoption_posture,
+        )
+        if not (devin_transport or devin_ambiguous):
+            v2_remediations = {
+                "provider.devin.selection": (
+                    "Policy spec v2 (.code-mower/policy.yml) does not configure Devin review lanes; "
+                    "Claude and Codex remain the defaults. To inspect an active Devin posture, "
+                    "pass a legacy config that selects Devin."
+                ),
+                "provider.devin.postures": (
+                    "Optional Devin postures (local `devin-cli` via `devin auth login`, or hosted "
+                    "`devin-api-v3` via `DEVIN_API_KEY`, `DEVIN_ORG_ID`, and "
+                    "`CODE_MOWER_DEVIN_REPOSITORIES`) are not configured in `.code-mower/policy.yml`; "
+                    "keep the Claude + Codex defaults unless using a Devin-enabled config."
+                ),
+            }
+            devin_checks = [
+                replace(c, remediation=v2_remediations[c.name]) if c.name in v2_remediations else c
+                for c in devin_checks
+            ]
+        checks.extend(devin_checks)
 
     if github or adoption or fix_branch_protection or gate_app_id is not None:
         is_checkout_root = _is_git_checkout_root(repo_root)

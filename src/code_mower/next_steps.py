@@ -136,13 +136,19 @@ def current_alpha_package_spec(version: str = CODE_MOWER_VERSION) -> str:
     return code_mower_versioning.public_package_spec(version, repo_url=PUBLIC_REPO_URL)
 
 
-def _starter_profiles() -> frozenset[str]:
+def _starter_profile_lanes() -> dict[str, tuple[str, ...]]:
     try:
         starter = load_config(code_mower_package.packaged_starter_config_path())
     except (OSError, ConfigError):
-        return frozenset()
+        return {}
     profiles = starter.get("profiles")
-    return frozenset(str(key) for key in profiles) if isinstance(profiles, Mapping) else frozenset()
+    if not isinstance(profiles, Mapping):
+        return {}
+    result: dict[str, tuple[str, ...]] = {}
+    for key, entry in profiles.items():
+        if isinstance(entry, Mapping) and isinstance(entry.get("lanes"), list):
+            result[str(key)] = tuple(str(lane) for lane in entry["lanes"])
+    return result
 
 
 def build_next_steps(
@@ -179,7 +185,12 @@ def build_next_steps(
         else ""
     )
     providers_list_command = f"code-mower providers{templates_flag} list"
-    can_pass_profile = bool(config_path) or profile in _starter_profiles()
+    starter_profiles = _starter_profile_lanes()
+    starter_lanes = starter_profiles.get(profile)
+    can_pass_profile = bool(config_path) or (
+        starter_lanes is not None
+        and (not provider_templates_path or frozenset(lanes) == frozenset(starter_lanes))
+    )
     doctor_why_suffix = ""
     if config_path:
         config_arg = shlex.quote(config_path)
@@ -273,10 +284,10 @@ def build_next_steps(
                 f"code-mower doctor --adoption --repo {quoted_repo}"
                 f"{templates_flag} --json"
             )
-            if profile != DEFAULT_PROFILE:
+            if profile != DEFAULT_PROFILE or not can_pass_profile:
                 doctor_why_suffix = (
-                    " Runs against the starter configuration until a repository "
-                    f"config defines profile `{profile}`."
+                    " Runs against the starter configuration rather than custom "
+                    f"profile `{profile}` until a repository config defines it."
                 )
 
     steps: list[dict[str, Any]] = [
