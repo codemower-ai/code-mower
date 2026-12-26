@@ -1610,10 +1610,12 @@ def _probe_runners(runners_host: str | None, *, target_ver: str, timeout: float,
             raw_action == "status"
             and raw_host == host
             and raw_schema == runners.SCHEMA_VERSION
+            and isinstance(raw_issues, list)
+            and isinstance(raw_sc, list)
             and not raw_sc
-            and all(isinstance(it, str) and it.startswith(_SHARED_VENV_ISSUE_PREFIXES) for it in (raw_issues or ()))
-            and (raw_healthy is not False or bool(raw_issues))
-            and (raw_healthy is not True or not raw_issues)
+            and isinstance(raw_healthy, bool)
+            and all(isinstance(it, str) and it.startswith(_SHARED_VENV_ISSUE_PREFIXES) for it in raw_issues)
+            and raw_healthy == (not raw_issues)
         ):
             return DoctorCheck("fleet.runners", STATUS_SKIP, f"skipped (0 legacy Actions runners registered on {host})", detail={"host": host, "runner_count": 0}), payload
         return DoctorCheck("fleet.runners", STATUS_FAIL, f"runner host {host} reported contradictory or failing zero-runner status", detail={"host": host, "runner_count": 0, "issues": list(raw_issues or ())}), payload

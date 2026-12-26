@@ -30,7 +30,7 @@ SCHEMA_VERSION, STATUS_OK, VALID_STATUSES = "code_mower.fleet_heartbeat.v1", "ok
 LAUNCHD_LABEL, DEFAULT_LAUNCHD_HOUR, DEFAULT_LAUNCHD_MINUTE = "ai.codemower.fleet-heartbeat", 9, 0
 MAX_STATE_BYTES, MAX_COMMENT_BYTES, MAX_COMMENT_CHECKS, MAX_TARGET_SLOTS = 64 * 1024, 32 * 1024, 30, 16
 _DEFAULT_LAUNCHD_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-_LAUNCHD_ENV_KEYS = ("CODE_MOWER_STATE_DIR", "CODE_MOWER_CONFIG_DIR", "XDG_CONFIG_HOME", "CODE_MOWER_FLEET_REPOS", "CODE_MOWER_FLEET_RUNNERS_HOST", "CODE_MOWER_CLOUD_GATE_URL", "GH_HOST")
+_LAUNCHD_ENV_KEYS = ("CODE_MOWER_STATE_DIR", "CODE_MOWER_CONFIG_DIR", "XDG_CONFIG_HOME", "CODE_MOWER_FLEET_REPOS", "CODE_MOWER_FLEET_WORKER_HOST", "CODE_MOWER_FLEET_RUNNERS_HOST", "CODE_MOWER_CLOUD_GATE_URL", "GH_HOST")
 _ISSUE_NUM_RE, _SAFE_CHECK_ID_RE, _SAFE_LABEL_RE = re.compile(r"^[1-9][0-9]{0,9}\Z"), re.compile(r"[^A-Za-z0-9._:/-]+"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 FleetDoctorFn, RunnersSmokeFn, NotifyIssueFn = Callable[..., doctor_fleet.FleetReport | Mapping[str, Any]], Callable[..., Mapping[str, Any]], Callable[..., str | None]
 
@@ -264,7 +264,7 @@ def _validated_launchd_env(eff_env: Mapping[str, str]) -> dict[str, str]:
     for key in _LAUNCHD_ENV_KEYS:
         if not (val := str(eff_env.get(key) or "").strip()): continue  # noqa: E701
         if key == "CODE_MOWER_CLOUD_GATE_URL": out[key] = doctor_fleet._validate_cloud_gate_url(val)  # noqa: E701
-        elif key == "CODE_MOWER_FLEET_RUNNERS_HOST": out[key] = "local" if val == "local" else runners.validate_host(val)  # noqa: E701
+        elif key in {"CODE_MOWER_FLEET_WORKER_HOST", "CODE_MOWER_FLEET_RUNNERS_HOST"}: out[key] = "local" if val == "local" else runners.validate_host(val)  # noqa: E701
         elif key == "GH_HOST": out[key] = runners.validate_host(val)  # noqa: E701
         else: out[key] = _no_ctrl(key, val)  # noqa: E701
     return out

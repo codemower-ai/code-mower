@@ -1389,7 +1389,8 @@ class DoctorFleetTests(unittest.TestCase):
             self.assertEqual((seen_hosts[-1], cm_cfg["fleet.runners"].status, cm_cfg["fleet.runners"].message, cm_cfg["fleet.worker_online"].status, cm_cfg["fleet.worker_version"].status, cm_cfg["fleet.worker_smoke"].status), ("mac-mini.local", STATUS_SKIP, "skipped (no legacy --runners-host configured)", STATUS_PASS, STATUS_PASS, STATUS_PASS))
 
             # Precedence: CLI --worker-host > CODE_MOWER_FLEET_WORKER_HOST > fleet.json worker_host > legacy runners_host; --skip-worker skips even with fleet.json worker_host.
-            doctor_fleet.run_fleet_doctor(fleet_repos=[], fleet_config=cfg_wh_path, cloud_gate_url="", target_version="3.3.0", skip_smoke=True, gh_api=stub_gh, rules_check_fn=_OK_RULES, worker_status_fn=ok_ws, env={"CODE_MOWER_FLEET_WORKER_HOST": "env-worker.local", "CODE_MOWER_FLEET_RUNNERS_HOST": "legacy.local"}, runner_status_fn=lambda h, _v, _t: {"schema_version": doctor_fleet.runners.SCHEMA_VERSION, "action": "status", "ok": True, "host": h, "runner_count": 0, "runners": []}, home=home)
+            base_zero = lambda h, **ov: {**{"schema_version": doctor_fleet.runners.SCHEMA_VERSION, "action": "status", "ok": True, "healthy": True, "host": h, "venv_version": "3.3.0", "runner_count": 0, "runners": [], "session_create_plists": [], "issues": []}, **ov}  # noqa: E731
+            doctor_fleet.run_fleet_doctor(fleet_repos=[], fleet_config=cfg_wh_path, cloud_gate_url="", target_version="3.3.0", skip_smoke=True, gh_api=stub_gh, rules_check_fn=_OK_RULES, worker_status_fn=ok_ws, env={"CODE_MOWER_FLEET_WORKER_HOST": "env-worker.local", "CODE_MOWER_FLEET_RUNNERS_HOST": "legacy.local"}, runner_status_fn=lambda h, _v, _t: base_zero(h), home=home)
             self.assertEqual(seen_hosts[-1], "env-worker.local")
             doctor_fleet.run_fleet_doctor(fleet_repos=[], fleet_config=cfg_wh_path, worker_host="cli-worker.local", cloud_gate_url="", target_version="3.3.0", skip_smoke=True, gh_api=stub_gh, rules_check_fn=_OK_RULES, worker_status_fn=ok_ws, env={"CODE_MOWER_FLEET_WORKER_HOST": "env-worker.local"}, home=home)
             self.assertEqual(seen_hosts[-1], "cli-worker.local")
@@ -1414,24 +1415,30 @@ class DoctorFleetTests(unittest.TestCase):
             self.assertEqual((cm_sm_skip["fleet.worker_smoke"].status, cm_sm_skip["fleet.worker_smoke"].message), (STATUS_SKIP, "skipped (no local worker.env or --worker-host configured)"))
 
             # _probe_runners skips cleanly when 0 legacy Actions runners exist (even with missing/stale venv), preserves payload for OAuth expiry, and fails closed on errors/discovery issues/inconsistent payloads.
-            chk_zero, pay_zero = doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"schema_version": doctor_fleet.runners.SCHEMA_VERSION, "action": "status", "ok": True, "host": h, "venv_version": None, "runner_count": 0, "runners": [], "issues": ["shared runner venv missing: /opt/venv"], "claude_oauth_expires_at": "2030-01-01T00:00:00Z"}, env={}, home=home)
+            chk_zero, pay_zero = doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: base_zero(h, healthy=False, venv_version=None, issues=["shared runner venv missing: /opt/venv"], claude_oauth_expires_at="2030-01-01T00:00:00Z"), env={}, home=home)
             self.assertEqual((chk_zero.status, chk_zero.message, chk_zero.detail, pay_zero["claude_oauth_expires_at"]), (STATUS_SKIP, "skipped (0 legacy Actions runners registered on mac-mini.local)", {"host": "mac-mini.local", "runner_count": 0}, "2030-01-01T00:00:00Z"))
-            chk_wrong_act, _ = doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"schema_version": doctor_fleet.runners.SCHEMA_VERSION, "action": "sync-env", "ok": True, "host": h, "runner_count": 0, "runners": []}, env={}, home=home)
-            chk_no_act, _ = doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"schema_version": doctor_fleet.runners.SCHEMA_VERSION, "ok": True, "host": h, "runner_count": 0, "runners": []}, env={}, home=home)
-            chk_wrong_host, _ = doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda _h, _v, _t: {"schema_version": doctor_fleet.runners.SCHEMA_VERSION, "action": "status", "ok": True, "host": "other.local", "runner_count": 0, "runners": []}, env={}, home=home)
-            chk_wrong_schema, _ = doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"schema_version": "other.v1", "action": "status", "ok": True, "host": h, "runner_count": 0, "runners": []}, env={}, home=home)
-            chk_err, _ = doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"ok": False, "host": h, "runner_count": 0, "runners": [], "error": "ssh failed"}, env={}, home=home)
-            chk_disc, _ = doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"ok": True, "host": h, "venv_version": "3.3.0", "runner_count": 0, "runners": [], "issues": ["cannot read LaunchAgent plist: permission denied"]}, env={}, home=home)
-            chk_unh, _ = doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"ok": True, "healthy": False, "host": h, "venv_version": "3.3.0", "runner_count": 0, "runners": [], "issues": []}, env={}, home=home)
-            chk_mismatch, _ = doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"ok": True, "host": h, "venv_version": "3.3.0", "runner_count": 0, "runners": [{"name": "r1", "venv_version": "3.3.0"}]}, env={}, home=home)
-            chk_bool, _ = doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"ok": True, "host": h, "venv_version": None, "runner_count": False, "runners": []}, env={}, home=home)
-            chk_no_ok, _ = doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"host": h, "venv_version": "3.3.0", "runner_count": 0, "runners": []}, env={}, home=home)
-            chk_no_list, _ = doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"ok": True, "host": h, "venv_version": "3.3.0", "runner_count": 0}, env={}, home=home)
-            chk_no_cnt, _ = doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"ok": True, "host": h, "venv_version": "3.3.0", "runners": []}, env={}, home=home)
-            chk_bad_sc, _ = doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"ok": True, "host": h, "venv_version": "3.3.0", "runner_count": 0, "runners": [], "session_create_plists": "bad"}, env={}, home=home)
-            chk_sc_hit, _ = doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"ok": True, "host": h, "venv_version": "3.3.0", "runner_count": 0, "runners": [], "session_create_plists": ["/a.plist"], "issues": []}, env={}, home=home)
-            chk_contra, _ = doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"ok": True, "healthy": True, "host": h, "venv_version": "3.3.0", "runner_count": 0, "runners": [], "issues": ["runner venv version (3.3.0) differs from CLI version (3.2.0)"]}, env={}, home=home)
-            chk_bad_iss, _ = doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"ok": True, "host": h, "venv_version": "3.3.0", "runner_count": 0, "runners": [], "issues": 123}, env={}, home=home)
+            bad_payloads = (
+                lambda h: base_zero(h, action="sync-env"),
+                lambda h: {k: v for k, v in base_zero(h).items() if k != "action"},
+                lambda _h: base_zero("other.local"),
+                lambda h: base_zero(h, schema_version="other.v1"),
+                lambda h: base_zero(h, ok=False, error="ssh failed"),
+                lambda h: base_zero(h, healthy=False, issues=["cannot read LaunchAgent plist: permission denied"]),
+                lambda h: base_zero(h, healthy=False, issues=[]),
+                lambda h: base_zero(h, runners=[{"name": "r1", "venv_version": "3.3.0"}]),
+                lambda h: base_zero(h, runner_count=False),
+                lambda h: {k: v for k, v in base_zero(h).items() if k != "ok"},
+                lambda h: {k: v for k, v in base_zero(h).items() if k != "runners"},
+                lambda h: {k: v for k, v in base_zero(h).items() if k != "runner_count"},
+                lambda h: {k: v for k, v in base_zero(h).items() if k != "issues"},
+                lambda h: {k: v for k, v in base_zero(h).items() if k != "session_create_plists"},
+                lambda h: {k: v for k, v in base_zero(h).items() if k != "healthy"},
+                lambda h: base_zero(h, session_create_plists="bad"),
+                lambda h: base_zero(h, session_create_plists=["/a.plist"]),
+                lambda h: base_zero(h, healthy=True, issues=["runner venv version (3.3.0) differs from CLI version (3.2.0)"]),
+                lambda h: base_zero(h, issues=123),
+            )
+            bad_results = [doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t, fn=fn: fn(h), env={}, home=home)[0].status for fn in bad_payloads]
             sd_home = home / "bad-sd-home"
             (sd_home / ".config/systemd/user").mkdir(parents=True)
             (sd_home / ".config/systemd/user/actions.runner.bad.service").write_bytes(b"\xff\xfe[Service]\n")
@@ -1462,7 +1469,7 @@ class DoctorFleetTests(unittest.TestCase):
             real_stat = os.stat
             with patch.object(doctor_fleet.runners.os, "stat", lambda p, *a, **kw: (_ for _ in ()).throw(PermissionError("denied")) if str(p).startswith(str(unr_child) + os.sep) else real_stat(p, *a, **kw)):
                 chk_unr_child, _ = doctor_fleet._probe_runners("local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=None, env={"HOME": str(unr_home)}, home=unr_home)
-            self.assertEqual((chk_wrong_act.status, chk_no_act.status, chk_wrong_host.status, chk_wrong_schema.status, chk_err.status, chk_disc.status, chk_unh.status, chk_mismatch.status, chk_bool.status, chk_no_ok.status, chk_no_list.status, chk_no_cnt.status, chk_bad_sc.status, chk_sc_hit.status, chk_contra.status, chk_bad_iss.status, chk_bad_sd.status, chk_sys_sd.status, chk_sys_link.status, chk_empty_pl.status, chk_file_root.status, chk_link_root.status, chk_unr_child.status), (STATUS_FAIL,) * 23)
+            self.assertEqual((*bad_results, chk_bad_sd.status, chk_sys_sd.status, chk_sys_link.status, chk_empty_pl.status, chk_file_root.status, chk_link_root.status, chk_unr_child.status), (STATUS_FAIL,) * (len(bad_payloads) + 7))
             # Remote worker_host-only config skips OAuth expiry instead of reading local runner-shared.env, even when --skip-worker is passed.
             oauth_rem = doctor_fleet._check_claude_oauth_expiry(worker_host="mac-mini.local", env={"CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT": "2020-01-01"}, home=home)
             self.assertEqual((oauth_rem.status, oauth_rem.detail["host"]), (STATUS_SKIP, "mac-mini.local"))

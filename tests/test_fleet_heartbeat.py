@@ -297,6 +297,10 @@ class FleetHeartbeatTests(unittest.TestCase):
                 fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_config=cfg_a, providers="claude", fleet_doctor_fn=ok_b, now_fn=lambda: T0 + timedelta(hours=7), env={})
             with self.assertRaisesRegex(ValueError, "--providers requires active legacy self-hosted runners"):
                 fleet_heartbeat.run_fleet_heartbeat(state_file=z_state, runners_host="legacy.local", providers="codex", fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_SKIP, "skipped (0 legacy Actions runners registered on legacy.local)", detail={"host": "legacy.local", "runner_count": 0})), now_fn=lambda: T0 + timedelta(hours=2), env={})
+            pl = plistlib.loads(fleet_heartbeat.render_launchd_plist(program=["/usr/local/bin/code-mower"], env={"CODE_MOWER_FLEET_WORKER_HOST": "worker-a.local"}, home=Path(tmp)).encode("utf-8"))
+            self.assertEqual(pl["EnvironmentVariables"]["CODE_MOWER_FLEET_WORKER_HOST"], "worker-a.local")
+            with self.assertRaises(runners.RunnerError):
+                fleet_heartbeat.render_launchd_plist(program=["/usr/local/bin/code-mower"], env={"CODE_MOWER_FLEET_WORKER_HOST": "-bad-host"}, home=Path(tmp))
 
 
 if __name__ == "__main__":
