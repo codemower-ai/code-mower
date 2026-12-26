@@ -1402,6 +1402,12 @@ class DoctorFleetTests(unittest.TestCase):
                 self.assertTrue(mock_doc.call_args.kwargs["skip_worker"])
             smoke_skip = [c for c in doctor_fleet._check_worker_fleet(worker_pool={"online_workers": 1, "versions": ["3.3.0"]}, worker_enabled=False, runners_host=None, target_ver="3.3.0", timeout=5.0, offline=False, skip_smoke=False, worker_status_fn=None, worker_smoke_fn=None, env={"HOME": str(home)}, home=home) if c.name == "fleet.worker_smoke"][0]
             self.assertEqual(smoke_skip.message, "skipped (no local worker.env or --worker-host configured)")
+            # Invalid fleet.json must not fall through to local worker plist or local runner-shared.env probes.
+            (home / worker_service.DEFAULT_PLIST_REL).parent.mkdir(parents=True, exist_ok=True)
+            (home / worker_service.DEFAULT_PLIST_REL).write_text("<plist/>", encoding="utf-8")
+            (cfg_dir / "fleet.json").write_text(json.dumps({"repos": [], "worker_host": "bad host!"}), encoding="utf-8")
+            cm_bad_cfg = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=[], target_version="3.3.0", gh_api=lambda *_a, **_k: (None, 404, None), rules_check_fn=_OK_RULES, worker_status_fn=lambda *_a: self.fail("must not probe local worker on invalid fleet.json"), worker_smoke_fn=lambda *_a: self.fail("must not smoke local worker on invalid fleet.json"), env={"HOME": str(home)}, home=home))
+            self.assertEqual((cm_bad_cfg["fleet.config"].status, cm_bad_cfg["fleet.worker_online"].status, cm_bad_cfg["fleet.claude_oauth_expiry"].status), (STATUS_FAIL, STATUS_SKIP, STATUS_SKIP))
 
 if __name__ == "__main__":
     unittest.main()

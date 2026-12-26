@@ -1877,11 +1877,15 @@ def run_fleet_doctor(*, fleet_repos: Sequence[str] | str | None = None, fleet_co
             owner_types = {res["repo"].split("/", 1)[0].lower(): str(res.get("owner_type") or "") for res in repo_results if "/" in res["repo"] and res.get("owner_type")}
             gate_checks.append(_check_cloud_gate_app_permissions(eff_gh, app_slug=eff_app_slug, profile=readyz_profile, repos=repos, timeout=timeout, gh_host=gh_host, owner_types=owner_types))
         worker_checks = (
-            [DoctorCheck("fleet.worker_online", STATUS_SKIP, "skipped (--skip-worker)"), DoctorCheck("fleet.worker_version", STATUS_SKIP, "skipped (--skip-worker)")]
-            if skip_worker
+            [DoctorCheck("fleet.worker_online", STATUS_SKIP, "skipped (--skip-worker)" if skip_worker else "skipped (invalid fleet.json)"), DoctorCheck("fleet.worker_version", STATUS_SKIP, "skipped (--skip-worker)" if skip_worker else "skipped (invalid fleet.json)")]
+            if (skip_worker or (cfg_err is not None and explicit_worker is None))
             else _check_worker_fleet(worker_pool=readyz_worker_pool, worker_enabled=bool(cfg.get("worker_enabled") is True), runners_host=eff_worker_host, explicit_worker_host=(explicit_worker is not None), target_ver=target_ver, timeout=timeout, offline=offline, skip_smoke=skip_smoke, worker_status_fn=worker_status_fn, worker_smoke_fn=worker_smoke_fn, env=eff_env, home=home)
         )
-        oauth_chk = _check_claude_oauth_expiry(runners_status=runners_payload, runners_host=eff_runners, worker_host=(explicit_worker or eff_runners), offline=offline, env=eff_env, home=home)
+        oauth_chk = (
+            DoctorCheck("fleet.claude_oauth_expiry", STATUS_SKIP, "skipped local OAuth expiry check (invalid fleet.json)", detail={"source": None})
+            if (cfg_err is not None and eff_runners is None and explicit_worker is None)
+            else _check_claude_oauth_expiry(runners_status=runners_payload, runners_host=eff_runners, worker_host=(explicit_worker or eff_runners), offline=offline, env=eff_env, home=home)
+        )
         checks.extend(([DoctorCheck("fleet.repos", STATUS_SKIP, f"skipped {len(repos)} repo check(s) in --offline mode")] if (offline and repos) else ([DoctorCheck("fleet.repos", STATUS_WARN, "no fleet repos configured", remediation="Pass --fleet-repos owner/repo,owner/other-repo or configure fleet.json.")] if (not repos and cfg_err is None) else [])) + [c for res in repo_results for c in res["checks"]] + _evaluate_fleet_vars(repo_results) + [rules_fut.result(), runners_chk, oauth_chk, *gate_checks, *worker_checks])
     return FleetReport(target_ver, target_sha, tuple(repos), tuple(checks), int((time.monotonic() - started) * 1000))
 def render_fleet_text(report: FleetReport) -> str:

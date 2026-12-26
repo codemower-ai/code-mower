@@ -322,6 +322,12 @@ class FleetHeartbeatTests(unittest.TestCase):
                 posted_env: list[tuple[str, int, str]] = []
                 r_env = fleet_heartbeat.run_fleet_heartbeat(state_file=Path(tmp) / f"bad-env-{idx}.json", fleet_repos=[], github_issue="owner/repo#8", apply=True, fleet_doctor_fn=real_doc, runners_smoke_fn=(None if "CODE_MOWER_FLEET_RUNNERS_HOST" in env_bad else (lambda **_k: self.fail("must not run local smoke"))), notify_issue_fn=lambda r, n, b, _p=posted_env, **_k: _p.append((r, n, b)) or None, now_fn=lambda: T0, env=env_bad, home=Path(tmp))
                 self.assertEqual((r_env["status"], r_env["transition"], len(posted_env), exp_checks <= set(r_env["failing_checks"])), ("fail", "degraded", 1, True))
+            # Worker-only skip_smoke=True broader run must not hide an earlier worker_smoke failure until full smoke passes.
+            s_ws, w_env = Path(tmp) / "ws.json", {"CODE_MOWER_FLEET_WORKER_HOST": "mac-mini.local"}
+            fleet_heartbeat.run_fleet_heartbeat(state_file=s_ws, fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.worker_smoke", STATUS_FAIL, "bad"), repos=("owner/repo",)), now_fn=lambda: T0 - timedelta(hours=2), env=w_env)
+            fleet_heartbeat.run_fleet_heartbeat(state_file=s_ws, skip_smoke=True, fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.worker_online", STATUS_PASS, "ok"), repos=("owner/repo", "owner/other")), now_fn=lambda: T0 - timedelta(hours=1), env=w_env)
+            r_ws_rec = fleet_heartbeat.run_fleet_heartbeat(state_file=s_ws, fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.worker_online", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_smoke", STATUS_PASS, "ok"), repos=("owner/repo", "owner/other")), now_fn=lambda: T0, env=w_env)
+            self.assertEqual((r_ws_rec["transition"], r_ws_rec["should_notify"]), ("recovered", True))
 
 
 if __name__ == "__main__":
