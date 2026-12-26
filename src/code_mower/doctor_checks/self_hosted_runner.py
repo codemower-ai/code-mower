@@ -248,6 +248,10 @@ def _missing_cli_probe(command: str, provider: str, lane_id: str) -> DoctorCheck
     )
 
 
+_RUNNER_NETWORK_ENV_ALLOWLIST = frozenset({
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+})
 _RUNNER_AUTH_PROBE_ENV_ALLOWLIST: Mapping[str, frozenset[str]] = {
     "codex": frozenset({"OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PROJECT"}),
     "claude": frozenset({"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT", "ANTHROPIC_API_KEY"}),
@@ -276,7 +280,9 @@ def _resolve_trusted_runner_cli(
     if trusted_lane is None:
         raise ValueError(f"unsupported runner CLI auth probe provider: {provider}")
     child_env = minimal_probe_env(
-        root, environ=environ, extra_allowlist=_RUNNER_AUTH_PROBE_ENV_ALLOWLIST.get(provider, ()),
+        root,
+        environ=environ,
+        extra_allowlist=_RUNNER_NETWORK_ENV_ALLOWLIST | _RUNNER_AUTH_PROBE_ENV_ALLOWLIST.get(provider, frozenset()),
     )
     resolved_pair = next(
         (

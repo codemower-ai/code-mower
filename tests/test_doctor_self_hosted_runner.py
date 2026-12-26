@@ -304,6 +304,8 @@ class SelfHostedRunnerDoctorTests(unittest.TestCase):
                     "DISPATCH_TOKEN": "fake-dispatch-value",
                     "OPENAI_API_KEY": "fake-openai-value",
                     "CLAUDE_CODE_OAUTH_TOKEN": "fake-oauth-value",
+                    "HTTPS_PROXY": "http://proxy.internal:8080",
+                    "SSL_CERT_FILE": "/etc/ssl/custom-ca.pem",
                 },
                 repo_root=repo_dir,
             )
@@ -312,6 +314,7 @@ class SelfHostedRunnerDoctorTests(unittest.TestCase):
         (codex_cmd, codex_env, codex_cwd), (claude_cmd, claude_env, claude_cwd) = observed
         self.assertEqual((Path(codex_cmd[0]).name, codex_cmd[1]), ("codex", "exec"))
         self.assertEqual(codex_env.get("OPENAI_API_KEY"), "fake-openai-value")
+        self.assertEqual((codex_env.get("HTTPS_PROXY"), codex_env.get("SSL_CERT_FILE")), ("http://proxy.internal:8080", "/etc/ssl/custom-ca.pem"))
         self.assertFalse({"GITHUB_TOKEN", "DISPATCH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"} & set(codex_env))
         self.assertEqual(Path(claude_cmd[0]).name, "claude")
         self.assertIn("--no-session-persistence", claude_cmd)
@@ -319,6 +322,7 @@ class SelfHostedRunnerDoctorTests(unittest.TestCase):
         self.assertTrue(codex_cwd and claude_cwd and repo_dir.name not in codex_cwd and repo_dir.name not in claude_cwd)
         self.assertNotIn("-c", claude_cmd)
         self.assertEqual(claude_env.get("CLAUDE_CODE_OAUTH_TOKEN"), "fake-oauth-value")
+        self.assertEqual((claude_env.get("HTTPS_PROXY"), claude_env.get("SSL_CERT_FILE")), ("http://proxy.internal:8080", "/etc/ssl/custom-ca.pem"))
         self.assertFalse({"GITHUB_TOKEN", "DISPATCH_TOKEN", "OPENAI_API_KEY"} & set(claude_env))
         rendered = json.dumps([check.as_dict() for check in checks])
         for secret in ("fake-gh-value", "fake-dispatch-value", "fake-openai-value", "fake-oauth-value"):
