@@ -203,14 +203,33 @@ def preflight_worker_host(
 
         eff_http = _bounded_get if (check_control_plane and deadline is not None) else (_no_proxy_http_get if (check_control_plane and norm_cp_url.lower().startswith("http://")) else None)
         # Always pass env_file=None so run_worker_service_status validates the worker's actual plist env & credentials.
-        eff_w_status = worker_status_fn or (
-            lambda **kw: worker_service.run_worker_service_status(
-                host=kw["host"], env_file=None, check_control_plane=check_control_plane,
-                control_plane_url=(norm_cp_url if check_control_plane else None),
-                skip_readyz=(skip_readyz and check_control_plane),
-                http_get=eff_http, run=runner, env=safe_env, home=home,
-            )
-        )
+        def _default_w_status(**kw: Any) -> dict[str, Any]:
+            try:
+                return worker_service.run_worker_service_status(
+                    host=kw["host"], env_file=None, check_control_plane=check_control_plane,
+                    control_plane_url=(norm_cp_url if check_control_plane else None),
+                    skip_readyz=(skip_readyz and check_control_plane),
+                    http_get=eff_http, run=runner, env=safe_env, home=home,
+                )
+            except worker_service.WorkerServiceError as exc:
+                # Backward-compatible fallback when upgrading an older remote worker CLI that predates --skip-readyz.
+                if not (ssh_host is not None and check_control_plane and skip_readyz and "unrecognized arguments" in str(exc) and "--skip-readyz" in str(exc)):
+                    raise
+                rem = worker_service.run_worker_service_status(host=kw["host"], env_file=None, check_control_plane=False, run=runner, env=safe_env, home=home)
+                if not isinstance(rem, Mapping) or rem.get("ok") is not True or rem.get("healthy") is not True or rem.get("running") is not True or rem.get("control_plane_auth_ready") is not True or rem.get("control_plane_url_conflict"):
+                    return dict(rem) if isinstance(rem, Mapping) else {"ok": False}
+                if _validate_cp_url(str(rem.get("control_plane_url") or ""), ssh_host=ssh_host, allow_insecure_localhost=allow_insecure_localhost) != norm_cp_url:
+                    return dict(rem)
+                rem_wid = rem["worker_id"].strip() if isinstance(rem.get("worker_id"), str) and rem["worker_id"].strip() else None
+                rem_pid = rem.get("pid")
+                inferred_pid = rem_pid if (rem.get("worker_id_pinned") is not True and type(rem_pid) is int and rem_pid > 0) else None
+                cp = worker_service.verify_control_plane_pairing(norm_cp_url, token=token, check_auth=True, allow_insecure_localhost=eff_allow_loc, http_get=eff_http, worker_id=rem_wid, inferred_pid=inferred_pid, skip_readyz=True)
+                ws = cp.get("worker_status") if isinstance(cp.get("worker_status"), Mapping) else None
+                reg = ws["registered_worker_id"].strip() if (isinstance(ws, Mapping) and isinstance(ws.get("registered_worker_id"), str) and ws["registered_worker_id"].strip()) else None
+                cp_err = (cp["livez"].get("detail") if isinstance(cp.get("livez"), Mapping) and not cp["livez"].get("ok") else None) or (ws.get("detail") if isinstance(ws, Mapping) and not ws.get("ok") else None) or (None if cp.get("ok") else "control-plane check failed")
+                return {**rem, "ok": bool(cp.get("ok")), "worker_id": reg or rem_wid, **({"registered_worker_id": reg} if reg else {}), "control_plane_checked": True, "control_plane_ok": bool(cp.get("ok")), "control_plane": cp, **({"control_plane_error": cp_err} if cp_err else {})}
+
+        eff_w_status = worker_status_fn or _default_w_status
         if deadline is not None and float(monotonic()) >= deadline:
             return None, "worker_status: deadline exceeded before host preflight"
         st_host = eff_w_status(host=ssh_host)
@@ -239,13 +258,19 @@ def preflight_worker_host(
             cp_ws = cp_rep.get("worker_status") if isinstance(cp_rep, Mapping) else None
             if not isinstance(cp_rep, Mapping) or cp_rep.get("ok") is not True or not isinstance(cp_ws, Mapping) or cp_ws.get("ok") is not True or cp_ws.get("worker_online") is not True:
                 return None, "worker host control-plane check did not confirm worker is registered online"
-            cp_rz = cp_rep.get("readyz")
-            if isinstance(cp_rz, Mapping) and cp_rz.get("status") == "skipped":
-                if not skip_readyz:
-                    return None, "worker host skipped /readyz verification without --skip-cloud-gate"
-                cp_lz = cp_rep.get("livez")
-                if not isinstance(cp_lz, Mapping) or cp_lz.get("ok") is not True:
-                    return None, "worker host skipped /readyz without verifying /livez"
+            cp_rz, cp_lz = cp_rep.get("readyz"), cp_rep.get("livez")
+            if "readyz" in cp_rep:
+                if not isinstance(cp_rz, Mapping):
+                    return None, "worker host control-plane check reported invalid /readyz payload"
+                if cp_rz.get("status") == "skipped":
+                    if not skip_readyz:
+                        return None, "worker host skipped /readyz verification without --skip-cloud-gate"
+                    if not isinstance(cp_lz, Mapping) or cp_lz.get("ok") is not True or cp_lz.get("status") != "ok":
+                        return None, "worker host skipped /readyz without verifying /livez"
+                elif cp_rz.get("ok") is not True or cp_rz.get("status") != "ok":
+                    return None, "worker host /readyz health check failed"
+            if "livez" in cp_rep and (not isinstance(cp_lz, Mapping) or cp_lz.get("ok") is not True or cp_lz.get("status") != "ok"):
+                return None, "worker host /livez health check failed"
         host_cp = _validate_cp_url(str(st_host.get("control_plane_url") or ""), ssh_host=ssh_host, allow_insecure_localhost=allow_insecure_localhost)
         if host_cp != norm_cp_url:
             return None, f"control-plane mismatch: drain target {norm_cp_url} != worker host {host_cp}"
@@ -253,7 +278,15 @@ def preflight_worker_host(
         host_reg = st_host.get("registered_worker_id")
         if cp_reg is not None and host_reg is not None and cp_reg != host_reg:
             return None, "worker host reported conflicting registered_worker_id values"
-        raw_wid = host_reg if host_reg is not None else (cp_reg if cp_reg is not None else st_host.get("worker_id"))
+        reg_wid = host_reg if host_reg is not None else cp_reg
+        host_wid = st_host.get("worker_id")
+        if reg_wid is not None and host_wid is not None and reg_wid != host_wid:
+            if st_host.get("worker_id_pinned") is True:
+                return None, "worker host registered_worker_id disagrees with pinned worker_id"
+            hp, rp, spid = worker_service._parse_worker_pid_suffix(host_wid), worker_service._parse_worker_pid_suffix(reg_wid), st_host.get("pid")
+            if hp is None or rp is None or type(spid) is not int or spid <= 0 or hp[1] != spid or rp[1] != spid:
+                return None, "worker host registered_worker_id disagrees with worker_id"
+        raw_wid = reg_wid if reg_wid is not None else host_wid
         old_wid = worker_drain._validate_worker_id(raw_wid.strip() if isinstance(raw_wid, str) else raw_wid)
         if old_wid == worker_drain.GLOBAL_DRAIN_TARGET:
             return None, "worker host status reported invalid wildcard worker_id '*'"
@@ -537,10 +570,14 @@ def _wait_draining_worker_ready(
                     max_old_seen = max(max_old_seen, o_seen)
                     min_seen = max(min_seen, o_seen)
                 old_offline = (new_wid == old_wid) or (old_row is not None and _is_confirmed_offline(old_row) and (o_seen := _finite_float(old_row.get("last_seen_at"))) is not None and o_seen >= max_old_seen)
-                target_row = next((w for w in all_rows if w.get("worker_id") == new_wid), None)
+                exact_rows = [w for w in all_rows if w.get("worker_id") == new_wid]
+                target_row = next((w for w in exact_rows if _is_online_row(w)), None)
                 resolved_wid: str | None = new_wid if target_row is not None else None
                 if target_row is None and new_wid != old_wid and type(inferred_new_pid) is int and inferred_new_pid > 0:
-                    fb_row, fb_wid, _ = worker_service._match_online_worker(all_rows, new_wid, inferred_pid=inferred_new_pid)
+                    old_parsed = worker_service._parse_worker_pid_suffix(old_wid)
+                    new_parsed = worker_service._parse_worker_pid_suffix(new_wid)
+                    host_hints = tuple(p[0] for p in (new_parsed, old_parsed) if p is not None)
+                    fb_row, fb_wid, _ = worker_service._match_online_worker(all_rows, new_wid, inferred_pid=inferred_new_pid, local_hosts=host_hints, allow_macos_bonjour_fallback=False)
                     if fb_row is not None and fb_wid is not None and fb_wid != old_wid and fb_wid not in pre_online_set:
                         if fb_wid in pre_upgrade_seen:
                             if (fb_base := _finite_float(pre_upgrade_seen[fb_wid])) is None:

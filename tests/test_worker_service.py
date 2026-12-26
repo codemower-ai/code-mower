@@ -640,7 +640,11 @@ class WorkerServiceTests(unittest.TestCase):
             cp_m_mismatch = worker_service.verify_control_plane_pairing(url, token="x" * 20, check_auth=True, worker_id="Mac-48219", inferred_pid=48219, local_host="Mac", http_get=lambda u, _h, _t: (200, rz_ok if u.endswith("/readyz") else ws_multi_match, None))
             cp_dup = worker_service.verify_control_plane_pairing(url, token="x" * 20, check_auth=True, worker_id="MacStudio-48219", inferred_pid=48219, local_host="MacStudio", http_get=lambda u, _h, _t: (200, rz_ok if u.endswith("/readyz") else ws_multi_dup_pid, None))
             cp_pinned = worker_service.verify_control_plane_pairing(url, token="x" * 20, check_auth=True, worker_id="Mac-48219", inferred_pid=None, local_host="Mac", http_get=lambda u, _h, _t: (200, rz_ok if u.endswith("/readyz") else ws_shift, None))
-            self.assertEqual((cp_mm["worker_status"]["worker_online"], cp_mm["worker_status"]["registered_worker_id"], cp_m_mismatch["worker_status"]["worker_online"], cp_dup["worker_status"]["worker_online"], cp_pinned["worker_status"]["worker_online"]), (True, "MacStudio.local-48219", False, False, False))
+            # Unrelated non-generic host and distinct FQDNs with matching shortnames must fail closed even on single-host pairing.
+            ws_fqdn = json.dumps({"schema": "code_mower.workerStatus.v1", "workers": [{"worker_id": "worker1.prod.example.com-48219", "host": "worker1.prod.example.com", "version": "3.3.0", "stale": False, "status": "online"}], "queue": {}}).encode()
+            cp_unrel = worker_service.verify_control_plane_pairing(url, token="x" * 20, check_auth=True, worker_id="host-a-48219", inferred_pid=48219, local_host="host-a", http_get=lambda u, _h, _t: (200, rz_ok if u.endswith("/readyz") else ws_shift, None))
+            cp_fqdn_diff = worker_service.verify_control_plane_pairing(url, token="x" * 20, check_auth=True, worker_id="worker1.staging.example.com-48219", inferred_pid=48219, local_host="worker1.staging.example.com", http_get=lambda u, _h, _t: (200, rz_ok if u.endswith("/readyz") else ws_fqdn, None))
+            self.assertEqual((cp_mm["worker_status"]["worker_online"], cp_mm["worker_status"]["registered_worker_id"], cp_m_mismatch["worker_status"]["worker_online"], cp_dup["worker_status"]["worker_online"], cp_pinned["worker_status"]["worker_online"], cp_unrel["worker_status"]["worker_online"], cp_fqdn_diff["worker_status"]["worker_online"]), (True, "MacStudio.local-48219", False, False, False, False, False))
             # 3. --skip-readyz checks /livez + /worker/status without calling /readyz, and fails closed on halted/non-200/malformed /livez or 401 /worker/status.
             seen_urls: list[str] = []
             def skip_rz_http(u: str, _h: dict[str, str], _t: float) -> tuple[int, bytes, str | None]:
@@ -660,9 +664,10 @@ class WorkerServiceTests(unittest.TestCase):
             ssh_cmds: list[list[str]] = []
             def fake_ssh(a: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
                 ssh_cmds.append(list(a))
-                return subprocess.CompletedProcess(a, 0, json.dumps({"action": "service.status", "ok": True, "healthy": True}), "")
+                return subprocess.CompletedProcess(a, 0, json.dumps({"action": "service.status", "ok": True, "healthy": True, "control_plane": {"ok": True, "readyz": {"ok": None, "status": "skipped"}, "livez": {"ok": True, "status": "ok"}, "worker_status": {"ok": True}}}), "")
             worker_service.run_worker_service_status(host="ops@mac.local", check_control_plane=True, skip_readyz=True, control_plane_url=url, run=fake_ssh)
             worker_service.run_worker_service_status(host="ops@mac.local", check_control_plane=False, skip_readyz=True, run=fake_ssh)
+            self.assertRaisesRegex(worker_service.WorkerServiceError, "missing valid control-plane health verification", worker_service.run_worker_service_status, host="ops@mac.local", check_control_plane=True, skip_readyz=False, control_plane_url=url, run=fake_ssh)
             self.assertEqual((any("--skip-readyz" in tok for tok in ssh_cmds[0]), any("--skip-readyz" in tok for tok in ssh_cmds[1])), (True, False))
             with mock.patch.object(worker_service, "_default_http_get", side_effect=skip_rz_http), redirect_stdout(out := io.StringIO()):
                 rc = cli.main(["worker", "service", "status", "--check-control-plane", "--skip-readyz", "--control-plane-url", url, "--env-file", str(env_path), "--plist-path", str(pl_path), "--no-launchctl", "--json"])

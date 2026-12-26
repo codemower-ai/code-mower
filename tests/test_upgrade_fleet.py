@@ -405,10 +405,45 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             self.assertEqual((ok_wid, ok_err, fail_wid, fail_err is not None, seen_skip_flags), ("MacStudio.local-48219", None, None, True, [True, False]))
             _, unauth_skip_err = worker_upgrade.preflight_worker_host(
                 ssh_host="mac-mini.local", cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.4.0", skip_readyz=False,
-                worker_status_fn=lambda **_kw: {"ok": True, "healthy": True, "running": True, "version": "3.3.0", "worker_id": "MacStudio.local-48219", "control_plane_url": GATE_URL, "control_plane_auth_ready": True, "control_plane_checked": True, "control_plane_ok": True, "control_plane": {"ok": True, "readyz": {"ok": True, "status": "skipped"}, "livez": {"ok": True}, "worker_status": {"ok": True, "worker_online": True, "registered_worker_id": "MacStudio.local-48219"}}},
+                worker_status_fn=lambda **_kw: {"ok": True, "healthy": True, "running": True, "version": "3.3.0", "worker_id": "MacStudio.local-48219", "control_plane_url": GATE_URL, "control_plane_auth_ready": True, "control_plane_checked": True, "control_plane_ok": True, "control_plane": {"ok": True, "readyz": {"ok": None, "status": "skipped"}, "livez": {"ok": True, "status": "ok"}, "worker_status": {"ok": True, "worker_online": True, "registered_worker_id": "MacStudio.local-48219"}}},
                 status_fn=lambda *_a, **_kw: _wsnap([_wrow("MacStudio.local-48219", "3.3.0", 95.0)]), env=bound_env, home=home,
             )
-            self.assertIn("skipped /readyz", str(unauth_skip_err))
+            _, bad_rz_err = worker_upgrade.preflight_worker_host(
+                ssh_host="mac-mini.local", cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.4.0", skip_readyz=False,
+                worker_status_fn=lambda **_kw: {"ok": True, "healthy": True, "running": True, "version": "3.3.0", "worker_id": "MacStudio.local-48219", "control_plane_url": GATE_URL, "control_plane_auth_ready": True, "control_plane_checked": True, "control_plane_ok": True, "control_plane": {"ok": True, "readyz": {"ok": False, "status": "unhealthy"}, "worker_status": {"ok": True, "worker_online": True}}},
+                status_fn=lambda *_a, **_kw: _wsnap([_wrow("MacStudio.local-48219", "3.3.0", 95.0)]), env=bound_env, home=home,
+            )
+            _, pin_ovr_err = worker_upgrade.preflight_worker_host(
+                ssh_host="mac-mini.local", cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.4.0", skip_readyz=True,
+                worker_status_fn=lambda **_kw: {"ok": True, "healthy": True, "running": True, "version": "3.3.0", "worker_id": "pinned-1", "worker_id_pinned": True, "registered_worker_id": "other-2", "control_plane_url": GATE_URL, "control_plane_auth_ready": True, "control_plane_checked": True, "control_plane_ok": True, "control_plane": {"ok": True, "readyz": {"ok": None, "status": "skipped"}, "livez": {"ok": True, "status": "ok"}, "worker_status": {"ok": True, "worker_online": True, "registered_worker_id": "other-2"}}},
+                status_fn=lambda *_a, **_kw: _wsnap([_wrow("other-2", "3.3.0", 95.0)]), env=bound_env, home=home,
+            )
+            self.assertEqual(("skipped /readyz" in str(unauth_skip_err), "/readyz health check failed" in str(bad_rz_err), "pinned worker_id" in str(pin_ovr_err)), (True, True, True))
+            # Legacy remote worker CLI rejecting --skip-readyz falls back to remote service status + local /livez & /worker/status pairing check.
+            legacy_calls: list[bool] = []
+            def legacy_status(**kw: Any) -> dict[str, Any]:
+                legacy_calls.append(bool(kw.get("skip_readyz")))
+                if kw.get("skip_readyz"):
+                    raise worker_service.WorkerServiceError("SSH command failed: code-mower worker service status: error: unrecognized arguments: --skip-readyz")
+                return {"ok": True, "healthy": True, "running": True, "version": "3.3.0", "pid": 48219, "worker_id": "Mac-48219", "control_plane_url": GATE_URL, "control_plane_auth_ready": True}
+            with mock.patch.object(worker_service, "run_worker_service_status", side_effect=legacy_status), mock.patch.object(worker_service, "_default_http_get", side_effect=lambda u, _h, _t: (200, lz_ok, None) if u.endswith("/livez") else (200, json.dumps({"schema": "code_mower.workerStatus.v1", "workers": [{"worker_id": "MacStudio.local-48219", "host": "MacStudio.local", "version": "3.3.0", "last_seen_at": 95.0, "active_jobs": 0, "stale": False, "status": "online"}], "queue": {}}).encode(), None)):
+                leg_wid, leg_err = worker_upgrade.preflight_worker_host(ssh_host="mac-mini.local", cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.4.0", skip_readyz=True, status_fn=lambda *_a, **_kw: _wsnap([_wrow("MacStudio.local-48219", "3.3.0", 95.0)]), env=bound_env, home=home)
+            self.assertEqual((leg_wid, leg_err, legacy_calls), ("MacStudio.local-48219", None, [True, False]))
+            # Post-restart reconciliation: ignores unrelated host with same PID (fail closed), and reconciles past stale exact ID.
+            d_mk_t = [{"worker_id": "*", "reason": "up", "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": DRAIN_ID}]
+            d_resp_t = {"worker_id": "*", "reason": "up", "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": DRAIN_ID}
+            t_clk, t_p = [0.0], [0]
+            _, _, unrel_err, _, _ = worker_upgrade._wait_draining_worker_ready(
+                lambda *_a, **_kw: _wsnap([{**_wrow("host-a.local-48219", "3.3.0", 100.0, draining=True), "stale": True, "status": "stale"}, {**_wrow("host-b-51234", "3.4.0", 120.0 + t_clk[0], draining=True), "host": "host-b"}], draining=d_mk_t, g=True),
+                GATE_URL, SECRET_TOKEN, wid="*", old_wid="host-a.local-48219", new_wid="host-a-51234", target_version="3.4.0", drain_resp=d_resp_t, pre_upgrade_seen={"host-a.local-48219": 100.0}, pre_upgrade_online={"host-a.local-48219"}, inferred_new_pid=51234, allow_insecure_localhost=False, deadline=5.0, sleep=lambda s: t_clk.__setitem__(0, t_clk[0] + s), monotonic=lambda: t_clk[0],
+            )
+            stale_resolved: list[str] = []
+            t_clk[0] = 0.0
+            s_seen, _, stale_rec_err, _, _ = worker_upgrade._wait_draining_worker_ready(
+                lambda *_a, **_kw: (t_p.__setitem__(0, t_p[0] + 1), _wsnap([{**_wrow("MacStudio.local-48219", "3.3.0", 100.0, draining=True), "stale": True, "status": "stale"}, {**_wrow("MacStudio.local-51234", "3.2.0", 10.0, draining=True), "stale": True, "status": "stale"}, {**_wrow("MacStudio-51234", "3.4.0", 120.0 + t_p[0] * 2.0, draining=True), "host": "MacStudio.local"}], draining=d_mk_t, g=True))[1],
+                GATE_URL, SECRET_TOKEN, wid="*", old_wid="MacStudio.local-48219", new_wid="MacStudio.local-51234", target_version="3.4.0", drain_resp=d_resp_t, pre_upgrade_seen={"MacStudio.local-48219": 100.0}, pre_upgrade_online={"MacStudio.local-48219"}, inferred_new_pid=51234, on_resolved_wid=stale_resolved.append, allow_insecure_localhost=False, deadline=20.0, sleep=lambda s: t_clk.__setitem__(0, t_clk[0] + s), monotonic=lambda: t_clk[0],
+            )
+            self.assertEqual((unrel_err is not None, s_seen is not None, stale_rec_err, stale_resolved), (True, True, None, ["MacStudio-51234"]))
 
             # 2. Full `upgrade --fleet --skip-cloud-gate`: /readyz=503 degraded, /livez=200 ok, pre-upgrade Bonjour shift ("Mac-48219" -> "MacStudio.local-48219"), and post-restart cross-version .local strip ("MacStudio.local-51234" -> "MacStudio-51234") converges cleanly.
             def _status(*_a: Any, **_kw: Any) -> dict[str, Any]:
