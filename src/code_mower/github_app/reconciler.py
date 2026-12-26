@@ -194,6 +194,53 @@ def _is_internal_code_mower_check(
     if _THIN_GATE_WORKFLOW_RE.fullmatch(wf_lower) is not None or _PR_OPS_CHECK_RE.fullmatch(lowered) is not None:
         return False
     return _INTERNAL_HOUSEKEEPING_WORKFLOW_RE.fullmatch(wf_lower) is not None
+
+
+_NON_TERMINAL_CI_WEBHOOK_ACTIONS: Mapping[str, frozenset[str]] = {
+    "workflow_run": frozenset({"requested", "in_progress"}),
+    "check_suite": frozenset({"requested", "rerequested"}),
+    "check_run": frozenset({"in_progress", "rerequested", "requested_action"}),
+}
+
+
+def _is_self_echo_webhook(
+    event: WebhookEvent,
+    *,
+    expected_creator: str | None,
+    expected_app_slug: str | None,
+) -> bool:
+    if (
+        event.event_type == "status"
+        and event.status_context.strip().lower() in ALLOWED_GATE_STATUS_CONTEXTS
+        and expected_creator
+        and event.sender_login.strip().lower() == expected_creator
+    ):
+        return True
+    return (
+        event.event_type == "check_run"
+        and event.action == "created"
+        and event.check_run_status == "completed"
+        and bool(expected_app_slug)
+        and event.check_run_app_slug == expected_app_slug
+        and event.check_run_name.strip().lower().startswith(AUDIT_STATUS_PREFIX)
+    )
+
+
+def _is_non_terminal_ci_webhook(event: WebhookEvent) -> bool:
+    if event.action in _NON_TERMINAL_CI_WEBHOOK_ACTIONS.get(event.event_type, ()):
+        return True
+    if event.event_type != "check_run" or event.action != "created":
+        return False
+    if event.check_run_status not in NON_TERMINAL_CHECK_STATUSES:
+        return False
+    cleaned = event.check_run_name.strip()
+    lowered = cleaned.lower()
+    return (
+        lowered in ALLOWED_GATE_STATUS_CONTEXTS
+        or audit_publication.RECEIPT.fullmatch(cleaned) is not None
+    )
+
+
 RECOGNIZED_BUILDER_LANES: frozenset[str] = frozenset(
     {
         "human",
@@ -2775,6 +2822,37 @@ class Reconciler:
                 self._deduplicator.forget(event.delivery_id)
                 raise
             return WebhookHandleResult(status="policy_invalidated" if invalidated else "ignored_non_policy_push", delivery_id=event.delivery_id, event_type=event.event_type, repo=event.repo_full_name)
+
+        # 5. Suppress verified self-echo webhooks and non-terminal CI lifecycle events.
+        expected_creator = self._client.status_creator_login
+        raw_app_slug = str(self._client.token_provider.config.app_slug or "").strip().lower()
+        if raw_app_slug:
+            expected_app_slug: str | None = raw_app_slug.removesuffix("[bot]")
+        elif expected_creator and expected_creator.endswith("[bot]"):
+            expected_app_slug = expected_creator[: -len("[bot]")]
+        else:
+            expected_app_slug = None
+        if _is_self_echo_webhook(
+            event,
+            expected_creator=expected_creator,
+            expected_app_slug=expected_app_slug,
+        ):
+            return WebhookHandleResult(
+                status="ignored_self_echo",
+                delivery_id=event.delivery_id,
+                event_type=event.event_type,
+                repo=event.repo_full_name,
+                pr_number=event.pr_number,
+            )
+
+        if _is_non_terminal_ci_webhook(event):
+            return WebhookHandleResult(
+                status="ignored_non_terminal_event",
+                delivery_id=event.delivery_id,
+                event_type=event.event_type,
+                repo=event.repo_full_name,
+                pr_number=event.pr_number,
+            )
 
         if event.pr_number is None and event.head_sha is None:
             return WebhookHandleResult(
