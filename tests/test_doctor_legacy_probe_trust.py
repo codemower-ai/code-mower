@@ -107,7 +107,7 @@ class LegacyLocalCliProbeTrustTests(unittest.TestCase):
         from code_mower.doctor_checks.provider_probe_trust import minimal_probe_env, trusted_cli_spec
 
         self.assertEqual(minimal_probe_env(empty_dir, environ={"PATH": str(empty_dir)})["PATH"], os.devnull)
-        spec = trusted_cli_spec("codex", environ={"HOME": "/runner/home", "CODEX_CLI_PATH": "~/bin/codex"})
+        spec = trusted_cli_spec("codex", environ={"HOME": "/runner/home", "CODEX_CLI_PATH": "~//bin/codex"})
         self.assertEqual(spec["provider_config"]["command"], os.path.join("/runner/home", "bin/codex"))
 
     def test_known_provider_ignores_repo_command_args_and_env(self) -> None:

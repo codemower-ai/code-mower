@@ -37,7 +37,7 @@ _PACKAGED_DISCOVERY_KEYS = ("command", "alternate_commands", "command_env", "loc
 
 def _expand_override_path(override: str, env: Mapping[str, str]) -> str:
     if (override == "~" or override.startswith(("~/", "~\\"))) and (home := env.get("HOME", "").strip()):
-        return home if override == "~" else os.path.join(home, override[2:])
+        return home if override == "~" else os.path.join(home, override[2:].lstrip("/\\"))
     return os.path.expanduser(override)
 
 
