@@ -510,7 +510,7 @@ class SelfUpdateTests(unittest.TestCase):
                     self.assertIn("--pip-args=--no-cache-dir", live["command"])
 
     def test_refresh_flag_sends_no_cache_header_on_json_and_simple_index(self) -> None:
-        seen_headers, base_open = [], _pypi_opener("3.3.0")
+        seen_headers, base_open = [], _pypi_opener("9.9.0")
         def routing_opener(req, *, timeout, context):
             seen_headers.append((req.full_url, req.get_header("Cache-control"), req.get_header("Accept")))
             return base_open(req, timeout=timeout, context=context)
@@ -520,10 +520,10 @@ class SelfUpdateTests(unittest.TestCase):
             rep_no_refresh = self_update.run_self_update(check=True, current_version="3.2.0", install_info=pip_info, opener=routing_opener)
             self.assertEqual((rep_no_refresh["status"], seen_headers[-1]), ("update_available", (self_update.PYPI_JSON_URL, None, "application/json")))
             seen_headers.clear()
-            with mock.patch.object(self_update, "detect_installation", return_value=pip_info), mock.patch.object(self_update, "_default_pypi_opener", side_effect=routing_opener), mock.patch.object(self_update.subprocess, "run", side_effect=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 3.3.0\n" if "--version" in argv else "ok\n", "")), redirect_stdout(out := io.StringIO()):
-                rc = cli.main(["self-update", "--refresh", "--version", "3.3.0", "--skip-runner-venv", "--json"])
+            with mock.patch.object(self_update, "detect_installation", return_value=pip_info), mock.patch.object(self_update, "_default_pypi_opener", side_effect=routing_opener), mock.patch.object(self_update.subprocess, "run", side_effect=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 9.9.0\n" if "--version" in argv else "ok\n", "")), redirect_stdout(out := io.StringIO()):
+                rc = cli.main(["self-update", "--refresh", "--version", "9.9.0", "--skip-runner-venv", "--json"])
             payload = json.loads(out.getvalue())
-            self.assertEqual((rc, payload["ok"], payload["status"], payload["new_version"], "--no-cache-dir" in payload["command"], seen_headers), (0, True, "updated", "3.3.0", True, [(self_update.PYPI_JSON_URL, "no-cache", "application/json"), (self_update.PYPI_SIMPLE_URL, "no-cache", self_update.PYPI_SIMPLE_JSON_ACCEPT)]))
+            self.assertEqual((rc, payload["ok"], payload["status"], payload["new_version"], "--no-cache-dir" in payload["command"], seen_headers), (0, True, "updated", "9.9.0", True, [(self_update.PYPI_JSON_URL, "no-cache", "application/json"), (self_update.PYPI_SIMPLE_URL, "no-cache", self_update.PYPI_SIMPLE_JSON_ACCEPT)]))
 
     def test_wait_for_pypi_simple_index_json_html_backoff_and_security_guards(self) -> None:
         self.assertTrue(all(self_update._filename_matches_version(g, "3.3.0") for g in ("code_mower-3.3.0-py3-none-any.whl", "code-mower-3.3.0-1-py3-none-any.whl", "code_mower-3.3.0.tar.gz", "code-mower-3.3.0.tar.gz", "code_mower-3.3.0.zip")))

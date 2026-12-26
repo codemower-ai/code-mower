@@ -22,13 +22,20 @@ dry-run-first.
 
 ## Current Source And Published Baseline
 
-This source defines Code Mower `v3.2.0`, with package spec
-`code-mower==3.2.0`. Confirm the release tag on GitHub Releases and the package
+This source defines Code Mower `v3.3.0`, with package spec
+`code-mower==3.3.0`. Confirm the release tag on GitHub Releases and the package
 version on the selected index before using an index install command; source
 version and publication state are separate facts.
 
 <!-- code-mower:historical:start -->
 The previous published baseline is
+[v3.2.0](https://github.com/codemower-ai/code-mower/releases/tag/v3.2.0)
+(`f77f6d238403bdc4280876374a78d6acee8c8a84`,
+[PR #1542](https://github.com/codemower-ai/code-mower/pull/1542), closed
+[Epic #1485](https://github.com/codemower-ai/code-mower/issues/1485); see
+[release notes](v320-release-notes.md),
+[qualification contract](v320-qualification.md), and
+[publication runbook](v320-release-runbook.md)), building on
 [v3.1.0](https://github.com/codemower-ai/code-mower/releases/tag/v3.1.0)
 (`f0f840763c1f4de05d3de102f63a0ca649dfc899`,
 [PR #1483](https://github.com/codemower-ai/code-mower/pull/1483), closed
@@ -61,7 +68,7 @@ and [v2.0.0](https://github.com/codemower-ai/code-mower/releases/tag/v2.0.0)
 [Epic #1160](https://github.com/codemower-ai/code-mower/issues/1160)).
 <!-- code-mower:historical:end -->
 
-Live published deployment posture (`v3.2.0`,
+Live published deployment posture (prior published baseline `v3.2.0`,
 `f77f6d238403bdc4280876374a78d6acee8c8a84`,
 [PR #1542](https://github.com/codemower-ai/code-mower/pull/1542), closed
 [Epic #1485](https://github.com/codemower-ai/code-mower/issues/1485)):
@@ -138,7 +145,7 @@ Coworker does not make it a participant. The detailed source of truth is the
 
 Follow [Install And Bootstrap](install.md), then choose a setup path.
 
-**Pure Cloud Gate (`v3.2.0`).** Follow the [zero-workflow guide](v2-zero-workflow-onboarding.md)
+**Pure Cloud Gate (`v3.3.0`).** Follow the [zero-workflow guide](v2-zero-workflow-onboarding.md)
 to install the Hosted GitHub App and connect independent reviewers.
 
 1. Preview `code-mower init --preset team` (or `--preset solo` / `--preset regulated`).
@@ -194,7 +201,7 @@ future hosted-service work.
 - Graphify's bounded provider foundation shipped in v1.4.0; its complete
   qualified integration, scorecard and query behavior shipped in v1.4.1. It
   remains optional and has no default dependency.
-- Slack in v3.2.0 retains one private workspace with explicit member, repository
+- Slack in v3.3.0 retains one private workspace with explicit member, repository
   and private-channel mappings plus private start, status, answer and
   confirmed-cancel interactions. Metadata-only lifecycle summaries remain
   disabled until the hosted service advertises the exact accepted contract.
@@ -207,6 +214,21 @@ future hosted-service work.
   adjudication.
 - Broad unattended rollout and uncalibrated merge gates are outside the current
   product posture.
+
+## What Changed In v3.3.0
+
+`v3.3.0` ([Epic #1545](https://github.com/codemower-ai/code-mower/issues/1545))
+delivers preset-aware `p2_round_limit` defaults and 3-round single-lane P2
+convergence (`#1549`), 900s Antigravity preflight timeouts (`#1548`), unified
+`--worker-host` / `fleet.json:worker_host` across `fleet init-config` and
+`doctor --fleet` (`#1560`), bounded PEP 691 PyPI propagation retry and
+`--refresh` in `code-mower self-update` (`#1551`), targeted per-branch
+closed-PR lookup (`#1554`), automated active-doc version-pin syncing in
+`scripts/render_release.py` (`#1547`), hardened probe trust (`#1544`, `#1556`),
+incremental decomposition of `reconciler.py` (`#1553`) and `doctor_fleet.py`
+(`#1561`), and all 6 `v3.2.0` graduated P2 follow-ups (`#1546`, `#1550`,
+`#1555`). See [v3.3.0 release notes](v330-release-notes.md) and
+[v3.3.0 qualification](v330-qualification.md).
 
 ## What Changed In v3.2.0
 
@@ -274,49 +296,14 @@ release tests. See [v3.0.0 release notes](v300-release-notes.md) and
 For the historical multi-model `v1.6.2` through `v2.0` strategy synthesis,
 see [Code Mower v2 Strategy Synthesis And Roadmap](v2-strategy-synthesis.md).
 
-### Active `v3.3.0` Priorities (Velocity, Consistency & Day-2 Simplification)
+### Next-Milestone Priorities (Post-`v3.3.0`)
 
-Informed by `v3.2.0` empirical delivery metrics (52 PRs opened for 24 merges,
-with 6 single-lane Codex P2 graduations and live fleet-upgrade dogfooding):
-
-1. **Higher development velocity without weakening `P0`/`P1` rigor.**
-   - Tune `p2_round_limit` defaults and single-lane P2 convergence (for example
-     lowering the solo/team P2 cap from `6` to `3`–`4` or graduating after
-     consecutive single-lane P2-only rounds once `P0=0, P1=0` and the other
-     independent lane has passed) to cut 30–40 min TOCTOU P2 spirals by ~50%.
-   - Activate our own `v3.2.0` velocity features across fleet
-     `.code-mower/policy.yml` files (`blocking.docs_only_severities: [P0, P1]`,
-     path-scoped `effort` tiers, and opt-in `steward` branch auto-update +
-     rolling CI comments) and roll out `docs/SECURITY.md` + `.agents/skills/verify`
-     to remaining fleet repositories.
-2. **Unified Day-2 fleet UX (`worker_host`, zero manual follow-up steps).**
-   - Unify `--worker-host` / `fleet.json:worker_host` across `fleet init-config`,
-     `doctor --fleet`, and `upgrade --fleet`, deprecating legacy `--runners-host`
-     and skipping `fleet.runners` checks automatically when `0` legacy Actions
-     runners exist (or syncing remote `audit-runner-venv` alongside the worker
-     inside `upgrade --fleet` so one command reaches `0` doctor failures).
-   - Add bounded PyPI simple-index propagation retry (`--refresh` / backoff) in
-     `code-mower self-update` so immediate post-publish upgrades never fail on
-     CDN lag.
-   - Auto-delete or warn cleanly on stale closed-PR branches (replacing the
-     noisy 500-closed-PR scan cap warning in `doctor --fleet` with targeted
-     per-branch PR lookup).
-3. **One-command release rendering & monolith decomposition.**
-   - Extend `scripts/render_release.py` to manage the remaining 13 active-doc
-     version pins automatically so release PRs stay mechanical and error-free.
-   - Incrementally decompose oversized hotspots (`github_app/reconciler.py`,
-     `doctor_fleet.py`, `tests/test_release_hygiene.py`) to shrink audit
-     context, reduce accidental coupling, and speed up local/CI test feedback.
-4. **Graduated `v3.2.0` P2 follow-ups & deferred tracks.**
-   - Resolve the 6 tracked `v3.2.0` graduated P2 follow-up issues
-     ([#1494](https://github.com/codemower-ai/code-mower/issues/1494),
-     [#1508](https://github.com/codemower-ai/code-mower/issues/1508),
-     [#1520](https://github.com/codemower-ai/code-mower/issues/1520),
-     [#1529](https://github.com/codemower-ai/code-mower/issues/1529),
-     [#1531](https://github.com/codemower-ai/code-mower/issues/1531),
-     [#1541](https://github.com/codemower-ai/code-mower/issues/1541)).
-   - Supervised Operator execution and additional ACP provider pilots remain
-     deferred pending qualification.
+All planned `v3.3.0` priorities ([Epic #1545](https://github.com/codemower-ai/code-mower/issues/1545))
+have landed on `main`. Post-`v3.3.0` work will finalize fleet rollout of
+`v3.3.0` (`docs/SECURITY.md`, effort tiers, and opt-in stewarding across
+remaining fleet repos), continue incremental decomposition of oversized test
+and CLI hotspots, and evaluate deferred Supervised Operator and ACP provider
+qualifications.
 
 Closed [Epic #1485](https://github.com/codemower-ai/code-mower/issues/1485)
 records the completed `v3.2.0` release (`f77f6d23`,
