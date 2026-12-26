@@ -1286,6 +1286,8 @@ class DoctorFleetTests(unittest.TestCase):
             chk_no_list, _ = doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"ok": True, "host": h, "venv_version": "3.3.0", "runner_count": 0}, env={}, home=home)
             chk_no_cnt, _ = doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"ok": True, "host": h, "venv_version": "3.3.0", "runners": []}, env={}, home=home)
             chk_bad_sc, _ = doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"ok": True, "host": h, "venv_version": "3.3.0", "runner_count": 0, "runners": [], "session_create_plists": "bad"}, env={}, home=home)
+            chk_sc_hit, _ = doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"ok": True, "host": h, "venv_version": "3.3.0", "runner_count": 0, "runners": [], "session_create_plists": ["/a.plist"], "issues": []}, env={}, home=home)
+            chk_contra, _ = doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"ok": True, "healthy": True, "host": h, "venv_version": "3.3.0", "runner_count": 0, "runners": [], "issues": ["runner venv version (3.3.0) differs from CLI version (3.2.0)"]}, env={}, home=home)
             chk_bad_iss, _ = doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"ok": True, "host": h, "venv_version": "3.3.0", "runner_count": 0, "runners": [], "issues": 123}, env={}, home=home)
             sd_home = home / "bad-sd-home"
             (sd_home / ".config/systemd/user").mkdir(parents=True)
@@ -1303,7 +1305,7 @@ class DoctorFleetTests(unittest.TestCase):
             (pl_home / "Library/LaunchAgents").mkdir(parents=True)
             (pl_home / "Library/LaunchAgents/actions.runner.empty.plist").write_bytes(b'<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>actions.runner.empty</string></dict></plist>')
             chk_empty_pl, _ = doctor_fleet._probe_runners("local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=None, env={"HOME": str(pl_home)}, home=pl_home)
-            self.assertEqual((chk_err.status, chk_disc.status, chk_unh.status, chk_mismatch.status, chk_bool.status, chk_no_ok.status, chk_no_list.status, chk_no_cnt.status, chk_bad_sc.status, chk_bad_iss.status, chk_bad_sd.status, chk_sys_sd.status, chk_sys_link.status, chk_empty_pl.status), (STATUS_FAIL,) * 14)
+            self.assertEqual((chk_err.status, chk_disc.status, chk_unh.status, chk_mismatch.status, chk_bool.status, chk_no_ok.status, chk_no_list.status, chk_no_cnt.status, chk_bad_sc.status, chk_sc_hit.status, chk_contra.status, chk_bad_iss.status, chk_bad_sd.status, chk_sys_sd.status, chk_sys_link.status, chk_empty_pl.status), (STATUS_FAIL,) * 16)
             # Remote worker_host-only config skips OAuth expiry instead of reading local runner-shared.env.
             oauth_rem = doctor_fleet._check_claude_oauth_expiry(worker_host="mac-mini.local", env={"CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT": "2020-01-01"}, home=home)
             self.assertEqual((oauth_rem.status, oauth_rem.detail["host"]), (STATUS_SKIP, "mac-mini.local"))

@@ -94,8 +94,15 @@ def _state_lock(path: Path, *, timeout: float) -> Iterator[None]:
     finally:
         if fd >= 0: os.close(fd)  # noqa: E701
 
+def _is_zero_legacy_runners_check(item: Any) -> bool:
+    name = (item.get("name") or item.get("id")) if isinstance(item, Mapping) else getattr(item, "name", None)
+    st = str((item.get("status") if isinstance(item, Mapping) else getattr(item, "status", "")) or "").strip().lower()
+    det = item.get("detail") if isinstance(item, Mapping) else getattr(item, "detail", None)
+    return _sanitize_id(name) == "fleet.runners" and st == STATUS_SKIP and isinstance(det, Mapping) and isinstance(rc := det.get("runner_count"), int) and not isinstance(rc, bool) and rc == 0
+
+
 def _normalize_health(doctor_report: doctor_fleet.FleetReport | Mapping[str, Any], smoke_report: Mapping[str, Any] | None) -> tuple[str, str, list[str], list[str], dict[str, int], set[str]]:
-    failing, warning, skipped = set(), set(), set()
+    failing, warning, skipped, zero_legacy_runners = set(), set(), set(), False
     doc_checks = doctor_report.checks if isinstance(doctor_report, doctor_fleet.FleetReport) else doctor_report.get("checks")
     counts = {"doctor_total": 0, "doctor_passed": 0, "doctor_warnings": 0, "doctor_failures": 0, "smoke_total": 0, "smoke_passed": 0, "smoke_failed": 0}
     if isinstance(doc_checks, Sequence) and not isinstance(doc_checks, (str, bytes)):
@@ -106,9 +113,8 @@ def _normalize_health(doctor_report: doctor_fleet.FleetReport | Mapping[str, Any
             if st == STATUS_PASS: counts["doctor_passed"] += 1  # noqa: E701
             elif st == STATUS_WARN: counts["doctor_warnings"] += 1; warning.add(_sanitize_id(name))  # noqa: E701, E702
             elif st == STATUS_SKIP:
-                det = item.get("detail") if isinstance(item, Mapping) else getattr(item, "detail", None)
-                zero_legacy = _sanitize_id(name) == "fleet.runners" and isinstance(det, Mapping) and isinstance(rc := det.get("runner_count"), int) and not isinstance(rc, bool) and rc == 0
-                if not zero_legacy: skipped.add(_sanitize_id(name))  # noqa: E701
+                if _is_zero_legacy_runners_check(item): zero_legacy_runners = True  # noqa: E701
+                else: skipped.add(_sanitize_id(name))  # noqa: E701
             else: counts["doctor_failures"] += 1; failing.add(_sanitize_id(name))  # noqa: E701, E702
     elif isinstance(doctor_report, Mapping) and str(doctor_report.get("status") or "").lower() not in {STATUS_PASS, STATUS_OK}:
         counts["doctor_failures"] += 1; failing.add("fleet.doctor")  # noqa: E702
@@ -120,7 +126,7 @@ def _normalize_health(doctor_report: doctor_fleet.FleetReport | Mapping[str, Any
                 if isinstance(item, Mapping) and item.get("ok") is True and str(item.get("status") or "").strip().lower() == STATUS_OK: counts["smoke_passed"] += 1  # noqa: E701
                 else: counts["smoke_failed"], had_fail = counts["smoke_failed"] + 1, True; failing.add(f"smoke.{_sanitize_id(str(item.get('provider') or 'unknown').lower()) if isinstance(item, Mapping) else 'runner'}")  # noqa: E701, E702
         if smoke_report.get("ok") is not True and not had_fail: counts["smoke_failed"] += 1; failing.add("smoke.runner")  # noqa: E701, E702
-        if isinstance(vi := smoke_report.get("venv_issues"), Sequence) and not isinstance(vi, (str, bytes)) and len(vi) > 0: warning.add("smoke.venv")  # noqa: E701
+        if not zero_legacy_runners and isinstance(vi := smoke_report.get("venv_issues"), Sequence) and not isinstance(vi, (str, bytes)) and len(vi) > 0: warning.add("smoke.venv")  # noqa: E701
     failing_checks, warning_checks = sorted(failing), sorted(warning - failing)
     status = STATUS_FAIL if failing_checks else (STATUS_WARN if warning_checks else STATUS_OK)
     canonical = json.dumps({"fail": failing_checks, "warn": warning_checks}, separators=(",", ":"), sort_keys=True)
@@ -326,20 +332,23 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
     eff_gate = ""
     if raw_gate:
         with suppress(ValueError): eff_gate = doctor_fleet._validate_cloud_gate_url(raw_gate)  # noqa: E701
+    doc_checks_seq = doctor_report.checks if isinstance(doctor_report, doctor_fleet.FleetReport) else (doctor_report.get("checks") if isinstance(doctor_report, Mapping) else ())
+    zero_legacy_runners = isinstance(doc_checks_seq, Sequence) and not isinstance(doc_checks_seq, (str, bytes)) and any(_is_zero_legacy_runners_check(it) for it in doc_checks_seq)
+    use_worker_smoke = worker_only or (zero_legacy_runners and has_worker_host)
     smoke_report: Mapping[str, Any] | None = None
     if not eff_skip_smoke:
         try:
-            smoke_target = eff_worker_host if worker_only else eff_runners
+            smoke_target = eff_worker_host if use_worker_smoke else eff_runners
             smoke_host = None if smoke_target in {None, "local"} else runners.validate_host(smoke_target)
             if runners_smoke_fn is not None:
                 smoke_report = runners_smoke_fn(host=smoke_host, providers=valid_providers, timeout=smoke_timeout)
-            elif worker_only:
+            elif use_worker_smoke:
                 safe_env = {k: v for k, v in eff_env.items() if k != worker.WORKER_TOKEN_ENV_KEY}
                 def _safe_run(*a: Any, **kw: Any) -> subprocess.CompletedProcess[str]:
                     raw_e = kw.get("env")
                     kw["env"] = dict(safe_env) if raw_e is None else {k: v for k, v in raw_e.items() if k != worker.WORKER_TOKEN_ENV_KEY}
                     return subprocess.run(*a, **kw)
-                smoke_report = worker_service.run_worker_smoke(host=smoke_host, lanes=valid_providers, timeout=smoke_timeout, run=(_safe_run if smoke_host is not None else None), env=safe_env, home=home)
+                smoke_report = worker_service.run_worker_smoke(host=smoke_host, lanes=(valid_providers if providers is not None else None), timeout=smoke_timeout, run=(_safe_run if smoke_host is not None else None), env=safe_env, home=home)
             else:
                 smoke_report = runners.run_runners_smoke(host=smoke_host, providers=valid_providers, timeout=smoke_timeout, env=eff_env, home=home)
         except (runners.RunnerError, worker_service.WorkerServiceError): smoke_report = {"ok": False, "status": "error", "checks": []}  # noqa: E701
