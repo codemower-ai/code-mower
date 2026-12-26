@@ -257,6 +257,15 @@ def _validated_launchd_env(eff_env: Mapping[str, str]) -> dict[str, str]:
         else: out[key] = _no_ctrl(key, val)  # noqa: E701
     return out
 
+def _resolve_heartbeat_hosts(*, runners_host: str | None, fleet_config: Path | None, providers: str | Sequence[str] | None, smoke_timeout: float, skip_smoke: bool, env: Mapping[str, str], home: Path | None) -> tuple[dict[str, Any], str | None, str | None, bool]:
+    cfg, _ = doctor_fleet._load_fleet_config(fleet_config=fleet_config, env=env, home=home)
+    eff_runners, _ = doctor_fleet._resolve_fleet_hosts(runners_host=runners_host, worker_host=None, cfg=cfg, env=env)
+    eff_worker_host = doctor_fleet._resolve_explicit_worker_host(worker_host=None, cfg=cfg, env=env)
+    worker_only = eff_runners is None and eff_worker_host is not None
+    if not skip_smoke and worker_only and (providers is not None or smoke_timeout != runners.DEFAULT_SMOKE_TIMEOUT):
+        raise ValueError("--providers and --smoke-timeout require legacy --runners-host (worker-only heartbeats use worker smoke)")
+    return cfg, eff_runners, eff_worker_host, worker_only
+
 def render_launchd_plist(*, program: Sequence[str] | None = None, fleet_repos: Sequence[str] | str | None = None, fleet_config: Path | None = None, runners_host: str | None = None, cloud_gate_url: str | None = None, target_version: str | None = None, providers: str | Sequence[str] | None = None, skip_smoke: bool = False, offline: bool = False, timeout: float = doctor_fleet.DEFAULT_TIMEOUT, smoke_timeout: float = runners.DEFAULT_SMOKE_TIMEOUT, state_file: Path | None = None, remind_after_hours: float = 0.0, github_issue: str | None = None, apply: bool = False, dry_run: bool = False, strict: bool = False, hour: int = DEFAULT_LAUNCHD_HOUR, minute: int = DEFAULT_LAUNCHD_MINUTE, label: str = LAUNCHD_LABEL, log_dir: Path | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> str:
     if isinstance(hour, bool) or not isinstance(hour, int) or not (0 <= hour <= 23) or isinstance(minute, bool) or not isinstance(minute, int) or not (0 <= minute <= 59) or not _SAFE_LABEL_RE.fullmatch(label):
         raise ValueError("invalid launchd schedule or label")
@@ -264,7 +273,8 @@ def render_launchd_plist(*, program: Sequence[str] | None = None, fleet_repos: S
     _validate_finite("--remind-after-hours", remind_after_hours)
     if not (skip_smoke or offline): runners.validate_smoke_timeout(smoke_timeout)  # noqa: E701
     if offline and apply and not dry_run and github_issue is not None and github_issue.strip(): raise ValueError("--offline cannot be combined with --github-issue --apply")  # noqa: E701
-    eff_env = os.environ if env is None else env
+    eff_env = dict(os.environ if env is None else env)
+    _resolve_heartbeat_hosts(runners_host=runners_host, fleet_config=fleet_config, providers=providers, smoke_timeout=smoke_timeout, skip_smoke=bool(skip_smoke or offline), env=eff_env, home=home)
     base_prog = [_no_ctrl("program", str(a)) for a in program if str(a)] if program is not None else ([os.path.abspath(c)] if (c := shutil.which("code-mower")) else [sys.executable, "-m", "code_mower.cli"])
     if not base_prog: raise ValueError("launchd program must not be empty")  # noqa: E701
     rh = runners_host.strip() if runners_host is not None else ""
@@ -300,12 +310,7 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
     eff_env = dict(os.environ if env is None else env)
     resolved_state = default_state_path(state_file=state_file, env=eff_env, home=home)
     load_heartbeat_state(resolved_state)
-    cfg, _ = doctor_fleet._load_fleet_config(fleet_config=fleet_config, env=eff_env, home=home)
-    eff_runners, _ = doctor_fleet._resolve_fleet_hosts(runners_host=runners_host, worker_host=None, cfg=cfg, env=eff_env)
-    eff_worker_host = doctor_fleet._resolve_explicit_worker_host(worker_host=None, cfg=cfg, env=eff_env)
-    worker_only = eff_runners is None and eff_worker_host is not None
-    if not eff_skip_smoke and worker_only and (providers is not None or smoke_timeout != runners.DEFAULT_SMOKE_TIMEOUT):
-        raise ValueError("--providers and --smoke-timeout require legacy --runners-host (worker-only heartbeats use worker smoke)")
+    cfg, eff_runners, eff_worker_host, worker_only = _resolve_heartbeat_hosts(runners_host=runners_host, fleet_config=fleet_config, providers=providers, smoke_timeout=smoke_timeout, skip_smoke=eff_skip_smoke, env=eff_env, home=home)
     doctor_report = (doctor_fleet.run_fleet_doctor if fleet_doctor_fn is None else fleet_doctor_fn)(fleet_repos=fleet_repos, fleet_config=fleet_config, runners_host=eff_runners, worker_host=eff_worker_host, cloud_gate_url=cloud_gate_url, target_version=target_version, offline=offline, skip_smoke=eff_skip_smoke, timeout=timeout, env=eff_env, home=home, cwd=cwd)
     cfg_gate = cfg.get("cloud_gate_url") if isinstance(cfg.get("cloud_gate_url"), str) else ""
     raw_gate = cloud_gate_url.strip() if (cloud_gate_url is not None and cloud_gate_url.strip()) else str(eff_env.get("CODE_MOWER_CLOUD_GATE_URL") or cfg_gate).strip()

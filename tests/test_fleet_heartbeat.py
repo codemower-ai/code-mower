@@ -294,10 +294,17 @@ class FleetHeartbeatTests(unittest.TestCase):
             import hashlib
             legacy_hash = hashlib.sha256(json.dumps([["owner/repo"], "local", "", "github.com"], separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
             self.assertIn(f"local:github.com::{legacy_hash}", targets)
-            # Worker-only heartbeat rejects unused legacy smoke flags and never falsely recovers a legacy smoke failure.
+            # Worker-only heartbeat and launchd plist both reject unused legacy smoke flags, and generated worker-only plist args execute cleanly.
             for bad_kw in ({"providers": "codex"}, {"smoke_timeout": 10.0}):
                 with self.assertRaises(ValueError):
                     fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_doctor_fn=_doc_cap(True), now_fn=lambda: T0, env={"CODE_MOWER_FLEET_WORKER_HOST": "mac-mini.local"}, **bad_kw)
+                with self.assertRaises(ValueError):
+                    fleet_heartbeat.render_launchd_plist(program=["/opt/bin/code-mower"], log_dir=Path(tmp), env={"PATH": "/usr/bin", "CODE_MOWER_FLEET_WORKER_HOST": "mac-mini.local"}, **bad_kw)
+            w_cfg = Path(tmp) / "worker-fleet.json"
+            w_cfg.write_text(json.dumps({"repos": ["owner/repo"], "worker_host": "mac-mini.local"}), encoding="utf-8")
+            w_plist = plistlib.loads(fleet_heartbeat.render_launchd_plist(program=["/opt/bin/code-mower"], fleet_config=w_cfg, state_file=Path(tmp) / "pl.json", log_dir=Path(tmp), env={"PATH": "/usr/bin"}).encode("utf-8"))
+            with patch.dict(os.environ, w_plist["EnvironmentVariables"], clear=True), patch.object(doctor_fleet, "run_fleet_doctor", side_effect=_doc_cap(True)), redirect_stdout(io.StringIO()):
+                self.assertEqual(fleet_heartbeat.main(w_plist["ProgramArguments"][3:]), 0)
             s_mix = Path(tmp) / "mix.json"
             fleet_heartbeat.run_fleet_heartbeat(state_file=s_mix, runners_host="local", fleet_doctor_fn=_doc_cap(True), runners_smoke_fn=lambda **_k: {"ok": False, "status": "error", "checks": []}, now_fn=lambda: T0, env={"CODE_MOWER_FLEET_WORKER_HOST": "mac-mini.local"})
             r_inc = fleet_heartbeat.run_fleet_heartbeat(state_file=s_mix, fleet_doctor_fn=_doc_cap(True), now_fn=lambda: T0 + timedelta(hours=1), env={"CODE_MOWER_FLEET_WORKER_HOST": "mac-mini.local"})
