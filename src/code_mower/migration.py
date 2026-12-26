@@ -262,10 +262,6 @@ SUPERSEDED_DEVIN_BRIDGE_PATHS = (
     "tools/devin_audit_bridge.py",
 )
 SUPERSEDED_DEVIN_BRIDGE_TRANSPORT = "devin_api_v3"
-# The supported selection option. A test pins this to the option that
-# devin_readiness owns, so the reported migration command cannot drift from the
-# real flag while this module keeps its standalone-importable shape.
-DEVIN_TRANSPORT_OPTION = "--set-transport"
 
 STANDALONE_PIN_RELATIVE_PATH = "tools/code_mower_standalone_pin.env"
 STANDALONE_PIN_REF_KEY = "CODE_MOWER_STANDALONE_REF"
@@ -412,11 +408,11 @@ def _superseded_devin_bridge_summary(
         "next_action": (
             "the legacy Devin issue-comment bridge and labeler are superseded by the "
             f"maintained {SUPERSEDED_DEVIN_BRIDGE_TRANSPORT} Sessions API transport: "
-            "preview the transport selection for this configuration and profile with "
-            f"`code-mower init <config> --profile <profile> {DEVIN_TRANSPORT_OPTION} "
-            f"devin={SUPERSEDED_DEVIN_BRIDGE_TRANSPORT} --dry-run`, then remove exactly "
-            f"{named} in the same reviewed PR; setup-drift never deletes or rewrites "
-            "repository-owned workflow files"
+            f"configure `{SUPERSEDED_DEVIN_BRIDGE_TRANSPORT}` in `code-mower.yml` "
+            "(or initialize zero-workflow `.code-mower/policy.yml` with "
+            "`code-mower init --apply`), validate with `code-mower policy validate`, "
+            f"and remove exactly {named} in the same reviewed PR; setup-drift never "
+            "deletes or rewrites repository-owned workflow files"
         ),
     }
 

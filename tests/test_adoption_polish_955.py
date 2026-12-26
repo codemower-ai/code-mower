@@ -1148,8 +1148,11 @@ class SupersededDevinBridgeTests(unittest.TestCase):
         action = summary["next_action"]
         self.assertIn("superseded", action)
         self.assertIn("devin_api_v3", action)
-        self.assertIn("--set-transport", action)
-        self.assertIn("--dry-run", action)
+        self.assertIn("code-mower init --apply", action)
+        self.assertIn("code-mower policy validate", action)
+        self.assertNotIn("code-mower doctor --devin", action)
+        self.assertNotIn("--set-transport", action)
+        self.assertNotIn("init <config>", action)
         self.assertIn("never deletes or rewrites", action)
         # Bounded: only the observed files are named.
         self.assertNotIn("tools/devin_audit_bridge.py", action)
@@ -1170,10 +1173,11 @@ class SupersededDevinBridgeTests(unittest.TestCase):
         for path in migration.SUPERSEDED_DEVIN_BRIDGE_PATHS:
             self.assertTrue(migration._is_setup_candidate_path(path), path)
 
-    def test_reported_option_matches_the_supported_selection_flag(self):
-        self.assertEqual(
-            migration.DEVIN_TRANSPORT_OPTION, devin_readiness.TRANSPORT_OPTION
-        )
+    def test_migration_hint_never_emits_removed_init_flags(self):
+        root = self._repo(".github/workflows/devin-audit-bridge.yml")
+        action = migration._superseded_devin_bridge_summary(root, files=[])["next_action"]
+        for removed in ("--set-transport", "init --easy", "init --profile", "init <config>"):
+            self.assertNotIn(removed, action)
 
     def test_next_action_includes_the_superseded_migration(self):
         superseded = {"status": "warn", "next_action": "migrate the superseded bridge"}

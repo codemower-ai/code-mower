@@ -165,40 +165,62 @@ def build_next_steps(
     quoted_profile = shlex.quote(profile)
     if config_path:
         config_arg = shlex.quote(config_path)
-        init_plan_command = f"code-mower init {config_arg} --profile {quoted_profile} --dry-run"
-        init_apply_command = f"code-mower init {config_arg} --profile {quoted_profile} --apply --output-dir .code-mower.generated"
-        doctor_command = f"code-mower doctor {config_arg} --easy --profile {quoted_profile} --probe-runtime --json"
-    elif profile == DEFAULT_PROFILE:
-        init_plan_command = "code-mower init --easy"
-        init_apply_command = "code-mower init --easy --apply --output-dir .code-mower.generated"
-        doctor_command = f"code-mower doctor --adoption --repo {quoted_repo} --json"
-    else:
-        init_plan_command = f"code-mower init --profile {quoted_profile} --dry-run"
-        init_apply_command = (
-            "code-mower init "
-            f"--profile {quoted_profile} --apply --output-dir .code-mower.generated"
-        )
+        plan_step = {
+            "id": "render-easy-config",
+            "title": "Inspect the saved repository configuration plan",
+            "command": f"code-mower config plan {config_arg}",
+            "why": (
+                "Shows the selected repositories, lanes, and labels from the saved "
+                "configuration without mutating the repository."
+            ),
+        }
+        apply_step = {
+            "id": "write-reviewable-config",
+            "title": "Validate the saved configuration policy",
+            "command": f"code-mower policy validate --config {config_arg}",
+            "why": (
+                "Validates the saved configuration fail-closed without overwriting "
+                "your selected reviewer lanes."
+            ),
+        }
         doctor_command = (
-            f"code-mower doctor --easy --profile {quoted_profile} "
+            f"code-mower doctor {config_arg} --profile {quoted_profile} "
             "--probe-runtime --json"
         )
-
-    steps: list[dict[str, Any]] = [
-        {
+    else:
+        init_preset = profile if profile in {"solo", "team", "regulated"} else "team"
+        plan_step = {
             "id": "render-easy-config",
-            "title": "Render the easy-mode starter plan",
-            "command": init_plan_command,
+            "title": "Render the starter policy plan",
+            "command": f"code-mower init --preset {init_preset} --dry-run",
             "why": (
-                "Shows labels, secrets, workflows, and smoke tests without mutating "
-                "the repository."
+                "Previews the starter .code-mower/policy.yml and docs/SECURITY.md "
+                "without mutating the repository."
             ),
-        },
-        {
+        }
+        apply_step = {
             "id": "write-reviewable-config",
             "title": "Write generated setup files to a reviewable directory",
-            "command": init_apply_command,
-            "why": "Creates files the user can inspect before installing workflows.",
-        },
+            "command": (
+                f"code-mower init --preset {init_preset} "
+                "--apply --output-dir .code-mower.generated"
+            ),
+            "why": (
+                "Creates starter files in .code-mower.generated for review before "
+                "installing them in the repository."
+            ),
+        }
+        if profile == DEFAULT_PROFILE:
+            doctor_command = f"code-mower doctor --adoption --repo {quoted_repo} --json"
+        else:
+            doctor_command = (
+                f"code-mower doctor --adoption --profile {quoted_profile} "
+                f"--repo {quoted_repo} --json"
+            )
+
+    steps: list[dict[str, Any]] = [
+        plan_step,
+        apply_step,
         {
             "id": "doctor-easy",
             "title": "Verify first-run readiness",
