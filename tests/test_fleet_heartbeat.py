@@ -263,6 +263,89 @@ class FleetHeartbeatTests(unittest.TestCase):
             mig_dr = fleet_heartbeat.run_fleet_heartbeat(state_file=mig_state, dry_run=True, fleet_doctor_fn=broad_ok, runners_smoke_fn=ok_smoke, now_fn=lambda: T0 + timedelta(hours=1), env=base_env)
             self.assertEqual((mig_dr["transition"], mig_dr["should_notify"]), ("steady_ok", False))
 
+    def test_worker_host_precedence_skip_worker_scope_and_launchd_plist(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, cfg = Path(tmp), Path(tmp) / "fleet.json"
+            cfg.write_text(json.dumps({"repos": ["owner/repo"], "worker_host": "cfg-worker.local"}), encoding="utf-8")
+            seen_calls: list[dict[str, object]] = []
+            ok_smoke = lambda **_k: _smoke(("claude", True, "ok"))  # noqa: E731
+
+            def _capture_doc(checks: tuple[DoctorCheck, ...]):
+                def _fn(**kw: object) -> doctor_fleet.FleetReport:
+                    seen_calls.append(dict(kw))
+                    return _doc(*checks)
+                return _fn
+
+            # Precedence: --worker-host > CODE_MOWER_FLEET_WORKER_HOST > fleet.json:worker_host; --skip-worker skips env/config.
+            fleet_heartbeat.run_fleet_heartbeat(state_file=root / "s1.json", fleet_config=cfg, fleet_doctor_fn=_capture_doc((DoctorCheck("fleet.worker_online", STATUS_PASS, "ok"),)), runners_smoke_fn=ok_smoke, now_fn=lambda: T0, env={})
+            fleet_heartbeat.run_fleet_heartbeat(state_file=root / "s2.json", fleet_config=cfg, fleet_doctor_fn=_capture_doc((DoctorCheck("fleet.worker_online", STATUS_PASS, "ok"),)), runners_smoke_fn=ok_smoke, now_fn=lambda: T0, env={"CODE_MOWER_FLEET_WORKER_HOST": "env-worker.local"})
+            fleet_heartbeat.run_fleet_heartbeat(state_file=root / "s3.json", fleet_config=cfg, worker_host="cli-worker.local", fleet_doctor_fn=_capture_doc((DoctorCheck("fleet.worker_online", STATUS_PASS, "ok"),)), runners_smoke_fn=ok_smoke, now_fn=lambda: T0, env={"CODE_MOWER_FLEET_WORKER_HOST": "env-worker.local"})
+            fleet_heartbeat.run_fleet_heartbeat(state_file=root / "s4.json", fleet_config=cfg, skip_worker=True, fleet_doctor_fn=_capture_doc((DoctorCheck("fleet.worker_online", STATUS_SKIP, "skip"),)), runners_smoke_fn=ok_smoke, now_fn=lambda: T0, env={"CODE_MOWER_FLEET_WORKER_HOST": "env-worker.local"})
+            self.assertEqual([(c["worker_host"], c["skip_worker"]) for c in seen_calls], [("cfg-worker.local", False), ("env-worker.local", False), ("cli-worker.local", False), (None, True)])
+
+            # Fail closed on conflicting flags or invalid hosts without echoing raw secrets.
+            for bad_fn in (
+                lambda: fleet_heartbeat.run_fleet_heartbeat(state_file=root / "x.json", worker_host="mac.local", skip_worker=True, fleet_doctor_fn=_capture_doc(()), env={}),
+                lambda: fleet_heartbeat.run_fleet_heartbeat(state_file=root / "x.json", worker_host="   ", fleet_doctor_fn=_capture_doc(()), env={}),
+                lambda: fleet_heartbeat.run_fleet_heartbeat(state_file=root / "x.json", fleet_doctor_fn=_capture_doc(()), env={"CODE_MOWER_FLEET_WORKER_HOST": "s3cr3t bad host!"}),
+                lambda: fleet_heartbeat.render_launchd_plist(worker_host="mac.local", skip_worker=True),
+                lambda: fleet_heartbeat.render_launchd_plist(env={"CODE_MOWER_FLEET_WORKER_HOST": "s3cr3t bad host!"}),
+            ):
+                with self.assertRaises(ValueError) as ctx:
+                    bad_fn()
+                self.assertNotIn("s3cr3t", str(ctx.exception))
+            with redirect_stderr(ebuf := io.StringIO()):
+                self.assertEqual(fleet_heartbeat.main(["--worker-host", "mac.local", "--skip-worker"]), 1)
+            self.assertIn("--skip-worker cannot be combined with --worker-host", ebuf.getvalue())
+
+            # Launchd plist threads --worker-host, --skip-worker, and CODE_MOWER_FLEET_WORKER_HOST (omitting overridden/skipped env vars).
+            plist_env_wh = plistlib.loads(fleet_heartbeat.render_launchd_plist(program=["/opt/bin/code-mower"], log_dir=root, env={"PATH": "/usr/bin:/bin", "CODE_MOWER_FLEET_WORKER_HOST": "env-worker.local"}).encode("utf-8"))
+            self.assertEqual(plist_env_wh["EnvironmentVariables"]["CODE_MOWER_FLEET_WORKER_HOST"], "env-worker.local")
+            plist_wh = plistlib.loads(fleet_heartbeat.render_launchd_plist(program=["/opt/bin/code-mower"], worker_host="mac-mini.local", log_dir=root, env={"PATH": "/usr/bin:/bin", "CODE_MOWER_FLEET_WORKER_HOST": "s3cr3t bad host!"}).encode("utf-8"))
+            self.assertIn("--worker-host", plist_wh["ProgramArguments"])
+            self.assertEqual(plist_wh["ProgramArguments"][plist_wh["ProgramArguments"].index("--worker-host") + 1], "mac-mini.local")
+            self.assertNotIn("CODE_MOWER_FLEET_WORKER_HOST", plist_wh["EnvironmentVariables"])
+            plist_sw = plistlib.loads(fleet_heartbeat.render_launchd_plist(program=["/opt/bin/code-mower"], skip_worker=True, log_dir=root, env={"PATH": "/usr/bin:/bin", "CODE_MOWER_FLEET_WORKER_HOST": "s3cr3t bad host!"}).encode("utf-8"))
+            self.assertIn("--skip-worker", plist_sw["ProgramArguments"])
+            self.assertNotIn("--worker-host", plist_sw["ProgramArguments"])
+            self.assertNotIn("CODE_MOWER_FLEET_WORKER_HOST", plist_sw["EnvironmentVariables"])
+            plist_sw_ok = plistlib.loads(fleet_heartbeat.render_launchd_plist(program=["/opt/bin/code-mower"], skip_worker=True, log_dir=root, env={"PATH": "/usr/bin:/bin", "CODE_MOWER_FLEET_WORKER_HOST": "env-worker.local"}).encode("utf-8"))
+            self.assertEqual(plist_sw_ok["EnvironmentVariables"]["CODE_MOWER_FLEET_WORKER_HOST"], "env-worker.local")
+
+            # Scope isolation across worker hosts, no false recovery under --skip-worker / --skip-smoke / --offline, and backwards-compat with legacy state files.
+            wstate = root / "worker_scope.json"
+            fail_wh = _capture_doc((DoctorCheck("fleet.worker_host", STATUS_FAIL, "down"), DoctorCheck("fleet.worker_smoke", STATUS_FAIL, "bad")))
+            ok_doc = _capture_doc((DoctorCheck("fleet.worker_host", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_smoke", STATUS_PASS, "ok")))
+            deg = fleet_heartbeat.run_fleet_heartbeat(state_file=wstate, fleet_config=cfg, fleet_doctor_fn=fail_wh, runners_smoke_fn=ok_smoke, now_fn=lambda: T0, env={})
+            other_host = fleet_heartbeat.run_fleet_heartbeat(state_file=wstate, worker_host="other-worker.local", fleet_doctor_fn=ok_doc, runners_smoke_fn=ok_smoke, now_fn=lambda: T0 + timedelta(hours=1), env={}, home=root)
+            inc_sw = fleet_heartbeat.run_fleet_heartbeat(state_file=wstate, fleet_config=cfg, skip_worker=True, fleet_doctor_fn=_capture_doc((DoctorCheck("fleet.worker_online", STATUS_SKIP, "skip"), DoctorCheck("fleet.worker_version", STATUS_SKIP, "skip"))), runners_smoke_fn=ok_smoke, now_fn=lambda: T0 + timedelta(hours=1), env={})
+            inc_off = fleet_heartbeat.run_fleet_heartbeat(state_file=wstate, fleet_config=cfg, offline=True, fleet_doctor_fn=ok_doc, now_fn=lambda: T0 + timedelta(hours=1), env={})
+            inc_smk = fleet_heartbeat.run_fleet_heartbeat(state_file=wstate, fleet_config=cfg, skip_smoke=True, fleet_doctor_fn=_capture_doc((DoctorCheck("fleet.worker_host", STATUS_PASS, "ok"),)), now_fn=lambda: T0 + timedelta(hours=1), env={})
+            inc_missing_smk = fleet_heartbeat.run_fleet_heartbeat(state_file=wstate, fleet_config=cfg, fleet_doctor_fn=_capture_doc((DoctorCheck("fleet.worker_host", STATUS_PASS, "ok"),)), runners_smoke_fn=ok_smoke, now_fn=lambda: T0 + timedelta(hours=1), env={})
+            rec = fleet_heartbeat.run_fleet_heartbeat(state_file=wstate, fleet_config=cfg, fleet_doctor_fn=ok_doc, runners_smoke_fn=ok_smoke, now_fn=lambda: T0 + timedelta(hours=2), env={})
+            self.assertEqual((deg["transition"], other_host["transition"], inc_sw["transition"], inc_off["transition"], inc_smk["transition"], inc_missing_smk["transition"], rec["transition"]), ("degraded", "initial_ok", "incomplete", "incomplete", "incomplete", "incomplete", "recovered"))
+
+            # Direct worker failures do not falsely recover when rerun without explicit worker_host; offline local run does not clear worker_version drift.
+            lstate = root / "local_worker_scope.json"
+            fleet_heartbeat.run_fleet_heartbeat(state_file=lstate, worker_host="local", cloud_gate_url="https://gate.example.com", fleet_doctor_fn=_capture_doc((DoctorCheck("fleet.worker_online", STATUS_FAIL, "down"), DoctorCheck("fleet.worker_host", STATUS_FAIL, "drifted"))), runners_smoke_fn=ok_smoke, now_fn=lambda: T0, env={}, home=root)
+            no_direct = fleet_heartbeat.run_fleet_heartbeat(state_file=lstate, cloud_gate_url="https://gate.example.com", fleet_doctor_fn=_capture_doc((DoctorCheck("fleet.worker_online", STATUS_PASS, "pool ok"),)), runners_smoke_fn=ok_smoke, now_fn=lambda: T0 + timedelta(hours=1), env={}, home=root)
+            self.assertEqual((no_direct["transition"], no_direct["should_notify"]), ("incomplete", False))
+            vstate = root / "local_ver_scope.json"
+            fleet_heartbeat.run_fleet_heartbeat(state_file=vstate, worker_host="local", fleet_doctor_fn=_capture_doc((DoctorCheck("fleet.worker_version", STATUS_FAIL, "drift"),)), runners_smoke_fn=ok_smoke, now_fn=lambda: T0, env={}, home=root)
+            off_ver = fleet_heartbeat.run_fleet_heartbeat(state_file=vstate, worker_host="local", offline=True, fleet_doctor_fn=_capture_doc((DoctorCheck("fleet.worker_version", STATUS_PASS, "local match"),)), now_fn=lambda: T0 + timedelta(hours=1), env={}, home=root)
+            self.assertEqual((off_ver["transition"], off_ver["should_notify"]), ("incomplete", False))
+
+            # Existing state files without worker_host/skip_worker keys load and match the same slot cleanly.
+            leg_path = root / "legacy_state.json"
+            leg_scope = {"repos": ["owner/repo"], "runners_host": "local", "cloud_gate_url": "", "gh_host": "github.com", "offline": False, "skip_smoke": False, "smoke_providers": ["claude"]}
+            leg_hash = fleet_heartbeat.hashlib.sha256(json.dumps([["owner/repo"], "local", "", "github.com"], separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+            leg_entry = {"status": "ok", "fingerprint": "ok", "failing_checks": [], "warning_checks": [], "checked_at": T0.strftime("%Y-%m-%dT%H:%M:%SZ"), "scope": leg_scope}
+            fleet_heartbeat.save_heartbeat_state(leg_path, {"schema_version": fleet_heartbeat.SCHEMA_VERSION, **leg_entry, "targets": {f"local:github.com::{leg_hash}": leg_entry}})
+            leg_next = fleet_heartbeat.run_fleet_heartbeat(state_file=leg_path, fleet_doctor_fn=ok_doc, runners_smoke_fn=ok_smoke, now_fn=lambda: T0 + timedelta(hours=1), env={}, home=root)
+            self.assertEqual((leg_next["transition"], list(fleet_heartbeat.load_heartbeat_state(leg_path)["targets"])), ("steady_ok", [f"local:github.com::{leg_hash}"]))
+            self.assertFalse(fleet_heartbeat._valid_scope({"worker_host": 123}))
+            self.assertFalse(fleet_heartbeat._valid_scope({"skip_worker": "yes"}))
+
 
 if __name__ == "__main__":
     unittest.main()

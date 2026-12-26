@@ -1363,10 +1363,9 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
             prune_msg = (f"pruned {len(pruned)} merged branch(es); {len(prune_errors)} failed" if prune_errors else f"pruned {len(pruned)} confirmed already-merged branch(es)") + (f" ({'; '.join(prune_notes)})" if prune_notes else "")
             _add("orphan_branches", STATUS_FAIL if (prune_errors or closed_err or cmp_errors) else (STATUS_WARN if (incomplete or squash_only) else STATUS_PASS), prune_msg, detail={"repo": repo, "confirmed_merged": conf_names, "squash_merged": squash_only, "pruned": pruned, "prune_errors": prune_errors, "incomplete": incomplete, **scan_meta})
         else:
-            st, found = (STATUS_FAIL if (closed_err or cmp_errors) else (STATUS_WARN if (confirmed or squash_only or incomplete) else STATUS_PASS)), (conf_names + squash_only)
-            found_summary = f"{len(found)} merged orphan branch(es): {', '.join(found[:5])}" + ("..." if len(found) > 5 else "")
-            msg = (f"{found_summary} ({'; '.join(incomplete)})" if incomplete else found_summary) if found else (f"0 confirmed merged orphan branches; scan incomplete: {'; '.join(incomplete)}" if incomplete else "no confirmed already-merged orphan branches")
-            _add("orphan_branches", st, msg, detail={"repo": repo, "confirmed_merged": conf_names, "squash_merged": squash_only, "pruned": [], "incomplete": incomplete, **scan_meta}, remediation="Rerun with --fix-orphans (or --prune-merged-branches) to delete ancestor-verified merged branches." if confirmed else None)
+            st = STATUS_FAIL if (closed_err or cmp_errors) else (STATUS_WARN if (confirmed or squash_only or incomplete) else STATUS_PASS)
+            msg, rem = _format_orphan_summary(conf_names, squash_only, incomplete)
+            _add("orphan_branches", st, msg, detail={"repo": repo, "confirmed_merged": conf_names, "squash_merged": squash_only, "pruned": [], "incomplete": incomplete, **scan_meta}, remediation=rem)
     return {"repo": repo, "owner_type": owner_type, "checks": checks, "vars": repo_vars, "vars_error": vars_err}
 def _check_branch_protection(gh_api: GhApiFn, repo: str, default_branch: str, *, timeout: float) -> DoctorCheck:
     cname, qbr = f"fleet.repo.{repo}.branch_protection", url_parse.quote(default_branch, safe="")
@@ -1776,8 +1775,100 @@ def run_fleet_doctor(*, fleet_repos: Sequence[str] | str | None = None, fleet_co
         oauth_chk = _check_claude_oauth_expiry(runners_status=runners_payload, runners_host=eff_runners, worker_host=eff_worker_host, offline=offline, env=eff_env, home=home)
         checks.extend(([DoctorCheck("fleet.repos", STATUS_SKIP, f"skipped {len(repos)} repo check(s) in --offline mode")] if (offline and repos) else ([DoctorCheck("fleet.repos", STATUS_WARN, "no fleet repos configured", remediation="Pass --fleet-repos owner/repo,owner/other-repo or configure fleet.json.")] if (not repos and cfg_err is None) else [])) + [c for res in repo_results for c in res["checks"]] + _evaluate_fleet_vars(repo_results) + [rules_fut.result(), runners_chk, oauth_chk, *gate_checks, *worker_checks])
     return FleetReport(target_ver, target_sha, tuple(repos), tuple(checks), int((time.monotonic() - started) * 1000))
+_REPO_TABLE_SUFFIXES = (
+    (".access", "Access"),
+    (".version_pin", "Pin"),
+    (".branch_protection", "Protection"),
+    (".open_prs", "PRs"),
+    (".orphan_branches", "Orphans"),
+    (".web_metadata", "Web"),
+)
+_STATUS_SEVERITY = {STATUS_FAIL: 3, STATUS_WARN: 2, STATUS_PASS: 1, STATUS_SKIP: 0}
+
+
+def _format_orphan_summary(conf_names: Sequence[str], squash_only: Sequence[str], incomplete: Sequence[str]) -> tuple[str, str | None]:
+    found = [*conf_names, *squash_only]
+    if not found:
+        msg = f"0 confirmed merged orphan branches; scan incomplete: {'; '.join(incomplete)}" if incomplete else "no confirmed already-merged orphan branches"
+        return msg, None
+    breakdown = ", ".join(p for p in (f"{len(conf_names)} confirmed" if conf_names else "", f"{len(squash_only)} squash" if squash_only else "") if p)
+    preview = ", ".join(found[:5]) + (f" (+{len(found) - 5} more)" if len(found) > 5 else "")
+    summary = f"{len(found)} merged orphan branch(es) ({breakdown}): {preview}"
+    msg = f"{summary} ({'; '.join(incomplete)})" if incomplete else summary
+    if conf_names and squash_only:
+        rem = "Rerun with --fix-orphans (or --prune-merged-branches) to delete confirmed merged branches; review squash-merged branches manually."
+    elif conf_names:
+        rem = "Rerun with --fix-orphans (or --prune-merged-branches) to delete ancestor-verified merged branches."
+    else:
+        rem = "Squash-merged orphan branch(es) require manual review before deletion."
+    return msg, rem
+
+
+def _repo_check_slot(check: DoctorCheck) -> tuple[str, str] | None:
+    name = check.name
+    if name.startswith("fleet.credentials."):
+        repo = name[len("fleet.credentials.") :]
+        return (repo, "Creds") if repo else None
+    if name.startswith("fleet.repo."):
+        rest = name[len("fleet.repo.") :]
+        for suffix, col in _REPO_TABLE_SUFFIXES:
+            if rest.endswith(suffix) and len(rest) > len(suffix):
+                return rest[: -len(suffix)], col
+    return None
+
+
+def _format_check_lines(checks: Sequence[DoctorCheck]) -> list[str]:
+    return [ln for c in checks for ln in (f"- {c.status.upper()} {c.name}: {c.message}", *([f"  remediation: {c.remediation}"] if c.remediation else []))]
+
+
 def render_fleet_text(report: FleetReport) -> str:
-    return "\n".join(["Code Mower doctor --fleet", f"Status: {report.status} (target: v{report.target_version}, repos: {len(report.repos)}, elapsed: {report.elapsed_ms / 1000:.2f}s)", f"Checks: {len(report.checks)} total, {report.passed} passed, {report.warnings} warnings, {report.failures} failed, {report.skipped} skipped", *(ln for c in report.checks for ln in (f"- {c.status.upper()} {c.name}: {c.message}", *([f"  remediation: {c.remediation}"] if c.remediation else [])))]) + "\n"
+    lines = [
+        "Code Mower doctor --fleet",
+        f"Status: {report.status} (target: v{report.target_version}, repos: {len(report.repos)}, elapsed: {report.elapsed_ms / 1000:.2f}s)",
+        f"Checks: {len(report.checks)} total, {report.passed} passed, {report.warnings} warnings, {report.failures} failed, {report.skipped} skipped",
+    ]
+    repo_cells: dict[str, dict[str, str]] = {}
+    repo_actions: list[DoctorCheck] = []
+    repo_issues: list[DoctorCheck] = []
+    fleet_checks: list[DoctorCheck] = []
+    for chk in report.checks:
+        if (slot := _repo_check_slot(chk)) is None:
+            fleet_checks.append(chk)
+            continue
+        repo, col = slot
+        cells = repo_cells.setdefault(repo, {})
+        prev = cells.get(col)
+        if prev is None or _STATUS_SEVERITY.get(chk.status, 3) >= _STATUS_SEVERITY.get(prev.lower(), -1):
+            cells[col] = chk.status.upper()
+        if chk.status not in {STATUS_PASS, STATUS_SKIP} or chk.remediation:
+            repo_issues.append(chk)
+        elif isinstance(chk.detail, Mapping) and chk.detail.get("pruned"):
+            repo_actions.append(chk)
+    if repo_cells:
+        ordered_repos = [r for r in dict.fromkeys((*report.repos, *repo_cells.keys())) if r in repo_cells]
+        cols = (
+            *(("Access",) if any("Access" in repo_cells[r] for r in ordered_repos) else ()),
+            "Pin", "Protection", "Creds", "PRs", "Orphans",
+            *(("Web",) if any("Web" in repo_cells[r] for r in ordered_repos) else ()),
+        )
+        headers = ("Repo", *cols)
+        rows = [(r, *(repo_cells[r].get(c, "-") for c in cols)) for r in ordered_repos]
+        widths = [max(len(headers[i]), *(len(row[i]) for row in rows)) for i in range(len(headers))]
+        lines.extend([
+            "",
+            " | ".join(h.ljust(widths[i]) for i, h in enumerate(headers)).rstrip(),
+            "-+-".join("-" * w for w in widths),
+            *(" | ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)).rstrip() for row in rows),
+        ])
+        if repo_actions:
+            lines.extend(["", "Repo actions:", *_format_check_lines(repo_actions)])
+        if repo_issues:
+            lines.extend(["", "Repo issues:", *_format_check_lines(repo_issues)])
+        if fleet_checks:
+            lines.extend(["", "Fleet checks:", *_format_check_lines(fleet_checks)])
+    else:
+        lines.extend(_format_check_lines(fleet_checks))
+    return "\n".join(lines) + "\n"
 def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="code-mower doctor --fleet", description="Run a deterministic fleet consistency audit across repos, rules, workers, runners, and Cloud Gate.")
     for flags, kw in ((("--fleet",), {"action": "store_true"}), (("--fleet-repos",), {"action": "append", "default": None}), (("--fleet-config",), {"type": Path, "default": None}), (("--prune-merged-branches", "--fix-orphans"), {"dest": "prune_merged_branches", "action": "store_true"}), (("--worker-host",), {"default": None}), (("--skip-worker",), {"action": "store_true"}), (("--runners-host",), {"default": None}), (("--cloud-gate-url",), {"default": None}), (("--gate-app-slug",), {"default": None}), (("--target-version",), {"default": None}), (("--offline",), {"action": "store_true"}), (("--skip-smoke",), {"action": "store_true"}), (("--strict",), {"action": "store_true"}), (("--json",), {"action": "store_true"}), (("--timeout", "--http-timeout"), {"dest": "timeout", "type": float, "default": DEFAULT_TIMEOUT})):
