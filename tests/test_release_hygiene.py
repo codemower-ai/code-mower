@@ -215,7 +215,15 @@ class ReleaseHygieneTests(unittest.TestCase):
         package = jobs["package"]
         self.assertCountEqual(
             package["needs"],
-            ["classify", "package_matrix", "board_qualification", "release_rehearsal", "graph_containment", "graph_containment_macos"],
+            [
+                "classify",
+                "package_matrix",
+                "unit_tests",
+                "board_qualification",
+                "release_rehearsal",
+                "graph_containment",
+                "graph_containment_macos",
+            ],
         )
         self.assertEqual(package["if"], "always()")
         package_step = package["steps"][0]
@@ -223,6 +231,7 @@ class ReleaseHygieneTests(unittest.TestCase):
         for env_key, dep in (
             ("CLASSIFY_RESULT", "classify"),
             ("PACKAGE_MATRIX_RESULT", "package_matrix"),
+            ("UNIT_TESTS_RESULT", "unit_tests"),
             ("BOARD_RESULT", "board_qualification"),
             ("REHEARSAL_RESULT", "release_rehearsal"),
             ("GRAPH_LINUX_RESULT", "graph_containment"),
@@ -230,6 +239,28 @@ class ReleaseHygieneTests(unittest.TestCase):
         ):
             self.assertEqual(package_env[env_key], "${{ needs." + dep + ".result }}")
             self.assertIn(f'test "${env_key}" = "success"', package_step["run"])
+        unit_tests = jobs["unit_tests"]
+        self.assertNotIn("continue-on-error", unit_tests)
+        self.assertIs(unit_tests["strategy"]["fail-fast"], False)
+        shards = unit_tests["strategy"]["matrix"]["shard"]
+        self.assertEqual(shards, [1, 2, 3])
+        unit_steps = {s["name"]: s for s in unit_tests["steps"]}
+        self.assertEqual(unit_steps["Check out"]["uses"], CHECKOUT_V7_0_1_PIN)
+        self.assertIs(unit_steps["Check out"]["with"]["persist-credentials"], False)
+        self.assertEqual(unit_steps["Set up Python"]["with"]["python-version"], "3.12")
+        unit_env = unit_steps["Unit tests"]["env"]
+        self.assertEqual(unit_env["EXCLUDE_TEST_PREFIXES"], "${{ needs.classify.outputs.exclude_test_prefixes }}")
+        self.assertEqual(unit_env["SHARD_INDEX"], "${{ matrix.shard }}")
+        self.assertEqual(unit_env["SHARD_COUNT"], str(len(shards)))
+        unit_run = unit_steps["Unit tests"]["run"]
+        self.assertIn(
+            'python scripts/run_unittest_parallel.py --shard-index "$SHARD_INDEX" --shard-count "$SHARD_COUNT" --exclude-prefix "$EXCLUDE_TEST_PREFIXES"',
+            unit_run,
+        )
+        self.assertIn(
+            'python scripts/run_unittest_parallel.py --shard-index "$SHARD_INDEX" --shard-count "$SHARD_COUNT"\n',
+            unit_run,
+        )
         self.assertNotIn("continue-on-error", package)
         self.assertTrue(all(not step.get("continue-on-error") for step in package["steps"]))
         qualification = jobs["board_qualification"]
@@ -255,9 +286,20 @@ class ReleaseHygieneTests(unittest.TestCase):
         self.assertEqual(jobs["classify"]["steps"][0]["with"]["fetch-depth"], 2)
         self.assertIn('git show "$base_parent:scripts/classify_ci_scope.py"', jobs["classify"]["steps"][1]["run"])
         self.assertIn("python3 -I - --all-outputs", jobs["classify"]["steps"][1]["run"])
-        for job_name in ("package_matrix", "release_rehearsal", "board_qualification", "graph_containment", "graph_containment_macos"):
+        for job_name in (
+            "package_matrix",
+            "unit_tests",
+            "release_rehearsal",
+            "board_qualification",
+            "graph_containment",
+            "graph_containment_macos",
+        ):
             self.assertIn("classify", jobs[job_name]["needs"])
         self.assertEqual(jobs["package_matrix"]["if"], "always() && !cancelled()")
+        self.assertEqual(
+            jobs["unit_tests"]["if"],
+            "always() && !cancelled() && needs.classify.outputs.docs_only != 'true'",
+        )
         self.assertEqual(
             jobs["release_rehearsal"]["if"],
             "always() && !cancelled() && needs.classify.outputs.docs_only != 'true' && needs.classify.outputs.run_release_rehearsal != 'false'",
@@ -274,6 +316,10 @@ class ReleaseHygieneTests(unittest.TestCase):
         steps_by_name = {s["name"]: s for s in jobs["package_matrix"]["steps"]}
         for kept in ("Privacy scan", "Documentation lifecycle", "Current release documentation", "Guard package workflow templates", "Release readiness"):
             self.assertNotIn("docs_only != 'true'", str(steps_by_name[kept].get("if", "")))
+        self.assertEqual(
+            steps_by_name["Unit tests"]["if"],
+            "matrix.python-version != '3.12' && needs.classify.outputs.docs_only != 'true'",
+        )
         self.assertEqual(
             steps_by_name["Unit tests"]["env"]["EXCLUDE_TEST_PREFIXES"],
             "${{ needs.classify.outputs.exclude_test_prefixes }}",
@@ -300,6 +346,37 @@ class ReleaseHygieneTests(unittest.TestCase):
             "Package-install first-user rehearsal",
         ):
             self.assertIn("needs.classify.outputs.run_release_rehearsal != 'false'", str(steps_by_name[rehearsal_step].get("if", "")))
+        package_script = jobs["package"]["steps"][0]["run"]
+        base_env = {
+            "CLASSIFY_RESULT": "success",
+            "PACKAGE_MATRIX_RESULT": "success",
+            "UNIT_TESTS_RESULT": "success",
+            "BOARD_RESULT": "success",
+            "REHEARSAL_RESULT": "success",
+            "GRAPH_LINUX_RESULT": "success",
+            "GRAPH_MACOS_RESULT": "success",
+            "DOCS_ONLY": "false",
+            "RUN_BOARD": "true",
+            "RUN_RELEASE_REHEARSAL": "true",
+            "RUN_GRAPH_CONTAINMENT": "true",
+        }
+        docs_skipped = {
+            "DOCS_ONLY": "true",
+            "BOARD_RESULT": "skipped",
+            "REHEARSAL_RESULT": "skipped",
+            "GRAPH_LINUX_RESULT": "skipped",
+            "GRAPH_MACOS_RESULT": "skipped",
+        }
+        for overrides, expect_ok in (
+            ({}, True),
+            ({**docs_skipped, "UNIT_TESTS_RESULT": "skipped"}, True),
+            ({"DOCS_ONLY": "false", "UNIT_TESTS_RESULT": "skipped"}, False),
+            ({"DOCS_ONLY": "", "UNIT_TESTS_RESULT": "skipped"}, False),
+            ({"DOCS_ONLY": "false", "UNIT_TESTS_RESULT": "failure"}, False),
+            ({**docs_skipped, "UNIT_TESTS_RESULT": "failure"}, False),
+        ):
+            res = subprocess.run(["bash", "-c", package_script], env={**os.environ, **base_env, **overrides}, capture_output=True, text=True)
+            self.assertEqual(res.returncode == 0, expect_ok, msg=(overrides, res.stderr))
 
     def test_classify_ci_scope_script_is_fail_closed(self) -> None:
         spec = importlib.util.spec_from_file_location("classify_ci_scope", ROOT / "scripts/classify_ci_scope.py")

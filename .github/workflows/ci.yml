@@ -131,7 +131,7 @@ jobs:
             test_devin_builder_lane.DevinLaneDocTests
 
       - name: Unit tests
-        if: needs.classify.outputs.docs_only != 'true'
+        if: matrix.python-version != '3.12' && needs.classify.outputs.docs_only != 'true'
         env:
           EXCLUDE_TEST_PREFIXES: ${{ needs.classify.outputs.exclude_test_prefixes }}
         run: |
@@ -244,6 +244,45 @@ jobs:
           --python "$(command -v python)"
           --timeout 240
           --json
+
+  unit_tests:
+    name: unit tests (3.12 shard ${{ matrix.shard }}/3)
+    needs: [classify]
+    if: always() && !cancelled() && needs.classify.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      - name: Install package
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e '.[coworker]'
+          python -m pip check
+          python -c 'from code_mower import coworker_mcp; import keyring'
+
+      - name: Unit tests
+        env:
+          EXCLUDE_TEST_PREFIXES: ${{ needs.classify.outputs.exclude_test_prefixes }}
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARD_COUNT: "3"
+        run: |
+          if [ -n "${EXCLUDE_TEST_PREFIXES:-}" ]; then
+            python scripts/run_unittest_parallel.py --shard-index "$SHARD_INDEX" --shard-count "$SHARD_COUNT" --exclude-prefix "$EXCLUDE_TEST_PREFIXES"
+          else
+            python scripts/run_unittest_parallel.py --shard-index "$SHARD_INDEX" --shard-count "$SHARD_COUNT"
+          fi
 
   release_rehearsal:
     name: release wheel rehearsal
@@ -427,13 +466,14 @@ jobs:
   package:
     name: package
     runs-on: ubuntu-latest
-    needs: [classify, package_matrix, board_qualification, release_rehearsal, graph_containment, graph_containment_macos]
+    needs: [classify, package_matrix, unit_tests, board_qualification, release_rehearsal, graph_containment, graph_containment_macos]
     if: always()
     steps:
       - name: Check matrix result
         env:
           CLASSIFY_RESULT: ${{ needs.classify.result }}
           PACKAGE_MATRIX_RESULT: ${{ needs.package_matrix.result }}
+          UNIT_TESTS_RESULT: ${{ needs.unit_tests.result }}
           BOARD_RESULT: ${{ needs.board_qualification.result }}
           REHEARSAL_RESULT: ${{ needs.release_rehearsal.result }}
           GRAPH_LINUX_RESULT: ${{ needs.graph_containment.result }}
@@ -446,6 +486,11 @@ jobs:
           set -euo pipefail
           test "$CLASSIFY_RESULT" = "success"
           test "$PACKAGE_MATRIX_RESULT" = "success"
+          if [ "$DOCS_ONLY" = "true" ]; then
+            test "$UNIT_TESTS_RESULT" = "skipped" || test "$UNIT_TESTS_RESULT" = "success"
+          else
+            test "$UNIT_TESTS_RESULT" = "success"
+          fi
           if [ "$DOCS_ONLY" = "true" ] || [ "$RUN_BOARD" = "false" ]; then
             test "$BOARD_RESULT" = "skipped" || test "$BOARD_RESULT" = "success"
           else
