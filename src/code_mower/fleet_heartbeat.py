@@ -144,12 +144,12 @@ def _scope_covers(cur: Mapping[str, Any], prev: Any) -> bool:
     if not isinstance(prev, Mapping): return False  # noqa: E701
     return set(prev.get("repos") or ()) <= set(cur.get("repos") or ()) and set(prev.get("smoke_providers") or ()) <= set(cur.get("smoke_providers") or ()) and (bool(prev.get("offline")) or not bool(cur.get("offline"))) and (bool(prev.get("skip_smoke")) or not bool(cur.get("skip_smoke"))) and _norm_host(cur.get("runners_host")) == _norm_host(prev.get("runners_host")) and _scope_worker_host(cur) == _scope_worker_host(prev) and (not prev.get("cloud_gate_url") or cur.get("cloud_gate_url") == prev.get("cloud_gate_url")) and str(cur.get("gh_host") or "github.com").lower() == str(prev.get("gh_host") or "github.com").lower()
 def _is_unverified(cid: str, cur: Mapping[str, Any], prev: Mapping[str, Any] | None, skipped: set[str], *, zero_legacy_runners: bool = False, seen_checks: set[str] | None = None, ran_runner_smoke: bool = True) -> bool:
+    if zero_legacy_runners and (cid == "fleet.runners" or cid.startswith("smoke.")): return False  # noqa: E701
     if cid in skipped or any(cid.startswith(f"{s}.") for s in skipped) or ("fleet.repos" in skipped and cid.startswith(("fleet.repo.", "fleet.credentials.", "fleet.vars."))): return True  # noqa: E701
     if cid == "fleet.worker_smoke" and bool(cur["skip_smoke"]): return True  # noqa: E701
     if cid.startswith("fleet.worker") and seen_checks is not None and cid not in seen_checks: return True  # noqa: E701
     smoke_skipped = bool(cur["skip_smoke"]) or not ran_runner_smoke
-    if cid == "smoke.venv": return False if zero_legacy_runners else smoke_skipped  # noqa: E701
-    if cid == "smoke.runner": return smoke_skipped  # noqa: E701
+    if cid in {"smoke.venv", "smoke.runner"}: return smoke_skipped  # noqa: E701
     if cid.startswith("smoke."): return smoke_skipped or cid[6:] not in set(cur["smoke_providers"])  # noqa: E701
     if cur["offline"] and not (isinstance(prev, Mapping) and prev.get("offline")):
         return (cur["runners_host"] != "local") if cid == "fleet.runners" else (cid not in {"fleet.config", "fleet.release_target", "fleet.agent_rules"})
