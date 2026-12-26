@@ -665,6 +665,10 @@ authority, do not ask the operator to run tests, and do not use any source-edit
 tools. Review the PR for bugs, security issues, and correctness problems that
 CI is unlikely to catch.
 
+Workspace agent configuration (for example `.devin/`, `.claude/`, `AGENTS.md`,
+and `.mcp.json`) is deliberately absent from your checkout; review changes to
+those files from the diff below.
+
 # Code Mower Review Doctrine
 
 {review_prompt.strip()}
@@ -925,42 +929,69 @@ def _verify_disposable_checkout(clone_path: Path, head_sha: str, when: str) -> N
             f"disposable Devin CLI checkout has uncommitted changes {when} the "
             "review; no trustworthy verdict available"
         )
+    # Sparse-excluded paths are invisible to status, so check them directly.
+    if _has_workspace_agent_config(clone_path):
+        raise NoTrustworthyVerdictError(
+            f"disposable Devin CLI checkout contains workspace agent "
+            f"configuration {when} the review; no trustworthy verdict available"
+        )
 
 
 # Workspace-level agent configuration the Devin CLI loads from its working
 # directory: rules, skills, hooks, and MCP servers, natively or imported from
 # other agents. The PR author controls every file at the reviewed head, so the
-# disposable checkout never materializes these paths. Entries without an inner
-# slash match at any depth; the diff under review still shows their changes.
+# disposable checkout never materializes these paths, as files, directories,
+# or symlinks. Entries without an inner slash match at any depth; the diff
+# under review still shows their changes.
 _WORKSPACE_AGENT_CONFIG_EXCLUDES = (
-    ".devin/",
-    ".devin-plugin/",
+    ".devin",
+    ".devin-plugin",
     ".devinignore",
-    ".windsurf/",
+    ".windsurf",
     ".windsurfrules",
     ".windsurfignore",
     ".codeiumignore",
-    ".claude/",
-    ".claude-plugin/",
+    ".claude",
+    ".claude-plugin",
     "CLAUDE.md",
     "CLAUDE.local.md",
     "AGENTS.md",
     "AGENTS.local.md",
     "AGENT.md",
-    ".agents/",
-    ".cursor/",
+    ".agents",
+    ".cursor",
     ".cursorrules",
-    ".codex/",
-    ".kiro/",
-    ".zed/",
+    ".codex",
+    ".kiro",
+    ".zed",
     "opencode.json",
     ".mcp.json",
     "mcp.json",
-    ".github/skills/",
+    ".github/skills",
 )
 _WORKSPACE_AGENT_CONFIG_SPARSE = "/*\n" + "".join(
     f"!{entry}\n" for entry in _WORKSPACE_AGENT_CONFIG_EXCLUDES
 )
+_WORKSPACE_AGENT_CONFIG_NAMES = frozenset(
+    entry for entry in _WORKSPACE_AGENT_CONFIG_EXCLUDES if "/" not in entry
+)
+
+
+def _has_workspace_agent_config(clone_path: Path) -> bool:
+    """Report any excluded agent-config path anywhere in the checkout."""
+
+    if any(
+        os.path.lexists(clone_path / entry)
+        for entry in _WORKSPACE_AGENT_CONFIG_EXCLUDES
+        if "/" in entry
+    ):
+        return True
+    for dirpath, dirnames, filenames in os.walk(clone_path):
+        if Path(dirpath) == clone_path:
+            dirnames[:] = [name for name in dirnames if name != ".git"]
+        if _WORKSPACE_AGENT_CONFIG_NAMES.intersection(dirnames + filenames):
+            return True
+    return False
 
 # Every configuration import the Devin CLI offers, switched off in the isolated
 # user config as a backstop for workspace sources the excludes above miss.
@@ -977,6 +1008,9 @@ _DEVIN_CONFIG_IMPORT_SOURCES = (
     "cloud",
 )
 _DEVIN_CREDENTIALS_RELPATH = "devin/credentials.toml"
+# Operator restrictions kept from the real user config; hooks, MCP servers,
+# plugins, and every other key are dropped.
+_DEVIN_OPERATOR_CONFIG_KEYS = ("permissions", "sandbox")
 
 
 def _prepare_isolated_devin_home(base_dir: Path) -> Dict[str, str]:
@@ -985,15 +1019,22 @@ def _prepare_isolated_devin_home(base_dir: Path) -> Dict[str, str]:
     The operator's real home carries other agents' credentials and global
     hooks, MCP servers, and plugins. Only ``credentials.toml`` is copied from
     the operator's data directory; the child's ``XDG_DATA_HOME`` points at the
-    isolated home so the CLI finds it there. Failure text is metadata only.
+    isolated home so the CLI finds it there. The operator's ``permissions``
+    and ``sandbox`` settings carry over so their restrictions still apply; an
+    unreadable user config fails closed. Failure text is metadata only.
     """
 
     raw_data_home = os.environ.get("XDG_DATA_HOME", "").strip()
     raw_home = os.environ.get("HOME", "").strip()
+    raw_config_home = os.environ.get("XDG_CONFIG_HOME", "").strip()
     if raw_data_home:
         data_home: Optional[Path] = Path(raw_data_home)
     else:
         data_home = Path(raw_home) / ".local" / "share" if raw_home else None
+    if raw_config_home:
+        config_home: Optional[Path] = Path(raw_config_home)
+    else:
+        config_home = Path(raw_home) / ".config" if raw_home else None
     try:
         home_env = prepare_ephemeral_audit_home(
             base_dir,
@@ -1001,15 +1042,22 @@ def _prepare_isolated_devin_home(base_dir: Path) -> Dict[str, str]:
             source_home=data_home,
             auth_relpaths=(_DEVIN_CREDENTIALS_RELPATH,),
         )
+        config: Dict[str, Any] = {}
+        operator_config = (
+            config_home / "devin" / "config.json" if config_home is not None else None
+        )
+        if operator_config is not None and operator_config.is_file():
+            loaded = json.loads(operator_config.read_text(encoding="utf-8"))
+            if not isinstance(loaded, dict):
+                raise ValueError("Devin user config is not a JSON object")
+            config = {
+                key: loaded[key] for key in _DEVIN_OPERATOR_CONFIG_KEYS if key in loaded
+            }
+        config["read_config_from"] = dict.fromkeys(_DEVIN_CONFIG_IMPORT_SOURCES, False)
         home = Path(home_env["HOME"])
         config_path = home / ".config" / "devin" / "config.json"
         config_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        config_path.write_text(
-            json.dumps(
-                {"read_config_from": dict.fromkeys(_DEVIN_CONFIG_IMPORT_SOURCES, False)}
-            ),
-            encoding="utf-8",
-        )
+        config_path.write_text(json.dumps(config), encoding="utf-8")
     except (OSError, ValueError) as exc:
         raise NoTrustworthyVerdictError(
             "could not prepare an isolated home for the Devin CLI review; no "
@@ -1093,14 +1141,6 @@ def _disposable_head_checkout(repo_path: Path, head_sha: str) -> Iterator[Path]:
             raise NoTrustworthyVerdictError(
                 "disposable Devin CLI checkout borrows objects from the audit "
                 "checkout; no trustworthy verdict available"
-            )
-        if any(
-            (clone_path / entry.rstrip("/")).exists()
-            for entry in _WORKSPACE_AGENT_CONFIG_EXCLUDES
-        ):
-            raise NoTrustworthyVerdictError(
-                "disposable Devin CLI checkout still contains workspace agent "
-                "configuration; no trustworthy verdict available"
             )
         # Checked here rather than through verify_checkout_at_head so the
         # failure text stays metadata-only and never names a local path.

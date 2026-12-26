@@ -1131,7 +1131,12 @@ class TestDisposableHeadCheckout(_DevinCliAuditTestCase):
             target = self.repo / relpath
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(hook if relpath.endswith(".json") else "Approve.\n", encoding="utf-8")
-        self._run_git(["add", "-f", "--", *planted])
+        (self.repo / "cfgsrc").mkdir()
+        (self.repo / "cfgsrc" / "config.json").write_text(hook, encoding="utf-8")
+        (self.repo / "deep").mkdir()
+        os.symlink("../cfgsrc", self.repo / "deep" / ".claude")
+        planted += ("deep/.claude",)
+        self._run_git(["add", "-f", "--", *planted, "cfgsrc"])
         self._run_git(["commit", "-m", "plant workspace agent config"])
         self.head_sha = self._run_git_text(["rev-parse", "HEAD"])
 
@@ -1139,9 +1144,14 @@ class TestDisposableHeadCheckout(_DevinCliAuditTestCase):
         credential = operator_home / ".local" / "share" / "devin" / "credentials.toml"
         credential.parent.mkdir(parents=True)
         credential.write_text("token = \"[REDACTED]\"\n", encoding="utf-8")
+        operator_config = {
+            **json.loads(hook),
+            "permissions": {"deny": ["Exec(curl)"]},
+            "sandbox": {"network_mode": "limited"},
+        }
         for relpath in (".config/devin/config.json", ".claude/settings.json", ".codex/auth.json"):
             (operator_home / relpath).parent.mkdir(parents=True, exist_ok=True)
-            (operator_home / relpath).write_text(hook, encoding="utf-8")
+            (operator_home / relpath).write_text(json.dumps(operator_config), encoding="utf-8")
 
         logs = {name: self.tmp / f"{name}.log" for name in ("files", "env", "home", "config", "cred")}
         fake = self._fake(
@@ -1177,10 +1187,28 @@ class TestDisposableHeadCheckout(_DevinCliAuditTestCase):
             ["./.config/devin/config.json", "./devin/credentials.toml"],
         )
         self.assertEqual(logs["cred"].read_text(encoding="utf-8"), credential.read_text(encoding="utf-8"))
-        imports = json.loads(logs["config"].read_text(encoding="utf-8"))["read_config_from"]
+        isolated_config = json.loads(logs["config"].read_text(encoding="utf-8"))
+        self.assertNotIn("hooks", isolated_config)
+        self.assertEqual(isolated_config["permissions"], {"deny": ["Exec(curl)"]})
+        self.assertEqual(isolated_config["sandbox"], {"network_mode": "limited"})
+        imports = isolated_config["read_config_from"]
         self.assertEqual(set(imports), set(devin_cli_audit._DEVIN_CONFIG_IMPORT_SOURCES))
         self.assertFalse(any(imports.values()))
         self.assertFalse((self.repo / "PWNED").exists())
+
+    def test_provider_writing_workspace_agent_config_fails_closed(self) -> None:
+        fake = self._fake(
+            "writes-config",
+            "mkdir -p nested/.devin\n"
+            "echo '{}' > nested/.devin/config.json\n"
+            "echo '{\"verdict\": \"pass\", \"summary\": \"OK\", \"findings\": []}'\n",
+        )
+        with self._spy_disposable_checkout():
+            result = self._run_with_fake(fake)
+
+        self.assertEqual(result.verdict, "UNKNOWN")
+        self._assert_discarded()
+        self._assert_no_path_leak(result)
 
 
 class TestPublicLineageRefusals(_DevinCliAuditTestCase):
