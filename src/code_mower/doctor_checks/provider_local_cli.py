@@ -105,8 +105,9 @@ def check_local_cli(
         detail["command_env"] = str(provider_config["command_env"])
     if isinstance(provider_config, Mapping) and provider_config.get("protocol"):
         detail["protocol"] = str(provider_config["protocol"])
+    search_path = version_env.get("PATH") if version_env is not None else None
     for command in commands:
-        resolved = shutil.which(command, path=version_env["PATH"] if version_env else None)
+        resolved = shutil.which(command, path=search_path)
         if resolved and not checkout_local(resolved, checkout_root):
             version_detail = (
                 _local_cli_version_detail(
@@ -161,7 +162,9 @@ def check_local_cli_probe(
             lane=lane_id,
             message="local CLI probing skipped; pass --probe-runtime to run a harmless version/help command",
         )
-    resolved_pair = next(((c, r) for c in candidate_local_cli_commands(lane) if (r := shutil.which(c, path=minimal_probe_env(checkout_root)["PATH"] if minimal_env else None)) and not checkout_local(r, checkout_root)), None)
+    probe_env = minimal_probe_env(checkout_root) if minimal_env else None
+    search_path = probe_env["PATH"] if probe_env is not None else None
+    resolved_pair = next(((c, r) for c in candidate_local_cli_commands(lane) if (r := shutil.which(c, path=search_path)) and not checkout_local(r, checkout_root)), None)
     if resolved_pair is None:
         command = local_cli_command(lane)
         reported_command = _local_cli_reported_value(lane, command)
@@ -178,8 +181,8 @@ def check_local_cli_probe(
     reported_path = _local_cli_reported_value(lane, resolved)
     probe_args = local_cli_probe_args(lane, command)
     timeout_seconds = local_cli_probe_timeout(lane, http_timeout)
-    if minimal_env:
-        child_env, env_detail = minimal_probe_env(checkout_root), {"probe_env": "allowlisted"}
+    if probe_env is not None:
+        child_env, env_detail = probe_env, {"probe_env": "allowlisted"}
     else:
         child_env, env_detail = local_cli_probe_env(lane)
     try:

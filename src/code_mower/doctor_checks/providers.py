@@ -314,6 +314,7 @@ def check_lane_runtime(
         trusted_lane = trusted_legacy_cli_lane(lane)
         cfg = trusted_lane["provider_config"] if trusted_lane is not None else {}
         has_probe = "doctor_probe_args" in cfg
+        root = checkout_root(repo_root)
         if trusted_lane is None:
             checks.append(_untrusted_local_cli_lookup(lane_id, lane))
         else:
@@ -322,8 +323,8 @@ def check_lane_runtime(
                     lane_id,
                     trusted_lane,
                     detect_version=has_probe,
-                    version_env=minimal_probe_env(checkout_root(repo_root)),
-                    checkout_root=checkout_root(repo_root),
+                    version_env=minimal_probe_env(root),
+                    checkout_root=root,
                 )
             )
         if not has_probe:
@@ -336,7 +337,7 @@ def check_lane_runtime(
                     probe_runtime=probe_runtime,
                     http_timeout=http_timeout,
                     minimal_env=True,
-                    checkout_root=checkout_root(repo_root),
+                    checkout_root=root,
                 )
             )
     elif driver == "api_model":

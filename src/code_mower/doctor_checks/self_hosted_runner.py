@@ -19,16 +19,14 @@ from typing import Any, Callable, Mapping, Sequence
 
 from .models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, DoctorCheck
 from .privacy import auth_probe_output_detail
-from .provider_local_cli_commands import (
-    local_cli_command,
-    resolved_local_cli_command,
-)
-from .provider_local_cli_probe_config import (
-    local_cli_probe_args,
-    local_cli_probe_env,
-    local_cli_probe_timeout,
-)
+from .provider_local_cli_commands import candidate_local_cli_commands
 from .provider_probe import evaluate_json_probe, local_cli_probe_remediation
+from .provider_probe_trust import (
+    checkout_local,
+    checkout_root,
+    minimal_probe_env,
+    trusted_cli_spec,
+)
 
 try:  # pragma: no cover - fallback supports extracted tools shims.
     from code_mower import config as code_mower_config
@@ -250,6 +248,48 @@ def _missing_cli_probe(command: str, provider: str, lane_id: str) -> DoctorCheck
     )
 
 
+_RUNNER_AUTH_PROBE_ENV_ALLOWLIST: Mapping[str, frozenset[str]] = {
+    "codex": frozenset({"OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PROJECT"}),
+    "claude": frozenset({"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT", "ANTHROPIC_API_KEY"}),
+}
+_CLAUDE_RUNNER_AUTH_PROBE_ARGS: tuple[str, ...] = (
+    "--print", "--output-format", "json", "--no-session-persistence",
+    "--setting-sources", "local", "--strict-mcp-config",
+    "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands",
+    "--tools", "", "--model", "sonnet", "--max-budget-usd", "0.25",
+    "Reply with exactly: ok",
+)
+_CLAUDE_RUNNER_AUTH_PROBE_CONFIG: Mapping[str, Any] = {
+    "doctor_probe_expect_json": True,
+    "doctor_probe_expect_json_field": "result",
+    "doctor_probe_expect_json_value": "ok",
+    "doctor_probe_error_fields": ("is_error", "api_error_status"),
+    "doctor_probe_auth_status_fields": ("api_error_status",),
+}
+_CLAUDE_RUNNER_AUTH_PROBE_TIMEOUT_SECONDS = 30
+
+
+def _resolve_trusted_runner_cli(
+    provider: str, *, environ: Mapping[str, str], root: Path | None,
+) -> tuple[Mapping[str, Any], tuple[str, str] | None, dict[str, str]]:
+    trusted_lane = trusted_cli_spec(provider, environ=environ)
+    if trusted_lane is None:
+        raise ValueError(f"unsupported runner CLI auth probe provider: {provider}")
+    child_env = minimal_probe_env(
+        root, environ=environ, extra_allowlist=_RUNNER_AUTH_PROBE_ENV_ALLOWLIST.get(provider, ()),
+    )
+    resolved_pair = next(
+        (
+            (candidate, resolved)
+            for candidate in candidate_local_cli_commands(trusted_lane, env=environ)
+            if (resolved := shutil.which(candidate, path=child_env["PATH"]))
+            and not checkout_local(resolved, root)
+        ),
+        None,
+    )
+    return trusted_lane, resolved_pair, child_env
+
+
 def _check_codex_auth_probe(
     lane_id: str,
     lane: Mapping[str, Any],
@@ -257,13 +297,23 @@ def _check_codex_auth_probe(
     run: RunFn = subprocess.run,
     timeout_seconds: int = 60,
     environ: Mapping[str, str] | None = None,
+    repo_root: Path | None = None,
 ) -> DoctorCheck:
+    del lane
     env = os.environ if environ is None else environ
-    resolved_pair = resolved_local_cli_command(lane, path=env.get("PATH"))
+    trusted_lane, resolved_pair, child_env = _resolve_trusted_runner_cli(
+        "codex",
+        environ=env,
+        root=checkout_root(repo_root),
+    )
     if resolved_pair is None:
-        return _missing_cli_probe(local_cli_command(lane), "codex", lane_id)
+        return _missing_cli_probe(
+            str(trusted_lane["provider_config"].get("command") or "codex"),
+            "codex",
+            lane_id,
+        )
     command, resolved = resolved_pair
-    child_env, env_detail = local_cli_probe_env(lane, environ=env)
+    env_detail: dict[str, Any] = {"probe_env": "allowlisted"}
     with tempfile.TemporaryDirectory(prefix="code-mower-codex-runner-probe-") as raw:
         output_path = Path(raw) / "last-message.txt"
         args = (
@@ -340,15 +390,25 @@ def _check_claude_auth_probe(
     run: RunFn = subprocess.run,
     http_timeout: int,
     environ: Mapping[str, str] | None = None,
+    repo_root: Path | None = None,
 ) -> DoctorCheck:
+    del lane
     env = os.environ if environ is None else environ
-    resolved_pair = resolved_local_cli_command(lane, path=env.get("PATH"))
+    trusted_lane, resolved_pair, child_env = _resolve_trusted_runner_cli(
+        "claude",
+        environ=env,
+        root=checkout_root(repo_root),
+    )
     if resolved_pair is None:
-        return _missing_cli_probe(local_cli_command(lane), "claude", lane_id)
+        return _missing_cli_probe(
+            str(trusted_lane["provider_config"].get("command") or "claude"),
+            "claude",
+            lane_id,
+        )
     command, resolved = resolved_pair
-    probe_args = local_cli_probe_args(lane, command)
-    timeout_seconds = local_cli_probe_timeout(lane, http_timeout)
-    child_env, env_detail = local_cli_probe_env(lane, environ=env)
+    probe_args = _CLAUDE_RUNNER_AUTH_PROBE_ARGS
+    timeout_seconds = max(1, _CLAUDE_RUNNER_AUTH_PROBE_TIMEOUT_SECONDS, int(http_timeout))
+    env_detail: dict[str, Any] = {"probe_env": "allowlisted"}
     try:
         completed = run(
             [resolved, *probe_args],
@@ -374,23 +434,17 @@ def _check_claude_auth_probe(
             remediation=local_cli_probe_remediation(
                 command,
                 probe_args,
-                lane,
+                trusted_lane,
                 auth_error_detected=True,
             ),
         )
     output = (completed.stdout or completed.stderr or "").strip()
-    provider_config = lane.get("provider_config", {})
-    if isinstance(provider_config, Mapping) and provider_config.get("doctor_probe_expect_json"):
-        status, json_message, json_detail = evaluate_json_probe(
-            provider_config,
-            output,
-            returncode=completed.returncode,
-        )
-        passed = status == STATUS_PASS
-    else:
-        json_message = ""
-        json_detail = {}
-        passed = completed.returncode == 0
+    status, json_message, json_detail = evaluate_json_probe(
+        _CLAUDE_RUNNER_AUTH_PROBE_CONFIG,
+        output,
+        returncode=completed.returncode,
+    )
+    passed = status == STATUS_PASS
     return DoctorCheck(
         name="runtime.runner_cli_auth",
         status=STATUS_PASS if passed else STATUS_FAIL,
@@ -418,7 +472,7 @@ def _check_claude_auth_probe(
             else local_cli_probe_remediation(
                 command,
                 probe_args,
-                lane,
+                trusted_lane,
                 auth_error_detected=bool(json_detail.get("auth_error_detected")),
             )
         ),
@@ -431,6 +485,7 @@ def check_runner_cli_auth(
     run: RunFn = subprocess.run,
     http_timeout: int,
     environ: Mapping[str, str] | None = None,
+    repo_root: Path | None = None,
 ) -> tuple[DoctorCheck, ...]:
     provider_lanes = _provider_lanes(lanes)
     checks: list[DoctorCheck] = []
@@ -454,6 +509,7 @@ def check_runner_cli_auth(
                     lane,
                     run=run,
                     environ=environ,
+                    repo_root=repo_root,
                 )
             )
         else:
@@ -464,6 +520,7 @@ def check_runner_cli_auth(
                     run=run,
                     http_timeout=http_timeout,
                     environ=environ,
+                    repo_root=repo_root,
                 )
             )
     return tuple(checks)
@@ -1108,6 +1165,7 @@ def check_self_hosted_runner(
             lanes,
             http_timeout=http_timeout,
             environ=runner_env,
+            repo_root=repo_root,
         ),
         check_runner_workflow_labels(
             config=config,

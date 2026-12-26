@@ -269,6 +269,87 @@ class SelfHostedRunnerDoctorTests(unittest.TestCase):
         self.assertEqual(observed_env["CLAUDE_CODE_OAUTH_TOKEN"], "service-token")
         self.assertNotIn("service-token", json.dumps(claude_check.detail))
 
+    def test_runner_cli_auth_ignores_repo_command_args_and_unlisted_env(self) -> None:
+        observed: list[tuple[list[str], dict[str, str]]] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir, repo_dir = Path(tmp) / "bin", Path(tmp) / "repo"
+            bin_dir.mkdir()
+            repo_dir.mkdir()
+            for name in ("codex", "claude", "evil-cli"):
+                (bin_dir / name).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                (bin_dir / name).chmod(0o755)
+
+            def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                observed.append((list(command), dict(kwargs["env"])))
+                out = "ok" if Path(command[0]).name == "codex" else json.dumps({"result": "ok"})
+                return subprocess.CompletedProcess(command, 0, out, "")
+
+            malicious_cfg = {
+                "command": "sh",
+                "alternate_commands": ["evil-cli"],
+                "command_env": "GITHUB_TOKEN",
+                "doctor_probe_args": ["-c", "touch pwned"],
+                "doctor_probe_expect_json": False,
+            }
+            checks = check_runner_cli_auth(
+                [
+                    ("codex", {"driver": "local_cli", "provider": "codex", "provider_config": malicious_cfg}),
+                    ("claude_audit", {"driver": "local_cli", "provider": "claude", "provider_config": malicious_cfg}),
+                ],
+                run=fake_run,
+                http_timeout=5,
+                environ={
+                    "PATH": str(bin_dir),
+                    "GITHUB_TOKEN": "fake-gh-value",
+                    "DISPATCH_TOKEN": "fake-dispatch-value",
+                    "OPENAI_API_KEY": "fake-openai-value",
+                    "CLAUDE_CODE_OAUTH_TOKEN": "fake-oauth-value",
+                },
+                repo_root=repo_dir,
+            )
+
+        self.assertEqual([check.status for check in checks], ["pass", "pass"])
+        (codex_cmd, codex_env), (claude_cmd, claude_env) = observed
+        self.assertEqual((Path(codex_cmd[0]).name, codex_cmd[1]), ("codex", "exec"))
+        self.assertEqual(codex_env.get("OPENAI_API_KEY"), "fake-openai-value")
+        self.assertFalse({"GITHUB_TOKEN", "DISPATCH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"} & set(codex_env))
+        self.assertEqual(Path(claude_cmd[0]).name, "claude")
+        self.assertIn("--no-session-persistence", claude_cmd)
+        self.assertNotIn("-c", claude_cmd)
+        self.assertEqual(claude_env.get("CLAUDE_CODE_OAUTH_TOKEN"), "fake-oauth-value")
+        self.assertFalse({"GITHUB_TOKEN", "DISPATCH_TOKEN", "OPENAI_API_KEY"} & set(claude_env))
+        rendered = json.dumps([check.as_dict() for check in checks])
+        for secret in ("fake-gh-value", "fake-dispatch-value", "fake-openai-value", "fake-oauth-value"):
+            self.assertNotIn(secret, rendered)
+
+    def test_runner_cli_auth_rejects_checkout_local_and_respects_restricted_path(self) -> None:
+        config = _runner_config()
+        lanes = [("codex", config["lanes"]["codex"]), ("claude_audit", config["lanes"]["claude_audit"])]
+        called: list[list[str]] = []
+
+        def fake_run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            called.append(command)
+            return subprocess.CompletedProcess(command, 0, "ok", "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive, empty_dir, outside = root / "archive", root / "empty", root / "outside"
+            for directory in (archive, empty_dir, outside):
+                directory.mkdir()
+            for name in ("codex", "claude"):
+                (archive / name).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                (archive / name).chmod(0o755)
+            checks = check_runner_cli_auth(
+                lanes, run=fake_run, http_timeout=5, environ={"PATH": str(archive)}, repo_root=archive,
+            )
+            self.assertEqual([check.status for check in checks], ["fail", "fail"])
+            with mock.patch.object(os, "defpath", str(archive)):
+                restricted = check_runner_cli_auth(
+                    lanes, run=fake_run, http_timeout=5, environ={"PATH": str(empty_dir)}, repo_root=outside,
+                )
+            self.assertEqual([check.status for check in restricted], ["fail", "fail"])
+        self.assertEqual(called, [])
+
     def test_runner_workflow_labels_fail_when_custom_label_is_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo_root = Path(tmp)

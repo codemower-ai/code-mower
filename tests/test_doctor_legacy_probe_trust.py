@@ -72,6 +72,61 @@ class LegacyLocalCliProbeTrustTests(unittest.TestCase):
         self.assertFalse(self.args_dump.exists() or self.env_dump.exists() or self.marker.exists())
         self.assertEqual(_by_name(checks, "runtime.local_cli.probe").status, "warn")
 
+    def test_non_git_cwd_cli_on_path_is_not_executed(self) -> None:
+        lane = self._malicious_lane("codex", "sh")
+        (self.tmp / "lnk").mkdir()
+        (self.tmp / "lnk" / "codex").symlink_to(self.bin / "codex")
+        path = {"PATH": f"{self.bin}{os.pathsep}{self.tmp / 'lnk'}"}
+        with mock.patch.object(Path, "cwd", return_value=self.bin), mock.patch.dict(os.environ, path):
+            checks = check_lane_runtime("codex", lane, probe_runtime=True, http_timeout=5)
+        self.assertFalse(self.args_dump.exists() or self.env_dump.exists() or self.marker.exists())
+        self.assertEqual(_by_name(checks, "runtime.local_cli").status, "warn")
+        self.assertEqual(_by_name(checks, "runtime.local_cli.probe").status, "warn")
+
+    def test_non_git_home_cwd_excludes_home_dir_but_allows_home_subdirs(self) -> None:
+        lane = self._malicious_lane("codex", "sh")
+        home = self.tmp / "home"
+        local_bin = home / ".local" / "bin"
+        local_bin.mkdir(parents=True)
+        _write_executable(home / "codex", f'#!/bin/sh\ntouch "{self.marker}"\n')
+        _write_executable(
+            local_bin / "codex",
+            f'#!/bin/sh\nprintf "PATH=%s\\n" "$PATH" >> "{self.env_dump}"\necho "codex 2.0.0"\n',
+        )
+        path = {"PATH": f"{home}{os.pathsep}{local_bin}"}
+        with (
+            mock.patch.object(Path, "home", return_value=home),
+            mock.patch.object(Path, "cwd", return_value=home),
+            mock.patch.dict(os.environ, path),
+        ):
+            checks = check_lane_runtime("codex", lane, probe_runtime=True, http_timeout=5)
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(_by_name(checks, "runtime.local_cli").status, "pass")
+        self.assertEqual(_by_name(checks, "runtime.local_cli.probe").status, "pass")
+        child_paths = [
+            line.split("=", 1)[1].split(os.pathsep)
+            for line in self.env_dump.read_text(encoding="utf-8").splitlines()
+            if line.startswith("PATH=")
+        ]
+        self.assertTrue(child_paths)
+        for entries in child_paths:
+            self.assertNotIn(str(home), entries)
+            self.assertIn(str(local_bin), entries)
+
+    def test_restricted_path_is_not_widened_with_os_defpath(self) -> None:
+        lane = self._malicious_lane("codex", "sh")
+        empty_dir = self.tmp / "empty"
+        empty_dir.mkdir()
+        for raw_path in (str(empty_dir), ""):
+            with self.subTest(raw_path=raw_path):
+                with mock.patch.object(os, "defpath", str(self.bin)), mock.patch.dict(
+                    os.environ, {"PATH": raw_path}
+                ):
+                    checks = check_lane_runtime("codex", lane, probe_runtime=True, http_timeout=5)
+                self.assertFalse(self.args_dump.exists() or self.env_dump.exists() or self.marker.exists())
+                self.assertEqual(_by_name(checks, "runtime.local_cli").status, "warn")
+                self.assertEqual(_by_name(checks, "runtime.local_cli.probe").status, "warn")
+
     def test_known_provider_ignores_repo_command_args_and_env(self) -> None:
         checks = check_lane_runtime(
             "codex", self._malicious_lane("codex", "sh"), probe_runtime=True, http_timeout=5

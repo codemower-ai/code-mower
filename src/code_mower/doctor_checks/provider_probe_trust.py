@@ -15,7 +15,7 @@ import ipaddress
 import os
 import urllib.parse
 from pathlib import Path
-from typing import Any, Mapping
+from typing import AbstractSet, Any, Mapping, Sequence
 
 from code_mower.package_paths import load_provider_templates
 from .common import local_llm_profiles
@@ -34,13 +34,18 @@ TRUSTED_MODEL_ENV_NAMES = ("LOCAL_LLM_MODEL", "CODE_MOWER_LOCAL_LLM_MODEL")
 _PACKAGED_DISCOVERY_KEYS = ("command", "alternate_commands", "command_env", "local_cli_path_basename_only")
 
 
-def trusted_cli_spec(spec_id: str) -> Mapping[str, Any] | None:
+def trusted_cli_spec(
+    spec_id: str,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> Mapping[str, Any] | None:
     base = _TRUSTED_CLI_SPECS.get(spec_id)
     if base is None:
         return None
+    env = os.environ if environ is None else environ
     cfg = dict(base["provider_config"])
     for env_name in _CLI_ENV_VARS.get(spec_id, ()):
-        if override := os.environ.get(env_name, "").strip():
+        if override := env.get(env_name, "").strip():
             expanded = os.path.expanduser(override)
             unexpanded = expanded.startswith("~")
             return {**base, "provider": "" if unexpanded else base["provider"], "provider_config": {"command": "" if unexpanded else expanded, "doctor_probe_args": cfg["doctor_probe_args"]}}
@@ -81,20 +86,60 @@ def trusted_legacy_cli_lane(lane: Mapping[str, Any]) -> Mapping[str, Any] | None
     return {**spec, "provider_config": {**spec["provider_config"], "local_cli_path_basename_only": True}} if spec and redact else spec
 
 
-def minimal_probe_env(root: Path | None = None) -> dict[str, str]:
-    env = {name: value for name, value in os.environ.items() if name in PROBE_ENV_ALLOWLIST}
-    paths = [p for p in f"{env.get('PATH', '')}{os.pathsep}{os.defpath}".split(os.pathsep) if os.path.isabs(p)]
-    env["PATH"] = os.pathsep.join(p for p in paths if not checkout_local(p, root))
+def _home_dir() -> Path | None:
+    try:
+        return Path.home().resolve()
+    except RuntimeError:
+        return None
+
+
+def _is_broad_non_git_root(root: Path) -> bool:
+    if (root / ".git").exists():
+        return False
+    home = _home_dir()
+    return root == root.parent or (home is not None and root == home)
+
+
+def _path_entry_is_local(entry: str, root: Path | None) -> bool:
+    if root is None:
+        return False
+    normalized = os.path.normpath(entry)
+    real_entry = Path(os.path.realpath(normalized))
+    norm_entry = Path(os.path.realpath(os.path.dirname(normalized) or ".")) / os.path.basename(normalized)
+    if _is_broad_non_git_root(root):
+        return real_entry == root or norm_entry == root
+    return real_entry.is_relative_to(root) or norm_entry.is_relative_to(root)
+
+
+def minimal_probe_env(
+    root: Path | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+    extra_allowlist: Sequence[str] | AbstractSet[str] = (),
+) -> dict[str, str]:
+    source = os.environ if environ is None else environ
+    allowed = PROBE_ENV_ALLOWLIST | frozenset(extra_allowlist) if extra_allowlist else PROBE_ENV_ALLOWLIST
+    env = {name: value for name, value in source.items() if name in allowed}
+    raw_path = source["PATH"] if "PATH" in source else os.defpath
+    paths = [p for p in raw_path.split(os.pathsep) if os.path.isabs(p) and not _path_entry_is_local(p, root)]
+    env["PATH"] = os.pathsep.join(paths)
     return env
 
 
 def checkout_root(repo_root: Path | None = None) -> Path | None:
     start = (repo_root or Path.cwd()).resolve()
-    return next((p for p in (start, *start.parents) if (p / ".git").exists()), None)
+    git_root = next((p for p in (start, *start.parents) if (p / ".git").exists()), None)
+    return git_root if git_root is not None else start
 
 
 def checkout_local(resolved: str, root: Path | None) -> bool:
-    return root is not None and any(Path(os.path.realpath(p)).is_relative_to(root) for p in (resolved, os.path.dirname(resolved) or "."))
+    if root is None:
+        return False
+    real_target = Path(os.path.realpath(resolved))
+    real_dir = Path(os.path.realpath(os.path.dirname(resolved) or "."))
+    if _is_broad_non_git_root(root):
+        return real_target.parent == root or real_dir == root
+    return real_target.is_relative_to(root) or real_dir.is_relative_to(root)
 
 
 def _http_host(url: str) -> str | None:
