@@ -10,11 +10,9 @@ import json
 import os
 import re
 import sys
-import urllib.error
-import urllib.request
 from collections.abc import Callable
 from pathlib import Path
-from types import ModuleType
+from typing import Any
 
 
 def _source_checkout_install_spec() -> str:
@@ -38,62 +36,186 @@ if __package__ in {None, ""}:
     )
 
 from . import __version__
-from . import agent_setup as code_mower_agent_setup
-from . import antigravity_cli_audit_pr
-from . import antigravity_sdk_probe
-from . import app_create as code_mower_app_create
-from . import audit_findings as code_mower_audit_findings
-from . import blind_review_coordinator
-from . import board as code_mower_board
-from . import bootstrap as code_mower_bootstrap
-from . import builder_runs as code_mower_builder_runs
-from . import checks as code_mower_checks
-from . import claude_audit_pr
-from . import claude_cli_bounce
-from . import companion as code_mower_companion
-from . import coderabbit_cli_audit_pr
-from . import devin_cli_audit_pr
-from . import codex_audit_env_preflight
-from . import codex_audit_pr
-from . import codex_audit_schema_smoke
-from . import controller as code_mower_controller
-from . import code_mower_merge
-from . import config as code_mower_config
-from . import decisions as code_mower_decisions
-from . import doctor as code_mower_doctor
-from . import doctor_fleet as code_mower_doctor_fleet
-from . import gemini_cli_audit_pr
-from . import gate_health as code_mower_gate_health
-from .github_app import cli as code_mower_github_app
-from . import grok_build_audit_pr
-from . import hermes_cli_audit_pr
-from . import init as code_mower_init
 from . import integration_plugins as code_mower_integration_plugins
-from . import lane_delivery as code_mower_lane_delivery
-from . import lane_status as code_mower_lane_status
-from . import local_llm_audit_pr
-from . import local_llm_bakeoff
-from . import local_llm_calibration
-from . import local_llm_profiles
-from . import mcp_server as code_mower_mcp_server
-from . import migration as code_mower_migration
-from . import muse_cli_audit_pr
-from . import next_steps as code_mower_next_steps
-from . import package as code_mower_package
-from . import policy_profiles as code_mower_policy_profiles
-from . import preflight as code_mower_preflight
-from . import prompts as code_mower_prompts
-from . import replay as code_mower_replay
-from . import runners as code_mower_runners
-from . import self_update as code_mower_self_update
-from . import session as code_mower_session
-from . import smoke as code_mower_smoke
-from . import stats as code_mower_stats
-from . import upgrade as code_mower_upgrade
-from . import work_orders as code_mower_work_orders
-from . import worker_service as code_mower_worker_service
-from .provider_registry import REFERENCE_PROVIDERS
-from .providers import build_provider_model_env_report
+
+_MISSING = object()
+
+
+def _load_lazy_attr(name: str) -> Any:
+    match name:
+        case "code_mower_agent_setup":
+            from . import agent_setup
+            return agent_setup
+        case "antigravity_cli_audit_pr":
+            from . import antigravity_cli_audit_pr
+            return antigravity_cli_audit_pr
+        case "antigravity_sdk_probe":
+            from . import antigravity_sdk_probe
+            return antigravity_sdk_probe
+        case "code_mower_app_create":
+            from . import app_create
+            return app_create
+        case "code_mower_audit_findings":
+            from . import audit_findings
+            return audit_findings
+        case "blind_review_coordinator":
+            from . import blind_review_coordinator
+            return blind_review_coordinator
+        case "code_mower_board":
+            from . import board
+            return board
+        case "code_mower_bootstrap":
+            from . import bootstrap
+            return bootstrap
+        case "code_mower_builder_runs":
+            from . import builder_runs
+            return builder_runs
+        case "code_mower_checks":
+            from . import checks
+            return checks
+        case "claude_audit_pr":
+            from . import claude_audit_pr
+            return claude_audit_pr
+        case "claude_cli_bounce":
+            from . import claude_cli_bounce
+            return claude_cli_bounce
+        case "code_mower_companion":
+            from . import companion
+            return companion
+        case "coderabbit_cli_audit_pr":
+            from . import coderabbit_cli_audit_pr
+            return coderabbit_cli_audit_pr
+        case "devin_cli_audit_pr":
+            from . import devin_cli_audit_pr
+            return devin_cli_audit_pr
+        case "codex_audit_env_preflight":
+            from . import codex_audit_env_preflight
+            return codex_audit_env_preflight
+        case "codex_audit_pr":
+            from . import codex_audit_pr
+            return codex_audit_pr
+        case "codex_audit_schema_smoke":
+            from . import codex_audit_schema_smoke
+            return codex_audit_schema_smoke
+        case "code_mower_controller":
+            from . import controller
+            return controller
+        case "code_mower_merge":
+            from . import code_mower_merge
+            return code_mower_merge
+        case "code_mower_config":
+            from . import config
+            return config
+        case "code_mower_decisions":
+            from . import decisions
+            return decisions
+        case "code_mower_doctor":
+            from . import doctor
+            return doctor
+        case "code_mower_doctor_fleet":
+            from . import doctor_fleet
+            return doctor_fleet
+        case "gemini_cli_audit_pr":
+            from . import gemini_cli_audit_pr
+            return gemini_cli_audit_pr
+        case "code_mower_gate_health":
+            from . import gate_health
+            return gate_health
+        case "code_mower_github_app":
+            from .github_app import cli as github_app_cli
+            return github_app_cli
+        case "grok_build_audit_pr":
+            from . import grok_build_audit_pr
+            return grok_build_audit_pr
+        case "hermes_cli_audit_pr":
+            from . import hermes_cli_audit_pr
+            return hermes_cli_audit_pr
+        case "code_mower_init":
+            from . import init
+            return init
+        case "code_mower_lane_delivery":
+            from . import lane_delivery
+            return lane_delivery
+        case "code_mower_lane_status":
+            from . import lane_status
+            return lane_status
+        case "local_llm_audit_pr":
+            from . import local_llm_audit_pr
+            return local_llm_audit_pr
+        case "local_llm_bakeoff":
+            from . import local_llm_bakeoff
+            return local_llm_bakeoff
+        case "local_llm_calibration":
+            from . import local_llm_calibration
+            return local_llm_calibration
+        case "local_llm_profiles":
+            from . import local_llm_profiles
+            return local_llm_profiles
+        case "code_mower_mcp_server":
+            from . import mcp_server
+            return mcp_server
+        case "code_mower_migration":
+            from . import migration
+            return migration
+        case "muse_cli_audit_pr":
+            from . import muse_cli_audit_pr
+            return muse_cli_audit_pr
+        case "code_mower_next_steps":
+            from . import next_steps
+            return next_steps
+        case "code_mower_package":
+            from . import package
+            return package
+        case "code_mower_policy_profiles":
+            from . import policy_profiles
+            return policy_profiles
+        case "code_mower_preflight":
+            from . import preflight
+            return preflight
+        case "code_mower_prompts":
+            from . import prompts
+            return prompts
+        case "code_mower_replay":
+            from . import replay
+            return replay
+        case "code_mower_runners":
+            from . import runners
+            return runners
+        case "code_mower_self_update":
+            from . import self_update
+            return self_update
+        case "code_mower_session":
+            from . import session
+            return session
+        case "code_mower_smoke":
+            from . import smoke
+            return smoke
+        case "code_mower_stats":
+            from . import stats
+            return stats
+        case "code_mower_upgrade":
+            from . import upgrade
+            return upgrade
+        case "code_mower_work_orders":
+            from . import work_orders
+            return work_orders
+        case "code_mower_worker_service":
+            from . import worker_service
+            return worker_service
+        case "REFERENCE_PROVIDERS":
+            from .provider_registry import REFERENCE_PROVIDERS
+            return REFERENCE_PROVIDERS
+        case "build_provider_model_env_report":
+            from .providers import build_provider_model_env_report
+            return build_provider_model_env_report
+        case _:
+            return _MISSING
+
+
+def _resolve_attr(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    return __getattr__(name)
 
 
 def _has_positional_config(argv: list[str], options_with_values: set[str]) -> bool:
@@ -132,7 +254,7 @@ def _has_option(argv: list[str], option: str) -> bool:
 
 
 def _resolve_provider_templates_path(path_text: str) -> Path:
-    return code_mower_package.resolve_provider_templates_path(path_text)
+    return _resolve_attr("code_mower_package").resolve_provider_templates_path(path_text)
 
 
 def _config_main(argv: list[str]) -> int:
@@ -144,6 +266,7 @@ def _config_main(argv: list[str]) -> int:
     plan.add_argument("config", nargs="?", default="code-mower.yml")
     plan.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
+    code_mower_config = _resolve_attr("code_mower_config")
 
     if args.command == "validate":
         return code_mower_config.main([args.config, "--validate-only"])
@@ -188,6 +311,8 @@ def _providers_main(argv: list[str]) -> int:
     )
     args = parser.parse_args(argv)
 
+    code_mower_package = _resolve_attr("code_mower_package")
+    code_mower_config = _resolve_attr("code_mower_config")
     try:
         provider_templates_path = (
             _resolve_provider_templates_path(code_mower_package.DEFAULT_PROVIDER_TEMPLATES)
@@ -208,6 +333,8 @@ def _providers_main(argv: list[str]) -> int:
         return 0
 
     if args.command == "provenance-env":
+        build_provider_model_env_report = _resolve_attr("build_provider_model_env_report")
+        REFERENCE_PROVIDERS = _resolve_attr("REFERENCE_PROVIDERS")
         report = build_provider_model_env_report(
             REFERENCE_PROVIDERS,
             providers=tuple(args.provider),
@@ -258,6 +385,7 @@ def _providers_main(argv: list[str]) -> int:
         return 0
 
     if args.command == "antigravity-sdk-probe":
+        antigravity_sdk_probe = _resolve_attr("antigravity_sdk_probe")
         report = antigravity_sdk_probe.probe_antigravity_sdk(
             import_api=args.import_api,
         )
@@ -310,6 +438,8 @@ def _providers_main(argv: list[str]) -> int:
 
 
 def _fetch_local_llm_models(api_base: str, api_key: str, timeout: int = 10) -> list[str]:
+    import urllib.request
+
     request = urllib.request.Request(
         f"{api_base.rstrip('/')}/models",
         headers={
@@ -328,6 +458,7 @@ def _fetch_local_llm_models(api_base: str, api_key: str, timeout: int = 10) -> l
 
 
 def _local_llm_main(argv: list[str]) -> int:
+    local_llm_profiles = _resolve_attr("local_llm_profiles")
     parser = argparse.ArgumentParser(prog="code-mower local-llm")
     subparsers = parser.add_subparsers(dest="command", required=True)
     profiles = subparsers.add_parser("profiles")
@@ -358,11 +489,11 @@ def _local_llm_main(argv: list[str]) -> int:
     args, rest = parser.parse_known_args(argv)
 
     if args.command == "audit":
-        return local_llm_audit_pr.main(rest)
+        return _resolve_attr("local_llm_audit_pr").main(rest)
     if args.command == "bakeoff":
-        return local_llm_bakeoff.main(rest)
+        return _resolve_attr("local_llm_bakeoff").main(rest)
     if args.command == "calibrate":
-        return local_llm_calibration.main(rest)
+        return _resolve_attr("local_llm_calibration").main(rest)
     if args.command == "profiles":
         data = [profile.as_dict() for profile in local_llm_profiles.list_profiles()]
         if args.json:
@@ -372,6 +503,9 @@ def _local_llm_main(argv: list[str]) -> int:
                 print(f"{profile['profile_id']}: {profile['model']} @ {profile['api_base']}")
         return 0
     if args.command == "probe":
+        import urllib.error
+
+        local_llm_audit_pr = _resolve_attr("local_llm_audit_pr")
         try:
             probe_timeout = (
                 args.http_timeout
@@ -543,7 +677,10 @@ _LEGACY_INTEGRATION_ALIASES = {
 }
 
 
-def __getattr__(name: str) -> ModuleType:
+def __getattr__(name: str) -> Any:
+    resolved = _load_lazy_attr(name)
+    if resolved is not _MISSING:
+        return resolved
     command = _LEGACY_INTEGRATION_ALIASES.get(name)
     if command is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -551,6 +688,13 @@ def __getattr__(name: str) -> ModuleType:
     if plugin is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     return importlib.import_module(plugin.target_for_command(command)[0])
+
+
+def _make_lazy_handler(attr_name: str, entrypoint: str = "main") -> CommandHandler:
+    def dispatch(argv: list[str]) -> int:
+        return getattr(_resolve_attr(attr_name), entrypoint)(argv)
+
+    return dispatch
 
 
 def _make_optional_integration_handler(cmd: str) -> CommandHandler:
@@ -567,23 +711,23 @@ def _make_optional_integration_handler(cmd: str) -> CommandHandler:
 
 def _init_main(argv: list[str]) -> int:
     if argv[:1] == ["project-context"]:
-        return code_mower_work_orders.project_context_main(["init", *argv[1:]])
-    return code_mower_init.main(argv)
+        return _resolve_attr("code_mower_work_orders").project_context_main(["init", *argv[1:]])
+    return _resolve_attr("code_mower_init").main(argv)
 
 
 def _package_main(argv: list[str]) -> int:
-    return code_mower_package.main(argv)
+    return _resolve_attr("code_mower_package").main(argv)
 
 
 def _policy_main(argv: list[str]) -> int:
-    return code_mower_policy_profiles.main_policy(argv)
+    return _resolve_attr("code_mower_policy_profiles").main_policy(argv)
 
 
 def _gate_main(argv: list[str]) -> int:
     if argv[:1] == ["decide"]:
-        return code_mower_decisions.main(argv[1:])
+        return _resolve_attr("code_mower_decisions").main(argv[1:])
     if argv[:1] == ["explain"]:
-        return code_mower_policy_profiles.main_gate(argv)
+        return _resolve_attr("code_mower_policy_profiles").main_gate(argv)
 
     parser = argparse.ArgumentParser(
         prog="code-mower gate",
@@ -666,71 +810,71 @@ def _top_level_help(show_all: bool) -> str:
 
 
 COMMAND_HANDLERS: dict[str, CommandHandler] = {
-    "agent": code_mower_agent_setup.main,
-    "antigravity-cli": antigravity_cli_audit_pr.main,
-    "app": code_mower_app_create.main,
-    "audit-findings": code_mower_audit_findings.main,
-    "blind-review": blind_review_coordinator.main,
-    "board": code_mower_board.main,
-    "bootstrap": code_mower_bootstrap.main,
-    "builder": code_mower_builder_runs.main,
+    "agent": _make_lazy_handler("code_mower_agent_setup"),
+    "antigravity-cli": _make_lazy_handler("antigravity_cli_audit_pr"),
+    "app": _make_lazy_handler("code_mower_app_create"),
+    "audit-findings": _make_lazy_handler("code_mower_audit_findings"),
+    "blind-review": _make_lazy_handler("blind_review_coordinator"),
+    "board": _make_lazy_handler("code_mower_board"),
+    "bootstrap": _make_lazy_handler("code_mower_bootstrap"),
+    "builder": _make_lazy_handler("code_mower_builder_runs"),
     "builder-experiment": _make_optional_integration_handler("builder-experiment"),
     "calibration": _make_optional_integration_handler("calibration"),
-    "claude-audit": claude_audit_pr.main,
-    "claude-bounce": claude_cli_bounce.main,
-    "checks": code_mower_checks.main,
+    "claude-audit": _make_lazy_handler("claude_audit_pr"),
+    "claude-bounce": _make_lazy_handler("claude_cli_bounce"),
+    "checks": _make_lazy_handler("code_mower_checks"),
     "cloud": _make_optional_integration_handler("cloud"),
-    "companion": code_mower_companion.main,
+    "companion": _make_lazy_handler("code_mower_companion"),
     "config": _config_main,
-    "context": code_mower_work_orders.context_main,
+    "context": _make_lazy_handler("code_mower_work_orders", "context_main"),
     "context-graph": _make_optional_integration_handler("context-graph"),
     "context-packs": _make_optional_integration_handler("context-packs"),
-    "controller": code_mower_controller.main,
-    "coderabbit-cli": coderabbit_cli_audit_pr.main,
-    "codex-audit": codex_audit_pr.main,
-    "codex-audit-env-preflight": codex_audit_env_preflight.main,
-    "codex-audit-schema-smoke": codex_audit_schema_smoke.main,
-    "decide": code_mower_decisions.main,
-    "devin-cli-audit": devin_cli_audit_pr.main,
-    "doctor": code_mower_doctor.main,
-    "fleet": code_mower_doctor_fleet.main_fleet,
-    "gemini-cli": gemini_cli_audit_pr.main,
+    "controller": _make_lazy_handler("code_mower_controller"),
+    "coderabbit-cli": _make_lazy_handler("coderabbit_cli_audit_pr"),
+    "codex-audit": _make_lazy_handler("codex_audit_pr"),
+    "codex-audit-env-preflight": _make_lazy_handler("codex_audit_env_preflight"),
+    "codex-audit-schema-smoke": _make_lazy_handler("codex_audit_schema_smoke"),
+    "decide": _make_lazy_handler("code_mower_decisions"),
+    "devin-cli-audit": _make_lazy_handler("devin_cli_audit_pr"),
+    "doctor": _make_lazy_handler("code_mower_doctor"),
+    "fleet": _make_lazy_handler("code_mower_doctor_fleet", "main_fleet"),
+    "gemini-cli": _make_lazy_handler("gemini_cli_audit_pr"),
     "gate": _gate_main,
-    "gate-health": code_mower_gate_health.main,
-    "github-app": code_mower_github_app.main,
-    "grok-build": grok_build_audit_pr.main,
-    "hermes-cli": hermes_cli_audit_pr.main,
+    "gate-health": _make_lazy_handler("code_mower_gate_health"),
+    "github-app": _make_lazy_handler("code_mower_github_app"),
+    "grok-build": _make_lazy_handler("grok_build_audit_pr"),
+    "hermes-cli": _make_lazy_handler("hermes_cli_audit_pr"),
     "init": _init_main,
-    "lane-delivery": code_mower_lane_delivery.main,
-    "lanes": code_mower_lane_status.main,
+    "lane-delivery": _make_lazy_handler("code_mower_lane_delivery"),
+    "lanes": _make_lazy_handler("code_mower_lane_status"),
     "local-llm": _local_llm_main,
-    "mcp": code_mower_mcp_server.main,
-    "migration": code_mower_migration.main,
-    "merge-plan": code_mower_merge.main,
-    "muse-cli": muse_cli_audit_pr.main,
-    "next-steps": code_mower_next_steps.main,
+    "mcp": _make_lazy_handler("code_mower_mcp_server"),
+    "migration": _make_lazy_handler("code_mower_migration"),
+    "merge-plan": _make_lazy_handler("code_mower_merge"),
+    "muse-cli": _make_lazy_handler("muse_cli_audit_pr"),
+    "next-steps": _make_lazy_handler("code_mower_next_steps"),
     "package": _package_main,
-    "plan": code_mower_work_orders.plan_main,
+    "plan": _make_lazy_handler("code_mower_work_orders", "plan_main"),
     "policy": _policy_main,
-    "preflight": code_mower_preflight.main,
-    "project-context": code_mower_work_orders.project_context_main,
-    "prompts": code_mower_prompts.main,
+    "preflight": _make_lazy_handler("code_mower_preflight"),
+    "project-context": _make_lazy_handler("code_mower_work_orders", "project_context_main"),
+    "prompts": _make_lazy_handler("code_mower_prompts"),
     "productivity": _make_optional_integration_handler("productivity"),
     "providers": _providers_main,
     "release": _make_optional_integration_handler("release"),
-    "replay": code_mower_replay.main,
+    "replay": _make_lazy_handler("code_mower_replay"),
     "reviewer-metrics": _make_optional_integration_handler("reviewer-metrics"),
-    "runners": code_mower_runners.main,
-    "self-update": code_mower_self_update.main,
-    "session": code_mower_session.main,
+    "runners": _make_lazy_handler("code_mower_runners"),
+    "self-update": _make_lazy_handler("code_mower_self_update"),
+    "session": _make_lazy_handler("code_mower_session"),
     "slack": _make_optional_integration_handler("slack"),
-    "smoke": code_mower_smoke.main,
-    "stats": code_mower_stats.main,
+    "smoke": _make_lazy_handler("code_mower_smoke"),
+    "stats": _make_lazy_handler("code_mower_stats"),
     "telemetry": _make_optional_integration_handler("telemetry"),
     "tracker": _make_optional_integration_handler("tracker"),
-    "upgrade": code_mower_upgrade.main,
-    "work-order": code_mower_work_orders.work_order_main,
-    "worker": code_mower_worker_service.main,
+    "upgrade": _make_lazy_handler("code_mower_upgrade"),
+    "work-order": _make_lazy_handler("code_mower_work_orders", "work_order_main"),
+    "worker": _make_lazy_handler("code_mower_worker_service"),
 }
 
 
