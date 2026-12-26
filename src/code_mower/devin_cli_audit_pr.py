@@ -914,6 +914,8 @@ def _verify_disposable_checkout(clone_path: Path, head_sha: str, when: str) -> N
     try:
         cloned_head = local_head_sha(clone_path)
         status = working_tree_status(clone_path)
+        # Sparse-excluded paths are invisible to status, so check them directly.
+        has_agent_config = _has_workspace_agent_config(clone_path)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
         raise NoTrustworthyVerdictError(
             f"could not verify the disposable Devin CLI checkout {when} the "
@@ -929,8 +931,7 @@ def _verify_disposable_checkout(clone_path: Path, head_sha: str, when: str) -> N
             f"disposable Devin CLI checkout has uncommitted changes {when} the "
             "review; no trustworthy verdict available"
         )
-    # Sparse-excluded paths are invisible to status, so check them directly.
-    if _has_workspace_agent_config(clone_path):
+    if has_agent_config:
         raise NoTrustworthyVerdictError(
             f"disposable Devin CLI checkout contains workspace agent "
             f"configuration {when} the review; no trustworthy verdict available"
@@ -977,6 +978,10 @@ _WORKSPACE_AGENT_CONFIG_NAMES = frozenset(
 )
 
 
+def _raise_walk_error(exc: OSError) -> None:
+    raise exc
+
+
 def _has_workspace_agent_config(clone_path: Path) -> bool:
     """Report any excluded agent-config path anywhere in the checkout."""
 
@@ -986,7 +991,7 @@ def _has_workspace_agent_config(clone_path: Path) -> bool:
         if "/" in entry
     ):
         return True
-    for dirpath, dirnames, filenames in os.walk(clone_path):
+    for dirpath, dirnames, filenames in os.walk(clone_path, onerror=_raise_walk_error):
         if Path(dirpath) == clone_path:
             dirnames[:] = [name for name in dirnames if name != ".git"]
         if _WORKSPACE_AGENT_CONFIG_NAMES.intersection(dirnames + filenames):
@@ -1010,10 +1015,10 @@ _DEVIN_CONFIG_IMPORT_SOURCES = (
 _DEVIN_CREDENTIALS_RELPATH = "devin/credentials.toml"
 # Top-level operator user-config keys that only add capability or set
 # preferences, so leaving them out of the isolated home never loosens a
-# restriction. Any other key (``permissions``, ``sandbox``, or one this list
-# does not know) fails closed rather than being dropped or relocated.
+# restriction. Any other key (``permissions``, ``sandbox``, ``hooks``, or one
+# this list does not know) fails closed rather than being dropped or relocated.
 _DEVIN_DROPPABLE_OPERATOR_CONFIG_KEYS = frozenset(
-    ("agent", "theme_mode", "read_config_from", "hooks", "mcpServers")
+    ("agent", "theme_mode", "read_config_from", "mcpServers")
 )
 
 
@@ -1050,7 +1055,12 @@ def _prepare_isolated_devin_home(base_dir: Path) -> Dict[str, str]:
         operator_config = (
             config_home / "devin" / "config.json" if config_home is not None else None
         )
-        if operator_config is not None and os.path.lexists(operator_config):
+        try:
+            if operator_config is not None:
+                os.lstat(operator_config)
+        except FileNotFoundError:
+            operator_config = None
+        if operator_config is not None:
             loaded = json.loads(operator_config.read_text(encoding="utf-8"))
             if not isinstance(loaded, dict) or not set(loaded).issubset(
                 _DEVIN_DROPPABLE_OPERATOR_CONFIG_KEYS

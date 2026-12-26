@@ -393,8 +393,9 @@ isolated throwaway `HOME` holding only a copy of the operator's Devin
 import, never the operator's real home or other agents' credentials. So that
 no operator restriction is silently dropped, the run fails closed unless the
 operator's Devin user config is absent or strict JSON setting only `agent`,
-`theme_mode`, `read_config_from`, `hooks`, or `mcpServers`. Any excluded path
-that appears in the clone before or after the run also fails closed.
+`theme_mode`, `read_config_from`, or `mcpServers`. Any excluded path that
+appears in the clone before or after the run, or an unreadable directory in
+the clone, also fails closed.
 
 The path must point at an existing checkout of the pull request head. It must
 not be the Code Mower support checkout or the wrapper's current working

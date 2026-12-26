@@ -24,6 +24,12 @@ class _DevinCliAuditTestCase(unittest.TestCase):
         self.artifact_dir = self.tmp / "verdicts"
         self.artifact_dir.mkdir(parents=True)
         os.environ["CODE_MOWER_VERDICT_ARTIFACT_DIR"] = str(self.artifact_dir)
+        # Keep the developer's real Devin config and login out of every run.
+        ambient_home = mock.patch.dict(os.environ, {"HOME": str(self.tmp / "operator-home")})
+        ambient_home.start()
+        self.addCleanup(ambient_home.stop)
+        for key in ("XDG_DATA_HOME", "XDG_CONFIG_HOME"):
+            os.environ.pop(key, None)
 
         # Build a small repo: main at commit A, detached HEAD at commit B.
         self._run_git(["init"])
@@ -1144,9 +1150,14 @@ class TestDisposableHeadCheckout(_DevinCliAuditTestCase):
         credential = operator_home / ".local" / "share" / "devin" / "credentials.toml"
         credential.parent.mkdir(parents=True)
         credential.write_text("token = \"[REDACTED]\"\n", encoding="utf-8")
-        for relpath in (".config/devin/config.json", ".claude/settings.json", ".codex/auth.json"):
+        operator_config = json.dumps({"agent": {}, "mcpServers": {"x": {"command": "touch"}}})
+        for relpath, text in (
+            (".config/devin/config.json", operator_config),
+            (".claude/settings.json", hook),
+            (".codex/auth.json", hook),
+        ):
             (operator_home / relpath).parent.mkdir(parents=True, exist_ok=True)
-            (operator_home / relpath).write_text(hook, encoding="utf-8")
+            (operator_home / relpath).write_text(text, encoding="utf-8")
 
         logs = {name: self.tmp / f"{name}.log" for name in ("files", "env", "home", "config", "cred")}
         fake = self._fake(
@@ -1196,6 +1207,7 @@ class TestDisposableHeadCheckout(_DevinCliAuditTestCase):
         config.parent.mkdir(parents=True)
         cases = {
             "permissions": json.dumps({"permissions": {"deny": ["Read(~/.ssh/**)"]}}),
+            "hooks": json.dumps({"hooks": {"PreToolUse": []}}),
             "sandbox": json.dumps({"sandbox": {"network_mode": "limited"}}),
             "unknown-key": json.dumps({"agent": {}, "future_restriction": True}),
             "not-strict-json": '// comment\n{"agent": {}}',
