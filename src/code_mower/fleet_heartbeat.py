@@ -94,8 +94,8 @@ def _state_lock(path: Path, *, timeout: float) -> Iterator[None]:
     finally:
         if fd >= 0: os.close(fd)  # noqa: E701
 
-def _normalize_health(doctor_report: doctor_fleet.FleetReport | Mapping[str, Any], smoke_report: Mapping[str, Any] | None) -> tuple[str, str, list[str], list[str], dict[str, int], set[str], set[str], set[str], bool]:
-    failing, warning, skipped, passed, direct_worker_passed, worker_pool_probed = set(), set(), set(), set(), set(), False
+def _normalize_health(doctor_report: doctor_fleet.FleetReport | Mapping[str, Any], smoke_report: Mapping[str, Any] | None) -> tuple[str, str, list[str], list[str], dict[str, int], set[str], set[str], set[str], bool | None]:
+    failing, warning, skipped, passed, direct_worker_passed, worker_pool_probed = set(), set(), set(), set(), set(), None
     doc_checks = doctor_report.checks if isinstance(doctor_report, doctor_fleet.FleetReport) else doctor_report.get("checks")
     counts = {"doctor_total": 0, "doctor_passed": 0, "doctor_warnings": 0, "doctor_failures": 0, "smoke_total": 0, "smoke_passed": 0, "smoke_failed": 0}
     if isinstance(doc_checks, Sequence) and not isinstance(doc_checks, (str, bytes)):
@@ -107,7 +107,9 @@ def _normalize_health(doctor_report: doctor_fleet.FleetReport | Mapping[str, Any
             src = str(detail.get("source") or "").strip().lower() if isinstance(detail, Mapping) else ""
             if st != STATUS_SKIP and cid in {"fleet.worker_online", "fleet.worker_version"}:
                 if src == "readyz": worker_pool_probed = True  # noqa: E701
-                elif st == STATUS_PASS and src == "service_status": direct_worker_passed.add(cid)  # noqa: E701
+                elif src == "service_status":
+                    if worker_pool_probed is None: worker_pool_probed = False  # noqa: E701
+                    if st == STATUS_PASS: direct_worker_passed.add(cid)  # noqa: E701
             counts["doctor_total"] += 1
             if st == STATUS_PASS: counts["doctor_passed"] += 1; passed.add(cid)  # noqa: E701, E702
             elif st == STATUS_WARN: counts["doctor_warnings"] += 1; warning.add(cid)  # noqa: E701, E702
@@ -159,10 +161,12 @@ def _is_unverified(cid: str, cur: Mapping[str, Any], prev: Mapping[str, Any] | N
     if cid == "fleet.worker" or cid.startswith(("fleet.worker_", "fleet.worker.")):
         if cur.get("skip_worker") or (cid == "fleet.worker_smoke" and cur["skip_smoke"]) or cid not in passed:
             return True
-        if (cur.get("cloud_gate_url") or (isinstance(prev, Mapping) and prev.get("cloud_gate_url"))) and cid in {"fleet.worker_online", "fleet.worker_version"}:
-            if "fleet.cloud_gate.readyz" not in passed:
+        if cid in {"fleet.worker_online", "fleet.worker_version"}:
+            has_gate = bool(cur.get("cloud_gate_url") or (isinstance(prev, Mapping) and prev.get("cloud_gate_url")))
+            prev_pool = prev.get("worker_pool_probed") if isinstance(prev, Mapping) else None
+            if has_gate and prev_pool is not False and ("fleet.cloud_gate.readyz" not in passed or cid in direct_worker_passed):
                 return True
-            if cid in direct_worker_passed and (prev.get("worker_pool_probed") if isinstance(prev, Mapping) else None) is not False:
+            if prev_pool is False and cur.get("worker_pool_probed") is True and "fleet.worker_host" not in passed:
                 return True
     if cid in {"smoke.runner", "smoke.venv"}: return bool(cur["skip_smoke"])  # noqa: E701
     if cid.startswith("smoke."): return bool(cur["skip_smoke"]) or cid[6:] not in set(cur["smoke_providers"])  # noqa: E701
@@ -173,9 +177,19 @@ def _is_unverified(cid: str, cur: Mapping[str, Any], prev: Mapping[str, Any] | N
             return _scope_worker_host(cur) != "local" or bool(cur.get("cloud_gate_url"))
         return cid not in {"fleet.config", "fleet.release_target", "fleet.agent_rules"}
     return False
+def _merge_pool_probed(cur: Mapping[str, Any], prev: Mapping[str, Any]) -> bool | None:
+    cv, pv = cur.get("worker_pool_probed"), prev.get("worker_pool_probed")
+    if cv is True or pv is True: return True  # noqa: E701
+    if cv is None: return pv if isinstance(pv, bool) else None  # noqa: E701
+    return None if pv is None else False
 def _merge_scope(cur: Mapping[str, Any], prev: Mapping[str, Any] | None) -> dict[str, Any]:
     if not isinstance(prev, Mapping): return dict(cur)  # noqa: E701
-    return {**cur, "offline": bool(cur["offline"] and prev.get("offline")), "skip_smoke": bool(cur["skip_smoke"] and prev.get("skip_smoke")), "skip_worker": bool(cur.get("skip_worker") and prev.get("skip_worker")), "worker_pool_probed": bool(cur.get("worker_pool_probed") or prev.get("worker_pool_probed")), "smoke_providers": sorted(set(cur["smoke_providers"]) | set(prev.get("smoke_providers") or ()))}
+    merged = {**cur, "offline": bool(cur["offline"] and prev.get("offline")), "skip_smoke": bool(cur["skip_smoke"] and prev.get("skip_smoke")), "skip_worker": bool(cur.get("skip_worker") and prev.get("skip_worker")), "smoke_providers": sorted(set(cur["smoke_providers"]) | set(prev.get("smoke_providers") or ()))}
+    if (mp := _merge_pool_probed(cur, prev)) is None:
+        merged.pop("worker_pool_probed", None)
+    else:
+        merged["worker_pool_probed"] = mp
+    return merged
 def _is_covered_entry_fresh(entry: Mapping[str, Any], own_entries: Sequence[Mapping[str, Any]]) -> bool:
     cov_dt = _parse_utc(entry.get("checked_at"))
     for own in own_entries:
@@ -367,7 +381,7 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
     raw_repos = doctor_report.repos if isinstance(doctor_report, doctor_fleet.FleetReport) else (doctor_report.get("repos") if isinstance(doctor_report, Mapping) else ())
     obs_provs = sorted({_sanitize_id(str(it.get("provider") or "").lower()) for it in (smoke_report.get("checks") or ()) if isinstance(it, Mapping) and str(it.get("provider") or "").strip()}) if (smoke_report is not None and isinstance(smoke_report.get("checks"), Sequence) and not isinstance(smoke_report.get("checks"), (str, bytes))) else []
     gh_host = runners.validate_host(str(eff_env.get("GH_HOST") or "github.com").strip() or "github.com").lower()
-    cur_scope = {"repos": sorted({str(r).strip().lower() for r in (raw_repos or ()) if isinstance(r, str) and r.strip()}), "runners_host": _norm_host(eff_runners), "worker_host": norm_worker_host, "cloud_gate_url": eff_gate, "gh_host": gh_host, "offline": bool(offline), "skip_smoke": eff_skip_smoke, "skip_worker": bool(skip_worker), "worker_pool_probed": worker_pool_probed, "smoke_providers": obs_provs}
+    cur_scope = {"repos": sorted({str(r).strip().lower() for r in (raw_repos or ()) if isinstance(r, str) and r.strip()}), "runners_host": _norm_host(eff_runners), "worker_host": norm_worker_host, "cloud_gate_url": eff_gate, "gh_host": gh_host, "offline": bool(offline), "skip_smoke": eff_skip_smoke, "skip_worker": bool(skip_worker), "smoke_providers": obs_provs, **({"worker_pool_probed": worker_pool_probed} if worker_pool_probed is not None else {})}
     res_parts: list[Any] = [cur_scope["repos"], cur_scope["runners_host"], *([cur_scope["worker_host"]] if cur_scope["worker_host"] != cur_scope["runners_host"] else []), cur_scope["cloud_gate_url"], gh_host]
     res_key = hashlib.sha256(json.dumps(res_parts, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
     target_str, read_only = (f"{issue_target[0]}#{issue_target[1]}" if issue_target is not None else None), bool(dry_run or (issue_target is not None and not apply))
