@@ -1452,7 +1452,13 @@ class DoctorFleetTests(unittest.TestCase):
             bad_link_home.mkdir()
             (bad_link_home / doctor_fleet.runners.DEFAULT_RUNNERS_DIR).symlink_to(home / "missing-runners-root")
             chk_link_root, _ = doctor_fleet._probe_runners("local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=None, env={"HOME": str(bad_link_home)}, home=bad_link_home)
-            self.assertEqual((chk_err.status, chk_disc.status, chk_unh.status, chk_mismatch.status, chk_bool.status, chk_no_ok.status, chk_no_list.status, chk_no_cnt.status, chk_bad_sc.status, chk_sc_hit.status, chk_contra.status, chk_bad_iss.status, chk_bad_sd.status, chk_sys_sd.status, chk_sys_link.status, chk_empty_pl.status, chk_file_root.status, chk_link_root.status), (STATUS_FAIL,) * 18)
+            unr_home = home / "unreadable-child-home"
+            unr_child = unr_home / doctor_fleet.runners.DEFAULT_RUNNERS_DIR / "r-locked"
+            unr_child.mkdir(parents=True)
+            real_stat = os.stat
+            with patch.object(doctor_fleet.runners.os, "stat", lambda p, *a, **kw: (_ for _ in ()).throw(PermissionError("denied")) if str(p).startswith(str(unr_child) + os.sep) else real_stat(p, *a, **kw)):
+                chk_unr_child, _ = doctor_fleet._probe_runners("local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=None, env={"HOME": str(unr_home)}, home=unr_home)
+            self.assertEqual((chk_err.status, chk_disc.status, chk_unh.status, chk_mismatch.status, chk_bool.status, chk_no_ok.status, chk_no_list.status, chk_no_cnt.status, chk_bad_sc.status, chk_sc_hit.status, chk_contra.status, chk_bad_iss.status, chk_bad_sd.status, chk_sys_sd.status, chk_sys_link.status, chk_empty_pl.status, chk_file_root.status, chk_link_root.status, chk_unr_child.status), (STATUS_FAIL,) * 19)
             # Remote worker_host-only config skips OAuth expiry instead of reading local runner-shared.env, even when --skip-worker is passed.
             oauth_rem = doctor_fleet._check_claude_oauth_expiry(worker_host="mac-mini.local", env={"CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT": "2020-01-01"}, home=home)
             self.assertEqual((oauth_rem.status, oauth_rem.detail["host"]), (STATUS_SKIP, "mac-mini.local"))

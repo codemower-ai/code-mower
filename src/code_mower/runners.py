@@ -454,10 +454,16 @@ def _discover_local_runners(*, home: Path | None, runners_dir: Path | None, syst
             raise RunnerError(f"cannot inspect runners directory {scan_dir}: {exc}") from exc
         for child in children:
             if not (child.name.startswith(".") or child.name == "_cache") and _lstat(child, "dir"):
-                try:
-                    has_marker = any((child / f).is_file() for f in (".runner", ".env", "config.sh"))
-                except OSError as exc:
-                    raise RunnerError(f"cannot inspect runner directory {child}: {exc}") from exc
+                has_marker = False
+                for f in (".runner", ".env", "config.sh"):
+                    try:
+                        if stat.S_ISREG(os.stat(child / f).st_mode):
+                            has_marker = True
+                            break
+                    except FileNotFoundError:
+                        continue
+                    except OSError as exc:
+                        raise RunnerError(f"cannot inspect runner directory {child}: {exc}") from exc
                 if has_marker:
                     by_dir[os.path.abspath(str(child))] = _inspect_runner_dir(child, home=home)
 

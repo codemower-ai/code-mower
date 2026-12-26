@@ -265,11 +265,12 @@ class FleetHeartbeatTests(unittest.TestCase):
 
     def test_heartbeat_forwards_skip_smoke_and_isolates_worker_host_scope(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            state, cfg_a, cfg_b, cfg_loc, cfg_none = (Path(tmp) / n for n in ("hb.json", "a.json", "b.json", "loc.json", "none.json"))
+            state, cfg_a, cfg_b, cfg_loc, cfg_none, cfg_dual = (Path(tmp) / n for n in ("hb.json", "a.json", "b.json", "loc.json", "none.json", "dual.json"))
             cfg_a.write_text(json.dumps({"repos": ["owner/repo"], "worker_host": "worker-a.local"}), encoding="utf-8")
             cfg_b.write_text(json.dumps({"repos": ["owner/repo"], "worker_host": "worker-b.local"}), encoding="utf-8")
             cfg_loc.write_text(json.dumps({"repos": ["owner/repo"], "worker_host": "local"}), encoding="utf-8")
             cfg_none.write_text(json.dumps({"repos": ["owner/repo"]}), encoding="utf-8")
+            cfg_dual.write_text(json.dumps({"repos": ["owner/repo"], "runners_host": "same.local", "worker_host": "same.local"}), encoding="utf-8")
             seen_skip: list[bool] = []
             fail_a = lambda **kw: (seen_skip.append(bool(kw.get("skip_smoke"))), _doc(DoctorCheck("fleet.worker_online", STATUS_FAIL, "down")))[1]  # noqa: E731
             ok_b = lambda **kw: (seen_skip.append(bool(kw.get("skip_smoke"))), _doc(DoctorCheck("fleet.worker_online", STATUS_PASS, "ok")))[1]  # noqa: E731
@@ -278,7 +279,20 @@ class FleetHeartbeatTests(unittest.TestCase):
             r3 = fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_config=cfg_a, skip_smoke=False, fleet_doctor_fn=ok_b, runners_smoke_fn=lambda **_k: self.fail("worker-only config must not run legacy local runner smoke"), now_fn=lambda: T0 + timedelta(hours=2), env={"CODE_MOWER_FLEET_WORKER_HOST": "worker-c.local"})
             r4 = fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_config=cfg_loc, skip_smoke=True, fleet_doctor_fn=fail_a, now_fn=lambda: T0 + timedelta(hours=3), env={})
             r5 = fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_config=cfg_none, skip_smoke=True, fleet_doctor_fn=ok_b, now_fn=lambda: T0 + timedelta(hours=4), env={})
-            self.assertEqual((seen_skip, r1["transition"], r2["transition"], r2["should_notify"], r3["transition"], r4["transition"], r5["transition"], r5["should_notify"]), ([True, True, False, True, True], "degraded", "initial_ok", False, "initial_ok", "degraded", "initial_ok", False))
+            # Removing explicit worker_host matching runners_host or omitting/skipping worker checks must never falsely recover.
+            r6 = fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_config=cfg_dual, skip_smoke=True, fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.worker_host", STATUS_FAIL, "down")), now_fn=lambda: T0 + timedelta(hours=5), env={})
+            r7 = fleet_heartbeat.run_fleet_heartbeat(state_file=state, runners_host="same.local", skip_smoke=True, fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_PASS, "ok")), now_fn=lambda: T0 + timedelta(hours=6), env={})
+            w_state = Path(tmp) / "w-inc.json"
+            fleet_heartbeat.run_fleet_heartbeat(state_file=w_state, fleet_config=cfg_a, fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.worker_smoke", STATUS_FAIL, "fail")), now_fn=lambda: T0, env={})
+            w_inc_skip = fleet_heartbeat.run_fleet_heartbeat(state_file=w_state, fleet_config=cfg_a, skip_smoke=True, fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.worker_online", STATUS_PASS, "ok")), now_fn=lambda: T0 + timedelta(hours=1), env={})
+            # Zero-runner legacy host skips legacy runners_smoke and allows prior smoke.venv warning recovery,
+            # while never clearing an unverified prior smoke.runner probe failure when runner smoke did not run.
+            z_state, zp_state = Path(tmp) / "zero.json", Path(tmp) / "zero-probe.json"
+            fleet_heartbeat.run_fleet_heartbeat(state_file=z_state, runners_host="legacy.local", fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_PASS, "ok")), runners_smoke_fn=lambda **_k: _smoke(("codex", True, "ok"), venv_issues=["stale venv"]), now_fn=lambda: T0, env={})
+            z_rec = fleet_heartbeat.run_fleet_heartbeat(state_file=z_state, runners_host="legacy.local", fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_SKIP, "skipped (0 legacy Actions runners registered on legacy.local)", detail={"host": "legacy.local", "runner_count": 0})), runners_smoke_fn=lambda **_k: self.fail("zero-runner host must not run legacy runner smoke"), now_fn=lambda: T0 + timedelta(hours=1), env={})
+            fleet_heartbeat.run_fleet_heartbeat(state_file=zp_state, runners_host="legacy.local", fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_PASS, "ok")), runners_smoke_fn=lambda **_k: (_ for _ in ()).throw(runners.RunnerError("ssh failed")), now_fn=lambda: T0, env={})
+            zp_inc = fleet_heartbeat.run_fleet_heartbeat(state_file=zp_state, runners_host="legacy.local", fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_SKIP, "skipped (0 legacy Actions runners registered on legacy.local)", detail={"host": "legacy.local", "runner_count": 0})), runners_smoke_fn=lambda **_k: self.fail("zero-runner host must not run legacy runner smoke"), now_fn=lambda: T0 + timedelta(hours=1), env={})
+            self.assertEqual((seen_skip, r1["transition"], r2["transition"], r2["should_notify"], r3["transition"], r4["transition"], r5["transition"], r5["should_notify"], r6["transition"], r7["transition"], w_inc_skip["transition"], z_rec["transition"], z_rec["status"], zp_inc["transition"]), ([True, True, False, True, True], "degraded", "initial_ok", False, "initial_ok", "degraded", "initial_ok", False, "degraded", "initial_ok", "incomplete", "recovered", "ok", "incomplete"))
 
 
 if __name__ == "__main__":
