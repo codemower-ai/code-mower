@@ -496,4 +496,119 @@ class WorkerServiceTests(unittest.TestCase):
             cp_nostale = worker_service.verify_control_plane_pairing(url, token="x" * 20, check_auth=True, worker_id="w-mac-1", http_get=lambda u, _h, _t: (200, rz_ok if u.endswith("/readyz") else ws_nostale, None))
             with redirect_stdout(io.StringIO()): rc_emit = worker_service._emit(cp_bad, as_json=True)  # noqa: E701
             self.assertEqual((hp, cp_bad["ok"], cp_bad["control_plane_checked"], cp_bad["control_plane_ok"], "invalid control-plane URL" in cp_bad["control_plane_error"], "Control plane: failed" in worker_service.render_worker_text(cp_bad), rc_emit, cp_wrong["ok"], cp_plain["control_plane_url"], cp_plain["healthy"], cp_plain["control_plane_auth_ready"], cp_plain["control_plane_url_conflict"], cp_conf["ok"], cp_cgonly["ok"], cp_cgonly["control_plane_auth_ready"], cp_nourl["ok"], cp_nourl["control_plane_auth_ready"], cp_rem["ok"], cp_rem["control_plane_ok"], cp_rem["control_plane_error"], cp_rem_to[0] >= worker_service.runners.SSH_TIMEOUT + 2 * worker.DEFAULT_HTTP_TIMEOUT_SECONDS + 10.0, cp_nostale["worker_status"]["worker_online"], cp_nostale["worker_status"]["online_workers"]), ([], False, True, False, True, True, 1, False, "https://other.example.invalid", True, False, True, False, False, False, False, False, False, False, "auth mismatch", True, False, 0))
+
+    def test_antigravity_macos_ssh_gui_launchd_smoke_probe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            env_path, bin_dir = home / ".config/code-mower/worker.env", home / "bin"
+            env_path.parent.mkdir(parents=True, mode=0o700)
+            bin_dir.mkdir(mode=0o755)
+            agy_bin = bin_dir / "agy"
+            agy_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(agy_bin, 0o755)
+            env_path.write_text(
+                f"PATH={bin_dir}\nCODE_MOWER_WORKER_TOKEN=cmw-tok-ssh\nGITHUB_TOKEN=gh-secret\nGH_TOKEN=gh-secret-2\n"
+                "OPENAI_API_KEY=sk-secret\nCODE_MOWER_ALLOW_AMBIENT_ANTIGRAVITY_HOME=1\nCODE_MOWER_ANTIGRAVITY_MODEL=gemini-3.1-pro\n",
+                encoding="utf-8",
+            )
+            os.chmod(env_path, 0o600)
+            gui_domain = worker_service._launchd_domain()
+            # 1. Without SSH_* env vars on macOS, direct execution is unchanged (no launchctl calls).
+            direct_cmds: list[list[str]] = []
+            def direct_run(argv: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                direct_cmds.append(list(argv))
+                return subprocess.CompletedProcess(argv, 0, "agy 1.5.30\n" if "--version" in argv else json.dumps({"status": "SUCCESS", "is_error": False, "result": "ok"}), "")
+            with mock.patch.object(worker_service.sys, "platform", "darwin"):
+                direct_res = worker_service.run_worker_smoke(lanes="antigravity", env_file=env_path, run=direct_run, env={"PATH": str(bin_dir)}, home=home)
+            self.assertTrue(direct_res["ok"] and not any(c[0] == "launchctl" for c in direct_cmds))
+            # 2. Over macOS SSH with active gui/<uid>, bootstrap -> poll -> read bounded output -> always bootout (with isolated env file, zero secrets).
+            cmds, captured_pl, captured_env, captured_modes = [], [], [], []
+            polls = iter(["\tstate = running\n\tpid = 999\n\tlast exit code = (never exited)\n", "\tstate = not running\n\tlast exit code = (never exited)\n", "\tstate = not running\n\truns = 1\n\tlast exit code = 0\n"])
+            def gui_ok_run(argv: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                cmds.append(list(argv))
+                if argv[:2] == ["agy", "--version"]:
+                    return subprocess.CompletedProcess(argv, 0, "agy 1.5.30\n", "")
+                if argv == ["launchctl", "print", gui_domain]:
+                    return subprocess.CompletedProcess(argv, 0, f"{gui_domain} = {{\n}}\n", "")
+                if argv[:3] == ["launchctl", "bootstrap", gui_domain]:
+                    pl_p = Path(argv[3])
+                    pl = plistlib.loads(pl_p.read_bytes())
+                    env_p = Path(pl["ProgramArguments"][4])
+                    captured_modes.append((stat.S_IMODE(os.lstat(pl_p).st_mode), stat.S_IMODE(os.lstat(env_p).st_mode)))
+                    captured_pl.append(pl)
+                    captured_env.append(json.loads(env_p.read_text(encoding="utf-8")))
+                    Path(pl["StandardOutPath"]).write_text(json.dumps({"status": "SUCCESS", "is_error": False, "result": "ok"}), encoding="utf-8")
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                if argv[:2] == ["launchctl", "print"] and argv[2].startswith(f"{gui_domain}/com.codemower.worker.smoke."):
+                    return subprocess.CompletedProcess(argv, 0, next(polls), "")
+                if argv[:2] == ["launchctl", "bootout"]:
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                raise AssertionError(f"unexpected argv: {argv}")
+            with mock.patch.object(worker_service.sys, "platform", "darwin"), mock.patch.object(worker_service.time, "sleep"):
+                gui_res = worker_service.run_worker_smoke(lanes="antigravity", env_file=env_path, run=gui_ok_run, env={"PATH": str(bin_dir), "SSH_CONNECTION": "10.0.0.1 1234 10.0.0.2 22", "GH_TOKEN": "ambient-gh"}, home=home)
+            self.assertEqual((gui_res["ok"], gui_res["checks"][0]["status"], gui_res["checks"][0]["version"], captured_modes), (True, "ok", "1.5.30", [(0o600, 0o600)]))
+            pl, child_env_json = captured_pl[0], captured_env[0]
+            self.assertTrue(pl["Label"].startswith("com.codemower.worker.smoke.") and pl["RunAtLoad"] is True and pl["KeepAlive"] is False and "EnvironmentVariables" not in pl)
+            self.assertEqual((pl["ProgramArguments"][0], pl["ProgramArguments"][1:3], pl["ProgramArguments"][5]), (os.path.abspath(sys.executable), ["-I", "-c"], os.path.abspath(str(agy_bin))))
+            self.assertTrue("--sandbox" in pl["ProgramArguments"] and "--model" in pl["ProgramArguments"] and "gemini-3.1-pro" in pl["ProgramArguments"])
+            for secret_key in (worker.WORKER_TOKEN_ENV_KEY, "GITHUB_TOKEN", "GH_TOKEN", "OPENAI_API_KEY"):
+                self.assertNotIn(secret_key, child_env_json)
+            self.assertEqual(cmds[-1], ["launchctl", "bootout", f"{gui_domain}/{pl['Label']}"])
+            # 3. Non-zero exit code with auth error returns auth_error; failed bootout fails closed (never silently ok).
+            for bo_rc, exit_rc, out_txt, err_txt, want_st in ((0, 1, "", "Error: user not authenticated; please log in\n", "auth_error"), (1, 0, json.dumps({"status": "SUCCESS", "is_error": False, "result": "ok"}), "", "error")):
+                run_cmds: list[list[str]] = []
+                def _gui_case(argv: list[str], _bo: int = bo_rc, _ex: int = exit_rc, _o: str = out_txt, _e: str = err_txt, _rcmds: list[list[str]] = run_cmds, **_kw: object) -> subprocess.CompletedProcess[str]:
+                    _rcmds.append(list(argv))
+                    if argv[:2] == ["agy", "--version"]: return subprocess.CompletedProcess(argv, 0, "agy 1.5.30\n", "")  # noqa: E701
+                    if argv == ["launchctl", "print", gui_domain]: return subprocess.CompletedProcess(argv, 0, "ok\n", "")  # noqa: E701
+                    if argv[:3] == ["launchctl", "bootstrap", gui_domain]:
+                        pl_c = plistlib.loads(Path(argv[3]).read_bytes())
+                        Path(pl_c["StandardOutPath"]).write_text(_o, encoding="utf-8")
+                        Path(pl_c["StandardErrorPath"]).write_text(_e, encoding="utf-8")
+                        return subprocess.CompletedProcess(argv, 0, "", "")
+                    if argv[:2] == ["launchctl", "print"]: return subprocess.CompletedProcess(argv, 0, f"\tstate = not running\n\tlast exit code = {_ex}\n", "")  # noqa: E701
+                    return subprocess.CompletedProcess(argv, _bo, "", "permission denied" if _bo else "")
+                with mock.patch.object(worker_service.sys, "platform", "darwin"):
+                    c_res = worker_service.run_worker_smoke(lanes="antigravity", env_file=env_path, run=_gui_case, env={"PATH": str(bin_dir), "SSH_CLIENT": "10.0.0.1 1234 22"}, home=home)
+                self.assertEqual((c_res["ok"], c_res["checks"][0]["status"], run_cmds[-1][:2]), (False, want_st, ["launchctl", "bootout"]))
+            # 4. Timeout cleans up via launchctl bootout and returns status="timeout" (instant via injected clock/sleep).
+            to_cmds, now = [], [100.0]
+            def fake_sleep(dt: float) -> None: now[0] += max(0.25, dt)  # noqa: E704
+            def gui_timeout_run(argv: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                to_cmds.append(list(argv))
+                if argv[:2] == ["launchctl", "print"] and len(argv[2].split("/")) == 3:
+                    return subprocess.CompletedProcess(argv, 0, "\tstate = running\n\tlast exit code = (never exited)\n", "")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            (to_tmp := home / "to-tmp").mkdir(mode=0o700)
+            to_proc, to_err = worker_service._run_macos_gui_smoke_cmd(["agy", "--print", "Reply with exactly: ok"], run=gui_timeout_run, timeout=0.5, env={"PATH": str(bin_dir), "OPENAI_API_KEY": "sk-direct"}, tmp_dir=to_tmp, started=100.0, isolated_home="ambient", timeout_label=30.0, monotonic=lambda: now[0], sleep=fake_sleep)
+            self.assertEqual((to_proc, to_err["status"], to_cmds[-1][:2]), (None, "timeout", ["launchctl", "bootout"]))
+            self.assertNotIn("OPENAI_API_KEY", json.loads((to_tmp / "smoke.env.json").read_text(encoding="utf-8")))
+            # 5. Unavailable gui/<uid> falls back cleanly to direct runners._exec_smoke_cmd.
+            fb_cmds: list[list[str]] = []
+            def gui_unavail_run(argv: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                fb_cmds.append(list(argv))
+                if argv == ["launchctl", "print", gui_domain]: return subprocess.CompletedProcess(argv, 113, "", "Could not find domain")  # noqa: E701
+                if argv[0] == "agy": return subprocess.CompletedProcess(argv, 0, "agy 1.5.30\n" if "--version" in argv else json.dumps({"status": "SUCCESS", "is_error": False, "result": "ok"}), "")  # noqa: E701
+                raise AssertionError(f"unexpected argv: {argv}")
+            with mock.patch.object(worker_service.sys, "platform", "darwin"):
+                fb_res = worker_service.run_worker_smoke(lanes="antigravity", env_file=env_path, run=gui_unavail_run, env={"PATH": str(bin_dir), "SSH_TTY": "/dev/ttys001"}, home=home)
+            self.assertTrue(fb_res["ok"] and any(c[0] == "agy" and "--print" in c for c in fb_cmds) and not any(c[:2] == ["launchctl", "bootstrap"] for c in fb_cmds))
+            # 6. launchctl bootstrap failure attempts bootout and returns error; exit parser handles EX_CONFIG/signals; symlinked or oversized output fails closed.
+            bf_cmds: list[list[str]] = []
+            def gui_boot_fail(argv: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                bf_cmds.append(list(argv))
+                if argv[:2] == ["agy", "--version"]: return subprocess.CompletedProcess(argv, 0, "agy 1.5.30\n", "")  # noqa: E701
+                if argv == ["launchctl", "print", gui_domain]: return subprocess.CompletedProcess(argv, 0, "ok\n", "")  # noqa: E701
+                if argv[:2] == ["launchctl", "bootstrap"]: return subprocess.CompletedProcess(argv, 5, "", "Bootstrap failed: 5: Input/output error")  # noqa: E701
+                if argv[:2] == ["launchctl", "bootout"]: return subprocess.CompletedProcess(argv, 113, "", "not loaded")  # noqa: E701
+                raise AssertionError(f"unexpected argv: {argv}")
+            with mock.patch.object(worker_service.sys, "platform", "darwin"):
+                bf_res = worker_service.run_worker_smoke(lanes="antigravity", env_file=env_path, run=gui_boot_fail, env={"PATH": str(bin_dir), "SSH_CONNECTION": "10.0.0.1 1 10.0.0.2 22"}, home=home)
+            self.assertEqual((bf_res["ok"], bf_res["checks"][0]["status"], "Input/output error" in bf_res["checks"][0]["detail"], bf_cmds[-1][:2]), (False, "error", False, ["launchctl", "bootout"]))
+            self.assertEqual((worker_service._parse_launchd_exit_code("\tstate = not running\n\tlast exit code = 78: EX_CONFIG\n"), worker_service._parse_launchd_exit_code("\tstate = not running\n\tlast terminating signal = Killed: 9\n"), worker_service._parse_launchd_exit_code("\tstate = running\n\tlast exit code = 0\n")), (78, -9, None))
+            (sym_dir := home / "sym-tmp").mkdir(mode=0o700)
+            (sym_dir / "smoke.out").symlink_to(env_path)
+            self.assertRaises(worker_service.WorkerServiceError, worker_service._read_bounded_regular_text, sym_dir / "smoke.out", name="smoke.out", dir_fd=None)
+            (big_f := sym_dir / "big.out").write_bytes(b"x" * (worker_service._MAX_SMOKE_OUTPUT_BYTES + 1))
+            self.assertRaisesRegex(worker_service.WorkerServiceError, "exceeds maximum size", worker_service._read_bounded_regular_text, big_f, name="big.out", dir_fd=None)
 if __name__ == "__main__": unittest.main()  # noqa: E701

@@ -20,6 +20,13 @@ _GUI_IO_ERROR_RE = re.compile(r"(?:input/output error|bootstrap failed:\s*5\b|bo
 _RAILWAY_NAME_RE, _LAUNCHD_PATH_RE, _LAUNCHD_ARGS_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z"), re.compile(r"^\s*path\s*=\s*(.+?)\s*$", re.MULTILINE), re.compile(r"\barguments\s*=\s*\{([^}]*)\}", re.DOTALL)
 _SHELL_EXES = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish"})
 _MAX_TOKEN_BYTES, _CLOUD_GATE_HEALTH_SCHEMA, _WORKER_STATUS_SCHEMA = 4096, "code_mower.githubAppHealth.v1", "code_mower.workerStatus.v1"
+_MAX_SMOKE_OUTPUT_BYTES = 64 * 1024
+_SSH_ENV_KEYS = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")
+_GUI_SMOKE_ENV_KEYS: frozenset[str] = (runners._SMOKE_BASE_ENV_KEYS | worker._LANE_PROVIDER_ENV_KEYS["antigravity"] | frozenset({"TMPDIR", "TEMP", "TMP"})) - {"GITHUB_TOKEN", "GH_TOKEN"}
+_LAUNCHD_EXEC_SHIM = 'import json, os, sys; p = sys.argv[1]; f = open(p, encoding="utf-8"); e = json.load(f); f.close(); os.execve(sys.argv[2], sys.argv[2:], e)'
+_NOT_RUNNING_RE = re.compile(r"^\s*state\s*=\s*not running\s*$", re.MULTILINE)
+_LAST_EXIT_CODE_RE = re.compile(r"^\s*last exit code\s*=\s*(-?\d+)(?:\s*:|\s*$)", re.MULTILINE)
+_LAST_SIGNAL_RE = re.compile(r"^\s*last terminating signal\s*=\s*(.+?)\s*$", re.MULTILINE)
 RunFn = Callable[..., subprocess.CompletedProcess[str]]
 HttpGetFn = Callable[[str, Mapping[str, str], float], tuple[int | None, bytes, str | None]]
 class WorkerServiceError(RuntimeError): ...
@@ -329,7 +336,170 @@ def run_worker_service_remove(*, env_file: str | Path | None = None, plist_path:
             try: os.unlink(path); removed[label] = True  # noqa: E701, E702
             except OSError as exc: raise WorkerServiceError(f"failed to remove {label} {path}: {exc}") from exc  # noqa: E701
     return {"schema_version": SCHEMA_VERSION, "action": "service.remove", "ok": True, "host": "local", "label": LAUNCHAGENT_LABEL, "plist_path": str(target_plist), "plist_removed": removed["plist"], "env_file": str(target_env), "env_removed": removed["worker.env"]}
-def _smoke_check_antigravity(env_map: Mapping[str, str], *, run: RunFn, timeout: float, source_home: Path | None) -> dict[str, Any]:
+def _parse_launchd_exit_code(out: str) -> int | None:
+    if not _NOT_RUNNING_RE.search(out) or _RUN_STATE_RE.search(out):
+        return None
+    if (m := _LAST_EXIT_CODE_RE.search(out)) is not None:
+        return int(m.group(1))
+    if (m := _LAST_SIGNAL_RE.search(out)) is not None:
+        return -int(sm.group(1)) if (sm := re.search(r"(\d+)\s*$", m.group(1))) else -1
+    return None
+def _write_ephemeral_file(path: Path, *, name: str, data: bytes, dir_fd: int | None) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd: int | None = None
+    try:
+        fd = os.open(name, flags, 0o600, dir_fd=dir_fd) if dir_fd is not None else os.open(path, flags, 0o600)
+        if os.name == "posix":
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fd = None
+            if data:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+    except OSError as exc:
+        raise WorkerServiceError(f"failed to create ephemeral smoke file {path}: {exc}") from exc
+    finally:
+        if fd is not None:
+            with suppress(OSError):
+                os.close(fd)
+def _read_bounded_regular_text(path: Path, *, name: str, dir_fd: int | None, max_bytes: int = _MAX_SMOKE_OUTPUT_BYTES) -> str:
+    o_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(name, o_flags, dir_fd=dir_fd) if dir_fd is not None else os.open(path, o_flags)
+    except FileNotFoundError:
+        return ""
+    except OSError as exc:
+        raise WorkerServiceError(f"cannot open smoke output {path}: {exc}") from exc
+    try:
+        fst = os.fstat(fd)
+        _req(stat.S_ISREG(fst.st_mode), f"refusing non-regular smoke output: {path}")
+        if os.name == "posix":
+            _req(fst.st_uid == (os.geteuid() if hasattr(os, "geteuid") else os.getuid()), f"smoke output has unsafe ownership: {path}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(max_bytes + 1)
+        _req(len(raw) <= max_bytes, f"smoke output exceeds maximum size ({max_bytes} bytes): {path}")
+        return raw.decode("utf-8", errors="replace")
+    except OSError as exc:
+        raise WorkerServiceError(f"cannot read smoke output {path}: {exc}") from exc
+    finally:
+        if fd >= 0:
+            with suppress(OSError):
+                os.close(fd)
+def _run_macos_gui_smoke_cmd(argv: Sequence[str], *, run: RunFn, timeout: float, env: Mapping[str, str], tmp_dir: Path, started: float, isolated_home: str, timeout_label: float, version: str | None = None, monotonic: Callable[[], float] | None = None, sleep: Callable[[float], None] | None = None) -> tuple[subprocess.CompletedProcess[str] | None, dict[str, Any] | None]:
+    clock, nap = (time.monotonic if monotonic is None else monotonic), (time.sleep if sleep is None else sleep)
+    deadline, gui_domain = clock() + max(0.0, timeout), _launchd_domain()
+    def _res(status: str, detail: str) -> tuple[None, dict[str, Any]]:
+        return None, runners._smoke_result("antigravity", status, detail, started, isolated_home=isolated_home, version=version)
+    def _timeout_res() -> tuple[None, dict[str, Any]]:
+        return _res("timeout", f"antigravity smoke probe timed out after {timeout_label:g}s")
+    def _fallback() -> tuple[subprocess.CompletedProcess[str] | None, dict[str, Any] | None]:
+        if (rem_fb := deadline - clock()) <= 0:
+            return _timeout_res()
+        return runners._exec_smoke_cmd("antigravity", argv, run=run, timeout=rem_fb, env=env, cwd=str(tmp_dir), started=started, isolated_home=isolated_home, timeout_label=timeout_label, version=version)
+    def _lc(lc_argv: Sequence[str], lc_timeout: float) -> subprocess.CompletedProcess[str]:
+        return run(list(lc_argv), shell=False, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=lc_timeout, stdin=subprocess.DEVNULL)
+    if (rem := deadline - clock()) <= 0:
+        return _timeout_res()
+    try:
+        probe = _lc(["launchctl", "print", gui_domain], min(5.0, rem))
+    except (OSError, subprocess.SubprocessError):
+        return _fallback()
+    if probe.returncode != 0:
+        return _fallback()
+    found = shutil.which(argv[0], path=str(env.get("PATH") or "")) if argv else None
+    resolved_cmd = os.path.abspath(found) if found else None
+    if not resolved_cmd or any(ord(c) < 32 or ord(c) == 127 for c in resolved_cmd):
+        return _res("error", "antigravity executable not found on PATH for launchd probe")
+    py_exe = os.path.abspath(sys.executable)
+    if not py_exe or any(ord(c) < 32 or ord(c) == 127 for c in py_exe):
+        return _res("error", "unable to resolve Python executable for launchd probe")
+    label = f"com.codemower.worker.smoke.{secrets.token_hex(8)}"
+    target, plist_name, env_name, out_name, err_name = f"{gui_domain}/{label}", f"{label}.plist", "smoke.env.json", "smoke.out", "smoke.err"
+    plist_path, env_path, out_path, err_path = tmp_dir / plist_name, tmp_dir / env_name, tmp_dir / out_name, tmp_dir / err_name
+    safe_env = {k: str(v) for k, v in env.items() if k in _GUI_SMOKE_ENV_KEYS and k != worker.WORKER_TOKEN_ENV_KEY}
+    # Use isolated Python (-I) + os.execve with a 0600 env file so the job never inherits gui/<uid> launchctl setenv credentials or stores env in the plist/argv.
+    payload = {"Label": label, "ProgramArguments": [py_exe, "-I", "-c", _LAUNCHD_EXEC_SHIM, str(env_path), resolved_cmd, *argv[1:]], "WorkingDirectory": str(tmp_dir), "RunAtLoad": True, "KeepAlive": False, "StandardOutPath": str(out_path), "StandardErrorPath": str(err_path)}
+    dir_fd: int | None = None
+    try:
+        dir_fd = runners._open_safe_dir(tmp_dir, "smoke temp directory") if os.name == "posix" else (_assert_safe_dir(tmp_dir, "smoke temp directory"), None)[1]
+        _write_ephemeral_file(out_path, name=out_name, data=b"", dir_fd=dir_fd)
+        _write_ephemeral_file(err_path, name=err_name, data=b"", dir_fd=dir_fd)
+        _write_ephemeral_file(env_path, name=env_name, data=json.dumps(safe_env, sort_keys=True).encode("utf-8"), dir_fd=dir_fd)
+        _write_ephemeral_file(plist_path, name=plist_name, data=plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=True), dir_fd=dir_fd)
+    except (OSError, runners.RunnerError, WorkerServiceError):
+        if dir_fd is not None:
+            with suppress(OSError):
+                os.close(dir_fd)
+        return _res("error", "antigravity launchd smoke plist setup failed")
+    needs_bootout, bootout_failed = False, False
+    proc_res: subprocess.CompletedProcess[str] | None = None
+    err_res: dict[str, Any] | None = None
+    try:
+        if (rem := deadline - clock()) <= 0:
+            err_res = _timeout_res()[1]
+        else:
+            needs_bootout = True
+            try:
+                boot = _lc(["launchctl", "bootstrap", gui_domain, str(plist_path)], min(10.0, rem))
+            except subprocess.TimeoutExpired:
+                err_res = _timeout_res()[1]
+            except (OSError, subprocess.SubprocessError):
+                needs_bootout = False
+                err_res = _res("error", "antigravity launchd bootstrap failed to launch")[1]
+            else:
+                if boot.returncode != 0:
+                    err_res = _res("error", f"antigravity launchd bootstrap failed (exit {boot.returncode})")[1]
+                else:
+                    exit_code: int | None = None
+                    while True:
+                        if (rem := deadline - clock()) <= 0:
+                            err_res = _timeout_res()[1]
+                            break
+                        try:
+                            pr = _lc(["launchctl", "print", target], min(5.0, rem))
+                        except subprocess.TimeoutExpired:
+                            err_res = _timeout_res()[1]
+                            break
+                        except (OSError, subprocess.SubprocessError):
+                            err_res = _res("error", "antigravity launchd status poll failed")[1]
+                            break
+                        if pr.returncode != 0:
+                            err_res = _res("error", f"antigravity launchd status poll failed (exit {pr.returncode})")[1]
+                            break
+                        if (exit_code := _parse_launchd_exit_code(pr.stdout or "")) is not None:
+                            break
+                        if (rem := deadline - clock()) <= 0:
+                            err_res = _timeout_res()[1]
+                            break
+                        nap(min(0.25, rem))
+                    if err_res is None and exit_code is not None:
+                        try:
+                            stdout = _read_bounded_regular_text(out_path, name=out_name, dir_fd=dir_fd)
+                            stderr = _read_bounded_regular_text(err_path, name=err_name, dir_fd=dir_fd)
+                        except WorkerServiceError:
+                            err_res = _res("error", "antigravity launchd smoke output unreadable or exceeded size limit")[1]
+                        else:
+                            proc_res = subprocess.CompletedProcess([resolved_cmd, *argv[1:]], exit_code, stdout, stderr)
+    finally:
+        if needs_bootout:
+            try:
+                bo = _lc(["launchctl", "bootout", target], 5.0)
+                bo_detail = f"{bo.stderr or ''}\n{bo.stdout or ''}".strip()
+                if bo.returncode != 0 and not (bo.returncode in {3, 113} or _NOT_LOADED_RE.search(bo_detail)):
+                    bootout_failed = True
+            except (OSError, subprocess.SubprocessError):
+                bootout_failed = True
+        if dir_fd is not None:
+            with suppress(OSError):
+                os.close(dir_fd)
+    if bootout_failed:
+        if err_res is None:
+            return _res("error", "antigravity launchd smoke cleanup failed")
+        return None, {**err_res, "ok": False, "cleanup_failed": True, "detail": f"{err_res['detail']}; launchd bootout cleanup failed"}
+    return proc_res, err_res
+def _smoke_check_antigravity(env_map: Mapping[str, str], *, run: RunFn, timeout: float, source_home: Path | None, via_gui_launchd: bool = False) -> dict[str, Any]:
     def _body(tmp_root: Path, started: float) -> dict[str, Any]:
         if not worker.allow_ambient_antigravity_home(env_map):
             return runners._smoke_result("antigravity", "auth_error", f"set {worker.AMBIENT_ANTIGRAVITY_HOME_ENV_KEY}=1 in worker.env to allow Antigravity ambient HOME auth", started, isolated_home="ephemeral")
@@ -351,7 +521,11 @@ def _smoke_check_antigravity(env_map: Mapping[str, str], *, run: RunFn, timeout:
         ver = m.group(1) if (m := runners._CLI_VERSION_RE.search(v_proc.stdout or "")) else None
         if (rem := deadline - time.monotonic()) <= 0: return runners._smoke_result("antigravity", "timeout", f"antigravity smoke probe timed out after {timeout:g}s", started, isolated_home=home_mode, version=ver)  # noqa: E701
         model = str(child_env.get("CODE_MOWER_ANTIGRAVITY_MODEL") or child_env.get("ANTIGRAVITY_MODEL") or "").strip()
-        proc, err = runners._exec_smoke_cmd("antigravity", [cmd, "--sandbox", "--new-project", "--output-format", "json", "--print-timeout", f"{max(5, int(rem))}s", *(["--model", model] if model else []), "--print", "Reply with exactly: ok"], run=run, timeout=rem, env=child_env, cwd=child_env["TMPDIR"], started=started, isolated_home=home_mode, timeout_label=timeout, version=ver)
+        probe_argv = [cmd, "--sandbox", "--new-project", "--output-format", "json", "--print-timeout", f"{max(5, int(rem))}s", *(["--model", model] if model else []), "--print", "Reply with exactly: ok"]
+        if via_gui_launchd:
+            proc, err = _run_macos_gui_smoke_cmd(probe_argv, run=run, timeout=rem, env=child_env, tmp_dir=tmp_dir, started=started, isolated_home=home_mode, timeout_label=timeout, version=ver)
+        else:
+            proc, err = runners._exec_smoke_cmd("antigravity", probe_argv, run=run, timeout=rem, env=child_env, cwd=child_env["TMPDIR"], started=started, isolated_home=home_mode, timeout_label=timeout, version=ver)
         if err is not None or proc is None: return err or runners._smoke_result("antigravity", "error", "antigravity smoke probe failed", started, isolated_home=home_mode, version=ver)  # noqa: E701
         parsed = None
         with suppress(ValueError, TypeError): parsed = json.loads(proc.stdout or "")  # noqa: E701
@@ -382,7 +556,8 @@ def run_worker_smoke(*, lanes: str | Sequence[str] | None = None, env_file: str 
     probe_env.setdefault("HOME", str(base_home))
     cli_ovr = {k: v.strip() for k, ek in (("codex", "CODEX_CLI_PATH"), ("claude", "CLAUDE_CLI_PATH")) if isinstance(v := worker_env.get(ek), str) and v.strip()}
     s_run = (lambda a, **kw: runners._run_isolated_subprocess([cli_ovr.get(a[0], a[0]), *a[1:]], timeout=kw["timeout"], env=kw["env"], cwd=kw["cwd"]) if runner is runners._REAL_SUBPROCESS_RUN else runner([cli_ovr.get(a[0], a[0]), *a[1:]] if a else a, **kw)) if cli_ovr else runner
-    checks = [runners._smoke_check_claude(probe_env, run=s_run, timeout=valid_timeout) if ln == "claude" else (runners._smoke_check_codex(probe_env, run=s_run, timeout=valid_timeout, source_home=base_home) if ln == "codex" else _smoke_check_antigravity(probe_env, run=runner, timeout=valid_timeout, source_home=base_home)) for ln in valid_lanes]
+    via_gui_launchd = sys.platform == "darwin" and any(str(eff_env.get(k) or "").strip() for k in _SSH_ENV_KEYS)
+    checks = [runners._smoke_check_claude(probe_env, run=s_run, timeout=valid_timeout) if ln == "claude" else (runners._smoke_check_codex(probe_env, run=s_run, timeout=valid_timeout, source_home=base_home) if ln == "codex" else _smoke_check_antigravity(probe_env, run=runner, timeout=valid_timeout, source_home=base_home, via_gui_launchd=via_gui_launchd)) for ln in valid_lanes]
     passed, by_status = sum(1 for c in checks if c.get("ok")), {}
     for c in checks: by_status[c["status"]] = by_status.get(c["status"], 0) + 1  # noqa: E701
     return {"schema_version": SCHEMA_VERSION, "action": "smoke", "ok": (ok := bool(checks) and passed == len(checks)), "status": "ok" if ok else "failed", "host": "local", "env_file": str(target_env), "lanes": valid_lanes, "checks": checks, "summary": {"total": len(checks), "passed": passed, "failed": len(checks) - passed, "by_status": by_status}}
