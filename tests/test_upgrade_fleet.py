@@ -445,10 +445,15 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             stale_resolved: list[str] = []
             t_clk[0] = 0.0
             s_seen, _, stale_rec_err, _, _ = worker_upgrade._wait_draining_worker_ready(
-                lambda *_a, **_kw: (t_p.__setitem__(0, t_p[0] + 1), _wsnap([{**_wrow("MacStudio.local-48219", "3.3.0", 100.0, draining=True), "stale": True, "status": "stale"}, {**_wrow("MacStudio.local-51234", "3.2.0", 125.0, draining=True), "stale": True, "status": "stale"}, {**_wrow("MacStudio-51234", "3.4.0", 120.0 + t_p[0] * 4.0, draining=True), "host": "MacStudio.local"}], draining=d_mk_t, g=True))[1],
-                GATE_URL, SECRET_TOKEN, wid="*", old_wid="MacStudio.local-48219", new_wid="MacStudio.local-51234", target_version="3.4.0", drain_resp=d_resp_t, pre_upgrade_seen={"MacStudio.local-48219": 100.0}, pre_upgrade_online={"MacStudio.local-48219"}, inferred_new_pid=51234, on_resolved_wid=stale_resolved.append, allow_insecure_localhost=False, deadline=20.0, sleep=lambda s: t_clk.__setitem__(0, t_clk[0] + s), monotonic=lambda: t_clk[0],
+                lambda *_a, **_kw: (t_p.__setitem__(0, t_p[0] + 1), _wsnap([{**_wrow("Mac-48219", "3.3.0", 100.0, draining=True), "stale": True, "status": "stale"}, {**_wrow("Mac-51234", "3.2.0", 125.0, draining=True), "stale": True, "status": "stale"}, {**_wrow("MacStudio-51234", "3.4.0", 120.0 + t_p[0] * 4.0, draining=True), "host": "MacStudio.local", "lanes": ["codex", "claude"]}], draining=d_mk_t, g=True))[1],
+                GATE_URL, SECRET_TOKEN, wid="*", old_wid="Mac-48219", new_wid="Mac-51234", target_version="3.4.0", drain_resp=d_resp_t, pre_upgrade_seen={"Mac-48219": 100.0}, pre_upgrade_online={"Mac-48219"}, inferred_new_pid=51234, host_aliases=["Mac", "MacStudio"], expected_lanes=["codex", "claude"], on_resolved_wid=stale_resolved.append, allow_insecure_localhost=False, deadline=20.0, sleep=lambda s: t_clk.__setitem__(0, t_clk[0] + s), monotonic=lambda: t_clk[0],
             )
-            self.assertEqual((unrel_err is not None, s_seen is not None and s_seen > 125.0, stale_rec_err, stale_resolved), (True, True, None, ["MacStudio-51234"]))
+            t_clk[0] = 0.0
+            _, _, lane_mm_err, _, _ = worker_upgrade._wait_draining_worker_ready(
+                lambda *_a, **_kw: _wsnap([{**_wrow("Mac-48219", "3.3.0", 100.0, draining=True), "stale": True, "status": "stale"}, {**_wrow("MacStudio-51234", "3.4.0", 130.0 + t_clk[0], draining=True), "host": "MacStudio.local", "lanes": ["codex"]}], draining=d_mk_t, g=True),
+                GATE_URL, SECRET_TOKEN, wid="*", old_wid="Mac-48219", new_wid="Mac-51234", target_version="3.4.0", drain_resp=d_resp_t, pre_upgrade_seen={"Mac-48219": 100.0}, pre_upgrade_online={"Mac-48219"}, inferred_new_pid=51234, host_aliases=["Mac", "MacStudio"], expected_lanes=["codex", "claude"], allow_insecure_localhost=False, deadline=5.0, sleep=lambda s: t_clk.__setitem__(0, t_clk[0] + s), monotonic=lambda: t_clk[0],
+            )
+            self.assertEqual((unrel_err is not None, s_seen is not None and s_seen > 125.0, stale_rec_err, stale_resolved, lane_mm_err is not None), (True, True, None, ["MacStudio-51234"], True))
 
             # 2. Full `upgrade --fleet --skip-cloud-gate`: /readyz=503 degraded, /livez=200 ok, pre-upgrade Bonjour shift ("Mac-48219" -> "MacStudio.local-48219"), and post-restart cross-version .local strip ("MacStudio.local-51234" -> "MacStudio-51234") converges cleanly.
             def _status(*_a: Any, **_kw: Any) -> dict[str, Any]:
@@ -460,7 +465,7 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
                     last_old_seen[0] = 98.0 + polls[0] * 2.0
                     return _wsnap([_wrow("MacStudio.local-48219", "3.3.0", last_old_seen[0], draining=True)], draining=d_mk, g=True)
                 old_stale = {**_wrow("MacStudio.local-48219", "3.3.0", last_old_seen[0], draining=(seen_reason[0] != "RESUMED")), "stale": True, "status": "stale"}
-                new_row = {**_wrow("MacStudio-51234", "3.4.0", last_old_seen[0] + 20.0 + polls[0] * 3.0, draining=(seen_reason[0] != "RESUMED")), "host": "MacStudio.local"}
+                new_row = {**_wrow("MacStudio-51234", "3.4.0", last_old_seen[0] + 20.0 + polls[0] * 3.0, draining=(seen_reason[0] != "RESUMED")), "host": "MacStudio.local", "lanes": ["codex", "claude"]}
                 return _wsnap([old_stale, new_row], draining=([] if seen_reason[0] == "RESUMED" else d_mk), g=(seen_reason[0] != "RESUMED"))
 
             with mock.patch.object(worker_service, "run_worker_service_status", side_effect=fake_status_skip):
@@ -468,7 +473,7 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
                     apply=True, version="3.4.0", fleet_config=cfg, skip_cloud_gate=True, skip_local=True, skip_doctor=True,
                     fetch_version=lambda: "3.4.0", run=no_local_worker, env=bound_env, home=home, status_fn=_status,
                     drain_fn=lambda *_a, **kw: (seen_reason.__setitem__(0, kw["reason"]), {"ok": True, "worker_id": "*", "draining": True, "drained": True, "in_flight_jobs": 0, "reason": kw["reason"], "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": DRAIN_ID, "drain_token": DRAIN_TOKEN})[1],
-                    worker_update_fn=lambda **kw: (updated.__setitem__(0, True), {"ok": True, "status": "updated", "host": kw["host"], "before_version": "3.3.0", "after_version": "3.4.0", "restart": {"ok": True, "restarted": True}, "service": {"ok": True, "healthy": True, "running": True, "version": "3.4.0", "pid": 51234, "worker_id": "MacStudio.local-51234", "control_plane_url": GATE_URL, "control_plane_auth_ready": True}})[1],
+                    worker_update_fn=lambda **kw: (updated.__setitem__(0, True), {"ok": True, "status": "updated", "host": kw["host"], "before_version": "3.3.0", "after_version": "3.4.0", "restart": {"ok": True, "restarted": True}, "service": {"ok": True, "healthy": True, "running": True, "version": "3.4.0", "pid": 51234, "worker_id": "Mac-51234", "local_hosts": ["Mac", "MacStudio"], "lanes": ["codex", "claude"], "control_plane_url": GATE_URL, "control_plane_auth_ready": True}})[1],
                     resume_fn=lambda *_a, **_kw: (seen_reason.__setitem__(0, "RESUMED"), {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0})[1],
                     sleep=lambda s: now.__setitem__(0, now[0] + s), monotonic=lambda: now[0],
                 )
