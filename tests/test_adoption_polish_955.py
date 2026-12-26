@@ -1148,8 +1148,8 @@ class SupersededDevinBridgeTests(unittest.TestCase):
         action = summary["next_action"]
         self.assertIn("superseded", action)
         self.assertIn("devin_api_v3", action)
-        self.assertIn("code-mower init --apply", action)
-        self.assertIn("code-mower policy validate", action)
+        self.assertIn("code-mower policy validate --config <config>", action)
+        self.assertNotIn("code-mower init", action)
         self.assertNotIn("code-mower doctor --devin", action)
         self.assertNotIn("--set-transport", action)
         self.assertNotIn("init <config>", action)

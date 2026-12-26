@@ -153,7 +153,7 @@ class NextStepsTests(unittest.TestCase):
         self.assertNotIn("--interactive", step["command"])
 
     def test_emitted_init_and_doctor_commands_use_current_cli_flags(self) -> None:
-        for profile in ("recommended", "public_oss", "saas_research"):
+        for profile in ("recommended", "public_oss"):
             with self.subTest(profile=profile):
                 plan = next_steps.build_next_steps(
                     self.templates, profile=profile, repo="team/project"
@@ -167,6 +167,16 @@ class NextStepsTests(unittest.TestCase):
                     self.assertEqual(cli.main(shlex.split(init_plan["command"])[1:]), 0)
                     self.assertEqual(cli.main(shlex.split(init_apply["command"])[1:]), 0)
                     self.assertTrue((Path(tmp) / ".code-mower.generated/.code-mower/policy.yml").is_file())
+        custom_plan = next_steps.build_next_steps(
+            self.templates, profile="saas_research", repo="team/project"
+        )
+        self.assertEqual(custom_plan["steps"][0]["command"], "code-mower providers list")
+        self.assertEqual(custom_plan["steps"][1]["command"], "code-mower policy validate")
+        self.assertNotIn("code-mower init", custom_plan["steps"][0]["command"])
+        self.assertNotIn("code-mower init", custom_plan["steps"][1]["command"])
+        self.assertNotIn("--easy", custom_plan["steps"][2]["command"])
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(shlex.split(custom_plan["steps"][0]["command"])[1:]), 0)
         plan = next_steps.build_next_steps(
             self.templates, repo="team/project", config_path=str(STARTER)
         )

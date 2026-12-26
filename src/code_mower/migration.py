@@ -408,10 +408,10 @@ def _superseded_devin_bridge_summary(
         "next_action": (
             "the legacy Devin issue-comment bridge and labeler are superseded by the "
             f"maintained {SUPERSEDED_DEVIN_BRIDGE_TRANSPORT} Sessions API transport: "
-            f"configure `{SUPERSEDED_DEVIN_BRIDGE_TRANSPORT}` in `code-mower.yml` "
-            "(or initialize zero-workflow `.code-mower/policy.yml` with "
-            "`code-mower init --apply`), validate with `code-mower policy validate`, "
-            f"and remove exactly {named} in the same reviewed PR; setup-drift never "
+            f"configure `{SUPERSEDED_DEVIN_BRIDGE_TRANSPORT}` for the Devin reviewer "
+            "in your repository config, validate it with "
+            "`code-mower policy validate --config <config>`, and only then "
+            f"remove exactly {named} in the same reviewed PR; setup-drift never "
             "deletes or rewrites repository-owned workflow files"
         ),
     }

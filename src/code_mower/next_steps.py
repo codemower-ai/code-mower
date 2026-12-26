@@ -188,28 +188,49 @@ def build_next_steps(
             "--probe-runtime --json"
         )
     else:
-        init_preset = profile if profile in {"solo", "team", "regulated"} else "team"
-        plan_step = {
-            "id": "render-easy-config",
-            "title": "Render the starter policy plan",
-            "command": f"code-mower init --preset {init_preset} --dry-run",
-            "why": (
-                "Previews the starter .code-mower/policy.yml and docs/SECURITY.md "
-                "without mutating the repository."
-            ),
-        }
-        apply_step = {
-            "id": "write-reviewable-config",
-            "title": "Write generated setup files to a reviewable directory",
-            "command": (
-                f"code-mower init --preset {init_preset} "
-                "--apply --output-dir .code-mower.generated"
-            ),
-            "why": (
-                "Creates starter files in .code-mower.generated for review before "
-                "installing them in the repository."
-            ),
-        }
+        if set(lanes) == {"codex", "claude_audit"}:
+            init_preset = profile if profile in {"solo", "team", "regulated"} else "team"
+            plan_step = {
+                "id": "render-easy-config",
+                "title": "Render the starter policy plan",
+                "command": f"code-mower init --preset {init_preset} --dry-run",
+                "why": (
+                    "Previews the starter .code-mower/policy.yml and docs/SECURITY.md "
+                    "without mutating the repository."
+                ),
+            }
+            apply_step = {
+                "id": "write-reviewable-config",
+                "title": "Write generated setup files to a reviewable directory",
+                "command": (
+                    f"code-mower init --preset {init_preset} "
+                    "--apply --output-dir .code-mower.generated"
+                ),
+                "why": (
+                    "Creates starter files in .code-mower.generated for review before "
+                    "installing them in the repository."
+                ),
+            }
+        else:
+            plan_step = {
+                "id": "render-easy-config",
+                "title": "Inspect available reviewer lanes for this profile",
+                "command": "code-mower providers list",
+                "why": (
+                    "`code-mower init` only scaffolds starter codex/claude lanes; "
+                    f"review the provider catalog for profile `{profile}` before "
+                    "updating your repository configuration."
+                ),
+            }
+            apply_step = {
+                "id": "write-reviewable-config",
+                "title": "Validate your active repository policy",
+                "command": "code-mower policy validate",
+                "why": (
+                    "Validates the repository's active policy fail-closed without "
+                    "creating a conflicting config or overwriting selected reviewer lanes."
+                ),
+            }
         if profile == DEFAULT_PROFILE:
             doctor_command = f"code-mower doctor --adoption --repo {quoted_repo} --json"
         else:
