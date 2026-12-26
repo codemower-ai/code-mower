@@ -219,8 +219,10 @@ def preflight_worker_host(
                     control_plane_url=norm_cp_url, skip_readyz=False,
                     http_get=eff_http, run=runner, env=safe_env, home=home,
                 )
-                if isinstance(rem, Mapping) and rem.get("control_plane_ok") is not True:
-                    detail = str(rem.get("control_plane_error") or "control-plane check failed")
+                rem_cp = rem.get("control_plane") if isinstance(rem, Mapping) else None
+                rem_rz = rem_cp.get("readyz") if isinstance(rem_cp, Mapping) else None
+                if isinstance(rem, Mapping) and rem.get("control_plane_ok") is not True and isinstance(rem_rz, Mapping) and rem_rz.get("ok") is not True:
+                    detail = str(rem_rz.get("detail") or rem.get("control_plane_error") or "/readyz unhealthy")
                     raise worker_service.WorkerServiceError(
                         f"remote worker CLI on {ssh_host} does not support --skip-readyz and strict /readyz check failed ({detail}); drain and upgrade the worker host or wait for /readyz to recover"
                     ) from None
@@ -278,11 +280,7 @@ def preflight_worker_host(
         reg_wid = host_reg if host_reg is not None else cp_reg
         host_wid = st_host.get("worker_id")
         if reg_wid is not None and host_wid is not None and reg_wid != host_wid:
-            if st_host.get("worker_id_pinned") is True:
-                return None, "worker host registered_worker_id disagrees with pinned worker_id"
-            hp, rp, spid = worker_service._parse_worker_pid_suffix(host_wid), worker_service._parse_worker_pid_suffix(reg_wid), st_host.get("pid")
-            if hp is None or rp is None or type(spid) is not int or spid <= 0 or hp[1] != spid or rp[1] != spid:
-                return None, "worker host registered_worker_id disagrees with worker_id"
+            return None, "worker host registered_worker_id disagrees with worker_id"
         raw_wid = reg_wid if reg_wid is not None else host_wid
         old_wid = worker_drain._validate_worker_id(raw_wid.strip() if isinstance(raw_wid, str) else raw_wid)
         if old_wid == worker_drain.GLOBAL_DRAIN_TARGET:
@@ -577,7 +575,7 @@ def _wait_draining_worker_ready(
                     old_parsed = worker_service._parse_worker_pid_suffix(old_wid)
                     new_parsed = worker_service._parse_worker_pid_suffix(new_wid)
                     host_hints = tuple(p[0] for p in (new_parsed, old_parsed) if p is not None)
-                    fb_row, fb_wid, _ = worker_service._match_online_worker(all_rows, new_wid, inferred_pid=inferred_new_pid, local_hosts=host_hints, allow_macos_bonjour_fallback=False)
+                    fb_row, fb_wid, _ = worker_service._match_online_worker(all_rows, new_wid, inferred_pid=inferred_new_pid, local_hosts=host_hints)
                     if fb_row is not None and fb_wid is not None and fb_wid != old_wid and fb_wid not in pre_online_set:
                         if fb_wid in pre_upgrade_seen:
                             if (fb_base := _finite_float(pre_upgrade_seen[fb_wid])) is None:

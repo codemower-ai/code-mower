@@ -28,7 +28,6 @@ _NOT_RUNNING_RE = re.compile(r"^\s*state\s*=\s*not running\s*$", re.MULTILINE)
 _LAST_EXIT_CODE_RE = re.compile(r"^\s*last exit code\s*=\s*(-?\d+)(?:\s*:|\s*$)", re.MULTILINE)
 _LAST_SIGNAL_RE = re.compile(r"^\s*last terminating signal\s*=\s*(.+?)\s*$", re.MULTILINE)
 _WORKER_PID_SUFFIX_RE = re.compile(r"^(.+)-([1-9][0-9]*)$")
-_MACOS_GENERIC_HOST_RE = re.compile(r"^mac(?:-[0-9]+)?$")
 RunFn = Callable[..., subprocess.CompletedProcess[str]]
 HttpGetFn = Callable[[str, Mapping[str, str], float], tuple[int | None, bytes, str | None]]
 class WorkerServiceError(RuntimeError): ...
@@ -312,7 +311,7 @@ def run_worker_service_status(*, env_file: str | Path | None = None, plist_path:
         else:
             local_hosts = [local_host, *(_macos_local_hosts(run=runner) if (sys.platform == "darwin" and inferred_pid is not None) else ())]
             eff_lanes = plist_lanes if plist_lanes is not None else list(DEFAULT_LANES)
-            cp_rep = verify_control_plane_pairing(safe_url, token=parsed_env[worker.WORKER_TOKEN_ENV_KEY], check_auth=True, allow_insecure_localhost=allow_loc, http_get=http_get, worker_id=worker_id, inferred_pid=inferred_pid, local_host=local_host, local_hosts=local_hosts, expected_lanes=eff_lanes, expected_version=daemon_ver, allow_macos_bonjour_fallback=(sys.platform == "darwin" and inferred_pid is not None), skip_readyz=skip_readyz) if (cp_auth_ready and (exp_cp_url is None or safe_url == exp_cp_url)) else {"ok": False, "error": "refusing control-plane auth check: invalid worker config or control_plane_url mismatch"}
+            cp_rep = verify_control_plane_pairing(safe_url, token=parsed_env[worker.WORKER_TOKEN_ENV_KEY], check_auth=True, allow_insecure_localhost=allow_loc, http_get=http_get, worker_id=worker_id, inferred_pid=inferred_pid, local_host=local_host, local_hosts=local_hosts, expected_lanes=eff_lanes, skip_readyz=skip_readyz) if (cp_auth_ready and (exp_cp_url is None or safe_url == exp_cp_url)) else {"ok": False, "error": "refusing control-plane auth check: invalid worker config or control_plane_url mismatch"}
     cp_ws = cp_rep.get("worker_status") if isinstance(cp_rep, Mapping) else None
     reg_wid = cp_ws["registered_worker_id"].strip() if (isinstance(cp_ws, Mapping) and isinstance(cp_ws.get("registered_worker_id"), str) and cp_ws["registered_worker_id"].strip()) else None
     effective_wid = reg_wid or worker_id
@@ -665,9 +664,6 @@ def _host_labels(raw: Any) -> tuple[str, ...] | None:
     if not s: return None  # noqa: E701
     parts = tuple(re.sub(r"[^a-z0-9-]+", "-", p).strip("-") for p in s.split("."))
     return parts if all(parts) else None
-def _is_macos_generic_host(raw: Any) -> bool:
-    labels = _host_labels(raw)
-    return labels is not None and len(labels) == 1 and _MACOS_GENERIC_HOST_RE.fullmatch(labels[0]) is not None
 def _macos_local_hosts(*, run: RunFn) -> list[str]:
     out: list[str] = []
     for key in ("LocalHostName", "HostName"):
@@ -680,7 +676,7 @@ def _hosts_compatible(local_host: Any, remote_host: Any) -> bool:
     if la is None or lb is None: return False  # noqa: E701
     if la == lb: return True  # noqa: E701
     return (len(la) == 1 or len(lb) == 1) and la[0] == lb[0]
-def _match_online_worker(workers: Sequence[Any], norm_wid: str | None, *, inferred_pid: int | None = None, local_host: str | None = None, local_hosts: Sequence[str] | None = None, expected_lanes: Sequence[str] | None = None, expected_version: str | None = None, allow_macos_bonjour_fallback: bool = False) -> tuple[Mapping[str, Any] | None, str | None, int]:
+def _match_online_worker(workers: Sequence[Any], norm_wid: str | None, *, inferred_pid: int | None = None, local_host: str | None = None, local_hosts: Sequence[str] | None = None, expected_lanes: Sequence[str] | None = None) -> tuple[Mapping[str, Any] | None, str | None, int]:
     online_rows = [w for w in workers if isinstance(w, Mapping) and w.get("stale") is False and w.get("status") in (None, "online")]
     if not norm_wid: return None, None, len(online_rows)  # noqa: E701
     exact = [w for w in online_rows if w.get("worker_id") == norm_wid]
@@ -701,16 +697,14 @@ def _match_online_worker(workers: Sequence[Any], norm_wid: str | None, *, inferr
     hints = tuple(dict.fromkeys(h for h in (*(local_hosts or ()), local_host, parsed_norm[0]) if isinstance(h, str) and h.strip()))
     row_host = cand.get("host")
     cand_host = row_host.strip() if isinstance(row_host, str) and row_host.strip() else cand_prefix
-    lanes_ok = bool(expected_lanes) and isinstance(cl := cand.get("lanes"), list) and all(isinstance(x, str) and x.strip() for x in cl) and {x.strip().lower() for x in cl} == {x.strip().lower() for x in expected_lanes}
-    ver_ok = isinstance(expected_version, str) and bool(expected_version.strip()) and isinstance(cv := cand.get("version"), str) and cv.strip() == expected_version.strip()
+    lanes_ok = expected_lanes is None or (bool(expected_lanes) and isinstance(cl := cand.get("lanes"), list) and all(isinstance(x, str) and x.strip() for x in cl) and {x.strip().lower() for x in cl} == {x.strip().lower() for x in expected_lanes})
     cand_labels = _host_labels(cand_host)
     if cand_labels is not None and len(cand_labels) > 1 and any((hl := _host_labels(h)) is not None and len(hl) > 1 for h in hints):
-        host_ok = any(_host_labels(h) == cand_labels for h in hints) and (expected_lanes is None or lanes_ok)
+        host_ok = any(_host_labels(h) == cand_labels for h in hints) and lanes_ok
     else:
-        host_ok = any(_hosts_compatible(h, cand_host) for h in hints) and (expected_lanes is None or lanes_ok)
-    bonjour_ok = allow_macos_bonjour_fallback and len(online_rows) == 1 and lanes_ok and ver_ok and cand_labels is not None and len(cand_labels) == 1 and (any(_is_macos_generic_host(h) for h in hints) or _is_macos_generic_host(cand_host))
-    return (cand, cand_wid, len(online_rows)) if (host_ok or bonjour_ok) else (None, None, len(online_rows))
-def verify_control_plane_pairing(control_plane_url: str, *, token: str | None = None, check_auth: bool = False, allow_insecure_localhost: bool = False, timeout: float = worker.DEFAULT_HTTP_TIMEOUT_SECONDS, http_get: HttpGetFn | None = None, worker_id: str | None = None, inferred_pid: int | None = None, local_host: str | None = None, local_hosts: Sequence[str] | None = None, expected_lanes: Sequence[str] | None = None, expected_version: str | None = None, allow_macos_bonjour_fallback: bool = False, skip_readyz: bool = False) -> dict[str, Any]:
+        host_ok = any(_hosts_compatible(h, cand_host) for h in hints) and lanes_ok
+    return (cand, cand_wid, len(online_rows)) if host_ok else (None, None, len(online_rows))
+def verify_control_plane_pairing(control_plane_url: str, *, token: str | None = None, check_auth: bool = False, allow_insecure_localhost: bool = False, timeout: float = worker.DEFAULT_HTTP_TIMEOUT_SECONDS, http_get: HttpGetFn | None = None, worker_id: str | None = None, inferred_pid: int | None = None, local_host: str | None = None, local_hosts: Sequence[str] | None = None, expected_lanes: Sequence[str] | None = None, skip_readyz: bool = False) -> dict[str, Any]:
     try:
         base_url, valid_timeout = worker._validate_control_plane_url(control_plane_url, allow_insecure_localhost=allow_insecure_localhost), worker._pos_float(timeout, "timeout")
         valid_token = worker._validate_secret_token(str(token or ""), worker.WORKER_TOKEN_ENV_KEY) if check_auth else None
@@ -747,7 +741,7 @@ def verify_control_plane_pairing(control_plane_url: str, *, token: str | None = 
             ws_valid = ws_body is not None and ws_body.get("schema") == _WORKER_STATUS_SCHEMA and isinstance(ws_body.get("workers"), list) and isinstance(ws_body.get("queue"), Mapping)
             if ws_err is None and ws_code == 200 and ws_valid and ws_body is not None:
                 norm_wid = worker_id.strip() if isinstance(worker_id, str) and worker_id.strip() else None
-                matched, matched_wid, online_count = _match_online_worker(ws_body["workers"], norm_wid, inferred_pid=inferred_pid, local_host=local_host, local_hosts=local_hosts, expected_lanes=expected_lanes, expected_version=expected_version, allow_macos_bonjour_fallback=allow_macos_bonjour_fallback)
+                matched, matched_wid, online_count = _match_online_worker(ws_body["workers"], norm_wid, inferred_pid=inferred_pid, local_host=local_host, local_hosts=local_hosts, expected_lanes=expected_lanes)
                 worker_status = {"ok": True, "status": "ok", "http_status": 200, "online_workers": online_count, "policy_count": ws_body.get("policy_count") if type(ws_body.get("policy_count")) is int else None, **({"worker_online": matched is not None, "registered_worker_id": matched_wid, "worker_version": matched.get("version") if matched else None, "worker_seen": matched.get("last_seen_at") if matched else None, "worker_lanes": matched.get("lanes") if matched else None, "worker_active_jobs": (matched.get("active_jobs") if type(matched.get("active_jobs")) is int else None) if matched else None} if norm_wid else {}), "detail": "/worker/status authenticated (HTTP 200)"}
             elif ws_code in {401, 403}:
                 worker_status = {"ok": False, "status": "auth_mismatch", "http_status": ws_code, "detail": f"control-plane /worker/status rejected worker token (HTTP {ws_code})"}
