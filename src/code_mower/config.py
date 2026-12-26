@@ -42,7 +42,7 @@ ALLOWED_DRIVERS = {"local_cli", "manual", "hosted_bridge", "saas_event", "api_mo
 ALLOWED_EVENTS = {"issue_comment", "pull_request_review", "check_run"}
 ALLOWED_SPEND_POLICIES = {"none", "local", "included", "paid"}
 ALLOWED_AUDIT_KEYS = {"budget_usd", "max_diff_bytes", "max_diff_hard_limit_bytes", "max_pr_lines", "policy_profile", "blocker_severities", "docs_only_severities", "effort", "p2_round_limit", "p2_limit_require_owner", "p2_followup_issue", "protected_paths"}
-DEFAULT_P2_ROUND_LIMIT, DEFAULT_P2_LIMIT_REQUIRE_OWNER, DEFAULT_P2_FOLLOWUP_ISSUE = 6, False, "auto"
+DEFAULT_P2_ROUND_LIMIT, DEFAULT_P2_LIMIT_REQUIRE_OWNER, DEFAULT_P2_FOLLOWUP_ISSUE = 4, False, "auto"
 DEFAULT_PROTECTED_PATHS: tuple[str, ...] = (".github/workflows/", "code-mower.yml", "CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS", ".code-mower/")
 _POSITIVE_INT_STR_RE = re.compile(r"^[1-9][0-9]*$")
 ALL_SEVERITIES, VALID_BLOCKER_SEVERITIES, DEFAULT_BLOCKER_SEVERITIES = ("P0", "P1", "P2", "P3"), ("P0", "P1", "P2"), ("P0", "P1", "P2")
@@ -405,9 +405,24 @@ def p2_cap_config_from_config(config: Mapping[str, Any]) -> P2CapConfig:
         return P2CapConfig()
     if not isinstance(raw_audit, Mapping):
         raise ValueError("audit must be a mapping")
+    profile = (
+        policy_profiles.policy_profile_from_config(config)
+        if ("p2_round_limit" not in raw_audit or "p2_limit_require_owner" not in raw_audit)
+        else None
+    )
+    p2_limit = (
+        parse_p2_round_limit(raw_audit["p2_round_limit"])
+        if "p2_round_limit" in raw_audit
+        else policy_profiles.default_p2_round_limit_for_preset(profile)
+    )
+    require_owner = (
+        parse_p2_limit_require_owner(raw_audit["p2_limit_require_owner"])
+        if "p2_limit_require_owner" in raw_audit
+        else (profile.name == "regulated" if profile is not None else DEFAULT_P2_LIMIT_REQUIRE_OWNER)
+    )
     return P2CapConfig(
-        p2_round_limit=parse_p2_round_limit(raw_audit["p2_round_limit"]) if "p2_round_limit" in raw_audit else DEFAULT_P2_ROUND_LIMIT,
-        p2_limit_require_owner=parse_p2_limit_require_owner(raw_audit["p2_limit_require_owner"]) if "p2_limit_require_owner" in raw_audit else DEFAULT_P2_LIMIT_REQUIRE_OWNER,
+        p2_round_limit=p2_limit,
+        p2_limit_require_owner=require_owner,
         p2_followup_issue=parse_p2_followup_issue(raw_audit["p2_followup_issue"]) if "p2_followup_issue" in raw_audit else DEFAULT_P2_FOLLOWUP_ISSUE,
         protected_paths=parse_protected_paths(raw_audit["protected_paths"]) if "protected_paths" in raw_audit else DEFAULT_PROTECTED_PATHS,
     )

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from . import policy_spec, security_templates
-from .policy_profiles import POLICY_PROFILE_NAMES, POLICY_PROFILES, resolve_policy_profile
+from .policy_profiles import POLICY_PROFILE_NAMES, POLICY_PROFILES, default_p2_round_limit_for_preset, resolve_policy_profile
 
 ZERO_WORKFLOW_OBSOLETE_WORKFLOWS: frozenset[str] = frozenset({
     "code-mower-gate.yml", "code-mower-pr-ops.yml", "code-mower-agent-pr-labeler.yml",
@@ -172,7 +172,9 @@ def build_zero_guesswork_plan(
     if mode != "zero_workflow":
         raise ValueError("workflow_mode must be zero_workflow")
     policy = policy_spec.render_policy_yml(
-        preset=profile.name, p2_round_limit=None if profile.name == "solo" else 6, gate_publisher="cloud_app",
+        preset=profile.name,
+        p2_round_limit=None if profile.name == "solo" else default_p2_round_limit_for_preset(profile),
+        gate_publisher="cloud_app",
     )
     if not include_security_md:
         security_md_status, security_md_content = "skipped", ""

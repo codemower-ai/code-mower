@@ -127,7 +127,7 @@ def _read_strict_json_map(raw: str, fp: str) -> dict[str, Any]:
     if not isinstance(pl := _strict_json_obj(raw), Mapping) or any(not str(k).strip() for k in pl) or len(norm := {str(k).strip().lower(): v for k, v in pl.items()}) != len(pl):
         raise ValueError("config must be a JSON object with unique non-empty repo keys")
     return norm
-POLICY_PROJECTION_VERSION: int = 3  # Bump whenever _POLICY_PROJECTION_KEYS or projection defaults change.
+POLICY_PROJECTION_VERSION: int = 4  # Bump whenever _POLICY_PROJECTION_KEYS or projection defaults change.
 _POLICY_PROJECTION_KEYS = frozenset({
     *_PR_SIZE_KEYS,
     "p2_round_limit",
@@ -414,13 +414,21 @@ def extract_p2_round_findings(marker: Mapping[str, Any], *, body: str = "") -> t
         return _FAIL_CLOSED_FINDINGS
     p0, p1, p2i = sum(str(i.get("severity") or "").strip().upper() == "P0" for i in raw_f), sum(str(i.get("severity") or "").strip().upper() == "P1" for i in raw_f), [i for i in raw_f if str(i.get("severity") or "").strip().upper() == "P2"]
     return _FAIL_CLOSED_FINDINGS if verdict == "BLOCKED" and (p0, p1, len(p2i)) == (0, 0, 0) else (p0, p1, len(p2i), tuple(fid for i in p2i if (fid := str(i.get("finding_id") or "").strip())), tuple((fid, fp) for i in p2i if (fid := str(i.get("finding_id") or "").strip()) and (fp := str(i.get("file") or "").strip())), tuple((fid, ft) for i in p2i if (fid := str(i.get("finding_id") or "").strip()) and (ft := str(i.get("title") or "").strip())))
+def _min_p2_eval_rounds(repo_policy: RepoPolicy, required_lanes: frozenset[str]) -> int:
+    assert repo_policy.p2_round_limit is not None
+    if not repo_policy.p2_limit_require_owner and len(required_lanes) >= 2:
+        return min(repo_policy.p2_round_limit, p2_cap.SINGLE_LANE_P2_CONVERGENCE_ROUNDS)
+    return repo_policy.p2_round_limit
 def evaluate_p2_history(entries: Sequence[P2RoundEntry], *, current_head_sha: str, repo_policy: RepoPolicy, required_lanes: frozenset[str], current_ci_passed: bool, round_diffs: Mapping[tuple[str, str], tuple[tuple[str, ...], tuple[tuple[str, str], ...]]], round_ci_passed: Mapping[str, bool]) -> p2_cap.P2CapEvaluation | None:
-    if repo_policy.p2_round_limit is None or not required_lanes or not current_ci_passed or not _FULL_SHA_RE.fullmatch(target := str(current_head_sha or "").strip().lower()) or len(ordered := _order_shas_to_head(((e.head_sha, (pts, e.comment_id, e.order_index)) for e in entries if e.lane in required_lanes and (pts := p2_cap._parse_timestamp(e.timestamp))[0] == 1), target)) < repo_policy.p2_round_limit:
+    if repo_policy.p2_round_limit is None or not required_lanes or not current_ci_passed or not _FULL_SHA_RE.fullmatch(target := str(current_head_sha or "").strip().lower()):
+        return None
+    min_rounds = _min_p2_eval_rounds(repo_policy, required_lanes)
+    if len(ordered := _order_shas_to_head(((e.head_sha, (pts, e.comment_id, e.order_index)) for e in entries if e.lane in required_lanes and (pts := p2_cap._parse_timestamp(e.timestamp))[0] == 1), target)) < min_rounds:
         return None
     diffs, reset_idx = {ordered[0]: ((), ())}, 0
     for idx in range(1, len(ordered)):
         reset_idx, diffs[ordered[idx]] = (idx, ((), ())) if (pair := round_diffs.get((ordered[idx - 1], ordered[idx]))) is None else (reset_idx, pair)
-    return None if (len(verified := set(ordered[reset_idx:])) < repo_policy.p2_round_limit or target not in verified) else _safe_api(p2_cap.evaluate_p2_cap, [p2_cap.AuditRoundRecord(e.head_sha, e.lane, e.p0, e.p1, e.p2, current_ci_passed if e.head_sha == target else bool(round_ci_passed.get(e.head_sha, False)), e.finding_ids, e.timestamp, e.finding_files, *diffs.get(e.head_sha, ((), ())), e.finding_titles) for e in entries if e.head_sha in verified and e.lane in required_lanes], current_head_sha=target, p2_round_limit=repo_policy.p2_round_limit, require_owner=repo_policy.p2_limit_require_owner, required_lanes=required_lanes, current_ci_passed=current_ci_passed)
+    return None if (len(verified := set(ordered[reset_idx:])) < min_rounds or target not in verified) else _safe_api(p2_cap.evaluate_p2_cap, [p2_cap.AuditRoundRecord(e.head_sha, e.lane, e.p0, e.p1, e.p2, current_ci_passed if e.head_sha == target else bool(round_ci_passed.get(e.head_sha, False)), e.finding_ids, e.timestamp, e.finding_files, *diffs.get(e.head_sha, ((), ())), e.finding_titles) for e in entries if e.head_sha in verified and e.lane in required_lanes], current_head_sha=target, p2_round_limit=repo_policy.p2_round_limit, require_owner=repo_policy.p2_limit_require_owner, required_lanes=required_lanes, current_ci_passed=current_ci_passed)
 def find_winning_p2_graduation_marker(evaluation: p2_cap.P2CapEvaluation, *, comments: Sequence[Mapping[str, Any]], pr_number: int, head_sha: str, trusted_authors: Iterable[str], base_ref: str = "", base_sha: str = "", latest_base_change_at: str = "") -> tuple[int | None, int | str] | None:
     trusted, target, need = {a for raw in trusted_authors if (a := str(raw).strip().lower()) and a not in _FORBIDDEN_GRAD_AUTHORS}, head_sha.lower(), set(evaluation.remaining_finding_ids)
     for c in reversed(comments):
@@ -482,20 +490,21 @@ def collect_p2_history_evidence(client: Any, slug: str, *, repo_id: int | None, 
             latest_head_v[ln] = (sk, v)
     if (req_info := required_p2_lanes(labels, blocked_head_lanes={ln for ln, (_sk, v) in latest_head_v.items() if v == "BLOCKED"}, norm_builder=norm_builder, norm_product=norm_product, recognized_builders=recognized_builders)) is None:
         return {}, {}
+    min_rounds = _min_p2_eval_rounds(repo_policy, req_info[0])
     cands = [(rsha, ln, rid, cid, idx, pts, m, body) for rsha, ln, rid, cid, idx, m, body, ts in raw_cands if ln in req_info[0] and (pts := p2_cap._parse_timestamp(ts))[0] == 1]
-    if not any(rsha == head_sha and str(m.get("verdict") or "").upper() == "BLOCKED" and _ok(body, rid, cid, rsha) and (f := extract_p2_round_findings(m, body=body))[:2] == (0, 0) and f[2] > 0 for rsha, _ln, rid, cid, _, _, m, body in cands) or len({c[0] for c in cands}) < repo_policy.p2_round_limit:
+    if not any(rsha == head_sha and str(m.get("verdict") or "").upper() == "BLOCKED" and _ok(body, rid, cid, rsha) and (f := extract_p2_round_findings(m, body=body))[:2] == (0, 0) and f[2] > 0 for rsha, _ln, rid, cid, _, _, m, body in cands) or len({c[0] for c in cands}) < min_rounds:
         return {}, {}
     by_slot: dict[tuple[str, str], list[int]] = {}
     [by_slot.setdefault((rsha, ln), []).append(rid) for rsha, ln, rid, *_ in sorted(cands, key=lambda x: (x[5], x[3], x[4]), reverse=True)]
     tried, cap = set(), min(48, max(24, repo_policy.p2_round_limit * 4))
     [publication_runs.__setitem__(rid, run_obj) for rank in range(max((len(v) for v in by_slot.values()), default=0)) for rids in by_slot.values() if rank < len(rids) and (rid := rids[rank]) not in publication_runs and rid not in tried and len(tried) < cap and (tried.add(rid) or (run_obj := _safe_api(client.get_publication_workflow_run, slug, rid)) is not None)]
-    if len(ordered := _order_shas_to_head(((rsha, (pts, cid, idx)) for rsha, _ln, rid, cid, idx, pts, _m, body in cands if _ok(body, rid, cid, rsha)), head_sha)) < repo_policy.p2_round_limit:
+    if len(ordered := _order_shas_to_head(((rsha, (pts, cid, idx)) for rsha, _ln, rid, cid, idx, pts, _m, body in cands if _ok(body, rid, cid, rsha)), head_sha)) < min_rounds:
         return {}, {}
     diffs, reset_idx = {}, 0
     for idx in range(1, len(ordered)):
         cmp_res = (_norm_diff_pair(_safe_api(diff_provider, slug, ordered[idx - 1], ordered[idx])) if diff_provider is not None else None) or (_safe_api(client.compare_commits_metadata, slug, ordered[idx - 1], ordered[idx], repo_private=repo_private) if repo_private is False else None)
         reset_idx = idx if cmp_res is None else (diffs.__setitem__((ordered[idx - 1], ordered[idx]), cmp_res) or reset_idx)
-    return (diffs, {}) if len(verified := ordered[reset_idx:]) < repo_policy.p2_round_limit else (diffs, {sha: _check_historical_ci_passed(client, slug, sha, pr_number=pr_number, base_branch=base_branch, is_internal_check=is_internal_check, housekeeping_re=housekeeping_re, passing_conclusions=passing_conclusions, verify_hk=verify_hk, touched_paths=None if base_touched_paths is None else (base_touched_paths | frozenset(p.lower() for cf, rf in diffs.values() for p in (*cf, *(x for pair in rf for x in pair))))) for sha in verified if sha != head_sha})
+    return (diffs, {}) if len(verified := ordered[reset_idx:]) < min_rounds else (diffs, {sha: _check_historical_ci_passed(client, slug, sha, pr_number=pr_number, base_branch=base_branch, is_internal_check=is_internal_check, housekeeping_re=housekeeping_re, passing_conclusions=passing_conclusions, verify_hk=verify_hk, touched_paths=None if base_touched_paths is None else (base_touched_paths | frozenset(p.lower() for cf, rf in diffs.values() for p in (*cf, *(x for pair in rf for x in pair))))) for sha in verified if sha != head_sha})
 def _check_run_after_base_change(run: Mapping[str, Any], latest_base_change_at: str) -> bool:
     if not latest_base_change_at: return True  # noqa: E701
     ts_vals = [ts for k in ("started_at", "completed_at") if (ts := str(run.get(k) or "").strip())]
@@ -616,6 +625,7 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
                 if (f := extract_p2_round_findings(m, body=body))[:2] == (0, 0) and f[2] > 0: has_p2_head = True  # noqa: E701
     if not has_p2_head or (req_info := required_p2_lanes(labels, blocked_head_lanes=blocked_lanes, norm_builder=norm_builder, norm_product=norm_product, recognized_builders=recognized_builders)) is None:
         return {}, {}, ()
+    min_rounds = _min_p2_eval_rounds(repo_policy, req_info[0])
     order_items.extend(it for ln, it in head_order_items if ln in req_info[0])
     cap = min(48, max(24, repo_policy.p2_round_limit * 4))
     if not (full_tl := _timeline_head_shas(timeline, head_sha=target, latest_base_change_at=latest_base_change_at)): return {}, {}, ()  # noqa: E701
@@ -637,7 +647,7 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
     extra_c = [] if len(full_tl) > cap else sorted((s for s in c_ts if s != target and s not in cand_shas), key=lambda s: c_ts[s])
     all_hist_shas = [*extra_c, *tl_hist][-cap:]
     hist_scope = set(all_hist_shas) | {target}
-    if len(hist_scope) < repo_policy.p2_round_limit: return {}, {}, ()  # noqa: E701
+    if len(hist_scope) < min_rounds: return {}, {}, ()  # noqa: E701
     for s, pts in c_ts.items():
         if s not in hist_scope: bad_shas.add(s); bad_ts[s] = max(bad_ts[s], pts) if s in bad_ts else pts  # noqa: E701, E702
     order_items, hist_audit_shas = [it for it in order_items if it[0] in hist_scope], {s for s in c_ts if s in hist_scope and s != target}
@@ -664,7 +674,7 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
                 bad_shas.add(rsha)
                 if pts[0] == 1: bad_ts[rsha] = max(bad_ts[rsha], pts) if rsha in bad_ts else pts  # noqa: E701
                 elif rsha in c_ts: bad_ts[rsha] = max(bad_ts[rsha], c_ts[rsha]) if rsha in bad_ts else c_ts[rsha]  # noqa: E701
-    if len(ordered := _order_shas_to_head(order_items, target)) < repo_policy.p2_round_limit: return {}, {}, tuple(hist_runs)  # noqa: E701
+    if len(ordered := _order_shas_to_head(order_items, target)) < min_rounds: return {}, {}, tuple(hist_runs)  # noqa: E701
     ordered_set, tl_pos, sha_ts, sha_max_ts = set(ordered), {sha: i for i, sha in enumerate(cand_shas)}, {}, {}
     for s, (pts, *_r) in order_items: sha_ts[s], sha_max_ts[s] = (min(sha_ts[s], pts) if s in sha_ts else pts), (max(sha_max_ts[s], pts) if s in sha_max_ts else pts)  # noqa: E701
     bad_shas.update(s for s in hist_audit_shas if s not in ordered_set or (s in sha_max_ts and sha_max_ts[s] > sha_ts[target]))
@@ -682,7 +692,7 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
             reset_idx = idx + (1 if (bad_cur or oo_ts or oo_tl) else 0); continue  # noqa: E702
         cmp_res = (_norm_diff_pair(_safe_api(diff_provider, slug, ordered[idx - 1], ordered[idx])) if diff_provider is not None else None) or (_safe_api(client.compare_commits_metadata, slug, ordered[idx - 1], ordered[idx], repo_private=repo_private) if repo_private is False else None)
         reset_idx = idx if cmp_res is None else (diffs.__setitem__((ordered[idx - 1], ordered[idx]), cmp_res) or reset_idx)
-    if len(verified := ordered[reset_idx:]) < repo_policy.p2_round_limit:
+    if len(verified := ordered[reset_idx:]) < min_rounds:
         return diffs, {}, tuple(hist_runs)
     verified_set, touched = set(verified), None if base_touched_paths is None else (base_touched_paths | frozenset(p.lower() for cf, rf in diffs.values() for p in (*cf, *(x for pair in rf for x in pair))))
     ci_map = {sha: (sha in runs_by_sha and _check_historical_ci_passed(client, slug, sha, pr_number=pr_number, base_branch=base_branch, is_internal_check=is_internal_check, housekeeping_re=housekeeping_re, passing_conclusions=passing_conclusions, verify_hk=verify_hk, touched_paths=touched, check_runs=runs_by_sha[sha], is_trusted_audit_status=is_trusted_audit_status)) for sha in verified if sha != target}

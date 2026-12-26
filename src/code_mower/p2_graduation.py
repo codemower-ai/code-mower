@@ -184,7 +184,7 @@ def execute_p2_graduation(
     limit_reached = evaluation.limit is not None and not isinstance(evaluation.limit, bool) and evaluation.limit >= 1 and evaluation.counted_rounds >= evaluation.limit
     if evaluation.require_owner and limit_reached and (evaluation.owner_decision_required or evaluation.eligible):
         return P2GraduationResult("owner_decision_needed", "pending", _truncate_desc(f"P2 cap reached ({evaluation.counted_rounds}/{evaluation.limit}); owner decision required"), None, _format_owner_decision_comment(head_sha=sha, evaluation=evaluation))
-    if not (evaluation.eligible is True and evaluation.require_owner is False and evaluation.reason == "p2_round_limit_reached" and limit_reached):
+    if not (evaluation.eligible is True and evaluation.require_owner is False and evaluation.reason in {"p2_round_limit_reached", "p2_single_lane_convergence_reached"} and limit_reached):
         reason = evaluation.reason if isinstance(evaluation.reason, str) and _SAFE_REASON_RE.fullmatch(evaluation.reason) else "ineligible"
         return P2GraduationResult("ineligible", "unchanged", _truncate_desc(f"P2 cap graduation ineligible ({reason})"), None, "")
 

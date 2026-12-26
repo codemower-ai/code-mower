@@ -649,3 +649,59 @@ class PolicyParityTests(unittest.TestCase):
             (dict(labels=("builder:antigravity",), comments=(dec_intruder,)), ("protected_path_owner_approval_required",)),
         ):
             self.assertEqual(_eval_org(repo_policy=solo_p2, **bad_kw).reasons, want_reason)
+
+    def test_single_lane_p2_convergence_history_verdict_and_reconciler_e2e(self) -> None:
+        from code_mower.github_app import audit_dispatch
+        req = frozenset({"codex", "claude"})
+        entries: list[policy_parity.P2RoundEntry] = []
+        diffs: dict[tuple[str, str], tuple[tuple[str, ...], tuple[tuple[str, str], ...]]] = {}
+        ci_map: dict[str, bool] = {}
+        titles = ("Validate token expiry", "Bound retry depth", "Normalize cache key")
+        for idx in range(3):
+            sha, ts = SHAS[idx], f"2026-12-14T00:{idx * 2 + 1:02d}:00Z"
+            fids = (f"codex:{(idx + 1):020x}", *((FID_B,) if idx == 0 else ()))
+            ffiles = ((f"codex:{(idx + 1):020x}", f"src/mod_{idx}.py"), *(((FID_B, "src/init.py"),) if idx == 0 else ()))
+            ftitles = ((f"codex:{(idx + 1):020x}", titles[idx]), *(((FID_B, "Init check"),) if idx == 0 else ()))
+            entries.append(policy_parity.P2RoundEntry(sha, "codex", "blocked", 0, 0, len(fids), fids, ffiles, ftitles, ts, 100 + idx * 2, idx * 2))
+            entries.append(policy_parity.P2RoundEntry(sha, "claude", "pass", 0, 0, 0, (), (), (), ts, 101 + idx * 2, idx * 2 + 1))
+            if idx > 0:
+                diffs[(SHAS[idx - 1], sha)] = (("src/init.py" if idx == 1 else f"src/mod_{idx - 1}.py",), ())
+            ci_map[sha] = True
+        head = SHAS[2]
+        ev_team = policy_parity.evaluate_p2_history(entries, current_head_sha=head, repo_policy=policy_parity.RepoPolicy(p2_round_limit=4), required_lanes=req, current_ci_passed=True, round_diffs=diffs, round_ci_passed=ci_map)
+        ev_lim6 = policy_parity.evaluate_p2_history(entries, current_head_sha=head, repo_policy=policy_parity.RepoPolicy(p2_round_limit=6), required_lanes=req, current_ci_passed=True, round_diffs=diffs, round_ci_passed=ci_map)
+        ev_owner = policy_parity.evaluate_p2_history(entries, current_head_sha=head, repo_policy=policy_parity.RepoPolicy(p2_round_limit=6, p2_limit_require_owner=True), required_lanes=req, current_ci_passed=True, round_diffs=diffs, round_ci_passed=ci_map)
+        ev_gap = policy_parity.evaluate_p2_history(entries, current_head_sha=head, repo_policy=policy_parity.RepoPolicy(p2_round_limit=4), required_lanes=req, current_ci_passed=True, round_diffs={(SHAS[1], SHAS[2]): diffs[(SHAS[1], SHAS[2])]}, round_ci_passed=ci_map)
+        two_lane_entries = [*entries[:-1], policy_parity.P2RoundEntry(head, "claude", "blocked", 0, 0, 1, ("claude:" + "3" * 20,), (("claude:" + "3" * 20, "src/peer.py"),), (("claude:" + "3" * 20, "Peer P2"),), "2026-12-14T00:05:00Z", 105, 5)]
+        ev_two = policy_parity.evaluate_p2_history(two_lane_entries, current_head_sha=head, repo_policy=policy_parity.RepoPolicy(p2_round_limit=4), required_lanes=req, current_ci_passed=True, round_diffs=diffs, round_ci_passed=ci_map)
+        assert ev_team is not None and ev_lim6 is not None and ev_two is not None
+        self.assertEqual((ev_team.eligible, ev_team.reason, ev_team.counted_rounds, ev_team.limit, ev_lim6.eligible, ev_lim6.limit, ev_owner, ev_gap, ev_two.eligible, ev_two.reason), (True, "p2_single_lane_convergence_reached", 3, 3, True, 3, None, None, False, "below_p2_round_limit"))
+        grad_c = {"id": 900, "user": {"login": "code-mower-app[bot]"}, "created_at": "2026-12-14T00:10:00Z", "body": p2_cap.format_p2_cap_graduation_marker(head_sha=head, followup_issue="#321", counted_rounds=3, limit=3, remaining_finding_ids=(f"codex:{3:020x}",), pr_number=88)}
+        self.assertEqual((
+            policy_parity.resolve_p2_cap_verdict(ev_team, comments=(grad_c,), pr_number=88, head_sha=head, protected_hits=(), independent_passed=("claude",), trusted_authors=("code-mower-app[bot]",))[0:3:2],  # type: ignore[index]
+            policy_parity.resolve_p2_cap_verdict(ev_team, comments=(grad_c,), pr_number=88, head_sha=head, protected_hits=(".github/workflows/ci.yml",), independent_passed=("claude",), trusted_authors=("code-mower-app[bot]",))[0:3:2],  # type: ignore[index]
+            policy_parity.resolve_p2_cap_verdict(ev_team, comments=(grad_c,), pr_number=88, head_sha=head, protected_hits=(), independent_passed=(), trusted_authors=("code-mower-app[bot]",)),
+        ), (("success", ("p2_round_limit_graduated",)), ("pending", ("p2_round_limit_protected_path_owner_checkin",)), None))
+
+        # E2E Reconciler Check-Run 3-round single-lane convergence: graduates on team, holds protected path, stays blocked on regulated.
+        server, ci_pr, timeline = _PolicyFakeServer(profile_name="active", allow_actions_read=False), {**CI_OK, "pull_requests": [{"number": 88, "base": {"ref": "main"}}]}, []
+        server.config_by_ref[("acme/widget", "main")] = (200, "version: 2\npreset: team\n")
+        for idx in range(3):
+            sha, ts = SHAS[idx], f"2026-12-14T00:{idx * 2 + 1:02d}:00Z"
+            timeline.append({"event": "committed", "sha": sha})
+            fnds = [{"finding_id": f"codex:{(idx + 1):020x}", "severity": "P2", "file": f"src/mod_{idx}.py", "line": 10 + idx, "title": titles[idx]}] + ([{"finding_id": FID_B, "severity": "P2", "file": "src/init.py", "line": 3, "title": "Init check"}] if idx == 0 else [])
+            cx = audit_dispatch.AuditVerdictPayload(repo="acme/widget", pr_number=88, head_sha=sha, lane="codex", verdict="blocked", digest="a" * 64, summary="P2 findings", findings_count=len(fnds), findings=tuple(fnds)).to_check_run_payload()
+            cl = audit_dispatch.AuditVerdictPayload(repo="acme/widget", pr_number=88, head_sha=sha, lane="claude", verdict="pass", digest="b" * 64, summary="Clean", findings_count=0).to_check_run_payload()
+            server.set_checks("acme/widget", sha, [ci_pr, {**cx, "id": 500 + idx * 2, "app": {"slug": "code-mower-app"}, "started_at": ts, "completed_at": ts}, {**cl, "id": 501 + idx * 2, "app": {"slug": "code-mower-app"}, "started_at": ts, "completed_at": ts}])
+            if idx > 0:
+                server.compares[("acme/widget", SHAS[idx - 1], sha)] = {"status": "ahead", "files": [{"filename": "src/init.py" if idx == 1 else f"src/mod_{idx - 1}.py", "status": "modified"}]}
+        server.set_pr("acme/widget", 88, head_sha=head, labels=("builder:antigravity", "needs-codex-audit", "needs-claude-audit", "codex-audit-blocked"), repo_private=False)
+        server.files[("acme/widget", 88)], server.timelines[("acme/widget", 88)], server.comments[("acme/widget", 88)] = [{"filename": "src/mod_2.py", "status": "modified", "additions": 3, "deletions": 1}], timeline, [grad_c]
+        cli = GitHubAppClient(InstallationTokenProvider(_make_config(profile_name="active", repos=("acme/widget",), allow_actions_read=False, app_slug="code-mower-app"), transport=server.auth_transport, signer=_dummy_signer, clock=server.clock), transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep, allow_single_file_config_read=True)
+        rec = Reconciler(cli, clock=server.clock, trusted_audit_app_slugs=("code-mower-app",))
+        v_ok = rec.reconcile_pr("acme/widget", 88).verdict
+        server.files[("acme/widget", 88)] = [{"filename": ".github/workflows/ci.yml", "status": "modified", "additions": 2, "deletions": 0}]
+        v_prot = rec.reconcile_pr("acme/widget", 88).verdict
+        server.files[("acme/widget", 88)], server.config_by_ref[("acme/widget", "main")] = [{"filename": "src/mod_2.py", "status": "modified", "additions": 3, "deletions": 1}], (200, "version: 2\npreset: regulated\n")
+        v_reg = Reconciler(cli, clock=server.clock, trusted_audit_app_slugs=("code-mower-app",)).reconcile_pr("acme/widget", 88).verdict
+        self.assertEqual((v_ok.state, v_ok.reasons, v_prot.state, v_prot.reasons, v_reg.state, v_reg.reasons), ("success", ("p2_round_limit_graduated",), "pending", ("p2_round_limit_protected_path_owner_checkin",), "failure", ("audit_blocked",)))
