@@ -212,11 +212,19 @@ def preflight_worker_host(
                     http_get=eff_http, run=runner, env=safe_env, home=home,
                 )
             except worker_service.WorkerServiceError as exc:
-                if ssh_host is not None and check_control_plane and skip_readyz and "unrecognized arguments" in str(exc) and "--skip-readyz" in str(exc):
+                if not (ssh_host is not None and check_control_plane and skip_readyz and "unrecognized arguments" in str(exc) and "--skip-readyz" in str(exc)):
+                    raise
+                rem = worker_service.run_worker_service_status(
+                    host=kw["host"], env_file=None, check_control_plane=True,
+                    control_plane_url=norm_cp_url, skip_readyz=False,
+                    http_get=eff_http, run=runner, env=safe_env, home=home,
+                )
+                if isinstance(rem, Mapping) and rem.get("control_plane_ok") is not True:
+                    detail = str(rem.get("control_plane_error") or "control-plane check failed")
                     raise worker_service.WorkerServiceError(
-                        f"remote worker CLI on {ssh_host} does not support --skip-readyz; upgrade the worker host first (`code-mower worker self-update --apply`) or retry without --skip-cloud-gate"
+                        f"remote worker CLI on {ssh_host} does not support --skip-readyz and strict /readyz check failed ({detail}); drain and upgrade the worker host or wait for /readyz to recover"
                     ) from None
-                raise
+                return rem
 
         eff_w_status = worker_status_fn or _default_w_status
         if deadline is not None and float(monotonic()) >= deadline:

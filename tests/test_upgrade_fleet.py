@@ -393,6 +393,7 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
                 ws_bytes = json.dumps({"schema": "code_mower.workerStatus.v1", "workers": [{"worker_id": "MacStudio.local-48219", "host": "MacStudio.local", "version": "3.3.0", "lanes": ["codex", "claude"], "last_seen_at": last_old_seen[0], "active_jobs": 0, "stale": False, "status": "online"}], "queue": {}, "policy_count": 1}).encode()
                 cp = worker_service.verify_control_plane_pairing(
                     GATE_URL, token=SECRET_TOKEN, check_auth=True, worker_id="Mac-48219", inferred_pid=48219, local_host="Mac",
+                    expected_lanes=["codex", "claude"], expected_version="3.3.0", allow_macos_bonjour_fallback=True,
                     skip_readyz=bool(kw.get("skip_readyz")),
                     http_get=lambda u, _h, _t: (503, b'{"status":"degraded"}', None) if u.endswith("/readyz") else ((200, lz_ok, None) if u.endswith("/livez") else (200, ws_bytes, None)),
                 )
@@ -419,10 +420,18 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
                 status_fn=lambda *_a, **_kw: _wsnap([_wrow("other-2", "3.3.0", 95.0)]), env=bound_env, home=home,
             )
             self.assertEqual(("skipped /readyz" in str(unauth_skip_err), "/readyz health check failed" in str(bad_rz_err), "pinned worker_id" in str(pin_ovr_err)), (True, True, True))
-            # Legacy remote worker CLI rejecting --skip-readyz fails closed with clear upgrade remediation (never bypassing remote credential check).
-            with mock.patch.object(worker_service, "run_worker_service_status", side_effect=worker_service.WorkerServiceError("SSH command failed: code-mower worker service status: error: unrecognized arguments: --skip-readyz")):
+            # Legacy remote worker CLI rejecting --skip-readyz retries with strict skip_readyz=False (verifying remote worker.env credentials); passes if /readyz healthy and fails closed with drain remediation if /readyz unhealthy.
+            leg_calls: list[bool] = []
+            def _leg_status_ok(**kw: Any) -> dict[str, Any]:
+                leg_calls.append(bool(kw.get("skip_readyz")))
+                if kw.get("skip_readyz"):
+                    raise worker_service.WorkerServiceError("SSH command failed: code-mower worker service status: error: unrecognized arguments: --skip-readyz")
+                return {"ok": True, "healthy": True, "running": True, "version": "3.3.0", "worker_id": "MacStudio.local-48219", "control_plane_url": GATE_URL, "control_plane_auth_ready": True, "control_plane_checked": True, "control_plane_ok": True, "control_plane": {"ok": True, "readyz": {"ok": True, "status": "ok"}, "worker_status": {"ok": True, "status": "ok", "worker_online": True}}}
+            with mock.patch.object(worker_service, "run_worker_service_status", side_effect=_leg_status_ok):
+                leg_ok_wid, leg_ok_err = worker_upgrade.preflight_worker_host(ssh_host="mac-mini.local", cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.4.0", skip_readyz=True, status_fn=lambda *_a, **_kw: _wsnap([_wrow("MacStudio.local-48219", "3.3.0", 95.0)]), env=bound_env, home=home)
+            with mock.patch.object(worker_service, "run_worker_service_status", side_effect=lambda **kw: (_ for _ in ()).throw(worker_service.WorkerServiceError("SSH command failed: unrecognized arguments: --skip-readyz")) if kw.get("skip_readyz") else {"ok": False, "healthy": True, "running": True, "control_plane_checked": True, "control_plane_ok": False, "control_plane_error": "/readyz unhealthy (HTTP 503)"}):
                 leg_wid, leg_err = worker_upgrade.preflight_worker_host(ssh_host="mac-mini.local", cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.4.0", skip_readyz=True, status_fn=lambda *_a, **_kw: self.fail("must not bypass remote credential verification"), env=bound_env, home=home)
-            self.assertEqual((leg_wid, "does not support --skip-readyz" in str(leg_err)), (None, True))
+            self.assertEqual((leg_ok_wid, leg_ok_err, leg_calls, leg_wid, "does not support --skip-readyz" in str(leg_err), "drain and upgrade" in str(leg_err)), ("MacStudio.local-48219", None, [True, False], None, True, True))
             # Post-restart reconciliation: ignores unrelated host with same PID (fail closed), and reconciles past stale exact ID.
             d_mk_t = [{"worker_id": "*", "reason": "up", "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": DRAIN_ID}]
             d_resp_t = {"worker_id": "*", "reason": "up", "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": DRAIN_ID}
