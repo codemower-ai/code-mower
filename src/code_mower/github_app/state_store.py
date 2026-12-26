@@ -30,7 +30,7 @@ _REQUIRED_COLUMNS: dict[str, frozenset[str]] = {
 _PUB_TABLE_SQL = "CREATE TABLE IF NOT EXISTS audit_job_publications (lease_token TEXT PRIMARY KEY, worker_id TEXT NOT NULL, reserved_at REAL NOT NULL, expires_at REAL NOT NULL)"
 _P2_FOLLOWUP_TABLE_SQL = "CREATE TABLE IF NOT EXISTS p2_followup_claims (repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK (pr_number >= 1), head_sha TEXT NOT NULL, findings_digest TEXT NOT NULL, claim_token TEXT NOT NULL, issue_number INTEGER, comment_id INTEGER, expires_at REAL NOT NULL, PRIMARY KEY (repo, pr_number, head_sha, findings_digest))"
 _DRAIN_TABLE_SQL = "CREATE TABLE IF NOT EXISTS worker_drain_state (worker_id TEXT PRIMARY KEY, reason TEXT NOT NULL DEFAULT '', requested_at REAL NOT NULL, requested_by TEXT NOT NULL DEFAULT '', drain_token TEXT NOT NULL DEFAULT '')"
-_STEWARD_COMMENT_TABLE_SQL = "CREATE TABLE IF NOT EXISTS steward_ci_comment_claims (repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK (pr_number >= 1), claim_token TEXT NOT NULL, comment_id INTEGER, expires_at REAL NOT NULL, last_written_at REAL NOT NULL DEFAULT 0, claim_snapshot_ts REAL NOT NULL DEFAULT 0, PRIMARY KEY (repo, pr_number))"
+_STEWARD_COMMENT_TABLE_SQL = "CREATE TABLE IF NOT EXISTS steward_ci_comment_claims (repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK (pr_number >= 1), claim_token TEXT NOT NULL, comment_id INTEGER, expires_at REAL NOT NULL, last_written_at REAL NOT NULL DEFAULT 0, claim_snapshot_ts REAL NOT NULL DEFAULT 0, last_finished_at REAL NOT NULL DEFAULT 0, PRIMARY KEY (repo, pr_number))"
 _STEWARD_UPDATE_TABLE_SQL = "CREATE TABLE IF NOT EXISTS steward_branch_updates (repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK (pr_number >= 1), head_sha TEXT NOT NULL, updated_at REAL NOT NULL, status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'completed')), expires_at REAL NOT NULL DEFAULT 0, PRIMARY KEY (repo, pr_number, head_sha))"
 _DRAIN_TOKEN_TRIGGER_SQL = "CREATE TRIGGER IF NOT EXISTS trg_worker_drain_clear_stale_token AFTER UPDATE OF reason, requested_at, requested_by ON worker_drain_state WHEN NEW.drain_token = OLD.drain_token AND OLD.drain_token != '' BEGIN UPDATE worker_drain_state SET drain_token = '' WHERE worker_id = NEW.worker_id; END"
 _SCHEMA_STMTS = (
@@ -242,6 +242,7 @@ class GateStateStore:
                 tx.execute("ALTER TABLE worker_drain_state ADD COLUMN drain_token TEXT NOT NULL DEFAULT ''")
             tx.execute(_DRAIN_TOKEN_TRIGGER_SQL)
             if "comment_id" not in {r[1] for r in tx.execute("PRAGMA table_info(p2_followup_claims)").fetchall()}: tx.execute("ALTER TABLE p2_followup_claims ADD COLUMN comment_id INTEGER")  # noqa: E701
+            if "last_finished_at" not in {r[1] for r in tx.execute("PRAGMA table_info(steward_ci_comment_claims)").fetchall()}: tx.execute("ALTER TABLE steward_ci_comment_claims ADD COLUMN last_finished_at REAL NOT NULL DEFAULT 0")  # noqa: E701
     @staticmethod
     def _job_dict(row: sqlite3.Row, *, include_lease_token: bool = False) -> dict[str, Any]:
         return dict(row) if include_lease_token else {k: row[k] for k in row.keys() if k != "lease_token"}
@@ -691,24 +692,42 @@ class GateStateStore:
             row = self._conn_or_raise().execute("SELECT comment_id FROM steward_ci_comment_claims WHERE repo=? AND pr_number=?", (_normalize_repo(repo), _req_int("pr_number", pr_number, minimum=1))).fetchone()
             return int(row["comment_id"]) if row is not None and row["comment_id"] is not None else None
 
+    def try_claim_steward_ci_comment(
+        self, repo: str, pr_number: int, *, ttl_seconds: float = 60.0,
+        min_snapshot_ts: float | None = None, now: float | None = None,
+    ) -> tuple[str | None, int | None, str]:
+        slug, num, ts, ttl = _normalize_repo(repo), _req_int("pr_number", pr_number, minimum=1), self._now_ts(now), _req_float("ttl_seconds", ttl_seconds, positive=True)
+        snap_ts = ts if min_snapshot_ts is None else _req_float("min_snapshot_ts", min_snapshot_ts)
+        with self._lock, self._write_tx() as conn:
+            row = conn.execute("SELECT comment_id, expires_at, last_written_at, last_finished_at FROM steward_ci_comment_claims WHERE repo=? AND pr_number=?", (slug, num)).fetchone()
+            prev_cid = int(row["comment_id"]) if row is not None and row["comment_id"] is not None else None
+            prev_written = float(row["last_written_at"]) if row is not None else 0.0
+            prev_finished = float(row["last_finished_at"]) if row is not None else 0.0
+            if row is not None and prev_written > snap_ts:
+                return None, prev_cid, "stale"
+            if row is not None and float(row["expires_at"]) > ts:
+                return None, prev_cid, "busy"
+            tok = secrets.token_hex(16)
+            conn.execute(
+                "INSERT OR REPLACE INTO steward_ci_comment_claims (repo, pr_number, claim_token, comment_id, expires_at, last_written_at, claim_snapshot_ts, last_finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (slug, num, tok, prev_cid, ts + ttl, prev_written, snap_ts, prev_finished),
+            )
+            return tok, prev_cid, "claimed"
+
     def claim_steward_ci_comment(
         self, repo: str, pr_number: int, *, ttl_seconds: float = 60.0,
         min_snapshot_ts: float | None = None, now: float | None = None,
     ) -> tuple[str | None, int | None]:
-        slug, num, ts, ttl = _normalize_repo(repo), _req_int("pr_number", pr_number, minimum=1), self._now_ts(now), _req_float("ttl_seconds", ttl_seconds, positive=True)
-        snap_ts = ts if min_snapshot_ts is None else _req_float("min_snapshot_ts", min_snapshot_ts)
-        with self._lock, self._write_tx() as conn:
-            row = conn.execute("SELECT comment_id, expires_at, last_written_at FROM steward_ci_comment_claims WHERE repo=? AND pr_number=?", (slug, num)).fetchone()
-            prev_cid = int(row["comment_id"]) if row is not None and row["comment_id"] is not None else None
-            prev_written = float(row["last_written_at"]) if row is not None else 0.0
-            if row is not None and (float(row["expires_at"]) > ts or prev_written > snap_ts):
-                return None, prev_cid
-            tok = secrets.token_hex(16)
-            conn.execute(
-                "INSERT OR REPLACE INTO steward_ci_comment_claims (repo, pr_number, claim_token, comment_id, expires_at, last_written_at, claim_snapshot_ts) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (slug, num, tok, prev_cid, ts + ttl, prev_written, snap_ts),
-            )
-            return tok, prev_cid
+        tok, cid, _ = self.try_claim_steward_ci_comment(repo, pr_number, ttl_seconds=ttl_seconds, min_snapshot_ts=min_snapshot_ts, now=now)
+        return tok, cid
+
+    def get_steward_ci_comment_state(self, repo: str, pr_number: int, *, now: float | None = None) -> tuple[int | None, bool, float]:
+        with self._lock:
+            row = self._conn_or_raise().execute("SELECT comment_id, expires_at, last_finished_at FROM steward_ci_comment_claims WHERE repo=? AND pr_number=?", (_normalize_repo(repo), _req_int("pr_number", pr_number, minimum=1))).fetchone()
+            if row is None:
+                return None, False, 0.0
+            cid = int(row["comment_id"]) if row["comment_id"] is not None else None
+            return cid, float(row["expires_at"]) > self._now_ts(now), float(row["last_finished_at"])
 
     def verify_steward_ci_comment_claim(self, repo: str, pr_number: int, claim_token: str, *, now: float | None = None) -> bool:
         tok = _req_str("claim_token", claim_token, max_len=64)
@@ -737,9 +756,9 @@ class GateStateStore:
                 conn.execute(
                     "UPDATE steward_ci_comment_claims SET "
                     "comment_id=CASE WHEN expires_at > ? AND last_written_at <= claim_snapshot_ts THEN COALESCE(?, comment_id) ELSE COALESCE(comment_id, ?) END, "
-                    "claim_token='', expires_at=0, last_written_at=MAX(last_written_at, claim_snapshot_ts) "
+                    "claim_token='', expires_at=0, last_written_at=MAX(last_written_at, claim_snapshot_ts), last_finished_at=MAX(last_finished_at, ?) "
                     "WHERE repo=? AND pr_number=? AND claim_token=?",
-                    (ts, cid, cid, slug, num, tok),
+                    (ts, cid, cid, ts, slug, num, tok),
                 )
             else:
                 conn.execute(
