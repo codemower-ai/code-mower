@@ -1988,7 +1988,7 @@ def _build_reconciler_from_args(
     webhook_debounce_seconds = (
         resolve_webhook_debounce_seconds(cli_debounce, default=DEFAULT_WEBHOOK_DEBOUNCE_SECONDS, allow_blank_default=False)
         if async_webhooks and cli_debounce is not None
-        else (resolve_webhook_debounce_seconds(source.get(ENV_WEBHOOK_DEBOUNCE_SECONDS), default=DEFAULT_WEBHOOK_DEBOUNCE_SECONDS) if async_webhooks else 0.0)
+        else (resolve_webhook_debounce_seconds(source.get(ENV_WEBHOOK_DEBOUNCE_SECONDS), default=DEFAULT_WEBHOOK_DEBOUNCE_SECONDS) if async_webhooks and dispatcher is None else 0.0)
     )
     reconciler = Reconciler(
         client,

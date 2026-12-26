@@ -13,7 +13,7 @@ from code_mower.github_app import cli as github_app_cli
 from code_mower.github_app.auth import GitHubAppConfig, InstallationTokenProvider, RawHttpResponse, RepositoryAllowlist
 from code_mower.github_app.client import GitHubAppClient
 from code_mower.github_app.debounce import DEFAULT_WEBHOOK_DEBOUNCE_SECONDS, CommitShaWebhookDebouncer, resolve_webhook_debounce_seconds, validate_webhook_debounce_seconds
-from code_mower.github_app.dispatcher import DispatchReceipt, QueuedTaskDispatcher, ReconciliationTask, TaskDispatchError
+from code_mower.github_app.dispatcher import DispatchReceipt, HttpCallbackTaskDispatcher, QueuedTaskDispatcher, ReconciliationTask, TaskDispatchError
 from code_mower.github_app.reconciler import Reconciler
 from code_mower.github_app.webhook import compute_webhook_signature
 
@@ -23,12 +23,10 @@ SHA_A, SHA_B, SECRET, REPO = "a" * 40, "b" * 40, "test-debounce-secret", {"id": 
 class _FakeScheduler:
     def __init__(self, start: float = 100.0) -> None:
         self.now, self.timers = start, []
-
     def timer_factory(self, delay: float, callback: Callable[[], None]) -> Any:
         entry = [self.now + delay, callback, False]
         self.timers.append(entry)
         return type("_H", (), {"cancel": lambda _s: entry.__setitem__(2, True)})()
-
     def advance(self, delta: float) -> None:
         target = self.now + delta
         while due := sorted((t for t in self.timers if not t[2] and t[0] <= target + 1e-9), key=lambda t: t[0]):
@@ -63,8 +61,7 @@ class TestCommitShaWebhookDebouncer(unittest.TestCase):
         sched, out = _FakeScheduler(), []
         deb = CommitShaWebhookDebouncer(lambda t: (out.append(t) or DispatchReceipt(True, "queued", t.task_id)), debounce_seconds=5.0, max_wait_seconds=10.0, clock=lambda: sched.now, timer_factory=sched.timer_factory)
         for i, (ev, act, did) in enumerate([("check_run", "in_progress", "d1"), ("check_suite", "requested", "d2"), ("workflow_run", "in_progress", "d3"), ("check_run", "completed", "d4"), ("status", "", "d5")]):
-            if i:
-                sched.advance(1.0)
+            sched.advance(1.0 if i else 0.0)
             self.assertEqual((deb.submit(_task(did=did, act=act), event_name=ev).debounced, deb.pending_count), (True, 1))
         sched.advance(4.9)
         self.assertEqual(out, [])
@@ -85,20 +82,24 @@ class TestCommitShaWebhookDebouncer(unittest.TestCase):
         sched.advance(10.0)
         self.assertEqual(([t.delivery_id for t in out], deb.pending_count), (["r1", "pr1", "ci1"], 0))
 
-    def test_failure_overflow_close_and_real_timers(self) -> None:
-        sched, forgotten, reject = _FakeScheduler(), [], [True]
-        deb = CommitShaWebhookDebouncer(lambda t: DispatchReceipt(False, "queued", t.task_id) if reject[0] else (_ for _ in ()).throw(RuntimeError("boom")), debounce_seconds=5.0, forget_delivery=forgotten.append, clock=lambda: sched.now, timer_factory=sched.timer_factory)
-        for reject_mode, ev, batch in ((True, "check_run", ["d1", "d2", "d3"]), (False, "status", ["d4", "d5"])):
-            forgotten.clear()
-            reject[0] = reject_mode
-            for did in batch:
-                deb.submit(_task(did=did), event_name=ev)
-            sched.advance(5.1)
-            self.assertEqual(forgotten, batch)
+    def test_failure_backpressure_overflow_close_and_real_timers(self) -> None:
+        sched, forgotten, attempts = _FakeScheduler(), [], [0]
+        deb = CommitShaWebhookDebouncer(lambda t: (attempts.__setitem__(0, attempts[0] + 1), DispatchReceipt(False, "queued", t.task_id))[1], debounce_seconds=5.0, forget_delivery=forgotten.append, clock=lambda: sched.now, timer_factory=sched.timer_factory)
+        for did in ("d1", "d2", "d3"):
+            deb.submit(_task(did=did), event_name="check_run")
+        sched.advance(5.1)
+        self.assertEqual((forgotten, deb.pending_count), ([], 1))
+        sched.advance(4.0)
+        self.assertEqual((forgotten, attempts[0]), (["d1", "d2", "d3"], 4))
+        forgotten.clear()
+        deb_err = CommitShaWebhookDebouncer(lambda _t: (_ for _ in ()).throw(RuntimeError("boom")), debounce_seconds=5.0, forget_delivery=forgotten.append, clock=lambda: sched.now, timer_factory=sched.timer_factory)
+        for did in ("d4", "d5"):
+            deb_err.submit(_task(did=did), event_name="status")
+        sched.advance(5.1)
+        self.assertEqual(forgotten, ["d4", "d5"])
         out, forgotten = [], []
         d_ov = CommitShaWebhookDebouncer(lambda t: (out.append(t) or DispatchReceipt(True, "queued", t.task_id)), debounce_seconds=5.0, max_pending_keys=1, forget_delivery=forgotten.append, clock=lambda: sched.now, timer_factory=sched.timer_factory)
-        self.assertEqual((d_ov.submit(_task(sha=SHA_A, did="da"), event_name="check_run").debounced, d_ov.submit(_task(sha=SHA_B, did="db"), event_name="check_run").debounced), (True, False))
-        self.assertEqual((d_ov.close(flush=True), d_ov.close(flush=True), [t.delivery_id for t in out]), (1, 0, ["db", "da"]))
+        self.assertEqual((d_ov.submit(_task(sha=SHA_A, did="da"), event_name="check_run").debounced, d_ov.submit(_task(sha=SHA_B, did="db"), event_name="check_run").debounced, d_ov.close(flush=True), d_ov.close(flush=True), [t.delivery_id for t in out]), (True, False, 1, 0, ["db", "da"]))
         d_drop = CommitShaWebhookDebouncer(lambda t: DispatchReceipt(True, "queued", t.task_id), debounce_seconds=5.0, forget_delivery=forgotten.append, clock=lambda: sched.now, timer_factory=sched.timer_factory)
         for did in ("x1", "x2"):
             d_drop.submit(_task(did=did), event_name="check_run")
@@ -125,6 +126,8 @@ class TestCommitShaWebhookDebouncer(unittest.TestCase):
                 resolve_webhook_debounce_seconds(bad)
         with self.assertRaises(ValueError):
             CommitShaWebhookDebouncer(lambda t: DispatchReceipt(True, "queued", t.task_id), debounce_seconds=5.0, max_wait_seconds=4.0)
+        with self.assertRaises(ValueError):
+            _reconciler(dispatcher=HttpCallbackTaskDispatcher("https://example.invalid/hook"))
         sched, out = _FakeScheduler(), []
         rec = _reconciler(sched=sched, dispatcher=type("_D", (), {"dispatch": lambda _s, t: (out.append(t) or DispatchReceipt(True, "queued", t.task_id))})())
         srv = github_app_cli.create_webhook_http_server(rec, host="127.0.0.1", port=0)
@@ -154,8 +157,7 @@ class TestCommitShaWebhookDebouncer(unittest.TestCase):
             for did in ("qd-1", "qd-2", "qd-3"):
                 self.assertEqual(rec2.handle_webhook(*_wh("status", did, {"sha": SHA_A, "context": "ci/build", "repository": REPO})).status, "debounced")
             sched2.advance(5.1)
-            self.assertTrue(failed.wait(timeout=2.0) and qdisp.wait_idle(timeout=2.0))
-            self.assertFalse(any(rec2.deduplicator.check_and_record(d) for d in ("qd-1", "qd-2", "qd-3")))
+            self.assertTrue(failed.wait(timeout=2.0) and qdisp.wait_idle(timeout=2.0) and not any(rec2.deduplicator.check_and_record(d) for d in ("qd-1", "qd-2", "qd-3")))
         finally:
             rec2.close(flush_debounce=False)
             qdisp.close(timeout=2.0)
@@ -171,9 +173,7 @@ class TestCommitShaWebhookDebouncer(unittest.TestCase):
         t_sub.start()
         self._assert_close_waits(deb_mw, s2, r2, f2)
         t_sub.join(timeout=2.0)
-        barrier = threading.Barrier(2, timeout=2.0)
-        deb_bulk = CommitShaWebhookDebouncer(lambda t: (barrier.wait(), DispatchReceipt(True, "queued", t.task_id))[1], debounce_seconds=5.0, clock=lambda: sched.now, timer_factory=sched.timer_factory)
-        for sha, did in ((SHA_A, "b1"), (SHA_B, "b2")):
-            deb_bulk.submit(_task(sha=sha, did=did), event_name="check_run")
-        self.assertEqual((deb_bulk.flush_repo("octo/demo"), deb_bulk.stats()["flushed_batches"]), (2, 2))
+        deb_bp = CommitShaWebhookDebouncer(lambda t: DispatchReceipt(False, "queued", t.task_id), debounce_seconds=5.0, can_buffer=lambda _n: False, clock=lambda: sched.now, timer_factory=sched.timer_factory)
+        with self.assertRaises(TaskDispatchError):
+            deb_bp.submit(_task(did="bp-1"), event_name="check_run")
         self.assertEqual(resolve_webhook_debounce_seconds(github_app_cli.build_parser().parse_args(["serve", "--webhook-debounce-seconds", "7.5"]).webhook_debounce_seconds, allow_blank_default=False), 7.5)

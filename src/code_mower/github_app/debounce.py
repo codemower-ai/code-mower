@@ -6,7 +6,7 @@ import math
 import re
 import threading
 import time
-from collections import OrderedDict, deque
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -21,7 +21,7 @@ MAX_WEBHOOK_DEBOUNCE_SECONDS: float = 10.0
 MAX_WEBHOOK_DEBOUNCE_MAX_WAIT_SECONDS: float = 20.0
 DEFAULT_MAX_PENDING_DEBOUNCE_KEYS: int = 1024
 MAX_DELIVERIES_PER_KEY: int = 256
-_MAX_BULK_FLUSH_WORKERS: int = 8
+_MAX_BACKPRESSURE_RETRIES: int = 3
 
 
 def _default_timer_factory(delay: float, callback: Callable[[], None]) -> threading.Timer:
@@ -30,16 +30,13 @@ def _default_timer_factory(delay: float, callback: Callable[[], None]) -> thread
     timer.start()
     return timer
 
-
 def _bounded_float(value: object, lo: float, hi: float, label: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) or not (lo <= float(value) <= hi):
         raise ValueError(f"{label} must be finite in [{lo:g}, {hi:g}]: {value!r}")
     return float(value)
 
-
 def validate_webhook_debounce_seconds(value: object) -> float:
     return _bounded_float(value, 0.0, MAX_WEBHOOK_DEBOUNCE_SECONDS, "webhook_debounce_seconds")
-
 
 def resolve_webhook_debounce_seconds(raw_value: object, *, default: float = DEFAULT_WEBHOOK_DEBOUNCE_SECONDS, allow_blank_default: bool = True) -> float:
     if raw_value is None:
@@ -54,7 +51,6 @@ def resolve_webhook_debounce_seconds(raw_value: object, *, default: float = DEFA
         except ValueError as exc:
             raise ValueError(f"invalid webhook_debounce_seconds {raw_value!r}") from exc
     return validate_webhook_debounce_seconds(raw_value)
-
 
 def _cancel(timer: Any) -> None:
     if timer is not None:
@@ -72,6 +68,7 @@ class _PendingEntry:
     delivery_ids: list[str]
     has_terminal_or_rerun: bool
     timer: Any = None
+    retries: int = 0
 
 
 @dataclass(frozen=True)
@@ -89,6 +86,7 @@ class CommitShaWebhookDebouncer:
         debounce_seconds: float = DEFAULT_WEBHOOK_DEBOUNCE_SECONDS, max_wait_seconds: float | None = None,
         max_pending_keys: int = DEFAULT_MAX_PENDING_DEBOUNCE_KEYS, forget_delivery: Callable[[str], None] | None = None,
         on_dispatch_error: Callable[[ReconciliationTask, tuple[str, ...], BaseException], None] | None = None,
+        can_buffer: Callable[[int], bool] | None = None,
         clock: Callable[[], float] | None = None, timer_factory: Callable[[float, Callable[[], None]], Any] | None = None,
     ) -> None:
         if not callable(dispatch_fn) or type(max_pending_keys) is not int or max_pending_keys < 1:
@@ -97,7 +95,7 @@ class CommitShaWebhookDebouncer:
         default_mw = 0.0 if self.debounce_seconds == 0.0 else min(self.debounce_seconds * 2.0, 15.0)
         self.max_wait_seconds = default_mw if max_wait_seconds is None else _bounded_float(max_wait_seconds, self.debounce_seconds, MAX_WEBHOOK_DEBOUNCE_MAX_WAIT_SECONDS, "max_wait_seconds")
         self._dispatch_fn, self._max_pending_keys, self._forget_delivery, self._on_dispatch_error = dispatch_fn, max_pending_keys, forget_delivery, on_dispatch_error
-        self._clock, self._timer_factory, self._cond = clock or time.monotonic, timer_factory or _default_timer_factory, threading.Condition()
+        self._can_buffer, self._clock, self._timer_factory, self._cond = can_buffer, clock or time.monotonic, timer_factory or _default_timer_factory, threading.Condition()
         self._pending: dict[tuple[str, str], _PendingEntry] = {}
         self._inflight: OrderedDict[str, tuple[str, ...]] = OrderedDict()
         self._next_gen, self._inflight_dispatches, self._closed = 0, 0, False
@@ -107,40 +105,42 @@ class CommitShaWebhookDebouncer:
     def pending_count(self) -> int:
         with self._cond:
             return len(self._pending)
-
     def stats(self) -> dict[str, int | float]:
         with self._cond:
             return {"debounce_seconds": self.debounce_seconds, "max_wait_seconds": self.max_wait_seconds, "pending_keys": len(self._pending), **self._counts}
-
     @staticmethod
     def is_debounceable(task: ReconciliationTask, event_name: str) -> bool:
         return task.pr_number is None and isinstance(task.head_sha, str) and _SHA40_RE.fullmatch(task.head_sha) is not None and str(event_name or "").strip().lower() in DEBOUNCEABLE_EVENTS
-
     def _forget_all(self, delivery_ids: tuple[str, ...]) -> None:
         for did in (dict.fromkeys(d for d in delivery_ids if d) if self._forget_delivery is not None else ()):
             try:
                 self._forget_delivery(did)
             except Exception:
                 pass
-
     def forget_delivery(self, delivery_id: str) -> None:
         with self._cond:
             grouped = self._inflight.pop(delivery_id, ())
         self._forget_all((*grouped, delivery_id))
-
     def ack_delivery(self, delivery_id: str | None) -> None:
         if delivery_id:
             with self._cond:
                 self._inflight.pop(delivery_id, None)
-
-    def _dec_inflight(self, count: int = 1) -> None:
-        if count <= 0:
-            return
+    def _dec_inflight(self) -> None:
         with self._cond:
-            self._inflight_dispatches = max(0, self._inflight_dispatches - count)
+            self._inflight_dispatches = max(0, self._inflight_dispatches - 1)
             self._cond.notify_all()
-
-    def _dispatch_entry(self, task: ReconciliationTask, delivery_ids: tuple[str, ...], *, raise_on_error: bool) -> DispatchReceipt | None:
+    def _fail_entry(self, task: ReconciliationTask, delivery_ids: tuple[str, ...], exc: BaseException) -> None:
+        with self._cond:
+            self._counts["dispatch_failures"] += 1
+            if task.delivery_id:
+                self._inflight.pop(task.delivery_id, None)
+        self._forget_all(delivery_ids)
+        if self._on_dispatch_error is not None:
+            try:
+                self._on_dispatch_error(task, delivery_ids, exc)
+            except Exception:
+                pass
+    def _dispatch_entry(self, task: ReconciliationTask, delivery_ids: tuple[str, ...], *, raise_on_error: bool, allow_reject: bool = False) -> DispatchReceipt | None:
         try:
             if task.delivery_id and len(delivery_ids) > 1:
                 with self._cond:
@@ -149,19 +149,13 @@ class CommitShaWebhookDebouncer:
                     while len(self._inflight) > 4096:
                         self._inflight.popitem(last=False)
             receipt = self._dispatch_fn(task)
+            if isinstance(receipt, DispatchReceipt) and not receipt.accepted and allow_reject:
+                self.ack_delivery(task.delivery_id)
+                return receipt
             if not isinstance(receipt, DispatchReceipt) or not receipt.accepted:
                 raise TaskDispatchError(f"debounced task rejected (task_id={task.task_id})")
         except BaseException as exc:
-            with self._cond:
-                self._counts["dispatch_failures"] += 1
-                if task.delivery_id:
-                    self._inflight.pop(task.delivery_id, None)
-            self._forget_all(delivery_ids)
-            if self._on_dispatch_error is not None:
-                try:
-                    self._on_dispatch_error(task, delivery_ids, exc)
-                except Exception:
-                    pass
+            self._fail_entry(task, delivery_ids, exc)
             if raise_on_error or not isinstance(exc, Exception):
                 raise
             return None
@@ -170,7 +164,15 @@ class CommitShaWebhookDebouncer:
             if receipt.mode != "queued" and task.delivery_id:
                 self._inflight.pop(task.delivery_id, None)
         return receipt
-
+    def _schedule_locked(self, key: tuple[str, str], entry: _PendingEntry, delay: float) -> bool:
+        self._next_gen += 1
+        gen = entry.generation = self._next_gen
+        try:
+            entry.timer = self._timer_factory(delay, lambda k=key, g=gen: self._on_timer(k, g))
+            return True
+        except Exception:
+            self._pending.pop(key, None)
+            return False
     def _on_timer(self, key: tuple[str, str], generation: int) -> None:
         with self._cond:
             entry = self._pending.get(key)
@@ -178,12 +180,24 @@ class CommitShaWebhookDebouncer:
                 return
             self._pending.pop(key, None)
             self._inflight_dispatches += 1
-            task, dids = entry.task, tuple(entry.delivery_ids)
+            task, dids, retries, had_term = entry.task, tuple(entry.delivery_ids), entry.retries, entry.has_terminal_or_rerun
         try:
-            self._dispatch_entry(task, dids, raise_on_error=False)
+            receipt = self._dispatch_entry(task, dids, raise_on_error=False, allow_reject=retries < _MAX_BACKPRESSURE_RETRIES)
+            if receipt is not None and not receipt.accepted:
+                with self._cond:
+                    if not self._closed:
+                        if (existing := self._pending.get(key)) is not None:
+                            existing.delivery_ids = list(dict.fromkeys((*dids, *existing.delivery_ids)))
+                            if had_term and not existing.has_terminal_or_rerun:
+                                existing.task, existing.has_terminal_or_rerun = task, True
+                            return
+                        retry_entry = _PendingEntry(task, float(self._clock()), 0, list(dids), had_term, retries=retries + 1)
+                        if self._schedule_locked(key, retry_entry, min(1.0, self.debounce_seconds)):
+                            self._pending[key] = retry_entry
+                            return
+                self._fail_entry(task, dids, TaskDispatchError(f"debounced task rejected (task_id={task.task_id})"))
         finally:
             self._dec_inflight()
-
     def submit(self, task: ReconciliationTask, *, event_name: str) -> DebounceSubmitResult:
         norm_event = str(event_name or "").strip().lower()
         single = (task.delivery_id,) if task.delivery_id else ()
@@ -197,7 +211,8 @@ class CommitShaWebhookDebouncer:
         old_timer, flush_pair, coalesced = None, None, 1
         with self._cond:
             entry = self._pending.get(key)
-            if self._closed or (entry is None and len(self._pending) >= self._max_pending_keys):
+            at_cap = entry is None and (len(self._pending) >= self._max_pending_keys or (self._can_buffer is not None and not self._can_buffer(len(self._pending))))
+            if self._closed or at_cap:
                 if not self._closed:
                     self._counts["overflow_flushes"] += 1
                 flush_pair = (task, single)
@@ -214,18 +229,11 @@ class CommitShaWebhookDebouncer:
                 if is_term or not entry.has_terminal_or_rerun:
                     entry.task, entry.has_terminal_or_rerun = task, entry.has_terminal_or_rerun or is_term
                 delay = min(self.debounce_seconds, self.debounce_seconds if is_new else (self.max_wait_seconds - max(0.0, now - entry.first_seen)))
-                if delay <= 0.0 or len(entry.delivery_ids) >= MAX_DELIVERIES_PER_KEY:
+                if delay <= 0.0 or len(entry.delivery_ids) >= MAX_DELIVERIES_PER_KEY or not self._schedule_locked(key, entry, delay):
                     self._pending.pop(key, None)
                     flush_pair = (entry.task, tuple(entry.delivery_ids))
                 else:
-                    self._next_gen += 1
-                    gen = entry.generation = self._next_gen
-                    try:
-                        entry.timer = self._timer_factory(delay, lambda k=key, g=gen: self._on_timer(k, g))
-                        coalesced = len(entry.delivery_ids)
-                    except Exception:
-                        self._pending.pop(key, None)
-                        flush_pair = (entry.task, tuple(entry.delivery_ids))
+                    coalesced = len(entry.delivery_ids)
             if flush_pair is not None:
                 self._inflight_dispatches += 1
         _cancel(old_timer)
@@ -236,72 +244,37 @@ class CommitShaWebhookDebouncer:
         finally:
             self._dec_inflight()
         return DebounceSubmitResult(False, receipt, max(1, len(flush_pair[1])))
-
-    def _pop_and_flush(self, match: Callable[[tuple[str, str]], bool], *, flush: bool = True, mark_closed: bool = False, timeout: float | None = None) -> int:
+    def _pop_and_flush(self, match: Callable[[tuple[str, str]], bool], *, flush: bool = True, mark_closed: bool = False, timeout: float = 5.0) -> int:
         with self._cond:
             if mark_closed:
                 self._closed = True
             entries = [self._pending.pop(k) for k in list(self._pending) if match(k)]
-            worker_budget = min(len(entries), _MAX_BULK_FLUSH_WORKERS) if flush else 0
-            if worker_budget:
-                self._inflight_dispatches += worker_budget
+            if flush and entries:
+                self._inflight_dispatches += 1
         for entry in entries:
             _cancel(entry.timer)
-        deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
         if not flush:
             for entry in entries:
                 self._forget_all(tuple(entry.delivery_ids))
         elif entries:
-            pending, workers = deque(entries), []
-
-            def _worker() -> None:
-                try:
-                    while True:
-                        item = pending.popleft()
-                        self._dispatch_entry(item.task, tuple(item.delivery_ids), raise_on_error=False)
-                except IndexError:
-                    pass
-                finally:
-                    self._dec_inflight()
-
-            for _ in range(worker_budget):
-                w = threading.Thread(target=_worker, daemon=True)
-                try:
-                    w.start()
-                    workers.append(w)
-                except Exception:
-                    break
-            self._dec_inflight(worker_budget - max(1, len(workers)))
-            if not workers:
-                try:
-                    for item in entries:
-                        self._dispatch_entry(item.task, tuple(item.delivery_ids), raise_on_error=False)
-                finally:
-                    self._dec_inflight()
-            else:
-                for w in workers:
-                    w.join(timeout=None if deadline is None else max(0.0, deadline - time.monotonic()))
+            try:
+                for entry in entries:
+                    self._dispatch_entry(entry.task, tuple(entry.delivery_ids), raise_on_error=False)
+            finally:
+                self._dec_inflight()
         if mark_closed and flush:
+            deadline = time.monotonic() + max(0.0, float(timeout))
             with self._cond:
-                while self._inflight_dispatches > 0:
-                    if deadline is None:
-                        self._cond.wait()
-                    elif (rem := deadline - time.monotonic()) > 0.0:
-                        self._cond.wait(timeout=rem)
-                    else:
-                        break
+                while self._inflight_dispatches > 0 and (rem := deadline - time.monotonic()) > 0.0:
+                    self._cond.wait(timeout=rem)
         return len(entries)
-
-    def flush_key(self, repo: str, head_sha: str | None, *, timeout: float = 2.0) -> bool:
+    def flush_key(self, repo: str, head_sha: str | None) -> bool:
         target = (str(repo or "").strip().lower(), str(head_sha or "").strip().lower())
-        return bool(head_sha and self._pop_and_flush(lambda k: k == target, timeout=timeout))
-
+        return bool(head_sha and self._pop_and_flush(lambda k: k == target))
     def flush_repo(self, repo: str) -> int:
         slug = str(repo or "").strip().lower()
-        return self._pop_and_flush(lambda k: bool(slug) and k[0] == slug, timeout=min(self.max_wait_seconds or 2.0, 2.0))
-
+        return self._pop_and_flush(lambda k: bool(slug) and k[0] == slug)
     def discard_where(self, match: Callable[[str, str], bool]) -> int:
         return self._pop_and_flush(lambda k: match(k[0], k[1]), flush=False)
-
-    def close(self, *, flush: bool = True, timeout: float | None = None) -> int:
+    def close(self, *, flush: bool = True, timeout: float = 5.0) -> int:
         return self._pop_and_flush(lambda _: True, flush=flush, mark_closed=True, timeout=timeout)

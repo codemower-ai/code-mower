@@ -67,8 +67,10 @@ from .coordination import (
 from .debounce import CommitShaWebhookDebouncer, validate_webhook_debounce_seconds
 from .dispatcher import (
     DispatchReceipt,
+    HttpCallbackTaskDispatcher,
     IdempotentAuditDispatcher,
     InlineTaskDispatcher,
+    QueuedTaskDispatcher,
     ReconciliationTask,
     TaskDispatcher,
     TaskDispatchError,
@@ -2186,9 +2188,12 @@ class Reconciler:
             InlineTaskDispatcher(self.execute_task) if (self._dry_run or dispatcher is None) else dispatcher
         )
         validated_debounce = validate_webhook_debounce_seconds(webhook_debounce_seconds)
+        if validated_debounce > 0.0 and isinstance(self._dispatcher, HttpCallbackTaskDispatcher):
+            raise ValueError("webhook_debounce_seconds cannot be used with blocking HttpCallbackTaskDispatcher")
         self._webhook_debouncer: CommitShaWebhookDebouncer | None = CommitShaWebhookDebouncer(
             self._dispatch_debounced_task, debounce_seconds=validated_debounce, forget_delivery=self._deduplicator.forget,
             on_dispatch_error=self._on_debounced_dispatch_error,
+            can_buffer=lambda n: (not isinstance(self._dispatcher, QueuedTaskDispatcher)) or (self._dispatcher.pending_count + n < self._dispatcher._max_queue_size),
             clock=webhook_debounce_clock, timer_factory=webhook_debounce_timer_factory,
         ) if validated_debounce > 0.0 else None
         self._head_locks_guard = threading.Lock()
@@ -2583,8 +2588,8 @@ class Reconciler:
     def webhook_debounce_seconds(self) -> float:
         return 0.0 if self._webhook_debouncer is None else self._webhook_debouncer.debounce_seconds
 
-    def close(self, *, flush_debounce: bool = True) -> int:
-        return 0 if self._webhook_debouncer is None else self._webhook_debouncer.close(flush=flush_debounce)
+    def close(self, *, flush_debounce: bool = True, timeout: float = 5.0) -> int:
+        return 0 if self._webhook_debouncer is None else self._webhook_debouncer.close(flush=flush_debounce, timeout=timeout)
 
     def forget_delivery(self, delivery_id: str) -> None:
         if self._webhook_debouncer is not None:
@@ -2608,7 +2613,7 @@ class Reconciler:
             raise TaskDispatchError(f"reconciler halted or stale installation binding for {task.repo}")
         receipt = self._dispatcher.dispatch(task)
         if not receipt.accepted:
-            raise TaskDispatchError(f"webhook task dispatch rejected (mode={receipt.mode}, task_id={receipt.task_id})")
+            return receipt
         if receipt.mode == "inline" and isinstance(receipt.result, list):
             items = [item for item in receipt.result if isinstance(item, PrReconcileResult)]
             if any(item.status == "halted" for item in items) and task.delivery_id:
