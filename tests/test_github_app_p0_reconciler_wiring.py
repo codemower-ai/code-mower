@@ -17,6 +17,7 @@ class OpsServer(FakeGitHubServer):
         super().__init__(profile_name=profile, allow_actions_read=True)
         self.set_pr(REPO, PR, head_sha=SHA_A, labels=("needs-owner", "gemini-audit-done", "claude-audit-done"))
         self.pr, self.writes, self.sent = self.prs[REPO, PR], [], []
+        self.pr["commits"] = 1
         self.pr["head"]["repo"] = {"full_name": REPO, "id": 101}
         self.cfg = _sample_cfg(include_gemini=True)
         self.cfg["owner_surface"]["owner_login"] = "repo-owner"

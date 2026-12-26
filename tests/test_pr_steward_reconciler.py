@@ -21,6 +21,7 @@ class _StewardCommentServer(FakeGitHubServer):
         self.posted_comments: list[tuple[str, str]] = []
         self.patched_comments: list[tuple[int, str]] = []
         self.commit_messages: dict[int, str] = {}
+        self.commits_override: dict[int, list[dict[str, Any]]] = {}
         self._next_cid = 200
 
     def api_transport(self, method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float) -> RawHttpResponse:
@@ -42,11 +43,14 @@ class _StewardCommentServer(FakeGitHubServer):
                 self.patched_comments.append((int(tail[2]), pl["body"]))
             return _json_response(200, hit)
         if method == "GET" and len(tail) == 3 and tail[0] == "pulls" and tail[2] in {"commits", "reviews"}:
-            return _json_response(200, [] if tail[2] == "reviews" else [{"sha": self.prs[(REPO, int(tail[1]))]["head"]["sha"], "commit": {"message": self.commit_messages.get(int(tail[1]), "feat: x")}}])
+            pr_n = int(tail[1])
+            return _json_response(200, [] if tail[2] == "reviews" else self.commits_override.get(pr_n, [{"sha": self.prs[(REPO, pr_n)]["head"]["sha"], "commit": {"message": self.commit_messages.get(pr_n, "feat: x")}}]))
         return super().api_transport(method, url, headers, body, timeout)
 
-    def setup_pr(self, pr_num: int, *, head_sha: str = SHA_A, labels: tuple[str, ...] = ("builder:cursor",), checks: list[dict[str, Any]] | None = None) -> None:
+    def setup_pr(self, pr_num: int, *, head_sha: str = SHA_A, labels: tuple[str, ...] = ("builder:cursor",), checks: list[dict[str, Any]] | None = None, commits: int | None = 1) -> None:
         self.set_pr(REPO, pr_num, head_sha=head_sha, labels=labels)
+        if commits is not None:
+            self.prs[(REPO, pr_num)]["commits"] = commits
         self.prs[(REPO, pr_num)]["head"].update({"ref": "cursor/steward-demo", "repo": {"id": 101, "full_name": REPO}})
         self.files[(REPO, pr_num)] = [{"filename": "src/app.py", "status": "modified", "additions": 3, "deletions": 1}]
         self.set_checks(REPO, head_sha, checks if checks is not None else [{"name": "ci/unit", "head_sha": head_sha, "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}}])
@@ -61,8 +65,8 @@ def _snap(pr_num: int, pol: policy_parity.RepoPolicy, **kw: Any) -> PullRequestS
     return PullRequestSnapshot(**{**dict(repo=REPO, repo_id=101, pr_number=pr_num, head_sha=SHA_A, state="open", draft=False, author="contributor", labels=("builder:cursor",), head_ref="cursor/steward-demo", base_ref="main", default_branch="main", updated_at="", changed_files=("src/app.py",), check_runs=tuple(FAIL_A), repo_policy=pol, app_bot_login="code-mower-app[bot]"), **kw})
 
 
-def _run(rec: Reconciler, snap: PullRequestSnapshot, pr: dict[str, Any], **kw: Any) -> None:
-    rec._reconcile_pr_steward_ci_comments(snap, pr, repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0, **kw)
+def _run(rec: Reconciler, snap: PullRequestSnapshot, pr: dict[str, Any], **kw: Any) -> str:
+    return rec._reconcile_pr_steward_ci_comments(snap, pr, repo_mode="active", publish_context="code-mower/gate", snapshot_policy_gen=0, **kw)
 
 
 class PrStewardCiCommentsTests(unittest.TestCase):
@@ -121,7 +125,7 @@ class PrStewardCiCommentsTests(unittest.TestCase):
             srv.comments[(REPO, 26)] = []
             tok26, _ = store.claim_steward_ci_comment(REPO, 26, min_snapshot_ts=srv.clock() - 2.0, now=srv.clock())
             rec.reconcile_pr(REPO, 26)
-            self.assertEqual((len(srv.posted_comments), store.verify_steward_ci_comment_claim(REPO, 26, tok26 or "", now=srv.clock())), (0, True))
+            self.assertEqual((len(srv.posted_comments), store.verify_steward_ci_comment_claim(REPO, 26, tok26 or "", now=srv.clock()), rec._pr_poll_freshness[f"{REPO}#26"][2]), (0, False, "code-mower/gate:steward_ci_comment_retry"))
             store.finish_steward_ci_comment(REPO, 26, tok26 or "")
             rec.reconcile_pr(REPO, 26)
             persisted_26 = store.get_steward_ci_comment_id(REPO, 26)
@@ -185,3 +189,81 @@ class PrStewardCiCommentsTests(unittest.TestCase):
             _run(Reconciler(cli_list_err, clock=srv.clock, repo_policies={REPO: pol}, state_store=store), _snap(26, pol, comments=()), srv.prs[(REPO, 26)], snapshot_started_at=srv.clock())
             _run(rec, _snap(26, pol, comments=()), srv.prs[(REPO, 26)], snapshot_started_at=srv.clock() - 2.0)
             self.assertEqual((len(srv.posted_comments), store.get_steward_ci_comment_id(REPO, 26)), (2, None))
+
+    def test_incomplete_commit_history_withholds_mention_and_busy_claim_preserves_newer_observation(self) -> None:
+        srv = _StewardCommentServer()
+        pol = policy_parity.RepoPolicy(steward_surface_ci_failures=True, pr_ops_config={"builder_identity": {"fix_round_mentions": {"cursor": "@cursor"}}})
+        with GateStateStore(":memory:", clock=srv.clock) as store:
+            rec = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
+            # Missing, zero, bool, empty, truncated, duplicate-SHA, invalid-SHA, and head-mismatch commit histories must withhold @mentions.
+            bad_cases = (
+                (31, None, [{"sha": SHA_A, "commit": {"message": "feat: a"}}]),
+                (32, 0, []),
+                (33, 2, [{"sha": SHA_A, "commit": {"message": "feat: truncated"}}]),
+                (34, 2, [{"sha": SHA_A, "commit": {"message": "feat: dup"}}, {"sha": SHA_A, "commit": {"message": "feat: dup2"}}]),
+                (35, 2, [{"sha": "not-a-sha", "commit": {"message": "feat: bad"}}, {"sha": SHA_A, "commit": {"message": "feat: head"}}]),
+                (36, 1, [{"sha": SHA_B, "commit": {"message": "feat: stale-head"}}]),
+            )
+            for pr_n, cnt, rows in bad_cases:
+                srv.setup_pr(pr_n, head_sha=SHA_A, checks=FAIL_A, commits=cnt)
+                srv.commits_override[pr_n] = rows
+                rec.reconcile_pr(REPO, pr_n)
+                self.assertNotIn("@cursor", srv.posted_comments[-1][1])
+            # Local inflight busy claim: newer observation fences local + store claim and returns retry; strictly older observation is a no-op.
+            srv.setup_pr(40, head_sha=SHA_A, checks=FAIL_A)
+            tok40, _ = store.claim_steward_ci_comment(REPO, 40, min_snapshot_ts=srv.clock() - 2.0, now=srv.clock())
+            rec._steward_comment_inflight[(REPO, 40)] = srv.clock() - 2.0
+            self.assertEqual(_run(rec, _snap(40, pol, comments=()), srv.prs[(REPO, 40)], snapshot_started_at=srv.clock() - 5.0), "done")
+            self.assertTrue(store.verify_steward_ci_comment_claim(REPO, 40, tok40 or "", now=srv.clock()))
+            self.assertEqual(_run(rec, _snap(40, pol, comments=()), srv.prs[(REPO, 40)], snapshot_started_at=srv.clock()), "retry")
+            self.assertEqual((store.verify_steward_ci_comment_claim(REPO, 40, tok40 or "", now=srv.clock()), rec._steward_comment_inflight[(REPO, 40)]), (False, srv.clock()))
+            rec._steward_comment_inflight.pop((REPO, 40), None)
+            store.finish_steward_ci_comment(REPO, 40, tok40 or "", now=srv.clock())
+            # After old claim releases, retry at the same timestamp succeeds and posts the comment.
+            self.assertEqual(_run(rec, _snap(40, pol, comments=()), srv.prs[(REPO, 40)], snapshot_started_at=srv.clock()), "written")
+            self.assertIn("@cursor", srv.posted_comments[-1][1])
+            # Green snapshot arriving while an older first-POST claim is active advances watermark and returns retry instead of settling.
+            srv.setup_pr(41, head_sha=SHA_B)
+            [srv.add_attested_audit(REPO, SHA_B, lane=ln, verdict="PASS", pr_numbers=(41,)) for ln in ("codex", "claude")]
+            tok41, _ = store.claim_steward_ci_comment(REPO, 41, min_snapshot_ts=srv.clock() - 2.0, now=srv.clock())
+            rec.reconcile_pr(REPO, 41)
+            self.assertEqual((store.verify_steward_ci_comment_claim(REPO, 41, tok41 or "", now=srv.clock()), rec._pr_poll_freshness[f"{REPO}#41"][2]), (False, "code-mower/gate:steward_ci_comment_retry"))
+            store.finish_steward_ci_comment(REPO, 41, tok41 or "", now=srv.clock())
+            rec.reconcile_pr(REPO, 41)
+            self.assertEqual(rec._pr_poll_freshness[f"{REPO}#41"][2], "code-mower/gate:success")
+            # A concurrent POST that completes between initial comment-ID read and noop check forces retry (never settles).
+            srv.setup_pr(42, head_sha=SHA_B)
+            orig_obs = store.record_steward_ci_observed
+            def _finish_post_midway(r: str, n: int, *, observed_at: float) -> None:
+                orig_obs(r, n, observed_at=observed_at)
+                if n == 42:
+                    t42, _ = store.claim_steward_ci_comment(r, n, min_snapshot_ts=observed_at, now=srv.clock())
+                    store.finish_steward_ci_comment(r, n, t42 or "", comment_id=999, wrote_comment=True, now=srv.clock())
+            store.record_steward_ci_observed = _finish_post_midway  # type: ignore[method-assign]
+            self.assertEqual(_run(rec, _snap(42, pol, head_sha=SHA_B, check_runs=({"name": "ci/unit", "head_sha": SHA_B, "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},), comments=()), srv.prs[(REPO, 42)]), "retry")
+            store.record_steward_ci_observed = orig_obs  # type: ignore[method-assign]
+            # Permanent API errors (403) settle as done while transient 500s return retry; non-int live commits (bool/float) reject mentions.
+            srv.setup_pr(43, head_sha=SHA_A, checks=FAIL_A)
+            for status, exp_res in ((403, "done"), (500, "retry")):
+                cli_e = _make_client(srv)
+                cli_e.post_managed_issue_comment = lambda *a, s=status, **k: (_ for _ in ()).throw(GitHubAPIError("POST", "/comments", s, "err"))  # type: ignore[method-assign]
+                self.assertEqual(_run(Reconciler(cli_e, clock=srv.clock, repo_policies={REPO: pol}, state_store=store), _snap(43, pol, comments=()), srv.prs[(REPO, 43)]), exp_res)
+            for bad_live in (True, 1.0):
+                srv.setup_pr(44, head_sha=SHA_A, checks=FAIL_A)
+                conf44 = json.loads(json.dumps(srv.prs[(REPO, 44)]))
+                srv.prs[(REPO, 44)]["commits"] = bad_live
+                self.assertEqual(_run(rec, _snap(44, pol, comments=()), conf44), "retry")
+            self.assertFalse(any(p.endswith("/issues/44/comments") for p, _ in srv.posted_comments))
+            # Concurrent PATCH finishing after snapshot_started_at triggers retry on matching-body no-op; transient before_patch failure returns retry.
+            srv.setup_pr(45, head_sha=SHA_A, checks=FAIL_A)
+            rec.reconcile_pr(REPO, 45)
+            snap45_ts = srv.clock()
+            srv.clock.advance(2.0)
+            t45, _ = store.claim_steward_ci_comment(REPO, 45, min_snapshot_ts=snap45_ts, now=srv.clock())
+            store.finish_steward_ci_comment(REPO, 45, t45 or "", comment_id=srv.comments[(REPO, 45)][0]["id"], wrote_comment=True, now=srv.clock())
+            self.assertEqual(_run(rec, _snap(45, pol, comments=tuple(srv.comments[(REPO, 45)])), srv.prs[(REPO, 45)], snapshot_started_at=snap45_ts), "retry")
+            self.assertEqual(_run(rec, _snap(45, pol, comments=tuple(srv.comments[(REPO, 45)])), srv.prs[(REPO, 45)], snapshot_started_at=srv.clock()), "done")
+            cli_bp = _make_client(srv)
+            orig_get_bp, bp_calls = cli_bp.get_pull_request, [0]
+            cli_bp.get_pull_request = lambda *a, **k: (bp_calls.__setitem__(0, bp_calls[0] + 1), (_ for _ in ()).throw(GitHubAPIError("GET", "/pulls/45", 500, "err")) if bp_calls[0] == 2 else orig_get_bp(*a, **k))[1]  # type: ignore[method-assign]
+            self.assertEqual(_run(Reconciler(cli_bp, clock=srv.clock, repo_policies={REPO: pol}, state_store=store), _snap(45, pol, check_runs=({"name": "ci/unit", "head_sha": SHA_A, "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},), comments=tuple(srv.comments[(REPO, 45)])), srv.prs[(REPO, 45)], snapshot_started_at=srv.clock()), "retry")

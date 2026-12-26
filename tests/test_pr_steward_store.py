@@ -62,12 +62,16 @@ class PrStewardStoreAndClientTests(unittest.TestCase):
             # A newer observation invalidates verify() while preserving the active lease so an in-flight POST cannot race with a duplicate claim!
             store.record_steward_ci_observed(REPO, 9, observed_at=2005.0)
             self.assertFalse(store.verify_steward_ci_comment_claim(REPO, 9, tok_old or "", now=2006.0))
+            self.assertEqual(store.get_steward_ci_comment_state(REPO, 9, now=2006.0), (None, True, 0.0))
+            self.assertEqual(store.try_claim_steward_ci_comment(REPO, 9, min_snapshot_ts=2004.0, now=2006.0), (None, None, "stale"))
+            self.assertEqual(store.try_claim_steward_ci_comment(REPO, 9, min_snapshot_ts=2005.0, now=2006.0), (None, None, "busy"))
             self.assertEqual(store.claim_steward_ci_comment(REPO, 9, min_snapshot_ts=2005.0, now=2006.0), (None, None))
             # Finishing the in-flight POST records the newly created comment_id and releases the lease for newer snapshots.
             store.finish_steward_ci_comment(REPO, 9, tok_old or "", comment_id=305, wrote_comment=True, now=2006.0)
+            self.assertEqual(store.get_steward_ci_comment_state(REPO, 9, now=2006.0), (305, False, 2006.0))
             self.assertEqual(store.get_steward_ci_comment_id(REPO, 9), 305)
-            tok_new, cid_new = store.claim_steward_ci_comment(REPO, 9, min_snapshot_ts=2005.0, now=2006.0)
-            self.assertEqual((tok_new is not None, cid_new), (True, 305))
+            tok_new, cid_new, status_new = store.try_claim_steward_ci_comment(REPO, 9, min_snapshot_ts=2005.0, now=2006.0)
+            self.assertEqual((tok_new is not None, cid_new, status_new), (True, 305, "claimed"))
             # If the superseded claim instead aborts (wrote_comment=False), it leaves comment_id untouched and releases the lease immediately.
             tok_abort, _ = store.claim_steward_ci_comment(REPO, 10, ttl_seconds=60.0, min_snapshot_ts=2000.0, now=2001.0)
             store.record_steward_ci_observed(REPO, 10, observed_at=2005.0)

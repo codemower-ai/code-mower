@@ -205,3 +205,56 @@ class PrStewardBranchUpdateTests(unittest.TestCase):
                 ord_reads: list[int] = []
                 rec_ord = _mk_auto(pol48, lambda *a, n=pr_n, m=mut, r=ord_reads, **k: (r.append(1), m(srv.prs[(REPO, n)]) if len(r) == 2 else None, (pol48_txt, ".code-mower/policy.yml", SHA_A))[2])
                 self.assertEqual((_run_upd(rec_ord, _snap(pr_n, pol48), _conf(pr_n)), len(ord_reads)), (("drifted", exp), 2))
+
+    def test_transient_unknown_mergeability_retries_before_settling(self) -> None:
+        srv = _StewardBranchServer()
+        pol = policy_parity.RepoPolicy(steward_auto_update_branch=True, owner_logins=("owner",))
+        with GateStateStore(":memory:", clock=srv.clock) as store:
+            rec = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
+            _conf = lambda pr_num: {**json.loads(json.dumps(srv.prs[(REPO, pr_num)])), "comments": 0}  # noqa: E731
+            # Eligible PR with unknown mergeability returns retry (never settles as success) and updates once GitHub resolves behind.
+            for pr_n, mergeable, state in ((60, None, "unknown"), (61, None, None), (62, None, "behind"), (63, True, "unknown")):
+                srv.setup_pr(pr_n, mergeable_state=state)
+                srv.prs[(REPO, pr_n)]["mergeable"] = mergeable
+                self.assertEqual(_run_upd(rec, _snap(pr_n, pol), _conf(pr_n)), ("retry", None))
+            # End-to-end reconcile_pr keeps freshness in steward_branch_update_retry until mergeability resolves to behind.
+            srv.setup_pr(64, head_sha=SHA_A, mergeable_state="unknown")
+            srv.prs[(REPO, 64)]["mergeable"] = None
+            [srv.add_attested_audit(REPO, SHA_A, lane=ln, verdict="PASS", pr_numbers=(64,)) for ln in ("codex", "claude")]
+            rec.reconcile_pr(REPO, 64)
+            self.assertEqual((len(srv.update_calls), rec._pr_poll_freshness[f"{REPO}#64"][2]), (0, "code-mower/gate:steward_branch_update_retry"))
+            srv.prs[(REPO, 64)].update({"mergeable": True, "mergeable_state": "behind"})
+            rec.reconcile_pr(REPO, 64)
+            self.assertEqual((len(srv.update_calls), rec._pr_poll_freshness[f"{REPO}#64"][2]), (1, "code-mower/gate:branch_update_pending"))
+            # Transient unknown mergeability on live_pr or post_pr also returns retry instead of skipped.
+            for pr_n, flip_at in ((65, 1), (66, 2)):
+                srv.setup_pr(pr_n, mergeable_state="behind")
+                conf_pr = _conf(pr_n)
+                rec_f = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
+                orig_get, calls = rec_f._client.get_pull_request, [0]
+                def _get_flip(*a: Any, n: int = pr_n, at: int = flip_at, orig: Any = orig_get, c: list[int] = calls, **k: Any) -> dict[str, Any]:
+                    c[0] += 1
+                    res = orig(*a, **k)
+                    return {**res, "mergeable": None, "mergeable_state": "unknown"} if c[0] == at else res
+                rec_f._client.get_pull_request = _get_flip  # type: ignore[method-assign]
+                self.assertEqual(_run_upd(rec_f, _snap(pr_n, pol), conf_pr), ("retry", None))
+            # Known non-behind, conflicting, malformed, draft, protected-path, or cap-reached PRs settle as skipped (never retry loop).
+            for pr_n, mergeable, state, draft, files in (
+                (67, False, "dirty", False, None),
+                (68, False, "unknown", False, None),
+                (69, True, "clean", False, None),
+                (70, True, 123, False, None),
+                (71, None, "unknown", True, None),
+                (72, None, "unknown", False, [{"filename": ".github/workflows/ci.yml", "status": "modified", "additions": 1, "deletions": 0}]),
+            ):
+                srv.setup_pr(pr_n, mergeable_state=state, files=files)  # type: ignore[arg-type]
+                srv.prs[(REPO, pr_n)].update({"mergeable": mergeable, "draft": draft})
+                snap_files = tuple(f["filename"] for f in files) if files else ("src/app.py",)
+                self.assertEqual(_run_upd(rec, _snap(pr_n, pol, draft=draft, changed_files=snap_files), _conf(pr_n)), ("skipped", None))
+            # Cap-reached PR (3 updates already recorded) with unknown mergeability must also skip rather than retry.
+            srv.setup_pr(73, head_sha=SHA_D, mergeable_state="unknown")
+            srv.prs[(REPO, 73)]["mergeable"] = None
+            for prev_sha in (SHA_A, SHA_B, SHA_C):
+                store.try_reserve_steward_branch_update(REPO, 73, head_sha=prev_sha, now=srv.clock())
+                store.complete_steward_branch_update(REPO, 73, head_sha=prev_sha)
+            self.assertEqual(_run_upd(rec, _snap(73, pol, head_sha=SHA_D), _conf(73)), ("skipped", None))
