@@ -151,7 +151,7 @@ class DoctorFleetTests(unittest.TestCase):
         env.add_repo("owner/repo-a", owner_type="Organization", files={".github/workflows/code-mower.yml": thin_wf, ".github/workflows/other.yml": "  runtime_ref: \"main\"\n", ".github/workflows/builder-lineage-producer.yml": "jobs:\n  attribute:\n    steps:\n      - name: Install released Code Mower\n        run: python -m pip install 'code-mower==1.4.1'\n      - run: installed_record(os.environ)\n"}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "alice, bob", "CODE_MOWER_OWNER_LOGIN": "alice"})
         env.add_repo("owner/web-repo", owner_type="Organization", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.14.0\n", "package.json": json.dumps({"codemower": {"publicClient": {"version": "1.14.0"}}}), "src/data/release-facts.json": json.dumps({"latestVersion": "1.14.0"})}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "bob,alice", "CODE_MOWER_OWNER_LOGIN": "ALICE"})
         env.org_installations["owner"] = [{"id": 1, "app_id": 99001, "app_slug": "code-mower-gate", "repository_selection": "all", "permissions": {"issues": "write", "statuses": "write", "pull_requests": "write", "checks": "read", "metadata": "read"}}]
-        rep = doctor_fleet.run_fleet_doctor(fleet_repos=["owner/repo-a,OWNER/REPO-A,owner/web-repo"], runners_host="runner.example.internal", cloud_gate_url="https://gate.example.com", gh_api=env.gh_api, prune_branch_fn=env.prune_branch, pypi_fetcher=lambda _t: "1.14.0", rules_check_fn=_OK_RULES, runner_status_fn=lambda h, _v, _t: {"ok": True, "healthy": False, "host": h, "venv_version": "1.14.0", "runner_count": 2, "issues": ["runner venv version (1.14.0) differs from CLI version (1.13.0)"]}, http_probe=lambda _u, _t: (200, json.dumps({"schema": "code_mower.githubAppHealth.v1", "status": "ok"}), None), env={})
+        rep = doctor_fleet.run_fleet_doctor(fleet_repos=["owner/repo-a,OWNER/REPO-A,owner/web-repo"], runners_host="runner.example.internal", cloud_gate_url="https://gate.example.com", gh_api=env.gh_api, prune_branch_fn=env.prune_branch, pypi_fetcher=lambda _t: "1.14.0", rules_check_fn=_OK_RULES, runner_status_fn=lambda h, _v, _t: {"ok": True, "healthy": False, "host": h, "venv_version": "1.14.0", "runner_count": 2, "runners": [{"name": "r1"}, {"name": "r2"}], "issues": ["runner venv version (1.14.0) differs from CLI version (1.13.0)"]}, http_probe=lambda _u, _t: (200, json.dumps({"schema": "code_mower.githubAppHealth.v1", "status": "ok"}), None), env={})
         self.assertEqual((rep.status, rep.failures, rep.warnings, rep.repos), (STATUS_PASS, 0, 0, ("owner/repo-a", "owner/web-repo")))
         cm = _cmap(rep)
         for name in ("fleet.repo.owner/repo-a.version_pin", "fleet.repo.owner/web-repo.web_metadata", "fleet.vars.CODE_MOWER_DECISION_AUTHORITIES", "fleet.vars.CODE_MOWER_OWNER_LOGIN", "fleet.vars.retired", "fleet.agent_rules", "fleet.runners", "fleet.cloud_gate.livez", "fleet.cloud_gate.readyz"):
@@ -206,7 +206,7 @@ class DoctorFleetTests(unittest.TestCase):
             with patch.object(doctor_fleet, "detect_repo_slug", return_value="owner/cwd-repo"):
                 rep = doctor_fleet.run_fleet_doctor(fleet_config=cfg, prune_merged_branches=True, target_version="1.14.0", gh_api=env.gh_api, prune_branch_fn=env.prune_branch, rules_check_fn=_OK_RULES, env={"CODE_MOWER_FLEET_REPOS": ""}, cwd=Path(tmp))
             self.assertEqual((rep.repos, env.pruned), ((), []))
-        local_drift = doctor_fleet._check_runners("local", target_ver="1.14.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"ok": True, "host": h, "venv_version": "1.13.0"}, env={}, home=None)
+        local_drift = doctor_fleet._check_runners("local", target_ver="1.14.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"ok": True, "host": h, "venv_version": "1.13.0", "runner_count": 1, "runners": [{"name": "r1"}]}, env={}, home=None)
         self.assertTrue(local_drift.status == STATUS_FAIL and local_drift.remediation and "--host local" not in local_drift.remediation)
         fake = doctor_fleet.FleetReport("1.14.0", SHA_LATEST, ("owner/repo-a",), (doctor_fleet.DoctorCheck("fleet.repos", STATUS_WARN, "warn"),), 12)
         with patch.object(doctor_fleet, "run_fleet_doctor", return_value=fake), redirect_stdout(buf := io.StringIO()):
@@ -659,7 +659,7 @@ class DoctorFleetTests(unittest.TestCase):
             self.assertEqual((rem_err.status, rem_unset.status, rem_off.status), (STATUS_WARN, STATUS_SKIP, STATUS_SKIP))
             # End-to-end wiring via run_fleet_doctor (mocked remote + real runners.run_runners_status, strictly offline)
             stub_gh = FakeFleetEnv().gh_api
-            rep = doctor_fleet.run_fleet_doctor(fleet_repos=[], target_version="1.14.0", runners_host="runner.example.internal", gh_api=stub_gh, runner_status_fn=lambda h, _v, _t: {"ok": True, "host": h, "venv_version": "1.14.0", "runner_count": 1, "claude_oauth_expires_at": "2020-01-01T00:00:00Z"}, rules_check_fn=_OK_RULES, env={}, home=home)
+            rep = doctor_fleet.run_fleet_doctor(fleet_repos=[], target_version="1.14.0", runners_host="runner.example.internal", gh_api=stub_gh, runner_status_fn=lambda h, _v, _t: {"ok": True, "host": h, "venv_version": "1.14.0", "runner_count": 1, "runners": [{"name": "r1"}], "claude_oauth_expires_at": "2020-01-01T00:00:00Z"}, rules_check_fn=_OK_RULES, env={}, home=home)
             self.assertEqual((_cmap(rep)["fleet.claude_oauth_expiry"].status, _cmap(rep)["fleet.claude_oauth_expiry"].detail["source"]), (STATUS_FAIL, "runners_status"))
             self.assertNotIn("tok-sibling", json.dumps(rep.as_dict()))
             shared_env.write_text("CLAUDE_CODE_OAUTH_TOKEN=tok-sibling\nCLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT=1893456000000\n", encoding="utf-8")
@@ -1283,14 +1283,23 @@ class DoctorFleetTests(unittest.TestCase):
             chk_mismatch, _ = doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"ok": True, "host": h, "venv_version": "3.3.0", "runner_count": 0, "runners": [{"name": "r1", "venv_version": "3.3.0"}]}, env={}, home=home)
             chk_bool, _ = doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"ok": True, "host": h, "venv_version": None, "runner_count": False, "runners": []}, env={}, home=home)
             chk_no_ok, _ = doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"host": h, "venv_version": "3.3.0", "runner_count": 0, "runners": []}, env={}, home=home)
-            chk_no_list, _ = doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"ok": True, "host": h, "runner_count": 0}, env={}, home=home)
+            chk_no_list, _ = doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"ok": True, "host": h, "venv_version": "3.3.0", "runner_count": 0}, env={}, home=home)
+            chk_no_cnt, _ = doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"ok": True, "host": h, "venv_version": "3.3.0", "runners": []}, env={}, home=home)
             chk_bad_sc, _ = doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"ok": True, "host": h, "venv_version": "3.3.0", "runner_count": 0, "runners": [], "session_create_plists": "bad"}, env={}, home=home)
             chk_bad_iss, _ = doctor_fleet._probe_runners("mac-mini.local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=lambda h, _v, _t: {"ok": True, "host": h, "venv_version": "3.3.0", "runner_count": 0, "runners": [], "issues": 123}, env={}, home=home)
             sd_home = home / "bad-sd-home"
             (sd_home / ".config/systemd/user").mkdir(parents=True)
             (sd_home / ".config/systemd/user/actions.runner.bad.service").write_bytes(b"\xff\xfe[Service]\n")
             chk_bad_sd, _ = doctor_fleet._probe_runners("local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=None, env={"HOME": str(sd_home)}, home=sd_home)
-            self.assertEqual((chk_err.status, chk_disc.status, chk_unh.status, chk_mismatch.status, chk_bool.status, chk_no_ok.status, chk_no_list.status, chk_bad_sc.status, chk_bad_iss.status, chk_bad_sd.status), (STATUS_FAIL,) * 10)
+            sys_sd = home / "unreadable-etc-systemd"
+            real_stat = os.stat
+            with patch.object(doctor_fleet.runners, "SYSTEM_SYSTEMD_DIR", sys_sd), patch.object(doctor_fleet.runners.os, "stat", lambda p, *a, **kw: (_ for _ in ()).throw(PermissionError("denied")) if Path(p) == sys_sd else real_stat(p, *a, **kw)):
+                chk_sys_sd, _ = doctor_fleet._probe_runners("local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=None, env={"HOME": str(home / "empty_home")}, home=home / "empty_home")
+            pl_home = home / "empty-pl-home"
+            (pl_home / "Library/LaunchAgents").mkdir(parents=True)
+            (pl_home / "Library/LaunchAgents/actions.runner.empty.plist").write_bytes(b'<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>actions.runner.empty</string></dict></plist>')
+            chk_empty_pl, _ = doctor_fleet._probe_runners("local", target_ver="3.3.0", timeout=2.0, offline=False, runner_status_fn=None, env={"HOME": str(pl_home)}, home=pl_home)
+            self.assertEqual((chk_err.status, chk_disc.status, chk_unh.status, chk_mismatch.status, chk_bool.status, chk_no_ok.status, chk_no_list.status, chk_no_cnt.status, chk_bad_sc.status, chk_bad_iss.status, chk_bad_sd.status, chk_sys_sd.status, chk_empty_pl.status), (STATUS_FAIL,) * 13)
             # Remote worker_host-only config skips OAuth expiry instead of reading local runner-shared.env.
             oauth_rem = doctor_fleet._check_claude_oauth_expiry(worker_host="mac-mini.local", env={"CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT": "2020-01-01"}, home=home)
             self.assertEqual((oauth_rem.status, oauth_rem.detail["host"]), (STATUS_SKIP, "mac-mini.local"))

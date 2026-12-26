@@ -1491,12 +1491,14 @@ def _probe_runners(runners_host: str | None, *, target_ver: str, timeout: float,
         payload.get("session_create_plists"), payload.get("healthy"),
     )
     if (
-        (raw_runners is not None and not isinstance(raw_runners, list))
+        not isinstance(raw_runners, list)
+        or not all(isinstance(r, Mapping) for r in raw_runners)
+        or not isinstance(raw_count, int)
+        or isinstance(raw_count, bool)
+        or raw_count != len(raw_runners)
         or (raw_issues is not None and not isinstance(raw_issues, list))
         or (raw_sc is not None and not isinstance(raw_sc, list))
         or (raw_healthy is not None and not isinstance(raw_healthy, bool))
-        or (raw_count is not None and (not isinstance(raw_count, int) or isinstance(raw_count, bool) or raw_count < 0))
-        or (raw_count is not None and raw_runners is not None and raw_count != len(raw_runners))
     ):
         return DoctorCheck("fleet.runners", STATUS_FAIL, f"runner host {host} returned malformed status payload", detail={"host": host}), payload
     if (
