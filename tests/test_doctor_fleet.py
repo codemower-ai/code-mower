@@ -1415,5 +1415,59 @@ class DoctorFleetTests(unittest.TestCase):
             self.assertEqual({c["name"]: c["status"] for c in json.loads(raw_bad)["checks"]}["fleet.config"], STATUS_FAIL)
             self.assertNotIn("s3cr3t", raw_bad)
 
+    def test_render_fleet_text_compact_table_and_orphan_breakdown(self) -> None:
+        # Orphan-branch summary distinguishes confirmed vs squash counts concisely and caps branch previews.
+        msg_both, rem_both = doctor_fleet._format_orphan_summary(["b1", "b2"], ["s1"], [])
+        self.assertEqual(msg_both, "3 merged orphan branch(es) (2 confirmed, 1 squash): b1, b2, s1")
+        self.assertIn("--fix-orphans", str(rem_both))
+        self.assertIn("manual", str(rem_both))
+        msg_sq, rem_sq = doctor_fleet._format_orphan_summary([], ["s1", "s2"], [])
+        self.assertEqual(msg_sq, "2 merged orphan branch(es) (2 squash): s1, s2")
+        self.assertIn("manual review", str(rem_sq))
+        msg_cap, _ = doctor_fleet._format_orphan_summary([f"c{i}" for i in range(6)], ["s1"], ["scan capped"])
+        self.assertEqual(msg_cap, "7 merged orphan branch(es) (6 confirmed, 1 squash): c0, c1, c2, c3, c4 (+2 more) (scan capped)")
+
+        # Compact table renders aligned per-repo columns (with Web when present), hides PASS/SKIP repo rows from Repo issues, and keeps Fleet checks separate.
+        checks = (
+            doctor_fleet.DoctorCheck("fleet.release_target", STATUS_PASS, "aligned at v3.4.0"),
+            doctor_fleet.DoctorCheck("fleet.repo.owner/my.app.version_pin", STATUS_PASS, "pins match"),
+            doctor_fleet.DoctorCheck("fleet.repo.owner/my.app.branch_protection", STATUS_PASS, "ok"),
+            doctor_fleet.DoctorCheck("fleet.credentials.owner/my.app", STATUS_SKIP, "zero-workflow"),
+            doctor_fleet.DoctorCheck("fleet.repo.owner/my.app.open_prs", STATUS_PASS, "0 open PRs"),
+            doctor_fleet.DoctorCheck("fleet.repo.owner/my.app.orphan_branches", STATUS_PASS, "none"),
+            doctor_fleet.DoctorCheck("fleet.repo.owner/web-site.version_pin", STATUS_FAIL, "drift vs v3.4.0", remediation="Run `code-mower upgrade`."),
+            doctor_fleet.DoctorCheck("fleet.repo.owner/web-site.branch_protection", STATUS_PASS, "ok"),
+            doctor_fleet.DoctorCheck("fleet.credentials.owner/web-site", STATUS_PASS, "ready"),
+            doctor_fleet.DoctorCheck("fleet.repo.owner/web-site.web_metadata", STATUS_PASS, "aligned"),
+            doctor_fleet.DoctorCheck("fleet.repo.owner/web-site.open_prs", STATUS_PASS, "0 open PRs"),
+            doctor_fleet.DoctorCheck("fleet.repo.owner/web-site.orphan_branches", STATUS_WARN, msg_both, remediation=rem_both),
+            doctor_fleet.DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "/readyz healthy (HTTP 200)"),
+        )
+        rep = doctor_fleet.FleetReport("3.4.0", SHA_LATEST, ("owner/my.app", "owner/web-site"), checks, 120)
+        txt = doctor_fleet.render_fleet_text(rep)
+        self.assertIn("Repo           | Pin  | Protection | Creds | PRs  | Orphans | Web", txt)
+        self.assertIn("owner/my.app   | PASS | PASS       | SKIP  | PASS | PASS    | -", txt)
+        self.assertIn("owner/web-site | FAIL | PASS       | PASS  | PASS | WARN    | PASS", txt)
+        self.assertIn("Repo issues:\n- FAIL fleet.repo.owner/web-site.version_pin: drift vs v3.4.0\n  remediation: Run `code-mower upgrade`.", txt)
+        self.assertIn("- WARN fleet.repo.owner/web-site.orphan_branches: 3 merged orphan branch(es) (2 confirmed, 1 squash): b1, b2, s1", txt)
+        self.assertNotIn("- SKIP fleet.credentials.owner/my.app", txt)
+        self.assertIn("Fleet checks:\n- PASS fleet.release_target: aligned at v3.4.0\n- PASS fleet.cloud_gate.readyz: /readyz healthy (HTTP 200)", txt)
+        self.assertEqual(rep.as_dict()["schema_version"], doctor_fleet.SCHEMA_VERSION)
+
+        # Without Web checks, Web column is omitted; when repo access fails, Access column appears; offline/no-repo reports omit table.
+        no_web_rep = doctor_fleet.FleetReport("3.4.0", SHA_LATEST, ("owner/bad",), (doctor_fleet.DoctorCheck("fleet.repo.owner/bad.access", STATUS_FAIL, "HTTP 404"), doctor_fleet.DoctorCheck("fleet.agent_rules", STATUS_PASS, "ok")), 50)
+        no_web_txt = doctor_fleet.render_fleet_text(no_web_rep)
+        self.assertIn("Repo      | Access | Pin | Protection | Creds | PRs | Orphans", no_web_txt)
+        self.assertNotIn("Web", no_web_txt)
+        self.assertIn("owner/bad | FAIL   | -   | -          | -     | -   | -", no_web_txt)
+        off_rep = doctor_fleet.FleetReport("3.4.0", None, ("owner/a",), (doctor_fleet.DoctorCheck("fleet.repos", STATUS_SKIP, "skipped offline"),), 5)
+        off_txt = doctor_fleet.render_fleet_text(off_rep)
+        self.assertNotIn("Repo |", off_txt)
+        self.assertIn("- SKIP fleet.repos: skipped offline", off_txt)
+        # Successful --fix-orphans deletions still render under Repo actions even when status is PASS.
+        pruned_rep = doctor_fleet.FleetReport("3.4.0", SHA_LATEST, ("owner/a",), (doctor_fleet.DoctorCheck("fleet.repo.owner/a.orphan_branches", STATUS_PASS, "pruned 2 confirmed already-merged branch(es)", detail={"repo": "owner/a", "pruned": ["feat/1", "feat/2"]}),), 20)
+        pruned_txt = doctor_fleet.render_fleet_text(pruned_rep)
+        self.assertIn("Repo actions:\n- PASS fleet.repo.owner/a.orphan_branches: pruned 2 confirmed already-merged branch(es)", pruned_txt)
+
 if __name__ == "__main__":
     unittest.main()
