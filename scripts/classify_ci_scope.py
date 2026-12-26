@@ -31,6 +31,14 @@ _STATIC_DYNAMIC_DISPATCH = {
     ("code_mower.cli", "import_module", ("plugin.target_for_command(command)[0]",)): (("code_mower.integration_plugins",), ()),
 }
 _LAZY_BOUNDARY_EDGES: dict[str, frozenset[str]] = {
+    "code_mower.cli": frozenset({
+        "code_mower.app_create", "code_mower.board", "code_mower.board_service",
+        "code_mower.devin_cli_audit_pr", "code_mower.doctor_fleet",
+        "code_mower.fleet_health_checks", "code_mower.fleet_heartbeat",
+        "code_mower.github_app", "code_mower.github_app.cli",
+        "code_mower.runners", "code_mower.self_update",
+        "code_mower.upgrade", "code_mower.upgrade_fleet", "code_mower.worker_service",
+    }),
     "code_mower.policy_profiles": frozenset({"code_mower.github_app", "code_mower.github_app.reconciler", "code_mower.github_app.policy_parity"}),
     "code_mower.upgrade": frozenset({"code_mower.upgrade_fleet"}),
     "code_mower.doctor": frozenset({"code_mower.doctor_fleet"}),

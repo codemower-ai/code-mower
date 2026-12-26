@@ -182,6 +182,7 @@ class AppCreateTests(unittest.TestCase):
                 self._real_port = self.server_address[1]
                 self.server_address = (self.server_address[0], 80)
         cb_res: dict[str, int] = {}
+        p80_threads: list[threading.Thread] = []
         def _drive_port80(start_url: str) -> None:
             def _run() -> None:
                 real_url = start_url.replace(":80/", f":{srv_ports[0]}/", 1)
@@ -193,14 +194,22 @@ class AppCreateTests(unittest.TestCase):
                 st = urlparse.parse_qs(urlparse.urlsplit(html.unescape(m.group(1))).query)["state"][0]
                 with urlrequest.urlopen(urlrequest.Request(f"http://127.0.0.1:{srv_ports[0]}/callback?code=p80-code&state={st}", headers={"Host": "localhost"}), timeout=5.0) as r2:
                     cb_res["cb"] = int(r2.status)
-            threading.Thread(target=_run, daemon=True).start()
+            t = threading.Thread(target=_run, daemon=True)
+            p80_threads.append(t)
+            t.start()
         srv_ports: list[int] = []
         class _RecordingPort80Server(_Port80AddrServer):
             def server_bind(self) -> None:
                 super().server_bind()
                 srv_ports.append(self._real_port)
         with mock.patch.object(app_create, "ThreadingHTTPServer", _RecordingPort80Server):
-            code, _, bport = app_create._await_manifest_callback(port=0, name="Test", webhook_url="https://gate.example.com/webhook", org=None, state="st80", profile="shadow", allow_checks_write=False, allow_actions_read=False, allow_contents_read=False, allow_auto_merge=False, no_browser=True, timeout=5.0, open_browser=None, on_ready=_drive_port80)
+            try:
+                code, _, bport = app_create._await_manifest_callback(port=0, name="Test", webhook_url="https://gate.example.com/webhook", org=None, state="st80", profile="shadow", allow_checks_write=False, allow_actions_read=False, allow_contents_read=False, allow_auto_merge=False, no_browser=True, timeout=5.0, open_browser=None, on_ready=_drive_port80)
+            finally:
+                for t in p80_threads:
+                    t.join(timeout=5.0)
+        self.assertEqual(len(p80_threads), 1)
+        self.assertFalse(p80_threads[0].is_alive())
         self.assertEqual((code, bport, cb_res.get("start"), cb_res.get("cb")), ("p80-code", 80, 200, 200))
         # Railway snake_case domain & project_id responses (service_domains, custom_domains, certificate_status, dns_records) + alias conflict checks.
         ok_pid, pid, _ = app_create._resolve_railway_project_id(project=None, run=_rw_mock(status_json=json.dumps({"id": "", "project_id": "proj-snake-1"})), env={})
