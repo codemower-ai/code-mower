@@ -132,6 +132,32 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         self.assertTrue(worker_upgrade.wait_worker_converged(lambda *_a, **_kw: mk_snaps.pop(0), GATE_URL, SECRET_TOKEN, wid="mac-1", old_wid="mac-1", expected_wid="mac-1", target_version="3.2.0", pre_upgrade_seen={"mac-1": 100.0}, timeout_seconds=15.0, sleep=lambda s: mk_now.__setitem__(0, mk_now[0] + s), monotonic=lambda: mk_now[0]))
         self.assertEqual(mk_snaps, [])
 
+        # Invalid/errored status polls after clearing the barrier reset the barrier so two fresh valid polls are required (#1508).
+        for bad_poll in (
+            worker_drain.WorkerDrainError("transient 503"),
+            ValueError("bad json"),
+            None,
+            {"schema": "wrong.v1", "global_draining": False, "draining_workers": [], "workers": [_wrow("mac-1", "3.2.0", 121.0)]},
+            {"schema": worker_drain.WORKER_STATUS_SCHEMA, "global_draining": False, "draining_workers": [], "workers": "not-a-list"},
+            {**_status_snap([_wrow("mac-1", "3.2.0", 121.0)]), "draining": True},
+        ):
+            inv_snaps: list[Any] = [
+                _status_snap([_wrow("mac-1", "3.2.0", 115.0)]),  # clears initial barrier (min_seen=115.0)
+                bad_poll,  # invalid poll MUST reset barrier!
+                _status_snap([_wrow("mac-1", "3.2.0", 120.0)]),  # re-clears barrier only (must NOT converge yet)
+                _status_snap([_wrow("mac-1", "3.2.0", 125.0)]),  # strictly fresher AFTER re-cleared barrier -> converges!
+            ]
+            inv_now = [0.0]
+            self.assertTrue(
+                worker_upgrade.wait_worker_converged(
+                    lambda *_a, _s=inv_snaps, **_kw: (_ for _ in ()).throw(x) if isinstance((x := _s.pop(0)), BaseException) else x,
+                    GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", expected_wid="mac-1", target_version="3.2.0",
+                    pre_upgrade_seen={"mac-1": 100.0}, timeout_seconds=20.0,
+                    sleep=lambda s, _n=inv_now: _n.__setitem__(0, _n[0] + s), monotonic=lambda _n=inv_now: _n[0],
+                ),
+            )
+            self.assertEqual(inv_snaps, [])
+
         # Same-ID convergence advances min_seen independently on version mismatches AND on non-online target rows, rejecting regressing timestamps.
         for block_row in (_wrow("mac-1", "3.1.0", 115.0), _wrow("mac-1", "3.2.0", 115.0, stale=True, status="stale")):
             same_snaps = [
@@ -265,7 +291,7 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         )
         self.assertEqual((ready_seen, max_old, r_err, r_lost, r_conf), (25.0, 16.0, None, False, True))
 
-        # Same-ID worker upgrade passes readiness after barrier + strictly newer heartbeat.
+        # Same-ID worker upgrade passes readiness after barrier + strictly newer heartbeat; invalid polls reset need_barrier.
         same_clk = [0.0]
         same_snaps = [
             _status_snap([_wrow("mac-1", "3.2.0", 20.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
@@ -277,6 +303,21 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
             allow_insecure_localhost=False, deadline=10.0, sleep=lambda s: same_clk.__setitem__(0, same_clk[0] + s), monotonic=lambda: same_clk[0],
         )
         self.assertEqual((same_seen, same_old, same_err, same_lost, same_conf), (25.0, 15.0, None, False, True))
+        for bad_mid in (worker_drain.WorkerDrainError("hiccup"), {"schema": "wrong.v1", "workers": []}):
+            rst_clk = [0.0]
+            rst_snaps: list[Any] = [
+                _status_snap([_wrow("mac-1", "3.2.0", 20.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+                bad_mid,
+                _status_snap([_wrow("mac-1", "3.2.0", 25.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+                _status_snap([_wrow("mac-1", "3.2.0", 30.0, draining=True, drained=True)], draining=d_mk, global_draining=True),
+            ]
+            r_seen, _, r_err2, _, r_conf2 = worker_upgrade._wait_draining_worker_ready(
+                lambda *_a, _s=rst_snaps, **_kw: (_ for _ in ()).throw(x) if isinstance((x := _s.pop(0)), BaseException) else x,
+                GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac-1", new_wid="mac-1", target_version="3.2.0",
+                drain_resp=d_resp, pre_upgrade_seen={"mac-1": 15.0}, allow_insecure_localhost=False,
+                deadline=20.0, sleep=lambda s, _c=rst_clk: _c.__setitem__(0, _c[0] + s), monotonic=lambda _c=rst_clk: _c[0],
+            )
+            self.assertEqual((r_seen, r_err2, r_conf2, rst_snaps), (30.0, None, True, []))
 
         # Rotated worker readiness validates drain_resp ownership fields, drain coverage, old_wid baseline, and heartbeat anchoring.
         for bad_dr in ({"reason": "r"}, {**d_resp, "drain_id": "bad"}, {**d_resp, "worker_id": "mac-9"}, {**d_resp, "requested_at": "bad"}):
@@ -498,6 +539,16 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         s_wid_ch, _ = _run_acq(drain_fn=lambda *_a, **_k: d_ok, worker_status_fn=lambda **_k: _host_ok(wid=tok), status_fn=lambda *_a, **_k: _status_snap([_wrow("mac-1", "3.1.0", 100.0, draining=True, drained=True), _wrow(tok, "3.1.0", 100.0, draining=True, drained=True)], draining=d_mk, global_draining=True))
         self.assertEqual(("worker_id changed during drain" in str(s_wid_ch.error), tok in str(s_wid_ch.error)), (True, False))
 
+        # Host revalidation runs AFTER pre_update_check (PyPI check) and catches host drift occurring during it (#1541).
+        puc_ord: list[str] = []
+        drifted = [False]
+        s_post_puc, _ = _run_acq(
+            drain_fn=lambda *_a, **_k: d_ok,
+            pre_update_check=lambda rem: (self.assertGreater(rem, 0.0), puc_ord.append("pre_update_check"), drifted.__setitem__(0, True)),
+            worker_status_fn=lambda **_k: (puc_ord.append("host_check"), _host_ok(ver="3.5.0" if drifted[0] else "3.1.0"))[1],
+        )
+        self.assertEqual((puc_ord, s_post_puc.drain_token, "ahead of target 3.2.0" in str(s_post_puc.error)), (["pre_update_check", "host_check"], tok, True))
+
     def test_upgrade_worker_safely_happy_path_rotation_and_resume_guards(self) -> None:
         tok = f"drain-test-tok-{'0' * 16}"
         did = hashlib.sha256(tok.encode("ascii")).hexdigest()[:16]
@@ -606,6 +657,37 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
                 status_fn=lambda *_a, **_kw: (ki_p.__setitem__(0, ki_p[0] + 1), _status_snap([_wrow("mac-1", "3.1.0", 95.0)]) if ki_p[0] == 1 else (_ for _ in ()).throw(KeyboardInterrupt("sigint")))[1],
             )
         self.assertEqual(ki_res, [tok])
+
+        # Non-UTF-8 (surrogateescape / lone surrogate) env values never crash _scrub and are redacted in raw, repr, and percent-encoded forms (#1529).
+        surr_tok, lone_tok = "cmw-surr\udcffval", "cmw-lone\ud800val"
+        scrubbed_surr = worker_upgrade._scrub(f"err {surr_tok} {surr_tok!r} cmw-surr%FFval {lone_tok} {lone_tok!r}", surr_tok, lone_tok)
+        self.assertTrue(all(x not in scrubbed_surr for x in (surr_tok, "cmw-surr%FFval", "\\udcff", lone_tok, "\\ud800")))
+        self.assertIn("[REDACTED]", scrubbed_surr)
+
+        # Unexpected exceptions from initial worker preflight are caught and scrubbed (including non-UTF-8 env secrets) without leaking or draining (#1529).
+        for exc_obj, exp_sub in ((RuntimeError(f"boom {SECRET_TOKEN} {surr_tok}"), "preflight: boom"), (RuntimeError(), "preflight: RuntimeError")):
+            res_pf_exc = worker_upgrade.upgrade_worker_safely(
+                cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0",
+                env={worker.WORKER_TOKEN_ENV_KEY: surr_tok},
+                worker_status_fn=lambda _e=exc_obj, **_kw: (_ for _ in ()).throw(_e),
+                drain_fn=lambda *_a, **_kw: self.fail("must not drain after initial preflight exception"),
+                resume_fn=lambda *_a, **_kw: self.fail("must not resume after initial preflight exception"),
+            )
+            dumped = json.dumps(res_pf_exc)
+            self.assertEqual((res_pf_exc["ok"], res_pf_exc["drain"], res_pf_exc["resume"], exp_sub in res_pf_exc["error"], SECRET_TOKEN in dumped, surr_tok in dumped, "\\udcff" in dumped), (False, None, None, True, False, False, False))
+
+        # Host drift during pre_update_check aborts before worker_update_fn and cleanly resumes the drain (#1541).
+        puc_res, puc_sr, puc_p, puc_drift = [], [""], [0], [False]
+        res_puc = worker_upgrade.upgrade_worker_safely(
+            cp_url=GATE_URL, token=SECRET_TOKEN, target_version="3.2.0",
+            worker_status_fn=lambda **_kw: _host_ok(wid="mac-drifted" if puc_drift[0] else "mac-1"),
+            drain_fn=lambda *_a, **kw: (puc_sr.__setitem__(0, kw["reason"]), dres(kw["reason"]))[1],
+            pre_update_check=lambda _rem: puc_drift.__setitem__(0, True),
+            worker_update_fn=lambda **_kw: self.fail("must not update worker after post-PyPI host drift"),
+            resume_fn=lambda *_a, **kw: (puc_res.append(kw["expected_drain_token"]), {"ok": True, "worker_id": "*", "draining": False, "in_flight_jobs": 0})[1],
+            status_fn=lambda *_a, **_kw: (puc_p.__setitem__(0, puc_p[0] + 1), _status_snap([_wrow("mac-1", "3.1.0", 95.0)]) if puc_p[0] == 1 else _status_snap([_wrow("mac-1", "3.1.0", 100.0, draining=True, drained=True), _wrow("mac-drifted", "3.1.0", 100.0, draining=True, drained=True)], draining=[{"worker_id": "*", "reason": puc_sr[0], "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": did}], global_draining=True))[1],
+        )
+        self.assertEqual((res_puc["ok"], puc_res, "worker_id changed during drain" in res_puc["error"]), (False, [tok], True))
 
 
 if __name__ == "__main__":

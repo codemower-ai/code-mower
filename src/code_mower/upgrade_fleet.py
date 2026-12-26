@@ -696,6 +696,21 @@ def run_fleet_upgrade_orchestrator(
             tv_match = obs_doc_tv is not None and self_update._parse_version(obs_doc_tv) == self_update._parse_version(valid_ver)
             doc_st = str(rep_dict.get("status") or "").strip().lower()
             doc_ok = failures == 0 and not failed_checks and tv_match and doc_st in {doctor_fleet.STATUS_PASS, doctor_fleet.STATUS_WARN}
+            if doc_ok and not skip_cloud_gate:
+                cg_final = verify_control_plane_readyz(
+                    conn.gate_url or "", target_version=valid_ver, allow_insecure_localhost=allow_insecure_localhost,
+                    timeout_seconds=min(valid_gate_timeout, 15.0), redact_secrets=(conn.worker_token, *env_secrets),
+                    http_get=http_get, sleep=sleep, monotonic=monotonic,
+                )
+                if not cg_final["ok"]:
+                    failed_checks.append({
+                        "name": "fleet.cloud_gate.version",
+                        "status": doctor_fleet.STATUS_FAIL,
+                        "message": _clean_text(cg_final.get("error") or f"/readyz did not confirm v{valid_ver}"),
+                        "remediation": CLOUD_GATE_REMEDIATION,
+                    })
+                    failures += 1
+                    doc_ok = False
             doc_err = (
                 "; ".join(f"{c['name']}: {c['message']}" for c in failed_checks)
                 if failed_checks

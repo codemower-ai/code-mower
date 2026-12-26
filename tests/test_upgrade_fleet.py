@@ -293,9 +293,20 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
                 "sleep": lambda s: now.__setitem__(0, now[0] + s), "monotonic": lambda: now[0],
             }
             rep_rem = upgrade_fleet.run_fleet_upgrade(**common_kw, self_update_fn=lambda **kw: {"ok": True, "status": "dry_run"} if kw.get("dry_run") else (order.append("local_cli"), {"ok": True, "status": "updated", "new_version": kw["version"]})[1], status_fn=_mk_status("worker_update:mac-mini.local"))
-            self.assertEqual((rep_rem["ok"], rep_rem["status"], order), (True, "upgraded", ["cloud_gate", "local_cli", "drain", "worker_update:mac-mini.local", "resume", "doctor:mac-mini.local"]))
+            self.assertEqual((rep_rem["ok"], rep_rem["status"], order), (True, "upgraded", ["cloud_gate", "local_cli", "drain", "worker_update:mac-mini.local", "resume", "doctor:mac-mini.local", "cloud_gate"]))
             rendered = json.dumps(rep_rem) + upgrade_fleet.render_fleet_upgrade_text(rep_rem)
             self.assertTrue(SECRET_TOKEN not in rendered and DRAIN_TOKEN not in rendered)
+            # Final fleet verification rechecks Cloud Gate /readyz version and fails closed if Cloud Gate rolled back mid-upgrade (#1541).
+            cg_calls, cg_now = [0], [0.0]
+            cg_drift = upgrade_fleet.run_fleet_upgrade(
+                **{
+                    **common_kw, "skip_local": True, "skip_worker": True, "cloud_gate_timeout": 5.0,
+                    "http_get": lambda *_a: (cg_calls.__setitem__(0, cg_calls[0] + 1), (200, _readyz("3.2.0" if cg_calls[0] == 1 else "3.1.0"), None))[1],
+                    "sleep": lambda s: cg_now.__setitem__(0, cg_now[0] + s), "monotonic": lambda: cg_now[0],
+                },
+            )
+            doc_step = next(s for s in cg_drift["steps"] if s["step"] == "doctor")
+            self.assertEqual((cg_drift["ok"], cg_drift["status"], doc_step["ok"], doc_step["status"], doc_step["failures"], doc_step["failed_checks"][0]["name"], "v3.1.0" in doc_step["error"]), (False, "error", False, "fail", 1, "fleet.cloud_gate.version", True))
             # Already-current healthy online remote worker skips drain/update/resume and reports up_to_date; re-verifies after local CLI install if worker drifted.
             cur_w_rep = upgrade_fleet.run_fleet_upgrade(**{**common_kw, "skip_local": True, "worker_status_fn": lambda **_kw: {**w_st(), "version": "3.2.0"}, "status_fn": lambda *_a, **_kw: _wsnap([_wrow("mac-1", "3.2.0", 200.0)]), "drain_fn": lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not drain already-current worker")), "worker_update_fn": lambda **_kw: (_ for _ in ()).throw(AssertionError("must not update already-current worker")), "resume_fn": lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not resume already-current worker"))})
             self.assertEqual((cur_w_rep["ok"], cur_w_rep["status"], next(s for s in cur_w_rep["steps"] if s["step"] == "worker")["status"]), (True, "up_to_date", "up_to_date"))

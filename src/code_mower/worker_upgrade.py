@@ -55,15 +55,29 @@ def _sanitized_runner(run: RunFn | None, safe_env: Mapping[str, str]) -> RunFn:
     return _wrapped
 
 
+def _safe_url_quotes(val: str) -> tuple[str, ...]:
+    for err_mode in ("strict", "surrogateescape"):
+        with suppress(UnicodeEncodeError):
+            quoted = urlparse.quote(val, safe="", errors=err_mode)
+            return (quoted,) if quoted else ()
+    return ()
+
+
 def _scrub(msg: str, *secret_vals: str | None) -> str:
+    redacted = msg if isinstance(msg, str) else str(msg)
     expanded: list[str] = []
     for raw in secret_vals:
         if not isinstance(raw, str) or not raw:
             continue
-        for variant in (raw, raw.strip(), repr(raw)[1:-1], urlparse.quote(raw, safe="")):
+        for variant in (raw, raw.strip(), repr(raw)[1:-1]):
             if variant and variant not in expanded:
                 expanded.append(variant)
-    return upgrade._sanitize_error_message(worker._redact_secret(msg, *expanded))
+            for quoted in _safe_url_quotes(variant):
+                if quoted not in expanded:
+                    expanded.append(quoted)
+    for secret in expanded:
+        redacted = redacted.replace(secret, "[REDACTED]")
+    return upgrade._sanitize_error_message(redacted)
 
 
 def _finite_float(val: Any) -> float | None:
@@ -321,13 +335,24 @@ def wait_worker_converged(
     while True:
         if (rem := deadline - float(monotonic())) <= 0:
             return False
-        with suppress(worker_drain.WorkerDrainError, ValueError):
+        try:
             kw = {"timeout_seconds": min(worker_drain.DEFAULT_REQUEST_TIMEOUT_SECONDS, rem), "_deadline": deadline, "_monotonic": monotonic} if status_fn is worker_drain.fetch_worker_status else {}
             st = status_fn(cp_url, token, allow_insecure_localhost=allow_insecure_localhost, **kw)
+        except (worker_drain.WorkerDrainError, ValueError):
+            saw_blocked = True
+        else:
             if float(monotonic()) > deadline:
                 return False
-            if isinstance(st, Mapping):
-                all_rows = [w for w in (st.get("workers") or ()) if isinstance(w, Mapping)]
+            if (
+                not isinstance(st, Mapping)
+                or st.get("schema") != worker_drain.WORKER_STATUS_SCHEMA
+                or not isinstance(st.get("workers"), list)
+                or any(not isinstance(w, Mapping) for w in st["workers"])
+            ):
+                saw_blocked = True
+            else:
+                invalid_snap = worker_drain._parse_status_snapshot(st) is None
+                all_rows = st["workers"]
                 old_rows = [w for w in all_rows if rotated and w.get("worker_id") == clean_old_wid]
                 for old_row in old_rows:
                     if (old_seen := _finite_float(old_row.get("last_seen_at"))) is not None:
@@ -351,7 +376,7 @@ def wait_worker_converged(
                     or (target_row is not None and target_row.get("draining") is not False)
                 )
                 ver_mismatch = target_row is not None and not _ver_matches(target_row, target_version)
-                if old_alive or is_draining or ver_mismatch or target_not_online or target_row is None or seen is None:
+                if invalid_snap or old_alive or is_draining or ver_mismatch or target_not_online or target_row is None or seen is None:
                     saw_blocked = True
                     if seen is not None:
                         min_seen = seen if min_seen is None else max(min_seen, seen)
@@ -477,13 +502,13 @@ def _wait_draining_worker_ready(
             req_kw = {"timeout_seconds": min(worker_drain.DEFAULT_REQUEST_TIMEOUT_SECONDS, rem), "_deadline": deadline, "_monotonic": monotonic} if status_fn is worker_drain.fetch_worker_status else {}
             st = status_fn(cp_url, token, allow_insecure_localhost=allow_insecure_localhost, **req_kw)
         except (worker_drain.WorkerDrainError, ValueError, OSError, runners.RunnerError) as exc:
-            confirmed_drain, last_err = False, _scrub(str(exc), token)
+            need_barrier, confirmed_drain, last_err = True, False, _scrub(str(exc), token)
         else:
             if float(monotonic()) > deadline:
                 return None, max_old_seen, last_err, False, False
             parsed_st = worker_drain._parse_status_snapshot(st) if isinstance(st, Mapping) else None
             if parsed_st is None:
-                confirmed_drain, last_err = False, "control-plane /worker/status returned invalid payload after worker restart"
+                need_barrier, confirmed_drain, last_err = True, False, "control-plane /worker/status returned invalid payload after worker restart"
             elif wid not in parsed_st[0] or not worker_drain._marker_matches(parsed_st[0][wid], drain_resp):
                 return None, max_old_seen, f"worker drain ({wid}) was cleared or replaced before post-restart verification completed", True, False
             else:
@@ -748,6 +773,14 @@ def _acquire_verified_drain(
     try:
         if not _verify_idle():
             return session
+        if pre_update_check is not None:
+            if float(monotonic()) >= eff_deadline:
+                session.error = f"drain: drain_timeout ({valid_drain_timeout:g}s) exceeded before pre-update check"
+                return session
+            pre_update_check(eff_deadline - float(monotonic()))
+            if float(monotonic()) >= eff_deadline:
+                session.error = f"drain: drain_timeout ({valid_drain_timeout:g}s) exceeded during pre-update check"
+                return session
         if float(monotonic()) >= eff_deadline:
             session.error = f"drain: drain_timeout ({valid_drain_timeout:g}s) exceeded before post-drain host check"
             return session
@@ -781,11 +814,6 @@ def _acquire_verified_drain(
         if float(monotonic()) >= eff_deadline:
             session.error = f"drain: drain_timeout ({valid_drain_timeout:g}s) exceeded during post-drain host check"
             return session
-        if pre_update_check is not None:
-            pre_update_check(eff_deadline - float(monotonic()))
-            if float(monotonic()) >= eff_deadline:
-                session.error = f"drain: drain_timeout ({valid_drain_timeout:g}s) exceeded during pre-update check"
-                return session
         if _verify_idle() and float(monotonic()) >= eff_deadline:
             session.error = f"drain: drain_timeout ({valid_drain_timeout:g}s) exceeded after final drain verification"
     except Exception as exc:
@@ -879,13 +907,16 @@ def upgrade_worker_safely(
 
     drain_deadline = float(monotonic()) + valid_drain_timeout
     observer = _UpgradeStatusObserver(status_fn=eff_status_fn, monotonic=monotonic, deadline=drain_deadline)
-    old_wid, pre_err = preflight_worker_host(
-        ssh_host=ssh_host, cp_url=norm_cp_url, token=clean_tok, worker_id=wid, target_version=valid_ver,
-        explicit_version=explicit_version, allow_insecure_localhost=allow_insecure_localhost, check_control_plane=True,
-        env_token=eff_env_token, worker_status_fn=worker_status_fn, status_fn=observer.fetch_status,
-        on_host_status=observer.observe_host_status, run=runner, env=safe_env, home=home,
-        deadline=drain_deadline, monotonic=monotonic,
-    )
+    try:
+        old_wid, pre_err = preflight_worker_host(
+            ssh_host=ssh_host, cp_url=norm_cp_url, token=clean_tok, worker_id=wid, target_version=valid_ver,
+            explicit_version=explicit_version, allow_insecure_localhost=allow_insecure_localhost, check_control_plane=True,
+            env_token=eff_env_token, worker_status_fn=worker_status_fn, status_fn=observer.fetch_status,
+            on_host_status=observer.observe_host_status, run=runner, env=safe_env, home=home,
+            deadline=drain_deadline, monotonic=monotonic,
+        )
+    except Exception as exc:
+        old_wid, pre_err = None, f"preflight: {_scrub_all(str(exc)) or type(exc).__name__}"
     if pre_err is not None or old_wid is None:
         w_errors.append(_scrub_all(pre_err or "worker host preflight failed"))
     else:
