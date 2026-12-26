@@ -149,13 +149,9 @@ def checkout_local(resolved: str, root: Path | None) -> bool:
     return real_target.is_relative_to(root) or real_dir.is_relative_to(root)
 
 
-def which_trusted(
-    candidate: str,
-    *,
-    path: str | None,
-    root: Path | None,
-    which: Callable[..., str | None] = shutil.which,
-) -> str | None:
+def which_trusted(candidate: str, *, path: str | None, root: Path | None, which: Callable[..., str | None] = shutil.which) -> str | None:
+    if root is None:
+        return which(candidate, path=path)
     if os.path.dirname(candidate):
         resolved = which(candidate, path=path)
         return resolved if resolved and not checkout_local(resolved, root) else None
