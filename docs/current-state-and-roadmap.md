@@ -68,25 +68,29 @@ and [v2.0.0](https://github.com/codemower-ai/code-mower/releases/tag/v2.0.0)
 [Epic #1160](https://github.com/codemower-ai/code-mower/issues/1160)).
 <!-- code-mower:historical:end -->
 
-Live published deployment posture (prior published baseline `v3.2.0`,
-`f77f6d238403bdc4280876374a78d6acee8c8a84`,
-[PR #1542](https://github.com/codemower-ai/code-mower/pull/1542), closed
-[Epic #1485](https://github.com/codemower-ai/code-mower/issues/1485)):
+Live published deployment posture (`v3.3.0`,
+`17ec70cf7b33e886bf41657ccf50ea279beba54e`,
+[PR #1562](https://github.com/codemower-ai/code-mower/pull/1562), closed
+[Epic #1545](https://github.com/codemower-ai/code-mower/issues/1545)):
 
 - Railway Hosted Cloud Gate runs multi-installation `active_pr_ops` on the
   3-credential minimum with versioned SQLite `.code-mower/policy.yml` auto-read
-  caching, short-lived per-lease read-only worker clone tokens, Check Run
+  caching, preset-aware `p2_round_limit` defaults and 3-round single-lane P2
+  convergence, short-lived per-lease read-only worker clone tokens, Check Run
   finding waiver/P2-graduation parity, a rolling PR comment mirror for sanitized
   blocked findings, `POST /worker/drain` and `POST /worker/resume`
-  controls (with CAS resume ownership checks), opt-in PR stewarding (rolling CI-failure comments and fail-closed
-  behind-base branch auto-updates), and opt-in non-protected squash `auto_merge`;
+  controls (with CAS resume ownership checks), opt-in PR stewarding (rolling
+  CI-failure comments and fail-closed behind-base branch auto-updates), and
+  opt-in non-protected squash `auto_merge`;
 - a single supervised `code-mower worker` daemon runs live on the worker host
-  (`codex` + `claude`) with default-branch `docs/SECURITY.md` threat-model
-  injection, path-scoped effort-tier routing, and zero self-hosted GitHub
-  Actions audit runners remaining; and
-- all fleet repositories enforce zero-workflow `.code-mower/policy.yml` with
-  required CI and `code-mower/gate` bound to the Cloud Gate GitHub App
-  (`code-mower doctor --fleet`: zero failed checks across 7 repos).
+  under macOS `launchd` `gui/<uid>` (`codex`, `claude`, and `antigravity`
+  lanes) with default-branch `docs/SECURITY.md` threat-model injection,
+  path-scoped effort-tier routing, and zero self-hosted GitHub Actions audit
+  runners remaining; and
+- all 7 fleet repositories enforce zero-workflow `.code-mower/policy.yml` with
+  `docs/SECURITY.md` and `.agents/skills/verify/SKILL.md` on `main` and
+  required CI plus `code-mower/gate` bound to the Cloud Gate GitHub App
+  (`code-mower doctor --fleet --skip-smoke`: zero failed checks across 7 repos).
 
 Historical v1.4.x artifacts and qualification records remain unchanged.
 
@@ -296,15 +300,44 @@ release tests. See [v3.0.0 release notes](v300-release-notes.md) and
 For the historical multi-model `v1.6.2` through `v2.0` strategy synthesis,
 see [Code Mower v2 Strategy Synthesis And Roadmap](v2-strategy-synthesis.md).
 
-### Next-Milestone Priorities (Post-`v3.3.0`)
+### Active `v3.4.0` Priorities (Antigravity Fleet Polish, Monolith Decomposition & Ops Resilience)
 
-All planned `v3.3.0` priorities ([Epic #1545](https://github.com/codemower-ai/code-mower/issues/1545))
-have landed on `main`. Post-`v3.3.0` work will finalize fleet rollout of
-`v3.3.0` (`docs/SECURITY.md`, effort tiers, and opt-in stewarding across
-remaining fleet repos), continue incremental decomposition of oversized test
-and CLI hotspots, and evaluate deferred Supervised Operator and ACP provider
-qualifications.
+Informed by `v3.3.0` live rollout dogfooding (11 merged implementation PRs,
+all 6/6 `v3.2.0` graduated P2 follow-ups closed, 7/7 fleet repos on
+`docs/SECURITY.md` + `verify` skill, and `antigravity` enabled live on the
+worker host under macOS `gui/<uid>`):
 
+1. **macOS `gui/<uid>` Antigravity Remote Smoke & `upgrade --fleet` Resilience:**
+   - Run macOS remote `worker_service._smoke_check_antigravity` probes inside
+     the worker's Aqua session (`launchctl asuser <uid>`) so `code-mower doctor --fleet`
+     verifies `codex`, `claude`, and `antigravity` cleanly over SSH without
+     requiring `--skip-smoke`.
+   - Allow `code-mower upgrade --fleet --skip-cloud-gate` to proceed when
+     `/livez` and `/worker/status` are healthy even if an unrelated GitHub App
+     installation is temporarily `503 degraded` on secondary rate limits.
+   - Expand `antigravity` peer audits to remaining private fleet repos once the
+     private canary repo proves out, and evaluate a dedicated macOS service
+     user before enabling `antigravity` on public repositories.
+2. **Continued Monolith Decomposition & Test Speed:**
+   - Continue incremental decomposition of `github_app/reconciler.py`,
+     `doctor_fleet.py`, and `tests/test_release_hygiene.py` (`8,500 LOC`) into
+     cohesive, faster-to-audit modules.
+3. **Graduated `v3.3.0` Follow-ups & `fleet_heartbeat` Parity:**
+   - Resolve graduated `v3.3.0` P2 follow-up
+     ([#1557](https://github.com/codemower-ai/code-mower/issues/1557)) for
+     `scripts/render_release.py` and add minimal `--worker-host` /
+     `fleet.json:worker_host` support to `fleet_heartbeat.py`.
+4. **Fleet Policy Completion & Deferred Tracks:**
+   - Complete owner approval & merge of remaining fleet `.code-mower/policy.yml`
+     velocity rollouts (`docs_only_severities: [P0, P1]`, `effort: auto`,
+     opt-in `steward`, `p2_round_limit: 4`) including `codemower-ai/code-mower`.
+   - Supervised Operator execution and additional ACP provider pilots remain
+     deferred pending qualification.
+
+Closed [Epic #1545](https://github.com/codemower-ai/code-mower/issues/1545)
+records the completed `v3.3.0` release (`17ec70cf`,
+[PR #1562](https://github.com/codemower-ai/code-mower/pull/1562)) and full
+7-repo fleet rollout (`code-mower doctor --fleet --skip-smoke`: zero failures).
 Closed [Epic #1485](https://github.com/codemower-ai/code-mower/issues/1485)
 records the completed `v3.2.0` release (`f77f6d23`,
 [PR #1542](https://github.com/codemower-ai/code-mower/pull/1542)) and full
