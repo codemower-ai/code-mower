@@ -122,7 +122,7 @@ class CliLazyImportsTests(unittest.TestCase):
         spec.loader.exec_module(classifier)
         dispatch = classifier._build_dynamic_dispatch(SRC_DIR)
         assert dispatch is not None
-        imports, prefixes, opaque = classifier._parse_module_imports(
+        imports, top_imports, prefixes, opaque = classifier._parse_module_imports(
             SRC_DIR / "code_mower" / "cli.py",
             "code_mower.cli",
             "code_mower",
@@ -131,7 +131,8 @@ class CliLazyImportsTests(unittest.TestCase):
         self.assertFalse(opaque)
         self.assertEqual(prefixes, set())
         self.assertIn("code_mower.board", imports)
-        self.assertIn("code_mower.integration_plugins", imports)
+        self.assertNotIn("code_mower.board", top_imports)
+        self.assertIn("code_mower.integration_plugins", top_imports)
 
 
 if __name__ == "__main__":
