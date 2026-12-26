@@ -419,16 +419,10 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
                 status_fn=lambda *_a, **_kw: _wsnap([_wrow("other-2", "3.3.0", 95.0)]), env=bound_env, home=home,
             )
             self.assertEqual(("skipped /readyz" in str(unauth_skip_err), "/readyz health check failed" in str(bad_rz_err), "pinned worker_id" in str(pin_ovr_err)), (True, True, True))
-            # Legacy remote worker CLI rejecting --skip-readyz falls back to remote service status + local /livez & /worker/status pairing check.
-            legacy_calls: list[bool] = []
-            def legacy_status(**kw: Any) -> dict[str, Any]:
-                legacy_calls.append(bool(kw.get("skip_readyz")))
-                if kw.get("skip_readyz"):
-                    raise worker_service.WorkerServiceError("SSH command failed: code-mower worker service status: error: unrecognized arguments: --skip-readyz")
-                return {"ok": True, "healthy": True, "running": True, "version": "3.3.0", "pid": 48219, "worker_id": "Mac-48219", "control_plane_url": GATE_URL, "control_plane_auth_ready": True}
-            with mock.patch.object(worker_service, "run_worker_service_status", side_effect=legacy_status), mock.patch.object(worker_service, "_default_http_get", side_effect=lambda u, _h, _t: (200, lz_ok, None) if u.endswith("/livez") else (200, json.dumps({"schema": "code_mower.workerStatus.v1", "workers": [{"worker_id": "MacStudio.local-48219", "host": "MacStudio.local", "version": "3.3.0", "last_seen_at": 95.0, "active_jobs": 0, "stale": False, "status": "online"}], "queue": {}}).encode(), None)):
-                leg_wid, leg_err = worker_upgrade.preflight_worker_host(ssh_host="mac-mini.local", cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.4.0", skip_readyz=True, status_fn=lambda *_a, **_kw: _wsnap([_wrow("MacStudio.local-48219", "3.3.0", 95.0)]), env=bound_env, home=home)
-            self.assertEqual((leg_wid, leg_err, legacy_calls), ("MacStudio.local-48219", None, [True, False]))
+            # Legacy remote worker CLI rejecting --skip-readyz fails closed with clear upgrade remediation (never bypassing remote credential check).
+            with mock.patch.object(worker_service, "run_worker_service_status", side_effect=worker_service.WorkerServiceError("SSH command failed: code-mower worker service status: error: unrecognized arguments: --skip-readyz")):
+                leg_wid, leg_err = worker_upgrade.preflight_worker_host(ssh_host="mac-mini.local", cp_url=GATE_URL, token=SECRET_TOKEN, worker_id="*", target_version="3.4.0", skip_readyz=True, status_fn=lambda *_a, **_kw: self.fail("must not bypass remote credential verification"), env=bound_env, home=home)
+            self.assertEqual((leg_wid, "does not support --skip-readyz" in str(leg_err)), (None, True))
             # Post-restart reconciliation: ignores unrelated host with same PID (fail closed), and reconciles past stale exact ID.
             d_mk_t = [{"worker_id": "*", "reason": "up", "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": DRAIN_ID}]
             d_resp_t = {"worker_id": "*", "reason": "up", "requested_by": "fleet-upgrade", "requested_at": 1.0, "drain_id": DRAIN_ID}

@@ -212,22 +212,11 @@ def preflight_worker_host(
                     http_get=eff_http, run=runner, env=safe_env, home=home,
                 )
             except worker_service.WorkerServiceError as exc:
-                # Backward-compatible fallback when upgrading an older remote worker CLI that predates --skip-readyz.
-                if not (ssh_host is not None and check_control_plane and skip_readyz and "unrecognized arguments" in str(exc) and "--skip-readyz" in str(exc)):
-                    raise
-                rem = worker_service.run_worker_service_status(host=kw["host"], env_file=None, check_control_plane=False, run=runner, env=safe_env, home=home)
-                if not isinstance(rem, Mapping) or rem.get("ok") is not True or rem.get("healthy") is not True or rem.get("running") is not True or rem.get("control_plane_auth_ready") is not True or rem.get("control_plane_url_conflict"):
-                    return dict(rem) if isinstance(rem, Mapping) else {"ok": False}
-                if _validate_cp_url(str(rem.get("control_plane_url") or ""), ssh_host=ssh_host, allow_insecure_localhost=allow_insecure_localhost) != norm_cp_url:
-                    return dict(rem)
-                rem_wid = rem["worker_id"].strip() if isinstance(rem.get("worker_id"), str) and rem["worker_id"].strip() else None
-                rem_pid = rem.get("pid")
-                inferred_pid = rem_pid if (rem.get("worker_id_pinned") is not True and type(rem_pid) is int and rem_pid > 0) else None
-                cp = worker_service.verify_control_plane_pairing(norm_cp_url, token=token, check_auth=True, allow_insecure_localhost=eff_allow_loc, http_get=eff_http, worker_id=rem_wid, inferred_pid=inferred_pid, skip_readyz=True)
-                ws = cp.get("worker_status") if isinstance(cp.get("worker_status"), Mapping) else None
-                reg = ws["registered_worker_id"].strip() if (isinstance(ws, Mapping) and isinstance(ws.get("registered_worker_id"), str) and ws["registered_worker_id"].strip()) else None
-                cp_err = (cp["livez"].get("detail") if isinstance(cp.get("livez"), Mapping) and not cp["livez"].get("ok") else None) or (ws.get("detail") if isinstance(ws, Mapping) and not ws.get("ok") else None) or (None if cp.get("ok") else "control-plane check failed")
-                return {**rem, "ok": bool(cp.get("ok")), "worker_id": reg or rem_wid, **({"registered_worker_id": reg} if reg else {}), "control_plane_checked": True, "control_plane_ok": bool(cp.get("ok")), "control_plane": cp, **({"control_plane_error": cp_err} if cp_err else {})}
+                if ssh_host is not None and check_control_plane and skip_readyz and "unrecognized arguments" in str(exc) and "--skip-readyz" in str(exc):
+                    raise worker_service.WorkerServiceError(
+                        f"remote worker CLI on {ssh_host} does not support --skip-readyz; upgrade the worker host first (`code-mower worker self-update --apply`) or retry without --skip-cloud-gate"
+                    ) from None
+                raise
 
         eff_w_status = worker_status_fn or _default_w_status
         if deadline is not None and float(monotonic()) >= deadline:
