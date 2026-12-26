@@ -18,7 +18,8 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib import error as url_error, parse as url_parse
 
-from code_mower import cli, doctor, doctor_fleet, worker, worker_service
+from code_mower import cli, doctor, doctor_fleet, fleet_health_checks, worker, worker_service
+from code_mower.package_manifest import PACKAGE_FILES
 from code_mower.doctor_checks.models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_WARN
 
 SHA_LATEST, SHA_OLD, SHA_MERGE = "a" * 40, "b" * 40, "c" * 40
@@ -1468,6 +1469,19 @@ class DoctorFleetTests(unittest.TestCase):
         pruned_rep = doctor_fleet.FleetReport("3.4.0", SHA_LATEST, ("owner/a",), (doctor_fleet.DoctorCheck("fleet.repo.owner/a.orphan_branches", STATUS_PASS, "pruned 2 confirmed already-merged branch(es)", detail={"repo": "owner/a", "pruned": ["feat/1", "feat/2"]}),), 20)
         pruned_txt = doctor_fleet.render_fleet_text(pruned_rep)
         self.assertIn("Repo actions:\n- PASS fleet.repo.owner/a.orphan_branches: pruned 2 confirmed already-merged branch(es)", pruned_txt)
+
+    def test_fleet_health_checks_reexports_and_manifest_contract(self) -> None:
+        for name in (
+            "CLOUD_GATE_HEALTH_SCHEMA", "DEFAULT_GATE_APP_SLUG", "MAX_API_PAGES",
+            "_validate_cloud_gate_url", "_validate_app_slug", "_perm_satisfies", "_norm_perms",
+            "_check_cloud_gate_app_permissions", "_probe_cloud_gate_health", "_check_cloud_gate", "_check_worker_fleet",
+        ):
+            self.assertIs(getattr(doctor_fleet, name), getattr(fleet_health_checks, name), name)
+        self.assertIn("src/code_mower/fleet_health_checks.py", {t for _, t, _ in PACKAGE_FILES})
+        self.assertTrue(fleet_health_checks._perm_satisfies({"issues": "write"}, "issues", "read"))
+        self.assertEqual(fleet_health_checks._norm_perms({"Issues": "Write", "bad": 1}), {"issues": "write"})
+        checks = fleet_health_checks._check_cloud_gate(None, timeout=5.0, offline=False, http_probe=lambda _u, _t: (200, "{}", None))
+        self.assertEqual([(c.name, c.status) for c in checks], [("fleet.cloud_gate", STATUS_SKIP)])
 
 if __name__ == "__main__":
     unittest.main()
