@@ -274,7 +274,8 @@ def render_launchd_plist(*, program: Sequence[str] | None = None, fleet_repos: S
     if not (skip_smoke or offline): runners.validate_smoke_timeout(smoke_timeout)  # noqa: E701
     if offline and apply and not dry_run and github_issue is not None and github_issue.strip(): raise ValueError("--offline cannot be combined with --github-issue --apply")  # noqa: E701
     eff_env = dict(os.environ if env is None else env)
-    _resolve_heartbeat_hosts(runners_host=runners_host, fleet_config=fleet_config, providers=providers, smoke_timeout=smoke_timeout, skip_smoke=bool(skip_smoke or offline), env=eff_env, home=home)
+    _, eff_runners, _, _ = _resolve_heartbeat_hosts(runners_host=runners_host, fleet_config=fleet_config, providers=providers, smoke_timeout=smoke_timeout, skip_smoke=bool(skip_smoke or offline), env=eff_env, home=home)
+    if eff_runners not in {None, "local"}: runners.validate_host(eff_runners)  # noqa: E701
     base_prog = [_no_ctrl("program", str(a)) for a in program if str(a)] if program is not None else ([os.path.abspath(c)] if (c := shutil.which("code-mower")) else [sys.executable, "-m", "code_mower.cli"])
     if not base_prog: raise ValueError("launchd program must not be empty")  # noqa: E701
     rh = runners_host.strip() if runners_host is not None else ""

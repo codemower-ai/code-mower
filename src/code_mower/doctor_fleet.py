@@ -1809,7 +1809,7 @@ def _check_worker_fleet(*, worker_pool: Mapping[str, Any] | None, worker_enabled
             summary_txt = ", ".join(f"{k}:{v}" for k, v in lanes_map.items()) or str(sm.get("status") or "unknown")
             out.append(DoctorCheck("fleet.worker_smoke", STATUS_PASS, f"worker smoke passed ({summary_txt})", detail={"lanes": lanes_map}) if sm.get("ok") is True else DoctorCheck("fleet.worker_smoke", STATUS_FAIL, f"worker smoke failed ({summary_txt})", detail={"lanes": lanes_map}, remediation="Run `code-mower worker smoke` to diagnose failing provider lanes."))
     return out
-def _norm_fleet_host(raw: Any, label: str, *, allow_blank_unset: bool = False) -> str | None:
+def _norm_fleet_host(raw: Any, label: str, *, allow_blank_unset: bool = False, validate: bool = True) -> str | None:
     if raw is None:
         return None
     if not isinstance(raw, str):
@@ -1819,7 +1819,7 @@ def _norm_fleet_host(raw: Any, label: str, *, allow_blank_unset: bool = False) -
         if allow_blank_unset and raw == "":
             return None
         raise ValueError(f"{label} must not be empty")
-    return "local" if cleaned == "local" else runners.validate_host(cleaned)
+    return "local" if cleaned == "local" else (runners.validate_host(cleaned) if validate else cleaned)
 
 
 def _resolve_explicit_worker_host(*, worker_host: str | None, cfg: Mapping[str, Any], env: Mapping[str, str]) -> str | None:
@@ -1834,9 +1834,9 @@ def _resolve_fleet_hosts(*, runners_host: str | None, worker_host: str | None, c
     if skip_worker and worker_host is not None:
         raise ValueError("--skip-worker cannot be combined with --worker-host")
     eff_runners = (
-        _norm_fleet_host(runners_host, "runners_host")
-        or _norm_fleet_host(env.get("CODE_MOWER_FLEET_RUNNERS_HOST"), "CODE_MOWER_FLEET_RUNNERS_HOST", allow_blank_unset=True)
-        or _norm_fleet_host(cfg.get("runners_host"), "fleet.json runners_host")
+        _norm_fleet_host(runners_host, "runners_host", validate=False)
+        or _norm_fleet_host(env.get("CODE_MOWER_FLEET_RUNNERS_HOST"), "CODE_MOWER_FLEET_RUNNERS_HOST", allow_blank_unset=True, validate=False)
+        or _norm_fleet_host(cfg.get("runners_host"), "fleet.json runners_host", validate=False)
     )
     cfg_worker = _resolve_explicit_worker_host(worker_host=worker_host, cfg=cfg, env=env)
     return eff_runners, (None if skip_worker else (cfg_worker or eff_runners))
