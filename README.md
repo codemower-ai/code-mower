@@ -77,13 +77,15 @@ promotion requirements.
   and `/audit-verdicts` verifies submissions. Preview migration with
   `code-mower upgrade --to-zero-workflow`.
 - **One-command verification.** `code-mower smoke` seeds a defect and verifies
-  its fix offline by default (`red -> fixed -> green`). On a self-hosted runner,
-  `code-mower runners smoke` runs an isolated Claude/Codex canary.
-- **11 core CLI commands** appear in `code-mower --help` (`init`, `doctor`,
-  `policy`, `preflight`, `upgrade`, `gate`, `replay`, `runners`, `board`, `mcp`, and
-  `smoke`). Use `code-mower --help-all` for Cloud Gate bootstrap (`app create`,
-  `worker pair`) and lazy-loaded integrations such as `slack`, `tracker`,
-  `context-graph`, `cloud`, and `calibration`.
+  its fix offline by default (`red -> fixed -> green`). On a self-hosted worker,
+  `code-mower worker smoke` runs provider smoke probes (with
+  `code-mower runners smoke` still available for legacy self-hosted Actions
+  runners).
+- **12 core CLI commands** appear in `code-mower --help` (`init`, `doctor`,
+  `policy`, `preflight`, `app`, `worker`, `upgrade`, `gate`, `replay`, `board`,
+  `mcp`, and `smoke`). Use `code-mower --help-all` for legacy `runners` and
+  lazy-loaded integrations such as `slack`, `tracker`, `context-graph`, `cloud`,
+  and `calibration`.
 - **PR-size guardrails.** `preflight` warns above 75% of the line budget and
   fails closed on oversized PRs. `code-mower agent install-hooks` adds a local
   `pre-push` check. The hosted gate enforces configured `max_pr_lines` and

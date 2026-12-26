@@ -346,7 +346,7 @@ command documents another path.
 Multiple agents can use Code Mower safely as long as they keep write ownership
 clear:
 
-- Share the repository `code-mower.yml` only through normal pull requests.
+- Share the repository `.code-mower/policy.yml` (or legacy `code-mower.yml`) only through normal pull requests.
 - Keep secrets and cloud token profiles under the user config directory,
   usually `~/.config/code-mower/tokens/`, never in the repository.
 - Prefer isolated tool installs for separate hosted agents or boxes.
@@ -473,9 +473,10 @@ code-mower doctor --adoption --hosted-builders --repo OWNER/REPO --json --share-
 code-mower doctor --adoption --orchestrator-only --repo OWNER/REPO --json --share-safe
 ```
 
-Those commands expect the current checkout to contain `code-mower.yml`. On a
-remote-only host with no repository checkout, select the maintained packaged
-starter explicitly through the easy preset:
+Those commands expect the current checkout to contain `.code-mower/policy.yml`
+(or legacy `code-mower.yml` in legacy adoption mode). On a remote-only host with
+no repository checkout, select the maintained packaged starter explicitly
+through the easy preset:
 
 ```bash
 code-mower doctor --easy --orchestrator-only --repo OWNER/REPO --json --share-safe

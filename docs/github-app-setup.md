@@ -1,6 +1,6 @@
 # GitHub App Service Setup And Key Rotation Runbook
 
-This guide explains how an owner provisions, configures, deploys, and rotates credentials for the Code Mower `v2.3.0` GitHub App merge-bar and control-plane service (`#1088`, `#1386`, `#1420`), aligned with [ADR-1096](adr-1096-operator-rescope.md) and [Operator contract v1](operator-contract-v1.md).
+This guide explains how an owner provisions, configures, deploys, and rotates credentials for the Code Mower `v2.3.0+` Cloud Gate GitHub App merge-bar and control-plane service (`#1088`, `#1386`, `#1420`), aligned with [ADR-1096](adr-1096-operator-rescope.md) and [Operator contract v1](operator-contract-v1.md).
 
 ## Security Posture And Invariants
 

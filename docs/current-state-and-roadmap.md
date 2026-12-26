@@ -302,10 +302,10 @@ see [Code Mower v2 Strategy Synthesis And Roadmap](v2-strategy-synthesis.md).
 
 ### Active `v3.4.0` Priorities (Antigravity Fleet Polish, Monolith Decomposition & Ops Resilience)
 
-Informed by `v3.3.0` live rollout dogfooding (11 merged implementation PRs,
-all 6/6 `v3.2.0` graduated P2 follow-ups closed, 7/7 fleet repos on
-`docs/SECURITY.md` + `verify` skill, and `antigravity` enabled live on the
-worker host under macOS `gui/<uid>`):
+Informed by `v3.3.0` live rollout dogfooding (14 merges, with all 6/6 `v3.2.0`
+graduated P2 follow-ups closed, 7/7 fleet repos on `docs/SECURITY.md` +
+`verify` skill, and `antigravity` enabled live on the worker host under macOS
+`gui/<uid>`):
 
 1. **macOS `gui/<uid>` Antigravity Remote Smoke & `upgrade --fleet` Resilience:**
    - Run macOS remote `worker_service._smoke_check_antigravity` probes inside

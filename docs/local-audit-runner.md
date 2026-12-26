@@ -147,6 +147,11 @@ For direct compatibility posting and other build-loop operations, keep the
 existing `DISPATCH_TOKEN` and expiry configuration. Direct human-authored audits
 still have the normal account-based reviewer floor.
 
+> **Legacy workflow-publication path:** `.github/workflows/local-audit-publication.yml`
+> and the self-hosted Actions runner flow below apply to legacy workflow-based
+> repositories. For new repositories, use zero-workflow Cloud Gate with
+> `code-mower worker` ([Zero-Workflow Onboarding](v2-zero-workflow-onboarding.md)).
+
 ## Verified workflow publication
 
 Install the publisher, both updated labelers, gate, and generated `tools/`
@@ -259,6 +264,7 @@ code-mower preflight --base origin/main --builder antigravity --lane auto --json
 - **Pre-flight only / non-merge-authority:** Every text and JSON run displays `PRE-FLIGHT ONLY — NOT MERGE AUTHORITY (does not satisfy code-mower/gate)` and sets `"merge_authority": false`. Local pre-flight never posts to GitHub and never satisfies `code-mower/gate`.
 - **Strict author-exclusion:** Active builder vendor is resolved from `--builder`, `CODE_MOWER_BUILDER`, or tip-commit `CODE_MOWER_BUILDER:<vendor>` trailers (normalized through canonical provider aliases). Requesting a reviewer lane from the same vendor family (e.g., `codex`/`openai` running `--lane codex`, or `claude`/`anthropic` running `--lane claude`) or leaving the builder unknown fails closed with exit code `2`.
 - **Sanitized output & exit codes:** `--json` emits bounded, sanitized findings (`finding_id`, `severity`, `file`, `line`, `title`) validated with the `#1165` redaction rules (omitting raw diffs, prose, host paths, and secrets) plus advisory PR-size stats (`files`, `insertions`, `deletions`, `diff_bytes`). Exits `0` on pass, `1` when any finding meets `--fail-on` (`p2` default, or `p1`/`p0`), and `2` on configuration, author-exclusion, git, or runner invocation errors.
+- **Per-lane timeout defaults:** Defaults to `180s` per lane for `codex` and `claude`, and `900s` for `antigravity`; override with `--timeout <seconds>`.
 
 The publisher runs immutable default-branch code on GitHub's hosted runner and
 never checks out a PR. It creates a neutral reservation, rechecks the head,
