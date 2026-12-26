@@ -614,8 +614,8 @@ class WorkerServiceTests(unittest.TestCase):
 
     def test_service_status_worker_id_pid_fallback_and_skip_readyz(self) -> None:
         self.assertEqual(
-            (worker.normalize_worker_hostname("MacStudio.local"), worker.normalize_worker_hostname("MacStudio.LOCAL."), worker.normalize_worker_hostname("my..host.local"), worker.default_worker_id(48219, hostname="MacStudio.local")),
-            ("MacStudio", "MacStudio", "my.host", "MacStudio-48219"),
+            (worker_service._host_labels("MacStudio.local"), worker_service._host_labels("MacStudio.LOCAL."), worker_service._hosts_compatible("MacStudio.local", "macstudio"), worker_service._hosts_compatible("worker1.prod.example.com", "worker1.staging.example.com")),
+            (("macstudio",), ("macstudio",), True, False),
         )
         with tempfile.TemporaryDirectory() as tmp:
             h, url = Path(tmp), "https://gate.example.invalid"

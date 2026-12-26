@@ -305,7 +305,7 @@ def run_worker_service_status(*, env_file: str | Path | None = None, plist_path:
     local_host = socket.gethostname()
     inferred_pid = pid if (pinned_wid is None and type(pid) is int and pid > 0) else None
     local_hosts = list(dict.fromkeys([local_host, *(_macos_local_hosts(run=runner) if (sys.platform == "darwin" and inferred_pid is not None) else ())]))
-    worker_id, cp_rep, cp_auth_ready = pinned_wid or (worker.default_worker_id(pid, hostname=local_host) if (type(pid) is int and pid > 0) else None), None, bool(plist_ok and env_ok and token_present and safe_url and not cp_url_conflict and env_cp_ok and os.path.realpath(target_env) == os.path.realpath(_env_path(plist_env_arg, home=base_home)))
+    worker_id, cp_rep, cp_auth_ready = pinned_wid or (f"{(re.sub(r'[^A-Za-z0-9._-]+', '-', local_host).strip('.-') or 'worker')[:96]}-{pid}" if (type(pid) is int and pid > 0) else None), None, bool(plist_ok and env_ok and token_present and safe_url and not cp_url_conflict and env_cp_ok and os.path.realpath(target_env) == os.path.realpath(_env_path(plist_env_arg, home=base_home)))
     if check_control_plane:
         try: exp_cp_url = worker._validate_control_plane_url(control_plane_url, allow_insecure_localhost=allow_loc) if control_plane_url is not None else None  # noqa: E701
         except (worker.WorkerError, ValueError) as exc: cp_rep = {"ok": False, "error": f"invalid control-plane URL: {exc}"}  # noqa: E701

@@ -79,11 +79,6 @@ def allow_ambient_antigravity_home(env: Mapping[str, str] | None = None) -> bool
     raw = (os.environ if env is None else env).get(AMBIENT_ANTIGRAVITY_HOME_ENV_KEY)
     return isinstance(raw, str) and raw.strip().lower() in {"1", "true", "yes", "on"}
 def validate_worker_id(raw: str) -> str: return _req((c := raw.strip() if isinstance(raw, str) else "") and _WORKER_ID_RE.fullmatch(c) and ".." not in c, f"invalid worker_id: {raw!r}", c)  # noqa: E704
-def normalize_worker_hostname(hostname: str) -> str:
-    raw = str(hostname or "").strip().rstrip(".")
-    if raw.lower().endswith(".local"): raw = raw[:-6].rstrip(".")  # noqa: E701
-    return re.sub(r"\.{2,}", ".", re.sub(r"[^A-Za-z0-9._-]+", "-", raw))[:96].strip(".-") or "worker"
-def default_worker_id(pid: int, hostname: str | None = None) -> str: return f"{normalize_worker_hostname(socket.gethostname() if hostname is None else hostname)}-{pid}"  # noqa: E704
 def _validate_secret_token(raw: str, label: str) -> str: return _req(isinstance(raw, str) and raw and not any(ord(c) <= 32 or ord(c) >= 127 for c in raw), f"{label} must be a non-empty printable ASCII token without whitespace", raw)  # noqa: E704
 def _redact_secret(text: str, *secrets_to_scrub: str | None) -> str:
     redacted = text
@@ -565,7 +560,7 @@ def _exec_lane_job_with_token(canonical: str, *, token: str, gh_cfg: str | None,
     return 0
 def run_worker_main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m code_mower.worker", description="Run the Code Mower audit worker daemon.")
-    default_id = default_worker_id(os.getpid())
+    default_id = f"{(re.sub(r'[^A-Za-z0-9._-]+', '-', socket.gethostname()).strip('.-') or 'worker')[:96]}-{os.getpid()}"
     for flag, kw in (("--control-plane-url", {"default": None}), ("--env-file", {"type": Path, "default": None}), ("--worker-id", {"default": default_id}), ("--lanes", {"default": ",".join(DEFAULT_LANES)}), ("--concurrency", {"type": int, "default": DEFAULT_CONCURRENCY}), ("--wait-seconds", {"type": int, "default": DEFAULT_CLAIM_WAIT_SECONDS}), ("--heartbeat-interval", {"type": float, "default": DEFAULT_HEARTBEAT_INTERVAL_SECONDS}), ("--job-timeout", {"type": float, "default": DEFAULT_JOB_TIMEOUT_SECONDS}), ("--mirrors-dir", {"type": Path, "default": None}), ("--allow-insecure-localhost", {"action": "store_true"}), ("--once", {"action": "store_true"}), ("--exec-lane", {"default": None, "help": argparse.SUPPRESS}), ("--repo", {"default": None, "help": argparse.SUPPRESS}), ("--pr", {"type": int, "default": None, "help": argparse.SUPPRESS}), ("--head-sha", {"default": None, "help": argparse.SUPPRESS}), ("--repo-path", {"type": Path, "default": None, "help": argparse.SUPPRESS}), ("--verdict-out", {"type": Path, "default": None, "help": argparse.SUPPRESS}), ("--github-token-stdin", {"action": "store_true", "help": argparse.SUPPRESS})): parser.add_argument(flag, **kw)  # noqa: E701
     args, prev_handlers = parser.parse_args(argv), {}
     try:
