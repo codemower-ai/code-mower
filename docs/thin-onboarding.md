@@ -1,8 +1,8 @@
 # Thin 1-File Onboarding (<3 Minutes)
 
-In `v3.3.0`, Code Mower's standard onboarding is **zero-workflow** (`.code-mower/policy.yml` with the Hosted Cloud Gate) — zero copied workflows or `tools/*.py` mirrors. See [install.md](install.md) for CLI installation.
+In `v3.3.1`, Code Mower's standard onboarding is **zero-workflow** (`.code-mower/policy.yml` with the Hosted Cloud Gate) — zero copied workflows or `tools/*.py` mirrors. See [install.md](install.md) for CLI installation.
 
-> **v3.3.0 zero-workflow (recommended) vs legacy thin workflows:** As of `v3.0.0`, `code-mower init --preset <solo|team|regulated>` (with `--apply` after preview) emits `.code-mower/policy.yml` (and `docs/SECURITY.md` when absent, unless `--no-security-md` is passed) for [zero-workflow cloud onboarding](v2-zero-workflow-onboarding.md). The legacy `--thin`, `--legacy-v1`, and `--profile` flags were removed from `code-mower init`. For **self-hosted workers** on Mac Studio or Linux, prefer `code-mower worker` with the Hosted Cloud Gate (or see [self-hosted-mac-runner.md](self-hosted-mac-runner.md) for legacy runner setups).
+> **v3.3.1 zero-workflow (recommended) vs legacy thin workflows:** As of `v3.0.0`, `code-mower init --preset <solo|team|regulated>` (with `--apply` after preview) emits `.code-mower/policy.yml` (and `docs/SECURITY.md` when absent, unless `--no-security-md` is passed) for [zero-workflow cloud onboarding](v2-zero-workflow-onboarding.md). The legacy `--thin`, `--legacy-v1`, and `--profile` flags were removed from `code-mower init`. For **self-hosted workers** on Mac Studio or Linux, prefer `code-mower worker` with the Hosted Cloud Gate (or see [self-hosted-mac-runner.md](self-hosted-mac-runner.md) for legacy runner setups).
 
 ## v3 Zero-Workflow Setup (Recommended)
 

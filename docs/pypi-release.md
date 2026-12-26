@@ -68,7 +68,7 @@ package. Never rewrite a published tag to correct the wording.
    accepting capability and tenant-isolated acceptance probe recorded in #978
    comment `5770184083`. Any changed schema, version, digest, or accepting state
    reopens the gate. Bind the actual merge SHA and build the candidate once.
-   Complete #1545's soak, two independent installation or upgrade passes, and
+   Complete the release tracking issue's soak, two independent installation or upgrade passes, and
    exact-candidate audits before the owner release decision, tag, or
    publication. Re-run identity on that exact checkout; publish the retained
    pair with the same SHA and candidate workflow run ID.

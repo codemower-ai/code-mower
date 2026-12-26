@@ -1,21 +1,30 @@
 # Architecture
 
-Code Mower is a local-first Python CLI plus generated GitHub support files. It
-coordinates supervised AI builder and reviewer lanes, records bounded evidence,
-and can optionally upload sanitized metadata to CodeMower.com.
+Code Mower is a local-first Python CLI paired with a zero-workflow Hosted Cloud
+Gate (`github_app/`) and self-hosted audit worker daemons (`code-mower worker`).
+It coordinates supervised AI builder and cross-vendor reviewer lanes, enforces
+exact-HEAD merge gates from `.code-mower/policy.yml`, and can optionally upload
+sanitized metadata to CodeMower.com.
 
 ## Product Boundaries
 
 Code Mower owns:
 
-- participant and role selection;
-- operating briefs, work orders, local session leases, and recovery state;
-- builder provenance and delivery outcomes;
-- reviewer invocation, structured verdicts, and current-head validity;
-- calibration, lane-promotion evidence, and local reports;
-- generated GitHub labels, workflows, gates, and support wrappers;
-- guarded tracker operations; and
-- explicit context and cloud-data boundaries.
+- zero-workflow repository policy (`.code-mower/policy.yml`) and optional
+  threat-model context (`docs/SECURITY.md`);
+- participant and role selection, operating briefs, work orders, local session
+  leases, and recovery state;
+- strict single-vendor builder provenance (`CODE_MOWER_BUILDER:<vendor>`) and
+  author-exclusion enforcement;
+- self-hosted worker execution, structured verdicts bound to the exact PR head,
+  effort-tier routing, and fail-closed P2 convergence/graduation;
+- Hosted Cloud Gate reconciliation (`code-mower/gate`), PR stewarding
+  (CI-failure comments and behind-base branch updates), and opt-in squash
+  auto-merge;
+- fleet diagnostics (`doctor --fleet`), worker lifecycle (`worker service`,
+  `worker smoke`), and rolling upgrades (`upgrade --fleet`);
+- calibration, lane-promotion evidence, and local reports; and
+- explicit context, tracker, and cloud-data boundaries.
 
 Provider products still own their models, authentication, execution sandboxes,
 usage charges, and product-specific sessions. GitHub remains authoritative for
@@ -47,52 +56,52 @@ review or merge authority.
 
 ```mermaid
 flowchart LR
-  U["CLI / hosting agent"] --> S["Session and work order"]
-  S --> P["Participant/provider transports"]
-  P --> B["Builder: one branch writer"]
-  P --> R["Independent reviewers"]
-  C["Optional context provider"] --> S
-  B --> G["GitHub pull request"]
-  R --> G
-  G --> M["Gate and repository merge policy"]
-  S --> L["Local Board, calibration, reports"]
-  L --> X{"Explicit cloud upload?"}
-  X -->|No| K["Keep local"]
-  X -->|Yes| H["CodeMower.com metadata"]
+  Dev["Developer / Builder Agent\n(preflight + CODE_MOWER_BUILDER)"] -->|PR push| GH["GitHub Repository\n(.code-mower/policy.yml + docs/SECURITY.md)"]
+  GH -->|Signed webhooks + 60s poll| Gate["Hosted Cloud Gate (Railway)\ngithub_app/reconciler.py + SQLite"]
+  Gate -->|Publish code-mower/gate\n& PR steward comments| GH
+  Gate -->|Queue lease + short-lived\nread-only clone token| Worker["Self-Hosted Audit Worker\n(macOS gui/uid or Linux)"]
+  Worker -->|Isolated CLI audit\nCodex / Claude / Antigravity| Adapters["Provider Adapters\n(effort tiers + threat model)"]
+  Adapters -->|Signed /audit-verdicts| Gate
+  Dev -->|Day-2 Ops| Fleet["CLI: doctor --fleet\nupgrade --fleet / worker smoke"]
+  Fleet -->|SSH / launchd or systemd| Worker
+  Fleet -->|/livez & /readyz| Gate
+  Dev --> Local["Local Board, Calibration & Reports"]
+  Local -->|Explicit opt-in upload| Cloud["CodeMower.com Metadata"]
 ```
 
-`code-mower session start` creates the operating state and lease. It does not
-act as a universal process launcher. The host invokes a maintained local or
-hosted transport where one exists and otherwise records an explicit handoff.
+In `v3.3.x`, repositories need only `.code-mower/policy.yml` (and optional
+`docs/SECURITY.md`) — zero copied GitHub Actions audit workflows. The Hosted
+Cloud Gate reads policy from the default branch with versioned SQLite caching,
+filters verified self-echo webhooks, dispatches independent peer lanes to the
+self-hosted worker pool (strictly excluding the PR's builder vendor), and
+publishes the authoritative `code-mower/gate` commit status on the exact head
+SHA.
 
 ## Package Layout
 
 ```text
 src/code_mower/
-  cli.py                         top-level command routing
-  init.py, next_steps.py         setup and first-run guidance
-  session.py                     participant brief and orchestrator lease
-  context_session.py             protected guided context state
-  context_guided.py              prepare/deliver/attach/feedback workflow
-  context_*.py                   connection, packet, delivery, and review contracts
-  doctor.py                      thin doctor CLI adapter
-  doctor_checks/                 runtime, provider, GitHub, tracker, cloud checks
-  participants.py               participant identity and role mapping
-  provider_registry.py           reviewer lane metadata and posture
-  providers/                     shared provider metadata helpers
-  provider_runners/              checkout, process, verdict, and GitHub primitives
-  lane_configs/                  provider-specific lane declarations
-  *_audit_pr.py                  provider-specific audit adapters
-  work_orders.py                 planning and implementation contracts
-  builder_runs.py                source-free builder provenance
-  calibration/                   corpus, evidence, policy, metrics, reports
-  tracker_*.py, jira_*.py        work-item contracts and guarded Jira operations
-  cloud.py, cloud_client/        export, upload, setup, and metadata operations
-  package_*.py, migration_*.py   generated package and rehearsal support
-  templates/                     authored config, workflows, prompts, wrappers
-tests/                           behavior, privacy, and release-hygiene tests
-scripts/                         smoke, privacy, fresh-clone, and Python helpers
-docs/                            current guides and historical release records
+  cli.py                         top-level 12-command core CLI & lazy --help-all
+  onboarding_v2.py, policy_spec.py  zero-workflow init & .code-mower/policy.yml schema
+  preflight.py                   local advisory cross-vendor preflight (180s / 900s)
+  github_app/                    Hosted Cloud Gate (webhook, reconciler, steward,
+                                 coordination, worker_api, client, state_store)
+  worker.py, worker_service.py   self-hosted audit worker daemon, LaunchAgent &
+                                 macOS gui/<uid> SSH smoke probing
+  worker_drain.py, worker_upgrade.py  durable drain/resume & rolling worker updates
+  doctor.py, doctor_fleet.py     local & fleet consistency checks (--worker-host)
+  fleet_web_metadata.py          web release-facts drift verification
+  upgrade.py, upgrade_fleet.py   repo migration & unified fleet upgrade orchestration
+  self_update.py                 pipx/uv self-update with PEP 691 propagation retry
+  effort_tier.py, threat_model.py  path-scoped effort routing & docs/SECURITY.md injection
+  p2_cap.py, p2_graduation.py, p2_gate_bridge.py  preset-aware P2 convergence & issue logging
+  provider_runners/, *_audit_pr.py  isolated checkouts & Codex/Claude/Antigravity/Devin adapters
+  session.py, work_orders.py, board.py  local session leases, work orders & Board UI
+  context_*.py, tracker_*.py     protected context packets & guarded GitHub/Jira trackers
+  calibration/, cloud.py         calibration reports & opt-in sanitized cloud exports
+tests/                           unit, GitHub App, privacy, and release-hygiene tests
+scripts/                         CI scope classifier, parallel test runner, privacy & release tools
+docs/                            canonical guides, supporting docs & frozen release records
 ```
 
 Shared provider-runner modules implement stable mechanics such as isolated PR
@@ -168,20 +177,18 @@ upload. See [Cloud Data Contract](cloud-data-contract.md).
 
 ```mermaid
 flowchart TD
-  A["Install pinned package"] --> B["Preview init --preset team"]
-  B --> C["Generate reviewable setup"]
-  C --> D["doctor --adoption"]
-  D --> E["Open setup PR"]
-  E --> F["Run manual Codex and Claude audits"]
-  F --> G["Inspect lane status and local reports"]
-  G --> H{"Add automation?"}
-  H -->|No| I["Continue manual supervised pilot"]
-  H -->|Yes| J["Configure dispatch, gate, and runner"]
+  A["Install pinned package\n(code-mower==3.3.1)"] --> B["code-mower init --preset team --apply"]
+  B --> C["Commit .code-mower/policy.yml\n& docs/SECURITY.md"]
+  C --> D["code-mower app create\n(1-click GitHub App + Railway)"]
+  D --> E["code-mower worker pair --apply\n(macOS or Linux daemon)"]
+  E --> F["code-mower smoke & doctor --fleet"]
+  F --> G["Open PR with CODE_MOWER_BUILDER:<vendor>"]
+  G --> H["Cloud Gate dispatches cross-vendor peer audits\n& publishes code-mower/gate"]
 ```
 
-Automation credentials and auto-merge configuration follow the first manual
-audit. Optional Coworker context, additional participants, Jira, and cloud
-sharing are independent additions.
+Optional Coworker context, additional participants (such as Antigravity on
+private repositories), Jira, and CodeMower.com cloud sharing are independent
+additions.
 
 ## Release Validation
 
