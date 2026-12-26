@@ -301,6 +301,16 @@ class FleetHeartbeatTests(unittest.TestCase):
             self.assertEqual(pl["EnvironmentVariables"]["CODE_MOWER_FLEET_WORKER_HOST"], "worker-a.local")
             with self.assertRaises(runners.RunnerError):
                 fleet_heartbeat.render_launchd_plist(program=["/usr/local/bin/code-mower"], env={"CODE_MOWER_FLEET_WORKER_HOST": "-bad-host"}, home=Path(tmp))
+            # Concurrent fleet.json worker_host edit during doctor run does not attribute doctor results to the new host.
+            race_cfg, race_state, seen_wh = Path(tmp) / "race.json", Path(tmp) / "race-hb.json", []
+            race_cfg.write_text(json.dumps({"repos": ["owner/repo"], "worker_host": "worker-a.local"}), encoding="utf-8")
+            def _mutating_doc(**kw):
+                seen_wh.append(kw.get("worker_host"))
+                race_cfg.write_text(json.dumps({"repos": ["owner/repo"], "worker_host": "worker-b.local"}), encoding="utf-8")
+                return _doc(DoctorCheck("fleet.worker_online", STATUS_FAIL, "down"))
+            fleet_heartbeat.run_fleet_heartbeat(state_file=race_state, fleet_config=race_cfg, skip_smoke=True, fleet_doctor_fn=_mutating_doc, now_fn=lambda: T0, env={})
+            race_b = fleet_heartbeat.run_fleet_heartbeat(state_file=race_state, fleet_config=race_cfg, skip_smoke=True, fleet_doctor_fn=ok_b, now_fn=lambda: T0 + timedelta(hours=1), env={})
+            self.assertEqual((seen_wh, race_b["transition"], race_b["should_notify"]), (["worker-a.local"], "initial_ok", False))
 
 
 if __name__ == "__main__":

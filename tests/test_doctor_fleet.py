@@ -1389,7 +1389,7 @@ class DoctorFleetTests(unittest.TestCase):
             self.assertEqual((seen_hosts[-1], cm_cfg["fleet.runners"].status, cm_cfg["fleet.runners"].message, cm_cfg["fleet.worker_online"].status, cm_cfg["fleet.worker_version"].status, cm_cfg["fleet.worker_smoke"].status), ("mac-mini.local", STATUS_SKIP, "skipped (no legacy --runners-host configured)", STATUS_PASS, STATUS_PASS, STATUS_PASS))
 
             # Precedence: CLI --worker-host > CODE_MOWER_FLEET_WORKER_HOST > fleet.json worker_host > legacy runners_host; --skip-worker skips even with fleet.json worker_host.
-            base_zero = lambda h, **ov: {**{"schema_version": doctor_fleet.runners.SCHEMA_VERSION, "action": "status", "ok": True, "healthy": True, "host": h, "venv_version": "3.3.0", "runner_count": 0, "runners": [], "session_create_plists": [], "issues": []}, **ov}  # noqa: E731
+            base_zero = lambda h, **ov: {**{"schema_version": doctor_fleet.runners.SCHEMA_VERSION, "action": "status", "ok": True, "healthy": True, "strict_discovery": True, "host": h, "venv_version": "3.3.0", "runner_count": 0, "runners": [], "session_create_plists": [], "issues": []}, **ov}  # noqa: E731
             doctor_fleet.run_fleet_doctor(fleet_repos=[], fleet_config=cfg_wh_path, cloud_gate_url="", target_version="3.3.0", skip_smoke=True, gh_api=stub_gh, rules_check_fn=_OK_RULES, worker_status_fn=ok_ws, env={"CODE_MOWER_FLEET_WORKER_HOST": "env-worker.local", "CODE_MOWER_FLEET_RUNNERS_HOST": "legacy.local"}, runner_status_fn=lambda h, _v, _t: base_zero(h), home=home)
             self.assertEqual(seen_hosts[-1], "env-worker.local")
             doctor_fleet.run_fleet_doctor(fleet_repos=[], fleet_config=cfg_wh_path, worker_host="cli-worker.local", cloud_gate_url="", target_version="3.3.0", skip_smoke=True, gh_api=stub_gh, rules_check_fn=_OK_RULES, worker_status_fn=ok_ws, env={"CODE_MOWER_FLEET_WORKER_HOST": "env-worker.local"}, home=home)
@@ -1433,6 +1433,8 @@ class DoctorFleetTests(unittest.TestCase):
                 lambda h: {k: v for k, v in base_zero(h).items() if k != "issues"},
                 lambda h: {k: v for k, v in base_zero(h).items() if k != "session_create_plists"},
                 lambda h: {k: v for k, v in base_zero(h).items() if k != "healthy"},
+                lambda h: {k: v for k, v in base_zero(h).items() if k != "strict_discovery"},
+                lambda h: base_zero(h, strict_discovery=False),
                 lambda h: base_zero(h, session_create_plists="bad"),
                 lambda h: base_zero(h, session_create_plists=["/a.plist"]),
                 lambda h: base_zero(h, healthy=True, issues=["runner venv version (3.3.0) differs from CLI version (3.2.0)"]),

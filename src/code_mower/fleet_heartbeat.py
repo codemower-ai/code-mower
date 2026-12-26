@@ -309,22 +309,22 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
     if runners_host is not None and runners_host.strip() and runners_host.strip() != "local": runners.validate_host(runners_host.strip())  # noqa: E701
     issue_target = parse_github_issue(github_issue) if (github_issue is not None and github_issue.strip()) else None
     if offline and apply and not dry_run and issue_target is not None: raise ValueError("--offline cannot be combined with --github-issue --apply")  # noqa: E701
-    eff_env = os.environ if env is None else env
+    eff_env = dict(os.environ if env is None else env)
     resolved_state = default_state_path(state_file=state_file, env=eff_env, home=home)
     load_heartbeat_state(resolved_state)
-    doctor_report = (doctor_fleet.run_fleet_doctor if fleet_doctor_fn is None else fleet_doctor_fn)(fleet_repos=fleet_repos, fleet_config=fleet_config, runners_host=runners_host, cloud_gate_url=cloud_gate_url, target_version=target_version, offline=offline, skip_smoke=eff_skip_smoke, timeout=timeout, env=eff_env, home=home, cwd=cwd)
     cfg, _ = doctor_fleet._load_fleet_config(fleet_config=fleet_config, env=eff_env, home=home)
-    cfg_host = cfg.get("runners_host") if isinstance(cfg.get("runners_host"), str) else ""
     cfg_gate = cfg.get("cloud_gate_url") if isinstance(cfg.get("cloud_gate_url"), str) else ""
-    eff_runners = runners_host.strip() if (runners_host is not None and runners_host.strip()) else (str(eff_env.get("CODE_MOWER_FLEET_RUNNERS_HOST") or cfg_host).strip() or None)
-    cfg_wh = doctor_fleet._configured_worker_host(env=eff_env, cfg=cfg)
+    norm_runners_arg = (runners_host.strip() or None) if runners_host is not None else None
+    eff_runners, eff_worker_host, explicit_wh = doctor_fleet._resolve_fleet_hosts(worker_host=None, runners_host=norm_runners_arg, env=eff_env, cfg=cfg)
+    explicit_worker_host = eff_worker_host if explicit_wh else None
+    doctor_report = (doctor_fleet.run_fleet_doctor if fleet_doctor_fn is None else fleet_doctor_fn)(fleet_repos=fleet_repos, fleet_config=fleet_config, runners_host=eff_runners, worker_host=explicit_worker_host, cloud_gate_url=cloud_gate_url, target_version=target_version, offline=offline, skip_smoke=eff_skip_smoke, timeout=timeout, env=eff_env, home=home, cwd=cwd)
     raw_gate = cloud_gate_url.strip() if (cloud_gate_url is not None and cloud_gate_url.strip()) else str(eff_env.get("CODE_MOWER_CLOUD_GATE_URL") or cfg_gate).strip()
     eff_gate = ""
     if raw_gate:
         with suppress(ValueError): eff_gate = doctor_fleet._validate_cloud_gate_url(raw_gate)  # noqa: E701
     doc_checks_seq = doctor_report.checks if isinstance(doctor_report, doctor_fleet.FleetReport) else (doctor_report.get("checks") if isinstance(doctor_report, Mapping) else ())
     zero_legacy_runners = isinstance(doc_checks_seq, Sequence) and not isinstance(doc_checks_seq, (str, bytes)) and any(_is_zero_legacy_runners_check(it) for it in doc_checks_seq)
-    skip_legacy_smoke = zero_legacy_runners or (eff_runners is None and cfg_wh is not None)
+    skip_legacy_smoke = zero_legacy_runners or (eff_runners is None and explicit_wh)
     if not eff_skip_smoke and providers is not None and skip_legacy_smoke:
         raise ValueError("--providers requires active legacy self-hosted runners (not supported with worker-only or zero-runner configurations)")
     smoke_report: Mapping[str, Any] | None = None
@@ -336,7 +336,7 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
     raw_repos = doctor_report.repos if isinstance(doctor_report, doctor_fleet.FleetReport) else (doctor_report.get("repos") if isinstance(doctor_report, Mapping) else ())
     obs_provs = sorted({_sanitize_id(str(it.get("provider") or "").lower()) for it in (smoke_report.get("checks") or ()) if isinstance(it, Mapping) and str(it.get("provider") or "").strip()}) if (smoke_report is not None and isinstance(smoke_report.get("checks"), Sequence) and not isinstance(smoke_report.get("checks"), (str, bytes))) else []
     gh_host = runners.validate_host(str(eff_env.get("GH_HOST") or "github.com").strip() or "github.com").lower()
-    wh_scope = cfg_wh or ""
+    wh_scope = explicit_worker_host or ""
     cur_scope = {"repos": sorted({str(r).strip().lower() for r in (raw_repos or ()) if isinstance(r, str) and r.strip()}), "runners_host": _norm_host(eff_runners), "worker_host": wh_scope, "cloud_gate_url": eff_gate, "gh_host": gh_host, "offline": bool(offline), "skip_smoke": eff_skip_smoke, "smoke_providers": obs_provs}
     res_parts = [cur_scope["repos"], cur_scope["runners_host"], cur_scope["cloud_gate_url"], gh_host, *([wh_scope] if wh_scope else [])]
     res_key = hashlib.sha256(json.dumps(res_parts, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]

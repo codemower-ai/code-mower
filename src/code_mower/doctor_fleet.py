@@ -1610,6 +1610,7 @@ def _probe_runners(runners_host: str | None, *, target_ver: str, timeout: float,
             raw_action == "status"
             and raw_host == host
             and raw_schema == runners.SCHEMA_VERSION
+            and payload.get("strict_discovery") is True
             and isinstance(raw_issues, list)
             and isinstance(raw_sc, list)
             and not raw_sc
