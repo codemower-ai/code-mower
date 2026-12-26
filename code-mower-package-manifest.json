@@ -1929,6 +1929,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/github_app/debounce.py",
+      "target": "src/code_mower/github_app/debounce.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/github_app/dispatcher.py",
       "target": "src/code_mower/github_app/dispatcher.py"
     },

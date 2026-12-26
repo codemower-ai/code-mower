@@ -64,10 +64,13 @@ from .coordination import (
     ReconciliationCheckpoint as ReconciliationCheckpoint,
     _LatchSlot as _LatchSlot,
 )
+from .debounce import CommitShaWebhookDebouncer, validate_webhook_debounce_seconds
 from .dispatcher import (
     DispatchReceipt,
+    HttpCallbackTaskDispatcher,
     IdempotentAuditDispatcher,
     InlineTaskDispatcher,
+    QueuedTaskDispatcher,
     ReconciliationTask,
     TaskDispatcher,
     TaskDispatchError,
@@ -2096,6 +2099,9 @@ class Reconciler:
         state_store: GateStateStore | None = None,
         policy_auto_read_ttl_seconds: float = DEFAULT_POLICY_AUTO_READ_TTL_SECONDS,
         dry_run: bool = False,
+        webhook_debounce_seconds: float = 0.0,
+        webhook_debounce_clock: Callable[[], float] | None = None,
+        webhook_debounce_timer_factory: Callable[[float, Callable[[], None]], Any] | None = None,
     ) -> None:
         if audit_dispatcher is not None and not isinstance(audit_dispatcher, IdempotentAuditDispatcher):
             raise TypeError("audit_dispatcher must be an IdempotentAuditDispatcher")
@@ -2181,6 +2187,15 @@ class Reconciler:
         self._dispatcher: TaskDispatcher = (
             InlineTaskDispatcher(self.execute_task) if (self._dry_run or dispatcher is None) else dispatcher
         )
+        validated_debounce = validate_webhook_debounce_seconds(webhook_debounce_seconds)
+        if validated_debounce > 0.0 and isinstance(self._dispatcher, HttpCallbackTaskDispatcher):
+            raise ValueError("webhook_debounce_seconds cannot be used with blocking HttpCallbackTaskDispatcher")
+        self._webhook_debouncer: CommitShaWebhookDebouncer | None = CommitShaWebhookDebouncer(
+            self._dispatch_debounced_task, debounce_seconds=validated_debounce, forget_delivery=self._deduplicator.forget,
+            on_dispatch_error=self._on_debounced_dispatch_error,
+            can_buffer=lambda n: (not isinstance(self._dispatcher, QueuedTaskDispatcher)) or (self._dispatcher.pending_count + n < self._dispatcher._max_queue_size),
+            clock=webhook_debounce_clock, timer_factory=webhook_debounce_timer_factory,
+        ) if validated_debounce > 0.0 else None
         self._head_locks_guard = threading.Lock()
         self._head_locks: dict[tuple[str, str], _RefCountedLock] = {}
         self._repo_inventory_locks_guard = threading.Lock()
@@ -2570,6 +2585,56 @@ class Reconciler:
         return self._dispatcher
 
     @property
+    def webhook_debounce_seconds(self) -> float:
+        return 0.0 if self._webhook_debouncer is None else self._webhook_debouncer.debounce_seconds
+
+    def close(self, *, flush_debounce: bool = True, timeout: float = 5.0) -> int:
+        return 0 if self._webhook_debouncer is None else self._webhook_debouncer.close(flush=flush_debounce, timeout=timeout)
+
+    def forget_delivery(self, delivery_id: str) -> None:
+        if self._webhook_debouncer is not None:
+            self._webhook_debouncer.forget_delivery(delivery_id)
+        else:
+            self._deduplicator.forget(delivery_id)
+
+    def clear_coalesced_deliveries(self, delivery_id: str | None) -> None:
+        if self._webhook_debouncer is not None:
+            self._webhook_debouncer.ack_delivery(delivery_id)
+
+    def _on_debounced_dispatch_error(self, task: ReconciliationTask, _dids: tuple[str, ...], exc: BaseException) -> None:
+        self.invalidate_poll_freshness(task.repo, task.pr_number)
+        logging.getLogger(__name__).warning("debounced webhook dispatch failed for %s: %s", task.repo, type(exc).__name__)
+
+    def _dispatch_debounced_task(self, task: ReconciliationTask) -> DispatchReceipt:
+        tp = self._client.token_provider
+        mapped_iid = tp.mapped_installation_id(task.repo)
+        effective_iid = task.installation_id if task.installation_id is not None else tp.config.installation_id
+        if not self._client.allowlist.contains(task.repo) or tp.is_halted_for(repo=task.repo, installation_id=effective_iid) or (mapped_iid is not None and effective_iid is not None and mapped_iid != effective_iid):
+            raise TaskDispatchError(f"reconciler halted or stale installation binding for {task.repo}")
+        receipt = self._dispatcher.dispatch(task)
+        if not receipt.accepted:
+            return receipt
+        if receipt.mode == "inline" and isinstance(receipt.result, list):
+            items = [item for item in receipt.result if isinstance(item, PrReconcileResult)]
+            if any(item.status == "halted" for item in items) and task.delivery_id:
+                self.forget_delivery(task.delivery_id)
+            elif (inc := next((item for item in items if item.status in {"error", "head_moving"}), None)) is not None:
+                detail = f" ({inc.error})" if inc.error else ""
+                raise TaskDispatchError(f"inline webhook reconciliation incomplete: status={inc.status}{detail}")
+        return receipt
+
+    def _flush_debounced_for_lifecycle_event(self, task: ReconciliationTask) -> None:
+        if self._webhook_debouncer is None:
+            return
+        shas = [s for s in (task.head_sha, task.previous_head_sha) if s]
+        if not shas and task.pr_number is not None:
+            with self._checkpoint_lock:
+                if known := self._checkpoint.pr_heads.get(f"{task.repo}#{task.pr_number}"):
+                    shas.append(known)
+        for sha in dict.fromkeys(shas):
+            self._webhook_debouncer.flush_key(task.repo, sha)
+
+    @property
     def audit_dispatcher(self) -> IdempotentAuditDispatcher | None:
         return self._audit_dispatcher
 
@@ -2757,6 +2822,8 @@ class Reconciler:
                     installation_id=event.installation_id,
                 )
                 if diagnostic is not None:
+                    if self._webhook_debouncer is not None:
+                        self._webhook_debouncer.discard_where(lambda r, _s: tp.is_halted_for(repo=r) or not self._client.allowlist.contains(r))
                     return WebhookHandleResult(
                         status="halted",
                         delivery_id=event.delivery_id,
@@ -2815,6 +2882,8 @@ class Reconciler:
             except BaseException:
                 self._deduplicator.forget(event.delivery_id)
                 raise
+            if invalidated and self._webhook_debouncer is not None:
+                self._webhook_debouncer.flush_repo(event.repo_full_name)
             return WebhookHandleResult(status="policy_invalidated" if invalidated else "ignored_non_policy_push", delivery_id=event.delivery_id, event_type=event.event_type, repo=event.repo_full_name)
 
         # 5. Suppress verified self-echo webhooks and non-terminal CI lifecycle events.
@@ -2867,6 +2936,14 @@ class Reconciler:
             action=event.action, previous_head_sha=event.previous_head_sha, base_ref_changed=bool(event.previous_base_ref), label_name=event.label_name,
             now=self._clock(),
         )
+        if self._webhook_debouncer is not None and self._webhook_debouncer.is_debounceable(task, event.event_type):
+            sub = self._webhook_debouncer.submit(task, event_name=event.event_type)
+            owner_act = self._client.token_provider.owner_action_for(repo=event.repo_full_name, installation_id=event.installation_id)
+            if sub.debounced:
+                return WebhookHandleResult(status="debounced", delivery_id=event.delivery_id, event_type=event.event_type, repo=event.repo_full_name, pr_number=event.pr_number, dispatch_receipt=DispatchReceipt(True, "debounced", task.task_id), owner_action=owner_act)
+            receipt = sub.receipt
+            halted_item = next((i for i in (receipt.result if receipt and receipt.mode == "inline" and isinstance(receipt.result, list) else ()) if isinstance(i, PrReconcileResult) and i.status == "halted"), None)
+            return WebhookHandleResult(status="halted" if halted_item else "dispatched", delivery_id=event.delivery_id, event_type=event.event_type, repo=event.repo_full_name, pr_number=event.pr_number, dispatch_receipt=receipt, owner_action=(halted_item.owner_action or owner_act) if halted_item else owner_act)
         try:
             receipt = self._dispatcher.dispatch(task)
             if not receipt.accepted:
@@ -2878,6 +2955,8 @@ class Reconciler:
             self._deduplicator.forget(event.delivery_id)
             self.invalidate_poll_freshness(event.repo_full_name, event.pr_number)
             raise
+        if self._webhook_debouncer is not None:
+            self._flush_debounced_for_lifecycle_event(task)
 
         # Surface incomplete or halted inline reconciliations instead of swallowing them
         # as HTTP 200 "dispatched" with the delivery permanently deduplicated.

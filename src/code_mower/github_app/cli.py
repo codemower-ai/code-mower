@@ -48,6 +48,7 @@ from .auth import (
     RepositoryNotAllowedError,
 )
 from .client import GitHubAPIError, GitHubAppClient, RateLimitExceededError
+from .debounce import DEFAULT_WEBHOOK_DEBOUNCE_SECONDS, resolve_webhook_debounce_seconds
 from .dispatcher import HttpCallbackTaskDispatcher, QueuedTaskDispatcher, ReconciliationTask, TaskDispatcher, TaskDispatchError
 from .profiles import (
     DB_FREE_POST_BOUNDED_STATUS_ADDENDUM,
@@ -120,6 +121,7 @@ ENV_TRUSTED_AUDIT_CREATORS = "CODE_MOWER_GITHUB_APP_TRUSTED_AUDIT_CREATORS"
 ENV_OWNER_LOGINS = "CODE_MOWER_GITHUB_APP_OWNER_LOGINS"
 ENV_PR_BUDGET_MAX_LOC = "CODE_MOWER_PR_BUDGET_MAX_LOC"
 ENV_PR_BUDGET_MAX_FILES = "CODE_MOWER_PR_BUDGET_MAX_FILES"
+ENV_WEBHOOK_DEBOUNCE_SECONDS = "CODE_MOWER_WEBHOOK_DEBOUNCE_SECONDS"
 
 
 def resolve_pr_budget_thresholds(
@@ -1529,6 +1531,7 @@ def create_webhook_http_server(
                     )
                     body["auto_merge_enabled"] = getattr(reconciler.client, "allow_auto_merge", False) is True
                     body["worker_api_enabled"] = worker_api_enabled
+                    body["webhook_debounce_seconds"] = reconciler.webhook_debounce_seconds
                 if self.path == "/readyz" and state_store is not None:
                     try:
                         body["worker_pool"] = worker_api.build_readyz_worker_pool(state_store)
@@ -1644,7 +1647,7 @@ def create_webhook_http_server(
 
             if result.status == "halted":
                 status_code = 503
-            elif result.dispatch_receipt is not None and result.dispatch_receipt.mode == "queued":
+            elif result.status == "debounced" or (result.dispatch_receipt is not None and result.dispatch_receipt.mode in {"queued", "debounced"}):
                 status_code = 202
             else:
                 status_code = 200
@@ -1851,6 +1854,11 @@ def build_parser(*, default_profile: str = "shadow") -> argparse.ArgumentParser:
         default=None,
         help=f"GitHub webhook HMAC secret (env: {ENV_WEBHOOK_SIGNING_KEY}).",
     )
+    serve_parser.add_argument(
+        "--webhook-debounce-seconds",
+        default=None,
+        help=f"Trailing-edge CI webhook debounce window in [0, 10]s (env: {ENV_WEBHOOK_DEBOUNCE_SECONDS}, default: {DEFAULT_WEBHOOK_DEBOUNCE_SECONDS:g}).",
+    )
 
     profile_parser = subparsers.add_parser(
         "profile-check",
@@ -1976,6 +1984,12 @@ def _build_reconciler_from_args(
         gate_override_label = source[ENV_GATE_OVERRIDE_LABEL].strip()
     else:
         gate_override_label = DEFAULT_GATE_OVERRIDE_LABEL
+    cli_debounce = getattr(args, "webhook_debounce_seconds", None)
+    webhook_debounce_seconds = (
+        resolve_webhook_debounce_seconds(cli_debounce, default=DEFAULT_WEBHOOK_DEBOUNCE_SECONDS, allow_blank_default=False)
+        if async_webhooks and cli_debounce is not None
+        else (resolve_webhook_debounce_seconds(source.get(ENV_WEBHOOK_DEBOUNCE_SECONDS), default=DEFAULT_WEBHOOK_DEBOUNCE_SECONDS) if async_webhooks and dispatcher is None else 0.0)
+    )
     reconciler = Reconciler(
         client,
         webhook_secret=webhook_secret,
@@ -1989,11 +2003,14 @@ def _build_reconciler_from_args(
         shadow_status_context=shadow_status_context,
         gate_override_label=gate_override_label,
         state_store=state_store,
+        webhook_debounce_seconds=webhook_debounce_seconds,
     )
     if async_webhooks and dispatcher is None:
         def _on_res(task: ReconciliationTask, result: Any) -> None:
             if _is_queued_result_incomplete(result):
                 reconciler.invalidate_poll_freshness(task.repo, task.pr_number)
+            else:
+                reconciler.clear_coalesced_deliveries(task.delivery_id)
             _log_webhook_task_results(task, result)
 
         def _on_err(task: ReconciliationTask, exc: Exception) -> None:
@@ -2005,7 +2022,7 @@ def _build_reconciler_from_args(
             inline_sources=("poll",),
             on_result=_on_res,
             on_error=_on_err,
-            forget_delivery=reconciler.deduplicator.forget,
+            forget_delivery=reconciler.forget_delivery,
             is_result_incomplete=_is_queued_result_incomplete,
         )
     return reconciler
@@ -2201,8 +2218,10 @@ def main(
                 **server_kwargs,
             )
         except (OSError, ValueError) as exc:
-            if reconciler is None and isinstance(active_reconciler.dispatcher, QueuedTaskDispatcher):
-                active_reconciler.dispatcher.close(timeout=1.0)
+            if reconciler is None:
+                active_reconciler.close(flush_debounce=False)
+                if isinstance(active_reconciler.dispatcher, QueuedTaskDispatcher):
+                    active_reconciler.dispatcher.close(timeout=1.0)
             if state_store is not None:
                 state_store.close()
             print(
@@ -2275,6 +2294,7 @@ def main(
             stop_event.set()
             _cleanup_healthcheck_state(healthcheck_state_path, pid=os.getpid())
             server.server_close()
+            active_reconciler.close(flush_debounce=True)
             if isinstance(active_reconciler.dispatcher, QueuedTaskDispatcher):
                 active_reconciler.dispatcher.close(timeout=5.0, drain=True)
             if state_store is not None:
