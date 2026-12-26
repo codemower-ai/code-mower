@@ -9499,6 +9499,151 @@ class CliServerAndPackagingTests(unittest.TestCase):
             server.set_checks("acme/widget", SHA_A, [{"name": "build", "status": "completed", "conclusion": "success"}, *newer_passing, bad_chk])
             self.assertEqual(rec_bad.reconcile_pr("acme/widget", 881).verdict.reasons, ("ci_failed",))
 
+    def test_webhook_suppresses_self_echo_status_and_non_terminal_ci_events(self) -> None:
+        server = FakeGitHubServer(profile_name="active", allow_actions_read=False)
+        server.set_pr("acme/widget", 901, head_sha=SHA_A, labels=("builder:codex",))
+        server.set_checks("acme/widget", SHA_A, [{"name": "ci/build", "status": "completed", "conclusion": "success"}])
+        server.add_audit_status("acme/widget", SHA_A, lane="claude", creator="trusted-auditor[bot]")
+
+        api_calls: list[str] = []
+
+        def counting_api_transport(method: str, url: str, headers: Any, body: Any, timeout: float) -> RawHttpResponse:
+            api_calls.append(f"{method} {url}")
+            return server.api_transport(method, url, headers, body, timeout)
+
+        def counting_auth_transport(method: str, url: str, headers: Any, body: Any, timeout: float) -> RawHttpResponse:
+            api_calls.append(f"AUTH {method} {url}")
+            return server.auth_transport(method, url, headers, body, timeout)
+
+        cfg = _make_config(
+            profile_name="active",
+            repos=("acme/widget",),
+            allow_actions_read=False,
+            app_slug="code-mower-app",
+        )
+        prov = InstallationTokenProvider(cfg, transport=counting_auth_transport, signer=_dummy_signer, clock=server.clock)
+        cli = GitHubAppClient(prov, transport=counting_api_transport, clock=server.clock, sleep=server.clock.sleep)
+        rec = Reconciler(
+            cli,
+            webhook_secret=WEBHOOK_HMAC_FIXTURE,
+            clock=server.clock,
+            trusted_audit_creators=("trusted-auditor[bot]",),
+        )
+
+        def signed_headers(body: bytes, *, delivery_id: str, event_type: str) -> dict[str, str]:
+            return {
+                "X-Hub-Signature-256": compute_webhook_signature(body, WEBHOOK_HMAC_FIXTURE),
+                "X-GitHub-Delivery": delivery_id,
+                "X-GitHub-Event": event_type,
+            }
+
+        # Verify bounded metadata extraction for status and check_run webhooks.
+        raw_status = json.dumps({"sha": SHA_A, "context": "code-mower/gate", "sender": {"login": "code-mower-app[bot]"}, "repository": {"id": 101, "full_name": "acme/widget"}}).encode()
+        ev_status = parse_webhook_event(signed_headers(raw_status, delivery_id="meta-st", event_type="status"), raw_status, secret=WEBHOOK_HMAC_FIXTURE)
+        self.assertEqual((ev_status.status_context, ev_status.check_run_name, ev_status.check_run_status, ev_status.check_run_app_slug), ("code-mower/gate", "", "", ""))
+        self.assertEqual(ev_status.to_dict()["status_context"], "code-mower/gate")
+
+        raw_cr = json.dumps({"action": "created", "repository": {"id": 101, "full_name": "acme/widget"}, "check_run": {"head_sha": SHA_A, "name": "code-mower/audit/codex", "status": "IN_PROGRESS", "app": {"slug": "Code-Mower-App"}}}).encode()
+        ev_cr = parse_webhook_event(signed_headers(raw_cr, delivery_id="meta-cr", event_type="check_run"), raw_cr, secret=WEBHOOK_HMAC_FIXTURE)
+        self.assertEqual((ev_cr.status_context, ev_cr.check_run_name, ev_cr.check_run_status, ev_cr.check_run_app_slug), ("", "code-mower/audit/codex", "in_progress", "code-mower-app"))
+        self.assertEqual((ev_cr.to_dict()["check_run_name"], ev_cr.to_dict()["check_run_status"], ev_cr.to_dict()["check_run_app_slug"]), ("code-mower/audit/codex", "in_progress", "code-mower-app"))
+
+        raw_bad = json.dumps({"action": "created", "repository": {"id": 101, "full_name": "acme/widget"}, "check_run": {"head_sha": SHA_A, "name": "x" * 257, "status": "bad\nstatus", "app": {"slug": "y" * 65}}}).encode()
+        ev_bad = parse_webhook_event(signed_headers(raw_bad, delivery_id="meta-bad", event_type="check_run"), raw_bad, secret=WEBHOOK_HMAC_FIXTURE)
+        self.assertEqual((ev_bad.check_run_name, ev_bad.check_run_status, ev_bad.check_run_app_slug), ("", "", ""))
+
+        def send(delivery_id: str, event_type: str, payload: dict[str, Any]) -> Any:
+            raw = json.dumps({"repository": {"id": 101, "full_name": "acme/widget"}, **payload}).encode("utf-8")
+            return rec.handle_webhook(signed_headers(raw, delivery_id=delivery_id, event_type=event_type), raw)
+
+        # 1. Verified self-echo gate statuses & own-app completed audit check_run created -> ignored_self_echo (0 calls).
+        for idx, ctx in enumerate(("code-mower/gate", "CODE-MOWER/GATE", "code-mower/gate-shadow"), start=1):
+            res = send(f"d-echo-{idx}", "status", {"sha": SHA_A, "context": ctx, "state": "pending", "sender": {"login": "Code-Mower-App[bot]"}})
+            self.assertEqual(res.status, "ignored_self_echo")
+        res_own_cr = send(
+            "d-echo-cr",
+            "check_run",
+            {"action": "created", "check_run": {"head_sha": SHA_A, "name": "code-mower/audit/codex", "status": "completed", "app": {"slug": "code-mower-app"}}},
+        )
+        self.assertEqual(res_own_cr.status, "ignored_self_echo")
+        self.assertEqual(api_calls, [])
+
+        # 2. Stateless non-terminal internal/UI events -> ignored_non_terminal_event (0 calls).
+        ignored_cases = (
+            ("check_run", {"action": "requested_action", "check_run": {"head_sha": SHA_A, "name": "ci/build", "status": "completed"}}),
+            ("check_run", {"action": "created", "check_run": {"head_sha": SHA_A, "name": "code-mower/gate", "status": "queued"}}),
+            ("check_run", {"action": "created", "check_run": {"head_sha": SHA_A, "name": f"Local audit pr=901 comment=12 digest={'0' * 64}", "status": "in_progress"}}),
+        )
+        for idx, (ev_type, pl) in enumerate(ignored_cases, start=1):
+            res = send(f"d-nonterm-{idx}", ev_type, pl)
+            self.assertEqual(res.status, "ignored_non_terminal_event", f"failed on {ev_type} {pl}")
+        self.assertEqual(api_calls, [])
+
+        # 3. HTTP webhook server returns HTTP 200 for ignored_self_echo and ignored_non_terminal_event.
+        http_server = github_app_cli.create_webhook_http_server(rec, host="127.0.0.1", port=0)
+        port = http_server.server_address[1]
+        thread = threading.Thread(target=http_server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            http_cases = (
+                ("d-http-echo", "status", {"sha": SHA_A, "context": "code-mower/gate", "state": "success", "sender": {"login": "code-mower-app[bot]"}}, "ignored_self_echo"),
+                ("d-http-nonterm", "check_run", {"action": "requested_action", "check_run": {"head_sha": SHA_A, "name": "ci/build", "status": "completed"}}, "ignored_non_terminal_event"),
+            )
+            for did, ev_type, pl, expected_status in http_cases:
+                raw = json.dumps({"repository": {"id": 101, "full_name": "acme/widget"}, **pl}).encode("utf-8")
+                hdrs = {"Content-Type": "application/json", **signed_headers(raw, delivery_id=did, event_type=ev_type)}
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request("POST", "/webhook", body=raw, headers=hdrs)
+                    resp = conn.getresponse()
+                    data = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual((resp.status, data["status"]), (200, expected_status))
+                finally:
+                    conn.close()
+        finally:
+            http_server.shutdown()
+            http_server.server_close()
+            thread.join(timeout=5.0)
+        self.assertEqual(api_calls, [])
+
+        # 4. Forged/unverified gate statuses, external statuses, CI start/rerun signals, external audit reruns/completions,
+        # external check_run created, and terminal completed events MUST dispatch normally (fail closed).
+        dispatched_cases = (
+            ("status", {"sha": SHA_A, "context": "code-mower/gate", "state": "success", "sender": {"login": "intruder"}}),
+            ("status", {"sha": SHA_A, "context": "code-mower/gate", "state": "success"}),
+            ("status", {"sha": SHA_A, "context": "ci/build", "state": "success", "sender": {"login": "ci-bot"}}),
+            ("status", {"sha": SHA_A, "context": "code-mower/audit/codex", "state": "success", "sender": {"login": "trusted-auditor[bot]"}}),
+            ("workflow_run", {"action": "requested", "workflow_run": {"head_sha": SHA_A}}),
+            ("workflow_run", {"action": "in_progress", "workflow_run": {"head_sha": SHA_A}}),
+            ("workflow_run", {"action": "completed", "workflow_run": {"head_sha": SHA_A}}),
+            ("check_suite", {"action": "requested", "check_suite": {"head_sha": SHA_A}}),
+            ("check_suite", {"action": "rerequested", "check_suite": {"head_sha": SHA_A}}),
+            ("check_suite", {"action": "completed", "check_suite": {"head_sha": SHA_A}}),
+            ("check_run", {"action": "rerequested", "check_run": {"head_sha": SHA_A, "name": "ci/build", "status": "queued"}}),
+            ("check_run", {"action": "rerequested", "check_run": {"head_sha": SHA_A, "name": "code-mower/audit/codex", "status": "queued", "app": {"slug": "dedicated-reviewer-app"}}}),
+            ("check_run", {"action": "completed", "check_run": {"head_sha": SHA_A, "name": "ci/build", "status": "completed"}}),
+            ("check_run", {"action": "completed", "check_run": {"head_sha": SHA_A, "name": "code-mower/audit/codex", "status": "completed", "app": {"slug": "dedicated-reviewer-app"}}}),
+            ("check_run", {"action": "created", "check_run": {"head_sha": SHA_A, "name": "code-mower/audit/codex", "status": "queued", "app": {"slug": "dedicated-reviewer-app"}}}),
+            ("check_run", {"action": "created", "check_run": {"head_sha": SHA_A, "name": "code-mower/audit/codex", "status": "completed", "app": {"slug": "dedicated-reviewer-app"}}}),
+            ("check_run", {"action": "created", "check_run": {"head_sha": SHA_A, "name": "ci/build", "status": "queued"}}),
+        )
+        for idx, (ev_type, pl) in enumerate(dispatched_cases, start=1):
+            before = len(api_calls)
+            res = send(f"d-dispatch-{idx}", ev_type, pl)
+            self.assertEqual(res.status, "dispatched", f"expected dispatch for {ev_type} {pl}")
+            self.assertGreater(len(api_calls), before)
+
+        # 5. Without configured app_slug / status_creator_login, self-echo checks fail closed (dispatch).
+        cfg_no_slug = _make_config(profile_name="active", repos=("acme/widget",), allow_actions_read=False, app_slug=None)
+        prov_no_slug = InstallationTokenProvider(cfg_no_slug, transport=server.auth_transport, signer=_dummy_signer, clock=server.clock)
+        cli_no_slug = GitHubAppClient(prov_no_slug, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep)
+        rec_no_slug = Reconciler(cli_no_slug, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock)
+        raw_unverified = json.dumps({"repository": {"id": 101, "full_name": "acme/widget"}, "sha": SHA_A, "context": "code-mower/gate", "state": "success", "sender": {"login": "code-mower-app[bot]"}}).encode()
+        self.assertEqual(
+            rec_no_slug.handle_webhook(signed_headers(raw_unverified, delivery_id="d-noslug", event_type="status"), raw_unverified).status,
+            "dispatched",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

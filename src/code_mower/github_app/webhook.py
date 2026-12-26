@@ -126,6 +126,10 @@ class WebhookEvent:
     push_ref: str = ""
     default_branch: str = ""
     push_touches_policy: bool = False
+    status_context: str = ""
+    check_run_name: str = ""
+    check_run_status: str = ""
+    check_run_app_slug: str = ""
 
     @property
     def is_installation_revocation_signal(self) -> bool:
@@ -156,6 +160,10 @@ class WebhookEvent:
             "push_ref": self.push_ref,
             "default_branch": self.default_branch,
             "push_touches_policy": self.push_touches_policy,
+            "status_context": self.status_context,
+            "check_run_name": self.check_run_name,
+            "check_run_status": self.check_run_status,
+            "check_run_app_slug": self.check_run_app_slug,
         }
 
 
@@ -336,4 +344,8 @@ def parse_webhook_event(
         push_ref=push_ref,
         default_branch=default_branch,
         push_touches_policy=push_touches_policy,
+        status_context=metadata(256, "context") if event_type == "status" else "",
+        check_run_name=metadata(256, "check_run", "name") if event_type == "check_run" else "",
+        check_run_status=metadata(32, "check_run", "status").strip().lower() if event_type == "check_run" else "",
+        check_run_app_slug=metadata(64, "check_run", "app", "slug").strip().lower() if event_type == "check_run" else "",
     )
