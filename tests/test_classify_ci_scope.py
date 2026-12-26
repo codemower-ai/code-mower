@@ -18,7 +18,10 @@ classifier = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(classifier)
 
 SHA, ZERO_SHA = "a" * 40, "0" * 40
-ALL_PREFIXES = ("test_acp", "test_context_graph", "test_jira", "test_release_campaigns", "test_slack")
+ALL_PREFIXES = (
+    "test_acp", "test_board", "test_context_graph", "test_devin",
+    "test_github_app", "test_jira", "test_release_campaigns", "test_slack",
+)
 
 
 def _without(*excluded: str) -> tuple[str, ...]:
@@ -42,9 +45,13 @@ def _build_synthetic_repo(root: Path) -> None:
         "src/code_mower/plugins/p1.py": "P = 1\n", "src/code_mower/acp/__init__.py": "from .client import run\n",
         "src/code_mower/acp/client.py": "def run(): return 1\n", "src/code_mower/slack_ingress.py": "X = 1\n",
         "src/code_mower/context_graph.py": "from . import sandbox_helper\n", "src/code_mower/release_campaigns.py": "R = 1\n",
+        "src/code_mower/devin_review.py": "D = 1\n", "src/code_mower/github_app/__init__.py": "from .reconciler import X\n",
+        "src/code_mower/github_app/reconciler.py": "X = 1\n",
+        "src/code_mower/policy_profiles.py": "def helper():\n    from .github_app.reconciler import X\n    return X\n",
         "scripts/qualify_board.py": "X = 1\n", "scripts/rehearse_release.py": "Y = 1\n",
         "tests/board_qualification_fixtures.py": "from code_mower import board_helper\n", "tests/test_board.py": "from code_mower import board_helper\n",
         "tests/test_acp_client.py": "from code_mower.acp import run\n", "tests/test_context_graph_lifecycle.py": "import code_mower.context_graph\n",
+        "tests/test_devin_review.py": "from code_mower import devin_review\n", "tests/test_github_app.py": "from code_mower.github_app import reconciler\n",
         "tests/test_jira_cloud.py": "from code_mower import jira_cloud\n", "tests/test_release_campaigns.py": "from code_mower import release_campaigns\n",
         "tests/test_slack_ingress.py": "from code_mower import slack_ingress\n",
     }.items():
@@ -72,23 +79,40 @@ class ClassifyCiScopeTests(unittest.TestCase):
 
     def test_real_repo_and_synthetic_ast_reachability(self) -> None:
         for path, jobs, excluded in (
-            ("src/code_mower/devin_review.py", (False, False, False), ALL_PREFIXES),
+            ("src/code_mower/github_app/reconciler.py", (False, False, False), _without("test_github_app")),
+            ("src/code_mower/upgrade_fleet.py", (False, False, False), ALL_PREFIXES),
+            ("src/code_mower/doctor_fleet.py", (False, False, False), ALL_PREFIXES),
+            ("src/code_mower/worker_service.py", (False, False, False), ALL_PREFIXES),
+            ("src/code_mower/fleet_heartbeat.py", (False, False, False), ALL_PREFIXES),
+            ("src/code_mower/devin_review.py", (False, False, False), _without("test_devin")),
             ("src/code_mower/slack_ingress.py", (False, False, False), _without("test_slack")),
-            ("src/code_mower/shadow_operator.py", (False, False, True), ALL_PREFIXES),
-            ("src/code_mower/acp/client.py", (False, False, True), _without("test_acp")),
+            ("src/code_mower/shadow_operator.py", (False, False, False), ALL_PREFIXES),
+            ("src/code_mower/acp/client.py", (False, False, False), _without("test_acp")),
+            ("src/code_mower/init.py", (True, True, True), ()),
+            ("src/code_mower/upgrade.py", (True, True, True), ()),
+            ("src/code_mower/code_mower_calibration.py", (False, True, True), _without("test_context_graph")),
+            ("src/code_mower/integration_plugins.py", (True, True, True), ("test_acp", "test_jira", "test_release_campaigns")),
+            ("src/code_mower/cli.py", (True, True, True), ("test_acp", "test_jira", "test_release_campaigns")),
         ):
             sc = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", path)), REPO_ROOT)
             self.assertEqual((sc.docs_only, sc.run_board, sc.run_graph_containment, sc.run_release_rehearsal, sc.exclude_test_prefixes), (False, *jobs, excluded), msg=path)
+        sc_added_req = classifier.classify_raw_diff_scope(_raw_diff(("000000", "100644", "A", "src/code_mower/shadow_operator.py")), REPO_ROOT)
+        self.assertEqual((sc_added_req.run_board, sc_added_req.run_graph_containment, sc_added_req.run_release_rehearsal, sc_added_req.exclude_test_prefixes), (False, False, True, ()))
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
             _build_synthetic_repo(repo)
-            for rel_text in ("required_modules:\n  - isolated.py\nrequired_docs:\n  - docs/a.md\n", 'required_modules:\n  - "other.py"\n'):
-                (repo / "release.yml").write_text(rel_text, encoding="utf-8")
-                sc_rel = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/isolated.py")), repo)
-                self.assertEqual((sc_rel.run_board, sc_rel.run_graph_containment, sc_rel.run_release_rehearsal), (False, False, True))
+            (repo / "release.yml").write_text("required_modules:\n  - isolated.py\nrequired_docs:\n  - docs/a.md\n", encoding="utf-8")
+            sc_mod_req = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/isolated.py")), repo)
+            self.assertEqual((sc_mod_req.run_board, sc_mod_req.run_graph_containment, sc_mod_req.run_release_rehearsal), (False, False, False))
+            sc_add_req = classifier.classify_raw_diff_scope(_raw_diff(("000000", "100644", "A", "src/code_mower/isolated.py")), repo)
+            self.assertEqual((sc_add_req.run_board, sc_add_req.run_graph_containment, sc_add_req.run_release_rehearsal), (False, False, True))
+            self._assert_full_run(classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "release.yml")), repo))
+            (repo / "release.yml").write_text('required_modules:\n  - "other.py"\n', encoding="utf-8")
+            sc_bad_rel = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/isolated.py")), repo)
+            self.assertEqual((sc_bad_rel.run_board, sc_bad_rel.run_graph_containment, sc_bad_rel.run_release_rehearsal), (False, False, True))
             (repo / "release.yml").unlink()
             for path, jobs, excluded in (
-                ("src/code_mower/board_helper.py", (True, False, False), ALL_PREFIXES),
+                ("src/code_mower/board_helper.py", (True, False, False), _without("test_board")),
                 ("src/code_mower/sandbox_helper.py", (False, True, False), _without("test_context_graph")),
                 ("src/code_mower/versioning.py", (False, False, True), ALL_PREFIXES),
                 ("src/code_mower/jira_dep.py", (False, False, False), _without("test_jira")),
@@ -98,6 +122,22 @@ class ClassifyCiScopeTests(unittest.TestCase):
             ):
                 sc = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", path)), repo)
                 self.assertEqual((sc.docs_only, sc.run_board, sc.run_graph_containment, sc.run_release_rehearsal, sc.exclude_test_prefixes), (False, *jobs, excluded), msg=path)
+            # Lazy boundary prunes function-local edge, but fails closed if promoted to top-level or boundary modified.
+            (repo / "src" / "code_mower" / "board_helper.py").write_text("from . import policy_profiles\nB = 1\n", encoding="utf-8")
+            sc_lazy = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/github_app/reconciler.py")), repo)
+            self.assertEqual((sc_lazy.run_board, sc_lazy.exclude_test_prefixes), (False, _without("test_github_app")))
+            sc_boundary_mod = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/policy_profiles.py")), repo)
+            self.assertEqual((sc_boundary_mod.run_board, sc_boundary_mod.exclude_test_prefixes), (True, _without("test_board")))
+            (repo / "src" / "code_mower" / "policy_profiles.py").write_text("from .github_app.reconciler import X\n", encoding="utf-8")
+            sc_top_fail_closed = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/github_app/reconciler.py")), repo)
+            self.assertEqual((sc_top_fail_closed.run_board, sc_top_fail_closed.exclude_test_prefixes), (True, _without("test_board", "test_github_app")))
+            (repo / "src" / "code_mower" / "board_helper.py").write_text("B = 1\n", encoding="utf-8")
+            # Optional/non-base top-level static or dynamic import in a changed module fails closed to run_release_rehearsal=True.
+            for body in ("import keyring\nVALUE = 1\n", "import importlib\nM = importlib.import_module('keyring')\n"):
+                (repo / "src" / "code_mower" / "isolated.py").write_text(body, encoding="utf-8")
+                sc_opt_dep = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/isolated.py")), repo)
+                self.assertEqual((sc_opt_dep.run_board, sc_opt_dep.run_graph_containment, sc_opt_dep.run_release_rehearsal), (False, False, True))
+            (repo / "src" / "code_mower" / "isolated.py").write_text("VALUE = 1\n", encoding="utf-8")
             # Escaped/exported dynamic import alias, match-case shadowed constant, fromlist dynamic, and prefix parents
             self.assertEqual(classifier._resolve_imports(set(), {"code_mower.plugins.sub"}, {"code_mower", "code_mower.plugins", "code_mower.plugins.sub", "code_mower.plugins.sub.x"}), {"code_mower", "code_mower.plugins", "code_mower.plugins.sub", "code_mower.plugins.sub.x"})
             (repo / "src" / "code_mower" / "cli.py").write_text("import importlib\nFNS = [importlib.import_module]\n", encoding="utf-8")

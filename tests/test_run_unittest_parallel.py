@@ -302,6 +302,116 @@ class RunUnittestParallelTests(unittest.TestCase):
                 self.assertEqual(rc, 1)
                 self.assertIn(expected_err, err)
 
+    def test_sharding_partitions_parallel_and_serial_modules_deterministically(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / "runs.log"
+            specs = [
+                ("test_big.py", 1200), ("test_med_a.py", 600), ("test_med_b.py", 600),
+                ("test_small_a.py", 120), ("test_small_b.py", 120), ("test_tiny.py", 0),
+                ("test_ser_1.py", 500), ("test_ser_2.py", 250),
+            ]
+            for name, pad in specs:
+                body = (
+                    f"import unittest\n# {'x' * pad}\nclass T(unittest.TestCase):\n"
+                    f"  def test_mark(self):\n"
+                    f"    with open({str(log)!r}, 'a', encoding='utf-8') as fh: fh.write({name + chr(10)!r})\n"
+                )
+                (root / name).write_text(body, encoding="utf-8")
+            serial_set = frozenset({"test_ser_1.py", "test_ser_2.py"})
+            discovered = runner.discover_test_files(root)
+            par = [p for p in discovered if p.name not in serial_set]
+            ser = [p for p in discovered if p.name in serial_set]
+            for shard_count in (1, 2, 3, 4, len(discovered)):
+                seen_par: list[Path] = []
+                seen_ser: list[Path] = []
+                for idx in range(1, shard_count + 1):
+                    p_shard, s_shard = runner.shard_test_files(par, ser, root, shard_index=idx, shard_count=shard_count)
+                    self.assertGreater(len(p_shard) + len(s_shard), 0, msg=(idx, shard_count))
+                    # Order-independent determinism check
+                    self.assertEqual(
+                        (p_shard, s_shard),
+                        runner.shard_test_files(list(reversed(par)), list(reversed(ser)), root, shard_index=idx, shard_count=shard_count),
+                    )
+                    seen_par.extend(p_shard)
+                    seen_ser.extend(s_shard)
+                self.assertEqual(len(seen_par), len(set(seen_par)))
+                self.assertEqual(len(seen_ser), len(set(seen_ser)))
+                self.assertEqual(set(seen_par), set(par))
+                self.assertEqual(set(seen_ser), set(ser))
+            # Shared-load packing keeps 1 parallel + 1 serial non-empty across 2 shards
+            p1, s1 = runner.shard_test_files([par[0]], [ser[0]], root, shard_index=1, shard_count=2)
+            p2, s2 = runner.shard_test_files([par[0]], [ser[0]], root, shard_index=2, shard_count=2)
+            self.assertEqual((len(p1) + len(s1), len(p2) + len(s2)), (1, 1))
+            # End-to-end CLI execution across 3 shards covers every module exactly once
+            with mock.patch.object(runner, "SERIAL_MODULES", serial_set):
+                for idx in (1, 2, 3):
+                    rc, out, err = _run_main(["-s", str(root), "-j", "2", "--shard-index", str(idx), "--shard-count", "3"])
+                    self.assertEqual(rc, 0, msg=err)
+                    self.assertIn(f"Shard {idx}/3: selected ", out)
+            recorded = log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(recorded), len(specs))
+            self.assertEqual(set(recorded), {name for name, _ in specs})
+
+    def test_concurrent_shards_on_same_checkout_serialize_serial_modules(self) -> None:
+        if runner.fcntl is None:
+            self.skipTest("POSIX fcntl lock required")
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lock_file = root / "serial.lock"
+            for name in ("test_p1.py", "test_p2.py"):
+                marker = root / f"{name}.active"
+                (root / name).write_text(
+                    "import pathlib, time, unittest\nclass P(unittest.TestCase):\n  def test_par(self):\n"
+                    f"    m = pathlib.Path({str(marker)!r})\n    m.write_text('1')\n"
+                    "    try:\n      time.sleep(0.12)\n    finally:\n      m.unlink()\n",
+                    encoding="utf-8",
+                )
+            serial_body = (
+                "import os, pathlib, time, unittest\nclass S(unittest.TestCase):\n  def test_ser(self):\n"
+                f"    self.assertEqual(list(pathlib.Path({str(root)!r}).glob('*.active')), [])\n"
+                f"    fd = os.open({str(lock_file)!r}, os.O_CREAT | os.O_EXCL | os.O_WRONLY)\n"
+                f"    try:\n      os.close(fd)\n      time.sleep(0.08)\n"
+                f"    finally:\n      os.unlink({str(lock_file)!r})\n"
+            )
+            (root / "test_documentation.py").write_text(serial_body, encoding="utf-8")
+            (root / "test_release_v142.py").write_text(serial_body, encoding="utf-8")
+            procs = [
+                subprocess.Popen(
+                    [sys.executable, str(SCRIPT_PATH), "-s", str(root), "-j", "2", "--shard-index", str(idx), "--shard-count", "2"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                for idx in (1, 2)
+            ]
+            for proc in procs:
+                out, err = proc.communicate(timeout=30)
+                self.assertEqual(proc.returncode, 0, msg=out + err)
+
+    def test_sharding_fails_closed_on_invalid_arguments_and_oversharding(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("test_a.py", "test_b.py", "test_skip_c.py"):
+                (root / name).write_text("import unittest\nclass T(unittest.TestCase):\n  def test_ok(self): pass\n", encoding="utf-8")
+            for argv, expected_err in (
+                (["-s", str(root), "--shard-index", "1"], "must be provided together"),
+                (["-s", str(root), "--shard-count", "2"], "must be provided together"),
+                (["-s", str(root), "--shard-index", "3", "--shard-count", "2"], "must be <= --shard-count"),
+                (["-s", str(root), "--shard-index", "1", "--shard-count", "4"], "exceeds matched test module count"),
+                (["-s", str(root), "--exclude-prefix", "test_skip", "--shard-index", "1", "--shard-count", "3"], "exceeds matched test module count"),
+            ):
+                rc, _, err = _run_main(argv)
+                self.assertEqual(rc, 1, msg=argv)
+                self.assertIn(expected_err, err, msg=argv)
+            for bad_argv in (["-s", str(root), "--shard-index", "0", "--shard-count", "2"], ["-s", str(root), "--shard-index", "1", "--shard-count", "0"]):
+                with self.assertRaises(SystemExit) as ctx, contextlib.redirect_stderr(io.StringIO()):
+                    runner.main(bad_argv)
+                self.assertEqual(ctx.exception.code, 2)
+            files = runner.discover_test_files(root)
+            for kwargs in ({"shard_index": 1, "shard_count": 0}, {"shard_index": 0, "shard_count": 1}, {"shard_index": 2, "shard_count": 1}, {"shard_index": 1, "shard_count": len(files) + 1}):
+                with self.assertRaises(ValueError):
+                    runner.shard_test_files(files, [], root, **kwargs)
+
 
 if __name__ == "__main__":
     unittest.main()

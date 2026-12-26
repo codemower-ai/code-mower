@@ -5,8 +5,11 @@ from __future__ import annotations
 
 import argparse
 import ast
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import contextlib
 from dataclasses import dataclass
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -14,6 +17,11 @@ import subprocess
 import sys
 import tempfile
 import time
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 RAN_TESTS_RE = re.compile(r"^Ran (\d+) tests? in ", re.MULTILINE)
 STATUS_LINE_RE = re.compile(r"^(OK|NO TESTS RAN|FAILED)(?: \(([^)]+)\))?$", re.MULTILINE)
@@ -186,6 +194,58 @@ def _normalize_exclude_prefixes(raw_values: list[str] | None) -> tuple[str, ...]
     return tuple(prefixes)
 
 
+def shard_test_files(
+    parallel_files: list[Path], serial_files: list[Path], start_dir: Path, *, shard_index: int, shard_count: int
+) -> tuple[list[Path], list[Path]]:
+    if shard_count < 1:
+        raise ValueError(f"--shard-count must be >= 1, got {shard_count}")
+    if shard_index < 1 or shard_index > shard_count:
+        raise ValueError(f"--shard-index ({shard_index}) must be between 1 and --shard-count ({shard_count})")
+    total = len(parallel_files) + len(serial_files)
+    if shard_count > total:
+        raise ValueError(f"--shard-count ({shard_count}) exceeds matched test module count ({total})")
+    root = start_dir.resolve()
+    par_buckets: list[list[Path]] = [[] for _ in range(shard_count)]
+    ser_buckets: list[list[Path]] = [[] for _ in range(shard_count)]
+    loads = [0] * shard_count
+
+    def _pack(paths: list[Path], buckets: list[list[Path]]) -> None:
+        ranked = sorted(
+            ((p.stat().st_size, p.resolve().relative_to(root).as_posix(), p) for p in paths),
+            key=lambda item: (-item[0], item[1]),
+        )
+        for size, _rel, path in ranked:
+            target = min(range(shard_count), key=lambda idx: (loads[idx], idx))
+            buckets[target].append(path)
+            loads[target] += max(size, 1)
+
+    _pack(parallel_files, par_buckets)
+    _pack(serial_files, ser_buckets)
+    return par_buckets[shard_index - 1], ser_buckets[shard_index - 1]
+
+
+@contextlib.contextmanager
+def _checkout_phase_lock(start_dir: Path, *, exclusive: bool, enabled: bool) -> Iterator[None]:
+    """Coordinate parallel (shared) vs serial (exclusive) phases across concurrent local shards."""
+    if not enabled or fcntl is None:
+        yield
+        return
+    digest = hashlib.blake2b(str(start_dir.resolve()).encode("utf-8"), digest_size=8).hexdigest()
+    lock_dir = Path(_worker_tempdir_parent() or tempfile.gettempdir()) / f"cm-unittest-{os.getuid()}"
+    lock_dir.mkdir(mode=0o700, exist_ok=True)
+    st = os.lstat(lock_dir)
+    if not os.path.isdir(lock_dir) or lock_dir.is_symlink() or st.st_uid != os.getuid() or (st.st_mode & 0o077):
+        raise PermissionError(f"unsafe shard lock directory: {lock_dir}")
+    lock_path = lock_dir / f"shard_{digest}.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-s", "--start-dir", default="tests")
@@ -202,9 +262,18 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help="Optional test module stem prefix(es) to skip (space-separated or repeatable).",
     )
+    parser.add_argument("--shard-index", type=_positive_int, default=None, help="1-based shard index (requires --shard-count).")
+    parser.add_argument("--shard-count", type=_positive_int, default=None, help="Total deterministic shards >= 1 (requires --shard-index).")
     parser.add_argument("-j", "--workers", type=_positive_int, default=min(os.cpu_count() or 4, 8))
     parser.add_argument("--top", type=int, default=10)
     args = parser.parse_args(argv)
+
+    if (args.shard_index is None) != (args.shard_count is None):
+        print("ERROR: --shard-index and --shard-count must be provided together", file=sys.stderr)
+        return 1
+    if args.shard_index is not None and args.shard_count is not None and args.shard_index > args.shard_count:
+        print(f"ERROR: --shard-index ({args.shard_index}) must be <= --shard-count ({args.shard_count})", file=sys.stderr)
+        return 1
 
     try:
         exclude_prefixes = _normalize_exclude_prefixes(args.exclude_prefix)
@@ -259,20 +328,38 @@ def main(argv: list[str] | None = None) -> int:
 
     parallel_files = [p for p in files if p.relative_to(start_dir).as_posix() not in SERIAL_MODULES]
     serial_files = [p for p in files if p.relative_to(start_dir).as_posix() in SERIAL_MODULES]
+    if args.shard_count is not None:
+        assert args.shard_index is not None
+        total_modules = len(parallel_files) + len(serial_files)
+        try:
+            parallel_files, serial_files = shard_test_files(
+                parallel_files, serial_files, start_dir, shard_index=args.shard_index, shard_count=args.shard_count
+            )
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        print(
+            f"Shard {args.shard_index}/{args.shard_count}: selected {len(parallel_files) + len(serial_files)} "
+            f"of {total_modules} test module(s) ({len(parallel_files)} parallel, {len(serial_files)} serial)"
+        )
     workers = min(args.workers, len(parallel_files)) if parallel_files else 1
+    shard_lock = args.shard_count is not None and args.shard_count > 1
     results: list[ModuleResult] = []
     started = time.monotonic()
     if parallel_files:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            results.extend(
-                f.result()
-                for f in as_completed(
-                    pool.submit(run_module, p, start_dir, pattern=args.pattern)
-                    for p in parallel_files
+        with _checkout_phase_lock(start_dir, exclusive=False, enabled=shard_lock):
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                results.extend(
+                    f.result()
+                    for f in as_completed(
+                        pool.submit(run_module, p, start_dir, pattern=args.pattern)
+                        for p in parallel_files
+                    )
                 )
-            )
-    for path in serial_files:
-        results.append(run_module(path, start_dir, pattern=args.pattern))
+    if serial_files:
+        with _checkout_phase_lock(start_dir, exclusive=True, enabled=shard_lock):
+            for path in serial_files:
+                results.append(run_module(path, start_dir, pattern=args.pattern))
     wall = time.monotonic() - started
 
     failures = sorted((r for r in results if r.failure_reason), key=lambda r: r.label)
