@@ -34,8 +34,8 @@ class FakeFleetEnv:
         self.latest_ver, self.latest_sha, self.gh_host, self.repos, self.pruned, self.calls, self.mutations, self.open_prs_truncated, self.vars_truncated, self.prune_errors, self.file_errors, self.live_open_prs, self.create_ref_errors, self.tree_errors, self.label_errors, self.upstream_missing, self.upstream_workflows = latest_ver, latest_sha, gh_host, {}, [], [], [], set(), set(), {}, {}, {}, {}, {}, {}, set(), {}
         self.apps: dict[str, dict | tuple[int, str]] = {doctor_fleet.DEFAULT_GATE_APP_SLUG: {"id": 99001, "slug": doctor_fleet.DEFAULT_GATE_APP_SLUG, "permissions": {"issues": "write", "statuses": "write", "pull_requests": "write", "checks": "read", "metadata": "read"}}}
         self.org_installations: dict[str, list[dict] | tuple[int, str]] = {}
-    def add_repo(self, slug: str, *, default_branch: str = "main", owner_type: str = "User", files: dict[str, str] | None = None, variables: dict[str, str] | None = None, secrets: list[str] | tuple[int, str] | None = None, org_secrets: list[str] | tuple[int, str] | None = None, branches: list[dict] | None = None, open_prs: list[dict] | None = None, closed_prs: list[dict] | None = None, compares: dict[str, dict | tuple[int, str]] | None = None, clone_host: str | None = None, parent: str | None = None, forks_count: int = 0, protection: dict | tuple[int, str] | None = None, rules: list[dict] | tuple[int, str] | None = None) -> None:
-        self.repos[slug] = {"default_branch": default_branch, "owner_type": owner_type, "clone_url": f"https://{clone_host or self.gh_host}/{slug}.git", "fork": bool(parent), "forks_count": forks_count, "parent": {"full_name": parent} if parent else None, "files": dict(files or {}), "variables": dict(variables or {}), "secrets": ["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"] if secrets is None else secrets, "org_secrets": (404, "HTTP 404") if org_secrets is None else org_secrets, "branches": list(branches or [{"name": default_branch, "protected": True, "commit": {"sha": "1" * 40}}]), "open_prs": list(open_prs or []), "closed_prs": list(closed_prs or []), "compares": dict(compares or {}), "protection": protection if protection is not None else {"allow_force_pushes": {"enabled": False}, "allow_deletions": {"enabled": False}, "enforce_admins": {"enabled": True}}, "rules": [] if rules is None else rules}
+    def add_repo(self, slug: str, *, default_branch: str = "main", owner_type: str = "User", files: dict[str, str] | None = None, variables: dict[str, str] | None = None, secrets: list[str] | tuple[int, str] | None = None, org_secrets: list[str] | tuple[int, str] | None = None, branches: list[dict] | None = None, open_prs: list[dict] | None = None, closed_prs: list[dict] | tuple[int, str] | None = None, compares: dict[str, dict | tuple[int, str]] | None = None, clone_host: str | None = None, parent: str | None = None, forks_count: int = 0, protection: dict | tuple[int, str] | None = None, rules: list[dict] | tuple[int, str] | None = None) -> None:
+        self.repos[slug] = {"default_branch": default_branch, "owner_type": owner_type, "clone_url": f"https://{clone_host or self.gh_host}/{slug}.git", "fork": bool(parent), "forks_count": forks_count, "parent": {"full_name": parent} if parent else None, "files": dict(files or {}), "variables": dict(variables or {}), "secrets": ["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"] if secrets is None else secrets, "org_secrets": (404, "HTTP 404") if org_secrets is None else org_secrets, "branches": list(branches or [{"name": default_branch, "protected": True, "commit": {"sha": "1" * 40}}]), "open_prs": list(open_prs or []), "closed_prs": closed_prs if isinstance(closed_prs, tuple) else list(closed_prs or []), "compares": dict(compares or {}), "protection": protection if protection is not None else {"allow_force_pushes": {"enabled": False}, "allow_deletions": {"enabled": False}, "enforce_admins": {"enabled": True}}, "rules": [] if rules is None else rules}
     def prune_branch(self, repo: str, branch: str, expected_sha: str, _timeout: float, gh_host: str) -> str | None:
         return err if (err := self.prune_errors.get((repo, branch))) else (self.pruned.append((repo, branch, expected_sha, gh_host)) or None)
     def gh_api(self, endpoint: str, *, method: str = "GET", timeout: float, body=None, **_kw):
@@ -124,14 +124,28 @@ class FakeFleetEnv:
                 return (None, *prot) if isinstance(prot, tuple) else (prot, 200, None)
             return (repo["branches"], 200, None) if tail == "branches" else ((m, 200, None) if (m := next((b for b in repo["branches"] if b.get("name") == url_parse.unquote(tail[len("branches/"):])), None)) else (None, 404, "HTTP 404"))
         if tail == "pulls":
-            if "head=" in endpoint or "base=" in endpoint:
-                return self.live_open_prs.get((slug, endpoint.split("?", 1)[1]), []), 200, None
-            if "state=open" in endpoint:
+            query = endpoint.split("?", 1)[1] if "?" in endpoint else ""
+            qs = url_parse.parse_qs(query)
+            if qs.get("state", ["open"])[0] == "open":
+                if "head" in qs or "base" in qs:
+                    return self.live_open_prs.get((slug, query), []), 200, None
                 return ([{"number": i, "head": {"ref": f"pr-{i}"}, "base": {"ref": "main"}} for i in range(100)] if slug in self.open_prs_truncated else repo["open_prs"]), 200, None
-            qs = url_parse.parse_qs(endpoint.split("?", 1)[1] if "?" in endpoint else "")
+            if isinstance(repo["closed_prs"], tuple):
+                return None, *repo["closed_prs"]
+            prs = list(repo["closed_prs"])
+            if "head" in qs:
+                head_filter = qs["head"][0]
+                if ":" in head_filter:
+                    h_owner, h_ref = head_filter.split(":", 1)
+                    prs = [p for p in prs if isinstance(p, dict) and isinstance(hd := p.get("head"), dict) and hd.get("ref") == h_ref and (str(hd["repo"].get("full_name") or "").split("/", 1)[0].lower() == h_owner.lower() if isinstance(hd.get("repo"), dict) else slug.split("/", 1)[0].lower() == h_owner.lower())]
+                else:
+                    prs = [p for p in prs if isinstance(p, dict) and isinstance(hd := p.get("head"), dict) and hd.get("ref") == head_filter]
+            if "base" in qs:
+                base_filter = qs["base"][0]
+                prs = [p for p in prs if isinstance(p, dict) and isinstance(bs := p.get("base"), dict) and bs.get("ref") == base_filter]
             page, per_page = int(qs.get("page", ["1"])[0]), int(qs.get("per_page", ["100"])[0])
             start = (page - 1) * per_page
-            return repo["closed_prs"][start : start + per_page], 200, None
+            return prs[start : start + per_page], 200, None
         if tail.startswith("compare/"):
             val = repo["compares"].get(tail[len("compare/"):], {"status": "ahead", "ahead_by": 1, "behind_by": 0})
             return (None, *val) if isinstance(val, tuple) else (val, 200, None)
@@ -227,7 +241,8 @@ class DoctorFleetTests(unittest.TestCase):
                     rules_check_fn=_OK_RULES, env={}, home=Path(home), **kwargs,
                 )
                 endpoints = [call.args[0] for call in api.call_args_list]
-                self.assertEqual(sum("/pulls?state=closed" in ep for ep in endpoints), 5)
+                self.assertEqual(sum("/pulls?state=closed" in ep for ep in endpoints), 1)
+                self.assertIn("repos/owner/repo/pulls?state=closed&head=owner%3Atopic&base=main&per_page=10", endpoints)
                 self.assertIn(f"repos/owner/repo/compare/main...{SHA_OLD}", endpoints)
                 self.assertIn(f"repos/owner/repo/compare/main...{SHA_MERGE}", endpoints)
                 self.assertEqual({call.kwargs["timeout"] for call in api.call_args_list}, {expected})
@@ -277,10 +292,11 @@ class DoctorFleetTests(unittest.TestCase):
         js_malformed_spec, js_unparsed = 'export const CODE_MOWER_CLIENT_VERSION = "1.15.0";\nexport const CODE_MOWER_CLIENT_PACKAGE_SPEC = "code-mower[a,,b]==1.15.0";\n', 'export const CODE_MOWER_CLIENT_VERSION = "1.15.0";\nexport const CODE_MOWER_CLIENT_RELEASE_TAG = `v1.14.0`;\n'
         for slug, js_txt in (("owner/web-js-ok", js_aligned), ("owner/web-js-drift", js_drifted), ("owner/web-js-badspec", js_malformed_spec), ("owner/web-js-unparsed", js_unparsed), ("owner/web-js-empty", 'export const OTHER = "1.0.0";\n')):
             env.add_repo(slug, files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.15.0\n", "package.json": json.dumps({"codemower": {"publicClient": {"version": "1.15.0"}}}), "src/lib/release-facts.generated.js": js_txt}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "alice", "CODE_MOWER_OWNER_LOGIN": "alice"})
-        page2_prs = [{"number": i, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "d" * 40, "base": {"ref": "main"}, "head": {"ref": f"old-{i}", "sha": "e" * 40, "repo": {"full_name": "owner/page2-repo"}}} for i in range(110)] + [{"number": 200, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "5" * 40, "base": {"ref": "main"}, "head": {"ref": "feat/page2-orphan", "sha": "5" * 40, "repo": {"full_name": "owner/page2-repo"}}}] + [{"number": 300 + i, "merged_at": None, "base": {"ref": "main"}, "head": {"ref": f"filler-{i}", "sha": "f" * 40, "repo": {"full_name": "owner/page2-repo"}}} for i in range(150)]
+        page2_prs = [{"number": i, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "d" * 40, "base": {"ref": "main"}, "head": {"ref": f"old-{i}", "sha": "e" * 40, "repo": {"full_name": "owner/page2-repo"}}} for i in range(600)] + [{"number": 700, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "5" * 40, "base": {"ref": "main"}, "head": {"ref": "feat/page2-orphan", "sha": "5" * 40, "repo": {"full_name": "owner/page2-repo"}}}] + [{"number": 800 + i, "merged_at": None, "base": {"ref": "main"}, "head": {"ref": f"filler-{i}", "sha": "f" * 40, "repo": {"full_name": "owner/page2-repo"}}} for i in range(150)]
         env.add_repo("owner/page2-repo", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.15.0\n"}, branches=[{"name": "main", "protected": True, "commit": {"sha": "1" * 40}}, {"name": "feat/page2-orphan", "protected": False, "commit": {"sha": "5" * 40}}], closed_prs=page2_prs, compares={f"main...{'5' * 40}": {"status": "behind", "ahead_by": 0}}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "alice", "CODE_MOWER_OWNER_LOGIN": "alice"})
-        capped_prs = [{"number": 1, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "7" * 40, "base": {"ref": "main"}, "head": {"ref": "feat/prunable", "sha": "7" * 40, "repo": {"full_name": "owner/capped-repo"}}}] + [{"number": i + 2, "merged_at": None, "base": {"ref": "main"}, "head": {"ref": f"closed-{i}", "sha": "f" * 40, "repo": {"full_name": "owner/capped-repo"}}} for i in range(doctor_fleet.MAX_CLOSED_PR_PAGES * 100 + 25)]
-        env.add_repo("owner/capped-repo", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.15.0\n"}, branches=[{"name": "main", "protected": True, "commit": {"sha": "1" * 40}}, {"name": "feat/prunable", "protected": False, "commit": {"sha": "7" * 40}}, {"name": "feat/unmatched", "protected": False, "commit": {"sha": "6" * 40}}], closed_prs=capped_prs, compares={f"main...{'7' * 40}": {"status": "behind", "ahead_by": 0}}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "alice", "CODE_MOWER_OWNER_LOGIN": "alice"})
+        capped_branches = [{"name": "main", "protected": True, "commit": {"sha": "1" * 40}}, {"name": "feat/00-prunable", "protected": False, "commit": {"sha": "7" * 40}}] + [{"name": f"feat/{i + 1:02d}-extra", "protected": False, "commit": {"sha": "6" * 40}} for i in range(doctor_fleet.MAX_BRANCH_PR_LOOKUPS + 1)]
+        capped_prs = [{"number": 1, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "7" * 40, "base": {"ref": "main"}, "head": {"ref": "feat/00-prunable", "sha": "7" * 40, "repo": {"full_name": "owner/capped-repo"}}}]
+        env.add_repo("owner/capped-repo", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.15.0\n"}, branches=capped_branches, closed_prs=capped_prs, compares={f"main...{'7' * 40}": {"status": "behind", "ahead_by": 0}}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "alice", "CODE_MOWER_OWNER_LOGIN": "alice"})
         cm = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["owner/web-js-ok", "owner/web-js-drift", "owner/web-js-badspec", "owner/web-js-unparsed", "owner/web-js-empty", "owner/page2-repo", "owner/capped-repo"], gh_api=env.gh_api, prune_branch_fn=env.prune_branch, pypi_fetcher=lambda _t: "1.15.0", rules_check_fn=_OK_RULES, env={}))
         web_ok, web_drift, web_badspec, web_unparsed, web_empty = (cm[f"fleet.repo.owner/web-js-{k}.web_metadata"] for k in ("ok", "drift", "badspec", "unparsed", "empty"))
         self.assertEqual((web_ok.status, web_ok.detail["release_facts_found"], web_ok.detail["release_facts_path"], web_drift.status, web_badspec.status, web_unparsed.status, web_empty.status), (STATUS_PASS, True, "src/lib/release-facts.generated.js", STATUS_FAIL, STATUS_FAIL, STATUS_FAIL, STATUS_FAIL))
@@ -288,10 +304,86 @@ class DoctorFleetTests(unittest.TestCase):
         self.assertEqual([doctor_fleet._extract_release_fact_items("src/lib/release-facts.generated.js", s)[1] for s in ('// x\u2028export const CODE_MOWER_CLIENT_VERSION = "1.14.0";', '/* block */', 'export const A = "1"; export const CODE_MOWER_CLIENT_VERSION = "1.14.0";', 'export const CODE_MOWER_CLIENT_VERSION = 1;', 'export const CODE_MOWER_CLIENT_VERSION = "1.15.0";\nexport const CODE_MOWER_CLIENT_VERSION = "1.14.0";')], ["unsupported JS release-facts syntax", "unsupported JS release-facts syntax", "unparsed A declaration", "unparsed CODE_MOWER_CLIENT_VERSION declaration", "duplicate JS export: CODE_MOWER_CLIENT_VERSION"])
         self.assertFalse(any("owner/web-js-ok/pulls?state=closed" in ep for _, ep in env.calls))
         p2_chk, cap_chk = cm["fleet.repo.owner/page2-repo.orphan_branches"], cm["fleet.repo.owner/capped-repo.orphan_branches"]
-        cap_note = f"closed PR scan capped at {doctor_fleet.MAX_CLOSED_PR_PAGES * 100} PR(s) across {doctor_fleet.MAX_CLOSED_PR_PAGES} page(s); 1 candidate branch(es) unmatched"
-        self.assertEqual((p2_chk.status, p2_chk.detail["confirmed_merged"], p2_chk.detail["closed_pr_pages_scanned"], p2_chk.detail["closed_pr_history_truncated"], cap_chk.status, cap_chk.detail["closed_pr_pages_scanned"], cap_chk.detail["closed_prs_scanned"], cap_chk.detail["closed_pr_history_truncated"], cap_chk.detail["unconfirmed_branches"]), (STATUS_WARN, ["feat/page2-orphan"], 2, False, STATUS_WARN, doctor_fleet.MAX_CLOSED_PR_PAGES, doctor_fleet.MAX_CLOSED_PR_PAGES * 100, True, 1))
+        cap_note = f"closed PR lookup capped at {doctor_fleet.MAX_BRANCH_PR_LOOKUPS} branch(es); 2 candidate branch(es) skipped"
+        self.assertEqual((p2_chk.status, p2_chk.detail["confirmed_merged"], p2_chk.detail["closed_pr_pages_scanned"], p2_chk.detail["closed_pr_history_truncated"], cap_chk.status, cap_chk.detail["closed_pr_pages_scanned"], cap_chk.detail["closed_prs_scanned"], cap_chk.detail["closed_pr_history_truncated"], cap_chk.detail["unconfirmed_branches"]), (STATUS_WARN, ["feat/page2-orphan"], 1, False, STATUS_WARN, doctor_fleet.MAX_BRANCH_PR_LOOKUPS, 1, True, doctor_fleet.MAX_BRANCH_PR_LOOKUPS + 1))
         prune_chk = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["owner/capped-repo"], prune_merged_branches=True, gh_api=env.gh_api, prune_branch_fn=env.prune_branch, pypi_fetcher=lambda _t: "1.15.0", rules_check_fn=_OK_RULES, env={}))["fleet.repo.owner/capped-repo.orphan_branches"]
-        self.assertTrue(cap_note in cap_chk.message and cap_note in prune_chk.message and (prune_chk.status, prune_chk.detail["pruned"]) == (STATUS_WARN, ["feat/prunable"]))
+        self.assertTrue(cap_note in cap_chk.message and cap_note in prune_chk.message and (prune_chk.status, prune_chk.detail["pruned"]) == (STATUS_WARN, ["feat/00-prunable"]))
+
+    def test_per_branch_closed_pr_lookup_cases(self) -> None:
+        env = FakeFleetEnv(latest_ver="1.15.0")
+        pin = {"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.15.0\n"}
+        base_vars = {"CODE_MOWER_DECISION_AUTHORITIES": "alice", "CODE_MOWER_OWNER_LOGIN": "alice"}
+        noise_prs = [{"number": i, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "d" * 40, "base": {"ref": "main"}, "head": {"ref": f"hist-{i}", "sha": "e" * 40, "repo": {"full_name": "owner/busy"}}} for i in range(600)]
+
+        # 1. Zero candidate branches (default + protected + open-PR branch) makes zero closed-PR API calls.
+        env.add_repo("owner/zero-cands", files=pin, variables=base_vars, branches=[{"name": "main", "protected": True, "commit": {"sha": "1" * 40}}, {"name": "release", "protected": True, "commit": {"sha": "2" * 40}}, {"name": "feat/open", "protected": False, "commit": {"sha": "3" * 40}}], open_prs=[{"number": 5, "head": {"ref": "feat/open"}, "base": {"ref": "main"}}])
+        # 2. Active/WIP branch with 0 closed PRs on a busy (>500 PR) repo passes cleanly with zero truncation warning.
+        env.add_repo("owner/busy-wip", files=pin, variables=base_vars, branches=[{"name": "main", "protected": True, "commit": {"sha": "1" * 40}}, {"name": "feat/wip", "protected": False, "commit": {"sha": "4" * 40}}], closed_prs=noise_prs)
+        # 3. Special chars (feat/foo+bar, feat/a#1&b=c) are URL-encoded safely and matched even after 600+ newer PRs.
+        special_prs = [
+            *noise_prs,
+            {"number": 604, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "5" * 40, "base": {"ref": "main"}, "head": {"ref": "feat/foo+bar", "sha": "5" * 40, "repo": {"full_name": "owner/special"}}},
+            {"number": 605, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "6" * 40, "base": {"ref": "main"}, "head": {"ref": "feat/a#1&b=c", "sha": "6" * 40, "repo": {"full_name": "owner/special"}}},
+        ]
+        env.add_repo("owner/special", files=pin, variables=base_vars, branches=[{"name": "main", "protected": True, "commit": {"sha": "1" * 40}}, {"name": "feat/foo+bar", "protected": False, "commit": {"sha": "5" * 40}}, {"name": "feat/a#1&b=c", "protected": False, "commit": {"sha": "6" * 40}}], closed_prs=special_prs, compares={f"main...{'5' * 40}": {"status": "behind", "ahead_by": 0}, f"main...{'6' * 40}": {"status": "behind", "ahead_by": 0}})
+        # 4. Excess candidates beyond MAX_BRANCH_PR_LOOKUPS fail closed: skipped branches are never queried or pruned even if merged.
+        excess_branches = [{"name": "main", "protected": True, "commit": {"sha": "1" * 40}}] + [{"name": f"b/{i:02d}", "protected": False, "commit": {"sha": "7" * 40}} for i in range(doctor_fleet.MAX_BRANCH_PR_LOOKUPS)] + [{"name": "zz/skipped-merged", "protected": False, "commit": {"sha": "8" * 40}}]
+        excess_prs = [{"number": 900, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "8" * 40, "base": {"ref": "main"}, "head": {"ref": "zz/skipped-merged", "sha": "8" * 40, "repo": {"full_name": "owner/excess"}}}]
+        env.add_repo("owner/excess", files=pin, variables=base_vars, branches=excess_branches, closed_prs=excess_prs, compares={f"main...{'8' * 40}": {"status": "behind", "ahead_by": 0}})
+        # 5. Per-branch 10-PR history cap fails closed when unmatched, but stays clean when matched.
+        reused_prs = [{"number": i, "merged_at": None, "base": {"ref": "main"}, "head": {"ref": "feat/reused", "sha": "9" * 40, "repo": {"full_name": "owner/per-br-cap"}}} for i in range(doctor_fleet.CLOSED_PR_LOOKUP_PER_PAGE)]
+        env.add_repo("owner/per-br-cap", files=pin, variables=base_vars, branches=[{"name": "main", "protected": True, "commit": {"sha": "1" * 40}}, {"name": "feat/reused", "protected": False, "commit": {"sha": "9" * 40}}], closed_prs=reused_prs)
+        # 6. API error fails closed (STATUS_FAIL).
+        env.add_repo("owner/api-err", files=pin, variables=base_vars, branches=[{"name": "main", "protected": True, "commit": {"sha": "1" * 40}}, {"name": "feat/err", "protected": False, "commit": {"sha": "a" * 40}}], closed_prs=(500, "HTTP 500"))
+
+        cm = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["owner/zero-cands", "owner/busy-wip", "owner/special", "owner/excess", "owner/per-br-cap", "owner/api-err"], prune_merged_branches=True, gh_api=env.gh_api, prune_branch_fn=env.prune_branch, pypi_fetcher=lambda _t: "1.15.0", rules_check_fn=_OK_RULES, env={}))
+        self.assertFalse(any("owner/zero-cands/pulls?state=closed" in ep for _, ep in env.calls))
+        self.assertEqual((cm["fleet.repo.owner/zero-cands.orphan_branches"].status, cm["fleet.repo.owner/zero-cands.orphan_branches"].detail["closed_pr_pages_scanned"]), (STATUS_PASS, 0))
+        wip_chk = cm["fleet.repo.owner/busy-wip.orphan_branches"]
+        self.assertEqual((wip_chk.status, wip_chk.detail["closed_pr_pages_scanned"], wip_chk.detail["closed_pr_history_truncated"], wip_chk.detail["incomplete"]), (STATUS_PASS, 1, False, []))
+        spec_chk = cm["fleet.repo.owner/special.orphan_branches"]
+        self.assertEqual((spec_chk.status, sorted(spec_chk.detail["confirmed_merged"]), spec_chk.detail["closed_pr_history_truncated"], spec_chk.detail["incomplete"]), (STATUS_PASS, ["feat/a#1&b=c", "feat/foo+bar"], False, []))
+        self.assertIn(("GET", "repos/owner/special/pulls?state=closed&head=owner%3Afeat%2Ffoo%2Bbar&base=main&per_page=10"), env.calls)
+        self.assertIn(("GET", "repos/owner/special/pulls?state=closed&head=owner%3Afeat%2Fa%231%26b%3Dc&base=main&per_page=10"), env.calls)
+        exc_chk = cm["fleet.repo.owner/excess.orphan_branches"]
+        self.assertEqual((exc_chk.status, exc_chk.detail["confirmed_merged"], exc_chk.detail["pruned"], exc_chk.detail["closed_pr_pages_scanned"], exc_chk.detail["closed_pr_history_truncated"]), (STATUS_WARN, [], [], doctor_fleet.MAX_BRANCH_PR_LOOKUPS, True))
+        self.assertIn(f"closed PR lookup capped at {doctor_fleet.MAX_BRANCH_PR_LOOKUPS} branch(es); 1 candidate branch(es) skipped", exc_chk.detail["incomplete"])
+        self.assertFalse(any("zz%2Fskipped-merged" in ep for _, ep in env.calls))
+        pbr_chk = cm["fleet.repo.owner/per-br-cap.orphan_branches"]
+        self.assertEqual((pbr_chk.status, pbr_chk.detail["closed_pr_history_truncated"]), (STATUS_WARN, True))
+        self.assertIn(f"closed PR lookup capped at {doctor_fleet.CLOSED_PR_LOOKUP_PER_PAGE} PR(s) per branch; 1 candidate branch(es) unmatched", pbr_chk.detail["incomplete"])
+        err_chk = cm["fleet.repo.owner/api-err.orphan_branches"]
+        self.assertEqual((err_chk.status, err_chk.detail["pruned"]), (STATUS_FAIL, []))
+        self.assertIn("closed PR lookup failed (HTTP 500)", err_chk.detail["incomplete"])
+
+        # 7. Strict PR validation directly rejects unmerged, fork-repo, wrong-base, wrong-ref, wrong-sha, and bad-merge-sha PRs.
+        invalid_prs = [
+            {"number": 1, "merged_at": None, "merge_commit_sha": "5" * 40, "base": {"ref": "main"}, "head": {"ref": "feat/x", "sha": "5" * 40, "repo": {"full_name": "owner/repo"}}},
+            {"number": 2, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "5" * 40, "base": {"ref": "main"}, "head": {"ref": "feat/x", "sha": "5" * 40, "repo": {"full_name": "fork/repo"}}},
+            {"number": 3, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "5" * 40, "base": {"ref": "develop"}, "head": {"ref": "feat/x", "sha": "5" * 40, "repo": {"full_name": "owner/repo"}}},
+            {"number": 4, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "5" * 40, "base": {"ref": "main"}, "head": {"ref": "feat/other", "sha": "5" * 40, "repo": {"full_name": "owner/repo"}}},
+            {"number": 5, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "5" * 40, "base": {"ref": "main"}, "head": {"ref": "feat/x", "sha": "6" * 40, "repo": {"full_name": "owner/repo"}}},
+            {"number": 6, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "not-a-sha", "base": {"ref": "main"}, "head": {"ref": "feat/x", "sha": "5" * 40, "repo": {"full_name": "owner/repo"}}},
+        ]
+        self.assertEqual(
+            doctor_fleet._scan_closed_prs_for_branches(lambda *_a, **_kw: (invalid_prs, 200, None), "owner/repo", "main", [("feat/x", "5" * 40)], timeout=5.0),
+            ({}, len(invalid_prs), 1, 0, 0, None),
+        )
+
+        # 8. Partial API failure refuses to prune ANY branch and preserves already-known truncation flags.
+        env2 = FakeFleetEnv(latest_ver="1.15.0")
+        part_branches = [{"name": "main", "protected": True, "commit": {"sha": "1" * 40}}, {"name": "a/ok", "protected": False, "commit": {"sha": "5" * 40}}, {"name": "b/cap", "protected": False, "commit": {"sha": "9" * 40}}, {"name": "c/boom", "protected": False, "commit": {"sha": "6" * 40}}] + [{"name": f"d/{i:02d}", "protected": False, "commit": {"sha": "7" * 40}} for i in range(doctor_fleet.MAX_BRANCH_PR_LOOKUPS)]
+        part_prs = [{"number": 1, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "5" * 40, "base": {"ref": "main"}, "head": {"ref": "a/ok", "sha": "5" * 40, "repo": {"full_name": "owner/partial-err"}}}] + [{"number": 10 + i, "merged_at": None, "base": {"ref": "main"}, "head": {"ref": "b/cap", "sha": "9" * 40, "repo": {"full_name": "owner/partial-err"}}} for i in range(doctor_fleet.CLOSED_PR_LOOKUP_PER_PAGE)]
+        env2.add_repo("owner/partial-err", files=pin, variables=base_vars, branches=part_branches, closed_prs=part_prs, compares={f"main...{'5' * 40}": {"status": "behind", "ahead_by": 0}})
+        def _fail_third_branch(ep: str, **kw):
+            if "head=owner%3Ac%2Fboom" in ep:
+                return None, 500, "HTTP 500"
+            return env2.gh_api(ep, **kw)
+        part_chk = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["owner/partial-err"], prune_merged_branches=True, gh_api=_fail_third_branch, prune_branch_fn=env2.prune_branch, pypi_fetcher=lambda _t: "1.15.0", rules_check_fn=_OK_RULES, env={}))["fleet.repo.owner/partial-err.orphan_branches"]
+        self.assertEqual((part_chk.status, env2.pruned, part_chk.detail["closed_pr_history_truncated"]), (STATUS_FAIL, [], True))
+        self.assertIn("refusing to prune branches because closed PR lookup failed (HTTP 500)", part_chk.message)
+        self.assertIn(f"closed PR lookup capped at {doctor_fleet.MAX_BRANCH_PR_LOOKUPS} branch(es); 3 candidate branch(es) skipped", part_chk.detail["incomplete"])
+        self.assertIn(f"closed PR lookup capped at {doctor_fleet.CLOSED_PR_LOOKUP_PER_PAGE} PR(s) per branch; 1 candidate branch(es) unmatched", part_chk.detail["incomplete"])
 
     def test_fleet_branch_protection_visibility(self) -> None:
         env = FakeFleetEnv()
