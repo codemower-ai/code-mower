@@ -567,6 +567,9 @@ def _wait_draining_worker_ready(
                     max_old_seen = max(max_old_seen, o_seen)
                     min_seen = max(min_seen, o_seen)
                 old_offline = (new_wid == old_wid) or (old_row is not None and _is_confirmed_offline(old_row) and (o_seen := _finite_float(old_row.get("last_seen_at"))) is not None and o_seen >= max_old_seen)
+                for row in all_rows:
+                    if row.get("worker_id") in (new_wid, locked_wid) and not _is_online_row(row) and (off_seen := _finite_float(row.get("last_seen_at"))) is not None:
+                        min_seen = max(min_seen, off_seen)
                 exact_rows = [w for w in all_rows if w.get("worker_id") == new_wid]
                 target_row = next((w for w in exact_rows if _is_online_row(w)), None)
                 resolved_wid: str | None = new_wid if target_row is not None else None

@@ -703,8 +703,11 @@ def _match_online_worker(workers: Sequence[Any], norm_wid: str | None, *, inferr
     cand_host = row_host.strip() if isinstance(row_host, str) and row_host.strip() else cand_prefix
     lanes_ok = bool(expected_lanes) and isinstance(cl := cand.get("lanes"), list) and all(isinstance(x, str) and x.strip() for x in cl) and {x.strip().lower() for x in cl} == {x.strip().lower() for x in expected_lanes}
     ver_ok = isinstance(expected_version, str) and bool(expected_version.strip()) and isinstance(cv := cand.get("version"), str) and cv.strip() == expected_version.strip()
-    host_ok = any(_hosts_compatible(h, cand_host) for h in hints) and (expected_lanes is None or lanes_ok)
     cand_labels = _host_labels(cand_host)
+    if cand_labels is not None and len(cand_labels) > 1 and any((hl := _host_labels(h)) is not None and len(hl) > 1 for h in hints):
+        host_ok = any(_host_labels(h) == cand_labels for h in hints) and (expected_lanes is None or lanes_ok)
+    else:
+        host_ok = any(_hosts_compatible(h, cand_host) for h in hints) and (expected_lanes is None or lanes_ok)
     bonjour_ok = allow_macos_bonjour_fallback and len(online_rows) == 1 and lanes_ok and ver_ok and cand_labels is not None and len(cand_labels) == 1 and (any(_is_macos_generic_host(h) for h in hints) or _is_macos_generic_host(cand_host))
     return (cand, cand_wid, len(online_rows)) if (host_ok or bonjour_ok) else (None, None, len(online_rows))
 def verify_control_plane_pairing(control_plane_url: str, *, token: str | None = None, check_auth: bool = False, allow_insecure_localhost: bool = False, timeout: float = worker.DEFAULT_HTTP_TIMEOUT_SECONDS, http_get: HttpGetFn | None = None, worker_id: str | None = None, inferred_pid: int | None = None, local_host: str | None = None, local_hosts: Sequence[str] | None = None, expected_lanes: Sequence[str] | None = None, expected_version: str | None = None, allow_macos_bonjour_fallback: bool = False, skip_readyz: bool = False) -> dict[str, Any]:
