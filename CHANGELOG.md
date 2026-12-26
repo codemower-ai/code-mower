@@ -5,6 +5,8 @@ project used alpha/beta prerelease tags while the first-user setup path,
 provider posture, and optional cloud sharing loop were hardening; v1.0 and
 later entries are regular releases.
 
+## Unreleased
+
 ## 3.3.0 — Preset-Aware P2 Convergence, Unified Fleet `worker_host`, Self-Update Propagation Retry, Probe Trust Hardening, and Automated Active-Doc Rendering
 
 Code Mower 3.3.0 tunes preset-aware `p2_round_limit` defaults with fail-closed
