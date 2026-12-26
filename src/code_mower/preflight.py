@@ -61,6 +61,7 @@ PREFLIGHT_BANNER = "PRE-FLIGHT ONLY — NOT MERGE AUTHORITY (does not satisfy co
 VERDICT_SCHEMA_PATH = Path(__file__).resolve().with_name("codex_audit_verdict.schema.json")
 DEFAULT_BASE_REF = "origin/main"
 DEFAULT_TIMEOUT_SECONDS = 180
+DEFAULT_ANTIGRAVITY_TIMEOUT_SECONDS = gemini_cli_audit_pr.DEFAULT_TIMEOUT_SECONDS
 MAX_TIMEOUT_SECONDS = 1800
 MAX_PROMPT_DIFF_BYTES = 200 * 1024
 MAX_RUNNER_OUTPUT_BYTES = 2 * 1024 * 1024
@@ -1134,7 +1135,11 @@ def run_antigravity_lane_subprocess(
     except OSError as exc:
         raise PreflightError("RUNNER_FAILED", f"antigravity {context_label} invocation failed") from exc
     if result.timed_out:
-        raise PreflightError("RUNNER_TIMEOUT", f"antigravity {context_label} lane timed out")
+        raise PreflightError(
+            "RUNNER_TIMEOUT",
+            f"antigravity {context_label} lane timed out after {request.timeout_seconds}s "
+            "(rerun with --timeout <seconds> to increase the limit)",
+        )
     if result.stdout_exceeded or result.stderr_exceeded:
         raise PreflightError("INVALID_RUNNER_OUTPUT", f"{context_label} lane antigravity output exceeded size limit")
     if result.returncode != 0:
@@ -1199,7 +1204,11 @@ def _exec_lane_subprocess(
     except OSError as exc:
         raise PreflightError("RUNNER_FAILED", f"{lane} preflight invocation failed") from exc
     if result.timed_out:
-        raise PreflightError("RUNNER_TIMEOUT", f"{lane} preflight lane timed out")
+        raise PreflightError(
+            "RUNNER_TIMEOUT",
+            f"{lane} preflight lane timed out after {timeout}s "
+            "(rerun with --timeout <seconds> to increase the limit)",
+        )
     if result.stdout_exceeded or result.stderr_exceeded:
         raise PreflightError("INVALID_RUNNER_OUTPUT", f"preflight lane {lane} output exceeded size limit")
     if result.returncode != 0:
@@ -1626,12 +1635,16 @@ def _build_policy_compliance(
     }
 
 
+def _default_timeout_for_lane(lane: str) -> int:
+    return DEFAULT_ANTIGRAVITY_TIMEOUT_SECONDS if lane == "antigravity" else DEFAULT_TIMEOUT_SECONDS
+
+
 def run_preflight(
     *, repo_root: Path | str = ".", base_ref: str = DEFAULT_BASE_REF, builder: str | None = None,
     lane: str = "auto", fail_on: str | None = None, policy_profile: str | None = None,
     allow_empty: bool = False,
     allow_oversized_pr: bool = False,
-    timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS, env: Mapping[str, str] | None = None,
+    timeout_seconds: int | None = None, env: Mapping[str, str] | None = None,
     runner: RunnerCallable | None = None,
     budget_thresholds: pr_budget.PrBudgetThresholds | None = None,
     max_loc: int | None = None,
@@ -1654,7 +1667,9 @@ def run_preflight(
             raise PreflightError("INVALID_FAIL_ON", "fail-on severity must be p0, p1, or p2")
     else:
         fail_on_explicit = None
-    if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int) or not (1 <= timeout_seconds <= MAX_TIMEOUT_SECONDS):
+    if timeout_seconds is not None and (
+        isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int) or not (1 <= timeout_seconds <= MAX_TIMEOUT_SECONDS)
+    ):
         raise PreflightError("INVALID_TIMEOUT", f"timeout must be an integer between 1 and {MAX_TIMEOUT_SECONDS}")
     if budget_thresholds is not None and not isinstance(budget_thresholds, pr_budget.PrBudgetThresholds):
         raise PreflightError("INVALID_BUDGET", "budget thresholds must be a PrBudgetThresholds instance")
@@ -1793,11 +1808,12 @@ def run_preflight(
     lane_results: list[dict[str, Any]] = []
     combined_prepared: list[dict[str, Any]] = []
     for selected_lane in selected_lanes:
+        lane_timeout = _default_timeout_for_lane(selected_lane) if timeout_seconds is None else timeout_seconds
         request = PreflightLaneRequest(
             lane=selected_lane, base_ref=diff.base_ref, base_sha=diff.base_sha, head_sha=diff.head_sha,
             diff_text=diff.diff_text, diff_summary=diff.summary_dict(),
             prompt=build_preflight_prompt(diff, lane=selected_lane, repo_root=root, fail_on=fail_on_upper, prior_p2_files=prior_p2_files),
-            repo_root=root, timeout_seconds=timeout_seconds,
+            repo_root=root, timeout_seconds=lane_timeout,
             diff_incomplete_reason=gitlink_incomplete_reason,
             mode_change_line_counts=diff.mode_change_line_counts,
             effort=lane_efforts[selected_lane],
@@ -1999,7 +2015,15 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--allow-empty", action="store_true", help="Allow running on an empty diff.")
     parser.add_argument("--allow-oversized-pr", action="store_true", help="Review despite exceeding the LOC or file limit.")
-    parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Per-lane timeout in seconds.")
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=None,
+        help=(
+            f"Per-lane timeout in seconds (default: {DEFAULT_TIMEOUT_SECONDS}s for codex/claude, "
+            f"{DEFAULT_ANTIGRAVITY_TIMEOUT_SECONDS}s for antigravity)."
+        ),
+    )
     parser.add_argument("--max-loc", type=int, default=None, help=f"Max changed LOC (default: policy budgets.max_pr_lines or {pr_budget.DEFAULT_MAX_LOC}).")
     parser.add_argument("--max-files", type=int, default=None, help=f"Max changed files (default: {pr_budget.DEFAULT_MAX_FILES}).")
     parser.add_argument("--max-diff-bytes", type=int, default=None, help=f"Advisory PR budget max diff bytes (default: policy budgets.max_diff_bytes or {pr_budget.DEFAULT_MAX_DIFF_BYTES}).")
