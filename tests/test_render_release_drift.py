@@ -168,3 +168,106 @@ class RenderReleaseActiveDocDriftTests(unittest.TestCase):
         self.assertIn("3.1.0", (repo / "src/config.py").read_text(encoding="utf-8"))
         (repo / "docs/docs-manifest.yml").unlink()
         self.assertEqual(render_release.render(repo, check=True), [])
+
+    def test_simulated_340_bump_syncs_1557_and_active_supporting_docs_without_overmatching(self) -> None:
+        repo = self._make_repo("3.3.1")
+        fixtures = {
+            "docs/pypi-release.md": (
+                f"{render_release.START}\nplaceholder\n{render_release.END}\n"
+                "1. Choose the exact release tag, such as `v3.3.1`.\n"
+                "   in `pyproject.toml` and `src/code_mower/__init__.py` to `3.3.1`.\n"
+                "2. Add exactly one matching `## 3.3.1` (or `## v3.3.1`) CHANGELOG heading.\n"
+                "   A neutral heading such as `## 3.3.1 — release` works.\n"
+                ".venv/bin/python src/code_mower/release_identity.py --tag v3.3.1\n"
+                "substitute v3.3.1: its candidate-before-tag procedure is current.\n"
+                'RELEASE_VERSION="${RELEASE_VERSION:-3.3.1}"\n'
+                'export RELEASE_VERSION="${RELEASE_VERSION:-3.3.1}"\n'
+                "run `python src/code_mower/release_identity.py --tag vX.Y.Z`\n"
+            ),
+            "docs/install.md": (
+                f"{render_release.START}\nplaceholder\n{render_release.END}\n"
+                "`code-mower --version` must print `code-mower 3.3.1`.\n"
+                "Expect `code-mower 3.3.1` after reinstall.\n"
+                "In v3.3.1, new repositories use `.code-mower/policy.yml`.\n"
+                "Confirm `v3.3.1` is published before using the `v3.3.1` pin below.\n"
+                "**Pure Cloud Gate (`v3.3.1`).** Follow the [zero-workflow onboarding guide](v2-zero-workflow-onboarding.md)\n"
+            ),
+            "docs/early-adopter-invite-runbook.md": (
+                "Start here (v3.3.1):\nhttps://github.com/codemower-ai/code-mower/blob/v3.3.1/docs/try-in-10-minutes.md\n"
+            ),
+            "docs/thin-onboarding.md": (
+                "In `v3.3.1`, Code Mower's standard onboarding is **zero-workflow**.\n"
+                "> **v3.3.1 zero-workflow (recommended):** As of `v3.0.0`, init emits policy.yml.\n"
+            ),
+            "docs/graphify-setup.md": (
+                "Graphify landed in v1.4.0, shipped in v1.4.1, extended in v1.5.0, and remain available in current v3.3.1.\n"
+                "Install `graphifyy==0.9.58` (not in v1.4.2).\n"
+            ),
+            "docs/v2-zero-workflow-onboarding.md": "Verify the v3.3.1 tag and `code-mower==3.3.1` on PyPI.\n",
+            "docs/public-release-checklist.md": (
+                "v3.3.1 uses the exact install pin `code-mower==3.3.1`.\n"
+                "Use [v3.3.1 qualification contract](v331-qualification.md) and [candidate runbook](v331-release-runbook.md).\n"
+                "- The v3.3.1 source defines package-index entrypoint `code-mower==3.3.1`\n"
+                "  (GitHub tag `v3.3.1`). Confirm that the tag and package version are published.\n"
+                "- The v3.3.1 supervised-pilot source includes Python 3.12+ hardening.\n"
+                "Historical [v3.3.0 qualification](v330-qualification.md) and [source inventory](v220-qualification.md#source-inventory).\n"
+            ),
+            "docs/quickstart.md": (
+                "illustrative shape, not the v3.3.1 source pin).\n`3.3.1` is the supervised-pilot release line.\n"
+                "See [the candidate runbook](v331-release-runbook.md).\n"
+            ),
+            "docs/upgrade-existing-repo.md": "## 2. Upgrade The Tool To v3.3.1\n",
+            "docs/first-user-install-rehearsal.md": (
+                "v3.3.1 sequence. For v3.3.1 build the merge-SHA candidate first, apply the\n"
+                "[v3.3.1 qualification contract](v331-qualification.md) and [the current runbook](v331-release-runbook.md).\n"
+            ),
+            "docs/first-run-transcript.md": "Start here (v1.4.0):\nExpect `code-mower 1.4.0`.\n",
+            "docs/early-adopter-v05.md": "Start here (v0.5.0):\nInstall `code-mower==0.5.0`.\n",
+        }
+        supporting = {"docs/early-adopter-invite-runbook.md", "docs/thin-onboarding.md", "docs/first-run-transcript.md", "docs/early-adopter-v05.md"}
+        for rel, body in fixtures.items():
+            (repo / rel).write_text(body, encoding="utf-8")
+        (repo / "docs/docs-manifest.yml").write_text(yaml.safe_dump({"documents": [
+            {"path": rel, "status": "supporting" if rel in supporting else "canonical"} for rel in fixtures
+        ]}), encoding="utf-8")
+        render_release.render(repo, check=False)
+        self.assertEqual(render_release.render(repo, check=True), [])
+
+        for rel in ("docs/v340-release-notes.md", "docs/v340-qualification.md", "docs/v340-release-runbook.md"):
+            (repo / rel).write_text("synthetic\n", encoding="utf-8")
+        (repo / "pyproject.toml").write_text('[project]\nname = "code-mower"\nversion = "3.4.0"\n', encoding="utf-8")
+        manifest = yaml.safe_load((repo / release_metadata.MANIFEST_PATH).read_text(encoding="utf-8"))
+        manifest.update(
+            version="3.4.0", previous_version="3.3.1", tag="v3.4.0", package_spec="code-mower==3.4.0",
+            documents={**manifest["documents"], "notes": "docs/v340-release-notes.md", "qualification": "docs/v340-qualification.md", "runbook": "docs/v340-release-runbook.md"},
+        )
+        (repo / release_metadata.MANIFEST_PATH).write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
+
+        with self.assertRaisesRegex(ValueError, "active-doc version drift detected"):
+            render_release.render(repo, check=True)
+        expected_changed = ["README.md", *sorted(set(fixtures) - {"docs/first-run-transcript.md", "docs/early-adopter-v05.md"})]
+        self.assertEqual(render_release.render(repo, check=False), expected_changed)
+        self.assertEqual(render_release.render(repo, check=True), [])
+        for rel in expected_changed[1:]:
+            self.assertNotIn("3.3.1", (repo / rel).read_text(encoding="utf-8"), rel)
+        self.assertIn("release_identity.py --tag vX.Y.Z", (repo / "docs/pypi-release.md").read_text(encoding="utf-8"))
+        self.assertIn("As of `v3.0.0`", (repo / "docs/thin-onboarding.md").read_text(encoding="utf-8"))
+        graphify_text = (repo / "docs/graphify-setup.md").read_text(encoding="utf-8")
+        for preserved in ("v1.4.0", "v1.4.1", "v1.5.0", "v1.4.2", "graphifyy==0.9.58"):
+            self.assertIn(preserved, graphify_text)
+        checklist_text = (repo / "docs/public-release-checklist.md").read_text(encoding="utf-8")
+        for expected in ("[v3.4.0 qualification contract](v340-qualification.md)", "[candidate runbook](v340-release-runbook.md)", "[v3.3.0 qualification](v330-qualification.md)", "[source inventory](v220-qualification.md#source-inventory)"):
+            self.assertIn(expected, checklist_text)
+        self.assertIn("code-mower 1.4.0", (repo / "docs/first-run-transcript.md").read_text(encoding="utf-8"))
+        self.assertIn("code-mower==0.5.0", (repo / "docs/early-adopter-v05.md").read_text(encoding="utf-8"))
+
+        # Frozen allowlisted doc is never mutated, and symlinked supporting doc fails closed.
+        (repo / "docs/thin-onboarding.md").write_text("In `v3.3.1`, Code Mower's standard onboarding.\n", encoding="utf-8")
+        (repo / "docs/docs-manifest.yml").write_text(yaml.safe_dump({"documents": [
+            {"path": "docs/install.md", "status": "canonical"}, {"path": "docs/thin-onboarding.md", "status": "frozen"},
+        ]}), encoding="utf-8")
+        self.assertEqual(render_release.find_active_doc_version_drift(repo, "3.4.0"), [])
+        (repo / "docs/thin-onboarding.md").unlink()
+        (repo / "docs/thin-onboarding.md").symlink_to(repo / "docs/install.md")
+        (repo / "docs/docs-manifest.yml").write_text(yaml.safe_dump({"documents": [{"path": "docs/thin-onboarding.md", "status": "supporting"}]}), encoding="utf-8")
+        self.assertRaisesRegex(ValueError, "refusing symlinked path", render_release.find_active_doc_version_drift, repo, "3.4.0")

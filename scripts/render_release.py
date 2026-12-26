@@ -23,6 +23,10 @@ END = "<!-- code-mower:release-facts:end -->"
 HIST_START = "<!-- code-mower:historical:start -->"
 HIST_END = "<!-- code-mower:historical:end -->"
 _EXCLUDED_DOC_RE = re.compile(r"(?:^docs/archive/|^docs/v[0-9]+(?:[-.][0-9]+)*-(?:release-notes|qualification|release-runbook|truth-baseline|effectiveness-assessment|context-qualification|guided-context-qualification)\.md\Z|^docs/release-history\.md\Z)")
+_ACTIVE_SUPPORTING_DOCS: frozenset[str] = frozenset({
+    "docs/early-adopter-invite-runbook.md",
+    "docs/thin-onboarding.md",
+})
 _PEP440_VER = r"(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)+(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview)[-_.]?[0-9]*)?(?:(?:-[0-9]+)|(?:[-_.]?(?:post|rev|r)[-_.]?[0-9]*))?(?:[-_.]?dev[-_.]?[0-9]*)?(?:\+[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*)?"
 _VER_END = r"(?![0-9A-Za-z_+-]|\.[0-9A-Za-z*])"
 _CLI_VAL = r"""(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s`'"|;&()-][^\s`'"|;&()]*)"""
@@ -33,11 +37,41 @@ _PIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("github-tag-url", re.compile(rf"(?<![A-Za-z0-9.-])github\.com/codemower-ai/code-mower/(?:blob|releases/tag)/v({_PEP440_VER})(?:/|{_VER_END})")),
     ("source-identity", re.compile(rf"This source defines Code Mower `?v({_PEP440_VER})`?{_VER_END}")),
     ("cli-version-flag", re.compile(rf"(?<![A-Za-z0-9_.-])code-mower[ \t]+(?:self-update|upgrade){_CLI_FLAGS}[ \t]+--(?:version(?:[ \t]+|=)[\"']?v?|pin(?:[ \t]+|=)[\"']?v)({_PEP440_VER}){_VER_END}")),
+    ("release-version-default", re.compile(rf"(?<![A-Za-z0-9_])RELEASE_VERSION=\"?\$\{{RELEASE_VERSION:-({_PEP440_VER})\}}\"?")),
+    ("release-identity-tag", re.compile(rf"(?<![A-Za-z0-9_.-])release_identity\.py[ \t]+--tag(?:[ \t]+|=)[\"']?v({_PEP440_VER}){_VER_END}")),
+    ("pypi-tag-example", re.compile(rf"Choose the exact release tag, such as `v({_PEP440_VER})`")),
+    ("pypi-init-version", re.compile(rf"in `pyproject\.toml` and `src/code_mower/__init__\.py` to `({_PEP440_VER})`")),
+    ("pypi-changelog-num", re.compile(rf"Add exactly one matching `## ({_PEP440_VER})`")),
+    ("pypi-changelog-vtag", re.compile(rf"\(or `## v({_PEP440_VER})`\) CHANGELOG heading")),
+    ("pypi-neutral-heading", re.compile(rf"A neutral heading such as `## ({_PEP440_VER}) — release`")),
+    ("pypi-substitute-note", re.compile(rf"^substitute v({_PEP440_VER}): its candidate-before-tag procedure")),
+    ("cli-version-output", re.compile(rf"(?<![A-Za-z0-9_])(?:must print|Expect)[ \t]+`code-mower[ \t]+({_PEP440_VER})`")),
+    ("invite-start-here", re.compile(rf"(?<!\S)Start here \(v({_PEP440_VER})\):")),
+    ("thin-onboarding-intro", re.compile(rf"(?<!\S)In `v({_PEP440_VER})`, Code Mower's standard onboarding\b")),
+    ("thin-onboarding-callout", re.compile(rf"^>[ \t]+\*\*v({_PEP440_VER}) zero-workflow\b")),
+    ("current-version-phrase", re.compile(rf"\band remain available in current v({_PEP440_VER}){_VER_END}")),
+    ("install-migration-intro", re.compile(rf"^In v({_PEP440_VER}), (?:new repositories use|legacy copied-workflow)\b")),
+    ("confirm-tag-published", re.compile(rf"\bConfirm `v({_PEP440_VER})` is published\b")),
+    ("use-tag-pin-below", re.compile(rf"\bbefore using the `v({_PEP440_VER})` pin below\b")),
+    ("verify-tag-and-spec", re.compile(rf"\bVerify the v({_PEP440_VER}) tag and `code-mower==")),
+    ("uses-exact-install-pin", re.compile(rf"(?<!\S)v({_PEP440_VER}) uses the exact install pin `code-mower==")),
+    ("source-defines-entrypoint", re.compile(rf"\bThe v({_PEP440_VER}) source defines package-index entrypoint\b")),
+    ("checklist-pilot-source", re.compile(rf"\bThe v({_PEP440_VER}) supervised-pilot source includes\b")),
+    ("github-tag-paren", re.compile(rf"\(GitHub tag `v({_PEP440_VER})`\)\. Confirm that the tag and package version are published\b")),
+    ("install-cloud-gate-ver", re.compile(rf"\*\*Pure Cloud Gate \(`v({_PEP440_VER})`\)\.\*\* Follow the \[zero-workflow onboarding guide\]")),
+    ("upgrade-tool-heading", re.compile(rf"^## 2\. Upgrade The Tool To v({_PEP440_VER}){_VER_END}")),
+    ("quickstart-source-pin", re.compile(rf"\bnot the v({_PEP440_VER}) source pin\)")),
+    ("quickstart-release-line", re.compile(rf"^`({_PEP440_VER})` is the supervised-pilot release line\.")),
+    ("readme-after-pub", re.compile(rf"\bAfter v({_PEP440_VER}) publication, use the$")),
+    ("rehearsal-sequence", re.compile(rf"^v({_PEP440_VER}) sequence\.")),
+    ("rehearsal-candidate-first", re.compile(rf"\bFor v({_PEP440_VER}) build the merge-SHA candidate first\b")),
 )
 _MD_TAG_LINK_RE = re.compile(
     rf"\[([^\[\]\n]+)\]\((https?://github\.com/codemower-ai/code-mower/(?:blob|releases/tag)/v({_PEP440_VER})(?:/|{_VER_END})[^)\s]*)\)"
 )
 _LABEL_VTAG_RE = re.compile(rf"(?<![A-Za-z0-9_.-])v({_PEP440_VER}){_VER_END}")
+_QUALIFICATION_LINK_RE = re.compile(rf"\[v({_PEP440_VER}) qualification contract\]\((v[0-9a-zA-Z._-]+-qualification\.md)\)")
+_RUNBOOK_LINK_RE = re.compile(r"\[((?:the )?(?:candidate|current) runbook)\]\((v[0-9a-zA-Z._-]+-release-runbook\.md)\)")
 
 
 def _replace_region(text: str, body: str, path: Path) -> str:
@@ -143,12 +177,14 @@ def _load_canonical_doc_paths(repo_root: Path) -> set[str] | None:
     for entry in docs:
         if not isinstance(entry, dict):
             raise ValueError("docs/docs-manifest.yml entries must be mappings")
-        if entry.get("status") != "canonical":
-            continue
+        status = entry.get("status")
         rel = entry.get("path")
-        if not isinstance(rel, str) or not rel.strip():
-            raise ValueError("docs/docs-manifest.yml canonical entry is missing path")
-        out.add(_resolve_doc_path(root, Path(rel)).relative_to(root).as_posix())
+        if status == "canonical":
+            if not isinstance(rel, str) or not rel.strip():
+                raise ValueError("docs/docs-manifest.yml canonical entry is missing path")
+            out.add(_resolve_doc_path(root, Path(rel)).relative_to(root).as_posix())
+        elif status == "supporting" and isinstance(rel, str) and Path(rel.strip()).as_posix() in _ACTIVE_SUPPORTING_DOCS:
+            out.add(_resolve_doc_path(root, Path(rel.strip())).relative_to(root).as_posix())
     return out
 
 
@@ -184,10 +220,13 @@ def _iter_active_doc_paths(root: Path) -> list[Path]:
     return candidates + sorted(found, key=lambda p: p.relative_to(root).as_posix())
 
 
-def _scan_and_rewrite_doc(text: str, rel: str, current_version: str) -> tuple[str, list[str]]:
+def _scan_and_rewrite_doc(
+    text: str, rel: str, current_version: str, *, doc_links: tuple[str, str] | None = None,
+) -> tuple[str, list[str]]:
     findings: list[str] = []
     out_lines: list[str] = []
     in_hist = False
+    qual_doc, runbook_doc = doc_links if doc_links is not None else (None, None)
     for lineno, raw_line in enumerate(text.splitlines(keepends=True), 1):
         line = raw_line.rstrip("\r\n")
         eol = raw_line[len(line):]
@@ -212,6 +251,19 @@ def _scan_and_rewrite_doc(text: str, rel: str, current_version: str) -> tuple[st
             s, e = tags[0].start(1), tags[0].end(1)
             return f"[{label[:s]}{current_version}{label[e:]}]({url})"
         updated = _MD_TAG_LINK_RE.sub(_sync_md_tag_link, updated)
+        if qual_doc is not None and runbook_doc is not None:
+            def _sync_qual(m: re.Match[str], lineno: int = lineno) -> str:
+                if m.group(1) == current_version and m.group(2) == qual_doc:
+                    return m.group(0)
+                findings.append(f"{rel}:{lineno}: stale qualification-link {m.group(2)!r} (expected {qual_doc!r})")
+                return f"[v{current_version} qualification contract]({qual_doc})"
+            def _sync_runbook(m: re.Match[str], lineno: int = lineno) -> str:
+                if m.group(2) == runbook_doc:
+                    return m.group(0)
+                findings.append(f"{rel}:{lineno}: stale runbook-link {m.group(2)!r} (expected {runbook_doc!r})")
+                return f"[{m.group(1)}]({runbook_doc})"
+            updated = _QUALIFICATION_LINK_RE.sub(_sync_qual, updated)
+            updated = _RUNBOOK_LINK_RE.sub(_sync_runbook, updated)
         for kind, rx in _PIN_PATTERNS:
             def _sub(m: re.Match[str], kind: str = kind, lineno: int = lineno) -> str:
                 if (found := m.group(1)) == current_version:
@@ -236,13 +288,16 @@ def _write_exact(path: Path, content: str) -> None:
         fh.write(content)
 
 
-def _stage_active_docs(root: Path, current_version: str, staged: dict[Path, tuple[str, str]]) -> list[str]:
+def _stage_active_docs(
+    root: Path, current_version: str, staged: dict[Path, tuple[str, str]],
+    *, doc_links: tuple[str, str] | None = None,
+) -> list[str]:
     findings: list[str] = []
     for path in _iter_active_doc_paths(root):
         rel = path.relative_to(root).as_posix()
         orig = staged[path][0] if path in staged else _read_exact(path)
         cur = staged[path][1] if path in staged else orig
-        rewritten, doc_findings = _scan_and_rewrite_doc(cur, rel, current_version)
+        rewritten, doc_findings = _scan_and_rewrite_doc(cur, rel, current_version, doc_links=doc_links)
         findings.extend(doc_findings)
         if rewritten != orig:
             staged[path] = (orig, rewritten)
@@ -260,14 +315,18 @@ def _commit_staged(root: Path, staged: dict[Path, tuple[str, str]]) -> list[str]
     return sorted(changed, key=lambda p: (p != "README.md", p))
 
 
-def find_active_doc_version_drift(repo_root: Path, current_version: str) -> list[str]:
-    return _stage_active_docs(repo_root.expanduser().resolve(), current_version, {})
+def find_active_doc_version_drift(
+    repo_root: Path, current_version: str, *, doc_links: tuple[str, str] | None = None,
+) -> list[str]:
+    return _stage_active_docs(repo_root.expanduser().resolve(), current_version, {}, doc_links=doc_links)
 
 
-def sync_active_doc_version_pins(repo_root: Path, current_version: str, *, check: bool = False) -> list[str]:
+def sync_active_doc_version_pins(
+    repo_root: Path, current_version: str, *, check: bool = False, doc_links: tuple[str, str] | None = None,
+) -> list[str]:
     root = repo_root.expanduser().resolve()
     staged: dict[Path, tuple[str, str]] = {}
-    findings = _stage_active_docs(root, current_version, staged)
+    findings = _stage_active_docs(root, current_version, staged, doc_links=doc_links)
     if check:
         if findings:
             raise ValueError("active-doc version drift detected:\n  " + "\n  ".join(findings))
@@ -280,6 +339,7 @@ def render(repo_root: Path, *, check: bool) -> list[str]:
     _resolve_repo_path(root, Path("release.yml"))
     metadata = load_release_metadata(root)
     current_version = _current_package_version(root, metadata.version)
+    doc_links = (Path(metadata.documents["qualification"]).name, Path(metadata.documents["runbook"]).name)
     regions = {
         Path("README.md"): _readme_body(metadata),
         Path(metadata.documents["installation"]): _install_body(metadata),
@@ -290,18 +350,18 @@ def render(repo_root: Path, *, check: bool) -> list[str]:
     for relative, body in regions.items():
         path = _resolve_doc_path(root, relative, allow_readme=True)
         orig = _read_exact(path)
-        _scan_and_rewrite_doc(orig, relative.as_posix(), current_version)
+        _scan_and_rewrite_doc(orig, relative.as_posix(), current_version, doc_links=doc_links)
         rendered = _replace_region(orig, body, path)
         if orig != rendered:
             region_changed.append(relative.as_posix())
             staged[path] = (orig, rendered)
     if check:
-        drift = find_active_doc_version_drift(root, current_version)
+        drift = find_active_doc_version_drift(root, current_version, doc_links=doc_links)
         errors = [*(["release facts are stale in: " + ", ".join(region_changed)] if region_changed else []), *(["active-doc version drift detected:\n  " + "\n  ".join(drift)] if drift else [])]
         if errors:
             raise ValueError("; ".join(errors))
         return []
-    _stage_active_docs(root, current_version, staged)
+    _stage_active_docs(root, current_version, staged, doc_links=doc_links)
     return _commit_staged(root, staged)
 
 

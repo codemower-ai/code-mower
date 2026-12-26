@@ -179,7 +179,18 @@ def build_next_steps(
         else ""
     )
     providers_list_command = f"code-mower providers{templates_flag} list"
-    can_pass_profile = bool(config_path) or profile in _starter_profiles()
+    can_pass_profile = bool(config_path) or (
+        not provider_templates_path and profile in _starter_profiles()
+    )
+    starter_catalog_incompatible = bool(
+        provider_templates_path
+        and not config_path
+        and not {"codex", "claude_audit"}.issubset(catalog)
+    )
+    doctor_starter_flag = (
+        " --packaged-starter" if (provider_templates_path and not config_path) else ""
+    )
+    doctor_templates_flag = "" if starter_catalog_incompatible else templates_flag
     doctor_why_suffix = ""
     if config_path:
         config_arg = shlex.quote(config_path)
@@ -266,17 +277,17 @@ def build_next_steps(
         if profile != DEFAULT_PROFILE and can_pass_profile:
             doctor_command = (
                 f"code-mower doctor --adoption --profile {quoted_profile} "
-                f"--repo {quoted_repo}{templates_flag} --json"
+                f"--repo {quoted_repo}{doctor_templates_flag} --json"
             )
         else:
             doctor_command = (
-                f"code-mower doctor --adoption --repo {quoted_repo}"
-                f"{templates_flag} --json"
+                f"code-mower doctor --adoption{doctor_starter_flag} "
+                f"--repo {quoted_repo}{doctor_templates_flag} --json"
             )
-            if profile != DEFAULT_PROFILE:
+            if profile != DEFAULT_PROFILE or not can_pass_profile:
                 doctor_why_suffix = (
-                    " Runs against the starter configuration until a repository "
-                    f"config defines profile `{profile}`."
+                    " Runs against the starter configuration rather than custom "
+                    f"profile `{profile}` until a repository config defines it."
                 )
 
     steps: list[dict[str, Any]] = [
@@ -352,7 +363,7 @@ def build_next_steps(
         if config_path:
             devin_command += f" {shlex.quote(config_path)}"
         elif provider_templates_path:
-            devin_command += " --adoption"
+            devin_command += f" --adoption{doctor_starter_flag}"
         if config_path or not provider_templates_path or can_pass_profile:
             devin_command += f" --profile {quoted_profile}"
         else:
@@ -360,7 +371,7 @@ def build_next_steps(
                 f" Profile-specific Devin checks for `{profile}` require a "
                 "saved repository config defining that profile."
             )
-        devin_command += f"{templates_flag} --devin --repo {quoted_repo} --json"
+        devin_command += f"{doctor_templates_flag} --devin --repo {quoted_repo} --json"
         steps.append(
             {
                 "id": "devin-readiness",
