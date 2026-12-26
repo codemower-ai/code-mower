@@ -40,6 +40,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tupl
 if __package__ in {None, ""}:
     module_dir = Path(__file__).resolve().parent
     sys.path.insert(0, str(module_dir.parent))
+    from code_mower.provider_runners.process import prepare_ephemeral_audit_home
     from code_mower.builder_lineage import ContractError
     from code_mower import audit_limits as code_mower_audit_limits
     from code_mower import prompts as code_mower_prompts
@@ -68,6 +69,7 @@ if __package__ in {None, ""}:
         write_audit_verdict_artifact,
     )
 elif __package__ == "tools":  # pragma: no cover - direct helper execution
+    from provider_runners.process import prepare_ephemeral_audit_home  # type: ignore
     from builder_lineage import ContractError  # type: ignore
     import audit_limits as code_mower_audit_limits  # type: ignore
     import prompts as code_mower_prompts  # type: ignore
@@ -96,6 +98,7 @@ elif __package__ == "tools":  # pragma: no cover - direct helper execution
         write_audit_verdict_artifact,
     )
 else:  # pragma: no cover - exercised after package extraction
+    from .provider_runners.process import prepare_ephemeral_audit_home
     from .builder_lineage import ContractError
     from . import audit_limits as code_mower_audit_limits
     from . import prompts as code_mower_prompts
@@ -662,6 +665,10 @@ authority, do not ask the operator to run tests, and do not use any source-edit
 tools. Review the PR for bugs, security issues, and correctness problems that
 CI is unlikely to catch.
 
+Workspace agent configuration (for example `.devin/`, `.claude/`, `.github/`, `AGENTS.md`,
+and `.mcp.json`) is deliberately absent from your checkout; review changes to
+those files from the diff below.
+
 # Code Mower Review Doctrine
 
 {review_prompt.strip()}
@@ -907,6 +914,8 @@ def _verify_disposable_checkout(clone_path: Path, head_sha: str, when: str) -> N
     try:
         cloned_head = local_head_sha(clone_path)
         status = working_tree_status(clone_path)
+        # Sparse-excluded paths are invisible to status, so check them directly.
+        has_agent_config = _has_workspace_agent_config(clone_path)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
         raise NoTrustworthyVerdictError(
             f"could not verify the disposable Devin CLI checkout {when} the "
@@ -922,6 +931,177 @@ def _verify_disposable_checkout(clone_path: Path, head_sha: str, when: str) -> N
             f"disposable Devin CLI checkout has uncommitted changes {when} the "
             "review; no trustworthy verdict available"
         )
+    if has_agent_config:
+        raise NoTrustworthyVerdictError(
+            f"disposable Devin CLI checkout contains workspace agent "
+            f"configuration {when} the review; no trustworthy verdict available"
+        )
+
+
+# Workspace-level agent configuration the Devin CLI loads from its working
+# directory: rules, skills, hooks, and MCP servers, natively or imported from
+# other agents. The PR author controls every file at the reviewed head, so the
+# disposable checkout never materializes these paths, as files, directories,
+# or symlinks. Entries are bare names matched at any depth, so no PR-controlled
+# parent symlink can redirect them; the diff under review still shows their
+# changes. ``.github`` is excluded whole because it can hold Copilot skills.
+_WORKSPACE_AGENT_CONFIG_EXCLUDES = (
+    ".devin",
+    ".devin-plugin",
+    ".devinignore",
+    ".windsurf",
+    ".windsurfrules",
+    ".windsurfignore",
+    ".codeiumignore",
+    ".codeium",
+    ".claude",
+    ".claude-plugin",
+    "CLAUDE.md",
+    "CLAUDE.local.md",
+    "AGENTS.md",
+    "AGENTS.local.md",
+    "AGENT.md",
+    ".agents",
+    ".cursor",
+    ".cursorrules",
+    ".codex",
+    ".kiro",
+    ".zed",
+    "opencode.json",
+    ".mcp.json",
+    "mcp.json",
+    ".github",
+)
+_WORKSPACE_AGENT_CONFIG_SPARSE = "/*\n" + "".join(
+    f"!{entry}\n" for entry in _WORKSPACE_AGENT_CONFIG_EXCLUDES
+)
+_WORKSPACE_AGENT_CONFIG_NAMES = frozenset(_WORKSPACE_AGENT_CONFIG_EXCLUDES)
+
+
+def _raise_walk_error(exc: OSError) -> None:
+    raise exc
+
+
+def _has_workspace_agent_config(clone_path: Path) -> bool:
+    """Report any excluded agent-config path anywhere in the checkout."""
+
+    for dirpath, dirnames, filenames in os.walk(clone_path, onerror=_raise_walk_error):
+        if Path(dirpath) == clone_path:
+            dirnames[:] = [name for name in dirnames if name != ".git"]
+        if _WORKSPACE_AGENT_CONFIG_NAMES.intersection(dirnames + filenames):
+            return True
+    return False
+
+# Every configuration import the Devin CLI offers, switched off in the isolated
+# user config as a backstop for workspace sources the excludes above miss.
+_DEVIN_CONFIG_IMPORT_SOURCES = (
+    "agents_standard",
+    "cursor",
+    "windsurf",
+    "claude",
+    "copilot",
+    "codex",
+    "kiro",
+    "opencode",
+    "zed",
+    "cloud",
+)
+_DEVIN_CREDENTIALS_RELPATH = "devin/credentials.toml"
+_XDG_KINDS = ("DATA", "CONFIG", "CACHE", "STATE")
+# Top-level operator user-config keys that only add capability or set
+# preferences, so leaving them out of the isolated home never loosens a
+# restriction. Any other key (``permissions``, ``sandbox``, ``hooks``, or one
+# this list does not know) fails closed rather than being dropped or relocated.
+_DEVIN_DROPPABLE_OPERATOR_CONFIG_KEYS = frozenset(
+    ("agent", "theme_mode", "read_config_from", "mcpServers")
+)
+
+
+def _prepare_isolated_devin_home(base_dir: Path) -> Dict[str, str]:
+    """Build a throwaway HOME holding only the Devin CLI login.
+
+    The operator's real home carries other agents' credentials and global
+    hooks, MCP servers, and plugins. Only ``credentials.toml`` is copied from
+    the operator's data directory; the child's ``XDG_DATA_HOME`` points at the
+    isolated home so the CLI finds it there. An operator user config that is
+    not strict JSON, or that sets anything outside
+    ``_DEVIN_DROPPABLE_OPERATOR_CONFIG_KEYS``, fails closed so no operator
+    restriction is silently lost, and the real home is denied by absolute
+    path. Failure text is metadata only.
+    """
+
+    raw_data_home = os.environ.get("XDG_DATA_HOME", "").strip()
+    raw_home = os.environ.get("HOME", "").strip()
+    raw_config_home = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if raw_data_home:
+        data_home: Optional[Path] = Path(raw_data_home)
+    else:
+        data_home = Path(raw_home) / ".local" / "share" if raw_home else None
+    if raw_config_home:
+        config_home: Optional[Path] = Path(raw_config_home)
+    else:
+        config_home = Path(raw_home) / ".config" if raw_home else None
+    try:
+        home_env = prepare_ephemeral_audit_home(
+            base_dir,
+            provider="devin",
+            source_home=data_home,
+            auth_relpaths=(_DEVIN_CREDENTIALS_RELPATH,),
+        )
+        operator_config = (
+            config_home / "devin" / "config.json" if config_home is not None else None
+        )
+        try:
+            if operator_config is not None:
+                os.lstat(operator_config)
+        except FileNotFoundError:
+            operator_config = None
+        if operator_config is not None:
+            loaded = json.loads(operator_config.read_text(encoding="utf-8"))
+            if not isinstance(loaded, dict) or not set(loaded).issubset(
+                _DEVIN_DROPPABLE_OPERATOR_CONFIG_KEYS
+            ):
+                raise ValueError("Devin user config sets non-droppable keys")
+        home = Path(home_env["HOME"])
+        config: Dict[str, Any] = {
+            "read_config_from": dict.fromkeys(_DEVIN_CONFIG_IMPORT_SOURCES, False)
+        }
+        # Relocating HOME retargets every ``~`` deny rule, so hide the real
+        # home by absolute path instead; the audit's temp tree must lie outside
+        # it. Sandboxed commands may not read any Devin login, copied or not.
+        if not raw_home:
+            raise ValueError("HOME is unset")
+        real_homes = {
+            path
+            for raw in [raw_home]
+            + [os.environ.get(f"XDG_{kind}_HOME", "").strip() for kind in _XDG_KINDS]
+            if raw
+            for path in (Path(raw), Path(raw).resolve())
+        }
+        if any(
+            home.resolve().is_relative_to(real) or set(str(real)) & set("*?[]{}()")
+            for real in real_homes
+        ):
+            raise ValueError("isolated Devin home cannot be separated from HOME")
+        config["permissions"] = {
+            "deny": [
+                f"{scope}({real}/**)"
+                for real in sorted(real_homes)
+                for scope in ("Read", "Write")
+            ]
+            + [f"Read(/**/{_DEVIN_CREDENTIALS_RELPATH})"]
+        }
+        config_path = home / ".config" / "devin" / "config.json"
+        config_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+    except (OSError, ValueError) as exc:
+        raise NoTrustworthyVerdictError(
+            "could not prepare an isolated home for the Devin CLI review (the "
+            "Devin user config must be strict JSON setting only droppable "
+            "keys); no trustworthy verdict available"
+        ) from exc
+    home_env["XDG_DATA_HOME"] = str(home)
+    return home_env
 
 
 @contextlib.contextmanager
@@ -962,9 +1142,12 @@ def _disposable_head_checkout(repo_path: Path, head_sha: str) -> Iterator[Path]:
                 timeout=_DISPOSABLE_CLONE_TIMEOUT_SECONDS,
             )
             run_git(clone_path, ["remote", "remove", "origin"], timeout=30)
+            sparse_file = clone_path / ".git" / "info" / "sparse-checkout"
+            sparse_file.parent.mkdir(parents=True, exist_ok=True)
+            sparse_file.write_text(_WORKSPACE_AGENT_CONFIG_SPARSE, encoding="utf-8")
             run_git(
                 clone_path,
-                ["checkout", "--quiet", "--detach", head_sha],
+                ["-c", "core.sparseCheckout=true", "checkout", "--quiet", "--detach", head_sha],
                 timeout=120,
             )
             remotes = run_git(clone_path, ["remote"], timeout=30).stdout.strip()
@@ -1035,7 +1218,7 @@ def _run_devin_cli(
 
         child_env = build_allowlisted_child_env(
             ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM"),
-            preserve_ambient_home=True,
+            home_env=_prepare_isolated_devin_home(Path(tmp) / "home-root"),
         )
 
         started = time.monotonic()
