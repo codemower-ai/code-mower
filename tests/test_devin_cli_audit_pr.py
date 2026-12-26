@@ -1197,6 +1197,8 @@ class TestDisposableHeadCheckout(_DevinCliAuditTestCase):
         isolated_config = json.loads(logs["config"].read_text(encoding="utf-8"))
         self.assertEqual(set(isolated_config), {"read_config_from", "permissions"})
         self.assertIn(f"Read({operator_home.resolve()}/**)", isolated_config["permissions"]["deny"])
+        isolated_home = Path(child_env["HOME"]).resolve()
+        self.assertIn(f"Read({isolated_home}/devin/credentials.toml)", isolated_config["permissions"]["deny"])
         imports = isolated_config["read_config_from"]
         self.assertEqual(set(imports), set(devin_cli_audit._DEVIN_CONFIG_IMPORT_SOURCES))
         self.assertTrue(imports and not any(imports.values()))
@@ -1215,6 +1217,10 @@ class TestDisposableHeadCheckout(_DevinCliAuditTestCase):
             "unknown-key": json.dumps({"agent": {}, "future_restriction": True}),
             "not-strict-json": '// comment\n{"agent": {}}',
         }
+        with self.subTest(case="unset-home"):
+            config.unlink(missing_ok=True)
+            with mock.patch.dict(os.environ, {"HOME": ""}):
+                self.assertEqual(self._run_with_fake(fake).verdict, "UNKNOWN")
         for name, text in cases.items():
             with self.subTest(case=name):
                 config.write_text(text, encoding="utf-8")

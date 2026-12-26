@@ -1066,23 +1066,25 @@ def _prepare_isolated_devin_home(base_dir: Path) -> Dict[str, str]:
         config: Dict[str, Any] = {
             "read_config_from": dict.fromkeys(_DEVIN_CONFIG_IMPORT_SOURCES, False)
         }
-        if raw_home:
-            # Relocating HOME retargets every ``~`` deny rule, so hide the real
-            # home by absolute path instead; the audit's temp tree must lie
-            # outside it.
-            real_homes = {Path(raw_home), Path(raw_home).resolve()}
-            if any(
-                home.resolve().is_relative_to(real) or set(str(real)) & set("*?[]{}()")
-                for real in real_homes
-            ):
-                raise ValueError("isolated Devin home cannot be separated from HOME")
-            config["permissions"] = {
-                "deny": [
-                    f"{scope}({real}/**)"
-                    for real in sorted(real_homes)
-                    for scope in ("Read", "Write")
-                ]
-            }
+        # Relocating HOME retargets every ``~`` deny rule, so hide the real
+        # home by absolute path instead; the audit's temp tree must lie outside
+        # it. Sandboxed commands may not read the copied login either.
+        if not raw_home:
+            raise ValueError("HOME is unset")
+        real_homes = {Path(raw_home), Path(raw_home).resolve()}
+        if any(
+            home.resolve().is_relative_to(real) or set(str(real)) & set("*?[]{}()")
+            for real in real_homes
+        ):
+            raise ValueError("isolated Devin home cannot be separated from HOME")
+        config["permissions"] = {
+            "deny": [
+                f"{scope}({real}/**)"
+                for real in sorted(real_homes)
+                for scope in ("Read", "Write")
+            ]
+            + [f"Read({home.resolve() / _DEVIN_CREDENTIALS_RELPATH})"]
+        }
         config_path = home / ".config" / "devin" / "config.json"
         config_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         config_path.write_text(json.dumps(config), encoding="utf-8")
