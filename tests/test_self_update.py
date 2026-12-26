@@ -652,6 +652,9 @@ class SelfUpdateTests(unittest.TestCase):
                 "ERROR: Ignored the following versions that require a different python version: 3.3.0 Requires-Python >=3.13\nERROR: No matching distribution found for code-mower==3.3.0\n",
                 "ERROR: Could not find a version that satisfies the requirement code-mower==3.3.0 (from versions: 3.2.0, 3.3.0)\nERROR: No matching distribution found for code-mower==3.3.0\n",
                 "Because code-mower==3.3.0 was yanked and there is no version of code-mower==3.3.0\n",
+                "WARNING: 401 Client Error: Unauthorized for url: https://pypi.org/simple/code-mower/\nERROR: No matching distribution found for code-mower==3.3.0\n",
+                "HTTP error 403 while getting https://pypi.org/simple/code-mower/\nERROR: No matching distribution found for code-mower==3.3.0\n",
+                "407 Proxy Authentication Required\nBecause code-mower==3.3.0 was not found in the package registry\n",
             ):
                 nr_attempts, nr_sleeps = [0], []
                 self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, version="3.3.0", current_version="3.2.0", skip_runner_venv=True, install_info=pip_info, opener=pypi_330, install_retries=2, run=lambda argv, _m=non_retry_msg, _a=nr_attempts, **_kw: (_a.__setitem__(0, _a[0] + 1), subprocess.CompletedProcess(argv, 1, "", _m))[1], sleep=nr_sleeps.append, monotonic=lambda: 0.0)

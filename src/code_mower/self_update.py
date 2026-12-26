@@ -49,7 +49,14 @@ _RETRYABLE_INSTALL_RE = re.compile(
     r"|only the following versions of\s+code[-_.]mower\s+are available)",
     re.IGNORECASE,
 )
-_PERMANENT_INSTALL_MARKERS = ("not a supported wheel", "matching platform tag", "incompatible", "certificate verify failed", "sslerror")
+_PERMANENT_INSTALL_MARKERS = (
+    "not a supported wheel", "matching platform tag", "incompatible", "certificate verify failed", "sslerror",
+    "unauthorized", "forbidden", "authentication", "credentials", "proxy authentication", "permission denied", "access denied",
+)
+_PERMANENT_HTTP_STATUS_RE = re.compile(
+    r"(?:(?:http(?:\s+error)?|status(?:\s+code)?|error)[:\s]+(?:401|403|407)\b|\b(?:401|403|407)\s+(?:client\s+error|unauthorized|forbidden|proxy)\b)",
+    re.IGNORECASE,
+)
 _TARGET_PERMANENT_MARKERS = ("yanked", "requires-python", "require a different python", "requires python")
 _FROM_VERSIONS_RE = re.compile(r"\(from versions:\s*([^)]+)\)", re.IGNORECASE)
 _DIST_PREFIX_RE = re.compile(r"^code[-_.]mower-(?P<rest>.+)\Z", re.IGNORECASE)
@@ -599,7 +606,7 @@ def wait_for_pypi_simple_index(
 
 
 def _is_retryable_install_error(output: str, target_version: str) -> bool:
-    if not _RETRYABLE_INSTALL_RE.search(output) or any(marker in output.lower() for marker in _PERMANENT_INSTALL_MARKERS):
+    if not _RETRYABLE_INSTALL_RE.search(output) or any(marker in output.lower() for marker in _PERMANENT_INSTALL_MARKERS) or _PERMANENT_HTTP_STATUS_RE.search(output):
         return False
     ver_pat = re.compile(rf"(?<![A-Za-z0-9._-]){re.escape(target_version)}(?![A-Za-z0-9._-])")
     if any(ver_pat.search(line) and any(m in line.lower() for m in _TARGET_PERMANENT_MARKERS) for line in output.splitlines()):
