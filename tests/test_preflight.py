@@ -462,6 +462,8 @@ class PreflightTests(unittest.TestCase):
                     env=os.environ,
                 )
             self.assertEqual(err_ctx.exception.code, "RUNNER_TIMEOUT")
+            self.assertIn("claude preflight lane timed out after 1s", err_ctx.exception.message)
+            self.assertIn("--timeout", err_ctx.exception.message)
             self.assertTrue(pid_file.is_file())
             pids = json.loads(pid_file.read_text(encoding="utf-8"))
             deadline = time.monotonic() + 3.0
@@ -1471,6 +1473,127 @@ class PreflightTests(unittest.TestCase):
         self.assertIn("NEVER return INSUFFICIENT_CONTEXT on self-contained clean functions or classes", instr)
         self.assertIn("standard library modules/builtins or defined in the diff", instr)
         self.assertIn("if the visible code is clean and sound, return verdict='pass'", instr)
+
+    def test_lane_default_timeouts_and_explicit_overrides(self) -> None:
+        self.assertEqual(preflight.DEFAULT_TIMEOUT_SECONDS, 180)
+        self.assertEqual(preflight.DEFAULT_ANTIGRAVITY_TIMEOUT_SECONDS, 900)
+        self.assertEqual(
+            preflight.DEFAULT_ANTIGRAVITY_TIMEOUT_SECONDS,
+            preflight.gemini_cli_audit_pr.DEFAULT_TIMEOUT_SECONDS,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            seen: list[tuple[str, int]] = []
+
+            def capture_runner(req: preflight.PreflightLaneRequest) -> dict:
+                seen.append((req.lane, req.timeout_seconds))
+                return {"verdict": "pass", "findings": []}
+
+            # Omitting --timeout resolves 900s for antigravity and 180s for codex/claude.
+            rc_agy, _, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "antigravity", "--json"],
+                runner=capture_runner,
+            )
+            rc_auto, _, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "antigravity", "--lane", "auto", "--json"],
+                runner=capture_runner,
+            )
+            rc_mix, _, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "claude,antigravity", "--json"],
+                runner=capture_runner,
+            )
+            self.assertEqual((rc_agy, rc_auto, rc_mix), (0, 0, 0))
+            self.assertEqual(
+                seen,
+                [("antigravity", 900), ("codex", 180), ("claude", 180), ("claude", 180), ("antigravity", 900)],
+            )
+
+            # Direct run_preflight() without timeout_seconds also resolves per-lane defaults.
+            seen.clear()
+            preflight.run_preflight(repo_root=repo, base_ref="main", builder="codex", lane="claude,antigravity", env={}, runner=capture_runner)
+            self.assertEqual(seen, [("claude", 180), ("antigravity", 900)])
+
+            # Explicit --timeout overrides lane defaults above and below 900s.
+            seen.clear()
+            rc_hi, _, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "antigravity", "--timeout", "1500", "--json"],
+                runner=capture_runner,
+            )
+            rc_lo, _, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "antigravity", "--timeout", "120", "--json"],
+                runner=capture_runner,
+            )
+            rc_both, _, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "claude,antigravity", "--timeout", "300", "--json"],
+                runner=capture_runner,
+            )
+            self.assertEqual((rc_hi, rc_lo, rc_both), (0, 0, 0))
+            self.assertEqual(seen, [("antigravity", 1500), ("antigravity", 120), ("claude", 300), ("antigravity", 300)])
+
+            # Out-of-range explicit timeouts still fail closed.
+            for bad_timeout in ("0", str(preflight.MAX_TIMEOUT_SECONDS + 1)):
+                rc_bad, out_bad, _ = _run_main(
+                    ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "antigravity", "--timeout", bad_timeout, "--json"],
+                    runner=capture_runner,
+                )
+                self.assertEqual((rc_bad, json.loads(out_bad)["error_code"]), (2, "INVALID_TIMEOUT"))
+
+    def test_timeout_error_messages_include_limit_and_flag_for_all_lanes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = _init_repo(tmp_path)
+            timeout_res = preflight._BoundedSubprocessResult(-1, b"", b"", False, False, True)
+
+            # codex and claude timeout messages via _exec_lane_subprocess.
+            for lane, limit in (("codex", 180), ("claude", 180), ("claude", 240)):
+                with mock.patch.object(preflight, "_run_bounded_subprocess", return_value=timeout_res):
+                    with self.assertRaises(preflight.PreflightError) as err_ctx:
+                        preflight._exec_lane_subprocess(lane, ["true"], cwd=tmp_path, prompt="review", timeout=limit, env={})
+                self.assertEqual(err_ctx.exception.code, "RUNNER_TIMEOUT")
+                self.assertIn(f"{lane} preflight lane timed out after {limit}s", err_ctx.exception.message)
+                self.assertIn("--timeout", err_ctx.exception.message)
+
+            # antigravity default (900s) and explicit (120s) CLI timeouts via default_lane_runner + run_antigravity_lane_subprocess.
+            fake_agy = tmp_path / "agy"
+            fake_agy.write_text("#!/bin/sh\necho '--print --print-timeout --sandbox --add-dir --new-project --model --settings --output-format --json-schema'\n", encoding="utf-8")
+            os.chmod(fake_agy, 0o755)
+            agy_env = {"ANTIGRAVITY_CLI_COMMAND": str(fake_agy), "ANTIGRAVITY_CLI_USE_AMBIENT_HOME": "1", "CODE_MOWER_ANTIGRAVITY_MODEL": "gemini-4-neon-high"}
+            real_bounded = preflight._run_bounded_subprocess
+            seen_calls: list[tuple[list[str], int]] = []
+
+            def _timeout_agy(cmd, **kwargs):
+                if cmd and (cmd[0] == "git" or "--help" in cmd):
+                    return real_bounded(cmd, **kwargs)
+                seen_calls.append((list(cmd), int(kwargs["timeout"])))
+                return timeout_res
+
+            for extra_args, expected_limit in (([], 900), (["--timeout", "120"], 120)):
+                seen_calls.clear()
+                with mock.patch.dict(os.environ, agy_env, clear=False), mock.patch.object(preflight, "_run_bounded_subprocess", side_effect=_timeout_agy):
+                    rc, out, _ = _run_main(
+                        ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "antigravity", *extra_args, "--json"]
+                    )
+                payload = json.loads(out)
+                self.assertEqual((rc, payload["error_code"]), (2, "RUNNER_TIMEOUT"))
+                self.assertIn(f"antigravity preflight lane timed out after {expected_limit}s", payload["message"])
+                self.assertIn("--timeout", payload["message"])
+                self.assertEqual(len(seen_calls), 1)
+                cmd_seen, timeout_seen = seen_calls[0]
+                self.assertEqual(timeout_seen, expected_limit)
+                self.assertEqual(cmd_seen[cmd_seen.index("--print-timeout") + 1], f"{expected_limit}s")
+
+            # Custom context_label on run_antigravity_lane_subprocess preserves label and limit.
+            req = preflight.PreflightLaneRequest(
+                lane="antigravity", base_ref="main", base_sha="a" * 40, head_sha="b" * 40,
+                diff_text="+x\n", diff_summary={"files": 1, "insertions": 1, "deletions": 0, "diff_bytes": 3},
+                prompt="review", repo_root=repo, timeout_seconds=45,
+            )
+            with mock.patch.dict(os.environ, agy_env, clear=False), mock.patch.object(preflight, "_run_bounded_subprocess", side_effect=_timeout_agy):
+                with self.assertRaises(preflight.PreflightError) as agy_err:
+                    preflight.run_antigravity_lane_subprocess(req, cwd=tmp_path, tmp_path=tmp_path, context_label="shadow")
+            self.assertEqual(agy_err.exception.code, "RUNNER_TIMEOUT")
+            self.assertIn("antigravity shadow lane timed out after 45s", agy_err.exception.message)
+            self.assertIn("--timeout", agy_err.exception.message)
 
 
 if __name__ == "__main__":
