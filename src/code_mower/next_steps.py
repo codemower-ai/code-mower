@@ -136,6 +136,15 @@ def current_alpha_package_spec(version: str = CODE_MOWER_VERSION) -> str:
     return code_mower_versioning.public_package_spec(version, repo_url=PUBLIC_REPO_URL)
 
 
+def _starter_profiles() -> frozenset[str]:
+    try:
+        starter = load_config(code_mower_package.packaged_starter_config_path())
+    except (OSError, ConfigError):
+        return frozenset()
+    profiles = starter.get("profiles")
+    return frozenset(str(key) for key in profiles) if isinstance(profiles, Mapping) else frozenset()
+
+
 def build_next_steps(
     templates: Mapping[str, Any],
     *,
@@ -170,6 +179,8 @@ def build_next_steps(
         else ""
     )
     providers_list_command = f"code-mower providers{templates_flag} list"
+    can_pass_profile = bool(config_path) or profile in _starter_profiles()
+    doctor_why_suffix = ""
     if config_path:
         config_arg = shlex.quote(config_path)
         plan_step = {
@@ -252,10 +263,21 @@ def build_next_steps(
                         "providers before creating or updating a repository configuration."
                     ),
                 }
-        doctor_command = (
-            f"code-mower doctor --adoption --repo {quoted_repo}"
-            f"{templates_flag} --json"
-        )
+        if profile != DEFAULT_PROFILE and can_pass_profile:
+            doctor_command = (
+                f"code-mower doctor --adoption --profile {quoted_profile} "
+                f"--repo {quoted_repo}{templates_flag} --json"
+            )
+        else:
+            doctor_command = (
+                f"code-mower doctor --adoption --repo {quoted_repo}"
+                f"{templates_flag} --json"
+            )
+            if profile != DEFAULT_PROFILE:
+                doctor_why_suffix = (
+                    " Runs against the starter configuration until a repository "
+                    f"config defines profile `{profile}`."
+                )
 
     steps: list[dict[str, Any]] = [
         plan_step,
@@ -268,6 +290,7 @@ def build_next_steps(
                 "Checks GitHub auth, Python, provider catalog coverage, CLI "
                 "availability, token env, optional cloud-token setup, Actions "
                 "cost traps, and harmless runtime probes."
+                + doctor_why_suffix
             ),
         },
         {
@@ -325,11 +348,19 @@ def build_next_steps(
     ]
     if devin_lanes:
         devin_command = "code-mower doctor"
+        devin_why_suffix = ""
         if config_path:
             devin_command += f" {shlex.quote(config_path)}"
-        devin_command += (
-            f" --profile {quoted_profile}{templates_flag} --devin --repo {quoted_repo} --json"
-        )
+        elif provider_templates_path:
+            devin_command += " --adoption"
+        if config_path or not provider_templates_path or can_pass_profile:
+            devin_command += f" --profile {quoted_profile}"
+        else:
+            devin_why_suffix = (
+                f" Profile-specific Devin checks for `{profile}` require a "
+                "saved repository config defining that profile."
+            )
+        devin_command += f"{templates_flag} --devin --repo {quoted_repo} --json"
         steps.append(
             {
                 "id": "devin-readiness",
@@ -341,6 +372,7 @@ def build_next_steps(
                     "exact repository acknowledgement, which create/view/manage "
                     "permissions the owner must grant, and which capabilities are "
                     "unavailable. Identities and credential values are never reported."
+                    + devin_why_suffix
                 ),
                 "lanes": devin_lanes,
             }

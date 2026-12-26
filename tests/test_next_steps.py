@@ -171,10 +171,15 @@ class NextStepsTests(unittest.TestCase):
                     self.assertEqual(cli.main(shlex.split(init_plan["command"])[1:]), 0)
                     self.assertEqual(cli.main(shlex.split(init_apply["command"])[1:]), 0)
                     self.assertTrue((Path(tmp) / ".code-mower.generated/.code-mower/policy.yml").is_file())
+        builtin_plan = next_steps.build_next_steps(
+            self.templates, profile="saas_research", repo="team/project"
+        )
+        self.assertIn("--profile saas_research", builtin_plan["steps"][2]["command"])
         with tempfile.TemporaryDirectory() as tmp:
             custom_catalog = Path(tmp) / "custom-providers.yml"
             custom_catalog.write_text(
-                CATALOG.read_text(encoding="utf-8") + "\n  custom_lab_profile:\n    lanes:\n      - gitar\n",
+                CATALOG.read_text(encoding="utf-8")
+                + "\n  custom_lab_profile:\n    lanes:\n      - gitar\n      - devin_cli\n",
                 encoding="utf-8",
             )
             custom_templates = package.load_provider_templates(custom_catalog)
@@ -194,6 +199,11 @@ class NextStepsTests(unittest.TestCase):
             )
             self.assertIn(f"--provider-templates {shlex.quote(str(custom_catalog))}", custom_plan["steps"][2]["command"])
             self.assertNotIn("--profile", custom_plan["steps"][2]["command"])
+            self.assertIn("custom_lab_profile", custom_plan["steps"][2]["why"])
+            devin_step = next(s for s in custom_plan["steps"] if s["id"] == "devin-readiness")
+            self.assertIn("--adoption", devin_step["command"])
+            self.assertNotIn("--profile", devin_step["command"])
+            self.assertIn("custom_lab_profile", devin_step["why"])
             self.assertIn(f"--provider-templates {shlex.quote(str(custom_catalog))}", custom_plan["advanced_command"])
             self.assertNotIn("code-mower init", custom_plan["steps"][0]["command"])
             self.assertNotIn("code-mower init", custom_plan["steps"][1]["command"])
@@ -204,6 +214,7 @@ class NextStepsTests(unittest.TestCase):
             stub = doctor.DoctorReport("code-mower.yml", str(custom_catalog), None, ())
             with chdir(tmp), mock.patch.object(doctor, "run_doctor", return_value=stub) as run_mock, redirect_stdout(io.StringIO()):
                 self.assertEqual(doctor.main(shlex.split(custom_plan["steps"][2]["command"])[2:]), 0)
+                self.assertEqual(doctor.main(shlex.split(devin_step["command"])[2:]), 0)
             self.assertEqual(run_mock.call_args.kwargs["profile"], "recommended")
             self.assertEqual(str(run_mock.call_args.kwargs["provider_templates_path"]), str(custom_catalog))
         plan = next_steps.build_next_steps(
