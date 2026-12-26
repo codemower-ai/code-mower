@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -29,7 +30,17 @@ _STATIC_DYNAMIC_DISPATCH = {
     ("code_mower.migration_install", "import_module", ("module_name",)): (("code_mower.release_readiness",), ()),
     ("code_mower.cli", "import_module", ("plugin.target_for_command(command)[0]",)): (("code_mower.integration_plugins",), ()),
 }
-ALLOWED_EXCLUDE_TEST_PREFIXES = ("test_acp", "test_context_graph", "test_jira", "test_release_campaigns", "test_slack")
+_LAZY_BOUNDARY_EDGES: dict[str, frozenset[str]] = {
+    "code_mower.policy_profiles": frozenset({"code_mower.github_app", "code_mower.github_app.reconciler", "code_mower.github_app.policy_parity"}),
+    "code_mower.upgrade": frozenset({"code_mower.upgrade_fleet"}),
+    "code_mower.doctor": frozenset({"code_mower.doctor_fleet"}),
+}
+_PARSE_CACHE_MAX = 2048
+_PARSE_CACHE: dict[tuple[bytes, str, str, tuple[object, ...]], tuple[frozenset[str], frozenset[str], frozenset[str], bool]] = {}
+ALLOWED_EXCLUDE_TEST_PREFIXES = (
+    "test_acp", "test_board", "test_context_graph", "test_devin",
+    "test_github_app", "test_jira", "test_release_campaigns", "test_slack",
+)
 _ALLOWED_EXCLUDE_PREFIX_SET = frozenset(ALLOWED_EXCLUDE_TEST_PREFIXES)
 
 
@@ -123,15 +134,38 @@ def _resolve_dynamic_arg(expr: ast.expr, consts: dict[str, str]) -> str | None:
     return cand if _DOTTED_MOD_RE.match(cand) else None
 
 
+def _iter_import_time_imports(tree: ast.Module) -> set[int]:
+    ids: set[int] = set()
+    stack: list[ast.AST] = list(tree.body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            ids.add(id(node))
+        else:
+            stack.extend(ast.iter_child_nodes(node))
+    return ids
+
+
 def _parse_module_imports(
     path: Path, mod: str, pkg: str, dynamic_dispatch: dict[tuple[str, str, tuple[str, ...]], tuple[tuple[str, ...], tuple[str, ...]]]
-) -> tuple[set[str], set[str], bool]:
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    consts = _collect_unshadowed_str_consts(tree)
-    imports, prefixes, opaque, safe_ref_ids = set(), set(), False, set()
+) -> tuple[frozenset[str], frozenset[str], frozenset[str], bool]:
+    raw_bytes = path.read_bytes()
+    mod_dispatch = tuple(sorted((k[1], k[2], v[0], v[1]) for k, v in dynamic_dispatch.items() if k[0] == mod))
+    cache_key = (hashlib.blake2b(raw_bytes, digest_size=16).digest(), mod, pkg, mod_dispatch)
+    if (cached := _PARSE_CACHE.get(cache_key)) is not None:
+        return cached
+    source = raw_bytes.decode("utf-8")
+    tree = ast.parse(source, filename=str(path))
+    import_time_ids = _iter_import_time_imports(tree)
+    imports, top_imports, prefixes, opaque = set(), set(), set(), False
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            imports.update(alias.name for alias in node.names)
+            targets = {alias.name for alias in node.names}
+            imports.update(targets)
+            if id(node) in import_time_ids:
+                top_imports.update(targets)
         elif isinstance(node, ast.ImportFrom):
             base = node.module or ""
             if node.level > 0:
@@ -139,33 +173,42 @@ def _parse_module_imports(
                     raise ValueError(f"invalid relative import in {path}")
                 base = ".".join([*pkg_parts[:keep], *(base.split(".") if base else [])])
             if base:
-                imports.add(base)
-                imports.update(f"{base}.{a.name}" for a in node.names if a.name != "*")
+                targets = {base, *(f"{base}.{a.name}" for a in node.names if a.name != "*")}
+                imports.update(targets)
+                if id(node) in import_time_ids:
+                    top_imports.update(targets)
             if node.level == 0 and node.module in {"importlib", "importlib.util", "builtins"}:
                 if any(a.name in _DYNAMIC_IMPORT_NAMES and a.asname is not None for a in node.names):
                     opaque = True
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            fn = node.func
-            if (canon := (fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else ""))) in _DYNAMIC_IMPORT_NAMES:
-                if canon != "spec_from_file_location" and len(node.args) == 1 and not node.keywords and not isinstance(node.args[0], ast.Starred) and (exact := _resolve_dynamic_arg(node.args[0], consts)):
-                    imports.add(exact)
-                    safe_ref_ids.add(id(fn))
-                elif not node.keywords and (call_key := (mod, canon, tuple(ast.unparse(a) for a in node.args))) in dynamic_dispatch:
-                    imports.update(dynamic_dispatch[call_key][0])
-                    prefixes.update(dynamic_dispatch[call_key][1])
-                    safe_ref_ids.add(id(fn))
-                else:
-                    opaque = True
-    if not opaque and any(
-        id(n) not in safe_ref_ids and ((isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in _DYNAMIC_IMPORT_NAMES) or (isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Load) and n.attr in _DYNAMIC_IMPORT_NAMES))
-        for n in ast.walk(tree)
-    ):
-        opaque = True
-    return imports, prefixes, opaque
+    if not opaque and (not source.isascii() or any(name in source for name in _DYNAMIC_IMPORT_NAMES)):
+        consts = _collect_unshadowed_str_consts(tree)
+        safe_ref_ids: set[int] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                fn = node.func
+                if (canon := (fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else ""))) in _DYNAMIC_IMPORT_NAMES:
+                    if canon != "spec_from_file_location" and len(node.args) == 1 and not node.keywords and not isinstance(node.args[0], ast.Starred) and (exact := _resolve_dynamic_arg(node.args[0], consts)):
+                        imports.add(exact)
+                        safe_ref_ids.add(id(fn))
+                    elif not node.keywords and (call_key := (mod, canon, tuple(ast.unparse(a) for a in node.args))) in dynamic_dispatch:
+                        imports.update(dynamic_dispatch[call_key][0])
+                        prefixes.update(dynamic_dispatch[call_key][1])
+                        safe_ref_ids.add(id(fn))
+                    else:
+                        opaque = True
+        if not opaque and any(
+            id(n) not in safe_ref_ids and ((isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in _DYNAMIC_IMPORT_NAMES) or (isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Load) and n.attr in _DYNAMIC_IMPORT_NAMES))
+            for n in ast.walk(tree)
+        ):
+            opaque = True
+    result = (frozenset(imports), frozenset(top_imports), frozenset(prefixes), opaque)
+    if len(_PARSE_CACHE) >= _PARSE_CACHE_MAX:
+        _PARSE_CACHE.clear()
+    _PARSE_CACHE[cache_key] = result
+    return result
 
 
-def _resolve_imports(raw_imports: set[str], raw_prefixes: set[str], known_mods: set[str]) -> set[str]:
+def _resolve_imports(raw_imports: set[str] | frozenset[str], raw_prefixes: set[str] | frozenset[str], known_mods: set[str]) -> set[str]:
     resolved: set[str] = set()
     for imp in raw_imports | raw_prefixes:
         parts = imp.split(".")
@@ -209,7 +252,9 @@ def _build_dynamic_dispatch(src_root: Path) -> dict[tuple[str, str, tuple[str, .
     return dispatch
 
 
-def _classify_code_scope(paths: list[str], repo_root: Path | None) -> tuple[bool, bool, bool, tuple[str, ...]]:
+def _classify_code_scope(
+    paths: list[str], repo_root: Path | None, *, non_content_paths: frozenset[str] | None = None
+) -> tuple[bool, bool, bool, tuple[str, ...]]:
     if repo_root is None or any(p in _ALWAYS_FULL_SCOPE_PATHS for p in paths):
         return True, True, True, ()
     src_root, tests_dir, scripts_dir = repo_root / "src", repo_root / "tests", repo_root / "scripts"
@@ -217,6 +262,7 @@ def _classify_code_scope(paths: list[str], repo_root: Path | None) -> tuple[bool
         return True, True, True, ()
 
     changed_mods, changed_paths, changed_test_stems = set(), frozenset(paths), set()
+    release_guard_paths = changed_paths if non_content_paths is None else non_content_paths
     only_scoped_py, has_non_py_code = True, False
     for path in paths:
         parts = path.split("/")
@@ -246,11 +292,15 @@ def _classify_code_scope(paths: list[str], repo_root: Path | None) -> tuple[bool
         if key not in cache:
             pkg = mod if py_file.name == "__init__.py" else (mod.rsplit(".", 1)[0] if "." in mod else "")
             try:
-                raw_imps, raw_pfxs, opaque = _parse_module_imports(py_file, mod, pkg, dynamic_dispatch)
+                raw_imps, top_imps, raw_pfxs, opaque = _parse_module_imports(py_file, mod, pkg, dynamic_dispatch)
             except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
                 cache[key] = None
             else:
-                cache[key] = (_resolve_imports(raw_imps, raw_pfxs, known_mods), opaque)
+                resolved = _resolve_imports(raw_imps, raw_pfxs, known_mods)
+                if not opaque and mod not in changed_mods and (prunable := _LAZY_BOUNDARY_EDGES.get(mod)):
+                    top_resolved = _resolve_imports(top_imps, frozenset(), known_mods)
+                    resolved -= prunable - top_resolved
+                cache[key] = (resolved, opaque)
         return cache[key]
 
     def seeds_affected(seed_files: list[Path]) -> bool:
@@ -279,8 +329,8 @@ def _classify_code_scope(paths: list[str], repo_root: Path | None) -> tuple[bool
     return (
         has_non_py_code or seeds_affected(board_seeds),
         has_non_py_code or seeds_affected([tests_dir / "test_context_graph_lifecycle.py"]),
-        has_non_py_code or release_required is None or bool(changed_paths & release_required) or seeds_affected(rehearsal_seeds),
-        tuple(p for p in ALLOWED_EXCLUDE_TEST_PREFIXES if only_scoped_py and not any(s.startswith(p) for s in changed_test_stems) and not seeds_affected(sorted(f for f in tests_dir.rglob(f"{p}*.py") if _is_visible_rel(f, tests_dir)))),
+        has_non_py_code or release_required is None or bool(release_guard_paths & release_required) or seeds_affected(rehearsal_seeds),
+        tuple(p for p in ALLOWED_EXCLUDE_TEST_PREFIXES if only_scoped_py and not release_guard_paths and not any(s.startswith(p) for s in changed_test_stems) and not seeds_affected(sorted(f for f in tests_dir.rglob(f"{p}*.py") if _is_visible_rel(f, tests_dir)))),
     )
 
 
@@ -290,7 +340,7 @@ def classify_raw_diff_scope(raw: bytes, repo_root: Path | None = None, *, includ
     tokens = raw[:-1].split(b"\x00")
     if len(tokens) % 2 != 0:
         return _full_run_scope("odd raw diff token count")
-    paths, all_docs_only = [], True
+    paths, added_paths, all_docs_only = [], set(), True
     for idx in range(0, len(tokens), 2):
         try:
             fields, path = tokens[idx].decode("utf-8").split(" "), tokens[idx + 1].decode("utf-8")
@@ -303,6 +353,8 @@ def classify_raw_diff_scope(raw: bytes, repo_root: Path | None = None, *, includ
             return _full_run_scope(f"disallowed change ({status} {old_mode}->{new_mode}): {path}")
         if not (((status == "A" and old_mode == "000000" and new_mode == "100644") or (status == "M" and old_mode == "100644" and new_mode == "100644")) and is_docs_only_path(path)):
             all_docs_only = False
+        if status != "M":
+            added_paths.add(path)
         paths.append(path)
     if not paths:
         return _full_run_scope("empty diff")
@@ -310,7 +362,7 @@ def classify_raw_diff_scope(raw: bytes, repo_root: Path | None = None, *, includ
         return CIScope(True, False, False, False, ALLOWED_EXCLUDE_TEST_PREFIXES, f"{len(paths)} doc file(s)")
     if not include_all:
         return _full_run_scope(f"{len(paths)} changed file(s)")
-    run_board, run_graph, run_rehearsal, exclude = _classify_code_scope(paths, repo_root)
+    run_board, run_graph, run_rehearsal, exclude = _classify_code_scope(paths, repo_root, non_content_paths=frozenset(added_paths))
     return CIScope(False, run_board, run_graph, run_rehearsal, exclude, f"{len(paths)} changed file(s)")
 
 
