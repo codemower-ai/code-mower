@@ -177,7 +177,7 @@ upload. See [Cloud Data Contract](cloud-data-contract.md).
 
 ```mermaid
 flowchart TD
-  A["Install pinned package\n(code-mower==3.3.1)"] --> B["code-mower init --preset team --apply"]
+  A["Install pinned package\n(code-mower==3.4.0)"] --> B["code-mower init --preset team --apply"]
   B --> C["Commit .code-mower/policy.yml\n& docs/SECURITY.md"]
   C --> D["code-mower app create\n(1-click GitHub App + Railway)"]
   D --> E["code-mower worker pair --apply\n(macOS or Linux daemon)"]

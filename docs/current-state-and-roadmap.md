@@ -22,13 +22,27 @@ dry-run-first.
 
 ## Current Source And Published Baseline
 
-This source defines Code Mower `v3.3.1`, with package spec
-`code-mower==3.3.1`. Confirm the release tag on GitHub Releases and the package
+This source defines Code Mower `v3.4.0`, with package spec
+`code-mower==3.4.0`. Confirm the release tag on GitHub Releases and the package
 version on the selected index before using an index install command; source
 version and publication state are separate facts.
 
 <!-- code-mower:historical:start -->
 The previous published baseline is
+[v3.3.1](https://github.com/codemower-ai/code-mower/releases/tag/v3.3.1)
+(`d017cb0db077e86f956fa56c5abc460aaddd84c9`,
+[PR #1571](https://github.com/codemower-ai/code-mower/pull/1571), closed
+[Issue #1569](https://github.com/codemower-ai/code-mower/issues/1569); see
+[release notes](v331-release-notes.md),
+[qualification contract](v331-qualification.md), and
+[publication runbook](v331-release-runbook.md)), building on
+[v3.3.0](https://github.com/codemower-ai/code-mower/releases/tag/v3.3.0)
+(`17ec70cf7b33e886bf41657ccf50ea279beba54e`,
+[PR #1562](https://github.com/codemower-ai/code-mower/pull/1562), closed
+[Epic #1545](https://github.com/codemower-ai/code-mower/issues/1545); see
+[release notes](v330-release-notes.md),
+[qualification contract](v330-qualification.md), and
+[publication runbook](v330-release-runbook.md)), building on
 [v3.2.0](https://github.com/codemower-ai/code-mower/releases/tag/v3.2.0)
 (`f77f6d238403bdc4280876374a78d6acee8c8a84`,
 [PR #1542](https://github.com/codemower-ai/code-mower/pull/1542), closed
