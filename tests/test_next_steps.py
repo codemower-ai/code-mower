@@ -289,6 +289,19 @@ class NextStepsTests(unittest.TestCase):
                 with chdir(tmp), mock.patch.object(doctor, "run_doctor", return_value=stub) as run_mock, redirect_stdout(io.StringIO()):
                     self.assertEqual(doctor.main(shlex.split(cmd)[2:]), 0)
                 self.assertNotEqual(run_mock.call_args.kwargs["provider_templates_path"].resolve(), minimal_catalog.resolve())
+            devin_cmd = next(s for s in minimal_plan["steps"] if s["id"] == "devin-readiness")["command"]
+            with chdir(tmp), \
+                 mock.patch("code_mower.doctor_checks.runner.check_github_setup", return_value=[]), \
+                 mock.patch("code_mower.doctor_checks.runner.check_adoption_campaign_readiness", return_value=[]), \
+                 mock.patch("code_mower.doctor_checks.runner.check_jira_tracker_readiness", return_value=[]), \
+                 mock.patch("code_mower.doctor_checks.runner._global_runtime_checks", return_value=[]), \
+                 mock.patch("code_mower.doctor_checks.runner.check_lane_runtime", return_value=[]), \
+                 redirect_stdout(io.StringIO()) as devin_out:
+                doctor.main(shlex.split(devin_cmd)[2:])
+            devin_checks = {c["name"]: c for c in json.loads(devin_out.getvalue())["checks"]}
+            for name in ("provider.devin.selection", "provider.devin.postures"):
+                self.assertNotIn("--set-transport", devin_checks[name]["remediation"])
+                self.assertNotIn("code-mower init", devin_checks[name]["remediation"])
 
     def test_generated_devin_readiness_command_succeeds_in_policy_v2_repo(self) -> None:
         devin_templates = copy.deepcopy(self.templates)

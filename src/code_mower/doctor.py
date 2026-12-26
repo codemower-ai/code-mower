@@ -685,18 +685,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.packaged_starter and not provider_templates_explicit
             else resolve_doctor_provider_templates_path(args.provider_templates)
         )
-        return run_doctor(
+        config_source = _doctor_config_source_label(
+            config_arg=args.config, config_path=config_path, easy=args.easy, packaged_starter=args.packaged_starter,
+        )
+        report = run_doctor(
             config_path=config_path,
             provider_templates_path=provider_templates_path,
             profile=args.profile,
             repo_slug=repo_slug,
             repo_source=repo_source,
-            config_source=_doctor_config_source_label(
-                config_arg=args.config,
-                config_path=config_path,
-                easy=args.easy,
-                packaged_starter=args.packaged_starter,
-            ),
+            config_source=config_source,
             adoption=args.adoption,
             adoption_posture=args.adoption_posture,
             campaign=args.campaign,
@@ -727,6 +725,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             **({'context_online': True} if args.context_online else {}),
             **({'context_state_dir': args.context_state_dir} if args.context_state_dir is not None else {}),
         )
+        if args.devin and config_source in {"packaged_starter", "source_tree_starter"}:
+            starter_devin_rem = {
+                "provider.devin.selection": "Devin is not enabled in the packaged starter configuration; add a Devin lane to a saved repository config and rerun `code-mower doctor <config> --profile <profile> --devin`.",
+                "provider.devin.postures": "Choose one Devin posture (local `devin-cli` via `devin auth login`, or hosted `devin-api-v3` via `DEVIN_API_KEY`, `DEVIN_ORG_ID`, and `CODE_MOWER_DEVIN_REPOSITORIES`) in a saved repository config, then rerun `code-mower doctor <config> --profile <profile> --devin`.",
+            }
+            report = replace(report, checks=tuple(
+                replace(c, remediation=starter_devin_rem[c.name]) if c.status == STATUS_SKIP and c.name in starter_devin_rem else c
+                for c in report.checks
+            ))
+        return report
 
     try:
         report = run_selected_doctor()

@@ -172,8 +172,12 @@ class DoctorPolicyV2Tests(unittest.TestCase):
                 self.assertNotIn("--set-transport", rem)
                 self.assertNotIn("code-mower init", rem)
                 self.assertIn(".code-mower/policy.yml", rem)
-            self.assertIn(".code-mower/policy.yml", checks["provider.devin.postures"]["message"])
-            self.assertNotIn("select devin-cli for this configuration", json.dumps(checks["provider.devin.postures"]["detail"]))
+            postures = checks["provider.devin.postures"]
+            self.assertIn(".code-mower/policy.yml", postures["message"])
+            self.assertEqual(postures["detail"]["schema"], "code_mower.devinReadiness.v1")
+            self.assertEqual(postures["detail"]["postures"], ["local_cli", "hosted_api", "unavailable"])
+            self.assertEqual(len(postures["detail"]["next_actions"]), 3)
+            self.assertNotIn("select devin-cli for this configuration", json.dumps(postures["detail"]))
         with chdir(self.policy.parent):
             sub_checks = self.checks("--config", "../.code-mower/policy.yml", "--devin", "--repo", "acme/demo")
         self.assertEqual(sub_checks["provider.devin.selection"]["status"], "skip")
