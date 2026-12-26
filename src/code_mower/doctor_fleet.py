@@ -49,7 +49,7 @@ _LABELER_APP_KEY_RE = re.compile(r"\$\{\{[^}]*\bsecrets\.CODE_MOWER_APP_PRIVATE_
 DEFAULT_TIMEOUT, MAX_TIMEOUT, MAX_CONFIG_BYTES, MAX_HTTP_BYTES, MAX_FILE_BYTES, MAX_API_PAGES, MAX_COMPARE_CHECKS, MAX_WORKFLOW_FILES = 15.0, 60.0, 128 * 1024, 512 * 1024, 512 * 1024, 5, 20, 25
 CONSISTENT_REPO_VARS, RETIRED_REPO_VARS = ("CODE_MOWER_DECISION_AUTHORITIES", "CODE_MOWER_OWNER_LOGIN"), ("CODE_MOWER_CANDIDATE_RUN_ID",)
 STANDALONE_PIN_PATH, RELEASE_FACTS_CANDIDATES = "tools/code_mower_standalone_pin.env", ("release-facts.json", "src/data/release-facts.json", "data/release-facts.json", "public/release-facts.json", "src/lib/release-facts.generated.js")
-MAX_CLOSED_PR_PAGES = MAX_API_PAGES
+MAX_BRANCH_PR_LOOKUPS, CLOSED_PR_LOOKUP_PER_PAGE = MAX_COMPARE_CHECKS, 10
 _JS_TRACKED_KEYS = frozenset({"CODE_MOWER_CLIENT_VERSION", "CODE_MOWER_CLIENT_RELEASE_TAG", "CODE_MOWER_CLIENT_PACKAGE_SPEC"})
 _JS_PKG_SPEC_RE = re.compile(r"^[ \t]*code[-_]mower(?:\[[ \t]*[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:[ \t]*,[ \t]*[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)*[ \t]*\])?[ \t]*==[ \t]*(\S+)[ \t]*\Z", re.IGNORECASE)
 _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}\Z")
@@ -1130,19 +1130,56 @@ def _yaml_job_comments(text: str) -> dict[tuple[str, str], str]:
     mget = lambda n, k: next((v for kn, v in n.value if isinstance(kn, yaml.ScalarNode) and kn.value == k), None) if isinstance(n, yaml.MappingNode) else None  # noqa: E731
     jobs = mget(root, "jobs")
     return {(jk.value, fld): m.group(1) for jk, jv in (jobs.value if isinstance(jobs, yaml.MappingNode) else ()) if isinstance(jk, yaml.ScalarNode) for fld, nd in (("uses", mget(jv, "uses")), ("runtime_ref", mget(mget(jv, "with"), "runtime_ref"))) if isinstance(nd, yaml.ScalarNode) and nd.end_mark.line < len(lines) and (m := re.match(r"^[ \t]*#[ \t]*(\S+)", lines[nd.end_mark.line][nd.end_mark.column:]))}
-def _scan_closed_prs_for_branches(gh_api: GhApiFn, repo: str, default_branch: str, candidate_pairs: set[tuple[str, str]], *, timeout: float, max_pages: int = MAX_CLOSED_PR_PAGES) -> tuple[dict[tuple[str, str], str], int, int, bool, str | None]:
-    if not candidate_pairs: return {}, 0, 0, False, None  # noqa: E701
-    merged_commits, scanned_prs, pages_scanned, truncated = {}, 0, 0, False
-    for page in range(1, max_pages + 1):
-        batch, _, err = gh_api(f"repos/{repo}/pulls?state=closed&sort=updated&direction=desc&per_page=100&page={page}", timeout=timeout)
-        if err is not None or not isinstance(batch, list): return merged_commits, scanned_prs, pages_scanned, False, err or "unexpected API payload shape"  # noqa: E701
-        pages_scanned, scanned_prs = pages_scanned + 1, scanned_prs + len(batch)
+def _scan_closed_prs_for_branches(
+    gh_api: GhApiFn,
+    repo: str,
+    default_branch: str,
+    candidate_pairs: Sequence[tuple[str, str]] | set[tuple[str, str]],
+    *,
+    timeout: float,
+    owner_login: str | None = None,
+    max_lookups: int = MAX_BRANCH_PR_LOOKUPS,
+) -> tuple[dict[tuple[str, str], str], int, int, int, int, str | None]:
+    ordered = sorted({(name, sha.lower()) for name, sha in candidate_pairs})
+    if not ordered:
+        return {}, 0, 0, 0, 0, None
+    eff_owner = (owner_login or repo.split("/", 1)[0]).strip()
+    q_base = url_parse.quote(default_branch, safe="")
+    limit = max(0, max_lookups)
+    to_lookup = ordered[:limit]
+    skipped_branches = len(ordered) - len(to_lookup)
+    merged_commits: dict[tuple[str, str], str] = {}
+    scanned_prs, lookups_made, branch_truncated = 0, 0, 0
+    for branch_name, expected_sha in to_lookup:
+        q_head = url_parse.quote(f"{eff_owner}:{branch_name}", safe="")
+        batch, _, err = gh_api(
+            f"repos/{repo}/pulls?state=closed&head={q_head}&base={q_base}&per_page={CLOSED_PR_LOOKUP_PER_PAGE}",
+            timeout=timeout,
+        )
+        if err is not None or not isinstance(batch, list):
+            return merged_commits, scanned_prs, lookups_made, skipped_branches, branch_truncated, err or "unexpected API payload shape"
+        lookups_made, scanned_prs = lookups_made + 1, scanned_prs + len(batch)
+        matched = False
         for pr in batch:
-            if isinstance(pr, Mapping) and pr.get("merged_at") and isinstance(head := pr.get("head"), Mapping) and isinstance(base := pr.get("base"), Mapping) and str(base.get("ref") or "") == default_branch and isinstance(hrepo := head.get("repo"), Mapping) and str(hrepo.get("full_name") or "").lower() == repo.lower() and (href := str(head.get("ref") or "")) and _SHA40_RE.fullmatch(hsha := str(head.get("sha") or "").lower()) and _SHA40_RE.fullmatch(msha := str(pr.get("merge_commit_sha") or "").lower()):
-                merged_commits.setdefault((href, hsha), msha)
-        if candidate_pairs.issubset(merged_commits) or len(batch) < 100: break  # noqa: E701
-        if page == max_pages: truncated = True  # noqa: E701
-    return merged_commits, scanned_prs, pages_scanned, truncated, None
+            if (
+                isinstance(pr, Mapping)
+                and pr.get("merged_at")
+                and isinstance(head := pr.get("head"), Mapping)
+                and isinstance(base := pr.get("base"), Mapping)
+                and str(base.get("ref") or "") == default_branch
+                and isinstance(hrepo := head.get("repo"), Mapping)
+                and str(hrepo.get("full_name") or "").lower() == repo.lower()
+                and str(head.get("ref") or "") == branch_name
+                and _SHA40_RE.fullmatch(hsha := str(head.get("sha") or "").lower())
+                and hsha == expected_sha
+                and _SHA40_RE.fullmatch(msha := str(pr.get("merge_commit_sha") or "").lower())
+            ):
+                merged_commits.setdefault((branch_name, expected_sha), msha)
+                matched = True
+                break
+        if not matched and len(batch) >= CLOSED_PR_LOOKUP_PER_PAGE:
+            branch_truncated += 1
+    return merged_commits, scanned_prs, lookups_made, skipped_branches, branch_truncated, None
 
 
 def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_merged_branches: bool, timeout: float, gh_host: str, gh_api: GhApiFn, prune_branch: PruneBranchFn) -> dict[str, Any]:
@@ -1303,7 +1340,8 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
             for name, sha in sorted(((str(b.get("name") or ""), str((b.get("commit") or {}).get("sha") or "").lower() if isinstance(b.get("commit"), Mapping) else "") for b in branches if isinstance(b, Mapping) and not bool(b.get("protected"))), key=lambda pair: pair[0])
             if _safe_ref(name) and name != default_branch and name not in open_refs and _SHA40_RE.fullmatch(sha)
         ]
-        merged_commits, closed_prs_scanned, closed_pages_scanned, closed_trunc, closed_err = _scan_closed_prs_for_branches(gh_api, repo, default_branch, set(candidates), timeout=timeout)
+        merged_commits, closed_prs_scanned, closed_pages_scanned, closed_skipped, closed_per_branch_trunc, closed_err = _scan_closed_prs_for_branches(gh_api, repo, default_branch, candidates, owner_login=owner_login, timeout=timeout)
+        closed_trunc = bool(closed_skipped or closed_per_branch_trunc)
         confirmed, squash_only, cmp_calls, cmp_errors, cmp_skipped, unconfirmed = [], [], 0, 0, 0, 0
         for name, sha in candidates:
             if (msha := merged_commits.get((name, sha))) is None: unconfirmed += 1; continue  # noqa: E701, E702
@@ -1318,7 +1356,14 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
                 mcd, _, mce = gh_api(f"repos/{repo}/compare/{url_parse.quote(default_branch, safe='/')}...{msha}", timeout=timeout)
                 if mce is not None or not isinstance(mcd, Mapping): cmp_errors += 1  # noqa: E701
                 elif mcd.get("status") in {"behind", "identical"} and mcd.get("ahead_by") == 0: squash_only.append(name)  # noqa: E701
-        incomplete, conf_names = [*([f"closed PR lookup failed ({closed_err})"] if closed_err else []), *(["branch list truncated"] if br_trunc else []), *([f"{cmp_errors} compare call(s) failed"] if cmp_errors else []), *([f"{cmp_skipped} branch(es) exceeded compare cap"] if cmp_skipped else []), *([f"closed PR scan capped at {closed_prs_scanned} PR(s) across {closed_pages_scanned} page(s); {unconfirmed} candidate branch(es) unmatched"] if (closed_trunc and unconfirmed > 0) else [])], [n for n, _ in confirmed]
+        incomplete, conf_names = [
+            *([f"closed PR lookup failed ({closed_err})"] if closed_err else []),
+            *(["branch list truncated"] if br_trunc else []),
+            *([f"{cmp_errors} compare call(s) failed"] if cmp_errors else []),
+            *([f"{cmp_skipped} branch(es) exceeded compare cap"] if cmp_skipped else []),
+            *([f"closed PR lookup capped at {MAX_BRANCH_PR_LOOKUPS} branch(es); {closed_skipped} candidate branch(es) skipped"] if closed_skipped else []),
+            *([f"closed PR lookup capped at {CLOSED_PR_LOOKUP_PER_PAGE} PR(s) per branch; {closed_per_branch_trunc} candidate branch(es) unmatched"] if closed_per_branch_trunc else []),
+        ], [n for n, _ in confirmed]
         scan_meta = {"candidate_branches": len(candidates), "closed_prs_scanned": closed_prs_scanned, "closed_pr_pages_scanned": closed_pages_scanned, "closed_pr_history_truncated": closed_trunc, "unconfirmed_branches": unconfirmed}
         if prune_merged_branches and confirmed and (open_trunc or closed_err):
             _add("orphan_branches", STATUS_FAIL, "refusing to prune branches because open PR list was truncated" if open_trunc else f"refusing to prune branches because closed PR lookup failed ({closed_err})", detail={"repo": repo, "confirmed_merged": conf_names, "squash_merged": squash_only, "incomplete": incomplete, **scan_meta})
