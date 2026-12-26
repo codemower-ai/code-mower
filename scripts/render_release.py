@@ -28,8 +28,12 @@ _VER_END = r"(?![0-9A-Za-z_+-]|\.[0-9A-Za-z*])"
 _PIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("package-spec", re.compile(rf"(?i)(?<![A-Za-z0-9_.-])code[-_.]+mower(?:\s*\[[A-Za-z0-9._,\s-]+\])?\s*==\s*v?({_PEP440_VER}){_VER_END}")),
     ("git-pin", re.compile(rf"(?i)(?<![A-Za-z0-9_.-])codemower-ai/code-mower(?:\.git)?@v({_PEP440_VER}){_VER_END}")),
-    ("github-tag-url", re.compile(rf"github\.com/codemower-ai/code-mower/(?:blob|releases/tag)/v({_PEP440_VER})(?:/|{_VER_END})")),
+    ("github-tag-url", re.compile(rf"(?<![A-Za-z0-9.-])github\.com/codemower-ai/code-mower/(?:blob|releases/tag)/v({_PEP440_VER})(?:/|{_VER_END})")),
 )
+_MD_TAG_LINK_RE = re.compile(
+    rf"\[([^\[\]\n]+)\]\((https?://github\.com/codemower-ai/code-mower/(?:blob|releases/tag)/v({_PEP440_VER})(?:/|{_VER_END})[^)\s]*)\)"
+)
+_LABEL_VTAG_RE = re.compile(rf"(?<![A-Za-z0-9_.-])v({_PEP440_VER}){_VER_END}")
 
 
 def _replace_region(text: str, body: str, path: Path) -> str:
@@ -195,6 +199,15 @@ def _scan_and_rewrite_doc(text: str, rel: str, current_version: str) -> tuple[st
             out_lines.append(raw_line)
             continue
         updated = line
+        def _sync_md_tag_link(m: re.Match[str], lineno: int = lineno) -> str:
+            label, url, url_ver = m.group(1), m.group(2), m.group(3)
+            tags = list(_LABEL_VTAG_RE.finditer(label))
+            if len(tags) != 1 or (label_ver := tags[0].group(1)) == current_version or label_ver != url_ver:
+                return m.group(0)
+            findings.append(f"{rel}:{lineno}: stale github-tag-link-label {label_ver!r} (expected {current_version!r})")
+            s, e = tags[0].start(1), tags[0].end(1)
+            return f"[{label[:s]}{current_version}{label[e:]}]({url})"
+        updated = _MD_TAG_LINK_RE.sub(_sync_md_tag_link, updated)
         for kind, rx in _PIN_PATTERNS:
             def _sub(m: re.Match[str], kind: str = kind, lineno: int = lineno) -> str:
                 if (found := m.group(1)) == current_version:

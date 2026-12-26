@@ -43,13 +43,15 @@ class RenderReleaseActiveDocDriftTests(unittest.TestCase):
         repo = self._make_repo("3.2.0")
         (repo / "README.md").write_bytes(
             f"{render_release.START}\r\nplaceholder\r\n{render_release.END}\r\n"
-            "Guide: https://github.com/codemower-ai/code-mower/blob/v3.2.0/docs/try.md\r\n".encode("utf-8")
+            "Guide: [`v3.2.0` guide](https://github.com/codemower-ai/code-mower/blob/v3.2.0/docs/try.md)\r\n".encode("utf-8")
         )
         (repo / "docs/install.md").write_text(
             f"{render_release.START}\nplaceholder\n{render_release.END}\n"
             "uv tool install --python 3.12 code-mower==3.2.0\n"
             "pipx install 'code-mower[coworker]==3.2.0' and `Code.Mower [dev] == v3.2.0` and `code-mower==3.2.*`\n"
-            "tag: https://github.com/codemower-ai/code-mower/releases/tag/v3.2.0\n",
+            "tag: [v3.2.0 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v3.2.0)\n"
+            "cmp: [v3.1.0 vs v3.2.0](https://github.com/codemower-ai/code-mower/releases/tag/v3.2.0) and [v1.4.0 note](https://github.com/codemower-ai/code-mower/releases/tag/v3.2.0)\n"
+            "host: https://mirror.github.com/codemower-ai/code-mower/releases/tag/v3.2.0\n",
             encoding="utf-8",
         )
         (repo / "docs/pypi-release.md").write_text(
@@ -91,10 +93,15 @@ class RenderReleaseActiveDocDriftTests(unittest.TestCase):
         self.assertEqual((render_release.render(repo, check=False), render_release.render(repo, check=True)), ([], []))
 
         readme_bytes = (repo / "README.md").read_bytes()
-        self.assertIn(b"blob/v3.3.0/docs/try.md\r\n", readme_bytes)
+        self.assertIn(b"[`v3.3.0` guide](https://github.com/codemower-ai/code-mower/blob/v3.3.0/docs/try.md)\r\n", readme_bytes)
         self.assertNotIn(b"\n", readme_bytes.replace(b"\r\n", b""))
         install_text = (repo / "docs/install.md").read_text(encoding="utf-8")
-        for expected in ("--python 3.12 code-mower==3.3.0", "'code-mower[coworker]==3.3.0'", "`Code.Mower [dev] == v3.3.0`", "`code-mower==3.2.*`", "releases/tag/v3.3.0"):
+        for expected in (
+            "--python 3.12 code-mower==3.3.0", "'code-mower[coworker]==3.3.0'", "`Code.Mower [dev] == v3.3.0`", "`code-mower==3.2.*`",
+            "[v3.3.0 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v3.3.0)",
+            "[v3.1.0 vs v3.2.0](https://github.com/codemower-ai/code-mower/releases/tag/v3.3.0) and [v1.4.0 note](https://github.com/codemower-ai/code-mower/releases/tag/v3.3.0)",
+            "https://mirror.github.com/codemower-ai/code-mower/releases/tag/v3.2.0",
+        ):
             self.assertIn(expected, install_text)
         self.assertIn("code-mower==1.4.2", (repo / "docs/pypi-release.md").read_text(encoding="utf-8"))
         rehearsal_text = (repo / "docs/rehearsal.md").read_text(encoding="utf-8")
