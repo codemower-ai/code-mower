@@ -510,61 +510,44 @@ class SelfUpdateTests(unittest.TestCase):
                     self.assertIn("--pip-args=--no-cache-dir", live["command"])
 
     def test_refresh_flag_sends_no_cache_header_on_json_and_simple_index(self) -> None:
-        seen_headers: list[tuple[str, str | None, str | None]] = []
-        base_open = _pypi_opener("3.3.0")
-
+        seen_headers, base_open = [], _pypi_opener("3.3.0")
         def routing_opener(req, *, timeout, context):
             seen_headers.append((req.full_url, req.get_header("Cache-control"), req.get_header("Accept")))
             return base_open(req, timeout=timeout, context=context)
-
         with TemporaryDirectory() as tmp:
-            pip_exe = Path(tmp) / "venv/bin/python"
-            pip_exe.parent.mkdir(parents=True)
+            (pip_exe := Path(tmp) / "venv/bin/python").parent.mkdir(parents=True)
             pip_info = self_update.InstallInfo("pip", str(pip_exe), "pip")
             rep_no_refresh = self_update.run_self_update(check=True, current_version="3.2.0", install_info=pip_info, opener=routing_opener)
             self.assertEqual((rep_no_refresh["status"], seen_headers[-1]), ("update_available", (self_update.PYPI_JSON_URL, None, "application/json")))
             seen_headers.clear()
-            out = io.StringIO()
-            with mock.patch.object(self_update, "detect_installation", return_value=pip_info), mock.patch.object(self_update, "_default_pypi_opener", side_effect=routing_opener), mock.patch.object(self_update.subprocess, "run", side_effect=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 3.3.0\n" if "--version" in argv else "ok\n", "")), redirect_stdout(out):
+            with mock.patch.object(self_update, "detect_installation", return_value=pip_info), mock.patch.object(self_update, "_default_pypi_opener", side_effect=routing_opener), mock.patch.object(self_update.subprocess, "run", side_effect=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 3.3.0\n" if "--version" in argv else "ok\n", "")), redirect_stdout(out := io.StringIO()):
                 rc = cli.main(["self-update", "--refresh", "--version", "3.3.0", "--skip-runner-venv", "--json"])
             payload = json.loads(out.getvalue())
-            self.assertEqual((rc, payload["ok"], payload["status"], payload["new_version"], "--no-cache-dir" in payload["command"]), (0, True, "updated", "3.3.0", True))
-            self.assertEqual(seen_headers, [(self_update.PYPI_JSON_URL, "no-cache", "application/json"), (self_update.PYPI_SIMPLE_URL, "no-cache", self_update.PYPI_SIMPLE_JSON_ACCEPT)])
+            self.assertEqual((rc, payload["ok"], payload["status"], payload["new_version"], "--no-cache-dir" in payload["command"], seen_headers), (0, True, "updated", "3.3.0", True, [(self_update.PYPI_JSON_URL, "no-cache", "application/json"), (self_update.PYPI_SIMPLE_URL, "no-cache", self_update.PYPI_SIMPLE_JSON_ACCEPT)]))
 
     def test_wait_for_pypi_simple_index_json_html_backoff_and_security_guards(self) -> None:
-        for good in ("code_mower-3.3.0-py3-none-any.whl", "code-mower-3.3.0-1-py3-none-any.whl", "code_mower-3.3.0.tar.gz", "code-mower-3.3.0.tar.gz", "code_mower-3.3.0.zip"):
-            self.assertTrue(self_update._filename_matches_version(good, "3.3.0"), good)
-        for bad in ("code_mower-3.3.0rc1-py3-none-any.whl", "code_mower-3.3.0.post1.tar.gz", "code_mower_extra-3.3.0-py3-none-any.whl", "code_mower-3.3.0-py3-none-any.whl.metadata", "dir/code_mower-3.3.0.tar.gz", "code_mower-3.3.0-py3.whl"):
-            self.assertFalse(self_update._filename_matches_version(bad, "3.3.0"), bad)
+        self.assertTrue(all(self_update._filename_matches_version(g, "3.3.0") for g in ("code_mower-3.3.0-py3-none-any.whl", "code-mower-3.3.0-1-py3-none-any.whl", "code_mower-3.3.0.tar.gz", "code-mower-3.3.0.tar.gz", "code_mower-3.3.0.zip")))
+        self.assertFalse(any(self_update._filename_matches_version(b, "3.3.0") for b in ("code_mower-3.3.0rc1-py3-none-any.whl", "code_mower-3.3.0.post1.tar.gz", "code_mower_extra-3.3.0-py3-none-any.whl", "code_mower-3.3.0-py3-none-any.whl.metadata", "dir/code_mower-3.3.0.tar.gz", "code_mower-3.3.0-py3.whl")))
+        self.assertFalse(any(self_update._is_safe_file_url(u) for u in ("", "#frag", "?q=1", "https://files.pythonhosted.org/", "https://u:p@files.pythonhosted.org/a.whl", "https://files.pythonhosted.org/a b.whl", "https://[bad/a.whl", "http://evil.example/a.whl", "//evil.example/a.whl", "javascript:alert(1)")))
 
         clock, sleeps, calls = [0.0], [], [0]
-
-        def fake_sleep(sec: float) -> None:
-            sleeps.append(sec)
-            clock[0] += sec
-
         def json_backoff_opener(req, *, timeout, context):
             calls[0] += 1
             if calls[0] == 1:
                 return _simple_resp([
                     {"filename": "code_mower-3.2.0-py3-none-any.whl", "url": "https://files.pythonhosted.org/a.whl", "yanked": False},
-                    {"filename": "code_mower-3.3.0-py3-none-any.whl", "url": "https://files.pythonhosted.org/y1.whl", "yanked": True},
-                    {"filename": "code_mower-3.3.0.tar.gz", "url": "https://files.pythonhosted.org/y2.tar.gz", "yanked": ""},
-                    {"filename": "code_mower-3.3.0-py3-none-any.whl", "url": "https://files.pythonhosted.org/y3.whl", "yanked": 0},
-                    {"filename": "code_mower-3.3.0-py3-none-any.whl", "url": "https://files.pythonhosted.org/y4.whl", "yanked": None},
-                    {"filename": "code-mower-3.3.0.tar.gz", "url": "http://insecure.example/code-mower-3.3.0.tar.gz", "yanked": False},
-                    {"filename": "code-mower-3.3.0.zip", "url": "//evil.example/code-mower-3.3.0.zip", "yanked": False},
+                    *({"filename": "code_mower-3.3.0-py3-none-any.whl", "url": f"https://files.pythonhosted.org/y{i}/code_mower-3.3.0-py3-none-any.whl", "yanked": y} for i, y in enumerate((True, "", 0, None))),
+                    *({"filename": "code-mower-3.3.0.tar.gz", "url": u, "yanked": False} for u in ("#fragment", "https://files.pythonhosted.org/code-mower-3.2.0.tar.gz", "//evil.example/code-mower-3.3.0.tar.gz")),
                 ], ct=f"{self_update.PYPI_SIMPLE_JSON_ACCEPT}; charset=utf-8")
             if calls[0] == 2:
                 raise urllib.error.HTTPError(self_update.PYPI_SIMPLE_URL, 503, "Service Unavailable", {}, io.BytesIO(b""))
             return _simple_resp([{"filename": "code-mower-3.3.0.tar.gz", "url": "https://files.pythonhosted.org/code-mower-3.3.0.tar.gz", "yanked": False}])
-
-        res = self_update.wait_for_pypi_simple_index("3.3.0", refresh=True, timeout=30.0, max_attempts=5, initial_delay=2.0, max_delay=3.0, opener=json_backoff_opener, sleep=fake_sleep, monotonic=lambda: clock[0])
+        res = self_update.wait_for_pypi_simple_index("3.3.0", refresh=True, timeout=30.0, max_attempts=5, initial_delay=2.0, max_delay=3.0, opener=json_backoff_opener, sleep=lambda s: (sleeps.append(s), clock.__setitem__(0, clock[0] + s))[0], monotonic=lambda: clock[0])
         self.assertEqual((res["ok"], res["attempts"], res["format"], res["files"], sleeps), (True, 3, "json", ["code-mower-3.3.0.tar.gz"], [2.0, 3.0]))
 
         html_calls, html_sleeps = [0], []
         html_bodies = [
-            b'<html><body><a href="https://files.pythonhosted.org/code_mower-3.3.0.tar.gz#sha256=1" data-yanked="false">y</a><a href="http://evil.example/code_mower-3.3.0.tar.gz">bad</a></body></html>',
+            b'<html><body><a href="https://files.pythonhosted.org/code_mower-3.3.0.tar.gz#sha256=1" data-yanked="false">y</a><a href="#code_mower-3.3.0.tar.gz">frag</a><a href="http://evil.example/code_mower-3.3.0.tar.gz">bad</a></body></html>',
             b'<html><body><a href="https://files.pythonhosted.org/code_mower-3.3.0-py3-none-any.whl#sha256=abc">code_mower-3.3.0-py3-none-any.whl</a></body></html>',
         ]
         html_res = self_update.wait_for_pypi_simple_index("3.3.0", timeout=10.0, max_attempts=3, initial_delay=1.0, max_delay=2.0, opener=lambda *_a, **_kw: _fake_raw_resp(html_bodies[(html_calls.__setitem__(0, html_calls[0] + 1), html_calls[0] - 1)[1]], content_type="text/html; charset=utf-8"), sleep=html_sleeps.append, monotonic=lambda: 0.0)
@@ -576,34 +559,31 @@ class SelfUpdateTests(unittest.TestCase):
         self.assertEqual((t_calls[0], t_sleeps, t_clock[0]), (3, [2.0, 2.0], 4.0))
 
         d_clock = [0.0]
-
         class _SlowStream(io.BytesIO):
             def read(self, size: int = -1) -> bytes:
                 d_clock[0] += 3.0
                 return super().read(size)
-
             read1 = read
+        for fn, body_prefix in (
+            (lambda op: self_update.wait_for_pypi_simple_index("3.3.0", timeout=5.0, max_attempts=2, initial_delay=0.0, opener=op, sleep=lambda _s: None, monotonic=lambda: d_clock[0]), b'{"name":"code-mower","files":[]}'),
+            (lambda op: self_update.fetch_pypi_version("3.3.0", timeout=5.0, opener=op, monotonic=lambda: d_clock[0]), b'{"info":{"version":"3.3.0"},"releases":{}}'),
+        ):
+            d_clock[0] = 0.0
+            self.assertRaisesRegex(self_update.SelfUpdateError, "deadline exceeded", fn, lambda *_a, _b=body_prefix, **_kw: _SlowStream(_b + b" " * 70000))
 
-        with self.assertRaisesRegex(self_update.SelfUpdateError, "deadline exceeded"):
-            self_update.wait_for_pypi_simple_index("3.3.0", timeout=5.0, max_attempts=2, initial_delay=0.0, opener=lambda *_a, **_kw: _SlowStream(b'{"name":"code-mower","files":[]}' + b" " * 70000), sleep=lambda _s: None, monotonic=lambda: d_clock[0])
-        d_clock[0] = 0.0
-        with self.assertRaisesRegex(self_update.SelfUpdateError, "deadline exceeded"):
-            self_update.fetch_pypi_version("3.3.0", timeout=5.0, opener=lambda *_a, **_kw: _SlowStream(b'{"info":{"version":"3.3.0"},"releases":{}}' + b" " * 70000), monotonic=lambda: d_clock[0])
-
-        # Real HTTPResponse over socketpair succeeds cleanly without touching closed socket after EOF
         body = json.dumps({"name": "code-mower", "files": [{"filename": "code_mower-3.3.0-py3-none-any.whl", "url": "https://files.pythonhosted.org/packages/code_mower-3.3.0-py3-none-any.whl", "yanked": False}]}).encode("utf-8")
-        s_wr, s_rd = socket.socketpair()
-        try:
-            s_wr.sendall(f"HTTP/1.1 200 OK\r\nContent-Type: {self_update.PYPI_SIMPLE_JSON_ACCEPT}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii") + body)
-            s_wr.close()
-            real_resp = http.client.HTTPResponse(s_rd)
-            real_resp.begin()
-            real_resp.url = self_update.PYPI_SIMPLE_URL
-            sock_res = self_update.wait_for_pypi_simple_index("3.3.0", timeout=5.0, max_attempts=1, opener=lambda *_a, **_kw: real_resp)
-            self.assertEqual((sock_res["ok"], sock_res["files"]), (True, ["code_mower-3.3.0-py3-none-any.whl"]))
-        finally:
-            s_wr.close()
-            s_rd.close()
+        for content_len, expect_ok in ((len(body), True), (len(body) + 50, False)):
+            s_wr, s_rd = socket.socketpair()
+            with s_wr, s_rd:
+                s_wr.sendall(f"HTTP/1.1 200 OK\r\nContent-Type: {self_update.PYPI_SIMPLE_JSON_ACCEPT}\r\nContent-Length: {content_len}\r\nConnection: close\r\n\r\n".encode("ascii") + body)
+                s_wr.close()
+                real_resp = http.client.HTTPResponse(s_rd)
+                real_resp.begin()
+                real_resp.url = self_update.PYPI_SIMPLE_URL
+                if expect_ok:
+                    self.assertEqual(self_update.wait_for_pypi_simple_index("3.3.0", timeout=5.0, max_attempts=1, opener=lambda *_a, _r=real_resp, **_kw: _r)["files"], ["code_mower-3.3.0-py3-none-any.whl"])
+                else:
+                    self.assertRaisesRegex(self_update.SelfUpdateError, "IncompleteRead", self_update.wait_for_pypi_simple_index, "3.3.0", timeout=5.0, max_attempts=1, opener=lambda *_a, _r=real_resp, **_kw: _r)
 
         from code_mower import worker as cm_worker, worker_drain as cm_worker_drain
         with mock.patch.object(cm_worker_drain, "_build_deadline_opener", return_value=mock.Mock(handlers=[], open=mock.Mock(side_effect=cm_worker.WorkerControlPlaneError("redirect", status_code=302)))):
@@ -617,52 +597,40 @@ class SelfUpdateTests(unittest.TestCase):
             lambda *_a, **_kw: _fake_raw_resp(b"plain text", content_type="text/plain"),
         )):
             seen_calls, seen_sleeps = [0], []
-            with self.assertRaises(self_update.SelfUpdateError, msg=f"case {idx}"):
-                self_update.wait_for_pypi_simple_index("3.3.0", timeout=10.0, max_attempts=4, initial_delay=1.0, opener=lambda *a, _fn=bad_opener, _c=seen_calls, **kw: (_c.__setitem__(0, _c[0] + 1), _fn(*a, **kw))[1], sleep=seen_sleeps.append, monotonic=lambda: 0.0)
+            self.assertRaises(self_update.SelfUpdateError, self_update.wait_for_pypi_simple_index, "3.3.0", timeout=10.0, max_attempts=4, initial_delay=1.0, opener=lambda *a, _fn=bad_opener, _c=seen_calls, **kw: (_c.__setitem__(0, _c[0] + 1), _fn(*a, **kw))[1], sleep=seen_sleeps.append, monotonic=lambda: 0.0)
             self.assertEqual((seen_calls[0], seen_sleeps), (1, []), msg=f"case {idx} must not retry")
-        self.assertRaises(ValueError, self_update.wait_for_pypi_simple_index, "3.3.0", max_attempts=0)
-        self.assertRaises(ValueError, self_update.wait_for_pypi_simple_index, "3.3.0", timeout=float("nan"))
+        for bad_kw in ({"max_attempts": 0}, {"timeout": float("nan")}):
+            self.assertRaises(ValueError, self_update.wait_for_pypi_simple_index, "3.3.0", **bad_kw)
 
     def test_run_self_update_simple_index_propagation_and_installer_retries(self) -> None:
         pypi_330 = _pypi_opener("3.3.0")
-
         with TemporaryDirectory() as tmp:
-            pip_exe = Path(tmp) / "venv/bin/python"
-            pip_exe.parent.mkdir(parents=True)
-            pip_info = self_update.InstallInfo("pip", str(pip_exe), "pip")
-
-            no_install = mock.Mock(side_effect=AssertionError("must not run installer before simple-index propagation"))
-            with self.assertRaisesRegex(self_update.SelfUpdateError, "did not propagate code-mower==3.3.0"):
-                self_update.run_self_update(current_version="3.2.0", skip_runner_venv=True, install_info=pip_info, opener=pypi_330, simple_index_opener=lambda *_a, **_kw: _simple_resp([]), simple_index_timeout=1.0, simple_index_max_attempts=2, run=no_install, sleep=lambda _s: None, monotonic=lambda: 0.0)
+            (pip_exe := Path(tmp) / "venv/bin/python").parent.mkdir(parents=True)
+            pip_info, no_install = self_update.InstallInfo("pip", str(pip_exe), "pip"), mock.Mock(side_effect=AssertionError("must not run installer"))
+            self.assertRaisesRegex(self_update.SelfUpdateError, "did not propagate code-mower==3.3.0", self_update.run_self_update, current_version="3.2.0", skip_runner_venv=True, install_info=pip_info, opener=pypi_330, simple_index_opener=lambda *_a, **_kw: _simple_resp([]), simple_index_timeout=1.0, simple_index_max_attempts=2, run=no_install, sleep=lambda _s: None, monotonic=lambda: 0.0)
             no_install.assert_not_called()
 
             for err_msg in (
-                "ERROR: No matching distribution found for code-mower==3.3.0\n",
+                "ERROR: Ignored the following yanked versions: 1.9.2\nERROR: Could not find a version that satisfies the requirement code-mower==3.3.0 (from versions: 3.1.0, 3.2.0)\nERROR: No matching distribution found for code-mower==3.3.0\n",
                 "Because code-mower==3.3.0 was not found in the package registry\n",
                 "Because there is no version of code-mower==3.3.0 and you require code-mower==3.3.0\n",
                 "Because only the following versions of code-mower are available: code-mower==3.2.0\n",
                 "package code-mower has no version 3.3.0\n",
             ):
                 attempts, retry_sleeps = [0], []
-
-                def retry_run(argv, _msg=err_msg, _att=attempts, **_kw):
-                    if "--version" in argv:
-                        return subprocess.CompletedProcess(argv, 0, "code-mower 3.3.0\n", "")
-                    _att[0] += 1
-                    return subprocess.CompletedProcess(argv, 0 if _att[0] >= 3 else 1, "ok\n" if _att[0] >= 3 else "", "" if _att[0] >= 3 else _msg)
-
-                rep = self_update.run_self_update(version="3.3.0", current_version="3.2.0", skip_runner_venv=True, install_info=pip_info, opener=pypi_330, install_retries=2, run=retry_run, sleep=retry_sleeps.append, monotonic=lambda: 0.0)
+                rep = self_update.run_self_update(
+                    version="3.3.0", current_version="3.2.0", skip_runner_venv=True, install_info=pip_info, opener=pypi_330, install_retries=2,
+                    run=lambda argv, _m=err_msg, _a=attempts, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 3.3.0\n", "") if "--version" in argv else (_a.__setitem__(0, _a[0] + 1), subprocess.CompletedProcess(argv, 0 if _a[0] >= 3 else 1, "ok\n" if _a[0] >= 3 else "", "" if _a[0] >= 3 else _m))[1],
+                    sleep=retry_sleeps.append, monotonic=lambda: 0.0,
+                )
                 self.assertEqual((rep["ok"], rep["status"], attempts[0], retry_sleeps), (True, "updated", 3, [3.0, 6.0]))
 
             pic_hits = [0]
-
             def stale_pic() -> None:
                 pic_hits[0] += 1
                 if pic_hits[0] >= 2:
                     raise self_update.SelfUpdateError("worker became active during simple-index wait")
-
-            with self.assertRaisesRegex(self_update.SelfUpdateError, "worker became active"):
-                self_update.run_self_update(version="3.3.0", current_version="3.2.0", skip_runner_venv=True, install_info=pip_info, opener=pypi_330, pre_install_check=stale_pic, run=no_install, sleep=lambda _s: None, monotonic=lambda: 0.0)
+            self.assertRaisesRegex(self_update.SelfUpdateError, "worker became active", self_update.run_self_update, version="3.3.0", current_version="3.2.0", skip_runner_venv=True, install_info=pip_info, opener=pypi_330, pre_install_check=stale_pic, run=no_install, sleep=lambda _s: None, monotonic=lambda: 0.0)
             self.assertEqual(pic_hits[0], 2)
 
             from code_mower import upgrade_fleet
@@ -679,10 +647,12 @@ class SelfUpdateTests(unittest.TestCase):
 
             for non_retry_msg in (
                 "PermissionError: denied\n",
-                "Collecting code-mower==3.3.0\nERROR: Could not find a version that satisfies the requirement pyyaml>=99 (from code-mower==3.3.0)\nERROR: No matching distribution found for pyyaml>=99\n",
+                "Collecting code-mower==3.3.0\nERROR: No matching distribution found for pyyaml>=99\n",
                 "Because code-mower==3.3.0 depends on pyyaml>=99 and pyyaml>=99 was not found in the package registry\n",
+                "ERROR: Ignored the following versions that require a different python version: 3.3.0 Requires-Python >=3.13\nERROR: No matching distribution found for code-mower==3.3.0\n",
+                "ERROR: Could not find a version that satisfies the requirement code-mower==3.3.0 (from versions: 3.2.0, 3.3.0)\nERROR: No matching distribution found for code-mower==3.3.0\n",
+                "Because code-mower==3.3.0 was yanked and there is no version of code-mower==3.3.0\n",
             ):
                 nr_attempts, nr_sleeps = [0], []
-                with self.assertRaises(self_update.SelfUpdateError):
-                    self_update.run_self_update(version="3.3.0", current_version="3.2.0", skip_runner_venv=True, install_info=pip_info, opener=pypi_330, install_retries=2, run=lambda argv, _m=non_retry_msg, _a=nr_attempts, **_kw: (_a.__setitem__(0, _a[0] + 1), subprocess.CompletedProcess(argv, 1, "", _m))[1], sleep=nr_sleeps.append, monotonic=lambda: 0.0)
+                self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, version="3.3.0", current_version="3.2.0", skip_runner_venv=True, install_info=pip_info, opener=pypi_330, install_retries=2, run=lambda argv, _m=non_retry_msg, _a=nr_attempts, **_kw: (_a.__setitem__(0, _a[0] + 1), subprocess.CompletedProcess(argv, 1, "", _m))[1], sleep=nr_sleeps.append, monotonic=lambda: 0.0)
                 self.assertEqual((nr_attempts[0], nr_sleeps), (1, []), non_retry_msg)

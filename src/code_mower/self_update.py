@@ -41,16 +41,17 @@ DEFAULT_INSTALL_RETRIES, DEFAULT_INSTALL_RETRY_INITIAL_DELAY, DEFAULT_INSTALL_RE
 _PYPI_ALLOWED_HOSTS = frozenset({"pypi.org"})
 _RETRYABLE_HTTP_STATUSES = frozenset({404, 408, 429, 500, 502, 503, 504})
 _RETRYABLE_INSTALL_RE = re.compile(
-    r"(?:"
-    r"no matching distribution found for\s+code[-_.]mower(?:[\s\[=<>!~;]|$)"
+    r"(?:no matching distribution found for\s+code[-_.]mower(?:[\s\[=<>!~;]|$)"
     r"|could not find a version that satisfies the requirement\s+code[-_.]mower(?:[\s\[=<>!~;]|$)"
     r"|code[-_.]mower(?:\[[^\]]+\])?(?:==[^\s,]+)?\s+was not found in the package registry"
     r"|code[-_.]mower\s+has no version\b"
     r"|there is no version of\s+code[-_.]mower(?:[\s\[=<>!~;]|$)"
-    r"|only the following versions of\s+code[-_.]mower\s+are available"
-    r")",
+    r"|only the following versions of\s+code[-_.]mower\s+are available)",
     re.IGNORECASE,
 )
+_PERMANENT_INSTALL_MARKERS = ("not a supported wheel", "matching platform tag", "incompatible", "certificate verify failed", "sslerror")
+_TARGET_PERMANENT_MARKERS = ("yanked", "requires-python", "require a different python", "requires python")
+_FROM_VERSIONS_RE = re.compile(r"\(from versions:\s*([^)]+)\)", re.IGNORECASE)
 _DIST_PREFIX_RE = re.compile(r"^code[-_.]mower-(?P<rest>.+)\Z", re.IGNORECASE)
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _URL_CREDS_RE = re.compile(r"(https?://)[^/\s@]+@", re.IGNORECASE)
@@ -425,7 +426,10 @@ def _read_bounded_response(resp: Any, url: str, *, deadline: float | None = None
             raise _RetryablePyPIError(f"PyPI request deadline exceeded ({url})")
         if not streaming:
             break
-    return b"".join(chunks)
+    data = b"".join(chunks)
+    if isinstance(resp, http.client.HTTPResponse) and isinstance(getattr(resp, "length", None), int) and resp.length > 0:
+        raise http.client.IncompleteRead(data, resp.length)
+    return data
 
 
 def _open_pypi_request(url: str, *, accept: str, timeout: float, refresh: bool = False, opener: Callable[..., Any] | None = None, deadline: float | None = None, monotonic: Callable[[], float] = time.monotonic) -> tuple[bytes, str]:
@@ -441,11 +445,8 @@ def _open_pypi_request(url: str, *, accept: str, timeout: float, refresh: bool =
     req = urllib.request.Request(url, headers=headers)
     try:
         with (_default_pypi_opener if opener is None else opener)(req, timeout=timeout, context=ssl.create_default_context()) as resp:
-            if hasattr(resp, "geturl"):
-                final_url = None
-                with suppress(AttributeError):
-                    final_url = resp.geturl()
-                if isinstance(final_url, str) and final_url:
+            with suppress(AttributeError):
+                if isinstance(final_url := resp.geturl(), str) and final_url:
                     _validate_pypi_url(final_url)
             raw = _read_bounded_response(resp, url, deadline=eff_deadline, monotonic=monotonic)
             resp_headers = getattr(resp, "headers", None)
@@ -488,9 +489,19 @@ def _filename_matches_version(filename: str, target_version: str) -> bool:
         return False
 
 
-def _is_safe_file_url(raw_url: str) -> bool:
-    parsed = urllib.parse.urlsplit(raw_url.strip())
-    return (parsed.scheme == "https" and bool(parsed.hostname)) or (parsed.scheme == "" and not parsed.netloc)
+def _is_safe_file_url(raw_url: str, *, expected_filename: str | None = None) -> bool:
+    cleaned = raw_url.strip()
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+        _ = parsed.port
+    except ValueError:
+        return False
+    name = urllib.parse.unquote(PurePosixPath(parsed.path).name)
+    if not name or parsed.path.endswith("/") or (expected_filename is not None and name != expected_filename):
+        return False
+    return (parsed.scheme == "https" and bool(parsed.hostname) and parsed.username is None and parsed.password is None) or (parsed.scheme == "" and not parsed.netloc)
 
 
 class _SimpleIndexHTMLParser(html.parser.HTMLParser):
@@ -536,13 +547,9 @@ def _extract_simple_index_matches(raw: bytes, content_type: str, target_version:
     matches = {
         entry["filename"]
         for entry in payload["files"]
-        if isinstance(entry, dict)
-        and entry.get("yanked", False) is False
-        and isinstance(entry.get("url"), str)
-        and bool(entry["url"].strip())
-        and _is_safe_file_url(entry["url"])
-        and isinstance(entry.get("filename"), str)
-        and _filename_matches_version(entry["filename"], target_version)
+        if isinstance(entry, dict) and entry.get("yanked", False) is False
+        and isinstance(entry.get("filename"), str) and _filename_matches_version(entry["filename"], target_version)
+        and isinstance(entry.get("url"), str) and _is_safe_file_url(entry["url"], expected_filename=entry["filename"])
     }
     return sorted(matches), "json"
 
@@ -591,8 +598,19 @@ def wait_for_pypi_simple_index(
     )
 
 
-def _is_retryable_install_error(output: str) -> bool:
-    return bool(_RETRYABLE_INSTALL_RE.search(output))
+def _is_retryable_install_error(output: str, target_version: str) -> bool:
+    if not _RETRYABLE_INSTALL_RE.search(output) or any(marker in output.lower() for marker in _PERMANENT_INSTALL_MARKERS):
+        return False
+    ver_pat = re.compile(rf"(?<![A-Za-z0-9._-]){re.escape(target_version)}(?![A-Za-z0-9._-])")
+    if any(ver_pat.search(line) and any(m in line.lower() for m in _TARGET_PERMANENT_MARKERS) for line in output.splitlines()):
+        return False
+    if match := _FROM_VERSIONS_RE.search(output):
+        target_v = _parse_version(target_version)
+        for tok in match.group(1).split(","):
+            with suppress(ValueError):
+                if _parse_version(tok.strip()) == target_v:
+                    return False
+    return True
 
 
 def _sanitize_error_detail(raw: str, *, max_len: int = 240) -> str:
@@ -930,7 +948,7 @@ def run_self_update(
                     if proc.returncode == 0:
                         break
                     combined_out = "\n".join(part for part in (proc.stderr or "", proc.stdout or "") if part)
-                    if attempt <= install_retries and _is_retryable_install_error(combined_out):
+                    if attempt <= install_retries and _is_retryable_install_error(combined_out, target):
                         sleep(min(DEFAULT_INSTALL_RETRY_MAX_DELAY, DEFAULT_INSTALL_RETRY_INITIAL_DELAY * (2 ** (attempt - 1))))
                         continue
                     lines = [line for line in (proc.stderr or proc.stdout or "").strip().splitlines() if line.strip()]
