@@ -316,11 +316,12 @@ class FleetHeartbeatTests(unittest.TestCase):
                 bad_cfg.write_text(json.dumps(bad_doc), encoding="utf-8")
                 with self.assertRaises(ValueError):
                     fleet_heartbeat.render_launchd_plist(program=["/opt/bin/code-mower"], fleet_config=bad_cfg, log_dir=Path(tmp), env={"PATH": "/usr/bin"})
-                r_bad = fleet_heartbeat.run_fleet_heartbeat(state_file=Path(tmp) / f"bad-{idx}.state.json", fleet_config=bad_cfg, skip_smoke=True, github_issue="owner/repo#7", apply=True, fleet_doctor_fn=real_doc, notify_issue_fn=lambda r, n, b, _p=posted_bad, **_k: _p.append((r, n, b)) or None, now_fn=lambda: T0, env={}, home=Path(tmp))
+                r_bad = fleet_heartbeat.run_fleet_heartbeat(state_file=Path(tmp) / f"bad-{idx}.state.json", fleet_config=bad_cfg, github_issue="owner/repo#7", apply=True, fleet_doctor_fn=real_doc, runners_smoke_fn=lambda **_k: self.fail("must not run local smoke when fleet.json is invalid"), notify_issue_fn=lambda r, n, b, _p=posted_bad, **_k: _p.append((r, n, b)) or None, now_fn=lambda: T0, env={}, home=Path(tmp))
                 self.assertEqual((r_bad["status"], r_bad["transition"], r_bad["should_notify"], len(posted_bad), "fleet.config" in r_bad["failing_checks"]), ("fail", "degraded", True, 1, True))
-            posted_env: list[tuple[str, int, str]] = []
-            r_env = fleet_heartbeat.run_fleet_heartbeat(state_file=Path(tmp) / "bad-env.json", fleet_repos=[], github_issue="owner/repo#8", apply=True, fleet_doctor_fn=real_doc, notify_issue_fn=lambda r, n, b, **_k: posted_env.append((r, n, b)) or None, now_fn=lambda: T0, env={"CODE_MOWER_FLEET_RUNNERS_HOST": "bad host!"}, home=Path(tmp))
-            self.assertEqual((r_env["status"], r_env["transition"], len(posted_env), {"fleet.runners", "smoke.runner"} <= set(r_env["failing_checks"])), ("fail", "degraded", 1, True))
+            for idx, (env_bad, exp_checks) in enumerate((({"CODE_MOWER_FLEET_RUNNERS_HOST": "bad host!"}, {"fleet.runners", "smoke.runner"}), ({"CODE_MOWER_FLEET_WORKER_HOST": "bad host!"}, {"fleet.worker_online", "fleet.worker_smoke"}), ({"CODE_MOWER_FLEET_WORKER_HOST": "   "}, {"fleet.config"}))):
+                posted_env: list[tuple[str, int, str]] = []
+                r_env = fleet_heartbeat.run_fleet_heartbeat(state_file=Path(tmp) / f"bad-env-{idx}.json", fleet_repos=[], github_issue="owner/repo#8", apply=True, fleet_doctor_fn=real_doc, runners_smoke_fn=(None if "CODE_MOWER_FLEET_RUNNERS_HOST" in env_bad else (lambda **_k: self.fail("must not run local smoke"))), notify_issue_fn=lambda r, n, b, _p=posted_env, **_k: _p.append((r, n, b)) or None, now_fn=lambda: T0, env=env_bad, home=Path(tmp))
+                self.assertEqual((r_env["status"], r_env["transition"], len(posted_env), exp_checks <= set(r_env["failing_checks"])), ("fail", "degraded", 1, True))
 
 
 if __name__ == "__main__":

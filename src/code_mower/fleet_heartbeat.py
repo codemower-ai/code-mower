@@ -257,16 +257,20 @@ def _validated_launchd_env(eff_env: Mapping[str, str]) -> dict[str, str]:
         else: out[key] = _no_ctrl(key, val)  # noqa: E701
     return out
 
-def _resolve_heartbeat_hosts(*, runners_host: str | None, fleet_config: Path | None, providers: str | Sequence[str] | None, smoke_timeout: float, skip_smoke: bool, env: Mapping[str, str], home: Path | None, strict_config: bool = False) -> tuple[dict[str, Any], str | None, str | None, bool]:
+def _resolve_heartbeat_hosts(*, runners_host: str | None, fleet_config: Path | None, providers: str | Sequence[str] | None, smoke_timeout: float, skip_smoke: bool, env: Mapping[str, str], home: Path | None, strict_config: bool = False) -> tuple[dict[str, Any], str | None, str | None, bool, doctor_fleet.DoctorCheck | None]:
     cfg, cfg_err = doctor_fleet._load_fleet_config(fleet_config=fleet_config, env=env, home=home)
     if strict_config and cfg_err is not None and not cfg_err.message.startswith("fleet config not found:"):
         raise ValueError(cfg_err.message)
+    if not strict_config:
+        for key in ("CODE_MOWER_FLEET_RUNNERS_HOST", "CODE_MOWER_FLEET_WORKER_HOST"):
+            if isinstance(raw := env.get(key), str) and raw != "" and not raw.strip():
+                return cfg, None, None, False, doctor_fleet.DoctorCheck("fleet.config", STATUS_FAIL, f"invalid {key}: must not be whitespace-only")
     eff_runners, _ = doctor_fleet._resolve_fleet_hosts(runners_host=runners_host, worker_host=None, cfg=cfg, env=env)
     eff_worker_host = doctor_fleet._resolve_explicit_worker_host(worker_host=None, cfg=cfg, env=env)
     worker_only = eff_runners is None and eff_worker_host is not None
     if not skip_smoke and worker_only and (providers is not None or smoke_timeout != runners.DEFAULT_SMOKE_TIMEOUT):
         raise ValueError("--providers and --smoke-timeout require legacy --runners-host (worker-only heartbeats use worker smoke)")
-    return cfg, eff_runners, eff_worker_host, worker_only
+    return cfg, eff_runners, eff_worker_host, worker_only, cfg_err
 
 def render_launchd_plist(*, program: Sequence[str] | None = None, fleet_repos: Sequence[str] | str | None = None, fleet_config: Path | None = None, runners_host: str | None = None, cloud_gate_url: str | None = None, target_version: str | None = None, providers: str | Sequence[str] | None = None, skip_smoke: bool = False, offline: bool = False, timeout: float = doctor_fleet.DEFAULT_TIMEOUT, smoke_timeout: float = runners.DEFAULT_SMOKE_TIMEOUT, state_file: Path | None = None, remind_after_hours: float = 0.0, github_issue: str | None = None, apply: bool = False, dry_run: bool = False, strict: bool = False, hour: int = DEFAULT_LAUNCHD_HOUR, minute: int = DEFAULT_LAUNCHD_MINUTE, label: str = LAUNCHD_LABEL, log_dir: Path | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> str:
     if isinstance(hour, bool) or not isinstance(hour, int) or not (0 <= hour <= 23) or isinstance(minute, bool) or not isinstance(minute, int) or not (0 <= minute <= 59) or not _SAFE_LABEL_RE.fullmatch(label):
@@ -276,7 +280,7 @@ def render_launchd_plist(*, program: Sequence[str] | None = None, fleet_repos: S
     if not (skip_smoke or offline): runners.validate_smoke_timeout(smoke_timeout)  # noqa: E701
     if offline and apply and not dry_run and github_issue is not None and github_issue.strip(): raise ValueError("--offline cannot be combined with --github-issue --apply")  # noqa: E701
     eff_env = dict(os.environ if env is None else env)
-    _, eff_runners, _, _ = _resolve_heartbeat_hosts(runners_host=runners_host, fleet_config=fleet_config, providers=providers, smoke_timeout=smoke_timeout, skip_smoke=bool(skip_smoke or offline), env=eff_env, home=home, strict_config=True)
+    _, eff_runners, _, _, _ = _resolve_heartbeat_hosts(runners_host=runners_host, fleet_config=fleet_config, providers=providers, smoke_timeout=smoke_timeout, skip_smoke=bool(skip_smoke or offline), env=eff_env, home=home, strict_config=True)
     if eff_runners not in {None, "local"}: runners.validate_host(eff_runners)  # noqa: E701
     base_prog = [_no_ctrl("program", str(a)) for a in program if str(a)] if program is not None else ([os.path.abspath(c)] if (c := shutil.which("code-mower")) else [sys.executable, "-m", "code_mower.cli"])
     if not base_prog: raise ValueError("launchd program must not be empty")  # noqa: E701
@@ -307,21 +311,28 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
     eff_skip_smoke = bool(skip_smoke or offline)
     valid_providers = None if eff_skip_smoke else runners.validate_smoke_providers(providers)
     if not eff_skip_smoke: runners.validate_smoke_timeout(smoke_timeout)  # noqa: E701
-    if runners_host is not None and runners_host.strip() and runners_host.strip() != "local": runners.validate_host(runners_host.strip())  # noqa: E701
+    if runners_host is not None: doctor_fleet._norm_fleet_host(runners_host, "runners_host")  # noqa: E701
     issue_target = parse_github_issue(github_issue) if (github_issue is not None and github_issue.strip()) else None
     if offline and apply and not dry_run and issue_target is not None: raise ValueError("--offline cannot be combined with --github-issue --apply")  # noqa: E701
     eff_env = dict(os.environ if env is None else env)
     resolved_state = default_state_path(state_file=state_file, env=eff_env, home=home)
     load_heartbeat_state(resolved_state)
-    cfg, eff_runners, eff_worker_host, worker_only = _resolve_heartbeat_hosts(runners_host=runners_host, fleet_config=fleet_config, providers=providers, smoke_timeout=smoke_timeout, skip_smoke=eff_skip_smoke, env=eff_env, home=home)
-    doctor_report = (doctor_fleet.run_fleet_doctor if fleet_doctor_fn is None else fleet_doctor_fn)(fleet_repos=fleet_repos, fleet_config=fleet_config, runners_host=eff_runners, worker_host=eff_worker_host, cloud_gate_url=cloud_gate_url, target_version=target_version, offline=offline, skip_smoke=eff_skip_smoke, timeout=timeout, env=eff_env, home=home, cwd=cwd)
+    cfg, eff_runners, eff_worker_host, worker_only, cfg_err = _resolve_heartbeat_hosts(runners_host=runners_host, fleet_config=fleet_config, providers=providers, smoke_timeout=smoke_timeout, skip_smoke=eff_skip_smoke, env=eff_env, home=home)
+    if cfg_err is not None and cfg_err.message.startswith("invalid CODE_MOWER_FLEET_"):
+        doctor_report: doctor_fleet.FleetReport | Mapping[str, Any] = doctor_fleet.FleetReport(target_version or doctor_fleet.__version__, None, tuple(doctor_fleet._parse_repo_list(fleet_repos)) if fleet_repos is not None else (), (cfg_err,), 0)
+    else:
+        doc_worker_host = eff_worker_host
+        if doc_worker_host not in {None, "local"}:
+            try: runners.validate_host(doc_worker_host)  # noqa: E701
+            except runners.RunnerError: doc_worker_host = None  # noqa: E701
+        doctor_report = (doctor_fleet.run_fleet_doctor if fleet_doctor_fn is None else fleet_doctor_fn)(fleet_repos=fleet_repos, fleet_config=fleet_config, runners_host=eff_runners, worker_host=doc_worker_host, cloud_gate_url=cloud_gate_url, target_version=target_version, offline=offline, skip_smoke=eff_skip_smoke, timeout=timeout, env=eff_env, home=home, cwd=cwd)
     cfg_gate = cfg.get("cloud_gate_url") if isinstance(cfg.get("cloud_gate_url"), str) else ""
     raw_gate = cloud_gate_url.strip() if (cloud_gate_url is not None and cloud_gate_url.strip()) else str(eff_env.get("CODE_MOWER_CLOUD_GATE_URL") or cfg_gate).strip()
     eff_gate = ""
     if raw_gate:
         with suppress(ValueError): eff_gate = doctor_fleet._validate_cloud_gate_url(raw_gate)  # noqa: E701
     smoke_report: Mapping[str, Any] | None = None
-    run_legacy_smoke = not eff_skip_smoke and not worker_only
+    run_legacy_smoke = not eff_skip_smoke and not worker_only and cfg_err is None
     if run_legacy_smoke:
         try:
             smoke_host = None if eff_runners in {None, "local"} else runners.validate_host(eff_runners)
