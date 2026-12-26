@@ -280,11 +280,11 @@ class FleetHeartbeatTests(unittest.TestCase):
             ok_doc = lambda **kw: (seen_doc.append((kw.get("worker_host"), kw.get("runners_host"), kw.get("skip_smoke"))), _doc(DoctorCheck("fleet.worker_online", STATUS_PASS, "ok")))[1]  # noqa: E731
             ok_smoke = lambda **kw: (seen_smoke.append(kw.get("host")), _smoke(("claude", True, "ok")))[1]  # noqa: E731
 
-            # fleet.json worker_host -> smoke host + state scope (and skips duplicate doctor smoke); migrating from legacy runners_host keeps steady_ok continuity.
+            # fleet.json worker_host -> isolated worker slot (skips duplicate doctor smoke); migrating off a failed legacy runners_host starts cleanly without sticking in incomplete.
+            fleet_heartbeat.run_fleet_heartbeat(state_file=state, runners_host="cfg-worker.local", fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_FAIL, "stale")), runners_smoke_fn=ok_smoke, now_fn=lambda: T0 - timedelta(hours=1), env={}, home=root)
             r1 = fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_config=cfg, fleet_doctor_fn=ok_doc, runners_smoke_fn=ok_smoke, now_fn=lambda: T0, env={}, home=root)
-            self.assertEqual((r1["transition"], seen_doc[-1], seen_smoke[-1]), ("initial_ok", (None, None, True), "cfg-worker.local"))
-            r2 = fleet_heartbeat.run_fleet_heartbeat(state_file=state, runners_host="cfg-worker.local", fleet_doctor_fn=ok_doc, runners_smoke_fn=ok_smoke, now_fn=lambda: T0 + timedelta(hours=1), env={}, home=root)
-            self.assertEqual((r2["transition"], seen_smoke[-1]), ("steady_ok", "cfg-worker.local"))
+            r2 = fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_config=cfg, fleet_doctor_fn=ok_doc, runners_smoke_fn=ok_smoke, now_fn=lambda: T0 + timedelta(hours=1), env={}, home=root)
+            self.assertEqual((r1["transition"], r2["transition"], seen_doc[-1], seen_smoke[-1]), ("initial_ok", "steady_ok", (None, None, True), "cfg-worker.local"))
 
             # --skip-smoke forwards skip_smoke=True to doctor_fleet; worker-only host uses worker_service.run_worker_smoke with sanitized SSH run env and supports antigravity lane.
             fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_config=cfg, skip_smoke=True, fleet_doctor_fn=ok_doc, now_fn=lambda: T0 + timedelta(hours=1), env={}, home=root)
@@ -302,6 +302,15 @@ class FleetHeartbeatTests(unittest.TestCase):
             fleet_heartbeat.run_fleet_heartbeat(state_file=zero_state, runners_host="cfg-worker.local", fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_FAIL, "stale")), runners_smoke_fn=ok_smoke, now_fn=lambda: T0, env={}, home=root)
             r_zero_rec = fleet_heartbeat.run_fleet_heartbeat(state_file=zero_state, runners_host="cfg-worker.local", fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_SKIP, "skipped (0 legacy Actions runners registered on cfg-worker.local)", detail={"host": "cfg-worker.local", "runner_count": 0})), runners_smoke_fn=ok_smoke, now_fn=lambda: T0 + timedelta(hours=1), env={}, home=root)
             self.assertEqual((r_zero_rec["transition"], r_zero_rec["should_notify"]), ("recovered", True))
+
+            # Partial worker smoke (--providers subset) cannot falsely clear a prior smoke failure; full worker smoke recovers it.
+            ws_state = root / "hb-ws.json"
+            both_smoke = lambda **_k: _smoke(("claude", True, "ok"), ("codex", True, "ok"))  # noqa: E731
+            bad_codex = lambda **_k: _smoke(("claude", True, "ok"), ("codex", False, "auth_error"))  # noqa: E731
+            fleet_heartbeat.run_fleet_heartbeat(state_file=ws_state, fleet_config=cfg, fleet_doctor_fn=ok_doc, runners_smoke_fn=bad_codex, now_fn=lambda: T0, env={}, home=root)
+            r_ws_filt = fleet_heartbeat.run_fleet_heartbeat(state_file=ws_state, fleet_config=cfg, providers="claude", fleet_doctor_fn=ok_doc, runners_smoke_fn=ok_smoke, now_fn=lambda: T0 + timedelta(hours=1), env={}, home=root)
+            r_ws_full = fleet_heartbeat.run_fleet_heartbeat(state_file=ws_state, fleet_config=cfg, fleet_doctor_fn=ok_doc, runners_smoke_fn=both_smoke, now_fn=lambda: T0 + timedelta(hours=2), env={}, home=root)
+            self.assertEqual((r_ws_filt["transition"], r_ws_full["transition"]), ("incomplete", "recovered"))
 
             # CODE_MOWER_FLEET_WORKER_HOST overrides fleet.json worker_host; explicit --worker-host overrides env; distinct legacy runners_host gets distinct state slot.
             fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_config=cfg, fleet_doctor_fn=ok_doc, runners_smoke_fn=ok_smoke, now_fn=lambda: T0 + timedelta(hours=2), env={"CODE_MOWER_FLEET_WORKER_HOST": "env-worker.local"}, home=root)
@@ -322,9 +331,17 @@ class FleetHeartbeatTests(unittest.TestCase):
             with self.assertRaises(runners.RunnerError):
                 fleet_heartbeat.render_launchd_plist(program=["/opt/bin/code-mower"], log_dir=root, env={"PATH": "/usr/bin:/bin", "CODE_MOWER_FLEET_WORKER_HOST": "bad host"})
 
-            # launchd plist prefers --worker-host and preserves validated CODE_MOWER_FLEET_WORKER_HOST env.
-            plist_data = plistlib.loads(fleet_heartbeat.render_launchd_plist(program=["/opt/bin/code-mower"], worker_host="mac-mini.local", runners_host="mac-mini.local", log_dir=root, env={"PATH": "/usr/bin:/bin", "CODE_MOWER_FLEET_WORKER_HOST": "mac-mini.local"}).encode("utf-8"))
+            # launchd plist preserves explicit host flags faithfully, keeps validated CODE_MOWER_FLEET_WORKER_HOST env, and honors configured fleet.json/env worker_host for --providers validation.
+            plist_data = plistlib.loads(fleet_heartbeat.render_launchd_plist(program=["/opt/bin/code-mower"], worker_host="mac-mini.local", log_dir=root, env={"PATH": "/usr/bin:/bin", "CODE_MOWER_FLEET_WORKER_HOST": "mac-mini.local"}).encode("utf-8"))
             self.assertTrue("--worker-host" in plist_data["ProgramArguments"] and "mac-mini.local" in plist_data["ProgramArguments"] and "--runners-host" not in plist_data["ProgramArguments"] and plist_data["EnvironmentVariables"]["CODE_MOWER_FLEET_WORKER_HOST"] == "mac-mini.local")
+            plist_both = plistlib.loads(fleet_heartbeat.render_launchd_plist(program=["/opt/bin/code-mower"], worker_host="mac-mini.local", runners_host="mac-mini.local", log_dir=root, env={"PATH": "/usr/bin:/bin"}).encode("utf-8"))
+            self.assertTrue("--worker-host" in plist_both["ProgramArguments"] and "--runners-host" in plist_both["ProgramArguments"])
+            plist_cfg_prov = plistlib.loads(fleet_heartbeat.render_launchd_plist(program=["/opt/bin/code-mower"], fleet_config=cfg, providers="antigravity", log_dir=root, env={"PATH": "/usr/bin:/bin"}).encode("utf-8"))
+            self.assertIn("antigravity", plist_cfg_prov["ProgramArguments"])
+            plist_env_prov = plistlib.loads(fleet_heartbeat.render_launchd_plist(program=["/opt/bin/code-mower"], providers="antigravity", log_dir=root, env={"PATH": "/usr/bin:/bin", "CODE_MOWER_FLEET_WORKER_HOST": "mac-mini.local"}).encode("utf-8"))
+            self.assertIn("antigravity", plist_env_prov["ProgramArguments"])
+            with self.assertRaises(runners.RunnerError):
+                fleet_heartbeat.render_launchd_plist(program=["/opt/bin/code-mower"], worker_host="mac-mini.local", providers="antigravity", log_dir=root, env={"PATH": "/usr/bin:/bin", "CODE_MOWER_FLEET_RUNNERS_HOST": "legacy.local"})
             with redirect_stdout(buf := io.StringIO()):
                 self.assertEqual(cli.main(["fleet", "heartbeat", "--print-launchd-plist", "--worker-host", "mac-mini.local", "--offline"]), 0)
             self.assertTrue("<string>--worker-host</string>" in buf.getvalue() and "<string>mac-mini.local</string>" in buf.getvalue())

@@ -127,21 +127,24 @@ def _normalize_health(doctor_report: doctor_fleet.FleetReport | Mapping[str, Any
     return status, (STATUS_OK if status == STATUS_OK else f"sha256:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()}"), failing_checks, warning_checks, counts, skipped
 
 def _norm_host(h: Any) -> str: return "local" if (s := str(h or "").strip()) in {"", "local"} else s  # noqa: E701
+def _scope_runners_host(sc: Mapping[str, Any]) -> str:
+    raw = str(sc.get("runners_host") or "").strip()
+    return "" if (not raw and str(sc.get("worker_host") or "").strip()) else _norm_host(raw)
 def _is_str_list(val: Any) -> bool: return val is None or (isinstance(val, list) and all(isinstance(x, str) for x in val))  # noqa: E701
 def _valid_scope(val: Any) -> bool:
-    return val is None or (isinstance(val, dict) and _is_str_list(val.get("repos")) and _is_str_list(val.get("smoke_providers")) and isinstance(val.get("runners_host", ""), str) and isinstance(val.get("legacy_runners_host", ""), str) and isinstance(val.get("cloud_gate_url", ""), str) and isinstance(val.get("gh_host", ""), str) and isinstance(val.get("offline", False), bool) and isinstance(val.get("skip_smoke", False), bool))
+    return val is None or (isinstance(val, dict) and _is_str_list(val.get("repos")) and _is_str_list(val.get("smoke_providers")) and isinstance(val.get("runners_host", ""), str) and isinstance(val.get("worker_host", ""), str) and isinstance(val.get("cloud_gate_url", ""), str) and isinstance(val.get("gh_host", ""), str) and isinstance(val.get("offline", False), bool) and isinstance(val.get("skip_smoke", False), bool))
 def _valid_entry(data: Any) -> bool:
     st_val = data.get("status") if isinstance(data, dict) else None
     return isinstance(data, dict) and isinstance(st_val, str) and st_val in VALID_STATUSES and isinstance(data.get("fingerprint"), str) and bool(data["fingerprint"]) and (data.get("last_notified_at") is None or _parse_utc(data.get("last_notified_at")) is not None) and (data.get("checked_at") is None or _parse_utc(data.get("checked_at")) is not None) and _is_str_list(data.get("failing_checks")) and _is_str_list(data.get("warning_checks")) and _valid_scope(data.get("scope")) and _valid_scope(data.get("verified_scope"))
 def _scope_covers(cur: Mapping[str, Any], prev: Any) -> bool:
     if not isinstance(prev, Mapping): return False  # noqa: E701
-    return set(prev.get("repos") or ()) <= set(cur.get("repos") or ()) and set(prev.get("smoke_providers") or ()) <= set(cur.get("smoke_providers") or ()) and (bool(prev.get("offline")) or not bool(cur.get("offline"))) and (bool(prev.get("skip_smoke")) or not bool(cur.get("skip_smoke"))) and _norm_host(cur.get("runners_host")) == _norm_host(prev.get("runners_host")) and str(cur.get("legacy_runners_host") or "") == str(prev.get("legacy_runners_host") or "") and (not prev.get("cloud_gate_url") or cur.get("cloud_gate_url") == prev.get("cloud_gate_url")) and str(cur.get("gh_host") or "github.com").lower() == str(prev.get("gh_host") or "github.com").lower()
+    return set(prev.get("repos") or ()) <= set(cur.get("repos") or ()) and set(prev.get("smoke_providers") or ()) <= set(cur.get("smoke_providers") or ()) and (bool(prev.get("offline")) or not bool(cur.get("offline"))) and (bool(prev.get("skip_smoke")) or not bool(cur.get("skip_smoke"))) and _scope_runners_host(cur) == _scope_runners_host(prev) and str(cur.get("worker_host") or "") == str(prev.get("worker_host") or "") and (not prev.get("cloud_gate_url") or cur.get("cloud_gate_url") == prev.get("cloud_gate_url")) and str(cur.get("gh_host") or "github.com").lower() == str(prev.get("gh_host") or "github.com").lower()
 def _is_unverified(cid: str, cur: Mapping[str, Any], prev: Mapping[str, Any] | None, skipped: set[str]) -> bool:
     if cid in skipped or any(cid.startswith(f"{s}.") for s in skipped) or ("fleet.repos" in skipped and cid.startswith(("fleet.repo.", "fleet.credentials.", "fleet.vars."))): return True  # noqa: E701
     if cid in {"smoke.runner", "smoke.venv"}: return bool(cur["skip_smoke"])  # noqa: E701
     if cid.startswith("smoke."): return bool(cur["skip_smoke"]) or cid[6:] not in set(cur["smoke_providers"])  # noqa: E701
     if cur["offline"] and not (isinstance(prev, Mapping) and prev.get("offline")):
-        return ((cur.get("legacy_runners_host") or cur["runners_host"]) != "local") if cid == "fleet.runners" else (cid not in {"fleet.config", "fleet.release_target", "fleet.agent_rules"})
+        return (_scope_runners_host(cur) != "local") if cid == "fleet.runners" else (cid not in {"fleet.config", "fleet.release_target", "fleet.agent_rules"})
     return False
 def _merge_scope(cur: Mapping[str, Any], prev: Mapping[str, Any] | None) -> dict[str, Any]:
     if not isinstance(prev, Mapping): return dict(cur)  # noqa: E701
@@ -273,6 +276,9 @@ def render_launchd_plist(*, program: Sequence[str] | None = None, fleet_repos: S
     rh = ("local" if rh_raw == "local" else runners.validate_host(rh_raw)) if rh_raw else ""
     if wh and rh and wh != rh:
         raise ValueError(f"conflicting worker_host ({wh}) and runners_host ({rh})")
+    cfg, _ = doctor_fleet._load_fleet_config(fleet_config=fleet_config, env=eff_env, home=home)
+    eff_runners, _, has_worker_host = doctor_fleet._resolve_fleet_hosts(worker_host=(wh or None), runners_host=(rh or None), env=eff_env, cfg=cfg)
+    worker_only = has_worker_host and eff_runners is None
     tver = doctor_fleet._norm_ver(target_version) if target_version is not None else None
     if target_version is not None and tver is None: raise ValueError(f"invalid --target-version: {target_version!r}")  # noqa: E701
     issue_str = f"{rn[0]}#{rn[1]}" if (github_issue is not None and github_issue.strip() and (rn := parse_github_issue(github_issue))) else ""
@@ -280,10 +286,10 @@ def render_launchd_plist(*, program: Sequence[str] | None = None, fleet_repos: S
         ("--fleet-repos", ",".join(doctor_fleet._parse_repo_list(fleet_repos)) if fleet_repos is not None else ""),
         ("--fleet-config", _no_ctrl("--fleet-config", os.path.abspath(str(fleet_config.expanduser()))) if fleet_config is not None else ""),
         ("--worker-host", wh),
-        ("--runners-host", "" if wh else rh),
+        ("--runners-host", rh),
         ("--cloud-gate-url", doctor_fleet._validate_cloud_gate_url(cloud_gate_url) if (cloud_gate_url is not None and cloud_gate_url.strip()) else ""),
         ("--target-version", tver or ""),
-        ("--providers", ",".join(worker_service._validate_lanes(providers) if wh else runners.validate_smoke_providers(providers)) if (not (skip_smoke or offline) and providers is not None) else ""),
+        ("--providers", ",".join(worker_service._validate_lanes(providers) if worker_only else runners.validate_smoke_providers(providers)) if (not (skip_smoke or offline) and providers is not None) else ""),
         ("--timeout", f"{timeout:g}" if timeout != doctor_fleet.DEFAULT_TIMEOUT else ""),
         ("--smoke-timeout", f"{smoke_timeout:g}" if (not (skip_smoke or offline) and smoke_timeout != runners.DEFAULT_SMOKE_TIMEOUT) else ""),
         ("--state-file", _no_ctrl("--state-file", os.path.abspath(str(state_file.expanduser()))) if state_file is not None else ""),
@@ -314,8 +320,8 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
     resolved_state = default_state_path(state_file=state_file, env=eff_env, home=home)
     load_heartbeat_state(resolved_state)
     doctor_report = (doctor_fleet.run_fleet_doctor if fleet_doctor_fn is None else fleet_doctor_fn)(fleet_repos=fleet_repos, fleet_config=fleet_config, worker_host=worker_host, runners_host=runners_host, cloud_gate_url=cloud_gate_url, target_version=target_version, offline=offline, skip_smoke=(eff_skip_smoke or worker_only), timeout=timeout, env=eff_env, home=home, cwd=cwd)
-    eff_host = eff_worker_host
-    legacy_host = _norm_host(eff_runners) if (has_worker_host and eff_runners is not None and _norm_host(eff_runners) != _norm_host(eff_host)) else ""
+    scope_worker = _norm_host(eff_worker_host) if has_worker_host else ""
+    scope_runners = ("" if eff_runners is None else _norm_host(eff_runners)) if has_worker_host else _norm_host(eff_runners)
     raw_gate = cloud_gate_url.strip() if (cloud_gate_url is not None and cloud_gate_url.strip()) else str(eff_env.get("CODE_MOWER_CLOUD_GATE_URL") or cfg_gate).strip()
     eff_gate = ""
     if raw_gate:
@@ -323,7 +329,7 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
     smoke_report: Mapping[str, Any] | None = None
     if not eff_skip_smoke:
         try:
-            smoke_target = eff_runners if eff_runners is not None else eff_host
+            smoke_target = eff_worker_host if worker_only else eff_runners
             smoke_host = None if smoke_target in {None, "local"} else runners.validate_host(smoke_target)
             if runners_smoke_fn is not None:
                 smoke_report = runners_smoke_fn(host=smoke_host, providers=valid_providers, timeout=smoke_timeout)
@@ -340,8 +346,8 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
     raw_repos = doctor_report.repos if isinstance(doctor_report, doctor_fleet.FleetReport) else (doctor_report.get("repos") if isinstance(doctor_report, Mapping) else ())
     obs_provs = sorted({_sanitize_id(str(it.get("provider") or "").lower()) for it in (smoke_report.get("checks") or ()) if isinstance(it, Mapping) and str(it.get("provider") or "").strip()}) if (smoke_report is not None and isinstance(smoke_report.get("checks"), Sequence) and not isinstance(smoke_report.get("checks"), (str, bytes))) else []
     gh_host = runners.validate_host(str(eff_env.get("GH_HOST") or "github.com").strip() or "github.com").lower()
-    cur_scope = {"repos": sorted({str(r).strip().lower() for r in (raw_repos or ()) if isinstance(r, str) and r.strip()}), "runners_host": _norm_host(eff_host), **({"legacy_runners_host": legacy_host} if legacy_host else {}), "cloud_gate_url": eff_gate, "gh_host": gh_host, "offline": bool(offline), "skip_smoke": eff_skip_smoke, "smoke_providers": obs_provs}
-    res_key = hashlib.sha256(json.dumps([cur_scope["repos"], cur_scope["runners_host"], cur_scope["cloud_gate_url"], gh_host, *([legacy_host] if legacy_host else [])], separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+    cur_scope = {"repos": sorted({str(r).strip().lower() for r in (raw_repos or ()) if isinstance(r, str) and r.strip()}), "runners_host": scope_runners, **({"worker_host": scope_worker} if scope_worker else {}), "cloud_gate_url": eff_gate, "gh_host": gh_host, "offline": bool(offline), "skip_smoke": eff_skip_smoke, "smoke_providers": obs_provs}
+    res_key = hashlib.sha256(json.dumps([cur_scope["repos"], scope_runners, cur_scope["cloud_gate_url"], gh_host, *([scope_worker] if scope_worker else [])], separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
     target_str, read_only = (f"{issue_target[0]}#{issue_target[1]}" if issue_target is not None else None), bool(dry_run or (issue_target is not None and not apply))
     target_prefix = f"issue:{gh_host}/{target_str}" if target_str is not None else f"local:{gh_host}"
     legacy_prefix = ("local" if target_str is None else f"issue:{target_str}") if gh_host == "github.com" else ""
@@ -351,9 +357,7 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
         root_state = load_heartbeat_state(resolved_state)
         targets_map = dict(root_state.get("targets") or {}) if root_state is not None else {}
         status, fingerprint, failing_checks, warning_checks, counts, skipped_checks = _normalize_health(doctor_report, smoke_report)
-        if worker_only and not eff_skip_smoke and smoke_report is not None:
-            skipped_checks.discard("fleet.worker_smoke")
-        same_res = lambda sc: isinstance(sc, Mapping) and sorted(sc.get("repos") or ()) == cur_scope["repos"] and _norm_host(sc.get("runners_host")) == cur_scope["runners_host"] and str(sc.get("legacy_runners_host") or "") == legacy_host and str(sc.get("cloud_gate_url") or "") == cur_scope["cloud_gate_url"] and str(sc.get("gh_host") or "github.com").lower() == gh_host  # noqa: E731
+        same_res = lambda sc: isinstance(sc, Mapping) and sorted(sc.get("repos") or ()) == cur_scope["repos"] and _scope_runners_host(sc) == scope_runners and str(sc.get("worker_host") or "") == scope_worker and str(sc.get("cloud_gate_url") or "") == cur_scope["cloud_gate_url"] and str(sc.get("gh_host") or "github.com").lower() == gh_host  # noqa: E731
         legacy_same = [k for k, v in targets_map.items() if legacy_prefix and (k == legacy_prefix or k.startswith(f"{legacy_prefix}::")) and same_res(v.get("scope"))]
         covered_keys = [k for k, v in targets_map.items() if any(k == p or k.startswith(f"{p}::") for p in prefixes) and k not in {slot_key, *legacy_same} and v.get("status") != STATUS_OK and _scope_covers(cur_scope, v.get("scope"))]
         own_keys = list(dict.fromkeys(k for k in (slot_key, *legacy_same) if k in targets_map))

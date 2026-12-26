@@ -502,9 +502,13 @@ def _discover_local_runners(*, home: Path | None, runners_dir: Path | None, syst
             raise RunnerError(f"cannot inspect systemd directory {sd_dir}: {exc}") from exc
         for unit in units:
             wd, svc_user = "", None
-            with suppress(OSError, UnicodeDecodeError):
+            try:
                 if stat.S_ISREG(os.stat(unit).st_mode):
                     wd, svc_user = _parse_systemd_service(unit.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError) as exc:
+                if sd_dir != sys_sd or not isinstance(exc, FileNotFoundError):
+                    plist_errors.append(f"cannot inspect systemd unit {unit.name}: {exc.__class__.__name__}")
+                continue
             effective_user = svc_user if svc_user is not None else "root"
             if sd_dir == sys_sd and not is_root and effective_user not in allowed_users:
                 continue

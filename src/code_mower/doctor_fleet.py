@@ -1483,21 +1483,29 @@ def _probe_runners(runners_host: str | None, *, target_ver: str, timeout: float,
         payload = runner_status_fn(host, target_ver, timeout) if runner_status_fn is not None else _default_runner_status(host, target_ver, timeout, env=env, home=home)
     except runners.RunnerError as exc:
         return DoctorCheck("fleet.runners", STATUS_FAIL, str(exc), detail={"host": runners_host}), None
-    if payload.get("ok") is False:
-        return DoctorCheck("fleet.runners", STATUS_FAIL, f"runner host {host} probe failed: {payload.get('error', 'unknown error')}", detail={"host": host}), payload
-    raw_count, raw_runners, raw_issues = payload.get("runner_count"), payload.get("runners"), payload.get("issues")
-    zero_runners = (
-        isinstance(raw_count, int)
-        and not isinstance(raw_count, bool)
-        and raw_count == 0
-        and (raw_runners is None or (isinstance(raw_runners, Sequence) and not isinstance(raw_runners, (str, bytes)) and not raw_runners))
+    if not isinstance(payload, Mapping) or payload.get("ok") is not True or payload.get("error"):
+        err_msg = (payload.get("error") or "probe did not report ok=true") if isinstance(payload, Mapping) else "invalid probe payload"
+        return DoctorCheck("fleet.runners", STATUS_FAIL, f"runner host {host} probe failed: {err_msg}", detail={"host": host}), (payload if isinstance(payload, Mapping) else None)
+    raw_count, raw_runners, raw_issues, raw_sc, raw_healthy = (
+        payload.get("runner_count"), payload.get("runners"), payload.get("issues"),
+        payload.get("session_create_plists"), payload.get("healthy"),
     )
-    venv_only_issues = raw_issues is None or (
-        isinstance(raw_issues, Sequence)
-        and not isinstance(raw_issues, (str, bytes))
-        and all(isinstance(it, str) and it.startswith(_SHARED_VENV_ISSUE_PREFIXES) for it in raw_issues)
-    )
-    if zero_runners and venv_only_issues and not payload.get("session_create_plists") and (payload.get("healthy") is not False or bool(raw_issues)):
+    if (
+        (raw_runners is not None and not isinstance(raw_runners, list))
+        or (raw_issues is not None and not isinstance(raw_issues, list))
+        or (raw_sc is not None and not isinstance(raw_sc, list))
+        or (raw_healthy is not None and not isinstance(raw_healthy, bool))
+        or (raw_count is not None and (not isinstance(raw_count, int) or isinstance(raw_count, bool) or raw_count < 0))
+        or (raw_count is not None and raw_runners is not None and raw_count != len(raw_runners))
+    ):
+        return DoctorCheck("fleet.runners", STATUS_FAIL, f"runner host {host} returned malformed status payload", detail={"host": host}), payload
+    if (
+        raw_count == 0
+        and raw_runners == []
+        and not raw_sc
+        and all(isinstance(it, str) and it.startswith(_SHARED_VENV_ISSUE_PREFIXES) for it in (raw_issues or ()))
+        and (raw_healthy is not False or bool(raw_issues))
+    ):
         return DoctorCheck("fleet.runners", STATUS_SKIP, f"skipped (0 legacy Actions runners registered on {host})", detail={"host": host, "runner_count": 0}), payload
     venv_ver, issues = _norm_ver(payload.get("venv_version")), list(payload.get("issues") or [])
     drifted = [f"{r.get('name', 'runner')}={rv}" for r in (payload.get("runners") or []) if isinstance(r, Mapping) and (rv := _norm_ver(r.get("venv_version"))) and not _vers_equal(rv, target_ver)]
