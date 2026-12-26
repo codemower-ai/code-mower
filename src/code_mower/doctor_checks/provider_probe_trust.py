@@ -34,6 +34,12 @@ TRUSTED_MODEL_ENV_NAMES = ("LOCAL_LLM_MODEL", "CODE_MOWER_LOCAL_LLM_MODEL")
 _PACKAGED_DISCOVERY_KEYS = ("command", "alternate_commands", "command_env", "local_cli_path_basename_only")
 
 
+def _expand_override_path(override: str, env: Mapping[str, str]) -> str:
+    if (override == "~" or override.startswith(("~/", "~\\"))) and (home := env.get("HOME", "").strip()):
+        return home if override == "~" else os.path.join(home, override[2:])
+    return os.path.expanduser(override)
+
+
 def trusted_cli_spec(
     spec_id: str,
     *,
@@ -46,7 +52,7 @@ def trusted_cli_spec(
     cfg = dict(base["provider_config"])
     for env_name in _CLI_ENV_VARS.get(spec_id, ()):
         if override := env.get(env_name, "").strip():
-            expanded = os.path.expanduser(override)
+            expanded = _expand_override_path(override, env)
             unexpanded = expanded.startswith("~")
             return {**base, "provider": "" if unexpanded else base["provider"], "provider_config": {"command": "" if unexpanded else expanded, "doctor_probe_args": cfg["doctor_probe_args"]}}
     return {**base, "provider_config": cfg}
@@ -122,7 +128,7 @@ def minimal_probe_env(
     env = {name: value for name, value in source.items() if name in allowed}
     raw_path = source["PATH"] if "PATH" in source else os.defpath
     paths = [p for p in raw_path.split(os.pathsep) if os.path.isabs(p) and not _path_entry_is_local(p, root)]
-    env["PATH"] = os.pathsep.join(paths)
+    env["PATH"] = os.pathsep.join(paths) if paths else os.devnull
     return env
 
 

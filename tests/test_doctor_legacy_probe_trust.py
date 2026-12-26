@@ -126,6 +126,11 @@ class LegacyLocalCliProbeTrustTests(unittest.TestCase):
                 self.assertFalse(self.args_dump.exists() or self.env_dump.exists() or self.marker.exists())
                 self.assertEqual(_by_name(checks, "runtime.local_cli").status, "warn")
                 self.assertEqual(_by_name(checks, "runtime.local_cli.probe").status, "warn")
+        from code_mower.doctor_checks.provider_probe_trust import minimal_probe_env, trusted_cli_spec
+
+        self.assertEqual(minimal_probe_env(empty_dir, environ={"PATH": str(empty_dir)})["PATH"], os.devnull)
+        spec = trusted_cli_spec("codex", environ={"HOME": "/runner/home", "CODEX_CLI_PATH": "~/bin/codex"})
+        self.assertEqual(spec["provider_config"]["command"], os.path.join("/runner/home", "bin/codex"))
 
     def test_known_provider_ignores_repo_command_args_and_env(self) -> None:
         checks = check_lane_runtime(
