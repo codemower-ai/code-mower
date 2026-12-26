@@ -550,6 +550,8 @@ class SelfUpdateTests(unittest.TestCase):
                     {"filename": "code_mower-3.2.0-py3-none-any.whl", "url": "https://files.pythonhosted.org/a.whl", "yanked": False},
                     {"filename": "code_mower-3.3.0-py3-none-any.whl", "url": "https://files.pythonhosted.org/y1.whl", "yanked": True},
                     {"filename": "code_mower-3.3.0.tar.gz", "url": "https://files.pythonhosted.org/y2.tar.gz", "yanked": ""},
+                    {"filename": "code_mower-3.3.0-py3-none-any.whl", "url": "https://files.pythonhosted.org/y3.whl", "yanked": 0},
+                    {"filename": "code_mower-3.3.0-py3-none-any.whl", "url": "https://files.pythonhosted.org/y4.whl", "yanked": None},
                     {"filename": "code-mower-3.3.0.tar.gz", "url": "http://insecure.example/code-mower-3.3.0.tar.gz", "yanked": False},
                     {"filename": "code-mower-3.3.0.zip", "url": "//evil.example/code-mower-3.3.0.zip", "yanked": False},
                 ], ct=f"{self_update.PYPI_SIMPLE_JSON_ACCEPT}; charset=utf-8")
@@ -562,7 +564,7 @@ class SelfUpdateTests(unittest.TestCase):
 
         html_calls, html_sleeps = [0], []
         html_bodies = [
-            b'<html><body><a href="https://files.pythonhosted.org/code_mower-3.3.0.tar.gz#sha256=1" data-yanked="">y</a><a href="http://evil.example/code_mower-3.3.0.tar.gz">bad</a></body></html>',
+            b'<html><body><a href="https://files.pythonhosted.org/code_mower-3.3.0.tar.gz#sha256=1" data-yanked="false">y</a><a href="http://evil.example/code_mower-3.3.0.tar.gz">bad</a></body></html>',
             b'<html><body><a href="https://files.pythonhosted.org/code_mower-3.3.0-py3-none-any.whl#sha256=abc">code_mower-3.3.0-py3-none-any.whl</a></body></html>',
         ]
         html_res = self_update.wait_for_pypi_simple_index("3.3.0", timeout=10.0, max_attempts=3, initial_delay=1.0, max_delay=2.0, opener=lambda *_a, **_kw: _fake_raw_resp(html_bodies[(html_calls.__setitem__(0, html_calls[0] + 1), html_calls[0] - 1)[1]], content_type="text/html; charset=utf-8"), sleep=html_sleeps.append, monotonic=lambda: 0.0)
@@ -584,6 +586,9 @@ class SelfUpdateTests(unittest.TestCase):
 
         with self.assertRaisesRegex(self_update.SelfUpdateError, "deadline exceeded"):
             self_update.wait_for_pypi_simple_index("3.3.0", timeout=5.0, max_attempts=2, initial_delay=0.0, opener=lambda *_a, **_kw: _SlowStream(b'{"name":"code-mower","files":[]}' + b" " * 70000), sleep=lambda _s: None, monotonic=lambda: d_clock[0])
+        d_clock[0] = 0.0
+        with self.assertRaisesRegex(self_update.SelfUpdateError, "deadline exceeded"):
+            self_update.fetch_pypi_version("3.3.0", timeout=5.0, opener=lambda *_a, **_kw: _SlowStream(b'{"info":{"version":"3.3.0"},"releases":{}}' + b" " * 70000), monotonic=lambda: d_clock[0])
 
         # Real HTTPResponse over socketpair succeeds cleanly without touching closed socket after EOF
         body = json.dumps({"name": "code-mower", "files": [{"filename": "code_mower-3.3.0-py3-none-any.whl", "url": "https://files.pythonhosted.org/packages/code_mower-3.3.0-py3-none-any.whl", "yanked": False}]}).encode("utf-8")
@@ -600,7 +605,9 @@ class SelfUpdateTests(unittest.TestCase):
             s_wr.close()
             s_rd.close()
 
-        self.assertIsNone(self_update._NoRedirectHandler().redirect_request(None, None, 302, "Found", {}, "https://evil.example/"))
+        from code_mower import worker as cm_worker, worker_drain as cm_worker_drain
+        with mock.patch.object(cm_worker_drain, "_build_deadline_opener", return_value=mock.Mock(handlers=[], open=mock.Mock(side_effect=cm_worker.WorkerControlPlaneError("redirect", status_code=302)))):
+            self.assertRaisesRegex(self_update.SelfUpdateError, "HTTP 302", self_update._default_pypi_opener, self_update.urllib.request.Request(self_update.PYPI_SIMPLE_URL), timeout=5.0, context=ssl.create_default_context())
         for idx, bad_opener in enumerate((
             lambda *_a, **_kw: (_ for _ in ()).throw(urllib.error.HTTPError(self_update.PYPI_SIMPLE_URL, 302, "Found", {}, io.BytesIO(b""))),
             lambda *_a, **_kw: (_ for _ in ()).throw(urllib.error.URLError(ssl.SSLError("cert failed"))),

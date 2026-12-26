@@ -382,13 +382,6 @@ class _RetryablePyPIError(SelfUpdateError):
     """Internal marker for transient PyPI lookup errors eligible for bounded retry."""
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Fail-closed redirect handler that refuses all HTTP 3xx responses."""
-
-    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
-        return None
-
-
 def _validate_pypi_url(url: str) -> str:
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme != "https" or (parsed.hostname or "").lower() not in _PYPI_ALLOWED_HOSTS or parsed.port not in (None, 443) or parsed.username is not None or parsed.password is not None:
@@ -398,7 +391,16 @@ def _validate_pypi_url(url: str) -> str:
 
 def _default_pypi_opener(req: urllib.request.Request, *, timeout: float, context: ssl.SSLContext) -> Any:
     _validate_pypi_url(req.full_url)
-    return urllib.request.build_opener(_NoRedirectHandler(), urllib.request.HTTPSHandler(context=context)).open(req, timeout=timeout)
+    from . import worker as _worker
+    from . import worker_drain as _worker_drain
+    director = _worker_drain._build_deadline_opener(time.monotonic() + timeout, time.monotonic)
+    for handler in director.handlers:
+        if isinstance(handler, urllib.request.HTTPSHandler):
+            handler._context = context
+    try:
+        return director.open(req, timeout=timeout)
+    except _worker.WorkerControlPlaneError as exc:
+        raise SelfUpdateError(f"failed to query PyPI ({req.full_url}): HTTP {exc.status_code}") from exc
 
 
 def _read_bounded_response(resp: Any, url: str, *, deadline: float | None = None, monotonic: Callable[[], float] = time.monotonic) -> bytes:
@@ -408,14 +410,8 @@ def _read_bounded_response(resp: Any, url: str, *, deadline: float | None = None
     while True:
         if streaming and getattr(resp, "isclosed", lambda: False)():
             break
-        if deadline is not None:
-            if (rem := deadline - float(monotonic())) <= 0:
-                raise _RetryablePyPIError(f"PyPI request deadline exceeded ({url})")
-            if streaming:
-                fp = getattr(resp, "fp", None)
-                sock = getattr(getattr(fp, "raw", None), "_sock", None) if fp is not None and not getattr(fp, "closed", False) else None
-                if sock is not None and not getattr(sock, "_closed", False) and hasattr(sock, "settimeout"):
-                    sock.settimeout(rem)
+        if deadline is not None and deadline - float(monotonic()) <= 0:
+            raise _RetryablePyPIError(f"PyPI request deadline exceeded ({url})")
         chunk = read_fn(min(65536, MAX_PYPI_BYTES + 1 - total) if streaming else (MAX_PYPI_BYTES + 1))
         if not isinstance(chunk, (bytes, bytearray)):
             raise SelfUpdateError(f"PyPI returned non-bytes response ({url})")
@@ -425,9 +421,9 @@ def _read_bounded_response(resp: Any, url: str, *, deadline: float | None = None
         if total > MAX_PYPI_BYTES:
             raise SelfUpdateError(f"PyPI response exceeded {MAX_PYPI_BYTES} bytes ({url})")
         chunks.append(bytes(chunk))
+        if deadline is not None and deadline - float(monotonic()) <= 0:
+            raise _RetryablePyPIError(f"PyPI request deadline exceeded ({url})")
         if not streaming:
-            if deadline is not None and deadline - float(monotonic()) <= 0:
-                raise _RetryablePyPIError(f"PyPI request deadline exceeded ({url})")
             break
     return b"".join(chunks)
 
@@ -436,10 +432,11 @@ def _open_pypi_request(url: str, *, accept: str, timeout: float, refresh: bool =
     _validate_pypi_url(url)
     if not math.isfinite(timeout) or timeout <= 0:
         raise SelfUpdateError(f"invalid PyPI request timeout: {timeout!r}")
-    if deadline is not None:
-        if (rem := deadline - float(monotonic())) <= 0:
-            raise _RetryablePyPIError(f"PyPI request deadline exceeded ({url})")
-        timeout = min(timeout, rem)
+    now = float(monotonic())
+    eff_deadline = now + timeout if deadline is None else min(now + timeout, deadline)
+    if (rem := eff_deadline - now) <= 0:
+        raise _RetryablePyPIError(f"PyPI request deadline exceeded ({url})")
+    timeout = rem
     headers = {"Accept": accept, "User-Agent": f"{PACKAGE_NAME}/{__version__}", **({"Cache-Control": "no-cache"} if refresh else {})}
     req = urllib.request.Request(url, headers=headers)
     try:
@@ -450,7 +447,7 @@ def _open_pypi_request(url: str, *, accept: str, timeout: float, refresh: bool =
                     final_url = resp.geturl()
                 if isinstance(final_url, str) and final_url:
                     _validate_pypi_url(final_url)
-            raw = _read_bounded_response(resp, url, deadline=deadline, monotonic=monotonic)
+            raw = _read_bounded_response(resp, url, deadline=eff_deadline, monotonic=monotonic)
             resp_headers = getattr(resp, "headers", None)
             raw_ct = resp_headers.get("Content-Type", "") if resp_headers is not None and hasattr(resp_headers, "get") else ""
             return raw, (raw_ct if isinstance(raw_ct, str) else "")
@@ -540,7 +537,7 @@ def _extract_simple_index_matches(raw: bytes, content_type: str, target_version:
         entry["filename"]
         for entry in payload["files"]
         if isinstance(entry, dict)
-        and entry.get("yanked", False) in (False, None)
+        and entry.get("yanked", False) is False
         and isinstance(entry.get("url"), str)
         and bool(entry["url"].strip())
         and _is_safe_file_url(entry["url"])
@@ -617,10 +614,10 @@ def _match_installable_release(releases: Mapping[str, Any], wanted: str) -> str:
     raise SelfUpdateError(f"version {wanted} not found on PyPI")
 
 
-def fetch_pypi_version(target_version: str | None = None, *, timeout: float = DEFAULT_HTTP_TIMEOUT, opener: Callable[..., Any] | None = None, refresh: bool = False) -> str:
+def fetch_pypi_version(target_version: str | None = None, *, timeout: float = DEFAULT_HTTP_TIMEOUT, opener: Callable[..., Any] | None = None, refresh: bool = False, monotonic: Callable[[], float] = time.monotonic) -> str:
     """Query the PyPI JSON API with safe TLS and a bounded timeout."""
     validated = validate_version(target_version) if target_version is not None else None
-    raw, _content_type = _open_pypi_request(PYPI_JSON_URL, accept="application/json", timeout=timeout, refresh=refresh, opener=opener)
+    raw, _content_type = _open_pypi_request(PYPI_JSON_URL, accept="application/json", timeout=timeout, refresh=refresh, opener=opener, monotonic=monotonic)
     try:
         payload = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
