@@ -116,11 +116,7 @@ def _path_entry_is_local(entry: str, root: Path | None) -> bool:
     link_entry = Path(os.path.realpath(os.path.dirname(stripped) or ".")) / os.path.basename(stripped)
     if _is_broad_non_git_root(resolved_root):
         return real_entry == resolved_root or link_entry == resolved_root
-    return (
-        real_entry.is_relative_to(resolved_root)
-        or link_entry.is_relative_to(resolved_root)
-        or Path(os.path.normpath(entry)).is_relative_to(resolved_root)
-    )
+    return real_entry.is_relative_to(resolved_root) or link_entry.is_relative_to(resolved_root) or Path(os.path.normpath(entry)).is_relative_to(resolved_root)
 
 
 def minimal_probe_env(
