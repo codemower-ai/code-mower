@@ -315,7 +315,7 @@ class SelfHostedRunnerDoctorTests(unittest.TestCase):
             return subprocess.CompletedProcess(command, 0, "ok", "")
 
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             archive, empty_dir, outside, shadow_dir = root / "archive", root / "empty", root / "outside", root / "shadow"
             for directory in (archive, empty_dir, outside, shadow_dir):
                 directory.mkdir()
