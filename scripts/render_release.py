@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import re
 import sys
@@ -23,11 +24,17 @@ HIST_START = "<!-- code-mower:historical:start -->"
 HIST_END = "<!-- code-mower:historical:end -->"
 _EXCLUDED_DOC_RE = re.compile(r"(?:^docs/archive/|^docs/v[0-9]+(?:[-.][0-9]+)*-(?:release-notes|qualification|release-runbook|truth-baseline|effectiveness-assessment|context-qualification|guided-context-qualification)\.md\Z|^docs/release-history\.md\Z)")
 _PEP440_VER = r"(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)+(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview)[-_.]?[0-9]*)?(?:(?:-[0-9]+)|(?:[-_.]?(?:post|rev|r)[-_.]?[0-9]*))?(?:[-_.]?dev[-_.]?[0-9]*)?(?:\+[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*)?"
-_VER_END = r"(?![0-9A-Za-z_+-]|\.[0-9A-Za-z])"
+_VER_END = r"(?![0-9A-Za-z_+*-]|\.[0-9A-Za-z*])"
+_CLI_VAL = r"""(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s`'"|;&()-][^\s`'"|;&()]*)"""
+_CLI_FLAG_TOKENS = rf"(?:[ \t]+--[a-z][a-z0-9-]*(?:={_CLI_VAL}|[ \t]+{_CLI_VAL})?)*?"
 _PIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("package-spec", re.compile(rf"(?i)(?<![A-Za-z0-9_.-])code[-_.]+mower(?:\s*\[[A-Za-z0-9._,\s-]+\])?\s*==\s*v?({_PEP440_VER}){_VER_END}")),
     ("git-pin", re.compile(rf"(?i)(?<![A-Za-z0-9_.-])codemower-ai/code-mower(?:\.git)?@v({_PEP440_VER}){_VER_END}")),
     ("github-tag-url", re.compile(rf"github\.com/codemower-ai/code-mower/(?:blob|releases/tag)/v({_PEP440_VER})(?:/|{_VER_END})")),
+    ("cli-version-flag", re.compile(rf"(?<![A-Za-z0-9_.-])code-mower[ \t]+(?:self-update|upgrade){_CLI_FLAG_TOKENS}[ \t]+--(?:version(?:[ \t]+|=)v?|pin(?:[ \t]+|=)v)({_PEP440_VER}){_VER_END}")),
+    ("cli-version-output", re.compile(rf"`code-mower[ \t]+({_PEP440_VER})`")),
+    ("release-identity-tag", re.compile(rf"(?<![A-Za-z0-9_.-])release_identity\.py[ \t]+--tag(?:[ \t]+|=)v({_PEP440_VER}){_VER_END}")),
+    ("release-version-env", re.compile(rf'(?<![A-Za-z0-9_])RELEASE_VERSION="\$\{{RELEASE_VERSION:-({_PEP440_VER})\}}"')),
 )
 
 
@@ -36,7 +43,9 @@ def _replace_region(text: str, body: str, path: Path) -> str:
         raise ValueError(f"{path} must contain exactly one ordered release-facts region")
     prefix, rest = text.split(START, 1)
     _, suffix = rest.split(END, 1)
-    return f"{prefix}{START}\n{body.rstrip()}\n{END}{suffix}"
+    eol = "\r\n" if rest.startswith("\r\n") else "\n"
+    rendered_body = eol.join(body.rstrip().splitlines())
+    return f"{prefix}{START}{eol}{rendered_body}{eol}{END}{suffix}"
 
 
 def _readme_body(metadata) -> str:
@@ -82,72 +91,261 @@ def _publication_body(metadata) -> str:
     )
 
 
+def _resolve_repo_path(root_resolved: Path, relative: Path) -> Path:
+    rel_posix = relative.as_posix()
+    if relative.is_absolute() or ".." in relative.parts:
+        raise ValueError(f"path escapes repository root: {rel_posix!r}")
+    current = root_resolved
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"refusing symlinked path: {rel_posix!r}")
+    if not current.resolve().is_relative_to(root_resolved):
+        raise ValueError(f"path escapes repository root: {rel_posix!r}")
+    return current
+
+
 def _current_package_version(repo_root: Path, metadata_version: str) -> str:
-    if not (pyproject := repo_root / "pyproject.toml").is_file(): return metadata_version  # noqa: E701
+    root_resolved = repo_root.expanduser().resolve()
+    pyproject = _resolve_repo_path(root_resolved, Path("pyproject.toml"))
+    if not pyproject.is_file():
+        return metadata_version
     data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-    version = data.get("project", {}).get("version") if isinstance(data.get("project"), dict) else None
-    if not isinstance(version, str) or not version.strip(): raise ValueError("pyproject.toml is missing [project].version")  # noqa: E701
-    if version.strip() != metadata_version: raise ValueError(f"pyproject.toml version ({version.strip()}) does not match release.yml ({metadata_version})")  # noqa: E701
-    return version.strip()
+    project = data.get("project")
+    version = project.get("version") if isinstance(project, dict) else None
+    if not isinstance(version, str) or not version.strip():
+        raise ValueError("pyproject.toml is missing [project].version")
+    cleaned = version.strip()
+    if cleaned != metadata_version:
+        raise ValueError(
+            f"pyproject.toml version ({cleaned}) does not match release.yml ({metadata_version})"
+        )
+    return cleaned
+
+
+def _resolve_doc_path(root_resolved: Path, relative: Path, *, allow_readme: bool = False) -> Path:
+    resolved = _resolve_repo_path(root_resolved, relative)
+    norm_rel = resolved.relative_to(root_resolved)
+    is_readme = allow_readme and norm_rel.as_posix() == "README.md"
+    is_docs_md = len(norm_rel.parts) >= 2 and norm_rel.parts[0] == "docs" and norm_rel.suffix == ".md"
+    if not (is_readme or is_docs_md):
+        raise ValueError(f"managed doc path must be a docs/*.md file: {relative.as_posix()!r}")
+    return resolved
+
+
 def _load_canonical_doc_paths(repo_root: Path) -> set[str] | None:
-    if not (manifest := repo_root / "docs" / "docs-manifest.yml").is_file() or manifest.is_symlink(): return None  # noqa: E701
-    try: data = yaml.safe_load(manifest.read_text(encoding="utf-8"))  # noqa: E701
-    except yaml.YAMLError as exc: raise ValueError(f"cannot parse docs/docs-manifest.yml: {exc}") from exc  # noqa: E701
-    if not isinstance(data, dict) or not isinstance(docs := data.get("documents"), list): raise ValueError("docs/docs-manifest.yml must define a documents list")  # noqa: E701
-    root_resolved, out = repo_root.resolve(), set[str]()
-    for e in docs:
-        if isinstance(e, dict) and isinstance(p := e.get("path"), str) and e.get("status") == "canonical":
-            if Path(p).is_absolute() or not (repo_root / p).resolve().is_relative_to(root_resolved): raise ValueError(f"docs/docs-manifest.yml canonical path escapes repository root: {p!r}")  # noqa: E701
-            out.add(p)
-    return out
-def find_active_doc_version_drift(repo_root: Path, current_version: str) -> list[str]:
-    canonical = _load_canonical_doc_paths(repo_root)
-    candidates = ([r] if (r := repo_root / "README.md").is_file() and not r.is_symlink() else []) + (sorted(repo_root / p for p in canonical) if canonical is not None else (sorted(d.rglob("*.md")) if (d := repo_root / "docs").is_dir() else []))
-    findings: list[str] = []
-    for path in candidates:
-        if path.is_symlink() or not path.is_file() or _EXCLUDED_DOC_RE.search(rel := path.relative_to(repo_root).as_posix()):
+    root_resolved = repo_root.expanduser().resolve()
+    manifest = _resolve_repo_path(root_resolved, Path("docs/docs-manifest.yml"))
+    if not manifest.is_file():
+        return None
+    try:
+        data = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise ValueError(f"cannot parse docs/docs-manifest.yml: {exc}") from exc
+    if not isinstance(data, dict) or not isinstance(docs := data.get("documents"), list):
+        raise ValueError("docs/docs-manifest.yml must define a documents list")
+    out: set[str] = set()
+    for entry in docs:
+        if not isinstance(entry, dict):
+            raise ValueError("docs/docs-manifest.yml entries must be mappings")
+        if entry.get("status") != "canonical":
             continue
-        in_hist = False
-        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            stripped = line.strip()
-            if stripped in (HIST_START, HIST_END):
-                want = stripped == HIST_START
-                if want == in_hist:
-                    raise ValueError(f"{rel}:{lineno}: {'nested' if want else 'unmatched'} {stripped} marker")
-                in_hist = want
+        rel_str = entry.get("path")
+        if not isinstance(rel_str, str) or not rel_str.strip():
+            raise ValueError("docs/docs-manifest.yml canonical entry is missing path")
+        resolved = _resolve_doc_path(root_resolved, Path(rel_str))
+        out.add(resolved.relative_to(root_resolved).as_posix())
+    return out
+
+
+def _iter_active_doc_paths(repo_root: Path) -> list[Path]:
+    root_resolved = repo_root.expanduser().resolve()
+    canonical = _load_canonical_doc_paths(root_resolved)
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+
+    readme = _resolve_repo_path(root_resolved, Path("README.md"))
+    if readme.is_file():
+        candidates.append(readme)
+        seen.add(readme)
+
+    if canonical is not None:
+        for rel_str in sorted(canonical):
+            if _EXCLUDED_DOC_RE.search(rel_str):
                 continue
-            if not in_hist:
-                for kind, rx in _PIN_PATTERNS:
-                    for m in rx.finditer(line):
-                        if (found := m.group(1)) != current_version:
-                            findings.append(f"{rel}:{lineno}: stale {kind} {found!r} (expected {current_version!r})")
+            path = _resolve_repo_path(root_resolved, Path(rel_str))
+            if path.is_file() and path not in seen:
+                candidates.append(path)
+                seen.add(path)
+        return candidates
+
+    docs_dir = _resolve_repo_path(root_resolved, Path("docs"))
+    if not docs_dir.is_dir():
+        return candidates
+    discovered: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(docs_dir, followlinks=False):
+        dirnames.sort()
+        kept_dirs: list[str] = []
+        for dirname in dirnames:
+            child = Path(dirpath) / dirname
+            rel_dir = child.relative_to(root_resolved).as_posix() + "/"
+            if _EXCLUDED_DOC_RE.search(rel_dir):
+                continue
+            _resolve_repo_path(root_resolved, child.relative_to(root_resolved))
+            kept_dirs.append(dirname)
+        dirnames[:] = kept_dirs
+        for filename in sorted(filenames):
+            if not filename.endswith(".md"):
+                continue
+            child = Path(dirpath) / filename
+            rel_path = child.relative_to(root_resolved)
+            if _EXCLUDED_DOC_RE.search(rel_path.as_posix()):
+                continue
+            safe = _resolve_repo_path(root_resolved, rel_path)
+            if safe.is_file() and safe not in seen:
+                discovered.append(safe)
+                seen.add(safe)
+    candidates.extend(sorted(discovered, key=lambda p: p.relative_to(root_resolved).as_posix()))
+    return candidates
+
+
+def _replace_match_version(match: re.Match[str], current_version: str) -> str:
+    if match.group(1) == current_version:
+        return match.group(0)
+    rel_start = match.start(1) - match.start(0)
+    rel_end = match.end(1) - match.start(0)
+    matched = match.group(0)
+    return f"{matched[:rel_start]}{current_version}{matched[rel_end:]}"
+
+
+def _scan_and_rewrite_doc(text: str, rel: str, current_version: str) -> tuple[str, list[str]]:
+    findings: list[str] = []
+    out_lines: list[str] = []
+    in_hist = False
+    for lineno, raw_line in enumerate(text.splitlines(keepends=True), 1):
+        line = raw_line.rstrip("\r\n")
+        eol = raw_line[len(line):]
+        stripped = line.strip()
+        if stripped in (HIST_START, HIST_END):
+            want = stripped == HIST_START
+            if want == in_hist:
+                raise ValueError(
+                    f"{rel}:{lineno}: {'nested' if want else 'unmatched'} {stripped} marker"
+                )
+            in_hist = want
+            out_lines.append(raw_line)
+            continue
         if in_hist:
-            raise ValueError(f"{rel}: unclosed {HIST_START} marker")
+            out_lines.append(raw_line)
+            continue
+        updated = line
+        for kind, rx in _PIN_PATTERNS:
+            def _sub(match: re.Match[str], kind: str = kind, lineno: int = lineno) -> str:
+                found = match.group(1)
+                if found == current_version:
+                    return match.group(0)
+                findings.append(
+                    f"{rel}:{lineno}: stale {kind} {found!r} (expected {current_version!r})"
+                )
+                return _replace_match_version(match, current_version)
+            updated = rx.sub(_sub, updated)
+        out_lines.append(updated + eol)
+    if in_hist:
+        raise ValueError(f"{rel}: unclosed {HIST_START} marker")
+    return "".join(out_lines), findings
+
+
+def _order_changed_paths(paths: set[str]) -> list[str]:
+    return sorted(paths, key=lambda p: (p != "README.md", p))
+
+
+def _read_text(path: Path) -> str:
+    with path.open("r", encoding="utf-8", newline="") as fh:
+        return fh.read()
+
+
+def _write_text(path: Path, content: str) -> None:
+    with path.open("w", encoding="utf-8", newline="") as fh:
+        fh.write(content)
+
+
+def _stage_active_doc_pins(
+    root_resolved: Path,
+    current_version: str,
+    staged: dict[Path, tuple[str, str]],
+) -> list[str]:
+    findings: list[str] = []
+    for path in _iter_active_doc_paths(root_resolved):
+        rel = path.relative_to(root_resolved).as_posix()
+        original = staged[path][0] if path in staged else _read_text(path)
+        current = staged[path][1] if path in staged else original
+        rewritten, doc_findings = _scan_and_rewrite_doc(current, rel, current_version)
+        findings.extend(doc_findings)
+        if rewritten != original:
+            staged[path] = (original, rewritten)
+        else:
+            staged.pop(path, None)
     return findings
 
 
+def _write_staged(root_resolved: Path, staged: dict[Path, tuple[str, str]]) -> list[str]:
+    changed: set[str] = set()
+    for path, (original, new_text) in staged.items():
+        if new_text != original:
+            _write_text(path, new_text)
+            changed.add(path.relative_to(root_resolved).as_posix())
+    return _order_changed_paths(changed)
+
+
+def find_active_doc_version_drift(repo_root: Path, current_version: str) -> list[str]:
+    root_resolved = repo_root.expanduser().resolve()
+    return _stage_active_doc_pins(root_resolved, current_version, {})
+
+
+def sync_active_doc_version_pins(
+    repo_root: Path, current_version: str, *, check: bool = False
+) -> list[str]:
+    root_resolved = repo_root.expanduser().resolve()
+    staged: dict[Path, tuple[str, str]] = {}
+    findings = _stage_active_doc_pins(root_resolved, current_version, staged)
+    if check:
+        if findings:
+            raise ValueError("active-doc version drift detected:\n  " + "\n  ".join(findings))
+        return []
+    return _write_staged(root_resolved, staged)
+
+
 def render(repo_root: Path, *, check: bool) -> list[str]:
-    metadata = load_release_metadata(repo_root)
+    root_resolved = repo_root.expanduser().resolve()
+    _resolve_repo_path(root_resolved, Path("release.yml"))
+    metadata = load_release_metadata(root_resolved)
+    current_version = _current_package_version(root_resolved, metadata.version)
     regions = {
         Path("README.md"): _readme_body(metadata),
         Path(metadata.documents["installation"]): _install_body(metadata),
         Path(metadata.documents["publication"]): _publication_body(metadata),
     }
-    changed: list[str] = []
+    region_changed: list[str] = []
+    staged: dict[Path, tuple[str, str]] = {}
     for relative, body in regions.items():
-        path = repo_root / relative
-        current = path.read_text(encoding="utf-8")
-        rendered = _replace_region(current, body, path)
-        if current != rendered:
-            changed.append(relative.as_posix())
-            if not check:
-                path.write_text(rendered, encoding="utf-8")
+        path = _resolve_doc_path(root_resolved, relative, allow_readme=True)
+        original = _read_text(path)
+        _scan_and_rewrite_doc(original, relative.as_posix(), current_version)
+        rendered = _replace_region(original, body, path)
+        if original != rendered:
+            region_changed.append(relative.as_posix())
+            staged[path] = (original, rendered)
     if check:
-        drift = find_active_doc_version_drift(repo_root, _current_package_version(repo_root, metadata.version))
-        errors = [*(["release facts are stale in: " + ", ".join(changed)] if changed else []), *(["active-doc version drift detected:\n  " + "\n  ".join(drift)] if drift else [])]
+        drift = find_active_doc_version_drift(root_resolved, current_version)
+        errors = [
+            *(["release facts are stale in: " + ", ".join(region_changed)] if region_changed else []),
+            *(["active-doc version drift detected:\n  " + "\n  ".join(drift)] if drift else []),
+        ]
         if errors:
             raise ValueError("; ".join(errors))
-    return changed
+        return []
+    _stage_active_doc_pins(root_resolved, current_version, staged)
+    return _write_staged(root_resolved, staged)
 
 
 def main(argv: list[str] | None = None) -> int:
