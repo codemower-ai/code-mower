@@ -232,30 +232,30 @@ def build_next_steps(
                     "updating your repository configuration."
                 ),
             }
-            inspect_command = (
-                f"code-mower providers{templates_flag} show {shlex.quote(lanes[0])}"
-                if lanes
-                else "code-mower init --preset team --dry-run --output-dir .code-mower.generated"
-            )
-            apply_step = {
-                "id": "write-reviewable-config",
-                "title": "Inspect the selected lane configuration",
-                "command": inspect_command,
-                "why": (
-                    "Shows the selected provider template details without creating a "
-                    "conflicting config or overwriting selected reviewer lanes."
-                ),
-            }
-        if profile == DEFAULT_PROFILE:
-            doctor_command = (
-                f"code-mower doctor --adoption --repo {quoted_repo}"
-                f"{templates_flag} --json"
-            )
-        else:
-            doctor_command = (
-                f"code-mower doctor --adoption --profile {quoted_profile} "
-                f"--repo {quoted_repo}{templates_flag} --json"
-            )
+            if lanes:
+                apply_step = {
+                    "id": "write-reviewable-config",
+                    "title": "Inspect the selected lane configuration",
+                    "command": f"code-mower providers{templates_flag} show {shlex.quote(lanes[0])}",
+                    "why": (
+                        "Shows the selected provider template details without creating a "
+                        "conflicting config or overwriting selected reviewer lanes."
+                    ),
+                }
+            else:
+                apply_step = {
+                    "id": "write-reviewable-config",
+                    "title": "Review available provider templates before configuring lanes",
+                    "command": providers_list_command,
+                    "why": (
+                        "No reviewer lanes are currently selected; inspect available "
+                        "providers before creating or updating a repository configuration."
+                    ),
+                }
+        doctor_command = (
+            f"code-mower doctor --adoption --repo {quoted_repo}"
+            f"{templates_flag} --json"
+        )
 
     steps: list[dict[str, Any]] = [
         plan_step,
