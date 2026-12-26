@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import html.parser
 import http.client
+import io
 import json
+import math
 import os
 import re
 import shlex
@@ -14,21 +17,43 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from importlib import metadata
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from . import __version__, file_locks
 from .agent_rules import AGENT_RULES_PATH
 
 PACKAGE_NAME, PYPI_JSON_URL, SCHEMA_VERSION = "code-mower", "https://pypi.org/pypi/code-mower/json", "code_mower.selfUpdate.v1"
+PYPI_SIMPLE_URL, PYPI_SIMPLE_JSON_ACCEPT = "https://pypi.org/simple/code-mower/", "application/vnd.pypi.simple.v1+json"
 DEFAULT_HTTP_TIMEOUT, INSTALLER_TIMEOUT, VERIFY_TIMEOUT, MAX_PYPI_BYTES = 10.0, 300.0, 15.0, 10 * 1024 * 1024
+DEFAULT_SIMPLE_INDEX_TIMEOUT, DEFAULT_SIMPLE_INDEX_MAX_ATTEMPTS = 45.0, 8
+DEFAULT_SIMPLE_INDEX_INITIAL_DELAY, DEFAULT_SIMPLE_INDEX_MAX_DELAY = 2.0, 10.0
+DEFAULT_INSTALL_RETRIES, DEFAULT_INSTALL_RETRY_INITIAL_DELAY, DEFAULT_INSTALL_RETRY_MAX_DELAY = 2, 3.0, 10.0
+_PYPI_ALLOWED_HOSTS = frozenset({"pypi.org"})
+_RETRYABLE_HTTP_STATUSES = frozenset({404, 408, 429, 500, 502, 503, 504})
+_RETRYABLE_INSTALL_RE = re.compile(
+    r"(?:"
+    r"no matching distribution found for\s+code[-_.]mower(?:[\s\[=<>!~;]|$)"
+    r"|could not find a version that satisfies the requirement\s+code[-_.]mower(?:[\s\[=<>!~;]|$)"
+    r"|code[-_.]mower(?:\[[^\]]+\])?(?:==[^\s,]+)?\s+was not found in the package registry"
+    r"|code[-_.]mower\s+has no version\b"
+    r"|there is no version of\s+code[-_.]mower(?:[\s\[=<>!~;]|$)"
+    r"|only the following versions of\s+code[-_.]mower\s+are available"
+    r")",
+    re.IGNORECASE,
+)
+_DIST_PREFIX_RE = re.compile(r"^code[-_.]mower-(?P<rest>.+)\Z", re.IGNORECASE)
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_URL_CREDS_RE = re.compile(r"(https?://)[^/\s@]+@", re.IGNORECASE)
 VERSION_RE, VERSION_TOKEN_RE = re.compile(r"^[0-9]+(?:\.[0-9]+){1,3}(?:[a-zA-Z0-9._-]+)?\Z"), re.compile(r"code-mower\s+([0-9]+(?:\.[0-9]+){1,3}(?:[a-zA-Z0-9._-]+)?)(?=$|\s)")
 _PEP440_RE = re.compile(
     r"^(?:(?P<epoch>[0-9]+)!)?(?P<release>[0-9]+(?:\.[0-9]+)*)"
@@ -349,8 +374,233 @@ def build_update_command(
         return ["pipx", "install", *(["--global"] if _detect_pipx_is_global(info, run=runner, env=env_map) else []), *(["--backend", pipx_backend] if pipx_backend else []), "--force", "--python", _tool_python(info, which=resolve), *([f"--suffix={suffix}"] if suffix else []), f"--pip-args={' '.join(pip_args)}", spec]
     if info.method == "pip":
         is_user = os.path.abspath(info.executable) == os.path.abspath(sys.executable) and _path_under(Path(__file__), site.getusersitepackages())
-        return [info.executable, "-m", "pip", "install", *(["--user"] if is_user else []), "--upgrade", spec]
+        return [info.executable, "-m", "pip", "install", *(["--user"] if is_user else []), "--no-cache-dir", "--upgrade", spec]
     raise SelfUpdateError(f"cannot self-update ({info.reason}). {manual_update_guidance(info)}")
+
+
+class _RetryablePyPIError(SelfUpdateError):
+    """Internal marker for transient PyPI lookup errors eligible for bounded retry."""
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail-closed redirect handler that refuses all HTTP 3xx responses."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
+
+
+def _validate_pypi_url(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https" or (parsed.hostname or "").lower() not in _PYPI_ALLOWED_HOSTS or parsed.port not in (None, 443) or parsed.username is not None or parsed.password is not None:
+        raise SelfUpdateError(f"refusing non-PyPI HTTPS URL: {url!r}")
+    return url
+
+
+def _default_pypi_opener(req: urllib.request.Request, *, timeout: float, context: ssl.SSLContext) -> Any:
+    _validate_pypi_url(req.full_url)
+    return urllib.request.build_opener(_NoRedirectHandler(), urllib.request.HTTPSHandler(context=context)).open(req, timeout=timeout)
+
+
+def _read_bounded_response(resp: Any, url: str, *, deadline: float | None = None, monotonic: Callable[[], float] = time.monotonic) -> bytes:
+    streaming = isinstance(resp, (http.client.HTTPResponse, io.IOBase))
+    read_fn = getattr(resp, "read1", resp.read) if streaming else resp.read
+    chunks, total = [], 0
+    while True:
+        if streaming and getattr(resp, "isclosed", lambda: False)():
+            break
+        if deadline is not None:
+            if (rem := deadline - float(monotonic())) <= 0:
+                raise _RetryablePyPIError(f"PyPI request deadline exceeded ({url})")
+            if streaming:
+                fp = getattr(resp, "fp", None)
+                sock = getattr(getattr(fp, "raw", None), "_sock", None) if fp is not None and not getattr(fp, "closed", False) else None
+                if sock is not None and not getattr(sock, "_closed", False) and hasattr(sock, "settimeout"):
+                    sock.settimeout(rem)
+        chunk = read_fn(min(65536, MAX_PYPI_BYTES + 1 - total) if streaming else (MAX_PYPI_BYTES + 1))
+        if not isinstance(chunk, (bytes, bytearray)):
+            raise SelfUpdateError(f"PyPI returned non-bytes response ({url})")
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_PYPI_BYTES:
+            raise SelfUpdateError(f"PyPI response exceeded {MAX_PYPI_BYTES} bytes ({url})")
+        chunks.append(bytes(chunk))
+        if not streaming:
+            if deadline is not None and deadline - float(monotonic()) <= 0:
+                raise _RetryablePyPIError(f"PyPI request deadline exceeded ({url})")
+            break
+    return b"".join(chunks)
+
+
+def _open_pypi_request(url: str, *, accept: str, timeout: float, refresh: bool = False, opener: Callable[..., Any] | None = None, deadline: float | None = None, monotonic: Callable[[], float] = time.monotonic) -> tuple[bytes, str]:
+    _validate_pypi_url(url)
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise SelfUpdateError(f"invalid PyPI request timeout: {timeout!r}")
+    if deadline is not None:
+        if (rem := deadline - float(monotonic())) <= 0:
+            raise _RetryablePyPIError(f"PyPI request deadline exceeded ({url})")
+        timeout = min(timeout, rem)
+    headers = {"Accept": accept, "User-Agent": f"{PACKAGE_NAME}/{__version__}", **({"Cache-Control": "no-cache"} if refresh else {})}
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with (_default_pypi_opener if opener is None else opener)(req, timeout=timeout, context=ssl.create_default_context()) as resp:
+            if hasattr(resp, "geturl"):
+                final_url = None
+                with suppress(AttributeError):
+                    final_url = resp.geturl()
+                if isinstance(final_url, str) and final_url:
+                    _validate_pypi_url(final_url)
+            raw = _read_bounded_response(resp, url, deadline=deadline, monotonic=monotonic)
+            resp_headers = getattr(resp, "headers", None)
+            raw_ct = resp_headers.get("Content-Type", "") if resp_headers is not None and hasattr(resp_headers, "get") else ""
+            return raw, (raw_ct if isinstance(raw_ct, str) else "")
+    except SelfUpdateError:
+        raise
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        with suppress(Exception):
+            exc.close()
+        err_cls = _RetryablePyPIError if code in _RETRYABLE_HTTP_STATUSES else SelfUpdateError
+        raise err_cls(f"failed to query PyPI ({url}): HTTP {code}") from exc
+    except ssl.SSLError as exc:
+        raise SelfUpdateError(f"failed to query PyPI ({url}): {exc}") from exc
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+        if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, ssl.SSLError):
+            raise SelfUpdateError(f"failed to query PyPI ({url}): {exc}") from exc
+        raise _RetryablePyPIError(f"failed to query PyPI ({url}): {exc}") from exc
+
+
+def _filename_matches_version(filename: str, target_version: str) -> bool:
+    if not isinstance(filename, str) or not filename or "/" in filename or "\\" in filename:
+        return False
+    if not (match := _DIST_PREFIX_RE.fullmatch(filename)):
+        return False
+    rest = match.group("rest")
+    if rest.endswith(".whl"):
+        parts = rest[:-4].split("-")
+        if len(parts) not in (4, 5) or not all(parts):
+            return False
+        cand_ver = parts[0]
+    elif rest.endswith((".tar.gz", ".zip")):
+        cand_ver = rest[:-7] if rest.endswith(".tar.gz") else rest[:-4]
+    else:
+        return False
+    try:
+        return _parse_version(cand_ver) == _parse_version(target_version)
+    except ValueError:
+        return False
+
+
+def _is_safe_file_url(raw_url: str) -> bool:
+    parsed = urllib.parse.urlsplit(raw_url.strip())
+    return (parsed.scheme == "https" and bool(parsed.hostname)) or (parsed.scheme == "" and not parsed.netloc)
+
+
+class _SimpleIndexHTMLParser(html.parser.HTMLParser):
+    """Strict-subset PEP 503 HTML link extractor for PyPI simple-index fallback."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.files: list[tuple[str, bool]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() != "a":
+            return
+        attr_map = {k.lower(): v for k, v in attrs}
+        href = attr_map.get("href")
+        if not isinstance(href, str) or not href.strip() or not _is_safe_file_url(href):
+            return
+        filename = urllib.parse.unquote(PurePosixPath(urllib.parse.urlsplit(href.strip()).path).name)
+        if filename:
+            self.files.append((filename, "data-yanked" in attr_map))
+
+
+def _extract_simple_index_matches(raw: bytes, content_type: str, target_version: str) -> tuple[list[str], str]:
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise SelfUpdateError(f"PyPI simple index returned non-UTF-8 response: {exc}") from exc
+    media_type = content_type.split(";", 1)[0].strip().lower()
+    if media_type in ("text/html", "application/vnd.pypi.simple.v1+html") or (media_type == "" and text.lstrip().startswith("<")):
+        parser = _SimpleIndexHTMLParser()
+        parser.feed(text)
+        parser.close()
+        return sorted({name for name, yanked in parser.files if not yanked and _filename_matches_version(name, target_version)}), "html"
+    if media_type not in ("", PYPI_SIMPLE_JSON_ACCEPT, "application/json"):
+        raise SelfUpdateError(f"unexpected PyPI simple-index Content-Type: {media_type!r}")
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise _RetryablePyPIError(f"PyPI simple index returned invalid JSON: {exc}") from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("files"), list):
+        raise _RetryablePyPIError("PyPI simple index payload missing files list")
+    if "name" in payload and (not isinstance(payload["name"], str) or _norm_pkg(payload["name"]) != PACKAGE_NAME):
+        raise SelfUpdateError(f"PyPI simple index returned unexpected project name: {payload['name']!r}")
+    matches = {
+        entry["filename"]
+        for entry in payload["files"]
+        if isinstance(entry, dict)
+        and entry.get("yanked", False) in (False, None)
+        and isinstance(entry.get("url"), str)
+        and bool(entry["url"].strip())
+        and _is_safe_file_url(entry["url"])
+        and isinstance(entry.get("filename"), str)
+        and _filename_matches_version(entry["filename"], target_version)
+    }
+    return sorted(matches), "json"
+
+
+def wait_for_pypi_simple_index(
+    version: str, *, refresh: bool = False, timeout: float = DEFAULT_SIMPLE_INDEX_TIMEOUT,
+    per_request_timeout: float = DEFAULT_HTTP_TIMEOUT, max_attempts: int = DEFAULT_SIMPLE_INDEX_MAX_ATTEMPTS,
+    initial_delay: float = DEFAULT_SIMPLE_INDEX_INITIAL_DELAY, max_delay: float = DEFAULT_SIMPLE_INDEX_MAX_DELAY,
+    opener: Callable[..., Any] | None = None, sleep: Callable[[float], None] = time.sleep, monotonic: Callable[[], float] = time.monotonic,
+) -> dict[str, Any]:
+    """Wait with bounded backoff until ``version`` appears on the PyPI simple index."""
+    target = validate_version(version)
+    if isinstance(max_attempts, bool) or max_attempts < 1:
+        raise ValueError(f"max_attempts must be >= 1, got {max_attempts!r}")
+    if not all(math.isfinite(float(v)) for v in (timeout, per_request_timeout, initial_delay, max_delay)) or timeout < 0 or per_request_timeout <= 0 or initial_delay < 0 or max_delay < 0:
+        raise ValueError("simple-index timeout and backoff parameters must be finite and non-negative (per_request_timeout > 0)")
+    deadline = float(monotonic()) + float(timeout)
+    probe_reserve = min(1.0, float(per_request_timeout), float(timeout) / 2.0) if timeout > 0 else 0.0
+    last_reason, attempts_run = f"version {target} not yet visible on PyPI simple index", 0
+    for attempt in range(1, max_attempts + 1):
+        if attempt == 1:
+            req_timeout = min(float(per_request_timeout), float(timeout)) if timeout > 0 else float(per_request_timeout)
+        else:
+            remaining = deadline - float(monotonic())
+            if remaining <= 0:
+                break
+            req_timeout = min(float(per_request_timeout), remaining)
+        attempts_run = attempt
+        try:
+            raw, content_type = _open_pypi_request(PYPI_SIMPLE_URL, accept=PYPI_SIMPLE_JSON_ACCEPT, timeout=req_timeout, refresh=refresh, opener=opener, deadline=(deadline if timeout > 0 else None), monotonic=monotonic)
+            matches, fmt = _extract_simple_index_matches(raw, content_type, target)
+            if matches:
+                return {"ok": True, "version": target, "attempts": attempt, "files": matches, "format": fmt}
+            last_reason = f"version {target} not yet visible on PyPI simple index"
+        except _RetryablePyPIError as exc:
+            last_reason = _sanitize_error_detail(str(exc))
+        if attempt >= max_attempts or (remaining := deadline - float(monotonic())) <= 0:
+            break
+        if (delay := min(float(max_delay), float(initial_delay) * (2 ** (attempt - 1)))) > 0:
+            if (max_sleep := remaining - probe_reserve) <= 0:
+                break
+            sleep(min(delay, max_sleep))
+    raise SelfUpdateError(
+        f"PyPI simple index did not propagate {PACKAGE_NAME}=={target} after {attempts_run} attempt(s): "
+        f"{last_reason}; retry shortly or run `code-mower self-update --refresh --version {target}`"
+    )
+
+
+def _is_retryable_install_error(output: str) -> bool:
+    return bool(_RETRYABLE_INSTALL_RE.search(output))
+
+
+def _sanitize_error_detail(raw: str, *, max_len: int = 240) -> str:
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", _URL_CREDS_RE.sub(r"\1<redacted>@", _ANSI_RE.sub("", raw))).strip()
+    return (cleaned[: max_len - 3].rstrip() + "...") if len(cleaned) > max_len else cleaned
 
 
 def _match_installable_release(releases: Mapping[str, Any], wanted: str) -> str:
@@ -367,14 +617,13 @@ def _match_installable_release(releases: Mapping[str, Any], wanted: str) -> str:
     raise SelfUpdateError(f"version {wanted} not found on PyPI")
 
 
-def fetch_pypi_version(target_version: str | None = None, *, timeout: float = DEFAULT_HTTP_TIMEOUT, opener: Callable[..., Any] | None = None) -> str:
+def fetch_pypi_version(target_version: str | None = None, *, timeout: float = DEFAULT_HTTP_TIMEOUT, opener: Callable[..., Any] | None = None, refresh: bool = False) -> str:
     """Query the PyPI JSON API with safe TLS and a bounded timeout."""
     validated = validate_version(target_version) if target_version is not None else None
-    req = urllib.request.Request(PYPI_JSON_URL, headers={"Accept": "application/json", "User-Agent": f"{PACKAGE_NAME}/{__version__}"})
+    raw, _content_type = _open_pypi_request(PYPI_JSON_URL, accept="application/json", timeout=timeout, refresh=refresh, opener=opener)
     try:
-        with (urllib.request.urlopen if opener is None else opener)(req, timeout=timeout, context=ssl.create_default_context()) as resp:
-            payload = json.loads(resp.read(MAX_PYPI_BYTES).decode("utf-8"))
-    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ssl.SSLError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise SelfUpdateError(f"failed to query PyPI ({PYPI_JSON_URL}): {exc}") from exc
     releases = payload.get("releases") if isinstance(payload, dict) else None
     if not isinstance(releases, dict) or not releases:
@@ -581,16 +830,22 @@ def render_update_summary(report: Mapping[str, Any]) -> str:
     lines.extend(f"{k}: {report[k]}" for k in ("guidance", "error") if report.get(k))
     return "\n".join(lines) + "\n"
 def run_self_update(
-    *, version: str | None = None, check: bool = False, dry_run: bool = False, skip_runner_venv: bool = False,
-    sync_rules: bool = False, runners_host: str | None = None, runners_user: str | None = None,
-    runners_root: str | Path | None = None, runners_venv_path: str | Path | None = None,
-    current_version: str | None = None, install_info: InstallInfo | None = None,
-    opener: Callable[..., Any] | None = None, run: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    *, version: str | None = None, check: bool = False, dry_run: bool = False, refresh: bool = False,
+    skip_runner_venv: bool = False, sync_rules: bool = False, runners_host: str | None = None,
+    runners_user: str | None = None, runners_root: str | Path | None = None,
+    runners_venv_path: str | Path | None = None, current_version: str | None = None,
+    install_info: InstallInfo | None = None, opener: Callable[..., Any] | None = None,
+    simple_index_opener: Callable[..., Any] | None = None, verify_simple_index: bool | None = None,
+    simple_index_timeout: float = DEFAULT_SIMPLE_INDEX_TIMEOUT, simple_index_max_attempts: int = DEFAULT_SIMPLE_INDEX_MAX_ATTEMPTS,
+    install_retries: int = DEFAULT_INSTALL_RETRIES, sleep: Callable[[float], None] = time.sleep, monotonic: Callable[[], float] = time.monotonic,
+    run: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     which: Callable[[str], str | None] | None = None, cwd: Path | None = None,
     env: Mapping[str, str] | None = None, home: Path | None = None,
     pre_install_check: Callable[[], None] | None = None,
     _sync_pending_out: dict[str, str] | None = None, _sync_lock_stack: ExitStack | None = None,
 ) -> dict[str, Any]:
+    if isinstance(install_retries, bool) or install_retries < 0:
+        raise ValueError(f"install_retries must be >= 0, got {install_retries!r}")
     current_version, validated = (__version__ if current_version is None else current_version), (validate_version(version) if version is not None else None)
     remote_host, remote_root, remote_venv = _resolve_remote_runners_target(runners_host=runners_host, runners_user=runners_user, runners_root=runners_root, runners_venv_path=runners_venv_path)
     info, runner, resolver, env_map = (install_info if install_info is not None else detect_installation()), (subprocess.run if run is None else run), (shutil.which if which is None else which), (os.environ if env is None else env)
@@ -605,7 +860,7 @@ def run_self_update(
         sr_skip, rh_skip = ({"ok": False, "status": "skipped", "reason": "cli_update_failed"} if sync_rules else None), ({"ok": False, "status": "skipped", "host": remote_host, "target": target_v, "reason": "cli_update_failed"} if remote_host is not None else None)
         return _build_report(status="verification_failed", ok=False, info=info, current_version=current_version, target_version=target_v, new_version=new_v, check_only=False, dry_run=False, command=cmd, verified=False, error=msg, cwd=cwd, sync_rules=sr_skip, runners_host=rh_skip, steps=_build_steps(cli_ok=False, cli_status="verification_failed", current_version=current_version, target_version=target_v, new_version=new_v, cli_error=msg, runner_venv=None, sync_rules=sr_skip, runners_host=rh_skip))
     if check:
-        target = fetch_pypi_version(validated, opener=opener)
+        target = fetch_pypi_version(validated, opener=opener, refresh=refresh)
         cur_v, tgt_v = _parse_version(current_version), _parse_version(target)
         cli_avail = (cur_v != tgt_v) if validated is not None else (tgt_v > cur_v)
         rv, sr, rh = _run_chained(target, allow_downgrade=validated is not None, cli_version=current_version, cli_changing=cli_avail)
@@ -614,7 +869,7 @@ def run_self_update(
 
     if info.method in {"editable", "unmanaged"}:
         raise SelfUpdateError(f"cannot self-update ({info.reason}). {manual_update_guidance(info)}")
-    target = fetch_pypi_version(validated, opener=opener)
+    target = fetch_pypi_version(validated, opener=opener, refresh=refresh)
     if validated is None and _parse_version(current_version) >= _parse_version(target):
         up_ver = current_version
         if not dry_run and sync_rules:
@@ -664,10 +919,27 @@ def run_self_update(
                 argv, cmd_env, eff_run_env = _plan_install()
                 if pre_install_check is not None:
                     pre_install_check()
-                proc = runner(argv, shell=False, capture_output=True, text=True, check=False, timeout=INSTALLER_TIMEOUT, env=eff_run_env)
-                if proc.returncode != 0:
-                    detail = (proc.stderr or proc.stdout or "").strip().splitlines()
-                    raise SelfUpdateError(f"installer failed ({' '.join(argv)}): {detail[-1] if detail else f'exit code {proc.returncode}'}")
+                should_verify_simple = True if verify_simple_index is None else verify_simple_index
+                if should_verify_simple:
+                    simple_open = simple_index_opener if simple_index_opener is not None else (None if getattr(opener, "__module__", None) == "code_mower.upgrade_fleet" else opener)
+                    wait_for_pypi_simple_index(
+                        target, refresh=refresh, timeout=simple_index_timeout, max_attempts=simple_index_max_attempts,
+                        opener=simple_open, sleep=sleep, monotonic=monotonic,
+                    )
+                for attempt in range(1, install_retries + 2):
+                    if pre_install_check is not None and (attempt > 1 or should_verify_simple):
+                        pre_install_check()
+                    proc = runner(argv, shell=False, capture_output=True, text=True, check=False, timeout=INSTALLER_TIMEOUT, env=eff_run_env)
+                    if proc.returncode == 0:
+                        break
+                    combined_out = "\n".join(part for part in (proc.stderr or "", proc.stdout or "") if part)
+                    if attempt <= install_retries and _is_retryable_install_error(combined_out):
+                        sleep(min(DEFAULT_INSTALL_RETRY_MAX_DELAY, DEFAULT_INSTALL_RETRY_INITIAL_DELAY * (2 ** (attempt - 1))))
+                        continue
+                    lines = [line for line in (proc.stderr or proc.stdout or "").strip().splitlines() if line.strip()]
+                    detail = _sanitize_error_detail(lines[-1]) if lines else f"exit code {proc.returncode}"
+                    prefix = f"installer failed after {attempt} attempts" if attempt > 1 else "installer failed"
+                    raise SelfUpdateError(f"{prefix} ({' '.join(argv)}): {detail}")
                 verified = _verify_installed_version(info, run=runner, env=env_map)
     except (OSError, subprocess.SubprocessError, file_locks.FileLockError) as exc:
         raise SelfUpdateError(f"failed to run {' '.join(argv) if argv else info.method}: {exc}") from exc
@@ -704,12 +976,12 @@ def _emit_with_hosted_state(report: dict[str, Any], pending: dict[str, str], *, 
     return 0 if report["ok"] else 1
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="code-mower self-update", description="Check for or install updates to the packaged code-mower CLI.")
-    for flag, kw in (("--version", {"default": None, "help": "Install or check a specific PyPI version (e.g. 1.9.0)"}), ("--check", {"action": "store_true", "help": "Query PyPI and report update status without mutating"}), ("--dry-run", {"action": "store_true", "help": "Plan CLI, rule-sync, and remote runner updates without mutating"}), ("--skip-runner-venv", {"action": "store_true", "help": "Skip upgrading the local shared audit-runner-venv if present"}), ("--sync-rules", {"action": "store_true", "help": "Sync global AI client builder rules after updating the CLI"}), ("--runners-host", {"default": None, "help": "Upgrade self-hosted audit runners on an SSH host (host or user@host)"}), ("--runners-user", {"default": None, "help": "SSH username for --runners-host when host omits user@"}), ("--runners-root", {"default": None, "help": "Remote runners directory forwarded to `runners upgrade --runners-dir`"}), ("--runners-venv-path", {"default": None, "help": "Remote shared runner venv path forwarded to `runners upgrade --venv-path`"}), ("--json", {"action": "store_true", "help": "Emit structured JSON output"})):
+    for flag, kw in (("--version", {"default": None, "help": "Install or check a specific PyPI version (e.g. 1.9.0)"}), ("--check", {"action": "store_true", "help": "Query PyPI and report update status without mutating"}), ("--dry-run", {"action": "store_true", "help": "Plan CLI, rule-sync, and remote runner updates without mutating"}), ("--refresh", {"action": "store_true", "help": "Bypass PyPI HTTP caches (send Cache-Control: no-cache) when checking or updating"}), ("--skip-runner-venv", {"action": "store_true", "help": "Skip upgrading the local shared audit-runner-venv if present"}), ("--sync-rules", {"action": "store_true", "help": "Sync global AI client builder rules after updating the CLI"}), ("--runners-host", {"default": None, "help": "Upgrade self-hosted audit runners on an SSH host (host or user@host)"}), ("--runners-user", {"default": None, "help": "SSH username for --runners-host when host omits user@"}), ("--runners-root", {"default": None, "help": "Remote runners directory forwarded to `runners upgrade --runners-dir`"}), ("--runners-venv-path", {"default": None, "help": "Remote shared runner venv path forwarded to `runners upgrade --venv-path`"}), ("--json", {"action": "store_true", "help": "Emit structured JSON output"})):
         parser.add_argument(flag, **kw)
     args, pending_hosted = parser.parse_args(argv), {}
     with ExitStack() as sync_lock:
         try:
-            report = run_self_update(version=args.version, check=args.check, dry_run=args.dry_run, skip_runner_venv=args.skip_runner_venv, sync_rules=args.sync_rules, runners_host=args.runners_host, runners_user=args.runners_user, runners_root=args.runners_root, runners_venv_path=args.runners_venv_path, _sync_pending_out=pending_hosted, _sync_lock_stack=sync_lock)
+            report = run_self_update(version=args.version, check=args.check, dry_run=args.dry_run, refresh=args.refresh, skip_runner_venv=args.skip_runner_venv, sync_rules=args.sync_rules, runners_host=args.runners_host, runners_user=args.runners_user, runners_root=args.runners_root, runners_venv_path=args.runners_venv_path, _sync_pending_out=pending_hosted, _sync_lock_stack=sync_lock)
         except (ValueError, SelfUpdateError) as exc:
             print(json.dumps({"schema_version": SCHEMA_VERSION, "ok": False, "status": "error", "error": str(exc)}, indent=2, sort_keys=True) if args.json else f"error: {exc}", file=sys.stdout if args.json else sys.stderr)
             return 1

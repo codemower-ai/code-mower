@@ -6,6 +6,7 @@ import http.client
 import io
 import json
 import os
+import socket
 import ssl
 import subprocess
 import sys
@@ -27,10 +28,32 @@ class _FakeDist:
         self.read_text, self.requires = files.get, requires
 
 
-def _fake_resp(payload: dict) -> mock.MagicMock:
+def _fake_resp(payload: dict, *, content_type: str = "application/json", url: str | None = None) -> mock.MagicMock:
     resp = mock.MagicMock()
     resp.__enter__.return_value, resp.read.return_value = resp, json.dumps(payload).encode("utf-8")
+    resp.headers = {"Content-Type": content_type}
+    resp.geturl.return_value = url or self_update.PYPI_JSON_URL
     return resp
+
+
+def _fake_raw_resp(body: bytes, *, content_type: str = "", url: str = self_update.PYPI_SIMPLE_URL) -> mock.MagicMock:
+    resp = mock.MagicMock()
+    resp.__enter__.return_value, resp.read.return_value = resp, body
+    resp.headers = {"Content-Type": content_type}
+    resp.geturl.return_value = url
+    return resp
+
+
+def _simple_resp(files: list[dict], *, name: str = "code-mower", ct: str = self_update.PYPI_SIMPLE_JSON_ACCEPT, url: str = self_update.PYPI_SIMPLE_URL) -> mock.MagicMock:
+    return _fake_resp({"name": name, "files": files}, content_type=ct, url=url)
+
+
+def _pypi_opener(ver: str) -> object:
+    def _open(req=None, *_a, **_kw):
+        if req is not None and getattr(req, "full_url", "") == self_update.PYPI_SIMPLE_URL:
+            return _simple_resp([{"filename": f"code_mower-{ver}-py3-none-any.whl", "url": f"https://files.pythonhosted.org/packages/code_mower-{ver}-py3-none-any.whl", "yanked": False}])
+        return _fake_resp({"info": {"version": ver}, "releases": {ver: _FILE}})
+    return _open
 
 
 class SelfUpdateTests(unittest.TestCase):
@@ -105,13 +128,12 @@ class SelfUpdateTests(unittest.TestCase):
             self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, check=True, version=missing_or_bad, current_version="1.8.0", install_info=uv_info, opener=fake_opener)
         for err_exc in (urllib.error.URLError("offline"), http.client.IncompleteRead(b"{")):
             out = io.StringIO()
-            with mock.patch.object(self_update.urllib.request, "urlopen", side_effect=err_exc), redirect_stdout(out):
+            with mock.patch.object(self_update, "_default_pypi_opener", side_effect=err_exc), redirect_stdout(out):
                 self.assertEqual(cli.main(["self-update", "--check", "--json"]), 1)
             self.assertEqual((json.loads(out.getvalue())["ok"], json.loads(out.getvalue())["status"]), (False, "error"))
 
     def test_updates_extras_pipx_global_suffix_and_pyvenv_cfg(self) -> None:
-        def latest_opener(*_a, **_kw):
-            return _fake_resp({"info": {"version": "1.9.0"}, "releases": {"1.9.0": _FILE}})
+        latest_opener = _pypi_opener("1.9.0")
 
         py_mm = f"{sys.version_info.major}.{sys.version_info.minor}"
         with TemporaryDirectory() as tmp:
@@ -128,7 +150,7 @@ class SelfUpdateTests(unittest.TestCase):
                 ("uv", str(env_roots[0] / "bin/python"), None, {}, ["uv", "tool", "install", "--python", py_mm, "--reinstall", "--refresh-package", "code-mower", "code-mower==1.9.0"], (str(uv_dir), str(uv_bin.resolve()))),
                 ("pipx", str(env_roots[1] / "bin/python"), None, {"PIPX_HOME": str(pipx_home)}, ["pipx", "install", "--force", "--python", f"/usr/bin/python{py_mm}", "--pip-args=--no-cache-dir", "code-mower==1.9.0"], None),
                 ("pipx", str(env_roots[2] / "bin/python"), "1.9.0", {"PIPX_HOME": str(pipx_home), "PIPX_GLOBAL_HOME": str(pipx_g)}, ["pipx", "install", "--global", "--force", "--python", f"/usr/bin/python{py_mm}", "--pip-args=--no-cache-dir", "code-mower==1.9.0"], None),
-                ("pip", str(env_roots[3] / "bin/python"), "1.9.0", {"PYTHONPATH": "/tmp/shadow"}, [str(env_roots[3] / "bin/python"), "-m", "pip", "install", "--upgrade", "code-mower==1.9.0"], None),
+                ("pip", str(env_roots[3] / "bin/python"), "1.9.0", {"PYTHONPATH": "/tmp/shadow"}, [str(env_roots[3] / "bin/python"), "-m", "pip", "install", "--no-cache-dir", "--upgrade", "code-mower==1.9.0"], None),
             ]
             for method, exe, ver, env_map, expected_argv, expected_uv_env in cases:
                 calls: list[tuple[list[str], bool, dict[str, str] | None]] = []
@@ -167,7 +189,7 @@ class SelfUpdateTests(unittest.TestCase):
             no_run_custom.assert_not_called()
             self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, version="1.9.0", install_info=self_update.InstallInfo("uv", str(root / "missing/code-mower/bin/python"), "uv"), opener=latest_opener, which=lambda n: f"/usr/bin/{n}")
         with mock.patch.object(self_update.site, "getusersitepackages", return_value=str(Path(self_update.__file__).parent)):
-            self.assertEqual(self_update.build_update_command(self_update.InstallInfo("pip", sys.executable, "pip"), "1.9.0", extras=()), [sys.executable, "-m", "pip", "install", "--user", "--upgrade", "code-mower==1.9.0"])
+            self.assertEqual(self_update.build_update_command(self_update.InstallInfo("pip", sys.executable, "pip"), "1.9.0", extras=()), [sys.executable, "-m", "pip", "install", "--user", "--no-cache-dir", "--upgrade", "code-mower==1.9.0"])
         pip_dist = _FakeDist({}, requires=['mcp>=2.2; extra == "coworker"', 'cryptography>=43; extra == "github-app"'])
         with mock.patch.object(self_update, "_dist_installed", side_effect=lambda name: name == "mcp"):
             self.assertEqual(self_update._detect_installed_extras(self_update.InstallInfo("pip", "/opt/venv/bin/python", "pip"), dist=pip_dist), ("coworker",))
@@ -177,7 +199,9 @@ class SelfUpdateTests(unittest.TestCase):
         no_run.assert_not_called()
 
     def test_refusals_and_verification_failures(self) -> None:
-        def ok_pypi(*_a, **_kw):
+        def ok_pypi(req=None, *_a, **_kw):
+            if req is not None and getattr(req, "full_url", "") == self_update.PYPI_SIMPLE_URL:
+                return _fake_resp({"name": "code-mower", "files": [{"filename": "code_mower-1.9.0-py3-none-any.whl", "url": "https://files.pythonhosted.org/packages/code_mower-1.9.0-py3-none-any.whl", "yanked": False}]}, content_type=self_update.PYPI_SIMPLE_JSON_ACCEPT, url=self_update.PYPI_SIMPLE_URL)
             return _fake_resp({"info": {"version": "1.9.0"}, "releases": {"1.9.0": _FILE, "1.9.2": [{"url": "https://files.pythonhosted.org/y.whl", "yanked": True}]}})
 
         with TemporaryDirectory() as tmp:
@@ -200,7 +224,7 @@ class SelfUpdateTests(unittest.TestCase):
                 missing_rep = self_update.run_self_update(version="1.9.0", install_info=uv_missing, opener=ok_pypi, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "ok\n", ""))
             self.assertEqual((missing_rep["ok"], missing_rep["status"], missing_rep["new_version"]), (False, "verification_failed", None))
             for probe_stdout, expected_new in (("", None), ("code-mower 1.8.0\n", "1.8.0")):
-                with mock.patch.object(self_update, "detect_installation", return_value=pip_info), mock.patch.object(self_update.urllib.request, "urlopen", side_effect=ok_pypi), mock.patch.object(self_update.subprocess, "run", side_effect=lambda argv, _o=probe_stdout, **_kw: subprocess.CompletedProcess(argv, 0, _o if "--version" in argv else "ok\n", "")):
+                with mock.patch.object(self_update, "detect_installation", return_value=pip_info), mock.patch.object(self_update, "_default_pypi_opener", side_effect=ok_pypi), mock.patch.object(self_update.subprocess, "run", side_effect=lambda argv, _o=probe_stdout, **_kw: subprocess.CompletedProcess(argv, 0, _o if "--version" in argv else "ok\n", "")):
                     out, err = io.StringIO(), io.StringIO()
                     with redirect_stdout(out), redirect_stderr(err):
                         self.assertEqual((cli.main(["self-update", "--version", "1.9.0", "--json"]), cli.main(["self-update", "--version", "1.9.0"])), (1, 1))
@@ -213,12 +237,12 @@ class SelfUpdateTests(unittest.TestCase):
         with redirect_stderr(err):
             self.assertEqual(cli.main(["self-update", "--version=--index-url=https://evil.example"]), 1)
         self.assertIn("invalid version", err.getvalue())
-        with mock.patch.object(self_update, "detect_installation", return_value=self_update.InstallInfo("pip", "/opt/venv/bin/python", "pip")), mock.patch.object(self_update.urllib.request, "urlopen", return_value=_fake_resp({"info": {"version": "9.9.0"}, "releases": {"9.9.0": _FILE}})), redirect_stdout(out):
+        with mock.patch.object(self_update, "detect_installation", return_value=self_update.InstallInfo("pip", "/opt/venv/bin/python", "pip")), mock.patch.object(self_update, "_default_pypi_opener", return_value=_fake_resp({"info": {"version": "9.9.0"}, "releases": {"9.9.0": _FILE}})), redirect_stdout(out):
             self.assertEqual(cli.main(["self-update", "--check", "--version", "9.9.0", "--json"]), 0)
         self.assertEqual(json.loads(out.getvalue())["status"], "update_available")
 
     def test_self_update_auto_upgrades_runner_venv_and_honors_skip_flag(self) -> None:
-        pypi_190 = lambda *_a, **_kw: _fake_resp({"info": {"version": "1.9.0"}, "releases": {"1.9.0": _FILE}})  # noqa: E731
+        pypi_190 = _pypi_opener("1.9.0")
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             cli_venv, rv, alt_rv = root / "cli-venv", root / ".local/share/code-mower/audit-runner-venv", root / "custom-audit-venv"
@@ -310,7 +334,7 @@ class SelfUpdateTests(unittest.TestCase):
             self.assertEqual((sys_chk["ok"], sys_chk["status"], sys_up["ok"], sys_up["status"], sys_up.get("runner_venv")), (True, "up_to_date", True, "up_to_date", None))
 
     def test_chained_sync_rules_and_runners_host_when_already_up_to_date(self) -> None:
-        pypi_190 = lambda *_a, **_kw: _fake_resp({"info": {"version": "1.9.0"}, "releases": {"1.9.0": _FILE}})  # noqa: E731
+        pypi_190 = _pypi_opener("1.9.0")
         pip_info = self_update.InstallInfo("pip", "/opt/venv/bin/python", "pip")
         with TemporaryDirectory() as tmp:
             root, repo_cwd, ssh_calls, remote_state = Path(tmp) / "home", Path(tmp) / "repo", [], {"ver": "1.8.0"}
@@ -331,7 +355,7 @@ class SelfUpdateTests(unittest.TestCase):
             self.assertEqual((rep["ok"], rep["status"], rep["verified"], rep["command"], [s["step"] for s in rep["steps"]], rep["steps"][0]["status"], rep["sync_rules"]["status"], rep["runners_host"]["status"], rep["runners_host"]["host"], len(ssh_calls), "ops@mini.example" in ssh_calls[0] and all(a in ssh_calls[0][-1] for a in ("--target 1.9.0", "--no-downgrade", "--runners-dir /opt/runners", "--venv-path /opt/venv")), all((root / rel).is_file() for rel in (".gemini/config/rules/code-mower-builder.md", ".claude/CLAUDE.md", ".codex/AGENTS.md", ".grok/RULES.md")), (repo_cwd / ".grok/RULES.md").exists() or (repo_cwd / ".cursor/AGENT.md").exists(), all(s in summary for s in ("sync_rules: updated", "--- Copy into Grok Bot ---", "runners_host: ops@mini.example 1.8.0 -> 1.9.0 (updated) [runners: r1, r2]")), second["ok"], second["status"], second["sync_rules"]["status"], second["runners_host"]["status"]), (True, "updated", True, None, ["cli", "runners_host", "sync_rules"], "up_to_date", "updated", "updated", "ops@mini.example", 2, True, True, False, True, True, "up_to_date", "up_to_date", "up_to_date"))
 
     def test_chained_post_upgrade_uses_installed_cli_and_skips_on_verification_failure(self) -> None:
-        pypi_190 = lambda *_a, **_kw: _fake_resp({"info": {"version": "1.9.0"}, "releases": {"1.9.0": _FILE}})  # noqa: E731
+        pypi_190 = _pypi_opener("1.9.0")
         with TemporaryDirectory() as tmp:
             root, calls, pending, fail_calls = Path(tmp), [], {}, []
             pip_info = self_update.InstallInfo("pip", str(root / "venv/bin/python"), "pip")
@@ -351,7 +375,7 @@ class SelfUpdateTests(unittest.TestCase):
             self.assertEqual((rep["ok"], rep["status"], rep["verified"], rep["sync_rules"]["status"], rep["runners_host"]["status"], pending, sync_call[0][:3], sync_call[0][4], "PYTHONPATH" in (sync_call[1] or {}), Path((sync_call[1] or {})["CODE_MOWER_CONFIG_DIR"]) == Path((sync_call[1] or {})["CODE_MOWER_CONFIG_DIR"]).resolve(), bad["ok"], bad["status"], bad["verified"], bad["sync_rules"]["status"], bad["runners_host"]["status"], any(c[0] == "ssh" or "sync-rules" in c for c in fail_calls)), (True, "updated", True, "updated", "updated", {"grok_bot": "abc123"}, [pip_info.executable, "-P", "-c"], "1.9.0", False, True, False, "verification_failed", False, "skipped", "skipped", False))
 
     def test_chained_dry_run_check_mixed_versions_and_downgrade_guard(self) -> None:
-        pypi_190 = lambda *_a, **_kw: _fake_resp({"info": {"version": "1.9.0"}, "releases": {"1.9.0": _FILE}})  # noqa: E731
+        pypi_190 = _pypi_opener("1.9.0")
         with TemporaryDirectory() as tmp:
             root, rv, pip_info, remote_vers = Path(tmp), Path(tmp) / ".local/share/code-mower/audit-runner-venv", self_update.InstallInfo("pip", str(Path(tmp) / "cli/bin/python"), "pip"), {"primary": "1.8.0", "r2": "1.8.0"}
             [(root / d).mkdir(parents=True) for d in (".gemini", ".grok", ".local/share/code-mower/audit-runner-venv/bin")]
@@ -416,7 +440,7 @@ class SelfUpdateTests(unittest.TestCase):
             self.assertEqual((empty_dr["ok"], empty_dr["status"], empty_dr["update_available"], leg_dr["ok"], leg_dr["runners_host"]["update_available"], leg_dr["runners_host"]["command"], leg_dr["runners_host"]["commands"], "planned_runners_host" in self_update.render_update_summary(leg_dr), leg_inc["ok"], leg_inc["runners_host"]["status"], old_cli["ok"], old_cli["status"], len(old_cli_calls), "does not support --no-downgrade" in old_cli["error"], chk_mix["update_available"], chk_mix["runners_host"]["status"], dr_mix["update_available"], no_down["ok"], no_down["status"], no_down["verified"], no_down["runners_host"]["status"]), (True, "dry_run", True, True, False, None, [], False, False, "probe_failed", False, "runners_host_failed", 1, True, True, "update_available", True, False, "runners_host_failed", True, "ahead_of_target"))
 
     def test_chained_partial_failures_and_cli_flag_validation(self) -> None:
-        pypi_190, pip_info = lambda *_a, **_kw: _fake_resp({"info": {"version": "1.9.0"}, "releases": {"1.9.0": _FILE}}), self_update.InstallInfo("pip", "/opt/venv/bin/python", "pip")  # noqa: E731
+        pypi_190, pip_info = _pypi_opener("1.9.0"), self_update.InstallInfo("pip", "/opt/venv/bin/python", "pip")
         with TemporaryDirectory() as tmp:
             ((root := Path(tmp)) / ".claude").mkdir()
             (root / ".claude/CLAUDE.md").write_text("<!-- BEGIN CODE_MOWER_GLOBAL_RULES -->\nonly begin\n", encoding="utf-8")
@@ -426,12 +450,12 @@ class SelfUpdateTests(unittest.TestCase):
             rh_fail = self_update.run_self_update(current_version="1.9.0", install_info=pip_info, opener=pypi_190, run=ssh_fail, env={"HOME": str(root)}, home=root, cwd=root, sync_rules=True, runners_host="mini.example")
             self.assertEqual((sr_fail["ok"], sr_fail["status"], sr_fail["verified"], sr_fail["sync_rules"]["ok"], sr_fail["runners_host"]["ok"], both_fail["ok"], both_fail["status"], "sync_rules:" in both_fail["error"], "runners_host:" in both_fail["error"], rh_fail["ok"], rh_fail["status"], rh_fail["verified"], rh_fail["sync_rules"]["ok"], rh_fail["runners_host"]["ok"], "runners_host: mini.example error" in self_update.render_update_summary(rh_fail)), (False, "sync_rules_failed", True, False, True, False, "partial_failure", True, True, False, "runners_host_failed", True, True, False, True))
             self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, install_info=self_update.InstallInfo("editable", "/opt/src/.venv/bin/python", "editable", editable=True), opener=pypi_190, env={"HOME": str(root)}, home=root, cwd=root, sync_rules=True)
-            with mock.patch.dict(os.environ, {"HOME": str(root)}, clear=False), mock.patch.object(self_update, "detect_installation", return_value=pip_info), mock.patch.object(self_update.urllib.request, "urlopen", side_effect=pypi_190), mock.patch.object(self_update.subprocess, "run", side_effect=ssh_fail), mock.patch.object(self_update, "__version__", "1.9.0"), redirect_stdout(out := io.StringIO()), redirect_stderr(err := io.StringIO()):
+            with mock.patch.dict(os.environ, {"HOME": str(root)}, clear=False), mock.patch.object(self_update, "detect_installation", return_value=pip_info), mock.patch.object(self_update, "_default_pypi_opener", side_effect=pypi_190), mock.patch.object(self_update.subprocess, "run", side_effect=ssh_fail), mock.patch.object(self_update, "__version__", "1.9.0"), redirect_stdout(out := io.StringIO()), redirect_stderr(err := io.StringIO()):
                 rc_json, rc_txt = cli.main(["self-update", "--sync-rules", "--runners-host", "mini.example", "--runners-user", "ops", "--runners-root", "/opt/runners", "--json"]), cli.main(["self-update", "--sync-rules", "--runners-host", "mini.example"])
             payload, no_pypi = json.loads(out.getvalue()), mock.Mock(side_effect=AssertionError("must not query PyPI on invalid flags"))
             self.assertEqual((rc_json, rc_txt, payload["ok"], payload["status"], payload["runners_host"]["host"], "status: runners_host_failed" in err.getvalue()), (1, 1, False, "runners_host_failed", "ops@mini.example", True))
             for bad_args in (["--runners-user", "ops"], ["--runners-root", "/opt/runners"], ["--runners-host", "ops@mini.example", "--runners-user", "ops"], ["--runners-host=-oProxyCommand=evil"], ["--runners-host", "mini.example", "--runners-user=-evil"], ["--runners-host", "mini.example", "--runners-root=-bad"]):
-                with mock.patch.object(self_update.urllib.request, "urlopen", no_pypi), redirect_stdout(j_out := io.StringIO()):
+                with mock.patch.object(self_update, "_default_pypi_opener", no_pypi), redirect_stdout(j_out := io.StringIO()):
                     self.assertEqual((cli.main(["self-update", *bad_args, "--json"]), json.loads(j_out.getvalue())["status"]), (1, "error"), bad_args)
             no_pypi.assert_not_called()
 
@@ -462,7 +486,7 @@ class SelfUpdateTests(unittest.TestCase):
                 (venv_root / "pipx_metadata.json").write_text(json.dumps(meta), encoding="utf-8"); self.assertRaises(self_update.SelfUpdateError, self_update.build_update_command, info, "1.16.0", which=lambda n: f"/usr/bin/{n}", env=env_map)  # noqa: E702
 
     def test_uv_and_pipx_cache_hygiene_overrides_env_and_renders_dry_run(self) -> None:
-        pypi_230 = lambda *_a, **_kw: _fake_resp({"info": {"version": "2.3.0"}, "releases": {"2.3.0": _FILE}})  # noqa: E731
+        pypi_230 = _pypi_opener("2.3.0")
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             uv_dir, uv_bin, pipx_home = root / "uv/tools", root / "uv/bin", root / "pipx"
@@ -484,3 +508,174 @@ class SelfUpdateTests(unittest.TestCase):
                 if method == "pipx":
                     self.assertIn("--backend", live["command"])
                     self.assertIn("--pip-args=--no-cache-dir", live["command"])
+
+    def test_refresh_flag_sends_no_cache_header_on_json_and_simple_index(self) -> None:
+        seen_headers: list[tuple[str, str | None, str | None]] = []
+        base_open = _pypi_opener("3.3.0")
+
+        def routing_opener(req, *, timeout, context):
+            seen_headers.append((req.full_url, req.get_header("Cache-control"), req.get_header("Accept")))
+            return base_open(req, timeout=timeout, context=context)
+
+        with TemporaryDirectory() as tmp:
+            pip_exe = Path(tmp) / "venv/bin/python"
+            pip_exe.parent.mkdir(parents=True)
+            pip_info = self_update.InstallInfo("pip", str(pip_exe), "pip")
+            rep_no_refresh = self_update.run_self_update(check=True, current_version="3.2.0", install_info=pip_info, opener=routing_opener)
+            self.assertEqual((rep_no_refresh["status"], seen_headers[-1]), ("update_available", (self_update.PYPI_JSON_URL, None, "application/json")))
+            seen_headers.clear()
+            out = io.StringIO()
+            with mock.patch.object(self_update, "detect_installation", return_value=pip_info), mock.patch.object(self_update, "_default_pypi_opener", side_effect=routing_opener), mock.patch.object(self_update.subprocess, "run", side_effect=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 3.3.0\n" if "--version" in argv else "ok\n", "")), redirect_stdout(out):
+                rc = cli.main(["self-update", "--refresh", "--version", "3.3.0", "--skip-runner-venv", "--json"])
+            payload = json.loads(out.getvalue())
+            self.assertEqual((rc, payload["ok"], payload["status"], payload["new_version"], "--no-cache-dir" in payload["command"]), (0, True, "updated", "3.3.0", True))
+            self.assertEqual(seen_headers, [(self_update.PYPI_JSON_URL, "no-cache", "application/json"), (self_update.PYPI_SIMPLE_URL, "no-cache", self_update.PYPI_SIMPLE_JSON_ACCEPT)])
+
+    def test_wait_for_pypi_simple_index_json_html_backoff_and_security_guards(self) -> None:
+        for good in ("code_mower-3.3.0-py3-none-any.whl", "code-mower-3.3.0-1-py3-none-any.whl", "code_mower-3.3.0.tar.gz", "code-mower-3.3.0.tar.gz", "code_mower-3.3.0.zip"):
+            self.assertTrue(self_update._filename_matches_version(good, "3.3.0"), good)
+        for bad in ("code_mower-3.3.0rc1-py3-none-any.whl", "code_mower-3.3.0.post1.tar.gz", "code_mower_extra-3.3.0-py3-none-any.whl", "code_mower-3.3.0-py3-none-any.whl.metadata", "dir/code_mower-3.3.0.tar.gz", "code_mower-3.3.0-py3.whl"):
+            self.assertFalse(self_update._filename_matches_version(bad, "3.3.0"), bad)
+
+        clock, sleeps, calls = [0.0], [], [0]
+
+        def fake_sleep(sec: float) -> None:
+            sleeps.append(sec)
+            clock[0] += sec
+
+        def json_backoff_opener(req, *, timeout, context):
+            calls[0] += 1
+            if calls[0] == 1:
+                return _simple_resp([
+                    {"filename": "code_mower-3.2.0-py3-none-any.whl", "url": "https://files.pythonhosted.org/a.whl", "yanked": False},
+                    {"filename": "code_mower-3.3.0-py3-none-any.whl", "url": "https://files.pythonhosted.org/y1.whl", "yanked": True},
+                    {"filename": "code_mower-3.3.0.tar.gz", "url": "https://files.pythonhosted.org/y2.tar.gz", "yanked": ""},
+                    {"filename": "code-mower-3.3.0.tar.gz", "url": "http://insecure.example/code-mower-3.3.0.tar.gz", "yanked": False},
+                    {"filename": "code-mower-3.3.0.zip", "url": "//evil.example/code-mower-3.3.0.zip", "yanked": False},
+                ], ct=f"{self_update.PYPI_SIMPLE_JSON_ACCEPT}; charset=utf-8")
+            if calls[0] == 2:
+                raise urllib.error.HTTPError(self_update.PYPI_SIMPLE_URL, 503, "Service Unavailable", {}, io.BytesIO(b""))
+            return _simple_resp([{"filename": "code-mower-3.3.0.tar.gz", "url": "https://files.pythonhosted.org/code-mower-3.3.0.tar.gz", "yanked": False}])
+
+        res = self_update.wait_for_pypi_simple_index("3.3.0", refresh=True, timeout=30.0, max_attempts=5, initial_delay=2.0, max_delay=3.0, opener=json_backoff_opener, sleep=fake_sleep, monotonic=lambda: clock[0])
+        self.assertEqual((res["ok"], res["attempts"], res["format"], res["files"], sleeps), (True, 3, "json", ["code-mower-3.3.0.tar.gz"], [2.0, 3.0]))
+
+        html_calls, html_sleeps = [0], []
+        html_bodies = [
+            b'<html><body><a href="https://files.pythonhosted.org/code_mower-3.3.0.tar.gz#sha256=1" data-yanked="">y</a><a href="http://evil.example/code_mower-3.3.0.tar.gz">bad</a></body></html>',
+            b'<html><body><a href="https://files.pythonhosted.org/code_mower-3.3.0-py3-none-any.whl#sha256=abc">code_mower-3.3.0-py3-none-any.whl</a></body></html>',
+        ]
+        html_res = self_update.wait_for_pypi_simple_index("3.3.0", timeout=10.0, max_attempts=3, initial_delay=1.0, max_delay=2.0, opener=lambda *_a, **_kw: _fake_raw_resp(html_bodies[(html_calls.__setitem__(0, html_calls[0] + 1), html_calls[0] - 1)[1]], content_type="text/html; charset=utf-8"), sleep=html_sleeps.append, monotonic=lambda: 0.0)
+        self.assertEqual((html_res["format"], html_res["attempts"], html_res["files"], html_sleeps), ("html", 2, ["code_mower-3.3.0-py3-none-any.whl"], [1.0]))
+
+        t_clock, t_sleeps, t_calls = [0.0], [], [0]
+        with self.assertRaisesRegex(self_update.SelfUpdateError, "did not propagate code-mower==3.3.0"):
+            self_update.wait_for_pypi_simple_index("3.3.0", timeout=5.0, max_attempts=8, initial_delay=2.0, max_delay=10.0, opener=lambda *_a, **_kw: (t_calls.__setitem__(0, t_calls[0] + 1), _simple_resp([]))[1], sleep=lambda s: (t_sleeps.append(s), t_clock.__setitem__(0, t_clock[0] + s))[0], monotonic=lambda: t_clock[0])
+        self.assertEqual((t_calls[0], t_sleeps, t_clock[0]), (3, [2.0, 2.0], 4.0))
+
+        d_clock = [0.0]
+
+        class _SlowStream(io.BytesIO):
+            def read(self, size: int = -1) -> bytes:
+                d_clock[0] += 3.0
+                return super().read(size)
+
+            read1 = read
+
+        with self.assertRaisesRegex(self_update.SelfUpdateError, "deadline exceeded"):
+            self_update.wait_for_pypi_simple_index("3.3.0", timeout=5.0, max_attempts=2, initial_delay=0.0, opener=lambda *_a, **_kw: _SlowStream(b'{"name":"code-mower","files":[]}' + b" " * 70000), sleep=lambda _s: None, monotonic=lambda: d_clock[0])
+
+        # Real HTTPResponse over socketpair succeeds cleanly without touching closed socket after EOF
+        body = json.dumps({"name": "code-mower", "files": [{"filename": "code_mower-3.3.0-py3-none-any.whl", "url": "https://files.pythonhosted.org/packages/code_mower-3.3.0-py3-none-any.whl", "yanked": False}]}).encode("utf-8")
+        s_wr, s_rd = socket.socketpair()
+        try:
+            s_wr.sendall(f"HTTP/1.1 200 OK\r\nContent-Type: {self_update.PYPI_SIMPLE_JSON_ACCEPT}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii") + body)
+            s_wr.close()
+            real_resp = http.client.HTTPResponse(s_rd)
+            real_resp.begin()
+            real_resp.url = self_update.PYPI_SIMPLE_URL
+            sock_res = self_update.wait_for_pypi_simple_index("3.3.0", timeout=5.0, max_attempts=1, opener=lambda *_a, **_kw: real_resp)
+            self.assertEqual((sock_res["ok"], sock_res["files"]), (True, ["code_mower-3.3.0-py3-none-any.whl"]))
+        finally:
+            s_wr.close()
+            s_rd.close()
+
+        self.assertIsNone(self_update._NoRedirectHandler().redirect_request(None, None, 302, "Found", {}, "https://evil.example/"))
+        for idx, bad_opener in enumerate((
+            lambda *_a, **_kw: (_ for _ in ()).throw(urllib.error.HTTPError(self_update.PYPI_SIMPLE_URL, 302, "Found", {}, io.BytesIO(b""))),
+            lambda *_a, **_kw: (_ for _ in ()).throw(urllib.error.URLError(ssl.SSLError("cert failed"))),
+            lambda *_a, **_kw: _fake_raw_resp(b"x" * (self_update.MAX_PYPI_BYTES + 1), content_type=self_update.PYPI_SIMPLE_JSON_ACCEPT),
+            lambda *_a, **_kw: _simple_resp([], url="https://evil.example/simple/code-mower/"),
+            lambda *_a, **_kw: _simple_resp([], name="other-pkg"),
+            lambda *_a, **_kw: _fake_raw_resp(b"plain text", content_type="text/plain"),
+        )):
+            seen_calls, seen_sleeps = [0], []
+            with self.assertRaises(self_update.SelfUpdateError, msg=f"case {idx}"):
+                self_update.wait_for_pypi_simple_index("3.3.0", timeout=10.0, max_attempts=4, initial_delay=1.0, opener=lambda *a, _fn=bad_opener, _c=seen_calls, **kw: (_c.__setitem__(0, _c[0] + 1), _fn(*a, **kw))[1], sleep=seen_sleeps.append, monotonic=lambda: 0.0)
+            self.assertEqual((seen_calls[0], seen_sleeps), (1, []), msg=f"case {idx} must not retry")
+        self.assertRaises(ValueError, self_update.wait_for_pypi_simple_index, "3.3.0", max_attempts=0)
+        self.assertRaises(ValueError, self_update.wait_for_pypi_simple_index, "3.3.0", timeout=float("nan"))
+
+    def test_run_self_update_simple_index_propagation_and_installer_retries(self) -> None:
+        pypi_330 = _pypi_opener("3.3.0")
+
+        with TemporaryDirectory() as tmp:
+            pip_exe = Path(tmp) / "venv/bin/python"
+            pip_exe.parent.mkdir(parents=True)
+            pip_info = self_update.InstallInfo("pip", str(pip_exe), "pip")
+
+            no_install = mock.Mock(side_effect=AssertionError("must not run installer before simple-index propagation"))
+            with self.assertRaisesRegex(self_update.SelfUpdateError, "did not propagate code-mower==3.3.0"):
+                self_update.run_self_update(current_version="3.2.0", skip_runner_venv=True, install_info=pip_info, opener=pypi_330, simple_index_opener=lambda *_a, **_kw: _simple_resp([]), simple_index_timeout=1.0, simple_index_max_attempts=2, run=no_install, sleep=lambda _s: None, monotonic=lambda: 0.0)
+            no_install.assert_not_called()
+
+            for err_msg in (
+                "ERROR: No matching distribution found for code-mower==3.3.0\n",
+                "Because code-mower==3.3.0 was not found in the package registry\n",
+                "Because there is no version of code-mower==3.3.0 and you require code-mower==3.3.0\n",
+                "Because only the following versions of code-mower are available: code-mower==3.2.0\n",
+                "package code-mower has no version 3.3.0\n",
+            ):
+                attempts, retry_sleeps = [0], []
+
+                def retry_run(argv, _msg=err_msg, _att=attempts, **_kw):
+                    if "--version" in argv:
+                        return subprocess.CompletedProcess(argv, 0, "code-mower 3.3.0\n", "")
+                    _att[0] += 1
+                    return subprocess.CompletedProcess(argv, 0 if _att[0] >= 3 else 1, "ok\n" if _att[0] >= 3 else "", "" if _att[0] >= 3 else _msg)
+
+                rep = self_update.run_self_update(version="3.3.0", current_version="3.2.0", skip_runner_venv=True, install_info=pip_info, opener=pypi_330, install_retries=2, run=retry_run, sleep=retry_sleeps.append, monotonic=lambda: 0.0)
+                self.assertEqual((rep["ok"], rep["status"], attempts[0], retry_sleeps), (True, "updated", 3, [3.0, 6.0]))
+
+            pic_hits = [0]
+
+            def stale_pic() -> None:
+                pic_hits[0] += 1
+                if pic_hits[0] >= 2:
+                    raise self_update.SelfUpdateError("worker became active during simple-index wait")
+
+            with self.assertRaisesRegex(self_update.SelfUpdateError, "worker became active"):
+                self_update.run_self_update(version="3.3.0", current_version="3.2.0", skip_runner_venv=True, install_info=pip_info, opener=pypi_330, pre_install_check=stale_pic, run=no_install, sleep=lambda _s: None, monotonic=lambda: 0.0)
+            self.assertEqual(pic_hits[0], 2)
+
+            from code_mower import upgrade_fleet
+            fleet_simple_calls = [0]
+            with mock.patch.object(self_update, "_default_pypi_opener", side_effect=lambda req, **kw: (fleet_simple_calls.__setitem__(0, fleet_simple_calls[0] + 1), pypi_330(req, **kw))[1]):
+                fleet_rep = self_update.run_self_update(version="3.3.0", current_version="3.2.0", skip_runner_venv=True, install_info=pip_info, opener=upgrade_fleet._static_pypi_opener("3.3.0"), run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 3.3.0\n" if "--version" in argv else "ok\n", ""), sleep=lambda _s: None, monotonic=lambda: 0.0)
+            self.assertEqual((fleet_rep["ok"], fleet_simple_calls[0]), (True, 1))
+
+            exh_attempts, exh_sleeps = [0], []
+            with self.assertRaises(self_update.SelfUpdateError) as ctx:
+                self_update.run_self_update(version="3.3.0", current_version="3.2.0", skip_runner_venv=True, install_info=pip_info, opener=pypi_330, install_retries=2, run=lambda argv, **_kw: (exh_attempts.__setitem__(0, exh_attempts[0] + 1), subprocess.CompletedProcess(argv, 1, "", "\x1b[31mERROR: No matching distribution found for code-mower==3.3.0 at https://tok:secret@pypi.org/simple/\x1b[0m\n"))[1], sleep=exh_sleeps.append, monotonic=lambda: 0.0)
+            err_text = str(ctx.exception)
+            self.assertEqual((exh_attempts[0], exh_sleeps, "after 3 attempts" in err_text, "\x1b" in err_text, "tok:secret" in err_text, "https://<redacted>@pypi.org/simple/" in err_text), (3, [3.0, 6.0], True, False, False, True))
+
+            for non_retry_msg in (
+                "PermissionError: denied\n",
+                "Collecting code-mower==3.3.0\nERROR: Could not find a version that satisfies the requirement pyyaml>=99 (from code-mower==3.3.0)\nERROR: No matching distribution found for pyyaml>=99\n",
+                "Because code-mower==3.3.0 depends on pyyaml>=99 and pyyaml>=99 was not found in the package registry\n",
+            ):
+                nr_attempts, nr_sleeps = [0], []
+                with self.assertRaises(self_update.SelfUpdateError):
+                    self_update.run_self_update(version="3.3.0", current_version="3.2.0", skip_runner_venv=True, install_info=pip_info, opener=pypi_330, install_retries=2, run=lambda argv, _m=non_retry_msg, _a=nr_attempts, **_kw: (_a.__setitem__(0, _a[0] + 1), subprocess.CompletedProcess(argv, 1, "", _m))[1], sleep=nr_sleeps.append, monotonic=lambda: 0.0)
+                self.assertEqual((nr_attempts[0], nr_sleeps), (1, []), non_retry_msg)
