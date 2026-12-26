@@ -8,10 +8,11 @@ import tempfile
 import unittest
 from contextlib import chdir, redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
-from code_mower import cli, next_steps, package
+from code_mower import cli, doctor, next_steps, package
 from code_mower.provider_registry import REFERENCE_PROVIDERS
 
 
@@ -101,7 +102,18 @@ class NextStepsTests(unittest.TestCase):
                 self.assertEqual(next_steps.main(["--json"]), 0)
             plan = json.loads(output.getvalue())
             self.assertEqual(plan["lanes"], ["claude_audit"])
-            self.assertIn("init code-mower.yml --profile recommended", plan["steps"][0]["command"])
+            self.assertEqual(
+                plan["steps"][0]["command"], "code-mower config plan code-mower.yml"
+            )
+            self.assertEqual(
+                plan["steps"][1]["command"],
+                "code-mower policy validate --config code-mower.yml",
+            )
+            self.assertIn(
+                "code-mower doctor code-mower.yml --profile recommended",
+                plan["steps"][2]["command"],
+            )
+            self.assertNotIn("--easy", plan["steps"][2]["command"])
             self.assertNotIn("needs-codex-audit", json.dumps(plan))
 
     def test_explicit_config_wins_over_current_repository(self) -> None:
@@ -114,7 +126,13 @@ class NextStepsTests(unittest.TestCase):
                 self.assertEqual(next_steps.main(["--config", str(path), "--json"]), 0)
             plan = json.loads(output.getvalue())
             self.assertEqual(plan["lanes"], ["codex", "claude_audit"])
-            self.assertEqual(shlex.split(plan["steps"][0]["command"])[2], str(path))
+            self.assertEqual(shlex.split(plan["steps"][0]["command"]), ["code-mower", "config", "plan", str(path)])
+            self.assertEqual(
+                shlex.split(plan["steps"][1]["command"]),
+                ["code-mower", "policy", "validate", "--config", str(path)],
+            )
+            self.assertEqual(shlex.split(plan["steps"][2]["command"])[2], str(path))
+            self.assertNotIn("--easy", plan["steps"][2]["command"])
 
     def test_invalid_saved_profile_is_reported_without_substituting_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
@@ -131,9 +149,80 @@ class NextStepsTests(unittest.TestCase):
         plan = next_steps.build_next_steps(templates)
         step = plan["steps"][3]
         self.assertEqual(step["id"], "choose-reviewers")
+        for idx in (0, 1, 3):
+            self.assertNotIn("code-mower init", plan["steps"][idx]["command"])
         with redirect_stdout(io.StringIO()):
             self.assertEqual(cli.main(shlex.split(step["command"])[1:]), 0)
         self.assertNotIn("--interactive", step["command"])
+
+    def test_emitted_init_and_doctor_commands_use_current_cli_flags(self) -> None:
+        for profile in ("recommended", "public_oss"):
+            with self.subTest(profile=profile):
+                plan = next_steps.build_next_steps(
+                    self.templates, profile=profile, repo="team/project"
+                )
+                init_plan, init_apply, doctor_step = plan["steps"][:3]
+                for step in (init_plan, init_apply):
+                    for removed in ("--easy", "--profile", "--set-transport"):
+                        self.assertNotIn(removed, step["command"])
+                    self.assertIn("--output-dir .code-mower.generated", step["command"])
+                self.assertNotIn("--easy", doctor_step["command"])
+                with tempfile.TemporaryDirectory() as tmp, chdir(tmp), redirect_stdout(io.StringIO()):
+                    self.assertEqual(cli.main(shlex.split(init_plan["command"])[1:]), 0)
+                    self.assertEqual(cli.main(shlex.split(init_apply["command"])[1:]), 0)
+                    self.assertTrue((Path(tmp) / ".code-mower.generated/.code-mower/policy.yml").is_file())
+        builtin_plan = next_steps.build_next_steps(
+            self.templates, profile="saas_research", repo="team/project"
+        )
+        self.assertIn("--profile saas_research", builtin_plan["steps"][2]["command"])
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_catalog = Path(tmp) / "custom-providers.yml"
+            custom_catalog.write_text(
+                CATALOG.read_text(encoding="utf-8")
+                + "\n  custom_lab_profile:\n    lanes:\n      - gitar\n      - devin_cli\n",
+                encoding="utf-8",
+            )
+            custom_templates = package.load_provider_templates(custom_catalog)
+            custom_plan = next_steps.build_next_steps(
+                custom_templates,
+                profile="custom_lab_profile",
+                repo="team/project",
+                provider_templates_path=str(custom_catalog),
+            )
+            self.assertEqual(
+                shlex.split(custom_plan["steps"][0]["command"]),
+                ["code-mower", "providers", "--provider-templates", str(custom_catalog), "list"],
+            )
+            self.assertEqual(
+                shlex.split(custom_plan["steps"][1]["command"]),
+                ["code-mower", "providers", "--provider-templates", str(custom_catalog), "show", "gitar"],
+            )
+            self.assertIn(f"--provider-templates {shlex.quote(str(custom_catalog))}", custom_plan["steps"][2]["command"])
+            self.assertNotIn("--profile", custom_plan["steps"][2]["command"])
+            self.assertIn("custom_lab_profile", custom_plan["steps"][2]["why"])
+            devin_step = next(s for s in custom_plan["steps"] if s["id"] == "devin-readiness")
+            self.assertIn("--adoption", devin_step["command"])
+            self.assertNotIn("--profile", devin_step["command"])
+            self.assertIn("custom_lab_profile", devin_step["why"])
+            self.assertIn(f"--provider-templates {shlex.quote(str(custom_catalog))}", custom_plan["advanced_command"])
+            self.assertNotIn("code-mower init", custom_plan["steps"][0]["command"])
+            self.assertNotIn("code-mower init", custom_plan["steps"][1]["command"])
+            self.assertNotIn("--easy", custom_plan["steps"][2]["command"])
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(shlex.split(custom_plan["steps"][0]["command"])[1:]), 0)
+                self.assertEqual(cli.main(shlex.split(custom_plan["steps"][1]["command"])[1:]), 0)
+            stub = doctor.DoctorReport("code-mower.yml", str(custom_catalog), None, ())
+            with chdir(tmp), mock.patch.object(doctor, "run_doctor", return_value=stub) as run_mock, redirect_stdout(io.StringIO()):
+                self.assertEqual(doctor.main(shlex.split(custom_plan["steps"][2]["command"])[2:]), 0)
+                self.assertEqual(doctor.main(shlex.split(devin_step["command"])[2:]), 0)
+            self.assertEqual(run_mock.call_args.kwargs["profile"], "recommended")
+            self.assertEqual(str(run_mock.call_args.kwargs["provider_templates_path"]), str(custom_catalog))
+        plan = next_steps.build_next_steps(
+            self.templates, repo="team/project", config_path=str(STARTER)
+        )
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(shlex.split(plan["steps"][0]["command"])[1:]), 0)
+            self.assertEqual(cli.main(shlex.split(plan["steps"][1]["command"])[1:]), 0)
 
 
 if __name__ == "__main__":

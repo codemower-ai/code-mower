@@ -189,4 +189,8 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
                 self.assertEqual(controller.main(ctrl_args, gh_json_runner=lambda _a: [], command_runner=quiet), 1)  # type: ignore[arg-type]
             self.assertIn("error:", loop_err.getvalue())
         src_root = Path(__file__).resolve().parents[1] / "src/code_mower"
-        self.assertTrue(all("init --easy" not in (src_root / rel).read_text(encoding="utf-8") for rel in ("controller.py", "doctor.py", "doctor_checks/adoption.py", "doctor_checks/common.py", "doctor_checks/policy_v2.py", "doctor_checks/provider_review_hygiene.py", "doctor_checks/runner.py", "doctor_checks/self_hosted_runner.py")))
+        self.assertTrue(all("init --easy" not in (src_root / rel).read_text(encoding="utf-8") for rel in ("controller.py", "doctor.py", "migration.py", "next_steps.py", "doctor_checks/adoption.py", "doctor_checks/common.py", "doctor_checks/policy_v2.py", "doctor_checks/provider_review_hygiene.py", "doctor_checks/runner.py", "doctor_checks/self_hosted_runner.py")))
+        for rel in ("next_steps.py", "migration.py"):
+            text = (src_root / rel).read_text(encoding="utf-8")
+            for removed in ("init --easy", "init --profile", "init <config>", "--set-transport", "doctor --easy"):
+                self.assertNotIn(removed, text, f"{rel} should not emit removed CLI hint {removed!r}")

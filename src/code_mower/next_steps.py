@@ -136,6 +136,15 @@ def current_alpha_package_spec(version: str = CODE_MOWER_VERSION) -> str:
     return code_mower_versioning.public_package_spec(version, repo_url=PUBLIC_REPO_URL)
 
 
+def _starter_profiles() -> frozenset[str]:
+    try:
+        starter = load_config(code_mower_package.packaged_starter_config_path())
+    except (OSError, ConfigError):
+        return frozenset()
+    profiles = starter.get("profiles")
+    return frozenset(str(key) for key in profiles) if isinstance(profiles, Mapping) else frozenset()
+
+
 def build_next_steps(
     templates: Mapping[str, Any],
     *,
@@ -145,6 +154,7 @@ def build_next_steps(
     advanced: bool = False,
     config_path: str | None = None,
     config: Mapping[str, Any] | None = None,
+    provider_templates_path: str | None = None,
 ) -> Mapping[str, Any]:
     _validate_repo_and_pr(repo, pr)
     quoted_repo = shlex.quote(repo)
@@ -163,42 +173,115 @@ def build_next_steps(
     ]
     alpha_package_spec = shlex.quote(current_alpha_package_spec())
     quoted_profile = shlex.quote(profile)
+    templates_flag = (
+        f" --provider-templates {shlex.quote(provider_templates_path)}"
+        if provider_templates_path
+        else ""
+    )
+    providers_list_command = f"code-mower providers{templates_flag} list"
+    can_pass_profile = bool(config_path) or profile in _starter_profiles()
+    doctor_why_suffix = ""
     if config_path:
         config_arg = shlex.quote(config_path)
-        init_plan_command = f"code-mower init {config_arg} --profile {quoted_profile} --dry-run"
-        init_apply_command = f"code-mower init {config_arg} --profile {quoted_profile} --apply --output-dir .code-mower.generated"
-        doctor_command = f"code-mower doctor {config_arg} --easy --profile {quoted_profile} --probe-runtime --json"
-    elif profile == DEFAULT_PROFILE:
-        init_plan_command = "code-mower init --easy"
-        init_apply_command = "code-mower init --easy --apply --output-dir .code-mower.generated"
-        doctor_command = f"code-mower doctor --adoption --repo {quoted_repo} --json"
-    else:
-        init_plan_command = f"code-mower init --profile {quoted_profile} --dry-run"
-        init_apply_command = (
-            "code-mower init "
-            f"--profile {quoted_profile} --apply --output-dir .code-mower.generated"
-        )
+        plan_step = {
+            "id": "render-easy-config",
+            "title": "Inspect the saved repository configuration plan",
+            "command": f"code-mower config plan {config_arg}",
+            "why": (
+                "Shows the selected repositories, lanes, and labels from the saved "
+                "configuration without mutating the repository."
+            ),
+        }
+        apply_step = {
+            "id": "write-reviewable-config",
+            "title": "Validate the saved configuration policy",
+            "command": f"code-mower policy validate --config {config_arg}",
+            "why": (
+                "Validates the saved configuration fail-closed without overwriting "
+                "your selected reviewer lanes."
+            ),
+        }
         doctor_command = (
-            f"code-mower doctor --easy --profile {quoted_profile} "
-            "--probe-runtime --json"
+            f"code-mower doctor {config_arg} --profile {quoted_profile}"
+            f"{templates_flag} --probe-runtime --json"
         )
+    else:
+        if set(lanes) == {"codex", "claude_audit"}:
+            init_preset = profile if profile in {"solo", "team", "regulated"} else "team"
+            plan_step = {
+                "id": "render-easy-config",
+                "title": "Render the starter policy plan",
+                "command": (
+                    f"code-mower init --preset {init_preset} "
+                    "--dry-run --output-dir .code-mower.generated"
+                ),
+                "why": (
+                    "Previews the starter .code-mower/policy.yml and docs/SECURITY.md "
+                    "without mutating the repository."
+                ),
+            }
+            apply_step = {
+                "id": "write-reviewable-config",
+                "title": "Write generated setup files to a reviewable directory",
+                "command": (
+                    f"code-mower init --preset {init_preset} "
+                    "--apply --output-dir .code-mower.generated"
+                ),
+                "why": (
+                    "Creates starter files in .code-mower.generated for review before "
+                    "installing them in the repository."
+                ),
+            }
+        else:
+            plan_step = {
+                "id": "render-easy-config",
+                "title": "Inspect available reviewer lanes for this profile",
+                "command": providers_list_command,
+                "why": (
+                    "`code-mower init` only scaffolds starter codex/claude lanes; "
+                    f"review the provider catalog for profile `{profile}` before "
+                    "updating your repository configuration."
+                ),
+            }
+            if lanes:
+                apply_step = {
+                    "id": "write-reviewable-config",
+                    "title": "Inspect the selected lane configuration",
+                    "command": f"code-mower providers{templates_flag} show {shlex.quote(lanes[0])}",
+                    "why": (
+                        "Shows the selected provider template details without creating a "
+                        "conflicting config or overwriting selected reviewer lanes."
+                    ),
+                }
+            else:
+                apply_step = {
+                    "id": "write-reviewable-config",
+                    "title": "Review available provider templates before configuring lanes",
+                    "command": providers_list_command,
+                    "why": (
+                        "No reviewer lanes are currently selected; inspect available "
+                        "providers before creating or updating a repository configuration."
+                    ),
+                }
+        if profile != DEFAULT_PROFILE and can_pass_profile:
+            doctor_command = (
+                f"code-mower doctor --adoption --profile {quoted_profile} "
+                f"--repo {quoted_repo}{templates_flag} --json"
+            )
+        else:
+            doctor_command = (
+                f"code-mower doctor --adoption --repo {quoted_repo}"
+                f"{templates_flag} --json"
+            )
+            if profile != DEFAULT_PROFILE:
+                doctor_why_suffix = (
+                    " Runs against the starter configuration until a repository "
+                    f"config defines profile `{profile}`."
+                )
 
     steps: list[dict[str, Any]] = [
-        {
-            "id": "render-easy-config",
-            "title": "Render the easy-mode starter plan",
-            "command": init_plan_command,
-            "why": (
-                "Shows labels, secrets, workflows, and smoke tests without mutating "
-                "the repository."
-            ),
-        },
-        {
-            "id": "write-reviewable-config",
-            "title": "Write generated setup files to a reviewable directory",
-            "command": init_apply_command,
-            "why": "Creates files the user can inspect before installing workflows.",
-        },
+        plan_step,
+        apply_step,
         {
             "id": "doctor-easy",
             "title": "Verify first-run readiness",
@@ -207,6 +290,7 @@ def build_next_steps(
                 "Checks GitHub auth, Python, provider catalog coverage, CLI "
                 "availability, token env, optional cloud-token setup, Actions "
                 "cost traps, and harmless runtime probes."
+                + doctor_why_suffix
             ),
         },
         {
@@ -249,7 +333,7 @@ def build_next_steps(
         steps[3] = {
             "id": "choose-reviewers",
             "title": "Inspect available independent reviewers",
-            "command": "code-mower providers list",
+            "command": providers_list_command,
             "why": "This selection has no configured reviewer lanes. Select reviewers or establish a manual independent review process before merging.",
         }
 
@@ -264,11 +348,19 @@ def build_next_steps(
     ]
     if devin_lanes:
         devin_command = "code-mower doctor"
+        devin_why_suffix = ""
         if config_path:
             devin_command += f" {shlex.quote(config_path)}"
-        devin_command += (
-            f" --profile {quoted_profile} --devin --repo {quoted_repo} --json"
-        )
+        elif provider_templates_path:
+            devin_command += " --adoption"
+        if config_path or not provider_templates_path or can_pass_profile:
+            devin_command += f" --profile {quoted_profile}"
+        else:
+            devin_why_suffix = (
+                f" Profile-specific Devin checks for `{profile}` require a "
+                "saved repository config defining that profile."
+            )
+        devin_command += f"{templates_flag} --devin --repo {quoted_repo} --json"
         steps.append(
             {
                 "id": "devin-readiness",
@@ -280,6 +372,7 @@ def build_next_steps(
                     "exact repository acknowledgement, which create/view/manage "
                     "permissions the owner must grant, and which capabilities are "
                     "unavailable. Identities and credential values are never reported."
+                    + devin_why_suffix
                 ),
                 "lanes": devin_lanes,
             }
@@ -305,7 +398,7 @@ def build_next_steps(
         "advanced_command": (
             f"code-mower next-steps --profile {quoted_profile} --repo {quoted_repo} "
             f"--pr {pr} --advanced"
-            + (f" --config {shlex.quote(config_path)}" if config_path else "")
+            + (f" --config {shlex.quote(config_path)}" if config_path else templates_flag)
         ),
         "steps": steps,
     }
@@ -581,6 +674,7 @@ def main(argv: list[str] | None = None) -> int:
             advanced=args.advanced,
             config_path=config_path,
             config=config,
+            provider_templates_path=args.provider_templates,
         )
     except ConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)
