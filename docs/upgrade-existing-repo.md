@@ -338,21 +338,25 @@ Pick exactly one posture; the two authentications are not interchangeable.
 
 | Posture | Selection | Authentication | Next action when not ready |
 |---|---|---|---|
-| Local CLI | `code-mower init code-mower.yml --profile recommended --set-transport devin=devin_cli --dry-run`, then the same command with `--apply --output-dir .code-mower.generated` (replace the path and profile with the ones you inspect) | the ambient Devin Desktop/CLI login on this machine | install `devin` on PATH (or set `CODE_MOWER_DEVIN_CLI_COMMAND`), then run `devin auth login` in a trusted environment |
-| Hosted API | `code-mower init code-mower.yml --profile recommended --set-transport devin=devin_api_v3 --dry-run`, then the same command with `--apply --output-dir .code-mower.generated` (replace the path and profile with the ones you inspect) | dedicated service-user credentials plus exact repository scope | set `DEVIN_API_KEY` and `org-*` `DEVIN_ORG_ID`, and add the exact `OWNER/REPO` to `CODE_MOWER_DEVIN_REPOSITORIES` |
+| Local CLI | Select canonical lane `devin_cli` in legacy `code-mower.yml` profiles (replacing `devin` rather than repurposing `lanes.devin`), set `session_defaults.transports.devin: devin_cli`, and update any Devin alias in `session_defaults.participants` to `devin-cli` | the ambient Devin Desktop/CLI login on this machine | install `devin` on PATH (or set `CODE_MOWER_DEVIN_CLI_COMMAND`), then run `devin auth login` in a trusted environment |
+| Hosted API | Select canonical lane `devin` in legacy `code-mower.yml` profiles (replacing `devin_cli` rather than repurposing `lanes.devin_cli`), set `session_defaults.transports.devin: devin_api_v3`, and update any Devin alias in `session_defaults.participants` to `devin-api-v3` | dedicated service-user credentials plus exact repository scope | set `DEVIN_API_KEY` and `org-*` `DEVIN_ORG_ID`, and add the exact `OWNER/REPO` to `CODE_MOWER_DEVIN_REPOSITORIES` |
 | Unavailable | keep the default pair | none | report the unavailable capability and hand the work to a selected participant instead of substituting another product |
 
-`--set-transport` replaces only Devin's transport, its own profile lanes, and its
-own participant alias: every other participant and profile lane stays exactly as
-configured. The saved selection in `session_defaults` is repository-wide, so the
-switch retargets the Devin lane of every profile that selects Devin rather than
-leaving another profile whose declared lane the saved selection contradicts;
-profiles that do not select Devin are untouched. `--dry-run` previews it and `--apply` stages a generated tree under
-`--output-dir`; neither rewrites the configuration you passed. Review the
-generated configuration and support files, install them through your normal setup
+In v3, `code-mower init` initializes zero-workflow `.code-mower/policy.yml` only
+and no longer accepts legacy `--profile` or `--set-transport` flags. For
+repositories retaining a legacy `code-mower.yml` with canonical Devin lanes, keep
+canonical lane identities separate (`lanes.devin_cli` is always local
+`provider: devin_cli` / `transport: devin_cli` / `driver: local_cli`;
+`lanes.devin` is always hosted `provider: devin` / `transport: devin_api_v3` /
+`driver: hosted_bridge` — repurposing a canonical lane ID to the opposite
+transport fails validation). Switch each affected profile's `lanes:` entry
+between `devin_cli` and `devin`, align `session_defaults.transports.devin` and
+any Devin participant alias (`devin-cli` vs `devin-api-v3`) across every profile
+that selects Devin, leave unrelated participants and lanes unchanged, validate
+with `code-mower config validate code-mower.yml`, review the diff in a normal
 PR, and only then rerun `code-mower doctor <config> --profile <name> --devin` —
-until the generated configuration is installed, the active posture is still the
-old one.
+until the updated configuration is merged, the active posture is still the old
+one.
 
 A profile whose Devin lanes are custom-named is retargeted by editing those lanes
 yourself: set `product: devin`, `provider: devin_cli` (hosted: `provider: devin`),
@@ -390,10 +394,13 @@ To adopt it in a new or existing repo:
 1. Install the `devin` CLI on the runner's `PATH` (or set
    `CODE_MOWER_DEVIN_CLI_COMMAND` to an absolute path) and authenticate it
    ahead of time; the lane runner never handles interactive login.
-2. Add `devin` to the `--builders` list passed to `code-mower init` (for
-   example `--builders codex,claude,devin`). This generates
-   `docs/lanes/devin.md`, adds `devin` to the Mac lane runner script and
-   workflow, and adds `builder:devin` / `dispatched:devin` labels.
+2. Add `devin` to your repository's self-hosted Mac lane runner configuration
+   and workflow, provision the `builder:devin` and `dispatched:devin` labels,
+   and maintain any repo-specific runbook notes (for example in
+   `docs/lanes/devin.md`). In v3, `code-mower init` emits zero-workflow
+   `.code-mower/policy.yml` only and no longer accepts `--builders` (use
+   `code-mower migration setup-drift --repo-path . --builders codex,claude,devin`
+   when inspecting legacy runner drift).
 3. Optionally set `CODE_MOWER_DEVIN_CLI_MODEL` (or `DEVIN_CLI_MODEL`/
    `DEVIN_MODEL`) to record which model Devin CLI is running, and
    `LANE_DEVIN_EXTRA_FLAGS` for owner-approved extra CLI flags. The runner

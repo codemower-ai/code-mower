@@ -12,7 +12,7 @@ The first invite cohort should prove that a new user can get value without
 knowing the history of the reference repos:
 
 1. install the pinned stable Code Mower release;
-2. run `init --easy` and the repository-targeted adoption doctor preset;
+2. run `code-mower init --preset team --apply` and the repository-targeted adoption doctor preset;
 3. generate the starter calibration/value report;
 4. optionally connect a CodeMower.com team token; and
 5. upload sanitized metadata after reviewing the local bundle.
@@ -40,8 +40,8 @@ Want to try Code Mower for 10 minutes?
 It is an OSS local-first tool for setting up AI peer-programmer/reviewer lanes
 on your real codebase, with optional privacy-first cloud reporting.
 
-Start here (v2.3.0):
-https://github.com/codemower-ai/code-mower/blob/v2.3.0/docs/try-in-10-minutes.md
+Start here (v3.3.0):
+https://github.com/codemower-ai/code-mower/blob/v3.3.0/docs/try-in-10-minutes.md
 
 Cloud sharing is optional. The default bundle excludes source code, raw diffs,
 model transcripts, raw stdout/stderr, auth output, and secrets.

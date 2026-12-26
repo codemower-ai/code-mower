@@ -2326,17 +2326,17 @@ git config user.email code-mower-scratch@example.com
 git config user.name "Code Mower Scratch"
 printf '# Toy Repo\n' > README.md
 git add README.md && git commit -m 'Initial commit'
-/tmp/code-mower-pypi-smoke/bin/code-mower init --easy --apply --output-dir .code-mower.generated
-bash .code-mower.generated/smoke-tests.sh
-/tmp/code-mower-pypi-smoke/bin/code-mower doctor --preflight --json
+/tmp/code-mower-pypi-smoke/bin/code-mower init --preset team --apply --output-dir .code-mower.generated
+/tmp/code-mower-pypi-smoke/bin/code-mower smoke
+/tmp/code-mower-pypi-smoke/bin/code-mower doctor --config .code-mower.generated/.code-mower/policy.yml --adoption --json
 /tmp/code-mower-pypi-smoke/bin/code-mower cloud dogfood --repo-slug example/toy-repo --endpoint http://localhost:3000/api/ingest --json
 ```
 
 Promotion criteria:
 
 - `code-mower --version` reports the intended version.
-- The generated smoke tests pass.
-- `doctor --preflight` has no failures.
+- `code-mower smoke` passes.
+- `code-mower doctor --adoption` has no failures.
 - `cloud dogfood` stays dry-run by default and does not require a production
   token against a local endpoint.
 - Public docs still describe privacy boundaries and do not imply cloud upload is
@@ -2360,8 +2360,9 @@ after each release verifies that:
 - TestPyPI install has passed.
 - Production PyPI trusted publishing has passed.
 - `pipx install code-mower` has been tested in a clean shell.
-- A fresh toy repo completes `init --easy`, generated smoke tests,
-  `doctor --preflight`, a starter value report, and cloud dogfood dry run.
+- A fresh toy repo completes `code-mower init --preset team --apply`,
+  `code-mower smoke`, `code-mower doctor --adoption`, a starter value report,
+  and cloud dogfood dry run.
 
 The pinned command remains the canonical copy-paste path even after those
 checks pass; bump it with every release.

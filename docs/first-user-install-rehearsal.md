@@ -27,8 +27,7 @@ The rehearsal verifies:
 - package installation into a clean virtual environment;
 - `code-mower --version`;
 - first-user-focused `code-mower --help` output;
-- `code-mower init --easy --apply`;
-- generated smoke tests;
+- `code-mower init --apply --output-dir .code-mower.generated`;
 - `code-mower doctor --easy`;
 - recommended next-step output;
 - standalone wrapper behavior;
