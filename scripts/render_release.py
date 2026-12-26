@@ -29,6 +29,12 @@ _TOKEN_START = r"(?<![A-Za-z0-9.-])(?<![A-Za-z0-9]_)"
 _CLI_VAL = r"""(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s`'"|;&()-][^\s`'"|;&()]*)"""
 _CLI_FLAG_TOKENS = rf"(?:[ \t]+--[a-z][a-z0-9-]*(?:={_CLI_VAL}|[ \t]+{_CLI_VAL})?)*?"
 _GITHUB_TAG_URL = rf"https?://github\.com/codemower-ai/code-mower/(?:blob|releases/tag)/v{_PEP440_VER}(?:/|{_VER_END})"
+_CO_TAG_RE = re.compile(rf"(?<![A-Za-z0-9./:@=<>!~-])(?<![A-Za-z0-9]_)v({_PEP440_VER}){_VER_END}")
+_BLOCK_BREAK_RE = re.compile(r"^[ \t]*(?:[-*+][ \t]+|\d+\.[ \t]+|#+[ \t]+)")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])(?=[ \t\r\n]+|\Z)")
+_NON_TAG_LINK_RE = re.compile(
+    r"\[[^\[\]]*\]\((?!https?://github\.com/codemower-ai/code-mower/(?:blob|releases/tag)/v)[^)]*\)"
+)
 _PIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("package-spec", re.compile(rf"(?i){_TOKEN_START}code[-_.]+mower(?:\s*\[[A-Za-z0-9._,\s-]+\])?\s*==\s*v?({_PEP440_VER}){_VER_END}")),
     ("git-pin", re.compile(rf"(?i){_TOKEN_START}codemower-ai/code-mower(?:\.git)?@v({_PEP440_VER}){_VER_END}")),
@@ -36,7 +42,6 @@ _PIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("github-tag-link-label", re.compile(rf"\[[^\[\]\n]*?{_TOKEN_START}v({_PEP440_VER}){_VER_END}[^\[\]\n]*\]\({_GITHUB_TAG_URL}")),
     ("cli-version-flag", re.compile(rf"{_TOKEN_START}code-mower[ \t]+(?:self-update|upgrade){_CLI_FLAG_TOKENS}[ \t]+--(?:version(?:[ \t]+|=)[\"']?v?|pin(?:[ \t]+|=)[\"']?v)({_PEP440_VER}){_VER_END}")),
     ("cli-version-output", re.compile(rf"`code-mower[ \t]+({_PEP440_VER})`")),
-    ("source-identity", re.compile(rf"This source defines Code Mower `?v({_PEP440_VER})`?{_VER_END}")),
     ("release-identity-tag", re.compile(rf"{_TOKEN_START}release_identity\.py[ \t]+--tag(?:[ \t]+|=)v({_PEP440_VER}){_VER_END}")),
     ("release-version-env", re.compile(rf'(?<![A-Za-z0-9_])RELEASE_VERSION="\$\{{RELEASE_VERSION:-({_PEP440_VER})\}}"')),
 )
@@ -163,53 +168,41 @@ def _load_canonical_doc_paths(repo_root: Path) -> set[str] | None:
 
 
 def _iter_active_doc_paths(repo_root: Path) -> list[Path]:
-    root_resolved = repo_root.expanduser().resolve()
-    canonical = _load_canonical_doc_paths(root_resolved)
+    root = repo_root.expanduser().resolve()
+    canonical = _load_canonical_doc_paths(root)
     candidates: list[Path] = []
     seen: set[Path] = set()
-
-    readme = _resolve_repo_path(root_resolved, Path("README.md"))
-    if readme.is_file():
+    if (readme := _resolve_repo_path(root, Path("README.md"))).is_file():
         candidates.append(readme)
         seen.add(readme)
-
     if canonical is not None:
         for rel_str in sorted(canonical):
-            if _EXCLUDED_DOC_RE.search(rel_str):
-                continue
-            path = _resolve_repo_path(root_resolved, Path(rel_str))
-            if path.is_file() and path not in seen:
-                candidates.append(path)
-                seen.add(path)
+            if not _EXCLUDED_DOC_RE.search(rel_str):
+                path = _resolve_repo_path(root, Path(rel_str))
+                if path.is_file() and path not in seen:
+                    candidates.append(path)
+                    seen.add(path)
         return candidates
-
-    docs_dir = _resolve_repo_path(root_resolved, Path("docs"))
-    if not docs_dir.is_dir():
+    if not (docs_dir := _resolve_repo_path(root, Path("docs"))).is_dir():
         return candidates
     discovered: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(docs_dir, followlinks=False):
-        dirnames.sort()
-        kept_dirs: list[str] = []
-        for dirname in dirnames:
-            child = Path(dirpath) / dirname
-            rel_dir = child.relative_to(root_resolved).as_posix() + "/"
-            if _EXCLUDED_DOC_RE.search(rel_dir):
-                continue
-            _resolve_repo_path(root_resolved, child.relative_to(root_resolved))
-            kept_dirs.append(dirname)
-        dirnames[:] = kept_dirs
+        dirnames[:] = [
+            d for d in sorted(dirnames)
+            if not _EXCLUDED_DOC_RE.search((Path(dirpath) / d).relative_to(root).as_posix() + "/")
+            and _resolve_repo_path(root, (Path(dirpath) / d).relative_to(root))
+        ]
         for filename in sorted(filenames):
             if not filename.endswith(".md"):
                 continue
-            child = Path(dirpath) / filename
-            rel_path = child.relative_to(root_resolved)
+            rel_path = (Path(dirpath) / filename).relative_to(root)
             if _EXCLUDED_DOC_RE.search(rel_path.as_posix()):
                 continue
-            safe = _resolve_repo_path(root_resolved, rel_path)
+            safe = _resolve_repo_path(root, rel_path)
             if safe.is_file() and safe not in seen:
                 discovered.append(safe)
                 seen.add(safe)
-    candidates.extend(sorted(discovered, key=lambda p: p.relative_to(root_resolved).as_posix()))
+    candidates.extend(sorted(discovered, key=lambda p: p.relative_to(root).as_posix()))
     return candidates
 
 
@@ -222,10 +215,52 @@ def _replace_match_version(match: re.Match[str], current_version: str) -> str:
     return f"{matched[:rel_start]}{current_version}{matched[rel_end:]}"
 
 
+def _sync_block_colocated_tags(
+    orig_block: list[str], out_block: list[str], current_version: str
+) -> list[str]:
+    orig_sents = _SENTENCE_SPLIT_RE.split("".join(orig_block))
+    out_sents = _SENTENCE_SPLIT_RE.split("".join(out_block))
+    if len(orig_sents) != len(out_sents):
+        return out_block
+    synced: list[str] = []
+    for orig_sent, out_sent in zip(orig_sents, out_sents, strict=True):
+        stale = {m.group(1) for _, rx in _PIN_PATTERNS for m in rx.finditer(orig_sent) if m.group(1) != current_version}
+        if not stale:
+            synced.append(out_sent)
+            continue
+        masked = [m.span() for m in _NON_TAG_LINK_RE.finditer(out_sent)]
+        synced.append(_CO_TAG_RE.sub(
+            lambda m, stale=stale, masked=masked: (
+                _replace_match_version(m, current_version)
+                if m.group(1) in stale and not any(a <= m.start() and m.end() <= b for a, b in masked)
+                else m.group(0)
+            ),
+            out_sent,
+        ))
+    return "".join(synced).splitlines(keepends=True)
+
+
 def _scan_and_rewrite_doc(text: str, rel: str, current_version: str) -> tuple[str, list[str]]:
     findings: list[str] = []
     out_lines: list[str] = []
+    block_orig: list[str] = []
+    block_out: list[str] = []
+    block_has_stale = False
     in_hist = False
+    in_fence = False
+
+    def _flush_block() -> None:
+        nonlocal block_has_stale
+        if block_out:
+            out_lines.extend(
+                _sync_block_colocated_tags(block_orig, block_out, current_version)
+                if block_has_stale
+                else block_out
+            )
+            block_orig.clear()
+            block_out.clear()
+            block_has_stale = False
+
     for lineno, raw_line in enumerate(text.splitlines(keepends=True), 1):
         line = raw_line.rstrip("\r\n")
         eol = raw_line[len(line):]
@@ -236,26 +271,45 @@ def _scan_and_rewrite_doc(text: str, rel: str, current_version: str) -> tuple[st
                 raise ValueError(
                     f"{rel}:{lineno}: {'nested' if want else 'unmatched'} {stripped} marker"
                 )
+            _flush_block()
             in_hist = want
             out_lines.append(raw_line)
             continue
         if in_hist:
             out_lines.append(raw_line)
             continue
+        if stripped.startswith("```"):
+            _flush_block()
+            in_fence = not in_fence
+            out_lines.append(raw_line)
+            continue
         updated = line
+        line_stale = False
         for kind, rx in _PIN_PATTERNS:
             def _sub(match: re.Match[str], kind: str = kind, lineno: int = lineno) -> str:
+                nonlocal line_stale
                 found = match.group(1)
                 if found == current_version:
                     return match.group(0)
+                line_stale = True
                 findings.append(
                     f"{rel}:{lineno}: stale {kind} {found!r} (expected {current_version!r})"
                 )
                 return _replace_match_version(match, current_version)
             updated = rx.sub(_sub, updated)
-        out_lines.append(updated + eol)
+        rendered_line = updated + eol
+        if in_fence or not stripped:
+            _flush_block()
+            out_lines.append(rendered_line)
+            continue
+        if _BLOCK_BREAK_RE.match(line):
+            _flush_block()
+        block_orig.append(raw_line)
+        block_out.append(rendered_line)
+        block_has_stale = block_has_stale or line_stale
     if in_hist:
         raise ValueError(f"{rel}: unclosed {HIST_START} marker")
+    _flush_block()
     return "".join(out_lines), findings
 
 

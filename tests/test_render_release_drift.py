@@ -51,7 +51,11 @@ class RenderReleaseActiveDocDriftTests(unittest.TestCase):
             "pipx install 'code-mower[coworker]==3.2.0'\n"
             "alt: `Code.Mower  [dev, coworker] == v3.2.0`, `code_mower==3.2.0.post1`, `code-mower==3.2.0+local`, `code-mower==3.2.*`\n"
             "emph: _code-mower==3.2.0_, __code-mower==3.2.0__, *code-mower==3.2.0*, **code-mower==3.2.0**, foo_code-mower==3.2.0, code-mower==3.2.0_custom\n"
-            "tag: [v3.2.0 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v3.2.0)\n"
+            "- The v3.2.0 source defines package-index entrypoint `code-mower==3.2.0`\n"
+            "  (GitHub tag `v3.2.0`).\n"
+            "Upgrading from v3.1.0 to v3.2.0 uses `code-mower==3.2.0` with `other-dep==v3.2.0` (see [v3.2.0 notes](v320-qualification.md)).\n"
+            "Confirm `v3.2.0` is published before using the\n"
+            "[v3.2.0 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v3.2.0).\n"
             "`code-mower --version` must print `code-mower 3.2.0`.\n"
             "python3.12 --version\ncode-mower --version\n",
             encoding="utf-8",
@@ -83,40 +87,30 @@ class RenderReleaseActiveDocDriftTests(unittest.TestCase):
         (repo / "docs/release-history.md").write_text("Historic `code-mower==3.1.0`.\n", encoding="utf-8")
         (repo / "docs/supporting.md").write_text("Supporting `code-mower==3.1.0`.\n", encoding="utf-8")
         (repo / "docs/docs-manifest.yml").write_text(
-            yaml.safe_dump(
-                {
-                    "documents": [
-                        {"path": "docs/install.md", "status": "canonical"},
-                        {"path": "docs/pypi-release.md", "status": "canonical"},
-                        {"path": "docs/upgrade-existing-repo.md", "status": "canonical"},
-                        {"path": "docs/release-history.md", "status": "canonical"},
-                        {"path": "docs/supporting.md", "status": "supporting"},
-                    ]
-                }
-            ),
+            yaml.safe_dump({
+                "documents": [
+                    {"path": "docs/install.md", "status": "canonical"},
+                    {"path": "docs/pypi-release.md", "status": "canonical"},
+                    {"path": "docs/upgrade-existing-repo.md", "status": "canonical"},
+                    {"path": "docs/release-history.md", "status": "canonical"},
+                    {"path": "docs/supporting.md", "status": "supporting"},
+                ]
+            }),
             encoding="utf-8",
         )
         render_release.render(repo, check=False)
         self.assertEqual(render_release.render(repo, check=True), [])
 
-        # Bump release.yml + pyproject.toml from 3.2.0 -> 3.3.0
         for rel in ("docs/v330-release-notes.md", "docs/v330-qualification.md", "docs/v330-release-runbook.md"):
             (repo / rel).write_text("synthetic\n", encoding="utf-8")
         (repo / "pyproject.toml").write_text('[project]\nname = "code-mower"\nversion = "3.3.0"\n', encoding="utf-8")
         manifest = yaml.safe_load((repo / release_metadata.MANIFEST_PATH).read_text(encoding="utf-8"))
         manifest.update(
-            {
-                "version": "3.3.0",
-                "previous_version": "3.2.0",
-                "tag": "v3.3.0",
-                "package_spec": "code-mower==3.3.0",
-                "documents": {
-                    **manifest["documents"],
-                    "notes": "docs/v330-release-notes.md",
-                    "qualification": "docs/v330-qualification.md",
-                    "runbook": "docs/v330-release-runbook.md",
-                },
-            }
+            version="3.3.0",
+            previous_version="3.2.0",
+            tag="v3.3.0",
+            package_spec="code-mower==3.3.0",
+            documents={**manifest["documents"], "notes": "docs/v330-release-notes.md", "qualification": "docs/v330-qualification.md", "runbook": "docs/v330-release-runbook.md"},
         )
         (repo / release_metadata.MANIFEST_PATH).write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
 
@@ -144,7 +138,9 @@ class RenderReleaseActiveDocDriftTests(unittest.TestCase):
             "`code-mower==3.3.0`",
             "`code-mower==3.2.*`",
             "emph: _code-mower==3.3.0_, __code-mower==3.3.0__, *code-mower==3.3.0*, **code-mower==3.3.0**, foo_code-mower==3.2.0, code-mower==3.2.0_custom",
-            "[v3.3.0 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v3.3.0)",
+            "- The v3.3.0 source defines package-index entrypoint `code-mower==3.3.0`\n  (GitHub tag `v3.3.0`).",
+            "Upgrading from v3.1.0 to v3.3.0 uses `code-mower==3.3.0` with `other-dep==v3.2.0` (see [v3.2.0 notes](v320-qualification.md)).",
+            "Confirm `v3.3.0` is published before using the\n[v3.3.0 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v3.3.0).",
             "`code-mower --version` must print `code-mower 3.3.0`.",
             "python3.12 --version",
         ):
@@ -210,23 +206,22 @@ class RenderReleaseActiveDocDriftTests(unittest.TestCase):
         (repo / "docs/guide.md").write_text("Install `code-mower==3.2.0`.\n", encoding="utf-8")
         render_release.render(repo, check=False)
 
-        # Symlinked doc, symlinked manifest, and symlinked README all fail closed
+        # Symlinked doc, manifest, README, and release.yml all fail closed
         outside = Path(tempfile.mkdtemp())
         self.addCleanup(lambda: (outside / "target.md").unlink(missing_ok=True) or outside.rmdir())
         target = outside / "target.md"
         target.write_text("Install `code-mower==3.1.0`.\n", encoding="utf-8")
-
-        link_doc = repo / "docs/linked.md"
-        link_doc.symlink_to(target)
-        with self.assertRaisesRegex(ValueError, "refusing symlinked path"):
-            render_release.sync_active_doc_version_pins(repo, "3.2.0", check=False)
-        link_doc.unlink()
-
-        manifest_link = repo / "docs/docs-manifest.yml"
-        manifest_link.symlink_to(target)
-        with self.assertRaisesRegex(ValueError, "refusing symlinked path"):
-            render_release.render(repo, check=True)
-        manifest_link.unlink()
+        for rel, check_flag in (("docs/linked.md", False), ("docs/docs-manifest.yml", True), ("README.md", False), ("release.yml", True)):
+            p = repo / rel
+            backup = p.read_text(encoding="utf-8") if p.exists() else None
+            if backup is not None:
+                p.unlink()
+            p.symlink_to(target)
+            with self.assertRaisesRegex(ValueError, "refusing symlinked path"):
+                render_release.render(repo, check=check_flag)
+            p.unlink()
+            if backup is not None:
+                p.write_text(backup, encoding="utf-8")
 
         # Non-docs or non-Markdown canonical manifest entries fail closed without writing
         (repo / "src").mkdir(exist_ok=True)
@@ -240,20 +235,4 @@ class RenderReleaseActiveDocDriftTests(unittest.TestCase):
                 render_release.render(repo, check=False)
         self.assertIn("3.1.0", (repo / "src/config.py").read_text(encoding="utf-8"))
         (repo / "docs/docs-manifest.yml").unlink()
-
-        readme_backup = (repo / "README.md").read_text(encoding="utf-8")
-        (repo / "README.md").unlink()
-        (repo / "README.md").symlink_to(target)
-        with self.assertRaisesRegex(ValueError, "refusing symlinked path"):
-            render_release.render(repo, check=False)
-        (repo / "README.md").unlink()
-        (repo / "README.md").write_text(readme_backup, encoding="utf-8")
-
-        release_backup = (repo / "release.yml").read_text(encoding="utf-8")
-        (repo / "release.yml").unlink()
-        (repo / "release.yml").symlink_to(target)
-        with self.assertRaisesRegex(ValueError, "refusing symlinked path"):
-            render_release.render(repo, check=True)
-        (repo / "release.yml").unlink()
-        (repo / "release.yml").write_text(release_backup, encoding="utf-8")
         self.assertEqual(render_release.render(repo, check=True), [])
