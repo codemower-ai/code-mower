@@ -263,6 +263,23 @@ class FleetHeartbeatTests(unittest.TestCase):
             mig_dr = fleet_heartbeat.run_fleet_heartbeat(state_file=mig_state, dry_run=True, fleet_doctor_fn=broad_ok, runners_smoke_fn=ok_smoke, now_fn=lambda: T0 + timedelta(hours=1), env=base_env)
             self.assertEqual((mig_dr["transition"], mig_dr["should_notify"]), ("steady_ok", False))
 
+    def test_heartbeat_forwards_skip_smoke_and_isolates_worker_host_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state, cfg_a, cfg_b, cfg_loc, cfg_none = (Path(tmp) / n for n in ("hb.json", "a.json", "b.json", "loc.json", "none.json"))
+            cfg_a.write_text(json.dumps({"repos": ["owner/repo"], "worker_host": "worker-a.local"}), encoding="utf-8")
+            cfg_b.write_text(json.dumps({"repos": ["owner/repo"], "worker_host": "worker-b.local"}), encoding="utf-8")
+            cfg_loc.write_text(json.dumps({"repos": ["owner/repo"], "worker_host": "local"}), encoding="utf-8")
+            cfg_none.write_text(json.dumps({"repos": ["owner/repo"]}), encoding="utf-8")
+            seen_skip: list[bool] = []
+            fail_a = lambda **kw: (seen_skip.append(bool(kw.get("skip_smoke"))), _doc(DoctorCheck("fleet.worker_online", STATUS_FAIL, "down")))[1]  # noqa: E731
+            ok_b = lambda **kw: (seen_skip.append(bool(kw.get("skip_smoke"))), _doc(DoctorCheck("fleet.worker_online", STATUS_PASS, "ok")))[1]  # noqa: E731
+            r1 = fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_config=cfg_a, skip_smoke=True, fleet_doctor_fn=fail_a, now_fn=lambda: T0, env={})
+            r2 = fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_config=cfg_b, skip_smoke=True, fleet_doctor_fn=ok_b, now_fn=lambda: T0 + timedelta(hours=1), env={})
+            r3 = fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_config=cfg_a, skip_smoke=False, fleet_doctor_fn=ok_b, runners_smoke_fn=lambda **_k: self.fail("worker-only config must not run legacy local runner smoke"), now_fn=lambda: T0 + timedelta(hours=2), env={"CODE_MOWER_FLEET_WORKER_HOST": "worker-c.local"})
+            r4 = fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_config=cfg_loc, skip_smoke=True, fleet_doctor_fn=fail_a, now_fn=lambda: T0 + timedelta(hours=3), env={})
+            r5 = fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_config=cfg_none, skip_smoke=True, fleet_doctor_fn=ok_b, now_fn=lambda: T0 + timedelta(hours=4), env={})
+            self.assertEqual((seen_skip, r1["transition"], r2["transition"], r2["should_notify"], r3["transition"], r4["transition"], r5["transition"], r5["should_notify"]), ([True, True, False, True, True], "degraded", "initial_ok", False, "initial_ok", "degraded", "initial_ok", False))
+
 
 if __name__ == "__main__":
     unittest.main()

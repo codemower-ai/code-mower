@@ -445,7 +445,11 @@ def _discover_local_runners(*, home: Path | None, runners_dir: Path | None, syst
     by_dir, sc_plists, plist_errors = {}, [], []
     if (scan_dir := runners_dir if runners_dir is not None else (home / DEFAULT_RUNNERS_DIR if home else None)) is not None:
         try:
-            children = sorted(scan_dir.iterdir()) if scan_dir.is_dir() else []
+            children = sorted(scan_dir.iterdir())
+        except FileNotFoundError as exc:
+            if scan_dir.is_symlink():
+                raise RunnerError(f"cannot inspect runners directory {scan_dir}: broken symlink") from exc
+            children = []
         except OSError as exc:
             raise RunnerError(f"cannot inspect runners directory {scan_dir}: {exc}") from exc
         for child in children:
@@ -469,7 +473,11 @@ def _discover_local_runners(*, home: Path | None, runners_dir: Path | None, syst
     if home is not None:
         launch_agents = home / "Library/LaunchAgents"
         try:
-            plists = sorted(launch_agents.glob("actions.runner.*.plist")) if launch_agents.is_dir() else []
+            plists = sorted(launch_agents / n for n in os.listdir(launch_agents) if n.startswith("actions.runner.") and n.endswith(".plist"))
+        except FileNotFoundError as exc:
+            if launch_agents.is_symlink():
+                raise RunnerError(f"cannot inspect LaunchAgents directory {launch_agents}: broken symlink") from exc
+            plists = []
         except OSError as exc:
             raise RunnerError(f"cannot inspect LaunchAgents directory {launch_agents}: {exc}") from exc
         for p in plists:
@@ -481,6 +489,8 @@ def _discover_local_runners(*, home: Path | None, runners_dir: Path | None, syst
                 sc_plists.append(str(p)) if (has_sc := pl.get("SessionCreate") is True) else None
                 if wd := (pl["WorkingDirectory"] if isinstance(pl.get("WorkingDirectory"), str) and pl["WorkingDirectory"].strip() else (str(Path(pl["ProgramArguments"][0]).parent) if isinstance(pl.get("ProgramArguments"), list) and pl["ProgramArguments"] and isinstance(pl["ProgramArguments"][0], str) else "")):
                     _merge(wd, "launchd", str(pl.get("Label") or p.stem), has_sc, plist_path=str(p))
+                else:
+                    plist_errors.append(f"LaunchAgent plist {p.name} is missing WorkingDirectory/ProgramArguments")
     sd_dirs: list[Path] = []
     if systemd_dir is not None:
         sd_dirs.append(systemd_dir)
@@ -495,21 +505,36 @@ def _discover_local_runners(*, home: Path | None, runners_dir: Path | None, syst
     allowed_users = {u for u in (cur_user, str(cur_uid) if cur_uid is not None else "") if u}
     for sd_dir in sd_dirs:
         try:
-            units = sorted(sd_dir.glob("actions.runner.*.service")) if sd_dir.is_dir() else []
+            units = sorted(sd_dir / n for n in os.listdir(sd_dir) if n.startswith("actions.runner.") and n.endswith(".service"))
+        except FileNotFoundError as exc:
+            if sd_dir.is_symlink():
+                if sd_dir == sys_sd:
+                    plist_errors.append(f"cannot inspect systemd directory {sd_dir}: broken symlink")
+                    continue
+                raise RunnerError(f"cannot inspect systemd directory {sd_dir}: broken symlink") from exc
+            units = []
         except OSError as exc:
             if sd_dir == sys_sd:
+                plist_errors.append(f"cannot inspect systemd directory {sd_dir}: {exc.__class__.__name__}")
                 continue
             raise RunnerError(f"cannot inspect systemd directory {sd_dir}: {exc}") from exc
         for unit in units:
             wd, svc_user = "", None
-            with suppress(OSError, UnicodeDecodeError):
-                if stat.S_ISREG(os.stat(unit).st_mode):
-                    wd, svc_user = _parse_systemd_service(unit.read_text(encoding="utf-8"))
+            try:
+                if not stat.S_ISREG(os.stat(unit).st_mode):
+                    plist_errors.append(f"systemd unit {unit.name} is not a regular file")
+                    continue
+                wd, svc_user = _parse_systemd_service(unit.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError) as exc:
+                plist_errors.append(f"cannot inspect systemd unit {unit.name}: {exc.__class__.__name__}")
+                continue
             effective_user = svc_user if svc_user is not None else "root"
             if sd_dir == sys_sd and not is_root and effective_user not in allowed_users:
                 continue
             if wd:
                 _merge(wd, "systemd", unit.name, unit_path=str(unit))
+            else:
+                plist_errors.append(f"systemd unit {unit.name} is missing WorkingDirectory")
     return sorted(by_dir.values(), key=lambda r: (r["name"], r["directory"])), sc_plists, plist_errors
 
 
