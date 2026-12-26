@@ -191,8 +191,8 @@ def build_next_steps(
             ),
         }
         doctor_command = (
-            f"code-mower doctor {config_arg} --profile {quoted_profile} "
-            "--probe-runtime --json"
+            f"code-mower doctor {config_arg} --profile {quoted_profile}"
+            f"{templates_flag} --probe-runtime --json"
         )
     else:
         if set(lanes) == {"codex", "claude_audit"}:
@@ -247,11 +247,14 @@ def build_next_steps(
                 ),
             }
         if profile == DEFAULT_PROFILE:
-            doctor_command = f"code-mower doctor --adoption --repo {quoted_repo} --json"
+            doctor_command = (
+                f"code-mower doctor --adoption --repo {quoted_repo}"
+                f"{templates_flag} --json"
+            )
         else:
             doctor_command = (
                 f"code-mower doctor --adoption --profile {quoted_profile} "
-                f"--repo {quoted_repo} --json"
+                f"--repo {quoted_repo}{templates_flag} --json"
             )
 
     steps: list[dict[str, Any]] = [
@@ -325,7 +328,7 @@ def build_next_steps(
         if config_path:
             devin_command += f" {shlex.quote(config_path)}"
         devin_command += (
-            f" --profile {quoted_profile} --devin --repo {quoted_repo} --json"
+            f" --profile {quoted_profile}{templates_flag} --devin --repo {quoted_repo} --json"
         )
         steps.append(
             {

@@ -8,10 +8,11 @@ import tempfile
 import unittest
 from contextlib import chdir, redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
-from code_mower import cli, next_steps, package
+from code_mower import cli, doctor, next_steps, package
 from code_mower.provider_registry import REFERENCE_PROVIDERS
 
 
@@ -182,6 +183,7 @@ class NextStepsTests(unittest.TestCase):
             shlex.split(custom_plan["steps"][1]["command"]),
             ["code-mower", "providers", "--provider-templates", str(CATALOG), "show", "gitar"],
         )
+        self.assertIn(f"--provider-templates {shlex.quote(str(CATALOG))}", custom_plan["steps"][2]["command"])
         self.assertIn(f"--provider-templates {shlex.quote(str(CATALOG))}", custom_plan["advanced_command"])
         self.assertNotIn("code-mower init", custom_plan["steps"][0]["command"])
         self.assertNotIn("code-mower init", custom_plan["steps"][1]["command"])
@@ -189,6 +191,12 @@ class NextStepsTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             self.assertEqual(cli.main(shlex.split(custom_plan["steps"][0]["command"])[1:]), 0)
             self.assertEqual(cli.main(shlex.split(custom_plan["steps"][1]["command"])[1:]), 0)
+        stub = doctor.DoctorReport("code-mower.yml", str(CATALOG), "saas_research", ())
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
+            with mock.patch.object(doctor, "run_doctor", return_value=stub) as run_mock, redirect_stdout(io.StringIO()):
+                self.assertEqual(doctor.main(shlex.split(custom_plan["steps"][2]["command"])[2:]), 0)
+            self.assertEqual(run_mock.call_args.kwargs["profile"], "saas_research")
+            self.assertEqual(str(run_mock.call_args.kwargs["provider_templates_path"]), str(CATALOG))
         plan = next_steps.build_next_steps(
             self.templates, repo="team/project", config_path=str(STARTER)
         )
