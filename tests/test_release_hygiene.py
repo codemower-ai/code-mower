@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import unittest
 import json
+import os
 import importlib.util
 import re
 import subprocess
@@ -37,6 +38,7 @@ from tests._release_hygiene_helpers import (
     CURRENT_VERSION,
     CURRENT_TAG,
     CURRENT_SPEC,
+    CHECKOUT_V7_0_1_PIN,
 )
 
 

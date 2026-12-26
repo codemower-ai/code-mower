@@ -882,7 +882,7 @@ def run_self_update(
         sr_skip, rh_skip = ({"ok": False, "status": "skipped", "reason": "cli_update_failed"} if sync_rules else None), ({"ok": False, "status": "skipped", "host": remote_host, "target": target_v, "reason": "cli_update_failed"} if remote_host is not None else None)
         return _build_report(status="verification_failed", ok=False, info=info, current_version=current_version, target_version=target_v, new_version=new_v, check_only=False, dry_run=False, command=cmd, verified=False, error=msg, cwd=cwd, sync_rules=sr_skip, runners_host=rh_skip, steps=_build_steps(cli_ok=False, cli_status="verification_failed", current_version=current_version, target_version=target_v, new_version=new_v, cli_error=msg, runner_venv=None, sync_rules=sr_skip, runners_host=rh_skip))
     if check:
-        target = fetch_pypi_version(validated, opener=opener, refresh=refresh)
+        target = fetch_pypi_version(validated, opener=opener, refresh=refresh, monotonic=monotonic)
         cur_v, tgt_v = _parse_version(current_version), _parse_version(target)
         cli_avail = (cur_v != tgt_v) if validated is not None else (tgt_v > cur_v)
         rv, sr, rh = _run_chained(target, allow_downgrade=validated is not None, cli_version=current_version, cli_changing=cli_avail)
@@ -891,7 +891,7 @@ def run_self_update(
 
     if info.method in {"editable", "unmanaged"}:
         raise SelfUpdateError(f"cannot self-update ({info.reason}). {manual_update_guidance(info)}")
-    target = fetch_pypi_version(validated, opener=opener, refresh=refresh)
+    target = fetch_pypi_version(validated, opener=opener, refresh=refresh, monotonic=monotonic)
     if validated is None and _parse_version(current_version) >= _parse_version(target):
         up_ver = current_version
         if not dry_run and sync_rules:
