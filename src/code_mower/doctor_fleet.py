@@ -497,7 +497,7 @@ def _parse_shell_opts_detail(toks: Sequence[str], idx: int) -> tuple[int, bool, 
         norm = name.lower().replace("_", "")
         if base == "zsh":
             norm = norm.replace("-", "")
-            if norm in {"exec", "nonoexec"}: noexec = not enabling; return  # noqa: E701, E702
+            if norm == "exec": noexec = not enabling; return  # noqa: E701, E702
             if norm == "noverbose": verbose = not enabling; return  # noqa: E701, E702
         if norm == "noexec": noexec = enabling  # noqa: E701
         elif norm == "verbose": verbose = enabling  # noqa: E701
@@ -516,13 +516,16 @@ def _parse_shell_opts_detail(toks: Sequence[str], idx: int) -> tuple[int, bool, 
             j += 2 if (base == "bash" and opt in {"--rcfile", "--init-file"}) else 1
             continue
         enabling, arg_pos = opt.startswith("-"), j + 1
-        for c in opt[1:]:
+        for k, c in enumerate(opt[1:]):
             if enabling and c == "c": saw_c = True  # noqa: E701
             elif enabling and c == "s": saw_s = True  # noqa: E701
             elif c == "n": noexec = enabling  # noqa: E701
             elif c == "v": verbose = enabling  # noqa: E701
             elif enabling and c == "D" and base == "bash": non_exec = True  # noqa: E701
             elif c == "o":
+                if base == "zsh" and (rest := opt[k + 2 :]):
+                    _apply_named(rest, enabling)
+                    break
                 if arg_pos < n:
                     _apply_named(toks[arg_pos], enabling)
                 arg_pos += 1
@@ -549,15 +552,10 @@ def _shell_input_fd(toks: Sequence[str]) -> int | None:
     return _fd_path_num(toks[j])
 
 
-def _pipe_propagated_sources(
-    words: Sequence[str],
-    fd_map: Mapping[int, tuple[str, Any]],
-    *,
-    pipe_stderr: bool = False,
-) -> list[tuple[str, Any]]:
+def _pipe_propagated_sources(words: Sequence[str], fd_map: Mapping[int, tuple[str, Any]]) -> list[tuple[str, Any]]:
     idx, _ = _skip_shell_prefixes(words)
     stdout_to_pipe = fd_map.get(1) == ("stdout", None)
-    stderr_to_pipe = stdout_to_pipe if pipe_stderr else (fd_map.get(2) == ("stdout", None))
+    stderr_to_pipe = fd_map.get(2) == ("stdout", None)
     if idx < len(words):
         base = _tok_basename(words[idx])
         if base in {"sh", "bash", "zsh", "dash"}:
@@ -688,13 +686,15 @@ def _split_shell_segments(run_s: str, *, _hd_depth: int = 0) -> list[str]:
                         words, fd_map = _strip_redirections_and_fds(_scan_segment(raw_s))
                     except ValueError:
                         words, fd_map = [], {0: ("other", None), 1: ("other", None), 2: ("other", None)}
+                    if pipe_stderr:
+                        fd_map[2] = fd_map[1]
                     if (in_fd := _shell_input_fd(words)) is not None and (in_src := fd_map.get(in_fd)) is not None:
                         if in_src[0] == "heredoc" and (hd := seg_heredocs.get(in_src[1])) is not None:
                             hd[2] = True
                         elif in_src[0] == "pipe" and after_pipe:
                             for hd in pipe_heredocs: hd[2] = True  # noqa: E701
                     if not end_pipeline:
-                        sources = _pipe_propagated_sources(words, fd_map, pipe_stderr=pipe_stderr)
+                        sources = _pipe_propagated_sources(words, fd_map)
                         if not any(src[0] == "pipe" for src in sources):
                             pipe_heredocs.clear()
                         for src in sources:
