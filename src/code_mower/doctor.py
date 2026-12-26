@@ -555,6 +555,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     cloud_explicit = "--cloud" in raw_args
     runtime_probe_explicit = "--probe-runtime" in raw_args
+    provider_templates_explicit = any(
+        arg == "--provider-templates" or arg.startswith("--provider-templates=")
+        for arg in raw_args
+    )
     if args.config is not None and args.config_flag is not None:
         parser.error("pass either a positional config or --config, not both")
     args.config = args.config if args.config is not None else args.config_flag
@@ -676,7 +680,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     if explicit_config and not repo_slug:
                         repo_slug = detect_repo_slug(Path.cwd())
                     repo_source = "git_remote" if repo_slug else ""
-        provider_templates_path = resolve_doctor_provider_templates_path(args.provider_templates)
+        provider_templates_path = (
+            code_mower_package.resolve_provider_templates_path(args.provider_templates)
+            if args.packaged_starter and not provider_templates_explicit
+            else resolve_doctor_provider_templates_path(args.provider_templates)
+        )
         return run_doctor(
             config_path=config_path,
             provider_templates_path=provider_templates_path,

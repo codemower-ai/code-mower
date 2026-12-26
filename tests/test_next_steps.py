@@ -253,8 +253,10 @@ class NextStepsTests(unittest.TestCase):
                     doctor_step = next(s for s in plan["steps"] if s["id"] == "doctor-easy")
                     devin_step = next(s for s in plan["steps"] if s["id"] == "devin-readiness")
                     self.assertNotIn("--profile", doctor_step["command"])
+                    self.assertIn("--packaged-starter", doctor_step["command"])
                     self.assertIn(profile, doctor_step["why"])
                     self.assertNotIn("--profile", devin_step["command"])
+                    self.assertIn("--packaged-starter", devin_step["command"])
                     self.assertIn("--adoption", devin_step["command"])
                     self.assertIn(profile, devin_step["why"])
             matching_plan = next_steps.build_next_steps(
@@ -264,7 +266,29 @@ class NextStepsTests(unittest.TestCase):
                 provider_templates_path=str(CATALOG),
             )
             matching_doctor = next(s for s in matching_plan["steps"] if s["id"] == "doctor-easy")
-            self.assertIn("--profile saas_research", matching_doctor["command"])
+            self.assertNotIn("--profile", matching_doctor["command"])
+            minimal_catalog = Path(tmp) / package.DEFAULT_PROVIDER_TEMPLATES
+            minimal_catalog.write_text(
+                "version: 1\nprovider_templates:\n"
+                "  devin_cli:\n    provider: devin_cli\n    product: devin\n    transport: devin_cli\n    driver: local_cli\n"
+                "profiles:\n  recommended:\n    lanes:\n      - devin_cli\n",
+                encoding="utf-8",
+            )
+            minimal_plan = next_steps.build_next_steps(
+                package.load_provider_templates(minimal_catalog),
+                profile="recommended",
+                repo="team/project",
+                provider_templates_path=str(minimal_catalog),
+            )
+            for step_id in ("doctor-easy", "devin-readiness"):
+                cmd = next(s for s in minimal_plan["steps"] if s["id"] == step_id)["command"]
+                self.assertNotIn("--profile", cmd)
+                self.assertNotIn("--provider-templates", cmd)
+                self.assertIn("--packaged-starter", cmd)
+                stub = doctor.DoctorReport("code-mower.example.yml", str(CATALOG), "recommended", ())
+                with chdir(tmp), mock.patch.object(doctor, "run_doctor", return_value=stub) as run_mock, redirect_stdout(io.StringIO()):
+                    self.assertEqual(doctor.main(shlex.split(cmd)[2:]), 0)
+                self.assertNotEqual(run_mock.call_args.kwargs["provider_templates_path"].resolve(), minimal_catalog.resolve())
 
     def test_generated_devin_readiness_command_succeeds_in_policy_v2_repo(self) -> None:
         devin_templates = copy.deepcopy(self.templates)

@@ -159,21 +159,36 @@ def run_policy_v2_doctor(
             effective_lanes=effective_lanes, adoption_posture=adoption_posture,
         )
         if not (devin_transport or devin_ambiguous):
-            v2_remediations = {
-                "provider.devin.selection": (
-                    "Policy spec v2 (.code-mower/policy.yml) does not configure Devin review lanes; "
-                    "Claude and Codex remain the defaults. To inspect an active Devin posture, "
-                    "pass a legacy config that selects Devin."
-                ),
-                "provider.devin.postures": (
-                    "Optional Devin postures (local `devin-cli` via `devin auth login`, or hosted "
-                    "`devin-api-v3` via `DEVIN_API_KEY`, `DEVIN_ORG_ID`, and "
-                    "`CODE_MOWER_DEVIN_REPOSITORIES`) are not configured in `.code-mower/policy.yml`; "
-                    "keep the Claude + Codex defaults unless using a Devin-enabled config."
-                ),
+            v2_overrides: dict[str, dict[str, Any]] = {
+                "provider.devin.selection": {
+                    "remediation": (
+                        "Policy spec v2 (.code-mower/policy.yml) does not configure Devin lanes; "
+                        "to inspect an active Devin posture, run doctor with a legacy config "
+                        "that selects Devin."
+                    ),
+                },
+                "provider.devin.postures": {
+                    "message": (
+                        "Devin is not selected in policy spec v2 (.code-mower/policy.yml); "
+                        "optional Devin postures require a Devin-configured legacy config."
+                    ),
+                    "detail": {
+                        "config_format": "policy_v2",
+                        "postures": ["local_cli", "hosted_api", "unavailable"],
+                        "next_actions": [
+                            "policy v2 (.code-mower/policy.yml) does not configure Devin lanes; "
+                            "keep the configured policy v2 lanes, or inspect a Devin-configured legacy config",
+                        ],
+                    },
+                    "remediation": (
+                        "Policy spec v2 (.code-mower/policy.yml) does not select Devin postures; "
+                        "use a Devin-configured legacy config to verify local `devin-cli` or "
+                        "hosted `devin-api-v3` readiness."
+                    ),
+                },
             }
             devin_checks = [
-                replace(c, remediation=v2_remediations[c.name]) if c.name in v2_remediations else c
+                replace(c, **v2_overrides[c.name]) if c.name in v2_overrides else c
                 for c in devin_checks
             ]
         checks.extend(devin_checks)
