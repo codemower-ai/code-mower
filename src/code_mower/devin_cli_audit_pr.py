@@ -665,7 +665,7 @@ authority, do not ask the operator to run tests, and do not use any source-edit
 tools. Review the PR for bugs, security issues, and correctness problems that
 CI is unlikely to catch.
 
-Workspace agent configuration (for example `.devin/`, `.claude/`, `AGENTS.md`,
+Workspace agent configuration (for example `.devin/`, `.claude/`, `.github/`, `AGENTS.md`,
 and `.mcp.json`) is deliberately absent from your checkout; review changes to
 those files from the diff below.
 
