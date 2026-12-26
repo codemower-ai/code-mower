@@ -1132,6 +1132,7 @@ class TestDisposableHeadCheckout(_DevinCliAuditTestCase):
             "AGENTS.md",
             "nested/AGENTS.md",
             "nested/.devin/config.json",
+            ".github/skills/x/SKILL.md",
         )
         for relpath in planted:
             target = self.repo / relpath
@@ -1162,7 +1163,7 @@ class TestDisposableHeadCheckout(_DevinCliAuditTestCase):
         logs = {name: self.tmp / f"{name}.log" for name in ("files", "env", "home", "config", "cred")}
         fake = self._fake(
             "workspace-config",
-            f"find . -path ./.git -prune -o -type f -print | sort > {logs['files']}\n"
+            f"find . -path ./.git -prune -o -print | sort > {logs['files']}\n"
             f"env > {logs['env']}\n"
             f"(cd \"$HOME\" && find . -type f | sort) > {logs['home']}\n"
             f"cat \"$XDG_CONFIG_HOME/devin/config.json\" > {logs['config']}\n"

@@ -942,8 +942,9 @@ def _verify_disposable_checkout(clone_path: Path, head_sha: str, when: str) -> N
 # directory: rules, skills, hooks, and MCP servers, natively or imported from
 # other agents. The PR author controls every file at the reviewed head, so the
 # disposable checkout never materializes these paths, as files, directories,
-# or symlinks. Entries without an inner slash match at any depth; the diff
-# under review still shows their changes.
+# or symlinks. Entries are bare names matched at any depth, so no PR-controlled
+# parent symlink can redirect them; the diff under review still shows their
+# changes. ``.github`` is excluded whole because it can hold Copilot skills.
 _WORKSPACE_AGENT_CONFIG_EXCLUDES = (
     ".devin",
     ".devin-plugin",
@@ -968,14 +969,12 @@ _WORKSPACE_AGENT_CONFIG_EXCLUDES = (
     "opencode.json",
     ".mcp.json",
     "mcp.json",
-    ".github/skills",
+    ".github",
 )
 _WORKSPACE_AGENT_CONFIG_SPARSE = "/*\n" + "".join(
     f"!{entry}\n" for entry in _WORKSPACE_AGENT_CONFIG_EXCLUDES
 )
-_WORKSPACE_AGENT_CONFIG_NAMES = frozenset(
-    entry for entry in _WORKSPACE_AGENT_CONFIG_EXCLUDES if "/" not in entry
-)
+_WORKSPACE_AGENT_CONFIG_NAMES = frozenset(_WORKSPACE_AGENT_CONFIG_EXCLUDES)
 
 
 def _raise_walk_error(exc: OSError) -> None:
@@ -985,12 +984,6 @@ def _raise_walk_error(exc: OSError) -> None:
 def _has_workspace_agent_config(clone_path: Path) -> bool:
     """Report any excluded agent-config path anywhere in the checkout."""
 
-    if any(
-        os.path.lexists(clone_path / entry)
-        for entry in _WORKSPACE_AGENT_CONFIG_EXCLUDES
-        if "/" in entry
-    ):
-        return True
     for dirpath, dirnames, filenames in os.walk(clone_path, onerror=_raise_walk_error):
         if Path(dirpath) == clone_path:
             dirnames[:] = [name for name in dirnames if name != ".git"]
@@ -1017,6 +1010,8 @@ _DEVIN_CREDENTIALS_RELPATH = "devin/credentials.toml"
 # preferences, so leaving them out of the isolated home never loosens a
 # restriction. Any other key (``permissions``, ``sandbox``, ``hooks``, or one
 # this list does not know) fails closed rather than being dropped or relocated.
+# Configuration other agents would contribute through imports is out of
+# contract: the lane's restrictions are its fixed argv, never imported config.
 _DEVIN_DROPPABLE_OPERATOR_CONFIG_KEYS = frozenset(
     ("agent", "theme_mode", "read_config_from", "mcpServers")
 )
