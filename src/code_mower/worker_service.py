@@ -27,6 +27,7 @@ _LAUNCHD_EXEC_SHIM = 'import json, os, sys; p = sys.argv[1]; f = open(p, encodin
 _NOT_RUNNING_RE = re.compile(r"^\s*state\s*=\s*not running\s*$", re.MULTILINE)
 _LAST_EXIT_CODE_RE = re.compile(r"^\s*last exit code\s*=\s*(-?\d+)(?:\s*:|\s*$)", re.MULTILINE)
 _LAST_SIGNAL_RE = re.compile(r"^\s*last terminating signal\s*=\s*(.+?)\s*$", re.MULTILINE)
+_WORKER_PID_SUFFIX_RE = re.compile(r"^(.+)-([1-9][0-9]*)$")
 RunFn = Callable[..., subprocess.CompletedProcess[str]]
 HttpGetFn = Callable[[str, Mapping[str, str], float], tuple[int | None, bytes, str | None]]
 class WorkerServiceError(RuntimeError): ...
@@ -217,12 +218,12 @@ def run_worker_service_install(*, env_file: str | Path | None = None, control_pl
         launchd_domain = _bootstrap_with_fallback(target_plist, run=runner, verb="bootstrap")
         launchctl_applied = True
     return {"schema_version": SCHEMA_VERSION, "action": "service.install", "ok": True, "host": "local", "label": LAUNCHAGENT_LABEL, "plist_path": str(target_plist), "env_file": str(target_env), "lanes": valid_lanes, "concurrency": valid_conc, "control_plane_url": resolved_url, "launchctl_applied": launchctl_applied, "launchd_domain": launchd_domain, "version": __version__}
-def run_worker_service_status(*, env_file: str | Path | None = None, plist_path: str | Path | None = None, host: str | None = None, no_launchctl: bool = False, check_control_plane: bool = False, control_plane_url: str | None = None, run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None, http_get: HttpGetFn | None = None) -> dict[str, Any]:
+def run_worker_service_status(*, env_file: str | Path | None = None, plist_path: str | Path | None = None, host: str | None = None, no_launchctl: bool = False, check_control_plane: bool = False, control_plane_url: str | None = None, skip_readyz: bool = False, run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None, http_get: HttpGetFn | None = None) -> dict[str, Any]:
     runner = subprocess.run if run is None else run
     if host is not None:
         try: safe_rem_url = worker._validate_control_plane_url(str(control_plane_url), allow_insecure_localhost=False) if control_plane_url is not None else None  # noqa: E701
         except (worker.WorkerError, ValueError) as exc: raise WorkerServiceError(f"invalid --control-plane-url: {exc}") from exc  # noqa: E701
-        return _run_remote(host, ["code-mower", "worker", "service", "status", "--json", *(["--no-launchctl"] if no_launchctl else []), *(["--check-control-plane"] if check_control_plane else [])], run=runner, extras={"--env-file": env_file, "--plist-path": plist_path, "--control-plane-url": safe_rem_url}, timeout=(runners.SSH_TIMEOUT + 2 * worker.DEFAULT_HTTP_TIMEOUT_SECONDS + 10.0) if check_control_plane else runners.SSH_TIMEOUT, expected_action="service.status")
+        return _run_remote(host, ["code-mower", "worker", "service", "status", "--json", *(["--no-launchctl"] if no_launchctl else []), *(["--check-control-plane"] if check_control_plane else []), *(["--skip-readyz"] if (check_control_plane and skip_readyz) else [])], run=runner, extras={"--env-file": env_file, "--plist-path": plist_path, "--control-plane-url": safe_rem_url}, timeout=(runners.SSH_TIMEOUT + 2 * worker.DEFAULT_HTTP_TIMEOUT_SECONDS + 10.0) if check_control_plane else runners.SSH_TIMEOUT, expected_action="service.status")
     base_home = _home(home, env)
     target_plist, issues = _plist_path(plist_path, home=base_home), []
     plist_exists, plist_ok, session_create, plist_lanes, plist_conc, plist_url, safe_url, plist_env_arg, daemon_py, daemon_ver, prog = os.path.lexists(target_plist), False, False, None, None, None, None, None, None, None, []
@@ -290,13 +291,19 @@ def run_worker_service_status(*, env_file: str | Path | None = None, plist_path:
             loaded, running = False, False
             issues.extend(probe_errors or [f"LaunchAgent {LAUNCHAGENT_LABEL} is not loaded in launchctl"])
     raw_wid = _plist_flag(prog, "--worker-id") if prog else None
-    worker_id, cp_rep, cp_auth_ready = ((raw_wid.strip() or None) if isinstance(raw_wid, str) else None) or (f"{(re.sub(r'[^A-Za-z0-9._-]+', '-', socket.gethostname()).strip('.-') or 'worker')[:96]}-{pid}" if pid is not None else None), None, bool(plist_ok and env_ok and token_present and safe_url and not cp_url_conflict and env_cp_ok and os.path.realpath(target_env) == os.path.realpath(_env_path(plist_env_arg, home=base_home)))
+    pinned_wid = (raw_wid.strip() or None) if isinstance(raw_wid, str) else None
+    local_host = socket.gethostname()
+    inferred_pid = pid if (pinned_wid is None and type(pid) is int and pid > 0) else None
+    worker_id, cp_rep, cp_auth_ready = pinned_wid or (worker.default_worker_id(pid, hostname=local_host) if (type(pid) is int and pid > 0) else None), None, bool(plist_ok and env_ok and token_present and safe_url and not cp_url_conflict and env_cp_ok and os.path.realpath(target_env) == os.path.realpath(_env_path(plist_env_arg, home=base_home)))
     if check_control_plane:
         try: exp_cp_url = worker._validate_control_plane_url(control_plane_url, allow_insecure_localhost=allow_loc) if control_plane_url is not None else None  # noqa: E701
         except (worker.WorkerError, ValueError) as exc: cp_rep = {"ok": False, "error": f"invalid control-plane URL: {exc}"}  # noqa: E701
-        else: cp_rep = verify_control_plane_pairing(safe_url, token=parsed_env[worker.WORKER_TOKEN_ENV_KEY], check_auth=True, allow_insecure_localhost=allow_loc, http_get=http_get, worker_id=worker_id) if (cp_auth_ready and (exp_cp_url is None or safe_url == exp_cp_url)) else {"ok": False, "error": "refusing control-plane auth check: invalid worker config or control_plane_url mismatch"}  # noqa: E701
-    cp_err = (str((cp_rep["readyz"].get("detail") if (isinstance(cp_rep.get("readyz"), Mapping) and not cp_rep["readyz"].get("ok")) else None) or (cp_rep.get("worker_status") or {}).get("detail") or (cp_rep.get("readyz") or {}).get("detail") or cp_rep.get("error") or "control-plane auth check failed") if (cp_rep is not None and not cp_rep.get("ok")) else None)
-    return {"schema_version": SCHEMA_VERSION, "action": "service.status", "ok": cp_rep is None or bool(cp_rep.get("ok")), "healthy": not issues, "host": "local", "label": LAUNCHAGENT_LABEL, "worker_id": worker_id, "version": daemon_ver, "cli_version": __version__, "daemon_python": daemon_py, "plist_path": str(target_plist), "plist_exists": plist_exists, "plist_ok": plist_ok, "session_create": session_create, "lanes": plist_lanes, "concurrency": plist_conc, "control_plane_url": safe_url, "control_plane_auth_ready": cp_auth_ready, **({"control_plane_url_conflict": True} if cp_url_conflict else {}), "env_file": str(target_env), "env_exists": env_exists, "env_ok": env_ok, "token_present": token_present, "env_keys": env_keys, "launchctl_checked": launchctl_checked, "loaded": loaded, "running": running, "pid": pid, "launchd_domain": launchd_domain, **({"control_plane_checked": True, "control_plane_ok": bool(cp_rep.get("ok")), "control_plane": cp_rep, **({"control_plane_error": cp_err} if cp_err else {})} if cp_rep is not None else {}), "issues": issues}
+        else: cp_rep = verify_control_plane_pairing(safe_url, token=parsed_env[worker.WORKER_TOKEN_ENV_KEY], check_auth=True, allow_insecure_localhost=allow_loc, http_get=http_get, worker_id=worker_id, inferred_pid=inferred_pid, local_host=local_host, skip_readyz=skip_readyz) if (cp_auth_ready and (exp_cp_url is None or safe_url == exp_cp_url)) else {"ok": False, "error": "refusing control-plane auth check: invalid worker config or control_plane_url mismatch"}  # noqa: E701
+    cp_ws = cp_rep.get("worker_status") if isinstance(cp_rep, Mapping) else None
+    reg_wid = cp_ws["registered_worker_id"].strip() if (isinstance(cp_ws, Mapping) and isinstance(cp_ws.get("registered_worker_id"), str) and cp_ws["registered_worker_id"].strip()) else None
+    effective_wid = reg_wid or worker_id
+    cp_err = (str((cp_rep["livez"].get("detail") if (isinstance(cp_rep.get("livez"), Mapping) and not cp_rep["livez"].get("ok")) else None) or (cp_rep["readyz"].get("detail") if (isinstance(cp_rep.get("readyz"), Mapping) and not cp_rep["readyz"].get("ok")) else None) or (cp_rep.get("worker_status") or {}).get("detail") or (cp_rep.get("livez") or {}).get("detail") or (cp_rep.get("readyz") or {}).get("detail") or cp_rep.get("error") or "control-plane auth check failed") if (cp_rep is not None and not cp_rep.get("ok")) else None)
+    return {"schema_version": SCHEMA_VERSION, "action": "service.status", "ok": cp_rep is None or bool(cp_rep.get("ok")), "healthy": not issues, "host": "local", "label": LAUNCHAGENT_LABEL, "worker_id": effective_wid, "worker_id_pinned": pinned_wid is not None, **({"registered_worker_id": reg_wid} if reg_wid is not None else {}), "version": daemon_ver, "cli_version": __version__, "daemon_python": daemon_py, "plist_path": str(target_plist), "plist_exists": plist_exists, "plist_ok": plist_ok, "session_create": session_create, "lanes": plist_lanes, "concurrency": plist_conc, "control_plane_url": safe_url, "control_plane_auth_ready": cp_auth_ready, **({"control_plane_url_conflict": True} if cp_url_conflict else {}), "env_file": str(target_env), "env_exists": env_exists, "env_ok": env_ok, "token_present": token_present, "env_keys": env_keys, "launchctl_checked": launchctl_checked, "loaded": loaded, "running": running, "pid": pid, "launchd_domain": launchd_domain, **({"control_plane_checked": True, "control_plane_ok": bool(cp_rep.get("ok")), "control_plane": cp_rep, **({"control_plane_error": cp_err} if cp_err else {})} if cp_rep is not None else {}), "issues": issues}
 def run_worker_service_restart(*, plist_path: str | Path | None = None, host: str | None = None, no_launchctl: bool = False, run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> dict[str, Any]:
     runner = subprocess.run if run is None else run
     if host is not None: return _run_remote(host, ["code-mower", "worker", "service", "restart", "--json", *(["--no-launchctl"] if no_launchctl else [])], run=runner, extras={"--plist-path": plist_path}, expected_action="service.restart")  # noqa: E701
@@ -624,29 +631,84 @@ def _default_http_get(url: str, headers: Mapping[str, str], timeout: float) -> t
     except worker.WorkerControlPlaneError as exc: return exc.status_code, b"", str(exc)  # noqa: E701
     except (urlerror.URLError, http.client.HTTPException, OSError, TimeoutError) as exc: return None, b"", type(exc).__name__  # noqa: E701
     return (status, b"", f"response exceeded {worker.MAX_RESPONSE_BYTES} bytes") if len(raw) > worker.MAX_RESPONSE_BYTES else (status, raw, None)
+def _strict_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out: raise ValueError("duplicate JSON key")  # noqa: E701
+        out[k] = v
+    return out
 def _parse_json_object(raw: bytes) -> dict[str, Any] | None:
-    try: parsed = json.loads(raw.decode("utf-8")) if raw.strip() else None  # noqa: E701
-    except (UnicodeDecodeError, ValueError): return None  # noqa: E701
+    try: parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=_strict_json_pairs, parse_constant=lambda _c: (_ for _ in ()).throw(ValueError("invalid JSON constant"))) if raw.strip() else None  # noqa: E701
+    except (UnicodeDecodeError, ValueError, RecursionError): return None  # noqa: E701
     return parsed if isinstance(parsed, dict) else None
-def verify_control_plane_pairing(control_plane_url: str, *, token: str | None = None, check_auth: bool = False, allow_insecure_localhost: bool = False, timeout: float = worker.DEFAULT_HTTP_TIMEOUT_SECONDS, http_get: HttpGetFn | None = None, worker_id: str | None = None) -> dict[str, Any]:
+def _parse_worker_pid_suffix(raw: Any) -> tuple[str, int] | None:
+    if not isinstance(raw, str) or raw != raw.strip(): return None  # noqa: E701
+    return (m.group(1), int(m.group(2))) if (m := _WORKER_PID_SUFFIX_RE.fullmatch(raw)) is not None else None
+def _norm_host_key(raw: Any) -> str | None:
+    if not isinstance(raw, str) or not raw.strip(): return None  # noqa: E701
+    s = raw.strip().rstrip(".").lower()
+    if s.endswith(".local"): s = s[:-6].rstrip(".")  # noqa: E701
+    return re.sub(r"[^a-z0-9-]+", "-", s).strip("-") or None
+def _host_shortname(raw: Any) -> str | None:
+    if not isinstance(raw, str) or not raw.strip(): return None  # noqa: E701
+    return re.sub(r"[^a-z0-9-]+", "-", raw.strip().rstrip(".").split(".", 1)[0].lower()).strip("-") or None
+def _hosts_compatible(local_host: Any, remote_host: Any) -> bool:
+    lk, rk = _norm_host_key(local_host), _norm_host_key(remote_host)
+    if lk is None or rk is None: return False  # noqa: E701
+    if lk == rk: return True  # noqa: E701
+    ls, rs = _host_shortname(local_host), _host_shortname(remote_host)
+    return ls is not None and rs is not None and ls == rs
+def _match_online_worker(workers: Sequence[Any], norm_wid: str | None, *, inferred_pid: int | None = None, local_host: str | None = None) -> tuple[Mapping[str, Any] | None, str | None, int]:
+    online_rows = [w for w in workers if isinstance(w, Mapping) and w.get("stale") is False and w.get("status") in (None, "online")]
+    if not norm_wid: return None, None, len(online_rows)  # noqa: E701
+    exact = [w for w in online_rows if w.get("worker_id") == norm_wid]
+    if len(exact) == 1: return exact[0], norm_wid, len(online_rows)  # noqa: E701
+    if len(exact) > 1 or type(inferred_pid) is not int or inferred_pid <= 0: return None, None, len(online_rows)  # noqa: E701
+    parsed_norm = _parse_worker_pid_suffix(norm_wid)
+    if parsed_norm is None or parsed_norm[1] != inferred_pid: return None, None, len(online_rows)  # noqa: E701
+    pid_matches: list[tuple[Mapping[str, Any], str, str]] = []
+    for w in online_rows:
+        raw_cid = w.get("worker_id")
+        if not isinstance(raw_cid, str) or raw_cid != raw_cid.strip(): continue  # noqa: E701
+        try: valid_cid = worker.validate_worker_id(raw_cid)  # noqa: E701
+        except worker.WorkerError: continue  # noqa: E701
+        if (parsed := _parse_worker_pid_suffix(valid_cid)) is not None and parsed[1] == inferred_pid:
+            pid_matches.append((w, valid_cid, parsed[0]))
+    if len(pid_matches) != 1: return None, None, len(online_rows)  # noqa: E701
+    cand, cand_wid, cand_prefix = pid_matches[0]
+    hint_host, row_host = local_host or parsed_norm[0], cand.get("host")
+    host_ok = _hosts_compatible(hint_host, row_host) or (not (isinstance(row_host, str) and row_host.strip()) and _hosts_compatible(hint_host, cand_prefix))
+    return (cand, cand_wid, len(online_rows)) if (host_ok or len(online_rows) == 1) else (None, None, len(online_rows))
+def verify_control_plane_pairing(control_plane_url: str, *, token: str | None = None, check_auth: bool = False, allow_insecure_localhost: bool = False, timeout: float = worker.DEFAULT_HTTP_TIMEOUT_SECONDS, http_get: HttpGetFn | None = None, worker_id: str | None = None, inferred_pid: int | None = None, local_host: str | None = None, skip_readyz: bool = False) -> dict[str, Any]:
     try:
         base_url, valid_timeout = worker._validate_control_plane_url(control_plane_url, allow_insecure_localhost=allow_insecure_localhost), worker._pos_float(timeout, "timeout")
         valid_token = worker._validate_secret_token(str(token or ""), worker.WORKER_TOKEN_ENV_KEY) if check_auth else None
     except worker.WorkerError as exc: raise WorkerServiceError(str(exc)) from None  # noqa: E701
     getter, base_headers = (_default_http_get if http_get is None else http_get), {"Accept": "application/json", "User-Agent": f"code-mower-worker/{__version__}"}
-    rz_code, rz_raw, rz_err = getter(f"{base_url}/readyz", base_headers, valid_timeout)
-    rz_body = _parse_json_object(rz_raw) if (rz_err is None and rz_code == 200) else None
-    rz_schema_ok = rz_body is not None and rz_body.get("schema") == _CLOUD_GATE_HEALTH_SCHEMA
-    rz_health = str(rz_body.get("status") or "").strip().lower() if (rz_schema_ok and rz_body is not None) else None
-    rz_owner_action = bool(rz_body.get("owner_action")) if (rz_schema_ok and rz_body is not None) else False
-    rz_ok = rz_err is None and rz_code == 200 and rz_schema_ok and rz_health == "ok" and not rz_owner_action
-    rz_detail = "/readyz healthy (HTTP 200)" if rz_ok else f"/readyz unhealthy ({rz_err or (f'HTTP {rz_code}' if rz_code != 200 else ('invalid Cloud Gate health payload' if not rz_schema_ok else ('owner_action required' if rz_owner_action else f'status={rz_health or "unknown"}')))})"
-    rz_wp = rz_body.get("worker_pool") if (rz_schema_ok and rz_body is not None and isinstance(rz_body.get("worker_pool"), Mapping)) else None
-    readyz: dict[str, Any] = {"ok": rz_ok, "status": "ok" if rz_ok else ("unreachable" if rz_code is None else "unhealthy"), "http_status": rz_code, "health_status": rz_health, "version": (v.strip() if (rz_schema_ok and rz_body is not None and isinstance(v := rz_body.get("version"), str) and v.strip()) else None), "worker_pool_enabled": rz_wp is not None if (rz_schema_ok and rz_body is not None) else None, "detail": rz_detail}
+    livez: dict[str, Any] | None = None
+    if skip_readyz:
+        lz_code, lz_raw, lz_err = getter(f"{base_url}/livez", base_headers, valid_timeout)
+        lz_body = _parse_json_object(lz_raw) if (lz_err is None and lz_code == 200) else None
+        lz_schema_ok = lz_body is not None and lz_body.get("schema") == _CLOUD_GATE_HEALTH_SCHEMA
+        lz_health = lz_body["status"].strip().lower() if (lz_schema_ok and lz_body is not None and isinstance(lz_body.get("status"), str)) else None
+        health_ok = lz_err is None and lz_code == 200 and lz_schema_ok and lz_health == "ok"
+        lz_detail = "/livez healthy (HTTP 200)" if health_ok else f"/livez unhealthy ({lz_err or (f'HTTP {lz_code}' if lz_code != 200 else ('invalid Cloud Gate health payload' if not lz_schema_ok else f'status={lz_health or "unknown"}'))})"
+        livez = {"ok": health_ok, "status": "ok" if health_ok else ("unreachable" if lz_code is None else "unhealthy"), "http_status": lz_code, "health_status": lz_health, "detail": lz_detail}
+        readyz: dict[str, Any] = {"ok": True, "status": "skipped", "http_status": None, "health_status": None, "version": None, "worker_pool_enabled": None, "detail": "skipped /readyz (--skip-readyz)"}
+    else:
+        rz_code, rz_raw, rz_err = getter(f"{base_url}/readyz", base_headers, valid_timeout)
+        rz_body = _parse_json_object(rz_raw) if (rz_err is None and rz_code == 200) else None
+        rz_schema_ok = rz_body is not None and rz_body.get("schema") == _CLOUD_GATE_HEALTH_SCHEMA
+        rz_health = str(rz_body.get("status") or "").strip().lower() if (rz_schema_ok and rz_body is not None) else None
+        rz_owner_action = bool(rz_body.get("owner_action")) if (rz_schema_ok and rz_body is not None) else False
+        health_ok = rz_err is None and rz_code == 200 and rz_schema_ok and rz_health == "ok" and not rz_owner_action
+        rz_detail = "/readyz healthy (HTTP 200)" if health_ok else f"/readyz unhealthy ({rz_err or (f'HTTP {rz_code}' if rz_code != 200 else ('invalid Cloud Gate health payload' if not rz_schema_ok else ('owner_action required' if rz_owner_action else f'status={rz_health or "unknown"}')))})"
+        rz_wp = rz_body.get("worker_pool") if (rz_schema_ok and rz_body is not None and isinstance(rz_body.get("worker_pool"), Mapping)) else None
+        readyz = {"ok": health_ok, "status": "ok" if health_ok else ("unreachable" if rz_code is None else "unhealthy"), "http_status": rz_code, "health_status": rz_health, "version": (v.strip() if (rz_schema_ok and rz_body is not None and isinstance(v := rz_body.get("version"), str) and v.strip()) else None), "worker_pool_enabled": rz_wp is not None if (rz_schema_ok and rz_body is not None) else None, "detail": rz_detail}
     worker_status: dict[str, Any] | None = None
     if check_auth:
-        if not rz_ok:
-            worker_status = {"ok": False, "status": "skipped", "http_status": None, "detail": "skipped /worker/status because /readyz was not healthy"}
+        if not health_ok:
+            worker_status = {"ok": False, "status": "skipped", "http_status": None, "detail": f"skipped /worker/status because {'/livez' if skip_readyz else '/readyz'} was not healthy"}
         else:
             assert valid_token is not None
             ws_code, ws_raw, ws_err = getter(f"{base_url}/worker/status", {**base_headers, "Authorization": f"Bearer {valid_token}"}, valid_timeout)
@@ -654,15 +716,15 @@ def verify_control_plane_pairing(control_plane_url: str, *, token: str | None = 
             ws_valid = ws_body is not None and ws_body.get("schema") == _WORKER_STATUS_SCHEMA and isinstance(ws_body.get("workers"), list) and isinstance(ws_body.get("queue"), Mapping)
             if ws_err is None and ws_code == 200 and ws_valid and ws_body is not None:
                 norm_wid = worker_id.strip() if isinstance(worker_id, str) and worker_id.strip() else None
-                matched = next((w for w in ws_body["workers"] if isinstance(w, Mapping) and w.get("worker_id") == norm_wid and w.get("stale") is False), None) if norm_wid else None
-                worker_status = {"ok": True, "status": "ok", "http_status": 200, "online_workers": sum(1 for w in ws_body["workers"] if isinstance(w, Mapping) and w.get("stale") is False), "policy_count": ws_body.get("policy_count") if type(ws_body.get("policy_count")) is int else None, **({"worker_online": matched is not None, "worker_version": matched.get("version") if matched else None, "worker_seen": matched.get("last_seen_at") if matched else None, "worker_lanes": matched.get("lanes") if matched else None, "worker_active_jobs": (matched.get("active_jobs") if type(matched.get("active_jobs")) is int else None) if matched else None} if norm_wid else {}), "detail": "/worker/status authenticated (HTTP 200)"}
+                matched, matched_wid, online_count = _match_online_worker(ws_body["workers"], norm_wid, inferred_pid=inferred_pid, local_host=local_host)
+                worker_status = {"ok": True, "status": "ok", "http_status": 200, "online_workers": online_count, "policy_count": ws_body.get("policy_count") if type(ws_body.get("policy_count")) is int else None, **({"worker_online": matched is not None, "registered_worker_id": matched_wid, "worker_version": matched.get("version") if matched else None, "worker_seen": matched.get("last_seen_at") if matched else None, "worker_lanes": matched.get("lanes") if matched else None, "worker_active_jobs": (matched.get("active_jobs") if type(matched.get("active_jobs")) is int else None) if matched else None} if norm_wid else {}), "detail": "/worker/status authenticated (HTTP 200)"}
             elif ws_code in {401, 403}:
                 worker_status = {"ok": False, "status": "auth_mismatch", "http_status": ws_code, "detail": f"control-plane /worker/status rejected worker token (HTTP {ws_code})"}
             elif ws_code == 404:
                 worker_status = {"ok": False, "status": "worker_api_disabled", "http_status": 404, "detail": "control-plane /worker/status returned HTTP 404 (worker API disabled or missing state store)"}
             else:
                 worker_status = {"ok": False, "status": "unreachable" if ws_code is None else "error", "http_status": ws_code, "detail": f"control-plane /worker/status failed ({ws_err or (f'HTTP {ws_code}' if ws_code != 200 else 'invalid worker status payload')})"}
-    return {"ok": bool(readyz["ok"] and (True if worker_status is None else worker_status["ok"])), "readyz": readyz, "worker_status": worker_status}
+    return {"ok": bool(health_ok and (True if worker_status is None else worker_status["ok"])), "readyz": readyz, **({"livez": livez} if livez is not None else {}), "worker_status": worker_status}
 def _verify_railway_service_matches_url(resolved_url: str, *, service: str, environment: str, run: RunFn, env: Mapping[str, str], timeout: float = 15.0) -> tuple[bool, str]:
     expected_host = (urlparse.urlsplit(resolved_url).hostname or "").strip().lower().rstrip(".")
     if not expected_host: return False, "unable to extract hostname from control-plane URL"  # noqa: E701
@@ -973,7 +1035,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             tok_grp.add_argument("--token-file", type=Path, default=None)
             tok_grp.add_argument("--rotate-token", action="store_true")
     svc_sub = sub.add_parser("service", help="Install, inspect, restart, or remove the worker LaunchAgent.").add_subparsers(dest="service_cmd", required=True)
-    for name, specs in (("install", (("--control-plane-url", {"default": None}), *lc, *ep, ("--python", {"dest": "python_exe", "type": Path, "default": None}), ("--allow-insecure-localhost", {"action": "store_true"}))), ("status", (("--host", {"default": None}), ("--check-control-plane", {"action": "store_true"}), ("--control-plane-url", {"default": None}), *ep)), ("restart", (("--plist-path", {"type": Path, "default": None}), ("--host", {"default": None}), ("--no-launchctl", {"action": "store_true"}), ("--json", {"action": "store_true"}))), ("remove", (("--remove-env", {"action": "store_true"}), ("--host", {"default": None}), *ep))):
+    for name, specs in (("install", (("--control-plane-url", {"default": None}), *lc, *ep, ("--python", {"dest": "python_exe", "type": Path, "default": None}), ("--allow-insecure-localhost", {"action": "store_true"}))), ("status", (("--host", {"default": None}), ("--check-control-plane", {"action": "store_true"}), ("--control-plane-url", {"default": None}), ("--skip-readyz", {"action": "store_true"}), *ep)), ("restart", (("--plist-path", {"type": Path, "default": None}), ("--host", {"default": None}), ("--no-launchctl", {"action": "store_true"}), ("--json", {"action": "store_true"}))), ("remove", (("--remove-env", {"action": "store_true"}), ("--host", {"default": None}), *ep))):
         p = svc_sub.add_parser(name)
         for fl, kw in specs: p.add_argument(fl, **kw)  # noqa: E701
     args = parser.parse_args(raw)
