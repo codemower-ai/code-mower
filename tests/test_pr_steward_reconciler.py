@@ -196,19 +196,37 @@ class PrStewardCiCommentsTests(unittest.TestCase):
         with GateStateStore(":memory:", clock=srv.clock) as store:
             rec = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
             # Missing, zero, bool, empty, truncated, duplicate-SHA, invalid-SHA, and head-mismatch commit histories must withhold @mentions.
-            bad_cases = (
-                (31, None, [{"sha": SHA_A, "commit": {"message": "feat: a"}}]),
+            msg = "feat: x\n\nCODE_MOWER_BUILDER:cursor"
+            bad_cases: tuple[tuple[int, Any, list[dict[str, Any]]], ...] = (
+                (31, None, [{"sha": SHA_A, "commit": {"message": msg}}]),
                 (32, 0, []),
-                (33, 2, [{"sha": SHA_A, "commit": {"message": "feat: truncated"}}]),
-                (34, 2, [{"sha": SHA_A, "commit": {"message": "feat: dup"}}, {"sha": SHA_A, "commit": {"message": "feat: dup2"}}]),
-                (35, 2, [{"sha": "not-a-sha", "commit": {"message": "feat: bad"}}, {"sha": SHA_A, "commit": {"message": "feat: head"}}]),
-                (36, 1, [{"sha": SHA_B, "commit": {"message": "feat: stale-head"}}]),
+                (33, True, [{"sha": SHA_A, "commit": {"message": msg}}]),
+                (34, 2, [{"sha": SHA_A, "commit": {"message": msg}}]),
+                (35, 2, [{"sha": SHA_A, "commit": {"message": msg}}, {"sha": SHA_A, "commit": {"message": msg}}]),
+                (36, 2, [{"sha": "not-a-sha", "commit": {"message": msg}}, {"sha": SHA_A, "commit": {"message": msg}}]),
+                (37, 1, [{"sha": SHA_B, "commit": {"message": msg}}]),
             )
             for pr_n, cnt, rows in bad_cases:
+                prev_n = len(srv.posted_comments)
                 srv.setup_pr(pr_n, head_sha=SHA_A, checks=FAIL_A, commits=cnt)
                 srv.commits_override[pr_n] = rows
                 rec.reconcile_pr(REPO, pr_n)
-                self.assertNotIn("@cursor", srv.posted_comments[-1][1])
+                self.assertEqual((len(srv.posted_comments), srv.posted_comments[-1][0], "@cursor" in srv.posted_comments[-1][1]), (prev_n + 1, f"/repos/{REPO}/issues/{pr_n}/comments", False))
+            # Positive control: complete distinct 2-commit history ending at head_sha resolves @cursor.
+            prev_ok = len(srv.posted_comments)
+            srv.setup_pr(38, head_sha=SHA_A, checks=FAIL_A, commits=2)
+            srv.commits_override[38] = [{"sha": SHA_B, "commit": {"message": msg}}, {"sha": SHA_A, "commit": {"message": msg}}]
+            rec.reconcile_pr(REPO, 38)
+            self.assertEqual((len(srv.posted_comments), srv.posted_comments[-1][0], "@cursor" in srv.posted_comments[-1][1]), (prev_ok + 1, f"/repos/{REPO}/issues/38/comments", True))
+            # Same fail-closed check applies directly in _reconcile_active_pr_ops when lanes + builder_identity are configured.
+            pol_lanes = policy_parity.RepoPolicy(steward_surface_ci_failures=True, pr_ops_config={"lanes": {"codex": {"author_lane": "codex"}}, "builder_identity": {"fix_round_mentions": {"cursor": "@cursor"}}})
+            rec_lanes = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol_lanes}, state_store=store)
+            srv.setup_pr(39, head_sha=SHA_A, checks=FAIL_A, commits=None)
+            srv.commits_override[39] = [{"sha": SHA_A, "commit": {"message": msg}}]
+            ops_kw = dict(source="poll", delivery_id="", event_action="poll", previous_head_sha="", base_ref_changed=False, label_name="")
+            self.assertIsNone(rec_lanes._reconcile_active_pr_ops(_snap(39, pol_lanes), srv.prs[(REPO, 39)], **ops_kw)[1])
+            srv.prs[(REPO, 39)]["commits"] = 1
+            self.assertEqual(rec_lanes._reconcile_active_pr_ops(_snap(39, pol_lanes), srv.prs[(REPO, 39)], **ops_kw)[1], "cursor")
             # Local inflight busy claim: newer observation fences local + store claim and returns retry; strictly older observation is a no-op.
             srv.setup_pr(40, head_sha=SHA_A, checks=FAIL_A)
             tok40, _ = store.claim_steward_ci_comment(REPO, 40, min_snapshot_ts=srv.clock() - 2.0, now=srv.clock())
