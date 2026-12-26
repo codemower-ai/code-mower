@@ -110,12 +110,17 @@ def _is_broad_non_git_root(root: Path) -> bool:
 def _path_entry_is_local(entry: str, root: Path | None) -> bool:
     if root is None:
         return False
-    normalized = os.path.normpath(entry)
-    real_entry = Path(os.path.realpath(normalized))
-    norm_entry = Path(os.path.realpath(os.path.dirname(normalized) or ".")) / os.path.basename(normalized)
-    if _is_broad_non_git_root(root):
-        return real_entry == root or norm_entry == root
-    return real_entry.is_relative_to(root) or norm_entry.is_relative_to(root)
+    resolved_root = root.resolve()
+    real_entry = Path(os.path.realpath(entry))
+    stripped = entry.rstrip(os.sep) or os.sep
+    link_entry = Path(os.path.realpath(os.path.dirname(stripped) or ".")) / os.path.basename(stripped)
+    if _is_broad_non_git_root(resolved_root):
+        return real_entry == resolved_root or link_entry == resolved_root
+    return (
+        real_entry.is_relative_to(resolved_root)
+        or link_entry.is_relative_to(resolved_root)
+        or Path(os.path.normpath(entry)).is_relative_to(resolved_root)
+    )
 
 
 def minimal_probe_env(
@@ -142,11 +147,12 @@ def checkout_root(repo_root: Path | None = None) -> Path | None:
 def checkout_local(resolved: str, root: Path | None) -> bool:
     if root is None:
         return False
+    resolved_root = root.resolve()
     real_target = Path(os.path.realpath(resolved))
     real_dir = Path(os.path.realpath(os.path.dirname(resolved) or "."))
-    if _is_broad_non_git_root(root):
-        return real_target.parent == root or real_dir == root
-    return real_target.is_relative_to(root) or real_dir.is_relative_to(root)
+    if _is_broad_non_git_root(resolved_root):
+        return real_target.parent == resolved_root or real_dir == resolved_root
+    return real_target.is_relative_to(resolved_root) or real_dir.is_relative_to(resolved_root)
 
 
 def which_trusted(candidate: str, *, path: str | None, root: Path | None, which: Callable[..., str | None] = shutil.which) -> str | None:
