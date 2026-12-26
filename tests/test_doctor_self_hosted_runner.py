@@ -339,8 +339,8 @@ class SelfHostedRunnerDoctorTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            archive, empty_dir, outside = root / "archive", root / "empty", root / "outside"
-            for directory in (archive, empty_dir, outside):
+            archive, empty_dir, outside, shadow_dir = root / "archive", root / "empty", root / "outside", root / "shadow"
+            for directory in (archive, empty_dir, outside, shadow_dir):
                 directory.mkdir()
             for name in ("codex", "claude"):
                 (archive / name).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -354,7 +354,15 @@ class SelfHostedRunnerDoctorTests(unittest.TestCase):
                     lanes, run=fake_run, http_timeout=5, environ={"PATH": str(empty_dir)}, repo_root=outside,
                 )
             self.assertEqual([check.status for check in restricted], ["fail", "fail"])
-        self.assertEqual(called, [])
+            self.assertEqual(called, [])
+            (shadow_dir / "codex").symlink_to(archive / "codex")
+            (outside / "codex").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (outside / "codex").chmod(0o755)
+            fallback = check_runner_cli_auth(
+                [lanes[0]], run=fake_run, http_timeout=5, environ={"PATH": f"{shadow_dir}{os.pathsep}{outside}"}, repo_root=archive,
+            )
+            self.assertEqual(fallback[0].status, "pass")
+            self.assertEqual(Path(called[0][0]), outside / "codex")
 
     def test_runner_workflow_labels_fail_when_custom_label_is_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

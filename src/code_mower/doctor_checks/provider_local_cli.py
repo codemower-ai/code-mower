@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 from pathlib import Path
 from typing import Any, Mapping
@@ -26,7 +25,7 @@ from .provider_local_cli_probe_config import (
     local_cli_probe_env,
     local_cli_probe_timeout,
 )
-from .provider_probe_trust import checkout_local, minimal_probe_env
+from .provider_probe_trust import minimal_probe_env, which_trusted
 from .provider_probe import evaluate_json_probe, local_cli_probe_remediation
 from .privacy import auth_probe_output_detail
 
@@ -107,8 +106,8 @@ def check_local_cli(
         detail["protocol"] = str(provider_config["protocol"])
     search_path = version_env.get("PATH") if version_env is not None else None
     for command in commands:
-        resolved = shutil.which(command, path=search_path)
-        if resolved and not checkout_local(resolved, checkout_root):
+        resolved = which_trusted(command, path=search_path, root=checkout_root)
+        if resolved:
             version_detail = (
                 _local_cli_version_detail(
                     lane, command, resolved, detect_local_cli_version(resolved, version_env)
@@ -164,7 +163,7 @@ def check_local_cli_probe(
         )
     probe_env = minimal_probe_env(checkout_root) if minimal_env else None
     search_path = probe_env["PATH"] if probe_env is not None else None
-    resolved_pair = next(((c, r) for c in candidate_local_cli_commands(lane) if (r := shutil.which(c, path=search_path)) and not checkout_local(r, checkout_root)), None)
+    resolved_pair = next(((c, r) for c in candidate_local_cli_commands(lane) if (r := which_trusted(c, path=search_path, root=checkout_root))), None)
     if resolved_pair is None:
         command = local_cli_command(lane)
         reported_command = _local_cli_reported_value(lane, command)

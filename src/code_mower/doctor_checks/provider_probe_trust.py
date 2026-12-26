@@ -13,6 +13,7 @@ import dataclasses
 import functools
 import ipaddress
 import os
+import shutil
 import urllib.parse
 from pathlib import Path
 from typing import AbstractSet, Any, Mapping, Sequence
@@ -146,6 +147,17 @@ def checkout_local(resolved: str, root: Path | None) -> bool:
     if _is_broad_non_git_root(root):
         return real_target.parent == root or real_dir == root
     return real_target.is_relative_to(root) or real_dir.is_relative_to(root)
+
+
+def which_trusted(candidate: str, *, path: str | None, root: Path | None) -> str | None:
+    if os.path.dirname(candidate):
+        resolved = shutil.which(candidate, path=path)
+        return resolved if resolved and not checkout_local(resolved, root) else None
+    raw_path = os.environ.get("PATH", os.defpath) if path is None else path
+    for entry in raw_path.split(os.pathsep):
+        if entry and (resolved := shutil.which(candidate, path=entry)) and not checkout_local(resolved, root):
+            return resolved
+    return None
 
 
 def _http_host(url: str) -> str | None:

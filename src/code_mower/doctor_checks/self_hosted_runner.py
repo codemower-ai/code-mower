@@ -22,10 +22,10 @@ from .privacy import auth_probe_output_detail
 from .provider_local_cli_commands import candidate_local_cli_commands
 from .provider_probe import evaluate_json_probe, local_cli_probe_remediation
 from .provider_probe_trust import (
-    checkout_local,
     checkout_root,
     minimal_probe_env,
     trusted_cli_spec,
+    which_trusted,
 )
 
 try:  # pragma: no cover - fallback supports extracted tools shims.
@@ -288,8 +288,7 @@ def _resolve_trusted_runner_cli(
         (
             (candidate, resolved)
             for candidate in candidate_local_cli_commands(trusted_lane, env=environ)
-            if (resolved := shutil.which(candidate, path=child_env["PATH"]))
-            and not checkout_local(resolved, root)
+            if (resolved := which_trusted(candidate, path=child_env["PATH"], root=root))
         ),
         None,
     )
