@@ -32,6 +32,17 @@ from .doctor_checks import detect_repo_slug
 from .doctor_checks.github_api import _sanitized_http_status
 from .doctor_checks.github_branch import DEFAULT_GATE_STATUS_CONTEXT, GITHUB_ACTIONS_APP_ID
 from .doctor_checks.models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_WARN, DoctorCheck
+from .fleet_web_metadata import (
+    RELEASE_FACTS_CANDIDATES as RELEASE_FACTS_CANDIDATES,
+    _JS_IDENT_RE as _JS_IDENT_RE,
+    _JS_PKG_SPEC_RE as _JS_PKG_SPEC_RE,
+    _JS_SINGLE_STR_RE as _JS_SINGLE_STR_RE,
+    _JS_TRACKED_KEYS as _JS_TRACKED_KEYS,
+    _extract_release_fact_items as _extract_release_fact_items,
+    _parse_js_export_line as _parse_js_export_line,
+    _parse_js_release_facts as _parse_js_release_facts,
+    check_web_metadata as check_web_metadata,
+)
 from .github_app.profiles import PROFILES as CLOUD_GATE_PROFILES
 from .self_update import _parse_version, validate_version
 
@@ -48,10 +59,8 @@ _LABELER_APP_ID_RE = re.compile(r"\$\{\{[^}]*\bsecrets\.CODE_MOWER_APP_ID\b[^}]*
 _LABELER_APP_KEY_RE = re.compile(r"\$\{\{[^}]*\bsecrets\.CODE_MOWER_APP_PRIVATE_KEY\b[^}]*\}\}", re.IGNORECASE | re.DOTALL)
 DEFAULT_TIMEOUT, MAX_TIMEOUT, MAX_CONFIG_BYTES, MAX_HTTP_BYTES, MAX_FILE_BYTES, MAX_API_PAGES, MAX_COMPARE_CHECKS, MAX_WORKFLOW_FILES = 15.0, 60.0, 128 * 1024, 512 * 1024, 512 * 1024, 5, 20, 25
 CONSISTENT_REPO_VARS, RETIRED_REPO_VARS = ("CODE_MOWER_DECISION_AUTHORITIES", "CODE_MOWER_OWNER_LOGIN"), ("CODE_MOWER_CANDIDATE_RUN_ID",)
-STANDALONE_PIN_PATH, RELEASE_FACTS_CANDIDATES = "tools/code_mower_standalone_pin.env", ("release-facts.json", "src/data/release-facts.json", "data/release-facts.json", "public/release-facts.json", "src/lib/release-facts.generated.js")
+STANDALONE_PIN_PATH = "tools/code_mower_standalone_pin.env"
 MAX_BRANCH_PR_LOOKUPS, CLOSED_PR_LOOKUP_PER_PAGE = MAX_COMPARE_CHECKS, 10
-_JS_TRACKED_KEYS = frozenset({"CODE_MOWER_CLIENT_VERSION", "CODE_MOWER_CLIENT_RELEASE_TAG", "CODE_MOWER_CLIENT_PACKAGE_SPEC"})
-_JS_PKG_SPEC_RE = re.compile(r"^[ \t]*code[-_]mower(?:\[[ \t]*[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:[ \t]*,[ \t]*[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)*[ \t]*\])?[ \t]*==[ \t]*(\S+)[ \t]*\Z", re.IGNORECASE)
 _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}\Z")
 _WORKFLOW_USES_RE = re.compile(r"""(?m)(?:^\s*(?:-\s+)?|[{,]\s*)['"]?uses['"]?\s*:\s*(?P<q>['"]?)(?i:codemower-ai/code-mower)/\.github/workflows/[A-Za-z0-9._-]+\.ya?ml@(?P<ref>[^\s'"#,}]+)(?P=q)[ \t]*(?:#[ \t]*(?P<comment>\S+)(?:[ \t].*)?)?""")
 _RUNTIME_REF_RE = re.compile(r"""(?m)(?:^\s*|[{,]\s*)['"]?runtime_ref['"]?\s*:\s*(?P<q>['"]?)(?P<ref>[^\s'"#,}]+)(?P=q)[ \t]*(?:#[ \t]*(?P<comment>\S+)(?:[ \t].*)?)?""")
@@ -1082,116 +1091,12 @@ def _evaluate_pins(
     if len(shas_seen) > 1 and not mismatches: mismatches.append("conflicting commit SHA pins across files")  # noqa: E701
     detail = {"repo": repo, "target_version": target_ver, "target_sha": target_sha, "pins": safe_pins, "mismatches": mismatches}
     return DoctorCheck(cname, STATUS_FAIL, f"version/pin drift vs v{target_ver}: {', '.join(mismatches)}", detail=detail, remediation="Run `code-mower upgrade` in this repository to align pins.") if mismatches else (DoctorCheck(cname, STATUS_WARN, f"SHA pin unverified (target commit SHA unknown): {', '.join(unverified)}", detail=detail) if unverified else DoctorCheck(cname, STATUS_PASS, f"pins match v{target_ver}", detail=detail))
-_JS_IDENT_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*\Z", re.ASCII)
-_JS_SINGLE_STR_RE = re.compile(r"^'[^'\\\x00-\x1f]*'\Z")
-
-
-def _parse_js_export_line(line: str) -> tuple[str, str] | None:
-    if not line.startswith("export") or len(line) <= 6 or line[6] not in (" ", "\t"):
-        return None
-    rest = line[6:].lstrip(" \t")
-    if not rest.startswith("const") or len(rest) <= 5 or rest[5] not in (" ", "\t"):
-        return None
-    rest = rest[5:].lstrip(" \t")
-    if "=" not in rest:
-        return None
-    lhs, rhs = rest.split("=", 1)
-    key = lhs.rstrip(" \t")
-    if not _JS_IDENT_RE.fullmatch(key):
-        return None
-    raw_lit = rhs.strip(" \t")
-    if raw_lit.endswith(";"):
-        raw_lit = raw_lit[:-1].rstrip(" \t")
-    if raw_lit.endswith("const"):
-        before_const = raw_lit[:-5]
-        if before_const and before_const[-1] in (" ", "\t"):
-            before_as = before_const.rstrip(" \t")
-            if before_as.endswith("as"):
-                before_as_sep = before_as[:-2]
-                if before_as_sep and before_as_sep[-1] in (" ", "\t"):
-                    raw_lit = before_as_sep.rstrip(" \t")
-    return (key, raw_lit) if raw_lit else None
-
-
-def _parse_js_release_facts(rf_path: str, rf_text: str) -> tuple[list[tuple[str, str]], str | None]:
-    rf_text = rf_text.removeprefix("\ufeff")
-    if any(ch in rf_text for ch in ("\u2028", "\u2029", "\x00")):
-        return [], "unsupported JS release-facts syntax"
-    items: list[tuple[str, str]] = []
-    seen: set[str] = set()
-    for raw_line in rf_text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-        line = raw_line.strip(" \t")
-        if not line or line.startswith("//"):
-            continue
-        parsed = _parse_js_export_line(line)
-        if parsed is None:
-            return [], "unsupported JS release-facts syntax"
-        key, raw_lit = parsed
-        if key in seen:
-            return [], f"duplicate JS export: {key}"
-        seen.add(key)
-        if _JS_SINGLE_STR_RE.fullmatch(raw_lit):
-            val: Any = raw_lit[1:-1]
-        else:
-            try:
-                val = json.loads(raw_lit)
-            except (ValueError, RecursionError):
-                return [], f"unparsed {key} declaration"
-            if not (val is None or isinstance(val, (str, bool, int)) or (isinstance(val, float) and math.isfinite(val))):
-                return [], f"unparsed {key} declaration"
-        if key in _JS_TRACKED_KEYS:
-            if not isinstance(val, str):
-                return [], f"unparsed {key} declaration"
-            norm_val = val
-            if key == "CODE_MOWER_CLIENT_PACKAGE_SPEC":
-                norm_val = pm.group(1) if (pm := _JS_PKG_SPEC_RE.fullmatch(val)) else ""
-            items.append((f"{rf_path}:{key}", norm_val))
-    return items, None
-
-
-def _extract_release_fact_items(rf_path: str, rf_text: str) -> tuple[list[tuple[str, str]], str | None]:
-    if rf_path.lower().endswith((".js", ".mjs", ".cjs", ".ts")):
-        return _parse_js_release_facts(rf_path, rf_text)
-    rf_data = _json_or_none(rf_text)
-    if not isinstance(rf_data, Mapping):
-        return [], "invalid JSON"
-    rf_items = [(f"{rf_path}:{k}", v.strip()) for k in ("version", "latestVersion", "latest_version", "cliVersion", "publicClientVersion", "release") if isinstance(v := rf_data.get(k), str) and v.strip()] + ([(f"{rf_path}:publicClient.version", rf_pub["version"].strip())] if isinstance(rf_pub := rf_data.get("publicClient"), Mapping) and isinstance(rf_pub.get("version"), str) and rf_pub["version"].strip() else [])
-    return rf_items, None
-
-
 def _check_web_metadata(gh_api: GhApiFn, repo: str, target_ver: str, *, timeout: float) -> DoctorCheck | None:
-    cname = f"fleet.repo.{repo}.web_metadata"
-    pkg_text, status, err = _fetch_file(gh_api, repo, "package.json", timeout=timeout)
-    if err is not None: return None if status == 404 else DoctorCheck(cname, STATUS_WARN, f"could not read package.json: {err}", detail={"repo": repo})  # noqa: E701
-    if not isinstance(pkg := _json_or_none(pkg_text or ""), Mapping) or ("codemower" in pkg and not isinstance(pkg.get("codemower"), Mapping)): return DoctorCheck(cname, STATUS_FAIL, "package.json is invalid JSON or invalid codemower block", detail={"repo": repo})  # noqa: E701
-    if not isinstance(cm := pkg.get("codemower"), Mapping): return None  # noqa: E701
-    observed, drifted, pub, safe_ver = {}, [], cm.get("publicClient"), (lambda val: val if _norm_ver(val) is not None else "<redacted>")
-    raw_pub = pub.get("version") if isinstance(pub, Mapping) else cm.get("version")
-    if isinstance(raw_pub, str) and (rp := raw_pub.strip()):
-        observed["package.json:codemower.publicClient.version"] = safe_ver(rp)
-        if not (norm := _norm_ver(rp)) or not _vers_equal(norm, target_ver):
-            drifted.append(f"package.json ({safe_ver(rp)} != v{target_ver})")
-    else:
-        drifted.append("package.json codemower.publicClient.version missing")
-    declared_rf, rf_clean = cm.get("releaseFactsPath"), (cm.get("releaseFactsPath").strip() if isinstance(cm.get("releaseFactsPath"), str) else "")
-    rf_valid = bool(rf_clean) and _safe_ref(rf_clean) and not any(c in rf_clean for c in ("\\", "?", "#"))
-    if declared_rf is not None and not rf_valid: drifted.append("invalid codemower.releaseFactsPath")  # noqa: E701
-    rf_found, rf_found_path = False, None
-    for rf_path in dict.fromkeys(([rf_clean] if rf_valid else []) if declared_rf is not None else RELEASE_FACTS_CANDIDATES):
-        rf_text, rf_status, rf_err = _fetch_file(gh_api, repo, rf_path, timeout=timeout)
-        if rf_err is not None and rf_status == 404 and declared_rf is None: continue  # noqa: E701
-        rf_found, rf_found_path = True, rf_path
-        if rf_err is not None:
-            drifted.append(f"{rf_path} {'missing (HTTP 404)' if rf_status == 404 else f'unreadable ({rf_err})'}")
-            break
-        rf_items, rf_parse_err = _extract_release_fact_items(rf_path, rf_text or "")
-        if rf_parse_err is not None:
-            drifted.append(f"{rf_path} unreadable ({rf_parse_err})")
-            break
-        drifted.extend([f"{rf_path} missing version field"] if not rf_items else [f"{lb} ({safe_ver(v)} != v{target_ver})" for lb, v in rf_items if (observed.__setitem__(lb, safe_ver(v)) or (v != f"v{target_ver}" if lb.endswith(":CODE_MOWER_CLIENT_RELEASE_TAG") else (not (n := _norm_ver(v)) or not _vers_equal(n, target_ver))))])
-        break
-    detail = {"repo": repo, "target_version": target_ver, "observed": observed, "drifted": drifted, "release_facts_found": rf_found, **({"release_facts_path": rf_found_path} if rf_found_path else {})}
-    return DoctorCheck(cname, STATUS_FAIL, f"web metadata drift: {', '.join(drifted)}", detail=detail, remediation="Sync package.json codemower.publicClient.version and release-facts with the latest release.") if drifted else (DoctorCheck(cname, STATUS_PASS, f"web metadata aligned at v{target_ver}", detail=detail) if rf_found else DoctorCheck(cname, STATUS_WARN, f"package.json aligned at v{target_ver}, but no release-facts file found", detail=detail))
+    return check_web_metadata(
+        repo,
+        target_ver,
+        fetch_file=lambda path: _fetch_file(gh_api, repo, path, timeout=timeout),
+    )
 def _yaml_job_comments(text: str) -> dict[tuple[str, str], str]:
     root, lines = yaml.compose(text, Loader=yaml.BaseLoader), text.splitlines()
     mget = lambda n, k: next((v for kn, v in n.value if isinstance(kn, yaml.ScalarNode) and kn.value == k), None) if isinstance(n, yaml.MappingNode) else None  # noqa: E731
