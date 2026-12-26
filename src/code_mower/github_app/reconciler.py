@@ -196,13 +196,6 @@ def _is_internal_code_mower_check(
     return _INTERNAL_HOUSEKEEPING_WORKFLOW_RE.fullmatch(wf_lower) is not None
 
 
-_NON_TERMINAL_CI_WEBHOOK_ACTIONS: Mapping[str, frozenset[str]] = {
-    "workflow_run": frozenset({"requested", "in_progress"}),
-    "check_suite": frozenset({"requested", "rerequested"}),
-    "check_run": frozenset({"in_progress", "rerequested", "requested_action"}),
-}
-
-
 def _is_self_echo_webhook(
     event: WebhookEvent,
     *,
@@ -227,7 +220,8 @@ def _is_self_echo_webhook(
 
 
 def _is_non_terminal_ci_webhook(event: WebhookEvent) -> bool:
-    if event.action in _NON_TERMINAL_CI_WEBHOOK_ACTIONS.get(event.event_type, ()):
+    # GitHub UI action-button clicks never change CI or audit check state.
+    if event.event_type == "check_run" and event.action == "requested_action":
         return True
     if event.event_type != "check_run" or event.action != "created":
         return False

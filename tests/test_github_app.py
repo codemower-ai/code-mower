@@ -9568,14 +9568,8 @@ class CliServerAndPackagingTests(unittest.TestCase):
         self.assertEqual(res_own_cr.status, "ignored_self_echo")
         self.assertEqual(api_calls, [])
 
-        # 2. Non-terminal CI events & non-audit internal check_run created -> ignored_non_terminal_event (0 calls).
+        # 2. Stateless non-terminal internal/UI events -> ignored_non_terminal_event (0 calls).
         ignored_cases = (
-            ("workflow_run", {"action": "requested", "workflow_run": {"head_sha": SHA_A}}),
-            ("workflow_run", {"action": "in_progress", "workflow_run": {"head_sha": SHA_A}}),
-            ("check_suite", {"action": "requested", "check_suite": {"head_sha": SHA_A}}),
-            ("check_suite", {"action": "rerequested", "check_suite": {"head_sha": SHA_A}}),
-            ("check_run", {"action": "in_progress", "check_run": {"head_sha": SHA_A, "name": "ci/build", "status": "in_progress"}}),
-            ("check_run", {"action": "rerequested", "check_run": {"head_sha": SHA_A, "name": "ci/build", "status": "queued"}}),
             ("check_run", {"action": "requested_action", "check_run": {"head_sha": SHA_A, "name": "ci/build", "status": "completed"}}),
             ("check_run", {"action": "created", "check_run": {"head_sha": SHA_A, "name": "code-mower/gate", "status": "queued"}}),
             ("check_run", {"action": "created", "check_run": {"head_sha": SHA_A, "name": f"Local audit pr=901 comment=12 digest={'0' * 64}", "status": "in_progress"}}),
@@ -9593,7 +9587,7 @@ class CliServerAndPackagingTests(unittest.TestCase):
         try:
             http_cases = (
                 ("d-http-echo", "status", {"sha": SHA_A, "context": "code-mower/gate", "state": "success", "sender": {"login": "code-mower-app[bot]"}}, "ignored_self_echo"),
-                ("d-http-nonterm", "workflow_run", {"action": "in_progress", "workflow_run": {"head_sha": SHA_A}}, "ignored_non_terminal_event"),
+                ("d-http-nonterm", "check_run", {"action": "requested_action", "check_run": {"head_sha": SHA_A, "name": "ci/build", "status": "completed"}}, "ignored_non_terminal_event"),
             )
             for did, ev_type, pl, expected_status in http_cases:
                 raw = json.dumps({"repository": {"id": 101, "full_name": "acme/widget"}, **pl}).encode("utf-8")
@@ -9612,15 +9606,21 @@ class CliServerAndPackagingTests(unittest.TestCase):
             thread.join(timeout=5.0)
         self.assertEqual(api_calls, [])
 
-        # 4. Forged/unverified gate statuses, external statuses, external audit reruns/completions,
-        # external check_run created, and terminal completed events MUST dispatch normally.
+        # 4. Forged/unverified gate statuses, external statuses, CI start/rerun signals, external audit reruns/completions,
+        # external check_run created, and terminal completed events MUST dispatch normally (fail closed).
         dispatched_cases = (
             ("status", {"sha": SHA_A, "context": "code-mower/gate", "state": "success", "sender": {"login": "intruder"}}),
             ("status", {"sha": SHA_A, "context": "code-mower/gate", "state": "success"}),
             ("status", {"sha": SHA_A, "context": "ci/build", "state": "success", "sender": {"login": "ci-bot"}}),
             ("status", {"sha": SHA_A, "context": "code-mower/audit/codex", "state": "success", "sender": {"login": "trusted-auditor[bot]"}}),
+            ("workflow_run", {"action": "requested", "workflow_run": {"head_sha": SHA_A}}),
+            ("workflow_run", {"action": "in_progress", "workflow_run": {"head_sha": SHA_A}}),
             ("workflow_run", {"action": "completed", "workflow_run": {"head_sha": SHA_A}}),
+            ("check_suite", {"action": "requested", "check_suite": {"head_sha": SHA_A}}),
+            ("check_suite", {"action": "rerequested", "check_suite": {"head_sha": SHA_A}}),
             ("check_suite", {"action": "completed", "check_suite": {"head_sha": SHA_A}}),
+            ("check_run", {"action": "rerequested", "check_run": {"head_sha": SHA_A, "name": "ci/build", "status": "queued"}}),
+            ("check_run", {"action": "rerequested", "check_run": {"head_sha": SHA_A, "name": "code-mower/audit/codex", "status": "queued", "app": {"slug": "dedicated-reviewer-app"}}}),
             ("check_run", {"action": "completed", "check_run": {"head_sha": SHA_A, "name": "ci/build", "status": "completed"}}),
             ("check_run", {"action": "completed", "check_run": {"head_sha": SHA_A, "name": "code-mower/audit/codex", "status": "completed", "app": {"slug": "dedicated-reviewer-app"}}}),
             ("check_run", {"action": "created", "check_run": {"head_sha": SHA_A, "name": "code-mower/audit/codex", "status": "queued", "app": {"slug": "dedicated-reviewer-app"}}}),
