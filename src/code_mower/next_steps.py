@@ -145,6 +145,7 @@ def build_next_steps(
     advanced: bool = False,
     config_path: str | None = None,
     config: Mapping[str, Any] | None = None,
+    provider_templates_path: str | None = None,
 ) -> Mapping[str, Any]:
     _validate_repo_and_pr(repo, pr)
     quoted_repo = shlex.quote(repo)
@@ -163,6 +164,12 @@ def build_next_steps(
     ]
     alpha_package_spec = shlex.quote(current_alpha_package_spec())
     quoted_profile = shlex.quote(profile)
+    templates_flag = (
+        f" --provider-templates {shlex.quote(provider_templates_path)}"
+        if provider_templates_path
+        else ""
+    )
+    providers_list_command = f"code-mower providers{templates_flag} list"
     if config_path:
         config_arg = shlex.quote(config_path)
         plan_step = {
@@ -193,7 +200,10 @@ def build_next_steps(
             plan_step = {
                 "id": "render-easy-config",
                 "title": "Render the starter policy plan",
-                "command": f"code-mower init --preset {init_preset} --dry-run",
+                "command": (
+                    f"code-mower init --preset {init_preset} "
+                    "--dry-run --output-dir .code-mower.generated"
+                ),
                 "why": (
                     "Previews the starter .code-mower/policy.yml and docs/SECURITY.md "
                     "without mutating the repository."
@@ -215,20 +225,25 @@ def build_next_steps(
             plan_step = {
                 "id": "render-easy-config",
                 "title": "Inspect available reviewer lanes for this profile",
-                "command": "code-mower providers list",
+                "command": providers_list_command,
                 "why": (
                     "`code-mower init` only scaffolds starter codex/claude lanes; "
                     f"review the provider catalog for profile `{profile}` before "
                     "updating your repository configuration."
                 ),
             }
+            inspect_command = (
+                f"code-mower providers{templates_flag} show {shlex.quote(lanes[0])}"
+                if lanes
+                else "code-mower init --preset team --dry-run --output-dir .code-mower.generated"
+            )
             apply_step = {
                 "id": "write-reviewable-config",
-                "title": "Validate your active repository policy",
-                "command": "code-mower policy validate",
+                "title": "Inspect the selected lane configuration",
+                "command": inspect_command,
                 "why": (
-                    "Validates the repository's active policy fail-closed without "
-                    "creating a conflicting config or overwriting selected reviewer lanes."
+                    "Shows the selected provider template details without creating a "
+                    "conflicting config or overwriting selected reviewer lanes."
                 ),
             }
         if profile == DEFAULT_PROFILE:
@@ -292,7 +307,7 @@ def build_next_steps(
         steps[3] = {
             "id": "choose-reviewers",
             "title": "Inspect available independent reviewers",
-            "command": "code-mower providers list",
+            "command": providers_list_command,
             "why": "This selection has no configured reviewer lanes. Select reviewers or establish a manual independent review process before merging.",
         }
 
@@ -348,7 +363,7 @@ def build_next_steps(
         "advanced_command": (
             f"code-mower next-steps --profile {quoted_profile} --repo {quoted_repo} "
             f"--pr {pr} --advanced"
-            + (f" --config {shlex.quote(config_path)}" if config_path else "")
+            + (f" --config {shlex.quote(config_path)}" if config_path else templates_flag)
         ),
         "steps": steps,
     }
@@ -624,6 +639,7 @@ def main(argv: list[str] | None = None) -> int:
             advanced=args.advanced,
             config_path=config_path,
             config=config,
+            provider_templates_path=args.provider_templates,
         )
     except ConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)

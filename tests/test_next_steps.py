@@ -162,21 +162,33 @@ class NextStepsTests(unittest.TestCase):
                 for step in (init_plan, init_apply):
                     for removed in ("--easy", "--profile", "--set-transport"):
                         self.assertNotIn(removed, step["command"])
+                    self.assertIn("--output-dir .code-mower.generated", step["command"])
                 self.assertNotIn("--easy", doctor_step["command"])
                 with tempfile.TemporaryDirectory() as tmp, chdir(tmp), redirect_stdout(io.StringIO()):
                     self.assertEqual(cli.main(shlex.split(init_plan["command"])[1:]), 0)
                     self.assertEqual(cli.main(shlex.split(init_apply["command"])[1:]), 0)
                     self.assertTrue((Path(tmp) / ".code-mower.generated/.code-mower/policy.yml").is_file())
         custom_plan = next_steps.build_next_steps(
-            self.templates, profile="saas_research", repo="team/project"
+            self.templates,
+            profile="saas_research",
+            repo="team/project",
+            provider_templates_path=str(CATALOG),
         )
-        self.assertEqual(custom_plan["steps"][0]["command"], "code-mower providers list")
-        self.assertEqual(custom_plan["steps"][1]["command"], "code-mower policy validate")
+        self.assertEqual(
+            shlex.split(custom_plan["steps"][0]["command"]),
+            ["code-mower", "providers", "--provider-templates", str(CATALOG), "list"],
+        )
+        self.assertEqual(
+            shlex.split(custom_plan["steps"][1]["command"]),
+            ["code-mower", "providers", "--provider-templates", str(CATALOG), "show", "gitar"],
+        )
+        self.assertIn(f"--provider-templates {shlex.quote(str(CATALOG))}", custom_plan["advanced_command"])
         self.assertNotIn("code-mower init", custom_plan["steps"][0]["command"])
         self.assertNotIn("code-mower init", custom_plan["steps"][1]["command"])
         self.assertNotIn("--easy", custom_plan["steps"][2]["command"])
         with redirect_stdout(io.StringIO()):
             self.assertEqual(cli.main(shlex.split(custom_plan["steps"][0]["command"])[1:]), 0)
+            self.assertEqual(cli.main(shlex.split(custom_plan["steps"][1]["command"])[1:]), 0)
         plan = next_steps.build_next_steps(
             self.templates, repo="team/project", config_path=str(STARTER)
         )
