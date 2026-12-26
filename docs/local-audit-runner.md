@@ -390,8 +390,9 @@ clone with a sparse checkout, so PR-authored rules, hooks, and MCP servers
 never reach the Devin CLI; the diff under review still shows changes to those
 files. The CLI also runs with an isolated throwaway `HOME` holding only a copy
 of the operator's Devin `credentials.toml` and a user config that disables
-every `read_config_from` import, never the operator's real home or other
-agents' credentials. So that no operator restriction is silently dropped, the
+every `read_config_from` import and denies reads and writes under the
+operator's real home by absolute path, never the operator's real home or
+other agents' credentials. So that no operator restriction is silently dropped, the
 run fails closed unless the operator's Devin user config is absent or strict
 JSON setting only `agent`, `theme_mode`, `read_config_from`, or `mcpServers`.
 Configuration other agents would contribute through imports does not apply to

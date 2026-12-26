@@ -1195,10 +1195,12 @@ class TestDisposableHeadCheckout(_DevinCliAuditTestCase):
         )
         self.assertEqual(logs["cred"].read_text(encoding="utf-8"), credential.read_text(encoding="utf-8"))
         isolated_config = json.loads(logs["config"].read_text(encoding="utf-8"))
-        self.assertEqual(set(isolated_config), {"read_config_from"})
+        self.assertEqual(set(isolated_config), {"read_config_from", "permissions"})
+        self.assertIn(f"Read({operator_home.resolve()}/**)", isolated_config["permissions"]["deny"])
         imports = isolated_config["read_config_from"]
         self.assertEqual(set(imports), set(devin_cli_audit._DEVIN_CONFIG_IMPORT_SOURCES))
-        self.assertFalse(any(imports.values()))
+        self.assertTrue(imports and not any(imports.values()))
+        self.assertTrue({"claude", "agents_standard", "cloud"} <= set(imports))
         self.assertFalse((self.repo / "PWNED").exists())
 
     def test_operator_config_with_restrictions_fails_closed(self) -> None:
