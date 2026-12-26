@@ -128,15 +128,29 @@ class ClassifyCiScopeTests(unittest.TestCase):
             self.assertEqual((sc_lazy.run_board, sc_lazy.exclude_test_prefixes), (False, _without("test_github_app")))
             sc_boundary_mod = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/policy_profiles.py")), repo)
             self.assertEqual((sc_boundary_mod.run_board, sc_boundary_mod.exclude_test_prefixes), (True, _without("test_board")))
+            (repo / "src" / "code_mower" / "policy_profiles.py").write_text("def helper():\n    from .github_app.reconciler import X\n    return X\nVAL = helper()\n", encoding="utf-8")
+            sc_init_call = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/github_app/reconciler.py")), repo)
+            self.assertEqual((sc_init_call.run_board, sc_init_call.exclude_test_prefixes), (True, _without("test_board", "test_github_app")))
             (repo / "src" / "code_mower" / "policy_profiles.py").write_text("from .github_app.reconciler import X\n", encoding="utf-8")
             sc_top_fail_closed = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/github_app/reconciler.py")), repo)
             self.assertEqual((sc_top_fail_closed.run_board, sc_top_fail_closed.exclude_test_prefixes), (True, _without("test_board", "test_github_app")))
             (repo / "src" / "code_mower" / "board_helper.py").write_text("B = 1\n", encoding="utf-8")
-            # Optional/non-base top-level static or dynamic import in a changed module fails closed to run_release_rehearsal=True.
-            for body in ("import keyring\nVALUE = 1\n", "import importlib\nM = importlib.import_module('keyring')\n"):
+            # Optional/non-base static, dynamic, or initializer-called import fails closed to run_release_rehearsal=True.
+            (repo / "src" / "code_mower" / "init_helper.py").write_text("def _boot():\n    import keyring\n    return keyring\nBOOT = _boot()\n", encoding="utf-8")
+            (repo / "src" / "code_mower" / "lazy_ext.py").write_text("def load():\n    import keyring\n    return keyring\n", encoding="utf-8")
+            for body in (
+                "import keyring\nVALUE = 1\n",
+                "import importlib\nM = importlib.import_module('keyring')\n",
+                "def _load():\n    import keyring\n    return keyring\nVAL = _load()\n",
+                "from . import init_helper\nVALUE = 1\n",
+                "from . import lazy_ext\nVAL = lazy_ext.load()\n",
+                "from .lazy_ext import load\nVAL = load()\n",
+            ):
                 (repo / "src" / "code_mower" / "isolated.py").write_text(body, encoding="utf-8")
                 sc_opt_dep = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/isolated.py")), repo)
-                self.assertEqual((sc_opt_dep.run_board, sc_opt_dep.run_graph_containment, sc_opt_dep.run_release_rehearsal), (False, False, True))
+                self.assertEqual((sc_opt_dep.run_board, sc_opt_dep.run_graph_containment, sc_opt_dep.run_release_rehearsal), (False, False, True), msg=body)
+            (repo / "src" / "code_mower" / "init_helper.py").unlink()
+            (repo / "src" / "code_mower" / "lazy_ext.py").unlink()
             (repo / "src" / "code_mower" / "isolated.py").write_text("VALUE = 1\n", encoding="utf-8")
             # Escaped/exported dynamic import alias, match-case shadowed constant, fromlist dynamic, and prefix parents
             self.assertEqual(classifier._resolve_imports(set(), {"code_mower.plugins.sub"}, {"code_mower", "code_mower.plugins", "code_mower.plugins.sub", "code_mower.plugins.sub.x"}), {"code_mower", "code_mower.plugins", "code_mower.plugins.sub", "code_mower.plugins.sub.x"})

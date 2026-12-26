@@ -224,19 +224,33 @@ def shard_test_files(
     return par_buckets[shard_index - 1], ser_buckets[shard_index - 1]
 
 
+def _checkout_lock_root(start_dir: Path) -> Path:
+    resolved = start_dir.resolve()
+    for candidate in (resolved, *resolved.parents):
+        if (candidate / ".git").exists() or (candidate / "pyproject.toml").is_file():
+            return candidate
+    return resolved
+
+
+def _checkout_lock_path(start_dir: Path) -> Path:
+    checkout_root = _checkout_lock_root(start_dir)
+    digest = hashlib.blake2b(str(checkout_root).encode("utf-8"), digest_size=8).hexdigest()
+    base = Path("/tmp") if (os.name == "posix" and os.path.isdir("/tmp") and os.access("/tmp", os.W_OK | os.X_OK)) else Path(tempfile.gettempdir())
+    lock_dir = base / f"cm-unittest-{os.getuid()}"
+    lock_dir.mkdir(mode=0o700, exist_ok=True)
+    st = os.lstat(lock_dir)
+    if not os.path.isdir(lock_dir) or lock_dir.is_symlink() or st.st_uid != os.getuid() or (st.st_mode & 0o077):
+        raise PermissionError(f"unsafe shard lock directory: {lock_dir}")
+    return lock_dir / f"shard_{digest}.lock"
+
+
 @contextlib.contextmanager
 def _checkout_phase_lock(start_dir: Path, *, exclusive: bool, enabled: bool) -> Iterator[None]:
     """Coordinate parallel (shared) vs serial (exclusive) phases across concurrent local shards."""
     if not enabled or fcntl is None:
         yield
         return
-    digest = hashlib.blake2b(str(start_dir.resolve()).encode("utf-8"), digest_size=8).hexdigest()
-    lock_dir = Path(_worker_tempdir_parent() or tempfile.gettempdir()) / f"cm-unittest-{os.getuid()}"
-    lock_dir.mkdir(mode=0o700, exist_ok=True)
-    st = os.lstat(lock_dir)
-    if not os.path.isdir(lock_dir) or lock_dir.is_symlink() or st.st_uid != os.getuid() or (st.st_mode & 0o077):
-        raise PermissionError(f"unsafe shard lock directory: {lock_dir}")
-    lock_path = lock_dir / f"shard_{digest}.lock"
+    lock_path = _checkout_lock_path(start_dir)
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
     with os.fdopen(fd, "a+", encoding="utf-8") as fh:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)

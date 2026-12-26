@@ -40,7 +40,7 @@ _LAZY_BOUNDARY_EDGES: dict[str, frozenset[str]] = {
     "code_mower.doctor": frozenset({"code_mower.doctor_fleet"}),
 }
 _PARSE_CACHE_MAX = 2048
-_PARSE_CACHE: dict[tuple[bytes, str, str, tuple[object, ...]], tuple[frozenset[str], frozenset[str], frozenset[str], bool]] = {}
+_PARSE_CACHE: dict[tuple[bytes, str, str, tuple[object, ...]], tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str], frozenset[str], bool]] = {}
 ALLOWED_EXCLUDE_TEST_PREFIXES = (
     "test_acp", "test_board", "test_context_graph", "test_devin",
     "test_github_app", "test_jira", "test_release_campaigns", "test_slack",
@@ -138,23 +138,78 @@ def _resolve_dynamic_arg(expr: ast.expr, consts: dict[str, str]) -> str | None:
     return cand if _DOTTED_MOD_RE.match(cand) else None
 
 
-def _iter_import_time_imports(tree: ast.Module) -> set[int]:
+def _is_main_guard(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.If)
+        and isinstance(node.test, ast.Compare)
+        and isinstance(node.test.left, ast.Name)
+        and node.test.left.id == "__name__"
+        and len(node.test.ops) == 1
+        and isinstance(node.test.ops[0], ast.Eq)
+        and len(node.test.comparators) == 1
+        and isinstance(node.test.comparators[0], ast.Constant)
+        and node.test.comparators[0].value == "__main__"
+    )
+
+
+def _dotted_call_parts(expr: ast.expr) -> list[str] | None:
+    parts: list[str] = []
+    cur: ast.expr = expr
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if not isinstance(cur, ast.Name):
+        return None
+    parts.append(cur.id)
+    parts.reverse()
+    return parts
+
+
+def _iter_import_time_nodes(tree: ast.Module) -> tuple[set[int], list[list[str]]]:
+    fn_nodes: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            fn_nodes.setdefault(node.name, []).append(node)
     ids: set[int] = set()
+    calls: list[list[str]] = []
+    seen_fns: set[str] = set()
     stack: list[ast.AST] = list(tree.body)
+
+    def _enqueue_callee(expr: ast.expr) -> None:
+        if parts := _dotted_call_parts(expr):
+            calls.append(parts)
+            if (name := parts[-1]) in fn_nodes and name not in seen_fns:
+                seen_fns.add(name)
+                for fn in fn_nodes[name]:
+                    stack.extend(fn.body)
+
     while stack:
         node = stack.pop()
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        if _is_main_guard(node):
+            stack.extend(node.orelse)
             continue
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in node.decorator_list:
+                _enqueue_callee(dec)
+                stack.append(dec)
+            stack.extend(node.args.defaults)
+            stack.extend(d for d in node.args.kw_defaults if d is not None)
+            continue
+        if isinstance(node, ast.ClassDef):
+            for dec in node.decorator_list:
+                _enqueue_callee(dec)
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             ids.add(id(node))
-        else:
-            stack.extend(ast.iter_child_nodes(node))
-    return ids
+            continue
+        if isinstance(node, ast.Call):
+            _enqueue_callee(node.func)
+        stack.extend(ast.iter_child_nodes(node))
+    return ids, calls
 
 
 def _parse_module_imports(
     path: Path, mod: str, pkg: str, dynamic_dispatch: dict[tuple[str, str, tuple[str, ...]], tuple[tuple[str, ...], tuple[str, ...]]]
-) -> tuple[frozenset[str], frozenset[str], frozenset[str], bool]:
+) -> tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str], frozenset[str], bool]:
     raw_bytes = path.read_bytes()
     mod_dispatch = tuple(sorted((k[1], k[2], v[0], v[1]) for k, v in dynamic_dispatch.items() if k[0] == mod))
     cache_key = (hashlib.blake2b(raw_bytes, digest_size=16).digest(), mod, pkg, mod_dispatch)
@@ -162,14 +217,16 @@ def _parse_module_imports(
         return cached
     source = raw_bytes.decode("utf-8")
     tree = ast.parse(source, filename=str(path))
-    import_time_ids = _iter_import_time_imports(tree)
-    imports, top_imports, prefixes, opaque = set(), set(), set(), False
+    import_time_ids, import_time_calls = _iter_import_time_nodes(tree)
+    imports, top_imports, prefixes, bindings, called_direct, called_owners, opaque = set(), set(), set(), {}, set(), set(), False
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             targets = {alias.name for alias in node.names}
             imports.update(targets)
             if id(node) in import_time_ids:
                 top_imports.update(targets)
+                for a in node.names:
+                    bindings[a.asname or a.name.split(".", 1)[0]] = a.name if a.asname else a.name.split(".", 1)[0]
         elif isinstance(node, ast.ImportFrom):
             base = node.module or ""
             if node.level > 0:
@@ -181,9 +238,20 @@ def _parse_module_imports(
                 imports.update(targets)
                 if id(node) in import_time_ids:
                     top_imports.update(targets)
+                    for a in node.names:
+                        if a.name == "*":
+                            called_owners.add(base)
+                        else:
+                            bindings[a.asname or a.name] = f"{base}.{a.name}"
             if node.level == 0 and node.module in {"importlib", "importlib.util", "builtins"}:
                 if any(a.name in _DYNAMIC_IMPORT_NAMES and a.asname is not None for a in node.names):
                     opaque = True
+    for parts in import_time_calls:
+        if (bound := bindings.get(parts[0])) is not None:
+            if len(parts) == 1:
+                called_direct.add(bound)
+            else:
+                called_owners.add(".".join([bound, *parts[1:-1]]))
     if not opaque and (not source.isascii() or any(name in source for name in _DYNAMIC_IMPORT_NAMES)):
         consts = _collect_unshadowed_str_consts(tree)
         safe_ref_ids: set[int] = set()
@@ -207,7 +275,7 @@ def _parse_module_imports(
             for n in ast.walk(tree)
         ):
             opaque = True
-    result = (frozenset(imports), frozenset(top_imports), frozenset(prefixes), opaque)
+    result = (frozenset(imports), frozenset(top_imports), frozenset(prefixes), frozenset(called_direct), frozenset(called_owners), opaque)
     if len(_PARSE_CACHE) >= _PARSE_CACHE_MAX:
         _PARSE_CACHE.clear()
     _PARSE_CACHE[cache_key] = result
@@ -298,7 +366,7 @@ def _classify_code_scope(
         if key not in cache:
             pkg = mod if py_file.name == "__init__.py" else (mod.rsplit(".", 1)[0] if "." in mod else "")
             try:
-                raw_imps, top_imps, raw_pfxs, opaque = _parse_module_imports(py_file, mod, pkg, dynamic_dispatch)
+                raw_imps, top_imps, raw_pfxs, _, _, opaque = _parse_module_imports(py_file, mod, pkg, dynamic_dispatch)
             except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
                 cache[key] = None
             else:
@@ -315,25 +383,31 @@ def _classify_code_scope(
     def has_startup_dep_risk() -> bool:
         src_top_names = {p.stem for p in (src_root / "code_mower").iterdir() if p.suffix == ".py" or p.is_dir()}
         transitive_allowed = _BASE_RUNTIME_IMPORTS | {"tools"} | src_top_names
-        visited: set[str] = set()
-        stack = [m for m in changed_mods if m == "code_mower" or m.startswith("code_mower.")]
-        direct_mods = set(stack)
+        visited: set[tuple[str, bool]] = set()
+        direct_mods = {m for m in changed_mods if m == "code_mower" or m.startswith("code_mower.")}
+        stack: list[tuple[str, bool]] = [(m, False) for m in direct_mods]
         while stack:
-            cur = stack.pop()
-            if cur in visited:
+            cur, deep = stack.pop()
+            if (cur, deep) in visited:
                 continue
-            visited.add(cur)
+            visited.add((cur, deep))
             if (target := mod_files.get(cur)) is None:
                 return True
             pkg = cur if target.name == "__init__.py" else (cur.rsplit(".", 1)[0] if "." in cur else "")
             try:
-                _, top_imps, _, opaque = _parse_module_imports(target, cur, pkg, dynamic_dispatch)
+                raw_imps, top_imps, raw_pfxs, c_direct, c_owners, opaque = _parse_module_imports(target, cur, pkg, dynamic_dispatch)
             except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
                 return True
-            allowed = _BASE_RUNTIME_IMPORTS if cur in direct_mods else transitive_allowed
-            if opaque or any(imp.split(".", 1)[0] not in allowed for imp in top_imps):
+            is_direct = cur in direct_mods
+            check_imps = raw_imps if (is_direct or deep) else top_imps
+            allowed = _BASE_RUNTIME_IMPORTS if is_direct else transitive_allowed
+            if opaque or any(imp.split(".", 1)[0] not in allowed for imp in check_imps):
                 return True
-            stack.extend(_resolve_imports(top_imps, frozenset(), known_mods) - visited)
+            called_mods = ({m for m in c_owners if m in known_mods} | _resolve_imports(c_direct, frozenset(), known_mods)) if is_direct else set()
+            for nxt in _resolve_imports(check_imps, raw_pfxs if (is_direct or deep) else frozenset(), known_mods):
+                stack.append((nxt, deep or nxt in called_mods))
+            for nxt in called_mods:
+                stack.append((nxt, True))
         return False
 
     def seeds_affected(seed_files: list[Path]) -> bool:

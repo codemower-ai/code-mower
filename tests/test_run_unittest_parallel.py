@@ -387,6 +387,15 @@ class RunUnittestParallelTests(unittest.TestCase):
             for proc in procs:
                 out, err = proc.communicate(timeout=30)
                 self.assertEqual(proc.returncode, 0, msg=out + err)
+            # Lock path is canonical across differing TMPDIR values and subdirs of the same checkout.
+            (root / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+            sub = root / "tests" / "sub"
+            sub.mkdir(parents=True)
+            with mock.patch.object(runner.tempfile, "gettempdir", return_value="/tmp/short"):
+                p_short = runner._checkout_lock_path(root / "tests")
+            with mock.patch.object(runner.tempfile, "gettempdir", return_value="/var/folders/very/long/tmpdir/path"):
+                p_long = runner._checkout_lock_path(sub)
+            self.assertEqual(p_short, p_long)
 
     def test_sharding_fails_closed_on_invalid_arguments_and_oversharding(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
