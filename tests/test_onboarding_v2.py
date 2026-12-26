@@ -109,7 +109,7 @@ class OnboardingTests(unittest.TestCase):
             extra = policy_spec.REGULATED_BASELINE_PROTECTED_PATHS if name == "regulated" else ()
             self.assertEqual(policy_spec.load_policy_spec_text(plan.policy_yml), policy_spec.PolicySpec(
                 version=2, preset=name, blocking_severities=profile.blocking_severities,
-                p2_round_limit=None if name == "solo" else 6, lanes=("codex", "claude"), gate_publisher="cloud_app",
+                p2_round_limit={"solo": None, "team": 4, "regulated": 6}[name], lanes=("codex", "claude"), gate_publisher="cloud_app",
                 protected_paths=config.DEFAULT_PROTECTED_PATHS + extra, max_diff_bytes=180000, max_pr_lines=600,
             ))
             self.assertEqual(

@@ -19,6 +19,7 @@ VALID_SEVERITIES: tuple[str, ...] = ("P0", "P1", "P2", "P3")
 DEFAULT_POLICY_PROFILE = "team"
 POLICY_PROFILE_NAMES: tuple[str, ...] = ("solo", "team", "regulated")
 POLICY_PROFILE_STRICTNESS: Mapping[str, int] = MappingProxyType({"solo": 0, "team": 1, "regulated": 2})
+DEFAULT_P2_ROUND_LIMIT_BY_PRESET: Mapping[str, int] = MappingProxyType({"solo": 3, "team": 4, "regulated": 6})
 DEFAULT_CRITICAL_REGULATED_PREFIXES: tuple[str, ...] = (
     ".github/workflows/", "src/code_mower/builder_lineage", "src/code_mower/operator_store",
     "src/code_mower/policy_profiles", "src/code_mower/config.py", "migrations/", "auth/", "security/",
@@ -156,6 +157,13 @@ def resolve_policy_profile(name: str | None = None, *, default: str = DEFAULT_PO
     if key not in POLICY_PROFILES:
         raise ValueError(f"unknown policy profile {name!r}; valid profiles: {_VALID_PROFILES_TEXT}")
     return POLICY_PROFILES[key]
+
+
+def default_p2_round_limit_for_preset(name: str | PolicyProfile | None = None, *, default: str = DEFAULT_POLICY_PROFILE) -> int:
+    """Return the default P2 round limit for a canonical preset (`solo`: 3, `team`: 4, `regulated`: 6)."""
+    profile = coerce_optional_policy_profile(name) if isinstance(name, PolicyProfile) else resolve_policy_profile(name, default=default)
+    assert profile is not None
+    return DEFAULT_P2_ROUND_LIMIT_BY_PRESET[profile.name]
 
 
 def policy_profile_from_config(config: Mapping[str, Any]) -> PolicyProfile:

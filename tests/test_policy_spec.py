@@ -42,6 +42,11 @@ class PolicySpecTests(unittest.TestCase):
             parsed_proj = policy_parity.parse_repo_policy_projection(policy_spec.export_cloud_gate_projection(spec))
             self.assertEqual((parsed_proj.policy_error, parsed_proj.gate_publisher, parsed_proj.p2_limit_require_owner, parsed_proj.p2_round_limit), (None, want_pub, want_owner, spec.p2_round_limit))
         self.assertEqual(policy_spec.parse_policy_spec({"version": 2, "preset": "solo", "blocking": {"severities": ["P0", "P1", "P2"]}}).blocking_severities, ("P0", "P1", "P2"))
+        for preset, want_p2 in (("solo", 3), ("team", 4), ("regulated", 6)):
+            omitted_spec = policy_spec.parse_policy_spec({"version": 2, "preset": preset})
+            rendered_spec = policy_spec.load_policy_spec_text(policy_spec.render_policy_yml(preset))
+            self.assertEqual((omitted_spec.p2_round_limit, rendered_spec.p2_round_limit), (want_p2, want_p2))
+        self.assertEqual(policy_spec.parse_policy_spec({"version": 2, "preset": "solo", "blocking": {"severities": ["P0", "P1", "P2"]}}).p2_round_limit, 3)
         paths = ["null", "true", "false", "billing/", "infra/", "ledger/"]
         yml = policy_spec.render_policy_yml("team", protected_paths=paths, max_budget_usd="4.50")
         self.assertLessEqual(len(yml.splitlines()), 18)

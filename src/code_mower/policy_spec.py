@@ -349,7 +349,7 @@ def parse_policy_spec(raw: Mapping[str, Any]) -> PolicySpec:
     try: profile = policy_profiles.resolve_policy_profile(raw_preset)  # noqa: E701
     except ValueError as exc: raise PolicySpecError(f"preset: {exc}") from None  # noqa: E701
     try:
-        severities, docs_only_severities, p2_limit = profile.blocking_severities, None, cm_config.DEFAULT_P2_ROUND_LIMIT
+        severities, docs_only_severities, p2_limit = profile.blocking_severities, None, policy_profiles.default_p2_round_limit_for_preset(profile)
         if "blocking" in raw:
             if not isinstance(raw_blk := raw["blocking"], Mapping): raise PolicySpecError("blocking must be a mapping")  # noqa: E701
             _reject_unknown(raw_blk, ALLOWED_BLOCKING_KEYS, "blocking")
@@ -475,9 +475,17 @@ def export_cloud_gate_projection(spec_or_mapping: PolicySpec | Mapping[str, Any]
     return projection
 
 
-def render_policy_yml(preset: str = policy_profiles.DEFAULT_POLICY_PROFILE, *, severities: Sequence[str] | None = None, docs_only_severities: Sequence[str] | None = None, p2_round_limit: int | None = cm_config.DEFAULT_P2_ROUND_LIMIT, lanes: Sequence[str] = DEFAULT_POLICY_LANES, gate_publisher: str = DEFAULT_POLICY_GATE_PUBLISHER, protected_paths: Sequence[str] = (), max_diff_bytes: int = audit_limits.DEFAULT_MAX_DIFF_BYTES, max_pr_lines: int = DEFAULT_MAX_PR_LINES, max_budget_usd: str = "", effort: str | None = None) -> str:
+_UNSET_P2_ROUND_LIMIT: Any = object()
+
+
+def render_policy_yml(preset: str = policy_profiles.DEFAULT_POLICY_PROFILE, *, severities: Sequence[str] | None = None, docs_only_severities: Sequence[str] | None = None, p2_round_limit: int | None = _UNSET_P2_ROUND_LIMIT, lanes: Sequence[str] = DEFAULT_POLICY_LANES, gate_publisher: str = DEFAULT_POLICY_GATE_PUBLISHER, protected_paths: Sequence[str] = (), max_diff_bytes: int = audit_limits.DEFAULT_MAX_DIFF_BYTES, max_pr_lines: int = DEFAULT_MAX_PR_LINES, max_budget_usd: str = "", effort: str | None = None) -> str:
     """Render a validated `.code-mower/policy.yml` in at most 18 lines."""
-    spec = parse_policy_spec({"version": POLICY_SPEC_VERSION, "preset": preset, "lanes": list(lanes), "gate_publisher": gate_publisher, "protected_paths": list(protected_paths), "blocking": {"p2_round_limit": p2_round_limit, **({"severities": list(severities)} if severities is not None else {}), **({"docs_only_severities": list(docs_only_severities)} if docs_only_severities is not None else {})}, "budgets": {"max_diff_bytes": max_diff_bytes, "max_pr_lines": max_pr_lines, **({"max_budget_usd": max_budget_usd} if max_budget_usd else {})}, **({"effort": effort} if effort is not None else {})})
+    blocking: dict[str, Any] = {
+        **({"p2_round_limit": p2_round_limit} if p2_round_limit is not _UNSET_P2_ROUND_LIMIT else {}),
+        **({"severities": list(severities)} if severities is not None else {}),
+        **({"docs_only_severities": list(docs_only_severities)} if docs_only_severities is not None else {}),
+    }
+    spec = parse_policy_spec({"version": POLICY_SPEC_VERSION, "preset": preset, "lanes": list(lanes), "gate_publisher": gate_publisher, "protected_paths": list(protected_paths), "blocking": blocking, "budgets": {"max_diff_bytes": max_diff_bytes, "max_pr_lines": max_pr_lines, **({"max_budget_usd": max_budget_usd} if max_budget_usd else {})}, **({"effort": effort} if effort is not None else {})})
     base_cf = {p.casefold() for p in _baseline_protected_paths(spec.preset)}
     custom = ", ".join(f'"{p}"' for p in spec.protected_paths if p.casefold() not in base_cf)
     return "\n".join([

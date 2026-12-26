@@ -110,7 +110,7 @@ class P2GateWiringTests(unittest.TestCase):
             self.assertTrue(p2_gate_bridge._is_non_ci_code_mower_workflow({"path": f".github/workflows/{aux_wf}", "name": "Aux"}, (".github/workflows/ci.yml",)), aux_wf)
         for user_wf in ("dependency-audit-bridge.yml", "security-reviewer-labeler.yml", "release-validation.yml"):
             self.assertFalse(p2_gate_bridge._is_non_ci_code_mower_workflow({"path": f".github/workflows/{user_wf}", "name": "User CI"}, (".github/workflows/ci.yml",)), user_wf)
-        self.assertEqual((json.loads(p2_gate_bridge.p2_cap_json_from_config({**base, "audit": {**base["audit"], "policy_profile": "team", "blocker_severities": ["P0", "P1"]}}))["p2_round_limit"], json.loads(p2_gate_bridge.p2_cap_json_from_config({**base, "audit": {**base["audit"], "policy_profile": "solo"}}))["p2_round_limit"]), (6, 6))
+        self.assertEqual((json.loads(p2_gate_bridge.p2_cap_json_from_config({**base, "audit": {**base["audit"], "policy_profile": "team", "blocker_severities": ["P0", "P1"]}}))["p2_round_limit"], json.loads(p2_gate_bridge.p2_cap_json_from_config({**base, "audit": {**base["audit"], "policy_profile": "solo"}}))["p2_round_limit"]), (4, 3))
         # Unicode/emoji custom owner-decision labels round-trip cleanly; unsafe/whitespace-padded labels and invalid ci_workflows fail closed.
         emoji_json = p2_gate_bridge.p2_cap_json_from_config(base, owner_decision_label="🚦 owner decision")
         self.assertEqual(p2_gate_bridge.parse_p2_cap_json(emoji_json)[1], "🚦 owner decision")  # type: ignore[index]
@@ -427,7 +427,8 @@ class P2GateWiringTests(unittest.TestCase):
         self.assertEqual(config.validate_config(gb_cfg), [])
 
     def test_v115_shadow_gate_exclusion_pending_ci_and_checkin_ref_guards(self) -> None:
-        base_cfg = config.load_config(STARTER_CFG)
+        raw_cfg = config.load_config(STARTER_CFG)
+        base_cfg = {**raw_cfg, "audit": {**raw_cfg["audit"], "p2_round_limit": 6}}
         comments, diffs, head = *_rounds_fixture(6), _sha(6)
         def trust(_ln: object, a: str, _b: str, _cid: object, _s: str | None) -> bool:
             return a in {"codex-audit-bot", "claude-audit-bot", "github-actions[bot]"}
@@ -573,9 +574,10 @@ class P2GateWiringTests(unittest.TestCase):
 
         # End-to-end evaluate_and_graduate_from_gate: blocks on missing conditional workflow (current OR historical SHA), ci_discovery_incomplete, reusable CALLER_CONFIG_PATH discovery, or unavailable file list; graduates when non-applicable or all succeed.
         comments6, diffs6 = _rounds_fixture(6)
+        cfg6 = {**base_cfg, "audit": {**base_cfg["audit"], "p2_round_limit": 6}}
         trust = lambda _ln, a, _b, _cid, _s: a in {"codex-audit-bot", "claude-audit-bot"}  # noqa: E731
-        cond_cfg = p2_gate_bridge.p2_cap_json_from_config(base_cfg, owner_decision_label="owner-decision", ci_workflows=(".github/workflows/ci.yml",), conditional_ci_workflows=cond_be)
-        inc_cfg = p2_gate_bridge.p2_cap_json_from_config(base_cfg, owner_decision_label="owner-decision", ci_workflows=(".github/workflows/ci.yml",), ci_discovery_incomplete=True)
+        cond_cfg = p2_gate_bridge.p2_cap_json_from_config(cfg6, owner_decision_label="owner-decision", ci_workflows=(".github/workflows/ci.yml",), conditional_ci_workflows=cond_be)
+        inc_cfg = p2_gate_bridge.p2_cap_json_from_config(cfg6, owner_decision_label="owner-decision", ci_workflows=(".github/workflows/ci.yml",), ci_discovery_incomplete=True)
         ev_kw: dict[str, object] = dict(repo=REPO, pr_number=42, head_sha=head, lanes=LANES, required_lanes=LANES, comments=comments6, labels={"claude-audit-done"}, trusted_comment_author=trust, p2_cap_json=cond_cfg, compare_heads=lambda _r, p, c: diffs6.get((p, c)), post_pr_comment=lambda *_a: 1, pr_base_ref="main", pr_base_sha=_sha(1))
         with mock.patch.object(p2_gate_bridge, "_runner_with_token", return_value=_mk_runner([fast_run], [fast_chk], pr_files=[{"filename": "frontend/app.tsx"}])):
             dec_blk = p2_gate_bridge.evaluate_and_graduate_from_gate(**ev_kw, io=_FakeIO(open_issue=None, next_issue=960), pr_changed_files=("backend/api.py",))  # type: ignore[arg-type]
@@ -584,7 +586,7 @@ class P2GateWiringTests(unittest.TestCase):
             dec_inc = p2_gate_bridge.evaluate_and_graduate_from_gate(**{**ev_kw, "p2_cap_json": inc_cfg}, io=_FakeIO(open_issue=None, next_issue=964), pr_changed_files=("frontend/app.tsx",))  # type: ignore[arg-type]
         def _hist_missing_runner(cmd: Sequence[str], s: str | None, t: float) -> subprocess.CompletedProcess[str]:
             ep = cmd[-1]
-            if "/actions/runs" in ep and f"head_sha={_sha(3)}" in ep:
+            if "/actions/runs" in ep and f"head_sha={_sha(5)}" in ep:
                 return _mk_runner([fast_run], [fast_chk])(cmd, s, t)
             return _mk_runner([fast_run, be_ok_run], [fast_chk, be_ok_chk], pr_files=[{"filename": "backend/api.py"}])(cmd, s, t)
         with mock.patch.object(p2_gate_bridge, "_runner_with_token", return_value=_hist_missing_runner):
@@ -603,6 +605,14 @@ class P2GateWiringTests(unittest.TestCase):
                 dec_reusable_blk = p2_gate_bridge.evaluate_and_graduate_from_gate(**{**ev_kw, "p2_cap_json": reusable_cfg}, io=_FakeIO(open_issue=None, next_issue=966), pr_changed_files=("backend/api.py",))  # type: ignore[arg-type]
                 dec_reusable_br_blk = p2_gate_bridge.evaluate_and_graduate_from_gate(**{**ev_kw, "p2_cap_json": reusable_cfg, "pr_base_ref": None, "pr_base_sha": None}, fetch_pr_refs=lambda _r, _p: (head, _sha(1), "main"), io=_FakeIO(open_issue=None, next_issue=967), pr_changed_files=("frontend/app.tsx",))  # type: ignore[arg-type]
         self.assertEqual((dec_blk, dec_trunc, dec_inc, dec_hist_blk, dec_reusable_blk, dec_reusable_br_blk, dec_skip.action if dec_skip else None, dec_both.action if dec_both else None), (None, None, None, None, None, None, "graduated", "graduated"))
+        # Single-lane convergence through github_actions p2_gate_bridge at 3 rounds (< p2_round_limit=6); owner mode stays None.
+        comments3, diffs3 = _rounds_fixture(3)
+        cfg6_json = json.dumps({"p2_round_limit": 6, "p2_limit_require_owner": False, "p2_followup_issue": "auto", "owner_decision_label": "owner-decision"})
+        cfg6_owner = json.dumps({"p2_round_limit": 6, "p2_limit_require_owner": True, "p2_followup_issue": "auto", "owner_decision_label": "owner-decision"})
+        dec_sl3 = p2_gate_bridge.evaluate_and_graduate_from_gate(repo=REPO, pr_number=42, head_sha=_sha(3), lanes=LANES, required_lanes=LANES, comments=comments3, labels={"claude-audit-done"}, trusted_comment_author=trust, p2_cap_json=cfg6_json, io=_FakeIO(open_issue=None, next_issue=970), compare_heads=lambda _r, p, c: diffs3.get((p, c)), check_ci_passed=lambda _r, _s: True, post_pr_comment=lambda *_a: 1, pr_changed_files=("src/app.py",))
+        dec_sl3_owner = p2_gate_bridge.evaluate_and_graduate_from_gate(repo=REPO, pr_number=42, head_sha=_sha(3), lanes=LANES, required_lanes=LANES, comments=comments3, labels={"claude-audit-done"}, trusted_comment_author=trust, p2_cap_json=cfg6_owner, io=_FakeIO(open_issue=None, next_issue=971), compare_heads=lambda _r, p, c: diffs3.get((p, c)), check_ci_passed=lambda _r, _s: True, post_pr_comment=lambda *_a: 1, pr_changed_files=("src/app.py",))
+        assert dec_sl3 is not None
+        self.assertEqual((dec_sl3.gate_state, dec_sl3.action, dec_sl3.counted_rounds, dec_sl3.limit, dec_sl3_owner), ("success", "graduated", 3, 3, None))
 
 if __name__ == "__main__":
     unittest.main()

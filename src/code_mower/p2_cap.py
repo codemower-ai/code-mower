@@ -13,8 +13,10 @@ from .audit_publication import FINDING_ID_RE, REDACTED_PATH, REDACTED_TITLE, RED
 try:
     from .config import DEFAULT_P2_LIMIT_REQUIRE_OWNER, DEFAULT_P2_ROUND_LIMIT, SAFE_IDENTIFIER_RE
 except ImportError:  # pragma: no cover - standalone tools/ copy fallback
-    DEFAULT_P2_ROUND_LIMIT, DEFAULT_P2_LIMIT_REQUIRE_OWNER = 6, False
+    DEFAULT_P2_ROUND_LIMIT, DEFAULT_P2_LIMIT_REQUIRE_OWNER = 4, False
     SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+
+SINGLE_LANE_P2_CONVERGENCE_ROUNDS = 3
 
 P2_CAP_GRADUATION_MARKER_PREFIX = "<!-- CODE_MOWER_P2_CAP_GRADUATED:"
 P2_FOLLOWUP_LABEL = "code-mower:p2-followup"
@@ -201,6 +203,7 @@ class _HeadSummary:
     p0: int
     p1: int
     p2: int
+    p2_lanes: frozenset[str]
     ci_passed: bool
     finding_ids: tuple[str, ...]
     lane_file_counts: tuple[tuple[str, tuple[tuple[str, int], ...]], ...]
@@ -278,7 +281,8 @@ def _aggregate_heads(records: Sequence[AuditRoundRecord], required_lanes_norm: f
         changed = frozenset(p for e in lm.values() for raw in e[2].changed_files if raw.strip() and (p := sanitize_finding_file(raw)) != REDACTED_PATH) | {p for pair in renames for p in pair}
         complete = all(len(e[2].finding_ids) == e[2].p2 == len(e[2].finding_files) == len(lane_stable[lane]) == len(lane_files[lane]) and set(lane_files[lane]) == lane_stable[lane] for lane, e in lm.items())
         ambiguous = any(lane_stats[(sha, lane)][0] > 1 and lane_stats[(sha, lane)][1] > 0 for lane in lm)
-        summaries.append(_HeadSummary(sha, frozenset(lm), sum(e[2].p0 for e in lm.values()), sum(e[2].p1 for e in lm.values()), sum(e[2].p2 for e in lm.values()), all(e[2].ci_passed for e in lm.values()), _normalize_finding_ids(f for e in lm.values() for f in e[2].finding_ids), tuple((lane, _file_counts(lane_stable[lane], lane_files[lane])) for lane in sorted(lane_stable)), tuple((lane, tuple(sorted((fid, lane_files[lane][fid]) for fid in lane_stable[lane] if fid in lane_files[lane]))) for lane in sorted(lane_stable)), tuple((lane, tuple(sorted((fid, lane_titles[lane][fid]) for fid in lane_stable[lane] if fid in lane_titles[lane]))) for lane in sorted(lane_stable)), tuple((lane, tuple(sorted((fid, lane_churn_titles[lane][fid]) for fid in lane_stable[lane] if fid in lane_churn_titles[lane]))) for lane in sorted(lane_stable)), changed, renames, complete, all(e[0][0] == 1 for e in lm.values()), ambiguous, head_first_seen[sha]))
+        p2_lanes = frozenset(lane for lane, e in lm.items() if e[2].p2 > 0)
+        summaries.append(_HeadSummary(sha, frozenset(lm), sum(e[2].p0 for e in lm.values()), sum(e[2].p1 for e in lm.values()), sum(e[2].p2 for e in lm.values()), p2_lanes, all(e[2].ci_passed for e in lm.values()), _normalize_finding_ids(f for e in lm.values() for f in e[2].finding_ids), tuple((lane, _file_counts(lane_stable[lane], lane_files[lane])) for lane in sorted(lane_stable)), tuple((lane, tuple(sorted((fid, lane_files[lane][fid]) for fid in lane_stable[lane] if fid in lane_files[lane]))) for lane in sorted(lane_stable)), tuple((lane, tuple(sorted((fid, lane_titles[lane][fid]) for fid in lane_stable[lane] if fid in lane_titles[lane]))) for lane in sorted(lane_stable)), tuple((lane, tuple(sorted((fid, lane_churn_titles[lane][fid]) for fid in lane_stable[lane] if fid in lane_churn_titles[lane]))) for lane in sorted(lane_stable)), changed, renames, complete, all(e[0][0] == 1 for e in lm.values()), ambiguous, head_first_seen[sha]))
     summaries.sort(key=lambda item: item.sort_key)
     return summaries
 
@@ -460,7 +464,8 @@ def evaluate_p2_cap(
             current_summary = summary
             break
 
-    counted_rounds, resolved_progress_count = 0, 0
+    counted_rounds, resolved_progress_count, single_lane_streak = 0, 0, 0
+    single_lane_name: str | None = None
     prev_counts: dict[str, dict[str, int]] | None = None
     prev_fmaps: dict[str, dict[str, str]] = {}
     prev_tmaps: dict[str, dict[str, str]] = {}
@@ -477,12 +482,14 @@ def evaluate_p2_cap(
     pending_changed: set[str] = set()
     for summary in considered:
         if not summary.has_valid_timestamp or summary.has_ambiguous_lane_order:
+            single_lane_name, single_lane_streak = None, 0
             continue
         effective_ci = summary.ci_passed and current_ci_passed if summary.head_sha == target_sha and current_ci_passed is not None else summary.ci_passed
         if (
             (required_lanes_norm is not None and not required_lanes_norm.issubset(summary.lanes))
             or not effective_ci or summary.p0 > 0 or summary.p1 > 0 or summary.p2 <= 0 or not summary.has_complete_finding_ids
         ):
+            single_lane_name, single_lane_streak = None, 0
             if prev_counts is not None:
                 pending_changed |= summary.changed_files
                 if summary.renamed_files:
@@ -498,6 +505,7 @@ def evaluate_p2_cap(
             pending_renames.clear()
             pending_changed.clear()
             counted_rounds, prev_counts = 1, {lane: dict(fc) for lane, fc in curr_by_lane.items()}
+            single_lane_name, single_lane_streak = (next(iter(summary.p2_lanes)), 1) if len(summary.p2_lanes) == 1 else (None, 0)
             prev_fmaps = {lane: dict(fm) for lane, fm in curr_fmaps.items()}
             prev_tmaps = {lane: dict(tm) for lane, tm in curr_tmaps.items()}
             prev_ctmaps = {lane: dict(ctm) for lane, ctm in curr_ctmaps.items()}
@@ -922,11 +930,19 @@ def evaluate_p2_cap(
         if round_reduction > 0:
             counted_rounds += 1
             resolved_progress_count += round_reduction
+            if len(summary.p2_lanes) == 1:
+                lane_only = next(iter(summary.p2_lanes))
+                single_lane_streak = single_lane_streak + 1 if lane_only == single_lane_name else 1
+                single_lane_name = lane_only
+            else:
+                single_lane_name, single_lane_streak = None, 0
+        else:
+            single_lane_name, single_lane_streak = None, 0
 
     remaining_ids = current_summary.finding_ids if current_summary is not None else ()
 
-    def _result(eligible: bool, reason: str) -> P2CapEvaluation:
-        return P2CapEvaluation(eligible, reason, counted_rounds, p2_round_limit, require_owner, remaining_ids, resolved_progress_count, target_sha)
+    def _result(eligible: bool, reason: str, *, limit: int | None = p2_round_limit) -> P2CapEvaluation:
+        return P2CapEvaluation(eligible, reason, counted_rounds, limit, require_owner, remaining_ids, resolved_progress_count, target_sha)
 
     if p2_round_limit is None:
         return _result(False, "p2_round_limit_disabled")
@@ -941,11 +957,21 @@ def evaluate_p2_cap(
         (not head_ci, "ci_not_passed"),
         (current_summary.p2 <= 0, "no_p2_findings"),
         (not current_summary.has_complete_finding_ids, "incomplete_finding_ids"),
-        (counted_rounds < p2_round_limit, "below_p2_round_limit"),
     ):
         if failed:
             return _result(False, reason)
-    return _result(False, "owner_decision_required") if require_owner else _result(True, "p2_round_limit_reached")
+    if counted_rounds >= p2_round_limit:
+        return _result(False, "owner_decision_required") if require_owner else _result(True, "p2_round_limit_reached")
+    single_lane_limit = min(p2_round_limit, SINGLE_LANE_P2_CONVERGENCE_ROUNDS)
+    if (
+        not require_owner
+        and required_lanes_norm is not None
+        and len(required_lanes_norm) >= 2
+        and len(current_summary.p2_lanes) == 1
+        and single_lane_streak >= single_lane_limit
+    ):
+        return _result(True, "p2_single_lane_convergence_reached", limit=single_lane_limit)
+    return _result(False, "below_p2_round_limit")
 
 
 def format_p2_cap_graduation_marker(

@@ -38,9 +38,12 @@ def _progress_rounds(count: int, *, lane: str = "codex", start_hour: int = 10) -
 class P2CapConfigTests(unittest.TestCase):
     def test_defaults_backward_compat_and_yaml_round_trip(self) -> None:
         base = cfg_mod.load_config(STARTER_CONFIG)
-        self.assertEqual((cfg_mod.validate_config(base), cfg_mod.p2_cap_config_from_config(base)), ([], cfg_mod.P2CapConfig(6, False, "auto")))
+        self.assertEqual((cfg_mod.validate_config(base), cfg_mod.p2_cap_config_from_config(base)), ([], cfg_mod.P2CapConfig(4, False, "auto")))
         no_audit = {k: v for k, v in base.items() if k != "audit"}
-        self.assertEqual((cfg_mod.validate_config(no_audit), cfg_mod.p2_cap_config_from_config(no_audit).p2_round_limit), ([], 6))
+        self.assertEqual((cfg_mod.validate_config(no_audit), cfg_mod.p2_cap_config_from_config(no_audit).p2_round_limit), ([], 4))
+        for prof, want_limit, want_owner in (("solo", 3, False), ("team", 4, False), ("regulated", 6, True)):
+            p2_prof = cfg_mod.p2_cap_config_from_config({**base, "audit": {**base["audit"], "policy_profile": prof}})
+            self.assertEqual((p2_prof.p2_round_limit, p2_prof.p2_limit_require_owner), (want_limit, want_owner))
         for patch, exp in (({"p2_round_limit": 1, "p2_limit_require_owner": True, "p2_followup_issue": 42}, cfg_mod.P2CapConfig(1, True, 42)), ({"p2_round_limit": None, "p2_limit_require_owner": False, "p2_followup_issue": "auto"}, cfg_mod.P2CapConfig(None, False, "auto")), ({"p2_round_limit": "8", "p2_followup_issue": "123"}, cfg_mod.P2CapConfig(8, False, 123))):
             cfg = {**base, "audit": {**base["audit"], **patch}}
             self.assertEqual((cfg_mod.validate_config(cfg), cfg_mod.p2_cap_config_from_config(cfg)), ([], exp))
@@ -584,6 +587,76 @@ class P2CapEvaluatorTests(unittest.TestCase):
         valid_json = p2_gate_bridge.p2_cap_json_from_config(cfg_mod.load_config(STARTER_CONFIG), ci_workflows=(".github/workflows/ci.yml",), conditional_ci_workflows=wfs[:1])
         self.assertEqual(json.loads(valid_json)["conditional_ci_workflows"], wfs[:1])
         self.assertIsNotNone(p2_gate_bridge.parse_p2_cap_json(valid_json))
+
+
+    def test_single_lane_p2_convergence_and_fail_closed_invariants(self) -> None:
+        from code_mower import p2_graduation
+
+        def _pair(rounds: int, *, peer_p2_at: set[int] = frozenset(), ci_fail_at: set[int] = frozenset(), p1_at: set[int] = frozenset()) -> list[p2_cap.AuditRoundRecord]:
+            out: list[p2_cap.AuditRoundRecord] = []
+            for i in range(1, rounds + 1):
+                sha, ts, chg = f"{i:07x}" + "9" * 33, f"2026-04-03T10:{i:02d}:00Z", (f"src/f{i - 1}.py",) if i > 1 else ("src/f1.py",)
+                ci_ok = i not in ci_fail_at
+                f1, f2 = _fid("codex", i), _fid("codex", i + 1)
+                out.append(_rec(sha, "codex", 0, 1 if i in p1_at else 0, 2, ci_ok, (f1, f2), ts, files=((f1, f"src/f{i}.py"), (f2, f"src/f{i + 1}.py")), changed=chg))
+                if i in peer_p2_at:
+                    pf = _fid("claude", i)
+                    out.append(_rec(sha, "claude", 0, 0, 1, ci_ok, (pf,), ts, files=((pf, f"src/p{i}.py"),), changed=chg))
+                else:
+                    out.append(_rec(sha, "claude", 0, 0, 0, ci_ok, (), ts, files=(), changed=chg))
+            return out
+
+        r3 = _pair(3)
+        head3 = r3[-1].head_sha
+        for limit in (4, 6):
+            ev = p2_cap.evaluate_p2_cap(r3, current_head_sha=head3, p2_round_limit=limit, required_lanes=("codex", "claude"))
+            self.assertEqual((ev.eligible, ev.reason, ev.counted_rounds, ev.limit), (True, "p2_single_lane_convergence_reached", 3, 3))
+        # execute_p2_graduation accepts single-lane convergence in dry-run (fail-closed on require_owner=True).
+        ev3 = p2_cap.evaluate_p2_cap(r3, current_head_sha=head3, p2_round_limit=4, required_lanes=("codex", "claude"))
+        fake_io = type("_IO", (), {"find_open_followup_issue": staticmethod(lambda *_a, **_k: None)})()
+        self.assertEqual(p2_graduation.execute_p2_graduation(ev3, repo="owner/repo", pr_number=1, head_sha=head3, followup_issue_config="auto", io=fake_io, dry_run=True).action, "dry_run")
+        # Regulated / require_owner=True never auto-graduates early; stays below_p2_round_limit until full cap.
+        ev3_owner = p2_cap.evaluate_p2_cap(r3, current_head_sha=head3, p2_round_limit=6, require_owner=True, required_lanes=("codex", "claude"))
+        self.assertEqual((ev3_owner.eligible, ev3_owner.owner_decision_required, ev3_owner.reason), (False, False, "below_p2_round_limit"))
+        # Single required lane or omitted required_lanes never triggers single-lane convergence.
+        r3_only = _progress_rounds(3, lane="codex")
+        for req in (None, ("codex",)):
+            ev_single = p2_cap.evaluate_p2_cap(r3_only, current_head_sha=r3_only[-1].head_sha, p2_round_limit=4, required_lanes=req)
+            self.assertEqual((ev_single.eligible, ev_single.reason), (False, "below_p2_round_limit"))
+        # Any round with 2+ lanes having P2 in the trailing 3 falls back to full p2_round_limit; 3 clean trailing rounds after a 2-lane round converge at round 4 (< 6).
+        for bad_idx in (1, 2, 3):
+            r_both = _pair(3, peer_p2_at={bad_idx})
+            ev_both = p2_cap.evaluate_p2_cap(r_both, current_head_sha=r_both[-1].head_sha, p2_round_limit=6, required_lanes=("codex", "claude"))
+            self.assertEqual((ev_both.eligible, ev_both.reason), (False, "below_p2_round_limit"))
+        r4_after_both = _pair(4, peer_p2_at={1})
+        ev_r4 = p2_cap.evaluate_p2_cap(r4_after_both, current_head_sha=r4_after_both[-1].head_sha, p2_round_limit=6, required_lanes=("codex", "claude"))
+        self.assertEqual((ev_r4.eligible, ev_r4.reason, ev_r4.counted_rounds, ev_r4.limit), (True, "p2_single_lane_convergence_reached", 4, 3))
+        # Intermediate CI failure or P1 breaks the consecutive streak; P1/CI-fail on head still fails closed.
+        for kw in ({"ci_fail_at": {3}}, {"p1_at": {3}}):
+            r4_brk = _pair(4, **kw)
+            ev_brk = p2_cap.evaluate_p2_cap(r4_brk, current_head_sha=r4_brk[-1].head_sha, p2_round_limit=6, required_lanes=("codex", "claude"))
+            self.assertEqual((ev_brk.eligible, ev_brk.reason), (False, "below_p2_round_limit"))
+        self.assertEqual(p2_cap.evaluate_p2_cap(r3, current_head_sha=head3, p2_round_limit=4, required_lanes=("codex", "claude"), current_ci_passed=False).reason, "ci_not_passed")
+        r3_p1_head = _pair(3, p1_at={3})
+        self.assertEqual(p2_cap.evaluate_p2_cap(r3_p1_head, current_head_sha=r3_p1_head[-1].head_sha, p2_round_limit=4, required_lanes=("codex", "claude")).reason, "p0_or_p1_present")
+        # Anti-gaming: 2 no-op pushes after round 1 do not earn single-lane convergence; a no-progress head also breaks an existing streak.
+        c1, c2 = _fid("codex", 1), _fid("codex", 2)
+        noop3 = [rec for i in range(1, 4) for rec in (_rec(f"{i:07x}" + "7" * 33, "codex", 0, 0, 2, True, (c1, c2), f"2026-04-03T11:{i:02d}:00Z"), _rec(f"{i:07x}" + "7" * 33, "claude", 0, 0, 0, True, (), f"2026-04-03T11:{i:02d}:00Z", files=()))]
+        self.assertEqual(p2_cap.evaluate_p2_cap(noop3, current_head_sha=noop3[-1].head_sha, p2_round_limit=4, required_lanes=("codex", "claude")).reason, "below_p2_round_limit")
+        noop_tail_sha = "0000004" + "9" * 33
+        r3_then_noop = [*r3, _rec(noop_tail_sha, "codex", 0, 0, 2, True, (_fid("codex", 3), _fid("codex", 4)), "2026-04-03T10:04:00Z", files=((_fid("codex", 3), "src/f3.py"), (_fid("codex", 4), "src/f4.py")), changed=("src/f3.py",)), _rec(noop_tail_sha, "claude", 0, 0, 0, True, (), "2026-04-03T10:04:00Z", files=(), changed=("src/f3.py",))]
+        self.assertEqual(p2_cap.evaluate_p2_cap(r3_then_noop, current_head_sha=noop_tail_sha, p2_round_limit=4, required_lanes=("codex", "claude")).reason, "below_p2_round_limit")
+        # Alternating blocking lanes (codex -> claude -> codex) do not qualify as single-lane convergence.
+        a1, a2, a3 = "0000001" + "6" * 33, "0000002" + "6" * 33, "0000003" + "6" * 33
+        alt3 = [
+            _rec(a1, "codex", 0, 0, 1, True, (_fid("codex", 1),), "2026-04-03T12:01:00Z", files=((_fid("codex", 1), "src/a.py"),), changed=("src/a.py",)),
+            _rec(a1, "claude", 0, 0, 0, True, (), "2026-04-03T12:01:00Z", files=(), changed=("src/a.py",)),
+            _rec(a2, "codex", 0, 0, 0, True, (), "2026-04-03T12:02:00Z", files=(), changed=("src/a.py",)),
+            _rec(a2, "claude", 0, 0, 1, True, (_fid("claude", 2),), "2026-04-03T12:02:00Z", files=((_fid("claude", 2), "src/b.py"),), changed=("src/a.py",)),
+            _rec(a3, "codex", 0, 0, 1, True, (_fid("codex", 3),), "2026-04-03T12:03:00Z", files=((_fid("codex", 3), "src/c.py"),), changed=("src/b.py",)),
+            _rec(a3, "claude", 0, 0, 0, True, (), "2026-04-03T12:03:00Z", files=(), changed=("src/b.py",)),
+        ]
+        self.assertEqual(p2_cap.evaluate_p2_cap(alt3, current_head_sha=a3, p2_round_limit=4, required_lanes=("codex", "claude")).reason, "below_p2_round_limit")
 
 
 if __name__ == "__main__":

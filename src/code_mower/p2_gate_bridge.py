@@ -15,7 +15,7 @@ import sys
 from typing import Any, Callable, Collection, Mapping, Sequence
 
 from . import audit_labeler_lib, audit_publication, decisions as cm_decisions, yaml_subset
-from .p2_cap import AuditRoundRecord, P2_CAP_GRADUATION_MARKER_PREFIX, P2FollowupFinding, _FULL_SHA_RE, _parse_timestamp, evaluate_p2_cap
+from .p2_cap import AuditRoundRecord, P2_CAP_GRADUATION_MARKER_PREFIX, P2FollowupFinding, SINGLE_LANE_P2_CONVERGENCE_ROUNDS, _FULL_SHA_RE, _parse_timestamp, evaluate_p2_cap
 from .p2_graduation import CommandRunner, FollowupIssueComment, GhP2GraduationIO, P2_OWNER_CHECKIN_MARKER_PREFIX, P2GraduationIO, _check_int, _check_repo, _check_sha, _default_runner, _normalize_trusted_authors, _truncate_desc, execute_p2_graduation, format_p2_owner_checkin_comment
 
 try:
@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover - standalone tools/ copy fallback
         return frozenset(escalated)
     @dataclass(frozen=True)
     class P2CapConfig:  # type: ignore[no-redef]
-        p2_round_limit: int | None = 6
+        p2_round_limit: int | None = 4
         p2_limit_require_owner: bool = False
         p2_followup_issue: str | int = "auto"
         protected_paths: tuple[str, ...] = DEFAULT_PROTECTED_PATHS
@@ -96,7 +96,11 @@ except ImportError:  # pragma: no cover - standalone tools/ copy fallback
         raw_audit = config.get("audit") or {}
         if not isinstance(raw_audit, Mapping):
             raise ValueError("audit must be a mapping")
-        return P2CapConfig(parse_p2_round_limit(raw_audit["p2_round_limit"]) if "p2_round_limit" in raw_audit else 6, parse_p2_limit_require_owner(raw_audit["p2_limit_require_owner"]) if "p2_limit_require_owner" in raw_audit else False, parse_p2_followup_issue(raw_audit["p2_followup_issue"]) if "p2_followup_issue" in raw_audit else "auto", parse_protected_paths(raw_audit["protected_paths"]) if "protected_paths" in raw_audit else DEFAULT_PROTECTED_PATHS)
+        raw_prof = raw_audit.get("policy_profile", "team") if "policy_profile" in raw_audit else "team"
+        if not isinstance(raw_prof, str) or (prof_name := raw_prof.strip().lower()) not in _PROFILE_BLOCKERS:
+            raise ValueError("audit.policy_profile must be solo, team, or regulated")
+        default_limit = {"solo": 3, "team": 4, "regulated": 6}[prof_name]
+        return P2CapConfig(parse_p2_round_limit(raw_audit["p2_round_limit"]) if "p2_round_limit" in raw_audit else default_limit, parse_p2_limit_require_owner(raw_audit["p2_limit_require_owner"]) if "p2_limit_require_owner" in raw_audit else (prof_name == "regulated"), parse_p2_followup_issue(raw_audit["p2_followup_issue"]) if "p2_followup_issue" in raw_audit else "auto", parse_protected_paths(raw_audit["protected_paths"]) if "protected_paths" in raw_audit else DEFAULT_PROTECTED_PATHS)
 
 P2_CAP_OWNER_DECISION_MARKER_PREFIX = "<!-- CODE_MOWER_P2_CAP_OWNER_DECISION:"
 P2_OWNER_CHECKIN_SCOPE_MARKER_PREFIX = "<!-- CODE_MOWER_P2_OWNER_CHECKIN_SCOPE:"
@@ -1138,7 +1142,8 @@ def evaluate_and_graduate_from_gate(
             if entry[0] not in head_first or key < head_first[entry[0]][0]:
                 head_first[entry[0]] = (key, entry[10])
     ordered_shas = [sha for sha, _ in sorted(head_first.items(), key=lambda kv: kv[1][0])]
-    if target_sha not in ordered_shas or len(ordered_shas := ordered_shas[: ordered_shas.index(target_sha) + 1]) < cfg.p2_round_limit:
+    min_rounds = min(cfg.p2_round_limit, SINGLE_LANE_P2_CONVERGENCE_ROUNDS) if (not cfg.p2_limit_require_owner and len(required_ids) >= 2) else cfg.p2_round_limit
+    if target_sha not in ordered_shas or len(ordered_shas := ordered_shas[: ordered_shas.index(target_sha) + 1]) < min_rounds:
         return None
     compare_fn = compare_heads or _gh_compare_heads
     head_pr_files: Sequence[str] | None = pr_changed_files
@@ -1168,7 +1173,7 @@ def evaluate_and_graduate_from_gate(
         else:
             diff_by_sha[ordered_shas[idx]] = cmp_res
     verified_shas = ordered_shas[reset_idx:]
-    if len(verified_shas) < cfg.p2_round_limit:
+    if len(verified_shas) < min_rounds:
         return None
     ci_state_by_sha = {sha: ci_state_fn(repo_slug, sha) for sha in verified_shas}
     ci_by_sha = {sha: (st == "passed") for sha, st in ci_state_by_sha.items()}
