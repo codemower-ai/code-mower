@@ -383,6 +383,15 @@ to git metadata, which ordinary `git status` never reports, cannot outlive the
 audit. The reusable checkout is used only for the trusted exact-head and diff
 computation and for the pre/post GitHub head verification.
 
+Workspace agent configuration in the PR head (for example `.devin/`,
+`.claude/`, `.cursor/`, `.windsurf/`, `AGENTS.md`, `CLAUDE.md`, and
+`.mcp.json`) is excluded from the disposable clone with a sparse checkout, so
+PR-authored rules, hooks, and MCP servers never reach the Devin CLI; the diff
+under review still shows changes to those files. The CLI also runs with an
+isolated throwaway `HOME` holding only a copy of the operator's Devin
+`credentials.toml` and a user config that disables every `read_config_from`
+import, never the operator's real home or other agents' credentials.
+
 The path must point at an existing checkout of the pull request head. It must
 not be the Code Mower support checkout or the wrapper's current working
 directory. This separation keeps product PR code out of the support checkout
