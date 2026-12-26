@@ -24,16 +24,20 @@ HIST_START = "<!-- code-mower:historical:start -->"
 HIST_END = "<!-- code-mower:historical:end -->"
 _EXCLUDED_DOC_RE = re.compile(r"(?:^docs/archive/|^docs/v[0-9]+(?:[-.][0-9]+)*-(?:release-notes|qualification|release-runbook|truth-baseline|effectiveness-assessment|context-qualification|guided-context-qualification)\.md\Z|^docs/release-history\.md\Z)")
 _PEP440_VER = r"(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)+(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview)[-_.]?[0-9]*)?(?:(?:-[0-9]+)|(?:[-_.]?(?:post|rev|r)[-_.]?[0-9]*))?(?:[-_.]?dev[-_.]?[0-9]*)?(?:\+[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*)?"
-_VER_END = r"(?![0-9A-Za-z_+*-]|\.[0-9A-Za-z*])"
+_VER_END = r"(?![0-9A-Za-z+-]|_[0-9A-Za-z]|\.[0-9A-Za-z*])"
+_TOKEN_START = r"(?<![A-Za-z0-9.-])(?<![A-Za-z0-9]_)"
 _CLI_VAL = r"""(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s`'"|;&()-][^\s`'"|;&()]*)"""
 _CLI_FLAG_TOKENS = rf"(?:[ \t]+--[a-z][a-z0-9-]*(?:={_CLI_VAL}|[ \t]+{_CLI_VAL})?)*?"
+_GITHUB_TAG_URL = rf"https?://github\.com/codemower-ai/code-mower/(?:blob|releases/tag)/v{_PEP440_VER}(?:/|{_VER_END})"
 _PIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("package-spec", re.compile(rf"(?i)(?<![A-Za-z0-9_.-])code[-_.]+mower(?:\s*\[[A-Za-z0-9._,\s-]+\])?\s*==\s*v?({_PEP440_VER}){_VER_END}")),
-    ("git-pin", re.compile(rf"(?i)(?<![A-Za-z0-9_.-])codemower-ai/code-mower(?:\.git)?@v({_PEP440_VER}){_VER_END}")),
+    ("package-spec", re.compile(rf"(?i){_TOKEN_START}code[-_.]+mower(?:\s*\[[A-Za-z0-9._,\s-]+\])?\s*==\s*v?({_PEP440_VER}){_VER_END}")),
+    ("git-pin", re.compile(rf"(?i){_TOKEN_START}codemower-ai/code-mower(?:\.git)?@v({_PEP440_VER}){_VER_END}")),
     ("github-tag-url", re.compile(rf"github\.com/codemower-ai/code-mower/(?:blob|releases/tag)/v({_PEP440_VER})(?:/|{_VER_END})")),
-    ("cli-version-flag", re.compile(rf"(?<![A-Za-z0-9_.-])code-mower[ \t]+(?:self-update|upgrade){_CLI_FLAG_TOKENS}[ \t]+--(?:version(?:[ \t]+|=)v?|pin(?:[ \t]+|=)v)({_PEP440_VER}){_VER_END}")),
+    ("github-tag-link-label", re.compile(rf"\[[^\[\]\n]*?{_TOKEN_START}v({_PEP440_VER}){_VER_END}[^\[\]\n]*\]\({_GITHUB_TAG_URL}")),
+    ("cli-version-flag", re.compile(rf"{_TOKEN_START}code-mower[ \t]+(?:self-update|upgrade){_CLI_FLAG_TOKENS}[ \t]+--(?:version(?:[ \t]+|=)[\"']?v?|pin(?:[ \t]+|=)[\"']?v)({_PEP440_VER}){_VER_END}")),
     ("cli-version-output", re.compile(rf"`code-mower[ \t]+({_PEP440_VER})`")),
-    ("release-identity-tag", re.compile(rf"(?<![A-Za-z0-9_.-])release_identity\.py[ \t]+--tag(?:[ \t]+|=)v({_PEP440_VER}){_VER_END}")),
+    ("source-identity", re.compile(rf"This source defines Code Mower `?v({_PEP440_VER})`?{_VER_END}")),
+    ("release-identity-tag", re.compile(rf"{_TOKEN_START}release_identity\.py[ \t]+--tag(?:[ \t]+|=)v({_PEP440_VER}){_VER_END}")),
     ("release-version-env", re.compile(rf'(?<![A-Za-z0-9_])RELEASE_VERSION="\$\{{RELEASE_VERSION:-({_PEP440_VER})\}}"')),
 )
 

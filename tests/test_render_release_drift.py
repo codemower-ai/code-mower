@@ -43,20 +43,22 @@ class RenderReleaseActiveDocDriftTests(unittest.TestCase):
         repo = self._make_repo("3.2.0")
         (repo / "README.md").write_bytes(
             f"{render_release.START}\r\nplaceholder\r\n{render_release.END}\r\n"
-            "Guide: https://github.com/codemower-ai/code-mower/blob/v3.2.0/docs/try-in-10-minutes.md\r\n".encode("utf-8")
+            "Guide: [`v3.2.0` guide](https://github.com/codemower-ai/code-mower/blob/v3.2.0/docs/try-in-10-minutes.md)\r\n".encode("utf-8")
         )
         (repo / "docs/install.md").write_text(
             f"{render_release.START}\nplaceholder\n{render_release.END}\n"
             "uv tool install --python 3.12 code-mower==3.2.0\n"
             "pipx install 'code-mower[coworker]==3.2.0'\n"
             "alt: `Code.Mower  [dev, coworker] == v3.2.0`, `code_mower==3.2.0.post1`, `code-mower==3.2.0+local`, `code-mower==3.2.*`\n"
-            "tag: https://github.com/codemower-ai/code-mower/releases/tag/v3.2.0\n"
+            "emph: _code-mower==3.2.0_, __code-mower==3.2.0__, *code-mower==3.2.0*, **code-mower==3.2.0**, foo_code-mower==3.2.0, code-mower==3.2.0_custom\n"
+            "tag: [v3.2.0 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v3.2.0)\n"
             "`code-mower --version` must print `code-mower 3.2.0`.\n"
             "python3.12 --version\ncode-mower --version\n",
             encoding="utf-8",
         )
         (repo / "docs/pypi-release.md").write_text(
             f"{render_release.START}\nplaceholder\n{render_release.END}\n"
+            "`This source defines Code Mower v3.2.0, with package spec code-mower==3.2.0.`\n"
             ".venv/bin/python src/code_mower/release_identity.py --tag v3.2.0\n"
             'export RELEASE_VERSION="${RELEASE_VERSION:-3.2.0}"\r\n'
             f"{render_release.HIST_START}\n"
@@ -71,7 +73,7 @@ class RenderReleaseActiveDocDriftTests(unittest.TestCase):
             "Run `code-mower self-update --version 3.2.0 --sync-rules`.\n"
             "code-mower upgrade --fleet --worker-host <ssh-host> --version 3.2.0 --apply\n"
             "code-mower upgrade --pin-only --pin v3.2.0 --apply\n"
-            'code-mower upgrade --repo "owner/repo" --pin=v3.2.0\n'
+            'code-mower upgrade --repo "owner/repo" --pin="v3.2.0"\n'
             "git+https://github.com/codemower-ai/code-mower.git@v3.2.0\n"
             "CodeMower-AI/Code-Mower@v3.2.0\n"
             "other-codemower-ai/code-mower@v3.2.0\n"
@@ -130,7 +132,7 @@ class RenderReleaseActiveDocDriftTests(unittest.TestCase):
         self.assertEqual(render_release.render(repo, check=True), [])
 
         readme_bytes = (repo / "README.md").read_bytes()
-        self.assertIn(b"blob/v3.3.0/docs/try-in-10-minutes.md\r\n", readme_bytes)
+        self.assertIn(b"[`v3.3.0` guide](https://github.com/codemower-ai/code-mower/blob/v3.3.0/docs/try-in-10-minutes.md)\r\n", readme_bytes)
         self.assertIn(f"{render_release.START}\r\nThis source defines Code Mower `v3.3.0`".encode("utf-8"), readme_bytes)
         self.assertNotIn(b"\n", readme_bytes.replace(b"\r\n", b""))
         install_text = (repo / "docs/install.md").read_text(encoding="utf-8")
@@ -141,12 +143,22 @@ class RenderReleaseActiveDocDriftTests(unittest.TestCase):
             "`code_mower==3.3.0`",
             "`code-mower==3.3.0`",
             "`code-mower==3.2.*`",
-            "releases/tag/v3.3.0",
+            "emph: _code-mower==3.3.0_, __code-mower==3.3.0__, *code-mower==3.3.0*, **code-mower==3.3.0**, foo_code-mower==3.2.0, code-mower==3.2.0_custom",
+            "[v3.3.0 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v3.3.0)",
             "`code-mower --version` must print `code-mower 3.3.0`.",
             "python3.12 --version",
         ):
             self.assertIn(expected, install_text)
+        # Stale link label with already-updated URL is still detected by check mode
+        (repo / "docs/install.md").write_text(
+            install_text.replace("[v3.3.0 GitHub Release]", "[v3.2.0 GitHub Release]"),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "stale github-tag-link-label"):
+            render_release.render(repo, check=True)
+        (repo / "docs/install.md").write_text(install_text, encoding="utf-8")
         pypi_bytes = (repo / "docs/pypi-release.md").read_bytes()
+        self.assertIn(b"`This source defines Code Mower v3.3.0, with package spec code-mower==3.3.0.`\n", pypi_bytes)
         self.assertIn(b"release_identity.py --tag v3.3.0\n", pypi_bytes)
         self.assertIn(b'export RELEASE_VERSION="${RELEASE_VERSION:-3.3.0}"\r\n', pypi_bytes)
         self.assertIn(b'RELEASE_VERSION="${RELEASE_VERSION:-1.4.2}"', pypi_bytes)
@@ -159,7 +171,7 @@ class RenderReleaseActiveDocDriftTests(unittest.TestCase):
             "code-mower self-update --version 3.3.0 --sync-rules",
             "code-mower upgrade --fleet --worker-host <ssh-host> --version 3.3.0 --apply",
             "code-mower upgrade --pin-only --pin v3.3.0 --apply",
-            'code-mower upgrade --repo "owner/repo" --pin=v3.3.0',
+            'code-mower upgrade --repo "owner/repo" --pin="v3.3.0"',
             "codemower-ai/code-mower.git@v3.3.0",
             "CodeMower-AI/Code-Mower@v3.3.0",
             "other-codemower-ai/code-mower@v3.2.0",
