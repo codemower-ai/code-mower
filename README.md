@@ -50,9 +50,10 @@ promotion requirements.
 
 - **macOS `gui/<uid>` Antigravity remote smoke probe (#1564).** Runs macOS SSH
   `antigravity` worker smoke probes inside an ephemeral, isolated `gui/<uid>`
-  LaunchAgent (`0600` allowlisted env, fail-closed `launchctl bootout`) so
-  `code-mower doctor --fleet` passes `codex`, `claude`, and `antigravity` over
-  SSH without `--skip-smoke`.
+  LaunchAgent (`0600` allowlisted env, fail-closed `launchctl bootout`) when an
+  active `gui/<uid>` session is available on the worker host, so
+  `code-mower doctor --fleet` verifies configured `codex`, `claude`, and
+  `antigravity` lanes over SSH without `--skip-smoke`.
 - **CLI hint & active-doc accuracy fixes (#1563, #1565, #1566, #1567, #1570).**
   Replaces remaining obsolete `init` flags in `next_steps.py`, `migration.py`,
   and active docs, aligns `README.md` and fleet docs with the 12-command core
