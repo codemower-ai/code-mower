@@ -60,6 +60,10 @@ class RenderReleaseActiveDocDriftTests(unittest.TestCase):
             encoding="utf-8",
         )
         (repo / "docs/rehearsal.md").write_text(
+            "This source defines Code Mower `v3.2.0`, with package spec `code-mower==3.2.0`.\n"
+            "code-mower self-update --version 3.2.0 --sync-rules\n"
+            'code-mower upgrade --fleet --worker-host "host" --version=3.2.0 --apply\n'
+            'code-mower upgrade --pin-only --pin "v3.2.0" --apply\n'
             "git+https://github.com/codemower-ai/code-mower.git@v3.2.0\n"
             "CodeMower-AI/Code-Mower@v3.2.0 and other-codemower-ai/code-mower@v3.2.0\n",
             encoding="utf-8",
@@ -105,8 +109,15 @@ class RenderReleaseActiveDocDriftTests(unittest.TestCase):
             self.assertIn(expected, install_text)
         self.assertIn("code-mower==1.4.2", (repo / "docs/pypi-release.md").read_text(encoding="utf-8"))
         rehearsal_text = (repo / "docs/rehearsal.md").read_text(encoding="utf-8")
-        self.assertIn("codemower-ai/code-mower.git@v3.3.0", rehearsal_text)
-        self.assertIn("CodeMower-AI/Code-Mower@v3.3.0 and other-codemower-ai/code-mower@v3.2.0", rehearsal_text)
+        for expected in (
+            "This source defines Code Mower `v3.3.0`, with package spec `code-mower==3.3.0`.",
+            "code-mower self-update --version 3.3.0 --sync-rules",
+            'code-mower upgrade --fleet --worker-host "host" --version=3.3.0 --apply',
+            'code-mower upgrade --pin-only --pin "v3.3.0" --apply',
+            "codemower-ai/code-mower.git@v3.3.0",
+            "CodeMower-AI/Code-Mower@v3.3.0 and other-codemower-ai/code-mower@v3.2.0",
+        ):
+            self.assertIn(expected, rehearsal_text)
         self.assertIn("3.1.0", (repo / "docs/release-history.md").read_text(encoding="utf-8"))
         self.assertIn("3.1.0", (repo / "docs/supporting.md").read_text(encoding="utf-8"))
 
