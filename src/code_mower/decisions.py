@@ -165,6 +165,42 @@ def render_decision_comment(record: DecisionRecord, *, note: str = "") -> str:
     return "\n".join(lines) + "\n"
 
 
+def render_decision_comments(records: Sequence[DecisionRecord], *, note: str = "") -> str:
+    if not records:
+        raise ValueError("at least one decision record is required")
+    if len(records) > MAX_DECISION_RENDERED:
+        raise ValueError(f"at most {MAX_DECISION_RENDERED} decision records may be rendered in one comment")
+    if len(records) == 1:
+        return render_decision_comment(records[0], note=note)
+    _validate_marker_text(str(note or ""), field="note")
+    markers = [render_decision_marker(record) for record in records]
+    visible_note = _compact(note, 1_000)
+    first = records[0]
+    shared_by = first.by if all(r.by == first.by for r in records) else ""
+    shared_ref = first.ref if first.ref and all(r.ref == first.ref for r in records) else ""
+    noun = "findings" if all(r.scope == "finding" for r in records) else "targets"
+    header = (
+        f"Code Mower decisions record `{shared_by}` resolutions for {len(records)} {noun}"
+        if shared_by
+        else f"Code Mower decisions record resolutions for {len(records)} {noun}"
+    )
+    if shared_ref:
+        header += f" ({shared_ref})"
+    lines = [header + ":", ""]
+    for record in records:
+        target = record.finding_id or record.resolves
+        item = f"- `{record.id}`: `{target}`"
+        if not shared_by:
+            item += f" (`{record.by}`)"
+        if record.ref and not shared_ref:
+            item += f" ({record.ref})"
+        lines.append(item)
+    if visible_note:
+        lines.extend(["", visible_note])
+    lines.extend(["", *markers])
+    return "\n".join(lines) + "\n"
+
+
 def _record_from_fields(fields: Mapping[str, str]) -> DecisionRecord | None:
     decision_id = _compact(fields.get("id"))
     scope = _compact(fields.get("scope")).lower()
@@ -791,6 +827,22 @@ def _waive_finding_slug(waive_id: str) -> str:
     return f"{prefix}-{digest}" if digest else prefix
 
 
+def _waive_decision_ids(waive_ids: Sequence[str], *, issue_number: int = 0) -> tuple[str, ...]:
+    prefix = f"D-WAIVE-{issue_number}-" if issue_number else "D-WAIVE-"
+    used: set[str] = set()
+    ids: list[str] = []
+    for waive_id in waive_ids:
+        base = f"{prefix}{_waive_finding_slug(waive_id)}"
+        candidate = base
+        suffix = 2
+        while candidate.lower() in used:
+            candidate = f"{base}-{suffix}"
+            suffix += 1
+        used.add(candidate.lower())
+        ids.append(candidate)
+    return tuple(ids)
+
+
 def _validate_repo_slug(raw: str) -> str:
     if not _REPO_SLUG_RE.fullmatch(slug := _compact(raw)) or any(p in {".", ".."} or ".." in p for p in slug.split("/", 1)):
         raise ValueError(f"invalid repository slug {raw!r}; expected owner/repo")
@@ -840,7 +892,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--resolves",
-        default="",
+        default=None,
         help=(
             "Verbatim finding title or turnkey waiver target (`protected_path` or `pr_size`, "
             "with aliases) covered by a scope=topic decision. Required unless --finding-id is set."
@@ -848,7 +900,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--finding-id",
-        default="",
+        default=None,
         help="Stable audit finding fingerprint covered by this decision.",
     )
     parser.add_argument(
@@ -866,7 +918,13 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--wait-interval", type=float, default=DEFAULT_WAIT_INTERVAL_SECONDS, help="Seconds between code-mower/gate status polls (default: 5).")
     parser.add_argument("--dry-run", action="store_true", help="Render without posting to GitHub.")
     parser.add_argument("--approve-protected-path", action="store_true", help="Shortcut: SHA-bound owner approval for protected paths.")
-    parser.add_argument("--waive", default="", metavar="FINDING_ID", help="Shortcut: waive a blocking finding_id as owner.")
+    parser.add_argument(
+        "--waive",
+        action="append",
+        default=[],
+        metavar="FINDING_ID",
+        help="Shortcut (repeatable): waive one or more blocking finding_ids as owner in a single comment.",
+    )
     parser.add_argument("--head-sha", default="", help="Exact 40-char PR head commit SHA to bind this decision to.")
     parser.add_argument("--repo", default="", help="owner/repo for --post.")
     parser.add_argument("--pr", type=int, default=0, help="Pull request number (alias for --issue).")
@@ -887,6 +945,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if (args.dry_run and args.post) or (args.approve_protected_path and args.waive):
         print("error: conflicting flags (--dry-run/--post or --approve-protected-path/--waive)", file=sys.stderr)
         return 1
+    if len(args.waive) > MAX_DECISION_RENDERED:
+        print(f"error: at most {MAX_DECISION_RENDERED} --waive values may be passed in one command", file=sys.stderr)
+        return 1
     for flag, val, cap in (("--wait-timeout", args.wait_timeout, MAX_WAIT_TIMEOUT_SECONDS), ("--wait-interval", args.wait_interval, MAX_WAIT_INTERVAL_SECONDS)):
         if not math.isfinite(val) or val <= 0 or val > cap:
             print(f"error: {flag} must be a finite number in (0, {int(cap)}]", file=sys.stderr)
@@ -904,6 +965,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         repo = _validate_repo_slug(args.repo) if args.repo else ""
         for fname, raw_val in (("--id", args.id), ("--resolves", args.resolves), ("--finding-id", args.finding_id), ("--ref", args.ref), ("--note", args.note)):
             _validate_marker_text(str(raw_val or ""), field=fname)
+        for raw_waive in args.waive:
+            _validate_marker_text(str(raw_waive or ""), field="--waive")
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -915,6 +978,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("error: --head-sha and --ref must match when both are 40-character SHAs", file=sys.stderr)
         return 1
     topic_waiver = _TOPIC_WAIVER_TARGETS.get(raw_resolves.lower())
+    records: tuple[DecisionRecord, ...]
     if args.approve_protected_path or (not args.waive and args.id is None and topic_waiver is not None):
         if _FULL_SHA_RE.fullmatch(raw_ref.lower()):
             head_sha = raw_ref.lower()
@@ -942,10 +1006,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"error: failed to resolve PR head SHA for {label}: {exc}", file=sys.stderr)
                 return 1
         decision_id = _compact(args.id) or (f"{id_prefix}-{issue_number}-{head_sha[:7]}" if issue_number else f"{id_prefix}-{head_sha[:7]}")
-        scope, resolves, finding_id, by, ref = "topic", canonical_target, "", "owner", raw_ref or head_sha
+        records = (
+            DecisionRecord(id=decision_id, scope="topic", resolves=canonical_target, by="owner", finding_id="", ref=raw_ref or head_sha, head_sha=head_sha),
+        )
     elif args.waive:
-        waive_id = args.waive.strip()
-        if not _SAFE_WAIVE_ID_RE.fullmatch(waive_id) or (args.finding_id and _compact(args.finding_id) != waive_id) or (args.scope is not None and args.scope != "finding"):
+        waive_ids = [raw.strip() for raw in args.waive]
+        if any(not _SAFE_WAIVE_ID_RE.fullmatch(wid) for wid in waive_ids) or (args.scope is not None and args.scope != "finding"):
+            print("error: --waive requires safe finding_id value(s) (no whitespace, control chars, or HTML delimiters) and scope=finding", file=sys.stderr)
+            return 1
+        if len(waive_ids) > 1:
+            if len(set(waive_ids)) != len(waive_ids):
+                print("error: duplicate --waive finding_id values are not allowed", file=sys.stderr)
+                return 1
+            if args.id is not None or args.finding_id is not None or args.resolves is not None:
+                print("error: --id, --finding-id, and --resolves cannot be combined with multiple --waive flags", file=sys.stderr)
+                return 1
+        elif args.finding_id and _compact(args.finding_id) != waive_ids[0]:
             print("error: --waive requires a safe finding_id (no whitespace, control chars, or HTML delimiters), scope=finding, and no conflicting --finding-id", file=sys.stderr)
             return 1
         if not head_sha and _FULL_SHA_RE.fullmatch(raw_ref.lower()):
@@ -967,19 +1043,31 @@ def main(argv: Sequence[str] | None = None) -> int:
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, urllib.error.URLError) as exc:
                 print(f"error: failed to resolve PR head SHA for --waive: {exc}", file=sys.stderr)
                 return 1
-        fid_slug = _waive_finding_slug(waive_id)
-        decision_id = _compact(args.id) or (f"D-WAIVE-{issue_number}-{fid_slug}" if issue_number else f"D-WAIVE-{fid_slug}")
-        scope, resolves, finding_id, by, ref = "finding", raw_resolves, waive_id, args.by, raw_ref or head_sha
+        ref = raw_ref or head_sha
+        if len(waive_ids) == 1:
+            waive_id = waive_ids[0]
+            fid_slug = _waive_finding_slug(waive_id)
+            decision_id = _compact(args.id) or (f"D-WAIVE-{issue_number}-{fid_slug}" if issue_number else f"D-WAIVE-{fid_slug}")
+            records = (
+                DecisionRecord(id=decision_id, scope="finding", resolves=raw_resolves, by=args.by, finding_id=waive_id, ref=ref, head_sha=head_sha),
+            )
+        else:
+            decision_ids = _waive_decision_ids(waive_ids, issue_number=issue_number)
+            records = tuple(
+                DecisionRecord(id=did, scope="finding", resolves="", by=args.by, finding_id=wid, ref=ref, head_sha=head_sha)
+                for did, wid in zip(decision_ids, waive_ids, strict=True)
+            )
     else:
-        decision_id, scope, resolves, finding_id, by, ref = _compact(args.id), args.scope or "finding", raw_resolves, _compact(args.finding_id), args.by, raw_ref or head_sha
-    record = DecisionRecord(id=decision_id, scope=scope, resolves=resolves, by=by, finding_id=finding_id, ref=ref, head_sha=head_sha)
-    if not record.id or (not record.resolves and not record.finding_id):
+        records = (
+            DecisionRecord(id=_compact(args.id), scope=args.scope or "finding", resolves=raw_resolves, by=args.by, finding_id=_compact(args.finding_id), ref=raw_ref or head_sha, head_sha=head_sha),
+        )
+    if any(not rec.id or (not rec.resolves and not rec.finding_id) for rec in records):
         print(
             "error: --id and either --resolves or --finding-id must be non-empty",
             file=sys.stderr,
         )
         return 1
-    body = render_decision_comment(record, note=args.note)
+    body = render_decision_comments(records, note=args.note)
     url, wait_head_sha, gate_status = "", "", ""
     if args.post:
         post_repo = repo or _detect_repo_slug()
@@ -999,7 +1087,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"{prefix}{exc}", file=sys.stderr)
             return 1
     if args.json:
-        payload: dict[str, Any] = {"decision": record.__dict__, "marker": render_decision_marker(record), "body": body}
+        if len(records) == 1:
+            payload: dict[str, Any] = {"decision": records[0].__dict__, "marker": render_decision_marker(records[0]), "body": body}
+        else:
+            payload = {
+                "decisions": [rec.__dict__ for rec in records],
+                "markers": [render_decision_marker(rec) for rec in records],
+                "body": body,
+            }
         if args.post:
             payload["comment_url"] = url
         if args.wait:
