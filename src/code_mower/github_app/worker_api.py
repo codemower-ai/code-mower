@@ -479,6 +479,16 @@ def dispatch_worker_post(path: str, sig_headers: Sequence[str], raw_body: bytes,
 def _validate_verdict(reconciler: Reconciler, fields: Mapping[str, Any], trusted_lanes: Sequence[str], ledger: IdempotentAuditDispatchLedger | None) -> AuditVerdictPayload:
     if not isinstance(fields.get("repo"), str): raise ValueError("invalid repository")  # noqa: E701
     return audit_dispatch.validate_cloud_audit_publication_payload(fields, trusted_lanes=trusted_lanes, expected_repo=reconciler.client.allowlist.assert_allowed(fields["repo"]), ledger=ledger)
+def _persisted_findings_count(verdict: AuditVerdictPayload) -> int | None:
+    if not verdict.findings_truncated:
+        return verdict.findings_count if verdict.findings_count is not None else (len(verdict.findings) if verdict.findings is not None else None)
+    slice_len = len(verdict.findings) if verdict.findings is not None else 0
+    sev_sum = sum(verdict.severity_counts.values()) if verdict.severity_counts is not None else None
+    if verdict.findings_count is not None:
+        if (verdict.findings is not None and verdict.findings_count <= slice_len) or (sev_sum is not None and verdict.findings_count < sev_sum):
+            return None
+        return verdict.findings_count
+    return sev_sum if (sev_sum is not None and slice_len < sev_sum <= 1_000_000) else None
 def _release(store: GateStateStore, token: str, wid: str, err_code: str | None = None) -> bool:
     try: store.release_publication_reservation(token, wid, abort_error_code=err_code); return True  # noqa: E701,E702
     except _STORE_ERRORS: return False  # noqa: E701
@@ -516,8 +526,7 @@ def handle_audit_verdict(sig_headers: Sequence[str], raw_body: bytes, *, reconci
         except _PrePublishLookupError: return (503, {"error": "audit_verdict_handler_failed", "retryable": True}) if _release(state_store, lease_token, worker_id) else _STORE_503  # noqa: E701
         except Exception: return 503, {"error": "audit_verdict_handler_failed", "retryable": False}  # noqa: E701
         finally: _DEFER_PR_COMMENT_SYNC.pending = prev_pending  # noqa: E701
-        trunc_slice = verdict.findings_truncated and verdict.severity_counts is None and verdict.findings is not None and (verdict.findings_count is None or verdict.findings_count <= len(verdict.findings))
-        persisted_count = None if trunc_slice else (verdict.findings_count if verdict.findings_count is not None else (len(verdict.findings) if verdict.findings is not None else None))
+        persisted_count = _persisted_findings_count(verdict)
         try: res = state_store.complete_job(lease_token, worker_id, verdict=verdict.verdict, digest=verdict.digest, summary=verdict.summary, findings_count=persisted_count, expected_key=ekey, from_publishing=True)  # noqa: E701
         except (GateStateStoreValidationError, ValueError): return 400, {"error": "invalid_audit_verdict"}  # noqa: E701
         except _STORE_ERRORS: return _STORE_503  # noqa: E701

@@ -505,6 +505,39 @@ class FleetHeartbeatTests(unittest.TestCase):
             rep_broad_rec = run(rep_w_path, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_PASS, "1 worker", detail={"source": "readyz"}), DoctorCheck("fleet.worker_host", STATUS_PASS, "ok", detail={"source": "service_status"}), repos=("owner/repo", "owner/other")), 3, worker_host="local")
             self.assertEqual((rep_narrow_kept["failing_checks"], narrow_direct_only["transition"], rep_broad_rec["transition"]), (["fleet.worker_host", "fleet.worker_online"], "incomplete", "recovered"))
 
+            # 4c. Partial heartbeats honor fail->warn transitions and clear resolved/zero-workflow-skipped repo failures, while still retaining unverified failures when repo inspection aborts or runs offline (#1616).
+            f2w_path = root / "partial_fail_to_warn.json"
+            run(f2w_path, doc(DoctorCheck("fleet.repo.owner/repo.orphan_branches", STATUS_FAIL, "err"), DoctorCheck("fleet.agent_rules", STATUS_FAIL, "drift"), repos=("owner/repo",)), 0)
+            f2w_1 = run(f2w_path, doc(DoctorCheck("fleet.repo.owner/repo.orphan_branches", STATUS_WARN, "1 merged"), DoctorCheck("fleet.agent_rules", STATUS_WARN, "skipped"), repos=("owner/repo", "owner/other")), 1, skip_smoke=True)
+            f2w_2 = run(f2w_path, doc(DoctorCheck("fleet.repo.owner/repo.orphan_branches", STATUS_WARN, "1 merged"), DoctorCheck("fleet.agent_rules", STATUS_WARN, "skipped"), repos=("owner/repo", "owner/other")), 2, skip_smoke=True)
+            f2w_narrow = next(v for v in fleet_heartbeat.load_heartbeat_state(f2w_path)["targets"].values() if v["scope"]["repos"] == ["owner/repo"])
+            self.assertEqual((f2w_1["status"], f2w_1["transition"], f2w_1["should_notify"], f2w_1["failing_checks"], f2w_1["warning_checks"], f2w_narrow["status"], f2w_narrow["failing_checks"], f2w_narrow["warning_checks"], f2w_2["transition"], f2w_2["should_notify"]), ("warn", "changed", True, [], ["fleet.agent_rules", "fleet.repo.owner/repo.orphan_branches"], "warn", [], ["fleet.agent_rules", "fleet.repo.owner/repo.orphan_branches"], "steady_unhealthy", False))
+            res_repo_path = root / "partial_resolved_repo.json"
+            run(res_repo_path, doc(DoctorCheck("fleet.repo.owner/repo.access", STATUS_FAIL, "500"), DoctorCheck("fleet.repo.owner/repo.web_metadata", STATUS_FAIL, "stale"), DoctorCheck("fleet.credentials.owner/repo", STATUS_FAIL, "missing"), DoctorCheck("fleet.vars.fetch", STATUS_FAIL, "500"), repos=("owner/repo",)), 0)
+            res_repo = run(res_repo_path, doc(DoctorCheck("fleet.repo.owner/repo.version_pin", STATUS_PASS, "ok"), DoctorCheck("fleet.credentials.owner/repo", STATUS_SKIP, "zero-workflow", detail={"repo": "owner/repo", "mode": "cloud_zero_workflow"}), DoctorCheck("fleet.repo.owner/other.version_pin", STATUS_FAIL, "drift"), repos=("owner/repo", "owner/other")), 1, skip_smoke=True)
+            self.assertEqual((res_repo["failing_checks"], len(fleet_heartbeat.load_heartbeat_state(res_repo_path)["targets"])), (["fleet.repo.owner/other.version_pin"], 1))
+            abort_repo_path = root / "partial_aborted_repo.json"
+            run(abort_repo_path, doc(DoctorCheck("fleet.repo.owner/repo.version_pin", STATUS_FAIL, "drift"), repos=("owner/repo",)), 0)
+            aborted = run(abort_repo_path, doc(DoctorCheck("fleet.repo.owner/repo.access", STATUS_FAIL, "500"), repos=("owner/repo", "owner/other")), 1, skip_smoke=True)
+            self.assertEqual(aborted["failing_checks"], ["fleet.repo.owner/repo.access", "fleet.repo.owner/repo.version_pin"])
+            off_repo_path = root / "partial_offline_repo.json"
+            run(off_repo_path, doc(DoctorCheck("fleet.repo.owner/repo.access", STATUS_FAIL, "500"), DoctorCheck("fleet.credentials.owner/repo", STATUS_FAIL, "missing"), repos=("owner/repo",)), 0)
+            off_kept = run(off_repo_path, doc(DoctorCheck("fleet.repos", STATUS_SKIP, "offline"), DoctorCheck("fleet.runners", STATUS_FAIL, "down"), repos=("owner/repo", "owner/other")), 1, offline=True)
+            self.assertEqual(off_kept["failing_checks"], ["fleet.credentials.owner/repo", "fleet.repo.owner/repo.access", "fleet.runners"])
+            # Incomplete workflow scan (version_pin FAIL) must not let credentials SKIP erase prior credentials failure; partial vars fetch must not downgrade/clear prior vars failures; another repo's vars fetch failure clears a resolved narrow vars.fetch slot.
+            wf_scan_path = root / "incomplete_wf_scan_cred.json"
+            run(wf_scan_path, doc(DoctorCheck("fleet.credentials.owner/repo", STATUS_FAIL, "missing"), repos=("owner/repo",)), 0)
+            wf_scan = run(wf_scan_path, doc(DoctorCheck("fleet.repo.owner/repo.version_pin", STATUS_FAIL, "fetch err"), DoctorCheck("fleet.credentials.owner/repo", STATUS_SKIP, "no workflows", detail={"repo": "owner/repo", "mode": "not_applicable"}), repos=("owner/repo", "owner/other")), 1, skip_smoke=True)
+            self.assertEqual(wf_scan["failing_checks"], ["fleet.credentials.owner/repo", "fleet.repo.owner/repo.version_pin"])
+            pvars_path = root / "partial_vars_downgrade.json"
+            run(pvars_path, doc(DoctorCheck("fleet.vars.CODE_MOWER_OWNER_LOGIN", STATUS_FAIL, "drift"), DoctorCheck("fleet.vars.retired", STATUS_FAIL, "set"), repos=("owner/repo",)), 0)
+            pvars = run(pvars_path, doc(DoctorCheck("fleet.vars.fetch", STATUS_FAIL, "500", detail={"errors": {"owner/repo": "HTTP 500"}}), DoctorCheck("fleet.vars.CODE_MOWER_OWNER_LOGIN", STATUS_WARN, "unset"), DoctorCheck("fleet.vars.retired", STATUS_PASS, "clean"), repos=("owner/repo", "owner/other")), 1, skip_smoke=True)
+            self.assertEqual((pvars["failing_checks"], pvars["warning_checks"]), (["fleet.vars.CODE_MOWER_OWNER_LOGIN", "fleet.vars.fetch", "fleet.vars.retired"], []))
+            other_vf_path = root / "other_repo_vars_fetch.json"
+            run(other_vf_path, doc(DoctorCheck("fleet.vars.fetch", STATUS_FAIL, "500", detail={"errors": {"owner/repo": "HTTP 500"}}), repos=("owner/repo",)), 0)
+            other_vf = run(other_vf_path, doc(DoctorCheck("fleet.vars.fetch", STATUS_FAIL, "500", detail={"errors": {"owner/other": "HTTP 500"}}), repos=("owner/repo", "owner/other")), 1, skip_smoke=True)
+            self.assertEqual((other_vf["failing_checks"], len(fleet_heartbeat.load_heartbeat_state(other_vf_path)["targets"])), (["fleet.vars.fetch"], 1))
+
 
 if __name__ == "__main__":
     unittest.main()
