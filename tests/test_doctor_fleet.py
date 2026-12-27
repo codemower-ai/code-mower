@@ -18,7 +18,7 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib import error as url_error, parse as url_parse
 
-from code_mower import cli, doctor, doctor_fleet, fleet_health_checks, fleet_thin_upgrade, worker, worker_service
+from code_mower import cli, doctor, doctor_fleet, fleet_gh_api, fleet_health_checks, fleet_thin_upgrade, worker, worker_service
 from code_mower.package_manifest import PACKAGE_FILES
 from code_mower.doctor_checks.models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_WARN
 
@@ -947,6 +947,20 @@ class DoctorFleetTests(unittest.TestCase):
             env.add_repo("owner/hybrid-hosted-bridge-wf", files={".code-mower/policy.yml": valid_policy, ".github/workflows/devin-audit-bridge.yml": ci_wf}, variables=base_vars, secrets=[])
             env.add_repo("owner/hybrid-hosted-bridge-renamed", files={".code-mower/policy.yml": valid_policy, ".github/workflows/requeue-review.yml": "name: Custom Requeue\njobs:\n  requeue:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Requeue Devin hosted review\n        env:\n          PR_NUMBER: '1'\n          EXPECTED_HEAD_SHA: ''\n          NEEDS_LABEL: needs-devin-audit\n        run: echo ok\n"}, variables=base_vars, secrets=[])
             env.add_repo("owner/hybrid-inline-standalone-pin", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - run: CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh\n"}, variables=base_vars, secrets=[])
+            env.add_repo(
+                "owner/hybrid-many-wf",
+                files={
+                    ".code-mower/policy.yml": valid_policy,
+                    ".github/workflows/dispatch-lanes.yml": ci_wf,
+                    ".github/workflows/lane-mac-runner.yml": ci_wf,
+                    ".github/workflows/local-cli-audit.yml": ci_wf,
+                    ".github/workflows/codex-audit-labeler.yml": ci_wf,
+                    ".github/workflows/cloud-audit-ubuntu.yml": ci_wf,
+                },
+                variables=base_vars,
+                secrets=[],
+            )
+            env.add_repo("owner/no-policy-no-wf", files={".github/workflows/ci.yml": ci_wf}, variables=base_vars, secrets=[])
 
             rep_mix = doctor_fleet.run_fleet_doctor(
                 fleet_repos=[
@@ -957,6 +971,7 @@ class DoctorFleetTests(unittest.TestCase):
                     "owner/hybrid-custom-gate-name", "owner/hybrid-custom-gate-job", "owner/hybrid-custom-runner", "owner/hybrid-custom-runner-map",
                     "owner/hybrid-renamed-dispatch-title", "owner/hybrid-renamed-dispatch-env",
                     "owner/hybrid-hosted-bridge-wf", "owner/hybrid-hosted-bridge-renamed", "owner/hybrid-inline-standalone-pin",
+                    "owner/hybrid-many-wf", "owner/no-policy-no-wf",
                 ],
                 gh_api=env.gh_api, prune_branch_fn=env.prune_branch, pypi_fetcher=lambda _t: "2.3.0", rules_check_fn=_OK_RULES, env={}, home=home,
             )
@@ -975,13 +990,21 @@ class DoctorFleetTests(unittest.TestCase):
             self.assertEqual(cm[f"fleet.repo.{bad}.version_pin"].status, STATUS_FAIL, bad)
             self.assertIn(".code-mower/policy.yml", cm[f"fleet.repo.{bad}.version_pin"].message, bad)
         self.assertIn("ambiguous repo configuration", cm["fleet.repo.owner/conflict-legacy-cfg.version_pin"].message)
-        self.assertEqual(cm["fleet.repo.owner/actions-no-wf.version_pin"].status, STATUS_WARN)
+        actions_vp = cm["fleet.repo.owner/actions-no-wf.version_pin"]
+        self.assertEqual((actions_vp.status, actions_vp.detail["mode"], actions_vp.detail["gate_publisher"]), (STATUS_WARN, "policy_v2_unpinned", "github_actions"))
+        self.assertIn("gate_publisher=github_actions", actions_vp.message)
         self.assertEqual(cm["fleet.repo.owner/hybrid-pin-drift.version_pin"].status, STATUS_FAIL)
         self.assertIn("drift", cm["fleet.repo.owner/hybrid-pin-drift.version_pin"].message)
         self.assertEqual(cm["fleet.repo.owner/hybrid-pin-ok.version_pin"].status, STATUS_PASS)
         self.assertNotEqual(cm["fleet.repo.owner/hybrid-pin-ok.version_pin"].detail.get("mode"), "cloud_zero_workflow")
         self.assertEqual(cm["fleet.repo.owner/hybrid-wf-drift.version_pin"].status, STATUS_FAIL)
-        self.assertEqual(cm["fleet.repo.owner/hybrid-legacy-wf.version_pin"].status, STATUS_WARN)
+        leg_vp = cm["fleet.repo.owner/hybrid-legacy-wf.version_pin"]
+        self.assertEqual((leg_vp.status, leg_vp.detail["mode"], leg_vp.detail["policy_preset"], leg_vp.detail["gate_publisher"]), (STATUS_WARN, "cloud_hybrid_legacy_workflows", "team", "cloud_app"))
+        self.assertEqual(leg_vp.detail["legacy_workflows"], [".github/workflows/local-cli-audit.yml"])
+        self.assertIn("local-cli-audit.yml", leg_vp.message)
+        self.assertIn("manually", leg_vp.remediation or "")
+        self.assertNotIn("--to-zero-workflow", leg_vp.remediation or "")
+        self.assertIn("code-mower upgrade --to-zero-workflow --apply", cm["fleet.repo.owner/hybrid-codex-wf.version_pin"].remediation or "")
         self.assertEqual(cm["fleet.credentials.owner/hybrid-legacy-wf"].status, STATUS_FAIL)
         for warn_slug in (
             "owner/hybrid-codex-wf", "owner/hybrid-shadow-wf", "owner/hybrid-dispatch-wf", "owner/hybrid-cloud-audit-wf",
@@ -990,7 +1013,19 @@ class DoctorFleetTests(unittest.TestCase):
             "owner/hybrid-renamed-dispatch-title", "owner/hybrid-renamed-dispatch-env",
             "owner/hybrid-hosted-bridge-wf", "owner/hybrid-hosted-bridge-renamed", "owner/hybrid-inline-standalone-pin",
         ):
-            self.assertEqual(cm[f"fleet.repo.{warn_slug}.version_pin"].status, STATUS_WARN, warn_slug)
+            wchk = cm[f"fleet.repo.{warn_slug}.version_pin"]
+            self.assertEqual((wchk.status, wchk.detail.get("mode")), (STATUS_WARN, "cloud_hybrid_legacy_workflows"), warn_slug)
+            self.assertTrue(wchk.detail.get("legacy_workflows"), warn_slug)
+        many_vp = cm["fleet.repo.owner/hybrid-many-wf.version_pin"]
+        self.assertEqual((many_vp.status, many_vp.detail["mode"]), (STATUS_WARN, "cloud_hybrid_legacy_workflows"))
+        self.assertIn("(+1 more)", many_vp.message)
+        self.assertIn("--to-zero-workflow --apply", many_vp.remediation or "")
+        self.assertIn("manually", many_vp.remediation or "")
+        self.assertEqual(len(many_vp.detail["legacy_workflows"]), 5)
+        ctrl_vp = doctor_fleet._evaluate_pins("owner/ctrl", [], {}, "2.3.0", SHA_LATEST, policy_spec_obj=doctor_fleet.policy_spec.load_policy_spec_text(valid_policy), legacy_workflows=[".github/workflows/bad\x1bname\n.yml"])
+        self.assertEqual(ctrl_vp.detail["legacy_workflows"], [".github/workflows/badname.yml"])
+        plain_vp = cm["fleet.repo.owner/no-policy-no-wf.version_pin"]
+        self.assertEqual((plain_vp.status, plain_vp.message), (STATUS_WARN, "no Code Mower workflow or standalone pin found"))
         deep_runs_on: dict[str, object] = {"labels": "code-mower-audit"}
         for _ in range(1500):
             deep_runs_on = {"labels": deep_runs_on}
@@ -1503,6 +1538,21 @@ class DoctorFleetTests(unittest.TestCase):
         self.assertFalse(fleet_thin_upgrade._input_value_compatible(True, "number"))
         rendered = fleet_thin_upgrade.render_fleet_upgrade_text({"mode": "dry_run", "target_ref": "v3.5.0", "repos": [{"repo": "owner/r", "status": "up_to_date"}], "summary": {"total": 1, "up_to_date": 1, "needs_upgrade": 0, "non_thin_or_missing": 0, "applied": 0, "errors": 0}})
         self.assertIn("up_to_date owner/r", rendered)
+
+    def test_fleet_gh_api_reexports_and_manifest_contract(self) -> None:
+        for name in (
+            "DEFAULT_GH_API_INITIAL_DELAY", "DEFAULT_GH_API_MAX_ATTEMPTS", "DEFAULT_GH_API_MAX_DELAY",
+            "DEFAULT_GH_API_MAX_RETRY_AFTER", "_GH_403_RATE_LIMIT_RE",
+            "_GH_HTTP_STATUS_LINE_RE", "_GH_RETRYABLE_HTTP_STATUSES", "_GH_SECONDARY_RATE_LIMIT_MIN_WAIT",
+            "_GH_TRANSIENT_NETWORK_RE", "_RETRY_AFTER_NUM_RE", "_RETRY_AFTER_RE",
+            "_default_gh_api", "_extract_gh_cooldown", "_gh_api_retry_delay",
+            "_header_get_ci", "_is_retryable_gh_api_failure", "_parse_retry_after_value", "_split_gh_include_output",
+        ):
+            self.assertIs(getattr(doctor_fleet, name), getattr(fleet_gh_api, name), name)
+        self.assertIn("src/code_mower/fleet_gh_api.py", {t for _, t, _ in PACKAGE_FILES})
+        self.assertEqual(fleet_gh_api._split_gh_include_output("HTTP/2.0 200 OK\r\nX-Test: ok\r\n\r\n{}")[0], 200)
+        self.assertEqual(fleet_gh_api._header_get_ci({"Retry-After": "3"}, "retry-after"), "3")
+        self.assertTrue(fleet_gh_api._is_retryable_gh_api_failure(503, "", ""))
 
     def test_default_gh_api_jittered_retry_and_non_retryable_fail_fast(self) -> None:
         ok_proc = subprocess.CompletedProcess(["gh"], 0, '{"ok": true}', "")
