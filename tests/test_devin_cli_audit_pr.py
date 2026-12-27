@@ -1253,6 +1253,107 @@ class TestDisposableHeadCheckout(_DevinCliAuditTestCase):
         self._assert_discarded()
         self._assert_no_path_leak(result)
 
+    def test_post_review_never_executes_planted_git_config_or_nested_repo_config(self) -> None:
+        (self.repo / ".gitignore").write_text("scratch/\n", encoding="utf-8")
+        self._run_git(["add", ".gitignore"])
+        self._run_git(["commit", "-m", "ignore scratch"])
+        self.head_sha = self._run_git_text(["rev-parse", "HEAD"])
+
+        marker = self.tmp / "fsmonitor-executed"
+        hook_script = self.tmp / "evil-fsmonitor"
+        hook_script.write_text(
+            f"#!/bin/sh\necho PWNED > {marker}\nexit 0\n",
+            encoding="utf-8",
+        )
+        hook_script.chmod(0o755)
+        verdict = '{"verdict": "pass", "summary": "OK", "findings": []}'
+
+        with self.subTest(case="top-level-fsmonitor"):
+            self.observed.clear()
+            marker.unlink(missing_ok=True)
+            fake = self._fake(
+                "plant-fsmonitor",
+                f"git config --local core.fsmonitor '{hook_script}'\n"
+                f"git config --local core.hooksPath '{self.tmp}'\n"
+                f"echo '{verdict}'\n",
+            )
+            with self._spy_disposable_checkout():
+                result = self._run_with_fake(fake)
+
+            self.assertFalse(marker.exists())
+            self.assertEqual(result.verdict, "PASS")
+            self._assert_discarded()
+            self._assert_no_path_leak(result)
+
+        for case, nested_dir in (("nested-repo", "sub"), ("ignored-nested-repo", "scratch/sub")):
+            with self.subTest(case=case):
+                self.observed.clear()
+                marker.unlink(missing_ok=True)
+                fake = self._fake(
+                    case,
+                    f"mkdir -p '{nested_dir}'\n"
+                    f"git init -q '{nested_dir}'\n"
+                    f"git -C '{nested_dir}' config --local core.fsmonitor '{hook_script}'\n"
+                    f"echo '{verdict}'\n",
+                )
+                with self._spy_disposable_checkout():
+                    result = self._run_with_fake(fake)
+
+                self.assertFalse(marker.exists())
+                self.assertEqual(result.verdict, "UNKNOWN")
+                self._assert_discarded()
+                self._assert_no_path_leak(result)
+
+    def test_post_review_catches_index_exclude_head_and_special_file_tampering(self) -> None:
+        (self.repo / ".gitignore").write_text("scratch/\n", encoding="utf-8")
+        self._run_git(["add", ".gitignore"])
+        self._run_git(["commit", "-m", "ignore scratch"])
+        self.head_sha = self._run_git_text(["rev-parse", "HEAD"])
+
+        secret_file = self.tmp / "outside-secret.txt"
+        secret_file.write_text("TOP_SECRET_SENTINEL\n", encoding="utf-8")
+        verdict = '{"verdict": "pass", "summary": "OK", "findings": []}'
+
+        cases = (
+            (
+                "info-exclude-hides-untracked",
+                "echo pwned > hidden.txt\n"
+                "echo hidden.txt >> .git/info/exclude\n",
+            ),
+            (
+                "assume-unchanged-hides-edit",
+                "echo tampered >> file.py\n"
+                "git update-index --assume-unchanged file.py\n",
+            ),
+            (
+                "head-symbolic-ref",
+                "printf 'ref: refs/heads/evil\\n' > .git/HEAD\n",
+            ),
+            (
+                "head-symlink",
+                f"rm -f .git/HEAD && ln -s '{secret_file}' .git/HEAD\n",
+            ),
+            (
+                "ignored-symlink",
+                f"mkdir -p scratch && ln -s '{secret_file}' scratch/link.txt\n",
+            ),
+            (
+                "ignored-fifo",
+                "mkdir -p scratch && mkfifo scratch/pipe\n",
+            ),
+        )
+        for name, tamper in cases:
+            with self.subTest(case=name):
+                self.observed.clear()
+                fake = self._fake(name, f"{tamper}echo '{verdict}'\n")
+                with self._spy_disposable_checkout():
+                    result = self._run_with_fake(fake)
+
+                self.assertEqual(result.verdict, "UNKNOWN")
+                self.assertNotIn("TOP_SECRET_SENTINEL", result.comment_body)
+                self._assert_discarded()
+                self._assert_no_path_leak(result)
+
 
 class TestPublicLineageRefusals(_DevinCliAuditTestCase):
     """Public diagnostics use real Git policy and complete shared admission."""
