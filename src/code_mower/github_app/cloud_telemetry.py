@@ -70,6 +70,9 @@ def build_reviewer_run_upload_payload(
     safe_model, safe_effort, safe_duration = sanitize_telemetry_model(model), sanitize_telemetry_effort(effort), sanitize_duration_seconds(duration_seconds)
     safe_err = error_code.strip().lower() if norm_status == "error" and isinstance(error_code, str) and _ERROR_CODE_RE.fullmatch(error_code.strip().lower()) else None
     sev, sev_source = ({"p0": 0, "p1": 0, "p2": 0, "p3": 0}, "not_applicable") if norm_status == "error" else _resolve_severity_counts(severity_counts, findings, findings_truncated)
+    eff_count = 0 if norm_status == "error" else findings_count
+    include_sev = norm_status == "error" or sum(sev.values()) == eff_count
+    if not include_sev: sev_source = "unavailable"  # noqa: E701
     safe_team, safe_install = _sanitize_optional_id(team_id), _sanitize_optional_id(install_id)
     event: dict[str, Any] = {
         "schema": EVENT_SCHEMA, "event_type": "reviewer_run",
@@ -77,7 +80,7 @@ def build_reviewer_run_upload_payload(
         "created_at": created_at or utc_now(), "repo_slug": repo_slug, "team_id": safe_team, "install_id": safe_install,
         "source": "cloud_gate", "provider": lane_id, "lens": "base", "status": norm_status,
         "tool": {"role": "reviewer", "name": lane_id, "tool_name": lane_id, "provider": lane_id, "integration": "cloud_gate", "lens": "base", "runtime_environment": "cloud_app", "source": "cloud_gate", **({"model": safe_model, "model_source": "worker_reported"} if safe_model is not None else {})},
-        "metrics": {"finding_count": 0 if norm_status == "error" else findings_count, "p0_count": sev["p0"], "p1_count": sev["p1"], "p2_count": sev["p2"], "p3_count": sev["p3"], **({"duration_seconds": safe_duration} if safe_duration is not None else {})},
+        "metrics": {"finding_count": eff_count, **({"p0_count": sev["p0"], "p1_count": sev["p1"], "p2_count": sev["p2"], "p3_count": sev["p3"]} if include_sev else {}), **({"duration_seconds": safe_duration} if safe_duration is not None else {})},
         "dimensions": {"lane_id": lane_id, "pr_number": valid_pr, "head_sha": sha, "head_sha_short": sha[:12], "verdict": norm_status, "gate_mode": "cloud_app", "severity_count_source": sev_source, **({"effort": safe_effort} if safe_effort is not None else {}), **({"error_code": safe_err} if safe_err is not None else {})},
     }
     return build_event_upload_payload(events=[event], repo_slug=repo_slug, team_id=safe_team, install_id=safe_install)
@@ -139,9 +142,9 @@ class CloudGateTelemetryEmitter:
     def emit_infra_error(self, *, repo: str, pr_number: int, head_sha: str, lane: str, error_code: str, job_id: str | None = None, attempt: int | None = None, run_id: str | None = None) -> bool:
         return self._emit_event(repo=repo, pr_number=pr_number, head_sha=head_sha, lane=lane, status="error", findings_count=0, error_code=error_code, job_id=job_id, attempt=attempt, run_id=run_id)
     def _post(self, payload: Mapping[str, Any]) -> bool:
-        body = json.dumps(dict(payload), sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
-        req = urlrequest.Request(self.endpoint, data=body, method="POST", headers={"Authorization": f"Bearer {self._token}", "Content-Type": "application/json", "Accept": "application/json", "User-Agent": "code-mower-cloud-gate-telemetry"})
         try:
+            body = json.dumps(dict(payload), sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            req = urlrequest.Request(self.endpoint, data=body, method="POST", headers={"Authorization": f"Bearer {self._token}", "Content-Type": "application/json", "Accept": "application/json", "User-Agent": "code-mower-cloud-gate-telemetry"})
             with self._opener.open(req, timeout=self._timeout) as resp:
                 status = getattr(resp, "status", None) or (resp.getcode() if callable(getattr(resp, "getcode", None)) else None)
                 with suppress(Exception): resp.read(MAX_RESPONSE_BYTES)  # noqa: E701
@@ -158,7 +161,10 @@ class CloudGateTelemetryEmitter:
                 while not self._queue and not self._closed: self._cond.wait()  # noqa: E701
                 if not self._queue and self._closed: return  # noqa: E701
                 payload = self._queue.popleft(); self._in_flight += 1  # noqa: E702
-            ok = self._post(payload)
+            try: ok = self._post(payload)  # noqa: E701
+            except Exception as exc:
+                _LOGGER.warning("Cloud Gate telemetry worker error (%s)", type(exc).__name__)
+                ok = False
             with self._cond:
                 self._sent += int(ok); self._failed += int(not ok); self._in_flight -= 1  # noqa: E702
                 if not self._queue and self._in_flight == 0: self._cond.notify_all()  # noqa: E701

@@ -586,6 +586,7 @@ def _exec_lane_job_with_token(canonical: str, *, token: str, gh_cfg: str | None,
             findings = [normalize_structured_finding(it, lane=canonical, roots=wt_roots) if isinstance(it, Mapping) else it for it in raw_list if not (omit_p2 and isinstance(it, Mapping) and str(it.get("severity") or "").strip().upper() == "P2")]
             if tel_effort is None and not explicit_effort:
                 with suppress(Exception): tel_effort = sanitize_telemetry_effort(effort_tier.resolve_trusted_effort_for_git_diff(repo_path, verified_base, head_sha, run_git, path_profile_rules=path_rules or None))  # noqa: E701
+                if tel_effort is None and canonical == "claude": tel_effort = sanitize_telemetry_effort(claude_audit_pr.DEFAULT_CLAUDE_EFFORT)  # noqa: E701
             artifact = {"lane_id": canonical, "repo": res.repo, "pr_number": res.pr_number, "head_sha_start": res.head_sha_start, "head_sha_end": res.head_sha_end, "verdict": res.verdict, "findings": findings, "findings_total": len(findings), "include_structured_findings": include_findings, **_artifact_telemetry(raw_findings=findings, duration_s=duration_s, model=tel_model, effort=tel_effort)}
         else:
             from . import antigravity_cli_audit_pr as agy, threat_model as cm_threat_model

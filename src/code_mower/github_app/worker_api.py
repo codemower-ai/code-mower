@@ -1,7 +1,7 @@
 """Worker pool HTTP endpoints and state-store wiring."""
 from __future__ import annotations
 
-import hashlib, hmac, logging, math, re, sqlite3, threading, uuid  # noqa: E401
+import hmac, hashlib, logging, math, re, sqlite3, threading  # noqa: E401
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -112,7 +112,7 @@ def _emit_reviewer_telemetry_safe(telemetry_emitter: Any, *, verdict: AuditVerdi
         if emitter is None: return  # noqa: E701
         job_id = (str(job.get("dispatch_id") or "") if isinstance(job, Mapping) else "") or None
         if attempt is None and isinstance(job, Mapping) and type(job.get("infra_retries")) is int: attempt = int(job["infra_retries"])  # noqa: E701
-        run_id = hashlib.sha256(lease_token.encode("utf-8")).hexdigest()[:16] if lease_token else uuid.uuid4().hex[:16]
+        run_id = hashlib.sha256(lease_token.encode("utf-8")).hexdigest()[:16] if lease_token else None
         if infra_error and isinstance(job, Mapping):
             emitter.emit_infra_error(repo=str(job.get("repo") or ""), pr_number=job.get("pr_number"), head_sha=str(job.get("head_sha") or ""), lane=str(job.get("lane") or ""), error_code=str(error_code or DEFAULT_INFRA_ERROR_CODE), job_id=job_id, attempt=attempt, run_id=run_id)
         elif verdict is not None:
