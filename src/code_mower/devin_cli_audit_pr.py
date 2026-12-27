@@ -919,8 +919,12 @@ def _open_nofollow(path: str, flags: int, *, dir_fd: Optional[int] = None) -> in
     return os.open(path, open_flags, dir_fd=dir_fd)
 
 
-def _read_disposable_head_sha(clone_path: Path) -> str:
-    """Read ``clone_path/.git/HEAD`` directly without running ``git``."""
+def _read_disposable_head_and_index(
+    clone_path: Path,
+    *,
+    expected_index_size: Optional[int] = None,
+) -> Tuple[str, Tuple[int, Optional[str]]]:
+    """Read ``.git/HEAD`` and hash ``.git/index`` directly without running ``git``."""
 
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     root_fd = _open_nofollow(str(clone_path), dir_flags)
@@ -938,17 +942,32 @@ def _read_disposable_head_sha(clone_path: Path) -> str:
                 raw = os.read(head_fd, _MAX_DISPOSABLE_HEAD_BYTES)
             finally:
                 os.close(head_fd)
+            index_fd = _open_nofollow("index", os.O_RDONLY, dir_fd=git_fd)
+            try:
+                index_st = os.fstat(index_fd)
+                if not stat.S_ISREG(index_st.st_mode):
+                    raise OSError("disposable checkout .git/index is not a regular file")
+                if expected_index_size is not None and index_st.st_size != expected_index_size:
+                    index_digest: Optional[str] = None
+                else:
+                    index_digest = _hash_fd_bounded(index_fd, expected_index_size)
+                index_state = (index_st.st_size, index_digest)
+            finally:
+                os.close(index_fd)
         finally:
             os.close(git_fd)
     finally:
         os.close(root_fd)
     if len(raw) >= _MAX_DISPOSABLE_HEAD_BYTES:
-        return ""
-    try:
-        text = raw.decode("ascii").strip()
-    except UnicodeDecodeError:
-        return ""
-    return text if _HEX_SHA_RE.fullmatch(text) else ""
+        head_text = ""
+    else:
+        try:
+            text = raw.decode("ascii").strip()
+        except UnicodeDecodeError:
+            head_text = ""
+        else:
+            head_text = text if _HEX_SHA_RE.fullmatch(text) else ""
+    return head_text, index_state
 
 
 def _hash_fd_bounded(file_fd: int, expected_size: Optional[int]) -> Optional[str]:
@@ -975,8 +994,20 @@ def _snapshot_disposable_worktree(
     """Snapshot the disposable working tree in pure Python without running ``git``."""
 
     snapshot: Dict[str, _WorktreeEntry] = {}
+    added_path_bytes = 0
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     root_fd = _open_nofollow(str(clone_path), dir_flags)
+
+    def _account_new_path(rel_path: str) -> None:
+        nonlocal added_path_bytes
+        if reference is None or rel_path in reference:
+            return
+        added_path_bytes += len(rel_path.encode("utf-8")) + 2
+        if added_path_bytes > MAX_CHANGED_FILE_NAMES_BYTES:
+            raise NoTrustworthyVerdictError(
+                "disposable Devin CLI checkout has too many new paths after "
+                "the review; no trustworthy verdict available"
+            )
 
     def _walk(dir_fd: int, prefix: str) -> None:
         with os.scandir(dir_fd) as entries:
@@ -989,6 +1020,7 @@ def _snapshot_disposable_worktree(
                         raise OSError("disposable checkout .git is not a directory")
                     continue
                 rel_path = f"{prefix}/{name}" if prefix else name
+                _account_new_path(rel_path)
                 if stat.S_ISDIR(mode):
                     snapshot[rel_path] = ("dir",)
                     child_fd = _open_nofollow(name, dir_flags, dir_fd=dir_fd)
@@ -1067,19 +1099,23 @@ def _verify_disposable_checkout_after(
     repo_path: Path,
     head_sha: str,
     before_snapshot: Dict[str, _WorktreeEntry],
+    before_index: Tuple[int, Optional[str]],
 ) -> None:
     """Verify the disposable clone after Devin finishes without running ``git`` in it.
 
     Devin runs with write access inside ``clone_path``, so any post-review ``git``
     invocation against ``clone_path`` could execute attacker-planted config (such
     as ``core.fsmonitor``), hooks, or nested repository config outside the
-    sandbox. Verify ``.git/HEAD`` and the working tree directly in Python, and
-    only consult the trusted ``repo_path`` for ``.gitignore`` rules on newly
-    added paths. Failure text is metadata only.
+    sandbox. Verify ``.git/HEAD``, ``.git/index``, and the working tree directly
+    in Python, and only consult the trusted ``repo_path`` for ``.gitignore``
+    rules on newly added paths. Failure text is metadata only.
     """
 
     try:
-        cloned_head = _read_disposable_head_sha(clone_path)
+        cloned_head, after_index = _read_disposable_head_and_index(
+            clone_path,
+            expected_index_size=before_index[0],
+        )
         after_snapshot = _snapshot_disposable_worktree(
             clone_path,
             reference=before_snapshot,
@@ -1091,10 +1127,15 @@ def _verify_disposable_checkout_after(
         ) from exc
 
     if cloned_head.lower() != head_sha.lower():
-        observed = cloned_head or "<invalid HEAD>"
         raise NoTrustworthyVerdictError(
             "disposable Devin CLI checkout is not at the reviewed head after "
-            f"the review: {head_sha} -> {observed}"
+            "the review; no trustworthy verdict available"
+        )
+
+    if after_index != before_index:
+        raise NoTrustworthyVerdictError(
+            "disposable Devin CLI checkout has uncommitted changes after "
+            "the review; no trustworthy verdict available"
         )
 
     if any(
@@ -1119,7 +1160,9 @@ def _verify_disposable_checkout_after(
         return
 
     if any(
-        ".git" in rel.split("/") or after_snapshot[rel][0] == "symlink"
+        ".git" in rel.split("/")
+        or rel.startswith(":")
+        or after_snapshot[rel][0] == "symlink"
         for rel in added_paths
     ):
         raise NoTrustworthyVerdictError(
@@ -1726,6 +1769,7 @@ def _do_audit_pr(config: AuditConfig) -> AuditResult:
     # copy of the exact head that is discarded on every path out of this block.
     with _disposable_head_checkout(repo_path, head_sha_start) as review_path:
         try:
+            _, before_index = _read_disposable_head_and_index(review_path)
             before_snapshot = _snapshot_disposable_worktree(review_path)
         except (OSError, RecursionError) as exc:
             raise NoTrustworthyVerdictError(
@@ -1759,6 +1803,7 @@ def _do_audit_pr(config: AuditConfig) -> AuditResult:
             repo_path,
             head_sha_start,
             before_snapshot,
+            before_index,
         )
 
     # Re-verify exact head and cleanliness of the trusted audit checkout after

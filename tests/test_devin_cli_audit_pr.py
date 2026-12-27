@@ -1312,6 +1312,9 @@ class TestDisposableHeadCheckout(_DevinCliAuditTestCase):
 
         secret_file = self.tmp / "outside-secret.txt"
         secret_file.write_text("TOP_SECRET_SENTINEL\n", encoding="utf-8")
+        valid_head_target = self.tmp / "valid-head-sha.txt"
+        valid_head_target.write_text(f"{self.head_sha}\n", encoding="utf-8")
+        forged_hex_sha = "f" * 40
         verdict = '{"verdict": "pass", "summary": "OK", "findings": []}'
 
         cases = (
@@ -1326,12 +1329,24 @@ class TestDisposableHeadCheckout(_DevinCliAuditTestCase):
                 "git update-index --assume-unchanged file.py\n",
             ),
             (
+                "index-only-rm-cached",
+                "git rm --cached -q file.py\n",
+            ),
+            (
+                "pathspec-magic-dir",
+                "mkdir -p :/scratch && echo pwned > :/scratch/ignored.txt\n",
+            ),
+            (
+                "head-forged-hex-not-echoed",
+                f"printf '{forged_hex_sha}\\n' > .git/HEAD\n",
+            ),
+            (
                 "head-symbolic-ref",
                 "printf 'ref: refs/heads/evil\\n' > .git/HEAD\n",
             ),
             (
-                "head-symlink",
-                f"rm -f .git/HEAD && ln -s '{secret_file}' .git/HEAD\n",
+                "head-symlink-to-valid-sha",
+                f"rm -f .git/HEAD && ln -s '{valid_head_target}' .git/HEAD\n",
             ),
             (
                 "ignored-symlink",
@@ -1351,6 +1366,7 @@ class TestDisposableHeadCheckout(_DevinCliAuditTestCase):
 
                 self.assertEqual(result.verdict, "UNKNOWN")
                 self.assertNotIn("TOP_SECRET_SENTINEL", result.comment_body)
+                self.assertNotIn(forged_hex_sha, result.comment_body)
                 self._assert_discarded()
                 self._assert_no_path_leak(result)
 
