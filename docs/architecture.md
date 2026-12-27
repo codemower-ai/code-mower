@@ -67,21 +67,22 @@ flowchart LR
   Fleet -->|/livez & /readyz| Gate
   Dev --> Local["Local Board, Calibration & Reports"]
   Local -->|Explicit opt-in upload| Cloud["CodeMower.com Metadata"]
-  Gate -->|Opt-in metadata-only /api/ingest| Cloud
+  Gate -->|Opt-in metadata-only /api/ingest\n& HMAC /api/internal/gate/events| Cloud
 ```
 
-In `v3.5.x`, repositories need only `.code-mower/policy.yml` (and optional
+In `v3.6.x`, repositories need only `.code-mower/policy.yml` (and optional
 `docs/SECURITY.md`) — zero copied GitHub Actions audit workflows. The Hosted
 Cloud Gate reads policy from the default branch with versioned SQLite caching,
 filters verified self-echo webhooks (`#1572`), collapses concurrent CI bursts
 with hardened bounded trailing-edge commit-SHA debouncing
-(`github_app/debounce.py`), evaluates owner/waiver decisions via
-`github_app/gate_decisions.py`, dispatches independent peer lanes to the
-self-hosted worker pool (strictly excluding the PR's builder vendor, with
-persistent `~/.local/state/code-mower/worker-state.json` identity), optionally
-emits fail-open metadata-only `reviewer_run` telemetry via
-`github_app/cloud_telemetry.py`, and publishes the authoritative
-`code-mower/gate` commit status on the exact head SHA.
+(`github_app/debounce.py`), evaluates owner/waiver decisions and P2 follow-up
+logging via `github_app/gate_decisions.py`, dispatches independent peer lanes
+to the self-hosted worker pool (strictly excluding the PR's builder vendor,
+with persistent `~/.local/state/code-mower/worker-state.json` identity),
+optionally emits fail-open metadata-only `reviewer_run` telemetry via
+`github_app/cloud_telemetry.py` and HMAC-SHA256 `code_mower.gateEvent.v1`
+evaluation/PR lifecycle events via `github_app/gate_events.py`, and publishes
+the authoritative `code-mower/gate` commit status on the exact head SHA.
 
 ## Package Layout
 
@@ -90,10 +91,10 @@ src/code_mower/
   cli.py                         top-level 12-command core CLI (lazy subcommand dispatch, 16ms import)
   onboarding_v2.py, policy_spec.py  zero-workflow init & .code-mower/policy.yml schema
   preflight.py                   local advisory cross-vendor preflight (180s / 900s, read-only stale-base warning)
-  decisions.py                   turnkey code-mower decide owner decision & waiver comment helper
+  decisions.py, decide_wait.py   turnkey code-mower decide owner decision, waiver & --post --wait helper
   github_app/                    Hosted Cloud Gate (webhook, debounce, models, reconciler,
-                                 gate_decisions, cloud_telemetry, steward, coordination,
-                                 worker_api, client, state_store)
+                                 gate_decisions, gate_events, cloud_telemetry, steward,
+                                 coordination, worker_api, client, state_store)
   worker.py, worker_service.py   self-hosted audit worker daemon (worker-state.json identity),
                                  LaunchAgent & macOS gui/<uid> SSH smoke probing
   worker_drain.py, worker_upgrade.py  durable drain/resume & rolling worker updates
