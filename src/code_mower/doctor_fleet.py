@@ -7,8 +7,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, suppress
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
-import email
-from email import utils as email_utils
 from pathlib import Path
 from typing import Any
 from urllib import error as url_error, parse as url_parse, request as url_request
@@ -18,7 +16,6 @@ import http.client
 import json
 import math
 import os
-import random
 import re
 import shlex
 import shutil
@@ -32,9 +29,28 @@ import yaml
 
 from . import __version__, agent_setup as agent_setup, agent_sync_rules, config as cm_config, onboarding_v2, policy_spec, runners, self_update, upgrade as upgrade, worker
 from .doctor_checks import detect_repo_slug
-from .doctor_checks.github_api import _SAFE_HTTP_STATUS_CODES, _sanitized_http_status
 from .doctor_checks.github_branch import DEFAULT_GATE_STATUS_CONTEXT, GITHUB_ACTIONS_APP_ID
 from .doctor_checks.models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_WARN, DoctorCheck
+from .fleet_gh_api import (
+    DEFAULT_GH_API_INITIAL_DELAY as DEFAULT_GH_API_INITIAL_DELAY,
+    DEFAULT_GH_API_MAX_ATTEMPTS as DEFAULT_GH_API_MAX_ATTEMPTS,
+    DEFAULT_GH_API_MAX_DELAY as DEFAULT_GH_API_MAX_DELAY,
+    DEFAULT_GH_API_MAX_RETRY_AFTER as DEFAULT_GH_API_MAX_RETRY_AFTER,
+    _GH_403_RATE_LIMIT_RE as _GH_403_RATE_LIMIT_RE,
+    _GH_HTTP_STATUS_LINE_RE as _GH_HTTP_STATUS_LINE_RE,
+    _GH_RETRYABLE_HTTP_STATUSES as _GH_RETRYABLE_HTTP_STATUSES,
+    _GH_SECONDARY_RATE_LIMIT_MIN_WAIT as _GH_SECONDARY_RATE_LIMIT_MIN_WAIT,
+    _GH_TRANSIENT_NETWORK_RE as _GH_TRANSIENT_NETWORK_RE,
+    _RETRY_AFTER_NUM_RE as _RETRY_AFTER_NUM_RE,
+    _RETRY_AFTER_RE as _RETRY_AFTER_RE,
+    _default_gh_api as _default_gh_api,
+    _extract_gh_cooldown as _extract_gh_cooldown,
+    _gh_api_retry_delay as _gh_api_retry_delay,
+    _header_get_ci as _header_get_ci,
+    _is_retryable_gh_api_failure as _is_retryable_gh_api_failure,
+    _parse_retry_after_value as _parse_retry_after_value,
+    _split_gh_include_output as _split_gh_include_output,
+)
 from .fleet_health_checks import (
     CLOUD_GATE_HEALTH_SCHEMA as CLOUD_GATE_HEALTH_SCHEMA,
     DEFAULT_GATE_APP_SLUG as DEFAULT_GATE_APP_SLUG,
@@ -106,22 +122,6 @@ CREDENTIAL_WORKFLOW_NAMES = LABELER_WORKFLOW_NAMES | frozenset({"code-mower.yml"
 _LABELER_APP_ID_RE = re.compile(r"\$\{\{[^}]*\bsecrets\.CODE_MOWER_APP_ID\b[^}]*\}\}", re.IGNORECASE | re.DOTALL)
 _LABELER_APP_KEY_RE = re.compile(r"\$\{\{[^}]*\bsecrets\.CODE_MOWER_APP_PRIVATE_KEY\b[^}]*\}\}", re.IGNORECASE | re.DOTALL)
 MAX_CONFIG_BYTES, MAX_HTTP_BYTES, MAX_FILE_BYTES, MAX_COMPARE_CHECKS = 128 * 1024, 512 * 1024, 512 * 1024, 20
-DEFAULT_GH_API_MAX_ATTEMPTS, DEFAULT_GH_API_INITIAL_DELAY, DEFAULT_GH_API_MAX_DELAY, DEFAULT_GH_API_MAX_RETRY_AFTER = 4, 0.5, 4.0, 10.0
-_GH_SECONDARY_RATE_LIMIT_MIN_WAIT = 60.0
-_GH_RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
-_GH_403_RATE_LIMIT_RE = re.compile(
-    r"\b(?:secondary\s+rate\s+limit|api\s+rate\s+limit|rate\s+limit(?:\s+exceeded)?|abuse\s+detection)\b",
-    re.IGNORECASE,
-)
-_GH_TRANSIENT_NETWORK_RE = re.compile(
-    r"(?:connection reset by peer|broken pipe|unexpected eof|:\s*eof\b|i/o timeout|tls handshake timeout|"
-    r"context deadline exceeded|connection timed out|client connection lost|server closed idle connection|"
-    r"temporary failure in name resolution)",
-    re.IGNORECASE,
-)
-_RETRY_AFTER_RE = re.compile(r"(?im)\bretry-after\s*:\s*([^\r\n]*)")
-_RETRY_AFTER_NUM_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?\Z")
-_GH_HTTP_STATUS_LINE_RE = re.compile(r"^HTTP/\d(?:\.\d)?\s+(\d{3})\b[^\n]*\n")
 CONSISTENT_REPO_VARS, RETIRED_REPO_VARS = ("CODE_MOWER_DECISION_AUTHORITIES", "CODE_MOWER_OWNER_LOGIN"), ("CODE_MOWER_CANDIDATE_RUN_ID",)
 MAX_BRANCH_PR_LOOKUPS, CLOSED_PR_LOOKUP_PER_PAGE = MAX_COMPARE_CHECKS, 10
 _WORKFLOW_USES_RE = re.compile(r"""(?m)(?:^\s*(?:-\s+)?|[{,]\s*)['"]?uses['"]?\s*:\s*(?P<q>['"]?)(?i:codemower-ai/code-mower)/\.github/workflows/[A-Za-z0-9._-]+\.ya?ml@(?P<ref>[^\s'"#,}]+)(?P=q)[ \t]*(?:#[ \t]*(?P<comment>\S+)(?:[ \t].*)?)?""")
@@ -202,143 +202,6 @@ def _parse_repo_list(raw_values: Sequence[str] | str | None) -> list[str]:
     if items is None or any(not isinstance(it, str) for it in items): raise ValueError("fleet repos must be owner/repo strings")  # noqa: E701
     seen: dict[str, str] = {}
     return [seen.setdefault(s.lower(), s) for it in items for raw in it.split(",") if raw.strip() and (s := runners.validate_repo(raw.strip())).lower() not in seen]
-def _split_gh_include_output(stdout: str) -> tuple[int | None, Mapping[str, str], str]:
-    if not stdout.startswith("HTTP/"):
-        return None, {}, stdout
-    body, status_code, headers = stdout.replace("\r\n", "\n"), None, {}
-    for _ in range(5):
-        if not (match := _GH_HTTP_STATUS_LINE_RE.match(body)):
-            break
-        code = int(match.group(1))
-        status_code = code if 100 <= code <= 599 else None
-        header_block, body = body.split("\n\n", 1) if "\n\n" in body else (body, "")
-        headers = email.message_from_string(header_block.split("\n", 1)[1] if "\n" in header_block else "")
-    return status_code, headers, body
-
-
-def _parse_retry_after_value(raw: str, *, now_fn: Callable[[], datetime] | None = None) -> float | None:
-    cleaned = raw.strip()
-    if not cleaned:
-        return None
-    if _RETRY_AFTER_NUM_RE.fullmatch(cleaned):
-        val = float(cleaned)
-        return val if (math.isfinite(val) and val >= 0) else None
-    with suppress(TypeError, ValueError, OverflowError):
-        dt = email_utils.parsedate_to_datetime(cleaned)
-        if dt.tzinfo is not None:
-            now_utc = (now_fn() if now_fn is not None else datetime.now(timezone.utc)).astimezone(timezone.utc)
-            delta = (dt.astimezone(timezone.utc) - now_utc).total_seconds()
-            if math.isfinite(delta) and delta > 0:
-                return delta
-    return None
-
-
-def _header_get_ci(headers: Mapping[str, str] | None, name: str) -> str | None:
-    if headers is None:
-        return None
-    if isinstance(val := headers.get(name), str):
-        return val
-    target = name.lower()
-    return next((v for k, v in headers.items() if isinstance(k, str) and k.lower() == target and isinstance(v, str)), None)
-
-
-def _extract_gh_cooldown(
-    status: int | None, stderr: str, headers: Mapping[str, str] | None, *, now_fn: Callable[[], datetime] | None = None,
-) -> tuple[bool, float | None]:
-    if (hdr_ra := _header_get_ci(headers, "Retry-After")) is not None:
-        return True, _parse_retry_after_value(hdr_ra, now_fn=now_fn)
-    if stderr and (match := _RETRY_AFTER_RE.search(stderr)):
-        return True, _parse_retry_after_value(match.group(1), now_fn=now_fn)
-    if (_header_get_ci(headers, "X-RateLimit-Remaining") or "").strip() == "0":
-        reset = (_header_get_ci(headers, "X-RateLimit-Reset") or "").strip()
-        if reset.isascii() and reset.isdigit() and len(reset) <= 18:
-            now_ts = (now_fn() if now_fn is not None else datetime.now(timezone.utc)).astimezone(timezone.utc).timestamp()
-            delta = float(int(reset)) - now_ts
-            return True, (max(0.0, delta) if math.isfinite(delta) else None)
-        return True, None
-    if status in (403, 429):
-        return True, _GH_SECONDARY_RATE_LIMIT_MIN_WAIT
-    return False, None
-
-
-def _is_retryable_gh_api_failure(status: int | None, stderr: str, body: str, headers: Mapping[str, str] | None = None) -> bool:
-    if status in _GH_RETRYABLE_HTTP_STATUSES:
-        return True
-    if status == 403:
-        if _header_get_ci(headers, "Retry-After") is not None or (_header_get_ci(headers, "X-RateLimit-Remaining") or "").strip() == "0":
-            return True
-        return bool(_GH_403_RATE_LIMIT_RE.search(f"{stderr}\n{body}"))
-    return (status is None or 200 <= status < 300) and bool(_GH_TRANSIENT_NETWORK_RE.search(stderr))
-
-
-def _gh_api_retry_delay(
-    attempt: int, *, status: int | None = None, stderr: str, headers: Mapping[str, str], initial_delay: float, max_delay: float, max_retry_after: float, random_fn: Callable[[], float], now_fn: Callable[[], datetime] | None = None,
-) -> float | None:
-    has_cooldown, wait = _extract_gh_cooldown(status, stderr, headers, now_fn=now_fn)
-    if has_cooldown:
-        return wait if (wait is not None and wait <= float(max_retry_after)) else None
-    base_delay = min(float(max_delay), float(initial_delay) * (2 ** (attempt - 1)))
-    return min(float(max_delay), base_delay + (base_delay * 0.25 * max(0.0, min(1.0, float(random_fn())))))
-
-
-def _default_gh_api(
-    endpoint: str, *, method: str = "GET", timeout: float = DEFAULT_TIMEOUT, hostname: str = "github.com",
-    env: Mapping[str, str] | None = None, body: Mapping[str, Any] | None = None,
-    max_attempts: int = DEFAULT_GH_API_MAX_ATTEMPTS, initial_delay: float = DEFAULT_GH_API_INITIAL_DELAY,
-    max_delay: float = DEFAULT_GH_API_MAX_DELAY, max_retry_after: float = DEFAULT_GH_API_MAX_RETRY_AFTER,
-    sleep: Callable[[float], None] | None = None, random_fn: Callable[[], float] | None = None,
-) -> tuple[Any | None, int | None, str | None]:
-    if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
-        raise ValueError(f"max_attempts must be >= 1, got {max_attempts!r}")
-    if any(isinstance(v, bool) or not math.isfinite(float(v)) or float(v) < 0 for v in (initial_delay, max_delay, max_retry_after)):
-        raise ValueError("gh api retry backoff parameters must be finite and non-negative")
-    sleep_fn, rand_fn = (time.sleep if sleep is None else sleep), (random.random if random_fn is None else random_fn)
-    if not (gh_path := shutil.which("gh")): return None, None, "gh CLI not found on PATH"  # noqa: E701
-    try:
-        host = runners.validate_host(hostname)
-    except runners.RunnerError as exc:
-        return None, None, str(exc)
-    norm_method = method.strip().upper()
-    can_retry = norm_method == "GET" and body is None
-    total_attempts = max_attempts if can_retry else 1
-    argv = [gh_path, "api", "--hostname", host, *(["--include"] if can_retry else ()), *(["-X", method] if method != "GET" else ()), endpoint, *(["--input", "-"] if body is not None else ())]
-    payload_input, run_env = (json.dumps(body) if body is not None else None), (dict(env) if env is not None else None)
-    for attempt in range(1, total_attempts + 1):
-        try:
-            proc = subprocess.run(argv, shell=False, capture_output=True, text=True, check=False, timeout=timeout, input=payload_input, env=run_env)
-        except subprocess.TimeoutExpired as exc:
-            out_txt = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout if isinstance(exc.stdout, str) else "")
-            err_txt = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr if isinstance(exc.stderr, str) else "")
-            hdr_st, resp_hdrs, resp_body = _split_gh_include_output(out_txt) if can_retry else (None, {}, out_txt)
-            st = (hdr_st if hdr_st >= 400 else None) if hdr_st is not None else _sanitized_http_status(err_txt, resp_body)
-            if (
-                attempt < total_attempts
-                and (st is None or _is_retryable_gh_api_failure(st, err_txt, resp_body, resp_hdrs))
-                and (delay := _gh_api_retry_delay(attempt, status=st, stderr=err_txt, headers=resp_hdrs, initial_delay=initial_delay, max_delay=max_delay, max_retry_after=max_retry_after, random_fn=rand_fn)) is not None
-            ):
-                if delay > 0:
-                    sleep_fn(delay)
-                continue
-            return None, None, exc.__class__.__name__
-        except OSError as exc:
-            return None, None, exc.__class__.__name__
-        stdout_raw = proc.stdout if isinstance(proc.stdout, str) else ""
-        hdr_status, resp_headers, resp_body = _split_gh_include_output(stdout_raw) if can_retry else (None, {}, stdout_raw)
-        if proc.returncode == 0:
-            if not resp_body.strip():
-                return {}, (hdr_status if (hdr_status is not None and 200 <= hdr_status < 300) else (204 if norm_method == "DELETE" else 200)), None
-            return (parsed, 200, None) if (parsed := _json_or_none(resp_body)) is not None else (None, 200, "invalid JSON response")
-        stderr_txt = proc.stderr if isinstance(proc.stderr, str) else ""
-        raw_st = hdr_status if hdr_status is not None else _sanitized_http_status(stderr_txt, resp_body)
-        st = raw_st if raw_st in _SAFE_HTTP_STATUS_CODES else None
-        if attempt < total_attempts and _is_retryable_gh_api_failure(raw_st, stderr_txt, resp_body, resp_headers):
-            delay = _gh_api_retry_delay(attempt, status=raw_st, stderr=stderr_txt, headers=resp_headers, initial_delay=initial_delay, max_delay=max_delay, max_retry_after=max_retry_after, random_fn=rand_fn)
-            if delay is not None:
-                if delay > 0:
-                    sleep_fn(delay)
-                continue
-        return None, st, (f"HTTP {st}" if st is not None else f"gh api failed (exit {proc.returncode})")
-    return None, None, "gh api failed"
 def _default_prune_branch(repo: str, branch: str, expected_sha: str, timeout: float, gh_host: str = "github.com", *, env: Mapping[str, str] | None = None) -> str | None:
     if not (git_path := shutil.which("git")) or not (gh_path := shutil.which("gh")) or not _safe_ref(branch) or not _SHA40_RE.fullmatch(expected_sha): return "git and gh CLIs are required for atomic branch pruning" if (not shutil.which("git") or not shutil.which("gh")) else "invalid branch name or expected SHA"  # noqa: E701
     try:
@@ -1220,6 +1083,22 @@ def _has_legacy_cm_workflows_at_ref(gh_api: GhApiFn, repo: str, base_sha: str, *
     return False, None
 
 
+_ZERO_WORKFLOW_AUTO_REMOVABLE = frozenset({*onboarding_v2.ZERO_WORKFLOW_OBSOLETE_WORKFLOWS, "code-mower.yml"})
+
+
+def _sanitize_wf_path(path: str) -> str:
+    cleaned = "".join(ch for ch in path if ch.isprintable() and ch not in "\r\n\t")
+    return cleaned or "<redacted>"
+
+
+def _is_zero_workflow_auto_removable(path: str) -> bool:
+    name = Path(path).name.lower()
+    if not name.endswith((".yml", ".yaml")):
+        return False
+    canonical = f"{name[:-5] if name.endswith('.yaml') else name[:-4]}.yml"
+    return canonical in _ZERO_WORKFLOW_AUTO_REMOVABLE
+
+
 def _evaluate_pins(
     repo: str,
     pins: Sequence[Mapping[str, str | None]],
@@ -1229,6 +1108,8 @@ def _evaluate_pins(
     *,
     zero_workflow_policy: policy_spec.PolicySpec | None = None,
     policy_invalid_error: str | None = None,
+    policy_spec_obj: policy_spec.PolicySpec | None = None,
+    legacy_workflows: Sequence[str] = (),
 ) -> DoctorCheck:
     cname, safe_ref = f"fleet.repo.{repo}.version_pin", (lambda r: r if (_SHA40_RE.fullmatch(r) or _norm_ver(r) is not None) else "<redacted>")
     safe_pins = [{"source": str(p.get("source") or ""), "ref": safe_ref(str(p.get("ref") or "")), "comment": _norm_ver(p.get("comment")), "kind": str(p.get("kind") or "version")} for p in pins]
@@ -1248,7 +1129,31 @@ def _evaluate_pins(
             f"managed via {policy_spec.POLICY_SPEC_PATH} (Cloud Gate + worker, preset={zero_workflow_policy.preset}; zero workflow/pin files required)",
             detail={"repo": repo, "mode": "cloud_zero_workflow", "policy_path": policy_spec.POLICY_SPEC_PATH, "policy_preset": zero_workflow_policy.preset, "gate_publisher": zero_workflow_policy.gate_publisher, "lanes": list(zero_workflow_policy.lanes), "pins": []},
         )
-    if not pins: return DoctorCheck(cname, STATUS_WARN, "no Code Mower workflow or standalone pin found", detail={"repo": repo, "pins": []})  # noqa: E701
+    if not pins:
+        raw_legacy = sorted({w for w in legacy_workflows if isinstance(w, str) and w})
+        if policy_spec_obj is not None and policy_spec_obj.gate_publisher == "cloud_app" and raw_legacy:
+            clean_legacy = sorted({_sanitize_wf_path(w) for w in raw_legacy})
+            preview = ", ".join(Path(w).name or "<redacted>" for w in clean_legacy[:4]) + (f" (+{len(clean_legacy) - 4} more)" if len(clean_legacy) > 4 else "")
+            auto_count = sum(_is_zero_workflow_auto_removable(w) for w in raw_legacy)
+            if auto_count == len(raw_legacy):
+                rem = "Retire managed legacy workflow(s) with `code-mower upgrade --to-zero-workflow --apply` (or remove/pin them if customized or intentionally kept)."
+            elif auto_count > 0:
+                rem = "Run `code-mower upgrade --to-zero-workflow --apply` for obsolete managed workflows and remove or pin the remaining legacy/custom workflow(s) manually."
+            else:
+                rem = "Remove the remaining legacy/custom Code Mower workflow(s) manually (or pin them if intentionally kept)."
+            return DoctorCheck(
+                cname, STATUS_WARN,
+                f"managed via {policy_spec.POLICY_SPEC_PATH} (Cloud Gate), but unretired legacy workflow(s) remain: {preview}",
+                detail={"repo": repo, "mode": "cloud_hybrid_legacy_workflows", "policy_path": policy_spec.POLICY_SPEC_PATH, "policy_preset": policy_spec_obj.preset, "gate_publisher": policy_spec_obj.gate_publisher, "legacy_workflows": clean_legacy, "pins": []},
+                remediation=rem,
+            )
+        if policy_spec_obj is not None and policy_spec_obj.gate_publisher != "cloud_app":
+            return DoctorCheck(
+                cname, STATUS_WARN,
+                f"managed via {policy_spec.POLICY_SPEC_PATH} (gate_publisher={policy_spec_obj.gate_publisher}), but no Code Mower workflow or standalone pin found",
+                detail={"repo": repo, "mode": "policy_v2_unpinned", "policy_path": policy_spec.POLICY_SPEC_PATH, "policy_preset": policy_spec_obj.preset, "gate_publisher": policy_spec_obj.gate_publisher, "pins": []},
+            )
+        return DoctorCheck(cname, STATUS_WARN, "no Code Mower workflow or standalone pin found", detail={"repo": repo, "pins": []})
     mismatches, unverified, shas_seen = [], [], set()
     for pin in pins:
         ref, src, comment, kind = str(pin.get("ref") or ""), str(pin.get("source") or ""), _norm_ver(pin.get("comment")), str(pin.get("kind") or "version")
@@ -1338,7 +1243,8 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
     wf_entries, wf_st, wf_err = gh_api(f"repos/{repo}/contents/.github/workflows", timeout=timeout)
     wf_list_ok = wf_err is None and isinstance(wf_entries, list)
     all_wf = sorted(str(e["path"]) for e in wf_entries if isinstance(e, Mapping) and e.get("type") == "file" and isinstance(e.get("path"), str) and e["path"].lower().endswith((".yml", ".yaml"))) if wf_list_ok else []
-    has_non_regular_wf = wf_list_ok and any(isinstance(e, Mapping) and e.get("type") != "file" and isinstance(e.get("path"), str) and e["path"].lower().endswith((".yml", ".yaml")) for e in wf_entries)
+    non_regular_wfs = sorted(str(e["path"]) for e in wf_entries if isinstance(e, Mapping) and e.get("type") != "file" and isinstance(e.get("path"), str) and e["path"].lower().endswith((".yml", ".yaml"))) if wf_list_ok else []
+    has_non_regular_wf = bool(non_regular_wfs)
     if (wf_err is not None and wf_st != 404) or (wf_err is None and not isinstance(wf_entries, list)) or has_non_regular_wf or len(all_wf) > MAX_WORKFLOW_FILES:
         pin_errs[".github/workflows"] = (
             wf_err if (wf_err is not None and wf_st != 404)
@@ -1346,7 +1252,8 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
                   else ("non-regular workflow entry in .github/workflows" if has_non_regular_wf
                         else f"workflow count ({len(all_wf)}) exceeds scan limit ({MAX_WORKFLOW_FILES})"))
         )
-    has_standalone_pin, has_step_cm_uses = False, False
+    has_standalone_pin, has_step_cm_uses, legacy_cm_wfs_set = False, False, set(non_regular_wfs)
+    legacy_cm_wfs_set.update(wf for wf in all_wf if _is_legacy_cm_workflow_name(wf))
     for path in [*all_wf[:MAX_WORKFLOW_FILES], STANDALONE_PIN_PATH]:
         text, st_code, err = _fetch_file(gh_api, repo, path, timeout=timeout)
         if err is not None and (st_code != 404 or path != STANDALONE_PIN_PATH):
@@ -1374,6 +1281,7 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
                     legacy_pat_labeler = True
                 if _workflow_has_cm_invocation(parsed_wf):
                     has_step_cm_uses = True
+                    legacy_cm_wfs_set.add(path)
                 if isinstance(parsed_wf, Mapping) and isinstance(jobs := parsed_wf.get("jobs"), Mapping):
                     wf_pins = []
                     for jn, j in jobs.items():
@@ -1406,13 +1314,9 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
         else:
             pin_errs[cm_config.LEGACY_CONFIG_REL_PATH] = conflict_err
         pol_spec = None
-    has_legacy_cm_wf = (
-        (".github/workflows" in pin_errs)
-        or has_non_regular_wf
-        or has_step_cm_uses
-        or any(_is_legacy_cm_workflow_name(wf) for wf in all_wf)
-        or any(str(p.get("source") or "").startswith(".github/workflows/") for p in pins)
-    )
+    legacy_cm_wfs_set.update(str(p.get("source") or "") for p in pins if str(p.get("source") or "").startswith(".github/workflows/"))
+    legacy_cm_wfs = sorted(legacy_cm_wfs_set)
+    has_legacy_cm_wf = (".github/workflows" in pin_errs) or has_non_regular_wf or has_step_cm_uses or bool(legacy_cm_wfs)
     if (
         pol_spec is not None
         and pol_err is None
@@ -1456,6 +1360,8 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
             repo, pins, pin_errs, target_ver, target_sha,
             zero_workflow_policy=(pol_spec if is_pure_zero_workflow else None),
             policy_invalid_error=(pol_err if pol_invalid else None),
+            policy_spec_obj=pol_spec,
+            legacy_workflows=legacy_cm_wfs,
         ),
         _check_branch_protection(gh_api, repo, default_branch, timeout=timeout),
         _check_repo_credentials(gh_api, repo, timeout=timeout, has_cm_workflows=has_cm_workflows, legacy_pat_labeler=legacy_pat_labeler, cloud_zero_workflow=is_pure_zero_workflow),
