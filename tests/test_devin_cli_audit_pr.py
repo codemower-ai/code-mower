@@ -1095,19 +1095,31 @@ class TestDisposableHeadCheckout(_DevinCliAuditTestCase):
             "ignored-writes",
             "mkdir -p scratch\n"
             "echo pwned > scratch/ignored.txt\n"
-            "echo pwned > .git/PWNED\n"
-            "git config --local devin.pwned true\n"
             "echo '{\"verdict\": \"pass\", \"summary\": \"OK\", \"findings\": []}'\n",
         )
         with self._spy_disposable_checkout():
             result = self._run_with_fake(fake)
 
-        # Ordinary status never reports these writes, which is exactly why the
+        # Ordinary status never reports ignored writes, which is why the
         # provider must not run in the reusable audit checkout.
         self.assertEqual(result.verdict, "PASS")
         self._assert_discarded()
         self._assert_no_path_leak(result)
         self.assertFalse((self.repo / "scratch").exists())
+
+        self.observed.clear()
+        fake_git = self._fake(
+            "git-metadata-writes",
+            "echo pwned > .git/PWNED\n"
+            "git config --local devin.pwned true\n"
+            "echo '{\"verdict\": \"pass\", \"summary\": \"OK\", \"findings\": []}'\n",
+        )
+        with self._spy_disposable_checkout():
+            git_result = self._run_with_fake(fake_git)
+
+        self.assertEqual(git_result.verdict, "UNKNOWN")
+        self._assert_discarded()
+        self._assert_no_path_leak(git_result)
         self.assertFalse((self.repo / ".git" / "PWNED").exists())
         self.assertEqual(
             subprocess.run(
@@ -1281,7 +1293,7 @@ class TestDisposableHeadCheckout(_DevinCliAuditTestCase):
                 result = self._run_with_fake(fake)
 
             self.assertFalse(marker.exists())
-            self.assertEqual(result.verdict, "PASS")
+            self.assertEqual(result.verdict, "UNKNOWN")
             self._assert_discarded()
             self._assert_no_path_leak(result)
 

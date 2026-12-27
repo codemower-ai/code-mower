@@ -909,16 +909,6 @@ def _render_unknown_prose(reason: str) -> str:
 
 _MAX_GITIGNORE_TOTAL_BYTES = 1024 * 1024
 _WorktreeEntry = Tuple[Any, ...]
-_GIT_META_ROOT_ENTRIES = (
-    "HEAD",
-    "commondir",
-    "index",
-    "objects",
-    "packed-refs",
-    "refs",
-    "reftable",
-    "shallow",
-)
 
 
 def _open_nofollow(path: str, flags: int, *, dir_fd: Optional[int] = None) -> int:
@@ -957,173 +947,98 @@ def _hash_fd_bounded(
     return hasher.hexdigest(), (b"".join(chunks) if chunks is not None else None)
 
 
-def _snapshot_regular_file(
-    dir_fd: int,
-    name: str,
-    rel_path: str,
-    *,
-    reference: Optional[Dict[str, _WorktreeEntry]] = None,
-    collect_limit: Optional[int] = None,
-) -> Tuple[_WorktreeEntry, Optional[bytes]]:
-    file_fd = _open_nofollow(name, os.O_RDONLY, dir_fd=dir_fd)
-    try:
-        fst = os.fstat(file_fd)
-        if not stat.S_ISREG(fst.st_mode):
-            raise OSError("entry changed from regular file")
-        perm = stat.S_IMODE(fst.st_mode)
-        ref_entry = reference.get(rel_path) if reference is not None else None
-        if reference is None:
-            digest, content = _hash_fd_bounded(file_fd, None, collect_limit=collect_limit)
-        elif (
-            ref_entry is not None
-            and ref_entry[0] == "file"
-            and ref_entry[1] == fst.st_size
-            and ref_entry[3] == perm
-        ):
-            digest, content = _hash_fd_bounded(file_fd, fst.st_size)
-        else:
-            digest, content = None, None
-        return ("file", fst.st_size, digest, perm), content
-    finally:
-        os.close(file_fd)
-
-
 def _snapshot_disposable_tree(
     clone_path: Path,
     *,
     reference: Optional[Dict[str, _WorktreeEntry]] = None,
     gitignores: Optional[Dict[str, bytes]] = None,
-    git_meta_reference: Optional[Dict[str, _WorktreeEntry]] = None,
-) -> Tuple[Dict[str, _WorktreeEntry], Dict[str, _WorktreeEntry]]:
-    """Snapshot worktree and integrity-critical ``.git`` metadata without running ``git``."""
+    ignorecase: str = "false",
+) -> Dict[str, _WorktreeEntry]:
+    """Snapshot the disposable checkout (including ``.git``) without running ``git``."""
 
     snapshot: Dict[str, _WorktreeEntry] = {}
-    git_meta: Dict[str, _WorktreeEntry] = {}
     added_path_bytes = 0
     gitignore_bytes = 0
+    fold = ignorecase == "true"
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
 
-    def _charge_new_path(rel_path: str, ref: Optional[Dict[str, _WorktreeEntry]]) -> None:
-        nonlocal added_path_bytes
-        if ref is None or rel_path in ref:
-            return
-        added_path_bytes += len(rel_path.encode("utf-8")) + 2
-        if added_path_bytes > MAX_CHANGED_FILE_NAMES_BYTES:
-            raise NoTrustworthyVerdictError(
-                "disposable Devin CLI checkout has too many new paths after "
-                "the review; no trustworthy verdict available"
-            )
-
-    def _walk(
-        dir_fd: int,
-        prefix: str,
-        target: Dict[str, _WorktreeEntry],
-        ref: Optional[Dict[str, _WorktreeEntry]],
-        *,
-        allow_symlinks: bool,
-        skip_root_git: bool = False,
-        collect_gitignores: bool = False,
-    ) -> None:
-        nonlocal gitignore_bytes
+    def _walk(dir_fd: int, prefix: str, *, in_git_dir: bool) -> None:
+        nonlocal added_path_bytes, gitignore_bytes
         with os.scandir(dir_fd) as entries:
             for entry in entries:
                 name = entry.name
                 mode = entry.stat(follow_symlinks=False).st_mode
-                if skip_root_git and prefix == "" and name == ".git":
-                    if not stat.S_ISDIR(mode):
-                        raise OSError("disposable checkout .git is not a directory")
-                    continue
                 rel_path = f"{prefix}/{name}" if prefix else name
-                _charge_new_path(rel_path, ref)
+                if reference is not None and rel_path not in reference:
+                    added_path_bytes += len(rel_path.encode("utf-8")) + 2
+                    if added_path_bytes > MAX_CHANGED_FILE_NAMES_BYTES:
+                        raise NoTrustworthyVerdictError(
+                            "disposable Devin CLI checkout has too many new paths "
+                            "after the review; no trustworthy verdict available"
+                        )
+                child_in_git = in_git_dir or (
+                    prefix == "" and (name.lower() == ".git" if fold else name == ".git")
+                )
                 if stat.S_ISDIR(mode):
-                    target[rel_path] = ("dir",)
+                    snapshot[rel_path] = ("dir",)
                     child_fd = _open_nofollow(name, dir_flags, dir_fd=dir_fd)
                     try:
                         if not stat.S_ISDIR(os.fstat(child_fd).st_mode):
                             raise OSError("entry changed from directory")
-                        _walk(
-                            child_fd,
-                            rel_path,
-                            target,
-                            ref,
-                            allow_symlinks=allow_symlinks,
-                            collect_gitignores=collect_gitignores,
-                        )
+                        _walk(child_fd, rel_path, in_git_dir=child_in_git)
                     finally:
                         os.close(child_fd)
-                elif allow_symlinks and stat.S_ISLNK(mode):
-                    target[rel_path] = ("symlink", os.readlink(name, dir_fd=dir_fd))
+                elif not child_in_git and stat.S_ISLNK(mode):
+                    snapshot[rel_path] = ("symlink", os.readlink(name, dir_fd=dir_fd))
                 elif stat.S_ISREG(mode):
-                    collect = (
-                        _MAX_GITIGNORE_TOTAL_BYTES - gitignore_bytes
-                        if collect_gitignores and ref is None and name == ".gitignore"
-                        else None
-                    )
-                    item, content = _snapshot_regular_file(
-                        dir_fd,
-                        name,
-                        rel_path,
-                        reference=ref,
-                        collect_limit=collect,
-                    )
-                    if content is not None and gitignores is not None:
-                        gitignore_bytes += len(content)
-                        gitignores[rel_path] = content
-                    target[rel_path] = item
+                    file_fd = _open_nofollow(name, os.O_RDONLY, dir_fd=dir_fd)
+                    try:
+                        fst = os.fstat(file_fd)
+                        if not stat.S_ISREG(fst.st_mode):
+                            raise OSError("entry changed from regular file")
+                        perm = stat.S_IMODE(fst.st_mode)
+                        ref_entry = reference.get(rel_path) if reference is not None else None
+                        is_gitignore = (
+                            not child_in_git
+                            and gitignores is not None
+                            and reference is None
+                            and (name.lower() == ".gitignore" if fold else name == ".gitignore")
+                        )
+                        if reference is None:
+                            collect = (
+                                _MAX_GITIGNORE_TOTAL_BYTES - gitignore_bytes
+                                if is_gitignore
+                                else None
+                            )
+                            digest, content = _hash_fd_bounded(
+                                file_fd, None, collect_limit=collect
+                            )
+                            if content is not None and gitignores is not None:
+                                gitignore_bytes += len(content)
+                                gitignores[rel_path] = content
+                        elif (
+                            ref_entry is not None
+                            and ref_entry[0] == "file"
+                            and ref_entry[1] == fst.st_size
+                            and ref_entry[3] == perm
+                        ):
+                            digest, _ = _hash_fd_bounded(file_fd, fst.st_size)
+                        else:
+                            digest = None
+                        snapshot[rel_path] = ("file", fst.st_size, digest, perm)
+                    finally:
+                        os.close(file_fd)
                 else:
                     raise OSError("unexpected special file in disposable checkout")
 
-    with contextlib.ExitStack() as stack:
-        root_fd = _open_nofollow(str(clone_path), dir_flags)
-        stack.callback(os.close, root_fd)
+    root_fd = _open_nofollow(str(clone_path), dir_flags)
+    try:
         if not stat.S_ISDIR(os.fstat(root_fd).st_mode):
             raise OSError("disposable checkout root is not a directory")
-        _walk(
-            root_fd,
-            "",
-            snapshot,
-            reference,
-            allow_symlinks=True,
-            skip_root_git=True,
-            collect_gitignores=gitignores is not None,
-        )
-        git_fd = _open_nofollow(".git", dir_flags, dir_fd=root_fd)
-        stack.callback(os.close, git_fd)
-        if not stat.S_ISDIR(os.fstat(git_fd).st_mode):
-            raise OSError("disposable checkout .git is not a directory")
-        for name in _GIT_META_ROOT_ENTRIES:
-            try:
-                st = os.lstat(name, dir_fd=git_fd)
-            except FileNotFoundError:
-                continue
-            if stat.S_ISDIR(st.st_mode):
-                git_meta[name] = ("dir",)
-                sub_fd = _open_nofollow(name, dir_flags, dir_fd=git_fd)
-                stack.callback(os.close, sub_fd)
-                if not stat.S_ISDIR(os.fstat(sub_fd).st_mode):
-                    raise OSError("git metadata entry changed from directory")
-                _walk(sub_fd, name, git_meta, git_meta_reference, allow_symlinks=False)
-            elif stat.S_ISREG(st.st_mode):
-                git_meta[name], _ = _snapshot_regular_file(
-                    git_fd, name, name, reference=git_meta_reference
-                )
-            else:
-                raise OSError("unexpected special file in disposable .git metadata")
-        try:
-            info_fd = _open_nofollow("info", dir_flags, dir_fd=git_fd)
-        except FileNotFoundError:
-            info_fd = None
-        if info_fd is not None:
-            stack.callback(os.close, info_fd)
-            if not stat.S_ISDIR(os.fstat(info_fd).st_mode):
-                raise OSError("git metadata info is not a directory")
-            try:
-                git_meta["info/grafts"], _ = _snapshot_regular_file(
-                    info_fd, "grafts", "info/grafts", reference=git_meta_reference
-                )
-            except FileNotFoundError:
-                pass
-    return snapshot, git_meta
+        _walk(root_fd, "", in_git_dir=False)
+    finally:
+        os.close(root_fd)
+    return snapshot
 
 
 def _read_checkout_ignorecase(clone_path: Path) -> str:
@@ -1207,7 +1122,6 @@ def _check_ignored_by_gitignores(
 def _verify_disposable_checkout_after(
     clone_path: Path,
     before_snapshot: Dict[str, _WorktreeEntry],
-    before_git_meta: Dict[str, _WorktreeEntry],
     before_gitignores: Dict[str, bytes],
     *,
     ignorecase: str = "false",
@@ -1219,10 +1133,10 @@ def _verify_disposable_checkout_after(
         "the review; no trustworthy verdict available"
     )
     try:
-        after_snapshot, after_git_meta = _snapshot_disposable_tree(
+        after_snapshot = _snapshot_disposable_tree(
             clone_path,
             reference=before_snapshot,
-            git_meta_reference=before_git_meta,
+            ignorecase=ignorecase,
         )
     except (OSError, RecursionError, ValueError) as exc:
         raise NoTrustworthyVerdictError(
@@ -1230,8 +1144,6 @@ def _verify_disposable_checkout_after(
             "review; no trustworthy verdict available"
         ) from exc
 
-    if after_git_meta != before_git_meta:
-        raise NoTrustworthyVerdictError(dirty_msg)
     fold = ignorecase == "true"
     excluded_names = (
         {name.lower() for name in _WORKSPACE_AGENT_CONFIG_NAMES}
@@ -1241,6 +1153,7 @@ def _verify_disposable_checkout_after(
     if any(
         (part.lower() if fold else part) in excluded_names
         for rel in after_snapshot
+        if not rel.startswith(".git/") and rel != ".git"
         for part in rel.split("/")
     ):
         raise NoTrustworthyVerdictError(
@@ -1855,11 +1768,12 @@ def _do_audit_pr(config: AuditConfig) -> AuditResult:
     with _disposable_head_checkout(repo_path, head_sha_start) as review_path:
         before_gitignores: Dict[str, bytes] = {}
         try:
-            before_snapshot, before_git_meta = _snapshot_disposable_tree(
+            before_ignorecase = _read_checkout_ignorecase(review_path)
+            before_snapshot = _snapshot_disposable_tree(
                 review_path,
                 gitignores=before_gitignores,
+                ignorecase=before_ignorecase,
             )
-            before_ignorecase = _read_checkout_ignorecase(review_path)
         except (OSError, RecursionError, subprocess.TimeoutExpired) as exc:
             raise NoTrustworthyVerdictError(
                 "could not verify the disposable Devin CLI checkout before the "
@@ -1890,7 +1804,6 @@ def _do_audit_pr(config: AuditConfig) -> AuditResult:
         _verify_disposable_checkout_after(
             review_path,
             before_snapshot,
-            before_git_meta,
             before_gitignores,
             ignorecase=before_ignorecase,
         )
