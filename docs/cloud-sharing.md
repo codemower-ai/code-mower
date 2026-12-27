@@ -385,6 +385,17 @@ are coverage evidence, not reviewer-quality evidence. CodeMower.com should use
 them to identify missing tool/model/version metadata and should use reviewer or
 calibration events for usefulness, false-positive, and lane-promotion claims.
 
+To avoid redundant catalog noise on frequent runs, `provider_catalog_snapshot`
+events use deterministic content-addressed `event_id` values and are throttled
+locally with a 24-hour digest TTL on live uploads (`--yes`). After an accepted
+upload, Code Mower records a per-target/repo digest in
+`${XDG_STATE_HOME:-~/.local/state}/code-mower/provider-catalog-state.json` and
+omits unchanged `provider_catalog_snapshot` events for 24 hours (dry runs
+always include them without mutating local state). Snapshots re-emit
+automatically whenever probed provider/model/version metadata changes or the
+24-hour TTL expires, or immediately when `--force-catalog-snapshot` is passed
+to `code-mower cloud dogfood` or `code-mower cloud repo-sync`.
+
 ## Historical Catch-Up
 
 If you enabled cloud sharing after already running Code Mower, you can catch up

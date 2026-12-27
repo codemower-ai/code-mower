@@ -150,31 +150,70 @@ class TestProviderCatalogSnapshotDedup(unittest.TestCase):
             with mock.patch.object(cloud_operations, "post_upload_payload", side_effect=CloudBundleError("boom")):
                 with self.assertRaises(CloudBundleError):
                     self._dogfood(repo_dir, state_path, yes=True)
+            valid_ingest = {
+                "ok": True, "stored": True, "uploadId": "11111111-1111-4111-8111-111111111111",
+                "createdAt": "2026-09-01T00:00:00Z", "reportCount": 0, "reportKinds": [],
+                "acceptedEventCount": 2, "duplicateEventCount": 0, "eventCount": 2,
+                "eventTypes": ["dogfood_upload", "provider_catalog_snapshot"],
+                "aggregateRefreshStatus": "ok", "reportTextStored": False,
+            }
             for rejected in (
                 {**OK_UPLOAD, "status": 500},
+                {**OK_UPLOAD, "status": 202},
+                {**OK_UPLOAD, "status": 207},
+                {**OK_UPLOAD, "status": True},
                 {**OK_UPLOAD, "response": {}},
                 {**OK_UPLOAD, "response": {"ok": True}},
-                {**OK_UPLOAD, "response": {"ok": False}},
-                {**OK_UPLOAD, "response": {"status": "rejected"}},
+                {**OK_UPLOAD, "response": {"ok": False, "accepted": 2}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "status": "rejected"}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "status": "degraded"}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "status": ""}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "status": 200}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "partial": True}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "partial": 1}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "partial": "true"}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "partialFailure": True}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "stored": False}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "stored": 0}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "mode": "configless-validation"}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "rejected": 1}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "rejected": True}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "rejected_count": 1}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "rejectedCount": 1}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "errorCount": 1}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "ERROR_COUNT": 1}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "rejected_events": ["evt-1"]}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "errors": ["partial failure"]}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "issues": ["invalid event"]}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "results": [{"ok": True}, {"ok": False}]}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "eventResults": ["ok", "failed"]}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "receipts": [{"ok": True}, {"ok": False}]}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "total": 3}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "received": 3}},
                 {**OK_UPLOAD, "response": {"ok": True, "accepted": True}},
-                {**OK_UPLOAD, "response": {"ok": True, "rejected": 1}},
-                {**OK_UPLOAD, "response": {"ok": True, "rejected_count": 1}},
-                {**OK_UPLOAD, "response": {"ok": True, "rejected_events": ["evt-1"]}},
-                {**OK_UPLOAD, "response": {"ok": True, "errors": ["partial failure"]}},
                 {**OK_UPLOAD, "response": {"ok": True, "accepted": 1, "duplicate": 0}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 1, "duplicate": 1}},
+                {**OK_UPLOAD, "response": {"ok": True, "ingested": 1, "duplicate": 1}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "duplicate": 1}},
                 {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "ingested": 1}},
                 {**OK_UPLOAD, "response": {"ok": True, "accepted": "2"}},
-                {**OK_UPLOAD, "response": {"ok": True, "accepted_count": True}},
-                {**OK_UPLOAD, "response": {"ok": True, "ingested": None}},
-                {**OK_UPLOAD, "response": {"ok": True, "duplicate": 1.5}},
-                {**OK_UPLOAD, "response": {"ok": True, "stored": 0}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "accepted_count": True}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "ingested": None}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "duplicate": 1.5}},
                 {**OK_UPLOAD, "response": {"ok": True, "duplicate": 0}},
                 {**OK_UPLOAD, "response": {"ok": True, "accepted": 5}},
-                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "duplicate": 1}},
+                {**OK_UPLOAD, "status": 202, "response": {"ok": True, "stored": False, "mode": "configless-validation", "eventCount": 2}},
+                {**OK_UPLOAD, "response": {**valid_ingest, "stored": False}},
+                {**OK_UPLOAD, "response": {k: v for k, v in valid_ingest.items() if k != "stored"}},
+                {**OK_UPLOAD, "response": {**valid_ingest, "acceptedEventCount": 1, "eventCount": 2, "duplicateEventCount": 0}},
+                {**OK_UPLOAD, "response": {**valid_ingest, "acceptedEventCount": 2, "eventCount": 1, "duplicateEventCount": 0}},
+                {**OK_UPLOAD, "response": {**valid_ingest, "errorCount": 1}},
+                {**OK_UPLOAD, "response": {**valid_ingest, "accepted": 2}},
             ):
-                with mock.patch.object(cloud_operations, "post_upload_payload", return_value=rejected):
-                    self._dogfood(repo_dir, state_path, yes=True)
-            self.assertFalse(state_path.exists())
+                with self.subTest(rejected=rejected):
+                    with mock.patch.object(cloud_operations, "post_upload_payload", return_value=rejected):
+                        self._dogfood(repo_dir, state_path, yes=True)
+                    self.assertFalse(state_path.exists())
 
             # Explicit catalog event with colliding (even whitespace-padded) deterministic ID is kept once.
             explicit = _fake_catalog_factory(["1.0.0"])(repo_slug="owner/repo", team_id="team-1", install_id="inst-1", source="explicit")[0]
@@ -185,12 +224,20 @@ class TestProviderCatalogSnapshotDedup(unittest.TestCase):
                 self.assertEqual([e["source"] for e in sent_catalog], ["explicit"])
             self.assertFalse(state_path.exists())
 
-            # Complete accounted upload (accepted + duplicate == sent_event_count=2) populates cache.
-            counted_ok = {**OK_UPLOAD, "response": {"ok": True, "accepted": 1, "duplicate": 1}}
-            with mock.patch.object(cloud_operations, "post_upload_payload", return_value=counted_ok):
-                self.assertFalse(self._dogfood(repo_dir, state_path, yes=True)["provider_catalog_snapshot_throttled"])
-                self.assertTrue(self._dogfood(repo_dir, state_path, yes=True)["provider_catalog_snapshot_throttled"])
-            state_path.unlink()
+            # Complete unambiguous receipts (real /api/ingest and strict legacy counts) populate cache.
+            for accepted in (
+                {**OK_UPLOAD, "response": valid_ingest},
+                {**OK_UPLOAD, "response": {**valid_ingest, "eventCount": 1, "duplicateEventCount": 1}},
+                {**OK_UPLOAD, "response": {"ok": True, "stored": 2}},
+                {**OK_UPLOAD, "response": {"ok": True, "inserted": 1, "duplicate": 1}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "inserted": 1, "duplicate": 1}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "duplicate": 0, "status": "ok"}},
+            ):
+                with self.subTest(accepted=accepted):
+                    with mock.patch.object(cloud_operations, "post_upload_payload", return_value=accepted):
+                        self.assertFalse(self._dogfood(repo_dir, state_path, yes=True)["provider_catalog_snapshot_throttled"])
+                        self.assertTrue(self._dogfood(repo_dir, state_path, yes=True)["provider_catalog_snapshot_throttled"])
+                    state_path.unlink()
 
             state_path.write_text("{corrupt json", encoding="utf-8")
             with mock.patch.object(cloud_operations, "post_upload_payload", return_value=OK_UPLOAD):
