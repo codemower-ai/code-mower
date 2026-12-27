@@ -82,6 +82,57 @@ class CoordinationExtractionTests(unittest.TestCase):
             self.assertEqual(loaded.etags, {"acme/r": '"e1"'})
             self.assertEqual(loaded.open_prs_by_repo, {"acme/r": [1, 2]})
 
+    def test_coordinator_run_with_trigger_propagates_and_clears_on_bare_coalesce(self) -> None:
+        recorded_keys: list[EvaluationKey] = []
+
+        class SubclassCoord(EvaluationCoordinator):
+            def run(self, key: EvaluationKey, fn):
+                recorded_keys.append(key)
+                return super().run(key, fn)
+
+        coord = SubclassCoord()
+        key = ("acme/r", 9, "sha9")
+        observed: list[object] = []
+        started, release = threading.Event(), threading.Event()
+
+        def evaluate() -> str:
+            observed.append(coord.current_trigger("fallback"))
+            if len(observed) == 1:
+                started.set()
+                release.wait(timeout=2.0)
+            return f"pass-{len(observed)}"
+
+        t1 = threading.Thread(target=lambda: coord.run_with_trigger(key, evaluate, trigger=("webhook", "d1")))
+        t1.start()
+        self.assertTrue(started.wait(timeout=2.0))
+        t2 = threading.Thread(target=lambda: coord.run_with_trigger(key, evaluate, trigger=("webhook", "d2")))
+        t2.start()
+        deadline = time.monotonic() + 2.0
+        while ((slot := coord._active.get(key)) is None or not slot.dirty) and time.monotonic() < deadline:
+            time.sleep(0.001)
+        release.set()
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+        self.assertEqual(observed, [("webhook", "d1"), ("webhook", "d2")])
+        self.assertEqual(recorded_keys, [key, key])
+
+        # Bare run() coalescing into an active run_with_trigger() pass must NOT leak pass 1's trigger.
+        observed.clear()
+        started.clear()
+        release.clear()
+        t3 = threading.Thread(target=lambda: coord.run_with_trigger(key, evaluate, trigger=("webhook", "d3")))
+        t3.start()
+        self.assertTrue(started.wait(timeout=2.0))
+        t4 = threading.Thread(target=lambda: coord.run(key, evaluate))
+        t4.start()
+        deadline = time.monotonic() + 2.0
+        while ((slot := coord._active.get(key)) is None or not slot.dirty) and time.monotonic() < deadline:
+            time.sleep(0.001)
+        release.set()
+        t3.join(timeout=2.0)
+        t4.join(timeout=2.0)
+        self.assertEqual(observed, [("webhook", "d3"), "fallback"])
+
 
 if __name__ == "__main__":
     unittest.main()
