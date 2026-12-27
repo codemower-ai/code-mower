@@ -10,13 +10,13 @@ It is not a drop-in unattended merge gate. Humans still own credentials,
 repository policy, reviewer promotion, and exceptional decisions.
 
 <!-- code-mower:release-facts:start -->
-This source defines Code Mower `v3.4.0`, with package spec
-`code-mower==3.4.0`. Confirm the release tag on GitHub Releases and the package
+This source defines Code Mower `v3.5.0`, with package spec
+`code-mower==3.5.0`. Confirm the release tag on GitHub Releases and the package
 version on the selected index before using an index install command; source version
 and publication state are separate facts.
 Python 3.12 or newer is required.
-See the [release notes](https://github.com/codemower-ai/code-mower/blob/main/docs/v340-release-notes.md)
-and [qualification contract](https://github.com/codemower-ai/code-mower/blob/main/docs/v340-qualification.md).
+See the [release notes](https://github.com/codemower-ai/code-mower/blob/main/docs/v350-release-notes.md)
+and [qualification contract](https://github.com/codemower-ai/code-mower/blob/main/docs/v350-qualification.md).
 <!-- code-mower:release-facts:end -->
 Historical v1.4.x artifacts and qualification records remain unchanged.
 The v1.4.2 release did not claim the bounded hosted Devin canary tracked by
@@ -24,8 +24,8 @@ The v1.4.2 release did not claim the bounded hosted Devin canary tracked by
 not claimed by its immutable qualification record.
 
 Documentation on `main` follows the source on `main`. For an installed
-release, read its immutable versioned guide. After v3.4.0 publication, use the
-[`v3.4.0` guide](https://github.com/codemower-ai/code-mower/blob/v3.4.0/docs/try-in-10-minutes.md).
+release, read its immutable versioned guide. After v3.5.0 publication, use the
+[`v3.5.0` guide](https://github.com/codemower-ai/code-mower/blob/v3.5.0/docs/try-in-10-minutes.md).
 Confirm the tag and package exist before using pinned install commands.
 
 ## What Code Mower Adds
@@ -46,6 +46,31 @@ The default setup is deliberately small: Claude Code and Codex. Additional
 participants are opt-in and keep their own execution, privacy, cost, and
 promotion requirements.
 
+### What's New In v3.5.0
+
+- **Cloud Gate `reviewer_run` telemetry (#1603).** Adds opt-in, fail-open
+  Cloud Gate → CodeMower.com `reviewer_run` telemetry
+  (`github_app/cloud_telemetry.py`, gated on `CODE_MOWER_CLOUD_ENDPOINT` +
+  `CODE_MOWER_CLOUD_TOKEN`) with worker verdict metadata forwarding.
+- **Upgrade resilience, persistent worker identity & P2 follow-ups (#1599, #1601, #1607).**
+  Hardens `self_update.py --refresh` (`UV_NO_CACHE=1`/retry), persists
+  `~/.local/state/code-mower/worker-state.json`, and resolves short-hostname
+  domain collisions in `worker_service.py` (closes `#1585`); resolves
+  `fleet_heartbeat.py` worker-mode recovery edge cases (closes `#1581`); and
+  hardens `github_app/debounce.py` backpressure retries, pending-key cap, and
+  coalesced queue cleanup (closes `#1586`).
+- **Turnkey decisions, shared-workstation rules & isolation (#1594, #1597, #1598).**
+  Adds `code-mower decide --pr <N> --resolves <protected_path|pr_size>` and
+  broadens `scripts/render_release.py` doc coverage, adds Shared-Workstation
+  Rule 8 (`agent_sync_rules.py` + `devin-bot/playbook.md`) and read-only
+  stale-base warnings in `preflight.py`, and isolates Devin post-review
+  verification from disposable checkout git files.
+- **Modular decomposition & release parity (#1593, #1595, #1600, #1602).**
+  Extracts `github_app/gate_decisions.py` and `fleet_thin_upgrade.py`, requires
+  CodeMower.com point-release parity verification, and aligns architecture,
+  Slack posture, and roadmap docs.
+
+<!-- code-mower:historical:start -->
 ### What's New In v3.4.0
 
 - **CI velocity, 45x cold CLI module import & test de-monolithing (#1577, #1582, #1583, #1588, #1589, #1590, #1591).**
@@ -69,7 +94,6 @@ promotion requirements.
   `#1557` and `#1568`, enables `--devin` natively in policy v2 doctor checks,
   and extends `scripts/render_release.py` to active supporting docs.
 
-<!-- code-mower:historical:start -->
 ### What's New In v3.3.1
 
 - **macOS `gui/<uid>` Antigravity remote smoke probe (#1564).** Runs macOS SSH
@@ -323,7 +347,7 @@ and the [Cloud Data Contract](https://github.com/codemower-ai/code-mower/blob/ma
 
 ## Optional Hosted Slack
 
-v3.4.0 retains the basic Slack control surface introduced in v1.5.0 for one
+v3.5.0 retains the basic Slack control surface introduced in v1.5.0 for one
 private workspace and one authorized private, unshared channel. A Code Mower
 team administrator opens
 **Setup → Manage Slack integration** in the hosted dashboard and completes OAuth
@@ -352,7 +376,7 @@ for both workflows, supported behavior, and the trust boundary.
 
 ## Current Capabilities And Limits
 
-| Area | v3.4.0 posture |
+| Area | v3.5.0 posture |
 | --- | --- |
 | Default builders and reviewers | Claude Code + Codex (plus opt-in calibrated Antigravity reviewer lane) |
 | Qualified session hosts | Codex, Claude Code, Grok Build (formerly Cursor), and Antigravity (owner-directed) |
@@ -367,7 +391,7 @@ for both workflows, supported behavior, and the trust boundary.
 
 GitLab, Bitbucket, broad unattended rollout, uncalibrated merge gates, Devin
 peer-orchestrator/reviewer parity, a hosted work-order CLI, a required Graphify
-dependency, Slack-to-Board links, and rich Slack UX are outside v3.4.0. The current priorities
+dependency, Slack-to-Board links, and rich Slack UX are outside v3.5.0. The current priorities
 and boundaries are recorded in
 [Current State And Roadmap](https://github.com/codemower-ai/code-mower/blob/main/docs/current-state-and-roadmap.md).
 
@@ -375,7 +399,7 @@ and boundaries are recorded in
 
 Graphify's optional bounded provider foundation landed in v1.4.0; its complete
 qualified integration, scorecard and query behavior shipped in v1.4.1 and
-remain available in v3.4.0. It is separately installed into an operator-owned
+remain available in v3.5.0. It is separately installed into an operator-owned
 environment, explicitly activated, and outside the base dependency set: a
 default Claude + Codex install adds no Graphify dependency, no indexer, no
 background service, and no watcher.
