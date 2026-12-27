@@ -740,7 +740,10 @@ def _post_issue_comment(repo: str, issue_number: int, body: str, *, token: str =
         raise RuntimeError(f"gh api returned invalid JSON: {exc}") from exc
     if not isinstance(posted, Mapping) or not isinstance(raw_url := posted.get("html_url"), str) or not (html_url := raw_url.strip()):
         raise RuntimeError("gh api response omitted comment html_url")
-    parsed_url = urllib.parse.urlsplit(html_url)
+    try:
+        parsed_url = urllib.parse.urlsplit(html_url)
+    except ValueError as exc:
+        raise RuntimeError(f"gh api returned malformed comment html_url: {exc}") from exc
     if parsed_url.scheme != "https" or parsed_url.netloc.lower() != "github.com" or not parsed_url.path.startswith("/"):
         raise RuntimeError(f"gh api returned non-github.com comment html_url: {html_url!r}")
     return html_url
@@ -875,7 +878,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     raw_ref, raw_resolves = _compact(args.ref), _compact(args.resolves)
     topic_waiver = _TOPIC_WAIVER_TARGETS.get(raw_resolves.lower())
-    if args.approve_protected_path or (not args.waive and topic_waiver is not None):
+    is_legacy_explicit = bool(
+        _compact(args.id)
+        and (
+            args.scope == "finding"
+            or _compact(args.finding_id)
+            or (not head_sha and not _FULL_SHA_RE.fullmatch(raw_ref.lower()))
+        )
+    )
+    if args.approve_protected_path or (not args.waive and topic_waiver is not None and not is_legacy_explicit):
         if _FULL_SHA_RE.fullmatch(raw_ref.lower()):
             if head_sha and head_sha != raw_ref.lower():
                 print("error: --head-sha and --ref must match when both are 40-character SHAs", file=sys.stderr)

@@ -681,6 +681,17 @@ Findings:
         (rec_old,) = decisions.parse_decision_markers(out_legacy.getvalue())
         self.assertEqual((rec_old.id, rec_old.head_sha, rec_old.ref), ("D-OLD", old_sha, old_sha))
 
+        # Legacy non-waiver topic/finding decisions with explicit --id and non-SHA --ref must NOT silently become gate waivers.
+        with (
+            mock.patch.object(decisions, "_fetch_pr_head_sha") as m_no_fetch_legacy,
+            redirect_stdout(io.StringIO()) as out_topic_legacy,
+        ):
+            self.assertEqual(decisions.main(["--id", "ADR-007", "--scope", "topic", "--resolves", "max_pr_lines", "--by", "owner", "--ref", "ADR-007", "--pr", "624", "--repo", "acme/widget"]), 0)
+        m_no_fetch_legacy.assert_not_called()
+        (rec_topic,) = decisions.parse_decision_markers(out_topic_legacy.getvalue())
+        self.assertEqual((rec_topic.id, rec_topic.scope, rec_topic.resolves, rec_topic.head_sha, rec_topic.ref), ("ADR-007", "topic", "max_pr_lines", "", "ADR-007"))
+        self.assertFalse(policy_parity.has_exact_head_pr_size_waiver([{"id": 702, "user": {"login": "repo-owner"}, "body": out_topic_legacy.getvalue()}], authorities=("repo-owner",), owner_authorities=("repo-owner",), head_sha=HEAD_SHA, pr_author="builder-bot"))
+
         # Validation failures fail closed.
         for bad_argv in (
             ["--resolves", "protected_path"],
@@ -733,6 +744,7 @@ Findings:
             '{"html_url": "https://ghe.example.com/acme/widget/pull/624#issuecomment-1"}',
             '{"html_url": "https://github.com@evil.example/acme/widget/pull/624#issuecomment-1"}',
             '{"html_url": "http://github.com/acme/widget/pull/624#issuecomment-1"}',
+            '{"html_url": "https://[invalid/pull/624"}',
         ):
             with (
                 self.subTest(bad_stdout=bad_stdout),
