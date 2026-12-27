@@ -69,27 +69,29 @@ flowchart LR
   Local -->|Explicit opt-in upload| Cloud["CodeMower.com Metadata"]
 ```
 
-In `v3.3.x`, repositories need only `.code-mower/policy.yml` (and optional
+In `v3.4.x`, repositories need only `.code-mower/policy.yml` (and optional
 `docs/SECURITY.md`) — zero copied GitHub Actions audit workflows. The Hosted
 Cloud Gate reads policy from the default branch with versioned SQLite caching,
-filters verified self-echo webhooks, dispatches independent peer lanes to the
-self-hosted worker pool (strictly excluding the PR's builder vendor), and
-publishes the authoritative `code-mower/gate` commit status on the exact head
-SHA.
+filters verified self-echo webhooks (`#1572`), collapses concurrent CI bursts
+with bounded trailing-edge commit-SHA debouncing (`github_app/debounce.py`),
+dispatches independent peer lanes to the self-hosted worker pool (strictly
+excluding the PR's builder vendor), and publishes the authoritative
+`code-mower/gate` commit status on the exact head SHA.
 
 ## Package Layout
 
 ```text
 src/code_mower/
-  cli.py                         top-level 12-command core CLI & lazy --help-all
+  cli.py                         top-level 12-command core CLI (lazy subcommand dispatch, 16ms import)
   onboarding_v2.py, policy_spec.py  zero-workflow init & .code-mower/policy.yml schema
   preflight.py                   local advisory cross-vendor preflight (180s / 900s)
-  github_app/                    Hosted Cloud Gate (webhook, reconciler, steward,
-                                 coordination, worker_api, client, state_store)
+  github_app/                    Hosted Cloud Gate (webhook, debounce, models, reconciler,
+                                 steward, coordination, worker_api, client, state_store)
   worker.py, worker_service.py   self-hosted audit worker daemon, LaunchAgent &
                                  macOS gui/<uid> SSH smoke probing
   worker_drain.py, worker_upgrade.py  durable drain/resume & rolling worker updates
-  doctor.py, doctor_fleet.py     local & fleet consistency checks (--worker-host)
+  doctor.py, doctor_fleet.py     local & fleet consistency checks (compact table, --worker-host)
+  fleet_health_checks.py         Cloud Gate & worker health verification helpers
   fleet_web_metadata.py          web release-facts drift verification
   upgrade.py, upgrade_fleet.py   repo migration & unified fleet upgrade orchestration
   self_update.py                 pipx/uv self-update with PEP 691 propagation retry
@@ -99,8 +101,8 @@ src/code_mower/
   session.py, work_orders.py, board.py  local session leases, work orders & Board UI
   context_*.py, tracker_*.py     protected context packets & guarded GitHub/Jira trackers
   calibration/, cloud.py         calibration reports & opt-in sanitized cloud exports
-tests/                           unit, GitHub App, privacy, and release-hygiene tests
-scripts/                         CI scope classifier, parallel test runner, privacy & release tools
+tests/                           modular unit, GitHub App (5 modules), privacy, and release-hygiene (4 modules) tests
+scripts/                         fail-closed CI scope classifier, 3-way sharded test runner, privacy & release tools
 docs/                            canonical guides, supporting docs & frozen release records
 ```
 
