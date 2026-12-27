@@ -60,6 +60,8 @@ RATCHET_CHURN_NUDGE = (
 PREFLIGHT_BANNER = "PRE-FLIGHT ONLY — NOT MERGE AUTHORITY (does not satisfy code-mower/gate)"
 VERDICT_SCHEMA_PATH = Path(__file__).resolve().with_name("codex_audit_verdict.schema.json")
 DEFAULT_BASE_REF = "origin/main"
+DEFAULT_STALE_BASE_COMMITS = 5
+STALE_BASE_COMMITS_ENV = "CODE_MOWER_PREFLIGHT_STALE_BASE_COMMITS"
 DEFAULT_TIMEOUT_SECONDS = 180
 DEFAULT_ANTIGRAVITY_TIMEOUT_SECONDS = gemini_cli_audit_pr.DEFAULT_TIMEOUT_SECONDS
 MAX_TIMEOUT_SECONDS = 1800
@@ -120,6 +122,7 @@ class LocalDiff:
     has_gitlink: bool = False
     mode_change_line_counts: Mapping[str, tuple[int, int]] = field(default_factory=dict)
     changed_lines_by_file: Mapping[str, int] = field(default_factory=dict)
+    base_behind_commits: int | None = None
 
     def summary_dict(self) -> dict[str, int]:
         return {"files": self.files, "insertions": self.insertions, "deletions": self.deletions, "diff_bytes": self.diff_bytes}
@@ -682,6 +685,47 @@ def _hydrate_partial_clone_diff_objects(
         raise PreflightError("GIT_ERROR", "failed to fetch partial-clone objects for preflight diff")
 
 
+def _count_base_behind_commits(repo_root: Path, head_sha: str, base_sha: str) -> int | None:
+    """Count commits `base_sha` has advanced beyond `head_sha` (strictly read-only, fail-open)."""
+    if HEX_SHA_RE.fullmatch(head_sha) is None or HEX_SHA_RE.fullmatch(base_sha) is None:
+        return None
+    try:
+        proc = _run_git(
+            repo_root,
+            ("rev-list", "--count", f"{head_sha}..{base_sha}"),
+            extra_env={"GIT_NO_LAZY_FETCH": "1"},
+        )
+    except PreflightError:
+        return None
+    if proc.returncode != 0:
+        return None
+    raw = proc.stdout.strip()
+    if not (1 <= len(raw) <= 18) or not raw.isascii() or not raw.isdigit():
+        return None
+    return int(raw)
+
+
+def _resolve_stale_base_threshold(env: Mapping[str, str] | None = None) -> int:
+    """Resolve the advisory stale-base commit threshold (env override or default)."""
+    raw = ((os.environ if env is None else env).get(STALE_BASE_COMMITS_ENV) or "").strip()
+    if 1 <= len(raw) <= 9 and raw.isascii() and raw.isdigit():
+        parsed = int(raw)
+        if parsed >= 1:
+            return parsed
+    return DEFAULT_STALE_BASE_COMMITS
+
+
+def _format_stale_base_warning(base_ref: str, behind_commits: int | None, threshold: int) -> str | None:
+    """Return a non-blocking warning message when branch is >= threshold commits behind base."""
+    if behind_commits is None or behind_commits < threshold:
+        return None
+    commit_word = "commit" if behind_commits == 1 else "commits"
+    return (
+        f"Branch is {behind_commits} {commit_word} behind {base_ref} "
+        f"(threshold: {threshold}); consider fetching and rebasing onto fresh {base_ref} before pushing (advisory; non-blocking)"
+    )
+
+
 def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
     """Compute local three-dot diff and advisory size summary against `base_ref`."""
     safe_base = validate_base_ref(base_ref)
@@ -782,10 +826,12 @@ def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
 
         mode_change_line_counts = _collect_mode_change_line_counts(numstat_proc.stdout, read_blob=_read_iso_blob)
     diff_text = diff_proc.stdout
+    base_behind_commits = _count_base_behind_commits(toplevel, head_sha, base_sha)
     return LocalDiff(
         base_ref=safe_base, base_sha=base_sha, head_sha=head_sha, diff_text=diff_text,
         files=files, insertions=insertions, deletions=deletions, diff_bytes=len(diff_text.encode("utf-8")),
-        has_gitlink=has_gitlink, mode_change_line_counts=mode_change_line_counts, changed_lines_by_file=changed_lines_by_file,
+        has_gitlink=has_gitlink, mode_change_line_counts=mode_change_line_counts,
+        changed_lines_by_file=changed_lines_by_file, base_behind_commits=base_behind_commits,
     )
 
 
@@ -1763,10 +1809,13 @@ def run_preflight(
         added_lines=diff.insertions, deleted_lines=diff.deletions, changed_files=diff.files,
         diff_bytes=diff.diff_bytes, thresholds=effective_thresholds,
     )
+    stale_base_threshold = _resolve_stale_base_threshold(env)
+    stale_base_warning = _format_stale_base_warning(diff.base_ref, diff.base_behind_commits, stale_base_threshold)
     common_report = {
         "schema": PREFLIGHT_SCHEMA, "findings_schema": AUDIT_FINDINGS_SCHEMA, "artifact_schema": VERDICT_ARTIFACT_SCHEMA,
         "preflight_only": True, "merge_authority": False, "notice": PREFLIGHT_BANNER,
         "base_ref": diff.base_ref, "base_sha": diff.base_sha, "head_sha": diff.head_sha,
+        "base_behind_commits": diff.base_behind_commits, "stale_base_warning": stale_base_warning,
         "builder": ",".join(builder_providers),
         "builders": list(builder_providers), "builder_families": list(builder_families), "builder_source": builder_source,
         "policy_profile": resolved_profile.name, "fail_on": fail_on_upper,
@@ -1901,6 +1950,8 @@ def render_preflight_text(report: Mapping[str, Any]) -> str:
         lines.extend(pr_budget.format_pr_budget_summary(pr_budget.PrBudgetReport.from_dict(raw_budget)).splitlines())
     if isinstance(warning := report.get("pr_budget_warning"), str) and warning:
         lines.append(f"Warning: {warning}")
+    if isinstance(stale_warning := report.get("stale_base_warning"), str) and stale_warning:
+        lines.append(f"Warning: {stale_warning}")
     if isinstance(report.get("policy_profile"), str):
         policy_src = report.get("policy_source")
         lines.append(
