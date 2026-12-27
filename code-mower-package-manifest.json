@@ -1889,6 +1889,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/fleet_thin_upgrade.py",
+      "target": "src/code_mower/fleet_thin_upgrade.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/fleet_web_metadata.py",
       "target": "src/code_mower/fleet_web_metadata.py"
     },
