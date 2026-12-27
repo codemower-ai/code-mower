@@ -2268,18 +2268,29 @@ class Reconciler:
         iid = mapped if type(mapped) is int and mapped > 0 else getattr(getattr(tp, "config", None), "installation_id", None)
         return iid if type(iid) is int and iid > 0 else None
 
-    def _emit_gate_evaluation(self, snapshot: PullRequestSnapshot, *, verdict: GateVerdict, repo_mode: str, publish_context: str | None, source: str, delivery_id: str | None, repository_id: int | None = None) -> None:
+    def _emit_gate_evaluation(self, snapshot: PullRequestSnapshot | None, *, verdict: GateVerdict, repo_mode: str, publish_context: str | None, source: str, delivery_id: str | None, repository_id: int | None = None, repo: str | None = None, pr_number: int | None = None, head_sha: str | None = None, policy: policy_parity.RepoPolicy | None = None, peer_verdicts: Sequence[GateVerdict] = ()) -> None:
         if self._gate_event_emitter is None or self._dry_run:
             return
-        rid = snapshot.repo_id if type(snapshot.repo_id) is int and snapshot.repo_id > 0 else repository_id
-        iid = self._resolve_installation_id(snapshot.repo)
-        if type(iid) is not int or iid <= 0 or type(rid) is not int or rid <= 0:
+        slug = snapshot.repo if snapshot is not None else str(repo or verdict.repo or "")
+        rid = snapshot.repo_id if snapshot is not None and type(snapshot.repo_id) is int and snapshot.repo_id > 0 else repository_id
+        iid = self._resolve_installation_id(slug)
+        eff_pr, eff_sha = (snapshot.pr_number if snapshot is not None else pr_number), (snapshot.head_sha if snapshot is not None else head_sha)
+        if type(iid) is not int or iid <= 0 or type(rid) is not int or rid <= 0 or type(eff_pr) is not int or eff_pr <= 0 or not eff_sha:
             return
         try:
             enforced = repo_mode == "active" and publish_context == GATE_STATUS_CONTEXT
-            exact = extract_exact_head_audit_verdicts(snapshot, trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators)
-            lanes = build_lane_summaries_from_verdicts(exact, snapshot.labels, snapshot.head_sha, _normalize_audit_product_lane)
-            self._gate_event_emitter.emit_gate_evaluation(installation_id=iid, repository_id=rid, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, gate_state=map_verdict_to_gate_state(verdict.state, verdict.reasons), enforcement_mode="enforce" if enforced else "shadow", evaluation_kind="live_enforced" if enforced else "live_shadow", delivery_id=delivery_id, event_at=_utc_iso(self._clock()), policy_preset=snapshot.repo_policy.policy_profile if snapshot.repo_policy is not None else None, lane_summaries=lanes, check_run_url=verdict.target_url, delivery_status="completed", source=source)
+            lanes: list[dict[str, Any]] = []
+            if snapshot is not None:
+                builders = {n for lbl in snapshot.labels if lbl.lower().startswith("builder:") and (n := _normalize_audit_lane(lbl.split(":", 1)[1].strip())) in RECOGNIZED_BUILDER_LANES} - {"human"}
+                is_excl = lambda lane: lane in builders or any(vendor_families.same_vendor_family(lane, b) for b in builders)  # noqa: E731
+                exact = extract_exact_head_audit_verdicts(snapshot, trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators)
+                lanes = build_lane_summaries_from_verdicts(exact, snapshot.labels, snapshot.head_sha, _normalize_audit_product_lane, is_excluded=is_excl)
+            eff_policy = snapshot.repo_policy if snapshot is not None else policy
+            common = dict(installation_id=iid, repository_id=rid, head_sha=eff_sha, gate_state=map_verdict_to_gate_state(verdict.state, verdict.reasons), enforcement_mode="enforce" if enforced else "shadow", evaluation_kind="live_enforced" if enforced else "live_shadow", delivery_id=delivery_id, event_at=_utc_iso(self._clock()), policy_preset=eff_policy.policy_profile if eff_policy is not None else None, check_run_url=verdict.target_url, delivery_status="completed", source=source)
+            self._gate_event_emitter.emit_gate_evaluation(pr_number=eff_pr, lane_summaries=lanes, **common)
+            for peer_v in peer_verdicts:
+                if peer_v.pr_number != eff_pr:
+                    self._gate_event_emitter.emit_gate_evaluation(pr_number=peer_v.pr_number, lane_summaries=(), **common)
         except Exception as exc:
             logging.getLogger(__name__).warning("Gate evaluation event emission failed (%s)", type(exc).__name__)
 
@@ -2694,11 +2705,11 @@ class Reconciler:
                     f"status={incomplete_item.status}{detail}"
                 )
 
-        if event.event_type == "pull_request" and event.action in {"opened", "reopened", "closed"} and event.pr_number is not None:
+        if event.event_type == "pull_request" and event.action in {"opened", "reopened", "closed"} and event.pr_number is not None and event.pr_event_at:
             pr_state = "merged" if event.action == "closed" and event.pr_merged else ("closed" if event.action == "closed" else "open")
             self._emit_pr_lifecycle(
                 slug=event.repo_full_name, pr_number=event.pr_number, pr_state=pr_state,
-                installation_id=event.installation_id, repository_id=event.repo_id, event_at=event.received_at,
+                installation_id=event.installation_id, repository_id=event.repo_id, event_at=event.pr_event_at,
             )
 
         return WebhookHandleResult(
@@ -4489,6 +4500,8 @@ class Reconciler:
                                 raise
                             except (GitHubAPIError, GitHubAppAuthError):
                                 pub_err = None
+                        if not effective_dry_run:
+                            self._emit_gate_evaluation(None, verdict=withheld, repo_mode=repo_mode, publish_context=publish_context, source=source, delivery_id=delivery_id, repository_id=fresh_repo_id, repo=slug, pr_number=pr_number, head_sha=expected_lock_head, policy=last_policy[0])
                         return PrReconcileResult(
                             repo=slug,
                             pr_number=pr_number,
@@ -4590,6 +4603,8 @@ class Reconciler:
                             except (GitHubAPIError, GitHubAppAuthError):
                                 # If GitHub itself is unreachable, still return status="error".
                                 pub_err = None
+                        if not effective_dry_run:
+                            self._emit_gate_evaluation(snapshot, verdict=withheld, repo_mode=repo_mode, publish_context=publish_context, source=source, delivery_id=delivery_id, repository_id=confirmed_repo_id)
                         return PrReconcileResult(
                             repo=slug,
                             pr_number=pr_number,
@@ -4610,7 +4625,7 @@ class Reconciler:
                         if not self._record_pr_freshness_for_policy(slug, pr_number, snapshot.head_sha, snapshot.updated_at, f"shadow:{effective_verdict.state}", snapshot_policy_gen):
                             return _HeadMoved(head_sha=expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
                         if not effective_dry_run:
-                            self._emit_gate_evaluation(snapshot, verdict=effective_verdict, repo_mode=repo_mode, publish_context=publish_context, source=source, delivery_id=delivery_id, repository_id=confirmed_repo_id)
+                            self._emit_gate_evaluation(snapshot, verdict=effective_verdict, repo_mode=repo_mode, publish_context=publish_context, source=source, delivery_id=delivery_id, repository_id=confirmed_repo_id, peer_verdicts=peer_verdicts)
                         return PrReconcileResult(
                             repo=slug,
                             pr_number=pr_number,
@@ -4637,6 +4652,8 @@ class Reconciler:
                     with self._policy_lock:
                         if self._policy_generations.get(slug, 0) != snapshot_policy_gen:
                             return _HeadMoved(head_sha=expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
+                    if not effective_dry_run:
+                        self._emit_gate_evaluation(snapshot, verdict=effective_verdict, repo_mode=repo_mode, publish_context=publish_context, source=source, delivery_id=delivery_id, repository_id=confirmed_repo_id, peer_verdicts=peer_verdicts)
                     profile, branch_updated, steward_upd, steward_ci = self._client.profile, False, "skipped", "skipped"
                     if (profile.name == "active_pr_ops" and profile.allows_pr_ops and repo_mode == "active"
                             and self._client.token_provider.config.profile.name == profile.name
@@ -4662,8 +4679,6 @@ class Reconciler:
                         if steward_upd == "drifted" and (effective_verdict.state == "success" or (steward_head and steward_head != snapshot.head_sha)):
                             return _HeadMoved(head_sha=steward_head or expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
                         branch_updated = steward_upd in {"updated", "ambiguous", "drifted"}
-                    if not effective_dry_run:
-                        self._emit_gate_evaluation(snapshot, verdict=effective_verdict, repo_mode=repo_mode, publish_context=publish_context, source=source, delivery_id=delivery_id, repository_id=confirmed_repo_id)
                     auto_merged = False if branch_updated else self._maybe_auto_merge_pr(
                         snapshot, confirmed_pr, effective_verdict=effective_verdict, publish_result=pub,
                         repo_mode=repo_mode, publish_context=publish_context, snapshot_policy_gen=snapshot_policy_gen,
@@ -4786,6 +4801,9 @@ class Reconciler:
                 )
             except (GitHubAPIError, GitHubAppAuthError):
                 pub_drift = None
+
+        if not effective_dry_run:
+            self._emit_gate_evaluation(None, verdict=withheld_drift, repo_mode=repo_mode, publish_context=publish_context, source=source, delivery_id=delivery_id, repository_id=locked_repo_id, repo=slug, pr_number=pr_number, head_sha=locked_head, policy=last_policy[0])
 
         return PrReconcileResult(
             repo=slug,

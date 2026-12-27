@@ -2,15 +2,7 @@
 
 from __future__ import annotations
 
-import hashlib
-import hmac
-import json
-import logging
-import math
-import os
-import re
-import threading
-import time
+import hashlib, hmac, json, logging, math, os, re, threading, time  # noqa: E401
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
@@ -18,6 +10,8 @@ from datetime import datetime
 from typing import Any
 from urllib import error as urlerror, parse as urlparse, request as urlrequest
 
+from .. import audit_publication as publication
+from ..cloud_client.bundle import UNSAFE_METADATA_VALUE_PATTERNS
 from ..cloud_client.events import utc_now
 from .cloud_telemetry import (
     CLOUD_ENDPOINT_ENV, DEFAULT_HTTP_TIMEOUT_SECONDS, DEFAULT_MAX_QUEUE_SIZE, MAX_RESPONSE_BYTES,
@@ -37,9 +31,14 @@ GATE_DELIVERY_STATUSES = frozenset({"queued", "in_progress", "completed", "termi
 GATE_LANE_STATUSES = frozenset({"pass", "blocked", "pending", "skipped", "error", "stale", "excluded"})
 GATE_LANE_FRESHNESS_STATES = frozenset({"fresh", "stale", "missing", "unknown"})
 LANE_SUMMARY_ALLOWED_KEYS = frozenset({"lane_id", "status", "display_name", "freshness", "head_sha", "findings_count", "p0_count", "p1_count", "p2_count", "p3_count", "check_url", "updated_at"})
+USAGE_TELEMETRY_ALLOWED_KEYS = frozenset({"estimated_max_cents", "actual_cents", "input_tokens", "output_tokens", "duration_ms", "rest_calls", "graphql_points", "etag_304_hits", "provider_vendor", "model_id", "billing_mode", "reservation_idempotency_key"})
+PR_LIFECYCLE_ALLOWED_KEYS = frozenset({"schema_version", "event_kind", "installation_id", "repository_id", "pr_number", "pr_state", "event_at"})
+GATE_EVENT_ALLOWED_KEYS = frozenset({"schema_version", "idempotency_key", "delivery_id", "trigger_event_id", "evaluation_kind", "installation_id", "repository_id", "pr_number", "head_sha", "gate_state", "enforcement_mode", "policy_version", "policy_preset", "event_at", "lane_summaries", "check_run_url", "usage_telemetry", "delivery_status", "retry_count", "last_error"})
 FORBIDDEN_CONTENT_KEYS = frozenset({"diff", "patch", "source_code", "file_contents", "raw_findings", "finding_prose", "diff_hunk", "file_patch", "source_files", "raw_diff", "pr_diff", "code_snippet"})
 _SHA_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\Z")
 _NEEDS_YOU_REASONS = frozenset({"owner_hold_label", "protected_path_owner_approval_required", "test_integrity_guard_triggered", "p2_round_limit_owner_approval_required", "owner_decision_required"})
+_SCALAR_TYPES = (str, int, bool, type(None))
+_UNSAFE_VALUE_PATTERNS = (*UNSAFE_METADATA_VALUE_PATTERNS, *publication.SECRET_OR_DENYLIST_PATTERNS)
 
 
 def resolve_gate_events_endpoint(env: Mapping[str, str] | None = None, *, allow_insecure_localhost: bool = True) -> str | None:
@@ -67,14 +66,35 @@ def compute_gate_request_signature(secret: str, timestamp_seconds: int, method: 
 def find_forbidden_content_key(value: Any, *, max_depth: int = 16, _path: str = "", _depth: int = 0) -> str | None:
     if _depth > max_depth:
         return _path or "[max_depth_exceeded]"
-    items = enumerate(value) if isinstance(value, list) else (value.items() if isinstance(value, Mapping) else ())
+    is_seq = isinstance(value, (list, tuple))
+    items = enumerate(value) if is_seq else (value.items() if isinstance(value, Mapping) else ())
     for key, nested in items:
-        nxt = f"{_path}[{key}]" if isinstance(value, list) else (f"{_path}.{key}" if _path else str(key))
+        nxt = f"{_path}[{key}]" if is_seq else (f"{_path}.{key}" if _path else str(key))
         if isinstance(value, Mapping) and str(key).lower() in FORBIDDEN_CONTENT_KEYS:
             return nxt
         if (hit := find_forbidden_content_key(nested, max_depth=max_depth, _path=nxt, _depth=_depth + 1)) is not None:
             return hit
     return None
+
+def _is_safe_scalar(val: Any) -> bool:
+    return isinstance(val, _SCALAR_TYPES) and (not isinstance(val, str) or not any(p.search(val) for p in _UNSAFE_VALUE_PATTERNS))
+
+def _validate_wire_metadata_payload(parsed: Any) -> None:
+    if not isinstance(parsed, dict) or parsed.get("schema_version") != GATE_EVENT_SCHEMA_VERSION or find_forbidden_content_key(parsed) is not None:
+        raise ValueError("invalid or forbidden gate event payload")
+    if parsed.get("event_kind") == "pr_lifecycle":
+        if not set(parsed).issubset(PR_LIFECYCLE_ALLOWED_KEYS) or not all(_is_safe_scalar(v) for v in parsed.values()):
+            raise ValueError("unexpected or unsafe pr_lifecycle field")
+        return
+    if not set(parsed).issubset(GATE_EVENT_ALLOWED_KEYS) or parsed.get("last_error") is not None:
+        raise ValueError("unexpected gate event field")
+    lanes, usage = parsed.get("lane_summaries", []), parsed.get("usage_telemetry", {})
+    if not isinstance(lanes, list) or len(lanes) > 32 or not all(isinstance(i, dict) and set(i).issubset(LANE_SUMMARY_ALLOWED_KEYS) and all(_is_safe_scalar(v) for v in i.values()) for i in lanes):
+        raise ValueError("invalid lane_summaries metadata")
+    if not isinstance(usage, dict) or not set(usage).issubset(USAGE_TELEMETRY_ALLOWED_KEYS) or not all(_is_safe_scalar(v) for v in usage.values()):
+        raise ValueError("invalid usage_telemetry metadata")
+    if not all(_is_safe_scalar(v) for k, v in parsed.items() if k not in {"lane_summaries", "usage_telemetry"}):
+        raise ValueError("unsafe gate event field")
 
 def _pos_int(val: Any, name: str, max_val: int = JS_MAX_SAFE_INT) -> int:
     if type(val) is not int or val <= 0 or val > max_val: raise ValueError(f"{name} must be a positive integer")  # noqa: E701
@@ -106,39 +126,34 @@ def map_verdict_to_gate_state(state: str, reasons: Sequence[str] = ()) -> str:
     return "needs_fix" if norm_state in {"failure", "error"} else "waiting"
 
 def sanitize_lane_summary(entry: Mapping[str, Any]) -> dict[str, Any] | None:
-    if not isinstance(entry, Mapping):
-        return None
-    try:
-        lane_id = _single_line(entry.get("lane_id"), "lane_id", 64)
-    except ValueError:
-        return None
-    if (status := str(entry.get("status") or "").strip().lower()) not in GATE_LANE_STATUSES:
-        return None
+    if not isinstance(entry, Mapping): return None  # noqa: E701
+    try: lane_id = _single_line(entry.get("lane_id"), "lane_id", 64)  # noqa: E701
+    except ValueError: return None  # noqa: E701
+    if (status := str(entry.get("status") or "").strip().lower()) not in GATE_LANE_STATUSES: return None  # noqa: E701
     out: dict[str, Any] = {"lane_id": lane_id, "status": status}
     for name, fn in (("display_name", lambda v: _single_line(v, "display_name", 80)), ("updated_at", _iso_dt)):
         if entry.get(name) is not None:
-            with suppress(ValueError):
-                out[name] = fn(entry[name])
-    if (fresh := str(entry.get("freshness") or "").strip().lower()) in GATE_LANE_FRESHNESS_STATES:
-        out["freshness"] = fresh
-    if isinstance(sha := entry.get("head_sha"), str) and _SHA_RE.fullmatch(sha.strip()):
-        out["head_sha"] = sha.strip().lower()
+            with suppress(ValueError): out[name] = fn(entry[name])  # noqa: E701
+    if (fresh := str(entry.get("freshness") or "").strip().lower()) in GATE_LANE_FRESHNESS_STATES: out["freshness"] = fresh  # noqa: E701
+    if isinstance(sha := entry.get("head_sha"), str) and _SHA_RE.fullmatch(sha.strip()): out["head_sha"] = sha.strip().lower()  # noqa: E701
     for key in ("findings_count", "p0_count", "p1_count", "p2_count", "p3_count"):
-        if type(val := entry.get(key)) is int and 0 <= val <= PG_INT4_MAX:
-            out[key] = val
-    if safe_url := _https_url(entry.get("check_url"), 512):
-        out["check_url"] = safe_url
+        if type(val := entry.get(key)) is int and 0 <= val <= PG_INT4_MAX: out[key] = val  # noqa: E701
+    if safe_url := _https_url(entry.get("check_url"), 512): out["check_url"] = safe_url  # noqa: E701
     return {k: v for k, v in out.items() if k in LANE_SUMMARY_ALLOWED_KEYS}
 
-def build_lane_summaries_from_verdicts(exact_verdicts: Mapping[str, str], labels: Sequence[str], head_sha: str, normalize_lane: Callable[[str], str]) -> list[dict[str, Any]]:
-    lanes = [{"lane_id": lane, "status": st, "freshness": "fresh", "head_sha": head_sha} for lane, st in sorted(exact_verdicts.items())]
+def build_lane_summaries_from_verdicts(
+    exact_verdicts: Mapping[str, str], labels: Sequence[str], head_sha: str,
+    normalize_lane: Callable[[str], str], *, is_excluded: Callable[[str], bool] | None = None,
+) -> list[dict[str, Any]]:
+    excl = is_excluded or (lambda _lane: False)
+    lanes = [{"lane_id": lane, "status": "excluded" if excl(lane) else st, "freshness": "fresh", "head_sha": head_sha} for lane, st in sorted(exact_verdicts.items())]
     seen = set(exact_verdicts)
     for label in sorted(labels):
         if label.startswith("needs-") and label.endswith(("-audit", "-review")):
             stem = label[len("needs-") : -len("-audit" if label.endswith("-audit") else "-review")]
             if (lane := normalize_lane(stem)) and lane not in seen:
                 seen.add(lane)
-                lanes.append({"lane_id": lane, "status": "pending", "freshness": "missing", "head_sha": head_sha})
+                lanes.append({"lane_id": lane, "status": "excluded" if excl(lane) else "pending", "freshness": "unknown" if excl(lane) else "missing", "head_sha": head_sha})
     return lanes
 
 def build_gate_evaluation_event(
@@ -166,8 +181,7 @@ def build_gate_evaluation_event(
     raw_idem = json.dumps({"iid": iid, "rid": rid, "pr": pr_num, "sha": sha, "kind": norm_kind, "state": norm_state, "mode": norm_mode, "preset": preset, "pv": pv, "did": res_did, "at": iso_at, "lanes": lanes}, sort_keys=True, separators=(",", ":")).encode("utf-8")
     res_idem = _single_line(idempotency_key, "idempotency_key", 256) if isinstance(idempotency_key, str) and idempotency_key.strip() else f"cg:{hashlib.sha256(raw_idem).hexdigest()[:40]}"
     payload: dict[str, Any] = {"schema_version": GATE_EVENT_SCHEMA_VERSION, "idempotency_key": res_idem, "delivery_id": res_did, "trigger_event_id": res_tid, "evaluation_kind": norm_kind, "installation_id": iid, "repository_id": rid, "pr_number": pr_num, "head_sha": sha, "gate_state": norm_state, "enforcement_mode": norm_mode, "policy_version": pv, "policy_preset": preset, "event_at": iso_at, "lane_summaries": lanes, "check_run_url": check_url, "usage_telemetry": {}, "delivery_status": norm_ds, "retry_count": 0, "last_error": None}
-    if (bad := find_forbidden_content_key(payload)) is not None:
-        raise ValueError(f"forbidden content key: {bad}")
+    _validate_wire_metadata_payload(payload)
     return payload
 
 def build_pr_lifecycle_event(*, installation_id: int, repository_id: int, pr_number: int, pr_state: str, event_at: str | None = None) -> dict[str, Any]:
@@ -204,7 +218,7 @@ class GateEventEmitter:
                 return None
             return cls(endpoint, secret, allow_insecure_localhost=allow_insecure_localhost)
         except ValueError as exc:
-            _LOGGER.warning("Cloud Gate internal events disabled due to invalid configuration (%s)", exc)
+            _LOGGER.warning("Cloud Gate internal events disabled (%s)", exc)
             return None
 
     def _drop(self, msg: str, *args: Any) -> bool:
@@ -213,10 +227,11 @@ class GateEventEmitter:
         return False
     def enqueue(self, payload: Mapping[str, Any]) -> bool:
         try:
-            if not isinstance(payload, Mapping) or payload.get("schema_version") != GATE_EVENT_SCHEMA_VERSION or find_forbidden_content_key(payload) is not None:
-                raise ValueError("invalid or forbidden gate event payload")
+            if not isinstance(payload, Mapping):
+                raise ValueError("payload must be a mapping")
             body = json.dumps(dict(payload), sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
             if len(body) > GATE_EVENT_MAX_BYTES: raise ValueError("payload exceeds GATE_EVENT_MAX_BYTES")  # noqa: E701
+            _validate_wire_metadata_payload(json.loads(body.decode("utf-8")))
         except Exception as exc:
             return self._drop("Cloud Gate event payload rejected (%s)", type(exc).__name__)
         with self._cond:
@@ -231,16 +246,11 @@ class GateEventEmitter:
                 self._thread.start()
             self._cond.notify()
             return True
-
     def _emit(self, builder: Callable[..., dict[str, Any]], label: str, **kwargs: Any) -> bool:
-        try:
-            return self.enqueue(builder(**kwargs))
-        except Exception as exc:
-            return self._drop("Cloud Gate %s event skipped (%s)", label, type(exc).__name__)
-    def emit_gate_evaluation(self, **kwargs: Any) -> bool:
-        return self._emit(build_gate_evaluation_event, "evaluation", **kwargs)
-    def emit_pr_lifecycle(self, **kwargs: Any) -> bool:
-        return self._emit(build_pr_lifecycle_event, "PR lifecycle", **kwargs)
+        try: return self.enqueue(builder(**kwargs))  # noqa: E701
+        except Exception as exc: return self._drop("Cloud Gate %s event skipped (%s)", label, type(exc).__name__)  # noqa: E701
+    def emit_gate_evaluation(self, **kwargs: Any) -> bool: return self._emit(build_gate_evaluation_event, "evaluation", **kwargs)  # noqa: E701
+    def emit_pr_lifecycle(self, **kwargs: Any) -> bool: return self._emit(build_pr_lifecycle_event, "PR lifecycle", **kwargs)  # noqa: E701
     def _post(self, body: bytes) -> bool:
         try:
             ts = int(self._clock())
@@ -257,8 +267,7 @@ class GateEventEmitter:
                     return False
                 return True
         except urlerror.HTTPError as exc:
-            with suppress(Exception):
-                exc.close()
+            with suppress(Exception): exc.close()  # noqa: E701
             _LOGGER.warning("Cloud Gate event upload failed with HTTP %s", exc.code)
         except Exception as exc:
             _LOGGER.warning("Cloud Gate event upload failed (%s)", type(exc).__name__)
@@ -266,27 +275,21 @@ class GateEventEmitter:
     def _run(self) -> None:
         while True:
             with self._cond:
-                while not self._queue and not self._closed:
-                    self._cond.wait()
-                if not self._queue and self._closed:
-                    return
-                body = self._queue.popleft()
-                self._in_flight += 1
-            try:
-                ok = self._post(body)
+                while not self._queue and not self._closed: self._cond.wait()  # noqa: E701
+                if not self._queue and self._closed: return  # noqa: E701
+                body, self._in_flight = self._queue.popleft(), self._in_flight + 1
+            try: ok = self._post(body)  # noqa: E701
             except Exception as exc:
                 _LOGGER.warning("Cloud Gate event worker error (%s)", type(exc).__name__)
                 ok = False
             with self._cond:
                 self._sent, self._failed, self._in_flight = self._sent + int(ok), self._failed + int(not ok), self._in_flight - 1
-                if not self._queue and self._in_flight == 0:
-                    self._cond.notify_all()
+                if not self._queue and self._in_flight == 0: self._cond.notify_all()  # noqa: E701
     def flush(self, timeout: float = 5.0) -> bool:
         deadline = time.monotonic() + max(0.0, float(timeout))
         with self._cond:
             while self._queue or self._in_flight > 0:
-                if (remaining := deadline - time.monotonic()) <= 0:
-                    return False
+                if (remaining := deadline - time.monotonic()) <= 0: return False  # noqa: E701
                 self._cond.wait(timeout=remaining)
             return True
     def close(self, timeout: float = 5.0) -> bool:
@@ -294,8 +297,7 @@ class GateEventEmitter:
             self._closed = True
             self._cond.notify_all()
             thread = self._thread
-        if thread is not None:
-            thread.join(timeout=max(0.0, float(timeout)))
+        if thread is not None: thread.join(timeout=max(0.0, float(timeout)))  # noqa: E701
         return thread is None or not thread.is_alive()
     def stats(self) -> dict[str, int]:
         with self._cond:
