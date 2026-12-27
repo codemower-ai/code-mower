@@ -67,15 +67,20 @@ flowchart LR
   Fleet -->|/livez & /readyz| Gate
   Dev --> Local["Local Board, Calibration & Reports"]
   Local -->|Explicit opt-in upload| Cloud["CodeMower.com Metadata"]
+  Gate -->|Opt-in metadata-only /api/ingest| Cloud
 ```
 
-In `v3.4.x`, repositories need only `.code-mower/policy.yml` (and optional
+In `v3.5.x`, repositories need only `.code-mower/policy.yml` (and optional
 `docs/SECURITY.md`) — zero copied GitHub Actions audit workflows. The Hosted
 Cloud Gate reads policy from the default branch with versioned SQLite caching,
 filters verified self-echo webhooks (`#1572`), collapses concurrent CI bursts
-with bounded trailing-edge commit-SHA debouncing (`github_app/debounce.py`),
-dispatches independent peer lanes to the self-hosted worker pool (strictly
-excluding the PR's builder vendor), and publishes the authoritative
+with hardened bounded trailing-edge commit-SHA debouncing
+(`github_app/debounce.py`), evaluates owner/waiver decisions via
+`github_app/gate_decisions.py`, dispatches independent peer lanes to the
+self-hosted worker pool (strictly excluding the PR's builder vendor, with
+persistent `~/.local/state/code-mower/worker-state.json` identity), optionally
+emits fail-open metadata-only `reviewer_run` telemetry via
+`github_app/cloud_telemetry.py`, and publishes the authoritative
 `code-mower/gate` commit status on the exact head SHA.
 
 ## Package Layout
@@ -84,17 +89,20 @@ excluding the PR's builder vendor), and publishes the authoritative
 src/code_mower/
   cli.py                         top-level 12-command core CLI (lazy subcommand dispatch, 16ms import)
   onboarding_v2.py, policy_spec.py  zero-workflow init & .code-mower/policy.yml schema
-  preflight.py                   local advisory cross-vendor preflight (180s / 900s)
+  preflight.py                   local advisory cross-vendor preflight (180s / 900s, read-only stale-base warning)
+  decisions.py                   turnkey code-mower decide owner decision & waiver comment helper
   github_app/                    Hosted Cloud Gate (webhook, debounce, models, reconciler,
-                                 steward, coordination, worker_api, client, state_store)
-  worker.py, worker_service.py   self-hosted audit worker daemon, LaunchAgent &
-                                 macOS gui/<uid> SSH smoke probing
+                                 gate_decisions, cloud_telemetry, steward, coordination,
+                                 worker_api, client, state_store)
+  worker.py, worker_service.py   self-hosted audit worker daemon (worker-state.json identity),
+                                 LaunchAgent & macOS gui/<uid> SSH smoke probing
   worker_drain.py, worker_upgrade.py  durable drain/resume & rolling worker updates
   doctor.py, doctor_fleet.py     local & fleet consistency checks (compact table, --worker-host)
   fleet_health_checks.py         Cloud Gate & worker health verification helpers
+  fleet_thin_upgrade.py          extracted fleet thin-repo upgrade helpers
   fleet_web_metadata.py          web release-facts drift verification
   upgrade.py, upgrade_fleet.py   repo migration & unified fleet upgrade orchestration
-  self_update.py                 pipx/uv self-update with PEP 691 propagation retry
+  self_update.py                 pipx/uv self-update with PEP 691 propagation retry & UV_NO_CACHE refresh
   effort_tier.py, threat_model.py  path-scoped effort routing & docs/SECURITY.md injection
   p2_cap.py, p2_graduation.py, p2_gate_bridge.py  preset-aware P2 convergence & issue logging
   provider_runners/, *_audit_pr.py  isolated checkouts & Codex/Claude/Antigravity/Devin adapters
@@ -169,11 +177,13 @@ Local runners hold source, diffs, credentials, worktrees, prompts, raw provider
 output, and private context. The Board reads redacted local/GitHub metadata and
 serves on loopback. It does not upload data.
 
-Cloud export is a separate explicit operation. Default uploads exclude source,
-raw diffs, raw model transcripts, raw stdout/stderr, auth output, issue body
-text, credentials, and private context. Provider verdict artifacts and cloud
-events pass Code Mower-owned schema and privacy validation before posting or
-upload. See [Cloud Data Contract](cloud-data-contract.md).
+Cloud export is a separate explicit operation, while optional Cloud Gate
+`reviewer_run` telemetry (`github_app/cloud_telemetry.py`) is opt-in and
+fail-open. Default uploads exclude source, raw diffs, raw model transcripts,
+raw stdout/stderr, auth output, issue body text, credentials, and private
+context. Provider verdict artifacts and cloud events pass Code Mower-owned
+schema and privacy validation before posting or upload. See
+[Cloud Data Contract](cloud-data-contract.md).
 
 ## First-Run Flow
 
