@@ -276,6 +276,7 @@ class QueuedTaskDispatcher:
         on_result: Callable[[ReconciliationTask, Any], None] | None = None,
         on_error: Callable[[ReconciliationTask, Exception], None] | None = None,
         forget_delivery: Callable[[str], None] | None = None,
+        ack_delivery: Callable[[str], None] | None = None,
         is_result_incomplete: Callable[[Any], bool] | None = None,
     ) -> None:
         if type(max_queue_size) is not int or max_queue_size < 1:
@@ -285,7 +286,7 @@ class QueuedTaskDispatcher:
         self._handler, self._max_queue_size = handler, max_queue_size
         self._inline_sources = frozenset(str(s).strip() for s in inline_sources if str(s).strip())
         self._on_result, self._on_error = on_result, on_error
-        self._forget_delivery, self._is_result_incomplete = forget_delivery, is_result_incomplete
+        self._forget_delivery, self._ack_delivery, self._is_result_incomplete = forget_delivery, ack_delivery, is_result_incomplete
         self._cond = threading.Condition()
         self._pending: OrderedDict[tuple[str, int | None, str], ReconciliationTask] = OrderedDict()
         self._pending_deliveries: dict[tuple[str, int | None, str], set[str]] = {}
@@ -311,6 +312,15 @@ class QueuedTaskDispatcher:
         for did in delivery_ids:
             try:
                 self._forget_delivery(did)
+            except Exception:
+                pass
+
+    def _ack_deliveries(self, delivery_ids: Iterable[str]) -> None:
+        if self._ack_delivery is None:
+            return
+        for did in delivery_ids:
+            try:
+                self._ack_delivery(did)
             except Exception:
                 pass
 
@@ -405,6 +415,8 @@ class QueuedTaskDispatcher:
                         incomplete = True
                 if incomplete:
                     self._forget_deliveries(deliveries)
+                else:
+                    self._ack_deliveries(deliveries)
                 if self._on_result is not None:
                     try:
                         self._on_result(task, result)

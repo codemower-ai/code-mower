@@ -2009,8 +2009,6 @@ def _build_reconciler_from_args(
         def _on_res(task: ReconciliationTask, result: Any) -> None:
             if _is_queued_result_incomplete(result):
                 reconciler.invalidate_poll_freshness(task.repo, task.pr_number)
-            else:
-                reconciler.clear_coalesced_deliveries(task.delivery_id)
             _log_webhook_task_results(task, result)
 
         def _on_err(task: ReconciliationTask, exc: Exception) -> None:
@@ -2023,6 +2021,7 @@ def _build_reconciler_from_args(
             on_result=_on_res,
             on_error=_on_err,
             forget_delivery=reconciler.forget_delivery,
+            ack_delivery=reconciler.clear_coalesced_deliveries,
             is_result_incomplete=_is_queued_result_incomplete,
         )
     return reconciler

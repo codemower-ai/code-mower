@@ -98,7 +98,7 @@ class CommitShaWebhookDebouncer:
         self._can_buffer, self._clock, self._timer_factory, self._cond = can_buffer, clock or time.monotonic, timer_factory or _default_timer_factory, threading.Condition()
         self._pending: dict[tuple[str, str], _PendingEntry] = {}
         self._inflight: OrderedDict[str, tuple[str, ...]] = OrderedDict()
-        self._next_gen, self._inflight_dispatches, self._closed = 0, 0, False
+        self._next_gen, self._inflight_dispatches, self._reserved_retry_slots, self._closed = 0, 0, 0, False
         self._counts = {"debounced_events": 0, "coalesced_events": 0, "flushed_batches": 0, "overflow_flushes": 0, "dispatch_failures": 0}
 
     @property
@@ -125,8 +125,10 @@ class CommitShaWebhookDebouncer:
         if delivery_id:
             with self._cond:
                 self._inflight.pop(delivery_id, None)
-    def _dec_inflight(self) -> None:
+    def _finish_inflight(self, *, release_reserved: int = 0) -> None:
         with self._cond:
+            if release_reserved > 0:
+                self._reserved_retry_slots = max(0, self._reserved_retry_slots - release_reserved)
             self._inflight_dispatches = max(0, self._inflight_dispatches - 1)
             self._cond.notify_all()
     def _fail_entry(self, task: ReconciliationTask, delivery_ids: tuple[str, ...], exc: BaseException) -> None:
@@ -173,31 +175,67 @@ class CommitShaWebhookDebouncer:
         except Exception:
             self._pending.pop(key, None)
             return False
+    def _requeue_rejected_locked(
+        self,
+        key: tuple[str, str],
+        task: ReconciliationTask,
+        dids: tuple[str, ...],
+        retries: int,
+        had_term: bool,
+    ) -> bool:
+        if self._closed:
+            return False
+        if (existing := self._pending.get(key)) is not None:
+            merged_dids = list(dict.fromkeys((*dids, *existing.delivery_ids)))
+            if len(merged_dids) > MAX_DELIVERIES_PER_KEY:
+                return False
+            existing.delivery_ids = merged_dids
+            existing.retries = max(existing.retries, retries + 1)
+            if had_term and not existing.has_terminal_or_rerun:
+                existing.task, existing.has_terminal_or_rerun = task, True
+            return True
+        if len(self._pending) + self._reserved_retry_slots >= self._max_pending_keys:
+            return False
+        retry_entry = _PendingEntry(task, float(self._clock()), 0, list(dids), had_term, retries=retries + 1)
+        self._pending[key] = retry_entry
+        return self._schedule_locked(key, retry_entry, min(1.0, self.debounce_seconds))
+
+    def _dispatch_popped_entries(
+        self,
+        items: list[tuple[tuple[str, str], _PendingEntry]],
+        reserved_flags: list[bool],
+    ) -> None:
+        remaining = sum(1 for flag in reserved_flags if flag)
+        try:
+            for (key, entry), can_reject in zip(items, reserved_flags, strict=True):
+                task, dids = entry.task, tuple(entry.delivery_ids)
+                receipt = self._dispatch_entry(task, dids, raise_on_error=False, allow_reject=can_reject)
+                if receipt is not None and not receipt.accepted:
+                    with self._cond:
+                        if can_reject:
+                            self._reserved_retry_slots = max(0, self._reserved_retry_slots - 1)
+                            remaining -= 1
+                        requeued = self._requeue_rejected_locked(key, task, dids, entry.retries, entry.has_terminal_or_rerun)
+                    if not requeued:
+                        self._fail_entry(task, dids, TaskDispatchError(f"debounced task rejected (task_id={task.task_id})"))
+                elif can_reject:
+                    with self._cond:
+                        self._reserved_retry_slots = max(0, self._reserved_retry_slots - 1)
+                        remaining -= 1
+        finally:
+            self._finish_inflight(release_reserved=remaining)
+
     def _on_timer(self, key: tuple[str, str], generation: int) -> None:
         with self._cond:
             entry = self._pending.get(key)
             if entry is None or entry.generation != generation:
                 return
             self._pending.pop(key, None)
+            allow_reject = (not self._closed) and entry.retries < _MAX_BACKPRESSURE_RETRIES
+            if allow_reject:
+                self._reserved_retry_slots += 1
             self._inflight_dispatches += 1
-            task, dids, retries, had_term = entry.task, tuple(entry.delivery_ids), entry.retries, entry.has_terminal_or_rerun
-        try:
-            receipt = self._dispatch_entry(task, dids, raise_on_error=False, allow_reject=retries < _MAX_BACKPRESSURE_RETRIES)
-            if receipt is not None and not receipt.accepted:
-                with self._cond:
-                    if not self._closed:
-                        if (existing := self._pending.get(key)) is not None:
-                            existing.delivery_ids = list(dict.fromkeys((*dids, *existing.delivery_ids)))
-                            if had_term and not existing.has_terminal_or_rerun:
-                                existing.task, existing.has_terminal_or_rerun = task, True
-                            return
-                        retry_entry = _PendingEntry(task, float(self._clock()), 0, list(dids), had_term, retries=retries + 1)
-                        if self._schedule_locked(key, retry_entry, min(1.0, self.debounce_seconds)):
-                            self._pending[key] = retry_entry
-                            return
-                self._fail_entry(task, dids, TaskDispatchError(f"debounced task rejected (task_id={task.task_id})"))
-        finally:
-            self._dec_inflight()
+        self._dispatch_popped_entries([(key, entry)], [allow_reject])
     def submit(self, task: ReconciliationTask, *, event_name: str) -> DebounceSubmitResult:
         norm_event = str(event_name or "").strip().lower()
         single = (task.delivery_id,) if task.delivery_id else ()
@@ -211,8 +249,10 @@ class CommitShaWebhookDebouncer:
         old_timer, flush_pair, coalesced = None, None, 1
         with self._cond:
             entry = self._pending.get(key)
-            at_cap = entry is None and (len(self._pending) >= self._max_pending_keys or (self._can_buffer is not None and not self._can_buffer(len(self._pending))))
-            if self._closed or at_cap:
+            active_slots = len(self._pending) + self._reserved_retry_slots
+            retrying = entry is not None and entry.retries > 0
+            at_cap = entry is None and (active_slots >= self._max_pending_keys or (self._can_buffer is not None and not self._can_buffer(active_slots)))
+            if self._closed or at_cap or retrying:
                 if not self._closed:
                     self._counts["overflow_flushes"] += 1
                 flush_pair = (task, single)
@@ -242,32 +282,35 @@ class CommitShaWebhookDebouncer:
         try:
             receipt = self._dispatch_entry(flush_pair[0], flush_pair[1], raise_on_error=True)
         finally:
-            self._dec_inflight()
+            self._finish_inflight()
         return DebounceSubmitResult(False, receipt, max(1, len(flush_pair[1])))
     def _pop_and_flush(self, match: Callable[[tuple[str, str]], bool], *, flush: bool = True, mark_closed: bool = False, timeout: float = 5.0) -> int:
         with self._cond:
             if mark_closed:
                 self._closed = True
-            entries = [self._pending.pop(k) for k in list(self._pending) if match(k)]
-            if flush and entries:
+            items = [
+                (k, self._pending.pop(k))
+                for k in list(self._pending)
+                if match(k) and (mark_closed or not flush or self._pending[k].retries == 0)
+            ]
+            can_retry = flush and not mark_closed and not self._closed
+            reserved_flags = [can_retry and entry.retries < _MAX_BACKPRESSURE_RETRIES for _, entry in items]
+            if flush and items:
+                self._reserved_retry_slots += sum(1 for flag in reserved_flags if flag)
                 self._inflight_dispatches += 1
-        for entry in entries:
+        for _, entry in items:
             _cancel(entry.timer)
         if not flush:
-            for entry in entries:
+            for _, entry in items:
                 self._forget_all(tuple(entry.delivery_ids))
-        elif entries:
-            try:
-                for entry in entries:
-                    self._dispatch_entry(entry.task, tuple(entry.delivery_ids), raise_on_error=False)
-            finally:
-                self._dec_inflight()
+        elif items:
+            self._dispatch_popped_entries(items, reserved_flags)
         if mark_closed and flush:
             deadline = time.monotonic() + max(0.0, float(timeout))
             with self._cond:
                 while self._inflight_dispatches > 0 and (rem := deadline - time.monotonic()) > 0.0:
                     self._cond.wait(timeout=rem)
-        return len(entries)
+        return len(items)
     def flush_key(self, repo: str, head_sha: str | None) -> bool:
         target = (str(repo or "").strip().lower(), str(head_sha or "").strip().lower())
         return bool(head_sha and self._pop_and_flush(lambda k: k == target))
