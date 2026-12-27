@@ -541,6 +541,17 @@ def _provider_catalog_state_key(
     return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+_REJECTED_RESPONSE_KEYS = frozenset({
+    "error", "errors", "rejected", "rejected_count", "rejected_events",
+    "failed", "failed_count", "failed_events", "dropped", "dropped_count", "skipped", "skipped_count",
+})
+_ACCEPTED_COUNT_KEYS = frozenset({
+    "accepted", "accepted_count", "ingested", "ingested_count",
+    "inserted", "inserted_count", "stored", "stored_count", "event_count",
+})
+_DUPLICATE_COUNT_KEYS = frozenset({"duplicate", "duplicates", "duplicate_count", "deduplicated"})
+
+
 def _upload_accepted(upload_result: Mapping[str, Any], *, sent_event_count: int) -> bool:
     status, response = upload_result.get("status"), upload_result.get("response")
     if not (isinstance(status, int) and not isinstance(status, bool) and 200 <= status < 300):
@@ -551,24 +562,23 @@ def _upload_accepted(upload_result: Mapping[str, Any], *, sent_event_count: int)
         return False
     if str(response.get("status") or "").strip().lower() in {"error", "failed", "rejected", "partial"}:
         return False
-    if any(
-        isinstance(k, str) and any(t in k.lower() for t in ("error", "reject", "fail", "skip", "drop"))
-        and v not in (None, False, 0, "", [], {})
-        for k, v in response.items()
-    ):
+    if any(response.get(k) not in (None, False, 0, "", [], {}) for k in _REJECTED_RESPONSE_KEYS):
         return False
-    counts = [
-        v for k, v in response.items()
-        if k in {"accepted", "accepted_count", "ingested", "ingested_count", "inserted", "inserted_count"}
-        and isinstance(v, int) and not isinstance(v, bool)
-    ]
-    dups = [
-        v for k, v in response.items()
-        if k in {"duplicate", "duplicates", "duplicate_count", "deduplicated"}
-        and isinstance(v, int) and not isinstance(v, bool)
-    ]
-    if any(n < 0 for n in (*counts, *dups)):
-        return False
+    counts: list[int] = []
+    dups: list[int] = []
+    for k, v in response.items():
+        if k in _ACCEPTED_COUNT_KEYS:
+            if k == "accepted" and v is True:
+                continue
+            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                return False
+            counts.append(v)
+        elif k in _DUPLICATE_COUNT_KEYS:
+            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                return False
+            dups.append(v)
+    if dups and not counts:
+        return min(dups) >= sent_event_count
     dup_n = min(dups) if dups else 0
     return all(count + dup_n >= sent_event_count for count in counts)
 
@@ -577,6 +587,8 @@ def _provider_catalog_digest(events: list[Mapping[str, Any]]) -> str:
     canonical_items: list[str] = []
     for event in events:
         item = {k: v for k, v in event.items() if k not in {"created_at", "event_id", "source"}}
+        if "repo_slug" in item:
+            item["repo_slug"] = str(item.get("repo_slug") or "").strip().lower()
         if isinstance(item.get("tool"), Mapping):
             item["tool"] = {k: v for k, v in item["tool"].items() if k != "source"}
         if isinstance(item.get("dimensions"), Mapping):

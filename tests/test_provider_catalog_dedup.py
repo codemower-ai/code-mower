@@ -124,7 +124,7 @@ class TestProviderCatalogSnapshotDedup(unittest.TestCase):
             self.assertNotIn("user:pass", raw_state)
             self.assertNotIn("owner/repo", raw_state)
 
-            r2 = self._dogfood(repo_dir, state_path, endpoint=endpoint, source="local-repo-sync-dogfood")
+            r2 = self._dogfood(repo_dir, state_path, endpoint=endpoint, repo_slug="Owner/Repo", source="local-repo-sync-dogfood")
             self.assertEqual((r2["provider_catalog_snapshot_throttled"], r2["export"]["event_types"].get("provider_catalog_snapshot", 0), r2["export"]["event_types"].get("dogfood_upload")), (True, 0, 1))
 
             r3 = self._dogfood(repo_dir, state_path, endpoint=endpoint, force_catalog_snapshot=True)
@@ -161,6 +161,12 @@ class TestProviderCatalogSnapshotDedup(unittest.TestCase):
                 {**OK_UPLOAD, "response": {"ok": True, "errors": ["partial failure"]}},
                 {**OK_UPLOAD, "response": {"ok": True, "accepted": 1, "duplicate": 0}},
                 {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "ingested": 1}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": "2"}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted_count": True}},
+                {**OK_UPLOAD, "response": {"ok": True, "ingested": None}},
+                {**OK_UPLOAD, "response": {"ok": True, "duplicate": 1.5}},
+                {**OK_UPLOAD, "response": {"ok": True, "stored": 0}},
+                {**OK_UPLOAD, "response": {"ok": True, "duplicate": 0}},
             ):
                 with mock.patch.object(cloud_operations, "post_upload_payload", return_value=rejected):
                     self._dogfood(repo_dir, state_path, yes=True)
