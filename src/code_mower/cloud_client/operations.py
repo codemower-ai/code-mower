@@ -547,18 +547,16 @@ _REJECTED_RESPONSE_KEYS = frozenset({
 })
 _ACCEPTED_COUNT_KEYS = frozenset({
     "accepted", "accepted_count", "ingested", "ingested_count",
-    "inserted", "inserted_count", "stored", "stored_count", "event_count",
+    "inserted", "inserted_count", "stored", "stored_count",
 })
 _DUPLICATE_COUNT_KEYS = frozenset({"duplicate", "duplicates", "duplicate_count", "deduplicated"})
 
 
 def _upload_accepted(upload_result: Mapping[str, Any], *, sent_event_count: int) -> bool:
     status, response = upload_result.get("status"), upload_result.get("response")
-    if not (isinstance(status, int) and not isinstance(status, bool) and 200 <= status < 300):
+    if sent_event_count <= 0 or type(status) is not int or not (200 <= status < 300) or not isinstance(response, dict):
         return False
-    if not isinstance(response, Mapping) or response.get("ok") is not True:
-        return False
-    if response.get("accepted") is False or response.get("partial") is True:
+    if response.get("ok") is not True or response.get("partial") is True:
         return False
     if str(response.get("status") or "").strip().lower() in {"error", "failed", "rejected", "partial"}:
         return False
@@ -568,19 +566,16 @@ def _upload_accepted(upload_result: Mapping[str, Any], *, sent_event_count: int)
     dups: list[int] = []
     for k, v in response.items():
         if k in _ACCEPTED_COUNT_KEYS:
-            if k == "accepted" and v is True:
-                continue
-            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            if type(v) is not int or v < 0:
                 return False
             counts.append(v)
         elif k in _DUPLICATE_COUNT_KEYS:
-            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            if type(v) is not int or v < 0:
                 return False
             dups.append(v)
-    if dups and not counts:
-        return min(dups) >= sent_event_count
-    dup_n = min(dups) if dups else 0
-    return all(count + dup_n >= sent_event_count for count in counts)
+    if (not counts and not dups) or len(set(counts)) > 1 or len(set(dups)) > 1:
+        return False
+    return (counts[0] if counts else 0) + (dups[0] if dups else 0) == sent_event_count
 
 
 def _provider_catalog_digest(events: list[Mapping[str, Any]]) -> str:
@@ -745,6 +740,17 @@ def dogfood_upload(
     ):
         provider_catalog_events = []
         catalog_throttled = True
+    explicit_event_ids = {
+        str(e.get("event_id") or "").strip() for e in (*spend_events, *events)
+        if isinstance(e, Mapping) and str(e.get("event_id") or "").strip()
+    }
+    had_explicit_collision = False
+    if explicit_event_ids and provider_catalog_events:
+        filtered_catalog = [
+            e for e in provider_catalog_events if str(e.get("event_id") or "").strip() not in explicit_event_ids
+        ]
+        had_explicit_collision = len(filtered_catalog) < len(provider_catalog_events)
+        provider_catalog_events = filtered_catalog
     all_events = [
         build_dogfood_event(
             repo_path=repo_path,
@@ -805,10 +811,10 @@ def dogfood_upload(
         payload=payload, endpoint=resolved_endpoint, token=token, timeout=timeout,
     )
     posted_ids = {
-        str(e.get("event_id") or "") for e in payload.get("events", [])
+        str(e.get("event_id") or "").strip() for e in payload.get("events", [])
         if isinstance(e, Mapping) and e.get("event_type") == "provider_catalog_snapshot"
     }
-    expected_ids = {str(e.get("event_id") or "") for e in provider_catalog_events}
+    expected_ids = {str(e.get("event_id") or "").strip() for e in provider_catalog_events}
     same_identity = (
         str(payload.get("repo_slug") or "").strip().lower() == detected_repo_slug.strip().lower()
         and str(payload.get("team_id") or "").strip() == resolved_team_id.strip()
@@ -816,7 +822,8 @@ def dogfood_upload(
     )
     if (
         provider_catalog_events and expected_ids.issubset(posted_ids) and same_identity
-        and not catalog_throttled and _is_positive_ttl(catalog_snapshot_ttl_seconds)
+        and not catalog_throttled and not had_explicit_collision
+        and _is_positive_ttl(catalog_snapshot_ttl_seconds)
         and _upload_accepted(upload_result, sent_event_count=len(payload.get("events", [])))
     ):
         _record_provider_catalog_snapshot(

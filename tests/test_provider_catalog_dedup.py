@@ -20,7 +20,7 @@ from code_mower.cloud_client import (
     repo_sync_upload,
 )
 
-OK_UPLOAD = {"mode": "cloud-upload", "endpoint": "https://codemower.com/api/ingest", "status": 200, "response": {"ok": True}}
+OK_UPLOAD = {"mode": "cloud-upload", "endpoint": "https://codemower.com/api/ingest", "status": 200, "response": {"ok": True, "accepted": 2}}
 
 
 def _init_git_repo(repo_dir: Path) -> None:
@@ -153,8 +153,10 @@ class TestProviderCatalogSnapshotDedup(unittest.TestCase):
             for rejected in (
                 {**OK_UPLOAD, "status": 500},
                 {**OK_UPLOAD, "response": {}},
+                {**OK_UPLOAD, "response": {"ok": True}},
                 {**OK_UPLOAD, "response": {"ok": False}},
                 {**OK_UPLOAD, "response": {"status": "rejected"}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": True}},
                 {**OK_UPLOAD, "response": {"ok": True, "rejected": 1}},
                 {**OK_UPLOAD, "response": {"ok": True, "rejected_count": 1}},
                 {**OK_UPLOAD, "response": {"ok": True, "rejected_events": ["evt-1"]}},
@@ -167,9 +169,20 @@ class TestProviderCatalogSnapshotDedup(unittest.TestCase):
                 {**OK_UPLOAD, "response": {"ok": True, "duplicate": 1.5}},
                 {**OK_UPLOAD, "response": {"ok": True, "stored": 0}},
                 {**OK_UPLOAD, "response": {"ok": True, "duplicate": 0}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 5}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "duplicate": 1}},
             ):
                 with mock.patch.object(cloud_operations, "post_upload_payload", return_value=rejected):
                     self._dogfood(repo_dir, state_path, yes=True)
+            self.assertFalse(state_path.exists())
+
+            # Explicit catalog event with colliding (even whitespace-padded) deterministic ID is kept once.
+            explicit = _fake_catalog_factory(["1.0.0"])(repo_slug="owner/repo", team_id="team-1", install_id="inst-1", source="explicit")[0]
+            explicit["event_id"] = f" {explicit['event_id']} "
+            with mock.patch.object(cloud_operations, "post_upload_payload", return_value=OK_UPLOAD) as post_mock:
+                self._dogfood(repo_dir, state_path, yes=True, events=[explicit])
+                sent_catalog = [e for e in post_mock.call_args.kwargs["payload"]["events"] if e["event_type"] == "provider_catalog_snapshot"]
+                self.assertEqual([e["source"] for e in sent_catalog], ["explicit"])
             self.assertFalse(state_path.exists())
 
             # Complete accounted upload (accepted + duplicate == sent_event_count=2) populates cache.
