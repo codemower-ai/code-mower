@@ -1595,6 +1595,119 @@ class PreflightTests(unittest.TestCase):
             self.assertIn("antigravity shadow lane timed out after 45s", agy_err.exception.message)
             self.assertIn("--timeout", agy_err.exception.message)
 
+    def test_stale_base_warning_is_read_only_non_blocking_and_fail_open(self) -> None:
+        self.assertEqual(preflight.DEFAULT_STALE_BASE_COMMITS, 5)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            pass_runner = mock.Mock(return_value={"verdict": "pass", "findings": []})
+
+            def _advance_main(count: int, start_idx: int) -> None:
+                _git(repo, "checkout", "main")
+                for idx in range(start_idx, start_idx + count):
+                    (repo / f"base_{idx}.txt").write_text(f"base {idx}\n", encoding="utf-8")
+                    _git(repo, "add", f"base_{idx}.txt")
+                    _git(repo, "commit", "-m", f"base commit {idx}")
+                _git(repo, "checkout", "feat/demo")
+
+            # 0 commits behind: no warning.
+            rc0, out0, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "claude", "--json"],
+                runner=pass_runner,
+            )
+            data0 = json.loads(out0)
+            self.assertEqual((rc0, data0["base_behind_commits"], data0["stale_base_warning"]), (0, 0, None))
+            rc0_txt, txt0, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "claude"],
+                runner=pass_runner,
+            )
+            self.assertEqual(rc0_txt, 0)
+            self.assertNotIn("behind main", txt0)
+
+            # 4 commits behind (below default threshold 5): no warning with default, warns with env override.
+            _advance_main(4, 1)
+            rc4, out4, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "claude", "--json"],
+                runner=pass_runner,
+            )
+            data4 = json.loads(out4)
+            self.assertEqual((rc4, data4["base_behind_commits"], data4["stale_base_warning"]), (0, 4, None))
+            rc4_env, out4_env, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "claude", "--json"],
+                runner=pass_runner,
+                env={preflight.STALE_BASE_COMMITS_ENV: "4"},
+            )
+            data4_env = json.loads(out4_env)
+            self.assertEqual((rc4_env, data4_env["base_behind_commits"]), (0, 4))
+            self.assertIn("4 commits behind main (threshold: 4)", data4_env["stale_base_warning"])
+            # Invalid or oversized env threshold falls back cleanly to default (5).
+            for bad_env in ("0", "-2", "abc", "²", "9" * 5000):
+                rc_bad, out_bad, _ = _run_main(
+                    ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "claude", "--json"],
+                    runner=pass_runner,
+                    env={preflight.STALE_BASE_COMMITS_ENV: bad_env},
+                )
+                data_bad = json.loads(out_bad)
+                self.assertEqual((rc_bad, data_bad["base_behind_commits"], data_bad["stale_base_warning"]), (0, 4, None))
+
+            # 5 commits behind: emits non-blocking warning in JSON & text without mutating git or calling fetch/pull/rebase/reset.
+            _advance_main(1, 5)
+            git_calls: list[tuple[tuple[str, ...], dict | None]] = []
+            real_run_git = preflight._run_git
+
+            def spy_git(repo_root: Path, args, **kwargs):
+                git_calls.append((tuple(args), kwargs.get("extra_env")))
+                return real_run_git(repo_root, args, **kwargs)
+
+            with mock.patch.object(preflight, "_run_git", side_effect=spy_git):
+                rc5, out5, _ = _run_main(
+                    ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "claude", "--json"],
+                    runner=pass_runner,
+                )
+                rc5_txt, txt5, _ = _run_main(
+                    ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "claude"],
+                    runner=pass_runner,
+                )
+            data5 = json.loads(out5)
+            self.assertEqual((rc5, rc5_txt, data5["verdict"], data5["base_behind_commits"]), (0, 0, "pass", 5))
+            self.assertIn("5 commits behind main (threshold: 5)", data5["stale_base_warning"])
+            self.assertIn(f"Warning: {data5['stale_base_warning']}", txt5)
+            self.assertFalse(any(args and args[0] in {"fetch", "pull", "rebase", "reset"} for args, _ in git_calls))
+            rev_list_calls = [(args, extra) for args, extra in git_calls if args and args[0] == "rev-list"]
+            self.assertTrue(rev_list_calls)
+            self.assertTrue(all((extra or {}).get("GIT_NO_LAZY_FETCH") == "1" for _, extra in rev_list_calls))
+
+            # Blocked verdict preserves exit 1 while still surfacing stale_base_warning.
+            block_runner = mock.Mock(return_value={"verdict": "blocked", "findings": [{"severity": "P1", "title": "Bug", "file": "app.py", "line": 1}]})
+            rc_blk, out_blk, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "claude", "--json"],
+                runner=block_runner,
+            )
+            data_blk = json.loads(out_blk)
+            self.assertEqual((rc_blk, data_blk["verdict"], data_blk["base_behind_commits"]), (1, "blocked", 5))
+            self.assertIsNotNone(data_blk["stale_base_warning"])
+
+            # Singular grammar when threshold=1 and behind=1.
+            self.assertIn("1 commit behind main (threshold: 1)", preflight._format_stale_base_warning("main", 1, 1) or "")
+
+            # Fail-open when git rev-list fails, raises PreflightError, or returns non-numeric output.
+            for failure_mode in ("nonzero", "error", "garbage"):
+                def fail_rev_list(repo_root: Path, args, _mode=failure_mode, **kwargs):
+                    if args and args[0] == "rev-list":
+                        if _mode == "error":
+                            raise preflight.PreflightError("GIT_ERROR", "rev-list failed")
+                        if _mode == "garbage":
+                            return subprocess.CompletedProcess(["git", *args], 0, "not-a-number\n", "")
+                        return subprocess.CompletedProcess(["git", *args], 128, "", "fatal: bad revision")
+                    return real_run_git(repo_root, args, **kwargs)
+
+                with mock.patch.object(preflight, "_run_git", side_effect=fail_rev_list):
+                    rc_fo, out_fo, _ = _run_main(
+                        ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "claude", "--json"],
+                        runner=pass_runner,
+                    )
+                data_fo = json.loads(out_fo)
+                self.assertEqual((rc_fo, data_fo["base_behind_commits"], data_fo["stale_base_warning"]), (0, None, None))
+
 
 if __name__ == "__main__":
     unittest.main()

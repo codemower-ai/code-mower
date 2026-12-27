@@ -70,3 +70,10 @@ When `codex-audit-blocked` or `claude-audit-blocked` is applied to a `builder:de
 - **Never mutate audit labels** (`*-audit-pass`, `*-audit-blocked`, `*-audit-needs-*`).
 - **Never self-approve**, never use `gh pr merge --admin`, and never bypass branch protection. Wait for `code-mower/gate` (`SUCCESS`) and green required CI checks before merge.
 - **Never open per-agent workflow upgrade PRs**; repo workflows are upgraded centrally via `code-mower upgrade`.
+
+## 6. Shared-Workstation & Worktree Hygiene
+
+- Do your own edits in an isolated worktree on a `devin/<topic>` branch created from a freshly fetched `origin/<default-branch>` (or target base branch for stacked PRs; never a potentially stale local `main`); Devin's `devin/<timestamp>-<slug>` convention fits `devin/<topic>`.
+- Never reset, rebase, check out, prune, remove, or push to another builder's branch or worktree (including temporary audit/preflight worktrees; read-only inspection is fine).
+- On a primary `main` checkout, fast-forward (`git pull --ff-only`) only when it is already on `main` with a clean working tree—if it is on another branch or has uncommitted edits, leave it untouched and note why.
+- Background watchers and scheduled jobs must never mutate a shared checkout (no `checkout`, `reset`, `pull`, or in-place build).

@@ -199,6 +199,17 @@ class CompanionBotsContractTests(unittest.TestCase):
             for pattern in (r"never\s+\*{0,2}self-audit", r"never\s+\*{0,2}mutate\s+audit\s+labels", r"never\s+\*{0,2}self-approve", r"never\s+use\s+`?gh\s+pr\s+merge\s+--admin`?"):
                 self.assertRegex(guide.lower(), re.compile(pattern), f"{vendor} guide missing guardrail {pattern}")
             self.assertIn("no blank line", guide.lower())
+            if vendor == "devin":
+                for hygiene_tok in (
+                    "## 6. Shared-Workstation & Worktree Hygiene",
+                    "`devin/<topic>`",
+                    "`devin/<timestamp>-<slug>`",
+                    "freshly fetched `origin/<default-branch>`",
+                    "Never reset, rebase, check out, prune, remove, or push to another builder's branch or worktree",
+                    "fast-forward (`git pull --ff-only`) only when it is already on `main` with a clean working tree",
+                    "Background watchers and scheduled jobs must never mutate a shared checkout",
+                ):
+                    self.assertIn(hygiene_tok, guide, f"devin playbook missing {hygiene_tok!r}")
 
     def test_attested_publication_comment_and_receipt_roundtrip(self) -> None:
         head_sha, repo_meta = "a" * 40, {"id": 101, "full_name": "owner/repo", "default_branch": "main"}
