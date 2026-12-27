@@ -376,6 +376,9 @@ class FleetHeartbeatTests(unittest.TestCase):
             self.assertFalse(fleet_heartbeat._valid_scope({"skip_worker": "yes"}))
             self.assertFalse(fleet_heartbeat._valid_scope({"worker_failed_checks": "bad"}))
             self.assertFalse(fleet_heartbeat._valid_scope({"worker_failed_checks": {"fleet.worker_online": "pool"}}))
+            self.assertFalse(fleet_heartbeat._valid_scope({"worker_failed_modes": ["bogus"]}))
+            self.assertFalse(fleet_heartbeat._valid_scope({"worker_probe_modes": ["bogus"]}))
+            self.assertFalse(fleet_heartbeat._valid_scope({"worker_failed_checks": {"fleet.worker_online": ["bogus"]}}))
 
     def test_worker_failure_mode_recovery_edge_cases(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -416,13 +419,14 @@ class FleetHeartbeatTests(unittest.TestCase):
             pool_back = run(wh_503, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_PASS, "pool ok", detail={"source": "readyz"}), DoctorCheck("fleet.worker_version", STATUS_PASS, "pool ok", detail={"source": "readyz"})), 2)
             self.assertEqual((cleared_while_503["transition"], cleared_while_503["failing_checks"], pool_back["transition"]), ("changed", ["fleet.cloud_gate.readyz"], "recovered"))
             cov_wh = root / "covered_worker_host.json"
-            run(cov_wh, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_host", STATUS_FAIL, "down", detail={"source": "service_status"}), repos=("owner/repo",)), 0, worker_host="local")
-            run(cov_wh, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.runners", STATUS_FAIL, "down"), repos=("owner/repo", "owner/other")), 1)
+            run(cov_wh, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_host", STATUS_FAIL, "down", detail={"source": "service_status"}), DoctorCheck("fleet.runners", STATUS_FAIL, "down"), repos=("owner/repo",)), 0, worker_host="local")
+            run(cov_wh, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.runners", STATUS_PASS, "ok"), DoctorCheck("fleet.repo.owner/other.pin", STATUS_FAIL, "drift"), repos=("owner/repo", "owner/other")), 1)
             targets_before_direct = fleet_heartbeat.load_heartbeat_state(cov_wh)["targets"]
+            narrow_kept = next(v for v in targets_before_direct.values() if v["scope"]["repos"] == ["owner/repo"])
             broad_pool_only = run(cov_wh, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.runners", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_PASS, "1 worker", detail={"source": "readyz"}), repos=("owner/repo", "owner/other")), 2)
             broad_with_host = run(cov_wh, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.runners", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_PASS, "1 worker", detail={"source": "readyz"}), DoctorCheck("fleet.worker_host", STATUS_PASS, "ok", detail={"source": "service_status"}), repos=("owner/repo", "owner/other")), 3, worker_host="local")
             targets_after_direct = fleet_heartbeat.load_heartbeat_state(cov_wh)["targets"]
-            self.assertEqual((len(targets_before_direct), broad_pool_only["transition"], broad_with_host["transition"], len(targets_after_direct)), (2, "incomplete", "recovered", 1))
+            self.assertEqual((len(targets_before_direct), narrow_kept["failing_checks"], broad_pool_only["transition"], broad_with_host["transition"], len(targets_after_direct)), (2, ["fleet.worker_host"], "incomplete", "recovered", 1))
 
             # 3a. Per-check failure modes stay isolated: pool failure on worker_online + direct failure on worker_version recover independently.
             split_path = root / "split_modes.json"

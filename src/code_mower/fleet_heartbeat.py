@@ -32,7 +32,7 @@ MAX_STATE_BYTES, MAX_COMMENT_BYTES, MAX_COMMENT_CHECKS, MAX_TARGET_SLOTS = 64 * 
 _DEFAULT_LAUNCHD_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 _LAUNCHD_ENV_KEYS = ("CODE_MOWER_STATE_DIR", "CODE_MOWER_CONFIG_DIR", "XDG_CONFIG_HOME", "CODE_MOWER_FLEET_REPOS", "CODE_MOWER_FLEET_WORKER_HOST", "CODE_MOWER_FLEET_RUNNERS_HOST", "CODE_MOWER_CLOUD_GATE_URL", "GH_HOST")
 _ISSUE_NUM_RE, _SAFE_CHECK_ID_RE, _SAFE_LABEL_RE = re.compile(r"^[1-9][0-9]{0,9}\Z"), re.compile(r"[^A-Za-z0-9._:/-]+"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
-_WORKER_DUAL_CHECKS = frozenset({"fleet.worker_online", "fleet.worker_version"})
+_WORKER_DUAL_CHECKS, _WORKER_MODES = frozenset({"fleet.worker_online", "fleet.worker_version"}), frozenset({"direct", "pool"})
 FleetDoctorFn, RunnersSmokeFn, NotifyIssueFn = Callable[..., doctor_fleet.FleetReport | Mapping[str, Any]], Callable[..., Mapping[str, Any]], Callable[..., str | None]
 
 def default_state_path(*, state_file: Path | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> Path:
@@ -158,10 +158,12 @@ def _resolve_worker_host(worker_host: str | None, *, eff_env: Mapping[str, str],
         return doctor_fleet._validate_fleet_host(cfg_wh, "worker_host")
     return None
 def _is_str_list(val: Any) -> bool: return val is None or (isinstance(val, list) and all(isinstance(x, str) for x in val))  # noqa: E701
+def _is_mode_list(val: Any) -> bool:
+    return val is None or (isinstance(val, list) and all(isinstance(x, str) and x in _WORKER_MODES for x in val))
 def _is_mode_map(val: Any) -> bool:
-    return val is None or (isinstance(val, dict) and all(isinstance(k, str) and isinstance(v, list) and all(isinstance(x, str) for x in v) for k, v in val.items()))
+    return val is None or (isinstance(val, dict) and all(isinstance(k, str) and isinstance(v, list) and all(isinstance(x, str) and x in _WORKER_MODES for x in v) for k, v in val.items()))
 def _valid_scope(val: Any) -> bool:
-    return val is None or (isinstance(val, dict) and _is_str_list(val.get("repos")) and _is_str_list(val.get("smoke_providers")) and _is_str_list(val.get("worker_probe_modes")) and _is_str_list(val.get("worker_failed_modes")) and _is_mode_map(val.get("worker_failed_checks")) and isinstance(val.get("runners_host", ""), str) and isinstance(val.get("worker_host", ""), str) and isinstance(val.get("cloud_gate_url", ""), str) and isinstance(val.get("gh_host", ""), str) and isinstance(val.get("offline", False), bool) and isinstance(val.get("skip_smoke", False), bool) and isinstance(val.get("skip_worker", False), bool))
+    return val is None or (isinstance(val, dict) and _is_str_list(val.get("repos")) and _is_str_list(val.get("smoke_providers")) and _is_mode_list(val.get("worker_probe_modes")) and _is_mode_list(val.get("worker_failed_modes")) and _is_mode_map(val.get("worker_failed_checks")) and isinstance(val.get("runners_host", ""), str) and isinstance(val.get("worker_host", ""), str) and isinstance(val.get("cloud_gate_url", ""), str) and isinstance(val.get("gh_host", ""), str) and isinstance(val.get("offline", False), bool) and isinstance(val.get("skip_smoke", False), bool) and isinstance(val.get("skip_worker", False), bool))
 def _valid_entry(data: Any) -> bool:
     st_val = data.get("status") if isinstance(data, dict) else None
     return isinstance(data, dict) and isinstance(st_val, str) and st_val in VALID_STATUSES and isinstance(data.get("fingerprint"), str) and bool(data["fingerprint"]) and (data.get("last_notified_at") is None or _parse_utc(data.get("last_notified_at")) is not None) and (data.get("checked_at") is None or _parse_utc(data.get("checked_at")) is not None) and _is_str_list(data.get("failing_checks")) and _is_str_list(data.get("warning_checks")) and _valid_scope(data.get("scope")) and _valid_scope(data.get("verified_scope"))
@@ -536,6 +538,18 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
             entry = {"status": status, "fingerprint": fingerprint, "failing_checks": failing_checks, "warning_checks": warning_checks, "checked_at": now_iso, "last_notified_at": now_iso if should_notify else (prev_state.get("last_notified_at") if prev_state else None), "scope": saved_scope, **({"verified_scope": cur_scope} if status != STATUS_OK else {})}
             prunable_covered = {k for k in covered_keys if k not in active_covered_keys or _entry_required_worker_modes(targets_map[k]) <= set(cur_scope.get("worker_probe_modes") or ())}
             new_targets = {k: v for k, v in targets_map.items() if k not in legacy_same and k not in prunable_covered}
+            for k in active_covered_keys:
+                if k in prunable_covered or k not in new_targets:
+                    continue
+                ce = targets_map[k]
+                csc, cchecks = ce.get("scope"), set(ce.get("failing_checks") or ()) | set(ce.get("warning_checks") or ())
+                rem_f = sorted(c for c in (ce.get("failing_checks") or ()) if _is_unverified(c, cur_scope, csc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed, prev_checks=cchecks))
+                rem_w = sorted(c for c in (ce.get("warning_checks") or ()) if c not in set(rem_f) and _is_unverified(c, cur_scope, csc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed, prev_checks=cchecks))
+                if not rem_f and not rem_w:
+                    new_targets.pop(k, None)
+                    continue
+                rem_wfc = {c: sorted(rem) for c in sorted((set(rem_f) | set(rem_w)) & _WORKER_DUAL_CHECKS) if (rem := _prev_worker_failed_modes(c, csc, prev_checks=cchecks) - _verified_worker_modes(c, cur_scope, csc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed))}
+                new_targets[k] = {**ce, "status": STATUS_FAIL if rem_f else STATUS_WARN, "fingerprint": _fingerprint_for(rem_f, rem_w), "failing_checks": rem_f, "warning_checks": rem_w, "scope": {**(csc if isinstance(csc, Mapping) else {}), "worker_failed_checks": rem_wfc, "worker_failed_modes": sorted({m for ms in rem_wfc.values() for m in ms})}}
             if root_state is not None and "targets" not in root_state and root_state not in src_entries and root_state.get("status") != STATUS_OK:
                 new_targets.setdefault("local::legacy", {k: v for k, v in root_state.items() if k not in {"schema_version", "targets"}})
             new_targets[slot_key] = entry
