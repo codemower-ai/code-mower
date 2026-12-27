@@ -520,7 +520,14 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
         def _has_unprobed_worker_check(ce: Mapping[str, Any]) -> bool:
             csc, cchecks = ce.get("scope"), set(ce.get("failing_checks") or ()) | set(ce.get("warning_checks") or ())
             return any(_is_unprobed_worker(c, csc, cchecks) for c in cchecks)
-        prunable_covered = {k for k in covered_keys if _scope_covers(cur_scope, targets_map[k].get("scope")) and (k not in active_covered_keys or (_entry_required_worker_modes(targets_map[k]) <= set(cur_scope.get("worker_probe_modes") or ()) and not _has_unprobed_worker_check(targets_map[k])))}
+        def _is_fully_observed_partial(ce: Mapping[str, Any]) -> bool:
+            cchecks = set(ce.get("failing_checks") or ()) | set(ce.get("warning_checks") or ())
+            return bool(cchecks) and all(c in cur_fail_set or c in cur_warn_set or c in passed_checks for c in cchecks)
+        prunable_covered = {
+            k for k in covered_keys
+            if (_scope_covers(cur_scope, targets_map[k].get("scope")) and (k not in active_covered_keys or (_entry_required_worker_modes(targets_map[k]) <= set(cur_scope.get("worker_probe_modes") or ()) and not _has_unprobed_worker_check(targets_map[k]))))
+            or (k in active_covered_keys and not _scope_covers(cur_scope, targets_map[k].get("scope")) and _is_fully_observed_partial(targets_map[k]) and not _has_unprobed_worker_check(targets_map[k]))
+        }
         retained_covered = [k for k in active_covered_keys if k not in prunable_covered]
         retained_set = set(retained_covered)
         merged_entries = [targets_map[k] for k in src_keys if k not in retained_set] if src_keys else src_entries
@@ -544,26 +551,20 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
             ce = targets_map[k]
             csc, cchecks = ce.get("scope"), set(ce.get("failing_checks") or ()) | set(ce.get("warning_checks") or ())
             full_cover = _scope_covers(cur_scope, csc)
-            def _is_ret_unv(c: str, _csc: Mapping[str, Any] | None = csc, _cchecks: set[str] = cchecks, _fc: bool = full_cover) -> bool:
-                if _is_unverified(c, cur_scope, _csc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed, prev_checks=_cchecks):
-                    return True
-                return (not _fc) and c != "fleet.worker" and (not c.startswith(("smoke.", "fleet.worker_", "fleet.worker."))) and c not in passed_checks and c not in cur_fail_set and c not in cur_warn_set
-            unv_f = {c for c in (ce.get("failing_checks") or ()) if _is_ret_unv(c)}
-            unv_w = {c for c in (ce.get("warning_checks") or ()) if c not in unv_f and _is_ret_unv(c)}
+            unv_f = {c for c in (ce.get("failing_checks") or ()) if _is_unverified(c, cur_scope, csc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed, prev_checks=cchecks)}
+            unv_w = {c for c in (ce.get("warning_checks") or ()) if c not in unv_f and _is_unverified(c, cur_scope, csc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed, prev_checks=cchecks)}
             ret_unv_fail_set.update(unv_f); ret_unv_warn_set.update(unv_w)  # noqa: E702
-            def _keep_in_retained(c: str, cur_set: set[str], unv_set: set[str], _csc: Mapping[str, Any] | None = csc, _cchecks: set[str] = cchecks) -> bool:
-                if c == "fleet.worker" or c.startswith(("fleet.worker_", "fleet.worker.")):
-                    return c in unv_set and _is_unprobed_worker(c, _csc, _cchecks)
-                return c in unv_set or c in cur_set
-            rem_f = sorted(c for c in cchecks if _keep_in_retained(c, cur_fail_set, unv_f))
-            rem_w = sorted(c for c in cchecks if c not in set(rem_f) and _keep_in_retained(c, cur_warn_set, unv_w))
+            if not full_cover and status != STATUS_OK:
+                continue
+            rem_f = sorted(unv_f | (cchecks & cur_fail_set))
+            rem_w = sorted((unv_w | (cchecks & cur_warn_set)) - set(rem_f))
             if not rem_f and not rem_w:
                 retained_updates[k] = None
             else:
                 rem_wfc = {}
                 for c in sorted((set(rem_f) | set(rem_w)) & _WORKER_DUAL_CHECKS):
-                    probed = _verified_worker_modes(c, cur_scope, csc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed) | (set(worker_failed_checks.get(c) or ()) if not cur_scope.get("skip_worker") else set())
-                    if modes := (_prev_worker_failed_modes(c, csc, prev_checks=cchecks) - probed):
+                    modes = (_prev_worker_failed_modes(c, csc, prev_checks=cchecks) - _verified_worker_modes(c, cur_scope, csc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed)) | set(worker_failed_checks.get(c) or ())
+                    if modes:
                         rem_wfc[c] = sorted(modes)
                 retained_updates[k] = {**ce, "status": STATUS_FAIL if rem_f else STATUS_WARN, "fingerprint": _fingerprint_for(rem_f, rem_w), "failing_checks": rem_f, "warning_checks": rem_w, "scope": {**(csc if isinstance(csc, Mapping) else {}), "worker_failed_checks": rem_wfc, "worker_failed_modes": sorted({m for ms in rem_wfc.values() for m in ms})}}
         unv_fail = sorted(own_unv_fail_set | ret_unv_fail_set)

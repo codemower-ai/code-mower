@@ -19,7 +19,6 @@ CLOUD_ENDPOINT_ENV, CLOUD_TOKEN_ENV = "CODE_MOWER_CLOUD_ENDPOINT", "CODE_MOWER_C
 CLOUD_TEAM_ID_ENV, CLOUD_INSTALL_ID_ENV = "CODE_MOWER_CLOUD_TEAM_ID", "CODE_MOWER_INSTALL_ID"
 DEFAULT_MAX_QUEUE_SIZE, DEFAULT_HTTP_TIMEOUT_SECONDS, MAX_RESPONSE_BYTES = 256, 8.0, 65_536
 _LOCALHOST_HOSTS, _ALLOWED_STATUSES = frozenset({"127.0.0.1", "localhost"}), frozenset({"pass", "blocked", "error"})
-_INGEST_OK_STATUSES = frozenset({"ok", "accepted", "queued", "success", "succeeded", "ingested", "created"})
 _ERROR_CODE_RE, _SAFE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}\Z"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}\Z")
 
 class _NoRedirectHandler(urlrequest.HTTPRedirectHandler):
@@ -97,54 +96,40 @@ def build_reviewer_run_upload_payload(
     }
     return build_event_upload_payload(events=[event], repo_slug=repo_slug, team_id=safe_team, install_id=safe_install)
 
+def _nonneg_int(val: Any) -> int | None:
+    return val if type(val) is int and val >= 0 else None
+
 def _ingest_response_accepted(parsed: Any, *, event_count: int) -> bool:
-    if not isinstance(parsed, dict):
+    if not isinstance(parsed, dict) or parsed.get("ok") is not True:
         return False
-    if "ok" in parsed and parsed["ok"] is not True:
+    if "error" in parsed and parsed["error"] not in (None, ""):
         return False
-    if "success" in parsed and parsed["success"] is not True:
-        return False
-    if "status" in parsed:
-        st = parsed["status"]
-        if not isinstance(st, str) or st.strip().lower() not in _INGEST_OK_STATUSES:
-            return False
-    if "error" in parsed and parsed["error"] not in (None, False, ""):
-        return False
-    if "errors" in parsed and parsed["errors"] not in (None, False, []):
+    if "errors" in parsed and parsed["errors"] not in (None, []):
         return False
     for rej_key in ("rejected", "rejected_count", "failed", "failed_count", "dropped", "dropped_count"):
-        if rej_key in parsed:
-            rval = parsed[rej_key]
-            if not (rval is None or rval is False or (type(rval) is int and rval == 0) or rval == []):
+        if rej_key in parsed and parsed[rej_key] not in (None, []):
+            if _nonneg_int(parsed[rej_key]) != 0:
                 return False
-    dup_count = 0
+    dup_vals: list[int] = []
     for dup_key in ("duplicates", "deduplicated"):
-        if dup_key in parsed:
-            dval = parsed[dup_key]
-            if type(dval) is int and dval >= 0:
-                dup_count = max(dup_count, dval)
-            elif isinstance(dval, list):
-                dup_count = max(dup_count, len(dval))
-            elif dval is not None:
+        if dup_key in parsed and parsed[dup_key] is not None:
+            if (n := _nonneg_int(parsed[dup_key])) is None:
                 return False
-    has_positive_signal = (
-        parsed.get("ok") is True
-        or parsed.get("success") is True
-        or (isinstance(parsed.get("status"), str) and parsed["status"].strip().lower() in _INGEST_OK_STATUSES)
-    )
-    for acc_key in ("accepted", "accepted_count"):
-        if acc_key in parsed:
-            val = parsed[acc_key]
-            if type(val) is int:
-                if val < 0 or (event_count > 0 and val + dup_count < event_count):
-                    return False
-            elif isinstance(val, list):
-                if event_count > 0 and len(val) + dup_count < event_count:
-                    return False
-            else:
+            dup_vals.append(n)
+    if len(set(dup_vals)) > 1:
+        return False
+    dup_count = dup_vals[0] if dup_vals else 0
+    acc_vals: list[int] = []
+    for acc_key in ("accepted", "accepted_count", "stored"):
+        if acc_key in parsed and parsed[acc_key] is not None:
+            if (n := _nonneg_int(parsed[acc_key])) is None:
                 return False
-            has_positive_signal = True
-    return has_positive_signal
+            acc_vals.append(n)
+    if len(set(acc_vals)) > 1:
+        return False
+    if event_count > 0:
+        return bool(acc_vals) and (acc_vals[0] + dup_count >= event_count)
+    return True
 
 class CloudGateTelemetryEmitter:
     """Bounded, non-blocking background uploader for Cloud Gate reviewer_run events."""

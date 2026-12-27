@@ -36,7 +36,7 @@ class _MockIngestServer:
                 with parent._lock: parent.received.append(({k.lower(): v for k, v in self.headers.items()}, json.loads(raw.decode("utf-8")) if raw else {}))  # noqa: E701
                 self.send_response(parent.status)
                 if parent.location: self.send_header("Location", parent.location)  # noqa: E701
-                out = parent.response_body if parent.response_body is not None else (b'{"ok":true}' if 200 <= parent.status < 300 else b'{"error":"fail"}')
+                out = parent.response_body if parent.response_body is not None else (b'{"ok":true,"accepted":1}' if 200 <= parent.status < 300 else b'{"error":"fail"}')
                 self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(out))); self.end_headers(); self.wfile.write(out)  # noqa: E702
             do_GET = do_POST  # noqa: N815
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -119,12 +119,12 @@ class CloudGateTelemetryTests(unittest.TestCase):
         for forbidden in ("Private finding title", "Private fix hint", "secret_file.py", CLOUD_CRED): self.assertNotIn(forbidden, raw_json)  # noqa: E701
         with _MockIngestServer() as redir_target:
             for status, loc, resp_body in (
-                (500, None, None), (302, redir_target.url, None), (200, None, b'{"ok":false}'), (200, None, b"<html>bad</html>"),
-                (200, None, b'["not-an-object"]'), (200, None, b'{}'), (200, None, b''), (200, None, b'{"success":false}'),
-                (200, None, b'{"detail":"unrecognized"}'), (200, None, b'{"ok":null}'), (200, None, b'{"ok":"true"}'),
-                (200, None, b'{"status":"error"}'), (200, None, b'{"status":"partial"}'), (200, None, b'{"error":"bad_payload"}'),
-                (200, None, b'{"errors":["invalid event"]}'), (200, None, b'{"rejected":["ev-1"]}'), (200, None, b'{"rejected":true}'),
-                (200, None, b'{"rejected_count":1}'), (200, None, b'{"ok":true,"accepted":0}'), (200, None, b'{"accepted_count":0}'),
+                (500, None, None), (302, redir_target.url, None), (200, None, b'{"ok":false,"accepted":1}'), (200, None, b"<html>bad</html>"),
+                (200, None, b'["not-an-object"]'), (200, None, b'{}'), (200, None, b''), (200, None, b'{"ok":true}'),
+                (200, None, b'{"status":"accepted","accepted":1}'), (200, None, b'{"ok":null,"accepted":1}'), (200, None, b'{"ok":"true","accepted":1}'),
+                (200, None, b'{"ok":true,"accepted":1,"error":"bad_payload"}'), (200, None, b'{"ok":true,"accepted":1,"errors":["invalid event"]}'),
+                (200, None, b'{"ok":true,"accepted":1,"rejected":["ev-1"]}'), (200, None, b'{"ok":true,"accepted":1,"rejected":true}'),
+                (200, None, b'{"ok":true,"accepted":1,"rejected_count":1}'), (200, None, b'{"ok":true,"accepted":0}'), (200, None, b'{"ok":true,"accepted_count":0}'),
             ):
                 with _MockIngestServer(status=status, location=loc, response_body=resp_body) as bad_srv, self.assertLogs(cloud_telemetry._LOGGER, level=logging.WARNING) as logs:
                     em_bad = cloud_telemetry.CloudGateTelemetryEmitter(bad_srv.url, CLOUD_CRED, allow_insecure_localhost=True)
@@ -132,19 +132,23 @@ class CloudGateTelemetryTests(unittest.TestCase):
                     self.assertEqual((em_bad.stats()["failed"], em_bad.stats()["sent"]), (1, 0), msg=f"status={status} body={resp_body!r}")
                     em_bad.close(); self.assertNotIn(CLOUD_CRED, "\n".join(logs.output))  # noqa: E702
             self.assertEqual(redir_target.received, [])
-        # Partial batch acceptance and malformed acknowledgements fail; valid 200/204 and idempotent duplicate responses succeed.
+        # Partial batch acceptance, conflicting/malformed acknowledgements fail; valid 200/202/204 and idempotent duplicate responses succeed.
         for bad_ack, cnt in (
             ({"ok": True, "accepted": 1}, 2),
+            ({"ok": True}, 1),
             ({"ok": True, "accepted": False}, 0),
-            ({"ok": True, "accepted": "bad"}, 0),
-            ({"ok": True, "duplicates": "bad"}, 1),
-            ({"ok": True, "duplicates": -1}, 1),
-            ({"ok": True, "rejected": {}}, 1),
-            ({"ok": True, "errors": {}}, 1),
+            ({"ok": True, "accepted": True}, 1),
+            ({"ok": True, "accepted": [1]}, 1),
+            ({"ok": True, "accepted": 1, "accepted_count": 0}, 1),
+            ({"ok": True, "accepted": 0, "duplicates": 1, "deduplicated": 0}, 1),
+            ({"ok": True, "accepted": 1, "duplicates": "bad"}, 1),
+            ({"ok": True, "accepted": 1, "duplicates": -1}, 1),
+            ({"ok": True, "accepted": 1, "rejected": {}}, 1),
+            ({"ok": True, "accepted": 1, "errors": {}}, 1),
         ):
             self.assertFalse(cloud_telemetry._ingest_response_accepted(bad_ack, event_count=cnt), msg=str((bad_ack, cnt)))
         self.assertTrue(cloud_telemetry._ingest_response_accepted({"ok": True, "accepted": 0, "duplicates": 1}, event_count=1))
-        for ok_status, ok_body in ((204, b""), (200, b'{"ok":true,"accepted":1,"rejected":[],"rejected_count":0,"errors":[]}'), (202, b'{"status":"accepted","accepted_count":1}')):
+        for ok_status, ok_body in ((204, b""), (200, b'{"ok":true,"accepted":1,"rejected":[],"rejected_count":0,"errors":[]}'), (202, b'{"ok":true,"stored":1}')):
             with _MockIngestServer(status=ok_status, response_body=ok_body) as ok_srv:
                 em_ok = cloud_telemetry.CloudGateTelemetryEmitter(ok_srv.url, CLOUD_CRED, allow_insecure_localhost=True)
                 self.assertTrue(em_ok.emit_verdict(verdict, job_id="d-ok") and em_ok.flush(timeout=3.0))
@@ -193,12 +197,14 @@ class CloudGateTelemetryTests(unittest.TestCase):
             (many_dir / "verdict.json").write_text(json.dumps({"lane_id": "codex", "repo": "acme/demo", "pr_number": 81, "head_sha_start": sha, "head_sha_end": sha, "verdict": "BLOCKED", "include_structured_findings": True, "findings": many_findings, "findings_total": 12, "severity_counts": {"P0": 1, "P1": 0, "P2": 11, "P3": 0}}), encoding="utf-8")
             parsed_many = worker._parse_verdict_artifact(many_dir, repo="acme/demo", pr_number=81, head_sha=sha, lane="codex")
             self.assertEqual((parsed_many.findings_count, len(parsed_many.findings or ()), parsed_many.findings_truncated, dict(parsed_many.severity_counts or {})), (12, 10, True, {"P0": 1, "P1": 0, "P2": 11, "P3": 0}))
-            # Truncated metadata-only artifacts with findings_total <= len(findings) or diff_truncated must leave findings_count and slice-sized severity_counts None.
+            # Truncated metadata-only AND structured artifacts with findings_total <= len(findings) or diff_truncated must leave findings_count and slice-sized severity_counts None.
             tmeta_dir = root / "tmeta"; tmeta_dir.mkdir()  # noqa: E702
             for payload_meta, expected_cnt, expected_sev in (
                 ({"lane_id": "codex", "repo": "acme/demo", "pr_number": 81, "head_sha_start": sha, "head_sha_end": sha, "verdict": "BLOCKED", "findings_truncated": True, "findings_total": 1, "findings": [many_findings[0]], "severity_counts": {"P0": 1, "P1": 0, "P2": 0, "P3": 0}}, None, None),
+                ({"lane_id": "codex", "repo": "acme/demo", "pr_number": 81, "head_sha_start": sha, "head_sha_end": sha, "verdict": "BLOCKED", "include_structured_findings": True, "findings_truncated": True, "findings_total": 1, "findings": [many_findings[0]], "severity_counts": {"P0": 1, "P1": 0, "P2": 0, "P3": 0}}, None, None),
+                ({"lane_id": "codex", "repo": "acme/demo", "pr_number": 81, "head_sha_start": sha, "head_sha_end": sha, "verdict": "BLOCKED", "include_structured_findings": True, "diff_truncated": True, "findings_total": 1, "findings": [many_findings[0]], "severity_counts": {"P0": 1, "P1": 0, "P2": 0, "P3": 0}}, None, None),
                 ({"lane_id": "codex", "repo": "acme/demo", "pr_number": 81, "head_sha_start": sha, "head_sha_end": sha, "verdict": "BLOCKED", "diff_truncated": True, "findings_total": 1, "findings": [many_findings[0]], "severity_counts": {"P0": 1, "P1": 0, "P2": 0, "P3": 0}}, None, None),
-                ({"lane_id": "codex", "repo": "acme/demo", "pr_number": 81, "head_sha_start": sha, "head_sha_end": sha, "verdict": "BLOCKED", "findings_truncated": True, "findings_total": 12, "findings": [many_findings[0]], "severity_counts": {"P0": 1, "P1": 0, "P2": 11, "P3": 0}}, 12, {"P0": 1, "P1": 0, "P2": 11, "P3": 0}),
+                ({"lane_id": "codex", "repo": "acme/demo", "pr_number": 81, "head_sha_start": sha, "head_sha_end": sha, "verdict": "BLOCKED", "include_structured_findings": True, "findings_truncated": True, "findings_total": 12, "findings": [many_findings[0]], "severity_counts": {"P0": 1, "P1": 0, "P2": 11, "P3": 0}}, 12, {"P0": 1, "P1": 0, "P2": 11, "P3": 0}),
             ):
                 (tmeta_dir / "verdict.json").write_text(json.dumps(payload_meta), encoding="utf-8")
                 parsed_tm = worker._parse_verdict_artifact(tmeta_dir, repo="acme/demo", pr_number=81, head_sha=sha, lane="codex")
