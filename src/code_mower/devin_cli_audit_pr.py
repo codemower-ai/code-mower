@@ -1034,8 +1034,10 @@ def _snapshot_disposable_tree(
 
     root_fd = _open_nofollow(str(clone_path), dir_flags)
     try:
-        if not stat.S_ISDIR(os.fstat(root_fd).st_mode):
+        root_st = os.fstat(root_fd)
+        if not stat.S_ISDIR(root_st.st_mode):
             raise OSError("disposable checkout root is not a directory")
+        snapshot[""] = ("dir", stat.S_IMODE(root_st.st_mode))
         _walk(root_fd, "", in_git_dir=False)
     finally:
         os.close(root_fd)
@@ -1474,18 +1476,40 @@ def _disposable_head_checkout(repo_path: Path, head_sha: str) -> Iterator[Path]:
     finally:
         shutil.rmtree(root, ignore_errors=True)
         if root.exists():
+            dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+
+            def _chmod_dirs_nofollow(dir_fd: int) -> None:
+                try:
+                    os.fchmod(dir_fd, 0o700)
+                except OSError:
+                    pass
+                try:
+                    with os.scandir(dir_fd) as entries:
+                        for entry in entries:
+                            try:
+                                if not stat.S_ISDIR(entry.stat(follow_symlinks=False).st_mode):
+                                    continue
+                                child_fd = _open_nofollow(entry.name, dir_flags, dir_fd=dir_fd)
+                            except OSError:
+                                continue
+                            try:
+                                if stat.S_ISDIR(os.fstat(child_fd).st_mode):
+                                    _chmod_dirs_nofollow(child_fd)
+                            finally:
+                                os.close(child_fd)
+                except OSError:
+                    pass
+
             try:
-                os.chmod(root, 0o700)
+                root_fd = _open_nofollow(str(root), dir_flags)
             except OSError:
-                pass
-            for dirpath, dirnames, _ in os.walk(root, topdown=True, followlinks=False):
-                for dirname in dirnames:
-                    target = os.path.join(dirpath, dirname)
-                    if not os.path.islink(target):
-                        try:
-                            os.chmod(target, 0o700)
-                        except OSError:
-                            pass
+                root_fd = None
+            if root_fd is not None:
+                try:
+                    if stat.S_ISDIR(os.fstat(root_fd).st_mode):
+                        _chmod_dirs_nofollow(root_fd)
+                finally:
+                    os.close(root_fd)
             shutil.rmtree(root, ignore_errors=True)
 
 
