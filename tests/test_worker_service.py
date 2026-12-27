@@ -722,4 +722,21 @@ class WorkerServiceTests(unittest.TestCase):
             cp_state = worker_service.verify_control_plane_pairing(url, token="x" * 20, check_auth=True, worker_id="Mac-48219", inferred_pid=48219, local_host="Mac", worker_state={"pid": 48219, "worker_id": "MacStudio.local-48219"}, http_get=lambda u, _h, _t: (200, rz_ok if u.endswith("/readyz") else ws_rows, None))
             cp_bool_pid = worker_service.verify_control_plane_pairing(url, token="x" * 20, check_auth=True, worker_id="Mac-1", inferred_pid=1, local_host="Mac", worker_state={"pid": True, "worker_id": "MacStudio.local-48219"}, http_get=lambda u, _h, _t: (200, rz_ok if u.endswith("/readyz") else ws_rows, None))
             self.assertEqual((st["ok"], st["worker_id"], st["worker_id_pinned"], st["registered_worker_id"], st["control_plane"]["worker_status"]["worker_online"], st_stale["worker_id"], st_stale["worker_id_pinned"], st_stale["control_plane"]["worker_status"]["worker_online"], cp_state["worker_status"]["worker_online"], cp_state["worker_status"]["registered_worker_id"], cp_bool_pid["worker_status"]["worker_online"]), (True, "MacStudio.local-48219", True, "MacStudio.local-48219", True, "Mac-48219", False, False, True, "MacStudio.local-48219", False))
+            # Post-restart run_worker_self_update waits briefly for the newly spawned PID to write worker-state.json and ignores unchanged pre-restart state on PID reuse.
+            worker.write_worker_state("MacStudio.local-48219", pid=48219, started_at=100.0, home=h)
+            clk, polls = [0.0], [0]
+            def fake_sleep(dt: float) -> None:
+                clk[0] += dt
+                polls[0] += 1
+                if polls[0] == 2:
+                    worker.write_worker_state("MacStudio.corp-51234", pid=51234, started_at=200.0, home=h)
+            def post_restart_run(argv: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                if "--version" in argv or "code_mower.cli" in argv: return subprocess.CompletedProcess(argv, 0, f"code-mower {__version__}\n", "")  # noqa: E701
+                if argv == ["launchctl", "kickstart", "-k", gui_target]: return subprocess.CompletedProcess(argv, 0, "", "")  # noqa: E701
+                if argv == ["launchctl", "print", gui_target]: return subprocess.CompletedProcess(argv, 0, "state = running\npid = 51234\n", "")  # noqa: E701
+                return subprocess.CompletedProcess(argv, 113, "", "not found")
+            with mock.patch.object(worker_service.sys, "platform", "darwin"), mock.patch.object(worker_service.socket, "gethostname", return_value="Mac"), mock.patch.object(worker_service.time, "monotonic", side_effect=lambda: clk[0]), mock.patch.object(worker_service.time, "sleep", side_effect=fake_sleep):
+                upd_res = worker_service.run_worker_self_update(version=__version__, apply=True, no_launchctl=False, run=post_restart_run, env={}, home=h, self_update_fn=lambda **_kw: {"ok": True, "status": "updated", "current_version": "3.4.0", "new_version": __version__})
+                reused_none = worker_service._read_worker_state_for_pid(h, 51234, wait_seconds=0.0, stale_state={"pid": 51234, "worker_id": "MacStudio.corp-51234", "version": __version__, "started_at": 200.0})
+            self.assertEqual((upd_res["ok"], upd_res["service"]["worker_id"], upd_res["service"]["worker_id_pinned"], polls[0], reused_none), (True, "MacStudio.corp-51234", True, 2, None))
 if __name__ == "__main__": unittest.main()  # noqa: E701

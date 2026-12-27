@@ -20,7 +20,7 @@ _GUI_IO_ERROR_RE = re.compile(r"(?:input/output error|bootstrap failed:\s*5\b|bo
 _RAILWAY_NAME_RE, _LAUNCHD_PATH_RE, _LAUNCHD_ARGS_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z"), re.compile(r"^\s*path\s*=\s*(.+?)\s*$", re.MULTILINE), re.compile(r"\barguments\s*=\s*\{([^}]*)\}", re.DOTALL)
 _SHELL_EXES = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish"})
 _MAX_TOKEN_BYTES, _CLOUD_GATE_HEALTH_SCHEMA, _WORKER_STATUS_SCHEMA = 4096, "code_mower.githubAppHealth.v1", "code_mower.workerStatus.v1"
-_MAX_SMOKE_OUTPUT_BYTES = 64 * 1024
+_MAX_SMOKE_OUTPUT_BYTES, DEFAULT_STATE_WAIT_SECONDS = 64 * 1024, 5.0
 _SSH_ENV_KEYS = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")
 _GUI_SMOKE_ENV_KEYS: frozenset[str] = (runners._SMOKE_BASE_ENV_KEYS | worker._LANE_PROVIDER_ENV_KEYS["antigravity"] | frozenset({"TMPDIR", "TEMP", "TMP"})) - {"GITHUB_TOKEN", "GH_TOKEN"}
 _LAUNCHD_EXEC_SHIM = 'import json, os, sys; p = sys.argv[1]; f = open(p, encoding="utf-8"); e = json.load(f); f.close(); os.execve(sys.argv[2], sys.argv[2:], e)'
@@ -218,7 +218,19 @@ def run_worker_service_install(*, env_file: str | Path | None = None, control_pl
         launchd_domain = _bootstrap_with_fallback(target_plist, run=runner, verb="bootstrap")
         launchctl_applied = True
     return {"schema_version": SCHEMA_VERSION, "action": "service.install", "ok": True, "host": "local", "label": LAUNCHAGENT_LABEL, "plist_path": str(target_plist), "env_file": str(target_env), "lanes": valid_lanes, "concurrency": valid_conc, "control_plane_url": resolved_url, "launchctl_applied": launchctl_applied, "launchd_domain": launchd_domain, "version": __version__}
-def run_worker_service_status(*, env_file: str | Path | None = None, plist_path: str | Path | None = None, host: str | None = None, no_launchctl: bool = False, check_control_plane: bool = False, control_plane_url: str | None = None, skip_readyz: bool = False, run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None, http_get: HttpGetFn | None = None) -> dict[str, Any]:
+def _read_worker_state_for_pid(base_home: Path, pid: int, *, wait_seconds: float = 0.0, stale_state: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+    deadline = time.monotonic() + max(0.0, float(wait_seconds))
+    while True:
+        st = worker.read_worker_state(home=base_home)
+        if isinstance(st, Mapping) and type(st.get("pid")) is int and st["pid"] == pid and isinstance(raw_wid := st.get("worker_id"), str) and raw_wid.strip():
+            parsed = _parse_worker_pid_suffix(raw_wid.strip())
+            is_stale_same_pid = isinstance(stale_state, Mapping) and type(stale_state.get("pid")) is int and stale_state["pid"] == pid and dict(st) == dict(stale_state)
+            if parsed is not None and parsed[1] == pid and not is_stale_same_pid:
+                return dict(st)
+        if (rem := deadline - time.monotonic()) <= 0:
+            return None
+        time.sleep(min(0.1, rem))
+def run_worker_service_status(*, env_file: str | Path | None = None, plist_path: str | Path | None = None, host: str | None = None, no_launchctl: bool = False, check_control_plane: bool = False, control_plane_url: str | None = None, skip_readyz: bool = False, run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None, http_get: HttpGetFn | None = None, wait_for_state_seconds: float = 0.0, _stale_state: Mapping[str, Any] | None = None) -> dict[str, Any]:
     runner = subprocess.run if run is None else run
     if host is not None:
         try: safe_rem_url = worker._validate_control_plane_url(str(control_plane_url), allow_insecure_localhost=False) if control_plane_url is not None else None  # noqa: E701
@@ -303,8 +315,8 @@ def run_worker_service_status(*, env_file: str | Path | None = None, plist_path:
     raw_wid = _plist_flag(prog, "--worker-id") if prog else None
     pinned_wid = (raw_wid.strip() or None) if isinstance(raw_wid, str) else None
     local_host = socket.gethostname()
-    worker_state = worker.read_worker_state(home=base_home) if (pinned_wid is None and type(pid) is int and pid > 0) else None
-    persisted_wid = worker_state["worker_id"] if (isinstance(worker_state, Mapping) and type(worker_state.get("pid")) is int and worker_state["pid"] == pid and isinstance(worker_state.get("worker_id"), str) and worker_state["worker_id"].strip()) else None
+    worker_state = _read_worker_state_for_pid(base_home, pid, wait_seconds=wait_for_state_seconds, stale_state=_stale_state) if (pinned_wid is None and type(pid) is int and pid > 0) else None
+    persisted_wid = worker_state["worker_id"].strip() if (isinstance(worker_state, Mapping) and isinstance(worker_state.get("worker_id"), str) and worker_state["worker_id"].strip()) else None
     inferred_pid = pid if (pinned_wid is None and persisted_wid is None and type(pid) is int and pid > 0) else None
     local_hosts = list(dict.fromkeys([local_host, *(_macos_local_hosts(run=runner) if (sys.platform == "darwin" and pinned_wid is None and type(pid) is int and pid > 0) else ())]))
     worker_id, cp_rep, cp_auth_ready = pinned_wid or persisted_wid or (f"{(re.sub(r'[^A-Za-z0-9._-]+', '-', local_host).strip('.-') or 'worker')[:96]}-{pid}" if (type(pid) is int and pid > 0) else None), None, bool(plist_ok and env_ok and token_present and safe_url and not cp_url_conflict and env_cp_ok and os.path.realpath(target_env) == os.path.realpath(_env_path(plist_env_arg, home=base_home)))
@@ -1029,7 +1041,10 @@ def run_worker_self_update(*, version: str | None = None, host: str | None = Non
         upd = {"ok": True if proc is None else proc.returncode == 0, "status": ("up_to_date" if already_ok else "dry_run") if proc is None else (("updated" if before_ver != target_ver else "up_to_date") if proc.returncode == 0 else "error"), "current_version": before_ver or "unknown", "new_version": before_ver if already_ok else target_ver, "command": inst_argv, "daemon_python": str(d_py), **({"error": f"worker upgrade failed (exit {proc.returncode})"} if (proc is not None and proc.returncode != 0) else {})}
     base = {"schema_version": SCHEMA_VERSION, "action": "self-update", "host": "local", "dry_run": not apply, "before_version": str(upd.get("current_version") or __version__), "after_version": str(upd.get("new_version") or upd.get("target_version") or __version__), "update": upd}
     if not apply or not upd.get("ok"): return {**base, "ok": bool(upd.get("ok", True)) if not apply else False, "status": "dry_run" if not apply else "error", **({"error": str(upd.get("error") or "self-update failed")} if apply else {}), "restart": None, "service": None}  # noqa: E701
-    restart, svc = run_worker_service_restart(plist_path=plist_path, no_launchctl=no_launchctl, run=runner, env=env, home=home), run_worker_service_status(env_file=env_file, plist_path=plist_path, no_launchctl=no_launchctl, run=runner, env=env, home=home)
+    pre_state = worker.read_worker_state(home=base_home) if (sys.platform == "darwin" and not no_launchctl) else None
+    restart = run_worker_service_restart(plist_path=plist_path, no_launchctl=no_launchctl, run=runner, env=env, home=home)
+    state_wait = DEFAULT_STATE_WAIT_SECONDS if (sys.platform == "darwin" and not no_launchctl and restart.get("restarted") is True) else 0.0
+    svc = run_worker_service_status(env_file=env_file, plist_path=plist_path, no_launchctl=no_launchctl, run=runner, env=env, home=home, wait_for_state_seconds=state_wait, _stale_state=pre_state)
     ver_mismatch = self_update_fn is None and (not isinstance(svc_ver := svc.get("version"), str) or self_update._parse_version(svc_ver) != self_update._parse_version(base["after_version"]))
     ok = bool(upd.get("ok") and restart.get("ok") and svc.get("healthy") and not ver_mismatch)
     err = f"worker daemon version ({svc.get('version') or 'unknown'}) != expected {base['after_version']}" if ver_mismatch else ("; ".join(svc.get("issues") or ()) or "worker service unhealthy after restart" if not svc.get("healthy") else None)
