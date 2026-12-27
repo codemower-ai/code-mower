@@ -444,8 +444,9 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             )
             stale_resolved: list[str] = []
             t_clk[0] = 0.0
+            stale_heartbeats = (121.0, 124.0, 128.0)
             s_seen, _, stale_rec_err, _, _ = worker_upgrade._wait_draining_worker_ready(
-                lambda *_a, **_kw: (t_p.__setitem__(0, t_p[0] + 1), _wsnap([{**_wrow("Mac-48219", "3.3.0", 100.0, draining=True), "stale": True, "status": "stale"}, {**_wrow("Mac-51234", "3.2.0", 125.0, draining=True), "stale": True, "status": "stale"}, {**_wrow("MacStudio-51234", "3.4.0", 120.0 + t_p[0] * 4.0, draining=True), "host": "MacStudio.local", "lanes": ["codex", "claude"]}], draining=d_mk_t, g=True))[1],
+                lambda *_a, **_kw: (t_p.__setitem__(0, t_p[0] + 1), _wsnap([{**_wrow("Mac-48219", "3.3.0", 100.0, draining=True), "stale": True, "status": "stale"}, {**_wrow("Mac-51234", "3.2.0", 125.0, draining=True), "stale": True, "status": "stale"}, {**_wrow("MacStudio-51234", "3.4.0", stale_heartbeats[min(t_p[0] - 1, len(stale_heartbeats) - 1)], draining=True), "host": "MacStudio.local", "lanes": ["codex", "claude"]}], draining=d_mk_t, g=True))[1],
                 GATE_URL, SECRET_TOKEN, wid="*", old_wid="Mac-48219", new_wid="Mac-51234", target_version="3.4.0", drain_resp=d_resp_t, pre_upgrade_seen={"Mac-48219": 100.0}, pre_upgrade_online={"Mac-48219"}, inferred_new_pid=51234, host_aliases=["Mac", "MacStudio"], expected_lanes=["codex", "claude"], on_resolved_wid=stale_resolved.append, allow_insecure_localhost=False, deadline=20.0, sleep=lambda s: t_clk.__setitem__(0, t_clk[0] + s), monotonic=lambda: t_clk[0],
             )
             t_clk[0] = 0.0
@@ -453,7 +454,12 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
                 lambda *_a, **_kw: _wsnap([{**_wrow("Mac-48219", "3.3.0", 100.0, draining=True), "stale": True, "status": "stale"}, {**_wrow("MacStudio-51234", "3.4.0", 130.0 + t_clk[0], draining=True), "host": "MacStudio.local", "lanes": ["codex"]}], draining=d_mk_t, g=True),
                 GATE_URL, SECRET_TOKEN, wid="*", old_wid="Mac-48219", new_wid="Mac-51234", target_version="3.4.0", drain_resp=d_resp_t, pre_upgrade_seen={"Mac-48219": 100.0}, pre_upgrade_online={"Mac-48219"}, inferred_new_pid=51234, host_aliases=["Mac", "MacStudio"], expected_lanes=["codex", "claude"], allow_insecure_localhost=False, deadline=5.0, sleep=lambda s: t_clk.__setitem__(0, t_clk[0] + s), monotonic=lambda: t_clk[0],
             )
-            self.assertEqual((unrel_err is not None, s_seen is not None and s_seen > 125.0, stale_rec_err, stale_resolved, lane_mm_err is not None), (True, True, None, ["MacStudio-51234"], True))
+            t_clk[0] = 0.0
+            _, _, exact_dom_err, _, _ = worker_upgrade._wait_draining_worker_ready(
+                lambda *_a, **_kw: _wsnap([{**_wrow("mac.home-48219", "3.3.0", 100.0, draining=True), "stale": True, "status": "stale"}, {**_wrow("mac-51234", "3.4.0", 130.0 + t_clk[0], draining=True), "host": "mac.corp", "lanes": ["codex", "claude"]}], draining=d_mk_t, g=True),
+                GATE_URL, SECRET_TOKEN, wid="*", old_wid="mac.home-48219", new_wid="mac-51234", target_version="3.4.0", drain_resp=d_resp_t, pre_upgrade_seen={"mac.home-48219": 100.0}, pre_upgrade_online={"mac.home-48219"}, inferred_new_pid=51234, host_aliases=["mac", "mac.home"], expected_lanes=["codex", "claude"], allow_insecure_localhost=False, deadline=5.0, sleep=lambda s: t_clk.__setitem__(0, t_clk[0] + s), monotonic=lambda: t_clk[0],
+            )
+            self.assertEqual((unrel_err is not None, t_p[0], s_seen, stale_rec_err, stale_resolved, lane_mm_err is not None, exact_dom_err is not None), (True, 3, 128.0, None, ["MacStudio-51234"], True, True))
 
             # 2. Full `upgrade --fleet --skip-cloud-gate`: /readyz=503 degraded, /livez=200 ok, pre-upgrade Bonjour shift ("Mac-48219" -> "MacStudio.local-48219"), and post-restart cross-version .local strip ("MacStudio.local-51234" -> "MacStudio-51234") converges cleanly.
             def _status(*_a: Any, **_kw: Any) -> dict[str, Any]:

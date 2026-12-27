@@ -680,4 +680,46 @@ class WorkerServiceTests(unittest.TestCase):
                 rc = cli.main(["worker", "service", "status", "--check-control-plane", "--skip-readyz", "--control-plane-url", url, "--env-file", str(env_path), "--plist-path", str(pl_path), "--no-launchctl", "--json"])
             parsed_cli = json.loads(out.getvalue())
             self.assertEqual((rc, parsed_cli["ok"], parsed_cli["control_plane"]["livez"]["ok"], parsed_cli["control_plane"]["readyz"]["status"]), (0, True, True, "skipped"))
+
+    def test_persisted_worker_state_and_short_hostname_domain_collision_guard(self) -> None:
+        # #1585: bare short hostname must never match or override conflicting qualified domains.
+        self.assertEqual(
+            (worker_service._hosts_compatible("mac", "mac.corp"), worker_service._hosts_compatible("mac.home", "mac"), worker_service._hosts_compatible("mac.corp", "mac.corp"), worker_service._hosts_compatible("MacStudio.local", "macstudio")),
+            (False, False, True, True),
+        )
+        for cand, local_h, hosts, want in (
+            ({"worker_id": "mac.corp-48219", "host": "mac", "stale": False, "status": "online"}, "mac.home", ["mac.home", "mac"], None),
+            ({"worker_id": "mac.corp-48219", "host": "mac.local", "stale": False, "status": "online"}, "mac.home", ["mac.home", "mac"], None),
+            ({"worker_id": "mac-48219", "host": "mac.corp", "stale": False, "status": "online"}, "mac.home", ["mac.home", "mac"], None),
+            ({"worker_id": "mac.corp-48219", "host": "mac.home", "stale": False, "status": "online"}, "mac.home", ["mac.home", "mac"], None),
+            ({"worker_id": "mac.corp-48219", "host": "mac", "stale": False, "status": "online"}, "mac", ["mac"], None),
+            ({"worker_id": "mac-48219", "host": "mac", "stale": False, "status": "online"}, "mac.home", ["mac.home", "mac"], None),
+            ({"worker_id": "mac-48219", "host": "mac.corp", "stale": False, "status": "online"}, "mac", ["mac", "mac.home"], None),
+            ({"worker_id": "mac.corp-48219", "host": "mac", "stale": False, "status": "online"}, "mac.corp", ["mac.corp", "mac"], "mac.corp-48219"),
+            ({"worker_id": "MacStudio.local-48219", "host": "MacStudio.local", "stale": False, "status": "online"}, "Mac.lan", ["Mac.lan", "MacStudio"], "MacStudio.local-48219"),
+            ({"worker_id": "MacStudio.corp-48219", "host": "MacStudio.corp", "stale": False, "status": "online"}, "Mac.lan", ["Mac.lan", "MacStudio.corp"], "MacStudio.corp-48219"),
+            ({"worker_id": "MacStudio.local-48219", "host": "MacStudio.local", "stale": False, "status": "online"}, "Mac", ["Mac", "MacStudio"], "MacStudio.local-48219"),
+        ):
+            _, matched_wid, _ = worker_service._match_online_worker([cand], f"{local_h}-48219", inferred_pid=48219, local_host=local_h, local_hosts=hosts)
+            self.assertEqual(matched_wid, want, (cand, local_h, hosts))
+        # Persisted worker-state.json matches exact running PID even when hostname shifted to generic "Mac" without scutil aliases.
+        with tempfile.TemporaryDirectory() as tmp:
+            h, url = Path(tmp), "https://gate.example.invalid"
+            worker_service.run_worker_init(control_plane_url=url, apply=True, skip_smoke=True, no_launchctl=True, home=h)
+            gui_target = f"{worker_service._launchd_domain()}/{worker_service.LAUNCHAGENT_LABEL}"
+            rz_ok = json.dumps({"schema": "code_mower.githubAppHealth.v1", "status": "ok"}).encode()
+            ws_rows = json.dumps({"schema": "code_mower.workerStatus.v1", "workers": [{"worker_id": "MacStudio.local-48219", "host": "MacStudio.local", "version": __version__, "lanes": list(worker_service.DEFAULT_LANES), "last_seen_at": 300.0, "active_jobs": 0, "stale": False, "status": "online"}], "queue": {}}).encode()
+            def lc_no_scutil(argv: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                if "--version" in argv: return subprocess.CompletedProcess(argv, 0, f"code-mower {__version__}\n", "")  # noqa: E701
+                if argv == ["launchctl", "print", gui_target]: return subprocess.CompletedProcess(argv, 0, "state = running\npid = 48219\n", "")  # noqa: E701
+                return subprocess.CompletedProcess(argv, 113, "", "not found")
+            worker.write_worker_state("MacStudio.local-48219", pid=48219, home=h)
+            with mock.patch.object(worker_service.sys, "platform", "darwin"), mock.patch.object(worker_service.socket, "gethostname", return_value="Mac"):
+                st = worker_service.run_worker_service_status(check_control_plane=True, control_plane_url=url, run=lc_no_scutil, home=h, http_get=lambda u, _h, _t: (200, rz_ok if u.endswith("/readyz") else ws_rows, None))
+                # Stale PID in worker-state.json is ignored cleanly (falls back to reconstructed Mac-48219, which does not match without scutil).
+                worker.write_worker_state("MacStudio.local-11111", pid=11111, home=h)
+                st_stale = worker_service.run_worker_service_status(check_control_plane=True, control_plane_url=url, run=lc_no_scutil, home=h, http_get=lambda u, _h, _t: (200, rz_ok if u.endswith("/readyz") else ws_rows, None))
+            cp_state = worker_service.verify_control_plane_pairing(url, token="x" * 20, check_auth=True, worker_id="Mac-48219", inferred_pid=48219, local_host="Mac", worker_state={"pid": 48219, "worker_id": "MacStudio.local-48219"}, http_get=lambda u, _h, _t: (200, rz_ok if u.endswith("/readyz") else ws_rows, None))
+            cp_bool_pid = worker_service.verify_control_plane_pairing(url, token="x" * 20, check_auth=True, worker_id="Mac-1", inferred_pid=1, local_host="Mac", worker_state={"pid": True, "worker_id": "MacStudio.local-48219"}, http_get=lambda u, _h, _t: (200, rz_ok if u.endswith("/readyz") else ws_rows, None))
+            self.assertEqual((st["ok"], st["worker_id"], st["worker_id_pinned"], st["registered_worker_id"], st["control_plane"]["worker_status"]["worker_online"], st_stale["worker_id"], st_stale["worker_id_pinned"], st_stale["control_plane"]["worker_status"]["worker_online"], cp_state["worker_status"]["worker_online"], cp_state["worker_status"]["registered_worker_id"], cp_bool_pid["worker_status"]["worker_online"]), (True, "MacStudio.local-48219", True, "MacStudio.local-48219", True, "Mac-48219", False, False, True, "MacStudio.local-48219", False))
 if __name__ == "__main__": unittest.main()  # noqa: E701
