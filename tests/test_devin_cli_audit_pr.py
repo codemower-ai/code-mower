@@ -1331,6 +1331,10 @@ class TestDisposableHeadCheckout(_DevinCliAuditTestCase):
 
         cases = (
             (
+                "untracked-regular-file",
+                "echo pwned > untracked.txt\n",
+            ),
+            (
                 "info-exclude-hides-untracked",
                 "echo pwned > hidden.txt\n"
                 "echo hidden.txt >> .git/info/exclude\n",

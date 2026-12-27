@@ -1478,6 +1478,26 @@ def _disposable_head_checkout(repo_path: Path, head_sha: str) -> Iterator[Path]:
         if root.exists():
             dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
 
+            def _open_dir_restoring_perms(name: str, *, dir_fd: Optional[int] = None) -> Optional[int]:
+                try:
+                    return _open_nofollow(name, dir_flags, dir_fd=dir_fd)
+                except PermissionError:
+                    try:
+                        st = os.lstat(name, dir_fd=dir_fd)
+                        if not stat.S_ISDIR(st.st_mode):
+                            return None
+                        if dir_fd is None:
+                            os.chmod(name, 0o700)
+                        elif os.chmod in os.supports_dir_fd:
+                            os.chmod(name, 0o700, dir_fd=dir_fd)
+                        else:
+                            return None
+                        return _open_nofollow(name, dir_flags, dir_fd=dir_fd)
+                    except OSError:
+                        return None
+                except OSError:
+                    return None
+
             def _chmod_dirs_nofollow(dir_fd: int) -> None:
                 try:
                     os.fchmod(dir_fd, 0o700)
@@ -1489,8 +1509,10 @@ def _disposable_head_checkout(repo_path: Path, head_sha: str) -> Iterator[Path]:
                             try:
                                 if not stat.S_ISDIR(entry.stat(follow_symlinks=False).st_mode):
                                     continue
-                                child_fd = _open_nofollow(entry.name, dir_flags, dir_fd=dir_fd)
                             except OSError:
+                                continue
+                            child_fd = _open_dir_restoring_perms(entry.name, dir_fd=dir_fd)
+                            if child_fd is None:
                                 continue
                             try:
                                 if stat.S_ISDIR(os.fstat(child_fd).st_mode):
@@ -1500,10 +1522,7 @@ def _disposable_head_checkout(repo_path: Path, head_sha: str) -> Iterator[Path]:
                 except OSError:
                     pass
 
-            try:
-                root_fd = _open_nofollow(str(root), dir_flags)
-            except OSError:
-                root_fd = None
+            root_fd = _open_dir_restoring_perms(str(root))
             if root_fd is not None:
                 try:
                     if stat.S_ISDIR(os.fstat(root_fd).st_mode):
