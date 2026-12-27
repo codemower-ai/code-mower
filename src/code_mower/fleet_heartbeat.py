@@ -32,6 +32,7 @@ MAX_STATE_BYTES, MAX_COMMENT_BYTES, MAX_COMMENT_CHECKS, MAX_TARGET_SLOTS = 64 * 
 _DEFAULT_LAUNCHD_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 _LAUNCHD_ENV_KEYS = ("CODE_MOWER_STATE_DIR", "CODE_MOWER_CONFIG_DIR", "XDG_CONFIG_HOME", "CODE_MOWER_FLEET_REPOS", "CODE_MOWER_FLEET_WORKER_HOST", "CODE_MOWER_FLEET_RUNNERS_HOST", "CODE_MOWER_CLOUD_GATE_URL", "GH_HOST")
 _ISSUE_NUM_RE, _SAFE_CHECK_ID_RE, _SAFE_LABEL_RE = re.compile(r"^[1-9][0-9]{0,9}\Z"), re.compile(r"[^A-Za-z0-9._:/-]+"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_WORKER_DUAL_CHECKS = frozenset({"fleet.worker_online", "fleet.worker_version"})
 FleetDoctorFn, RunnersSmokeFn, NotifyIssueFn = Callable[..., doctor_fleet.FleetReport | Mapping[str, Any]], Callable[..., Mapping[str, Any]], Callable[..., str | None]
 
 def default_state_path(*, state_file: Path | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> Path:
@@ -94,8 +95,9 @@ def _state_lock(path: Path, *, timeout: float) -> Iterator[None]:
     finally:
         if fd >= 0: os.close(fd)  # noqa: E701
 
-def _normalize_health(doctor_report: doctor_fleet.FleetReport | Mapping[str, Any], smoke_report: Mapping[str, Any] | None) -> tuple[str, str, list[str], list[str], dict[str, int], set[str], set[str], set[str], set[str], set[str], set[str]]:
+def _normalize_health(doctor_report: doctor_fleet.FleetReport | Mapping[str, Any], smoke_report: Mapping[str, Any] | None) -> tuple[str, str, list[str], list[str], dict[str, int], set[str], set[str], set[str], set[str], set[str], set[str], dict[str, list[str]]]:
     failing, warning, skipped, passed, pool_worker_passed, direct_worker_passed, worker_probe_modes, worker_failed_modes = set(), set(), set(), set(), set(), set(), set(), set()
+    worker_failed_checks: dict[str, set[str]] = {}
     doc_checks = doctor_report.checks if isinstance(doctor_report, doctor_fleet.FleetReport) else doctor_report.get("checks")
     counts = {"doctor_total": 0, "doctor_passed": 0, "doctor_warnings": 0, "doctor_failures": 0, "smoke_total": 0, "smoke_passed": 0, "smoke_failed": 0}
     if isinstance(doc_checks, Sequence) and not isinstance(doc_checks, (str, bytes)):
@@ -106,16 +108,19 @@ def _normalize_health(doctor_report: doctor_fleet.FleetReport | Mapping[str, Any
             detail = item.get("detail") if isinstance(item, Mapping) else getattr(item, "detail", None)
             src = str(detail.get("source") or "").strip().lower() if isinstance(detail, Mapping) else ""
             if st != STATUS_SKIP:
-                if cid in {"fleet.worker_online", "fleet.worker_version"}:
+                if cid in _WORKER_DUAL_CHECKS:
                     if src == "readyz":
                         worker_probe_modes.add("pool")
-                        (pool_worker_passed if st == STATUS_PASS else worker_failed_modes).add(cid if st == STATUS_PASS else "pool")
+                        if st == STATUS_PASS: pool_worker_passed.add(cid)  # noqa: E701
+                        else: worker_failed_modes.add("pool"); worker_failed_checks.setdefault(cid, set()).add("pool")  # noqa: E701, E702
                     elif src == "service_status":
                         worker_probe_modes.add("direct")
-                        (direct_worker_passed if st == STATUS_PASS else worker_failed_modes).add(cid if st == STATUS_PASS else "direct")
+                        if st == STATUS_PASS: direct_worker_passed.add(cid)  # noqa: E701
+                        else: worker_failed_modes.add("direct"); worker_failed_checks.setdefault(cid, set()).add("direct")  # noqa: E701, E702
                 elif cid == "fleet.worker_host":
                     worker_probe_modes.add("direct")
                     if st == STATUS_PASS: direct_worker_passed.add(cid)  # noqa: E701
+                    else: worker_failed_modes.add("direct")  # noqa: E701
             counts["doctor_total"] += 1
             if st == STATUS_PASS: counts["doctor_passed"] += 1; passed.add(cid)  # noqa: E701, E702
             elif st == STATUS_WARN: counts["doctor_warnings"] += 1; warning.add(cid)  # noqa: E701, E702
@@ -135,7 +140,8 @@ def _normalize_health(doctor_report: doctor_fleet.FleetReport | Mapping[str, Any
     failing_checks, warning_checks = sorted(failing), sorted(warning - failing)
     status = STATUS_FAIL if failing_checks else (STATUS_WARN if warning_checks else STATUS_OK)
     canonical = json.dumps({"fail": failing_checks, "warn": warning_checks}, separators=(",", ":"), sort_keys=True)
-    return status, (STATUS_OK if status == STATUS_OK else f"sha256:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()}"), failing_checks, warning_checks, counts, skipped, passed, pool_worker_passed, direct_worker_passed, worker_probe_modes, worker_failed_modes
+    wfc_sorted = {cid: sorted(ms) for cid, ms in sorted(worker_failed_checks.items())}
+    return status, (STATUS_OK if status == STATUS_OK else f"sha256:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()}"), failing_checks, warning_checks, counts, skipped, passed, pool_worker_passed, direct_worker_passed, worker_probe_modes, worker_failed_modes, wfc_sorted
 
 def _norm_host(h: Any) -> str: return "local" if (s := str(h or "").strip()) in {"", "local"} else s  # noqa: E701
 def _scope_worker_host(scope: Mapping[str, Any]) -> str:
@@ -154,59 +160,149 @@ def _resolve_worker_host(worker_host: str | None, *, eff_env: Mapping[str, str],
         return doctor_fleet._validate_fleet_host(cfg_wh, "worker_host")
     return None
 def _is_str_list(val: Any) -> bool: return val is None or (isinstance(val, list) and all(isinstance(x, str) for x in val))  # noqa: E701
+def _is_mode_map(val: Any) -> bool:
+    return val is None or (isinstance(val, dict) and all(isinstance(k, str) and isinstance(v, list) and all(isinstance(x, str) for x in v) for k, v in val.items()))
 def _valid_scope(val: Any) -> bool:
-    return val is None or (isinstance(val, dict) and _is_str_list(val.get("repos")) and _is_str_list(val.get("smoke_providers")) and _is_str_list(val.get("worker_probe_modes")) and _is_str_list(val.get("worker_failed_modes")) and isinstance(val.get("runners_host", ""), str) and isinstance(val.get("worker_host", ""), str) and isinstance(val.get("cloud_gate_url", ""), str) and isinstance(val.get("gh_host", ""), str) and isinstance(val.get("offline", False), bool) and isinstance(val.get("skip_smoke", False), bool) and isinstance(val.get("skip_worker", False), bool))
+    return val is None or (isinstance(val, dict) and _is_str_list(val.get("repos")) and _is_str_list(val.get("smoke_providers")) and _is_str_list(val.get("worker_probe_modes")) and _is_str_list(val.get("worker_failed_modes")) and _is_mode_map(val.get("worker_failed_checks")) and isinstance(val.get("runners_host", ""), str) and isinstance(val.get("worker_host", ""), str) and isinstance(val.get("cloud_gate_url", ""), str) and isinstance(val.get("gh_host", ""), str) and isinstance(val.get("offline", False), bool) and isinstance(val.get("skip_smoke", False), bool) and isinstance(val.get("skip_worker", False), bool))
 def _valid_entry(data: Any) -> bool:
     st_val = data.get("status") if isinstance(data, dict) else None
     return isinstance(data, dict) and isinstance(st_val, str) and st_val in VALID_STATUSES and isinstance(data.get("fingerprint"), str) and bool(data["fingerprint"]) and (data.get("last_notified_at") is None or _parse_utc(data.get("last_notified_at")) is not None) and (data.get("checked_at") is None or _parse_utc(data.get("checked_at")) is not None) and _is_str_list(data.get("failing_checks")) and _is_str_list(data.get("warning_checks")) and _valid_scope(data.get("scope")) and _valid_scope(data.get("verified_scope"))
 def _scope_covers(cur: Mapping[str, Any], prev: Any) -> bool:
     if not isinstance(prev, Mapping): return False  # noqa: E701
     return set(prev.get("repos") or ()) <= set(cur.get("repos") or ()) and set(prev.get("smoke_providers") or ()) <= set(cur.get("smoke_providers") or ()) and set(prev.get("worker_failed_modes") or ()) <= set(cur.get("worker_probe_modes") or ()) and (bool(prev.get("offline")) or not bool(cur.get("offline"))) and (bool(prev.get("skip_smoke")) or not bool(cur.get("skip_smoke"))) and (bool(prev.get("skip_worker")) or not bool(cur.get("skip_worker"))) and _norm_host(cur.get("runners_host")) == _norm_host(prev.get("runners_host")) and _scope_worker_host(cur) == _scope_worker_host(prev) and (not prev.get("cloud_gate_url") or cur.get("cloud_gate_url") == prev.get("cloud_gate_url")) and str(cur.get("gh_host") or "github.com").lower() == str(prev.get("gh_host") or "github.com").lower()
+def _prev_worker_failed_modes(cid: str, prev: Mapping[str, Any] | None) -> set[str]:
+    if not isinstance(prev, Mapping):
+        return set()
+    if isinstance(wfc := prev.get("worker_failed_checks"), Mapping):
+        return set(wfc.get(cid) or ())
+    if "worker_failed_modes" in prev:
+        return set(prev.get("worker_failed_modes") or ())
+    return {"direct", "pool"} if prev.get("cloud_gate_url") else {"direct"}
+def _is_offline_unverified(cid: str, cur: Mapping[str, Any], prev: Mapping[str, Any] | None) -> bool:
+    if not (cur.get("offline") and not (isinstance(prev, Mapping) and prev.get("offline"))):
+        return False
+    if cid == "fleet.runners":
+        return cur.get("runners_host") != "local"
+    if cid == "fleet.worker_online":
+        return _scope_worker_host(cur) != "local" or bool(cur.get("cloud_gate_url"))
+    return cid not in {"fleet.config", "fleet.release_target", "fleet.agent_rules"}
+def _verified_worker_modes(cid: str, cur: Mapping[str, Any], prev: Mapping[str, Any] | None, skipped: set[str], passed: set[str] | frozenset[str], pool_worker_passed: set[str] | frozenset[str], direct_worker_passed: set[str] | frozenset[str]) -> set[str]:
+    if cur.get("skip_worker") or cid in skipped or _is_offline_unverified(cid, cur, prev):
+        return set()
+    verified: set[str] = set()
+    unattributed_pass = cid in passed and cid not in pool_worker_passed and cid not in direct_worker_passed
+    if "fleet.cloud_gate.readyz" in passed and (cid in pool_worker_passed or unattributed_pass):
+        verified.add("pool")
+    if cid in direct_worker_passed or "fleet.worker_host" in passed or (unattributed_pass and not cur.get("cloud_gate_url")):
+        verified.add("direct")
+    return verified
+def _remaining_worker_failed_modes(cid: str, cur: Mapping[str, Any], prev: Mapping[str, Any] | None, skipped: set[str], passed: set[str] | frozenset[str], pool_worker_passed: set[str] | frozenset[str], direct_worker_passed: set[str] | frozenset[str]) -> set[str]:
+    prev_modes = _prev_worker_failed_modes(cid, prev)
+    if not prev_modes:
+        return set()
+    return prev_modes - _verified_worker_modes(cid, cur, prev, skipped, passed, pool_worker_passed, direct_worker_passed)
 def _is_unverified(cid: str, cur: Mapping[str, Any], prev: Mapping[str, Any] | None, skipped: set[str], passed: set[str] | frozenset[str] = frozenset(), pool_worker_passed: set[str] | frozenset[str] = frozenset(), direct_worker_passed: set[str] | frozenset[str] = frozenset()) -> bool:
     if cid in skipped or any(cid.startswith(f"{s}.") for s in skipped) or ("fleet.repos" in skipped and cid.startswith(("fleet.repo.", "fleet.credentials.", "fleet.vars."))): return True  # noqa: E701
     if cid == "fleet.worker" or cid.startswith(("fleet.worker_", "fleet.worker.")):
-        if cur.get("skip_worker") or (cid == "fleet.worker_smoke" and cur["skip_smoke"]) or cid not in passed:
+        if cur.get("skip_worker") or (cid == "fleet.worker_smoke" and cur["skip_smoke"]):
             return True
-        if cid in {"fleet.worker_online", "fleet.worker_version"}:
-            prev_modes = set(prev.get("worker_failed_modes") or ()) if (isinstance(prev, Mapping) and "worker_failed_modes" in prev) else (({"pool"} if prev.get("cloud_gate_url") else {"direct"}) if isinstance(prev, Mapping) else set())
-            if "pool" in prev_modes and ("fleet.cloud_gate.readyz" not in passed or cid in direct_worker_passed):
+        if cid == "fleet.worker_host":
+            if cid not in passed and not (_WORKER_DUAL_CHECKS <= set(direct_worker_passed)):
                 return True
-            if "direct" in prev_modes and cid in pool_worker_passed and "fleet.worker_host" not in passed:
-                return True
-            if (cur.get("cloud_gate_url") or (isinstance(prev, Mapping) and prev.get("cloud_gate_url"))) and "direct" not in prev_modes and "fleet.cloud_gate.readyz" not in passed:
-                return True
+        elif cid in _WORKER_DUAL_CHECKS:
+            if prev_modes := _prev_worker_failed_modes(cid, prev):
+                if prev_modes - _verified_worker_modes(cid, cur, prev, skipped, passed, pool_worker_passed, direct_worker_passed):
+                    return True
+            else:
+                if cid not in passed:
+                    return True
+                if (cur.get("cloud_gate_url") or (isinstance(prev, Mapping) and prev.get("cloud_gate_url"))) and "fleet.cloud_gate.readyz" not in passed:
+                    return True
+        elif cid not in passed:
+            return True
     if cid in {"smoke.runner", "smoke.venv"}: return bool(cur["skip_smoke"])  # noqa: E701
     if cid.startswith("smoke."): return bool(cur["skip_smoke"]) or cid[6:] not in set(cur["smoke_providers"])  # noqa: E701
-    if cur["offline"] and not (isinstance(prev, Mapping) and prev.get("offline")):
-        if cid == "fleet.runners":
-            return cur["runners_host"] != "local"
-        if cid == "fleet.worker_online":
-            return _scope_worker_host(cur) != "local" or bool(cur.get("cloud_gate_url"))
-        return cid not in {"fleet.config", "fleet.release_target", "fleet.agent_rules"}
-    return False
+    return _is_offline_unverified(cid, cur, prev)
+def _merge_worker_failed_checks(cur: Mapping[str, Any], prev: Mapping[str, Any]) -> dict[str, list[str]] | None:
+    cur_wfc, prev_wfc = cur.get("worker_failed_checks"), prev.get("worker_failed_checks")
+    if isinstance(cur_wfc, Mapping) and isinstance(prev_wfc, Mapping):
+        merged: dict[str, set[str]] = {}
+        for src in (cur_wfc, prev_wfc):
+            for cid, modes in src.items():
+                if modes:
+                    merged.setdefault(cid, set()).update(modes)
+        return {cid: sorted(ms) for cid, ms in sorted(merged.items()) if ms}
+    return None
 def _merge_worker_failed_modes(cur: Mapping[str, Any], prev: Mapping[str, Any]) -> list[str] | None:
     cur_m = set(cur.get("worker_failed_modes") or ())
     if "worker_failed_modes" in prev:
         return sorted(cur_m | set(prev.get("worker_failed_modes") or ()))
     if not cur_m:
         return None
-    return sorted(cur_m | ({"pool"} if prev.get("cloud_gate_url") else {"direct"}))
-def _merge_scope(cur: Mapping[str, Any], prev: Mapping[str, Any] | None) -> dict[str, Any]:
+    return sorted(cur_m | ({"direct", "pool"} if prev.get("cloud_gate_url") else {"direct"}))
+def _merge_scope(cur: Mapping[str, Any], prev: Mapping[str, Any] | None, *, worker_failed_checks: Mapping[str, Sequence[str]] | None = None, worker_failed_modes: Sequence[str] | None = None) -> dict[str, Any]:
     if not isinstance(prev, Mapping): return dict(cur)  # noqa: E701
     merged = {**cur, "offline": bool(cur["offline"] and prev.get("offline")), "skip_smoke": bool(cur["skip_smoke"] and prev.get("skip_smoke")), "skip_worker": bool(cur.get("skip_worker") and prev.get("skip_worker")), "smoke_providers": sorted(set(cur["smoke_providers"]) | set(prev.get("smoke_providers") or ())), "worker_probe_modes": sorted(set(cur.get("worker_probe_modes") or ()) | set(prev.get("worker_probe_modes") or ()))}
-    if (mf := _merge_worker_failed_modes(cur, prev)) is None:
+    if worker_failed_checks is not None:
+        merged["worker_failed_checks"] = {cid: sorted(set(ms)) for cid, ms in sorted(worker_failed_checks.items()) if ms}
+    elif (wfc := _merge_worker_failed_checks(cur, prev)) is not None:
+        merged["worker_failed_checks"] = wfc
+    else:
+        merged.pop("worker_failed_checks", None)
+    if worker_failed_modes is not None:
+        merged["worker_failed_modes"] = sorted(set(worker_failed_modes))
+    elif (mf := _merge_worker_failed_modes(cur, prev)) is None:
         merged.pop("worker_failed_modes", None)
     else:
         merged["worker_failed_modes"] = mf
     return merged
+def _worker_failed_modes_for(wfc: Mapping[str, Sequence[str]], checks: set[str] | frozenset[str]) -> list[str]:
+    return sorted({m for ms in wfc.values() for m in ms} | ({"direct"} if "fleet.worker_host" in checks else set()))
+def _narrow_entry_worker_modes(entry: Mapping[str, Any], cur_scope: Mapping[str, Any], skipped: set[str], passed: set[str] | frozenset[str], pool_worker_passed: set[str] | frozenset[str], direct_worker_passed: set[str] | frozenset[str]) -> dict[str, Any] | None:
+    if entry.get("status") == STATUS_OK or not isinstance(esc := entry.get("scope"), Mapping):
+        return None
+    old_fail, old_warn = list(entry.get("failing_checks") or ()), list(entry.get("warning_checks") or ())
+    worker_ids = _WORKER_DUAL_CHECKS | {"fleet.worker_host"}
+    if not ((set(old_fail) | set(old_warn)) & worker_ids):
+        return None
+    new_fail = [c for c in old_fail if c not in worker_ids or _is_unverified(c, cur_scope, esc, skipped, passed, pool_worker_passed, direct_worker_passed)]
+    new_warn = [c for c in old_warn if c not in worker_ids or _is_unverified(c, cur_scope, esc, skipped, passed, pool_worker_passed, direct_worker_passed)]
+    if not new_fail and not new_warn:
+        return None
+    rem_checks = set(new_fail) | set(new_warn)
+    changed, new_wfc = new_fail != old_fail or new_warn != old_warn, {}
+    for cid in sorted(rem_checks & _WORKER_DUAL_CHECKS):
+        prev_modes = _prev_worker_failed_modes(cid, esc)
+        if not prev_modes:
+            continue
+        rem = prev_modes - _verified_worker_modes(cid, cur_scope, esc, skipped, passed, pool_worker_passed, direct_worker_passed)
+        if rem < prev_modes:
+            changed = True
+        if rem:
+            new_wfc[cid] = sorted(rem)
+    if not changed:
+        return None
+    return {**entry, "status": STATUS_FAIL if new_fail else STATUS_WARN, "failing_checks": new_fail, "warning_checks": new_warn, "scope": {**esc, "worker_failed_checks": new_wfc, "worker_failed_modes": _worker_failed_modes_for(new_wfc, rem_checks)}}
+def _entry_required_worker_modes(entry: Mapping[str, Any]) -> set[str]:
+    sc = entry.get("scope")
+    req: set[str] = set()
+    for cid in set(entry.get("failing_checks") or ()) | set(entry.get("warning_checks") or ()):
+        if cid in _WORKER_DUAL_CHECKS:
+            req |= _prev_worker_failed_modes(cid, sc)
+        elif cid == "fleet.worker_host":
+            req.add("direct")
+    return req
 def _is_covered_entry_fresh(entry: Mapping[str, Any], own_entries: Sequence[Mapping[str, Any]]) -> bool:
     cov_dt = _parse_utc(entry.get("checked_at"))
+    req_modes = _entry_required_worker_modes(entry)
     for own in own_entries:
         own_dt = _parse_utc(own.get("checked_at"))
         if own_dt is None:
             continue
         own_vscope = own.get("scope") if own.get("status") == STATUS_OK else own.get("verified_scope")
         if not isinstance(own_vscope, Mapping) or not _scope_covers(own_vscope, entry.get("scope")):
+            continue
+        if "worker_probe_modes" in own_vscope and not (req_modes <= set(own_vscope.get("worker_probe_modes") or ())):
             continue
         if cov_dt is None or cov_dt <= own_dt:
             return False
@@ -386,11 +482,11 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
             smoke_host = None if eff_runners in {None, "local"} else runners.validate_host(eff_runners)
             smoke_report = runners_smoke_fn(host=smoke_host, providers=valid_providers, timeout=smoke_timeout) if runners_smoke_fn is not None else runners.run_runners_smoke(host=smoke_host, providers=valid_providers, timeout=smoke_timeout, env=eff_env, home=home)
         except runners.RunnerError: smoke_report = {"ok": False, "status": "error", "checks": []}  # noqa: E701
-    status, fingerprint, failing_checks, warning_checks, counts, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed, worker_probe_modes, worker_failed_modes = _normalize_health(doctor_report, smoke_report)
+    status, fingerprint, failing_checks, warning_checks, counts, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed, worker_probe_modes, worker_failed_modes, worker_failed_checks = _normalize_health(doctor_report, smoke_report)
     raw_repos = doctor_report.repos if isinstance(doctor_report, doctor_fleet.FleetReport) else (doctor_report.get("repos") if isinstance(doctor_report, Mapping) else ())
     obs_provs = sorted({_sanitize_id(str(it.get("provider") or "").lower()) for it in (smoke_report.get("checks") or ()) if isinstance(it, Mapping) and str(it.get("provider") or "").strip()}) if (smoke_report is not None and isinstance(smoke_report.get("checks"), Sequence) and not isinstance(smoke_report.get("checks"), (str, bytes))) else []
     gh_host = runners.validate_host(str(eff_env.get("GH_HOST") or "github.com").strip() or "github.com").lower()
-    cur_scope = {"repos": sorted({str(r).strip().lower() for r in (raw_repos or ()) if isinstance(r, str) and r.strip()}), "runners_host": _norm_host(eff_runners), "worker_host": norm_worker_host, "cloud_gate_url": eff_gate, "gh_host": gh_host, "offline": bool(offline), "skip_smoke": eff_skip_smoke, "skip_worker": bool(skip_worker), "smoke_providers": obs_provs, "worker_probe_modes": sorted(worker_probe_modes), "worker_failed_modes": sorted(worker_failed_modes)}
+    cur_scope = {"repos": sorted({str(r).strip().lower() for r in (raw_repos or ()) if isinstance(r, str) and r.strip()}), "runners_host": _norm_host(eff_runners), "worker_host": norm_worker_host, "cloud_gate_url": eff_gate, "gh_host": gh_host, "offline": bool(offline), "skip_smoke": eff_skip_smoke, "skip_worker": bool(skip_worker), "smoke_providers": obs_provs, "worker_probe_modes": sorted(worker_probe_modes), "worker_failed_modes": sorted(worker_failed_modes), "worker_failed_checks": worker_failed_checks}
     res_parts: list[Any] = [cur_scope["repos"], cur_scope["runners_host"], *([cur_scope["worker_host"]] if cur_scope["worker_host"] != cur_scope["runners_host"] else []), cur_scope["cloud_gate_url"], gh_host]
     res_key = hashlib.sha256(json.dumps(res_parts, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
     target_str, read_only = (f"{issue_target[0]}#{issue_target[1]}" if issue_target is not None else None), bool(dry_run or (issue_target is not None and not apply))
@@ -407,8 +503,9 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
         own_keys = list(dict.fromkeys(k for k in (slot_key, *legacy_same) if k in targets_map))
         own_entries = [targets_map[k] for k in own_keys]
         active_covered_keys = [k for k in covered_keys if _is_covered_entry_fresh(targets_map[k], own_entries)]
-        src_entries = [targets_map[k] for k in dict.fromkeys([*own_keys, *active_covered_keys])]
-        if not src_entries and target_prefix in targets_map and _scope_covers(cur_scope, targets_map[target_prefix].get("scope")): src_entries = [targets_map[target_prefix]]  # noqa: E701
+        src_keys = list(dict.fromkeys([*own_keys, *active_covered_keys]))
+        if not src_keys and target_prefix in targets_map and _scope_covers(cur_scope, targets_map[target_prefix].get("scope")): src_keys = [target_prefix]  # noqa: E701
+        src_entries = [targets_map[k] for k in src_keys]
         if not src_entries and root_state is not None and "targets" not in root_state and issue_target is None and (same_res(root_state.get("scope")) or _scope_covers(cur_scope, root_state.get("scope"))): src_entries = [root_state]  # noqa: E701
         if len(src_entries) == 1: prev_state = src_entries[0]  # noqa: E701
         elif len(src_entries) > 1:
@@ -422,8 +519,21 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
         now = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
         now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
         prev_scope = prev_state.get("scope") if prev_state is not None else None
-        unv_fail = sorted({c for e in src_entries if e.get("status") != STATUS_OK for c in (e.get("failing_checks") or ()) if _is_unverified(c, cur_scope, e.get("scope"), skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed)})
-        unv_warn = sorted({c for e in src_entries if e.get("status") != STATUS_OK for c in (e.get("warning_checks") or ()) if _is_unverified(c, cur_scope, e.get("scope"), skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed)} - set(unv_fail))
+        unv_fail_set: set[str] = set()
+        unv_warn_set: set[str] = set()
+        saved_wfc_sets: dict[str, set[str]] = {cid: set(ms) for cid, ms in worker_failed_checks.items()}
+        for e in src_entries:
+            if e.get("status") == STATUS_OK:
+                continue
+            esc = e.get("scope")
+            for target_set, checks_key in ((unv_fail_set, "failing_checks"), (unv_warn_set, "warning_checks")):
+                for c in (e.get(checks_key) or ()):
+                    if _is_unverified(c, cur_scope, esc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed):
+                        target_set.add(c)
+                        if c in _WORKER_DUAL_CHECKS and (rem := _remaining_worker_failed_modes(c, cur_scope, esc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed)):
+                            saved_wfc_sets.setdefault(c, set()).update(rem)
+        unv_fail = sorted(unv_fail_set)
+        unv_warn = sorted(unv_warn_set - unv_fail_set)
         incomplete_ok = status == STATUS_OK and bool(unv_fail or unv_warn)
         saved_scope = cur_scope
         if not incomplete_ok and (unv_fail or unv_warn):
@@ -431,7 +541,9 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
             warning_checks = sorted((set(warning_checks) | set(unv_warn)) - set(failing_checks))
             status = STATUS_FAIL if failing_checks else (STATUS_WARN if warning_checks else STATUS_OK)
             fingerprint = f"sha256:{hashlib.sha256(json.dumps({'fail': failing_checks, 'warn': warning_checks}, separators=(',', ':'), sort_keys=True).encode('utf-8')).hexdigest()}"
-            saved_scope = _merge_scope(cur_scope, prev_scope)
+            saved_wfc = {cid: sorted(ms) for cid, ms in sorted(saved_wfc_sets.items()) if ms}
+            saved_wfm = _worker_failed_modes_for(saved_wfc, set(failing_checks) | set(warning_checks))
+            saved_scope = _merge_scope(cur_scope, prev_scope, worker_failed_checks=saved_wfc, worker_failed_modes=saved_wfm)
         transition, should_notify, reminder_due = ("incomplete", False, False) if incomplete_ok else evaluate_transition(prev_state, status=status, fingerprint=fingerprint, now=now, remind_after_hours=remind_after_hours)
         notification: dict[str, Any] = {"mode": "dry_run" if read_only else ("apply" if issue_target else "none"), "target": target_str, "sent": False, "error": None}
         payload: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "mode": "dry_run" if dry_run else ("apply" if apply else "check"), "checked_at": now_iso, "status": status, "previous_status": prev_state.get("status") if prev_state else None, "transition": transition, "should_notify": should_notify, "reminder_due": reminder_due, "fingerprint": fingerprint, "previous_fingerprint": prev_state.get("fingerprint") if prev_state else None, "failing_checks": failing_checks, "warning_checks": warning_checks, "counts": counts, "state_file": str(resolved_state), "state_updated": False, "notification": notification}
@@ -451,6 +563,20 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
         if will_persist and notification["error"] is None and next_state_obj is not None:
             save_heartbeat_state(resolved_state, next_state_obj, keep_key=slot_key)
             payload["state_updated"] = True
+        elif incomplete_ok and not read_only and root_state is not None:
+            if src_keys:
+                updated_targets, narrowed = dict(targets_map), False
+                for k in src_keys:
+                    if (upd := _narrow_entry_worker_modes(targets_map[k], cur_scope, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed)) is not None:
+                        updated_targets[k], narrowed = upd, True
+                if narrowed:
+                    top_upd = updated_targets[slot_key] if (slot_key in updated_targets and updated_targets[slot_key] is not targets_map.get(slot_key)) else None
+                    save_heartbeat_state(resolved_state, {**root_state, **(top_upd or {}), "targets": updated_targets}, keep_key=slot_key)
+                    payload["state_updated"] = True
+            elif "targets" not in root_state and src_entries == [root_state]:
+                if (upd := _narrow_entry_worker_modes(root_state, cur_scope, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed)) is not None:
+                    save_heartbeat_state(resolved_state, upd)
+                    payload["state_updated"] = True
         return payload
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -374,6 +374,93 @@ class FleetHeartbeatTests(unittest.TestCase):
             self.assertEqual((leg_next["transition"], list(fleet_heartbeat.load_heartbeat_state(leg_path)["targets"])), ("steady_ok", [f"local:github.com::{leg_hash}"]))
             self.assertFalse(fleet_heartbeat._valid_scope({"worker_host": 123}))
             self.assertFalse(fleet_heartbeat._valid_scope({"skip_worker": "yes"}))
+            self.assertFalse(fleet_heartbeat._valid_scope({"worker_failed_checks": "bad"}))
+            self.assertFalse(fleet_heartbeat._valid_scope({"worker_failed_checks": {"fleet.worker_online": "pool"}}))
+
+    def test_worker_failure_mode_recovery_edge_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gate = "https://gate.example.com"
+            ok_smoke = lambda **_k: _smoke(("claude", True, "ok"))  # noqa: E731
+            doc = lambda *checks, repos=("owner/repo",): (lambda **_k: _doc(*checks, repos=repos))  # noqa: E731
+            run = lambda path, fn, hrs, **kw: fleet_heartbeat.run_fleet_heartbeat(state_file=path, cloud_gate_url=gate, fleet_doctor_fn=fn, runners_smoke_fn=ok_smoke, now_fn=lambda: T0 + timedelta(hours=hrs), env={}, home=root, **kw)  # noqa: E731
+
+            # 1. Legacy worker failure with cloud_gate_url (unknown pool vs direct provenance) cannot falsely recover from pool health alone,
+            #    yet preserves partial verification across incomplete healthy runs so subsequent direct verification recovers cleanly.
+            leg_path, leg_path2 = root / "legacy_gate.json", root / "legacy_gate2.json"
+            leg_scope = {"repos": ["owner/repo"], "runners_host": "local", "cloud_gate_url": gate, "gh_host": "github.com", "offline": False, "skip_smoke": False, "smoke_providers": ["claude"]}
+            leg_hash = fleet_heartbeat.hashlib.sha256(json.dumps([["owner/repo"], "local", gate, "github.com"], separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+            leg_entry = {"status": "fail", "fingerprint": "sha256:leg", "failing_checks": ["fleet.worker_online"], "warning_checks": [], "checked_at": T0.strftime("%Y-%m-%dT%H:%M:%SZ"), "scope": leg_scope}
+            for p in (leg_path, leg_path2):
+                fleet_heartbeat.save_heartbeat_state(p, {"schema_version": fleet_heartbeat.SCHEMA_VERSION, **leg_entry, "targets": {f"local:github.com::{leg_hash}": leg_entry}})
+            pool_only_dry = run(leg_path, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_PASS, "pool ok", detail={"source": "readyz"})), 1, dry_run=True)
+            pool_only = run(leg_path, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_PASS, "pool ok", detail={"source": "readyz"})), 1)
+            pool_again = run(leg_path, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_PASS, "pool ok", detail={"source": "readyz"})), 2)
+            then_direct = run(leg_path, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_PASS, "direct ok", detail={"source": "service_status"})), 3)
+            self.assertEqual((pool_only_dry["transition"], pool_only_dry["state_updated"], pool_only["transition"], pool_only["state_updated"], pool_again["transition"], pool_again["state_updated"], then_direct["transition"]), ("incomplete", False, "incomplete", True, "incomplete", False, "recovered"))
+            direct_only2 = run(leg_path2, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_PASS, "direct ok", detail={"source": "service_status"})), 1)
+            both_pass2 = run(leg_path2, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_PASS, "pool ok", detail={"source": "readyz"}), DoctorCheck("fleet.worker_host", STATUS_PASS, "direct ok", detail={"source": "service_status"})), 2)
+            self.assertEqual((direct_only2["transition"], both_pass2["transition"]), ("incomplete", "recovered"))
+            self.assertEqual(fleet_heartbeat._merge_worker_failed_modes({"worker_failed_modes": ["pool"]}, {"cloud_gate_url": gate}), ["direct", "pool"])
+            self.assertTrue(fleet_heartbeat._is_covered_entry_fresh(leg_entry, [{"status": "ok", "checked_at": (T0 + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"), "scope": {**leg_scope, "worker_probe_modes": ["pool"]}}]))
+            self.assertFalse(fleet_heartbeat._is_covered_entry_fresh(leg_entry, [{"status": "ok", "checked_at": (T0 + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"), "scope": leg_scope}]))
+
+            # 2. Direct fleet.worker_host failure recovers when the pool disappears and both direct service_status checks pass (but not on partial or offline checks).
+            wh_path = root / "worker_host_pool_gone.json"
+            run(wh_path, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_PASS, "pool ok", detail={"source": "readyz"}), DoctorCheck("fleet.worker_version", STATUS_PASS, "pool ok", detail={"source": "readyz"}), DoctorCheck("fleet.worker_host", STATUS_FAIL, "drifted", detail={"source": "service_status"})), 0, worker_host="local")
+            partial_direct = run(wh_path, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_PASS, "direct ok", detail={"source": "service_status"})), 1, worker_host="local")
+            offline_direct = run(wh_path, doc(DoctorCheck("fleet.worker_online", STATUS_PASS, "direct ok", detail={"source": "service_status"}), DoctorCheck("fleet.worker_version", STATUS_PASS, "direct ok", detail={"source": "service_status"})), 1, worker_host="local", offline=True)
+            full_direct_rec = run(wh_path, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_PASS, "direct ok", detail={"source": "service_status"}), DoctorCheck("fleet.worker_version", STATUS_PASS, "direct ok", detail={"source": "service_status"})), 2, worker_host="local")
+            self.assertEqual((partial_direct["transition"], offline_direct["transition"], full_direct_rec["transition"]), ("incomplete", "incomplete", "recovered"))
+            wh_503 = root / "worker_host_503.json"
+            run(wh_503, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_host", STATUS_FAIL, "down", detail={"source": "service_status"})), 0, worker_host="local")
+            cleared_while_503 = run(wh_503, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_FAIL, "503"), DoctorCheck("fleet.worker_online", STATUS_PASS, "direct ok", detail={"source": "service_status"}), DoctorCheck("fleet.worker_version", STATUS_PASS, "direct ok", detail={"source": "service_status"})), 1, worker_host="local")
+            pool_back = run(wh_503, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_PASS, "pool ok", detail={"source": "readyz"}), DoctorCheck("fleet.worker_version", STATUS_PASS, "pool ok", detail={"source": "readyz"})), 2)
+            self.assertEqual((cleared_while_503["transition"], cleared_while_503["failing_checks"], pool_back["transition"]), ("changed", ["fleet.cloud_gate.readyz"], "recovered"))
+
+            # 3a. Per-check failure modes stay isolated: pool failure on worker_online + direct failure on worker_version recover independently.
+            split_path = root / "split_modes.json"
+            run(split_path, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_FAIL, "0 workers", detail={"source": "readyz"}), DoctorCheck("fleet.worker_version", STATUS_PASS, "ok", detail={"source": "readyz"})), 0)
+            both_step = run(split_path, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_FAIL, "503"), DoctorCheck("fleet.worker_online", STATUS_PASS, "local ok", detail={"source": "service_status"}), DoctorCheck("fleet.worker_version", STATUS_FAIL, "drift", detail={"source": "service_status"})), 1)
+            ver_fixed = run(split_path, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_FAIL, "503"), DoctorCheck("fleet.worker_online", STATUS_PASS, "local ok", detail={"source": "service_status"}), DoctorCheck("fleet.worker_version", STATUS_PASS, "aligned", detail={"source": "service_status"})), 2)
+            pool_fixed = run(split_path, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_PASS, "1 worker", detail={"source": "readyz"}), DoctorCheck("fleet.worker_version", STATUS_PASS, "aligned", detail={"source": "readyz"})), 3)
+            self.assertEqual((both_step["failing_checks"], ver_fixed["failing_checks"], pool_fixed["transition"]), (["fleet.cloud_gate.readyz", "fleet.worker_online", "fleet.worker_version"], ["fleet.cloud_gate.readyz", "fleet.worker_online"], "recovered"))
+
+            # 3b. Same check failing in pool then direct prunes direct once direct passes, allowing subsequent pool recovery without --worker-host.
+            prune_path = root / "prune_modes.json"
+            run(prune_path, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_FAIL, "0 workers", detail={"source": "readyz"})), 0)
+            run(prune_path, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_FAIL, "503"), DoctorCheck("fleet.worker_online", STATUS_FAIL, "down", detail={"source": "service_status"})), 1)
+            run(prune_path, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_FAIL, "503"), DoctorCheck("fleet.worker_online", STATUS_PASS, "up", detail={"source": "service_status"})), 2)
+            pruned_scope = fleet_heartbeat.load_heartbeat_state(prune_path)["scope"]
+            rec_after_prune = run(prune_path, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_PASS, "1 worker", detail={"source": "readyz"})), 3)
+            self.assertEqual((pruned_scope["worker_failed_checks"], pruned_scope["worker_failed_modes"], rec_after_prune["transition"]), ({"fleet.worker_online": ["pool"]}, ["pool"], "recovered"))
+
+            # 3c. Unrelated unverified check (skip_smoke) does not pin an already-recovered worker failure mode in saved state.
+            unrel_path = root / "unrelated_carry.json"
+            fleet_heartbeat.run_fleet_heartbeat(state_file=unrel_path, cloud_gate_url=gate, fleet_doctor_fn=doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_FAIL, "0 workers", detail={"source": "readyz"})), runners_smoke_fn=lambda **_k: _smoke(("claude", False, "auth_error")), now_fn=lambda: T0, env={}, home=root)
+            fleet_heartbeat.run_fleet_heartbeat(state_file=unrel_path, cloud_gate_url=gate, skip_smoke=True, fleet_doctor_fn=doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_PASS, "1 worker", detail={"source": "readyz"}), DoctorCheck("fleet.runners", STATUS_FAIL, "down")), now_fn=lambda: T0 + timedelta(hours=1), env={}, home=root)
+            unrel_scope = fleet_heartbeat.load_heartbeat_state(unrel_path)["scope"]
+            self.assertEqual((unrel_scope["worker_failed_checks"], unrel_scope["worker_failed_modes"]), ({}, []))
+
+            # 3d. Incomplete healthy runs preserve newly verified worker modes so subsequent complementary healthy runs recover cleanly.
+            inc_prune = root / "incomplete_prune.json"
+            run(inc_prune, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_FAIL, "0 workers", detail={"source": "readyz"})), 0)
+            run(inc_prune, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_FAIL, "503"), DoctorCheck("fleet.worker_online", STATUS_FAIL, "down", detail={"source": "service_status"})), 1)
+            inc_direct_ok = run(inc_prune, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_PASS, "up", detail={"source": "service_status"})), 2)
+            inc_pool_rec = run(inc_prune, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_PASS, "1 worker", detail={"source": "readyz"})), 3)
+            self.assertEqual((inc_direct_ok["transition"], inc_direct_ok["state_updated"], inc_pool_rec["transition"]), ("incomplete", True, "recovered"))
+            inc_split = root / "incomplete_split.json"
+            run(inc_split, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_FAIL, "0 workers", detail={"source": "readyz"}), DoctorCheck("fleet.worker_version", STATUS_PASS, "ok", detail={"source": "readyz"})), 0)
+            run(inc_split, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_FAIL, "503"), DoctorCheck("fleet.worker_online", STATUS_PASS, "up", detail={"source": "service_status"}), DoctorCheck("fleet.worker_version", STATUS_FAIL, "drift", detail={"source": "service_status"})), 1)
+            inc_split_direct = run(inc_split, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_PASS, "up", detail={"source": "service_status"}), DoctorCheck("fleet.worker_version", STATUS_PASS, "aligned", detail={"source": "service_status"})), 2)
+            inc_split_outage = run(inc_split, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_FAIL, "503"), DoctorCheck("fleet.worker_online", STATUS_PASS, "up", detail={"source": "service_status"}), DoctorCheck("fleet.worker_version", STATUS_PASS, "aligned", detail={"source": "service_status"})), 3)
+            inc_split_pool = run(inc_split, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_PASS, "1 worker", detail={"source": "readyz"}), DoctorCheck("fleet.worker_version", STATUS_PASS, "aligned", detail={"source": "readyz"})), 4)
+            self.assertEqual((inc_split_direct["transition"], inc_split_direct["state_updated"], inc_split_outage["failing_checks"], inc_split_pool["transition"]), ("incomplete", True, ["fleet.cloud_gate.readyz", "fleet.worker_online"], "recovered"))
+            inc_wh = root / "incomplete_worker_host.json"
+            run(inc_wh, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_FAIL, "0 workers", detail={"source": "readyz"}), DoctorCheck("fleet.worker_host", STATUS_FAIL, "down", detail={"source": "service_status"})), 0, worker_host="local")
+            inc_wh_direct = run(inc_wh, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_PASS, "up", detail={"source": "service_status"}), DoctorCheck("fleet.worker_version", STATUS_PASS, "aligned", detail={"source": "service_status"})), 1, worker_host="local")
+            inc_wh_pool = run(inc_wh, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_PASS, "1 worker", detail={"source": "readyz"}), DoctorCheck("fleet.worker_version", STATUS_PASS, "aligned", detail={"source": "readyz"})), 2)
+            self.assertEqual((inc_wh_direct["transition"], inc_wh_direct["state_updated"], inc_wh_pool["transition"]), ("incomplete", True, "recovered"))
 
 
 if __name__ == "__main__":
