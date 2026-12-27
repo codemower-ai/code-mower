@@ -7,6 +7,42 @@ later entries are regular releases.
 
 ## Unreleased
 
+## 3.5.0 — Cloud Gate Telemetry, Turnkey Decisions, Upgrade & Worker Resilience, Debouncer Hardening & Decomposition
+
+Code Mower 3.5.0 adds opt-in fail-open Cloud Gate `reviewer_run` telemetry,
+turnkey `code-mower decide --pr <N> --resolves <protected_path|pr_size>`
+decisions, hardened `self-update --refresh` (`UV_NO_CACHE=1`/retry) and
+persistent `worker-state.json` worker identity, shared-workstation Rule 8 and
+read-only preflight stale-base warnings, debouncer backpressure and
+`fleet_heartbeat.py` recovery fixes, isolated Devin post-review verification,
+and modular extractions from `reconciler.py` and `doctor_fleet.py`. See
+[release notes](docs/v350-release-notes.md) and
+[qualification contract](docs/v350-qualification.md) for all 11 merges since
+v3.4.0 (Ref #1596).
+
+- **Cloud Gate telemetry & worker metadata forwarding (#1603):** Adds opt-in,
+  fail-open Cloud Gate -> CodeMower.com `reviewer_run` telemetry
+  (`github_app/cloud_telemetry.py`, gated on `CODE_MOWER_CLOUD_ENDPOINT` +
+  `CODE_MOWER_CLOUD_TOKEN`) with worker verdict metadata forwarding.
+- **Upgrade resilience, persistent worker identity & P2 follow-ups (#1599, #1601, #1607):**
+  Hardens `self_update.py --refresh` (`UV_NO_CACHE=1`/retry), persists
+  `~/.local/state/code-mower/worker-state.json`, and resolves `worker_service.py`
+  short-hostname domain collisions (closes #1585, #1607); resolves
+  `fleet_heartbeat.py` worker-mode recovery edge cases (closes #1581, #1601);
+  hardens `github_app/debounce.py` backpressure retries, pending-key cap, and
+  coalesced delivery ack cleanup (closes #1586, #1599).
+- **Turnkey decisions, shared-workstation rules & isolation (#1594, #1597, #1598):**
+  Adds `code-mower decide --pr <N> --resolves <protected_path|pr_size>` and
+  broadens `scripts/render_release.py` doc coverage (#1598); adds
+  Shared-Workstation Rule 8 in `agent_sync_rules.py` and
+  `integrations/devin-bot/playbook.md` plus read-only stale-base warnings in
+  `preflight.py` (#1597); isolates Devin post-review verification from
+  disposable checkout git files (#1594).
+- **Modular decomposition & release posture (#1593, #1595, #1600, #1602):**
+  Extracts `github_app/gate_decisions.py` (#1600) and `fleet_thin_upgrade.py`
+  (#1602), requires CodeMower.com point-release parity checks (#1593), and
+  aligns README, architecture, Slack posture, and v3.5.0 roadmap docs (#1595).
+
 ## 3.4.0 — CI Velocity, 45x CLI Module Import Speedup, Webhook Storm Debounce, Fleet Upgrade Reliability & Modular Decomposition
 
 Code Mower 3.4.0 delivers ~3x faster sharded PR CI, 45x faster cold CLI module
