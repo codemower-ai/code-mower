@@ -1485,13 +1485,15 @@ class DoctorFleetTests(unittest.TestCase):
 
     def test_fleet_thin_upgrade_reexports_and_manifest_contract(self) -> None:
         for name in (
-            "FLEET_UPGRADE_SCHEMA", "FLEET_UPGRADE_WORKFLOWS", "STANDALONE_PIN_PATH", "UPSTREAM_REPO",
+            "DEFAULT_TIMEOUT", "FLEET_UPGRADE_SCHEMA", "FLEET_UPGRADE_WORKFLOWS", "MAX_TIMEOUT",
+            "MAX_WORKFLOW_FILES", "STANDALONE_PIN_PATH", "UPSTREAM_REPO",
             "_DIRECT_SECRET_EXPR_RE", "_IMMUTABLE_RUNTIME_REF_RE", "_REQ_RUNTIME_REUSABLES", "_SHA40_RE",
-            "_THIN_USES_PATH_RE", "_UPSTREAM_URLS", "_apply_repo_thin_upgrade", "_input_value_compatible",
-            "_mapping_unique_value", "_plan_standalone_pin_upgrade", "_plan_thin_workflow_upgrade",
-            "_rewrite_pin_version_comment", "_safe_ref", "_scalar_replace_span",
-            "_valid_immutable_target_ref", "_valid_required_secret_val", "_verify_regular_git_path",
-            "render_fleet_upgrade_text",
+            "_STANDALONE_OVR_KEYS", "_THIN_USES_PATH_RE", "_UPSTREAM_URLS", "_apply_repo_thin_upgrade",
+            "_input_value_compatible", "_mapping_unique_value", "_plan_standalone_pin_upgrade",
+            "_plan_thin_workflow_upgrade", "_repo_has_embedded_identity_files", "_rewrite_pin_version_comment",
+            "_safe_ref", "_scalar_replace_span", "_valid_immutable_target_ref", "_valid_required_secret_val",
+            "_verify_regular_git_path", "_verify_upstream_reusables", "_workflow_pin_conflict",
+            "main_fleet", "render_fleet_upgrade_text", "run_fleet_upgrade",
         ):
             self.assertIs(getattr(doctor_fleet, name), getattr(fleet_thin_upgrade, name), name)
         self.assertIn("src/code_mower/fleet_thin_upgrade.py", {t for _, t, _ in PACKAGE_FILES})
