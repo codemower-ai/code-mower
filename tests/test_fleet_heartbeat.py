@@ -486,6 +486,12 @@ class FleetHeartbeatTests(unittest.TestCase):
             run(part_wh_rec_path, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_host", STATUS_FAIL, "down", detail={"source": "service_status"}), repos=("owner/repo",)), 0, worker_host="local")
             part_wh_rec = run(part_wh_rec_path, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_PASS, "ok", detail={"source": "service_status"}), DoctorCheck("fleet.worker_version", STATUS_PASS, "ok", detail={"source": "service_status"}), repos=("owner/repo", "owner/other")), 1, worker_host="local", skip_smoke=True)
             self.assertEqual((part_wh_rec["transition"], part_wh_rec["should_notify"], len(fleet_heartbeat.load_heartbeat_state(part_wh_rec_path)["targets"])), ("recovered", True, 1))
+            # Repeated partial unhealthy broad runs stay steady_unhealthy without re-notifying.
+            rep_part_path = root / "repeat_partial_unhealthy.json"
+            run(rep_part_path, doc(DoctorCheck("fleet.agent_rules", STATUS_FAIL, "drift"), repos=("owner/repo",)), 0)
+            rp1 = run(rep_part_path, doc(DoctorCheck("fleet.runners", STATUS_FAIL, "down"), repos=("owner/repo", "owner/other")), 1, skip_smoke=True)
+            rp2 = run(rep_part_path, doc(DoctorCheck("fleet.runners", STATUS_FAIL, "down"), repos=("owner/repo", "owner/other")), 2, skip_smoke=True)
+            self.assertEqual((rp1["transition"], rp1["should_notify"], rp2["transition"], rp2["should_notify"], rp2["failing_checks"]), ("changed", True, "steady_unhealthy", False, ["fleet.agent_rules", "fleet.runners"]))
             # Resolved fail-only config failure clears cleanly on a partial broad run; repeated worker failure kept in retained narrow slot prevents premature narrow recovery.
             cfg_rec_path = root / "partial_broad_config_rec.json"
             run(cfg_rec_path, doc(DoctorCheck("fleet.config", STATUS_FAIL, "invalid"), repos=("owner/repo",)), 0)

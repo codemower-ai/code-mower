@@ -128,8 +128,8 @@ def _ingest_response_accepted(parsed: Any, *, event_count: int) -> bool:
     if len(set(acc_vals)) > 1:
         return False
     if event_count > 0:
-        return bool(acc_vals) and (acc_vals[0] + dup_count >= event_count)
-    return True
+        return bool(acc_vals) and (acc_vals[0] + dup_count == event_count)
+    return (not acc_vals or acc_vals[0] == 0) and dup_count == 0
 
 class CloudGateTelemetryEmitter:
     """Bounded, non-blocking background uploader for Cloud Gate reviewer_run events."""

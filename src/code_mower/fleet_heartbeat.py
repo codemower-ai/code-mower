@@ -520,13 +520,9 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
         def _has_unprobed_worker_check(ce: Mapping[str, Any]) -> bool:
             csc, cchecks = ce.get("scope"), set(ce.get("failing_checks") or ()) | set(ce.get("warning_checks") or ())
             return any(_is_unprobed_worker(c, csc, cchecks) for c in cchecks)
-        def _is_fully_observed_partial(ce: Mapping[str, Any]) -> bool:
-            cchecks = set(ce.get("failing_checks") or ()) | set(ce.get("warning_checks") or ())
-            return bool(cchecks) and all(c in cur_fail_set or c in cur_warn_set or c in passed_checks for c in cchecks)
         prunable_covered = {
             k for k in covered_keys
-            if (_scope_covers(cur_scope, targets_map[k].get("scope")) and (k not in active_covered_keys or (_entry_required_worker_modes(targets_map[k]) <= set(cur_scope.get("worker_probe_modes") or ()) and not _has_unprobed_worker_check(targets_map[k]))))
-            or (k in active_covered_keys and not _scope_covers(cur_scope, targets_map[k].get("scope")) and _is_fully_observed_partial(targets_map[k]) and not _has_unprobed_worker_check(targets_map[k]))
+            if _scope_covers(cur_scope, targets_map[k].get("scope")) and (k not in active_covered_keys or (_entry_required_worker_modes(targets_map[k]) <= set(cur_scope.get("worker_probe_modes") or ()) and not _has_unprobed_worker_check(targets_map[k])))
         }
         retained_covered = [k for k in active_covered_keys if k not in prunable_covered]
         retained_set = set(retained_covered)
@@ -553,9 +549,11 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
             full_cover = _scope_covers(cur_scope, csc)
             unv_f = {c for c in (ce.get("failing_checks") or ()) if _is_unverified(c, cur_scope, csc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed, prev_checks=cchecks)}
             unv_w = {c for c in (ce.get("warning_checks") or ()) if c not in unv_f and _is_unverified(c, cur_scope, csc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed, prev_checks=cchecks)}
-            ret_unv_fail_set.update(unv_f); ret_unv_warn_set.update(unv_w)  # noqa: E702
             if not full_cover and status != STATUS_OK:
-                continue
+                _self_ver = lambda c: c.startswith(("smoke.", "fleet.worker_", "fleet.worker.")) or c in {"fleet.worker", "fleet.config", "fleet.repos"}  # noqa: E731
+                unv_f = unv_f | {c for c in (ce.get("failing_checks") or ()) if c not in passed_checks and not _self_ver(c)}
+                unv_w = (unv_w | {c for c in (ce.get("warning_checks") or ()) if c not in passed_checks and not _self_ver(c)}) - unv_f
+            ret_unv_fail_set.update(unv_f); ret_unv_warn_set.update(unv_w)  # noqa: E702
             rem_f = sorted(unv_f | (cchecks & cur_fail_set))
             rem_w = sorted((unv_w | (cchecks & cur_warn_set)) - set(rem_f))
             if not rem_f and not rem_w:

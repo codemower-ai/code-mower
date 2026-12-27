@@ -318,7 +318,7 @@ def _parse_verdict_artifact(artifact_dir: Path, *, repo: str, pr_number: int, he
         has_exact_total = (not diff_truncated) and (
             (not raw_trunc and raw_src is not None)
             or (type(raw_total) is int and 0 <= raw_total <= publication.MAX_FINDING_LINE and raw_total > raw_len)
-            or extracted_count > len(sanitized_findings)
+            or (raw_src is None and extracted_count > len(sanitized_findings))
         )
         findings_count: int | None = extracted_count if has_exact_total else None
     else:

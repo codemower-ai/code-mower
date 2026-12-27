@@ -135,6 +135,9 @@ class CloudGateTelemetryTests(unittest.TestCase):
         # Partial batch acceptance, conflicting/malformed acknowledgements fail; valid 200/202/204 and idempotent duplicate responses succeed.
         for bad_ack, cnt in (
             ({"ok": True, "accepted": 1}, 2),
+            ({"ok": True, "accepted": 5}, 1),
+            ({"ok": True, "accepted": 1, "duplicates": 1}, 1),
+            ({"ok": True, "accepted": 1}, 0),
             ({"ok": True}, 1),
             ({"ok": True, "accepted": False}, 0),
             ({"ok": True, "accepted": True}, 1),
@@ -202,6 +205,7 @@ class CloudGateTelemetryTests(unittest.TestCase):
             for payload_meta, expected_cnt, expected_sev in (
                 ({"lane_id": "codex", "repo": "acme/demo", "pr_number": 81, "head_sha_start": sha, "head_sha_end": sha, "verdict": "BLOCKED", "findings_truncated": True, "findings_total": 1, "findings": [many_findings[0]], "severity_counts": {"P0": 1, "P1": 0, "P2": 0, "P3": 0}}, None, None),
                 ({"lane_id": "codex", "repo": "acme/demo", "pr_number": 81, "head_sha_start": sha, "head_sha_end": sha, "verdict": "BLOCKED", "include_structured_findings": True, "findings_truncated": True, "findings_total": 1, "findings": [many_findings[0]], "severity_counts": {"P0": 1, "P1": 0, "P2": 0, "P3": 0}}, None, None),
+                ({"lane_id": "codex", "repo": "acme/demo", "pr_number": 81, "head_sha_start": sha, "head_sha_end": sha, "verdict": "BLOCKED", "include_structured_findings": True, "findings_truncated": True, "findings": many_findings}, None, None),
                 ({"lane_id": "codex", "repo": "acme/demo", "pr_number": 81, "head_sha_start": sha, "head_sha_end": sha, "verdict": "BLOCKED", "include_structured_findings": True, "diff_truncated": True, "findings_total": 1, "findings": [many_findings[0]], "severity_counts": {"P0": 1, "P1": 0, "P2": 0, "P3": 0}}, None, None),
                 ({"lane_id": "codex", "repo": "acme/demo", "pr_number": 81, "head_sha_start": sha, "head_sha_end": sha, "verdict": "BLOCKED", "diff_truncated": True, "findings_total": 1, "findings": [many_findings[0]], "severity_counts": {"P0": 1, "P1": 0, "P2": 0, "P3": 0}}, None, None),
                 ({"lane_id": "codex", "repo": "acme/demo", "pr_number": 81, "head_sha_start": sha, "head_sha_end": sha, "verdict": "BLOCKED", "include_structured_findings": True, "findings_truncated": True, "findings_total": 12, "findings": [many_findings[0]], "severity_counts": {"P0": 1, "P1": 0, "P2": 11, "P3": 0}}, 12, {"P0": 1, "P1": 0, "P2": 11, "P3": 0}),
