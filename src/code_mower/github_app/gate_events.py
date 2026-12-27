@@ -1,5 +1,4 @@
 """Opt-in, fail-open, metadata-only Cloud Gate -> codemower.com internal events emitter."""
-
 from __future__ import annotations
 
 import hashlib, hmac, json, logging, math, os, re, threading, time  # noqa: E401
@@ -14,10 +13,7 @@ from .. import audit_publication as publication, vendor_families
 from ..cloud_client.bundle import UNSAFE_METADATA_VALUE_PATTERNS
 from ..cloud_client.events import utc_now
 from ..provider_registry import REFERENCE_PROVIDERS
-from .cloud_telemetry import (
-    CLOUD_ENDPOINT_ENV, DEFAULT_HTTP_TIMEOUT_SECONDS, DEFAULT_MAX_QUEUE_SIZE, MAX_RESPONSE_BYTES,
-    _NoRedirectHandler, _validate_endpoint,
-)
+from .cloud_telemetry import CLOUD_ENDPOINT_ENV, DEFAULT_HTTP_TIMEOUT_SECONDS, DEFAULT_MAX_QUEUE_SIZE, MAX_RESPONSE_BYTES, _NoRedirectHandler, _validate_endpoint
 
 _LOGGER = logging.getLogger(__name__)
 GATE_S2S_SECRET_ENV, GATE_EVENTS_ENDPOINT_ENV = "CODE_MOWER_GATE_S2S_SECRET", "CODE_MOWER_GATE_EVENTS_ENDPOINT"
@@ -42,10 +38,8 @@ _UNSAFE_VALUE_PATTERNS = (*UNSAFE_METADATA_VALUE_PATTERNS, *publication.SECRET_O
 
 def resolve_gate_events_endpoint(env: Mapping[str, str] | None = None, *, allow_insecure_localhost: bool = True) -> str | None:
     src = os.environ if env is None else env
-    if explicit := str(src.get(GATE_EVENTS_ENDPOINT_ENV) or "").strip():
-        return _validate_endpoint(explicit, allow_insecure_localhost=allow_insecure_localhost)
-    if not (cloud_ep := str(src.get(CLOUD_ENDPOINT_ENV) or "").strip()):
-        return None
+    if explicit := str(src.get(GATE_EVENTS_ENDPOINT_ENV) or "").strip(): return _validate_endpoint(explicit, allow_insecure_localhost=allow_insecure_localhost)  # noqa: E701
+    if not (cloud_ep := str(src.get(CLOUD_ENDPOINT_ENV) or "").strip()): return None  # noqa: E701
     parsed = urlparse.urlsplit(_validate_endpoint(cloud_ep, allow_insecure_localhost=allow_insecure_localhost))
     path = parsed.path.rstrip("/")
     new_path = path if path.endswith(GATE_EVENTS_PATH) else (f"{path[:-11]}{GATE_EVENTS_PATH}" if path.endswith("/api/ingest") else f"{path}{GATE_EVENTS_PATH}")
@@ -54,8 +48,7 @@ def resolve_gate_events_endpoint(env: Mapping[str, str] | None = None, *, allow_
 def compute_gate_request_signature(secret: str, timestamp_seconds: int, method: str, path_with_query: str, raw_body: bytes | str = b"") -> str:
     """Compute ``sha256=<hex>`` matching ``codemower.com/src/lib/gate-s2s-auth.ts``."""
     norm_method = str(method or "").strip().upper()
-    if not isinstance(secret, str) or not secret or type(timestamp_seconds) is not int or timestamp_seconds < 0 or not norm_method:
-        raise ValueError("invalid secret, timestamp_seconds, or method")
+    if not isinstance(secret, str) or not secret or type(timestamp_seconds) is not int or timestamp_seconds < 0 or not norm_method: raise ValueError("invalid secret, timestamp_seconds, or method")  # noqa: E701
     norm_path = str(path_with_query or "/")
     norm_path = norm_path if norm_path.startswith("/") else f"/{norm_path}"
     body_bytes = raw_body.encode("utf-8") if isinstance(raw_body, str) else bytes(raw_body)
@@ -63,37 +56,27 @@ def compute_gate_request_signature(secret: str, timestamp_seconds: int, method: 
     return f"sha256={hmac.new(secret.encode('utf-8'), signing_input.encode('utf-8'), hashlib.sha256).hexdigest()}"
 
 def find_forbidden_content_key(value: Any, *, max_depth: int = 16, _path: str = "", _depth: int = 0) -> str | None:
-    if _depth > max_depth:
-        return _path or "[max_depth_exceeded]"
+    if _depth > max_depth: return _path or "[max_depth_exceeded]"  # noqa: E701
     is_seq = isinstance(value, (list, tuple))
-    items = enumerate(value) if is_seq else (value.items() if isinstance(value, Mapping) else ())
-    for key, nested in items:
+    for key, nested in (enumerate(value) if is_seq else (value.items() if isinstance(value, Mapping) else ())):
         nxt = f"{_path}[{key}]" if is_seq else (f"{_path}.{key}" if _path else str(key))
-        if isinstance(value, Mapping) and str(key).lower() in FORBIDDEN_CONTENT_KEYS:
-            return nxt
-        if (hit := find_forbidden_content_key(nested, max_depth=max_depth, _path=nxt, _depth=_depth + 1)) is not None:
-            return hit
+        if isinstance(value, Mapping) and str(key).lower() in FORBIDDEN_CONTENT_KEYS: return nxt  # noqa: E701
+        if (hit := find_forbidden_content_key(nested, max_depth=max_depth, _path=nxt, _depth=_depth + 1)) is not None: return hit  # noqa: E701
     return None
 
 def _is_safe_scalar(val: Any) -> bool:
     return isinstance(val, _SCALAR_TYPES) and (not isinstance(val, str) or not any(p.search(val) for p in _UNSAFE_VALUE_PATTERNS))
 
 def _validate_wire_metadata_payload(parsed: Any) -> None:
-    if not isinstance(parsed, dict) or parsed.get("schema_version") != GATE_EVENT_SCHEMA_VERSION or find_forbidden_content_key(parsed) is not None:
-        raise ValueError("invalid or forbidden gate event payload")
+    if not isinstance(parsed, dict) or parsed.get("schema_version") != GATE_EVENT_SCHEMA_VERSION or find_forbidden_content_key(parsed) is not None: raise ValueError("invalid or forbidden gate event payload")  # noqa: E701
     if parsed.get("event_kind") == "pr_lifecycle":
-        if not set(parsed).issubset(PR_LIFECYCLE_ALLOWED_KEYS) or not all(_is_safe_scalar(v) for v in parsed.values()):
-            raise ValueError("unexpected or unsafe pr_lifecycle field")
+        if not set(parsed).issubset(PR_LIFECYCLE_ALLOWED_KEYS) or not all(_is_safe_scalar(v) for v in parsed.values()): raise ValueError("unexpected or unsafe pr_lifecycle field")  # noqa: E701
         return
-    if not set(parsed).issubset(GATE_EVENT_ALLOWED_KEYS) or parsed.get("last_error") is not None:
-        raise ValueError("unexpected gate event field")
+    if not set(parsed).issubset(GATE_EVENT_ALLOWED_KEYS) or parsed.get("last_error") is not None: raise ValueError("unexpected gate event field")  # noqa: E701
     lanes, usage = parsed.get("lane_summaries", []), parsed.get("usage_telemetry", {})
-    if not isinstance(lanes, list) or len(lanes) > 32 or not all(isinstance(i, dict) and set(i).issubset(LANE_SUMMARY_ALLOWED_KEYS) and all(_is_safe_scalar(v) for v in i.values()) for i in lanes):
-        raise ValueError("invalid lane_summaries metadata")
-    if not isinstance(usage, dict) or not set(usage).issubset(USAGE_TELEMETRY_ALLOWED_KEYS) or not all(_is_safe_scalar(v) for v in usage.values()):
-        raise ValueError("invalid usage_telemetry metadata")
-    if not all(_is_safe_scalar(v) for k, v in parsed.items() if k not in {"lane_summaries", "usage_telemetry"}):
-        raise ValueError("unsafe gate event field")
+    if not isinstance(lanes, list) or len(lanes) > 32 or not all(isinstance(i, dict) and set(i).issubset(LANE_SUMMARY_ALLOWED_KEYS) and all(_is_safe_scalar(v) for v in i.values()) for i in lanes): raise ValueError("invalid lane_summaries metadata")  # noqa: E701
+    if not isinstance(usage, dict) or not set(usage).issubset(USAGE_TELEMETRY_ALLOWED_KEYS) or not all(_is_safe_scalar(v) for v in usage.values()): raise ValueError("invalid usage_telemetry metadata")  # noqa: E701
+    if not all(_is_safe_scalar(v) for k, v in parsed.items() if k not in {"lane_summaries", "usage_telemetry"}): raise ValueError("unsafe gate event field")  # noqa: E701
 
 def _pos_int(val: Any, name: str, max_val: int = JS_MAX_SAFE_INT) -> int:
     if type(val) is not int or val <= 0 or val > max_val: raise ValueError(f"{name} must be a positive integer")  # noqa: E701
@@ -117,11 +100,8 @@ def _https_url(raw: Any, max_len: int) -> str | None:
     return None
 
 def map_verdict_to_gate_state(state: str, reasons: Sequence[str] = ()) -> str:
-    norm_state = str(state or "").strip().lower()
-    if norm_state == "success":
-        return "ready"
-    if any((r := str(x or "").strip().lower()) in _NEEDS_YOU_REASONS or "owner" in r or "gate_override" in r for x in reasons if str(x or "").strip()):
-        return "needs_you"
+    if (norm_state := str(state or "").strip().lower()) == "success": return "ready"  # noqa: E701
+    if any((r := str(x or "").strip().lower()) in _NEEDS_YOU_REASONS or "owner" in r or "gate_override" in r for x in reasons if str(x or "").strip()): return "needs_you"  # noqa: E701
     return "needs_fix" if norm_state in {"failure", "error"} else "waiting"
 
 def sanitize_lane_summary(entry: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -226,20 +206,17 @@ class GateEventEmitter:
         return False
     def enqueue(self, payload: Mapping[str, Any]) -> bool:
         try:
-            if not isinstance(payload, Mapping):
-                raise ValueError("payload must be a mapping")
+            if not isinstance(payload, Mapping): raise ValueError("payload must be a mapping")  # noqa: E701
             body = json.dumps(dict(payload), sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
             if len(body) > GATE_EVENT_MAX_BYTES: raise ValueError("payload exceeds GATE_EVENT_MAX_BYTES")  # noqa: E701
             _validate_wire_metadata_payload(json.loads(body.decode("utf-8")))
-        except Exception as exc:
-            return self._drop("Cloud Gate event payload rejected (%s)", type(exc).__name__)
+        except Exception as exc: return self._drop("Cloud Gate event payload rejected (%s)", type(exc).__name__)  # noqa: E701
         with self._cond:
             if self._closed or len(self._queue) >= self._max_queue_size:
                 self._dropped += 1
                 if not self._closed: _LOGGER.warning("Cloud Gate event queue full (%d); dropping event", self._max_queue_size)  # noqa: E701
                 return False
-            self._queue.append(body)
-            self._enqueued += 1
+            self._queue.append(body); self._enqueued += 1  # noqa: E702
             if self._thread is None:
                 self._thread = threading.Thread(target=self._run, name="cm-gate-events", daemon=True)
                 self._thread.start()

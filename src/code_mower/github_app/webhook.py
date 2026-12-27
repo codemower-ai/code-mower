@@ -130,7 +130,7 @@ class WebhookEvent:
     check_run_name: str = ""
     check_run_status: str = ""
     check_run_app_slug: str = ""
-    pr_merged: bool = False
+    pr_merged: bool | None = None
     pr_event_at: str = ""
 
     @property
@@ -293,7 +293,7 @@ def parse_webhook_event(
     push_ref = ""
     default_branch = metadata(200, "repository", "default_branch")
     push_touches_policy = False
-    pr_merged = False
+    pr_merged: bool | None = None
     pr_event_at = ""
 
     if event_type in {"pull_request", "pull_request_review"}:
@@ -301,8 +301,9 @@ def parse_webhook_event(
         if isinstance(pr_obj, Mapping):
             pr_number = _positive_int_or_none(pr_obj.get("number"))
             if event_type == "pull_request":
-                pr_merged = pr_obj.get("merged") is True
-                ts_keys = ("merged_at", "closed_at", "updated_at") if (action == "closed" and pr_merged) else (("closed_at", "updated_at") if action == "closed" else (("created_at", "updated_at") if action == "opened" else ("updated_at",)))
+                raw_merged = pr_obj.get("merged")
+                pr_merged = raw_merged if type(raw_merged) is bool else None
+                ts_keys = ("merged_at", "closed_at", "updated_at") if (action == "closed" and pr_merged is True) else (("closed_at", "updated_at") if action == "closed" else (("created_at", "updated_at") if action == "opened" else ("updated_at",)))
                 pr_event_at = next((v for k in ts_keys if (v := metadata(64, "pull_request", k))), "")
             head_obj = pr_obj.get("head")
             if isinstance(head_obj, Mapping):

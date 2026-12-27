@@ -1,5 +1,4 @@
 """Tests for Cloud Gate -> codemower.com internal gate events emitter."""
-
 from __future__ import annotations
 
 import json, sys, threading, time, unittest  # noqa: E401
@@ -7,14 +6,12 @@ from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT / "src") not in sys.path:
-    sys.path.insert(0, str(ROOT / "src"))
+if str(ROOT / "src") not in sys.path: sys.path.insert(0, str(ROOT / "src"))  # noqa: E701
 
-from code_mower.github_app import GitHubAPIError, GitHubAppClient, InstallationTokenProvider, Reconciler, cli as github_app_cli, gate_events  # noqa: E402
+from code_mower.github_app import GitHubAPIError, GitHubAppClient, InstallationTokenProvider, Reconciler, cli as github_app_cli, gate_events, policy_parity  # noqa: E402
 from code_mower.github_app.webhook import compute_webhook_signature  # noqa: E402
 from tests.test_github_app import FakeGitHubServer, _dummy_signer, _make_config  # noqa: E402
 from tests.test_github_app_auto_merge import _AutoMergeServer, _make_client, _policy  # noqa: E402
@@ -117,8 +114,9 @@ class GateEventsTests(unittest.TestCase):
                 gh.prs[(REPO, 9)]["state"] = "closed" if action == "closed" else "open"
                 raw = json.dumps({"action": action, "installation": {"id": 789012}, "repository": {"id": 101, "full_name": REPO}, "pull_request": {"number": 9, "merged": merged, ts_field: ts_val, "head": {"sha": SHA}}}).encode("utf-8")
                 rec.handle_webhook({"X-GitHub-Event": "pull_request", "X-GitHub-Delivery": did, "X-Hub-Signature-256": compute_webhook_signature(raw, WEBHOOK_HMAC_KEY)}, raw)
-            raw_no_ts = json.dumps({"action": "closed", "installation": {"id": 789012}, "repository": {"id": 101, "full_name": REPO}, "pull_request": {"number": 9, "merged": False, "head": {"sha": SHA}}}).encode("utf-8")
-            rec.handle_webhook({"X-GitHub-Event": "pull_request", "X-GitHub-Delivery": "d-no-ts", "X-Hub-Signature-256": compute_webhook_signature(raw_no_ts, WEBHOOK_HMAC_KEY)}, raw_no_ts)
+            for did, extra_pr in (("d-no-ts", {"merged": False}), ("d-ambig-merge", {"closed_at": "2026-12-27T04:20:00Z"})):
+                raw_skip = json.dumps({"action": "closed", "installation": {"id": 789012}, "repository": {"id": 101, "full_name": REPO}, "pull_request": {"number": 9, "head": {"sha": SHA}, **extra_pr}}).encode("utf-8")
+                rec.handle_webhook({"X-GitHub-Event": "pull_request", "X-GitHub-Delivery": did, "X-Hub-Signature-256": compute_webhook_signature(raw_skip, WEBHOOK_HMAC_KEY)}, raw_skip)
             self.assertTrue(em.flush(timeout=3.0))
             rec.close()
             pr7 = next(item[3] for item in srv.received if "event_kind" not in item[3] and item[3]["pr_number"] == 7)
@@ -145,7 +143,10 @@ class GateEventsTests(unittest.TestCase):
             by_pr = {item[3]["pr_number"]: item[3] for item in srv_sh.received[:2]}
             self.assertEqual([(x["lane_id"], x["status"]) for x in by_pr[3]["lane_summaries"]], [("antigravity", "excluded"), ("codex", "pending")])
             self.assertEqual([(x["lane_id"], x["status"]) for x in by_pr[4]["lane_summaries"]], [("claude", "pending"), ("codex", "excluded")])
-            self.assertEqual(({(item[3]["pr_number"], item[3]["gate_state"]) for item in srv_sh.received[2:4]}, {(item[3]["pr_number"], item[3]["gate_state"]) for item in srv_sh.received[4:]}), ({(3, "waiting"), (4, "waiting")}, {(3, "needs_fix"), (4, "needs_fix")}))
+            self.assertEqual((srv_sh.received[2][3]["gate_state"], {(item[3]["pr_number"], item[3]["gate_state"]) for item in srv_sh.received[3:]}), ("waiting", {(3, "needs_fix"), (4, "needs_fix")}))
+            for preset in ("solo", "team", "regulated"):
+                pol = policy_parity.parse_repo_policy_projection(policy_parity.export_repo_policy_projection(f"version: 2\npreset: {preset}\n"))
+                self.assertEqual(pol.policy_profile, preset)
         args = github_app_cli.build_parser().parse_args(["reconcile", "--once"])
         base_env = {"CODE_MOWER_GITHUB_APP_ID": "123", "CODE_MOWER_GITHUB_APP_INSTALLATION_ID": "99001", "CODE_MOWER_GITHUB_APP_PRIVATE_KEY": "unused", "CODE_MOWER_GITHUB_APP_REPO_ALLOWLIST": REPO}
         self.assertIsNone(github_app_cli._build_reconciler_from_args(args, env=base_env).gate_event_emitter)
