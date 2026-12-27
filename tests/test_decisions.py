@@ -868,6 +868,159 @@ Findings:
             rc = decisions.main(["--pr", "42", "--repo", "acme/widget", "--approve-protected-path", "--head-sha", HEAD_SHA, "--post", "--wait"])
         self.assertEqual((rc, "HTTP 403: Resource not accessible" in err_http.getvalue(), "ghp_never_leak" in err_http.getvalue()), (1, True, False))
 
+    def test_repeatable_waive_single_backwards_compat_and_multi_roundtrip(self) -> None:
+        from code_mower.github_app import policy_parity
+
+        f1, f2 = "codex:11111111111111111111", "claude:22222222222222222222"
+        # Single --waive stays 100% backwards compatible in Markdown and --json.
+        with redirect_stdout(io.StringIO()) as out_single:
+            self.assertEqual(decisions.main(["--pr", "42", "--waive", f1, "--head-sha", HEAD_SHA, "--note", "Accepted"]), 0)
+        with redirect_stdout(io.StringIO()) as out_single_json:
+            self.assertEqual(decisions.main(["--pr", "42", "--waive", f1, "--head-sha", HEAD_SHA, "--note", "Accepted", "--json"]), 0)
+        single_payload = json.loads(out_single_json.getvalue())
+        self.assertEqual(set(single_payload.keys()), {"decision", "marker", "body"})
+        self.assertEqual(single_payload["body"], out_single.getvalue())
+        self.assertEqual(single_payload["decision"]["id"], "D-WAIVE-42-codex-11111111")
+        self.assertEqual(single_payload["decision"]["finding_id"], f1)
+
+        # Multiple --waive renders one readable comment with all markers and resolves PR head once.
+        with (
+            mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}, clear=False),
+            mock.patch.object(decisions, "_detect_repo_slug", return_value="acme/widget"),
+            mock.patch.object(decisions, "_fetch_pr_head_sha", return_value=HEAD_SHA) as m_sha,
+            redirect_stdout(io.StringIO()) as out_multi,
+        ):
+            self.assertEqual(
+                decisions.main(["--pr", "42", "--waive", f1, "--waive", f2, "--note", "Accepted together"]),
+                0,
+            )
+        m_sha.assert_called_once_with("acme/widget", 42, token="tok")
+        body_multi = out_multi.getvalue()
+        self.assertEqual(body_multi.count("Accepted together"), 1)
+        self.assertIn(f"`{f1}`", body_multi)
+        self.assertIn(f"`{f2}`", body_multi)
+        parsed = decisions.parse_decision_markers(body_multi)
+        self.assertEqual(
+            [(r.id, r.scope, r.finding_id, r.by, r.head_sha, r.ref, r.resolves) for r in parsed],
+            [
+                ("D-WAIVE-42-codex-11111111", "finding", f1, "owner", HEAD_SHA, HEAD_SHA, ""),
+                ("D-WAIVE-42-claude-22222222", "finding", f2, "owner", HEAD_SHA, HEAD_SHA, ""),
+            ],
+        )
+        # Round-trips through policy_parity with strict SHA binding and covers multi-finding audits.
+        comment = {"id": 601, "user": {"login": "repo-owner"}, "body": body_multi}
+        trusted, prot = policy_parity.collect_trusted_decisions([comment], authorities=("repo-owner",), owner_authorities=("repo-owner",), head_sha=HEAD_SHA, pr_author="builder-bot")
+        trusted_other, _ = policy_parity.collect_trusted_decisions([comment], authorities=("repo-owner",), owner_authorities=("repo-owner",), head_sha="f" * 40, pr_author="builder-bot")
+        self.assertEqual(([r.finding_id for r in trusted], prot, trusted_other), ([f1, f2], False, ()))
+
+        # Multiple --waive --json uses plural decisions/markers shape.
+        with redirect_stdout(io.StringIO()) as out_multi_json:
+            self.assertEqual(decisions.main(["--pr", "42", "--waive", f1, "--waive", f2, "--head-sha", HEAD_SHA, "--json"]), 0)
+        multi_payload = json.loads(out_multi_json.getvalue())
+        self.assertEqual(set(multi_payload.keys()), {"decisions", "markers", "body"})
+        self.assertEqual([d["finding_id"] for d in multi_payload["decisions"]], [f1, f2])
+        self.assertEqual(len(multi_payload["markers"]), 2)
+        self.assertEqual(decisions.parse_decision_markers(multi_payload["body"]), parsed)
+
+    def test_repeatable_waive_post_and_post_wait(self) -> None:
+        from code_mower import decide_wait
+
+        f1, f2 = "codex:11111111111111111111", "codex:22222222222222222222"
+        # --post sends one multi-marker comment and includes comment_url in --json.
+        with (
+            mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}, clear=False),
+            mock.patch.object(decisions, "_post_issue_comment", return_value="https://github.com/acme/widget/pull/42#issuecomment-88") as m_post,
+            redirect_stdout(io.StringIO()) as out_post,
+        ):
+            self.assertEqual(decisions.main(["--pr", "42", "--repo", "acme/widget", "--waive", f1, "--waive", f2, "--head-sha", HEAD_SHA, "--post", "--json"]), 0)
+        m_post.assert_called_once()
+        posted_body = m_post.call_args.args[2]
+        self.assertEqual([r.finding_id for r in decisions.parse_decision_markers(posted_body)], [f1, f2])
+        post_payload = json.loads(out_post.getvalue())
+        self.assertEqual(post_payload["comment_url"], "https://github.com/acme/widget/pull/42#issuecomment-88")
+        self.assertEqual(len(post_payload["decisions"]), 2)
+
+        # --post --wait posts the single multi-marker comment and waits for code-mower/gate success.
+        pr_open = self._pr_obj()
+        comment_ok = {"html_url": "https://github.com/acme/widget/pull/42#issuecomment-89", "created_at": "2026-12-27T07:00:01Z"}
+        posted_bodies: list[str] = []
+        statuses = iter([
+            self._gate_entry("failure", "Blocked", updated_at="2026-12-27T07:00:00Z", status_id=100),
+            self._gate_entry("success", "Passed", updated_at="2026-12-27T07:00:05Z", status_id=101),
+        ])
+
+        def fake_gh(method: str, path: str, *, token: str, body=None, timeout=30.0):
+            if method == "POST":
+                posted_bodies.append(str(body["body"]))
+                return comment_ok
+            return pr_open if "/pulls/42" in path else next(statuses)
+
+        with (
+            mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok", "CODE_MOWER_GITHUB_APP_SLUG": ""}, clear=False),
+            mock.patch.object(decisions, "_github_request", side_effect=fake_gh),
+            mock.patch.object(decide_wait.time, "sleep"),
+            redirect_stdout(io.StringIO()) as out_wait,
+        ):
+            self.assertEqual(decisions.main(["--pr", "42", "--repo", "acme/widget", "--waive", f1, "--waive", f2, "--head-sha", HEAD_SHA, "--post", "--wait", "--json"]), 0)
+        wait_payload = json.loads(out_wait.getvalue())
+        self.assertEqual((len(posted_bodies), wait_payload["comment_url"], wait_payload["gate_status"]), (1, comment_ok["html_url"], "success"))
+        self.assertEqual([r.finding_id for r in decisions.parse_decision_markers(posted_bodies[0])], [f1, f2])
+
+    def test_repeatable_waive_slug_collisions_and_fail_closed_validation(self) -> None:
+        # Distinct finding IDs that collide on _waive_finding_slug (including pre-existing -2) get unique IDs.
+        colliding = ["antigravity:01234567aaaaaaaaaaaa", "antigravity:01234567bbbbbbbbbbbb", "a/b", "a:b", "a-b-2"]
+        argv = ["--pr", "42", "--head-sha", HEAD_SHA]
+        for fid in colliding:
+            argv.extend(["--waive", fid])
+        with redirect_stdout(io.StringIO()) as out_col:
+            self.assertEqual(decisions.main(argv), 0)
+        parsed = decisions.parse_decision_markers(out_col.getvalue())
+        self.assertEqual([r.finding_id for r in parsed], colliding)
+        self.assertEqual(
+            [r.id for r in parsed],
+            [
+                "D-WAIVE-42-antigravity-01234567",
+                "D-WAIVE-42-antigravity-01234567-2",
+                "D-WAIVE-42-a-b",
+                "D-WAIVE-42-a-b-2",
+                "D-WAIVE-42-a-b-2-2",
+            ],
+        )
+
+        # render_decision_comments fail-closed bounds.
+        with self.assertRaises(ValueError):
+            decisions.render_decision_comments(())
+        many = tuple(decisions.DecisionRecord(id=f"D-{i}", scope="finding", resolves="", by="owner", finding_id=f"F{i}") for i in range(decisions.MAX_DECISION_RENDERED + 1))
+        with self.assertRaises(ValueError):
+            decisions.render_decision_comments(many)
+
+        # Fail-closed CLI rejections for repeatable --waive.
+        f1, f2 = "codex:11111111111111111111", "claude:22222222222222222222"
+        too_many = ["--pr", "42", "--head-sha", HEAD_SHA]
+        for i in range(decisions.MAX_DECISION_RENDERED + 1):
+            too_many.extend(["--waive", f"F{i + 1}"])
+        for bad_argv in (
+            ["--pr", "42", "--head-sha", HEAD_SHA, "--waive", f1, "--waive", f1],
+            ["--pr", "42", "--head-sha", HEAD_SHA, "--waive", f1, "--waive", f" {f1} "],
+            ["--pr", "42", "--head-sha", HEAD_SHA, "--waive", f1, "--waive", ""],
+            ["--pr", "42", "--head-sha", HEAD_SHA, "--waive", f1, "--waive", "   "],
+            ["--pr", "42", "--head-sha", HEAD_SHA, "--waive", f1, "--waive", "bad finding"],
+            ["--pr", "42", "--head-sha", HEAD_SHA, "--waive", f1, "--waive", "bad\nid"],
+            ["--pr", "42", "--head-sha", HEAD_SHA, "--waive", f1, "--waive", f2, "--id", "D-CUSTOM"],
+            ["--pr", "42", "--head-sha", HEAD_SHA, "--waive", f1, "--waive", f2, "--id", ""],
+            ["--pr", "42", "--head-sha", HEAD_SHA, "--waive", f1, "--waive", f2, "--finding-id", f1],
+            ["--pr", "42", "--head-sha", HEAD_SHA, "--waive", f1, "--waive", f2, "--finding-id", ""],
+            ["--pr", "42", "--head-sha", HEAD_SHA, "--waive", f1, "--waive", f2, "--resolves", "Some title"],
+            ["--pr", "42", "--head-sha", HEAD_SHA, "--waive", f1, "--waive", f2, "--resolves", ""],
+            ["--pr", "42", "--head-sha", HEAD_SHA, "--waive", f1, "--waive", f2, "--resolves", "   "],
+            ["--pr", "42", "--head-sha", HEAD_SHA, "--waive", f1, "--waive", f2, "--scope", "topic"],
+            ["--pr", "42", "--head-sha", HEAD_SHA, "--approve-protected-path", "--waive", f1, "--waive", f2],
+            ["--pr", "42", "--head-sha", HEAD_SHA, "--approve-protected-path", "--waive", ""],
+            too_many,
+        ):
+            with self.subTest(bad_argv=bad_argv[:10]), redirect_stdout(io.StringIO()) as out_bad, redirect_stderr(io.StringIO()) as err_bad:
+                self.assertEqual((decisions.main(bad_argv), out_bad.getvalue(), "error:" in err_bad.getvalue()), (1, "", True))
+
 
 if __name__ == "__main__":
     unittest.main()
