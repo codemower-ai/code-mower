@@ -57,7 +57,7 @@ def make_reviewer_run_event_id(*, repo_slug: str, pr_number: int, head_sha: str,
     return f"cloud-gate-{hashlib.sha256('|'.join((repo_slug, str(pr_number), head_sha, lane_id, str(job_id or ''), '' if attempt is None else str(attempt), status, str(run_id or ''))).encode('utf-8')).hexdigest()[:24]}"
 
 def build_reviewer_run_upload_payload(
-    *, repo: str, pr_number: int, head_sha: str, lane: str, status: str, findings_count: int = 0,
+    *, repo: str, pr_number: int, head_sha: str, lane: str, status: str, findings_count: int | None = None,
     severity_counts: Mapping[str, int] | None = None, findings: tuple[Mapping[str, object], ...] | None = None,
     findings_truncated: bool = False, duration_seconds: float | None = None, model: str | None = None,
     effort: str | None = None, error_code: str | None = None, job_id: str | None = None,
@@ -65,12 +65,12 @@ def build_reviewer_run_upload_payload(
 ) -> dict[str, Any]:
     repo_slug, valid_pr, sha, lane_id = _normalize_repo(repo).lower(), _normalize_pr_number(pr_number), _normalize_head_sha(head_sha.strip().lower() if isinstance(head_sha, str) else ""), _normalize_lane(lane)
     norm_status = status.strip().lower() if isinstance(status, str) else ""
-    if norm_status not in _ALLOWED_STATUSES or type(findings_count) is not int or findings_count < 0:
+    if norm_status not in _ALLOWED_STATUSES or (findings_count is not None and (type(findings_count) is not int or findings_count < 0)):
         raise ValueError("invalid status or findings_count")
     safe_model, safe_effort, safe_duration = sanitize_telemetry_model(model), sanitize_telemetry_effort(effort), sanitize_duration_seconds(duration_seconds)
     safe_err = error_code.strip().lower() if norm_status == "error" and isinstance(error_code, str) and _ERROR_CODE_RE.fullmatch(error_code.strip().lower()) else None
     sev, sev_source = ({"p0": 0, "p1": 0, "p2": 0, "p3": 0}, "not_applicable") if norm_status == "error" else _resolve_severity_counts(severity_counts, findings, findings_truncated)
-    eff_count = 0 if norm_status == "error" else findings_count
+    eff_count = 0 if norm_status == "error" else (findings_count if findings_count is not None else (sum(sev.values()) if sev_source != "unavailable" else len(findings or ())))
     include_sev = norm_status == "error" or sum(sev.values()) == eff_count
     if not include_sev: sev_source = "unavailable"  # noqa: E701
     safe_team, safe_install = _sanitize_optional_id(team_id), _sanitize_optional_id(install_id)
@@ -137,8 +137,7 @@ class CloudGateTelemetryEmitter:
             return False
         return self.enqueue(payload)
     def emit_verdict(self, verdict: AuditVerdictPayload, *, job_id: str | None = None, attempt: int | None = None, run_id: str | None = None) -> bool:
-        count = verdict.findings_count if verdict.findings_count is not None else len(verdict.findings or ())
-        return self._emit_event(repo=verdict.repo, pr_number=verdict.pr_number, head_sha=verdict.head_sha, lane=verdict.lane, status=verdict.verdict, findings_count=count, severity_counts=verdict.severity_counts, findings=verdict.findings, findings_truncated=verdict.findings_truncated, duration_seconds=verdict.duration_seconds, model=verdict.model, effort=verdict.effort, job_id=job_id or verdict.digest[:16], attempt=attempt, run_id=run_id)
+        return self._emit_event(repo=verdict.repo, pr_number=verdict.pr_number, head_sha=verdict.head_sha, lane=verdict.lane, status=verdict.verdict, findings_count=verdict.findings_count, severity_counts=verdict.severity_counts, findings=verdict.findings, findings_truncated=verdict.findings_truncated, duration_seconds=verdict.duration_seconds, model=verdict.model, effort=verdict.effort, job_id=job_id or verdict.digest[:16], attempt=attempt, run_id=run_id)
     def emit_infra_error(self, *, repo: str, pr_number: int, head_sha: str, lane: str, error_code: str, job_id: str | None = None, attempt: int | None = None, run_id: str | None = None) -> bool:
         return self._emit_event(repo=repo, pr_number=pr_number, head_sha=head_sha, lane=lane, status="error", findings_count=0, error_code=error_code, job_id=job_id, attempt=attempt, run_id=run_id)
     def _post(self, payload: Mapping[str, Any]) -> bool:
@@ -147,9 +146,19 @@ class CloudGateTelemetryEmitter:
             req = urlrequest.Request(self.endpoint, data=body, method="POST", headers={"Authorization": f"Bearer {self._token}", "Content-Type": "application/json", "Accept": "application/json", "User-Agent": "code-mower-cloud-gate-telemetry"})
             with self._opener.open(req, timeout=self._timeout) as resp:
                 status = getattr(resp, "status", None) or (resp.getcode() if callable(getattr(resp, "getcode", None)) else None)
-                with suppress(Exception): resp.read(MAX_RESPONSE_BYTES)  # noqa: E701
-                if isinstance(status, int) and 200 <= status < 300: return True  # noqa: E701
-                _LOGGER.warning("Cloud Gate telemetry upload returned HTTP %s", status)
+                raw = resp.read(MAX_RESPONSE_BYTES + 1)
+                if type(status) is not int or not (200 <= status < 300):
+                    _LOGGER.warning("Cloud Gate telemetry upload returned HTTP %s", status)
+                    return False
+                if len(raw) > MAX_RESPONSE_BYTES:
+                    _LOGGER.warning("Cloud Gate telemetry upload response exceeded size limit (HTTP %s)", status)
+                    return False
+                if raw.strip():
+                    parsed = json.loads(raw.decode("utf-8"))
+                    if not isinstance(parsed, dict) or parsed.get("ok") is False or (type(parsed.get("rejected")) is int and parsed["rejected"] > 0):
+                        _LOGGER.warning("Cloud Gate telemetry upload rejected (HTTP %s)", status)
+                        return False
+                return True
         except urlerror.HTTPError as exc:
             with suppress(Exception): exc.close()  # noqa: E701
             _LOGGER.warning("Cloud Gate telemetry upload failed with HTTP %s", exc.code)
