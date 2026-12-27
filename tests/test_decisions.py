@@ -664,33 +664,39 @@ Findings:
                 bad = policy_parity.has_exact_head_pr_size_waiver([comment], authorities=("repo-owner",), owner_authorities=("repo-owner",), head_sha="f" * 40, pr_author="builder-bot")
             self.assertEqual((ok, bad), (True, False))
 
-        # `code-mower gate decide` delegation and custom --id/--ref/--json remain compatible.
+        # `code-mower gate decide` delegation and custom --ref/--head-sha/--json remain compatible.
         with redirect_stdout(io.StringIO()) as out_j:
-            self.assertEqual(cli._gate_main(["decide", "--pr", "624", "--resolves", "PR_SIZE", "--id", "D-CUSTOM", "--ref", "#1596", "--head-sha", HEAD_SHA, "--json"]), 0)
+            self.assertEqual(cli._gate_main(["decide", "--pr", "624", "--resolves", "PR_SIZE", "--ref", "#1596", "--head-sha", HEAD_SHA, "--json"]), 0)
         payload = json.loads(out_j.getvalue())["decision"]
-        self.assertEqual((payload["id"], payload["scope"], payload["resolves"], payload["head_sha"], payload["ref"]), ("D-CUSTOM", "topic", "pr_size", HEAD_SHA, "#1596"))
+        self.assertEqual((payload["id"], payload["scope"], payload["resolves"], payload["head_sha"], payload["ref"]), (f"D-SIZE-624-{HEAD_SHA[:7]}", "topic", "pr_size", HEAD_SHA, "#1596"))
 
-        # Legacy SHA-bound --ref pins strictly to that SHA without fetching a newer live PR head.
+        # Turnkey shortcut with 40-hex --ref pins strictly to that SHA without fetching a newer live PR head.
         old_sha = "1" * 40
         with (
             mock.patch.object(decisions, "_fetch_pr_head_sha") as m_no_fetch,
-            redirect_stdout(io.StringIO()) as out_legacy,
+            redirect_stdout(io.StringIO()) as out_ref_sha,
         ):
-            self.assertEqual(decisions.main(["--id", "D-OLD", "--scope", "topic", "--resolves", "protected_path", "--by", "owner", "--ref", old_sha, "--pr", "624", "--repo", "acme/widget"]), 0)
+            self.assertEqual(decisions.main(["--resolves", "protected_path", "--ref", old_sha, "--pr", "624", "--repo", "acme/widget"]), 0)
         m_no_fetch.assert_not_called()
-        (rec_old,) = decisions.parse_decision_markers(out_legacy.getvalue())
-        self.assertEqual((rec_old.id, rec_old.head_sha, rec_old.ref), ("D-OLD", old_sha, old_sha))
+        (rec_old,) = decisions.parse_decision_markers(out_ref_sha.getvalue())
+        self.assertEqual((rec_old.id, rec_old.scope, rec_old.resolves, rec_old.head_sha, rec_old.ref), (f"D-PROT-624-{old_sha[:7]}", "topic", "protected_path", old_sha, old_sha))
 
-        # Legacy non-waiver topic/finding decisions with explicit --id and non-SHA --ref must NOT silently become gate waivers.
-        with (
-            mock.patch.object(decisions, "_fetch_pr_head_sha") as m_no_fetch_legacy,
-            redirect_stdout(io.StringIO()) as out_topic_legacy,
+        # Explicit --id always stays on the untouched legacy path (verbatim --resolves, no auto-fetch, no scope mutation).
+        for legacy_argv, expected in (
+            (["--id", "ADR-007", "--scope", "topic", "--resolves", "max_pr_lines", "--by", "owner", "--ref", "ADR-007", "--pr", "624", "--repo", "acme/widget"], ("ADR-007", "topic", "max_pr_lines", "", "ADR-007")),
+            (["--id", "D-RAW", "--scope", "topic", "--resolves", "PR_SIZE", "--by", "owner", "--head-sha", HEAD_SHA, "--ref", "#1596"], ("D-RAW", "topic", "PR_SIZE", HEAD_SHA, "#1596")),
+            (["--id", "D-FIND", "--resolves", "max_pr_lines", "--by", "owner", "--head-sha", HEAD_SHA], ("D-FIND", "finding", "max_pr_lines", HEAD_SHA, HEAD_SHA)),
         ):
-            self.assertEqual(decisions.main(["--id", "ADR-007", "--scope", "topic", "--resolves", "max_pr_lines", "--by", "owner", "--ref", "ADR-007", "--pr", "624", "--repo", "acme/widget"]), 0)
-        m_no_fetch_legacy.assert_not_called()
-        (rec_topic,) = decisions.parse_decision_markers(out_topic_legacy.getvalue())
-        self.assertEqual((rec_topic.id, rec_topic.scope, rec_topic.resolves, rec_topic.head_sha, rec_topic.ref), ("ADR-007", "topic", "max_pr_lines", "", "ADR-007"))
-        self.assertFalse(policy_parity.has_exact_head_pr_size_waiver([{"id": 702, "user": {"login": "repo-owner"}, "body": out_topic_legacy.getvalue()}], authorities=("repo-owner",), owner_authorities=("repo-owner",), head_sha=HEAD_SHA, pr_author="builder-bot"))
+            with (
+                self.subTest(legacy_argv=legacy_argv),
+                mock.patch.object(decisions, "_fetch_pr_head_sha") as m_no_fetch_legacy,
+                redirect_stdout(io.StringIO()) as out_legacy,
+            ):
+                self.assertEqual(decisions.main(legacy_argv), 0)
+            m_no_fetch_legacy.assert_not_called()
+            (rec_leg,) = decisions.parse_decision_markers(out_legacy.getvalue())
+            self.assertEqual((rec_leg.id, rec_leg.scope, rec_leg.resolves, rec_leg.head_sha, rec_leg.ref), expected)
+        self.assertFalse(policy_parity.has_exact_head_pr_size_waiver([{"id": 702, "user": {"login": "repo-owner"}, "body": decisions.render_decision_comment(decisions.DecisionRecord(id="ADR-007", scope="topic", resolves="max_pr_lines", by="owner", ref="ADR-007"))}], authorities=("repo-owner",), owner_authorities=("repo-owner",), head_sha=HEAD_SHA, pr_author="builder-bot"))
 
         # Validation failures fail closed.
         for bad_argv in (

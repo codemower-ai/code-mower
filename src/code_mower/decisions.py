@@ -878,15 +878,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     raw_ref, raw_resolves = _compact(args.ref), _compact(args.resolves)
     topic_waiver = _TOPIC_WAIVER_TARGETS.get(raw_resolves.lower())
-    is_legacy_explicit = bool(
-        _compact(args.id)
-        and (
-            args.scope == "finding"
-            or _compact(args.finding_id)
-            or (not head_sha and not _FULL_SHA_RE.fullmatch(raw_ref.lower()))
-        )
-    )
-    if args.approve_protected_path or (not args.waive and topic_waiver is not None and not is_legacy_explicit):
+    if args.approve_protected_path or (not args.waive and not _compact(args.id) and topic_waiver is not None):
         if _FULL_SHA_RE.fullmatch(raw_ref.lower()):
             if head_sha and head_sha != raw_ref.lower():
                 print("error: --head-sha and --ref must match when both are 40-character SHAs", file=sys.stderr)
