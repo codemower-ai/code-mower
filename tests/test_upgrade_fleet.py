@@ -18,7 +18,7 @@ from unittest import mock
 if str(p := Path(__file__).resolve().parents[1] / "src") not in sys.path:
     sys.path.insert(0, str(p))
 
-from code_mower import __version__, doctor_fleet, runners, self_update, upgrade, upgrade_fleet, worker, worker_drain, worker_service, worker_upgrade  # noqa: E402
+from code_mower import __version__, doctor_fleet, fleet_thin_upgrade, runners, self_update, upgrade, upgrade_fleet, worker, worker_drain, worker_service, worker_upgrade  # noqa: E402
 
 SECRET_TOKEN = "worker-cred-val"
 DRAIN_TOKEN = "drain-cas-tok-" + ("8" * 16)
@@ -488,6 +488,43 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             for bad_lanes in ("codex", [], [""], [123]):
                 cand_bad, err_bad = worker_upgrade._extract_verified_update_wid({"ok": True, "restart": {"ok": True, "restarted": True}, "service": {"ok": True, "healthy": True, "running": True, "version": "3.4.0", "worker_id": "Mac-51234", "lanes": bad_lanes, "control_plane_url": GATE_URL, "control_plane_auth_ready": True}}, ssh_host="mac-mini.local", norm_cp_url=GATE_URL, valid_ver="3.4.0", allow_insecure_localhost=False, old_wid="Mac-48219", pre_online={"Mac-48219"}, clean_tok=SECRET_TOKEN, env_token=None, drain_token=DRAIN_TOKEN)
                 self.assertEqual((cand_bad, "invalid post-restart lanes" in str(err_bad)), (None, True))
+
+    def test_fleet_thin_upgrade_and_doctor_fleet_run_parity(self) -> None:
+        import base64
+        import code_mower as cm_pkg
+        for sym in ("_workflow_pin_conflict", "_repo_has_embedded_identity_files", "_verify_upstream_reusables", "run_fleet_upgrade", "main_fleet"):
+            self.assertIs(getattr(doctor_fleet, sym), getattr(fleet_thin_upgrade, sym), sym)
+        sha, wf = "a" * 40, 'jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v3.5.0\n    with:\n      runtime_ref: "v3.5.0"\n'
+        wf_b64 = base64.b64encode(wf.encode("utf-8")).decode("ascii")
+        api_map = {
+            "repos/owner/r": {"default_branch": "main"}, "repos/owner/r/git/ref/heads/main": {"object": {"sha": sha}},
+            f"repos/owner/r/git/commits/{sha}": {"tree": {"sha": sha}},
+            f"repos/owner/r/git/trees/{sha}": {"tree": [{"path": ".github", "mode": "040000", "type": "tree", "sha": "b" * 40}]},
+            f"repos/owner/r/git/trees/{'b' * 40}": {"tree": [{"path": "workflows", "mode": "040000", "type": "tree", "sha": "c" * 40}]},
+            f"repos/owner/r/git/trees/{'c' * 40}": {"tree": [{"path": "code-mower.yml", "mode": "100644", "type": "blob", "sha": "d" * 40}]},
+            f"repos/owner/r/contents/.github/workflows/code-mower.yml?ref={sha}": {"type": "file", "encoding": "base64", "content": wf_b64, "sha": "d" * 40},
+        }
+        fake_gh = lambda ep, **_kw: (api_map[ep], 200, None) if ep in api_map else (None, 404, "not found")  # noqa: E731
+        with mock.patch.object(doctor_fleet, "_load_fleet_config", return_value=({}, None)), mock.patch.object(doctor_fleet, "_default_gh_api", side_effect=fake_gh):
+            a = fleet_thin_upgrade.run_fleet_upgrade(target_ref="v3.6.0", fleet_repos=["owner/r"], env={})
+            b = doctor_fleet.run_fleet_upgrade(target_ref="v3.6.0", fleet_repos=["owner/r"], env={})
+            with mock.patch.object(doctor_fleet, "_plan_thin_workflow_upgrade", return_value={"path": ".github/workflows/code-mower.yml", "state": "non_thin"}) as m_plan:
+                c = fleet_thin_upgrade.run_fleet_upgrade(target_ref="v3.6.0", fleet_repos=["owner/r"], env={})
+        self.assertEqual((a, a["repos"][0]["status"], m_plan.call_count, c["repos"][0]["status"]), (b, "needs_upgrade", 1, "non_thin_or_missing"))
+        for target_mod in (doctor_fleet, fleet_thin_upgrade):
+            with mock.patch.object(target_mod, "run_fleet_upgrade", return_value=a) as m_run, contextlib.redirect_stdout(buf := io.StringIO()):
+                self.assertEqual(fleet_thin_upgrade.main_fleet(["upgrade", "--target-ref", "v3.6.0", "--json"]), 0)
+            self.assertEqual((m_run.call_count, json.loads(buf.getvalue())["target_ref"]), (1, "v3.6.0"))
+        saved_df, saved_attr = sys.modules.pop("code_mower.doctor_fleet", None), getattr(cm_pkg, "doctor_fleet", None)
+        if hasattr(cm_pkg, "doctor_fleet"): delattr(cm_pkg, "doctor_fleet")  # noqa: E701
+        try:
+            with mock.patch.object(fleet_thin_upgrade, "run_fleet_upgrade", return_value=a) as m_lazy, contextlib.redirect_stdout(io.StringIO()):
+                import importlib
+                self.assertEqual(importlib.import_module("code_mower.doctor_fleet").main_fleet(["upgrade", "--target-ref", "v3.6.0", "--json"]), 0)
+            self.assertEqual((m_lazy.call_count, sys.modules["code_mower.doctor_fleet"].run_fleet_upgrade is fleet_thin_upgrade.run_fleet_upgrade), (1, True))
+        finally:
+            if saved_df is not None: sys.modules["code_mower.doctor_fleet"] = saved_df  # noqa: E701
+            if saved_attr is not None: cm_pkg.doctor_fleet = saved_attr  # noqa: E701
 
 
 if __name__ == "__main__":
