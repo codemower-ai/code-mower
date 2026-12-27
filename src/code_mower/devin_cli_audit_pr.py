@@ -909,8 +909,7 @@ def _render_unknown_prose(reason: str) -> str:
 
 _MAX_GITIGNORE_TOTAL_BYTES = 1024 * 1024
 _WorktreeEntry = Tuple[Any, ...]
-_GIT_META_ROOT_ENTRIES = ("HEAD", "index", "packed-refs", "refs", "reftable")
-_GIT_META_NESTED_FILES = (("info", "grafts"), ("objects", "info", "alternates"))
+_GIT_META_ROOT_ENTRIES = ("HEAD", "index", "objects", "packed-refs", "refs", "reftable")
 
 
 def _open_nofollow(path: str, flags: int, *, dir_fd: Optional[int] = None) -> int:
@@ -1101,28 +1100,20 @@ def _snapshot_disposable_tree(
                 )
             else:
                 raise OSError("unexpected special file in disposable .git metadata")
-        for parts in _GIT_META_NESTED_FILES:
-            parent_fd = git_fd
-            found = True
-            for dirname in parts[:-1]:
-                try:
-                    next_fd = _open_nofollow(dirname, dir_flags, dir_fd=parent_fd)
-                except FileNotFoundError:
-                    found = False
-                    break
-                stack.callback(os.close, next_fd)
-                if not stat.S_ISDIR(os.fstat(next_fd).st_mode):
-                    raise OSError("git metadata parent is not a directory")
-                parent_fd = next_fd
-            if not found:
-                continue
-            rel_path = "/".join(parts)
+        try:
+            info_fd = _open_nofollow("info", dir_flags, dir_fd=git_fd)
+        except FileNotFoundError:
+            info_fd = None
+        if info_fd is not None:
+            stack.callback(os.close, info_fd)
+            if not stat.S_ISDIR(os.fstat(info_fd).st_mode):
+                raise OSError("git metadata info is not a directory")
             try:
-                git_meta[rel_path], _ = _snapshot_regular_file(
-                    parent_fd, parts[-1], rel_path, reference=git_meta_reference
+                git_meta["info/grafts"], _ = _snapshot_regular_file(
+                    info_fd, "grafts", "info/grafts", reference=git_meta_reference
                 )
             except FileNotFoundError:
-                continue
+                pass
     return snapshot, git_meta
 
 
@@ -1232,8 +1223,9 @@ def _verify_disposable_checkout_after(
 
     if after_git_meta != before_git_meta:
         raise NoTrustworthyVerdictError(dirty_msg)
+    excluded_names = {name.lower() for name in _WORKSPACE_AGENT_CONFIG_NAMES}
     if any(
-        part in _WORKSPACE_AGENT_CONFIG_NAMES
+        part.lower() in excluded_names
         for rel in after_snapshot
         for part in rel.split("/")
     ):
@@ -1248,7 +1240,7 @@ def _verify_disposable_checkout_after(
     if not added_paths:
         return
     if any(
-        ".git" in rel.split("/")
+        any(part.lower() == ".git" for part in rel.split("/"))
         or rel.startswith(":")
         or after_snapshot[rel][0] == "symlink"
         for rel in added_paths
