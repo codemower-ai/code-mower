@@ -244,6 +244,9 @@ interpreter.
 
 - Keep the GitHub Latest release, PyPI package, README pin, and release notes in
   sync.
+- Sync CodeMower.com public release facts, setup/docs copy, and feature highlights
+  at every point release (`vX.Y.Z`) and confirm `code-mower doctor --fleet`
+  passes with zero `web_metadata` drift and healthy post-release telemetry.
 - Keep commercial backend code and commercialization plans in a private repo.
 - Keep product repos private unless there is a separate product reason to make
   them public.
