@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from code_mower import config as cm_config, policy_spec
-from code_mower.github_app import policy_parity, steward
+from code_mower.github_app import GATE_STATUS_CONTEXT, GateVerdict, PullRequestSnapshot, StatusPublishResult, policy_parity, reconciler, steward
 from tools import antigravity_shadow_helper
 
 SHA_A = "a" * 40
@@ -74,6 +74,46 @@ class PrStewardPolicyAndPlannerTests(unittest.TestCase):
             self.assertRaises(antigravity_shadow_helper.yaml_subset.ConfigError, antigravity_shadow_helper._validate_stdlib_v2, {"version": 2, "preset": "team", "steward": bad_st}, Path(".code-mower/policy.yml"))
         for bad_proj in ({"steward": {"auto_update_branch": "yes"}}, {"steward": None}):
             self.assertEqual(policy_parity.parse_repo_policy_projection(bad_proj).policy_error, "repo_policy_invalid")
+
+    def test_summarize_snapshot_ci_for_steward_direct(self) -> None:
+        base_snap: dict[str, Any] = dict(repo="acme/widget", repo_id=101, pr_number=42, head_sha=SHA_A, state="open", draft=False, author="dev", labels=("builder:antigravity",), head_ref="antigravity/test", base_ref="main", updated_at="2026-12-07T00:00:00Z")
+        snap = PullRequestSnapshot(
+            **base_snap,
+            check_runs=(
+                {"name": "stale-run", "head_sha": "b" * 40, "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}},
+                {"name": "code-mower/gate", "head_sha": SHA_A, "status": "completed", "conclusion": "failure"},
+                {"name": "ci/unit", "head_sha": SHA_A, "status": "completed", "conclusion": "failure", "html_url": "https://github.com/acme/widget/runs/1", "details_url": "https://github.com/acme/widget/actions/runs/10"},
+                {"name": "ci/lint", "head_sha": SHA_A, "status": "in_progress", "conclusion": None},
+                {"name": "label", "head_sha": SHA_A, "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}, "details_url": "https://github.com/acme/widget/actions/runs/20", "check_suite": {"id": 9}},
+                {"name": "ci/build", "head_sha": SHA_A, "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},
+            ),
+            commit_statuses=(
+                {"context": "code-mower/gate", "state": "failure", "target_url": "https://github.com/acme/widget/runs/2"},
+                {"context": "ext/deploy", "state": "error", "target_url": "https://github.com/acme/widget/runs/3"},
+                {"context": "ext/deploy", "state": "success", "target_url": "https://github.com/acme/widget/runs/4"},
+                {"context": "ext/smoke", "state": "success", "target_url": "https://github.com/acme/widget/runs/5"},
+            ),
+        )
+        failing, pending_ci, passing_ci = steward.summarize_snapshot_ci_for_steward(snap)
+        self.assertEqual([item["name"] for item in failing], ["ci/unit", "ext/deploy"])
+        self.assertEqual((pending_ci, passing_ci), (True, True))
+        hk_only = PullRequestSnapshot(
+            **base_snap,
+            check_runs=({"name": "label", "head_sha": SHA_A, "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}, "details_url": "https://github.com/acme/widget/actions/runs/20", "check_suite": {"id": 9}},),
+        )
+        self.assertEqual(steward.summarize_snapshot_ci_for_steward(hk_only), ([], False, False))
+
+    def test_maybe_auto_merge_pr_direct_fail_closed_and_reexports(self) -> None:
+        self.assertIs(reconciler._AUTO_MERGE_GATE_PROTECTED_PATHS, steward._AUTO_MERGE_GATE_PROTECTED_PATHS)
+        self.assertIs(reconciler._SAFE_BUILDER_TOKEN_RE, steward._SAFE_BUILDER_TOKEN_RE)
+        snap = PullRequestSnapshot(repo="acme/widget", repo_id=101, pr_number=7, head_sha=SHA_A, state="open", draft=False, author="dev", labels=("builder:antigravity",), head_ref="antigravity/test", base_ref="main", updated_at="2026-12-07T00:00:00Z")
+        verdict_pending = GateVerdict(repo="acme/widget", pr_number=7, head_sha=SHA_A, state="pending", description="wait")
+        verdict_ok = GateVerdict(repo="acme/widget", pr_number=7, head_sha=SHA_A, state="success", description="ok")
+        pub_ok = StatusPublishResult(repo="acme/widget", head_sha=SHA_A, context=GATE_STATUS_CONTEXT, state="success", description="ok", action="published")
+        dummy_rec = type("_Rec", (), {"_client": type("_Cli", (), {"profile": type("_P", (), {"name": "active_pr_ops", "allows_pr_ops": True})(), "allow_auto_merge": True, "token_provider": type("_TP", (), {"config": type("_C", (), {"profile": type("_P2", (), {"name": "active_pr_ops"})(), "allow_auto_merge": True})(), "is_halted_for": staticmethod(lambda **_: False)})()})()})()
+        self.assertFalse(steward.maybe_auto_merge_pr(dummy_rec, snap, {}, effective_verdict=verdict_pending, publish_result=pub_ok, repo_mode="active", publish_context=GATE_STATUS_CONTEXT, snapshot_policy_gen=0))
+        self.assertFalse(steward.maybe_auto_merge_pr(dummy_rec, snap, {}, effective_verdict=verdict_ok, publish_result=pub_ok, repo_mode="shadow", publish_context=GATE_STATUS_CONTEXT, snapshot_policy_gen=0))
+        self.assertFalse(steward.maybe_auto_merge_pr(dummy_rec, snap, {}, effective_verdict=verdict_ok, publish_result=pub_ok, repo_mode="active", publish_context=GATE_STATUS_CONTEXT, snapshot_policy_gen=0))
 
 
 if __name__ == "__main__":
