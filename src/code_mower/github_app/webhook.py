@@ -130,6 +130,7 @@ class WebhookEvent:
     check_run_name: str = ""
     check_run_status: str = ""
     check_run_app_slug: str = ""
+    pr_merged: bool = False
 
     @property
     def is_installation_revocation_signal(self) -> bool:
@@ -164,6 +165,7 @@ class WebhookEvent:
             "check_run_name": self.check_run_name,
             "check_run_status": self.check_run_status,
             "check_run_app_slug": self.check_run_app_slug,
+            "pr_merged": self.pr_merged,
         }
 
 
@@ -289,11 +291,14 @@ def parse_webhook_event(
     push_ref = ""
     default_branch = metadata(200, "repository", "default_branch")
     push_touches_policy = False
+    pr_merged = False
 
     if event_type in {"pull_request", "pull_request_review"}:
         pr_obj = payload.get("pull_request")
         if isinstance(pr_obj, Mapping):
             pr_number = _positive_int_or_none(pr_obj.get("number"))
+            if event_type == "pull_request":
+                pr_merged = pr_obj.get("merged") is True
             head_obj = pr_obj.get("head")
             if isinstance(head_obj, Mapping):
                 head_sha = _sha_or_none(head_obj.get("sha"))
@@ -348,4 +353,5 @@ def parse_webhook_event(
         check_run_name=metadata(256, "check_run", "name") if event_type == "check_run" else "",
         check_run_status=metadata(32, "check_run", "status").strip().lower() if event_type == "check_run" else "",
         check_run_app_slug=metadata(64, "check_run", "app", "slug").strip().lower() if event_type == "check_run" else "",
+        pr_merged=pr_merged,
     )

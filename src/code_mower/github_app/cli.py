@@ -50,6 +50,7 @@ from .auth import (
 from .client import GitHubAPIError, GitHubAppClient, RateLimitExceededError
 from .debounce import DEFAULT_WEBHOOK_DEBOUNCE_SECONDS, resolve_webhook_debounce_seconds
 from .dispatcher import HttpCallbackTaskDispatcher, QueuedTaskDispatcher, ReconciliationTask, TaskDispatcher, TaskDispatchError
+from .gate_events import GateEventEmitter
 from .profiles import (
     DB_FREE_POST_BOUNDED_STATUS_ADDENDUM,
     DB_FREE_PR_OPS_ADDENDUM,
@@ -2004,6 +2005,7 @@ def _build_reconciler_from_args(
         gate_override_label=gate_override_label,
         state_store=state_store,
         webhook_debounce_seconds=webhook_debounce_seconds,
+        gate_event_emitter=GateEventEmitter.from_env(source),
     )
     if async_webhooks and dispatcher is None:
         def _on_res(task: ReconciliationTask, result: Any) -> None:
@@ -2086,8 +2088,12 @@ def main(
                 file=sys.stderr,
             )
             return 2
+        created_reconciler: Reconciler | None = None
         try:
-            active_reconciler = reconciler or _build_reconciler_from_args(args, env=source)
+            if reconciler is None:
+                created_reconciler = _build_reconciler_from_args(args, env=source)
+            active_reconciler = reconciler or created_reconciler
+            assert active_reconciler is not None
             report = active_reconciler.poll_once(repos=args.repo, force=args.force)
         except (
             GitHubAppAuthError,
@@ -2098,6 +2104,9 @@ def main(
         ) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
+        finally:
+            if created_reconciler is not None:
+                created_reconciler.close(flush_debounce=False, timeout=5.0)
 
         payload = report.to_dict()
         if args.json:
@@ -2293,9 +2302,11 @@ def main(
             stop_event.set()
             _cleanup_healthcheck_state(healthcheck_state_path, pid=os.getpid())
             server.server_close()
-            active_reconciler.close(flush_debounce=True)
+            active_reconciler.close(flush_debounce=True, close_gate_events=False)
             if isinstance(active_reconciler.dispatcher, QueuedTaskDispatcher):
                 active_reconciler.dispatcher.close(timeout=5.0, drain=True)
+            if active_reconciler.gate_event_emitter is not None:
+                active_reconciler.gate_event_emitter.close(timeout=5.0)
             if state_store is not None:
                 state_store.close()
         return 0

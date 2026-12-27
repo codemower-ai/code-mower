@@ -18,7 +18,7 @@ _LOGGER = logging.getLogger(__name__)
 CLOUD_ENDPOINT_ENV, CLOUD_TOKEN_ENV = "CODE_MOWER_CLOUD_ENDPOINT", "CODE_MOWER_CLOUD_TOKEN"
 CLOUD_TEAM_ID_ENV, CLOUD_INSTALL_ID_ENV = "CODE_MOWER_CLOUD_TEAM_ID", "CODE_MOWER_INSTALL_ID"
 DEFAULT_MAX_QUEUE_SIZE, DEFAULT_HTTP_TIMEOUT_SECONDS, MAX_RESPONSE_BYTES = 256, 8.0, 65_536
-_LOCALHOST_HOSTS, _ALLOWED_STATUSES = frozenset({"127.0.0.1", "localhost"}), frozenset({"pass", "blocked", "error"})
+_LOCALHOST_HOSTS, _ALLOWED_STATUSES = frozenset({"127.0.0.1", "localhost", "::1"}), frozenset({"pass", "blocked", "error"})
 _ERROR_CODE_RE, _SAFE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}\Z"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}\Z")
 
 class _NoRedirectHandler(urlrequest.HTTPRedirectHandler):
@@ -31,7 +31,7 @@ def _validate_endpoint(endpoint: str, *, allow_insecure_localhost: bool = False)
     parsed = urlparse.urlsplit(raw)
     try: port = parsed.port  # noqa: E701
     except ValueError as exc: raise ValueError("endpoint has an invalid port") from exc  # noqa: E701
-    if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment or not parsed.hostname or port == 0 or parsed.netloc.endswith(":") or ".." in parsed.path.split("/"):
+    if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment or not parsed.hostname or port == 0 or parsed.netloc.endswith(":") or ".." in urlparse.unquote(parsed.path).split("/"):
         raise ValueError("endpoint has invalid authority, query, or path")
     if parsed.scheme == "https" or (parsed.scheme == "http" and allow_insecure_localhost and parsed.hostname.lower() in _LOCALHOST_HOSTS):
         return raw

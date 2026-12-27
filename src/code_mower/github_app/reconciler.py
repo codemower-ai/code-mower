@@ -55,6 +55,7 @@ from .auth import (
 )
 from .client import GitHubAPIError, GitHubAppClient, RateLimitExceededError, StatusPublishResult
 from .client import GitHubAppPrOpsClient
+from .gate_events import GateEventEmitter, build_lane_summaries_from_verdicts, map_verdict_to_gate_state
 from .coordination import (
     DEFAULT_DELIVERY_TTL_SECONDS as DEFAULT_DELIVERY_TTL_SECONDS,
     DEFAULT_MAX_DELIVERIES as DEFAULT_MAX_DELIVERIES,
@@ -1758,6 +1759,7 @@ class Reconciler:
         webhook_debounce_seconds: float = 0.0,
         webhook_debounce_clock: Callable[[], float] | None = None,
         webhook_debounce_timer_factory: Callable[[float, Callable[[], None]], Any] | None = None,
+        gate_event_emitter: GateEventEmitter | None = None,
     ) -> None:
         if audit_dispatcher is not None and not isinstance(audit_dispatcher, IdempotentAuditDispatcher):
             raise TypeError("audit_dispatcher must be an IdempotentAuditDispatcher")
@@ -1767,6 +1769,7 @@ class Reconciler:
             raise ValueError("policy_auto_read_ttl_seconds must be a finite positive number")
         self._dry_run = bool(dry_run)
         self._audit_dispatcher = None if self._dry_run else audit_dispatcher
+        self._gate_event_emitter: GateEventEmitter | None = None if self._dry_run else gate_event_emitter
         self._state_store: GateStateStore | None = state_store
         self._policy_auto_read_ttl_seconds = float(policy_auto_read_ttl_seconds)
         self._policy_generations: dict[str, int] = {}
@@ -2244,8 +2247,52 @@ class Reconciler:
     def webhook_debounce_seconds(self) -> float:
         return 0.0 if self._webhook_debouncer is None else self._webhook_debouncer.debounce_seconds
 
-    def close(self, *, flush_debounce: bool = True, timeout: float = 5.0) -> int:
-        return 0 if self._webhook_debouncer is None else self._webhook_debouncer.close(flush=flush_debounce, timeout=timeout)
+    @property
+    def gate_event_emitter(self) -> GateEventEmitter | None:
+        return self._gate_event_emitter
+
+    def close(self, *, flush_debounce: bool = True, timeout: float = 5.0, close_gate_events: bool = True) -> int:
+        flushed = 0 if self._webhook_debouncer is None else self._webhook_debouncer.close(flush=flush_debounce, timeout=timeout)
+        if close_gate_events and self._gate_event_emitter is not None:
+            try:
+                self._gate_event_emitter.close(timeout=timeout)
+            except Exception:
+                pass
+        return flushed
+
+    def _resolve_installation_id(self, slug: str, explicit_id: int | None = None) -> int | None:
+        if type(explicit_id) is int and explicit_id > 0:
+            return explicit_id
+        tp = getattr(self._client, "token_provider", None)
+        mapped = tp.mapped_installation_id(slug) if callable(getattr(tp, "mapped_installation_id", None)) else None
+        iid = mapped if type(mapped) is int and mapped > 0 else getattr(getattr(tp, "config", None), "installation_id", None)
+        return iid if type(iid) is int and iid > 0 else None
+
+    def _emit_gate_evaluation(self, snapshot: PullRequestSnapshot, *, verdict: GateVerdict, repo_mode: str, publish_context: str | None, source: str, delivery_id: str | None, repository_id: int | None = None) -> None:
+        if self._gate_event_emitter is None or self._dry_run:
+            return
+        rid = snapshot.repo_id if type(snapshot.repo_id) is int and snapshot.repo_id > 0 else repository_id
+        iid = self._resolve_installation_id(snapshot.repo)
+        if type(iid) is not int or iid <= 0 or type(rid) is not int or rid <= 0:
+            return
+        try:
+            enforced = repo_mode == "active" and publish_context == GATE_STATUS_CONTEXT
+            exact = extract_exact_head_audit_verdicts(snapshot, trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators)
+            lanes = build_lane_summaries_from_verdicts(exact, snapshot.labels, snapshot.head_sha, _normalize_audit_product_lane)
+            self._gate_event_emitter.emit_gate_evaluation(installation_id=iid, repository_id=rid, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, gate_state=map_verdict_to_gate_state(verdict.state, verdict.reasons), enforcement_mode="enforce" if enforced else "shadow", evaluation_kind="live_enforced" if enforced else "live_shadow", delivery_id=delivery_id, event_at=_utc_iso(self._clock()), policy_preset=snapshot.repo_policy.policy_profile if snapshot.repo_policy is not None else None, lane_summaries=lanes, check_run_url=verdict.target_url, delivery_status="completed", source=source)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Gate evaluation event emission failed (%s)", type(exc).__name__)
+
+    def _emit_pr_lifecycle(self, *, slug: str, pr_number: int, pr_state: str, installation_id: int | None = None, repository_id: int | None = None, event_at: str | None = None) -> None:
+        if self._gate_event_emitter is None or self._dry_run:
+            return
+        iid = self._resolve_installation_id(slug, installation_id)
+        if type(iid) is not int or iid <= 0 or type(repository_id) is not int or repository_id <= 0:
+            return
+        try:
+            self._gate_event_emitter.emit_pr_lifecycle(installation_id=iid, repository_id=repository_id, pr_number=pr_number, pr_state=pr_state, event_at=event_at or _utc_iso(self._clock()))
+        except Exception as exc:
+            logging.getLogger(__name__).warning("PR lifecycle event emission failed (%s)", type(exc).__name__)
 
     def forget_delivery(self, delivery_id: str) -> None:
         if self._webhook_debouncer is not None:
@@ -2646,6 +2693,13 @@ class Reconciler:
                     f"inline webhook reconciliation incomplete: "
                     f"status={incomplete_item.status}{detail}"
                 )
+
+        if event.event_type == "pull_request" and event.action in {"opened", "reopened", "closed"} and event.pr_number is not None:
+            pr_state = "merged" if event.action == "closed" and event.pr_merged else ("closed" if event.action == "closed" else "open")
+            self._emit_pr_lifecycle(
+                slug=event.repo_full_name, pr_number=event.pr_number, pr_state=pr_state,
+                installation_id=event.installation_id, repository_id=event.repo_id, event_at=event.received_at,
+            )
 
         return WebhookHandleResult(
             status="dispatched",
@@ -4057,6 +4111,10 @@ class Reconciler:
             return False
         if not isinstance(res, Mapping) or res.get("merged") is not True:
             return False
+        conf_base = confirmed_pr.get("base") if isinstance(confirmed_pr.get("base"), Mapping) else {}
+        conf_repo = conf_base.get("repo") if isinstance(conf_base.get("repo"), Mapping) else {}
+        merge_repo_id = snapshot.repo_id if type(snapshot.repo_id) is int and snapshot.repo_id > 0 else conf_repo.get("id")
+        self._emit_pr_lifecycle(slug=slug, pr_number=snapshot.pr_number, pr_state="merged", repository_id=merge_repo_id)
         # Head branch cleanup is intentionally delegated to GitHub's atomic
         # "Automatically delete head branches" repo setting because DELETE /git/refs
         # has no compare-and-delete precondition and cannot atomically guard against
@@ -4551,6 +4609,8 @@ class Reconciler:
                     if publish_context is None:
                         if not self._record_pr_freshness_for_policy(slug, pr_number, snapshot.head_sha, snapshot.updated_at, f"shadow:{effective_verdict.state}", snapshot_policy_gen):
                             return _HeadMoved(head_sha=expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
+                        if not effective_dry_run:
+                            self._emit_gate_evaluation(snapshot, verdict=effective_verdict, repo_mode=repo_mode, publish_context=publish_context, source=source, delivery_id=delivery_id, repository_id=confirmed_repo_id)
                         return PrReconcileResult(
                             repo=slug,
                             pr_number=pr_number,
@@ -4602,6 +4662,8 @@ class Reconciler:
                         if steward_upd == "drifted" and (effective_verdict.state == "success" or (steward_head and steward_head != snapshot.head_sha)):
                             return _HeadMoved(head_sha=steward_head or expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
                         branch_updated = steward_upd in {"updated", "ambiguous", "drifted"}
+                    if not effective_dry_run:
+                        self._emit_gate_evaluation(snapshot, verdict=effective_verdict, repo_mode=repo_mode, publish_context=publish_context, source=source, delivery_id=delivery_id, repository_id=confirmed_repo_id)
                     auto_merged = False if branch_updated else self._maybe_auto_merge_pr(
                         snapshot, confirmed_pr, effective_verdict=effective_verdict, publish_result=pub,
                         repo_mode=repo_mode, publish_context=publish_context, snapshot_policy_gen=snapshot_policy_gen,
