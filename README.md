@@ -46,6 +46,29 @@ The default setup is deliberately small: Claude Code and Codex. Additional
 participants are opt-in and keep their own execution, privacy, cost, and
 promotion requirements.
 
+### What's New In v3.4.0
+
+- **CI velocity, 45x cold CLI module import & test de-monolithing (#1577, #1582, #1583, #1588, #1589, #1590, #1591).**
+  Defers 55 eager subcommand imports in `cli.py` (`740ms` → `16ms` cold import),
+  broadens fail-closed `scripts/classify_ci_scope.py` with honest `cli.py` lazy
+  boundary edges, shards Python 3.12 unit tests 3-way with LPT balancing (~3x
+  faster PR CI), and splits monolithic `tests/test_github_app.py` (9.6k LOC) and
+  `tests/test_release_hygiene.py` (8.5k LOC) into cohesive feature modules.
+- **Webhook storm resilience & Cloud Gate decomposition (#1572, #1579, #1587).**
+  Suppresses verified self-echo `code-mower/gate` status and non-terminal CI
+  webhooks, adds bounded trailing-edge commit-SHA webhook debouncing
+  (`github_app/debounce.py`, 5s async default with `max_wait` cap and
+  backpressure admission), and extracts stateless models to `github_app/models.py`.
+- **Fleet upgrade reliability, ops UX & isolation (#1575, #1578, #1580, #1584).**
+  Normalizes `worker_id` hostname drift and adds `/livez` + authenticated
+  `/worker/status` fallback to `upgrade --fleet --skip-cloud-gate`, adds
+  `--worker-host` parity to `fleet_heartbeat.py` and compact per-repo summary
+  tables to `doctor --fleet`, extracts `fleet_health_checks.py`, and isolates
+  the Devin CLI audit lane from PR workspace config and operator `$HOME`.
+- **Release automation & tracked P2 follow-ups (#1573, #1576).** Resolves
+  `#1557` and `#1568`, enables `--devin` natively in policy v2 doctor checks,
+  and extends `scripts/render_release.py` to active supporting docs.
+
 ### What's New In v3.3.1
 
 - **macOS `gui/<uid>` Antigravity remote smoke probe (#1564).** Runs macOS SSH
@@ -298,7 +321,7 @@ and the [Cloud Data Contract](https://github.com/codemower-ai/code-mower/blob/ma
 
 ## Optional Hosted Slack
 
-v3.3.1 retains the basic Slack control surface introduced in v1.5.0 for one
+v3.4.0 retains the basic Slack control surface introduced in v1.5.0 for one
 private workspace and one authorized private, unshared channel. A Code Mower
 team administrator opens
 **Setup → Manage Slack integration** in the hosted dashboard and completes OAuth
@@ -327,7 +350,7 @@ for both workflows, supported behavior, and the trust boundary.
 
 ## Current Capabilities And Limits
 
-| Area | v3.3.1 posture |
+| Area | v3.4.0 posture |
 | --- | --- |
 | Default builders and reviewers | Claude Code + Codex (plus opt-in calibrated Antigravity reviewer lane) |
 | Qualified session hosts | Codex, Claude Code, Grok Build (formerly Cursor), and Antigravity (owner-directed) |
@@ -342,7 +365,7 @@ for both workflows, supported behavior, and the trust boundary.
 
 GitLab, Bitbucket, broad unattended rollout, uncalibrated merge gates, Devin
 peer-orchestrator/reviewer parity, a hosted work-order CLI, a required Graphify
-dependency, Slack-to-Board links, and rich Slack UX are outside v3.3.1. The current priorities
+dependency, Slack-to-Board links, and rich Slack UX are outside v3.4.0. The current priorities
 and boundaries are recorded in
 [Current State And Roadmap](https://github.com/codemower-ai/code-mower/blob/main/docs/current-state-and-roadmap.md).
 
@@ -350,7 +373,7 @@ and boundaries are recorded in
 
 Graphify's optional bounded provider foundation landed in v1.4.0; its complete
 qualified integration, scorecard and query behavior shipped in v1.4.1 and
-remain available in v3.3.1. It is separately installed into an operator-owned
+remain available in v3.4.0. It is separately installed into an operator-owned
 environment, explicitly activated, and outside the base dependency set: a
 default Claude + Codex install adds no Graphify dependency, no indexer, no
 background service, and no watcher.
