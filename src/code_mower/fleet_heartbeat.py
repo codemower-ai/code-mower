@@ -502,58 +502,70 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
         now = datetime.now(timezone.utc) if now_fn is None else now_fn()
         now = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
         now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
-        prev_scope = prev_state.get("scope") if prev_state is not None else None
-        unv_fail_set: set[str] = set()
-        unv_warn_set: set[str] = set()
+        prunable_covered = {k for k in covered_keys if k not in active_covered_keys or _entry_required_worker_modes(targets_map[k]) <= set(cur_scope.get("worker_probe_modes") or ())}
+        retained_covered = [k for k in active_covered_keys if k not in prunable_covered]
+        retained_set = set(retained_covered)
+        merged_entries = [targets_map[k] for k in src_keys if k not in retained_set] if src_keys else src_entries
+        merged_prev_scope = merged_entries[0].get("scope") if merged_entries else None
+        for e in merged_entries[1:]: merged_prev_scope = _merge_scope(merged_prev_scope or cur_scope, e.get("scope"))  # noqa: E701
+        own_unv_fail_set, own_unv_warn_set = set(), set()
         saved_wfc_sets: dict[str, set[str]] = {cid: set(ms) for cid, ms in worker_failed_checks.items()}
-        for e in src_entries:
+        for e in merged_entries:
             if e.get("status") == STATUS_OK:
                 continue
-            esc = e.get("scope")
-            e_checks = set(e.get("failing_checks") or ()) | set(e.get("warning_checks") or ())
-            for target_set, checks_key in ((unv_fail_set, "failing_checks"), (unv_warn_set, "warning_checks")):
+            esc, e_checks = e.get("scope"), set(e.get("failing_checks") or ()) | set(e.get("warning_checks") or ())
+            for target_set, checks_key in ((own_unv_fail_set, "failing_checks"), (own_unv_warn_set, "warning_checks")):
                 for c in (e.get(checks_key) or ()):
                     if _is_unverified(c, cur_scope, esc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed, prev_checks=e_checks):
                         target_set.add(c)
                         if c in _WORKER_DUAL_CHECKS and (rem := _prev_worker_failed_modes(c, esc, prev_checks=e_checks) - _verified_worker_modes(c, cur_scope, esc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed)):
                             saved_wfc_sets.setdefault(c, set()).update(rem)
-        unv_fail = sorted(unv_fail_set)
-        unv_warn = sorted(unv_warn_set - unv_fail_set)
+        ret_unv_fail_set, ret_unv_warn_set = set(), set()
+        retained_updates: dict[str, dict[str, Any] | None] = {}
+        for k in retained_covered:
+            ce = targets_map[k]
+            csc, cchecks = ce.get("scope"), set(ce.get("failing_checks") or ()) | set(ce.get("warning_checks") or ())
+            rem_f = sorted(c for c in (ce.get("failing_checks") or ()) if _is_unverified(c, cur_scope, csc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed, prev_checks=cchecks))
+            rem_w = sorted(c for c in (ce.get("warning_checks") or ()) if c not in set(rem_f) and _is_unverified(c, cur_scope, csc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed, prev_checks=cchecks))
+            ret_unv_fail_set.update(rem_f); ret_unv_warn_set.update(rem_w)  # noqa: E702
+            if not rem_f and not rem_w:
+                retained_updates[k] = None
+            else:
+                rem_wfc = {c: sorted(rem) for c in sorted((set(rem_f) | set(rem_w)) & _WORKER_DUAL_CHECKS) if (rem := _prev_worker_failed_modes(c, csc, prev_checks=cchecks) - _verified_worker_modes(c, cur_scope, csc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed))}
+                retained_updates[k] = {**ce, "status": STATUS_FAIL if rem_f else STATUS_WARN, "fingerprint": _fingerprint_for(rem_f, rem_w), "failing_checks": rem_f, "warning_checks": rem_w, "scope": {**(csc if isinstance(csc, Mapping) else {}), "worker_failed_checks": rem_wfc, "worker_failed_modes": sorted({m for ms in rem_wfc.values() for m in ms})}}
+        unv_fail = sorted(own_unv_fail_set | ret_unv_fail_set)
+        unv_warn = sorted((own_unv_warn_set | ret_unv_warn_set) - set(unv_fail))
         incomplete_ok = status == STATUS_OK and bool(unv_fail or unv_warn)
-        saved_scope = cur_scope
+        own_failing, own_warning, own_status, own_fp, own_scope = failing_checks, warning_checks, status, fingerprint, cur_scope
+        if not incomplete_ok and (own_unv_fail_set or own_unv_warn_set):
+            own_failing = sorted(set(failing_checks) | own_unv_fail_set)
+            own_warning = sorted((set(warning_checks) | own_unv_warn_set) - set(own_failing))
+            own_status = STATUS_FAIL if own_failing else (STATUS_WARN if own_warning else STATUS_OK)
+            own_fp = _fingerprint_for(own_failing, own_warning)
+            saved_wfc = {cid: sorted(ms) for cid, ms in sorted(saved_wfc_sets.items()) if ms}
+            own_scope = _merge_scope(cur_scope, merged_prev_scope, worker_failed_checks=saved_wfc, worker_failed_modes=sorted({m for ms in saved_wfc.values() for m in ms}))
         if not incomplete_ok and (unv_fail or unv_warn):
             failing_checks = sorted(set(failing_checks) | set(unv_fail))
             warning_checks = sorted((set(warning_checks) | set(unv_warn)) - set(failing_checks))
             status = STATUS_FAIL if failing_checks else (STATUS_WARN if warning_checks else STATUS_OK)
             fingerprint = _fingerprint_for(failing_checks, warning_checks)
-            saved_wfc = {cid: sorted(ms) for cid, ms in sorted(saved_wfc_sets.items()) if ms}
-            saved_wfm = sorted({m for ms in saved_wfc.values() for m in ms})
-            saved_scope = _merge_scope(cur_scope, prev_scope, worker_failed_checks=saved_wfc, worker_failed_modes=saved_wfm)
         transition, should_notify, reminder_due = ("incomplete", False, False) if incomplete_ok else evaluate_transition(prev_state, status=status, fingerprint=fingerprint, now=now, remind_after_hours=remind_after_hours)
         notification: dict[str, Any] = {"mode": "dry_run" if read_only else ("apply" if issue_target else "none"), "target": target_str, "sent": False, "error": None}
         payload: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "mode": "dry_run" if dry_run else ("apply" if apply else "check"), "checked_at": now_iso, "status": status, "previous_status": prev_state.get("status") if prev_state else None, "transition": transition, "should_notify": should_notify, "reminder_due": reminder_due, "fingerprint": fingerprint, "previous_fingerprint": prev_state.get("fingerprint") if prev_state else None, "failing_checks": failing_checks, "warning_checks": warning_checks, "counts": counts, "state_file": str(resolved_state), "state_updated": False, "notification": notification}
         will_persist = not read_only and not incomplete_ok
         next_state_obj: dict[str, Any] | None = None
         if will_persist:
-            entry = {"status": status, "fingerprint": fingerprint, "failing_checks": failing_checks, "warning_checks": warning_checks, "checked_at": now_iso, "last_notified_at": now_iso if should_notify else (prev_state.get("last_notified_at") if prev_state else None), "scope": saved_scope, **({"verified_scope": cur_scope} if status != STATUS_OK else {})}
-            prunable_covered = {k for k in covered_keys if k not in active_covered_keys or _entry_required_worker_modes(targets_map[k]) <= set(cur_scope.get("worker_probe_modes") or ())}
+            last_notified = now_iso if should_notify else (prev_state.get("last_notified_at") if prev_state else None)
+            entry = {"status": own_status, "fingerprint": own_fp, "failing_checks": own_failing, "warning_checks": own_warning, "checked_at": now_iso, "last_notified_at": last_notified, "scope": own_scope, **({"verified_scope": cur_scope} if own_status != STATUS_OK else {})}
             new_targets = {k: v for k, v in targets_map.items() if k not in legacy_same and k not in prunable_covered}
-            for k in active_covered_keys:
-                if k in prunable_covered or k not in new_targets:
-                    continue
-                ce = targets_map[k]
-                csc, cchecks = ce.get("scope"), set(ce.get("failing_checks") or ()) | set(ce.get("warning_checks") or ())
-                rem_f = sorted(c for c in (ce.get("failing_checks") or ()) if _is_unverified(c, cur_scope, csc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed, prev_checks=cchecks))
-                rem_w = sorted(c for c in (ce.get("warning_checks") or ()) if c not in set(rem_f) and _is_unverified(c, cur_scope, csc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed, prev_checks=cchecks))
-                if not rem_f and not rem_w:
-                    new_targets.pop(k, None)
-                    continue
-                rem_wfc = {c: sorted(rem) for c in sorted((set(rem_f) | set(rem_w)) & _WORKER_DUAL_CHECKS) if (rem := _prev_worker_failed_modes(c, csc, prev_checks=cchecks) - _verified_worker_modes(c, cur_scope, csc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed))}
-                new_targets[k] = {**ce, "status": STATUS_FAIL if rem_f else STATUS_WARN, "fingerprint": _fingerprint_for(rem_f, rem_w), "failing_checks": rem_f, "warning_checks": rem_w, "scope": {**(csc if isinstance(csc, Mapping) else {}), "worker_failed_checks": rem_wfc, "worker_failed_modes": sorted({m for ms in rem_wfc.values() for m in ms})}}
+            for k, upd in retained_updates.items():
+                if upd is None: new_targets.pop(k, None)  # noqa: E701
+                else: new_targets[k] = upd  # noqa: E701
             if root_state is not None and "targets" not in root_state and root_state not in src_entries and root_state.get("status") != STATUS_OK:
                 new_targets.setdefault("local::legacy", {k: v for k, v in root_state.items() if k not in {"schema_version", "targets"}})
             new_targets[slot_key] = entry
-            next_state_obj = {"schema_version": SCHEMA_VERSION, **entry, "targets": new_targets}
+            top_entry = entry if not (ret_unv_fail_set or ret_unv_warn_set) else {**entry, "status": status, "fingerprint": fingerprint, "failing_checks": failing_checks, "warning_checks": warning_checks}
+            next_state_obj = {"schema_version": SCHEMA_VERSION, **top_entry, "targets": new_targets}
             _encode_bounded_state(next_state_obj, keep_key=slot_key)
         if issue_target is not None and should_notify and apply and not dry_run and not offline:
             err = (_default_post_github_issue_comment if notify_issue_fn is None else notify_issue_fn)(issue_target[0], issue_target[1], render_heartbeat_markdown(payload), timeout=timeout, env=eff_env)
