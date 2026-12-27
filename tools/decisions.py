@@ -767,7 +767,7 @@ def _load_decide_wait() -> Any:
             from code_mower import decide_wait as mod
         return mod
     except ImportError as exc:
-        raise RuntimeError("--wait and --merge require the installed code-mower package") from exc
+        raise RuntimeError("--wait requires the installed code-mower package") from exc
 
 
 def _validate_head_sha(raw: str) -> str:
@@ -862,7 +862,6 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--json", action="store_true", help="Print JSON instead of Markdown.")
     parser.add_argument("--post", action="store_true", help="Post the comment to GitHub.")
     parser.add_argument("--wait", action="store_true", help="After --post on a PR, wait for code-mower/gate success on the exact head SHA.")
-    parser.add_argument("--merge", action="store_true", help="Implies --wait; squash-merge the PR on exact head SHA once code-mower/gate succeeds.")
     parser.add_argument("--wait-timeout", type=float, default=DEFAULT_WAIT_TIMEOUT_SECONDS, help="Seconds to wait for code-mower/gate success (default: 180).")
     parser.add_argument("--wait-interval", type=float, default=DEFAULT_WAIT_INTERVAL_SECONDS, help="Seconds between code-mower/gate status polls (default: 5).")
     parser.add_argument("--dry-run", action="store_true", help="Render without posting to GitHub.")
@@ -888,13 +887,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if (args.dry_run and args.post) or (args.approve_protected_path and args.waive):
         print("error: conflicting flags (--dry-run/--post or --approve-protected-path/--waive)", file=sys.stderr)
         return 1
-    wait_enabled = bool(args.wait or args.merge)
     for flag, val, cap in (("--wait-timeout", args.wait_timeout, MAX_WAIT_TIMEOUT_SECONDS), ("--wait-interval", args.wait_interval, MAX_WAIT_INTERVAL_SECONDS)):
         if not math.isfinite(val) or val <= 0 or val > cap:
             print(f"error: {flag} must be a finite number in (0, {int(cap)}]", file=sys.stderr)
             return 1
-    if wait_enabled and (not args.post or args.dry_run or not args.pr or args.issue):
-        print("error: --wait and --merge require --post and --pr (and cannot be combined with --dry-run or --issue)", file=sys.stderr)
+    if args.wait and (not args.post or args.dry_run or not args.pr or args.issue):
+        print("error: --wait requires --post and --pr (and cannot be combined with --dry-run or --issue)", file=sys.stderr)
         return 1
     issue_number, token = args.pr or args.issue, os.environ.get(args.token_env, "").strip()
     missing_custom_token = not token and args.token_env != "GITHUB_TOKEN"
@@ -981,43 +979,37 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 1
-    if args.merge and not record.head_sha:
-        print("error: --merge requires a head-SHA-bound decision (use a PR shortcut or pass --head-sha)", file=sys.stderr)
-        return 1
     body = render_decision_comment(record, note=args.note)
-    url, wait_head_sha, gate_status, merged, merge_sha = "", "", "", False, ""
+    url, wait_head_sha, gate_status = "", "", ""
     if args.post:
         post_repo = repo or _detect_repo_slug()
         if not post_repo or not issue_number:
             print("error: --repo and --pr/--issue are required with --post", file=sys.stderr)
             return 1
         try:
-            if wait_enabled:
-                dw = _load_decide_wait()
+            if args.wait:
                 pin_sha = head_sha or (raw_ref.lower() if _FULL_SHA_RE.fullmatch(raw_ref.lower()) else "")
-                url, wait_head_sha, gate_status, merged, merge_sha = dw.run_post_wait_merge(
-                    post_repo, args.pr, pin_sha, body, decision_id=record.id, merge=args.merge, token=token, timeout=args.wait_timeout, interval=args.wait_interval,
+                url, wait_head_sha, gate_status = _load_decide_wait().run_post_wait(
+                    post_repo, args.pr, pin_sha, body, token=token, timeout=args.wait_timeout, interval=args.wait_interval,
                 )
             else:
                 url = _post_issue_comment(post_repo, issue_number, body, token=token)
         except _GITHUB_API_ERRORS as exc:
-            prefix = "error: " if wait_enabled else "error: failed to post decision comment: "
+            prefix = "error: " if args.wait else "error: failed to post decision comment: "
             print(f"{prefix}{exc}", file=sys.stderr)
             return 1
     if args.json:
         payload: dict[str, Any] = {"decision": record.__dict__, "marker": render_decision_marker(record), "body": body}
         if args.post:
             payload["comment_url"] = url
-        if wait_enabled:
-            payload.update({"gate_status": gate_status, "merged": merged, "merge_sha": merge_sha})
+        if args.wait:
+            payload["gate_status"] = gate_status
         print(json.dumps(payload, indent=2, sort_keys=True))
         return 0
     if args.post:
         print(url or "posted")
-        if wait_enabled:
+        if args.wait:
             print(f"{GATE_STATUS_CONTEXT}: {gate_status} ({wait_head_sha})")
-        if merged:
-            print(f"merged: {merge_sha}")
         return 0
     print(body, end="")
     return 0
