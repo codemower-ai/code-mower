@@ -908,6 +908,7 @@ def _render_unknown_prose(reason: str) -> str:
 
 
 _MAX_DISPOSABLE_HEAD_BYTES = 256
+_MAX_GITIGNORE_TOTAL_BYTES = 1024 * 1024
 _WorktreeEntry = Tuple[Any, ...]
 
 
@@ -918,6 +919,35 @@ def _open_nofollow(path: str, flags: int, *, dir_fd: Optional[int] = None) -> in
     return os.open(path, open_flags, dir_fd=dir_fd)
 
 
+def _hash_fd_bounded(
+    file_fd: int,
+    expected_size: Optional[int],
+    *,
+    collect_limit: Optional[int] = None,
+) -> Tuple[Optional[str], Optional[bytes]]:
+    hasher = hashlib.sha256()
+    chunks: Optional[list[bytes]] = [] if collect_limit is not None else None
+    total = 0
+    while True:
+        chunk = os.read(file_fd, _READ_CHUNK_BYTES)
+        if not chunk:
+            break
+        total += len(chunk)
+        if expected_size is not None and total > expected_size:
+            return None, None
+        hasher.update(chunk)
+        if chunks is not None:
+            if collect_limit is not None and total > collect_limit:
+                raise NoTrustworthyVerdictError(
+                    "disposable Devin CLI checkout .gitignore files exceed size "
+                    "budget; no trustworthy verdict available"
+                )
+            chunks.append(chunk)
+    if expected_size is not None and total != expected_size:
+        return None, None
+    return hasher.hexdigest(), (b"".join(chunks) if chunks is not None else None)
+
+
 def _read_disposable_head_and_index(
     clone_path: Path,
     *,
@@ -926,91 +956,64 @@ def _read_disposable_head_and_index(
     """Read ``.git/HEAD`` and hash ``.git/index`` directly without running ``git``."""
 
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-    root_fd = _open_nofollow(str(clone_path), dir_flags)
-    try:
+    with contextlib.ExitStack() as stack:
+        root_fd = _open_nofollow(str(clone_path), dir_flags)
+        stack.callback(os.close, root_fd)
         if not stat.S_ISDIR(os.fstat(root_fd).st_mode):
             raise OSError("disposable checkout root is not a directory")
         git_fd = _open_nofollow(".git", dir_flags, dir_fd=root_fd)
-        try:
-            if not stat.S_ISDIR(os.fstat(git_fd).st_mode):
-                raise OSError("disposable checkout .git is not a directory")
-            head_fd = _open_nofollow("HEAD", os.O_RDONLY, dir_fd=git_fd)
-            try:
-                if not stat.S_ISREG(os.fstat(head_fd).st_mode):
-                    raise OSError("disposable checkout .git/HEAD is not a regular file")
-                raw = os.read(head_fd, _MAX_DISPOSABLE_HEAD_BYTES)
-            finally:
-                os.close(head_fd)
-            index_fd = _open_nofollow("index", os.O_RDONLY, dir_fd=git_fd)
-            try:
-                index_st = os.fstat(index_fd)
-                if not stat.S_ISREG(index_st.st_mode):
-                    raise OSError("disposable checkout .git/index is not a regular file")
-                if expected_index_size is not None and index_st.st_size != expected_index_size:
-                    index_digest: Optional[str] = None
-                else:
-                    index_digest = _hash_fd_bounded(index_fd, expected_index_size)
-                index_state = (index_st.st_size, index_digest)
-            finally:
-                os.close(index_fd)
-        finally:
-            os.close(git_fd)
-    finally:
-        os.close(root_fd)
-    return raw, index_state
-
-
-def _hash_fd_bounded(file_fd: int, expected_size: Optional[int]) -> Optional[str]:
-    hasher = hashlib.sha256()
-    total = 0
-    while True:
-        chunk = os.read(file_fd, _READ_CHUNK_BYTES)
-        if not chunk:
-            break
-        total += len(chunk)
-        if expected_size is not None and total > expected_size:
-            return None
-        hasher.update(chunk)
-    if expected_size is not None and total != expected_size:
-        return None
-    return hasher.hexdigest()
+        stack.callback(os.close, git_fd)
+        if not stat.S_ISDIR(os.fstat(git_fd).st_mode):
+            raise OSError("disposable checkout .git is not a directory")
+        head_fd = _open_nofollow("HEAD", os.O_RDONLY, dir_fd=git_fd)
+        stack.callback(os.close, head_fd)
+        if not stat.S_ISREG(os.fstat(head_fd).st_mode):
+            raise OSError("disposable checkout .git/HEAD is not a regular file")
+        raw = os.read(head_fd, _MAX_DISPOSABLE_HEAD_BYTES)
+        index_fd = _open_nofollow("index", os.O_RDONLY, dir_fd=git_fd)
+        stack.callback(os.close, index_fd)
+        index_st = os.fstat(index_fd)
+        if not stat.S_ISREG(index_st.st_mode):
+            raise OSError("disposable checkout .git/index is not a regular file")
+        if expected_index_size is not None and index_st.st_size != expected_index_size:
+            index_digest: Optional[str] = None
+        else:
+            index_digest, _ = _hash_fd_bounded(index_fd, expected_index_size)
+        return raw, (index_st.st_size, index_digest)
 
 
 def _snapshot_disposable_worktree(
     clone_path: Path,
     *,
     reference: Optional[Dict[str, _WorktreeEntry]] = None,
+    gitignores: Optional[Dict[str, bytes]] = None,
 ) -> Dict[str, _WorktreeEntry]:
     """Snapshot the disposable working tree in pure Python without running ``git``."""
 
     snapshot: Dict[str, _WorktreeEntry] = {}
     added_path_bytes = 0
+    gitignore_bytes = 0
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     root_fd = _open_nofollow(str(clone_path), dir_flags)
 
-    def _account_new_path(rel_path: str) -> None:
-        nonlocal added_path_bytes
-        if reference is None or rel_path in reference:
-            return
-        added_path_bytes += len(rel_path.encode("utf-8")) + 2
-        if added_path_bytes > MAX_CHANGED_FILE_NAMES_BYTES:
-            raise NoTrustworthyVerdictError(
-                "disposable Devin CLI checkout has too many new paths after "
-                "the review; no trustworthy verdict available"
-            )
-
     def _walk(dir_fd: int, prefix: str) -> None:
+        nonlocal added_path_bytes, gitignore_bytes
         with os.scandir(dir_fd) as entries:
             for entry in entries:
                 name = entry.name
-                st = entry.stat(follow_symlinks=False)
-                mode = st.st_mode
+                mode = entry.stat(follow_symlinks=False).st_mode
                 if prefix == "" and name == ".git":
                     if not stat.S_ISDIR(mode):
                         raise OSError("disposable checkout .git is not a directory")
                     continue
                 rel_path = f"{prefix}/{name}" if prefix else name
-                _account_new_path(rel_path)
+                if reference is not None and rel_path not in reference:
+                    added_path_bytes += len(rel_path.encode("utf-8")) + 2
+                    if added_path_bytes > MAX_CHANGED_FILE_NAMES_BYTES:
+                        raise NoTrustworthyVerdictError(
+                            "disposable Devin CLI checkout has too many new paths "
+                            "after the review; no trustworthy verdict available"
+                        )
                 if stat.S_ISDIR(mode):
                     snapshot[rel_path] = ("dir",)
                     child_fd = _open_nofollow(name, dir_flags, dir_fd=dir_fd)
@@ -1031,14 +1034,22 @@ def _snapshot_disposable_worktree(
                         perm = stat.S_IMODE(fst.st_mode)
                         ref_entry = reference.get(rel_path) if reference is not None else None
                         if reference is None:
-                            digest = _hash_fd_bounded(file_fd, None)
+                            collect = (
+                                _MAX_GITIGNORE_TOTAL_BYTES - gitignore_bytes
+                                if gitignores is not None and name == ".gitignore"
+                                else None
+                            )
+                            digest, content = _hash_fd_bounded(file_fd, None, collect_limit=collect)
+                            if content is not None and gitignores is not None:
+                                gitignore_bytes += len(content)
+                                gitignores[rel_path] = content
                         elif (
                             ref_entry is not None
                             and ref_entry[0] == "file"
                             and ref_entry[1] == fst.st_size
                             and ref_entry[3] == perm
                         ):
-                            digest = _hash_fd_bounded(file_fd, fst.st_size)
+                            digest, _ = _hash_fd_bounded(file_fd, fst.st_size)
                         else:
                             digest = None
                         snapshot[rel_path] = ("file", fst.st_size, digest, perm)
@@ -1056,10 +1067,13 @@ def _snapshot_disposable_worktree(
     return snapshot
 
 
-def _check_ignored_in_trusted_repo(repo_path: Path, rel_paths: Sequence[str]) -> set[str]:
-    """Return the subset of ``rel_paths`` ignored by committed ``.gitignore`` rules."""
+def _check_ignored_by_gitignores(
+    gitignores: Dict[str, bytes],
+    rel_paths: Sequence[str],
+) -> set[str]:
+    """Return the subset of ``rel_paths`` ignored by pre-review ``.gitignore`` files."""
 
-    if not rel_paths:
+    if not rel_paths or not gitignores:
         return set()
     payload = ("\0".join(rel_paths) + "\0").encode("utf-8")
     if len(payload) > MAX_CHANGED_FILE_NAMES_BYTES:
@@ -1067,17 +1081,22 @@ def _check_ignored_in_trusted_repo(repo_path: Path, rel_paths: Sequence[str]) ->
             "disposable Devin CLI checkout has too many new paths after the "
             "review; no trustworthy verdict available"
         )
-    # Use a minimal empty gitdir and null global/system config so neither
-    # repo_path/.git/info/exclude nor operator global excludes can hide writes.
     with tempfile.TemporaryDirectory(prefix="code-mower-ignore-check-") as tmp:
-        empty_git_dir = Path(tmp)
-        (empty_git_dir / "objects").mkdir()
-        (empty_git_dir / "refs").mkdir()
+        root = Path(tmp)
+        empty_git_dir = root / "git"
+        work_tree = root / "work"
+        (empty_git_dir / "objects").mkdir(parents=True)
+        (empty_git_dir / "refs").mkdir(parents=True)
         (empty_git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="ascii")
+        work_tree.mkdir()
+        for rel_path, content in gitignores.items():
+            dest = work_tree / rel_path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(content)
         cmd = [
             "git",
             f"--git-dir={empty_git_dir}",
-            f"--work-tree={repo_path}",
+            f"--work-tree={work_tree}",
             "-c",
             "core.excludesFile=/dev/null",
             "check-ignore",
@@ -1092,6 +1111,7 @@ def _check_ignored_in_trusted_repo(repo_path: Path, rel_paths: Sequence[str]) ->
         }
         proc = subprocess.run(
             cmd,
+            cwd=work_tree,
             input=payload,
             capture_output=True,
             check=False,
@@ -1110,21 +1130,17 @@ def _check_ignored_in_trusted_repo(repo_path: Path, rel_paths: Sequence[str]) ->
 
 def _verify_disposable_checkout_after(
     clone_path: Path,
-    repo_path: Path,
     head_sha: str,
     before_snapshot: Dict[str, _WorktreeEntry],
     before_index: Tuple[int, Optional[str]],
+    before_gitignores: Dict[str, bytes],
 ) -> None:
-    """Verify the disposable clone after Devin finishes without running ``git`` in it.
+    """Verify the disposable clone after Devin finishes without running ``git`` in it."""
 
-    Devin runs with write access inside ``clone_path``, so any post-review ``git``
-    invocation against ``clone_path`` could execute attacker-planted config (such
-    as ``core.fsmonitor``), hooks, or nested repository config outside the
-    sandbox. Verify ``.git/HEAD``, ``.git/index``, and the working tree directly
-    in Python, and only consult the trusted ``repo_path`` for ``.gitignore``
-    rules on newly added paths. Failure text is metadata only.
-    """
-
+    dirty_msg = (
+        "disposable Devin CLI checkout has uncommitted changes after "
+        "the review; no trustworthy verdict available"
+    )
     try:
         cloned_head, after_index = _read_disposable_head_and_index(
             clone_path,
@@ -1145,13 +1161,8 @@ def _verify_disposable_checkout_after(
             "disposable Devin CLI checkout is not at the reviewed head after "
             "the review; no trustworthy verdict available"
         )
-
     if after_index != before_index:
-        raise NoTrustworthyVerdictError(
-            "disposable Devin CLI checkout has uncommitted changes after "
-            "the review; no trustworthy verdict available"
-        )
-
+        raise NoTrustworthyVerdictError(dirty_msg)
     if any(
         part in _WORKSPACE_AGENT_CONFIG_NAMES
         for rel in after_snapshot
@@ -1161,28 +1172,19 @@ def _verify_disposable_checkout_after(
             "disposable Devin CLI checkout contains workspace agent "
             "configuration after the review; no trustworthy verdict available"
         )
-
-    for rel_path, before_entry in before_snapshot.items():
-        if after_snapshot.get(rel_path) != before_entry:
-            raise NoTrustworthyVerdictError(
-                "disposable Devin CLI checkout has uncommitted changes after "
-                "the review; no trustworthy verdict available"
-            )
+    if any(after_snapshot.get(rel) != entry for rel, entry in before_snapshot.items()):
+        raise NoTrustworthyVerdictError(dirty_msg)
 
     added_paths = sorted(set(after_snapshot) - set(before_snapshot))
     if not added_paths:
         return
-
     if any(
         ".git" in rel.split("/")
         or rel.startswith(":")
         or after_snapshot[rel][0] == "symlink"
         for rel in added_paths
     ):
-        raise NoTrustworthyVerdictError(
-            "disposable Devin CLI checkout has uncommitted changes after "
-            "the review; no trustworthy verdict available"
-        )
+        raise NoTrustworthyVerdictError(dirty_msg)
 
     added_files = [rel for rel in added_paths if after_snapshot[rel][0] == "file"]
     added_dirs = [rel for rel in added_paths if after_snapshot[rel][0] == "dir"]
@@ -1192,27 +1194,17 @@ def _verify_disposable_checkout_after(
         while parent:
             nonempty_dirs.add(parent)
             parent = parent.rsplit("/", 1)[0] if "/" in parent else ""
-    empty_added_dirs = [f"{rel}/" for rel in added_dirs if rel not in nonempty_dirs]
-    paths_to_check = added_files + empty_added_dirs
+    paths_to_check = added_files + [f"{rel}/" for rel in added_dirs if rel not in nonempty_dirs]
 
     try:
-        ignored = _check_ignored_in_trusted_repo(repo_path, paths_to_check)
-    except (
-        subprocess.CalledProcessError,
-        subprocess.TimeoutExpired,
-        OSError,
-        ValueError,
-    ) as exc:
+        ignored = _check_ignored_by_gitignores(before_gitignores, paths_to_check)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError) as exc:
         raise NoTrustworthyVerdictError(
             "could not verify the disposable Devin CLI checkout after the "
             "review; no trustworthy verdict available"
         ) from exc
-
     if not set(paths_to_check).issubset(ignored):
-        raise NoTrustworthyVerdictError(
-            "disposable Devin CLI checkout has uncommitted changes after "
-            "the review; no trustworthy verdict available"
-        )
+        raise NoTrustworthyVerdictError(dirty_msg)
 
 
 def _verify_disposable_checkout(clone_path: Path, head_sha: str, when: str) -> None:
@@ -1782,9 +1774,13 @@ def _do_audit_pr(config: AuditConfig) -> AuditResult:
     # Devin never runs in the reusable audit checkout: it reviews a disposable
     # copy of the exact head that is discarded on every path out of this block.
     with _disposable_head_checkout(repo_path, head_sha_start) as review_path:
+        before_gitignores: Dict[str, bytes] = {}
         try:
             _, before_index = _read_disposable_head_and_index(review_path)
-            before_snapshot = _snapshot_disposable_worktree(review_path)
+            before_snapshot = _snapshot_disposable_worktree(
+                review_path,
+                gitignores=before_gitignores,
+            )
         except (OSError, RecursionError) as exc:
             raise NoTrustworthyVerdictError(
                 "could not verify the disposable Devin CLI checkout before the "
@@ -1814,10 +1810,10 @@ def _do_audit_pr(config: AuditConfig) -> AuditResult:
         # anything. Never run git against review_path after Devin finishes.
         _verify_disposable_checkout_after(
             review_path,
-            repo_path,
             head_sha_start,
             before_snapshot,
             before_index,
+            before_gitignores,
         )
 
     # Re-verify exact head and cleanliness of the trusted audit checkout after
