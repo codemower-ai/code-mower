@@ -127,7 +127,8 @@ class GateEventsTests(unittest.TestCase):
         gh_sh = FakeGitHubServer(profile_name="shadow")
         gh_sh.set_pr(REPO, 3, head_sha=SHA, labels=("builder:antigravity", "needs-antigravity-audit", "needs-codex-audit"))
         gh_sh.set_pr(REPO, 4, head_sha=SHA, labels=("builder:codex", "needs-codex-audit", "needs-claude-audit"))
-        for n in (3, 4):
+        gh_sh.set_pr(REPO, 5, head_sha=SHA, labels=("builder:claude", "needs-claude-audit", "needs-codex-audit"))
+        for n in (3, 4, 5):
             gh_sh.prs[(REPO, n)]["base"]["repo"] = {"id": 3003, "full_name": REPO, "default_branch": "main"}
         with _MockGateEventsServer() as srv_sh:
             em_sh = gate_events.GateEventEmitter(srv_sh.url, GATE_HMAC_KEY)
@@ -140,10 +141,13 @@ class GateEventsTests(unittest.TestCase):
                 self.assertEqual(rec_sh.reconcile_pr(REPO, 3, source="poll").status, "error")
             self.assertTrue(em_sh.flush(timeout=3.0))
             rec_sh.close()
-            by_pr = {item[3]["pr_number"]: item[3] for item in srv_sh.received[:2]}
+            by_pr = {item[3]["pr_number"]: item[3] for item in srv_sh.received[:3]}
             self.assertEqual([(x["lane_id"], x["status"]) for x in by_pr[3]["lane_summaries"]], [("antigravity", "excluded"), ("codex", "pending")])
             self.assertEqual([(x["lane_id"], x["status"]) for x in by_pr[4]["lane_summaries"]], [("claude", "pending"), ("codex", "excluded")])
-            self.assertEqual((srv_sh.received[2][3]["gate_state"], {(item[3]["pr_number"], item[3]["gate_state"]) for item in srv_sh.received[3:]}), ("waiting", {(3, "needs_fix"), (4, "needs_fix")}))
+            self.assertEqual([(x["lane_id"], x["status"]) for x in by_pr[5]["lane_summaries"]], [("claude", "excluded"), ("codex", "pending")])
+            # Primary error emits waiting for PR #3; failed peer PR #4 is NOT emitted, while verified PR #3 and PR #5 ARE emitted.
+            self.assertEqual(srv_sh.received[3][3]["gate_state"], "waiting")
+            self.assertEqual({(item[3]["pr_number"], item[3]["gate_state"]) for item in srv_sh.received[4:]}, {(3, "needs_fix"), (5, "needs_fix")})
             for preset in ("solo", "team", "regulated"):
                 pol = policy_parity.parse_repo_policy_projection(policy_parity.export_repo_policy_projection(f"version: 2\npreset: {preset}\n"))
                 self.assertEqual(pol.policy_profile, preset)
@@ -154,6 +158,166 @@ class GateEventsTests(unittest.TestCase):
         assert r_on.gate_event_emitter is not None
         self.assertEqual(r_on.gate_event_emitter.endpoint, "https://codemower.com/api/internal/gate/events")
         r_on.close()
+
+    def test_exact_verdicts_enforce_allowlist_and_normalize_aliases(self) -> None:
+        alias_map = {"openai": "codex", "anthropic": "claude", "codex-cli": "codex"}
+        norm = lambda raw: alias_map.get(raw.strip().lower(), raw.strip().lower())  # noqa: E731
+        lanes = gate_events.build_lane_summaries_from_verdicts(
+            {"secret-internal-bot": "pass", "human": "pass", "openai": "pass", "devin": "nonsense"},
+            ("needs-codex-audit", "needs-devin-audit"),
+            SHA,
+            norm,
+        )
+        self.assertEqual([(item["lane_id"], item["status"]) for item in lanes], [("codex", "pass"), ("devin", "pending")])
+        for verdicts in ({"openai": "pass", "codex": "blocked"}, {"codex": "pass", "openai": "blocked"}):
+            merged = gate_events.build_lane_summaries_from_verdicts(verdicts, ("needs-codex-audit",), SHA, norm, is_excluded=lambda lane: lane == "codex")
+            self.assertEqual([(item["lane_id"], item["status"]) for item in merged], [("codex", "blocked")])
+        err_wins = gate_events.build_lane_summaries_from_verdicts({"openai": "pending", "codex-cli": "error", "codex": "pass"}, (), SHA, norm)
+        self.assertEqual([(item["lane_id"], item["status"]) for item in err_wins], [("codex", "error")])
+
+    def test_raw_enqueue_rejects_incomplete_and_invalid_schemas(self) -> None:
+        valid_eval = gate_events.build_gate_evaluation_event(installation_id=1001, repository_id=2002, pr_number=42, head_sha=SHA, gate_state="ready", enforcement_mode="enforce", delivery_id="deliv-valid", event_at="2026-12-27T05:00:00Z")
+        valid_lc = gate_events.build_pr_lifecycle_event(installation_id=1001, repository_id=2002, pr_number=42, pr_state="open", event_at="2026-12-27T05:00:00Z")
+        with _MockGateEventsServer() as srv:
+            em = gate_events.GateEventEmitter(srv.url, GATE_HMAC_KEY)
+            self.assertFalse(em.enqueue({"schema_version": gate_events.GATE_EVENT_SCHEMA_VERSION}))
+            for missing_key in gate_events.GATE_EVENT_REQUIRED_KEYS:
+                incomplete = {k: v for k, v in valid_eval.items() if k != missing_key}
+                self.assertFalse(em.enqueue(incomplete), f"expected rejection when missing {missing_key}")
+            for missing_key in gate_events.PR_LIFECYCLE_REQUIRED_KEYS - {"schema_version", "event_kind"}:
+                incomplete_lc = {k: v for k, v in valid_lc.items() if k != missing_key}
+                self.assertFalse(em.enqueue(incomplete_lc), f"expected pr_lifecycle rejection when missing {missing_key}")
+            bad_cases = (
+                {**valid_lc, "pr_state": "draft"},
+                {**valid_lc, "pr_number": True},
+                {**valid_lc, "event_at": "2026-12-27T05:00:00"},
+                {**valid_lc, "event_at": "2026-12-27X05:00:00Z"},
+                {**valid_lc, "event_at": "20261227T05Z"},
+                {**valid_lc, "event_at": "2026-12-27T05:00:00+00:99"},
+                {**valid_eval, "head_sha": "short"},
+                {**valid_eval, "gate_state": "bogus"},
+                {**valid_eval, "enforcement_mode": "bogus"},
+                {**valid_eval, "evaluation_kind": "bogus"},
+                {**valid_eval, "evaluation_kind": "live_enforced", "enforcement_mode": "shadow"},
+                {**valid_eval, "evaluation_kind": "live_shadow", "enforcement_mode": "enforce"},
+                {**valid_eval, "event_at": "2026-12-27 05:00:00+00:00"},
+                {**valid_eval, "delivery_id": "deliv-1\n"},
+                {**valid_eval, "installation_id": True},
+                {**valid_eval, "check_run_url": "http://insecure.example/runs/1"},
+                {**valid_eval, "evaluation_kind": "historical_replay", "check_run_url": "https://github.com/acme/widget/runs/1"},
+                {**valid_eval, "retry_count": -1},
+                {**valid_eval, "delivery_status": "bogus"},
+                {**valid_eval, "lane_summaries": [{"lane_id": "codex"}]},
+                {**valid_eval, "lane_summaries": [{"lane_id": "codex", "status": "pass", "findings_count": -1}]},
+                {**valid_eval, "lane_summaries": [{"lane_id": "codex", "status": "pass", "findings_count": None}]},
+                {**valid_eval, "usage_telemetry": {"input_tokens": -1}},
+                {**valid_eval, "usage_telemetry": {"input_tokens": True}},
+                {**valid_eval, "usage_telemetry": {"input_tokens": "100"}},
+                {**valid_eval, "usage_telemetry": {"provider_vendor": 123}},
+                {**valid_eval, "usage_telemetry": {"model_id": ""}},
+                {**valid_eval, "usage_telemetry": {"billing_mode": None}},
+            )
+            for bad in bad_cases:
+                self.assertFalse(em.enqueue(bad), f"expected rejection for {bad!r}")
+            with self.assertRaises(ValueError):
+                gate_events.build_gate_evaluation_event(installation_id=1001, repository_id=2002, pr_number=42, head_sha=SHA, gate_state="ready", enforcement_mode="shadow", evaluation_kind="live_enforced")
+            self.assertTrue(em.enqueue({**valid_eval, "usage_telemetry": {"input_tokens": 120, "provider_vendor": "openai"}}))
+            self.assertTrue(em.enqueue(valid_lc))
+            self.assertTrue(em.flush(timeout=3.0))
+            em.close()
+            self.assertEqual(em.stats()["sent"], 2)
+
+    def test_coalesced_evaluation_uses_coalescing_delivery_id_not_pass1(self) -> None:
+        gh = FakeGitHubServer(profile_name="shadow")
+        gh.set_pr(REPO, 11, head_sha=SHA, labels=("builder:antigravity", "needs-codex-audit"))
+        gh.prs[(REPO, 11)]["base"]["repo"] = {"id": 4004, "full_name": REPO, "default_branch": "main"}
+        with _MockGateEventsServer() as srv:
+            em = gate_events.GateEventEmitter(srv.url, GATE_HMAC_KEY)
+            rec = Reconciler(GitHubAppClient(InstallationTokenProvider(_make_config(profile_name="shadow", repos=(REPO,)), transport=gh.auth_transport, signer=_dummy_signer, clock=gh.clock), transport=gh.api_transport), gate_event_emitter=em, clock=gh.clock)
+            orig_list_checks = rec.client.list_check_runs
+
+            def _run_coalesced_pair(second_source: str, second_did: str | None, first_did: str) -> list[dict[str, Any]]:
+                before = len(srv.received)
+                started, release, seen_calls = threading.Event(), threading.Event(), [0]
+
+                def blocking_checks(repo: str, sha: str) -> list[dict[str, Any]]:
+                    seen_calls[0] += 1
+                    if seen_calls[0] == 1:
+                        started.set()
+                        release.wait(timeout=3.0)
+                    return orig_list_checks(repo, sha)
+
+                with mock.patch.object(rec.client, "list_check_runs", side_effect=blocking_checks):
+                    res: dict[str, Any] = {}
+                    t1 = threading.Thread(target=lambda: res.__setitem__("t1", rec.reconcile_pr(REPO, 11, source="webhook", delivery_id=first_did)))
+                    t1.start()
+                    self.assertTrue(started.wait(timeout=3.0))
+                    t2 = threading.Thread(target=lambda: res.__setitem__("t2", rec.reconcile_pr(REPO, 11, source=second_source, delivery_id=second_did)))
+                    t2.start()
+                    key = ("4004", 11, SHA)
+                    deadline = time.monotonic() + 3.0
+                    while ((slot := rec.coordinator._active.get(key)) is None or not slot.dirty) and time.monotonic() < deadline:
+                        time.sleep(0.002)
+                    release.set()
+                    t1.join(timeout=3.0)
+                    t2.join(timeout=3.0)
+                self.assertEqual((res["t1"].evaluation_passes, res["t2"].coalesced), (2, True))
+                self.assertTrue(em.flush(timeout=3.0))
+                return [item[3] for item in srv.received[before:]]
+
+            ev_pair = _run_coalesced_pair("webhook", "deliv-pass-2", "deliv-pass-1")
+            self.assertEqual([e["delivery_id"] for e in ev_pair], ["deliv-pass-1", "deliv-pass-2"])
+            self.assertEqual([e["trigger_event_id"] for e in ev_pair], ["deliv-pass-1", "deliv-pass-2"])
+            self.assertNotEqual(ev_pair[0]["idempotency_key"], ev_pair[1]["idempotency_key"])
+
+            ev_poll = _run_coalesced_pair("poll", None, "deliv-only-1")
+            self.assertEqual(ev_poll[0]["delivery_id"], "deliv-only-1")
+            self.assertNotEqual(ev_poll[1]["delivery_id"], "deliv-only-1")
+            self.assertTrue(ev_poll[1]["delivery_id"].startswith("poll:"))
+
+            # Post-emit drift on coalesced pass 2 (active mode) must not reuse either caller's already-emitted delivery_id on retry.
+            rec.close()
+            gh_act = FakeGitHubServer(profile_name="active")
+            gh_act.set_pr(REPO, 11, head_sha=SHA, labels=("builder:antigravity", "needs-codex-audit"))
+            gh_act.prs[(REPO, 11)]["base"]["repo"] = {"id": 4004, "full_name": REPO, "default_branch": "main"}
+            em_act = gate_events.GateEventEmitter(srv.url, GATE_HMAC_KEY)
+            rec_act = Reconciler(GitHubAppClient(InstallationTokenProvider(_make_config(profile_name="active", repos=(REPO,)), transport=gh_act.auth_transport, signer=_dummy_signer, clock=gh_act.clock), transport=gh_act.api_transport), gate_event_emitter=em_act, clock=gh_act.clock)
+            before_drift = len(srv.received)
+            started_d, release_d, calls_d, drift_once = threading.Event(), threading.Event(), [0], [0]
+            orig_act_checks, orig_freshness = rec_act.client.list_check_runs, rec_act._record_pr_freshness_for_policy
+
+            def blocking_checks_drift(repo: str, sha: str) -> list[dict[str, Any]]:
+                calls_d[0] += 1
+                if calls_d[0] == 1:
+                    started_d.set()
+                    release_d.wait(timeout=3.0)
+                return orig_act_checks(repo, sha)
+
+            def drift_on_pass2(*args: Any, **kwargs: Any) -> bool:
+                drift_once[0] += 1
+                return False if drift_once[0] == 2 else orig_freshness(*args, **kwargs)
+
+            with (
+                mock.patch.object(rec_act.client, "list_check_runs", side_effect=blocking_checks_drift),
+                mock.patch.object(rec_act, "_record_pr_freshness_for_policy", side_effect=drift_on_pass2),
+            ):
+                t1 = threading.Thread(target=lambda: rec_act.reconcile_pr(REPO, 11, source="webhook", delivery_id="deliv-drift-1"))
+                t1.start()
+                self.assertTrue(started_d.wait(timeout=3.0))
+                t2 = threading.Thread(target=lambda: rec_act.reconcile_pr(REPO, 11, source="webhook", delivery_id="deliv-drift-2"))
+                t2.start()
+                key = ("4004", 11, SHA)
+                deadline = time.monotonic() + 3.0
+                while ((slot := rec_act.coordinator._active.get(key)) is None or not slot.dirty) and time.monotonic() < deadline:
+                    time.sleep(0.002)
+                release_d.set()
+                t1.join(timeout=3.0)
+                t2.join(timeout=3.0)
+            self.assertTrue(em_act.flush(timeout=3.0))
+            drift_dids = [item[3]["delivery_id"] for item in srv.received[before_drift:]]
+            self.assertGreaterEqual(len(drift_dids), 3)
+            self.assertEqual((drift_dids.count("deliv-drift-1"), drift_dids.count("deliv-drift-2")), (1, 1))
+            rec_act.close()
 
 
 if __name__ == "__main__":

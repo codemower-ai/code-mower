@@ -9,6 +9,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -76,6 +77,7 @@ class DeliveryDeduplicator:
 
 
 EvaluationKey = tuple[str, int, str]
+_UNSET = object()
 
 
 @dataclass
@@ -84,6 +86,10 @@ class _LatchSlot:
     done: threading.Event = field(default_factory=threading.Event)
     last_result: Any = None
     last_error: BaseException | None = None
+    active_trigger: Any = None
+    has_active_trigger: bool = False
+    pending_trigger: Any = None
+    has_pending_trigger: bool = False
 
 
 class EvaluationCoordinator:
@@ -99,6 +105,32 @@ class EvaluationCoordinator:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._active: dict[EvaluationKey, _LatchSlot] = {}
+        self._local = threading.local()
+
+    def current_trigger(self, default: Any = None) -> Any:
+        """Return the trigger metadata bound to the active pass on this thread."""
+
+        return getattr(self._local, "active_trigger", default)
+
+    def run_with_trigger(
+        self,
+        key: EvaluationKey,
+        fn: Callable[[], Any],
+        *,
+        trigger: Any,
+    ) -> tuple[Any, int, bool]:
+        """Run ``fn`` serialized for ``key`` while tracking per-pass trigger metadata."""
+
+        prev = getattr(self._local, "caller_trigger", _UNSET)
+        self._local.caller_trigger = trigger
+        try:
+            return self.run(key, fn)
+        finally:
+            if prev is _UNSET:
+                with suppress(AttributeError):
+                    del self._local.caller_trigger
+            else:
+                self._local.caller_trigger = prev
 
     def run(
         self,
@@ -110,14 +142,25 @@ class EvaluationCoordinator:
         Returns ``(result, passes_executed, coalesced_into_inflight)``.
         """
 
+        caller_trigger = getattr(self._local, "caller_trigger", _UNSET)
+        if caller_trigger is not _UNSET:
+            with suppress(AttributeError):
+                del self._local.caller_trigger
+
         with self._lock:
             existing = self._active.get(key)
             if existing is not None:
                 existing.dirty = True
+                if caller_trigger is not _UNSET:
+                    existing.pending_trigger = caller_trigger
+                    existing.has_pending_trigger = True
                 wait_slot = existing
             else:
                 wait_slot = None
-                slot = _LatchSlot()
+                slot = _LatchSlot(
+                    active_trigger=None if caller_trigger is _UNSET else caller_trigger,
+                    has_active_trigger=caller_trigger is not _UNSET,
+                )
                 self._active[key] = slot
 
         if wait_slot is not None:
@@ -127,14 +170,28 @@ class EvaluationCoordinator:
             return wait_slot.last_result, 0, True
 
         passes = 0
+        prev_active = getattr(self._local, "active_trigger", _UNSET)
         try:
             while True:
                 passes += 1
+                if slot.has_active_trigger:
+                    self._local.active_trigger = slot.active_trigger
+                elif hasattr(self._local, "active_trigger"):
+                    with suppress(AttributeError):
+                        del self._local.active_trigger
                 result = fn()
                 with self._lock:
                     slot.last_result = result
                     if slot.dirty:
                         slot.dirty = False
+                        if slot.has_pending_trigger:
+                            slot.active_trigger = slot.pending_trigger
+                            slot.has_active_trigger = True
+                            slot.pending_trigger = None
+                            slot.has_pending_trigger = False
+                        else:
+                            slot.active_trigger = None
+                            slot.has_active_trigger = False
                         continue
                     self._active.pop(key, None)
                     slot.done.set()
@@ -145,6 +202,12 @@ class EvaluationCoordinator:
                 self._active.pop(key, None)
                 slot.done.set()
             raise
+        finally:
+            if prev_active is _UNSET:
+                with suppress(AttributeError):
+                    del self._local.active_trigger
+            else:
+                self._local.active_trigger = prev_active
 
 
 @dataclass
