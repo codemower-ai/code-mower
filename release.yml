@@ -1,9 +1,9 @@
 schema: code_mower.release.v1
-version: 3.3.1
-previous_version: 3.3.0
-previous_wheel_sha256: 954d002b593e19d230594ed7b9da2cd0a947f199c36c22302546a588e49b08d4
-tag: v3.3.1
-package_spec: code-mower==3.3.1
+version: 3.4.0
+previous_version: 3.3.1
+previous_wheel_sha256: 6eae7a14ea9dd723e7716efb5e41f43ca60d095284d78a61982458299134c105
+tag: v3.4.0
+package_spec: code-mower==3.4.0
 stage: stable
 python:
   minimum: "3.12"
@@ -12,9 +12,9 @@ python:
     - "3.13"
     - "3.14"
 documents:
-  notes: docs/v331-release-notes.md
-  qualification: docs/v331-qualification.md
-  runbook: docs/v331-release-runbook.md
+  notes: docs/v340-release-notes.md
+  qualification: docs/v340-qualification.md
+  runbook: docs/v340-release-runbook.md
   installation: docs/install.md
   publication: docs/pypi-release.md
 required_modules:
@@ -113,10 +113,13 @@ required_modules:
   - github_app/coordination.py
   - fleet_web_metadata.py
   - doctor_checks/provider_probe_trust.py
+  - fleet_health_checks.py
+  - github_app/debounce.py
+  - github_app/models.py
 required_docs:
-  - docs/v331-release-notes.md
-  - docs/v331-qualification.md
-  - docs/v331-release-runbook.md
+  - docs/v340-release-notes.md
+  - docs/v340-qualification.md
+  - docs/v340-release-runbook.md
   - docs/v2-zero-workflow-onboarding.md
   - docs/thin-onboarding.md
   - docs/linux-container-runtime.md

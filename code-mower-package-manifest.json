@@ -778,6 +778,21 @@
       "target": "docs/v331-release-runbook.md"
     },
     {
+      "kind": "doc",
+      "source": "docs/v340-qualification.md",
+      "target": "docs/v340-qualification.md"
+    },
+    {
+      "kind": "doc",
+      "source": "docs/v340-release-notes.md",
+      "target": "docs/v340-release-notes.md"
+    },
+    {
+      "kind": "doc",
+      "source": "docs/v340-release-runbook.md",
+      "target": "docs/v340-release-runbook.md"
+    },
+    {
       "kind": "template",
       "source": "integrations/devin-bot/playbook.md",
       "target": "integrations/devin-bot/playbook.md"
@@ -3015,6 +3030,6 @@
     "module": "code_mower",
     "name": "code-mower",
     "source_layout": "src/code_mower",
-    "version": "3.3.1"
+    "version": "3.4.0"
   }
 }

@@ -10,7 +10,7 @@ Slack conveys a bounded request to the qualified supervisor; it does not run an
 agent or gain provider, review, approval, or merge authority. Hosted Devin is a
 bounded builder, never an orchestrator qualification.
 
-Live operation requires the immutable reviewed `code-mower==3.3.1` package
+Live operation requires the immutable reviewed `code-mower==3.4.0` package
 after publication, or the exact retained candidate during qualification, plus
 a separately qualified hosted deployment. The private bridge verifies its implementation lock and
 rejects editable/VCS installs for live operation. Version alone is insufficient.

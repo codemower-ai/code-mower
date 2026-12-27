@@ -10,13 +10,13 @@ It is not a drop-in unattended merge gate. Humans still own credentials,
 repository policy, reviewer promotion, and exceptional decisions.
 
 <!-- code-mower:release-facts:start -->
-This source defines Code Mower `v3.3.1`, with package spec
-`code-mower==3.3.1`. Confirm the release tag on GitHub Releases and the package
+This source defines Code Mower `v3.4.0`, with package spec
+`code-mower==3.4.0`. Confirm the release tag on GitHub Releases and the package
 version on the selected index before using an index install command; source version
 and publication state are separate facts.
 Python 3.12 or newer is required.
-See the [release notes](https://github.com/codemower-ai/code-mower/blob/main/docs/v331-release-notes.md)
-and [qualification contract](https://github.com/codemower-ai/code-mower/blob/main/docs/v331-qualification.md).
+See the [release notes](https://github.com/codemower-ai/code-mower/blob/main/docs/v340-release-notes.md)
+and [qualification contract](https://github.com/codemower-ai/code-mower/blob/main/docs/v340-qualification.md).
 <!-- code-mower:release-facts:end -->
 Historical v1.4.x artifacts and qualification records remain unchanged.
 The v1.4.2 release did not claim the bounded hosted Devin canary tracked by
@@ -24,8 +24,8 @@ The v1.4.2 release did not claim the bounded hosted Devin canary tracked by
 not claimed by its immutable qualification record.
 
 Documentation on `main` follows the source on `main`. For an installed
-release, read its immutable versioned guide. After v3.3.1 publication, use the
-[`v3.3.1` guide](https://github.com/codemower-ai/code-mower/blob/v3.3.1/docs/try-in-10-minutes.md).
+release, read its immutable versioned guide. After v3.4.0 publication, use the
+[`v3.4.0` guide](https://github.com/codemower-ai/code-mower/blob/v3.4.0/docs/try-in-10-minutes.md).
 Confirm the tag and package exist before using pinned install commands.
 
 ## What Code Mower Adds

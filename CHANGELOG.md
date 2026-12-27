@@ -7,6 +7,39 @@ later entries are regular releases.
 
 ## Unreleased
 
+## 3.4.0 — CI Velocity, 45x CLI Module Import Speedup, Webhook Storm Debounce, Fleet Upgrade Reliability & Modular Decomposition
+
+Code Mower 3.4.0 delivers ~3x faster sharded PR CI, 45x faster cold CLI module
+import (`740ms` -> `16ms`), bounded trailing-edge commit-SHA webhook debouncing
+and self-echo webhook suppression, hostname-normalized Day-2 fleet upgrades with
+compact `doctor --fleet` tables, isolated Devin CLI workspace auditing, and
+modular decomposition of monolithic test suites and core modules. See
+[release notes](docs/v340-release-notes.md) and
+[qualification contract](docs/v340-qualification.md) for all 16 merges since
+v3.3.1 (Ref #1574).
+
+- **CI velocity, lazy CLI & test de-monolithing (#1577, #1582, #1583, #1588, #1589, #1590, #1591):**
+  Defers 55 eager subcommand imports in `cli.py` (`740ms` -> `16ms`, #1582),
+  broadens fail-closed `scripts/classify_ci_scope.py` with honest `cli.py` lazy
+  boundary edges (#1577, #1588), shards Python 3.12 unit tests 3-way with LPT
+  balancing (#1577, #1583), splits `tests/test_github_app.py` (9.6k LOC)
+  and `tests/test_release_hygiene.py` (8.5k LOC) into cohesive modules (#1589,
+  #1590), and fixes `test_release_hygiene.py` imports and `self_update`
+  monotonic clock forwarding (#1591).
+- **Webhook storm resilience & Cloud Gate extraction (#1572, #1579, #1587):**
+  Suppresses self-echo gate status and non-terminal CI webhooks (#1572), adds
+  bounded trailing-edge commit-SHA webhook debouncing (`github_app/debounce.py`,
+  #1579), and extracts stateless models to `github_app/models.py` (#1587).
+- **Fleet upgrade reliability, ops UX & isolation (#1575, #1578, #1580, #1584):**
+  Normalizes `worker_id` hostname drift and adds `--skip-cloud-gate` `/livez`
+  resilience (#1578), adds `--worker-host` parity to `fleet_heartbeat.py` and
+  compact summary tables to `doctor --fleet` (#1575), extracts
+  `fleet_health_checks.py` (#1584), and isolates Devin CLI audits from PR
+  workspace config and operator `$HOME` (#1580).
+- **Release automation & P2 follow-ups (#1573, #1576):** Resolves #1557 and
+  #1568, enables `--devin` in policy v2 doctor checks, and extends
+  `scripts/render_release.py` to active supporting docs.
+
 ## 3.3.1 — macOS `gui/<uid>` Antigravity Remote Smoke Probe & CLI/Docs Accuracy Patch
 
 Code Mower 3.3.1 fixes remote macOS SSH `antigravity` worker smoke probes by
