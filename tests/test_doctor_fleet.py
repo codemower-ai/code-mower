@@ -18,7 +18,7 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib import error as url_error, parse as url_parse
 
-from code_mower import cli, doctor, doctor_fleet, fleet_health_checks, worker, worker_service
+from code_mower import cli, doctor, doctor_fleet, fleet_health_checks, fleet_thin_upgrade, worker, worker_service
 from code_mower.package_manifest import PACKAGE_FILES
 from code_mower.doctor_checks.models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_WARN
 
@@ -1482,6 +1482,25 @@ class DoctorFleetTests(unittest.TestCase):
         self.assertEqual(fleet_health_checks._norm_perms({"Issues": "Write", "bad": 1}), {"issues": "write"})
         checks = fleet_health_checks._check_cloud_gate(None, timeout=5.0, offline=False, http_probe=lambda _u, _t: (200, "{}", None))
         self.assertEqual([(c.name, c.status) for c in checks], [("fleet.cloud_gate", STATUS_SKIP)])
+
+    def test_fleet_thin_upgrade_reexports_and_manifest_contract(self) -> None:
+        for name in (
+            "FLEET_UPGRADE_SCHEMA", "FLEET_UPGRADE_WORKFLOWS", "STANDALONE_PIN_PATH", "UPSTREAM_REPO",
+            "_DIRECT_SECRET_EXPR_RE", "_IMMUTABLE_RUNTIME_REF_RE", "_REQ_RUNTIME_REUSABLES", "_SHA40_RE",
+            "_THIN_USES_PATH_RE", "_UPSTREAM_URLS", "_apply_repo_thin_upgrade", "_input_value_compatible",
+            "_mapping_unique_value", "_plan_standalone_pin_upgrade", "_plan_thin_workflow_upgrade",
+            "_rewrite_pin_version_comment", "_safe_ref", "_scalar_replace_span",
+            "_valid_immutable_target_ref", "_valid_required_secret_val", "_verify_regular_git_path",
+            "render_fleet_upgrade_text",
+        ):
+            self.assertIs(getattr(doctor_fleet, name), getattr(fleet_thin_upgrade, name), name)
+        self.assertIn("src/code_mower/fleet_thin_upgrade.py", {t for _, t, _ in PACKAGE_FILES})
+        self.assertTrue(fleet_thin_upgrade._valid_immutable_target_ref("v3.5.0"))
+        self.assertFalse(fleet_thin_upgrade._valid_immutable_target_ref("main"))
+        self.assertTrue(fleet_thin_upgrade._input_value_compatible(True, "boolean"))
+        self.assertFalse(fleet_thin_upgrade._input_value_compatible(True, "number"))
+        rendered = fleet_thin_upgrade.render_fleet_upgrade_text({"mode": "dry_run", "target_ref": "v3.5.0", "repos": [{"repo": "owner/r", "status": "up_to_date"}], "summary": {"total": 1, "up_to_date": 1, "needs_upgrade": 0, "non_thin_or_missing": 0, "applied": 0, "errors": 0}})
+        self.assertIn("up_to_date owner/r", rendered)
 
 if __name__ == "__main__":
     unittest.main()
