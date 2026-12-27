@@ -22,13 +22,20 @@ dry-run-first.
 
 ## Current Source And Published Baseline
 
-This source defines Code Mower `v3.5.0`, with package spec
-`code-mower==3.5.0`. Confirm the release tag on GitHub Releases and the package
+This source defines Code Mower `v3.6.0`, with package spec
+`code-mower==3.6.0`. Confirm the release tag on GitHub Releases and the package
 version on the selected index before using an index install command; source
 version and publication state are separate facts.
 
 <!-- code-mower:historical:start -->
 The previous published baseline is
+[v3.5.0](https://github.com/codemower-ai/code-mower/releases/tag/v3.5.0)
+(`9644acd3d2de300a230366a32f0508215aec791c`,
+[PR #1608](https://github.com/codemower-ai/code-mower/pull/1608), closed
+[Epic #1596](https://github.com/codemower-ai/code-mower/issues/1596); see
+[release notes](v350-release-notes.md),
+[qualification contract](v350-qualification.md), and
+[publication runbook](v350-release-runbook.md)), building on
 [v3.4.0](https://github.com/codemower-ai/code-mower/releases/tag/v3.4.0)
 (`72a204586928034833b84b849d7c06b637caf1c1`,
 [PR #1592](https://github.com/codemower-ai/code-mower/pull/1592), closed
@@ -191,7 +198,7 @@ Coworker does not make it a participant. The detailed source of truth is the
 
 Follow [Install And Bootstrap](install.md), then choose a setup path.
 
-**Pure Cloud Gate (`v3.5.0`).** Follow the [zero-workflow guide](v2-zero-workflow-onboarding.md)
+**Pure Cloud Gate (`v3.6.0`).** Follow the [zero-workflow guide](v2-zero-workflow-onboarding.md)
 to install the Hosted GitHub App and connect independent reviewers.
 
 1. Preview `code-mower init --preset team` (or `--preset solo` / `--preset regulated`).
@@ -247,7 +254,7 @@ future hosted-service work.
 - Graphify's bounded provider foundation shipped in v1.4.0; its complete
   qualified integration, scorecard and query behavior shipped in v1.4.1. It
   remains optional and has no default dependency.
-- Slack in v3.5.0 retains one private workspace with explicit member, repository
+- Slack in v3.6.0 retains one private workspace with explicit member, repository
   and private-channel mappings plus private start, status, answer and
   confirmed-cancel interactions. Metadata-only lifecycle summaries remain
   disabled until the hosted service advertises the exact accepted contract.
@@ -260,6 +267,22 @@ future hosted-service work.
   adjudication.
 - Broad unattended rollout and uncalibrated merge gates are outside the current
   product posture.
+
+## What Changed In v3.6.0
+
+`v3.6.0` adds opt-in fail-open Cloud Gate internal evaluation and PR lifecycle
+events (`github_app/gate_events.py` → `codemower.com` `/api/internal/gate/events`,
+`#1613`), `code-mower decide --post --wait` governance UX (`decide_wait.py`,
+`#1619`), UUIDv5 + 24h local TTL deduplication for `provider_catalog_snapshot`
+telemetry (`#1611`), bounded retries for `self_update.py` PyPI lookups and
+`doctor_fleet.py` `gh api` calls (`#1610`), resolution of all three `v3.5.0`
+graduated P2 follow-ups (`#1604`, `#1605`, `#1606` in `#1612`), extractions of
+fleet upgrade orchestration to `fleet_thin_upgrade.py` (`#1615`) and P2
+follow-up helpers from `github_app/reconciler.py` to
+`github_app/gate_decisions.py` (`#1618`), and live `v3.5.0` posture and roadmap
+doc sync (`#1609`), while tracking three auto-filed P2 follow-ups (`#1614`,
+`#1616`, `#1617`). See [v3.6.0 release notes](v360-release-notes.md) and
+[v3.6.0 qualification](v360-qualification.md).
 
 ## What Changed In v3.5.0
 

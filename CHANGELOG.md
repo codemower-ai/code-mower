@@ -7,6 +7,41 @@ later entries are regular releases.
 
 ## Unreleased
 
+## 3.6.0 — Cloud Gate Internal Events, `decide --wait`, Telemetry Dedup, Retry Hardening & Decomposition
+
+Code Mower 3.6.0 adds opt-in fail-open Cloud Gate internal evaluation and PR
+lifecycle events (`github_app/gate_events.py` -> `codemower.com`
+`/api/internal/gate/events`), `code-mower decide --post --wait` governance UX
+(`decide_wait.py`), UUIDv5 + 24h local TTL deduplication for
+`provider_catalog_snapshot` telemetry, bounded retries for PyPI lookups and
+fleet `gh api` calls, resolution of all three v3.5.0 graduated P2 follow-ups
+(#1604, #1605, #1606), and modular extractions from `doctor_fleet.py` and
+`reconciler.py`. See [release notes](docs/v360-release-notes.md) and
+[qualification contract](docs/v360-qualification.md) for all 8 merges since
+v3.5.0 (tracks P2 follow-ups #1614, #1616, #1617).
+
+- **Cloud Gate internal evaluation & PR lifecycle events (#1613):** Adds
+  opt-in, fail-open, metadata-only `github_app/gate_events.py` emitting
+  `code_mower.gateEvent.v1` evaluation and PR lifecycle events to
+  `codemower.com` `/api/internal/gate/events` (gated on
+  `CODE_MOWER_GATE_S2S_SECRET` + `CODE_MOWER_GATE_EVENTS_ENDPOINT` /
+  `CODE_MOWER_CLOUD_ENDPOINT`).
+- **Governance UX & telemetry deduplication (#1611, #1619):** Adds `--wait`
+  (`--wait-timeout` / `--wait-interval`) to `code-mower decide --post` via
+  `decide_wait.py` to wait for `code-mower/gate` on the exact head SHA (#1619);
+  deduplicates `provider_catalog_snapshot` events with deterministic UUIDv5 IDs
+  and a 24h local TTL throttle (#1611).
+- **Retry hardening & v3.5.0 P2 follow-ups (#1610, #1612):** Hardens
+  `self_update.py` PyPI lookups and `doctor_fleet.py` `gh api` calls with
+  bounded retries (#1610); resolves v3.5.0 graduated P2 follow-ups across
+  `decisions.py`, `cloud_telemetry.py`, `worker.py`, and `fleet_heartbeat.py`
+  (closes #1604, #1605, #1606; #1612).
+- **Modular decomposition & posture sync (#1609, #1615, #1618):** Moves fleet
+  upgrade orchestration from `doctor_fleet.py` to `fleet_thin_upgrade.py`
+  (#1615), extracts P2 follow-up helpers from `github_app/reconciler.py` to
+  `github_app/gate_decisions.py` (#1618), and syncs live v3.5.0 posture,
+  architecture, and v3.6.0 roadmap docs (#1609).
+
 ## 3.5.0 — Cloud Gate Telemetry, Turnkey Decisions, Upgrade & Worker Resilience, Debouncer Hardening & Decomposition
 
 Code Mower 3.5.0 adds opt-in fail-open Cloud Gate `reviewer_run` telemetry,
