@@ -63,13 +63,18 @@ class TestProviderCatalogSnapshotDedup(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith("CODE_MOWER_")}
+        clean_env["XDG_STATE_HOME"] = str(self.root / "xdg-state")
+        env_patch = mock.patch.dict(os.environ, clean_env, clear=True)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
 
     def _dogfood(self, repo_dir: Path, state_path: Path, **overrides) -> dict[str, object]:
         kwargs = {
             "repo_path": repo_dir, "output_dir": repo_dir / ".code-mower/bundle", "reports": [], "events": [],
             "spend_path": None, "repo_slug": "owner/repo", "team_id": "team-1", "install_id": "inst-1",
             "source": "local", "endpoint": "https://codemower.com/api/ingest",
-            "token_env": "CODE_MOWER_TEST_CATALOG_TOKEN", "include_reports": False, "yes": True, "timeout": 1.0,
+            "token_env": "CODE_MOWER_TEST_CATALOG_TOKEN", "token_dir": self.root / "tokens", "include_reports": False, "yes": True, "timeout": 1.0,
             "catalog_state_path": state_path, "catalog_snapshot_ttl_seconds": 86400, "force_catalog_snapshot": False,
         }
         kwargs.update(overrides)
@@ -94,6 +99,7 @@ class TestProviderCatalogSnapshotDedup(unittest.TestCase):
             "dimensions": {"lane_id": "codex", "command_found": True}, "metrics": {},
         }
         base_id = provider_catalog_snapshot_event_id(**base)
+        self.assertEqual(base_id, provider_catalog_snapshot_event_id(**{**base, "repo_slug": "Owner/Repo"}))
         self.assertEqual(base_id, provider_catalog_snapshot_event_id(**{**base, "dimensions": {**base["dimensions"], "probed_at": "2026-09-01T00:00:00Z"}}))
         self.assertEqual(base_id, provider_catalog_snapshot_event_id(**{**base, "tool": {**base["tool"], "source": "other-source"}}))
         for mutated in (
@@ -137,17 +143,35 @@ class TestProviderCatalogSnapshotDedup(unittest.TestCase):
         repo_dir, state_path = self.root / "repo", self.root / "provider-catalog-state.json"
         _init_git_repo(repo_dir)
         with (
-            mock.patch.dict(os.environ, {"CODE_MOWER_TEST_CATALOG_TOKEN": "tok-a", "CODE_MOWER_TEAM_ID": "", "CODE_MOWER_INSTALL_ID": ""}),
+            mock.patch.dict(os.environ, {"CODE_MOWER_TEST_CATALOG_TOKEN": "tok-a"}),
             mock.patch.object(cloud_operations, "build_provider_catalog_snapshot_events", side_effect=_fake_catalog_factory(["1.0.0"])),
         ):
             self.assertEqual((self._dogfood(repo_dir, state_path, yes=False)["status"], state_path.exists()), ("dry_run", False))
             with mock.patch.object(cloud_operations, "post_upload_payload", side_effect=CloudBundleError("boom")):
                 with self.assertRaises(CloudBundleError):
                     self._dogfood(repo_dir, state_path, yes=True)
-            for rejected in ({**OK_UPLOAD, "status": 500}, {**OK_UPLOAD, "response": {}}, {**OK_UPLOAD, "response": {"ok": False}}, {**OK_UPLOAD, "response": {"status": "rejected"}}):
+            for rejected in (
+                {**OK_UPLOAD, "status": 500},
+                {**OK_UPLOAD, "response": {}},
+                {**OK_UPLOAD, "response": {"ok": False}},
+                {**OK_UPLOAD, "response": {"status": "rejected"}},
+                {**OK_UPLOAD, "response": {"ok": True, "rejected": 1}},
+                {**OK_UPLOAD, "response": {"ok": True, "rejected_count": 1}},
+                {**OK_UPLOAD, "response": {"ok": True, "rejected_events": ["evt-1"]}},
+                {**OK_UPLOAD, "response": {"ok": True, "errors": ["partial failure"]}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 1, "duplicate": 0}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "ingested": 1}},
+            ):
                 with mock.patch.object(cloud_operations, "post_upload_payload", return_value=rejected):
                     self._dogfood(repo_dir, state_path, yes=True)
             self.assertFalse(state_path.exists())
+
+            # Complete accounted upload (accepted + duplicate == sent_event_count=2) populates cache.
+            counted_ok = {**OK_UPLOAD, "response": {"ok": True, "accepted": 1, "duplicate": 1}}
+            with mock.patch.object(cloud_operations, "post_upload_payload", return_value=counted_ok):
+                self.assertFalse(self._dogfood(repo_dir, state_path, yes=True)["provider_catalog_snapshot_throttled"])
+                self.assertTrue(self._dogfood(repo_dir, state_path, yes=True)["provider_catalog_snapshot_throttled"])
+            state_path.unlink()
 
             state_path.write_text("{corrupt json", encoding="utf-8")
             with mock.patch.object(cloud_operations, "post_upload_payload", return_value=OK_UPLOAD):
@@ -174,7 +198,7 @@ class TestProviderCatalogSnapshotDedup(unittest.TestCase):
                 "repo_specs": [f"owner/repo-a={repo_a}", f"owner/repo-b={repo_b}"],
                 "output_dir": self.root / "out", "modes": ["dogfood"], "team_id": "team-1", "install_id": "inst-1",
                 "source_prefix": "local-repo-sync", "limit": 5, "endpoint": "https://codemower.com/api/ingest",
-                "token_env": "CODE_MOWER_TEST_CATALOG_TOKEN", "include_reports": False, "include_git_ref": False,
+                "token_env": "CODE_MOWER_TEST_CATALOG_TOKEN", "token_dir": self.root / "tokens", "include_reports": False, "include_git_ref": False,
                 "yes": True, "timeout": 1.0, "catalog_state_path": state_path,
             }
             first = repo_sync_upload(**sync_kwargs)

@@ -436,7 +436,7 @@ def main(argv: list[str] | None = None) -> int:
     dogfood.add_argument(
         "--yes",
         action="store_true",
-        help="perform the network upload; without this, dogfood is a dry run",
+        help="perform the network upload (applies 24h local catalog snapshot throttling); without this, dogfood is a dry run",
     )
     dogfood.add_argument("--timeout", type=float, default=20.0)
     dogfood.add_argument("--json", action="store_true")

@@ -541,19 +541,36 @@ def _provider_catalog_state_key(
     return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-def _upload_accepted(upload_result: Mapping[str, Any]) -> bool:
+def _upload_accepted(upload_result: Mapping[str, Any], *, sent_event_count: int) -> bool:
     status, response = upload_result.get("status"), upload_result.get("response")
     if not (isinstance(status, int) and not isinstance(status, bool) and 200 <= status < 300):
         return False
-    if not isinstance(response, Mapping) or response.get("error") or response.get("errors"):
+    if not isinstance(response, Mapping) or response.get("ok") is not True:
         return False
-    if response.get("ok") is False or response.get("accepted") is False:
+    if response.get("accepted") is False or response.get("partial") is True:
         return False
-    return (
-        response.get("ok") is True
-        or response.get("accepted") is True
-        or str(response.get("status") or "").strip().lower() in {"ok", "accepted", "ingested"}
-    )
+    if str(response.get("status") or "").strip().lower() in {"error", "failed", "rejected", "partial"}:
+        return False
+    if any(
+        isinstance(k, str) and any(t in k.lower() for t in ("error", "reject", "fail", "skip", "drop"))
+        and v not in (None, False, 0, "", [], {})
+        for k, v in response.items()
+    ):
+        return False
+    counts = [
+        v for k, v in response.items()
+        if k in {"accepted", "accepted_count", "ingested", "ingested_count", "inserted", "inserted_count"}
+        and isinstance(v, int) and not isinstance(v, bool)
+    ]
+    dups = [
+        v for k, v in response.items()
+        if k in {"duplicate", "duplicates", "duplicate_count", "deduplicated"}
+        and isinstance(v, int) and not isinstance(v, bool)
+    ]
+    if any(n < 0 for n in (*counts, *dups)):
+        return False
+    dup_n = min(dups) if dups else 0
+    return all(count + dup_n >= sent_event_count for count in counts)
 
 
 def _provider_catalog_digest(events: list[Mapping[str, Any]]) -> str:
@@ -787,7 +804,8 @@ def dogfood_upload(
     )
     if (
         provider_catalog_events and expected_ids.issubset(posted_ids) and same_identity
-        and not catalog_throttled and _is_positive_ttl(catalog_snapshot_ttl_seconds) and _upload_accepted(upload_result)
+        and not catalog_throttled and _is_positive_ttl(catalog_snapshot_ttl_seconds)
+        and _upload_accepted(upload_result, sent_event_count=len(payload.get("events", [])))
     ):
         _record_provider_catalog_snapshot(
             state_path=effective_catalog_state_path, state_key=catalog_state_key,

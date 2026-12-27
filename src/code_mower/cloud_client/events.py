@@ -339,10 +339,10 @@ def provider_catalog_snapshot_event_id(
     }
     canonical_key = json.dumps(
         {
-            "repo_slug": str(repo_slug or ""),
-            "team_id": str(team_id or ""),
-            "install_id": str(install_id or ""),
-            "lane_id": str(lane_id or ""),
+            "repo_slug": str(repo_slug or "").strip().lower(),
+            "team_id": str(team_id or "").strip(),
+            "install_id": str(install_id or "").strip(),
+            "lane_id": str(lane_id or "").strip(),
             "tool": canonical_tool,
             "dimensions": canonical_dimensions,
             "metrics": metrics,
