@@ -1944,6 +1944,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/github_app/cloud_telemetry.py",
+      "target": "src/code_mower/github_app/cloud_telemetry.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/github_app/coordination.py",
       "target": "src/code_mower/github_app/coordination.py"
     },

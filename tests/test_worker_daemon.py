@@ -267,7 +267,7 @@ class WorkerDaemonTests(unittest.TestCase):
                 res_old = worker.run_job(job, client=worker.WorkerControlPlaneClient(old_cp.url, SYNTHETIC_CRED, allow_insecure_localhost=True), mirror_manager=worker.BareMirrorManager(root / "mirrors", url_builder=lambda _r: remote.as_uri()), worker_id="w-old", worker_env={worker.WORKER_TOKEN_ENV_KEY: SYNTHETIC_CRED}, heartbeat_interval_seconds=5.0, command_builder=lambda _l, **_kw: [sys.executable, "-P", "-c", script], source_home=root / "empty-home")
                 self.assertEqual((res_old.status, res_old.verdict), ("completed", "blocked"))
                 verdict_posts = [b for p, b in old_cp.requests if p == "/audit-verdicts"]
-                self.assertEqual((len(verdict_posts), "findings" in verdict_posts[0], "findings" in verdict_posts[1], verdict_posts[1]["findings_count"]), (2, True, False, 1))
+                self.assertEqual((len(verdict_posts), "findings" in verdict_posts[0], "findings" in verdict_posts[-1], verdict_posts[-1]["findings_count"]), (3, True, False, 1))
 
     def test_default_branch_structured_findings_opt_in_ignores_non_default_pr_base(self) -> None:
         from code_mower import config as cm_config
