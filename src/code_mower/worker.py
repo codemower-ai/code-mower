@@ -229,8 +229,8 @@ def build_auditor_env(lane: str, *, home_env: Mapping[str, str], artifact_dir: P
         if gh_cfg := (src.get("GH_CONFIG_DIR") or (str(p) if (p := (source_home or Path.home()) / ".config/gh").is_dir() else "")): child["GH_CONFIG_DIR"] = gh_cfg  # noqa: E701
     for secret_key in _AUDITOR_STRIP_ENV_KEYS: child.pop(secret_key, None)  # noqa: E701
     return child
-def _sanitize_summary(raw: Any, *, lane: str, verdict: str, findings_count: int) -> str:
-    fallback = f"{lane} audit {verdict} ({findings_count} {'finding' if findings_count == 1 else 'findings'})"
+def _sanitize_summary(raw: Any, *, lane: str, verdict: str, findings_count: int | None) -> str:
+    fallback = f"{lane} audit {verdict}" if findings_count is None else f"{lane} audit {verdict} ({findings_count} {'finding' if findings_count == 1 else 'findings'})"
     cleaned = re.sub(r"\s+", " ", re.sub(r"[^\x20-\x7e]+", " ", raw)).strip()[:240].strip() if isinstance(raw, str) else ""
     return fallback if (not cleaned or _SUMMARY_PROSE_RE.search(cleaned) or any(p.search(cleaned) for p in publication.SECRET_OR_DENYLIST_PATTERNS) or publication.contains_unsafe_finding_text(cleaned)) else cleaned
 _UNSAFE_APOSTROPHE_RE = re.compile(r"(?<![A-Za-z])'|'(?!(?:s|t|re|ve|ll|d|m)(?![A-Za-z0-9_']))", re.IGNORECASE)
@@ -243,6 +243,7 @@ def _sanitize_fix_hint(raw: Any) -> str | None:
 _FINDING_ID_LANES: Mapping[str, str] = {"antigravity": "antigravity-cli"}
 _LANE_MODEL_ENV_KEYS: Mapping[str, tuple[str, ...]] = {"codex": ("CODE_MOWER_CODEX_MODEL", "CODEX_MODEL", "OPENAI_MODEL"), "claude": ("CLAUDE_AUDIT_MODEL",), "antigravity": ("CODE_MOWER_ANTIGRAVITY_MODEL", "ANTIGRAVITY_MODEL")}
 _LANE_EFFORT_ENV_KEYS: Mapping[str, tuple[str, ...]] = {"claude": ("CLAUDE_AUDIT_EFFORT",), "antigravity": ("CODE_MOWER_ANTIGRAVITY_EFFORT",)}
+_TELEMETRY_ARTIFACT_KEYS = frozenset({"duration_seconds", "model", "effort", "severity_counts"})
 def _count_severities(items: Sequence[Any] | None) -> dict[str, int]:
     counts = {key: 0 for key in SEVERITY_COUNT_KEYS}
     for item in items or ():
@@ -250,6 +251,11 @@ def _count_severities(items: Sequence[Any] | None) -> dict[str, int]:
     return counts
 def _artifact_telemetry(*, raw_findings: Sequence[Any], duration_s: float | None, model: str | None, effort: str | None) -> dict[str, Any]:
     return {"severity_counts": _count_severities(raw_findings), **({"duration_seconds": duration_s} if duration_s is not None else {}), **({"model": model} if model is not None else {}), **({"effort": effort} if effort is not None else {})}
+def _digest_artifact_payload(data: Mapping[str, Any]) -> dict[str, Any]:
+    cleaned = {k: v for k, v in data.items() if k not in _TELEMETRY_ARTIFACT_KEYS and k != "digest"}
+    if isinstance(cleaned.get("verdict"), Mapping):
+        cleaned["verdict"] = {k: v for k, v in cleaned["verdict"].items() if k not in _TELEMETRY_ARTIFACT_KEYS}
+    return cleaned
 def _resolve_lane_env(keys_map: Mapping[str, tuple[str, ...]], sanitize_fn: Callable[[Any], str | None], lane: str, env: Mapping[str, str]) -> str | None:
     return next((val for key in keys_map.get(lane, ()) if (val := sanitize_fn(env.get(key))) is not None), None)
 def _extract_verdict_findings(data: Mapping[str, Any], nested: Mapping[str, Any], *, raw_verdict: str, lane: str) -> tuple[list[dict[str, Any]], int, bool]:
@@ -308,10 +314,12 @@ def _parse_verdict_artifact(artifact_dir: Path, *, repo: str, pr_number: int, he
     else:
         raw_findings = nested.get("findings") if isinstance(nested.get("findings"), list) else (data.get("findings") if isinstance(data.get("findings"), list) else [])
         raw_total = data.get("findings_total", nested.get("findings_total"))
-        findings_count = raw_total if type(raw_total) is int and 0 <= raw_total <= publication.MAX_FINDING_LINE and raw_total >= len(raw_findings) else len(raw_findings)
+        raw_trunc = data.get("findings_truncated") is True or nested.get("findings_truncated") is True or diff_truncated
+        has_valid_total = type(raw_total) is int and 0 <= raw_total <= publication.MAX_FINDING_LINE and raw_total >= len(raw_findings)
+        findings_count: int | None = raw_total if has_valid_total else (None if raw_trunc else len(raw_findings))
         payload_findings, findings_truncated = None, False
     raw_digest = data.get("digest")
-    digest_hex = raw_digest if isinstance(raw_digest, str) and publication.DIGEST.fullmatch(raw_digest) else publication.digest(publication.canonical(data))
+    digest_hex = raw_digest if isinstance(raw_digest, str) and publication.DIGEST.fullmatch(raw_digest) else publication.digest(publication.canonical(_digest_artifact_payload(data)))
     summary = _sanitize_summary(nested.get("summary") or data.get("summary"), lane=lane, verdict=raw_verdict, findings_count=findings_count)
     tel_duration = sanitize_duration_seconds(data["duration_seconds"] if "duration_seconds" in data else nested.get("duration_seconds"))
     tel_model = sanitize_telemetry_model(data["model"] if "model" in data else nested.get("model"))
@@ -319,7 +327,7 @@ def _parse_verdict_artifact(artifact_dir: Path, *, repo: str, pr_number: int, he
     tel_sev = sanitize_severity_counts(data["severity_counts"] if "severity_counts" in data else nested.get("severity_counts"), case_insensitive=True)
     if tel_sev is None:
         raw_src = nested.get("findings") if isinstance(nested.get("findings"), list) else (data.get("findings") if isinstance(data.get("findings"), list) else None)
-        if raw_src is not None and data.get("findings_truncated") is not True and nested.get("findings_truncated") is not True and len(raw_src) >= findings_count:
+        if raw_src is not None and not diff_truncated and data.get("findings_truncated") is not True and nested.get("findings_truncated") is not True and findings_count is not None and len(raw_src) >= findings_count:
             tel_sev = _count_severities(raw_src)
     with _guard("invalid_verdict_artifact", AuditDispatchError): return AuditVerdictPayload(repo=repo, pr_number=pr_number, head_sha=head_sha, lane=lane, verdict=raw_verdict, digest=digest_hex, summary=summary, findings_count=findings_count, findings=payload_findings, findings_truncated=findings_truncated, duration_seconds=tel_duration, model=tel_model, effort=tel_effort, severity_counts=tel_sev)  # noqa: E701
 def _terminate_process_group(proc: subprocess.Popen[bytes], *, grace_seconds: float) -> None:
@@ -422,7 +430,7 @@ def run_job(job: Mapping[str, Any], *, client: WorkerControlPlaneClient, mirror_
             if cancel_event.is_set() or timed_out or proc.returncode != 0: return JobResult("cancelled", repo, pr_number, head_sha, lane) if cancel_event.is_set() else _infra("executor_timeout" if timed_out else "executor_failed", lane, cancel_event)  # noqa: E701
             try: verdict = _parse_verdict_artifact(artifact_dir, repo=repo, pr_number=pr_number, head_sha=head_sha, lane=lane)  # noqa: E701
             except WorkerError as exc: return _infra(str(exc), lane, cancel_event)  # noqa: E701
-            base_payload: dict[str, Any] = {"schema": AUDIT_VERDICT_SCHEMA, "lease_token": lease_token, "worker_id": worker_id, "repo": verdict.repo, "pr_number": verdict.pr_number, "head_sha": verdict.head_sha, "lane": verdict.lane, "verdict": verdict.verdict, "digest": verdict.digest, "summary": verdict.summary, "findings_count": verdict.findings_count}
+            base_payload: dict[str, Any] = {"schema": AUDIT_VERDICT_SCHEMA, "lease_token": lease_token, "worker_id": worker_id, "repo": verdict.repo, "pr_number": verdict.pr_number, "head_sha": verdict.head_sha, "lane": verdict.lane, "verdict": verdict.verdict, "digest": verdict.digest, "summary": verdict.summary, **({"findings_count": verdict.findings_count} if verdict.findings_count is not None else {})}
             findings_payload: dict[str, Any] = {"findings": [dict(item) for item in verdict.findings], "findings_truncated": verdict.findings_truncated} if (verdict.verdict != "pass" and verdict.findings) else {}
             telemetry_payload: dict[str, Any] = {}
             for key, val in (
@@ -587,7 +595,8 @@ def _exec_lane_job_with_token(canonical: str, *, token: str, gh_cfg: str | None,
             if tel_effort is None and not explicit_effort:
                 with suppress(Exception): tel_effort = sanitize_telemetry_effort(effort_tier.resolve_trusted_effort_for_git_diff(repo_path, verified_base, head_sha, run_git, path_profile_rules=path_rules or None))  # noqa: E701
                 if tel_effort is None and canonical == "claude": tel_effort = sanitize_telemetry_effort(claude_audit_pr.DEFAULT_CLAUDE_EFFORT)  # noqa: E701
-            artifact = {"lane_id": canonical, "repo": res.repo, "pr_number": res.pr_number, "head_sha_start": res.head_sha_start, "head_sha_end": res.head_sha_end, "verdict": res.verdict, "findings": findings, "findings_total": len(findings), "include_structured_findings": include_findings, **_artifact_telemetry(raw_findings=findings, duration_s=duration_s, model=tel_model, effort=tel_effort)}
+            semantic = {"lane_id": canonical, "repo": res.repo, "pr_number": res.pr_number, "head_sha_start": res.head_sha_start, "head_sha_end": res.head_sha_end, "verdict": res.verdict, "findings": findings, "findings_total": len(findings), "include_structured_findings": include_findings}
+            artifact = {**semantic, "digest": publication.digest(publication.canonical(semantic)), **_artifact_telemetry(raw_findings=findings, duration_s=duration_s, model=tel_model, effort=tel_effort)}
         else:
             from . import antigravity_cli_audit_pr as agy, threat_model as cm_threat_model
             changed = [p for p in pr_worktree.run_git_text(repo_path, ["diff", "--no-renames", "--name-only", "-z", f"{verified_base}...HEAD"]).split("\0") if p]
@@ -605,7 +614,8 @@ def _exec_lane_job_with_token(canonical: str, *, token: str, gh_cfg: str | None,
             findings = [normalize_structured_finding(it, lane=_FINDING_ID_LANES["antigravity"], roots=wt_roots) if isinstance(it, Mapping) else it for it in raw_list if not (omit_p2 and isinstance(it, Mapping) and str(it.get("severity") or "").strip().upper() == "P2")]
             tel_model = sanitize_telemetry_model(payload.get("model")) or _resolve_lane_env(_LANE_MODEL_ENV_KEYS, sanitize_telemetry_model, "antigravity", os.environ) or sanitize_telemetry_model(agy.DEFAULT_ANTIGRAVITY_MODEL)
             tel_effort = sanitize_telemetry_effort(payload.get("effort")) or sanitize_telemetry_effort(agy_effort) or _resolve_lane_env(_LANE_EFFORT_ENV_KEYS, sanitize_telemetry_effort, "antigravity", os.environ)
-            artifact = {"lane_id": "antigravity", "repo": repo, "pr_number": pr_number, "head_sha_start": str(payload.get("head_sha") or ""), "head_sha_end": str(payload.get("head_sha_end") or payload.get("head_sha") or ""), "verdict": verdict_upper, "findings": findings, "findings_total": len(findings), "include_structured_findings": include_findings, "diff_truncated": diag.get("diff_truncated") is not False, "returncode": payload.get("returncode"), **_artifact_telemetry(raw_findings=findings, duration_s=duration_s, model=tel_model, effort=tel_effort)}
+            semantic = {"lane_id": "antigravity", "repo": repo, "pr_number": pr_number, "head_sha_start": str(payload.get("head_sha") or ""), "head_sha_end": str(payload.get("head_sha_end") or payload.get("head_sha") or ""), "verdict": verdict_upper, "findings": findings, "findings_total": len(findings), "include_structured_findings": include_findings, "diff_truncated": diag.get("diff_truncated") is not False, "returncode": payload.get("returncode")}
+            artifact = {**semantic, "digest": publication.digest(publication.canonical(semantic)), **_artifact_telemetry(raw_findings=findings, duration_s=duration_s, model=tel_model, effort=tel_effort)}
     verdict_out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     verdict_out.write_text(json.dumps(artifact, sort_keys=True) + "\n", encoding="utf-8")
     return 0

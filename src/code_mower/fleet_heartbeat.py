@@ -167,9 +167,12 @@ def _valid_scope(val: Any) -> bool:
 def _valid_entry(data: Any) -> bool:
     st_val = data.get("status") if isinstance(data, dict) else None
     return isinstance(data, dict) and isinstance(st_val, str) and st_val in VALID_STATUSES and isinstance(data.get("fingerprint"), str) and bool(data["fingerprint"]) and (data.get("last_notified_at") is None or _parse_utc(data.get("last_notified_at")) is not None) and (data.get("checked_at") is None or _parse_utc(data.get("checked_at")) is not None) and _is_str_list(data.get("failing_checks")) and _is_str_list(data.get("warning_checks")) and _valid_scope(data.get("scope")) and _valid_scope(data.get("verified_scope"))
-def _scope_covers(cur: Mapping[str, Any], prev: Any) -> bool:
+def _resource_covers(cur: Mapping[str, Any], prev: Any) -> bool:
     if not isinstance(prev, Mapping): return False  # noqa: E701
-    return set(prev.get("repos") or ()) <= set(cur.get("repos") or ()) and set(prev.get("smoke_providers") or ()) <= set(cur.get("smoke_providers") or ()) and (bool(prev.get("offline")) or not bool(cur.get("offline"))) and (bool(prev.get("skip_smoke")) or not bool(cur.get("skip_smoke"))) and (bool(prev.get("skip_worker")) or not bool(cur.get("skip_worker"))) and _norm_host(cur.get("runners_host")) == _norm_host(prev.get("runners_host")) and _scope_worker_host(cur) == _scope_worker_host(prev) and (not prev.get("cloud_gate_url") or cur.get("cloud_gate_url") == prev.get("cloud_gate_url")) and str(cur.get("gh_host") or "github.com").lower() == str(prev.get("gh_host") or "github.com").lower()
+    return set(prev.get("repos") or ()) <= set(cur.get("repos") or ()) and _norm_host(cur.get("runners_host")) == _norm_host(prev.get("runners_host")) and _scope_worker_host(cur) == _scope_worker_host(prev) and (not prev.get("cloud_gate_url") or cur.get("cloud_gate_url") == prev.get("cloud_gate_url")) and str(cur.get("gh_host") or "github.com").lower() == str(prev.get("gh_host") or "github.com").lower()
+def _scope_covers(cur: Mapping[str, Any], prev: Any) -> bool:
+    if not _resource_covers(cur, prev): return False  # noqa: E701
+    return set(prev.get("smoke_providers") or ()) <= set(cur.get("smoke_providers") or ()) and (bool(prev.get("offline")) or not bool(cur.get("offline"))) and (bool(prev.get("skip_smoke")) or not bool(cur.get("skip_smoke"))) and (bool(prev.get("skip_worker")) or not bool(cur.get("skip_worker")))
 def _prev_worker_failed_modes(cid: str, prev: Mapping[str, Any] | None, *, prev_checks: set[str] | frozenset[str] = frozenset()) -> set[str]:
     if not isinstance(prev, Mapping):
         return set()
@@ -483,7 +486,7 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
         targets_map = dict(root_state.get("targets") or {}) if root_state is not None else {}
         same_res = lambda sc: isinstance(sc, Mapping) and sorted(sc.get("repos") or ()) == cur_scope["repos"] and _norm_host(sc.get("runners_host")) == cur_scope["runners_host"] and _scope_worker_host(sc) == cur_scope["worker_host"] and str(sc.get("cloud_gate_url") or "") == cur_scope["cloud_gate_url"] and str(sc.get("gh_host") or "github.com").lower() == gh_host  # noqa: E731
         legacy_same = [k for k, v in targets_map.items() if (k == target_prefix or (legacy_prefix and (k == legacy_prefix or k.startswith(f"{legacy_prefix}::")))) and same_res(v.get("scope"))]
-        covered_keys = [k for k, v in targets_map.items() if any(k == p or k.startswith(f"{p}::") for p in prefixes) and k not in {slot_key, *legacy_same} and v.get("status") != STATUS_OK and _scope_covers(cur_scope, v.get("scope"))]
+        covered_keys = [k for k, v in targets_map.items() if any(k == p or k.startswith(f"{p}::") for p in prefixes) and k not in {slot_key, *legacy_same} and v.get("status") != STATUS_OK and _resource_covers(cur_scope, v.get("scope"))]
         own_keys = list(dict.fromkeys(k for k in (slot_key, *legacy_same) if k in targets_map))
         own_entries = [targets_map[k] for k in own_keys]
         active_covered_keys = [k for k in covered_keys if _is_covered_entry_fresh(targets_map[k], own_entries)]
@@ -502,7 +505,22 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
         now = datetime.now(timezone.utc) if now_fn is None else now_fn()
         now = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
         now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
-        prunable_covered = {k for k in covered_keys if k not in active_covered_keys or _entry_required_worker_modes(targets_map[k]) <= set(cur_scope.get("worker_probe_modes") or ())}
+        cur_fail_set, cur_warn_set = set(failing_checks), set(warning_checks)
+        def _is_unprobed_worker(c: str, csc: Mapping[str, Any] | None, cchecks: set[str]) -> bool:
+            if not (c == "fleet.worker" or c.startswith(("fleet.worker_", "fleet.worker."))):
+                return False
+            if cur_scope.get("skip_worker") or (c == "fleet.worker_smoke" and cur_scope["skip_smoke"]) or _is_offline_unverified(c, cur_scope, csc):
+                return True
+            if c in _WORKER_DUAL_CHECKS:
+                probed = _verified_worker_modes(c, cur_scope, csc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed) | set(worker_failed_checks.get(c) or ())
+                return bool(_prev_worker_failed_modes(c, csc, prev_checks=cchecks) - probed)
+            if c == "fleet.worker_host":
+                return c not in passed_checks and c not in cur_fail_set and c not in cur_warn_set and not (_WORKER_DUAL_CHECKS <= set(direct_worker_passed))
+            return c not in passed_checks and c not in cur_fail_set and c not in cur_warn_set
+        def _has_unprobed_worker_check(ce: Mapping[str, Any]) -> bool:
+            csc, cchecks = ce.get("scope"), set(ce.get("failing_checks") or ()) | set(ce.get("warning_checks") or ())
+            return any(_is_unprobed_worker(c, csc, cchecks) for c in cchecks)
+        prunable_covered = {k for k in covered_keys if _scope_covers(cur_scope, targets_map[k].get("scope")) and (k not in active_covered_keys or (_entry_required_worker_modes(targets_map[k]) <= set(cur_scope.get("worker_probe_modes") or ()) and not _has_unprobed_worker_check(targets_map[k])))}
         retained_covered = [k for k in active_covered_keys if k not in prunable_covered]
         retained_set = set(retained_covered)
         merged_entries = [targets_map[k] for k in src_keys if k not in retained_set] if src_keys else src_entries
@@ -525,13 +543,24 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
         for k in retained_covered:
             ce = targets_map[k]
             csc, cchecks = ce.get("scope"), set(ce.get("failing_checks") or ()) | set(ce.get("warning_checks") or ())
-            rem_f = sorted(c for c in (ce.get("failing_checks") or ()) if _is_unverified(c, cur_scope, csc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed, prev_checks=cchecks))
-            rem_w = sorted(c for c in (ce.get("warning_checks") or ()) if c not in set(rem_f) and _is_unverified(c, cur_scope, csc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed, prev_checks=cchecks))
-            ret_unv_fail_set.update(rem_f); ret_unv_warn_set.update(rem_w)  # noqa: E702
+            full_cover = _scope_covers(cur_scope, csc)
+            def _is_ret_unv(c: str, _csc: Mapping[str, Any] | None = csc, _cchecks: set[str] = cchecks, _fc: bool = full_cover) -> bool:
+                if _is_unverified(c, cur_scope, _csc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed, prev_checks=_cchecks):
+                    return True
+                return (not _fc) and (not c.startswith("smoke.")) and c not in passed_checks and c not in cur_fail_set and c not in cur_warn_set
+            unv_f = {c for c in (ce.get("failing_checks") or ()) if _is_ret_unv(c)}
+            unv_w = {c for c in (ce.get("warning_checks") or ()) if c not in unv_f and _is_ret_unv(c)}
+            ret_unv_fail_set.update(unv_f); ret_unv_warn_set.update(unv_w)  # noqa: E702
+            rem_f = sorted(unv_f | (cchecks & cur_fail_set))
+            rem_w = sorted((unv_w | (cchecks & cur_warn_set)) - set(rem_f))
             if not rem_f and not rem_w:
                 retained_updates[k] = None
             else:
-                rem_wfc = {c: sorted(rem) for c in sorted((set(rem_f) | set(rem_w)) & _WORKER_DUAL_CHECKS) if (rem := _prev_worker_failed_modes(c, csc, prev_checks=cchecks) - _verified_worker_modes(c, cur_scope, csc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed))}
+                rem_wfc = {}
+                for c in sorted((set(rem_f) | set(rem_w)) & _WORKER_DUAL_CHECKS):
+                    modes = (_prev_worker_failed_modes(c, csc, prev_checks=cchecks) - _verified_worker_modes(c, cur_scope, csc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed)) | set(worker_failed_checks.get(c) or ())
+                    if modes:
+                        rem_wfc[c] = sorted(modes)
                 retained_updates[k] = {**ce, "status": STATUS_FAIL if rem_f else STATUS_WARN, "fingerprint": _fingerprint_for(rem_f, rem_w), "failing_checks": rem_f, "warning_checks": rem_w, "scope": {**(csc if isinstance(csc, Mapping) else {}), "worker_failed_checks": rem_wfc, "worker_failed_modes": sorted({m for ms in rem_wfc.values() for m in ms})}}
         unv_fail = sorted(own_unv_fail_set | ret_unv_fail_set)
         unv_warn = sorted((own_unv_warn_set | ret_unv_warn_set) - set(unv_fail))
@@ -556,7 +585,19 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
         next_state_obj: dict[str, Any] | None = None
         if will_persist:
             last_notified = now_iso if should_notify else (prev_state.get("last_notified_at") if prev_state else None)
-            entry = {"status": own_status, "fingerprint": own_fp, "failing_checks": own_failing, "warning_checks": own_warning, "checked_at": now_iso, "last_notified_at": last_notified, "scope": own_scope, **({"verified_scope": cur_scope} if own_status != STATUS_OK else {})}
+            retained_active = [upd for upd in retained_updates.values() if upd is not None]
+            retained_req_modes = {m for upd in retained_active for m in _entry_required_worker_modes(upd)}
+            retained_has_unmoded_worker = any(
+                (c == "fleet.worker" or c.startswith(("fleet.worker_", "fleet.worker."))) and c not in _WORKER_DUAL_CHECKS and c != "fleet.worker_host"
+                for upd in retained_active
+                for c in (*(upd.get("failing_checks") or ()), *(upd.get("warning_checks") or ()))
+            )
+            verified_scope = {
+                **cur_scope,
+                "worker_probe_modes": sorted(set(cur_scope.get("worker_probe_modes") or ()) - retained_req_modes),
+                **({"skip_worker": True} if retained_has_unmoded_worker else {}),
+            }
+            entry = {"status": own_status, "fingerprint": own_fp, "failing_checks": own_failing, "warning_checks": own_warning, "checked_at": now_iso, "last_notified_at": last_notified, "scope": own_scope, **({"verified_scope": verified_scope} if own_status != STATUS_OK else {})}
             new_targets = {k: v for k, v in targets_map.items() if k not in legacy_same and k not in prunable_covered}
             for k, upd in retained_updates.items():
                 if upd is None: new_targets.pop(k, None)  # noqa: E701

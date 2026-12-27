@@ -698,19 +698,26 @@ Findings:
             self.assertEqual((rec_leg.id, rec_leg.scope, rec_leg.resolves, rec_leg.head_sha, rec_leg.ref), expected)
         self.assertFalse(policy_parity.has_exact_head_pr_size_waiver([{"id": 702, "user": {"login": "repo-owner"}, "body": decisions.render_decision_comment(decisions.DecisionRecord(id="ADR-007", scope="topic", resolves="max_pr_lines", by="owner", ref="ADR-007"))}], authorities=("repo-owner",), owner_authorities=("repo-owner",), head_sha=HEAD_SHA, pr_author="builder-bot"))
 
-        # Validation failures fail closed.
+        # Validation failures fail closed (including explicit empty/whitespace --id on turnkey waivers).
         for bad_argv in (
             ["--resolves", "protected_path"],
             ["--resolves", "pr_size"],
+            ["--pr", "624", "--resolves", "protected_path", "--head-sha", HEAD_SHA, "--id", ""],
+            ["--pr", "624", "--resolves", "protected_path", "--head-sha", HEAD_SHA, "--id", "   "],
+            ["--pr", "624", "--resolves", "pr_size", "--head-sha", HEAD_SHA, "--id", ""],
+            ["--pr", "624", "--resolves", "pr_size", "--head-sha", HEAD_SHA, "--id", "   "],
+            ["--pr", "624", "--approve-protected-path", "--head-sha", HEAD_SHA, "--id", ""],
+            ["--pr", "624", "--waive", "codex:1234567890abcdef1234", "--head-sha", HEAD_SHA, "--id", "   "],
             ["--pr", "624", "--resolves", "protected_path", "--head-sha", HEAD_SHA, "--ref", old_sha],
             ["--pr", "624", "--resolves", "protected_path", "--head-sha", HEAD_SHA, "--by", "orchestrator"],
             ["--pr", "624", "--resolves", "pr_size", "--head-sha", HEAD_SHA, "--scope", "finding"],
             ["--pr", "624", "--resolves", "pr_size", "--head-sha", HEAD_SHA, "--finding-id", "codex:1234"],
             ["--pr", "624", "--approve-protected-path", "--resolves", "pr_size", "--head-sha", HEAD_SHA],
         ):
-            with self.subTest(bad_argv=bad_argv), mock.patch.object(decisions, "_detect_repo_slug", return_value=""), redirect_stderr(io.StringIO()) as err:
+            with self.subTest(bad_argv=bad_argv), mock.patch.object(decisions, "_detect_repo_slug", return_value=""), mock.patch.object(decisions, "_fetch_pr_head_sha") as m_no_fetch_bad, redirect_stderr(io.StringIO()) as err:
                 self.assertEqual(decisions.main(bad_argv), 1)
                 self.assertIn("error:", err.getvalue())
+                m_no_fetch_bad.assert_not_called()
 
     def test_post_falls_back_to_gh_cli_when_github_token_unset(self) -> None:
         gh_head = mock.Mock(returncode=0, stdout=f"{HEAD_SHA}\n", stderr="")
