@@ -30,33 +30,20 @@ class _MockGateEventsServer:
         self._lock, parent = threading.Lock(), self
 
         class Handler(BaseHTTPRequestHandler):
-            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-                return
+            def log_message(self, format: str, *args: Any) -> None: return  # noqa: A002, E704
             def do_POST(self) -> None:  # noqa: N802
                 raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-                if parent.delay > 0:
-                    time.sleep(parent.delay)
-                with parent._lock:
-                    parent.received.append((self.path, {k.lower(): v for k, v in self.headers.items()}, raw, json.loads(raw.decode("utf-8")) if raw else {}))
+                if parent.delay > 0: time.sleep(parent.delay)  # noqa: E701
+                with parent._lock: parent.received.append((self.path, {k.lower(): v for k, v in self.headers.items()}, raw, json.loads(raw.decode("utf-8")) if raw else {}))  # noqa: E701
                 self.send_response(parent.status)
-                if parent.location:
-                    self.send_header("Location", parent.location)
+                if parent.location: self.send_header("Location", parent.location)  # noqa: E701
                 out = parent.response_body if parent.response_body is not None else (b'{"ok":true}' if 200 <= parent.status < 300 else b'{"ok":false}')
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(out)))
-                self.end_headers()
-                self.wfile.write(out)
+                self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(out))); self.end_headers(); self.wfile.write(out)  # noqa: E702
             do_GET = do_POST  # noqa: N815
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self._server.server_port}/api/internal/gate/events"
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-    def __enter__(self) -> _MockGateEventsServer:
-        self._thread.start()
-        return self
-    def __exit__(self, *_exc: object) -> None:
-        self._server.shutdown()
-        self._server.server_close()
-        self._thread.join(timeout=2.0)
+        self.url, self._thread = f"http://127.0.0.1:{self._server.server_port}/api/internal/gate/events", threading.Thread(target=self._server.serve_forever, daemon=True)
+    def __enter__(self) -> _MockGateEventsServer: self._thread.start(); return self  # noqa: E702, E704
+    def __exit__(self, *_exc: object) -> None: self._server.shutdown(); self._server.server_close(); self._thread.join(timeout=2.0)  # noqa: E702, E704
 
 
 class GateEventsTests(unittest.TestCase):
@@ -75,6 +62,9 @@ class GateEventsTests(unittest.TestCase):
         for st, reasons, want in (("success", ("gate_passed",), "ready"), ("pending", ("protected_path_owner_approval_required",), "needs_you"), ("failure", ("test_integrity_guard_triggered",), "needs_you"), ("failure", ("audit_blocked",), "needs_fix"), ("pending", ("audit_pending",), "waiting")):
             self.assertEqual(gate_events.map_verdict_to_gate_state(st, reasons), want)
         ev = gate_events.build_gate_evaluation_event(installation_id=1001, repository_id=2002, pr_number=42, head_sha=SHA.upper(), gate_state="needs_fix", enforcement_mode="enforce", policy_preset="solo", delivery_id="deliv-1", event_at="2026-12-27T05:00:00Z", check_run_url="https://github.com/acme/widget/runs/9", lane_summaries=[{"lane_id": "codex", "status": "blocked", "freshness": "fresh", "head_sha": SHA, "findings_count": 2, "p1_count": 2, "diff": "STRIP", "raw_findings": ["x"]}])
+        ev_retry = gate_events.build_gate_evaluation_event(installation_id=1001, repository_id=2002, pr_number=42, head_sha=SHA, gate_state="needs_fix", enforcement_mode="enforce", policy_preset="solo", delivery_id="deliv-1", event_at="2026-12-27T05:05:00Z", lane_summaries=[{"lane_id": "codex", "status": "blocked", "freshness": "fresh", "head_sha": SHA, "findings_count": 2, "p1_count": 2}])
+        self.assertEqual(ev["idempotency_key"], ev_retry["idempotency_key"])
+        self.assertNotEqual(gate_events.build_gate_evaluation_event(installation_id=1001, repository_id=2002, pr_number=42, head_sha=SHA, gate_state="ready", enforcement_mode="enforce", event_at="2026-12-27T05:00:00Z", source="poll")["idempotency_key"], gate_events.build_gate_evaluation_event(installation_id=1001, repository_id=2002, pr_number=42, head_sha=SHA, gate_state="ready", enforcement_mode="enforce", event_at="2026-12-27T05:05:00Z", source="poll")["idempotency_key"])
         self.assertEqual((ev["schema_version"], ev["evaluation_kind"], ev["head_sha"], set(ev["lane_summaries"][0])), ("code_mower.gateEvent.v1", "live_enforced", SHA, {"lane_id", "status", "freshness", "head_sha", "findings_count", "p1_count"}))
         self.assertIsNone(gate_events.find_forbidden_content_key(ev))
         self.assertEqual(gate_events.build_pr_lifecycle_event(installation_id=1001, repository_id=2002, pr_number=42, pr_state="merged", event_at="2026-12-27T05:01:00Z"), {"schema_version": "code_mower.gateEvent.v1", "event_kind": "pr_lifecycle", "installation_id": 1001, "repository_id": 2002, "pr_number": 42, "pr_state": "merged", "event_at": "2026-12-27T05:01:00Z"})
@@ -103,7 +93,7 @@ class GateEventsTests(unittest.TestCase):
             self.assertTrue(em.flush(timeout=3.0))
             em.close()
             self.assertEqual((em.stats()["sent"], em.stats()["failed"], len(redir_target.received)), (0, 1, 0))
-        for kwargs in ({"status": 500}, {"status": 200, "response_body": b'{"ok":false}'}, {"status": 200, "delay": 0.4}):
+        for kwargs in ({"status": 500}, {"status": 200, "response_body": b""}, {"status": 200, "response_body": b'{"ok":false}'}, {"status": 200, "delay": 0.4}):
             with _MockGateEventsServer(**kwargs) as bad_srv:
                 em = gate_events.GateEventEmitter(bad_srv.url, GATE_HMAC_KEY, timeout_seconds=0.1)
                 self.assertTrue(em.emit_pr_lifecycle(installation_id=1001, repository_id=2002, pr_number=8, pr_state="closed", event_at="2026-12-27T05:00:00Z"))
@@ -138,7 +128,9 @@ class GateEventsTests(unittest.TestCase):
             self.assertEqual([p["event_at"] for p in lc_items[1:]], ["2026-12-27T04:00:00Z", "2026-12-27T04:05:00Z", "2026-12-27T04:10:00Z", "2026-12-27T04:15:00Z"])
         gh_sh = FakeGitHubServer(profile_name="shadow")
         gh_sh.set_pr(REPO, 3, head_sha=SHA, labels=("builder:antigravity", "needs-antigravity-audit", "needs-codex-audit"))
-        gh_sh.prs[(REPO, 3)]["base"]["repo"] = {"id": 3003, "full_name": REPO, "default_branch": "main"}
+        gh_sh.set_pr(REPO, 4, head_sha=SHA, labels=("builder:codex", "needs-codex-audit", "needs-claude-audit"))
+        for n in (3, 4):
+            gh_sh.prs[(REPO, n)]["base"]["repo"] = {"id": 3003, "full_name": REPO, "default_branch": "main"}
         with _MockGateEventsServer() as srv_sh:
             em_sh = gate_events.GateEventEmitter(srv_sh.url, GATE_HMAC_KEY)
             rec_sh = Reconciler(GitHubAppClient(InstallationTokenProvider(_make_config(profile_name="shadow", repos=(REPO,)), transport=gh_sh.auth_transport, signer=_dummy_signer, clock=gh_sh.clock), transport=gh_sh.api_transport), gate_event_emitter=em_sh, clock=gh_sh.clock)
@@ -147,8 +139,10 @@ class GateEventsTests(unittest.TestCase):
                 self.assertEqual(rec_sh.reconcile_pr(REPO, 3, source="poll").status, "error")
             self.assertTrue(em_sh.flush(timeout=3.0))
             rec_sh.close()
-            self.assertEqual((srv_sh.received[0][3]["enforcement_mode"], srv_sh.received[0][3]["evaluation_kind"], [(x["lane_id"], x["status"]) for x in srv_sh.received[0][3]["lane_summaries"]]), ("shadow", "live_shadow", [("antigravity", "excluded"), ("codex", "pending")]))
-            self.assertEqual((len(srv_sh.received), srv_sh.received[1][3]["gate_state"]), (2, "waiting"))
+            by_pr = {item[3]["pr_number"]: item[3] for item in srv_sh.received[:2]}
+            self.assertEqual([(x["lane_id"], x["status"]) for x in by_pr[3]["lane_summaries"]], [("antigravity", "excluded"), ("codex", "pending")])
+            self.assertEqual([(x["lane_id"], x["status"]) for x in by_pr[4]["lane_summaries"]], [("claude", "pending"), ("codex", "excluded")])
+            self.assertEqual((len(srv_sh.received), srv_sh.received[2][3]["gate_state"]), (3, "waiting"))
         args = github_app_cli.build_parser().parse_args(["reconcile", "--once"])
         base_env = {"CODE_MOWER_GITHUB_APP_ID": "123", "CODE_MOWER_GITHUB_APP_INSTALLATION_ID": "99001", "CODE_MOWER_GITHUB_APP_PRIVATE_KEY": "unused", "CODE_MOWER_GITHUB_APP_REPO_ALLOWLIST": REPO}
         self.assertIsNone(github_app_cli._build_reconciler_from_args(args, env=base_env).gate_event_emitter)

@@ -22,14 +22,10 @@ _LOGGER = logging.getLogger(__name__)
 GATE_S2S_SECRET_ENV, GATE_EVENTS_ENDPOINT_ENV = "CODE_MOWER_GATE_S2S_SECRET", "CODE_MOWER_GATE_EVENTS_ENDPOINT"
 GATE_EVENTS_PATH, GATE_EVENT_SCHEMA_VERSION = "/api/internal/gate/events", "code_mower.gateEvent.v1"
 PG_INT4_MAX, JS_MAX_SAFE_INT, GATE_EVENT_MAX_BYTES = 2_147_483_647, 9_007_199_254_740_991, 256 * 1024
-GATE_STATES = frozenset({"ready", "waiting", "needs_fix", "needs_you"})
-GATE_ENFORCEMENT_MODES = frozenset({"shadow", "enforce"})
-GATE_EVALUATION_KINDS = frozenset({"live_shadow", "live_enforced", "historical_replay"})
-GATE_POLICY_PRESETS = frozenset({"solo", "team", "regulated"})
-GATE_PR_STATES = frozenset({"open", "closed", "merged"})
-GATE_DELIVERY_STATUSES = frozenset({"queued", "in_progress", "completed", "terminal_failed"})
-GATE_LANE_STATUSES = frozenset({"pass", "blocked", "pending", "skipped", "error", "stale", "excluded"})
-GATE_LANE_FRESHNESS_STATES = frozenset({"fresh", "stale", "missing", "unknown"})
+GATE_STATES, GATE_ENFORCEMENT_MODES = frozenset({"ready", "waiting", "needs_fix", "needs_you"}), frozenset({"shadow", "enforce"})
+GATE_EVALUATION_KINDS, GATE_POLICY_PRESETS = frozenset({"live_shadow", "live_enforced", "historical_replay"}), frozenset({"solo", "team", "regulated"})
+GATE_PR_STATES, GATE_DELIVERY_STATUSES = frozenset({"open", "closed", "merged"}), frozenset({"queued", "in_progress", "completed", "terminal_failed"})
+GATE_LANE_STATUSES, GATE_LANE_FRESHNESS_STATES = frozenset({"pass", "blocked", "pending", "skipped", "error", "stale", "excluded"}), frozenset({"fresh", "stale", "missing", "unknown"})
 LANE_SUMMARY_ALLOWED_KEYS = frozenset({"lane_id", "status", "display_name", "freshness", "head_sha", "findings_count", "p0_count", "p1_count", "p2_count", "p3_count", "check_url", "updated_at"})
 USAGE_TELEMETRY_ALLOWED_KEYS = frozenset({"estimated_max_cents", "actual_cents", "input_tokens", "output_tokens", "duration_ms", "rest_calls", "graphql_points", "etag_304_hits", "provider_vendor", "model_id", "billing_mode", "reservation_idempotency_key"})
 PR_LIFECYCLE_ALLOWED_KEYS = frozenset({"schema_version", "event_kind", "installation_id", "repository_id", "pr_number", "pr_state", "event_at"})
@@ -175,11 +171,11 @@ def build_gate_evaluation_event(
     pv = policy_version if type(policy_version) is int and 1 <= policy_version <= PG_INT4_MAX else None
     lanes = [c for raw in lane_summaries if (c := sanitize_lane_summary(raw)) is not None][:32]
     check_url = None if norm_kind == "historical_replay" else _https_url(check_run_url, 1000)
+    eval_fp = hashlib.sha256(json.dumps({"iid": iid, "rid": rid, "pr": pr_num, "sha": sha, "kind": norm_kind, "state": norm_state, "mode": norm_mode, "preset": preset, "pv": pv, "lanes": lanes}, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:24]
     fallback_id = f"{str(source or 'reconciler').strip() or 'reconciler'}:{rid}:{pr_num}:{sha[:12]}:{iso_at}"
     res_did = _single_line(delivery_id if isinstance(delivery_id, str) and delivery_id.strip() else fallback_id, "delivery_id", 256)
     res_tid = _single_line(trigger_event_id if isinstance(trigger_event_id, str) and trigger_event_id.strip() else res_did, "trigger_event_id", 256)
-    raw_idem = json.dumps({"iid": iid, "rid": rid, "pr": pr_num, "sha": sha, "kind": norm_kind, "state": norm_state, "mode": norm_mode, "preset": preset, "pv": pv, "did": res_did, "at": iso_at, "lanes": lanes}, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    res_idem = _single_line(idempotency_key, "idempotency_key", 256) if isinstance(idempotency_key, str) and idempotency_key.strip() else f"cg:{hashlib.sha256(raw_idem).hexdigest()[:40]}"
+    res_idem = _single_line(idempotency_key, "idempotency_key", 256) if isinstance(idempotency_key, str) and idempotency_key.strip() else f"cg:{hashlib.sha256(f'{res_did}|{eval_fp}'.encode('utf-8')).hexdigest()[:40]}"
     payload: dict[str, Any] = {"schema_version": GATE_EVENT_SCHEMA_VERSION, "idempotency_key": res_idem, "delivery_id": res_did, "trigger_event_id": res_tid, "evaluation_kind": norm_kind, "installation_id": iid, "repository_id": rid, "pr_number": pr_num, "head_sha": sha, "gate_state": norm_state, "enforcement_mode": norm_mode, "policy_version": pv, "policy_preset": preset, "event_at": iso_at, "lane_summaries": lanes, "check_run_url": check_url, "usage_telemetry": {}, "delivery_status": norm_ds, "retry_count": 0, "last_error": None}
     _validate_wire_metadata_payload(payload)
     return payload
@@ -210,8 +206,7 @@ class GateEventEmitter:
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None, *, allow_insecure_localhost: bool = True) -> GateEventEmitter | None:
         src = os.environ if env is None else env
-        if not (secret := str(src.get(GATE_S2S_SECRET_ENV) or "").strip()):
-            return None
+        if not (secret := str(src.get(GATE_S2S_SECRET_ENV) or "").strip()): return None  # noqa: E701
         try:
             if not (endpoint := resolve_gate_events_endpoint(src, allow_insecure_localhost=allow_insecure_localhost)):
                 _LOGGER.warning("Cloud Gate internal events disabled: %s set without endpoint", GATE_S2S_SECRET_ENV)
@@ -262,7 +257,7 @@ class GateEventEmitter:
                 if type(status) is not int or not (200 <= status < 300) or len(raw) > MAX_RESPONSE_BYTES:
                     _LOGGER.warning("Cloud Gate event upload invalid response (HTTP %s)", status)
                     return False
-                if raw.strip() and (not isinstance(parsed := json.loads(raw.decode("utf-8")), dict) or parsed.get("ok") is not True):
+                if not raw.strip() or not isinstance(parsed := json.loads(raw.decode("utf-8")), dict) or parsed.get("ok") is not True:
                     _LOGGER.warning("Cloud Gate event upload rejected (HTTP %s)", status)
                     return False
                 return True
