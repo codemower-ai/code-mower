@@ -907,7 +907,6 @@ def _render_unknown_prose(reason: str) -> str:
     )
 
 
-_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
 _MAX_DISPOSABLE_HEAD_BYTES = 256
 _WorktreeEntry = Tuple[Any, ...]
 
@@ -923,7 +922,7 @@ def _read_disposable_head_and_index(
     clone_path: Path,
     *,
     expected_index_size: Optional[int] = None,
-) -> Tuple[str, Tuple[int, Optional[str]]]:
+) -> Tuple[bytes, Tuple[int, Optional[str]]]:
     """Read ``.git/HEAD`` and hash ``.git/index`` directly without running ``git``."""
 
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
@@ -958,16 +957,7 @@ def _read_disposable_head_and_index(
             os.close(git_fd)
     finally:
         os.close(root_fd)
-    if len(raw) >= _MAX_DISPOSABLE_HEAD_BYTES:
-        head_text = ""
-    else:
-        try:
-            text = raw.decode("ascii").strip()
-        except UnicodeDecodeError:
-            head_text = ""
-        else:
-            head_text = text if _HEX_SHA_RE.fullmatch(text) else ""
-    return head_text, index_state
+    return raw, index_state
 
 
 def _hash_fd_bounded(file_fd: int, expected_size: Optional[int]) -> Optional[str]:
@@ -1067,7 +1057,7 @@ def _snapshot_disposable_worktree(
 
 
 def _check_ignored_in_trusted_repo(repo_path: Path, rel_paths: Sequence[str]) -> set[str]:
-    """Return the subset of ``rel_paths`` ignored by the trusted audit checkout."""
+    """Return the subset of ``rel_paths`` ignored by committed ``.gitignore`` rules."""
 
     if not rel_paths:
         return set()
@@ -1077,17 +1067,41 @@ def _check_ignored_in_trusted_repo(repo_path: Path, rel_paths: Sequence[str]) ->
             "disposable Devin CLI checkout has too many new paths after the "
             "review; no trustworthy verdict available"
         )
-    proc = subprocess.run(
-        ["git", "-C", str(repo_path), "check-ignore", "--stdin", "-z"],
-        input=payload,
-        capture_output=True,
-        check=False,
-        timeout=30,
-    )
+    # Use a minimal empty gitdir and null global/system config so neither
+    # repo_path/.git/info/exclude nor operator global excludes can hide writes.
+    with tempfile.TemporaryDirectory(prefix="code-mower-ignore-check-") as tmp:
+        empty_git_dir = Path(tmp)
+        (empty_git_dir / "objects").mkdir()
+        (empty_git_dir / "refs").mkdir()
+        (empty_git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="ascii")
+        cmd = [
+            "git",
+            f"--git-dir={empty_git_dir}",
+            f"--work-tree={repo_path}",
+            "-c",
+            "core.excludesFile=/dev/null",
+            "check-ignore",
+            "--no-index",
+            "--stdin",
+            "-z",
+        ]
+        git_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+        }
+        proc = subprocess.run(
+            cmd,
+            input=payload,
+            capture_output=True,
+            check=False,
+            timeout=30,
+            env=git_env,
+        )
     if proc.returncode not in (0, 1):
         raise subprocess.CalledProcessError(
             proc.returncode,
-            ["git", "-C", str(repo_path), "check-ignore", "--stdin", "-z"],
+            cmd,
             output=proc.stdout,
             stderr=proc.stderr,
         )
@@ -1126,7 +1140,7 @@ def _verify_disposable_checkout_after(
             "review; no trustworthy verdict available"
         ) from exc
 
-    if cloned_head.lower() != head_sha.lower():
+    if cloned_head.lower() != f"{head_sha.lower()}\n".encode("ascii"):
         raise NoTrustworthyVerdictError(
             "disposable Devin CLI checkout is not at the reviewed head after "
             "the review; no trustworthy verdict available"

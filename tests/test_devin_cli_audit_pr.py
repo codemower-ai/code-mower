@@ -1324,6 +1324,10 @@ class TestDisposableHeadCheckout(_DevinCliAuditTestCase):
                 "echo hidden.txt >> .git/info/exclude\n",
             ),
             (
+                "tracked-file-edit-without-index-change",
+                "printf 'tamper' > file.py\n",
+            ),
+            (
                 "assume-unchanged-hides-edit",
                 "echo tampered >> file.py\n"
                 "git update-index --assume-unchanged file.py\n",
@@ -1335,6 +1339,10 @@ class TestDisposableHeadCheckout(_DevinCliAuditTestCase):
             (
                 "pathspec-magic-dir",
                 "mkdir -p :/scratch && echo pwned > :/scratch/ignored.txt\n",
+            ),
+            (
+                "head-malformed-whitespace",
+                f"printf ' {self.head_sha}\\n' > .git/HEAD\n",
             ),
             (
                 "head-forged-hex-not-echoed",
