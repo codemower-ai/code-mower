@@ -96,6 +96,7 @@ _LABELER_APP_ID_RE = re.compile(r"\$\{\{[^}]*\bsecrets\.CODE_MOWER_APP_ID\b[^}]*
 _LABELER_APP_KEY_RE = re.compile(r"\$\{\{[^}]*\bsecrets\.CODE_MOWER_APP_PRIVATE_KEY\b[^}]*\}\}", re.IGNORECASE | re.DOTALL)
 DEFAULT_TIMEOUT, MAX_TIMEOUT, MAX_CONFIG_BYTES, MAX_HTTP_BYTES, MAX_FILE_BYTES, MAX_COMPARE_CHECKS, MAX_WORKFLOW_FILES = 15.0, 60.0, 128 * 1024, 512 * 1024, 512 * 1024, 20, 25
 DEFAULT_GH_API_MAX_ATTEMPTS, DEFAULT_GH_API_INITIAL_DELAY, DEFAULT_GH_API_MAX_DELAY, DEFAULT_GH_API_MAX_RETRY_AFTER = 4, 0.5, 4.0, 10.0
+_GH_SECONDARY_RATE_LIMIT_MIN_WAIT = 60.0
 _GH_RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
 _GH_403_RATE_LIMIT_RE = re.compile(
     r"\b(?:secondary\s+rate\s+limit|api\s+rate\s+limit|rate\s+limit(?:\s+exceeded)?|abuse\s+detection)\b",
@@ -222,17 +223,31 @@ def _parse_retry_after_value(raw: str, *, now_fn: Callable[[], datetime] | None 
     return None
 
 
-def _parse_retry_after(*texts: str, headers: Mapping[str, str] | None = None, now_fn: Callable[[], datetime] | None = None) -> float | None:
-    if headers is not None:
-        if isinstance(hdr_val := headers.get("Retry-After"), str) and (parsed := _parse_retry_after_value(hdr_val, now_fn=now_fn)) is not None:
-            return parsed
-        if (headers.get("X-RateLimit-Remaining") or "").strip() == "0" and isinstance(reset := headers.get("X-RateLimit-Reset"), str) and reset.strip().isdigit():
+def _header_get_ci(headers: Mapping[str, str] | None, name: str) -> str | None:
+    if headers is None:
+        return None
+    if isinstance(val := headers.get(name), str):
+        return val
+    target = name.lower()
+    return next((v for k, v in headers.items() if isinstance(k, str) and k.lower() == target and isinstance(v, str)), None)
+
+
+def _extract_gh_cooldown(
+    status: int | None, stderr: str, headers: Mapping[str, str] | None, *, now_fn: Callable[[], datetime] | None = None,
+) -> tuple[bool, float | None]:
+    if (hdr_ra := _header_get_ci(headers, "Retry-After")) is not None:
+        return True, _parse_retry_after_value(hdr_ra, now_fn=now_fn)
+    if stderr and (match := _RETRY_AFTER_RE.search(stderr)):
+        return True, _parse_retry_after_value(match.group(1), now_fn=now_fn)
+    if (_header_get_ci(headers, "X-RateLimit-Remaining") or "").strip() == "0":
+        reset = (_header_get_ci(headers, "X-RateLimit-Reset") or "").strip()
+        if reset.isdigit():
             now_ts = (now_fn() if now_fn is not None else datetime.now(timezone.utc)).astimezone(timezone.utc).timestamp()
-            return max(0.0, float(int(reset.strip())) - now_ts)
-    for text in texts:
-        if text and (match := _RETRY_AFTER_RE.search(text)) and (parsed := _parse_retry_after_value(match.group(1), now_fn=now_fn)) is not None:
-            return parsed
-    return None
+            return True, max(0.0, float(int(reset)) - now_ts)
+        return True, None
+    if status in (403, 429):
+        return True, _GH_SECONDARY_RATE_LIMIT_MIN_WAIT
+    return False, None
 
 
 def _is_retryable_gh_api_failure(status: int | None, stderr: str, body: str, headers: Mapping[str, str] | None = None) -> bool:
@@ -240,17 +255,18 @@ def _is_retryable_gh_api_failure(status: int | None, stderr: str, body: str, hea
         return True
     combined = f"{stderr}\n{body}"
     if status == 403:
-        if headers is not None and (isinstance(headers.get("Retry-After"), str) or (headers.get("X-RateLimit-Remaining") or "").strip() == "0"):
+        if _header_get_ci(headers, "Retry-After") is not None or (_header_get_ci(headers, "X-RateLimit-Remaining") or "").strip() == "0":
             return True
         return bool(_GH_403_RATE_LIMIT_RE.search(combined))
     return status is None and bool(_GH_TRANSIENT_NETWORK_RE.search(combined))
 
 
 def _gh_api_retry_delay(
-    attempt: int, *, stderr: str, headers: Mapping[str, str], initial_delay: float, max_delay: float, max_retry_after: float, random_fn: Callable[[], float], now_fn: Callable[[], datetime] | None = None,
+    attempt: int, *, status: int | None = None, stderr: str, headers: Mapping[str, str], initial_delay: float, max_delay: float, max_retry_after: float, random_fn: Callable[[], float], now_fn: Callable[[], datetime] | None = None,
 ) -> float | None:
-    if (retry_after := _parse_retry_after(stderr, headers=headers, now_fn=now_fn)) is not None:
-        return retry_after if retry_after <= float(max_retry_after) else None
+    has_cooldown, wait = _extract_gh_cooldown(status, stderr, headers, now_fn=now_fn)
+    if has_cooldown:
+        return wait if (wait is not None and wait <= float(max_retry_after)) else None
     base_delay = min(float(max_delay), float(initial_delay) * (2 ** (attempt - 1)))
     return min(float(max_delay), base_delay + (base_delay * 0.25 * max(0.0, min(1.0, float(random_fn())))))
 
@@ -281,7 +297,10 @@ def _default_gh_api(
         try:
             proc = subprocess.run(argv, shell=False, capture_output=True, text=True, check=False, timeout=timeout, input=payload_input, env=run_env)
         except subprocess.TimeoutExpired as exc:
-            if attempt < total_attempts and (delay := _gh_api_retry_delay(attempt, stderr="", headers={}, initial_delay=initial_delay, max_delay=max_delay, max_retry_after=max_retry_after, random_fn=rand_fn)) is not None:
+            out_txt = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout if isinstance(exc.stdout, str) else "")
+            err_txt = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr if isinstance(exc.stderr, str) else "")
+            hdr_st, resp_hdrs, _ = _split_gh_include_output(out_txt) if can_retry else (None, {}, out_txt)
+            if attempt < total_attempts and (delay := _gh_api_retry_delay(attempt, status=hdr_st, stderr=err_txt, headers=resp_hdrs, initial_delay=initial_delay, max_delay=max_delay, max_retry_after=max_retry_after, random_fn=rand_fn)) is not None:
                 if delay > 0:
                     sleep_fn(delay)
                 continue
@@ -299,7 +318,7 @@ def _default_gh_api(
         if st is None and hdr_status in _SAFE_HTTP_STATUS_CODES:
             st = hdr_status
         if attempt < total_attempts and _is_retryable_gh_api_failure(st, stderr_txt, resp_body, resp_headers):
-            delay = _gh_api_retry_delay(attempt, stderr=stderr_txt, headers=resp_headers, initial_delay=initial_delay, max_delay=max_delay, max_retry_after=max_retry_after, random_fn=rand_fn)
+            delay = _gh_api_retry_delay(attempt, status=st, stderr=stderr_txt, headers=resp_headers, initial_delay=initial_delay, max_delay=max_delay, max_retry_after=max_retry_after, random_fn=rand_fn)
             if delay is not None:
                 if delay > 0:
                     sleep_fn(delay)

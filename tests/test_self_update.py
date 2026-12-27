@@ -784,7 +784,18 @@ class SelfUpdateTests(unittest.TestCase):
             self.assertRaises(self_update.SelfUpdateError, self_update.fetch_pypi_version, target_v, max_attempts=4, initial_delay=1.0, opener=lambda *a, _fn=bad_opener, _c=nr_calls, **kw: (_c.__setitem__(0, _c[0] + 1), _fn(*a, **kw))[1], sleep=nr_sleeps.append, monotonic=lambda: 0.0)
             self.assertEqual((nr_calls[0], nr_sleeps), (1, []), f"case {idx} must fail fast")
 
-        # 5. Caller-specified timeout > DEFAULT_HTTP_TIMEOUT is preserved on attempt 1, and run_self_update threads sleep/monotonic in both check and update modes.
+        # 5. PyPI Retry-After headers are honored within budget and fail closed if exceeding deadline or malformed; timeout > DEFAULT_HTTP_TIMEOUT is preserved; run_self_update threads sleep/monotonic in both modes.
+        ra_sleeps, ra_calls = [], [0]
+        def pypi_ra_opener(req, *, timeout, context):
+            ra_calls[0] += 1
+            if ra_calls[0] == 1:
+                raise urllib.error.HTTPError(self_update.PYPI_JSON_URL, 429, "Too Many Requests", {"Retry-After": "2"}, io.BytesIO(b""))
+            return _fake_resp({"info": {"version": "3.6.0"}, "releases": {"3.6.0": _FILE}})
+        self.assertEqual((self_update.fetch_pypi_version(timeout=10.0, max_attempts=3, initial_delay=0.5, opener=pypi_ra_opener, sleep=ra_sleeps.append, monotonic=lambda: 0.0), ra_sleeps), ("3.6.0", [2.0]))
+        for bad_ra in ("60", "invalid", "   "):
+            b_sleeps, b_calls = [], [0]
+            self.assertRaises(self_update.SelfUpdateError, self_update.fetch_pypi_version, timeout=10.0, max_attempts=3, opener=lambda *_a, _v=bad_ra, _c=b_calls, **_kw: (_c.__setitem__(0, _c[0] + 1), (_ for _ in ()).throw(urllib.error.HTTPError(self_update.PYPI_JSON_URL, 429, "Too Many Requests", {"Retry-After": _v}, io.BytesIO(b""))))[1], sleep=b_sleeps.append, monotonic=lambda: 0.0)
+            self.assertEqual((b_calls[0], b_sleeps), (1, []), bad_ra)
         seen_timeouts: list[float] = []
         self.assertEqual(self_update.fetch_pypi_version(timeout=25.0, opener=lambda req, *, timeout, context: (seen_timeouts.append(timeout), _fake_resp({"info": {"version": "3.6.0"}, "releases": {"3.6.0": _FILE}}))[1], monotonic=lambda: 0.0), "3.6.0")
         self.assertEqual(seen_timeouts, [25.0])

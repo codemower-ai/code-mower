@@ -25,6 +25,8 @@ import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from email import utils as email_utils
 from importlib import metadata
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -395,6 +397,31 @@ def build_update_command(
 class _RetryablePyPIError(SelfUpdateError):
     """Internal marker for transient PyPI lookup errors eligible for bounded retry."""
 
+    def __init__(self, message: str, *, retry_after: float | None = None, retry_after_present: bool = False) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+        self.retry_after_present = retry_after_present
+
+
+def _parse_pypi_retry_after(headers: Any) -> tuple[bool, float | None]:
+    raw = headers.get("Retry-After") if headers is not None and hasattr(headers, "get") else None
+    if raw is None and isinstance(headers, Mapping):
+        raw = next((v for k, v in headers.items() if isinstance(k, str) and k.lower() == "retry-after"), None)
+    if not isinstance(raw, str):
+        return False, None
+    if not (cleaned := raw.strip()):
+        return True, None
+    if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", cleaned):
+        val = float(cleaned)
+        return True, (val if (math.isfinite(val) and val >= 0) else None)
+    with suppress(TypeError, ValueError, OverflowError):
+        dt = email_utils.parsedate_to_datetime(cleaned)
+        if dt.tzinfo is not None:
+            delta = (dt.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds()
+            if math.isfinite(delta) and delta > 0:
+                return True, delta
+    return True, None
+
 
 def _validate_pypi_url(url: str) -> str:
     parsed = urllib.parse.urlsplit(url)
@@ -469,10 +496,12 @@ def _open_pypi_request(url: str, *, accept: str, timeout: float, refresh: bool =
         raise
     except urllib.error.HTTPError as exc:
         code = exc.code
+        ra_present, ra_delay = _parse_pypi_retry_after(exc.headers)
         with suppress(Exception):
             exc.close()
-        err_cls = _RetryablePyPIError if code in _RETRYABLE_HTTP_STATUSES else SelfUpdateError
-        raise err_cls(f"failed to query PyPI ({url}): HTTP {code}") from exc
+        if code in _RETRYABLE_HTTP_STATUSES:
+            raise _RetryablePyPIError(f"failed to query PyPI ({url}): HTTP {code}", retry_after=ra_delay, retry_after_present=ra_present) from exc
+        raise SelfUpdateError(f"failed to query PyPI ({url}): HTTP {code}") from exc
     except ssl.SSLError as exc:
         raise SelfUpdateError(f"failed to query PyPI ({url}): {exc}") from exc
     except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
@@ -707,12 +736,19 @@ def fetch_pypi_version(
                 raise SelfUpdateError(f"PyPI returned invalid version: {latest!r}") from exc
         except _RetryablePyPIError as exc:
             last_exc = exc
-        if attempt >= max_attempts or (remaining := deadline - float(monotonic_fn())) <= 0:
-            break
-        if (delay := min(float(max_delay), float(initial_delay) * (2 ** (attempt - 1)))) > 0:
-            if (max_sleep := remaining - probe_reserve) <= 0:
+            if attempt >= max_attempts or (remaining := deadline - float(monotonic_fn())) <= 0:
                 break
-            sleep_fn(min(delay, max_sleep))
+            max_sleep = remaining - probe_reserve
+            if exc.retry_after_present:
+                if exc.retry_after is None or exc.retry_after > max_sleep:
+                    break
+                if exc.retry_after > 0:
+                    sleep_fn(exc.retry_after)
+                continue
+            if (delay := min(float(max_delay), float(initial_delay) * (2 ** (attempt - 1)))) > 0:
+                if max_sleep <= 0:
+                    break
+                sleep_fn(min(delay, max_sleep))
     assert last_exc is not None
     raise SelfUpdateError(str(last_exc)) from last_exc.__cause__
 
