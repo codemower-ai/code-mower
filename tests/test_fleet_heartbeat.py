@@ -482,12 +482,17 @@ class FleetHeartbeatTests(unittest.TestCase):
             run(part_rec_path, doc(DoctorCheck("fleet.runners", STATUS_FAIL, "down"), repos=("owner/repo",)), 0)
             part_rec = run(part_rec_path, doc(DoctorCheck("fleet.runners", STATUS_PASS, "ok"), repos=("owner/repo", "owner/other")), 1, skip_smoke=True)
             self.assertEqual((part_rec["transition"], part_rec["should_notify"], len(fleet_heartbeat.load_heartbeat_state(part_rec_path)["targets"])), ("recovered", True, 1))
+            part_wh_rec_path = root / "partial_broad_worker_host_rec.json"
+            run(part_wh_rec_path, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_host", STATUS_FAIL, "down", detail={"source": "service_status"}), repos=("owner/repo",)), 0, worker_host="local")
+            part_wh_rec = run(part_wh_rec_path, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_PASS, "ok", detail={"source": "service_status"}), DoctorCheck("fleet.worker_version", STATUS_PASS, "ok", detail={"source": "service_status"}), repos=("owner/repo", "owner/other")), 1, worker_host="local", skip_smoke=True)
+            self.assertEqual((part_wh_rec["transition"], part_wh_rec["should_notify"], len(fleet_heartbeat.load_heartbeat_state(part_wh_rec_path)["targets"])), ("recovered", True, 1))
             rep_w_path = root / "repeated_worker_fail.json"
-            run(rep_w_path, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_FAIL, "0 workers", detail={"source": "readyz"}), repos=("owner/repo",)), 0)
+            run(rep_w_path, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_FAIL, "0 workers", detail={"source": "readyz"}), DoctorCheck("fleet.worker_host", STATUS_FAIL, "down", detail={"source": "service_status"}), repos=("owner/repo",)), 0, worker_host="local")
             run(rep_w_path, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_FAIL, "0 workers", detail={"source": "readyz"}), repos=("owner/repo", "owner/other")), 1)
-            rep_broad_rec = run(rep_w_path, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_PASS, "1 worker", detail={"source": "readyz"}), repos=("owner/repo", "owner/other")), 2)
-            rep_narrow_after = run(rep_w_path, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_PASS, "1 worker", detail={"source": "readyz"}), repos=("owner/repo",)), 3)
-            self.assertEqual((rep_broad_rec["transition"], rep_narrow_after["transition"], rep_narrow_after["should_notify"]), ("recovered", "initial_ok", False))
+            rep_narrow_kept = next(v for v in fleet_heartbeat.load_heartbeat_state(rep_w_path)["targets"].values() if v["scope"]["repos"] == ["owner/repo"])
+            run(rep_w_path, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_host", STATUS_PASS, "ok", detail={"source": "service_status"}), repos=("owner/repo",)), 2, worker_host="local")
+            rep_broad_rec = run(rep_w_path, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_PASS, "1 worker", detail={"source": "readyz"}), repos=("owner/repo", "owner/other")), 3)
+            self.assertEqual((rep_narrow_kept["failing_checks"], rep_broad_rec["transition"]), (["fleet.worker_host"], "recovered"))
 
 
 if __name__ == "__main__":

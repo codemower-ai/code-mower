@@ -108,12 +108,14 @@ def _ingest_response_accepted(parsed: Any, *, event_count: int) -> bool:
         st = parsed["status"]
         if not isinstance(st, str) or st.strip().lower() not in _INGEST_OK_STATUSES:
             return False
-    if parsed.get("error") or parsed.get("errors"):
+    if "error" in parsed and parsed["error"] not in (None, False, ""):
+        return False
+    if "errors" in parsed and parsed["errors"] not in (None, False, []):
         return False
     for rej_key in ("rejected", "rejected_count", "failed", "failed_count", "dropped", "dropped_count"):
         if rej_key in parsed:
             rval = parsed[rej_key]
-            if rval is True or rval not in (None, False, 0, [], {}):
+            if not (rval is None or rval is False or (type(rval) is int and rval == 0) or rval == []):
                 return False
     dup_count = 0
     for dup_key in ("duplicates", "deduplicated"):
@@ -123,24 +125,25 @@ def _ingest_response_accepted(parsed: Any, *, event_count: int) -> bool:
                 dup_count = max(dup_count, dval)
             elif isinstance(dval, list):
                 dup_count = max(dup_count, len(dval))
+            elif dval is not None:
+                return False
     has_positive_signal = (
         parsed.get("ok") is True
         or parsed.get("success") is True
         or (isinstance(parsed.get("status"), str) and parsed["status"].strip().lower() in _INGEST_OK_STATUSES)
     )
-    if event_count > 0:
-        for acc_key in ("accepted", "accepted_count"):
-            if acc_key in parsed:
-                val = parsed[acc_key]
-                if type(val) is int:
-                    if val < 0 or val + dup_count < event_count:
-                        return False
-                elif isinstance(val, list):
-                    if len(val) + dup_count < event_count:
-                        return False
-                else:
+    for acc_key in ("accepted", "accepted_count"):
+        if acc_key in parsed:
+            val = parsed[acc_key]
+            if type(val) is int:
+                if val < 0 or (event_count > 0 and val + dup_count < event_count):
                     return False
-                has_positive_signal = True
+            elif isinstance(val, list):
+                if event_count > 0 and len(val) + dup_count < event_count:
+                    return False
+            else:
+                return False
+            has_positive_signal = True
     return has_positive_signal
 
 class CloudGateTelemetryEmitter:

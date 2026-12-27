@@ -314,9 +314,14 @@ def _parse_verdict_artifact(artifact_dir: Path, *, repo: str, pr_number: int, he
     else:
         raw_findings = nested.get("findings") if isinstance(nested.get("findings"), list) else (data.get("findings") if isinstance(data.get("findings"), list) else [])
         raw_total = data.get("findings_total", nested.get("findings_total"))
-        raw_trunc = data.get("findings_truncated") is True or nested.get("findings_truncated") is True or diff_truncated
-        has_valid_total = type(raw_total) is int and 0 <= raw_total <= publication.MAX_FINDING_LINE and raw_total >= len(raw_findings)
-        findings_count: int | None = raw_total if has_valid_total else (None if raw_trunc else len(raw_findings))
+        raw_trunc = data.get("findings_truncated") is True or nested.get("findings_truncated") is True
+        has_valid_total = (
+            type(raw_total) is int
+            and 0 <= raw_total <= publication.MAX_FINDING_LINE
+            and not diff_truncated
+            and (raw_total > len(raw_findings) if raw_trunc else raw_total >= len(raw_findings))
+        )
+        findings_count: int | None = raw_total if has_valid_total else (None if (raw_trunc or diff_truncated) else len(raw_findings))
         payload_findings, findings_truncated = None, False
     raw_digest = data.get("digest")
     digest_hex = raw_digest if isinstance(raw_digest, str) and publication.DIGEST.fullmatch(raw_digest) else publication.digest(publication.canonical(_digest_artifact_payload(data)))
@@ -324,9 +329,11 @@ def _parse_verdict_artifact(artifact_dir: Path, *, repo: str, pr_number: int, he
     tel_duration = sanitize_duration_seconds(data["duration_seconds"] if "duration_seconds" in data else nested.get("duration_seconds"))
     tel_model = sanitize_telemetry_model(data["model"] if "model" in data else nested.get("model"))
     tel_effort = sanitize_telemetry_effort(data["effort"] if "effort" in data else nested.get("effort"))
-    tel_sev = sanitize_severity_counts(data["severity_counts"] if "severity_counts" in data else nested.get("severity_counts"), case_insensitive=True)
+    raw_src = nested.get("findings") if isinstance(nested.get("findings"), list) else (data.get("findings") if isinstance(data.get("findings"), list) else None)
+    tel_sev = None if diff_truncated else sanitize_severity_counts(data["severity_counts"] if "severity_counts" in data else nested.get("severity_counts"), case_insensitive=True)
+    if tel_sev is not None and (data.get("findings_truncated") is True or nested.get("findings_truncated") is True) and raw_src is not None and sum(tel_sev.values()) <= len(raw_src):
+        tel_sev = None
     if tel_sev is None:
-        raw_src = nested.get("findings") if isinstance(nested.get("findings"), list) else (data.get("findings") if isinstance(data.get("findings"), list) else None)
         if raw_src is not None and not diff_truncated and data.get("findings_truncated") is not True and nested.get("findings_truncated") is not True and findings_count is not None and len(raw_src) >= findings_count:
             tel_sev = _count_severities(raw_src)
     with _guard("invalid_verdict_artifact", AuditDispatchError): return AuditVerdictPayload(repo=repo, pr_number=pr_number, head_sha=head_sha, lane=lane, verdict=raw_verdict, digest=digest_hex, summary=summary, findings_count=findings_count, findings=payload_findings, findings_truncated=findings_truncated, duration_seconds=tel_duration, model=tel_model, effort=tel_effort, severity_counts=tel_sev)  # noqa: E701

@@ -547,19 +547,23 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
             def _is_ret_unv(c: str, _csc: Mapping[str, Any] | None = csc, _cchecks: set[str] = cchecks, _fc: bool = full_cover) -> bool:
                 if _is_unverified(c, cur_scope, _csc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed, prev_checks=_cchecks):
                     return True
-                return (not _fc) and (not c.startswith("smoke.")) and c not in passed_checks and c not in cur_fail_set and c not in cur_warn_set
+                return (not _fc) and c != "fleet.worker" and (not c.startswith(("smoke.", "fleet.worker_", "fleet.worker."))) and c not in passed_checks and c not in cur_fail_set and c not in cur_warn_set
             unv_f = {c for c in (ce.get("failing_checks") or ()) if _is_ret_unv(c)}
             unv_w = {c for c in (ce.get("warning_checks") or ()) if c not in unv_f and _is_ret_unv(c)}
             ret_unv_fail_set.update(unv_f); ret_unv_warn_set.update(unv_w)  # noqa: E702
-            rem_f = sorted(unv_f | (cchecks & cur_fail_set))
-            rem_w = sorted((unv_w | (cchecks & cur_warn_set)) - set(rem_f))
+            def _keep_in_retained(c: str, cur_set: set[str], unv_set: set[str], _csc: Mapping[str, Any] | None = csc, _cchecks: set[str] = cchecks) -> bool:
+                if c == "fleet.worker" or c.startswith(("fleet.worker_", "fleet.worker.")):
+                    return c in unv_set and _is_unprobed_worker(c, _csc, _cchecks)
+                return c in unv_set or c in cur_set
+            rem_f = sorted(c for c in cchecks if _keep_in_retained(c, cur_fail_set, unv_f))
+            rem_w = sorted(c for c in cchecks if c not in set(rem_f) and _keep_in_retained(c, cur_warn_set, unv_w))
             if not rem_f and not rem_w:
                 retained_updates[k] = None
             else:
                 rem_wfc = {}
                 for c in sorted((set(rem_f) | set(rem_w)) & _WORKER_DUAL_CHECKS):
-                    modes = (_prev_worker_failed_modes(c, csc, prev_checks=cchecks) - _verified_worker_modes(c, cur_scope, csc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed)) | set(worker_failed_checks.get(c) or ())
-                    if modes:
+                    probed = _verified_worker_modes(c, cur_scope, csc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed) | (set(worker_failed_checks.get(c) or ()) if not cur_scope.get("skip_worker") else set())
+                    if modes := (_prev_worker_failed_modes(c, csc, prev_checks=cchecks) - probed):
                         rem_wfc[c] = sorted(modes)
                 retained_updates[k] = {**ce, "status": STATUS_FAIL if rem_f else STATUS_WARN, "fingerprint": _fingerprint_for(rem_f, rem_w), "failing_checks": rem_f, "warning_checks": rem_w, "scope": {**(csc if isinstance(csc, Mapping) else {}), "worker_failed_checks": rem_wfc, "worker_failed_modes": sorted({m for ms in rem_wfc.values() for m in ms})}}
         unv_fail = sorted(own_unv_fail_set | ret_unv_fail_set)
