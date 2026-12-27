@@ -980,11 +980,12 @@ def _snapshot_disposable_tree(
                     prefix == "" and (name.lower() == ".git" if fold else name == ".git")
                 )
                 if stat.S_ISDIR(mode):
-                    snapshot[rel_path] = ("dir",)
                     child_fd = _open_nofollow(name, dir_flags, dir_fd=dir_fd)
                     try:
-                        if not stat.S_ISDIR(os.fstat(child_fd).st_mode):
+                        dst = os.fstat(child_fd)
+                        if not stat.S_ISDIR(dst.st_mode):
                             raise OSError("entry changed from directory")
+                        snapshot[rel_path] = ("dir", stat.S_IMODE(dst.st_mode))
                         _walk(child_fd, rel_path, in_git_dir=child_in_git)
                     finally:
                         os.close(child_fd)
@@ -1177,7 +1178,7 @@ def _verify_disposable_checkout_after(
     added_files = [rel for rel in added_paths if after_snapshot[rel][0] == "file"]
     added_dirs = [rel for rel in added_paths if after_snapshot[rel][0] == "dir"]
     nonempty_dirs: set[str] = set()
-    for rel in added_files:
+    for rel in added_paths:
         parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
         while parent:
             nonempty_dirs.add(parent)
@@ -1472,6 +1473,20 @@ def _disposable_head_checkout(repo_path: Path, head_sha: str) -> Iterator[Path]:
         yield clone_path
     finally:
         shutil.rmtree(root, ignore_errors=True)
+        if root.exists():
+            try:
+                os.chmod(root, 0o700)
+            except OSError:
+                pass
+            for dirpath, dirnames, _ in os.walk(root, topdown=True, followlinks=False):
+                for dirname in dirnames:
+                    target = os.path.join(dirpath, dirname)
+                    if not os.path.islink(target):
+                        try:
+                            os.chmod(target, 0o700)
+                        except OSError:
+                            pass
+            shutil.rmtree(root, ignore_errors=True)
 
 
 def _run_devin_cli(
