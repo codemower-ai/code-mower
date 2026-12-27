@@ -1324,8 +1324,12 @@ class TestDisposableHeadCheckout(_DevinCliAuditTestCase):
                 "echo hidden.txt >> .git/info/exclude\n",
             ),
             (
-                "tracked-file-edit-without-index-change",
-                "printf 'tamper' > file.py\n",
+                "tracked-file-same-size-edit-without-index-change",
+                "printf 'c\\n' > file.py\n",
+            ),
+            (
+                "replacement-ref-tampering",
+                f"mkdir -p .git/refs/replace && printf '{forged_hex_sha}\\n' > .git/refs/replace/{self.head_sha}\n",
             ),
             (
                 "assume-unchanged-hides-edit",
