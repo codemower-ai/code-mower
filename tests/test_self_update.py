@@ -125,10 +125,10 @@ class SelfUpdateTests(unittest.TestCase):
         self.assertEqual((norm["status"], norm["target_version"], norm["new_version"]), ("up_to_date", "1.8.0", "1.8.0"))
         self.assertEqual(self_update.run_self_update(check=True, current_version="1.8.0", install_info=self_update.InstallInfo("editable", "/opt/src/.venv/bin/python", "editable", editable=True), opener=fake_opener)["status"], "unmanaged")
         for missing_or_bad in ("9.9.9", "1.9.1", "1.9.2"):
-            self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, check=True, version=missing_or_bad, current_version="1.8.0", install_info=uv_info, opener=fake_opener)
+            self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, check=True, version=missing_or_bad, current_version="1.8.0", install_info=uv_info, opener=fake_opener, sleep=lambda _s: None)
         for err_exc in (urllib.error.URLError("offline"), http.client.IncompleteRead(b"{")):
             out = io.StringIO()
-            with mock.patch.object(self_update, "_default_pypi_opener", side_effect=err_exc), redirect_stdout(out):
+            with mock.patch.object(self_update, "_default_pypi_opener", side_effect=err_exc), mock.patch.object(self_update.time, "sleep"), redirect_stdout(out):
                 self.assertEqual(cli.main(["self-update", "--check", "--json"]), 1)
             self.assertEqual((json.loads(out.getvalue())["ok"], json.loads(out.getvalue())["status"]), (False, "error"))
 
@@ -214,7 +214,7 @@ class SelfUpdateTests(unittest.TestCase):
             self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, version="1.9.2", install_info=pip_info, opener=ok_pypi, run=no_run)
             no_run.assert_not_called()
             self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, version="1.9.0", install_info=pip_info, opener=ok_pypi, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 2, "", "network error\n"))
-            self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, install_info=pip_info, opener=mock.Mock(side_effect=urllib.error.URLError("offline")))
+            self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, install_info=pip_info, opener=mock.Mock(side_effect=urllib.error.URLError("offline")), sleep=lambda _s: None)
             uv_dir, uv_bin = Path(tmp) / "uv/tools", Path(tmp) / "uv/bin"
             (uv_dir / "code-mower/bin").mkdir(parents=True)
             uv_bin.mkdir(parents=True)
@@ -725,3 +725,87 @@ class SelfUpdateTests(unittest.TestCase):
                 "401 Unauthorized\nBecause code-mower==3.5.0 was not found in the package registry\n",
             ):
                 self.assertFalse(self_update._is_retryable_install_error(bad_pipx_out, "3.5.0"), bad_pipx_out)
+
+    def test_fetch_pypi_version_transient_retry_propagation_lag_and_fail_fast(self) -> None:
+        # 1. Transient _RetryablePyPIError (HTTP 429, 503, URLError, TimeoutError, IncompleteRead) retries with backoff and recovers.
+        for transient_exc in (
+            urllib.error.HTTPError(self_update.PYPI_JSON_URL, 429, "Too Many Requests", {}, io.BytesIO(b"")),
+            urllib.error.HTTPError(self_update.PYPI_JSON_URL, 503, "Service Unavailable", {}, io.BytesIO(b"")),
+            urllib.error.URLError("temporary dns failure"),
+            TimeoutError("timed out"),
+            http.client.IncompleteRead(b"{"),
+        ):
+            clock, sleeps, calls = [0.0], [], [0]
+            def transient_opener(req, *, timeout, context, _exc=transient_exc, _c=calls):
+                _c[0] += 1
+                if _c[0] <= 2:
+                    raise _exc
+                return _fake_resp({"info": {"version": "3.6.0"}, "releases": {"3.6.0": _FILE}})
+            ver = self_update.fetch_pypi_version(timeout=10.0, max_attempts=4, initial_delay=0.5, max_delay=4.0, opener=transient_opener, sleep=lambda s, _sl=sleeps, _cl=clock: (_sl.append(s), _cl.__setitem__(0, _cl[0] + s))[0], monotonic=lambda _cl=clock: _cl[0])
+            self.assertEqual((ver, calls[0], sleeps), ("3.6.0", 3, [0.5, 1.0]), type(transient_exc).__name__)
+
+        # 2. Post-publish target_version propagation lag retries with Cache-Control: no-cache on retry until visible.
+        lag_clock, lag_sleeps, lag_cache_headers = [0.0], [], []
+        def lag_opener(req, *, timeout, context):
+            lag_cache_headers.append(req.get_header("Cache-control"))
+            if len(lag_cache_headers) < 3:
+                return _fake_resp({"info": {"version": "3.5.0"}, "releases": {"3.5.0": _FILE}})
+            return _fake_resp({"info": {"version": "3.6.0"}, "releases": {"3.5.0": _FILE, "3.6.0": _FILE}})
+        got = self_update.fetch_pypi_version("3.6", timeout=10.0, max_attempts=4, initial_delay=1.0, max_delay=4.0, opener=lag_opener, sleep=lambda s: (lag_sleeps.append(s), lag_clock.__setitem__(0, lag_clock[0] + s))[0], monotonic=lambda: lag_clock[0])
+        self.assertEqual((got, lag_cache_headers, lag_sleeps), ("3.6.0", [None, "no-cache", "no-cache"], [1.0, 2.0]))
+
+        # 3. Exhaustion by max_attempts and by deadline fails closed with clear error without oversleeping.
+        ex_sleeps, ex_calls = [], [0]
+        stale_opener = lambda *_a, _c=ex_calls, **_kw: (_c.__setitem__(0, _c[0] + 1), _fake_resp({"info": {"version": "3.5.0"}, "releases": {"3.5.0": _FILE}}))[1]  # noqa: E731
+        with self.assertRaisesRegex(self_update.SelfUpdateError, "version 3.6.0 not found on PyPI"):
+            self_update.fetch_pypi_version("3.6.0", timeout=20.0, max_attempts=3, initial_delay=0.5, max_delay=4.0, opener=stale_opener, sleep=ex_sleeps.append, monotonic=lambda: 0.0)
+        self.assertEqual((ex_calls[0], ex_sleeps), (3, [0.5, 1.0]))
+        dl_clock, dl_sleeps, dl_calls = [0.0], [], [0]
+        with self.assertRaisesRegex(self_update.SelfUpdateError, "version 3.6.0 not found on PyPI"):
+            self_update.fetch_pypi_version("3.6.0", timeout=3.0, max_attempts=8, initial_delay=1.0, max_delay=4.0, opener=lambda *_a, **_kw: (dl_calls.__setitem__(0, dl_calls[0] + 1), _fake_resp({"info": {"version": "3.5.0"}, "releases": {"3.5.0": _FILE}}))[1], sleep=lambda s: (dl_sleeps.append(s), dl_clock.__setitem__(0, dl_clock[0] + s))[0], monotonic=lambda: dl_clock[0])
+        self.assertEqual((dl_calls[0], dl_sleeps, dl_clock[0]), (3, [1.0, 1.0], 2.0))
+
+        # 4. Non-retryable errors fail fast (1 call, 0 sleeps) and invalid parameters fail before any call.
+        no_call = mock.Mock(side_effect=AssertionError("must not call"))
+        self.assertRaises(ValueError, self_update.fetch_pypi_version, "--bad-version", opener=no_call)
+        for bad_kw in ({"max_attempts": 0}, {"max_attempts": True}, {"initial_delay": -1.0}, {"max_delay": float("nan")}):
+            self.assertRaises(ValueError, self_update.fetch_pypi_version, opener=no_call, **bad_kw)
+        self.assertRaises(self_update.SelfUpdateError, self_update.fetch_pypi_version, timeout=0.0, opener=no_call)
+        for idx, (target_v, bad_opener) in enumerate((
+            (None, lambda *_a, **_kw: (_ for _ in ()).throw(urllib.error.HTTPError(self_update.PYPI_JSON_URL, 400, "Bad Request", {}, io.BytesIO(b"")))),
+            (None, lambda *_a, **_kw: (_ for _ in ()).throw(urllib.error.HTTPError(self_update.PYPI_JSON_URL, 401, "Unauthorized", {}, io.BytesIO(b"")))),
+            (None, lambda *_a, **_kw: (_ for _ in ()).throw(urllib.error.HTTPError(self_update.PYPI_JSON_URL, 403, "Forbidden", {}, io.BytesIO(b"")))),
+            (None, lambda *_a, **_kw: (_ for _ in ()).throw(urllib.error.URLError(ssl.SSLError("cert failed")))),
+            (None, lambda *_a, **_kw: _fake_raw_resp(b"{not-json", content_type="application/json", url=self_update.PYPI_JSON_URL)),
+            ("3.6.0", lambda *_a, **_kw: _fake_resp({"info": {"version": "3.6.0"}, "releases": {}})),
+            ("3.6.0", lambda *_a, **_kw: _fake_resp({"info": {"version": "3.6.0"}, "releases": {"3.6.0": [{"url": "https://files.pythonhosted.org/y.whl", "yanked": True}]}})),
+        )):
+            nr_calls, nr_sleeps = [0], []
+            self.assertRaises(self_update.SelfUpdateError, self_update.fetch_pypi_version, target_v, max_attempts=4, initial_delay=1.0, opener=lambda *a, _fn=bad_opener, _c=nr_calls, **kw: (_c.__setitem__(0, _c[0] + 1), _fn(*a, **kw))[1], sleep=nr_sleeps.append, monotonic=lambda: 0.0)
+            self.assertEqual((nr_calls[0], nr_sleeps), (1, []), f"case {idx} must fail fast")
+
+        # 5. PyPI Retry-After headers are honored within budget and fail closed if exceeding deadline or malformed; timeout > DEFAULT_HTTP_TIMEOUT is preserved; run_self_update threads sleep/monotonic in both modes.
+        ra_sleeps, ra_calls = [], [0]
+        def pypi_ra_opener(req, *, timeout, context):
+            ra_calls[0] += 1
+            if ra_calls[0] == 1:
+                raise urllib.error.HTTPError(self_update.PYPI_JSON_URL, 429, "Too Many Requests", {"Retry-After": "2"}, io.BytesIO(b""))
+            return _fake_resp({"info": {"version": "3.6.0"}, "releases": {"3.6.0": _FILE}})
+        self.assertEqual((self_update.fetch_pypi_version(timeout=10.0, max_attempts=3, initial_delay=0.5, opener=pypi_ra_opener, sleep=ra_sleeps.append, monotonic=lambda: 0.0), ra_sleeps), ("3.6.0", [2.0]))
+        for bad_ra in ("60", "invalid", "   "):
+            b_sleeps, b_calls = [], [0]
+            self.assertRaises(self_update.SelfUpdateError, self_update.fetch_pypi_version, timeout=10.0, max_attempts=3, opener=lambda *_a, _v=bad_ra, _c=b_calls, **_kw: (_c.__setitem__(0, _c[0] + 1), (_ for _ in ()).throw(urllib.error.HTTPError(self_update.PYPI_JSON_URL, 429, "Too Many Requests", {"Retry-After": _v}, io.BytesIO(b""))))[1], sleep=b_sleeps.append, monotonic=lambda: 0.0)
+            self.assertEqual((b_calls[0], b_sleeps), (1, []), bad_ra)
+        seen_timeouts: list[float] = []
+        self.assertEqual(self_update.fetch_pypi_version(timeout=25.0, opener=lambda req, *, timeout, context: (seen_timeouts.append(timeout), _fake_resp({"info": {"version": "3.6.0"}, "releases": {"3.6.0": _FILE}}))[1], monotonic=lambda: 0.0), "3.6.0")
+        self.assertEqual(seen_timeouts, [25.0])
+        pip_info = self_update.InstallInfo("pip", "/opt/venv/bin/python", "pip")
+        for check_mode in (True, False):
+            su_sleeps, su_calls = [], [0]
+            def su_lag_opener(req, *, timeout, context, _c=su_calls):
+                if req.full_url == self_update.PYPI_SIMPLE_URL:
+                    return _simple_resp([{"filename": "code_mower-3.6.0-py3-none-any.whl", "url": "https://files.pythonhosted.org/packages/code_mower-3.6.0-py3-none-any.whl", "yanked": False}])
+                _c[0] += 1
+                return _fake_resp({"info": {"version": "3.5.0"}, "releases": {"3.5.0": _FILE}} if _c[0] == 1 else {"info": {"version": "3.6.0"}, "releases": {"3.5.0": _FILE, "3.6.0": _FILE}})
+            rep = self_update.run_self_update(check=check_mode, version="3.6.0", current_version="3.5.0", skip_runner_venv=True, install_info=pip_info, opener=su_lag_opener, sleep=su_sleeps.append, monotonic=lambda: 0.0, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 3.6.0\n" if "--version" in argv else "ok\n", ""))
+            self.assertEqual((rep["ok"], rep["status"], rep["target_version"], su_calls[0], su_sleeps), (True, "update_available" if check_mode else "updated", "3.6.0", 2, [1.0]))

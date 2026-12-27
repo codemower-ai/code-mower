@@ -1502,5 +1502,107 @@ class DoctorFleetTests(unittest.TestCase):
         rendered = fleet_thin_upgrade.render_fleet_upgrade_text({"mode": "dry_run", "target_ref": "v3.5.0", "repos": [{"repo": "owner/r", "status": "up_to_date"}], "summary": {"total": 1, "up_to_date": 1, "needs_upgrade": 0, "non_thin_or_missing": 0, "applied": 0, "errors": 0}})
         self.assertIn("up_to_date owner/r", rendered)
 
+    def test_default_gh_api_jittered_retry_and_non_retryable_fail_fast(self) -> None:
+        ok_proc = subprocess.CompletedProcess(["gh"], 0, '{"ok": true}', "")
+        # 1. Transient 5xx, network reset, and TimeoutExpired retry with jittered backoff and recover.
+        for label, first_fail in (
+            ("http_502", subprocess.CompletedProcess(["gh"], 1, "", "gh: Bad Gateway (HTTP 502)")),
+            ("http_503", subprocess.CompletedProcess(["gh"], 1, "", "gh: Service Unavailable (HTTP 503)")),
+            ("http_504", subprocess.CompletedProcess(["gh"], 1, "", "gh: Gateway Timeout (HTTP 504)")),
+            ("net_reset", subprocess.CompletedProcess(["gh"], 1, "", 'Get "https://api.github.com/repos/o/r": connection reset by peer')),
+            ("http_200_midstream_eof", subprocess.CompletedProcess(["gh"], 1, "HTTP/2.0 200 OK\r\n\r\n{\"partial\":", "unexpected EOF")),
+            ("timeout_expired", subprocess.TimeoutExpired(["gh"], 5.0)),
+        ):
+            sleeps: list[float] = []
+            with self.subTest(case=label), patch.object(doctor_fleet.shutil, "which", return_value="gh"), patch.object(doctor_fleet.subprocess, "run", side_effect=[first_fail, first_fail, ok_proc]) as run_mock:
+                res = doctor_fleet._default_gh_api("repos/owner/repo", max_attempts=4, initial_delay=0.5, max_delay=4.0, sleep=sleeps.append, random_fn=lambda: 0.5)
+            self.assertEqual((*res, run_mock.call_count, sleeps), ({"ok": True}, 200, None, 3, [0.5625, 1.125]))
+
+        # 2. Rate-limit 429/403 (including header-only 403) retries ONLY when explicit cooldown <= max_retry_after; missing/malformed/long cooldowns fail closed without premature retry.
+        ra_sleeps: list[float] = []
+        ra_seq = [
+            subprocess.CompletedProcess(["gh"], 1, "HTTP/2.0 429 Too Many Requests\nAccess-Control-Expose-Headers: ETag, Retry-After\nRetry-After: 2\n\n{\"message\":\"rate limited\"}", "gh: Too Many Requests (HTTP 429)"),
+            subprocess.CompletedProcess(["gh"], 1, "HTTP/2.0 403 Forbidden\r\nRetry-After: 3\r\n\r\n", "gh: Forbidden (HTTP 403)"),
+            subprocess.CompletedProcess(["gh"], 0, "HTTP/2.0 200 OK\nContent-Type: application/json\n\n{\"ok\": true}", ""),
+        ]
+        with patch.object(doctor_fleet.shutil, "which", return_value="gh"), patch.object(doctor_fleet.subprocess, "run", side_effect=ra_seq) as ra_run:
+            res = doctor_fleet._default_gh_api("repos/owner/repo", max_attempts=4, max_retry_after=5.0, sleep=ra_sleeps.append, random_fn=lambda: 0.0)
+        self.assertEqual((*res, ra_sleeps), ({"ok": True}, 200, None, [2.0, 3.0]))
+        self.assertIn("--include", ra_run.call_args_list[0].args[0])
+        for label, rl_proc, exp_st in (
+            ("long_retry_after", subprocess.CompletedProcess(["gh"], 1, "HTTP/2.0 429 Too Many Requests\nRetry-After: 120\n\n{}", "gh: Too Many Requests (HTTP 429)"), 429),
+            ("malformed_retry_after", subprocess.CompletedProcess(["gh"], 1, "HTTP/2.0 403 Forbidden\nRetry-After: soon\n\n{}", "gh: secondary rate limit (HTTP 403)"), 403),
+            ("secondary_no_retry_after", subprocess.CompletedProcess(["gh"], 1, "HTTP/2.0 403 Forbidden\nX-RateLimit-Remaining: 4999\n\n{\"message\":\"You have exceeded a secondary rate limit\"}", "gh: secondary rate limit (HTTP 403)"), 403),
+            ("http_429_no_retry_after", subprocess.CompletedProcess(["gh"], 1, "HTTP/2.0 429 Too Many Requests\n\n{\"message\":\"abuse detection\"}", "gh: Too Many Requests (HTTP 429)"), 429),
+            ("primary_missing_reset", subprocess.CompletedProcess(["gh"], 1, "HTTP/2.0 403 Forbidden\nX-RateLimit-Remaining: 0\n\n{}", "gh: API rate limit exceeded (HTTP 403)"), 403),
+        ):
+            premature_sleeps: list[float] = []
+            with self.subTest(case=label), patch.object(doctor_fleet.shutil, "which", return_value="gh"), patch.object(doctor_fleet.subprocess, "run", return_value=rl_proc) as rl_run:
+                self.assertEqual(doctor_fleet._default_gh_api("repos/owner/repo", max_attempts=4, max_retry_after=10.0, sleep=premature_sleeps.append, random_fn=lambda: 0.0), (None, exp_st, f"HTTP {exp_st}"))
+            self.assertEqual((rl_run.call_count, premature_sleeps), (1, []))
+        # Opting into max_retry_after >= 60s honors GitHub's 60s secondary rate-limit floor when Retry-After is omitted.
+        opt_sleeps: list[float] = []
+        sec_no_hdr = subprocess.CompletedProcess(["gh"], 1, "", "gh: You have exceeded a secondary rate limit (HTTP 403)")
+        with patch.object(doctor_fleet.shutil, "which", return_value="gh"), patch.object(doctor_fleet.subprocess, "run", side_effect=[sec_no_hdr, ok_proc]):
+            self.assertEqual(doctor_fleet._default_gh_api("repos/owner/repo", max_attempts=3, max_retry_after=60.0, sleep=opt_sleeps.append, random_fn=lambda: 0.0), ({"ok": True}, 200, None))
+        self.assertEqual(opt_sleeps, [60.0])
+        self.assertEqual(doctor_fleet._gh_api_retry_delay(5, status=503, stderr="", headers={}, initial_delay=1.0, max_delay=2.0, max_retry_after=5.0, random_fn=lambda: 1.0), 2.0)
+        base_now = datetime(2026, 10, 21, 7, 28, 0, tzinfo=timezone.utc)
+        self.assertEqual(doctor_fleet._gh_api_retry_delay(1, status=429, stderr="", headers={"Retry-After": "Wed, 21 Oct 2026 07:28:05 GMT"}, initial_delay=0.5, max_delay=4.0, max_retry_after=10.0, random_fn=lambda: 0.0, now_fn=lambda: base_now), 5.0)
+        self.assertIsNone(doctor_fleet._gh_api_retry_delay(1, status=429, stderr="", headers={"Retry-After": "Wed, 21 Oct 2026 07:27:55 GMT"}, initial_delay=0.5, max_delay=4.0, max_retry_after=10.0, random_fn=lambda: 0.0, now_fn=lambda: base_now))
+        self.assertEqual(doctor_fleet._gh_api_retry_delay(1, status=403, stderr="", headers={"x-ratelimit-remaining": "0", "x-ratelimit-reset": str(int(base_now.timestamp()) + 3)}, initial_delay=0.5, max_delay=4.0, max_retry_after=10.0, random_fn=lambda: 0.0, now_fn=lambda: base_now), 3.0)
+        self.assertIsNone(doctor_fleet._gh_api_retry_delay(1, status=403, stderr="", headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(int(base_now.timestamp()) + 300)}, initial_delay=0.5, max_delay=4.0, max_retry_after=10.0, random_fn=lambda: 0.0, now_fn=lambda: base_now))
+        for bad_reset in ("²", "9" * 5000):
+            self.assertIsNone(doctor_fleet._gh_api_retry_delay(1, status=403, stderr="", headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": bad_reset}, initial_delay=0.5, max_delay=4.0, max_retry_after=10.0, random_fn=lambda: 0.0, now_fn=lambda: base_now))
+        # TimeoutExpired preserves received rate-limit headers and fails closed on permanent HTTP statuses; malformed stderr Retry-After fails closed.
+        for label, to_exc in (
+            ("timeout_429_long", subprocess.TimeoutExpired(["gh"], 5.0, output=b"HTTP/2.0 429 Too Many Requests\r\nRetry-After: 120\r\n\r\n")),
+            ("timeout_404_body_503", subprocess.TimeoutExpired(["gh"], 5.0, output=b"HTTP/2.0 404 Not Found\r\n\r\n{\"message\":\"saw HTTP 503\"}")),
+            ("timeout_403_perm", subprocess.TimeoutExpired(["gh"], 5.0, output=b"HTTP/2.0 403 Forbidden\r\n\r\n", stderr=b"gh: Resource not accessible (HTTP 403)")),
+            ("timeout_400", subprocess.TimeoutExpired(["gh"], 5.0, output=b"HTTP/2.0 400 Bad Request\r\n\r\n")),
+            ("timeout_malformed_stderr_ra", subprocess.TimeoutExpired(["gh"], 5.0, stderr=b"gh: Service Unavailable (HTTP 503)\nRetry-After: 2seconds")),
+        ):
+            to_sleeps: list[float] = []
+            with self.subTest(case=label), patch.object(doctor_fleet.shutil, "which", return_value="gh"), patch.object(doctor_fleet.subprocess, "run", side_effect=[to_exc]) as to_run:
+                self.assertEqual(doctor_fleet._default_gh_api("repos/owner/repo", max_attempts=3, max_retry_after=10.0, sleep=to_sleeps.append, random_fn=lambda: 0.0), (None, None, "TimeoutExpired"))
+            self.assertEqual((to_run.call_count, to_sleeps), (1, []))
+        # Stalled 200 body containing "HTTP 404" text still retries because the authoritative HTTP status line is 200.
+        stalled_200 = subprocess.TimeoutExpired(["gh"], 5.0, output=b"HTTP/2.0 200 OK\r\n\r\n{\"note\":\"HTTP 404 in logs\"")
+        stalled_sleeps: list[float] = []
+        with patch.object(doctor_fleet.shutil, "which", return_value="gh"), patch.object(doctor_fleet.subprocess, "run", side_effect=[stalled_200, ok_proc]) as s200_run:
+            self.assertEqual(doctor_fleet._default_gh_api("repos/owner/repo", max_attempts=3, initial_delay=0.5, sleep=stalled_sleeps.append, random_fn=lambda: 0.0), ({"ok": True}, 200, None))
+        self.assertEqual((s200_run.call_count, stalled_sleeps), (2, [0.5]))
+        self.assertIsNone(doctor_fleet._gh_api_retry_delay(1, status=503, stderr="Retry-After: 2seconds", headers={}, initial_delay=0.5, max_delay=4.0, max_retry_after=10.0, random_fn=lambda: 0.0))
+
+        # 3. Non-retryable failures fail fast (1 call, 0 sleeps): 403 permission/SAML/repo-name, 404/401/422, auth error, OSError, and mutating methods / body.
+        for label, method, body, outcome, exp_status, exp_err in (
+            ("http_403_perm", "GET", None, subprocess.CompletedProcess(["gh"], 1, "", "gh: Resource not accessible by integration (HTTP 403)"), 403, "HTTP 403"),
+            ("http_403_slug", "GET", None, subprocess.CompletedProcess(["gh"], 1, "", "gh: Resource not accessible for https://api.github.com/repos/o/rate-limit-tool (HTTP 403)"), 403, "HTTP 403"),
+            ("http_403_saml", "GET", None, subprocess.CompletedProcess(["gh"], 1, "", "gh: Resource protected by organization SAML enforcement (HTTP 403)"), 403, "HTTP 403"),
+            ("http_404", "GET", None, subprocess.CompletedProcess(["gh"], 1, "", "gh: Not Found (HTTP 404)"), 404, "HTTP 404"),
+            ("http_401", "GET", None, subprocess.CompletedProcess(["gh"], 1, "", "gh: Bad credentials (HTTP 401)"), 401, "HTTP 401"),
+            ("http_422", "GET", None, subprocess.CompletedProcess(["gh"], 1, "", "gh: Validation Failed (HTTP 422)"), 422, "HTTP 422"),
+            ("gh_auth", "GET", None, subprocess.CompletedProcess(["gh"], 1, "", "To get started with GitHub CLI, please run: gh auth login"), None, "gh api failed (exit 1)"),
+            ("os_error", "GET", None, OSError("exec failed"), None, "OSError"),
+            ("post_503", "POST", {"ref": "x"}, subprocess.CompletedProcess(["gh"], 1, "", "gh: Service Unavailable (HTTP 503)"), 503, "HTTP 503"),
+            ("post_429", "POST", None, subprocess.CompletedProcess(["gh"], 1, "", "gh: Too Many Requests (HTTP 429)"), 429, "HTTP 429"),
+            ("patch_503", "PATCH", {"x": 1}, subprocess.CompletedProcess(["gh"], 1, "", "gh: Service Unavailable (HTTP 503)"), 503, "HTTP 503"),
+            ("implicit_post", "GET", {"x": 1}, subprocess.CompletedProcess(["gh"], 1, "", "gh: Service Unavailable (HTTP 503)"), 503, "HTTP 503"),
+        ):
+            nr_sleeps: list[float] = []
+            with self.subTest(case=label), patch.object(doctor_fleet.shutil, "which", return_value="gh"), patch.object(doctor_fleet.subprocess, "run", side_effect=[outcome]) as run_mock:
+                res = doctor_fleet._default_gh_api("repos/owner/repo", method=method, body=body, max_attempts=4, sleep=nr_sleeps.append, random_fn=lambda: 0.0)
+            self.assertEqual((*res, run_mock.call_count, nr_sleeps), (None, exp_status, exp_err, 1, []))
+
+        # 4. Bounded exhaustion returns sanitized status/error without leaking raw stderr; invalid args fail fast.
+        ex_sleeps: list[float] = []
+        fail_503 = subprocess.CompletedProcess(["gh"], 1, "", "gh: Service Unavailable secret_tok_123 (HTTP 503)")
+        with patch.object(doctor_fleet.shutil, "which", return_value="gh"), patch.object(doctor_fleet.subprocess, "run", return_value=fail_503) as run_mock:
+            payload, status, err = doctor_fleet._default_gh_api("repos/owner/repo", max_attempts=3, initial_delay=0.5, max_delay=4.0, sleep=ex_sleeps.append, random_fn=lambda: 0.0)
+        self.assertEqual((payload, status, err, run_mock.call_count, ex_sleeps), (None, 503, "HTTP 503", 3, [0.5, 1.0]))
+        self.assertNotIn("secret_tok_123", str(err))
+        for bad_kw in ({"max_attempts": 0}, {"max_attempts": True}, {"initial_delay": -0.5}, {"max_retry_after": float("inf")}):
+            self.assertRaises(ValueError, doctor_fleet._default_gh_api, "repos/owner/repo", **bad_kw)
+
 if __name__ == "__main__":
     unittest.main()
