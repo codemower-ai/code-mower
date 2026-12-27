@@ -1,0 +1,189 @@
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import code_mower.cloud_client.events as cloud_events
+import code_mower.cloud_client.operations as cloud_operations
+from code_mower.cloud_client import (
+    CloudBundleError,
+    EVENT_SCHEMA,
+    build_provider_catalog_snapshot_events,
+    dogfood_upload,
+    provider_catalog_snapshot_event_id,
+    repo_sync_upload,
+)
+
+OK_UPLOAD = {"mode": "cloud-upload", "endpoint": "https://codemower.com/api/ingest", "status": 200, "response": {"ok": True}}
+
+
+def _init_git_repo(repo_dir: Path) -> None:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    for cmd in (["git", "init"], ["git", "config", "user.email", "test@example.com"], ["git", "config", "user.name", "Test"]):
+        subprocess.run(cmd, cwd=repo_dir, check=True, capture_output=True)
+    (repo_dir / "README.md").write_text("fixture\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "commit", "--no-gpg-sign", "-m", "fixture"], cwd=repo_dir, check=True, capture_output=True)
+
+
+def _fake_catalog_factory(version_box: list[str]):
+    def _build(**kwargs):
+        tool = {"role": "reviewer", "tool_name": "codex", "tool_version": version_box[0], "provider": "codex", "integration": "local-cli", "source": kwargs["source"]}
+        dims = {"lane_id": "codex", "driver": "local_cli", "catalog_snapshot": True, "version_known": True}
+        return [{
+            "schema": EVENT_SCHEMA,
+            "event_id": provider_catalog_snapshot_event_id(
+                repo_slug=kwargs["repo_slug"], team_id=kwargs["team_id"], install_id=kwargs["install_id"],
+                lane_id="codex", tool=tool, dimensions=dims, metrics={},
+            ),
+            "event_type": "provider_catalog_snapshot", "created_at": "2026-09-01T00:00:00+00:00",
+            "repo_slug": kwargs["repo_slug"], "team_id": kwargs["team_id"], "install_id": kwargs["install_id"],
+            "source": kwargs["source"], "provider": "codex", "lens": "base", "status": "observed",
+            "tool": tool, "metrics": {}, "dimensions": dims,
+        }]
+    return _build
+
+
+def _rewrite_emitted_at(state_path: Path, delta: dt.timedelta) -> None:
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    stamp = (dt.datetime.now(dt.UTC) + delta).isoformat()
+    for entry in state["entries"].values():
+        entry["emitted_at"] = stamp
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+
+
+class TestProviderCatalogSnapshotDedup(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def _dogfood(self, repo_dir: Path, state_path: Path, **overrides) -> dict[str, object]:
+        kwargs = {
+            "repo_path": repo_dir, "output_dir": repo_dir / ".code-mower/bundle", "reports": [], "events": [],
+            "spend_path": None, "repo_slug": "owner/repo", "team_id": "team-1", "install_id": "inst-1",
+            "source": "local", "endpoint": "https://codemower.com/api/ingest",
+            "token_env": "CODE_MOWER_TEST_CATALOG_TOKEN", "include_reports": False, "yes": True, "timeout": 1.0,
+            "catalog_state_path": state_path, "catalog_snapshot_ttl_seconds": 86400, "force_catalog_snapshot": False,
+        }
+        kwargs.update(overrides)
+        return dogfood_upload(**kwargs)
+
+    def test_snapshot_event_ids_are_deterministic_and_content_addressed(self) -> None:
+        with mock.patch.dict(os.environ, {"PATH": ""}, clear=False):
+            with mock.patch.object(cloud_events, "utc_now", return_value="2026-09-01T00:00:00+00:00"):
+                first = build_provider_catalog_snapshot_events(repo_slug="owner/repo", team_id="team-1", install_id="inst-1", source="github-actions")
+            with mock.patch.object(cloud_events, "utc_now", return_value="2026-09-02T12:34:56+00:00"):
+                second = build_provider_catalog_snapshot_events(repo_slug="owner/repo", team_id="team-1", install_id="inst-1", source="local-repo-sync-dogfood")
+            other_repo = build_provider_catalog_snapshot_events(repo_slug="owner/other-repo", team_id="team-1", install_id="inst-1", source="github-actions")
+
+        self.assertEqual([e["event_id"] for e in first], [e["event_id"] for e in second])
+        self.assertEqual(len({e["event_id"] for e in first}), len(first))
+        self.assertEqual((first[0]["created_at"], second[0]["created_at"]), ("2026-09-01T00:00:00+00:00", "2026-09-02T12:34:56+00:00"))
+        self.assertNotEqual([e["event_id"] for e in first], [e["event_id"] for e in other_repo])
+
+        base = {
+            "repo_slug": "owner/repo", "team_id": "team-1", "install_id": "inst-1", "lane_id": "codex",
+            "tool": {"tool_name": "codex", "tool_version": "1.0.0", "source": "local"},
+            "dimensions": {"lane_id": "codex", "command_found": True}, "metrics": {},
+        }
+        base_id = provider_catalog_snapshot_event_id(**base)
+        self.assertEqual(base_id, provider_catalog_snapshot_event_id(**{**base, "dimensions": {**base["dimensions"], "probed_at": "2026-09-01T00:00:00Z"}}))
+        self.assertEqual(base_id, provider_catalog_snapshot_event_id(**{**base, "tool": {**base["tool"], "source": "other-source"}}))
+        for mutated in (
+            {"lane_id": "claude"}, {"team_id": "team-2"}, {"install_id": "inst-2"},
+            {"tool": {"tool_name": "codex", "tool_version": "1.1.0"}},
+            {"dimensions": {"lane_id": "codex", "command_found": False}},
+        ):
+            self.assertNotEqual(base_id, provider_catalog_snapshot_event_id(**{**base, **mutated}))
+
+    def test_dogfood_throttles_within_ttl_and_reemits_on_change_expiry_or_force(self) -> None:
+        repo_dir, state_path = self.root / "repo", self.root / "state/provider-catalog-state.json"
+        _init_git_repo(repo_dir)
+        version, endpoint = ["1.0.0"], "https://user:pass@codemower.com/api/ingest?k=v"
+        with (
+            mock.patch.dict(os.environ, {"CODE_MOWER_TEST_CATALOG_TOKEN": "test-tok"}),
+            mock.patch.object(cloud_operations, "post_upload_payload", return_value=OK_UPLOAD) as post_mock,
+            mock.patch.object(cloud_operations, "build_provider_catalog_snapshot_events", side_effect=_fake_catalog_factory(version)),
+        ):
+            r1 = self._dogfood(repo_dir, state_path, endpoint=endpoint)
+            self.assertEqual((r1["status"], r1["provider_catalog_snapshot_throttled"], r1["export"]["event_types"].get("provider_catalog_snapshot")), ("uploaded", False, 1))
+            raw_state = state_path.read_text(encoding="utf-8")
+            self.assertNotIn("user:pass", raw_state)
+            self.assertNotIn("owner/repo", raw_state)
+
+            r2 = self._dogfood(repo_dir, state_path, endpoint=endpoint, source="local-repo-sync-dogfood")
+            self.assertEqual((r2["provider_catalog_snapshot_throttled"], r2["export"]["event_types"].get("provider_catalog_snapshot", 0), r2["export"]["event_types"].get("dogfood_upload")), (True, 0, 1))
+
+            r3 = self._dogfood(repo_dir, state_path, endpoint=endpoint, force_catalog_snapshot=True)
+            self.assertEqual((r3["provider_catalog_snapshot_throttled"], r3["export"]["event_types"].get("provider_catalog_snapshot")), (False, 1))
+
+            version[0] = "2.0.0"
+            r4 = self._dogfood(repo_dir, state_path, endpoint=endpoint)
+            self.assertEqual((r4["provider_catalog_snapshot_throttled"], r4["export"]["event_types"].get("provider_catalog_snapshot")), (False, 1))
+
+            _rewrite_emitted_at(state_path, dt.timedelta(hours=-25))
+            r5 = self._dogfood(repo_dir, state_path, endpoint=endpoint)
+            self.assertEqual((r5["provider_catalog_snapshot_throttled"], r5["export"]["event_types"].get("provider_catalog_snapshot")), (False, 1))
+            self.assertEqual(post_mock.call_count, 5)
+
+    def test_dogfood_no_cache_poisoning_isolation_and_fails_open(self) -> None:
+        repo_dir, state_path = self.root / "repo", self.root / "provider-catalog-state.json"
+        _init_git_repo(repo_dir)
+        with (
+            mock.patch.dict(os.environ, {"CODE_MOWER_TEST_CATALOG_TOKEN": "tok-a", "CODE_MOWER_TEAM_ID": "", "CODE_MOWER_INSTALL_ID": ""}),
+            mock.patch.object(cloud_operations, "build_provider_catalog_snapshot_events", side_effect=_fake_catalog_factory(["1.0.0"])),
+        ):
+            self.assertEqual((self._dogfood(repo_dir, state_path, yes=False)["status"], state_path.exists()), ("dry_run", False))
+            with mock.patch.object(cloud_operations, "post_upload_payload", side_effect=CloudBundleError("boom")):
+                with self.assertRaises(CloudBundleError):
+                    self._dogfood(repo_dir, state_path, yes=True)
+            for rejected in ({**OK_UPLOAD, "status": 500}, {**OK_UPLOAD, "response": {}}, {**OK_UPLOAD, "response": {"ok": False}}, {**OK_UPLOAD, "response": {"status": "rejected"}}):
+                with mock.patch.object(cloud_operations, "post_upload_payload", return_value=rejected):
+                    self._dogfood(repo_dir, state_path, yes=True)
+            self.assertFalse(state_path.exists())
+
+            state_path.write_text("{corrupt json", encoding="utf-8")
+            with mock.patch.object(cloud_operations, "post_upload_payload", return_value=OK_UPLOAD):
+                self.assertEqual(self._dogfood(repo_dir, state_path, yes=True, team_id="", install_id="")["export"]["event_types"].get("provider_catalog_snapshot"), 1)
+                with mock.patch.dict(os.environ, {"CODE_MOWER_TEST_CATALOG_TOKEN": "tok-b"}):
+                    self.assertFalse(self._dogfood(repo_dir, state_path, yes=True, team_id="", install_id="")["provider_catalog_snapshot_throttled"])
+                self.assertEqual(self._dogfood(repo_dir, state_path, yes=False)["export"]["event_types"].get("provider_catalog_snapshot"), 1)
+                _rewrite_emitted_at(state_path, dt.timedelta(hours=1))
+                self.assertFalse(self._dogfood(repo_dir, state_path, yes=True, team_id="", install_id="")["provider_catalog_snapshot_throttled"])
+                dir_state = self.root / "state-dir"
+                dir_state.mkdir()
+                self.assertEqual(self._dogfood(repo_dir, dir_state, yes=True)["status"], "uploaded")
+
+    def test_repo_sync_throttles_per_repo_without_clobbering_entries(self) -> None:
+        repo_a, repo_b, state_path = self.root / "a", self.root / "b", self.root / "provider-catalog-state.json"
+        _init_git_repo(repo_a)
+        _init_git_repo(repo_b)
+        with (
+            mock.patch.dict(os.environ, {"CODE_MOWER_TEST_CATALOG_TOKEN": "test-tok"}),
+            mock.patch.object(cloud_operations, "post_upload_payload", return_value=OK_UPLOAD),
+            mock.patch.object(cloud_operations, "build_provider_catalog_snapshot_events", side_effect=_fake_catalog_factory(["1.0.0"])),
+        ):
+            sync_kwargs = {
+                "repo_specs": [f"owner/repo-a={repo_a}", f"owner/repo-b={repo_b}"],
+                "output_dir": self.root / "out", "modes": ["dogfood"], "team_id": "team-1", "install_id": "inst-1",
+                "source_prefix": "local-repo-sync", "limit": 5, "endpoint": "https://codemower.com/api/ingest",
+                "token_env": "CODE_MOWER_TEST_CATALOG_TOKEN", "include_reports": False, "include_git_ref": False,
+                "yes": True, "timeout": 1.0, "catalog_state_path": state_path,
+            }
+            first = repo_sync_upload(**sync_kwargs)
+            self.assertEqual([r["steps"][0]["export"]["event_types"].get("provider_catalog_snapshot") for r in first["repos"]], [1, 1])
+            self.assertEqual(len(json.loads(state_path.read_text(encoding="utf-8"))["entries"]), 2)
+            second = repo_sync_upload(**sync_kwargs)
+            self.assertEqual([r["steps"][0]["provider_catalog_snapshot_throttled"] for r in second["repos"]], [True, True])
+            self.assertEqual([r["steps"][0]["export"]["event_types"].get("provider_catalog_snapshot", 0) for r in second["repos"]], [0, 0])
+
+
+if __name__ == "__main__":
+    unittest.main()

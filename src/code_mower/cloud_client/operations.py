@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import datetime as dt
+import hashlib
 import json
+import math
 import os
 import re
+import uuid
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Mapping
@@ -23,6 +27,7 @@ from .events import (
     build_dogfood_event,
     build_provider_catalog_snapshot_events,
     build_workflow_run_event,
+    normalize_event,
     run_gh_pr_list,
     run_gh_run_list,
     validate_cloud_event,
@@ -502,6 +507,132 @@ def board_snapshot_upload(
     }
 
 
+DEFAULT_PROVIDER_CATALOG_TTL_SECONDS = 86400
+PROVIDER_CATALOG_STATE_SCHEMA = "code_mower.providerCatalogState.v1"
+_PROVIDER_CATALOG_LOCK_TIMEOUT_SECONDS = 2.0
+
+
+def default_provider_catalog_state_path() -> Path:
+    xdg_state_home = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(xdg_state_home or "~/.local/state").expanduser()
+    return base / "code-mower" / "provider-catalog-state.json"
+
+
+def _is_positive_ttl(value: object) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value) and value > 0
+
+
+def _parse_utc_timestamp(value: object) -> dt.datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed.astimezone(dt.UTC) if parsed.tzinfo is not None else None
+
+
+def _provider_catalog_state_key(
+    *, endpoint: str, team_id: str, install_id: str, repo_slug: str, token: str = ""
+) -> str:
+    team, install = str(team_id or "").strip(), str(install_id or "").strip()
+    token_scope = hashlib.sha256(token.encode("utf-8")).hexdigest() if token and not (team and install) else ""
+    parts = [str(endpoint or "").strip().rstrip("/"), team, install, str(repo_slug or "").strip().lower(), token_scope]
+    return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _upload_accepted(upload_result: Mapping[str, Any]) -> bool:
+    status, response = upload_result.get("status"), upload_result.get("response")
+    if not (isinstance(status, int) and not isinstance(status, bool) and 200 <= status < 300):
+        return False
+    if not isinstance(response, Mapping) or response.get("error") or response.get("errors"):
+        return False
+    if response.get("ok") is False or response.get("accepted") is False:
+        return False
+    return (
+        response.get("ok") is True
+        or response.get("accepted") is True
+        or str(response.get("status") or "").strip().lower() in {"ok", "accepted", "ingested"}
+    )
+
+
+def _provider_catalog_digest(events: list[Mapping[str, Any]]) -> str:
+    canonical_items: list[str] = []
+    for event in events:
+        item = {k: v for k, v in event.items() if k not in {"created_at", "event_id", "source"}}
+        if isinstance(item.get("tool"), Mapping):
+            item["tool"] = {k: v for k, v in item["tool"].items() if k != "source"}
+        if isinstance(item.get("dimensions"), Mapping):
+            item["dimensions"] = {k: v for k, v in item["dimensions"].items() if k not in {"created_at", "probed_at"}}
+        canonical_items.append(json.dumps(item, sort_keys=True, separators=(",", ":")))
+    canonical_items.sort()
+    return hashlib.sha256(json.dumps(canonical_items, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _load_provider_catalog_state(path: Path) -> dict[str, dict[str, str]]:
+    try:
+        resolved = Path(path).expanduser()
+        if resolved.is_symlink() or not resolved.is_file():
+            return {}
+        payload = json.loads(resolved.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    raw_entries = payload.get("entries") if isinstance(payload, Mapping) and payload.get("schema") == PROVIDER_CATALOG_STATE_SCHEMA else None
+    if not isinstance(raw_entries, Mapping):
+        return {}
+    entries: dict[str, dict[str, str]] = {}
+    for key, item in raw_entries.items():
+        if isinstance(key, str) and isinstance(item, Mapping):
+            digest, emitted_at = item.get("digest"), item.get("emitted_at")
+            if isinstance(digest, str) and digest.strip() and _parse_utc_timestamp(emitted_at) is not None:
+                entries[key] = {"digest": digest.strip(), "emitted_at": str(emitted_at).strip()}
+    return entries
+
+
+def _should_throttle_provider_catalog(
+    *, state_path: Path, state_key: str, digest: str, ttl_seconds: float, now: dt.datetime
+) -> bool:
+    if not _is_positive_ttl(ttl_seconds):
+        return False
+    entry = _load_provider_catalog_state(state_path).get(state_key)
+    emitted_at = _parse_utc_timestamp(entry.get("emitted_at")) if entry and entry.get("digest") == digest else None
+    return emitted_at is not None and 0.0 <= (now.astimezone(dt.UTC) - emitted_at).total_seconds() < ttl_seconds
+
+
+def _is_unsafe_state_path(path: Path) -> bool:
+    return path.is_symlink() or (path.exists() and not path.is_file())
+
+
+def _record_provider_catalog_snapshot(
+    *, state_path: Path, state_key: str, digest: str, emitted_at: dt.datetime
+) -> None:
+    """Best-effort atomic update of local catalog snapshot state (fails open)."""
+
+    target = Path(state_path).expanduser()
+    lock_path = target.with_name(f"{target.name}.lock")
+    try:
+        if _is_unsafe_state_path(target) or _is_unsafe_state_path(lock_path):
+            return
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with exclusive_file_lock(lock_path, timeout_seconds=_PROVIDER_CATALOG_LOCK_TIMEOUT_SECONDS):
+            if _is_unsafe_state_path(target):
+                return
+            entries = _load_provider_catalog_state(target)
+            entries[state_key] = {"digest": digest, "emitted_at": emitted_at.astimezone(dt.UTC).isoformat()}
+            payload = {"schema": PROVIDER_CATALOG_STATE_SCHEMA, "entries": dict(sorted(entries.items()))}
+            tmp_path = target.with_name(f".{target.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+            try:
+                tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                tmp_path.replace(target)
+            except OSError:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    except (OSError, FileLockError):
+        return
+
+
 def dogfood_upload(
     *,
     repo_path: Path,
@@ -520,6 +651,9 @@ def dogfood_upload(
     include_reports: bool,
     yes: bool,
     timeout: float,
+    catalog_state_path: Path | None = None,
+    catalog_snapshot_ttl_seconds: float = DEFAULT_PROVIDER_CATALOG_TTL_SECONDS,
+    force_catalog_snapshot: bool = False,
 ) -> dict[str, Any]:
     repo_path = repo_path.expanduser().resolve()
     detected_repo_slug = repo_slug or detect_repo_slug(repo_path)
@@ -563,6 +697,25 @@ def dogfood_upload(
         source=source,
         include_version_probe=True,
     )
+    provider_catalog_events = [
+        normalize_event(e, "provider_catalog_snapshot") for e in provider_catalog_events
+    ]
+    effective_catalog_state_path = (
+        catalog_state_path if catalog_state_path is not None else default_provider_catalog_state_path()
+    )
+    catalog_state_key = _provider_catalog_state_key(
+        endpoint=resolved_endpoint, team_id=resolved_team_id,
+        install_id=resolved_install_id, repo_slug=detected_repo_slug,
+        token=token_resolution.token,
+    )
+    catalog_digest = _provider_catalog_digest(provider_catalog_events) if provider_catalog_events else ""
+    catalog_throttled = False
+    if yes and not force_catalog_snapshot and provider_catalog_events and _should_throttle_provider_catalog(
+        state_path=effective_catalog_state_path, state_key=catalog_state_key,
+        digest=catalog_digest, ttl_seconds=catalog_snapshot_ttl_seconds, now=dt.datetime.now(dt.UTC),
+    ):
+        provider_catalog_events = []
+        catalog_throttled = True
     all_events = [
         build_dogfood_event(
             repo_path=repo_path,
@@ -596,6 +749,7 @@ def dogfood_upload(
             "status": "doctor_failed",
             "export": export_result,
             "doctor": doctor_result,
+            "provider_catalog_snapshot_throttled": catalog_throttled,
         }
     payload = build_upload_payload(
         bundle_dir=output_dir,
@@ -607,6 +761,7 @@ def dogfood_upload(
             "status": "dry_run",
             "export": export_result,
             "doctor": doctor_result,
+            "provider_catalog_snapshot_throttled": catalog_throttled,
             "upload": build_dogfood_dry_run_preview(
                 endpoint=resolved_endpoint,
                 payload=payload,
@@ -617,17 +772,34 @@ def dogfood_upload(
         resolution=token_resolution,
         local_endpoint=is_local_http_endpoint(resolved_endpoint),
     )
+    upload_result = post_upload_payload(
+        payload=payload, endpoint=resolved_endpoint, token=token, timeout=timeout,
+    )
+    posted_ids = {
+        str(e.get("event_id") or "") for e in payload.get("events", [])
+        if isinstance(e, Mapping) and e.get("event_type") == "provider_catalog_snapshot"
+    }
+    expected_ids = {str(e.get("event_id") or "") for e in provider_catalog_events}
+    same_identity = (
+        str(payload.get("repo_slug") or "").strip().lower() == detected_repo_slug.strip().lower()
+        and str(payload.get("team_id") or "").strip() == resolved_team_id.strip()
+        and str(payload.get("install_id") or "").strip() == resolved_install_id.strip()
+    )
+    if (
+        provider_catalog_events and expected_ids.issubset(posted_ids) and same_identity
+        and not catalog_throttled and _is_positive_ttl(catalog_snapshot_ttl_seconds) and _upload_accepted(upload_result)
+    ):
+        _record_provider_catalog_snapshot(
+            state_path=effective_catalog_state_path, state_key=catalog_state_key,
+            digest=catalog_digest, emitted_at=dt.datetime.now(dt.UTC),
+        )
     return {
         "mode": "cloud-dogfood",
         "status": "uploaded",
         "export": export_result,
         "doctor": doctor_result,
-        "upload": post_upload_payload(
-            payload=payload,
-            endpoint=resolved_endpoint,
-            token=token,
-            timeout=timeout,
-        ),
+        "provider_catalog_snapshot_throttled": catalog_throttled,
+        "upload": upload_result,
     }
 
 
@@ -1568,6 +1740,9 @@ def repo_sync_upload(
     yes: bool,
     timeout: float,
     events: list[str] | None = None,
+    catalog_state_path: Path | None = None,
+    catalog_snapshot_ttl_seconds: float = DEFAULT_PROVIDER_CATALOG_TTL_SECONDS,
+    force_catalog_snapshot: bool = False,
 ) -> dict[str, Any]:
     selected_modes = modes or ["dogfood", "reviewer-runs"]
     event_specs = list(events or [])
@@ -1624,6 +1799,9 @@ def repo_sync_upload(
                         include_reports=include_reports,
                         yes=yes,
                         timeout=timeout,
+                        catalog_state_path=catalog_state_path,
+                        catalog_snapshot_ttl_seconds=catalog_snapshot_ttl_seconds,
+                        force_catalog_snapshot=force_catalog_snapshot,
                     )
                 elif mode == "catch-up":
                     step_result = catch_up_upload(
