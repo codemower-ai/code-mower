@@ -1,7 +1,7 @@
 """Worker pool HTTP endpoints and state-store wiring."""
 from __future__ import annotations
 
-import hmac, logging, math, re, sqlite3, threading  # noqa: E401
+import hashlib, hmac, logging, math, re, sqlite3, threading, uuid  # noqa: E401
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -106,16 +106,17 @@ _KEY_FIELDS = ("repo", "pr_number", "head_sha", "lane")
 _INFRA_ERR_KEYS, _STORE_ERRORS = frozenset({"lease_token", "worker_id", "infra_error", "error_code", *_KEY_FIELDS}), (GateStateStoreError, sqlite3.Error)
 _STORE_503 = (503, {"error": "state_store_unavailable", "retryable": True})
 _UNSET = object()
-def _emit_reviewer_telemetry_safe(telemetry_emitter: Any, *, verdict: AuditVerdictPayload | None = None, job: Mapping[str, Any] | None = None, infra_error: bool = False, error_code: str | None = None, attempt: int | None = None) -> None:
+def _emit_reviewer_telemetry_safe(telemetry_emitter: Any, *, verdict: AuditVerdictPayload | None = None, job: Mapping[str, Any] | None = None, infra_error: bool = False, error_code: str | None = None, attempt: int | None = None, lease_token: str | None = None) -> None:
     try:
         emitter = cloud_telemetry.get_default_emitter() if telemetry_emitter is _UNSET else telemetry_emitter
         if emitter is None: return  # noqa: E701
         job_id = (str(job.get("dispatch_id") or "") if isinstance(job, Mapping) else "") or None
         if attempt is None and isinstance(job, Mapping) and type(job.get("infra_retries")) is int: attempt = int(job["infra_retries"])  # noqa: E701
+        run_id = hashlib.sha256(lease_token.encode("utf-8")).hexdigest()[:16] if lease_token else uuid.uuid4().hex[:16]
         if infra_error and isinstance(job, Mapping):
-            emitter.emit_infra_error(repo=str(job.get("repo") or ""), pr_number=job.get("pr_number"), head_sha=str(job.get("head_sha") or ""), lane=str(job.get("lane") or ""), error_code=str(error_code or DEFAULT_INFRA_ERROR_CODE), job_id=job_id, attempt=attempt)
+            emitter.emit_infra_error(repo=str(job.get("repo") or ""), pr_number=job.get("pr_number"), head_sha=str(job.get("head_sha") or ""), lane=str(job.get("lane") or ""), error_code=str(error_code or DEFAULT_INFRA_ERROR_CODE), job_id=job_id, attempt=attempt, run_id=run_id)
         elif verdict is not None:
-            emitter.emit_verdict(verdict, job_id=job_id, attempt=attempt)
+            emitter.emit_verdict(verdict, job_id=job_id, attempt=attempt, run_id=run_id)
     except Exception: pass  # noqa: E701
 class _ShadowModeBlockedError(RuntimeError): ...
 class _PrePublishLookupError(RuntimeError): ...
@@ -501,7 +502,7 @@ def handle_audit_verdict(sig_headers: Sequence[str], raw_body: bytes, *, reconci
                     return _lease_409(res)
                 raw_retries = res.get("infra_retries")
                 err_attempt = (raw_retries if res.get("status") == "requeued" else raw_retries + 1) if type(raw_retries) is int else None
-                _emit_reviewer_telemetry_safe(telemetry_emitter, job=res.get("job"), infra_error=True, error_code=err_code, attempt=err_attempt)
+                _emit_reviewer_telemetry_safe(telemetry_emitter, job=res.get("job"), infra_error=True, error_code=err_code, attempt=err_attempt, lease_token=lease_token)
                 return 202, {"ok": True, "status": res["status"]}
             verdict = _validate_verdict(reconciler, {k: v for k, v in pl.items() if k not in {"lease_token", "worker_id", "infra_error"}}, trusted_lanes, None)
             ekey = AuditDispatchKey(verdict.repo, verdict.pr_number, verdict.head_sha, verdict.lane)
@@ -520,7 +521,7 @@ def handle_audit_verdict(sig_headers: Sequence[str], raw_body: bytes, *, reconci
         except _STORE_ERRORS: return _STORE_503  # noqa: E701
         if not res["ok"]:
             return _lease_409(res)
-        _emit_reviewer_telemetry_safe(telemetry_emitter, verdict=verdict, job=res.get("job"))
+        _emit_reviewer_telemetry_safe(telemetry_emitter, verdict=verdict, job=res.get("job"), lease_token=lease_token)
         if deferred:
             return 202, {"ok": True, "status": res["status"], "lane": verdict.lane, "verdict": verdict.verdict, "head_sha": verdict.head_sha, "pr_comment_synced": False, "pr_comment_sync_scheduled": _flush_deferred_pr_comments(deferred)}
         pr_comment_synced = bool(cb_res.get("pr_comment_synced", False)) if isinstance(cb_res, Mapping) else False

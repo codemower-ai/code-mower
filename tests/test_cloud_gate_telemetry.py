@@ -87,12 +87,14 @@ class CloudGateTelemetryTests(unittest.TestCase):
         self.assertEqual((ev["dimensions"]["lane_id"], ev["dimensions"]["pr_number"], ev["dimensions"]["head_sha"], ev["dimensions"]["effort"], ev["dimensions"]["verdict"], ev["dimensions"]["gate_mode"]), ("claude", 5, SHA, "high", "blocked", "cloud_app"))
         raw_json = json.dumps(body)
         for forbidden in ("Private finding title", "Private fix hint", "secret_file.py", CLOUD_CRED): self.assertNotIn(forbidden, raw_json)  # noqa: E701
-        for status, loc in ((500, None), (302, "https://evil.example.com/steal")):
-            with _MockIngestServer(status=status, location=loc) as bad_srv, self.assertLogs(cloud_telemetry._LOGGER, level=logging.WARNING) as logs:
-                em_bad = cloud_telemetry.CloudGateTelemetryEmitter(bad_srv.url, CLOUD_CRED, allow_insecure_localhost=True)
-                self.assertTrue(em_bad.emit_verdict(verdict, job_id="d-fail") and em_bad.flush(timeout=3.0))
-                self.assertEqual((em_bad.stats()["failed"], em_bad.stats()["sent"]), (1, 0))
-                em_bad.close(); self.assertNotIn(CLOUD_CRED, "\n".join(logs.output))  # noqa: E702
+        with _MockIngestServer() as redir_target:
+            for status, loc in ((500, None), (302, redir_target.url)):
+                with _MockIngestServer(status=status, location=loc) as bad_srv, self.assertLogs(cloud_telemetry._LOGGER, level=logging.WARNING) as logs:
+                    em_bad = cloud_telemetry.CloudGateTelemetryEmitter(bad_srv.url, CLOUD_CRED, allow_insecure_localhost=True)
+                    self.assertTrue(em_bad.emit_verdict(verdict, job_id="d-fail") and em_bad.flush(timeout=3.0))
+                    self.assertEqual((em_bad.stats()["failed"], em_bad.stats()["sent"]), (1, 0))
+                    em_bad.close(); self.assertNotIn(CLOUD_CRED, "\n".join(logs.output))  # noqa: E702
+            self.assertEqual(redir_target.received, [])
         gate = threading.Event()
         em_q = cloud_telemetry.CloudGateTelemetryEmitter("https://codemower.com/api/ingest", CLOUD_CRED, max_queue_size=1)
         with mock.patch.object(em_q, "_post", side_effect=lambda _p: (gate.wait(2.0), True)[1]):
@@ -116,13 +118,19 @@ class CloudGateTelemetryTests(unittest.TestCase):
                 with mock.patch("code_mower.provider_runners.github_pr.fetch_pull_request", return_value=pr_meta), mock.patch("code_mower.provider_runners.github_pr.fetch_branch_head_sha", return_value=base_sha), mock.patch.object(claude_audit_pr, "audit_pr", return_value=fake_res), mock.patch.dict(os.environ, {"CLAUDE_AUDIT_MODEL": "claude-opus-4-6", "CLAUDE_AUDIT_EFFORT": "medium"}, clear=False):
                     self.assertEqual(worker._exec_lane_job_with_token("claude", token="tok-1", gh_cfg=None, repo="acme/demo", pr_number=81, head_sha=sha, repo_path=wt, verdict_out=v_out), 0)
             art = json.loads(v_out.read_text(encoding="utf-8"))
-            self.assertEqual((len(art["findings"]), art["severity_counts"], art["model"], art["effort"], art["duration_seconds"] >= 0.0), (1, {"P0": 1, "P1": 0, "P2": 1, "P3": 0}, "claude-opus-4-6", "medium", True))
+            self.assertEqual((len(art["findings"]), art["findings_total"], art["severity_counts"], sum(art["severity_counts"].values()), art["model"], art["effort"], art["duration_seconds"] >= 0.0), (1, 1, {"P0": 1, "P1": 0, "P2": 0, "P3": 0}, 1, "claude-opus-4-6", "medium", True))
+            # Pre-truncation severity counts stay exact and match findings_count when >10 findings are truncated.
+            many_dir = root / "many"; many_dir.mkdir()  # noqa: E702
+            many_findings = [{"severity": "P0", "title": "Crit", "file": "hello.txt", "line": 1}, *[{"severity": "P2", "title": f"Note {i}", "file": "hello.txt", "line": i + 2} for i in range(11)]]
+            (many_dir / "verdict.json").write_text(json.dumps({"lane_id": "codex", "repo": "acme/demo", "pr_number": 81, "head_sha_start": sha, "head_sha_end": sha, "verdict": "BLOCKED", "include_structured_findings": True, "findings": many_findings, "findings_total": 12, "severity_counts": {"P0": 1, "P1": 0, "P2": 11, "P3": 0}}), encoding="utf-8")
+            parsed_many = worker._parse_verdict_artifact(many_dir, repo="acme/demo", pr_number=81, head_sha=sha, lane="codex")
+            self.assertEqual((parsed_many.findings_count, len(parsed_many.findings or ()), parsed_many.findings_truncated, dict(parsed_many.severity_counts or {})), (12, 10, True, {"P0": 1, "P1": 0, "P2": 11, "P3": 0}))
             script = f"import json, os, pathlib; pathlib.Path(os.environ['CODE_MOWER_WORKER_VERDICT_PATH']).write_text(json.dumps({{'lane_id': 'codex', 'repo': 'acme/demo', 'pr_number': 81, 'head_sha_start': {sha!r}, 'head_sha_end': {sha!r}, 'verdict': 'PASS', 'findings': []}}))"
             job = {"lease_token": "l-tel-1", "repo": "acme/demo", "pr_number": 81, "head_sha": sha, "lane": "codex"}
             with _MockControlPlane(cred=WORKER_CRED, jobs=[]) as cp:
-                res = worker.run_job(job, client=worker.WorkerControlPlaneClient(cp.url, WORKER_CRED, allow_insecure_localhost=True), mirror_manager=mirrors, worker_id="w-tel", worker_env={worker.WORKER_TOKEN_ENV_KEY: WORKER_CRED, "CODEX_MODEL": "gpt-5.4"}, heartbeat_interval_seconds=5.0, command_builder=lambda _l, **_kw: [sys.executable, "-P", "-c", script], source_home=root / "empty")
+                res = worker.run_job(job, client=worker.WorkerControlPlaneClient(cp.url, WORKER_CRED, allow_insecure_localhost=True), mirror_manager=mirrors, worker_id="w-tel", worker_env={worker.WORKER_TOKEN_ENV_KEY: WORKER_CRED, "CODEX_MODEL": "gpt-5.4", "CODE_MOWER_CODEX_EFFORT": "high"}, heartbeat_interval_seconds=5.0, command_builder=lambda _l, **_kw: [sys.executable, "-P", "-c", script], source_home=root / "empty")
                 posted = [b for p, b in cp.requests if p == "/audit-verdicts"][0]
-                self.assertEqual((res.status, res.verdict, posted["model"], posted["severity_counts"], posted["duration_seconds"] >= 0.0), ("completed", "pass", "gpt-5.4", {"P0": 0, "P1": 0, "P2": 0, "P3": 0}, True))
+                self.assertEqual((res.status, res.verdict, posted["model"], "effort" in posted, posted["severity_counts"], posted["duration_seconds"] >= 0.0), ("completed", "pass", "gpt-5.4", False, {"P0": 0, "P1": 0, "P2": 0, "P3": 0}, True))
             # Telemetry-only 400 fallback preserves structured findings for intermediate control planes.
             blk_script = f"import json, os, pathlib; pathlib.Path(os.environ['CODE_MOWER_WORKER_VERDICT_PATH']).write_text(json.dumps({{'lane_id': 'codex', 'repo': 'acme/demo', 'pr_number': 81, 'head_sha_start': {sha!r}, 'head_sha_end': {sha!r}, 'verdict': 'BLOCKED', 'include_structured_findings': True, 'findings': [{{'severity': 'P1', 'title': 'Defect', 'file': 'hello.txt', 'line': 1}}]}}))"
             seen_posts: list[dict[str, Any]] = []
@@ -146,6 +154,11 @@ class CloudGateTelemetryTests(unittest.TestCase):
             t0 = time.monotonic()
             st_ok, _ = worker_api.handle_audit_verdict([compute_webhook_signature(raw_ok, WORKER_CRED)], raw_ok, reconciler=rec, audit_verdict_secret="", worker_token=WORKER_CRED, state_store=store, trusted_lanes=("codex",), audit_dispatch_ledger=None, on_audit_verdict=cb, telemetry_emitter=em)
             self.assertLess(time.monotonic() - t0, 0.2)
+            # Forced audit retry on the exact same (repo, pr, head_sha, lane) emits a distinct event_id without leaking lease_token.
+            store.enqueue_job(AuditDispatchKey("acme/widget", 90, SHA, "codex"), force_retry=True)
+            job_retry = store.claim_job("w1", ["codex"]); assert job_retry is not None  # noqa: E702
+            raw_retry = json.dumps({"lease_token": job_retry["lease_token"], "worker_id": "w1", "repo": "acme/widget", "pr_number": 90, "head_sha": SHA, "lane": "codex", "verdict": "pass", "digest": DIGEST, "summary": "Clean", "findings_count": 0, "duration_seconds": 3.5, "model": "gpt-5.4", "effort": "low", "severity_counts": {"P0": 0, "P1": 0, "P2": 0, "P3": 0}}).encode()
+            self.assertEqual(worker_api.handle_audit_verdict([compute_webhook_signature(raw_retry, WORKER_CRED)], raw_retry, reconciler=rec, audit_verdict_secret="", worker_token=WORKER_CRED, state_store=store, trusted_lanes=("codex",), audit_dispatch_ledger=None, on_audit_verdict=cb, telemetry_emitter=em)[0], 202)
             store.enqueue_job(AuditDispatchKey("acme/widget", 91, SHA, "claude"))
             for _ in range(2):
                 j_err = store.claim_job("w1", ["claude"]); assert j_err is not None  # noqa: E702
@@ -157,6 +170,7 @@ class CloudGateTelemetryTests(unittest.TestCase):
             self.assertEqual((st_ok, st_leg, em.flush(timeout=5.0)), (202, 202, True))
             em.close()
         events = [body["events"][0] for _, body in ingest.received]
-        self.assertEqual(([e["status"] for e in events], len({e["event_id"] for e in events}), events[0]["tool"]["model"], events[0]["metrics"]["duration_seconds"], events[0]["dimensions"]["effort"], events[1]["dimensions"]["error_code"]), (["pass", "error", "error"], 3, "gpt-5.4", 3.5, "low", "executor_timeout"))
+        self.assertEqual(([e["status"] for e in events], len({e["event_id"] for e in events}), events[0]["tool"]["model"], events[0]["metrics"]["duration_seconds"], events[0]["dimensions"]["effort"], events[2]["dimensions"]["error_code"]), (["pass", "pass", "error", "error"], 4, "gpt-5.4", 3.5, "low", "executor_timeout"))
+        self.assertNotIn(job_retry["lease_token"], json.dumps(ingest.received))
 
 if __name__ == "__main__": unittest.main()  # noqa: E701

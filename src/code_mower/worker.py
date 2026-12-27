@@ -242,7 +242,7 @@ def _sanitize_fix_hint(raw: Any) -> str | None:
     return None if (cleaned == publication.REDACTED_TITLE or publication.REDACTED_VALUE in cleaned or publication.REDACTED_PATH in cleaned or _has_unsafe_delim(cleaned) or _SUMMARY_PROSE_RE.search(cleaned)) else cleaned
 _FINDING_ID_LANES: Mapping[str, str] = {"antigravity": "antigravity-cli"}
 _LANE_MODEL_ENV_KEYS: Mapping[str, tuple[str, ...]] = {"codex": ("CODE_MOWER_CODEX_MODEL", "CODEX_MODEL", "OPENAI_MODEL"), "claude": ("CLAUDE_AUDIT_MODEL",), "antigravity": ("CODE_MOWER_ANTIGRAVITY_MODEL", "ANTIGRAVITY_MODEL")}
-_LANE_EFFORT_ENV_KEYS: Mapping[str, tuple[str, ...]] = {"codex": ("CODE_MOWER_CODEX_EFFORT",), "claude": ("CLAUDE_AUDIT_EFFORT",), "antigravity": ("CODE_MOWER_ANTIGRAVITY_EFFORT",)}
+_LANE_EFFORT_ENV_KEYS: Mapping[str, tuple[str, ...]] = {"claude": ("CLAUDE_AUDIT_EFFORT",), "antigravity": ("CODE_MOWER_ANTIGRAVITY_EFFORT",)}
 def _count_severities(items: Sequence[Any] | None) -> dict[str, int]:
     counts = {key: 0 for key in SEVERITY_COUNT_KEYS}
     for item in items or ():
@@ -567,9 +567,11 @@ def _exec_lane_job_with_token(canonical: str, *, token: str, gh_cfg: str | None,
             from . import claude_audit_pr, codex_audit_pr
             audit_started = time.monotonic()
             if canonical == "codex":
-                res = codex_audit_pr.audit_pr(codex_audit_pr.AuditConfig(github_token=token, repo_paths={repo: repo_path}, codex_cli_path=os.environ.get("CODEX_CLI_PATH", codex_audit_pr.DEFAULT_CODEX_CLI_PATH), base_ref=base_ref_name, verified_base_sha=verified_base, policy_profile=t_profile, path_profile_rules=path_rules, blocker_severities=t_blockers, allow_docs_only_narrowing=True, disable_venv=True, dry_run=True), repo, pr_number)
-                tel_model, explicit_effort = sanitize_telemetry_model(getattr(res, "model", None)) or _resolve_lane_env(_LANE_MODEL_ENV_KEYS, sanitize_telemetry_model, "codex", os.environ), ("CODE_MOWER_CODEX_EFFORT" in os.environ)
-                tel_effort = sanitize_telemetry_effort(getattr(res, "effort", None)) or _resolve_lane_env(_LANE_EFFORT_ENV_KEYS, sanitize_telemetry_effort, "codex", os.environ)
+                codex_effort: str | None = None
+                with suppress(Exception): codex_effort = sanitize_telemetry_effort(effort_tier.resolve_trusted_effort_for_git_diff(repo_path, verified_base, head_sha, run_git, path_profile_rules=path_rules or None))  # noqa: E701
+                res = codex_audit_pr.audit_pr(codex_audit_pr.AuditConfig(github_token=token, repo_paths={repo: repo_path}, codex_cli_path=os.environ.get("CODEX_CLI_PATH", codex_audit_pr.DEFAULT_CODEX_CLI_PATH), base_ref=base_ref_name, verified_base_sha=verified_base, policy_profile=t_profile, path_profile_rules=path_rules, blocker_severities=t_blockers, allow_docs_only_narrowing=True, effort=codex_effort, disable_venv=True, dry_run=True), repo, pr_number)
+                tel_model = sanitize_telemetry_model(getattr(res, "model", None)) or _resolve_lane_env(_LANE_MODEL_ENV_KEYS, sanitize_telemetry_model, "codex", os.environ)
+                tel_effort, explicit_effort = sanitize_telemetry_effort(getattr(res, "effort", None)) or codex_effort, True
             else:
                 claude_model = os.environ.get("CLAUDE_AUDIT_MODEL", claude_audit_pr.DEFAULT_CLAUDE_MODEL)
                 explicit_effort = claude_audit_pr.CLAUDE_EFFORT_ENV_VAR in os.environ
@@ -584,7 +586,7 @@ def _exec_lane_job_with_token(canonical: str, *, token: str, gh_cfg: str | None,
             findings = [normalize_structured_finding(it, lane=canonical, roots=wt_roots) if isinstance(it, Mapping) else it for it in raw_list if not (omit_p2 and isinstance(it, Mapping) and str(it.get("severity") or "").strip().upper() == "P2")]
             if tel_effort is None and not explicit_effort:
                 with suppress(Exception): tel_effort = sanitize_telemetry_effort(effort_tier.resolve_trusted_effort_for_git_diff(repo_path, verified_base, head_sha, run_git, path_profile_rules=path_rules or None))  # noqa: E701
-            artifact = {"lane_id": canonical, "repo": res.repo, "pr_number": res.pr_number, "head_sha_start": res.head_sha_start, "head_sha_end": res.head_sha_end, "verdict": res.verdict, "findings": findings, "findings_total": len(findings), "include_structured_findings": include_findings, **_artifact_telemetry(raw_findings=raw_list, duration_s=duration_s, model=tel_model, effort=tel_effort)}
+            artifact = {"lane_id": canonical, "repo": res.repo, "pr_number": res.pr_number, "head_sha_start": res.head_sha_start, "head_sha_end": res.head_sha_end, "verdict": res.verdict, "findings": findings, "findings_total": len(findings), "include_structured_findings": include_findings, **_artifact_telemetry(raw_findings=findings, duration_s=duration_s, model=tel_model, effort=tel_effort)}
         else:
             from . import antigravity_cli_audit_pr as agy, threat_model as cm_threat_model
             changed = [p for p in pr_worktree.run_git_text(repo_path, ["diff", "--no-renames", "--name-only", "-z", f"{verified_base}...HEAD"]).split("\0") if p]
@@ -602,7 +604,7 @@ def _exec_lane_job_with_token(canonical: str, *, token: str, gh_cfg: str | None,
             findings = [normalize_structured_finding(it, lane=_FINDING_ID_LANES["antigravity"], roots=wt_roots) if isinstance(it, Mapping) else it for it in raw_list if not (omit_p2 and isinstance(it, Mapping) and str(it.get("severity") or "").strip().upper() == "P2")]
             tel_model = sanitize_telemetry_model(payload.get("model")) or _resolve_lane_env(_LANE_MODEL_ENV_KEYS, sanitize_telemetry_model, "antigravity", os.environ) or sanitize_telemetry_model(agy.DEFAULT_ANTIGRAVITY_MODEL)
             tel_effort = sanitize_telemetry_effort(payload.get("effort")) or sanitize_telemetry_effort(agy_effort) or _resolve_lane_env(_LANE_EFFORT_ENV_KEYS, sanitize_telemetry_effort, "antigravity", os.environ)
-            artifact = {"lane_id": "antigravity", "repo": repo, "pr_number": pr_number, "head_sha_start": str(payload.get("head_sha") or ""), "head_sha_end": str(payload.get("head_sha_end") or payload.get("head_sha") or ""), "verdict": verdict_upper, "findings": findings, "findings_total": len(findings), "include_structured_findings": include_findings, "diff_truncated": diag.get("diff_truncated") is not False, "returncode": payload.get("returncode"), **_artifact_telemetry(raw_findings=raw_list, duration_s=duration_s, model=tel_model, effort=tel_effort)}
+            artifact = {"lane_id": "antigravity", "repo": repo, "pr_number": pr_number, "head_sha_start": str(payload.get("head_sha") or ""), "head_sha_end": str(payload.get("head_sha_end") or payload.get("head_sha") or ""), "verdict": verdict_upper, "findings": findings, "findings_total": len(findings), "include_structured_findings": include_findings, "diff_truncated": diag.get("diff_truncated") is not False, "returncode": payload.get("returncode"), **_artifact_telemetry(raw_findings=findings, duration_s=duration_s, model=tel_model, effort=tel_effort)}
     verdict_out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     verdict_out.write_text(json.dumps(artifact, sort_keys=True) + "\n", encoding="utf-8")
     return 0
