@@ -14,6 +14,7 @@ import shlex
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, replace
 from typing import Any, Iterable, Mapping, Sequence
@@ -44,6 +45,12 @@ _SAFE_WAIVE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 _UNSAFE_MARKER_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 _REMOTE_REPO_RE = re.compile(r"^(?:https?://(?:[^/@\s]+@)?github\.com/|ssh://git@github\.com/|git@github\.com:)(?P<slug>[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*?)(?:\.git)?/?$")
+_PROTECTED_PATH_TARGETS = frozenset({"protected_path", "protected-path", "protected_paths", "protected-paths"})
+_PR_SIZE_TARGETS = frozenset({"pr_size", "pr-size", "pr_size_exceeded", "max_pr_lines", "max_pr_files"})
+_TOPIC_WAIVER_TARGETS: Mapping[str, tuple[str, str]] = {
+    **{alias: ("protected_path", "D-PROT") for alias in _PROTECTED_PATH_TARGETS},
+    **{alias: ("pr_size", "D-SIZE") for alias in _PR_SIZE_TARGETS},
+}
 
 
 @dataclass(frozen=True)
@@ -708,14 +715,38 @@ def _github_request(
         return json.loads(text) if text else None
 
 
-def _post_issue_comment(repo: str, issue_number: int, body: str, *, token: str) -> str:
-    posted = _github_request(
-        "POST",
-        f"/repos/{repo}/issues/{issue_number}/comments",
-        token=token,
-        body={"body": body},
+def _post_issue_comment(repo: str, issue_number: int, body: str, *, token: str = "") -> str:
+    if token:
+        posted = _github_request(
+            "POST",
+            f"/repos/{repo}/issues/{issue_number}/comments",
+            token=token,
+            body={"body": body},
+        )
+        return str((posted or {}).get("html_url") or "")
+    proc = subprocess.run(
+        ["gh", "api", "--hostname", "github.com", "--method", "POST", f"repos/{repo}/issues/{issue_number}/comments", "--input", "-"],
+        input=json.dumps({"body": body}),
+        check=False,
+        text=True,
+        capture_output=True,
+        timeout=30,
     )
-    return str((posted or {}).get("html_url") or "")
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or f"gh api exited {proc.returncode}")
+    try:
+        posted = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"gh api returned invalid JSON: {exc}") from exc
+    if not isinstance(posted, Mapping) or not isinstance(raw_url := posted.get("html_url"), str) or not (html_url := raw_url.strip()):
+        raise RuntimeError("gh api response omitted comment html_url")
+    try:
+        parsed_url = urllib.parse.urlsplit(html_url)
+    except ValueError as exc:
+        raise RuntimeError(f"gh api returned malformed comment html_url: {exc}") from exc
+    if parsed_url.scheme != "https" or parsed_url.netloc.lower() != "github.com" or not parsed_url.path.startswith("/"):
+        raise RuntimeError(f"gh api returned non-github.com comment html_url: {html_url!r}")
+    return html_url
 
 
 def _validate_head_sha(raw: str) -> str:
@@ -768,7 +799,7 @@ def _fetch_pr_head_sha(repo: str, pr_number: int, *, token: str = "") -> str:
         pr_obj = _github_request("GET", f"/repos/{repo}/pulls/{pr_number}", token=token)
         head = pr_obj.get("head") if isinstance(pr_obj, Mapping) else None
         return _validate_head_sha(str(head.get("sha") if isinstance(head, Mapping) else ""))
-    proc = subprocess.run(["gh", "api", f"repos/{repo}/pulls/{pr_number}", "--jq", ".head.sha"], check=False, text=True, capture_output=True, timeout=20)
+    proc = subprocess.run(["gh", "api", "--hostname", "github.com", f"repos/{repo}/pulls/{pr_number}", "--jq", ".head.sha"], check=False, text=True, capture_output=True, timeout=20)
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip() or f"gh api exited {proc.returncode}")
     return _validate_head_sha(proc.stdout.strip())
@@ -790,8 +821,8 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--resolves",
         default="",
         help=(
-            "Verbatim finding title covered by a scope=topic decision. "
-            "Required unless --finding-id is set."
+            "Verbatim finding title or turnkey waiver target (`protected_path` or `pr_size`, "
+            "with aliases) covered by a scope=topic decision. Required unless --finding-id is set."
         ),
     )
     parser.add_argument(
@@ -819,7 +850,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--token-env",
         default="GITHUB_TOKEN",
-        help="Environment variable containing a GitHub token for --post.",
+        help="Environment variable containing a GitHub token for --post (falls back to `gh` CLI when GITHUB_TOKEN is unset).",
     )
     return parser.parse_args(argv)
 
@@ -833,7 +864,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("error: conflicting flags (--dry-run/--post or --approve-protected-path/--waive)", file=sys.stderr)
         return 1
     issue_number, token = args.pr or args.issue, os.environ.get(args.token_env, "").strip()
-    if args.post and not args.json and not token:
+    missing_custom_token = not token and args.token_env != "GITHUB_TOKEN"
+    if args.post and not args.json and missing_custom_token:
         print(f"error: {args.token_env} is required with --post", file=sys.stderr)
         return 1
     try:
@@ -844,28 +876,48 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    if args.approve_protected_path:
-        if args.finding_id or (args.scope is not None and args.scope != "topic") or (args.resolves and _compact(args.resolves).lower() != "protected_path") or args.by != "owner":
-            print("error: --approve-protected-path requires scope=topic, resolves=protected_path, by=owner, and no --finding-id", file=sys.stderr)
+    raw_ref, raw_resolves = _compact(args.ref), _compact(args.resolves)
+    topic_waiver = _TOPIC_WAIVER_TARGETS.get(raw_resolves.lower())
+    if args.approve_protected_path or (not args.waive and not _compact(args.id) and topic_waiver is not None):
+        if _FULL_SHA_RE.fullmatch(raw_ref.lower()):
+            if head_sha and head_sha != raw_ref.lower():
+                print("error: --head-sha and --ref must match when both are 40-character SHAs", file=sys.stderr)
+                return 1
+            head_sha = raw_ref.lower()
+        if args.approve_protected_path:
+            canonical_target, id_prefix, label = "protected_path", "D-PROT", "--approve-protected-path"
+            bad_resolves = bool(raw_resolves and raw_resolves.lower() not in _PROTECTED_PATH_TARGETS)
+        else:
+            assert topic_waiver is not None
+            canonical_target, id_prefix = topic_waiver
+            label, bad_resolves = f"--resolves {canonical_target}", False
+        if bad_resolves or args.finding_id or (args.scope is not None and args.scope != "topic") or args.by != "owner":
+            print(f"error: {label} requires scope=topic, resolves={canonical_target}, by=owner, and no --finding-id", file=sys.stderr)
             return 1
         if not head_sha:
+            if missing_custom_token:
+                print(f"error: {args.token_env} is required to resolve PR head SHA", file=sys.stderr)
+                return 1
             repo = repo or _detect_repo_slug()
             if not issue_number or not repo:
-                print("error: --approve-protected-path requires --head-sha <40-hex> or a resolvable --pr and --repo", file=sys.stderr)
+                print(f"error: {label} requires --head-sha <40-hex> or a resolvable --pr and --repo", file=sys.stderr)
                 return 1
             try:
                 head_sha = _fetch_pr_head_sha(repo, issue_number, token=token)
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, urllib.error.URLError) as exc:
-                print(f"error: failed to resolve PR head SHA for --approve-protected-path: {exc}", file=sys.stderr)
+                print(f"error: failed to resolve PR head SHA for {label}: {exc}", file=sys.stderr)
                 return 1
-        decision_id = _compact(args.id) or (f"D-PROT-{issue_number}-{head_sha[:7]}" if issue_number else f"D-PROT-{head_sha[:7]}")
-        scope, resolves, finding_id, by, ref = "topic", "protected_path", "", "owner", _compact(args.ref) or head_sha
+        decision_id = _compact(args.id) or (f"{id_prefix}-{issue_number}-{head_sha[:7]}" if issue_number else f"{id_prefix}-{head_sha[:7]}")
+        scope, resolves, finding_id, by, ref = "topic", canonical_target, "", "owner", raw_ref or head_sha
     elif args.waive:
         waive_id = args.waive.strip()
         if not _SAFE_WAIVE_ID_RE.fullmatch(waive_id) or (args.finding_id and _compact(args.finding_id) != waive_id) or (args.scope is not None and args.scope != "finding"):
             print("error: --waive requires a safe finding_id (no whitespace, control chars, or HTML delimiters), scope=finding, and no conflicting --finding-id", file=sys.stderr)
             return 1
         if not head_sha and (args.post or issue_number):
+            if missing_custom_token:
+                print(f"error: {args.token_env} is required to resolve PR head SHA", file=sys.stderr)
+                return 1
             repo = repo or _detect_repo_slug()
             if not issue_number or not repo:
                 print(
@@ -881,9 +933,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 1
         fid_slug = _waive_finding_slug(waive_id)
         decision_id = _compact(args.id) or (f"D-WAIVE-{issue_number}-{fid_slug}" if issue_number else f"D-WAIVE-{fid_slug}")
-        scope, resolves, finding_id, by, ref = "finding", _compact(args.resolves), waive_id, args.by, _compact(args.ref) or head_sha
+        scope, resolves, finding_id, by, ref = "finding", raw_resolves, waive_id, args.by, raw_ref or head_sha
     else:
-        decision_id, scope, resolves, finding_id, by, ref = _compact(args.id), args.scope or "finding", _compact(args.resolves), _compact(args.finding_id), args.by, _compact(args.ref) or head_sha
+        decision_id, scope, resolves, finding_id, by, ref = _compact(args.id), args.scope or "finding", raw_resolves, _compact(args.finding_id), args.by, raw_ref or head_sha
     record = DecisionRecord(id=decision_id, scope=scope, resolves=resolves, by=by, finding_id=finding_id, ref=ref, head_sha=head_sha)
     if not record.id or (not record.resolves and not record.finding_id):
         print(
@@ -910,12 +962,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not post_repo or not issue_number:
             print("error: --repo and --pr/--issue are required with --post", file=sys.stderr)
             return 1
-        if not token:
+        if missing_custom_token:
             print(f"error: {args.token_env} is required with --post", file=sys.stderr)
             return 1
         try:
             url = _post_issue_comment(post_repo, issue_number, body, token=token)
-        except (urllib.error.HTTPError, urllib.error.URLError, OSError) as exc:
+        except (urllib.error.HTTPError, urllib.error.URLError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
             print(f"error: failed to post decision comment: {exc}", file=sys.stderr)
             return 1
         print(url or "posted")

@@ -69,6 +69,7 @@ promotion requirements.
   `#1557` and `#1568`, enables `--devin` natively in policy v2 doctor checks,
   and extends `scripts/render_release.py` to active supporting docs.
 
+<!-- code-mower:historical:start -->
 ### What's New In v3.3.1
 
 - **macOS `gui/<uid>` Antigravity remote smoke probe (#1564).** Runs macOS SSH
@@ -99,6 +100,7 @@ promotion requirements.
   built-in inputs and allowlisted endpoints, extends `scripts/render_release.py`
   to sync active-doc version pins, extracts `github_app/coordination.py` and
   `fleet_web_metadata.py`, and resolves all 6 `v3.2.0` graduated P2 follow-ups.
+<!-- code-mower:historical:end -->
 
 ### Core v2.0 Platform Highlights
 
