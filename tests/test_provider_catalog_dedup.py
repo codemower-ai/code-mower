@@ -168,6 +168,7 @@ class TestProviderCatalogSnapshotDedup(unittest.TestCase):
                 {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "status": "rejected"}},
                 {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "status": "degraded"}},
                 {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "status": ""}},
+                {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "status": None}},
                 {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "status": 200}},
                 {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "partial": True}},
                 {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "partial": 1}},
@@ -219,6 +220,8 @@ class TestProviderCatalogSnapshotDedup(unittest.TestCase):
                 {**OK_UPLOAD, "response": {**valid_ingest, "reportCount": 0, "reportKinds": ["summary"]}},
                 {**OK_UPLOAD, "response": {k: v for k, v in {**valid_ingest, "reportKinds": ["summary"]}.items() if k != "reportCount"}},
                 {**OK_UPLOAD, "response": {**valid_ingest, "reportTextStored": "yes"}},
+                {**OK_UPLOAD, "response": {**valid_ingest, "reportTextStored": True}},
+                {**OK_UPLOAD, "response": {k: v for k, v in {**valid_ingest, "reportTextStored": True}.items() if k not in {"reportCount", "reportKinds"}}},
                 {**OK_UPLOAD, "response": {**valid_ingest, "errorCount": 1}},
                 {**OK_UPLOAD, "response": {**valid_ingest, "accepted": 2}},
             ):

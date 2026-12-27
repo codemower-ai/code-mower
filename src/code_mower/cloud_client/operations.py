@@ -589,6 +589,7 @@ def _valid_ingest_receipt(
     sent_event_type_counts: Mapping[str, int] | None = None,
     sent_report_count: int | None = None,
     sent_report_kinds: frozenset[str] | None = None,
+    sent_report_text_included: bool | None = None,
 ) -> bool:
     if not set(response.keys()).issubset(_INGEST_RECEIPT_KEYS) or response.get("stored") is not True:
         return False
@@ -601,7 +602,8 @@ def _valid_ingest_receipt(
         return False
     if "createdAt" in response and _parse_utc_timestamp(response["createdAt"]) is None:
         return False
-    if "reportTextStored" in response and not isinstance(response["reportTextStored"], bool):
+    rts = response.get("reportTextStored")
+    if "reportTextStored" in response and not isinstance(rts, bool):
         return False
     if "aggregateRefreshStatus" in response:
         ars = response["aggregateRefreshStatus"]
@@ -614,6 +616,13 @@ def _valid_ingest_receipt(
     if "reportKinds" in response and (rk is None or (sent_report_kinds is not None and set(rk) != sent_report_kinds)):
         return False
     if rc is not None and rk is not None and ((rc == 0) != (len(rk) == 0) or len(rk) > rc):
+        return False
+    if rts is True and (
+        sent_report_count == 0
+        or rc == 0
+        or (rk is not None and len(rk) == 0)
+        or sent_report_text_included is False
+    ):
         return False
     if "eventTypes" in response:
         et = _unique_str_list(response["eventTypes"])
@@ -637,6 +646,7 @@ def _upload_accepted(
     sent_event_type_counts: Mapping[str, int] | None = None,
     sent_report_count: int | None = None,
     sent_report_kinds: frozenset[str] | None = None,
+    sent_report_text_included: bool | None = None,
 ) -> bool:
     """Return True only when an ingest response strictly proves all sent events were persisted.
 
@@ -666,10 +676,11 @@ def _upload_accepted(
             sent_event_type_counts=sent_event_type_counts,
             sent_report_count=sent_report_count,
             sent_report_kinds=sent_report_kinds,
+            sent_report_text_included=sent_report_text_included,
         )
     if not keys.issubset(_LEGACY_ALLOWED_KEYS):
         return False
-    if "status" in response and response["status"] is not None:
+    if "status" in response:
         raw_status = response["status"]
         if not isinstance(raw_status, str) or raw_status.strip().lower() not in _OK_RESPONSE_STATUSES:
             return False
@@ -943,6 +954,11 @@ def dogfood_upload(
         if isinstance(sent_reports, list)
         else None
     )
+    sent_report_text_included = (
+        any(isinstance(r, Mapping) and bool(r.get("text")) for r in sent_reports)
+        if isinstance(sent_reports, list)
+        else None
+    )
     if (
         provider_catalog_events and expected_ids.issubset(posted_ids) and same_identity
         and not catalog_throttled and not had_explicit_collision
@@ -953,6 +969,7 @@ def dogfood_upload(
             sent_event_type_counts=sent_event_type_counts,
             sent_report_count=sent_report_count,
             sent_report_kinds=sent_report_kinds,
+            sent_report_text_included=sent_report_text_included,
         )
     ):
         _record_provider_catalog_snapshot(
