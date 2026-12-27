@@ -59,30 +59,34 @@ def _bounded_timeout(timeout: float, deadline: float | None, monotonic_fn: Calla
     return max(0.1, min(30.0, rem))
 
 
-def _gh_api_json(method: str, path: str, *, token: str = "", body: Mapping[str, Any] | None = None, paginate: bool = False, timeout: float = 30.0, deadline: float | None = None, monotonic_fn: Callable[[], float] = time.monotonic) -> Any:
+def _gh_single_request(method: str, path: str, *, token: str, body: Mapping[str, Any] | None, timeout: float) -> Any:
     if token:
         try:
-            if not paginate:
-                return decisions._github_request(method, path, token=token, body=body, timeout=_bounded_timeout(timeout, deadline, monotonic_fn))
-            items, sep = [], "&" if "?" in path else "?"
-            for page in range(1, MAX_STATUS_PAGES + 1):
-                data = decisions._github_request(method, f"{path}{sep}page={page}", token=token, body=body, timeout=_bounded_timeout(timeout, deadline, monotonic_fn))
-                if not isinstance(data, list):
-                    raise RuntimeError("GitHub API returned non-list status page")
-                items.extend(data)
-                if len(data) < 100:
-                    break
-            return items
+            return decisions._github_request(method, path, token=token, body=body, timeout=timeout)
         except urllib.error.HTTPError as exc:
             raise RuntimeError(_format_http_error(exc)) from None
-    cmd = ["gh", "api", "--hostname", "github.com", *(["--paginate", "--slurp"] if paginate else []), *(["--method", method] if method != "GET" else []), path.lstrip("/"), *(["--input", "-"] if body is not None else [])]
-    proc = subprocess.run(cmd, input=json.dumps(body) if body is not None else None, check=False, text=True, capture_output=True, timeout=_bounded_timeout(timeout, deadline, monotonic_fn))
+    cmd = ["gh", "api", "--hostname", "github.com", *(["--method", method] if method != "GET" else []), path.lstrip("/"), *(["--input", "-"] if body is not None else [])]
+    proc = subprocess.run(cmd, input=json.dumps(body) if body is not None else None, check=False, text=True, capture_output=True, timeout=timeout)
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip() or f"gh api exited {proc.returncode}")
     try:
         return json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"gh api returned invalid JSON: {exc}") from exc
+
+
+def _gh_api_json(method: str, path: str, *, token: str = "", body: Mapping[str, Any] | None = None, paginate: bool = False, timeout: float = 30.0, deadline: float | None = None, monotonic_fn: Callable[[], float] = time.monotonic) -> Any:
+    if not paginate:
+        return _gh_single_request(method, path, token=token, body=body, timeout=_bounded_timeout(timeout, deadline, monotonic_fn))
+    items, sep = [], "&" if "?" in path else "?"
+    for page in range(1, MAX_STATUS_PAGES + 1):
+        data = _gh_single_request(method, f"{path}{sep}page={page}", token=token, body=body, timeout=_bounded_timeout(timeout, deadline, monotonic_fn))
+        if not isinstance(data, list):
+            raise RuntimeError("GitHub API returned non-list status page")
+        items.extend(data)
+        if len(data) < 100:
+            break
+    return items
 
 
 def require_open_pr_at_sha(repo: str, pr_number: int, head_sha: str, *, expected_base_ref: str = "", token: str = "", timeout: float = 30.0, deadline: float | None = None, monotonic_fn: Callable[[], float] = time.monotonic) -> str:
@@ -106,10 +110,9 @@ def require_open_pr_at_sha(repo: str, pr_number: int, head_sha: str, *, expected
 
 def fetch_gate_status(repo: str, head_sha: str, *, token: str = "", timeout: float = 30.0, deadline: float | None = None, monotonic_fn: Callable[[], float] = time.monotonic) -> tuple[str, str, datetime | None, int | None]:
     trusted_bots = _trusted_gate_bots()
-    raw = _gh_api_json("GET", f"/repos/{repo}/commits/{head_sha}/statuses?per_page=100", token=token, paginate=True, timeout=timeout, deadline=deadline, monotonic_fn=monotonic_fn)
-    if not isinstance(raw, list):
+    entries = _gh_api_json("GET", f"/repos/{repo}/commits/{head_sha}/statuses?per_page=100", token=token, paginate=True, timeout=timeout, deadline=deadline, monotonic_fn=monotonic_fn)
+    if not isinstance(entries, list):
         raise RuntimeError(f"unexpected commit statuses payload for {head_sha}")
-    entries = [item for pg in raw for item in pg] if (raw and all(isinstance(pg, list) for pg in raw)) else raw
     expected_url = f"https://api.github.com/repos/{repo.lower()}/statuses/{head_sha}"
     for entry in entries:
         if not isinstance(entry, Mapping):
@@ -141,9 +144,11 @@ def wait_for_gate(repo: str, pr_number: int, head_sha: str, *, expected_base_ref
         require_open_pr_at_sha(repo, pr_number, head_sha, expected_base_ref=expected_base_ref, token=token, deadline=deadline, monotonic_fn=monotonic_cb)
         state, desc, status_at, status_id = fetch_gate_status(repo, head_sha, token=token, deadline=deadline, monotonic_fn=monotonic_cb)
         remaining = deadline - monotonic_cb()
-        fresh = (min_updated_at is None or (status_at is not None and status_at >= min_updated_at)) and (pre_post_status_id is None or (status_id is not None and status_id > pre_post_status_id))
+        fresh = (min_updated_at is None or (status_at is not None and status_at > min_updated_at)) and (pre_post_status_id is None or (status_id is not None and status_id > pre_post_status_id))
         if remaining >= 0 and state == "success" and fresh:
             require_open_pr_at_sha(repo, pr_number, head_sha, expected_base_ref=expected_base_ref, token=token, deadline=deadline, monotonic_fn=monotonic_cb)
+            if deadline - monotonic_cb() < 0:
+                raise RuntimeError(f"timed out waiting for {GATE_STATUS_CONTEXT} on {head_sha}")
             return "success"
         stale = ", stale pre-decision status" if (state == "success" and not fresh) else ""
         last_err = f"timed out waiting for {GATE_STATUS_CONTEXT} on {head_sha} (last state: {state}{stale}{f': {desc}' if desc else ''})"
@@ -154,15 +159,16 @@ def wait_for_gate(repo: str, pr_number: int, head_sha: str, *, expected_base_ref
 
 def run_post_wait(repo: str, pr_number: int, head_sha: str, body: str, *, token: str, timeout: float, interval: float) -> tuple[str, str, str]:
     target_sha = head_sha or decisions._fetch_pr_head_sha(repo, pr_number, token=token)
+    _, _, pre_status_at, pre_status_id = fetch_gate_status(repo, target_sha, token=token)
     base_ref = require_open_pr_at_sha(repo, pr_number, target_sha, token=token)
-    _, _, _, pre_status_id = fetch_gate_status(repo, target_sha, token=token)
     stage = "post decision comment"
     try:
         posted = _gh_api_json("POST", f"/repos/{repo}/issues/{pr_number}/comments", token=token, body={"body": body})
         url = decisions._validate_comment_url(posted)
         posted_at = _parse_iso_utc(posted.get("created_at") if isinstance(posted, Mapping) else None, field="comment created_at")
+        min_at = max(posted_at, pre_status_at) if pre_status_at is not None else posted_at
         stage = f"wait for {GATE_STATUS_CONTEXT} after posting {url}"
-        gate_status = wait_for_gate(repo, pr_number, target_sha, expected_base_ref=base_ref, min_updated_at=posted_at, pre_post_status_id=pre_status_id, token=token, timeout=timeout, interval=interval)
+        gate_status = wait_for_gate(repo, pr_number, target_sha, expected_base_ref=base_ref, min_updated_at=min_at, pre_post_status_id=pre_status_id, token=token, timeout=timeout, interval=interval)
     except Exception as exc:
         raise RuntimeError(f"failed to {stage}: {exc}") from exc
     return url, target_sha, gate_status
