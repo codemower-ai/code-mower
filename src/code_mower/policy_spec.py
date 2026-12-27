@@ -470,8 +470,7 @@ def export_cloud_gate_projection(spec_or_mapping: PolicySpec | Mapping[str, Any]
         projection["include_structured_findings"] = True
     if spec.steward.auto_update_branch or spec.steward.surface_ci_failures:
         projection["steward"] = spec.steward.to_dict()
-    if spec.preset == "solo" or spec.blocking_severities != cm_config.VALID_BLOCKER_SEVERITIES:
-        projection["policy_profile"] = spec.preset
+    projection["policy_profile"] = spec.preset
     return projection
 
 

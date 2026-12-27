@@ -113,8 +113,7 @@ def _policy_from_config(parsed: Mapping[str, Any]) -> RepoPolicy:
     norm_bsevs = tuple(s for s in cm_config.VALID_BLOCKER_SEVERITIES if s in cm_config.effective_blocker_severities_from_config(parsed, include_path_escalations=False))
     docs_only_sevs = cm_config.configured_docs_only_severities(parsed, blocking_severities=norm_bsevs)
     effort = cm_config.configured_audit_effort(parsed)
-    resolved_prof = policy_profiles.resolve_policy_profile(audit["policy_profile"]).name if (isinstance(audit, Mapping) and audit.get("policy_profile") is not None) else None
-    pol_prof = resolved_prof if (resolved_prof == "solo" or norm_bsevs != cm_config.VALID_BLOCKER_SEVERITIES) else None
+    pol_prof = policy_profiles.resolve_policy_profile(audit["policy_profile"]).name if (isinstance(audit, Mapping) and audit.get("policy_profile") is not None) else None
     inc_findings = cm_config.publication_settings_from_config(parsed)["include_structured_findings"]
     steward_cfg = cm_config.steward_settings_from_config(parsed)
     return RepoPolicy(None if "P2" not in bsevs else p2_cfg.p2_round_limit, p2_cfg.p2_limit_require_owner, p2_cfg.protected_paths, tuple(dict.fromkeys(a.strip().lower() for a in auth if a.strip())), tuple(dict.fromkeys(o.strip().lower() for o in owners if o.strip())), pub, isinstance(parsed.get("gate"), Mapping) and "publisher" in parsed["gate"], True, None, pr_ops_cfg, auto_approve, auto_merge=auto_merge, blocker_severities=norm_bsevs, docs_only_severities=docs_only_sevs, effort=effort, policy_profile=pol_prof, p2_followup_issue=p2_cfg.p2_followup_issue, include_structured_findings=inc_findings, steward_auto_update_branch=steward_cfg["auto_update_branch"], steward_surface_ci_failures=steward_cfg["surface_ci_failures"], **limits)
@@ -127,7 +126,7 @@ def _read_strict_json_map(raw: str, fp: str) -> dict[str, Any]:
     if not isinstance(pl := _strict_json_obj(raw), Mapping) or any(not str(k).strip() for k in pl) or len(norm := {str(k).strip().lower(): v for k, v in pl.items()}) != len(pl):
         raise ValueError("config must be a JSON object with unique non-empty repo keys")
     return norm
-POLICY_PROJECTION_VERSION: int = 4  # Bump whenever _POLICY_PROJECTION_KEYS or projection defaults change.
+POLICY_PROJECTION_VERSION: int = 5  # Bump whenever _POLICY_PROJECTION_KEYS or projection defaults change.
 _POLICY_PROJECTION_KEYS = frozenset({
     *_PR_SIZE_KEYS,
     "p2_round_limit",
@@ -275,7 +274,7 @@ def export_repo_policy_projection(config_text: str) -> dict[str, Any]:
     if policy.blocker_severities != cm_config.VALID_BLOCKER_SEVERITIES: projection["blocker_severities"] = list(policy.blocker_severities)  # noqa: E701
     if policy.docs_only_severities is not None: projection["docs_only_severities"] = list(policy.docs_only_severities)  # noqa: E701
     if policy.effort is not None: projection["effort"] = policy.effort  # noqa: E701
-    if policy.policy_profile is not None and (policy.policy_profile == "solo" or policy.blocker_severities != cm_config.VALID_BLOCKER_SEVERITIES): projection["policy_profile"] = policy.policy_profile  # noqa: E701
+    if policy.policy_profile is not None: projection["policy_profile"] = policy.policy_profile  # noqa: E701
     if policy.p2_followup_issue is not None: projection["p2_followup_issue"] = policy.p2_followup_issue  # noqa: E701
     if policy.include_structured_findings: projection["include_structured_findings"] = True  # noqa: E701
     if policy.steward_auto_update_branch or policy.steward_surface_ci_failures:
