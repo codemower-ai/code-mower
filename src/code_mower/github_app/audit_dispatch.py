@@ -20,6 +20,29 @@ from .dispatcher import _utc_iso
 AUDIT_STATUS_PREFIX = "code-mower/audit/"
 AUDIT_DISPATCH_SCHEMA, AUDIT_VERDICT_SCHEMA = "code_mower.githubAppAuditDispatch.v1", "code_mower.githubAppAuditVerdict.v1"
 ALLOWED_AUDIT_VERDICTS = frozenset({"pass", "blocked"})
+ALLOWED_AUDIT_EFFORTS = frozenset({"low", "medium", "high"})
+SEVERITY_COUNT_KEYS = ("P0", "P1", "P2", "P3")
+MAX_AUDIT_DURATION_SECONDS = 86_400.0
+_TELEMETRY_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z")
+_CLOUD_TOKEN_PREFIX_RE = re.compile(r"cmw_(?:live|test)_", re.IGNORECASE)
+def sanitize_duration_seconds(raw) -> float | None:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)): return None  # noqa: E701
+    val = float(raw)
+    return round(val, 3) if math.isfinite(val) and 0.0 <= val <= MAX_AUDIT_DURATION_SECONDS else None
+def sanitize_telemetry_model(raw) -> str | None:
+    cleaned = raw.strip() if isinstance(raw, str) else ""
+    if not cleaned or not _TELEMETRY_MODEL_RE.fullmatch(cleaned) or _CLOUD_TOKEN_PREFIX_RE.search(cleaned): return None  # noqa: E701
+    return None if any(pattern.search(cleaned) for pattern in publication.SECRET_OR_DENYLIST_PATTERNS) else cleaned
+def sanitize_telemetry_effort(raw) -> str | None:
+    return cleaned if isinstance(raw, str) and (cleaned := raw.strip().lower()) in ALLOWED_AUDIT_EFFORTS else None
+def sanitize_severity_counts(raw, *, case_insensitive: bool = False) -> dict[str, int] | None:
+    if not isinstance(raw, Mapping) or not raw: return None  # noqa: E701
+    normalized = {key: 0 for key in SEVERITY_COUNT_KEYS}
+    for key, val in raw.items():
+        norm_key = (key.upper() if case_insensitive else key) if isinstance(key, str) else ""
+        if norm_key not in normalized or type(val) is not int or not (0 <= val <= 1_000_000): return None  # noqa: E701
+        normalized[norm_key] = val
+    return normalized
 DEFAULT_LEDGER_MAX_ENTRIES, DEFAULT_LEDGER_TTL_SECONDS = 10_000, 86_400.0
 MAX_STATUS_DESCRIPTION_CHARS, MAX_LEDGER_STATE_BYTES = 140, 2 * 1024 * 1024
 MAX_FIX_HINT_CHARS, MAX_CHECK_RUN_TEXT_CHARS, MAX_CHECK_RUN_ANNOTATIONS = 200, 65_535, 50
@@ -208,6 +231,10 @@ class AuditVerdictPayload(AuditDispatchKey):
     schema: str = AUDIT_VERDICT_SCHEMA
     findings: tuple[Mapping[str, object], ...] | None = None
     findings_truncated: bool = False
+    duration_seconds: float | None = None
+    model: str | None = None
+    effort: str | None = None
+    severity_counts: Mapping[str, int] | None = None
     def __post_init__(self):
         super().__post_init__()
         _require(self.schema == AUDIT_VERDICT_SCHEMA, "schema")
@@ -223,6 +250,17 @@ class AuditVerdictPayload(AuditDispatchKey):
         _require(norm_findings is not None or not self.findings_truncated, "findings_truncated")
         _require(norm_findings is None or count is None or count >= len(norm_findings), "findings_count")
         object.__setattr__(self, "findings", norm_findings)
+        if self.duration_seconds is not None:
+            norm_dur = sanitize_duration_seconds(self.duration_seconds)
+            object.__setattr__(self, "duration_seconds", _require(norm_dur is not None, "duration_seconds", norm_dur))
+        if self.model is not None:
+            _require(isinstance(self.model, str) and self.model == self.model.strip() and sanitize_telemetry_model(self.model) == self.model, "model")
+        if self.effort is not None:
+            norm_effort = sanitize_telemetry_effort(self.effort)
+            object.__setattr__(self, "effort", _require(norm_effort is not None, "effort", norm_effort))
+        if self.severity_counts is not None:
+            norm_sev = sanitize_severity_counts(self.severity_counts)
+            object.__setattr__(self, "severity_counts", MappingProxyType(_require(norm_sev is not None, "severity_counts", norm_sev)))
         if url is not None:
             _require(isinstance(url, str) and len(url) <= 512 and re.fullmatch(r"https://[!-~]+", url) and "\\" not in url, "target_url")
             with _guard("target_url", ValueError):
@@ -236,7 +274,8 @@ class AuditVerdictPayload(AuditDispatchKey):
     def status_context(self) -> str: return AUDIT_STATUS_PREFIX + self.lane
     def __hash__(self) -> int:
         findings_key = None if self.findings is None else tuple(tuple(sorted(item.items())) for item in self.findings)
-        return hash((self.repo, self.pr_number, self.head_sha, self.lane, self.verdict, self.digest, self.summary, self.findings_count, self.target_url, self.schema, findings_key, self.findings_truncated))
+        sev_key = None if self.severity_counts is None else tuple((k, self.severity_counts[k]) for k in SEVERITY_COUNT_KEYS)
+        return hash((self.repo, self.pr_number, self.head_sha, self.lane, self.verdict, self.digest, self.summary, self.findings_count, self.target_url, self.schema, findings_key, self.findings_truncated, self.duration_seconds, self.model, self.effort, sev_key))
     def to_commit_status_payload(self) -> dict:
         description = f"{self.verdict} {self.digest[:12]} - {self.summary}"
         return {"context": self.status_context, "state": "success" if self.verdict == "pass" else "failure",

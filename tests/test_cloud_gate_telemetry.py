@@ -1,0 +1,162 @@
+"""Tests for Cloud Gate metadata-only reviewer_run telemetry emission and worker forwarding."""
+from __future__ import annotations
+
+import json, logging, os, sys, tempfile, threading, time, unittest  # noqa: E401
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "src") not in sys.path: sys.path.insert(0, str(ROOT / "src"))  # noqa: E701
+
+from code_mower import claude_audit_pr, worker  # noqa: E402
+from code_mower.cloud_client.bundle import validate_metadata_payload  # noqa: E402
+from code_mower.cloud_client.events import EVENT_SCHEMA, validate_cloud_event  # noqa: E402
+from code_mower.cloud_client.upload import UPLOAD_SCHEMA  # noqa: E402
+from code_mower.github_app import audit_dispatch, cloud_telemetry, worker_api  # noqa: E402
+from code_mower.github_app.audit_dispatch import AuditDispatchError, AuditDispatchKey, AuditVerdictPayload  # noqa: E402
+from code_mower.github_app.state_store import GateStateStore  # noqa: E402
+from code_mower.github_app.webhook import compute_webhook_signature  # noqa: E402
+from tests.test_github_app_worker_api import _make_reconciler  # noqa: E402
+from tests.test_worker_daemon import _MockControlPlane, _create_remote_bare_repo, _git  # noqa: E402
+
+REPO, SHA, DIGEST = "Acme/Widget", "a" * 40, "b" * 64
+CLOUD_CRED, WORKER_CRED = "cmw_test_synthetic_telemetry_cred_999", "worker-test-hmac-val"
+
+class _MockIngestServer:
+    def __init__(self, *, status: int = 200, delay: float = 0.0, location: str | None = None) -> None:
+        self.status, self.delay, self.location, self.received, self._lock = status, delay, location, [], threading.Lock()
+        parent = self
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None: return  # noqa: A002, E704
+            def do_POST(self) -> None:  # noqa: N802
+                raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                if parent.delay > 0: time.sleep(parent.delay)  # noqa: E701
+                with parent._lock: parent.received.append(({k.lower(): v for k, v in self.headers.items()}, json.loads(raw.decode("utf-8"))))  # noqa: E701
+                self.send_response(parent.status)
+                if parent.location: self.send_header("Location", parent.location)  # noqa: E701
+                out = b'{"ok":true}' if 200 <= parent.status < 300 else b'{"error":"fail"}'
+                self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(out))); self.end_headers(); self.wfile.write(out)  # noqa: E702
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url, self._thread = f"http://127.0.0.1:{self._server.server_port}/api/ingest", threading.Thread(target=self._server.serve_forever, daemon=True)
+    def __enter__(self) -> _MockIngestServer: self._thread.start(); return self  # noqa: E702, E704
+    def __exit__(self, *_exc: object) -> None: self._server.shutdown(); self._server.server_close(); self._thread.join(timeout=2.0)  # noqa: E702, E704
+
+class CloudGateTelemetryTests(unittest.TestCase):
+    def tearDown(self) -> None: cloud_telemetry.reset_default_emitter()  # noqa: E704
+
+    def test_activation_gate_and_verdict_validation(self) -> None:
+        ep, tok = cloud_telemetry.CLOUD_ENDPOINT_ENV, cloud_telemetry.CLOUD_TOKEN_ENV
+        for env in ({}, {ep: "https://codemower.com/api/ingest"}, {tok: CLOUD_CRED}, {ep: "http://codemower.com/api/ingest", tok: CLOUD_CRED}, {ep: "http://127.0.0.1:8000/api/ingest", tok: CLOUD_CRED}, {ep: "https://codemower.com/api/ingest?x=1", tok: CLOUD_CRED}, {ep: "https://u:p@codemower.com/api/ingest", tok: CLOUD_CRED}, {ep: "https://codemower.com/api/ingest", tok: "bad cred"}):
+            self.assertIsNone(cloud_telemetry.CloudGateTelemetryEmitter.from_env(env))
+        em = cloud_telemetry.CloudGateTelemetryEmitter.from_env({ep: "https://codemower.com/api/ingest", tok: CLOUD_CRED, cloud_telemetry.CLOUD_TEAM_ID_ENV: "team-42", cloud_telemetry.CLOUD_INSTALL_ID_ENV: "inst-7"})
+        assert em is not None
+        self.assertEqual((em.endpoint, em.team_id, em.install_id), ("https://codemower.com/api/ingest", "team-42", "inst-7"))
+        em.close()
+        local_em = cloud_telemetry.CloudGateTelemetryEmitter.from_env({ep: "http://127.0.0.1:9999/api/ingest", tok: CLOUD_CRED}, allow_insecure_localhost=True)
+        assert local_em is not None; local_em.close()  # noqa: E702
+        base = dict(repo=REPO, pr_number=12, head_sha=SHA, lane="codex", verdict="blocked", digest=DIGEST, summary="One defect", findings_count=3)
+        legacy = AuditVerdictPayload(**base)
+        self.assertEqual((legacy.duration_seconds, legacy.model, legacy.effort, legacy.severity_counts), (None, None, None, None))
+        enriched = AuditVerdictPayload(**base, duration_seconds=12.3456, model="gpt-5.4", effort="HIGH", severity_counts={"P0": 1, "P1": 0, "P2": 2, "P3": 0})
+        self.assertEqual((enriched.duration_seconds, enriched.model, enriched.effort, dict(enriched.severity_counts or {}), isinstance(hash(enriched), int)), (12.346, "gpt-5.4", "high", {"P0": 1, "P1": 0, "P2": 2, "P3": 0}, True))
+        with self.assertRaises(TypeError): enriched.severity_counts["P0"] = 9  # type: ignore[index]  # noqa: E701
+        for bad in (dict(duration_seconds=True), dict(duration_seconds=-1.0), dict(duration_seconds=float("nan")), dict(duration_seconds=99_999.0), dict(model="bad model"), dict(model="sk-proj-" + "a" * 24), dict(model=CLOUD_CRED), dict(effort="max"), dict(severity_counts={}), dict(severity_counts={"P4": 1}), dict(severity_counts={"P0": True})):
+            with self.assertRaises(AuditDispatchError): audit_dispatch.validate_cloud_audit_publication_payload(base | bad, trusted_lanes=("codex",), expected_repo=REPO)  # noqa: E701
+
+    def test_payload_schema_privacy_and_queue_fail_open(self) -> None:
+        verdict = AuditVerdictPayload(
+            repo=REPO, pr_number=5, head_sha=SHA, lane="claude", verdict="blocked", digest=DIGEST, summary="Blocked findings", findings_count=12,
+            findings=({"finding_id": "claude:111111111111", "severity": "P0", "file": "src/secret_file.py", "line": 9, "title": "Private finding title must never upload", "fix_hint": "Private fix hint"},),
+            findings_truncated=True, duration_seconds=4.25, model="claude-sonnet-4-6", effort="high", severity_counts={"P0": 1, "P1": 2, "P2": 9, "P3": 0},
+        )
+        with _MockIngestServer() as ingest:
+            em = cloud_telemetry.CloudGateTelemetryEmitter(ingest.url, CLOUD_CRED, team_id="team-1", install_id="inst-2", allow_insecure_localhost=True)
+            self.assertTrue(em.emit_verdict(verdict, job_id="dispatch-1", attempt=0) and em.flush(timeout=3.0))
+            self.assertFalse(em.enqueue({"events": [{"raw_diff": "secret"}]}))
+            self.assertEqual((em.stats()["sent"], em.stats()["dropped"]), (1, 1))
+            em.close()
+        headers, body = ingest.received[0]
+        self.assertEqual((headers["authorization"], body["schema"], body["upload_mode"], body["repo_slug"], body["team_id"], body["install_id"], body["reports"]), (f"Bearer {CLOUD_CRED}", UPLOAD_SCHEMA, "metadata_only", "acme/widget", "team-1", "inst-2", []))
+        validate_metadata_payload(body)
+        ev = validate_cloud_event(body["events"][0])
+        self.assertEqual((ev["schema"], ev["event_type"], ev["source"], ev["provider"], ev["status"], ev["tool"]["tool_name"], ev["tool"]["model"]), (EVENT_SCHEMA, "reviewer_run", "cloud_gate", "claude", "blocked", "claude", "claude-sonnet-4-6"))
+        self.assertRegex(ev["event_id"], r"^cloud-gate-[0-9a-f]{24}$")
+        self.assertEqual(ev["metrics"], {"finding_count": 12, "p0_count": 1, "p1_count": 2, "p2_count": 9, "p3_count": 0, "duration_seconds": 4.25})
+        self.assertEqual((ev["dimensions"]["lane_id"], ev["dimensions"]["pr_number"], ev["dimensions"]["head_sha"], ev["dimensions"]["effort"], ev["dimensions"]["verdict"], ev["dimensions"]["gate_mode"]), ("claude", 5, SHA, "high", "blocked", "cloud_app"))
+        raw_json = json.dumps(body)
+        for forbidden in ("Private finding title", "Private fix hint", "secret_file.py", CLOUD_CRED): self.assertNotIn(forbidden, raw_json)  # noqa: E701
+        for status, loc in ((500, None), (302, "https://evil.example.com/steal")):
+            with _MockIngestServer(status=status, location=loc) as bad_srv, self.assertLogs(cloud_telemetry._LOGGER, level=logging.WARNING) as logs:
+                em_bad = cloud_telemetry.CloudGateTelemetryEmitter(bad_srv.url, CLOUD_CRED, allow_insecure_localhost=True)
+                self.assertTrue(em_bad.emit_verdict(verdict, job_id="d-fail") and em_bad.flush(timeout=3.0))
+                self.assertEqual((em_bad.stats()["failed"], em_bad.stats()["sent"]), (1, 0))
+                em_bad.close(); self.assertNotIn(CLOUD_CRED, "\n".join(logs.output))  # noqa: E702
+        gate = threading.Event()
+        em_q = cloud_telemetry.CloudGateTelemetryEmitter("https://codemower.com/api/ingest", CLOUD_CRED, max_queue_size=1)
+        with mock.patch.object(em_q, "_post", side_effect=lambda _p: (gate.wait(2.0), True)[1]):
+            self.assertTrue(em_q.emit_verdict(verdict, job_id="q1")); time.sleep(0.03)  # noqa: E702
+            self.assertEqual((em_q.emit_verdict(verdict, job_id="q2"), em_q.emit_verdict(verdict, job_id="q3"), em_q.stats()["dropped"]), (True, False, 1))
+            gate.set(); self.assertTrue(em_q.flush(timeout=3.0)); em_q.close()  # noqa: E702
+
+    def test_worker_pre_truncation_severity_counts_and_400_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote, sha = _create_remote_bare_repo(root, pr_number=81)
+            seed = root / "seed"; pol = seed / ".code-mower" / "policy.yml"; pol.parent.mkdir(parents=True, exist_ok=True)  # noqa: E702
+            pol.write_text("version: 2\npreset: team\n", encoding="utf-8")
+            _git(seed, "add", ".code-mower/policy.yml"); _git(seed, "commit", "-m", "policy"); _git(seed, "push", "origin", "HEAD:refs/heads/main")  # noqa: E702
+            base_sha, mirrors = _git(seed, "rev-parse", "HEAD"), worker.BareMirrorManager(root / "mirrors", url_builder=lambda _r: remote.as_uri())
+            raw_findings = [{"severity": "P0", "title": "Auth bypass", "file": "hello.txt", "line": 1}, {"severity": "P2", "title": "Style note", "file": "hello.txt", "line": 1}]
+            fake_res = type("_R", (), {"repo": "acme/demo", "pr_number": 81, "head_sha_start": sha, "head_sha_end": sha, "verdict": "BLOCKED", "parsed": type("_P", (), {"findings": raw_findings, "blocker_severities": frozenset({"P0", "P1"})})()})()
+            pr_meta = {"base": {"ref": "main", "sha": base_sha, "repo": {"default_branch": "main"}}, "head": {"sha": sha}}
+            with mirrors.checkout("acme/demo", pr_number=81, head_sha=sha, worktree_root=root) as wt:
+                v_out = root / "v.json"
+                with mock.patch("code_mower.provider_runners.github_pr.fetch_pull_request", return_value=pr_meta), mock.patch("code_mower.provider_runners.github_pr.fetch_branch_head_sha", return_value=base_sha), mock.patch.object(claude_audit_pr, "audit_pr", return_value=fake_res), mock.patch.dict(os.environ, {"CLAUDE_AUDIT_MODEL": "claude-opus-4-6", "CLAUDE_AUDIT_EFFORT": "medium"}, clear=False):
+                    self.assertEqual(worker._exec_lane_job_with_token("claude", token="tok-1", gh_cfg=None, repo="acme/demo", pr_number=81, head_sha=sha, repo_path=wt, verdict_out=v_out), 0)
+            art = json.loads(v_out.read_text(encoding="utf-8"))
+            self.assertEqual((len(art["findings"]), art["severity_counts"], art["model"], art["effort"], art["duration_seconds"] >= 0.0), (1, {"P0": 1, "P1": 0, "P2": 1, "P3": 0}, "claude-opus-4-6", "medium", True))
+            script = f"import json, os, pathlib; pathlib.Path(os.environ['CODE_MOWER_WORKER_VERDICT_PATH']).write_text(json.dumps({{'lane_id': 'codex', 'repo': 'acme/demo', 'pr_number': 81, 'head_sha_start': {sha!r}, 'head_sha_end': {sha!r}, 'verdict': 'PASS', 'findings': []}}))"
+            job = {"lease_token": "l-tel-1", "repo": "acme/demo", "pr_number": 81, "head_sha": sha, "lane": "codex"}
+            with _MockControlPlane(cred=WORKER_CRED, jobs=[]) as cp:
+                res = worker.run_job(job, client=worker.WorkerControlPlaneClient(cp.url, WORKER_CRED, allow_insecure_localhost=True), mirror_manager=mirrors, worker_id="w-tel", worker_env={worker.WORKER_TOKEN_ENV_KEY: WORKER_CRED, "CODEX_MODEL": "gpt-5.4"}, heartbeat_interval_seconds=5.0, command_builder=lambda _l, **_kw: [sys.executable, "-P", "-c", script], source_home=root / "empty")
+                posted = [b for p, b in cp.requests if p == "/audit-verdicts"][0]
+                self.assertEqual((res.status, res.verdict, posted["model"], posted["severity_counts"], posted["duration_seconds"] >= 0.0), ("completed", "pass", "gpt-5.4", {"P0": 0, "P1": 0, "P2": 0, "P3": 0}, True))
+            # Telemetry-only 400 fallback preserves structured findings for intermediate control planes.
+            blk_script = f"import json, os, pathlib; pathlib.Path(os.environ['CODE_MOWER_WORKER_VERDICT_PATH']).write_text(json.dumps({{'lane_id': 'codex', 'repo': 'acme/demo', 'pr_number': 81, 'head_sha_start': {sha!r}, 'head_sha_end': {sha!r}, 'verdict': 'BLOCKED', 'include_structured_findings': True, 'findings': [{{'severity': 'P1', 'title': 'Defect', 'file': 'hello.txt', 'line': 1}}]}}))"
+            seen_posts: list[dict[str, Any]] = []
+            class _LegacyCP:
+                def heartbeat(self, *_a: Any, **_k: Any) -> dict[str, Any]: return {"ok": True, "cancelled": False}  # noqa: E704
+                def submit_verdict(self, payload: dict[str, Any]) -> dict[str, Any]:
+                    seen_posts.append(dict(payload))
+                    if "duration_seconds" in payload: raise worker.WorkerControlPlaneError("legacy 400", status_code=400)  # noqa: E701
+                    return {"ok": True}
+            res_fb = worker.run_job(job, client=_LegacyCP(), mirror_manager=mirrors, worker_id="w-tel", worker_env={worker.WORKER_TOKEN_ENV_KEY: WORKER_CRED, "CODEX_MODEL": "gpt-5.4"}, heartbeat_interval_seconds=5.0, command_builder=lambda _l, **_kw: [sys.executable, "-P", "-c", blk_script], source_home=root / "empty")  # type: ignore[arg-type]
+            self.assertEqual((res_fb.status, len(seen_posts), "duration_seconds" in seen_posts[0], "duration_seconds" in seen_posts[1], "findings" in seen_posts[1]), ("completed", 2, True, False, True))
+
+    def test_worker_api_non_blocking_telemetry_end_to_end(self) -> None:
+        rec = _make_reconciler(check_runs=[])
+        with GateStateStore(":memory:") as store, _MockIngestServer(delay=0.25) as ingest:
+            em = cloud_telemetry.CloudGateTelemetryEmitter(ingest.url, CLOUD_CRED, allow_insecure_localhost=True)
+            cb = worker_api.wire_state_store(rec, store, None, trusted_lanes=("codex", "claude"))
+            store.enqueue_job(AuditDispatchKey("acme/widget", 90, SHA, "codex"))
+            job_ok = store.claim_job("w1", ["codex"]); assert job_ok is not None  # noqa: E702
+            raw_ok = json.dumps({"lease_token": job_ok["lease_token"], "worker_id": "w1", "repo": "acme/widget", "pr_number": 90, "head_sha": SHA, "lane": "codex", "verdict": "pass", "digest": DIGEST, "summary": "Clean", "findings_count": 0, "duration_seconds": 3.5, "model": "gpt-5.4", "effort": "low", "severity_counts": {"P0": 0, "P1": 0, "P2": 0, "P3": 0}}).encode()
+            t0 = time.monotonic()
+            st_ok, _ = worker_api.handle_audit_verdict([compute_webhook_signature(raw_ok, WORKER_CRED)], raw_ok, reconciler=rec, audit_verdict_secret="", worker_token=WORKER_CRED, state_store=store, trusted_lanes=("codex",), audit_dispatch_ledger=None, on_audit_verdict=cb, telemetry_emitter=em)
+            self.assertLess(time.monotonic() - t0, 0.2)
+            store.enqueue_job(AuditDispatchKey("acme/widget", 91, SHA, "claude"))
+            for _ in range(2):
+                j_err = store.claim_job("w1", ["claude"]); assert j_err is not None  # noqa: E702
+                raw_err = json.dumps({"lease_token": j_err["lease_token"], "worker_id": "w1", "repo": "acme/widget", "pr_number": 91, "head_sha": SHA, "lane": "claude", "infra_error": True, "error_code": "executor_timeout"}).encode()
+                self.assertEqual(worker_api.handle_audit_verdict([compute_webhook_signature(raw_err, WORKER_CRED)], raw_err, reconciler=rec, audit_verdict_secret="", worker_token=WORKER_CRED, state_store=store, trusted_lanes=("claude",), audit_dispatch_ledger=None, on_audit_verdict=cb, telemetry_emitter=em)[0], 202)
+            broken = type("_Broken", (), {"emit_verdict": staticmethod(lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("boom")))})()
+            raw_leg = json.dumps({"repo": "acme/widget", "pr_number": 90, "head_sha": SHA, "lane": "codex", "verdict": "pass", "digest": DIGEST, "summary": "Legacy ok", "findings_count": 0}).encode()
+            st_leg, _ = worker_api.handle_audit_verdict([compute_webhook_signature(raw_leg, "leg-sec")], raw_leg, reconciler=rec, audit_verdict_secret="leg-sec", worker_token=WORKER_CRED, state_store=store, trusted_lanes=("codex",), audit_dispatch_ledger=None, on_audit_verdict=lambda _v: None, telemetry_emitter=broken)
+            self.assertEqual((st_ok, st_leg, em.flush(timeout=5.0)), (202, 202, True))
+            em.close()
+        events = [body["events"][0] for _, body in ingest.received]
+        self.assertEqual(([e["status"] for e in events], len({e["event_id"] for e in events}), events[0]["tool"]["model"], events[0]["metrics"]["duration_seconds"], events[0]["dimensions"]["effort"], events[1]["dimensions"]["error_code"]), (["pass", "error", "error"], 3, "gpt-5.4", 3.5, "low", "executor_timeout"))
+
+if __name__ == "__main__": unittest.main()  # noqa: E701
