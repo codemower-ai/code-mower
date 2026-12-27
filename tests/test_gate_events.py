@@ -70,8 +70,8 @@ class GateEventsTests(unittest.TestCase):
         self.assertEqual(gate_events.build_pr_lifecycle_event(installation_id=1001, repository_id=2002, pr_number=42, pr_state="merged", event_at="2026-12-27T05:01:00Z"), {"schema_version": "code_mower.gateEvent.v1", "event_kind": "pr_lifecycle", "installation_id": 1001, "repository_id": 2002, "pr_number": 42, "pr_state": "merged", "event_at": "2026-12-27T05:01:00Z"})
         self.assertEqual(gate_events.find_forbidden_content_key({"nested": [{"patch": "x"}]}), "nested[0].patch")
         self.assertEqual(gate_events.find_forbidden_content_key({"lane_summaries": ({"diff": "x"},)}), "lane_summaries[0].diff")
-        lanes_excl = gate_events.build_lane_summaries_from_verdicts({"codex": "pass"}, ("needs-codex-audit", "needs-claude-audit"), SHA, lambda s: s, is_excluded=lambda lane: lane == "codex")
-        self.assertEqual([(item["lane_id"], item["status"]) for item in lanes_excl], [("codex", "excluded"), ("claude", "pending")])
+        lanes_excl = gate_events.build_lane_summaries_from_verdicts({"codex": "pass", "claude": "blocked"}, ("needs-codex-audit", "needs-devin-audit", "needs-arbitrary-secret-audit"), SHA, lambda s: s, is_excluded=lambda lane: lane in {"codex", "claude"})
+        self.assertEqual([(item["lane_id"], item["status"]) for item in lanes_excl], [("claude", "blocked"), ("codex", "excluded"), ("devin", "pending")])
 
     def test_emitter_delivery_fail_open_redirects_and_queue_bound(self) -> None:
         with _MockGateEventsServer() as ok_srv:
@@ -137,12 +137,15 @@ class GateEventsTests(unittest.TestCase):
             self.assertEqual(rec_sh.reconcile_pr(REPO, 3, source="poll").status, "shadow_observed")
             with mock.patch.object(rec_sh.client, "list_check_runs", side_effect=GitHubAPIError("GET", "/check-runs", 500)):
                 self.assertEqual(rec_sh.reconcile_pr(REPO, 3, source="poll").status, "error")
+            orig_get = rec_sh.client.get_pull_request
+            with mock.patch.object(rec_sh.client, "get_pull_request", side_effect=lambda r, n, **kw: (_ for _ in ()).throw(GitHubAPIError("GET", "/pulls/4", 500)) if n == 4 else orig_get(r, n, **kw)):
+                self.assertEqual(rec_sh.reconcile_pr(REPO, 3, source="poll").status, "error")
             self.assertTrue(em_sh.flush(timeout=3.0))
             rec_sh.close()
             by_pr = {item[3]["pr_number"]: item[3] for item in srv_sh.received[:2]}
             self.assertEqual([(x["lane_id"], x["status"]) for x in by_pr[3]["lane_summaries"]], [("antigravity", "excluded"), ("codex", "pending")])
             self.assertEqual([(x["lane_id"], x["status"]) for x in by_pr[4]["lane_summaries"]], [("claude", "pending"), ("codex", "excluded")])
-            self.assertEqual((len(srv_sh.received), srv_sh.received[2][3]["gate_state"]), (3, "waiting"))
+            self.assertEqual(({(item[3]["pr_number"], item[3]["gate_state"]) for item in srv_sh.received[2:4]}, {(item[3]["pr_number"], item[3]["gate_state"]) for item in srv_sh.received[4:]}), ({(3, "waiting"), (4, "waiting")}, {(3, "needs_fix"), (4, "needs_fix")}))
         args = github_app_cli.build_parser().parse_args(["reconcile", "--once"])
         base_env = {"CODE_MOWER_GITHUB_APP_ID": "123", "CODE_MOWER_GITHUB_APP_INSTALLATION_ID": "99001", "CODE_MOWER_GITHUB_APP_PRIVATE_KEY": "unused", "CODE_MOWER_GITHUB_APP_REPO_ALLOWLIST": REPO}
         self.assertIsNone(github_app_cli._build_reconciler_from_args(args, env=base_env).gate_event_emitter)

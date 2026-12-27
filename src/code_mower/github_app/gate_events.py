@@ -10,9 +10,10 @@ from datetime import datetime
 from typing import Any
 from urllib import error as urlerror, parse as urlparse, request as urlrequest
 
-from .. import audit_publication as publication
+from .. import audit_publication as publication, vendor_families
 from ..cloud_client.bundle import UNSAFE_METADATA_VALUE_PATTERNS
 from ..cloud_client.events import utc_now
+from ..provider_registry import REFERENCE_PROVIDERS
 from .cloud_telemetry import (
     CLOUD_ENDPOINT_ENV, DEFAULT_HTTP_TIMEOUT_SECONDS, DEFAULT_MAX_QUEUE_SIZE, MAX_RESPONSE_BYTES,
     _NoRedirectHandler, _validate_endpoint,
@@ -31,6 +32,8 @@ USAGE_TELEMETRY_ALLOWED_KEYS = frozenset({"estimated_max_cents", "actual_cents",
 PR_LIFECYCLE_ALLOWED_KEYS = frozenset({"schema_version", "event_kind", "installation_id", "repository_id", "pr_number", "pr_state", "event_at"})
 GATE_EVENT_ALLOWED_KEYS = frozenset({"schema_version", "idempotency_key", "delivery_id", "trigger_event_id", "evaluation_kind", "installation_id", "repository_id", "pr_number", "head_sha", "gate_state", "enforcement_mode", "policy_version", "policy_preset", "event_at", "lane_summaries", "check_run_url", "usage_telemetry", "delivery_status", "retry_count", "last_error"})
 FORBIDDEN_CONTENT_KEYS = frozenset({"diff", "patch", "source_code", "file_contents", "raw_findings", "finding_prose", "diff_hunk", "file_patch", "source_files", "raw_diff", "pr_diff", "code_snippet"})
+_LANE_ALIASES = vendor_families.reconciler_lane_aliases(REFERENCE_PROVIDERS)
+KNOWN_AUDIT_LANE_IDS = frozenset({_LANE_ALIASES.get(t, t) for raw in REFERENCE_PROVIDERS if (t := vendor_families.normalize_vendor_token(raw))} | {v[0] for v in vendor_families.PREFLIGHT_PROVIDERS.values()} | {"cursor-bugbot", "cursor-cloud-agent"}) - {"human"}
 _SHA_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\Z")
 _NEEDS_YOU_REASONS = frozenset({"owner_hold_label", "protected_path_owner_approval_required", "test_integrity_guard_triggered", "p2_round_limit_owner_approval_required", "owner_decision_required"})
 _SCALAR_TYPES = (str, int, bool, type(None))
@@ -140,14 +143,15 @@ def sanitize_lane_summary(entry: Mapping[str, Any]) -> dict[str, Any] | None:
 def build_lane_summaries_from_verdicts(
     exact_verdicts: Mapping[str, str], labels: Sequence[str], head_sha: str,
     normalize_lane: Callable[[str], str], *, is_excluded: Callable[[str], bool] | None = None,
+    allowed_lanes: frozenset[str] = KNOWN_AUDIT_LANE_IDS,
 ) -> list[dict[str, Any]]:
     excl = is_excluded or (lambda _lane: False)
-    lanes = [{"lane_id": lane, "status": "excluded" if excl(lane) else st, "freshness": "fresh", "head_sha": head_sha} for lane, st in sorted(exact_verdicts.items())]
+    lanes = [{"lane_id": lane, "status": "excluded" if (excl(lane) and st != "blocked") else st, "freshness": "fresh", "head_sha": head_sha} for lane, st in sorted(exact_verdicts.items())]
     seen = set(exact_verdicts)
     for label in sorted(labels):
         if label.startswith("needs-") and label.endswith(("-audit", "-review")):
             stem = label[len("needs-") : -len("-audit" if label.endswith("-audit") else "-review")]
-            if (lane := normalize_lane(stem)) and lane not in seen:
+            if (lane := normalize_lane(stem)) in allowed_lanes and lane not in seen:
                 seen.add(lane)
                 lanes.append({"lane_id": lane, "status": "excluded" if excl(lane) else "pending", "freshness": "unknown" if excl(lane) else "missing", "head_sha": head_sha})
     return lanes
@@ -254,10 +258,7 @@ class GateEventEmitter:
             with self._opener.open(req, timeout=self._timeout) as resp:
                 status = getattr(resp, "status", None) or (resp.getcode() if callable(getattr(resp, "getcode", None)) else None)
                 raw = resp.read(MAX_RESPONSE_BYTES + 1)
-                if type(status) is not int or not (200 <= status < 300) or len(raw) > MAX_RESPONSE_BYTES:
-                    _LOGGER.warning("Cloud Gate event upload invalid response (HTTP %s)", status)
-                    return False
-                if not raw.strip() or not isinstance(parsed := json.loads(raw.decode("utf-8")), dict) or parsed.get("ok") is not True:
+                if type(status) is not int or not (200 <= status < 300) or len(raw) > MAX_RESPONSE_BYTES or not raw.strip() or not isinstance(parsed := json.loads(raw.decode("utf-8")), dict) or parsed.get("ok") is not True:
                     _LOGGER.warning("Cloud Gate event upload rejected (HTTP %s)", status)
                     return False
                 return True
@@ -288,12 +289,8 @@ class GateEventEmitter:
                 self._cond.wait(timeout=remaining)
             return True
     def close(self, timeout: float = 5.0) -> bool:
-        with self._cond:
-            self._closed = True
-            self._cond.notify_all()
-            thread = self._thread
+        with self._cond: self._closed = True; self._cond.notify_all(); thread = self._thread  # noqa: E701, E702
         if thread is not None: thread.join(timeout=max(0.0, float(timeout)))  # noqa: E701
         return thread is None or not thread.is_alive()
     def stats(self) -> dict[str, int]:
-        with self._cond:
-            return {"enqueued": self._enqueued, "sent": self._sent, "failed": self._failed, "dropped": self._dropped, "queued": len(self._queue), "in_flight": self._in_flight}
+        with self._cond: return {"enqueued": self._enqueued, "sent": self._sent, "failed": self._failed, "dropped": self._dropped, "queued": len(self._queue), "in_flight": self._in_flight}  # noqa: E701
