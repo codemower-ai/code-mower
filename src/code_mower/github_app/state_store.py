@@ -501,14 +501,14 @@ class GateStateStore:
             deleted = conn.execute("DELETE FROM audit_job_publications WHERE lease_token=? AND worker_id=?", (lease_token, wid)).rowcount > 0
             if abort_error_code is None: return deleted  # noqa: E701
             return conn.execute("UPDATE audit_jobs SET status='superseded', lease_token=NULL, error_code=?, updated_at=? WHERE lease_token=? AND worker_id=? AND status='leased'", (abort_error_code, self._now_ts(now), lease_token, wid)).rowcount > 0
-    def complete_job(self, lease_token: str, worker_id: str, *, verdict: str | None = None, digest: str | None = None, summary: str | None = None, findings_count: int = 0, infra_error: bool = False, error_code: str | None = None, expected_key: AuditDispatchKey | None = None, from_publishing: bool = False, now: float | None = None) -> dict[str, Any]:
+    def complete_job(self, lease_token: str, worker_id: str, *, verdict: str | None = None, digest: str | None = None, summary: str | None = None, findings_count: int | None = None, infra_error: bool = False, error_code: str | None = None, expected_key: AuditDispatchKey | None = None, from_publishing: bool = False, now: float | None = None) -> dict[str, Any]:
         _req(isinstance(lease_token, str) and type(infra_error) is bool and type(from_publishing) is bool, "invalid complete_job arguments")
         _req(expected_key is None or isinstance(expected_key, AuditDispatchKey), "expected_key must be an AuditDispatchKey")
         wid = _req_str("worker_id", worker_id)
         if error_code is not None:
             _req(isinstance(error_code, str) and _ERROR_CODE_RE.fullmatch(error_code) is not None and not publication.contains_unsafe_finding_text(error_code), "invalid error_code")
         if infra_error:
-            _req(verdict is None and digest is None and summary is None and findings_count == 0, "verdict metadata not allowed on infra_error")
+            _req(verdict is None and digest is None and summary is None and findings_count in (None, 0), "verdict metadata not allowed on infra_error")
         else:
             _req(error_code is None, "error_code not allowed on non-error completion")
             _req(isinstance(verdict, str) and isinstance(digest, str) and isinstance(summary, str), "verdict, digest, and summary are required")

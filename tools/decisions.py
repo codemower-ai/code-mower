@@ -810,7 +810,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         prog="code-mower decide",
         description="Render or post a Code Mower decision marker comment.",
     )
-    parser.add_argument("--id", default="", help="Decision id, for example ADR-007 (auto-generated for shortcuts).")
+    parser.add_argument("--id", default=None, help="Decision id, for example ADR-007 (auto-generated for shortcuts).")
     parser.add_argument(
         "--scope",
         choices=sorted(VALID_DECISION_SCOPES),
@@ -876,9 +876,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
+    if args.id is not None and not _compact(args.id):
+        print("error: --id must be non-empty when provided", file=sys.stderr)
+        return 1
     raw_ref, raw_resolves = _compact(args.ref), _compact(args.resolves)
     topic_waiver = _TOPIC_WAIVER_TARGETS.get(raw_resolves.lower())
-    if args.approve_protected_path or (not args.waive and not _compact(args.id) and topic_waiver is not None):
+    if args.approve_protected_path or (not args.waive and args.id is None and topic_waiver is not None):
         if _FULL_SHA_RE.fullmatch(raw_ref.lower()):
             if head_sha and head_sha != raw_ref.lower():
                 print("error: --head-sha and --ref must match when both are 40-character SHAs", file=sys.stderr)

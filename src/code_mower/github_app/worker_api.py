@@ -516,7 +516,9 @@ def handle_audit_verdict(sig_headers: Sequence[str], raw_body: bytes, *, reconci
         except _PrePublishLookupError: return (503, {"error": "audit_verdict_handler_failed", "retryable": True}) if _release(state_store, lease_token, worker_id) else _STORE_503  # noqa: E701
         except Exception: return 503, {"error": "audit_verdict_handler_failed", "retryable": False}  # noqa: E701
         finally: _DEFER_PR_COMMENT_SYNC.pending = prev_pending  # noqa: E701
-        try: res = state_store.complete_job(lease_token, worker_id, verdict=verdict.verdict, digest=verdict.digest, summary=verdict.summary, findings_count=verdict.findings_count if verdict.findings_count is not None else len(verdict.findings or ()), expected_key=ekey, from_publishing=True)  # noqa: E701
+        trunc_slice = verdict.findings_truncated and verdict.severity_counts is None and verdict.findings is not None and (verdict.findings_count is None or verdict.findings_count <= len(verdict.findings))
+        persisted_count = None if trunc_slice else (verdict.findings_count if verdict.findings_count is not None else (len(verdict.findings) if verdict.findings is not None else None))
+        try: res = state_store.complete_job(lease_token, worker_id, verdict=verdict.verdict, digest=verdict.digest, summary=verdict.summary, findings_count=persisted_count, expected_key=ekey, from_publishing=True)  # noqa: E701
         except (GateStateStoreValidationError, ValueError): return 400, {"error": "invalid_audit_verdict"}  # noqa: E701
         except _STORE_ERRORS: return _STORE_503  # noqa: E701
         if not res["ok"]:

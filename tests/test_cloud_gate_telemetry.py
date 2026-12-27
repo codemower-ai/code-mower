@@ -36,7 +36,7 @@ class _MockIngestServer:
                 with parent._lock: parent.received.append(({k.lower(): v for k, v in self.headers.items()}, json.loads(raw.decode("utf-8")) if raw else {}))  # noqa: E701
                 self.send_response(parent.status)
                 if parent.location: self.send_header("Location", parent.location)  # noqa: E701
-                out = parent.response_body if parent.response_body is not None else (b'{"ok":true}' if 200 <= parent.status < 300 else b'{"error":"fail"}')
+                out = parent.response_body if parent.response_body is not None else (b'{"ok":true,"accepted":1}' if 200 <= parent.status < 300 else b'{"error":"fail"}')
                 self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(out))); self.end_headers(); self.wfile.write(out)  # noqa: E702
             do_GET = do_POST  # noqa: N815
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -85,6 +85,28 @@ class CloudGateTelemetryTests(unittest.TestCase):
         self.assertEqual(derived["events"][0]["metrics"], {"finding_count": 3, "p0_count": 1, "p1_count": 2, "p2_count": 0, "p3_count": 0})
         mismatch = cloud_telemetry.build_reviewer_run_upload_payload(repo=REPO, pr_number=5, head_sha=SHA, lane="claude", status="blocked", findings_count=5, severity_counts={"P0": 1, "P1": 0, "P2": 0, "P3": 0})
         self.assertEqual((mismatch["events"][0]["metrics"], mismatch["events"][0]["dimensions"]["severity_count_source"]), ({"finding_count": 5}, "unavailable"))
+        # Truncated legacy findings without authoritative findings_count/severity_counts omit finding_count instead of reporting len(findings).
+        trunc_legacy = cloud_telemetry.build_reviewer_run_upload_payload(
+            repo=REPO, pr_number=5, head_sha=SHA, lane="claude", status="blocked",
+            findings=({"finding_id": "claude:111111111111", "severity": "P1", "file": "src/a.py", "line": 1, "title": "Bug"},),
+            findings_truncated=True,
+        )
+        trunc_ev = validate_cloud_event(trunc_legacy["events"][0])
+        self.assertEqual((trunc_ev["metrics"], trunc_ev["dimensions"]["severity_count_source"], trunc_ev["dimensions"]["finding_count_source"], trunc_ev["dimensions"]["findings_truncated"]), ({}, "unavailable", "unavailable", True))
+        # Truncated findings whose findings_count only equals len(findings) without severity_counts also omit finding_count.
+        trunc_slice_len = cloud_telemetry.build_reviewer_run_upload_payload(
+            repo=REPO, pr_number=5, head_sha=SHA, lane="claude", status="blocked", findings_count=1,
+            findings=({"finding_id": "claude:111111111111", "severity": "P1", "file": "src/a.py", "line": 1, "title": "Bug"},),
+            findings_truncated=True,
+        )
+        self.assertEqual((trunc_slice_len["events"][0]["metrics"], trunc_slice_len["events"][0]["dimensions"]["finding_count_source"]), ({}, "unavailable"))
+        # Truncated findings WITH authoritative findings_count > len(findings) keep finding_count while omitting p0..p3 when severity_counts is absent.
+        trunc_counted = cloud_telemetry.build_reviewer_run_upload_payload(
+            repo=REPO, pr_number=5, head_sha=SHA, lane="claude", status="blocked", findings_count=15,
+            findings=({"finding_id": "claude:111111111111", "severity": "P1", "file": "src/a.py", "line": 1, "title": "Bug"},),
+            findings_truncated=True,
+        )
+        self.assertEqual((trunc_counted["events"][0]["metrics"], trunc_counted["events"][0]["dimensions"]["severity_count_source"], trunc_counted["events"][0]["dimensions"]["findings_truncated"]), ({"finding_count": 15}, "unavailable", True))
         headers, body = ingest.received[0]
         self.assertEqual((headers["authorization"], body["schema"], body["upload_mode"], body["repo_slug"], body["team_id"], body["install_id"], body["reports"]), (f"Bearer {CLOUD_CRED}", UPLOAD_SCHEMA, "metadata_only", "acme/widget", "team-1", "inst-2", []))
         validate_metadata_payload(body)
@@ -96,13 +118,45 @@ class CloudGateTelemetryTests(unittest.TestCase):
         raw_json = json.dumps(body)
         for forbidden in ("Private finding title", "Private fix hint", "secret_file.py", CLOUD_CRED): self.assertNotIn(forbidden, raw_json)  # noqa: E701
         with _MockIngestServer() as redir_target:
-            for status, loc, resp_body in ((500, None, None), (302, redir_target.url, None), (200, None, b'{"ok":false}'), (200, None, b"<html>bad</html>")):
+            for status, loc, resp_body in (
+                (500, None, None), (302, redir_target.url, None), (200, None, b'{"ok":false,"accepted":1}'), (200, None, b"<html>bad</html>"),
+                (200, None, b'["not-an-object"]'), (200, None, b'{}'), (200, None, b''), (200, None, b'{"ok":true}'),
+                (200, None, b'{"status":"accepted","accepted":1}'), (200, None, b'{"ok":null,"accepted":1}'), (200, None, b'{"ok":"true","accepted":1}'),
+                (200, None, b'{"ok":true,"accepted":1,"error":"bad_payload"}'), (200, None, b'{"ok":true,"accepted":1,"errors":["invalid event"]}'),
+                (200, None, b'{"ok":true,"accepted":1,"rejected":["ev-1"]}'), (200, None, b'{"ok":true,"accepted":1,"rejected":true}'),
+                (200, None, b'{"ok":true,"accepted":1,"rejected_count":1}'), (200, None, b'{"ok":true,"accepted":0}'), (200, None, b'{"ok":true,"accepted_count":0}'),
+            ):
                 with _MockIngestServer(status=status, location=loc, response_body=resp_body) as bad_srv, self.assertLogs(cloud_telemetry._LOGGER, level=logging.WARNING) as logs:
                     em_bad = cloud_telemetry.CloudGateTelemetryEmitter(bad_srv.url, CLOUD_CRED, allow_insecure_localhost=True)
                     self.assertTrue(em_bad.emit_verdict(verdict, job_id="d-fail") and em_bad.flush(timeout=3.0))
-                    self.assertEqual((em_bad.stats()["failed"], em_bad.stats()["sent"]), (1, 0))
+                    self.assertEqual((em_bad.stats()["failed"], em_bad.stats()["sent"]), (1, 0), msg=f"status={status} body={resp_body!r}")
                     em_bad.close(); self.assertNotIn(CLOUD_CRED, "\n".join(logs.output))  # noqa: E702
             self.assertEqual(redir_target.received, [])
+        # Partial batch acceptance, conflicting/malformed acknowledgements fail; valid 200/202/204 and idempotent duplicate responses succeed.
+        for bad_ack, cnt in (
+            ({"ok": True, "accepted": 1}, 2),
+            ({"ok": True, "accepted": 5}, 1),
+            ({"ok": True, "accepted": 1, "duplicates": 1}, 1),
+            ({"ok": True, "accepted": 1}, 0),
+            ({"ok": True}, 1),
+            ({"ok": True, "accepted": False}, 0),
+            ({"ok": True, "accepted": True}, 1),
+            ({"ok": True, "accepted": [1]}, 1),
+            ({"ok": True, "accepted": 1, "accepted_count": 0}, 1),
+            ({"ok": True, "accepted": 0, "duplicates": 1, "deduplicated": 0}, 1),
+            ({"ok": True, "accepted": 1, "duplicates": "bad"}, 1),
+            ({"ok": True, "accepted": 1, "duplicates": -1}, 1),
+            ({"ok": True, "accepted": 1, "rejected": {}}, 1),
+            ({"ok": True, "accepted": 1, "errors": {}}, 1),
+        ):
+            self.assertFalse(cloud_telemetry._ingest_response_accepted(bad_ack, event_count=cnt), msg=str((bad_ack, cnt)))
+        self.assertTrue(cloud_telemetry._ingest_response_accepted({"ok": True, "accepted": 0, "duplicates": 1}, event_count=1))
+        for ok_status, ok_body in ((204, b""), (200, b'{"ok":true,"accepted":1,"rejected":[],"rejected_count":0,"errors":[]}'), (202, b'{"ok":true,"stored":1}')):
+            with _MockIngestServer(status=ok_status, response_body=ok_body) as ok_srv:
+                em_ok = cloud_telemetry.CloudGateTelemetryEmitter(ok_srv.url, CLOUD_CRED, allow_insecure_localhost=True)
+                self.assertTrue(em_ok.emit_verdict(verdict, job_id="d-ok") and em_ok.flush(timeout=3.0))
+                self.assertEqual((em_ok.stats()["sent"], em_ok.stats()["failed"]), (1, 0), msg=f"status={ok_status} body={ok_body!r}")
+                em_ok.close()
         gate = threading.Event()
         em_q = cloud_telemetry.CloudGateTelemetryEmitter("https://codemower.com/api/ingest", CLOUD_CRED, max_queue_size=1)
         with mock.patch.object(em_q, "_post", side_effect=lambda _p: (gate.wait(2.0), True)[1]):
@@ -130,12 +184,35 @@ class CloudGateTelemetryTests(unittest.TestCase):
                     self.assertEqual(worker._exec_lane_job_with_token("claude", token="tok-1", gh_cfg=None, repo="acme/demo", pr_number=81, head_sha=sha, repo_path=wt, verdict_out=v_def), 0)
             art, art_def = json.loads(v_out.read_text(encoding="utf-8")), json.loads(v_def.read_text(encoding="utf-8"))
             self.assertEqual((len(art["findings"]), art["findings_total"], art["severity_counts"], sum(art["severity_counts"].values()), art["model"], art["effort"], art_def["effort"], art["duration_seconds"] >= 0.0), (1, 1, {"P0": 1, "P1": 0, "P2": 0, "P3": 0}, 1, "claude-opus-4-6", "medium", claude_audit_pr.DEFAULT_CLAUDE_EFFORT, True))
+            # Execution timing / model / effort telemetry must not alter the canonical verdict digest or Check Run dedup payload.
+            self.assertEqual(art["digest"], art_def["digest"])
+            d_a, d_b = root / "dedup-a", root / "dedup-b"
+            d_a.mkdir(); d_b.mkdir()  # noqa: E702
+            base_art = {k: v for k, v in art.items() if k not in {"digest", "duration_seconds", "model", "effort", "severity_counts"}}
+            (d_a / "verdict.json").write_text(json.dumps({**base_art, "duration_seconds": 1.111, "model": "claude-opus-4-6", "effort": "medium", "severity_counts": {"P0": 1, "P1": 0, "P2": 0, "P3": 0}}), encoding="utf-8")
+            (d_b / "verdict.json").write_text(json.dumps({**base_art, "duration_seconds": 9.876, "model": "claude-sonnet-4-6", "effort": "high"}), encoding="utf-8")
+            p_a = worker._parse_verdict_artifact(d_a, repo="acme/demo", pr_number=81, head_sha=sha, lane="claude")
+            p_b = worker._parse_verdict_artifact(d_b, repo="acme/demo", pr_number=81, head_sha=sha, lane="claude")
+            self.assertEqual((p_a.digest, p_a.digest, p_a.to_check_run_payload()), (art["digest"], p_b.digest, p_b.to_check_run_payload()))
             # Pre-truncation severity counts stay exact and match findings_count when >10 findings are truncated.
             many_dir = root / "many"; many_dir.mkdir()  # noqa: E702
             many_findings = [{"severity": "P0", "title": "Crit", "file": "hello.txt", "line": 1}, *[{"severity": "P2", "title": f"Note {i}", "file": "hello.txt", "line": i + 2} for i in range(11)]]
             (many_dir / "verdict.json").write_text(json.dumps({"lane_id": "codex", "repo": "acme/demo", "pr_number": 81, "head_sha_start": sha, "head_sha_end": sha, "verdict": "BLOCKED", "include_structured_findings": True, "findings": many_findings, "findings_total": 12, "severity_counts": {"P0": 1, "P1": 0, "P2": 11, "P3": 0}}), encoding="utf-8")
             parsed_many = worker._parse_verdict_artifact(many_dir, repo="acme/demo", pr_number=81, head_sha=sha, lane="codex")
             self.assertEqual((parsed_many.findings_count, len(parsed_many.findings or ()), parsed_many.findings_truncated, dict(parsed_many.severity_counts or {})), (12, 10, True, {"P0": 1, "P1": 0, "P2": 11, "P3": 0}))
+            # Truncated metadata-only AND structured artifacts with findings_total <= len(findings) or diff_truncated must leave findings_count and slice-sized severity_counts None.
+            tmeta_dir = root / "tmeta"; tmeta_dir.mkdir()  # noqa: E702
+            for payload_meta, expected_cnt, expected_sev in (
+                ({"lane_id": "codex", "repo": "acme/demo", "pr_number": 81, "head_sha_start": sha, "head_sha_end": sha, "verdict": "BLOCKED", "findings_truncated": True, "findings_total": 1, "findings": [many_findings[0]], "severity_counts": {"P0": 1, "P1": 0, "P2": 0, "P3": 0}}, None, None),
+                ({"lane_id": "codex", "repo": "acme/demo", "pr_number": 81, "head_sha_start": sha, "head_sha_end": sha, "verdict": "BLOCKED", "include_structured_findings": True, "findings_truncated": True, "findings_total": 1, "findings": [many_findings[0]], "severity_counts": {"P0": 1, "P1": 0, "P2": 0, "P3": 0}}, None, None),
+                ({"lane_id": "codex", "repo": "acme/demo", "pr_number": 81, "head_sha_start": sha, "head_sha_end": sha, "verdict": "BLOCKED", "include_structured_findings": True, "findings_truncated": True, "findings": many_findings}, None, None),
+                ({"lane_id": "codex", "repo": "acme/demo", "pr_number": 81, "head_sha_start": sha, "head_sha_end": sha, "verdict": "BLOCKED", "include_structured_findings": True, "diff_truncated": True, "findings_total": 1, "findings": [many_findings[0]], "severity_counts": {"P0": 1, "P1": 0, "P2": 0, "P3": 0}}, None, None),
+                ({"lane_id": "codex", "repo": "acme/demo", "pr_number": 81, "head_sha_start": sha, "head_sha_end": sha, "verdict": "BLOCKED", "diff_truncated": True, "findings_total": 1, "findings": [many_findings[0]], "severity_counts": {"P0": 1, "P1": 0, "P2": 0, "P3": 0}}, None, None),
+                ({"lane_id": "codex", "repo": "acme/demo", "pr_number": 81, "head_sha_start": sha, "head_sha_end": sha, "verdict": "BLOCKED", "include_structured_findings": True, "findings_truncated": True, "findings_total": 12, "findings": [many_findings[0]], "severity_counts": {"P0": 1, "P1": 0, "P2": 11, "P3": 0}}, 12, {"P0": 1, "P1": 0, "P2": 11, "P3": 0}),
+            ):
+                (tmeta_dir / "verdict.json").write_text(json.dumps(payload_meta), encoding="utf-8")
+                parsed_tm = worker._parse_verdict_artifact(tmeta_dir, repo="acme/demo", pr_number=81, head_sha=sha, lane="codex")
+                self.assertEqual((parsed_tm.findings_count, dict(parsed_tm.severity_counts) if parsed_tm.severity_counts is not None else None), (expected_cnt, expected_sev))
             script = f"import json, os, pathlib; pathlib.Path(os.environ['CODE_MOWER_WORKER_VERDICT_PATH']).write_text(json.dumps({{'lane_id': 'codex', 'repo': 'acme/demo', 'pr_number': 81, 'head_sha_start': {sha!r}, 'head_sha_end': {sha!r}, 'verdict': 'PASS', 'findings': []}}))"
             job = {"lease_token": "l-tel-1", "repo": "acme/demo", "pr_number": 81, "head_sha": sha, "lane": "codex"}
             with _MockControlPlane(cred=WORKER_CRED, jobs=[]) as cp:
@@ -179,12 +256,19 @@ class CloudGateTelemetryTests(unittest.TestCase):
             raw_leg = json.dumps({"repo": "acme/widget", "pr_number": 90, "head_sha": SHA, "lane": "codex", "verdict": "pass", "digest": DIGEST, "summary": "Legacy ok", "findings_count": 0}).encode()
             for _ in range(2):
                 self.assertEqual(worker_api.handle_audit_verdict([compute_webhook_signature(raw_leg, "leg-sec")], raw_leg, reconciler=rec, audit_verdict_secret="leg-sec", worker_token=WORKER_CRED, state_store=store, trusted_lanes=("codex",), audit_dispatch_ledger=None, on_audit_verdict=lambda _v: None, telemetry_emitter=em)[0], 202)
+            # Unknown findings_count on metadata-only blocked verdict stays NULL in audit_jobs (never coerced to 0).
+            store.enqueue_job(AuditDispatchKey("acme/widget", 92, SHA, "codex"))
+            j_unk = store.claim_job("w1", ["codex"]); assert j_unk is not None  # noqa: E702
+            raw_unk = json.dumps({"lease_token": j_unk["lease_token"], "worker_id": "w1", "repo": "acme/widget", "pr_number": 92, "head_sha": SHA, "lane": "codex", "verdict": "blocked", "digest": DIGEST, "summary": "Truncated metadata only"}).encode()
+            self.assertEqual(worker_api.handle_audit_verdict([compute_webhook_signature(raw_unk, WORKER_CRED)], raw_unk, reconciler=rec, audit_verdict_secret="", worker_token=WORKER_CRED, state_store=store, trusted_lanes=("codex",), audit_dispatch_ledger=None, on_audit_verdict=cb, telemetry_emitter=em)[0], 202)
+            unk_row = store._conn_or_raise().execute("SELECT status, verdict, findings_count FROM audit_jobs WHERE dispatch_id=?", (j_unk["dispatch_id"],)).fetchone()
+            self.assertEqual(tuple(unk_row), ("completed", "blocked", None))
             broken = type("_Broken", (), {"emit_verdict": staticmethod(lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("boom")))})()
             st_leg, _ = worker_api.handle_audit_verdict([compute_webhook_signature(raw_leg, "leg-sec")], raw_leg, reconciler=rec, audit_verdict_secret="leg-sec", worker_token=WORKER_CRED, state_store=store, trusted_lanes=("codex",), audit_dispatch_ledger=None, on_audit_verdict=lambda _v: None, telemetry_emitter=broken)
             self.assertEqual((st_ok, st_leg, em.flush(timeout=5.0)), (202, 202, True))
             em.close()
         events = [body["events"][0] for _, body in ingest.received]
-        self.assertEqual(([e["status"] for e in events], len({e["event_id"] for e in events[:4]}), events[4]["event_id"] == events[5]["event_id"], events[0]["tool"]["model"], events[0]["metrics"]["duration_seconds"], events[0]["dimensions"]["effort"], events[2]["dimensions"]["error_code"]), (["pass", "pass", "error", "error", "pass", "pass"], 4, True, "gpt-5.4", 3.5, "low", "executor_timeout"))
+        self.assertEqual(([e["status"] for e in events], len({e["event_id"] for e in events[:4]}), events[4]["event_id"] == events[5]["event_id"], events[0]["tool"]["model"], events[0]["metrics"]["duration_seconds"], events[0]["dimensions"]["effort"], events[2]["dimensions"]["error_code"], events[6]["metrics"], events[6]["dimensions"]["finding_count_source"]), (["pass", "pass", "error", "error", "pass", "pass", "blocked"], 4, True, "gpt-5.4", 3.5, "low", "executor_timeout", {}, "unavailable"))
         self.assertNotIn(job_retry["lease_token"], json.dumps(ingest.received))
 
 if __name__ == "__main__": unittest.main()  # noqa: E701

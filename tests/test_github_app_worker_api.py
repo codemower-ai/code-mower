@@ -162,7 +162,7 @@ class WorkerApiIntegrationTests(unittest.TestCase):
             self.assertTrue(worker_api._has_matching_check_run(rec.client, REPO, posted, "code-mower-gate"))
             self.assertFalse(worker_api._has_matching_check_run(rec.client, REPO, posted | {"output": {**posted["output"], "text": "different"}}, "code-mower-gate"))
             row = store._conn_or_raise().execute("SELECT status, verdict, findings_count FROM audit_jobs WHERE dispatch_id=?", (job["dispatch_id"],)).fetchone()
-            self.assertEqual(tuple(row), ("completed", "blocked", 1))
+            self.assertEqual(tuple(row), ("completed", "blocked", None))
 
     def test_mint_worker_clone_token_contract_and_claim_wiring(self) -> None:
         import socket

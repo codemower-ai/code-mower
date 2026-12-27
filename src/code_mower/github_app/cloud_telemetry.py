@@ -70,9 +70,20 @@ def build_reviewer_run_upload_payload(
     safe_model, safe_effort, safe_duration = sanitize_telemetry_model(model), sanitize_telemetry_effort(effort), sanitize_duration_seconds(duration_seconds)
     safe_err = error_code.strip().lower() if norm_status == "error" and isinstance(error_code, str) and _ERROR_CODE_RE.fullmatch(error_code.strip().lower()) else None
     sev, sev_source = ({"p0": 0, "p1": 0, "p2": 0, "p3": 0}, "not_applicable") if norm_status == "error" else _resolve_severity_counts(severity_counts, findings, findings_truncated)
-    eff_count = 0 if norm_status == "error" else (findings_count if findings_count is not None else (sum(sev.values()) if sev_source != "unavailable" else len(findings or ())))
-    include_sev = norm_status == "error" or sum(sev.values()) == eff_count
-    if not include_sev: sev_source = "unavailable"  # noqa: E701
+    truncated_uncounted = findings_truncated and sev_source == "unavailable" and (findings_count is None or (findings is not None and findings_count <= len(findings)))
+    if norm_status == "error":
+        eff_count: int | None = 0
+    elif truncated_uncounted:
+        eff_count = None
+    elif findings_count is not None:
+        eff_count = findings_count
+    elif sev_source != "unavailable":
+        eff_count = sum(sev.values())
+    else:
+        eff_count = None
+    include_sev = norm_status == "error" or (sev_source != "unavailable" and eff_count is not None and sum(sev.values()) == eff_count)
+    if not include_sev:
+        sev_source = "unavailable"
     safe_team, safe_install = _sanitize_optional_id(team_id), _sanitize_optional_id(install_id)
     event: dict[str, Any] = {
         "schema": EVENT_SCHEMA, "event_type": "reviewer_run",
@@ -80,10 +91,45 @@ def build_reviewer_run_upload_payload(
         "created_at": created_at or utc_now(), "repo_slug": repo_slug, "team_id": safe_team, "install_id": safe_install,
         "source": "cloud_gate", "provider": lane_id, "lens": "base", "status": norm_status,
         "tool": {"role": "reviewer", "name": lane_id, "tool_name": lane_id, "provider": lane_id, "integration": "cloud_gate", "lens": "base", "runtime_environment": "cloud_app", "source": "cloud_gate", **({"model": safe_model, "model_source": "worker_reported"} if safe_model is not None else {})},
-        "metrics": {"finding_count": eff_count, **({"p0_count": sev["p0"], "p1_count": sev["p1"], "p2_count": sev["p2"], "p3_count": sev["p3"]} if include_sev else {}), **({"duration_seconds": safe_duration} if safe_duration is not None else {})},
-        "dimensions": {"lane_id": lane_id, "pr_number": valid_pr, "head_sha": sha, "head_sha_short": sha[:12], "verdict": norm_status, "gate_mode": "cloud_app", "severity_count_source": sev_source, **({"effort": safe_effort} if safe_effort is not None else {}), **({"error_code": safe_err} if safe_err is not None else {})},
+        "metrics": {**({"finding_count": eff_count} if eff_count is not None else {}), **({"p0_count": sev["p0"], "p1_count": sev["p1"], "p2_count": sev["p2"], "p3_count": sev["p3"]} if include_sev else {}), **({"duration_seconds": safe_duration} if safe_duration is not None else {})},
+        "dimensions": {"lane_id": lane_id, "pr_number": valid_pr, "head_sha": sha, "head_sha_short": sha[:12], "verdict": norm_status, "gate_mode": "cloud_app", "severity_count_source": sev_source, **({"finding_count_source": "unavailable"} if eff_count is None else {}), **({"findings_truncated": True} if findings_truncated else {}), **({"effort": safe_effort} if safe_effort is not None else {}), **({"error_code": safe_err} if safe_err is not None else {})},
     }
     return build_event_upload_payload(events=[event], repo_slug=repo_slug, team_id=safe_team, install_id=safe_install)
+
+def _nonneg_int(val: Any) -> int | None:
+    return val if type(val) is int and val >= 0 else None
+
+def _ingest_response_accepted(parsed: Any, *, event_count: int) -> bool:
+    if not isinstance(parsed, dict) or parsed.get("ok") is not True:
+        return False
+    if "error" in parsed and parsed["error"] not in (None, ""):
+        return False
+    if "errors" in parsed and parsed["errors"] not in (None, []):
+        return False
+    for rej_key in ("rejected", "rejected_count", "failed", "failed_count", "dropped", "dropped_count"):
+        if rej_key in parsed and parsed[rej_key] not in (None, []):
+            if _nonneg_int(parsed[rej_key]) != 0:
+                return False
+    dup_vals: list[int] = []
+    for dup_key in ("duplicates", "deduplicated"):
+        if dup_key in parsed and parsed[dup_key] is not None:
+            if (n := _nonneg_int(parsed[dup_key])) is None:
+                return False
+            dup_vals.append(n)
+    if len(set(dup_vals)) > 1:
+        return False
+    dup_count = dup_vals[0] if dup_vals else 0
+    acc_vals: list[int] = []
+    for acc_key in ("accepted", "accepted_count", "stored"):
+        if acc_key in parsed and parsed[acc_key] is not None:
+            if (n := _nonneg_int(parsed[acc_key])) is None:
+                return False
+            acc_vals.append(n)
+    if len(set(acc_vals)) > 1:
+        return False
+    if event_count > 0:
+        return bool(acc_vals) and (acc_vals[0] + dup_count == event_count)
+    return (not acc_vals or acc_vals[0] == 0) and dup_count == 0
 
 class CloudGateTelemetryEmitter:
     """Bounded, non-blocking background uploader for Cloud Gate reviewer_run events."""
@@ -155,10 +201,16 @@ class CloudGateTelemetryEmitter:
                     return False
                 if raw.strip():
                     parsed = json.loads(raw.decode("utf-8"))
-                    if not isinstance(parsed, dict) or parsed.get("ok") is False or (type(parsed.get("rejected")) is int and parsed["rejected"] > 0):
+                    events_val = payload.get("events")
+                    event_count = len(events_val) if isinstance(events_val, list) else 0
+                    if not _ingest_response_accepted(parsed, event_count=event_count):
                         _LOGGER.warning("Cloud Gate telemetry upload rejected (HTTP %s)", status)
                         return False
-                return True
+                    return True
+                if status == 204:
+                    return True
+                _LOGGER.warning("Cloud Gate telemetry upload returned empty body (HTTP %s)", status)
+                return False
         except urlerror.HTTPError as exc:
             with suppress(Exception): exc.close()  # noqa: E701
             _LOGGER.warning("Cloud Gate telemetry upload failed with HTTP %s", exc.code)
