@@ -777,6 +777,97 @@ Findings:
         m_no_gh.assert_not_called()
         self.assertIn("CUSTOM_GH_TOKEN is required", err_custom.getvalue())
 
+    def _pr_obj(self, **over: object) -> dict:
+        return {"state": "open", "base": {"ref": "main"}, "head": {"sha": HEAD_SHA}, **over}
+
+    def _gate_entry(self, state: str = "success", desc: str = "Passed", *, login: str = "code-mower-gate[bot]", sha: str = HEAD_SHA, updated_at: str = "2026-12-27T07:00:05Z", status_id: int = 200) -> list[dict]:
+        return [{"id": status_id, "url": f"https://api.github.com/repos/acme/widget/statuses/{sha}", "context": "code-mower/gate", "state": state, "description": desc, "updated_at": updated_at, "creator": {"login": login}}]
+
+    def test_wait_cli_validation_fails_closed(self) -> None:
+        from code_mower import decide_wait
+
+        base = ["--repo", "acme/widget", "--approve-protected-path", "--head-sha", HEAD_SHA]
+        for argv in (
+            [*base, "--pr", "42", "--wait"], [*base, "--pr", "42", "--dry-run", "--wait"],
+            [*base, "--issue", "42", "--post", "--wait"], [*base, "--pr", "42", "--issue", "42", "--post", "--wait"], [*base, "--post", "--wait"],
+            [*base, "--pr", "42", "--post", "--wait", "--wait-timeout", "0"], [*base, "--pr", "42", "--post", "--wait", "--wait-timeout", "-5"], [*base, "--pr", "42", "--post", "--wait", "--wait-timeout", "nan"],
+            [*base, "--pr", "42", "--post", "--wait", "--wait-timeout", "inf"], [*base, "--pr", "42", "--post", "--wait", "--wait-timeout", "3601"], [*base, "--pr", "42", "--post", "--wait", "--wait-interval", "0"],
+            [*base, "--pr", "42", "--post", "--wait", "--wait-interval", "nan"], [*base, "--pr", "42", "--post", "--wait", "--wait-interval", "301"], [*base, "--pr", "42", "--post", "--wait", "--json", "--token-env", "UNSET_CUSTOM_TOK"],
+            ["--id", "D-1", "--scope", "topic", "--resolves", "protected_path", "--head-sha", HEAD_SHA, "--ref", "1" * 40, "--pr", "42", "--repo", "acme/widget", "--post", "--wait"],
+            ["--pr", "42", "--repo", "acme/widget", "--waive", "codex:1234567890abcdef1234", "--head-sha", HEAD_SHA, "--ref", "1" * 40, "--post", "--wait"],
+        ):
+            with self.subTest(argv=argv), mock.patch.dict(os.environ, {"UNSET_CUSTOM_TOK": ""}, clear=False), mock.patch.object(decisions, "_post_issue_comment") as m_post, mock.patch.object(decide_wait, "_gh_api_json") as m_api, redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                self.assertEqual((decisions.main(argv), out.getvalue(), "error:" in err.getvalue()), (1, "", True))
+                m_post.assert_not_called()
+                m_api.assert_not_called()
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}, clear=False), mock.patch.object(decisions, "_fetch_pr_head_sha") as m_no_head, mock.patch.object(decide_wait, "_gh_api_json", side_effect=[[], self._pr_obj(head={"sha": "f" * 40})]), redirect_stderr(io.StringIO()) as err_w:
+            rc_w = decisions.main(["--pr", "42", "--repo", "acme/widget", "--waive", "codex:1234567890abcdef1234", "--ref", HEAD_SHA, "--post", "--wait"])
+        self.assertEqual((rc_w, "head SHA moved" in err_w.getvalue()), (1, True))
+        m_no_head.assert_not_called()
+
+    def test_post_wait_polls_fresh_status_and_enforces_deadline(self) -> None:
+        from code_mower import decide_wait
+
+        pr_open = self._pr_obj()
+        comment_ok = {"html_url": "https://github.com/acme/widget/pull/42#issuecomment-77", "created_at": "2026-12-27T07:00:01Z"}
+        clock, sleeps = [0.0], []
+        statuses = iter([
+            self._gate_entry("failure", "Hold", updated_at="2026-12-27T07:00:00Z", status_id=100),
+            self._gate_entry("success", "Same-sec pre-comment race", updated_at="2026-12-27T07:00:01Z", status_id=101),
+            self._gate_entry("pending", "Reconciling", updated_at="2026-12-27T07:00:03Z", status_id=102),
+            self._gate_entry("success", "Gate passed", login="my-selfhosted-gate[bot]", updated_at="2026-12-27T07:00:05Z", status_id=103),
+        ])
+        def fake_gh(method: str, path: str, *, token: str, body=None, timeout=30.0):
+            return comment_ok if method == "POST" else (pr_open if "/pulls/42" in path else next(statuses))
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "ghp_secret_value", "CODE_MOWER_GITHUB_APP_SLUG": "My-SelfHosted-Gate[bot]"}, clear=False), mock.patch.object(decisions, "_github_request", side_effect=fake_gh), mock.patch.object(decide_wait.time, "monotonic", side_effect=lambda: clock[0]), mock.patch.object(decide_wait.time, "sleep", side_effect=lambda s: (sleeps.append(s), clock.__setitem__(0, clock[0] + s))), redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            rc = decisions.main(["--pr", "42", "--repo", "acme/widget", "--approve-protected-path", "--head-sha", HEAD_SHA, "--post", "--wait", "--wait-timeout", "30", "--wait-interval", "5", "--json"])
+        payload = json.loads(out.getvalue())
+        self.assertEqual((rc, err.getvalue(), sleeps, "ghp_secret_value" in out.getvalue(), payload["comment_url"], payload["gate_status"]), (0, "", [5.0, 5.0], False, comment_ok["html_url"], "success"))
+        gh_resps = [mock.Mock(returncode=0, stdout=json.dumps(x), stderr="") for x in (self._gate_entry("failure", updated_at="2026-12-27T07:00:00Z", status_id=100), pr_open, comment_ok, pr_open, self._gate_entry("success", status_id=101), pr_open)]
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "", "CODE_MOWER_GITHUB_APP_SLUG": ""}, clear=False), mock.patch.object(decisions.subprocess, "run", side_effect=gh_resps) as m_gh, redirect_stdout(io.StringIO()) as out_gh:
+            self.assertEqual((decisions.main(["--pr", "42", "--repo", "acme/widget", "--approve-protected-path", "--head-sha", HEAD_SHA, "--post", "--wait"]), f"code-mower/gate: success ({HEAD_SHA})" in out_gh.getvalue()), (0, True))
+        self.assertTrue(all("--paginate" not in c.args[0] for c in m_gh.call_args_list))
+        # Final PR re-verification overshooting deadline fails closed.
+        with mock.patch.object(decisions, "_github_request", side_effect=lambda m, p, **kw: pr_open if "/pulls/42" in p else self._gate_entry(status_id=101)), self.assertRaisesRegex(RuntimeError, "timed out"):
+            decide_wait.wait_for_gate("acme/widget", 42, HEAD_SHA, expected_base_ref="main", token="tok", timeout=5.0, monotonic_fn=iter([0.0, 0.0, 0.0, 0.0, 4.0, 4.0, 5.5]).__next__)
+        clock2, sleeps2, seen_t, fail_st = [0.0], [], [], self._gate_entry("failure", "Still blocked", status_id=100)
+        def fake_timeout_gh(method: str, path: str, *, token: str, body=None, timeout=30.0):
+            if method != "POST":
+                seen_t.append(timeout)
+            return comment_ok if method == "POST" else (pr_open if "/pulls/42" in path else fail_st)
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}, clear=False), mock.patch.object(decisions, "_github_request", side_effect=fake_timeout_gh), mock.patch.object(decide_wait.time, "monotonic", side_effect=lambda: clock2[0]), mock.patch.object(decide_wait.time, "sleep", side_effect=lambda s: (sleeps2.append(s), clock2.__setitem__(0, clock2[0] + s))), redirect_stdout(io.StringIO()) as out2, redirect_stderr(io.StringIO()) as err2:
+            rc2 = decisions.main(["--pr", "42", "--repo", "acme/widget", "--approve-protected-path", "--head-sha", HEAD_SHA, "--post", "--wait", "--wait-timeout", "7", "--wait-interval", "5"])
+        self.assertEqual((rc2, out2.getvalue(), sleeps2, seen_t, "timed out waiting for code-mower/gate" in err2.getvalue(), "failed to post decision comment" in err2.getvalue()), (1, "", [5.0, 2.0], [30.0, 30.0, 7.0, 7.0, 2.0, 2.0], True, False))
+        seen_pg: list[float] = []
+        with mock.patch.object(decisions, "_github_request", side_effect=lambda m, p, **kw: seen_pg.append(kw["timeout"]) or ([{}] * 100)), self.assertRaisesRegex(RuntimeError, "timed out"):
+            decide_wait._gh_api_json("GET", "/repos/acme/widget/commits/x/statuses?per_page=100", token="tok", paginate=True, deadline=5.0, monotonic_fn=iter([0.0, 4.5, 5.1]).__next__)
+        self.assertEqual(seen_pg, [5.0, 0.5])
+
+    def test_post_wait_aborts_fail_closed_on_moved_sha_base_publisher_or_http_error(self) -> None:
+        from code_mower import decide_wait
+
+        new_sha, pr_open = "f" * 40, self._pr_obj()
+        pre_st, pend_st = self._gate_entry("failure", updated_at="2026-12-27T07:00:00Z", status_id=100), self._gate_entry("pending", status_id=101)
+        comment_ok = {"html_url": "https://github.com/acme/widget/pull/42#issuecomment-92", "created_at": "2026-12-27T07:00:01Z"}
+        for name, responses, expected_err in (
+            ("moved_while_waiting", [pre_st, pr_open, comment_ok, pr_open, pend_st, self._pr_obj(head={"sha": new_sha})], "head SHA moved"),
+            ("base_changed", [pre_st, pr_open, comment_ok, self._pr_obj(base={"ref": "release"})], "base branch changed"),
+            ("closed_while_waiting", [pre_st, pr_open, comment_ok, self._pr_obj(state="closed")], "not open"),
+            ("missing_status_url_sha", [pre_st, pr_open, comment_ok, pr_open, [{"id": 101, "context": "code-mower/gate", "state": "success", "updated_at": "2026-12-27T07:00:05Z", "creator": {"login": "code-mower-gate[bot]"}}]], "SHA mismatch"),
+            ("untrusted_selfhosted_prefix", [pre_st, pr_open, comment_ok, pr_open, self._gate_entry(login="code-mower-gate-evil[bot]", status_id=101)], "untrusted code-mower/gate status publisher"),
+            ("untrusted_actions_bot", [pre_st, pr_open, comment_ok, pr_open, self._gate_entry(login="github-actions[bot]", status_id=101)], "untrusted code-mower/gate status publisher"),
+        ):
+            seq = iter(responses)
+            with self.subTest(scenario=name), mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok", "CODE_MOWER_GITHUB_APP_SLUG": ""}, clear=False), mock.patch.object(decide_wait, "_gh_api_json", side_effect=lambda m, p, _seq=seq, **kw: next(_seq)), mock.patch.object(decide_wait.time, "sleep"), redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                rc = decisions.main(["--pr", "42", "--repo", "acme/widget", "--approve-protected-path", "--head-sha", HEAD_SHA, "--post", "--wait"])
+            self.assertEqual((rc, out.getvalue(), expected_err in err.getvalue()), (1, "", True))
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "ghp_never_leak"}, clear=False), mock.patch.object(decisions, "_github_request", side_effect=[pre_st, pr_open, {}]), redirect_stderr(io.StringIO()) as err_unconf:
+            self.assertEqual((decisions.main(["--pr", "42", "--repo", "acme/widget", "--approve-protected-path", "--head-sha", HEAD_SHA, "--post", "--wait"]), "omitted comment html_url" in err_unconf.getvalue()), (1, True))
+        http_err = decisions.urllib.error.HTTPError("https://api.github.com/repos/acme/widget/issues/42/comments", 403, "Forbidden", None, io.BytesIO(b'{"message": "Resource not accessible"}'))
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "ghp_never_leak"}, clear=False), mock.patch.object(decisions, "_github_request", side_effect=[pre_st, pr_open, http_err]), redirect_stderr(io.StringIO()) as err_http:
+            rc = decisions.main(["--pr", "42", "--repo", "acme/widget", "--approve-protected-path", "--head-sha", HEAD_SHA, "--post", "--wait"])
+        self.assertEqual((rc, "HTTP 403: Resource not accessible" in err_http.getvalue(), "ghp_never_leak" in err_http.getvalue()), (1, True, False))
+
 
 if __name__ == "__main__":
     unittest.main()

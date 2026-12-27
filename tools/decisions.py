@@ -8,6 +8,7 @@ import base64
 import binascii
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -39,6 +40,10 @@ DEFAULT_DECISION_COMMENT_PAGE_CAP = 10
 MAX_DECISION_FIELD_CHARS = 500
 MAX_DECISION_RENDERED = 50
 FINDING_ID_DIGEST_CHARS = 20
+GATE_STATUS_CONTEXT = "code-mower/gate"
+DEFAULT_WAIT_TIMEOUT_SECONDS, MAX_WAIT_TIMEOUT_SECONDS = 180.0, 3600.0
+DEFAULT_WAIT_INTERVAL_SECONDS, MAX_WAIT_INTERVAL_SECONDS = 5.0, 300.0
+_GITHUB_API_ERRORS = (OSError, RuntimeError, ValueError, subprocess.SubprocessError, urllib.error.URLError)
 _FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEAD_SHA_LINE_RE = re.compile(r"(?im)^\s*Head\s+SHA:\s*`?([0-9a-f]{40})`?\s*$")
 _SAFE_WAIVE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
@@ -697,6 +702,7 @@ def _github_request(
     *,
     token: str,
     body: Mapping[str, Any] | None = None,
+    timeout: float = 30.0,
 ) -> Any:
     data = json.dumps(body).encode("utf-8") if body is not None else None
     request = urllib.request.Request(
@@ -710,9 +716,21 @@ def _github_request(
         },
         method=method,
     )
-    with urllib.request.urlopen(request, timeout=30) as response:
+    with urllib.request.urlopen(request, timeout=timeout) as response:
         text = response.read().decode("utf-8")
         return json.loads(text) if text else None
+
+
+def _validate_comment_url(posted: Any) -> str:
+    if not isinstance(posted, Mapping) or not isinstance(raw_url := posted.get("html_url"), str) or not (html_url := raw_url.strip()):
+        raise RuntimeError("GitHub API response omitted comment html_url")
+    try:
+        parsed_url = urllib.parse.urlsplit(html_url)
+    except ValueError as exc:
+        raise RuntimeError(f"GitHub API returned malformed comment html_url: {exc}") from exc
+    if parsed_url.scheme != "https" or parsed_url.netloc.lower() != "github.com" or not parsed_url.path.startswith("/"):
+        raise RuntimeError(f"GitHub API returned non-github.com comment html_url: {html_url!r}")
+    return html_url
 
 
 def _post_issue_comment(repo: str, issue_number: int, body: str, *, token: str = "") -> str:
@@ -723,7 +741,7 @@ def _post_issue_comment(repo: str, issue_number: int, body: str, *, token: str =
             token=token,
             body={"body": body},
         )
-        return str((posted or {}).get("html_url") or "")
+        return _validate_comment_url(posted)
     proc = subprocess.run(
         ["gh", "api", "--hostname", "github.com", "--method", "POST", f"repos/{repo}/issues/{issue_number}/comments", "--input", "-"],
         input=json.dumps({"body": body}),
@@ -738,15 +756,18 @@ def _post_issue_comment(repo: str, issue_number: int, body: str, *, token: str =
         posted = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"gh api returned invalid JSON: {exc}") from exc
-    if not isinstance(posted, Mapping) or not isinstance(raw_url := posted.get("html_url"), str) or not (html_url := raw_url.strip()):
-        raise RuntimeError("gh api response omitted comment html_url")
+    return _validate_comment_url(posted)
+
+
+def _load_decide_wait() -> Any:
     try:
-        parsed_url = urllib.parse.urlsplit(html_url)
-    except ValueError as exc:
-        raise RuntimeError(f"gh api returned malformed comment html_url: {exc}") from exc
-    if parsed_url.scheme != "https" or parsed_url.netloc.lower() != "github.com" or not parsed_url.path.startswith("/"):
-        raise RuntimeError(f"gh api returned non-github.com comment html_url: {html_url!r}")
-    return html_url
+        if __package__:
+            from . import decide_wait as mod
+        else:
+            from code_mower import decide_wait as mod
+        return mod
+    except ImportError as exc:
+        raise RuntimeError("--wait requires the installed code-mower package") from exc
 
 
 def _validate_head_sha(raw: str) -> str:
@@ -840,6 +861,9 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--note", default="", help="Optional visible context paragraph.")
     parser.add_argument("--json", action="store_true", help="Print JSON instead of Markdown.")
     parser.add_argument("--post", action="store_true", help="Post the comment to GitHub.")
+    parser.add_argument("--wait", action="store_true", help="After --post on a PR, wait for code-mower/gate success on the exact head SHA.")
+    parser.add_argument("--wait-timeout", type=float, default=DEFAULT_WAIT_TIMEOUT_SECONDS, help="Seconds to wait for code-mower/gate success (default: 180).")
+    parser.add_argument("--wait-interval", type=float, default=DEFAULT_WAIT_INTERVAL_SECONDS, help="Seconds between code-mower/gate status polls (default: 5).")
     parser.add_argument("--dry-run", action="store_true", help="Render without posting to GitHub.")
     parser.add_argument("--approve-protected-path", action="store_true", help="Shortcut: SHA-bound owner approval for protected paths.")
     parser.add_argument("--waive", default="", metavar="FINDING_ID", help="Shortcut: waive a blocking finding_id as owner.")
@@ -863,9 +887,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     if (args.dry_run and args.post) or (args.approve_protected_path and args.waive):
         print("error: conflicting flags (--dry-run/--post or --approve-protected-path/--waive)", file=sys.stderr)
         return 1
+    for flag, val, cap in (("--wait-timeout", args.wait_timeout, MAX_WAIT_TIMEOUT_SECONDS), ("--wait-interval", args.wait_interval, MAX_WAIT_INTERVAL_SECONDS)):
+        if not math.isfinite(val) or val <= 0 or val > cap:
+            print(f"error: {flag} must be a finite number in (0, {int(cap)}]", file=sys.stderr)
+            return 1
+    if args.wait and (not args.post or args.dry_run or not args.pr or args.issue):
+        print("error: --wait requires --post and --pr (and cannot be combined with --dry-run or --issue)", file=sys.stderr)
+        return 1
     issue_number, token = args.pr or args.issue, os.environ.get(args.token_env, "").strip()
     missing_custom_token = not token and args.token_env != "GITHUB_TOKEN"
-    if args.post and not args.json and missing_custom_token:
+    if args.post and missing_custom_token:
         print(f"error: {args.token_env} is required with --post", file=sys.stderr)
         return 1
     try:
@@ -880,12 +911,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("error: --id must be non-empty when provided", file=sys.stderr)
         return 1
     raw_ref, raw_resolves = _compact(args.ref), _compact(args.resolves)
+    if _FULL_SHA_RE.fullmatch(raw_ref.lower()) and head_sha and head_sha != raw_ref.lower():
+        print("error: --head-sha and --ref must match when both are 40-character SHAs", file=sys.stderr)
+        return 1
     topic_waiver = _TOPIC_WAIVER_TARGETS.get(raw_resolves.lower())
     if args.approve_protected_path or (not args.waive and args.id is None and topic_waiver is not None):
         if _FULL_SHA_RE.fullmatch(raw_ref.lower()):
-            if head_sha and head_sha != raw_ref.lower():
-                print("error: --head-sha and --ref must match when both are 40-character SHAs", file=sys.stderr)
-                return 1
             head_sha = raw_ref.lower()
         if args.approve_protected_path:
             canonical_target, id_prefix, label = "protected_path", "D-PROT", "--approve-protected-path"
@@ -917,6 +948,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not _SAFE_WAIVE_ID_RE.fullmatch(waive_id) or (args.finding_id and _compact(args.finding_id) != waive_id) or (args.scope is not None and args.scope != "finding"):
             print("error: --waive requires a safe finding_id (no whitespace, control chars, or HTML delimiters), scope=finding, and no conflicting --finding-id", file=sys.stderr)
             return 1
+        if not head_sha and _FULL_SHA_RE.fullmatch(raw_ref.lower()):
+            head_sha = raw_ref.lower()
         if not head_sha and (args.post or issue_number):
             if missing_custom_token:
                 print(f"error: {args.token_env} is required to resolve PR head SHA", file=sys.stderr)
@@ -947,33 +980,36 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 1
     body = render_decision_comment(record, note=args.note)
-    if args.json:
-        print(
-            json.dumps(
-                {
-                    "decision": record.__dict__,
-                    "marker": render_decision_marker(record),
-                    "body": body,
-                },
-                indent=2,
-                sort_keys=True,
-            )
-        )
-        return 0
+    url, wait_head_sha, gate_status = "", "", ""
     if args.post:
         post_repo = repo or _detect_repo_slug()
         if not post_repo or not issue_number:
             print("error: --repo and --pr/--issue are required with --post", file=sys.stderr)
             return 1
-        if missing_custom_token:
-            print(f"error: {args.token_env} is required with --post", file=sys.stderr)
-            return 1
         try:
-            url = _post_issue_comment(post_repo, issue_number, body, token=token)
-        except (urllib.error.HTTPError, urllib.error.URLError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
-            print(f"error: failed to post decision comment: {exc}", file=sys.stderr)
+            if args.wait:
+                pin_sha = head_sha or (raw_ref.lower() if _FULL_SHA_RE.fullmatch(raw_ref.lower()) else "")
+                url, wait_head_sha, gate_status = _load_decide_wait().run_post_wait(
+                    post_repo, args.pr, pin_sha, body, token=token, timeout=args.wait_timeout, interval=args.wait_interval,
+                )
+            else:
+                url = _post_issue_comment(post_repo, issue_number, body, token=token)
+        except _GITHUB_API_ERRORS as exc:
+            prefix = "error: " if args.wait else "error: failed to post decision comment: "
+            print(f"{prefix}{exc}", file=sys.stderr)
             return 1
+    if args.json:
+        payload: dict[str, Any] = {"decision": record.__dict__, "marker": render_decision_marker(record), "body": body}
+        if args.post:
+            payload["comment_url"] = url
+        if args.wait:
+            payload["gate_status"] = gate_status
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return 0
+    if args.post:
         print(url or "posted")
+        if args.wait:
+            print(f"{GATE_STATUS_CONTEXT}: {gate_status} ({wait_head_sha})")
         return 0
     print(body, end="")
     return 0
