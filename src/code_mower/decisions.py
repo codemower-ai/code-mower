@@ -950,6 +950,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not _SAFE_WAIVE_ID_RE.fullmatch(waive_id) or (args.finding_id and _compact(args.finding_id) != waive_id) or (args.scope is not None and args.scope != "finding"):
             print("error: --waive requires a safe finding_id (no whitespace, control chars, or HTML delimiters), scope=finding, and no conflicting --finding-id", file=sys.stderr)
             return 1
+        if not head_sha and _FULL_SHA_RE.fullmatch(raw_ref.lower()):
+            head_sha = raw_ref.lower()
         if not head_sha and (args.post or issue_number):
             if missing_custom_token:
                 print(f"error: {args.token_env} is required to resolve PR head SHA", file=sys.stderr)

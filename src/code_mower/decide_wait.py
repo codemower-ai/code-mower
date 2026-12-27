@@ -15,6 +15,7 @@ from . import decisions
 GATE_STATUS_CONTEXT = "code-mower/gate"
 DEFAULT_WAIT_TIMEOUT_SECONDS, DEFAULT_WAIT_INTERVAL_SECONDS, MAX_STATUS_PAGES = 180.0, 5.0, 10
 _TRUSTED_GATE_BOTS = frozenset({"code-mower-gate[bot]", "code-mower-cloud-gate[bot]", "code-mower-app[bot]"})
+_SELF_HOSTED_GATE_BOT_RE = re.compile(r"^code-mower-gate-[a-z0-9][a-z0-9-]{0,30}\[bot\]$")
 _BUILDER_LABEL_RE = re.compile(r"^builder:([a-z0-9][a-z0-9._-]{0,31})$")
 
 
@@ -44,14 +45,26 @@ def _format_http_error(exc: urllib.error.HTTPError) -> str:
     return f"HTTP {exc.code}: {detail}" if detail else f"HTTP {exc.code}"
 
 
-def _gh_api_json(method: str, path: str, *, token: str = "", body: Mapping[str, Any] | None = None, paginate: bool = False, timeout: float = 30.0) -> Any:
-    req_timeout = max(1.0, min(30.0, float(timeout)))
+def _bounded_timeout(timeout: float, deadline: float | None, monotonic_fn: Callable[[], float]) -> float:
+    if deadline is None:
+        return max(0.1, min(30.0, float(timeout)))
+    rem = deadline - monotonic_fn()
+    if rem <= 0:
+        raise RuntimeError("timed out before completing GitHub API request")
+    return max(0.1, min(30.0, rem))
+
+
+def _gh_api_json(
+    method: str, path: str, *, token: str = "", body: Mapping[str, Any] | None = None, paginate: bool = False,
+    timeout: float = 30.0, deadline: float | None = None, monotonic_fn: Callable[[], float] = time.monotonic,
+) -> Any:
     if token:
         try:
             if not paginate:
-                return decisions._github_request(method, path, token=token, body=body, timeout=req_timeout)
+                return decisions._github_request(method, path, token=token, body=body, timeout=_bounded_timeout(timeout, deadline, monotonic_fn))
             items, sep = [], "&" if "?" in path else "?"
             for page in range(1, MAX_STATUS_PAGES + 1):
+                req_timeout = _bounded_timeout(timeout, deadline, monotonic_fn)
                 data = decisions._github_request(method, f"{path}{sep}page={page}", token=token, body=body, timeout=req_timeout)
                 if not isinstance(data, list):
                     raise RuntimeError("GitHub API returned non-list status page")
@@ -61,6 +74,7 @@ def _gh_api_json(method: str, path: str, *, token: str = "", body: Mapping[str, 
             return items
         except urllib.error.HTTPError as exc:
             raise RuntimeError(_format_http_error(exc)) from None
+    req_timeout = _bounded_timeout(timeout, deadline, monotonic_fn)
     cmd = ["gh", "api", "--hostname", "github.com", *(["--paginate", "--slurp"] if paginate else []), *(["--method", method] if method != "GET" else []), path.lstrip("/"), *(["--input", "-"] if body is not None else [])]
     proc = subprocess.run(cmd, input=json.dumps(body) if body is not None else None, check=False, text=True, capture_output=True, timeout=req_timeout)
     if proc.returncode != 0:
@@ -73,8 +87,25 @@ def _gh_api_json(method: str, path: str, *, token: str = "", body: Mapping[str, 
 
 def _extract_pr_builder_token(raw_labels: Any, *, require_single: bool) -> str:
     if not isinstance(raw_labels, list):
+        if require_single:
+            raise RuntimeError("PR payload omitted labels list")
         return ""
-    tokens = list(dict.fromkeys(m.group(1) for item in raw_labels if isinstance(item, Mapping) and (m := _BUILDER_LABEL_RE.fullmatch(decisions._compact(item.get("name")).lower()))))
+    tokens: list[str] = []
+    for item in raw_labels:
+        if not isinstance(item, Mapping) or not isinstance(raw_name := item.get("name"), str):
+            if require_single:
+                raise RuntimeError("PR payload contained malformed label entry")
+            continue
+        stripped = raw_name.strip()
+        if not stripped.lower().startswith("builder:"):
+            continue
+        match = _BUILDER_LABEL_RE.fullmatch(stripped.lower())
+        if not match or raw_name != stripped:
+            if require_single:
+                raise RuntimeError(f"malformed builder label on PR: {raw_name!r}")
+            continue
+        if match.group(1) not in tokens:
+            tokens.append(match.group(1))
     if len(tokens) > 1:
         if require_single:
             raise RuntimeError(f"conflicting builder labels on PR: {', '.join(tokens)}")
@@ -85,8 +116,9 @@ def _extract_pr_builder_token(raw_labels: Any, *, require_single: bool) -> str:
 def require_open_pr_at_sha(
     repo: str, pr_number: int, head_sha: str, *, expected_base_ref: str = "", expected_builder_token: str | None = None,
     require_single_builder: bool = False, token: str = "", timeout: float = 30.0,
+    deadline: float | None = None, monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> tuple[bool | None, str, bool, str, str, str, datetime]:
-    payload = _gh_api_json("GET", f"/repos/{repo}/pulls/{pr_number}", token=token, timeout=timeout)
+    payload = _gh_api_json("GET", f"/repos/{repo}/pulls/{pr_number}", token=token, timeout=timeout, deadline=deadline, monotonic_fn=monotonic_fn)
     if not isinstance(payload, Mapping):
         raise RuntimeError(f"unexpected PR payload for {repo}#{pr_number}")
     head, base = payload.get("head"), payload.get("base")
@@ -110,8 +142,11 @@ def require_open_pr_at_sha(
     return mergeable, decisions._compact(payload.get("mergeable_state")).lower(), bool(payload.get("draft")), base_ref, decisions._compact(payload.get("title"), 200) or f"PR #{pr_number}", builder_token, updated_at
 
 
-def fetch_gate_status(repo: str, head_sha: str, *, token: str = "", timeout: float = 30.0) -> tuple[str, str, datetime | None]:
-    raw = _gh_api_json("GET", f"/repos/{repo}/commits/{head_sha}/statuses?per_page=100", token=token, paginate=True, timeout=timeout)
+def fetch_gate_status(
+    repo: str, head_sha: str, *, token: str = "", timeout: float = 30.0,
+    deadline: float | None = None, monotonic_fn: Callable[[], float] = time.monotonic,
+) -> tuple[str, str, datetime | None, int | None]:
+    raw = _gh_api_json("GET", f"/repos/{repo}/commits/{head_sha}/statuses?per_page=100", token=token, paginate=True, timeout=timeout, deadline=deadline, monotonic_fn=monotonic_fn)
     if not isinstance(raw, list):
         raise RuntimeError(f"unexpected commit statuses payload for {head_sha}")
     entries = [item for pg in raw for item in pg] if (raw and all(isinstance(pg, list) for pg in raw)) else raw
@@ -119,24 +154,27 @@ def fetch_gate_status(repo: str, head_sha: str, *, token: str = "", timeout: flo
     for entry in entries:
         if not isinstance(entry, Mapping):
             raise RuntimeError(f"unexpected commit status entry for {head_sha}")
-        if decisions._compact(entry.get("context")) != GATE_STATUS_CONTEXT:
+        if decisions._compact(entry.get("context")).lower() != GATE_STATUS_CONTEXT:
             continue
         if decisions._compact(entry.get("url"), 500).lower() != expected_url:
             raise RuntimeError(f"commit status payload SHA mismatch for {head_sha}")
         creator = entry.get("creator")
         login = decisions._compact(creator.get("login") if isinstance(creator, Mapping) else "").lower()
-        if login not in _TRUSTED_GATE_BOTS:
+        if login not in _TRUSTED_GATE_BOTS and not _SELF_HOSTED_GATE_BOT_RE.fullmatch(login):
             raise RuntimeError(f"untrusted {GATE_STATUS_CONTEXT} status publisher: {login or 'unknown'}")
+        status_id = entry.get("id")
+        if isinstance(status_id, bool) or not isinstance(status_id, int) or status_id <= 0:
+            raise RuntimeError(f"commit status payload omitted positive integer id for {head_sha}")
         updated_at = _parse_iso_utc(entry.get("updated_at") or entry.get("created_at"), field="status updated_at")
-        return decisions._compact(entry.get("state")).lower() or "missing", decisions._compact(entry.get("description"), 200), updated_at
+        return decisions._compact(entry.get("state")).lower() or "missing", decisions._compact(entry.get("description"), 200), updated_at, status_id
     if len(entries) >= MAX_STATUS_PAGES * 100:
         raise RuntimeError(f"commit statuses pagination limit exceeded for {head_sha}")
-    return "missing", "", None
+    return "missing", "", None, None
 
 
 def wait_for_gate(
     repo: str, pr_number: int, head_sha: str, *, expected_base_ref: str = "", expected_builder_token: str | None = None,
-    min_updated_at: datetime | None = None, require_mergeable: bool = False, token: str = "",
+    min_updated_at: datetime | None = None, pre_post_status_id: int | None = None, require_mergeable: bool = False, token: str = "",
     timeout: float = DEFAULT_WAIT_TIMEOUT_SECONDS, interval: float = DEFAULT_WAIT_INTERVAL_SECONDS,
     sleep_fn: Callable[[float], None] | None = None, monotonic_fn: Callable[[], float] | None = None,
 ) -> str:
@@ -145,17 +183,18 @@ def wait_for_gate(
     while True:
         mergeable, m_state, is_draft, _, _, _, _ = require_open_pr_at_sha(
             repo, pr_number, head_sha, expected_base_ref=expected_base_ref, expected_builder_token=expected_builder_token,
-            require_single_builder=require_mergeable, token=token, timeout=deadline - monotonic_cb(),
+            require_single_builder=require_mergeable, token=token, deadline=deadline, monotonic_fn=monotonic_cb,
         )
         if require_mergeable and (is_draft or mergeable is False or m_state == "dirty"):
             raise RuntimeError(f"PR #{pr_number} is not mergeable (draft={is_draft}, state={m_state or 'unknown'})")
-        state, desc, status_at = fetch_gate_status(repo, head_sha, token=token, timeout=deadline - monotonic_cb())
+        state, desc, status_at, status_id = fetch_gate_status(repo, head_sha, token=token, deadline=deadline, monotonic_fn=monotonic_cb)
         remaining = deadline - monotonic_cb()
-        fresh = min_updated_at is None or (status_at is not None and status_at >= min_updated_at)
-        if remaining >= 0 and state == "success" and fresh and (not require_mergeable or (mergeable is True and m_state == "clean")):
+        fresh_time = min_updated_at is None or (status_at is not None and status_at >= min_updated_at)
+        fresh_id = pre_post_status_id is None or (status_id is not None and status_id > pre_post_status_id)
+        if remaining >= 0 and state == "success" and fresh_time and fresh_id and (not require_mergeable or (mergeable is True and m_state == "clean")):
             return "success"
         if remaining <= 0:
-            stale = ", stale pre-decision status" if (state == "success" and not fresh) else ""
+            stale = ", stale pre-decision status" if (state == "success" and not (fresh_time and fresh_id)) else ""
             extra = f", mergeable_state={m_state or 'unknown'}" if require_mergeable else ""
             raise RuntimeError(f"timed out waiting for {GATE_STATUS_CONTEXT} on {head_sha} (last state: {state}{stale}{extra}{f': {desc}' if desc else ''})")
         sleep_cb(min(interval, remaining))
@@ -183,6 +222,8 @@ def run_post_wait_merge(
 ) -> tuple[str, str, str, bool, str]:
     target_sha = head_sha or decisions._fetch_pr_head_sha(repo, pr_number, token=token)
     _, _, _, base_ref, _, builder_token, pre_post_at = require_open_pr_at_sha(repo, pr_number, target_sha, require_single_builder=merge, token=token)
+    pre_state, _, pre_status_at, pre_status_id = fetch_gate_status(repo, target_sha, token=token)
+    already_green = pre_state == "success" and pre_status_at is not None and pre_status_at >= pre_post_at
     expected_builder, stage = (builder_token if merge else None), "post decision comment"
     try:
         posted = _gh_api_json("POST", f"/repos/{repo}/issues/{pr_number}/comments", token=token, body={"body": body})
@@ -191,7 +232,9 @@ def run_post_wait_merge(
         stage = f"wait for {GATE_STATUS_CONTEXT} after posting {url}"
         gate_status = wait_for_gate(
             repo, pr_number, target_sha, expected_base_ref=base_ref, expected_builder_token=expected_builder,
-            min_updated_at=max(pre_post_at, posted_at), require_mergeable=merge, token=token, timeout=timeout, interval=interval,
+            min_updated_at=pre_post_at if already_green else max(pre_post_at, posted_at),
+            pre_post_status_id=None if already_green else pre_status_id,
+            require_mergeable=merge, token=token, timeout=timeout, interval=interval,
         )
         if not merge:
             return url, target_sha, gate_status, False, ""
