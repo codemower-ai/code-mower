@@ -12,7 +12,7 @@ from typing import Any
 from code_mower.github_app import cli as github_app_cli
 from code_mower.github_app.auth import GitHubAppConfig, InstallationTokenProvider, RawHttpResponse, RepositoryAllowlist
 from code_mower.github_app.client import GitHubAppClient
-from code_mower.github_app.debounce import DEFAULT_WEBHOOK_DEBOUNCE_SECONDS, CommitShaWebhookDebouncer, resolve_webhook_debounce_seconds, validate_webhook_debounce_seconds
+from code_mower.github_app.debounce import DEFAULT_WEBHOOK_DEBOUNCE_SECONDS, MAX_DELIVERIES_PER_KEY, CommitShaWebhookDebouncer, resolve_webhook_debounce_seconds, validate_webhook_debounce_seconds
 from code_mower.github_app.dispatcher import DispatchReceipt, HttpCallbackTaskDispatcher, QueuedTaskDispatcher, ReconciliationTask, TaskDispatchError
 from code_mower.github_app.reconciler import Reconciler
 from code_mower.github_app.webhook import compute_webhook_signature
@@ -177,3 +177,192 @@ class TestCommitShaWebhookDebouncer(unittest.TestCase):
         with self.assertRaises(TaskDispatchError):
             deb_bp.submit(_task(did="bp-1"), event_name="check_run")
         self.assertEqual(resolve_webhook_debounce_seconds(github_app_cli.build_parser().parse_args(["serve", "--webhook-debounce-seconds", "7.5"]).webhook_debounce_seconds, allow_blank_default=False), 7.5)
+
+    def test_lifecycle_flushes_retry_under_backpressure_and_respect_close(self) -> None:
+        sched, forgotten, delivered, reject_remaining = _FakeScheduler(), [], [], [2]
+
+        def _dispatch(task: ReconciliationTask) -> DispatchReceipt:
+            if reject_remaining[0] > 0:
+                reject_remaining[0] -= 1
+                return DispatchReceipt(False, "queued", task.task_id)
+            delivered.append(task.delivery_id)
+            return DispatchReceipt(True, "queued", task.task_id)
+
+        deb = CommitShaWebhookDebouncer(_dispatch, debounce_seconds=5.0, forget_delivery=forgotten.append, clock=lambda: sched.now, timer_factory=sched.timer_factory)
+        deb.submit(_task(sha=SHA_A, did="lc-1"), event_name="check_run")
+        deb.submit(_task(sha=SHA_A, did="lc-2"), event_name="status")
+        self.assertTrue(deb.flush_key("octo/demo", SHA_A))
+        self.assertEqual((forgotten, delivered, deb.pending_count), ([], [], 1))
+        # Repeated lifecycle flushes while already retrying must not burn backoff retries early.
+        self.assertFalse(deb.flush_key("octo/demo", SHA_A))
+        self.assertEqual(deb.flush_repo("octo/demo"), 0)
+        self.assertEqual((forgotten, delivered, deb.pending_count), ([], [], 1))
+        # A new delivery while the lifecycle batch is retrying must not cancel or hijack its retry timer.
+        with self.assertRaises(TaskDispatchError):
+            deb.submit(_task(sha=SHA_A, did="lc-new"), event_name="check_run")
+        self.assertEqual((forgotten, delivered, deb.pending_count), (["lc-new"], [], 1))
+        forgotten.clear()
+        sched.advance(1.1)
+        self.assertEqual((forgotten, delivered, deb.pending_count), ([], ["lc-2"], 0))
+
+        # flush_repo also retries multiple keys under temporary backpressure.
+        delivered.clear()
+        reject_remaining[0] = 2
+        deb.submit(_task(sha=SHA_A, did="r-a"), event_name="check_run")
+        deb.submit(_task(sha=SHA_B, did="r-b"), event_name="status")
+        self.assertEqual(deb.flush_repo("octo/demo"), 2)
+        self.assertEqual((forgotten, delivered, deb.pending_count), ([], [], 2))
+        sched.advance(1.1)
+        self.assertEqual((forgotten, sorted(delivered), deb.pending_count), ([], ["r-a", "r-b"], 0))
+
+        # Exhausting backpressure retries after a lifecycle flush forgets every coalesced delivery.
+        reject_remaining[0] = 10
+        deb.submit(_task(sha=SHA_A, did="ex-1"), event_name="check_run")
+        deb.submit(_task(sha=SHA_A, did="ex-2"), event_name="status")
+        self.assertTrue(deb.flush_key("octo/demo", SHA_A))
+        self.assertEqual((forgotten, deb.pending_count), ([], 1))
+        sched.advance(5.0)
+        self.assertEqual((forgotten, deb.pending_count), (["ex-1", "ex-2"], 0))
+
+        # PR lifecycle event triggering flush_key under backpressure preserves the CI batch.
+        pr_sched, pr_forgotten, pr_delivered, reject_ci = _FakeScheduler(), [], [], [True]
+
+        def _dispatch_pr(task: ReconciliationTask) -> DispatchReceipt:
+            if task.pr_number is None and reject_ci[0]:
+                reject_ci[0] = False
+                return DispatchReceipt(False, "queued", task.task_id)
+            pr_delivered.append(task.delivery_id)
+            return DispatchReceipt(True, "queued", task.task_id)
+
+        deb_pr = CommitShaWebhookDebouncer(_dispatch_pr, debounce_seconds=5.0, forget_delivery=pr_forgotten.append, clock=lambda: pr_sched.now, timer_factory=pr_sched.timer_factory)
+        deb_pr.submit(_task(sha=SHA_A, did="ci-ack-1"), event_name="check_run")
+        res = deb_pr.submit(_task(pr=9, sha=SHA_A, did="pr-sync-1", act="synchronize"), event_name="pull_request")
+        self.assertEqual((res.debounced, pr_delivered, pr_forgotten, deb_pr.pending_count), (False, ["pr-sync-1"], [], 1))
+        pr_sched.advance(1.1)
+        self.assertEqual((pr_delivered, pr_forgotten, deb_pr.pending_count), (["pr-sync-1", "ci-ack-1"], [], 0))
+
+        # close(flush=True) racing with a rejected lifecycle flush must not reschedule timers.
+        started, release, close_done = threading.Event(), threading.Event(), threading.Event()
+        close_forgotten, close_sched = [], _FakeScheduler()
+
+        def _blocking_reject(task: ReconciliationTask) -> DispatchReceipt:
+            started.set()
+            release.wait(timeout=2.0)
+            return DispatchReceipt(False, "queued", task.task_id)
+
+        deb_close = CommitShaWebhookDebouncer(_blocking_reject, debounce_seconds=5.0, forget_delivery=close_forgotten.append, clock=lambda: close_sched.now, timer_factory=close_sched.timer_factory)
+        deb_close.submit(_task(sha=SHA_A, did="cl-1"), event_name="check_run")
+        t_flush = threading.Thread(target=lambda: deb_close.flush_key("octo/demo", SHA_A), daemon=True)
+        t_flush.start()
+        self.assertTrue(started.wait(timeout=2.0))
+        threading.Thread(target=lambda: (deb_close.close(flush=True, timeout=2.0), close_done.set()), daemon=True).start()
+        self.assertFalse(close_done.wait(timeout=0.05))
+        release.set()
+        self.assertTrue(close_done.wait(timeout=2.0))
+        t_flush.join(timeout=2.0)
+        self.assertEqual((deb_close.pending_count, close_forgotten), (0, ["cl-1"]))
+
+    def test_retry_reinsertion_respects_max_pending_keys_and_retry_cap(self) -> None:
+        sched, forgotten, delivered, b_submitted, b_result = _FakeScheduler(), [], [], [False], []
+
+        def _dispatch(task: ReconciliationTask) -> DispatchReceipt:
+            if task.head_sha == SHA_A and not b_submitted[0]:
+                b_submitted[0] = True
+                b_result.append(deb.submit(_task(sha=SHA_B, did="b-overflow"), event_name="check_run").debounced)
+                return DispatchReceipt(False, "queued", task.task_id)
+            delivered.append(task.delivery_id)
+            return DispatchReceipt(True, "queued", task.task_id)
+
+        deb = CommitShaWebhookDebouncer(_dispatch, debounce_seconds=5.0, max_pending_keys=1, forget_delivery=forgotten.append, clock=lambda: sched.now, timer_factory=sched.timer_factory)
+        self.assertTrue(deb.submit(_task(sha=SHA_A, did="a-1"), event_name="check_run").debounced)
+        sched.advance(5.1)
+        self.assertEqual((b_result, deb.pending_count, delivered, forgotten), ([False], 1, ["b-overflow"], []))
+        sched.advance(1.1)
+        self.assertEqual((deb.pending_count, delivered, forgotten), (0, ["b-overflow", "a-1"], []))
+
+        # Hard cap guard: _requeue_rejected_locked never exceeds max_pending_keys even if _pending is full.
+        sched_cap = _FakeScheduler()
+        deb_cap = CommitShaWebhookDebouncer(lambda t: DispatchReceipt(False, "queued", t.task_id), debounce_seconds=5.0, max_pending_keys=1, clock=lambda: sched_cap.now, timer_factory=sched_cap.timer_factory)
+        self.assertTrue(deb_cap.submit(_task(sha=SHA_B, did="b-occupy"), event_name="check_run").debounced)
+        with deb_cap._cond:
+            self.assertFalse(deb_cap._requeue_rejected_locked(("octo/demo", SHA_A), _task(sha=SHA_A, did="a-extra"), ("a-extra",), 0, True))
+            self.assertEqual(len(deb_cap._pending), 1)
+
+        # Merging a rejected batch into a concurrently arrived entry for the same key preserves retry bounds.
+        sched_merge, merge_forgotten, attempts, injected = _FakeScheduler(), [], [0], [False]
+
+        def _dispatch_merge(task: ReconciliationTask) -> DispatchReceipt:
+            attempts[0] += 1
+            if not injected[0]:
+                injected[0] = True
+                self.assertTrue(deb_merge.submit(_task(sha=SHA_A, did="m-2", act="in_progress"), event_name="check_run").debounced)
+            return DispatchReceipt(False, "queued", task.task_id)
+
+        deb_merge = CommitShaWebhookDebouncer(_dispatch_merge, debounce_seconds=5.0, max_pending_keys=2, forget_delivery=merge_forgotten.append, clock=lambda: sched_merge.now, timer_factory=sched_merge.timer_factory)
+        deb_merge.submit(_task(sha=SHA_A, did="m-1", act="completed"), event_name="check_run")
+        sched_merge.advance(5.1)
+        self.assertEqual((deb_merge.pending_count, merge_forgotten), (1, []))
+        sched_merge.advance(10.0)
+        self.assertEqual((deb_merge.pending_count, merge_forgotten, attempts[0]), (0, ["m-1", "m-2"], 4))
+
+        # Concurrent retry merge fails closed instead of exceeding MAX_DELIVERIES_PER_KEY.
+        sched_lim, lim_forgotten, overflow_injected = _FakeScheduler(), [], [False]
+
+        def _dispatch_lim(task: ReconciliationTask) -> DispatchReceipt:
+            if not overflow_injected[0]:
+                overflow_injected[0] = True
+                for i in range(MAX_DELIVERIES_PER_KEY - 1):
+                    self.assertTrue(deb_lim.submit(_task(sha=SHA_A, did=f"new-{i}"), event_name="check_run").debounced)
+            return DispatchReceipt(False, "queued", task.task_id)
+
+        deb_lim = CommitShaWebhookDebouncer(_dispatch_lim, debounce_seconds=5.0, max_pending_keys=2, forget_delivery=lim_forgotten.append, clock=lambda: sched_lim.now, timer_factory=sched_lim.timer_factory)
+        deb_lim.submit(_task(sha=SHA_A, did="old-1"), event_name="check_run")
+        deb_lim.submit(_task(sha=SHA_A, did="old-2"), event_name="status")
+        sched_lim.advance(5.1)
+        self.assertEqual((lim_forgotten, deb_lim.pending_count), (["old-1", "old-2"], 1))
+        with deb_lim._cond:
+            self.assertEqual(len(deb_lim._pending[("octo/demo", SHA_A)].delivery_ids), MAX_DELIVERIES_PER_KEY - 1)
+
+    def test_queued_coalescing_acknowledges_all_coalesced_delivery_groups(self) -> None:
+        sched, worker_started, release_worker, executed = _FakeScheduler(), threading.Event(), threading.Event(), []
+        rec = _reconciler(sched=sched)
+
+        def _handler(task: ReconciliationTask) -> list[Any]:
+            executed.append(task.delivery_id or "")
+            if task.delivery_id == "hold-1":
+                worker_started.set()
+                release_worker.wait(timeout=2.0)
+            return []
+
+        qdisp = QueuedTaskDispatcher(_handler, max_workers=1, forget_delivery=rec.forget_delivery, ack_delivery=rec.clear_coalesced_deliveries, is_result_incomplete=github_app_cli._is_queued_result_incomplete)
+        rec._dispatcher = qdisp
+        try:
+            self.assertTrue(qdisp.dispatch(_task(pr=1, sha=SHA_B, did="hold-1", act="opened")).accepted)
+            self.assertTrue(worker_started.wait(timeout=2.0))
+            for batch in (("b1-1", "b1-2"), ("b2-1", "b2-2")):
+                for did in batch:
+                    self.assertEqual(rec.handle_webhook(*_wh("status", did, {"sha": SHA_A, "context": "ci/build", "repository": REPO})).status, "debounced")
+                sched.advance(5.1)
+            assert rec._webhook_debouncer is not None
+            with rec._webhook_debouncer._cond:
+                self.assertEqual(sorted(rec._webhook_debouncer._inflight.keys()), ["b1-2", "b2-2"])
+            release_worker.set()
+            self.assertTrue(qdisp.wait_idle(timeout=2.0))
+            with rec._webhook_debouncer._cond:
+                self.assertEqual(dict(rec._webhook_debouncer._inflight), {})
+            self.assertEqual(executed, ["hold-1", "b2-2"])
+        finally:
+            release_worker.set()
+            rec.close(flush_debounce=False)
+            qdisp.close(timeout=2.0)
+
+        cli_env = {github_app_cli.ENV_APP_ID: "101", github_app_cli.ENV_INSTALLATION_ID: "202", github_app_cli.ENV_PRIVATE_KEY: "dummy-pem", github_app_cli.ENV_REPO_ALLOWLIST: "octo/demo"}
+        cli_rec = github_app_cli._build_reconciler_from_args(github_app_cli.build_parser().parse_args(["serve", "--webhook-debounce-seconds", "5"]), env=cli_env, webhook_secret=SECRET, async_webhooks=True)
+        try:
+            self.assertIsInstance(cli_rec.dispatcher, QueuedTaskDispatcher)
+            assert isinstance(cli_rec.dispatcher, QueuedTaskDispatcher)
+            self.assertEqual(cli_rec.dispatcher._ack_delivery, cli_rec.clear_coalesced_deliveries)
+        finally:
+            cli_rec.close(flush_debounce=False)
+            if isinstance(cli_rec.dispatcher, QueuedTaskDispatcher):
+                cli_rec.dispatcher.close(timeout=2.0)
