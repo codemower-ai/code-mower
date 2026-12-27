@@ -909,7 +909,16 @@ def _render_unknown_prose(reason: str) -> str:
 
 _MAX_GITIGNORE_TOTAL_BYTES = 1024 * 1024
 _WorktreeEntry = Tuple[Any, ...]
-_GIT_META_ROOT_ENTRIES = ("HEAD", "index", "objects", "packed-refs", "refs", "reftable")
+_GIT_META_ROOT_ENTRIES = (
+    "HEAD",
+    "commondir",
+    "index",
+    "objects",
+    "packed-refs",
+    "refs",
+    "reftable",
+    "shallow",
+)
 
 
 def _open_nofollow(path: str, flags: int, *, dir_fd: Optional[int] = None) -> int:
@@ -1223,9 +1232,14 @@ def _verify_disposable_checkout_after(
 
     if after_git_meta != before_git_meta:
         raise NoTrustworthyVerdictError(dirty_msg)
-    excluded_names = {name.lower() for name in _WORKSPACE_AGENT_CONFIG_NAMES}
+    fold = ignorecase == "true"
+    excluded_names = (
+        {name.lower() for name in _WORKSPACE_AGENT_CONFIG_NAMES}
+        if fold
+        else _WORKSPACE_AGENT_CONFIG_NAMES
+    )
     if any(
-        part.lower() in excluded_names
+        (part.lower() if fold else part) in excluded_names
         for rel in after_snapshot
         for part in rel.split("/")
     ):
@@ -1240,7 +1254,7 @@ def _verify_disposable_checkout_after(
     if not added_paths:
         return
     if any(
-        any(part.lower() == ".git" for part in rel.split("/"))
+        any((part.lower() if fold else part) == ".git" for part in rel.split("/"))
         or rel.startswith(":")
         or after_snapshot[rel][0] == "symlink"
         for rel in added_paths
