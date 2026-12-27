@@ -659,3 +659,69 @@ class SelfUpdateTests(unittest.TestCase):
                 nr_attempts, nr_sleeps = [0], []
                 self.assertRaises(self_update.SelfUpdateError, self_update.run_self_update, version="3.3.0", current_version="3.2.0", skip_runner_venv=True, install_info=pip_info, opener=pypi_330, install_retries=2, run=lambda argv, _m=non_retry_msg, _a=nr_attempts, **_kw: (_a.__setitem__(0, _a[0] + 1), subprocess.CompletedProcess(argv, 1, "", _m))[1], sleep=nr_sleeps.append, monotonic=lambda: 0.0)
                 self.assertEqual((nr_attempts[0], nr_sleeps), (1, []), non_retry_msg)
+
+    def test_refresh_uv_pipx_pip_no_cache_env_flags_and_pipx_uv_retries(self) -> None:
+        pypi_350 = _pypi_opener("3.5.0")
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            uv_dir, uv_bin, pipx_home, pip_venv, rv = root / "uv/tools", root / "uv/bin", root / "pipx", root / "pip-venv", root / ".local/share/code-mower/audit-runner-venv"
+            uv_root, pipx_root = uv_dir / "code-mower", pipx_home / "venvs/code-mower"
+            for d in (uv_root / "bin", uv_bin, pipx_root / "bin", pip_venv / "bin", rv / "bin"):
+                d.mkdir(parents=True)
+            for b in (uv_root / "bin/code-mower", pipx_root / "bin/code-mower", rv / "bin/python"):
+                b.write_text("", encoding="utf-8")
+            os.chmod(rv / "bin/python", 0o755)
+            (rv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+            (uv_root / "uv-receipt.toml").write_text(f'[tool]\nrequirements = [{{ name = "code-mower" }}]\nentrypoints = [{{ name = "code-mower", install-path = "{uv_bin / "code-mower"}" }}]\n', encoding="utf-8")
+            (pipx_root / "pipx_metadata.json").write_text(json.dumps({"backend": "uv", "main_package": {"package": "code-mower", "package_or_url": "code-mower==3.4.0", "pip_args": ["--no-cache"]}, "injected_packages": {}}), encoding="utf-8")
+            uv_info, pipx_info, pip_info = self_update.InstallInfo("uv", str(uv_root / "bin/python"), "uv"), self_update.InstallInfo("pipx", str(pipx_root / "bin/python"), "pipx"), self_update.InstallInfo("pip", str(pip_venv / "bin/python"), "pip")
+            # 1. --refresh sets UV_NO_CACHE=1 + UV_NO_CONFIG=1 across uv, pipx (--backend uv + --verbose + --pip-args=--no-cache), pip, and chained runner_venv; uv gets --no-cache.
+            for info, env_in, want_flags in (
+                (uv_info, {"UV_NO_CACHE": "0", "UV_NO_CONFIG": "0"}, ("--no-cache", "--reinstall")),
+                (pipx_info, {"PIPX_HOME": str(pipx_home), "UV_NO_CACHE": "0"}, ("--verbose", "--backend", "uv", "--pip-args=--no-cache")),
+                (pip_info, {"UV_NO_CACHE": "0"}, ("--no-cache-dir",)),
+            ):
+                dr = self_update.run_self_update(version="3.5.0", current_version="3.4.0", dry_run=True, refresh=True, skip_runner_venv=True, install_info=info, opener=pypi_350, which=lambda n: f"/usr/bin/{n}", env=env_in)
+                self.assertEqual((dr["ok"], dr["command_env"]["UV_NO_CACHE"], dr["command_env"]["UV_NO_CONFIG"]), (True, "1", "1"))
+                self.assertTrue(all(f in dr["command"] for f in want_flags), (info.method, dr["command"]))
+            # Previous --no-cache in pipx_metadata.json is accepted for backend="uv" (normalized to --no-cache-dir when refresh=False), rejected for backend="pip".
+            self.assertIn("--pip-args=--no-cache-dir", self_update.build_update_command(pipx_info, "3.5.0", which=lambda n: f"/usr/bin/{n}", env={"PIPX_HOME": str(pipx_home)}, refresh=False))
+            (pipx_root / "pipx_metadata.json").write_text(json.dumps({"backend": "pip", "main_package": {"package": "code-mower", "pip_args": ["--no-cache"]}, "injected_packages": {}}), encoding="utf-8")
+            self.assertRaises(self_update.SelfUpdateError, self_update.build_update_command, pipx_info, "3.5.0", which=lambda n: f"/usr/bin/{n}", env={"PIPX_HOME": str(pipx_home)}, refresh=False)
+            (pipx_root / "pipx_metadata.json").write_text(json.dumps({"backend": "uv", "main_package": {"package": "code-mower", "pip_args": []}, "injected_packages": {}}), encoding="utf-8")
+            # 2. Chained runner_venv upgrade inherits UV_NO_CACHE=1 + UV_NO_CONFIG=1 when refresh=True.
+            rv_envs: list[dict[str, str]] = []
+            rv_done = [False]
+            def rv_run(argv, env=None, **_kw):
+                if str(rv) in argv[0]:
+                    if "--version" in argv:
+                        return subprocess.CompletedProcess(argv, 0, f"code-mower {'3.5.0' if rv_done[0] else '3.4.0'}\n", "")
+                    rv_envs.append(dict(env or {}))
+                    rv_done[0] = True
+                return subprocess.CompletedProcess(argv, 0, "code-mower 3.5.0\n" if "--version" in argv else "ok\n", "")
+            rv_rep = self_update.run_self_update(version="3.5.0", current_version="3.4.0", refresh=True, install_info=pip_info, opener=pypi_350, run=rv_run, env={"HOME": str(root), "UV_NO_CACHE": "0"}, home=root)
+            self.assertEqual((rv_rep["ok"], rv_envs[0]["UV_NO_CACHE"], rv_envs[0]["UV_NO_CONFIG"]), (True, "1", "1"))
+            # Runner discovery with refresh=True still resolves Path.home() when HOME is unset and env=None.
+            rv_done[0] = False
+            with mock.patch.dict(os.environ, {}, clear=False), mock.patch.object(Path, "home", return_value=root):
+                os.environ.pop("HOME", None)
+                no_home_rv = self_update._maybe_runner_venv(target="3.5.0", check=False, skip_runner_venv=False, allow_downgrade=False, run=rv_run, env=None, home=None, refresh=True)
+            self.assertEqual((no_home_rv["ok"], no_home_rv["status"]), (True, "updated"))
+            # 3. Verbose pipx --backend uv surfaces ANSI-colored uv fresh-publish errors for retry, while permanent/opaque/other-pkg errors never retry.
+            verbose_uv_err = "pipx > running uv pip install\n\x1b[31mBecause \x1b[32mcode-mower==3.5.0\x1b[0m was not found in the package registry\nFatal error from uv prevented installation.\nError installing code-mower from spec 'code-mower==3.5.0'.\n"
+            att, slp = [0], []
+            ok_retry = self_update.run_self_update(
+                version="3.5.0", current_version="3.4.0", refresh=True, skip_runner_venv=True, install_info=pipx_info, opener=pypi_350, which=lambda n: f"/usr/bin/{n}", env={"PIPX_HOME": str(pipx_home)}, install_retries=2,
+                run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 3.5.0\n", "") if "--version" in argv else (att.__setitem__(0, att[0] + 1), subprocess.CompletedProcess(argv, 0 if att[0] >= 2 else 1, "ok\n" if att[0] >= 2 else "", "" if att[0] >= 2 else verbose_uv_err))[1],
+                sleep=slp.append, monotonic=lambda: 0.0,
+            )
+            self.assertEqual((ok_retry["ok"], att[0], slp), (True, 2, [3.0]))
+            self.assertNotIn("UV_NO_CONFIG", self_update.run_self_update(version="3.5.0", current_version="3.4.0", dry_run=True, refresh=False, skip_runner_venv=True, install_info=uv_info, opener=pypi_350, which=lambda n: f"/usr/bin/{n}", env={})["command_env"])
+            self.assertTrue(self_update._is_retryable_install_error("Because there are no versions of code-mower==3.5.0\n", "3.5.0"))
+            for bad_pipx_out in (
+                "Fatal error from uv prevented installation.\nError installing code-mower from spec 'code-mower==3.5.0'.\n",
+                "Because code-mower==3.5.0 depends on pyyaml>=99 and pyyaml>=99 was not found in the package registry\nError installing code-mower from spec 'code-mower==3.5.0'.\n",
+                "error: unexpected argument '--no-cache'\nError installing code-mower from spec 'code-mower==3.5.0'.\n",
+                "401 Unauthorized\nBecause code-mower==3.5.0 was not found in the package registry\n",
+            ):
+                self.assertFalse(self_update._is_retryable_install_error(bad_pipx_out, "3.5.0"), bad_pipx_out)

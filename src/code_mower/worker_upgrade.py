@@ -569,10 +569,9 @@ def _wait_draining_worker_ready(
                 for row in all_rows:
                     if row.get("worker_id") in (new_wid, locked_wid) and not _is_online_row(row) and (off_seen := _finite_float(row.get("last_seen_at"))) is not None:
                         min_seen = max(min_seen, off_seen)
-                exact_rows = [w for w in all_rows if w.get("worker_id") == new_wid]
-                target_row = next((w for w in exact_rows if _is_online_row(w)), None)
-                resolved_wid: str | None = new_wid if target_row is not None else None
-                if target_row is None and new_wid != old_wid and type(inferred_new_pid) is int and inferred_new_pid > 0:
+                target_row: Mapping[str, Any] | None = None
+                resolved_wid: str | None = None
+                if new_wid != old_wid and type(inferred_new_pid) is int and inferred_new_pid > 0:
                     old_parsed = worker_service._parse_worker_pid_suffix(old_wid)
                     new_parsed = worker_service._parse_worker_pid_suffix(new_wid)
                     alias_list = [h.strip() for h in host_aliases if isinstance(h, str) and h.strip()] if (host_aliases is not None and not isinstance(host_aliases, (str, bytes))) else []
@@ -587,8 +586,12 @@ def _wait_draining_worker_ready(
                         target_row, resolved_wid = fb_row, fb_wid
                         if fb_wid != locked_wid:
                             locked_wid, need_barrier = fb_wid, True
-                elif target_row is not None and locked_wid != new_wid:
-                    locked_wid, need_barrier = new_wid, True
+                else:
+                    exact_rows = [w for w in all_rows if w.get("worker_id") == new_wid]
+                    target_row = next((w for w in exact_rows if _is_online_row(w)), None)
+                    resolved_wid = new_wid if target_row is not None else None
+                    if target_row is not None and locked_wid != new_wid:
+                        locked_wid, need_barrier = new_wid, True
                 seen = _finite_float(target_row.get("last_seen_at")) if target_row is not None else None
                 ready = bool(is_drained and old_offline and target_row is not None and seen is not None and _is_online_row(target_row) and target_row.get("draining") is True and target_row.get("drained") is True and type(target_row.get("in_flight_jobs")) is int and target_row["in_flight_jobs"] == 0 and type(target_row.get("active_jobs")) is int and target_row["active_jobs"] == 0 and _ver_matches(target_row, target_version))
                 if not ready:

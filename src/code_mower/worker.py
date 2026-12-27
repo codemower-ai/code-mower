@@ -609,21 +609,198 @@ def _exec_lane_job_with_token(canonical: str, *, token: str, gh_cfg: str | None,
     verdict_out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     verdict_out.write_text(json.dumps(artifact, sort_keys=True) + "\n", encoding="utf-8")
     return 0
+DEFAULT_WORKER_STATE_REL, MAX_WORKER_STATE_BYTES = Path(".local/state/code-mower/worker-state.json"), 4096
+def _resolve_state_home(home: Path | None = None, env: Mapping[str, str] | None = None) -> Path:
+    if home is not None: return Path(os.path.abspath(str(home)))  # noqa: E701
+    eff = os.environ if env is None else env
+    if raw := str(eff.get("HOME") or (eff.get("USERPROFILE") if os.name == "nt" else "") or "").strip(): return Path(os.path.abspath(raw))  # noqa: E701
+    return Path(os.path.abspath(str(Path.home())))
+def resolve_worker_state_path(*, home: Path | None = None, env: Mapping[str, str] | None = None) -> Path:
+    return _resolve_state_home(home, env) / DEFAULT_WORKER_STATE_REL
+def _open_safe_state_dir(base_home: Path, *, create: bool) -> int | None:
+    parts = DEFAULT_WORKER_STATE_REL.parent.parts
+    if os.name != "posix":
+        cur = base_home
+        for part in parts:
+            cur = cur / part
+            if not os.path.lexists(cur):
+                if not create: return None  # noqa: E701
+                cur.mkdir(mode=0o700, exist_ok=True)
+            st = os.lstat(cur)
+            _req(not stat.S_ISLNK(st.st_mode) and stat.S_ISDIR(st.st_mode), f"refusing symlinked or non-directory worker state dir: {cur}")
+        return None
+    euid, d_flags, cur_fd = (os.geteuid() if hasattr(os, "geteuid") else os.getuid()), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0), None
+    try:
+        try: cur_fd = os.open(base_home, d_flags)  # noqa: E701
+        except FileNotFoundError: return None if not create else _req(False, f"worker state home directory not found: {base_home}")  # noqa: E701
+        for part in parts:
+            if create:
+                with suppress(FileExistsError): os.mkdir(part, 0o700, dir_fd=cur_fd)  # noqa: E701
+            try: nxt_fd = os.open(part, d_flags | getattr(os, "O_NOFOLLOW", 0), dir_fd=cur_fd)  # noqa: E701
+            except FileNotFoundError:
+                if not create: os.close(cur_fd); cur_fd = None; return None  # noqa: E701, E702
+                raise
+            st = os.fstat(nxt_fd)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != euid or (st.st_mode & 0o022) != 0:
+                os.close(nxt_fd)
+                raise WorkerError(f"worker state directory component {part!r} has unsafe type, ownership, or permissions")
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        res_fd, cur_fd = cur_fd, None
+        return res_fd
+    except OSError as exc:
+        raise WorkerError(f"cannot access worker state directory: {exc.strerror or exc}") from exc
+    finally:
+        if cur_fd is not None:
+            with suppress(OSError): os.close(cur_fd)  # noqa: E701
+def _finite_nonneg_float(raw: Any) -> float | None:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)): return None  # noqa: E701
+    try: val = float(raw)  # noqa: E701
+    except OverflowError: return None  # noqa: E701
+    return val if (math.isfinite(val) and val >= 0.0) else None
+def _parse_worker_state_bytes(raw: bytes) -> dict[str, Any] | None:
+    def _pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out: raise ValueError("duplicate JSON key")  # noqa: E701
+            out[k] = v
+        return out
+    try: data = json.loads(raw.decode("utf-8"), object_pairs_hook=_pairs, parse_constant=lambda _c: (_ for _ in ()).throw(ValueError("invalid JSON constant")))  # noqa: E701
+    except (UnicodeDecodeError, ValueError, RecursionError): return None  # noqa: E701
+    if not isinstance(data, dict): return None  # noqa: E701
+    pid, raw_wid = data.get("pid"), data.get("worker_id")
+    if type(pid) is not int or pid <= 0 or not isinstance(raw_wid, str) or raw_wid != raw_wid.strip(): return None  # noqa: E701
+    try: valid_wid = validate_worker_id(raw_wid)  # noqa: E701
+    except WorkerError: return None  # noqa: E701
+    raw_ver = data.get("version")
+    ver = raw_ver.strip() if isinstance(raw_ver, str) and raw_ver.strip() else None
+    return {"pid": pid, "worker_id": valid_wid, "version": ver, "started_at": _finite_nonneg_float(data.get("started_at"))}
+@contextmanager
+def _worker_state_lock(dir_fd: int | None, state_dir: Path, *, timeout_seconds: float = 5.0) -> Iterator[None]:
+    lock_name = ".worker-state.lock"
+    if dir_fd is None:
+        with file_locks.exclusive_file_lock(state_dir / lock_name, timeout_seconds=timeout_seconds):
+            yield
+        return
+    fd = os.open(lock_name, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=dir_fd)
+    try:
+        fst, euid = os.fstat(fd), (os.geteuid() if hasattr(os, "geteuid") else os.getuid())
+        _req(stat.S_ISREG(fst.st_mode) and fst.st_uid == euid, "worker state lock has unsafe type or ownership")
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "r+b") as handle:
+            fd = -1
+            with file_locks.exclusive_handle_lock(handle, timeout_seconds=timeout_seconds):
+                yield
+    finally:
+        if fd >= 0:
+            with suppress(OSError): os.close(fd)  # noqa: E701
+def _read_state_in_dir(target: Path, dir_fd: int | None, *, require_0600: bool) -> tuple[dict[str, Any] | None, os.stat_result | None]:
+    fd = -1
+    try:
+        if os.name != "posix" and target.is_symlink(): return None, None  # noqa: E701
+        o_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(target.name, o_flags, dir_fd=dir_fd) if dir_fd is not None else os.open(target, o_flags)
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_size > MAX_WORKER_STATE_BYTES: return None, None  # noqa: E701
+        if os.name == "posix":
+            euid = os.geteuid() if hasattr(os, "geteuid") else os.getuid()
+            if fst.st_uid != euid or (require_0600 and (stat.S_IMODE(fst.st_mode) & 0o077) != 0): return None, None  # noqa: E701
+        with os.fdopen(fd, "rb") as fh: fd, raw = -1, fh.read(MAX_WORKER_STATE_BYTES + 1)  # noqa: E701
+        parsed = _parse_worker_state_bytes(raw) if len(raw) <= MAX_WORKER_STATE_BYTES else None
+        return (parsed, fst) if parsed is not None else (None, None)
+    except OSError: return None, None  # noqa: E701
+    finally:
+        if fd >= 0:
+            with suppress(OSError): os.close(fd)  # noqa: E701
+def write_worker_state(worker_id: str, *, pid: int | None = None, version: str = __version__, started_at: float | None = None, home: Path | None = None, env: Mapping[str, str] | None = None) -> Path:
+    valid_wid = validate_worker_id(worker_id)
+    eff_pid = os.getpid() if pid is None else pid
+    _req(type(eff_pid) is int and eff_pid > 0, f"invalid worker state pid: {eff_pid!r}")
+    _req(isinstance(version, str) and bool(version.strip()), f"invalid worker state version: {version!r}")
+    eff_started = time.time() if started_at is None else _req((s := _finite_nonneg_float(started_at)) is not None, f"invalid worker state started_at: {started_at!r}", s)
+    base_home = _resolve_state_home(home, env)
+    target = base_home / DEFAULT_WORKER_STATE_REL
+    data = (json.dumps({"pid": eff_pid, "started_at": eff_started, "version": version.strip(), "worker_id": valid_wid}, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+    _req(len(data) <= MAX_WORKER_STATE_BYTES, f"worker state exceeds {MAX_WORKER_STATE_BYTES} bytes")
+    dir_fd = _open_safe_state_dir(base_home, create=True)
+    flags, fd, tmp_name = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), None, None
+    try:
+        with _worker_state_lock(dir_fd, target.parent):
+            for _ in range(8):
+                cand = f".{target.name}.tmp.{os.urandom(8).hex()}"
+                try: fd, tmp_name = (os.open(cand, flags, 0o600, dir_fd=dir_fd) if dir_fd is not None else os.open(target.parent / cand, flags, 0o600)), cand; break  # noqa: E701, E702
+                except FileExistsError: continue  # noqa: E701
+            _req(fd is not None and tmp_name is not None, f"failed to allocate temporary worker state for {target}")
+            if os.name == "posix": os.fchmod(fd, 0o600)  # noqa: E701
+            with os.fdopen(fd, "wb") as fh: fd = None; fh.write(data); fh.flush(); os.fsync(fh.fileno())  # noqa: E701, E702
+            now_st = None
+            with suppress(FileNotFoundError): now_st = os.lstat(target.name, dir_fd=dir_fd) if dir_fd is not None else os.lstat(target)  # noqa: E701
+            if now_st is not None: _req(not stat.S_ISLNK(now_st.st_mode) and stat.S_ISREG(now_st.st_mode), f"refusing symlinked or non-regular worker state: {target}")  # noqa: E701
+            if dir_fd is not None:
+                os.replace(tmp_name, target.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd); tmp_name = None  # noqa: E702
+                with suppress(OSError): os.fsync(dir_fd)  # noqa: E701
+            else: os.replace(target.parent / tmp_name, target); tmp_name = None  # noqa: E701, E702
+        return target
+    except (OSError, WorkerError, file_locks.FileLockError) as exc:
+        with suppress(OSError):
+            if fd is not None: os.close(fd)  # noqa: E701
+            if tmp_name is not None: os.unlink(tmp_name, dir_fd=dir_fd) if dir_fd is not None else os.unlink(target.parent / tmp_name)  # noqa: E701
+        if isinstance(exc, WorkerError): raise  # noqa: E701
+        raise WorkerError(f"failed to write worker state {target}: {exc}") from exc
+    finally:
+        if dir_fd is not None:
+            with suppress(OSError): os.close(dir_fd)  # noqa: E701
+def read_worker_state(*, home: Path | None = None, env: Mapping[str, str] | None = None) -> dict[str, Any] | None:
+    base_home, dir_fd = _resolve_state_home(home, env), None
+    target = base_home / DEFAULT_WORKER_STATE_REL
+    try:
+        dir_fd = _open_safe_state_dir(base_home, create=False)
+        if (os.name == "posix" and dir_fd is None) or (os.name != "posix" and not os.path.lexists(target)): return None  # noqa: E701
+        return _read_state_in_dir(target, dir_fd, require_0600=True)[0]
+    except (OSError, WorkerError): return None  # noqa: E701
+    finally:
+        if dir_fd is not None:
+            with suppress(OSError): os.close(dir_fd)  # noqa: E701
+def clear_worker_state(*, expected_pid: int | None = None, expected_worker_id: str | None = None, home: Path | None = None, env: Mapping[str, str] | None = None) -> bool:
+    eff_pid = os.getpid() if expected_pid is None else expected_pid
+    if type(eff_pid) is not int or eff_pid <= 0: return False  # noqa: E701
+    base_home, dir_fd = _resolve_state_home(home, env), None
+    target = base_home / DEFAULT_WORKER_STATE_REL
+    try:
+        dir_fd = _open_safe_state_dir(base_home, create=False)
+        if (os.name == "posix" and dir_fd is None) or (os.name != "posix" and not os.path.lexists(target)): return False  # noqa: E701
+        with _worker_state_lock(dir_fd, target.parent):
+            parsed, fst = _read_state_in_dir(target, dir_fd, require_0600=False)
+            if parsed is None or fst is None or parsed["pid"] != eff_pid or (expected_worker_id is not None and parsed["worker_id"] != expected_worker_id): return False  # noqa: E701
+            lst = os.lstat(target.name, dir_fd=dir_fd) if dir_fd is not None else os.lstat(target)
+            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode) or (lst.st_dev, lst.st_ino) != (fst.st_dev, fst.st_ino): return False  # noqa: E701
+            os.unlink(target.name, dir_fd=dir_fd) if dir_fd is not None else os.unlink(target)
+            return True
+    except (OSError, WorkerError, file_locks.FileLockError): return False  # noqa: E701
+    finally:
+        if dir_fd is not None:
+            with suppress(OSError): os.close(dir_fd)  # noqa: E701
 def run_worker_main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m code_mower.worker", description="Run the Code Mower audit worker daemon.")
     default_id = f"{(re.sub(r'[^A-Za-z0-9._-]+', '-', socket.gethostname()).strip('.-') or 'worker')[:96]}-{os.getpid()}"
     for flag, kw in (("--control-plane-url", {"default": None}), ("--env-file", {"type": Path, "default": None}), ("--worker-id", {"default": default_id}), ("--lanes", {"default": ",".join(DEFAULT_LANES)}), ("--concurrency", {"type": int, "default": DEFAULT_CONCURRENCY}), ("--wait-seconds", {"type": int, "default": DEFAULT_CLAIM_WAIT_SECONDS}), ("--heartbeat-interval", {"type": float, "default": DEFAULT_HEARTBEAT_INTERVAL_SECONDS}), ("--job-timeout", {"type": float, "default": DEFAULT_JOB_TIMEOUT_SECONDS}), ("--mirrors-dir", {"type": Path, "default": None}), ("--allow-insecure-localhost", {"action": "store_true"}), ("--once", {"action": "store_true"}), ("--exec-lane", {"default": None, "help": argparse.SUPPRESS}), ("--repo", {"default": None, "help": argparse.SUPPRESS}), ("--pr", {"type": int, "default": None, "help": argparse.SUPPRESS}), ("--head-sha", {"default": None, "help": argparse.SUPPRESS}), ("--repo-path", {"type": Path, "default": None, "help": argparse.SUPPRESS}), ("--verdict-out", {"type": Path, "default": None, "help": argparse.SUPPRESS}), ("--github-token-stdin", {"action": "store_true", "help": argparse.SUPPRESS})): parser.add_argument(flag, **kw)  # noqa: E701
-    args, prev_handlers = parser.parse_args(argv), {}
+    args, prev_handlers, state_wid = parser.parse_args(argv), {}, None
     try:
         if args.exec_lane is not None: return _exec_lane_job(args.exec_lane, repo=validate_repo_slug(str(args.repo or "")), pr_number=validate_pr_number(args.pr), head_sha=validate_head_sha(str(args.head_sha or "")), repo_path=_req(args.repo_path is not None, "missing --repo-path", args.repo_path), verdict_out=_req(args.verdict_out is not None, "missing --verdict-out", args.verdict_out), github_token_stdin=bool(args.github_token_stdin))  # noqa: E701
         worker_env = load_worker_env(args.env_file)
         base_url, stop_event = (args.control_plane_url or worker_env.get(CONTROL_PLANE_URL_ENV_KEY) or os.environ.get(CONTROL_PLANE_URL_ENV_KEY, "")), threading.Event()
         daemon = WorkerDaemon(client=WorkerControlPlaneClient(base_url, worker_env[WORKER_TOKEN_ENV_KEY], allow_insecure_localhost=args.allow_insecure_localhost), mirror_manager=BareMirrorManager(args.mirrors_dir, github_token=worker_env.get("GITHUB_TOKEN") or worker_env.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")), worker_id=args.worker_id, lanes=[x.strip() for x in args.lanes.split(",") if x.strip()], worker_env=worker_env, concurrency=args.concurrency, wait_seconds=args.wait_seconds, heartbeat_interval_seconds=args.heartbeat_interval, job_timeout_seconds=args.job_timeout, stop_event=stop_event, source_home=Path.home())
+        if not args.once:
+            with suppress(WorkerError, OSError):
+                write_worker_state(daemon.worker_id, pid=os.getpid(), version=__version__)
+                state_wid = daemon.worker_id
         if threading.current_thread() is threading.main_thread():
             for sig in (signal.SIGINT, signal.SIGTERM): prev_handlers[sig] = signal.getsignal(sig); signal.signal(sig, lambda _s, _f: stop_event.set())  # noqa: E701, E702
         results = daemon.run(once=args.once)
         return 1 if (args.once and any(r.status == "infra_error" for r in results)) else 0
     except WorkerError as exc: print(f"error: {exc}", file=sys.stderr); return 1  # noqa: E701, E702
     finally:
+        if state_wid is not None:
+            with suppress(WorkerError, OSError): clear_worker_state(expected_pid=os.getpid(), expected_worker_id=state_wid)  # noqa: E701
         for sig, prev in prev_handlers.items(): signal.signal(sig, prev)  # noqa: E701
 if __name__ == "__main__": raise SystemExit(run_worker_main())  # noqa: E701

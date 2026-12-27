@@ -145,11 +145,13 @@ class WorkerDaemonTests(unittest.TestCase):
                     worker._submit_with_retry(type("_C", (), {"submit_verdict": lambda _s, _p: {"ok": False}})(), {})  # type: ignore[arg-type]
             env_f, ran, orig_run = root / "w.env", [], worker.WorkerDaemon.run
             env_f.write_text(f"CODE_MOWER_WORKER_TOKEN={SYNTHETIC_CRED}\n", encoding="utf-8"); os.chmod(env_f, 0o600)  # noqa: E702
+            from unittest import mock
             try:
-                worker.WorkerDaemon.run = lambda self, *, once=False: (ran.append(once) or [])  # type: ignore[method-assign]
-                self.assertEqual(worker.run_worker_main(["--control-plane-url", "https://cp.example.com", "--env-file", str(env_f), "--lanes", "codex"]), 0)
+                worker.WorkerDaemon.run = lambda self, *, once=False: (ran.append((once, worker.read_worker_state(home=root))) or [])  # type: ignore[method-assign]
+                with mock.patch.dict(os.environ, {"HOME": str(root)}, clear=False):
+                    self.assertEqual(worker.run_worker_main(["--control-plane-url", "https://cp.example.com", "--env-file", str(env_f), "--lanes", "codex"]), 0)
             finally: worker.WorkerDaemon.run = orig_run  # type: ignore[method-assign]  # noqa: E701
-            self.assertEqual(ran, [False])
+            self.assertEqual((len(ran), ran[0][0], ran[0][1]["pid"], worker.read_worker_state(home=root)), (1, False, os.getpid(), None))
     def test_private_git_auth_lane_rejection_cancel_retry_and_bounded_results(self) -> None:
         mgr = worker.BareMirrorManager()
         gh_env, local_env = mgr._git_env(github_https=True, github_token=SYNTHETIC_CRED), mgr._git_env(github_https=False, github_token=SYNTHETIC_CRED)
@@ -466,4 +468,53 @@ class WorkerDaemonTests(unittest.TestCase):
                         with mock.patch("code_mower.provider_runners.github_pr.fetch_pull_request", return_value=missing_ref_meta):
                             with self.assertRaisesRegex(worker.WorkerError, "valid base.ref and base.sha"):
                                 worker._exec_lane_job_with_token("codex", token="tok-123", gh_cfg=None, repo="acme/demo", pr_number=71, head_sha=pr_head_sha, repo_path=wt, verdict_out=root / "v-bad-ref.json")
+
+    def test_worker_state_atomic_persistence_security_and_clean_exit(self) -> None:
+        import stat
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            st_path = worker.write_worker_state("MacStudio.local-48219", pid=48219, version="3.5.0", started_at=1700000000.5, home=home)
+            self.assertEqual(st_path, worker.resolve_worker_state_path(home=home))
+            self.assertEqual(stat.S_IMODE(os.lstat(st_path).st_mode), 0o600)
+            self.assertEqual(worker.read_worker_state(home=home), {"pid": 48219, "worker_id": "MacStudio.local-48219", "version": "3.5.0", "started_at": 1700000000.5})
+            # clear_worker_state only removes if PID (and optional worker_id) still match.
+            self.assertFalse(worker.clear_worker_state(expected_pid=99999, home=home))
+            self.assertFalse(worker.clear_worker_state(expected_pid=48219, expected_worker_id="other-48219", home=home))
+            self.assertTrue(worker.clear_worker_state(expected_pid=48219, expected_worker_id="MacStudio.local-48219", home=home))
+            self.assertIsNone(worker.read_worker_state(home=home))
+            # Refuse unsafe permissions, symlinks, oversize, duplicate keys, and bool PID.
+            worker.write_worker_state("MacStudio.local-48219", pid=48219, home=home)
+            os.chmod(st_path, 0o644)
+            self.assertIsNone(worker.read_worker_state(home=home))
+            os.chmod(st_path, 0o600)
+            for bad_raw in (b'{"pid":true,"worker_id":"Mac-1"}\n', b'{"pid":1,"pid":2,"worker_id":"Mac-1"}\n', b"x" * (worker.MAX_WORKER_STATE_BYTES + 10)):
+                st_path.write_bytes(bad_raw)
+                self.assertIsNone(worker.read_worker_state(home=home))
+            st_path.write_text(f'{{"pid":48219,"worker_id":"Mac-48219","started_at":{10**400}}}\n', encoding="utf-8")
+            self.assertEqual(worker.read_worker_state(home=home)["started_at"], None)
+            self.assertRaises(worker.WorkerError, worker.write_worker_state, "Mac-48219", pid=48219, started_at=10**400, home=home)
+            # --once worker must never overwrite or delete a running service's worker-state.json.
+            env_f, orig_run = home / "w.env", worker.WorkerDaemon.run
+            env_f.write_text(f"CODE_MOWER_WORKER_TOKEN={SYNTHETIC_CRED}\n", encoding="utf-8"); os.chmod(env_f, 0o600)  # noqa: E702
+            worker.write_worker_state("ServiceHost-48219", pid=48219, home=home)
+            try:
+                worker.WorkerDaemon.run = lambda self, *, once=False: []  # type: ignore[method-assign]
+                with mock.patch.dict(os.environ, {"HOME": str(home)}, clear=False):
+                    self.assertEqual(worker.run_worker_main(["--control-plane-url", "https://cp.example.com", "--env-file", str(env_f), "--once", "--lanes", "codex"]), 0)
+            finally: worker.WorkerDaemon.run = orig_run  # type: ignore[method-assign]  # noqa: E701
+            self.assertEqual(worker.read_worker_state(home=home)["worker_id"], "ServiceHost-48219")
+            target_file = home / "real.json"
+            target_file.write_text('{"pid":48219,"worker_id":"Mac-48219"}\n', encoding="utf-8"); os.chmod(target_file, 0o600)  # noqa: E702
+            st_path.unlink(); st_path.symlink_to(target_file)  # noqa: E702
+            self.assertIsNone(worker.read_worker_state(home=home))
+            self.assertRaises(worker.WorkerError, worker.write_worker_state, "Mac-48219", pid=48219, home=home)
+            # Startup fails open when state file is symlinked/unwritable so daemon still runs.
+            ran: list[str] = []
+            try:
+                worker.WorkerDaemon.run = lambda self, *, once=False: (ran.append(self.worker_id) or [])  # type: ignore[method-assign]
+                with mock.patch.dict(os.environ, {"HOME": str(home)}, clear=False):
+                    self.assertEqual(worker.run_worker_main(["--control-plane-url", "https://cp.example.com", "--env-file", str(env_f), "--worker-id", "MacStudio-1", "--lanes", "codex"]), 0)
+            finally: worker.WorkerDaemon.run = orig_run  # type: ignore[method-assign]  # noqa: E701
+            self.assertEqual(ran, ["MacStudio-1"])
 if __name__ == "__main__": unittest.main()  # noqa: E701

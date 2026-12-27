@@ -45,7 +45,7 @@ _RETRYABLE_INSTALL_RE = re.compile(
     r"|could not find a version that satisfies the requirement\s+code[-_.]mower(?:[\s\[=<>!~;]|$)"
     r"|code[-_.]mower(?:\[[^\]]+\])?(?:==[^\s,]+)?\s+was not found in the package registry"
     r"|code[-_.]mower\s+has no version\b"
-    r"|there is no version of\s+code[-_.]mower(?:[\s\[=<>!~;]|$)"
+    r"|there (?:is|are) no versions? of\s+code[-_.]mower(?:[\s\[=<>!~;]|$)"
     r"|only the following versions of\s+code[-_.]mower\s+are available)",
     re.IGNORECASE,
 )
@@ -84,6 +84,8 @@ _PIPX_PLAIN_SPEC_RE = re.compile(
 )
 _PIPX_BENIGN_VENV_ARGS = frozenset({"--without-pip"})
 _PIPX_PRESERVED_PIP_ARGS = frozenset({"--no-cache-dir"})
+_PIPX_UV_PRESERVED_PIP_ARGS = frozenset({"--no-cache-dir", "--no-cache"})
+_UV_REFRESH_ENV = {"UV_NO_CACHE": "1", "UV_NO_CONFIG": "1"}
 REPO_WORKFLOWS_NOTE = "Repo workflows are upgraded centrally via `code-mower upgrade`; client agents must NOT open repo workflow PRs."
 
 
@@ -319,6 +321,7 @@ def _nonempty_pipx_args(raw: Any) -> list[str]:
 def build_update_command(
     info: InstallInfo, version: str, *, which: Callable[[str], str | None] | None = None, extras: Sequence[str] | None = None,
     run: Callable[..., subprocess.CompletedProcess[str]] | None = None, env: Mapping[str, str] | None = None,
+    refresh: bool = False,
 ) -> list[str]:
     """Return the exact version-pinned subprocess argv (`shell=False`) for the detected installer."""
     resolve, runner, env_map = (shutil.which if which is None else which), (subprocess.run if run is None else run), (os.environ if env is None else env)
@@ -352,13 +355,14 @@ def build_update_command(
                 if main_pkg.get("pinned") is True or tool.get("pinned") is True:
                     raise SelfUpdateError("cannot self-update: pipx package is pinned; unpin or upgrade manually with pipx")
                 raw_pip_args = _nonempty_pipx_args(main_pkg.get("pip_args"))
-                preserved_pip_args = sorted({arg for arg in raw_pip_args if arg in _PIPX_PRESERVED_PIP_ARGS})
-                custom_pip_args = [arg for arg in raw_pip_args if arg not in _PIPX_PRESERVED_PIP_ARGS]
-                custom_venv_args = [arg for arg in _nonempty_pipx_args(tool.get("venv_args")) if arg not in _PIPX_BENIGN_VENV_ARGS]
                 if (raw_backend := tool.get("backend")) is not None:
                     if not isinstance(raw_backend, str) or raw_backend not in {"pip", "uv"}:
                         raise SelfUpdateError("cannot self-update: pipx environment uses unsupported backend; upgrade manually with pipx")
                     pipx_backend = raw_backend
+                allowed_pip_args = _PIPX_UV_PRESERVED_PIP_ARGS if pipx_backend == "uv" else _PIPX_PRESERVED_PIP_ARGS
+                preserved_pip_args = sorted({arg for arg in raw_pip_args if arg in allowed_pip_args})
+                custom_pip_args = [arg for arg in raw_pip_args if arg not in allowed_pip_args]
+                custom_venv_args = [arg for arg in _nonempty_pipx_args(tool.get("venv_args")) if arg not in _PIPX_BENIGN_VENV_ARGS]
                 if custom_pip_args or main_pkg.get("include_dependencies") or custom_venv_args:
                     raise SelfUpdateError("cannot self-update: pipx environment has custom install settings (--pip-args / --include-deps / --venv-args) that `pipx install --force` would drop; upgrade manually with pipx")
                 pkg_or_url = main_pkg.get("package_or_url")
@@ -376,10 +380,11 @@ def build_update_command(
                     if not m_plain or not ver_valid or _norm_pkg(m_plain.group(1)) != PACKAGE_NAME or any(t in pkg_or_url.lower() for t in ("://", "/", "\\", "@", ".whl", ".tar.gz", ".zip")):
                         raise SelfUpdateError("cannot self-update: pipx install uses a custom URL, wheel, or version constraint specification; upgrade manually with pipx")
         if info.method == "uv":
-            return ["uv", "tool", "install", "--python", _tool_python(info, which=resolve), "--reinstall", "--refresh-package", PACKAGE_NAME, spec]
+            return ["uv", "tool", "install", "--python", _tool_python(info, which=resolve), *(["--no-cache"] if refresh else []), "--reinstall", "--refresh-package", PACKAGE_NAME, spec]
         suffix = _detect_pipx_suffix(info)
-        pip_args = sorted({"--no-cache-dir", *preserved_pip_args})
-        return ["pipx", "install", *(["--global"] if _detect_pipx_is_global(info, run=runner, env=env_map) else []), *(["--backend", pipx_backend] if pipx_backend else []), "--force", "--python", _tool_python(info, which=resolve), *([f"--suffix={suffix}"] if suffix else []), f"--pip-args={' '.join(pip_args)}", spec]
+        cache_arg = "--no-cache" if (refresh and pipx_backend == "uv") else "--no-cache-dir"
+        pip_args = [cache_arg] if pipx_backend == "uv" else sorted({"--no-cache-dir", *preserved_pip_args})
+        return ["pipx", "install", *(["--verbose"] if refresh else []), *(["--global"] if _detect_pipx_is_global(info, run=runner, env=env_map) else []), *(["--backend", pipx_backend] if pipx_backend else []), "--force", "--python", _tool_python(info, which=resolve), *([f"--suffix={suffix}"] if suffix else []), f"--pip-args={' '.join(pip_args)}", spec]
     if info.method == "pip":
         is_user = os.path.abspath(info.executable) == os.path.abspath(sys.executable) and _path_under(Path(__file__), site.getusersitepackages())
         return [info.executable, "-m", "pip", "install", *(["--user"] if is_user else []), "--no-cache-dir", "--upgrade", spec]
@@ -606,12 +611,13 @@ def wait_for_pypi_simple_index(
 
 
 def _is_retryable_install_error(output: str, target_version: str) -> bool:
-    if not _RETRYABLE_INSTALL_RE.search(output) or any(marker in output.lower() for marker in _PERMANENT_INSTALL_MARKERS) or _PERMANENT_HTTP_STATUS_RE.search(output):
+    cleaned = _ANSI_RE.sub("", output)
+    if not _RETRYABLE_INSTALL_RE.search(cleaned) or any(marker in cleaned.lower() for marker in _PERMANENT_INSTALL_MARKERS) or _PERMANENT_HTTP_STATUS_RE.search(cleaned):
         return False
     ver_pat = re.compile(rf"(?<![A-Za-z0-9._-]){re.escape(target_version)}(?![A-Za-z0-9._-])")
-    if any(ver_pat.search(line) and any(m in line.lower() for m in _TARGET_PERMANENT_MARKERS) for line in output.splitlines()):
+    if any(ver_pat.search(line) and any(m in line.lower() for m in _TARGET_PERMANENT_MARKERS) for line in cleaned.splitlines()):
         return False
-    if match := _FROM_VERSIONS_RE.search(output):
+    if match := _FROM_VERSIONS_RE.search(cleaned):
         target_v = _parse_version(target_version)
         for tok in match.group(1).split(","):
             with suppress(ValueError):
@@ -700,19 +706,21 @@ def _resolve_remote_runners_target(*, runners_host: str | None, runners_user: st
     except _runners.RunnerError as exc:
         raise SelfUpdateError(str(exc)) from exc
     return effective_host, _validate_remote_path("--runners-root", runners_root), _validate_remote_path("--runners-venv-path", runners_venv_path)
-def _maybe_runner_venv(*, target: str, check: bool, dry_run: bool = False, skip_runner_venv: bool, allow_downgrade: bool, run: Callable[..., subprocess.CompletedProcess[str]], env: Mapping[str, str] | None, home: Path | None, cli_version: str | None = None) -> dict[str, Any] | None:
+def _maybe_runner_venv(*, target: str, check: bool, dry_run: bool = False, skip_runner_venv: bool, allow_downgrade: bool, run: Callable[..., subprocess.CompletedProcess[str]], env: Mapping[str, str] | None, home: Path | None, cli_version: str | None = None, refresh: bool = False) -> dict[str, Any] | None:
     if skip_runner_venv:
         return {"status": "skipped", "reason": "--skip-runner-venv"}
+    eff_env = ({**(os.environ if env is None else env), **_UV_REFRESH_ENV} if refresh else env)
     from . import runners as _runners
     try:
-        if (venv_path := _runners.detect_local_runner_venv(env=env, home=home)) is None:
+        eff_home = _runners._resolve_home(None, None) if (refresh and home is None and env is None) else home
+        if (venv_path := _runners.detect_local_runner_venv(env=eff_env, home=eff_home)) is None:
             return None
         if not allow_downgrade and cli_version is not None and _parse_version(cli_version) > _parse_version(target):
-            chk = _runners.check_runner_venv_update(venv_path, target=cli_version, allow_downgrade=False, run=run, env=env, home=home)
+            chk = _runners.check_runner_venv_update(venv_path, target=cli_version, allow_downgrade=False, run=run, env=eff_env, home=eff_home)
             if chk.get("ok") is False:
                 return chk
             return ({**chk, "target_version": target} if check else {"schema_version": _runners.SCHEMA_VERSION, "action": "upgrade", "host": "local", "venv_path": str(venv_path), "target": target, "dry_run": dry_run, "before_version": chk["current_version"], "after_version": chk["current_version"], "command": None, "affected_runners": [], "ok": True, "status": "up_to_date"}) if not chk["update_available"] else {"ok": False, "status": "version_mismatch", "venv_path": str(venv_path), "current_version": chk["current_version"], "target_version": cli_version, "pypi_version": target, "update_available": True, "error": f"installed CLI ({cli_version}) is ahead of PyPI latest ({target}) while runner venv ({venv_path}) is at {chk['current_version'] or 'missing'}; PyPI cannot synchronize runner venv to {cli_version} — install {cli_version} from your wheel/source checkout, pass `--version {target}`, or pass --skip-runner-venv"}
-        return _runners.check_runner_venv_update(venv_path, target=target, allow_downgrade=allow_downgrade, run=run, env=env, home=home) if check else _runners.upgrade_runner_venv(venv_path=venv_path, target=target, dry_run=dry_run, run=run, env=env, home=home, include_runners=False, allow_downgrade=allow_downgrade)
+        return _runners.check_runner_venv_update(venv_path, target=target, allow_downgrade=allow_downgrade, run=run, env=eff_env, home=eff_home) if check else _runners.upgrade_runner_venv(venv_path=venv_path, target=target, dry_run=dry_run, run=run, env=eff_env, home=eff_home, include_runners=False, allow_downgrade=allow_downgrade)
     except _runners.RunnerError as exc:
         return {"ok": False, "status": "error", "error": str(exc)}
 
@@ -873,7 +881,7 @@ def run_self_update(
     info, runner, resolver, env_map = (install_info if install_info is not None else detect_installation()), (subprocess.run if run is None else run), (shutil.which if which is None else which), (os.environ if env is None else env)
 
     def _run_chained(target: str, *, allow_downgrade: bool, cli_version: str | None = None, post_install: bool = False, cli_changing: bool = False) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
-        rv = _maybe_runner_venv(target=target, check=check, dry_run=dry_run, skip_runner_venv=skip_runner_venv, allow_downgrade=allow_downgrade, run=runner, env=env, home=home, cli_version=cli_version)
+        rv = _maybe_runner_venv(target=target, check=check, dry_run=dry_run, skip_runner_venv=skip_runner_venv, allow_downgrade=allow_downgrade, run=runner, env=env, home=home, cli_version=cli_version, refresh=refresh)
         rh = _run_runners_host_stage(host=remote_host, target=target, check=check, dry_run=dry_run, allow_downgrade=allow_downgrade, runners_root=remote_root, runners_venv_path=remote_venv, run=runner, env=env, home=home, cli_version=cli_version) if remote_host is not None else None
         sr = _run_sync_rules_stage(check=check, dry_run=dry_run, env=env, home=home, post_install_info=info if post_install else None, verify_info=None if post_install else info, run=runner, _pending_out=_sync_pending_out, _lock_stack=_sync_lock_stack, preview_from_version=current_version if cli_changing else None, target_version=target if (check or dry_run) else (cli_version or target)) if sync_rules else None
         return rv, sr, rh
@@ -912,15 +920,19 @@ def run_self_update(
     cmd_env: dict[str, str] | None = None
 
     def _plan_install() -> tuple[list[str], dict[str, str] | None, dict[str, str] | None]:
-        planned_argv = build_update_command(info, target, which=resolver, run=runner, env=env_map)
+        planned_argv = build_update_command(info, target, which=resolver, run=runner, env=env_map, refresh=refresh)
+        uv_env = _UV_REFRESH_ENV if refresh else {"UV_NO_CACHE": "1"}
         if info.method == "uv":
             uv_venv = Path(info.executable).parent.parent
             if not uv_venv.parent.is_dir():
                 raise SelfUpdateError(f"uv tool directory not found: {uv_venv.parent}")
-            c_env = {"UV_NO_CACHE": "1", "UV_TOOL_DIR": str(uv_venv.parent), "UV_TOOL_BIN_DIR": _uv_tool_bin_dir(uv_venv)}
+            c_env = {**uv_env, "UV_TOOL_DIR": str(uv_venv.parent), "UV_TOOL_BIN_DIR": _uv_tool_bin_dir(uv_venv)}
             return planned_argv, c_env, {**env_map, **c_env}
         if info.method == "pipx":
-            c_env = {"UV_NO_CACHE": "1"}
+            c_env = dict(uv_env)
+            return planned_argv, c_env, {**env_map, **c_env}
+        if refresh:
+            c_env = dict(_UV_REFRESH_ENV)
             return planned_argv, c_env, {**env_map, **c_env}
         return planned_argv, None, run_env
 
