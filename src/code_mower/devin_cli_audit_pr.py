@@ -1047,13 +1047,12 @@ def _snapshot_disposable_tree(
 def _read_checkout_ignorecase(clone_path: Path) -> str:
     """Read ``core.ignorecase`` from the clean pre-review clone."""
 
-    proc = subprocess.run(
-        ["git", "-C", str(clone_path), "config", "--bool", "--get", "core.ignorecase"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=15,
-    )
+    cmd = ["git", "-C", str(clone_path), "config", "--bool", "--get", "core.ignorecase"]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=15)
+    if proc.returncode not in (0, 1):
+        raise subprocess.CalledProcessError(
+            proc.returncode, cmd, output=proc.stdout, stderr=proc.stderr
+        )
     return "true" if proc.returncode == 0 and proc.stdout.strip().lower() == "true" else "false"
 
 
@@ -1171,8 +1170,10 @@ def _verify_disposable_checkout_after(
         return
     if any(
         any((part.lower() if fold else part) == ".git" for part in rel.split("/"))
+        or (rel.rsplit("/", 1)[-1].lower() if fold else rel.rsplit("/", 1)[-1]) == ".gitignore"
         or rel.startswith(":")
         or after_snapshot[rel][0] == "symlink"
+        or (after_snapshot[rel][0] == "dir" and (after_snapshot[rel][1] & 0o700) != 0o700)
         for rel in added_paths
     ):
         raise NoTrustworthyVerdictError(dirty_msg)
@@ -1777,7 +1778,12 @@ def _do_audit_pr(config: AuditConfig) -> AuditResult:
                 gitignores=before_gitignores,
                 ignorecase=before_ignorecase,
             )
-        except (OSError, RecursionError, subprocess.TimeoutExpired) as exc:
+        except (
+            OSError,
+            RecursionError,
+            subprocess.CalledProcessError,
+            subprocess.TimeoutExpired,
+        ) as exc:
             raise NoTrustworthyVerdictError(
                 "could not verify the disposable Devin CLI checkout before the "
                 "review; no trustworthy verdict available"
