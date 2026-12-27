@@ -108,7 +108,7 @@ _GH_TRANSIENT_NETWORK_RE = re.compile(
     r"temporary failure in name resolution)",
     re.IGNORECASE,
 )
-_RETRY_AFTER_RE = re.compile(r"(?i)\bretry-after\s*:\s*([0-9]+(?:\.[0-9]+)?|[A-Z][a-z]{2},\s+[^\r\n;]+)")
+_RETRY_AFTER_RE = re.compile(r"(?im)\bretry-after\s*:\s*([^\r\n]*)")
 _RETRY_AFTER_NUM_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?\Z")
 _GH_HTTP_STATUS_LINE_RE = re.compile(r"^HTTP/\d(?:\.\d)?\s+(\d{3})\b[^\n]*\n")
 CONSISTENT_REPO_VARS, RETIRED_REPO_VARS = ("CODE_MOWER_DECISION_AUTHORITIES", "CODE_MOWER_OWNER_LOGIN"), ("CODE_MOWER_CANDIDATE_RUN_ID",)
@@ -200,7 +200,7 @@ def _split_gh_include_output(stdout: str) -> tuple[int | None, Mapping[str, str]
         if not (match := _GH_HTTP_STATUS_LINE_RE.match(body)):
             break
         code = int(match.group(1))
-        status_code = code if (code in _SAFE_HTTP_STATUS_CODES or 200 <= code < 300) else None
+        status_code = code if 100 <= code <= 599 else None
         header_block, body = body.split("\n\n", 1) if "\n\n" in body else (body, "")
         headers = email.message_from_string(header_block.split("\n", 1)[1] if "\n" in header_block else "")
     return status_code, headers, body
@@ -299,8 +299,13 @@ def _default_gh_api(
         except subprocess.TimeoutExpired as exc:
             out_txt = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout if isinstance(exc.stdout, str) else "")
             err_txt = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr if isinstance(exc.stderr, str) else "")
-            hdr_st, resp_hdrs, _ = _split_gh_include_output(out_txt) if can_retry else (None, {}, out_txt)
-            if attempt < total_attempts and (delay := _gh_api_retry_delay(attempt, status=hdr_st, stderr=err_txt, headers=resp_hdrs, initial_delay=initial_delay, max_delay=max_delay, max_retry_after=max_retry_after, random_fn=rand_fn)) is not None:
+            hdr_st, resp_hdrs, resp_body = _split_gh_include_output(out_txt) if can_retry else (None, {}, out_txt)
+            st = (hdr_st if hdr_st >= 400 else None) if hdr_st is not None else _sanitized_http_status(err_txt, resp_body)
+            if (
+                attempt < total_attempts
+                and (st is None or _is_retryable_gh_api_failure(st, err_txt, resp_body, resp_hdrs))
+                and (delay := _gh_api_retry_delay(attempt, status=st, stderr=err_txt, headers=resp_hdrs, initial_delay=initial_delay, max_delay=max_delay, max_retry_after=max_retry_after, random_fn=rand_fn)) is not None
+            ):
                 if delay > 0:
                     sleep_fn(delay)
                 continue
@@ -311,14 +316,13 @@ def _default_gh_api(
         hdr_status, resp_headers, resp_body = _split_gh_include_output(stdout_raw) if can_retry else (None, {}, stdout_raw)
         if proc.returncode == 0:
             if not resp_body.strip():
-                return {}, (hdr_status if hdr_status is not None else (204 if norm_method == "DELETE" else 200)), None
+                return {}, (hdr_status if (hdr_status is not None and 200 <= hdr_status < 300) else (204 if norm_method == "DELETE" else 200)), None
             return (parsed, 200, None) if (parsed := _json_or_none(resp_body)) is not None else (None, 200, "invalid JSON response")
         stderr_txt = proc.stderr if isinstance(proc.stderr, str) else ""
-        st = _sanitized_http_status(stderr_txt, resp_body)
-        if st is None and hdr_status in _SAFE_HTTP_STATUS_CODES:
-            st = hdr_status
-        if attempt < total_attempts and _is_retryable_gh_api_failure(st, stderr_txt, resp_body, resp_headers):
-            delay = _gh_api_retry_delay(attempt, status=st, stderr=stderr_txt, headers=resp_headers, initial_delay=initial_delay, max_delay=max_delay, max_retry_after=max_retry_after, random_fn=rand_fn)
+        raw_st = hdr_status if hdr_status is not None else _sanitized_http_status(stderr_txt, resp_body)
+        st = raw_st if raw_st in _SAFE_HTTP_STATUS_CODES else None
+        if attempt < total_attempts and _is_retryable_gh_api_failure(raw_st, stderr_txt, resp_body, resp_headers):
+            delay = _gh_api_retry_delay(attempt, status=raw_st, stderr=stderr_txt, headers=resp_headers, initial_delay=initial_delay, max_delay=max_delay, max_retry_after=max_retry_after, random_fn=rand_fn)
             if delay is not None:
                 if delay > 0:
                     sleep_fn(delay)

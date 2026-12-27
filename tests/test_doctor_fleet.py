@@ -1551,12 +1551,25 @@ class DoctorFleetTests(unittest.TestCase):
         self.assertIsNone(doctor_fleet._gh_api_retry_delay(1, status=429, stderr="", headers={"Retry-After": "Wed, 21 Oct 2026 07:27:55 GMT"}, initial_delay=0.5, max_delay=4.0, max_retry_after=10.0, random_fn=lambda: 0.0, now_fn=lambda: base_now))
         self.assertEqual(doctor_fleet._gh_api_retry_delay(1, status=403, stderr="", headers={"x-ratelimit-remaining": "0", "x-ratelimit-reset": str(int(base_now.timestamp()) + 3)}, initial_delay=0.5, max_delay=4.0, max_retry_after=10.0, random_fn=lambda: 0.0, now_fn=lambda: base_now), 3.0)
         self.assertIsNone(doctor_fleet._gh_api_retry_delay(1, status=403, stderr="", headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(int(base_now.timestamp()) + 300)}, initial_delay=0.5, max_delay=4.0, max_retry_after=10.0, random_fn=lambda: 0.0, now_fn=lambda: base_now))
-        # TimeoutExpired preserves any already-received rate-limit headers instead of discarding cooldowns.
-        to_sleeps: list[float] = []
-        to_rl = subprocess.TimeoutExpired(["gh"], 5.0, output=b"HTTP/2.0 429 Too Many Requests\r\nRetry-After: 120\r\n\r\n")
-        with patch.object(doctor_fleet.shutil, "which", return_value="gh"), patch.object(doctor_fleet.subprocess, "run", side_effect=[to_rl]) as to_run:
-            self.assertEqual(doctor_fleet._default_gh_api("repos/owner/repo", max_attempts=3, max_retry_after=10.0, sleep=to_sleeps.append, random_fn=lambda: 0.0), (None, None, "TimeoutExpired"))
-        self.assertEqual((to_run.call_count, to_sleeps), (1, []))
+        # TimeoutExpired preserves received rate-limit headers and fails closed on permanent HTTP statuses; malformed stderr Retry-After fails closed.
+        for label, to_exc in (
+            ("timeout_429_long", subprocess.TimeoutExpired(["gh"], 5.0, output=b"HTTP/2.0 429 Too Many Requests\r\nRetry-After: 120\r\n\r\n")),
+            ("timeout_404_body_503", subprocess.TimeoutExpired(["gh"], 5.0, output=b"HTTP/2.0 404 Not Found\r\n\r\n{\"message\":\"saw HTTP 503\"}")),
+            ("timeout_403_perm", subprocess.TimeoutExpired(["gh"], 5.0, output=b"HTTP/2.0 403 Forbidden\r\n\r\n", stderr=b"gh: Resource not accessible (HTTP 403)")),
+            ("timeout_400", subprocess.TimeoutExpired(["gh"], 5.0, output=b"HTTP/2.0 400 Bad Request\r\n\r\n")),
+            ("timeout_malformed_stderr_ra", subprocess.TimeoutExpired(["gh"], 5.0, stderr=b"gh: Service Unavailable (HTTP 503)\nRetry-After: 2seconds")),
+        ):
+            to_sleeps: list[float] = []
+            with self.subTest(case=label), patch.object(doctor_fleet.shutil, "which", return_value="gh"), patch.object(doctor_fleet.subprocess, "run", side_effect=[to_exc]) as to_run:
+                self.assertEqual(doctor_fleet._default_gh_api("repos/owner/repo", max_attempts=3, max_retry_after=10.0, sleep=to_sleeps.append, random_fn=lambda: 0.0), (None, None, "TimeoutExpired"))
+            self.assertEqual((to_run.call_count, to_sleeps), (1, []))
+        # Stalled 200 body containing "HTTP 404" text still retries because the authoritative HTTP status line is 200.
+        stalled_200 = subprocess.TimeoutExpired(["gh"], 5.0, output=b"HTTP/2.0 200 OK\r\n\r\n{\"note\":\"HTTP 404 in logs\"")
+        stalled_sleeps: list[float] = []
+        with patch.object(doctor_fleet.shutil, "which", return_value="gh"), patch.object(doctor_fleet.subprocess, "run", side_effect=[stalled_200, ok_proc]) as s200_run:
+            self.assertEqual(doctor_fleet._default_gh_api("repos/owner/repo", max_attempts=3, initial_delay=0.5, sleep=stalled_sleeps.append, random_fn=lambda: 0.0), ({"ok": True}, 200, None))
+        self.assertEqual((s200_run.call_count, stalled_sleeps), (2, [0.5]))
+        self.assertIsNone(doctor_fleet._gh_api_retry_delay(1, status=503, stderr="Retry-After: 2seconds", headers={}, initial_delay=0.5, max_delay=4.0, max_retry_after=10.0, random_fn=lambda: 0.0))
 
         # 3. Non-retryable failures fail fast (1 call, 0 sleeps): 403 permission/SAML/repo-name, 404/401/422, auth error, OSError, and mutating methods / body.
         for label, method, body, outcome, exp_status, exp_err in (
