@@ -429,9 +429,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     dogfood.add_argument("--include-reports", action="store_true")
     dogfood.add_argument(
+        "--force-catalog-snapshot",
+        action="store_true",
+        help="always emit provider_catalog_snapshot events, bypassing the local 24h TTL cache",
+    )
+    dogfood.add_argument(
         "--yes",
         action="store_true",
-        help="perform the network upload; without this, dogfood is a dry run",
+        help="perform the network upload (applies 24h local catalog snapshot throttling); without this, dogfood is a dry run",
     )
     dogfood.add_argument("--timeout", type=float, default=20.0)
     dogfood.add_argument("--json", action="store_true")
@@ -734,6 +739,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     repo_sync.add_argument("--include-reports", action="store_true")
     repo_sync.add_argument(
+        "--force-catalog-snapshot",
+        action="store_true",
+        help="always emit provider_catalog_snapshot events, bypassing the local 24h TTL cache",
+    )
+    repo_sync.add_argument(
         "--yes",
         action="store_true",
         help="perform network uploads; without this, repo-sync is a dry run",
@@ -915,6 +925,7 @@ def main(argv: list[str] | None = None) -> int:
                 include_reports=args.include_reports,
                 yes=args.yes,
                 timeout=args.timeout,
+                force_catalog_snapshot=args.force_catalog_snapshot,
             )
             if args.json:
                 print(json.dumps(result, indent=2, sort_keys=True))
@@ -1093,6 +1104,7 @@ def main(argv: list[str] | None = None) -> int:
                 yes=args.yes,
                 timeout=args.timeout,
                 events=args.event,
+                force_catalog_snapshot=args.force_catalog_snapshot,
             )
             if args.json:
                 print(json.dumps(result, indent=2, sort_keys=True))

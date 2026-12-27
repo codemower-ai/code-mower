@@ -75,6 +75,7 @@ from .events import (
     normalize_event,
     parse_event_args,
     parse_event_file_candidates,
+    provider_catalog_snapshot_event_id,
     run_gh_pr_list,
     run_gh_run_list,
     safe_event_type,
@@ -100,9 +101,11 @@ from .manifest import (
 )
 from .reports import included_report_payloads
 from .operations import (
+    DEFAULT_PROVIDER_CATALOG_TTL_SECONDS,
     PRODUCTIVITY_BASELINE_TRUST_GUIDANCE,
     board_snapshot_upload,
     catch_up_upload,
+    default_provider_catalog_state_path,
     dogfood_upload,
     parse_repo_sync_spec,
     pr_outcomes_upload,
@@ -280,6 +283,9 @@ __all__ = [
     "build_dogfood_dry_run_preview",
     "build_dogfood_plan",
     "build_provider_catalog_snapshot_events",
+    "provider_catalog_snapshot_event_id",
+    "DEFAULT_PROVIDER_CATALOG_TTL_SECONDS",
+    "default_provider_catalog_state_path",
     "build_workflow_run_event",
     "count_normalized_productivity_window_events",
     "is_normalized_productivity_window_event",

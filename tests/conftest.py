@@ -66,10 +66,13 @@ def _real_audit_cache_guard() -> Any:
 def _isolate_audit_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home = tmp_path / "home"
     cache = tmp_path / "xdg-cache"
+    state = tmp_path / "xdg-state"
     home.mkdir()
     cache.mkdir()
+    state.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
     monkeypatch.setenv(
         "CODE_MOWER_VERDICT_ARTIFACT_DIR",
         str(cache / "code-mower-audits" / "verdicts"),

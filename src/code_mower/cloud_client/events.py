@@ -52,6 +52,11 @@ from .work_types import validate_work_type_metadata
 
 
 EVENT_SCHEMA = "code_mower.benchmarkEvent.v1"
+_PROVIDER_CATALOG_NAMESPACE = uuid.uuid5(
+    uuid.NAMESPACE_URL,
+    "https://codemower.com/events/provider-catalog-snapshot/v1",
+)
+_PROVIDER_CATALOG_VOLATILE_DIMENSION_KEYS = frozenset({"created_at", "probed_at"})
 CONTROLLER_EVENT_TYPES = frozenset({
     "controller_decision", "merge_decision", "queue_state_snapshot", "owner_intervention",
 })
@@ -315,6 +320,39 @@ def build_workflow_run_event(
     return normalize_event(event, "workflow_run")
 
 
+def provider_catalog_snapshot_event_id(
+    *,
+    repo_slug: str,
+    team_id: str,
+    install_id: str,
+    lane_id: str,
+    tool: Mapping[str, Any],
+    dimensions: Mapping[str, Any],
+    metrics: Mapping[str, Any],
+) -> str:
+    """Return a content-addressed UUIDv5 for idempotent catalog snapshot dedup."""
+
+    canonical_tool = {k: v for k, v in tool.items() if k != "source"}
+    canonical_dimensions = {
+        k: v for k, v in dimensions.items()
+        if k not in _PROVIDER_CATALOG_VOLATILE_DIMENSION_KEYS
+    }
+    canonical_key = json.dumps(
+        {
+            "repo_slug": str(repo_slug or "").strip().lower(),
+            "team_id": str(team_id or "").strip(),
+            "install_id": str(install_id or "").strip(),
+            "lane_id": str(lane_id or "").strip(),
+            "tool": canonical_tool,
+            "dimensions": canonical_dimensions,
+            "metrics": metrics,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return str(uuid.uuid5(_PROVIDER_CATALOG_NAMESPACE, canonical_key))
+
+
 def build_provider_catalog_snapshot_events(
     *,
     repo_slug: str,
@@ -340,7 +378,7 @@ def build_provider_catalog_snapshot_events(
         )
         event = {
             "schema": EVENT_SCHEMA,
-            "event_id": str(uuid.uuid4()),
+            "event_id": "",
             "event_type": "provider_catalog_snapshot",
             "created_at": utc_now(),
             "repo_slug": repo_slug,
@@ -367,6 +405,15 @@ def build_provider_catalog_snapshot_events(
                 **detail,
             },
         }
+        event["event_id"] = provider_catalog_snapshot_event_id(
+            repo_slug=repo_slug,
+            team_id=team_id,
+            install_id=install_id,
+            lane_id=lane_id,
+            tool=tool,
+            dimensions=event["dimensions"],
+            metrics=event["metrics"],
+        )
         events.append(normalize_event(event, "provider_catalog_snapshot"))
     return events
 
