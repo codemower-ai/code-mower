@@ -1510,6 +1510,7 @@ class DoctorFleetTests(unittest.TestCase):
             ("http_503", subprocess.CompletedProcess(["gh"], 1, "", "gh: Service Unavailable (HTTP 503)")),
             ("http_504", subprocess.CompletedProcess(["gh"], 1, "", "gh: Gateway Timeout (HTTP 504)")),
             ("net_reset", subprocess.CompletedProcess(["gh"], 1, "", 'Get "https://api.github.com/repos/o/r": connection reset by peer')),
+            ("http_200_midstream_eof", subprocess.CompletedProcess(["gh"], 1, "HTTP/2.0 200 OK\r\n\r\n{\"partial\":", "unexpected EOF")),
             ("timeout_expired", subprocess.TimeoutExpired(["gh"], 5.0)),
         ):
             sleeps: list[float] = []
@@ -1551,6 +1552,8 @@ class DoctorFleetTests(unittest.TestCase):
         self.assertIsNone(doctor_fleet._gh_api_retry_delay(1, status=429, stderr="", headers={"Retry-After": "Wed, 21 Oct 2026 07:27:55 GMT"}, initial_delay=0.5, max_delay=4.0, max_retry_after=10.0, random_fn=lambda: 0.0, now_fn=lambda: base_now))
         self.assertEqual(doctor_fleet._gh_api_retry_delay(1, status=403, stderr="", headers={"x-ratelimit-remaining": "0", "x-ratelimit-reset": str(int(base_now.timestamp()) + 3)}, initial_delay=0.5, max_delay=4.0, max_retry_after=10.0, random_fn=lambda: 0.0, now_fn=lambda: base_now), 3.0)
         self.assertIsNone(doctor_fleet._gh_api_retry_delay(1, status=403, stderr="", headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(int(base_now.timestamp()) + 300)}, initial_delay=0.5, max_delay=4.0, max_retry_after=10.0, random_fn=lambda: 0.0, now_fn=lambda: base_now))
+        for bad_reset in ("²", "9" * 5000):
+            self.assertIsNone(doctor_fleet._gh_api_retry_delay(1, status=403, stderr="", headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": bad_reset}, initial_delay=0.5, max_delay=4.0, max_retry_after=10.0, random_fn=lambda: 0.0, now_fn=lambda: base_now))
         # TimeoutExpired preserves received rate-limit headers and fails closed on permanent HTTP statuses; malformed stderr Retry-After fails closed.
         for label, to_exc in (
             ("timeout_429_long", subprocess.TimeoutExpired(["gh"], 5.0, output=b"HTTP/2.0 429 Too Many Requests\r\nRetry-After: 120\r\n\r\n")),

@@ -241,9 +241,10 @@ def _extract_gh_cooldown(
         return True, _parse_retry_after_value(match.group(1), now_fn=now_fn)
     if (_header_get_ci(headers, "X-RateLimit-Remaining") or "").strip() == "0":
         reset = (_header_get_ci(headers, "X-RateLimit-Reset") or "").strip()
-        if reset.isdigit():
+        if reset.isascii() and reset.isdigit() and len(reset) <= 18:
             now_ts = (now_fn() if now_fn is not None else datetime.now(timezone.utc)).astimezone(timezone.utc).timestamp()
-            return True, max(0.0, float(int(reset)) - now_ts)
+            delta = float(int(reset)) - now_ts
+            return True, (max(0.0, delta) if math.isfinite(delta) else None)
         return True, None
     if status in (403, 429):
         return True, _GH_SECONDARY_RATE_LIMIT_MIN_WAIT
@@ -253,12 +254,11 @@ def _extract_gh_cooldown(
 def _is_retryable_gh_api_failure(status: int | None, stderr: str, body: str, headers: Mapping[str, str] | None = None) -> bool:
     if status in _GH_RETRYABLE_HTTP_STATUSES:
         return True
-    combined = f"{stderr}\n{body}"
     if status == 403:
         if _header_get_ci(headers, "Retry-After") is not None or (_header_get_ci(headers, "X-RateLimit-Remaining") or "").strip() == "0":
             return True
-        return bool(_GH_403_RATE_LIMIT_RE.search(combined))
-    return status is None and bool(_GH_TRANSIENT_NETWORK_RE.search(combined))
+        return bool(_GH_403_RATE_LIMIT_RE.search(f"{stderr}\n{body}"))
+    return (status is None or 200 <= status < 300) and bool(_GH_TRANSIENT_NETWORK_RE.search(stderr))
 
 
 def _gh_api_retry_delay(
