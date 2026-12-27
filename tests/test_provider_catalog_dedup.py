@@ -155,7 +155,7 @@ class TestProviderCatalogSnapshotDedup(unittest.TestCase):
                 "createdAt": "2026-09-01T00:00:00Z", "reportCount": 0, "reportKinds": [],
                 "acceptedEventCount": 2, "duplicateEventCount": 0, "eventCount": 2,
                 "eventTypes": ["dogfood_upload", "provider_catalog_snapshot"],
-                "aggregateRefreshStatus": "ok", "reportTextStored": False,
+                "aggregateRefreshStatus": "complete", "reportTextStored": False,
             }
             for rejected in (
                 {**OK_UPLOAD, "status": 500},
@@ -207,6 +207,18 @@ class TestProviderCatalogSnapshotDedup(unittest.TestCase):
                 {**OK_UPLOAD, "response": {k: v for k, v in valid_ingest.items() if k != "stored"}},
                 {**OK_UPLOAD, "response": {**valid_ingest, "acceptedEventCount": 1, "eventCount": 2, "duplicateEventCount": 0}},
                 {**OK_UPLOAD, "response": {**valid_ingest, "acceptedEventCount": 2, "eventCount": 1, "duplicateEventCount": 0}},
+                {**OK_UPLOAD, "response": {**valid_ingest, "eventTypes": []}},
+                {**OK_UPLOAD, "response": {**valid_ingest, "eventTypes": ["dogfood_upload"]}},
+                {**OK_UPLOAD, "response": {**valid_ingest, "eventCount": 1, "duplicateEventCount": 1}},
+                {**OK_UPLOAD, "response": {**valid_ingest, "eventCount": 0, "duplicateEventCount": 2, "eventTypes": ["dogfood_upload"]}},
+                {**OK_UPLOAD, "response": {**valid_ingest, "eventCount": 1, "duplicateEventCount": 1, "eventTypes": ["unrelated_event"]}},
+                {**OK_UPLOAD, "response": {**valid_ingest, "uploadId": ""}},
+                {**OK_UPLOAD, "response": {**valid_ingest, "createdAt": "not-a-timestamp"}},
+                {**OK_UPLOAD, "response": {**valid_ingest, "aggregateRefreshStatus": "failed"}},
+                {**OK_UPLOAD, "response": {**valid_ingest, "reportCount": 1, "reportKinds": ["summary"]}},
+                {**OK_UPLOAD, "response": {**valid_ingest, "reportCount": 0, "reportKinds": ["summary"]}},
+                {**OK_UPLOAD, "response": {k: v for k, v in {**valid_ingest, "reportKinds": ["summary"]}.items() if k != "reportCount"}},
+                {**OK_UPLOAD, "response": {**valid_ingest, "reportTextStored": "yes"}},
                 {**OK_UPLOAD, "response": {**valid_ingest, "errorCount": 1}},
                 {**OK_UPLOAD, "response": {**valid_ingest, "accepted": 2}},
             ):
@@ -214,6 +226,44 @@ class TestProviderCatalogSnapshotDedup(unittest.TestCase):
                     with mock.patch.object(cloud_operations, "post_upload_payload", return_value=rejected):
                         self._dogfood(repo_dir, state_path, yes=True)
                     self.assertFalse(state_path.exists())
+
+            # Partial-duplicate receipt claiming more inserted events of a type than sent fails closed.
+            self.assertFalse(
+                cloud_operations._upload_accepted(
+                    {
+                        **OK_UPLOAD,
+                        "response": {
+                            **valid_ingest,
+                            "acceptedEventCount": 3,
+                            "eventCount": 2,
+                            "duplicateEventCount": 1,
+                            "eventTypes": ["dogfood_upload"],
+                        },
+                    },
+                    sent_event_count=3,
+                    sent_event_type_counts={"dogfood_upload": 1, "provider_catalog_snapshot": 2},
+                    sent_report_count=0,
+                    sent_report_kinds=frozenset(),
+                )
+            )
+            self.assertTrue(
+                cloud_operations._upload_accepted(
+                    {
+                        **OK_UPLOAD,
+                        "response": {
+                            **valid_ingest,
+                            "acceptedEventCount": 3,
+                            "eventCount": 2,
+                            "duplicateEventCount": 1,
+                            "eventTypes": ["provider_catalog_snapshot"],
+                        },
+                    },
+                    sent_event_count=3,
+                    sent_event_type_counts={"dogfood_upload": 1, "provider_catalog_snapshot": 2},
+                    sent_report_count=0,
+                    sent_report_kinds=frozenset(),
+                )
+            )
 
             # Explicit catalog event with colliding (even whitespace-padded) deterministic ID is kept once.
             explicit = _fake_catalog_factory(["1.0.0"])(repo_slug="owner/repo", team_id="team-1", install_id="inst-1", source="explicit")[0]
@@ -227,7 +277,8 @@ class TestProviderCatalogSnapshotDedup(unittest.TestCase):
             # Complete unambiguous receipts (real /api/ingest and strict legacy counts) populate cache.
             for accepted in (
                 {**OK_UPLOAD, "response": valid_ingest},
-                {**OK_UPLOAD, "response": {**valid_ingest, "eventCount": 1, "duplicateEventCount": 1}},
+                {**OK_UPLOAD, "response": {**valid_ingest, "eventCount": 1, "duplicateEventCount": 1, "eventTypes": ["dogfood_upload"]}},
+                {**OK_UPLOAD, "response": {**valid_ingest, "eventCount": 0, "duplicateEventCount": 2, "eventTypes": []}},
                 {**OK_UPLOAD, "response": {"ok": True, "stored": 2}},
                 {**OK_UPLOAD, "response": {"ok": True, "inserted": 1, "duplicate": 1}},
                 {**OK_UPLOAD, "response": {"ok": True, "accepted": 2, "inserted": 1, "duplicate": 1}},

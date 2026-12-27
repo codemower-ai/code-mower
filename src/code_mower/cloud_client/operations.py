@@ -542,6 +542,7 @@ def _provider_catalog_state_key(
 
 
 _OK_RESPONSE_STATUSES = frozenset({"ok", "accepted", "success", "succeeded", "stored", "uploaded", "ingested"})
+_INGEST_AGGREGATE_REFRESH_STATUSES = frozenset({"complete", "not_needed", "stale"})
 _INGEST_RECEIPT_KEYS = frozenset({
     "ok", "stored", "uploadId", "createdAt", "reportCount", "reportKinds",
     "acceptedEventCount", "duplicateEventCount", "eventCount", "eventTypes",
@@ -562,6 +563,12 @@ def _nonneg_int(value: Any) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
+def _unique_str_list(value: Any) -> list[str] | None:
+    if not isinstance(value, list) or not all(isinstance(item, str) and item == item.strip() and bool(item) for item in value):
+        return None
+    return value if len(set(value)) == len(value) else None
+
+
 def _single_response_count(response: Mapping[str, Any], keys: frozenset[str]) -> tuple[bool, int | None]:
     vals: list[int] = []
     for k in keys:
@@ -575,13 +582,69 @@ def _single_response_count(response: Mapping[str, Any], keys: frozenset[str]) ->
     return True, (vals[0] if vals else None)
 
 
-def _upload_accepted(upload_result: Mapping[str, Any], *, sent_event_count: int) -> bool:
+def _valid_ingest_receipt(
+    response: Mapping[str, Any],
+    *,
+    sent_event_count: int,
+    sent_event_type_counts: Mapping[str, int] | None = None,
+    sent_report_count: int | None = None,
+    sent_report_kinds: frozenset[str] | None = None,
+) -> bool:
+    if not set(response.keys()).issubset(_INGEST_RECEIPT_KEYS) or response.get("stored") is not True:
+        return False
+    acc = _nonneg_int(response.get("acceptedEventCount"))
+    ins = _nonneg_int(response.get("eventCount"))
+    dup = _nonneg_int(response.get("duplicateEventCount"))
+    if acc is None or ins is None or dup is None or acc != sent_event_count or (ins + dup) != sent_event_count:
+        return False
+    if "uploadId" in response and (not isinstance(response["uploadId"], str) or not response["uploadId"].strip()):
+        return False
+    if "createdAt" in response and _parse_utc_timestamp(response["createdAt"]) is None:
+        return False
+    if "reportTextStored" in response and not isinstance(response["reportTextStored"], bool):
+        return False
+    if "aggregateRefreshStatus" in response:
+        ars = response["aggregateRefreshStatus"]
+        if not isinstance(ars, str) or ars.strip().lower() not in _INGEST_AGGREGATE_REFRESH_STATUSES:
+            return False
+    rc = _nonneg_int(response["reportCount"]) if "reportCount" in response else None
+    if "reportCount" in response and (rc is None or (sent_report_count is not None and rc != sent_report_count)):
+        return False
+    rk = _unique_str_list(response["reportKinds"]) if "reportKinds" in response else None
+    if "reportKinds" in response and (rk is None or (sent_report_kinds is not None and set(rk) != sent_report_kinds)):
+        return False
+    if rc is not None and rk is not None and ((rc == 0) != (len(rk) == 0) or len(rk) > rc):
+        return False
+    if "eventTypes" in response:
+        et = _unique_str_list(response["eventTypes"])
+        if et is None or ((ins == 0) != (len(et) == 0)) or len(et) > ins:
+            return False
+        if sent_event_type_counts is not None:
+            et_set = set(et)
+            if (
+                not et_set.issubset(sent_event_type_counts)
+                or sum(sent_event_type_counts[t] for t in et_set) < ins
+                or any(c > dup and t not in et_set for t, c in sent_event_type_counts.items())
+            ):
+                return False
+    return True
+
+
+def _upload_accepted(
+    upload_result: Mapping[str, Any],
+    *,
+    sent_event_count: int,
+    sent_event_type_counts: Mapping[str, int] | None = None,
+    sent_report_count: int | None = None,
+    sent_report_kinds: frozenset[str] | None = None,
+) -> bool:
     """Return True only when an ingest response strictly proves all sent events were persisted.
 
-    Accepts only two strict-subset shapes and fails closed on any unknown or
-    ambiguous field:
+    Accepts only two strict-subset shapes and fails closed on any unknown,
+    contradictory, or ambiguous field:
     1. CodeMower `/api/ingest` receipts (`stored=True`,
-       `acceptedEventCount == eventCount + duplicateEventCount == sent_event_count`).
+       `acceptedEventCount == eventCount + duplicateEventCount == sent_event_count`,
+       plus internally consistent metadata/eventTypes).
     2. Simple legacy count receipts (`ok=True` plus unambiguous counts matching
        `sent_event_count`, disallowing ambiguous `accepted + duplicate` overlaps).
     """
@@ -597,17 +660,12 @@ def _upload_accepted(upload_result: Mapping[str, Any], *, sent_event_count: int)
         return False
     keys = set(response.keys())
     if "acceptedEventCount" in keys:
-        if not keys.issubset(_INGEST_RECEIPT_KEYS) or response.get("stored") is not True:
-            return False
-        acc = _nonneg_int(response.get("acceptedEventCount"))
-        ins = _nonneg_int(response.get("eventCount"))
-        dup = _nonneg_int(response.get("duplicateEventCount"))
-        return (
-            acc is not None
-            and ins is not None
-            and dup is not None
-            and acc == sent_event_count
-            and (ins + dup) == sent_event_count
+        return _valid_ingest_receipt(
+            response,
+            sent_event_count=sent_event_count,
+            sent_event_type_counts=sent_event_type_counts,
+            sent_report_count=sent_report_count,
+            sent_report_kinds=sent_report_kinds,
         )
     if not keys.issubset(_LEGACY_ALLOWED_KEYS):
         return False
@@ -869,11 +927,33 @@ def dogfood_upload(
         and str(payload.get("team_id") or "").strip() == resolved_team_id.strip()
         and str(payload.get("install_id") or "").strip() == resolved_install_id.strip()
     )
+    sent_events = payload.get("events", [])
+    sent_event_type_counts: dict[str, int] = {}
+    for e in sent_events:
+        if isinstance(e, Mapping) and (et := str(e.get("event_type") or "").strip()):
+            sent_event_type_counts[et] = sent_event_type_counts.get(et, 0) + 1
+    sent_reports = payload.get("reports")
+    sent_report_count = len(sent_reports) if isinstance(sent_reports, list) else None
+    sent_report_kinds = (
+        frozenset(
+            str(r.get("kind") or "").strip()
+            for r in sent_reports
+            if isinstance(r, Mapping) and str(r.get("kind") or "").strip()
+        )
+        if isinstance(sent_reports, list)
+        else None
+    )
     if (
         provider_catalog_events and expected_ids.issubset(posted_ids) and same_identity
         and not catalog_throttled and not had_explicit_collision
         and _is_positive_ttl(catalog_snapshot_ttl_seconds)
-        and _upload_accepted(upload_result, sent_event_count=len(payload.get("events", [])))
+        and _upload_accepted(
+            upload_result,
+            sent_event_count=len(sent_events),
+            sent_event_type_counts=sent_event_type_counts,
+            sent_report_count=sent_report_count,
+            sent_report_kinds=sent_report_kinds,
+        )
     ):
         _record_provider_catalog_snapshot(
             state_path=effective_catalog_state_path, state_key=catalog_state_key,
