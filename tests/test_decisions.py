@@ -706,9 +706,9 @@ Findings:
             self.assertEqual(decisions.main(["--pr", "624", "--repo", "acme/widget", "--resolves", "protected_path", "--post"]), 0)
         self.assertEqual(out.getvalue().strip(), "https://github.com/acme/widget/pull/624#issuecomment-99")
         self.assertEqual(m_run.call_count, 2)
-        self.assertEqual(m_run.call_args_list[0].args[0], ["gh", "api", "repos/acme/widget/pulls/624", "--jq", ".head.sha"])
+        self.assertEqual(m_run.call_args_list[0].args[0], ["gh", "api", "--hostname", "github.com", "repos/acme/widget/pulls/624", "--jq", ".head.sha"])
         post_call = m_run.call_args_list[1]
-        self.assertEqual(post_call.args[0], ["gh", "api", "--method", "POST", "repos/acme/widget/issues/624/comments", "--input", "-"])
+        self.assertEqual(post_call.args[0], ["gh", "api", "--hostname", "github.com", "--method", "POST", "repos/acme/widget/issues/624/comments", "--input", "-"])
         posted_body = json.loads(post_call.kwargs["input"])["body"]
         (rec,) = decisions.parse_decision_markers(posted_body)
         self.assertEqual((rec.id, rec.scope, rec.resolves, rec.by, rec.head_sha), (f"D-PROT-624-{HEAD_SHA[:7]}", "topic", "protected_path", "owner", HEAD_SHA))
@@ -723,8 +723,17 @@ Findings:
             self.assertEqual(decisions.main(["--pr", "624", "--repo", "acme/widget", "--resolves", "pr_size", "--head-sha", HEAD_SHA, "--post"]), 1)
         self.assertIn("gh: not logged in", err.getvalue())
 
-        # Malformed or incomplete gh api responses must fail closed instead of reporting success.
-        for bad_stdout in ("", "not json", "[]", "{}", '{"html_url": 123}'):
+        # Malformed, incomplete, or non-github.com gh api responses must fail closed instead of reporting success.
+        for bad_stdout in (
+            "",
+            "not json",
+            "[]",
+            "{}",
+            '{"html_url": 123}',
+            '{"html_url": "https://ghe.example.com/acme/widget/pull/624#issuecomment-1"}',
+            '{"html_url": "https://github.com@evil.example/acme/widget/pull/624#issuecomment-1"}',
+            '{"html_url": "http://github.com/acme/widget/pull/624#issuecomment-1"}',
+        ):
             with (
                 self.subTest(bad_stdout=bad_stdout),
                 mock.patch.dict(os.environ, {"GITHUB_TOKEN": ""}, clear=False),

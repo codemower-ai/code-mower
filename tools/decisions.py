@@ -14,6 +14,7 @@ import shlex
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, replace
 from typing import Any, Iterable, Mapping, Sequence
@@ -724,7 +725,7 @@ def _post_issue_comment(repo: str, issue_number: int, body: str, *, token: str =
         )
         return str((posted or {}).get("html_url") or "")
     proc = subprocess.run(
-        ["gh", "api", "--method", "POST", f"repos/{repo}/issues/{issue_number}/comments", "--input", "-"],
+        ["gh", "api", "--hostname", "github.com", "--method", "POST", f"repos/{repo}/issues/{issue_number}/comments", "--input", "-"],
         input=json.dumps({"body": body}),
         check=False,
         text=True,
@@ -739,6 +740,9 @@ def _post_issue_comment(repo: str, issue_number: int, body: str, *, token: str =
         raise RuntimeError(f"gh api returned invalid JSON: {exc}") from exc
     if not isinstance(posted, Mapping) or not isinstance(raw_url := posted.get("html_url"), str) or not (html_url := raw_url.strip()):
         raise RuntimeError("gh api response omitted comment html_url")
+    parsed_url = urllib.parse.urlsplit(html_url)
+    if parsed_url.scheme != "https" or parsed_url.netloc.lower() != "github.com" or not parsed_url.path.startswith("/"):
+        raise RuntimeError(f"gh api returned non-github.com comment html_url: {html_url!r}")
     return html_url
 
 
@@ -792,7 +796,7 @@ def _fetch_pr_head_sha(repo: str, pr_number: int, *, token: str = "") -> str:
         pr_obj = _github_request("GET", f"/repos/{repo}/pulls/{pr_number}", token=token)
         head = pr_obj.get("head") if isinstance(pr_obj, Mapping) else None
         return _validate_head_sha(str(head.get("sha") if isinstance(head, Mapping) else ""))
-    proc = subprocess.run(["gh", "api", f"repos/{repo}/pulls/{pr_number}", "--jq", ".head.sha"], check=False, text=True, capture_output=True, timeout=20)
+    proc = subprocess.run(["gh", "api", "--hostname", "github.com", f"repos/{repo}/pulls/{pr_number}", "--jq", ".head.sha"], check=False, text=True, capture_output=True, timeout=20)
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip() or f"gh api exited {proc.returncode}")
     return _validate_head_sha(proc.stdout.strip())
