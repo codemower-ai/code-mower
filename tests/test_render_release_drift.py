@@ -271,3 +271,132 @@ class RenderReleaseActiveDocDriftTests(unittest.TestCase):
         (repo / "docs/thin-onboarding.md").symlink_to(repo / "docs/install.md")
         (repo / "docs/docs-manifest.yml").write_text(yaml.safe_dump({"documents": [{"path": "docs/thin-onboarding.md", "status": "supporting"}]}), encoding="utf-8")
         self.assertRaisesRegex(ValueError, "refusing symlinked path", render_release.find_active_doc_version_drift, repo, "3.4.0")
+
+    def test_simulated_350_bump_syncs_readme_slack_and_preserves_historical_blocks(self) -> None:
+        repo = self._make_repo("3.4.0")
+        (repo / "README.md").write_text(
+            f"{render_release.START}\nplaceholder\n{render_release.END}\n"
+            "After v3.4.0 publication, use the\n"
+            "[`v3.4.0` guide](https://github.com/codemower-ai/code-mower/blob/v3.4.0/docs/try-in-10-minutes.md).\n"
+            "[v3.4.0 tree](https://github.com/codemower-ai/code-mower/tree/v3.4.0)\n"
+            "### What's New In v3.4.0\n"
+            "- Current highlights.\n"
+            f"{render_release.HIST_START}\n"
+            "### What's New In v3.3.1\n"
+            "- Prior highlights.\n"
+            "### What's New In v3.3.0\n"
+            "- Older highlights.\n"
+            f"{render_release.HIST_END}\n"
+            "v3.4.0 retains the basic Slack control surface introduced in v1.5.0 for one\n"
+            "| Area | v3.4.0 posture |\n"
+            "Rich Slack UX are outside v3.4.0. The current priorities\n"
+            "remain available in v3.4.0. It is separately installed.\n",
+            encoding="utf-8",
+        )
+        (repo / "docs/slack-setup.md").write_text(
+            "Slack in v1.5.0 and later is opt-in.\n"
+            "Live operation requires `code-mower==3.4.0`.\n"
+            "Metadata-only lifecycle summaries are included in v1.6.0.\n"
+            "Board links and rich Slack UX remain outside v3.4.0.\n"
+            "   ID; v3.4.0 still rejects organization-wide installation.\n"
+            "   Mower app in that same workspace. The v3.4.0 hosted app requests only the bot\n",
+            encoding="utf-8",
+        )
+        (repo / "docs/public-release-checklist.md").write_text(
+            "v3.4.0 uses the exact install pin `code-mower==3.4.0`.\n"
+            "Use [v3.4.0 qualification contract](v340-qualification.md) and [candidate runbook](v340-release-runbook.md).\n"
+            "- The v3.4.0 source defines package-index entrypoint `code-mower==3.4.0`\n"
+            "  (GitHub tag `v3.4.0`). Confirm that the tag and package version are published.\n"
+            "- The v3.4.0 supervised-pilot source includes Python 3.12+ hardening.\n"
+            "For example, published `v2.2.0` (`4820e59f`, PR `#1418`) verified ancestry from\n"
+            "`v2.1.0` (`#1402`, `e7a92096`) in its [source inventory](v220-qualification.md#source-inventory).\n",
+            encoding="utf-8",
+        )
+        (repo / "docs/docs-manifest.yml").write_text(yaml.safe_dump({"documents": [
+            {"path": "docs/install.md", "status": "canonical"},
+            {"path": "docs/pypi-release.md", "status": "canonical"},
+            {"path": "docs/slack-setup.md", "status": "canonical"},
+            {"path": "docs/public-release-checklist.md", "status": "canonical"},
+        ]}), encoding="utf-8")
+        for rel in ("docs/v340-release-notes.md", "docs/v340-qualification.md", "docs/v340-release-runbook.md"):
+            (repo / rel).write_text("synthetic\n", encoding="utf-8")
+        manifest = yaml.safe_load((repo / release_metadata.MANIFEST_PATH).read_text(encoding="utf-8"))
+        manifest.update(documents={**manifest["documents"], "notes": "docs/v340-release-notes.md", "qualification": "docs/v340-qualification.md", "runbook": "docs/v340-release-runbook.md"})
+        (repo / release_metadata.MANIFEST_PATH).write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
+        self.assertEqual(render_release.main(["--repo", str(repo), "--write"]), 0)
+        self.assertEqual(render_release.main(["--repo", str(repo), "--check"]), 0)
+
+        for rel in ("docs/v350-release-notes.md", "docs/v350-qualification.md", "docs/v350-release-runbook.md"):
+            (repo / rel).write_text("synthetic\n", encoding="utf-8")
+        (repo / "pyproject.toml").write_text('[project]\nname = "code-mower"\nversion = "3.5.0"\n', encoding="utf-8")
+        manifest.update(
+            version="3.5.0", previous_version="3.4.0", tag="v3.5.0", package_spec="code-mower==3.5.0",
+            documents={**manifest["documents"], "notes": "docs/v350-release-notes.md", "qualification": "docs/v350-qualification.md", "runbook": "docs/v350-release-runbook.md"},
+        )
+        (repo / release_metadata.MANIFEST_PATH).write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
+
+        with self.assertRaisesRegex(ValueError, "active-doc version drift detected"):
+            render_release.render(repo, check=True)
+        self.assertEqual(render_release.main(["--repo", str(repo), "--write"]), 0)
+        # --write must NOT silently relabel prior release highlights as the new release; --check still fails closed.
+        readme = (repo / "README.md").read_text(encoding="utf-8")
+        self.assertIn("### What's New In v3.4.0", readme)
+        self.assertNotIn("### What's New In v3.5.0", readme)
+        with self.assertRaisesRegex(ValueError, "stale readme-whats-new '3.4.0'"):
+            render_release.render(repo, check=True)
+        # Once the release author wraps v3.4.0 highlights in historical markers and adds v3.5.0, --check passes.
+        (repo / "README.md").write_text(
+            readme.replace(
+                "### What's New In v3.4.0\n- Current highlights.\n" + render_release.HIST_START,
+                "### What's New In v3.5.0\n- Next highlights.\n" + render_release.HIST_START + "\n### What's New In v3.4.0\n- Current highlights.",
+            ),
+            encoding="utf-8",
+        )
+        self.assertEqual(render_release.main(["--repo", str(repo), "--check"]), 0)
+
+        readme = (repo / "README.md").read_text(encoding="utf-8")
+        for expected in (
+            "[`v3.5.0` guide](https://github.com/codemower-ai/code-mower/blob/v3.5.0/docs/try-in-10-minutes.md)",
+            "[v3.5.0 tree](https://github.com/codemower-ai/code-mower/tree/v3.5.0)",
+            "### What's New In v3.5.0",
+            "### What's New In v3.4.0",
+            "### What's New In v3.3.1",
+            "### What's New In v3.3.0",
+            "v3.5.0 retains the basic Slack control surface introduced in v1.5.0",
+            "| Area | v3.5.0 posture |",
+            "are outside v3.5.0.",
+            "remain available in v3.5.0.",
+        ):
+            self.assertIn(expected, readme)
+
+        slack = (repo / "docs/slack-setup.md").read_text(encoding="utf-8")
+        for expected in (
+            "v1.5.0",
+            "v1.6.0",
+            "`code-mower==3.5.0`",
+            "remain outside v3.5.0.",
+            "v3.5.0 still rejects organization-wide installation.",
+            "The v3.5.0 hosted app requests only the bot",
+        ):
+            self.assertIn(expected, slack)
+        self.assertNotIn("3.4.0", slack)
+
+        checklist = (repo / "docs/public-release-checklist.md").read_text(encoding="utf-8")
+        for expected in (
+            "v3.5.0 uses the exact install pin `code-mower==3.5.0`.",
+            "[v3.5.0 qualification contract](v350-qualification.md)",
+            "[candidate runbook](v350-release-runbook.md)",
+            "The v3.5.0 source defines package-index entrypoint `code-mower==3.5.0`",
+            "(GitHub tag `v3.5.0`).",
+            "The v3.5.0 supervised-pilot source includes Python 3.12+ hardening.",
+            "published `v2.2.0`",
+            "`v2.1.0`",
+            "[source inventory](v220-qualification.md#source-inventory)",
+        ):
+            self.assertIn(expected, checklist)
+        self.assertNotIn("3.4.0", checklist)
+
+        # --check and --write are mutually exclusive.
+        with self.assertRaises(SystemExit) as cm:
+            render_release.main(["--repo", str(repo), "--check", "--write"])
+        self.assertNotEqual(cm.exception.code, 0)

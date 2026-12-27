@@ -34,7 +34,7 @@ _CLI_FLAGS = rf"(?:[ \t]+--[a-z][a-z0-9-]*(?:={_CLI_VAL}|[ \t]+{_CLI_VAL})?)*?"
 _PIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("package-spec", re.compile(rf"(?i)(?<![A-Za-z0-9_.-])code[-_.]+mower(?:\s*\[[A-Za-z0-9._,\s-]+\])?\s*==\s*v?({_PEP440_VER}){_VER_END}")),
     ("git-pin", re.compile(rf"(?i)(?<![A-Za-z0-9_.-])codemower-ai/code-mower(?:\.git)?@v({_PEP440_VER}){_VER_END}")),
-    ("github-tag-url", re.compile(rf"(?<![A-Za-z0-9.-])github\.com/codemower-ai/code-mower/(?:blob|releases/tag)/v({_PEP440_VER})(?:/|{_VER_END})")),
+    ("github-tag-url", re.compile(rf"(?<![A-Za-z0-9.-])github\.com/codemower-ai/code-mower/(?:blob|tree|releases/tag)/v({_PEP440_VER})(?:/|{_VER_END})")),
     ("source-identity", re.compile(rf"This source defines Code Mower `?v({_PEP440_VER})`?{_VER_END}")),
     ("cli-version-flag", re.compile(rf"(?<![A-Za-z0-9_.-])code-mower[ \t]+(?:self-update|upgrade){_CLI_FLAGS}[ \t]+--(?:version(?:[ \t]+|=)[\"']?v?|pin(?:[ \t]+|=)[\"']?v)({_PEP440_VER}){_VER_END}")),
     ("release-version-default", re.compile(rf"(?<![A-Za-z0-9_])RELEASE_VERSION=\"?\$\{{RELEASE_VERSION:-({_PEP440_VER})\}}\"?")),
@@ -49,7 +49,7 @@ _PIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("invite-start-here", re.compile(rf"(?<!\S)Start here \(v({_PEP440_VER})\):")),
     ("thin-onboarding-intro", re.compile(rf"(?<!\S)In `v({_PEP440_VER})`, Code Mower's standard onboarding\b")),
     ("thin-onboarding-callout", re.compile(rf"^>[ \t]+\*\*v({_PEP440_VER}) zero-workflow\b")),
-    ("current-version-phrase", re.compile(rf"\band remain available in current v({_PEP440_VER}){_VER_END}")),
+    ("current-version-phrase", re.compile(rf"(?<!\S)(?:and )?remain available in (?:current )?v({_PEP440_VER}){_VER_END}")),
     ("install-migration-intro", re.compile(rf"^In v({_PEP440_VER}), (?:new repositories use|legacy copied-workflow)\b")),
     ("confirm-tag-published", re.compile(rf"\bConfirm `v({_PEP440_VER})` is published\b")),
     ("use-tag-pin-below", re.compile(rf"\bbefore using the `v({_PEP440_VER})` pin below\b")),
@@ -65,9 +65,17 @@ _PIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("readme-after-pub", re.compile(rf"\bAfter v({_PEP440_VER}) publication, use the$")),
     ("rehearsal-sequence", re.compile(rf"^v({_PEP440_VER}) sequence\.")),
     ("rehearsal-candidate-first", re.compile(rf"\bFor v({_PEP440_VER}) build the merge-SHA candidate first\b")),
+    ("readme-slack-surface", re.compile(rf"^v({_PEP440_VER}) retains the basic Slack control surface\b")),
+    ("capabilities-posture-header", re.compile(rf"^\|\s*Area\s*\|\s*v({_PEP440_VER})\s+posture\s*\|")),
+    ("outside-current-version", re.compile(rf"\b(?:are|remain) outside v({_PEP440_VER}){_VER_END}")),
+    ("slack-still-rejects", re.compile(rf"(?<!\S)v({_PEP440_VER}) still rejects\b")),
+    ("slack-hosted-app", re.compile(rf"\bThe v({_PEP440_VER}) hosted app\b")),
+)
+_CHECK_ONLY_PIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("readme-whats-new", re.compile(rf"^### What's New In v({_PEP440_VER}){_VER_END}")),
 )
 _MD_TAG_LINK_RE = re.compile(
-    rf"\[([^\[\]\n]+)\]\((https?://github\.com/codemower-ai/code-mower/(?:blob|releases/tag)/v({_PEP440_VER})(?:/|{_VER_END})[^)\s]*)\)"
+    rf"\[([^\[\]\n]+)\]\((https?://github\.com/codemower-ai/code-mower/(?:blob|tree|releases/tag)/v({_PEP440_VER})(?:/|{_VER_END})[^)\s]*)\)"
 )
 _LABEL_VTAG_RE = re.compile(rf"(?<![A-Za-z0-9_.-])v({_PEP440_VER}){_VER_END}")
 _QUALIFICATION_LINK_RE = re.compile(rf"\[v({_PEP440_VER}) qualification contract\]\((v[0-9a-zA-Z._-]+-qualification\.md)\)")
@@ -272,6 +280,13 @@ def _scan_and_rewrite_doc(
                 s, e = m.start(1) - m.start(0), m.end(1) - m.start(0)
                 return f"{m.group(0)[:s]}{current_version}{m.group(0)[e:]}"
             updated = rx.sub(_sub, updated)
+        for kind, rx in _CHECK_ONLY_PIN_PATTERNS:
+            for m in rx.finditer(updated):
+                if (found := m.group(1)) != current_version:
+                    findings.append(
+                        f"{rel}:{lineno}: stale {kind} {found!r} (expected {current_version!r}; "
+                        "wrap prior release highlights in historical markers and add a new section)"
+                    )
         out_lines.append(updated + eol)
     if in_hist:
         raise ValueError(f"{rel}: unclosed {HIST_START} marker")
@@ -373,7 +388,9 @@ def main(argv: list[str] | None = None) -> int:
         )
     )
     parser.add_argument("--repo", type=Path, default=ROOT)
-    parser.add_argument("--check", action="store_true", help="Fail closed if release-facts regions or active-doc version pins are stale.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="Fail closed if release-facts regions or active-doc version pins are stale.")
+    mode.add_argument("--write", action="store_true", help="Write updated release-facts regions and active-doc version pins in place (default).")
     args = parser.parse_args(argv)
     try:
         changed = render(args.repo.expanduser().resolve(), check=args.check)

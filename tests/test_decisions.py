@@ -631,6 +631,118 @@ Findings:
         (record,) = decisions.parse_decision_markers(out.getvalue())
         self.assertEqual((record.id, record.head_sha, record.ref), ("D-WAIVE-F1", "", ""))
 
+    def test_turnkey_resolves_protected_path_and_pr_size_aliases_roundtrip(self) -> None:
+        from code_mower import cli
+        from code_mower.github_app import policy_parity
+
+        self.assertEqual(decisions._PROTECTED_PATH_TARGETS, policy_parity._PROTECTED_PATH_TARGETS)
+        self.assertEqual(decisions._PR_SIZE_TARGETS, policy_parity._PR_SIZE_TARGETS)
+        cases = [
+            *[(alias, "protected_path", f"D-PROT-624-{HEAD_SHA[:7]}") for alias in sorted(decisions._PROTECTED_PATH_TARGETS)],
+            *[(alias, "pr_size", f"D-SIZE-624-{HEAD_SHA[:7]}") for alias in sorted(decisions._PR_SIZE_TARGETS)],
+        ]
+        for alias, canonical, expected_id in cases:
+            with (
+                self.subTest(alias=alias),
+                mock.patch.dict(os.environ, {"GITHUB_TOKEN": ""}, clear=False),
+                mock.patch.object(decisions, "_detect_repo_slug", return_value="acme/widget"),
+                mock.patch.object(decisions, "_fetch_pr_head_sha", return_value=HEAD_SHA) as m_sha,
+                mock.patch.object(decisions, "_post_issue_comment") as m_post,
+                redirect_stdout(io.StringIO()) as out,
+            ):
+                self.assertEqual(decisions.main(["--pr", "624", "--resolves", alias]), 0)
+            m_sha.assert_called_once_with("acme/widget", 624, token="")
+            m_post.assert_not_called()
+            (rec,) = decisions.parse_decision_markers(out.getvalue())
+            self.assertEqual((rec.id, rec.scope, rec.resolves, rec.by, rec.finding_id, rec.head_sha, rec.ref), (expected_id, "topic", canonical, "owner", "", HEAD_SHA, HEAD_SHA))
+            comment = {"id": 701, "user": {"login": "repo-owner"}, "body": out.getvalue()}
+            if canonical == "protected_path":
+                _, ok = policy_parity.collect_trusted_decisions([comment], authorities=("repo-owner",), owner_authorities=("repo-owner",), head_sha=HEAD_SHA, pr_author="builder-bot")
+                _, bad = policy_parity.collect_trusted_decisions([comment], authorities=("repo-owner",), owner_authorities=("repo-owner",), head_sha="f" * 40, pr_author="builder-bot")
+            else:
+                ok = policy_parity.has_exact_head_pr_size_waiver([comment], authorities=("repo-owner",), owner_authorities=("repo-owner",), head_sha=HEAD_SHA, pr_author="builder-bot")
+                bad = policy_parity.has_exact_head_pr_size_waiver([comment], authorities=("repo-owner",), owner_authorities=("repo-owner",), head_sha="f" * 40, pr_author="builder-bot")
+            self.assertEqual((ok, bad), (True, False))
+
+        # `code-mower gate decide` delegation and custom --id/--ref/--json remain compatible.
+        with redirect_stdout(io.StringIO()) as out_j:
+            self.assertEqual(cli._gate_main(["decide", "--pr", "624", "--resolves", "PR_SIZE", "--id", "D-CUSTOM", "--ref", "#1596", "--head-sha", HEAD_SHA, "--json"]), 0)
+        payload = json.loads(out_j.getvalue())["decision"]
+        self.assertEqual((payload["id"], payload["scope"], payload["resolves"], payload["head_sha"], payload["ref"]), ("D-CUSTOM", "topic", "pr_size", HEAD_SHA, "#1596"))
+
+        # Legacy SHA-bound --ref pins strictly to that SHA without fetching a newer live PR head.
+        old_sha = "1" * 40
+        with (
+            mock.patch.object(decisions, "_fetch_pr_head_sha") as m_no_fetch,
+            redirect_stdout(io.StringIO()) as out_legacy,
+        ):
+            self.assertEqual(decisions.main(["--id", "D-OLD", "--scope", "topic", "--resolves", "protected_path", "--by", "owner", "--ref", old_sha, "--pr", "624", "--repo", "acme/widget"]), 0)
+        m_no_fetch.assert_not_called()
+        (rec_old,) = decisions.parse_decision_markers(out_legacy.getvalue())
+        self.assertEqual((rec_old.id, rec_old.head_sha, rec_old.ref), ("D-OLD", old_sha, old_sha))
+
+        # Validation failures fail closed.
+        for bad_argv in (
+            ["--resolves", "protected_path"],
+            ["--resolves", "pr_size"],
+            ["--pr", "624", "--resolves", "protected_path", "--head-sha", HEAD_SHA, "--ref", old_sha],
+            ["--pr", "624", "--resolves", "protected_path", "--head-sha", HEAD_SHA, "--by", "orchestrator"],
+            ["--pr", "624", "--resolves", "pr_size", "--head-sha", HEAD_SHA, "--scope", "finding"],
+            ["--pr", "624", "--resolves", "pr_size", "--head-sha", HEAD_SHA, "--finding-id", "codex:1234"],
+            ["--pr", "624", "--approve-protected-path", "--resolves", "pr_size", "--head-sha", HEAD_SHA],
+        ):
+            with self.subTest(bad_argv=bad_argv), mock.patch.object(decisions, "_detect_repo_slug", return_value=""), redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(decisions.main(bad_argv), 1)
+                self.assertIn("error:", err.getvalue())
+
+    def test_post_falls_back_to_gh_cli_when_github_token_unset(self) -> None:
+        gh_head = mock.Mock(returncode=0, stdout=f"{HEAD_SHA}\n", stderr="")
+        gh_post = mock.Mock(returncode=0, stdout=json.dumps({"html_url": "https://github.com/acme/widget/pull/624#issuecomment-99"}), stderr="")
+        with (
+            mock.patch.dict(os.environ, {"GITHUB_TOKEN": ""}, clear=False),
+            mock.patch.object(decisions.subprocess, "run", side_effect=[gh_head, gh_post]) as m_run,
+            redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertEqual(decisions.main(["--pr", "624", "--repo", "acme/widget", "--resolves", "protected_path", "--post"]), 0)
+        self.assertEqual(out.getvalue().strip(), "https://github.com/acme/widget/pull/624#issuecomment-99")
+        self.assertEqual(m_run.call_count, 2)
+        self.assertEqual(m_run.call_args_list[0].args[0], ["gh", "api", "repos/acme/widget/pulls/624", "--jq", ".head.sha"])
+        post_call = m_run.call_args_list[1]
+        self.assertEqual(post_call.args[0], ["gh", "api", "--method", "POST", "repos/acme/widget/issues/624/comments", "--input", "-"])
+        posted_body = json.loads(post_call.kwargs["input"])["body"]
+        (rec,) = decisions.parse_decision_markers(posted_body)
+        self.assertEqual((rec.id, rec.scope, rec.resolves, rec.by, rec.head_sha), (f"D-PROT-624-{HEAD_SHA[:7]}", "topic", "protected_path", "owner", HEAD_SHA))
+
+        # Non-zero gh api exit fails closed cleanly; explicit unset custom --token-env still fails closed without calling gh.
+        gh_err = mock.Mock(returncode=1, stdout="", stderr="gh: not logged in\n")
+        with (
+            mock.patch.dict(os.environ, {"GITHUB_TOKEN": ""}, clear=False),
+            mock.patch.object(decisions.subprocess, "run", return_value=gh_err),
+            redirect_stderr(io.StringIO()) as err,
+        ):
+            self.assertEqual(decisions.main(["--pr", "624", "--repo", "acme/widget", "--resolves", "pr_size", "--head-sha", HEAD_SHA, "--post"]), 1)
+        self.assertIn("gh: not logged in", err.getvalue())
+
+        # Malformed or incomplete gh api responses must fail closed instead of reporting success.
+        for bad_stdout in ("", "not json", "[]", "{}", '{"html_url": 123}'):
+            with (
+                self.subTest(bad_stdout=bad_stdout),
+                mock.patch.dict(os.environ, {"GITHUB_TOKEN": ""}, clear=False),
+                mock.patch.object(decisions.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=bad_stdout, stderr="")),
+                redirect_stderr(io.StringIO()) as err_bad,
+            ):
+                self.assertEqual(decisions.main(["--pr", "624", "--repo", "acme/widget", "--resolves", "pr_size", "--head-sha", HEAD_SHA, "--post"]), 1)
+            self.assertIn("failed to post decision comment", err_bad.getvalue())
+
+        with (
+            mock.patch.dict(os.environ, {"CUSTOM_GH_TOKEN": ""}, clear=False),
+            mock.patch.object(decisions.subprocess, "run") as m_no_gh,
+            redirect_stderr(io.StringIO()) as err_custom,
+        ):
+            self.assertEqual(decisions.main(["--pr", "624", "--repo", "acme/widget", "--resolves", "pr_size", "--head-sha", HEAD_SHA, "--post", "--token-env", "CUSTOM_GH_TOKEN"]), 1)
+        m_no_gh.assert_not_called()
+        self.assertIn("CUSTOM_GH_TOKEN is required", err_custom.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
