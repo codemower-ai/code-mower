@@ -22,13 +22,19 @@ dry-run-first.
 
 ## Current Source And Published Baseline
 
-This source defines Code Mower `v3.6.0`, with package spec
-`code-mower==3.6.0`. Confirm the release tag on GitHub Releases and the package
+This source defines Code Mower `v3.7.0`, with package spec
+`code-mower==3.7.0`. Confirm the release tag on GitHub Releases and the package
 version on the selected index before using an index install command; source
 version and publication state are separate facts.
 
 <!-- code-mower:historical:start -->
 The previous published baseline is
+[v3.6.0](https://github.com/codemower-ai/code-mower/releases/tag/v3.6.0)
+(`728bcbad597a68c79a44c3f514ebdd8436c569f5`,
+[PR #1620](https://github.com/codemower-ai/code-mower/pull/1620); see
+[release notes](v360-release-notes.md),
+[qualification contract](v360-qualification.md), and
+[publication runbook](v360-release-runbook.md)), building on
 [v3.5.0](https://github.com/codemower-ai/code-mower/releases/tag/v3.5.0)
 (`9644acd3d2de300a230366a32f0508215aec791c`,
 [PR #1608](https://github.com/codemower-ai/code-mower/pull/1608), closed
@@ -212,7 +218,7 @@ Coworker does not make it a participant. The detailed source of truth is the
 
 Follow [Install And Bootstrap](install.md), then choose a setup path.
 
-**Pure Cloud Gate (`v3.6.0`).** Follow the [zero-workflow guide](v2-zero-workflow-onboarding.md)
+**Pure Cloud Gate (`v3.7.0`).** Follow the [zero-workflow guide](v2-zero-workflow-onboarding.md)
 to install the Hosted GitHub App and connect independent reviewers.
 
 1. Preview `code-mower init --preset team` (or `--preset solo` / `--preset regulated`).
@@ -268,7 +274,7 @@ future hosted-service work.
 - Graphify's bounded provider foundation shipped in v1.4.0; its complete
   qualified integration, scorecard and query behavior shipped in v1.4.1. It
   remains optional and has no default dependency.
-- Slack in v3.6.0 retains one private workspace with explicit member, repository
+- Slack in v3.7.0 retains one private workspace with explicit member, repository
   and private-channel mappings plus private start, status, answer and
   confirmed-cancel interactions. Metadata-only lifecycle summaries remain
   disabled until the hosted service advertises the exact accepted contract.
@@ -281,6 +287,19 @@ future hosted-service work.
   adjudication.
 - Broad unattended rollout and uncalibrated merge gates are outside the current
   product posture.
+
+## What Changed In v3.7.0
+
+`v3.7.0` resolves all three `v3.6.0` graduated P2 follow-ups (`#1614` in
+`#1624`, `#1617` in `#1625`, `#1616` in `#1628`), adds repeatable `--waive`
+support in a single `code-mower decide` comment (`decisions.py`,
+`tools/decisions.py`, `#1622`), clarifies `doctor --fleet` hybrid `cloud_app`
+`version_pin` diagnostics and extracts `fleet_gh_api.py` (`#1623`), extracts
+steward CI summary and auto-merge helpers from `github_app/reconciler.py` into
+`github_app/steward.py` (`#1627`), and syncs live `v3.6.0` deployment posture
+and `v3.7.0` priorities (`#1621`). See
+[v3.7.0 release notes](v370-release-notes.md) and
+[v3.7.0 qualification](v370-qualification.md).
 
 ## What Changed In v3.6.0
 

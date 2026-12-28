@@ -7,6 +7,38 @@ later entries are regular releases.
 
 ## Unreleased
 
+## 3.7.0 — v3.6.0 P2 Follow-Up Resolution, Repeatable `decide --waive`, Fleet Diagnostics & Decomposition
+
+Code Mower 3.7.0 resolves all three v3.6.0 graduated P2 follow-ups (#1614,
+#1616, #1617), adds repeatable `--waive` support to `code-mower decide`,
+clarifies `doctor --fleet` hybrid `cloud_app` `version_pin` diagnostics, and
+continues modularizing `doctor_fleet.py` (`fleet_gh_api.py`) and
+`github_app/reconciler.py` (`github_app/steward.py`). See
+[release notes](docs/v370-release-notes.md) and
+[qualification contract](docs/v370-qualification.md) for all 7 merges since
+v3.6.0.
+
+- **All three v3.6.0 graduated P2 follow-ups resolved (#1624, #1625, #1628):**
+  Enforces strict-subset `/api/ingest` and legacy receipt validation in
+  `cloud_client/operations.py` and documents 24h provider catalog snapshot
+  throttling in `docs/cloud-sharing.md` (closes #1614; #1624); verifies
+  shared-head peers, binds coalesced evaluation passes to their own trigger
+  delivery IDs, and enforces the lane allowlist and wire-schema validation in
+  `github_app/gate_events.py` (closes #1617; #1625); fixes partial-heartbeat
+  resolved-repo, failure-to-warning, and casing transitions in
+  `fleet_heartbeat.py` plus truncated verdict count/telemetry persistence across
+  `worker.py` and `github_app/worker_api.py` (closes #1616; #1628).
+- **Governance UX & fleet diagnostics (#1622, #1623):** Adds repeatable
+  `--waive` support in a single decision comment for `code-mower decide`
+  (`decisions.py`, `tools/decisions.py`; #1622) and clarifies `doctor --fleet`
+  `version_pin` diagnostics for hybrid/unpinned `cloud_app` repositories
+  (#1623).
+- **Modular decomposition & posture sync (#1621, #1623, #1627):** Extracts
+  `fleet_gh_api.py` from `doctor_fleet.py` (#1623), extracts steward CI summary
+  and auto-merge helpers from `github_app/reconciler.py` into
+  `github_app/steward.py` (#1627), and syncs live v3.6.0 deployment posture,
+  architecture, and v3.7.0 priorities (#1621).
+
 ## 3.6.0 — Cloud Gate Internal Events, `decide --wait`, Telemetry Dedup, Retry Hardening & Decomposition
 
 Code Mower 3.6.0 adds opt-in fail-open Cloud Gate internal evaluation and PR
