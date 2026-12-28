@@ -163,6 +163,26 @@ class WorkerApiIntegrationTests(unittest.TestCase):
             self.assertFalse(worker_api._has_matching_check_run(rec.client, REPO, posted | {"output": {**posted["output"], "text": "different"}}, "code-mower-gate"))
             row = store._conn_or_raise().execute("SELECT status, verdict, findings_count FROM audit_jobs WHERE dispatch_id=?", (job["dispatch_id"],)).fetchone()
             self.assertEqual(tuple(row), ("completed", "blocked", None))
+            # Truncated verdicts with severity_counts must never persist truncated slice length or contradictory/inconsistent totals (#1616).
+            for pr_num, extra_fields, expected_persisted in (
+                (31, {"severity_counts": {"P0": 1, "P1": 1, "P2": 10, "P3": 0}}, 12),
+                (32, {"severity_counts": {"P0": 0, "P1": 1, "P2": 0, "P3": 0}}, None),
+                (33, {"findings_count": 1, "severity_counts": {"P0": 1, "P1": 1, "P2": 10, "P3": 0}}, None),
+                (34, {"findings_count": 5, "severity_counts": {"P0": 1, "P1": 1, "P2": 10, "P3": 0}}, None),
+                (35, {"findings_count": 12, "severity_counts": {"P0": 1, "P1": 1, "P2": 10, "P3": 0}}, 12),
+                (36, {"findings_count": 13, "severity_counts": {"P0": 1, "P1": 1, "P2": 10, "P3": 0}}, None),
+                (37, {"severity_counts": {"P0": 600_000, "P1": 600_000, "P2": 0, "P3": 0}}, None),
+                (38, {"severity_counts": {"P0": 1, "P1": 0, "P2": 11, "P3": 0}}, None),
+                (39, {"findings_count": 12, "severity_counts": {"P0": 1, "P1": 0, "P2": 11, "P3": 0}}, None),
+                (40, {"findings_truncated": False, "findings_count": 12, "severity_counts": {"P0": 1, "P1": 1, "P2": 10, "P3": 0}}, 12),
+                (41, {"findings_truncated": False, "severity_counts": {"P0": 1, "P1": 1, "P2": 10, "P3": 0}}, 12),
+            ):
+                store.enqueue_job(AuditDispatchKey(REPO, pr_num, SHA_A, "codex"))
+                _, cj = self._req(port, "POST", "/worker/claim", {"worker_id": "w-f", "version": "2.2.0", "lanes": ["codex"]})
+                tv = {"lease_token": cj["job"]["lease_token"], "worker_id": "w-f", "repo": REPO, "pr_number": pr_num, "head_sha": SHA_A, "lane": "codex", "verdict": "blocked", "digest": DIGEST, "summary": "Blocked with findings", "findings": [finding], "findings_truncated": True, **extra_fields}
+                st_tv, _ = self._req(port, "POST", "/audit-verdicts", tv)
+                row_tv = store._conn_or_raise().execute("SELECT findings_count FROM audit_jobs WHERE dispatch_id=?", (cj["job"]["dispatch_id"],)).fetchone()
+                self.assertEqual((st_tv, row_tv[0]), (202, expected_persisted), pr_num)
 
     def test_mint_worker_clone_token_contract_and_claim_wiring(self) -> None:
         import socket

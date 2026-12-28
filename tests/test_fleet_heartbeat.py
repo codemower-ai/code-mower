@@ -505,6 +505,67 @@ class FleetHeartbeatTests(unittest.TestCase):
             rep_broad_rec = run(rep_w_path, doc(DoctorCheck("fleet.cloud_gate.readyz", STATUS_PASS, "ok"), DoctorCheck("fleet.worker_online", STATUS_PASS, "1 worker", detail={"source": "readyz"}), DoctorCheck("fleet.worker_host", STATUS_PASS, "ok", detail={"source": "service_status"}), repos=("owner/repo", "owner/other")), 3, worker_host="local")
             self.assertEqual((rep_narrow_kept["failing_checks"], narrow_direct_only["transition"], rep_broad_rec["transition"]), (["fleet.worker_host", "fleet.worker_online"], "incomplete", "recovered"))
 
+            # 4c. Partial heartbeats honor fail->warn transitions and clear resolved/zero-workflow-skipped repo failures, while still retaining unverified failures when repo inspection aborts or runs offline (#1616).
+            f2w_path = root / "partial_fail_to_warn.json"
+            run(f2w_path, doc(DoctorCheck("fleet.repo.owner/repo.orphan_branches", STATUS_FAIL, "err"), DoctorCheck("fleet.agent_rules", STATUS_FAIL, "drift"), repos=("owner/repo",)), 0)
+            f2w_1 = run(f2w_path, doc(DoctorCheck("fleet.repo.owner/repo.orphan_branches", STATUS_WARN, "1 merged"), DoctorCheck("fleet.agent_rules", STATUS_WARN, "skipped"), repos=("owner/repo", "owner/other")), 1, skip_smoke=True)
+            f2w_2 = run(f2w_path, doc(DoctorCheck("fleet.repo.owner/repo.orphan_branches", STATUS_WARN, "1 merged"), DoctorCheck("fleet.agent_rules", STATUS_WARN, "skipped"), repos=("owner/repo", "owner/other")), 2, skip_smoke=True)
+            f2w_narrow = next(v for v in fleet_heartbeat.load_heartbeat_state(f2w_path)["targets"].values() if v["scope"]["repos"] == ["owner/repo"])
+            self.assertEqual((f2w_1["status"], f2w_1["transition"], f2w_1["should_notify"], f2w_1["failing_checks"], f2w_1["warning_checks"], f2w_narrow["status"], f2w_narrow["failing_checks"], f2w_narrow["warning_checks"], f2w_2["transition"], f2w_2["should_notify"]), ("warn", "changed", True, [], ["fleet.agent_rules", "fleet.repo.owner/repo.orphan_branches"], "warn", [], ["fleet.agent_rules", "fleet.repo.owner/repo.orphan_branches"], "steady_unhealthy", False))
+            res_repo_path = root / "partial_resolved_repo.json"
+            run(res_repo_path, doc(DoctorCheck("fleet.repo.owner/repo.access", STATUS_FAIL, "500"), DoctorCheck("fleet.repo.owner/repo.web_metadata", STATUS_FAIL, "stale"), DoctorCheck("fleet.credentials.owner/repo", STATUS_FAIL, "missing"), DoctorCheck("fleet.vars.fetch", STATUS_FAIL, "500"), repos=("owner/repo",)), 0)
+            res_repo = run(res_repo_path, doc(DoctorCheck("fleet.repo.owner/repo.version_pin", STATUS_PASS, "ok"), DoctorCheck("fleet.credentials.owner/repo", STATUS_SKIP, "zero-workflow", detail={"repo": "owner/repo", "mode": "cloud_zero_workflow"}), DoctorCheck("fleet.repo.owner/other.version_pin", STATUS_FAIL, "drift"), repos=("owner/repo", "owner/other")), 1, skip_smoke=True)
+            self.assertEqual((res_repo["failing_checks"], len(fleet_heartbeat.load_heartbeat_state(res_repo_path)["targets"])), (["fleet.repo.owner/other.version_pin"], 1))
+            abort_repo_path = root / "partial_aborted_repo.json"
+            run(abort_repo_path, doc(DoctorCheck("fleet.repo.owner/repo.version_pin", STATUS_FAIL, "drift"), repos=("owner/repo",)), 0)
+            aborted = run(abort_repo_path, doc(DoctorCheck("fleet.repo.owner/repo.access", STATUS_FAIL, "500"), repos=("owner/repo", "owner/other")), 1, skip_smoke=True)
+            self.assertEqual(aborted["failing_checks"], ["fleet.repo.owner/repo.access", "fleet.repo.owner/repo.version_pin"])
+            off_repo_path = root / "partial_offline_repo.json"
+            run(off_repo_path, doc(DoctorCheck("fleet.repo.owner/repo.access", STATUS_FAIL, "500"), DoctorCheck("fleet.credentials.owner/repo", STATUS_FAIL, "missing"), repos=("owner/repo",)), 0)
+            off_kept = run(off_repo_path, doc(DoctorCheck("fleet.repos", STATUS_SKIP, "offline"), DoctorCheck("fleet.runners", STATUS_FAIL, "down"), repos=("owner/repo", "owner/other")), 1, offline=True)
+            self.assertEqual(off_kept["failing_checks"], ["fleet.credentials.owner/repo", "fleet.repo.owner/repo.access", "fleet.runners"])
+            # Incomplete workflow scan (version_pin FAIL) must not let credentials SKIP erase prior credentials failure; partial vars fetch must not downgrade/clear prior vars failures; another repo's vars fetch failure clears a resolved narrow vars.fetch slot.
+            wf_scan_path = root / "incomplete_wf_scan_cred.json"
+            run(wf_scan_path, doc(DoctorCheck("fleet.credentials.owner/repo", STATUS_FAIL, "missing"), repos=("owner/repo",)), 0)
+            wf_scan = run(wf_scan_path, doc(DoctorCheck("fleet.repo.owner/repo.version_pin", STATUS_FAIL, "fetch err"), DoctorCheck("fleet.credentials.owner/repo", STATUS_SKIP, "no workflows", detail={"repo": "owner/repo", "mode": "not_applicable"}), repos=("owner/repo", "owner/other")), 1, skip_smoke=True)
+            self.assertEqual(wf_scan["failing_checks"], ["fleet.credentials.owner/repo", "fleet.repo.owner/repo.version_pin"])
+            pvars_path = root / "partial_vars_downgrade.json"
+            run(pvars_path, doc(DoctorCheck("fleet.vars.CODE_MOWER_OWNER_LOGIN", STATUS_FAIL, "drift"), DoctorCheck("fleet.vars.retired", STATUS_FAIL, "set"), repos=("owner/repo",)), 0)
+            pvars = run(pvars_path, doc(DoctorCheck("fleet.vars.fetch", STATUS_FAIL, "500", detail={"errors": {"owner/repo": "HTTP 500"}}), DoctorCheck("fleet.vars.CODE_MOWER_OWNER_LOGIN", STATUS_WARN, "unset"), DoctorCheck("fleet.vars.retired", STATUS_PASS, "clean"), repos=("owner/repo", "owner/other")), 1, skip_smoke=True)
+            self.assertEqual((pvars["failing_checks"], pvars["warning_checks"]), (["fleet.vars.CODE_MOWER_OWNER_LOGIN", "fleet.vars.fetch", "fleet.vars.retired"], []))
+            other_vf_path = root / "other_repo_vars_fetch.json"
+            run(other_vf_path, doc(DoctorCheck("fleet.vars.fetch", STATUS_FAIL, "500", detail={"errors": {"owner/repo": "HTTP 500"}}), repos=("owner/repo",)), 0)
+            other_vf = run(other_vf_path, doc(DoctorCheck("fleet.vars.fetch", STATUS_FAIL, "500", detail={"errors": {"owner/other": "HTTP 500"}}), repos=("owner/repo", "owner/other")), 1, skip_smoke=True)
+            self.assertEqual((other_vf["failing_checks"], len(fleet_heartbeat.load_heartbeat_state(other_vf_path)["targets"])), (["fleet.vars.fetch"], 1))
+            # Repository casing changes (including legacy mixed-case state files) must not erase unresolved repo or unverified credential failures (#1616).
+            case_cred_path = root / "case_cred_skip.json"
+            leg_case_scope = {"repos": ["Owner/Repo"], "runners_host": "local", "worker_host": "local", "cloud_gate_url": gate, "gh_host": "github.com", "offline": False, "skip_smoke": False, "skip_worker": False, "smoke_providers": ["claude"], "worker_probe_modes": [], "worker_failed_modes": [], "worker_failed_checks": {}}
+            leg_case_entry = {"status": "fail", "fingerprint": "sha256:legcase", "failing_checks": ["fleet.credentials.Owner/Repo", "fleet.repo.Owner/Repo.version_pin"], "warning_checks": [], "checked_at": T0.strftime("%Y-%m-%dT%H:%M:%SZ"), "scope": leg_case_scope}
+            fleet_heartbeat.save_heartbeat_state(case_cred_path, {"schema_version": fleet_heartbeat.SCHEMA_VERSION, **leg_case_entry, "targets": {"local:github.com::legcase": leg_case_entry}})
+            case_kept = run(case_cred_path, doc(DoctorCheck("fleet.repo.owner/repo.version_pin", STATUS_FAIL, "fetch err"), DoctorCheck("fleet.credentials.owner/repo", STATUS_SKIP, "no workflows", detail={"repo": "owner/repo", "mode": "not_applicable"}), repos=("owner/repo", "owner/other")), 1, skip_smoke=True)
+            case_narrow = next(v for v in fleet_heartbeat.load_heartbeat_state(case_cred_path)["targets"].values() if [r.lower() for r in v["scope"]["repos"]] == ["owner/repo"])
+            case_clear = run(case_cred_path, doc(DoctorCheck("fleet.repo.owner/repo.version_pin", STATUS_PASS, "ok"), DoctorCheck("fleet.credentials.owner/repo", STATUS_SKIP, "zero-workflow", detail={"repo": "owner/repo", "mode": "cloud_zero_workflow"}), DoctorCheck("fleet.repo.owner/other.version_pin", STATUS_FAIL, "drift"), repos=("owner/repo", "owner/other")), 2, skip_smoke=True)
+            self.assertEqual((case_kept["failing_checks"], case_narrow["failing_checks"], case_clear["failing_checks"], len(fleet_heartbeat.load_heartbeat_state(case_cred_path)["targets"])), (["fleet.credentials.owner/repo", "fleet.repo.owner/repo.version_pin"], ["fleet.credentials.owner/repo", "fleet.repo.owner/repo.version_pin"], ["fleet.repo.owner/other.version_pin"], 1))
+            # Workflow removal (version_pin WARN + credentials SKIP not_applicable) clears resolved credential failures, and casing-only changes on a single legacy slot stay steady_unhealthy (#1616).
+            wf_rm_path = root / "wf_removed_cred.json"
+            run(wf_rm_path, doc(DoctorCheck("fleet.credentials.owner/repo", STATUS_FAIL, "missing"), repos=("owner/repo",)), 0)
+            wf_rm = run(wf_rm_path, doc(DoctorCheck("fleet.repo.owner/repo.version_pin", STATUS_WARN, "no workflows"), DoctorCheck("fleet.credentials.owner/repo", STATUS_SKIP, "no workflows", detail={"repo": "owner/repo", "mode": "not_applicable"}), repos=("owner/repo", "owner/other")), 1, skip_smoke=True)
+            self.assertEqual((wf_rm["status"], wf_rm["failing_checks"], wf_rm["warning_checks"]), ("warn", [], ["fleet.repo.owner/repo.version_pin"]))
+            steady_case_path = root / "steady_case_single.json"
+            leg_single = {"status": "fail", "fingerprint": fleet_heartbeat._fingerprint_for(["fleet.repo.Owner/Repo.version_pin"], []), "failing_checks": ["fleet.repo.Owner/Repo.version_pin"], "warning_checks": [], "checked_at": T0.strftime("%Y-%m-%dT%H:%M:%SZ"), "scope": leg_case_scope}
+            fleet_heartbeat.save_heartbeat_state(steady_case_path, {"schema_version": fleet_heartbeat.SCHEMA_VERSION, **leg_single, "targets": {"local:github.com::legsingle": leg_single}})
+            steady_case = run(steady_case_path, doc(DoctorCheck("fleet.repo.owner/repo.version_pin", STATUS_FAIL, "drift"), repos=("owner/repo",)), 1)
+            self.assertEqual((steady_case["transition"], steady_case["should_notify"], steady_case["failing_checks"]), ("steady_unhealthy", False, ["fleet.repo.owner/repo.version_pin"]))
+            # Skipping credentials for owner/app must not suppress recovery of dotted sibling owner/app.docs, and credential skips without detail.mode fail closed (#1616).
+            sib_path = root / "dotted_sibling_cred.json"
+            run(sib_path, doc(DoctorCheck("fleet.credentials.owner/app.docs", STATUS_FAIL, "missing"), repos=("owner/app", "owner/app.docs")), 0)
+            sib_rec = run(sib_path, doc(DoctorCheck("fleet.repo.owner/app.version_pin", STATUS_PASS, "ok"), DoctorCheck("fleet.credentials.owner/app", STATUS_SKIP, "zero-workflow", detail={"repo": "owner/app", "mode": "cloud_zero_workflow"}), DoctorCheck("fleet.credentials.owner/app.docs", STATUS_PASS, "ready"), repos=("owner/app", "owner/app.docs")), 1)
+            self.assertEqual((sib_rec["transition"], sib_rec["should_notify"]), ("recovered", True))
+            nodet_path = root / "cred_skip_no_detail.json"
+            run(nodet_path, doc(DoctorCheck("fleet.credentials.owner/repo", STATUS_FAIL, "missing"), repos=("owner/repo",)), 0)
+            nodet_inc = run(nodet_path, doc(DoctorCheck("fleet.repo.owner/repo.version_pin", STATUS_PASS, "ok"), DoctorCheck("fleet.credentials.owner/repo", STATUS_SKIP, "skipped"), repos=("owner/repo",)), 1)
+            self.assertEqual((nodet_inc["transition"], nodet_inc["should_notify"]), ("incomplete", False))
+
 
 if __name__ == "__main__":
     unittest.main()

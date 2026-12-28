@@ -5,6 +5,7 @@ import hmac, hashlib, logging, math, re, sqlite3, threading  # noqa: E401
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import Any
 
 from .. import audit_publication as publication
@@ -479,6 +480,43 @@ def dispatch_worker_post(path: str, sig_headers: Sequence[str], raw_body: bytes,
 def _validate_verdict(reconciler: Reconciler, fields: Mapping[str, Any], trusted_lanes: Sequence[str], ledger: IdempotentAuditDispatchLedger | None) -> AuditVerdictPayload:
     if not isinstance(fields.get("repo"), str): raise ValueError("invalid repository")  # noqa: E701
     return audit_dispatch.validate_cloud_audit_publication_payload(fields, trusted_lanes=trusted_lanes, expected_repo=reconciler.client.allowlist.assert_allowed(fields["repo"]), ledger=ledger)
+def _severity_counts_consistent(verdict: AuditVerdictPayload) -> bool:
+    sev = verdict.severity_counts
+    if sev is None:
+        return True
+    sev_sum = sum(sev.values())
+    if sev_sum > 1_000_000 or (verdict.findings_count is not None and sev_sum != verdict.findings_count):
+        return False
+    if verdict.findings is not None:
+        slice_len = len(verdict.findings)
+        if sev_sum <= slice_len if verdict.findings_truncated else sev_sum < slice_len:
+            return False
+        slice_sev = {k: 0 for k in audit_dispatch.SEVERITY_COUNT_KEYS}
+        for item in verdict.findings:
+            if (s := str(item.get("severity") or "").strip().upper()) in slice_sev:
+                slice_sev[s] += 1
+        if any(sev.get(k, 0) < slice_sev[k] for k in slice_sev):
+            return False
+    return True
+def _persisted_findings_count(verdict: AuditVerdictPayload) -> int | None:
+    if not verdict.findings_truncated:
+        if verdict.findings_count is not None:
+            return verdict.findings_count
+        if verdict.severity_counts is not None and _severity_counts_consistent(verdict):
+            return sum(verdict.severity_counts.values())
+        return len(verdict.findings) if verdict.findings is not None else None
+    if not _severity_counts_consistent(verdict):
+        return None
+    slice_len = len(verdict.findings) if verdict.findings is not None else 0
+    if verdict.findings_count is not None:
+        return verdict.findings_count if (verdict.findings is None or verdict.findings_count > slice_len) else None
+    return sum(verdict.severity_counts.values()) if verdict.severity_counts is not None else None
+def _sanitized_telemetry_verdict(verdict: AuditVerdictPayload, persisted_count: int | None) -> AuditVerdictPayload:
+    sev_ok = _severity_counts_consistent(verdict)
+    if not verdict.findings_truncated:
+        return verdict if sev_ok else replace(verdict, severity_counts=None)
+    sev = verdict.severity_counts if (persisted_count is not None and sev_ok) else None
+    return replace(verdict, findings_count=persisted_count, severity_counts=sev)
 def _release(store: GateStateStore, token: str, wid: str, err_code: str | None = None) -> bool:
     try: store.release_publication_reservation(token, wid, abort_error_code=err_code); return True  # noqa: E701,E702
     except _STORE_ERRORS: return False  # noqa: E701
@@ -516,14 +554,13 @@ def handle_audit_verdict(sig_headers: Sequence[str], raw_body: bytes, *, reconci
         except _PrePublishLookupError: return (503, {"error": "audit_verdict_handler_failed", "retryable": True}) if _release(state_store, lease_token, worker_id) else _STORE_503  # noqa: E701
         except Exception: return 503, {"error": "audit_verdict_handler_failed", "retryable": False}  # noqa: E701
         finally: _DEFER_PR_COMMENT_SYNC.pending = prev_pending  # noqa: E701
-        trunc_slice = verdict.findings_truncated and verdict.severity_counts is None and verdict.findings is not None and (verdict.findings_count is None or verdict.findings_count <= len(verdict.findings))
-        persisted_count = None if trunc_slice else (verdict.findings_count if verdict.findings_count is not None else (len(verdict.findings) if verdict.findings is not None else None))
+        persisted_count = _persisted_findings_count(verdict)
         try: res = state_store.complete_job(lease_token, worker_id, verdict=verdict.verdict, digest=verdict.digest, summary=verdict.summary, findings_count=persisted_count, expected_key=ekey, from_publishing=True)  # noqa: E701
         except (GateStateStoreValidationError, ValueError): return 400, {"error": "invalid_audit_verdict"}  # noqa: E701
         except _STORE_ERRORS: return _STORE_503  # noqa: E701
         if not res["ok"]:
             return _lease_409(res)
-        _emit_reviewer_telemetry_safe(telemetry_emitter, verdict=verdict, job=res.get("job"), lease_token=lease_token)
+        _emit_reviewer_telemetry_safe(telemetry_emitter, verdict=_sanitized_telemetry_verdict(verdict, persisted_count), job=res.get("job"), lease_token=lease_token)
         if deferred:
             return 202, {"ok": True, "status": res["status"], "lane": verdict.lane, "verdict": verdict.verdict, "head_sha": verdict.head_sha, "pr_comment_synced": False, "pr_comment_sync_scheduled": _flush_deferred_pr_comments(deferred)}
         pr_comment_synced = bool(cb_res.get("pr_comment_synced", False)) if isinstance(cb_res, Mapping) else False
@@ -540,6 +577,6 @@ def handle_audit_verdict(sig_headers: Sequence[str], raw_body: bytes, *, reconci
     except ValueError: return 400, {"error": "invalid_audit_verdict"}  # noqa: E701
     except Exception: return 503, {"error": "audit_verdict_handler_failed", "retryable": True}  # noqa: E701
     finally: _DEFER_PR_COMMENT_SYNC.pending = prev_pending  # noqa: E701
-    _emit_reviewer_telemetry_safe(telemetry_emitter, verdict=verdict)
+    _emit_reviewer_telemetry_safe(telemetry_emitter, verdict=_sanitized_telemetry_verdict(verdict, _persisted_findings_count(verdict)))
     if deferred: _flush_deferred_pr_comments(deferred)  # noqa: E701
     return 202, {"ok": True, "lane": verdict.lane, "verdict": verdict.verdict, "head_sha": verdict.head_sha}
