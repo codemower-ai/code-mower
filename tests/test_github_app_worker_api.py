@@ -174,6 +174,8 @@ class WorkerApiIntegrationTests(unittest.TestCase):
                 (37, {"severity_counts": {"P0": 600_000, "P1": 600_000, "P2": 0, "P3": 0}}, None),
                 (38, {"severity_counts": {"P0": 1, "P1": 0, "P2": 11, "P3": 0}}, None),
                 (39, {"findings_count": 12, "severity_counts": {"P0": 1, "P1": 0, "P2": 11, "P3": 0}}, None),
+                (40, {"findings_truncated": False, "findings_count": 12, "severity_counts": {"P0": 1, "P1": 1, "P2": 10, "P3": 0}}, 12),
+                (41, {"findings_truncated": False, "severity_counts": {"P0": 1, "P1": 1, "P2": 10, "P3": 0}}, 12),
             ):
                 store.enqueue_job(AuditDispatchKey(REPO, pr_num, SHA_A, "codex"))
                 _, cj = self._req(port, "POST", "/worker/claim", {"worker_id": "w-f", "version": "2.2.0", "lanes": ["codex"]})

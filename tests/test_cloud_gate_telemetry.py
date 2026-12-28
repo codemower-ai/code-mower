@@ -287,6 +287,7 @@ class CloudGateTelemetryTests(unittest.TestCase):
                 (93, {"findings_count": 1, "severity_counts": {"P0": 1, "P1": 1, "P2": 10, "P3": 0}}),
                 (94, {"severity_counts": {"P0": 0, "P1": 1, "P2": 0, "P3": 0}}),
                 (95, {"severity_counts": {"P0": 1, "P1": 0, "P2": 11, "P3": 0}}),
+                (96, {"findings_truncated": False, "findings_count": 12, "severity_counts": {"P0": 1, "P1": 1, "P2": 10, "P3": 0}}),
             ):
                 store.enqueue_job(AuditDispatchKey("acme/widget", pr_rej, SHA, "codex"))
                 j_rej = store.claim_job("w1", ["codex"]); assert j_rej is not None  # noqa: E702
@@ -297,7 +298,7 @@ class CloudGateTelemetryTests(unittest.TestCase):
             self.assertEqual((st_ok, st_leg, em.flush(timeout=5.0)), (202, 202, True))
             em.close()
         events = [body["events"][0] for _, body in ingest.received]
-        self.assertEqual(([e["status"] for e in events], len({e["event_id"] for e in events[:4]}), events[4]["event_id"] == events[5]["event_id"], events[0]["tool"]["model"], events[0]["metrics"]["duration_seconds"], events[0]["dimensions"]["effort"], events[2]["dimensions"]["error_code"], events[6]["metrics"], events[6]["dimensions"]["finding_count_source"], [(e["metrics"], e["dimensions"]["finding_count_source"], e["dimensions"]["severity_count_source"]) for e in events[7:]]), (["pass", "pass", "error", "error", "pass", "pass", "blocked", "blocked", "blocked", "blocked"], 4, True, "gpt-5.4", 3.5, "low", "executor_timeout", {}, "unavailable", [({}, "unavailable", "unavailable")] * 3))
+        self.assertEqual(([e["status"] for e in events], len({e["event_id"] for e in events[:4]}), events[4]["event_id"] == events[5]["event_id"], events[0]["tool"]["model"], events[0]["metrics"]["duration_seconds"], events[0]["dimensions"]["effort"], events[2]["dimensions"]["error_code"], events[6]["metrics"], events[6]["dimensions"]["finding_count_source"], [(e["metrics"], e["dimensions"]["finding_count_source"], e["dimensions"]["severity_count_source"]) for e in events[7:10]], events[10]["metrics"], events[10]["dimensions"]["severity_count_source"]), (["pass", "pass", "error", "error", "pass", "pass", "blocked", "blocked", "blocked", "blocked", "blocked"], 4, True, "gpt-5.4", 3.5, "low", "executor_timeout", {}, "unavailable", [({}, "unavailable", "unavailable")] * 3, {"finding_count": 12, "p0_count": 1, "p1_count": 1, "p2_count": 10, "p3_count": 0}, "structured"))
         self.assertNotIn(job_retry["lease_token"], json.dumps(ingest.received))
 
 if __name__ == "__main__": unittest.main()  # noqa: E701

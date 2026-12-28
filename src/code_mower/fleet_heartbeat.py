@@ -244,11 +244,13 @@ def _is_unverified(cid: str, cur: Mapping[str, Any], prev: Mapping[str, Any] | N
     skipped = {_canon_check_id(s) for s in skipped}
     passed = {_canon_check_id(p) for p in passed}
     observed_non_skip = {_canon_check_id(o) for o in observed_non_skip}
+    cur_fail = {_canon_check_id(f) for f in cur_fail}
     cred_na_skipped = {_canon_check_id(s) for s in cred_na_skipped}
     rc = _repo_check_info(cid)
     if cid in skipped:
         if rc is not None and rc[1] == "credentials" and cid in cred_na_skipped and _repo_was_inspected(rc[0], cur, skipped, aborted_repos, suffix="credentials"):
-            return f"fleet.repo.{rc[0]}.version_pin" not in passed
+            pin_id = f"fleet.repo.{rc[0]}.version_pin"
+            return not ((pin_id in passed or pin_id in observed_non_skip) and pin_id not in cur_fail)
         return True
     if any(cid.startswith(f"{s}.") for s in skipped) or ("fleet.repos" in skipped and cid.startswith(("fleet.repo.", "fleet.credentials.", "fleet.vars."))): return True  # noqa: E701
     if rc is not None and rc[1] != "access" and rc[0] in aborted_repos and cid not in passed and cid not in observed_non_skip:
@@ -548,7 +550,11 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
         if not src_keys and target_prefix in targets_map and _scope_covers(cur_scope, targets_map[target_prefix].get("scope")): src_keys = [target_prefix]  # noqa: E701
         src_entries = [targets_map[k] for k in src_keys]
         if not src_entries and root_state is not None and "targets" not in root_state and issue_target is None and (same_res(root_state.get("scope")) or _scope_covers(cur_scope, root_state.get("scope"))): src_entries = [root_state]  # noqa: E701
-        if len(src_entries) == 1: prev_state = src_entries[0]  # noqa: E701
+        if len(src_entries) == 1:
+            pe = src_entries[0]
+            pf = sorted({_canon_check_id(c) for c in (pe.get("failing_checks") or ())})
+            pw = sorted({_canon_check_id(c) for c in (pe.get("warning_checks") or ())} - set(pf))
+            prev_state = {**pe, "failing_checks": pf, "warning_checks": pw, "fingerprint": _fingerprint_for(pf, pw)} if (pf != list(pe.get("failing_checks") or ()) or pw != list(pe.get("warning_checks") or ())) else pe
         elif len(src_entries) > 1:
             pf, msc = sorted({_canon_check_id(c) for e in src_entries for c in (e.get("failing_checks") or ())}), src_entries[0].get("scope")
             pw = sorted({_canon_check_id(c) for e in src_entries for c in (e.get("warning_checks") or ())} - set(pf))
@@ -621,7 +627,8 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
                 if not _repo_was_inspected(rc[0], cur_scope, skipped_checks, aborted_repos, suffix=rc[1]):
                     return False
                 if c in skipped_checks:
-                    return rc[1] == "credentials" and c in cred_na_skipped and f"fleet.repo.{rc[0]}.version_pin" in passed_checks
+                    pin_id = f"fleet.repo.{rc[0]}.version_pin"
+                    return rc[1] == "credentials" and c in cred_na_skipped and pin_id in cur_observed and pin_id not in cur_fail_set
                 return True
             return False
         for k in retained_covered:

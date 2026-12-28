@@ -546,6 +546,16 @@ class FleetHeartbeatTests(unittest.TestCase):
             case_narrow = next(v for v in fleet_heartbeat.load_heartbeat_state(case_cred_path)["targets"].values() if [r.lower() for r in v["scope"]["repos"]] == ["owner/repo"])
             case_clear = run(case_cred_path, doc(DoctorCheck("fleet.repo.owner/repo.version_pin", STATUS_PASS, "ok"), DoctorCheck("fleet.credentials.owner/repo", STATUS_SKIP, "zero-workflow", detail={"repo": "owner/repo", "mode": "cloud_zero_workflow"}), DoctorCheck("fleet.repo.owner/other.version_pin", STATUS_FAIL, "drift"), repos=("owner/repo", "owner/other")), 2, skip_smoke=True)
             self.assertEqual((case_kept["failing_checks"], case_narrow["failing_checks"], case_clear["failing_checks"], len(fleet_heartbeat.load_heartbeat_state(case_cred_path)["targets"])), (["fleet.credentials.owner/repo", "fleet.repo.owner/repo.version_pin"], ["fleet.credentials.owner/repo", "fleet.repo.owner/repo.version_pin"], ["fleet.repo.owner/other.version_pin"], 1))
+            # Workflow removal (version_pin WARN + credentials SKIP not_applicable) clears resolved credential failures, and casing-only changes on a single legacy slot stay steady_unhealthy (#1616).
+            wf_rm_path = root / "wf_removed_cred.json"
+            run(wf_rm_path, doc(DoctorCheck("fleet.credentials.owner/repo", STATUS_FAIL, "missing"), repos=("owner/repo",)), 0)
+            wf_rm = run(wf_rm_path, doc(DoctorCheck("fleet.repo.owner/repo.version_pin", STATUS_WARN, "no workflows"), DoctorCheck("fleet.credentials.owner/repo", STATUS_SKIP, "no workflows", detail={"repo": "owner/repo", "mode": "not_applicable"}), repos=("owner/repo", "owner/other")), 1, skip_smoke=True)
+            self.assertEqual((wf_rm["status"], wf_rm["failing_checks"], wf_rm["warning_checks"]), ("warn", [], ["fleet.repo.owner/repo.version_pin"]))
+            steady_case_path = root / "steady_case_single.json"
+            leg_single = {"status": "fail", "fingerprint": fleet_heartbeat._fingerprint_for(["fleet.repo.Owner/Repo.version_pin"], []), "failing_checks": ["fleet.repo.Owner/Repo.version_pin"], "warning_checks": [], "checked_at": T0.strftime("%Y-%m-%dT%H:%M:%SZ"), "scope": leg_case_scope}
+            fleet_heartbeat.save_heartbeat_state(steady_case_path, {"schema_version": fleet_heartbeat.SCHEMA_VERSION, **leg_single, "targets": {"local:github.com::legsingle": leg_single}})
+            steady_case = run(steady_case_path, doc(DoctorCheck("fleet.repo.owner/repo.version_pin", STATUS_FAIL, "drift"), repos=("owner/repo",)), 1)
+            self.assertEqual((steady_case["transition"], steady_case["should_notify"], steady_case["failing_checks"]), ("steady_unhealthy", False, ["fleet.repo.owner/repo.version_pin"]))
 
 
 if __name__ == "__main__":

@@ -489,7 +489,7 @@ def _severity_counts_consistent(verdict: AuditVerdictPayload) -> bool:
         return False
     if verdict.findings is not None:
         slice_len = len(verdict.findings)
-        if sev_sum <= slice_len if verdict.findings_truncated else sev_sum != slice_len:
+        if sev_sum <= slice_len if verdict.findings_truncated else sev_sum < slice_len:
             return False
         slice_sev = {k: 0 for k in audit_dispatch.SEVERITY_COUNT_KEYS}
         for item in verdict.findings:
@@ -500,7 +500,11 @@ def _severity_counts_consistent(verdict: AuditVerdictPayload) -> bool:
     return True
 def _persisted_findings_count(verdict: AuditVerdictPayload) -> int | None:
     if not verdict.findings_truncated:
-        return verdict.findings_count if verdict.findings_count is not None else (len(verdict.findings) if verdict.findings is not None else None)
+        if verdict.findings_count is not None:
+            return verdict.findings_count
+        if verdict.severity_counts is not None and _severity_counts_consistent(verdict):
+            return sum(verdict.severity_counts.values())
+        return len(verdict.findings) if verdict.findings is not None else None
     if not _severity_counts_consistent(verdict):
         return None
     slice_len = len(verdict.findings) if verdict.findings is not None else 0
