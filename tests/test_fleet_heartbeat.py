@@ -556,6 +556,15 @@ class FleetHeartbeatTests(unittest.TestCase):
             fleet_heartbeat.save_heartbeat_state(steady_case_path, {"schema_version": fleet_heartbeat.SCHEMA_VERSION, **leg_single, "targets": {"local:github.com::legsingle": leg_single}})
             steady_case = run(steady_case_path, doc(DoctorCheck("fleet.repo.owner/repo.version_pin", STATUS_FAIL, "drift"), repos=("owner/repo",)), 1)
             self.assertEqual((steady_case["transition"], steady_case["should_notify"], steady_case["failing_checks"]), ("steady_unhealthy", False, ["fleet.repo.owner/repo.version_pin"]))
+            # Skipping credentials for owner/app must not suppress recovery of dotted sibling owner/app.docs, and credential skips without detail.mode fail closed (#1616).
+            sib_path = root / "dotted_sibling_cred.json"
+            run(sib_path, doc(DoctorCheck("fleet.credentials.owner/app.docs", STATUS_FAIL, "missing"), repos=("owner/app", "owner/app.docs")), 0)
+            sib_rec = run(sib_path, doc(DoctorCheck("fleet.repo.owner/app.version_pin", STATUS_PASS, "ok"), DoctorCheck("fleet.credentials.owner/app", STATUS_SKIP, "zero-workflow", detail={"repo": "owner/app", "mode": "cloud_zero_workflow"}), DoctorCheck("fleet.credentials.owner/app.docs", STATUS_PASS, "ready"), repos=("owner/app", "owner/app.docs")), 1)
+            self.assertEqual((sib_rec["transition"], sib_rec["should_notify"]), ("recovered", True))
+            nodet_path = root / "cred_skip_no_detail.json"
+            run(nodet_path, doc(DoctorCheck("fleet.credentials.owner/repo", STATUS_FAIL, "missing"), repos=("owner/repo",)), 0)
+            nodet_inc = run(nodet_path, doc(DoctorCheck("fleet.repo.owner/repo.version_pin", STATUS_PASS, "ok"), DoctorCheck("fleet.credentials.owner/repo", STATUS_SKIP, "skipped"), repos=("owner/repo",)), 1)
+            self.assertEqual((nodet_inc["transition"], nodet_inc["should_notify"]), ("incomplete", False))
 
 
 if __name__ == "__main__":

@@ -111,7 +111,7 @@ def _normalize_health(doctor_report: doctor_fleet.FleetReport | Mapping[str, Any
             detail = item.get("detail") if isinstance(item, Mapping) else getattr(item, "detail", None)
             src = str(detail.get("source") or "").strip().lower() if isinstance(detail, Mapping) else ""
             if st == STATUS_SKIP and cid.startswith("fleet.credentials."):
-                if not isinstance(detail, Mapping) or detail.get("mode") in {"cloud_zero_workflow", "not_applicable"}:
+                if isinstance(detail, Mapping) and detail.get("mode") in {"cloud_zero_workflow", "not_applicable"}:
                     cred_na_skipped.add(cid)
             if st != STATUS_SKIP:
                 if cid == "fleet.vars.fetch" and st != STATUS_PASS:
@@ -252,7 +252,7 @@ def _is_unverified(cid: str, cur: Mapping[str, Any], prev: Mapping[str, Any] | N
             pin_id = f"fleet.repo.{rc[0]}.version_pin"
             return not ((pin_id in passed or pin_id in observed_non_skip) and pin_id not in cur_fail)
         return True
-    if any(cid.startswith(f"{s}.") for s in skipped) or ("fleet.repos" in skipped and cid.startswith(("fleet.repo.", "fleet.credentials.", "fleet.vars."))): return True  # noqa: E701
+    if any(_repo_check_info(s) is None and cid.startswith(f"{s}.") for s in skipped) or ("fleet.repos" in skipped and cid.startswith(("fleet.repo.", "fleet.credentials.", "fleet.vars."))): return True  # noqa: E701
     if rc is not None and rc[1] != "access" and rc[0] in aborted_repos and cid not in passed and cid not in observed_non_skip:
         return True
     if cid.startswith("fleet.vars.") and cid != "fleet.vars.fetch":

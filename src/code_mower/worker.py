@@ -346,12 +346,12 @@ def _parse_verdict_artifact(artifact_dir: Path, *, repo: str, pr_number: int, he
                 and (raw_total > len(raw_findings) if raw_trunc else raw_total >= len(raw_findings))
             )
             findings_count = raw_total if has_valid_total else (None if (raw_trunc or diff_truncated) else len(raw_findings))
-        elif legacy_fallback or (raw_src is None and raw_verdict == "blocked"):
+        elif legacy_fallback or raw_verdict == "blocked":
             min_floor = max(source_len, len(raw_findings))
             has_valid_total = type(raw_total) is int and 0 <= raw_total <= publication.MAX_FINDING_LINE and not diff_truncated and raw_total > min_floor and raw_total >= legacy_total
             findings_count = raw_total if has_valid_total else None
         else:
-            has_valid_total = type(raw_total) is int and 0 <= raw_total <= publication.MAX_FINDING_LINE and not diff_truncated and (raw_total > 0 if raw_trunc else raw_total >= 0)
+            has_valid_total = type(raw_total) is int and 0 <= raw_total <= publication.MAX_FINDING_LINE and not diff_truncated and not raw_trunc
             findings_count = raw_total if has_valid_total else (None if (raw_trunc or diff_truncated) else 0)
         payload_findings, findings_truncated = None, False
     raw_digest = data.get("digest")
