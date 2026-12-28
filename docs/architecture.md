@@ -70,19 +70,25 @@ flowchart LR
   Gate -->|Opt-in metadata-only /api/ingest\n& HMAC /api/internal/gate/events| Cloud
 ```
 
-In `v3.6.x`, repositories need only `.code-mower/policy.yml` (and optional
+In `v3.7.x`, repositories need only `.code-mower/policy.yml` (and optional
 `docs/SECURITY.md`) — zero copied GitHub Actions audit workflows. The Hosted
 Cloud Gate reads policy from the default branch with versioned SQLite caching,
 filters verified self-echo webhooks (`#1572`), collapses concurrent CI bursts
 with hardened bounded trailing-edge commit-SHA debouncing
-(`github_app/debounce.py`), evaluates owner/waiver decisions and P2 follow-up
-logging via `github_app/gate_decisions.py`, dispatches independent peer lanes
-to the self-hosted worker pool (strictly excluding the PR's builder vendor,
-with persistent `~/.local/state/code-mower/worker-state.json` identity),
+(`github_app/debounce.py`), evaluates owner/waiver decisions (including
+repeatable `--waive` support via `decisions.py` and `tools/decisions.py`,
+`#1622`) and P2 follow-up logging via `github_app/gate_decisions.py`, delegates
+steward CI summary and opt-in auto-merge helpers from `github_app/reconciler.py`
+to `github_app/steward.py` (`#1627`), dispatches independent peer lanes to the
+self-hosted worker pool (strictly excluding the PR's builder vendor, with
+persistent `~/.local/state/code-mower/worker-state.json` identity),
 optionally emits fail-open metadata-only `reviewer_run` telemetry via
 `github_app/cloud_telemetry.py` and HMAC-SHA256 `code_mower.gateEvent.v1`
 evaluation/PR lifecycle events via `github_app/gate_events.py`, and publishes
-the authoritative `code-mower/gate` commit status on the exact head SHA.
+the authoritative `code-mower/gate` commit status on the exact head SHA;
+meanwhile `doctor --fleet` uses extracted `fleet_gh_api.py` (`#1623`) for
+bounded-retry GitHub API calls and clearer hybrid `cloud_app` `version_pin`
+diagnostics.
 
 ## Package Layout
 
@@ -99,6 +105,7 @@ src/code_mower/
                                  LaunchAgent & macOS gui/<uid> SSH smoke probing
   worker_drain.py, worker_upgrade.py  durable drain/resume & rolling worker updates
   doctor.py, doctor_fleet.py     local & fleet consistency checks (compact table, --worker-host)
+  fleet_gh_api.py                extracted GitHub API retry & query helpers for fleet diagnostics
   fleet_health_checks.py         Cloud Gate & worker health verification helpers
   fleet_thin_upgrade.py          extracted fleet thin-repo upgrade helpers
   fleet_web_metadata.py          web release-facts drift verification
