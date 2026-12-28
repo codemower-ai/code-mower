@@ -352,21 +352,27 @@ def _parse_verdict_artifact(artifact_dir: Path, *, repo: str, pr_number: int, he
         payload_findings, findings_truncated = None, False
     raw_digest = data.get("digest")
     digest_hex = raw_digest if isinstance(raw_digest, str) and publication.DIGEST.fullmatch(raw_digest) else publication.digest(publication.canonical(_digest_artifact_payload(data)))
-    summary = _sanitize_summary(nested.get("summary") or data.get("summary"), lane=lane, verdict=raw_verdict, findings_count=findings_count)
     tel_duration = sanitize_duration_seconds(data["duration_seconds"] if "duration_seconds" in data else nested.get("duration_seconds"))
     tel_model = sanitize_telemetry_model(data["model"] if "model" in data else nested.get("model"))
     tel_effort = sanitize_telemetry_effort(data["effort"] if "effort" in data else nested.get("effort"))
-    tel_sev = None if diff_truncated else sanitize_severity_counts(data["severity_counts"] if "severity_counts" in data else nested.get("severity_counts"), case_insensitive=True)
+    raw_tel_sev = None if diff_truncated else sanitize_severity_counts(data["severity_counts"] if "severity_counts" in data else nested.get("severity_counts"), case_insensitive=True)
     is_legacy_or_trunc = raw_trunc or (not used_structured and (findings_truncated or legacy_fallback or raw_verdict == "blocked"))
-    if tel_sev is not None and (
-        (not used_structured and findings_count is None)
-        or (findings_count is not None and sum(tel_sev.values()) > findings_count)
-        or (is_legacy_or_trunc and (raw_src is not None or source_len > 0) and sum(tel_sev.values()) <= source_len)
-    ):
-        tel_sev = None
-    if tel_sev is None:
-        if used_structured and raw_src is not None and not diff_truncated and not raw_trunc and findings_count is not None and len(raw_src) >= findings_count:
-            tel_sev = _count_severities(raw_src)
+    contradictory_totals = raw_tel_sev is not None and findings_count is not None and sum(raw_tel_sev.values()) > findings_count
+    if contradictory_totals:
+        findings_count, tel_sev = None, None
+        if payload_findings is not None:
+            findings_truncated = True
+    else:
+        tel_sev = raw_tel_sev
+        if tel_sev is not None and (
+            (not used_structured and findings_count is None)
+            or (is_legacy_or_trunc and (raw_src is not None or source_len > 0) and sum(tel_sev.values()) <= source_len)
+        ):
+            tel_sev = None
+        if tel_sev is None:
+            if used_structured and raw_src is not None and not diff_truncated and not raw_trunc and findings_count is not None and len(raw_src) >= findings_count:
+                tel_sev = _count_severities(raw_src)
+    summary = _sanitize_summary(nested.get("summary") or data.get("summary"), lane=lane, verdict=raw_verdict, findings_count=findings_count)
     with _guard("invalid_verdict_artifact", AuditDispatchError): return AuditVerdictPayload(repo=repo, pr_number=pr_number, head_sha=head_sha, lane=lane, verdict=raw_verdict, digest=digest_hex, summary=summary, findings_count=findings_count, findings=payload_findings, findings_truncated=findings_truncated, duration_seconds=tel_duration, model=tel_model, effort=tel_effort, severity_counts=tel_sev)  # noqa: E701
 def _terminate_process_group(proc: subprocess.Popen[bytes], *, grace_seconds: float) -> None:
     proc.poll()

@@ -5,6 +5,7 @@ import hmac, hashlib, logging, math, re, sqlite3, threading  # noqa: E401
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import Any
 
 from .. import audit_publication as publication
@@ -489,6 +490,14 @@ def _persisted_findings_count(verdict: AuditVerdictPayload) -> int | None:
             return None
         return verdict.findings_count
     return sev_sum if (sev_sum is not None and slice_len < sev_sum <= 1_000_000) else None
+def _sanitized_telemetry_verdict(verdict: AuditVerdictPayload, persisted_count: int | None) -> AuditVerdictPayload:
+    if not verdict.findings_truncated:
+        return verdict
+    slice_len = len(verdict.findings) if verdict.findings is not None else 0
+    sev = verdict.severity_counts
+    if persisted_count is None or (sev is not None and (sum(sev.values()) <= slice_len or sum(sev.values()) > persisted_count)):
+        sev = None
+    return replace(verdict, findings_count=persisted_count, severity_counts=sev)
 def _release(store: GateStateStore, token: str, wid: str, err_code: str | None = None) -> bool:
     try: store.release_publication_reservation(token, wid, abort_error_code=err_code); return True  # noqa: E701,E702
     except _STORE_ERRORS: return False  # noqa: E701
@@ -532,7 +541,7 @@ def handle_audit_verdict(sig_headers: Sequence[str], raw_body: bytes, *, reconci
         except _STORE_ERRORS: return _STORE_503  # noqa: E701
         if not res["ok"]:
             return _lease_409(res)
-        _emit_reviewer_telemetry_safe(telemetry_emitter, verdict=verdict, job=res.get("job"), lease_token=lease_token)
+        _emit_reviewer_telemetry_safe(telemetry_emitter, verdict=_sanitized_telemetry_verdict(verdict, persisted_count), job=res.get("job"), lease_token=lease_token)
         if deferred:
             return 202, {"ok": True, "status": res["status"], "lane": verdict.lane, "verdict": verdict.verdict, "head_sha": verdict.head_sha, "pr_comment_synced": False, "pr_comment_sync_scheduled": _flush_deferred_pr_comments(deferred)}
         pr_comment_synced = bool(cb_res.get("pr_comment_synced", False)) if isinstance(cb_res, Mapping) else False
@@ -549,6 +558,6 @@ def handle_audit_verdict(sig_headers: Sequence[str], raw_body: bytes, *, reconci
     except ValueError: return 400, {"error": "invalid_audit_verdict"}  # noqa: E701
     except Exception: return 503, {"error": "audit_verdict_handler_failed", "retryable": True}  # noqa: E701
     finally: _DEFER_PR_COMMENT_SYNC.pending = prev_pending  # noqa: E701
-    _emit_reviewer_telemetry_safe(telemetry_emitter, verdict=verdict)
+    _emit_reviewer_telemetry_safe(telemetry_emitter, verdict=_sanitized_telemetry_verdict(verdict, _persisted_findings_count(verdict)))
     if deferred: _flush_deferred_pr_comments(deferred)  # noqa: E701
     return 202, {"ok": True, "lane": verdict.lane, "verdict": verdict.verdict, "head_sha": verdict.head_sha}

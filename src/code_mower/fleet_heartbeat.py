@@ -112,7 +112,7 @@ def _normalize_health(doctor_report: doctor_fleet.FleetReport | Mapping[str, Any
             src = str(detail.get("source") or "").strip().lower() if isinstance(detail, Mapping) else ""
             if st == STATUS_SKIP and cid.startswith("fleet.credentials."):
                 if not isinstance(detail, Mapping) or detail.get("mode") in {"cloud_zero_workflow", "not_applicable"}:
-                    cred_na_skipped.add(cid)
+                    cred_na_skipped.add(cid.lower())
             if st != STATUS_SKIP:
                 if cid == "fleet.vars.fetch" and st != STATUS_PASS:
                     if isinstance(detail, Mapping) and isinstance(errs := detail.get("errors"), Mapping) and errs:
@@ -225,7 +225,8 @@ def _repo_check_info(cid: str) -> tuple[str, str] | None:
             return (slug, suffix) if "/" in slug and suffix else None
     return None
 def _repo_was_inspected(slug: str, cur: Mapping[str, Any], skipped: set[str], aborted_repos: set[str] | frozenset[str], *, suffix: str = "") -> bool:
-    return not cur.get("offline") and "fleet.repos" not in skipped and slug in set(cur.get("repos") or ()) and (suffix == "access" or slug not in aborted_repos)
+    cur_repos = {str(r).strip().lower() for r in (cur.get("repos") or ()) if isinstance(r, str) and r.strip()}
+    return not cur.get("offline") and "fleet.repos" not in skipped and slug.lower() in cur_repos and (suffix == "access" or slug.lower() not in aborted_repos)
 def _vars_incomplete_for_repos(repos: set[str] | frozenset[str], aborted_repos: set[str] | frozenset[str], vars_failed_repos: set[str] | frozenset[str], vars_fetch_unattributed: bool) -> bool:
     if vars_fetch_unattributed:
         return True
@@ -233,16 +234,20 @@ def _vars_incomplete_for_repos(repos: set[str] | frozenset[str], aborted_repos: 
     return bool(repos & failed) if repos else bool(failed)
 def _is_unverified(cid: str, cur: Mapping[str, Any], prev: Mapping[str, Any] | None, skipped: set[str], passed: set[str] | frozenset[str] = frozenset(), pool_worker_passed: set[str] | frozenset[str] = frozenset(), direct_worker_passed: set[str] | frozenset[str] = frozenset(), *, prev_checks: set[str] | frozenset[str] = frozenset(), observed_non_skip: set[str] | frozenset[str] = frozenset(), cur_fail: set[str] | frozenset[str] = frozenset(), aborted_repos: set[str] | frozenset[str] = frozenset(), cred_na_skipped: set[str] | frozenset[str] = frozenset(), vars_failed_repos: set[str] | frozenset[str] = frozenset(), vars_fetch_unattributed: bool = False, cur_worker_failed_checks: Mapping[str, Sequence[str]] | None = None) -> bool:
     rc = _repo_check_info(cid)
-    if cid in skipped:
-        if rc is not None and rc[1] == "credentials" and cid in cred_na_skipped and _repo_was_inspected(rc[0], cur, skipped, aborted_repos, suffix="credentials"):
-            passed_lower = {p.lower() for p in passed}
-            return f"fleet.repo.{rc[0]}.version_pin" not in passed_lower
+    cid_low = cid.lower()
+    skipped_low = {s.lower() for s in skipped}
+    passed_low = {p.lower() for p in passed}
+    if cid in skipped or (rc is not None and cid_low in skipped_low):
+        cred_na_low = {s.lower() for s in cred_na_skipped}
+        if rc is not None and rc[1] == "credentials" and cid_low in cred_na_low and _repo_was_inspected(rc[0], cur, skipped, aborted_repos, suffix="credentials"):
+            return f"fleet.repo.{rc[0]}.version_pin" not in passed_low
         return True
     if any(cid.startswith(f"{s}.") for s in skipped) or ("fleet.repos" in skipped and cid.startswith(("fleet.repo.", "fleet.credentials.", "fleet.vars."))): return True  # noqa: E701
-    if rc is not None and rc[1] != "access" and rc[0] in aborted_repos and cid not in passed and cid not in observed_non_skip:
+    if rc is not None and rc[1] != "access" and rc[0] in aborted_repos and cid_low not in passed_low and cid_low not in {o.lower() for o in observed_non_skip}:
         return True
     if cid.startswith("fleet.vars.") and cid != "fleet.vars.fetch":
-        scope_repos = set(prev.get("repos") or ()) if isinstance(prev, Mapping) else set(cur.get("repos") or ())
+        raw_scope_repos = prev.get("repos") if isinstance(prev, Mapping) else cur.get("repos")
+        scope_repos = {str(r).strip().lower() for r in (raw_scope_repos or ()) if isinstance(r, str) and r.strip()}
         if _vars_incomplete_for_repos(scope_repos, aborted_repos, vars_failed_repos, vars_fetch_unattributed) and cid not in cur_fail:
             return True
     if cid == "fleet.worker" or cid.startswith(("fleet.worker_", "fleet.worker.")):
@@ -577,11 +582,13 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
         own_unv_fail_set, own_unv_warn_set = set(), set()
         saved_wfc_sets: dict[str, set[str]] = {cid: set(ms) for cid, ms in worker_failed_checks.items()}
         passed_lower = {p.lower() for p in passed_checks}
+        skipped_lower = {s.lower() for s in skipped_checks}
+        cred_na_lower = {s.lower() for s in cred_na_skipped}
         unv_kw: dict[str, Any] = {
             "observed_non_skip": cur_issue_set,
             "cur_fail": cur_fail_set,
             "aborted_repos": aborted_repos,
-            "cred_na_skipped": cred_na_skipped,
+            "cred_na_skipped": cred_na_lower,
             "vars_failed_repos": vars_failed_repos,
             "vars_fetch_unattributed": vars_fetch_unattributed,
             "cur_worker_failed_checks": worker_failed_checks,
@@ -606,14 +613,15 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
             if (rc := _repo_check_info(c)) is not None:
                 if not _repo_was_inspected(rc[0], cur_scope, skipped_checks, aborted_repos, suffix=rc[1]):
                     return False
-                if c in skipped_checks:
-                    return rc[1] == "credentials" and c in cred_na_skipped and f"fleet.repo.{rc[0]}.version_pin" in passed_lower
+                c_low = c.lower()
+                if c_low in skipped_lower:
+                    return rc[1] == "credentials" and c_low in cred_na_lower and f"fleet.repo.{rc[0]}.version_pin" in passed_lower
                 return True
             return False
         for k in retained_covered:
             ce = targets_map[k]
             csc, cchecks = ce.get("scope"), set(ce.get("failing_checks") or ()) | set(ce.get("warning_checks") or ())
-            prev_repos = set(csc.get("repos") or ()) if isinstance(csc, Mapping) else set()
+            prev_repos = {str(r).strip().lower() for r in (csc.get("repos") or ()) if isinstance(r, str) and r.strip()} if isinstance(csc, Mapping) else set()
             full_cover = _scope_covers(cur_scope, csc)
             unv_f = {c for c in (ce.get("failing_checks") or ()) if _is_unverified(c, cur_scope, csc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed, prev_checks=cchecks, **unv_kw)}
             unv_w = {c for c in (ce.get("warning_checks") or ()) if c not in unv_f and _is_unverified(c, cur_scope, csc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed, prev_checks=cchecks, **unv_kw)}

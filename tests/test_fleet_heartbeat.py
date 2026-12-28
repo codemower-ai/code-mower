@@ -537,6 +537,12 @@ class FleetHeartbeatTests(unittest.TestCase):
             run(other_vf_path, doc(DoctorCheck("fleet.vars.fetch", STATUS_FAIL, "500", detail={"errors": {"owner/repo": "HTTP 500"}}), repos=("owner/repo",)), 0)
             other_vf = run(other_vf_path, doc(DoctorCheck("fleet.vars.fetch", STATUS_FAIL, "500", detail={"errors": {"owner/other": "HTTP 500"}}), repos=("owner/repo", "owner/other")), 1, skip_smoke=True)
             self.assertEqual((other_vf["failing_checks"], len(fleet_heartbeat.load_heartbeat_state(other_vf_path)["targets"])), (["fleet.vars.fetch"], 1))
+            # Repository casing changes must not erase unverified credential failures after an incomplete workflow scan (#1616).
+            case_cred_path = root / "case_cred_skip.json"
+            run(case_cred_path, doc(DoctorCheck("fleet.credentials.Owner/Repo", STATUS_FAIL, "missing"), repos=("Owner/Repo",)), 0)
+            case_kept = run(case_cred_path, doc(DoctorCheck("fleet.repo.owner/repo.version_pin", STATUS_FAIL, "fetch err"), DoctorCheck("fleet.credentials.owner/repo", STATUS_SKIP, "no workflows", detail={"repo": "owner/repo", "mode": "not_applicable"}), repos=("owner/repo", "owner/other")), 1, skip_smoke=True)
+            case_clear = run(case_cred_path, doc(DoctorCheck("fleet.repo.owner/repo.version_pin", STATUS_PASS, "ok"), DoctorCheck("fleet.credentials.owner/repo", STATUS_SKIP, "zero-workflow", detail={"repo": "owner/repo", "mode": "cloud_zero_workflow"}), DoctorCheck("fleet.repo.owner/other.version_pin", STATUS_FAIL, "drift"), repos=("owner/repo", "owner/other")), 2, skip_smoke=True)
+            self.assertEqual((case_kept["failing_checks"], case_clear["failing_checks"], len(fleet_heartbeat.load_heartbeat_state(case_cred_path)["targets"])), (["fleet.credentials.Owner/Repo", "fleet.repo.owner/repo.version_pin"], ["fleet.repo.owner/other.version_pin"], 1))
 
 
 if __name__ == "__main__":
