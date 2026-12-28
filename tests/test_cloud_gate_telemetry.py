@@ -222,6 +222,10 @@ class CloudGateTelemetryTests(unittest.TestCase):
                 ({"lane_id": "codex", "repo": "acme/demo", "pr_number": 81, "head_sha_start": sha, "head_sha_end": sha, "verdict": "BLOCKED", "include_structured_findings": True, "findings_truncated": True, "findings_total": 5, "findings": [many_findings[0]], "severity_counts": {"P0": 1, "P1": 0, "P2": 11, "P3": 0}}, None, None),
                 ({"lane_id": "codex", "repo": "acme/demo", "pr_number": 81, "head_sha_start": sha, "head_sha_end": sha, "verdict": "BLOCKED", "include_structured_findings": True, "findings_total": 1, "findings": [many_findings[0]], "severity_counts": {"P0": 1, "P1": 0, "P2": 11, "P3": 0}}, None, None),
                 ({"lane_id": "codex", "repo": "acme/demo", "pr_number": 81, "head_sha_start": sha, "head_sha_end": sha, "verdict": "BLOCKED", "findings_truncated": True, "findings_total": 5, "findings": [many_findings[0]], "severity_counts": {"P0": 1, "P1": 0, "P2": 11, "P3": 0}}, None, None),
+                ({"lane_id": "codex", "repo": "acme/demo", "pr_number": 81, "head_sha_start": sha, "head_sha_end": sha, "verdict": "BLOCKED", "include_structured_findings": True, "findings_truncated": True, "findings_total": 12, "findings": [many_findings[0]], "severity_counts": {"P0": 1, "P1": 0, "P2": 4, "P3": 0}}, None, None),
+                ({"lane_id": "codex", "repo": "acme/demo", "pr_number": 81, "head_sha_start": sha, "head_sha_end": sha, "verdict": "BLOCKED", "include_structured_findings": True, "findings_truncated": True, "findings_total": 12, "findings": [many_findings[0]], "severity_counts": {"P0": 0, "P1": 0, "P2": 12, "P3": 0}}, None, None),
+                ({"lane_id": "codex", "repo": "acme/demo", "pr_number": 81, "head_sha_start": sha, "head_sha_end": sha, "verdict": "BLOCKED", "include_structured_findings": True, "findings_truncated": True, "findings_total": 1, "findings": [many_findings[0]], "severity_counts": {"P0": 1, "P1": 0, "P2": 11, "P3": 0}}, None, None),
+                ({"lane_id": "codex", "repo": "acme/demo", "pr_number": 81, "head_sha_start": sha, "head_sha_end": sha, "verdict": "BLOCKED", "include_structured_findings": True, "findings_truncated": True, "findings": [many_findings[0]], "severity_counts": {"P0": 0, "P1": 0, "P2": 12, "P3": 0}}, None, None),
                 ({"lane_id": "codex", "repo": "acme/demo", "pr_number": 81, "head_sha_start": sha, "head_sha_end": sha, "verdict": "BLOCKED", "include_structured_findings": True, "findings_total": 12, "comment_body": legacy_header_2, "severity_counts": {"P0": 1, "P1": 1, "P2": 10, "P3": 0}}, 12, {"P0": 1, "P1": 1, "P2": 10, "P3": 0}),
             ):
                 (tmeta_dir / "verdict.json").write_text(json.dumps(payload_meta), encoding="utf-8")
@@ -280,8 +284,9 @@ class CloudGateTelemetryTests(unittest.TestCase):
             # Rejected truncated findings_count/severity_counts must not be exported to Cloud Telemetry (#1616).
             trunc_finding = {"finding_id": "F1", "severity": "P1", "file": "src/app.py", "line": 12, "title": "Null dereference on empty body"}
             for pr_rej, extra_rej in (
-                (93, {"findings_count": 1, "severity_counts": {"P0": 1, "P1": 0, "P2": 11, "P3": 0}}),
-                (94, {"severity_counts": {"P0": 1, "P1": 0, "P2": 0, "P3": 0}}),
+                (93, {"findings_count": 1, "severity_counts": {"P0": 1, "P1": 1, "P2": 10, "P3": 0}}),
+                (94, {"severity_counts": {"P0": 0, "P1": 1, "P2": 0, "P3": 0}}),
+                (95, {"severity_counts": {"P0": 1, "P1": 0, "P2": 11, "P3": 0}}),
             ):
                 store.enqueue_job(AuditDispatchKey("acme/widget", pr_rej, SHA, "codex"))
                 j_rej = store.claim_job("w1", ["codex"]); assert j_rej is not None  # noqa: E702
@@ -292,7 +297,7 @@ class CloudGateTelemetryTests(unittest.TestCase):
             self.assertEqual((st_ok, st_leg, em.flush(timeout=5.0)), (202, 202, True))
             em.close()
         events = [body["events"][0] for _, body in ingest.received]
-        self.assertEqual(([e["status"] for e in events], len({e["event_id"] for e in events[:4]}), events[4]["event_id"] == events[5]["event_id"], events[0]["tool"]["model"], events[0]["metrics"]["duration_seconds"], events[0]["dimensions"]["effort"], events[2]["dimensions"]["error_code"], events[6]["metrics"], events[6]["dimensions"]["finding_count_source"], events[7]["metrics"], events[7]["dimensions"]["finding_count_source"], events[7]["dimensions"]["severity_count_source"], events[8]["metrics"], events[8]["dimensions"]["finding_count_source"], events[8]["dimensions"]["severity_count_source"]), (["pass", "pass", "error", "error", "pass", "pass", "blocked", "blocked", "blocked"], 4, True, "gpt-5.4", 3.5, "low", "executor_timeout", {}, "unavailable", {}, "unavailable", "unavailable", {}, "unavailable", "unavailable"))
+        self.assertEqual(([e["status"] for e in events], len({e["event_id"] for e in events[:4]}), events[4]["event_id"] == events[5]["event_id"], events[0]["tool"]["model"], events[0]["metrics"]["duration_seconds"], events[0]["dimensions"]["effort"], events[2]["dimensions"]["error_code"], events[6]["metrics"], events[6]["dimensions"]["finding_count_source"], [(e["metrics"], e["dimensions"]["finding_count_source"], e["dimensions"]["severity_count_source"]) for e in events[7:]]), (["pass", "pass", "error", "error", "pass", "pass", "blocked", "blocked", "blocked", "blocked"], 4, True, "gpt-5.4", 3.5, "low", "executor_timeout", {}, "unavailable", [({}, "unavailable", "unavailable")] * 3))
         self.assertNotIn(job_retry["lease_token"], json.dumps(ingest.received))
 
 if __name__ == "__main__": unittest.main()  # noqa: E701

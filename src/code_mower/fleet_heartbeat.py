@@ -107,12 +107,12 @@ def _normalize_health(doctor_report: doctor_fleet.FleetReport | Mapping[str, Any
         for item in doc_checks:
             name = (item.get("name") or item.get("id")) if isinstance(item, Mapping) else getattr(item, "name", None)
             st = str((item.get("status") if isinstance(item, Mapping) else getattr(item, "status", "")) or "").strip().lower()
-            cid = _sanitize_id(name)
+            cid = _canon_check_id(_sanitize_id(name))
             detail = item.get("detail") if isinstance(item, Mapping) else getattr(item, "detail", None)
             src = str(detail.get("source") or "").strip().lower() if isinstance(detail, Mapping) else ""
             if st == STATUS_SKIP and cid.startswith("fleet.credentials."):
                 if not isinstance(detail, Mapping) or detail.get("mode") in {"cloud_zero_workflow", "not_applicable"}:
-                    cred_na_skipped.add(cid.lower())
+                    cred_na_skipped.add(cid)
             if st != STATUS_SKIP:
                 if cid == "fleet.vars.fetch" and st != STATUS_PASS:
                     if isinstance(detail, Mapping) and isinstance(errs := detail.get("errors"), Mapping) and errs:
@@ -178,9 +178,13 @@ def _valid_scope(val: Any) -> bool:
 def _valid_entry(data: Any) -> bool:
     st_val = data.get("status") if isinstance(data, dict) else None
     return isinstance(data, dict) and isinstance(st_val, str) and st_val in VALID_STATUSES and isinstance(data.get("fingerprint"), str) and bool(data["fingerprint"]) and (data.get("last_notified_at") is None or _parse_utc(data.get("last_notified_at")) is not None) and (data.get("checked_at") is None or _parse_utc(data.get("checked_at")) is not None) and _is_str_list(data.get("failing_checks")) and _is_str_list(data.get("warning_checks")) and _valid_scope(data.get("scope")) and _valid_scope(data.get("verified_scope"))
+def _scope_repos(scope: Any) -> set[str]:
+    if not isinstance(scope, Mapping):
+        return set()
+    return {str(r).strip().lower() for r in (scope.get("repos") or ()) if isinstance(r, str) and r.strip()}
 def _resource_covers(cur: Mapping[str, Any], prev: Any) -> bool:
     if not isinstance(prev, Mapping): return False  # noqa: E701
-    return set(prev.get("repos") or ()) <= set(cur.get("repos") or ()) and _norm_host(cur.get("runners_host")) == _norm_host(prev.get("runners_host")) and _scope_worker_host(cur) == _scope_worker_host(prev) and (not prev.get("cloud_gate_url") or cur.get("cloud_gate_url") == prev.get("cloud_gate_url")) and str(cur.get("gh_host") or "github.com").lower() == str(prev.get("gh_host") or "github.com").lower()
+    return _scope_repos(prev) <= _scope_repos(cur) and _norm_host(cur.get("runners_host")) == _norm_host(prev.get("runners_host")) and _scope_worker_host(cur) == _scope_worker_host(prev) and (not prev.get("cloud_gate_url") or cur.get("cloud_gate_url") == prev.get("cloud_gate_url")) and str(cur.get("gh_host") or "github.com").lower() == str(prev.get("gh_host") or "github.com").lower()
 def _scope_covers(cur: Mapping[str, Any], prev: Any) -> bool:
     if not _resource_covers(cur, prev): return False  # noqa: E701
     return set(prev.get("smoke_providers") or ()) <= set(cur.get("smoke_providers") or ()) and (bool(prev.get("offline")) or not bool(cur.get("offline"))) and (bool(prev.get("skip_smoke")) or not bool(cur.get("skip_smoke"))) and (bool(prev.get("skip_worker")) or not bool(cur.get("skip_worker")))
@@ -224,30 +228,33 @@ def _repo_check_info(cid: str) -> tuple[str, str] | None:
             slug, suffix = rest.rsplit(".", 1)
             return (slug, suffix) if "/" in slug and suffix else None
     return None
+def _canon_check_id(cid: str) -> str:
+    if (rc := _repo_check_info(cid)) is not None:
+        return f"fleet.credentials.{rc[0]}" if rc[1] == "credentials" else f"fleet.repo.{rc[0]}.{rc[1]}"
+    return cid
 def _repo_was_inspected(slug: str, cur: Mapping[str, Any], skipped: set[str], aborted_repos: set[str] | frozenset[str], *, suffix: str = "") -> bool:
-    cur_repos = {str(r).strip().lower() for r in (cur.get("repos") or ()) if isinstance(r, str) and r.strip()}
-    return not cur.get("offline") and "fleet.repos" not in skipped and slug.lower() in cur_repos and (suffix == "access" or slug.lower() not in aborted_repos)
+    return not cur.get("offline") and "fleet.repos" not in skipped and slug.lower() in _scope_repos(cur) and (suffix == "access" or slug.lower() not in aborted_repos)
 def _vars_incomplete_for_repos(repos: set[str] | frozenset[str], aborted_repos: set[str] | frozenset[str], vars_failed_repos: set[str] | frozenset[str], vars_fetch_unattributed: bool) -> bool:
     if vars_fetch_unattributed:
         return True
     failed = aborted_repos | vars_failed_repos
     return bool(repos & failed) if repos else bool(failed)
 def _is_unverified(cid: str, cur: Mapping[str, Any], prev: Mapping[str, Any] | None, skipped: set[str], passed: set[str] | frozenset[str] = frozenset(), pool_worker_passed: set[str] | frozenset[str] = frozenset(), direct_worker_passed: set[str] | frozenset[str] = frozenset(), *, prev_checks: set[str] | frozenset[str] = frozenset(), observed_non_skip: set[str] | frozenset[str] = frozenset(), cur_fail: set[str] | frozenset[str] = frozenset(), aborted_repos: set[str] | frozenset[str] = frozenset(), cred_na_skipped: set[str] | frozenset[str] = frozenset(), vars_failed_repos: set[str] | frozenset[str] = frozenset(), vars_fetch_unattributed: bool = False, cur_worker_failed_checks: Mapping[str, Sequence[str]] | None = None) -> bool:
+    cid = _canon_check_id(cid)
+    skipped = {_canon_check_id(s) for s in skipped}
+    passed = {_canon_check_id(p) for p in passed}
+    observed_non_skip = {_canon_check_id(o) for o in observed_non_skip}
+    cred_na_skipped = {_canon_check_id(s) for s in cred_na_skipped}
     rc = _repo_check_info(cid)
-    cid_low = cid.lower()
-    skipped_low = {s.lower() for s in skipped}
-    passed_low = {p.lower() for p in passed}
-    if cid in skipped or (rc is not None and cid_low in skipped_low):
-        cred_na_low = {s.lower() for s in cred_na_skipped}
-        if rc is not None and rc[1] == "credentials" and cid_low in cred_na_low and _repo_was_inspected(rc[0], cur, skipped, aborted_repos, suffix="credentials"):
-            return f"fleet.repo.{rc[0]}.version_pin" not in passed_low
+    if cid in skipped:
+        if rc is not None and rc[1] == "credentials" and cid in cred_na_skipped and _repo_was_inspected(rc[0], cur, skipped, aborted_repos, suffix="credentials"):
+            return f"fleet.repo.{rc[0]}.version_pin" not in passed
         return True
     if any(cid.startswith(f"{s}.") for s in skipped) or ("fleet.repos" in skipped and cid.startswith(("fleet.repo.", "fleet.credentials.", "fleet.vars."))): return True  # noqa: E701
-    if rc is not None and rc[1] != "access" and rc[0] in aborted_repos and cid_low not in passed_low and cid_low not in {o.lower() for o in observed_non_skip}:
+    if rc is not None and rc[1] != "access" and rc[0] in aborted_repos and cid not in passed and cid not in observed_non_skip:
         return True
     if cid.startswith("fleet.vars.") and cid != "fleet.vars.fetch":
-        raw_scope_repos = prev.get("repos") if isinstance(prev, Mapping) else cur.get("repos")
-        scope_repos = {str(r).strip().lower() for r in (raw_scope_repos or ()) if isinstance(r, str) and r.strip()}
+        scope_repos = _scope_repos(prev) if isinstance(prev, Mapping) else _scope_repos(cur)
         if _vars_incomplete_for_repos(scope_repos, aborted_repos, vars_failed_repos, vars_fetch_unattributed) and cid not in cur_fail:
             return True
     if cid == "fleet.worker" or cid.startswith(("fleet.worker_", "fleet.worker.")):
@@ -531,7 +538,7 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
     with (nullcontext() if read_only else _state_lock(resolved_state, timeout=timeout)):
         root_state = load_heartbeat_state(resolved_state)
         targets_map = dict(root_state.get("targets") or {}) if root_state is not None else {}
-        same_res = lambda sc: isinstance(sc, Mapping) and sorted(sc.get("repos") or ()) == cur_scope["repos"] and _norm_host(sc.get("runners_host")) == cur_scope["runners_host"] and _scope_worker_host(sc) == cur_scope["worker_host"] and str(sc.get("cloud_gate_url") or "") == cur_scope["cloud_gate_url"] and str(sc.get("gh_host") or "github.com").lower() == gh_host  # noqa: E731
+        same_res = lambda sc: isinstance(sc, Mapping) and sorted(_scope_repos(sc)) == cur_scope["repos"] and _norm_host(sc.get("runners_host")) == cur_scope["runners_host"] and _scope_worker_host(sc) == cur_scope["worker_host"] and str(sc.get("cloud_gate_url") or "") == cur_scope["cloud_gate_url"] and str(sc.get("gh_host") or "github.com").lower() == gh_host  # noqa: E731
         legacy_same = [k for k, v in targets_map.items() if (k == target_prefix or (legacy_prefix and (k == legacy_prefix or k.startswith(f"{legacy_prefix}::")))) and same_res(v.get("scope"))]
         covered_keys = [k for k, v in targets_map.items() if any(k == p or k.startswith(f"{p}::") for p in prefixes) and k not in {slot_key, *legacy_same} and v.get("status") != STATUS_OK and _resource_covers(cur_scope, v.get("scope"))]
         own_keys = list(dict.fromkeys(k for k in (slot_key, *legacy_same) if k in targets_map))
@@ -543,8 +550,8 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
         if not src_entries and root_state is not None and "targets" not in root_state and issue_target is None and (same_res(root_state.get("scope")) or _scope_covers(cur_scope, root_state.get("scope"))): src_entries = [root_state]  # noqa: E701
         if len(src_entries) == 1: prev_state = src_entries[0]  # noqa: E701
         elif len(src_entries) > 1:
-            pf, msc = sorted({c for e in src_entries for c in (e.get("failing_checks") or ())}), src_entries[0].get("scope")
-            pw = sorted({c for e in src_entries for c in (e.get("warning_checks") or ())} - set(pf))
+            pf, msc = sorted({_canon_check_id(c) for e in src_entries for c in (e.get("failing_checks") or ())}), src_entries[0].get("scope")
+            pw = sorted({_canon_check_id(c) for e in src_entries for c in (e.get("warning_checks") or ())} - set(pf))
             for e in src_entries[1:]: msc = _merge_scope(msc or cur_scope, e.get("scope"))  # noqa: E701
             pst = STATUS_FAIL if pf else (STATUS_WARN if pw else STATUS_OK)
             prev_state = {"status": pst, "fingerprint": _fingerprint_for(pf, pw), "failing_checks": pf, "warning_checks": pw, "checked_at": max((str(e.get("checked_at") or "") for e in src_entries), default="") or None, "last_notified_at": max((str(e.get("last_notified_at") or "") for e in src_entries), default="") or None, "scope": msc}
@@ -581,14 +588,11 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
         for e in merged_entries[1:]: merged_prev_scope = _merge_scope(merged_prev_scope or cur_scope, e.get("scope"))  # noqa: E701
         own_unv_fail_set, own_unv_warn_set = set(), set()
         saved_wfc_sets: dict[str, set[str]] = {cid: set(ms) for cid, ms in worker_failed_checks.items()}
-        passed_lower = {p.lower() for p in passed_checks}
-        skipped_lower = {s.lower() for s in skipped_checks}
-        cred_na_lower = {s.lower() for s in cred_na_skipped}
         unv_kw: dict[str, Any] = {
             "observed_non_skip": cur_issue_set,
             "cur_fail": cur_fail_set,
             "aborted_repos": aborted_repos,
-            "cred_na_skipped": cred_na_lower,
+            "cred_na_skipped": cred_na_skipped,
             "vars_failed_repos": vars_failed_repos,
             "vars_fetch_unattributed": vars_fetch_unattributed,
             "cur_worker_failed_checks": worker_failed_checks,
@@ -596,9 +600,12 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
         for e in merged_entries:
             if e.get("status") == STATUS_OK:
                 continue
-            esc, e_checks = e.get("scope"), set(e.get("failing_checks") or ()) | set(e.get("warning_checks") or ())
-            for target_set, checks_key in ((own_unv_fail_set, "failing_checks"), (own_unv_warn_set, "warning_checks")):
-                for c in (e.get(checks_key) or ()):
+            esc = e.get("scope")
+            e_fail = [_canon_check_id(c) for c in (e.get("failing_checks") or ())]
+            e_warn = [_canon_check_id(c) for c in (e.get("warning_checks") or ())]
+            e_checks = set(e_fail) | set(e_warn)
+            for target_set, checks_list in ((own_unv_fail_set, e_fail), (own_unv_warn_set, e_warn)):
+                for c in checks_list:
                     if _is_unverified(c, cur_scope, esc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed, prev_checks=e_checks, **unv_kw):
                         target_set.add(c)
                         if c in _WORKER_DUAL_CHECKS and (rem := _prev_worker_failed_modes(c, esc, prev_checks=e_checks) - _verified_worker_modes(c, cur_scope, esc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed)):
@@ -613,21 +620,23 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
             if (rc := _repo_check_info(c)) is not None:
                 if not _repo_was_inspected(rc[0], cur_scope, skipped_checks, aborted_repos, suffix=rc[1]):
                     return False
-                c_low = c.lower()
-                if c_low in skipped_lower:
-                    return rc[1] == "credentials" and c_low in cred_na_lower and f"fleet.repo.{rc[0]}.version_pin" in passed_lower
+                if c in skipped_checks:
+                    return rc[1] == "credentials" and c in cred_na_skipped and f"fleet.repo.{rc[0]}.version_pin" in passed_checks
                 return True
             return False
         for k in retained_covered:
             ce = targets_map[k]
-            csc, cchecks = ce.get("scope"), set(ce.get("failing_checks") or ()) | set(ce.get("warning_checks") or ())
-            prev_repos = {str(r).strip().lower() for r in (csc.get("repos") or ()) if isinstance(r, str) and r.strip()} if isinstance(csc, Mapping) else set()
+            csc = ce.get("scope")
+            ce_fail = [_canon_check_id(c) for c in (ce.get("failing_checks") or ())]
+            ce_warn = [_canon_check_id(c) for c in (ce.get("warning_checks") or ())]
+            cchecks = set(ce_fail) | set(ce_warn)
+            prev_repos = _scope_repos(csc)
             full_cover = _scope_covers(cur_scope, csc)
-            unv_f = {c for c in (ce.get("failing_checks") or ()) if _is_unverified(c, cur_scope, csc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed, prev_checks=cchecks, **unv_kw)}
-            unv_w = {c for c in (ce.get("warning_checks") or ()) if c not in unv_f and _is_unverified(c, cur_scope, csc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed, prev_checks=cchecks, **unv_kw)}
+            unv_f = {c for c in ce_fail if _is_unverified(c, cur_scope, csc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed, prev_checks=cchecks, **unv_kw)}
+            unv_w = {c for c in ce_warn if c not in unv_f and _is_unverified(c, cur_scope, csc, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed, prev_checks=cchecks, **unv_kw)}
             if not full_cover and status != STATUS_OK:
-                unv_f = unv_f | {c for c in (ce.get("failing_checks") or ()) if not _is_resolved_or_self_verified(c, prev_repos)}
-                unv_w = (unv_w | {c for c in (ce.get("warning_checks") or ()) if not _is_resolved_or_self_verified(c, prev_repos)}) - unv_f
+                unv_f = unv_f | {c for c in ce_fail if not _is_resolved_or_self_verified(c, prev_repos)}
+                unv_w = (unv_w | {c for c in ce_warn if not _is_resolved_or_self_verified(c, prev_repos)}) - unv_f
             ret_unv_fail_set.update(unv_f); ret_unv_warn_set.update(unv_w)  # noqa: E702
             slot_drop_vf = {"fleet.vars.fetch"} if not _vars_incomplete_for_repos(prev_repos, aborted_repos, vars_failed_repos, vars_fetch_unattributed) else set()
             rem_f = sorted(unv_f | ((cchecks & cur_fail_set) - slot_drop_vf))

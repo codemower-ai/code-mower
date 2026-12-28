@@ -258,7 +258,7 @@ def _digest_artifact_payload(data: Mapping[str, Any]) -> dict[str, Any]:
     return cleaned
 def _resolve_lane_env(keys_map: Mapping[str, tuple[str, ...]], sanitize_fn: Callable[[Any], str | None], lane: str, env: Mapping[str, str]) -> str | None:
     return next((val for key in keys_map.get(lane, ()) if (val := sanitize_fn(env.get(key))) is not None), None)
-def _extract_verdict_findings(data: Mapping[str, Any], nested: Mapping[str, Any], *, raw_verdict: str, lane: str) -> tuple[list[dict[str, Any]], int, bool, bool, int]:
+def _extract_verdict_findings(data: Mapping[str, Any], nested: Mapping[str, Any], *, raw_verdict: str, lane: str) -> tuple[list[dict[str, Any]], int, bool, bool, int, dict[str, int]]:
     raw_findings = nested.get("findings") if isinstance(nested.get("findings"), list) else (data.get("findings") if isinstance(data.get("findings"), list) else None)
     id_lane = _FINDING_ID_LANES.get(lane, lane)
     norm_raw = [normalize_structured_finding(it, lane=id_lane) if isinstance(it, dict) else it for it in raw_findings] if raw_findings is not None else None
@@ -272,6 +272,7 @@ def _extract_verdict_findings(data: Mapping[str, Any], nested: Mapping[str, Any]
     }
     used_structured = norm_raw is not None and (any(isinstance(it, dict) for it in norm_raw) or raw_verdict.upper() != "BLOCKED")
     source_len = len(raw_findings) if raw_findings is not None else 0
+    slice_items: Sequence[Any] = raw_findings if used_structured and raw_findings is not None else ()
     if used_structured:
         extract_input["findings"] = norm_titles(norm_raw)
     elif isinstance(raw_body, str):
@@ -279,6 +280,7 @@ def _extract_verdict_findings(data: Mapping[str, Any], nested: Mapping[str, Any]
         if fb_items := (m_items or publication._extract_bullet_findings(raw_body)):
             legacy_total, _ = publication._extract_legacy_comment_totals(raw_body, len(fb_items))
             source_len = max(source_len, len(fb_items))
+            slice_items = fb_items
             extract_input["findings"], extract_input["comment_body"], extract_input["findings_truncated"] = norm_titles(fb_items), None, True
     sanitized, total_valid, truncated = publication.extract_sanitized_findings_with_metadata(extract_input, strip_worktree_prefix=True)
     for entry in sanitized:
@@ -296,7 +298,7 @@ def _extract_verdict_findings(data: Mapping[str, Any], nested: Mapping[str, Any]
                 raw_hint = raw_item.get("fix_hint") if isinstance(raw_item.get("fix_hint"), str) and raw_item["fix_hint"].strip() else raw_item.get("recommendation")
                 if (hint := _sanitize_fix_hint(raw_hint)) is not None:
                     entry["fix_hint"] = hint
-    return sanitized, total_count, truncated, used_structured, source_len
+    return sanitized, total_count, truncated, used_structured, source_len, _count_severities(slice_items)
 def _parse_verdict_artifact(artifact_dir: Path, *, repo: str, pr_number: int, head_sha: str, lane: str) -> AuditVerdictPayload:
     root_resolved, preferred = artifact_dir.resolve(), artifact_dir / "verdict.json"
     _req(not preferred.is_symlink(), "invalid_verdict_artifact")
@@ -316,8 +318,9 @@ def _parse_verdict_artifact(artifact_dir: Path, *, repo: str, pr_number: int, he
     used_structured = raw_src is not None and (any(isinstance(it, dict) for it in raw_src) or raw_verdict != "blocked")
     source_len = len(raw_src) if raw_src is not None else 0
     legacy_fallback = False
+    slice_sev = _count_severities(raw_src if used_structured else ())
     if include_findings:
-        sanitized_findings, extracted_count, findings_truncated, used_structured, source_len = _extract_verdict_findings(data, nested, raw_verdict=raw_verdict, lane=lane)
+        sanitized_findings, extracted_count, findings_truncated, used_structured, source_len, slice_sev = _extract_verdict_findings(data, nested, raw_verdict=raw_verdict, lane=lane)
         legacy_fallback = not used_structured and bool(sanitized_findings or source_len)
         findings_truncated = findings_truncated or diff_truncated
         payload_findings: tuple[dict[str, Any], ...] | None = tuple(sanitized_findings)
@@ -333,6 +336,7 @@ def _parse_verdict_artifact(artifact_dir: Path, *, repo: str, pr_number: int, he
             if fb_items := (m_items or publication._extract_bullet_findings(raw_body)):
                 legacy_total, _ = publication._extract_legacy_comment_totals(raw_body, len(fb_items))
                 source_len = max(source_len, len(fb_items))
+                slice_sev = _count_severities(fb_items)
                 legacy_fallback = True
         if used_structured:
             has_valid_total = (
@@ -357,8 +361,13 @@ def _parse_verdict_artifact(artifact_dir: Path, *, repo: str, pr_number: int, he
     tel_effort = sanitize_telemetry_effort(data["effort"] if "effort" in data else nested.get("effort"))
     raw_tel_sev = None if diff_truncated else sanitize_severity_counts(data["severity_counts"] if "severity_counts" in data else nested.get("severity_counts"), case_insensitive=True)
     is_legacy_or_trunc = raw_trunc or (not used_structured and (findings_truncated or legacy_fallback or raw_verdict == "blocked"))
-    contradictory_totals = raw_tel_sev is not None and findings_count is not None and sum(raw_tel_sev.values()) > findings_count
-    if contradictory_totals:
+    full_structured = used_structured and raw_src is not None and not diff_truncated and not raw_trunc and findings_count is not None and len(raw_src) == findings_count
+    sev_contradicts_slice = raw_tel_sev is not None and any(raw_tel_sev[k] < slice_sev[k] for k in SEVERITY_COUNT_KEYS)
+    sev_contradicts_total = raw_tel_sev is not None and (
+        (findings_count is not None and (raw_tel_sev != slice_sev if full_structured else sum(raw_tel_sev.values()) != findings_count))
+        or (raw_total is not None and findings_count is None)
+    )
+    if sev_contradicts_slice or sev_contradicts_total:
         findings_count, tel_sev = None, None
         if payload_findings is not None:
             findings_truncated = True
@@ -366,12 +375,12 @@ def _parse_verdict_artifact(artifact_dir: Path, *, repo: str, pr_number: int, he
         tel_sev = raw_tel_sev
         if tel_sev is not None and (
             (not used_structured and findings_count is None)
+            or sum(tel_sev.values()) > 1_000_000
             or (is_legacy_or_trunc and (raw_src is not None or source_len > 0) and sum(tel_sev.values()) <= source_len)
         ):
             tel_sev = None
-        if tel_sev is None:
-            if used_structured and raw_src is not None and not diff_truncated and not raw_trunc and findings_count is not None and len(raw_src) >= findings_count:
-                tel_sev = _count_severities(raw_src)
+        if tel_sev is None and full_structured and sum(slice_sev.values()) == findings_count:
+            tel_sev = dict(slice_sev)
     summary = _sanitize_summary(nested.get("summary") or data.get("summary"), lane=lane, verdict=raw_verdict, findings_count=findings_count)
     with _guard("invalid_verdict_artifact", AuditDispatchError): return AuditVerdictPayload(repo=repo, pr_number=pr_number, head_sha=head_sha, lane=lane, verdict=raw_verdict, digest=digest_hex, summary=summary, findings_count=findings_count, findings=payload_findings, findings_truncated=findings_truncated, duration_seconds=tel_duration, model=tel_model, effort=tel_effort, severity_counts=tel_sev)  # noqa: E701
 def _terminate_process_group(proc: subprocess.Popen[bytes], *, grace_seconds: float) -> None:

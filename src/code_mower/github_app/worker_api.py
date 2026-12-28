@@ -480,23 +480,38 @@ def dispatch_worker_post(path: str, sig_headers: Sequence[str], raw_body: bytes,
 def _validate_verdict(reconciler: Reconciler, fields: Mapping[str, Any], trusted_lanes: Sequence[str], ledger: IdempotentAuditDispatchLedger | None) -> AuditVerdictPayload:
     if not isinstance(fields.get("repo"), str): raise ValueError("invalid repository")  # noqa: E701
     return audit_dispatch.validate_cloud_audit_publication_payload(fields, trusted_lanes=trusted_lanes, expected_repo=reconciler.client.allowlist.assert_allowed(fields["repo"]), ledger=ledger)
+def _severity_counts_consistent(verdict: AuditVerdictPayload) -> bool:
+    sev = verdict.severity_counts
+    if sev is None:
+        return True
+    sev_sum = sum(sev.values())
+    if sev_sum > 1_000_000 or (verdict.findings_count is not None and sev_sum != verdict.findings_count):
+        return False
+    if verdict.findings is not None:
+        slice_len = len(verdict.findings)
+        if sev_sum <= slice_len if verdict.findings_truncated else sev_sum != slice_len:
+            return False
+        slice_sev = {k: 0 for k in audit_dispatch.SEVERITY_COUNT_KEYS}
+        for item in verdict.findings:
+            if (s := str(item.get("severity") or "").strip().upper()) in slice_sev:
+                slice_sev[s] += 1
+        if any(sev.get(k, 0) < slice_sev[k] for k in slice_sev):
+            return False
+    return True
 def _persisted_findings_count(verdict: AuditVerdictPayload) -> int | None:
     if not verdict.findings_truncated:
         return verdict.findings_count if verdict.findings_count is not None else (len(verdict.findings) if verdict.findings is not None else None)
+    if not _severity_counts_consistent(verdict):
+        return None
     slice_len = len(verdict.findings) if verdict.findings is not None else 0
-    sev_sum = sum(verdict.severity_counts.values()) if verdict.severity_counts is not None else None
     if verdict.findings_count is not None:
-        if (verdict.findings is not None and verdict.findings_count <= slice_len) or (sev_sum is not None and verdict.findings_count < sev_sum):
-            return None
-        return verdict.findings_count
-    return sev_sum if (sev_sum is not None and slice_len < sev_sum <= 1_000_000) else None
+        return verdict.findings_count if (verdict.findings is None or verdict.findings_count > slice_len) else None
+    return sum(verdict.severity_counts.values()) if verdict.severity_counts is not None else None
 def _sanitized_telemetry_verdict(verdict: AuditVerdictPayload, persisted_count: int | None) -> AuditVerdictPayload:
+    sev_ok = _severity_counts_consistent(verdict)
     if not verdict.findings_truncated:
-        return verdict
-    slice_len = len(verdict.findings) if verdict.findings is not None else 0
-    sev = verdict.severity_counts
-    if persisted_count is None or (sev is not None and (sum(sev.values()) <= slice_len or sum(sev.values()) > persisted_count)):
-        sev = None
+        return verdict if sev_ok else replace(verdict, severity_counts=None)
+    sev = verdict.severity_counts if (persisted_count is not None and sev_ok) else None
     return replace(verdict, findings_count=persisted_count, severity_counts=sev)
 def _release(store: GateStateStore, token: str, wid: str, err_code: str | None = None) -> bool:
     try: store.release_publication_reservation(token, wid, abort_error_code=err_code); return True  # noqa: E701,E702
