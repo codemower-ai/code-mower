@@ -1,9 +1,9 @@
 schema: code_mower.release.v1
-version: 3.6.0
-previous_version: 3.5.0
-previous_wheel_sha256: 11706110996befde132b43e781db38482d19b035b345eff40e9001dd22f3e4fd
-tag: v3.6.0
-package_spec: code-mower==3.6.0
+version: 3.7.0
+previous_version: 3.6.0
+previous_wheel_sha256: b9ae88444aec89d0ef284ff3cf3fdaa351f30432f659ca7e8e56fb762e1a431d
+tag: v3.7.0
+package_spec: code-mower==3.7.0
 stage: stable
 python:
   minimum: "3.12"
@@ -12,9 +12,9 @@ python:
     - "3.13"
     - "3.14"
 documents:
-  notes: docs/v360-release-notes.md
-  qualification: docs/v360-qualification.md
-  runbook: docs/v360-release-runbook.md
+  notes: docs/v370-release-notes.md
+  qualification: docs/v370-qualification.md
+  runbook: docs/v370-release-runbook.md
   installation: docs/install.md
   publication: docs/pypi-release.md
 required_modules:
@@ -121,10 +121,11 @@ required_modules:
   - github_app/gate_decisions.py
   - decide_wait.py
   - github_app/gate_events.py
+  - fleet_gh_api.py
 required_docs:
-  - docs/v360-release-notes.md
-  - docs/v360-qualification.md
-  - docs/v360-release-runbook.md
+  - docs/v370-release-notes.md
+  - docs/v370-qualification.md
+  - docs/v370-release-runbook.md
   - docs/v2-zero-workflow-onboarding.md
   - docs/thin-onboarding.md
   - docs/linux-container-runtime.md
