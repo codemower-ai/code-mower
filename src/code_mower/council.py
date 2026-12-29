@@ -137,11 +137,10 @@ def _resolve_contained_path(repo_root: Path, raw_path: str | Path, *, label: str
     if rel_cand is None or ".." in rel_cand.parts:
         raise CouncilError("PATH_ESCAPE", f"{label} path escapes repository root: {text}")
     probe = root_res
-    for part in rel_cand.parts:
-        if part not in {"", "."}:
-            probe = probe / part
-            if probe.is_symlink():
-                raise CouncilError("SYMLINK_REJECTED", f"{label} path traverses a symlink: {text}")
+    for part in (p for p in rel_cand.parts if p not in {"", "."}):
+        probe = probe / part
+        if probe.is_symlink():
+            raise CouncilError("SYMLINK_REJECTED", f"{label} path traverses a symlink: {text}")
     if probe == root_res or not probe.resolve().is_relative_to(root_res):
         raise CouncilError("PATH_ESCAPE" if probe != root_res else "INVALID_PATH", f"{label} path must be inside repository root: {text}")
     return probe, probe.relative_to(root_res).as_posix()
@@ -156,10 +155,8 @@ def _read_bounded_repo_file(repo_root: Path, raw_path: str | Path, *, max_bytes:
             raw = fh.read(max_bytes + 1)
     except OSError as exc:
         raise CouncilError("INVALID_PATH", f"{label} is unavailable or symlinked: {raw_path}") from exc
-    if len(raw) > max_bytes:
-        raise CouncilError("FILE_TOO_LARGE", f"{label} exceeds {max_bytes} bytes: {rel}")
-    if b"\x00" in raw:
-        raise CouncilError("BINARY_FILE", f"{label} appears to be binary: {rel}")
+    if len(raw) > max_bytes or b"\x00" in raw:
+        raise CouncilError("FILE_TOO_LARGE" if len(raw) > max_bytes else "BINARY_FILE", f"{label} is oversized or binary: {rel}")
     try:
         return rel, raw.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -167,8 +164,7 @@ def _read_bounded_repo_file(repo_root: Path, raw_path: str | Path, *, max_bytes:
 
 
 def _collect_git_summary(repo_root: Path) -> str:
-    git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")} | {"GIT_NO_REPLACE_OBJECTS": "1"}
-    lines: list[str] = []
+    git_env, lines = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")} | {"GIT_NO_REPLACE_OBJECTS": "1"}, []
 
     def _git(args: list[str], limit: int) -> str:
         try:
@@ -239,12 +235,9 @@ def _clip_utf8(text: str, max_bytes: int) -> str:
 
 
 def _extract_output(res: preflight._BoundedSubprocessResult, *, lane: str, timeout: int, out_path: Path | None = None) -> str:
-    if res.timed_out:
-        raise CouncilError("RUNNER_TIMEOUT", f"council lane {lane} timed out after {timeout}s")
-    if res.stdout_exceeded or res.stderr_exceeded:
-        raise CouncilError("OUTPUT_TOO_LARGE", f"council lane {lane} exceeded {MAX_LANE_OUTPUT_BYTES} byte limit")
-    if res.returncode != 0:
-        raise CouncilError("RUNNER_FAILED", f"council lane {lane} exited with status {res.returncode}")
+    if res.timed_out or res.stdout_exceeded or res.stderr_exceeded or res.returncode != 0:
+        code = "RUNNER_TIMEOUT" if res.timed_out else ("OUTPUT_TOO_LARGE" if (res.stdout_exceeded or res.stderr_exceeded) else "RUNNER_FAILED")
+        raise CouncilError(code, f"council lane {lane} failed ({code.lower()}, exit={res.returncode}, timeout={timeout}s)")
     try:
         if out_path is not None:
             with os.fdopen(os.open(out_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)), "rb") as fh:

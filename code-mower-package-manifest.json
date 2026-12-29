@@ -1544,6 +1544,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/council.py",
+      "target": "src/code_mower/council.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/coworker_mcp.py",
       "target": "src/code_mower/coworker_mcp.py"
     },
