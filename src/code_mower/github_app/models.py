@@ -135,6 +135,7 @@ class PullRequestSnapshot:
     reviews: tuple[Mapping[str, Any], ...] | None = None
     pr_changed_lines: int | None = None
     pr_changed_files: int | None = None
+    external_bot_verified: bool = False
 
 
 @dataclass(frozen=True)

@@ -1046,9 +1046,27 @@ class ReconciliationOpsTests(ReconciliationTestCase):
             self.assertEqual(verdict.state, "pending", msg=f"labels={bad_labels!r}")
             self.assertEqual(verdict.reasons, ("builder_provenance_missing",))
 
-        # 2. Recognized builder:human establishes non-agent provenance without excluding AI lanes.
+        # 2. Recognized builder:human and verified builder:external-bot establish non-LLM provenance without excluding AI lanes.
         human_verdict = _eval_with_labels(("builder:human",))
         self.assertEqual(human_verdict.state, "success")
+        # Unverified or non-bot-authored builder:external-bot MUST fail closed!
+        self.assertEqual(_eval_with_labels(("builder:external-bot",)).reasons, ("builder_provenance_missing",))
+        verified_ext_snap = PullRequestSnapshot(
+            repo="acme/widget", repo_id=101, pr_number=405, head_sha=SHA_A, state="open", draft=False,
+            author="dependabot[bot]", labels=("builder:external-bot",), head_ref="dependabot/pip/mcp",
+            base_ref="main", updated_at="2026-12-07T00:00:00Z", default_branch="main",
+            changed_files=(ChangedFileMetadata("pyproject.toml", "modified", 1, 1),),
+            check_runs=base_checks[:2], external_bot_verified=True,
+        )
+        self.assertEqual(default_metadata_gate_evaluator(verified_ext_snap, trusted_audit_app_slugs=("dedicated-reviewer-app",)).state, "success")
+        self.assertEqual(default_metadata_gate_evaluator(PullRequestSnapshot(**{**verified_ext_snap.__dict__, "labels": ("builder:external-bot", "builder:codex")}), trusted_audit_app_slugs=("dedicated-reviewer-app",)).reasons, ("builder_provenance_missing",))
+        self.assertEqual(_eval_with_labels(("builder:external-bot", "builder:mystery-agent")).reasons, ("builder_provenance_missing",))
+
+        # External bots must NEVER qualify for solo-owner self-approval exemption.
+        from code_mower.github_app.reconciler import _has_recognized_agent_builder_provenance
+        self.assertFalse(_has_recognized_agent_builder_provenance(("builder:external-bot",)))
+        self.assertFalse(_has_recognized_agent_builder_provenance(("builder:codex", "builder:external-bot")))
+        self.assertTrue(_has_recognized_agent_builder_provenance(("builder:codex",)))
 
         # 3. Recognized builder:antigravity succeeds with independent Codex/Claude audits.
         ag_verdict = _eval_with_labels(("builder:antigravity",))

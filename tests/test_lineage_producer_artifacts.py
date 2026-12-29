@@ -22,10 +22,11 @@ BASE = "e818a3b639dfe903bdc16aff3674af98a5a08233"
 # monotonic contributor-lane resolution to the pure contract, #1229 extends
 # `extract_commit_builder_trailers()` across trailing standard git footer blocks,
 # #1247 restricts matching strictly to the trailing trailer block (ignoring body
-# prose), and #1291 adds vendor-family-aware `admit()` parity, so both mirrors
-# move together to the digest below while preserving all prior handoff,
-# continuation, and creation semantics verbatim.
-CORE_HASH = "e0a0003bba601b64ddcfac887a6158e13af48eba21a5cc6b80445ef0b6f5cc5b"
+# prose), #1291 adds vendor-family-aware `admit()` parity, and #1632 adds
+# fail-closed external non-LLM dependency bot (`external-bot`) provenance, so
+# both mirrors move together to the digest below while preserving all prior
+# handoff, continuation, and creation semantics verbatim.
+CORE_HASH = "35a7dce7c29a88c8cc6a37171d2b4671eb374a90584df97611bf5d746c8798ab"
 ASSETS = ("lanes/lineage-producer.sh",)
 
 

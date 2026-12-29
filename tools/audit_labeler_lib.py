@@ -241,7 +241,7 @@ def lineage_authorities(config, *, extra=()):
     return lineage_core.Authorities((*code_mower_decisions.decision_authorities_from_config(config), *extra))
 
 
-def lineage_decision(target, identity, authorities, history, *, author, labels, private=(), commit_messages=()):
+def lineage_decision(target, identity, authorities, history, *, author, labels, private=(), commit_messages=(), commit_authors=None):
     """One complete target-bound consumer decision, including empty histories.
 
     The caller selects public-only evidence explicitly by leaving private empty;
@@ -257,7 +257,7 @@ def lineage_decision(target, identity, authorities, history, *, author, labels, 
         raise lineage_core.ContractError("Readable complete history required")
     bound = lineage_core.Chain.from_arrivals(target, chain_arrivals(
         lineage_core.parse_markers(history, authorities), private))
-    return bound, lineage_core.resolve(bound, identity, author, labels, commit_messages=commit_messages)
+    return bound, lineage_core.resolve(bound, identity, author, labels, commit_messages=commit_messages, commit_authors=commit_authors)
 
 
 def lineage_commit_messages(fetch_page, *, expected_count=None, expected_head_sha=None,

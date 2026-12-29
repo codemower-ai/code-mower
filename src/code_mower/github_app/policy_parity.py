@@ -355,7 +355,7 @@ def required_p2_lanes(labels: Iterable[str], *, blocked_head_lanes: Iterable[str
     label_set = set(labels)
     if not (b_norms := [norm_builder(lbl.split(":", 1)[1].strip()) for lbl in label_set if lbl.lower().startswith("builder:")]) or any(n not in recognized_builders for n in b_norms):
         return None
-    b_lanes, needed, blk_head, blk_lbls = set(b_norms) - {"human"}, {norm_product(lbl[6:].removesuffix("-audit").removesuffix("-review")) for lbl in label_set if lbl.startswith("needs-") and lbl.endswith(("-audit", "-review"))} - {""}, {ln for ln in blocked_head_lanes if ln}, {norm_product(lbl.removesuffix("-audit-blocked").removesuffix("-review-blocked")) for lbl in label_set if lbl.endswith(("-audit-blocked", "-review-blocked"))} - {""}
+    b_lanes, needed, blk_head, blk_lbls = set(b_norms) - {"human", "external-bot"}, {norm_product(lbl[6:].removesuffix("-audit").removesuffix("-review")) for lbl in label_set if lbl.startswith("needs-") and lbl.endswith(("-audit", "-review"))} - {""}, {ln for ln in blocked_head_lanes if ln}, {norm_product(lbl.removesuffix("-audit-blocked").removesuffix("-review-blocked")) for lbl in label_set if lbl.endswith(("-audit-blocked", "-review-blocked"))} - {""}
     req = frozenset(ln for ln in (needed | blk_lbls | blk_head) if ln not in b_lanes and not any(vendor_families.same_vendor_family(ln, b) for b in b_lanes))
     return (req, b_lanes) if (req and blk_lbls.issubset(req) and blk_head.issubset(req)) else None
 def effective_decision_authorities(snapshot: Any, *, owners: Iterable[str]) -> tuple[str, ...]:

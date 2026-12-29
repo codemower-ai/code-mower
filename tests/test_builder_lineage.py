@@ -199,5 +199,95 @@ class VendorFamiliesTests(unittest.TestCase):
         self.assertTrue(admit(gem_dec, "codex"))
 
 
+class ExternalBotProvenanceTests(unittest.TestCase):
+    def _identity(self) -> Identity:
+        return Identity({
+            "enabled": True, "require_verified_lineage": True,
+            "labels": {"builder:codex": "codex", "builder:claude": "claude"},
+            "authors": {"claude[bot]": "claude", "chatgpt-codex-connector[bot]": "codex"},
+            "branch_prefixes": {"codex/": "codex", "claude/": "claude"},
+            "trailers": {"codex": "codex", "claude": "claude"},
+        })
+
+    def test_recognized_external_non_llm_bots_resolve_without_excluding_ai_reviewers(self) -> None:
+        identity = self._identity()
+        for pr_author, commit_authors, branch in (
+            ("dependabot[bot]", ("dependabot[bot]",), "dependabot/pip/mcp-2.2.0"),
+            ("app/dependabot", ("dependabot[bot]", "dependabot"), "dependabot/pip/mcp-2.2.0"),
+            ("dependabot", ("app/dependabot",), "dependabot/pip/mcp-2.2.0"),
+            ("renovate[bot]", ("renovate[bot]",), "renovate/all-minor-patch"),
+            ("app/renovate", ("renovate[bot]", "renovate"), "renovate/all-minor-patch"),
+            ("Renovate", ("APP/RENOVATE",), "renovate/all-minor-patch"),
+        ):
+            with self.subTest(pr_author=pr_author, commit_authors=commit_authors):
+                msgs = tuple(f"chore(deps): bump #{i}" for i in range(len(commit_authors)))
+                chain = Chain.from_arrivals(Target("owner/repo", 1626, branch, HEAD), [])
+                dec = resolve(chain, identity, pr_author, ["dependencies"], commit_messages=msgs, commit_authors=commit_authors)
+                self.assertEqual((dec.status, dec.reason, dec.current_writer, dec.contributors),
+                                 ("ready", "identity_matched", "external-bot", ("external-bot",)))
+                self.assertTrue(admit(dec, "codex"))
+                self.assertTrue(admit(dec, "claude"))
+                self.assertTrue(admit(dec, "antigravity"))
+                self.assertFalse(admit(dec, "external-bot"))
+
+    def test_external_bot_provenance_fails_closed_on_mixed_trailer_empty_or_unallowlisted_inputs(self) -> None:
+        identity = self._identity()
+        chain = Chain.from_arrivals(Target("owner/repo", 1626, "dependabot/pip/mcp-2.2.0", HEAD), [])
+
+        # Mixed bot + human, cross-bot mismatch, missing/unlinked author, empty commits, non-allowlisted bots, human trailer, and builder:human label.
+        for label, author, labels, msgs, authors in (
+            ("mixed_human", "dependabot[bot]", (), ("chore: bump", "fix: tweak"), ("dependabot[bot]", "octocat")),
+            ("cross_bot", "dependabot[bot]", (), ("chore: bump",), ("renovate[bot]",)),
+            ("unlinked_commit", "dependabot[bot]", (), ("chore: bump",), (None,)),
+            ("empty_commit_author", "dependabot[bot]", (), ("chore: bump",), ("",)),
+            ("empty_commits", "dependabot[bot]", (), (), ()),
+            ("missing_commit_authors", "dependabot[bot]", (), ("chore: bump",), None),
+            ("length_mismatch", "dependabot[bot]", (), (), ("dependabot[bot]",)),
+            ("non_allowlisted_bot", "snyk-bot[bot]", (), ("chore: bump",), ("snyk-bot[bot]",)),
+            ("github_actions_bot", "github-actions[bot]", (), ("chore: bump",), ("github-actions[bot]",)),
+            ("human_trailer", "dependabot[bot]", (), ("chore: bump\n\nCODE_MOWER_BUILDER:human",), ("dependabot[bot]",)),
+            ("existing_builder_human", "dependabot[bot]", ("builder:human",), ("chore: bump",), ("dependabot[bot]",)),
+        ):
+            with self.subTest(case=label):
+                dec = resolve(chain, identity, author, labels, commit_messages=msgs, commit_authors=authors)
+                self.assertEqual((dec.status, dec.reason, dec.current_writer, dec.contributors),
+                                 ("ready", "no_identity", None, ()))
+
+        # Bot commit carrying CODE_MOWER_BUILDER:codex resolves to codex (NOT external-bot) and excludes codex!
+        codex_trailer = resolve(
+            chain, identity, "dependabot[bot]", (),
+            commit_messages=("chore: bump\n\nCODE_MOWER_BUILDER:codex",),
+            commit_authors=("dependabot[bot]",),
+        )
+        self.assertEqual((codex_trailer.status, codex_trailer.current_writer, codex_trailer.contributors),
+                         ("ready", "codex", ("codex",)))
+        self.assertFalse(admit(codex_trailer, "codex"))
+        self.assertTrue(admit(codex_trailer, "claude"))
+
+        # Spoofed CODE_MOWER_BUILDER:external-bot commit trailer fails closed with ContractError.
+        with self.assertRaises(ContractError):
+            resolve(
+                chain, identity, "dependabot[bot]", (),
+                commit_messages=("chore: bump\n\nCODE_MOWER_BUILDER:external-bot",),
+                commit_authors=("dependabot[bot]",),
+            )
+
+        # Static config labels/authors cannot grant external-bot without verified commits,
+        # and existing bare-login author_map entries (e.g. dependabot -> custom_lane) stay intact.
+        static_ext_id = Identity({
+            "enabled": True, "labels": {"builder:external-bot": "external-bot"},
+            "authors": {"dependabot[bot]": "external-bot"},
+        })
+        self.assertEqual(
+            resolve(chain, static_ext_id, "dependabot[bot]", ["builder:external-bot"], commit_messages=("x",), commit_authors=("octocat",)).current_writer,
+            None,
+        )
+        bare_author_id = Identity({"enabled": True, "authors": {"dependabot": "codex"}})
+        self.assertEqual(
+            resolve(chain, bare_author_id, "dependabot", (), commit_messages=("x",), commit_authors=("dependabot[bot]",)).current_writer,
+            "codex",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
