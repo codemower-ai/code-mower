@@ -261,6 +261,7 @@ def _is_non_terminal_ci_webhook(event: WebhookEvent) -> bool:
 RECOGNIZED_BUILDER_LANES: frozenset[str] = frozenset(
     {
         "human",
+        "external-bot",
         "claude",
         "codex",
         "devin",
@@ -273,6 +274,15 @@ RECOGNIZED_BUILDER_LANES: frozenset[str] = frozenset(
         "aider",
     }
 )
+_NON_AGENT_BUILDER_LANES: frozenset[str] = frozenset({"human", "external-bot"})
+
+
+def _commit_author_login(row: Mapping[str, Any]) -> str | None:
+    """Extract the GitHub-verified commit author login (never untrusted git metadata)."""
+    author_obj = row.get("author")
+    if isinstance(author_obj, Mapping) and isinstance(login := author_obj.get("login"), str) and login.strip():
+        return login.strip()
+    return None
 
 
 def _build_canonical_lane_aliases() -> dict[str, str]:
@@ -711,10 +721,10 @@ def _has_owner_changes_requested(
 
 
 def _has_recognized_agent_builder_provenance(labels: Sequence[str]) -> bool:
-    """Return True iff labels carry only recognized non-human agent builder provenance."""
+    """Return True iff labels carry only recognized AI agent builder provenance (excluding human and external-bot)."""
     raw = [str(lbl).strip() for lbl in labels if str(lbl).strip().lower().startswith("builder:")]
     parsed = {_normalize_audit_lane(lbl.split(":", 1)[1].strip()) for lbl in raw}
-    return bool(raw) and all(n in RECOGNIZED_BUILDER_LANES and n != "human" for n in parsed)
+    return bool(raw) and all(n in RECOGNIZED_BUILDER_LANES and n not in _NON_AGENT_BUILDER_LANES for n in parsed)
 
 
 def _allow_solo_org(repo_policy: policy_parity.RepoPolicy | None, *, repo_owner_type: str = "") -> bool:
@@ -1282,8 +1292,8 @@ def _evaluate_metadata_gate_core(
             )[:140],
             reasons=("builder_provenance_missing",),
         )
-    # builder:human establishes non-agent human provenance without excluding AI audit lanes.
-    builder_lanes = parsed_builder_lanes - {"human"}
+    # builder:human and builder:external-bot establish non-LLM provenance without excluding AI audit lanes.
+    builder_lanes = parsed_builder_lanes - _NON_AGENT_BUILDER_LANES
     needed_lanes_set: set[str] = set()
     for label in label_set:
         if not label.startswith("needs-"):
@@ -2251,7 +2261,7 @@ class Reconciler:
             enforced = repo_mode == "active" and publish_context == GATE_STATUS_CONTEXT
             def _lanes_for(snap: PullRequestSnapshot | None) -> list[dict[str, Any]]:
                 if snap is None: return []  # noqa: E701
-                builders = {n for lbl in snap.labels if lbl.lower().startswith("builder:") and (n := _normalize_audit_lane(lbl.split(":", 1)[1].strip())) in RECOGNIZED_BUILDER_LANES} - {"human"}
+                builders = {n for lbl in snap.labels if lbl.lower().startswith("builder:") and (n := _normalize_audit_lane(lbl.split(":", 1)[1].strip())) in RECOGNIZED_BUILDER_LANES} - _NON_AGENT_BUILDER_LANES
                 is_excl = lambda lane: lane in builders or any(vendor_families.same_vendor_family(lane, b) for b in builders)  # noqa: E731
                 exact = extract_exact_head_audit_verdicts(snap, trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators)
                 return build_lane_summaries_from_verdicts(exact, snap.labels, snap.head_sha, _normalize_audit_product_lane, is_excluded=is_excl)
@@ -3250,7 +3260,7 @@ class Reconciler:
                     signals[lane_id] = "blocked" if verdict == "BLOCKED" else "done"
             fresh = owner_and_fix_ops.to_pr_ops_fresh_verdicts(signals)
             existing.update({k: v.lower() for k, v in fresh.items()})
-            messages = ()
+            messages, commit_authors = (), None
             if "builder_identity" in cfg:
                 exp_c = pr.get("commits")
                 if type(exp_c) is not int or exp_c < 1:
@@ -3261,10 +3271,12 @@ class Reconciler:
                         or any(not isinstance(row, Mapping) or not isinstance(row.get("commit"), Mapping) or not isinstance(row["commit"].get("message"), str) for row in commits)):
                     return tuple(labels), None
                 messages = tuple(row["commit"]["message"] for row in commits)
+                commit_authors = tuple(_commit_author_login(row) for row in commits)
             owners = policy_parity.merge_decision_authorities(policy.owner_logins if policy else (), snapshot.owner_logins)
             plan_kw = dict(
                 repo=slug, pr_number=number, cfg=cfg, head_sha=sha, head_ref=snapshot.head_ref, base_ref=snapshot.base_ref,
                 pr_author=snapshot.author, current_labels=snapshot.labels, comments=snapshot.comments, commit_messages=messages,
+                commit_authors=commit_authors,
                 decision_authorities=policy_parity.effective_decision_authorities(snapshot, owners=owners),
                 trusted_checkin_authors=trusted, fresh_verdicts=fresh,
             )
@@ -3319,7 +3331,7 @@ class Reconciler:
         else:
             required = sorted(m[1] for label in labels if (m := re.fullmatch(r"needs-([a-z0-9][a-z0-9_-]{0,31})-audit", label.lower())))
         requests = audit_dispatch.plan_lane_audit_dispatches(slug, number, sha, required, existing_verdicts=existing,
-            ledger=self._audit_dispatcher.ledger, excluded_vendors=excluded - {"", "human"}, claim=False, now=self._clock())
+            ledger=self._audit_dispatcher.ledger, excluded_vendors=excluded - {"", *_NON_AGENT_BUILDER_LANES}, claim=False, now=self._clock())
         for req in requests:
             client.token_provider.assert_not_halted(repo=slug)
             task = ReconciliationTask.create(repo=req.repo, repo_id=snapshot.repo_id, pr_number=req.pr_number,
@@ -3759,6 +3771,7 @@ class Reconciler:
                         pr_ops_parity.lineage_core.Authorities(policy_parity.effective_decision_authorities(snapshot, owners=policy_parity.merge_decision_authorities(policy.owner_logins, snapshot.owner_logins))),
                         pr_ops_parity.lineage_core.History(list(snapshot.comments)), author=snapshot.author, labels=tuple(eff_labels),
                         commit_messages=tuple(row["commit"]["message"] for row in commits),
+                        commit_authors=tuple(_commit_author_login(row) for row in commits),
                     )
                 except _FATAL_AUTH_ERRORS:
                     raise
@@ -3773,7 +3786,7 @@ class Reconciler:
                     unmapped = tuple(lbl for lbl in eff_labels if str(lbl).strip().lower() not in mapped_keys)
                     raw_cands = [str(v).strip().lower() for k, v in cfg_lbls.items() if isinstance(k, str) and isinstance(v, str) and k.strip().lower() in present_l] + list(_builder_vendors(unmapped)) + [c.strip().lower() for c in lin.contributors if isinstance(c, str) and c.strip()]
             canon_builders = {vendor_families.canonicalize_lane_alias(c) for c in raw_cands if c}
-            if not (len(canon_builders) == 1 and "" not in canon_builders and "human" not in canon_builders):
+            if not (len(canon_builders) == 1 and "" not in canon_builders and not (canon_builders & _NON_AGENT_BUILDER_LANES)):
                 return None
             b_canon = next(iter(canon_builders))
             canon_hits = {v.strip() for k, v in raw_m.items() if isinstance(k, str) and isinstance(v, str) and vendor_families.canonicalize_lane_alias(k) == b_canon}

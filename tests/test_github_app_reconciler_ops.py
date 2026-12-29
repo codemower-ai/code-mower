@@ -1046,9 +1046,19 @@ class ReconciliationOpsTests(ReconciliationTestCase):
             self.assertEqual(verdict.state, "pending", msg=f"labels={bad_labels!r}")
             self.assertEqual(verdict.reasons, ("builder_provenance_missing",))
 
-        # 2. Recognized builder:human establishes non-agent provenance without excluding AI lanes.
+        # 2. Recognized builder:human and builder:external-bot establish non-LLM provenance without excluding AI lanes.
         human_verdict = _eval_with_labels(("builder:human",))
         self.assertEqual(human_verdict.state, "success")
+        ext_bot_verdict = _eval_with_labels(("builder:external-bot",))
+        self.assertEqual(ext_bot_verdict.state, "success")
+        self.assertEqual(_eval_with_labels(("builder:external-bot",), checks=base_checks[:2]).state, "success")
+        self.assertEqual(_eval_with_labels(("builder:external-bot", "builder:mystery-agent")).reasons, ("builder_provenance_missing",))
+
+        # External bots must NEVER qualify for solo-owner self-approval exemption.
+        from code_mower.github_app.reconciler import _has_recognized_agent_builder_provenance
+        self.assertFalse(_has_recognized_agent_builder_provenance(("builder:external-bot",)))
+        self.assertFalse(_has_recognized_agent_builder_provenance(("builder:codex", "builder:external-bot")))
+        self.assertTrue(_has_recognized_agent_builder_provenance(("builder:codex",)))
 
         # 3. Recognized builder:antigravity succeeds with independent Codex/Claude audits.
         ag_verdict = _eval_with_labels(("builder:antigravity",))

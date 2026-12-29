@@ -182,5 +182,33 @@ class PrOpsParityPlanAndExecuteTests(unittest.TestCase):
         partial_client = RecordingPrOpsClient()
         self.assertRaises(PermissionProfileError, execute_pr_ops_plan, PrOpsPlan("ok", "owner/repo", 1, SHA_A, "opened", labels_to_add=("needs-codex-audit",), labels_to_remove=("codex-audit-done",)), profile=partial, client=partial_client, allowlist=RepositoryAllowlist(("owner/repo",)))
         self.assertEqual((partial_client.added, partial_client.removed, partial_client.comments), ([], [], []))
+
+    def test_external_bot_label_emission_idempotency_and_fail_closed_cleanup(self) -> None:
+        cfg = _sample_cfg()
+        for pr_author, commit_authors, ref in (
+            ("dependabot[bot]", ("dependabot[bot]",), "dependabot/pip/mcp-2.2.0"),
+            ("app/dependabot", ("dependabot[bot]",), "dependabot/pip/mcp-2.2.0"),
+            ("renovate[bot]", ("renovate[bot]", "renovate"), "renovate/python-3.x"),
+        ):
+            msgs = tuple(f"chore(deps): update {i}" for i in range(len(commit_authors)))
+            plan = plan_pr_ops(repo="owner/repo", pr_number=1626, event_action="opened", head_sha=SHA_A, head_ref=ref, base_ref="main", pr_author=pr_author, current_labels=("dependencies",), commit_messages=msgs, commit_authors=commit_authors, cfg=cfg)
+            self.assertEqual((plan.status, plan.current_writer, plan.labels_to_add, plan.labels_to_remove),
+                             ("ok", "external-bot", ("builder:external-bot", "needs-codex-audit", "needs-claude-audit"), ()))
+            idem = plan_pr_ops(repo="owner/repo", pr_number=1626, event_action="poll", head_sha=SHA_A, head_ref=ref, base_ref="main", pr_author=pr_author, current_labels=("dependencies", "builder:external-bot", "codex-audit-done", "claude-audit-done"), commit_messages=msgs, commit_authors=commit_authors, fresh_verdicts={"codex": "PASS", "claude": "PASS"}, cfg=cfg)
+            self.assertFalse(idem.has_mutations)
+
+        # Mixed bot + human commit strips stale builder:external-bot and does not re-add it.
+        mixed = plan_pr_ops(repo="owner/repo", pr_number=1626, event_action="synchronize", head_sha=SHA_B, previous_head_sha=SHA_A, head_ref="dependabot/pip/mcp-2.2.0", base_ref="main", pr_author="dependabot[bot]", current_labels=("builder:external-bot", "codex-audit-done"), commit_messages=("chore: bump", "fix: human"), commit_authors=("dependabot[bot]", "octocat"), cfg=cfg)
+        self.assertEqual((mixed.current_writer, "builder:external-bot" in mixed.labels_to_remove, "builder:external-bot" in mixed.labels_to_add), ("", True, False))
+
+        # Bot commit with CODE_MOWER_BUILDER:codex swaps builder:external-bot -> builder:codex and excludes codex.
+        trailer = plan_pr_ops(repo="owner/repo", pr_number=1626, event_action="poll", head_sha=SHA_A, head_ref="dependabot/pip/mcp-2.2.0", base_ref="main", pr_author="dependabot[bot]", current_labels=("builder:external-bot", "needs-codex-audit"), commit_messages=("chore: bump\n\nCODE_MOWER_BUILDER:codex",), commit_authors=("dependabot[bot]",), cfg=cfg)
+        self.assertEqual((trailer.current_writer, set(trailer.labels_to_remove), trailer.labels_to_add),
+                         ("codex", {"builder:external-bot", "needs-codex-audit"}, ("builder:codex", "needs-claude-audit")))
+
+        # Empty commits and non-allowlisted bot fail closed (no builder:external-bot emitted).
+        for author, msgs, authors in (("dependabot[bot]", (), ()), ("snyk-bot[bot]", ("chore: bump",), ("snyk-bot[bot]",))):
+            res = plan_pr_ops(repo="owner/repo", pr_number=1627, event_action="opened", head_sha=SHA_A, head_ref="deps/x", base_ref="main", pr_author=author, current_labels=(), commit_messages=msgs, commit_authors=authors, cfg=cfg)
+            self.assertEqual((res.current_writer, "builder:external-bot" in res.labels_to_add), ("", False))
 if __name__ == "__main__":
     unittest.main()

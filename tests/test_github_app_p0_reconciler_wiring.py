@@ -151,3 +151,56 @@ class WiringTests(unittest.TestCase):
         shared = reconciler.aggregate_shared_head_verdict([on, replace(off, pr_number=8, auto_approve_eligible=True)])
         self.assertEqual((shared.auto_approve_eligible, shared.auto_approve_demoted), (False, True))
         self.assertEqual(server.writes, [])
+
+    def test_dependabot_pr_gets_external_bot_label_and_passes_gate_end_to_end(self):
+        server = OpsServer("active_pr_ops")
+        server.prs.clear()
+        server.set_pr(REPO, 1626, head_sha=SHA_A, labels=("dependencies", "python", "codex-audit-done", "claude-audit-done"))
+        dep_pr = server.prs[REPO, 1626]
+        dep_pr["user"] = {"login": "dependabot[bot]"}
+        dep_pr["commits"] = 1
+        dep_pr["head"] = {"sha": SHA_A, "ref": "dependabot/pip/mcp-2.2.0", "repo": {"full_name": REPO, "id": 101}}
+        server.files[REPO, 1626] = [{"filename": "pyproject.toml", "status": "modified", "additions": 1, "deletions": 1}]
+        server.set_checks(REPO, SHA_A, [{"name": "ci/unit", "status": "completed", "conclusion": "success"}])
+        server.add_attested_audit(REPO, SHA_A, lane="codex", verdict="PASS", pr_numbers=(1626,))
+        server.add_attested_audit(REPO, SHA_A, lane="claude", verdict="PASS", pr_numbers=(1626,))
+        server.cfg = _sample_cfg()
+        dep_commits = [{"sha": SHA_A, "author": {"login": "dependabot[bot]", "type": "Bot"}, "commit": {"message": "chore(deps): bump mcp"}}]
+        orig_transport = server.api_transport
+
+        def dep_transport(method, url, headers, body, timeout):
+            path = unquote(urlsplit(url).path).removeprefix(f"/repos/{REPO}/")
+            if method == "GET" and path == "pulls/1626/commits":
+                return _json_response(200, dep_commits)
+            if method == "POST" and path == "issues/1626/labels":
+                data = json.loads(body or "{}")
+                dep_pr["labels"].extend({"name": name} for name in data["labels"])
+                return _json_response(200, dep_pr["labels"])
+            if method == "DELETE" and path.startswith("issues/1626/labels/"):
+                dep_pr["labels"].remove({"name": path.split("/")[-1]})
+                return _json_response(200, {})
+            return orig_transport(method, url, headers, body, timeout)
+
+        server.api_transport = dep_transport  # type: ignore[method-assign]
+        rec = server.reconciler()
+
+        # Pass 1: active_pr_ops labels PR #1626 with builder:external-bot.
+        pass1 = rec.reconcile_pr(REPO, 1626)
+        self.assertEqual(pass1.verdict.reasons, ("builder_provenance_missing",))
+        self.assertIn({"name": "builder:external-bot"}, dep_pr["labels"])
+
+        # Pass 2 (after labeled webhook/poll): gate accepts builder:external-bot and passes with Claude + Codex.
+        pass2 = rec.reconcile_pr(REPO, 1626)
+        self.assertEqual((pass2.status, pass2.verdict.state, pass2.verdict.reasons), ("published", "success", ("gate_passed",)))
+
+        # If a human pushes a commit, stale builder:external-bot is stripped and gate fails closed.
+        dep_pr["commits"] = 2
+        dep_pr["head"]["sha"] = SHA_B
+        dep_commits.append({"sha": SHA_B, "author": {"login": "octocat", "type": "User"}, "commit": {"message": "fix: manual edit"}})
+        server.set_checks(REPO, SHA_B, [{"name": "ci/unit", "status": "completed", "conclusion": "success"}])
+        server.add_attested_audit(REPO, SHA_B, lane="codex", verdict="PASS", pr_numbers=(1626,))
+        server.add_attested_audit(REPO, SHA_B, lane="claude", verdict="PASS", pr_numbers=(1626,))
+        rec.reconcile_pr(REPO, 1626)
+        self.assertNotIn({"name": "builder:external-bot"}, dep_pr["labels"])
+        pass4 = rec.reconcile_pr(REPO, 1626)
+        self.assertEqual((pass4.verdict.state, pass4.verdict.reasons), ("pending", ("builder_provenance_missing",)))

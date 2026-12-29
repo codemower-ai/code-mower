@@ -68,6 +68,22 @@ _GROK_CURSOR_BUILDER_ALIASES = frozenset({
     "cursor", "cursor-agent", "cursor-cloud-agent", "cursor-grok-bot",
     "grok", "grok-bot", "grok-build", "grok-cli", "xai",
 })
+EXTERNAL_BOT_LANE = "external-bot"
+EXTERNAL_BOT_AUTHORS: dict[str, str] = {
+    "dependabot[bot]": "dependabot[bot]",
+    "app/dependabot": "dependabot[bot]",
+    "dependabot": "dependabot[bot]",
+    "renovate[bot]": "renovate[bot]",
+    "app/renovate": "renovate[bot]",
+    "renovate": "renovate[bot]",
+}
+
+
+def normalize_external_bot_author(value: object) -> str | None:
+    """Return canonical login for an allowlisted external non-LLM bot, or None."""
+    if not isinstance(value, str):
+        return None
+    return EXTERNAL_BOT_AUTHORS.get(value.strip().lower())
 
 
 def _canonical_lane(lane: str) -> str:
@@ -630,6 +646,40 @@ def _commit_messages(value: object) -> tuple[str, ...]:
     return tuple(messages)
 
 
+def _commit_authors(value: object) -> tuple[str | None, ...] | None:
+    if value is None:
+        return None
+    if isinstance(value, (str, bytes, bytearray, Mapping)):
+        raise ContractError("commit_authors must be an iterable of strings or None")
+    try:
+        iterator = iter(value)
+    except TypeError as exc:
+        raise ContractError("commit_authors must be an iterable of strings or None") from exc
+    authors: list[str | None] = []
+    for item in iterator:
+        if len(authors) >= MAX_COMMIT_MESSAGES or (item is not None and not isinstance(item, str)):
+            raise ContractError("invalid commit_authors item or budget exceeded")
+        authors.append(item)
+    return tuple(authors)
+
+
+def is_verified_external_bot_pr(
+    author: object,
+    *,
+    commit_messages: Iterable[str] = (),
+    commit_authors: Iterable[str | None] | None = None,
+) -> bool:
+    """Fail-closed check: PR author and every commit match one allowlisted non-LLM bot with no builder trailers."""
+    pr_bot = normalize_external_bot_author(author)
+    messages = _commit_messages(commit_messages)
+    authors = _commit_authors(commit_authors)
+    if pr_bot is None or not authors or len(messages) != len(authors):
+        return False
+    if any(extract_commit_builder_trailers(msg) for msg in messages):
+        return False
+    return all(normalize_external_bot_author(commit_author) == pr_bot for commit_author in authors)
+
+
 def commit_builder_lanes(commit_messages: Iterable[str], *, trailer_map: Mapping[str, str] | None = None) -> frozenset[str]:
     """Return canonical AI builder lanes declared by `CODE_MOWER_BUILDER:` commit trailers."""
     lanes: set[str] = set()
@@ -646,16 +696,23 @@ def commit_builder_lanes(commit_messages: Iterable[str], *, trailer_map: Mapping
 
 
 def _signals(identity: Identity, author: object, labels: object, branch: object,
-             *, commit_messages: Iterable[str] = ()) -> tuple[set, str | None]:
+             *, commit_messages: Iterable[str] = (),
+             commit_authors: Iterable[str | None] | None = None) -> tuple[set, str | None]:
     if not isinstance(identity, Identity):
         raise ContractError("resolution requires Identity")
     # Empty author explicitly means no known author; malformed types still fail.
-    account = None if author == "" else _account(author)
+    if author == "":
+        account = None
+    elif (ext_bot := normalize_external_bot_author(author)) is not None:
+        account = ext_bot
+    else:
+        account = _account(author)
     if not isinstance(labels, (list, tuple, set, frozenset)):
         raise ContractError("labels must be an explicit collection")
     label_keys = tuple(_text(label, "label") for label in labels)
     branch = _branch(branch)
     messages = _commit_messages(commit_messages)
+    authors = _commit_authors(commit_authors)
     if not identity.enabled:
         return set(), None
     label_map, author_map, trailer_map = dict(identity.labels), dict(identity.authors), dict(identity.trailers)
@@ -677,14 +734,23 @@ def _signals(identity: Identity, author: object, labels: object, branch: object,
     prefixes = [(prefix, lane) for prefix, lane in prefix_map.items()
                 if branch.lower().startswith(prefix)] if identity.require_verified_lineage else []
     branch_lane = max(prefixes, key=lambda item: len(item[0]))[1] if prefixes else None
+    if (
+        not lanes
+        and branch_lane is None
+        and not any(lbl.startswith("builder:") and lbl != f"builder:{EXTERNAL_BOT_LANE}" for lbl in label_keys)
+        and is_verified_external_bot_pr(author, commit_messages=messages, commit_authors=authors)
+    ):
+        lanes.add(EXTERNAL_BOT_LANE)
     return lanes, branch_lane
 
 
 def _identity_decision(target: Target | None, identity: Identity, author: object,
                        labels: object, branch: object,
-                       *, commit_messages: Iterable[str] = ()) -> Lineage:
+                       *, commit_messages: Iterable[str] = (),
+                       commit_authors: Iterable[str | None] | None = None) -> Lineage:
     lanes, branch_lane = _signals(identity, author, labels, branch,
-                                  commit_messages=commit_messages)
+                                  commit_messages=commit_messages,
+                                  commit_authors=commit_authors)
     if branch_lane:
         lanes.add(branch_lane)
     canonical_lanes = {_canonical_lane(lane) for lane in lanes}
@@ -696,22 +762,27 @@ def _identity_decision(target: Target | None, identity: Identity, author: object
 
 
 def resolve_identity_only(identity: Identity, author: object, labels: object, branch: object,
-                          *, commit_messages: Iterable[str] = ()) -> Lineage:
+                          *, commit_messages: Iterable[str] = (),
+                          commit_authors: Iterable[str | None] | None = None) -> Lineage:
     """Explicit identity-only control; accepts no Target, History or evidence."""
     return _identity_decision(None, identity, author, labels, branch,
-                              commit_messages=commit_messages)
+                              commit_messages=commit_messages,
+                              commit_authors=commit_authors)
 
 
 def resolve(chain: Chain, identity: Identity, author: object, labels: object,
-            *, commit_messages: Iterable[str] = ()) -> Lineage:
+            *, commit_messages: Iterable[str] = (),
+            commit_authors: Iterable[str | None] | None = None) -> Lineage:
     """Resolve against the Chain's own exact Target; stale final heads wait."""
     if not isinstance(chain, Chain):
         raise ContractError("exact resolution requires a validated Chain")
     if not chain.episodes:
         return _identity_decision(chain.target, identity, author, labels, chain.target.branch,
-                                  commit_messages=commit_messages)
+                                  commit_messages=commit_messages,
+                                  commit_authors=commit_authors)
     lanes, branch_lane = _signals(identity, author, labels, chain.target.branch,
-                                  commit_messages=commit_messages)
+                                  commit_messages=commit_messages,
+                                  commit_authors=commit_authors)
     contributors = {lane for e in chain.episodes for lane in (e.source_lane, e.destination_lane)}
     if branch_lane:
         lanes.add(branch_lane)

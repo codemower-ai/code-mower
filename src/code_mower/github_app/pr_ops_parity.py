@@ -145,7 +145,7 @@ def _extract_live_pr_fields(payload: Mapping[str, Any]) -> tuple[str, str, str, 
     return str(payload.get("state") or "").strip().lower(), str(payload.get("head_sha") or head.get("sha") or "").strip().lower(), str(payload.get("base_ref") or base.get("ref") or "").strip(), live_managed, live_all, (payload["comments"] if isinstance(payload.get("comments"), (list, tuple)) else None), (payload["events"] if isinstance(payload.get("events"), (list, tuple)) else None)
 
 def plan_pr_ops(
-    *, repo: str, pr_number: int, event_action: str, head_sha: str, head_ref: str, base_ref: str, pr_author: str, current_labels: Sequence[str], cfg: Mapping[str, Any], pr_state: str = "open", is_fork: bool = False, head_repo: str = "", base_repo: str = "", commit_messages: Sequence[str] = (), comments: Sequence[Mapping[str, Any]] = (), events: Sequence[Mapping[str, Any]] | None = None, decision_authorities: Sequence[str] | None = None, previous_head_sha: str = "", previous_base_ref: str = "", base_ref_changed: bool = False, changed_label: str = "", fresh_verdicts: Mapping[str, str] | None = None, lane_profile: str = "", p2_checkin_comment: str | None = None, p2_checkin_scope: str = "", p2_checkin_labels: Sequence[str] = (), trusted_checkin_authors: Sequence[str] = ("github-actions[bot]",), app_bot_login: str = "",
+    *, repo: str, pr_number: int, event_action: str, head_sha: str, head_ref: str, base_ref: str, pr_author: str, current_labels: Sequence[str], cfg: Mapping[str, Any], pr_state: str = "open", is_fork: bool = False, head_repo: str = "", base_repo: str = "", commit_messages: Sequence[str] = (), commit_authors: Sequence[str | None] | None = None, comments: Sequence[Mapping[str, Any]] = (), events: Sequence[Mapping[str, Any]] | None = None, decision_authorities: Sequence[str] | None = None, previous_head_sha: str = "", previous_base_ref: str = "", base_ref_changed: bool = False, changed_label: str = "", fresh_verdicts: Mapping[str, str] | None = None, lane_profile: str = "", p2_checkin_comment: str | None = None, p2_checkin_scope: str = "", p2_checkin_labels: Sequence[str] = (), trusted_checkin_authors: Sequence[str] = ("github-actions[bot]",), app_bot_login: str = "",
 ) -> PrOpsPlan:
     """Purely compute an idempotent Cloud Gate PR ops plan with zero remote I/O."""
     repo_slug = normalize_repo_slug(repo)
@@ -181,7 +181,7 @@ def plan_pr_ops(
     if ((hold_cfg_lows | _OWNER_HOLD_NAMES) & ({lbl.lower() for ln in all_lanes for lbl in (ln.needs, ln.done, ln.blocked)} | {lbl.lower() for lbl, _ in identity.labels})) or any(h.startswith("builder:") for h in hold_cfg_lows):
         raise ValueError("owner_surface hold labels must not overlap audit lane or builder labels")
     auths = tuple(decision_authorities) if decision_authorities is not None else cm_decisions.decision_authorities_from_config(cfg)
-    _, lineage = lib.lineage_decision(lineage_core.Target(repo_slug, pr_number, head_ref, sha_low), identity, lineage_core.Authorities(auths), lineage_core.History(list(comments)), author=pr_author, labels=tuple(live_by_low.values()), commit_messages=tuple(commit_messages) if identity.enabled else ())
+    _, lineage = lib.lineage_decision(lineage_core.Target(repo_slug, pr_number, head_ref, sha_low), identity, lineage_core.Authorities(auths), lineage_core.History(list(comments)), author=pr_author, labels=tuple(live_by_low.values()), commit_messages=tuple(commit_messages) if identity.enabled else (), commit_authors=tuple(commit_authors) if (identity.enabled and commit_authors is not None) else None)
     lineage_ready, verdicts_evaluated = lineage.status == "ready", (fresh_verdicts is not None) and (not base_changed)
     verdicts = _resolve_lane_verdicts(lanes, fresh_verdicts) if verdicts_evaluated else {}
     all_trusted = tuple(dict.fromkeys([*trusted_checkin_authors, *([_norm_bot_login(app_bot_login)] if _norm_bot_login(app_bot_login) else [])]))
@@ -189,6 +189,9 @@ def plan_pr_ops(
     adds, removes, rearms, skipped_unmanaged = [], [], [], []
     _q_add = lambda lbl: (adds if _is_safe(lbl) else skipped_unmanaged).append(lbl)  # noqa: E731
     _q_rm = lambda lbl: (removes if _is_safe(lbl) else skipped_unmanaged).append(lbl)  # noqa: E731
+    ext_lbl = f"builder:{lineage_core.EXTERNAL_BOT_LANE}"
+    if identity.enabled and commit_authors is not None and ext_lbl in live_by_low and dict(identity.labels).get(ext_lbl, lineage_core.EXTERNAL_BOT_LANE) == lineage_core.EXTERNAL_BOT_LANE and (not lineage_ready or lineage.current_writer != lineage_core.EXTERNAL_BOT_LANE):
+        _q_rm(live_by_low[ext_lbl])
     if lineage_ready and (writer := lineage.current_writer):
         lbl_map, def_lbl = dict(identity.labels), f"builder:{writer}"
         if not ({lbl for lbl, ln in identity.labels if ln == writer} | ({def_lbl} if lbl_map.get(def_lbl, writer) == writer else set())).intersection(live_by_low):
