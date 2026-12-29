@@ -32,8 +32,8 @@ def _create_remote_bare_repo(root: Path, *, pr_number: int = 42) -> tuple[Path, 
         _git(work, *args)
     return remote, _git(work, "rev-parse", "HEAD")
 class _MockControlPlane:
-    def __init__(self, *, cred: str, jobs: list[dict[str, Any]], cancel_fn: Callable[[], bool] | None = None, fail_verdicts_once: bool = False, reject_findings_400: bool = False) -> None:
-        self.cred, self.jobs, self.cancel_fn, self.fail_verdicts_once, self.reject_findings_400, self.requests, self.bad_auth, self._lock = cred, list(jobs), cancel_fn, fail_verdicts_once, reject_findings_400, [], [], threading.Lock()
+    def __init__(self, *, cred: str, jobs: list[dict[str, Any]], cancel_fn: Callable[[], bool] | None = None, fail_verdicts_once: bool = False, reject_findings_400: bool = False, reject_lane_health_400: bool = False) -> None:
+        self.cred, self.jobs, self.cancel_fn, self.fail_verdicts_once, self.reject_findings_400, self.reject_lane_health_400, self.requests, self.bad_auth, self._lock = cred, list(jobs), cancel_fn, fail_verdicts_once, reject_findings_400, reject_lane_health_400, [], [], threading.Lock()
         cp = self
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: Any) -> None: return  # noqa: A002, E704
@@ -48,6 +48,8 @@ class _MockControlPlane:
                         cp.requests.append((self.path, body_obj))
                         if self.path == "/audit-verdicts" and cp.reject_findings_400 and ("findings" in body_obj or "findings_truncated" in body_obj):
                             status, out = 400, json.dumps({"error": "invalid_audit_verdict"}).encode("utf-8")
+                        elif self.path in {"/worker/claim", "/worker/heartbeat"} and cp.reject_lane_health_400 and "lane_health" in body_obj:
+                            status, out = 400, json.dumps({"error": "unexpected_lane_health"}).encode("utf-8")
                         else:
                             resp = {"job": cp.jobs.pop(0) if cp.jobs else None} if self.path == "/worker/claim" else ({"ok": True, "cancelled": bool(cp.cancel_fn and cp.cancel_fn())} if self.path == "/worker/heartbeat" else ({"ok": True} if self.path == "/audit-verdicts" else None))
                             status, out = (404, b"") if resp is None else (200, json.dumps(resp).encode("utf-8"))
@@ -517,4 +519,74 @@ class WorkerDaemonTests(unittest.TestCase):
                     self.assertEqual(worker.run_worker_main(["--control-plane-url", "https://cp.example.com", "--env-file", str(env_f), "--worker-id", "MacStudio-1", "--lanes", "codex"]), 0)
             finally: worker.WorkerDaemon.run = orig_run  # type: ignore[method-assign]  # noqa: E701
             self.assertEqual(ran, ["MacStudio-1"])
+
+    def test_probe_worker_lane_health_classification_and_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir, tools_dir = root / "bin", root / "tools"
+            bin_dir.mkdir()
+            tools_dir.mkdir()
+            for name in ("codex", "antigravity", "gemini"):
+                exe = bin_dir / name
+                exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                os.chmod(exe, 0o755)
+            non_exec = bin_dir / "claude"
+            non_exec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(non_exec, 0o644)
+            custom_grok = tools_dir / "grok-bin"
+            custom_grok.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(custom_grok, 0o755)
+            env = {"PATH": str(bin_dir), "GROK_BUILD_COMMAND": str(custom_grok)}
+            result = worker.probe_worker_lane_health(["codex", "claude", "antigravity", "gemini", "grok", "custom_lane", "cursor", "bad/lane"], env=env)
+            self.assertEqual(result, {"codex": "healthy", "claude": "unavailable", "antigravity": "healthy", "gemini": "healthy", "grok": "healthy", "custom_lane": "unknown", "cursor": "unknown"})
+            self.assertTrue(all(str(root) not in val for val in result.values()))
+            # Broken, directory, whitespace-padded, relative, or tilde overrides fail closed (auditors run verbatim under ephemeral HOME/CWD).
+            broken = worker.probe_worker_lane_health(["codex", "antigravity", "grok", "gemini", "claude"], env={**env, "CODEX_CLI_PATH": f" {bin_dir / 'codex'} ", "ANTIGRAVITY_CLI_COMMAND": str(bin_dir), "GROK_BUILD_COMMAND": "~/tools/grok-bin", "GEMINI_CLI_COMMAND": "./bin/gemini", "CLAUDE_CLI_PATH": "   "})
+            self.assertEqual(broken, {"codex": "unavailable", "antigravity": "unavailable", "grok": "unavailable", "gemini": "unavailable", "claude": "unavailable"})
+            # Default antigravity command value still resolves documented alternate binary; relative PATH entries are ignored.
+            self.assertEqual(worker.probe_worker_lane_health(["antigravity"], env={**env, "ANTIGRAVITY_CLI_COMMAND": "agy"}), {"antigravity": "healthy"})
+            self.assertEqual(worker.probe_worker_lane_health(["codex"], env={"PATH": "."}), {"codex": "unavailable"})
+            self.assertEqual(worker.probe_worker_lane_health(["codex"], env={}), {"codex": "unavailable"})
+            self.assertRaises(worker.WorkerError, worker.probe_worker_lane_health, "codex")
+
+    def test_claim_and_heartbeat_lane_health_payloads_and_compat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            codex_exe = bin_dir / "codex"
+            codex_exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(codex_exe, 0o755)
+            remote, sha = _create_remote_bare_repo(root, pr_number=72)
+            job = {"lease_token": "lease-lh-1", "repo": "acme/demo", "pr_number": 72, "head_sha": sha, "lane": "codex"}
+            script = f"import json, os, pathlib, time; time.sleep(0.25); pathlib.Path(os.environ['CODE_MOWER_WORKER_VERDICT_PATH']).write_text(json.dumps({{'lane_id': 'codex', 'repo': 'acme/demo', 'pr_number': 72, 'head_sha_start': {sha!r}, 'head_sha_end': {sha!r}, 'verdict': 'PASS', 'findings': []}}))"
+            with _MockControlPlane(cred=SYNTHETIC_CRED, jobs=[]) as cp:
+                client = worker.WorkerControlPlaneClient(cp.url, SYNTHETIC_CRED, allow_insecure_localhost=True)
+                # Direct callers omitting lane_health keep exact legacy payload shape; invalid values fail closed.
+                self.assertIsNone(client.claim("w-legacy", ["codex"], version="3.8.0", host="h", active_jobs=0, wait_seconds=0))
+                self.assertEqual(client.heartbeat("lease-0", "w-legacy", version="3.8.0", host="h", active_jobs=0)["ok"], True)
+                self.assertRaises(worker.WorkerError, client.claim, "w-bad", ["codex"], version="3.8.0", host="h", active_jobs=0, lane_health={"codex": "bogus"})
+                cp.jobs.append(job)
+                wenv = {worker.WORKER_TOKEN_ENV_KEY: SYNTHETIC_CRED, "CODEX_CLI_PATH": str(codex_exe), "CLAUDE_CLI_PATH": str(root / "missing-claude")}
+                daemon = worker.WorkerDaemon(client=client, mirror_manager=worker.BareMirrorManager(root / "mirrors", url_builder=lambda _r: remote.as_uri()), worker_id="w-lh", lanes=["codex", "claude"], worker_env=wenv, concurrency=1, wait_seconds=1, heartbeat_interval_seconds=0.05, command_builder=lambda _l, **_kw: [sys.executable, "-P", "-c", script], source_home=root / "empty-home")
+                results = daemon.run(once=True)
+                self.assertEqual([(r.status, r.verdict) for r in results], [("completed", "pass")])
+                claims = [b for p, b in cp.requests if p == "/worker/claim"]
+                hbs = [b for p, b in cp.requests if p == "/worker/heartbeat"]
+                self.assertNotIn("lane_health", claims[0])
+                self.assertNotIn("lane_health", hbs[0])
+                self.assertEqual(claims[1]["lane_health"], {"codex": "healthy", "claude": "unavailable"})
+                self.assertTrue(len(hbs) >= 2 and all(b["lane_health"] == {"codex": "healthy", "claude": "unavailable"} for b in hbs[1:]))
+                # Single-job run_job without allowed_lanes omits lane_health on heartbeats so other worker lanes are not overwritten.
+                hb_before = len(hbs)
+                single_res = worker.run_job({**job, "lease_token": "lease-lh-2"}, client=client, mirror_manager=worker.BareMirrorManager(root / "mirrors", url_builder=lambda _r: remote.as_uri()), worker_id="w-lh", worker_env=wenv, heartbeat_interval_seconds=0.05, command_builder=lambda _l, **_kw: [sys.executable, "-P", "-c", script], source_home=root / "empty-home")
+                self.assertEqual((single_res.status, single_res.verdict), ("completed", "pass"))
+                single_hbs = [b for p, b in cp.requests if p == "/worker/heartbeat"][hb_before:]
+                self.assertTrue(single_hbs and all("lane_health" not in b for b in single_hbs))
+            # Rolling-upgrade fallback: older control plane rejecting lane_health with 400 caches backoff and skips redundant retries.
+            with _MockControlPlane(cred=SYNTHETIC_CRED, jobs=[], reject_lane_health_400=True) as old_cp:
+                old_client = worker.WorkerControlPlaneClient(old_cp.url, SYNTHETIC_CRED, allow_insecure_localhost=True)
+                self.assertIsNone(old_client.claim("w-up", ["codex"], version="3.8.0", host="h", active_jobs=0, wait_seconds=0, lane_health={"codex": "healthy"}))
+                self.assertTrue(old_client.heartbeat("l-up", "w-up", version="3.8.0", host="h", active_jobs=1, lanes=["codex"], lane_health={"codex": "healthy"})["ok"])
+                self.assertEqual([(p, "lane_health" in b) for p, b in old_cp.requests], [("/worker/claim", True), ("/worker/claim", False), ("/worker/heartbeat", False)])
 if __name__ == "__main__": unittest.main()  # noqa: E701
