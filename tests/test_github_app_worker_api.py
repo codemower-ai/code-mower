@@ -321,3 +321,14 @@ class WorkerApiIntegrationTests(unittest.TestCase):
             st_cli, body_cli = self._req(port_cli, "POST", "/worker/claim", {"worker_id": "w-clone", "version": "2.3.0", "lanes": ["codex"]})
             st_rz_cli, rz_cli = self._req(port_cli, "GET", "/readyz")
             self.assertEqual((st_cli, body_cli["job"]["clone_token"], st_rz_cli, rz_cli["policy_auto_read_enabled"], rz_cli["worker_clone_tokens_enabled"]), (200, "ghs_cli_wired", 200, True, True))
+
+    def test_worker_lane_health_defaults_updates_and_rejects_invalid(self) -> None:
+        with GateStateStore(":memory:") as store:
+            rec = _make_reconciler(profile="active_pr_ops")
+            port = self._start_server(rec, store)
+            self.assertEqual(self._req(port, "POST", "/worker/claim", {"worker_id": "w-legacy", "version": "3.7.0", "lanes": ["codex", "claude"]})[0], 200)
+            self.assertEqual(self._req(port, "POST", "/worker/claim", {"worker_id": "w-new", "version": "3.8.0", "lanes": ["codex", "claude"], "lane_health": {"codex": "healthy", "claude": "unavailable"}})[0], 200)
+            self.assertEqual(self._req(port, "POST", "/worker/claim", {"worker_id": "w-bad", "version": "3.8.0", "lanes": ["codex"], "lane_health": {"codex": "bogus"}})[0], 400)
+            by_id = {w["worker_id"]: w for w in store.list_workers()}
+            self.assertEqual(by_id["w-legacy"]["lane_health"], {"codex": "healthy", "claude": "healthy"})
+            self.assertEqual(by_id["w-new"]["lane_health"], {"codex": "healthy", "claude": "unavailable"})

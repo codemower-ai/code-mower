@@ -261,7 +261,16 @@ def maybe_auto_merge_pr(
     conf_base = confirmed_pr.get("base") if isinstance(confirmed_pr.get("base"), Mapping) else {}
     conf_repo = conf_base.get("repo") if isinstance(conf_base.get("repo"), Mapping) else {}
     merge_repo_id = snapshot.repo_id if type(snapshot.repo_id) is int and snapshot.repo_id > 0 else conf_repo.get("id")
-    reconciler._emit_pr_lifecycle(slug=slug, pr_number=snapshot.pr_number, pr_state="merged", repository_id=merge_repo_id)
+    reconciler._emit_pr_lifecycle(
+        slug=slug,
+        pr_number=snapshot.pr_number,
+        pr_state="merged",
+        repository_id=merge_repo_id,
+        pr_title=snapshot.pr_title,
+        builder_vendor=rec_mod._resolve_builder_vendor(snapshot.labels, external_bot_verified=snapshot.external_bot_verified),
+        p2_round=effective_verdict.p2_round,
+        p2_round_limit=(snapshot.repo_policy.p2_round_limit if snapshot.repo_policy is not None and snapshot.repo_policy.policy_error is None else None),
+    )
     # Head branch cleanup is intentionally delegated to GitHub's atomic
     # "Automatically delete head branches" repo setting because DELETE /git/refs
     # has no compare-and-delete precondition and cannot atomically guard against

@@ -15,6 +15,8 @@ from .policy_parity import parse_repo_policy_projection
 SCHEMA_VERSION, BUSY_TIMEOUT_MS, DEFAULT_LEASE_TTL_SECONDS, DEFAULT_MAX_INFRA_RETRIES, DEFAULT_WORKER_STALE_SECONDS = 1, 5000, 90.0, 1, 120.0
 MAX_WAIT_SECONDS, MAX_POLICY_BYTES, _SUPERSEDED_TTL, _CROSS_CONN_POLL_SECONDS = 30.0, 128 * 1024, 86_400.0, 0.25
 _JOB_STATUSES, _SIDECARS = ("queued", "leased", "completed", "superseded", "failed"), ("-wal", "-shm", "-journal")
+_LANE_HEALTH_STATES = frozenset({"healthy", "degraded", "unavailable", "unknown"})
+_MAX_LANE_HEALTH_ENTRIES = 16
 _LANE_RE, _PRINTABLE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z"), re.compile(r"^[ -~]+\Z")
 _ERROR_CODE_RE, _WORKER_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,47}\Z"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 _DRAIN_TOKEN_RE, _DRAIN_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}\Z"), re.compile(r"^[0-9a-f]{16}\Z")
@@ -86,6 +88,18 @@ def _normalize_lanes(lanes: Sequence[str]) -> tuple[str, ...]:
     out = [lane for raw in raw_list if isinstance(lane := vendors.canonicalize_lane_alias(raw), str) and _LANE_RE.fullmatch(lane)]
     _req(len(out) == len(raw_list), "invalid lane")
     return tuple(dict.fromkeys(out))
+def _normalize_lane_health(lane_health: Mapping[str, Any] | None, lanes: Sequence[str] = ()) -> dict[str, str]:
+    if lane_health is None:
+        return {lane: "healthy" for lane in lanes}
+    _req(isinstance(lane_health, Mapping) and len(lane_health) <= _MAX_LANE_HEALTH_ENTRIES, "invalid lane_health")
+    out: dict[str, str] = {}
+    for raw_lane, raw_status in lane_health.items():
+        _req(isinstance(raw_lane, str) and isinstance(raw_status, str), "invalid lane_health entry")
+        lane = vendors.canonicalize_lane_alias(raw_lane)
+        status = raw_status.strip().lower()
+        _req(isinstance(lane, str) and _LANE_RE.fullmatch(lane) is not None and status in _LANE_HEALTH_STATES, "invalid lane_health entry")
+        out[lane] = status
+    return out
 def _normalize_repo(repo: str) -> str:
     _req(isinstance(repo, str), "repo must be a string")
     try:
@@ -243,6 +257,7 @@ class GateStateStore:
             tx.execute(_DRAIN_TOKEN_TRIGGER_SQL)
             if "comment_id" not in {r[1] for r in tx.execute("PRAGMA table_info(p2_followup_claims)").fetchall()}: tx.execute("ALTER TABLE p2_followup_claims ADD COLUMN comment_id INTEGER")  # noqa: E701
             if "last_finished_at" not in {r[1] for r in tx.execute("PRAGMA table_info(steward_ci_comment_claims)").fetchall()}: tx.execute("ALTER TABLE steward_ci_comment_claims ADD COLUMN last_finished_at REAL NOT NULL DEFAULT 0")  # noqa: E701
+            if "lane_health_json" not in {r[1] for r in tx.execute("PRAGMA table_info(worker_heartbeats)").fetchall()}: tx.execute("ALTER TABLE worker_heartbeats ADD COLUMN lane_health_json TEXT NOT NULL DEFAULT '{}'")  # noqa: E701
     @staticmethod
     def _job_dict(row: sqlite3.Row, *, include_lease_token: bool = False) -> dict[str, Any]:
         return dict(row) if include_lease_token else {k: row[k] for k in row.keys() if k != "lease_token"}
@@ -552,27 +567,36 @@ class GateStateStore:
         _req(isinstance(key, AuditDispatchKey), "key must be an AuditDispatchKey")
         with self._lock:
             return self._conn_or_raise().execute("SELECT 1 FROM audit_jobs WHERE repo=? AND pr_number=? AND head_sha=? AND lane=? AND status IN ('queued','leased','completed')", (key.repo, key.pr_number, key.head_sha, key.lane)).fetchone() is not None
-    def touch_worker_heartbeat(self, worker_id: str, *, active_jobs: int | None = None, now: float | None = None) -> bool:
+    def touch_worker_heartbeat(self, worker_id: str, *, active_jobs: int | None = None, lane_health: Mapping[str, Any] | None = None, now: float | None = None) -> bool:
         wid, active = _req_worker_id(worker_id), (None if active_jobs is None else _req_int("active_jobs", active_jobs, minimum=0))
+        norm_health = None if lane_health is None else _normalize_lane_health(lane_health)
         with self._lock, self._write_tx() as conn:
             ts = self._now_ts(now)
-            sql, params = (("UPDATE worker_heartbeats SET last_seen_at=?, status='online' WHERE worker_id=?", (ts, wid)) if active is None else ("UPDATE worker_heartbeats SET last_seen_at=?, active_jobs=?, status='online' WHERE worker_id=?", (ts, active, wid)))
-            return conn.execute(sql, params).rowcount > 0
-    def record_worker_heartbeat(self, worker_id: str, *, version: str, lanes: Sequence[str], host: str = "", active_jobs: int = 0, now: float | None = None) -> dict[str, Any]:
+            sets, params = ["last_seen_at=?", "status='online'"], [ts]
+            if active is not None:
+                sets.append("active_jobs=?"); params.append(active)  # noqa: E702
+            if norm_health is not None:
+                sets.append("lane_health_json=?"); params.append(json.dumps(norm_health, sort_keys=True, separators=(",", ":")))  # noqa: E702
+            params.append(wid)
+            return conn.execute(f"UPDATE worker_heartbeats SET {', '.join(sets)} WHERE worker_id=?", params).rowcount > 0
+    def record_worker_heartbeat(self, worker_id: str, *, version: str, lanes: Sequence[str], host: str = "", active_jobs: int = 0, lane_health: Mapping[str, Any] | None = None, now: float | None = None) -> dict[str, Any]:
         wid, ver, norm_lanes = _req_worker_id(worker_id), _req_str("version", version, max_len=64), _normalize_lanes(lanes)
-        host_val, active = _req_str("host", host, max_len=253, allow_empty=True), _req_int("active_jobs", active_jobs, minimum=0)
+        host_val, active, norm_health = _req_str("host", host, max_len=253, allow_empty=True), _req_int("active_jobs", active_jobs, minimum=0), _normalize_lane_health(lane_health, norm_lanes)
         with self._lock, self._write_tx() as conn:
             ts = self._now_ts(now)
-            conn.execute("INSERT INTO worker_heartbeats (worker_id, version, lanes_json, host, last_seen_at, active_jobs, status) VALUES (?, ?, ?, ?, ?, ?, 'online') ON CONFLICT(worker_id) DO UPDATE SET version=excluded.version, lanes_json=excluded.lanes_json, host=excluded.host, last_seen_at=excluded.last_seen_at, active_jobs=excluded.active_jobs, status='online'", (wid, ver, json.dumps(list(norm_lanes), separators=(",", ":")), host_val, ts, active))
-        return {"worker_id": wid, "version": ver, "lanes": list(norm_lanes), "host": host_val, "last_seen_at": ts, "active_jobs": active, "status": "online"}
+            conn.execute("INSERT INTO worker_heartbeats (worker_id, version, lanes_json, host, last_seen_at, active_jobs, status, lane_health_json) VALUES (?, ?, ?, ?, ?, ?, 'online', ?) ON CONFLICT(worker_id) DO UPDATE SET version=excluded.version, lanes_json=excluded.lanes_json, host=excluded.host, last_seen_at=excluded.last_seen_at, active_jobs=excluded.active_jobs, status='online', lane_health_json=excluded.lane_health_json", (wid, ver, json.dumps(list(norm_lanes), separators=(",", ":")), host_val, ts, active, json.dumps(norm_health, sort_keys=True, separators=(",", ":"))))
+        return {"worker_id": wid, "version": ver, "lanes": list(norm_lanes), "lane_health": norm_health, "host": host_val, "last_seen_at": ts, "active_jobs": active, "status": "online"}
     def _list_workers_tx(self, conn: sqlite3.Connection, *, stale_after: float, ts: float, draining_ids: frozenset[str], in_flight_by_worker: Mapping[str, int]) -> list[dict[str, Any]]:
         global_draining = GLOBAL_DRAIN_TARGET in draining_ids
-        rows = conn.execute("SELECT worker_id, version, lanes_json, host, last_seen_at, active_jobs FROM worker_heartbeats ORDER BY worker_id ASC").fetchall()
+        rows = conn.execute("SELECT worker_id, version, lanes_json, host, last_seen_at, active_jobs, lane_health_json FROM worker_heartbeats ORDER BY worker_id ASC").fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
             wid, seen = r["worker_id"], float(r["last_seen_at"])
+            lanes_list = _loads_json(r["lanes_json"], "worker lanes")
+            parsed_health = _loads_json(r["lane_health_json"] or "{}", "worker lane_health")
+            lane_health = parsed_health if (isinstance(parsed_health, dict) and parsed_health) else {lane: "healthy" for lane in lanes_list if isinstance(lane, str)}
             is_stale, w_draining, w_in_flight = (ts - seen) >= stale_after, global_draining or wid in draining_ids, in_flight_by_worker.get(wid, 0)
-            out.append({"worker_id": wid, "version": r["version"], "lanes": _loads_json(r["lanes_json"], "worker lanes"), "host": r["host"], "last_seen_at": seen, "active_jobs": int(r["active_jobs"]), "in_flight_jobs": w_in_flight, "draining": w_draining, "drained": w_draining and w_in_flight == 0, "status": "stale" if is_stale else "online", "stale": is_stale, "age_seconds": round(max(0.0, ts - seen), 3)})
+            out.append({"worker_id": wid, "version": r["version"], "lanes": lanes_list, "lane_health": lane_health, "host": r["host"], "last_seen_at": seen, "active_jobs": int(r["active_jobs"]), "in_flight_jobs": w_in_flight, "draining": w_draining, "drained": w_draining and w_in_flight == 0, "status": "stale" if is_stale else "online", "stale": is_stale, "age_seconds": round(max(0.0, ts - seen), 3)})
         return out
     @staticmethod
     def _in_flight_by_worker_tx(conn: sqlite3.Connection, ts: float) -> dict[str, int]:

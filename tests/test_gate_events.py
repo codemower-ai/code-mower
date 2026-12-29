@@ -12,7 +12,10 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path: sys.path.insert(0, str(ROOT / "src"))  # noqa: E701
 
 from code_mower.github_app import GitHubAPIError, GitHubAppClient, InstallationTokenProvider, Reconciler, cli as github_app_cli, gate_events, policy_parity  # noqa: E402
+from code_mower.github_app.audit_dispatch import AuditDispatchKey  # noqa: E402
+from code_mower.github_app.state_store import GateStateStore  # noqa: E402
 from code_mower.github_app.webhook import compute_webhook_signature  # noqa: E402
+from code_mower.github_app import worker_api  # noqa: E402
 from tests.test_github_app import FakeGitHubServer, _dummy_signer, _make_config  # noqa: E402
 from tests.test_github_app_auto_merge import _AutoMergeServer, _make_client, _policy  # noqa: E402
 
@@ -318,6 +321,86 @@ class GateEventsTests(unittest.TestCase):
             self.assertGreaterEqual(len(drift_dids), 3)
             self.assertEqual((drift_dids.count("deliv-drift-1"), drift_dids.count("deliv-drift-2")), (1, 1))
             rec_act.close()
+
+    def test_pr_context_sanitization_validation_and_reconciler_threading(self) -> None:
+        self.assertEqual(gate_events.sanitize_pr_title("  feat:\x00 add\n\tgate\u2028context  "), "feat: add gate context")
+        self.assertEqual(len(gate_events.sanitize_pr_title("x" * 260) or ""), 200)
+        for unsafe in (None, "   ", "\x00\n", "fix auth ghp_" + "a" * 30, ("a" * 195) + "ghp_" + "b" * 30, "Bearer " + "x" * 20):
+            self.assertIsNone(gate_events.sanitize_pr_title(unsafe))
+        ev = gate_events.build_gate_evaluation_event(installation_id=1001, repository_id=2002, pr_number=42, head_sha=SHA, gate_state="ready", enforcement_mode="enforce", delivery_id="deliv-ctx", event_at="2026-12-29T20:55:00Z", pr_title="  Fix\nPR title  ", builder_vendor="Antigravity", p2_round=2, p2_round_limit=4)
+        self.assertEqual((ev["pr_title"], ev["builder_vendor"], ev["p2_round"], ev["p2_round_limit"]), ("Fix PR title", "antigravity", 2, 4))
+        ev_secret = gate_events.build_gate_evaluation_event(installation_id=1001, repository_id=2002, pr_number=42, head_sha=SHA, gate_state="ready", enforcement_mode="enforce", delivery_id="deliv-sec", event_at="2026-12-29T20:55:00Z", pr_title="leak sk-" + "z" * 24)
+        self.assertNotIn("pr_title", ev_secret)
+        lc = gate_events.build_pr_lifecycle_event(installation_id=1001, repository_id=2002, pr_number=42, pr_state="open", event_at="2026-12-29T20:55:00Z", pr_title="Add worker heartbeat", builder_vendor="external-bot", p2_round=0, p2_round_limit=4)
+        self.assertEqual((lc["pr_title"], lc["builder_vendor"], lc["p2_round"], lc["p2_round_limit"]), ("Add worker heartbeat", "external-bot", 0, 4))
+        with _MockGateEventsServer() as srv:
+            em = gate_events.GateEventEmitter(srv.url, GATE_HMAC_KEY)
+            for bad in ({**ev, "pr_title": ""}, {**ev, "pr_title": "line1\nline2"}, {**ev, "pr_title": "x" * 201}, {**ev, "pr_title": "tok ghp_" + "a" * 30}, {**ev, "builder_vendor": "UPPER"}, {**ev, "builder_vendor": "bad vendor"}, {**ev, "p2_round": -1}, {**ev, "p2_round": 100}, {**ev, "p2_round": True}, {**ev, "p2_round_limit": 0}, {**ev, "p2_round_limit": 100}, {**lc, "pr_title": "bad\x07title"}, {**lc, "p2_round_limit": True}):
+                self.assertFalse(em.enqueue(bad), f"expected rejection for {bad!r}")
+            self.assertTrue(em.enqueue(ev))
+            self.assertTrue(em.enqueue(lc))
+            self.assertTrue(em.flush(timeout=3.0))
+            em.close()
+            self.assertEqual(em.stats()["sent"], 2)
+        # Reconciler end-to-end threading on gate_evaluation + pr_lifecycle (auto-merge & webhook).
+        with _MockGateEventsServer() as srv:
+            em, gh = gate_events.GateEventEmitter(srv.url, GATE_HMAC_KEY), _AutoMergeServer()
+            gh.setup_clean_pr(pr_num=17)
+            gh.prs[(REPO, 17)]["title"] = "feat:  add\tgate context"
+            pol = replace(_policy(), policy_profile="solo", p2_round_limit=4)
+            rec = Reconciler(_make_client(gh), webhook_secret=WEBHOOK_HMAC_KEY, repo_policies={REPO: pol}, gate_event_emitter=em, clock=gh.clock)
+            self.assertEqual(rec.reconcile_pr(REPO, 17, source="poll").status, "published")
+            raw_wh = json.dumps({"action": "opened", "installation": {"id": 789012}, "repository": {"id": 101, "full_name": REPO}, "pull_request": {"number": 18, "title": "  fix:\nstatus  ", "labels": [{"name": "builder:claude"}], "created_at": "2026-12-29T20:50:00Z", "head": {"sha": SHA}}}).encode("utf-8")
+            gh.set_pr(REPO, 18, head_sha=SHA, state="open")
+            rec.handle_webhook({"X-GitHub-Event": "pull_request", "X-GitHub-Delivery": "d-ctx-open", "X-Hub-Signature-256": compute_webhook_signature(raw_wh, WEBHOOK_HMAC_KEY)}, raw_wh)
+            self.assertTrue(em.flush(timeout=3.0))
+            rec.close()
+            eval17 = next(item[3] for item in srv.received if "event_kind" not in item[3] and item[3]["pr_number"] == 17)
+            self.assertEqual((eval17["pr_title"], eval17["builder_vendor"], "p2_round" in eval17, eval17["p2_round_limit"]), ("feat: add gate context", "antigravity", False, 4))
+            lc17 = next(item[3] for item in srv.received if item[3].get("event_kind") == "pr_lifecycle" and item[3]["pr_number"] == 17)
+            self.assertEqual((lc17["pr_title"], lc17["builder_vendor"], lc17["p2_round_limit"]), ("feat: add gate context", "antigravity", 4))
+            lc18 = next(item[3] for item in srv.received if item[3].get("event_kind") == "pr_lifecycle" and item[3]["pr_number"] == 18)
+            self.assertEqual((lc18["pr_title"], lc18["builder_vendor"], lc18["p2_round_limit"]), ("fix: status", "claude", 4))
+
+    def test_worker_heartbeat_schema_validation_and_throttled_emission(self) -> None:
+        hb = gate_events.build_worker_heartbeat_event(installation_id=191490635, worker_id="worker-host-01", cli_version="3.8.0", lane_health={"claude": "healthy", "codex": "degraded"}, active_count=1, queued_count=2, event_at="2026-12-29T20:55:00Z")
+        self.assertEqual(hb, {"schema_version": "code_mower.gateEvent.v1", "event_kind": "worker_heartbeat", "idempotency_key": hb["idempotency_key"], "installation_id": 191490635, "worker_id": "worker-host-01", "cli_version": "3.8.0", "lane_health": {"claude": "healthy", "codex": "degraded"}, "active_count": 1, "queued_count": 2, "event_at": "2026-12-29T20:55:00Z"})
+        self.assertTrue(hb["idempotency_key"].startswith("worker-heartbeat:worker-host-01:"))
+        with _MockGateEventsServer() as srv:
+            em = gate_events.GateEventEmitter(srv.url, GATE_HMAC_KEY)
+            for bad in ({**hb, "installation_id": 0}, {**hb, "installation_id": True}, {**hb, "worker_id": "bad:colon"}, {**hb, "worker_id": "w" * 129}, {**hb, "cli_version": "bad version"}, {**hb, "lane_health": {"claude": "broken"}}, {**hb, "lane_health": {"BAD_UPPER": "healthy"}}, {**hb, "lane_health": {"diff": "healthy"}}, {**hb, "lane_health": {f"lane{i}": "healthy" for i in range(17)}}, {**hb, "active_count": -1}, {**hb, "active_count": 1001}, {**hb, "active_count": True}, {**hb, "queued_count": -1}, {**hb, "queued_count": 10001}, {**hb, "host": "secret-host"}, {**hb, "extra_key": "nope"}):
+                self.assertFalse(em.enqueue(bad), f"expected worker_heartbeat rejection for {bad!r}")
+            self.assertTrue(em.enqueue(hb))
+            self.assertTrue(em.flush(timeout=3.0))
+            em.close()
+            self.assertEqual(em.stats()["sent"], 1)
+        # Throttled periodic emission from worker_api + poll_once, skipping stale workers & missing installation_id.
+        now = [1_766_900_000.0]
+        with _MockGateEventsServer() as srv, GateStateStore(":memory:", clock=lambda: now[0]) as store:
+            em, gh = gate_events.GateEventEmitter(srv.url, GATE_HMAC_KEY, clock=lambda: now[0]), FakeGitHubServer(profile_name="shadow")
+            rec = Reconciler(GitHubAppClient(InstallationTokenProvider(replace(_make_config(profile_name="shadow", repos=(REPO,)), installation_id=191490635), transport=gh.auth_transport, signer=_dummy_signer, clock=lambda: now[0]), transport=gh.api_transport), state_store=store, gate_event_emitter=em, clock=lambda: now[0])
+            store.enqueue_job(AuditDispatchKey(REPO, 5, SHA, "codex"), now=now[0])
+            claim_raw = json.dumps({"worker_id": "mac-studio-1", "version": "3.8.0", "lanes": ["claude", "codex"], "lane_health": {"claude": "healthy", "codex": "unavailable"}, "active_jobs": 1}).encode("utf-8")
+            sig = [compute_webhook_signature(claim_raw, WEBHOOK_HMAC_KEY)]
+            st, _ = worker_api.dispatch_worker_post("/worker/claim", sig, claim_raw, state_store=store, worker_token=WEBHOOK_HMAC_KEY, reconciler=rec)
+            self.assertEqual(st, 200)
+            # Second claim within 60s is throttled; poll_once within 60s is also throttled.
+            self.assertEqual(rec.emit_worker_heartbeats(), 0)
+            now[0] += 61.0
+            rec.poll_once()
+            # Advance past stale threshold (120s) without worker check-in -> stale worker skipped.
+            now[0] += 130.0
+            self.assertEqual(rec.emit_worker_heartbeats(), 0)
+            self.assertTrue(em.flush(timeout=3.0))
+            rec.close()
+            hbs = [item[3] for item in srv.received if item[3].get("event_kind") == "worker_heartbeat"]
+            self.assertEqual(len(hbs), 2)
+            self.assertEqual((hbs[0]["installation_id"], hbs[0]["worker_id"], hbs[0]["cli_version"], hbs[0]["lane_health"], hbs[0]["active_count"], hbs[0]["queued_count"]), (191490635, "mac-studio-1", "3.8.0", {"claude": "healthy", "codex": "unavailable"}, 1, 1))
+            # Missing installation_id safely skips without error.
+            rec_no_iid = Reconciler(GitHubAppClient(InstallationTokenProvider(replace(_make_config(profile_name="shadow", repos=(REPO,)), installation_id=None), transport=gh.auth_transport, signer=_dummy_signer, clock=lambda: now[0]), transport=gh.api_transport), state_store=store, gate_event_emitter=gate_events.GateEventEmitter(srv.url, GATE_HMAC_KEY), clock=lambda: now[0])
+            store.record_worker_heartbeat("mac-no-iid", version="3.8.0", lanes=["codex"], now=now[0])
+            self.assertEqual(rec_no_iid.emit_worker_heartbeats(), 0)
+            rec_no_iid.close()
 
 
 if __name__ == "__main__":
