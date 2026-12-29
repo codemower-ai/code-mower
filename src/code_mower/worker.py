@@ -133,28 +133,6 @@ def _validate_control_plane_url(base_url: str, *, allow_insecure_localhost: bool
     with _guard("control-plane URL has invalid port", ValueError): port = parsed.port  # noqa: E701
     _req(parsed.username is None and parsed.password is None and not parsed.query and not parsed.fragment and parsed.hostname and port != 0 and not parsed.netloc.endswith(":") and ".." not in parsed.path.split("/"), "control-plane URL must not include credentials, query, fragment, or invalid path/port")
     return _req(parsed.scheme == "https" or (parsed.scheme == "http" and allow_insecure_localhost and parsed.hostname.lower() in _LOCALHOST_HOSTS), "control-plane URL must use https:// (or http://localhost with allow_insecure_localhost=True)", raw.rstrip("/"))
-def _probe_lane_health(lanes: Sequence[str], worker_env: Mapping[str, str] | None = None, *, ambient_env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Probe CLI availability using the same PATH and CLI vars as ``build_auditor_env``."""
-    env, src = (worker_env or {}), (os.environ if ambient_env is None else ambient_env)
-    w_paths = [p for p in str(env.get("PATH") or "").split(os.pathsep) if p and os.path.isabs(p) and not any(ord(c) < 32 or ord(c) == 127 for c in p)]
-    a_paths = [p for p in str(src.get("PATH") or "").split(os.pathsep) if p]
-    search_path = os.pathsep.join(dict.fromkeys([*w_paths, *a_paths]))
-    health: dict[str, str] = {}
-    for raw_lane in lanes:
-        try:
-            lane = normalize_lane(raw_lane)
-            if lane == "codex":
-                cands = (str(env.get("CODEX_CLI_PATH") or "codex").strip(),)
-            elif lane == "claude":
-                cands = (str(env.get("CLAUDE_CLI_PATH") or "claude").strip(),)
-            else:
-                cmd = str(env.get("ANTIGRAVITY_CLI_COMMAND") or "agy").strip()
-                cands = ("agy", "antigravity") if cmd == "agy" else (cmd,)
-            health[lane] = "healthy" if any(bool(c) and not ((os.sep in c or (os.altsep is not None and os.altsep in c)) and not os.path.isabs(c)) and shutil.which(c, path=search_path) is not None for c in cands) else "unavailable"
-        except Exception:
-            if isinstance(raw_lane, str) and raw_lane.strip():
-                health[raw_lane.strip().lower()] = "unknown"
-    return health
 class WorkerControlPlaneClient:
     """HMAC-SHA256 authenticated HTTPS client for the v2.2.0 worker control plane."""
     def __init__(self, base_url: str, token: str, *, allow_insecure_localhost: bool = False, timeout_seconds: float = DEFAULT_HTTP_TIMEOUT_SECONDS, user_agent: str = f"code-mower-worker/{__version__}") -> None:
@@ -173,24 +151,12 @@ class WorkerControlPlaneClient:
         _req(len(raw_resp) <= MAX_RESPONSE_BYTES, f"control-plane POST {endpoint} response exceeded {MAX_RESPONSE_BYTES} bytes", err=WorkerControlPlaneError)
         with _guard(f"control-plane POST {endpoint} returned invalid JSON", UnicodeDecodeError, json.JSONDecodeError, err=WorkerControlPlaneError): parsed = json.loads(raw_resp.decode("utf-8")) if raw_resp.strip() else None  # noqa: E701
         return None if parsed is None else _req(isinstance(parsed, dict), f"control-plane POST {endpoint} returned non-object JSON", parsed, WorkerControlPlaneError)
-    def claim(self, worker_id: str, lanes: Sequence[str], *, version: str, host: str, active_jobs: int, wait_seconds: int = DEFAULT_CLAIM_WAIT_SECONDS, lane_health: Mapping[str, str] | None = None) -> dict[str, Any] | None:
-        body: dict[str, Any] = {"worker_id": worker_id, "lanes": list(lanes), "version": version, "host": host, "active_jobs": active_jobs, "wait_seconds": wait_seconds}
-        timeout = max(self._timeout, float(wait_seconds) + 10.0)
-        if lane_health is not None:
-            try: resp = self._post_json("/worker/claim", {**body, "lane_health": dict(lane_health)}, timeout=timeout)  # noqa: E701
-            except WorkerControlPlaneError as exc:
-                if exc.status_code != 400: raise  # noqa: E701
-                resp = self._post_json("/worker/claim", body, timeout=timeout)
-        else:
-            resp = self._post_json("/worker/claim", body, timeout=timeout)
+    def claim(self, worker_id: str, lanes: Sequence[str], *, version: str, host: str, active_jobs: int, wait_seconds: int = DEFAULT_CLAIM_WAIT_SECONDS) -> dict[str, Any] | None:
+        resp = self._post_json("/worker/claim", {"worker_id": worker_id, "lanes": list(lanes), "version": version, "host": host, "active_jobs": active_jobs, "wait_seconds": wait_seconds}, timeout=max(self._timeout, float(wait_seconds) + 10.0))
         return None if not resp else ((dict(resp["job"]) if isinstance(resp["job"], Mapping) else None) if "job" in resp else (resp if {"repo", "head_sha"} <= resp.keys() else None))
-    def heartbeat(self, lease_token: str, worker_id: str, *, version: str, host: str, active_jobs: int, lanes: Sequence[str] | None = None, lane_health: Mapping[str, str] | None = None) -> dict[str, Any]:
+    def heartbeat(self, lease_token: str, worker_id: str, *, version: str, host: str, active_jobs: int, lanes: Sequence[str] | None = None) -> dict[str, Any]:
         body: dict[str, Any] = {"lease_token": lease_token, "worker_id": worker_id, "version": version, "host": host, "active_jobs": active_jobs}
         if lanes is not None: body["lanes"] = list(lanes)  # noqa: E701
-        if lane_health is not None:
-            try: return self._post_json("/worker/heartbeat", {**body, "lane_health": dict(lane_health)}) or {"ok": True, "cancelled": False}  # noqa: E701
-            except WorkerControlPlaneError as exc:
-                if exc.status_code != 400: raise  # noqa: E701
         return self._post_json("/worker/heartbeat", body) or {"ok": True, "cancelled": False}
     def submit_verdict(self, payload: Mapping[str, Any]) -> dict[str, Any]: return self._post_json("/audit-verdicts", payload) or {"ok": True}  # noqa: E704
 def _github_git_env(*, github_https: bool = False, github_token: str | None = None, gh_config_dir: str | None = None, base_env: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -448,13 +414,11 @@ def _submit_with_retry(client: WorkerControlPlaneClient, payload: Mapping[str, A
             if cancel_event.wait(0.5 * (idx + 1)) if cancel_event is not None else time.sleep(0.5 * (idx + 1)): return None  # noqa: E701
     raise WorkerControlPlaneError("verdict submission exhausted retries")
 @contextmanager
-def _heartbeat_guard(*, client: WorkerControlPlaneClient, lease_token: str, worker_id: str, version: str, host: str, active_jobs_fn: Callable[[], int], interval: float, lanes: Sequence[str] | None = None, lane_health_fn: Callable[[], Mapping[str, str] | None] | None = None) -> Iterator[threading.Event]:
+def _heartbeat_guard(*, client: WorkerControlPlaneClient, lease_token: str, worker_id: str, version: str, host: str, active_jobs_fn: Callable[[], int], interval: float, lanes: Sequence[str] | None = None) -> Iterator[threading.Event]:
     done_event, cancel_event = threading.Event(), threading.Event()
     def _loop() -> None:
         while not done_event.wait(interval):
-            try:
-                lh = lane_health_fn() if lane_health_fn is not None else None
-                cancelled = client.heartbeat(lease_token, worker_id, version=version, host=host, active_jobs=active_jobs_fn(), lanes=lanes, lane_health=lh).get("cancelled") is True
+            try: cancelled = client.heartbeat(lease_token, worker_id, version=version, host=host, active_jobs=active_jobs_fn(), lanes=lanes).get("cancelled") is True  # noqa: E701
             except WorkerControlPlaneError as exc: cancelled = exc.status_code in {404, 409, 410}  # noqa: E701
             if cancelled: cancel_event.set(); return  # noqa: E701, E702
     hb = threading.Thread(target=_loop, daemon=True); hb.start()  # noqa: E702
@@ -479,8 +443,7 @@ def run_job(job: Mapping[str, Any], *, client: WorkerControlPlaneClient, mirror_
     eff_token: str | None = None
     try:
         with ExitStack() as stack:
-            lh_fn = (lambda: _probe_lane_health(norm_lanes, worker_env)) if norm_lanes else None
-            cancel_event = stack.enter_context(_heartbeat_guard(client=client, lease_token=lease_token, worker_id=worker_id, version=version, host=resolved_host, active_jobs_fn=active_jobs_fn, interval=heartbeat_interval_seconds, lanes=norm_lanes, lane_health_fn=lh_fn))
+            cancel_event = stack.enter_context(_heartbeat_guard(client=client, lease_token=lease_token, worker_id=worker_id, version=version, host=resolved_host, active_jobs_fn=active_jobs_fn, interval=heartbeat_interval_seconds, lanes=norm_lanes))
             stage = "env_setup_failed"
             try:
                 if raw_clone_val is not None:
@@ -581,7 +544,7 @@ class WorkerDaemon:
                     _collect([f for f in in_flight if f.done()])
                     if len(in_flight) >= self.concurrency:
                         wait(in_flight, timeout=0.5, return_when=FIRST_COMPLETED); continue  # noqa: E702
-                    try: job, backoff = self.client.claim(self.worker_id, self.lanes, version=self.version, host=self.host, active_jobs=self._active, wait_seconds=self.wait_seconds, lane_health=_probe_lane_health(self.lanes, self.worker_env)), 1.0  # noqa: E701
+                    try: job, backoff = self.client.claim(self.worker_id, self.lanes, version=self.version, host=self.host, active_jobs=self._active, wait_seconds=self.wait_seconds), 1.0  # noqa: E701
                     except WorkerControlPlaneError:
                         if once: raise  # noqa: E701
                         self.stop_event.wait(backoff); backoff = min(backoff * 2.0, 30.0); continue  # noqa: E702

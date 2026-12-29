@@ -332,6 +332,6 @@ class WorkerApiIntegrationTests(unittest.TestCase):
             by_id = {w["worker_id"]: w for w in store.list_workers()}
             self.assertEqual(by_id["w-legacy"]["lane_health"], {"codex": "healthy", "claude": "healthy"})
             self.assertEqual(by_id["w-new"]["lane_health"], {"codex": "healthy", "claude": "unavailable"})
-            with mock.patch.dict("os.environ", {"CODEX_CLI_PATH": sys.executable}, clear=False):
-                self.assertEqual(worker._probe_lane_health(("codex",), {}, ambient_env={"PATH": ""}), {"codex": "unavailable"})
-                self.assertEqual(worker._probe_lane_health(("codex",), {"CODEX_CLI_PATH": sys.executable}, ambient_env={"PATH": ""}), {"codex": "healthy"})
+            # Invalid lease heartbeat must not register or publish fake worker liveness.
+            self.assertEqual(self._req(port, "POST", "/worker/heartbeat", {"lease_token": "bogus-lease", "worker_id": "w-bogus", "version": "3.8.0", "lanes": ["codex"]})[0], 200)
+            self.assertNotIn("w-bogus", {w["worker_id"] for w in store.list_workers()})

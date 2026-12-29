@@ -95,7 +95,9 @@ _PR_TITLE_EXTRA_UNSAFE_RE = re.compile(
     r"\b(?:def|class|function)\s+\w+\s*[:(]"
     r"|\b(?:print|console\.log)\s*\("
     r"|\bfrom\s+[A-Za-z_][\w.]*\s+import\b"
-    r"|\bBasic\s+[A-Za-z0-9+/=_-]{8,}"
+    r"|\b(?:secret|token|password|passwd|apikey|api[_-]?key|credential|authorization|private[_-]?key)\s*[:=]\s*\S+"
+    r"|\b(?:secret|token|password|passwd|apikey|api[_-]?key|credential)\s+(?=\S*[0-9/_+=.-])\S{4,}"
+    r"|\b(?:bearer|basic)\s+\S+"
     r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
     r"|\b(?:pypi|glpat|npm|shpat|whsec|rk_live|pk_live|sq0[a-z]{3})[_-][A-Za-z0-9_-]{8,}"
     r"|\bssh-(?:rsa|ed25519)\s+[A-Za-z0-9+/=]{16,}",
@@ -400,7 +402,7 @@ def build_worker_heartbeat_event(
     iso_at = _iso_dt(event_at, default_now=True)
     dt_norm = f"{iso_at[:-1]}+00:00" if iso_at.endswith("Z") else iso_at
     bucket = int(datetime.fromisoformat(dt_norm).timestamp()) // 60
-    res_idem = _single_line(idempotency_key, "idempotency_key", 256) if isinstance(idempotency_key, str) and idempotency_key.strip() else f"worker-heartbeat:{wid}:{bucket}"
+    res_idem = _single_line(idempotency_key, "idempotency_key", 256) if isinstance(idempotency_key, str) and idempotency_key.strip() else f"worker-heartbeat:{iid}:{wid}:{bucket}"
     payload: dict[str, Any] = {"schema_version": GATE_EVENT_SCHEMA_VERSION, "event_kind": "worker_heartbeat", "idempotency_key": res_idem, "installation_id": iid, "worker_id": wid, "cli_version": ver, "lane_health": norm_health, "active_count": active_count, "queued_count": queued_count, "event_at": iso_at}
     _validate_wire_metadata_payload(payload)
     return payload

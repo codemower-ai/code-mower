@@ -285,12 +285,14 @@ def _has_external_bot_label(labels: Sequence[str] | set[str]) -> bool:
 
 def _resolve_builder_vendor(labels: Sequence[str], *, external_bot_verified: bool = False) -> str | None:
     """Return canonical lowercase builder vendor when unambiguously identified."""
-    builders = {
-        norm
+    raw_builders = [
+        _normalize_audit_lane(lbl.split(":", 1)[1].strip())
         for lbl in labels
         if isinstance(lbl, str) and lbl.strip().lower().startswith("builder:")
-        and (norm := _normalize_audit_lane(lbl.split(":", 1)[1].strip())) in RECOGNIZED_BUILDER_LANES
-    }
+    ]
+    if any(b not in RECOGNIZED_BUILDER_LANES for b in raw_builders):
+        return None
+    builders = set(raw_builders)
     if len(builders) == 1:
         vendor = next(iter(builders))
         if vendor == pr_ops_parity.lineage_core.EXTERNAL_BOT_LANE and not external_bot_verified:

@@ -324,8 +324,9 @@ class GateEventsTests(unittest.TestCase):
 
     def test_pr_context_sanitization_validation_and_reconciler_threading(self) -> None:
         self.assertEqual(gate_events.sanitize_pr_title("  feat:\x00 add\n\tgate\u2028context  "), "feat: add gate context")
+        self.assertEqual(gate_events.sanitize_pr_title("fix auth token validation"), "fix auth token validation")
         self.assertEqual(len(gate_events.sanitize_pr_title("x" * 260) or ""), 200)
-        for unsafe in (None, "   ", "\x00\n", "fix auth ghp_" + "a" * 30, ("a" * 195) + "ghp_" + "b" * 30, "Bearer " + "x" * 20, "Basic dXNlcjpwYXNz", "diff --git a/a.py b/a.py", "@@ -1,2 +1,2 @@ fix", "fix `secret_fn()`", "set x = 1;", "def foo(x): return x"):
+        for unsafe in (None, "   ", "\x00\n", "fix auth ghp_" + "a" * 30, ("a" * 195) + "ghp_" + "b" * 30, "Bearer " + "x" * 20, "Bearer abc", "Basic dXNlcjpwYXNz", "password: hunter2", "token hunter2", "diff --git a/a.py b/a.py", "@@ -1,2 +1,2 @@ fix", "fix `secret_fn()`", "set x = 1;", "def foo(x): return x"):
             self.assertIsNone(gate_events.sanitize_pr_title(unsafe))
         ev = gate_events.build_gate_evaluation_event(installation_id=1001, repository_id=2002, pr_number=42, head_sha=SHA, gate_state="ready", enforcement_mode="enforce", delivery_id="deliv-ctx", event_at="2026-12-29T20:55:00Z", pr_title="  Fix\nPR title  ", builder_vendor="Antigravity", p2_round=2, p2_round_limit=4)
         self.assertEqual((ev["pr_title"], ev["builder_vendor"], ev["p2_round"], ev["p2_round_limit"]), ("Fix PR title", "antigravity", 2, 4))
@@ -361,11 +362,13 @@ class GateEventsTests(unittest.TestCase):
             self.assertEqual((lc17["pr_title"], lc17["builder_vendor"], lc17["p2_round_limit"]), ("feat: add gate context", "antigravity", 4))
             lc18 = next(item[3] for item in srv.received if item[3].get("event_kind") == "pr_lifecycle" and item[3]["pr_number"] == 18)
             self.assertEqual((lc18["pr_title"], lc18["builder_vendor"], lc18["p2_round_limit"]), ("fix: status", "claude", 4))
+            from code_mower.github_app.reconciler import _resolve_builder_vendor
+            self.assertIsNone(_resolve_builder_vendor(("builder:claude", "builder:unknown-custom")))
 
     def test_worker_heartbeat_schema_validation_and_throttled_emission(self) -> None:
         hb = gate_events.build_worker_heartbeat_event(installation_id=191490635, worker_id="worker-host-01", cli_version="3.8.0", lane_health={"claude": "healthy", "codex": "degraded"}, active_count=1, queued_count=2, event_at="2026-12-29T20:55:00Z")
         self.assertEqual(hb, {"schema_version": "code_mower.gateEvent.v1", "event_kind": "worker_heartbeat", "idempotency_key": hb["idempotency_key"], "installation_id": 191490635, "worker_id": "worker-host-01", "cli_version": "3.8.0", "lane_health": {"claude": "healthy", "codex": "degraded"}, "active_count": 1, "queued_count": 2, "event_at": "2026-12-29T20:55:00Z"})
-        self.assertTrue(hb["idempotency_key"].startswith("worker-heartbeat:worker-host-01:"))
+        self.assertTrue(hb["idempotency_key"].startswith("worker-heartbeat:191490635:worker-host-01:"))
         with _MockGateEventsServer() as srv:
             em = gate_events.GateEventEmitter(srv.url, GATE_HMAC_KEY)
             for bad in ({**hb, "installation_id": 0}, {**hb, "installation_id": True}, {**hb, "worker_id": "bad:colon"}, {**hb, "worker_id": "w" * 129}, {**hb, "cli_version": "bad version"}, {**hb, "lane_health": {"claude": "broken"}}, {**hb, "lane_health": {"BAD_UPPER": "healthy"}}, {**hb, "lane_health": {"diff": "healthy"}}, {**hb, "lane_health": {f"lane{i}": "healthy" for i in range(17)}}, {**hb, "active_count": -1}, {**hb, "active_count": 1001}, {**hb, "active_count": True}, {**hb, "queued_count": -1}, {**hb, "queued_count": 10001}, {**hb, "host": "secret-host"}, {**hb, "extra_key": "nope"}):
