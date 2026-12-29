@@ -432,6 +432,13 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
                     run=no_local_worker, env=bound_env, home=home,
                 )
                 self.assertEqual((fail_rep["ok"], exp_msg in next(s for s in fail_rep["steps"] if s["step"] == "worker")["error"]), (False, True))
+            loc_fail = upgrade_fleet.run_fleet_upgrade(
+                apply=True, version="3.2.0", fleet_config=cfg, skip_cloud_gate=True, skip_worker=True, skip_doctor=True,
+                fetch_version=lambda: "3.2.0", wait_for_simple_index_fn=lambda *_a, **_kw: {"ok": False, "error": "local simple lag"},
+                self_update_fn=lambda **kw: {"ok": True, "status": "dry_run"} if kw.get("dry_run") else (_ for _ in ()).throw(AssertionError("must not install locally")),
+                run=no_local_worker, env=bound_env, home=home,
+            )
+            self.assertEqual((loc_fail["ok"], "local simple lag" in next(s for s in loc_fail["steps"] if s["step"] == "local_cli")["error"]), (False, True))
 
     def test_fleet_upgrade_skip_cloud_gate_livez_and_worker_id_bonjour_shift(self) -> None:
         with tempfile.TemporaryDirectory() as td:

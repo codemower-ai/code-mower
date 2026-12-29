@@ -83,11 +83,11 @@ SCRUBBED_ENV_KEYS = ("GITHUB_TOKEN", "GH_TOKEN", "DISPATCH_TOKEN", "CODE_MOWER_C
 
 PREFLIGHT_TMP_PREFIX, PREFLIGHT_PID_FILENAME, STALE_ORPHAN_MAX_AGE_SECONDS = "cm-preflight-", ".cm-preflight.pid", 3600.0
 _PREFLIGHT_TMP_PREFIXES = ("cm-preflight-git-", "cm-preflight-codex-", "cm-preflight-claude-", "cm-preflight-antigravity-")
-_PREFLIGHT_LEGACY_ENTRIES = frozenset({"worktree", "gitdir", "workspace", "tmp", "home", "prompt", "verdict.json", "settings.json", PREFLIGHT_PID_FILENAME})
+_PREFLIGHT_LEGACY_ENTRIES = frozenset({"worktree", "gitdir", "workspace", "tmp", "home", "prompt", "verdict.json", "agy-audit-settings.json", PREFLIGHT_PID_FILENAME})
 _ACTIVE_CLEANUP_LOCK = threading.RLock()
 _ACTIVE_TEMP_DIRS: set[Path] = set()
 _ACTIVE_WORKTREES: set[tuple[Path, Path]] = set()
-_ACTIVE_SUBPROCESSES: set[tuple[subprocess.Popen[bytes], threading.Lock]] = set()
+_ACTIVE_SUBPROCESSES: set[subprocess.Popen[bytes]] = set()
 _ATEXIT_REGISTERED = False
 
 
@@ -98,9 +98,9 @@ def _cleanup_registered_preflight_resources() -> None:
         _ACTIVE_SUBPROCESSES.clear()
         _ACTIVE_WORKTREES.clear()
         _ACTIVE_TEMP_DIRS.clear()
-    for popen, lock in procs:
+    for popen in procs:
         with suppress(OSError, subprocess.SubprocessError):
-            _terminate_process(popen, lock)
+            _terminate_process(popen, None)
     repos_to_prune: set[Path] = set()
     for repo_root, wt_path in worktrees:
         repos_to_prune.add(repo_root)
@@ -211,7 +211,7 @@ def _is_preflight_legacy_dir(entry_path: Path) -> bool:
 
 
 def _prune_preflight_git_worktrees(repo_root: Path) -> bool:
-    """Prune stale ``cm-preflight-*`` git worktree metadata without removing unrelated worktrees."""
+    """Prune stale ``cm-preflight-*`` git worktree admin dirs without touching unrelated worktrees."""
     try:
         common_proc = _run_git(repo_root, ("rev-parse", "--path-format=absolute", "--git-common-dir"))
     except PreflightError:
@@ -221,8 +221,7 @@ def _prune_preflight_git_worktrees(repo_root: Path) -> bool:
     wt_admin = Path(common_proc.stdout.strip()) / "worktrees"
     if wt_admin.is_symlink() or not wt_admin.is_dir():
         return False
-    stale_preflight: list[Path] = []
-    stale_other = False
+    pruned = False
     with suppress(OSError), os.scandir(wt_admin) as entries:
         for entry in entries:
             if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
@@ -234,28 +233,17 @@ def _prune_preflight_git_worktrees(repo_root: Path) -> bool:
                 gd = admin_dir / "gitdir"
                 gd_st = os.lstat(gd)
                 if not stat.S_ISREG(gd_st.st_mode) or gd_st.st_size > 4096:
-                    stale_other = True
                     continue
-                wt_path = Path(gd.read_text(encoding="utf-8").strip()).parent
+                raw_gd = gd.read_text(encoding="utf-8").strip()
+                if not raw_gd:
+                    continue
+                gd_path = Path(raw_gd)
+                wt_path = (gd_path if gd_path.is_absolute() else Path(os.path.normpath(admin_dir / gd_path))).parent
             except (OSError, UnicodeDecodeError):
-                stale_other = True
                 continue
-            if wt_path.exists():
-                continue
-            if any(part.startswith(_PREFLIGHT_TMP_PREFIXES) for part in wt_path.parts):
-                stale_preflight.append(admin_dir)
-            else:
-                stale_other = True
-    if not stale_preflight:
-        return False
-    if not stale_other:
-        with suppress(PreflightError, OSError):
-            return _run_git(repo_root, ("worktree", "prune")).returncode == 0
-        return False
-    pruned = False
-    for admin_dir in stale_preflight:
-        shutil.rmtree(admin_dir, ignore_errors=True)
-        pruned = pruned or not admin_dir.exists()
+            if any(part.startswith(_PREFLIGHT_TMP_PREFIXES) for part in wt_path.parts) and not wt_path.exists():
+                shutil.rmtree(admin_dir, ignore_errors=True)
+                pruned = pruned or not admin_dir.exists()
     return pruned
 
 
@@ -491,9 +479,8 @@ def _run_bounded_subprocess(
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     popen = subprocess.Popen(list(cmd), **popen_kwargs)
     terminate_lock = threading.Lock()
-    proc_entry = (popen, terminate_lock)
     with _ACTIVE_CLEANUP_LOCK:
-        _ACTIVE_SUBPROCESSES.add(proc_entry)
+        _ACTIVE_SUBPROCESSES.add(popen)
     stdout_chunks: list[bytes] = []
     stderr_chunks: list[bytes] = []
     stdout_exceeded = [False]
@@ -556,7 +543,7 @@ def _run_bounded_subprocess(
             _terminate_process(popen, terminate_lock)
     finally:
         with _ACTIVE_CLEANUP_LOCK:
-            _ACTIVE_SUBPROCESSES.discard(proc_entry)
+            _ACTIVE_SUBPROCESSES.discard(popen)
         if timed_out or stdout_exceeded[0] or stderr_exceeded[0] or popen.poll() is None:
             _terminate_process(popen, terminate_lock)
         for thread in threads:

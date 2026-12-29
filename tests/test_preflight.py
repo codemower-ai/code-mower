@@ -1733,7 +1733,7 @@ class PreflightTests(unittest.TestCase):
             try:
                 with preflight._install_preflight_signal_handlers():
                     with preflight._ACTIVE_CLEANUP_LOCK:
-                        preflight._ACTIVE_SUBPROCESSES.add((child, preflight.threading.Lock()))
+                        preflight._ACTIVE_SUBPROCESSES.add(child)
                         preflight._ACTIVE_TEMP_DIRS.add(sig_dir.resolve())
                         preflight._ACTIVE_WORKTREES.add((repo.resolve(), wt_dir.resolve()))
                     installed = _sig.getsignal(_sig.SIGTERM)
@@ -1750,15 +1750,20 @@ class PreflightTests(unittest.TestCase):
             scan_root = tmp_path / "scan"
             scan_root.mkdir()
             dead_dir, live_dir = scan_root / "cm-preflight-codex-dead", scan_root / "cm-preflight-claude-live"
-            old_orphan, fresh_orphan = scan_root / "cm-preflight-claude-old", scan_root / "cm-preflight-claude-fresh"
+            old_orphan, fresh_orphan = scan_root / "cm-preflight-antigravity-old", scan_root / "cm-preflight-claude-fresh"
             user_dir, real_target = scan_root / "cm-preflight-notes", tmp_path / "real-target"
             for d in (dead_dir, live_dir, old_orphan, fresh_orphan, user_dir, real_target):
                 d.mkdir()
             (dead_dir / preflight.PREFLIGHT_PID_FILENAME).write_text("99999999\n", encoding="utf-8")
             (live_dir / preflight.PREFLIGHT_PID_FILENAME).write_text(f"{os.getpid()}\n", encoding="utf-8")
+            (old_orphan / "agy-audit-settings.json").write_text("{}\n", encoding="utf-8")
             (user_dir / "important.txt").write_text("keep\n", encoding="utf-8")
             _git(repo, "worktree", "add", "--detach", str(dead_dir / "worktree"), head_sha)
-            # Unrelated missing worktree must NOT be pruned when cleaning stale preflight metadata.
+            # Live relative-path preflight worktree and unrelated missing worktree must NOT be pruned.
+            rel_live_wt = live_dir / "worktree"
+            _git(repo, "worktree", "add", "--detach", str(rel_live_wt), head_sha)
+            rel_admin = Path(_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")) / "worktrees" / "worktree1"
+            (rel_admin / "gitdir").write_text(os.path.relpath(rel_live_wt / ".git", rel_admin) + "\n", encoding="utf-8")
             unrelated_wt = tmp_path / "unrelated-wt"
             _git(repo, "worktree", "add", "--detach", str(unrelated_wt), head_sha)
             preflight.shutil.rmtree(unrelated_wt)
@@ -1771,7 +1776,7 @@ class PreflightTests(unittest.TestCase):
             with mock.patch.object(preflight, "_pid_is_alive", side_effect=lambda p: p == os.getpid()):
                 res = preflight.prune_stale_preflight_worktrees(repo, tmp_dir=scan_root, now=10000.0)
             wt_list = _git(repo, "worktree", "list", "--porcelain")
-            self.assertEqual((res["git_pruned"], dead_dir.exists(), old_orphan.exists(), live_dir.exists(), fresh_orphan.exists(), user_dir.exists(), sym_dir.is_symlink(), (real_target / "keep.txt").is_file(), "cm-preflight-codex-dead" in wt_list, "unrelated-wt" in wt_list), (True, False, False, True, True, True, True, True, False, True))
+            self.assertEqual((res["git_pruned"], dead_dir.exists(), old_orphan.exists(), live_dir.exists(), fresh_orphan.exists(), user_dir.exists(), sym_dir.is_symlink(), (real_target / "keep.txt").is_file(), "cm-preflight-codex-dead" in wt_list, "cm-preflight-claude-live" in wt_list, "unrelated-wt" in wt_list), (True, False, False, True, True, True, True, True, False, True, True))
 
             # Windows PID probing never calls os.kill(pid, 0); out-of-range PID is safely rejected.
             with mock.patch.object(os, "name", "nt"), mock.patch.object(os, "kill", side_effect=AssertionError("must not call os.kill on Windows")):
