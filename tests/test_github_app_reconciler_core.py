@@ -2314,6 +2314,27 @@ class ReconciliationCoreTests(ReconciliationTestCase):
         self.assertEqual(by_pr[2].status, "shadow_observed")
         self.assertEqual(by_pr[2].verdict.state, "failure")
 
+    def test_gate_evaluator_module_exports_identity_parity_with_reconciler(self) -> None:
+        from code_mower.github_app import gate_evaluator, reconciler
+
+        exported = (
+            "AUDIT_STATUS_PREFIX", "DEFAULT_TRUSTED_AUDIT_AUTHORS", "DEFAULT_TRUSTED_AUDIT_APP_SLUGS",
+            "DEFAULT_TRUSTED_AUDIT_CREATORS", "FORBIDDEN_TRUSTED_AUDIT_APP_SLUGS", "FORBIDDEN_TRUSTED_AUDIT_CREATORS",
+            "RECOGNIZED_BUILDER_LANES", "NON_TERMINAL_CHECK_STATUSES", "PASSING_CHECK_CONCLUSIONS",
+            "FAILING_CHECK_CONCLUSIONS", "_OWNER_HOLD_LABELS", "_INTERNAL_HOUSEKEEPING_CHECK_RE",
+            "_INTERNAL_HOUSEKEEPING_WORKFLOW_RE", "_PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE", "_ACTIONS_RUN_URL_RE",
+            "_extract_actions_run_id", "_is_internal_code_mower_check", "_has_external_bot_label",
+            "_resolve_builder_vendor", "_verified_external_bot_pr_author", "_verified_external_bot_commit_author",
+            "_has_recognized_agent_builder_provenance", "_builder_vendors", "_build_canonical_lane_aliases",
+            "_AUDIT_LANE_ALIASES", "_CANONICAL_LANE_SUFFIXES", "_normalize_audit_product_lane",
+            "_normalize_audit_lane", "_merge_lane_state",
+        )
+        for name in exported:
+            self.assertIs(getattr(reconciler, name), getattr(gate_evaluator, name), name)
+        self.assertEqual(gate_evaluator._normalize_audit_lane("codex-audit"), "codex")
+        self.assertEqual(gate_evaluator._merge_lane_state("pass", "blocked"), "blocked")
+        self.assertTrue(gate_evaluator._is_internal_code_mower_check(GATE_STATUS_CONTEXT, is_check_run=False))
+
 
 if __name__ == "__main__":
     unittest.main()
