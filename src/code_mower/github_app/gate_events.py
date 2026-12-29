@@ -91,13 +91,27 @@ def find_forbidden_content_key(value: Any, *, max_depth: int = 16, _path: str = 
 def _is_safe_scalar(val: Any) -> bool:
     return isinstance(val, _SCALAR_TYPES) and (not isinstance(val, str) or not any(p.search(val) for p in _UNSAFE_VALUE_PATTERNS))
 
+_PR_TITLE_EXTRA_UNSAFE_RE = re.compile(
+    r"\b(?:def|class|function)\s+\w+\s*[:(]"
+    r"|\b(?:print|console\.log)\s*\("
+    r"|\bfrom\s+[A-Za-z_][\w.]*\s+import\b"
+    r"|\bBasic\s+[A-Za-z0-9+/=_-]{8,}"
+    r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+    r"|\b(?:pypi|glpat|npm|shpat|whsec|rk_live|pk_live|sq0[a-z]{3})[_-][A-Za-z0-9_-]{8,}"
+    r"|\bssh-(?:rsa|ed25519)\s+[A-Za-z0-9+/=]{16,}",
+    re.IGNORECASE,
+)
+
+def _is_unsafe_pr_title(text: str) -> bool:
+    return any(p.search(text) for p in _UNSAFE_VALUE_PATTERNS) or publication.contains_unsafe_finding_text(text) or _PR_TITLE_EXTRA_UNSAFE_RE.search(text) is not None
+
 def sanitize_pr_title(raw: str | None) -> str | None:
     """Return a single-line, <=200-char, privacy-safe PR title or ``None``."""
     if not isinstance(raw, str): return None  # noqa: E701
     collapsed = " ".join(_CONTROL_OR_LINE_SEP_RE.sub(" ", raw).split())
-    if not collapsed or any(p.search(collapsed) for p in _UNSAFE_VALUE_PATTERNS) or publication.contains_unsafe_finding_text(collapsed): return None  # noqa: E701
+    if not collapsed or _is_unsafe_pr_title(collapsed): return None  # noqa: E701
     truncated = collapsed[:MAX_PR_TITLE_CHARS].strip()
-    return None if (not truncated or any(p.search(truncated) for p in _UNSAFE_VALUE_PATTERNS) or publication.contains_unsafe_finding_text(truncated)) else truncated
+    return None if (not truncated or _is_unsafe_pr_title(truncated)) else truncated
 
 def sanitize_builder_vendor(raw: Any) -> str | None:
     if not isinstance(raw, str): return None  # noqa: E701
@@ -106,7 +120,7 @@ def sanitize_builder_vendor(raw: Any) -> str | None:
 
 def _validate_pr_context_fields(parsed: Mapping[str, Any]) -> None:
     if (title := parsed.get("pr_title")) is not None:
-        if not isinstance(title, str) or not title or len(title) > MAX_PR_TITLE_CHARS or title != title.strip() or _CONTROL_OR_LINE_SEP_RE.search(title) is not None or publication.contains_unsafe_finding_text(title):
+        if not isinstance(title, str) or not title or len(title) > MAX_PR_TITLE_CHARS or title != title.strip() or _CONTROL_OR_LINE_SEP_RE.search(title) is not None or _is_unsafe_pr_title(title):
             raise ValueError("invalid pr_title")
     if (vendor := parsed.get("builder_vendor")) is not None:
         if not isinstance(vendor, str) or _BUILDER_VENDOR_RE.fullmatch(vendor) is None:

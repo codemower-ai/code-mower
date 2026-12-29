@@ -144,16 +144,13 @@ def _probe_lane_health(lanes: Sequence[str], worker_env: Mapping[str, str] | Non
         try:
             lane = normalize_lane(raw_lane)
             if lane == "codex":
-                cmd = str(env.get("CODEX_CLI_PATH") or "codex").strip()
+                cands = (str(env.get("CODEX_CLI_PATH") or "codex").strip(),)
             elif lane == "claude":
-                cmd = str(env.get("CLAUDE_CLI_PATH") or "claude").strip()
+                cands = (str(env.get("CLAUDE_CLI_PATH") or "claude").strip(),)
             else:
-                raw_agy = str(env.get("ANTIGRAVITY_CLI_COMMAND") or "agy").strip()
-                try: tokens = shlex.split(raw_agy)  # noqa: E701
-                except ValueError: tokens = []  # noqa: E701
-                cmd = tokens[0] if tokens else ""
-            is_rel_path = (os.sep in cmd or (os.altsep is not None and os.altsep in cmd)) and not os.path.isabs(cmd)
-            health[lane] = "healthy" if (bool(cmd) and not is_rel_path and shutil.which(cmd, path=search_path) is not None) else "unavailable"
+                cmd = str(env.get("ANTIGRAVITY_CLI_COMMAND") or "agy").strip()
+                cands = ("agy", "antigravity") if cmd == "agy" else (cmd,)
+            health[lane] = "healthy" if any(bool(c) and not ((os.sep in c or (os.altsep is not None and os.altsep in c)) and not os.path.isabs(c)) and shutil.which(c, path=search_path) is not None for c in cands) else "unavailable"
         except Exception:
             if isinstance(raw_lane, str) and raw_lane.strip():
                 health[raw_lane.strip().lower()] = "unknown"
