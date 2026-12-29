@@ -67,6 +67,39 @@ from .fleet_health_checks import (
     _validate_app_slug as _validate_app_slug,
     _validate_cloud_gate_url as _validate_cloud_gate_url,
 )
+from .fleet_legacy_scan import (
+    _ANSIC_ESCAPES as _ANSIC_ESCAPES,
+    _ANSIC_ESC_RE as _ANSIC_ESC_RE,
+    _ARRAY_LHS_RE as _ARRAY_LHS_RE,
+    _DIRECT_AUDIT_MODULES as _DIRECT_AUDIT_MODULES,
+    _DIRECT_AUDIT_SUBCOMMANDS as _DIRECT_AUDIT_SUBCOMMANDS,
+    _HOSTED_BRIDGE_ENV_KEYS as _HOSTED_BRIDGE_ENV_KEYS,
+    _INLINE_STANDALONE_ASSIGN_RE as _INLINE_STANDALONE_ASSIGN_RE,
+    _LEGACY_AUDIT_SCRIPT_NAMES as _LEGACY_AUDIT_SCRIPT_NAMES,
+    _LEGACY_MANAGED_WORKFLOW_NAMES as _LEGACY_MANAGED_WORKFLOW_NAMES,
+    _LEGACY_RUNNER_LABELS as _LEGACY_RUNNER_LABELS,
+    _LEGACY_WORKFLOW_ENV_KEYS as _LEGACY_WORKFLOW_ENV_KEYS,
+    _LEGACY_WORKFLOW_ENV_PREFIXES as _LEGACY_WORKFLOW_ENV_PREFIXES,
+    _LEGACY_WORKFLOW_TITLES as _LEGACY_WORKFLOW_TITLES,
+    _PYTHON_BIN_RE as _PYTHON_BIN_RE,
+    _REDIR_OPS as _REDIR_OPS,
+    _SHELL_ASSIGN_RE as _SHELL_ASSIGN_RE,
+    _SHELL_LEAD_KEYWORDS as _SHELL_LEAD_KEYWORDS,
+    _STANDALONE_ASSIGN_RE as _STANDALONE_ASSIGN_RE,
+    _STDIN_OVERRIDE_OPS as _STDIN_OVERRIDE_OPS,
+    _decode_ansic_body as _decode_ansic_body,
+    _env_has_legacy_cm_key as _env_has_legacy_cm_key,
+    _fd_path_num as _fd_path_num,
+    _is_cm_uses as _is_cm_uses,
+    _is_direct_audit_cli as _is_direct_audit_cli,
+    _is_legacy_cm_workflow_name as _is_legacy_cm_workflow_name,
+    _label_seq_has_cm_runner as _label_seq_has_cm_runner,
+    _parse_fd_num as _parse_fd_num,
+    _runs_on_has_cm_label as _runs_on_has_cm_label,
+    _scan_segment as _scan_segment,
+    _step_is_hosted_bridge as _step_is_hosted_bridge,
+    _tok_basename as _tok_basename,
+)
 from . import fleet_thin_upgrade as _fleet_thin_upgrade
 from .fleet_thin_upgrade import (
     DEFAULT_TIMEOUT as DEFAULT_TIMEOUT,
@@ -290,218 +323,8 @@ def _resolve_target_release(*, target_version: str | None, offline: bool, timeou
         return chosen, chosen_sha, DoctorCheck("fleet.release_target", STATUS_PASS if ok_all else STATUS_WARN, msg, detail={"pypi_version": pypi_ver, "github_version": gh_ver, "target_sha": chosen_sha})
     ver, src = (pypi_ver or gh_ver or __version__), ("pypi" if pypi_ver else ("github_release" if gh_ver else "local_fallback"))
     return ver, (gh_sha if gh_ver else None), DoctorCheck("fleet.release_target", STATUS_WARN, f"resolved v{ver} from {src} (partial lookup)" if (pypi_ver or gh_ver) else f"offline fallback to local CLI v{__version__}", detail={"source": src, "target_version": ver, "target_sha": gh_sha, "pypi_error": pypi_err, "github_error": gh_err})
-_LEGACY_MANAGED_WORKFLOW_NAMES = frozenset({
-    *onboarding_v2.ZERO_WORKFLOW_OBSOLETE_WORKFLOWS,
-    *onboarding_v2.ZERO_WORKFLOW_LOCAL_CLI_AUDIT_WORKFLOWS,
-    "code-mower.yml",
-    "cloud-audit-ubuntu.yml",
-    "dispatch-lanes.yml",
-    "lane-mac-runner.yml",
-    "antigravity-shadow-audit.yml",
-    "antigravity-cli-clear-stale.yml",
-    "devin-clear-stale.yml",
-    "devin-audit-bridge.yml",
-    "cursor-cloud-agent-audit-bridge.yml",
-    "local-llm-audit.yml",
-    "builder-lineage-producer.yml",
-})
-_LEGACY_WORKFLOW_ENV_PREFIXES = (
-    "CODE_MOWER_STANDALONE_",
-    "CODE_MOWER_LOCAL_AUDIT_",
-    "CODE_MOWER_GATE_",
-    "CODE_MOWER_AGENT_PR_",
-    "CODE_MOWER_FIX_ROUND_",
-)
-_LEGACY_WORKFLOW_ENV_KEYS = frozenset({
-    "CODE_MOWER_EMBEDDED_GATE",
-    "CODE_MOWER_PUBLICATION_CONFIG",
-    "CODE_MOWER_AUDIT_STAGE_PATH",
-    "CODE_MOWER_AUTHOR_EXCLUSION_JSON",
-    "CODE_MOWER_BUILDER_LANES_JSON",
-    "CODE_MOWER_MAX_WIP",
-    "CODE_MOWER_READY_LABEL",
-    "CODE_MOWER_OWNER_LABELS_JSON",
-    "CODE_MOWER_TRUSTED_AUTHORS_JSON",
-    "CODE_MOWER_TRUSTED_AUTHORS_JSON_OVERRIDE",
-})
-_LEGACY_WORKFLOW_TITLES = frozenset({
-    "code mower gate",
-    "code mower local cli audits",
-    "code mower local audit publication",
-    "code mower local audit request",
-    "code mower agent pr labeler",
-    "code mower fix-round dispatch",
-    "code mower claude clear stale audits",
-    "code mower codex clear stale audits",
-    "code mower clear stale audits",
-    "claude audit labeler",
-    "codex audit labeler",
-    "code mower cloud audits (ubuntu)",
-    "code mower audit label cleanup",
-    "code mower gate health",
-    "code mower pr ops",
-    "code mower weekly status",
-    "code mower owner notify",
-    "antigravity shadow audit",
-    "dispatch lanes",
-    "mac lane runner",
-    "staged lineage attribution",
-    "devin audit bridge",
-    "cursor cloud agent audit bridge",
-})
-_HOSTED_BRIDGE_ENV_KEYS = frozenset({"PR_NUMBER", "EXPECTED_HEAD_SHA", "NEEDS_LABEL"})
-_LEGACY_RUNNER_LABELS = frozenset({"code-mower-audit", "code-mower-lane"})
-_DIRECT_AUDIT_SUBCOMMANDS = frozenset({"codex-audit", "claude-audit", "antigravity-cli", "gemini-cli", "devin-cli-audit", "coderabbit-cli", "grok-build", "hermes-cli", "muse-cli", "gate-health"})
-_DIRECT_AUDIT_MODULES = frozenset({"codex_audit_pr", "claude_audit_pr", "antigravity_cli_audit_pr", "gemini_cli_audit_pr", "devin_cli_audit_pr", "coderabbit_cli_audit_pr", "grok_build_audit_pr", "hermes_cli_audit_pr", "muse_cli_audit_pr", "local_llm_audit_pr", "gate_health"})
-_LEGACY_AUDIT_SCRIPT_NAMES = frozenset({f"run_{m}.sh" for m in _DIRECT_AUDIT_MODULES} | {f"{m}.py" for m in _DIRECT_AUDIT_MODULES} | {"run_antigravity_audit_pr.sh", "run_code_mower_gate.sh", "antigravity_shadow_helper.py"})
-_SHELL_LEAD_KEYWORDS = frozenset({"!", "{", "if", "then", "elif", "else", "do", "while", "until", "time", "exec", "command", "nohup"})
-_SHELL_ASSIGN_RE, _STANDALONE_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*="), re.compile(r"^CODE_MOWER_STANDALONE_[A-Z0-9_]*=")
-_ARRAY_LHS_RE = re.compile(r"(?:^|[ \t])[A-Za-z_][A-Za-z0-9_]*\+?=\Z")
-_ANSIC_ESCAPES = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
-_ANSIC_ESC_RE = re.compile(r"""\\(?:([abefnrtv\\'"?E])|x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8})|([0-7]{1,3})|c(.))""", re.DOTALL)
-_STDIN_OVERRIDE_OPS = frozenset({"<", "<<", "<<-", "<&", "<>"})
-_REDIR_OPS = ("<<<", "<<-", "&>>", "<<", "<>", "<&", "&>", ">>", ">&", "<", ">")
-_PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?\Z")
-_INLINE_STANDALONE_ASSIGN_RE = re.compile(r"(?m)(?:^|[;&|])[ \t]*(?:(?:export|env)[ \t]+)?(?:[A-Za-z_][A-Za-z0-9_]*=[^\s;&|]+[ \t]+)*CODE_MOWER_STANDALONE_[A-Z0-9_]*=")
 _POLICY_YAML_ERR_MAP = (("anchors and aliases", "YAML anchors/aliases are not allowed"), ("explicit yaml tag", "explicit YAML tags are not allowed"), ("duplicate yaml key", "duplicate YAML mapping key"), ("mapping key must be a scalar", "YAML mapping keys must be strings"), ("exceeds maximum allowed size", "exceeds maximum allowed size"))
 _POLICY_SCHEMA_ERR_MAP = (("exceeds maximum allowed size", "exceeds maximum allowed size"), ("top-level document must be a mapping", "top-level document must be a mapping"), ("unknown policy spec key", "unknown policy spec key(s)"), ("unknown blocking key", "unknown blocking key(s)"), ("unknown budgets key", "unknown budgets key(s)"), ("unknown auto_approve key", "unknown auto_approve key(s)"), ("version must be", f"version must be {policy_spec.POLICY_SPEC_VERSION}"), ("blocking.severities", "invalid blocking.severities"), ("blocking.p2_round_limit", "invalid blocking.p2_round_limit"), ("blocking must be", "blocking must be a mapping"), ("lanes", "invalid lanes configuration"), ("gate_publisher", "invalid gate_publisher (expected cloud_app or github_actions)"), ("auto_approve", "invalid auto_approve configuration"), ("protected_paths", "invalid protected_paths"), ("budgets.max_diff_bytes", "invalid budgets.max_diff_bytes"), ("budgets.max_pr_lines", "invalid budgets.max_pr_lines"), ("budgets.max_budget_usd", "invalid budgets.max_budget_usd"), ("budgets", "invalid budgets configuration"), ("preset", "invalid preset (expected solo, team, or regulated)"))
-
-
-def _is_cm_uses(raw: Any) -> bool:
-    return isinstance(raw, str) and raw.strip().lower().startswith(("codemower-ai/code-mower/.github/workflows/", "codemower-ai/code-mower@"))
-
-
-def _env_has_legacy_cm_key(env_map: Any) -> bool:
-    return isinstance(env_map, Mapping) and any(
-        isinstance(k, str) and ((norm := k.strip().upper()).startswith(_LEGACY_WORKFLOW_ENV_PREFIXES) or norm in _LEGACY_WORKFLOW_ENV_KEYS)
-        for k in env_map
-    )
-
-
-def _label_seq_has_cm_runner(raw: Any) -> bool:
-    if isinstance(raw, str):
-        return raw.strip().lower() in _LEGACY_RUNNER_LABELS
-    if isinstance(raw, list):
-        return any(isinstance(v, str) and v.strip().lower() in _LEGACY_RUNNER_LABELS for v in raw)
-    return False
-
-
-def _runs_on_has_cm_label(raw: Any) -> bool:
-    if isinstance(raw, Mapping):
-        return _label_seq_has_cm_runner(raw.get("labels")) or _label_seq_has_cm_runner(raw.get("group"))
-    return _label_seq_has_cm_runner(raw)
-
-
-def _step_is_hosted_bridge(step: Mapping[str, Any]) -> bool:
-    if not (isinstance(sn := step.get("name"), str) and (low := " ".join(sn.split()).lower()).startswith("requeue ") and low.endswith(" hosted review")):
-        return False
-    env_map = step.get("env")
-    return isinstance(env_map, Mapping) and _HOSTED_BRIDGE_ENV_KEYS.issubset({k.strip().upper() for k in env_map if isinstance(k, str)})
-
-
-def _tok_basename(tok: str) -> str:
-    return tok.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
-
-
-def _is_direct_audit_cli(args: Sequence[str]) -> bool:
-    if not args:
-        return False
-    sub = args[0].lower()
-    return (len(args) >= 2 and args[1].lower() == "audit") if sub == "local-llm" else (sub in _DIRECT_AUDIT_SUBCOMMANDS)
-
-
-def _decode_ansic_body(body: str) -> str:
-    def _rep(m: re.Match[str]) -> str:
-        if (s := m.group(1)) is not None:
-            return _ANSIC_ESCAPES[s]
-        if (o := m.group(5)) is not None:
-            return chr(int(o, 8) & 0xFF)
-        if (c := m.group(6)) is not None:
-            return "\x7f" if c == "?" else chr(ord(c) & 0x1F)
-        val = int(m.group(2) or m.group(3) or m.group(4), 16)
-        return chr(val) if (val <= 0x10FFFF and not (0xD800 <= val <= 0xDFFF)) else m.group(0)
-    return _ANSIC_ESC_RE.sub(_rep, body).split("\x00", 1)[0]
-
-
-def _scan_segment(seg: str) -> list[tuple[str, str, int]]:
-    tokens: list[tuple[str, str, int]] = []
-    i, n = 0, len(seg)
-    while i < n:
-        while i < n and seg[i].isspace():
-            i += 1
-        if i >= n:
-            break
-        start = i
-        if seg[i] in "<>" or (seg[i] == "&" and i + 1 < n and seg[i + 1] == ">"):
-            op = next(o for o in _REDIR_OPS if seg.startswith(o, i))
-            tokens.append((op, "op", start))
-            i += len(op)
-            continue
-        buf: list[str] = []
-        quoted = False
-        while i < n and not seg[i].isspace():
-            ch = seg[i]
-            if ch in "<>" or (ch == "&" and i + 1 < n and seg[i + 1] == ">"):
-                break
-            if ch == "\\":
-                if i + 1 >= n:
-                    raise ValueError("trailing escape")
-                quoted = True
-                buf.append(seg[i + 1])
-                i += 2
-            elif ch == "$" and i + 1 < n and seg[i + 1] == "'":
-                quoted, j = True, i + 2
-                while j < n and seg[j] != "'":
-                    j += 2 if (seg[j] == "\\" and j + 1 < n) else 1
-                if j >= n:
-                    raise ValueError("unclosed ANSI-C quote")
-                buf.append(_decode_ansic_body(seg[i + 2 : j]))
-                i = j + 1
-            elif ch == "'":
-                quoted = True
-                end = seg.find("'", i + 1)
-                if end < 0:
-                    raise ValueError("unclosed single quote")
-                buf.append(seg[i + 1 : end])
-                i = end + 1
-            elif ch == '"':
-                quoted = True
-                i += 1
-                while i < n and seg[i] != '"':
-                    if seg[i] == "\\" and i + 1 < n:
-                        nxt = seg[i + 1]
-                        buf.append(nxt if nxt in {'"', "\\", "$", "`", "\n"} else "\\" + nxt)
-                        i += 2
-                    else:
-                        buf.append(seg[i])
-                        i += 1
-                if i >= n:
-                    raise ValueError("unclosed double quote")
-                i += 1
-            else:
-                buf.append(ch)
-                i += 1
-        word = "".join(buf)
-        kind = "fd" if (not quoted and word.isascii() and word.isdigit() and i < n and seg[i] in "<>") else "word"
-        tokens.append((word, kind, start))
-    return tokens
-
-
-def _parse_fd_num(tok: str | None) -> int | None:
-    if tok and tok.isascii() and tok.isdigit() and len(tok) <= 9:
-        return int(tok)
-    return None
-
-
-def _fd_path_num(target: str | None) -> int | None:
-    if not target:
-        return None
-    if (std := {"/dev/stdin": 0, "/dev/stdout": 1, "/dev/stderr": 2}.get(target)) is not None:
-        return std
-    for prefix in ("/dev/fd/", "/proc/self/fd/"):
-        if target.startswith(prefix):
-            return _parse_fd_num(target[len(prefix) :])
-    return None
 
 
 def _strip_redirections_and_fds(scanned: Sequence[tuple[str, str, int]]) -> tuple[list[str], dict[int, tuple[str, Any]]]:
@@ -1007,14 +830,6 @@ def _sanitize_policy_error(exc: BaseException) -> str:
     if isinstance(exc, yaml.YAMLError) or msg.startswith(f"{policy_spec.POLICY_SPEC_PATH}:"):
         return next((safe for needle, safe in _POLICY_YAML_ERR_MAP if needle in low), "YAML parse error")
     return next((safe for needle, safe in _POLICY_SCHEMA_ERR_MAP if needle in low), "schema validation failed")
-
-
-def _is_legacy_cm_workflow_name(path: str) -> bool:
-    name = Path(path).name.lower()
-    if not name.endswith((".yml", ".yaml")):
-        return False
-    canonical = f"{name[:-5] if name.endswith('.yaml') else name[:-4]}.yml"
-    return canonical in _LEGACY_MANAGED_WORKFLOW_NAMES
 
 
 def _fetch_policy_spec(gh_api: GhApiFn, repo: str, *, timeout: float, default_branch: str | None = None, ref: str | None = None, base_tree: str | None = None, tree_cache: dict[str, Mapping[str, Mapping[str, Any]]] | None = None) -> tuple[policy_spec.PolicySpec | None, str | None, bool, str | None]:

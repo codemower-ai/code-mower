@@ -1944,6 +1944,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/fleet_legacy_scan.py",
+      "target": "src/code_mower/fleet_legacy_scan.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/fleet_thin_upgrade.py",
       "target": "src/code_mower/fleet_thin_upgrade.py"
     },
