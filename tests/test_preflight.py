@@ -1730,6 +1730,7 @@ class PreflightTests(unittest.TestCase):
             prev_handler = lambda signum, _frame: prev_called.append(signum)  # noqa: E731
             orig_sigterm = _sig.getsignal(_sig.SIGTERM)
             _sig.signal(_sig.SIGTERM, prev_handler)
+            child_killed_by_signal = False
             try:
                 with preflight._install_preflight_signal_handlers():
                     with preflight._ACTIVE_CLEANUP_LOCK:
@@ -1739,13 +1740,14 @@ class PreflightTests(unittest.TestCase):
                     installed = _sig.getsignal(_sig.SIGTERM)
                     self.assertIsNot(installed, prev_handler)
                     installed(_sig.SIGTERM, None)
+                    child_killed_by_signal = child.poll() is not None
                 self.assertIs(_sig.getsignal(_sig.SIGTERM), prev_handler)
             finally:
                 _sig.signal(_sig.SIGTERM, orig_sigterm)
                 if child.poll() is None:
                     child.kill()
                     child.wait(timeout=2)
-            self.assertEqual((prev_called, child.poll() is not None, sig_dir.exists(), "cm-preflight-codex-sig" in _git(repo, "worktree", "list", "--porcelain")), ([_sig.SIGTERM], True, False, False))
+            self.assertEqual((prev_called, child_killed_by_signal, sig_dir.exists(), "cm-preflight-codex-sig" in _git(repo, "worktree", "list", "--porcelain")), ([_sig.SIGTERM], True, False, False))
 
             scan_root = tmp_path / "scan"
             scan_root.mkdir()
@@ -1783,12 +1785,13 @@ class PreflightTests(unittest.TestCase):
                 self.assertTrue(preflight._pid_is_alive(12345))
             self.assertFalse(preflight._pid_is_alive(10**20))
 
-            other_uid_dir = scan_root / "cm-preflight-codex-other-uid"
-            other_uid_dir.mkdir()
-            os.utime(other_uid_dir, (1000.0, 1000.0))
-            with mock.patch.object(os, "getuid", return_value=os.getuid() + 1):
-                res_uid = preflight.prune_stale_preflight_worktrees(repo, tmp_dir=scan_root, now=10000.0)
-            self.assertEqual((res_uid["removed_dirs"], res_uid["git_pruned"], other_uid_dir.exists()), ([], False, True))
+            if hasattr(os, "getuid"):
+                other_uid_dir = scan_root / "cm-preflight-codex-other-uid"
+                other_uid_dir.mkdir()
+                os.utime(other_uid_dir, (1000.0, 1000.0))
+                with mock.patch.object(os, "getuid", return_value=os.getuid() + 1):
+                    res_uid = preflight.prune_stale_preflight_worktrees(repo, tmp_dir=scan_root, now=10000.0)
+                self.assertEqual((res_uid["removed_dirs"], res_uid["git_pruned"], other_uid_dir.exists()), ([], False, True))
 
 
 if __name__ == "__main__":

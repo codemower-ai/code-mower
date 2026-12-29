@@ -101,18 +101,18 @@ def _cleanup_registered_preflight_resources() -> None:
     for popen in procs:
         with suppress(OSError, subprocess.SubprocessError):
             _terminate_process(popen, None)
-    repos_to_prune: set[Path] = set()
+    repos_to_prune: set[tuple[Path, Path]] = set()
     for repo_root, wt_path in worktrees:
-        repos_to_prune.add(repo_root)
+        repos_to_prune.add((repo_root, wt_path.parent.parent))
         with suppress(OSError, subprocess.SubprocessError):
             subprocess.run(["git", "-C", str(repo_root), "worktree", "remove", "--force", str(wt_path)], stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=15)
     for tmp_dir in temp_dirs:
         with suppress(OSError):
             if not tmp_dir.is_symlink() and tmp_dir.is_dir():
                 shutil.rmtree(tmp_dir, ignore_errors=True)
-    for repo_root in repos_to_prune:
+    for repo_root, wt_root in repos_to_prune:
         with suppress(PreflightError, OSError, subprocess.SubprocessError):
-            _prune_preflight_git_worktrees(repo_root)
+            _prune_preflight_git_worktrees(repo_root, tmp_dir=wt_root)
 
 
 @contextmanager
@@ -210,8 +210,8 @@ def _is_preflight_legacy_dir(entry_path: Path) -> bool:
         return False
 
 
-def _prune_preflight_git_worktrees(repo_root: Path) -> bool:
-    """Prune stale ``cm-preflight-*`` git worktree admin dirs without touching unrelated worktrees."""
+def _prune_preflight_git_worktrees(repo_root: Path, *, tmp_dir: Path | None = None) -> bool:
+    """Prune stale ``cm-preflight-*`` git worktree admin dirs under ``tmp_dir`` without touching unrelated worktrees."""
     try:
         common_proc = _run_git(repo_root, ("rev-parse", "--path-format=absolute", "--git-common-dir"))
     except PreflightError:
@@ -221,6 +221,7 @@ def _prune_preflight_git_worktrees(repo_root: Path) -> bool:
     wt_admin = Path(common_proc.stdout.strip()) / "worktrees"
     if wt_admin.is_symlink() or not wt_admin.is_dir():
         return False
+    allowed_base = (Path(tempfile.gettempdir()) if tmp_dir is None else Path(tmp_dir)).resolve()
     pruned = False
     with suppress(OSError), os.scandir(wt_admin) as entries:
         for entry in entries:
@@ -238,10 +239,18 @@ def _prune_preflight_git_worktrees(repo_root: Path) -> bool:
                 if not raw_gd:
                     continue
                 gd_path = Path(raw_gd)
-                wt_path = (gd_path if gd_path.is_absolute() else Path(os.path.normpath(admin_dir / gd_path))).parent
+                resolved_gd = gd_path if gd_path.is_absolute() else Path(os.path.normpath(admin_dir / gd_path))
+                wt_path = resolved_gd.parent
+                wt_base = Path(os.path.realpath(wt_path.parent.parent))
             except (OSError, UnicodeDecodeError):
                 continue
-            if any(part.startswith(_PREFLIGHT_TMP_PREFIXES) for part in wt_path.parts) and not wt_path.exists():
+            if (
+                resolved_gd.name == ".git"
+                and wt_path.name == "worktree"
+                and wt_path.parent.name.startswith(_PREFLIGHT_TMP_PREFIXES)
+                and wt_base == allowed_base
+                and not wt_path.exists()
+            ):
                 shutil.rmtree(admin_dir, ignore_errors=True)
                 pruned = pruned or not admin_dir.exists()
     return pruned
@@ -286,7 +295,7 @@ def prune_stale_preflight_worktrees(
             shutil.rmtree(entry_path, ignore_errors=True)
             if not entry_path.exists():
                 removed_dirs.append(str(entry_path))
-    return {"removed_dirs": removed_dirs, "git_pruned": _prune_preflight_git_worktrees(repo_root)}
+    return {"removed_dirs": removed_dirs, "git_pruned": _prune_preflight_git_worktrees(repo_root, tmp_dir=scan_dir)}
 
 
 def _canonical_token(raw: str) -> str:
