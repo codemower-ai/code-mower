@@ -70,20 +70,17 @@ _GROK_CURSOR_BUILDER_ALIASES = frozenset({
 })
 EXTERNAL_BOT_LANE = "external-bot"
 EXTERNAL_BOT_AUTHORS: dict[str, str] = {
-    "dependabot[bot]": "dependabot[bot]",
-    "app/dependabot": "dependabot[bot]",
-    "dependabot": "dependabot[bot]",
-    "renovate[bot]": "renovate[bot]",
-    "app/renovate": "renovate[bot]",
-    "renovate": "renovate[bot]",
+    alias: canonical
+    for canonical, aliases in (
+        ("dependabot[bot]", ("dependabot[bot]", "app/dependabot", "dependabot")),
+        ("renovate[bot]", ("renovate[bot]", "app/renovate", "renovate")),
+    ) for alias in aliases
 }
 
 
 def normalize_external_bot_author(value: object) -> str | None:
     """Return canonical login for an allowlisted external non-LLM bot, or None."""
-    if not isinstance(value, str):
-        return None
-    return EXTERNAL_BOT_AUTHORS.get(value.strip().lower())
+    return EXTERNAL_BOT_AUTHORS.get(value.strip().lower()) if isinstance(value, str) else None
 
 
 def _canonical_lane(lane: str) -> str:
@@ -663,21 +660,13 @@ def _commit_authors(value: object) -> tuple[str | None, ...] | None:
     return tuple(authors)
 
 
-def is_verified_external_bot_pr(
-    author: object,
-    *,
-    commit_messages: Iterable[str] = (),
-    commit_authors: Iterable[str | None] | None = None,
-) -> bool:
+def is_verified_external_bot_pr(author: object, *, commit_messages: Iterable[str] = (),
+                                commit_authors: Iterable[str | None] | None = None) -> bool:
     """Fail-closed check: PR author and every commit match one allowlisted non-LLM bot with no builder trailers."""
-    pr_bot = normalize_external_bot_author(author)
-    messages = _commit_messages(commit_messages)
-    authors = _commit_authors(commit_authors)
-    if pr_bot is None or not authors or len(messages) != len(authors):
+    pr_bot, messages, authors = normalize_external_bot_author(author), _commit_messages(commit_messages), _commit_authors(commit_authors)
+    if pr_bot is None or not authors or len(messages) != len(authors) or any(extract_commit_builder_trailers(m) for m in messages):
         return False
-    if any(extract_commit_builder_trailers(msg) for msg in messages):
-        return False
-    return all(normalize_external_bot_author(commit_author) == pr_bot for commit_author in authors)
+    return all(normalize_external_bot_author(ca) == pr_bot for ca in authors)
 
 
 def commit_builder_lanes(commit_messages: Iterable[str], *, trailer_map: Mapping[str, str] | None = None) -> frozenset[str]:
@@ -701,12 +690,8 @@ def _signals(identity: Identity, author: object, labels: object, branch: object,
     if not isinstance(identity, Identity):
         raise ContractError("resolution requires Identity")
     # Empty author explicitly means no known author; malformed types still fail.
-    if author == "":
-        account = None
-    elif (ext_bot := normalize_external_bot_author(author)) is not None:
-        account = ext_bot
-    else:
-        account = _account(author)
+    ext_bot = normalize_external_bot_author(author)
+    account = None if author == "" else (ext_bot if ext_bot is not None and isinstance(author, str) and "/" in author else _account(author))
     if not isinstance(labels, (list, tuple, set, frozenset)):
         raise ContractError("labels must be an explicit collection")
     label_keys = tuple(_text(label, "label") for label in labels)
@@ -730,16 +715,20 @@ def _signals(identity: Identity, author: object, labels: object, branch: object,
     lanes = {label_map[label] for label in label_keys if label in label_map}
     if account in author_map:
         lanes.add(author_map[account])
+    elif ext_bot is not None and ext_bot in author_map:
+        lanes.add(author_map[ext_bot])
     lanes.update(commit_builder_lanes(messages, trailer_map=trailer_map))
     prefixes = [(prefix, lane) for prefix, lane in prefix_map.items()
                 if branch.lower().startswith(prefix)] if identity.require_verified_lineage else []
     branch_lane = max(prefixes, key=lambda item: len(item[0]))[1] if prefixes else None
-    if (
-        not lanes
-        and branch_lane is None
-        and not any(lbl.startswith("builder:") and lbl != f"builder:{EXTERNAL_BOT_LANE}" for lbl in label_keys)
-        and is_verified_external_bot_pr(author, commit_messages=messages, commit_authors=authors)
-    ):
+    # Never allow static config labels/authors/prefixes to grant external-bot without commit verification.
+    lanes.discard(EXTERNAL_BOT_LANE)
+    branch_lane = None if branch_lane == EXTERNAL_BOT_LANE else branch_lane
+    has_other_builder_label = any(
+        lbl.startswith("builder:") and lbl.split(":", 1)[1].strip().replace("_", "-") != EXTERNAL_BOT_LANE
+        for lbl in label_keys
+    )
+    if not lanes and branch_lane is None and not has_other_builder_label and is_verified_external_bot_pr(author, commit_messages=messages, commit_authors=authors):
         lanes.add(EXTERNAL_BOT_LANE)
     return lanes, branch_lane
 

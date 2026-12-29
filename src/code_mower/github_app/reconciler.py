@@ -277,12 +277,39 @@ RECOGNIZED_BUILDER_LANES: frozenset[str] = frozenset(
 _NON_AGENT_BUILDER_LANES: frozenset[str] = frozenset({"human", "external-bot"})
 
 
-def _commit_author_login(row: Mapping[str, Any]) -> str | None:
-    """Extract the GitHub-verified commit author login (never untrusted git metadata)."""
-    author_obj = row.get("author")
-    if isinstance(author_obj, Mapping) and isinstance(login := author_obj.get("login"), str) and login.strip():
-        return login.strip()
-    return None
+def _has_external_bot_label(labels: Sequence[str] | set[str]) -> bool:
+    return any(lbl.lower().startswith("builder:") and _normalize_audit_lane(lbl.split(":", 1)[1].strip()) == pr_ops_parity.lineage_core.EXTERNAL_BOT_LANE for lbl in labels)
+
+
+def _verified_external_bot_pr_author(pr_payload: Mapping[str, Any]) -> str | None:
+    """Return canonical external-bot login only for allowlisted Bot PR authors."""
+    user_obj = pr_payload.get("user")
+    if not isinstance(user_obj, Mapping):
+        return None
+    bot_login = pr_ops_parity.lineage_core.normalize_external_bot_author(user_obj.get("login"))
+    user_type = user_obj.get("type")
+    return bot_login if (bot_login is not None and (user_type is None or str(user_type).strip() == "Bot")) else None
+
+
+def _verified_external_bot_commit_author(row: Mapping[str, Any]) -> str | None:
+    """Return canonical external-bot login ONLY for GitHub-signature-verified bot commits."""
+    author_obj, committer_obj, commit_obj = row.get("author"), row.get("committer"), row.get("commit")
+    if not (isinstance(author_obj, Mapping) and isinstance(committer_obj, Mapping) and isinstance(commit_obj, Mapping)):
+        return None
+    bot_login = pr_ops_parity.lineage_core.normalize_external_bot_author(author_obj.get("login"))
+    author_type = author_obj.get("type")
+    if bot_login is None or (author_type is not None and str(author_type).strip() != "Bot"):
+        return None
+    committer_login = str(committer_obj.get("login") or "").strip().lower()
+    verification = commit_obj.get("verification")
+    if (
+        (committer_login != "web-flow" and pr_ops_parity.lineage_core.normalize_external_bot_author(committer_login) != bot_login)
+        or not isinstance(verification, Mapping)
+        or verification.get("verified") is not True
+        or str(verification.get("reason") or "").strip().lower() != "valid"
+    ):
+        return None
+    return bot_login
 
 
 def _build_canonical_lane_aliases() -> dict[str, str]:
@@ -1276,11 +1303,22 @@ def _evaluate_metadata_gate_core(
         else:
             unknown_builder_labels.append(label)
 
-    if not parsed_builder_lanes or unknown_builder_labels:
+    if not parsed_builder_lanes or unknown_builder_labels or (
+        pr_ops_parity.lineage_core.EXTERNAL_BOT_LANE in parsed_builder_lanes
+        and (
+            not snapshot.external_bot_verified
+            or pr_ops_parity.lineage_core.normalize_external_bot_author(snapshot.author) is None
+            or len(parsed_builder_lanes) != 1
+        )
+    ):
         detail = (
             f"unrecognized builder label(s): {', '.join(sorted(unknown_builder_labels)[:3])}"
             if unknown_builder_labels
-            else "missing recognized builder:<lane> label"
+            else (
+                "unverified or mixed builder:external-bot provenance"
+                if pr_ops_parity.lineage_core.EXTERNAL_BOT_LANE in parsed_builder_lanes
+                else "missing recognized builder:<lane> label"
+            )
         )
         return GateVerdict(
             repo=snapshot.repo,
@@ -1490,6 +1528,8 @@ LOGGER = logging.getLogger(__name__)
 
 def _compute_p2_cap_context(snapshot: PullRequestSnapshot, *, label_set: set[str], blocked_head_lanes: Sequence[str], pub_blocked_lanes: frozenset[str], exact_head_verdicts: Mapping[str, str], p2_entries: Sequence[policy_parity.P2RoundEntry], require_changed_files: bool, protected_paths: Sequence[str], has_test_integrity_approval: bool, trusted_audit_creators: Sequence[str] | frozenset[str]) -> tuple[p2_cap.P2CapEvaluation, tuple[str, ...], tuple[str, ...], tuple[str, ...]] | GateVerdict | None:
     if snapshot.repo_policy is None or (req_info := policy_parity.required_p2_lanes(label_set, blocked_head_lanes=blocked_head_lanes, norm_builder=_normalize_audit_lane, norm_product=_normalize_audit_product_lane, recognized_builders=RECOGNIZED_BUILDER_LANES)) is None:
+        return None
+    if _has_external_bot_label(label_set) and not snapshot.external_bot_verified:
         return None
     req_p2, b_lanes = req_info
     if any(exact_head_verdicts.get(ln) != "pass" and ln not in pub_blocked_lanes for ln in req_p2):
@@ -3123,6 +3163,22 @@ class Reconciler:
         else:
             p2_round_diffs, p2_round_ci_passed = policy_parity.collect_p2_history_evidence(self._client, slug, repo_id=repo_id, pr_number=pr_number, head_sha=head_sha, default_branch=default_branch, base_branch=base_branch, repo_private=repo_private, labels=labels, comments=comments, publication_runs=publication_runs, repo_policy=repo_policy, parse_binding=_parse_publication_comment_binding, is_internal_check=_is_internal_code_mower_check, housekeeping_re=_INTERNAL_HOUSEKEEPING_CHECK_RE, passing_conclusions=PASSING_CHECK_CONCLUSIONS, norm_builder=_normalize_audit_lane, norm_product=_normalize_audit_product_lane, recognized_builders=RECOGNIZED_BUILDER_LANES, verify_hk=_verify_hist_hk, base_touched_paths=base_touched, diff_provider=self._p2_diff_provider, latest_base_change_at=latest_base_change_at)
 
+        external_bot_verified = False
+        if _has_external_bot_label(labels) and _verified_external_bot_pr_author(pr_payload) is not None and self._client.profile.allows_pr_ops and type(exp_c := pr_payload.get("commits")) is int and exp_c >= 1:
+            try:
+                ext_commits = self._client.list_pull_commits(slug, pr_number)
+                ext_shas = [s for row in ext_commits if isinstance(row, Mapping) and policy_parity._FULL_SHA_RE.fullmatch(s := str(row.get("sha") or "").strip().lower())]
+                if len(ext_commits) == exp_c and len(ext_shas) == exp_c and len(set(ext_shas)) == exp_c and ext_shas[-1] == head_sha.lower() and all(isinstance(row, Mapping) and isinstance(row.get("commit"), Mapping) and isinstance(row["commit"].get("message"), str) for row in ext_commits):
+                    external_bot_verified = pr_ops_parity.lineage_core.is_verified_external_bot_pr(
+                        pr_author,
+                        commit_messages=tuple(row["commit"]["message"] for row in ext_commits),
+                        commit_authors=tuple(_verified_external_bot_commit_author(row) for row in ext_commits),
+                    )
+            except _FATAL_AUTH_ERRORS:
+                raise
+            except (GitHubAPIError, GitHubAppAuthError, PermissionProfileError, ValueError, pr_ops_parity.lineage_core.ContractError):
+                external_bot_verified = False
+
         additions = _as_non_negative_int(pr_payload.get("additions"))
         deletions = _as_non_negative_int(pr_payload.get("deletions"))
         return PullRequestSnapshot(
@@ -3159,6 +3215,7 @@ class Reconciler:
             pr_changed_files=declared_changed_files,
             repo_policy=repo_policy, decision_authorities=eff_auth, decision_authorities_override=self._decision_authorities_override, owner_logins=eff_owners, owner_changes_requested=owner_changes_requested,
             base_sha=base_sha, latest_base_change_at=latest_base_change_at, app_bot_login=getattr(self._client, "status_creator_login", None) or "", p2_round_diffs=p2_round_diffs, p2_round_ci_passed=p2_round_ci_passed, p2_historical_check_runs=p2_historical_check_runs,
+            external_bot_verified=external_bot_verified,
         )
 
     def _fetch_cached_workflow_run(self, slug: str, rid: int, pub_runs: Mapping[int, Mapping[str, Any]]) -> Mapping[str, Any] | None:
@@ -3271,7 +3328,8 @@ class Reconciler:
                         or any(not isinstance(row, Mapping) or not isinstance(row.get("commit"), Mapping) or not isinstance(row["commit"].get("message"), str) for row in commits)):
                     return tuple(labels), None
                 messages = tuple(row["commit"]["message"] for row in commits)
-                commit_authors = tuple(_commit_author_login(row) for row in commits)
+                pr_bot_ok = _verified_external_bot_pr_author(pr) is not None
+                commit_authors = tuple(_verified_external_bot_commit_author(row) if pr_bot_ok else None for row in commits)
             owners = policy_parity.merge_decision_authorities(policy.owner_logins if policy else (), snapshot.owner_logins)
             plan_kw = dict(
                 repo=slug, pr_number=number, cfg=cfg, head_sha=sha, head_ref=snapshot.head_ref, base_ref=snapshot.base_ref,
@@ -3771,7 +3829,7 @@ class Reconciler:
                         pr_ops_parity.lineage_core.Authorities(policy_parity.effective_decision_authorities(snapshot, owners=policy_parity.merge_decision_authorities(policy.owner_logins, snapshot.owner_logins))),
                         pr_ops_parity.lineage_core.History(list(snapshot.comments)), author=snapshot.author, labels=tuple(eff_labels),
                         commit_messages=tuple(row["commit"]["message"] for row in commits),
-                        commit_authors=tuple(_commit_author_login(row) for row in commits),
+                        commit_authors=tuple(_verified_external_bot_commit_author(row) if _verified_external_bot_pr_author(confirmed_pr) is not None else None for row in commits),
                     )
                 except _FATAL_AUTH_ERRORS:
                     raise

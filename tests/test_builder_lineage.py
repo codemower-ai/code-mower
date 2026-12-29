@@ -272,6 +272,22 @@ class ExternalBotProvenanceTests(unittest.TestCase):
                 commit_authors=("dependabot[bot]",),
             )
 
+        # Static config labels/authors cannot grant external-bot without verified commits,
+        # and existing bare-login author_map entries (e.g. dependabot -> custom_lane) stay intact.
+        static_ext_id = Identity({
+            "enabled": True, "labels": {"builder:external-bot": "external-bot"},
+            "authors": {"dependabot[bot]": "external-bot"},
+        })
+        self.assertEqual(
+            resolve(chain, static_ext_id, "dependabot[bot]", ["builder:external-bot"], commit_messages=("x",), commit_authors=("octocat",)).current_writer,
+            None,
+        )
+        bare_author_id = Identity({"enabled": True, "authors": {"dependabot": "codex"}})
+        self.assertEqual(
+            resolve(chain, bare_author_id, "dependabot", (), commit_messages=("x",), commit_authors=("dependabot[bot]",)).current_writer,
+            "codex",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

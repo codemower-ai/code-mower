@@ -191,7 +191,10 @@ def maybe_auto_merge_pr(
         if not raw_b or len(raw_tokens) != 1:
             return None
         tok = next(iter(raw_tokens))
-        return tok if (rec_mod._SAFE_BUILDER_TOKEN_RE.fullmatch(tok) and rec_mod._normalize_audit_lane(tok) in rec_mod.RECOGNIZED_BUILDER_LANES) else None
+        norm = rec_mod._normalize_audit_lane(tok)
+        if norm == rec_mod.pr_ops_parity.lineage_core.EXTERNAL_BOT_LANE and not snapshot.external_bot_verified:
+            return None
+        return tok if (rec_mod._SAFE_BUILDER_TOKEN_RE.fullmatch(tok) and norm in rec_mod.RECOGNIZED_BUILDER_LANES) else None
     builder_token = _resolve_labels_and_builder(snapshot.labels)
     if builder_token is None or snapshot.changed_files is None or snapshot.changed_files_incomplete:
         return False
@@ -237,11 +240,16 @@ def maybe_auto_merge_pr(
         if reconciler._policy_generations.get(slug, 0) != snapshot_policy_gen:
             return False
     pr_title = " ".join(str(live_pr.get("title") or confirmed_pr.get("title") or "").splitlines()).strip() or f"PR #{snapshot.pr_number}"
+    commit_msg = (
+        "Auto-merged by Code Mower Cloud Gate."
+        if rec_mod._normalize_audit_lane(builder_token) == rec_mod.pr_ops_parity.lineage_core.EXTERNAL_BOT_LANE
+        else f"Auto-merged by Code Mower Cloud Gate.\n\nCODE_MOWER_BUILDER:{builder_token}"
+    )
     try:
         res = reconciler._client.merge_pull_request(
             slug, snapshot.pr_number, sha=snapshot.head_sha,
             commit_title=f"{pr_title} (#{snapshot.pr_number})",
-            commit_message=f"Auto-merged by Code Mower Cloud Gate.\n\nCODE_MOWER_BUILDER:{builder_token}",
+            commit_message=commit_msg,
             merge_method="squash",
         )
     except rec_mod._FATAL_AUTH_ERRORS:

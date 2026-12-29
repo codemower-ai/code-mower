@@ -190,7 +190,8 @@ def plan_pr_ops(
     _q_add = lambda lbl: (adds if _is_safe(lbl) else skipped_unmanaged).append(lbl)  # noqa: E731
     _q_rm = lambda lbl: (removes if _is_safe(lbl) else skipped_unmanaged).append(lbl)  # noqa: E731
     ext_lbl = f"builder:{lineage_core.EXTERNAL_BOT_LANE}"
-    if identity.enabled and commit_authors is not None and ext_lbl in live_by_low and dict(identity.labels).get(ext_lbl, lineage_core.EXTERNAL_BOT_LANE) == lineage_core.EXTERNAL_BOT_LANE and (not lineage_ready or lineage.current_writer != lineage_core.EXTERNAL_BOT_LANE):
+    mapped_ext = dict(identity.labels).get(ext_lbl)
+    if identity.enabled and commit_authors is not None and ext_lbl in live_by_low and (mapped_ext in (None, lineage_core.EXTERNAL_BOT_LANE) or mapped_ext != lineage.current_writer) and (not lineage_ready or lineage.current_writer != lineage_core.EXTERNAL_BOT_LANE):
         _q_rm(live_by_low[ext_lbl])
     if lineage_ready and (writer := lineage.current_writer):
         lbl_map, def_lbl = dict(identity.labels), f"builder:{writer}"

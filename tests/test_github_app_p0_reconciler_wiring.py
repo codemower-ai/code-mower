@@ -157,7 +157,7 @@ class WiringTests(unittest.TestCase):
         server.prs.clear()
         server.set_pr(REPO, 1626, head_sha=SHA_A, labels=("dependencies", "python", "codex-audit-done", "claude-audit-done"))
         dep_pr = server.prs[REPO, 1626]
-        dep_pr["user"] = {"login": "dependabot[bot]"}
+        dep_pr["user"] = {"login": "dependabot[bot]", "type": "Bot"}
         dep_pr["commits"] = 1
         dep_pr["head"] = {"sha": SHA_A, "ref": "dependabot/pip/mcp-2.2.0", "repo": {"full_name": REPO, "id": 101}}
         server.files[REPO, 1626] = [{"filename": "pyproject.toml", "status": "modified", "additions": 1, "deletions": 1}]
@@ -165,7 +165,12 @@ class WiringTests(unittest.TestCase):
         server.add_attested_audit(REPO, SHA_A, lane="codex", verdict="PASS", pr_numbers=(1626,))
         server.add_attested_audit(REPO, SHA_A, lane="claude", verdict="PASS", pr_numbers=(1626,))
         server.cfg = _sample_cfg()
-        dep_commits = [{"sha": SHA_A, "author": {"login": "dependabot[bot]", "type": "Bot"}, "commit": {"message": "chore(deps): bump mcp"}}]
+        dep_commits = [{
+            "sha": SHA_A,
+            "author": {"login": "dependabot[bot]", "type": "Bot"},
+            "committer": {"login": "web-flow", "type": "User"},
+            "commit": {"message": "chore(deps): bump mcp", "verification": {"verified": True, "reason": "valid"}},
+        }]
         orig_transport = server.api_transport
 
         def dep_transport(method, url, headers, body, timeout):
@@ -189,18 +194,22 @@ class WiringTests(unittest.TestCase):
         self.assertEqual(pass1.verdict.reasons, ("builder_provenance_missing",))
         self.assertIn({"name": "builder:external-bot"}, dep_pr["labels"])
 
-        # Pass 2 (after labeled webhook/poll): gate accepts builder:external-bot and passes with Claude + Codex.
+        # Pass 2 (after labeled webhook/poll): gate verifies bot commits and passes with Claude + Codex.
         pass2 = rec.reconcile_pr(REPO, 1626)
         self.assertEqual((pass2.status, pass2.verdict.state, pass2.verdict.reasons), ("published", "success", ("gate_passed",)))
 
-        # If a human pushes a commit, stale builder:external-bot is stripped and gate fails closed.
+        # Unsigned spoofed dependabot commit fails closed IMMEDIATELY on first reconcile (never passes transiently) and strips stale label!
         dep_pr["commits"] = 2
         dep_pr["head"]["sha"] = SHA_B
-        dep_commits.append({"sha": SHA_B, "author": {"login": "octocat", "type": "User"}, "commit": {"message": "fix: manual edit"}})
+        dep_commits.append({
+            "sha": SHA_B,
+            "author": {"login": "dependabot[bot]", "type": "Bot"},
+            "committer": {"login": "octocat", "type": "User"},
+            "commit": {"message": "fix: spoofed", "verification": {"verified": False, "reason": "unsigned"}},
+        })
         server.set_checks(REPO, SHA_B, [{"name": "ci/unit", "status": "completed", "conclusion": "success"}])
         server.add_attested_audit(REPO, SHA_B, lane="codex", verdict="PASS", pr_numbers=(1626,))
         server.add_attested_audit(REPO, SHA_B, lane="claude", verdict="PASS", pr_numbers=(1626,))
-        rec.reconcile_pr(REPO, 1626)
+        pass3 = rec.reconcile_pr(REPO, 1626)
+        self.assertEqual((pass3.verdict.state, pass3.verdict.reasons), ("pending", ("builder_provenance_missing",)))
         self.assertNotIn({"name": "builder:external-bot"}, dep_pr["labels"])
-        pass4 = rec.reconcile_pr(REPO, 1626)
-        self.assertEqual((pass4.verdict.state, pass4.verdict.reasons), ("pending", ("builder_provenance_missing",)))

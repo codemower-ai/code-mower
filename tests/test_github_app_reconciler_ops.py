@@ -1046,12 +1046,20 @@ class ReconciliationOpsTests(ReconciliationTestCase):
             self.assertEqual(verdict.state, "pending", msg=f"labels={bad_labels!r}")
             self.assertEqual(verdict.reasons, ("builder_provenance_missing",))
 
-        # 2. Recognized builder:human and builder:external-bot establish non-LLM provenance without excluding AI lanes.
+        # 2. Recognized builder:human and verified builder:external-bot establish non-LLM provenance without excluding AI lanes.
         human_verdict = _eval_with_labels(("builder:human",))
         self.assertEqual(human_verdict.state, "success")
-        ext_bot_verdict = _eval_with_labels(("builder:external-bot",))
-        self.assertEqual(ext_bot_verdict.state, "success")
-        self.assertEqual(_eval_with_labels(("builder:external-bot",), checks=base_checks[:2]).state, "success")
+        # Unverified or non-bot-authored builder:external-bot MUST fail closed!
+        self.assertEqual(_eval_with_labels(("builder:external-bot",)).reasons, ("builder_provenance_missing",))
+        verified_ext_snap = PullRequestSnapshot(
+            repo="acme/widget", repo_id=101, pr_number=405, head_sha=SHA_A, state="open", draft=False,
+            author="dependabot[bot]", labels=("builder:external-bot",), head_ref="dependabot/pip/mcp",
+            base_ref="main", updated_at="2026-12-07T00:00:00Z", default_branch="main",
+            changed_files=(ChangedFileMetadata("pyproject.toml", "modified", 1, 1),),
+            check_runs=base_checks[:2], external_bot_verified=True,
+        )
+        self.assertEqual(default_metadata_gate_evaluator(verified_ext_snap, trusted_audit_app_slugs=("dedicated-reviewer-app",)).state, "success")
+        self.assertEqual(default_metadata_gate_evaluator(PullRequestSnapshot(**{**verified_ext_snap.__dict__, "labels": ("builder:external-bot", "builder:codex")}), trusted_audit_app_slugs=("dedicated-reviewer-app",)).reasons, ("builder_provenance_missing",))
         self.assertEqual(_eval_with_labels(("builder:external-bot", "builder:mystery-agent")).reasons, ("builder_provenance_missing",))
 
         # External bots must NEVER qualify for solo-owner self-approval exemption.
