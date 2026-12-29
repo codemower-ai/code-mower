@@ -2337,6 +2337,9 @@ class ReconciliationCoreTests(ReconciliationTestCase):
             "_has_owner_changes_requested", "_allow_solo_org",
             "has_exact_head_owner_gate_override", "_snapshot_changed_paths",
             "_pr_size_guardrail",
+            "extract_exact_head_audit_verdicts", "_evaluate_optional_auto_approve",
+            "_compute_p2_cap_context", "_count_p2_rounds_for_telemetry",
+            "_evaluate_p2_cap_override",
         )
         for name in exported:
             self.assertIs(getattr(reconciler, name), getattr(gate_evaluator, name), name)
@@ -2360,6 +2363,24 @@ class ReconciliationCoreTests(ReconciliationTestCase):
             gate_evaluator._has_owner_changes_requested(
                 [{"user": {"login": "owner"}, "state": "CHANGES_REQUESTED"}],
                 owner_logins=("owner",),
+            )
+        )
+        empty_snap = PullRequestSnapshot(
+            repo="acme/widget", repo_id=1, pr_number=1, head_sha=SHA_A, state="open",
+            draft=False, author="dev", labels=(), head_ref="feat", base_ref="main",
+            updated_at="2026-12-07T00:00:00Z",
+        )
+        self.assertEqual(gate_evaluator.extract_exact_head_audit_verdicts(empty_snap), {})
+        self.assertIsNone(
+            gate_evaluator._count_p2_rounds_for_telemetry(
+                empty_snap, label_set=set(), blocked_head_lanes=(), p2_entries=(), passing_checks=True
+            )
+        )
+        self.assertIsNone(
+            gate_evaluator._evaluate_p2_cap_override(
+                empty_snap, label_set=set(), blocked_head_lanes=(), pub_blocked_lanes=frozenset(),
+                exact_head_verdicts={}, p2_entries=(), require_changed_files=True,
+                protected_paths=(), has_test_integrity_approval=False, trusted_audit_creators=frozenset(),
             )
         )
 

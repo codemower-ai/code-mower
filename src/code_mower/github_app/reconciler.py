@@ -37,8 +37,7 @@ from datetime import datetime, timezone
 from functools import partial
 from typing import Any
 
-from .. import audit_publication, p2_cap, pr_budget, vendor_families
-from .. import auto_approve as cm_auto_approve, pr_ops
+from .. import audit_publication, pr_budget, pr_ops, vendor_families
 from . import policy_parity
 from . import audit_dispatch, owner_and_fix_ops, pr_ops_parity, steward
 from .auth import (
@@ -120,6 +119,10 @@ from .gate_evaluator import (
     _allow_solo_org as _allow_solo_org,
     _build_canonical_lane_aliases as _build_canonical_lane_aliases,
     _builder_vendors as _builder_vendors,
+    _compute_p2_cap_context as _compute_p2_cap_context,
+    _count_p2_rounds_for_telemetry as _count_p2_rounds_for_telemetry,
+    _evaluate_optional_auto_approve as _evaluate_optional_auto_approve,
+    _evaluate_p2_cap_override as _evaluate_p2_cap_override,
     _extract_actions_run_id as _extract_actions_run_id,
     _has_external_bot_label as _has_external_bot_label,
     _has_owner_changes_requested as _has_owner_changes_requested,
@@ -138,6 +141,7 @@ from .gate_evaluator import (
     _snapshot_changed_paths as _snapshot_changed_paths,
     _verified_external_bot_commit_author as _verified_external_bot_commit_author,
     _verified_external_bot_pr_author as _verified_external_bot_pr_author,
+    extract_exact_head_audit_verdicts as extract_exact_head_audit_verdicts,
     has_exact_head_owner_approval as has_exact_head_owner_approval,
     has_exact_head_owner_gate_override as has_exact_head_owner_gate_override,
     validate_trusted_audit_identities as validate_trusted_audit_identities,
@@ -252,191 +256,6 @@ def _transient_error_label(exc: GitHubAPIError | GitHubAppAuthError) -> str:
     if isinstance(exc, GitHubAppRateLimitError):
         return f"HTTP {exc.http_status}"
     return "auth_unavailable"
-
-
-def extract_exact_head_audit_verdicts(
-    snapshot: PullRequestSnapshot,
-    *,
-    trusted_audit_authors: frozenset[str] = DEFAULT_TRUSTED_AUDIT_AUTHORS,
-    trusted_audit_app_slugs: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_APP_SLUGS,
-    trusted_audit_creators: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_CREATORS,
-    attested_comment_ids: set[int] | None = None,
-) -> dict[str, str]:
-    """Extract lane audit verdicts strictly bound to ``snapshot.head_sha``.
-
-    Accepted exact-HEAD evidence sources:
-    1. Canonical ``CODE_MOWER_AUDIT_PUBLICATION`` comments from ``github-actions[bot]``
-       (when present in ``trusted_audit_authors``) whose ``repository_id``, ``pr_number``,
-       ``head_sha_start``, ``head_sha_end``, ``CODE_MOWER_AUDIT_RUN`` body digest, AND
-       completed-success default-branch publication workflow receipt attestation all verify.
-    2. Optional opt-in commit statuses on ``snapshot.head_sha`` with context
-       ``code-mower/audit/<lane>`` created by an explicitly configured
-       ``trusted_audit_creators`` / ``trusted_audit_app_slugs`` identity (empty ``()`` by
-       default so PR-branch ``github-actions`` workflows cannot forge statuses; never
-       accepts empty metadata or the PR author).
-    3. Optional opt-in check runs on ``snapshot.head_sha`` with name
-       ``code-mower/audit/<lane>`` owned by an explicitly configured
-       ``trusted_audit_app_slugs`` identity (empty ``()`` by default).
-
-    PR labels (``<lane>-audit-done``), unauthenticated statuses/check-runs, and
-    unattested comments are never accepted as exact-HEAD proof.
-    """
-
-    target_sha = snapshot.head_sha.lower()
-    pr_author_lower = str(snapshot.author or "").strip().lower()
-    trusted_app_slugs_lower, trusted_creators_lower = validate_trusted_audit_identities(
-        trusted_audit_app_slugs=trusted_audit_app_slugs,
-        trusted_audit_creators=trusted_audit_creators,
-    )
-    verdicts: dict[str, str] = {}
-
-    # 1. Authenticated exact-HEAD commit statuses (newest trusted status first).
-    seen_audit_status_lanes: set[str] = set()
-    for st in snapshot.commit_statuses:
-        ctx = str(st.get("context") or "").strip()
-        if not ctx.startswith(AUDIT_STATUS_PREFIX):
-            continue
-        lane = _normalize_audit_product_lane(ctx[len(AUDIT_STATUS_PREFIX) :])
-        if not lane or lane in seen_audit_status_lanes:
-            continue
-        if not _is_trusted_audit_status(
-            st,
-            pr_author=pr_author_lower,
-            trusted_creators_lower=trusted_creators_lower,
-            trusted_app_slugs_lower=trusted_app_slugs_lower,
-        ):
-            continue
-        seen_audit_status_lanes.add(lane)
-        state = str(st.get("state") or "").lower()
-        if state == "success":
-            verdicts[lane] = _merge_lane_state(verdicts.get(lane), "pass")
-        elif state in {"failure", "error"}:
-            verdicts[lane] = _merge_lane_state(verdicts.get(lane), "blocked")
-        elif state == "pending":
-            verdicts[lane] = _merge_lane_state(verdicts.get(lane), "pending")
-
-    eff_owners = policy_parity.merge_decision_authorities(snapshot.repo_policy.owner_logins if snapshot.repo_policy is not None else (), snapshot.owner_logins)
-    eff_auth = policy_parity.effective_decision_authorities(snapshot, owners=eff_owners)
-    repo_owner = snapshot.repo.split("/", 1)[0].lower() if "/" in snapshot.repo else ""
-    decision_records, _ = policy_parity.collect_trusted_decisions(snapshot.comments, authorities=eff_auth, owner_authorities=eff_owners, head_sha=target_sha, pr_author=snapshot.author, base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at, allow_solo_owner_self=_has_recognized_agent_builder_provenance(snapshot.labels), repo_owner=repo_owner, allow_solo_org=_allow_solo_org(snapshot.repo_policy, repo_owner_type=snapshot.repo_owner_type))
-    blk_sevs = policy_parity.effective_snapshot_blocker_severities(snapshot, _snapshot_changed_paths(snapshot))
-
-    # 2. Authenticated exact-HEAD check runs (latest per lane by execution recency:
-    #    started_at/id, NOT completed_at first so an in-progress/queued rerun overrides
-    #    a stale completed run).
-    latest_check_by_lane: dict[str, tuple[tuple[str, int, int], str, Mapping[str, Any]]] = {}
-    for index, run in enumerate(snapshot.check_runs):
-        name = str(run.get("name") or "").strip()
-        if not name.startswith(AUDIT_STATUS_PREFIX):
-            continue
-        run_sha = str(run.get("head_sha") or "").strip().lower()
-        if run_sha and run_sha != target_sha:
-            continue
-        if not _is_trusted_audit_check_run(
-            run,
-            pr_author=pr_author_lower,
-            trusted_creators_lower=trusted_creators_lower,
-            trusted_app_slugs_lower=trusted_app_slugs_lower,
-        ):
-            continue
-        if isinstance(out := run.get("output"), Mapping) and (tm := policy_parity._CHECK_RUN_TITLE_RE.fullmatch(str(out.get("title") or ""))) is not None and int(tm.group("pr")) != snapshot.pr_number:
-            continue
-        lane = _normalize_audit_product_lane(name[len(AUDIT_STATUS_PREFIX) :])
-        if not lane:
-            continue
-        status = str(run.get("status") or "").lower()
-        conclusion = str(run.get("conclusion") or "").lower()
-        if status in NON_TERMINAL_CHECK_STATUSES:
-            mapped = "pending"
-        elif conclusion == "success":
-            mapped = "pass"
-        elif conclusion in FAILING_CHECK_CONCLUSIONS:
-            mapped = "blocked"
-        else:
-            mapped = "pending"
-        started_at = str(run.get("started_at") or "").strip()
-        run_id = run.get("id") if type(run.get("id")) is int else 0
-        cand_key = (started_at, run_id, index)
-        prev = latest_check_by_lane.get(lane)
-        if prev is None:
-            is_newer = True
-        else:
-            prev_started, prev_id, prev_idx = prev[0]
-            if started_at and prev_started:
-                is_newer = cand_key >= prev[0]
-            elif run_id > 0 and prev_id > 0:
-                is_newer = (run_id, index) >= (prev_id, prev_idx)
-            else:
-                is_newer = cand_key >= prev[0]
-        if is_newer:
-            latest_check_by_lane[lane] = (cand_key, mapped, run)
-    for lane, (_key, mapped, run) in latest_check_by_lane.items():
-        if mapped == "blocked" and str(run.get("status") or "").lower() == "completed" and str(run.get("conclusion") or "").lower() == "failure" and policy_parity.is_blocked_check_run_waived(run, lane=lane, pr_number=snapshot.pr_number, head_sha=target_sha, decision_records=decision_records, norm_lane=_normalize_audit_product_lane, latest_base_change_at=snapshot.latest_base_change_at, blocker_severities=blk_sevs):
-            mapped = "pass"
-        verdicts[lane] = _merge_lane_state(verdicts.get(lane), mapped)
-
-    # 3. Attested canonical CODE_MOWER_AUDIT_PUBLICATION comments bound to exact HEAD.
-    trusted_lower = {author.lower() for author in trusted_audit_authors}
-    latest_comment_by_lane: dict[str, tuple[tuple[int, int, int], str]] = {}
-    for index, comment in enumerate(snapshot.comments):
-        author = str(((comment.get("user") or {}).get("login")) or "").strip().lower()
-        if author != "github-actions[bot]" or author not in trusted_lower:
-            continue
-        parsed = _parse_publication_comment_binding(
-            comment,
-            repo_id=snapshot.repo_id,
-            pr_number=snapshot.pr_number,
-            head_sha=target_sha,
-        )
-        if parsed is None:
-            continue
-        marker, run_id, comment_id, _workflow_head_sha = parsed
-        body = str(comment.get("body") or "")
-        if not _is_publication_comment_attested(
-            snapshot,
-            body=body,
-            run_id=run_id,
-            comment_id=comment_id,
-        ):
-            continue
-        if attested_comment_ids is not None:
-            attested_comment_ids.add(comment_id)
-        raw_lane = str(marker.get("lane") or "")
-        lane = _normalize_audit_product_lane(raw_lane)
-        verdict_val = str(marker.get("verdict") or "").strip().upper()
-        if not lane or verdict_val not in {"PASS", "BLOCKED"}:
-            continue
-        created_at = marker.get("created_at") if type(marker.get("created_at")) is int else 0
-        sort_key = (created_at, comment_id, index)
-        waived = verdict_val == "BLOCKED" and policy_parity.is_blocked_publication_waived(comment, marker, lane=raw_lane, decision_records=decision_records, latest_base_change_at=snapshot.latest_base_change_at, blocker_severities=blk_sevs)
-        mapped = "pass" if (verdict_val == "PASS" or waived) else "blocked"
-        prev = latest_comment_by_lane.get(lane)
-        if prev is None or sort_key >= prev[0]:
-            latest_comment_by_lane[lane] = (sort_key, mapped)
-    for lane, (_key, mapped) in latest_comment_by_lane.items():
-        verdicts[lane] = _merge_lane_state(verdicts.get(lane), mapped)
-
-    return verdicts
-
-
-def _evaluate_optional_auto_approve(snapshot: PullRequestSnapshot, *, verdict: GateVerdict, scorecard=None, now=None, **audit_trust) -> cm_auto_approve.AutoApproveDecision:
-    policy = snapshot.repo_policy
-    if (policy is None or policy.policy_error is not None or policy.from_default_branch_config is not True
-            or policy.auto_approve is None or not policy.auto_approve.enabled):
-        return cm_auto_approve.evaluate_auto_approve_eligibility(
-            cm_auto_approve.AutoApprovePolicy(), changed_paths=None, diff_bytes=None, ci_passed=False, peer_verdicts=(), scorecard=None)
-    peers = extract_exact_head_audit_verdicts(snapshot, **audit_trust)
-    builders, raw = _builder_vendors(snapshot.labels), snapshot.changed_files or ()
-    files = [entry for item in raw if (entry := _normalize_changed_file_entry(item)) is not None]
-    complete = not snapshot.changed_files_incomplete and len(files) == len(raw) and snapshot.changed_files_count in (None, len(files))
-    return cm_auto_approve.evaluate_auto_approve_eligibility(
-        policy.auto_approve, repo=snapshot.repo, repo_protected_paths=policy.protected_paths, scorecard=scorecard, now=now,
-        changed_paths=[p for f in files for p in (f.filename, f.previous_filename) if p] if complete else None,
-        deleted_paths=[f.filename for f in files if f.status == "removed"],
-        test_deletions_detected=any(_triggers_test_integrity_guard(f) for f in files),
-        diff_bytes=snapshot.diff_bytes, ci_passed=verdict.state == "success",
-        peer_verdicts=[cm_auto_approve.PeerAuditVerdict(k, v) for k, v in peers.items()],
-        builder=builders[0] if builders else None, contributors=builders)
 
 
 def default_metadata_gate_evaluator(
@@ -891,35 +710,6 @@ def _evaluate_metadata_gate_core(
 LOGGER = logging.getLogger(__name__)
 
 
-def _compute_p2_cap_context(snapshot: PullRequestSnapshot, *, label_set: set[str], blocked_head_lanes: Sequence[str], pub_blocked_lanes: frozenset[str], exact_head_verdicts: Mapping[str, str], p2_entries: Sequence[policy_parity.P2RoundEntry], require_changed_files: bool, protected_paths: Sequence[str], has_test_integrity_approval: bool, trusted_audit_creators: Sequence[str] | frozenset[str]) -> tuple[p2_cap.P2CapEvaluation, tuple[str, ...], tuple[str, ...], tuple[str, ...]] | GateVerdict | None:
-    if snapshot.repo_policy is None or (req_info := policy_parity.required_p2_lanes(label_set, blocked_head_lanes=blocked_head_lanes, norm_builder=_normalize_audit_lane, norm_product=_normalize_audit_product_lane, recognized_builders=RECOGNIZED_BUILDER_LANES)) is None:
-        return None
-    if _has_external_bot_label(label_set) and not snapshot.external_bot_verified:
-        return None
-    req_p2, b_lanes = req_info
-    if any(exact_head_verdicts.get(ln) != "pass" and ln not in pub_blocked_lanes for ln in req_p2):
-        return None
-    excl = lambda ln: ln in b_lanes or any(vendor_families.same_vendor_family(ln, b) for b in b_lanes)  # noqa: E731
-    if (p2_eval := policy_parity.evaluate_p2_history(p2_entries, current_head_sha=snapshot.head_sha, repo_policy=snapshot.repo_policy, required_lanes=req_p2, current_ci_passed=True, round_diffs=snapshot.p2_round_diffs, round_ci_passed=snapshot.p2_round_ci_passed)) is None or not (p2_eval.eligible or p2_eval.owner_decision_required):
-        return None
-    if require_changed_files and (snapshot.changed_files_incomplete or snapshot.changed_files is None):
-        return GateVerdict(snapshot.repo, snapshot.pr_number, snapshot.head_sha, "pending", f"Policy evidence unavailable for P2 graduation on {snapshot.head_sha[:7]}.", reasons=("changed_file_metadata_incomplete" if snapshot.changed_files_incomplete else "policy_evidence_unavailable",))
-    nfiles = [e for r in (snapshot.changed_files or ()) if (e := _normalize_changed_file_entry(r)) is not None]
-    prot_hits = tuple(sorted({p for e in nfiles for p in ((e.filename, e.previous_filename) if e.previous_filename else (e.filename,)) if _matches_protected_path(p, protected_paths)}))
-    test_hits = sorted({(e.previous_filename if e.previous_filename and _is_test_file_path(e.previous_filename) and not _is_test_file_path(e.filename) else e.filename) for e in nfiles if _triggers_test_integrity_guard(e)})
-    if test_hits and not has_test_integrity_approval:
-        return GateVerdict(snapshot.repo, snapshot.pr_number, snapshot.head_sha, "failure", f"Owner action required: test integrity guard triggered ({', '.join(test_hits[:2])})."[:140], reasons=("test_integrity_guard_triggered",))
-    latest_head_p2: dict[str, tuple[tuple[tuple[int, float], int, int], str]] = {}
-    for e in p2_entries:
-        if e.head_sha == snapshot.head_sha.lower():
-            pts = policy_parity.p2_cap._parse_timestamp(e.timestamp)
-            key = (pts, e.comment_id, e.order_index)
-            if pts[0] != 1: latest_head_p2[e.lane] = (((2, float("inf")), 0, 0), "blocked")  # noqa: E701
-            elif e.lane not in latest_head_p2 or key >= latest_head_p2[e.lane][0]: latest_head_p2[e.lane] = (key, e.verdict)  # noqa: E701
-    pr_bound_passes = {ln for ln, (_k, v) in latest_head_p2.items() if v == "pass"}
-    return p2_eval, prot_hits, tuple(sorted(ln for ln, st in exact_head_verdicts.items() if st == "pass" and ln in pr_bound_passes and not excl(ln))), (*trusted_audit_creators, snapshot.app_bot_login, *snapshot.owner_logins, *(snapshot.repo_policy.owner_logins if snapshot.repo_policy else ()))
-
-
 def _public_worker_id(worker_id: str, host: str) -> str:
     """Pseudonymize hostname-derived, hostless, or non-wire-safe worker IDs."""
     wid, raw_host = worker_id.strip(), host.strip()
@@ -935,28 +725,6 @@ def _public_worker_id(worker_id: str, host: str) -> str:
     ):
         return f"worker-{hashlib.sha256(wid.encode('utf-8')).hexdigest()[:16]}"
     return wid
-
-
-def _count_p2_rounds_for_telemetry(
-    snapshot: PullRequestSnapshot, *, label_set: set[str], blocked_head_lanes: Sequence[str],
-    p2_entries: Sequence[policy_parity.P2RoundEntry], passing_checks: bool,
-) -> int | None:
-    if snapshot.repo_policy is None or snapshot.repo_policy.p2_round_limit is None or not passing_checks or not p2_entries:
-        return None
-    req_info = policy_parity.required_p2_lanes(label_set, blocked_head_lanes=blocked_head_lanes, norm_builder=_normalize_audit_lane, norm_product=_normalize_audit_product_lane, recognized_builders=RECOGNIZED_BUILDER_LANES)
-    if req_info is None:
-        return None
-    ev = policy_parity.evaluate_p2_history(p2_entries, current_head_sha=snapshot.head_sha, repo_policy=snapshot.repo_policy, required_lanes=req_info[0], current_ci_passed=True, round_diffs=snapshot.p2_round_diffs, round_ci_passed=snapshot.p2_round_ci_passed, allow_below_limit=True)
-    return min(99, max(0, ev.counted_rounds)) if ev is not None else None
-
-
-def _evaluate_p2_cap_override(snapshot: PullRequestSnapshot, *, label_set: set[str], blocked_head_lanes: Sequence[str], pub_blocked_lanes: frozenset[str], exact_head_verdicts: Mapping[str, str], p2_entries: Sequence[policy_parity.P2RoundEntry], require_changed_files: bool, protected_paths: Sequence[str], has_test_integrity_approval: bool, trusted_audit_creators: frozenset[str]) -> GateVerdict | None:
-    ctx = _compute_p2_cap_context(snapshot, label_set=label_set, blocked_head_lanes=blocked_head_lanes, pub_blocked_lanes=pub_blocked_lanes, exact_head_verdicts=exact_head_verdicts, p2_entries=p2_entries, require_changed_files=require_changed_files, protected_paths=protected_paths, has_test_integrity_approval=has_test_integrity_approval, trusted_audit_creators=trusted_audit_creators)
-    if ctx is None or isinstance(ctx, GateVerdict):
-        return ctx
-    p2_eval, prot_hits, independent_passed, trusted_authors = ctx
-    out = policy_parity.resolve_p2_cap_verdict(p2_eval, comments=snapshot.comments, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, protected_hits=prot_hits, independent_passed=independent_passed, trusted_authors=trusted_authors, base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at)
-    return GateVerdict(snapshot.repo, snapshot.pr_number, snapshot.head_sha, out[0], out[1], reasons=out[2], p2_round=min(99, max(0, p2_eval.counted_rounds))) if out else None
 
 
 @dataclass(frozen=True)
