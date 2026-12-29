@@ -599,8 +599,22 @@ class SelfUpdateTests(unittest.TestCase):
             seen_calls, seen_sleeps = [0], []
             self.assertRaises(self_update.SelfUpdateError, self_update.wait_for_pypi_simple_index, "3.3.0", timeout=10.0, max_attempts=4, initial_delay=1.0, opener=lambda *a, _fn=bad_opener, _c=seen_calls, **kw: (_c.__setitem__(0, _c[0] + 1), _fn(*a, **kw))[1], sleep=seen_sleeps.append, monotonic=lambda: 0.0)
             self.assertEqual((seen_calls[0], seen_sleeps), (1, []), msg=f"case {idx} must not retry")
-        for bad_kw in ({"max_attempts": 0}, {"timeout": float("nan")}):
+        for bad_kw in ({"max_attempts": 0}, {"timeout": float("nan")}, {"timeout": True}, {"initial_delay": False}):
             self.assertRaises(ValueError, self_update.wait_for_pypi_simple_index, "3.3.0", **bad_kw)
+
+        # Retry attempts send Cache-Control: no-cache even with refresh=False, and honor Retry-After within budget.
+        ra_headers, ra_sleeps, ra_calls = [], [], [0]
+        def simple_ra_opener(req, *, timeout, context):
+            ra_calls[0] += 1
+            ra_headers.append(req.get_header("Cache-control"))
+            if ra_calls[0] == 1:
+                raise urllib.error.HTTPError(self_update.PYPI_SIMPLE_URL, 429, "Too Many Requests", {"Retry-After": "4"}, io.BytesIO(b""))
+            return _simple_resp([{"filename": "code_mower-3.3.0-py3-none-any.whl", "url": "https://files.pythonhosted.org/packages/code_mower-3.3.0-py3-none-any.whl", "yanked": False}])
+        ra_res = self_update.wait_for_pypi_simple_index("3.3.0", refresh=False, timeout=20.0, max_attempts=3, initial_delay=1.0, opener=simple_ra_opener, sleep=ra_sleeps.append, monotonic=lambda: 0.0)
+        self.assertEqual((ra_res["ok"], ra_res["attempts"], ra_headers, ra_sleeps), (True, 2, [None, "no-cache"], [4.0]))
+        ov_sleeps, ov_calls = [], [0]
+        self.assertRaises(self_update.SelfUpdateError, self_update.wait_for_pypi_simple_index, "3.3.0", timeout=10.0, max_attempts=3, opener=lambda *_a, **_kw: (ov_calls.__setitem__(0, ov_calls[0] + 1), (_ for _ in ()).throw(urllib.error.HTTPError(self_update.PYPI_SIMPLE_URL, 429, "Too Many Requests", {"Retry-After": "60"}, io.BytesIO(b""))))[1], sleep=ov_sleeps.append, monotonic=lambda: 0.0)
+        self.assertEqual((ov_calls[0], ov_sleeps), (1, []))
 
     def test_run_self_update_simple_index_propagation_and_installer_retries(self) -> None:
         pypi_330 = _pypi_opener("3.3.0")

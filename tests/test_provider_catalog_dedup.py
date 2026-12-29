@@ -63,7 +63,7 @@ class TestProviderCatalogSnapshotDedup(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
-        clean_env = {k: v for k, v in os.environ.items() if not k.startswith("CODE_MOWER_")}
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith("CODE_MOWER_") and k not in {"CI", "GITHUB_ACTIONS"}}
         clean_env["XDG_STATE_HOME"] = str(self.root / "xdg-state")
         env_patch = mock.patch.dict(os.environ, clean_env, clear=True)
         env_patch.start()
@@ -327,6 +327,41 @@ class TestProviderCatalogSnapshotDedup(unittest.TestCase):
             second = repo_sync_upload(**sync_kwargs)
             self.assertEqual([r["steps"][0]["provider_catalog_snapshot_throttled"] for r in second["repos"]], [True, True])
             self.assertEqual([r["steps"][0]["export"]["event_types"].get("provider_catalog_snapshot", 0) for r in second["repos"]], [0, 0])
+
+    def test_dogfood_suppresses_provider_catalog_in_ephemeral_ci_unless_opted_in(self) -> None:
+        repo_dir, state_path = self.root / "repo-ci", self.root / "ci-state.json"
+        _init_git_repo(repo_dir)
+        base_env = {"CODE_MOWER_TEST_CATALOG_TOKEN": "test-tok"}
+        for ci_env in ({"CI": "true"}, {"CI": "1"}, {"GITHUB_ACTIONS": "true"}):
+            with (
+                mock.patch.dict(os.environ, {**base_env, **ci_env}),
+                mock.patch.object(cloud_operations, "post_upload_payload", return_value=OK_UPLOAD),
+                mock.patch.object(cloud_operations, "build_provider_catalog_snapshot_events", side_effect=AssertionError("must not probe catalog in CI")),
+                self.assertLogs(cloud_operations.__name__, level="INFO") as logs,
+            ):
+                res = self._dogfood(repo_dir, state_path, yes=True)
+            self.assertEqual((res["status"], res["provider_catalog_snapshot_throttled"], res["provider_catalog_snapshot_skip_reason"], res["export"]["event_types"].get("provider_catalog_snapshot", 0), res["export"]["event_types"].get("dogfood_upload"), state_path.exists()), ("uploaded", True, "ephemeral_ci", 0, 1, False), ci_env)
+            self.assertTrue(any("ephemeral CI" in msg for msg in logs.output))
+
+        for label, extra_env, overrides in (
+            ("falsey_ci", {"CI": "false", "GITHUB_ACTIONS": "0"}, {}),
+            ("env_opt_in", {"CI": "true", cloud_operations.PROVIDER_CATALOG_CI_OPT_IN_ENV: "1"}, {}),
+            ("param_opt_in", {"GITHUB_ACTIONS": "true"}, {"allow_ci_provider_catalog": True}),
+            ("force_opt_in", {"CI": "true"}, {"force_catalog_snapshot": True}),
+        ):
+            with (
+                mock.patch.dict(os.environ, {**base_env, **extra_env}),
+                mock.patch.object(cloud_operations, "post_upload_payload", return_value=OK_UPLOAD),
+                mock.patch.object(cloud_operations, "build_provider_catalog_snapshot_events", side_effect=_fake_catalog_factory(["1.0.0"])),
+            ):
+                res = self._dogfood(repo_dir, self.root / f"state-{label}.json", yes=True, **overrides)
+            self.assertEqual((res["status"], res["provider_catalog_snapshot_throttled"], res["provider_catalog_snapshot_skip_reason"], res["export"]["event_types"].get("provider_catalog_snapshot")), ("uploaded", False, None, 1), label)
+
+        sync_base = {"repo_specs": [f"owner/repo={repo_dir}"], "modes": ["dogfood"], "team_id": "team-1", "install_id": "inst-1", "source_prefix": "ci-sync", "limit": 5, "endpoint": "https://codemower.com/api/ingest", "token_env": "CODE_MOWER_TEST_CATALOG_TOKEN", "token_dir": self.root / "tokens", "include_reports": False, "include_git_ref": False, "yes": True, "timeout": 1.0}
+        with mock.patch.dict(os.environ, {**base_env, "CI": "true"}), mock.patch.object(cloud_operations, "post_upload_payload", return_value=OK_UPLOAD), mock.patch.object(cloud_operations, "build_provider_catalog_snapshot_events", side_effect=_fake_catalog_factory(["1.0.0"])):
+            s_ci = repo_sync_upload(**sync_base, output_dir=self.root / "out-ci", catalog_state_path=self.root / "sync-ci.json")
+            s_opt = repo_sync_upload(**sync_base, output_dir=self.root / "out-ci-opt", catalog_state_path=self.root / "sync-ci-opt.json", allow_ci_provider_catalog=True)
+        self.assertEqual((s_ci["repos"][0]["steps"][0]["provider_catalog_snapshot_skip_reason"], s_ci["repos"][0]["steps"][0]["export"]["event_types"].get("provider_catalog_snapshot", 0), s_opt["repos"][0]["steps"][0]["provider_catalog_snapshot_skip_reason"], s_opt["repos"][0]["steps"][0]["export"]["event_types"].get("provider_catalog_snapshot")), ("ephemeral_ci", 0, None, 1))
 
 
 if __name__ == "__main__":

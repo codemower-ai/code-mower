@@ -406,7 +406,12 @@ def render_fleet_upgrade_text(report: Mapping[str, Any]) -> str:
 
 def _static_pypi_opener(ver: str) -> Callable[..., Any]:
     raw = json.dumps({"info": {"version": ver}, "releases": {ver: [{"url": f"https://files.pythonhosted.org/packages/code_mower-{ver}-py3-none-any.whl", "yanked": False}]}}).encode("utf-8")
-    return lambda *_a, **_kw: io.BytesIO(raw)
+
+    def _open(*_a: Any, **_kw: Any) -> io.BytesIO:
+        return io.BytesIO(raw)
+
+    _open._pypi_json_only = True  # type: ignore[attr-defined]
+    return _open
 
 
 def run_fleet_upgrade_orchestrator(
@@ -416,7 +421,8 @@ def run_fleet_upgrade_orchestrator(
     settle_timeout: float = worker_upgrade.DEFAULT_WORKER_SETTLE_TIMEOUT_SECONDS, env_file: str | Path | None = None,
     allow_insecure_localhost: bool = False, skip_local: bool = False, skip_cloud_gate: bool = False,
     skip_worker: bool = False, skip_doctor: bool = False, skip_smoke: bool = False,
-    fetch_version: Callable[[], str] | None = None, self_update_fn: Callable[..., dict[str, Any]] | None = None,
+    fetch_version: Callable[[], str] | None = None, wait_for_simple_index_fn: Callable[..., dict[str, Any]] | None = None,
+    self_update_fn: Callable[..., dict[str, Any]] | None = None,
     http_get: HttpGetFn | None = None, worker_status_fn: Callable[..., dict[str, Any]] | None = None,
     worker_update_fn: Callable[..., dict[str, Any]] | None = None, drain_fn: Callable[..., dict[str, Any]] | None = None,
     resume_fn: Callable[..., dict[str, Any]] | None = None, status_fn: Callable[..., dict[str, Any]] | None = None,
@@ -501,6 +507,19 @@ def run_fleet_upgrade_orchestrator(
         if self_update._parse_version(recheck_ver) != self_update._parse_version(valid_ver):
             raise self_update.SelfUpdateError(f"release {valid_ver} is no longer available on PyPI (got {recheck_ver})")
 
+    simple_index_verified = False
+
+    def _ensure_pypi_simple_index() -> None:
+        nonlocal simple_index_verified
+        if simple_index_verified:
+            return
+        wait_fn = wait_for_simple_index_fn or self_update.wait_for_pypi_simple_index
+        res = wait_fn(valid_ver, refresh=True, sleep=sleep, monotonic=monotonic)
+        if not isinstance(res, Mapping) or res.get("ok") is not True:
+            detail = str(res.get("error") or "") if isinstance(res, Mapping) else ""
+            raise self_update.SelfUpdateError(detail or f"PyPI simple index did not propagate {self_update.PACKAGE_NAME}=={valid_ver}")
+        simple_index_verified = True
+
     def _local_pre_install_check() -> None:
         _revalidate_release()
         if loc_w_err := _local_worker_active_error(ssh_host=target.ssh_host, worker_status_fn=worker_status_fn, runner=runner, safe_env=safe_env, home=home):
@@ -512,8 +531,12 @@ def run_fleet_upgrade_orchestrator(
             kw["current_version"] = cur_ver
         if self_update_fn is None:
             kw["opener"] = _static_pypi_opener(valid_ver)
+            kw["sleep"] = sleep
+            kw["monotonic"] = monotonic
             if not dry:
                 kw["pre_install_check"] = _local_pre_install_check
+                if simple_index_verified:
+                    kw["verify_simple_index"] = False
         return kw
 
     def _probe_live_cli(*, lock: bool = True) -> str:
@@ -614,6 +637,8 @@ def run_fleet_upgrade_orchestrator(
                 ):
                     raise self_update.SelfUpdateError(loc_w_err)
                 if loc is None:
+                    if apply:
+                        _ensure_pypi_simple_index()
                     loc = (self_update_fn or self_update.run_self_update)(**_local_kw(dry=not apply, cur_ver=cur_override))
                 loc_ok = isinstance(loc, Mapping) and loc.get("ok") is True
                 loc_err: str | None = None
@@ -651,6 +676,7 @@ def run_fleet_upgrade_orchestrator(
         else:
             try:
                 _revalidate_release()
+                _ensure_pypi_simple_index()
                 w_res = worker_upgrade.upgrade_worker_safely(
                     cp_url=conn.worker_cp_url or "", token=conn.worker_token or "", target_version=valid_ver,
                     explicit_version=explicit_ver, ssh_host=target.ssh_host, worker_id=wid, drain_timeout=valid_drain_timeout,

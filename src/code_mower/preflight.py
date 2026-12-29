@@ -11,6 +11,7 @@ PRE-FLIGHT ONLY — NOT MERGE AUTHORITY (does not satisfy code-mower/gate).
 from __future__ import annotations
 
 import argparse
+import atexit
 import hashlib
 import json
 import os
@@ -78,6 +79,223 @@ FAIL_ON_RANKS: dict[str, int] = {"P0": 0, "P1": 1, "P2": 2}
 SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9/_~.-]{0,199}$")
 HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 SCRUBBED_ENV_KEYS = ("GITHUB_TOKEN", "GH_TOKEN", "DISPATCH_TOKEN", "CODE_MOWER_CLOUD_TOKEN")
+
+
+PREFLIGHT_TMP_PREFIX, PREFLIGHT_PID_FILENAME, STALE_ORPHAN_MAX_AGE_SECONDS = "cm-preflight-", ".cm-preflight.pid", 3600.0
+_PREFLIGHT_TMP_PREFIXES = ("cm-preflight-git-", "cm-preflight-codex-", "cm-preflight-claude-", "cm-preflight-antigravity-")
+_PREFLIGHT_LEGACY_ENTRIES = frozenset({"worktree", "gitdir", "workspace", "tmp", "home", "prompt", "verdict.json", "agy-audit-settings.json", PREFLIGHT_PID_FILENAME})
+_ACTIVE_CLEANUP_LOCK = threading.RLock()
+_ACTIVE_TEMP_DIRS: set[Path] = set()
+_ACTIVE_WORKTREES: set[tuple[Path, Path]] = set()
+_ACTIVE_SUBPROCESSES: set[subprocess.Popen[bytes]] = set()
+_ATEXIT_REGISTERED = False
+
+
+def _cleanup_registered_preflight_resources() -> None:
+    """Best-effort cleanup of active reviewer subprocesses, worktrees, and temp dirs on exit/signal."""
+    with _ACTIVE_CLEANUP_LOCK:
+        procs, worktrees, temp_dirs = list(_ACTIVE_SUBPROCESSES), list(_ACTIVE_WORKTREES), list(_ACTIVE_TEMP_DIRS)
+        _ACTIVE_SUBPROCESSES.clear()
+        _ACTIVE_WORKTREES.clear()
+        _ACTIVE_TEMP_DIRS.clear()
+    for popen in procs:
+        with suppress(OSError, subprocess.SubprocessError):
+            _terminate_process(popen, None)
+    repos_to_prune: set[tuple[Path, Path]] = set()
+    for repo_root, wt_path in worktrees:
+        repos_to_prune.add((repo_root, wt_path.parent.parent))
+        with suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(["git", "-C", str(repo_root), "worktree", "remove", "--force", str(wt_path)], stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=15)
+    for tmp_dir in temp_dirs:
+        with suppress(OSError):
+            if not tmp_dir.is_symlink() and tmp_dir.is_dir():
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+    for repo_root, wt_root in repos_to_prune:
+        with suppress(PreflightError, OSError, subprocess.SubprocessError):
+            _prune_preflight_git_worktrees(repo_root, tmp_dir=wt_root)
+
+
+@contextmanager
+def _install_preflight_signal_handlers() -> Iterator[None]:
+    """Install SIGTERM/SIGINT cleanup handlers on the main thread and restore them on exit."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    prev_handlers: dict[int, Any] = {}
+
+    def _restore() -> None:
+        for sig_num, prev in list(prev_handlers.items()):
+            with suppress(OSError, ValueError, TypeError):
+                signal.signal(sig_num, prev)
+
+    def _handle_signal(signum: int, frame: Any) -> None:
+        prev = prev_handlers.get(signum, signal.SIG_DFL)
+        _restore()
+        _cleanup_registered_preflight_resources()
+        if callable(prev):
+            prev(signum, frame)
+        elif prev != signal.SIG_IGN:
+            signal.raise_signal(signum)
+
+    try:
+        for name in ("SIGTERM", "SIGINT"):
+            if (sig_num := getattr(signal, name, None)) is not None:
+                with suppress(OSError, ValueError, TypeError):
+                    if (prev := signal.getsignal(sig_num)) not in (signal.SIG_IGN, None):
+                        prev_handlers[sig_num] = prev
+                        signal.signal(sig_num, _handle_signal)
+        yield
+    finally:
+        _restore()
+
+
+@contextmanager
+def _preflight_temp_dir(prefix: str) -> Iterator[Path]:
+    """Create a PID-stamped preflight temp dir registered for atexit/signal cleanup."""
+    global _ATEXIT_REGISTERED
+    with _ACTIVE_CLEANUP_LOCK:
+        if not _ATEXIT_REGISTERED:
+            atexit.register(_cleanup_registered_preflight_resources)
+            _ATEXIT_REGISTERED = True
+    with _install_preflight_signal_handlers(), tempfile.TemporaryDirectory(prefix=prefix) as raw_tmp:
+        tmp_path = Path(raw_tmp)
+        tmp_resolved = tmp_path.resolve()
+        with suppress(OSError):
+            (tmp_path / PREFLIGHT_PID_FILENAME).write_text(f"{os.getpid()}\n", encoding="utf-8")
+        with _ACTIVE_CLEANUP_LOCK:
+            _ACTIVE_TEMP_DIRS.add(tmp_resolved)
+        try:
+            yield tmp_path
+        finally:
+            with _ACTIVE_CLEANUP_LOCK:
+                _ACTIVE_TEMP_DIRS.discard(tmp_resolved)
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0 or pid > 2_147_483_647:
+        return False
+    if pid == os.getpid() or os.name == "nt":
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (OSError, OverflowError):
+        return True
+    return True
+
+
+def _read_preflight_pid(entry_path: Path) -> int | None:
+    """Return parsed PID from ``.cm-preflight.pid`` without following symlinks, or None."""
+    pid_path = entry_path / PREFLIGHT_PID_FILENAME
+    try:
+        pid_st = os.lstat(pid_path)
+        if not stat.S_ISREG(pid_st.st_mode) or pid_st.st_size > 64:
+            return None
+        raw = pid_path.read_bytes()[:64].decode("ascii", errors="strict").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not raw.isdigit():
+        return None
+    pid = int(raw)
+    return pid if 1 <= pid <= 2_147_483_647 else None
+
+
+def _is_preflight_legacy_dir(entry_path: Path) -> bool:
+    """Allow legacy orphan pruning only when the dir contains exclusively known preflight entries."""
+    try:
+        with os.scandir(entry_path) as children:
+            return all(child.name in _PREFLIGHT_LEGACY_ENTRIES for child in children)
+    except OSError:
+        return False
+
+
+def _prune_preflight_git_worktrees(repo_root: Path, *, tmp_dir: Path | None = None) -> bool:
+    """Prune stale ``cm-preflight-*`` git worktree admin dirs under ``tmp_dir`` without touching unrelated worktrees."""
+    try:
+        common_proc = _run_git(repo_root, ("rev-parse", "--path-format=absolute", "--git-common-dir"))
+    except PreflightError:
+        return False
+    if common_proc.returncode != 0:
+        return False
+    wt_admin = Path(common_proc.stdout.strip()) / "worktrees"
+    if wt_admin.is_symlink() or not wt_admin.is_dir():
+        return False
+    allowed_base = (Path(tempfile.gettempdir()) if tmp_dir is None else Path(tmp_dir)).resolve()
+    pruned = False
+    with suppress(OSError), os.scandir(wt_admin) as entries:
+        for entry in entries:
+            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                continue
+            admin_dir = Path(entry.path)
+            if (admin_dir / "locked").exists():
+                continue
+            try:
+                gd = admin_dir / "gitdir"
+                gd_st = os.lstat(gd)
+                if not stat.S_ISREG(gd_st.st_mode) or gd_st.st_size > 4096:
+                    continue
+                raw_gd = gd.read_text(encoding="utf-8").strip()
+                if not raw_gd:
+                    continue
+                gd_path = Path(raw_gd)
+                resolved_gd = gd_path if gd_path.is_absolute() else Path(os.path.normpath(admin_dir / gd_path))
+                wt_path = resolved_gd.parent
+                wt_base = Path(os.path.realpath(wt_path.parent.parent))
+            except (OSError, UnicodeDecodeError):
+                continue
+            if (
+                resolved_gd.name == ".git"
+                and wt_path.name == "worktree"
+                and wt_path.parent.name.startswith(_PREFLIGHT_TMP_PREFIXES)
+                and wt_base == allowed_base
+                and not wt_path.exists()
+            ):
+                shutil.rmtree(admin_dir, ignore_errors=True)
+                pruned = pruned or not admin_dir.exists()
+    return pruned
+
+
+def prune_stale_preflight_worktrees(
+    repo_root: Path, *, tmp_dir: Path | None = None,
+    max_orphan_age_seconds: float = STALE_ORPHAN_MAX_AGE_SECONDS, now: float | None = None,
+) -> dict[str, Any]:
+    """Safely prune stale ``cm-preflight-*`` temp dirs owned by this UID and stale git worktree metadata."""
+    scan_dir = Path(tempfile.gettempdir()) if tmp_dir is None else Path(tmp_dir)
+    eff_now = time.time() if now is None else float(now)
+    my_uid = os.getuid() if hasattr(os, "getuid") else None
+    removed_dirs: list[str] = []
+    with _ACTIVE_CLEANUP_LOCK:
+        active_dirs = set(_ACTIVE_TEMP_DIRS)
+    with suppress(OSError), os.scandir(scan_dir) as entries:
+        for entry in entries:
+            if not entry.name.startswith(_PREFLIGHT_TMP_PREFIXES):
+                continue
+            try:
+                if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                    continue
+                st = entry.stat(follow_symlinks=False)
+                entry_path = Path(entry.path)
+                if (my_uid is not None and st.st_uid != my_uid) or entry_path.resolve() in active_dirs:
+                    continue
+            except OSError:
+                continue
+            pid = _read_preflight_pid(entry_path)
+            if pid is not None:
+                if _pid_is_alive(pid):
+                    continue
+            elif (eff_now - st.st_mtime) < max_orphan_age_seconds or not _is_preflight_legacy_dir(entry_path):
+                continue
+            try:
+                re_st = os.lstat(entry_path)
+                if not stat.S_ISDIR(re_st.st_mode) or (my_uid is not None and re_st.st_uid != my_uid):
+                    continue
+            except OSError:
+                continue
+            shutil.rmtree(entry_path, ignore_errors=True)
+            if not entry_path.exists():
+                removed_dirs.append(str(entry_path))
+    return {"removed_dirs": removed_dirs, "git_pruned": _prune_preflight_git_worktrees(repo_root, tmp_dir=scan_dir)}
 
 
 def _canonical_token(raw: str) -> str:
@@ -270,6 +488,8 @@ def _run_bounded_subprocess(
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     popen = subprocess.Popen(list(cmd), **popen_kwargs)
     terminate_lock = threading.Lock()
+    with _ACTIVE_CLEANUP_LOCK:
+        _ACTIVE_SUBPROCESSES.add(popen)
     stdout_chunks: list[bytes] = []
     stderr_chunks: list[bytes] = []
     stdout_exceeded = [False]
@@ -331,6 +551,8 @@ def _run_bounded_subprocess(
             timed_out = True
             _terminate_process(popen, terminate_lock)
     finally:
+        with _ACTIVE_CLEANUP_LOCK:
+            _ACTIVE_SUBPROCESSES.discard(popen)
         if timed_out or stdout_exceeded[0] or stderr_exceeded[0] or popen.poll() is None:
             _terminate_process(popen, terminate_lock)
         for thread in threads:
@@ -747,8 +969,8 @@ def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
     if obj_proc.returncode != 0 or not obj_dir:
         raise PreflightError("GIT_ERROR", "unable to locate git object directory")
 
-    with tempfile.TemporaryDirectory(prefix="cm-preflight-git-") as iso_tmp:
-        iso_git = Path(iso_tmp) / "gitdir"
+    with _preflight_temp_dir("cm-preflight-git-") as iso_tmp:
+        iso_git = iso_tmp / "gitdir"
         iso_git.mkdir(mode=0o700)
         (iso_git / "refs").mkdir(mode=0o700)
         (iso_git / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
@@ -1284,10 +1506,18 @@ def _detached_head_worktree(repo_root: Path, head_sha: str, base_tmp: Path) -> I
     """Check out exact `head_sha` into an isolated detached worktree and always clean it up."""
     if HEX_SHA_RE.fullmatch(head_sha) is None:
         raise PreflightError("GIT_ERROR", "invalid head commit SHA for detached preflight worktree")
+    global _ATEXIT_REGISTERED
     worktree_path = base_tmp / "worktree"
-    worktree_resolved = worktree_path.resolve()
+    repo_resolved, worktree_resolved = repo_root.resolve(), worktree_path.resolve()
     active_exc = False
     add_succeeded = False
+    with _ACTIVE_CLEANUP_LOCK:
+        if not _ATEXIT_REGISTERED:
+            atexit.register(_cleanup_registered_preflight_resources)
+            _ATEXIT_REGISTERED = True
+        _ACTIVE_WORKTREES.add((repo_resolved, worktree_resolved))
+    sig_cm = _install_preflight_signal_handlers()
+    sig_cm.__enter__()
     try:
         add_proc = _run_git(
             repo_root,
@@ -1301,8 +1531,12 @@ def _detached_head_worktree(repo_root: Path, head_sha: str, base_tmp: Path) -> I
         active_exc = True
         raise
     finally:
-        should_cleanup = add_succeeded or worktree_path.exists()
-        if not should_cleanup:
+        with _ACTIVE_CLEANUP_LOCK:
+            still_registered = (repo_resolved, worktree_resolved) in _ACTIVE_WORKTREES
+            _ACTIVE_WORKTREES.discard((repo_resolved, worktree_resolved))
+        sig_cm.__exit__(None, None, None)
+        should_cleanup = (add_succeeded or worktree_path.exists()) and (still_registered or worktree_path.exists())
+        if not should_cleanup and still_registered:
             try:
                 list_proc = _run_git(repo_root, ("worktree", "list", "--porcelain"))
                 if list_proc.returncode == 0:
@@ -1337,8 +1571,7 @@ def default_lane_runner(request: PreflightLaneRequest) -> Mapping[str, Any]:
         cli = _resolve_cli("CODEX_CLI_PATH", "codex")
         env = {k: v for k, v in os.environ.items() if k not in SCRUBBED_ENV_KEYS}
         env["GIT_NO_REPLACE_OBJECTS"] = "1"
-        with tempfile.TemporaryDirectory(prefix="cm-preflight-codex-") as tmp:
-            tmp_path = Path(tmp)
+        with _preflight_temp_dir("cm-preflight-codex-") as tmp_path:
             _wire_scratch_tmpdir(env, tmp_path)
             out_path = tmp_path / "verdict.json"
             codex_effort = _resolve_effective_lane_effort("codex", request.effort, env={} if request.effort_resolved else None)
@@ -1381,8 +1614,7 @@ def default_lane_runner(request: PreflightLaneRequest) -> Mapping[str, Any]:
             *effort_args,
             "--json-schema", compact_schema,
         ]
-        with tempfile.TemporaryDirectory(prefix="cm-preflight-claude-") as tmp:
-            tmp_path = Path(tmp)
+        with _preflight_temp_dir("cm-preflight-claude-") as tmp_path:
             _wire_scratch_tmpdir(env, tmp_path)
             with _detached_head_worktree(repo_cwd, request.head_sha, tmp_path) as worktree_cwd:
                 proc = _exec_lane_subprocess("claude", cmd, cwd=worktree_cwd, prompt=request.prompt, timeout=request.timeout_seconds, env=env)
@@ -1395,8 +1627,7 @@ def default_lane_runner(request: PreflightLaneRequest) -> Mapping[str, Any]:
             return envelope["result"]
         return _parse_json_object(envelope["result"], lane="claude") if isinstance(envelope.get("result"), str) else envelope
     if request.lane == "antigravity":
-        with tempfile.TemporaryDirectory(prefix="cm-preflight-antigravity-") as tmp:
-            tmp_path = Path(tmp)
+        with _preflight_temp_dir("cm-preflight-antigravity-") as tmp_path:
             isolated_workspace = tmp_path / "workspace"
             isolated_workspace.mkdir(mode=0o700)
             os.chmod(isolated_workspace, 0o700)
@@ -1724,6 +1955,7 @@ def run_preflight(
             raise PreflightError("INVALID_BUDGET", f"{field_name} must be a positive integer")
 
     root = _resolve_git_toplevel(Path(repo_root).expanduser().resolve())
+    prune_stale_preflight_worktrees(root)
     diff = collect_local_diff(root, base_ref)
     repo_policy = _load_repo_policy(root, trusted_ref=diff.base_sha, load_profile=explicit_profile is None)
     repo_profile, repo_blockers = repo_policy.profile, repo_policy.blockers
