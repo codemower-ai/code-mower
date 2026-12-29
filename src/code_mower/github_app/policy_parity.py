@@ -126,7 +126,7 @@ def _read_strict_json_map(raw: str, fp: str) -> dict[str, Any]:
     if not isinstance(pl := _strict_json_obj(raw), Mapping) or any(not str(k).strip() for k in pl) or len(norm := {str(k).strip().lower(): v for k, v in pl.items()}) != len(pl):
         raise ValueError("config must be a JSON object with unique non-empty repo keys")
     return norm
-POLICY_PROJECTION_VERSION: int = 5  # Bump whenever _POLICY_PROJECTION_KEYS or projection defaults change.
+POLICY_PROJECTION_VERSION: int = 6  # Bump whenever _POLICY_PROJECTION_KEYS or projection defaults change.
 _POLICY_PROJECTION_KEYS = frozenset({
     *_PR_SIZE_KEYS,
     "p2_round_limit",
@@ -416,7 +416,7 @@ def extract_p2_round_findings(marker: Mapping[str, Any], *, body: str = "") -> t
 def _min_p2_eval_rounds(repo_policy: RepoPolicy, required_lanes: frozenset[str]) -> int:
     assert repo_policy.p2_round_limit is not None
     if not repo_policy.p2_limit_require_owner and len(required_lanes) >= 2:
-        return min(repo_policy.p2_round_limit, p2_cap.SINGLE_LANE_P2_CONVERGENCE_ROUNDS)
+        return min(repo_policy.p2_round_limit, p2_cap.single_lane_p2_convergence_rounds(repo_policy.policy_profile))
     return repo_policy.p2_round_limit
 def evaluate_p2_history(entries: Sequence[P2RoundEntry], *, current_head_sha: str, repo_policy: RepoPolicy, required_lanes: frozenset[str], current_ci_passed: bool, round_diffs: Mapping[tuple[str, str], tuple[tuple[str, ...], tuple[tuple[str, str], ...]]], round_ci_passed: Mapping[str, bool]) -> p2_cap.P2CapEvaluation | None:
     if repo_policy.p2_round_limit is None or not required_lanes or not current_ci_passed or not _FULL_SHA_RE.fullmatch(target := str(current_head_sha or "").strip().lower()):
@@ -427,7 +427,7 @@ def evaluate_p2_history(entries: Sequence[P2RoundEntry], *, current_head_sha: st
     diffs, reset_idx = {ordered[0]: ((), ())}, 0
     for idx in range(1, len(ordered)):
         reset_idx, diffs[ordered[idx]] = (idx, ((), ())) if (pair := round_diffs.get((ordered[idx - 1], ordered[idx]))) is None else (reset_idx, pair)
-    return None if (len(verified := set(ordered[reset_idx:])) < min_rounds or target not in verified) else _safe_api(p2_cap.evaluate_p2_cap, [p2_cap.AuditRoundRecord(e.head_sha, e.lane, e.p0, e.p1, e.p2, current_ci_passed if e.head_sha == target else bool(round_ci_passed.get(e.head_sha, False)), e.finding_ids, e.timestamp, e.finding_files, *diffs.get(e.head_sha, ((), ())), e.finding_titles) for e in entries if e.head_sha in verified and e.lane in required_lanes], current_head_sha=target, p2_round_limit=repo_policy.p2_round_limit, require_owner=repo_policy.p2_limit_require_owner, required_lanes=required_lanes, current_ci_passed=current_ci_passed)
+    return None if (len(verified := set(ordered[reset_idx:])) < min_rounds or target not in verified) else _safe_api(p2_cap.evaluate_p2_cap, [p2_cap.AuditRoundRecord(e.head_sha, e.lane, e.p0, e.p1, e.p2, current_ci_passed if e.head_sha == target else bool(round_ci_passed.get(e.head_sha, False)), e.finding_ids, e.timestamp, e.finding_files, *diffs.get(e.head_sha, ((), ())), e.finding_titles) for e in entries if e.head_sha in verified and e.lane in required_lanes], current_head_sha=target, p2_round_limit=repo_policy.p2_round_limit, require_owner=repo_policy.p2_limit_require_owner, required_lanes=required_lanes, current_ci_passed=current_ci_passed, single_lane_convergence_rounds=p2_cap.single_lane_p2_convergence_rounds(repo_policy.policy_profile))
 def find_winning_p2_graduation_marker(evaluation: p2_cap.P2CapEvaluation, *, comments: Sequence[Mapping[str, Any]], pr_number: int, head_sha: str, trusted_authors: Iterable[str], base_ref: str = "", base_sha: str = "", latest_base_change_at: str = "") -> tuple[int | None, int | str] | None:
     trusted, target, need = {a for raw in trusted_authors if (a := str(raw).strip().lower()) and a not in _FORBIDDEN_GRAD_AUTHORS}, head_sha.lower(), set(evaluation.remaining_finding_ids)
     for c in reversed(comments):
@@ -435,6 +435,7 @@ def find_winning_p2_graduation_marker(evaluation: p2_cap.P2CapEvaluation, *, com
             return (c.get("id") if type(c.get("id")) is int and c["id"] >= 1 else None), (ref if type(ref) is int else ref.strip())
     return None
 def resolve_p2_cap_verdict(evaluation: p2_cap.P2CapEvaluation | None, *, comments: Sequence[Mapping[str, Any]], pr_number: int, head_sha: str, protected_hits: Sequence[str], independent_passed: Sequence[str], trusted_authors: Iterable[str], base_ref: str = "", base_sha: str = "", latest_base_change_at: str = "") -> tuple[str, str, tuple[str, ...]] | None:
+    """Resolve P2-cap gate verdict; non-protected paths auto-graduate once logged, while protected security/governance paths require owner check-in."""
     if evaluation is None or not (evaluation.eligible or evaluation.owner_decision_required) or not independent_passed:
         return None
     if protected_hits or evaluation.owner_decision_required:

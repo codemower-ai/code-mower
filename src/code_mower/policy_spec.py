@@ -242,6 +242,7 @@ class PolicySpec:
 
 
 def _baseline_protected_paths(preset: str) -> tuple[str, ...]:
+    """Return non-weakening baseline protected paths (`solo`/`team`: governance/CI boundaries; `regulated`: +auth/security/migrations)."""
     return tuple(dict.fromkeys((*cm_config.DEFAULT_PROTECTED_PATHS, *REGULATED_BASELINE_PROTECTED_PATHS))) if preset == "regulated" else cm_config.DEFAULT_PROTECTED_PATHS
 
 

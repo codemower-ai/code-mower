@@ -62,6 +62,14 @@ class PolicyProfilesTests(unittest.TestCase):
         self.assertEqual((regulated.blocking_severities, regulated.advisory_severities, regulated.default_fail_on), (("P0", "P1", "P2"), ("P3",), "P2"))
         self.assertEqual((regulated.require_independent_peers, regulated.require_audit_evidence), (2, True))
         self.assertEqual(
+            dict(policy_profiles.DEFAULT_P2_ROUND_LIMIT_BY_PRESET),
+            {"solo": 2, "team": 4, "regulated": 6},
+        )
+        self.assertEqual(
+            tuple(policy_profiles.default_p2_round_limit_for_preset(p) for p in ("solo", "team", "regulated")),
+            (2, 4, 6),
+        )
+        self.assertEqual(
             regulated.to_dict(),
             {
                 "name": "regulated", "blocking_severities": ["P0", "P1", "P2"], "advisory_severities": ["P3"],
