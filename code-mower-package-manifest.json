@@ -1954,6 +1954,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/fleet_repo_checks.py",
+      "target": "src/code_mower/fleet_repo_checks.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/fleet_thin_upgrade.py",
       "target": "src/code_mower/fleet_thin_upgrade.py"
     },

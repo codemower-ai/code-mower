@@ -18,7 +18,7 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib import error as url_error, parse as url_parse
 
-from code_mower import cli, doctor, doctor_fleet, fleet_gh_api, fleet_health_checks, fleet_legacy_scan, fleet_thin_upgrade, worker, worker_service
+from code_mower import cli, doctor, doctor_fleet, fleet_gh_api, fleet_health_checks, fleet_legacy_scan, fleet_repo_checks, fleet_thin_upgrade, worker, worker_service
 from code_mower.package_manifest import PACKAGE_FILES
 from code_mower.doctor_checks.models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_WARN
 
@@ -1593,6 +1593,24 @@ class DoctorFleetTests(unittest.TestCase):
         self.assertTrue(fleet_legacy_scan._segment_has_cm_invocation(["code-mower", "codex-audit"]))
         self.assertTrue(fleet_legacy_scan._run_has_legacy_cm_cmd("bash <<< 'code-mower codex-audit'"))
         self.assertTrue(fleet_legacy_scan._workflow_has_cm_invocation({"jobs": {"audit": {"steps": [{"run": "code-mower codex-audit"}]}}}))
+
+    def test_fleet_repo_checks_reexports_and_manifest_contract(self) -> None:
+        for name in (
+            "MAX_FILE_BYTES", "_POLICY_SCHEMA_ERR_MAP", "_POLICY_YAML_ERR_MAP",
+            "_ZERO_WORKFLOW_AUTO_REMOVABLE", "_check_legacy_config_conflict", "_evaluate_pins",
+            "_fetch_file", "_fetch_file_with_sha", "_fetch_policy_spec", "_gh_paginated",
+            "_has_legacy_cm_workflows_at_ref", "_is_zero_workflow_auto_removable", "_norm_ver",
+            "_sanitize_policy_error", "_sanitize_wf_path", "_vers_equal", "_yaml_job_comments",
+        ):
+            self.assertIs(getattr(doctor_fleet, name), getattr(fleet_repo_checks, name), name)
+        self.assertIn("src/code_mower/fleet_repo_checks.py", {t for _, t, _ in PACKAGE_FILES})
+        self.assertEqual(fleet_repo_checks._norm_ver("v3.5.0"), "3.5.0")
+        self.assertTrue(fleet_repo_checks._vers_equal("3.5.0", "3.5.0"))
+        self.assertEqual(fleet_repo_checks._sanitize_wf_path(".github/workflows/bad\nname.yml"), ".github/workflows/badname.yml")
+        self.assertTrue(fleet_repo_checks._is_zero_workflow_auto_removable(".github/workflows/code-mower.yaml"))
+        self.assertEqual(fleet_repo_checks._yaml_job_comments("jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v3.5.0 # v3.5.0\n"), {("gate", "uses"): "v3.5.0"})
+        chk = fleet_repo_checks._evaluate_pins("owner/repo", [{"source": ".github/workflows/code-mower.yml", "ref": "v3.5.0", "comment": None, "kind": "git_ref"}], {}, "3.5.0", SHA_LATEST)
+        self.assertEqual(chk.status, STATUS_PASS)
 
     def test_default_gh_api_jittered_retry_and_non_retryable_fail_fast(self) -> None:
         ok_proc = subprocess.CompletedProcess(["gh"], 0, '{"ok": true}', "")

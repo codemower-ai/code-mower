@@ -243,6 +243,7 @@ PACKAGE_FILES = (
     ("src/code_mower/fleet_health_checks.py", "src/code_mower/fleet_health_checks.py", "core"),
     ("src/code_mower/fleet_heartbeat.py", "src/code_mower/fleet_heartbeat.py", "core"),
     ("src/code_mower/fleet_legacy_scan.py", "src/code_mower/fleet_legacy_scan.py", "core"),
+    ("src/code_mower/fleet_repo_checks.py", "src/code_mower/fleet_repo_checks.py", "core"),
     ("src/code_mower/fleet_thin_upgrade.py", "src/code_mower/fleet_thin_upgrade.py", "core"),
     ("src/code_mower/fleet_web_metadata.py", "src/code_mower/fleet_web_metadata.py", "core"),
     ("src/code_mower/doctor_checks/__init__.py", "src/code_mower/doctor_checks/__init__.py", "core"),
