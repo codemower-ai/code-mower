@@ -1598,7 +1598,7 @@ class DoctorFleetTests(unittest.TestCase):
         for name in (
             "CLOSED_PR_LOOKUP_PER_PAGE", "CONSISTENT_REPO_VARS", "CREDENTIAL_SECRET_NAMES",
             "CREDENTIAL_WORKFLOW_NAMES", "LABELER_WORKFLOW_NAMES", "MAX_BRANCH_PR_LOOKUPS",
-            "MAX_COMPARE_CHECKS", "MAX_FILE_BYTES", "RETIRED_REPO_VARS",
+            "MAX_COMPARE_CHECKS", "MAX_FILE_BYTES", "PruneBranchFn", "RETIRED_REPO_VARS",
             "_LABELER_APP_ID_RE", "_LABELER_APP_KEY_RE", "_POLICY_SCHEMA_ERR_MAP",
             "_POLICY_YAML_ERR_MAP", "_PYPROJECT_NAME_RE", "_PYPROJECT_VER_RE",
             "_RUNTIME_REF_RE", "_STANDALONE_OVR_RE", "_STANDALONE_REF_RE",
@@ -1607,7 +1607,7 @@ class DoctorFleetTests(unittest.TestCase):
             "_check_web_metadata", "_evaluate_fleet_vars", "_evaluate_pins",
             "_fetch_file", "_fetch_file_with_sha", "_fetch_policy_spec",
             "_format_orphan_summary", "_gh_paginated", "_has_legacy_cm_workflows_at_ref",
-            "_is_zero_workflow_auto_removable", "_norm_ver", "_sanitize_policy_error",
+            "_inspect_repo", "_is_zero_workflow_auto_removable", "_norm_ver", "_sanitize_policy_error",
             "_sanitize_wf_path", "_scan_closed_prs_for_branches", "_vers_equal",
             "_workflow_has_app_secrets", "_yaml_job_comments",
         ):
@@ -1627,6 +1627,8 @@ class DoctorFleetTests(unittest.TestCase):
         self.assertEqual(fleet_repo_checks._scan_closed_prs_for_branches(lambda *_a, **_kw: ([], 200, None), "owner/repo", "main", [], timeout=5.0), ({}, 0, 0, 0, 0, None))
         self.assertIsNone(fleet_repo_checks._check_web_metadata(lambda *_a, **_kw: (None, 404, "HTTP 404"), "owner/repo", "3.5.0", timeout=5.0))
         self.assertTrue(all(c.status in {STATUS_PASS, STATUS_WARN} for c in fleet_repo_checks._evaluate_fleet_vars([{"repo": "owner/repo", "vars": {}}])))
+        insp = fleet_repo_checks._inspect_repo("owner/repo", target_ver="3.5.0", target_sha=SHA_LATEST, prune_merged_branches=False, timeout=5.0, gh_host="github.com", gh_api=lambda *_a, **_kw: (None, 404, "HTTP 404"), prune_branch=lambda *_a: None)
+        self.assertEqual((insp["repo"], insp["checks"][0].name, insp["checks"][0].status), ("owner/repo", "fleet.repo.owner/repo.access", STATUS_FAIL))
 
     def test_default_gh_api_jittered_retry_and_non_retryable_fail_fast(self) -> None:
         ok_proc = subprocess.CompletedProcess(["gh"], 0, '{"ok": true}', "")

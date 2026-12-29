@@ -24,9 +24,8 @@ import subprocess
 import sys
 import tempfile
 import time
-import yaml
 
-from . import __version__, agent_setup as agent_setup, agent_sync_rules, config as cm_config, policy_spec, runners, self_update, upgrade as upgrade, worker
+from . import __version__, agent_setup as agent_setup, agent_sync_rules, policy_spec as policy_spec, runners, self_update, upgrade as upgrade, worker
 from .doctor_checks import detect_repo_slug
 from .doctor_checks.models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_WARN, DoctorCheck
 from .fleet_gh_api import (
@@ -119,6 +118,7 @@ from .fleet_repo_checks import (
     MAX_BRANCH_PR_LOOKUPS as MAX_BRANCH_PR_LOOKUPS,
     MAX_COMPARE_CHECKS as MAX_COMPARE_CHECKS,
     MAX_FILE_BYTES as MAX_FILE_BYTES,
+    PruneBranchFn as PruneBranchFn,
     RETIRED_REPO_VARS as RETIRED_REPO_VARS,
     _LABELER_APP_ID_RE as _LABELER_APP_ID_RE,
     _LABELER_APP_KEY_RE as _LABELER_APP_KEY_RE,
@@ -144,6 +144,7 @@ from .fleet_repo_checks import (
     _format_orphan_summary as _format_orphan_summary,
     _gh_paginated as _gh_paginated,
     _has_legacy_cm_workflows_at_ref as _has_legacy_cm_workflows_at_ref,
+    _inspect_repo as _inspect_repo,
     _is_zero_workflow_auto_removable as _is_zero_workflow_auto_removable,
     _norm_ver as _norm_ver,
     _sanitize_policy_error as _sanitize_policy_error,
@@ -210,7 +211,7 @@ _EPOCH_MS_RE = re.compile(r"^[1-9][0-9]{12}\Z", re.ASCII)
 _EPOCH_S_RE = re.compile(r"^[1-9][0-9]{9}\Z", re.ASCII)
 _ISO_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}\Z", re.ASCII)
 _ISO_DATETIME_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:[Zz]|[+-](?:0[0-9]|1[0-4]):[0-5][0-9])\Z", re.ASCII)
-RulesCheckFn, RunnerStatusFn, PruneBranchFn = Callable[[], tuple[Mapping[str, Any], int]], Callable[[str, str, float], Mapping[str, Any]], Callable[[str, str, str, float, str], str | None]
+RulesCheckFn, RunnerStatusFn = Callable[[], tuple[Mapping[str, Any], int]], Callable[[str, str, float], Mapping[str, Any]]
 
 @dataclass(frozen=True)
 class FleetReport:
@@ -324,220 +325,6 @@ def _resolve_target_release(*, target_version: str | None, offline: bool, timeou
     return ver, (gh_sha if gh_ver else None), DoctorCheck("fleet.release_target", STATUS_WARN, f"resolved v{ver} from {src} (partial lookup)" if (pypi_ver or gh_ver) else f"offline fallback to local CLI v{__version__}", detail={"source": src, "target_version": ver, "target_sha": gh_sha, "pypi_error": pypi_err, "github_error": gh_err})
 
 
-def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_merged_branches: bool, timeout: float, gh_host: str, gh_api: GhApiFn, prune_branch: PruneBranchFn) -> dict[str, Any]:
-    checks: list[DoctorCheck] = []
-    def _add(suffix: str, st: str, msg: str, **kw: Any) -> None:
-        checks.append(DoctorCheck(f"fleet.repo.{repo}.{suffix}", st, msg, **kw))
-    meta, _, meta_err = gh_api(f"repos/{repo}", timeout=timeout)
-    if meta_err is not None or not isinstance(meta, Mapping):
-        _add("access", STATUS_FAIL, f"cannot inspect {repo}: {meta_err or 'invalid response'}", detail={"repo": repo})
-        return {"repo": repo, "checks": checks, "vars": None, "vars_error": meta_err or "repo metadata unavailable"}
-    default_branch, owner_login, owner_type, has_forks, pins, pin_errs, legacy_pat_labeler = str(meta.get("default_branch") or "main"), repo.split("/", 1)[0], (str(meta["owner"].get("type") or "").strip().lower() if isinstance(meta.get("owner"), Mapping) else ""), (bool(meta.get("fork")) or int(meta.get("forks_count") or 0) > 0), [], {}, False
-    clone_host = (url_parse.urlsplit(str(meta.get("clone_url") or meta.get("html_url") or "")).hostname or "").lower()
-    wf_entries, wf_st, wf_err = gh_api(f"repos/{repo}/contents/.github/workflows", timeout=timeout)
-    wf_list_ok = wf_err is None and isinstance(wf_entries, list)
-    all_wf = sorted(str(e["path"]) for e in wf_entries if isinstance(e, Mapping) and e.get("type") == "file" and isinstance(e.get("path"), str) and e["path"].lower().endswith((".yml", ".yaml"))) if wf_list_ok else []
-    non_regular_wfs = sorted(str(e["path"]) for e in wf_entries if isinstance(e, Mapping) and e.get("type") != "file" and isinstance(e.get("path"), str) and e["path"].lower().endswith((".yml", ".yaml"))) if wf_list_ok else []
-    has_non_regular_wf = bool(non_regular_wfs)
-    if (wf_err is not None and wf_st != 404) or (wf_err is None and not isinstance(wf_entries, list)) or has_non_regular_wf or len(all_wf) > MAX_WORKFLOW_FILES:
-        pin_errs[".github/workflows"] = (
-            wf_err if (wf_err is not None and wf_st != 404)
-            else ("unexpected .github/workflows listing" if (wf_err is None and not isinstance(wf_entries, list))
-                  else ("non-regular workflow entry in .github/workflows" if has_non_regular_wf
-                        else f"workflow count ({len(all_wf)}) exceeds scan limit ({MAX_WORKFLOW_FILES})"))
-        )
-    has_standalone_pin, has_step_cm_uses, legacy_cm_wfs_set = False, False, set(non_regular_wfs)
-    legacy_cm_wfs_set.update(wf for wf in all_wf if _is_legacy_cm_workflow_name(wf))
-    for path in [*all_wf[:MAX_WORKFLOW_FILES], STANDALONE_PIN_PATH]:
-        text, st_code, err = _fetch_file(gh_api, repo, path, timeout=timeout)
-        if err is not None and (st_code != 404 or path != STANDALONE_PIN_PATH):
-            pin_errs[path] = err
-            if Path(path).name.lower() in LABELER_WORKFLOW_NAMES: legacy_pat_labeler = True  # noqa: E701
-        elif err is None and text is not None:
-            if path == STANDALONE_PIN_PATH:
-                has_standalone_pin = True
-            non_cmt = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
-            if path.endswith(".env"):
-                if any(um.group("url").rstrip("/").lower() not in _UPSTREAM_URLS for um in _STANDALONE_URL_RE.finditer(non_cmt)):
-                    pin_errs[f"{path}:source_url"] = "unexpected standalone repo URL"
-                if _STANDALONE_OVR_RE.search(non_cmt):
-                    pin_errs[f"{path}:standalone_override"] = "unpinned standalone command/path override"
-                pins.extend({"source": path, "ref": m.group("ref"), "comment": None, "kind": "git_ref"} for m in _STANDALONE_REF_RE.finditer(non_cmt))
-            else:
-                is_lbl_wf = Path(path).name.lower() in LABELER_WORKFLOW_NAMES
-                try:
-                    parsed_wf, job_cmts = yaml.load(text, Loader=yaml.BaseLoader), _yaml_job_comments(text)
-                except (yaml.YAMLError, ValueError, TypeError, RecursionError) as exc:
-                    pin_errs[path] = f"YAML parse error ({exc.__class__.__name__})"
-                    if is_lbl_wf: legacy_pat_labeler = True  # noqa: E701
-                    continue
-                if is_lbl_wf and not _workflow_has_app_secrets(parsed_wf):
-                    legacy_pat_labeler = True
-                if _workflow_has_cm_invocation(parsed_wf):
-                    has_step_cm_uses = True
-                    legacy_cm_wfs_set.add(path)
-                if isinstance(parsed_wf, Mapping) and isinstance(jobs := parsed_wf.get("jobs"), Mapping):
-                    wf_pins = []
-                    for jn, j in jobs.items():
-                        if isinstance(j, Mapping) and isinstance(u := j.get("uses"), str) and u.lower().startswith("codemower-ai/code-mower/.github/workflows/") and "@" in u:
-                            u_path, r = (p.strip() for p in u.rsplit("@", 1))
-                            rr = str(j["with"]["runtime_ref"]).strip() if (isinstance(j.get("with"), Mapping) and j["with"].get("runtime_ref") is not None) else ""
-                            wf_pins.append({"source": path, "ref": r, "comment": job_cmts.get((str(jn), "uses")), "kind": "git_ref"})
-                            if rr: wf_pins.append({"source": path, "ref": rr, "comment": job_cmts.get((str(jn), "runtime_ref")), "kind": "git_ref"})  # noqa: E701
-                            elif u_path.lower() in _REQ_RUNTIME_REUSABLES: pin_errs[f"{path}:{jn}.runtime_ref"] = "missing required runtime_ref"  # noqa: E701
-                    env_maps = [e for e in (parsed_wf.get("env"), *(j.get("env") for j in jobs.values() if isinstance(j, Mapping)), *(s.get("env") for j in jobs.values() if isinstance(j, Mapping) and isinstance(j.get("steps"), list) for s in j["steps"] if isinstance(s, Mapping))) if isinstance(e, Mapping)]
-                    for em in env_maps:
-                        if any(isinstance(em.get(k), str) and em[k].strip() for k in _STANDALONE_OVR_KEYS):
-                            pin_errs[f"{path}:standalone_override"] = "unpinned standalone command/path override"
-                        if isinstance(su := em.get("CODE_MOWER_STANDALONE_REPO_URL"), str) and (su_c := su.strip()):
-                            if "${{" in su_c or su_c.rstrip("/").lower() not in _UPSTREAM_URLS:
-                                pin_errs[f"{path}:source_url"] = "unverifiable or unexpected standalone repo URL"
-                        if isinstance(sr := em.get("CODE_MOWER_STANDALONE_REF"), str) and (sr_c := sr.strip()):
-                            if "${{" in sr_c: pin_errs[f"{path}:standalone_ref"] = "unverifiable dynamic standalone ref"  # noqa: E701
-                            else: wf_pins.append({"source": path, "ref": sr_c, "comment": None, "kind": "git_ref"})  # noqa: E701
-                else:
-                    wf_uses = [{"source": path, "ref": m.group("ref"), "comment": m.group("comment"), "kind": "git_ref"} for m in _WORKFLOW_USES_RE.finditer(non_cmt)]
-                    wf_pins = wf_uses + ([{"source": path, "ref": m.group("ref"), "comment": m.group("comment"), "kind": "git_ref"} for m in _RUNTIME_REF_RE.finditer(non_cmt)] if wf_uses else [])
-                pins.extend(wf_pins)
-    pol_spec, pol_err, pol_invalid, pol_ref = _fetch_policy_spec(gh_api, repo, timeout=timeout, default_branch=default_branch)
-    if pol_err is not None and not pol_invalid:
-        pin_errs[policy_spec.POLICY_SPEC_PATH] = pol_err
-    elif pol_spec is not None and (conflict_err := _check_legacy_config_conflict(gh_api, repo, timeout=timeout, ref=pol_ref)):
-        if conflict_err.startswith("ambiguous"):
-            pol_err, pol_invalid = conflict_err, True
-        else:
-            pin_errs[cm_config.LEGACY_CONFIG_REL_PATH] = conflict_err
-        pol_spec = None
-    legacy_cm_wfs_set.update(str(p.get("source") or "") for p in pins if str(p.get("source") or "").startswith(".github/workflows/"))
-    legacy_cm_wfs = sorted(legacy_cm_wfs_set)
-    has_legacy_cm_wf = (".github/workflows" in pin_errs) or has_non_regular_wf or has_step_cm_uses or bool(legacy_cm_wfs)
-    if (
-        pol_spec is not None
-        and pol_err is None
-        and pol_spec.gate_publisher == "cloud_app"
-        and pol_ref is not None
-        and not has_legacy_cm_wf
-        and not has_standalone_pin
-        and not pins
-        and not pin_errs
-    ):
-        _, _, pin_ref_st, pin_ref_err = _fetch_file_with_sha(gh_api, repo, STANDALONE_PIN_PATH, timeout=timeout, ref=pol_ref)
-        if pin_ref_err is None or (isinstance(pin_ref_err, str) and pin_ref_err.startswith("non-regular file type:")):
-            pin_errs[STANDALONE_PIN_PATH] = "standalone pin detected at policy revision (repository changed during inspection)"
-        elif pin_ref_st != 404:
-            pin_errs[STANDALONE_PIN_PATH] = pin_ref_err
-        else:
-            has_wf_at_ref, wf_ref_err = _has_legacy_cm_workflows_at_ref(gh_api, repo, pol_ref, timeout=timeout)
-            if wf_ref_err is not None:
-                pin_errs[".github/workflows"] = wf_ref_err
-            elif has_wf_at_ref:
-                pin_errs[".github/workflows"] = "legacy workflow detected at policy revision (repository changed during inspection)"
-    is_pure_zero_workflow = (
-        pol_spec is not None
-        and pol_err is None
-        and pol_spec.gate_publisher == "cloud_app"
-        and pol_ref is not None
-        and not has_legacy_cm_wf
-        and not has_standalone_pin
-        and not pins
-        and not pin_errs
-    )
-    if not is_pure_zero_workflow and not pins and not pin_errs and not pol_invalid:
-        py_text, py_st, py_err = _fetch_file(gh_api, repo, "pyproject.toml", timeout=timeout)
-        if py_err is not None and py_st != 404:
-            pin_errs["pyproject.toml"] = py_err
-        elif py_err is None and py_text and _PYPROJECT_NAME_RE.search(py_text) and (m := _PYPROJECT_VER_RE.search(py_text)):
-            pins.append({"source": "pyproject.toml", "ref": m.group(1), "comment": None})
-    has_cm_workflows = (".github/workflows" in pin_errs) or any(str(p.get("source") or "").startswith(".github/workflows/") for p in pins) or any(Path(wf).name.lower() in CREDENTIAL_WORKFLOW_NAMES for wf in all_wf)
-    checks.extend([
-        _evaluate_pins(
-            repo, pins, pin_errs, target_ver, target_sha,
-            zero_workflow_policy=(pol_spec if is_pure_zero_workflow else None),
-            policy_invalid_error=(pol_err if pol_invalid else None),
-            policy_spec_obj=pol_spec,
-            legacy_workflows=legacy_cm_wfs,
-        ),
-        _check_branch_protection(gh_api, repo, default_branch, timeout=timeout),
-        _check_repo_credentials(gh_api, repo, timeout=timeout, has_cm_workflows=has_cm_workflows, legacy_pat_labeler=legacy_pat_labeler, cloud_zero_workflow=is_pure_zero_workflow),
-        *([w] if (w := _check_web_metadata(gh_api, repo, target_ver, timeout=timeout)) else []),
-    ])
-    raw_vars, vars_trunc, vars_err = _gh_paginated(gh_api, f"repos/{repo}/actions/variables", timeout=timeout, item_key="variables")
-    vars_err, repo_vars = ("repo variables list truncated", None) if vars_trunc else (vars_err, ({str(v["name"]): str(v.get("value", "")).strip() for v in raw_vars if isinstance(v, Mapping) and isinstance(v.get("name"), str)} if (vars_err is None and raw_vars is not None) else None))
-    open_prs, open_trunc, open_err = _gh_paginated(gh_api, f"repos/{repo}/pulls?state=open", timeout=timeout)
-    open_refs, open_items = set(), []
-    if open_err is not None or open_prs is None:
-        _add("open_prs", STATUS_FAIL, f"failed to list open PRs: {open_err}", detail={"repo": repo})
-    else:
-        for pr in (p for p in open_prs if isinstance(p, Mapping)):
-            h_ref, b_ref = (str((pr.get("head") or {}).get("ref") or "") if isinstance(pr.get("head"), Mapping) else ""), (str((pr.get("base") or {}).get("ref") or "") if isinstance(pr.get("base"), Mapping) else "")
-            open_refs.update(r for r in (h_ref, b_ref) if r)
-            open_items.append({"number": pr.get("number"), "head_ref": h_ref, "base_ref": b_ref, "draft": bool(pr.get("draft", False))})
-        pr_nums = ", ".join(f"#{p['number']}" for p in open_items[:5] if p.get("number") is not None)
-        _add("open_prs", STATUS_WARN if open_items else STATUS_PASS, (f"{len(open_items)} open PR(s): {pr_nums}" + ("..." if len(open_items) > 5 else "")) if open_items else "0 open PRs", detail={"repo": repo, "count": len(open_items), "truncated": open_trunc, "pull_requests": open_items})
-    branches, br_trunc, br_err = _gh_paginated(gh_api, f"repos/{repo}/branches", timeout=timeout)
-    if br_err is not None or branches is None or open_err is not None:
-        _add("orphan_branches", STATUS_FAIL, f"cannot inspect branches safely: {br_err or open_err}", detail={"repo": repo})
-    else:
-        candidates = [
-            (name, sha)
-            for name, sha in sorted(((str(b.get("name") or ""), str((b.get("commit") or {}).get("sha") or "").lower() if isinstance(b.get("commit"), Mapping) else "") for b in branches if isinstance(b, Mapping) and not bool(b.get("protected"))), key=lambda pair: pair[0])
-            if _safe_ref(name) and name != default_branch and name not in open_refs and _SHA40_RE.fullmatch(sha)
-        ]
-        merged_commits, closed_prs_scanned, closed_pages_scanned, closed_skipped, closed_per_branch_trunc, closed_err = _scan_closed_prs_for_branches(gh_api, repo, default_branch, candidates, owner_login=owner_login, timeout=timeout)
-        closed_trunc = bool(closed_skipped or closed_per_branch_trunc)
-        confirmed, squash_only, cmp_calls, cmp_errors, cmp_skipped, unconfirmed = [], [], 0, 0, 0, 0
-        for name, sha in candidates:
-            if (msha := merged_commits.get((name, sha))) is None: unconfirmed += 1; continue  # noqa: E701, E702
-            if cmp_calls >= MAX_COMPARE_CHECKS or not _safe_ref(default_branch): cmp_skipped += 1; continue  # noqa: E701, E702
-            cmp_calls += 1
-            cd, _, ce = gh_api(f"repos/{repo}/compare/{url_parse.quote(default_branch, safe='/')}...{sha}", timeout=timeout)
-            if ce is not None or not isinstance(cd, Mapping): cmp_errors += 1  # noqa: E701
-            elif cd.get("status") in {"behind", "identical"} and cd.get("ahead_by") == 0: confirmed.append((name, sha))  # noqa: E701
-            elif cmp_calls >= MAX_COMPARE_CHECKS: cmp_skipped += 1  # noqa: E701
-            else:
-                cmp_calls += 1
-                mcd, _, mce = gh_api(f"repos/{repo}/compare/{url_parse.quote(default_branch, safe='/')}...{msha}", timeout=timeout)
-                if mce is not None or not isinstance(mcd, Mapping): cmp_errors += 1  # noqa: E701
-                elif mcd.get("status") in {"behind", "identical"} and mcd.get("ahead_by") == 0: squash_only.append(name)  # noqa: E701
-        incomplete, conf_names = [
-            *([f"closed PR lookup failed ({closed_err})"] if closed_err else []),
-            *(["branch list truncated"] if br_trunc else []),
-            *([f"{cmp_errors} compare call(s) failed"] if cmp_errors else []),
-            *([f"{cmp_skipped} branch(es) exceeded compare cap"] if cmp_skipped else []),
-            *([f"closed PR lookup capped at {MAX_BRANCH_PR_LOOKUPS} branch(es); {closed_skipped} candidate branch(es) skipped"] if closed_skipped else []),
-            *([f"closed PR lookup capped at {CLOSED_PR_LOOKUP_PER_PAGE} PR(s) per branch; {closed_per_branch_trunc} candidate branch(es) unmatched"] if closed_per_branch_trunc else []),
-        ], [n for n, _ in confirmed]
-        scan_meta = {"candidate_branches": len(candidates), "closed_prs_scanned": closed_prs_scanned, "closed_pr_pages_scanned": closed_pages_scanned, "closed_pr_history_truncated": closed_trunc, "unconfirmed_branches": unconfirmed}
-        if prune_merged_branches and confirmed and (open_trunc or closed_err):
-            _add("orphan_branches", STATUS_FAIL, "refusing to prune branches because open PR list was truncated" if open_trunc else f"refusing to prune branches because closed PR lookup failed ({closed_err})", detail={"repo": repo, "confirmed_merged": conf_names, "squash_merged": squash_only, "incomplete": incomplete, **scan_meta})
-        elif prune_merged_branches and confirmed:
-            pruned, prune_errors, eff_host = [], {}, (clone_host or gh_host)
-            for bname, exp_sha in confirmed:
-                err_msg: str | None = (f"host mismatch ({clone_host} != {gh_host})" if (clone_host and clone_host != gh_host.lower()) else ("automatic pruning disabled on forks or forked repos (may back cross-repo PRs)" if has_forks else None))
-                if err_msg is None:
-                    live_meta, _, lm_err = gh_api(f"repos/{repo}", timeout=timeout)
-                    ok_m = lm_err is None and isinstance(live_meta, Mapping)
-                    live_def, live_full, live_owner = (str(live_meta.get("default_branch") or ""), str(live_meta.get("full_name") or ""), str((live_meta.get("owner") or {}).get("login") or owner_login) if isinstance(live_meta.get("owner"), Mapping) else owner_login) if ok_m else ("", "", owner_login)
-                    if not ok_m or not live_def or live_def != default_branch or bname == live_def or bool(live_meta.get("fork")) or int(live_meta.get("forks_count") or 0) > 0 or (live_full and live_full.lower() != repo.lower()):
-                        err_msg = lm_err or "repo metadata changed before prune"
-                    else:
-                        (live_def_br, _, ld_err), (live_prot, _, lp_err), (live_br, _, lb_err) = gh_api(f"repos/{repo}/branches/{url_parse.quote(live_def, safe='')}", timeout=timeout), gh_api(f"repos/{repo}/branches/{url_parse.quote(live_def, safe='')}/protection", timeout=timeout), gh_api(f"repos/{repo}/branches/{url_parse.quote(bname, safe='')}", timeout=timeout)
-                        prot_ok = lp_err is None and isinstance(live_prot, Mapping) and isinstance(afp := live_prot.get("allow_force_pushes"), Mapping) and afp.get("enabled") is False and isinstance(adl := live_prot.get("allow_deletions"), Mapping) and adl.get("enabled") is False and isinstance(ea := live_prot.get("enforce_admins"), Mapping) and ea.get("enabled") is True
-                        if ld_err is not None or not isinstance(live_def_br, Mapping) or not bool(live_def_br.get("protected")) or not prot_ok or lb_err is not None or not isinstance(live_br, Mapping) or bool(live_br.get("protected")) or str((live_br.get("commit") or {}).get("sha") or "").lower() != exp_sha:
-                            err_msg = ld_err or lp_err or lb_err or "default branch lacks non-rewritable protection or branch state changed before prune"
-                        else:
-                            q_h, q_b = url_parse.quote(f"{live_owner}:{bname}", safe=""), url_parse.quote(bname, safe="")
-                            (oh, _, ohe), (ob, _, obe), (live_cmp, _, lc_err) = gh_api(f"repos/{repo}/pulls?state=open&head={q_h}&per_page=1", timeout=timeout), gh_api(f"repos/{repo}/pulls?state=open&base={q_b}&per_page=1", timeout=timeout), gh_api(f"repos/{repo}/compare/{url_parse.quote(live_def, safe='/')}...{exp_sha}", timeout=timeout)
-                            err_msg = (ohe or obe or lc_err or "live prune safety recheck failed") if (ohe is not None or obe is not None or lc_err is not None or not isinstance(oh, list) or not isinstance(ob, list) or not isinstance(live_cmp, Mapping)) else ("commit no longer contained in protected default branch" if (live_cmp.get("status") not in {"behind", "identical"} or live_cmp.get("ahead_by") != 0) else ("branch referenced by open PR" if (oh or ob) else prune_branch(repo, bname, exp_sha, timeout, eff_host)))
-                (prune_errors.__setitem__(bname, err_msg) if err_msg else pruned.append(bname))
-            prune_notes = [*([f"{len(squash_only)} squash-merged retained for manual review"] if squash_only else []), *incomplete]
-            prune_msg = (f"pruned {len(pruned)} merged branch(es); {len(prune_errors)} failed" if prune_errors else f"pruned {len(pruned)} confirmed already-merged branch(es)") + (f" ({'; '.join(prune_notes)})" if prune_notes else "")
-            _add("orphan_branches", STATUS_FAIL if (prune_errors or closed_err or cmp_errors) else (STATUS_WARN if (incomplete or squash_only) else STATUS_PASS), prune_msg, detail={"repo": repo, "confirmed_merged": conf_names, "squash_merged": squash_only, "pruned": pruned, "prune_errors": prune_errors, "incomplete": incomplete, **scan_meta})
-        else:
-            st = STATUS_FAIL if (closed_err or cmp_errors) else (STATUS_WARN if (confirmed or squash_only or incomplete) else STATUS_PASS)
-            msg, rem = _format_orphan_summary(conf_names, squash_only, incomplete)
-            _add("orphan_branches", st, msg, detail={"repo": repo, "confirmed_merged": conf_names, "squash_merged": squash_only, "pruned": [], "incomplete": incomplete, **scan_meta}, remediation=rem)
-    return {"repo": repo, "owner_type": owner_type, "checks": checks, "vars": repo_vars, "vars_error": vars_err}
 def _check_agent_rules(rules_check_fn: RulesCheckFn | None, *, env: Mapping[str, str], home: Path | None, cwd: Path | None) -> DoctorCheck:
     try: payload, rc = rules_check_fn() if rules_check_fn is not None else agent_sync_rules.run_sync_rules(check=True, env=env, home=home, cwd=cwd)  # noqa: E701
     except agent_sync_rules.AgentSyncError as exc: return DoctorCheck("fleet.agent_rules", STATUS_FAIL, f"agent rules check failed: {exc.message}", detail={"code": exc.code})  # noqa: E701
