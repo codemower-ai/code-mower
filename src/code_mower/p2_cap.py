@@ -16,7 +16,15 @@ except ImportError:  # pragma: no cover - standalone tools/ copy fallback
     DEFAULT_P2_ROUND_LIMIT, DEFAULT_P2_LIMIT_REQUIRE_OWNER = 4, False
     SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 
+SOLO_SINGLE_LANE_P2_CONVERGENCE_ROUNDS = 2
 SINGLE_LANE_P2_CONVERGENCE_ROUNDS = 3
+
+
+def single_lane_p2_convergence_rounds(policy_profile: str | None = None) -> int:
+    """Return the single-lane P2 convergence threshold (`solo`: 2 rounds; `team`/default: 3 rounds)."""
+    if isinstance(policy_profile, str) and policy_profile.strip().lower() == "solo":
+        return SOLO_SINGLE_LANE_P2_CONVERGENCE_ROUNDS
+    return SINGLE_LANE_P2_CONVERGENCE_ROUNDS
 
 P2_CAP_GRADUATION_MARKER_PREFIX = "<!-- CODE_MOWER_P2_CAP_GRADUATED:"
 P2_FOLLOWUP_LABEL = "code-mower:p2-followup"
@@ -440,11 +448,13 @@ def evaluate_p2_cap(
     p2_round_limit: int | None = DEFAULT_P2_ROUND_LIMIT,
     require_owner: bool = DEFAULT_P2_LIMIT_REQUIRE_OWNER,
     required_lanes: Iterable[str] | None = None, current_ci_passed: bool | None = None,
+    single_lane_convergence_rounds: int = SINGLE_LANE_P2_CONVERGENCE_ROUNDS,
 ) -> P2CapEvaluation:
     """Count anti-gaming P2-only rounds and evaluate graduation eligibility."""
     target_sha = _check_sha(current_head_sha, name="current_head_sha")
     if p2_round_limit is not None:
         _check_int(p2_round_limit, "p2_round_limit", min_value=1)
+    _check_int(single_lane_convergence_rounds, "single_lane_convergence_rounds", min_value=1)
     if not isinstance(require_owner, bool):
         raise ValueError("require_owner must be a bool")
     if current_ci_passed is not None and not isinstance(current_ci_passed, bool):
@@ -962,7 +972,7 @@ def evaluate_p2_cap(
             return _result(False, reason)
     if counted_rounds >= p2_round_limit:
         return _result(False, "owner_decision_required") if require_owner else _result(True, "p2_round_limit_reached")
-    single_lane_limit = min(p2_round_limit, SINGLE_LANE_P2_CONVERGENCE_ROUNDS)
+    single_lane_limit = min(p2_round_limit, single_lane_convergence_rounds)
     if (
         not require_owner
         and required_lanes_norm is not None

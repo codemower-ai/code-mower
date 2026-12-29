@@ -41,7 +41,7 @@ class P2CapConfigTests(unittest.TestCase):
         self.assertEqual((cfg_mod.validate_config(base), cfg_mod.p2_cap_config_from_config(base)), ([], cfg_mod.P2CapConfig(4, False, "auto")))
         no_audit = {k: v for k, v in base.items() if k != "audit"}
         self.assertEqual((cfg_mod.validate_config(no_audit), cfg_mod.p2_cap_config_from_config(no_audit).p2_round_limit), ([], 4))
-        for prof, want_limit, want_owner in (("solo", 3, False), ("team", 4, False), ("regulated", 6, True)):
+        for prof, want_limit, want_owner in (("solo", 2, False), ("team", 4, False), ("regulated", 6, True)):
             p2_prof = cfg_mod.p2_cap_config_from_config({**base, "audit": {**base["audit"], "policy_profile": prof}})
             self.assertEqual((p2_prof.p2_round_limit, p2_prof.p2_limit_require_owner), (want_limit, want_owner))
         for patch, exp in (({"p2_round_limit": 1, "p2_limit_require_owner": True, "p2_followup_issue": 42}, cfg_mod.P2CapConfig(1, True, 42)), ({"p2_round_limit": None, "p2_limit_require_owner": False, "p2_followup_issue": "auto"}, cfg_mod.P2CapConfig(None, False, "auto")), ({"p2_round_limit": "8", "p2_followup_issue": "123"}, cfg_mod.P2CapConfig(8, False, 123))):
@@ -657,6 +657,35 @@ class P2CapEvaluatorTests(unittest.TestCase):
             _rec(a3, "claude", 0, 0, 0, True, (), "2026-04-03T12:03:00Z", files=(), changed=("src/b.py",)),
         ]
         self.assertEqual(p2_cap.evaluate_p2_cap(alt3, current_head_sha=a3, p2_round_limit=4, required_lanes=("codex", "claude")).reason, "below_p2_round_limit")
+        # Solo 2-round cap and 2-round single-lane convergence graduate at round 2; invalid threshold fails closed.
+        self.assertEqual(
+            (
+                p2_cap.single_lane_p2_convergence_rounds("solo"),
+                p2_cap.single_lane_p2_convergence_rounds("SOLO"),
+                p2_cap.single_lane_p2_convergence_rounds("team"),
+                p2_cap.single_lane_p2_convergence_rounds("regulated"),
+                p2_cap.single_lane_p2_convergence_rounds(None),
+            ),
+            (2, 2, 3, 3, 3),
+        )
+        r2 = _pair(2)
+        head2 = r2[-1].head_sha
+        ev_solo_default = p2_cap.evaluate_p2_cap(r2, current_head_sha=head2, p2_round_limit=2, required_lanes=("codex", "claude"), single_lane_convergence_rounds=2)
+        ev_solo_cap4 = p2_cap.evaluate_p2_cap(r2, current_head_sha=head2, p2_round_limit=4, required_lanes=("codex", "claude"), single_lane_convergence_rounds=2)
+        ev_team_cap4 = p2_cap.evaluate_p2_cap(r2, current_head_sha=head2, p2_round_limit=4, required_lanes=("codex", "claude"))
+        ev_solo_both = p2_cap.evaluate_p2_cap(_pair(2, peer_p2_at={2}), current_head_sha=head2, p2_round_limit=4, required_lanes=("codex", "claude"), single_lane_convergence_rounds=2)
+        self.assertEqual(
+            (
+                (ev_solo_default.eligible, ev_solo_default.reason, ev_solo_default.counted_rounds, ev_solo_default.limit),
+                (ev_solo_cap4.eligible, ev_solo_cap4.reason, ev_solo_cap4.counted_rounds, ev_solo_cap4.limit),
+                (ev_team_cap4.eligible, ev_team_cap4.reason),
+                (ev_solo_both.eligible, ev_solo_both.reason),
+            ),
+            ((True, "p2_round_limit_reached", 2, 2), (True, "p2_single_lane_convergence_reached", 2, 2), (False, "below_p2_round_limit"), (False, "below_p2_round_limit")),
+        )
+        for bad_conv in (0, -1, True):
+            with self.assertRaises(ValueError):
+                p2_cap.evaluate_p2_cap(r2, current_head_sha=head2, p2_round_limit=4, single_lane_convergence_rounds=bad_conv)  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

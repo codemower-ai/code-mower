@@ -15,7 +15,7 @@ import sys
 from typing import Any, Callable, Collection, Mapping, Sequence
 
 from . import audit_labeler_lib, audit_publication, decisions as cm_decisions, yaml_subset
-from .p2_cap import AuditRoundRecord, P2_CAP_GRADUATION_MARKER_PREFIX, P2FollowupFinding, SINGLE_LANE_P2_CONVERGENCE_ROUNDS, _FULL_SHA_RE, _parse_timestamp, evaluate_p2_cap
+from .p2_cap import AuditRoundRecord, P2_CAP_GRADUATION_MARKER_PREFIX, P2FollowupFinding, _FULL_SHA_RE, _parse_timestamp, evaluate_p2_cap, single_lane_p2_convergence_rounds
 from .p2_graduation import CommandRunner, FollowupIssueComment, GhP2GraduationIO, P2_OWNER_CHECKIN_MARKER_PREFIX, P2GraduationIO, _check_int, _check_repo, _check_sha, _default_runner, _normalize_trusted_authors, _truncate_desc, execute_p2_graduation, format_p2_owner_checkin_comment
 
 try:
@@ -99,7 +99,7 @@ except ImportError:  # pragma: no cover - standalone tools/ copy fallback
         raw_prof = raw_audit.get("policy_profile", "team") if "policy_profile" in raw_audit else "team"
         if not isinstance(raw_prof, str) or (prof_name := raw_prof.strip().lower()) not in _PROFILE_BLOCKERS:
             raise ValueError("audit.policy_profile must be solo, team, or regulated")
-        default_limit = {"solo": 3, "team": 4, "regulated": 6}[prof_name]
+        default_limit = {"solo": 2, "team": 4, "regulated": 6}[prof_name]
         return P2CapConfig(parse_p2_round_limit(raw_audit["p2_round_limit"]) if "p2_round_limit" in raw_audit else default_limit, parse_p2_limit_require_owner(raw_audit["p2_limit_require_owner"]) if "p2_limit_require_owner" in raw_audit else (prof_name == "regulated"), parse_p2_followup_issue(raw_audit["p2_followup_issue"]) if "p2_followup_issue" in raw_audit else "auto", parse_protected_paths(raw_audit["protected_paths"]) if "protected_paths" in raw_audit else DEFAULT_PROTECTED_PATHS)
 
 P2_CAP_OWNER_DECISION_MARKER_PREFIX = "<!-- CODE_MOWER_P2_CAP_OWNER_DECISION:"
@@ -335,6 +335,9 @@ def p2_cap_json_from_config(config: Mapping[str, Any], *, owner_decision_label: 
         payload["ci_discovery_incomplete"] = True
     if effective_limit is not None and cfg.protected_paths != DEFAULT_PROTECTED_PATHS:
         payload["protected_paths"] = list(cfg.protected_paths)
+    raw_audit = config.get("audit")
+    if emitted_limit is not None and isinstance(raw_audit, Mapping) and isinstance(raw_prof := raw_audit.get("policy_profile"), str) and raw_prof.strip().lower() == "solo":
+        payload["policy_profile"] = "solo"
     return json.dumps(payload, separators=(",", ":"), sort_keys=True)
 
 
@@ -357,6 +360,10 @@ def parse_p2_cap_json(raw: str | Mapping[str, Any] | None) -> tuple[P2CapConfig,
             _normalize_conditional_ci_workflows(data["conditional_ci_workflows"])
         if "ci_discovery_incomplete" in data and not isinstance(data["ci_discovery_incomplete"], bool):
             return None
+        if "policy_profile" in data:
+            raw_prof = data["policy_profile"]
+            if not isinstance(raw_prof, str) or raw_prof.strip().lower() not in {"solo", "team", "regulated"}:
+                return None
         return P2CapConfig(limit, req_owner, followup, prot_paths), (_check_owner_label(raw_lbl) if raw_lbl else ""), ci_wfs
     except (ValueError, TypeError, json.JSONDecodeError):
         return None
@@ -1077,6 +1084,8 @@ def evaluate_and_graduate_from_gate(
         ci_default_branches = _normalize_ci_default_branches(raw_p2_obj["ci_default_branches"]) if isinstance(raw_p2_obj, Mapping) and "ci_default_branches" in raw_p2_obj else ()
         conditional_ci_workflows = _normalize_conditional_ci_workflows(raw_p2_obj["conditional_ci_workflows"]) if isinstance(raw_p2_obj, Mapping) and "conditional_ci_workflows" in raw_p2_obj else ()
         ci_discovery_incomplete = bool(raw_p2_obj.get("ci_discovery_incomplete", False)) if isinstance(raw_p2_obj, Mapping) else False
+        raw_profile = raw_p2_obj.get("policy_profile") if isinstance(raw_p2_obj, Mapping) else None
+        single_lane_rounds = single_lane_p2_convergence_rounds(raw_profile if isinstance(raw_profile, str) else None)
         repo_slug, pr_num, target_sha = _check_repo(repo), _check_int(pr_number, "pr_number", min_value=1), _check_sha(head_sha)
     except (ValueError, TypeError, json.JSONDecodeError):
         return None
@@ -1133,7 +1142,13 @@ def evaluate_and_graduate_from_gate(
             if entry[1] not in current_latest or rank >= current_latest[entry[1]][0]:
                 current_latest[entry[1]] = (rank, entry)
     required_ids |= {lid for lid, (_, ent) in current_latest.items() if ent[2] == "blocked"}
-    if not required_ids or not required_ids.issubset(current_latest) or any(current_latest[lid][1][3] > 0 or current_latest[lid][1][4] > 0 for lid in required_ids) or sum(current_latest[lid][1][5] for lid in required_ids) <= 0:
+    if (
+        not required_ids
+        or not required_ids.issubset(current_latest)
+        or not any(current_latest[lid][1][2] == "done" for lid in required_ids)
+        or any(current_latest[lid][1][3] > 0 or current_latest[lid][1][4] > 0 for lid in required_ids)
+        or sum(current_latest[lid][1][5] for lid in required_ids) <= 0
+    ):
         return None
     head_first: dict[str, tuple[tuple[tuple[int, float], int, int], str]] = {}
     for entry in raw_entries:
@@ -1142,7 +1157,7 @@ def evaluate_and_graduate_from_gate(
             if entry[0] not in head_first or key < head_first[entry[0]][0]:
                 head_first[entry[0]] = (key, entry[10])
     ordered_shas = [sha for sha, _ in sorted(head_first.items(), key=lambda kv: kv[1][0])]
-    min_rounds = min(cfg.p2_round_limit, SINGLE_LANE_P2_CONVERGENCE_ROUNDS) if (not cfg.p2_limit_require_owner and len(required_ids) >= 2) else cfg.p2_round_limit
+    min_rounds = min(cfg.p2_round_limit, single_lane_rounds) if (not cfg.p2_limit_require_owner and len(required_ids) >= 2) else cfg.p2_round_limit
     if target_sha not in ordered_shas or len(ordered_shas := ordered_shas[: ordered_shas.index(target_sha) + 1]) < min_rounds:
         return None
     compare_fn = compare_heads or _gh_compare_heads
@@ -1193,11 +1208,11 @@ def evaluate_and_graduate_from_gate(
     if any(cnt > 1 and bad > 0 for cnt, bad in hl_counts.values()):
         return None
     records = [AuditRoundRecord(e[0], e[1], e[3], e[4], e[5], ci_by_sha[e[0]], e[6], head_first[e[0]][1], e[7], diff_by_sha[e[0]][0], diff_by_sha[e[0]][1], tuple((f.finding_id, f.summary) for f in e[8] if f.finding_id and f.summary)) for _, e in latest_by_hl.values()]
-    evaluation = evaluate_p2_cap(records, current_head_sha=target_sha, p2_round_limit=cfg.p2_round_limit, require_owner=cfg.p2_limit_require_owner, required_lanes=required_ids, current_ci_passed=ci_by_sha.get(target_sha, False))
+    evaluation = evaluate_p2_cap(records, current_head_sha=target_sha, p2_round_limit=cfg.p2_round_limit, require_owner=cfg.p2_limit_require_owner, required_lanes=required_ids, current_ci_passed=ci_by_sha.get(target_sha, False), single_lane_convergence_rounds=single_lane_rounds)
     if not evaluation.eligible and not evaluation.owner_decision_required:
         if evaluation.reason == "ci_not_passed" and ci_state_by_sha.get(target_sha) == "pending":
             pending_records = [AuditRoundRecord(e[0], e[1], e[3], e[4], e[5], True if e[0] == target_sha else ci_by_sha[e[0]], e[6], head_first[e[0]][1], e[7], diff_by_sha[e[0]][0], diff_by_sha[e[0]][1], tuple((f.finding_id, f.summary) for f in e[8] if f.finding_id and f.summary)) for _, e in latest_by_hl.values()]
-            hyp = evaluate_p2_cap(pending_records, current_head_sha=target_sha, p2_round_limit=cfg.p2_round_limit, require_owner=cfg.p2_limit_require_owner, required_lanes=required_ids, current_ci_passed=True)
+            hyp = evaluate_p2_cap(pending_records, current_head_sha=target_sha, p2_round_limit=cfg.p2_round_limit, require_owner=cfg.p2_limit_require_owner, required_lanes=required_ids, current_ci_passed=True, single_lane_convergence_rounds=single_lane_rounds)
             if hyp.eligible or hyp.owner_decision_required:
                 pend_stale = P2GateDecision("skip", "PR head or base changed", "stale_refs", None, hyp.counted_rounds, hyp.limit)
                 if (rs_pend := _refs_state()) != "ok":
@@ -1245,6 +1260,7 @@ def evaluate_and_graduate_from_gate(
         return None
     if (rs := _refs_state()) != "ok":
         return stale_dec if rs == "stale" else None
+    # Protected security/governance paths always require owner check-in; non-protected paths auto-graduate.
     if matched_protected:
         od_lbl, no_lbl = _check_owner_label(owner_decision_label or "owner-decision"), (_check_owner_label(needs_owner_label.strip()) if isinstance(needs_owner_label, str) and needs_owner_label.strip() else "")
         ov_lbl = _check_owner_label(raw_ov.strip()) if isinstance(raw_ov := (os.environ.get("CODE_MOWER_GATE_OVERRIDE_LABEL", "gate:override") if gate_override_label is None else gate_override_label), str) and raw_ov.strip() else ""

@@ -705,3 +705,21 @@ class PolicyParityTests(unittest.TestCase):
         server.files[("acme/widget", 88)], server.config_by_ref[("acme/widget", "main")] = [{"filename": "src/mod_2.py", "status": "modified", "additions": 3, "deletions": 1}], (200, "version: 2\npreset: regulated\n")
         v_reg = Reconciler(cli, clock=server.clock, trusted_audit_app_slugs=("code-mower-app",)).reconcile_pr("acme/widget", 88).verdict
         self.assertEqual((v_ok.state, v_ok.reasons, v_prot.state, v_prot.reasons, v_reg.state, v_reg.reasons), ("success", ("p2_round_limit_graduated",), "pending", ("p2_round_limit_protected_path_owner_checkin",), "failure", ("audit_blocked",)))
+        # Solo 2-round convergence (both default p2_round_limit=2 and solo with p2_round_limit=4): graduates at Round 2 on non-protected paths, holds on protected paths, stays blocked on team.
+        head2 = SHAS[1]
+        entries2, diffs2, ci2 = entries[:4], {(SHAS[0], head2): diffs[(SHAS[0], head2)]}, {SHAS[0]: True, head2: True}
+        ev_solo_2 = policy_parity.evaluate_p2_history(entries2, current_head_sha=head2, repo_policy=policy_parity.RepoPolicy(p2_round_limit=2, policy_profile="solo"), required_lanes=req, current_ci_passed=True, round_diffs=diffs2, round_ci_passed=ci2)
+        ev_solo_4 = policy_parity.evaluate_p2_history(entries2, current_head_sha=head2, repo_policy=policy_parity.RepoPolicy(p2_round_limit=4, policy_profile="solo"), required_lanes=req, current_ci_passed=True, round_diffs=diffs2, round_ci_passed=ci2)
+        ev_team_2 = policy_parity.evaluate_p2_history(entries2, current_head_sha=head2, repo_policy=policy_parity.RepoPolicy(p2_round_limit=4, policy_profile="team"), required_lanes=req, current_ci_passed=True, round_diffs=diffs2, round_ci_passed=ci2)
+        assert ev_solo_2 is not None and ev_solo_4 is not None
+        self.assertEqual((ev_solo_2.eligible, ev_solo_2.reason, ev_solo_2.limit, ev_solo_4.eligible, ev_solo_4.reason, ev_solo_4.limit, ev_team_2), (True, "p2_round_limit_reached", 2, True, "p2_single_lane_convergence_reached", 2, None))
+        grad_c2 = {"id": 901, "user": {"login": "code-mower-app[bot]"}, "created_at": "2026-12-14T00:10:00Z", "body": p2_cap.format_p2_cap_graduation_marker(head_sha=head2, followup_issue="#322", counted_rounds=2, limit=2, remaining_finding_ids=(f"codex:{2:020x}",), pr_number=88)}
+        server.set_pr("acme/widget", 88, head_sha=head2, labels=("builder:antigravity", "needs-codex-audit", "needs-claude-audit", "codex-audit-blocked"), repo_private=False)
+        server.files[("acme/widget", 88)], server.timelines[("acme/widget", 88)], server.comments[("acme/widget", 88)] = [{"filename": "src/mod_1.py", "status": "modified", "additions": 3, "deletions": 1}], timeline[:2], [grad_c2]
+        server.config_by_ref[("acme/widget", "main")] = (200, "version: 2\npreset: solo\nblocking:\n  severities: [P0, P1, P2]\n  p2_round_limit: 4\n")
+        v_solo_ok = Reconciler(cli, clock=server.clock, trusted_audit_app_slugs=("code-mower-app",)).reconcile_pr("acme/widget", 88).verdict
+        server.files[("acme/widget", 88)] = [{"filename": ".github/workflows/ci.yml", "status": "modified", "additions": 2, "deletions": 0}]
+        v_solo_prot = Reconciler(cli, clock=server.clock, trusted_audit_app_slugs=("code-mower-app",)).reconcile_pr("acme/widget", 88).verdict
+        server.files[("acme/widget", 88)], server.config_by_ref[("acme/widget", "main")] = [{"filename": "src/mod_1.py", "status": "modified", "additions": 3, "deletions": 1}], (200, "version: 2\npreset: team\n")
+        v_team_r2 = Reconciler(cli, clock=server.clock, trusted_audit_app_slugs=("code-mower-app",)).reconcile_pr("acme/widget", 88).verdict
+        self.assertEqual((v_solo_ok.state, v_solo_ok.reasons, v_solo_prot.state, v_solo_prot.reasons, v_team_r2.state, v_team_r2.reasons), ("success", ("p2_round_limit_graduated",), "pending", ("p2_round_limit_protected_path_owner_checkin",), "failure", ("audit_blocked",)))
