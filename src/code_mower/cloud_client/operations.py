@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -509,7 +510,29 @@ def board_snapshot_upload(
 
 DEFAULT_PROVIDER_CATALOG_TTL_SECONDS = 86400
 PROVIDER_CATALOG_STATE_SCHEMA = "code_mower.providerCatalogState.v1"
+PROVIDER_CATALOG_CI_OPT_IN_ENV = "CODE_MOWER_UPLOAD_PROVIDER_CATALOG_IN_CI"
 _PROVIDER_CATALOG_LOCK_TIMEOUT_SECONDS = 2.0
+_EPHEMERAL_CI_ENV_KEYS = ("CI", "GITHUB_ACTIONS")
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+_LOGGER = logging.getLogger(__name__)
+
+
+def _is_truthy_env(value: str | None) -> bool:
+    return str(value or "").strip().lower() in _TRUTHY_ENV_VALUES
+
+
+def _is_ephemeral_ci_env(env: Mapping[str, str] | None = None) -> bool:
+    eff_env = os.environ if env is None else env
+    return any(_is_truthy_env(eff_env.get(key)) for key in _EPHEMERAL_CI_ENV_KEYS)
+
+
+def _should_suppress_ci_provider_catalog(
+    *, allow_ci_provider_catalog: bool = False, force_catalog_snapshot: bool = False, env: Mapping[str, str] | None = None,
+) -> bool:
+    eff_env = os.environ if env is None else env
+    if allow_ci_provider_catalog or force_catalog_snapshot or _is_truthy_env(eff_env.get(PROVIDER_CATALOG_CI_OPT_IN_ENV)):
+        return False
+    return _is_ephemeral_ci_env(eff_env)
 
 
 def default_provider_catalog_state_path() -> Path:
@@ -796,6 +819,7 @@ def dogfood_upload(
     catalog_state_path: Path | None = None,
     catalog_snapshot_ttl_seconds: float = DEFAULT_PROVIDER_CATALOG_TTL_SECONDS,
     force_catalog_snapshot: bool = False,
+    allow_ci_provider_catalog: bool = False,
 ) -> dict[str, Any]:
     repo_path = repo_path.expanduser().resolve()
     detected_repo_slug = repo_slug or detect_repo_slug(repo_path)
@@ -832,16 +856,26 @@ def dogfood_upload(
         reports=resolved_reports,
         events=[*events, *spend_events],
     )
-    provider_catalog_events = build_provider_catalog_snapshot_events(
-        repo_slug=detected_repo_slug,
-        team_id=resolved_team_id,
-        install_id=resolved_install_id,
-        source=source,
-        include_version_probe=True,
+    catalog_throttled = False
+    catalog_skip_reason: str | None = None
+    ci_suppressed = yes and _should_suppress_ci_provider_catalog(
+        allow_ci_provider_catalog=allow_ci_provider_catalog, force_catalog_snapshot=force_catalog_snapshot,
     )
-    provider_catalog_events = [
-        normalize_event(e, "provider_catalog_snapshot") for e in provider_catalog_events
-    ]
+    if ci_suppressed:
+        provider_catalog_events: list[dict[str, Any]] = []
+        catalog_throttled, catalog_skip_reason = True, "ephemeral_ci"
+        _LOGGER.info("skipping provider_catalog_snapshot upload in ephemeral CI environment (set %s=1 to opt in)", PROVIDER_CATALOG_CI_OPT_IN_ENV)
+    else:
+        provider_catalog_events = build_provider_catalog_snapshot_events(
+            repo_slug=detected_repo_slug,
+            team_id=resolved_team_id,
+            install_id=resolved_install_id,
+            source=source,
+            include_version_probe=True,
+        )
+        provider_catalog_events = [
+            normalize_event(e, "provider_catalog_snapshot") for e in provider_catalog_events
+        ]
     effective_catalog_state_path = (
         catalog_state_path if catalog_state_path is not None else default_provider_catalog_state_path()
     )
@@ -851,13 +885,12 @@ def dogfood_upload(
         token=token_resolution.token,
     )
     catalog_digest = _provider_catalog_digest(provider_catalog_events) if provider_catalog_events else ""
-    catalog_throttled = False
     if yes and not force_catalog_snapshot and provider_catalog_events and _should_throttle_provider_catalog(
         state_path=effective_catalog_state_path, state_key=catalog_state_key,
         digest=catalog_digest, ttl_seconds=catalog_snapshot_ttl_seconds, now=dt.datetime.now(dt.UTC),
     ):
         provider_catalog_events = []
-        catalog_throttled = True
+        catalog_throttled, catalog_skip_reason = True, "ttl_dedup"
     explicit_event_ids = {
         str(e.get("event_id") or "").strip() for e in (*spend_events, *events)
         if isinstance(e, Mapping) and str(e.get("event_id") or "").strip()
@@ -903,6 +936,7 @@ def dogfood_upload(
             "export": export_result,
             "doctor": doctor_result,
             "provider_catalog_snapshot_throttled": catalog_throttled,
+            "provider_catalog_snapshot_skip_reason": catalog_skip_reason,
         }
     payload = build_upload_payload(
         bundle_dir=output_dir,
@@ -915,6 +949,7 @@ def dogfood_upload(
             "export": export_result,
             "doctor": doctor_result,
             "provider_catalog_snapshot_throttled": catalog_throttled,
+            "provider_catalog_snapshot_skip_reason": catalog_skip_reason,
             "upload": build_dogfood_dry_run_preview(
                 endpoint=resolved_endpoint,
                 payload=payload,
@@ -982,6 +1017,7 @@ def dogfood_upload(
         "export": export_result,
         "doctor": doctor_result,
         "provider_catalog_snapshot_throttled": catalog_throttled,
+        "provider_catalog_snapshot_skip_reason": catalog_skip_reason,
         "upload": upload_result,
     }
 
@@ -1926,6 +1962,7 @@ def repo_sync_upload(
     catalog_state_path: Path | None = None,
     catalog_snapshot_ttl_seconds: float = DEFAULT_PROVIDER_CATALOG_TTL_SECONDS,
     force_catalog_snapshot: bool = False,
+    allow_ci_provider_catalog: bool = False,
 ) -> dict[str, Any]:
     selected_modes = modes or ["dogfood", "reviewer-runs"]
     event_specs = list(events or [])
@@ -1985,6 +2022,7 @@ def repo_sync_upload(
                         catalog_state_path=catalog_state_path,
                         catalog_snapshot_ttl_seconds=catalog_snapshot_ttl_seconds,
                         force_catalog_snapshot=force_catalog_snapshot,
+                        allow_ci_provider_catalog=allow_ci_provider_catalog,
                     )
                 elif mode == "catch-up":
                     step_result = catch_up_upload(

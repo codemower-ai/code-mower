@@ -606,7 +606,7 @@ def wait_for_pypi_simple_index(
     target = validate_version(version)
     if isinstance(max_attempts, bool) or max_attempts < 1:
         raise ValueError(f"max_attempts must be >= 1, got {max_attempts!r}")
-    if not all(math.isfinite(float(v)) for v in (timeout, per_request_timeout, initial_delay, max_delay)) or timeout < 0 or per_request_timeout <= 0 or initial_delay < 0 or max_delay < 0:
+    if any(isinstance(v, bool) or not math.isfinite(float(v)) for v in (timeout, per_request_timeout, initial_delay, max_delay)) or timeout < 0 or per_request_timeout <= 0 or initial_delay < 0 or max_delay < 0:
         raise ValueError("simple-index timeout and backoff parameters must be finite and non-negative (per_request_timeout > 0)")
     deadline = float(monotonic()) + float(timeout)
     probe_reserve = min(1.0, float(per_request_timeout), float(timeout) / 2.0) if timeout > 0 else 0.0
@@ -620,18 +620,27 @@ def wait_for_pypi_simple_index(
                 break
             req_timeout = min(float(per_request_timeout), remaining)
         attempts_run = attempt
+        retry_after_present, retry_after = False, None
         try:
-            raw, content_type = _open_pypi_request(PYPI_SIMPLE_URL, accept=PYPI_SIMPLE_JSON_ACCEPT, timeout=req_timeout, refresh=refresh, opener=opener, deadline=(deadline if timeout > 0 else None), monotonic=monotonic)
+            raw, content_type = _open_pypi_request(PYPI_SIMPLE_URL, accept=PYPI_SIMPLE_JSON_ACCEPT, timeout=req_timeout, refresh=(refresh or attempt > 1), opener=opener, deadline=(deadline if timeout > 0 else None), monotonic=monotonic)
             matches, fmt = _extract_simple_index_matches(raw, content_type, target)
             if matches:
                 return {"ok": True, "version": target, "attempts": attempt, "files": matches, "format": fmt}
             last_reason = f"version {target} not yet visible on PyPI simple index"
         except _RetryablePyPIError as exc:
             last_reason = _sanitize_error_detail(str(exc))
+            retry_after_present, retry_after = exc.retry_after_present, exc.retry_after
         if attempt >= max_attempts or (remaining := deadline - float(monotonic())) <= 0:
             break
+        max_sleep = remaining - probe_reserve
+        if retry_after_present:
+            if retry_after is None or retry_after > max_sleep:
+                break
+            if retry_after > 0:
+                sleep(retry_after)
+            continue
         if (delay := min(float(max_delay), float(initial_delay) * (2 ** (attempt - 1)))) > 0:
-            if (max_sleep := remaining - probe_reserve) <= 0:
+            if max_sleep <= 0:
                 break
             sleep(min(delay, max_sleep))
     raise SelfUpdateError(
@@ -1045,7 +1054,8 @@ def run_self_update(
                     pre_install_check()
                 should_verify_simple = True if verify_simple_index is None else verify_simple_index
                 if should_verify_simple:
-                    simple_open = simple_index_opener if simple_index_opener is not None else (None if getattr(opener, "__module__", None) == "code_mower.upgrade_fleet" else opener)
+                    is_json_only = bool(getattr(opener, "_pypi_json_only", False)) or getattr(opener, "__module__", None) == "code_mower.upgrade_fleet"
+                    simple_open = simple_index_opener if simple_index_opener is not None else (None if is_json_only else opener)
                     wait_for_pypi_simple_index(
                         target, refresh=refresh, timeout=simple_index_timeout, max_attempts=simple_index_max_attempts,
                         opener=simple_open, sleep=sleep_fn, monotonic=monotonic_fn,

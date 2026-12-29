@@ -1708,6 +1708,65 @@ class PreflightTests(unittest.TestCase):
                 data_fo = json.loads(out_fo)
                 self.assertEqual((rc_fo, data_fo["base_behind_commits"], data_fo["stale_base_warning"]), (0, None, None))
 
+    def test_preflight_pid_stamp_atexit_signal_cleanup_and_stale_pruning(self) -> None:
+        import signal as _sig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = _init_repo(tmp_path)
+            head_sha = _git(repo, "rev-parse", "HEAD")
+
+            with preflight._preflight_temp_dir("cm-preflight-test-") as td:
+                pid_file = td / preflight.PREFLIGHT_PID_FILENAME
+                self.assertEqual((pid_file.is_file(), pid_file.read_text(encoding="utf-8").strip(), td.resolve() in preflight._ACTIVE_TEMP_DIRS), (True, str(os.getpid()), True))
+            self.assertNotIn(td.resolve(), preflight._ACTIVE_TEMP_DIRS)
+
+            sig_dir = tmp_path / "cm-preflight-sig-test"
+            sig_dir.mkdir()
+            wt_dir = sig_dir / "worktree"
+            _git(repo, "worktree", "add", "--detach", str(wt_dir), head_sha)
+            prev_called: list[int] = []
+            prev_handler = lambda signum, _frame: prev_called.append(signum)  # noqa: E731
+            orig_sigterm = _sig.getsignal(_sig.SIGTERM)
+            _sig.signal(_sig.SIGTERM, prev_handler)
+            try:
+                with preflight._install_preflight_signal_handlers():
+                    with preflight._ACTIVE_CLEANUP_LOCK:
+                        preflight._ACTIVE_TEMP_DIRS.add(sig_dir.resolve())
+                        preflight._ACTIVE_WORKTREES.add((repo.resolve(), wt_dir.resolve()))
+                    installed = _sig.getsignal(_sig.SIGTERM)
+                    self.assertIsNot(installed, prev_handler)
+                    installed(_sig.SIGTERM, None)
+                self.assertIs(_sig.getsignal(_sig.SIGTERM), prev_handler)
+            finally:
+                _sig.signal(_sig.SIGTERM, orig_sigterm)
+            self.assertEqual((prev_called, sig_dir.exists(), "cm-preflight-sig-test" in _git(repo, "worktree", "list", "--porcelain")), ([_sig.SIGTERM], False, False))
+
+            scan_root = tmp_path / "scan"
+            scan_root.mkdir()
+            dead_dir, live_dir = scan_root / "cm-preflight-codex-dead", scan_root / "cm-preflight-claude-live"
+            old_orphan, fresh_orphan, real_target = scan_root / "cm-preflight-legacy-old", scan_root / "cm-preflight-legacy-fresh", tmp_path / "real-target"
+            for d in (dead_dir, live_dir, old_orphan, fresh_orphan, real_target):
+                d.mkdir()
+            (dead_dir / preflight.PREFLIGHT_PID_FILENAME).write_text("99999999\n", encoding="utf-8")
+            (live_dir / preflight.PREFLIGHT_PID_FILENAME).write_text(f"{os.getpid()}\n", encoding="utf-8")
+            _git(repo, "worktree", "add", "--detach", str(dead_dir / "worktree"), head_sha)
+            os.utime(old_orphan, (1000.0, 1000.0))
+            (real_target / "keep.txt").write_text("keep\n", encoding="utf-8")
+            sym_dir = scan_root / "cm-preflight-symlink"
+            sym_dir.symlink_to(real_target)
+
+            with mock.patch.object(preflight, "_pid_is_alive", side_effect=lambda p: p == os.getpid()):
+                res = preflight.prune_stale_preflight_worktrees(repo, tmp_dir=scan_root, now=10000.0)
+            self.assertEqual((res["git_pruned"], dead_dir.exists(), old_orphan.exists(), live_dir.exists(), fresh_orphan.exists(), sym_dir.is_symlink(), (real_target / "keep.txt").is_file(), "cm-preflight-codex-dead" in _git(repo, "worktree", "list", "--porcelain")), (True, False, False, True, True, True, True, False))
+
+            other_uid_dir = scan_root / "cm-preflight-other-uid"
+            other_uid_dir.mkdir()
+            os.utime(other_uid_dir, (1000.0, 1000.0))
+            with mock.patch.object(os, "getuid", return_value=os.getuid() + 1):
+                res_uid = preflight.prune_stale_preflight_worktrees(repo, tmp_dir=scan_root, now=10000.0)
+            self.assertEqual((res_uid["removed_dirs"], res_uid["git_pruned"], other_uid_dir.exists()), ([], False, True))
+
 
 if __name__ == "__main__":
     unittest.main()
