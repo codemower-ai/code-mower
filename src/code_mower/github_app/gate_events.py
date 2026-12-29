@@ -1,4 +1,12 @@
-"""Opt-in, fail-open, metadata-only Cloud Gate -> codemower.com internal events emitter."""
+"""Opt-in, fail-open, metadata-only Cloud Gate -> codemower.com internal events emitter.
+
+Emits ``code_mower.gateEvent.v1`` events (``gate_evaluation``, ``pr_lifecycle``,
+and ``worker_heartbeat``) strictly when the operator opts in via
+``CODE_MOWER_GATE_S2S_SECRET`` and an explicit endpoint. Payloads carry only
+bounded metadata (sanitized single-line ``pr_title``, canonical
+``builder_vendor``, ``p2_round``/``p2_round_limit``, and operator-assigned
+``worker_id`` without raw hostnames, diffs, patches, or source code).
+"""
 from __future__ import annotations
 
 import hashlib, hmac, json, logging, math, os, re, threading, time  # noqa: E401
@@ -25,16 +33,26 @@ GATE_PR_STATES, GATE_DELIVERY_STATUSES = frozenset({"open", "closed", "merged"})
 GATE_LANE_STATUSES, GATE_LANE_FRESHNESS_STATES = frozenset({"pass", "blocked", "pending", "skipped", "error", "stale", "excluded"}), frozenset({"fresh", "stale", "missing", "unknown"})
 LANE_SUMMARY_ALLOWED_KEYS = frozenset({"lane_id", "status", "display_name", "freshness", "head_sha", "findings_count", "p0_count", "p1_count", "p2_count", "p3_count", "check_url", "updated_at"})
 USAGE_TELEMETRY_ALLOWED_KEYS = frozenset({"estimated_max_cents", "actual_cents", "input_tokens", "output_tokens", "duration_ms", "rest_calls", "graphql_points", "etag_304_hits", "provider_vendor", "model_id", "billing_mode", "reservation_idempotency_key"})
-PR_LIFECYCLE_ALLOWED_KEYS = frozenset({"schema_version", "event_kind", "installation_id", "repository_id", "pr_number", "pr_state", "event_at"})
-PR_LIFECYCLE_REQUIRED_KEYS = PR_LIFECYCLE_ALLOWED_KEYS
-GATE_EVENT_ALLOWED_KEYS = frozenset({"schema_version", "idempotency_key", "delivery_id", "trigger_event_id", "evaluation_kind", "installation_id", "repository_id", "pr_number", "head_sha", "gate_state", "enforcement_mode", "policy_version", "policy_preset", "event_at", "lane_summaries", "check_run_url", "usage_telemetry", "delivery_status", "retry_count", "last_error"})
+PR_CONTEXT_OPTIONAL_KEYS = frozenset({"pr_title", "builder_vendor", "p2_round", "p2_round_limit"})
+PR_LIFECYCLE_REQUIRED_KEYS = frozenset({"schema_version", "event_kind", "installation_id", "repository_id", "pr_number", "pr_state", "event_at"})
+PR_LIFECYCLE_ALLOWED_KEYS = PR_LIFECYCLE_REQUIRED_KEYS | PR_CONTEXT_OPTIONAL_KEYS
+GATE_EVENT_ALLOWED_KEYS = frozenset({"schema_version", "idempotency_key", "delivery_id", "trigger_event_id", "evaluation_kind", "installation_id", "repository_id", "pr_number", "head_sha", "gate_state", "enforcement_mode", "policy_version", "policy_preset", "event_at", "lane_summaries", "check_run_url", "usage_telemetry", "delivery_status", "retry_count", "last_error"}) | PR_CONTEXT_OPTIONAL_KEYS
 GATE_EVENT_REQUIRED_KEYS = frozenset({"schema_version", "idempotency_key", "delivery_id", "trigger_event_id", "evaluation_kind", "installation_id", "repository_id", "pr_number", "head_sha", "gate_state", "enforcement_mode", "event_at"})
+WORKER_LANE_HEALTH_STATES = frozenset({"healthy", "degraded", "unavailable", "unknown"})
+WORKER_HEARTBEAT_REQUIRED_KEYS = frozenset({"schema_version", "event_kind", "idempotency_key", "installation_id", "worker_id", "cli_version", "lane_health", "active_count", "queued_count", "event_at"})
+WORKER_HEARTBEAT_ALLOWED_KEYS = WORKER_HEARTBEAT_REQUIRED_KEYS
 _LANE_STATUS_PRECEDENCE = {"blocked": 6, "error": 5, "pending": 4, "stale": 3, "pass": 2, "skipped": 1, "excluded": 0}
 FORBIDDEN_CONTENT_KEYS = frozenset({"diff", "patch", "source_code", "file_contents", "raw_findings", "finding_prose", "diff_hunk", "file_patch", "source_files", "raw_diff", "pr_diff", "code_snippet"})
 _LANE_ALIASES = vendor_families.reconciler_lane_aliases(REFERENCE_PROVIDERS)
 KNOWN_AUDIT_LANE_IDS = frozenset({_LANE_ALIASES.get(t, t) for raw in REFERENCE_PROVIDERS if (t := vendor_families.normalize_vendor_token(raw))} | {v[0] for v in vendor_families.PREFLIGHT_PROVIDERS.values()} | {"cursor-bugbot", "cursor-cloud-agent"}) - {"human"}
 _SHA_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\Z")
 _ISO_DT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)\Z")
+_CONTROL_OR_LINE_SEP_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
+_BUILDER_VENDOR_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
+_WORKER_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{1,128}\Z")
+_CLI_VERSION_RE = re.compile(r"^[0-9A-Za-z._+-]{1,64}\Z")
+_WORKER_LANE_RE = re.compile(r"^[a-z0-9_-]{1,32}\Z")
+MAX_PR_TITLE_CHARS, MAX_P2_ROUND, MAX_WORKER_LANE_HEALTH_ENTRIES, MAX_WORKER_ACTIVE_COUNT, MAX_WORKER_QUEUED_COUNT = 200, 99, 16, 1000, 10_000
 _USAGE_INT_KEYS = frozenset({"estimated_max_cents", "actual_cents", "input_tokens", "output_tokens", "duration_ms", "rest_calls", "graphql_points", "etag_304_hits"})
 _USAGE_STR_MAX_LENS = {"provider_vendor": 64, "model_id": 128, "billing_mode": 64, "reservation_idempotency_key": 256}
 _NEEDS_YOU_REASONS = frozenset({"owner_hold_label", "protected_path_owner_approval_required", "test_integrity_guard_triggered", "p2_round_limit_owner_approval_required", "owner_decision_required"})
@@ -72,6 +90,58 @@ def find_forbidden_content_key(value: Any, *, max_depth: int = 16, _path: str = 
 
 def _is_safe_scalar(val: Any) -> bool:
     return isinstance(val, _SCALAR_TYPES) and (not isinstance(val, str) or not any(p.search(val) for p in _UNSAFE_VALUE_PATTERNS))
+
+_PR_TITLE_EXTRA_UNSAFE_RE = re.compile(
+    r"\b(?:def|class|function)\s+\w+\s*[:(]"
+    r"|\b(?:print|console\.log)\s*\("
+    r"|\bfrom\s+[A-Za-z_][\w.]*\s+import\b"
+    r"|\b(?:secret|token|password|passwd|apikey|api[_-]?key|credential|authorization|private[_-]?key)\s*[:=]\s*\S+"
+    r"|\b(?:secret|token|password|passwd|apikey|api[_-]?key|credential)\s+(?=\S*[0-9/_+=.-])\S{4,}"
+    r"|\b(?:bearer|basic)\s+\S+"
+    r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+    r"|\b(?:pypi|glpat|npm|shpat|whsec|rk_live|pk_live|sq0[a-z]{3})[_-][A-Za-z0-9_-]{8,}"
+    r"|\bssh-(?:rsa|ed25519)\s+[A-Za-z0-9+/=]{16,}",
+    re.IGNORECASE,
+)
+
+def _is_unsafe_pr_title(text: str) -> bool:
+    return any(p.search(text) for p in _UNSAFE_VALUE_PATTERNS) or publication.contains_unsafe_finding_text(text) or _PR_TITLE_EXTRA_UNSAFE_RE.search(text) is not None
+
+def sanitize_pr_title(raw: str | None) -> str | None:
+    """Return a single-line, <=200-char, privacy-safe PR title or ``None``."""
+    if not isinstance(raw, str): return None  # noqa: E701
+    collapsed = " ".join(_CONTROL_OR_LINE_SEP_RE.sub(" ", raw).split())
+    if not collapsed or _is_unsafe_pr_title(collapsed): return None  # noqa: E701
+    truncated = collapsed[:MAX_PR_TITLE_CHARS].strip()
+    return None if (not truncated or _is_unsafe_pr_title(truncated)) else truncated
+
+def sanitize_builder_vendor(raw: Any) -> str | None:
+    if not isinstance(raw, str): return None  # noqa: E701
+    cleaned = raw.strip().lower()
+    return cleaned if (_BUILDER_VENDOR_RE.fullmatch(cleaned) is not None and _is_safe_scalar(cleaned)) else None
+
+def _validate_pr_context_fields(parsed: Mapping[str, Any]) -> None:
+    if (title := parsed.get("pr_title")) is not None:
+        if not isinstance(title, str) or not title or len(title) > MAX_PR_TITLE_CHARS or title != title.strip() or _CONTROL_OR_LINE_SEP_RE.search(title) is not None or _is_unsafe_pr_title(title):
+            raise ValueError("invalid pr_title")
+    if (vendor := parsed.get("builder_vendor")) is not None:
+        if not isinstance(vendor, str) or _BUILDER_VENDOR_RE.fullmatch(vendor) is None:
+            raise ValueError("invalid builder_vendor")
+    if (p2_r := parsed.get("p2_round")) is not None:
+        if type(p2_r) is not int or not (0 <= p2_r <= MAX_P2_ROUND):
+            raise ValueError("invalid p2_round")
+    if (p2_lim := parsed.get("p2_round_limit")) is not None:
+        if type(p2_lim) is not int or not (1 <= p2_lim <= MAX_P2_ROUND):
+            raise ValueError("invalid p2_round_limit")
+
+def _validate_worker_lane_health_wire(lane_health: Any) -> None:
+    if not isinstance(lane_health, dict) or len(lane_health) > MAX_WORKER_LANE_HEALTH_ENTRIES:
+        raise ValueError("invalid lane_health")
+    for lane, status in lane_health.items():
+        if not isinstance(lane, str) or _WORKER_LANE_RE.fullmatch(lane) is None or not _is_safe_scalar(lane):
+            raise ValueError("invalid lane_health lane")
+        if not isinstance(status, str) or status not in WORKER_LANE_HEALTH_STATES:
+            raise ValueError("invalid lane_health status")
 
 def _is_valid_kind_mode_pair(evaluation_kind: str, enforcement_mode: str) -> bool:
     if evaluation_kind == "live_enforced":
@@ -126,6 +196,25 @@ def _validate_wire_metadata_payload(parsed: Any) -> None:
             raise ValueError("invalid pr_state")
         if _iso_dt(parsed["event_at"]) != parsed["event_at"]:
             raise ValueError("invalid event_at")
+        _validate_pr_context_fields(parsed)
+        return
+    if parsed.get("event_kind") == "worker_heartbeat":
+        if keys != WORKER_HEARTBEAT_REQUIRED_KEYS or not all(_is_safe_scalar(v) for k, v in parsed.items() if k != "lane_health"):
+            raise ValueError("incomplete, unexpected, or unsafe worker_heartbeat field")
+        if _single_line(parsed["idempotency_key"], "idempotency_key", 256) != parsed["idempotency_key"]:
+            raise ValueError("invalid idempotency_key")
+        _pos_int(parsed["installation_id"], "installation_id")
+        if not isinstance(parsed["worker_id"], str) or _WORKER_ID_RE.fullmatch(parsed["worker_id"]) is None:
+            raise ValueError("invalid worker_id")
+        if not isinstance(parsed["cli_version"], str) or _CLI_VERSION_RE.fullmatch(parsed["cli_version"]) is None:
+            raise ValueError("invalid cli_version")
+        _validate_worker_lane_health_wire(parsed["lane_health"])
+        if type(parsed["active_count"]) is not int or not (0 <= parsed["active_count"] <= MAX_WORKER_ACTIVE_COUNT):
+            raise ValueError("invalid active_count")
+        if type(parsed["queued_count"]) is not int or not (0 <= parsed["queued_count"] <= MAX_WORKER_QUEUED_COUNT):
+            raise ValueError("invalid queued_count")
+        if _iso_dt(parsed["event_at"]) != parsed["event_at"]:
+            raise ValueError("invalid event_at")
         return
     if not GATE_EVENT_REQUIRED_KEYS.issubset(keys) or not keys.issubset(GATE_EVENT_ALLOWED_KEYS) or parsed.get("last_error") is not None:
         raise ValueError("incomplete or unexpected gate event field")
@@ -157,6 +246,7 @@ def _validate_wire_metadata_payload(parsed: Any) -> None:
         raise ValueError("invalid delivery_status")
     if "retry_count" in parsed and (type(parsed["retry_count"]) is not int or not (0 <= parsed["retry_count"] <= PG_INT4_MAX)):
         raise ValueError("invalid retry_count")
+    _validate_pr_context_fields(parsed)
     lanes, usage = parsed.get("lane_summaries", []), parsed.get("usage_telemetry", {})
     if not isinstance(lanes, list) or len(lanes) > 32:
         raise ValueError("invalid lane_summaries metadata")
@@ -235,12 +325,21 @@ def build_lane_summaries_from_verdicts(
                 lanes.append({"lane_id": lane, "status": "excluded" if excl(lane) else "pending", "freshness": "unknown" if excl(lane) else "missing", "head_sha": head_sha})
     return lanes
 
+def _pr_context_extras(*, pr_title: str | None = None, builder_vendor: str | None = None, p2_round: int | None = None, p2_round_limit: int | None = None) -> dict[str, Any]:
+    extras: dict[str, Any] = {}
+    if (clean_title := sanitize_pr_title(pr_title)) is not None: extras["pr_title"] = clean_title  # noqa: E701
+    if (clean_vendor := sanitize_builder_vendor(builder_vendor)) is not None: extras["builder_vendor"] = clean_vendor  # noqa: E701
+    if type(p2_round) is int and 0 <= p2_round <= MAX_P2_ROUND: extras["p2_round"] = p2_round  # noqa: E701
+    if type(p2_round_limit) is int and 1 <= p2_round_limit <= MAX_P2_ROUND: extras["p2_round_limit"] = p2_round_limit  # noqa: E701
+    return extras
+
 def build_gate_evaluation_event(
     *, installation_id: int, repository_id: int, pr_number: int, head_sha: str, gate_state: str, enforcement_mode: str,
     evaluation_kind: str | None = None, delivery_id: str | None = None, trigger_event_id: str | None = None,
     idempotency_key: str | None = None, event_at: str | None = None, policy_preset: str | None = None,
     policy_version: int | None = None, lane_summaries: Sequence[Mapping[str, Any]] = (),
     check_run_url: str | None = None, delivery_status: str = "completed", source: str = "reconciler",
+    pr_title: str | None = None, builder_vendor: str | None = None, p2_round: int | None = None, p2_round_limit: int | None = None,
 ) -> dict[str, Any]:
     iid, rid, pr_num = _pos_int(installation_id, "installation_id"), _pos_int(repository_id, "repository_id"), _pos_int(pr_number, "pr_number", PG_INT4_MAX)
     sha = head_sha.strip().lower() if isinstance(head_sha, str) else ""
@@ -263,14 +362,48 @@ def build_gate_evaluation_event(
     res_did = _single_line(delivery_id if isinstance(delivery_id, str) and delivery_id.strip() else fallback_id, "delivery_id", 256)
     res_tid = _single_line(trigger_event_id if isinstance(trigger_event_id, str) and trigger_event_id.strip() else res_did, "trigger_event_id", 256)
     res_idem = _single_line(idempotency_key, "idempotency_key", 256) if isinstance(idempotency_key, str) and idempotency_key.strip() else f"cg:{hashlib.sha256(f'{res_did}|{eval_fp}'.encode('utf-8')).hexdigest()[:40]}"
-    payload: dict[str, Any] = {"schema_version": GATE_EVENT_SCHEMA_VERSION, "idempotency_key": res_idem, "delivery_id": res_did, "trigger_event_id": res_tid, "evaluation_kind": norm_kind, "installation_id": iid, "repository_id": rid, "pr_number": pr_num, "head_sha": sha, "gate_state": norm_state, "enforcement_mode": norm_mode, "policy_version": pv, "policy_preset": preset, "event_at": iso_at, "lane_summaries": lanes, "check_run_url": check_url, "usage_telemetry": {}, "delivery_status": norm_ds, "retry_count": 0, "last_error": None}
+    payload: dict[str, Any] = {"schema_version": GATE_EVENT_SCHEMA_VERSION, "idempotency_key": res_idem, "delivery_id": res_did, "trigger_event_id": res_tid, "evaluation_kind": norm_kind, "installation_id": iid, "repository_id": rid, "pr_number": pr_num, "head_sha": sha, "gate_state": norm_state, "enforcement_mode": norm_mode, "policy_version": pv, "policy_preset": preset, "event_at": iso_at, "lane_summaries": lanes, "check_run_url": check_url, "usage_telemetry": {}, "delivery_status": norm_ds, "retry_count": 0, "last_error": None, **_pr_context_extras(pr_title=pr_title, builder_vendor=builder_vendor, p2_round=p2_round, p2_round_limit=p2_round_limit)}
     _validate_wire_metadata_payload(payload)
     return payload
 
-def build_pr_lifecycle_event(*, installation_id: int, repository_id: int, pr_number: int, pr_state: str, event_at: str | None = None) -> dict[str, Any]:
+def build_pr_lifecycle_event(
+    *, installation_id: int, repository_id: int, pr_number: int, pr_state: str, event_at: str | None = None,
+    pr_title: str | None = None, builder_vendor: str | None = None, p2_round: int | None = None, p2_round_limit: int | None = None,
+) -> dict[str, Any]:
     if (norm_state := str(pr_state or "").strip().lower()) not in GATE_PR_STATES:
         raise ValueError(f"invalid pr_state: {pr_state!r}")
-    payload = {"schema_version": GATE_EVENT_SCHEMA_VERSION, "event_kind": "pr_lifecycle", "installation_id": _pos_int(installation_id, "installation_id"), "repository_id": _pos_int(repository_id, "repository_id"), "pr_number": _pos_int(pr_number, "pr_number", PG_INT4_MAX), "pr_state": norm_state, "event_at": _iso_dt(event_at, default_now=True)}
+    payload = {"schema_version": GATE_EVENT_SCHEMA_VERSION, "event_kind": "pr_lifecycle", "installation_id": _pos_int(installation_id, "installation_id"), "repository_id": _pos_int(repository_id, "repository_id"), "pr_number": _pos_int(pr_number, "pr_number", PG_INT4_MAX), "pr_state": norm_state, "event_at": _iso_dt(event_at, default_now=True), **_pr_context_extras(pr_title=pr_title, builder_vendor=builder_vendor, p2_round=p2_round, p2_round_limit=p2_round_limit)}
+    _validate_wire_metadata_payload(payload)
+    return payload
+
+def build_worker_heartbeat_event(
+    *, installation_id: int, worker_id: str, cli_version: str, lane_health: Mapping[str, str],
+    active_count: int, queued_count: int, event_at: str | None = None, idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    iid = _pos_int(installation_id, "installation_id")
+    wid = worker_id.strip() if isinstance(worker_id, str) else ""
+    ver = cli_version.strip() if isinstance(cli_version, str) else ""
+    if _WORKER_ID_RE.fullmatch(wid) is None or _CLI_VERSION_RE.fullmatch(ver) is None:
+        raise ValueError("invalid worker_id or cli_version")
+    if not isinstance(lane_health, Mapping) or len(lane_health) > MAX_WORKER_LANE_HEALTH_ENTRIES:
+        raise ValueError("invalid lane_health")
+    norm_health: dict[str, str] = {}
+    for raw_lane, raw_status in lane_health.items():
+        if not isinstance(raw_lane, str) or not isinstance(raw_status, str):
+            raise ValueError("invalid lane_health entry")
+        lane, status = raw_lane.strip().lower(), raw_status.strip().lower()
+        if _WORKER_LANE_RE.fullmatch(lane) is None or status not in WORKER_LANE_HEALTH_STATES:
+            raise ValueError("invalid lane_health entry")
+        norm_health[lane] = status
+    if type(active_count) is not int or not (0 <= active_count <= MAX_WORKER_ACTIVE_COUNT):
+        raise ValueError("invalid active_count")
+    if type(queued_count) is not int or not (0 <= queued_count <= MAX_WORKER_QUEUED_COUNT):
+        raise ValueError("invalid queued_count")
+    iso_at = _iso_dt(event_at, default_now=True)
+    dt_norm = f"{iso_at[:-1]}+00:00" if iso_at.endswith("Z") else iso_at
+    bucket = int(datetime.fromisoformat(dt_norm).timestamp()) // 60
+    res_idem = _single_line(idempotency_key, "idempotency_key", 256) if isinstance(idempotency_key, str) and idempotency_key.strip() else f"worker-heartbeat:{iid}:{wid}:{bucket}"
+    payload: dict[str, Any] = {"schema_version": GATE_EVENT_SCHEMA_VERSION, "event_kind": "worker_heartbeat", "idempotency_key": res_idem, "installation_id": iid, "worker_id": wid, "cli_version": ver, "lane_health": norm_health, "active_count": active_count, "queued_count": queued_count, "event_at": iso_at}
     _validate_wire_metadata_payload(payload)
     return payload
 
@@ -332,6 +465,7 @@ class GateEventEmitter:
         except Exception as exc: return self._drop("Cloud Gate %s event skipped (%s)", label, type(exc).__name__)  # noqa: E701
     def emit_gate_evaluation(self, **kwargs: Any) -> bool: return self._emit(build_gate_evaluation_event, "evaluation", **kwargs)  # noqa: E701
     def emit_pr_lifecycle(self, **kwargs: Any) -> bool: return self._emit(build_pr_lifecycle_event, "PR lifecycle", **kwargs)  # noqa: E701
+    def emit_worker_heartbeat(self, **kwargs: Any) -> bool: return self._emit(build_worker_heartbeat_event, "worker heartbeat", **kwargs)  # noqa: E701
     def _post(self, body: bytes) -> bool:
         try:
             ts = int(self._clock())

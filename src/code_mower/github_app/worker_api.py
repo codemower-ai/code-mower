@@ -101,7 +101,7 @@ WORKER_POST_LIMITS: Mapping[str, int] = {
     "/worker/resume": MAX_WORKER_REQUEST_BYTES,
 }
 WORKER_CONTROL_PATHS: frozenset[str] = frozenset({"/worker/drain", "/worker/resume"})
-_CLAIM_KEYS, _HEARTBEAT_KEYS = frozenset({"worker_id", "version", "lanes", "host", "active_jobs", "wait_seconds"}), frozenset({"lease_token", "worker_id", "version", "lanes", "host", "active_jobs"})
+_CLAIM_KEYS, _HEARTBEAT_KEYS = frozenset({"worker_id", "version", "lanes", "host", "active_jobs", "wait_seconds", "lane_health"}), frozenset({"lease_token", "worker_id", "version", "lanes", "host", "active_jobs", "lane_health"})
 _DRAIN_KEYS, _RESUME_KEYS = frozenset({"worker_id", "reason", "requested_by", "if_not_draining"}), frozenset({"worker_id", "expected_reason", "expected_requested_by", "expected_drain_token"})
 _KEY_FIELDS = ("repo", "pr_number", "head_sha", "lane")
 _INFRA_ERR_KEYS, _STORE_ERRORS = frozenset({"lease_token", "worker_id", "infra_error", "error_code", *_KEY_FIELDS}), (GateStateStoreError, sqlite3.Error)
@@ -450,9 +450,12 @@ def dispatch_worker_post(path: str, sig_headers: Sequence[str], raw_body: bytes,
     try:
         if path == "/worker/claim":
             pl = _parse_json(raw_body, _CLAIM_KEYS)
-            raw_wait = pl.get("wait_seconds", 0.0)
-            if not {"worker_id", "version", "lanes"}.issubset(pl) or isinstance(raw_wait, bool) or not isinstance(raw_wait, (int, float)) or not math.isfinite(float(raw_wait)): raise ValueError("invalid claim")  # noqa: E701
-            state_store.record_worker_heartbeat(pl["worker_id"], version=pl["version"], lanes=pl["lanes"], host=pl.get("host", ""), active_jobs=pl.get("active_jobs", 0))
+            raw_wait, lane_health = pl.get("wait_seconds", 0.0), pl.get("lane_health")
+            if not {"worker_id", "version", "lanes"}.issubset(pl) or isinstance(raw_wait, bool) or not isinstance(raw_wait, (int, float)) or not math.isfinite(float(raw_wait)) or (lane_health is not None and not isinstance(lane_health, dict)): raise ValueError("invalid claim")  # noqa: E701
+            state_store.record_worker_heartbeat(pl["worker_id"], version=pl["version"], lanes=pl["lanes"], host=pl.get("host", ""), active_jobs=pl.get("active_jobs", 0), lane_health=lane_health)
+            if callable(emit_hb := getattr(reconciler, "emit_worker_heartbeats", None)):
+                try: emit_hb(worker_id=pl["worker_id"], state_store=state_store)  # noqa: E701
+                except Exception: pass  # noqa: E701
             claimed, draining, in_flight = state_store.wait_for_job_with_status(pl["worker_id"], pl["lanes"], timeout_seconds=min(MAX_CLAIM_WAIT_SECONDS, max(0.0, float(raw_wait))), allowed_repos=reconciler.client.allowlist.repositories)
             if draining:
                 return 200, {"ok": True, "job": None, "draining": True, "in_flight_jobs": in_flight}
@@ -468,11 +471,16 @@ def dispatch_worker_post(path: str, sig_headers: Sequence[str], raw_body: bytes,
             return 200, {"ok": True, "job": claimed}
         if path == "/worker/heartbeat":
             pl = _parse_json(raw_body, _HEARTBEAT_KEYS)
-            ver, lanes, host, active = pl.get("version"), pl.get("lanes"), pl.get("host"), pl.get("active_jobs")
-            if not {"lease_token", "worker_id"}.issubset(pl) or (ver is not None and (not isinstance(ver, str) or not ver.strip() or len(ver.strip()) > 64)) or (lanes is not None and (ver is None or not isinstance(lanes, list) or not all(isinstance(x, str) for x in lanes))) or (host is not None and (not isinstance(host, str) or len(host) > 253)) or (active is not None and (type(active) is not int or active < 0)): raise ValueError("invalid heartbeat")  # noqa: E701
-            if ver is not None and lanes is not None: state_store.record_worker_heartbeat(pl["worker_id"], version=ver, lanes=lanes, host=host or "", active_jobs=0 if active is None else active)  # noqa: E701
-            else: state_store.touch_worker_heartbeat(pl["worker_id"], active_jobs=active)  # noqa: E701
-            return 200, state_store.heartbeat_job(pl["lease_token"], pl["worker_id"])
+            ver, lanes, host, active, lane_health = pl.get("version"), pl.get("lanes"), pl.get("host"), pl.get("active_jobs"), pl.get("lane_health")
+            if not {"lease_token", "worker_id"}.issubset(pl) or (ver is not None and (not isinstance(ver, str) or not ver.strip() or len(ver.strip()) > 64)) or (lanes is not None and (ver is None or not isinstance(lanes, list) or not all(isinstance(x, str) for x in lanes))) or (host is not None and (not isinstance(host, str) or len(host) > 253)) or (active is not None and (type(active) is not int or active < 0)) or (lane_health is not None and not isinstance(lane_health, dict)): raise ValueError("invalid heartbeat")  # noqa: E701
+            hb_res = state_store.heartbeat_job(pl["lease_token"], pl["worker_id"])
+            if hb_res.get("ok") is True and not hb_res.get("cancelled"):
+                if ver is not None and lanes is not None: state_store.record_worker_heartbeat(pl["worker_id"], version=ver, lanes=lanes, host=host or "", active_jobs=0 if active is None else active, lane_health=lane_health)  # noqa: E701
+                else: state_store.touch_worker_heartbeat(pl["worker_id"], active_jobs=active, lane_health=lane_health)  # noqa: E701
+                if callable(emit_hb := getattr(reconciler, "emit_worker_heartbeats", None)):
+                    try: emit_hb(worker_id=pl["worker_id"], state_store=state_store)  # noqa: E701
+                    except Exception: pass  # noqa: E701
+            return 200, hb_res
     except RepositoryNotAllowedError: return 403, {"error": "repo_not_allowed"}  # noqa: E701
     except (GateStateStoreValidationError, ValueError, TypeError, RecursionError): return 400, {"error": f"invalid_{path.strip('/').replace('/', '_').replace('-', '_')}"}  # noqa: E701
     except _STORE_ERRORS: return _STORE_503  # noqa: E701

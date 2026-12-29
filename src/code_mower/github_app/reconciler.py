@@ -55,7 +55,7 @@ from .auth import (
 )
 from .client import GitHubAPIError, GitHubAppClient, RateLimitExceededError, StatusPublishResult
 from .client import GitHubAppPrOpsClient
-from .gate_events import GateEventEmitter, build_lane_summaries_from_verdicts, map_verdict_to_gate_state
+from .gate_events import GateEventEmitter, _WORKER_ID_RE as _GATE_EVENT_WORKER_ID_RE, build_lane_summaries_from_verdicts, map_verdict_to_gate_state, sanitize_builder_vendor, sanitize_pr_title
 from .coordination import (
     DEFAULT_DELIVERY_TTL_SECONDS as DEFAULT_DELIVERY_TTL_SECONDS,
     DEFAULT_MAX_DELIVERIES as DEFAULT_MAX_DELIVERIES,
@@ -128,6 +128,8 @@ POLL_QUOTA_BUDGET_RATIO = 0.70
 POLL_WEBHOOK_RESERVE_RATIO = 0.15
 DEFAULT_SETTLED_PR_REFRESH_TTL_SECONDS = 300.0
 DEFAULT_POLICY_AUTO_READ_TTL_SECONDS = 300.0
+DEFAULT_WORKER_HEARTBEAT_INTERVAL_SECONDS = 60.0
+MAX_WORKER_HEARTBEAT_THROTTLE_ENTRIES = 2048
 MAX_ADAPTIVE_POLL_INTERVAL_SECONDS = 1800
 AUDIT_STATUS_PREFIX = "code-mower/audit/"
 DEFAULT_TRUSTED_AUDIT_AUTHORS: frozenset[str] = frozenset(
@@ -279,6 +281,24 @@ _NON_AGENT_BUILDER_LANES: frozenset[str] = frozenset({"human", "external-bot"})
 
 def _has_external_bot_label(labels: Sequence[str] | set[str]) -> bool:
     return any(lbl.lower().startswith("builder:") and _normalize_audit_lane(lbl.split(":", 1)[1].strip()) == pr_ops_parity.lineage_core.EXTERNAL_BOT_LANE for lbl in labels)
+
+
+def _resolve_builder_vendor(labels: Sequence[str], *, external_bot_verified: bool = False) -> str | None:
+    """Return canonical lowercase builder vendor when unambiguously identified."""
+    raw_builders = [
+        _normalize_audit_lane(lbl.split(":", 1)[1].strip())
+        for lbl in labels
+        if isinstance(lbl, str) and lbl.strip().lower().startswith("builder:")
+    ]
+    if any(b not in RECOGNIZED_BUILDER_LANES for b in raw_builders):
+        return None
+    builders = set(raw_builders)
+    if len(builders) == 1:
+        vendor = next(iter(builders))
+        if vendor == pr_ops_parity.lineage_core.EXTERNAL_BOT_LANE and not external_bot_verified:
+            return None
+        return sanitize_builder_vendor(vendor)
+    return "external-bot" if (not builders and external_bot_verified) else None
 
 
 def _verified_external_bot_pr_author(pr_payload: Mapping[str, Any]) -> str | None:
@@ -1277,6 +1297,7 @@ def _evaluate_metadata_gate_core(
             state="failure",
             description=f"Audit blocked: {', '.join(details[:3])}",
             reasons=("audit_blocked",),
+            p2_round=_count_p2_rounds_for_telemetry(snapshot, label_set=label_set, blocked_head_lanes=blocked_head_lanes, p2_entries=p2_entries, passing_checks=bool(passing_checks)),
         )
 
     if not passing_checks:
@@ -1555,13 +1576,43 @@ def _compute_p2_cap_context(snapshot: PullRequestSnapshot, *, label_set: set[str
     return p2_eval, prot_hits, tuple(sorted(ln for ln, st in exact_head_verdicts.items() if st == "pass" and ln in pr_bound_passes and not excl(ln))), (*trusted_audit_creators, snapshot.app_bot_login, *snapshot.owner_logins, *(snapshot.repo_policy.owner_logins if snapshot.repo_policy else ()))
 
 
+def _public_worker_id(worker_id: str, host: str) -> str:
+    """Pseudonymize hostname-derived, hostless, or non-wire-safe worker IDs."""
+    wid, raw_host = worker_id.strip(), host.strip()
+    if not raw_host or _GATE_EVENT_WORKER_ID_RE.fullmatch(wid) is None:
+        return f"worker-{hashlib.sha256(wid.encode('utf-8')).hexdigest()[:16]}"
+    norm_host = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_host).strip(".-").lower()
+    short_host = norm_host.split(".", 1)[0]
+    wid_l = wid.lower()
+    if (
+        wid_l == raw_host.lower()
+        or (norm_host and norm_host[:96] in wid_l)
+        or (len(short_host) >= 3 and (wid_l == short_host or wid_l.startswith((f"{short_host}-", f"{short_host}."))))
+    ):
+        return f"worker-{hashlib.sha256(wid.encode('utf-8')).hexdigest()[:16]}"
+    return wid
+
+
+def _count_p2_rounds_for_telemetry(
+    snapshot: PullRequestSnapshot, *, label_set: set[str], blocked_head_lanes: Sequence[str],
+    p2_entries: Sequence[policy_parity.P2RoundEntry], passing_checks: bool,
+) -> int | None:
+    if snapshot.repo_policy is None or snapshot.repo_policy.p2_round_limit is None or not passing_checks or not p2_entries:
+        return None
+    req_info = policy_parity.required_p2_lanes(label_set, blocked_head_lanes=blocked_head_lanes, norm_builder=_normalize_audit_lane, norm_product=_normalize_audit_product_lane, recognized_builders=RECOGNIZED_BUILDER_LANES)
+    if req_info is None:
+        return None
+    ev = policy_parity.evaluate_p2_history(p2_entries, current_head_sha=snapshot.head_sha, repo_policy=snapshot.repo_policy, required_lanes=req_info[0], current_ci_passed=True, round_diffs=snapshot.p2_round_diffs, round_ci_passed=snapshot.p2_round_ci_passed, allow_below_limit=True)
+    return min(99, max(0, ev.counted_rounds)) if ev is not None else None
+
+
 def _evaluate_p2_cap_override(snapshot: PullRequestSnapshot, *, label_set: set[str], blocked_head_lanes: Sequence[str], pub_blocked_lanes: frozenset[str], exact_head_verdicts: Mapping[str, str], p2_entries: Sequence[policy_parity.P2RoundEntry], require_changed_files: bool, protected_paths: Sequence[str], has_test_integrity_approval: bool, trusted_audit_creators: frozenset[str]) -> GateVerdict | None:
     ctx = _compute_p2_cap_context(snapshot, label_set=label_set, blocked_head_lanes=blocked_head_lanes, pub_blocked_lanes=pub_blocked_lanes, exact_head_verdicts=exact_head_verdicts, p2_entries=p2_entries, require_changed_files=require_changed_files, protected_paths=protected_paths, has_test_integrity_approval=has_test_integrity_approval, trusted_audit_creators=trusted_audit_creators)
     if ctx is None or isinstance(ctx, GateVerdict):
         return ctx
     p2_eval, prot_hits, independent_passed, trusted_authors = ctx
     out = policy_parity.resolve_p2_cap_verdict(p2_eval, comments=snapshot.comments, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, protected_hits=prot_hits, independent_passed=independent_passed, trusted_authors=trusted_authors, base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at)
-    return GateVerdict(snapshot.repo, snapshot.pr_number, snapshot.head_sha, out[0], out[1], reasons=out[2]) if out else None
+    return GateVerdict(snapshot.repo, snapshot.pr_number, snapshot.head_sha, out[0], out[1], reasons=out[2], p2_round=min(99, max(0, p2_eval.counted_rounds))) if out else None
 
 
 @dataclass(frozen=True)
@@ -1786,6 +1837,9 @@ class Reconciler:
         self._dry_run = bool(dry_run)
         self._audit_dispatcher = None if self._dry_run else audit_dispatcher
         self._gate_event_emitter: GateEventEmitter | None = None if self._dry_run else gate_event_emitter
+        self._worker_heartbeat_interval_seconds: float = DEFAULT_WORKER_HEARTBEAT_INTERVAL_SECONDS
+        self._worker_heartbeat_lock = threading.Lock()
+        self._worker_heartbeat_last_emitted: OrderedDict[tuple[int, str], float] = OrderedDict()
         self._state_store: GateStateStore | None = state_store
         self._policy_auto_read_ttl_seconds = float(policy_auto_read_ttl_seconds)
         self._policy_generations: dict[str, int] = {}
@@ -2288,7 +2342,7 @@ class Reconciler:
         iid = mapped if type(mapped) is int and mapped > 0 else getattr(getattr(tp, "config", None), "installation_id", None)
         return iid if type(iid) is int and iid > 0 else None
 
-    def _emit_gate_evaluation(self, snapshot: PullRequestSnapshot | None, *, verdict: GateVerdict, repo_mode: str, publish_context: str | None, source: str, delivery_id: str | None, repository_id: int | None = None, repo: str | None = None, pr_number: int | None = None, head_sha: str | None = None, policy: policy_parity.RepoPolicy | None = None, peer_verdicts: Sequence[GateVerdict] = (), peer_snapshots: Mapping[int, PullRequestSnapshot] | None = None) -> None:
+    def _emit_gate_evaluation(self, snapshot: PullRequestSnapshot | None, *, verdict: GateVerdict, repo_mode: str, publish_context: str | None, source: str, delivery_id: str | None, repository_id: int | None = None, repo: str | None = None, pr_number: int | None = None, head_sha: str | None = None, policy: policy_parity.RepoPolicy | None = None, primary_verdict: GateVerdict | None = None, peer_verdicts: Sequence[GateVerdict] = (), peer_snapshots: Mapping[int, PullRequestSnapshot] | None = None) -> None:
         if self._gate_event_emitter is None or self._dry_run:
             return
         slug = snapshot.repo if snapshot is not None else str(repo or verdict.repo or "")
@@ -2305,28 +2359,100 @@ class Reconciler:
                 is_excl = lambda lane: lane in builders or any(vendor_families.same_vendor_family(lane, b) for b in builders)  # noqa: E731
                 exact = extract_exact_head_audit_verdicts(snap, trusted_audit_app_slugs=self._trusted_audit_app_slugs, trusted_audit_creators=self._trusted_audit_creators)
                 return build_lane_summaries_from_verdicts(exact, snap.labels, snap.head_sha, _normalize_audit_product_lane, is_excluded=is_excl)
+            def _pr_context(snap: PullRequestSnapshot | None, pol: policy_parity.RepoPolicy | None, v: GateVerdict | None) -> dict[str, Any]:
+                p2_lim = pol.p2_round_limit if (pol is not None and pol.policy_error is None and type(pol.p2_round_limit) is int and 1 <= pol.p2_round_limit <= 99) else None
+                p2_r = v.p2_round if (p2_lim is not None and v is not None and type(v.p2_round) is int and 0 <= v.p2_round <= 99) else None
+                return {
+                    "pr_title": snap.pr_title if snap is not None else None,
+                    "builder_vendor": _resolve_builder_vendor(snap.labels, external_bot_verified=snap.external_bot_verified) if snap is not None else None,
+                    "p2_round": p2_r,
+                    "p2_round_limit": p2_lim,
+                }
             base = dict(installation_id=iid, repository_id=rid, head_sha=eff_sha, gate_state=map_verdict_to_gate_state(verdict.state, verdict.reasons), enforcement_mode="enforce" if enforced else "shadow", evaluation_kind="live_enforced" if enforced else "live_shadow", delivery_id=delivery_id, event_at=_utc_iso(self._clock()), check_run_url=verdict.target_url, delivery_status="completed", source=source)
             eff_policy = snapshot.repo_policy if snapshot is not None else policy
-            self._gate_event_emitter.emit_gate_evaluation(pr_number=eff_pr, lane_summaries=_lanes_for(snapshot), policy_preset=eff_policy.policy_profile if eff_policy is not None else None, **base)
+            peer_verdict_map = {p.pr_number: p for p in peer_verdicts if type(p.pr_number) is int and p.pr_number > 0}
+            eff_primary_verdict = primary_verdict if primary_verdict is not None else peer_verdict_map.get(eff_pr, verdict)
+            self._gate_event_emitter.emit_gate_evaluation(pr_number=eff_pr, lane_summaries=_lanes_for(snapshot), policy_preset=eff_policy.policy_profile if eff_policy is not None else None, **_pr_context(snapshot, eff_policy, eff_primary_verdict), **base)
             eff_sha_lower = eff_sha.lower()
             verified_peers = sorted({p.pr_number for p in peer_verdicts if type(p.pr_number) is int and p.pr_number > 0 and p.pr_number != eff_pr and str(p.head_sha or "").lower() == eff_sha_lower})
             for peer_num in verified_peers:
                 p_snap = (peer_snapshots or {}).get(peer_num)
                 p_pol = p_snap.repo_policy if p_snap is not None else eff_policy
-                self._gate_event_emitter.emit_gate_evaluation(pr_number=peer_num, lane_summaries=_lanes_for(p_snap), policy_preset=p_pol.policy_profile if p_pol is not None else None, **base)
+                self._gate_event_emitter.emit_gate_evaluation(pr_number=peer_num, lane_summaries=_lanes_for(p_snap), policy_preset=p_pol.policy_profile if p_pol is not None else None, **_pr_context(p_snap, p_pol, peer_verdict_map.get(peer_num)), **base)
         except Exception as exc:
             logging.getLogger(__name__).warning("Gate evaluation event emission failed (%s)", type(exc).__name__)
 
-    def _emit_pr_lifecycle(self, *, slug: str, pr_number: int, pr_state: str, installation_id: int | None = None, repository_id: int | None = None, event_at: str | None = None) -> None:
+    def _emit_pr_lifecycle(self, *, slug: str, pr_number: int, pr_state: str, installation_id: int | None = None, repository_id: int | None = None, event_at: str | None = None, pr_title: str | None = None, builder_vendor: str | None = None, p2_round: int | None = None, p2_round_limit: int | None = None) -> None:
         if self._gate_event_emitter is None or self._dry_run:
             return
         iid = self._resolve_installation_id(slug, installation_id)
         if type(iid) is not int or iid <= 0 or type(repository_id) is not int or repository_id <= 0:
             return
         try:
-            self._gate_event_emitter.emit_pr_lifecycle(installation_id=iid, repository_id=repository_id, pr_number=pr_number, pr_state=pr_state, event_at=event_at or _utc_iso(self._clock()))
+            eff_limit = p2_round_limit
+            if eff_limit is None and slug:
+                pol = self.get_repo_policy(slug)
+                if pol is not None and pol.policy_error is None:
+                    eff_limit = pol.p2_round_limit
+            self._gate_event_emitter.emit_pr_lifecycle(installation_id=iid, repository_id=repository_id, pr_number=pr_number, pr_state=pr_state, event_at=event_at or _utc_iso(self._clock()), pr_title=pr_title, builder_vendor=builder_vendor, p2_round=p2_round, p2_round_limit=eff_limit)
         except Exception as exc:
             logging.getLogger(__name__).warning("PR lifecycle event emission failed (%s)", type(exc).__name__)
+
+    def _active_installation_ids(self) -> tuple[int, ...]:
+        tp = getattr(self._client, "token_provider", None)
+        if tp is None:
+            return ()
+        raw_ids: list[int] = []
+        if callable(fn := getattr(tp, "installation_ids", None)):
+            raw_ids.extend(i for i in fn() if type(i) is int and i > 0)
+        if type(cfg_iid := getattr(getattr(tp, "config", None), "installation_id", None)) is int and cfg_iid > 0:
+            raw_ids.append(cfg_iid)
+        is_halted = getattr(tp, "is_halted_for", None)
+        return tuple(sorted({i for i in raw_ids if not (callable(is_halted) and is_halted(installation_id=i))}))
+
+    def emit_worker_heartbeats(self, *, worker_id: str | None = None, state_store: GateStateStore | None = None) -> int:
+        """Emit throttled signed ``worker_heartbeat`` gate events for active workers."""
+        store = state_store if state_store is not None else self._state_store
+        if self._gate_event_emitter is None or self._dry_run or store is None:
+            return 0
+        try:
+            if not (active_iids := self._active_installation_ids()):
+                return 0
+            now_ts = self._clock()
+            if not (workers := store.list_workers(now=now_ts)):
+                return 0
+            queued_count = min(10_000, max(0, int((store.queue_summary(now=now_ts).get("counts") or {}).get("queued", 0))))
+            event_at, emitted = _utc_iso(now_ts), 0
+            for worker in workers:
+                wid = str(worker.get("worker_id") or "").strip()
+                if worker.get("stale") is True or not wid or (worker_id is not None and wid != worker_id):
+                    continue
+                pub_wid = _public_worker_id(wid, str(worker.get("host") or ""))
+                raw_lh = worker.get("lane_health")
+                lane_health = dict(raw_lh) if isinstance(raw_lh, Mapping) and raw_lh else {str(ln): "healthy" for ln in (worker.get("lanes") or ()) if isinstance(ln, str) and ln}
+                active_count = min(1000, max(0, int(worker.get("in_flight_jobs", 0) or 0), int(worker.get("active_jobs", 0) or 0)))
+                cli_version = str(worker.get("version") or "").strip()
+                for iid in active_iids:
+                    key = (iid, pub_wid)
+                    with self._worker_heartbeat_lock:
+                        prev = self._worker_heartbeat_last_emitted.get(key)
+                        if prev is not None and (now_ts - prev) < self._worker_heartbeat_interval_seconds:
+                            continue
+                        self._worker_heartbeat_last_emitted[key] = now_ts
+                        self._worker_heartbeat_last_emitted.move_to_end(key)
+                        while len(self._worker_heartbeat_last_emitted) > MAX_WORKER_HEARTBEAT_THROTTLE_ENTRIES:
+                            self._worker_heartbeat_last_emitted.popitem(last=False)
+                    if self._gate_event_emitter.emit_worker_heartbeat(installation_id=iid, worker_id=pub_wid, cli_version=cli_version, lane_health=lane_health, active_count=active_count, queued_count=queued_count, event_at=event_at):
+                        emitted += 1
+                    else:
+                        with self._worker_heartbeat_lock:
+                            if self._worker_heartbeat_last_emitted.get(key) == now_ts:
+                                if prev is None: self._worker_heartbeat_last_emitted.pop(key, None)  # noqa: E701
+                                else: self._worker_heartbeat_last_emitted[key] = prev  # noqa: E701
+            return emitted
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Worker heartbeat event emission failed (%s)", type(exc).__name__)
+            return 0
 
     def forget_delivery(self, delivery_id: str) -> None:
         if self._webhook_debouncer is not None:
@@ -2733,6 +2859,7 @@ class Reconciler:
             self._emit_pr_lifecycle(
                 slug=event.repo_full_name, pr_number=event.pr_number, pr_state=pr_state,
                 installation_id=event.installation_id, repository_id=event.repo_id, event_at=event.pr_event_at,
+                pr_title=event.pr_title, builder_vendor=_resolve_builder_vendor(event.pr_builder_labels),
             )
 
         return WebhookHandleResult(
@@ -3158,10 +3285,11 @@ class Reconciler:
             if any(_is_hard_cr(ln, r) and not policy_parity.is_blocked_check_run_waived(r, lane=ln, pr_number=pr_number, head_sha=head_sha, decision_records=head_decs, norm_lane=_normalize_audit_product_lane, latest_base_change_at=latest_base_change_at) for (_s, ln), (_k, r) in head_cr_map.items()): has_blocked_cr = has_blocked_pub_c = False  # noqa: E701
             elif has_blocked_cr: has_blocked_cr = any(_is_p2_cr(ln, r) and not policy_parity.is_blocked_check_run_waived(r, lane=ln, pr_number=pr_number, head_sha=head_sha, decision_records=head_decs, norm_lane=_normalize_audit_product_lane, latest_base_change_at=latest_base_change_at) for (_s, ln), (_k, r) in head_cr_map.items())  # noqa: E701
         p2_historical_check_runs: tuple[Mapping[str, Any], ...] = ()
+        collect_below = bool(self._gate_event_emitter and not self._dry_run)
         if is_trusted_cr is not None and (has_blocked_cr or has_blocked_pub_c):
-            p2_round_diffs, p2_round_ci_passed, p2_historical_check_runs = policy_parity.collect_check_run_p2_history_evidence(self._client, slug, pr_number=pr_number, head_sha=head_sha, base_branch=base_branch, repo_private=repo_private, labels=labels, check_runs=check_runs, timeline=timeline, repo_policy=repo_policy, is_trusted_check_run=is_trusted_cr, is_internal_check=_is_internal_code_mower_check, housekeeping_re=_INTERNAL_HOUSEKEEPING_CHECK_RE, passing_conclusions=PASSING_CHECK_CONCLUSIONS, norm_builder=_normalize_audit_lane, norm_product=_normalize_audit_product_lane, recognized_builders=RECOGNIZED_BUILDER_LANES, verify_hk=_verify_hist_hk if self._client.actions_read_enabled else None, base_touched_paths=base_touched, diff_provider=self._p2_diff_provider, latest_base_change_at=latest_base_change_at, comments=comments, publication_runs=publication_runs, repo_id=repo_id, default_branch=default_branch, parse_binding=_parse_publication_comment_binding, is_trusted_audit_status=lambda st: _is_trusted_audit_status(st, pr_author=pr_author.strip().lower(), trusted_creators_lower=trusted_creators_l, trusted_app_slugs_lower=trusted_app_slugs_l), current_ci_passed=head_ci_ok)
+            p2_round_diffs, p2_round_ci_passed, p2_historical_check_runs = policy_parity.collect_check_run_p2_history_evidence(self._client, slug, pr_number=pr_number, head_sha=head_sha, base_branch=base_branch, repo_private=repo_private, labels=labels, check_runs=check_runs, timeline=timeline, repo_policy=repo_policy, is_trusted_check_run=is_trusted_cr, is_internal_check=_is_internal_code_mower_check, housekeeping_re=_INTERNAL_HOUSEKEEPING_CHECK_RE, passing_conclusions=PASSING_CHECK_CONCLUSIONS, norm_builder=_normalize_audit_lane, norm_product=_normalize_audit_product_lane, recognized_builders=RECOGNIZED_BUILDER_LANES, verify_hk=_verify_hist_hk if self._client.actions_read_enabled else None, base_touched_paths=base_touched, diff_provider=self._p2_diff_provider, latest_base_change_at=latest_base_change_at, comments=comments, publication_runs=publication_runs, repo_id=repo_id, default_branch=default_branch, parse_binding=_parse_publication_comment_binding, is_trusted_audit_status=lambda st: _is_trusted_audit_status(st, pr_author=pr_author.strip().lower(), trusted_creators_lower=trusted_creators_l, trusted_app_slugs_lower=trusted_app_slugs_l), current_ci_passed=head_ci_ok, collect_below_limit=collect_below)
         else:
-            p2_round_diffs, p2_round_ci_passed = policy_parity.collect_p2_history_evidence(self._client, slug, repo_id=repo_id, pr_number=pr_number, head_sha=head_sha, default_branch=default_branch, base_branch=base_branch, repo_private=repo_private, labels=labels, comments=comments, publication_runs=publication_runs, repo_policy=repo_policy, parse_binding=_parse_publication_comment_binding, is_internal_check=_is_internal_code_mower_check, housekeeping_re=_INTERNAL_HOUSEKEEPING_CHECK_RE, passing_conclusions=PASSING_CHECK_CONCLUSIONS, norm_builder=_normalize_audit_lane, norm_product=_normalize_audit_product_lane, recognized_builders=RECOGNIZED_BUILDER_LANES, verify_hk=_verify_hist_hk, base_touched_paths=base_touched, diff_provider=self._p2_diff_provider, latest_base_change_at=latest_base_change_at)
+            p2_round_diffs, p2_round_ci_passed = policy_parity.collect_p2_history_evidence(self._client, slug, repo_id=repo_id, pr_number=pr_number, head_sha=head_sha, default_branch=default_branch, base_branch=base_branch, repo_private=repo_private, labels=labels, comments=comments, publication_runs=publication_runs, repo_policy=repo_policy, parse_binding=_parse_publication_comment_binding, is_internal_check=_is_internal_code_mower_check, housekeeping_re=_INTERNAL_HOUSEKEEPING_CHECK_RE, passing_conclusions=PASSING_CHECK_CONCLUSIONS, norm_builder=_normalize_audit_lane, norm_product=_normalize_audit_product_lane, recognized_builders=RECOGNIZED_BUILDER_LANES, verify_hk=_verify_hist_hk, base_touched_paths=base_touched, diff_provider=self._p2_diff_provider, latest_base_change_at=latest_base_change_at, collect_below_limit=collect_below)
 
         external_bot_verified = False
         if _has_external_bot_label(labels) and _verified_external_bot_pr_author(pr_payload) is not None and self._client.profile.allows_pr_ops and type(exp_c := pr_payload.get("commits")) is int and exp_c >= 1:
@@ -3216,6 +3344,7 @@ class Reconciler:
             repo_policy=repo_policy, decision_authorities=eff_auth, decision_authorities_override=self._decision_authorities_override, owner_logins=eff_owners, owner_changes_requested=owner_changes_requested,
             base_sha=base_sha, latest_base_change_at=latest_base_change_at, app_bot_login=getattr(self._client, "status_creator_login", None) or "", p2_round_diffs=p2_round_diffs, p2_round_ci_passed=p2_round_ci_passed, p2_historical_check_runs=p2_historical_check_runs,
             external_bot_verified=external_bot_verified,
+            pr_title=sanitize_pr_title(pr_payload.get("title")),
         )
 
     def _fetch_cached_workflow_run(self, slug: str, rid: int, pub_runs: Mapping[int, Mapping[str, Any]]) -> Mapping[str, Any] | None:
@@ -4365,7 +4494,7 @@ class Reconciler:
                         if not self._record_pr_freshness_for_policy(slug, pr_number, snapshot.head_sha, snapshot.updated_at, f"shadow:{effective_verdict.state}", snapshot_policy_gen):
                             return _HeadMoved(head_sha=expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
                         if not effective_dry_run:
-                            _emit_pass(snapshot, verdict=effective_verdict, repo_mode=repo_mode, publish_context=publish_context, repository_id=confirmed_repo_id, peer_verdicts=peer_verdicts, peer_snapshots=peer_snapshots)
+                            _emit_pass(snapshot, verdict=effective_verdict, repo_mode=repo_mode, publish_context=publish_context, repository_id=confirmed_repo_id, primary_verdict=verdict, peer_verdicts=peer_verdicts, peer_snapshots=peer_snapshots)
                         return PrReconcileResult(
                             repo=slug,
                             pr_number=pr_number,
@@ -4393,7 +4522,7 @@ class Reconciler:
                         if self._policy_generations.get(slug, 0) != snapshot_policy_gen:
                             return _HeadMoved(head_sha=expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
                     if not effective_dry_run:
-                        _emit_pass(snapshot, verdict=effective_verdict, repo_mode=repo_mode, publish_context=publish_context, repository_id=confirmed_repo_id, peer_verdicts=peer_verdicts, peer_snapshots=peer_snapshots)
+                        _emit_pass(snapshot, verdict=effective_verdict, repo_mode=repo_mode, publish_context=publish_context, repository_id=confirmed_repo_id, primary_verdict=verdict, peer_verdicts=peer_verdicts, peer_snapshots=peer_snapshots)
                     profile, branch_updated, steward_upd, steward_ci = self._client.profile, False, "skipped", "skipped"
                     if (profile.name == "active_pr_ops" and profile.allows_pr_ops and repo_mode == "active"
                             and self._client.token_provider.config.profile.name == profile.name
@@ -4992,6 +5121,8 @@ class Reconciler:
         with self._checkpoint_lock:
             self._checkpoint.etags = self._client.export_etags()
             self._checkpoint.save()
+
+        self.emit_worker_heartbeats()
 
         halted = self._client.token_provider.is_halted
         return PollSweepReport(

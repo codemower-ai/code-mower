@@ -136,6 +136,7 @@ class PullRequestSnapshot:
     pr_changed_lines: int | None = None
     pr_changed_files: int | None = None
     external_bot_verified: bool = False
+    pr_title: str | None = None
 
 
 @dataclass(frozen=True)
@@ -155,6 +156,7 @@ class GateVerdict:
     auto_approve_eligible: bool = False
     auto_approve_demoted: bool = False
     auto_approve: Mapping[str, Any] | None = None
+    p2_round: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -175,6 +177,8 @@ class GateVerdict:
             payload["pr_budget"] = dict(self.pr_budget)
         if self.pr_budget_summary is not None:
             payload["pr_budget_summary"] = self.pr_budget_summary
+        if self.p2_round is not None:
+            payload["p2_round"] = self.p2_round
         return payload
 
 

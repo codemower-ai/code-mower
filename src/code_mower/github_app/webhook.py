@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from .gate_events import sanitize_pr_title
+
 MAX_WEBHOOK_BYTES = 1_048_576  # 1 MiB
 _SIGNATURE_PREFIX = "sha256="
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -132,6 +134,8 @@ class WebhookEvent:
     check_run_app_slug: str = ""
     pr_merged: bool | None = None
     pr_event_at: str = ""
+    pr_title: str | None = None
+    pr_builder_labels: tuple[str, ...] = ()
 
     @property
     def is_installation_revocation_signal(self) -> bool:
@@ -168,6 +172,8 @@ class WebhookEvent:
             "check_run_app_slug": self.check_run_app_slug,
             "pr_merged": self.pr_merged,
             "pr_event_at": self.pr_event_at,
+            "pr_title": self.pr_title,
+            "pr_builder_labels": list(self.pr_builder_labels),
         }
 
 
@@ -295,6 +301,8 @@ def parse_webhook_event(
     push_touches_policy = False
     pr_merged: bool | None = None
     pr_event_at = ""
+    pr_title: str | None = None
+    pr_builder_labels: tuple[str, ...] = ()
 
     if event_type in {"pull_request", "pull_request_review"}:
         pr_obj = payload.get("pull_request")
@@ -305,6 +313,18 @@ def parse_webhook_event(
                 pr_merged = raw_merged if type(raw_merged) is bool else None
                 ts_keys = ("merged_at", "closed_at", "updated_at") if (action == "closed" and pr_merged is True) else (("closed_at", "updated_at") if action == "closed" else (("created_at", "updated_at") if action == "opened" else ("updated_at",)))
                 pr_event_at = next((v for k in ts_keys if (v := metadata(64, "pull_request", k))), "")
+                pr_title = sanitize_pr_title(pr_obj.get("title"))
+                raw_labels = pr_obj.get("labels")
+                if isinstance(raw_labels, list):
+                    pr_builder_labels = tuple(
+                        name
+                        for item in raw_labels[:50]
+                        if isinstance(item, Mapping)
+                        and isinstance(raw_name := item.get("name"), str)
+                        and len(name := raw_name.strip()) <= 64
+                        and name.lower().startswith("builder:")
+                        and name.isprintable()
+                    )
             head_obj = pr_obj.get("head")
             if isinstance(head_obj, Mapping):
                 head_sha = _sha_or_none(head_obj.get("sha"))
@@ -361,4 +381,6 @@ def parse_webhook_event(
         check_run_app_slug=metadata(64, "check_run", "app", "slug").strip().lower() if event_type == "check_run" else "",
         pr_merged=pr_merged,
         pr_event_at=pr_event_at,
+        pr_title=pr_title,
+        pr_builder_labels=pr_builder_labels,
     )
