@@ -149,26 +149,31 @@ and CodeMower.com):
   `.code-mower/policy.yml` (`8/8` `Pin: PASS`, `8/8` `Protection: PASS`, `0`
   failed checks in `code-mower doctor --fleet` across
   `codex:ok, claude:ok, antigravity:ok`) with required CI plus
-  `code-mower/gate` bound to the Cloud Gate GitHub App; and CodeMower.com is
-  synced to `v3.7.0` with automated `release:parity` checks and live Cloud Gate
-  `reviewer_run` plus `gate_evaluations` streaming across `8/8` active enforced
-  repositories.
+  `code-mower/gate` bound to the Cloud Gate GitHub App; and CodeMower.com
+  `v1.4.0` is synced to `v3.7.0` with automated `release:parity` checks,
+  `/api/health` build metadata, default `/app/today` entry, actionable PR
+  verdicts + `decide` CLI commands, repo-scoped `/app/insights`, inline
+  `/app/settings` tokens/exports, Policy Studio `version: 2` YAML output, and
+  live Cloud Gate `reviewer_run` plus `gate_evaluations` streaming across
+  `8/8` active enforced repositories.
 
 Next near-term `v3.8.0` priorities tracked on `main` (detailed under
 [Near-Term Roadmap](#near-term-roadmap)):
 
+- stream metadata-only PR context (`pr_title`, `builder_vendor`,
+  `p2_round`/`p2_round_limit`) and worker daemon health heartbeats to
+  CodeMower.com (`v1.5.0`) and graduate blocker-scoped finding dispositions and
+  per-PR spend coverage;
 - add bounded PyPI Simple-index propagation retries in
-  `self_update.py`/`upgrade_fleet.py` and recognize external non-LLM dependency
-  bots cleanly in Cloud Gate builder provenance;
+  `self_update.py`/`upgrade_fleet.py`, recognize external non-LLM dependency
+  bots (Dependabot/Renovate) cleanly in Cloud Gate builder provenance, and
+  auto-prune interrupted `cm-preflight-*` temp worktrees;
 - reduce redundant `provider_catalog_snapshot` telemetry from ephemeral GitHub
   Actions runners and eliminate remaining legacy `github-actions` dogfood
-  noise;
-- continue modularizing `github_app/reconciler.py` and `doctor_fleet.py` and
-  refining P2 round-limit ergonomics; and
-- deliver CodeMower.com Merge Bar 2.0 parity (multi-repo `/app/insights`
-  scoping, in-app `Needs You` decision/waiver command builder, worker daemon
-  health visibility, Policy Studio `version: 2` YAML output, and faster CI
-  domain scoping).
+  noise; and
+- continue modularizing `github_app/reconciler.py` (`~4,930 LOC`) and
+  `doctor_fleet.py` (`~1,840 LOC`) and refining P2 round-limit and convergence
+  ergonomics.
 
 Historical v1.4.x artifacts and qualification records remain unchanged.
 
@@ -444,34 +449,38 @@ release tests. See [v3.0.0 release notes](v300-release-notes.md) and
 For the historical multi-model `v1.6.2` through `v2.0` strategy synthesis,
 see [Code Mower v2 Strategy Synthesis And Roadmap](v2-strategy-synthesis.md).
 
-### Active `v3.8.0` Priorities (Upgrade Resilience, External-Bot Provenance, Telemetry Hygiene & Decomposition)
+### Active `v3.8.0` Priorities (Control-Plane Telemetry, External-Bot Provenance, Upgrade Resilience & Decomposition)
 
 Informed by the `v3.7.0` release (`c457296d`,
-[PR #1629](https://github.com/codemower-ai/code-mower/pull/1629)) and live
+[PR #1629](https://github.com/codemower-ai/code-mower/pull/1629)), CodeMower.com
+`v1.4.0` (which shipped default `/app/today` entry, repo-scoped `/app/insights`,
+in-app `decide` CLI commands, inline `/app/settings` tokens/exports, Policy
+Studio `version: 2` YAML, and `/api/health` build metadata), and the live
 8-repo fleet rollout (`0` failed checks in `code-mower doctor --fleet` across
 `codex`, `claude`, and `antigravity`, `8/8` `Pin: PASS`, `8/8`
-`Protection: PASS`, and live Cloud Gate `reviewer_run` plus
-`gate_evaluations` streaming to CodeMower.com):
+`Protection: PASS`):
 
-1. **Post-Publish Upgrade & Operator Friction Elimination:** Add bounded PyPI
-   Simple-index propagation retry in `self_update.py` / `upgrade_fleet.py`
-   (`pipx --backend uv` immediately after publish) and recognize external
-   non-LLM dependency bots (e.g., Dependabot/Renovate) cleanly in Cloud Gate
-   builder provenance so green dependency PRs do not stall on missing
-   `builder:<lane>` labels.
-2. **Telemetry Efficiency & CI Ephemeral-Runner Dedup:** Reduce redundant
+1. **Live Control-Plane Telemetry (`v3.8.0` ↔ CodeMower.com `v1.5.0`):**
+   Forward metadata-only PR context (`pr_title`, `builder_vendor`,
+   `p2_round`/`p2_round_limit`) and periodic worker daemon health heartbeats
+   (`worker_id`, CLI version, lane readiness, queue depth) to CodeMower.com,
+   and emit blocker-scoped finding dispositions + per-PR spend envelopes so
+   `/app/insights` graduates past partial/placeholder coverage.
+2. **External-Bot Provenance, Upgrade Resilience & Preflight Hygiene:**
+   Recognize external non-LLM dependency bots (Dependabot/Renovate) cleanly in
+   Cloud Gate builder provenance (so green dependency PRs like `#1626` do not
+   stall on missing `builder:<lane>` labels), add bounded PyPI Simple-index
+   propagation retries in `self_update.py` / `upgrade_fleet.py`, and auto-clean
+   interrupted `cm-preflight-*` temp worktrees.
+3. **Telemetry Efficiency & CI Ephemeral-Runner Dedup:** Reduce redundant
    `provider_catalog_snapshot` uploads from ephemeral GitHub Actions runners
    (where `~/.local/state` resets each job) and eliminate remaining legacy
    `github-actions` dogfood noise while Cloud Gate streams live `reviewer_run`
    + `gate_evaluations`.
-3. **Continued Modular Decomposition & Audit Convergence:** Continue extracting
-   single-purpose modules from `github_app/reconciler.py` (`~4,920 LOC`) and
-   `doctor_fleet.py` (`~1,835 LOC`), and refine P2 round-limit ergonomics on
-   protected-path vs non-protected PRs.
-4. **CodeMower.com Merge Bar 2.0 Parity:** Multi-repo `/app/insights`
-   repository scoping, in-app `Needs You` decision/waiver command builder
-   (`code-mower decide --waive --post --wait`), worker daemon health visibility,
-   Policy Studio `version: 2` YAML output, and faster CI domain scoping.
+4. **Continued Modular Decomposition & Audit Convergence:** Continue extracting
+   single-purpose modules from `github_app/reconciler.py` (`~4,930 LOC`) and
+   `doctor_fleet.py` (`~1,840 LOC`), and refine P2 round-limit / waiver
+   ergonomics on protected-path vs non-protected PRs.
 
 The completed `v3.7.0` release (`c457296d`,
 [PR #1629](https://github.com/codemower-ai/code-mower/pull/1629)) and full
