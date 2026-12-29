@@ -100,6 +100,9 @@ def _load_lazy_attr(name: str) -> Any:
         case "code_mower_controller":
             from . import controller
             return controller
+        case "code_mower_council":
+            from . import council
+            return council
         case "code_mower_merge":
             from . import code_mower_merge
             return code_mower_merge
@@ -599,6 +602,7 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
     "context-graph": "Build, refresh, inspect, or remove a local repository graph.",
     "context-packs": "Build selective surrounding-file context packs.",
     "controller": "Compute supervised-pilot dispatch and merge-policy decisions.",
+    "council": "Run zero-config collaborative design and roadmap reviews across local AI CLIs.",
     "coderabbit-cli": "Run a CodeRabbit CLI informational lane.",
     "codex-audit": "Run a Codex structured audit lane.",
     "codex-audit-env-preflight": "Probe Codex audit environment setup.",
@@ -830,6 +834,7 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "context-graph": _make_optional_integration_handler("context-graph"),
     "context-packs": _make_optional_integration_handler("context-packs"),
     "controller": _make_lazy_handler("code_mower_controller"),
+    "council": _make_lazy_handler("code_mower_council"),
     "coderabbit-cli": _make_lazy_handler("coderabbit_cli_audit_pr"),
     "codex-audit": _make_lazy_handler("codex_audit_pr"),
     "codex-audit-env-preflight": _make_lazy_handler("codex_audit_env_preflight"),

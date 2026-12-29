@@ -65,6 +65,7 @@ class ReleaseHygieneDocsAndCliTests(_ReleaseHygieneBase):
                 "context-graph",
                 "context-packs",
                 "controller",
+                "council",
                 "coderabbit-cli",
                 "codex-audit",
                 "codex-audit-env-preflight",
