@@ -48,6 +48,15 @@ _WORKER_ID_RE, _ERROR_CODE_RE, _SUMMARY_PROSE_RE = re.compile(r"^[A-Za-z0-9][A-Z
 _UNICODE_LINE_SEPS, _LOCALHOST_HOSTS = frozenset("\x85\u2028\u2029"), frozenset({"localhost", "127.0.0.1", "::1"})
 _BASE_CHILD_ENV_KEYS = frozenset({"PATH", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "PYTHONPATH", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"})
 _LANE_PROVIDER_ENV_KEYS: Mapping[str, frozenset[str]] = {"codex": frozenset({"OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PROJECT", "CODEX_MODEL", "OPENAI_MODEL", "CODE_MOWER_CODEX_MODEL", "CODEX_CLI_PATH", "GITHUB_TOKEN"}), "claude": frozenset({"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT", "ANTHROPIC_API_KEY", "CLAUDE_AUDIT_MODEL", "CLAUDE_AUDIT_EFFORT", "CLAUDE_CLI_PATH", "GITHUB_TOKEN"}), "antigravity": frozenset({"CODE_MOWER_ANTIGRAVITY_MODEL", "ANTIGRAVITY_MODEL", "CODE_MOWER_ANTIGRAVITY_EFFORT", "ANTIGRAVITY_CLI_COMMAND", "ANTIGRAVITY_CLI_USE_AMBIENT_HOME", AMBIENT_ANTIGRAVITY_HOME_ENV_KEY, "GITHUB_TOKEN"})}
+_LANE_HEALTH_STATES, _LANE_HEALTH_KEY_RE, _MAX_LANE_HEALTH_ENTRIES = frozenset({"healthy", "degraded", "unavailable", "unknown"}), re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z"), 16
+_LANE_CLI_SPECS: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "codex": (("CODEX_CLI_PATH",), ("codex",)),
+    "claude": (("CLAUDE_CLI_PATH",), ("claude",)),
+    "antigravity": (("ANTIGRAVITY_CLI_COMMAND", "ANTIGRAVITY_CLI_PATH"), ("agy", "antigravity")),
+    "gemini": (("GEMINI_CLI_COMMAND",), ("gemini",)),
+    "grok": (("GROK_BUILD_COMMAND",), ("grok",)),
+}
+_WORKER_PROBE_CLI_ENV_KEYS = ("CODEX_CLI_PATH", "CLAUDE_CLI_PATH", "ANTIGRAVITY_CLI_COMMAND")
 _GIT_UNSET_ENV_KEYS = (WORKER_TOKEN_ENV_KEY, GIT_TOKEN_ENV_KEY, "GITHUB_TOKEN", "GH_TOKEN", "GIT_ASKPASS", "SSH_ASKPASS", "GIT_CONFIG_COUNT", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR")
 _AUDITOR_STRIP_ENV_KEYS = (WORKER_TOKEN_ENV_KEY, GIT_TOKEN_ENV_KEY, "GITHUB_TOKEN", "GH_TOKEN")
 class WorkerError(RuntimeError): ...
@@ -75,6 +84,94 @@ def validate_repo_slug(repo: str) -> str:
 def validate_head_sha(head_sha: str) -> str: return _req(_SHA40_RE.fullmatch(norm := (head_sha.strip().lower() if isinstance(head_sha, str) else "")), f"invalid head_sha: {head_sha!r}", norm)  # noqa: E704
 def validate_pr_number(pr_number: Any) -> int: return _req(type(pr_number) is int and pr_number > 0, f"invalid pr_number: {pr_number!r}", pr_number)  # noqa: E704
 def normalize_lane(lane: str) -> str: return _req((canonical := vendors.canonicalize_lane_alias(lane)) in LANE_MODULES, f"unsupported worker lane: {lane!r}", canonical)  # noqa: E704
+def _merge_worker_path(path_override: str | None, base_path: str | None) -> str | None:
+    if not path_override:
+        return base_path
+    parts = [*(path_override.split(os.pathsep)), *(str(base_path or "").split(os.pathsep))]
+    return os.pathsep.join(dict.fromkeys(p for p in parts if p and os.path.isabs(p) and not any(ord(c) < 32 or ord(c) == 127 for c in p)))
+def _sanitize_search_path(raw_path: str | None) -> str:
+    if not isinstance(raw_path, str) or not raw_path:
+        return ""
+    return os.pathsep.join(dict.fromkeys(p for p in raw_path.split(os.pathsep) if p and os.path.isabs(p) and not any(ord(c) < 32 or ord(c) == 127 for c in p)))
+def _normalize_cli_override(raw: str) -> str | None:
+    if not raw or raw != raw.strip() or raw in {".", ".."} or raw.startswith("~") or any(ord(c) < 32 or ord(c) == 127 for c in raw):
+        return None
+    has_sep = (os.sep in raw) or (os.altsep is not None and os.altsep in raw)
+    return None if has_sep and not os.path.isabs(raw) else raw
+def _resolve_lane_cli_spec(norm_lane: str) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
+    if spec := _LANE_CLI_SPECS.get(norm_lane):
+        return spec
+    preflight_vendor = vendors.resolve_preflight_vendor(norm_lane)
+    if preflight_vendor is not None and preflight_vendor[0] == "grok-build":
+        return _LANE_CLI_SPECS["grok"]
+    return _LANE_CLI_SPECS.get(vendors.canonicalize_lane_alias(norm_lane))
+def _probe_candidates_executable(candidates: Sequence[str], *, search_path: str | None, which: Callable[..., str | None]) -> bool:
+    for cmd in candidates:
+        try:
+            found = which(cmd, path=search_path) if which is shutil.which else which(cmd)
+        except (OSError, ValueError):
+            continue
+        if isinstance(found, str) and bool(found.strip()):
+            return True
+    return False
+def _build_probe_env(worker_env: Mapping[str, str], *, ambient_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    src = os.environ if ambient_env is None else ambient_env
+    out: dict[str, str] = {}
+    merged_path = _merge_worker_path(worker_env.get("PATH"), src.get("PATH"))
+    if merged_path is not None:
+        out["PATH"] = merged_path
+    if pathext := src.get("PATHEXT"):
+        out["PATHEXT"] = pathext
+    for key in _WORKER_PROBE_CLI_ENV_KEYS:
+        if isinstance(val := worker_env.get(key), str) and val:
+            out[key] = val
+    return out
+def _safe_probe_lane_health(lanes: Sequence[str], worker_env: Mapping[str, str]) -> dict[str, str] | None:
+    try:
+        return probe_worker_lane_health(lanes, env=_build_probe_env(worker_env))
+    except Exception:
+        return None
+def _validate_lane_health_map(lane_health: Mapping[str, str]) -> dict[str, str]:
+    _req(isinstance(lane_health, Mapping) and len(lane_health) <= _MAX_LANE_HEALTH_ENTRIES, "invalid lane_health")
+    out: dict[str, str] = {}
+    for raw_lane, raw_status in lane_health.items():
+        _req(isinstance(raw_lane, str) and isinstance(raw_status, str), "invalid lane_health entry")
+        lane, status = raw_lane.strip().lower(), raw_status.strip().lower()
+        _req(_LANE_HEALTH_KEY_RE.fullmatch(lane) is not None and status in _LANE_HEALTH_STATES, "invalid lane_health entry")
+        out[lane] = status
+    return out
+def probe_worker_lane_health(lanes: Sequence[str], *, env: Mapping[str, str] | None = None, which: Callable[..., str | None] | None = None) -> dict[str, str]:
+    """Probe local CLI binary availability for configured lanes without running LLM calls or leaking host paths."""
+    _req(isinstance(lanes, Sequence) and not isinstance(lanes, (str, bytes)), "lanes must be a sequence of lane names")
+    src_env = os.environ if env is None else env
+    raw_path = src_env.get("PATH")
+    search_path = _sanitize_search_path(os.defpath if raw_path is None else raw_path)
+    resolver = shutil.which if which is None else which
+    health: dict[str, str] = {}
+    for raw_lane in lanes:
+        if not isinstance(raw_lane, str):
+            continue
+        norm_lane = raw_lane.strip().lower()
+        if not norm_lane or _LANE_HEALTH_KEY_RE.fullmatch(norm_lane) is None or norm_lane in health:
+            continue
+        if len(health) >= _MAX_LANE_HEALTH_ENTRIES:
+            break
+        spec = _resolve_lane_cli_spec(norm_lane)
+        if spec is None:
+            health[norm_lane] = "unknown"
+            continue
+        env_vars, binaries = spec
+        override = next((val for var in env_vars if isinstance(val := src_env.get(var), str) and val), None)
+        if override is not None:
+            normalized = _normalize_cli_override(override)
+            if normalized is None:
+                health[norm_lane] = "unavailable"
+                continue
+            candidates: Sequence[str] = binaries if normalized == binaries[0] else (normalized,)
+        else:
+            candidates = binaries
+        health[norm_lane] = "healthy" if _probe_candidates_executable(candidates, search_path=search_path, which=resolver) else "unavailable"
+    return health
 def allow_ambient_antigravity_home(env: Mapping[str, str] | None = None) -> bool:
     raw = (os.environ if env is None else env).get(AMBIENT_ANTIGRAVITY_HOME_ENV_KEY)
     return isinstance(raw, str) and raw.strip().lower() in {"1", "true", "yes", "on"}
@@ -138,6 +235,7 @@ class WorkerControlPlaneClient:
     def __init__(self, base_url: str, token: str, *, allow_insecure_localhost: bool = False, timeout_seconds: float = DEFAULT_HTTP_TIMEOUT_SECONDS, user_agent: str = f"code-mower-worker/{__version__}") -> None:
         self.base_url, self._token = _validate_control_plane_url(base_url, allow_insecure_localhost=allow_insecure_localhost), _validate_secret_token(token, WORKER_TOKEN_ENV_KEY)
         self._timeout, self._user_agent, self._opener = _pos_float(timeout_seconds, "timeout_seconds"), user_agent, urlrequest.build_opener(_NoRedirectHandler())
+        self._lane_health_backoff_until = 0.0
     def _post_json(self, endpoint: str, payload: Mapping[str, Any], *, timeout: float | None = None) -> dict[str, Any] | None:
         raw_body = json.dumps(dict(payload), sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
         req = urlrequest.Request(f"{self.base_url}{endpoint}", data=raw_body, method="POST", headers={"Authorization": f"Bearer {self._token}", SIGNATURE_HEADER: compute_webhook_signature(raw_body, self._token), "Content-Type": "application/json", "Accept": "application/json", "User-Agent": self._user_agent})
@@ -151,13 +249,30 @@ class WorkerControlPlaneClient:
         _req(len(raw_resp) <= MAX_RESPONSE_BYTES, f"control-plane POST {endpoint} response exceeded {MAX_RESPONSE_BYTES} bytes", err=WorkerControlPlaneError)
         with _guard(f"control-plane POST {endpoint} returned invalid JSON", UnicodeDecodeError, json.JSONDecodeError, err=WorkerControlPlaneError): parsed = json.loads(raw_resp.decode("utf-8")) if raw_resp.strip() else None  # noqa: E701
         return None if parsed is None else _req(isinstance(parsed, dict), f"control-plane POST {endpoint} returned non-object JSON", parsed, WorkerControlPlaneError)
-    def claim(self, worker_id: str, lanes: Sequence[str], *, version: str, host: str, active_jobs: int, wait_seconds: int = DEFAULT_CLAIM_WAIT_SECONDS) -> dict[str, Any] | None:
-        resp = self._post_json("/worker/claim", {"worker_id": worker_id, "lanes": list(lanes), "version": version, "host": host, "active_jobs": active_jobs, "wait_seconds": wait_seconds}, timeout=max(self._timeout, float(wait_seconds) + 10.0))
+    def _post_with_optional_lane_health(self, endpoint: str, body: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any] | None:
+        if "lane_health" in body and time.monotonic() < self._lane_health_backoff_until:
+            return self._post_json(endpoint, {k: v for k, v in body.items() if k != "lane_health"}, timeout=timeout)
+        try:
+            return self._post_json(endpoint, body, timeout=timeout)
+        except WorkerControlPlaneError as exc:
+            if exc.status_code == 400 and "lane_health" in body:
+                resp = self._post_json(endpoint, {k: v for k, v in body.items() if k != "lane_health"}, timeout=timeout)
+                self._lane_health_backoff_until = time.monotonic() + 300.0
+                return resp
+            raise
+    def claim(self, worker_id: str, lanes: Sequence[str], *, version: str, host: str, active_jobs: int, wait_seconds: int = DEFAULT_CLAIM_WAIT_SECONDS, lane_health: Mapping[str, str] | None = None) -> dict[str, Any] | None:
+        body: dict[str, Any] = {"worker_id": worker_id, "lanes": list(lanes), "version": version, "host": host, "active_jobs": active_jobs, "wait_seconds": wait_seconds}
+        if lane_health is not None:
+            body["lane_health"] = _validate_lane_health_map(lane_health)
+        resp = self._post_with_optional_lane_health("/worker/claim", body, timeout=max(self._timeout, float(wait_seconds) + 10.0))
         return None if not resp else ((dict(resp["job"]) if isinstance(resp["job"], Mapping) else None) if "job" in resp else (resp if {"repo", "head_sha"} <= resp.keys() else None))
-    def heartbeat(self, lease_token: str, worker_id: str, *, version: str, host: str, active_jobs: int, lanes: Sequence[str] | None = None) -> dict[str, Any]:
+    def heartbeat(self, lease_token: str, worker_id: str, *, version: str, host: str, active_jobs: int, lanes: Sequence[str] | None = None, lane_health: Mapping[str, str] | None = None) -> dict[str, Any]:
         body: dict[str, Any] = {"lease_token": lease_token, "worker_id": worker_id, "version": version, "host": host, "active_jobs": active_jobs}
-        if lanes is not None: body["lanes"] = list(lanes)  # noqa: E701
-        return self._post_json("/worker/heartbeat", body) or {"ok": True, "cancelled": False}
+        if lanes is not None:
+            body["lanes"] = list(lanes)
+        if lane_health is not None:
+            body["lane_health"] = _validate_lane_health_map(lane_health)
+        return self._post_with_optional_lane_health("/worker/heartbeat", body) or {"ok": True, "cancelled": False}
     def submit_verdict(self, payload: Mapping[str, Any]) -> dict[str, Any]: return self._post_json("/audit-verdicts", payload) or {"ok": True}  # noqa: E704
 def _github_git_env(*, github_https: bool = False, github_token: str | None = None, gh_config_dir: str | None = None, base_env: Mapping[str, str] | None = None) -> dict[str, str]:
     env = {**{k: v for k, v in (os.environ if base_env is None else base_env).items() if k not in _GIT_UNSET_ENV_KEYS and not k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))}, "GIT_TERMINAL_PROMPT": "0"}
@@ -224,7 +339,8 @@ def build_auditor_argv(lane: str, *, repo: str, pr_number: int, head_sha: str, w
 def build_auditor_env(lane: str, *, home_env: Mapping[str, str], artifact_dir: Path, worker_env: Mapping[str, str], ambient_env: Mapping[str, str] | None = None, source_home: Path | None = None, has_github_token: bool = False) -> dict[str, str]:
     canonical, src = normalize_lane(lane), (os.environ if ambient_env is None else ambient_env)
     child = {**{k: v for k in _BASE_CHILD_ENV_KEYS if (v := src.get(k))}, **home_env, **{k: v for k in _LANE_PROVIDER_ENV_KEYS[canonical] if (v := worker_env.get(k)) or (k == "CLAUDE_AUDIT_EFFORT" and v == "")}, "CODE_MOWER_VERDICT_ARTIFACT_DIR": str(artifact_dir), VERDICT_PATH_ENV_KEY: str(artifact_dir / "verdict.json")}
-    if path_override := worker_env.get("PATH"): child["PATH"] = os.pathsep.join(dict.fromkeys(p for p in [*(path_override.split(os.pathsep)), *(str(child.get("PATH") or "").split(os.pathsep))] if p and os.path.isabs(p) and not any(ord(c) < 32 or ord(c) == 127 for c in p)))  # noqa: E701
+    if path_override := worker_env.get("PATH"):
+        child["PATH"] = _merge_worker_path(path_override, child.get("PATH")) or ""
     if not has_github_token and not (worker_env.get("GITHUB_TOKEN") or worker_env.get("GH_TOKEN") or src.get("GITHUB_TOKEN") or src.get("GH_TOKEN")):
         if gh_cfg := (src.get("GH_CONFIG_DIR") or (str(p) if (p := (source_home or Path.home()) / ".config/gh").is_dir() else "")): child["GH_CONFIG_DIR"] = gh_cfg  # noqa: E701
     for secret_key in _AUDITOR_STRIP_ENV_KEYS: child.pop(secret_key, None)  # noqa: E701
@@ -414,11 +530,14 @@ def _submit_with_retry(client: WorkerControlPlaneClient, payload: Mapping[str, A
             if cancel_event.wait(0.5 * (idx + 1)) if cancel_event is not None else time.sleep(0.5 * (idx + 1)): return None  # noqa: E701
     raise WorkerControlPlaneError("verdict submission exhausted retries")
 @contextmanager
-def _heartbeat_guard(*, client: WorkerControlPlaneClient, lease_token: str, worker_id: str, version: str, host: str, active_jobs_fn: Callable[[], int], interval: float, lanes: Sequence[str] | None = None) -> Iterator[threading.Event]:
+def _heartbeat_guard(*, client: WorkerControlPlaneClient, lease_token: str, worker_id: str, version: str, host: str, active_jobs_fn: Callable[[], int], interval: float, lanes: Sequence[str] | None = None, lane_health_fn: Callable[[], Mapping[str, str] | None] | None = None) -> Iterator[threading.Event]:
     done_event, cancel_event = threading.Event(), threading.Event()
     def _loop() -> None:
         while not done_event.wait(interval):
-            try: cancelled = client.heartbeat(lease_token, worker_id, version=version, host=host, active_jobs=active_jobs_fn(), lanes=lanes).get("cancelled") is True  # noqa: E701
+            hb_kw: dict[str, Any] = {"version": version, "host": host, "active_jobs": active_jobs_fn(), "lanes": lanes}
+            if lane_health_fn is not None and (lh := lane_health_fn()) is not None:
+                hb_kw["lane_health"] = lh
+            try: cancelled = client.heartbeat(lease_token, worker_id, **hb_kw).get("cancelled") is True  # noqa: E701
             except WorkerControlPlaneError as exc: cancelled = exc.status_code in {404, 409, 410}  # noqa: E701
             if cancelled: cancel_event.set(); return  # noqa: E701, E702
     hb = threading.Thread(target=_loop, daemon=True); hb.start()  # noqa: E702
@@ -443,7 +562,8 @@ def run_job(job: Mapping[str, Any], *, client: WorkerControlPlaneClient, mirror_
     eff_token: str | None = None
     try:
         with ExitStack() as stack:
-            cancel_event = stack.enter_context(_heartbeat_guard(client=client, lease_token=lease_token, worker_id=worker_id, version=version, host=resolved_host, active_jobs_fn=active_jobs_fn, interval=heartbeat_interval_seconds, lanes=norm_lanes))
+            lane_health_fn = (lambda: _safe_probe_lane_health(norm_lanes, worker_env)) if norm_lanes is not None else None
+            cancel_event = stack.enter_context(_heartbeat_guard(client=client, lease_token=lease_token, worker_id=worker_id, version=version, host=resolved_host, active_jobs_fn=active_jobs_fn, interval=heartbeat_interval_seconds, lanes=norm_lanes, lane_health_fn=lane_health_fn))
             stage = "env_setup_failed"
             try:
                 if raw_clone_val is not None:
@@ -544,7 +664,7 @@ class WorkerDaemon:
                     _collect([f for f in in_flight if f.done()])
                     if len(in_flight) >= self.concurrency:
                         wait(in_flight, timeout=0.5, return_when=FIRST_COMPLETED); continue  # noqa: E702
-                    try: job, backoff = self.client.claim(self.worker_id, self.lanes, version=self.version, host=self.host, active_jobs=self._active, wait_seconds=self.wait_seconds), 1.0  # noqa: E701
+                    try: job, backoff = self.client.claim(self.worker_id, self.lanes, version=self.version, host=self.host, active_jobs=self._active, wait_seconds=self.wait_seconds, lane_health=_safe_probe_lane_health(self.lanes, self.worker_env)), 1.0  # noqa: E701
                     except WorkerControlPlaneError:
                         if once: raise  # noqa: E701
                         self.stop_event.wait(backoff); backoff = min(backoff * 2.0, 30.0); continue  # noqa: E702
