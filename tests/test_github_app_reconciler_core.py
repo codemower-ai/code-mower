@@ -2333,6 +2333,10 @@ class ReconciliationCoreTests(ReconciliationTestCase):
             "_has_unattested_publication_comment_without_actions_read",
             "_is_trusted_audit_status", "_is_trusted_audit_check_run",
             "validate_trusted_audit_identities",
+            "_DECISIVE_REVIEW_STATES", "has_exact_head_owner_approval",
+            "_has_owner_changes_requested", "_allow_solo_org",
+            "has_exact_head_owner_gate_override", "_snapshot_changed_paths",
+            "_pr_size_guardrail",
         )
         for name in exported:
             self.assertIs(getattr(reconciler, name), getattr(gate_evaluator, name), name)
@@ -2345,6 +2349,19 @@ class ReconciliationCoreTests(ReconciliationTestCase):
         self.assertEqual((slugs, creators), (frozenset({"reviewer-app"}), frozenset({"reviewer-bot"})))
         with self.assertRaises(ValueError):
             gate_evaluator.validate_trusted_audit_identities(trusted_audit_app_slugs=("github-actions",))
+        self.assertTrue(
+            gate_evaluator.has_exact_head_owner_approval(
+                [{"user": {"login": "owner"}, "state": "APPROVED", "commit_id": SHA_A}],
+                head_sha=SHA_A,
+                owner_logins=("owner",),
+            )
+        )
+        self.assertTrue(
+            gate_evaluator._has_owner_changes_requested(
+                [{"user": {"login": "owner"}, "state": "CHANGES_REQUESTED"}],
+                owner_logins=("owner",),
+            )
+        )
 
 
 if __name__ == "__main__":

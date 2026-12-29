@@ -104,6 +104,7 @@ from .gate_evaluator import (
     _AUDIT_LANE_ALIASES as _AUDIT_LANE_ALIASES,
     _AUDIT_RUN_MARKER_RE as _AUDIT_RUN_MARKER_RE,
     _CANONICAL_LANE_SUFFIXES as _CANONICAL_LANE_SUFFIXES,
+    _DECISIVE_REVIEW_STATES as _DECISIVE_REVIEW_STATES,
     _GATE_STATUS_CHECK_RE as _GATE_STATUS_CHECK_RE,
     _INTERNAL_HOUSEKEEPING_CHECK_RE as _INTERNAL_HOUSEKEEPING_CHECK_RE,
     _INTERNAL_HOUSEKEEPING_WORKFLOW_RE as _INTERNAL_HOUSEKEEPING_WORKFLOW_RE,
@@ -116,10 +117,12 @@ from .gate_evaluator import (
     _PUBLICATION_WORKFLOW_LINE_RE as _PUBLICATION_WORKFLOW_LINE_RE,
     _PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE as _PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE,
     _THIN_GATE_WORKFLOW_RE as _THIN_GATE_WORKFLOW_RE,
+    _allow_solo_org as _allow_solo_org,
     _build_canonical_lane_aliases as _build_canonical_lane_aliases,
     _builder_vendors as _builder_vendors,
     _extract_actions_run_id as _extract_actions_run_id,
     _has_external_bot_label as _has_external_bot_label,
+    _has_owner_changes_requested as _has_owner_changes_requested,
     _has_recognized_agent_builder_provenance as _has_recognized_agent_builder_provenance,
     _has_unattested_publication_comment_without_actions_read as _has_unattested_publication_comment_without_actions_read,
     _is_internal_code_mower_check as _is_internal_code_mower_check,
@@ -130,9 +133,13 @@ from .gate_evaluator import (
     _normalize_audit_lane as _normalize_audit_lane,
     _normalize_audit_product_lane as _normalize_audit_product_lane,
     _parse_publication_comment_binding as _parse_publication_comment_binding,
+    _pr_size_guardrail as _pr_size_guardrail,
     _resolve_builder_vendor as _resolve_builder_vendor,
+    _snapshot_changed_paths as _snapshot_changed_paths,
     _verified_external_bot_commit_author as _verified_external_bot_commit_author,
     _verified_external_bot_pr_author as _verified_external_bot_pr_author,
+    has_exact_head_owner_approval as has_exact_head_owner_approval,
+    has_exact_head_owner_gate_override as has_exact_head_owner_gate_override,
     validate_trusted_audit_identities as validate_trusted_audit_identities,
 )
 from .models import (
@@ -245,190 +252,6 @@ def _transient_error_label(exc: GitHubAPIError | GitHubAppAuthError) -> str:
     if isinstance(exc, GitHubAppRateLimitError):
         return f"HTTP {exc.http_status}"
     return "auth_unavailable"
-
-
-_DECISIVE_REVIEW_STATES = frozenset({"APPROVED", "CHANGES_REQUESTED", "DISMISSED"})
-
-
-def has_exact_head_owner_approval(
-    reviews: Sequence[Mapping[str, Any]],
-    *,
-    head_sha: str,
-    owner_logins: Sequence[str] | frozenset[str],
-) -> bool:
-    """Return True iff a configured owner's latest decisive review approves exact ``head_sha``.
-
-    Fail-closed rules:
-    - Empty ``owner_logins`` or empty ``head_sha`` always returns ``False``.
-    - Reviews from non-owners are ignored.
-    - Non-decisive reviews (``COMMENTED``, ``PENDING``) neither grant nor revoke
-      an owner's decisive review state.
-    - For each configured owner, only their chronologically latest decisive
-      review (``APPROVED``, ``CHANGES_REQUESTED``, or ``DISMISSED``) applies: a
-      subsequent ``CHANGES_REQUESTED`` or ``DISMISSED`` revokes earlier approval,
-      and any configured owner whose latest decisive review is
-      ``CHANGES_REQUESTED`` blocks approval.
-    - Approval counts ONLY when ``commit_id`` matches ``head_sha`` exactly.
-    """
-
-    target_sha = str(head_sha or "").strip().lower()
-    owners_lower = frozenset(
-        str(login).strip().lower() for login in owner_logins if str(login).strip()
-    )
-    if not target_sha or not owners_lower:
-        return False
-
-    latest_by_owner: dict[str, tuple[tuple[str, int, int], str, str]] = {}
-    for index, review in enumerate(reviews):
-        if not isinstance(review, Mapping):
-            continue
-        user_obj = review.get("user")
-        login = (
-            str(user_obj.get("login") or "").strip().lower()
-            if isinstance(user_obj, Mapping)
-            else ""
-        )
-        if not login or login not in owners_lower:
-            continue
-        state = str(review.get("state") or "").strip().upper()
-        if state not in _DECISIVE_REVIEW_STATES:
-            continue
-        commit_id = str(review.get("commit_id") or "").strip().lower()
-        submitted_at = str(review.get("submitted_at") or "").strip()
-        raw_id = review.get("id")
-        review_id = raw_id if type(raw_id) is int and raw_id > 0 else 0
-        cand_key = (submitted_at, review_id, index)
-        prev = latest_by_owner.get(login)
-        if prev is None:
-            is_newer = True
-        else:
-            prev_submitted, prev_id, prev_idx = prev[0]
-            if submitted_at and prev_submitted:
-                is_newer = cand_key >= prev[0]
-            elif review_id > 0 and prev_id > 0:
-                is_newer = (review_id, index) >= (prev_id, prev_idx)
-            else:
-                is_newer = index >= prev_idx
-        if is_newer:
-            latest_by_owner[login] = (cand_key, state, commit_id)
-
-    if any(state == "CHANGES_REQUESTED" for _key, state, _sha in latest_by_owner.values()):
-        return False
-    return any(
-        state == "APPROVED" and commit_id == target_sha
-        for _key, state, commit_id in latest_by_owner.values()
-    )
-
-
-def _has_owner_changes_requested(
-    reviews: Sequence[Mapping[str, Any]], *, owner_logins: Sequence[str] | frozenset[str]
-) -> bool:
-    owners_lower = frozenset(str(u).strip().lower() for u in owner_logins if str(u).strip())
-    if not owners_lower:
-        return False
-    latest: dict[str, tuple[tuple[str, int, int], str]] = {}
-    for idx, rev in enumerate(reviews):
-        if not isinstance(rev, Mapping):
-            continue
-        user_obj = rev.get("user")
-        login = str(user_obj.get("login") or "").strip().lower() if isinstance(user_obj, Mapping) else ""
-        state = str(rev.get("state") or "").strip().upper()
-        if not login or login not in owners_lower or state not in _DECISIVE_REVIEW_STATES:
-            continue
-        rid = rev.get("id") if type(rev.get("id")) is int and rev.get("id") > 0 else 0
-        key = (str(rev.get("submitted_at") or "").strip(), rid, idx)
-        prev = latest.get(login)
-        if prev is None or (key >= prev[0] if key[0] and prev[0][0] else (rid, idx) >= (prev[0][1], prev[0][2])):
-            latest[login] = (key, state)
-    return any(st == "CHANGES_REQUESTED" for _k, st in latest.values())
-
-
-def _allow_solo_org(repo_policy: policy_parity.RepoPolicy | None, *, repo_owner_type: str = "") -> bool:
-    return (
-        repo_policy is not None
-        and repo_policy.policy_error is None
-        and repo_policy.from_default_branch_config is True
-        and repo_policy.policy_profile == "solo"
-        and str(repo_owner_type or "").strip().lower() == "organization"
-    )
-
-
-def has_exact_head_owner_gate_override(
-    timeline_events: Sequence[Mapping[str, Any]],
-    *,
-    labels: Sequence[str],
-    head_sha: str,
-    owner_logins: Sequence[str] | frozenset[str],
-    override_label: str = DEFAULT_GATE_OVERRIDE_LABEL,
-    pr_author: str | None = None,
-    repo: str | None = None,
-    allow_solo_org: bool = False,
-) -> bool:
-    """Return True iff a configured owner applied ``override_label`` strictly for exact ``head_sha``."""
-    target_sha = str(head_sha or "").strip().lower()
-    target_label = str(override_label or "").strip().lower()
-    author_lower = str(pr_author or "").strip().lower()
-    raw_owners = frozenset(u for raw in owner_logins if (u := str(raw).strip().lower()) and u != "todo_owner_login")
-    repo_owner = str(repo or "").strip().split("/", 1)[0].lower() if "/" in str(repo or "") else ""
-    allow_solo_self = (
-        len(raw_owners) == 1
-        and bool(repo_owner)
-        and _has_recognized_agent_builder_provenance(labels)
-        and (allow_solo_org is True or next(iter(raw_owners)) == repo_owner)
-    )
-    owners_lower = raw_owners if allow_solo_self else frozenset(u for u in raw_owners if not author_lower or u != author_lower)
-    if not target_sha or not target_label or not owners_lower:
-        return False
-    if not any(str(lbl).strip().lower() == target_label for lbl in labels):
-        return False
-    override_actor, override_index, head_move_index, latest_head_matches = "", None, None, False
-    for index, event in enumerate(timeline_events):
-        if not isinstance(event, Mapping):
-            continue
-        ev = str(event.get("event") or "").strip().lower()
-        if ev == "committed":
-            sha = str(event.get("sha") or "").strip().lower()
-            if sha:
-                head_move_index, latest_head_matches = index, sha == target_sha
-        elif ev == "head_ref_force_pushed":
-            after = event.get("after_commit")
-            after_sha = str(after.get("sha") or after.get("id") or "").strip().lower() if isinstance(after, Mapping) else str(after or "").strip().lower()
-            cid = str(event.get("commit_id") or "").strip().lower()
-            head_move_index, latest_head_matches = index, (after_sha == target_sha or cid == target_sha)
-        elif ev == "head_ref_restored":
-            cid = str(event.get("commit_id") or "").strip().lower()
-            head_move_index, latest_head_matches = index, (cid == target_sha if cid else latest_head_matches)
-        elif ev in {"base_ref_changed", "automatic_base_change_succeeded", "base_ref_force_pushed"}:
-            head_move_index = index
-        elif ev in {"labeled", "unlabeled"}:
-            lbl_obj = event.get("label")
-            lbl_name = str(lbl_obj.get("name") or "").strip().lower() if isinstance(lbl_obj, Mapping) else ""
-            if lbl_name != target_label:
-                continue
-            if ev == "unlabeled":
-                override_actor, override_index = "", None
-            else:
-                actor_obj = event.get("actor")
-                override_actor = str(actor_obj.get("login") or "").strip().lower() if isinstance(actor_obj, Mapping) else ""
-                override_index = index
-    return (
-        override_index is not None and latest_head_matches and head_move_index is not None
-        and override_index > head_move_index and override_actor in owners_lower
-    )
-
-
-def _snapshot_changed_paths(snapshot: PullRequestSnapshot) -> tuple[str, ...] | None:
-    if snapshot.changed_files is None or snapshot.changed_files_incomplete or snapshot.changed_files_count not in (None, len(snapshot.changed_files)): return None  # noqa: E701
-    paths: list[str] = []
-    for raw in snapshot.changed_files:
-        if isinstance(raw, str): fn, st, prev = raw, "modified", None  # noqa: E701
-        elif isinstance(raw, ChangedFileMetadata): fn, st, prev = raw.filename, raw.status, raw.previous_filename  # noqa: E701
-        elif isinstance(raw, Mapping): fn, st, prev = raw.get("filename"), raw.get("status") or "modified", raw.get("previous_filename")  # noqa: E701
-        elif isinstance(raw, tuple) and raw: fn, st, prev = raw[0], (raw[1] if len(raw) > 1 and raw[1] is not None else "modified"), (raw[4] if len(raw) > 4 else None)  # noqa: E701
-        else: return None  # noqa: E701
-        if type(fn) is not str or not fn or fn != fn.strip() or (prev is not None and (type(prev) is not str or not prev or prev != prev.strip())) or (str(st).strip().lower() in {"renamed", "copied"} and prev is None): return None  # noqa: E701
-        paths.extend((fn, prev) if prev is not None else (fn,))
-    return tuple(paths)
 
 
 def extract_exact_head_audit_verdicts(
@@ -648,50 +471,6 @@ def default_metadata_gate_evaluator(
         pr_budget=budget_report.to_dict(),
         pr_budget_summary=pr_budget.format_pr_budget_summary(budget_report).strip(),
     )
-
-
-def _pr_size_guardrail(snapshot: PullRequestSnapshot, repo_owner: str) -> GateVerdict | None:
-    policy = snapshot.repo_policy
-    if policy is None or (policy.max_pr_lines is None and policy.max_pr_files is None):
-        return None
-    entries = None if snapshot.changed_files_incomplete else snapshot.changed_files
-    files = _as_non_negative_int(snapshot.pr_changed_files)
-    if files is None:
-        files = _as_non_negative_int(snapshot.changed_files_count)
-    if files is None and entries is not None:
-        files = len(entries)
-    lines = _as_non_negative_int(snapshot.pr_changed_lines)
-    if lines is None and policy.max_pr_lines is not None:
-        added, deleted = _as_non_negative_int(snapshot.additions), _as_non_negative_int(snapshot.deletions)
-        if added is not None and deleted is not None:
-            lines = added + deleted
-        elif entries is not None:
-            normalized = [_normalize_changed_file_entry(item) for item in entries]
-            if all(_has_explicit_file_line_counts(entry) for entry in normalized):
-                lines = sum(entry.additions + entry.deletions for entry in normalized if entry is not None)
-
-    limits = ((lines, policy.max_pr_lines, "LOC", "max_pr_lines"), (files, policy.max_pr_files, "files", "max_pr_files"))
-    if all(limit is None or (count is not None and count <= limit) for count, limit, _, _ in limits):
-        return None
-    if not snapshot.owner_changes_requested and not snapshot.invalid_gate_override_reason:
-        override_label = snapshot.gate_override_label.strip().lower()
-        if snapshot.owner_approved and override_label and any(lbl.strip().lower() == override_label for lbl in snapshot.labels):
-            return None
-        owners = policy_parity.merge_decision_authorities(policy.owner_logins, snapshot.owner_logins)
-        if policy_parity.has_exact_head_pr_size_waiver(
-            snapshot.comments, authorities=policy_parity.effective_decision_authorities(snapshot, owners=owners),
-            owner_authorities=owners, head_sha=snapshot.head_sha, pr_author=snapshot.author, base_ref=snapshot.base_ref,
-            base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at,
-            allow_solo_owner_self=_has_recognized_agent_builder_provenance(snapshot.labels), repo_owner=repo_owner,
-            allow_solo_org=_allow_solo_org(policy, repo_owner_type=snapshot.repo_owner_type),
-        ):
-            return None
-    for count, limit, unit, key in limits:
-        if limit is not None and count is not None and count > limit:
-            description = f"PR size {count} {unit} exceeds {key}={limit} — split PR or request owner exception"
-            return GateVerdict(snapshot.repo, snapshot.pr_number, snapshot.head_sha, "failure", description[:140], reasons=("pr_size_exceeded",))
-    description = f"Policy evidence unavailable: PR size metadata missing for {snapshot.head_sha[:7]}."
-    return GateVerdict(snapshot.repo, snapshot.pr_number, snapshot.head_sha, "pending", description[:140], reasons=("pr_size_metadata_unavailable",))
 
 
 def _evaluate_metadata_gate_core(
