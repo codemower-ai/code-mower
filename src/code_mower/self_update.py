@@ -1054,7 +1054,7 @@ def run_self_update(
                     pre_install_check()
                 should_verify_simple = True if verify_simple_index is None else verify_simple_index
                 if should_verify_simple:
-                    is_json_only = bool(getattr(opener, "_pypi_json_only", False)) or getattr(opener, "__module__", None) == "code_mower.upgrade_fleet"
+                    is_json_only = bool(getattr(opener, "_pypi_json_only", False))
                     simple_open = simple_index_opener if simple_index_opener is not None else (None if is_json_only else opener)
                     wait_for_pypi_simple_index(
                         target, refresh=refresh, timeout=simple_index_timeout, max_attempts=simple_index_max_attempts,

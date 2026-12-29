@@ -82,18 +82,25 @@ SCRUBBED_ENV_KEYS = ("GITHUB_TOKEN", "GH_TOKEN", "DISPATCH_TOKEN", "CODE_MOWER_C
 
 
 PREFLIGHT_TMP_PREFIX, PREFLIGHT_PID_FILENAME, STALE_ORPHAN_MAX_AGE_SECONDS = "cm-preflight-", ".cm-preflight.pid", 3600.0
+_PREFLIGHT_TMP_PREFIXES = ("cm-preflight-git-", "cm-preflight-codex-", "cm-preflight-claude-", "cm-preflight-antigravity-")
+_PREFLIGHT_LEGACY_ENTRIES = frozenset({"worktree", "gitdir", "workspace", "tmp", "home", "prompt", "verdict.json", "settings.json", PREFLIGHT_PID_FILENAME})
 _ACTIVE_CLEANUP_LOCK = threading.RLock()
 _ACTIVE_TEMP_DIRS: set[Path] = set()
 _ACTIVE_WORKTREES: set[tuple[Path, Path]] = set()
+_ACTIVE_SUBPROCESSES: set[tuple[subprocess.Popen[bytes], threading.Lock]] = set()
 _ATEXIT_REGISTERED = False
 
 
 def _cleanup_registered_preflight_resources() -> None:
-    """Best-effort cleanup of active preflight worktrees and scratch directories on exit/signal."""
+    """Best-effort cleanup of active reviewer subprocesses, worktrees, and temp dirs on exit/signal."""
     with _ACTIVE_CLEANUP_LOCK:
-        worktrees, temp_dirs = list(_ACTIVE_WORKTREES), list(_ACTIVE_TEMP_DIRS)
+        procs, worktrees, temp_dirs = list(_ACTIVE_SUBPROCESSES), list(_ACTIVE_WORKTREES), list(_ACTIVE_TEMP_DIRS)
+        _ACTIVE_SUBPROCESSES.clear()
         _ACTIVE_WORKTREES.clear()
         _ACTIVE_TEMP_DIRS.clear()
+    for popen, lock in procs:
+        with suppress(OSError, subprocess.SubprocessError):
+            _terminate_process(popen, lock)
     repos_to_prune: set[Path] = set()
     for repo_root, wt_path in worktrees:
         repos_to_prune.add(repo_root)
@@ -104,8 +111,8 @@ def _cleanup_registered_preflight_resources() -> None:
             if not tmp_dir.is_symlink() and tmp_dir.is_dir():
                 shutil.rmtree(tmp_dir, ignore_errors=True)
     for repo_root in repos_to_prune:
-        with suppress(OSError, subprocess.SubprocessError):
-            subprocess.run(["git", "-C", str(repo_root), "worktree", "prune"], stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=15)
+        with suppress(PreflightError, OSError, subprocess.SubprocessError):
+            _prune_preflight_git_worktrees(repo_root)
 
 
 @contextmanager
@@ -118,7 +125,7 @@ def _install_preflight_signal_handlers() -> Iterator[None]:
 
     def _restore() -> None:
         for sig_num, prev in list(prev_handlers.items()):
-            with suppress(OSError, ValueError):
+            with suppress(OSError, ValueError, TypeError):
                 signal.signal(sig_num, prev)
 
     def _handle_signal(signum: int, frame: Any) -> None:
@@ -133,8 +140,8 @@ def _install_preflight_signal_handlers() -> Iterator[None]:
     try:
         for name in ("SIGTERM", "SIGINT"):
             if (sig_num := getattr(signal, name, None)) is not None:
-                with suppress(OSError, ValueError):
-                    if (prev := signal.getsignal(sig_num)) != signal.SIG_IGN:
+                with suppress(OSError, ValueError, TypeError):
+                    if (prev := signal.getsignal(sig_num)) not in (signal.SIG_IGN, None):
                         prev_handlers[sig_num] = prev
                         signal.signal(sig_num, _handle_signal)
         yield
@@ -165,15 +172,15 @@ def _preflight_temp_dir(prefix: str) -> Iterator[Path]:
 
 
 def _pid_is_alive(pid: int) -> bool:
-    if pid <= 0:
+    if pid <= 0 or pid > 2_147_483_647:
         return False
-    if pid == os.getpid():
+    if pid == os.getpid() or os.name == "nt":
         return True
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    except OSError:
+    except (OSError, OverflowError):
         return True
     return True
 
@@ -188,29 +195,68 @@ def _read_preflight_pid(entry_path: Path) -> int | None:
         raw = pid_path.read_bytes()[:64].decode("ascii", errors="strict").strip()
     except (OSError, UnicodeDecodeError):
         return None
-    return int(raw) if raw.isdigit() and int(raw) > 0 else None
+    if not raw.isdigit():
+        return None
+    pid = int(raw)
+    return pid if 1 <= pid <= 2_147_483_647 else None
 
 
-def _has_stale_preflight_git_worktrees(repo_root: Path) -> bool:
+def _is_preflight_legacy_dir(entry_path: Path) -> bool:
+    """Allow legacy orphan pruning only when the dir contains exclusively known preflight entries."""
     try:
-        list_proc = _run_git(repo_root, ("worktree", "list", "--porcelain"))
+        with os.scandir(entry_path) as children:
+            return all(child.name in _PREFLIGHT_LEGACY_ENTRIES for child in children)
+    except OSError:
+        return False
+
+
+def _prune_preflight_git_worktrees(repo_root: Path) -> bool:
+    """Prune stale ``cm-preflight-*`` git worktree metadata without removing unrelated worktrees."""
+    try:
+        common_proc = _run_git(repo_root, ("rev-parse", "--path-format=absolute", "--git-common-dir"))
     except PreflightError:
         return False
-    if list_proc.returncode != 0:
+    if common_proc.returncode != 0:
         return False
-    cur_path, cur_is_preflight, cur_prunable = None, False, False
-    for line in (*list_proc.stdout.splitlines(), ""):
-        if not line.strip():
-            if cur_path is not None and cur_is_preflight and (cur_prunable or not cur_path.exists()):
-                return True
-            cur_path, cur_is_preflight, cur_prunable = None, False, False
-        elif line.startswith("worktree "):
-            cur_path = Path(line[9:].strip())
-            cur_is_preflight = any(part.startswith(PREFLIGHT_TMP_PREFIX) for part in cur_path.parts)
-            cur_prunable = False
-        elif line.startswith("prunable"):
-            cur_prunable = True
-    return False
+    wt_admin = Path(common_proc.stdout.strip()) / "worktrees"
+    if wt_admin.is_symlink() or not wt_admin.is_dir():
+        return False
+    stale_preflight: list[Path] = []
+    stale_other = False
+    with suppress(OSError), os.scandir(wt_admin) as entries:
+        for entry in entries:
+            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                continue
+            admin_dir = Path(entry.path)
+            if (admin_dir / "locked").exists():
+                continue
+            try:
+                gd = admin_dir / "gitdir"
+                gd_st = os.lstat(gd)
+                if not stat.S_ISREG(gd_st.st_mode) or gd_st.st_size > 4096:
+                    stale_other = True
+                    continue
+                wt_path = Path(gd.read_text(encoding="utf-8").strip()).parent
+            except (OSError, UnicodeDecodeError):
+                stale_other = True
+                continue
+            if wt_path.exists():
+                continue
+            if any(part.startswith(_PREFLIGHT_TMP_PREFIXES) for part in wt_path.parts):
+                stale_preflight.append(admin_dir)
+            else:
+                stale_other = True
+    if not stale_preflight:
+        return False
+    if not stale_other:
+        with suppress(PreflightError, OSError):
+            return _run_git(repo_root, ("worktree", "prune")).returncode == 0
+        return False
+    pruned = False
+    for admin_dir in stale_preflight:
+        shutil.rmtree(admin_dir, ignore_errors=True)
+        pruned = pruned or not admin_dir.exists()
+    return pruned
 
 
 def prune_stale_preflight_worktrees(
@@ -226,7 +272,7 @@ def prune_stale_preflight_worktrees(
         active_dirs = set(_ACTIVE_TEMP_DIRS)
     with suppress(OSError), os.scandir(scan_dir) as entries:
         for entry in entries:
-            if not entry.name.startswith(PREFLIGHT_TMP_PREFIX):
+            if not entry.name.startswith(_PREFLIGHT_TMP_PREFIXES):
                 continue
             try:
                 if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
@@ -241,7 +287,7 @@ def prune_stale_preflight_worktrees(
             if pid is not None:
                 if _pid_is_alive(pid):
                     continue
-            elif (eff_now - st.st_mtime) < max_orphan_age_seconds:
+            elif (eff_now - st.st_mtime) < max_orphan_age_seconds or not _is_preflight_legacy_dir(entry_path):
                 continue
             try:
                 re_st = os.lstat(entry_path)
@@ -252,11 +298,7 @@ def prune_stale_preflight_worktrees(
             shutil.rmtree(entry_path, ignore_errors=True)
             if not entry_path.exists():
                 removed_dirs.append(str(entry_path))
-    git_pruned = False
-    if _has_stale_preflight_git_worktrees(repo_root):
-        with suppress(PreflightError, OSError):
-            git_pruned = _run_git(repo_root, ("worktree", "prune")).returncode == 0
-    return {"removed_dirs": removed_dirs, "git_pruned": git_pruned}
+    return {"removed_dirs": removed_dirs, "git_pruned": _prune_preflight_git_worktrees(repo_root)}
 
 
 def _canonical_token(raw: str) -> str:
@@ -449,6 +491,9 @@ def _run_bounded_subprocess(
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     popen = subprocess.Popen(list(cmd), **popen_kwargs)
     terminate_lock = threading.Lock()
+    proc_entry = (popen, terminate_lock)
+    with _ACTIVE_CLEANUP_LOCK:
+        _ACTIVE_SUBPROCESSES.add(proc_entry)
     stdout_chunks: list[bytes] = []
     stderr_chunks: list[bytes] = []
     stdout_exceeded = [False]
@@ -510,6 +555,8 @@ def _run_bounded_subprocess(
             timed_out = True
             _terminate_process(popen, terminate_lock)
     finally:
+        with _ACTIVE_CLEANUP_LOCK:
+            _ACTIVE_SUBPROCESSES.discard(proc_entry)
         if timed_out or stdout_exceeded[0] or stderr_exceeded[0] or popen.poll() is None:
             _terminate_process(popen, terminate_lock)
         for thread in threads:

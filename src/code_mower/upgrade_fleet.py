@@ -513,10 +513,11 @@ def run_fleet_upgrade_orchestrator(
         nonlocal simple_index_verified
         if simple_index_verified:
             return
-        if wait_for_simple_index_fn is not None:
-            wait_for_simple_index_fn(valid_ver, refresh=True, sleep=sleep, monotonic=monotonic)
-        elif fetch_version is None:
-            self_update.wait_for_pypi_simple_index(valid_ver, refresh=True, sleep=sleep, monotonic=monotonic)
+        wait_fn = wait_for_simple_index_fn or self_update.wait_for_pypi_simple_index
+        res = wait_fn(valid_ver, refresh=True, sleep=sleep, monotonic=monotonic)
+        if not isinstance(res, Mapping) or res.get("ok") is not True:
+            detail = str(res.get("error") or "") if isinstance(res, Mapping) else ""
+            raise self_update.SelfUpdateError(detail or f"PyPI simple index did not propagate {self_update.PACKAGE_NAME}=={valid_ver}")
         simple_index_verified = True
 
     def _local_pre_install_check() -> None:
