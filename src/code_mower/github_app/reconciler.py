@@ -102,6 +102,7 @@ from .gate_evaluator import (
     RECOGNIZED_BUILDER_LANES as RECOGNIZED_BUILDER_LANES,
     _ACTIONS_RUN_URL_RE as _ACTIONS_RUN_URL_RE,
     _AUDIT_LANE_ALIASES as _AUDIT_LANE_ALIASES,
+    _AUDIT_RUN_MARKER_RE as _AUDIT_RUN_MARKER_RE,
     _CANONICAL_LANE_SUFFIXES as _CANONICAL_LANE_SUFFIXES,
     _GATE_STATUS_CHECK_RE as _GATE_STATUS_CHECK_RE,
     _INTERNAL_HOUSEKEEPING_CHECK_RE as _INTERNAL_HOUSEKEEPING_CHECK_RE,
@@ -112,6 +113,7 @@ from .gate_evaluator import (
     _OWNER_HOLD_LABELS as _OWNER_HOLD_LABELS,
     _PR_OPS_CHECK_RE as _PR_OPS_CHECK_RE,
     _PR_OPS_WORKFLOW_RE as _PR_OPS_WORKFLOW_RE,
+    _PUBLICATION_WORKFLOW_LINE_RE as _PUBLICATION_WORKFLOW_LINE_RE,
     _PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE as _PULL_REQUEST_HOUSEKEEPING_WORKFLOW_RE,
     _THIN_GATE_WORKFLOW_RE as _THIN_GATE_WORKFLOW_RE,
     _build_canonical_lane_aliases as _build_canonical_lane_aliases,
@@ -119,13 +121,19 @@ from .gate_evaluator import (
     _extract_actions_run_id as _extract_actions_run_id,
     _has_external_bot_label as _has_external_bot_label,
     _has_recognized_agent_builder_provenance as _has_recognized_agent_builder_provenance,
+    _has_unattested_publication_comment_without_actions_read as _has_unattested_publication_comment_without_actions_read,
     _is_internal_code_mower_check as _is_internal_code_mower_check,
+    _is_publication_comment_attested as _is_publication_comment_attested,
+    _is_trusted_audit_check_run as _is_trusted_audit_check_run,
+    _is_trusted_audit_status as _is_trusted_audit_status,
     _merge_lane_state as _merge_lane_state,
     _normalize_audit_lane as _normalize_audit_lane,
     _normalize_audit_product_lane as _normalize_audit_product_lane,
+    _parse_publication_comment_binding as _parse_publication_comment_binding,
     _resolve_builder_vendor as _resolve_builder_vendor,
     _verified_external_bot_commit_author as _verified_external_bot_commit_author,
     _verified_external_bot_pr_author as _verified_external_bot_pr_author,
+    validate_trusted_audit_identities as validate_trusted_audit_identities,
 )
 from .models import (
     DEFAULT_GATE_OVERRIDE_LABEL as DEFAULT_GATE_OVERRIDE_LABEL,
@@ -208,15 +216,6 @@ def _is_non_terminal_ci_webhook(event: WebhookEvent) -> bool:
     )
 
 
-_AUDIT_RUN_MARKER_RE = re.compile(
-    r"<!--\s*CODE_MOWER_AUDIT_RUN:\s*run_id=([1-9][0-9]*)\s+"
-    r"comment_id=([1-9][0-9]*)\s+body_sha256=([0-9a-f]{64})\s*-->"
-)
-_PUBLICATION_WORKFLOW_LINE_RE = re.compile(
-    r"Publication workflow:\s*`"
-    + re.escape(audit_publication.WORKFLOW)
-    + r"`\s*at\s*`([0-9a-f]{40})`"
-)
 _MAX_PUBLICATION_RUNS_PER_PR = 5
 _MAX_WORKFLOW_META_CACHE_ENTRIES = 4096
 _WORKFLOW_META_404_TTL_SECONDS = 60.0
@@ -246,248 +245,6 @@ def _transient_error_label(exc: GitHubAPIError | GitHubAppAuthError) -> str:
     if isinstance(exc, GitHubAppRateLimitError):
         return f"HTTP {exc.http_status}"
     return "auth_unavailable"
-
-
-def _parse_publication_comment_binding(
-    comment: Mapping[str, Any],
-    *,
-    repo_id: int | None,
-    pr_number: int,
-    head_sha: str | None,
-) -> tuple[dict[str, Any], int, int, str] | None:
-    """Parse and strictly validate canonical ``CODE_MOWER_AUDIT_PUBLICATION`` comment bindings."""
-
-    body = str(comment.get("body") or "")
-    if audit_publication.MARKER not in body:
-        return None
-    comment_id = comment.get("id")
-    if type(comment_id) is not int or comment_id <= 0:
-        return None
-    if type(repo_id) is not int or repo_id <= 0:
-        return None
-    try:
-        value = audit_publication.metadata(body)
-    except (ValueError, TypeError, KeyError, AttributeError, UnicodeError):
-        return None
-    if (
-        value["repository_id"] != repo_id
-        or value["pr_number"] != pr_number
-        or str(value["head_sha_start"]).lower() != str(value["head_sha_end"]).lower()
-        or (head_sha is not None and str(value["head_sha_start"]).lower() != head_sha.lower())
-    ):
-        return None
-
-    run_matches = list(_AUDIT_RUN_MARKER_RE.finditer(body))
-    if len(run_matches) != 1:
-        return None
-    run_id = int(run_matches[0].group(1))
-    marker_comment_id = int(run_matches[0].group(2))
-    if marker_comment_id != comment_id:
-        return None
-
-    wf_matches = list(_PUBLICATION_WORKFLOW_LINE_RE.finditer(body))
-    if len(wf_matches) != 1:
-        return None
-    workflow_head_sha = wf_matches[0].group(1).lower()
-
-    try:
-        body_matches = audit_publication.matches_rendered_body(
-            body,
-            value,
-            {"id": run_id, "head_sha": workflow_head_sha},
-            comment_id,
-        )
-    except (ValueError, TypeError, KeyError, AttributeError, UnicodeError):
-        return None
-    if not body_matches:
-        return None
-    return value, run_id, comment_id, workflow_head_sha
-
-
-def _is_publication_comment_attested(
-    snapshot: PullRequestSnapshot,
-    *,
-    body: str,
-    run_id: int,
-    comment_id: int,
-    target_head_sha: str | None = None,
-) -> bool:
-    """Verify completed-success publication workflow attestation via real Actions run data.
-
-    Mirrors ``audit_publication.attested()`` (fail-closed): requires real workflow
-    run + jobs provenance fetched from ``GET /actions/runs/{run_id}`` and
-    ``/actions/runs/{run_id}/jobs`` (enabled via optional ``actions: read``).
-    A raw comment whose publication workflow failed, is still running, lacks a
-    matching completed-success receipt job, or was collected with
-    ``actions_read_enabled=False`` is NEVER accepted as authoritative.
-    """
-
-    run = snapshot.publication_runs.get(run_id)
-    if not isinstance(run, Mapping) or run.get("id") != run_id:
-        return False
-    run_repo = run.get("repository") if isinstance(run.get("repository"), Mapping) else {}
-    run_repo_name = str(run_repo.get("full_name") or snapshot.repo)
-    if run_repo_name.lower() != snapshot.repo.lower():
-        return False
-    repository: dict[str, Any] = {
-        "id": snapshot.repo_id,
-        "full_name": run_repo_name,
-        "default_branch": snapshot.default_branch,
-    }
-    raw_run_private = run_repo.get("private")
-    run_private = raw_run_private if type(raw_run_private) is bool else None
-    if snapshot.repo_private is True or run_private is True:
-        repository["private"] = True
-    elif (snapshot.repo_private is False and run_private in {None, False}) or (
-        snapshot.repo_private is None and run_private is False
-    ):
-        repository["private"] = False
-    return bool(
-        audit_publication.attested(
-            body=body,
-            comment_id=comment_id,
-            repo=run_repo_name,
-            issue_number=snapshot.pr_number,
-            head_sha=(target_head_sha or snapshot.head_sha).lower(),
-            run=dict(run),
-            repository=repository,
-            base_ref=snapshot.base_ref or None,
-        )
-    )
-
-
-def _has_unattested_publication_comment_without_actions_read(
-    snapshot: PullRequestSnapshot,
-    *,
-    trusted_audit_authors: frozenset[str] = DEFAULT_TRUSTED_AUDIT_AUTHORS,
-) -> bool:
-    """Return True if a canonical publication comment exists for HEAD while actions:read is off."""
-
-    if snapshot.actions_read_enabled or snapshot.publication_runs:
-        return False
-    trusted_lower = {author.lower() for author in trusted_audit_authors}
-    if "github-actions[bot]" not in trusted_lower:
-        return False
-    target_sha = snapshot.head_sha.lower()
-    for comment in snapshot.comments:
-        author = str(((comment.get("user") or {}).get("login")) or "").strip().lower()
-        if author != "github-actions[bot]":
-            continue
-        if (
-            _parse_publication_comment_binding(
-                comment,
-                repo_id=snapshot.repo_id,
-                pr_number=snapshot.pr_number,
-                head_sha=target_sha,
-            )
-            is not None
-        ):
-            return True
-    return False
-
-
-def _is_trusted_audit_status(
-    status_obj: Mapping[str, Any],
-    *,
-    pr_author: str,
-    trusted_creators_lower: frozenset[str],
-    trusted_app_slugs_lower: frozenset[str],
-) -> bool:
-    """Authenticate a ``code-mower/audit/<lane>`` commit status against trusted creators/apps.
-
-    Fail closed: rejects statuses with missing creator/app metadata, untrusted
-    creators or apps, and any status created by the PR author themselves.
-    """
-
-    creator_obj = status_obj.get("creator")
-    creator_login = (
-        str(creator_obj.get("login") or "").strip().lower()
-        if isinstance(creator_obj, Mapping)
-        else ""
-    )
-    app_obj = status_obj.get("app")
-    app_slug = (
-        str(app_obj.get("slug") or "").strip().lower()
-        if isinstance(app_obj, Mapping)
-        else ""
-    )
-    if not creator_login and not app_slug:
-        return False
-    if pr_author and creator_login and creator_login == pr_author:
-        return False
-    if creator_login and creator_login not in trusted_creators_lower:
-        return False
-    if app_slug and app_slug not in trusted_app_slugs_lower:
-        return False
-    return True
-
-
-def _is_trusted_audit_check_run(
-    check_run: Mapping[str, Any],
-    *,
-    pr_author: str,
-    trusted_creators_lower: frozenset[str],
-    trusted_app_slugs_lower: frozenset[str],
-) -> bool:
-    """Authenticate a ``code-mower/audit/<lane>`` check run against trusted app slugs/creators.
-
-    Fail closed: requires a non-empty trusted ``app.slug`` and rejects any
-    self-authored or untrusted creator metadata.
-    """
-
-    app_obj = check_run.get("app")
-    app_slug = (
-        str(app_obj.get("slug") or "").strip().lower()
-        if isinstance(app_obj, Mapping)
-        else ""
-    )
-    if not app_slug or app_slug not in trusted_app_slugs_lower:
-        return False
-    creator_obj = check_run.get("creator")
-    creator_login = (
-        str(creator_obj.get("login") or "").strip().lower()
-        if isinstance(creator_obj, Mapping)
-        else ""
-    )
-    if pr_author and creator_login and creator_login == pr_author:
-        return False
-    if creator_login and creator_login not in trusted_creators_lower:
-        return False
-    return True
-
-
-def validate_trusted_audit_identities(
-    *,
-    trusted_audit_app_slugs: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_APP_SLUGS,
-    trusted_audit_creators: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_CREATORS,
-) -> tuple[frozenset[str], frozenset[str]]:
-    """Normalize and validate trusted reviewer app slugs and creators.
-
-    Explicitly rejects ``github-actions`` and ``github-actions[bot]`` so
-    PR-branch workflows can never be configured to forge audit verdicts.
-    """
-
-    trusted_app_slugs_lower = frozenset(
-        str(slug).strip().lower() for slug in trusted_audit_app_slugs if str(slug).strip()
-    )
-    trusted_creators_lower = frozenset(
-        str(creator).strip().lower()
-        for creator in trusted_audit_creators
-        if str(creator).strip()
-    )
-    forbidden_slugs = sorted(trusted_app_slugs_lower & FORBIDDEN_TRUSTED_AUDIT_APP_SLUGS)
-    if forbidden_slugs:
-        raise ValueError(
-            "trusted_audit_app_slugs cannot include forbidden workflow app slug(s): "
-            f"{', '.join(forbidden_slugs)}"
-        )
-    forbidden_creators = sorted(trusted_creators_lower & FORBIDDEN_TRUSTED_AUDIT_CREATORS)
-    if forbidden_creators:
-        raise ValueError(
-            "trusted_audit_creators cannot include forbidden workflow creator(s): "
-            f"{', '.join(forbidden_creators)}"
-        )
-    return trusted_app_slugs_lower, trusted_creators_lower
 
 
 _DECISIVE_REVIEW_STATES = frozenset({"APPROVED", "CHANGES_REQUESTED", "DISMISSED"})

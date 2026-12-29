@@ -2328,12 +2328,23 @@ class ReconciliationCoreTests(ReconciliationTestCase):
             "_has_recognized_agent_builder_provenance", "_builder_vendors", "_build_canonical_lane_aliases",
             "_AUDIT_LANE_ALIASES", "_CANONICAL_LANE_SUFFIXES", "_normalize_audit_product_lane",
             "_normalize_audit_lane", "_merge_lane_state",
+            "_AUDIT_RUN_MARKER_RE", "_PUBLICATION_WORKFLOW_LINE_RE",
+            "_parse_publication_comment_binding", "_is_publication_comment_attested",
+            "_has_unattested_publication_comment_without_actions_read",
+            "_is_trusted_audit_status", "_is_trusted_audit_check_run",
+            "validate_trusted_audit_identities",
         )
         for name in exported:
             self.assertIs(getattr(reconciler, name), getattr(gate_evaluator, name), name)
         self.assertEqual(gate_evaluator._normalize_audit_lane("codex-audit"), "codex")
         self.assertEqual(gate_evaluator._merge_lane_state("pass", "blocked"), "blocked")
         self.assertTrue(gate_evaluator._is_internal_code_mower_check(GATE_STATUS_CONTEXT, is_check_run=False))
+        slugs, creators = gate_evaluator.validate_trusted_audit_identities(
+            trusted_audit_app_slugs=("Reviewer-App",), trusted_audit_creators=("Reviewer-Bot",)
+        )
+        self.assertEqual((slugs, creators), (frozenset({"reviewer-app"}), frozenset({"reviewer-bot"})))
+        with self.assertRaises(ValueError):
+            gate_evaluator.validate_trusted_audit_identities(trusted_audit_app_slugs=("github-actions",))
 
 
 if __name__ == "__main__":
