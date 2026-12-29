@@ -161,6 +161,7 @@ PACKAGE_FILES = (
     ("src/code_mower/github_app/models.py", "src/code_mower/github_app/models.py", "core"),
     ("src/code_mower/github_app/owner_and_fix_ops.py", "src/code_mower/github_app/owner_and_fix_ops.py", "core"),
     ("src/code_mower/github_app/policy_parity.py", "src/code_mower/github_app/policy_parity.py", "core"),
+    ("src/code_mower/github_app/pr_comments.py", "src/code_mower/github_app/pr_comments.py", "core"),
     ("src/code_mower/github_app/pr_ops_parity.py", "src/code_mower/github_app/pr_ops_parity.py", "core"),
     ("src/code_mower/github_app/profiles.py", "src/code_mower/github_app/profiles.py", "core"),
     ("src/code_mower/github_app/reconciler.py", "src/code_mower/github_app/reconciler.py", "core"),
