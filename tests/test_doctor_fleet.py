@@ -1596,11 +1596,20 @@ class DoctorFleetTests(unittest.TestCase):
 
     def test_fleet_repo_checks_reexports_and_manifest_contract(self) -> None:
         for name in (
-            "MAX_FILE_BYTES", "_POLICY_SCHEMA_ERR_MAP", "_POLICY_YAML_ERR_MAP",
-            "_ZERO_WORKFLOW_AUTO_REMOVABLE", "_check_legacy_config_conflict", "_evaluate_pins",
-            "_fetch_file", "_fetch_file_with_sha", "_fetch_policy_spec", "_gh_paginated",
-            "_has_legacy_cm_workflows_at_ref", "_is_zero_workflow_auto_removable", "_norm_ver",
-            "_sanitize_policy_error", "_sanitize_wf_path", "_vers_equal", "_yaml_job_comments",
+            "CLOSED_PR_LOOKUP_PER_PAGE", "CONSISTENT_REPO_VARS", "CREDENTIAL_SECRET_NAMES",
+            "CREDENTIAL_WORKFLOW_NAMES", "LABELER_WORKFLOW_NAMES", "MAX_BRANCH_PR_LOOKUPS",
+            "MAX_COMPARE_CHECKS", "MAX_FILE_BYTES", "RETIRED_REPO_VARS",
+            "_LABELER_APP_ID_RE", "_LABELER_APP_KEY_RE", "_POLICY_SCHEMA_ERR_MAP",
+            "_POLICY_YAML_ERR_MAP", "_PYPROJECT_NAME_RE", "_PYPROJECT_VER_RE",
+            "_RUNTIME_REF_RE", "_STANDALONE_OVR_RE", "_STANDALONE_REF_RE",
+            "_STANDALONE_URL_RE", "_WORKFLOW_USES_RE", "_ZERO_WORKFLOW_AUTO_REMOVABLE",
+            "_check_branch_protection", "_check_legacy_config_conflict", "_check_repo_credentials",
+            "_check_web_metadata", "_evaluate_fleet_vars", "_evaluate_pins",
+            "_fetch_file", "_fetch_file_with_sha", "_fetch_policy_spec",
+            "_format_orphan_summary", "_gh_paginated", "_has_legacy_cm_workflows_at_ref",
+            "_is_zero_workflow_auto_removable", "_norm_ver", "_sanitize_policy_error",
+            "_sanitize_wf_path", "_scan_closed_prs_for_branches", "_vers_equal",
+            "_workflow_has_app_secrets", "_yaml_job_comments",
         ):
             self.assertIs(getattr(doctor_fleet, name), getattr(fleet_repo_checks, name), name)
         self.assertIn("src/code_mower/fleet_repo_checks.py", {t for _, t, _ in PACKAGE_FILES})
@@ -1611,6 +1620,13 @@ class DoctorFleetTests(unittest.TestCase):
         self.assertEqual(fleet_repo_checks._yaml_job_comments("jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v3.5.0 # v3.5.0\n"), {("gate", "uses"): "v3.5.0"})
         chk = fleet_repo_checks._evaluate_pins("owner/repo", [{"source": ".github/workflows/code-mower.yml", "ref": "v3.5.0", "comment": None, "kind": "git_ref"}], {}, "3.5.0", SHA_LATEST)
         self.assertEqual(chk.status, STATUS_PASS)
+        self.assertTrue(fleet_repo_checks._workflow_has_app_secrets({"env": {"ID": "${{ secrets.CODE_MOWER_APP_ID }}", "KEY": "${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}"}}))
+        self.assertEqual(fleet_repo_checks._format_orphan_summary(["feat/a"], [], [])[0], "1 merged orphan branch(es) (1 confirmed): feat/a")
+        self.assertEqual(fleet_repo_checks._check_repo_credentials(lambda *_a, **_kw: ({}, 200, None), "owner/repo", timeout=5.0, has_cm_workflows=False, cloud_zero_workflow=True).status, STATUS_SKIP)
+        self.assertEqual(fleet_repo_checks._check_branch_protection(lambda ep, **_kw: ({"allow_force_pushes": {"enabled": False}}, 200, None) if ep.endswith("/protection") else ([], 200, None), "owner/repo", "main", timeout=5.0).status, STATUS_PASS)
+        self.assertEqual(fleet_repo_checks._scan_closed_prs_for_branches(lambda *_a, **_kw: ([], 200, None), "owner/repo", "main", [], timeout=5.0), ({}, 0, 0, 0, 0, None))
+        self.assertIsNone(fleet_repo_checks._check_web_metadata(lambda *_a, **_kw: (None, 404, "HTTP 404"), "owner/repo", "3.5.0", timeout=5.0))
+        self.assertTrue(all(c.status in {STATUS_PASS, STATUS_WARN} for c in fleet_repo_checks._evaluate_fleet_vars([{"repo": "owner/repo", "vars": {}}])))
 
     def test_default_gh_api_jittered_retry_and_non_retryable_fail_fast(self) -> None:
         ok_proc = subprocess.CompletedProcess(["gh"], 0, '{"ok": true}', "")

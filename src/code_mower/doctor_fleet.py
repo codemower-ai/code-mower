@@ -28,7 +28,6 @@ import yaml
 
 from . import __version__, agent_setup as agent_setup, agent_sync_rules, config as cm_config, policy_spec, runners, self_update, upgrade as upgrade, worker
 from .doctor_checks import detect_repo_slug
-from .doctor_checks.github_branch import DEFAULT_GATE_STATUS_CONTEXT, GITHUB_ACTIONS_APP_ID
 from .doctor_checks.models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_WARN, DoctorCheck
 from .fleet_gh_api import (
     DEFAULT_GH_API_INITIAL_DELAY as DEFAULT_GH_API_INITIAL_DELAY,
@@ -112,22 +111,46 @@ from .fleet_legacy_scan import (
     _workflow_has_cm_invocation as _workflow_has_cm_invocation,
 )
 from .fleet_repo_checks import (
+    CLOSED_PR_LOOKUP_PER_PAGE as CLOSED_PR_LOOKUP_PER_PAGE,
+    CONSISTENT_REPO_VARS as CONSISTENT_REPO_VARS,
+    CREDENTIAL_SECRET_NAMES as CREDENTIAL_SECRET_NAMES,
+    CREDENTIAL_WORKFLOW_NAMES as CREDENTIAL_WORKFLOW_NAMES,
+    LABELER_WORKFLOW_NAMES as LABELER_WORKFLOW_NAMES,
+    MAX_BRANCH_PR_LOOKUPS as MAX_BRANCH_PR_LOOKUPS,
+    MAX_COMPARE_CHECKS as MAX_COMPARE_CHECKS,
     MAX_FILE_BYTES as MAX_FILE_BYTES,
+    RETIRED_REPO_VARS as RETIRED_REPO_VARS,
+    _LABELER_APP_ID_RE as _LABELER_APP_ID_RE,
+    _LABELER_APP_KEY_RE as _LABELER_APP_KEY_RE,
     _POLICY_SCHEMA_ERR_MAP as _POLICY_SCHEMA_ERR_MAP,
     _POLICY_YAML_ERR_MAP as _POLICY_YAML_ERR_MAP,
+    _PYPROJECT_NAME_RE as _PYPROJECT_NAME_RE,
+    _PYPROJECT_VER_RE as _PYPROJECT_VER_RE,
+    _RUNTIME_REF_RE as _RUNTIME_REF_RE,
+    _STANDALONE_OVR_RE as _STANDALONE_OVR_RE,
+    _STANDALONE_REF_RE as _STANDALONE_REF_RE,
+    _STANDALONE_URL_RE as _STANDALONE_URL_RE,
+    _WORKFLOW_USES_RE as _WORKFLOW_USES_RE,
     _ZERO_WORKFLOW_AUTO_REMOVABLE as _ZERO_WORKFLOW_AUTO_REMOVABLE,
+    _check_branch_protection as _check_branch_protection,
     _check_legacy_config_conflict as _check_legacy_config_conflict,
+    _check_repo_credentials as _check_repo_credentials,
+    _check_web_metadata as _check_web_metadata,
+    _evaluate_fleet_vars as _evaluate_fleet_vars,
     _evaluate_pins as _evaluate_pins,
     _fetch_file as _fetch_file,
     _fetch_file_with_sha as _fetch_file_with_sha,
     _fetch_policy_spec as _fetch_policy_spec,
+    _format_orphan_summary as _format_orphan_summary,
     _gh_paginated as _gh_paginated,
     _has_legacy_cm_workflows_at_ref as _has_legacy_cm_workflows_at_ref,
     _is_zero_workflow_auto_removable as _is_zero_workflow_auto_removable,
     _norm_ver as _norm_ver,
     _sanitize_policy_error as _sanitize_policy_error,
     _sanitize_wf_path as _sanitize_wf_path,
+    _scan_closed_prs_for_branches as _scan_closed_prs_for_branches,
     _vers_equal as _vers_equal,
+    _workflow_has_app_secrets as _workflow_has_app_secrets,
     _yaml_job_comments as _yaml_job_comments,
 )
 from . import fleet_thin_upgrade as _fleet_thin_upgrade
@@ -179,20 +202,7 @@ from .self_update import _parse_version
 
 globals().update(_fleet_thin_upgrade._EXPORT_DEFAULTS)
 SCHEMA_VERSION = "code_mower.doctor_fleet.v1"
-CREDENTIAL_SECRET_NAMES = ("CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY", "DISPATCH_TOKEN")
-LABELER_WORKFLOW_NAMES = frozenset({"code-mower-agent-pr-labeler.yml", "code-mower-agent-pr-labeler.yaml"})
-CREDENTIAL_WORKFLOW_NAMES = LABELER_WORKFLOW_NAMES | frozenset({"code-mower.yml", "code-mower.yaml", "code-mower-gate.yml", "code-mower-gate.yaml", "code-mower-pr-ops.yml", "code-mower-pr-ops.yaml", "code-mower-gate-health.yml", "code-mower-gate-health.yaml", "local-audit-request.yml", "local-audit-request.yaml", "local-cli-audit.yml", "local-cli-audit.yaml"})
-_LABELER_APP_ID_RE = re.compile(r"\$\{\{[^}]*\bsecrets\.CODE_MOWER_APP_ID\b[^}]*\}\}", re.IGNORECASE | re.DOTALL)
-_LABELER_APP_KEY_RE = re.compile(r"\$\{\{[^}]*\bsecrets\.CODE_MOWER_APP_PRIVATE_KEY\b[^}]*\}\}", re.IGNORECASE | re.DOTALL)
-MAX_CONFIG_BYTES, MAX_HTTP_BYTES, MAX_COMPARE_CHECKS = 128 * 1024, 512 * 1024, 20
-CONSISTENT_REPO_VARS, RETIRED_REPO_VARS = ("CODE_MOWER_DECISION_AUTHORITIES", "CODE_MOWER_OWNER_LOGIN"), ("CODE_MOWER_CANDIDATE_RUN_ID",)
-MAX_BRANCH_PR_LOOKUPS, CLOSED_PR_LOOKUP_PER_PAGE = MAX_COMPARE_CHECKS, 10
-_WORKFLOW_USES_RE = re.compile(r"""(?m)(?:^\s*(?:-\s+)?|[{,]\s*)['"]?uses['"]?\s*:\s*(?P<q>['"]?)(?i:codemower-ai/code-mower)/\.github/workflows/[A-Za-z0-9._-]+\.ya?ml@(?P<ref>[^\s'"#,}]+)(?P=q)[ \t]*(?:#[ \t]*(?P<comment>\S+)(?:[ \t].*)?)?""")
-_RUNTIME_REF_RE = re.compile(r"""(?m)(?:^\s*|[{,]\s*)['"]?runtime_ref['"]?\s*:\s*(?P<q>['"]?)(?P<ref>[^\s'"#,}]+)(?P=q)[ \t]*(?:#[ \t]*(?P<comment>\S+)(?:[ \t].*)?)?""")
-_STANDALONE_REF_RE = re.compile(r"""(?m)^\s*(?:export[ \t]+)?CODE_MOWER_STANDALONE_REF\s*[:=]\s*(?P<q>['"]?)(?P<ref>[^\s'"#]+)(?P=q)[ \t]*(?:#.*)?$""")
-_STANDALONE_URL_RE = re.compile(r"""(?m)^\s*(?:export[ \t]+)?CODE_MOWER_STANDALONE_REPO_URL\s*[:=]\s*(?P<q>['"]?)(?P<url>[^\s'"#]+)(?P=q)[ \t]*(?:#.*)?$""")
-_STANDALONE_OVR_RE = re.compile(r"""(?m)^\s*(?:export[ \t]+)?CODE_MOWER_STANDALONE_(?:COMMAND|PATH|SOURCE_DIR)\s*=\s*(?:'[^'\r\n]*\S[^'\r\n]*'|"[^"\r\n]*\S[^"\r\n]*"|[^\s'"#]+)[ \t]*(?:#.*)?$""")
-_PYPROJECT_NAME_RE, _PYPROJECT_VER_RE = re.compile(r"""(?m)^\s*name\s*=\s*["']code-mower["']"""), re.compile(r"""(?m)^\s*version\s*=\s*["']([^"']+)["']""")
+MAX_CONFIG_BYTES, MAX_HTTP_BYTES = 128 * 1024, 512 * 1024
 CLAUDE_OAUTH_EXPIRY_ENV = "CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT"
 CLAUDE_OAUTH_WARN_DAYS = 30
 _MIN_UTC_OFFSET, _MAX_UTC_OFFSET = timedelta(hours=-12), timedelta(hours=14)
@@ -312,62 +322,6 @@ def _resolve_target_release(*, target_version: str | None, offline: bool, timeou
         return chosen, chosen_sha, DoctorCheck("fleet.release_target", STATUS_PASS if ok_all else STATUS_WARN, msg, detail={"pypi_version": pypi_ver, "github_version": gh_ver, "target_sha": chosen_sha})
     ver, src = (pypi_ver or gh_ver or __version__), ("pypi" if pypi_ver else ("github_release" if gh_ver else "local_fallback"))
     return ver, (gh_sha if gh_ver else None), DoctorCheck("fleet.release_target", STATUS_WARN, f"resolved v{ver} from {src} (partial lookup)" if (pypi_ver or gh_ver) else f"offline fallback to local CLI v{__version__}", detail={"source": src, "target_version": ver, "target_sha": gh_sha, "pypi_error": pypi_err, "github_error": gh_err})
-def _check_web_metadata(gh_api: GhApiFn, repo: str, target_ver: str, *, timeout: float) -> DoctorCheck | None:
-    return check_web_metadata(
-        repo,
-        target_ver,
-        fetch_file=lambda path: _fetch_file(gh_api, repo, path, timeout=timeout),
-    )
-def _scan_closed_prs_for_branches(
-    gh_api: GhApiFn,
-    repo: str,
-    default_branch: str,
-    candidate_pairs: Sequence[tuple[str, str]] | set[tuple[str, str]],
-    *,
-    timeout: float,
-    owner_login: str | None = None,
-    max_lookups: int = MAX_BRANCH_PR_LOOKUPS,
-) -> tuple[dict[tuple[str, str], str], int, int, int, int, str | None]:
-    ordered = sorted({(name, sha.lower()) for name, sha in candidate_pairs})
-    if not ordered:
-        return {}, 0, 0, 0, 0, None
-    eff_owner = (owner_login or repo.split("/", 1)[0]).strip()
-    q_base = url_parse.quote(default_branch, safe="")
-    limit = max(0, max_lookups)
-    to_lookup = ordered[:limit]
-    skipped_branches = len(ordered) - len(to_lookup)
-    merged_commits: dict[tuple[str, str], str] = {}
-    scanned_prs, lookups_made, branch_truncated = 0, 0, 0
-    for branch_name, expected_sha in to_lookup:
-        q_head = url_parse.quote(f"{eff_owner}:{branch_name}", safe="")
-        batch, _, err = gh_api(
-            f"repos/{repo}/pulls?state=closed&head={q_head}&base={q_base}&per_page={CLOSED_PR_LOOKUP_PER_PAGE}",
-            timeout=timeout,
-        )
-        if err is not None or not isinstance(batch, list):
-            return merged_commits, scanned_prs, lookups_made, skipped_branches, branch_truncated, err or "unexpected API payload shape"
-        lookups_made, scanned_prs = lookups_made + 1, scanned_prs + len(batch)
-        matched = False
-        for pr in batch:
-            if (
-                isinstance(pr, Mapping)
-                and pr.get("merged_at")
-                and isinstance(head := pr.get("head"), Mapping)
-                and isinstance(base := pr.get("base"), Mapping)
-                and str(base.get("ref") or "") == default_branch
-                and isinstance(hrepo := head.get("repo"), Mapping)
-                and str(hrepo.get("full_name") or "").lower() == repo.lower()
-                and str(head.get("ref") or "") == branch_name
-                and _SHA40_RE.fullmatch(hsha := str(head.get("sha") or "").lower())
-                and hsha == expected_sha
-                and _SHA40_RE.fullmatch(msha := str(pr.get("merge_commit_sha") or "").lower())
-            ):
-                merged_commits.setdefault((branch_name, expected_sha), msha)
-                matched = True
-                break
-        if not matched and len(batch) >= CLOSED_PR_LOOKUP_PER_PAGE:
-            branch_truncated += 1
-    return merged_commits, scanned_prs, lookups_made, skipped_branches, branch_truncated, None
 
 
 def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_merged_branches: bool, timeout: float, gh_host: str, gh_api: GhApiFn, prune_branch: PruneBranchFn) -> dict[str, Any]:
@@ -584,84 +538,6 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
             msg, rem = _format_orphan_summary(conf_names, squash_only, incomplete)
             _add("orphan_branches", st, msg, detail={"repo": repo, "confirmed_merged": conf_names, "squash_merged": squash_only, "pruned": [], "incomplete": incomplete, **scan_meta}, remediation=rem)
     return {"repo": repo, "owner_type": owner_type, "checks": checks, "vars": repo_vars, "vars_error": vars_err}
-def _check_branch_protection(gh_api: GhApiFn, repo: str, default_branch: str, *, timeout: float) -> DoctorCheck:
-    cname, qbr = f"fleet.repo.{repo}.branch_protection", url_parse.quote(default_branch, safe="")
-    prot, st, err = gh_api(f"repos/{repo}/branches/{qbr}/protection", timeout=timeout)
-    has_classic, classic_unreadable = (err is None and isinstance(prot, Mapping)), (err is not None or not isinstance(prot, Mapping)) and st != 404
-    rules, r_st, r_err = gh_api(f"repos/{repo}/rules/branches/{qbr}", timeout=timeout)
-    rules_unreadable = (r_err is not None or not isinstance(rules, list)) and r_st != 404
-    active = [r for r in rules if isinstance(r, Mapping)] if (not rules_unreadable and isinstance(rules, list)) else []
-    classic_15368 = has_classic and isinstance(rsc := prot.get("required_status_checks"), Mapping) and isinstance(chk := rsc.get("checks"), list) and any(isinstance(c, Mapping) and str(c.get("context") or "") == DEFAULT_GATE_STATUS_CONTEXT and c.get("app_id") == GITHUB_ACTIONS_APP_ID for c in chk)
-    ruleset_15368 = any(r.get("type") == "required_status_checks" and isinstance(p := r.get("parameters"), Mapping) and any(isinstance(c, Mapping) and str(c.get("context") or "") == DEFAULT_GATE_STATUS_CONTEXT and c.get("integration_id") == GITHUB_ACTIONS_APP_ID for c in (p.get("required_status_checks") or [])) for r in active)
-    deadlock_15368 = classic_15368 or ruleset_15368
-    if (classic_unreadable or rules_unreadable) and not deadlock_15368: return DoctorCheck(cname, STATUS_WARN, f"could not inspect {default_branch} branch protection: {(err if classic_unreadable else r_err) or 'invalid response'}", detail={"repo": repo, "default_branch": default_branch, "http_status": st if classic_unreadable else r_st})  # noqa: E701
-    if not has_classic and not active: return DoctorCheck(cname, STATUS_FAIL, f"{default_branch} branch is unprotected (HTTP 404)", detail={"repo": repo, "default_branch": default_branch, "protected": False, "http_status": 404}, remediation=f"Run `code-mower doctor --repo {repo} --fix-branch-protection --dry-run` to bootstrap branch protection.")  # noqa: E701
-    partial = classic_unreadable or rules_unreadable
-    classic_blocks_fp = has_classic and not (isinstance(afp := prot.get("allow_force_pushes"), Mapping) and afp.get("enabled") is True)
-    force_push = not (classic_blocks_fp or any(r.get("type") == "non_fast_forward" for r in active))
-    issues = [*([f"force pushes enabled on {default_branch}"] if (force_push and not partial) else []), *([f"{DEFAULT_GATE_STATUS_CONTEXT} locked to GitHub Actions (app_id={GITHUB_ACTIONS_APP_ID})"] if deadlock_15368 else [])]
-    detail = {"repo": repo, "default_branch": default_branch, "protected": True, "protection_source": "classic+ruleset" if (has_classic and active) else ("ruleset" if active else "classic"), "allow_force_pushes": force_push if not partial else None, "gate_app_id_15368_deadlock": deadlock_15368, "issues": issues, **({"ruleset_error": r_err or "invalid response"} if rules_unreadable else {}), **({"classic_error": err or "invalid response"} if classic_unreadable else {})}
-    if issues:
-        rem = [*([f"Run `code-mower doctor --repo {repo} --fix-branch-protection` to repair `{DEFAULT_GATE_STATUS_CONTEXT}` binding."] if classic_15368 else []), *([f"Update the active branch ruleset on `{repo}@{default_branch}` to unbind `{DEFAULT_GATE_STATUS_CONTEXT}` from GitHub Actions."] if ruleset_15368 else []), *([f"Manually disable `allow_force_pushes` on `{repo}@{default_branch}` in GitHub branch protection settings."] if (force_push and not partial) else [])]
-        return DoctorCheck(cname, STATUS_FAIL, f"{default_branch} branch protection issue(s): {', '.join(issues)}", detail=detail, remediation=" ".join(rem))
-    return DoctorCheck(cname, STATUS_PASS, f"{default_branch} branch protection OK", detail=detail)
-def _workflow_has_app_secrets(parsed_wf: Any) -> bool:
-    seen, stack, found_id, found_key = set(), [parsed_wf], False, False
-    while stack:
-        cur = stack.pop()
-        if isinstance(cur, str):
-            found_id = found_id or bool(_LABELER_APP_ID_RE.search(cur))
-            found_key = found_key or bool(_LABELER_APP_KEY_RE.search(cur))
-            if found_id and found_key: return True  # noqa: E701
-        elif isinstance(cur, (Mapping, list)) and (oid := id(cur)) not in seen:
-            seen.add(oid)
-            stack.extend(cur.values() if isinstance(cur, Mapping) else cur)
-    return False
-def _check_repo_credentials(gh_api: GhApiFn, repo: str, *, timeout: float, has_cm_workflows: bool = True, legacy_pat_labeler: bool = False, cloud_zero_workflow: bool = False) -> DoctorCheck:
-    cname = f"fleet.credentials.{repo}"
-    if not has_cm_workflows:
-        if cloud_zero_workflow:
-            return DoctorCheck(cname, STATUS_SKIP, "skipped (zero-workflow Cloud Gate repo; no legacy Actions credentials required)", detail={"repo": repo, "mode": "cloud_zero_workflow"})
-        return DoctorCheck(cname, STATUS_SKIP, "skipped (no Code Mower workflows found)", detail={"repo": repo, "mode": "not_applicable"})
-    raw_secrets, trunc, err = _gh_paginated(gh_api, f"repos/{repo}/actions/secrets", timeout=timeout, item_key="secrets")
-    if err is not None or raw_secrets is None: return DoctorCheck(cname, STATUS_WARN, f"could not inspect repository secrets: {err or 'unreadable'}", detail={"repo": repo, "mode": "unreadable", "error": err or "unreadable"})  # noqa: E701
-    names = {name for item in raw_secrets if isinstance(item, Mapping) and isinstance(name := item.get("name"), str) and name in CREDENTIAL_SECRET_NAMES}
-    org_err: str | None = None
-    if not (set(CREDENTIAL_SECRET_NAMES) <= names):
-        # Personal repositories have no inherited secrets. Later pages must still succeed.
-        org_raw, org_trunc, org_err = _gh_paginated(
-            gh_api, f"repos/{repo}/actions/organization-secrets", timeout=timeout,
-            item_key="secrets", empty_first_page_statuses=(404, 422),
-        )
-        if org_err is None and org_raw is not None:
-            names.update(n for item in org_raw if isinstance(item, Mapping) and isinstance(n := item.get("name"), str) and n in CREDENTIAL_SECRET_NAMES)
-            trunc = trunc or org_trunc
-    present, has_id, has_key, has_pat = sorted(names), ("CODE_MOWER_APP_ID" in names), ("CODE_MOWER_APP_PRIVATE_KEY" in names), ("DISPATCH_TOKEN" in names)
-    has_app = has_id and has_key
-    partial_app = has_id != has_key
-    incompatible_labeler = legacy_pat_labeler and has_app and not has_pat
-    if (trunc or org_err) and (partial_app or incompatible_labeler or not (has_app or has_pat)):
-        return DoctorCheck(cname, STATUS_WARN, f"could not inspect inherited org secrets ({org_err})" if org_err else "repository secrets list truncated; credential readiness incomplete", detail={"repo": repo, "mode": "unreadable" if org_err else "truncated", "present": present})
-    if partial_app:
-        missing = "CODE_MOWER_APP_PRIVATE_KEY" if has_id else "CODE_MOWER_APP_ID"
-        return DoctorCheck(cname, STATUS_FAIL, f"partial GitHub App credential config (missing {missing})", detail={"repo": repo, "mode": "partial_github_app", "present": present, "missing": [missing]}, remediation="Set both CODE_MOWER_APP_ID and CODE_MOWER_APP_PRIVATE_KEY, or remove the partial secret.")
-    if incompatible_labeler:
-        return DoctorCheck(cname, STATUS_FAIL, "legacy code-mower-agent-pr-labeler.yml requires DISPATCH_TOKEN (only GitHub App secrets configured)", detail={"repo": repo, "mode": "incompatible_legacy_labeler", "present": present}, remediation="Upgrade code-mower-agent-pr-labeler.yml to v1.17.0+ for zero-PAT App support or set DISPATCH_TOKEN.")
-    if has_app and has_pat: return DoctorCheck(cname, STATUS_PASS, "labeler credentials ready (mode: both)", detail={"repo": repo, "mode": "both", "present": present})  # noqa: E701
-    if has_app: return DoctorCheck(cname, STATUS_PASS, "labeler credentials ready (mode: github_app)", detail={"repo": repo, "mode": "github_app", "present": present, **({"truncated": True} if trunc else {})})  # noqa: E701
-    if has_pat: return DoctorCheck(cname, STATUS_PASS, "labeler credentials ready (mode: dispatch_token_pat)", detail={"repo": repo, "mode": "dispatch_token_pat", "present": present, **({"truncated": True} if trunc else {})})  # noqa: E701
-    return DoctorCheck(cname, STATUS_FAIL, "missing labeler credentials (set CODE_MOWER_APP_ID + CODE_MOWER_APP_PRIVATE_KEY or DISPATCH_TOKEN)", detail={"repo": repo, "mode": "none", "present": []}, remediation="Configure CODE_MOWER_APP_ID + CODE_MOWER_APP_PRIVATE_KEY (zero-PAT) or legacy DISPATCH_TOKEN.")
-def _evaluate_fleet_vars(repo_results: Sequence[Mapping[str, Any]]) -> list[DoctorCheck]:
-    valid, failed = [(r["repo"], r["vars"]) for r in repo_results if isinstance(r.get("vars"), Mapping)], {r["repo"]: r.get("vars_error") or "failed" for r in repo_results if r.get("vars") is None}
-    checks = [DoctorCheck("fleet.vars.fetch", STATUS_FAIL, f"failed to inspect repo variables for: {', '.join(sorted(failed))}", detail={"errors": failed})] if failed else []
-    if not valid: return checks  # noqa: E701
-    for var_name in CONSISTENT_REPO_VARS:
-        per_repo = {repo: (",".join(sorted({t.strip().lower() for t in (vmap.get(var_name) or "").split(",") if t.strip()})) if var_name == "CODE_MOWER_DECISION_AUTHORITIES" else (vmap.get(var_name) or "").strip().lower()) for repo, vmap in valid}
-        st, msg, rem = (STATUS_WARN, f"{var_name} is unset across all inspected repos", None) if (distinct := set(per_repo.values())) == {""} else ((STATUS_PASS, f"{var_name} is consistent across {len(per_repo)} repo(s)", None) if len(distinct) == 1 else (STATUS_FAIL, f"{var_name} diverges across fleet repos", f"Align {var_name} across fleet repos with `gh variable set {var_name} --repo owner/repo`."))
-        checks.append(DoctorCheck(f"fleet.vars.{var_name}", st, msg, detail={"values": per_repo}, remediation=rem))
-    retired_hits = {repo: [rv for rv in RETIRED_REPO_VARS if rv in vmap] for repo, vmap in valid if any(rv in vmap for rv in RETIRED_REPO_VARS)}
-    checks.append(DoctorCheck("fleet.vars.retired", STATUS_FAIL, f"retired repo variable(s) still set: {', '.join(f'{r} ({', '.join(ns)})' for r, ns in retired_hits.items())}", detail={"retired": retired_hits}, remediation="Remove retired variables with `gh variable delete <NAME> --repo owner/repo`.") if retired_hits else DoctorCheck("fleet.vars.retired", STATUS_PASS, "no retired repo variables found", detail={"checked": list(RETIRED_REPO_VARS)}))
-    return checks
 def _check_agent_rules(rules_check_fn: RulesCheckFn | None, *, env: Mapping[str, str], home: Path | None, cwd: Path | None) -> DoctorCheck:
     try: payload, rc = rules_check_fn() if rules_check_fn is not None else agent_sync_rules.run_sync_rules(check=True, env=env, home=home, cwd=cwd)  # noqa: E701
     except agent_sync_rules.AgentSyncError as exc: return DoctorCheck("fleet.agent_rules", STATUS_FAIL, f"agent rules check failed: {exc.message}", detail={"code": exc.code})  # noqa: E701
@@ -828,24 +704,6 @@ _REPO_TABLE_SUFFIXES = (
     (".web_metadata", "Web"),
 )
 _STATUS_SEVERITY = {STATUS_FAIL: 3, STATUS_WARN: 2, STATUS_PASS: 1, STATUS_SKIP: 0}
-
-
-def _format_orphan_summary(conf_names: Sequence[str], squash_only: Sequence[str], incomplete: Sequence[str]) -> tuple[str, str | None]:
-    found = [*conf_names, *squash_only]
-    if not found:
-        msg = f"0 confirmed merged orphan branches; scan incomplete: {'; '.join(incomplete)}" if incomplete else "no confirmed already-merged orphan branches"
-        return msg, None
-    breakdown = ", ".join(p for p in (f"{len(conf_names)} confirmed" if conf_names else "", f"{len(squash_only)} squash" if squash_only else "") if p)
-    preview = ", ".join(found[:5]) + (f" (+{len(found) - 5} more)" if len(found) > 5 else "")
-    summary = f"{len(found)} merged orphan branch(es) ({breakdown}): {preview}"
-    msg = f"{summary} ({'; '.join(incomplete)})" if incomplete else summary
-    if conf_names and squash_only:
-        rem = "Rerun with --fix-orphans (or --prune-merged-branches) to delete confirmed merged branches; review squash-merged branches manually."
-    elif conf_names:
-        rem = "Rerun with --fix-orphans (or --prune-merged-branches) to delete ancestor-verified merged branches."
-    else:
-        rem = "Squash-merged orphan branch(es) require manual review before deletion."
-    return msg, rem
 
 
 def _repo_check_slot(check: DoctorCheck) -> tuple[str, str] | None:
