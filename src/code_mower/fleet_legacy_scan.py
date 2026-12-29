@@ -1,4 +1,4 @@
-"""Legacy workflow metadata predicates and shell-parsing helpers for `doctor --fleet`."""
+"""Legacy workflow scanning and shell-parsing helpers for `doctor --fleet`."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 import re
+import shlex
 
 from . import onboarding_v2
 
@@ -460,3 +461,267 @@ def _extract_unquoted_heredoc_cmdsubs(line: str) -> list[str]:
             out.append(line[i + 2 : j - 1]); i = j; continue  # noqa: E702
         i += 1
     return out
+
+
+def _split_shell_segments(run_s: str, *, _hd_depth: int = 0) -> list[str]:
+    text = _mask_gha_exprs(run_s).replace("\r\n", "\n").replace("\r", "\n")
+    class _SegBuf(list[str]):
+        size: int = 0
+        def append(self, s: str) -> None:
+            self.size += len(s)
+            super().append(s)
+        def clear(self) -> None:
+            self.size = 0
+            super().clear()
+
+    segs: list[str] = []
+    cur = _SegBuf()
+    heredocs: list[list[Any]] = []
+    seg_heredocs: dict[int, list[Any]] = {}
+    pipe_heredocs: list[list[Any]] = []
+    deferred_heredocs: list[list[Any]] = []
+    pstack: list[str] = []
+    cmd_stack: list[tuple[_SegBuf, bool, bool, dict[int, list[Any]], list[list[Any]]]] = []
+    in_sq = in_dq = in_ansic = after_pipe = pending_cont = pending_pipe = False
+    arr_depth = 0
+
+    def _finalize_heredoc(hd: list[Any]) -> None:
+        _, _, is_exec, quoted, hd_body = hd
+        if hd_body and _hd_depth < 2:
+            joined = "\n".join(hd_body)
+            if is_exec: segs.extend(_split_shell_segments(joined, _hd_depth=_hd_depth + 1))  # noqa: E701
+            elif not quoted:
+                for sub in _extract_unquoted_heredoc_cmdsubs(joined):
+                    segs.extend(_split_shell_segments(sub, _hd_depth=_hd_depth + 1))
+
+    def _flush(*, end_pipeline: bool = False, pipe_stderr: bool = False) -> None:
+        nonlocal after_pipe
+        if cur:
+            raw_s = "".join(cur)
+            if s := raw_s.strip():
+                segs.append(s)
+                if seg_heredocs or (after_pipe and pipe_heredocs):
+                    try:
+                        words, fd_map = _strip_redirections_and_fds(_scan_segment(raw_s))
+                    except ValueError:
+                        words, fd_map = [], {0: ("other", None), 1: ("other", None), 2: ("other", None)}
+                    if pipe_stderr:
+                        fd_map[2] = fd_map[1]
+                    if (in_fd := _shell_input_fd(words)) is not None and (in_src := fd_map.get(in_fd)) is not None:
+                        if in_src[0] == "heredoc" and (hd := seg_heredocs.get(in_src[1])) is not None:
+                            hd[2] = True
+                        elif in_src[0] == "pipe" and after_pipe:
+                            for hd in pipe_heredocs: hd[2] = True  # noqa: E701
+                    if not end_pipeline:
+                        sources = _pipe_propagated_sources(words, fd_map)
+                        if not any(src[0] == "pipe" for src in sources):
+                            pipe_heredocs.clear()
+                        for src in sources:
+                            if src[0] == "heredoc" and (hd := seg_heredocs.get(src[1])) is not None:
+                                pipe_heredocs.append(hd)
+            cur.clear()
+        seg_heredocs.clear()
+        if end_pipeline:
+            after_pipe = False
+            pipe_heredocs.clear()
+            if deferred_heredocs:
+                for hd in deferred_heredocs: _finalize_heredoc(hd)  # noqa: E701
+                deferred_heredocs.clear()
+
+    def _in_arr() -> bool: return bool(pstack) and pstack[-1] == "arr"  # noqa: E704
+    def _in_arith() -> bool: return bool(pstack) and pstack[-1] == "arith"  # noqa: E704
+
+    for raw in text.split("\n"):
+        if heredocs and not pending_cont:
+            hd = heredocs[0]
+            delim, strip_tabs, is_exec, quoted, hd_body = hd
+            if (raw.lstrip("\t") if strip_tabs else raw) == delim:
+                heredocs.pop(0)
+                if pending_pipe: deferred_heredocs.append(hd)  # noqa: E701
+                else: _finalize_heredoc(hd)  # noqa: E701
+                continue
+            if is_exec or not quoted or pending_pipe: hd_body.append(raw)  # noqa: E701
+            continue
+        esc, line_cont, ends_pipe, i, n = False, False, pending_pipe, 0, len(raw)
+        while i < n:
+            ch = raw[i]
+            if not ch.isspace() and ch != "#": ends_pipe = False  # noqa: E701
+            if esc:
+                if not _in_arr(): cur.append(ch)  # noqa: E701
+                esc = False
+            elif ch == "\\" and not in_sq:
+                if i + 1 == n and not in_ansic: line_cont = True; break  # noqa: E701, E702
+                if not _in_arr(): cur.append(ch)  # noqa: E701
+                esc = i + 1 < n
+            elif not in_sq and not in_dq and not in_ansic and ch == "$" and i + 1 < n and raw[i + 1] == "'":
+                in_ansic = True
+                if not _in_arr(): cur.append("$'")  # noqa: E701
+                i += 2; continue  # noqa: E702
+            elif in_ansic:
+                if ch == "'": in_ansic = False  # noqa: E701
+                if not _in_arr(): cur.append(ch)  # noqa: E701
+            elif not in_sq and ch == "`":
+                if pstack and pstack[-1] == "bt":
+                    _flush(end_pipeline=True); pstack.pop(); cur, in_dq, after_pipe, seg_heredocs, pipe_heredocs = cmd_stack.pop()  # noqa: E702
+                else:
+                    if not _in_arr(): cur.append("__SUB__")  # noqa: E701
+                    cmd_stack.append((cur, in_dq, after_pipe, seg_heredocs, pipe_heredocs)); cur, in_dq, after_pipe, seg_heredocs, pipe_heredocs = _SegBuf(), False, False, {}, []; pstack.append("bt")  # noqa: E702
+            elif not in_sq and ch == "$" and i + 1 < n and raw[i + 1] == "(":
+                if i + 2 < n and raw[i + 2] == "(":
+                    if not in_dq: pstack.extend(("arith", "arith"))  # noqa: E701
+                    if not _in_arr(): cur.append("__ARITH__" if not in_dq else "$((")  # noqa: E701
+                    i += 3; continue  # noqa: E702
+                if not _in_arr(): cur.append("__SUB__")  # noqa: E701
+                cmd_stack.append((cur, in_dq, after_pipe, seg_heredocs, pipe_heredocs)); cur, in_dq, after_pipe, seg_heredocs, pipe_heredocs = _SegBuf(), False, False, {}, []; pstack.append("cmdsub")  # noqa: E702
+                i += 2; continue  # noqa: E702
+            elif ch == "'" and not in_dq:
+                in_sq = not in_sq
+                if not _in_arr(): cur.append(ch)  # noqa: E701
+            elif ch == '"' and not in_sq:
+                in_dq = not in_dq
+                if not _in_arr(): cur.append(ch)  # noqa: E701
+            elif not in_sq and not in_dq:
+                if ch == "#" and (i == 0 or raw[i - 1] in " \t;&|()"): break  # noqa: E701
+                if _in_arith():
+                    if ch == "(": pstack.append("arith")  # noqa: E701
+                    elif ch == ")": pstack.pop()  # noqa: E701
+                elif _in_arr():
+                    if ch == "(": pstack.append("arr"); arr_depth += 1  # noqa: E701, E702
+                    elif ch == ")":
+                        pstack.pop(); arr_depth -= 1  # noqa: E702
+                        if not _in_arr(): cur.append(")")  # noqa: E701
+                elif ch == "(" and i + 1 < n and raw[i + 1] == "(":
+                    pstack.extend(("arith", "arith")); cur.append("__ARITH__"); i += 2; continue  # noqa: E702
+                elif ch == "(" and cur and cur[-1] == "=" and _ARRAY_LHS_RE.search("".join(cur[-256:])):
+                    cur.append("("); pstack.append("arr"); arr_depth += 1  # noqa: E702
+                elif ch == "(": _flush(end_pipeline=True); pstack.append("cmd")  # noqa: E701, E702
+                elif ch == ")":
+                    _flush(end_pipeline=True)
+                    if pstack and pstack[-1] == "cmdsub": pstack.pop(); cur, in_dq, after_pipe, seg_heredocs, pipe_heredocs = cmd_stack.pop()  # noqa: E701, E702
+                    elif pstack and pstack[-1] == "cmd": pstack.pop()  # noqa: E701
+                elif ch == ";": _flush(end_pipeline=True)  # noqa: E701
+                elif ch in "&|" and i + 1 < n and raw[i + 1] == ch: _flush(end_pipeline=True); i += 2; continue  # noqa: E701, E702
+                elif ch == "|":
+                    pipe_stderr = i + 1 < n and raw[i + 1] == "&"
+                    _flush(pipe_stderr=pipe_stderr); after_pipe = ends_pipe = True  # noqa: E702
+                    if pipe_stderr: i += 2; continue  # noqa: E701, E702
+                elif ch == "&" and (i == 0 or raw[i - 1] not in "<>") and (i + 1 >= n or raw[i + 1] != ">"):
+                    _flush(end_pipeline=True)
+                elif ch == "<" and i + 1 < n and raw[i + 1] == "<":
+                    if i + 2 < n and raw[i + 2] == "<": cur.append("<<<"); i += 3; continue  # noqa: E701, E702
+                    j = i + 2; strip_tabs = j < n and raw[j] == "-"; j += 1 if strip_tabs else 0  # noqa: E702
+                    while j < n and raw[j] in " \t": j += 1  # noqa: E701
+                    delim_slice = raw[j : j + 256]
+                    try:
+                        lx = shlex.shlex(delim_slice, posix=True, punctuation_chars=";&|()<>"); lx.whitespace_split, lx.commenters = True, ""; delim = lx.get_token()  # noqa: E702
+                        lxr = shlex.shlex(delim_slice, posix=False, punctuation_chars=";&|()<>"); lxr.whitespace_split, lxr.commenters = True, ""; raw_d = lxr.get_token() or ""  # noqa: E702
+                    except ValueError: delim, raw_d = None, ""  # noqa: E701
+                    if delim and not all(c in ";&|()<>" for c in delim):
+                        hd_entry: list[Any] = [delim, strip_tabs, False, any(c in raw_d for c in ("'", '"', "\\")), []]
+                        heredocs.append(hd_entry)
+                        seg_heredocs[cur.size] = hd_entry
+                    cur.append(raw[i:j]); i = j; continue  # noqa: E702
+                else: cur.append(ch)  # noqa: E701
+            else:
+                if not _in_arr(): cur.append(ch)  # noqa: E701
+            i += 1
+        pending_pipe = ends_pipe and not in_sq and not in_dq and not in_ansic
+        pending_cont = line_cont
+        if in_sq or in_dq or in_ansic:
+            if not line_cont and not _in_arr(): cur.append("\n")  # noqa: E701
+        elif not pending_cont and not pending_pipe and not _in_arr():
+            _flush(end_pipeline=True)
+    _flush(end_pipeline=True)
+    while cmd_stack:
+        cur, _, after_pipe, seg_heredocs, pipe_heredocs = cmd_stack.pop(); _flush(end_pipeline=True)  # noqa: E702
+    for hd in heredocs:
+        _finalize_heredoc(hd)
+    return segs
+
+
+def _segment_has_cm_invocation(seg: Sequence[str], *, _depth: int = 0) -> bool:
+    idx, matched_standalone = _skip_shell_prefixes(seg, check_standalone=True)
+    if matched_standalone: return True  # noqa: E701
+    n = len(seg)
+    if idx >= n: return False  # noqa: E701
+    cmd_base = _tok_basename(seg[idx])
+    if cmd_base == "pipx" and idx + 1 < n and seg[idx + 1] == "run":
+        idx += 2
+        while idx < n and seg[idx].startswith("-"):
+            opt = seg[idx]; idx += 2 if opt in {"--python", "--spec", "-p"} else 1  # noqa: E702
+            if opt == "--": break  # noqa: E701
+        if idx >= n: return False  # noqa: E701
+        pkg = seg[idx].lower()
+        return (pkg == "code-mower" or pkg.startswith(("code-mower==", "code-mower["))) and _is_direct_audit_cli(seg[idx + 1 :])
+    if cmd_base in {"code-mower", "code-mower.exe"}: return _is_direct_audit_cli(seg[idx + 1 :])  # noqa: E701
+    if _PYTHON_BIN_RE.fullmatch(cmd_base):
+        j = idx + 1
+        while j < n:
+            opt = seg[j]
+            if opt == "-m":
+                mod = seg[j + 1].lower() if j + 1 < n else ""
+                if mod in {"code_mower", "code_mower.cli"}: return _is_direct_audit_cli(seg[j + 2 :])  # noqa: E701
+                return mod.startswith("code_mower.") and mod[len("code_mower.") :] in _DIRECT_AUDIT_MODULES
+            if opt == "-c": return False  # noqa: E701
+            if opt == "--": return j + 1 < n and _tok_basename(seg[j + 1]) in _LEGACY_AUDIT_SCRIPT_NAMES  # noqa: E701
+            if not opt.startswith("-"): return _tok_basename(opt) in _LEGACY_AUDIT_SCRIPT_NAMES  # noqa: E701
+            j += 2 if opt in {"-W", "-X", "--check-hash-based-pycs"} else 1
+        return False
+    if cmd_base in {"sh", "bash", "zsh", "dash"}:
+        j, saw_c, saw_s, noexec = _parse_shell_opts(seg, idx)
+        if noexec or j >= n: return False  # noqa: E701
+        return (_depth < 2 and _run_has_legacy_cm_cmd(seg[j], _depth=_depth + 1)) if saw_c else (not saw_s and _tok_basename(seg[j]) in _LEGACY_AUDIT_SCRIPT_NAMES)
+    return cmd_base in _LEGACY_AUDIT_SCRIPT_NAMES
+
+
+def _run_has_legacy_cm_cmd(run_s: str, *, _depth: int = 0) -> bool:
+    for seg in _split_shell_segments(run_s):
+        try:
+            words, fd_map = _strip_redirections_and_fds(_scan_segment(seg))
+        except ValueError:
+            if _INLINE_STANDALONE_ASSIGN_RE.search(seg):
+                return True
+            continue
+        if not words:
+            continue
+        if _segment_has_cm_invocation(words, _depth=_depth):
+            return True
+        if (
+            _depth < 2
+            and (in_fd := _shell_input_fd(words)) is not None
+            and (in_src := fd_map.get(in_fd)) is not None
+            and in_src[0] == "herestring"
+            and in_src[1]
+            and _run_has_legacy_cm_cmd(in_src[1], _depth=_depth + 1)
+        ):
+            return True
+    return False
+
+
+def _workflow_has_cm_invocation(doc: Any) -> bool:
+    # Structural YAML check (workflow/job/step `name:`, `runs-on:`, `uses:`, `env:` keys) plus strict-subset step `run:` scan for `CODE_MOWER_STANDALONE_*=` assignments and direct audit commands.
+    if not isinstance(doc, Mapping):
+        return False
+    wf_norm = " ".join(doc["name"].split()).lower() if isinstance(doc.get("name"), str) else ""
+    if wf_norm in _LEGACY_WORKFLOW_TITLES or _env_has_legacy_cm_key(doc.get("env")):
+        return True
+    jobs = doc.get("jobs")
+    if not isinstance(jobs, Mapping):
+        return False
+    for j in (jv for jv in jobs.values() if isinstance(jv, Mapping)):
+        if (
+            (isinstance(j_name := j.get("name"), str) and j_name.strip().lower() == "code-mower/gate")
+            or _runs_on_has_cm_label(j.get("runs-on"))
+            or _is_cm_uses(j.get("uses"))
+            or _env_has_legacy_cm_key(j.get("env"))
+        ):
+            return True
+        for s in (sv for sv in (j.get("steps") if isinstance(j.get("steps"), list) else ()) if isinstance(sv, Mapping)):
+            if (
+                _is_cm_uses(s.get("uses"))
+                or _env_has_legacy_cm_key(s.get("env"))
+                or _step_is_hosted_bridge(s)
+                or (isinstance(run_s := s.get("run"), str) and _run_has_legacy_cm_cmd(run_s))
+            ):
+                return True
+    return False

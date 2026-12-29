@@ -1566,8 +1566,10 @@ class DoctorFleetTests(unittest.TestCase):
             "_is_cm_uses", "_is_direct_audit_cli", "_is_legacy_cm_workflow_name",
             "_label_seq_has_cm_runner", "_mask_gha_exprs", "_parse_fd_num",
             "_parse_shell_opts", "_parse_shell_opts_detail", "_pipe_propagated_sources",
-            "_runs_on_has_cm_label", "_scan_segment", "_shell_input_fd", "_skip_shell_prefixes",
-            "_step_is_hosted_bridge", "_strip_redirections_and_fds", "_tok_basename",
+            "_run_has_legacy_cm_cmd", "_runs_on_has_cm_label", "_scan_segment",
+            "_segment_has_cm_invocation", "_shell_input_fd", "_skip_shell_prefixes",
+            "_split_shell_segments", "_step_is_hosted_bridge", "_strip_redirections_and_fds",
+            "_tok_basename", "_workflow_has_cm_invocation",
         ):
             self.assertIs(getattr(doctor_fleet, name), getattr(fleet_legacy_scan, name), name)
         self.assertIn("src/code_mower/fleet_legacy_scan.py", {t for _, t, _ in PACKAGE_FILES})
@@ -1587,6 +1589,10 @@ class DoctorFleetTests(unittest.TestCase):
         self.assertEqual(fleet_legacy_scan._pipe_propagated_sources(["cat", "-"], {0: ("heredoc", 7), 1: ("stdout", None), 2: ("stderr", None)}), [("heredoc", 7)])
         self.assertEqual(fleet_legacy_scan._mask_gha_exprs("echo ${{ github.sha }}"), "echo __GHA_EXPR__")
         self.assertEqual(fleet_legacy_scan._extract_unquoted_heredoc_cmdsubs("x=$(code-mower codex-audit) `echo ok`"), ["code-mower codex-audit", "echo ok"])
+        self.assertEqual(fleet_legacy_scan._split_shell_segments("echo hi && code-mower codex-audit"), ["echo hi", "code-mower codex-audit"])
+        self.assertTrue(fleet_legacy_scan._segment_has_cm_invocation(["code-mower", "codex-audit"]))
+        self.assertTrue(fleet_legacy_scan._run_has_legacy_cm_cmd("bash <<< 'code-mower codex-audit'"))
+        self.assertTrue(fleet_legacy_scan._workflow_has_cm_invocation({"jobs": {"audit": {"steps": [{"run": "code-mower codex-audit"}]}}}))
 
     def test_default_gh_api_jittered_retry_and_non_retryable_fail_fast(self) -> None:
         ok_proc = subprocess.CompletedProcess(["gh"], 0, '{"ok": true}', "")
