@@ -1574,28 +1574,34 @@ def _compute_p2_cap_context(snapshot: PullRequestSnapshot, *, label_set: set[str
     return p2_eval, prot_hits, tuple(sorted(ln for ln, st in exact_head_verdicts.items() if st == "pass" and ln in pr_bound_passes and not excl(ln))), (*trusted_audit_creators, snapshot.app_bot_login, *snapshot.owner_logins, *(snapshot.repo_policy.owner_logins if snapshot.repo_policy else ()))
 
 
+def _public_worker_id(worker_id: str, host: str) -> str:
+    """Pseudonymize hostname-derived worker IDs before emitting cloud events."""
+    wid, raw_host = worker_id.strip(), host.strip()
+    if not raw_host:
+        return wid
+    norm_host = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_host).strip(".-").lower()
+    short_host = norm_host.split(".", 1)[0]
+    wid_l = wid.lower()
+    if (
+        wid_l == raw_host.lower()
+        or (norm_host and norm_host[:96] in wid_l)
+        or (len(short_host) >= 3 and (wid_l == short_host or wid_l.startswith((f"{short_host}-", f"{short_host}."))))
+    ):
+        return f"worker-{hashlib.sha256(wid.encode('utf-8')).hexdigest()[:16]}"
+    return wid
+
+
 def _count_p2_rounds_for_telemetry(
     snapshot: PullRequestSnapshot, *, label_set: set[str], blocked_head_lanes: Sequence[str],
     p2_entries: Sequence[policy_parity.P2RoundEntry], passing_checks: bool,
 ) -> int | None:
-    if snapshot.repo_policy is None or snapshot.repo_policy.p2_round_limit is None:
+    if snapshot.repo_policy is None or snapshot.repo_policy.p2_round_limit is None or not passing_checks or not p2_entries:
         return None
-    req_info = policy_parity.required_p2_lanes(label_set, blocked_head_lanes=blocked_head_lanes, norm_builder=_normalize_audit_lane, norm_product=_normalize_audit_product_lane, recognized_builders=RECOGNIZED_BUILDER_LANES) if p2_entries else None
+    req_info = policy_parity.required_p2_lanes(label_set, blocked_head_lanes=blocked_head_lanes, norm_builder=_normalize_audit_lane, norm_product=_normalize_audit_product_lane, recognized_builders=RECOGNIZED_BUILDER_LANES)
     if req_info is None:
-        return 0
-    req_p2, target = req_info[0], snapshot.head_sha.lower()
-    ordered = policy_parity._order_shas_to_head(((e.head_sha, (pts, e.comment_id, e.order_index)) for e in p2_entries if e.lane in req_p2 and (pts := p2_cap._parse_timestamp(e.timestamp))[0] == 1), target)
-    if not ordered:
-        return 0
-    diffs: dict[str, tuple[tuple[str, ...], tuple[tuple[str, str], ...]]] = {ordered[0]: ((), ())}
-    reset_idx = 0
-    for idx in range(1, len(ordered)):
-        reset_idx, diffs[ordered[idx]] = (idx, ((), ())) if (pair := snapshot.p2_round_diffs.get((ordered[idx - 1], ordered[idx]))) is None else (reset_idx, pair)
-    if target not in (verified := set(ordered[reset_idx:])):
-        return 0
-    records = [p2_cap.AuditRoundRecord(e.head_sha, e.lane, e.p0, e.p1, e.p2, passing_checks if e.head_sha == target else bool(snapshot.p2_round_ci_passed.get(e.head_sha, False)), e.finding_ids, e.timestamp, e.finding_files, *diffs.get(e.head_sha, ((), ())), e.finding_titles) for e in p2_entries if e.head_sha in verified and e.lane in req_p2]
-    ev = policy_parity._safe_api(p2_cap.evaluate_p2_cap, records, current_head_sha=target, p2_round_limit=snapshot.repo_policy.p2_round_limit, require_owner=snapshot.repo_policy.p2_limit_require_owner, required_lanes=req_p2, current_ci_passed=passing_checks)
-    return min(99, max(0, ev.counted_rounds)) if ev is not None else 0
+        return None
+    ev = policy_parity.evaluate_p2_history(p2_entries, current_head_sha=snapshot.head_sha, repo_policy=snapshot.repo_policy, required_lanes=req_info[0], current_ci_passed=True, round_diffs=snapshot.p2_round_diffs, round_ci_passed=snapshot.p2_round_ci_passed)
+    return min(99, max(0, ev.counted_rounds)) if ev is not None else None
 
 
 def _evaluate_p2_cap_override(snapshot: PullRequestSnapshot, *, label_set: set[str], blocked_head_lanes: Sequence[str], pub_blocked_lanes: frozenset[str], exact_head_verdicts: Mapping[str, str], p2_entries: Sequence[policy_parity.P2RoundEntry], require_changed_files: bool, protected_paths: Sequence[str], has_test_integrity_approval: bool, trusted_audit_creators: frozenset[str]) -> GateVerdict | None:
@@ -2414,12 +2420,13 @@ class Reconciler:
                 wid = str(worker.get("worker_id") or "").strip()
                 if worker.get("stale") is True or not wid or (worker_id is not None and wid != worker_id):
                     continue
+                pub_wid = _public_worker_id(wid, str(worker.get("host") or ""))
                 raw_lh = worker.get("lane_health")
                 lane_health = dict(raw_lh) if isinstance(raw_lh, Mapping) and raw_lh else {str(ln): "healthy" for ln in (worker.get("lanes") or ()) if isinstance(ln, str) and ln}
                 active_count = min(1000, max(0, int(worker.get("in_flight_jobs", 0) or 0), int(worker.get("active_jobs", 0) or 0)))
                 cli_version = str(worker.get("version") or "").strip()
                 for iid in active_iids:
-                    key = (iid, wid)
+                    key = (iid, pub_wid)
                     with self._worker_heartbeat_lock:
                         prev = self._worker_heartbeat_last_emitted.get(key)
                         if prev is not None and (now_ts - prev) < self._worker_heartbeat_interval_seconds:
@@ -2428,7 +2435,7 @@ class Reconciler:
                         self._worker_heartbeat_last_emitted.move_to_end(key)
                         while len(self._worker_heartbeat_last_emitted) > MAX_WORKER_HEARTBEAT_THROTTLE_ENTRIES:
                             self._worker_heartbeat_last_emitted.popitem(last=False)
-                    if self._gate_event_emitter.emit_worker_heartbeat(installation_id=iid, worker_id=wid, cli_version=cli_version, lane_health=lane_health, active_count=active_count, queued_count=queued_count, event_at=event_at):
+                    if self._gate_event_emitter.emit_worker_heartbeat(installation_id=iid, worker_id=pub_wid, cli_version=cli_version, lane_health=lane_health, active_count=active_count, queued_count=queued_count, event_at=event_at):
                         emitted += 1
                     else:
                         with self._worker_heartbeat_lock:

@@ -325,7 +325,7 @@ class GateEventsTests(unittest.TestCase):
     def test_pr_context_sanitization_validation_and_reconciler_threading(self) -> None:
         self.assertEqual(gate_events.sanitize_pr_title("  feat:\x00 add\n\tgate\u2028context  "), "feat: add gate context")
         self.assertEqual(len(gate_events.sanitize_pr_title("x" * 260) or ""), 200)
-        for unsafe in (None, "   ", "\x00\n", "fix auth ghp_" + "a" * 30, ("a" * 195) + "ghp_" + "b" * 30, "Bearer " + "x" * 20):
+        for unsafe in (None, "   ", "\x00\n", "fix auth ghp_" + "a" * 30, ("a" * 195) + "ghp_" + "b" * 30, "Bearer " + "x" * 20, "diff --git a/a.py b/a.py", "@@ -1,2 +1,2 @@ fix", "fix `secret_fn()`", "set x = 1;"):
             self.assertIsNone(gate_events.sanitize_pr_title(unsafe))
         ev = gate_events.build_gate_evaluation_event(installation_id=1001, repository_id=2002, pr_number=42, head_sha=SHA, gate_state="ready", enforcement_mode="enforce", delivery_id="deliv-ctx", event_at="2026-12-29T20:55:00Z", pr_title="  Fix\nPR title  ", builder_vendor="Antigravity", p2_round=2, p2_round_limit=4)
         self.assertEqual((ev["pr_title"], ev["builder_vendor"], ev["p2_round"], ev["p2_round_limit"]), ("Fix PR title", "antigravity", 2, 4))
@@ -335,7 +335,7 @@ class GateEventsTests(unittest.TestCase):
         self.assertEqual((lc["pr_title"], lc["builder_vendor"], lc["p2_round"], lc["p2_round_limit"]), ("Add worker heartbeat", "external-bot", 0, 4))
         with _MockGateEventsServer() as srv:
             em = gate_events.GateEventEmitter(srv.url, GATE_HMAC_KEY)
-            for bad in ({**ev, "pr_title": ""}, {**ev, "pr_title": "line1\nline2"}, {**ev, "pr_title": "x" * 201}, {**ev, "pr_title": "tok ghp_" + "a" * 30}, {**ev, "builder_vendor": "UPPER"}, {**ev, "builder_vendor": "bad vendor"}, {**ev, "p2_round": -1}, {**ev, "p2_round": 100}, {**ev, "p2_round": True}, {**ev, "p2_round_limit": 0}, {**ev, "p2_round_limit": 100}, {**lc, "pr_title": "bad\x07title"}, {**lc, "p2_round_limit": True}):
+            for bad in ({**ev, "pr_title": ""}, {**ev, "pr_title": "line1\nline2"}, {**ev, "pr_title": "x" * 201}, {**ev, "pr_title": "tok ghp_" + "a" * 30}, {**ev, "pr_title": "diff --git a/x b/x"}, {**ev, "builder_vendor": "UPPER"}, {**ev, "builder_vendor": "bad vendor"}, {**ev, "p2_round": -1}, {**ev, "p2_round": 100}, {**ev, "p2_round": True}, {**ev, "p2_round_limit": 0}, {**ev, "p2_round_limit": 100}, {**lc, "pr_title": "bad\x07title"}, {**lc, "p2_round_limit": True}):
                 self.assertFalse(em.enqueue(bad), f"expected rejection for {bad!r}")
             self.assertTrue(em.enqueue(ev))
             self.assertTrue(em.enqueue(lc))
@@ -396,7 +396,17 @@ class GateEventsTests(unittest.TestCase):
             hbs = [item[3] for item in srv.received if item[3].get("event_kind") == "worker_heartbeat"]
             self.assertEqual(len(hbs), 2)
             self.assertEqual((hbs[0]["installation_id"], hbs[0]["worker_id"], hbs[0]["cli_version"], hbs[0]["lane_health"], hbs[0]["active_count"], hbs[0]["queued_count"]), (191490635, "mac-studio-1", "3.8.0", {"claude": "healthy", "codex": "unavailable"}, 1, 1))
-            # Missing installation_id safely skips without error.
+            # Missing installation_id safely skips without error; hostname-derived worker_id is pseudonymized.
+            store.record_worker_heartbeat("secret-laptop.local-99", version="3.8.0", lanes=["codex"], host="secret-laptop.local", now=now[0])
+            with _MockGateEventsServer() as srv_host:
+                em_h = gate_events.GateEventEmitter(srv_host.url, GATE_HMAC_KEY, clock=lambda: now[0])
+                rec_h = Reconciler(GitHubAppClient(InstallationTokenProvider(replace(_make_config(profile_name="shadow", repos=(REPO,)), installation_id=191490635), transport=gh.auth_transport, signer=_dummy_signer, clock=lambda: now[0]), transport=gh.api_transport), state_store=store, gate_event_emitter=em_h, clock=lambda: now[0])
+                self.assertEqual(rec_h.emit_worker_heartbeats(worker_id="secret-laptop.local-99"), 1)
+                self.assertTrue(em_h.flush(timeout=3.0))
+                rec_h.close()
+                hb_h = srv_host.received[0][3]
+                self.assertNotIn("secret-laptop", json.dumps(hb_h))
+                self.assertTrue(hb_h["worker_id"].startswith("worker-"))
             rec_no_iid = Reconciler(GitHubAppClient(InstallationTokenProvider(replace(_make_config(profile_name="shadow", repos=(REPO,)), installation_id=None), transport=gh.auth_transport, signer=_dummy_signer, clock=lambda: now[0]), transport=gh.api_transport), state_store=store, gate_event_emitter=gate_events.GateEventEmitter(srv.url, GATE_HMAC_KEY), clock=lambda: now[0])
             store.record_worker_heartbeat("mac-no-iid", version="3.8.0", lanes=["codex"], now=now[0])
             self.assertEqual(rec_no_iid.emit_worker_heartbeats(), 0)

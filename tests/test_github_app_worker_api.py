@@ -332,3 +332,6 @@ class WorkerApiIntegrationTests(unittest.TestCase):
             by_id = {w["worker_id"]: w for w in store.list_workers()}
             self.assertEqual(by_id["w-legacy"]["lane_health"], {"codex": "healthy", "claude": "healthy"})
             self.assertEqual(by_id["w-new"]["lane_health"], {"codex": "healthy", "claude": "unavailable"})
+            with mock.patch.dict("os.environ", {"CODEX_CLI_PATH": sys.executable}, clear=False):
+                self.assertEqual(worker._probe_lane_health(("codex",), {}, ambient_env={"PATH": ""}), {"codex": "unavailable"})
+                self.assertEqual(worker._probe_lane_health(("codex",), {"CODEX_CLI_PATH": sys.executable}, ambient_env={"PATH": ""}), {"codex": "healthy"})

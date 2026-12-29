@@ -133,26 +133,27 @@ def _validate_control_plane_url(base_url: str, *, allow_insecure_localhost: bool
     with _guard("control-plane URL has invalid port", ValueError): port = parsed.port  # noqa: E701
     _req(parsed.username is None and parsed.password is None and not parsed.query and not parsed.fragment and parsed.hostname and port != 0 and not parsed.netloc.endswith(":") and ".." not in parsed.path.split("/"), "control-plane URL must not include credentials, query, fragment, or invalid path/port")
     return _req(parsed.scheme == "https" or (parsed.scheme == "http" and allow_insecure_localhost and parsed.hostname.lower() in _LOCALHOST_HOSTS), "control-plane URL must use https:// (or http://localhost with allow_insecure_localhost=True)", raw.rstrip("/"))
-def _probe_lane_health(lanes: Sequence[str], worker_env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Probe local CLI availability for each configured worker lane (fail-open)."""
-    env = worker_env or {}
-    path_parts = [p for raw in (env.get("PATH"), os.environ.get("PATH")) if raw for p in raw.split(os.pathsep) if p]
-    search_path = os.pathsep.join(dict.fromkeys(path_parts)) or None
+def _probe_lane_health(lanes: Sequence[str], worker_env: Mapping[str, str] | None = None, *, ambient_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Probe CLI availability using the same PATH and CLI vars as ``build_auditor_env``."""
+    env, src = (worker_env or {}), (os.environ if ambient_env is None else ambient_env)
+    w_paths = [p for p in str(env.get("PATH") or "").split(os.pathsep) if p and os.path.isabs(p) and not any(ord(c) < 32 or ord(c) == 127 for c in p)]
+    a_paths = [p for p in str(src.get("PATH") or "").split(os.pathsep) if p]
+    search_path = os.pathsep.join(dict.fromkeys([*w_paths, *a_paths]))
     health: dict[str, str] = {}
     for raw_lane in lanes:
         try:
             lane = normalize_lane(raw_lane)
             if lane == "codex":
-                cmd = str(env.get("CODEX_CLI_PATH") or os.environ.get("CODEX_CLI_PATH") or "codex").strip()
+                cmd = str(env.get("CODEX_CLI_PATH") or "codex").strip()
             elif lane == "claude":
-                cmd = str(env.get("CLAUDE_CLI_PATH") or os.environ.get("CLAUDE_CLI_PATH") or "claude").strip()
+                cmd = str(env.get("CLAUDE_CLI_PATH") or "claude").strip()
             else:
-                raw_agy = str(env.get("ANTIGRAVITY_CLI_COMMAND") or os.environ.get("ANTIGRAVITY_CLI_COMMAND") or "agy").strip()
+                raw_agy = str(env.get("ANTIGRAVITY_CLI_COMMAND") or "agy").strip()
                 try: tokens = shlex.split(raw_agy)  # noqa: E701
                 except ValueError: tokens = []  # noqa: E701
                 cmd = tokens[0] if tokens else ""
-            available = bool(cmd) and (shutil.which(cmd, path=search_path) is not None or (os.path.isabs(cmd) and os.path.isfile(cmd) and os.access(cmd, os.X_OK)))
-            health[lane] = "healthy" if available else "unavailable"
+            is_rel_path = (os.sep in cmd or (os.altsep is not None and os.altsep in cmd)) and not os.path.isabs(cmd)
+            health[lane] = "healthy" if (bool(cmd) and not is_rel_path and shutil.which(cmd, path=search_path) is not None) else "unavailable"
         except Exception:
             if isinstance(raw_lane, str) and raw_lane.strip():
                 health[raw_lane.strip().lower()] = "unknown"
