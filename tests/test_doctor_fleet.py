@@ -1562,9 +1562,12 @@ class DoctorFleetTests(unittest.TestCase):
             "_LEGACY_WORKFLOW_ENV_KEYS", "_LEGACY_WORKFLOW_ENV_PREFIXES", "_LEGACY_WORKFLOW_TITLES",
             "_PYTHON_BIN_RE", "_REDIR_OPS", "_SHELL_ASSIGN_RE", "_SHELL_LEAD_KEYWORDS",
             "_STANDALONE_ASSIGN_RE", "_STDIN_OVERRIDE_OPS", "_decode_ansic_body",
-            "_env_has_legacy_cm_key", "_fd_path_num", "_is_cm_uses", "_is_direct_audit_cli",
-            "_is_legacy_cm_workflow_name", "_label_seq_has_cm_runner", "_parse_fd_num",
-            "_runs_on_has_cm_label", "_scan_segment", "_step_is_hosted_bridge", "_tok_basename",
+            "_env_has_legacy_cm_key", "_extract_unquoted_heredoc_cmdsubs", "_fd_path_num",
+            "_is_cm_uses", "_is_direct_audit_cli", "_is_legacy_cm_workflow_name",
+            "_label_seq_has_cm_runner", "_mask_gha_exprs", "_parse_fd_num",
+            "_parse_shell_opts", "_parse_shell_opts_detail", "_pipe_propagated_sources",
+            "_runs_on_has_cm_label", "_scan_segment", "_shell_input_fd", "_skip_shell_prefixes",
+            "_step_is_hosted_bridge", "_strip_redirections_and_fds", "_tok_basename",
         ):
             self.assertIs(getattr(doctor_fleet, name), getattr(fleet_legacy_scan, name), name)
         self.assertIn("src/code_mower/fleet_legacy_scan.py", {t for _, t, _ in PACKAGE_FILES})
@@ -1575,6 +1578,15 @@ class DoctorFleetTests(unittest.TestCase):
         self.assertTrue(fleet_legacy_scan._is_direct_audit_cli(["local-llm", "audit"]))
         self.assertEqual(fleet_legacy_scan._scan_segment("sh $'\\x61' 2>&1"), [("sh", "word", 0), ("a", "word", 3), ("2", "fd", 11), (">&", "op", 12), ("1", "word", 14)])
         self.assertEqual(fleet_legacy_scan._fd_path_num("/dev/fd/3"), 3)
+        words, fd_map = fleet_legacy_scan._strip_redirections_and_fds(fleet_legacy_scan._scan_segment("bash <<< 'code-mower codex-audit'"))
+        self.assertEqual(words, ["bash"])
+        self.assertEqual(fd_map[0], ("herestring", "code-mower codex-audit"))
+        self.assertEqual(fleet_legacy_scan._parse_shell_opts(["bash", "-euo", "noexec", "script.sh"], 0), (3, False, False, True))
+        self.assertEqual(fleet_legacy_scan._skip_shell_prefixes(["env", "-u", "FOO", "BAR=1", "bash"], check_standalone=True), (4, False))
+        self.assertEqual(fleet_legacy_scan._shell_input_fd(["env", "bash", "/dev/fd/3"]), 3)
+        self.assertEqual(fleet_legacy_scan._pipe_propagated_sources(["cat", "-"], {0: ("heredoc", 7), 1: ("stdout", None), 2: ("stderr", None)}), [("heredoc", 7)])
+        self.assertEqual(fleet_legacy_scan._mask_gha_exprs("echo ${{ github.sha }}"), "echo __GHA_EXPR__")
+        self.assertEqual(fleet_legacy_scan._extract_unquoted_heredoc_cmdsubs("x=$(code-mower codex-audit) `echo ok`"), ["code-mower codex-audit", "echo ok"])
 
     def test_default_gh_api_jittered_retry_and_non_retryable_fail_fast(self) -> None:
         ok_proc = subprocess.CompletedProcess(["gh"], 0, '{"ok": true}', "")

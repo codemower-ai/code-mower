@@ -1,4 +1,4 @@
-"""Legacy workflow metadata predicates and shell-segment lexing helpers for `doctor --fleet`."""
+"""Legacy workflow metadata predicates and shell-parsing helpers for `doctor --fleet`."""
 
 from __future__ import annotations
 
@@ -227,3 +227,236 @@ def _is_legacy_cm_workflow_name(path: str) -> bool:
         return False
     canonical = f"{name[:-5] if name.endswith('.yaml') else name[:-4]}.yml"
     return canonical in _LEGACY_MANAGED_WORKFLOW_NAMES
+
+
+def _strip_redirections_and_fds(scanned: Sequence[tuple[str, str, int]]) -> tuple[list[str], dict[int, tuple[str, Any]]]:
+    words: list[str] = []
+    fd_map: dict[int, tuple[str, Any]] = {0: ("pipe", None), 1: ("stdout", None), 2: ("stderr", None)}
+    i, n = 0, len(scanned)
+    while i < n:
+        tok, kind, _ = scanned[i]
+        is_fd = kind == "fd" and i + 1 < n and scanned[i + 1][1] == "op"
+        if is_fd or kind == "op":
+            op_idx = i + 1 if is_fd else i
+            op, _, op_pos = scanned[op_idx]
+            target = scanned[op_idx + 1][0] if (op_idx + 1 < n and scanned[op_idx + 1][1] != "op") else None
+            if op in {"&>", "&>>"} and not is_fd:
+                dst = fd_map[src_fd] if ((src_fd := _fd_path_num(target)) is not None and fd_map.get(src_fd) in {("stdout", None), ("stderr", None)}) else ("other", None)
+                fd_map[1] = fd_map[2] = dst
+            elif (fd := _parse_fd_num(tok) if is_fd else (0 if (op == "<<<" or op in _STDIN_OVERRIDE_OPS) else 1)) is not None:
+                if op == "<<<":
+                    fd_map[fd] = ("herestring", target)
+                elif op in {"<<", "<<-"} and target is not None:
+                    fd_map[fd] = ("heredoc", op_pos)
+                elif op in {"<&", ">&"} and target is not None:
+                    if (src_fd := _parse_fd_num(target)) is not None:
+                        fd_map[fd] = fd_map.get(src_fd, ("other", None))
+                    elif target.endswith("-") and (src_fd := _parse_fd_num(target[:-1])) is not None:
+                        src_val = fd_map.get(src_fd, ("other", None))
+                        if src_fd != fd:
+                            fd_map[src_fd] = ("other", None)
+                        fd_map[fd] = src_val
+                    elif not is_fd and op == ">&" and target != "-":
+                        dst = fd_map[src_fd] if ((src_fd := _fd_path_num(target)) is not None and fd_map.get(src_fd) in {("stdout", None), ("stderr", None)}) else ("other", None)
+                        fd_map[1] = fd_map[2] = dst
+                    else:
+                        fd_map[fd] = ("other", None)
+                elif op in {"<", "<>"} and (src_fd := _fd_path_num(target)) is not None:
+                    fd_map[fd] = fd_map.get(src_fd, ("other", None))
+                elif op in {">", ">>"} and fd != 0 and (src_fd := _fd_path_num(target)) is not None and fd_map.get(src_fd) in {("stdout", None), ("stderr", None)}:
+                    fd_map[fd] = fd_map[src_fd]
+                else:
+                    fd_map[fd] = ("other", None)
+            i = op_idx + (2 if target is not None else 1)
+        else:
+            words.append(tok)
+            i += 1
+    return words, fd_map
+
+
+def _parse_shell_opts_detail(toks: Sequence[str], idx: int) -> tuple[int, bool, bool, bool, bool, bool]:
+    base, j, n = _tok_basename(toks[idx]), idx + 1, len(toks)
+    saw_c = saw_s = noexec = non_exec = verbose = info_exit = False
+
+    def _apply_named(name: str, enabling: bool) -> None:
+        nonlocal noexec, verbose
+        norm = name.lower().replace("_", "")
+        if base == "zsh":
+            norm = norm.replace("-", "")
+            if norm == "exec": noexec = not enabling; return  # noqa: E701, E702
+            if norm == "noverbose": verbose = not enabling; return  # noqa: E701, E702
+        if norm == "noexec": noexec = enabling  # noqa: E701
+        elif norm == "verbose": verbose = enabling  # noqa: E701
+
+    while j < n and toks[j].startswith(("-", "+")):
+        opt = toks[j]
+        if opt in {"--", "-"}:
+            return j + 1, saw_c, saw_s, noexec or non_exec, verbose, info_exit
+        if opt.startswith("--"):
+            if base in {"bash", "zsh"} and opt in {"--version", "--help"}:
+                non_exec = info_exit = True
+            elif base == "bash" and opt in {"--dump-strings", "--dump-po-strings"}:
+                non_exec = True
+            elif base == "zsh" or (base == "bash" and opt in {"--noexec", "--verbose"}):
+                _apply_named(opt[2:], True)
+            j += 2 if (base == "bash" and opt in {"--rcfile", "--init-file"}) else 1
+            continue
+        enabling, arg_pos = opt.startswith("-"), j + 1
+        for k, c in enumerate(opt[1:]):
+            if enabling and c == "c": saw_c = True  # noqa: E701
+            elif enabling and c == "s": saw_s = True  # noqa: E701
+            elif c == "n": noexec = enabling  # noqa: E701
+            elif c == "v": verbose = enabling  # noqa: E701
+            elif enabling and c == "D" and base == "bash": non_exec = True  # noqa: E701
+            elif c == "o":
+                if base == "zsh" and (rest := opt[k + 2 :]):
+                    _apply_named(rest, enabling)
+                    break
+                if arg_pos < n:
+                    _apply_named(toks[arg_pos], enabling)
+                arg_pos += 1
+            elif c == "O" and base == "bash":
+                arg_pos += 1
+        j = arg_pos
+    return j, saw_c, saw_s, noexec or non_exec, verbose, info_exit
+
+
+def _parse_shell_opts(toks: Sequence[str], idx: int) -> tuple[int, bool, bool, bool]:
+    j, saw_c, saw_s, noexec, _, _ = _parse_shell_opts_detail(toks, idx)
+    return j, saw_c, saw_s, noexec
+
+
+def _skip_shell_prefixes(seg: Sequence[str], *, check_standalone: bool = False) -> tuple[int, bool]:
+    idx, n = 0, len(seg)
+    while idx < n:
+        tok = seg[idx]
+        if tok in _SHELL_LEAD_KEYWORDS: idx += 1; continue  # noqa: E701, E702
+        if tok == "export": return (n, any(bool(_STANDALONE_ASSIGN_RE.match(t)) for t in seg[idx + 1 :])) if check_standalone else (idx, False)  # noqa: E701
+        if _SHELL_ASSIGN_RE.match(tok):
+            if check_standalone and _STANDALONE_ASSIGN_RE.match(tok): return idx, True  # noqa: E701
+            idx += 1; continue  # noqa: E702
+        base = _tok_basename(tok)
+        if base == "env":
+            idx += 1
+            while idx < n and seg[idx].startswith("-"):
+                opt = seg[idx]; idx += 2 if opt in {"-u", "-C"} else 1  # noqa: E702
+                if opt == "--": break  # noqa: E701
+            continue
+        if base in {"timeout", "gtimeout"}:
+            idx += 1
+            while idx < n and seg[idx].startswith("-"):
+                opt = seg[idx]; idx += 2 if opt in {"-k", "-s", "--kill-after", "--signal"} else 1  # noqa: E702
+                if opt == "--": break  # noqa: E701
+            idx += 1; continue  # noqa: E702
+        if base in {"uv", "poetry"} and idx + 1 < n and seg[idx + 1] == "run":
+            idx += 2
+            while idx < n and seg[idx].startswith("-"):
+                opt = seg[idx]; idx += 2 if opt in {"--project", "--directory", "--with", "--python", "--spec", "-p"} else 1  # noqa: E702
+                if opt == "--": break  # noqa: E701
+            continue
+        break
+    return idx, False
+
+
+def _shell_input_fd(toks: Sequence[str]) -> int | None:
+    idx, _ = _skip_shell_prefixes(toks)
+    if idx >= len(toks) or _tok_basename(toks[idx]) not in {"sh", "bash", "zsh", "dash"}:
+        return None
+    j, saw_c, saw_s, noexec = _parse_shell_opts(toks, idx)
+    if saw_c or noexec:
+        return None
+    if saw_s or j >= len(toks):
+        return 0
+    return _fd_path_num(toks[j])
+
+
+def _pipe_propagated_sources(words: Sequence[str], fd_map: Mapping[int, tuple[str, Any]]) -> list[tuple[str, Any]]:
+    idx, _ = _skip_shell_prefixes(words)
+    stdout_to_pipe = fd_map.get(1) == ("stdout", None)
+    stderr_to_pipe = fd_map.get(2) == ("stdout", None)
+    if idx < len(words):
+        base = _tok_basename(words[idx])
+        if base in {"sh", "bash", "zsh", "dash"}:
+            j, saw_c, saw_s, noexec, verbose, info_exit = _parse_shell_opts_detail(words, idx)
+            if noexec:
+                if verbose and not info_exit and not saw_c and stderr_to_pipe:
+                    in_fd = 0 if (saw_s or j >= len(words)) else _fd_path_num(words[j])
+                    return [src] if (in_fd is not None and (src := fd_map.get(in_fd)) is not None) else []
+                return []
+            return [fd_map[0]] if stdout_to_pipe else []
+        if base == "tee":
+            writes_pipe = stdout_to_pipe
+            end_opts = False
+            for w in words[idx + 1 :]:
+                if not end_opts and w == "--":
+                    end_opts = True
+                elif not end_opts and w.startswith("-") and w != "-":
+                    if w in {"--help", "--version"}:
+                        return []
+                elif (fd := _fd_path_num(w)) is not None and fd_map.get(fd) == ("stdout", None):
+                    writes_pipe = True
+            return [fd_map[0]] if writes_pipe else []
+        if base == "cat":
+            if not stdout_to_pipe:
+                return []
+            args: list[str] = []
+            end_opts = False
+            for w in words[idx + 1 :]:
+                if not end_opts and w == "--":
+                    end_opts = True
+                elif not end_opts and w.startswith("-") and w != "-":
+                    continue
+                else:
+                    args.append(w)
+            if args:
+                return [src for a in args if (fd := (0 if a == "-" else _fd_path_num(a))) is not None and (src := fd_map.get(fd)) is not None]
+    return [fd_map[0]] if stdout_to_pipe else []
+
+
+def _mask_gha_exprs(text: str) -> str:
+    if "${{" not in text: return text  # noqa: E701
+    out, i, n = [], 0, len(text)
+    while i < n:
+        if (pos := text.find("${{", i)) < 0: out.append(text[i:]); break  # noqa: E701, E702
+        out.append(text[i:pos])
+        j, in_sq = pos + 3, False
+        while j < n:
+            if in_sq:
+                if text[j] == "'":
+                    if j + 1 < n and text[j + 1] == "'": j += 2; continue  # noqa: E701, E702
+                    in_sq = False
+            elif text[j] == "'": in_sq = True  # noqa: E701
+            elif text[j] == "}" and j + 1 < n and text[j + 1] == "}": out.append("__GHA_EXPR__"); i = j + 2; break  # noqa: E701, E702
+            j += 1
+        else: out.append(text[pos:]); break  # noqa: E701, E702
+    return "".join(out)
+
+
+def _extract_unquoted_heredoc_cmdsubs(line: str) -> list[str]:
+    if "$(" not in line and "`" not in line: return []  # noqa: E701
+    out, i, n = [], 0, len(line)
+    while i < n:
+        if line[i] == "\\": i += 2; continue  # noqa: E701, E702
+        if line[i] == "`":
+            j = i + 1
+            while j < n:
+                if line[j] == "\\": j += 2; continue  # noqa: E701, E702
+                if line[j] == "`": out.append(line[i + 1 : j]); i = j + 1; break  # noqa: E701, E702
+                j += 1
+            else: break  # noqa: E701
+            continue
+        if line[i] == "$" and i + 1 < n and line[i + 1] == "(":
+            if i + 2 < n and line[i + 2] == "(": i += 3; continue  # noqa: E701, E702
+            depth, in_sq, in_dq, esc, j = 1, False, False, False, i + 2
+            while j < n and depth > 0:
+                c = line[j]
+                if esc: esc = False  # noqa: E701
+                elif c == "\\" and not in_sq: esc = True  # noqa: E701
+                elif c == "'" and not in_dq: in_sq = not in_sq  # noqa: E701
+                elif c == '"' and not in_sq: in_dq = not in_dq  # noqa: E701
+                elif not in_sq and not in_dq: depth += 1 if c == "(" else (-1 if c == ")" else 0)  # noqa: E701
+                j += 1
+            if depth != 0: break  # noqa: E701
+            out.append(line[i + 2 : j - 1]); i = j; continue  # noqa: E702
+        i += 1
+    return out
