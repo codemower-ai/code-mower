@@ -18,7 +18,7 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib import error as url_error, parse as url_parse
 
-from code_mower import cli, doctor, doctor_fleet, fleet_gh_api, fleet_health_checks, fleet_thin_upgrade, worker, worker_service
+from code_mower import cli, doctor, doctor_fleet, fleet_gh_api, fleet_health_checks, fleet_legacy_scan, fleet_thin_upgrade, worker, worker_service
 from code_mower.package_manifest import PACKAGE_FILES
 from code_mower.doctor_checks.models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_WARN
 
@@ -1553,6 +1553,28 @@ class DoctorFleetTests(unittest.TestCase):
         self.assertEqual(fleet_gh_api._split_gh_include_output("HTTP/2.0 200 OK\r\nX-Test: ok\r\n\r\n{}")[0], 200)
         self.assertEqual(fleet_gh_api._header_get_ci({"Retry-After": "3"}, "retry-after"), "3")
         self.assertTrue(fleet_gh_api._is_retryable_gh_api_failure(503, "", ""))
+
+    def test_fleet_legacy_scan_reexports_and_manifest_contract(self) -> None:
+        for name in (
+            "_ANSIC_ESCAPES", "_ANSIC_ESC_RE", "_ARRAY_LHS_RE", "_DIRECT_AUDIT_MODULES",
+            "_DIRECT_AUDIT_SUBCOMMANDS", "_HOSTED_BRIDGE_ENV_KEYS", "_INLINE_STANDALONE_ASSIGN_RE",
+            "_LEGACY_AUDIT_SCRIPT_NAMES", "_LEGACY_MANAGED_WORKFLOW_NAMES", "_LEGACY_RUNNER_LABELS",
+            "_LEGACY_WORKFLOW_ENV_KEYS", "_LEGACY_WORKFLOW_ENV_PREFIXES", "_LEGACY_WORKFLOW_TITLES",
+            "_PYTHON_BIN_RE", "_REDIR_OPS", "_SHELL_ASSIGN_RE", "_SHELL_LEAD_KEYWORDS",
+            "_STANDALONE_ASSIGN_RE", "_STDIN_OVERRIDE_OPS", "_decode_ansic_body",
+            "_env_has_legacy_cm_key", "_fd_path_num", "_is_cm_uses", "_is_direct_audit_cli",
+            "_is_legacy_cm_workflow_name", "_label_seq_has_cm_runner", "_parse_fd_num",
+            "_runs_on_has_cm_label", "_scan_segment", "_step_is_hosted_bridge", "_tok_basename",
+        ):
+            self.assertIs(getattr(doctor_fleet, name), getattr(fleet_legacy_scan, name), name)
+        self.assertIn("src/code_mower/fleet_legacy_scan.py", {t for _, t, _ in PACKAGE_FILES})
+        self.assertTrue(fleet_legacy_scan._is_legacy_cm_workflow_name(".github/workflows/code-mower-gate.yaml"))
+        self.assertTrue(fleet_legacy_scan._is_cm_uses("codemower-ai/code-mower/.github/workflows/code-mower-gate.yml@v3.5.0"))
+        self.assertTrue(fleet_legacy_scan._env_has_legacy_cm_key({"CODE_MOWER_STANDALONE_REF": "v3.5.0"}))
+        self.assertTrue(fleet_legacy_scan._runs_on_has_cm_label({"labels": ["self-hosted", "code-mower-audit"]}))
+        self.assertTrue(fleet_legacy_scan._is_direct_audit_cli(["local-llm", "audit"]))
+        self.assertEqual(fleet_legacy_scan._scan_segment("sh $'\\x61' 2>&1"), [("sh", "word", 0), ("a", "word", 3), ("2", "fd", 11), (">&", "op", 12), ("1", "word", 14)])
+        self.assertEqual(fleet_legacy_scan._fd_path_num("/dev/fd/3"), 3)
 
     def test_default_gh_api_jittered_retry_and_non_retryable_fail_fast(self) -> None:
         ok_proc = subprocess.CompletedProcess(["gh"], 0, '{"ok": true}', "")
