@@ -74,7 +74,7 @@ class PrStewardCiCommentsTests(unittest.TestCase):
         srv = _StewardCommentServer()
         pol = policy_parity.RepoPolicy(steward_surface_ci_failures=True, pr_ops_config={"builder_identity": {"fix_round_mentions": {"cursor": "@cursor"}}})
         with GateStateStore(":memory:", clock=srv.clock) as store:
-            rec = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
+            rec = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store, trusted_audit_app_slugs=("code-mower-app",))
             srv.setup_pr(11, head_sha=SHA_A, checks=FAIL_A)
             rec.reconcile_pr(REPO, 11)
             rec.reconcile_pr(REPO, 11)
@@ -104,7 +104,7 @@ class PrStewardCiCommentsTests(unittest.TestCase):
         srv = _StewardCommentServer()
         pol = policy_parity.RepoPolicy(steward_surface_ci_failures=True, pr_ops_config={"builder_identity": {"fix_round_mentions": {"cursor": "@cursor"}}})
         with GateStateStore(":memory:", clock=srv.clock) as store:
-            rec = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
+            rec = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store, trusted_audit_app_slugs=("code-mower-app",))
             srv.setup_pr(19, head_sha=SHA_B)
             _run(rec, _snap(19, pol), srv.prs[(REPO, 19)])
             srv.setup_pr(23, head_sha=SHA_A, checks=FAIL_A)
@@ -160,7 +160,7 @@ class PrStewardCiCommentsTests(unittest.TestCase):
             self.assertEqual((store.get_steward_ci_comment_id(REPO, 26), srv.patched_comments[-1][0]), (newest_26, newest_26))
             cli_cfg, cfg_reads = _make_client(srv), []
             cli_cfg._allow_single_file_config_read = True
-            cli_cfg.get_default_branch_config_text = lambda *a, **k: (cfg_reads.append(k.get("repo_private")), "steward:\n  surface_ci_failures: true\n")[1]  # type: ignore[method-assign]
+            cli_cfg.get_default_branch_policy_text = lambda *a, **k: (cfg_reads.append(k.get("repo_private")), ("version: 2\nsteward:\n  surface_ci_failures: true\n", ".code-mower/policy.yml", SHA_A))[1]  # type: ignore[method-assign]
             rec_cfg = Reconciler(cli_cfg, clock=srv.clock, repo_policies={}, state_store=store)
             srv.prs[(REPO, 26)]["base"]["repo"]["private"] = False
             _run(rec_cfg, _snap(26, pol, check_runs=lint_fail, comments=tuple(srv.comments[(REPO, 26)])), srv.prs[(REPO, 26)])
@@ -194,7 +194,7 @@ class PrStewardCiCommentsTests(unittest.TestCase):
         srv = _StewardCommentServer()
         pol = policy_parity.RepoPolicy(steward_surface_ci_failures=True, pr_ops_config={"builder_identity": {"fix_round_mentions": {"cursor": "@cursor"}}})
         with GateStateStore(":memory:", clock=srv.clock) as store:
-            rec = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
+            rec = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store, trusted_audit_app_slugs=("code-mower-app",))
             # Missing, zero, bool, empty, truncated, duplicate-SHA, invalid-SHA, and head-mismatch commit histories must withhold @mentions.
             msg = "feat: x\n\nCODE_MOWER_BUILDER:cursor"
             bad_cases: tuple[tuple[int, Any, list[dict[str, Any]]], ...] = (

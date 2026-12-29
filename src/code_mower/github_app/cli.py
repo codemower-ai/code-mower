@@ -1732,7 +1732,7 @@ def _add_common_app_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--allow-checks-write", action="store_true", default=None,
                         help=f"Opt in to optional checks: write (env: {ENV_ALLOW_CHECKS_WRITE})")
     parser.add_argument("--allow-policy-auto-read", action="store_true", default=None,
-                        help=f"Opt in to bounded default-branch .code-mower/policy.yml / code-mower.yml auto-read (env: {ENV_ALLOW_POLICY_AUTO_READ})")
+                        help=f"Opt in to bounded default-branch .code-mower/policy.yml auto-read (env: {ENV_ALLOW_POLICY_AUTO_READ})")
     parser.add_argument("--allow-auto-merge", action="store_true", default=None,
                         help=f"Opt in to bounded Cloud Gate squash auto-merge on active_pr_ops (env: {ENV_ALLOW_AUTO_MERGE})")
     parser.add_argument(
@@ -1749,8 +1749,8 @@ def _add_common_app_args(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         default=None,
         help=(
-            "Opt in to optional actions: read for attesting legacy local-audit-publication.yml "
-            f"workflow comments via /actions/runs/{{run_id}} (env: {ENV_ACTIONS_READ})"
+            "Opt in to optional actions: read for verifying internal CI housekeeping "
+            f"workflow runs via /actions/runs/{{run_id}} (env: {ENV_ACTIONS_READ})"
         ),
     )
     parser.add_argument(
@@ -1758,10 +1758,9 @@ def _add_common_app_args(parser: argparse.ArgumentParser) -> None:
         action="append",
         default=None,
         help=(
-            "Dedicated external reviewer GitHub App slug(s) trusted for code-mower/audit/<lane> "
-            "check runs via app.slug (repeatable or comma-separated; github-actions forbidden; "
-            "commit statuses require --trusted-audit-creator; "
-            f"env: {ENV_TRUSTED_AUDIT_APP_SLUGS})"
+            "Dedicated external reviewer or Cloud Gate GitHub App slug(s) trusted for "
+            "code-mower/audit/<lane> check runs via app.slug (repeatable or comma-separated; "
+            f"github-actions forbidden; env: {ENV_TRUSTED_AUDIT_APP_SLUGS})"
         ),
     )
     parser.add_argument(
@@ -1769,8 +1768,8 @@ def _add_common_app_args(parser: argparse.ArgumentParser) -> None:
         action="append",
         default=None,
         help=(
-            "Dedicated external reviewer bot login(s) trusted for code-mower/audit/<lane> "
-            "commit statuses via creator.login (repeatable or comma-separated; "
+            "Dedicated external reviewer bot login(s) trusted as check-run creator metadata "
+            "(repeatable or comma-separated; "
             f"github-actions[bot] forbidden; env: {ENV_TRUSTED_AUDIT_CREATORS})"
         ),
     )

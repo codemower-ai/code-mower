@@ -6,7 +6,7 @@ from unittest import mock
 
 from code_mower.github_app import Reconciler, policy_parity
 from code_mower.github_app.state_store import GateStateStore
-from tests.test_github_app_policy_auto_read import BLOB_1, POLICY_V1, POLICY_V2_A, REPO, _AutoReadServer, _make_client
+from tests.test_github_app_policy_auto_read import BLOB_1, POLICY_V2_A, POLICY_V2_C, REPO, _AutoReadServer, _make_client
 
 POLICY_WITH_NEW_FIELDS = POLICY_V2_A + "effort: low\npublication:\n  include_structured_findings: true\n"
 
@@ -54,7 +54,7 @@ class PolicyProjectionCacheVersionTests(unittest.TestCase):
             pol = rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True)
             assert pol is not None and pol.policy_error is None
             self.assertEqual((pol.include_structured_findings, pol.effort, server.content_calls), (True, "low", []))
-            store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_V1), updated_by="operator", now=server.clock())
+            store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_V2_C), updated_by="operator", now=server.clock())
             rec_pin = Reconciler(cli, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=60.0)
             server.clock.sleep(120.0)
             pol_pin = rec_pin._resolve_repo_policy(REPO, default_branch="main", repo_private=True)

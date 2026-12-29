@@ -7,13 +7,14 @@ from code_mower.github_app import default_metadata_gate_evaluator, policy_parity
 from tests.test_github_app import SHA_A, SHA_B
 from tests.test_github_app_p0_reconciler_wiring import OpsServer, PR, REPO
 
-V2 = "version: 2\nbudgets:\n  max_pr_lines: 600\n"
-LIMIT = policy.parse_repo_policy_projection({"max_pr_lines": 600})
+V2 = "version: 2\npreset: team\nbudgets:\n  max_pr_lines: 600\n"
+LIMIT = policy.parse_repo_policy_text(V2)
 BLOCKED = ("pr_size_exceeded",)
 
 
 def active(repo_policy, lines=1769, files=1):
     server = OpsServer()
+    server.audit_check_runs.clear()
     server.pr.update(labels=[{"name": "builder:codex"}, {"name": "needs-claude-audit"}],
                      additions=lines - 100, deletions=100, changed_files=files)
     server.files[REPO, PR] = [{"filename": f"src/{i}.py"} for i in range(files)]
@@ -28,7 +29,9 @@ class PrSizeGuardrailTests(unittest.TestCase):
         for data in ({}, {"max_pr_lines": None, "max_pr_files": None}, {"max_pr_lines": 600, "max_pr_files": 15}):
             self.assertEqual(policy.parse_repo_policy_projection(data), policy.RepoPolicy(from_default_branch_config=True, **data))
         v1 = "version: 1\naudit:\n  max_pr_lines: 600\n"
-        for text, lines in (("version: 2\npreset: team\n", None), (v1, 600), (V2, 600), (v1 + "  max_pr_files: 15\n", 600)):
+        self.assertEqual(policy.parse_repo_policy_text(v1).policy_error, "repo_policy_invalid")
+        self.assertEqual(policy.parse_repo_policy_text(v1 + "  max_pr_files: 15\n").policy_error, "repo_policy_invalid")
+        for text, lines in (("version: 2\npreset: team\n", None), (V2, 600)):
             parsed = policy.parse_repo_policy_text(text)
             self.assertEqual((parsed.policy_error, parsed.max_pr_lines, parsed.max_pr_files), (None, lines, None))
             exported = json.loads(json.dumps(policy.export_repo_policy_projection(text)))
@@ -43,7 +46,8 @@ class PrSizeGuardrailTests(unittest.TestCase):
                 self.assertEqual(policy.parse_repo_policy_projection({key: bad}).policy_error, "repo_policy_invalid")
 
     def test_unset_and_within_budget_dispatch_then_pass(self):
-        for cfg, lines, files in ((policy.RepoPolicy(), 1769, 40), (LIMIT, 400, 1),
+        unset_pol = policy.parse_repo_policy_text("version: 2\npreset: team\n")
+        for cfg, lines, files in ((unset_pol, 1769, 40), (LIMIT, 400, 1),
                                   (policy.parse_repo_policy_text(V2), 400, 1), (LIMIT, 600, 1)):
             server, rec = active(cfg, lines, files)
             self.assertEqual(rec.reconcile_pr(REPO, PR).verdict.reasons, ("audit_pending",))
@@ -110,6 +114,7 @@ class PrSizeGuardrailTests(unittest.TestCase):
         for name, actor, allowed in (("gate:override", "mallory", False), ("gate:override", "owner", False),
                                      ("owner:override", "owner", True)):
             server = OpsServer()
+            server.audit_check_runs.clear()
             server.pr.update(labels=[{"name": "builder:codex"}, {"name": "needs-claude-audit"}],
                              additions=1669, deletions=100, changed_files=1)
             server.files[REPO, PR] = [{"filename": "src/0.py"}]

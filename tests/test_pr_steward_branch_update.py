@@ -77,7 +77,7 @@ class PrStewardBranchUpdateTests(unittest.TestCase):
         pol = policy_parity.RepoPolicy(steward_auto_update_branch=True, owner_logins=("owner",))
         with GateStateStore(":memory:", clock=srv.clock) as store:
             def _mk_rec(*, cli: GitHubAppClient | None = None, policies: dict[str, policy_parity.RepoPolicy] | None = None, st: GateStateStore | None = store) -> Reconciler:
-                return Reconciler(cli or _make_client(srv), clock=srv.clock, repo_policies={REPO: pol} if policies is None else policies, state_store=st)
+                return Reconciler(cli or _make_client(srv), clock=srv.clock, repo_policies={REPO: pol} if policies is None else policies, state_store=st, trusted_audit_app_slugs=("code-mower-app",))
             _conf = lambda pr_num: {**json.loads(json.dumps(srv.prs[(REPO, pr_num)])), "comments": 0}  # noqa: E731
             rec, ops_called, merge_called = _mk_rec(), [], []
             orig_ops, orig_merge = rec._reconcile_active_pr_ops, rec._maybe_auto_merge_pr
@@ -147,7 +147,7 @@ class PrStewardBranchUpdateTests(unittest.TestCase):
             srv.setup_pr(38, mergeable_state="clean", private=False)
             cli_cfg, cfg_reads = _make_client(srv), []
             cli_cfg._allow_single_file_config_read = True
-            cli_cfg.get_default_branch_config_text = lambda *a, **k: (cfg_reads.append(a), (_ for _ in ()).throw(GitHubAppAuthError("transient")))[1]  # type: ignore[method-assign]
+            cli_cfg.get_default_branch_policy_text = lambda *a, **k: (cfg_reads.append(a), (_ for _ in ()).throw(GitHubAppAuthError("transient")))[1]  # type: ignore[method-assign]
             rec_cfg, pr38_conf = _mk_rec(cli=cli_cfg, policies={}), _conf(38)
             self.assertEqual((_run_upd(rec_cfg, _snap(38, pol), pr38_conf), cfg_reads), (("skipped", None), []))
             srv.prs[(REPO, 38)]["mergeable_state"] = pr38_conf["mergeable_state"] = "behind"
@@ -210,7 +210,7 @@ class PrStewardBranchUpdateTests(unittest.TestCase):
         srv = _StewardBranchServer()
         pol = policy_parity.RepoPolicy(steward_auto_update_branch=True, owner_logins=("owner",))
         with GateStateStore(":memory:", clock=srv.clock) as store:
-            rec = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store)
+            rec = Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, state_store=store, trusted_audit_app_slugs=("code-mower-app",))
             _conf = lambda pr_num: {**json.loads(json.dumps(srv.prs[(REPO, pr_num)])), "comments": 0}  # noqa: E731
             # Eligible PR with unknown mergeability returns retry (never settles as success) and updates once GitHub resolves behind.
             for pr_n, mergeable, state in ((60, None, "unknown"), (61, None, None), (62, None, "behind"), (63, True, "unknown")):

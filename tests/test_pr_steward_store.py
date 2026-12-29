@@ -82,17 +82,17 @@ class PrStewardStoreAndClientTests(unittest.TestCase):
 
     def test_client_non_halting_single_file_config_read_and_comment_hooks(self) -> None:
         srv = FakeGitHubServer(profile_name="active_pr_ops")
-        encoded = base64.b64encode(b"steward:\n  surface_ci_failures: true\n").decode("ascii")
+        encoded = base64.b64encode(b"version: 2\nsteward:\n  surface_ci_failures: true\n").decode("ascii")
         calls: list[tuple[str, str]] = []
         fail_401 = [True]
 
         def _transport(method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float) -> RawHttpResponse:
             path = url.split("https://api.github.com", 1)[1].partition("?")[0]
             calls.append((method, path))
-            if path.endswith("/contents/code-mower.yml"):
+            if path.endswith("/contents/.code-mower/policy.yml"):
                 if fail_401[0]:
                     return _json_response(401, {"message": "Bad credentials"})
-                return _json_response(200, {"type": "file", "path": "code-mower.yml", "encoding": "base64", "content": encoded})
+                return _json_response(200, {"type": "file", "path": ".code-mower/policy.yml", "encoding": "base64", "content": encoded})
             if path.endswith("/issues/comments/404"):
                 return _json_response(404, {"message": "Not Found"})
             if method == "GET" and path.endswith("/issues/comments/201"):
@@ -107,10 +107,12 @@ class PrStewardStoreAndClientTests(unittest.TestCase):
         calls.clear()
         # 401 with halt_on_unauthorized=False, allow_retry=False raises GitHubAPIError without retrying or halting!
         with self.assertRaises(GitHubAPIError) as ctx:
-            cli.get_default_branch_config_text(REPO, "main", repo_private=False, halt_on_unauthorized=False, allow_retry=False)
+            cli.get_default_branch_policy_text(REPO, "main", repo_private=False, halt_on_unauthorized=False, allow_retry=False)
         self.assertEqual((ctx.exception.status, provider.is_halted_for(repo=REPO), len(calls)), (401, False, 1))
         fail_401[0] = False
-        self.assertIn("surface_ci_failures", cli.get_default_branch_config_text(REPO, "main", repo_private=False, halt_on_unauthorized=False, allow_retry=False))
+        fetched = cli.get_default_branch_policy_text(REPO, "main", repo_private=False, halt_on_unauthorized=False, allow_retry=False)
+        self.assertIsNotNone(fetched)
+        self.assertIn("surface_ci_failures", fetched[0])
         # get_issue_comment returns None on 404; before_patch=False is invoked and raises PermissionProfileError before PATCH!
         self.assertIsNone(cli.get_issue_comment(REPO, 404, halt_on_unauthorized=False, allow_retry=False))
         hook_called: list[bool] = []

@@ -19,7 +19,6 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
-from code_mower import audit_publication
 from code_mower.github_app import (
     GitHubAppClient,
     GitHubAppConfig,
@@ -169,46 +168,6 @@ def _make_config(
     )
 
 
-def _make_publication_run(
-    value: dict[str, Any],
-    *,
-    run_id: int,
-    comment_id: int,
-    workflow_head_sha: str,
-    repo: str = "acme/widget",
-    repo_id: int = 101,
-    default_branch: str = "main",
-    status: str = "completed",
-    conclusion: str | None = "success",
-    job_status: str = "completed",
-    job_conclusion: str | None = "success",
-) -> dict[str, Any]:
-    """Build a realistic GitHub Actions workflow run + publication_jobs dict."""
-
-    return {
-        "id": run_id,
-        "path": audit_publication.WORKFLOW,
-        "name": audit_publication.WORKFLOW_NAME,
-        "event": "repository_dispatch",
-        "run_attempt": 1,
-        "status": status,
-        "conclusion": conclusion,
-        "head_branch": default_branch,
-        "head_sha": workflow_head_sha,
-        "repository": {"id": repo_id, "full_name": repo},
-        "head_repository": {"id": repo_id},
-        "publication_jobs": [
-            {
-                "id": run_id + 300,
-                "run_id": run_id,
-                "name": audit_publication.receipt_name(value, comment_id),
-                "status": job_status,
-                "conclusion": job_conclusion,
-            }
-        ],
-    }
-
-
 class FakeClock:
     def __init__(self, initial: float = 1_770_000_000.0) -> None:
         self.now = initial
@@ -241,13 +200,13 @@ class FakeGitHubServer:
         self.clock = FakeClock(1_770_000_000.0)
         self.prs: dict[tuple[str, int], dict[str, Any]] = {}
         self.check_runs: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        self.audit_check_runs: dict[tuple[str, str], list[dict[str, Any]]] = {}
         self.statuses: dict[tuple[str, str], list[dict[str, Any]]] = {}
         self.files: dict[tuple[str, int], list[dict[str, Any]]] = {}
         self.comments: dict[tuple[str, int], list[dict[str, Any]]] = {}
         self.reviews: dict[tuple[str, int], list[dict[str, Any]]] = {}
         self.timelines: dict[tuple[str, int], list[dict[str, Any]]] = {}
         self.workflow_runs: dict[tuple[str, int], dict[str, Any]] = {}
-        self.workflow_run_jobs: dict[tuple[str, int], list[dict[str, Any]]] = {}
         self.pr_error_status: dict[tuple[str, int], int] = {}
         self.repo_list_error_status: dict[str, int] = {}
         self.repo_etags: dict[str, str] = {}
@@ -295,24 +254,6 @@ class FakeGitHubServer:
     def set_checks(self, repo: str, head_sha: str, runs: list[dict[str, Any]]) -> None:
         self.check_runs[(repo.lower(), head_sha.lower())] = runs
 
-    def add_audit_status(
-        self,
-        repo: str,
-        head_sha: str,
-        *,
-        lane: str,
-        state: str = "success",
-        creator: str | None = "github-actions[bot]",
-    ) -> None:
-        entry: dict[str, Any] = {
-            "context": f"code-mower/audit/{lane}",
-            "state": state,
-            "description": f"{lane} exact-HEAD audit {state}",
-        }
-        if creator is not None:
-            entry["creator"] = {"login": creator}
-        self.statuses.setdefault((repo.lower(), head_sha.lower()), []).insert(0, entry)
-
     def add_attested_audit(
         self,
         repo: str,
@@ -321,11 +262,14 @@ class FakeGitHubServer:
         lane: str,
         verdict: str = "PASS",
         pr_numbers: tuple[int, ...] | None = None,
+        app_slug: str = "code-mower-app",
     ) -> None:
-        """Attach canonical default-branch-attested CODE_MOWER_AUDIT_PUBLICATION comments."""
+        """Attach trusted exact-HEAD ``code-mower/audit/<lane>`` check runs."""
 
         slug = repo.lower()
         target_sha = head_sha.lower()
+        verdict_upper = str(verdict or "PASS").strip().upper()
+        conclusion = "success" if verdict_upper == "PASS" else "failure"
         if pr_numbers is None:
             targets = [
                 num
@@ -334,87 +278,44 @@ class FakeGitHubServer:
             ]
         else:
             targets = list(pr_numbers)
+        bucket = self.audit_check_runs.setdefault((slug, target_sha), [])
+        if not targets:
+            self._next_pub_id += 1
+            cid = self._next_pub_id
+            bucket.append(
+                {
+                    "id": cid,
+                    "name": f"code-mower/audit/{lane}",
+                    "head_sha": target_sha,
+                    "status": "completed",
+                    "conclusion": conclusion,
+                    "started_at": "2026-12-07T00:00:10Z",
+                    "completed_at": "2026-12-07T00:00:11Z",
+                    "app": {"slug": app_slug},
+                }
+            )
+            return
         for pr_num in targets:
             self._next_pub_id += 1
             cid = self._next_pub_id
-            self.add_audit_publication_comment(
-                slug,
-                pr_num,
-                lane=lane,
-                head_sha=target_sha,
-                verdict=verdict,
-                comment_id=cid,
-                run_id=90_000 + cid,
-                attested=True,
-            )
-
-    def add_audit_publication_comment(
-        self,
-        repo: str,
-        pr_number: int,
-        *,
-        lane: str,
-        head_sha: str,
-        verdict: str = "PASS",
-        author: str = "github-actions[bot]",
-        created_at: int = 1_770_000_010,
-        comment_id: int = 1,
-        repo_id: int = 101,
-        run_id: int = 9001,
-        workflow_head_sha: str | None = None,
-        attested: bool = True,
-        receipt_status: str = "completed",
-        receipt_conclusion: str = "success",
-        findings: list[dict[str, Any]] | None = None,
-    ) -> dict[str, Any]:
-        slug = repo.lower()
-        wf_sha = (workflow_head_sha or ("d" * 40)).lower()
-        value: dict[str, Any] = {
-            "schema": audit_publication.SCHEMA,
-            "repository_id": repo_id,
-            "pr_number": pr_number,
-            "head_sha_start": head_sha.lower(),
-            "head_sha_end": head_sha.lower(),
-            "lane": lane,
-            "verdict": verdict,
-            "created_at": created_at,
-            "source_run_id": run_id + 100,
-            "source_run_attempt": 1,
-            "source_job_id": run_id + 200,
-        }
-        if findings is not None:
-            value["findings"] = findings
-        body = audit_publication.render(value, {"id": run_id, "head_sha": wf_sha}, comment_id)
-        comment = {
-            "id": comment_id,
-            "user": {"login": author},
-            "body": body,
-        }
-        self.comments.setdefault((slug, pr_number), []).append(comment)
-        if attested:
-            self.workflow_runs[(slug, run_id)] = {
-                "id": run_id,
-                "path": audit_publication.WORKFLOW,
-                "name": audit_publication.WORKFLOW_NAME,
-                "event": "repository_dispatch",
-                "run_attempt": 1,
-                "status": receipt_status,
-                "conclusion": receipt_conclusion,
-                "head_branch": "main",
-                "head_sha": wf_sha,
-                "repository": {"id": repo_id, "full_name": slug},
-                "head_repository": {"id": repo_id},
-            }
-            self.workflow_run_jobs[(slug, run_id)] = [
+            verdict_word = "pass" if verdict_upper == "PASS" else "blocked"
+            title = f"PR #{pr_num} {lane} audit - {verdict_word}"
+            bucket.append(
                 {
-                    "id": run_id + 300,
-                    "run_id": run_id,
-                    "name": audit_publication.receipt_name(value, comment_id),
-                    "status": receipt_status,
-                    "conclusion": receipt_conclusion,
+                    "id": cid,
+                    "name": f"code-mower/audit/{lane}",
+                    "head_sha": target_sha,
+                    "status": "completed",
+                    "conclusion": conclusion,
+                    "started_at": "2026-12-07T00:00:10Z",
+                    "completed_at": "2026-12-07T00:00:11Z",
+                    "app": {"slug": app_slug},
+                    "output": {
+                        "title": title,
+                        "summary": f"{title}. Digest: {'0' * 64}",
+                    },
                 }
-            ]
-        return value
+            )
 
     def auth_transport(
         self,
@@ -512,7 +413,15 @@ class FakeGitHubServer:
 
         if method == "GET" and len(tail) == 3 and tail[0] == "commits" and tail[2] == "check-runs":
             sha = tail[1].lower()
-            return _json_response(200, {"check_runs": self.check_runs.get((slug, sha), [])})
+            params = parse_qs(_query)
+            runs = [
+                *self.check_runs.get((slug, sha), []),
+                *self.audit_check_runs.get((slug, sha), []),
+            ]
+            check_name = params.get("check_name", [None])[0]
+            if check_name:
+                runs = [r for r in runs if str(r.get("name") or "") == check_name]
+            return _json_response(200, {"check_runs": runs})
 
         if method == "GET" and len(tail) == 3 and tail[0] == "commits" and tail[2] == "statuses":
             sha = tail[1].lower()
@@ -559,22 +468,6 @@ class FakeGitHubServer:
                 return _json_response(404, {"message": "Not Found"})
             return _json_response(200, run_obj)
 
-        if (
-            method == "GET"
-            and len(tail) == 4
-            and tail[0] == "actions"
-            and tail[1] == "runs"
-            and tail[3] == "jobs"
-        ):
-            run_id = int(tail[2])
-            if (
-                (slug, run_id) not in self.workflow_runs
-                and (slug, run_id) not in self.workflow_run_jobs
-            ):
-                return _json_response(404, {"message": "Not Found"})
-            jobs_list = list(self.workflow_run_jobs.get((slug, run_id), []))
-            return _json_response(200, {"total_count": len(jobs_list), "jobs": jobs_list})
-
         if method == "POST" and len(tail) == 2 and tail[0] == "statuses":
             sha = tail[1].lower()
             payload = json.loads(body.decode("utf-8")) if body else {}
@@ -595,7 +488,7 @@ class ReconciliationTestCase(unittest.TestCase):
         repos: tuple[str, ...] = ("acme/widget",),
         checkpoint: ReconciliationCheckpoint | None = None,
         allow_actions_read: bool | None = None,
-        trusted_audit_app_slugs: tuple[str, ...] = (),
+        trusted_audit_app_slugs: tuple[str, ...] = ("code-mower-app",),
         trusted_audit_creators: tuple[str, ...] = (),
         owner_logins: tuple[str, ...] = (),
     ) -> Reconciler:

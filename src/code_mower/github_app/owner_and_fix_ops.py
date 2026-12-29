@@ -3,11 +3,10 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import KW_ONLY, asdict, dataclass
 from typing import Any
-from .. import adapters, audit_labeler_lib as lib, config as cm_config, pr_ops, vendor_families
+from .. import adapters, config as cm_config, pr_ops, vendor_families
 from .auth import normalize_repo_slug
 
 type Data = Mapping[str, Any]
-DEFAULT_TRUSTED_COMMENT_AUTHORS: tuple[str, ...] = ("github-actions[bot]",)
 
 @dataclass(frozen=True)
 class _CommentPlan:
@@ -65,7 +64,7 @@ def _mapping(cfg: Data, key: str) -> Data:
 
 def plan_owner_notification(*, repo: str, number: int, label: str, actor: str = "", kind: str = "pull request",
                             head_sha: str = "", cfg: Data | None = None, owner_login: str = "", current_assignees: Iterable[str] = (),
-                            existing_comments: Iterable[Data | str] = (), trusted_comment_authors: Iterable[str] = DEFAULT_TRUSTED_COMMENT_AUTHORS) -> OwnerNotifyPlan:
+                            existing_comments: Iterable[Data | str] = (), trusted_comment_authors: Iterable[str] = ()) -> OwnerNotifyPlan:
     repo, scope = normalize_repo_slug(repo), _scope(number, head_sha, optional=True)
     if kind not in ("issue", "pull request"):
         raise ValueError("invalid kind")
@@ -95,7 +94,7 @@ def plan_owner_notification(*, repo: str, number: int, label: str, actor: str = 
 
 def plan_fix_round_dispatch(*, repo: str, pr_number: int, event_label: str, head_sha: str, cfg: Data, current_labels: Iterable[str] = (),
                             builder_lane: str = "", existing_comments: Iterable[Data | str] = (), is_fork: bool = False, head_repo: str = "",
-                            base_repo: str = "", lane_profile: str = "", trusted_comment_authors: Iterable[str] = DEFAULT_TRUSTED_COMMENT_AUTHORS) -> FixRoundDispatchPlan:
+                            base_repo: str = "", lane_profile: str = "", trusted_comment_authors: Iterable[str] = ()) -> FixRoundDispatchPlan:
     repo, sha = normalize_repo_slug(repo), _scope(pr_number, head_sha)
     if is_fork or any(slug and slug.strip().lower() != repo for slug in (head_repo, base_repo)):
         return FixRoundDispatchPlan("skipped", repo, pr_number, sha, reason="fork")
@@ -145,10 +144,9 @@ def _check_verdict(run: Data, lane: pr_ops.LaneSpec, adp: adapters.SaaSReviewerA
 
 def extract_trailer_and_saas_verdicts(*, cfg: Data, pr_number: int, head_sha: str, comments: Sequence[Data] = (),
                                      reviews: Sequence[Data] = (), check_runs: Sequence[Data] = (), review_comments_by_id: Mapping[int, Sequence[Data]] | None = None,
-                                     lane_profile: str = "", env: Mapping[str, str] | None = None, include_non_authority: bool = True,
-                                     attested_comment_ids: Iterable[int | str] = ()) -> dict[str, str]:
-    """Resolve the newest trusted signal per lane. The caller supplies Actions attestations."""
-    sha, attested = _scope(pr_number, head_sha), set(map(str, attested_comment_ids))
+                                     lane_profile: str = "", env: Mapping[str, str] | None = None, include_non_authority: bool = True) -> dict[str, str]:
+    """Resolve the newest trusted SaaS or direct non-Actions signal per lane."""
+    sha = _scope(pr_number, head_sha)
     lanes = pr_ops.extract_lane_specs(cfg, lane_profile=lane_profile, env=env, include_non_authority=include_non_authority, all_configured=not bool(lane_profile))
     active = [r for r in reviews if isinstance(r, Mapping) and str(r.get("state")).upper() not in pr_ops._IGNORED_REVIEW_STATES]
     entries, result = [], {}
@@ -166,14 +164,8 @@ def extract_trailer_and_saas_verdicts(*, cfg: Data, pr_number: int, head_sha: st
                 verdict = _check_verdict(item, lane, adp, pr_number, sha, active)
             else:
                 author, body = _author(item), str(item.get("body") or "")
-                if not author or author not in lane.trusted_authors:
+                if not author or author == "github-actions[bot]" or author not in lane.trusted_authors:
                     continue
-                if author == "github-actions[bot]":
-                    if kind != "comment" or rid <= 0 or str(rid) not in attested:
-                        continue
-                    if (marker := lib.parse_audit_run_marker(body)) or "code_mower_audit_run:" in body.lower():
-                        if not marker or marker.comment_id != str(rid) or not lib.audit_run_marker_body_digest_matches(body):
-                            continue
                 commit = str(item.get("commit_id") or "").lower() if kind == "review" else ""
                 direct = [state for state, label, value in (("done", lane.done, "PASS"), ("blocked", lane.blocked, "BLOCKED"))
                           if pr_ops._matches_direct_trusted_verdict(body=body, head_sha=sha, pr_number=pr_number, lane=lane, target_label=label, expected_verdict=value, review_commit_id=commit)]

@@ -107,7 +107,6 @@ class PullRequestSnapshot:
     check_runs: tuple[Mapping[str, Any], ...] = ()
     commit_statuses: tuple[Mapping[str, Any], ...] = ()
     comments: tuple[Mapping[str, Any], ...] = ()
-    publication_runs: Mapping[int, Mapping[str, Any]] = field(default_factory=dict)
     actions_read_enabled: bool = False
     owner_approved: bool = False
     invalid_gate_override_reason: str | None = None

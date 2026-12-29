@@ -189,7 +189,12 @@ class CliServerAndPackagingTests(unittest.TestCase):
         client = GitHubAppClient(
             provider, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep
         )
-        reconciler = Reconciler(client, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock)
+        reconciler = Reconciler(
+            client,
+            webhook_secret=WEBHOOK_HMAC_FIXTURE,
+            clock=server.clock,
+            trusted_audit_app_slugs=("code-mower-app",),
+        )
         http_server = github_app_cli.create_webhook_http_server(
             reconciler, host="127.0.0.1", port=0
         )
@@ -522,7 +527,12 @@ class CliServerAndPackagingTests(unittest.TestCase):
         client = GitHubAppClient(
             provider, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep
         )
-        reconciler = Reconciler(client, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock)
+        reconciler = Reconciler(
+            client,
+            webhook_secret=WEBHOOK_HMAC_FIXTURE,
+            clock=server.clock,
+            trusted_audit_app_slugs=("code-mower-app",),
+        )
         http_server = github_app_cli.create_webhook_http_server(
             reconciler, host="127.0.0.1", port=0
         )
@@ -723,7 +733,12 @@ class CliServerAndPackagingTests(unittest.TestCase):
         client = GitHubAppClient(
             provider, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep
         )
-        reconciler = Reconciler(client, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock)
+        reconciler = Reconciler(
+            client,
+            webhook_secret=WEBHOOK_HMAC_FIXTURE,
+            clock=server.clock,
+            trusted_audit_app_slugs=("code-mower-app",),
+        )
         http_server = github_app_cli.create_webhook_http_server(
             reconciler, host="127.0.0.1", port=0
         )
@@ -1058,7 +1073,12 @@ class CliServerAndPackagingTests(unittest.TestCase):
         client = GitHubAppClient(
             provider, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep
         )
-        reconciler = Reconciler(client, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock)
+        reconciler = Reconciler(
+            client,
+            webhook_secret=WEBHOOK_HMAC_FIXTURE,
+            clock=server.clock,
+            trusted_audit_app_slugs=("code-mower-app",),
+        )
         http_server = github_app_cli.create_webhook_http_server(
             reconciler, host="127.0.0.1", port=0
         )
@@ -2296,7 +2316,7 @@ class CliServerAndPackagingTests(unittest.TestCase):
         cfg = _make_config(profile_name="active", repos=("acme/widget",), allow_actions_read=True, app_slug="code-mower-app")
         prov = InstallationTokenProvider(cfg, transport=server.auth_transport, signer=_dummy_signer, clock=server.clock)
         cli = GitHubAppClient(prov, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep)
-        rec = Reconciler(cli, clock=server.clock, owner_logins=("repo-owner",))
+        rec = Reconciler(cli, clock=server.clock, owner_logins=("repo-owner",), trusted_audit_app_slugs=("code-mower-app",))
         # Housekeeping-named github-actions checks (verified or without Actions metadata) must NEVER
         # satisfy affirmative CI, while verified non-Code-Mower CI workflows preserve passing CI.
         self.assertEqual(rec.reconcile_pr("acme/widget", 880).verdict.reasons, ("ci_missing",))
@@ -2461,7 +2481,7 @@ class CliServerAndPackagingTests(unittest.TestCase):
 
         cfg = _make_config(profile_name="active", repos=("acme/widget",), allow_actions_read=True, app_slug="code-mower-app")
         prov = InstallationTokenProvider(cfg, transport=server.auth_transport, signer=_dummy_signer, clock=server.clock)
-        rec = Reconciler(GitHubAppClient(prov, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep), clock=server.clock)
+        rec = Reconciler(GitHubAppClient(prov, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep), clock=server.clock, trusted_audit_app_slugs=("code-mower-app",))
         res = rec.reconcile_pr("acme/widget", 881)
         self.assertEqual((res.verdict.state, res.verdict.reasons), ("success", ("gate_passed",)))
         self.assertEqual(len(rec._workflow_meta_cache), 5)
@@ -2493,7 +2513,7 @@ class CliServerAndPackagingTests(unittest.TestCase):
         server = FakeGitHubServer(profile_name="active", allow_actions_read=False)
         server.set_pr("acme/widget", 901, head_sha=SHA_A, labels=("builder:codex",))
         server.set_checks("acme/widget", SHA_A, [{"name": "ci/build", "status": "completed", "conclusion": "success"}])
-        server.add_audit_status("acme/widget", SHA_A, lane="claude", creator="trusted-auditor[bot]")
+        server.add_attested_audit("acme/widget", SHA_A, lane="claude")
 
         api_calls: list[str] = []
 
@@ -2517,6 +2537,7 @@ class CliServerAndPackagingTests(unittest.TestCase):
             cli,
             webhook_secret=WEBHOOK_HMAC_FIXTURE,
             clock=server.clock,
+            trusted_audit_app_slugs=("code-mower-app",),
             trusted_audit_creators=("trusted-auditor[bot]",),
         )
 

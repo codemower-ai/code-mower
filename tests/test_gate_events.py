@@ -110,7 +110,7 @@ class GateEventsTests(unittest.TestCase):
         with _MockGateEventsServer() as srv:
             em, gh = gate_events.GateEventEmitter(srv.url, GATE_HMAC_KEY), _AutoMergeServer()
             gh.setup_clean_pr(pr_num=7)
-            rec = Reconciler(_make_client(gh), webhook_secret=WEBHOOK_HMAC_KEY, repo_policies={REPO: replace(_policy(), policy_profile="solo")}, gate_event_emitter=em, clock=gh.clock)
+            rec = Reconciler(_make_client(gh), webhook_secret=WEBHOOK_HMAC_KEY, repo_policies={REPO: replace(_policy(), policy_profile="solo")}, trusted_audit_app_slugs=("code-mower-app",), gate_event_emitter=em, clock=gh.clock)
             self.assertEqual(rec.reconcile_pr(REPO, 7, source="poll").status, "published")
             gh.set_pr(REPO, 9, head_sha=SHA, state="open")
             for action, merged, did, ts_field, ts_val in (("opened", False, "d-open", "created_at", "2026-12-27T04:00:00Z"), ("reopened", False, "d-reopen", "updated_at", "2026-12-27T04:05:00Z"), ("closed", False, "d-close", "closed_at", "2026-12-27T04:10:00Z"), ("closed", True, "d-merge", "merged_at", "2026-12-27T04:15:00Z")):
@@ -349,7 +349,7 @@ class GateEventsTests(unittest.TestCase):
             gh.setup_clean_pr(pr_num=17)
             gh.prs[(REPO, 17)]["title"] = "feat:  add\tgate context"
             pol = replace(_policy(), policy_profile="solo", p2_round_limit=4)
-            rec = Reconciler(_make_client(gh), webhook_secret=WEBHOOK_HMAC_KEY, repo_policies={REPO: pol}, gate_event_emitter=em, clock=gh.clock)
+            rec = Reconciler(_make_client(gh), webhook_secret=WEBHOOK_HMAC_KEY, repo_policies={REPO: pol}, trusted_audit_app_slugs=("code-mower-app",), gate_event_emitter=em, clock=gh.clock)
             self.assertEqual(rec.reconcile_pr(REPO, 17, source="poll").status, "published")
             raw_wh = json.dumps({"action": "opened", "installation": {"id": 789012}, "repository": {"id": 101, "full_name": REPO}, "pull_request": {"number": 18, "title": "  fix:\nstatus  ", "labels": [{"name": "builder:claude"}], "created_at": "2026-12-29T20:50:00Z", "head": {"sha": SHA}}}).encode("utf-8")
             gh.set_pr(REPO, 18, head_sha=SHA, state="open")

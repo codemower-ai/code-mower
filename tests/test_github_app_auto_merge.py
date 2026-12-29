@@ -148,7 +148,7 @@ class CloudGateAutoMergeTests(unittest.TestCase):
 
     def test_reconciler_auto_merge_happy_path_alias_preservation_and_fail_closed_matrix(self) -> None:
         server = _AutoMergeServer(); server.setup_clean_pr(7)  # noqa: E702
-        rec = Reconciler(_make_client(server), clock=server.clock, repo_policies={REPO: _policy()}, owner_logins=("repo-owner",))
+        rec = Reconciler(_make_client(server), clock=server.clock, repo_policies={REPO: _policy()}, owner_logins=("repo-owner",), trusted_audit_app_slugs=("code-mower-app",))
         res = rec.reconcile_pr(REPO, 7)
         merge_path, merge_body = server.merge_calls[0]
         self.assertEqual((res.status, res.verdict.state if res.verdict else None, merge_path, merge_body["sha"], merge_body["merge_method"], merge_body["commit_title"], 7 in rec.checkpoint.open_prs_by_repo.get(REPO, ())), ("published", "success", f"/repos/{REPO}/pulls/7/merge", SHA_A, "squash", "Add widget (#7)", False))
@@ -156,7 +156,7 @@ class CloudGateAutoMergeTests(unittest.TestCase):
         self.assertEqual(sum(1 for r in server.token_requests if (r.get("permissions") or {}).get("contents") == "write"), 1)
         # Aliased builder label preserves exact original token (builder:grok-bot -> CODE_MOWER_BUILDER:grok-bot, NOT cursor!).
         srv_alias = _AutoMergeServer(); srv_alias.setup_clean_pr(8, labels=("builder:grok-bot", "code-mower:auto-merge"))  # noqa: E702
-        Reconciler(_make_client(srv_alias), clock=srv_alias.clock, repo_policies={REPO: _policy()}).reconcile_pr(REPO, 8)
+        Reconciler(_make_client(srv_alias), clock=srv_alias.clock, repo_policies={REPO: _policy()}, trusted_audit_app_slugs=("code-mower-app",)).reconcile_pr(REPO, 8)
         self.assertTrue(srv_alias.merge_calls[0][1]["commit_message"].endswith("\n\nCODE_MOWER_BUILDER:grok-bot"))
         cases: list[tuple[str, dict[str, Any], policy_parity.RepoPolicy, Any]] = [
             ("disabled", {}, _policy(enabled=False), None),
@@ -179,12 +179,12 @@ class CloudGateAutoMergeTests(unittest.TestCase):
         for name, pr_kw, pol, custom_eval in cases:
             with self.subTest(case=name):
                 srv = _AutoMergeServer(); srv.setup_clean_pr(9, **pr_kw)  # noqa: E702
-                Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, owner_logins=("repo-owner",), evaluator=custom_eval).reconcile_pr(REPO, 9)
+                Reconciler(_make_client(srv), clock=srv.clock, repo_policies={REPO: pol}, owner_logins=("repo-owner",), evaluator=custom_eval, trusted_audit_app_slugs=("code-mower-app",)).reconcile_pr(REPO, 9)
                 self.assertEqual((srv.merge_calls, sum(1 for r in srv.token_requests if (r.get("permissions") or {}).get("contents") == "write")), ([], 0), f"expected 0 merges & 0 write tokens for {name}")
         for status in (405, 409):
             with self.subTest(merge_status=status):
                 srv = _AutoMergeServer(); srv.merge_status = status; srv.setup_clean_pr(10); c = _make_client(srv)  # noqa: E702
-                out = Reconciler(c, clock=srv.clock, repo_policies={REPO: _policy()}).reconcile_pr(REPO, 10)
+                out = Reconciler(c, clock=srv.clock, repo_policies={REPO: _policy()}, trusted_audit_app_slugs=("code-mower-app",)).reconcile_pr(REPO, 10)
                 self.assertEqual((out.status, out.verdict.state if out.verdict else None, len(srv.merge_calls), c.token_provider.is_halted), ("published", "success", 1, False))
                 self.assertEqual([(ctx, st["state"]) for _r, _sha, st in srv.posted_statuses if (ctx := st["context"]) == GATE_STATUS_CONTEXT], [(GATE_STATUS_CONTEXT, "success")])
         for hook in (
@@ -194,7 +194,7 @@ class CloudGateAutoMergeTests(unittest.TestCase):
             lambda _srv, rec: rec._policy_generations.__setitem__(REPO, rec._policy_generations.get(REPO, 0) + 1),
         ):
             srv_r = _AutoMergeServer(); srv_r.setup_clean_pr(12)  # noqa: E702
-            rec_r = Reconciler(_make_client(srv_r), clock=srv_r.clock, repo_policies={REPO: _policy()}, owner_logins=("repo-owner",))
+            rec_r = Reconciler(_make_client(srv_r), clock=srv_r.clock, repo_policies={REPO: _policy()}, owner_logins=("repo-owner",), trusted_audit_app_slugs=("code-mower-app",))
             with mock.patch.object(rec_r, "_reconcile_active_pr_ops", side_effect=lambda *_a, _h=hook, _s=srv_r, _r=rec_r, **_kw: _h(_s, _r)):
                 rec_r.reconcile_pr(REPO, 12)
             self.assertEqual(srv_r.merge_calls, [])
@@ -212,7 +212,7 @@ class CloudGateAutoMergeTests(unittest.TestCase):
                 _ord.append("pr")
                 return _o(r, n, **kw)
             with mock.patch.object(c_d, "list_pull_reviews", side_effect=_rev), mock.patch.object(c_d, "get_pull_request", side_effect=_pr):
-                Reconciler(c_d, clock=srv_d.clock, repo_policies={REPO: _policy()}, owner_logins=("repo-owner",)).reconcile_pr(REPO, 13)
+                Reconciler(c_d, clock=srv_d.clock, repo_policies={REPO: _policy()}, owner_logins=("repo-owner",), trusted_audit_app_slugs=("code-mower-app",)).reconcile_pr(REPO, 13)
             self.assertEqual((srv_d.merge_calls, order[-2:]), ([], ["reviews", "pr"]))
 
 

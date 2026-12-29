@@ -68,10 +68,11 @@ class AntigravityPublicationWiringTests(unittest.TestCase):
                 with self.assertRaises(pub.Refused):
                     pub.prepare_review({"action": pub.CLOUD_REVIEW_EVENT, "repository": {"id": 101}, "client_payload": {"pr_number": 42, "head_sha": HEAD_SHA, "lane": "antigravity_cli"}}, {"GITHUB_EVENT_NAME": "repository_dispatch", "GITHUB_REF": "refs/heads/main", "GITHUB_WORKFLOW_REF": f"owner/repo/{pub.CLOUD_AUDIT_WORKFLOW}@refs/heads/main", "GITHUB_RUN_ATTEMPT": "1"}, io_stub)
 
-                pub_run = io_stub.request("/actions/runs/9001")
-                pub_run["publication_jobs"] = [{"run_id": 9001, "run_attempt": 1, "status": "completed", "conclusion": "success", "name": pub.receipt_name(staged_val, posted["id"]), "steps": []}]
-                snap = reconciler.PullRequestSnapshot(repo="owner/repo", repo_id=101, default_branch="main", pr_number=42, head_sha=HEAD_SHA, author="octocat", state="open", draft=False, labels=(), head_ref="feat/t", base_ref="main", updated_at="2026-01-01T00:00:00Z", comments=(posted,), publication_runs={9001: pub_run})
-                self.assertEqual(reconciler.extract_exact_head_audit_verdicts(snap), {"antigravity": exp_gate})
+                snap_comment_only = reconciler.PullRequestSnapshot(repo="owner/repo", repo_id=101, default_branch="main", pr_number=42, head_sha=HEAD_SHA, author="octocat", state="open", draft=False, labels=(), head_ref="feat/t", base_ref="main", updated_at="2026-01-01T00:00:00Z", comments=(posted,))
+                self.assertEqual(reconciler.extract_exact_head_audit_verdicts(snap_comment_only), {})
+                check_run = {"id": 9001, "name": "code-mower/audit/antigravity_cli", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success" if verdict_val == "pass" else "failure", "started_at": "2026-01-01T00:00:00Z", "app": {"slug": "code-mower-app"}}
+                snap_cr = reconciler.PullRequestSnapshot(repo="owner/repo", repo_id=101, default_branch="main", pr_number=42, head_sha=HEAD_SHA, author="octocat", state="open", draft=False, labels=(), head_ref="feat/t", base_ref="main", updated_at="2026-01-01T00:00:00Z", check_runs=(check_run,))
+                self.assertEqual(reconciler.extract_exact_head_audit_verdicts(snap_cr, trusted_audit_app_slugs=("code-mower-app",)), {"antigravity": exp_gate})
 
     def test_cli_shadow_mode_stays_read_only_and_guards_fail_closed(self) -> None:
         payload = {"mode": ag_pr.DEFAULT_ANTIGRAVITY_MODE, "repo": "owner/repo", "pr_number": 7, "head_sha": HEAD_SHA, "head_sha_end": HEAD_SHA, "returncode": 0, "duration_seconds": 1.0, "diagnostics": {"diff_truncated": False}, "verdict": {"verdict": "pass", "summary": "ok", "findings": [], "parse_failed": False}}

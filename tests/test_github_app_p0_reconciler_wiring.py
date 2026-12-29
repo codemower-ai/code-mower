@@ -31,6 +31,7 @@ class OpsServer(FakeGitHubServer):
         client = GitHubAppClient(provider, transport=self.api_transport, clock=self.clock, sleep=self.clock.sleep)
         kwargs.setdefault("audit_dispatcher", IdempotentAuditDispatcher(self.sent.append))
         kwargs.setdefault("repo_policies", {REPO: policy.parse_repo_policy_projection({"pr_ops_config": self.cfg})})
+        kwargs.setdefault("trusted_audit_app_slugs", ("code-mower-app",))
         return Reconciler(client, clock=self.clock, webhook_secret=WEBHOOK_HMAC_FIXTURE, trusted_audit_creators=("peer[bot]",), **kwargs)
 
     def api_transport(self, method, url, headers, body, timeout):
@@ -58,7 +59,7 @@ class WiringTests(unittest.TestCase):
     def test_webhook_to_reconciliation_and_idempotent_writes(self):
         server, tasks = OpsServer(), []
         server.cfg["lanes"]["muse_cli"].pop("trigger_policy")
-        server.add_audit_status(REPO, SHA_A, lane="muse", creator="peer[bot]")
+        server.add_attested_audit(REPO, SHA_A, lane="muse", verdict="PASS")
         server.reviews[REPO, PR] = [{"user": {"login": "peer[bot]"}, "commit_id": SHA_A, "submitted_at": "2026-12-01T00:00:00Z",
                                     "body": "<!-- claude_audit_state: claude-audit-done -->"}]
         rec = server.reconciler(dispatcher=InlineTaskDispatcher(tasks.append))
@@ -95,23 +96,41 @@ class WiringTests(unittest.TestCase):
         rec.poll_once()
         self.assertEqual([task.lane for task in server.sent], ["gemini"])
 
-    def test_label_fallback_isolates_sender_failure_and_retries_failed_claim(self):
+    def test_dispatch_isolates_sender_failure_and_retries_failed_claim(self):
         server = OpsServer()
-        server.pr["labels"] = [{"name": n} for n in ("builder:codex", "needs-codex-audit", "needs-claude-audit", "needs-gemini-audit", "needs-devin-audit")]
-        server.add_audit_status(REPO, SHA_A, lane="gemini", creator="peer[bot]")
-        server.set_pr(REPO, 8, head_sha=SHA_B, labels=("needs-claude-audit",))
+        server.audit_check_runs.clear()
+        server.pr["labels"] = [{"name": n} for n in ("builder:codex", "needs-codex-audit", "needs-claude-audit", "needs-gemini-audit")]
+        server.add_attested_audit(REPO, SHA_A, lane="gemini", verdict="PASS", pr_numbers=(PR,))
+        server.set_pr(REPO, 8, head_sha=SHA_B, labels=("builder:codex", "needs-claude-audit"))
+        server.prs[REPO, 8]["commits"] = 1
         server.prs[REPO, 8]["head"]["repo"] = server.pr["head"]["repo"]
-        send = Mock(spec_set=server.sent.append, side_effect=[RuntimeError("offline"), None, RuntimeError("offline"), None])
+        orig_transport = server.api_transport
+
+        def _transport_with_pr8(method, url, headers, body, timeout):
+            path = unquote(urlsplit(url).path).removeprefix(f"/repos/{REPO}/")
+            if method == "GET" and path == "pulls/8/commits":
+                return _json_response(200, [{"sha": SHA_B.upper(), "commit": {"message": "change\n\nCODE_MOWER_BUILDER:codex"}}])
+            if method in {"POST", "DELETE"} and path.startswith("issues/8/"):
+                return _json_response(200, [])
+            return orig_transport(method, url, headers, body, timeout)
+
+        server.api_transport = _transport_with_pr8  # type: ignore[method-assign]
+        send = Mock(spec_set=server.sent.append, side_effect=[RuntimeError("offline"), None, None, RuntimeError("offline"), None])
         dispatcher = IdempotentAuditDispatcher(send)
-        rec = server.reconciler(audit_dispatcher=dispatcher, repo_policies={})
+        rec = server.reconciler(audit_dispatcher=dispatcher)
         self.assertIs(rec.audit_dispatcher, dispatcher)
         self.assertRaises(TypeError, server.reconciler, audit_dispatcher=send)
         results = rec.poll_once().repositories[0].pr_results
         self.assertEqual([(r.pr_number, r.status, r.error) for r in results], [(PR, "error", "dispatch_failed"), (8, "published", None)])
-        self.assertRaisesRegex(TaskDispatchError, "audit dispatch failed for devin: RuntimeError", rec.reconcile_pr, REPO, PR)
+        self.assertRaisesRegex(TaskDispatchError, "audit dispatch failed for claude: RuntimeError", rec.reconcile_pr, REPO, PR)
         rec.reconcile_pr(REPO, PR)
         rec.reconcile_pr(REPO, PR)
-        self.assertEqual([call.args[0].lane for call in send.call_args_list], ["devin", "claude", "devin", "devin"])
+        self.assertEqual([call.args[0].lane for call in send.call_args_list], ["claude", "claude", "gemini", "claude", "claude"])
+        # Without policy lanes, no raw needs-*-audit fallback dispatch occurs.
+        no_pol_sent: list = []
+        rec_no_pol = server.reconciler(audit_dispatcher=IdempotentAuditDispatcher(no_pol_sent.append), repo_policies={})
+        rec_no_pol.reconcile_pr(REPO, PR)
+        self.assertEqual(no_pol_sent, [])
 
     def test_pr_ops_require_active_profile_mode_and_explicit_head_repo(self):
         for profile, modes in (("shadow", None), ("active", None), ("active_pr_ops", {REPO: "shadow"}), ("active_pr_ops", None)):
@@ -124,9 +143,8 @@ class WiringTests(unittest.TestCase):
 
     def test_policy_roundtrip_and_invalid_projections(self):
         for text in ("version: 1\nmerge_authority_excludes_author: false\n", "version: 1\nowner_surface: null\nauto_approve: null\n"):
-            legacy = policy.parse_repo_policy_text(text)
-            self.assertEqual((legacy.policy_error, legacy.pr_ops_config, legacy.owner_logins, legacy.auto_approve), (None, None, (), None))
-            self.assertEqual(legacy, policy.parse_repo_policy_projection(policy.export_repo_policy_projection(text)))
+            self.assertEqual(policy.parse_repo_policy_text(text).policy_error, "repo_policy_invalid")
+            self.assertRaises(ValueError, policy.export_repo_policy_projection, text)
         text = "version: 2\npreset: team\nauto_approve:\n  enabled: true\n  allowed_path_prefixes: [docs/]\n"
         parsed = policy.parse_repo_policy_text(text)
         self.assertTrue(parsed.auto_approve.enabled)
