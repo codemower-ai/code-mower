@@ -9,9 +9,10 @@ from urllib.parse import urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from code_mower import policy_spec
-from code_mower.github_app import GitHubAppClient, GitHubAppConfig, InstallationTokenProvider, PermissionProfileError, RawHttpResponse, Reconciler, RepositoryAllowlist, compute_webhook_signature, get_profile, policy_parity, worker_api
+from code_mower.github_app import GitHubAppClient, GitHubAppConfig, InstallationTokenProvider, PermissionProfileError, RawHttpResponse, Reconciler, RepositoryAllowlist, compute_webhook_signature, get_profile, policy_parity, pr_comments, worker_api
 from code_mower.github_app.audit_dispatch import AuditDispatchKey, AuditVerdictPayload
 from code_mower.github_app.state_store import GateStateStore
+from code_mower.package_manifest import PACKAGE_FILES
 
 REPO, SHA_A, SHA_B, SHA_C, DIGEST = "acme/widget", "a" * 40, "b" * 40, "c" * 40, "d" * 64
 BOT_LOGIN, WORKER_TOKEN = "code-mower-gate[bot]", "worker-comment-mirror-tok"
@@ -371,6 +372,23 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
             rec2.set_repo_policy(REPO, policy_parity.parse_repo_policy_text("version: 2\npreset: solo\ngate_publisher: github_actions\n"))
         t3.join(timeout=3.0)
         self.assertEqual((len(err_box), isinstance(err_box[0], worker_api._ShadowModeBlockedError), len(gh2.check_runs)), (1, True, runs_before))
+
+    def test_pr_comments_module_exports_and_worker_api_identity_parity(self) -> None:
+        exported = (
+            "BLOCKED_FINDINGS_MARKER_PREFIX", "MAX_BLOCKED_FINDINGS_COMMENT_CHARS", "_BLOCKED_FINDINGS_LANE_RE", "_COMMENT_SYNC_LATEST", "_COMMENT_SYNC_LOCKS", "_COMMENT_SYNC_LOCKS_GUARD", "_COMMENT_SYNC_SLOTS", "_DEFER_PR_COMMENT_SYNC",
+            "_FORBIDDEN_COMMENT_DIRECTIVE_RE", "_HTML_COMMENT_RE", "_LOGGER", "_MENTION_OR_CODE_RE", "_SHA40_RE", "_TRUNCATION_NOTE", "_alloc_comment_sync_seq", "_can_publish_verdict", "_find_bot_blocked_findings_comment",
+            "_flush_deferred_pr_comments", "_include_structured_findings_enabled", "_is_current_pr_head", "_is_superseded_comment_sync", "_keyed_lock", "_lane_comment_lock", "_neutralize_mentions", "_next_comment_sync_seq",
+            "_record_comment_sync_seq", "_resolve_app_bot_login", "_schedule_pr_comment_sync", "blocked_findings_comment_marker", "render_blocked_findings_pr_comment", "sync_blocked_findings_pr_comment",
+        )
+        for name in exported:
+            self.assertIs(getattr(worker_api, name), getattr(pr_comments, name), name)
+        self.assertIn("src/code_mower/github_app/pr_comments.py", {t for _, t, _ in PACKAGE_FILES})
+        self.assertEqual(pr_comments.blocked_findings_comment_marker("codex"), "<!-- CODE_MOWER_BLOCKED_FINDINGS:codex -->")
+        self.assertIsNotNone(pr_comments.render_blocked_findings_pr_comment(_verdict("pass", head_sha=SHA_A)))
+        orig_slots = pr_comments._COMMENT_SYNC_SLOTS
+        pr_comments._COMMENT_SYNC_SLOTS = threading.Semaphore(0)
+        try: self.assertFalse(pr_comments._schedule_pr_comment_sync(lambda *_a: True, _verdict("blocked", head_sha=SHA_A, findings=(FINDING_1,)), {}))  # noqa: E701
+        finally: pr_comments._COMMENT_SYNC_SLOTS = orig_slots  # noqa: E701
 
 
 if __name__ == "__main__":
