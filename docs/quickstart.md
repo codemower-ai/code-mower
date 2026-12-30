@@ -63,9 +63,11 @@ exec "$SHELL" -l
 ```
 
 For the reference multi-agent adoption loop, the agent hosting the session is
-the default orchestrator. Codex, Claude Code, and Grok Build (formerly Cursor;
-legacy `cursor*` identifiers remain permanently supported) are qualified session
-hosts; the default builder and peer-review pair remains Claude Code plus Codex.
+the default orchestrator. Codex, Claude Code, Grok Build (formerly Cursor;
+legacy `cursor*` identifiers remain permanently supported), and Antigravity
+(owner-directed) are qualified session hosts; the
+default builder and peer-review pair remains Claude Code plus Codex. Run
+`code-mower council` for zero-config multi-model design and roadmap reviews.
 Other providers are opt-in selections configured in `.code-mower/policy.yml`
 (`lanes`) or passed via `code-mower session start --with ...`, and retain their
 existing calibration and promotion requirements. See
@@ -148,60 +150,18 @@ The prompt smoke is the real readiness check. If `claude auth status` says
 logged in but the prompt returns an auth error, follow
 [Troubleshooting](troubleshooting.md#claude-code-reports-logged-in-but-audits-fail).
 
-## 4. Optional: Prepare Automation Tokens
+## 4. Optional: Legacy Automation Tokens (Skip For Pure Cloud Gate)
 
-Skip this section for the first manual audit. Easy Mode, adoption doctor, local
-audits, and manual merges work without automation tokens. Add these values only
-when you are ready to let generated workflows dispatch builders, post labels or
-comments, and rearm audit lanes:
+Pure Cloud Gate (`v4.0.0`, `.code-mower/policy.yml` + `code-mower worker`) uses
+short-lived GitHub App installation tokens and exact-HEAD Check Runs — it does
+**not** use `DISPATCH_TOKEN`, `DISPATCH_TOKEN_EXPIRES_AT`,
+`CLAUDE_AUDIT_BOT_AUTHORS`, `CODEX_BOT_AUTHORS`, or generated dispatch
+workflows. Skip this section for all zero-workflow repositories.
 
-- `DISPATCH_TOKEN`: a human-owned fine-grained PAT stored as a repository
-  Actions secret.
-- `DISPATCH_TOKEN_EXPIRES_AT`: a repository Actions variable with the PAT
-  expiry date in `YYYY-MM-DD` format, or `never` when the PAT has no
-  expiration date.
-
-Use a human account or explicitly delegated machine user. The default
-`DISPATCH_TOKEN` needs:
-
-- Contents: read
-- Issues: read/write
-- Pull requests: read/write
-
-Set the secret and expiry metadata:
-
-```bash
-gh secret set DISPATCH_TOKEN --repo OWNER/REPO
-gh variable set DISPATCH_TOKEN_EXPIRES_AT --repo OWNER/REPO --body YYYY-MM-DD
-# or, for a non-expiring PAT:
-gh variable set DISPATCH_TOKEN_EXPIRES_AT --repo OWNER/REPO --body never
-```
-
-In adoption mode, a missing or placeholder expiry variable is reported as an
-owner action warning so setup can continue. A missing `DISPATCH_TOKEN` secret
-still prevents generated dispatch workflows from posting human-authored labels,
-comments, or builder mentions.
-
-If `doctor --adoption` reports trusted-author variables as `not_confirmed`, it
-could not read the repository Actions variable through GitHub. Confirm `gh auth`
-has access to the target repo, then set `CLAUDE_AUDIT_BOT_AUTHORS` and
-`CODEX_BOT_AUTHORS` to the GitHub logins that may post trusted audit verdicts.
-
-Why this is required: comments, labels, and mentions posted by the built-in
-`GITHUB_TOKEN` are bot-authored. GitHub does not trigger downstream workflows
-from those events, and tools such as Grok Build (formerly Cursor) ignore
-bot-authored `@Build` / `@cursor` mentions. Code Mower uses the human-owned
-token for generated agent PR labels, fix-round comments, and audit rearming so
-the automation actually fires.
-
-Keep these per-lane names only as compatibility fallbacks when an existing
-install already uses separate credentials:
-
-- `CODEX_AUDIT_LABEL_TOKEN`
-- `CLAUDE_AUDIT_LABEL_TOKEN`
-
-The generated templates prefer `DISPATCH_TOKEN`, then fall back to per-lane
-tokens, then to `GITHUB_TOKEN` only where GitHub token inertness is acceptable.
+Only legacy pre-v4.0 repositories still retiring Actions-dispatched
+`code-mower.yml` workflows keep a human-owned `DISPATCH_TOKEN` secret (with
+`DISPATCH_TOKEN_EXPIRES_AT` set to `YYYY-MM-DD` or `never`) until they migrate
+following [Upgrade An Existing Repository](upgrade-existing-repo.md).
 
 ## Optional: Create Planning Context
 
@@ -305,14 +265,16 @@ code-mower next-steps --profile recommended --repo OWNER/REPO
 
 `code-mower init` is non-mutating by default. `--apply` writes `.code-mower/policy.yml`
 under `--output-dir` for review; it does not edit live workflows or trigger
-paid providers. Review the preset (`solo`, `team`, or `regulated`), lanes, and
-protected paths before copying `.code-mower/policy.yml` into the repository
-root and validating with `code-mower policy validate`.
-When `doctor --adoption --github` can read the repository, it verifies the
-trusted-author repository variables by name/status only and never prints their
-values.
-If this repository already has legacy `code-mower.yml` or generated workflows,
-use [Upgrade An Existing Repository](upgrade-existing-repo.md) to migrate cleanly
+paid providers. Review the preset (`solo` — `p2_round_limit: 2` when omitted /
+2-round single-lane convergence, `team`, or `regulated`), lanes, and protected
+paths before copying `.code-mower/policy.yml` into the repository root and
+validating with `code-mower policy validate`. Cloud Gate recognizes
+`builder:<vendor>`, `builder:human`, and verified `builder:external-bot`
+(`dependabot[bot]` / `renovate[bot]`) provenance automatically; owners post
+exact-HEAD waivers and overrides (`protected_path`, `pr_size`, `test_integrity`)
+with `code-mower decide`. If this repository already has legacy
+`code-mower.yml` or generated workflows, use
+[Upgrade An Existing Repository](upgrade-existing-repo.md) to migrate cleanly
 to `.code-mower/policy.yml`.
 
 For multi-repository rollouts, commit `.code-mower/policy.yml` in each target
@@ -590,7 +552,7 @@ To upload to Code Mower Cloud, create a team ingest token from:
 
 ```text
 https://codemower.com/login
-https://codemower.com/dashboard
+https://codemower.com/app/settings
 ```
 
 Then configure the token locally:

@@ -122,15 +122,15 @@ Confirm `v4.0.0` is published before using the `v4.0.0` pin below (see the
 [v4.0.0 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v4.0.0)
 for verified release artifacts after publication).
 
-The generated self-hosted audit job seals the verdict digest in an immutable
-Actions step before dispatch. The publisher requires that exact source
-run/job/attempt and PR head; a personal PAT alone cannot mint a reviewer verdict.
-The job dispatches with its short-lived workflow
-token (Contents write and Actions read), and the publisher posts with its own
-repository token (Issues write). No new long-lived bot credential is required.
-Existing `DISPATCH_TOKEN` uses elsewhere in the build loop remain separate.
-For saved-artifact publication, explicit direct compatibility and terminal-result
-verification, follow [Local Audit Runner](local-audit-runner.md#verified-workflow-publication).
+Paired `code-mower worker` daemons execute isolated cross-vendor CLI audits
+(`codex`, `claude`, `antigravity`), submit signed verdicts to the Hosted Cloud
+Gate, and publish exact-HEAD Check Runs via the Cloud Gate GitHub App
+(`active_pr_ops`) — requiring zero copied audit workflows or `DISPATCH_TOKEN`
+secrets. Use `code-mower council` for zero-config multi-model design/roadmap
+critiques and `code-mower decide --resolves <protected_path|pr_size|test_integrity>`
+for exact-HEAD owner governance decisions. (Legacy Actions-dispatched
+publication mechanics are retained only as historical reference in
+[Local Audit Runner](local-audit-runner.md#verified-workflow-publication).)
 
 ## Laptop Or Workstation
 
@@ -347,7 +347,9 @@ command documents another path.
 Multiple agents can use Code Mower safely as long as they keep write ownership
 clear:
 
-- Share the repository `.code-mower/policy.yml` (or legacy `code-mower.yml`) only through normal pull requests.
+- Share the repository `.code-mower/policy.yml` only through normal pull
+  requests (`v4.0.0` Cloud Gate reads `.code-mower/policy.yml` exclusively and
+  no longer parses legacy `code-mower.yml`).
 - Keep secrets and cloud token profiles under the user config directory,
   usually `~/.config/code-mower/tokens/`, never in the repository.
 - Prefer isolated tool installs for separate hosted agents or boxes.
@@ -495,14 +497,15 @@ explicitly. For private local debugging, `--include-local-paths` restores the
 legacy values and the legacy top-level key set for strict machine consumers;
 review that output locally and do not attach or upload it.
 
-In those observer/coordinator postures, missing local wrapper environment
-variables and missing `DISPATCH_TOKEN` setup are surfaced as owner setup or
-promotion tasks, not as proof the install is broken. Adoption text output
+In those legacy `doctor --adoption` observer/coordinator postures on pre-v4.0
+Actions-dispatched repositories, missing local wrapper environment variables
+and missing `DISPATCH_TOKEN` setup are surfaced as owner setup or promotion
+tasks, not as proof the install is broken. Pure Cloud Gate (`v4.0.0`)
+repositories using `.code-mower/policy.yml` and `code-mower worker` require
+neither `DISPATCH_TOKEN` nor copied wrapper workflows. Adoption text output
 prints the posture hint before provider-lane detail, so a default
 reviewer-gate warning on an observer host reads as a posture mismatch, not a
-broken install. Use the default
-reviewer-gate posture on the machine that will actually run local audit
-wrappers or unattended dispatch.
+broken install.
 
 Then follow [Try Code Mower In 10 Minutes](try-in-10-minutes.md) for the first
 audited PR or [Build Loop In 30 Minutes](build-loop-in-30-minutes.md) after the
