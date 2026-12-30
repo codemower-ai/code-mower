@@ -2,7 +2,7 @@
 
 This guide takes a cold adopter from an unprotected repository to an enforced
 `code-mower/gate` merge bar in under 15 minutes, without copying control-plane
-workflows into the repository. Verify the v3.7.0 tag and `code-mower==3.7.0` on
+workflows into the repository. Verify the v4.0.0 tag and `code-mower==4.0.0` on
 the selected index before following [Install And Bootstrap](install.md).
 For prepublication work, use the [contributor checkout](install.md#contributor-checkout).
 The direction behind these defaults is in
@@ -53,12 +53,12 @@ You must also connect independent reviewer publishers, or the gate has no
 verdicts to evaluate. Choose one path from
 [GitHub App Setup](github-app-setup.md):
 
-- **Dedicated external reviewer GitHub Apps** (strict minimal 4-permission
-  profile, zero `actions` permission), allowlisted via
-  `CODE_MOWER_GITHUB_APP_TRUSTED_AUDIT_APP_SLUGS` (check runs) and/or
-  `CODE_MOWER_GITHUB_APP_TRUSTED_AUDIT_CREATORS` (commit statuses).
-- **Opt-in read-only `actions: read`** to attest workflow-published or
-  self-hosted runner audit comments.
+- **Paired `code-mower worker`** publishing exact-HEAD Check Runs through the
+  Cloud Gate GitHub App (`active_pr_ops`), and/or **dedicated external reviewer
+  GitHub Apps** allowlisted via
+  `CODE_MOWER_GITHUB_APP_TRUSTED_AUDIT_APP_SLUGS` (check runs only; v4.0
+  dropped legacy Actions publication-comment attestation and commit-status
+  audit fallbacks).
 
 ### Step 2: Commit `.code-mower/policy.yml` (The 6 Control Knobs)
 
@@ -69,10 +69,11 @@ multi-workflow scaffolding flags `--thin`, `--legacy-v1`, `--easy`,
 `--interactive`, `--with`, and `--graphify` were removed in `v3.0.0`).
 
 Preview `code-mower init --preset team` in a new checkout, then review the plan
-before adding `--apply`. For an existing cloud setup, preview
-`code-mower upgrade --to-zero-workflow` (or add `--keep-local-cli-audits` when
-keeping self-hosted local-CLI audit workflows) and verify reviewer coverage
-before applying any removals.
+before adding `--apply`. For an existing repository on legacy `code-mower.yml`,
+migrate to `.code-mower/policy.yml` via `code-mower init`, verify Check Run
+reviewer coverage, and remove legacy `code-mower.yml` and copied Code Mower
+workflows before upgrading an enforced Cloud Gate instance to `v4.0.0` (`v4.0.0`
+Cloud Gate drops v1 `code-mower.yml` parsing).
 
 Set `version: 2`. The six controls are `preset`, `blocking`, `lanes`,
 `gate_publisher`, `protected_paths` and `budgets`. The optional `auto_approve`
@@ -101,12 +102,13 @@ Knob rules:
 - `preset`: `solo`, `team` (default), or `regulated`.
 - `blocking.severities` may add to the preset but never weaken it; only `P0`,
   `P1`, and `P2` can block. Omitting `blocking.p2_round_limit` in a hand-written
-  `.code-mower/policy.yml` defaults to `3` for `solo`, `4` for `team`, and `6`
+  `.code-mower/policy.yml` defaults to `2` for `solo`, `4` for `team`, and `6`
   for `regulated`. `code-mower init --preset solo` explicitly emits
   `p2_round_limit: null` because `P2` is advisory. On non-protected,
-  non-owner-gated PRs with 2+ required peer lanes, 3 consecutive single-lane
-  P2 progress rounds (`P0=0`, `P1=0`, CI green, and every other required lane
-  clean) converge without waiting for a higher `p2_round_limit`.
+  non-owner-gated PRs with 2+ required peer lanes, consecutive single-lane P2
+  progress rounds (`2` for `solo`, `3` for `team`, with `P0=0`, `P1=0`, CI
+  green, and every other required lane clean) converge without waiting for a
+  higher `p2_round_limit`.
 - `lanes` (default `[codex, claude]`; `antigravity` also allowed) must span the
   preset's minimum number of independent vendor families.
 - `gate_publisher`: `cloud_app` (default) or `github_actions`.
@@ -117,7 +119,7 @@ Knob rules:
 
 | Preset | Blocking | Advisory | Min independent peer families | P2 round limit / owner check-in | Baseline protected paths | Audit evidence |
 | --- | --- | --- | --- | --- | --- | --- |
-| `solo` | `P0`, `P1` | `P2`, `P3` | 1 | `null` from `init` (advisory `P2`), `3` if omitted / owner not required | Defaults | Not required |
+| `solo` | `P0`, `P1` | `P2`, `P3` | 1 | `null` from `init` (advisory `P2`), `2` if omitted (2-round single-lane convergence) / owner not required | Defaults | Not required |
 | `team` (default) | `P0`, `P1`, `P2` | `P3` | 2 | `4` (3-round single-lane convergence); owner not required | Defaults | Not required |
 | `regulated` | `P0`, `P1`, `P2` | `P3` | 2 | `6`; owner required (no auto-graduation) | Defaults plus `migrations/`, `auth/`, `security/` | Required (declared target) |
 
@@ -338,8 +340,8 @@ code-mower worker service restart
 code-mower worker service install --control-plane-url https://<your-gate-host> --lanes codex,claude
 
 # Orchestrate a Day-2 fleet upgrade from a workstation with SSH + CODE_MOWER_WORKER_TOKEN (globally drains worker pool '*' before upgrading the SSH worker):
-code-mower upgrade --fleet --worker-host <worker-host> --version 3.7.0
-code-mower upgrade --fleet --worker-host <worker-host> --version 3.7.0 --apply
+code-mower upgrade --fleet --worker-host <worker-host> --version 4.0.0
+code-mower upgrade --fleet --worker-host <worker-host> --version 4.0.0 --apply
 
 # Upgrade code-mower directly on the worker host and restart the LaunchAgent:
 code-mower worker self-update --apply
