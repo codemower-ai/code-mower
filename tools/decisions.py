@@ -52,9 +52,11 @@ _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._
 _REMOTE_REPO_RE = re.compile(r"^(?:https?://(?:[^/@\s]+@)?github\.com/|ssh://git@github\.com/|git@github\.com:)(?P<slug>[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*?)(?:\.git)?/?$")
 _PROTECTED_PATH_TARGETS = frozenset({"protected_path", "protected-path", "protected_paths", "protected-paths"})
 _PR_SIZE_TARGETS = frozenset({"pr_size", "pr-size", "pr_size_exceeded", "max_pr_lines", "max_pr_files"})
+_TEST_INTEGRITY_TARGETS = frozenset({"test_integrity", "test-integrity", "test_integrity_guard_triggered"})
 _TOPIC_WAIVER_TARGETS: Mapping[str, tuple[str, str]] = {
     **{alias: ("protected_path", "D-PROT") for alias in _PROTECTED_PATH_TARGETS},
     **{alias: ("pr_size", "D-SIZE") for alias in _PR_SIZE_TARGETS},
+    **{alias: ("test_integrity", "D-TEST") for alias in _TEST_INTEGRITY_TARGETS},
 }
 
 
@@ -894,8 +896,9 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--resolves",
         default=None,
         help=(
-            "Verbatim finding title or turnkey waiver target (`protected_path` or `pr_size`, "
-            "with aliases) covered by a scope=topic decision. Required unless --finding-id is set."
+            "Verbatim finding title or turnkey waiver target (`protected_path`, `pr_size`, "
+            "or `test_integrity`, with aliases) covered by a scope=topic decision. "
+            "Required unless --finding-id is set."
         ),
     )
     parser.add_argument(

@@ -2082,7 +2082,7 @@ class ReconciliationCoreTests(ReconciliationTestCase):
         self.assertEqual(by_pr[2].verdict.state, "failure")
 
     def test_gate_evaluator_module_exports_identity_parity_with_reconciler(self) -> None:
-        from code_mower.github_app import gate_evaluator, reconciler
+        from code_mower.github_app import gate_evaluator, models, reconciler, runtime
 
         exported = (
             "AUDIT_STATUS_PREFIX", "DEFAULT_TRUSTED_AUDIT_APP_SLUGS",
@@ -2104,9 +2104,27 @@ class ReconciliationCoreTests(ReconciliationTestCase):
             "extract_exact_head_audit_verdicts", "_evaluate_optional_auto_approve",
             "_compute_p2_cap_context", "_count_p2_rounds_for_telemetry",
             "_evaluate_p2_cap_override",
+            "default_metadata_gate_evaluator", "_evaluate_metadata_gate_core",
         )
         for name in exported:
             self.assertIs(getattr(reconciler, name), getattr(gate_evaluator, name), name)
+        import typing
+
+        for model_name in (
+            "PrReconcileResult", "WebhookHandleResult", "RepoPollResult", "PollSweepReport", "_HeadMoved",
+        ):
+            cls = getattr(models, model_name)
+            self.assertIs(getattr(reconciler, model_name), cls, model_name)
+            self.assertIsInstance(typing.get_type_hints(cls), dict, model_name)
+        for rt_name in ("ReconcilerRuntime", "_RefCountedLock"):
+            self.assertIs(getattr(reconciler, rt_name), getattr(runtime, rt_name), rt_name)
+        for helper_name in (
+            "_evaluate_ci_evidence",
+            "_resolve_builder_and_needed_lanes",
+            "_evaluate_audit_verdicts_and_p2_cap",
+            "_evaluate_changed_files_guardrails",
+        ):
+            self.assertTrue(callable(getattr(gate_evaluator, helper_name)), helper_name)
         for removed in (
             "DEFAULT_TRUSTED_AUDIT_AUTHORS", "_AUDIT_RUN_MARKER_RE", "_PUBLICATION_WORKFLOW_LINE_RE",
             "_parse_publication_comment_binding", "_is_publication_comment_attested",
@@ -2154,6 +2172,140 @@ class ReconciliationCoreTests(ReconciliationTestCase):
                 protected_paths=(), has_test_integrity_approval=False, trusted_audit_creators=frozenset(),
             )
         )
+
+    def test_test_integrity_decision_waiver_isolated_from_protected_path(self) -> None:
+        from code_mower import decisions
+
+        def _snap(
+            changed_files: tuple[ChangedFileMetadata, ...],
+            *,
+            comments: tuple[dict[str, Any], ...] = (),
+            owner_changes_requested: bool = False,
+        ) -> PullRequestSnapshot:
+            return PullRequestSnapshot(
+                repo="owner/widget",
+                repo_id=1,
+                pr_number=42,
+                head_sha=SHA_A,
+                state="open",
+                draft=False,
+                author="owner",
+                labels=("builder:antigravity", "needs-claude-audit"),
+                head_ref="feat",
+                base_ref="main",
+                updated_at="2026-12-07T00:00:00Z",
+                changed_files=changed_files,
+                check_runs=(
+                    {"name": "unit-tests", "head_sha": SHA_A, "status": "completed", "conclusion": "success"},
+                    {
+                        "name": "code-mower/audit/claude",
+                        "head_sha": SHA_A,
+                        "status": "completed",
+                        "conclusion": "success",
+                        "app": {"slug": "code-mower-reviewer"},
+                    },
+                ),
+                comments=comments,
+                owner_logins=("owner",),
+                decision_authorities=("owner",),
+                owner_changes_requested=owner_changes_requested,
+            )
+
+        test_waiver = {
+            "id": 101,
+            "user": {"login": "owner"},
+            "body": decisions.render_decision_comment(
+                decisions.DecisionRecord(
+                    id=f"D-TEST-42-{SHA_A[:7]}",
+                    scope="topic",
+                    resolves="test_integrity",
+                    by="owner",
+                    head_sha=SHA_A,
+                    ref=SHA_A,
+                )
+            ),
+        }
+        stale_test_waiver = {
+            "id": 102,
+            "user": {"login": "owner"},
+            "body": decisions.render_decision_comment(
+                decisions.DecisionRecord(
+                    id=f"D-TEST-42-{SHA_B[:7]}",
+                    scope="topic",
+                    resolves="test_integrity",
+                    by="owner",
+                    head_sha=SHA_B,
+                    ref=SHA_B,
+                )
+            ),
+        }
+        prot_waiver = {
+            "id": 103,
+            "user": {"login": "owner"},
+            "body": decisions.render_decision_comment(
+                decisions.DecisionRecord(
+                    id=f"D-PROT-42-{SHA_A[:7]}",
+                    scope="topic",
+                    resolves="protected_path",
+                    by="owner",
+                    head_sha=SHA_A,
+                    ref=SHA_A,
+                )
+            ),
+        }
+        intruder_waiver = {"id": 104, "user": {"login": "intruder"}, "body": test_waiver["body"]}
+
+        deleted_test = (ChangedFileMetadata("tests/test_legacy.py", "removed", 0, 40),)
+        protected_edit = (ChangedFileMetadata(".github/workflows/ci.yml", "modified", 2, 1),)
+        both_files = deleted_test + protected_edit
+
+        def _eval(snap: PullRequestSnapshot) -> Any:
+            return default_metadata_gate_evaluator(
+                snap, trusted_audit_app_slugs=("code-mower-reviewer",)
+            )
+
+        self.assertEqual(_eval(_snap(deleted_test)).reasons, ("test_integrity_guard_triggered",))
+        self.assertEqual(_eval(_snap(deleted_test, comments=(test_waiver,))).state, "success")
+        self.assertEqual(_eval(_snap(deleted_test, comments=(stale_test_waiver,))).reasons, ("test_integrity_guard_triggered",))
+        self.assertEqual(_eval(_snap(deleted_test, comments=(intruder_waiver,))).reasons, ("test_integrity_guard_triggered",))
+        self.assertEqual(
+            _eval(_snap(deleted_test, comments=(test_waiver,), owner_changes_requested=True)).reasons,
+            ("test_integrity_guard_triggered",),
+        )
+        # Missing PR author fails closed for non-solo owner waivers (cannot prove commenter != PR author).
+        non_solo_snap = PullRequestSnapshot(
+            repo="org/widget",
+            repo_id=1,
+            pr_number=42,
+            head_sha=SHA_A,
+            state="open",
+            draft=False,
+            author="",
+            labels=("builder:antigravity", "needs-claude-audit"),
+            head_ref="feat",
+            base_ref="main",
+            updated_at="2026-12-07T00:00:00Z",
+            changed_files=deleted_test,
+            check_runs=(
+                {"name": "unit-tests", "head_sha": SHA_A, "status": "completed", "conclusion": "success"},
+                {
+                    "name": "code-mower/audit/claude",
+                    "head_sha": SHA_A,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "app": {"slug": "code-mower-reviewer"},
+                },
+            ),
+            comments=(test_waiver,),
+            owner_logins=("owner", "co-owner"),
+            decision_authorities=("owner", "co-owner"),
+        )
+        self.assertEqual(_eval(non_solo_snap).reasons, ("test_integrity_guard_triggered",))
+
+        # Strict isolation: test_integrity waiver never satisfies protected_path, and vice versa.
+        self.assertEqual(_eval(_snap(protected_edit, comments=(test_waiver,))).reasons, ("protected_path_owner_approval_required",))
+        self.assertEqual(_eval(_snap(deleted_test, comments=(prot_waiver,))).reasons, ("test_integrity_guard_triggered",))
+        self.assertEqual(_eval(_snap(both_files, comments=(test_waiver, prot_waiver))).state, "success")
 
 
 if __name__ == "__main__":

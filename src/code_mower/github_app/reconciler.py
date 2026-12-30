@@ -29,10 +29,9 @@ import re
 import sqlite3
 import threading
 import time
-from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from datetime import datetime, timezone
 from functools import partial
 from typing import Any
@@ -118,6 +117,7 @@ from .gate_evaluator import (
     _builder_vendors as _builder_vendors,
     _compute_p2_cap_context as _compute_p2_cap_context,
     _count_p2_rounds_for_telemetry as _count_p2_rounds_for_telemetry,
+    _evaluate_metadata_gate_core as _evaluate_metadata_gate_core,
     _evaluate_optional_auto_approve as _evaluate_optional_auto_approve,
     _evaluate_p2_cap_override as _evaluate_p2_cap_override,
     _extract_actions_run_id as _extract_actions_run_id,
@@ -134,6 +134,7 @@ from .gate_evaluator import (
     _snapshot_changed_paths as _snapshot_changed_paths,
     _verified_external_bot_commit_author as _verified_external_bot_commit_author,
     _verified_external_bot_pr_author as _verified_external_bot_pr_author,
+    default_metadata_gate_evaluator as default_metadata_gate_evaluator,
     extract_exact_head_audit_verdicts as extract_exact_head_audit_verdicts,
     has_exact_head_owner_approval as has_exact_head_owner_approval,
     has_exact_head_owner_gate_override as has_exact_head_owner_gate_override,
@@ -144,7 +145,12 @@ from .models import (
     ChangedFileMetadata as ChangedFileMetadata,
     GateEvaluator as GateEvaluator,
     GateVerdict as GateVerdict,
+    PollSweepReport as PollSweepReport,
+    PrReconcileResult as PrReconcileResult,
     PullRequestSnapshot as PullRequestSnapshot,
+    RepoPollResult as RepoPollResult,
+    WebhookHandleResult as WebhookHandleResult,
+    _HeadMoved as _HeadMoved,
     _UNSET_LINE_COUNT as _UNSET_LINE_COUNT,
     _normalize_changed_file_entry as _normalize_changed_file_entry,
 )
@@ -155,11 +161,12 @@ from .profiles import (
     PermissionProfileError,
     validate_shadow_status_context,
 )
+from .runtime import ReconcilerRuntime as ReconcilerRuntime, _RefCountedLock as _RefCountedLock
 from .steward import (
     _AUTO_MERGE_GATE_PROTECTED_PATHS as _AUTO_MERGE_GATE_PROTECTED_PATHS,
     _SAFE_BUILDER_TOKEN_RE as _SAFE_BUILDER_TOKEN_RE,
 )
-from .state_store import GateStateStore, GateStateStoreCorruptError, GateStateStoreError
+from .state_store import GateStateStore, GateStateStoreError
 from .webhook import (
     INSTALLATION_LIFECYCLE_EVENTS,
     POLICY_INVALIDATION_EVENTS,
@@ -251,416 +258,6 @@ def _transient_error_label(exc: GitHubAPIError | GitHubAppAuthError) -> str:
     return "auth_unavailable"
 
 
-def default_metadata_gate_evaluator(
-    snapshot: PullRequestSnapshot,
-    *,
-    trusted_audit_app_slugs: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_APP_SLUGS,
-    trusted_audit_creators: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_CREATORS,
-    require_changed_files: bool = True,
-    protected_path_prefixes: Sequence[str] = DEFAULT_PROTECTED_PATH_PREFIXES,
-    owner_approval_labels: frozenset[str] = frozenset(),
-    budget_thresholds: pr_budget.PrBudgetThresholds | None = None,
-    scorecard=None, now=None,
-) -> GateVerdict:
-    verdict = _evaluate_metadata_gate_core(
-        snapshot,
-        trusted_audit_app_slugs=trusted_audit_app_slugs,
-        trusted_audit_creators=trusted_audit_creators,
-        require_changed_files=require_changed_files,
-        protected_path_prefixes=protected_path_prefixes,
-        owner_approval_labels=owner_approval_labels,
-    )
-    decision = _evaluate_optional_auto_approve(snapshot, verdict=verdict,
-        trusted_audit_app_slugs=trusted_audit_app_slugs, trusted_audit_creators=trusted_audit_creators, scorecard=scorecard, now=now)
-    verdict = replace(verdict, auto_approve_eligible=decision.eligible, auto_approve_demoted=decision.demoted, auto_approve=decision.to_dict())
-    budget_report = evaluate_snapshot_pr_budget(snapshot, thresholds=budget_thresholds)
-    if budget_report is None:
-        return verdict
-    return replace(
-        verdict,
-        pr_budget=budget_report.to_dict(),
-        pr_budget_summary=pr_budget.format_pr_budget_summary(budget_report).strip(),
-    )
-
-
-def _evaluate_metadata_gate_core(
-    snapshot: PullRequestSnapshot,
-    *,
-    trusted_audit_app_slugs: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_APP_SLUGS,
-    trusted_audit_creators: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_CREATORS,
-    require_changed_files: bool = True,
-    protected_path_prefixes: Sequence[str] = DEFAULT_PROTECTED_PATH_PREFIXES,
-    owner_approval_labels: frozenset[str] = frozenset(),
-) -> GateVerdict:
-    """Deterministic metadata-only merge-bar evaluator enforcing exact-HEAD and green CI.
-
-    Checks (fail-closed):
-    - Draft PR -> ``pending``.
-    - Non-gate CI check runs AND latest per-context commit statuses failing ->
-      ``failure``; non-terminal/pending -> ``pending``.
-    - Any ``*-audit-blocked`` label or exact-HEAD blocked verdict -> ``failure``.
-    - Independent cross-vendor exact-HEAD audit PASS evidence bound to
-      ``snapshot.head_sha`` (excluding PR builder lane) -> ``success`` only when
-      all required independent lanes have exact-HEAD PASS evidence; PR labels
-      alone never produce ``success``.
-    """
-
-    if snapshot.draft:
-        return GateVerdict(
-            repo=snapshot.repo,
-            pr_number=snapshot.pr_number,
-            head_sha=snapshot.head_sha,
-            state="pending",
-            description="PR is in draft; waiting until ready for review.",
-            reasons=("pr_draft",),
-        )
-    owner_holds = sorted(lbl for lbl in snapshot.labels if lbl.strip().lower() in _OWNER_HOLD_LABELS)
-    if owner_holds:
-        return GateVerdict(repo=snapshot.repo, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, state="pending", description=f"{owner_holds[0]}: waiting on owner", reasons=("owner_hold_label",))
-    if snapshot.repo_policy is not None and snapshot.repo_policy.policy_error and not snapshot.invalid_gate_override_reason:
-        return GateVerdict(repo=snapshot.repo, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, state="pending", description=f"Default-branch .code-mower/policy.yml policy unavailable ({snapshot.repo_policy.policy_error})."[:140], reasons=(snapshot.repo_policy.policy_error,))
-    repo_owner = snapshot.repo.split("/", 1)[0].lower() if "/" in snapshot.repo else ""
-    size_verdict = _pr_size_guardrail(snapshot, repo_owner)
-    if size_verdict and (not snapshot.invalid_gate_override_reason or "pr_size_exceeded" in size_verdict.reasons):
-        return size_verdict
-    if snapshot.invalid_gate_override_reason:
-        return GateVerdict(repo=snapshot.repo, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, state="failure", description=f"Owner gate override label is invalid or stale for {snapshot.head_sha[:7]}.", reasons=(snapshot.invalid_gate_override_reason,))
-
-    failing_checks: list[str] = []
-    pending_checks: list[str] = []
-    passing_checks: list[str] = []
-    target_sha = snapshot.head_sha.lower()
-
-    for run in snapshot.check_runs:
-        name = str(run.get("name") or "").strip()
-        app_obj = run.get("app")
-        app_slug = str(app_obj.get("slug") or "") if isinstance(app_obj, Mapping) else None
-        run_id = _extract_actions_run_id(run, snapshot.repo)
-        suite_obj = run.get("check_suite")
-        raw_suite_id = suite_obj.get("id") if isinstance(suite_obj, Mapping) else None
-        run_suite_id = raw_suite_id if type(raw_suite_id) is int and raw_suite_id > 0 else None
-        wf_path = (
-            snapshot.verified_check_workflows.get((run_id, run_suite_id))
-            if run_id is not None and run_suite_id is not None
-            else None
-        )
-        if _is_internal_code_mower_check(
-            name, app_slug=app_slug, is_check_run=True, verified_workflow_path=wf_path,
-        ):
-            continue
-        run_sha = str(run.get("head_sha") or "").strip().lower()
-        if run_sha and run_sha != target_sha:
-            continue
-        status = str(run.get("status") or "").lower()
-        conclusion = str(run.get("conclusion") or "").lower()
-        if status in NON_TERMINAL_CHECK_STATUSES or status != "completed":
-            pending_checks.append(name or "check")
-        elif conclusion in FAILING_CHECK_CONCLUSIONS:
-            failing_checks.append(name or "check")
-        elif conclusion in PASSING_CHECK_CONCLUSIONS:
-            slug_l = str(app_slug or "").strip().lower()
-            is_verified_hk_passing = False
-            is_verified_non_hk = False
-            if slug_l == "github-actions" and _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(name.lower()) is not None:
-                if run_id is not None and run_id in snapshot.verified_housekeeping_passing_workflows:
-                    is_verified_hk_passing = True
-                elif run_id is not None and run_id in snapshot.verified_non_housekeeping_workflows:
-                    expected_non_hk_suite = snapshot.verified_non_housekeeping_workflows[run_id]
-                    is_verified_non_hk = (
-                        expected_non_hk_suite is None
-                        or run_suite_id is None
-                        or run_suite_id == expected_non_hk_suite
-                    )
-                else:
-                    # Fail closed for housekeeping-named github-actions checks when Actions
-                    # metadata is unavailable so housekeeping success never satisfies CI.
-                    is_verified_hk_passing = True
-            if is_verified_non_hk or not is_verified_hk_passing:
-                passing_checks.append(name or "check")
-        else:
-            # Fail closed on unrecognized/missing conclusions rather than treating as green.
-            pending_checks.append(name or "check")
-
-    # Evaluate latest status per non-gate CI context in snapshot.commit_statuses.
-    seen_ci_contexts: set[str] = set()
-    for st in snapshot.commit_statuses:
-        ctx = str(st.get("context") or "").strip()
-        if _is_internal_code_mower_check(ctx, is_check_run=False) or ctx in seen_ci_contexts:
-            continue
-        seen_ci_contexts.add(ctx)
-        state = str(st.get("state") or "").lower()
-        if state in {"failure", "error"}:
-            failing_checks.append(ctx or "status")
-        elif state == "success":
-            passing_checks.append(ctx or "status")
-        else:
-            pending_checks.append(ctx or "status")
-
-    if failing_checks:
-        return GateVerdict(
-            repo=snapshot.repo,
-            pr_number=snapshot.pr_number,
-            head_sha=snapshot.head_sha,
-            state="failure",
-            description=f"CI checks failed: {', '.join(sorted(set(failing_checks))[:3])}",
-            reasons=("ci_failed",),
-        )
-    if pending_checks:
-        return GateVerdict(
-            repo=snapshot.repo,
-            pr_number=snapshot.pr_number,
-            head_sha=snapshot.head_sha,
-            state="pending",
-            description=f"Waiting for CI checks: {', '.join(sorted(set(pending_checks))[:3])}",
-            reasons=("ci_pending",),
-        )
-
-    label_set = set(snapshot.labels)
-    effective_protected_paths = tuple(dict.fromkeys((*protected_path_prefixes, *snapshot.repo_policy.protected_paths))) if snapshot.repo_policy is not None else protected_path_prefixes
-    exact_head_verdicts = extract_exact_head_audit_verdicts(
-        snapshot,
-        trusted_audit_app_slugs=trusted_audit_app_slugs,
-        trusted_audit_creators=trusted_audit_creators,
-    )
-    trusted_app_slugs_lower, trusted_creators_lower = validate_trusted_audit_identities(trusted_audit_app_slugs=trusted_audit_app_slugs, trusted_audit_creators=trusted_audit_creators)
-    pr_author_lower = str(snapshot.author or "").strip().lower()
-    is_trusted_cr = (lambda r: _is_trusted_audit_check_run(r, pr_author=pr_author_lower, trusted_creators_lower=trusted_creators_lower, trusted_app_slugs_lower=trusted_app_slugs_lower)) if trusted_app_slugs_lower else None
-    blk_sevs = policy_parity.effective_snapshot_blocker_severities(snapshot, _snapshot_changed_paths(snapshot))
-    p2_enabled = bool(snapshot.repo_policy and snapshot.repo_policy.p2_round_limit is not None)
-    decision_waived_lanes, protected_path_waived, p2_entries, pub_blocked_lanes = policy_parity.collect_publication_signals(snapshot, exact_head_verdicts=exact_head_verdicts, collect_p2_history=p2_enabled, norm_lane=_normalize_audit_product_lane, allow_solo_owner_self=_has_recognized_agent_builder_provenance(snapshot.labels), repo_owner=repo_owner, allow_solo_org=_allow_solo_org(snapshot.repo_policy, repo_owner_type=snapshot.repo_owner_type), is_trusted_check_run=is_trusted_cr, blocker_severities=blk_sevs)
-    blocked_labels = sorted(
-        label for label in label_set if label.endswith(("-audit-blocked", "-review-blocked"))
-        and _normalize_audit_product_lane(label.removesuffix("-audit-blocked").removesuffix("-review-blocked")) not in decision_waived_lanes
-    )
-    blocked_head_lanes = sorted(
-        lane for lane, state in exact_head_verdicts.items() if state == "blocked"
-    )
-    if blocked_labels or blocked_head_lanes:
-        structured_cr_lanes = policy_parity.structured_blocked_check_run_lanes(snapshot, is_trusted_check_run=is_trusted_cr, norm_lane=_normalize_audit_product_lane, blocker_severities=blk_sevs) if is_trusted_cr is not None else frozenset()
-        non_pub_runs = tuple(r for r in snapshot.check_runs if not (structured_cr_lanes and str(r.get("name") or "").strip().startswith(AUDIT_STATUS_PREFIX) and (not (rsha := str(r.get("head_sha") or "").strip().lower()) or rsha == target_sha) and _normalize_audit_product_lane(str(r.get("name") or "").strip()[len(AUDIT_STATUS_PREFIX):]) in structured_cr_lanes))
-        non_pub_states = extract_exact_head_audit_verdicts(replace(snapshot, check_runs=non_pub_runs), trusted_audit_app_slugs=trusted_audit_app_slugs, trusted_audit_creators=trusted_audit_creators)
-        if p2_enabled and snapshot.repo_policy is not None and passing_checks and not any(st in {"blocked", "pending"} for st in non_pub_states.values()) and set(blocked_head_lanes).issubset(pub_blocked_lanes) and (p2_v := _evaluate_p2_cap_override(snapshot, label_set=label_set, blocked_head_lanes=blocked_head_lanes, pub_blocked_lanes=pub_blocked_lanes, exact_head_verdicts=exact_head_verdicts, p2_entries=p2_entries, require_changed_files=require_changed_files, protected_paths=effective_protected_paths, has_test_integrity_approval=snapshot.owner_approved or bool(owner_approval_labels and (label_set & owner_approval_labels)), trusted_audit_creators=trusted_audit_creators)) is not None:
-            return p2_v
-        details = sorted(set(blocked_labels + [f"{lane}:blocked" for lane in blocked_head_lanes]))
-        return GateVerdict(
-            repo=snapshot.repo,
-            pr_number=snapshot.pr_number,
-            head_sha=snapshot.head_sha,
-            state="failure",
-            description=f"Audit blocked: {', '.join(details[:3])}",
-            reasons=("audit_blocked",),
-            p2_round=_count_p2_rounds_for_telemetry(snapshot, label_set=label_set, blocked_head_lanes=blocked_head_lanes, p2_entries=p2_entries, passing_checks=bool(passing_checks)),
-        )
-
-    if not passing_checks:
-        return GateVerdict(
-            repo=snapshot.repo,
-            pr_number=snapshot.pr_number,
-            head_sha=snapshot.head_sha,
-            state="pending",
-            description=f"Waiting for affirmative CI evidence on {snapshot.head_sha[:7]}.",
-            reasons=("ci_missing",),
-        )
-
-    # Identify recognized builder lanes for strict author exclusion and provenance enforcement.
-    raw_builder_labels = [
-        label for label in label_set if label.lower().startswith("builder:")
-    ]
-    parsed_builder_lanes: set[str] = set()
-    unknown_builder_labels: list[str] = []
-    for label in raw_builder_labels:
-        suffix = label.split(":", 1)[1].strip()
-        normalized = _normalize_audit_lane(suffix)
-        if normalized in RECOGNIZED_BUILDER_LANES:
-            parsed_builder_lanes.add(normalized)
-        else:
-            unknown_builder_labels.append(label)
-
-    if not parsed_builder_lanes or unknown_builder_labels or (
-        pr_ops_parity.lineage_core.EXTERNAL_BOT_LANE in parsed_builder_lanes
-        and (
-            not snapshot.external_bot_verified
-            or pr_ops_parity.lineage_core.normalize_external_bot_author(snapshot.author) is None
-            or len(parsed_builder_lanes) != 1
-        )
-    ):
-        detail = (
-            f"unrecognized builder label(s): {', '.join(sorted(unknown_builder_labels)[:3])}"
-            if unknown_builder_labels
-            else (
-                "unverified or mixed builder:external-bot provenance"
-                if pr_ops_parity.lineage_core.EXTERNAL_BOT_LANE in parsed_builder_lanes
-                else "missing recognized builder:<lane> label"
-            )
-        )
-        return GateVerdict(
-            repo=snapshot.repo,
-            pr_number=snapshot.pr_number,
-            head_sha=snapshot.head_sha,
-            state="pending",
-            description=(
-                f"Waiting for builder provenance on {snapshot.head_sha[:7]}: {detail}"
-            )[:140],
-            reasons=("builder_provenance_missing",),
-        )
-    # builder:human and builder:external-bot establish non-LLM provenance without excluding AI audit lanes.
-    builder_lanes = parsed_builder_lanes - _NON_AGENT_BUILDER_LANES
-    needed_lanes_set: set[str] = set()
-    for label in label_set:
-        if not label.startswith("needs-"):
-            continue
-        for suffix in ("-audit", "-review"):
-            if label.endswith(suffix):
-                lane_norm = _normalize_audit_product_lane(label[len("needs-") : -len(suffix)])
-                if lane_norm:
-                    needed_lanes_set.add(lane_norm)
-                break
-    needed_lanes = sorted(needed_lanes_set)
-    # Require exact-HEAD PASS evidence; PR labels alone never grant merge authority.
-    def _excluded_by_builder(lane: str) -> bool:
-        return lane in builder_lanes or any(
-            vendor_families.same_vendor_family(lane, builder) for builder in builder_lanes
-        )
-
-    exact_head_passed = {
-        lane for lane, state in exact_head_verdicts.items() if state == "pass"
-    }
-    independent_passed = sorted(
-        lane for lane in exact_head_passed if not _excluded_by_builder(lane)
-    )
-
-    if needed_lanes:
-        missing = [
-            lane
-            for lane in needed_lanes
-            if not _excluded_by_builder(lane) and lane not in exact_head_passed
-        ]
-        if missing:
-            return GateVerdict(
-                repo=snapshot.repo,
-                pr_number=snapshot.pr_number,
-                head_sha=snapshot.head_sha,
-                state="pending",
-                description=(
-                    f"Waiting for exact-HEAD independent audit ({snapshot.head_sha[:7]}): "
-                    f"{', '.join(missing)}"
-                ),
-                reasons=("audit_pending",),
-            )
-
-    if not independent_passed:
-        return GateVerdict(
-            repo=snapshot.repo,
-            pr_number=snapshot.pr_number,
-            head_sha=snapshot.head_sha,
-            state="pending",
-            description=(
-                f"Waiting for exact-HEAD independent review verdict for {snapshot.head_sha[:7]}."
-            ),
-            reasons=("independent_review_required",),
-        )
-
-    # ADR #1146 / #1096 metadata-only policy guardrails before publishing success:
-    # (a) changed-file metadata must be available and complete when required,
-    # (b) protected-path edits require explicit owner approval,
-    # (c) test deletions/emptying trigger the test-integrity guard without owner approval.
-    if require_changed_files and (snapshot.changed_files_incomplete or snapshot.changed_files is None):
-        if snapshot.changed_files_incomplete:
-            return GateVerdict(
-                repo=snapshot.repo,
-                pr_number=snapshot.pr_number,
-                head_sha=snapshot.head_sha,
-                state="pending",
-                description=(
-                    f"Policy evidence incomplete: changed-file metadata truncated or count "
-                    f"mismatched for {snapshot.head_sha[:7]}."
-                )[:140],
-                reasons=("changed_file_metadata_incomplete",),
-            )
-        return GateVerdict(
-            repo=snapshot.repo,
-            pr_number=snapshot.pr_number,
-            head_sha=snapshot.head_sha,
-            state="pending",
-            description=(
-                f"Policy evidence unavailable: changed-file metadata missing for "
-                f"{snapshot.head_sha[:7]}."
-            ),
-            reasons=("policy_evidence_unavailable",),
-        )
-
-    if snapshot.changed_files is not None:
-        normalized_files = [
-            entry
-            for raw in snapshot.changed_files
-            if (entry := _normalize_changed_file_entry(raw)) is not None
-        ]
-        has_test_approval = snapshot.owner_approved or bool(
-            owner_approval_labels and (label_set & owner_approval_labels)
-        )
-        has_prot_approval = has_test_approval or (protected_path_waived and not snapshot.owner_changes_requested)
-        if not has_prot_approval:
-            protected_hits = sorted(
-                {
-                    path
-                    for entry in normalized_files
-                    for path in (
-                        (entry.filename, entry.previous_filename)
-                        if entry.previous_filename
-                        else (entry.filename,)
-                    )
-                    if _matches_protected_path(path, effective_protected_paths)
-                }
-            )
-            if protected_hits:
-                return GateVerdict(
-                    repo=snapshot.repo,
-                    pr_number=snapshot.pr_number,
-                    head_sha=snapshot.head_sha,
-                    state="pending",
-                    description=(
-                        f"Owner action required: protected path modified "
-                        f"({', '.join(protected_hits[:2])})."
-                    )[:140],
-                    reasons=("protected_path_owner_approval_required",),
-                )
-        if not has_test_approval:
-            test_integrity_hits = sorted(
-                {
-                    (
-                        entry.previous_filename
-                        if entry.previous_filename
-                        and _is_test_file_path(entry.previous_filename)
-                        and not _is_test_file_path(entry.filename)
-                        else entry.filename
-                    )
-                    for entry in normalized_files
-                    if _triggers_test_integrity_guard(entry)
-                }
-            )
-            if test_integrity_hits:
-                return GateVerdict(
-                    repo=snapshot.repo,
-                    pr_number=snapshot.pr_number,
-                    head_sha=snapshot.head_sha,
-                    state="failure",
-                    description=(
-                        f"Owner action required: test integrity guard triggered "
-                        f"({', '.join(test_integrity_hits[:2])})."
-                    )[:140],
-                    reasons=("test_integrity_guard_triggered",),
-                )
-
-    return GateVerdict(
-        repo=snapshot.repo,
-        pr_number=snapshot.pr_number,
-        head_sha=snapshot.head_sha,
-        state="success",
-        description=f"Independent exact-HEAD gate passed ({', '.join(independent_passed)}).",
-        reasons=("gate_passed",),
-    )
-
-
 LOGGER = logging.getLogger(__name__)
 
 
@@ -679,15 +276,6 @@ def _public_worker_id(worker_id: str, host: str) -> str:
     ):
         return f"worker-{hashlib.sha256(wid.encode('utf-8')).hexdigest()[:16]}"
     return wid
-
-
-@dataclass(frozen=True)
-class _HeadMoved:
-    """Internal sentinel when PR head or gate-relevant PR metadata drifts mid-evaluation."""
-
-    head_sha: str
-    repo_id: int | None
-    reason: str = "head_moving"
 
 
 def _pr_metadata_fingerprint(pr_payload: Mapping[str, Any]) -> tuple[Any, ...]:
@@ -724,122 +312,6 @@ def _pr_metadata_fingerprint(pr_payload: Mapping[str, Any]) -> tuple[Any, ...]:
         str(repo_obj.get("default_branch") or ""),
         repo_obj.get("private") if type(repo_obj.get("private")) is bool else None,
     )
-
-
-@dataclass(frozen=True)
-class PrReconcileResult:
-    """Structured outcome of reconciling a single PR."""
-
-    repo: str
-    pr_number: int
-    head_sha: str
-    source: str
-    profile: str
-    status: str  # "published" | "skipped_unchanged" | "skipped_fresh" | "deferred_rate_limit" | "shadow_observed" | "pr_closed" | "halted" | "error" | "head_moving" | "dispatched"
-    verdict: GateVerdict | None = None
-    publish_result: StatusPublishResult | None = None
-    stale_expected_head: bool = False
-    evaluation_passes: int = 1
-    coalesced: bool = False
-    owner_action: OwnerActionDiagnostic | None = None
-    error: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "repo": self.repo,
-            "pr_number": self.pr_number,
-            "head_sha": self.head_sha,
-            "source": self.source,
-            "profile": self.profile,
-            "status": self.status,
-            "verdict": self.verdict.to_dict() if self.verdict else None,
-            "publish_result": self.publish_result.to_dict() if self.publish_result else None,
-            "stale_expected_head": self.stale_expected_head,
-            "evaluation_passes": self.evaluation_passes,
-            "coalesced": self.coalesced,
-            "owner_action": self.owner_action.to_dict() if self.owner_action else None,
-            "error": self.error,
-        }
-
-
-@dataclass(frozen=True)
-class WebhookHandleResult:
-    """Outcome of handling one inbound GitHub webhook HTTP request."""
-
-    status: str
-    delivery_id: str
-    event_type: str
-    repo: str | None = None
-    pr_number: int | None = None
-    dispatch_receipt: DispatchReceipt | None = None
-    owner_action: OwnerActionDiagnostic | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "status": self.status,
-            "delivery_id": self.delivery_id,
-            "event_type": self.event_type,
-            "repo": self.repo,
-            "pr_number": self.pr_number,
-            "dispatch_receipt": (
-                self.dispatch_receipt.to_dict() if self.dispatch_receipt else None
-            ),
-            "owner_action": self.owner_action.to_dict() if self.owner_action else None,
-        }
-
-
-@dataclass(frozen=True)
-class RepoPollResult:
-    """Per-repository outcome from a single polling reconciliation sweep."""
-
-    repo: str
-    status: str  # "reconciled" | "not_modified" | "halted" | "error"
-    not_modified: bool
-    etag: str | None
-    open_pr_count: int
-    pr_results: tuple[PrReconcileResult, ...] = ()
-    owner_action: OwnerActionDiagnostic | None = None
-    error: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "repo": self.repo,
-            "status": self.status,
-            "not_modified": self.not_modified,
-            "etag": self.etag,
-            "open_pr_count": self.open_pr_count,
-            "pr_results": [item.to_dict() for item in self.pr_results],
-            "owner_action": self.owner_action.to_dict() if self.owner_action else None,
-            "error": self.error,
-        }
-
-
-@dataclass(frozen=True)
-class PollSweepReport:
-    """Aggregate report from ``Reconciler.poll_once()`` (``--once``)."""
-
-    schema: str
-    profile: str
-    observed_at: str
-    halted: bool
-    repositories: tuple[RepoPollResult, ...]
-    owner_action: OwnerActionDiagnostic | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "schema": self.schema,
-            "profile": self.profile,
-            "observed_at": self.observed_at,
-            "halted": self.halted,
-            "repositories": [repo.to_dict() for repo in self.repositories],
-            "owner_action": self.owner_action.to_dict() if self.owner_action else None,
-        }
-
-
-@dataclass
-class _RefCountedLock:
-    lock: threading.Lock = field(default_factory=threading.Lock)
-    waiters: int = 0
 
 
 _P2_FOLLOWUP_PR_LOCKS_GUARD, _P2_FOLLOWUP_PR_LOCKS = threading.Lock(), {}
@@ -904,14 +376,7 @@ class Reconciler:
         self._audit_dispatcher = None if self._dry_run else audit_dispatcher
         self._gate_event_emitter: GateEventEmitter | None = None if self._dry_run else gate_event_emitter
         self._worker_heartbeat_interval_seconds: float = DEFAULT_WORKER_HEARTBEAT_INTERVAL_SECONDS
-        self._worker_heartbeat_lock = threading.Lock()
-        self._worker_heartbeat_last_emitted: OrderedDict[tuple[int, str], float] = OrderedDict()
-        self._state_store: GateStateStore | None = state_store
         self._policy_auto_read_ttl_seconds = float(policy_auto_read_ttl_seconds)
-        self._policy_generations: dict[str, int] = {}
-        self._policy_branches: dict[str, str] = {}
-        self._policy_cached_at: dict[str, float] = {}
-        self._dirty_store_policy_repos: set[str] = set()
         if budget_thresholds is not None and not isinstance(budget_thresholds, pr_budget.PrBudgetThresholds):
             raise TypeError("budget_thresholds must be a PrBudgetThresholds instance")
         validated_slugs, validated_creators = validate_trusted_audit_identities(
@@ -925,11 +390,45 @@ class Reconciler:
         )
         self._decision_authorities_override = decision_authorities is None and bool(os.environ.get("CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE", "").strip())
         self._decision_authorities = policy_parity.merge_decision_authorities(() if self._decision_authorities_override else self._owner_logins, include_env=True) if decision_authorities is None else policy_parity.merge_decision_authorities(self._owner_logins, decision_authorities)
-        self._policy_lock = threading.RLock()
         if repo_policies is None:
             policy_parity.assert_no_removed_repo_policy_env()
-        self._repo_policies, self._p2_diff_provider = {normalize_repo_slug(k): v for k, v in ({} if repo_policies is None else repo_policies).items()}, (policy_parity.load_p2_diff_provider_from_env() if p2_diff_provider is None else p2_diff_provider)
-        self._pinned_policy_repos, self._p2_followup_identity_mismatch_repos, self._p2_graduated_claims = set(self._repo_policies), set(), OrderedDict()
+        initial_repo_policies = {
+            normalize_repo_slug(k): v
+            for k, v in ({} if repo_policies is None else repo_policies).items()
+        }
+        self._p2_diff_provider = (
+            policy_parity.load_p2_diff_provider_from_env()
+            if p2_diff_provider is None
+            else p2_diff_provider
+        )
+        self._runtime = ReconcilerRuntime(
+            state_store=state_store,
+            repo_policies=initial_repo_policies,
+            pinned_policy_repos=set(initial_repo_policies),
+        )
+        # Direct attribute aliases for shared runtime locks & mutable caches.
+        self._policy_lock = self._runtime.policy_lock
+        self._checkpoint_lock = self._runtime.checkpoint_lock
+        self._head_locks_guard = self._runtime.head_locks_guard
+        self._head_locks = self._runtime.head_locks
+        self._repo_inventory_locks_guard = self._runtime.repo_inventory_locks_guard
+        self._repo_inventory_locks = self._runtime.repo_inventory_locks
+        self._workflow_meta_lock = self._runtime.workflow_meta_lock
+        self._workflow_meta_cache = self._runtime.workflow_meta_cache
+        self._steward_comment_lock = self._runtime.steward_comment_lock
+        self._steward_comment_inflight = self._runtime.steward_comment_inflight
+        self._worker_heartbeat_lock = self._runtime.worker_heartbeat_lock
+        self._worker_heartbeat_last_emitted = self._runtime.worker_heartbeat_last_emitted
+        self._repo_policies = self._runtime.repo_policies
+        self._pinned_policy_repos = self._runtime.pinned_policy_repos
+        self._policy_generations = self._runtime.policy_generations
+        self._policy_branches = self._runtime.policy_branches
+        self._policy_cached_at = self._runtime.policy_cached_at
+        self._dirty_store_policy_repos = self._runtime.dirty_store_policy_repos
+        self._p2_followup_identity_mismatch_repos = self._runtime.p2_followup_identity_mismatch_repos
+        self._p2_graduated_claims = self._runtime.p2_graduated_claims
+        self._pr_poll_freshness = self._runtime.pr_poll_freshness
+        self._open_pulls_cache = self._runtime.open_pulls_cache
         self._gate_override_label = (
             DEFAULT_GATE_OVERRIDE_LABEL if gate_override_label is None else str(gate_override_label).strip().lower()
         )
@@ -971,12 +470,17 @@ class Reconciler:
         self._checkpoint = (
             checkpoint if checkpoint is not None else ReconciliationCheckpoint()
         )
-        self._checkpoint_lock = threading.RLock()
         self._max_checkpoint_pr_entries = max(1, int(max_checkpoint_pr_entries))
         self._settled_pr_refresh_ttl_seconds = max(0.0, float(settled_pr_refresh_ttl_seconds))
-        self._pr_poll_freshness: OrderedDict[str, tuple[str, str, str, float]] = OrderedDict()
-        self._repo_poll_cursor = 0
         self._clock = clock if clock is not None else time.time
+        self._policy_manager = policy_parity.RepoPolicyManager(
+            runtime=self._runtime,
+            client=self._client,
+            checkpoint=self._checkpoint,
+            clock=lambda: self._clock(),
+            policy_auto_read_ttl_seconds=self._policy_auto_read_ttl_seconds,
+            invalidate_poll_freshness=lambda slug: self.invalidate_poll_freshness(slug),
+        )
         self._fetch_files_metadata = fetch_files_metadata
         self._fetch_comments_metadata = fetch_comments_metadata
         self._dispatcher: TaskDispatcher = (
@@ -991,19 +495,26 @@ class Reconciler:
             can_buffer=lambda n: (not isinstance(self._dispatcher, QueuedTaskDispatcher)) or (self._dispatcher.pending_count + n < self._dispatcher._max_queue_size),
             clock=webhook_debounce_clock, timer_factory=webhook_debounce_timer_factory,
         ) if validated_debounce > 0.0 else None
-        self._head_locks_guard = threading.Lock()
-        self._head_locks: dict[tuple[str, str], _RefCountedLock] = {}
-        self._repo_inventory_locks_guard = threading.Lock()
-        self._repo_inventory_locks: dict[str, threading.Lock] = {}
-        self._open_pulls_cache: dict[str, tuple[str, tuple[Mapping[str, Any], ...]]] = {}
-        self._workflow_meta_lock = threading.Lock()
-        self._workflow_meta_cache: OrderedDict[tuple[str, int], tuple[Mapping[str, Any] | None, float | None]] = OrderedDict()
-        self._steward_comment_lock = threading.Lock()
-        self._steward_comment_inflight: dict[tuple[str, int], float] = {}
         with self._checkpoint_lock:
             self._prune_checkpoint_bounds_locked()
             if self._checkpoint.etags:
                 self._client.load_etags(dict(self._checkpoint.etags))
+
+    @property
+    def _state_store(self) -> GateStateStore | None:
+        return self._runtime.state_store
+
+    @_state_store.setter
+    def _state_store(self, value: GateStateStore | None) -> None:
+        self._runtime.state_store = value
+
+    @property
+    def _repo_poll_cursor(self) -> int:
+        return self._runtime.repo_poll_cursor
+
+    @_repo_poll_cursor.setter
+    def _repo_poll_cursor(self, value: int) -> None:
+        self._runtime.repo_poll_cursor = value
 
     def _prune_checkpoint_bounds_locked(self) -> None:
         """Enforce bounded FIFO retention on checkpoint PR head/verdict maps."""
@@ -1081,34 +592,12 @@ class Reconciler:
         ]:
             self._checkpoint.last_verdicts.pop(stale_key, None)
 
-    @contextmanager
     def _head_coordination_lock(self, slug: str, head_sha: str) -> Iterator[None]:
         """Acquire a ref-counted per-(repo, head_sha) lock spanning evaluation and publication."""
-
-        key = (slug, head_sha.lower())
-        with self._head_locks_guard:
-            entry = self._head_locks.get(key)
-            if entry is None:
-                entry = _RefCountedLock()
-                self._head_locks[key] = entry
-            entry.waiters += 1
-        entry.lock.acquire()
-        try:
-            yield
-        finally:
-            entry.lock.release()
-            with self._head_locks_guard:
-                entry.waiters -= 1
-                if entry.waiters == 0 and self._head_locks.get(key) is entry:
-                    del self._head_locks[key]
+        return self._runtime.head_coordination_lock(slug, head_sha)
 
     def _get_repo_inventory_lock(self, slug: str) -> threading.Lock:
-        with self._repo_inventory_locks_guard:
-            lock = self._repo_inventory_locks.get(slug)
-            if lock is None:
-                lock = threading.Lock()
-                self._repo_inventory_locks[slug] = lock
-            return lock
+        return self._runtime.get_repo_inventory_lock(slug)
 
     def _fetch_authoritative_open_pulls(
         self,
@@ -1572,98 +1061,33 @@ class Reconciler:
             raise TypeError("audit_dispatcher must be an IdempotentAuditDispatcher")
         if not self._dry_run: self._audit_dispatcher = audit_dispatcher  # noqa: E701
     @property
-    def state_store(self) -> GateStateStore | None: return self._state_store  # noqa: E701
+    def state_store(self) -> GateStateStore | None: return self._runtime.state_store  # noqa: E701
     def attach_state_store(self, state_store: GateStateStore | None) -> None:
-        if state_store is not None and not isinstance(state_store, GateStateStore): raise TypeError("state_store must be a GateStateStore")  # noqa: E701
-        with self._policy_lock: self._state_store = state_store  # noqa: E701
+        self._policy_manager.attach_state_store(state_store)
     def _clear_repo_etags(self, slug: str) -> None:
-        prefix = f"/repos/{slug}/"
-        if (etag_lock := getattr(self._client, "_etag_lock", None)) is not None and isinstance(etags := getattr(self._client, "_etags", None), dict):
-            with etag_lock:
-                for k in [k for k in etags if k.lower().startswith(prefix)]: etags.pop(k, None)  # noqa: E701
-        with self._checkpoint_lock:
-            for k in [k for k in self._checkpoint.etags if k.lower().startswith(prefix)]: self._checkpoint.etags.pop(k, None)  # noqa: E701
-    def _is_policy_auto_read_enabled(self) -> bool: return bool(getattr(self._client, "allow_policy_auto_read", False) or getattr(self._client, "allow_private_policy_read", False))  # noqa: E701
-    def _auto_read_privacy_ok(self, repo_private: bool | None) -> bool: return bool(getattr(self._client, "allow_private_policy_read", False)) or repo_private is False  # noqa: E701
-    @staticmethod
-    def _branch_tag(branch: str) -> str:
-        return hashlib.sha256(f"v{policy_parity.POLICY_PROJECTION_VERSION}:{branch}".encode("utf-8")).hexdigest()[:24]
-    @staticmethod
-    def _auto_read_actor_tag(updated_by: object) -> tuple[bool, str]:
-        a = str(updated_by or "")
-        return (True, a.split(":", 1)[1] if ":" in a else "") if (a == "github_api_auto_read" or a.startswith("github_api_auto_read:")) else (False, "")
-    def _is_auto_read_expired(self, cached_at: float | None) -> bool: return cached_at is None or (self._clock() - cached_at) >= self._policy_auto_read_ttl_seconds  # noqa: E701
+        self._policy_manager.clear_repo_etags(slug)
+    def _is_policy_auto_read_enabled(self) -> bool:
+        return self._policy_manager.is_policy_auto_read_enabled()
+    def _auto_read_privacy_ok(self, repo_private: bool | None) -> bool:
+        return self._policy_manager.auto_read_privacy_ok(repo_private)
+    _branch_tag = staticmethod(policy_parity.RepoPolicyManager.branch_tag)
+    _auto_read_actor_tag = staticmethod(policy_parity.RepoPolicyManager.auto_read_actor_tag)
+    def _is_auto_read_expired(self, cached_at: float | None) -> bool:
+        return self._policy_manager.is_auto_read_expired(cached_at)
     def _drop_mem_policy_locked(self, slug: str) -> None:
-        self._repo_policies.pop(slug, None); self._policy_branches.pop(slug, None); self._policy_cached_at.pop(slug, None)  # noqa: E702
+        self._policy_manager.drop_mem_policy_locked(slug)
     def _evict_store_policy_locked(self, slug: str, *, auto_read_only: bool) -> Exception | None:
-        if self._state_store is None: return None  # noqa: E701
-        try:
-            deleted = self._state_store.delete_repo_policy(slug, auto_read_only=auto_read_only)
-            if auto_read_only and not deleted and (actor := self._state_store.get_repo_policy_actor(slug)) is not None and not self._auto_read_actor_tag(actor)[0]:
-                self._drop_mem_policy_locked(slug); self._pinned_policy_repos.add(slug); self._policy_generations[slug] = self._policy_generations.get(slug, 0) + 1; self._clear_repo_etags(slug); self.invalidate_poll_freshness(slug)  # noqa: E702
-            self._dirty_store_policy_repos.discard(slug); return None  # noqa: E702
-        except (GateStateStoreError, sqlite3.Error) as exc:
-            self._dirty_store_policy_repos.add(slug); return exc  # noqa: E702
+        return self._policy_manager.evict_store_policy_locked(slug, auto_read_only=auto_read_only)
     def _load_policy_from_store_locked(self, slug: str, *, fail_closed: bool, default_branch: str = "", repo_private: bool | None = None) -> policy_parity.RepoPolicy | None:
-        if self._state_store is None: return None  # noqa: E701
-        if slug in self._dirty_store_policy_repos:
-            if self._evict_store_policy_locked(slug, auto_read_only=True) is not None: return policy_parity.RepoPolicy(policy_error="repo_policy_invalid") if fail_closed else None  # noqa: E701
-            if slug not in self._pinned_policy_repos: return None  # noqa: E701
-            self._dirty_store_policy_repos.discard(slug)
-        try: stored = self._state_store.get_repo_policy(slug)  # noqa: E701
-        except (GateStateStoreError, sqlite3.Error):
-            if self._is_policy_auto_read_enabled() and slug not in self._pinned_policy_repos:
-                try:
-                    if self._state_store.delete_repo_policy(slug, auto_read_only=True): return None  # noqa: E701
-                except (GateStateStoreError, sqlite3.Error): pass  # noqa: E701
-            return policy_parity.RepoPolicy(policy_error="repo_policy_invalid") if fail_closed else None
-        if stored is None: return None  # noqa: E701
-        is_auto, stored_tag = self._auto_read_actor_tag(stored.get("updated_by"))
-        if is_auto:
-            if slug in self._pinned_policy_repos or not self._is_policy_auto_read_enabled() or not self._auto_read_privacy_ok(repo_private): return None  # noqa: E701
-            if self._is_auto_read_expired(float(stored["updated_at"])) or (default_branch and stored_tag != self._branch_tag(default_branch)):
-                self._evict_store_policy_locked(slug, auto_read_only=True); return None  # noqa: E702
-        parsed = policy_parity.parse_repo_policy_projection(stored["policy"])
-        if parsed.policy_error is not None:
-            if is_auto and self._is_policy_auto_read_enabled():
-                self._evict_store_policy_locked(slug, auto_read_only=True); return None  # noqa: E702
-            return parsed if fail_closed else None
-        self._repo_policies[slug] = parsed
-        if not is_auto: self._pinned_policy_repos.add(slug)  # noqa: E701
-        else: self._policy_branches[slug], self._policy_cached_at[slug] = stored_tag, float(stored["updated_at"])  # noqa: E701
-        return parsed
+        return self._policy_manager.load_policy_from_store_locked(slug, fail_closed=fail_closed, default_branch=default_branch, repo_private=repo_private)
+    def _persist_policy_to_store_locked(self, slug: str, policy: policy_parity.RepoPolicy, projection: Mapping[str, Any], *, branch_tag: str, actor: str, now_ts: float) -> policy_parity.RepoPolicy:
+        return self._policy_manager.persist_policy_to_store_locked(slug, policy, projection, branch_tag=branch_tag, actor=actor, now_ts=now_ts)
     def get_repo_policy(self, repo: str) -> policy_parity.RepoPolicy | None:
-        slug, known_meta = normalize_repo_slug(repo), getattr(self._client, "_known_repo_meta", None)
-        repo_private = known_meta(slug)[1] if callable(known_meta) else None
-        with self._policy_lock:
-            if slug in self._repo_policies: return None if (slug not in self._pinned_policy_repos and not self._auto_read_privacy_ok(repo_private)) else self._repo_policies[slug]  # noqa: E701
-            return self._load_policy_from_store_locked(slug, fail_closed=False, repo_private=repo_private)
+        return self._policy_manager.get_repo_policy(repo)
     def set_repo_policy(self, repo: str, policy: policy_parity.RepoPolicy) -> None:
-        if not isinstance(policy, policy_parity.RepoPolicy) or policy.policy_error is not None: raise ValueError("policy must be a valid RepoPolicy without policy_error")  # noqa: E701
-        slug = self._client.allowlist.assert_allowed(repo)
-        with self._policy_lock:
-            try: row = self._state_store.get_repo_policy(slug) if self._state_store is not None else None  # noqa: E701
-            except (GateStateStoreError, sqlite3.Error): row = None  # noqa: E701
-            if row is not None and (info := self._auto_read_actor_tag(row.get("updated_by")))[0] and policy_parity.parse_repo_policy_projection(row["policy"]) == policy:
-                if slug in self._pinned_policy_repos or not self._is_policy_auto_read_enabled() or self._is_auto_read_expired(float(row["updated_at"])): return  # noqa: E701
-                self._repo_policies[slug], self._policy_branches[slug], self._policy_cached_at[slug] = policy, info[1], float(row["updated_at"])
-                self._pinned_policy_repos.discard(slug)
-            else:
-                self._drop_mem_policy_locked(slug); self._repo_policies[slug] = policy; self._pinned_policy_repos.add(slug)  # noqa: E702
-            self._policy_generations[slug] = self._policy_generations.get(slug, 0) + 1; self._dirty_store_policy_repos.discard(slug)  # noqa: E702
-            self._clear_repo_etags(slug); self.invalidate_poll_freshness(slug)  # noqa: E702
+        self._policy_manager.set_repo_policy(repo, policy)
     def invalidate_repo_policy(self, repo: str, *, auto_read_only: bool = False) -> bool:
-        slug = self._client.allowlist.assert_allowed(repo)
-        with self._policy_lock:
-            if auto_read_only and (not self._is_policy_auto_read_enabled() or slug in self._pinned_policy_repos): return False  # noqa: E701
-            store_err = self._evict_store_policy_locked(slug, auto_read_only=auto_read_only)
-            if auto_read_only and slug in self._pinned_policy_repos: return False  # noqa: E701
-            self._drop_mem_policy_locked(slug)
-            if not auto_read_only: self._pinned_policy_repos.discard(slug)  # noqa: E701
-            self._policy_generations[slug] = self._policy_generations.get(slug, 0) + 1
-            self._clear_repo_etags(slug); self.invalidate_poll_freshness(slug)  # noqa: E702
-        if store_err is not None: raise store_err  # noqa: E701
-        return True
+        return self._policy_manager.invalidate_repo_policy(repo, auto_read_only=auto_read_only)
     def _record_pr_freshness_for_policy(self, slug: str, pr_number: int, head_sha: str, updated_at: str, state: str, policy_gen: int) -> bool:
         with self._policy_lock:
             if self._policy_generations.get(slug, 0) != policy_gen: return False  # noqa: E701
@@ -2380,56 +1804,13 @@ class Reconciler:
         return (self._shadow_status_context if (self._shadow_status_context and ((rc := getattr(self._client, "_repo_status_contexts", None)) is None or rc.get(slug) == self._shadow_status_context)) else None) if (publish_context == GATE_STATUS_CONTEXT and repo_policy is not None and repo_policy.policy_error is None and repo_policy.gate_publisher_explicit and repo_policy.gate_publisher != "cloud_app") else publish_context
 
     def _resolve_repo_policy(self, slug: str, default_branch: str | None = None, *, repo_private: bool | None = None, halt_on_unauthorized: bool = True, allow_retry: bool = True) -> policy_parity.RepoPolicy | None:
-        slug, known_meta = normalize_repo_slug(slug), getattr(self._client, "_known_repo_meta", None)
-        branch = str(default_branch or "").strip() or (known_meta(slug)[0] if callable(known_meta) else "") or ""
-        branch_tag = self._branch_tag(branch) if branch else ""
-        for _attempt in range(2):
-            with self._policy_lock:
-                if slug in self._repo_policies:
-                    if slug in self._pinned_policy_repos: return self._repo_policies[slug]  # noqa: E701
-                    if not self._auto_read_privacy_ok(repo_private): self._drop_mem_policy_locked(slug)  # noqa: E701
-                    elif self._is_auto_read_expired(self._policy_cached_at.get(slug)) or (bool(branch_tag) and self._policy_branches.get(slug) != branch_tag):
-                        self._drop_mem_policy_locked(slug); self._evict_store_policy_locked(slug, auto_read_only=True)  # noqa: E702
-                    else: return self._repo_policies[slug]  # noqa: E701
-                if (from_db := self._load_policy_from_store_locked(slug, fail_closed=True, default_branch=branch, repo_private=repo_private)) is not None: return from_db  # noqa: E701
-                if not getattr(self._client, "allow_single_file_config_read", False): return None  # noqa: E701
-                auto_read, gen = self._is_policy_auto_read_enabled(), self._policy_generations.get(slug, 0)
-            if auto_read and not self._auto_read_privacy_ok(repo_private): return policy_parity.RepoPolicy(policy_error="repo_policy_private_config_required")  # noqa: E701
-            if not branch: return policy_parity.RepoPolicy(policy_error="repo_policy_invalid")  # noqa: E701
-            try:
-                fetched = self._client.get_default_branch_policy_text(slug, branch, repo_private=repo_private, halt_on_unauthorized=halt_on_unauthorized, allow_retry=allow_retry) if (not halt_on_unauthorized or not allow_retry) else self._client.get_default_branch_policy_text(slug, branch, repo_private=repo_private)
-                if not auto_read:
-                    return policy_parity.RepoPolicy(policy_error="repo_policy_not_found") if fetched is None else policy_parity.parse_repo_policy_text(fetched[0])
-            except PermissionProfileError: return policy_parity.RepoPolicy(policy_error="repo_policy_private_config_required" if repo_private is not False else "repo_policy_invalid")  # noqa: E701
-            except GitHubAPIError as exc:
-                if exc.status in {403, 404}: return policy_parity.RepoPolicy(policy_error="repo_policy_read_forbidden" if exc.status == 403 else "repo_policy_not_found")  # noqa: E701
-                raise
-            except (ValueError, UnicodeError): return policy_parity.RepoPolicy(policy_error="repo_policy_invalid")  # noqa: E701
-            if fetched is None: return policy_parity.RepoPolicy(policy_error="repo_policy_not_found")  # noqa: E701
-            policy = policy_parity.parse_repo_policy_text(text := fetched[0])
-            if policy.policy_error is not None: return policy  # noqa: E701
-            try: projection = policy_parity.export_repo_policy_projection(text)  # noqa: E701
-            except ValueError: return policy_parity.RepoPolicy(policy_error="repo_policy_invalid")  # noqa: E701
-            now_ts, actor = self._clock(), f"github_api_auto_read:{branch_tag}"
-            with self._policy_lock:
-                if slug in self._pinned_policy_repos and slug in self._repo_policies: return self._repo_policies[slug]  # noqa: E701
-                if self._policy_generations.get(slug, 0) != gen: continue  # noqa: E701
-                if slug in self._repo_policies:
-                    if self._policy_branches.get(slug) == branch_tag and not self._is_auto_read_expired(self._policy_cached_at.get(slug)) and self._auto_read_privacy_ok(repo_private): return self._repo_policies[slug]  # noqa: E701
-                    continue
-                if self._state_store is not None:
-                    try:
-                        saved = self._state_store.upsert_repo_policy(slug, projection, updated_by=actor, now=now_ts, preserve_pinned=True)
-                        self._dirty_store_policy_repos.discard(slug)
-                    except (GateStateStoreError, sqlite3.Error) as exc: return policy_parity.RepoPolicy(policy_error="repo_policy_invalid") if isinstance(exc, GateStateStoreCorruptError) else policy  # noqa: E701
-                    if not self._auto_read_actor_tag(saved.get("updated_by"))[0]:
-                        synced = policy_parity.parse_repo_policy_projection(saved["policy"])
-                        if synced.policy_error is not None: return synced  # noqa: E701
-                        self._drop_mem_policy_locked(slug); self._repo_policies[slug] = synced; self._pinned_policy_repos.add(slug)  # noqa: E702
-                        return synced
-                self._repo_policies[slug], self._policy_branches[slug], self._policy_cached_at[slug] = policy, branch_tag, now_ts
-                return policy
-        return policy_parity.RepoPolicy(policy_error="repo_policy_invalidated")
+        return self._policy_manager.resolve_repo_policy(
+            slug,
+            default_branch,
+            repo_private=repo_private,
+            halt_on_unauthorized=halt_on_unauthorized,
+            allow_retry=allow_retry,
+        )
 
     def _reconcile_active_pr_ops(
         self, snapshot: PullRequestSnapshot, pr: Mapping[str, Any], *, source: str, delivery_id: str | None,

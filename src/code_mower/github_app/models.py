@@ -7,6 +7,9 @@ from dataclasses import KW_ONLY, dataclass, field
 from typing import Any
 
 from . import policy_parity
+from .auth import OwnerActionDiagnostic
+from .client import StatusPublishResult
+from .dispatcher import DispatchReceipt
 from .profiles import GATE_STATUS_CONTEXT
 
 DEFAULT_GATE_OVERRIDE_LABEL = "gate:override"
@@ -184,10 +187,134 @@ class GateVerdict:
 
 GateEvaluator = Callable[[PullRequestSnapshot], GateVerdict]
 
+
+@dataclass(frozen=True)
+class _HeadMoved:
+    """Internal sentinel when PR head or gate-relevant PR metadata drifts mid-evaluation."""
+
+    head_sha: str
+    repo_id: int | None
+    reason: str = "head_moving"
+
+
+@dataclass(frozen=True)
+class PrReconcileResult:
+    """Structured outcome of reconciling a single PR."""
+
+    repo: str
+    pr_number: int
+    head_sha: str
+    source: str
+    profile: str
+    status: str  # "published" | "skipped_unchanged" | "skipped_fresh" | "deferred_rate_limit" | "shadow_observed" | "pr_closed" | "halted" | "error" | "head_moving" | "dispatched"
+    verdict: GateVerdict | None = None
+    publish_result: StatusPublishResult | None = None
+    stale_expected_head: bool = False
+    evaluation_passes: int = 1
+    coalesced: bool = False
+    owner_action: OwnerActionDiagnostic | None = None
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "repo": self.repo,
+            "pr_number": self.pr_number,
+            "head_sha": self.head_sha,
+            "source": self.source,
+            "profile": self.profile,
+            "status": self.status,
+            "verdict": self.verdict.to_dict() if self.verdict else None,
+            "publish_result": self.publish_result.to_dict() if self.publish_result else None,
+            "stale_expected_head": self.stale_expected_head,
+            "evaluation_passes": self.evaluation_passes,
+            "coalesced": self.coalesced,
+            "owner_action": self.owner_action.to_dict() if self.owner_action else None,
+            "error": self.error,
+        }
+
+
+@dataclass(frozen=True)
+class WebhookHandleResult:
+    """Outcome of handling one inbound GitHub webhook HTTP request."""
+
+    status: str
+    delivery_id: str
+    event_type: str
+    repo: str | None = None
+    pr_number: int | None = None
+    dispatch_receipt: DispatchReceipt | None = None
+    owner_action: OwnerActionDiagnostic | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "delivery_id": self.delivery_id,
+            "event_type": self.event_type,
+            "repo": self.repo,
+            "pr_number": self.pr_number,
+            "dispatch_receipt": (
+                self.dispatch_receipt.to_dict() if self.dispatch_receipt else None
+            ),
+            "owner_action": self.owner_action.to_dict() if self.owner_action else None,
+        }
+
+
+@dataclass(frozen=True)
+class RepoPollResult:
+    """Per-repository outcome from a single polling reconciliation sweep."""
+
+    repo: str
+    status: str  # "reconciled" | "not_modified" | "halted" | "error"
+    not_modified: bool
+    etag: str | None
+    open_pr_count: int
+    pr_results: tuple[PrReconcileResult, ...] = ()
+    owner_action: OwnerActionDiagnostic | None = None
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "repo": self.repo,
+            "status": self.status,
+            "not_modified": self.not_modified,
+            "etag": self.etag,
+            "open_pr_count": self.open_pr_count,
+            "pr_results": [item.to_dict() for item in self.pr_results],
+            "owner_action": self.owner_action.to_dict() if self.owner_action else None,
+            "error": self.error,
+        }
+
+
+@dataclass(frozen=True)
+class PollSweepReport:
+    """Aggregate report from ``Reconciler.poll_once()`` (``--once``)."""
+
+    schema: str
+    profile: str
+    observed_at: str
+    halted: bool
+    repositories: tuple[RepoPollResult, ...]
+    owner_action: OwnerActionDiagnostic | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": self.schema,
+            "profile": self.profile,
+            "observed_at": self.observed_at,
+            "halted": self.halted,
+            "repositories": [repo.to_dict() for repo in self.repositories],
+            "owner_action": self.owner_action.to_dict() if self.owner_action else None,
+        }
+
+
 __all__ = [
     "ChangedFileMetadata",
     "DEFAULT_GATE_OVERRIDE_LABEL",
     "GateEvaluator",
     "GateVerdict",
+    "PollSweepReport",
+    "PrReconcileResult",
     "PullRequestSnapshot",
+    "RepoPollResult",
+    "WebhookHandleResult",
 ]

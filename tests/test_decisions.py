@@ -637,9 +637,11 @@ Findings:
 
         self.assertEqual(decisions._PROTECTED_PATH_TARGETS, policy_parity._PROTECTED_PATH_TARGETS)
         self.assertEqual(decisions._PR_SIZE_TARGETS, policy_parity._PR_SIZE_TARGETS)
+        self.assertEqual(decisions._TEST_INTEGRITY_TARGETS, policy_parity._TEST_INTEGRITY_TARGETS)
         cases = [
             *[(alias, "protected_path", f"D-PROT-624-{HEAD_SHA[:7]}") for alias in sorted(decisions._PROTECTED_PATH_TARGETS)],
             *[(alias, "pr_size", f"D-SIZE-624-{HEAD_SHA[:7]}") for alias in sorted(decisions._PR_SIZE_TARGETS)],
+            *[(alias, "test_integrity", f"D-TEST-624-{HEAD_SHA[:7]}") for alias in sorted(decisions._TEST_INTEGRITY_TARGETS)],
         ]
         for alias, canonical, expected_id in cases:
             with (
@@ -659,9 +661,12 @@ Findings:
             if canonical == "protected_path":
                 _, ok = policy_parity.collect_trusted_decisions([comment], authorities=("repo-owner",), owner_authorities=("repo-owner",), head_sha=HEAD_SHA, pr_author="builder-bot")
                 _, bad = policy_parity.collect_trusted_decisions([comment], authorities=("repo-owner",), owner_authorities=("repo-owner",), head_sha="f" * 40, pr_author="builder-bot")
-            else:
+            elif canonical == "pr_size":
                 ok = policy_parity.has_exact_head_pr_size_waiver([comment], authorities=("repo-owner",), owner_authorities=("repo-owner",), head_sha=HEAD_SHA, pr_author="builder-bot")
                 bad = policy_parity.has_exact_head_pr_size_waiver([comment], authorities=("repo-owner",), owner_authorities=("repo-owner",), head_sha="f" * 40, pr_author="builder-bot")
+            else:
+                ok = policy_parity.has_exact_head_test_integrity_waiver([comment], authorities=("repo-owner",), owner_authorities=("repo-owner",), head_sha=HEAD_SHA, pr_author="builder-bot")
+                bad = policy_parity.has_exact_head_test_integrity_waiver([comment], authorities=("repo-owner",), owner_authorities=("repo-owner",), head_sha="f" * 40, pr_author="builder-bot")
             self.assertEqual((ok, bad), (True, False))
 
         # `code-mower gate decide` delegation and custom --ref/--head-sha/--json remain compatible.
@@ -702,17 +707,24 @@ Findings:
         for bad_argv in (
             ["--resolves", "protected_path"],
             ["--resolves", "pr_size"],
+            ["--resolves", "test_integrity"],
             ["--pr", "624", "--resolves", "protected_path", "--head-sha", HEAD_SHA, "--id", ""],
             ["--pr", "624", "--resolves", "protected_path", "--head-sha", HEAD_SHA, "--id", "   "],
             ["--pr", "624", "--resolves", "pr_size", "--head-sha", HEAD_SHA, "--id", ""],
             ["--pr", "624", "--resolves", "pr_size", "--head-sha", HEAD_SHA, "--id", "   "],
+            ["--pr", "624", "--resolves", "test_integrity", "--head-sha", HEAD_SHA, "--id", ""],
+            ["--pr", "624", "--resolves", "test_integrity", "--head-sha", HEAD_SHA, "--id", "   "],
             ["--pr", "624", "--approve-protected-path", "--head-sha", HEAD_SHA, "--id", ""],
             ["--pr", "624", "--waive", "codex:1234567890abcdef1234", "--head-sha", HEAD_SHA, "--id", "   "],
             ["--pr", "624", "--resolves", "protected_path", "--head-sha", HEAD_SHA, "--ref", old_sha],
             ["--pr", "624", "--resolves", "protected_path", "--head-sha", HEAD_SHA, "--by", "orchestrator"],
+            ["--pr", "624", "--resolves", "test_integrity", "--head-sha", HEAD_SHA, "--by", "orchestrator"],
             ["--pr", "624", "--resolves", "pr_size", "--head-sha", HEAD_SHA, "--scope", "finding"],
+            ["--pr", "624", "--resolves", "test_integrity", "--head-sha", HEAD_SHA, "--scope", "finding"],
             ["--pr", "624", "--resolves", "pr_size", "--head-sha", HEAD_SHA, "--finding-id", "codex:1234"],
+            ["--pr", "624", "--resolves", "test_integrity", "--head-sha", HEAD_SHA, "--finding-id", "codex:1234"],
             ["--pr", "624", "--approve-protected-path", "--resolves", "pr_size", "--head-sha", HEAD_SHA],
+            ["--pr", "624", "--approve-protected-path", "--resolves", "test_integrity", "--head-sha", HEAD_SHA],
         ):
             with self.subTest(bad_argv=bad_argv), mock.patch.object(decisions, "_detect_repo_slug", return_value=""), mock.patch.object(decisions, "_fetch_pr_head_sha") as m_no_fetch_bad, redirect_stderr(io.StringIO()) as err:
                 self.assertEqual(decisions.main(bad_argv), 1)

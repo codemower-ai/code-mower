@@ -10,19 +10,22 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
-from .. import audit_publication, p2_cap, vendor_families
+from .. import audit_publication, p2_cap, pr_budget, vendor_families
 from .. import auto_approve as cm_auto_approve
 from ..participants import ALIASES as PARTICIPANT_ALIASES
 from ..provider_registry import REFERENCE_PROVIDERS
 from . import policy_parity, pr_ops_parity
 from .gate_decisions import (
+    DEFAULT_PROTECTED_PATH_PREFIXES,
     _as_non_negative_int,
     _has_explicit_file_line_counts,
     _is_test_file_path,
     _matches_protected_path,
     _triggers_test_integrity_guard,
+    evaluate_snapshot_pr_budget,
 )
 from .gate_events import sanitize_builder_vendor
 from .models import (
@@ -710,3 +713,635 @@ def _evaluate_p2_cap_override(snapshot: PullRequestSnapshot, *, label_set: set[s
     p2_eval, prot_hits, independent_passed, trusted_authors = ctx
     out = policy_parity.resolve_p2_cap_verdict(p2_eval, comments=snapshot.comments, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha, protected_hits=prot_hits, independent_passed=independent_passed, trusted_authors=trusted_authors, base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at)
     return GateVerdict(snapshot.repo, snapshot.pr_number, snapshot.head_sha, out[0], out[1], reasons=out[2], p2_round=min(99, max(0, p2_eval.counted_rounds))) if out else None
+
+
+def _evaluate_ci_evidence(
+    snapshot: PullRequestSnapshot,
+) -> tuple[list[str], list[str], list[str]]:
+    """Classify non-gate exact-HEAD check runs and latest commit statuses into failing/pending/passing."""
+    failing_checks: list[str] = []
+    pending_checks: list[str] = []
+    passing_checks: list[str] = []
+    target_sha = snapshot.head_sha.lower()
+
+    for run in snapshot.check_runs:
+        name = str(run.get("name") or "").strip()
+        app_obj = run.get("app")
+        app_slug = str(app_obj.get("slug") or "") if isinstance(app_obj, Mapping) else None
+        run_id = _extract_actions_run_id(run, snapshot.repo)
+        suite_obj = run.get("check_suite")
+        raw_suite_id = suite_obj.get("id") if isinstance(suite_obj, Mapping) else None
+        run_suite_id = raw_suite_id if type(raw_suite_id) is int and raw_suite_id > 0 else None
+        wf_path = (
+            snapshot.verified_check_workflows.get((run_id, run_suite_id))
+            if run_id is not None and run_suite_id is not None
+            else None
+        )
+        if _is_internal_code_mower_check(
+            name, app_slug=app_slug, is_check_run=True, verified_workflow_path=wf_path,
+        ):
+            continue
+        run_sha = str(run.get("head_sha") or "").strip().lower()
+        if run_sha and run_sha != target_sha:
+            continue
+        status = str(run.get("status") or "").lower()
+        conclusion = str(run.get("conclusion") or "").lower()
+        if status in NON_TERMINAL_CHECK_STATUSES or status != "completed":
+            pending_checks.append(name or "check")
+        elif conclusion in FAILING_CHECK_CONCLUSIONS:
+            failing_checks.append(name or "check")
+        elif conclusion in PASSING_CHECK_CONCLUSIONS:
+            slug_l = str(app_slug or "").strip().lower()
+            is_verified_hk_passing = False
+            is_verified_non_hk = False
+            if slug_l == "github-actions" and _INTERNAL_HOUSEKEEPING_CHECK_RE.fullmatch(name.lower()) is not None:
+                if run_id is not None and run_id in snapshot.verified_housekeeping_passing_workflows:
+                    is_verified_hk_passing = True
+                elif run_id is not None and run_id in snapshot.verified_non_housekeeping_workflows:
+                    expected_non_hk_suite = snapshot.verified_non_housekeeping_workflows[run_id]
+                    is_verified_non_hk = (
+                        expected_non_hk_suite is None
+                        or run_suite_id is None
+                        or run_suite_id == expected_non_hk_suite
+                    )
+                else:
+                    # Fail closed for housekeeping-named github-actions checks when Actions
+                    # metadata is unavailable so housekeeping success never satisfies CI.
+                    is_verified_hk_passing = True
+            if is_verified_non_hk or not is_verified_hk_passing:
+                passing_checks.append(name or "check")
+        else:
+            # Fail closed on unrecognized/missing conclusions rather than treating as green.
+            pending_checks.append(name or "check")
+
+    # Evaluate latest status per non-gate CI context in snapshot.commit_statuses.
+    seen_ci_contexts: set[str] = set()
+    for st in snapshot.commit_statuses:
+        ctx = str(st.get("context") or "").strip()
+        if _is_internal_code_mower_check(ctx, is_check_run=False) or ctx in seen_ci_contexts:
+            continue
+        seen_ci_contexts.add(ctx)
+        state = str(st.get("state") or "").lower()
+        if state in {"failure", "error"}:
+            failing_checks.append(ctx or "status")
+        elif state == "success":
+            passing_checks.append(ctx or "status")
+        else:
+            pending_checks.append(ctx or "status")
+
+    return failing_checks, pending_checks, passing_checks
+
+
+def _resolve_builder_and_needed_lanes(
+    snapshot: PullRequestSnapshot,
+    label_set: set[str],
+) -> tuple[set[str], list[str]] | GateVerdict:
+    """Resolve strict builder provenance and explicitly requested ``needs-*-{audit,review}`` lanes."""
+    raw_builder_labels = [
+        label for label in label_set if label.lower().startswith("builder:")
+    ]
+    parsed_builder_lanes: set[str] = set()
+    unknown_builder_labels: list[str] = []
+    for label in raw_builder_labels:
+        suffix = label.split(":", 1)[1].strip()
+        normalized = _normalize_audit_lane(suffix)
+        if normalized in RECOGNIZED_BUILDER_LANES:
+            parsed_builder_lanes.add(normalized)
+        else:
+            unknown_builder_labels.append(label)
+
+    if not parsed_builder_lanes or unknown_builder_labels or (
+        pr_ops_parity.lineage_core.EXTERNAL_BOT_LANE in parsed_builder_lanes
+        and (
+            not snapshot.external_bot_verified
+            or pr_ops_parity.lineage_core.normalize_external_bot_author(snapshot.author) is None
+            or len(parsed_builder_lanes) != 1
+        )
+    ):
+        detail = (
+            f"unrecognized builder label(s): {', '.join(sorted(unknown_builder_labels)[:3])}"
+            if unknown_builder_labels
+            else (
+                "unverified or mixed builder:external-bot provenance"
+                if pr_ops_parity.lineage_core.EXTERNAL_BOT_LANE in parsed_builder_lanes
+                else "missing recognized builder:<lane> label"
+            )
+        )
+        return GateVerdict(
+            repo=snapshot.repo,
+            pr_number=snapshot.pr_number,
+            head_sha=snapshot.head_sha,
+            state="pending",
+            description=(
+                f"Waiting for builder provenance on {snapshot.head_sha[:7]}: {detail}"
+            )[:140],
+            reasons=("builder_provenance_missing",),
+        )
+    # builder:human and builder:external-bot establish non-LLM provenance without excluding AI audit lanes.
+    builder_lanes = parsed_builder_lanes - _NON_AGENT_BUILDER_LANES
+    needed_lanes_set: set[str] = set()
+    for label in label_set:
+        if not label.startswith("needs-"):
+            continue
+        for suffix in ("-audit", "-review"):
+            if label.endswith(suffix):
+                lane_norm = _normalize_audit_product_lane(label[len("needs-") : -len(suffix)])
+                if lane_norm:
+                    needed_lanes_set.add(lane_norm)
+                break
+    return builder_lanes, sorted(needed_lanes_set)
+
+
+def _evaluate_audit_verdicts_and_p2_cap(
+    snapshot: PullRequestSnapshot,
+    *,
+    label_set: set[str],
+    repo_owner: str,
+    passing_checks: Sequence[str],
+    effective_protected_paths: Sequence[str],
+    trusted_audit_app_slugs: Sequence[str] | frozenset[str],
+    trusted_audit_creators: Sequence[str] | frozenset[str],
+    require_changed_files: bool,
+    owner_approval_labels: frozenset[str],
+) -> tuple[dict[str, str], bool, bool] | GateVerdict:
+    """Collect exact-HEAD audit verdicts, topic waivers, and resolve blocked / P2-cap verdicts."""
+    target_sha = snapshot.head_sha.lower()
+    exact_head_verdicts = extract_exact_head_audit_verdicts(
+        snapshot,
+        trusted_audit_app_slugs=trusted_audit_app_slugs,
+        trusted_audit_creators=trusted_audit_creators,
+    )
+    trusted_app_slugs_lower, trusted_creators_lower = validate_trusted_audit_identities(
+        trusted_audit_app_slugs=trusted_audit_app_slugs,
+        trusted_audit_creators=trusted_audit_creators,
+    )
+    pr_author_lower = str(snapshot.author or "").strip().lower()
+    is_trusted_cr = (
+        (
+            lambda r: _is_trusted_audit_check_run(
+                r,
+                pr_author=pr_author_lower,
+                trusted_creators_lower=trusted_creators_lower,
+                trusted_app_slugs_lower=trusted_app_slugs_lower,
+            )
+        )
+        if trusted_app_slugs_lower
+        else None
+    )
+    blk_sevs = policy_parity.effective_snapshot_blocker_severities(
+        snapshot, _snapshot_changed_paths(snapshot)
+    )
+    p2_enabled = bool(snapshot.repo_policy and snapshot.repo_policy.p2_round_limit is not None)
+    allow_solo_self = _has_recognized_agent_builder_provenance(snapshot.labels)
+    allow_solo_org = _allow_solo_org(snapshot.repo_policy, repo_owner_type=snapshot.repo_owner_type)
+    decision_waived_lanes, protected_path_waived, p2_entries, pub_blocked_lanes = (
+        policy_parity.collect_publication_signals(
+            snapshot,
+            exact_head_verdicts=exact_head_verdicts,
+            collect_p2_history=p2_enabled,
+            norm_lane=_normalize_audit_product_lane,
+            allow_solo_owner_self=allow_solo_self,
+            repo_owner=repo_owner,
+            allow_solo_org=allow_solo_org,
+            is_trusted_check_run=is_trusted_cr,
+            blocker_severities=blk_sevs,
+        )
+    )
+    owners = policy_parity.merge_decision_authorities(
+        snapshot.repo_policy.owner_logins if snapshot.repo_policy is not None else (),
+        snapshot.owner_logins,
+    )
+    test_integrity_waived = policy_parity.has_exact_head_test_integrity_waiver(
+        snapshot.comments,
+        authorities=policy_parity.effective_decision_authorities(snapshot, owners=owners),
+        owner_authorities=owners,
+        head_sha=snapshot.head_sha,
+        pr_author=snapshot.author,
+        base_ref=snapshot.base_ref,
+        base_sha=snapshot.base_sha,
+        latest_base_change_at=snapshot.latest_base_change_at,
+        allow_solo_owner_self=allow_solo_self,
+        repo_owner=repo_owner,
+        allow_solo_org=allow_solo_org,
+    )
+    blocked_labels = sorted(
+        label
+        for label in label_set
+        if label.endswith(("-audit-blocked", "-review-blocked"))
+        and _normalize_audit_product_lane(
+            label.removesuffix("-audit-blocked").removesuffix("-review-blocked")
+        )
+        not in decision_waived_lanes
+    )
+    blocked_head_lanes = sorted(
+        lane for lane, state in exact_head_verdicts.items() if state == "blocked"
+    )
+    if blocked_labels or blocked_head_lanes:
+        structured_cr_lanes = (
+            policy_parity.structured_blocked_check_run_lanes(
+                snapshot,
+                is_trusted_check_run=is_trusted_cr,
+                norm_lane=_normalize_audit_product_lane,
+                blocker_severities=blk_sevs,
+            )
+            if is_trusted_cr is not None
+            else frozenset()
+        )
+        non_pub_runs = tuple(
+            r
+            for r in snapshot.check_runs
+            if not (
+                structured_cr_lanes
+                and str(r.get("name") or "").strip().startswith(AUDIT_STATUS_PREFIX)
+                and (not (rsha := str(r.get("head_sha") or "").strip().lower()) or rsha == target_sha)
+                and _normalize_audit_product_lane(
+                    str(r.get("name") or "").strip()[len(AUDIT_STATUS_PREFIX) :]
+                )
+                in structured_cr_lanes
+            )
+        )
+        non_pub_states = extract_exact_head_audit_verdicts(
+            replace(snapshot, check_runs=non_pub_runs),
+            trusted_audit_app_slugs=trusted_audit_app_slugs,
+            trusted_audit_creators=trusted_audit_creators,
+        )
+        has_test_approval = (
+            snapshot.owner_approved
+            or bool(owner_approval_labels and (label_set & owner_approval_labels))
+            or (test_integrity_waived and not snapshot.owner_changes_requested)
+        )
+        if (
+            p2_enabled
+            and snapshot.repo_policy is not None
+            and passing_checks
+            and not any(st in {"blocked", "pending"} for st in non_pub_states.values())
+            and set(blocked_head_lanes).issubset(pub_blocked_lanes)
+            and (
+                p2_v := _evaluate_p2_cap_override(
+                    snapshot,
+                    label_set=label_set,
+                    blocked_head_lanes=blocked_head_lanes,
+                    pub_blocked_lanes=pub_blocked_lanes,
+                    exact_head_verdicts=exact_head_verdicts,
+                    p2_entries=p2_entries,
+                    require_changed_files=require_changed_files,
+                    protected_paths=effective_protected_paths,
+                    has_test_integrity_approval=has_test_approval,
+                    trusted_audit_creators=frozenset(trusted_audit_creators),
+                )
+            )
+            is not None
+        ):
+            return p2_v
+        details = sorted(set(blocked_labels + [f"{lane}:blocked" for lane in blocked_head_lanes]))
+        return GateVerdict(
+            repo=snapshot.repo,
+            pr_number=snapshot.pr_number,
+            head_sha=snapshot.head_sha,
+            state="failure",
+            description=f"Audit blocked: {', '.join(details[:3])}",
+            reasons=("audit_blocked",),
+            p2_round=_count_p2_rounds_for_telemetry(
+                snapshot,
+                label_set=label_set,
+                blocked_head_lanes=blocked_head_lanes,
+                p2_entries=p2_entries,
+                passing_checks=bool(passing_checks),
+            ),
+        )
+    return exact_head_verdicts, protected_path_waived, test_integrity_waived
+
+
+def _evaluate_changed_files_guardrails(
+    snapshot: PullRequestSnapshot,
+    *,
+    label_set: set[str],
+    require_changed_files: bool,
+    effective_protected_paths: Sequence[str],
+    owner_approval_labels: frozenset[str],
+    protected_path_waived: bool,
+    test_integrity_waived: bool,
+) -> GateVerdict | None:
+    """Enforce changed-file completeness, protected-path approval, and test-integrity guardrails."""
+    if require_changed_files and (snapshot.changed_files_incomplete or snapshot.changed_files is None):
+        if snapshot.changed_files_incomplete:
+            return GateVerdict(
+                repo=snapshot.repo,
+                pr_number=snapshot.pr_number,
+                head_sha=snapshot.head_sha,
+                state="pending",
+                description=(
+                    f"Policy evidence incomplete: changed-file metadata truncated or count "
+                    f"mismatched for {snapshot.head_sha[:7]}."
+                )[:140],
+                reasons=("changed_file_metadata_incomplete",),
+            )
+        return GateVerdict(
+            repo=snapshot.repo,
+            pr_number=snapshot.pr_number,
+            head_sha=snapshot.head_sha,
+            state="pending",
+            description=(
+                f"Policy evidence unavailable: changed-file metadata missing for "
+                f"{snapshot.head_sha[:7]}."
+            ),
+            reasons=("policy_evidence_unavailable",),
+        )
+
+    if snapshot.changed_files is not None:
+        normalized_files = [
+            entry
+            for raw in snapshot.changed_files
+            if (entry := _normalize_changed_file_entry(raw)) is not None
+        ]
+        has_owner_approval = snapshot.owner_approved or bool(
+            owner_approval_labels and (label_set & owner_approval_labels)
+        )
+        has_prot_approval = has_owner_approval or (
+            protected_path_waived and not snapshot.owner_changes_requested
+        )
+        has_test_approval = has_owner_approval or (
+            test_integrity_waived and not snapshot.owner_changes_requested
+        )
+        if not has_prot_approval:
+            protected_hits = sorted(
+                {
+                    path
+                    for entry in normalized_files
+                    for path in (
+                        (entry.filename, entry.previous_filename)
+                        if entry.previous_filename
+                        else (entry.filename,)
+                    )
+                    if _matches_protected_path(path, effective_protected_paths)
+                }
+            )
+            if protected_hits:
+                return GateVerdict(
+                    repo=snapshot.repo,
+                    pr_number=snapshot.pr_number,
+                    head_sha=snapshot.head_sha,
+                    state="pending",
+                    description=(
+                        f"Owner action required: protected path modified "
+                        f"({', '.join(protected_hits[:2])})."
+                    )[:140],
+                    reasons=("protected_path_owner_approval_required",),
+                )
+        if not has_test_approval:
+            test_integrity_hits = sorted(
+                {
+                    (
+                        entry.previous_filename
+                        if entry.previous_filename
+                        and _is_test_file_path(entry.previous_filename)
+                        and not _is_test_file_path(entry.filename)
+                        else entry.filename
+                    )
+                    for entry in normalized_files
+                    if _triggers_test_integrity_guard(entry)
+                }
+            )
+            if test_integrity_hits:
+                return GateVerdict(
+                    repo=snapshot.repo,
+                    pr_number=snapshot.pr_number,
+                    head_sha=snapshot.head_sha,
+                    state="failure",
+                    description=(
+                        f"Owner action required: test integrity guard triggered "
+                        f"({', '.join(test_integrity_hits[:2])})."
+                    )[:140],
+                    reasons=("test_integrity_guard_triggered",),
+                )
+    return None
+
+
+def default_metadata_gate_evaluator(
+    snapshot: PullRequestSnapshot,
+    *,
+    trusted_audit_app_slugs: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_APP_SLUGS,
+    trusted_audit_creators: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_CREATORS,
+    require_changed_files: bool = True,
+    protected_path_prefixes: Sequence[str] = DEFAULT_PROTECTED_PATH_PREFIXES,
+    owner_approval_labels: frozenset[str] = frozenset(),
+    budget_thresholds: pr_budget.PrBudgetThresholds | None = None,
+    scorecard=None,
+    now=None,
+) -> GateVerdict:
+    verdict = _evaluate_metadata_gate_core(
+        snapshot,
+        trusted_audit_app_slugs=trusted_audit_app_slugs,
+        trusted_audit_creators=trusted_audit_creators,
+        require_changed_files=require_changed_files,
+        protected_path_prefixes=protected_path_prefixes,
+        owner_approval_labels=owner_approval_labels,
+    )
+    decision = _evaluate_optional_auto_approve(
+        snapshot,
+        verdict=verdict,
+        trusted_audit_app_slugs=trusted_audit_app_slugs,
+        trusted_audit_creators=trusted_audit_creators,
+        scorecard=scorecard,
+        now=now,
+    )
+    verdict = replace(
+        verdict,
+        auto_approve_eligible=decision.eligible,
+        auto_approve_demoted=decision.demoted,
+        auto_approve=decision.to_dict(),
+    )
+    budget_report = evaluate_snapshot_pr_budget(snapshot, thresholds=budget_thresholds)
+    if budget_report is None:
+        return verdict
+    return replace(
+        verdict,
+        pr_budget=budget_report.to_dict(),
+        pr_budget_summary=pr_budget.format_pr_budget_summary(budget_report).strip(),
+    )
+
+
+def _evaluate_metadata_gate_core(
+    snapshot: PullRequestSnapshot,
+    *,
+    trusted_audit_app_slugs: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_APP_SLUGS,
+    trusted_audit_creators: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_CREATORS,
+    require_changed_files: bool = True,
+    protected_path_prefixes: Sequence[str] = DEFAULT_PROTECTED_PATH_PREFIXES,
+    owner_approval_labels: frozenset[str] = frozenset(),
+) -> GateVerdict:
+    """Deterministic metadata-only merge-bar evaluator enforcing exact-HEAD and green CI.
+
+    Checks (fail-closed):
+    - Draft PR -> ``pending``.
+    - Non-gate CI check runs AND latest per-context commit statuses failing ->
+      ``failure``; non-terminal/pending -> ``pending``.
+    - Any ``*-audit-blocked`` label or exact-HEAD blocked verdict -> ``failure``.
+    - Independent cross-vendor exact-HEAD audit PASS evidence bound to
+      ``snapshot.head_sha`` (excluding PR builder lane) -> ``success`` only when
+      all required independent lanes have exact-HEAD PASS evidence; PR labels
+      alone never produce ``success``.
+    """
+
+    if snapshot.draft:
+        return GateVerdict(
+            repo=snapshot.repo,
+            pr_number=snapshot.pr_number,
+            head_sha=snapshot.head_sha,
+            state="pending",
+            description="PR is in draft; waiting until ready for review.",
+            reasons=("pr_draft",),
+        )
+    owner_holds = sorted(lbl for lbl in snapshot.labels if lbl.strip().lower() in _OWNER_HOLD_LABELS)
+    if owner_holds:
+        return GateVerdict(
+            repo=snapshot.repo,
+            pr_number=snapshot.pr_number,
+            head_sha=snapshot.head_sha,
+            state="pending",
+            description=f"{owner_holds[0]}: waiting on owner",
+            reasons=("owner_hold_label",),
+        )
+    if snapshot.repo_policy is not None and snapshot.repo_policy.policy_error and not snapshot.invalid_gate_override_reason:
+        return GateVerdict(
+            repo=snapshot.repo,
+            pr_number=snapshot.pr_number,
+            head_sha=snapshot.head_sha,
+            state="pending",
+            description=f"Default-branch .code-mower/policy.yml policy unavailable ({snapshot.repo_policy.policy_error})."[:140],
+            reasons=(snapshot.repo_policy.policy_error,),
+        )
+    repo_owner = snapshot.repo.split("/", 1)[0].lower() if "/" in snapshot.repo else ""
+    size_verdict = _pr_size_guardrail(snapshot, repo_owner)
+    if size_verdict and (not snapshot.invalid_gate_override_reason or "pr_size_exceeded" in size_verdict.reasons):
+        return size_verdict
+    if snapshot.invalid_gate_override_reason:
+        return GateVerdict(
+            repo=snapshot.repo,
+            pr_number=snapshot.pr_number,
+            head_sha=snapshot.head_sha,
+            state="failure",
+            description=f"Owner gate override label is invalid or stale for {snapshot.head_sha[:7]}.",
+            reasons=(snapshot.invalid_gate_override_reason,),
+        )
+
+    failing_checks, pending_checks, passing_checks = _evaluate_ci_evidence(snapshot)
+    if failing_checks:
+        return GateVerdict(
+            repo=snapshot.repo,
+            pr_number=snapshot.pr_number,
+            head_sha=snapshot.head_sha,
+            state="failure",
+            description=f"CI checks failed: {', '.join(sorted(set(failing_checks))[:3])}",
+            reasons=("ci_failed",),
+        )
+    if pending_checks:
+        return GateVerdict(
+            repo=snapshot.repo,
+            pr_number=snapshot.pr_number,
+            head_sha=snapshot.head_sha,
+            state="pending",
+            description=f"Waiting for CI checks: {', '.join(sorted(set(pending_checks))[:3])}",
+            reasons=("ci_pending",),
+        )
+
+    label_set = set(snapshot.labels)
+    effective_protected_paths = (
+        tuple(dict.fromkeys((*protected_path_prefixes, *snapshot.repo_policy.protected_paths)))
+        if snapshot.repo_policy is not None
+        else protected_path_prefixes
+    )
+    audit_res = _evaluate_audit_verdicts_and_p2_cap(
+        snapshot,
+        label_set=label_set,
+        repo_owner=repo_owner,
+        passing_checks=passing_checks,
+        effective_protected_paths=effective_protected_paths,
+        trusted_audit_app_slugs=trusted_audit_app_slugs,
+        trusted_audit_creators=trusted_audit_creators,
+        require_changed_files=require_changed_files,
+        owner_approval_labels=owner_approval_labels,
+    )
+    if isinstance(audit_res, GateVerdict):
+        return audit_res
+    exact_head_verdicts, protected_path_waived, test_integrity_waived = audit_res
+
+    if not passing_checks:
+        return GateVerdict(
+            repo=snapshot.repo,
+            pr_number=snapshot.pr_number,
+            head_sha=snapshot.head_sha,
+            state="pending",
+            description=f"Waiting for affirmative CI evidence on {snapshot.head_sha[:7]}.",
+            reasons=("ci_missing",),
+        )
+
+    lane_res = _resolve_builder_and_needed_lanes(snapshot, label_set)
+    if isinstance(lane_res, GateVerdict):
+        return lane_res
+    builder_lanes, needed_lanes = lane_res
+
+    # Require exact-HEAD PASS evidence; PR labels alone never grant merge authority.
+    def _excluded_by_builder(lane: str) -> bool:
+        return lane in builder_lanes or any(
+            vendor_families.same_vendor_family(lane, builder) for builder in builder_lanes
+        )
+
+    exact_head_passed = {
+        lane for lane, state in exact_head_verdicts.items() if state == "pass"
+    }
+    independent_passed = sorted(
+        lane for lane in exact_head_passed if not _excluded_by_builder(lane)
+    )
+
+    if needed_lanes:
+        missing = [
+            lane
+            for lane in needed_lanes
+            if not _excluded_by_builder(lane) and lane not in exact_head_passed
+        ]
+        if missing:
+            return GateVerdict(
+                repo=snapshot.repo,
+                pr_number=snapshot.pr_number,
+                head_sha=snapshot.head_sha,
+                state="pending",
+                description=(
+                    f"Waiting for exact-HEAD independent audit ({snapshot.head_sha[:7]}): "
+                    f"{', '.join(missing)}"
+                ),
+                reasons=("audit_pending",),
+            )
+
+    if not independent_passed:
+        return GateVerdict(
+            repo=snapshot.repo,
+            pr_number=snapshot.pr_number,
+            head_sha=snapshot.head_sha,
+            state="pending",
+            description=(
+                f"Waiting for exact-HEAD independent review verdict for {snapshot.head_sha[:7]}."
+            ),
+            reasons=("independent_review_required",),
+        )
+
+    guardrail_verdict = _evaluate_changed_files_guardrails(
+        snapshot,
+        label_set=label_set,
+        require_changed_files=require_changed_files,
+        effective_protected_paths=effective_protected_paths,
+        owner_approval_labels=owner_approval_labels,
+        protected_path_waived=protected_path_waived,
+        test_integrity_waived=test_integrity_waived,
+    )
+    if guardrail_verdict is not None:
+        return guardrail_verdict
+
+    return GateVerdict(
+        repo=snapshot.repo,
+        pr_number=snapshot.pr_number,
+        head_sha=snapshot.head_sha,
+        state="success",
+        description=f"Independent exact-HEAD gate passed ({', '.join(independent_passed)}).",
+        reasons=("gate_passed",),
+    )
