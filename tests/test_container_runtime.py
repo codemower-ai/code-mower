@@ -1852,6 +1852,13 @@ class LinuxRunnerLabelParityTests(unittest.TestCase):
         )
 
     def test_contradictory_local_audit_runner_label_rejected_for_gate_health_consistency(self) -> None:
+        cfg = code_mower_config.load_config(EXAMPLE_CONFIG_PATH)
+        cfg["owner_surface"]["local_audit_runner_label"] = "code-mower-audit"
+        cfg["owner_surface"]["local_audit_runner_labels"] = ["self-hosted", "linux", "x64", "code-mower-linux-audit"]
+        self.assertTrue(any(i.path == "owner_surface.local_audit_runner_label" for i in code_mower_config.validate_config(cfg)))
+        cfg["owner_surface"]["local_audit_runner_label"] = "code-mower-linux-audit"
+        self.assertEqual(code_mower_config.validate_config(cfg), [])
+
         # Online macOS runner with the same custom label must NOT suppress missing Linux runner alert.
         macos_only_runners = [
             {
