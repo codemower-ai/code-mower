@@ -900,10 +900,19 @@ _MISMATCHED_GITHUB_APP_ENVS = (
     "CODE_MOWER_GITHUB_APP_PRIVATE_KEY_PATH",
 )
 _GITHUB_APP_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
-_GITHUB_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+_GITHUB_REPO_SEGMENT_RE = re.compile(r"\A[A-Za-z0-9._-]+\Z")
 _REPO_ALLOWLIST_MODES = frozenset({"shadow", "active"})
 _MAX_POSITIVE_INT_DIGITS = 19
 _MAX_GITHUB_ID = (1 << 63) - 1
+
+
+def _is_valid_repo_entry(entry: str, *, allow_wildcard: bool = False) -> bool:
+    owner, sep, name = entry.strip().lower().partition("/")
+    if not sep or "/" in name or not owner or owner in {".", ".."} or ".." in owner or _GITHUB_REPO_SEGMENT_RE.fullmatch(owner) is None:
+        return False
+    if name == "*":
+        return allow_wildcard
+    return bool(name) and name not in {".", ".."} and ".." not in name and _GITHUB_REPO_SEGMENT_RE.fullmatch(name) is not None
 
 
 def _is_positive_int_string(value: str) -> bool:
@@ -917,10 +926,14 @@ def _parse_repo_allowlist_slugs(raw: str) -> frozenset[str] | None:
         if sep and (":" in mode or mode.strip().lower() not in _REPO_ALLOWLIST_MODES):
             return None
         slug = slug_raw.strip().lower()
-        if not _GITHUB_REPO_SLUG_RE.fullmatch(slug):
+        if not _is_valid_repo_entry(slug, allow_wildcard=True):
             return None
         slugs.add(slug)
-    return frozenset(slugs)
+    return frozenset(slugs) if slugs else None
+
+
+def _allowlist_matches_repo(allowed_entries: frozenset[str], repo_slug: str) -> bool:
+    return repo_slug in allowed_entries or f"{repo_slug.split('/', 1)[0]}/*" in allowed_entries
 
 
 def _parse_installation_ids(raw: str) -> tuple[tuple[int, ...], tuple[str, ...]] | None:
@@ -933,7 +946,7 @@ def _parse_installation_ids(raw: str) -> tuple[tuple[int, ...], tuple[str, ...]]
         raw_repo, sep, raw_id = token.partition("=")
         if sep:
             repo_slug = raw_repo.strip().lower()
-            if not _GITHUB_REPO_SLUG_RE.fullmatch(repo_slug):
+            if not _is_valid_repo_entry(repo_slug, allow_wildcard=False):
                 return None
             id_token = raw_id.strip()
         else:
@@ -1075,9 +1088,9 @@ def check_container_github_identity(
                         if allowed_repos is None:
                             app_issues.append(
                                 f"invalid {GITHUB_APP_REPO_ALLOWLIST_ENV} "
-                                "(expected comma-separated owner/repo[:shadow|:active] entries)"
+                                "(expected comma-separated owner/repo or owner/*[:shadow|:active] entries)"
                             )
-                        elif any(repo not in allowed_repos for repo in mapped_repos):
+                        elif any(not _allowlist_matches_repo(allowed_repos, repo) for repo in mapped_repos):
                             app_issues.append(
                                 f"invalid {GITHUB_APP_INSTALLATION_IDS_ENV} "
                                 f"(mapped repository not in {GITHUB_APP_REPO_ALLOWLIST_ENV})"

@@ -16,6 +16,7 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
+from .. import builder_lineage
 from .auth import (
     GitHubAppAuthError,
     InstallationPermissionError,
@@ -151,20 +152,38 @@ def emit_worker_heartbeats(
         return 0
 
 
+def _pollable_repositories(reconciler: Any) -> tuple[str, ...]:
+    """Return concrete repositories eligible for polling (never literal ``owner/*``)."""
+    allowlist = reconciler._client.allowlist
+    tp = getattr(reconciler._client, "token_provider", None)
+    ordered = list(tp.known_repositories()) if callable(getattr(tp, "known_repositories", None)) else list(allowlist.concrete_repositories)
+    seen = set(ordered)
+    with reconciler._checkpoint_lock:
+        observed = sorted(reconciler._checkpoint.open_prs_by_repo)
+    for raw in observed:
+        if raw not in seen and allowlist.contains(raw):
+            slug = normalize_repo_slug(raw)
+            if slug not in seen:
+                seen.add(slug)
+                ordered.append(slug)
+    return tuple(ordered)
+
+
 def recommended_poll_interval_seconds(reconciler: Any, base_interval_seconds: int = 120) -> int:
     """Compute an adaptive poll interval bounded to stay inside installation rate limits."""
 
     base = max(10, int(base_interval_seconds))
+    pollable = _pollable_repositories(reconciler)
     with reconciler._checkpoint_lock:
         open_pr_count = sum(
             len(prs) for prs in reconciler._checkpoint.open_prs_by_repo.values()
         )
-    repo_count = max(1, len(reconciler._client.allowlist.repositories))
+    repo_count = max(1, len(pollable))
     sweep_cost = max(1, repo_count + open_pr_count * ESTIMATED_REQUESTS_PER_PR)
 
     rls = [
         rl
-        for r in reconciler._client.allowlist.repositories
+        for r in pollable
         if not reconciler._client.token_provider.is_halted_for(repo=r)
         and (rl := reconciler._client.last_rate_limit_for(r)) is not None
     ]
@@ -238,8 +257,8 @@ def has_housekeeping_lookup_headroom(
     effective_remaining = rate_limit.remaining
     if initial_remaining is not None:
         effective_remaining = min(effective_remaining, initial_remaining - uncached_lookups)
+    allowlisted = _pollable_repositories(reconciler)
     with reconciler._checkpoint_lock:
-        allowlisted = reconciler._client.allowlist.repositories
         inventoried_repos = sum(
             1 for r in allowlisted if r in reconciler._checkpoint.open_prs_by_repo
         )
@@ -275,7 +294,7 @@ def poll_once(
     """Run one deterministic polling reconciliation sweep over allowlisted repositories."""
 
     if repos is None:
-        target_repos = reconciler._client.allowlist.repositories
+        target_repos = _pollable_repositories(reconciler)
     else:
         validated: list[str] = []
         for raw_repo in repos:
@@ -534,6 +553,26 @@ def poll_once(
                     profile=reconciler._client.profile.name,
                     status="error",
                     error="dispatch_failed",
+                )
+            except builder_lineage.ContractError as exc:
+                # Isolate malformed per-PR builder lineage contracts so one bad PR
+                # cannot abort the poll sweep for remaining PRs and repositories.
+                LOGGER.warning(
+                    "Isolated builder lineage ContractError during poll for %s#%d (%s)",
+                    slug,
+                    pr_num,
+                    type(exc).__name__,
+                )
+                with reconciler._checkpoint_lock:
+                    cached_head = reconciler._checkpoint.pr_heads.get(f"{slug}#{pr_num}", pr_head)
+                pr_res = PrReconcileResult(
+                    repo=slug,
+                    pr_number=pr_num,
+                    head_sha=cached_head,
+                    source="poll",
+                    profile=reconciler._client.profile.name,
+                    status="error",
+                    error="lineage_contract_error",
                 )
             except (GitHubAPIError, GitHubAppAuthError) as exc:
                 # Isolate single-PR transient API, rate-limit, or 5xx/network token-exchange

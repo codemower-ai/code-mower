@@ -35,6 +35,9 @@ from urllib.parse import quote, urlsplit
 from .profiles import (
     PROFILE_SHADOW,
     PermissionProfile,
+    is_owner_wildcard,
+    is_valid_repo_allowlist_entry,
+    is_valid_repo_slug,
     validate_granted_permissions,
 )
 
@@ -196,12 +199,21 @@ def _validate_api_base_url(url: str) -> str:
 
 
 def normalize_repo_slug(repo: str) -> str:
-    """Validate and normalize an ``owner/repo`` repository slug."""
+    """Validate and normalize a concrete ``owner/repo`` repository slug."""
 
-    cleaned = str(repo or "").strip().lower()
-    if not _REPO_SLUG_RE.match(cleaned):
+    raw = str(repo or "")
+    if not is_valid_repo_slug(raw):
         raise RepositoryNotAllowedError(f"invalid repository slug: {repo!r}")
-    return cleaned
+    return raw.strip().lower()
+
+
+def normalize_repo_allowlist_entry(entry: str) -> str:
+    """Validate and normalize a concrete ``owner/repo`` slug or ``owner/*`` wildcard."""
+
+    raw = str(entry or "")
+    if not is_valid_repo_allowlist_entry(raw):
+        raise RepositoryNotAllowedError(f"invalid repository allowlist entry: {entry!r}")
+    return raw.strip().lower()
 
 
 @dataclass(frozen=True)
@@ -214,13 +226,13 @@ class RepositoryAllowlist:
         normalized: list[str] = []
         seen: set[str] = set()
         for raw in self.repositories:
-            slug = normalize_repo_slug(raw)
-            if slug not in seen:
-                seen.add(slug)
-                normalized.append(slug)
+            entry = normalize_repo_allowlist_entry(raw)
+            if entry not in seen:
+                seen.add(entry)
+                normalized.append(entry)
         if not normalized:
             raise RepositoryNotAllowedError(
-                "repository_allowlist must contain at least one owner/repo entry"
+                "repository_allowlist must contain at least one owner/repo or owner/* entry"
             )
         object.__setattr__(self, "repositories", tuple(normalized))
 
@@ -229,26 +241,46 @@ class RepositoryAllowlist:
         entries = tuple(item.strip() for item in str(raw or "").split(",") if item.strip())
         return cls(entries)
 
+    @property
+    def concrete_repositories(self) -> tuple[str, ...]:
+        return tuple(e for e in self.repositories if not is_owner_wildcard(e))
+
+    @property
+    def wildcard_owners(self) -> frozenset[str]:
+        return frozenset(e.split("/", 1)[0] for e in self.repositories if is_owner_wildcard(e))
+
+    @property
+    def has_wildcards(self) -> bool:
+        return any(is_owner_wildcard(e) for e in self.repositories)
+
     def contains(self, repo: str) -> bool:
         try:
             slug = normalize_repo_slug(repo)
         except RepositoryNotAllowedError:
             return False
-        return slug in self.repositories
+        return slug in self.repositories or slug.split("/", 1)[0] in self.wildcard_owners
 
     def assert_allowed(self, repo: str) -> str:
         slug = normalize_repo_slug(repo)
-        if slug not in self.repositories:
-            raise RepositoryNotAllowedError(
-                f"repository {slug!r} is outside the configured allowlist"
-            )
+        if not (slug in self.repositories or slug.split("/", 1)[0] in self.wildcard_owners):
+            raise RepositoryNotAllowedError(f"repository {slug!r} is outside the configured allowlist")
         return slug
 
-    def single_owner_repo_names(self) -> tuple[str, ...] | None:
-        """Return short repo names when all allowlisted repos share one owner."""
+    def assert_allowed_entry(self, entry: str) -> str:
+        normalized = normalize_repo_allowlist_entry(entry)
+        if is_owner_wildcard(normalized):
+            if normalized not in self.repositories:
+                raise RepositoryNotAllowedError(f"repository wildcard {normalized!r} is outside the configured allowlist")
+            return normalized
+        return self.assert_allowed(normalized)
 
-        owners = {slug.split("/", 1)[0] for slug in self.repositories}
-        if len(owners) != 1:
+    def single_owner(self) -> str | None:
+        owners = {entry.split("/", 1)[0] for entry in self.repositories}
+        return next(iter(owners)) if len(owners) == 1 else None
+
+    def single_owner_repo_names(self) -> tuple[str, ...] | None:
+        """Return short repo names when all allowlisted repos are concrete and share one owner."""
+        if self.has_wildcards or self.single_owner() is None:
             return None
         return tuple(slug.split("/", 1)[1] for slug in self.repositories)
 
@@ -844,7 +876,7 @@ class InstallationTokenProvider:
         with self._lock:
             return self._token_refresh_count
 
-    def _default_iid(self) -> int | None: return self._config.installation_id if (self._config.installation_id is not None and self._config.repository_allowlist.single_owner_repo_names() is not None and not ((set(self._config.installation_ids) | set(self._config.repo_installations.values())) - {self._config.installation_id})) else None  # noqa: E701
+    def _default_iid(self) -> int | None: return self._config.installation_id if (self._config.installation_id is not None and self._config.repository_allowlist.single_owner() is not None and not ((set(self._config.installation_ids) | set(self._config.repo_installations.values())) - {self._config.installation_id})) else None  # noqa: E701
     def _pinned_iids(self) -> set[int] | None: return ({i for i in (self._config.installation_id, *self._config.installation_ids, *self._config.repo_installations.values()) if i is not None} if (self._config.installation_id is not None or self._config.installation_ids) else None)  # noqa: E701
     def _slot_locked(self, iid: int) -> _InstallationSlot: return self._slots.setdefault(iid, _InstallationSlot(iid))  # noqa: E701
     def _call_unlocked(self, fn: Callable[..., Any], *args: Any) -> Any:
@@ -860,7 +892,30 @@ class InstallationTokenProvider:
         if installation_id is not None: return s.owner_action if (s := self._slots.get(installation_id)) is not None and s.halted else None  # noqa: E701
         if repo is not None: return None  # noqa: E701
         return next((self._slots[i].owner_action for i in sorted(self._slots) if self._slots[i].halted and self._slots[i].owner_action), None) or next((self._repo_discovery_errors[s] for s in sorted(self._repo_discovery_errors)), None)
-    def _is_all_halted_locked(self) -> bool: return self._global_owner_action is not None or all(r in self._repo_discovery_errors or ((i := self._repo_installations.get(r, self._default_iid())) is not None and (s := self._slots.get(i)) is not None and s.halted) for r in self._config.repository_allowlist.repositories)  # noqa: E701
+    def _is_all_halted_locked(self) -> bool:
+        if self._global_owner_action is not None:
+            return True
+        al, default_iid = self._config.repository_allowlist, self._default_iid()
+        slot_halted = lambda iid: (s := self._slots.get(iid)) is not None and s.halted  # noqa: E731
+        if not all(r in self._repo_discovery_errors or ((i := self._repo_installations.get(r, default_iid)) is not None and slot_halted(i)) for r in al.concrete_repositories):
+            return False
+        if not al.has_wildcards:
+            return True
+        if (pinned := self._pinned_iids()) is not None and all(slot_halted(i) for i in pinned):
+            return True
+        for owner in al.wildcard_owners:
+            iids = {iid for r, iid in self._repo_installations.items() if r.split("/", 1)[0] == owner}
+            if default_iid is not None and al.single_owner() == owner:
+                iids.add(default_iid)
+            if not iids or not all(slot_halted(i) for i in iids):
+                return False
+        return True
+
+    def known_repositories(self) -> tuple[str, ...]:
+        """Return concrete repos from allowlist plus known installation mappings."""
+        with self._lock:
+            al = self._config.repository_allowlist
+            return tuple(dict.fromkeys((*al.concrete_repositories, *(s for s in sorted(self._repo_installations) if al.contains(s)))))
     def installation_ids(self) -> tuple[int, ...]:
         with self._lock: return tuple(sorted(self._slots))  # noqa: E701
     def mapped_installation_id(self, repo: str) -> int | None:
@@ -875,7 +930,7 @@ class InstallationTokenProvider:
         if (pinned := self._pinned_iids()) is not None and installation_id not in pinned: raise GitHubAppAuthError(f"installation_id {installation_id} is not in configured installations")  # noqa: E701
         with self._lock:
             prev, self._repo_installations[slug], s = self._repo_installations.get(slug), installation_id, self._slot_locked(installation_id)
-            if prev != installation_id and s.cached_scope is not None and slug.split("/", 1)[1] not in s.cached_scope: s.cached = s.cached_scope = None  # noqa: E701
+            if prev != installation_id and s.cached_scope and slug.split("/", 1)[1] not in s.cached_scope: s.cached = s.cached_scope = None  # noqa: E701
             if prev is not None and prev != installation_id and prev in self._slots: self._slots[prev].cached = self._slots[prev].cached_scope = None  # noqa: E701
     def invalidate_repo_installation(self, repo: str) -> None:
         slug = normalize_repo_slug(repo)
@@ -1034,7 +1089,7 @@ class InstallationTokenProvider:
         if (pinned := self._pinned_iids()) is not None and iid not in pinned: raise GitHubAppAuthError(f"discovered installation_id {iid} for {slug} is not in configured installations")  # noqa: E701
         if slug in self._repo_discovery_errors: raise MutationsHaltedError(self._repo_discovery_errors[slug])  # noqa: E701
         cur = self._repo_installations.setdefault(slug, iid); s = self._slot_locked(cur)  # noqa: E702
-        if s.cached_scope is not None and slug.split("/", 1)[1] not in s.cached_scope: s.cached = s.cached_scope = None  # noqa: E701
+        if s.cached_scope and slug.split("/", 1)[1] not in s.cached_scope: s.cached = s.cached_scope = None  # noqa: E701
         return cur
     def resolve_installation_id(self, repo: str) -> int:
         slug = self._config.repository_allowlist.assert_allowed(repo)
@@ -1043,8 +1098,18 @@ class InstallationTokenProvider:
             return self._repo_installations.get(slug) or self._default_iid() or self._discover_installation_id_locked(slug)
     def _scoped_repo_names_locked(self, inst_id: int, slug: str | None) -> tuple[str, ...]:
         owners = ({slug.split("/", 1)[0]} if slug is not None else set()) | {r.split("/", 1)[0] for r, iid in self._repo_installations.items() if iid == inst_id}
-        if len(owners) == 1 and (repos := tuple(r.split("/", 1)[1] for r in self._config.repository_allowlist.repositories if r.split("/", 1)[0] == next(iter(owners)) and (self._repo_installations.get(r) == inst_id if (slug is None and self._default_iid() != inst_id) else self._repo_installations.get(r, inst_id) == inst_id))): return repos  # noqa: E701
-        if not owners and self._default_iid() == inst_id and (single := self._config.repository_allowlist.single_owner_repo_names()) is not None: return single  # noqa: E701
+        allowlist = self._config.repository_allowlist
+        if len(owners) == 1:
+            owner = next(iter(owners))
+            if owner in allowlist.wildcard_owners:
+                return ()
+            if repos := tuple(r.split("/", 1)[1] for r in allowlist.concrete_repositories if r.split("/", 1)[0] == owner and (self._repo_installations.get(r) == inst_id if (slug is None and self._default_iid() != inst_id) else self._repo_installations.get(r, inst_id) == inst_id)):
+                return repos
+        if not owners and self._default_iid() == inst_id:
+            if (single_owner := allowlist.single_owner()) is not None and single_owner in allowlist.wildcard_owners:
+                return ()
+            if (single := allowlist.single_owner_repo_names()) is not None:
+                return single
         raise GitHubAppAuthError(f"cannot scope installation {inst_id} token to allowlisted repositories; provide repo or repo_installations mapping")
     def _check_active_for_token_locked(self, inst_id: int, slug: str | None, *, require_mapped: bool = False) -> _InstallationSlot:
         if self._global_owner_action is not None: raise MutationsHaltedError(self._global_owner_action)  # noqa: E701
@@ -1341,7 +1406,7 @@ class InstallationTokenProvider:
                 if slug in self._repo_discovery_errors: raise MutationsHaltedError(self._repo_discovery_errors[slug])  # noqa: E701
                 inst_id = self._repo_installations.setdefault(slug, discovered_iid)
                 s = self._slot_locked(inst_id)
-                if s.cached_scope is not None and slug.split("/", 1)[1] not in s.cached_scope: s.cached = s.cached_scope = None  # noqa: E701
+                if s.cached_scope and slug.split("/", 1)[1] not in s.cached_scope: s.cached = s.cached_scope = None  # noqa: E701
             assert inst_id is not None
             had_map = had_map or (self._repo_installations.get(slug) == inst_id) or (inst_id != self._default_iid())
             self._check_clone_slot_ready_locked(inst_id, slug, require_mapped=had_map)
