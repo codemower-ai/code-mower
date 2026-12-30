@@ -2275,6 +2275,53 @@ class ReconciliationOpsTests(ReconciliationTestCase):
             saved = json.loads(ckpt_path.read_text(encoding="utf-8"))
             self.assertEqual(saved["schema"], "code_mower.githubAppCheckpoint.v1")
 
+    def test_v4_private_repo_check_run_verdict_preserves_visibility_and_rejects_legacy_comment(
+        self,
+    ) -> None:
+        server = FakeGitHubServer(profile_name="active", allow_actions_read=False)
+        server.set_pr(
+            "acme/widget",
+            44,
+            head_sha=SHA_A,
+            labels=("builder:codex", "needs-claude-audit"),
+            repo_private=True,
+        )
+        server.files[("acme/widget", 44)] = [
+            {"filename": "src/app.py", "status": "modified", "additions": 3, "deletions": 1}
+        ]
+        server.set_checks(
+            "acme/widget",
+            SHA_A,
+            [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
+        )
+        server.comments[("acme/widget", 44)] = [
+            {
+                "id": 9901,
+                "user": {"login": "github-actions[bot]"},
+                "created_at": "2026-12-07T00:01:00Z",
+                "body": (
+                    f"<!-- CODE_MOWER_AUDIT_PUBLICATION: {{\"lane\":\"claude\",\"verdict\":\"PASS\","
+                    f"\"head_sha_start\":\"{SHA_A}\",\"issue_number\":44,\"repo_id\":101}} -->"
+                ),
+            }
+        ]
+        reconciler = self._make_reconciler(
+            server,
+            profile_name="active",
+            allow_actions_read=False,
+            trusted_audit_app_slugs=("code-mower-app",),
+        )
+        pr_payload = reconciler.client.get_pull_request("acme/widget", 44)
+        snap_before = reconciler._build_snapshot("acme/widget", pr_payload)
+        self.assertTrue(snap_before.repo_private)
+        res_legacy = reconciler.reconcile_pr("acme/widget", 44)
+        self.assertEqual((res_legacy.verdict.state, res_legacy.verdict.reasons), ("pending", ("audit_pending",)))
+
+        server.add_attested_audit("acme/widget", SHA_A, lane="claude")
+        res_check = reconciler.reconcile_pr("acme/widget", 44)
+        self.assertEqual((res_check.verdict.state, res_check.verdict.reasons), ("success", ("gate_passed",)))
+        self.assertEqual([st["state"] for _, _, st in server.posted_statuses], ["pending", "success"])
+
 
 if __name__ == "__main__":
     unittest.main()
