@@ -67,6 +67,12 @@ from code_mower.github_app import (
 
 
 class PermissionProfileTests(unittest.TestCase):
+    def test_v4_zero_legacy_exports_and_helper_surface(self) -> None:
+        import tests._github_app_test_helpers as helpers
+        from code_mower import github_app
+        self.assertIs(github_app.Reconciler, Reconciler)
+        self.assertFalse(any(hasattr(obj, attr) for obj, attr in ((github_app, "DEFAULT_TRUSTED_AUDIT_AUTHORS"), (helpers, "_make_publication_run"), (FakeGitHubServer, "add_audit_publication_comment"), (FakeGitHubServer, "add_audit_status"))))
+
     def test_shadow_profile_is_strictly_read_only_and_forbids_contents(self) -> None:
         self.assertEqual(PROFILE_SHADOW.name, "shadow")
         self.assertFalse(PROFILE_SHADOW.mutations_enabled)
@@ -429,16 +435,6 @@ class WebhookAndDispatcherTests(unittest.TestCase):
             http_server.shutdown()
             http_server.server_close()
             thread.join(timeout=5.0)
-
-    def test_v4_zero_legacy_exports_and_helper_surface(self) -> None:
-        import tests._github_app_test_helpers as helpers
-        from code_mower import github_app
-
-        self.assertIs(github_app.Reconciler, Reconciler)
-        self.assertFalse(hasattr(github_app, "DEFAULT_TRUSTED_AUDIT_AUTHORS"))
-        self.assertFalse(hasattr(helpers, "_make_publication_run"))
-        self.assertFalse(hasattr(FakeGitHubServer, "add_audit_publication_comment"))
-        self.assertFalse(hasattr(FakeGitHubServer, "add_audit_status"))
 
 
 if __name__ == "__main__":

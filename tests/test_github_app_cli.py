@@ -189,12 +189,7 @@ class CliServerAndPackagingTests(unittest.TestCase):
         client = GitHubAppClient(
             provider, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep
         )
-        reconciler = Reconciler(
-            client,
-            webhook_secret=WEBHOOK_HMAC_FIXTURE,
-            clock=server.clock,
-            trusted_audit_app_slugs=("code-mower-app",),
-        )
+        reconciler = Reconciler(client, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock)
         http_server = github_app_cli.create_webhook_http_server(
             reconciler, host="127.0.0.1", port=0
         )
@@ -527,12 +522,7 @@ class CliServerAndPackagingTests(unittest.TestCase):
         client = GitHubAppClient(
             provider, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep
         )
-        reconciler = Reconciler(
-            client,
-            webhook_secret=WEBHOOK_HMAC_FIXTURE,
-            clock=server.clock,
-            trusted_audit_app_slugs=("code-mower-app",),
-        )
+        reconciler = Reconciler(client, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock, trusted_audit_app_slugs=("code-mower-app",))
         http_server = github_app_cli.create_webhook_http_server(
             reconciler, host="127.0.0.1", port=0
         )
@@ -733,12 +723,7 @@ class CliServerAndPackagingTests(unittest.TestCase):
         client = GitHubAppClient(
             provider, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep
         )
-        reconciler = Reconciler(
-            client,
-            webhook_secret=WEBHOOK_HMAC_FIXTURE,
-            clock=server.clock,
-            trusted_audit_app_slugs=("code-mower-app",),
-        )
+        reconciler = Reconciler(client, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock, trusted_audit_app_slugs=("code-mower-app",))
         http_server = github_app_cli.create_webhook_http_server(
             reconciler, host="127.0.0.1", port=0
         )
@@ -1073,12 +1058,7 @@ class CliServerAndPackagingTests(unittest.TestCase):
         client = GitHubAppClient(
             provider, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep
         )
-        reconciler = Reconciler(
-            client,
-            webhook_secret=WEBHOOK_HMAC_FIXTURE,
-            clock=server.clock,
-            trusted_audit_app_slugs=("code-mower-app",),
-        )
+        reconciler = Reconciler(client, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock)
         http_server = github_app_cli.create_webhook_http_server(
             reconciler, host="127.0.0.1", port=0
         )
