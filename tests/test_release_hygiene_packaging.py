@@ -1230,6 +1230,50 @@ class ReleaseHygienePackagingTests(_ReleaseHygieneBase):
         self.assertFalse(rehearsal.call_args.kwargs["allow_package_index"])
         self.assertFalse(rehearsal.call_args.kwargs["upgrade_pip"])
 
+    def test_package_install_rehearsal_fails_closed_on_retired_local_command(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp) / "rehearsal"
+            with self.assertRaisesRegex(ValueError, "retired in v4.1.0"):
+                code_mower_migration.run_package_install_rehearsal(
+                    package_spec=".",
+                    local_command=("code-mower",),
+                    work_dir=work_dir,
+                )
+            self.assertFalse(work_dir.exists())
+
+            out = StringIO()
+            with redirect_stdout(out):
+                status = release_readiness.main(
+                    [
+                        "package-install-rehearsal",
+                        "--package-spec",
+                        ".",
+                        "--local-command",
+                        "code-mower",
+                        "--work-dir",
+                        str(work_dir),
+                        "--json",
+                    ]
+                )
+            payload = json.loads(out.getvalue())
+            self.assertEqual(status, 1)
+            self.assertEqual(payload["status"], "fail")
+            self.assertIn("retired in v4.1.0", payload["error"])
+            self.assertFalse(work_dir.exists())
+
+    def test_release_readiness_top_level_help_lists_package_install_rehearsal(
+        self,
+    ) -> None:
+        for flag in ("-h", "--help"):
+            out = StringIO()
+            with redirect_stdout(out), self.assertRaisesRegex(SystemExit, "^0$"):
+                release_readiness.main([flag])
+            help_text = out.getvalue()
+            self.assertIn("release-readiness", help_text)
+            self.assertIn("package-install-rehearsal", help_text)
+
     def test_package_install_rehearsal_resolves_python_command_from_path(self) -> None:
         with mock.patch("shutil.which", return_value="/opt/example/bin/python3.12"):
             self.assertEqual(

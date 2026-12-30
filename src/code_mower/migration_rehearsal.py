@@ -407,6 +407,11 @@ def run_package_install_rehearsal(
     pip_install_attempts: int | None = None,
     pip_retry_delay_seconds: float = 15.0,
 ) -> dict[str, Any]:
+    if local_command:
+        raise ValueError(
+            "--local-command / wrapper-rehearsal was retired in v4.1.0; "
+            "re-run without --local-command to run external repo readiness"
+        )
     requested_package_spec = package_spec
     requested_preinstall_package_spec = preinstall_package_spec
     uses_package_index = _package_spec_uses_package_index(requested_package_spec)

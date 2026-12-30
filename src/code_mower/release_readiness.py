@@ -2095,12 +2095,18 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m code_mower.release_readiness",
         description="Run Code Mower release-readiness checks and package-install rehearsals.",
+        epilog=(
+            "Subcommands: 'release-readiness' (default when omitted or when flags "
+            "like --json/--repo-path are passed directly) and "
+            "'package-install-rehearsal'."
+        ),
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     readiness = subparsers.add_parser(
         "release-readiness",
         help="Run static release-readiness checks against a repository checkout.",
+        epilog="See 'python -m code_mower.release_readiness --help' for package-install-rehearsal.",
     )
     readiness.add_argument("--repo-path", type=Path, default=Path.cwd())
     readiness.add_argument("--json", action="store_true")
@@ -2118,7 +2124,11 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         ),
     )
     package_install.add_argument("--repo-path", type=Path, default=None)
-    package_install.add_argument("--local-command", default=None)
+    package_install.add_argument(
+        "--local-command",
+        default=None,
+        help="Retired in v4.1.0 (legacy wrapper-rehearsal removed); passing this flag fails closed.",
+    )
     package_install.add_argument("--python", type=Path, default=None)
     package_install.add_argument("--work-dir", type=Path, default=None)
     package_install.add_argument("--pip-index-url", default=None)
@@ -2135,7 +2145,9 @@ def _build_cli_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    if not raw_argv or raw_argv[0].startswith("-"):
+    if not raw_argv or (
+        raw_argv[0].startswith("-") and raw_argv[0] not in {"-h", "--help"}
+    ):
         raw_argv = ["release-readiness", *raw_argv]
     parser = _build_cli_parser()
     args = parser.parse_args(raw_argv)
