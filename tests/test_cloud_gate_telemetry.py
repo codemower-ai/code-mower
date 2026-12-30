@@ -13,7 +13,7 @@ if str(ROOT / "src") not in sys.path: sys.path.insert(0, str(ROOT / "src"))  # n
 from code_mower import claude_audit_pr, worker  # noqa: E402
 from code_mower.cloud_client.bundle import validate_metadata_payload  # noqa: E402
 from code_mower.cloud_client.events import EVENT_SCHEMA, validate_cloud_event  # noqa: E402
-from code_mower.cloud_client.upload import UPLOAD_SCHEMA  # noqa: E402
+from code_mower.cloud_client.upload import UPLOAD_SCHEMA, valid_ingest_receipt  # noqa: E402
 from code_mower.github_app import audit_dispatch, cloud_telemetry, worker_api  # noqa: E402
 from code_mower.github_app.audit_dispatch import AuditDispatchError, AuditDispatchKey, AuditVerdictPayload  # noqa: E402
 from code_mower.github_app.state_store import GateStateStore  # noqa: E402
@@ -140,6 +140,7 @@ class CloudGateTelemetryTests(unittest.TestCase):
             ({"ok": True, "accepted": 1}, 2),
             ({"ok": True, "accepted": 5}, 1),
             ({"ok": True, "accepted": 1, "duplicates": 1}, 1),
+            ({"ok": True, "accepted": 1, "duplicates": 1}, 2),
             ({"ok": True, "accepted": 1}, 0),
             ({"ok": True}, 1),
             ({"ok": True, "accepted": False}, 0),
@@ -151,6 +152,10 @@ class CloudGateTelemetryTests(unittest.TestCase):
             ({"ok": True, "accepted": 1, "duplicates": -1}, 1),
             ({"ok": True, "accepted": 1, "duplicate": 1}, 1),
             ({"ok": True, "accepted": 0, "duplicates": 1, "duplicate": 0}, 1),
+            ({"ok": True, "accepted": 0, "duplicates": 1, "status": "rejected"}, 1),
+            ({"ok": True, "accepted": 0, "duplicates": 1, "partial": True}, 1),
+            ({"ok": True, "accepted": 0, "duplicates": 1, "rejected_events": ["ev-1"]}, 1),
+            ({"ok": True, "accepted": 0, "duplicates": 1, "errorCount": 1}, 1),
             ({"ok": True, "accepted": 1, "duplicate_count": None}, 1),
             ({"ok": True, "accepted": None, "duplicates": 1}, 1),
             ({"ok": True, "accepted": 1, "rejected": {}}, 1),
@@ -176,9 +181,18 @@ class CloudGateTelemetryTests(unittest.TestCase):
             ({"ok": True, "stored": True, "acceptedEventCount": 1, "eventCount": 1, "duplicateEventCount": 0}, -1),
         ):
             self.assertFalse(cloud_telemetry._ingest_response_accepted(bad_ack, event_count=cnt), msg=str((bad_ack, cnt)))
+        # Shared valid_ingest_receipt enforces ok=True and non-negative int sent_event_count directly without relying on callers.
+        for bad_direct, cnt in (
+            ({"stored": True, "acceptedEventCount": 1, "eventCount": 1, "duplicateEventCount": 0}, 1),
+            ({"ok": False, "stored": True, "acceptedEventCount": 1, "eventCount": 1, "duplicateEventCount": 0}, 1),
+            ({"ok": True, "stored": True, "acceptedEventCount": 1, "eventCount": 1, "duplicateEventCount": 0}, -1),
+        ):
+            self.assertFalse(valid_ingest_receipt(bad_direct, sent_event_count=cnt), msg=str((bad_direct, cnt)))
         for ok_ack, cnt in (
             ({"ok": True, "accepted": 0, "duplicates": 1}, 1),
             ({"ok": True, "accepted": 0, "duplicate_count": 1}, 1),
+            ({"ok": True, "status": "accepted", "accepted": 1}, 1),
+            ({"ok": True, "status": "ok", "accepted": 0, "duplicates": 1}, 1),
             ({"ok": True, "stored": True, "acceptedEventCount": 1, "eventCount": 1, "duplicateEventCount": 0}, 1),
             ({"ok": True, "stored": True, "acceptedEventCount": 1, "eventCount": 0, "duplicateEventCount": 1}, 1),
             ({"ok": True, "stored": True, "acceptedEventCount": 3, "eventCount": 2, "duplicateEventCount": 1}, 3),

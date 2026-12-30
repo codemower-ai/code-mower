@@ -65,10 +65,9 @@ from .tokens import (
 from .upload import (
     build_upload_payload,
     build_upload_payload_with_identity,
-    nonneg_int as _nonneg_int,
+    ingest_response_accepted,
     parse_utc_timestamp as _parse_utc_timestamp,
     post_upload_payload,
-    valid_ingest_receipt as _valid_ingest_receipt,
 )
 
 
@@ -557,31 +556,6 @@ def _provider_catalog_state_key(
     return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-_OK_RESPONSE_STATUSES = frozenset({"ok", "accepted", "success", "succeeded", "stored", "uploaded", "ingested"})
-_LEGACY_ACCEPTED_COUNT_KEYS = frozenset({"accepted", "accepted_count", "ingested", "ingested_count", "stored", "stored_count"})
-_LEGACY_INSERTED_COUNT_KEYS = frozenset({"inserted", "inserted_count"})
-_LEGACY_DUPLICATE_COUNT_KEYS = frozenset({"duplicate", "duplicates", "duplicate_count", "deduplicated"})
-_LEGACY_ALLOWED_KEYS = (
-    frozenset({"ok", "status"})
-    | _LEGACY_ACCEPTED_COUNT_KEYS
-    | _LEGACY_INSERTED_COUNT_KEYS
-    | _LEGACY_DUPLICATE_COUNT_KEYS
-)
-
-
-def _single_response_count(response: Mapping[str, Any], keys: frozenset[str]) -> tuple[bool, int | None]:
-    vals: list[int] = []
-    for k in keys:
-        if k in response:
-            n = _nonneg_int(response[k])
-            if n is None:
-                return False, None
-            vals.append(n)
-    if len(set(vals)) > 1:
-        return False, None
-    return True, (vals[0] if vals else None)
-
-
 def _upload_accepted(
     upload_result: Mapping[str, Any],
     *,
@@ -591,52 +565,18 @@ def _upload_accepted(
     sent_report_kinds: frozenset[str] | None = None,
     sent_report_text_included: bool | None = None,
 ) -> bool:
-    """Return True only when an ingest response strictly proves all sent events were persisted.
-
-    Accepts only two strict-subset shapes and fails closed on any unknown,
-    contradictory, or ambiguous field:
-    1. CodeMower `/api/ingest` receipts (`stored=True`,
-       `acceptedEventCount == eventCount + duplicateEventCount == sent_event_count`,
-       plus internally consistent metadata/eventTypes).
-    2. Simple legacy count receipts (`ok=True` plus unambiguous counts matching
-       `sent_event_count`, disallowing ambiguous `accepted + duplicate` overlaps).
-    """
+    """Return True only when an ingest response strictly proves all sent events were persisted."""
     status, response = upload_result.get("status"), upload_result.get("response")
-    if (
-        type(sent_event_count) is not int
-        or sent_event_count <= 0
-        or type(status) is not int
-        or status not in (200, 201)
-        or not isinstance(response, dict)
-        or response.get("ok") is not True
-    ):
+    if type(sent_event_count) is not int or sent_event_count <= 0 or type(status) is not int or status not in (200, 201):
         return False
-    keys = set(response.keys())
-    if "acceptedEventCount" in keys:
-        return _valid_ingest_receipt(
-            response,
-            sent_event_count=sent_event_count,
-            sent_event_type_counts=sent_event_type_counts,
-            sent_report_count=sent_report_count,
-            sent_report_kinds=sent_report_kinds,
-            sent_report_text_included=sent_report_text_included,
-        )
-    if not keys.issubset(_LEGACY_ALLOWED_KEYS):
-        return False
-    if "status" in response:
-        raw_status = response["status"]
-        if not isinstance(raw_status, str) or raw_status.strip().lower() not in _OK_RESPONSE_STATUSES:
-            return False
-    ok_acc, acc = _single_response_count(response, _LEGACY_ACCEPTED_COUNT_KEYS)
-    ok_ins, ins = _single_response_count(response, _LEGACY_INSERTED_COUNT_KEYS)
-    ok_dup, dup = _single_response_count(response, _LEGACY_DUPLICATE_COUNT_KEYS)
-    if not (ok_acc and ok_ins and ok_dup) or (acc is None and ins is None and dup is None):
-        return False
-    if acc is not None and ins is not None:
-        return acc == sent_event_count and (ins + (dup or 0)) == sent_event_count
-    if acc is not None:
-        return (dup is None or dup == 0) and acc == sent_event_count
-    return (ins or 0) + (dup or 0) == sent_event_count
+    return ingest_response_accepted(
+        response,
+        sent_event_count=sent_event_count,
+        sent_event_type_counts=sent_event_type_counts,
+        sent_report_count=sent_report_count,
+        sent_report_kinds=sent_report_kinds,
+        sent_report_text_included=sent_report_text_included,
+    )
 
 
 def _provider_catalog_digest(events: list[Mapping[str, Any]]) -> str:
