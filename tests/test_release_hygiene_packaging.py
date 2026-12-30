@@ -1243,25 +1243,26 @@ class ReleaseHygienePackagingTests(_ReleaseHygieneBase):
                 )
             self.assertFalse(work_dir.exists())
 
-            out = StringIO()
-            with redirect_stdout(out):
-                status = release_readiness.main(
-                    [
-                        "package-install-rehearsal",
-                        "--package-spec",
-                        ".",
-                        "--local-command",
-                        "code-mower",
-                        "--work-dir",
-                        str(work_dir),
-                        "--json",
-                    ]
-                )
-            payload = json.loads(out.getvalue())
-            self.assertEqual(status, 1)
-            self.assertEqual(payload["status"], "fail")
-            self.assertIn("retired in v4.1.0", payload["error"])
-            self.assertFalse(work_dir.exists())
+            for bad_value in ("code-mower", "", "   "):
+                out = StringIO()
+                with redirect_stdout(out):
+                    status = release_readiness.main(
+                        [
+                            "package-install-rehearsal",
+                            "--package-spec",
+                            ".",
+                            "--local-command",
+                            bad_value,
+                            "--work-dir",
+                            str(work_dir),
+                            "--json",
+                        ]
+                    )
+                payload = json.loads(out.getvalue())
+                self.assertEqual(status, 1)
+                self.assertEqual(payload["status"], "fail")
+                self.assertIn("retired in v4.1.0", payload["error"])
+                self.assertFalse(work_dir.exists())
 
     def test_release_readiness_top_level_help_lists_package_install_rehearsal(
         self,

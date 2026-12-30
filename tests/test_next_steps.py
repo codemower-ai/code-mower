@@ -87,7 +87,7 @@ class NextStepsTests(unittest.TestCase):
             plan = json.loads(output.getvalue())
             self.assertEqual(plan["advanced"], advanced)
             text = next_steps.render_next_steps_text(plan)
-            self.assertEqual("release_readiness package-install-rehearsal" in text, advanced)
+            self.assertEqual("migration package-install-rehearsal" in text, advanced)
             self.assertIn("needs-codex-audit", text)
             self.assertIn("needs-claude-audit", text)
 

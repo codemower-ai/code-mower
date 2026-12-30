@@ -1912,7 +1912,7 @@ def render_release_readiness(repo_path: Path) -> dict[str, Any]:
             "id": "pypi-install-rehearsal",
             "title": "Install the published package from production PyPI",
             "command": (
-                "python -m code_mower.release_readiness package-install-rehearsal "
+                "code-mower migration package-install-rehearsal "
                 f"--package-spec {package_index_spec} "
                 "--allow-package-index "
                 "--upgrade-pip "
@@ -2168,16 +2168,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
         try:
+            if args.local_command is not None:
+                raise ValueError(
+                    "--local-command / wrapper-rehearsal was retired in v4.1.0; "
+                    "re-run without --local-command to run external repo readiness"
+                )
             payload = run_package_install_rehearsal(
                 package_spec=args.package_spec,
                 repo_path=args.repo_path,
-                local_command=_resolve_command(args.local_command)
-                if args.local_command
-                else None,
+                local_command=None,
                 python=args.python,
                 work_dir=args.work_dir,
                 timeout=args.timeout,
-                pip_index_url=args.pip_index_url,
+                pip_index_url=args.pip_index_url or "",
                 pip_extra_index_urls=args.pip_extra_index_url,
                 allow_package_index=args.allow_package_index,
                 upgrade_pip=args.upgrade_pip,

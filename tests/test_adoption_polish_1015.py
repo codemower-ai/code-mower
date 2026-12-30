@@ -12,7 +12,6 @@ Three presentation gaps from the v1.4.1 adoption feedback:
 from __future__ import annotations
 
 import subprocess
-import tempfile
 import unittest
 from pathlib import Path
 from typing import Any

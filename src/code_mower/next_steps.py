@@ -423,7 +423,7 @@ def _advanced_steps(
             "id": "package-install-rehearsal",
             "title": "Prove the package-installed path in a fresh toy repo",
             "command": (
-                "python -m code_mower.release_readiness package-install-rehearsal "
+                "code-mower migration package-install-rehearsal "
                 f"--package-spec {package_spec} --allow-package-index --json"
             ),
             "why": (
