@@ -36,13 +36,15 @@ INGEST_ONLY_RECEIPT_KEYS = INGEST_RECEIPT_KEYS - frozenset({"ok", "stored"})
 _LEGACY_ACCEPTED_COUNT_KEYS = frozenset({"accepted", "accepted_count", "ingested", "ingested_count", "stored", "stored_count"})
 _LEGACY_INSERTED_COUNT_KEYS = frozenset({"inserted", "inserted_count"})
 _LEGACY_DUPLICATE_COUNT_KEYS = frozenset({"duplicate", "duplicates", "duplicate_count", "deduplicated"})
-_LEGACY_REJECTED_KEYS = frozenset({"rejected", "rejected_count", "failed", "failed_count", "dropped", "dropped_count"})
+_LEGACY_REJECTED_LIST_OR_INT_KEYS = frozenset({"rejected", "failed", "dropped"})
+_LEGACY_REJECTED_COUNT_KEYS = frozenset({"rejected_count", "failed_count", "dropped_count"})
 _LEGACY_ALLOWED_KEYS = (
     frozenset({"ok", "status", "error", "errors"})
     | _LEGACY_ACCEPTED_COUNT_KEYS
     | _LEGACY_INSERTED_COUNT_KEYS
     | _LEGACY_DUPLICATE_COUNT_KEYS
-    | _LEGACY_REJECTED_KEYS
+    | _LEGACY_REJECTED_LIST_OR_INT_KEYS
+    | _LEGACY_REJECTED_COUNT_KEYS
 )
 
 
@@ -171,14 +173,16 @@ def ingest_response_accepted(
         raw_status = response["status"]
         if not isinstance(raw_status, str) or raw_status.strip().lower() not in _OK_RESPONSE_STATUSES:
             return False
-    if "error" in response and response["error"] not in (None, ""):
+    if "error" in response and response["error"] != "":
         return False
-    if "errors" in response and response["errors"] not in (None, []):
+    if "errors" in response and response["errors"] != []:
         return False
-    for rej_key in _LEGACY_REJECTED_KEYS:
-        if rej_key in response and response[rej_key] not in (None, []):
-            if nonneg_int(response[rej_key]) != 0:
-                return False
+    for rej_key in _LEGACY_REJECTED_LIST_OR_INT_KEYS:
+        if rej_key in response and response[rej_key] != [] and nonneg_int(response[rej_key]) != 0:
+            return False
+    for rej_key in _LEGACY_REJECTED_COUNT_KEYS:
+        if rej_key in response and nonneg_int(response[rej_key]) != 0:
+            return False
     ok_acc, acc = _single_response_count(response, _LEGACY_ACCEPTED_COUNT_KEYS)
     ok_ins, ins = _single_response_count(response, _LEGACY_INSERTED_COUNT_KEYS)
     ok_dup, dup = _single_response_count(response, _LEGACY_DUPLICATE_COUNT_KEYS)
