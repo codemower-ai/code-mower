@@ -499,7 +499,6 @@ class BuilderTrailerExclusionTests(unittest.TestCase):
         base_cfg = policy()
         self.assertEqual(cm_config.validate_config(base_cfg), [])
 
-        # Valid custom trailer token and equivalent alias/case-variant mappings pass.
         valid_cfg = deepcopy(base_cfg)
         valid_cfg["builder_identity"]["trailers"] = {
             "CODE_MOWER_BUILDER:my_bot": "claude_audit",
@@ -510,27 +509,19 @@ class BuilderTrailerExclusionTests(unittest.TestCase):
         self.assertEqual(cm_config.validate_config(valid_cfg), [])
         self.assertEqual(dict(lineage_identity(valid_cfg).trailers)["foo-bar"], "codex")
 
-        # Non-CODE_MOWER_BUILDER keys, empty tokens, and invalid token characters fail upfront.
         for bad_key in ("my-bot", "CODE_MOWER_BUILDER:", "CODE_MOWER_BUILDER:!!!", "CODE_MOWER_BUILDER:a:b"):
             bad_cfg = deepcopy(base_cfg)
             bad_cfg["builder_identity"]["trailers"] = {bad_key: "claude"}
             issues = cm_config.validate_config(bad_cfg)
-            self.assertTrue(
-                any(issue.path == f"builder_identity.trailers.{bad_key}" for issue in issues),
-                (bad_key, issues),
-            )
+            self.assertTrue(any(issue.path == f"builder_identity.trailers.{bad_key}" for issue in issues), (bad_key, issues))
 
-        # Conflicting normalized aliases (underscore vs hyphen) fail upfront.
         conflict_cfg = deepcopy(base_cfg)
         conflict_cfg["builder_identity"]["trailers"] = {
             "CODE_MOWER_BUILDER:my_bot": "claude",
             "CODE_MOWER_BUILDER:my-bot": "codex",
         }
         issues = cm_config.validate_config(conflict_cfg)
-        self.assertTrue(
-            any("conflicts with normalized trailer alias" in issue.message for issue in issues),
-            issues,
-        )
+        self.assertTrue(any("conflicts with normalized trailer alias" in issue.message for issue in issues), issues)
 
     def test_acquire_uses_pr_base_sha_when_policy_base_differs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

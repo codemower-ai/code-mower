@@ -26,18 +26,20 @@ class BlockerSeveritiesConfigTests(unittest.TestCase):
             self.assertNotIn("SECRET_BAD_TOKEN", str(exc_ctx.exception))
 
     def test_trusted_loader_fail_closed_critical_paths_and_combined_apply(self) -> None:
-        sha, ok_ls, big_ls = "deadbeef" * 5, f"100644 blob {'a' * 40} 42\tcode-mower.yml\n", f"100644 blob {'a' * 40} {cfg_mod.MAX_TRUSTED_CONFIG_BYTES + 1}\tcode-mower.yml\n"
-        self.assertEqual((cfg_mod.load_trusted_blocker_severities(Path("."), sha, lambda _r, _a: ""), cfg_mod.load_trusted_blocker_severities(Path("."), sha, lambda _r, a: ok_ls if a[0] == "ls-tree" else "version: 1\n")), (None, None))
+        sha = "deadbeef" * 5
+        ok_ls = f"100644 blob {'a' * 40} 42\t.code-mower/policy.yml\n"
+        big_ls = f"100644 blob {'a' * 40} {cfg_mod.MAX_TRUSTED_CONFIG_BYTES + 1}\t.code-mower/policy.yml\n"
+        self.assertEqual((cfg_mod.load_trusted_blocker_severities(Path("."), sha, lambda _r, _a: ""), cfg_mod.load_trusted_blocker_severities(Path("."), sha, lambda _r, a: ok_ls if a[0] == "ls-tree" else "version: 2\npreset: solo\n")), (None, frozenset({"P0", "P1"})))
         for bad_git in (
             lambda _r, _a: (_ for _ in ()).throw(RuntimeError("git failed")),
-            *[lambda _r, a, ls=ls: ls if a[0] == "ls-tree" else (_ for _ in ()).throw(AssertionError("show ran")) for ls in (big_ls, f"120000 blob {'a' * 40} 10\tcode-mower.yml\n")],
+            *[lambda _r, a, ls=ls: ls if a[0] == "ls-tree" else (_ for _ in ()).throw(AssertionError("show ran")) for ls in (big_ls, f"120000 blob {'a' * 40} 10\t.code-mower/policy.yml\n")],
             lambda _r, a: ok_ls if a[0] == "ls-tree" else (_ for _ in ()).throw(RuntimeError("show failed")),
-            *[lambda _r, a, txt=txt: ok_ls if a[0] == "ls-tree" else txt for txt in (": bad\n", "audit:\n  blocker_severities: [P0, SECRET_BAD_TOKEN]\n", "audit:\n  policy_profile: SECRET_BAD_TOKEN\n  blocker_severities: [P0, P1]\n")],
+            *[lambda _r, a, txt=txt: ok_ls if a[0] == "ls-tree" else txt for txt in (": bad\n", "version: 2\npreset: team\nblocking:\n  severities: [P0, SECRET_BAD_TOKEN]\n", "version: 2\npreset: SECRET_BAD_TOKEN\n")],
         ):
             err_buf = io.StringIO(); loaded = None  # noqa: E702
             with redirect_stderr(err_buf): loaded = cfg_mod.load_trusted_blocker_severities(Path("."), sha, bad_git)  # noqa: E701
             self.assertTrue("SECRET_BAD_TOKEN" not in err_buf.getvalue() and "failing closed to P0/P1/P2" in err_buf.getvalue() and (loaded, cfg_mod.resolve_effective_blocker_severities(loaded, cfg_mod.policy_profiles.resolve_policy_profile("solo"))[1]) == (frozenset({"P0", "P1", "P2"}), frozenset({"P0", "P1", "P2"})))
-        for cfg_text, exp_p in (("audit:\n  policy_profile: regulated\n  blocker_severities: [P0, P1]\n", "regulated"), ("audit:\n  policy_profile: regulated\n", "regulated"), ("audit:\n  policy_profile: team\n", "team")):
+        for cfg_text, exp_p in (("version: 2\npreset: regulated\n", "regulated"), ("version: 2\npreset: team\n", "team")):
             t_b, t_p = cfg_mod.load_trusted_audit_policy(Path("."), sha, lambda _r, a, c=cfg_text: ok_ls if a[0] == "ls-tree" else c); m_b, m_p = cfg_mod.merge_trusted_audit_policy(None, None, t_b, t_p)  # noqa: E702
             self.assertEqual((t_b, t_p, cfg_mod.resolve_live_blocker_policy(m_p, {"docs/": "solo"}, m_b, ("docs/readme.md",))[1]), (frozenset({"P0", "P1", "P2"}), exp_p, frozenset({"P0", "P1", "P2"})))
         self.assertEqual((cfg_mod.resolve_live_blocker_policy(None, {}, frozenset({"P0", "P1"}), ("src/app.py",))[1], cfg_mod.resolve_live_blocker_policy("team", {"docs/": "solo"}, frozenset({"P0", "P1"}), ("docs/readme.md",))[1], cfg_mod.resolve_live_blocker_policy("regulated", {"docs/": "solo"}, frozenset({"P0", "P1"}), ("docs/readme.md",))[1], cfg_mod.resolve_live_blocker_policy("team", {"docs/": "solo"}, None, ("docs/readme.md",))[1]), (frozenset({"P0", "P1"}), frozenset({"P0", "P1", "P2"}), frozenset({"P0", "P1", "P2"}), frozenset({"P0", "P1"})))
@@ -58,4 +60,59 @@ class BlockerSeveritiesConfigTests(unittest.TestCase):
             issues = [i for i in cfg_mod.validate_config({**base, "branch_protection": bad_bp}) if i.path.startswith("branch_protection")]
             with self.assertRaises(ValueError, msg=repr(bad_bp)) as exc_ctx: cfg_mod.branch_protection_from_config({"branch_protection": bad_bp})  # noqa: E701
             self.assertTrue(len(issues) >= 1 and "SECRET_BAD_TOKEN" not in str(issues) and "SECRET_BAD_TOKEN" not in str(exc_ctx.exception), msg=repr(bad_bp))
+
+    def test_trusted_loader_fails_closed_on_ambiguous_or_legacy_base_config(self) -> None:
+        sha = "deadbeef" * 5
+        ambig_ls = f"100644 blob {'a' * 40} 30\t.code-mower/policy.yml\n100644 blob {'b' * 40} 30\tcode-mower.yml\n"
+        legacy_ls = f"100644 blob {'b' * 40} 30\tcode-mower.yml\n"
+        with self.assertRaisesRegex(cfg_mod.ConfigError, "ambiguous base config"):
+            cfg_mod.read_trusted_repo_config(Path("."), sha, lambda _r, _a: ambig_ls)
+        with self.assertRaisesRegex(cfg_mod.ConfigError, "legacy code-mower.yml is unsupported"):
+            cfg_mod.read_trusted_repo_config(Path("."), sha, lambda _r, _a: legacy_ls)
+        for ls in (ambig_ls, legacy_ls):
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                loaded = cfg_mod.load_trusted_blocker_severities(Path("."), sha, lambda _r, _a, out=ls: out)
+            self.assertEqual(loaded, frozenset({"P0", "P1", "P2"}))
+
+    def test_validate_config_v2_raw_lanes_and_cli_plan_contract(self) -> None:
+        import json
+        import tempfile
+        from contextlib import redirect_stdout
+        self.assertEqual(cfg_mod.validate_config({"version": 2, "preset": "team"}), [])
+        self.assertTrue(any(i.path == "policy" for i in cfg_mod.validate_config({"version": 2, "preset": "invalid"})))
+        base = cfg_mod.load_config(STARTER_CONFIG)
+        bad_lane = {**base, "lanes": {**base["lanes"], "codex": {**base["lanes"]["codex"], "informational": True, "merge_authority": True}}}
+        self.assertTrue(any(i.path == "lanes.codex" for i in cfg_mod.validate_config(bad_lane)))
+        with tempfile.TemporaryDirectory() as tmp:
+            pol = Path(tmp) / ".code-mower" / "policy.yml"
+            pol.parent.mkdir(parents=True)
+            pol.write_text("version: 2\npreset: solo\nlanes: [codex, claude]\ngate_publisher: cloud_app\n", encoding="utf-8")
+            out_val, out_json, out_txt = io.StringIO(), io.StringIO(), io.StringIO()
+            with redirect_stdout(out_val):
+                self.assertEqual(cfg_mod.main([str(pol), "--validate-only"]), 0)
+            self.assertIn("Code Mower config OK", out_val.getvalue())
+            with redirect_stdout(out_json):
+                self.assertEqual(cfg_mod.main([str(pol), "--json"]), 0)
+            plan_data = json.loads(out_json.getvalue())
+            for key in ("project", "state_dir", "repositories", "lanes", "labels", "required_secrets", "workflows", "profiles", "gate_publisher"):
+                self.assertIn(key, plan_data)
+            with redirect_stdout(out_txt):
+                self.assertEqual(cfg_mod.main([str(pol)]), 0)
+            self.assertIn("Code Mower config plan", out_txt.getvalue())
+            # Default config resolution rejects ambiguous repos containing both policy.yml and code-mower.yml.
+            (Path(tmp) / "code-mower.yml").write_text("version: 1\n", encoding="utf-8")
+            from contextlib import chdir
+            err_ambig = io.StringIO()
+            with chdir(tmp), redirect_stderr(err_ambig):
+                self.assertEqual(cfg_mod.main(["--validate-only"]), 1)
+            self.assertIn("ambiguous", err_ambig.getvalue())
+        # Unsafe review_hygiene.workflow path, invalid tracker, lane credentials/spend, non-mapping profiles, and owner_surface fail validation.
+        bad_rh = {**base, "profiles": ["bad"], "lanes": {**base["lanes"], "codex": {**base["lanes"]["codex"], "review_hygiene": {"workflow": "../evil.yml", "token_env": ""}, "spend_policy": "free", "token_env": [""], "token_env_any": [[]]}}}
+        rh_paths = {i.path for i in cfg_mod.validate_config(bad_rh)}
+        self.assertTrue({"profiles", "lanes.codex.review_hygiene.workflow", "lanes.codex.spend_policy", "lanes.codex.token_env", "lanes.codex.token_env_any"} <= rh_paths)
+        bad_jc = {**base, "tracker": {"kind": "jira_cloud", "jira_cloud": {"site_url": "https://x.atlassian.net", "cloud_id": "c", "project_id": "1", "mutations": "bad", "sync": "bad", "status_category_map": "bad"}}}
+        self.assertTrue({"tracker.jira_cloud.mutations", "tracker.jira_cloud.sync", "tracker.jira_cloud.status_category_map"} <= {i.path for i in cfg_mod.validate_config(bad_jc)})
+        bad_os = {**base, "owner_surface": {"local_audit_runner_labels": ["self-hosted", 123, ""], "weekly_cron": "bad cron", "phase_labels": ["$(evil)"]}}
+        self.assertTrue({"owner_surface.local_audit_runner_labels", "owner_surface.weekly_cron", "owner_surface.phase_labels[0]"} <= {i.path for i in cfg_mod.validate_config(bad_os)})
 if __name__ == "__main__": unittest.main()  # noqa: E701

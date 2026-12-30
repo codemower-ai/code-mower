@@ -218,12 +218,11 @@ auto_approve:
             for bad_v1_txt, pat in (("version: 1\naudit:\n  policy_profile: regulated\n  policy_profile: solo\n", "duplicate YAML key"), ('version: 1\naudit:\n  policy_profile: "solo\n', "quoted scalar"), ("version: true\naudit:\n  policy_profile: solo\n", "unsupported config version"), ("version: 3\naudit:\n  policy_profile: solo\n", "unsupported config version")):
                 legacy.write_text(bad_v1_txt, encoding="utf-8")
                 with self.assertRaisesRegex(cm_config.ConfigError, pat): cm_config.load_repo_config(root)  # noqa: E701
-            for bad_ver in ("version: true\naudit:\n  policy_profile: solo\n", "version: 3\naudit:\n  policy_profile: solo\n"):
-                with self.assertRaisesRegex(cm_config.ConfigError, "unsupported config version"): cm_config.read_trusted_repo_config(root, "origin/main", lambda _r, a, bv=bad_ver: (f"100644 blob 11111111 {len(bv)}\tcode-mower.yml" if a[0] == "ls-tree" else bv))  # noqa: E701
-                self.assertEqual(cm_config.load_trusted_audit_policy(root, "origin/main", lambda _r, a, bv=bad_ver: (f"100644 blob 11111111 {len(bv)}\tcode-mower.yml" if a[0] == "ls-tree" else bv)), (frozenset({"P0", "P1", "P2"}), None))
+            for bad_ver in ("version: true\npreset: solo\n", "version: 3\npreset: solo\n"):
+                with self.assertRaisesRegex(cm_config.ConfigError, "version must be 2"): cm_config.read_trusted_repo_config(root, "origin/main", lambda _r, a, bv=bad_ver: (f"100644 blob 11111111 {len(bv)}\t.code-mower/policy.yml" if a[0] == "ls-tree" else bv))  # noqa: E701
+                self.assertEqual(cm_config.load_trusted_audit_policy(root, "origin/main", lambda _r, a, bv=bad_ver: (f"100644 blob 11111111 {len(bv)}\t.code-mower/policy.yml" if a[0] == "ls-tree" else bv)), (frozenset({"P0", "P1", "P2"}), None))
             solo_yml = policy_spec.render_policy_yml("solo")
-            for rel in (".code-mower/policy.yml", "code-mower.yml"):
-                self.assertEqual(cm_config.load_trusted_audit_policy(root, "origin/main", lambda _r, a, rel=rel: (f"100644 blob 11111111 {len(solo_yml)}\t{rel}" if a[0] == "ls-tree" else solo_yml)), (frozenset({"P0", "P1"}), "solo"))
+            self.assertEqual(cm_config.load_trusted_audit_policy(root, "origin/main", lambda _r, a: (f"100644 blob 11111111 {len(solo_yml)}\t.code-mower/policy.yml" if a[0] == "ls-tree" else solo_yml)), (frozenset({"P0", "P1"}), "solo"))
             with mock.patch.object(preflight, "_run_git", side_effect=[subprocess.CompletedProcess(["git"], 0, f"100644 blob 11111111 {len(solo_yml)}\t.code-mower/policy.yml\n", ""), subprocess.CompletedProcess(["git"], 0, solo_yml, "")]):
                 prof, blks = preflight._load_repo_audit_policy(root, trusted_ref="origin/main")
                 self.assertEqual((prof.name if prof else None, blks), ("solo", frozenset({"P0", "P1"})))

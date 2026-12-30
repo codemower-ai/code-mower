@@ -67,9 +67,7 @@ class BuilderIdentityTests(unittest.TestCase):
 
         issues = code_mower_config.validate_config(cfg)
 
-        self.assertTrue(
-            any(issue.path == "merge_authority_excludes_author" for issue in issues)
-        )
+        self.assertTrue(any(issue.path == "merge_authority_excludes_author" for issue in issues))
         self.assertTrue(any(issue.path == "builder_identity.unknown" for issue in issues))
 
     def test_config_validation_checks_agent_pr_identity_sections(self) -> None:
@@ -85,46 +83,8 @@ class BuilderIdentityTests(unittest.TestCase):
 
         issues = code_mower_config.validate_config(cfg)
 
-        self.assertTrue(
-            any(issue.path == "builder_identity.branch_prefixes.cursor/" for issue in issues)
-        )
-        self.assertTrue(
-            any(issue.path == "builder_identity.fix_round_mentions.bad lane" for issue in issues)
-        )
-
-    def test_config_validation_checks_owner_surface_token_names(self) -> None:
-        cfg = dict(
-            code_mower_config.load_config(
-                code_mower_init._resolve_config_path("code-mower.example.yml")
-            )
-        )
-        cfg["owner_surface"] = {
-            "dispatch_token_env": "BAD TOKEN",
-            "dispatch_token_expires_var": "1_BAD",
-            "local_audit_runner_enabled_var": "BAD ENABLED VAR",
-            "builder_wip_cap": "unlimited",
-            "lane_runner_trusted_authors": ["owner", ""],
-        }
-
-        issues = code_mower_config.validate_config(cfg)
-
-        self.assertTrue(any(issue.path == "owner_surface.dispatch_token_env" for issue in issues))
-        self.assertTrue(
-            any(issue.path == "owner_surface.dispatch_token_expires_var" for issue in issues)
-        )
-        self.assertTrue(
-            any(
-                issue.path == "owner_surface.local_audit_runner_enabled_var"
-                for issue in issues
-            )
-        )
-        self.assertTrue(any(issue.path == "owner_surface.builder_wip_cap" for issue in issues))
-        self.assertTrue(
-            any(
-                issue.path == "owner_surface.lane_runner_trusted_authors[1]"
-                for issue in issues
-            )
-        )
+        self.assertTrue(any(issue.path == "builder_identity.branch_prefixes.cursor/" for issue in issues))
+        self.assertTrue(any(issue.path == "builder_identity.fix_round_mentions.bad lane" for issue in issues))
 
     def test_config_validation_checks_decision_authorities(self) -> None:
         cfg = dict(

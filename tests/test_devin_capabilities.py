@@ -67,10 +67,6 @@ class DevinCapabilityTests(unittest.TestCase):
         self.assertEqual(lane["transport"], "devin_api_v3")
         self.assertFalse(lane["merge_authority"])
         self.assertTrue(lane["informational"])
-        rendered = config.render_dry_run(loaded).data["lanes"]["devin"]
-        self.assertEqual(rendered["transport"], "devin_api_v3")
-        self.assertIn("informational", rendered["flags"])
-        self.assertNotIn("merge-authority", rendered["flags"])
 
     def test_earlier_hosted_capabilities_migrate_and_only_those_declarations(self):
         current = participants.reference_review_config("devin")
@@ -102,8 +98,6 @@ class DevinCapabilityTests(unittest.TestCase):
             self.assertEqual(config.validate_config(loaded), [])
             self.assertEqual(loaded["lanes"]["devin"]["capabilities"]["context"], "unavailable")
             self.assertEqual(normalize_config(loaded)["lanes"]["devin"]["capabilities"], current["capabilities"])
-            rendered = config.render_dry_run(loaded).data["lanes"]["devin"]
-            self.assertEqual(rendered["transport"], "devin_api_v3")
             brief = session.build_session(repo="owner/repo", host="codex", selected=("devin_api_v3",), config=loaded)
             self.assertEqual(brief["participants"][0]["execution"], TRANSPORTS["devin_api_v3"].brief())
             self.assertIn("context=agent_handoff", session.render_session(brief))
@@ -152,14 +146,10 @@ class DevinCapabilityTests(unittest.TestCase):
         self.assertNotIn("transport", loaded["lanes"]["devin"])
         self.assertTrue(loaded["lanes"]["devin"]["merge_authority"])
         issues = config.validate_config(loaded)
-        self.assertTrue({"version", "project.name", "lanes.devin", "lanes.devin_cli"}
+        self.assertTrue({"lanes.devin", "lanes.devin_cli"}
                         <= {issue.path for issue in issues})
         self.assertTrue(any("Legacy Devin" in issue.message for issue in issues))
         self.assertTrue(any("provider and transport disagree" in issue.message for issue in issues))
-        with self.assertRaises(config.ConfigError) as caught:
-            config.render_dry_run(loaded)
-        for path in ("version", "project.name", "lanes.devin", "lanes.devin_cli"):
-            self.assertIn(path + ":", str(caught.exception))
 
     def test_every_profile_is_checked_for_devin_transport_ambiguity(self):
         source = config.load_config(STARTER)

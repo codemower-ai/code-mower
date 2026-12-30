@@ -368,6 +368,14 @@ class DoctorProviderReviewHygieneTests(unittest.TestCase):
             self.assertEqual(check.detail["gate_publisher"], "cloud_app")
             self.assertEqual(check.detail["unverified_gate_workflows"], [rel])
 
+    def test_thin_reusable_gate_profile_fails_closed_as_retired_in_v4(self) -> None:
+        with TemporaryDirectory() as tmp:
+            for cfg in (None, {"gate": {"publisher": "cloud_app"}}):
+                check = check_review_hygiene("codex", {"merge_authority": True}, repo_root=Path(tmp), profile_id="thin", config=cfg)
+                self.assertEqual(check.status, "fail")
+                self.assertEqual(check.detail["retired_profile"], "thin")
+                self.assertIn("retired in v4.0", check.message)
+
 
 if __name__ == "__main__":
     unittest.main()

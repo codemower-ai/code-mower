@@ -1493,9 +1493,9 @@ class CodexAuditPrTests(unittest.TestCase):
             v = cap.parse_structured_codex_verdict({**p2_payload, "findings": [p2_payload["findings"][0]]}, policy_profile=prof, blocker_severities=blockers)
             self.assertTrue(f"Verdict policy: {exp_pol}" in cap._structured_verdict_prompt("review", blocker_severities=eff) and v.verdict == exp_v and exp_hdr in cap.format_comment(v, "a" * 40))
         self.assertEqual(cap._parse_args(["--repo", "o/r", "--pr", "1", "--blocker-severities", "P0,P1"]).blocker_severities, "P0,P1")
-        with mock.patch.object(cap, "_run_git_text", side_effect=[f"100644 blob {'a' * 40} 44\tcode-mower.yml\n", "audit:\n  blocker_severities:\n    - P0\n    - P1\n"]) as git_run:
+        with mock.patch.object(cap, "_run_git_text", side_effect=[f"100644 blob {'a' * 40} 44\t.code-mower/policy.yml\n", "version: 2\npreset: solo\n"]) as git_run:
             self.assertEqual(cap.code_mower_config.load_trusted_blocker_severities(Path("."), "deadbeef" * 5, cap._run_git_text), frozenset({"P0", "P1"}))
-        self.assertEqual(git_run.call_args_list, [mock.call(Path("."), ["ls-tree", "-l", "--full-tree", "deadbeef" * 5, "--", "code-mower.yml", ".code-mower/policy.yml"]), mock.call(Path("."), ["show", f"{'deadbeef' * 5}:code-mower.yml"])])
+        self.assertEqual(git_run.call_args_list, [mock.call(Path("."), ["ls-tree", "-l", "--full-tree", "deadbeef" * 5, "--", "code-mower.yml", ".code-mower/policy.yml"]), mock.call(Path("."), ["show", f"{'deadbeef' * 5}:.code-mower/policy.yml"])])
         seen_runs, wt_path = [], Path("worktree with spaces")
         cfg = cap.AuditConfig(github_token="tok", repo_paths={"o/r": wt_path}, base_ref="origin/main", blocker_severities=frozenset({"P0", "P1"}))
         def _fake_run(cmd, **kw):
