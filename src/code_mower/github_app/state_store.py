@@ -9,8 +9,9 @@ from typing import Any
 
 from .. import audit_publication as publication, vendor_families as vendors
 from .audit_dispatch import AuditDispatchError, AuditDispatchKey, AuditVerdictPayload
-from .auth import GitHubAppAuthError, normalize_repo_slug
+from .auth import GitHubAppAuthError, normalize_repo_allowlist_entry, normalize_repo_slug
 from .policy_parity import parse_repo_policy_projection
+from .profiles import is_owner_wildcard
 
 SCHEMA_VERSION, BUSY_TIMEOUT_MS, DEFAULT_LEASE_TTL_SECONDS, DEFAULT_MAX_INFRA_RETRIES, DEFAULT_WORKER_STALE_SECONDS = 1, 5000, 90.0, 1, 120.0
 MAX_WAIT_SECONDS, MAX_POLICY_BYTES, _SUPERSEDED_TTL, _CROSS_CONN_POLL_SECONDS = 30.0, 128 * 1024, 86_400.0, 0.25
@@ -106,6 +107,25 @@ def _normalize_repo(repo: str) -> str:
         return normalize_repo_slug(repo)
     except GitHubAppAuthError as exc:
         raise GateStateStoreValidationError(str(exc)) from None
+def _normalize_allowlist_entry(entry: str) -> str:
+    _req(isinstance(entry, str), "repo must be a string")
+    try:
+        return normalize_repo_allowlist_entry(entry)
+    except GitHubAppAuthError as exc:
+        raise GateStateStoreValidationError(str(exc)) from None
+def _split_allowed_repos(allowed_repos: Sequence[str] | None) -> tuple[tuple[str, ...] | None, tuple[str, ...], tuple[str, ...]]:
+    if allowed_repos is None:
+        return None, (), ()
+    _req(isinstance(allowed_repos, Iterable) and not isinstance(allowed_repos, (str, bytes)), "allowed_repos must be a sequence")
+    entries = tuple(dict.fromkeys(_normalize_allowlist_entry(r) for r in allowed_repos))
+    return entries, tuple(e for e in entries if not is_owner_wildcard(e)), tuple(e.split("/", 1)[0] for e in entries if is_owner_wildcard(e))
+def _repo_filter_sql(exact: Sequence[str], wildcards: Sequence[str]) -> tuple[str, tuple[str, ...]]:
+    parts: list[str] = []
+    if exact:
+        parts.append(f"repo IN ({','.join('?' for _ in exact)})")
+    if wildcards:
+        parts.append(f"substr(repo, 1, instr(repo, '/') - 1) IN ({','.join('?' for _ in wildcards)})")
+    return (f" AND ({' OR '.join(parts)})", (*exact, *wildcards)) if parts else ("", ())
 def _hash_token(token: str) -> str: return hashlib.sha256(token.encode("utf-8")).hexdigest()
 def _to_plain_json(v: Any) -> Any: return {str(k): _to_plain_json(x) for k, x in v.items()} if isinstance(v, Mapping) else ([_to_plain_json(x) for x in v] if isinstance(v, (list, tuple)) else v)
 def _is_darwin_alias(p: Path) -> bool: return sys.platform == "darwin" and len(p.parts) == 2 and p.parts[0] == "/" and p.parts[1] in {"var", "tmp", "etc"} and os.readlink(p) == f"private/{p.parts[1]}"
@@ -421,7 +441,7 @@ class GateStateStore:
             return self._count_in_flight_jobs_tx(self._conn_or_raise(), wid, self._now_ts(now))
     def _claim_job_atomic(self, worker_id: str, lanes: Sequence[str], *, lease_ttl_seconds: float | None = None, allowed_repos: Sequence[str] | None = None, now: float | None = None) -> tuple[dict[str, Any] | None, bool, int]:
         wid, norm_lanes, ttl, claimed_row = _req_worker_id(worker_id), _normalize_lanes(lanes), self._ttl(lease_ttl_seconds), None
-        norm_repos = None if allowed_repos is None else tuple(dict.fromkeys(_normalize_repo(r) for r in allowed_repos))
+        norm_repos, exact_repos, wildcard_owners = _split_allowed_repos(allowed_repos)
         draining, in_flight = False, 0
         with self._lock:
             with self._write_tx() as conn:
@@ -434,8 +454,8 @@ class GateStateStore:
                 if draining:
                     in_flight = self._count_in_flight_jobs_tx(conn, wid, ts)
                 else:
-                    repo_clause = f" AND repo IN ({','.join('?' for _ in norm_repos)})" if norm_repos else ""
-                    if norm_lanes and (norm_repos is None or norm_repos) and (cand := conn.execute(f"SELECT dispatch_id FROM audit_jobs WHERE status='queued' AND lane IN ({','.join('?' for _ in norm_lanes)}){repo_clause} ORDER BY created_at ASC, dispatch_id ASC LIMIT 1", (*norm_lanes, *(norm_repos or ()))).fetchone()) is not None:
+                    repo_clause, repo_params = _repo_filter_sql(exact_repos, wildcard_owners)
+                    if norm_lanes and (norm_repos is None or norm_repos) and (cand := conn.execute(f"SELECT dispatch_id FROM audit_jobs WHERE status='queued' AND lane IN ({','.join('?' for _ in norm_lanes)}){repo_clause} ORDER BY created_at ASC, dispatch_id ASC LIMIT 1", (*norm_lanes, *repo_params)).fetchone()) is not None:
                         conn.execute("UPDATE audit_jobs SET status='leased', lease_token=?, worker_id=?, leased_at=?, lease_expires_at=?, attempts=attempts+1, updated_at=? WHERE dispatch_id=? AND status='queued'", (secrets.token_urlsafe(32), wid, ts, expires_at, ts, cand["dispatch_id"]))
                         claimed_row = conn.execute("SELECT * FROM audit_jobs WHERE dispatch_id=?", (cand["dispatch_id"],)).fetchone()
             if reclaimed > 0:
@@ -447,7 +467,7 @@ class GateStateStore:
         return self._claim_job_atomic(worker_id, lanes, lease_ttl_seconds=lease_ttl_seconds, allowed_repos=allowed_repos, now=now)[0]
     def wait_for_job_with_status(self, worker_id: str, lanes: Sequence[str], *, timeout_seconds: float = 0.0, lease_ttl_seconds: float | None = None, allowed_repos: Sequence[str] | None = None) -> tuple[dict[str, Any] | None, bool, int]:
         wid, norm_lanes, ttl, timeout = _req_worker_id(worker_id), _normalize_lanes(lanes), self._ttl(lease_ttl_seconds), min(_req_float("timeout_seconds", timeout_seconds), MAX_WAIT_SECONDS)
-        norm_repos = None if allowed_repos is None else tuple(dict.fromkeys(_normalize_repo(r) for r in allowed_repos))
+        norm_repos, _exact, _wildcards = _split_allowed_repos(allowed_repos)
         deadline, ph = time.monotonic() + timeout, ",".join("?" for _ in norm_lanes)
         with self._job_available:
             self._conn_or_raise()
@@ -667,13 +687,23 @@ class GateStateStore:
                 except GateStateStoreError: bad.append((r["repo"],))  # noqa: E701
             if bad: conn.executemany("DELETE FROM repo_policies WHERE repo=?", bad)  # noqa: E701
             return len(bad)
-    def purge_legacy_policy_sync_policies(self, repos: Iterable[str]) -> int:
-        slugs = sorted({_normalize_repo(r) for r in repos})
-        if not slugs: return 0  # noqa: E701
+    def purge_legacy_policy_sync_policies(self, repos: Iterable[str], *, exclude_repos: Iterable[str] = ()) -> int:
+        entries = sorted({_normalize_allowlist_entry(r) for r in repos})
+        excluded = frozenset(_normalize_repo(r) for r in exclude_repos)
+        exact = frozenset(e for e in entries if not is_owner_wildcard(e) and e not in excluded)
+        wildcards = frozenset(e.split("/", 1)[0] for e in entries if is_owner_wildcard(e))
+        if not exact and not wildcards:
+            return 0
         deleted = 0
         with self._lock, self._write_tx() as conn:
-            for i in range(0, len(slugs), 500):
-                batch = slugs[i : i + 500]
+            rows = conn.execute("SELECT repo FROM repo_policies WHERE updated_by='policy-sync' OR substr(updated_by, 1, 12)='policy-sync:'").fetchall()
+            targets = [
+                r["repo"]
+                for r in rows
+                if r["repo"] not in excluded and (r["repo"] in exact or r["repo"].split("/", 1)[0] in wildcards)
+            ]
+            for i in range(0, len(targets), 500):
+                batch = targets[i : i + 500]
                 deleted += conn.execute(
                     f"DELETE FROM repo_policies WHERE repo IN ({','.join('?' for _ in batch)}) AND (updated_by='policy-sync' OR substr(updated_by, 1, 12)='policy-sync:')",
                     batch,

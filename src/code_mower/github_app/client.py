@@ -53,6 +53,7 @@ from .profiles import (
     PermissionProfile,
     PermissionProfileError,
     assert_managed_pr_ops_label,
+    lookup_repo_mapping,
     validate_shadow_status_context,
 )
 
@@ -491,7 +492,7 @@ class GitHubAppClient:
         if repo_status_contexts is not None:
             normalized_map: dict[str, str | None] = {}
             for raw_repo, raw_ctx in repo_status_contexts.items():
-                slug_key = self._allowlist.assert_allowed(raw_repo)
+                slug_key = self._allowlist.assert_allowed_entry(raw_repo)
                 if raw_ctx is not None:
                     ctx_val = str(raw_ctx).strip()
                     if ctx_val not in self._allowed_status_contexts or ctx_val not in ALLOWED_GATE_STATUS_CONTEXTS:
@@ -667,6 +668,11 @@ class GitHubAppClient:
             retry_after_seconds=remaining,
         )
 
+    def _expected_repo_status_context(self, slug: str) -> str | None:
+        if self._repo_status_contexts is None:
+            return None
+        return lookup_repo_mapping(self._repo_status_contexts, slug, default=None)
+
     def _record_repo_meta(self, repo: str, base_repo: Any) -> None:
         slug = self._allowlist.assert_allowed(repo)
         with self._default_branch_lock:
@@ -719,7 +725,7 @@ class GitHubAppClient:
         params = parse_qsl(_query, keep_blank_values=True) if (_query and not _ENCODED_TRAVERSAL_RE.search(_query)) else []
         expected_branch, known_private = self._known_repo_meta(slug)
         pr_ops = self._profile.name == self._token_provider.config.profile.name == "active_pr_ops" and self._profile.allows_pr_ops
-        repo_active = self._repo_status_contexts is None or self._repo_status_contexts.get(slug) == GATE_STATUS_CONTEXT
+        repo_active = self._repo_status_contexts is None or self._expected_repo_status_context(slug) == GATE_STATUS_CONTEXT
         auto_merge_ok = self._allow_auto_merge and pr_ops and self._token_provider.config.allow_auto_merge is True and repo_active
         allow_cfg = self._allow_single_file_config_read and upper_method == "GET" and tuple(repo_subpath) in _ALLOWED_POLICY_SUBPATHS and expected_branch is not None and params == [("ref", expected_branch)] and ((self._allow_private_policy_read and pr_ops and self._token_provider.config.allow_contents_read is True) or known_private is False)
         if not allow_cfg and repo_subpath and (
@@ -818,7 +824,7 @@ class GitHubAppClient:
                     f"POST {path!r} must publish strictly an allowed context ({allowed})"
                 )
             if self._repo_status_contexts is not None:
-                expected_repo_ctx = self._repo_status_contexts.get(f"{owner}/{repo_name}".lower())
+                expected_repo_ctx = self._expected_repo_status_context(f"{owner}/{repo_name}")
                 if expected_repo_ctx is None or posted_context != expected_repo_ctx:
                     raise PermissionProfileError(
                         f"POST {path!r} context {posted_context!r} violates single-writer policy for {owner}/{repo_name}"
@@ -1261,7 +1267,7 @@ class GitHubAppClient:
         if op not in {"publish_audit_check_run", "post_steward_ci_comment"} or not (marker := _rolling_comment_marker_from_body(body)):
             raise PermissionProfileError("PATCH only permits rolling managed comments")
         pr_ops = self._profile.name == self._token_provider.config.profile.name == "active_pr_ops" and self._profile.allows_pr_ops
-        repo_active = self._repo_status_contexts is None or self._repo_status_contexts.get(slug) == GATE_STATUS_CONTEXT
+        repo_active = self._repo_status_contexts is None or self._expected_repo_status_context(slug) == GATE_STATUS_CONTEXT
         if not pr_ops or (op == "publish_audit_check_run" and not self._allow_checks_write) or not repo_active:
             raise PermissionProfileError(f"PATCH requires active_pr_ops and active publish mode for {slug!r}")
         expected_bot = self.status_creator_login
@@ -1790,7 +1796,7 @@ class GitHubAppClient:
                 f"ADR #1146 authorizes only: {allowed}"
             )
         if self._repo_status_contexts is not None:
-            expected_repo_ctx = self._repo_status_contexts.get(slug)
+            expected_repo_ctx = self._expected_repo_status_context(slug)
             if expected_repo_ctx is None or cleaned_context != expected_repo_ctx:
                 raise PermissionProfileError(
                     f"commit status context {cleaned_context!r} violates single-writer policy for {slug}"

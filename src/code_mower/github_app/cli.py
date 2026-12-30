@@ -1709,7 +1709,7 @@ def _add_common_app_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--repo-allowlist",
         default=None,
-        help=f"Comma-separated owner/repo[:shadow|:active] allowlist (env: {ENV_REPO_ALLOWLIST})",
+        help=f"Comma-separated owner/repo or owner/*[:shadow|:active] allowlist (env: {ENV_REPO_ALLOWLIST})",
     )
     parser.add_argument("--active-repos", default=None, help=f"Allowlisted active repos (env: {ENV_ACTIVE_REPOS})")
     parser.add_argument("--shadow-context", default=None, help=f"Shadow publish context (env: {ENV_SHADOW_CONTEXT})")
@@ -2186,7 +2186,10 @@ def main(
                     migrated_repos = [
                         r for r in active_reconciler.client.allowlist.repositories if r not in pinned_repos
                     ]
-                    purged_legacy = state_store.purge_legacy_policy_sync_policies(migrated_repos)
+                    purged_legacy = state_store.purge_legacy_policy_sync_policies(
+                        migrated_repos,
+                        exclude_repos=pinned_repos,
+                    )
                     if purged_legacy:
                         print(
                             f"warning: purged {purged_legacy} retired /policy-sync SQLite policy row(s) because {ENV_ALLOW_POLICY_AUTO_READ}=1 is enabled",

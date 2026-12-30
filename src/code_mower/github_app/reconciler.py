@@ -162,6 +162,9 @@ from .profiles import (
     GATE_STATUS_CONTEXT,
     REPO_PUBLISH_MODES,
     PermissionProfileError,
+    is_owner_wildcard,
+    lookup_repo_mapping,
+    owner_wildcard_for,
     validate_shadow_status_context,
 )
 from .runtime import (
@@ -351,13 +354,27 @@ class Reconciler:
             raise PermissionProfileError("shadow_status_context requires profile 'active'")
         resolved_repo_modes: dict[str, str] = {}
         for raw_repo, raw_mode in (repo_modes or {}).items():
-            slug_key, mode_val = client.allowlist.assert_allowed(raw_repo), str(raw_mode or "").strip().lower()
+            slug_key, mode_val = client.allowlist.assert_allowed_entry(raw_repo), str(raw_mode or "").strip().lower()
             if mode_val not in REPO_PUBLISH_MODES or (mode_val == "active" and not mutations_enabled):
                 raise PermissionProfileError(f"invalid publish mode {raw_mode!r} for {slug_key!r}")
             resolved_repo_modes[slug_key] = mode_val
         default_mode = "shadow" if repo_modes is not None else ("active" if mutations_enabled else "shadow")
         allowed_repos = getattr(client_allowlist, "repositories", ())
-        self._repo_modes = {slug: resolved_repo_modes.get(slug, default_mode) for slug in allowed_repos}
+        self._repo_modes = {
+            entry: (
+                resolved_repo_modes[entry]
+                if entry in resolved_repo_modes
+                else (
+                    resolved_repo_modes[owner_wildcard_for(entry)]
+                    if (not is_owner_wildcard(entry) and owner_wildcard_for(entry) in resolved_repo_modes)
+                    else default_mode
+                )
+            )
+            for entry in allowed_repos
+        }
+        for entry, mode_val in resolved_repo_modes.items():
+            if entry not in self._repo_modes:
+                self._repo_modes[entry] = mode_val
         if self._shadow_status_context is not None and not any(m == "shadow" for m in self._repo_modes.values()):
             raise PermissionProfileError("shadow_status_context requires at least one repo in shadow mode")
         self._webhook_secret = webhook_secret
@@ -761,7 +778,7 @@ class Reconciler:
         return self._shadow_status_context
 
     def repo_publish_mode(self, repo: str) -> str:
-        return self._repo_modes.get(normalize_repo_slug(repo), "shadow")
+        return lookup_repo_mapping(self._repo_modes, normalize_repo_slug(repo), default="shadow")
 
     def publish_context_for_repo(self, repo: str) -> str | None:
         if not self._client.profile.mutations_enabled:
@@ -1066,7 +1083,7 @@ class Reconciler:
     def _fetch_cached_workflow_run(self, slug: str, rid: int) -> Mapping[str, Any] | None:
         return snapshot_builder.fetch_cached_workflow_run(self, slug, rid)
     def _effective_publish_context(self, slug: str, publish_context: str | None, repo_policy: policy_parity.RepoPolicy | None) -> str | None:
-        return (self._shadow_status_context if (self._shadow_status_context and ((rc := getattr(self._client, "_repo_status_contexts", None)) is None or rc.get(slug) == self._shadow_status_context)) else None) if (publish_context == GATE_STATUS_CONTEXT and repo_policy is not None and repo_policy.policy_error is None and repo_policy.gate_publisher_explicit and repo_policy.gate_publisher != "cloud_app") else publish_context
+        return (self._shadow_status_context if (self._shadow_status_context and ((rc := getattr(self._client, "_repo_status_contexts", None)) is None or lookup_repo_mapping(rc, slug, default=None) == self._shadow_status_context)) else None) if (publish_context == GATE_STATUS_CONTEXT and repo_policy is not None and repo_policy.policy_error is None and repo_policy.gate_publisher_explicit and repo_policy.gate_publisher != "cloud_app") else publish_context
 
     def _resolve_repo_policy(self, slug: str, default_branch: str | None = None, *, repo_private: bool | None = None, halt_on_unauthorized: bool = True, allow_retry: bool = True) -> policy_parity.RepoPolicy | None:
         return self._policy_manager.resolve_repo_policy(

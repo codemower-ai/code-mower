@@ -8,7 +8,7 @@ from typing import Any, Protocol, runtime_checkable
 from .. import audit_labeler_lib as lib, builder_lineage as lineage_core, decisions as cm_decisions, p2_cap, p2_gate_bridge as p2_bridge, pr_ops, vendor_families
 from ..p2_graduation import P2_OWNER_CHECKIN_MARKER_PREFIX
 from .auth import RepositoryAllowlist, RepositoryNotAllowedError, normalize_repo_slug
-from .profiles import PermissionProfile, PermissionProfileError, assert_managed_pr_ops_label, is_managed_pr_ops_label
+from .profiles import PermissionProfile, PermissionProfileError, assert_managed_pr_ops_label, is_managed_pr_ops_label, lookup_repo_mapping
 SUPPORTED_PR_OPS_ACTIONS: frozenset[str] = frozenset({"opened", "reopened", "synchronize", "edited", "labeled", "unlabeled", "closed", "poll"})
 MAX_P2_CHECKIN_COMMENT_CHARS = 16_384
 _FULL_SHA_RE, _SCOPE_BC_RE, _DECISION_LINE_RE = re.compile(r"\A[0-9a-f]{40}\Z"), re.compile(r"\Abc=([0-9]+) scope=[0-9a-f]{16}\Z"), re.compile(r"(?im)^\s*code_mower_decision\b")
@@ -250,7 +250,11 @@ def execute_pr_ops_plan(plan: PrOpsPlan, *, profile: PermissionProfile, client: 
     allowlist is not None and allowlist.assert_allowed(plan.repo)
     [assert_managed_pr_ops_label(lbl) for lbl in (*plan.labels_to_add, *plan.labels_to_remove, *plan.labels_to_rearm, *plan.p2_checkin_labels_to_add)]
     plan.p2_checkin_comment is not None and _assert_bounded_p2_checkin_comment(plan.p2_checkin_comment, expected_head_sha=plan.head_sha, expected_scope=plan.p2_checkin_scope)
-    repo_mode = str(repo_modes.get(plan.repo) or "shadow").strip().lower() if repo_modes is not None else "active"
+    if repo_modes is not None:
+        norm_modes = {str(k).strip().lower(): str(v or "").strip().lower() for k, v in repo_modes.items()}
+        repo_mode = lookup_repo_mapping(norm_modes, plan.repo, default="shadow") or "shadow"
+    else:
+        repo_mode = "active"
     if dry_run or not profile.allows_pr_ops or repo_mode != "active":
         note = "dry_run" if dry_run else ("per-repo shadow mode" if repo_mode != "active" else f"profile {profile.name!r} does not opt in to pr_ops mutations")
         return replace(plan, applied=False, dry_run=True, profile=profile.name, reason=f"{plan.reason} ({note})" if plan.reason else note)

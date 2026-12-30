@@ -27,7 +27,53 @@ ALLOWED_GATE_STATUS_CONTEXTS: frozenset[str] = frozenset(
     {GATE_STATUS_CONTEXT, GATE_SHADOW_STATUS_CONTEXT}
 )
 REPO_PUBLISH_MODES: frozenset[str] = frozenset({"shadow", "active"})
-_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+_REPO_SEGMENT_RE = re.compile(r"\A[A-Za-z0-9._-]+\Z")
+_REPO_SLUG_RE = re.compile(r"\A[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\Z")
+
+
+def _parse_repo_entry(entry: object, *, allow_wildcard: bool) -> tuple[str, str] | None:
+    if not isinstance(entry, str):
+        return None
+    owner, sep, name = entry.strip().lower().partition("/")
+    if not sep or "/" in name:
+        return None
+    if not owner or owner in {".", ".."} or ".." in owner or _REPO_SEGMENT_RE.fullmatch(owner) is None:
+        return None
+    if name == "*":
+        return (owner, "*") if allow_wildcard else None
+    if not name or name in {".", ".."} or ".." in name or _REPO_SEGMENT_RE.fullmatch(name) is None:
+        return None
+    return (owner, name)
+
+
+def is_valid_repo_slug(repo: object) -> bool:
+    """Return True iff ``repo`` is a valid concrete ``owner/repo`` slug."""
+    return _parse_repo_entry(repo, allow_wildcard=False) is not None
+
+
+def is_owner_wildcard(entry: object) -> bool:
+    """Return True iff ``entry`` is a valid ``owner/*`` wildcard allowlist pattern."""
+    parsed = _parse_repo_entry(entry, allow_wildcard=True)
+    return parsed is not None and parsed[1] == "*"
+
+
+def is_valid_repo_allowlist_entry(entry: object) -> bool:
+    """Return True iff ``entry`` is a concrete ``owner/repo`` slug or ``owner/*`` wildcard."""
+    return _parse_repo_entry(entry, allow_wildcard=True) is not None
+
+
+def owner_wildcard_for(repo: str) -> str:
+    """Return the normalized ``owner/*`` wildcard pattern for a concrete ``owner/repo`` slug."""
+    return f"{repo.strip().lower().split('/', 1)[0]}/*"
+
+
+def lookup_repo_mapping(mapping: Mapping[str, Any], repo: str, default: Any = None) -> Any:
+    """Look up ``repo`` in ``mapping`` with exact ``owner/repo`` overriding ``owner/*``."""
+    slug = repo.strip().lower()
+    if slug in mapping:
+        return mapping[slug]
+    wildcard = owner_wildcard_for(slug)
+    return mapping[wildcard] if wildcard in mapping else default
 
 # Bounded Code Mower PR housekeeping mutations gated by the ADR-1096 v2 opt-in addendum.
 _PR_OPS = (
@@ -337,7 +383,7 @@ def parse_repo_allowlist_modes(
     raw_allowlist: str, *, profile: PermissionProfile,
     active_repos_csv: str | None = None, shadow_context: str | None = None,
 ) -> tuple[tuple[str, ...], dict[str, str], str | None]:
-    """Parse ``owner/repo[:shadow|:active]`` allowlist and per-repo active opt-in."""
+    """Parse ``owner/repo[:shadow|:active]`` or ``owner/*[:shadow|:active]`` allowlist and active opt-in."""
     validated_shadow_ctx = validate_shadow_status_context(shadow_context)
     ordered_repos: list[str] = []
     explicit_modes: dict[str, str | None] = {}
@@ -353,7 +399,7 @@ def parse_repo_allowlist_modes(
             slug, mode, has_explicit_modes = parts[0].strip().lower(), parts[1].strip().lower(), True
         else:
             slug, mode = item.lower(), None
-        if not _REPO_SLUG_RE.match(slug):
+        if not is_valid_repo_allowlist_entry(slug):
             raise PermissionProfileError(f"invalid repository slug: {raw_item.strip()!r}")
         if slug in explicit_modes:
             prev = explicit_modes[slug]
@@ -368,13 +414,20 @@ def parse_repo_allowlist_modes(
         active_slug = raw_active.strip().lower()
         if not active_slug:
             continue
-        if not _REPO_SLUG_RE.match(active_slug) or active_slug not in explicit_modes:
+        in_allowlist = is_valid_repo_allowlist_entry(active_slug) and (
+            active_slug in explicit_modes
+            or (not is_owner_wildcard(active_slug) and owner_wildcard_for(active_slug) in explicit_modes)
+        )
+        if not in_allowlist:
             raise PermissionProfileError(f"active repository {active_slug!r} is invalid or outside allowlist")
-        if explicit_modes[active_slug] == "shadow":
+        if explicit_modes.get(active_slug) == "shadow":
             raise PermissionProfileError(f"repository {active_slug!r} conflicts (:shadow vs active)")
         active_set.add(active_slug)
     default_mode = "shadow" if (has_explicit_modes or active_repos_csv is not None) else ("active" if profile.mutations_enabled else "shadow")
     repo_modes = {s: ("active" if s in active_set else (explicit_modes[s] or default_mode)) for s in ordered_repos}
+    for active_slug in sorted(active_set):
+        if active_slug not in repo_modes:
+            repo_modes[active_slug] = "active"
     if not profile.mutations_enabled and (validated_shadow_ctx is not None or any(m == "active" for m in repo_modes.values())):
         raise PermissionProfileError("active per-repo mode or shadow publish context requires profile 'active'")
     if validated_shadow_ctx is not None and ordered_repos and not any(m == "shadow" for m in repo_modes.values()):
