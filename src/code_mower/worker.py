@@ -40,7 +40,9 @@ _GITHUB_TOKEN_CREDENTIAL_HELPER = "!f() { test \"$1\" = get && printf 'username=
 MAX_WORKER_ENV_BYTES, MAX_RESPONSE_BYTES, MAX_ARTIFACT_BYTES = 262_144, 1_048_576, 1_048_576
 DEFAULT_CONCURRENCY, MAX_CONCURRENCY, DEFAULT_CLAIM_WAIT_SECONDS, MAX_RETAINED_RESULTS = 4, 16, 25, 100
 DEFAULT_HEARTBEAT_INTERVAL_SECONDS, DEFAULT_JOB_TIMEOUT_SECONDS, DEFAULT_KILL_GRACE_SECONDS = 30.0, 900.0, 5.0
-DEFAULT_HTTP_TIMEOUT_SECONDS, DEFAULT_GIT_TIMEOUT_SECONDS, DEFAULT_LOCK_TIMEOUT_SECONDS = 15.0, 180.0, 120.0
+DEFAULT_HTTP_TIMEOUT_SECONDS, DEFAULT_GIT_TIMEOUT_SECONDS, DEFAULT_CLONE_TIMEOUT_SECONDS, DEFAULT_LOCK_TIMEOUT_SECONDS = 15.0, 180.0, 600.0, 600.0
+CLONE_TIMEOUT_ENV_KEY = "CODE_MOWER_CLONE_TIMEOUT_SECONDS"
+_BARE_MIRROR_ENTRY_NAMES = frozenset({".code-mower-mirror", "HEAD", "config", "description", "hooks", "info", "objects", "refs", "packed-refs", "worktrees", "branches", "logs", "shallow", "FETCH_HEAD", "ORIG_HEAD", "commondir", "gc.log", "gc.pid", "packed-refs.new"})
 LANE_MODULES: Mapping[str, str] = {"codex": "code_mower.codex_audit_pr", "claude": "code_mower.claude_audit_pr", "antigravity": "code_mower.antigravity_cli_audit_pr"}
 DEFAULT_LANES: tuple[str, ...] = ("codex", "claude")
 _STRICT_ENV_KEY_RE, _REPO_SLUG_RE, _SHA40_RE = re.compile(r"^[A-Z_][A-Z0-9_]*\Z"), re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\Z"), re.compile(r"^[0-9a-f]{40}\Z")
@@ -285,22 +287,145 @@ def _github_git_env(*, github_https: bool = False, github_token: str | None = No
             env.update({"GIT_CONFIG_COUNT": "3", "GIT_CONFIG_KEY_0": "credential.helper", "GIT_CONFIG_VALUE_0": "", "GIT_CONFIG_KEY_1": "credential.https://github.com.helper", "GIT_CONFIG_VALUE_1": "", "GIT_CONFIG_KEY_2": "credential.https://github.com.helper", "GIT_CONFIG_VALUE_2": "!gh auth git-credential"})
             if gh_config_dir: env["GH_CONFIG_DIR"] = gh_config_dir  # noqa: E701
     return env
+def _resolve_clone_timeout(clone_timeout_seconds: float | None = None, *, env: Mapping[str, str] | None = None) -> float:
+    if clone_timeout_seconds is not None:
+        return _pos_float(clone_timeout_seconds, "clone_timeout_seconds")
+    raw = (os.environ if env is None else env).get(CLONE_TIMEOUT_ENV_KEY)
+    if raw is None or not str(raw).strip():
+        return DEFAULT_CLONE_TIMEOUT_SECONDS
+    with _guard(f"{CLONE_TIMEOUT_ENV_KEY} must be positive finite", ValueError, TypeError):
+        parsed = float(str(raw).strip())
+    return _pos_float(parsed, CLONE_TIMEOUT_ENV_KEY)
 class BareMirrorManager:
     """Thread/process-safe local bare git mirror cache with ephemeral detached worktrees."""
-    def __init__(self, mirrors_dir: str | Path | None = None, *, url_builder: Callable[[str], str] | None = None, git_timeout_seconds: float = DEFAULT_GIT_TIMEOUT_SECONDS, lock_timeout_seconds: float = DEFAULT_LOCK_TIMEOUT_SECONDS, github_token: str | None = None) -> None:
+    def __init__(self, mirrors_dir: str | Path | None = None, *, url_builder: Callable[[str], str] | None = None, git_timeout_seconds: float = DEFAULT_GIT_TIMEOUT_SECONDS, clone_timeout_seconds: float | None = None, lock_timeout_seconds: float | None = None, github_token: str | None = None) -> None:
         self.mirrors_dir = Path(mirrors_dir).expanduser() if mirrors_dir is not None else Path.home() / DEFAULT_MIRRORS_REL
-        self._url_builder, self._git_timeout, self._lock_timeout, self._github_token = url_builder, git_timeout_seconds, lock_timeout_seconds, github_token
+        self._url_builder, self._github_token = url_builder, github_token
+        self._git_timeout = _pos_float(git_timeout_seconds, "git_timeout_seconds")
+        self._clone_timeout = _resolve_clone_timeout(clone_timeout_seconds)
+        self._lock_timeout = max(DEFAULT_LOCK_TIMEOUT_SECONDS, self._clone_timeout) if lock_timeout_seconds is None else _pos_float(lock_timeout_seconds, "lock_timeout_seconds")
     def mirror_path(self, repo: str) -> Path:
         owner, name = validate_repo_slug(repo).split("/", 1)
         return self.mirrors_dir / f"{owner}__{name}.git"
     def _git_env(self, *, github_https: bool = False, github_token: str | None = None) -> dict[str, str]: return _github_git_env(github_https=github_https, github_token=github_token or self._github_token)  # noqa: E704
-    def _run_git(self, args: Sequence[str], *, check: bool = True, timeout: float | None = None, github_https: bool = False, github_token: str | None = None) -> subprocess.CompletedProcess[str]:
+    def _run_git(self, args: Sequence[str], *, check: bool = True, timeout: float | None = None, max_timeout: float | None = None, github_https: bool = False, github_token: str | None = None) -> subprocess.CompletedProcess[str]:
         eff_tok = github_token or self._github_token
+        cap = self._git_timeout if max_timeout is None else max_timeout
+        eff_timeout = cap if timeout is None else min(cap, _req(timeout > 0, "checkout timed out", timeout))
         try:
-            proc = subprocess.run(["git", "-c", "protocol.ext.allow=never", *args], shell=False, capture_output=True, text=True, check=False, timeout=min(self._git_timeout, max(1.0, timeout)) if timeout is not None else self._git_timeout, env=self._git_env(github_https=github_https, github_token=github_token), stdin=subprocess.DEVNULL)
+            proc = subprocess.run(["git", "-c", "protocol.ext.allow=never", *args], shell=False, capture_output=True, text=True, check=False, timeout=eff_timeout, env=self._git_env(github_https=github_https, github_token=github_token), stdin=subprocess.DEVNULL)
         except (OSError, subprocess.SubprocessError) as exc:
             raise WorkerError(_redact_secret(f"git command failed: {type(exc).__name__}", eff_tok)) from None
         return _req(not check or proc.returncode == 0, _redact_secret(f"git exited with code {proc.returncode}", eff_tok), proc)
+    def _remove_mirror_dir(self, target: Path) -> None:
+        if not os.path.lexists(target):
+            return
+        _req(not self.mirrors_dir.is_symlink(), "refusing symlinked mirrors dir")
+        _req(not target.is_symlink(), f"refusing symlinked mirror path: {target}")
+        mirrors_root = self.mirrors_dir.resolve()
+        _req(
+            target.name not in {"", ".", ".."}
+            and target.parent.resolve() == mirrors_root
+            and target.resolve().parent == mirrors_root
+            and target.resolve() != mirrors_root,
+            f"refusing mirror cleanup outside mirrors_dir: {target}",
+        )
+        _req(target.is_dir(), f"mirror path is not a directory: {target}")
+        shutil.rmtree(target)
+    def _is_removable_bare_mirror(self, mirror: Path, *, rem_fn: Callable[[], float | None]) -> bool:
+        if mirror.is_symlink() or not mirror.is_dir():
+            return False
+        try:
+            entries = list(mirror.iterdir())
+        except OSError:
+            return False
+        if not entries or not all(not e.is_symlink() and (e.name in _BARE_MIRROR_ENTRY_NAMES or e.name.endswith(".lock")) for e in entries):
+            return False
+        head, marker, cfg = mirror / "HEAD", mirror / ".code-mower-mirror", mirror / "config"
+        if marker.is_file() and not marker.is_symlink():
+            return True
+        if head.is_symlink() or not head.is_file() or cfg.is_symlink() or not cfg.is_file():
+            return False
+        bare_cfg = self._run_git(["config", "--file", str(cfg), "--bool", "--get", "core.bare"], check=False, timeout=rem_fn())
+        return bare_cfg.returncode == 0 and bare_cfg.stdout.strip().lower() == "true"
+    @staticmethod
+    def _has_active_worktrees(mirror: Path) -> bool:
+        wt_admin = mirror / "worktrees"
+        if wt_admin.is_symlink() or not wt_admin.is_dir():
+            return False
+        with suppress(OSError):
+            return any(True for _ in wt_admin.iterdir())
+        return True
+    def _safe_remove_corrupt_mirror(self, mirror: Path, *, rem_fn: Callable[[], float | None]) -> None:
+        self._run_git(["--git-dir", str(mirror), "worktree", "prune"], check=False, timeout=rem_fn())
+        _req(not self._has_active_worktrees(mirror), "refusing to remove mirror with active worktrees")
+        _req(self._is_removable_bare_mirror(mirror, rem_fn=rem_fn), f"refusing to remove non-mirror directory: {mirror}")
+        self._remove_mirror_dir(mirror)
+    def _cleanup_stale_clone_dirs(self, owner: str, name: str) -> None:
+        pattern = re.compile(re.escape(f".{owner}__{name}.clone-") + r"[0-9a-f]{16}\Z")
+        with suppress(OSError):
+            for entry in self.mirrors_dir.iterdir():
+                if pattern.fullmatch(entry.name) and not entry.is_symlink() and entry.is_dir():
+                    with suppress(OSError, WorkerError):
+                        self._remove_mirror_dir(entry)
+    def _is_valid_bare_mirror(self, mirror: Path, *, rem_fn: Callable[[], float | None]) -> bool:
+        if mirror.is_symlink() or not mirror.is_dir():
+            return False
+        head, objects, refs, config = mirror / "HEAD", mirror / "objects", mirror / "refs", mirror / "config"
+        if (
+            head.is_symlink() or not head.is_file()
+            or objects.is_symlink() or not objects.is_dir()
+            or refs.is_symlink() or not refs.is_dir()
+            or config.is_symlink() or not config.is_file()
+        ):
+            return False
+        git_m = ["--git-dir", str(mirror)]
+        bare = self._run_git([*git_m, "rev-parse", "--is-bare-repository"], check=False, timeout=rem_fn())
+        if bare.returncode != 0 or bare.stdout.strip() != "true":
+            return False
+        remote = self._run_git([*git_m, "config", "--get", "remote.origin.url"], check=False, timeout=rem_fn())
+        if remote.returncode != 0 or not remote.stdout.strip():
+            return False
+        tip = self._run_git([*git_m, "rev-list", "-n", "1", "--all"], check=False, timeout=rem_fn())
+        return tip.returncode == 0 and bool(_SHA40_RE.fullmatch(tip.stdout.strip().lower()))
+    def _clone_bare_mirror(self, remote_url: str, *, mirror: Path, owner: str, name: str, rem_fn: Callable[[], float | None], github_https: bool, github_token: str | None) -> None:
+        tmp_parent: Path | None = None
+        with _guard("cannot prepare temporary bare mirror directory", OSError):
+            for _ in range(8):
+                cand = self.mirrors_dir / f".{owner}__{name}.clone-{os.urandom(8).hex()}"
+                try:
+                    os.mkdir(cand, 0o700)
+                    os.chmod(cand, 0o700)
+                    tmp_parent = cand
+                    break
+                except FileExistsError:
+                    continue
+        _req(tmp_parent is not None, "cannot allocate temporary bare mirror directory")
+        assert tmp_parent is not None
+        tmp_mirror = tmp_parent / "mirror.git"
+        try:
+            self._run_git(["clone", "--bare", "--no-tags", "--", remote_url, str(tmp_mirror)], timeout=rem_fn(), max_timeout=self._clone_timeout, github_https=github_https, github_token=github_token)
+            _req(self._is_valid_bare_mirror(tmp_mirror, rem_fn=rem_fn), "cloned bare mirror is invalid or empty")
+            with _guard("cannot mark bare mirror", OSError):
+                (tmp_mirror / ".code-mower-mirror").write_text("1\n", encoding="utf-8")
+            _req(not mirror.is_symlink() and not os.path.lexists(mirror), "mirror path appeared unexpectedly during clone")
+            with _guard("cannot promote bare mirror", OSError):
+                os.replace(tmp_mirror, mirror)
+        finally:
+            with suppress(OSError, WorkerError):
+                self._remove_mirror_dir(tmp_parent)
+    def _fetch_commit(self, git_m: Sequence[str], *, valid_pr: int, valid_sha: str, rem_fn: Callable[[], float | None], github_https: bool, github_token: str | None) -> bool:
+        self._run_git([*git_m, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"], timeout=rem_fn())
+        primary_fetch = self._run_git([*git_m, "fetch", "--no-tags", "--prune", "origin"], check=False, timeout=rem_fn(), github_https=github_https, github_token=github_token)
+        for refspec in (None, valid_sha, f"+refs/pull/{valid_pr}/head:refs/pull/{valid_pr}/head"):
+            if self._run_git([*git_m, "cat-file", "-e", f"{valid_sha}^{{commit}}"], check=False, timeout=rem_fn()).returncode == 0: break  # noqa: E701
+            if refspec is not None: self._run_git([*git_m, "fetch", "--no-tags", "origin", refspec], check=False, timeout=rem_fn(), github_https=github_https, github_token=github_token)  # noqa: E701
+        return primary_fetch.returncode == 0
+    def _prepare_worktree(self, git_m: Sequence[str], *, valid_pr: int, valid_sha: str, worktree_path: Path, rem_fn: Callable[[], float | None], github_https: bool, github_token: str | None) -> tuple[bool, bool]:
+        primary_ok = self._fetch_commit(git_m, valid_pr=valid_pr, valid_sha=valid_sha, rem_fn=rem_fn, github_https=github_https, github_token=github_token)
+        if self._run_git([*git_m, "cat-file", "-e", f"{valid_sha}^{{commit}}"], check=False, timeout=rem_fn()).returncode != 0:
+            return False, primary_ok
+        return self._run_git([*git_m, "worktree", "add", "--detach", str(worktree_path), valid_sha], check=False, timeout=rem_fn()).returncode == 0, False
     @contextmanager
     def checkout(self, repo: str, *, pr_number: int, head_sha: str, worktree_root: Path | None = None, timeout_seconds: float | None = None, github_token: str | None = None) -> Iterator[Path]:
         valid_repo, valid_pr, valid_sha = validate_repo_slug(repo), validate_pr_number(pr_number), validate_head_sha(head_sha)
@@ -316,15 +441,30 @@ class BareMirrorManager:
             _req(not mirror.is_symlink() and not lock_path.is_symlink(), "refusing symlinked mirror or lock path")
             lock_wait = min(self._lock_timeout, rem) if (rem := _rem()) is not None else self._lock_timeout
             with _guard("mirror lock failed", file_locks.FileLockError, OSError), file_locks.exclusive_file_lock(lock_path, timeout_seconds=lock_wait):
-                if not mirror.exists(): self._run_git(["clone", "--bare", "--no-tags", "--", remote_url, str(mirror)], timeout=_rem(), github_https=gh_https, github_token=github_token)  # noqa: E701
-                _req(mirror.is_dir(), f"mirror path is not a directory: {mirror}")
-                self._run_git([*git_m, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"], timeout=_rem())
-                self._run_git([*git_m, "fetch", "--no-tags", "--prune", "origin"], check=False, timeout=_rem(), github_https=gh_https, github_token=github_token)
-                for refspec in (None, valid_sha, f"+refs/pull/{valid_pr}/head:refs/pull/{valid_pr}/head"):
-                    if self._run_git([*git_m, "cat-file", "-e", f"{valid_sha}^{{commit}}"], check=False, timeout=_rem()).returncode == 0: break  # noqa: E701
-                    if refspec is not None: self._run_git([*git_m, "fetch", "--no-tags", "origin", refspec], check=False, timeout=_rem(), github_https=gh_https, github_token=github_token)  # noqa: E701
-                self._run_git([*git_m, "cat-file", "-e", f"{valid_sha}^{{commit}}"], timeout=_rem())
-                self._run_git([*git_m, "worktree", "add", "--detach", str(worktree_path), valid_sha], timeout=_rem())
+                self._cleanup_stale_clone_dirs(owner, name)
+                reused_existing = False
+                if os.path.lexists(mirror):
+                    _req(not mirror.is_symlink() and mirror.is_dir(), f"mirror path is not a directory: {mirror}")
+                    if self._is_valid_bare_mirror(mirror, rem_fn=_rem):
+                        reused_existing = True
+                    else:
+                        self._safe_remove_corrupt_mirror(mirror, rem_fn=_rem)
+                if not os.path.lexists(mirror):
+                    self._clone_bare_mirror(remote_url, mirror=mirror, owner=owner, name=name, rem_fn=_rem, github_https=gh_https, github_token=github_token)
+                _req(not mirror.is_symlink() and mirror.is_dir(), f"mirror path is not a directory: {mirror}")
+                ok, primary_fetch_ok = self._prepare_worktree(git_m, valid_pr=valid_pr, valid_sha=valid_sha, worktree_path=worktree_path, rem_fn=_rem, github_https=gh_https, github_token=github_token)
+                if not ok:
+                    should_recover = reused_existing and (
+                        not primary_fetch_ok
+                        and self._run_git([*git_m, "fsck", "--no-dangling", "--no-progress"], check=False, timeout=_rem()).returncode != 0
+                    )
+                    if not should_recover:
+                        raise WorkerError("git checkout failed")
+                    shutil.rmtree(worktree_path, ignore_errors=True)
+                    self._safe_remove_corrupt_mirror(mirror, rem_fn=_rem)
+                    self._clone_bare_mirror(remote_url, mirror=mirror, owner=owner, name=name, rem_fn=_rem, github_https=gh_https, github_token=github_token)
+                    ok_retry, _ = self._prepare_worktree(git_m, valid_pr=valid_pr, valid_sha=valid_sha, worktree_path=worktree_path, rem_fn=_rem, github_https=gh_https, github_token=github_token)
+                    _req(ok_retry, "git checkout failed after mirror recovery")
                 added_worktree = True
             _req(self._run_git(["-C", str(worktree_path), "rev-parse", "HEAD"], timeout=_rem()).stdout.strip().lower() == valid_sha, "checked-out worktree HEAD mismatch")
             yield worktree_path
@@ -972,7 +1112,8 @@ def run_worker_main(argv: Sequence[str] | None = None) -> int:
         if args.exec_lane is not None: return _exec_lane_job(args.exec_lane, repo=validate_repo_slug(str(args.repo or "")), pr_number=validate_pr_number(args.pr), head_sha=validate_head_sha(str(args.head_sha or "")), repo_path=_req(args.repo_path is not None, "missing --repo-path", args.repo_path), verdict_out=_req(args.verdict_out is not None, "missing --verdict-out", args.verdict_out), github_token_stdin=bool(args.github_token_stdin))  # noqa: E701
         worker_env = load_worker_env(args.env_file)
         base_url, stop_event = (args.control_plane_url or worker_env.get(CONTROL_PLANE_URL_ENV_KEY) or os.environ.get(CONTROL_PLANE_URL_ENV_KEY, "")), threading.Event()
-        daemon = WorkerDaemon(client=WorkerControlPlaneClient(base_url, worker_env[WORKER_TOKEN_ENV_KEY], allow_insecure_localhost=args.allow_insecure_localhost), mirror_manager=BareMirrorManager(args.mirrors_dir, github_token=worker_env.get("GITHUB_TOKEN") or worker_env.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")), worker_id=args.worker_id, lanes=[x.strip() for x in args.lanes.split(",") if x.strip()], worker_env=worker_env, concurrency=args.concurrency, wait_seconds=args.wait_seconds, heartbeat_interval_seconds=args.heartbeat_interval, job_timeout_seconds=args.job_timeout, stop_event=stop_event, source_home=Path.home())
+        clone_timeout = _resolve_clone_timeout(env=worker_env if worker_env.get(CLONE_TIMEOUT_ENV_KEY, "").strip() else os.environ)
+        daemon = WorkerDaemon(client=WorkerControlPlaneClient(base_url, worker_env[WORKER_TOKEN_ENV_KEY], allow_insecure_localhost=args.allow_insecure_localhost), mirror_manager=BareMirrorManager(args.mirrors_dir, clone_timeout_seconds=clone_timeout, github_token=worker_env.get("GITHUB_TOKEN") or worker_env.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")), worker_id=args.worker_id, lanes=[x.strip() for x in args.lanes.split(",") if x.strip()], worker_env=worker_env, concurrency=args.concurrency, wait_seconds=args.wait_seconds, heartbeat_interval_seconds=args.heartbeat_interval, job_timeout_seconds=args.job_timeout, stop_event=stop_event, source_home=Path.home())
         if not args.once:
             with suppress(WorkerError, OSError):
                 write_worker_state(daemon.worker_id, pid=os.getpid(), version=__version__)
