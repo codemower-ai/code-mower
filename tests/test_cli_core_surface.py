@@ -10,7 +10,7 @@ from code_mower import cli
 
 
 CORE = (
-    "init", "doctor", "policy", "preflight", "app", "worker", "upgrade", "gate",
+    "init", "doctor", "policy", "preflight", "council", "app", "worker", "upgrade", "gate",
     "replay", "board", "mcp", "smoke",
 )
 OPTIONAL = (

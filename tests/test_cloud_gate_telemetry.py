@@ -13,7 +13,7 @@ if str(ROOT / "src") not in sys.path: sys.path.insert(0, str(ROOT / "src"))  # n
 from code_mower import claude_audit_pr, worker  # noqa: E402
 from code_mower.cloud_client.bundle import validate_metadata_payload  # noqa: E402
 from code_mower.cloud_client.events import EVENT_SCHEMA, validate_cloud_event  # noqa: E402
-from code_mower.cloud_client.upload import UPLOAD_SCHEMA  # noqa: E402
+from code_mower.cloud_client.upload import UPLOAD_SCHEMA, valid_ingest_receipt  # noqa: E402
 from code_mower.github_app import audit_dispatch, cloud_telemetry, worker_api  # noqa: E402
 from code_mower.github_app.audit_dispatch import AuditDispatchError, AuditDispatchKey, AuditVerdictPayload  # noqa: E402
 from code_mower.github_app.state_store import GateStateStore  # noqa: E402
@@ -125,6 +125,9 @@ class CloudGateTelemetryTests(unittest.TestCase):
                 (200, None, b'{"ok":true,"accepted":1,"error":"bad_payload"}'), (200, None, b'{"ok":true,"accepted":1,"errors":["invalid event"]}'),
                 (200, None, b'{"ok":true,"accepted":1,"rejected":["ev-1"]}'), (200, None, b'{"ok":true,"accepted":1,"rejected":true}'),
                 (200, None, b'{"ok":true,"accepted":1,"rejected_count":1}'), (200, None, b'{"ok":true,"accepted":0}'), (200, None, b'{"ok":true,"accepted_count":0}'),
+                (200, None, b'{"ok":true,"stored":true,"acceptedEventCount":1,"eventCount":1,"duplicateEventCount":0,"eventTypes":["unrelated_event"],"reportCount":0,"reportKinds":[],"reportTextStored":false}'),
+                (200, None, b'{"ok":true,"stored":true,"acceptedEventCount":1,"eventCount":1,"duplicateEventCount":0,"eventTypes":["reviewer_run"],"reportCount":1,"reportKinds":["summary"],"reportTextStored":false}'),
+                (200, None, b'{"ok":true,"stored":true,"acceptedEventCount":1,"eventCount":1,"duplicateEventCount":0,"eventTypes":["reviewer_run"],"reportCount":0,"reportKinds":[],"reportTextStored":true}'),
             ):
                 with _MockIngestServer(status=status, location=loc, response_body=resp_body) as bad_srv, self.assertLogs(cloud_telemetry._LOGGER, level=logging.WARNING) as logs:
                     em_bad = cloud_telemetry.CloudGateTelemetryEmitter(bad_srv.url, CLOUD_CRED, allow_insecure_localhost=True)
@@ -137,6 +140,7 @@ class CloudGateTelemetryTests(unittest.TestCase):
             ({"ok": True, "accepted": 1}, 2),
             ({"ok": True, "accepted": 5}, 1),
             ({"ok": True, "accepted": 1, "duplicates": 1}, 1),
+            ({"ok": True, "accepted": 1, "duplicates": 1}, 2),
             ({"ok": True, "accepted": 1}, 0),
             ({"ok": True}, 1),
             ({"ok": True, "accepted": False}, 0),
@@ -146,12 +150,69 @@ class CloudGateTelemetryTests(unittest.TestCase):
             ({"ok": True, "accepted": 0, "duplicates": 1, "deduplicated": 0}, 1),
             ({"ok": True, "accepted": 1, "duplicates": "bad"}, 1),
             ({"ok": True, "accepted": 1, "duplicates": -1}, 1),
+            ({"ok": True, "accepted": 1, "duplicate": 1}, 1),
+            ({"ok": True, "accepted": 0, "duplicates": 1, "duplicate": 0}, 1),
+            ({"ok": True, "accepted": 0, "duplicates": 1, "status": "rejected"}, 1),
+            ({"ok": True, "accepted": 0, "duplicates": 1, "partial": True}, 1),
+            ({"ok": True, "accepted": 0, "duplicates": 1, "rejected_events": ["ev-1"]}, 1),
+            ({"ok": True, "accepted": 0, "duplicates": 1, "errorCount": 1}, 1),
+            ({"ok": True, "accepted": 1, "duplicate_count": None}, 1),
+            ({"ok": True, "accepted": None, "duplicates": 1}, 1),
             ({"ok": True, "accepted": 1, "rejected": {}}, 1),
+            ({"ok": True, "accepted": 1, "rejected": None}, 1),
+            ({"ok": True, "accepted": 1, "rejected_count": []}, 1),
+            ({"ok": True, "accepted": 1, "rejected_count": None}, 1),
             ({"ok": True, "accepted": 1, "errors": {}}, 1),
+            ({"ok": True, "accepted": 1, "errors": None}, 1),
+            ({"ok": True, "accepted": 1, "error": None}, 1),
+            ({"ok": True, "stored": False, "acceptedEventCount": 1, "eventCount": 1, "duplicateEventCount": 0}, 1),
+            ({"ok": True, "stored": False}, 1),
+            ({"ok": True, "stored": False}, 0),
+            ({"ok": True, "stored": True}, 1),
+            ({"ok": True, "stored": True}, 0),
+            ({"ok": True, "stored": True, "acceptedEventCount": 1, "duplicateEventCount": 0}, 1),
+            ({"ok": True, "stored": "true"}, 1),
+            ({"ok": True, "stored": -1}, 1),
+            ({"ok": True, "stored": True, "acceptedEventCount": 0, "eventCount": 0, "duplicateEventCount": 0}, 1),
+            ({"ok": True, "stored": True, "acceptedEventCount": 1, "eventCount": 0, "duplicateEventCount": 0}, 1),
+            ({"ok": True, "stored": True, "acceptedEventCount": 1, "eventCount": 2, "duplicateEventCount": 0}, 1),
+            ({"ok": True, "stored": True, "acceptedEventCount": 0, "eventCount": 0, "duplicateEventCount": 1}, 1),
+            ({"ok": True, "stored": True, "acceptedEventCount": 1, "eventCount": 1, "duplicateEventCount": 0}, 2),
+            ({"ok": True, "stored": True, "acceptedEventCount": 1, "eventCount": 1, "duplicateEventCount": 0, "rejectedEventCount": 1}, 1),
+            ({"ok": True, "stored": True, "acceptedEventCount": 1, "eventCount": 1, "duplicateEventCount": 0, "accepted": 1}, 1),
+            ({"ok": True, "acceptedEventCount": 1, "eventCount": 1, "duplicateEventCount": 0}, 1),
+            ({"ok": True, "stored": True, "acceptedEventCount": -1, "eventCount": 0, "duplicateEventCount": 2}, 1),
+            ({"ok": True, "stored": True, "acceptedEventCount": True, "eventCount": 1, "duplicateEventCount": 0}, 1),
+            ({"ok": True, "stored": True, "acceptedEventCount": 1, "eventCount": 1, "duplicateEventCount": 0}, -1),
         ):
             self.assertFalse(cloud_telemetry._ingest_response_accepted(bad_ack, event_count=cnt), msg=str((bad_ack, cnt)))
-        self.assertTrue(cloud_telemetry._ingest_response_accepted({"ok": True, "accepted": 0, "duplicates": 1}, event_count=1))
-        for ok_status, ok_body in ((204, b""), (200, b'{"ok":true,"accepted":1,"rejected":[],"rejected_count":0,"errors":[]}'), (202, b'{"ok":true,"stored":1}')):
+        # Shared valid_ingest_receipt enforces ok=True and non-negative int sent_event_count directly without relying on callers.
+        for bad_direct, cnt in (
+            ({"stored": True, "acceptedEventCount": 1, "eventCount": 1, "duplicateEventCount": 0}, 1),
+            ({"ok": False, "stored": True, "acceptedEventCount": 1, "eventCount": 1, "duplicateEventCount": 0}, 1),
+            ({"ok": True, "stored": True, "acceptedEventCount": 1, "eventCount": 1, "duplicateEventCount": 0}, -1),
+        ):
+            self.assertFalse(valid_ingest_receipt(bad_direct, sent_event_count=cnt), msg=str((bad_direct, cnt)))
+        for ok_ack, cnt in (
+            ({"ok": True, "accepted": 0, "duplicates": 1}, 1),
+            ({"ok": True, "accepted": 0, "duplicate_count": 1}, 1),
+            ({"ok": True, "status": "accepted", "accepted": 1}, 1),
+            ({"ok": True, "status": "ok", "accepted": 0, "duplicates": 1}, 1),
+            ({"ok": True, "stored": True, "acceptedEventCount": 1, "eventCount": 1, "duplicateEventCount": 0}, 1),
+            ({"ok": True, "stored": True, "acceptedEventCount": 1, "eventCount": 0, "duplicateEventCount": 1}, 1),
+            ({"ok": True, "stored": True, "acceptedEventCount": 3, "eventCount": 2, "duplicateEventCount": 1}, 3),
+            ({"ok": True, "stored": True, "acceptedEventCount": 0, "eventCount": 0, "duplicateEventCount": 0}, 0),
+            ({"ok": True, "stored": True, "uploadId": "u-1", "createdAt": "2026-12-30T00:00:00Z", "reportCount": 0, "reportKinds": [], "acceptedEventCount": 1, "eventCount": 1, "duplicateEventCount": 0, "eventTypes": ["reviewer_run"], "aggregateRefreshStatus": "complete", "reportTextStored": False}, 1),
+            ({"ok": True, "stored": True, "uploadId": "u-2", "createdAt": "2026-12-30T00:00:00Z", "reportCount": 0, "reportKinds": [], "acceptedEventCount": 1, "eventCount": 0, "duplicateEventCount": 1, "eventTypes": [], "aggregateRefreshStatus": "not_needed", "reportTextStored": False}, 1),
+        ):
+            self.assertTrue(cloud_telemetry._ingest_response_accepted(ok_ack, event_count=cnt), msg=str((ok_ack, cnt)))
+        for ok_status, ok_body in (
+            (204, b""),
+            (200, b'{"ok":true,"accepted":1,"rejected":[],"rejected_count":0,"errors":[]}'),
+            (200, b'{"ok":true,"stored":true,"acceptedEventCount":1,"eventCount":1,"duplicateEventCount":0,"eventTypes":["reviewer_run"],"reportCount":0,"reportKinds":[],"aggregateRefreshStatus":"complete","reportTextStored":false}'),
+            (200, b'{"ok":true,"stored":true,"acceptedEventCount":1,"eventCount":0,"duplicateEventCount":1,"eventTypes":[],"reportCount":0,"reportKinds":[],"aggregateRefreshStatus":"not_needed","reportTextStored":false}'),
+            (202, b'{"ok":true,"stored":1}'),
+        ):
             with _MockIngestServer(status=ok_status, response_body=ok_body) as ok_srv:
                 em_ok = cloud_telemetry.CloudGateTelemetryEmitter(ok_srv.url, CLOUD_CRED, allow_insecure_localhost=True)
                 self.assertTrue(em_ok.emit_verdict(verdict, job_id="d-ok") and em_ok.flush(timeout=3.0))

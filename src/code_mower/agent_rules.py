@@ -90,9 +90,9 @@ Single canonical ruleset managed by Code Mower. Point `AGENTS.md` / `CLAUDE.md` 
 - Keep each PR at `<= {limit}` changed lines whenever practical; split larger work into sequential stacked PRs.
 - Do not hand-roll complex parsers; prefer standard library modules or existing repository helpers.
 
-## Repository-Level Workflow Upgrades
-- Follow `docs/upgrade-existing-repo.md` (and inspect drift with `code-mower migration setup-drift`) in a single repository-level upgrade PR; never open duplicate per-agent PRs for workflow or rules upgrades.
-- Review staged workflow diffs and validate regenerated workflows with `actionlint` before merging.
+## Repository-Level Policy and Rules Updates
+- Keep repository merge-gate policy in `.code-mower/policy.yml` (zero-workflow Cloud Gate) and follow `docs/upgrade-existing-repo.md` in a single repository-level PR; never open duplicate per-agent PRs for policy or rules updates.
+- Validate `.code-mower/policy.yml` edits with `code-mower policy validate` before pushing or merging.
 """
 
 

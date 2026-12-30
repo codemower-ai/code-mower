@@ -18,10 +18,12 @@ class AgentRulesTests(unittest.TestCase):
         for expected in (
             "CODE_MOWER_BUILDER:<vendor>", "code-mower preflight --builder <vendor>", "<= 600",
             "`antigravity`, `claude`, `codex`, `cursor`, `devin`",
-            "Do not hand-roll complex parsers", "focused local tests", "docs/upgrade-existing-repo.md", "setup-drift", "Never self-audit", "`team`",
+            "Do not hand-roll complex parsers", "focused local tests", "docs/upgrade-existing-repo.md",
+            ".code-mower/policy.yml", "code-mower policy validate", "Never self-audit", "`team`",
         ):
             self.assertIn(expected, first)
-        self.assertNotIn("code-mower upgrade", first)
+        for obsolete in ("code-mower upgrade", "setup-drift", "actionlint"):
+            self.assertNotIn(obsolete, first)
 
         custom = agent_rules.render_agent_rules_markdown(max_pr_lines=450, builders=("Codex", "claude", "codex"), policy_profile="regulated")
         for expected in ("<= 450", "`regulated`", "Configured builders:** `codex`, `claude`", "CODE_MOWER_BUILDER:<vendor>", "code-mower preflight --builder <vendor>"):

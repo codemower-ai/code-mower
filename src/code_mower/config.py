@@ -112,7 +112,7 @@ def resolve_repo_config_path(repo_root: Path | str = ".") -> Path:
     root = Path(repo_root)
     policy_path, legacy_path = root / POLICY_SPEC_REL_PATH, root / LEGACY_CONFIG_REL_PATH
     has_policy, has_legacy = (policy_path.exists() or policy_path.is_symlink()), (legacy_path.exists() or legacy_path.is_symlink())
-    if has_policy and has_legacy: raise ConfigError(f"ambiguous repo configuration: both {POLICY_SPEC_REL_PATH} and {LEGACY_CONFIG_REL_PATH} exist; remove one or pass --config explicitly")  # noqa: E701
+    if has_policy and has_legacy: raise ConfigError(f"ambiguous repo configuration: both {POLICY_SPEC_REL_PATH} and {LEGACY_CONFIG_REL_PATH} exist; remove one or pass an explicit config path")  # noqa: E701
     if not (has_policy or has_legacy): raise ConfigError(f"no Code Mower config found in {root} (expected {POLICY_SPEC_REL_PATH} or {LEGACY_CONFIG_REL_PATH})")  # noqa: E701
     chosen = policy_path if has_policy else legacy_path
     try: resolved = chosen.resolve(); resolved.relative_to(root.resolve())  # noqa: E701, E702
@@ -925,7 +925,8 @@ def _validate_repositories_and_lanes(config: Mapping[str, Any], issues: list[Con
             except ConfigError as exc:
                 issues.append(ConfigIssue(lp, str(exc)))
 
-    if (profiles := config.get("profiles")) is not None:
+    if "profiles" in config:
+        profiles = config["profiles"]
         if not isinstance(profiles, Mapping):
             issues.append(ConfigIssue("profiles", "must be a mapping"))
         else:
@@ -1071,6 +1072,8 @@ def _render_config_plan(cfg: Mapping[str, Any], *, target: Path, fmt: str) -> Re
             secrets.add(rt)
         workflows.append({"lane": str(lid), "kind": "cloud_gate" if gate_publisher_from_config(normalized) == "cloud_app" else str(lane.get("driver", "custom"))})
         flags = [f for f, on in (("merge-authority", lane.get("merge_authority")), ("informational", lane.get("informational")), ("opt-in", lane.get("enabled_by_default") is False)) if on]
+        if isinstance(tp := lane.get("trigger_policy"), str) and (tp_clean := tp.strip()) and tp_clean != "label":
+            flags.append(f"trigger={tp_clean}")
         lane_data[str(lid)] = {"driver": lane.get("driver", ""), "provider": lane.get("provider", ""), "labels": dict(lbls), "flags": ", ".join(flags) or "standard", **{k: lane[k] for k in ("product", "transport", "capabilities") if k in lane}}
     data = {
         "config": str(target),
@@ -1098,7 +1101,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        cfg, target, fmt = load_repo_config_with_source(Path.cwd(), config_path=Path(args.config) if args.config else None)
+        cwd = Path.cwd()
+        if args.config is None:
+            resolved_target = resolve_repo_config_path(cwd)
+            if resolved_target != cwd / POLICY_SPEC_REL_PATH:
+                raise ConfigError(f"legacy {LEGACY_CONFIG_REL_PATH} is unsupported in v4.0; migrate to {POLICY_SPEC_REL_PATH}")
+            cfg, target, fmt = load_repo_config_with_source(cwd, config_path=resolved_target)
+        else:
+            cfg, target, fmt = load_repo_config_with_source(cwd, config_path=Path(args.config))
         issues = validate_config(cfg)
         if issues:
             print(_format_issues(issues), file=sys.stderr)
