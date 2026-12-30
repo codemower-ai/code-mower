@@ -212,54 +212,10 @@ class CalibrationBenchCiAndRehearsalTests(unittest.TestCase):
         self.assertIn("--results-file", bench_step["run"])
         self.assertIn("--gate --json", bench_step["run"])
 
-    def test_calibration_bench_workflow_security_and_gating(self) -> None:
-        raw = (ROOT / ".github/workflows/calibration-bench.yml").read_text(encoding="utf-8")
-        wf = yaml.safe_load(raw)
-        ci_raw = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        self.assertEqual(wf["permissions"], {"contents": "read"})
-        triggers = wf.get("on", wf.get(True))
-        self.assertEqual(triggers["schedule"], [{"cron": "0 13 * * 1"}])
-        inputs = triggers["workflow_dispatch"]["inputs"]
-        self.assertEqual((inputs["lanes"]["default"], inputs["live"]["type"], inputs["live"]["default"], inputs["codex_model"]["default"]), ("claude,codex", "boolean", False, ""))
-
-        offline, live = wf["jobs"]["offline_catalog"], wf["jobs"]["live_bench"]
-        self.assertEqual((offline["runs-on"], live["runs-on"]), ("ubuntu-latest", ["self-hosted", "macOS", "code-mower-lane"]))
-        self.assertEqual(offline["outputs"]["is_exact_default_branch"], "${{ steps.branch_guard.outputs.is_exact_default_branch }}")
-        self.assertIn('[ "${GITHUB_REF}" = "refs/heads/${DEFAULT_BRANCH}" ]', offline["steps"][0]["run"])
-        self.assertIn("needs.offline_catalog.outputs.is_exact_default_branch == 'true'", live["if"])
-        self.assertIn("vars.CALIBRATION_BENCH_ENABLED == 'true'", live["if"])
-        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.live == true", live["if"])
-        self.assertIn('[ "${GITHUB_REF}" != "refs/heads/${DEFAULT_BRANCH}" ]', live["steps"][0]["run"])
-        for ref, want_ok in (("refs/heads/main", True), ("refs/heads/MAIN", False)):
-            res = subprocess.run(["/bin/bash", "-c", live["steps"][0]["run"]], env={"GITHUB_REF": ref, "DEFAULT_BRANCH": "main"}, capture_output=True, text=True, check=False)
-            self.assertEqual(res.returncode == 0, want_ok, ref)
-        for job in (offline, live):
-            for val in (job.get("env") or {}).values():
-                self.assertNotIn("runner.", str(val))
-            for step in job["steps"]:
-                uses = step.get("uses", "")
-                if uses:
-                    self.assertRegex(uses, r"^[^@\s]+@[0-9a-f]{40}$")
-                    self.assertIn(uses, ci_raw)
-                    if uses.startswith("actions/checkout@"):
-                        self.assertIs(step.get("with", {}).get("persist-credentials"), False)
-                run_body = step.get("run", "")
-                self.assertNotRegex(run_body, r"\$\{\{\s*(?:github\.event\.)?inputs\.")
-        live_run = next(s["run"] for s in live["steps"] if "calibration bench --live" in s.get("run", ""))
-        self.assertIn("--check-version-bump --baseline", live_run)
-        self.assertIn("args+=(--gate)", live_run)
-        self.assertIn("BENCH_LANES", live_run)
-        self.assertIn("^(claude|codex|antigravity)(,(claude|codex|antigravity))*$", live_run)
-        self.assertIn("BENCH_CODEX_MODEL", live_run)
-        self.assertIn('[[ ",${BENCH_LANES}," == *",codex,"* ]]', live_run)
-        self.assertIn("unset BENCH_CODEX_MODEL || true", live_run)
-        pre_venv = live_run.split('venv_dir="$RUNNER_TEMP/calibration-bench-venv"', 1)[0]
-        base_env = {"USER": "ci", "LOGNAME": "ci", "SHELL": "/bin/bash", "LANG": "C.UTF-8"}
-        for lanes, c_model, want_ok, want_arg in (("claude", "bad model!", True, False), ("claude", "gpt-5.4", True, False), ("claude,codex", "gpt-5.4", True, True), ("claude,codex", "", False, False)):
-            res = subprocess.run(["/bin/bash", "-c", f'{pre_venv}\nprintf "%s\\n" "${{args[@]}}"'], env={**base_env, "BENCH_LANES": lanes, "BENCH_CODEX_MODEL": c_model}, capture_output=True, text=True, check=False)
-            self.assertEqual((res.returncode == 0, "--model" in res.stdout), (want_ok, want_arg), (lanes, c_model))
-        upload = next(s for s in live["steps"] if str(s.get("uses", "")).startswith("actions/upload-artifact@"))
-        self.assertEqual(upload["with"]["path"], "${{ runner.temp }}/calibration-bench/scorecard.md")
+    def test_calibration_bench_workflow_is_retired(self) -> None:
+        wf_path = ROOT / ".github/workflows/calibration-bench.yml"
+        self.assertFalse(wf_path.exists(), f"retired workflow still exists: {wf_path}")
+        self.assertFalse(wf_path.is_symlink(), f"retired workflow symlink still exists: {wf_path}")
 
     def test_rehearse_release_runs_offline_calibration_bench_catalog_check(self) -> None:
         src = (ROOT / "scripts/rehearse_release.py").read_text(encoding="utf-8")
