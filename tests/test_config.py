@@ -107,9 +107,12 @@ class BlockerSeveritiesConfigTests(unittest.TestCase):
             with chdir(tmp), redirect_stderr(err_ambig):
                 self.assertEqual(cfg_mod.main(["--validate-only"]), 1)
             self.assertIn("ambiguous", err_ambig.getvalue())
-        # Unsafe review_hygiene.workflow path, invalid tracker, and invalid owner_surface fail validation.
-        bad_rh = {**base, "lanes": {**base["lanes"], "codex": {**base["lanes"]["codex"], "review_hygiene": {"workflow": "../evil.yml", "token_env": ""}}}}
-        self.assertTrue(any(i.path == "lanes.codex.review_hygiene.workflow" for i in cfg_mod.validate_config(bad_rh)))
-        self.assertTrue(any(i.path == "tracker.kind" for i in cfg_mod.validate_config({**base, "tracker": {"kind": "bogus"}})))
-        self.assertTrue(any(i.path == "owner_surface.local_audit_runner_labels" for i in cfg_mod.validate_config({**base, "owner_surface": {"local_audit_runner_labels": ["ubuntu-latest"]}})))
+        # Unsafe review_hygiene.workflow path, invalid tracker, lane credentials/spend, and owner_surface fail validation.
+        bad_rh = {**base, "lanes": {**base["lanes"], "codex": {**base["lanes"]["codex"], "review_hygiene": {"workflow": "../evil.yml", "token_env": ""}, "spend_policy": "free", "token_env": [""], "token_env_any": [[]]}}}
+        rh_paths = {i.path for i in cfg_mod.validate_config(bad_rh)}
+        self.assertTrue({"lanes.codex.review_hygiene.workflow", "lanes.codex.spend_policy", "lanes.codex.token_env", "lanes.codex.token_env_any"} <= rh_paths)
+        bad_jc = {**base, "tracker": {"kind": "jira_cloud", "jira_cloud": {"site_url": "https://x.atlassian.net", "cloud_id": "c", "project_id": "1", "mutations": "bad", "sync": "bad", "status_category_map": "bad"}}}
+        self.assertTrue({"tracker.jira_cloud.mutations", "tracker.jira_cloud.sync", "tracker.jira_cloud.status_category_map"} <= {i.path for i in cfg_mod.validate_config(bad_jc)})
+        bad_os = {**base, "owner_surface": {"local_audit_runner_labels": ["ubuntu-latest"], "weekly_cron": "bad cron", "phase_labels": ["$(evil)"]}}
+        self.assertTrue({"owner_surface.local_audit_runner_labels", "owner_surface.weekly_cron", "owner_surface.phase_labels[0]"} <= {i.path for i in cfg_mod.validate_config(bad_os)})
 if __name__ == "__main__": unittest.main()  # noqa: E701

@@ -227,67 +227,6 @@ def _inspect_cloud_app_gate_workflows(repo_root: Path) -> tuple[list[str], list[
     return competing, unverified, unreadable
 
 
-_STD_THIN_GATE_JOB_IF = (
-    "(github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository) && "
-    "(github.event_name != 'issue_comment' || github.event.issue.pull_request)"
-)
-
-
-def _has_valid_thin_reusable_gate(repo_root: Path) -> bool:
-    from .. import agent_rules as cm_agent_rules
-    try:
-        import yaml
-    except Exception:
-        return False
-    if (repo_root / ".github").is_symlink() or (repo_root / ".github" / "workflows").is_symlink():
-        return False
-    for rel in (*cm_agent_rules.GATE_WORKFLOW_RELPATHS, *cm_agent_rules.THIN_WORKFLOW_RELPATHS):
-        p = repo_root / rel
-        if p.is_symlink() or not p.is_file():
-            continue
-        try:
-            parsed = yaml.safe_load(p.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if not isinstance(parsed, Mapping) or not isinstance(jobs := parsed.get("jobs"), Mapping):
-            continue
-        on_block = parsed.get("on") if "on" in parsed else parsed.get(True)
-        if not isinstance(on_block, Mapping) or "pull_request_target" not in on_block:
-            continue
-        prt = on_block.get("pull_request_target")
-        if prt is not None:
-            if not isinstance(prt, Mapping):
-                continue
-            raw_types = prt.get("types")
-            if raw_types is not None:
-                types_list = [raw_types] if isinstance(raw_types, str) else list(raw_types) if isinstance(raw_types, list) else []
-                if not ({"opened", "reopened", "synchronize"} <= {str(t).strip() for t in types_list}):
-                    continue
-        for job in jobs.values():
-            if not isinstance(job, Mapping) or _is_disabled_gha_if(job.get("if")):
-                continue
-            raw_if = job.get("if")
-            if raw_if is not None:
-                if not isinstance(raw_if, str):
-                    continue
-                norm_if = " ".join(raw_if.split())
-                if norm_if.startswith("${{") and norm_if.endswith("}}"):
-                    norm_if = norm_if[3:-2].strip()
-                if norm_if != _STD_THIN_GATE_JOB_IF:
-                    continue
-            uses = str(job.get("uses") or "").strip()
-            if not uses.lower().startswith(_CANONICAL_REUSABLE_GATE_PREFIX):
-                continue
-            ref = uses[len(_CANONICAL_REUSABLE_GATE_PREFIX) :]
-            if not (_RELEASE_TAG_RE.match(ref) or _SHA40_RE.match(ref)):
-                continue
-            with_map = job.get("with") if isinstance(job.get("with"), Mapping) else {}
-            rt = with_map.get("runtime_ref")
-            if with_map.get("lane_profile") == "thin" and isinstance(rt, str) and rt.strip() == ref:
-                return True
-    return False
-
-
 def _inspect_gate_workflows(repo_root: Path) -> tuple[list[str], list[str]]:
     from .. import agent_rules as cm_agent_rules
     if (repo_root / ".github").is_symlink() or (repo_root / ".github" / "workflows").is_symlink():
@@ -409,9 +348,8 @@ def check_review_hygiene(
     if len(gate_workflows) > 1:
         return DoctorCheck(name="provider.review_hygiene", status=STATUS_FAIL, lane=lane_id, message="competing Code Mower gate workflows are co-installed: " + ", ".join(gate_workflows), detail={"merge_authority": True, "competing_gate_workflows": gate_workflows}, remediation="Remove duplicate gate workflows so only one workflow publishes code-mower/gate.")
 
-    thin_prof = config.get("profiles").get("thin") if profile_id is None and isinstance(config, Mapping) and isinstance(config.get("profiles"), Mapping) else None
-    if (profile_id == "thin" or (profile_id is None and isinstance(thin_prof, Mapping) and isinstance(thin_prof.get("lanes"), (list, tuple)) and lane_id in thin_prof["lanes"])) and repo_root is not None and _has_valid_thin_reusable_gate(repo_root):
-        return _with_unreadable_warning(DoctorCheck(name="provider.review_hygiene", status=STATUS_PASS, lane=lane_id, message="thin profile uses reusable gate revision-bound verdict verification", detail={"merge_authority": True, "thin_gate_caller": True}))
+    if profile_id == "thin":
+        return DoctorCheck(name="provider.review_hygiene", status=STATUS_FAIL, lane=lane_id, message="thin reusable gate profile is retired in v4.0; migrate to zero-workflow Hosted Cloud Gate", detail={"merge_authority": True, "retired_profile": "thin"}, remediation="Generate `.code-mower/policy.yml` with `code-mower init --preset team --apply` (gate_publisher: cloud_app) and remove legacy `.github/workflows/code-mower*.yml`.")
 
     review_hygiene = lane.get("review_hygiene")
     if not isinstance(review_hygiene, Mapping):
