@@ -114,9 +114,11 @@ ENV_AUDIT_VERDICT_SECRET: str = "CODE_MOWER_AUDIT_VERDICT_SECRET"
 ENV_AUDIT_VERDICT_TRUSTED_LANES = "CODE_MOWER_AUDIT_VERDICT_TRUSTED_LANES"
 ENV_GATE_STATE_DB = "CODE_MOWER_GATE_STATE_DB"
 ENV_WORKER_TOKEN: str = "CODE_MOWER_WORKER_TOKEN"
+ENV_GATE_S2S_SECRET: str = "CODE_MOWER_GATE_S2S_SECRET"
 PROFILE_CHOICES = ("shadow", "active", "active_pr_ops")
 DEFAULT_AUDIT_VERDICT_TRUSTED_LANES = ("codex", "claude", "antigravity")
 MAX_AUDIT_VERDICT_BYTES = 65_536
+MAX_INTERNAL_DECISION_BYTES = worker_api.MAX_INTERNAL_DECISION_BYTES
 ENV_TRUSTED_AUDIT_APP_SLUGS = "CODE_MOWER_GITHUB_APP_TRUSTED_AUDIT_APP_SLUGS"
 ENV_TRUSTED_AUDIT_CREATORS = "CODE_MOWER_GITHUB_APP_TRUSTED_AUDIT_CREATORS"
 ENV_OWNER_LOGINS = "CODE_MOWER_GITHUB_APP_OWNER_LOGINS"
@@ -1405,14 +1407,22 @@ def create_webhook_http_server(
     on_audit_verdict: Callable[[AuditVerdictPayload], Any] | None = None,
     state_store: GateStateStore | None = None,
     worker_token: str | None = None,
+    gate_s2s_secret: str | None = None,
 ) -> ThreadingHTTPServer:
     """Serve health checks, GitHub webhooks, signed audit verdicts, and worker APIs."""
 
-    if (audit_verdict_secret is not None and not isinstance(audit_verdict_secret, str)) or (worker_token is not None and not isinstance(worker_token, str)):
+    if (
+        (audit_verdict_secret is not None and not isinstance(audit_verdict_secret, str))
+        or (worker_token is not None and not isinstance(worker_token, str))
+        or (gate_s2s_secret is not None and not isinstance(gate_s2s_secret, str))
+    ):
         raise ValueError("audit/worker secret must be a string")
     if state_store is not None and not isinstance(state_store, GateStateStore):
         raise ValueError("invalid state_store")
+    if state_store is not None and reconciler.state_store is not None and reconciler.state_store is not state_store:
+        raise ValueError("state_store conflicts with reconciler.state_store")
     resolved_secret, resolved_worker_token = (audit_verdict_secret or "").strip(), (worker_token or "").strip()
+    resolved_s2s_secret = (gate_s2s_secret or "").strip()
     worker_api_enabled = state_store is not None and bool(resolved_worker_token)
     verdict_enabled = bool(resolved_secret) or worker_api_enabled
     lanes = DEFAULT_AUDIT_VERDICT_TRUSTED_LANES if audit_verdict_trusted_lanes is None else audit_verdict_trusted_lanes
@@ -1544,9 +1554,10 @@ def create_webhook_http_server(
 
         def do_POST(self) -> None:  # noqa: N802
             is_verdict = self.path == "/audit-verdicts" and verdict_enabled
+            is_internal_decision = self.path == "/internal/decisions"
             worker_limit = worker_api.WORKER_POST_LIMITS.get(self.path) if worker_api_enabled else None
             is_worker_route = worker_limit is not None
-            strict_framing = is_verdict or is_worker_route
+            strict_framing = is_verdict or is_worker_route or is_internal_decision
             if self.path != "/webhook" and not strict_framing:
                 self._send_json(404, {"error": "not_found"})
                 return
@@ -1559,7 +1570,11 @@ def create_webhook_http_server(
             except ValueError:
                 self._send_json(400, {"error": "invalid_content_length"})
                 return
-            max_bytes = MAX_AUDIT_VERDICT_BYTES if is_verdict else (worker_limit if is_worker_route else MAX_WEBHOOK_BYTES)
+            max_bytes = (
+                MAX_AUDIT_VERDICT_BYTES if is_verdict
+                else (MAX_INTERNAL_DECISION_BYTES if is_internal_decision
+                      else (worker_limit if is_worker_route else MAX_WEBHOOK_BYTES))
+            )
             if content_length < 0 or content_length > max_bytes:
                 self._send_json(413, {"error": "payload_too_large"})
                 return
@@ -1586,6 +1601,8 @@ def create_webhook_http_server(
                 return
             if is_verdict:
                 return self._send_json(*worker_api.handle_audit_verdict(self.headers.get_all("X-Code-Mower-Signature-256", []), raw_body, reconciler=reconciler, audit_verdict_secret=resolved_secret, worker_token=resolved_worker_token, state_store=state_store, trusted_lanes=trusted_lanes, audit_dispatch_ledger=audit_dispatch_ledger, on_audit_verdict=on_audit_verdict))
+            if is_internal_decision:
+                return self._send_json(*worker_api.handle_internal_decision(self.headers.get_all("X-Code-Mower-Signature-256", []), raw_body, reconciler=reconciler, state_store=state_store, gate_s2s_secret=resolved_s2s_secret))
             if is_worker_route:
                 assert state_store is not None
                 if self.path in worker_api.WORKER_CONTROL_PATHS:
@@ -2164,6 +2181,7 @@ def main(
         try:
             policy_parity.assert_no_removed_repo_policy_env(source)
             state_db_path, worker_token = source.get(ENV_GATE_STATE_DB, "").strip() or None, source.get(ENV_WORKER_TOKEN, "").strip() or None
+            gate_s2s_secret = source.get(ENV_GATE_S2S_SECRET, "").strip() or None
             audit_verdict_secret = source.get(ENV_AUDIT_VERDICT_SECRET, "").strip() or None
             if audit_verdict_secret and (on_audit_verdict is None or audit_dispatch_ledger is None):
                 raise ValueError(f"{ENV_AUDIT_VERDICT_SECRET} requires both on_audit_verdict and audit_dispatch_ledger")
@@ -2214,7 +2232,8 @@ def main(
             return 2
 
         stop_event, poll_status = threading.Event(), BackgroundPollStatus()
-        server_kwargs = {k: v for k, v in (("state_store", state_store), ("worker_token", worker_token)) if v is not None}
+        effective_s2s_secret = gate_s2s_secret if (state_store is not None or active_reconciler.state_store is not None) else None
+        server_kwargs = {k: v for k, v in (("state_store", state_store), ("worker_token", worker_token), ("gate_s2s_secret", effective_s2s_secret)) if v is not None}
         try:
             server = create_webhook_http_server(
                 active_reconciler,

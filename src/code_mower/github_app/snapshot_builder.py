@@ -11,6 +11,7 @@ handle or leaf modules (``auth``, ``client``, ``gate_decisions``,
 from __future__ import annotations
 
 import os
+import sqlite3
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -44,6 +45,7 @@ from .gate_events import sanitize_pr_title
 from .models import ChangedFileMetadata, GateVerdict, PullRequestSnapshot
 from .profiles import PermissionProfileError
 from .runtime import MAX_HEAD_RACE_RETRIES, _FATAL_AUTH_ERRORS, _transient_error_label
+from .state_store import GateStateStoreError
 
 _MAX_PUBLICATION_RUNS_PER_PR = 5
 _MAX_WORKFLOW_META_CACHE_ENTRIES = 4096
@@ -678,6 +680,13 @@ def build_snapshot(reconciler: Any, slug: str, pr_payload: Mapping[str, Any]) ->
             for c in comments if isinstance(c, Mapping)
         )
     )
+    control_plane_decisions: tuple[Mapping[str, Any], ...] = ()
+    if (store := reconciler.state_store) is not None and policy_parity._EXACT_SHA40_RE.fullmatch(head_sha):
+        try:
+            control_plane_decisions = tuple(store.list_control_plane_decisions(slug, pr_number, head_sha))
+        except (GateStateStoreError, sqlite3.Error):
+            control_plane_decisions = ()
+    has_any_dec = has_dec_c or bool(control_plane_decisions)
     head_cr_map = (
         policy_parity._latest_trusted_check_runs(
             check_runs, target_sha=head_sha, is_trusted_check_run=is_trusted_cr,
@@ -696,7 +705,7 @@ def build_snapshot(reconciler: Any, slug: str, pr_payload: Mapping[str, Any]) ->
     def _is_hard_cr(ln: str, r: Mapping[str, Any]) -> bool:
         return not (str(r.get("status") or "").lower() == "completed" and str(r.get("conclusion") or "").lower() == "success") and not _is_p2_cr(ln, r)
 
-    hard_blk = not has_dec_c and any(_is_hard_cr(ln, r) for (_s, ln), (_k, r) in head_cr_map.items())
+    hard_blk = not has_any_dec and any(_is_hard_cr(ln, r) for (_s, ln), (_k, r) in head_cr_map.items())
     has_blocked_cr = bool(head_cr_map and not hard_blk and any(_is_p2_cr(ln, r) for (_s, ln), (_k, r) in head_cr_map.items()))
     timeline: Sequence[Mapping[str, Any]] = ()
     if reconciler._gate_override_label and any(lbl.strip().lower() == reconciler._gate_override_label for lbl in labels):
@@ -715,7 +724,7 @@ def build_snapshot(reconciler: Any, slug: str, pr_payload: Mapping[str, Any]) ->
                 invalid_gate_override_reason = "gate_override_invalid_or_stale"
     elif (
         has_blocked_cr
-        or has_dec_c
+        or has_any_dec
         or any(
             str(((c.get("user") or {}).get("login")) or "").strip().lower()
             in {
@@ -728,15 +737,25 @@ def build_snapshot(reconciler: Any, slug: str, pr_payload: Mapping[str, Any]) ->
     ):
         timeline = reconciler._client.list_issue_timeline(slug, pr_number)
     latest_base_change_at = policy_parity.latest_base_change_timestamp(timeline)
-    if has_blocked_cr and has_dec_c:
-        head_decs = policy_parity.collect_trusted_decisions(
-            comments, authorities=eff_auth, owner_authorities=eff_owners, head_sha=head_sha,
-            pr_author=pr_author, base_ref=base_branch, base_sha=base_sha,
-            latest_base_change_at=latest_base_change_at,
-            allow_solo_owner_self=_has_recognized_agent_builder_provenance(labels),
-            repo_owner=slug.split("/", 1)[0].lower() if "/" in slug else "",
-            allow_solo_org=_allow_solo_org(repo_policy, repo_owner_type=repo_owner_type),
-        )[0]
+    if has_blocked_cr and has_any_dec:
+        head_decs = (
+            *policy_parity.collect_trusted_decisions(
+                comments, authorities=eff_auth, owner_authorities=eff_owners, head_sha=head_sha,
+                pr_author=pr_author, base_ref=base_branch, base_sha=base_sha,
+                latest_base_change_at=latest_base_change_at,
+                allow_solo_owner_self=_has_recognized_agent_builder_provenance(labels),
+                repo_owner=slug.split("/", 1)[0].lower() if "/" in slug else "",
+                allow_solo_org=_allow_solo_org(repo_policy, repo_owner_type=repo_owner_type),
+            )[0],
+            *policy_parity.collect_control_plane_decisions_from_entries(
+                control_plane_decisions, repo=slug, pr_number=pr_number, head_sha=head_sha,
+                owner_changes_requested=owner_changes_requested, latest_base_change_at=latest_base_change_at,
+                authorities=eff_auth, owner_authorities=eff_owners, pr_author=pr_author,
+                allow_solo_owner_self=_has_recognized_agent_builder_provenance(labels),
+                allow_solo_org=_allow_solo_org(repo_policy, repo_owner_type=repo_owner_type),
+                decision_authorities_override=bool(reconciler._decision_authorities_override or os.environ.get("CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE", "").strip()),
+            )[0],
+        )
         if any(
             _is_hard_cr(ln, r) and not policy_parity.is_blocked_check_run_waived(
                 r, lane=ln, pr_number=pr_number, head_sha=head_sha, decision_records=head_decs,
@@ -823,6 +842,7 @@ def build_snapshot(reconciler: Any, slug: str, pr_payload: Mapping[str, Any]) ->
         p2_round_diffs=p2_round_diffs, p2_round_ci_passed=p2_round_ci_passed,
         p2_historical_check_runs=p2_historical_check_runs, external_bot_verified=external_bot_verified,
         pr_title=sanitize_pr_title(pr_payload.get("title")),
+        control_plane_decisions=control_plane_decisions,
     )
 
 
