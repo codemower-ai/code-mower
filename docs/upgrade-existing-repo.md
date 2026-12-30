@@ -136,11 +136,11 @@ be product-specific shims, pinned wrappers, hand-written docs, or rollback
 support. Keep, edit, or remove them only as an explicit review decision.
 
 The JSON report includes a `standalone_pin` block and the text report prints a
-concise standalone pin line even when the pin file is absent. A warning there
-means the checked-in standalone ref is missing, placeholder, unreadable, or
-different from the currently running Code Mower package. Treat it as an upgrade
-review item: decide whether the repo should keep its current reviewed pin or
-move the pin in the same upgrade PR.
+concise standalone pin line even when the pin file is absent (applicable only
+to legacy pre-v4.0 repositories still retiring `tools/code_mower_standalone_pin.env`;
+`code-mower upgrade` is `--fleet`-only in `v4.0.0` and no longer rewrites
+standalone pin files or managed workflows). Treat a warning there as a
+migration review item while moving to pure zero-workflow `.code-mower/policy.yml`.
 
 When builder files are tracked but `--builders` was omitted, the report prints a
 builder hint with the safest inferred `--builders` option. Rerun with that option
@@ -194,22 +194,30 @@ unless this upgrade intentionally changes them.
 
 ## 6. Check Builder And Reviewer Identity
 
-Confirm the generated builder identity matches how agents actually open PRs:
+Confirm builder provenance and exact-HEAD Check Run attestation match `v4.0.0`
+Cloud Gate rules:
 
-- `builder:<lane>` labels are the strongest merge-gate signal.
-- authenticated PR authors are trusted when configured in `builder_identity`.
-- `builder_identity.branch_prefixes` can infer labels such as `builder:cursor`.
-- PR-body trailers are useful for provenance experiments, but are not trusted
-  as merge-authority author-exclusion input.
+- `builder:<vendor>` PR labels paired with `CODE_MOWER_BUILDER:<vendor>` commit
+  trailers identify agent-authored PRs for strict cross-vendor author exclusion;
+  `builder:human` marks human-authored PRs.
+- Verified Dependabot (`dependabot[bot]`) and Renovate (`renovate[bot]`) PRs
+  are recognized automatically as `builder:external-bot` provenance without
+  excluding AI peer audit lanes.
+- Reviewer verdicts come from exact-HEAD Check Runs published by paired
+  `code-mower worker` daemons / allowlisted apps
+  (`CODE_MOWER_GITHUB_APP_TRUSTED_AUDIT_APP_SLUGS`), and owners record waivers
+  or overrides (`protected_path`, `pr_size`, `test_integrity`) via
+  `code-mower decide`.
+- Legacy `code-mower.yml` `builder_identity` and `CLAUDE_AUDIT_BOT_AUTHORS` /
+  `CODEX_BOT_AUTHORS` repository variables apply only to pre-v4.0 transition
+  repositories (`v4.0.0` Cloud Gate dropped Actions publication-comment
+  attestation and v1 `code-mower.yml` parsing).
 
-For audit comments, set trusted author repository variables such as
-`CLAUDE_AUDIT_BOT_AUTHORS` and `CODEX_BOT_AUTHORS` to the GitHub logins that
-may post manual pilot verdicts. `doctor --adoption --github` verifies only
-variable names and presence status; it never prints variable values.
+## 7. Check Legacy Wrapper And Pin Drift (Pre-v4.0 Migration Only)
 
-## 7. Check Wrapper And Pin Drift
-
-If the product repository uses standalone support wrappers, inspect:
+If a legacy pre-v4.0 repository still carries standalone support wrappers,
+inspect and plan their removal as part of migrating to zero-workflow
+`.code-mower/policy.yml`:
 
 - `tools/code_mower`
 - `tools/code_mower_standalone_shadow.sh`
@@ -217,20 +225,21 @@ If the product repository uses standalone support wrappers, inspect:
 - `tools/run_codex_audit_pr.sh`
 - `tools/run_claude_audit_pr.sh`
 
-The pin file should point at a reviewed Code Mower release, tag, or package
-source. Product wrappers should delegate to the pinned standalone package unless
-the repository is intentionally keeping a local fallback. For deeper migrations,
-use [Mirror-Removal Runbook](mirror-removal-runbook.md).
+In `v4.0.0`, `code-mower upgrade` is `--fleet`-only (legacy repo-level
+`--pin-only` and `--to-zero-workflow` flags were removed). For deeper
+mirror-removal steps, use [Mirror-Removal Runbook](mirror-removal-runbook.md).
 
 ## 8. Verify And Open The PR
 
 Run:
 
 ```bash
-# Validate policy and run built-in offline smoke check:
+# Validate zero-workflow policy, offline smoke check, and fleet alignment:
 code-mower policy validate
 code-mower smoke
+code-mower doctor --fleet --cloud-gate-url https://YOUR_GATE_HOST
 
+# For legacy code-mower.yml repositories still mid-migration:
 code-mower doctor --adoption --repo OWNER/REPO --concise
 code-mower doctor --adoption --repo OWNER/REPO --json
 code-mower lanes status --repo OWNER/REPO

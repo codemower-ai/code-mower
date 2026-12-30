@@ -157,9 +157,11 @@ To load policy into the Hosted Cloud Gate, enable automatic
   `REPO_POLICIES` env vars now fails closed at startup.)
 
 Also set `CODE_MOWER_GITHUB_APP_OWNER_LOGINS` on the Hosted Cloud Gate so
-repository owner approvals can unblock protected-path guardrails (or, if using
-legacy `code-mower.yml`, configure `owner_surface.owner_login` and
-`decisions.authorities`).
+repository owner approvals can unblock protected-path guardrails (`v4.0.0`
+Cloud Gate reads `.code-mower/policy.yml` exclusively; v1 `code-mower.yml`
+parsing was removed). Owners post exact-HEAD waivers and overrides with
+`code-mower decide` (supporting repeatable `--waive` and
+`--resolves protected_path|pr_size|test_integrity`).
 
 ### Step 3 (Optional): Preview Existing Governance Translation
 
@@ -226,13 +228,14 @@ code-mower smoke --live --repo owner/repo --builder <vendor>
 - `--live` reads the `red` step from structured audit finding comments
   (`codex`/`claude` lanes). If your reviewer Apps publish only check runs or
   statuses, use the local runs above and verify live gating on an open PR.
-- The Hosted GitHub App requires a recognized `builder:<lane>` label on
+- The Hosted GitHub App requires a recognized builder provenance signal on
   **every** PR it evaluates, not only `smoke --live` PRs. Label ordinary
   verification PRs too: `builder:<vendor>` for agent-authored PRs, or
   `builder:human` for human-authored PRs (it records non-agent provenance
-  without excluding any AI audit lane). Create the label on the target
-  repository first (`gh label create "builder:human" --repo owner/repo`).
-  Without a recognized label, the App holds `code-mower/gate` in `pending`
+  without excluding any AI audit lane); verified `dependabot[bot]` and
+  `renovate[bot]` PRs are recognized automatically as `builder:external-bot`.
+  Create the label on the target repository first (`gh label create "builder:human" --repo owner/repo`).
+  Without recognized provenance, the App holds `code-mower/gate` in `pending`
   (`builder_provenance_missing`).
 
 **3. Lock Stage 2 (`gate`).** `--packaged-starter` defaults to the Actions gate
@@ -274,14 +277,16 @@ code-mower doctor --packaged-starter --repo owner/repo --gate-app-id <app-id> --
 | `preflight` | Run local cross-vendor pre-flight audit (non-merge-authority). |
 | `app` | Provision a self-hosted Cloud Gate GitHub App (`code-mower app create`). |
 | `worker` | Pair, initialize, smoke-test, upgrade, and manage the outbound-HTTPS audit worker daemon. |
-| `upgrade` | Upgrade managed workflows or orchestrate a full Day-2 fleet upgrade (`code-mower upgrade --fleet`). |
+| `upgrade` | Orchestrate a full Day-2 fleet upgrade (`code-mower upgrade --fleet`; `--fleet`-only in `v4.0.0`). |
 | `gate` | Explain a PR's current gate verdict or record an audit decision. |
 | `replay` | Run read-only local retroactive PR replay on recent commits. |
 | `board` | Serve, record, or manage a persistent local lane visibility board. |
 | `mcp` | Run the read-only MCP server or look up sanitized local audit verdicts. |
 | `smoke` | Verify end-to-end red -> fixed -> green seeded-defect gate enforcement. |
 
-Run `code-mower --help-all` to list the optional plugin-ready integrations
+Run `code-mower --help-all` to list `council` (zero-config multi-model design
+review), `decide` (`--waive`, `--resolves protected_path|pr_size|test_integrity`),
+optional plugin-ready integrations
 (`slack`, `tracker`, `context-graph`, `context-packs`, `cloud`, `calibration`,
 `release`, `builder-experiment`, `telemetry`, `productivity`,
 `reviewer-metrics`) and the legacy/internal workflow commands (including legacy `runners`). Optional
@@ -355,7 +360,9 @@ code-mower worker service remove
 
 Verify worker liveness, version alignment, and provider smoke health across the
 fleet with `code-mower doctor --fleet`, which reports `fleet.worker_online`,
-`fleet.worker_version`, and `fleet.worker_smoke` checks. Supply
+`fleet.worker_version`, and `fleet.worker_smoke` checks (while Cloud Gate
+separately streams periodic signed `worker_heartbeat` / `lane_health` events to
+CodeMower.com when enabled). Supply
 `--cloud-gate-url` (or persist `cloud_gate_url` and `worker_host` in
 `~/.config/code-mower/fleet.json` via
 `code-mower fleet init-config --cloud-gate-url https://<your-gate-host> --worker-host <worker-host>`,

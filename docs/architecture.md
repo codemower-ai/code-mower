@@ -57,38 +57,41 @@ review or merge authority.
 ```mermaid
 flowchart LR
   Dev["Developer / Builder Agent\n(preflight + CODE_MOWER_BUILDER)"] -->|PR push| GH["GitHub Repository\n(.code-mower/policy.yml + docs/SECURITY.md)"]
-  GH -->|Signed webhooks + 60s poll| Gate["Hosted Cloud Gate (Railway)\ngithub_app/reconciler.py + SQLite"]
+  GH -->|Signed webhooks + 60s poll| Gate["Hosted Cloud Gate (Railway)\ngithub_app/ 6-layer pipeline + SQLite"]
   Gate -->|Publish code-mower/gate\n& PR steward comments| GH
   Gate -->|Queue lease + short-lived\nread-only clone token| Worker["Self-Hosted Audit Worker\n(macOS gui/uid or Linux)"]
   Worker -->|Isolated CLI audit\nCodex / Claude / Antigravity| Adapters["Provider Adapters\n(effort tiers + threat model)"]
-  Adapters -->|Signed /audit-verdicts| Gate
-  Dev -->|Day-2 Ops| Fleet["CLI: doctor --fleet\nupgrade --fleet / worker smoke"]
+  Adapters -->|Signed /audit-verdicts\n& worker_heartbeat / lane_health| Gate
+  Dev -->|Day-2 Ops & Design Review| Fleet["CLI: doctor --fleet\nupgrade --fleet / council"]
   Fleet -->|SSH / launchd or systemd| Worker
   Fleet -->|/livez & /readyz| Gate
   Dev --> Local["Local Board, Calibration & Reports"]
-  Local -->|Explicit opt-in upload| Cloud["CodeMower.com Metadata"]
+  Local -->|Explicit opt-in upload| Cloud["CodeMower.com v1.5.0 Metadata"]
   Gate -->|Opt-in metadata-only /api/ingest\n& HMAC /api/internal/gate/events| Cloud
 ```
 
-In `v3.7.x`, repositories need only `.code-mower/policy.yml` (and optional
+In `v4.0.0`, repositories need only `.code-mower/policy.yml` (and optional
 `docs/SECURITY.md`) — zero copied GitHub Actions audit workflows. The Hosted
-Cloud Gate reads policy from the default branch with versioned SQLite caching,
-filters verified self-echo webhooks (`#1572`), collapses concurrent CI bursts
-with hardened bounded trailing-edge commit-SHA debouncing
-(`github_app/debounce.py`), evaluates owner/waiver decisions (including
-repeatable `--waive` support via `decisions.py` and `tools/decisions.py`,
-`#1622`) and P2 follow-up logging via `github_app/gate_decisions.py`, delegates
-steward CI summary and opt-in auto-merge helpers from `github_app/reconciler.py`
-to `github_app/steward.py` (`#1627`), dispatches independent peer lanes to the
-self-hosted worker pool (strictly excluding the PR's builder vendor, with
-persistent `~/.local/state/code-mower/worker-state.json` identity),
-optionally emits fail-open metadata-only `reviewer_run` telemetry via
-`github_app/cloud_telemetry.py` and HMAC-SHA256 `code_mower.gateEvent.v1`
-evaluation/PR lifecycle events via `github_app/gate_events.py`, and publishes
-the authoritative `code-mower/gate` commit status on the exact head SHA;
-meanwhile `doctor --fleet` uses extracted `fleet_gh_api.py` (`#1623`) for
-bounded-retry GitHub API calls and clearer hybrid `cloud_app` `version_pin`
-diagnostics.
+Cloud Gate reads `.code-mower/policy.yml` exclusively (dropping v1
+`code-mower.yml` parsing, Actions publication-comment attestation, and
+commit-status audit fallbacks) with versioned SQLite caching, filters verified
+self-echo webhooks, debounces concurrent CI bursts (`github_app/debounce.py`),
+and runs an acyclic **6-layer `src/code_mower/github_app/` pipeline**:
+(1) `runtime.py` (shared locks/caches, `policy_lock -> checkpoint_lock`),
+(2) `gate_evaluator.py` + `gate_decisions.py` (pure gate evaluation, Check Run
+attestation, verified `builder:external-bot` for `dependabot[bot]`/`renovate[bot]`,
+`decisions.py` repeatable `--waive` & `--resolves protected_path|pr_size|test_integrity`,
+preset-aware P2 convergence with `solo=2`),
+(3) `snapshot_builder.py` (read-only PR snapshot & peer verdict collection),
+(4) `steward.py` (CI comments, behind-base updates, opt-in squash auto-merge),
+(5) `audit_dispatch.py` + `pr_comments.py` (exact-HEAD worker lease dispatch,
+Check Runs, rolling blocked-findings comments), and
+(6) `poller.py` + slimmed `reconciler.py` (`~1,692 LOC`) (ETag polling,
+rate-limit scheduling, and fail-open `gate_events.py` / `cloud_telemetry.py`
+streaming of PR context plus signed `worker_heartbeat` / `lane_health` to
+CodeMower.com `v1.5.0`). On the CLI, `doctor_fleet.py` (`549 LOC`) delegates to
+`fleet_legacy_scan.py` and `fleet_repo_checks.py`, `upgrade.py` (`139 LOC`) is
+`--fleet`-only, and `council.py` runs zero-config multi-model reviews.
 
 ## Package Layout
 
@@ -96,23 +99,25 @@ diagnostics.
 src/code_mower/
   cli.py                         top-level 12-command core CLI (lazy subcommand dispatch, 16ms import)
   onboarding_v2.py, policy_spec.py  zero-workflow init & .code-mower/policy.yml schema
-  preflight.py                   local advisory cross-vendor preflight (180s / 900s, read-only stale-base warning)
-  decisions.py, decide_wait.py   turnkey code-mower decide owner decision, waiver & --post --wait helper
-  github_app/                    Hosted Cloud Gate (webhook, debounce, models, reconciler,
-                                 gate_decisions, gate_events, cloud_telemetry, steward,
-                                 coordination, worker_api, client, state_store)
-  worker.py, worker_service.py   self-hosted audit worker daemon (worker-state.json identity),
-                                 LaunchAgent & macOS gui/<uid> SSH smoke probing
+  preflight.py                   local advisory cross-vendor preflight (180s / 900s, temp-worktree cleanup)
+  council.py                     zero-config multi-model design & roadmap council (blind R1 + synthesis + R2)
+  decisions.py, decide_wait.py   turnkey code-mower decide (--waive, --resolves protected_path|pr_size|test_integrity, --post --wait)
+  github_app/                    v4.0 6-layer acyclic Hosted Cloud Gate (runtime, gate_evaluator,
+                                 gate_decisions, snapshot_builder, steward, audit_dispatch,
+                                 pr_comments, poller, slimmed reconciler ~1,692 LOC, webhook,
+                                 debounce, gate_events, cloud_telemetry, worker_api, client, state_store)
+  worker.py, worker_service.py   self-hosted audit worker daemon (worker-state.json identity,
+                                 local lane_health probing & worker_heartbeat, LaunchAgent gui/<uid>)
   worker_drain.py, worker_upgrade.py  durable drain/resume & rolling worker updates
-  doctor.py, doctor_fleet.py     local & fleet consistency checks (compact table, --worker-host)
+  doctor.py, doctor_fleet.py     local & decomposed fleet checks (549 LOC; compact table, --worker-host)
+  fleet_legacy_scan.py, fleet_repo_checks.py  legacy workflow scan & per-repo fleet checks
   fleet_gh_api.py                extracted GitHub API retry & query helpers for fleet diagnostics
   fleet_health_checks.py         Cloud Gate & worker health verification helpers
-  fleet_thin_upgrade.py          extracted fleet thin-repo upgrade helpers
   fleet_web_metadata.py          web release-facts drift verification
-  upgrade.py, upgrade_fleet.py   repo migration & unified fleet upgrade orchestration
-  self_update.py                 pipx/uv self-update with PEP 691 propagation retry & UV_NO_CACHE refresh
+  upgrade.py, upgrade_fleet.py   --fleet-only Day-2 fleet upgrade orchestration (139 LOC dispatcher)
+  self_update.py                 pipx/uv self-update with PyPI Simple-index retry & UV_NO_CACHE refresh
   effort_tier.py, threat_model.py  path-scoped effort routing & docs/SECURITY.md injection
-  p2_cap.py, p2_graduation.py, p2_gate_bridge.py  preset-aware P2 convergence & issue logging
+  p2_cap.py, p2_graduation.py, p2_gate_bridge.py  preset-aware P2 convergence (solo=2) & issue logging
   provider_runners/, *_audit_pr.py  isolated checkouts & Codex/Claude/Antigravity/Devin adapters
   session.py, work_orders.py, board.py  local session leases, work orders & Board UI
   context_*.py, tracker_*.py     protected context packets & guarded GitHub/Jira trackers
@@ -138,7 +143,9 @@ can have one writer. These are different controls: the session lease prevents
 two orchestrators from coordinating the same working copy, while the branch
 rule prevents a reviewer or second builder from changing the owner's branch.
 
-Codex, Claude Code, and Cursor are qualified session hosts in v1.4.0. Other host
+Codex, Claude Code, Grok Build (formerly Cursor), and Antigravity
+(owner-directed) are qualified session hosts in `v4.0.0` (with CodeMower.com
+`v1.5.0` live PR-context and worker-heartbeat telemetry). Other host
 identities can receive the same brief and telemetry shape, but Code Mower does
 not claim execution parity until the relevant transport and recovery behavior
 are qualified. See [Participants And Sessions](sessions.md).
@@ -149,10 +156,14 @@ Reviewers consume the PR diff and task/context contract, not the builder's raw
 transcript. Structured verdicts bind to the exact PR head. When required
 context is selected, they also bind to the current context input revision.
 
-Generated workflows clear stale terminal audit labels after the head changes.
-The repository gate combines current trusted verdict evidence with configured
-policy. A reviewer starts informational unless its repository-specific
-known-clean and known-blocked evidence supports promotion.
+The Hosted Cloud Gate evaluates only exact-HEAD Check Run verdicts from trusted
+publisher apps (strictly excluding the PR's builder vendor, while recognizing
+verified `builder:external-bot` PRs without excluding AI peer lanes) and
+automatically ignores stale verdicts whenever the PR head SHA changes — without
+generated label-clearing workflows. The repository gate combines current trusted verdict evidence with
+`.code-mower/policy.yml` policy and owner-attributed decisions
+(`code-mower decide`). A reviewer starts informational unless its
+repository-specific known-clean and known-blocked evidence supports promotion.
 
 The private [Devin review adapters](devin-review-parity.md) normalize local CLI
 and hosted v3 evidence over the existing remote lifecycle. Both remain
