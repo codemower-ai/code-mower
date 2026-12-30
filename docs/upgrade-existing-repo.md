@@ -21,15 +21,16 @@ universal prompt in [Orchestrator Prompt Pack](orchestrator-prompt-pack.md) so
 it reports the same active command, exact version, posture-specific doctor,
 lanes status, and owner click-list as the primary orchestrator.
 
-## 2. Upgrade The Tool To v4.0.0
+## 2. Upgrade The Tool To v4.1.0
 
-Upgrade the installer that owns the active command before generating or
-comparing setup. Running `setup-drift` under an older release only compares the
-repository with that older release's packaged files.
+Upgrade the installer that owns the active command before upgrading or
+diagnosing a repository. Running `code-mower upgrade` or `code-mower doctor`
+under an older release evaluates the repository against that older release's
+policy and rules contract.
 
-Confirm `v4.0.0` is published on canonical PyPI and the
-[v4.0.0 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v4.0.0),
-and that `code-mower==4.0.0` resolves on your selected package index before
+Confirm `v4.1.0` is published on canonical PyPI and the
+[v4.1.0 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v4.1.0),
+and that `code-mower==4.1.0` resolves on your selected package index before
 running either upgrade block.
 
 For an existing pipx install:
@@ -37,7 +38,7 @@ For an existing pipx install:
 ```bash
 python3.12 --version
 export CODE_MOWER_PYTHON="$(command -v python3.12)"
-PIP_NO_CACHE_DIR=1 pipx install --force --python "$CODE_MOWER_PYTHON" code-mower==4.0.0
+PIP_NO_CACHE_DIR=1 pipx install --force --python "$CODE_MOWER_PYTHON" code-mower==4.1.0
 hash -r
 command -v code-mower
 code-mower --version
@@ -47,19 +48,19 @@ For an existing uv tool install:
 
 ```bash
 uv python install 3.12
-uv tool install --python 3.12 --reinstall --refresh-package code-mower code-mower==4.0.0
+uv tool install --python 3.12 --reinstall --refresh-package code-mower code-mower==4.1.0
 hash -r
 command -v code-mower
 code-mower --version
 ```
 
 Run only the block for the installer that should keep owning the command. The
-final line must print `code-mower 4.0.0`, and `command -v` must still identify
+final line must print `code-mower 4.1.0`, and `command -v` must still identify
 that installer. If it does not, resolve the competing pipx/uv/checkout path
 before changing repository files. This is the tool upgrade; the reviewed
 repository setup upgrade follows below.
 
-For existing `pipx`, `uv`, or `pip` installs, `code-mower self-update --version 4.0.0 --sync-rules`
+For existing `pipx`, `uv`, or `pip` installs, `code-mower self-update --version 4.1.0 --sync-rules`
 automates the CLI upgrade, optional local runner-venv sync, and global agent rule sync.
 
 ### Day-2 Fleet Upgrade (Cloud Gate + Remote SSH Worker)
@@ -74,8 +75,8 @@ entire worker pool (`worker_id: "*"`) via `POST /worker/drain`**, upgrades and r
 worker, and runs installed-CLI `doctor --fleet`:
 
 ```bash
-code-mower upgrade --fleet --worker-host <ssh-host> --version 4.0.0
-code-mower upgrade --fleet --worker-host <ssh-host> --version 4.0.0 --apply
+code-mower upgrade --fleet --worker-host <ssh-host> --version 4.1.0
+code-mower upgrade --fleet --worker-host <ssh-host> --version 4.1.0 --apply
 ```
 
 For migration to the Hosted GitHub App, preview `code-mower init --dry-run`
@@ -83,29 +84,20 @@ and follow the [zero-workflow guide](v2-zero-workflow-onboarding.md) to verify
 the gate publisher, CI, and independent reviewers before removing legacy
 `code-mower.yml` or copied Code Mower workflows.
 
-## 3. Inspect Setup Drift
+## 3. Inspect Setup And Policy Readiness
 
-Run the read-only drift report:
-
-```bash
-code-mower migration setup-drift --repo-path . --json
-code-mower migration setup-drift --repo-path .
-```
-
-If the repository already has generated builder or dispatch files, pass the
-current builder set so the comparison includes those files instead of reporting
-them as repo-only upgrade noise:
+Legacy `code-mower migration setup-drift` was retired in v4.1.0; run the
+read-only policy, upgrade preview, and adoption doctor checks instead:
 
 ```bash
-code-mower migration setup-drift --repo-path . --builders codex,claude,cursor
+code-mower policy validate
+code-mower upgrade --dry-run
+code-mower doctor --adoption --repo OWNER/REPO --json
 ```
 
-Run setup-drift from the full repository checkout. Thin workspaces, empty
-directories, or paths without git tracking can make every generated file appear
-`new`; the report prints a repo path hint when that posture is likely. If the
-repo only has reviewer-lane workflows and no builder-dispatch files, the
-builder hint says so and you should pass `--builders` only when builder lanes
-are actually part of that repository.
+When comparing legacy generated files manually (for example during a final
+cleanup of pre-v4 repositories), compare from the full repository checkout so
+thin workspaces or untracked paths are not misclassified.
 
 The report classifies paths only; it does not include source, diffs,
 transcripts, issue body text, auth output, local secret values, or secrets.
@@ -148,7 +140,7 @@ before copying generated setup if those builder lanes are still enabled.
 
 ## 4. Generate Fresh Setup Output
 
-In v4.0.0, legacy copied-workflow and thin-reusable repositories migrate to
+In v4.1.0, legacy copied-workflow and thin-reusable repositories migrate to
 zero-workflow Cloud Gate (`.code-mower/policy.yml`) rather than regenerating
 copied Actions workflows (`code-mower init` no longer accepts legacy `--easy`
 or `--profile` flags):

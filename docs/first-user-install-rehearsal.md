@@ -1,12 +1,12 @@
 # First-User Install Rehearsal
 
-v4.0.0 uses the exact install pin `code-mower==4.0.0`. Verify that version is
+v4.1.0 uses the exact install pin `code-mower==4.1.0`. Verify that version is
 published on the selected index, then verify the command path and version after
-installing. The [v4.0.0 qualification contract](v400-qualification.md) defines
+installing. The [v4.1.0 qualification contract](v410-qualification.md) defines
 the required evidence. After publication, the GitHub Release and linked release
 issue carry the observed source SHA, artifact digests, canary outcomes,
 publication run and reinstall evidence. Use the
-[candidate runbook](v400-release-runbook.md) for
+[candidate runbook](v410-release-runbook.md) for
 prepublication local-wheel rehearsals. Offline preparation does not establish
 live Slack readiness.
 
@@ -58,7 +58,7 @@ Use the current public tag or release candidate:
 
 ```bash
 code-mower migration package-install-rehearsal \
-  --package-spec code-mower==4.0.0 \
+  --package-spec code-mower==4.1.0 \
   --allow-package-index \
   --python "$(command -v python3.12)" \
   --json
@@ -72,7 +72,7 @@ For a source checkout, run the same command from the checkout with a local
 package spec:
 
 ```bash
-scripts/dev-python -m code_mower.migration package-install-rehearsal \
+scripts/dev-python -m code_mower.release_readiness package-install-rehearsal \
   --package-spec . \
   --python "$(command -v python3.12)" \
   --json
@@ -82,7 +82,7 @@ For a fixed output directory:
 
 ```bash
 code-mower migration package-install-rehearsal \
-  --package-spec code-mower==4.0.0 \
+  --package-spec code-mower==4.1.0 \
   --allow-package-index \
   --python "$(command -v python3.12)" \
   --work-dir /tmp/code-mower-first-user-rehearsal \
@@ -114,7 +114,7 @@ For a GitHub tag fallback, pass the tag URL explicitly:
 
 ```bash
 code-mower migration package-install-rehearsal \
-  --package-spec "git+https://github.com/codemower-ai/code-mower.git@v4.0.0" \
+  --package-spec "git+https://github.com/codemower-ai/code-mower.git@v4.1.0" \
   --python "$(command -v python3.12)" \
   --json
 ```
@@ -126,7 +126,7 @@ deciding the package index or the release is broken. For pipx:
 
 ```bash
 export CODE_MOWER_PYTHON="$(command -v python3.12)"
-PIP_NO_CACHE_DIR=1 pipx install --force --python "$CODE_MOWER_PYTHON" code-mower==4.0.0
+PIP_NO_CACHE_DIR=1 pipx install --force --python "$CODE_MOWER_PYTHON" code-mower==4.1.0
 code-mower --version
 ```
 
@@ -136,7 +136,7 @@ For uv:
 env -u UV_INDEX -u UV_DEFAULT_INDEX -u UV_INDEX_URL -u UV_EXTRA_INDEX_URL \
   -u UV_FIND_LINKS -u UV_NO_INDEX -u UV_OFFLINE \
   uv --no-config --no-cache tool install --python 3.12 --reinstall \
-  --default-index https://pypi.org/simple/ code-mower==4.0.0
+  --default-index https://pypi.org/simple/ code-mower==4.1.0
 code-mower --version
 ```
 
@@ -167,7 +167,7 @@ repository after the package install succeeds:
 
 ```bash
 code-mower migration package-install-rehearsal \
-  --package-spec code-mower==4.0.0 \
+  --package-spec code-mower==4.1.0 \
   --allow-package-index \
   --repo-path /path/to/external-repo \
   --python "$(command -v python3.12)" \
@@ -252,22 +252,23 @@ nothing merges" state caused by bot-authored automation events or by binding
 branch protection to the wrong status source, while still allowing a manual
 reviewer-gate pilot to proceed.
 
-## Product Repo Comparison
+## Product Repo Readiness
 
-When a product repository already has Code Mower wrapper files, the same
-`--repo-path` option compares the installed package against those wrappers:
+To run external repository readiness against an existing product repository
+using the installed package (legacy wrapper parity comparison was retired in
+v4.1.0), pass `--repo-path`:
 
 ```bash
 code-mower migration package-install-rehearsal \
-  --package-spec code-mower==4.0.0 \
+  --package-spec code-mower==4.1.0 \
   --allow-package-index \
   --repo-path /path/to/product-repo \
   --python "$(command -v python3.12)" \
   --json
 ```
 
-That wrapper comparison is useful during mirror-removal migrations. It is not
-required for a new Code Mower user.
+This external repository readiness check is optional and is not required for a
+new Code Mower user.
 
 ## Output Artifacts
 
@@ -320,10 +321,10 @@ If this fails, fix the first-user path before cutting or promoting a release.
 ## Stable Package-Index Release Procedure
 
 The following v1.4.2 publication commands are historical evidence, not the
-v4.0.0 sequence. For v4.0.0 build the merge-SHA candidate first, apply the
-[v4.0.0 qualification contract](v400-qualification.md), then tag and publish the
-unchanged source SHA and artifact pair. Record the public evidence on #1596 and
-follow [the current runbook](v400-release-runbook.md).
+v4.1.0 sequence. For v4.1.0 build the merge-SHA candidate first, apply the
+[v4.1.0 qualification contract](v410-qualification.md), then tag and publish the
+unchanged source SHA and artifact pair. Record the public evidence on the release tracking issue and GitHub Release and
+follow [the current runbook](v410-release-runbook.md).
 
 <!-- code-mower:historical:start -->
 Publish and rehearse the package-index artifacts in this order. After the
