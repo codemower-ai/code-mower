@@ -707,9 +707,14 @@ class DoctorFleetTests(unittest.TestCase):
             env.add_repo("owner/conflict-legacy-cfg", files={".code-mower/policy.yml": valid_policy, "code-mower.yml": "version: 1\n"}, variables=base_vars, secrets=[])
             # 3. gate_publisher: github_actions is warned as non-cloud_app in v4.0.
             env.add_repo("owner/actions-no-wf", files={".code-mower/policy.yml": actions_policy}, variables=base_vars, secrets=[])
-            # 4. Hybrid repos (policy.yml + legacy managed workflow names or reusable uses:) warn cleanly.
+            # 4. Hybrid repos (policy.yml + legacy managed workflow names, reusable uses:, or renamed copied gate/audit workflows) warn cleanly; malformed known legacy workflows still fail closed.
             env.add_repo("owner/hybrid-wf-uses", files={".code-mower/policy.yml": valid_policy, ".github/workflows/custom-gate.yml": 'jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v3.5.0\n'}, variables=base_vars, secrets=[])
             env.add_repo("owner/hybrid-step-uses", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - uses: codemower-ai/code-mower@v3.5.0\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-custom-gate-name", files={".code-mower/policy.yml": valid_policy, ".github/workflows/custom-gate.yml": "name: Code Mower gate\njobs:\n  g:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo gate\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-custom-gate-job", files={".code-mower/policy.yml": valid_policy, ".github/workflows/my-checks.yml": "jobs:\n  g:\n    name: code-mower/gate\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo gate\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-custom-runner", files={".code-mower/policy.yml": valid_policy, ".github/workflows/my-audit.yml": "jobs:\n  a:\n    runs-on: [self-hosted, code-mower-audit]\n    steps:\n      - run: echo audit\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-env-embedded", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "env:\n  CODE_MOWER_EMBEDDED_GATE: '1'\njobs:\n  t:\n    steps:\n      - run: echo ok\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/bad-known-legacy-wf", files={".code-mower/policy.yml": valid_policy, ".github/workflows/code-mower-gate.yml": ": [broken\n"}, variables=base_vars, secrets=[])
             env.add_repo("owner/hybrid-legacy-wf", files={".code-mower/policy.yml": valid_policy, ".github/workflows/local-cli-audit.yml": ci_wf}, variables=base_vars, secrets=[])
             env.add_repo("owner/hybrid-codex-wf", files={".code-mower/policy.yml": valid_policy, ".github/workflows/codex-audit-labeler.yml": ci_wf}, variables=base_vars, secrets=[])
             env.add_repo("owner/hybrid-shadow-wf", files={".code-mower/policy.yml": valid_policy, ".github/workflows/antigravity-shadow-audit.yml": ci_wf}, variables=base_vars, secrets=[])
@@ -736,6 +741,7 @@ class DoctorFleetTests(unittest.TestCase):
                 fleet_repos=[
                     "owner/bad-yaml", "owner/bad-schema", "owner/http-err", "owner/sym-policy", "owner/sym-deref-file", "owner/sym-deref-dir", "owner/conflict-legacy-cfg",
                     "owner/actions-no-wf", "owner/hybrid-wf-uses", "owner/hybrid-step-uses",
+                    "owner/hybrid-custom-gate-name", "owner/hybrid-custom-gate-job", "owner/hybrid-custom-runner", "owner/hybrid-env-embedded", "owner/bad-known-legacy-wf",
                     "owner/hybrid-legacy-wf", "owner/hybrid-codex-wf", "owner/hybrid-shadow-wf", "owner/hybrid-dispatch-wf",
                     "owner/hybrid-cloud-audit-wf", "owner/hybrid-hosted-bridge-wf", "owner/hybrid-many-wf",
                     "owner/no-policy-no-wf", "owner/no-policy-legacy-wf",
@@ -757,11 +763,15 @@ class DoctorFleetTests(unittest.TestCase):
             self.assertEqual(cm[f"fleet.repo.{bad}.version_pin"].status, STATUS_FAIL, bad)
             self.assertIn(".code-mower/policy.yml", cm[f"fleet.repo.{bad}.version_pin"].message, bad)
         self.assertIn("ambiguous repo configuration", cm["fleet.repo.owner/conflict-legacy-cfg.version_pin"].message)
+        self.assertIn("remove it and regenerate", cm["fleet.repo.owner/bad-schema.version_pin"].remediation or "")
+        self.assertEqual(cm["fleet.repo.owner/bad-known-legacy-wf.version_pin"].status, STATUS_FAIL)
+        self.assertIn("YAML parse error", cm["fleet.repo.owner/bad-known-legacy-wf.version_pin"].message)
         actions_vp = cm["fleet.repo.owner/actions-no-wf.version_pin"]
         self.assertEqual((actions_vp.status, actions_vp.detail["mode"], actions_vp.detail["gate_publisher"]), (STATUS_WARN, "policy_v2_non_cloud_app", "github_actions"))
         self.assertIn("gate_publisher=github_actions", actions_vp.message)
         for warn_slug in (
             "owner/hybrid-wf-uses", "owner/hybrid-step-uses",
+            "owner/hybrid-custom-gate-name", "owner/hybrid-custom-gate-job", "owner/hybrid-custom-runner", "owner/hybrid-env-embedded",
             "owner/hybrid-legacy-wf", "owner/hybrid-codex-wf", "owner/hybrid-shadow-wf", "owner/hybrid-dispatch-wf",
             "owner/hybrid-cloud-audit-wf", "owner/hybrid-hosted-bridge-wf",
         ):
@@ -998,7 +1008,14 @@ class DoctorFleetTests(unittest.TestCase):
         self.assertTrue(fleet_legacy_scan._is_cm_uses("codemower-ai/code-mower/.github/workflows/code-mower-gate.yml@v3.5.0"))
         self.assertTrue(fleet_legacy_scan._workflow_has_cm_invocation({"jobs": {"gate": {"uses": "codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v3.5.0"}}}))
         self.assertTrue(fleet_legacy_scan._workflow_has_cm_invocation({"jobs": {"t": {"steps": [{"uses": "codemower-ai/code-mower@v3.5.0"}]}}}))
+        self.assertTrue(fleet_legacy_scan._workflow_has_cm_invocation({"jobs": {"g": {"name": "code-mower/gate"}}}))
+        self.assertTrue(fleet_legacy_scan._workflow_has_cm_invocation({"name": "Code Mower gate", "jobs": {"g": {"runs-on": "ubuntu-latest"}}}))
+        self.assertTrue(fleet_legacy_scan._workflow_has_cm_invocation({"jobs": {"a": {"runs-on": {"labels": ["self-hosted", "code-mower-audit"]}}}}))
         self.assertFalse(fleet_legacy_scan._workflow_has_cm_invocation({"jobs": {"ci": {"steps": [{"uses": "actions/checkout@v4"}, {"run": "pytest"}]}}}))
+        deep_runs_on: dict[str, object] = {"labels": "code-mower-audit"}
+        for _ in range(1500):
+            deep_runs_on = {"labels": deep_runs_on}
+        self.assertFalse(fleet_legacy_scan._runs_on_has_cm_label(deep_runs_on))
 
     def test_fleet_repo_checks_reexports_and_manifest_contract(self) -> None:
         for name in (

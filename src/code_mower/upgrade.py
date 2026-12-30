@@ -97,18 +97,39 @@ def main(argv: Sequence[str] | None = None) -> int:
     if fleet_only_used:
         msg = "fleet-only upgrade flags require --fleet"
         if args.json:
-            print(json.dumps({"schema": UPGRADE_REPORT_SCHEMA, "mode": "error", "status": "error", "error": msg}, indent=2, sort_keys=True))
+            print(json.dumps({
+                "schema": UPGRADE_REPORT_SCHEMA,
+                "mode": "error",
+                "status": "error",
+                "error": msg,
+                "validation": {"config_valid": False, "actionlint": "skipped"},
+            }, indent=2, sort_keys=True))
         else:
             print(f"error: {msg}", file=sys.stderr)
         return EXIT_ERROR
     if args.dry_run:
         if args.json:
-            print(json.dumps({"schema": UPGRADE_REPORT_SCHEMA, "mode": "dry-run", "status": "ok", "message": V4_ZERO_WORKFLOW_GUIDANCE}, indent=2, sort_keys=True))
+            print(json.dumps({
+                "schema": UPGRADE_REPORT_SCHEMA,
+                "mode": "dry-run",
+                "status": "ok",
+                "message": V4_ZERO_WORKFLOW_GUIDANCE,
+                "files": [],
+                "warnings": [],
+                "summary": {"created": 0, "updated": 0, "unchanged": 0, "preserved": 0},
+                "validation": {"config_valid": None, "actionlint": "skipped"},
+            }, indent=2, sort_keys=True))
         else:
             print(V4_ZERO_WORKFLOW_GUIDANCE)
         return EXIT_OK
     if args.json:
-        print(json.dumps({"schema": UPGRADE_REPORT_SCHEMA, "mode": "apply" if args.apply else "error", "status": "error", "error": V4_ZERO_WORKFLOW_GUIDANCE}, indent=2, sort_keys=True))
+        print(json.dumps({
+            "schema": UPGRADE_REPORT_SCHEMA,
+            "mode": "apply" if args.apply else "error",
+            "status": "error",
+            "error": V4_ZERO_WORKFLOW_GUIDANCE,
+            "validation": {"config_valid": False, "actionlint": "skipped"},
+        }, indent=2, sort_keys=True))
     else:
         print(V4_ZERO_WORKFLOW_GUIDANCE, file=sys.stderr)
     return EXIT_ERROR

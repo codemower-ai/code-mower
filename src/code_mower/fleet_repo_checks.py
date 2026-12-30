@@ -185,7 +185,7 @@ def _evaluate_pins(
         return DoctorCheck(
             cname, STATUS_FAIL, f"invalid {policy_spec.POLICY_SPEC_PATH}: {policy_invalid_error}",
             detail={"repo": repo, "mode": "policy_v2_invalid", "policy_path": policy_spec.POLICY_SPEC_PATH, "policy_error": policy_invalid_error, "read_errors": {policy_spec.POLICY_SPEC_PATH: policy_invalid_error}},
-            remediation=f"Fix `{policy_spec.POLICY_SPEC_PATH}` or regenerate it with `code-mower init --apply`.",
+            remediation=f"Fix `{policy_spec.POLICY_SPEC_PATH}` (or remove it and regenerate with `code-mower init --apply`).",
         )
     all_errors = dict(read_errors)
     if policy_invalid_error is not None:
@@ -384,9 +384,6 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
         )
     legacy_cm_wfs_set = set(non_regular_wfs)
     for path in all_wf[:MAX_WORKFLOW_FILES]:
-        if _is_legacy_cm_workflow_name(path):
-            legacy_cm_wfs_set.add(path)
-            continue
         text, _, err = _fetch_file(gh_api, repo, path, timeout=timeout)
         if err is not None:
             read_errs[path] = err
@@ -398,7 +395,7 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
         except (yaml.YAMLError, ValueError, TypeError, RecursionError) as exc:
             read_errs[path] = f"YAML parse error ({exc.__class__.__name__})"
             continue
-        if _workflow_has_cm_invocation(parsed_wf):
+        if _is_legacy_cm_workflow_name(path) or _workflow_has_cm_invocation(parsed_wf):
             legacy_cm_wfs_set.add(path)
     pol_spec, pol_err, pol_invalid, pol_ref = _fetch_policy_spec(gh_api, repo, timeout=timeout, default_branch=default_branch)
     if pol_err is not None and not pol_invalid:

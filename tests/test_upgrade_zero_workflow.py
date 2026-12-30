@@ -26,8 +26,9 @@ class UpgradeZeroWorkflowTests(unittest.TestCase):
             rc_json = upgrade.main(["--dry-run", "--json"])
         self.assertEqual(rc_json, 0)
         payload = json.loads(json_out.getvalue())
-        self.assertEqual((payload["mode"], payload["status"]), ("dry-run", "ok"))
+        self.assertEqual((payload["schema"], payload["mode"], payload["status"]), (upgrade.UPGRADE_REPORT_SCHEMA, "dry-run", "ok"))
         self.assertEqual(payload["message"], upgrade.V4_ZERO_WORKFLOW_GUIDANCE)
+        self.assertEqual((payload["files"], payload["warnings"], payload["summary"], payload["validation"]), ([], [], {"created": 0, "updated": 0, "unchanged": 0, "preserved": 0}, {"config_valid": None, "actionlint": "skipped"}))
 
     def test_bare_or_apply_without_fleet_prints_actionable_guidance_and_exits_nonzero(self) -> None:
         for argv, expected_mode in (([], "error"), (["--apply"], "apply")):
@@ -42,7 +43,7 @@ class UpgradeZeroWorkflowTests(unittest.TestCase):
                 rc_json = upgrade.main([*argv, "--json"])
             self.assertEqual(rc_json, upgrade.EXIT_ERROR)
             payload = json.loads(out.getvalue())
-            self.assertEqual((payload["mode"], payload["status"]), (expected_mode, "error"))
+            self.assertEqual((payload["schema"], payload["mode"], payload["status"], payload["validation"]), (upgrade.UPGRADE_REPORT_SCHEMA, expected_mode, "error", {"config_valid": False, "actionlint": "skipped"}))
             self.assertEqual(payload["error"], upgrade.V4_ZERO_WORKFLOW_GUIDANCE)
 
     def test_fleet_dispatch_delegates_lazily_to_upgrade_fleet(self) -> None:
