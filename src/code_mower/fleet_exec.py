@@ -32,6 +32,7 @@ MAX_LOCAL_UPGRADE_SECONDS = 600.0
 REMOTE_UPGRADE_SSH_TIMEOUT = MAX_LOCAL_UPGRADE_SECONDS + SSH_TIMEOUT + 60.0
 SMOKE_PROVIDERS = ("claude", "codex")
 DEFAULT_SMOKE_TIMEOUT, MAX_SMOKE_TIMEOUT = 60.0, 120.0
+SMOKE_SCHEMA_VERSION = "code_mower.smoke.v1"
 _CLAUDE_SMOKE_ARGV = (
     "claude", "--print", "--output-format", "json", "--no-session-persistence",
     "--setting-sources", "local", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
@@ -535,3 +536,40 @@ def _smoke_check_codex(env_map: Mapping[str, str], *, run: RunFn, timeout: float
         return _smoke_result("codex", "error", "codex smoke probe response did not match expected sentinel" if proc.returncode == 0 else f"codex smoke probe failed (exit {proc.returncode})", started, isolated_home="ephemeral", exit_code=proc.returncode, version=cli_version)
 
     return _run_with_smoke_tmp("codex", _body)
+
+
+def _validate_remote_smoke_payload(payload: dict[str, Any], expected_providers: Sequence[str], host: str) -> dict[str, Any]:
+    if payload.get("action") != "smoke" or not isinstance(payload.get("ok"), bool):
+        raise RunnerError(f"remote smoke response from {host} has unexpected action or ok status")
+    if payload.get("ok") is False and payload.get("status") == "error" and isinstance(payload.get("error"), str) and payload["error"]:
+        return payload
+    checks, summary = payload.get("checks"), payload.get("summary")
+    if not isinstance(checks, list) or (summary is not None and not isinstance(summary, Mapping)):
+        raise RunnerError(f"remote smoke response from {host} is malformed")
+    seen_providers: set[str] = set()
+    for item in checks:
+        if not isinstance(item, Mapping) or not isinstance(p := item.get("provider"), str) or not isinstance(item.get("status"), str) or not isinstance(item.get("ok"), bool):
+            raise RunnerError(f"remote smoke response from {host} has malformed check entries")
+        seen_providers.add(p)
+    if payload.get("ok") is True and (
+        payload.get("status") not in {"ok", None}
+        or payload.get("error")
+        or seen_providers != set(expected_providers)
+        or any(c["ok"] is not True or c["status"] != "ok" for c in checks)
+        or (summary is not None and (summary.get("total") != len(checks) or summary.get("passed") != len(checks) or summary.get("failed") != 0))
+    ):
+        raise RunnerError(f"remote smoke response from {host} reported ok with incomplete or contradictory results ({', '.join(expected_providers)})")
+    return payload
+
+
+def run_provider_smoke(*, host: str | None = None, providers: str | Sequence[str] | None = None, timeout: float = DEFAULT_SMOKE_TIMEOUT, home: Path | None = None, run: RunFn | None = None, env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    valid_providers, valid_timeout, runner = validate_smoke_providers(providers), validate_smoke_timeout(timeout), (subprocess.run if run is None else run)
+    if host is not None:
+        ssh_timeout = max(90.0, SSH_TIMEOUT + VERIFY_TIMEOUT + len(valid_providers) * valid_timeout + 30.0)
+        payload = _run_ssh_json(host, ["code-mower", "worker", "smoke", "--json", "--lanes", ",".join(valid_providers), "--timeout", f"{valid_timeout:g}"], run=runner, timeout=ssh_timeout)
+        return _validate_remote_smoke_payload(payload, valid_providers, payload["host"])
+    env_map, base_home = (os.environ if env is None else env), _resolve_home(home, env)
+    checks = [_smoke_check_claude(env_map, run=runner, timeout=valid_timeout) if p == "claude" else _smoke_check_codex(env_map, run=runner, timeout=valid_timeout, source_home=base_home) for p in valid_providers]
+    passed = sum(1 for c in checks if c.get("ok") is True)
+    all_ok = passed == len(checks)
+    return {"schema_version": SMOKE_SCHEMA_VERSION, "action": "smoke", "ok": all_ok, "status": "ok" if all_ok else "failed", "host": "local", "providers": valid_providers, "checks": checks, "summary": {"total": len(checks), "passed": passed, "failed": len(checks) - passed}}

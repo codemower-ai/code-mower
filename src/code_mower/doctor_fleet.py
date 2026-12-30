@@ -25,7 +25,7 @@ import sys
 import tempfile
 import time
 
-from . import __version__, agent_sync_rules, fleet_exec, policy_spec as policy_spec, self_update, worker
+from . import __version__, agent_sync_rules, fleet_exec, policy_spec as policy_spec, self_update
 from .doctor_checks import detect_repo_slug
 from .doctor_checks.models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_WARN, DoctorCheck
 from .fleet_gh_api import (
@@ -214,13 +214,12 @@ def _default_http_probe(url: str, timeout: float) -> tuple[int | None, str, str 
     except (url_error.URLError, http.client.HTTPException, TimeoutError, OSError, ssl.SSLError) as exc:
         return None, "", exc.__class__.__name__
 def _default_runner_status(host: str, target_version: str, timeout: float, *, env: Mapping[str, str], home: Path | None) -> Mapping[str, Any]:
-    from . import runners as _runners
-
-    def _bounded_run(argv: Sequence[str], **kw: Any) -> subprocess.CompletedProcess[str]:
-        safe_e = {k: v for k, v in (env if kw.get("env") is None else kw["env"]).items() if k != worker.WORKER_TOKEN_ENV_KEY}
-        return subprocess.run([f"ConnectTimeout={max(1, min(int(timeout), 10))}" if a.startswith("ConnectTimeout=") else a for a in argv], **{**kw, "env": safe_e, "timeout": timeout})
-    try: return _runners.run_runners_status(host=(None if host == "local" else host), current_version=target_version, env=env, home=home, run=(_bounded_run if host != "local" else None))  # noqa: E701
-    except fleet_exec.RunnerError as exc: return {"ok": False, "host": host, "error": str(exc)}  # noqa: E701
+    _ = (target_version, timeout, env, home)
+    return {
+        "ok": False,
+        "host": host,
+        "error": "legacy self-hosted Actions runners (`code-mower runners`) were removed in v4.1.0; migrate to `--worker-host` (`code-mower worker`)",
+    }
 def _resolve_target_release(*, target_version: str | None, offline: bool, timeout: float, gh_api: GhApiFn, pypi_fetcher: Callable[[float], str] | None) -> tuple[str, str | None, DoctorCheck]:
     def _tag_sha(tag: str) -> str | None:
         c, _, _ = gh_api(f"repos/{UPSTREAM_REPO}/commits/refs/tags/{url_parse.quote(tag, safe='')}", timeout=timeout)
@@ -266,7 +265,7 @@ def _probe_runners(runners_host: str | None, *, target_ver: str, timeout: float,
     venv_ver, issues = _norm_ver(payload.get("venv_version")), list(payload.get("issues") or [])
     drifted = [f"{r.get('name', 'runner')}={rv}" for r in (payload.get("runners") or []) if isinstance(r, Mapping) and (rv := _norm_ver(r.get("venv_version"))) and not _vers_equal(rv, target_ver)]
     if not venv_ver or not _vers_equal(venv_ver, target_ver) or drifted:
-        return DoctorCheck("fleet.runners", STATUS_FAIL, f"runner host {host} " + (f"venv version ({venv_ver or 'missing'}) != v{target_ver}" if (not venv_ver or not _vers_equal(venv_ver, target_ver)) else f"per-runner drift: {', '.join(drifted)}"), detail={"host": host, "venv_version": venv_ver, "target_version": target_ver, "drifted_runners": drifted, "issues": issues}, remediation=f"Run `code-mower runners upgrade{' --host ' + host if host != 'local' else ''} --target {target_ver}`."), payload
+        return DoctorCheck("fleet.runners", STATUS_FAIL, f"runner host {host} " + (f"venv version ({venv_ver or 'missing'}) != v{target_ver}" if (not venv_ver or not _vers_equal(venv_ver, target_ver)) else f"per-runner drift: {', '.join(drifted)}"), detail={"host": host, "venv_version": venv_ver, "target_version": target_ver, "drifted_runners": drifted, "issues": issues}, remediation="Migrate from retired self-hosted Actions runners to `code-mower worker` and upgrade with `code-mower upgrade --fleet`."), payload
     non_cli = [str(i) for i in issues if "differs from CLI version" not in str(i)]
     chk = DoctorCheck("fleet.runners", STATUS_FAIL, f"runner host {host} reported {len(non_cli) or 1} issue(s)", detail={"host": host, "venv_version": venv_ver, "issues": non_cli or issues}) if (non_cli or (payload.get("healthy") is False and not issues)) else DoctorCheck("fleet.runners", STATUS_PASS, f"runner host {host} healthy at v{venv_ver} ({payload.get('runner_count', 0)} runner(s))", detail={"host": host, "venv_version": venv_ver, "runner_count": payload.get("runner_count", 0)})
     return chk, payload

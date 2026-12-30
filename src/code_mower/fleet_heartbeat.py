@@ -526,9 +526,7 @@ def run_fleet_heartbeat(*, fleet_repos: Sequence[str] | str | None = None, fleet
             if runners_smoke_fn is not None:
                 smoke_report = runners_smoke_fn(host=smoke_host, providers=valid_providers, timeout=smoke_timeout)
             else:
-                from . import runners as _runners
-
-                smoke_report = _runners.run_runners_smoke(host=smoke_host, providers=valid_providers, timeout=smoke_timeout, env=eff_env, home=home)
+                smoke_report = fleet_exec.run_provider_smoke(host=smoke_host, providers=valid_providers, timeout=smoke_timeout, env=eff_env, home=home)
         except fleet_exec.RunnerError: smoke_report = {"ok": False, "status": "error", "checks": []}  # noqa: E701
     status, fingerprint, failing_checks, warning_checks, counts, skipped_checks, passed_checks, pool_worker_passed, direct_worker_passed, worker_probe_modes, worker_failed_modes, worker_failed_checks, cred_na_skipped, vars_failed_repos, vars_fetch_unattributed = _normalize_health(doctor_report, smoke_report)
     raw_repos = doctor_report.repos if isinstance(doctor_report, doctor_fleet.FleetReport) else (doctor_report.get("repos") if isinstance(doctor_report, Mapping) else ())

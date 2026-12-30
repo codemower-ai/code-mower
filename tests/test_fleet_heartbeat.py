@@ -17,7 +17,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from code_mower import cli, doctor_fleet, fleet_heartbeat, runners
+from code_mower import cli, doctor_fleet, fleet_exec, fleet_heartbeat
 from code_mower.doctor_checks.models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_WARN, DoctorCheck
 
 T0 = datetime(2026, 4, 16, 9, 0, 0, tzinfo=timezone.utc)
@@ -115,7 +115,7 @@ class FleetHeartbeatTests(unittest.TestCase):
             new_fail = fleet_heartbeat.run_fleet_heartbeat(state_file=state, skip_smoke=True, fleet_doctor_fn=part_doc, now_fn=lambda: T0 + timedelta(hours=1), env=base_env)
             dup_fail = fleet_heartbeat.run_fleet_heartbeat(state_file=state, skip_smoke=True, fleet_doctor_fn=part_doc, now_fn=lambda: T0 + timedelta(hours=2), env=base_env)
             still_inc = fleet_heartbeat.run_fleet_heartbeat(state_file=state, skip_smoke=True, fleet_doctor_fn=ok_doc, now_fn=lambda: T0 + timedelta(hours=3), env=base_env)
-            run_err = fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_doctor_fn=ok_doc, runners_smoke_fn=lambda **_k: (_ for _ in ()).throw(runners.RunnerError("ssh timeout")), now_fn=lambda: T0 + timedelta(hours=3), env=base_env)
+            run_err = fleet_heartbeat.run_fleet_heartbeat(state_file=state, fleet_doctor_fn=ok_doc, runners_smoke_fn=lambda **_k: (_ for _ in ()).throw(fleet_exec.RunnerError("ssh timeout")), now_fn=lambda: T0 + timedelta(hours=3), env=base_env)
             self.assertEqual((new_fail["transition"], new_fail["failing_checks"], dup_fail["transition"], still_inc["transition"], run_err["failing_checks"]), ("changed", ["fleet.runners", "smoke.claude"], "steady_unhealthy", "incomplete", ["smoke.claude", "smoke.runner"]))
             broader_rec = fleet_heartbeat.run_fleet_heartbeat(state_file=state, runners_host="local", fleet_doctor_fn=lambda **_k: _doc(DoctorCheck("fleet.runners", STATUS_PASS, "ok"), repos=("owner/repo", "owner/other")), runners_smoke_fn=lambda **_k: _smoke(("claude", True, "ok"), ("codex", True, "ok")), now_fn=lambda: T0 + timedelta(hours=4), env=base_env)
             self.assertEqual((broader_rec["transition"], broader_rec["should_notify"], broader_rec["state_updated"]), ("recovered", True, True))
@@ -145,7 +145,7 @@ class FleetHeartbeatTests(unittest.TestCase):
             leg_iss = fleet_heartbeat.run_fleet_heartbeat(state_file=leg_state, github_issue="owner/repo#42", apply=True, fleet_doctor_fn=ok_doc, runners_smoke_fn=lambda **_k: _smoke(("claude", True, "ok")), notify_issue_fn=lambda *_a, **_k: None, now_fn=lambda: T0 + timedelta(hours=1), env=base_env)
             self.assertEqual((leg_inc["transition"], leg_rec["transition"], leg_iss["transition"], "local::old" in fleet_heartbeat.load_heartbeat_state(leg_state)["targets"]), ("incomplete", "recovered", "recovered", False))
             with self.assertRaises(ValueError): fleet_heartbeat.run_fleet_heartbeat(state_file=state, offline=True, github_issue="owner/repo#1", apply=True, fleet_doctor_fn=ok_doc, env={})  # noqa: E701
-            res_err = fleet_heartbeat.run_fleet_heartbeat(state_file=Path(tmp) / "err.json", fleet_doctor_fn=ok_doc, runners_smoke_fn=lambda **_k: (_ for _ in ()).throw(runners.RunnerError("ssh timeout")), now_fn=lambda: T0, env={})
+            res_err = fleet_heartbeat.run_fleet_heartbeat(state_file=Path(tmp) / "err.json", fleet_doctor_fn=ok_doc, runners_smoke_fn=lambda **_k: (_ for _ in ()).throw(fleet_exec.RunnerError("ssh timeout")), now_fn=lambda: T0, env={})
             self.assertEqual((res_err["status"], res_err["failing_checks"]), ("fail", ["smoke.runner"]))
 
     def test_state_safety_symlinks_fifo_corrupt_and_size_bound(self) -> None:

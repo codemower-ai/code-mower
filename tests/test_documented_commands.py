@@ -49,7 +49,7 @@ SHELL_FENCE_INFO = frozenset(
 INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
 
 HISTORICAL_RE = re.compile(
-    r"(^|/)(CHANGELOG\.md|release-history\.md|v[\d]+-release-notes\.md|oss-v1-checklist\.md)$"
+    r"(^|/)(CHANGELOG\.md|release-history\.md|v[\d]+-(?:release-notes|release-runbook|qualification)\.md|oss-v1-checklist\.md)$"
 )
 
 

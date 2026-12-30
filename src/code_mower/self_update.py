@@ -784,41 +784,16 @@ def _verify_installed_version(
         return None
 
 
-def _validate_remote_path(flag: str, raw: str | Path | None) -> str | None:
-    if raw is not None and (not (val := str(raw)) or val != val.strip() or val.startswith("-") or any(c in val for c in ("\x00", "\r", "\n"))):
-        raise SelfUpdateError(f"invalid {flag}: {raw!r}")
-    return None if raw is None else str(raw)
 def _resolve_remote_runners_target(*, runners_host: str | None, runners_user: str | None, runners_root: str | Path | None, runners_venv_path: str | Path | None) -> tuple[str | None, str | None, str | None]:
-    if runners_host is None:
-        if any(v is not None for v in (runners_user, runners_root, runners_venv_path)):
-            raise SelfUpdateError("--runners-user, --runners-root, and --runners-venv-path require --runners-host")
-        return None, None, None
-    try:
-        effective_host = fleet_exec.validate_host(runners_host)
-        if runners_user is not None:
-            if "@" in effective_host or not isinstance(runners_user, str) or not runners_user or "@" in runners_user:
-                raise SelfUpdateError("--runners-user cannot be combined with a user@host value in --runners-host" if "@" in effective_host else f"invalid --runners-user: {runners_user!r}")
-            effective_host = fleet_exec.validate_host(f"{runners_user}@{effective_host}")
-    except fleet_exec.RunnerError as exc:
-        raise SelfUpdateError(str(exc)) from exc
-    return effective_host, _validate_remote_path("--runners-root", runners_root), _validate_remote_path("--runners-venv-path", runners_venv_path)
+    if any(v is not None for v in (runners_host, runners_user, runners_root, runners_venv_path)):
+        raise SelfUpdateError(
+            "legacy --runners-host/--runners-user/--runners-root/--runners-venv-path flags were removed in v4.1.0 "
+            "(self-hosted Actions runners retired); use `code-mower worker self-update --host <host>` or `code-mower upgrade --fleet`"
+        )
+    return None, None, None
 def _maybe_runner_venv(*, target: str, check: bool, dry_run: bool = False, skip_runner_venv: bool, allow_downgrade: bool, run: Callable[..., subprocess.CompletedProcess[str]], env: Mapping[str, str] | None, home: Path | None, cli_version: str | None = None, refresh: bool = False) -> dict[str, Any] | None:
-    if skip_runner_venv:
-        return {"status": "skipped", "reason": "--skip-runner-venv"}
-    eff_env = ({**(os.environ if env is None else env), **_UV_REFRESH_ENV} if refresh else env)
-    from . import runners as _runners
-    try:
-        eff_home = _runners._resolve_home(None, None) if (refresh and home is None and env is None) else home
-        if (venv_path := _runners.detect_local_runner_venv(env=eff_env, home=eff_home)) is None:
-            return None
-        if not allow_downgrade and cli_version is not None and _parse_version(cli_version) > _parse_version(target):
-            chk = _runners.check_runner_venv_update(venv_path, target=cli_version, allow_downgrade=False, run=run, env=eff_env, home=eff_home)
-            if chk.get("ok") is False:
-                return chk
-            return ({**chk, "target_version": target} if check else {"schema_version": _runners.SCHEMA_VERSION, "action": "upgrade", "host": "local", "venv_path": str(venv_path), "target": target, "dry_run": dry_run, "before_version": chk["current_version"], "after_version": chk["current_version"], "command": None, "affected_runners": [], "ok": True, "status": "up_to_date"}) if not chk["update_available"] else {"ok": False, "status": "version_mismatch", "venv_path": str(venv_path), "current_version": chk["current_version"], "target_version": cli_version, "pypi_version": target, "update_available": True, "error": f"installed CLI ({cli_version}) is ahead of PyPI latest ({target}) while runner venv ({venv_path}) is at {chk['current_version'] or 'missing'}; PyPI cannot synchronize runner venv to {cli_version} — install {cli_version} from your wheel/source checkout, pass `--version {target}`, or pass --skip-runner-venv"}
-        return _runners.check_runner_venv_update(venv_path, target=target, allow_downgrade=allow_downgrade, run=run, env=eff_env, home=eff_home) if check else _runners.upgrade_runner_venv(venv_path=venv_path, target=target, dry_run=dry_run, run=run, env=eff_env, home=eff_home, include_runners=False, allow_downgrade=allow_downgrade)
-    except _runners.RunnerError as exc:
-        return {"ok": False, "status": "error", "error": str(exc)}
+    _ = (target, check, dry_run, allow_downgrade, run, env, home, cli_version, refresh)
+    return {"status": "skipped", "reason": "--skip-runner-venv"} if skip_runner_venv else None
 
 
 def _resolve_sync_home(home: Path | None, env: Mapping[str, str] | None) -> Path | None:
@@ -887,39 +862,6 @@ def _run_sync_rules_stage(*, check: bool, dry_run: bool, env: Mapping[str, str] 
     return stage
 
 
-def _run_runners_host_stage(*, host: str, target: str, check: bool, dry_run: bool, allow_downgrade: bool, runners_root: str | None, runners_venv_path: str | None, run: Callable[..., subprocess.CompletedProcess[str]], env: Mapping[str, str] | None, home: Path | None, cli_version: str | None = None) -> dict[str, Any]:
-    from . import runners as _runners
-    cli_ahead = not allow_downgrade and cli_version is not None and _parse_version(cli_version) > _parse_version(target)
-    eff_target = cli_version if (cli_ahead and cli_version is not None) else target
-    try:
-        res = _runners.upgrade_runner_venv(host=host, target=eff_target, dry_run=(dry_run or check or cli_ahead), runners_dir=runners_root, venv_path=runners_venv_path, run=run, env=env, home=home, allow_downgrade=allow_downgrade)
-    except _runners.RunnerError as exc:
-        return {"ok": False, "status": "error", "host": host, "target": target, "dry_run": dry_run, "error": f"remote host {host} CLI does not support --no-downgrade; upgrade the remote CLI first or pass --version {target} to pin explicitly" if (not allow_downgrade and "unrecognized arguments" in str(exc) and "--no-downgrade" in str(exc)) else str(exc)}
-    if res.get("ok") is not True:
-        return {**res, "ok": False, "host": res.get("host") or host, "target": res.get("target") or target, "status": res.get("status") or "error", "error": str(res.get("error") or f"remote runner upgrade failed on {host}")}
-    if "update_available" in res or not (isinstance(bv := res.get("before_version"), str) and bv):
-        remote_avail = bool(res["update_available"]) if "update_available" in res else bool(res.get("commands"))
-    else:
-        tgt_v, remote_avail = _parse_version(eff_target), True
-        with suppress(ValueError):
-            remote_avail = (_parse_version(bv) != tgt_v) if allow_downgrade else (_parse_version(bv) < tgt_v)
-        if not remote_avail and allow_downgrade and (check or dry_run or cli_ahead):
-            try:
-                st = _runners.run_runners_status(host=host, runners_dir=runners_root, venv_path=runners_venv_path, run=run, env=env, home=home)
-            except _runners.RunnerError as exc:
-                return {"ok": False, "status": "error", "host": host, "target": target, "dry_run": dry_run, "error": str(exc)}
-            if st.get("ok") is not True:
-                return {"ok": False, "status": str(st.get("status") or "error"), "host": st.get("host") or host, "target": target, "dry_run": dry_run, "error": str(st.get("error") or f"remote runner status failed on {host}")}
-            r_list = [r for r in (st.get("runners") or ()) if isinstance(r, Mapping) and r.get("code_mower_runner", True) and not r.get("uses_different_venv")]
-            vers = (st.get("venv_version"), *(r["venv_version"] for r in r_list if "venv_version" in r))
-            try:
-                if any(r.get("invalid_code_mower_python") or r.get("env_read_error") or ("venv_version" not in r and (r.get("venv_path") or r.get("venv_paths") or r.get("python_path"))) for r in r_list) or any(not isinstance(v, str) or not v for v in vers):
-                    raise ValueError(f"remote runner status on {host} was inconclusive; unable to verify pinned version {eff_target}")
-                remote_avail = any(pv != tgt_v for pv in [_parse_version(v) for v in vers])
-            except ValueError as exc:
-                return {**res, "ok": False, "status": "probe_failed", "host": st.get("host") or host, "target": target, "dry_run": dry_run, "command": None, "commands": [], "error": str(exc)}
-    cleared = {"command": None, "commands": []} if not remote_avail else {}
-    return ({**res, "ok": False, "status": "version_mismatch", "target": cli_version, "pypi_version": target, "dry_run": dry_run, "update_available": True, "error": f"installed CLI ({cli_version}) is ahead of PyPI latest ({target}) while remote runner host {host} is at {res.get('before_version') or 'missing'}; PyPI cannot synchronize remote runners to {cli_version} — pass `--version {target}` to pin explicitly"} if remote_avail else {**res, **cleared, "ok": True, "target": target, "dry_run": dry_run, "status": "dry_run" if dry_run else "up_to_date", "after_version": None if (dry_run or check) else res.get("before_version"), **({"check_only": True, "update_available": False} if check else ({"update_available": False} if dry_run else {}))}) if cli_ahead else ({**res, **cleared, "ok": True, "check_only": True, "update_available": remote_avail, "status": "update_available" if remote_avail else "up_to_date"} if check else ({**res, **cleared, "ok": True, "update_available": remote_avail} if dry_run else dict(res)))
 def _build_steps(*, cli_ok: bool, cli_status: str, current_version: str, target_version: str, new_version: str | None, cli_error: str | None, runner_venv: Mapping[str, Any] | None, sync_rules: Mapping[str, Any] | None, runners_host: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     return [{"step": "cli", "ok": cli_ok, "status": cli_status, "current_version": current_version, "target_version": target_version, "new_version": new_version, **({"error": cli_error} if cli_error else {})}, *({"step": n, "ok": s.get("ok") is not False, "status": s.get("status", "unknown"), **{k: s[k] for k in ks if s.get(k) is not None}} for n, s, ks in (("runner_venv", runner_venv, ("venv_path", "reason", "error")), ("runners_host", runners_host, ("host", "before_version", "after_version", "target", "affected_runners", "reason", "error")), ("sync_rules", sync_rules, ("changed_count", "up_to_date_count", "drifted_count", "skipped_count", "reason", "error"))) if isinstance(s, Mapping))]
 def _build_report(*, status: str, ok: bool, info: InstallInfo, current_version: str, target_version: str, new_version: str | None, check_only: bool, dry_run: bool = False, command: list[str] | None = None, command_env: dict[str, str] | None = None, update_available: bool | None = None, verified: bool | None = None, error: str | None = None, cwd: Path | None = None, runner_venv: dict[str, Any] | None = None, sync_rules: dict[str, Any] | None = None, runners_host: dict[str, Any] | None = None, steps: list[dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -979,9 +921,8 @@ def run_self_update(
 
     def _run_chained(target: str, *, allow_downgrade: bool, cli_version: str | None = None, post_install: bool = False, cli_changing: bool = False) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
         rv = _maybe_runner_venv(target=target, check=check, dry_run=dry_run, skip_runner_venv=skip_runner_venv, allow_downgrade=allow_downgrade, run=runner, env=env, home=home, cli_version=cli_version, refresh=refresh)
-        rh = _run_runners_host_stage(host=remote_host, target=target, check=check, dry_run=dry_run, allow_downgrade=allow_downgrade, runners_root=remote_root, runners_venv_path=remote_venv, run=runner, env=env, home=home, cli_version=cli_version) if remote_host is not None else None
         sr = _run_sync_rules_stage(check=check, dry_run=dry_run, env=env, home=home, post_install_info=info if post_install else None, verify_info=None if post_install else info, run=runner, _pending_out=_sync_pending_out, _lock_stack=_sync_lock_stack, preview_from_version=current_version if cli_changing else None, target_version=target if (check or dry_run) else (cli_version or target)) if sync_rules else None
-        return rv, sr, rh
+        return rv, sr, None
 
     def _ver_fail_report(target_v: str, new_v: str | None, msg: str, cmd: list[str] | None) -> dict[str, Any]:
         sr_skip, rh_skip = ({"ok": False, "status": "skipped", "reason": "cli_update_failed"} if sync_rules else None), ({"ok": False, "status": "skipped", "host": remote_host, "target": target_v, "reason": "cli_update_failed"} if remote_host is not None else None)
@@ -1037,8 +978,6 @@ def run_self_update(
         rv, sr, rh = _run_chained(target, allow_downgrade=validated is not None, cli_changing=_parse_version(current_version) != _parse_version(target))
         return _finalize_chained_report(info=info, current_version=current_version, target_version=target, new_version=target, check_only=False, dry_run=True, cli_status="dry_run", cli_avail=True, command=argv, command_env=cmd_env, cwd=cwd, runner_venv=rv, sync_rules=sr, runners_host=rh, allow_downgrade=validated is not None)
     cli_venv, live_already, verified, argv = _cli_venv_root(info), None, None, []
-    if not skip_runner_venv or remote_host is not None:
-        from . import runners as _preload_runners  # noqa: F401
     try:
         with (fleet_exec._venv_upgrade_lock(cli_venv, timeout_seconds=INSTALLER_TIMEOUT) if cli_venv is not None else ExitStack()):
             if cli_venv is not None and (cli_venv / "pyvenv.cfg").is_file() and validated is None:
@@ -1108,7 +1047,7 @@ def _emit_with_hosted_state(report: dict[str, Any], pending: dict[str, str], *, 
     return 0 if report["ok"] else 1
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="code-mower self-update", description="Check for or install updates to the packaged code-mower CLI.")
-    for flag, kw in (("--version", {"default": None, "help": "Install or check a specific PyPI version (e.g. 1.9.0)"}), ("--check", {"action": "store_true", "help": "Query PyPI and report update status without mutating"}), ("--dry-run", {"action": "store_true", "help": "Plan CLI, rule-sync, and remote runner updates without mutating"}), ("--refresh", {"action": "store_true", "help": "Bypass PyPI HTTP caches (send Cache-Control: no-cache) when checking or updating"}), ("--skip-runner-venv", {"action": "store_true", "help": "Skip upgrading the local shared audit-runner-venv if present"}), ("--sync-rules", {"action": "store_true", "help": "Sync global AI client builder rules after updating the CLI"}), ("--runners-host", {"default": None, "help": "Upgrade self-hosted audit runners on an SSH host (host or user@host)"}), ("--runners-user", {"default": None, "help": "SSH username for --runners-host when host omits user@"}), ("--runners-root", {"default": None, "help": "Remote runners directory forwarded to `runners upgrade --runners-dir`"}), ("--runners-venv-path", {"default": None, "help": "Remote shared runner venv path forwarded to `runners upgrade --venv-path`"}), ("--json", {"action": "store_true", "help": "Emit structured JSON output"})):
+    for flag, kw in (("--version", {"default": None, "help": "Install or check a specific PyPI version (e.g. 1.9.0)"}), ("--check", {"action": "store_true", "help": "Query PyPI and report update status without mutating"}), ("--dry-run", {"action": "store_true", "help": "Plan CLI and rule-sync updates without mutating"}), ("--refresh", {"action": "store_true", "help": "Bypass PyPI HTTP caches (send Cache-Control: no-cache) when checking or updating"}), ("--skip-runner-venv", {"action": "store_true", "help": argparse.SUPPRESS}), ("--sync-rules", {"action": "store_true", "help": "Sync global AI client builder rules after updating the CLI"}), ("--runners-host", {"default": None, "help": argparse.SUPPRESS}), ("--runners-user", {"default": None, "help": argparse.SUPPRESS}), ("--runners-root", {"default": None, "help": argparse.SUPPRESS}), ("--runners-venv-path", {"default": None, "help": argparse.SUPPRESS}), ("--json", {"action": "store_true", "help": "Emit structured JSON output"})):
         parser.add_argument(flag, **kw)
     args, pending_hosted = parser.parse_args(argv), {}
     with ExitStack() as sync_lock:
