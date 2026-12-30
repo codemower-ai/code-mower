@@ -21,33 +21,29 @@ Design guarantees (ADR #1146 & Operator contract v1 #1101):
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import math
 import os
-import re
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import nullcontext
 from dataclasses import replace
-from datetime import datetime, timezone
 from functools import partial
 from typing import Any
 
-from .. import audit_publication, pr_budget, pr_ops, vendor_families
-from . import audit_dispatch, owner_and_fix_ops, policy_parity, pr_ops_parity, snapshot_builder, steward
+from .. import audit_publication, pr_budget, vendor_families
+from . import audit_dispatch, policy_parity, poller, snapshot_builder, steward
 from .auth import (
     GitHubAppAuthError,
     InstallationPermissionError,
     InstallationRevokedError,
     MutationsHaltedError,
-    OwnerActionDiagnostic,
     RepositoryNotAllowedError,
     normalize_repo_slug,
 )
-from .client import GitHubAPIError, GitHubAppClient, GitHubAppPrOpsClient, StatusPublishResult
-from .gate_events import GateEventEmitter, _WORKER_ID_RE as _GATE_EVENT_WORKER_ID_RE, build_lane_summaries_from_verdicts, map_verdict_to_gate_state
+from .client import GitHubAPIError, GitHubAppClient, StatusPublishResult
+from .gate_events import GateEventEmitter, build_lane_summaries_from_verdicts, map_verdict_to_gate_state
 from .coordination import (
     DEFAULT_DELIVERY_TTL_SECONDS as DEFAULT_DELIVERY_TTL_SECONDS,
     DEFAULT_MAX_DELIVERIES as DEFAULT_MAX_DELIVERIES,
@@ -67,6 +63,7 @@ from .dispatcher import (
     ReconciliationTask,
     TaskDispatcher,
     TaskDispatchError,
+    _utc_iso,
 )
 from .gate_decisions import (
     DEFAULT_PROTECTED_PATH_PREFIXES as DEFAULT_PROTECTED_PATH_PREFIXES,
@@ -150,6 +147,16 @@ from .models import (
     _UNSET_LINE_COUNT as _UNSET_LINE_COUNT,
     _normalize_changed_file_entry as _normalize_changed_file_entry,
 )
+from .poller import (
+    DEFAULT_INSTALLATION_HOURLY_LIMIT as DEFAULT_INSTALLATION_HOURLY_LIMIT,
+    DEFAULT_WORKER_HEARTBEAT_INTERVAL_SECONDS as DEFAULT_WORKER_HEARTBEAT_INTERVAL_SECONDS,
+    ESTIMATED_REQUESTS_PER_PR as ESTIMATED_REQUESTS_PER_PR,
+    MAX_ADAPTIVE_POLL_INTERVAL_SECONDS as MAX_ADAPTIVE_POLL_INTERVAL_SECONDS,
+    MAX_WORKER_HEARTBEAT_THROTTLE_ENTRIES as MAX_WORKER_HEARTBEAT_THROTTLE_ENTRIES,
+    POLL_QUOTA_BUDGET_RATIO as POLL_QUOTA_BUDGET_RATIO,
+    POLL_WEBHOOK_RESERVE_RATIO as POLL_WEBHOOK_RESERVE_RATIO,
+    _public_worker_id as _public_worker_id,
+)
 from .profiles import (
     ALLOWED_GATE_STATUS_CONTEXTS,
     GATE_STATUS_CONTEXT,
@@ -185,15 +192,8 @@ from .webhook import (
 )
 
 DEFAULT_MAX_CHECKPOINT_PR_ENTRIES = 10_000
-ESTIMATED_REQUESTS_PER_PR = 8
-DEFAULT_INSTALLATION_HOURLY_LIMIT = 5000
-POLL_QUOTA_BUDGET_RATIO = 0.70
-POLL_WEBHOOK_RESERVE_RATIO = 0.15
 DEFAULT_SETTLED_PR_REFRESH_TTL_SECONDS = 300.0
 DEFAULT_POLICY_AUTO_READ_TTL_SECONDS = 300.0
-DEFAULT_WORKER_HEARTBEAT_INTERVAL_SECONDS = 60.0
-MAX_WORKER_HEARTBEAT_THROTTLE_ENTRIES = 2048
-MAX_ADAPTIVE_POLL_INTERVAL_SECONDS = 1800
 
 
 def _is_self_echo_webhook(
@@ -235,48 +235,7 @@ def _is_non_terminal_ci_webhook(event: WebhookEvent) -> bool:
     )
 
 
-def _utc_iso(ts: float) -> str:
-    return (
-        datetime.fromtimestamp(ts, tz=timezone.utc)
-        .replace(microsecond=0)
-        .isoformat()
-        .replace("+00:00", "Z")
-    )
-
-
 LOGGER = logging.getLogger(__name__)
-
-
-def _public_worker_id(worker_id: str, host: str) -> str:
-    """Pseudonymize hostname-derived, hostless, or non-wire-safe worker IDs."""
-    wid, raw_host = worker_id.strip(), host.strip()
-    if not raw_host or _GATE_EVENT_WORKER_ID_RE.fullmatch(wid) is None:
-        return f"worker-{hashlib.sha256(wid.encode('utf-8')).hexdigest()[:16]}"
-    norm_host = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_host).strip(".-").lower()
-    short_host = norm_host.split(".", 1)[0]
-    wid_l = wid.lower()
-    if (
-        wid_l == raw_host.lower()
-        or (norm_host and norm_host[:96] in wid_l)
-        or (len(short_host) >= 3 and (wid_l == short_host or wid_l.startswith((f"{short_host}-", f"{short_host}."))))
-    ):
-        return f"worker-{hashlib.sha256(wid.encode('utf-8')).hexdigest()[:16]}"
-    return wid
-
-
-_P2_FOLLOWUP_PR_LOCKS_GUARD, _P2_FOLLOWUP_PR_LOCKS = threading.Lock(), {}
-@contextmanager
-def _p2_followup_pr_lock(slug: str, pr_number: int) -> Iterator[None]:
-    key = (slug, pr_number)
-    with _P2_FOLLOWUP_PR_LOCKS_GUARD:
-        entry = _P2_FOLLOWUP_PR_LOCKS.setdefault(key, _RefCountedLock()); entry.waiters += 1  # noqa: E702
-    entry.lock.acquire()
-    try: yield  # noqa: E701
-    finally:
-        entry.lock.release()
-        with _P2_FOLLOWUP_PR_LOCKS_GUARD:
-            entry.waiters -= 1
-            if entry.waiters == 0 and _P2_FOLLOWUP_PR_LOCKS.get(key) is entry: del _P2_FOLLOWUP_PR_LOCKS[key]  # noqa: E701
 
 
 class Reconciler:
@@ -683,60 +642,11 @@ class Reconciler:
             logging.getLogger(__name__).warning("PR lifecycle event emission failed (%s)", type(exc).__name__)
 
     def _active_installation_ids(self) -> tuple[int, ...]:
-        tp = getattr(self._client, "token_provider", None)
-        if tp is None:
-            return ()
-        raw_ids: list[int] = []
-        if callable(fn := getattr(tp, "installation_ids", None)):
-            raw_ids.extend(i for i in fn() if type(i) is int and i > 0)
-        if type(cfg_iid := getattr(getattr(tp, "config", None), "installation_id", None)) is int and cfg_iid > 0:
-            raw_ids.append(cfg_iid)
-        is_halted = getattr(tp, "is_halted_for", None)
-        return tuple(sorted({i for i in raw_ids if not (callable(is_halted) and is_halted(installation_id=i))}))
+        return poller._active_installation_ids(self)
 
     def emit_worker_heartbeats(self, *, worker_id: str | None = None, state_store: GateStateStore | None = None) -> int:
         """Emit throttled signed ``worker_heartbeat`` gate events for active workers."""
-        store = state_store if state_store is not None else self._state_store
-        if self._gate_event_emitter is None or self._dry_run or store is None:
-            return 0
-        try:
-            if not (active_iids := self._active_installation_ids()):
-                return 0
-            now_ts = self._clock()
-            if not (workers := store.list_workers(now=now_ts)):
-                return 0
-            queued_count = min(10_000, max(0, int((store.queue_summary(now=now_ts).get("counts") or {}).get("queued", 0))))
-            event_at, emitted = _utc_iso(now_ts), 0
-            for worker in workers:
-                wid = str(worker.get("worker_id") or "").strip()
-                if worker.get("stale") is True or not wid or (worker_id is not None and wid != worker_id):
-                    continue
-                pub_wid = _public_worker_id(wid, str(worker.get("host") or ""))
-                raw_lh = worker.get("lane_health")
-                lane_health = dict(raw_lh) if isinstance(raw_lh, Mapping) and raw_lh else {str(ln): "healthy" for ln in (worker.get("lanes") or ()) if isinstance(ln, str) and ln}
-                active_count = min(1000, max(0, int(worker.get("in_flight_jobs", 0) or 0), int(worker.get("active_jobs", 0) or 0)))
-                cli_version = str(worker.get("version") or "").strip()
-                for iid in active_iids:
-                    key = (iid, pub_wid)
-                    with self._worker_heartbeat_lock:
-                        prev = self._worker_heartbeat_last_emitted.get(key)
-                        if prev is not None and (now_ts - prev) < self._worker_heartbeat_interval_seconds:
-                            continue
-                        self._worker_heartbeat_last_emitted[key] = now_ts
-                        self._worker_heartbeat_last_emitted.move_to_end(key)
-                        while len(self._worker_heartbeat_last_emitted) > MAX_WORKER_HEARTBEAT_THROTTLE_ENTRIES:
-                            self._worker_heartbeat_last_emitted.popitem(last=False)
-                    if self._gate_event_emitter.emit_worker_heartbeat(installation_id=iid, worker_id=pub_wid, cli_version=cli_version, lane_health=lane_health, active_count=active_count, queued_count=queued_count, event_at=event_at):
-                        emitted += 1
-                    else:
-                        with self._worker_heartbeat_lock:
-                            if self._worker_heartbeat_last_emitted.get(key) == now_ts:
-                                if prev is None: self._worker_heartbeat_last_emitted.pop(key, None)  # noqa: E701
-                                else: self._worker_heartbeat_last_emitted[key] = prev  # noqa: E701
-            return emitted
-        except Exception as exc:
-            logging.getLogger(__name__).warning("Worker heartbeat event emission failed (%s)", type(exc).__name__)
-            return 0
+        return poller.emit_worker_heartbeats(self, worker_id=worker_id, state_store=state_store)
 
     def forget_delivery(self, delivery_id: str) -> None:
         if self._webhook_debouncer is not None:
@@ -1172,118 +1082,19 @@ class Reconciler:
         event_action: str, previous_head_sha: str, base_ref_changed: bool, label_name: str,
         skip_audit_dispatch: bool = False, skip_fix_round_dispatch: bool = False,
     ) -> tuple[tuple[str, ...], str | None] | None:
-        if self._dry_run: return  # noqa: E701
-        client, policy = self._client, snapshot.repo_policy
-        slug, number, sha = snapshot.repo, snapshot.pr_number, snapshot.head_sha
-        head_repo = pr.get("head", {}).get("repo") if isinstance(pr.get("head"), Mapping) else None
-        if (not isinstance(head_repo, Mapping) or str(head_repo.get("full_name") or "").strip().lower() != slug
-                or (policy and policy.policy_error is not None) or not self._fetch_comments_metadata):
-            return
-        cfg, labels = (policy.pr_ops_config if policy else None) or {}, set(snapshot.labels)
-        trusted = tuple(dict.fromkeys(("github-actions[bot]", snapshot.app_bot_login, pr_ops_parity._norm_bot_login(client.status_creator_login))))
-        existing = extract_exact_head_audit_verdicts(snapshot, trusted_audit_app_slugs=self._trusted_audit_app_slugs,
-            trusted_audit_creators=self._trusted_audit_creators)
-        lanes, plan, fresh = pr_ops.extract_lane_specs(cfg), None, {}
-        if "lanes" in cfg:
-            if (reviews := snapshot.reviews) is None:
-                read_reviews = getattr(client, "list_pull_reviews", None)
-                reviews = read_reviews(slug, number) if read_reviews else ()
-            signals = owner_and_fix_ops.extract_trailer_and_saas_verdicts(
-                cfg=cfg, pr_number=number, head_sha=sha, comments=snapshot.comments, reviews=reviews,
-                check_runs=snapshot.check_runs)
-            # Resolve dispatch aliases before comparing exact-HEAD and trailer evidence.
-            terminal = {k: v.upper() for k, v in existing.items() if v != "pending"}
-            for lane_id, verdict in pr_ops_parity._resolve_lane_verdicts(lanes, terminal).items():
-                if signals.get(lane_id) != "blocked":
-                    signals[lane_id] = "blocked" if verdict == "BLOCKED" else "done"
-            fresh = owner_and_fix_ops.to_pr_ops_fresh_verdicts(signals)
-            existing.update({k: v.lower() for k, v in fresh.items()})
-            messages, commit_authors = (), None
-            if "builder_identity" in cfg:
-                exp_c = pr.get("commits")
-                if type(exp_c) is not int or exp_c < 1:
-                    return tuple(labels), None
-                commits = client.list_pull_commits(slug, number)
-                shas = [s for row in commits if isinstance(row, Mapping) and policy_parity._FULL_SHA_RE.fullmatch(s := str(row.get("sha") or "").strip().lower())]
-                if (len(commits) != exp_c or len(shas) != exp_c or len(set(shas)) != exp_c or shas[-1] != sha.lower()
-                        or any(not isinstance(row, Mapping) or not isinstance(row.get("commit"), Mapping) or not isinstance(row["commit"].get("message"), str) for row in commits)):
-                    return tuple(labels), None
-                messages = tuple(row["commit"]["message"] for row in commits)
-                pr_bot_ok = _verified_external_bot_pr_author(pr) is not None
-                commit_authors = tuple(_verified_external_bot_commit_author(row) if pr_bot_ok else None for row in commits)
-            owners = policy_parity.merge_decision_authorities(policy.owner_logins if policy else (), snapshot.owner_logins)
-            plan_kw = dict(
-                repo=slug, pr_number=number, cfg=cfg, head_sha=sha, head_ref=snapshot.head_ref, base_ref=snapshot.base_ref,
-                pr_author=snapshot.author, current_labels=snapshot.labels, comments=snapshot.comments, commit_messages=messages,
-                commit_authors=commit_authors,
-                decision_authorities=policy_parity.effective_decision_authorities(snapshot, owners=owners),
-                trusted_checkin_authors=trusted, fresh_verdicts=fresh,
-            )
-            plan = pr_ops_parity.reconcile_cloud_gate_pr_ops(
-                profile=client.profile, client=GitHubAppPrOpsClient(client), allowlist=client.allowlist, repo_modes=self._repo_modes,
-                event_action=event_action if event_action in pr_ops_parity.SUPPORTED_PR_OPS_ACTIONS else "poll",
-                previous_head_sha=previous_head_sha, base_ref_changed=base_ref_changed, changed_label=label_name, **plan_kw,
-            )
-            if plan.status == "skipped" and plan.has_mutations:  # Live PR drifted before application.
-                return tuple(labels), None
-            if plan.applied:
-                labels.difference_update(plan.labels_to_remove)
-                labels.update(plan.labels_to_add, plan.p2_checkin_labels_to_add)
-
-        common = dict(repo=slug, head_sha=sha, cfg=cfg, existing_comments=snapshot.comments, trusted_comment_authors=trusted)
-        assigned = {user["login"] for user in pr.get("assignees") or ()}
-        surface = cfg.get("owner_surface", {})
-        owner = snapshot.owner_logins[0] if len(snapshot.owner_logins) == 1 and not surface.get("owner_login") else ""
-        attention = {name.lower() for name in (*pr_ops_parity._owner_surface_labels(cfg), surface.get("owner_sitting_label") or "owner-sitting")}
-        for label in sorted((s for s in labels if s.lower() in attention), key=lambda s: (s.lower() != label_name.lower(), s)):
-            notify = owner_and_fix_ops.plan_owner_notification(number=number, label=label, owner_login=owner, current_assignees=assigned, **common)
-            if notify.status == "ok":
-                for assignee in notify.assignees_to_add:
-                    client.assign_issue(slug, number, assignee)
-                    assigned.add(assignee)
-                if notify.comment_body:
-                    client.post_managed_issue_comment(slug, number, notify.comment_body)
-        if plan is not None and plan.status != "ok":
-            if (plan.status == "skipped" and not plan.has_mutations and not plan.lineage_status
-                    and bool(getattr(policy, "steward_surface_ci_failures", False))):
-                try:
-                    chk = pr_ops_parity.plan_pr_ops(event_action="poll", app_bot_login=snapshot.app_bot_login, **plan_kw)
-                except (ValueError, KeyError, TypeError, pr_ops_parity.lineage_core.ContractError):
-                    return tuple(labels), None
-                return (tuple(labels), chk.current_writer or "") if chk.status == "ok" else (tuple(labels), None)
-            return tuple(labels), None
-        if not skip_fix_round_dispatch:
-            for lane in lanes:
-                if fresh.get(lane.id, fresh.get(lane.dispatch_lane)) == "BLOCKED":
-                    fix = owner_and_fix_ops.plan_fix_round_dispatch(pr_number=number, event_label=lane.blocked,
-                        current_labels=labels, builder_lane=plan.current_writer, **common)
-                    if fix.status == "ok" and fix.comment_body:
-                        client.post_managed_issue_comment(slug, number, fix.comment_body)
-
-        if self._audit_dispatcher is None or skip_audit_dispatch:
-            return tuple(labels), (plan.current_writer if plan is not None else "")
-        excluded = set(_builder_vendors(tuple(labels)))
-        if plan is not None:
-            excluded.update(plan.contributors, (plan.current_writer,))
-            required = [lane.id for lane in lanes if not lane.manual
-                        and not any(vendor_families.same_vendor_family(lane.author_lane, v) for v in excluded)]
-        else:
-            required = []
-        requests = audit_dispatch.plan_lane_audit_dispatches(slug, number, sha, required, existing_verdicts=existing,
-            ledger=self._audit_dispatcher.ledger, excluded_vendors=excluded - {"", *_NON_AGENT_BUILDER_LANES}, claim=False, now=self._clock())
-        for req in requests:
-            client.token_provider.assert_not_halted(repo=slug)
-            task = ReconciliationTask.create(repo=req.repo, repo_id=snapshot.repo_id, pr_number=req.pr_number,
-                head_sha=req.head_sha, source=source, delivery_id=delivery_id, now=self._clock(), lane=req.lane)
-            try:
-                receipt = self._audit_dispatcher.dispatch(task)
-            except (*_FATAL_AUTH_ERRORS, TaskDispatchError):
-                raise
-            except Exception as exc:
-                raise TaskDispatchError(f"audit dispatch failed for {req.lane}: {type(exc).__name__}") from exc
-            if not receipt.accepted and receipt.mode != "deduped":
-                raise TaskDispatchError(f"audit dispatch rejected for {req.lane}")
-        return tuple(labels), (plan.current_writer if plan is not None else "")
+        return audit_dispatch.reconcile_active_pr_ops(
+            self,
+            snapshot,
+            pr,
+            source=source,
+            delivery_id=delivery_id,
+            event_action=event_action,
+            previous_head_sha=previous_head_sha,
+            base_ref_changed=base_ref_changed,
+            label_name=label_name,
+            skip_audit_dispatch=skip_audit_dispatch,
+            skip_fix_round_dispatch=skip_fix_round_dispatch,
+        )
 
     def _reconcile_pr_steward_branch_update(
         self, snapshot: PullRequestSnapshot, confirmed_pr: Mapping[str, Any], *,
@@ -1329,6 +1140,103 @@ class Reconciler:
     def _maybe_log_p2_cap_followup(self, snapshot: PullRequestSnapshot, confirmed_pr: Mapping[str, Any], *, verdict: GateVerdict, repo_mode: str, publish_context: str | None, snapshot_policy_gen: int, dry_run: bool = False, posted_graduation: list[bool] | None = None) -> tuple[PullRequestSnapshot, GateVerdict] | _HeadMoved:
         """Auto-file sanitized P2 follow-up issue + PR graduation comment in ``active_pr_ops``."""
         return _run_p2_cap_followup(self, snapshot, confirmed_pr, verdict=verdict, repo_mode=repo_mode, publish_context=publish_context, snapshot_policy_gen=snapshot_policy_gen, dry_run=dry_run, posted_graduation=posted_graduation)
+
+    def _publish_withheld_status(
+        self,
+        *,
+        slug: str,
+        pr_number: int,
+        head_sha: str,
+        state: str,
+        description: str,
+        reason: str,
+        status: str,
+        error: str,
+        source: str,
+        repo_mode: str,
+        publish_context: str | None,
+        effective_dry_run: bool,
+        stale_expected_head: bool,
+        repository_id: int | None,
+        snapshot: PullRequestSnapshot | None = None,
+        policy: policy_parity.RepoPolicy | None = None,
+        peer_verdicts: Sequence[GateVerdict] = (),
+        peer_snapshots: Mapping[int, PullRequestSnapshot] | None = None,
+        delivery_id: str | None = None,
+        emit_fn: Callable[..., None] | None = None,
+        acquire_head_lock: bool = False,
+        halt_on_fatal: bool = False,
+    ) -> PrReconcileResult:
+        withheld = GateVerdict(
+            repo=slug,
+            pr_number=pr_number,
+            head_sha=head_sha,
+            state=state,
+            context=publish_context or GATE_STATUS_CONTEXT,
+            description=description[:140],
+            reasons=(reason,),
+        )
+        pub_err: StatusPublishResult | None = None
+        if (
+            publish_context is not None
+            and not self._client.token_provider.is_halted_for(repo=slug)
+            and head_sha
+        ):
+            try:
+                lock_cm = self._head_coordination_lock(slug, head_sha) if acquire_head_lock else nullcontext()
+                with lock_cm:
+                    pub_err = self._client.publish_commit_status_idempotent(
+                        slug,
+                        head_sha,
+                        state=withheld.state,
+                        description=withheld.description,
+                        context=withheld.context,
+                        target_url=withheld.target_url,
+                    )
+            except (InstallationRevokedError, InstallationPermissionError, MutationsHaltedError) as exc:
+                if not halt_on_fatal:
+                    raise
+                return PrReconcileResult(
+                    repo=slug,
+                    pr_number=pr_number,
+                    head_sha=head_sha,
+                    source=source,
+                    profile=self._client.profile.name,
+                    status="halted",
+                    stale_expected_head=stale_expected_head,
+                    owner_action=exc.diagnostic,
+                )
+            except RepositoryNotAllowedError:
+                raise
+            except (GitHubAPIError, GitHubAppAuthError):
+                pub_err = None
+        if not effective_dry_run:
+            emit_kw: dict[str, Any] = dict(
+                verdict=withheld,
+                repo_mode=repo_mode,
+                publish_context=publish_context,
+                repository_id=repository_id,
+            )
+            if snapshot is None:
+                emit_kw.update(repo=slug, pr_number=pr_number, head_sha=head_sha, policy=policy)
+            else:
+                emit_kw.update(peer_verdicts=peer_verdicts, peer_snapshots=peer_snapshots)
+            if emit_fn is not None:
+                emit_fn(snapshot, **emit_kw)
+            else:
+                self._emit_gate_evaluation(snapshot, source=source, delivery_id=delivery_id, **emit_kw)
+        return PrReconcileResult(
+            repo=slug,
+            pr_number=pr_number,
+            head_sha=head_sha,
+            source=source,
+            profile=self._client.profile.name,
+            status=status,
+            verdict=withheld,
+            publish_result=pub_err,
+            stale_expected_head=stale_expected_head,
+            error=error,
+        )
 
     def reconcile_pr(
         self,
@@ -1402,7 +1310,7 @@ class Reconciler:
         locked_head = live_head
         locked_repo_id = resolved_repo_id
         last_drift_reason = "head_moving"
-        ops_event_consumed = False
+        ops_event_consumed: list[bool] = [False]
         trigger_state: list[Any] = [source, delivery_id]
 
         for _attempt in range(MAX_HEAD_RACE_RETRIES):
@@ -1420,7 +1328,7 @@ class Reconciler:
                 is_stale_expected: bool = stale_expected,
                 publish_context: str | None = publish_context,
             ) -> PrReconcileResult | _HeadMoved:
-                nonlocal pass_count, ops_event_consumed
+                nonlocal pass_count
                 pass_count += 1
                 default_trigger = trigger_state if pass_count == 1 else [source, None]
                 active_trigger = self._coordinator.current_trigger(default_trigger)
@@ -1491,50 +1399,23 @@ class Reconciler:
                         # Fail closed: invalidate any stale code-mower/gate 'success' standing
                         # on expected_lock_head before returning status="error".
                         err_label = _transient_error_label(exc)
-                        withheld = GateVerdict(
-                            repo=slug,
+                        return self._publish_withheld_status(
+                            slug=slug,
                             pr_number=pr_number,
                             head_sha=expected_lock_head,
                             state="pending",
-                            context=publish_context or GATE_STATUS_CONTEXT,
-                            description=(
-                                f"Withheld gate status for {expected_lock_head[:7]}: "
-                                f"primary evaluation incomplete ({err_label})"
-                            )[:140],
-                            reasons=("primary_evaluation_incomplete",),
-                        )
-                        pub_err: StatusPublishResult | None = None
-                        if (
-                            publish_context is not None
-                            and not self._client.token_provider.is_halted_for(repo=slug)
-                            and expected_lock_head
-                        ):
-                            try:
-                                pub_err = self._client.publish_commit_status_idempotent(
-                                    slug,
-                                    expected_lock_head,
-                                    state=withheld.state,
-                                    description=withheld.description,
-                                    context=withheld.context,
-                                    target_url=withheld.target_url,
-                                )
-                            except _FATAL_AUTH_ERRORS:
-                                raise
-                            except (GitHubAPIError, GitHubAppAuthError):
-                                pub_err = None
-                        if not effective_dry_run:
-                            _emit_pass(None, verdict=withheld, repo_mode=repo_mode, publish_context=publish_context, repository_id=fresh_repo_id, repo=slug, pr_number=pr_number, head_sha=expected_lock_head, policy=last_policy[0])
-                        return PrReconcileResult(
-                            repo=slug,
-                            pr_number=pr_number,
-                            head_sha=expected_lock_head,
-                            source=source,
-                            profile=self._client.profile.name,
+                            description=f"Withheld gate status for {expected_lock_head[:7]}: primary evaluation incomplete ({err_label})",
+                            reason="primary_evaluation_incomplete",
                             status="error",
-                            verdict=withheld,
-                            publish_result=pub_err,
-                            stale_expected_head=is_stale_expected,
                             error=err_label,
+                            source=source,
+                            repo_mode=repo_mode,
+                            publish_context=publish_context,
+                            effective_dry_run=effective_dry_run,
+                            stale_expected_head=is_stale_expected,
+                            repository_id=fresh_repo_id,
+                            policy=last_policy[0],
+                            emit_fn=_emit_pass,
                         )
                     if (
                         confirmed_pr is None
@@ -1596,50 +1477,25 @@ class Reconciler:
                         # publish a bounded fail-closed 'error' status to invalidate any
                         # prior 'success' status standing on this shared head_sha.
                         details = ", ".join(incomplete_peers[:3])
-                        withheld = GateVerdict(
-                            repo=slug,
+                        return self._publish_withheld_status(
+                            slug=slug,
                             pr_number=pr_number,
                             head_sha=snapshot.head_sha,
                             state="error",
-                            context=publish_context or GATE_STATUS_CONTEXT,
-                            description=(
-                                f"Withheld gate status for {snapshot.head_sha[:7]}: "
-                                f"incomplete peer evaluation ({details})"
-                            )[:140],
-                            reasons=("shared_head_peer_incomplete",),
-                        )
-                        pub_err: StatusPublishResult | None = None
-                        if (
-                            publish_context is not None
-                            and not self._client.token_provider.is_halted_for(repo=slug)
-                        ):
-                            try:
-                                pub_err = self._client.publish_commit_status_idempotent(
-                                    slug,
-                                    snapshot.head_sha,
-                                    state=withheld.state,
-                                    description=withheld.description,
-                                    context=withheld.context,
-                                    target_url=withheld.target_url,
-                                )
-                            except _FATAL_AUTH_ERRORS:
-                                raise
-                            except (GitHubAPIError, GitHubAppAuthError):
-                                # If GitHub itself is unreachable, still return status="error".
-                                pub_err = None
-                        if not effective_dry_run:
-                            _emit_pass(snapshot, verdict=withheld, repo_mode=repo_mode, publish_context=publish_context, repository_id=confirmed_repo_id, peer_verdicts=peer_verdicts, peer_snapshots=peer_snapshots)
-                        return PrReconcileResult(
-                            repo=slug,
-                            pr_number=pr_number,
-                            head_sha=snapshot.head_sha,
-                            source=source,
-                            profile=self._client.profile.name,
+                            description=f"Withheld gate status for {snapshot.head_sha[:7]}: incomplete peer evaluation ({details})",
+                            reason="shared_head_peer_incomplete",
                             status="error",
-                            verdict=withheld,
-                            publish_result=pub_err,
-                            stale_expected_head=is_stale_expected,
                             error=f"incomplete shared-HEAD peer evaluation: {details}",
+                            source=source,
+                            repo_mode=repo_mode,
+                            publish_context=publish_context,
+                            effective_dry_run=effective_dry_run,
+                            stale_expected_head=is_stale_expected,
+                            repository_id=confirmed_repo_id,
+                            snapshot=snapshot,
+                            peer_verdicts=peer_verdicts,
+                            peer_snapshots=peer_snapshots,
+                            emit_fn=_emit_pass,
                         )
 
                     effective_verdict = aggregate_shared_head_verdict(
@@ -1678,47 +1534,31 @@ class Reconciler:
                             return _HeadMoved(head_sha=expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
                     if not effective_dry_run:
                         _emit_pass(snapshot, verdict=effective_verdict, repo_mode=repo_mode, publish_context=publish_context, repository_id=confirmed_repo_id, primary_verdict=verdict, peer_verdicts=peer_verdicts, peer_snapshots=peer_snapshots)
-                    profile, branch_updated, steward_upd, steward_ci = self._client.profile, False, "skipped", "skipped"
-                    if (profile.name == "active_pr_ops" and profile.allows_pr_ops and repo_mode == "active"
-                            and self._client.token_provider.config.profile.name == profile.name
-                            and publish_context == GATE_STATUS_CONTEXT and not self._client.token_provider.is_halted_for(repo=slug)):
-                        size_exceeded = "pr_size_exceeded" in verdict.reasons or (
-                            (sv := _pr_size_guardrail(snapshot, slug.split("/", 1)[0] if "/" in slug else "")) is not None
-                            and "pr_size_exceeded" in sv.reasons
-                        )
-                        graduated = "p2_round_limit_graduated" in verdict.reasons or (bool(grad_written) and verdict.state == "pending" and verdict.reasons == ("p2_cap_followup_logging_required",))
-                        use_poll = pass_count > 1 or ops_event_consumed
-                        ops_event_consumed = True
-                        ops_res = self._reconcile_active_pr_ops(snapshot, confirmed_pr, source=pass_source, delivery_id=pass_delivery_id,
-                            skip_audit_dispatch=size_exceeded or graduated, skip_fix_round_dispatch=graduated,
-                            event_action="poll" if use_poll else event_action, previous_head_sha="" if use_poll else previous_head_sha,
-                            base_ref_changed=False if use_poll else base_ref_changed, label_name="" if use_poll else label_name)
-                        res_labels, res_builder = ops_res if isinstance(ops_res, tuple) and len(ops_res) == 2 else (snapshot.labels, "")
-                        steward_ci = self._reconcile_pr_steward_ci_comments(
-                            snapshot, confirmed_pr, repo_mode=repo_mode, publish_context=publish_context,
-                            snapshot_policy_gen=snapshot_policy_gen, resolved_labels=res_labels, resolved_builder=res_builder,
-                            snapshot_started_at=snapshot_started_at,
-                        )
-                        steward_upd, steward_head = self._reconcile_pr_steward_branch_update(snapshot, confirmed_pr, repo_mode=repo_mode, publish_context=publish_context, snapshot_policy_gen=snapshot_policy_gen)
-                        if steward_upd == "drifted" and (effective_verdict.state == "success" or (steward_head and steward_head != snapshot.head_sha)):
-                            return _HeadMoved(head_sha=steward_head or expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
-                        branch_updated = steward_upd in {"updated", "ambiguous", "drifted"}
-                    auto_merged = False if branch_updated else self._maybe_auto_merge_pr(
-                        snapshot, confirmed_pr, effective_verdict=effective_verdict, publish_result=pub,
-                        repo_mode=repo_mode, publish_context=publish_context, snapshot_policy_gen=snapshot_policy_gen,
+                    post_gate_drift = audit_dispatch.run_post_gate_ops(
+                        self,
+                        snapshot,
+                        confirmed_pr,
+                        verdict=verdict,
+                        effective_verdict=effective_verdict,
+                        publish_result=pub,
+                        repo_mode=repo_mode,
+                        publish_context=publish_context,
+                        snapshot_policy_gen=snapshot_policy_gen,
+                        snapshot_started_at=snapshot_started_at,
+                        expected_lock_head=expected_lock_head,
+                        fresh_repo_id=fresh_repo_id,
+                        pass_source=pass_source,
+                        pass_delivery_id=pass_delivery_id,
+                        pass_count=pass_count,
+                        ops_event_consumed=ops_event_consumed,
+                        grad_written=grad_written,
+                        event_action=event_action,
+                        previous_head_sha=previous_head_sha,
+                        base_ref_changed=base_ref_changed,
+                        label_name=label_name,
                     )
-                    if auto_merged:
-                        self._forget_open_pr(slug, pr_number)
-                    else:
-                        freshness_state = (
-                            f"{publish_context}:steward_metadata_drifted" if steward_upd == "drifted"
-                            else f"{publish_context}:branch_update_pending" if branch_updated
-                            else f"{publish_context}:steward_branch_update_retry" if steward_upd == "retry"
-                            else f"{publish_context}:steward_ci_comment_retry" if steward_ci == "retry"
-                            else f"{publish_context}:{effective_verdict.state}"
-                        )
-                        if not self._record_pr_freshness_for_policy(slug, pr_number, snapshot.head_sha, snapshot.updated_at, freshness_state, snapshot_policy_gen):
-                            return _HeadMoved(head_sha=expected_lock_head, repo_id=fresh_repo_id, reason="pr_metadata_drifted")
+                    if isinstance(post_gate_drift, _HeadMoved):
+                        return post_gate_drift
                     return PrReconcileResult(
                         repo=slug,
                         pr_number=pr_number,
@@ -1786,60 +1626,26 @@ class Reconciler:
             f"Withheld gate status for {locked_head[:7]}: PR metadata drifted during evaluation"
             if last_drift_reason == "pr_metadata_drifted"
             else f"Withheld gate status for {locked_head[:7]}: PR head moved during evaluation"
-        )[:140]
-        withheld_drift = GateVerdict(
-            repo=slug,
+        )
+        return self._publish_withheld_status(
+            slug=slug,
             pr_number=pr_number,
             head_sha=locked_head,
             state="pending",
-            context=publish_context or GATE_STATUS_CONTEXT,
             description=drift_desc,
-            reasons=(last_drift_reason,),
-        )
-        pub_drift: StatusPublishResult | None = None
-        if (
-            publish_context is not None
-            and not self._client.token_provider.is_halted_for(repo=slug)
-            and locked_head
-        ):
-            try:
-                with self._head_coordination_lock(slug, locked_head):
-                    pub_drift = self._client.publish_commit_status_idempotent(
-                        slug,
-                        locked_head,
-                        state=withheld_drift.state,
-                        description=withheld_drift.description,
-                        context=withheld_drift.context,
-                        target_url=withheld_drift.target_url,
-                    )
-            except _FATAL_AUTH_ERRORS as exc:
-                return PrReconcileResult(
-                    repo=slug,
-                    pr_number=pr_number,
-                    head_sha=locked_head,
-                    source=source,
-                    profile=self._client.profile.name,
-                    status="halted",
-                    stale_expected_head=stale_expected,
-                    owner_action=exc.diagnostic,
-                )
-            except (GitHubAPIError, GitHubAppAuthError):
-                pub_drift = None
-
-        if not effective_dry_run:
-            self._emit_gate_evaluation(None, verdict=withheld_drift, repo_mode=repo_mode, publish_context=publish_context, source=source, delivery_id=trigger_state[1], repository_id=locked_repo_id, repo=slug, pr_number=pr_number, head_sha=locked_head, policy=last_policy[0])
-
-        return PrReconcileResult(
-            repo=slug,
-            pr_number=pr_number,
-            head_sha=locked_head,
-            source=source,
-            profile=self._client.profile.name,
+            reason=last_drift_reason,
             status="head_moving",
-            verdict=withheld_drift,
-            publish_result=pub_drift,
-            stale_expected_head=stale_expected,
             error=last_drift_reason,
+            source=source,
+            repo_mode=repo_mode,
+            publish_context=publish_context,
+            effective_dry_run=effective_dry_run,
+            stale_expected_head=stale_expected,
+            repository_id=locked_repo_id,
+            policy=last_policy[0],
+            delivery_id=trigger_state[1],
+            acquire_head_lock=True,
+            halt_on_fatal=True,
         )
 
     def _remember_open_pr(self, slug: str, pr_number: int) -> None:
@@ -1862,103 +1668,19 @@ class Reconciler:
 
     def recommended_poll_interval_seconds(self, base_interval_seconds: int = 120) -> int:
         """Compute an adaptive poll interval bounded to stay inside installation rate limits."""
-
-        base = max(10, int(base_interval_seconds))
-        with self._checkpoint_lock:
-            open_pr_count = sum(
-                len(prs) for prs in self._checkpoint.open_prs_by_repo.values()
-            )
-        repo_count = max(1, len(self._client.allowlist.repositories))
-        sweep_cost = max(1, repo_count + open_pr_count * ESTIMATED_REQUESTS_PER_PR)
-
-        rls = [rl for r in self._client.allowlist.repositories if not self._client.token_provider.is_halted_for(repo=r) and (rl := self._client.last_rate_limit_for(r)) is not None]
-        rate_limit = max(rls, key=lambda rl: rl.remaining if rl.remaining is not None else -1) if rls else self._client.last_rate_limit
-        hourly_limit = (
-            rate_limit.limit
-            if rate_limit is not None and rate_limit.limit is not None and rate_limit.limit > 0
-            else DEFAULT_INSTALLATION_HOURLY_LIMIT
-        )
-        hourly_budget = max(1.0, hourly_limit * POLL_QUOTA_BUDGET_RATIO)
-        steady_interval = int(math.ceil((3600.0 * sweep_cost) / hourly_budget))
-
-        headroom_interval = base
-        if rate_limit is not None and rate_limit.remaining is not None:
-            now_ts = self._clock()
-            seconds_to_reset = (
-                max(60.0, rate_limit.reset_at - now_ts)
-                if rate_limit.reset_at is not None
-                else 3600.0
-            )
-            reserve = min(500, max(1, int(hourly_limit * POLL_WEBHOOK_RESERVE_RATIO)))
-            usable_remaining = rate_limit.remaining - reserve
-            if usable_remaining <= 0:
-                headroom_interval = int(math.ceil(seconds_to_reset))
-            else:
-                headroom_interval = int(
-                    math.ceil((seconds_to_reset * sweep_cost) / usable_remaining)
-                )
-
-        adaptive = max(steady_interval, headroom_interval)
-        return max(base, min(MAX_ADAPTIVE_POLL_INTERVAL_SECONDS, adaptive))
+        return poller.recommended_poll_interval_seconds(self, base_interval_seconds=base_interval_seconds)
 
     def _compute_sweep_pr_budget(self, repo: str | None = None) -> int | None:
         """Return max PRs allowed to reconcile in this sweep based on live rate-limit headroom."""
-
-        rate_limit = self._client.last_rate_limit_for(repo)
-        if rate_limit is None or rate_limit.remaining is None:
-            return None
-        hourly_limit = (
-            rate_limit.limit
-            if rate_limit.limit is not None and rate_limit.limit > 0
-            else DEFAULT_INSTALLATION_HOURLY_LIMIT
-        )
-        reserve = min(500, max(1, int(hourly_limit * POLL_WEBHOOK_RESERVE_RATIO)))
-        usable = max(0, rate_limit.remaining - reserve)
-        return usable // ESTIMATED_REQUESTS_PER_PR
+        return poller.compute_sweep_pr_budget(self, repo=repo)
 
     def _has_housekeeping_lookup_headroom(
         self, uncached_lookups: int, *, initial_remaining: int | None
     ) -> bool:
         """Reserve webhook + current-PR reconciliation quota before optional housekeeping lookups."""
-
-        rate_limit = self._client.last_rate_limit
-        if rate_limit is None or rate_limit.remaining is None:
-            return True
-        hourly_limit = (
-            rate_limit.limit
-            if rate_limit.limit is not None and rate_limit.limit > 0
-            else DEFAULT_INSTALLATION_HOURLY_LIMIT
+        return poller.has_housekeeping_lookup_headroom(
+            self, uncached_lookups, initial_remaining=initial_remaining
         )
-        reserve = min(500, max(1, int(hourly_limit * POLL_WEBHOOK_RESERVE_RATIO)))
-        effective_remaining = rate_limit.remaining
-        if initial_remaining is not None:
-            effective_remaining = min(effective_remaining, initial_remaining - uncached_lookups)
-        with self._checkpoint_lock:
-            allowlisted = self._client.allowlist.repositories
-            inventoried_repos = sum(
-                1 for r in allowlisted if r in self._checkpoint.open_prs_by_repo
-            )
-            inventoried_pr_count = sum(
-                len(self._checkpoint.open_prs_by_repo[r])
-                for r in allowlisted
-                if r in self._checkpoint.open_prs_by_repo
-            )
-            uninventoried_repos = len(allowlisted) - inventoried_repos
-        repo_count = max(1, len(allowlisted))
-        est_prs_per_uninventoried = (
-            max(1, math.ceil(inventoried_pr_count / inventoried_repos))
-            if inventoried_repos > 0
-            else 1
-        )
-        estimated_pr_count = max(
-            1,
-            inventoried_pr_count + uninventoried_repos * est_prs_per_uninventoried,
-        )
-        reconciliation_reserve = max(
-            ESTIMATED_REQUESTS_PER_PR,
-            repo_count + estimated_pr_count * ESTIMATED_REQUESTS_PER_PR,
-        )
-        return (effective_remaining - reserve) > reconciliation_reserve
 
     def poll_once(
         self,
@@ -1967,324 +1689,4 @@ class Reconciler:
         force: bool = False,
     ) -> PollSweepReport:
         """Run one deterministic polling reconciliation sweep over allowlisted repositories."""
-
-        if repos is None:
-            target_repos = self._client.allowlist.repositories
-        else:
-            validated: list[str] = []
-            for raw_repo in repos:
-                slug = normalize_repo_slug(raw_repo)
-                if not self._client.allowlist.contains(slug):
-                    raise RepositoryNotAllowedError(
-                        f"requested poll repository {slug!r} is outside the allowlist"
-                    )
-                if slug not in validated:
-                    validated.append(slug)
-            target_repos = tuple(validated)
-
-        if not force and len(target_repos) > 1:
-            with self._checkpoint_lock:
-                offset = self._repo_poll_cursor % len(target_repos)
-                self._repo_poll_cursor = (offset + 1) % len(target_repos)
-            target_repos = target_repos[offset:] + target_repos[:offset]
-
-        repo_results: list[RepoPollResult] = []
-        observed_at = _utc_iso(self._clock())
-        sweep_pr_budget_by_scope: dict[int | str, int | None] = {}
-        reconciled_by_scope: dict[int | str, int] = {}
-
-        for slug in target_repos:
-            if self._client.token_provider.is_halted_for(repo=slug):
-                repo_results.append(
-                    RepoPollResult(
-                        repo=slug,
-                        status="halted",
-                        not_modified=False,
-                        etag=None,
-                        open_pr_count=0,
-                        owner_action=self._client.token_provider.owner_action_for(repo=slug),
-                    )
-                )
-                if self._client.token_provider.is_halted: break  # noqa: E701
-                continue
-
-            try:
-                pulls, not_modified, etag = self._fetch_authoritative_open_pulls(
-                    slug,
-                    force=force,
-                )
-            except (
-                InstallationRevokedError,
-                InstallationPermissionError,
-                MutationsHaltedError,
-            ) as exc:
-                repo_results.append(
-                    RepoPollResult(
-                        repo=slug,
-                        status="halted",
-                        not_modified=False,
-                        etag=None,
-                        open_pr_count=0,
-                        owner_action=exc.diagnostic,
-                    )
-                )
-                if self._client.token_provider.is_halted: break  # noqa: E701
-                continue
-            except RepositoryNotAllowedError:
-                raise
-            except (GitHubAPIError, GitHubAppAuthError) as exc:
-                # Isolate transient repo-level API, rate-limit, or 5xx/network token-exchange
-                # failures so remaining repositories still converge.
-                repo_results.append(
-                    RepoPollResult(
-                        repo=slug,
-                        status="error",
-                        not_modified=False,
-                        etag=None,
-                        open_pr_count=0,
-                        error=_transient_error_label(exc),
-                    )
-                )
-                continue
-
-            with self._checkpoint_lock:
-                self._checkpoint.last_poll_at[slug] = _utc_iso(self._clock())
-            target_prs: list[tuple[int, str, str, int | None]] = []
-            for pr in pulls:
-                pr_num = pr.get("number")
-                if type(pr_num) is not int or pr_num <= 0:
-                    continue
-                pr_head = str((pr.get("head") or {}).get("sha") or "").lower()
-                pr_updated_at = str(pr.get("updated_at") or "")
-                base_repo = (pr.get("base") or {}).get("repo") or {}
-                raw_repo_id = base_repo.get("id")
-                pr_repo_id = raw_repo_id if type(raw_repo_id) is int and raw_repo_id > 0 else None
-                target_prs.append((pr_num, pr_head, pr_updated_at, pr_repo_id))
-
-            now_sweep_ts = self._clock()
-            if not force and len(target_prs) > 1:
-                with self._checkpoint_lock:
-                    freshness_snapshot = {
-                        pr_num: self._pr_poll_freshness.get(f"{slug}#{pr_num}")
-                        for pr_num, _h, _u, _r in target_prs
-                    }
-
-                def _poll_priority(
-                    entry: tuple[int, str, str, int | None],
-                    freshness_map: Mapping[int, tuple[str, str, str, float] | None] = freshness_snapshot,
-                ) -> tuple[int, float, int]:
-                    p_num, _p_head, _p_upd, _p_rid = entry
-                    fresh = freshness_map.get(p_num)
-                    if fresh is None:
-                        return (0, 0.0, p_num)
-                    _prev_head, _prev_upd, _prev_state, last_ts = fresh
-                    # Every previously attempted due PR (changed, pending, error, or overdue
-                    # success) competes strictly oldest-first so frequently updated PRs can
-                    # never starve overdue reconciliations under tight budgets.
-                    return (1, last_ts, p_num)
-
-                target_prs.sort(key=_poll_priority)
-
-            scope = self._client.token_provider.mapped_installation_id(slug) or slug
-            if not force and scope not in sweep_pr_budget_by_scope: sweep_pr_budget_by_scope[scope] = self._compute_sweep_pr_budget(slug)  # noqa: E701
-            pr_results: list[PrReconcileResult] = []
-            halted_diag: OwnerActionDiagnostic | None = None
-
-            for pr_num, pr_head, pr_updated_at, pr_repo_id in target_prs:
-                if not force:
-                    with self._checkpoint_lock:
-                        fresh = self._pr_poll_freshness.get(f"{slug}#{pr_num}")
-                    if fresh is not None and self._settled_pr_refresh_ttl_seconds > 0:
-                        prev_head, prev_upd, prev_state, last_ts = fresh
-                        unchanged = bool(
-                            pr_head and prev_head == pr_head and prev_upd == pr_updated_at
-                        )
-                        age = now_sweep_ts - last_ts
-                        expected_fresh_state = f"{self.publish_context_for_repo(slug) or 'shadow'}:success"
-                        if (
-                            unchanged
-                            and prev_state == expected_fresh_state
-                            and 0.0 <= age < self._settled_pr_refresh_ttl_seconds
-                        ):
-                            pr_results.append(
-                                PrReconcileResult(
-                                    repo=slug,
-                                    pr_number=pr_num,
-                                    head_sha=pr_head,
-                                    source="poll",
-                                    profile=self._client.profile.name,
-                                    status="skipped_fresh",
-                                )
-                            )
-                            continue
-
-                    live_budget = self._compute_sweep_pr_budget(slug)
-                    budget_exhausted = (
-                        (sb := sweep_pr_budget_by_scope.get(scope)) is not None and reconciled_by_scope.get(scope, 0) >= sb
-                    ) or (live_budget is not None and live_budget <= 0)
-                    if budget_exhausted:
-                        pr_results.append(
-                            PrReconcileResult(
-                                repo=slug,
-                                pr_number=pr_num,
-                                head_sha=pr_head,
-                                source="poll",
-                                profile=self._client.profile.name,
-                                status="deferred_rate_limit",
-                            )
-                        )
-                        continue
-
-                reconciled_by_scope[scope] = reconciled_by_scope.get(scope, 0) + 1
-                task = ReconciliationTask.create(
-                    repo=slug,
-                    repo_id=pr_repo_id,
-                    installation_id=(m if (m := self._client.token_provider.mapped_installation_id(slug)) != self._client.token_provider.config.installation_id else None),
-                    pr_number=pr_num,
-                    head_sha=pr_head or None,
-                    source="poll",
-                    now=self._clock(),
-                )
-                try:
-                    receipt = self._dispatcher.dispatch(task)
-                    if receipt.mode == "inline" and isinstance(receipt.result, list):
-                        inline_items = [
-                            item
-                            for item in receipt.result
-                            if isinstance(item, PrReconcileResult)
-                        ]
-                        if inline_items:
-                            pr_res = inline_items[0]
-                        else:
-                            pr_res = PrReconcileResult(
-                                repo=slug,
-                                pr_number=pr_num,
-                                head_sha=pr_head,
-                                source="poll",
-                                profile=self._client.profile.name,
-                                status="error",
-                                error="empty_inline_result",
-                            )
-                    elif receipt.mode == "inline" and isinstance(receipt.result, PrReconcileResult):
-                        pr_res = receipt.result
-                    elif not receipt.accepted:
-                        pr_res = PrReconcileResult(
-                            repo=slug,
-                            pr_number=pr_num,
-                            head_sha=pr_head,
-                            source="poll",
-                            profile=self._client.profile.name,
-                            status="error",
-                            error="dispatch_rejected",
-                        )
-                    else:
-                        with self._checkpoint_lock:
-                            self._record_pr_freshness_locked(
-                                slug, pr_num, pr_head, pr_updated_at, "dispatched"
-                            )
-                        pr_res = PrReconcileResult(
-                            repo=slug,
-                            pr_number=pr_num,
-                            head_sha=pr_head,
-                            source="poll",
-                            profile=self._client.profile.name,
-                            status="dispatched",
-                        )
-                except (
-                    InstallationRevokedError,
-                    InstallationPermissionError,
-                    MutationsHaltedError,
-                ) as exc:
-                    with self._checkpoint_lock:
-                        cached_head = self._checkpoint.pr_heads.get(f"{slug}#{pr_num}", pr_head)
-                    pr_res = PrReconcileResult(
-                        repo=slug,
-                        pr_number=pr_num,
-                        head_sha=cached_head,
-                        source="poll",
-                        profile=self._client.profile.name,
-                        status="halted",
-                        owner_action=exc.diagnostic,
-                    )
-                except RepositoryNotAllowedError:
-                    raise
-                except TaskDispatchError:
-                    with self._checkpoint_lock:
-                        cached_head = self._checkpoint.pr_heads.get(f"{slug}#{pr_num}", pr_head)
-                    pr_res = PrReconcileResult(
-                        repo=slug,
-                        pr_number=pr_num,
-                        head_sha=cached_head,
-                        source="poll",
-                        profile=self._client.profile.name,
-                        status="error",
-                        error="dispatch_failed",
-                    )
-                except (GitHubAPIError, GitHubAppAuthError) as exc:
-                    # Isolate single-PR transient API, rate-limit, or 5xx/network token-exchange
-                    # errors so remaining PRs and repositories still converge.
-                    with self._checkpoint_lock:
-                        cached_head = self._checkpoint.pr_heads.get(f"{slug}#{pr_num}", pr_head)
-                    pr_res = PrReconcileResult(
-                        repo=slug,
-                        pr_number=pr_num,
-                        head_sha=cached_head,
-                        source="poll",
-                        profile=self._client.profile.name,
-                        status="error",
-                        error=_transient_error_label(exc),
-                    )
-                pr_results.append(pr_res)
-                if pr_res.status in {"error", "head_moving"}:
-                    with self._checkpoint_lock:
-                        self._record_pr_freshness_locked(
-                            slug,
-                            pr_num,
-                            pr_res.head_sha or pr_head,
-                            pr_updated_at,
-                            "error",
-                        )
-                if pr_res.status == "halted":
-                    halted_diag = pr_res.owner_action
-                    break
-
-            with self._checkpoint_lock:
-                active_open_count = len(self._checkpoint.open_prs_by_repo.get(slug, ()))
-            if halted_diag is not None:
-                repo_status = "halted"
-            elif not_modified and not any(
-                item.status in {"published", "dispatched", "error", "head_moving"}
-                for item in pr_results
-            ):
-                repo_status = "not_modified"
-            else:
-                repo_status = "reconciled"
-            repo_results.append(
-                RepoPollResult(
-                    repo=slug,
-                    status=repo_status,
-                    not_modified=not_modified,
-                    etag=etag,
-                    open_pr_count=active_open_count,
-                    pr_results=tuple(pr_results),
-                    owner_action=halted_diag,
-                )
-            )
-            if halted_diag is not None and self._client.token_provider.is_halted:
-                break
-
-        with self._checkpoint_lock:
-            self._checkpoint.etags = self._client.export_etags()
-            self._checkpoint.save()
-
-        self.emit_worker_heartbeats()
-
-        halted = self._client.token_provider.is_halted
-        return PollSweepReport(
-            schema="code_mower.githubAppPollSweep.v1",
-            profile=self._client.profile.name,
-            observed_at=observed_at,
-            halted=halted,
-            repositories=tuple(repo_results),
-            owner_action=self._client.token_provider.owner_action,
-        )
+        return poller.poll_once(self, repos, force=force)

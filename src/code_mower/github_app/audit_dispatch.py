@@ -7,15 +7,21 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, astuple, dataclass
 from pathlib import Path
 from types import MappingProxyType
+from typing import Any
 from urllib.parse import unquote, urlsplit
-from .. import audit_publication as publication, vendor_families as vendors
+from .. import audit_publication as publication, pr_ops, vendor_families as vendors
+from . import owner_and_fix_ops, policy_parity, pr_ops_parity
 from .auth import GitHubAppAuthError, normalize_repo_slug
-from .dispatcher import _utc_iso
+from .client import GitHubAppPrOpsClient, StatusPublishResult
+from .dispatcher import ReconciliationTask, TaskDispatchError, _utc_iso
+from .models import GateVerdict, PullRequestSnapshot, _HeadMoved
+from .profiles import GATE_STATUS_CONTEXT
+from .runtime import _FATAL_AUTH_ERRORS
 
 AUDIT_STATUS_PREFIX = "code-mower/audit/"
 AUDIT_DISPATCH_SCHEMA, AUDIT_VERDICT_SCHEMA = "code_mower.githubAppAuditDispatch.v1", "code_mower.githubAppAuditVerdict.v1"
@@ -337,3 +343,361 @@ def validate_cloud_audit_publication_payload(raw_payload, *, trusted_lanes, expe
         key = AuditDispatchKey(payload.repo, payload.pr_number, payload.head_sha, payload.lane)
         _require(isinstance(ledger, IdempotentAuditDispatchLedger) and ledger.has_dispatched(key), "dispatch claim")
     return payload
+
+
+def reconcile_active_pr_ops(
+    reconciler: Any,
+    snapshot: PullRequestSnapshot,
+    pr: Mapping[str, Any],
+    *,
+    source: str,
+    delivery_id: str | None,
+    event_action: str,
+    previous_head_sha: str,
+    base_ref_changed: bool,
+    label_name: str,
+    skip_audit_dispatch: bool = False,
+    skip_fix_round_dispatch: bool = False,
+) -> tuple[tuple[str, ...], str | None] | None:
+    """Reconcile active PR ops labels, owner alerts, fix-round comments, and lane audit dispatches."""
+    if reconciler._dry_run:
+        return None
+    from .gate_evaluator import (
+        _NON_AGENT_BUILDER_LANES,
+        _builder_vendors,
+        _verified_external_bot_commit_author,
+        _verified_external_bot_pr_author,
+        extract_exact_head_audit_verdicts,
+    )
+
+    client, policy = reconciler._client, snapshot.repo_policy
+    slug, number, sha = snapshot.repo, snapshot.pr_number, snapshot.head_sha
+    head_repo = pr.get("head", {}).get("repo") if isinstance(pr.get("head"), Mapping) else None
+    if (
+        not isinstance(head_repo, Mapping)
+        or str(head_repo.get("full_name") or "").strip().lower() != slug
+        or (policy and policy.policy_error is not None)
+        or not reconciler._fetch_comments_metadata
+    ):
+        return None
+    cfg, labels = (policy.pr_ops_config if policy else None) or {}, set(snapshot.labels)
+    trusted = tuple(
+        dict.fromkeys(
+            ("github-actions[bot]", snapshot.app_bot_login, pr_ops_parity._norm_bot_login(client.status_creator_login))
+        )
+    )
+    existing = extract_exact_head_audit_verdicts(
+        snapshot,
+        trusted_audit_app_slugs=reconciler._trusted_audit_app_slugs,
+        trusted_audit_creators=reconciler._trusted_audit_creators,
+    )
+    lanes, plan, fresh = pr_ops.extract_lane_specs(cfg), None, {}
+    if "lanes" in cfg:
+        if (reviews := snapshot.reviews) is None:
+            read_reviews = getattr(client, "list_pull_reviews", None)
+            reviews = read_reviews(slug, number) if read_reviews else ()
+        signals = owner_and_fix_ops.extract_trailer_and_saas_verdicts(
+            cfg=cfg,
+            pr_number=number,
+            head_sha=sha,
+            comments=snapshot.comments,
+            reviews=reviews,
+            check_runs=snapshot.check_runs,
+        )
+        # Resolve dispatch aliases before comparing exact-HEAD and trailer evidence.
+        terminal = {k: v.upper() for k, v in existing.items() if v != "pending"}
+        for lane_id, verdict in pr_ops_parity._resolve_lane_verdicts(lanes, terminal).items():
+            if signals.get(lane_id) != "blocked":
+                signals[lane_id] = "blocked" if verdict == "BLOCKED" else "done"
+        fresh = owner_and_fix_ops.to_pr_ops_fresh_verdicts(signals)
+        existing.update({k: v.lower() for k, v in fresh.items()})
+        messages, commit_authors = (), None
+        if "builder_identity" in cfg:
+            exp_c = pr.get("commits")
+            if type(exp_c) is not int or exp_c < 1:
+                return tuple(labels), None
+            commits = client.list_pull_commits(slug, number)
+            shas = [
+                s
+                for row in commits
+                if isinstance(row, Mapping)
+                and policy_parity._FULL_SHA_RE.fullmatch(s := str(row.get("sha") or "").strip().lower())
+            ]
+            if (
+                len(commits) != exp_c
+                or len(shas) != exp_c
+                or len(set(shas)) != exp_c
+                or shas[-1] != sha.lower()
+                or any(
+                    not isinstance(row, Mapping)
+                    or not isinstance(row.get("commit"), Mapping)
+                    or not isinstance(row["commit"].get("message"), str)
+                    for row in commits
+                )
+            ):
+                return tuple(labels), None
+            messages = tuple(row["commit"]["message"] for row in commits)
+            pr_bot_ok = _verified_external_bot_pr_author(pr) is not None
+            commit_authors = tuple(
+                _verified_external_bot_commit_author(row) if pr_bot_ok else None for row in commits
+            )
+        owners = policy_parity.merge_decision_authorities(
+            policy.owner_logins if policy else (), snapshot.owner_logins
+        )
+        plan_kw = dict(
+            repo=slug,
+            pr_number=number,
+            cfg=cfg,
+            head_sha=sha,
+            head_ref=snapshot.head_ref,
+            base_ref=snapshot.base_ref,
+            pr_author=snapshot.author,
+            current_labels=snapshot.labels,
+            comments=snapshot.comments,
+            commit_messages=messages,
+            commit_authors=commit_authors,
+            decision_authorities=policy_parity.effective_decision_authorities(snapshot, owners=owners),
+            trusted_checkin_authors=trusted,
+            fresh_verdicts=fresh,
+        )
+        plan = pr_ops_parity.reconcile_cloud_gate_pr_ops(
+            profile=client.profile,
+            client=GitHubAppPrOpsClient(client),
+            allowlist=client.allowlist,
+            repo_modes=reconciler._repo_modes,
+            event_action=event_action if event_action in pr_ops_parity.SUPPORTED_PR_OPS_ACTIONS else "poll",
+            previous_head_sha=previous_head_sha,
+            base_ref_changed=base_ref_changed,
+            changed_label=label_name,
+            **plan_kw,
+        )
+        if plan.status == "skipped" and plan.has_mutations:  # Live PR drifted before application.
+            return tuple(labels), None
+        if plan.applied:
+            labels.difference_update(plan.labels_to_remove)
+            labels.update(plan.labels_to_add, plan.p2_checkin_labels_to_add)
+
+    common = dict(
+        repo=slug,
+        head_sha=sha,
+        cfg=cfg,
+        existing_comments=snapshot.comments,
+        trusted_comment_authors=trusted,
+    )
+    assigned = {user["login"] for user in pr.get("assignees") or ()}
+    surface = cfg.get("owner_surface", {})
+    owner = snapshot.owner_logins[0] if len(snapshot.owner_logins) == 1 and not surface.get("owner_login") else ""
+    attention = {
+        name.lower()
+        for name in (*pr_ops_parity._owner_surface_labels(cfg), surface.get("owner_sitting_label") or "owner-sitting")
+    }
+    for label in sorted(
+        (s for s in labels if s.lower() in attention),
+        key=lambda s: (s.lower() != label_name.lower(), s),
+    ):
+        notify = owner_and_fix_ops.plan_owner_notification(
+            number=number, label=label, owner_login=owner, current_assignees=assigned, **common
+        )
+        if notify.status == "ok":
+            for assignee in notify.assignees_to_add:
+                client.assign_issue(slug, number, assignee)
+                assigned.add(assignee)
+            if notify.comment_body:
+                client.post_managed_issue_comment(slug, number, notify.comment_body)
+    if plan is not None and plan.status != "ok":
+        if (
+            plan.status == "skipped"
+            and not plan.has_mutations
+            and not plan.lineage_status
+            and bool(getattr(policy, "steward_surface_ci_failures", False))
+        ):
+            try:
+                chk = pr_ops_parity.plan_pr_ops(
+                    event_action="poll", app_bot_login=snapshot.app_bot_login, **plan_kw
+                )
+            except (ValueError, KeyError, TypeError, pr_ops_parity.lineage_core.ContractError):
+                return tuple(labels), None
+            return (tuple(labels), chk.current_writer or "") if chk.status == "ok" else (tuple(labels), None)
+        return tuple(labels), None
+    if not skip_fix_round_dispatch:
+        for lane in lanes:
+            if fresh.get(lane.id, fresh.get(lane.dispatch_lane)) == "BLOCKED":
+                fix = owner_and_fix_ops.plan_fix_round_dispatch(
+                    pr_number=number,
+                    event_label=lane.blocked,
+                    current_labels=labels,
+                    builder_lane=plan.current_writer,
+                    **common,
+                )
+                if fix.status == "ok" and fix.comment_body:
+                    client.post_managed_issue_comment(slug, number, fix.comment_body)
+
+    if reconciler._audit_dispatcher is None or skip_audit_dispatch:
+        return tuple(labels), (plan.current_writer if plan is not None else "")
+    excluded = set(_builder_vendors(tuple(labels)))
+    if plan is not None:
+        excluded.update(plan.contributors, (plan.current_writer,))
+        required = [
+            lane.id
+            for lane in lanes
+            if not lane.manual and not any(vendors.same_vendor_family(lane.author_lane, v) for v in excluded)
+        ]
+    else:
+        required = []
+    requests = plan_lane_audit_dispatches(
+        slug,
+        number,
+        sha,
+        required,
+        existing_verdicts=existing,
+        ledger=reconciler._audit_dispatcher.ledger,
+        excluded_vendors=excluded - {"", *_NON_AGENT_BUILDER_LANES},
+        claim=False,
+        now=reconciler._clock(),
+    )
+    for req in requests:
+        client.token_provider.assert_not_halted(repo=slug)
+        task = ReconciliationTask.create(
+            repo=req.repo,
+            repo_id=snapshot.repo_id,
+            pr_number=req.pr_number,
+            head_sha=req.head_sha,
+            source=source,
+            delivery_id=delivery_id,
+            now=reconciler._clock(),
+            lane=req.lane,
+        )
+        try:
+            receipt = reconciler._audit_dispatcher.dispatch(task)
+        except (*_FATAL_AUTH_ERRORS, TaskDispatchError):
+            raise
+        except Exception as exc:
+            raise TaskDispatchError(f"audit dispatch failed for {req.lane}: {type(exc).__name__}") from exc
+        if not receipt.accepted and receipt.mode != "deduped":
+            raise TaskDispatchError(f"audit dispatch rejected for {req.lane}")
+    return tuple(labels), (plan.current_writer if plan is not None else "")
+
+
+def run_post_gate_ops(
+    reconciler: Any,
+    snapshot: PullRequestSnapshot,
+    confirmed_pr: Mapping[str, Any],
+    *,
+    verdict: GateVerdict,
+    effective_verdict: GateVerdict,
+    publish_result: StatusPublishResult,
+    repo_mode: str,
+    publish_context: str | None,
+    snapshot_policy_gen: int,
+    snapshot_started_at: float,
+    expected_lock_head: str,
+    fresh_repo_id: int | None,
+    pass_source: str,
+    pass_delivery_id: str | None,
+    pass_count: int,
+    ops_event_consumed: list[bool],
+    grad_written: Sequence[bool],
+    event_action: str,
+    previous_head_sha: str,
+    base_ref_changed: bool,
+    label_name: str,
+) -> _HeadMoved | None:
+    """Coordinate active PR ops, steward CI comments, branch updates, and opt-in auto-merge."""
+    from .gate_evaluator import _pr_size_guardrail
+
+    slug, pr_number = snapshot.repo, snapshot.pr_number
+    profile, branch_updated, steward_upd, steward_ci = reconciler._client.profile, False, "skipped", "skipped"
+    if (
+        profile.name == "active_pr_ops"
+        and profile.allows_pr_ops
+        and repo_mode == "active"
+        and reconciler._client.token_provider.config.profile.name == profile.name
+        and publish_context == GATE_STATUS_CONTEXT
+        and not reconciler._client.token_provider.is_halted_for(repo=slug)
+    ):
+        size_exceeded = "pr_size_exceeded" in verdict.reasons or (
+            (sv := _pr_size_guardrail(snapshot, slug.split("/", 1)[0] if "/" in slug else "")) is not None
+            and "pr_size_exceeded" in sv.reasons
+        )
+        graduated = "p2_round_limit_graduated" in verdict.reasons or (
+            bool(grad_written)
+            and verdict.state == "pending"
+            and verdict.reasons == ("p2_cap_followup_logging_required",)
+        )
+        use_poll = pass_count > 1 or ops_event_consumed[0]
+        ops_event_consumed[0] = True
+        ops_res = reconciler._reconcile_active_pr_ops(
+            snapshot,
+            confirmed_pr,
+            source=pass_source,
+            delivery_id=pass_delivery_id,
+            skip_audit_dispatch=size_exceeded or graduated,
+            skip_fix_round_dispatch=graduated,
+            event_action="poll" if use_poll else event_action,
+            previous_head_sha="" if use_poll else previous_head_sha,
+            base_ref_changed=False if use_poll else base_ref_changed,
+            label_name="" if use_poll else label_name,
+        )
+        res_labels, res_builder = ops_res if isinstance(ops_res, tuple) and len(ops_res) == 2 else (snapshot.labels, "")
+        steward_ci = reconciler._reconcile_pr_steward_ci_comments(
+            snapshot,
+            confirmed_pr,
+            repo_mode=repo_mode,
+            publish_context=publish_context,
+            snapshot_policy_gen=snapshot_policy_gen,
+            resolved_labels=res_labels,
+            resolved_builder=res_builder,
+            snapshot_started_at=snapshot_started_at,
+        )
+        steward_upd, steward_head = reconciler._reconcile_pr_steward_branch_update(
+            snapshot,
+            confirmed_pr,
+            repo_mode=repo_mode,
+            publish_context=publish_context,
+            snapshot_policy_gen=snapshot_policy_gen,
+        )
+        if steward_upd == "drifted" and (
+            effective_verdict.state == "success" or (steward_head and steward_head != snapshot.head_sha)
+        ):
+            return _HeadMoved(
+                head_sha=steward_head or expected_lock_head,
+                repo_id=fresh_repo_id,
+                reason="pr_metadata_drifted",
+            )
+        branch_updated = steward_upd in {"updated", "ambiguous", "drifted"}
+    auto_merged = (
+        False
+        if branch_updated
+        else reconciler._maybe_auto_merge_pr(
+            snapshot,
+            confirmed_pr,
+            effective_verdict=effective_verdict,
+            publish_result=publish_result,
+            repo_mode=repo_mode,
+            publish_context=publish_context,
+            snapshot_policy_gen=snapshot_policy_gen,
+        )
+    )
+    if auto_merged:
+        reconciler._forget_open_pr(slug, pr_number)
+    else:
+        freshness_state = (
+            f"{publish_context}:steward_metadata_drifted"
+            if steward_upd == "drifted"
+            else f"{publish_context}:branch_update_pending"
+            if branch_updated
+            else f"{publish_context}:steward_branch_update_retry"
+            if steward_upd == "retry"
+            else f"{publish_context}:steward_ci_comment_retry"
+            if steward_ci == "retry"
+            else f"{publish_context}:{effective_verdict.state}"
+        )
+        if not reconciler._record_pr_freshness_for_policy(
+            slug, pr_number, snapshot.head_sha, snapshot.updated_at, freshness_state, snapshot_policy_gen
+        ):
+            return _HeadMoved(
+                head_sha=expected_lock_head,
+                repo_id=fresh_repo_id,
+                reason="pr_metadata_drifted",
+            )
+    return None

@@ -2124,7 +2124,7 @@ class ReconciliationCoreTests(ReconciliationTestCase):
             "_transient_error_label",
         ):
             self.assertIs(getattr(reconciler, rt_name), getattr(runtime, rt_name), rt_name)
-        from code_mower.github_app import snapshot_builder, steward
+        from code_mower.github_app import audit_dispatch, gate_decisions, poller, snapshot_builder, steward
 
         for snap_name in (
             "_MAX_PUBLICATION_RUNS_PER_PR",
@@ -2148,7 +2148,30 @@ class ReconciliationCoreTests(ReconciliationTestCase):
             "maybe_auto_merge_pr",
         ):
             self.assertTrue(callable(getattr(steward, steward_fn)), steward_fn)
+        for poller_name in (
+            "ESTIMATED_REQUESTS_PER_PR",
+            "DEFAULT_INSTALLATION_HOURLY_LIMIT",
+            "POLL_QUOTA_BUDGET_RATIO",
+            "POLL_WEBHOOK_RESERVE_RATIO",
+            "DEFAULT_WORKER_HEARTBEAT_INTERVAL_SECONDS",
+            "MAX_WORKER_HEARTBEAT_THROTTLE_ENTRIES",
+            "MAX_ADAPTIVE_POLL_INTERVAL_SECONDS",
+            "_public_worker_id",
+        ):
+            self.assertIs(getattr(reconciler, poller_name), getattr(poller, poller_name), poller_name)
+        for poller_fn in (
+            "recommended_poll_interval_seconds",
+            "compute_sweep_pr_budget",
+            "has_housekeeping_lookup_headroom",
+            "poll_once",
+            "emit_worker_heartbeats",
+            "_active_installation_ids",
+        ):
+            self.assertTrue(callable(getattr(poller, poller_fn)), poller_fn)
+        for dispatch_fn in ("reconcile_active_pr_ops", "run_post_gate_ops"):
+            self.assertTrue(callable(getattr(audit_dispatch, dispatch_fn)), dispatch_fn)
         self.assertFalse(hasattr(steward, "_reconciler_mod"))
+        self.assertFalse(hasattr(gate_decisions, "_reconciler_mod"))
 
         import ast
         import os
@@ -2156,7 +2179,7 @@ class ReconciliationCoreTests(ReconciliationTestCase):
         import sys
 
         gh_app_dir = Path(__file__).resolve().parents[1] / "src" / "code_mower" / "github_app"
-        for mod_file in ("snapshot_builder.py", "steward.py"):
+        for mod_file in ("snapshot_builder.py", "steward.py", "poller.py", "audit_dispatch.py", "gate_decisions.py"):
             tree = ast.parse((gh_app_dir / mod_file).read_text(encoding="utf-8"))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
@@ -2178,7 +2201,8 @@ class ReconciliationCoreTests(ReconciliationTestCase):
                 "pkg.__path__ = [str(root)]; "
                 "import code_mower; "
                 "sys.modules['code_mower.github_app'] = pkg; "
-                "import code_mower.github_app.snapshot_builder, code_mower.github_app.steward; "
+                "import code_mower.github_app.audit_dispatch, code_mower.github_app.gate_decisions, "
+                "code_mower.github_app.poller, code_mower.github_app.snapshot_builder, code_mower.github_app.steward; "
                 "assert 'code_mower.github_app.reconciler' not in sys.modules"
             ),
             str(gh_app_dir),
