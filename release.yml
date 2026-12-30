@@ -35,7 +35,7 @@ required_modules:
   - agent_setup.py
   - agent_sync_rules.py
   - audit_findings.py
-  - runners.py
+  - fleet_exec.py
   - worker.py
   - app_create.py
   - worker_service.py
