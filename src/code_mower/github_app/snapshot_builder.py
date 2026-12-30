@@ -660,7 +660,8 @@ def build_snapshot(reconciler: Any, slug: str, pr_payload: Mapping[str, Any]) ->
     ]
     ci_st: dict[str, str] = {}
     for st in commit_statuses:
-        if (sctx := str(st.get("context") or "").strip()) and sctx not in ci_st and not _is_internal_code_mower_check(sctx, is_check_run=False):
+        sctx = str(st.get("context") or "").strip()
+        if not _is_internal_code_mower_check(sctx, is_check_run=False) and sctx not in ci_st:
             ci_st[sctx] = str(st.get("state") or "").lower()
     ci_required = True if repo_policy is None else repo_policy.ci_required
     head_ci_ok = (

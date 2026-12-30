@@ -132,8 +132,9 @@ class CiRequiredPolicyTests(unittest.TestCase):
         kw = dict(pr_number=42, base_branch="main", is_internal_check=gate_evaluator._is_internal_code_mower_check, housekeeping_re=gate_evaluator._INTERNAL_HOUSEKEEPING_CHECK_RE, passing_conclusions=gate_evaluator.PASSING_CHECK_CONCLUSIONS, verify_hk=None, touched_paths=None)
         self.assertFalse(policy_parity._check_historical_ci_passed(_FakeClient([]), "acme/notes", SHA_1, check_runs=[], ci_required=True, **kw))
         self.assertTrue(policy_parity._check_historical_ci_passed(_FakeClient([]), "acme/notes", SHA_1, check_runs=[], ci_required=False, **kw))
-        self.assertFalse(policy_parity._check_historical_ci_passed(_FakeClient([]), "acme/notes", SHA_1, check_runs=[{"name": "ci", "head_sha": SHA_1, "status": "completed", "conclusion": "failure"}], ci_required=False, **kw))
+        self.assertFalse(policy_parity._check_historical_ci_passed(_FakeClient([]), "acme/notes", SHA_1.upper(), check_runs=[{"name": "ci", "head_sha": SHA_1, "status": "completed", "conclusion": "failure"}], ci_required=False, **kw))
         self.assertFalse(policy_parity._check_historical_ci_passed(_FakeClient([{"context": "ci", "state": "failure"}]), "acme/notes", SHA_1, check_runs=[], ci_required=False, **kw))
+        self.assertFalse(policy_parity._check_historical_ci_passed(_FakeClient([{"context": "", "state": "failure"}]), "acme/notes", SHA_1, check_runs=[], ci_required=False, **kw))
 
 
 class InitMissingCiTests(unittest.TestCase):

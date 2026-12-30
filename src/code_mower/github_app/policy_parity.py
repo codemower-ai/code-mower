@@ -445,22 +445,31 @@ def classify_housekeeping_workflow(wf: Mapping[str, Any] | None, *, slug: str, r
     src_ok = isinstance(eff_prs, list) and bool(eff_prs) and all(isinstance(e, Mapping) and isinstance(b := e.get("base"), Mapping) and isinstance(br := b.get("repo"), Mapping) and str(b.get("ref") or "").strip() == default_branch and br.get("id") == repo_id for e in eff_prs) and any(e.get("number") == pr_number and (empty_prt_ok or (isinstance(e.get("head"), Mapping) and str(e["head"].get("sha") or "").strip().lower() == target_sha)) for e in eff_prs)
     return (wfp if (wfs is not None and run_suite_id == wfs and wf_sha == target_sha and default_branch and base_branch == default_branch and ev_ok and src_ok) else None), suite_match, False
 def _check_historical_ci_passed(client: Any, slug: str, sha: str, *, pr_number: int, base_branch: str, is_internal_check: Callable[..., bool], housekeeping_re: re.Pattern[str], passing_conclusions: frozenset[str], verify_hk: Callable[[Mapping[str, Any], str, frozenset[str] | None], tuple[str | None, bool, bool]] | None, touched_paths: frozenset[str] | None, check_runs: Sequence[Mapping[str, Any]] | None = None, ci_required: bool = True) -> bool:
+    target_sha = str(sha or "").strip().lower()
     runs = check_runs if check_runs is not None else _safe_api(client.list_check_runs, slug, sha)
-    if runs is None or (statuses := _safe_api(client.list_commit_statuses, slug, sha)) is None:
+    if not target_sha or runs is None or (statuses := _safe_api(client.list_commit_statuses, slug, sha)) is None:
         return False
     passing, seen_ctx = False, set()
     for run in runs:
+        if not isinstance(run, Mapping):
+            return False
         name, app_slug = str(run.get("name") or "").strip(), (str(run["app"].get("slug") or "") if isinstance(run.get("app"), Mapping) else None)
-        if not ((rsha := str(run.get("head_sha") or "").strip().lower()) and rsha != sha):
+        if not ((rsha := str(run.get("head_sha") or "").strip().lower()) and rsha != target_sha):
             is_ga = str(app_slug or "").strip().lower() == "github-actions"
             is_ga_hk = is_ga and housekeeping_re.fullmatch(name.lower()) is not None
-            wf_path, is_hk_pass, is_non_hk = verify_hk(run, sha, touched_paths) if (verify_hk and (is_ga_hk or (is_ga and run.get("details_url")))) else (None, False, False)
+            wf_path, is_hk_pass, is_non_hk = verify_hk(run, target_sha, touched_paths) if (verify_hk and (is_ga_hk or (is_ga and run.get("details_url")))) else (None, False, False)
             if not is_internal_check(name, app_slug=app_slug, is_check_run=True, verified_workflow_path=wf_path):
                 if str(run.get("status") or "").lower() != "completed" or (conc := str(run.get("conclusion") or "").lower()) not in passing_conclusions:
                     return False
                 passing = passing or (conc == "success" and (is_non_hk if (is_ga and verify_hk) else _prs_match(run.get("pull_requests"), pr_number, base_branch, require_present=True)) and _prs_match(run.get("pull_requests"), pr_number, base_branch) and not (is_hk_pass or (is_ga_hk and not is_non_hk)))
     for st in statuses:
-        if (ctx := str(st.get("context") or "").strip()) and ctx not in seen_ctx and not is_internal_check(ctx, is_check_run=False) and (seen_ctx.add(ctx) or str(st.get("state") or "").lower()) != "success":
+        if not isinstance(st, Mapping):
+            return False
+        ctx = str(st.get("context") or "").strip()
+        if is_internal_check(ctx, is_check_run=False) or ctx in seen_ctx:
+            continue
+        seen_ctx.add(ctx)
+        if str(st.get("state") or "").lower() != "success":
             return False
     return passing or not ci_required
 def _check_run_after_base_change(run: Mapping[str, Any], latest_base_change_at: str) -> bool:
@@ -556,8 +565,11 @@ def _timeline_head_shas(timeline: Sequence[Mapping[str, Any]], *, head_sha: str,
 def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: int, head_sha: str, base_branch: str, repo_private: bool | None, labels: Sequence[str], check_runs: Sequence[Mapping[str, Any]], timeline: Sequence[Mapping[str, Any]], repo_policy: RepoPolicy | None, is_trusted_check_run: Callable[[Mapping[str, Any]], bool], is_internal_check: Callable[..., bool], housekeeping_re: re.Pattern[str], passing_conclusions: frozenset[str], norm_builder: Callable[[str], str], norm_product: Callable[[str], str], recognized_builders: frozenset[str], verify_hk: Callable[[Mapping[str, Any], str, frozenset[str] | None], tuple[str | None, bool, bool]] | None = None, base_touched_paths: frozenset[str] | None = None, diff_provider: Callable[[str, str, str], tuple[tuple[str, ...], tuple[tuple[str, str], ...]] | None] | None = None, latest_base_change_at: str = "", current_ci_passed: bool | None = None, collect_below_limit: bool = False) -> tuple[dict[tuple[str, str], tuple[tuple[str, ...], tuple[tuple[str, str], ...]]], dict[str, bool], tuple[Mapping[str, Any], ...]]:
     if repo_policy is None or repo_policy.p2_round_limit is None or repo_policy.p2_round_limit > 48 or (repo_private is not False and diff_provider is None) or current_ci_passed is False: return {}, {}, ()  # noqa: E701
     if current_ci_passed is None:
-        head_ci = [r for r in check_runs if isinstance(r, Mapping) and not ((rs := str(r.get("head_sha") or "").strip().lower()) and rs != head_sha.lower()) and not is_internal_check(str(r.get("name") or "").strip(), app_slug=(str(r["app"].get("slug") or "") if isinstance(r.get("app"), Mapping) else None), is_check_run=True)]
-        if not ((not repo_policy.ci_required or any(str(r.get("status") or "").lower() == "completed" and str(r.get("conclusion") or "").lower() == "success" for r in head_ci)) and all(str(r.get("status") or "").lower() == "completed" and str(r.get("conclusion") or "").lower() in passing_conclusions for r in head_ci)): return {}, {}, ()  # noqa: E701
+        if not repo_policy.ci_required:
+            if not _check_historical_ci_passed(client, slug, head_sha, pr_number=pr_number, base_branch=base_branch, is_internal_check=is_internal_check, housekeeping_re=housekeeping_re, passing_conclusions=passing_conclusions, verify_hk=verify_hk, touched_paths=base_touched_paths, check_runs=check_runs, ci_required=False): return {}, {}, ()  # noqa: E701
+        else:
+            head_ci = [r for r in check_runs if isinstance(r, Mapping) and not ((rs := str(r.get("head_sha") or "").strip().lower()) and rs != head_sha.lower()) and not is_internal_check(str(r.get("name") or "").strip(), app_slug=(str(r["app"].get("slug") or "") if isinstance(r.get("app"), Mapping) else None), is_check_run=True)]
+            if not (any(str(r.get("status") or "").lower() == "completed" and str(r.get("conclusion") or "").lower() == "success" for r in head_ci) and all(str(r.get("status") or "").lower() == "completed" and str(r.get("conclusion") or "").lower() in passing_conclusions for r in head_ci)): return {}, {}, ()  # noqa: E701
     target, blocked_lanes, has_p2_head, head_order_items, order_items, hist_runs = head_sha.lower(), set(), False, [], [], []
     for (_s, lane), ((_st, rid, idx), run) in _latest_trusted_check_runs(check_runs, target_sha=target, is_trusted_check_run=is_trusted_check_run, norm_lane=norm_product, expected_pr_number=pr_number).items():
         if not _check_run_after_base_change(run, latest_base_change_at): continue  # noqa: E701

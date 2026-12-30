@@ -488,7 +488,7 @@ _UNSET_P2_ROUND_LIMIT: Any = object()
 
 
 def render_policy_yml(preset: str = policy_profiles.DEFAULT_POLICY_PROFILE, *, severities: Sequence[str] | None = None, docs_only_severities: Sequence[str] | None = None, p2_round_limit: int | None = _UNSET_P2_ROUND_LIMIT, lanes: Sequence[str] = DEFAULT_POLICY_LANES, gate_publisher: str = DEFAULT_POLICY_GATE_PUBLISHER, protected_paths: Sequence[str] = (), max_diff_bytes: int = audit_limits.DEFAULT_MAX_DIFF_BYTES, max_pr_lines: int = DEFAULT_MAX_PR_LINES, max_budget_usd: str = "", effort: str | None = None, ci_required: bool = True) -> str:
-    """Render a validated `.code-mower/policy.yml` in at most 18 lines."""
+    """Render a compact, validated `.code-mower/policy.yml` (<=18 lines with default options)."""
     blocking: dict[str, Any] = {
         **({"p2_round_limit": p2_round_limit} if p2_round_limit is not _UNSET_P2_ROUND_LIMIT else {}),
         **({"severities": list(severities)} if severities is not None else {}),
