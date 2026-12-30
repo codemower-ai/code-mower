@@ -9,8 +9,14 @@ import sys
 import tempfile
 import unittest
 
+<<<<<<< HEAD
 from code_mower import package
 from lineage_producer_fixtures import ACCEPTED_BASELINE
+=======
+from lineage_producer_fixtures import ACCEPTED_BASELINE, AUTHORITY, TRANSPORT, comments, episode, target
+from lineage_consumer_fixtures import policy, policy_text
+from code_mower.audit_labeler_lib import lineage_identity
+>>>>>>> 892a8576 (Purge legacy migration.py, package*.py, and package manifest)
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "e818a3b639dfe903bdc16aff3674af98a5a08233"
@@ -133,9 +139,6 @@ class ArtifactTests(unittest.TestCase):
             tree = ast.parse((ROOT/path).read_text())
             if path != 'src/code_mower/lane_handoff.py':
                 self.assertIsInstance(tree.body[-1], ast.If)
-
-        expected = package.committed_package_manifest_text(package.generate_committed_package_manifest(ROOT))
-        self.assertEqual(expected, (ROOT/"code-mower-package-manifest.json").read_text())
 
     def test_installed_candidate_supervisor_and_public_readback_business(self):
         program = f'''

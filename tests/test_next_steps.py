@@ -12,7 +12,7 @@ from unittest import mock
 
 import yaml
 
-from code_mower import cli, doctor, next_steps, package
+from code_mower import cli, doctor, next_steps, provider_templates as package
 from code_mower.provider_registry import REFERENCE_PROVIDERS
 
 
@@ -54,8 +54,8 @@ class NextStepsTests(unittest.TestCase):
     def test_advanced_default_keeps_maintenance_without_inventing_calibration_commands(self) -> None:
         plan = next_steps.build_next_steps(self.templates, advanced=True)
         steps = {step["id"]: step for step in plan["steps"]}
-        self.assertIn("wrapper-rehearsal", steps)
         self.assertIn("package-install-rehearsal", steps)
+        self.assertNotIn("wrapper-rehearsal", steps)
         self.assertIn("cloud-upload-dry-run", steps)
         self.assertNotIn("calibration-run", steps)
         self.assertNotIn("--runs", steps["value-report"]["command"])
@@ -87,7 +87,7 @@ class NextStepsTests(unittest.TestCase):
             plan = json.loads(output.getvalue())
             self.assertEqual(plan["advanced"], advanced)
             text = next_steps.render_next_steps_text(plan)
-            self.assertEqual("migration wrapper-rehearsal" in text, advanced)
+            self.assertEqual("release_readiness package-install-rehearsal" in text, advanced)
             self.assertIn("needs-codex-audit", text)
             self.assertIn("needs-claude-audit", text)
 

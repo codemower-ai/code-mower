@@ -145,13 +145,8 @@ class SlackContractTests(unittest.TestCase):
             validate('error', dict(schema='code_mower.slack_error.v1',code='PRIVATE_CANARY',scope='private'))
 
     def test_no_participant_authority_or_provider_imports(self):
-        from code_mower.package_manifest import PACKAGE_FILES
         from code_mower.participants import DEFAULT_PARTICIPANTS, PARTICIPANTS
         from code_mower.provider_registry import REFERENCE_PROVIDERS
-        targets = {target for _, target, _ in PACKAGE_FILES}
-        for target in ('src/code_mower/slack_contract.py',
-                       'src/code_mower/slack_contract.schema.json', 'docs/slack-contract.md'):
-            self.assertIn(target, targets)
         self.assertEqual(DEFAULT_PARTICIPANTS, ('claude', 'codex'))
         self.assertNotIn('slack', PARTICIPANTS)
         self.assertNotIn('slack', REFERENCE_PROVIDERS)

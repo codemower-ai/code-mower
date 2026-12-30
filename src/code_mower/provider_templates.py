@@ -1,21 +1,15 @@
-"""Package materializer path and config loading helpers."""
+"""Provider template catalog and starter configuration path helpers."""
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 from typing import Any, Mapping
 
-if __package__ in {None, ""}:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
-if __package__ in {None, "", "tools"}:
-    from tools.code_mower_config import ConfigError, load_config
-else:  # pragma: no cover - exercised after package extraction.
-    from .config import ConfigError, load_config
+from .config import ConfigError, load_config
 
 
 DEFAULT_PROVIDER_TEMPLATES = "code-mower.provider-templates.yml"
+PACKAGED_STARTER_CONFIG_NAME = "code-mower.example.yml"
 
 
 def _as_mapping(value: Any, name: str) -> Mapping[str, Any]:
@@ -32,7 +26,9 @@ def load_provider_templates(path: Path) -> Mapping[str, Any]:
     profiles = _as_mapping(templates.get("profiles"), "profiles")
     for profile_id, profile in profiles.items():
         if not isinstance(profile, Mapping):
-            raise ConfigError(f"provider template profile {profile_id!r} must be a mapping")
+            raise ConfigError(
+                f"provider template profile {profile_id!r} must be a mapping"
+            )
     return templates
 
 
@@ -51,3 +47,19 @@ def resolve_provider_templates_path(path_text: str) -> Path:
         if candidate.exists():
             return candidate
     return candidates[0]
+
+
+def packaged_starter_config_path() -> Path:
+    """Return the maintained packaged starter configuration."""
+    module_dir = Path(__file__).resolve().parent
+    candidates = (
+        module_dir / "templates" / PACKAGED_STARTER_CONFIG_NAME,
+        module_dir.parents[1] / PACKAGED_STARTER_CONFIG_NAME,
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    raise ConfigError(
+        "packaged starter configuration is missing from this installation; "
+        "reinstall code-mower or pass an explicit config path"
+    )

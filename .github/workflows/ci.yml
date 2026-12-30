@@ -213,7 +213,7 @@ jobs:
 
       - name: Release readiness
         if: matrix.python-version == '3.12'
-        run: python -m code_mower.migration release-readiness --json
+        run: python -m code_mower.release_readiness --json
 
       - name: Verify the base install without optional dependencies
         if: matrix.python-version == '3.12' && needs.classify.outputs.docs_only != 'true' && needs.classify.outputs.run_release_rehearsal != 'false'
@@ -238,7 +238,7 @@ jobs:
       - name: Package-install first-user rehearsal
         if: matrix.python-version == '3.12' && needs.classify.outputs.docs_only != 'true' && needs.classify.outputs.run_release_rehearsal != 'false'
         run: >-
-          python -m code_mower.migration package-install-rehearsal
+          python -m code_mower.release_readiness package-install-rehearsal
           --package-spec "$GITHUB_WORKSPACE"
           --work-dir "$RUNNER_TEMP/code-mower-package-install"
           --python "$(command -v python)"

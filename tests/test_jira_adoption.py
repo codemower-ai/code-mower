@@ -109,7 +109,7 @@ class JiraInitTests(unittest.TestCase):
 
 class JiraDoctorAdoptionTests(unittest.TestCase):
     def test_plain_doctor_does_not_probe_configured_jira(self) -> None:
-        from code_mower import package_rendering
+        from tests import legacy_config_fixtures as package_rendering
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             config_path = Path(tmp_dir) / "code-mower.yml"

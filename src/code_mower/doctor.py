@@ -13,18 +13,13 @@ from typing import Any, Mapping, Sequence
 if __package__ in {None, ""}:
     module_dir = Path(__file__).resolve().parent
     sys.path.insert(0, str(module_dir.parent))
-    if module_dir.name == "code_mower":  # pragma: no cover - extracted direct CLI.
-        from code_mower import config as code_mower_config
-        from code_mower import doctor_checks as _doctor_checks
-        from code_mower import package as code_mower_package
-    else:
-        from tools import code_mower_config, code_mower_package, doctor_checks as _doctor_checks
-elif __package__ == "tools":
-    from tools import code_mower_config, code_mower_package, doctor_checks as _doctor_checks
-else:  # pragma: no cover - exercised after package extraction.
+    from code_mower import config as code_mower_config
+    from code_mower import doctor_checks as _doctor_checks
+    from code_mower import provider_templates as code_mower_provider_templates
+else:
     from . import config as code_mower_config
     from . import doctor_checks as _doctor_checks
-    from . import package as code_mower_package
+    from . import provider_templates as code_mower_provider_templates
 
 
 ACTIONS_COST_SAMPLE_DEFAULT = _doctor_checks.ACTIONS_COST_SAMPLE_DEFAULT
@@ -314,7 +309,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--config", dest="config_flag", default=None, metavar="PATH")
     parser.add_argument(
         "--provider-templates",
-        default=code_mower_package.DEFAULT_PROVIDER_TEMPLATES,
+        default=code_mower_provider_templates.DEFAULT_PROVIDER_TEMPLATES,
     )
     parser.add_argument("--profile", default=None)
     parser.add_argument("--easy", action="store_true", help=argparse.SUPPRESS)
@@ -639,7 +634,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 shareable=not include_local_paths,
             )
         config_path = (
-            code_mower_package.packaged_starter_config_path()
+            code_mower_provider_templates.packaged_starter_config_path()
             if args.packaged_starter
             else resolve_doctor_config_path(args.config, easy=args.easy)
         )
@@ -674,7 +669,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         repo_slug = detect_repo_slug(Path.cwd())
                     repo_source = "git_remote" if repo_slug else ""
         provider_templates_path = (
-            code_mower_package.resolve_provider_templates_path(args.provider_templates)
+            code_mower_provider_templates.resolve_provider_templates_path(args.provider_templates)
             if args.packaged_starter and not provider_templates_explicit
             else resolve_doctor_provider_templates_path(args.provider_templates)
         )

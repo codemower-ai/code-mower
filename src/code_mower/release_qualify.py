@@ -30,7 +30,7 @@ if __package__ in {None, ""}:
         _package_spec_uses_package_index,
         run_package_install_rehearsal,
     )
-    from code_mower.package import DEFAULT_PROVIDER_TEMPLATES
+    from code_mower.provider_templates import DEFAULT_PROVIDER_TEMPLATES
 else:
     from . import board as code_mower_board
     from . import config as code_mower_config
@@ -44,7 +44,7 @@ else:
         _package_spec_uses_package_index,
         run_package_install_rehearsal,
     )
-    from .package import DEFAULT_PROVIDER_TEMPLATES
+    from .provider_templates import DEFAULT_PROVIDER_TEMPLATES
 
 SAFE_IDENTIFIER_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 VERSION_PATTERN = re.compile(r"^\d+\.\d+\.\d+(?:[ab]\d+|rc\d+)?$")
@@ -652,7 +652,7 @@ def _run_doctor_check(config_path: Path, repo_slug: str, config_source: str) -> 
     """Run doctor check and return step result."""
     start = time.time()
     try:
-        from code_mower.package import resolve_provider_templates_path
+        from code_mower.provider_templates import resolve_provider_templates_path
         provider_templates_path = resolve_provider_templates_path(DEFAULT_PROVIDER_TEMPLATES)
         if config_path.parts[-2:] == (".code-mower", "policy.yml"):
             report = doctor_checks.run_policy_v2_doctor(

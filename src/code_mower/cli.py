@@ -157,18 +157,18 @@ def _load_lazy_attr(name: str) -> Any:
         case "code_mower_mcp_server":
             from . import mcp_server
             return mcp_server
-        case "code_mower_migration":
-            from . import migration
-            return migration
+        case "code_mower_release_readiness":
+            from . import release_readiness
+            return release_readiness
         case "muse_cli_audit_pr":
             from . import muse_cli_audit_pr
             return muse_cli_audit_pr
         case "code_mower_next_steps":
             from . import next_steps
             return next_steps
-        case "code_mower_package":
-            from . import package
-            return package
+        case "code_mower_provider_templates":
+            from . import provider_templates
+            return provider_templates
         case "code_mower_policy_profiles":
             from . import policy_profiles
             return policy_profiles
@@ -254,7 +254,7 @@ def _has_option(argv: list[str], option: str) -> bool:
 
 
 def _resolve_provider_templates_path(path_text: str) -> Path:
-    return _resolve_attr("code_mower_package").resolve_provider_templates_path(path_text)
+    return _resolve_attr("code_mower_provider_templates").resolve_provider_templates_path(path_text)
 
 
 def _config_main(argv: list[str]) -> int:
@@ -311,15 +311,15 @@ def _providers_main(argv: list[str]) -> int:
     )
     args = parser.parse_args(argv)
 
-    code_mower_package = _resolve_attr("code_mower_package")
+    provider_templates = _resolve_attr("code_mower_provider_templates")
     code_mower_config = _resolve_attr("code_mower_config")
     try:
         provider_templates_path = (
-            _resolve_provider_templates_path(code_mower_package.DEFAULT_PROVIDER_TEMPLATES)
+            _resolve_provider_templates_path(provider_templates.DEFAULT_PROVIDER_TEMPLATES)
             if args.provider_templates is None
             else Path(args.provider_templates)
         )
-        templates = code_mower_package.load_provider_templates(
+        templates = provider_templates.load_provider_templates(
             provider_templates_path
         )
     except code_mower_config.ConfigError as exc:
@@ -716,8 +716,13 @@ def _init_main(argv: list[str]) -> int:
     return _resolve_attr("code_mower_init").main(argv)
 
 
-def _package_main(argv: list[str]) -> int:
-    return _resolve_attr("code_mower_package").main(argv)
+def _package_main(_argv: list[str]) -> int:
+    print(
+        "error: 'code-mower package' was removed in v4.1; use standard Python packaging "
+        "(python -m build) and zero-workflow .code-mower/policy.yml.",
+        file=sys.stderr,
+    )
+    return 1
 
 
 def _policy_main(argv: list[str]) -> int:
@@ -851,7 +856,7 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "lanes": _make_lazy_handler("code_mower_lane_status"),
     "local-llm": _local_llm_main,
     "mcp": _make_lazy_handler("code_mower_mcp_server"),
-    "migration": _make_lazy_handler("code_mower_migration"),
+    "migration": _make_lazy_handler("code_mower_release_readiness"),
     "merge-plan": _make_lazy_handler("code_mower_merge"),
     "muse-cli": _make_lazy_handler("muse_cli_audit_pr"),
     "next-steps": _make_lazy_handler("code_mower_next_steps"),

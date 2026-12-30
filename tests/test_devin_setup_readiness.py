@@ -47,7 +47,7 @@ from code_mower.doctor_checks.provider_local_cli_commands import (
 from code_mower.doctor_checks.providers import check_lane_runtime
 from code_mower.local_cli_commands import candidate_local_cli_commands
 from code_mower.next_steps import build_next_steps
-from code_mower.package import load_provider_templates
+from code_mower.provider_templates import load_provider_templates
 from code_mower.participants import (
     DEFAULT_PARTICIPANTS,
     TRANSPORT_PARTICIPANT_ALIASES,

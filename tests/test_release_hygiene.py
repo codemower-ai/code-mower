@@ -26,8 +26,6 @@ from code_mower import __version__
 from code_mower import bootstrap as code_mower_bootstrap
 from code_mower import doctor_checks
 from code_mower import git_identity as code_mower_git_identity
-from code_mower import migration as code_mower_migration
-from code_mower import package as code_mower_package
 from code_mower import release_readiness
 from code_mower import config as code_mower_config
 from code_mower import versioning as code_mower_versioning
@@ -513,14 +511,9 @@ class ReleaseHygieneTests(_ReleaseHygieneBase):
         self.assertIn("--allow-package-index", doc)
 
     def test_packaged_graph_docs_link_target_is_packaged(self) -> None:
-        packaged = {target for _source, target, _kind in code_mower_package.PACKAGE_FILES}
-
-        self.assertIn("docs/context-graph-lifecycle.md", packaged)
         self.assertTrue((ROOT / "docs" / "context-graph-lifecycle.md").is_file())
         for doc in ("docs/graphify-evaluation.md", "docs/context-provider-contract.md"):
-            text = (ROOT / doc).read_text(encoding="utf-8")
-            if "context-graph-lifecycle.md" in text:
-                self.assertIn(doc, packaged)
+            self.assertTrue((ROOT / doc).is_file(), doc)
 
     def test_runbook_fetches_the_release_tag_into_the_release_checkout(self) -> None:
         doc = (ROOT / "docs" / "pypi-release.md").read_text(encoding="utf-8")
@@ -611,7 +604,7 @@ class ReleaseHygieneTests(_ReleaseHygieneBase):
         runbook = self._runbook_section()
         stream = StringIO()
         with redirect_stdout(stream), self.assertRaises(SystemExit):
-            code_mower_migration.main(["package-install-rehearsal", "--help"])
+            release_readiness.main(["package-install-rehearsal", "--help"])
         help_text = stream.getvalue()
 
         flags = {
@@ -1301,7 +1294,6 @@ class ReleaseHygieneTests(_ReleaseHygieneBase):
             ROOT / "docs" / "pypi-release.md",
             ROOT / "scripts" / "actionlint_generated_workflows.py",
             ROOT / "scripts" / "smoke_easy_mode.py",
-            ROOT / "src" / "code_mower" / "package_static.py",
         ]
 
         for path in docs_and_scripts:

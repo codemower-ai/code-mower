@@ -19,7 +19,6 @@ from unittest.mock import Mock, patch
 from urllib import error as url_error, parse as url_parse
 
 from code_mower import cli, doctor, doctor_fleet, fleet_gh_api, fleet_health_checks, fleet_legacy_scan, fleet_repo_checks, fleet_thin_upgrade, worker, worker_service
-from code_mower.package_manifest import PACKAGE_FILES
 from code_mower.doctor_checks.models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_WARN
 
 SHA_LATEST, SHA_OLD, SHA_MERGE = "a" * 40, "b" * 40, "c" * 40
@@ -962,7 +961,6 @@ class DoctorFleetTests(unittest.TestCase):
             "_check_cloud_gate_app_permissions", "_probe_cloud_gate_health", "_check_cloud_gate", "_check_worker_fleet",
         ):
             self.assertIs(getattr(doctor_fleet, name), getattr(fleet_health_checks, name), name)
-        self.assertIn("src/code_mower/fleet_health_checks.py", {t for _, t, _ in PACKAGE_FILES})
         self.assertTrue(fleet_health_checks._perm_satisfies({"issues": "write"}, "issues", "read"))
         self.assertEqual(fleet_health_checks._norm_perms({"Issues": "Write", "bad": 1}), {"issues": "write"})
         checks = fleet_health_checks._check_cloud_gate(None, timeout=5.0, offline=False, http_probe=lambda _u, _t: (200, "{}", None))
@@ -974,7 +972,6 @@ class DoctorFleetTests(unittest.TestCase):
             "_SHA40_RE", "_safe_ref", "_verify_regular_git_path", "main_fleet",
         ):
             self.assertIs(getattr(doctor_fleet, name), getattr(fleet_thin_upgrade, name), name)
-        self.assertIn("src/code_mower/fleet_thin_upgrade.py", {t for _, t, _ in PACKAGE_FILES})
         self.assertTrue(fleet_thin_upgrade._safe_ref("antigravity/v4-zero-legacy"))
         self.assertFalse(fleet_thin_upgrade._safe_ref("../bad"))
 
@@ -988,7 +985,6 @@ class DoctorFleetTests(unittest.TestCase):
             "_header_get_ci", "_is_retryable_gh_api_failure", "_parse_retry_after_value", "_split_gh_include_output",
         ):
             self.assertIs(getattr(doctor_fleet, name), getattr(fleet_gh_api, name), name)
-        self.assertIn("src/code_mower/fleet_gh_api.py", {t for _, t, _ in PACKAGE_FILES})
         self.assertEqual(fleet_gh_api._split_gh_include_output("HTTP/2.0 200 OK\r\nX-Test: ok\r\n\r\n{}")[0], 200)
         self.assertEqual(fleet_gh_api._header_get_ci({"Retry-After": "3"}, "retry-after"), "3")
         self.assertTrue(fleet_gh_api._is_retryable_gh_api_failure(503, "", ""))
@@ -999,7 +995,6 @@ class DoctorFleetTests(unittest.TestCase):
             "_workflow_has_cm_invocation",
         ):
             self.assertIs(getattr(doctor_fleet, name), getattr(fleet_legacy_scan, name), name)
-        self.assertIn("src/code_mower/fleet_legacy_scan.py", {t for _, t, _ in PACKAGE_FILES})
         self.assertTrue(fleet_legacy_scan._is_legacy_cm_workflow_name(".github/workflows/code-mower-gate.yaml"))
         self.assertFalse(fleet_legacy_scan._is_legacy_cm_workflow_name(".github/workflows/ci.yml"))
         self.assertTrue(fleet_legacy_scan._is_cm_uses("codemower-ai/code-mower/.github/workflows/code-mower-gate.yml@v3.5.0"))
@@ -1032,7 +1027,6 @@ class DoctorFleetTests(unittest.TestCase):
             "_sanitize_wf_path", "_scan_closed_prs_for_branches", "_vers_equal",
         ):
             self.assertIs(getattr(doctor_fleet, name), getattr(fleet_repo_checks, name), name)
-        self.assertIn("src/code_mower/fleet_repo_checks.py", {t for _, t, _ in PACKAGE_FILES})
         self.assertEqual(fleet_repo_checks._norm_ver("v4.0.0"), "4.0.0")
         self.assertTrue(fleet_repo_checks._vers_equal("4.0.0", "4.0.0"))
         self.assertEqual(fleet_repo_checks._sanitize_wf_path(".github/workflows/bad\nname.yml"), ".github/workflows/badname.yml")

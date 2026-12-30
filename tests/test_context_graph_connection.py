@@ -35,7 +35,6 @@ from code_mower import context_graph_lifecycle as lifecycle
 from code_mower import context_graph_query as query
 from code_mower.context_contract import ContextError, ContextRequest
 from code_mower.context_store import ContextStore
-from code_mower.package_manifest import PACKAGE_FILES
 from test_context_connections import MemoryVault
 from test_context_graph_query import (
     PIN, edge, git, graph_document, indexer, make_repository, node, wide_graph_document,
@@ -994,17 +993,6 @@ class SearchReadinessTests(unittest.TestCase):
         self.assertFalse(context.packet["truncated"])
         self.assertEqual(context.packet["omissions"], ["unresolved_entities"])
         self.assertEqual(context.summary["omissions"], ["unresolved_entities"])
-
-    def test_the_graphify_modules_remain_in_the_package_inventory(self) -> None:
-        manifest = json.loads(
-            (Path(__file__).resolve().parents[1] / "code-mower-package-manifest.json").read_text(encoding="utf-8")
-        )
-        packaged = {entry[0] for entry in PACKAGE_FILES}
-        written = {entry.get("source") for entry in manifest["files_written"]}
-        for module in ("context_graph", "context_graph_lifecycle", "context_graph_query",
-                       "context_graph_command", "context_graph_connection"):
-            self.assertIn(f"src/code_mower/{module}.py", packaged)
-            self.assertIn(f"src/code_mower/{module}.py", written)
 
 
 if __name__ == "__main__":  # pragma: no cover - direct invocation

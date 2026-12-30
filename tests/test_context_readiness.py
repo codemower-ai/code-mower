@@ -141,7 +141,8 @@ class ContextReadinessTests(unittest.TestCase):
         self.assertEqual(self.backend.calls, [])
 
     def test_general_doctor_board_and_explicit_report_bundle_do_not_collect_private_context(self):
-        from code_mower import board, lane_status, package_rendering
+        from code_mower import board, lane_status
+        from tests import legacy_config_fixtures as package_rendering
         from code_mower.cloud_client import build_cloud_bundle, CloudBundleError
         from code_mower.doctor_checks.runner import run_doctor
         from test_board import _command_runner
