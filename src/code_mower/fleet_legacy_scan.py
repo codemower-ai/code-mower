@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from pathlib import Path
+import re
 from typing import Any
 
 from . import onboarding_v2
@@ -68,6 +69,17 @@ _LEGACY_WORKFLOW_ENV_KEYS = frozenset({
     "CODE_MOWER_TRUSTED_AUTHORS_JSON_OVERRIDE",
 })
 _LEGACY_RUNNER_LABELS = frozenset({"code-mower-audit", "code-mower-lane"})
+_HOSTED_BRIDGE_ENV_KEYS = frozenset({"PR_NUMBER", "EXPECTED_HEAD_SHA", "NEEDS_LABEL"})
+_LEGACY_RUN_RE = re.compile(
+    r"(?:"
+    r"(?:^|[\s/\\'\"`;&|(])(?:code-mower(?:\.exe)?|code_mower(?:\.cli)?)[ \t]+"
+    r"(?:codex-audit|claude-audit|antigravity-cli|gemini-cli|devin-cli-audit|coderabbit-cli|grok-build|hermes-cli|muse-cli|gate-health|local-llm[ \t]+audit)"
+    r"(?=$|[\s'\"`;&|)])"
+    r"|(?:^|[\s'\"`;&|(])code_mower\.(?:codex_audit_pr|claude_audit_pr|antigravity_cli_audit_pr|gemini_cli_audit_pr|devin_cli_audit_pr|coderabbit_cli_audit_pr|grok_build_audit_pr|hermes_cli_audit_pr|muse_cli_audit_pr|local_llm_audit_pr|gate_health)(?=$|[\s'\"`;&|)])"
+    r"|(?:^|[\s/\\'\"`;&|(])(?:run_(?:codex|claude|antigravity_cli|antigravity|gemini_cli|devin_cli|coderabbit_cli|grok_build|hermes_cli|muse_cli|local_llm)_audit_pr\.sh|run_code_mower_gate\.sh|(?:codex|claude|antigravity_cli|gemini_cli|devin_cli|coderabbit_cli|grok_build|hermes_cli|muse_cli|local_llm)_audit_pr\.py)(?=$|[\s'\"`;&|)])"
+    r"|(?:^|[;&|])[ \t]*(?:(?:export|env)[ \t]+)?(?:[A-Za-z_][A-Za-z0-9_]*=[^\s;&|]+[ \t]+)*CODE_MOWER_STANDALONE_[A-Z0-9_]*="
+    r")"
+)
 
 
 def _is_legacy_cm_workflow_name(path: str) -> bool:
@@ -106,8 +118,29 @@ def _runs_on_has_cm_label(raw: Any) -> bool:
     return _label_seq_has_cm_runner(raw)
 
 
+def _step_is_hosted_bridge(step: Mapping[str, Any]) -> bool:
+    if not (
+        isinstance(sn := step.get("name"), str)
+        and (low := " ".join(sn.split()).lower()).startswith("requeue ")
+        and low.endswith(" hosted review")
+    ):
+        return False
+    env_map = step.get("env")
+    return isinstance(env_map, Mapping) and _HOSTED_BRIDGE_ENV_KEYS.issubset(
+        {k.strip().upper() for k in env_map if isinstance(k, str)}
+    )
+
+
+def _run_has_legacy_cm_cmd(run_s: str) -> bool:
+    return any(
+        _LEGACY_RUN_RE.search(line)
+        for line in run_s.splitlines()
+        if (stripped := line.strip()) and not stripped.startswith("#")
+    )
+
+
 def _workflow_has_cm_invocation(doc: Any) -> bool:
-    """Return True if YAML structure indicates a legacy Code Mower gate/audit workflow."""
+    """Return True if YAML structure or direct `run:` lines indicate a legacy Code Mower workflow."""
     if not isinstance(doc, Mapping):
         return False
     wf_norm = " ".join(doc["name"].split()).lower() if isinstance(doc.get("name"), str) else ""
@@ -128,7 +161,13 @@ def _workflow_has_cm_invocation(doc: Any) -> bool:
             return True
         steps = job.get("steps")
         if isinstance(steps, list) and any(
-            isinstance(step, Mapping) and (_is_cm_uses(step.get("uses")) or _env_has_legacy_cm_key(step.get("env")))
+            isinstance(step, Mapping)
+            and (
+                _is_cm_uses(step.get("uses"))
+                or _env_has_legacy_cm_key(step.get("env"))
+                or _step_is_hosted_bridge(step)
+                or (isinstance(run_s := step.get("run"), str) and _run_has_legacy_cm_cmd(run_s))
+            )
             for step in steps
         ):
             return True

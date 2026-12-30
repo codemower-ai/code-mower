@@ -1011,6 +1011,11 @@ class DoctorFleetTests(unittest.TestCase):
         self.assertTrue(fleet_legacy_scan._workflow_has_cm_invocation({"jobs": {"g": {"name": "code-mower/gate"}}}))
         self.assertTrue(fleet_legacy_scan._workflow_has_cm_invocation({"name": "Code Mower gate", "jobs": {"g": {"runs-on": "ubuntu-latest"}}}))
         self.assertTrue(fleet_legacy_scan._workflow_has_cm_invocation({"jobs": {"a": {"runs-on": {"labels": ["self-hosted", "code-mower-audit"]}}}}))
+        self.assertTrue(fleet_legacy_scan._workflow_has_cm_invocation({"jobs": {"r": {"steps": [{"name": "Requeue Devin hosted review", "env": {"PR_NUMBER": "1", "EXPECTED_HEAD_SHA": "", "NEEDS_LABEL": "needs-devin-audit"}, "run": "echo ok"}]}}}))
+        for cmd in ("code-mower codex-audit --pr 1", "python3 -m code_mower.claude_audit_pr --pr 1", "./tools/run_codex_audit_pr.sh", "CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh"):
+            self.assertTrue(fleet_legacy_scan._workflow_has_cm_invocation({"jobs": {"t": {"steps": [{"run": cmd}]}}}), cmd)
+        for benign in ("code-mower cloud dogfood --json", 'python -m pip install "code-mower==4.0.0"', "# code-mower codex-audit --pr 1", 'echo "removed code_mower_standalone_pin.env"'):
+            self.assertFalse(fleet_legacy_scan._workflow_has_cm_invocation({"jobs": {"t": {"steps": [{"run": benign}]}}}), benign)
         self.assertFalse(fleet_legacy_scan._workflow_has_cm_invocation({"jobs": {"ci": {"steps": [{"uses": "actions/checkout@v4"}, {"run": "pytest"}]}}}))
         deep_runs_on: dict[str, object] = {"labels": "code-mower-audit"}
         for _ in range(1500):
