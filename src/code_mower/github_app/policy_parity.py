@@ -1,6 +1,6 @@
 """Hosted Cloud Gate policy parity helpers (#1159, #1300)."""
 from __future__ import annotations
-import hashlib, json, os, re, shlex, sqlite3  # noqa: E401
+import hashlib, json, math, os, re, shlex, sqlite3  # noqa: E401
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import make_dataclass
 from pathlib import Path
@@ -23,6 +23,8 @@ RepoPolicy = make_dataclass("RepoPolicy", [("p2_round_limit", int | None, None),
     ("auto_merge", AutoMergePolicy, AutoMergePolicy()), ("blocker_severities", tuple[str, ...], cm_config.VALID_BLOCKER_SEVERITIES), ("docs_only_severities", tuple[str, ...] | None, None), ("policy_profile", str | None, None), ("p2_followup_issue", str | int | None, None), ("include_structured_findings", bool, False), ("effort", str | None, None), ("steward_auto_update_branch", bool, False), ("steward_surface_ci_failures", bool, False)], frozen=True)
 _PR_SIZE_KEYS, _PR_SIZE_TARGETS = ("max_pr_lines", "max_pr_files"), frozenset({"pr_size", "pr-size", "pr_size_exceeded", "max_pr_lines", "max_pr_files"})
 _TEST_INTEGRITY_TARGETS = frozenset({"test_integrity", "test-integrity", "test_integrity_guard_triggered"})
+CONTROL_PLANE_RESOLVE_TARGETS = frozenset({"protected_path", "pr_size", "test_integrity"})
+_EXACT_SHA40_RE = re.compile(r"^[0-9a-f]{40}\Z")
 _AUDIT_CHECK_PREFIX, _MAX_CHECK_RUN_HINT_CHARS = "code-mower/audit/", 200
 _CHECK_RUN_TITLE_RE = re.compile(r"^PR #(?P<pr>[1-9][0-9]{0,9}) (?P<lane>[a-z0-9][a-z0-9_-]{0,31}) audit - (?P<verdict>pass|blocked)$")
 _CHECK_RUN_SUMMARY_HEAD_RE = re.compile(r"^(?P<title>PR #[1-9][0-9]{0,9} [a-z0-9][a-z0-9_-]{0,31} audit - (?:pass|blocked))\.(?: Findings: (?P<count>[0-9]{1,7})\.)? Digest: [0-9a-f]{64}$")
@@ -387,6 +389,101 @@ def collect_trusted_decisions(comments: Sequence[Mapping[str, Any]], *, authorit
                         if (key := (rec.id, rec.scope, rec.resolves, rec.by, rec.finding_id, rec.ref)) not in seen:
                             seen.add(key), records.append(cm_decisions.DecisionRecord(*key, source, author))
     return tuple(records), prot
+
+
+def _cp_entry_after_base_change(entry: Mapping[str, Any], latest_base_change_at: str) -> bool:
+    if not latest_base_change_at:
+        return True
+    if latest_base_change_at == "__unknown__" or (b_ts := p2_cap._parse_timestamp(latest_base_change_at))[0] != 1:
+        return False
+    created = entry.get("created_at")
+    if not isinstance(created, bool) and isinstance(created, (int, float)) and math.isfinite(float(created)):
+        return math.floor(float(created)) > math.floor(b_ts[1])
+    if isinstance(created, str):
+        c_ts = p2_cap._parse_timestamp(created)
+        return c_ts[0] == 1 and math.floor(c_ts[1]) > math.floor(b_ts[1])
+    return False
+
+
+def collect_control_plane_decisions_from_entries(
+    entries: Sequence[Mapping[str, Any]], *, repo: str, pr_number: int, head_sha: str,
+    owner_changes_requested: bool = False, latest_base_change_at: str = "",
+    authorities: Iterable[str] = (), owner_authorities: Iterable[str] = (), pr_author: str = "",
+    allow_solo_owner_self: bool = False, allow_solo_org: bool = False,
+    decision_authorities_override: bool = False,
+) -> tuple[tuple[cm_decisions.DecisionRecord, ...], frozenset[str]]:
+    """Extract exact-HEAD DecisionRecords and resolved guardrails from control-plane decisions."""
+    target = str(head_sha or "").strip().lower()
+    if owner_changes_requested or not entries or _EXACT_SHA40_RE.fullmatch(target) is None:
+        return (), frozenset()
+    try:
+        norm_repo = normalize_repo_slug(repo)
+    except RepositoryNotAllowedError:
+        return (), frozenset()
+    owners, allowed = merge_decision_authorities(owner_authorities), merge_decision_authorities(authorities)
+    if decision_authorities_override and not allowed:
+        return (), frozenset()
+    repo_owner, pr_auth = norm_repo.split("/", 1)[0], str(pr_author or "").strip().lower()
+    records: list[cm_decisions.DecisionRecord] = []
+    seen_waives: set[str] = set()
+    resolved: set[str] = set()
+    mx = cm_decisions.MAX_DECISION_FIELD_CHARS
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            continue
+        raw_sha = entry.get("head_sha")
+        if not isinstance(raw_sha, str) or raw_sha != target:
+            continue
+        if "repo" in entry and (not isinstance(raw_r := entry.get("repo"), str) or _safe_api(normalize_repo_slug, raw_r) != norm_repo):
+            continue
+        if "pr_number" in entry and (type(entry.get("pr_number")) is not int or entry["pr_number"] != pr_number):
+            continue
+        if not _cp_entry_after_base_change(entry, latest_base_change_at):
+            continue
+        actor = str(entry.get("actor") or "").strip()[:120]
+        actor_l = actor.lower()
+        if not actor_l:
+            continue
+        solo_self = (
+            allow_solo_owner_self is True
+            and bool(repo_owner)
+            and ((len(owners) == 1 and (allow_solo_org is True or owners[0] == repo_owner)) or (not owners and not allow_solo_org and actor_l == repo_owner))
+        )
+        if pr_auth and actor_l == pr_auth and not solo_self:
+            continue
+        if (not owners or actor_l in owners) and (not decision_authorities_override or actor_l in allowed) and isinstance(raw_res := entry.get("resolves") or (), Sequence) and not isinstance(raw_res, (str, bytes)):
+            resolved.update(tok for tok in raw_res if isinstance(tok, str) and tok in CONTROL_PLANE_RESOLVE_TARGETS)
+        if (not allowed or actor_l in allowed) and isinstance(raw_waives := entry.get("waives") or (), Sequence) and not isinstance(raw_waives, (str, bytes)):
+            dkey = str(entry.get("decision_key") or "").strip()[:12] or "WAIVE"
+            for fid in raw_waives:
+                if isinstance(fid, str) and "\n" not in fid and "\r" not in fid and cm_decisions.AUDIT_PUBLICATION_STABLE_ID_RE.fullmatch(fid) is not None and fid not in seen_waives:
+                    seen_waives.add(fid)
+                    records.append(cm_decisions.DecisionRecord(f"CP-{dkey}-{fid}"[:mx], "finding", "", "owner", fid, target, "control_plane", actor, target))
+    return tuple(records), frozenset(resolved)
+
+
+def collect_control_plane_decisions(
+    snapshot: Any, *, allow_solo_owner_self: bool = False, allow_solo_org: bool = False,
+) -> tuple[tuple[cm_decisions.DecisionRecord, ...], frozenset[str]]:
+    pol = getattr(snapshot, "repo_policy", None)
+    owners = merge_decision_authorities(pol.owner_logins if pol is not None else (), getattr(snapshot, "owner_logins", ()))
+    override = bool(getattr(snapshot, "decision_authorities_override", False) or os.environ.get("CODE_MOWER_DECISION_AUTHORITIES_OVERRIDE", "").strip())
+    return collect_control_plane_decisions_from_entries(
+        getattr(snapshot, "control_plane_decisions", ()) or (),
+        repo=snapshot.repo, pr_number=snapshot.pr_number, head_sha=snapshot.head_sha,
+        owner_changes_requested=bool(getattr(snapshot, "owner_changes_requested", False)),
+        latest_base_change_at=str(getattr(snapshot, "latest_base_change_at", "") or ""),
+        authorities=effective_decision_authorities(snapshot, owners=owners),
+        owner_authorities=owners, pr_author=str(getattr(snapshot, "author", "") or ""),
+        allow_solo_owner_self=allow_solo_owner_self, allow_solo_org=allow_solo_org,
+        decision_authorities_override=override,
+    )
+
+
+def has_control_plane_resolve(
+    snapshot: Any, target: str, *, allow_solo_owner_self: bool = False, allow_solo_org: bool = False,
+) -> bool:
+    return target in CONTROL_PLANE_RESOLVE_TARGETS and target in collect_control_plane_decisions(snapshot, allow_solo_owner_self=allow_solo_owner_self, allow_solo_org=allow_solo_org)[1]
 def _min_p2_eval_rounds(repo_policy: RepoPolicy, required_lanes: frozenset[str]) -> int:
     assert repo_policy.p2_round_limit is not None
     if not repo_policy.p2_limit_require_owner and len(required_lanes) >= 2:
@@ -625,7 +722,10 @@ def effective_snapshot_blocker_severities(snapshot: Any, changed_paths: Sequence
 def collect_publication_signals(snapshot: Any, *, exact_head_verdicts: Mapping[str, str], collect_p2_history: bool, norm_lane: Callable[[str], str], allow_solo_owner_self: bool = False, repo_owner: str = "", allow_solo_org: bool = False, is_trusted_check_run: Callable[[Mapping[str, Any]], bool] | None = None, blocker_severities: Sequence[str] | frozenset[str] | None = None) -> tuple[frozenset[str], bool, tuple[P2RoundEntry, ...], frozenset[str]]:
     target_sha, owners = snapshot.head_sha.lower(), merge_decision_authorities(snapshot.repo_policy.owner_logins if snapshot.repo_policy is not None else (), snapshot.owner_logins)
     blk_sevs = tuple(blocker_severities) if blocker_severities is not None else (snapshot.repo_policy.blocker_severities if snapshot.repo_policy is not None else cm_config.VALID_BLOCKER_SEVERITIES)
-    decision_records, protected_waived = collect_trusted_decisions(snapshot.comments, authorities=effective_decision_authorities(snapshot, owners=owners), owner_authorities=owners, head_sha=target_sha, pr_author=snapshot.author, base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at, allow_solo_owner_self=allow_solo_owner_self, repo_owner=repo_owner, allow_solo_org=allow_solo_org)
+    comment_records, protected_waived = collect_trusted_decisions(snapshot.comments, authorities=effective_decision_authorities(snapshot, owners=owners), owner_authorities=owners, head_sha=target_sha, pr_author=snapshot.author, base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at, allow_solo_owner_self=allow_solo_owner_self, repo_owner=repo_owner, allow_solo_org=allow_solo_org)
+    cp_records, cp_resolves = collect_control_plane_decisions(snapshot, allow_solo_owner_self=allow_solo_owner_self, allow_solo_org=allow_solo_org)
+    decision_records = (*comment_records, *cp_records)
+    protected_waived = protected_waived or ("protected_path" in cp_resolves)
     waived_lanes: set[str] = set()
     pub_blocked_lanes: set[str] = set()
     p2_entries: list[P2RoundEntry] = []

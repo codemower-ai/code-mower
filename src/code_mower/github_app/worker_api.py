@@ -10,7 +10,7 @@ from .. import audit_publication as publication
 from ..context_store import strict_json
 from . import audit_dispatch, cloud_telemetry, policy_parity
 from .audit_dispatch import AuditDispatchError, AuditDispatchKey, AuditVerdictPayload, IdempotentAuditDispatchLedger
-from .auth import GitHubAppAuthError, GitHubAppRateLimitError, MutationsHaltedError, RepositoryNotAllowedError
+from .auth import GitHubAppAuthError, GitHubAppRateLimitError, MutationsHaltedError, RepositoryNotAllowedError, is_valid_repo_slug
 from .client import GitHubAppClient
 from .dispatcher import DispatchReceipt, IdempotentAuditDispatcher, ReconciliationTask, TaskDispatchError
 from .pr_comments import (
@@ -29,7 +29,7 @@ from .pr_comments import (
     sync_blocked_findings_pr_comment as sync_blocked_findings_pr_comment,
 )
 from .reconciler import Reconciler
-from .state_store import GateStateStore, GateStateStoreError, GateStateStoreValidationError, WorkerDrainConflictError
+from .state_store import GateStateStore, GateStateStoreError, GateStateStoreValidationError, WorkerDrainConflictError, validate_control_plane_decision
 from .webhook import verify_webhook_signature
 
 _VERDICT_PUBLISH_LOCKS: dict[tuple[str, int, str, str], list[Any]] = {}
@@ -37,8 +37,9 @@ _VERDICT_PUBLISH_LOCKS: dict[tuple[str, int, str, str], list[Any]] = {}
 def _verdict_publish_lock(repo: str, pr_number: int, head_sha: str, lane: str) -> Any:
     return _keyed_lock(_VERDICT_PUBLISH_LOCKS, (repo, pr_number, head_sha.lower(), lane))
 
-WORKER_STATUS_SCHEMA, MAX_WORKER_REQUEST_BYTES = "code_mower.workerStatus.v1", 65_536
+WORKER_STATUS_SCHEMA, MAX_WORKER_REQUEST_BYTES, MAX_INTERNAL_DECISION_BYTES = "code_mower.workerStatus.v1", 65_536, 32_768
 MAX_CLAIM_WAIT_SECONDS, DEFAULT_INFRA_ERROR_CODE = 25.0, "worker_infra_error"
+_INTERNAL_DECISION_KEYS = frozenset({"repo", "pr_number", "head_sha", "actor", "resolves", "waives", "note"})
 WORKER_POST_LIMITS: Mapping[str, int] = {
     "/worker/claim": MAX_WORKER_REQUEST_BYTES,
     "/worker/heartbeat": MAX_WORKER_REQUEST_BYTES,
@@ -361,3 +362,50 @@ def handle_audit_verdict(sig_headers: Sequence[str], raw_body: bytes, *, reconci
     _emit_reviewer_telemetry_safe(telemetry_emitter, verdict=_sanitized_telemetry_verdict(verdict, _persisted_findings_count(verdict)))
     if deferred: _flush_deferred_pr_comments(deferred)  # noqa: E701
     return 202, {"ok": True, "lane": verdict.lane, "verdict": verdict.verdict, "head_sha": verdict.head_sha}
+
+
+def handle_internal_decision(
+    sig_headers: Sequence[str], raw_body: bytes, *, reconciler: Reconciler, state_store: GateStateStore | None, gate_s2s_secret: str,
+) -> tuple[int, dict[str, Any]]:
+    """Handle HMAC-authenticated S2S control-plane owner decisions (POST /internal/decisions)."""
+    if not verify_hmac_headers(sig_headers, raw_body, gate_s2s_secret):
+        return 403, {"error": "invalid_signature"}
+    try:
+        pl = _parse_json(raw_body, _INTERNAL_DECISION_KEYS)
+        raw_repo = pl.get("repo")
+        if not isinstance(raw_repo, str) or raw_repo != raw_repo.strip() or not is_valid_repo_slug(raw_repo):
+            raise ValueError("invalid repo")
+        repo = reconciler.client.allowlist.assert_allowed(raw_repo)
+        raw_res, raw_waives, raw_note = pl.get("resolves"), pl.get("waives"), pl.get("note", "")
+        if (raw_res is not None and not isinstance(raw_res, list)) or (raw_waives is not None and not isinstance(raw_waives, list)) or (raw_note is not None and not isinstance(raw_note, str)):
+            raise ValueError("invalid field type")
+        slug, pr_number, head_sha, actor, resolves, waives, note, _dkey = validate_control_plane_decision(
+            repo, pl.get("pr_number"), pl.get("head_sha"),
+            actor=pl.get("actor"), resolves=() if raw_res is None else raw_res,
+            waives=() if raw_waives is None else raw_waives, note="" if raw_note is None else raw_note,
+        )
+    except RepositoryNotAllowedError:
+        return 403, {"error": "repo_not_allowed"}
+    except (GateStateStoreValidationError, ValueError, TypeError, UnicodeError, RecursionError):
+        return 400, {"error": "invalid_internal_decision"}
+
+    if state_store is not None and reconciler.state_store is not None and reconciler.state_store is not state_store:
+        return _STORE_503
+    effective_store = reconciler.state_store if reconciler.state_store is not None else state_store
+    if effective_store is None:
+        return _STORE_503
+    try:
+        saved = effective_store.upsert_control_plane_decision(slug, pr_number, head_sha, actor=actor, resolves=resolves, waives=waives, note=note)
+    except _STORE_ERRORS:
+        return _STORE_503
+    if reconciler.state_store is None:
+        reconciler.attach_state_store(effective_store)
+    reconciler.invalidate_poll_freshness(slug, pr_number)
+    try:
+        receipt = reconciler.dispatcher.dispatch(ReconciliationTask.create(repo=slug, pr_number=pr_number, head_sha=head_sha, source="webhook", action="control_plane_decision"))
+    except Exception:
+        _LOGGER.warning("Internal decision reconciliation dispatch failed for %s#%s", slug, pr_number)
+        return 503, {"error": "reconcile_dispatch_failed", "retryable": True}
+    if receipt is not None and not getattr(receipt, "accepted", True):
+        return 503, {"error": "reconcile_dispatch_failed", "retryable": True}
+    return 200, {"ok": True, "repo": saved["repo"], "pr_number": saved["pr_number"], "head_sha": saved["head_sha"], "resolves": saved["resolves"], "waives": saved["waives"]}

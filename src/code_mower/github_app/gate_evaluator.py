@@ -539,13 +539,15 @@ def _pr_size_guardrail(snapshot: PullRequestSnapshot, repo_owner: str) -> GateVe
         if snapshot.owner_approved and override_label and any(lbl.strip().lower() == override_label for lbl in snapshot.labels):
             return None
         owners = policy_parity.merge_decision_authorities(policy.owner_logins, snapshot.owner_logins)
+        allow_solo_self = _has_recognized_agent_builder_provenance(snapshot.labels)
+        allow_solo_org = _allow_solo_org(policy, repo_owner_type=snapshot.repo_owner_type)
         if policy_parity.has_exact_head_pr_size_waiver(
             snapshot.comments, authorities=policy_parity.effective_decision_authorities(snapshot, owners=owners),
             owner_authorities=owners, head_sha=snapshot.head_sha, pr_author=snapshot.author, base_ref=snapshot.base_ref,
             base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at,
-            allow_solo_owner_self=_has_recognized_agent_builder_provenance(snapshot.labels), repo_owner=repo_owner,
-            allow_solo_org=_allow_solo_org(policy, repo_owner_type=snapshot.repo_owner_type),
-        ):
+            allow_solo_owner_self=allow_solo_self, repo_owner=repo_owner,
+            allow_solo_org=allow_solo_org,
+        ) or policy_parity.has_control_plane_resolve(snapshot, "pr_size", allow_solo_owner_self=allow_solo_self, allow_solo_org=allow_solo_org):
             return None
     for count, limit, unit, key in limits:
         if limit is not None and count is not None and count > limit:
@@ -584,7 +586,11 @@ def extract_exact_head_audit_verdicts(
     eff_owners = policy_parity.merge_decision_authorities(snapshot.repo_policy.owner_logins if snapshot.repo_policy is not None else (), snapshot.owner_logins)
     eff_auth = policy_parity.effective_decision_authorities(snapshot, owners=eff_owners)
     repo_owner = snapshot.repo.split("/", 1)[0].lower() if "/" in snapshot.repo else ""
-    decision_records, _ = policy_parity.collect_trusted_decisions(snapshot.comments, authorities=eff_auth, owner_authorities=eff_owners, head_sha=target_sha, pr_author=snapshot.author, base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at, allow_solo_owner_self=_has_recognized_agent_builder_provenance(snapshot.labels), repo_owner=repo_owner, allow_solo_org=_allow_solo_org(snapshot.repo_policy, repo_owner_type=snapshot.repo_owner_type))
+    allow_solo_self = _has_recognized_agent_builder_provenance(snapshot.labels)
+    allow_solo_org = _allow_solo_org(snapshot.repo_policy, repo_owner_type=snapshot.repo_owner_type)
+    comment_records, _ = policy_parity.collect_trusted_decisions(snapshot.comments, authorities=eff_auth, owner_authorities=eff_owners, head_sha=target_sha, pr_author=snapshot.author, base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at, allow_solo_owner_self=allow_solo_self, repo_owner=repo_owner, allow_solo_org=allow_solo_org)
+    cp_records, _ = policy_parity.collect_control_plane_decisions(snapshot, allow_solo_owner_self=allow_solo_self, allow_solo_org=allow_solo_org)
+    decision_records = (*comment_records, *cp_records)
     blk_sevs = policy_parity.effective_snapshot_blocker_severities(snapshot, _snapshot_changed_paths(snapshot))
 
     # Authenticated exact-HEAD check runs (latest per lane by execution recency:
@@ -923,7 +929,7 @@ def _evaluate_audit_verdicts_and_p2_cap(
         allow_solo_owner_self=allow_solo_self,
         repo_owner=repo_owner,
         allow_solo_org=allow_solo_org,
-    )
+    ) or policy_parity.has_control_plane_resolve(snapshot, "test_integrity", allow_solo_owner_self=allow_solo_self, allow_solo_org=allow_solo_org)
     blocked_labels = sorted(
         label
         for label in label_set

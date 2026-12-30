@@ -140,6 +140,7 @@ class PullRequestSnapshot:
     pr_changed_files: int | None = None
     external_bot_verified: bool = False
     pr_title: str | None = None
+    control_plane_decisions: tuple[Mapping[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)

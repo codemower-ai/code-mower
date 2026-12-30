@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from .. import audit_publication as publication, vendor_families as vendors
+from .. import audit_publication as publication, decisions as cm_decisions, vendor_families as vendors
 from .audit_dispatch import AuditDispatchError, AuditDispatchKey, AuditVerdictPayload
 from .auth import GitHubAppAuthError, normalize_repo_allowlist_entry, normalize_repo_slug
 from .policy_parity import parse_repo_policy_projection
@@ -21,6 +21,13 @@ _MAX_LANE_HEALTH_ENTRIES = 16
 _LANE_RE, _PRINTABLE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z"), re.compile(r"^[ -~]+\Z")
 _ERROR_CODE_RE, _WORKER_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,47}\Z"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 _DRAIN_TOKEN_RE, _DRAIN_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}\Z"), re.compile(r"^[0-9a-f]{16}\Z")
+CONTROL_PLANE_RESOLVE_TARGETS = frozenset({"protected_path", "pr_size", "test_integrity"})
+MAX_CONTROL_PLANE_ACTOR_CHARS, MAX_CONTROL_PLANE_NOTE_CHARS = 120, 500
+MAX_CONTROL_PLANE_WAIVES = cm_decisions.MAX_DECISION_RENDERED
+_CONTROL_PLANE_SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
+_CONTROL_PLANE_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+_CONTROL_PLANE_KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}\Z")
+_CONTROL_PLANE_DECISION_COLUMNS = frozenset({"repo", "pr_number", "head_sha", "decision_key", "actor", "resolves_json", "waives_json", "note", "created_at"})
 GLOBAL_DRAIN_TARGET = "*"
 _DRAIN_COLUMNS = frozenset({"worker_id", "reason", "requested_at", "requested_by"})
 _REQUIRED_COLUMNS: dict[str, frozenset[str]] = {
@@ -35,6 +42,7 @@ _P2_FOLLOWUP_TABLE_SQL = "CREATE TABLE IF NOT EXISTS p2_followup_claims (repo TE
 _DRAIN_TABLE_SQL = "CREATE TABLE IF NOT EXISTS worker_drain_state (worker_id TEXT PRIMARY KEY, reason TEXT NOT NULL DEFAULT '', requested_at REAL NOT NULL, requested_by TEXT NOT NULL DEFAULT '', drain_token TEXT NOT NULL DEFAULT '')"
 _STEWARD_COMMENT_TABLE_SQL = "CREATE TABLE IF NOT EXISTS steward_ci_comment_claims (repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK (pr_number >= 1), claim_token TEXT NOT NULL, comment_id INTEGER, expires_at REAL NOT NULL, last_written_at REAL NOT NULL DEFAULT 0, claim_snapshot_ts REAL NOT NULL DEFAULT 0, last_finished_at REAL NOT NULL DEFAULT 0, PRIMARY KEY (repo, pr_number))"
 _STEWARD_UPDATE_TABLE_SQL = "CREATE TABLE IF NOT EXISTS steward_branch_updates (repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK (pr_number >= 1), head_sha TEXT NOT NULL, updated_at REAL NOT NULL, status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'completed')), expires_at REAL NOT NULL DEFAULT 0, PRIMARY KEY (repo, pr_number, head_sha))"
+_CONTROL_PLANE_DECISIONS_TABLE_SQL = "CREATE TABLE IF NOT EXISTS control_plane_decisions (repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK (pr_number >= 1), head_sha TEXT NOT NULL, decision_key TEXT NOT NULL, actor TEXT NOT NULL, resolves_json TEXT NOT NULL, waives_json TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, PRIMARY KEY (repo, pr_number, head_sha, decision_key))"
 _DRAIN_TOKEN_TRIGGER_SQL = "CREATE TRIGGER IF NOT EXISTS trg_worker_drain_clear_stale_token AFTER UPDATE OF reason, requested_at, requested_by ON worker_drain_state WHEN NEW.drain_token = OLD.drain_token AND OLD.drain_token != '' BEGIN UPDATE worker_drain_state SET drain_token = '' WHERE worker_id = NEW.worker_id; END"
 _SCHEMA_STMTS = (
     "CREATE TABLE audit_jobs (dispatch_id TEXT NOT NULL UNIQUE, repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK (pr_number >= 1), head_sha TEXT NOT NULL, lane TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('queued','leased','completed','superseded','failed')), lease_token TEXT, worker_id TEXT, leased_at REAL, lease_expires_at REAL, attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0), infra_retries INTEGER NOT NULL DEFAULT 0 CHECK (infra_retries >= 0), verdict TEXT, digest TEXT, summary TEXT, findings_count INTEGER, error_code TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY (repo, pr_number, head_sha, lane))",
@@ -83,6 +91,29 @@ def _req_drain_token(name: str, value: Any) -> str:
     return value
 def _drain_id_for_token(token: str) -> str:
     return hashlib.sha256(token.encode("ascii")).hexdigest()[:16] if token else ""
+def _sanitize_cp_text(name: str, value: Any, *, max_len: int, allow_empty: bool) -> str:
+    _req(isinstance(value, str), f"invalid {name}")
+    cleaned = value.strip()
+    _req(len(cleaned) <= max_len and (bool(cleaned) or allow_empty) and _CONTROL_PLANE_CTRL_RE.search(cleaned) is None and "<!--" not in cleaned and "-->" not in cleaned and (not cleaned or not publication.contains_unsafe_finding_text(cleaned)), f"invalid {name}")
+    return cleaned
+def validate_control_plane_decision(
+    repo: Any, pr_number: Any, head_sha: Any, *, actor: Any, resolves: Any = (), waives: Any = (), note: Any = "", decision_key: Any = None,
+) -> tuple[str, int, str, str, tuple[str, ...], tuple[str, ...], str, str]:
+    slug = _normalize_repo(repo)
+    num = _req_int("pr_number", pr_number, minimum=1, maximum=2_147_483_647)
+    _req(isinstance(head_sha, str) and _CONTROL_PLANE_SHA_RE.fullmatch(head_sha) is not None, "invalid head_sha")
+    clean_actor = _sanitize_cp_text("actor", actor, max_len=MAX_CONTROL_PLANE_ACTOR_CHARS, allow_empty=False)
+    raw_res = () if resolves is None else resolves
+    _req(isinstance(raw_res, Sequence) and not isinstance(raw_res, (str, bytes)) and len(raw_res) <= 16 and all(isinstance(x, str) and x in CONTROL_PLANE_RESOLVE_TARGETS for x in raw_res), "invalid resolves")
+    clean_resolves = tuple(sorted(set(raw_res)))
+    raw_waives = () if waives is None else waives
+    _req(isinstance(raw_waives, Sequence) and not isinstance(raw_waives, (str, bytes)) and len(raw_waives) <= MAX_CONTROL_PLANE_WAIVES and all(isinstance(x, str) and "\n" not in x and "\r" not in x and cm_decisions.AUDIT_PUBLICATION_STABLE_ID_RE.fullmatch(x) is not None for x in raw_waives), "invalid waives")
+    clean_waives = tuple(sorted(set(raw_waives)))
+    _req(bool(clean_resolves or clean_waives), "at least one of resolves or waives is required")
+    clean_note = _sanitize_cp_text("note", "" if note is None else note, max_len=MAX_CONTROL_PLANE_NOTE_CHARS, allow_empty=True)
+    dkey = hashlib.sha256(json.dumps({"resolves": list(clean_resolves), "waives": list(clean_waives)}, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:32] if decision_key is None else decision_key
+    _req(isinstance(dkey, str) and _CONTROL_PLANE_KEY_RE.fullmatch(dkey) is not None, "invalid decision_key")
+    return slug, num, head_sha, clean_actor, clean_resolves, clean_waives, clean_note, dkey
 def _normalize_lanes(lanes: Sequence[str]) -> tuple[str, ...]:
     _req(isinstance(lanes, Iterable) and not isinstance(lanes, (str, bytes)), "lanes must be a sequence")
     raw_list = list(lanes)
@@ -269,6 +300,10 @@ class GateStateStore:
             tx.execute(_DRAIN_TABLE_SQL)
             tx.execute(_STEWARD_COMMENT_TABLE_SQL)
             tx.execute(_STEWARD_UPDATE_TABLE_SQL)
+            tx.execute(_CONTROL_PLANE_DECISIONS_TABLE_SQL)
+            cp_cols = {r[1] for r in tx.execute("PRAGMA table_info(control_plane_decisions)").fetchall()}
+            if not _CONTROL_PLANE_DECISION_COLUMNS.issubset(cp_cols):
+                raise GateStateStoreError("incomplete schema for table 'control_plane_decisions'")
             drain_cols = {r[1] for r in tx.execute("PRAGMA table_info(worker_drain_state)").fetchall()}
             if not _DRAIN_COLUMNS.issubset(drain_cols):
                 raise GateStateStoreError("incomplete schema for table 'worker_drain_state'")
@@ -901,3 +936,55 @@ class GateStateStore:
             cur = conn.execute("DELETE FROM steward_branch_updates WHERE repo=? AND pr_number=? AND head_sha=? AND status='pending' AND expires_at > ?", (slug, num, sha, ts))
             if cur.rowcount == 0:
                 conn.execute("UPDATE steward_branch_updates SET status='completed', expires_at=0 WHERE repo=? AND pr_number=? AND head_sha=? AND status='pending' AND expires_at <= ?", (slug, num, sha, ts))
+
+    @staticmethod
+    def _decode_control_plane_decision_row(row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            slug, num, sha, actor, resolves, waives, note, dkey = validate_control_plane_decision(
+                row["repo"], row["pr_number"], row["head_sha"],
+                actor=row["actor"],
+                resolves=_loads_json(row["resolves_json"], "control_plane_decisions.resolves"),
+                waives=_loads_json(row["waives_json"], "control_plane_decisions.waives"),
+                note=row["note"], decision_key=row["decision_key"],
+            )
+            created_at = _req_float("created_at", row["created_at"])
+        except (GateStateStoreError, KeyError, TypeError, ValueError) as exc:
+            raise GateStateStoreCorruptError(f"corrupt persisted control_plane_decision row: {exc}") from None
+        return {"repo": slug, "pr_number": num, "head_sha": sha, "decision_key": dkey, "actor": actor, "resolves": list(resolves), "waives": list(waives), "note": note, "created_at": created_at}
+
+    def upsert_control_plane_decision(
+        self, repo: str, pr_number: int, head_sha: str, *, actor: str, resolves: Sequence[str] = (),
+        waives: Sequence[str] = (), note: str = "", decision_key: str | None = None, now: float | None = None,
+    ) -> dict[str, Any]:
+        slug, num, sha, clean_actor, clean_resolves, clean_waives, clean_note, dkey = validate_control_plane_decision(
+            repo, pr_number, head_sha, actor=actor, resolves=resolves, waives=waives, note=note, decision_key=decision_key,
+        )
+        res_json, waive_json = json.dumps(list(clean_resolves), separators=(",", ":")), json.dumps(list(clean_waives), separators=(",", ":"))
+        with self._lock, self._write_tx() as conn:
+            ts = self._now_ts(now)
+            conn.execute(
+                "INSERT INTO control_plane_decisions (repo, pr_number, head_sha, decision_key, actor, resolves_json, waives_json, note, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(repo, pr_number, head_sha, decision_key) DO UPDATE SET "
+                "actor=excluded.actor, resolves_json=excluded.resolves_json, waives_json=excluded.waives_json, "
+                "note=excluded.note, created_at=MAX(control_plane_decisions.created_at, excluded.created_at)",
+                (slug, num, sha, dkey, clean_actor, res_json, waive_json, clean_note, ts),
+            )
+            row = conn.execute(
+                "SELECT repo, pr_number, head_sha, decision_key, actor, resolves_json, waives_json, note, created_at "
+                "FROM control_plane_decisions WHERE repo=? AND pr_number=? AND head_sha=? AND decision_key=?",
+                (slug, num, sha, dkey),
+            ).fetchone()
+            assert row is not None
+            return self._decode_control_plane_decision_row(row)
+
+    def list_control_plane_decisions(self, repo: str, pr_number: int, head_sha: str) -> list[dict[str, Any]]:
+        slug = _normalize_repo(repo)
+        num = _req_int("pr_number", pr_number, minimum=1, maximum=2_147_483_647)
+        _req(isinstance(head_sha, str) and _CONTROL_PLANE_SHA_RE.fullmatch(head_sha) is not None, "invalid head_sha")
+        with self._lock:
+            rows = self._conn_or_raise().execute(
+                "SELECT repo, pr_number, head_sha, decision_key, actor, resolves_json, waives_json, note, created_at "
+                "FROM control_plane_decisions WHERE repo=? AND pr_number=? AND head_sha=? ORDER BY created_at ASC, decision_key ASC",
+                (slug, num, head_sha),
+            ).fetchall()
+            return [self._decode_control_plane_decision_row(r) for r in rows]
