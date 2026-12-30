@@ -6,7 +6,6 @@ import argparse
 import errno
 import getpass
 import json
-import math
 import os
 import platform
 import plistlib
@@ -37,6 +36,27 @@ from .audit_publication import SECRET_OR_DENYLIST_PATTERNS
 from .claude_cli_environment import isolated_claude_cli_env
 from .doctor_checks.common import STATUS_PASS
 from .doctor_checks.provider_probe_evaluation import evaluate_json_probe
+from .fleet_exec import (
+    DEFAULT_SMOKE_TIMEOUT as DEFAULT_SMOKE_TIMEOUT,
+    MAX_LOCAL_UPGRADE_SECONDS as MAX_LOCAL_UPGRADE_SECONDS,
+    MAX_SMOKE_TIMEOUT as MAX_SMOKE_TIMEOUT,
+    REMOTE_UPGRADE_SSH_TIMEOUT as REMOTE_UPGRADE_SSH_TIMEOUT,
+    SMOKE_PROVIDERS as SMOKE_PROVIDERS,
+    SSH_TIMEOUT as SSH_TIMEOUT,
+    VERIFY_TIMEOUT as VERIFY_TIMEOUT,
+    RunnerError as RunnerError,
+    _HOST_RE as _HOST_RE,
+    _NAME_RE as _NAME_RE,
+    _REPO_RE as _REPO_RE,
+    _expand_path as _expand_path,
+    _resolve_home as _resolve_home,
+    _venv_lock_path as _venv_lock_path,
+    _venv_upgrade_lock as _venv_upgrade_lock,
+    validate_host as validate_host,
+    validate_repo as validate_repo,
+    validate_smoke_providers as validate_smoke_providers,
+    validate_smoke_timeout as validate_smoke_timeout,
+)
 from .provider_runners.process import cleanup_ephemeral_audit_home, prepare_ephemeral_audit_home
 from .self_update import PACKAGE_NAME, VERSION_TOKEN_RE, _parse_version, validate_version
 
@@ -56,12 +76,9 @@ DEFAULT_VENV_REL, LEGACY_VENV_REL = Path(".local/share/code-mower/audit-runner-v
 DEFAULT_ENABLED_VAR = "CODE_MOWER_LOCAL_AUDIT_RUNNER_ENABLED"
 RUNNER_VENV_ENV_KEY, RUNNER_PYTHON_ENV_KEY = "CODE_MOWER_RUNNER_VENV", "CODE_MOWER_PYTHON"
 SYSTEM_SYSTEMD_DIR = Path("/etc/systemd/system")
-SSH_TIMEOUT, UPGRADE_TIMEOUT, VERIFY_TIMEOUT, GH_TIMEOUT = 30.0, 300.0, 15.0, 30.0
-MAX_LOCAL_STATUS_SECONDS, MAX_LOCAL_UPGRADE_SECONDS = 90.0, 600.0
+UPGRADE_TIMEOUT, GH_TIMEOUT = 300.0, 30.0
+MAX_LOCAL_STATUS_SECONDS = 90.0
 REMOTE_STATUS_SSH_TIMEOUT = MAX_LOCAL_STATUS_SECONDS + SSH_TIMEOUT + 30.0
-REMOTE_UPGRADE_SSH_TIMEOUT = MAX_LOCAL_UPGRADE_SECONDS + SSH_TIMEOUT + 60.0
-SMOKE_PROVIDERS = ("claude", "codex")
-DEFAULT_SMOKE_TIMEOUT, MAX_SMOKE_TIMEOUT = 60.0, 120.0
 _CLAUDE_SMOKE_ARGV = (
     "claude", "--print", "--output-format", "json", "--no-session-persistence",
     "--setting-sources", "local", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
@@ -93,8 +110,6 @@ _SMOKE_PROVIDER_ENV_KEYS: Mapping[str, frozenset[str]] = {
     "claude": frozenset({"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT", "CLAUDE_AUDIT_MODEL"}),
     "codex": frozenset({"OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PROJECT", "CODEX_MODEL", "OPENAI_MODEL", "CODE_MOWER_CODEX_MODEL"}),
 }
-_HOST_RE, _NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\Z"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
-_REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9._-]{1,100}\Z")
 _ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
 _PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?\Z")
 _ENV_LABEL_KEYS, _REQUIRED_ENV_KEYS = ("CODE_MOWER_RUNNER_LABELS", "ACTIONS_RUNNER_LABELS", "RUNNER_LABELS"), ("USER", "LOGNAME", "SHELL", "LANG")
@@ -109,25 +124,6 @@ _REMOTE_SSH_EXEC_SH = (
 )
 RunFn = Callable[..., subprocess.CompletedProcess[str]]
 _REAL_SUBPROCESS_RUN = subprocess.run
-
-
-class RunnerError(RuntimeError):
-    """Raised when runner validation, discovery, upgrade, or onboarding fails."""
-
-
-def validate_host(raw: str) -> str:
-    if not isinstance(raw, str) or not raw or len(raw) > 253 or raw.startswith("-") or ".." in raw or raw.count("@") > 1 or any(c.isspace() or ord(c) < 32 for c in raw):
-        raise RunnerError(f"invalid SSH host: {raw!r}")
-    user, host = raw.split("@", 1) if "@" in raw else (None, raw)
-    if (user is not None and not _NAME_RE.fullmatch(user)) or not _HOST_RE.fullmatch(host):
-        raise RunnerError(f"invalid SSH host: {raw!r}")
-    return raw
-
-
-def validate_repo(raw: str) -> str:
-    if not isinstance(raw, str) or not _REPO_RE.fullmatch(raw) or ".." in raw or raw.split("/", 1)[1] in {".", ".."}:
-        raise RunnerError(f"invalid repository slug (expected owner/repo): {raw!r}")
-    return raw
 
 
 def validate_runner_name(raw: str) -> str:
@@ -163,25 +159,6 @@ def validate_target(raw: str | None) -> str | None:
         return validate_version(raw)
     except ValueError as exc:
         raise RunnerError(str(exc)) from exc
-
-
-def _resolve_home(home: Path | None, env: Mapping[str, str] | None) -> Path | None:
-    if home is not None or env is not None:
-        return home if home is not None else (Path(v) if (v := str(env.get("HOME", "")).strip()) else None)
-    try:
-        return Path.home()
-    except (RuntimeError, OSError) as exc:
-        raise RunnerError(f"unable to resolve home directory: {exc}") from exc
-
-
-def _expand_path(raw: str | Path, *, home: Path | None = None) -> Path:
-    if not (text := str(raw).strip()) or any(c in text for c in ("\x00", "\r", "\n")):
-        raise RunnerError(f"invalid path: {raw!r}")
-    if text != "~" and not text.startswith("~/"):
-        return Path(text)
-    if (base := home if home is not None else _resolve_home(None, None)) is None:
-        raise RunnerError("unable to expand '~' without HOME")
-    return base if text == "~" else base / text[2:]
 
 
 def _lstat(path: Path, kind: str | None = None) -> os.stat_result | None:
@@ -806,41 +783,6 @@ def upgrade_runner_venv(*, host: str | None = None, venv_path: str | Path | None
         return _execute_local_venv_upgrade(resolved_venv, validated_target, False, allow_downgrade, affected, target_pys, runner, env_map, _rem_timeout, no_cache_dir=no_cache_dir)
 
 
-def _venv_lock_path(venv_path: Path) -> Path:
-    real_v = Path(os.path.realpath(str(venv_path)))
-    if not real_v.name:
-        raise OSError(errno.EINVAL, "invalid runner venv path for locking")
-    return real_v.parent / f".{real_v.name}.code-mower-upgrade.lock"
-
-
-@contextmanager
-def _venv_upgrade_lock(venv_path: Path, *, timeout_seconds: float) -> Iterator[None]:
-    lock_path = _venv_lock_path(venv_path)
-    lock_dir, flags, created = lock_path.parent, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), False
-    if os.name == "nt":
-        with file_locks.exclusive_file_lock(lock_path, timeout_seconds=timeout_seconds):
-            yield
-        return
-    try:
-        fd = os.open(lock_path, flags)
-    except FileNotFoundError:
-        try:
-            fd, created = os.open(lock_path, flags | os.O_CREAT | os.O_EXCL, 0o666), True
-        except FileExistsError:
-            fd = os.open(lock_path, flags)
-    with os.fdopen(fd, "r+", encoding="utf-8") as handle:
-        if not stat.S_ISREG((st := os.fstat(handle.fileno())).st_mode):
-            raise OSError(errno.EINVAL, "lock path is not a regular file")
-        if created and st.st_nlink == 1:
-            with suppress(AttributeError, OSError):
-                ds, cur = os.stat(lock_dir), st.st_mode & 0o777
-                os.fchown(handle.fileno(), -1, ds.st_gid) if (ds.st_mode & stat.S_IWGRP and st.st_gid != ds.st_gid) else None
-                want = cur | (0o060 if (ds.st_mode & stat.S_IWGRP) else 0) | (0o006 if (ds.st_mode & stat.S_IWOTH) else 0)
-                os.fchmod(handle.fileno(), want) if want != cur else None
-        with file_locks.exclusive_handle_lock(handle, timeout_seconds=timeout_seconds):
-            yield
-
-
 def _execute_local_venv_upgrade(resolved_venv: Path, validated_target: str | None, dry_run: bool, allow_downgrade: bool, affected: list[str], target_pys: list[Path], runner: RunFn, env_map: Mapping[str, str], _rem_timeout: Callable[[float], float], *, no_cache_dir: bool = True) -> dict[str, Any]:
     before_probes = {str(p): _probe_python_version_checked(p, run=runner, env=env_map, timeout=_rem_timeout(VERIFY_TIMEOUT), venv_path=resolved_venv) for p in target_pys}
     before_versions = {k: v for k, (v, _) in before_probes.items()}
@@ -1188,27 +1130,6 @@ def run_runners_add(*, repo: str, name: str, labels: str | None = None, enabled_
     env_step = f"set {RUNNER_PYTHON_ENV_KEY}={venv_python}, CODE_MOWER_RUNNER_LABELS={labels_csv}, and required service env vars (USER/LOGNAME/SHELL/LANG){actual_sync_note} in {env_file_abs} (mode 0600)"
     executed = [*auto_steps[:2], env_step, *([f"stripped SessionCreate from {', '.join(stripped)}"] if stripped else [])]
     return {**base, "ok": True, "status": "configured", "token_minted": True, "env_written": True, "synced_env_from": actual_sync_from, "synced_env_keys": actual_sync_keys, "config_executed": True, "session_create_stripped": stripped, "executed_steps": executed, "steps": executed}
-
-
-def validate_smoke_providers(raw: str | Sequence[str] | None) -> list[str]:
-    if raw is None:
-        return list(SMOKE_PROVIDERS)
-    items = raw.split(",") if isinstance(raw, str) else list(raw)
-    if not items or any(not isinstance(item, str) for item in items):
-        raise RunnerError(f"invalid smoke providers: {raw!r}")
-    seen = list(dict.fromkeys(item.strip().lower() for item in items if item.strip()))
-    if not seen or any(p not in SMOKE_PROVIDERS for p in seen):
-        raise RunnerError(f"unsupported smoke provider(s) in {raw!r}; allowed: {', '.join(SMOKE_PROVIDERS)}")
-    return seen
-
-
-def validate_smoke_timeout(raw: float | int) -> float:
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-        raise RunnerError(f"invalid smoke timeout: {raw!r}")
-    val = float(raw)
-    if not math.isfinite(val) or val <= 0 or val > MAX_SMOKE_TIMEOUT:
-        raise RunnerError(f"smoke timeout must be between 0 and {int(MAX_SMOKE_TIMEOUT)}s: {raw!r}")
-    return val
 
 
 def _is_auth_error_text(text: str) -> bool:

@@ -31,7 +31,7 @@ from importlib import metadata
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from . import __version__, file_locks
+from . import __version__, file_locks, fleet_exec
 from .agent_rules import AGENT_RULES_PATH
 
 PACKAGE_NAME, PYPI_JSON_URL, SCHEMA_VERSION = "code-mower", "https://pypi.org/pypi/code-mower/json", "code_mower.selfUpdate.v1"
@@ -793,14 +793,13 @@ def _resolve_remote_runners_target(*, runners_host: str | None, runners_user: st
         if any(v is not None for v in (runners_user, runners_root, runners_venv_path)):
             raise SelfUpdateError("--runners-user, --runners-root, and --runners-venv-path require --runners-host")
         return None, None, None
-    from . import runners as _runners
     try:
-        effective_host = _runners.validate_host(runners_host)
+        effective_host = fleet_exec.validate_host(runners_host)
         if runners_user is not None:
             if "@" in effective_host or not isinstance(runners_user, str) or not runners_user or "@" in runners_user:
                 raise SelfUpdateError("--runners-user cannot be combined with a user@host value in --runners-host" if "@" in effective_host else f"invalid --runners-user: {runners_user!r}")
-            effective_host = _runners.validate_host(f"{runners_user}@{effective_host}")
-    except _runners.RunnerError as exc:
+            effective_host = fleet_exec.validate_host(f"{runners_user}@{effective_host}")
+    except fleet_exec.RunnerError as exc:
         raise SelfUpdateError(str(exc)) from exc
     return effective_host, _validate_remote_path("--runners-root", runners_root), _validate_remote_path("--runners-venv-path", runners_venv_path)
 def _maybe_runner_venv(*, target: str, check: bool, dry_run: bool = False, skip_runner_venv: bool, allow_downgrade: bool, run: Callable[..., subprocess.CompletedProcess[str]], env: Mapping[str, str] | None, home: Path | None, cli_version: str | None = None, refresh: bool = False) -> dict[str, Any] | None:
@@ -843,7 +842,6 @@ def _run_sync_rules_stage(*, check: bool, dry_run: bool, env: Mapping[str, str] 
     sync_home = _resolve_sync_home(home, env)
     global_cwd, err_rep = (sync_home if (sync_home is not None and sync_home.is_absolute()) else None), (lambda msg, code=None: {"ok": False, "status": "error", "dry_run": dry_run, "check": check, **({"error_code": code} if code else {}), "error": msg})  # noqa: E731
     from . import agent_sync_rules as _agent_sync_rules
-    from . import runners as _runners
     if post_install_info is not None and not check and not dry_run:
         code = "import sys, code_mower, code_mower.agent_setup as _a, code_mower.agent_sync_rules as _s, code_mower.self_update as _u; from importlib import metadata as _m; exp, cur = sys.argv[1], getattr(code_mower, '__version__', ''); dist = _m.version('code-mower') if exp else ''; pv = getattr(_u, '_parse_version', lambda v: v); sys.exit(f'installed CLI version changed before --sync-rules (expected {exp}, got {cur or \"unknown\"}/{dist})') if (exp and not (pv(cur) == pv(exp) == pv(dist))) else sys.exit(_a.main(sys.argv[3:]))"
         argv = [post_install_info.executable, "-P", "-c", code, target_version or "", "agent", "sync-rules", "--json"] if post_install_info.method in {"pip", "uv", "pipx"} else _installed_cli_argv(post_install_info, "agent", "sync-rules", "--json")
@@ -853,7 +851,7 @@ def _run_sync_rules_stage(*, check: bool, dry_run: bool, env: Mapping[str, str] 
         probe_env.update({"HOME": str(home), **({"USERPROFILE": str(home)} if os.name == "nt" else {})}) if home is not None else None
         with ExitStack() as tmp_stack:
             try:
-                tmp_stack.enter_context(_runners._venv_upgrade_lock(cli_venv, timeout_seconds=30.0)) if cli_venv is not None else None
+                tmp_stack.enter_context(fleet_exec._venv_upgrade_lock(cli_venv, timeout_seconds=30.0)) if cli_venv is not None else None
                 if _pending_out is not None:
                     tmp_cfg, real_sp = str(Path(tmp_stack.enter_context(tempfile.TemporaryDirectory(prefix="cm-sync-state-"))).resolve()), _agent_sync_rules.resolve_state_path(env=probe_env, home=home)
                     _lock_stack.enter_context(_agent_sync_rules._sync_lock(real_sp.parent / _agent_sync_rules.LOCK_FILENAME)) if _lock_stack is not None else None
@@ -875,7 +873,7 @@ def _run_sync_rules_stage(*, check: bool, dry_run: bool, env: Mapping[str, str] 
     with ExitStack() as sync_stack:
         if not check and not dry_run and verify_info is not None:
             try:
-                sync_stack.enter_context(_runners._venv_upgrade_lock(v_venv, timeout_seconds=30.0)) if (v_venv := _cli_venv_root(verify_info)) is not None else None
+                sync_stack.enter_context(fleet_exec._venv_upgrade_lock(v_venv, timeout_seconds=30.0)) if (v_venv := _cli_venv_root(verify_info)) is not None else None
                 if target_version and ((lv := _verify_installed_version(verify_info, run=run, env=env)) is None or _parse_version(lv) != _parse_version(target_version)):
                     return err_rep(f"installed CLI version changed before --sync-rules (expected {target_version}, got {lv or 'unknown'})")
             except (file_locks.FileLockError, OSError) as exc:
@@ -1002,9 +1000,8 @@ def run_self_update(
     if validated is None and _parse_version(current_version) >= _parse_version(target):
         up_ver = current_version
         if not dry_run and sync_rules:
-            from . import runners as _runners
             try:
-                with (_runners._venv_upgrade_lock(up_venv, timeout_seconds=30.0) if (up_venv := _cli_venv_root(info)) is not None else ExitStack()):
+                with (fleet_exec._venv_upgrade_lock(up_venv, timeout_seconds=30.0) if (up_venv := _cli_venv_root(info)) is not None else ExitStack()):
                     lv = _verify_installed_version(info, run=runner, env=env_map)
             except (file_locks.FileLockError, OSError) as exc:
                 return _ver_fail_report(target, None, f"unable to lock CLI venv for --sync-rules: {exc}", None)
@@ -1040,9 +1037,10 @@ def run_self_update(
         rv, sr, rh = _run_chained(target, allow_downgrade=validated is not None, cli_changing=_parse_version(current_version) != _parse_version(target))
         return _finalize_chained_report(info=info, current_version=current_version, target_version=target, new_version=target, check_only=False, dry_run=True, cli_status="dry_run", cli_avail=True, command=argv, command_env=cmd_env, cwd=cwd, runner_venv=rv, sync_rules=sr, runners_host=rh, allow_downgrade=validated is not None)
     cli_venv, live_already, verified, argv = _cli_venv_root(info), None, None, []
+    if not skip_runner_venv or remote_host is not None:
+        from . import runners as _preload_runners  # noqa: F401
     try:
-        from . import runners as _runners
-        with (_runners._venv_upgrade_lock(cli_venv, timeout_seconds=INSTALLER_TIMEOUT) if cli_venv is not None else ExitStack()):
+        with (fleet_exec._venv_upgrade_lock(cli_venv, timeout_seconds=INSTALLER_TIMEOUT) if cli_venv is not None else ExitStack()):
             if cli_venv is not None and (cli_venv / "pyvenv.cfg").is_file() and validated is None:
                 if (lv := _verify_installed_version(info, run=runner, env=env_map)) is None:
                     raise SelfUpdateError(f"unable to verify installed code-mower version in {cli_venv}; pass --version {target} to pin explicitly")

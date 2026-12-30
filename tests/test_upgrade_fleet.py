@@ -18,7 +18,7 @@ from unittest import mock
 if str(p := Path(__file__).resolve().parents[1] / "src") not in sys.path:
     sys.path.insert(0, str(p))
 
-from code_mower import __version__, doctor_fleet, fleet_thin_upgrade, runners, self_update, upgrade, upgrade_fleet, worker, worker_drain, worker_service, worker_upgrade  # noqa: E402
+from code_mower import __version__, doctor_fleet, fleet_exec, fleet_thin_upgrade, self_update, upgrade, upgrade_fleet, worker, worker_drain, worker_service, worker_upgrade  # noqa: E402
 
 SECRET_TOKEN = "worker-cred-val"
 DRAIN_TOKEN = "drain-cas-tok-" + ("8" * 16)
@@ -191,7 +191,7 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             self.assertEqual(upgrade_fleet._resolve_fleet_target_config(fleet_config=None, worker_host=None, skip_doctor=False, env={"HOME": str(home), "CODE_MOWER_FLEET_REPOS": "a/b"}, home=home).repos, ["a/b"])
             for bad_doc in ({"worker_host": "   "}, {"host": 123}, {"worker_host": "a.local", "host": "b.local"}, {"repos": ["not-a-repo"]}):
                 cfg.write_text(json.dumps(bad_doc), encoding="utf-8")
-                with self.assertRaises((ValueError, runners.RunnerError)):
+                with self.assertRaises((ValueError, fleet_exec.RunnerError)):
                     upgrade_fleet._resolve_fleet_target_config(fleet_config=cfg, worker_host=None, skip_doctor=False, env={"HOME": str(home)}, home=home)
 
             # _run_installed_cli_doctor checks __version__ BEFORE running doctor_fleet, forwards validated fleet_repos, strips ambient overrides, preserves PYTHONUSERBASE, and skips workers cleanly when worker_host is None.
@@ -261,7 +261,7 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "does not match requested version 9.9.9"):
                 upgrade_fleet.run_fleet_upgrade(apply=False, version="9.9.9", fleet_config=cfg, fetch_version=lambda: "3.2.0", env={"HOME": str(home)}, home=home)
             # Dry-run with self_update_fn=None probes on-disk CLI without locking venv and returns up_to_date without calling run_self_update.
-            with mock.patch.object(self_update, "_cli_venv_root", return_value=home / "venv"), mock.patch.object(runners, "_venv_upgrade_lock", side_effect=AssertionError("dry-run must not lock venv")), mock.patch.object(self_update, "_verify_installed_version", return_value="3.2.0"), mock.patch.object(self_update, "run_self_update", side_effect=AssertionError("must not call run_self_update when dry-run sees on-disk up_to_date")):
+            with mock.patch.object(self_update, "_cli_venv_root", return_value=home / "venv"), mock.patch.object(fleet_exec, "_venv_upgrade_lock", side_effect=AssertionError("dry-run must not lock venv")), mock.patch.object(self_update, "_verify_installed_version", return_value="3.2.0"), mock.patch.object(self_update, "run_self_update", side_effect=AssertionError("must not call run_self_update when dry-run sees on-disk up_to_date")):
                 dr_noop = upgrade_fleet.run_fleet_upgrade(apply=False, version="3.2.0", fleet_config=cfg, fetch_version=lambda: "3.2.0", run=no_local_worker, env={"HOME": str(home)}, home=home)
             self.assertEqual(next(s for s in dr_noop["steps"] if s["step"] == "local_cli")["status"], "up_to_date")
 
@@ -332,7 +332,7 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
                 finally:
                     lock_ev.append("lock_exit")
             pip_info = self_update.InstallInfo(method="pip", executable=sys.executable, reason="venv")
-            with mock.patch.object(self_update, "detect_installation", return_value=pip_info), mock.patch.object(self_update, "_cli_venv_root", return_value=home / "venv"), mock.patch.object(runners, "_venv_upgrade_lock", side_effect=_track_lock), mock.patch.object(self_update, "_verify_installed_version", return_value="3.1.0"):
+            with mock.patch.object(self_update, "detect_installation", return_value=pip_info), mock.patch.object(self_update, "_cli_venv_root", return_value=home / "venv"), mock.patch.object(fleet_exec, "_venv_upgrade_lock", side_effect=_track_lock), mock.patch.object(self_update, "_verify_installed_version", return_value="3.1.0"):
                 lk_rep = upgrade_fleet.run_fleet_upgrade(apply=True, version="3.2.0", fleet_config=cfg, worker_host="local", skip_cloud_gate=True, skip_worker=True, skip_doctor=True, fetch_version=lambda: "3.2.0", wait_for_simple_index_fn=ok_simple, worker_status_fn=lambda **_kw: (w_hits.__setitem__(0, w_hits[0] + 1), lock_ev.append(f"worker_check:{w_hits[0]}"), {"ok": True, "loaded": w_hits[0] >= 2, "running": w_hits[0] >= 2, "issues": []})[2], run=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not invoke installer when worker active under lock")), env=bound_env, home=home)
             self.assertEqual((lk_rep["ok"], "loaded/running" in next(s for s in lk_rep["steps"] if s["step"] == "local_cli")["error"], lock_ev), (False, True, ["lock_enter", "lock_exit", "worker_check:1", "lock_enter", "worker_check:2", "lock_exit"]))
             # Revalidates live PyPI availability right before installing CLI and after worker drain (resuming worker cleanly if yanked mid-drain).

@@ -244,6 +244,7 @@ PACKAGE_FILES = (
     ("src/code_mower/controller.py", "src/code_mower/controller.py", "core"),
     ("src/code_mower/doctor.py", "src/code_mower/doctor.py", "core"),
     ("src/code_mower/doctor_fleet.py", "src/code_mower/doctor_fleet.py", "core"),
+    ("src/code_mower/fleet_exec.py", "src/code_mower/fleet_exec.py", "core"),
     ("src/code_mower/fleet_gh_api.py", "src/code_mower/fleet_gh_api.py", "core"),
     ("src/code_mower/fleet_health_checks.py", "src/code_mower/fleet_health_checks.py", "core"),
     ("src/code_mower/fleet_heartbeat.py", "src/code_mower/fleet_heartbeat.py", "core"),

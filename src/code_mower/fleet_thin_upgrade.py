@@ -10,7 +10,7 @@ import re
 import sys
 from typing import Any
 
-from . import runners
+from . import fleet_exec
 from .doctor_checks.models import STATUS_FAIL, STATUS_PASS
 
 UPSTREAM_REPO = "codemower-ai/code-mower"
@@ -109,7 +109,7 @@ def main_fleet(argv: Sequence[str] | None = None) -> int:
                 fleet_config=args.fleet_config,
                 force=bool(args.force),
             )
-        except (ValueError, OSError, runners.RunnerError) as exc:
+        except (ValueError, OSError, fleet_exec.RunnerError) as exc:
             print(
                 json.dumps({"status": STATUS_FAIL, "error": str(exc)}, indent=2, sort_keys=True) if args.json else f"error: {exc}",
                 file=sys.stdout if args.json else sys.stderr,
