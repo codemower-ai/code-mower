@@ -230,22 +230,11 @@ def _reconciler_mod() -> Any:
 
 
 def _extract_p2_followup_findings(snapshot: PullRequestSnapshot, *, remaining_ids: Sequence[str], blocked_lanes: Sequence[str] = (), is_trusted_check_run: Callable[[Mapping[str, Any]], bool] | None, blocker_severities: Sequence[str]) -> tuple[p2_cap.P2FollowupFinding, ...]:
-    """Extract sanitized remaining P2 findings from newest winning current-head publications and Check Runs."""
+    """Extract sanitized remaining P2 findings from newest winning current-head Check Runs."""
     rec_mod = _reconciler_mod()
     remaining_set, blocked_set, target_sha = set(remaining_ids), set(blocked_lanes), snapshot.head_sha.lower()
     if not remaining_set: return ()  # noqa: E701
-    by_id, win_pub = {}, {}
-    for idx, c in enumerate(snapshot.comments):
-        if isinstance(c, Mapping) and str(((c.get("user") or {}).get("login")) or "").strip().lower() == "github-actions[bot]" and policy_parity._after_base_change(c, snapshot.latest_base_change_at) and (parsed := rec_mod._parse_publication_comment_binding(c, repo_id=snapshot.repo_id, pr_number=snapshot.pr_number, head_sha=target_sha)) is not None:
-            marker, run_id, comment_id, _ = parsed
-            if rec_mod._is_publication_comment_attested(snapshot, body=str(c.get("body") or ""), run_id=run_id, comment_id=comment_id, target_head_sha=target_sha) and (lane := rec_mod._normalize_audit_product_lane(str(marker.get("lane") or ""))) and (not blocked_set or lane in blocked_set):
-                sk, pts = (marker.get("created_at") if type(marker.get("created_at")) is int else 0, comment_id, idx), policy_parity.p2_cap._parse_timestamp(policy_parity.utc_iso_from_epoch(marker.get("created_at"), str(c.get("created_at") or "")))
-                if lane not in win_pub or sk >= win_pub[lane][0]: win_pub[lane] = (sk, marker, pts)  # noqa: E701
-    for lane, (_sk, marker, pts) in win_pub.items():
-        if str(marker.get("verdict") or "").strip().upper() == "BLOCKED" and isinstance(raw_f := marker.get("findings"), list):
-            for it in raw_f:
-                if isinstance(it, Mapping) and str(it.get("severity") or "").strip().upper() == "P2" and (fid := str(it.get("finding_id") or "").strip()) in remaining_set and (fid not in by_id or pts >= by_id[fid][0]):
-                    by_id[fid] = (pts, p2_cap.P2FollowupFinding(finding_id=fid, file=str(it.get("file") or ""), line=ln if type(ln := it.get("line")) is int and ln > 0 else None, summary=str(it.get("title") or ""), lane=lane))
+    by_id: dict[str, tuple[tuple[int, float], p2_cap.P2FollowupFinding]] = {}
     if is_trusted_check_run is not None:
         for (_sha, lane), (_k, run) in policy_parity._latest_trusted_check_runs(snapshot.check_runs, target_sha=target_sha, is_trusted_check_run=is_trusted_check_run, norm_lane=rec_mod._normalize_audit_product_lane, expected_pr_number=snapshot.pr_number).items():
             if (not blocked_set or lane in blocked_set) and str(run.get("status") or "").lower() == "completed" and str(run.get("conclusion") or "").lower() == "failure" and (ts := policy_parity._valid_check_run_ts(run)) and policy_parity._check_run_after_base_change(run, snapshot.latest_base_change_at) and (rows := policy_parity.parse_check_run_findings(run, expected_lane=lane, expected_pr_number=snapshot.pr_number, norm_lane=rec_mod._normalize_audit_product_lane, blocker_severities=blocker_severities)) is not None:
@@ -303,7 +292,7 @@ def _maybe_log_p2_cap_followup(reconciler: Any, snapshot: PullRequestSnapshot, c
         pa = str(snap.author or "").strip().lower()
         itcr = (lambda r: rec_mod._is_trusted_audit_check_run(r, pr_author=pa, trusted_creators_lower=cl, trusted_app_slugs_lower=sl)) if sl else None
         bsevs = policy_parity.effective_snapshot_blocker_severities(snap, rec_mod._snapshot_changed_paths(snap))
-        _, _, p2e, pbl = policy_parity.collect_publication_signals(snap, trusted_audit_authors=rec_mod.DEFAULT_TRUSTED_AUDIT_AUTHORS, exact_head_verdicts=ehv, collect_p2_history=True, parse_binding=rec_mod._parse_publication_comment_binding, is_attested=rec_mod._is_publication_comment_attested, norm_lane=rec_mod._normalize_audit_product_lane, allow_solo_owner_self=rec_mod._has_recognized_agent_builder_provenance(snap.labels), repo_owner=slug.split("/", 1)[0].lower() if "/" in slug else "", is_trusted_check_run=itcr, blocker_severities=bsevs)
+        _, _, p2e, pbl = policy_parity.collect_publication_signals(snap, exact_head_verdicts=ehv, collect_p2_history=True, norm_lane=rec_mod._normalize_audit_product_lane, allow_solo_owner_self=rec_mod._has_recognized_agent_builder_provenance(snap.labels), repo_owner=slug.split("/", 1)[0].lower() if "/" in slug else "", is_trusted_check_run=itcr, blocker_severities=bsevs)
         blk_lanes = sorted(ln for ln, st in ehv.items() if st == "blocked")
         if any(_excl(ln) for ln in blk_lanes): return None  # noqa: E701
         extra_lbls, p2e_filt, prot_p = set(snap.labels) | {f"builder:{v}" for v in contribs}, tuple(e for e in p2e if not _excl(e.lane)), tuple(dict.fromkeys((*DEFAULT_PROTECTED_PATH_PREFIXES, *snap.repo_policy.protected_paths)))

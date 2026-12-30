@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import KW_ONLY, dataclass, field
 from typing import Any
 
 from . import policy_parity
@@ -101,13 +101,13 @@ class PullRequestSnapshot:
     head_ref: str
     base_ref: str
     updated_at: str
+    _: KW_ONLY
     default_branch: str = ""
     changed_files: tuple[ChangedFileMetadata | Mapping[str, Any] | tuple[Any, ...] | str, ...] | None = None
     changed_files_incomplete: bool = False
     check_runs: tuple[Mapping[str, Any], ...] = ()
     commit_statuses: tuple[Mapping[str, Any], ...] = ()
     comments: tuple[Mapping[str, Any], ...] = ()
-    publication_runs: Mapping[int, Mapping[str, Any]] = field(default_factory=dict)
     actions_read_enabled: bool = False
     owner_approved: bool = False
     invalid_gate_override_reason: str | None = None

@@ -44,7 +44,7 @@ INSTALLATION_LIFECYCLE_EVENTS: frozenset[str] = frozenset(
     }
 )
 POLICY_INVALIDATION_EVENTS: frozenset[str] = frozenset({"push"})
-POLICY_CONFIG_PATHS: frozenset[str] = frozenset({".code-mower/policy.yml", "code-mower.yml"})
+POLICY_CONFIG_PATHS: frozenset[str] = frozenset({".code-mower/policy.yml"})
 _GITHUB_PUSH_COMMITS_TRUNCATION_LIMIT = 20
 
 

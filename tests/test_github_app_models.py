@@ -53,6 +53,8 @@ class ModelsExtractionTests(unittest.TestCase):
     def test_snapshot_defaults_and_verdict_to_dict(self) -> None:
         snap = PullRequestSnapshot("acme/r", 1, 7, "a" * 40, "open", False, "dev", (), "feat", "main", "")
         self.assertEqual(snap.gate_override_label, DEFAULT_GATE_OVERRIDE_LABEL)
+        with self.assertRaises(TypeError):
+            PullRequestSnapshot("acme/r", 1, 7, "a" * 40, "open", False, "dev", (), "feat", "main", "", "main")  # type: ignore[misc]
         verdict = GateVerdict(
             repo="acme/r",
             pr_number=7,

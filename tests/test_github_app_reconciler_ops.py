@@ -1447,114 +1447,20 @@ class ReconciliationOpsTests(ReconciliationTestCase):
         self.assertTrue(results["webhook"].stale_expected_head)
         self.assertTrue(results["webhook"].coalesced)
 
-    def test_audit_attestation_preserves_repo_private_visibility_for_structured_findings(
-        self,
-    ) -> None:
-        structured_findings = [
-            {
-                "finding_id": "F1",
-                "severity": "P3",
-                "file": "src/app.py",
-                "line": 12,
-                "title": "Minor naming suggestion",
-            }
-        ]
-
-        # 1. Public repo (base.repo.private is False): structured-findings publication PASSES!
-        pub_server = FakeGitHubServer(profile_name="active", allow_actions_read=True)
-        pub_server.set_pr(
-            "acme/widget",
-            41,
-            head_sha=SHA_A,
-            labels=("builder:codex",),
-            repo_private=False,
-        )
-        pub_server.set_checks(
-            "acme/widget",
-            SHA_A,
-            [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
-        )
-        pub_server.add_audit_publication_comment(
-            "acme/widget",
-            41,
-            lane="claude",
-            head_sha=SHA_A,
-            verdict="PASS",
-            comment_id=4101,
-            run_id=94101,
-            attested=True,
-            findings=structured_findings,
-        )
-        pub_rec = self._make_reconciler(
-            pub_server, profile_name="active", allow_actions_read=True
-        )
-        pub_res = pub_rec.reconcile_pr("acme/widget", 41, source="poll")
-        self.assertEqual(pub_res.status, "published")
-        self.assertEqual(pub_res.verdict.state, "success")
-
-        # 2. Private repo (base.repo.private is True): attested structured-findings publication PASSES!
-        priv_server = FakeGitHubServer(profile_name="active", allow_actions_read=True)
-        priv_server.set_pr(
-            "acme/widget",
-            42,
-            head_sha=SHA_B,
-            labels=("builder:codex",),
-            repo_private=True,
-        )
-        priv_server.set_checks(
-            "acme/widget",
-            SHA_B,
-            [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
-        )
-        priv_server.add_audit_publication_comment(
-            "acme/widget",
-            42,
-            lane="claude",
-            head_sha=SHA_B,
-            verdict="PASS",
-            comment_id=4201,
-            run_id=94201,
-            attested=True,
-            findings=structured_findings,
-        )
-        priv_rec = self._make_reconciler(
-            priv_server, profile_name="active", allow_actions_read=True
-        )
-        priv_res = priv_rec.reconcile_pr("acme/widget", 42, source="poll")
-        self.assertEqual(priv_res.status, "published")
-        self.assertEqual(priv_res.verdict.state, "success")
-
-        # 3. Private repo with UNATTESTED structured-findings publication: still REJECTED!
-        unk_server = FakeGitHubServer(profile_name="active", allow_actions_read=True)
-        unk_server.set_pr(
-            "acme/widget",
-            43,
-            head_sha=SHA_C,
-            labels=("builder:codex",),
-            repo_private=True,
-        )
-        unk_server.set_checks(
-            "acme/widget",
-            SHA_C,
-            [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
-        )
-        unk_server.add_audit_publication_comment(
-            "acme/widget",
-            43,
-            lane="claude",
-            head_sha=SHA_C,
-            verdict="PASS",
-            comment_id=4301,
-            run_id=94301,
-            attested=False,
-            findings=structured_findings,
-        )
-        unk_rec = self._make_reconciler(
-            unk_server, profile_name="active", allow_actions_read=True
-        )
-        unk_res = unk_rec.reconcile_pr("acme/widget", 43, source="poll")
-        self.assertEqual(unk_res.verdict.state, "pending")
-        self.assertEqual(unk_res.verdict.reasons, ("independent_review_required",))
+    def test_v4_private_repo_check_run_verdict_preserves_visibility_and_rejects_legacy_comment(self) -> None:
+        server = FakeGitHubServer(profile_name="active", allow_actions_read=False)
+        server.set_pr("acme/widget", 44, head_sha=SHA_A, labels=("builder:codex", "needs-claude-audit"), repo_private=True)
+        server.files[("acme/widget", 44)] = [{"filename": "src/app.py", "status": "modified", "additions": 3, "deletions": 1}]
+        server.set_checks("acme/widget", SHA_A, [{"name": "ci/unit", "status": "completed", "conclusion": "success"}])
+        server.comments[("acme/widget", 44)] = [{"id": 9901, "user": {"login": "github-actions[bot]"}, "created_at": "2026-12-07T00:01:00Z", "body": f'<!-- CODE_MOWER_AUDIT_PUBLICATION: {{"lane":"claude","verdict":"PASS","head_sha_start":"{SHA_A}","issue_number":44,"repo_id":101}} -->'}]
+        reconciler = self._make_reconciler(server, profile_name="active", allow_actions_read=False, trusted_audit_app_slugs=("code-mower-app",))
+        self.assertTrue(reconciler._build_snapshot("acme/widget", reconciler.client.get_pull_request("acme/widget", 44)).repo_private)
+        res_legacy = reconciler.reconcile_pr("acme/widget", 44)
+        self.assertEqual((res_legacy.verdict.state, res_legacy.verdict.reasons), ("pending", ("audit_pending",)))
+        server.add_attested_audit("acme/widget", SHA_A, lane="claude")
+        res_check = reconciler.reconcile_pr("acme/widget", 44)
+        self.assertEqual((res_check.verdict.state, res_check.verdict.reasons), ("success", ("gate_passed",)))
+        self.assertEqual([st["state"] for _, _, st in server.posted_statuses], ["pending", "success"])
 
     def test_scoped_installation_token_422_halts_with_owner_action_diagnostic(self) -> None:
         clock = FakeClock(1_770_000_000.0)

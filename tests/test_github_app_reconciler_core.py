@@ -19,10 +19,8 @@ from tests._github_app_test_helpers import (
     ReconciliationTestCase,
     _dummy_signer,
     _make_config,
-    _make_publication_run,
 )
 
-from code_mower import audit_publication
 from code_mower.github_app import (
     GATE_STATUS_CONTEXT,
     ChangedFileMetadata,
@@ -106,13 +104,7 @@ class ReconciliationCoreTests(ReconciliationTestCase):
             SHA_C,
             [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
         )
-        server.add_audit_publication_comment(
-            "acme/widget",
-            11,
-            lane="codex",
-            head_sha=SHA_C,
-            verdict="PASS",
-        )
+        server.add_attested_audit("acme/widget", SHA_C, lane="codex", verdict="PASS", pr_numbers=(11,))
         sweep1 = reconciler.poll_once()
         self.assertFalse(sweep1.halted)
         repo_res = sweep1.repositories[0]
@@ -152,7 +144,9 @@ class ReconciliationCoreTests(ReconciliationTestCase):
             if eval_calls["n"] == 1:
                 first_pass_entered.set()
                 release_first_pass.wait(timeout=5.0)
-            return default_metadata_gate_evaluator(snapshot)
+            return default_metadata_gate_evaluator(
+                snapshot, trusted_audit_app_slugs=("code-mower-app",)
+            )
 
         config = _make_config(
             profile_name="active", repos=("acme/widget",), allow_actions_read=True
@@ -369,36 +363,26 @@ class ReconciliationCoreTests(ReconciliationTestCase):
             head_ref="feat/x",
             base_ref="main",
             updated_at="2026-12-07T00:00:00Z",
+            default_branch="main",
+            changed_files=(ChangedFileMetadata("src/app.py", "modified", 5, 2),),
             check_runs=({"name": "ci", "status": "completed", "conclusion": "success"},),
         )
         verdict = default_metadata_gate_evaluator(label_only)
         self.assertEqual(verdict.state, "pending")
         self.assertEqual(verdict.reasons, ("audit_pending",))
 
-        # 2. Attested canonical CODE_MOWER_AUDIT_PUBLICATION comment for SHA_A passes SHA_A,
+        # 2. Trusted exact-HEAD check run for SHA_A passes SHA_A,
         #    but does NOT carry over when PR advances to SHA_B even if label remains!
-        wf_sha = "d" * 40
-        value_a = {
-            "schema": audit_publication.SCHEMA,
-            "repository_id": 101,
-            "pr_number": 10,
-            "head_sha_start": SHA_A,
-            "head_sha_end": SHA_A,
-            "lane": "claude",
-            "verdict": "PASS",
-            "created_at": 1_770_000_010,
-            "source_run_id": 5001,
-            "source_run_attempt": 1,
-            "source_job_id": 5002,
-        }
-        trusted_comment_a = {
+        trusted_check_a = {
             "id": 100,
-            "user": {"login": "github-actions[bot]"},
-            "body": audit_publication.render(value_a, {"id": 9100, "head_sha": wf_sha}, 100),
+            "name": "code-mower/audit/claude",
+            "head_sha": SHA_A,
+            "status": "completed",
+            "conclusion": "success",
+            "started_at": "2026-12-07T00:00:10Z",
+            "completed_at": "2026-12-07T00:00:11Z",
+            "app": {"slug": "code-mower-app"},
         }
-        pub_run_a = _make_publication_run(
-            value_a, run_id=9100, comment_id=100, workflow_head_sha=wf_sha
-        )
         pass_a = PullRequestSnapshot(
             repo="acme/widget",
             repo_id=101,
@@ -413,24 +397,30 @@ class ReconciliationCoreTests(ReconciliationTestCase):
             updated_at="2026-12-07T00:00:00Z",
             default_branch="main",
             changed_files=(ChangedFileMetadata("src/app.py", "modified", 5, 2),),
-            check_runs=({"name": "ci", "status": "completed", "conclusion": "success"},),
-            comments=(trusted_comment_a,),
-            publication_runs={9100: pub_run_a},
-            actions_read_enabled=True,
+            check_runs=(
+                {"name": "ci", "status": "completed", "conclusion": "success"},
+                trusted_check_a,
+            ),
         )
-        self.assertEqual(default_metadata_gate_evaluator(pass_a).state, "success")
+        self.assertEqual(
+            default_metadata_gate_evaluator(
+                pass_a, trusted_audit_app_slugs=("code-mower-app",)
+            ).state,
+            "success",
+        )
 
-        # After new commit SHA_B is pushed, stale SHA_A comment + label MUST fail closed to pending.
-        # Even a spoofed comment from an untrusted user for SHA_B MUST be rejected!
-        value_b = {**value_a, "head_sha_start": SHA_B, "head_sha_end": SHA_B, "created_at": 1_770_000_020}
-        spoofed_comment_b = {
+        # After new commit SHA_B is pushed, stale SHA_A check run + untrusted SHA_B check run
+        # + label MUST fail closed to pending.
+        spoofed_check_b = {
             "id": 101,
-            "user": {"login": "untrusted-contributor"},
-            "body": audit_publication.render(value_b, {"id": 9200, "head_sha": wf_sha}, 101),
+            "name": "code-mower/audit/claude",
+            "head_sha": SHA_B,
+            "status": "completed",
+            "conclusion": "success",
+            "started_at": "2026-12-07T00:01:10Z",
+            "completed_at": "2026-12-07T00:01:11Z",
+            "app": {"slug": "untrusted-app"},
         }
-        pub_run_b = _make_publication_run(
-            value_b, run_id=9200, comment_id=101, workflow_head_sha=wf_sha
-        )
         pushed_b = PullRequestSnapshot(
             repo="acme/widget",
             repo_id=101,
@@ -444,14 +434,20 @@ class ReconciliationCoreTests(ReconciliationTestCase):
             base_ref="main",
             updated_at="2026-12-07T00:01:00Z",
             default_branch="main",
-            check_runs=({"name": "ci", "status": "completed", "conclusion": "success"},),
-            comments=(trusted_comment_a, spoofed_comment_b),
-            publication_runs={9100: pub_run_a, 9200: pub_run_b},
-            actions_read_enabled=True,
+            changed_files=(ChangedFileMetadata("src/app.py", "modified", 5, 2),),
+            check_runs=(
+                {"name": "ci", "status": "completed", "conclusion": "success"},
+                trusted_check_a,
+                spoofed_check_b,
+            ),
         )
-        self.assertEqual(default_metadata_gate_evaluator(pushed_b).state, "pending")
+        verdict_pushed_b = default_metadata_gate_evaluator(
+            pushed_b, trusted_audit_app_slugs=("code-mower-app",)
+        )
+        self.assertEqual(verdict_pushed_b.state, "pending")
+        self.assertEqual(verdict_pushed_b.reasons, ("audit_pending",))
 
-        # 3. Self-audit exact-HEAD status from the PR's own builder lane cannot pass gate.
+        # 3. Self-audit exact-HEAD check run from the PR's own builder lane cannot pass gate.
         self_audit_b = PullRequestSnapshot(
             repo="acme/widget",
             repo_id=101,
@@ -464,16 +460,25 @@ class ReconciliationCoreTests(ReconciliationTestCase):
             head_ref="feat/x",
             base_ref="main",
             updated_at="2026-12-07T00:01:00Z",
-            check_runs=({"name": "ci", "status": "completed", "conclusion": "success"},),
-            commit_statuses=(
+            default_branch="main",
+            changed_files=(ChangedFileMetadata("src/app.py", "modified", 5, 2),),
+            check_runs=(
+                {"name": "ci", "status": "completed", "conclusion": "success"},
                 {
-                    "context": "code-mower/audit/codex",
-                    "state": "success",
-                    "creator": {"login": "github-actions[bot]"},
+                    "id": 102,
+                    "name": "code-mower/audit/codex",
+                    "head_sha": SHA_B,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "app": {"slug": "code-mower-app"},
                 },
             ),
         )
-        self.assertEqual(default_metadata_gate_evaluator(self_audit_b).state, "pending")
+        verdict_self_b = default_metadata_gate_evaluator(
+            self_audit_b, trusted_audit_app_slugs=("code-mower-app",)
+        )
+        self.assertEqual(verdict_self_b.state, "pending")
+        self.assertEqual(verdict_self_b.reasons, ("independent_review_required",))
 
     def test_audit_status_and_check_run_forgery_by_untrusted_or_author_is_rejected(self) -> None:
         # 1. By DEFAULT (empty trusted_audit_app_slugs=() and trusted_audit_creators=()),
@@ -522,6 +527,8 @@ class ReconciliationCoreTests(ReconciliationTestCase):
                 head_ref="feat/forge",
                 base_ref="main",
                 updated_at="2026-12-07T00:00:00Z",
+                default_branch="main",
+                changed_files=(ChangedFileMetadata("src/app.py", "modified", 5, 2),),
                 check_runs=({"name": "ci/unit", "status": "completed", "conclusion": "success"},),
                 commit_statuses=(forged_default_status,),
             )
@@ -543,6 +550,8 @@ class ReconciliationCoreTests(ReconciliationTestCase):
             head_ref="feat/forge",
             base_ref="main",
             updated_at="2026-12-07T00:00:00Z",
+            default_branch="main",
+            changed_files=(ChangedFileMetadata("src/app.py", "modified", 5, 2),),
             check_runs=({"name": "ci/unit", "status": "completed", "conclusion": "success"},),
             commit_statuses=(
                 {
@@ -552,13 +561,12 @@ class ReconciliationCoreTests(ReconciliationTestCase):
                 },
             ),
         )
-        self.assertEqual(
-            default_metadata_gate_evaluator(
-                self_status_snap,
-                trusted_audit_creators=("dev", "dedicated-audit-bot[bot]"),
-            ).state,
-            "pending",
+        verdict_self_status = default_metadata_gate_evaluator(
+            self_status_snap,
+            trusted_audit_creators=("dev", "dedicated-audit-bot[bot]"),
         )
+        self.assertEqual(verdict_self_status.state, "pending")
+        self.assertEqual(verdict_self_status.reasons, ("audit_pending",))
 
         # 3. By DEFAULT, github-actions check runs, untrusted app check runs, and missing-app
         #    check runs MUST ALL be rejected! Only explicit opt-in with a dedicated app passes.
@@ -608,23 +616,24 @@ class ReconciliationCoreTests(ReconciliationTestCase):
                 head_ref="feat/forge-check",
                 base_ref="main",
                 updated_at="2026-12-07T00:00:00Z",
+                default_branch="main",
+                changed_files=(ChangedFileMetadata("src/app.py", "modified", 5, 2),),
                 check_runs=(
                     {"name": "ci/unit", "status": "completed", "conclusion": "success"},
                     forged_check,
                 ),
             )
-            self.assertEqual(default_metadata_gate_evaluator(snap).state, "pending")
-            self.assertEqual(
-                default_metadata_gate_evaluator(
-                    snap,
-                    trusted_audit_app_slugs=("dedicated-audit-app",),
-                    trusted_audit_creators=("dedicated-audit-bot[bot]",),
-                ).state,
-                "pending",
+            verdict_default = default_metadata_gate_evaluator(snap)
+            self.assertEqual((verdict_default.state, verdict_default.reasons), ("pending", ("audit_pending",)))
+            verdict_optin = default_metadata_gate_evaluator(
+                snap,
+                trusted_audit_app_slugs=("dedicated-audit-app",),
+                trusted_audit_creators=("dedicated-audit-bot[bot]",),
             )
+            self.assertEqual((verdict_optin.state, verdict_optin.reasons), ("pending", ("audit_pending",)))
 
-        # 4. With explicit opt-in for a dedicated non-github-actions bot, untrusted forged status
-        #    arriving AFTER a trusted blocked status cannot override it.
+        # 4. With explicit opt-in for a dedicated non-github-actions app, untrusted forged check run
+        #    arriving AFTER a trusted blocked check run cannot override it.
         trusted_blocked_with_spoof = PullRequestSnapshot(
             repo="acme/widget",
             repo_id=101,
@@ -637,29 +646,39 @@ class ReconciliationCoreTests(ReconciliationTestCase):
             head_ref="feat/spoof-override",
             base_ref="main",
             updated_at="2026-12-07T00:00:00Z",
-            check_runs=({"name": "ci/unit", "status": "completed", "conclusion": "success"},),
-            commit_statuses=(
-                # Newer spoofed 'success' by PR author MUST be ignored!
+            default_branch="main",
+            changed_files=(ChangedFileMetadata("src/app.py", "modified", 5, 2),),
+            check_runs=(
+                {"name": "ci/unit", "status": "completed", "conclusion": "success"},
+                # Trusted 'failure' by dedicated opt-in app MUST remain authoritative!
                 {
-                    "context": "code-mower/audit/claude",
-                    "state": "success",
-                    "creator": {"login": "dev"},
+                    "id": 10,
+                    "name": "code-mower/audit/claude",
+                    "head_sha": SHA_A,
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "started_at": "2026-12-07T00:00:10Z",
+                    "app": {"slug": "dedicated-audit-app"},
                 },
-                # Trusted 'failure' by dedicated opt-in bot MUST remain authoritative!
+                # Newer spoofed 'success' by untrusted app or PR author MUST be ignored!
                 {
-                    "context": "code-mower/audit/claude",
-                    "state": "failure",
-                    "creator": {"login": "dedicated-audit-bot[bot]"},
+                    "id": 11,
+                    "name": "code-mower/audit/claude",
+                    "head_sha": SHA_A,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "started_at": "2026-12-07T00:01:00Z",
+                    "app": {"slug": "dedicated-audit-app"},
+                    "creator": {"login": "dev"},
                 },
             ),
         )
-        self.assertEqual(
-            default_metadata_gate_evaluator(
-                trusted_blocked_with_spoof,
-                trusted_audit_creators=("dedicated-audit-bot[bot]",),
-            ).state,
-            "failure",
+        verdict_spoof = default_metadata_gate_evaluator(
+            trusted_blocked_with_spoof,
+            trusted_audit_app_slugs=("dedicated-audit-app",),
+            trusted_audit_creators=("dedicated-audit-bot[bot]",),
         )
+        self.assertEqual((verdict_spoof.state, verdict_spoof.reasons), ("failure", ("audit_blocked",)))
 
     def test_audit_check_run_ordering_prefers_newer_in_progress_rerun_over_older_completed(
         self,
@@ -799,30 +818,17 @@ class ReconciliationCoreTests(ReconciliationTestCase):
     def test_affirmative_ci_evidence_required_rejects_zero_ci_and_unknown_conclusions(
         self,
     ) -> None:
-        wf_sha = "d" * 40
-        value = {
-            "schema": audit_publication.SCHEMA,
-            "repository_id": 101,
-            "pr_number": 88,
-            "head_sha_start": SHA_A,
-            "head_sha_end": SHA_A,
-            "lane": "claude",
-            "verdict": "PASS",
-            "created_at": 1_770_000_010,
-            "source_run_id": 7001,
-            "source_run_attempt": 1,
-            "source_job_id": 7002,
-        }
-        comment = {
+        audit_check = {
             "id": 880,
-            "user": {"login": "github-actions[bot]"},
-            "body": audit_publication.render(value, {"id": 9880, "head_sha": wf_sha}, 880),
+            "name": "code-mower/audit/claude",
+            "head_sha": SHA_A,
+            "status": "completed",
+            "conclusion": "success",
+            "started_at": "2026-12-07T00:00:10Z",
+            "app": {"slug": "code-mower-app"},
         }
-        pub_run = _make_publication_run(
-            value, run_id=9880, comment_id=880, workflow_head_sha=wf_sha
-        )
 
-        # 1. Zero non-gate/non-audit CI checks -> MUST stay pending even with attested audit PASS!
+        # 1. Zero non-gate/non-audit CI checks -> MUST stay pending even with trusted audit PASS!
         no_ci = PullRequestSnapshot(
             repo="acme/widget",
             repo_id=101,
@@ -836,13 +842,12 @@ class ReconciliationCoreTests(ReconciliationTestCase):
             base_ref="main",
             updated_at="2026-12-07T00:00:00Z",
             default_branch="main",
-            check_runs=(),
+            check_runs=(audit_check,),
             commit_statuses=(),
-            comments=(comment,),
-            publication_runs={9880: pub_run},
-            actions_read_enabled=True,
         )
-        verdict_no_ci = default_metadata_gate_evaluator(no_ci)
+        verdict_no_ci = default_metadata_gate_evaluator(
+            no_ci, trusted_audit_app_slugs=("code-mower-app",)
+        )
         self.assertEqual(verdict_no_ci.state, "pending")
         self.assertEqual(verdict_no_ci.reasons, ("ci_missing",))
         self.assertIn("affirmative CI", verdict_no_ci.description)
@@ -868,12 +873,12 @@ class ReconciliationCoreTests(ReconciliationTestCase):
                         "status": "completed",
                         "conclusion": unknown_conclusion,
                     },
+                    audit_check,
                 ),
-                comments=(comment,),
-                publication_runs={9880: pub_run},
-                actions_read_enabled=True,
             )
-            verdict_unknown = default_metadata_gate_evaluator(unknown_ci)
+            verdict_unknown = default_metadata_gate_evaluator(
+                unknown_ci, trusted_audit_app_slugs=("code-mower-app",)
+            )
             self.assertEqual(verdict_unknown.state, "pending")
             self.assertEqual(verdict_unknown.reasons, ("ci_pending",))
 
@@ -899,36 +904,26 @@ class ReconciliationCoreTests(ReconciliationTestCase):
                         "status": "completed",
                         "conclusion": ok_conclusion,
                     },
+                    audit_check,
                 ),
-                comments=(comment,),
-                publication_runs={9880: pub_run},
-                actions_read_enabled=True,
             )
-            self.assertEqual(default_metadata_gate_evaluator(ok_ci).state, "success")
+            self.assertEqual(
+                default_metadata_gate_evaluator(
+                    ok_ci, trusted_audit_app_slugs=("code-mower-app",)
+                ).state,
+                "success",
+            )
 
     def test_changed_files_missing_protected_path_and_test_integrity_guardrails(self) -> None:
-        wf_sha = "d" * 40
-        value = {
-            "schema": audit_publication.SCHEMA,
-            "repository_id": 101,
-            "pr_number": 91,
-            "head_sha_start": SHA_A,
-            "head_sha_end": SHA_A,
-            "lane": "claude",
-            "verdict": "PASS",
-            "created_at": 1_770_000_010,
-            "source_run_id": 7101,
-            "source_run_attempt": 1,
-            "source_job_id": 7102,
-        }
-        comment = {
+        audit_check = {
             "id": 910,
-            "user": {"login": "github-actions[bot]"},
-            "body": audit_publication.render(value, {"id": 9910, "head_sha": wf_sha}, 910),
+            "name": "code-mower/audit/claude",
+            "head_sha": SHA_A,
+            "status": "completed",
+            "conclusion": "success",
+            "started_at": "2026-12-07T00:00:10Z",
+            "app": {"slug": "code-mower-app"},
         }
-        pub_run = _make_publication_run(
-            value, run_id=9910, comment_id=910, workflow_head_sha=wf_sha
-        )
 
         def _snap(
             changed_files: Any,
@@ -949,15 +944,17 @@ class ReconciliationCoreTests(ReconciliationTestCase):
                 updated_at="2026-12-07T00:00:00Z",
                 default_branch="main",
                 changed_files=changed_files,
-                check_runs=({"name": "ci/unit", "status": "completed", "conclusion": "success"},),
-                comments=(comment,),
-                publication_runs={9910: pub_run},
-                actions_read_enabled=True,
+                check_runs=(
+                    {"name": "ci/unit", "status": "completed", "conclusion": "success"},
+                    audit_check,
+                ),
                 owner_approved=owner_approved,
             )
 
         # (a) Missing changed-file metadata -> fail closed pending (never success).
-        missing_verdict = default_metadata_gate_evaluator(_snap(None))
+        missing_verdict = default_metadata_gate_evaluator(
+            _snap(None), trusted_audit_app_slugs=("code-mower-app",)
+        )
         self.assertEqual(missing_verdict.state, "pending")
         self.assertEqual(missing_verdict.reasons, ("policy_evidence_unavailable",))
 
@@ -969,7 +966,8 @@ class ReconciliationCoreTests(ReconciliationTestCase):
             ".code-mower/config.yml",
         ):
             prot_verdict = default_metadata_gate_evaluator(
-                _snap((ChangedFileMetadata(protected_path, "modified", 3, 1),))
+                _snap((ChangedFileMetadata(protected_path, "modified", 3, 1),)),
+                trusted_audit_app_slugs=("code-mower-app",),
             )
             self.assertEqual(prot_verdict.state, "pending")
             self.assertEqual(prot_verdict.reasons, ("protected_path_owner_approval_required",))
@@ -979,7 +977,8 @@ class ReconciliationCoreTests(ReconciliationTestCase):
                     _snap(
                         (ChangedFileMetadata(protected_path, "modified", 3, 1),),
                         owner_approved=True,
-                    )
+                    ),
+                    trusted_audit_app_slugs=("code-mower-app",),
                 ).state,
                 "success",
             )
@@ -990,13 +989,16 @@ class ReconciliationCoreTests(ReconciliationTestCase):
             ChangedFileMetadata("tests/test_auth.py", "modified", 0, 20),
             ChangedFileMetadata("src/auth_test.ts", "removed", 0, 12),
         ):
-            ti_verdict = default_metadata_gate_evaluator(_snap((bad_test_file,)))
+            ti_verdict = default_metadata_gate_evaluator(
+                _snap((bad_test_file,)), trusted_audit_app_slugs=("code-mower-app",)
+            )
             self.assertEqual(ti_verdict.state, "failure")
             self.assertEqual(ti_verdict.reasons, ("test_integrity_guard_triggered",))
 
         # Normal test modification (additions > 0) passes cleanly!
         ok_test_edit = default_metadata_gate_evaluator(
-            _snap((ChangedFileMetadata("tests/test_auth.py", "modified", 10, 4),))
+            _snap((ChangedFileMetadata("tests/test_auth.py", "modified", 10, 4),)),
+            trusted_audit_app_slugs=("code-mower-app",),
         )
         self.assertEqual(ok_test_edit.state, "success")
 
@@ -1025,7 +1027,16 @@ class ReconciliationCoreTests(ReconciliationTestCase):
         self.assertEqual(res.verdict.reasons, ("protected_path_owner_approval_required",))
 
     def test_commit_statuses_included_in_ci_verdict_latest_per_context(self) -> None:
-        opt_in_creators = ("dedicated-audit-bot[bot]",)
+        opt_in_apps = ("code-mower-app",)
+        audit_check = {
+            "id": 201,
+            "name": "code-mower/audit/claude",
+            "head_sha": SHA_A,
+            "status": "completed",
+            "conclusion": "success",
+            "started_at": "2026-12-07T00:00:10Z",
+            "app": {"slug": "code-mower-app"},
+        }
         # Failing CI commit status blocks gate even with passing check_runs + exact-HEAD audit.
         failing_status = PullRequestSnapshot(
             repo="acme/widget",
@@ -1039,19 +1050,17 @@ class ReconciliationCoreTests(ReconciliationTestCase):
             head_ref="feat/b",
             base_ref="main",
             updated_at="2026-12-07T00:00:00Z",
-            check_runs=({"name": "ci/gh", "status": "completed", "conclusion": "success"},),
+            check_runs=(
+                {"name": "ci/gh", "status": "completed", "conclusion": "success"},
+                audit_check,
+            ),
             commit_statuses=(
                 {"context": "code-mower/gate", "state": "failure"},
                 {"context": "ci/buildkite", "state": "failure"},
-                {
-                    "context": "code-mower/audit/claude",
-                    "state": "success",
-                    "creator": {"login": "dedicated-audit-bot[bot]"},
-                },
             ),
         )
         verdict_fail = default_metadata_gate_evaluator(
-            failing_status, trusted_audit_creators=opt_in_creators
+            failing_status, trusted_audit_app_slugs=opt_in_apps
         )
         self.assertEqual(verdict_fail.state, "failure")
         self.assertEqual(verdict_fail.reasons, ("ci_failed",))
@@ -1069,17 +1078,11 @@ class ReconciliationCoreTests(ReconciliationTestCase):
             head_ref="feat/b",
             base_ref="main",
             updated_at="2026-12-07T00:00:00Z",
-            commit_statuses=(
-                {"context": "ci/circle", "state": "pending"},
-                {
-                    "context": "code-mower/audit/claude",
-                    "state": "success",
-                    "creator": {"login": "dedicated-audit-bot[bot]"},
-                },
-            ),
+            check_runs=(audit_check,),
+            commit_statuses=({"context": "ci/circle", "state": "pending"},),
         )
         verdict_pending = default_metadata_gate_evaluator(
-            pending_status, trusted_audit_creators=opt_in_creators
+            pending_status, trusted_audit_app_slugs=opt_in_apps
         )
         self.assertEqual(verdict_pending.state, "pending")
         self.assertEqual(verdict_pending.reasons, ("ci_pending",))
@@ -1098,19 +1101,15 @@ class ReconciliationCoreTests(ReconciliationTestCase):
             base_ref="main",
             updated_at="2026-12-07T00:00:00Z",
             changed_files=(ChangedFileMetadata("src/app.py", "modified", 5, 2),),
+            check_runs=(audit_check,),
             commit_statuses=(
                 {"context": "code-mower/gate", "state": "failure"},
                 {"context": "ci/buildkite", "state": "success"},
                 {"context": "ci/buildkite", "state": "failure"},
-                {
-                    "context": "code-mower/audit/claude",
-                    "state": "success",
-                    "creator": {"login": "dedicated-audit-bot[bot]"},
-                },
             ),
         )
         verdict_ok = default_metadata_gate_evaluator(
-            recovered_status, trusted_audit_creators=opt_in_creators
+            recovered_status, trusted_audit_app_slugs=opt_in_apps
         )
         self.assertEqual(verdict_ok.state, "success")
 
@@ -1412,164 +1411,6 @@ class ReconciliationCoreTests(ReconciliationTestCase):
 
         self.assertEqual(published_by_order[0], published_by_order[1])
 
-    def test_unattested_audit_publication_comment_is_not_accepted_as_pass(self) -> None:
-        # 1. Raw CODE_MOWER_AUDIT_PUBLICATION comment with NO matching completed-success
-        #    publication workflow run/receipt MUST NOT be accepted as PASS (stays pending)
-        #    even when actions_read_enabled=True!
-        server = FakeGitHubServer(profile_name="active", allow_actions_read=True)
-        server.set_pr(
-            "acme/widget",
-            51,
-            head_sha=SHA_A,
-            labels=("builder:codex", "needs-claude-audit"),
-        )
-        server.set_checks(
-            "acme/widget",
-            SHA_A,
-            [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
-        )
-        server.add_audit_publication_comment(
-            "acme/widget",
-            51,
-            lane="claude",
-            head_sha=SHA_A,
-            verdict="PASS",
-            comment_id=510,
-            run_id=9510,
-            attested=False,
-        )
-        reconciler = self._make_reconciler(server, profile_name="active")
-        res_unattested = reconciler.reconcile_pr("acme/widget", 51, source="poll")
-        self.assertEqual(res_unattested.verdict.state, "pending")
-        self.assertEqual(res_unattested.verdict.reasons, ("audit_pending",))
-
-        # 2. Failed, in-progress, wrong-workflow, wrong-branch, rerun, or mismatched-job
-        #    real workflow-run provenance MUST NEVER pass!
-        wf_sha = "d" * 40
-        value = {
-            "schema": audit_publication.SCHEMA,
-            "repository_id": 101,
-            "pr_number": 52,
-            "head_sha_start": SHA_A,
-            "head_sha_end": SHA_A,
-            "lane": "claude",
-            "verdict": "PASS",
-            "created_at": 1_770_000_050,
-            "source_run_id": 6001,
-            "source_run_attempt": 1,
-            "source_job_id": 6002,
-        }
-        comment = {
-            "id": 520,
-            "user": {"login": "github-actions[bot]"},
-            "body": audit_publication.render(value, {"id": 9520, "head_sha": wf_sha}, 520),
-        }
-        base_run = _make_publication_run(
-            value, run_id=9520, comment_id=520, workflow_head_sha=wf_sha
-        )
-
-        # Even if a raw check-run happens to carry the receipt name, without real Actions
-        # workflow-run provenance in snapshot.publication_runs it MUST NOT pass!
-        check_run_only_snap = PullRequestSnapshot(
-            repo="acme/widget",
-            repo_id=101,
-            pr_number=52,
-            head_sha=SHA_A,
-            state="open",
-            draft=False,
-            author="dev",
-            labels=("builder:codex", "needs-claude-audit"),
-            head_ref="feat/x",
-            base_ref="main",
-            updated_at="2026-12-07T00:00:00Z",
-            default_branch="main",
-            changed_files=(ChangedFileMetadata("src/app.py", "modified", 5, 2),),
-            check_runs=(
-                {"name": "ci/unit", "status": "completed", "conclusion": "success"},
-                {
-                    "id": 9521,
-                    "name": audit_publication.receipt_name(value, 520),
-                    "head_sha": wf_sha,
-                    "status": "completed",
-                    "conclusion": "success",
-                    "details_url": "https://github.com/acme/widget/actions/runs/9520/job/9521",
-                    "app": {"slug": "github-actions"},
-                },
-            ),
-            comments=(comment,),
-            actions_read_enabled=True,
-        )
-        verdict_cr_only = default_metadata_gate_evaluator(check_run_only_snap)
-        self.assertEqual(verdict_cr_only.state, "pending")
-        self.assertEqual(verdict_cr_only.reasons, ("audit_pending",))
-
-        for bad_run in (
-            {**base_run, "status": "in_progress", "conclusion": None},
-            {**base_run, "status": "completed", "conclusion": "failure"},
-            {**base_run, "path": ".github/workflows/untrusted.yml"},
-            {**base_run, "name": "Untrusted Workflow"},
-            {**base_run, "event": "pull_request"},
-            {**base_run, "head_branch": "feat/attacker"},
-            {**base_run, "run_attempt": 2},
-            {
-                **base_run,
-                "publication_jobs": [
-                    {
-                        "id": 9820,
-                        "run_id": 9520,
-                        "name": audit_publication.receipt_name(value, 520),
-                        "status": "completed",
-                        "conclusion": "failure",
-                    }
-                ],
-            },
-            {**base_run, "publication_jobs": []},
-        ):
-            bad_snap = PullRequestSnapshot(
-                repo="acme/widget",
-                repo_id=101,
-                pr_number=52,
-                head_sha=SHA_A,
-                state="open",
-                draft=False,
-                author="dev",
-                labels=("builder:codex", "needs-claude-audit"),
-                head_ref="feat/x",
-                base_ref="main",
-                updated_at="2026-12-07T00:00:00Z",
-                default_branch="main",
-                changed_files=(ChangedFileMetadata("src/app.py", "modified", 5, 2),),
-                check_runs=({"name": "ci/unit", "status": "completed", "conclusion": "success"},),
-                comments=(comment,),
-                publication_runs={9520: bad_run},
-                actions_read_enabled=True,
-            )
-            bad_verdict = default_metadata_gate_evaluator(bad_snap)
-            self.assertEqual(bad_verdict.state, "pending")
-            self.assertEqual(bad_verdict.reasons, ("audit_pending",))
-
-        # 3. Completed-success real workflow run with matching receipt job passes cleanly!
-        ok_run_snap = PullRequestSnapshot(
-            repo="acme/widget",
-            repo_id=101,
-            pr_number=52,
-            head_sha=SHA_A,
-            state="open",
-            draft=False,
-            author="dev",
-            labels=("builder:codex", "needs-claude-audit"),
-            head_ref="feat/x",
-            base_ref="main",
-            updated_at="2026-12-07T00:00:00Z",
-            default_branch="main",
-            changed_files=(ChangedFileMetadata("src/app.py", "modified", 5, 2),),
-            check_runs=({"name": "ci/unit", "status": "completed", "conclusion": "success"},),
-            comments=(comment,),
-            publication_runs={9520: base_run},
-            actions_read_enabled=True,
-        )
-        self.assertEqual(default_metadata_gate_evaluator(ok_run_snap).state, "success")
-
     def test_concurrent_webhook_and_poll_serialize_on_shared_head_without_stale_publish(self) -> None:
         server = FakeGitHubServer(profile_name="active", allow_actions_read=True)
         server.set_pr(
@@ -1763,122 +1604,48 @@ class ReconciliationCoreTests(ReconciliationTestCase):
         self.assertEqual(len(caught), 1)
         self.assertEqual(reconciler._head_locks, {})
 
-    def test_publication_receipt_fetch_prioritizes_five_most_recent_workflow_runs(self) -> None:
-        server = FakeGitHubServer(profile_name="active", allow_actions_read=True)
-        server.set_pr(
-            "acme/widget",
-            61,
-            head_sha=SHA_A,
-            labels=("builder:codex", "needs-claude-audit"),
-        )
-        server.set_checks(
-            "acme/widget",
-            SHA_A,
-            [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
-        )
-        # 5 older BLOCKED publication comments on 5 distinct workflow run_ids,
-        # followed by a 6th (newest) PASS publication comment on a 6th distinct run_id!
-        for idx in range(1, 6):
-            server.add_audit_publication_comment(
-                "acme/widget",
-                61,
-                lane="claude",
-                head_sha=SHA_A,
-                verdict="BLOCKED",
-                created_at=1_770_000_000 + idx * 10,
-                comment_id=600 + idx,
-                run_id=9600 + idx,
-                workflow_head_sha=f"{idx:040x}",
-                attested=True,
-            )
-        newest_wf_sha = f"{6:040x}"
-        server.add_audit_publication_comment(
-            "acme/widget",
-            61,
-            lane="claude",
-            head_sha=SHA_A,
-            verdict="PASS",
-            created_at=1_770_000_100,
-            comment_id=606,
-            run_id=9606,
-            workflow_head_sha=newest_wf_sha,
-            attested=True,
-        )
-
-        reconciler = self._make_reconciler(server, profile_name="active")
-        res = reconciler.reconcile_pr("acme/widget", 61, source="poll")
-        self.assertEqual(res.status, "published")
-        self.assertEqual(res.verdict.state, "success")
-        self.assertEqual(server.statuses[("acme/widget", SHA_A)][0]["state"], "success")
-
-    def test_actions_read_disabled_blocks_actions_api_and_keeps_publication_comment_pending(
+    def test_actions_read_disabled_blocks_actions_api_and_restricts_when_enabled(
         self,
     ) -> None:
-        # 1. By default (actions_read_enabled=False), GET /actions/runs/{id} and /jobs MUST be
+        # 1. By default (actions_read_enabled=False), GET /actions/runs/{id} MUST be
         #    blocked at _validate_request_policy() with PermissionProfileError!
         server = FakeGitHubServer(profile_name="active", allow_actions_read=False)
-        server.set_pr(
-            "acme/widget",
-            70,
-            head_sha=SHA_A,
-            labels=("builder:codex", "needs-claude-audit"),
-        )
-        server.set_checks(
-            "acme/widget",
-            SHA_A,
-            [{"name": "ci/unit", "status": "completed", "conclusion": "success"}],
-        )
-        server.add_audit_publication_comment(
-            "acme/widget",
-            70,
-            lane="claude",
-            head_sha=SHA_A,
-            verdict="PASS",
-            comment_id=700,
-            run_id=9700,
-            attested=True,
-        )
+        server.workflow_runs[("acme/widget", 9700)] = {
+            "id": 9700,
+            "path": ".github/workflows/ci.yml",
+            "status": "completed",
+            "conclusion": "success",
+            "repository": {"id": 101, "full_name": "acme/widget"},
+        }
         reconciler_off = self._make_reconciler(
             server, profile_name="active", allow_actions_read=False
         )
         self.assertFalse(reconciler_off.client.actions_read_enabled)
+        self.assertFalse(hasattr(reconciler_off.client, "list_workflow_run_jobs"))
+        self.assertFalse(hasattr(reconciler_off.client, "get_publication_workflow_run"))
         with self.assertRaises(PermissionProfileError):
             reconciler_off.client.request("GET", "/repos/acme/widget/actions/runs/9700")
         with self.assertRaises(PermissionProfileError):
             reconciler_off.client.request("GET", "/repos/acme/widget/actions/runs/9700/jobs")
         with self.assertRaises(PermissionProfileError):
             reconciler_off.client.get_workflow_run("acme/widget", 9700)
-        with self.assertRaises(PermissionProfileError):
-            reconciler_off.client.list_workflow_run_jobs("acme/widget", 9700)
 
-        # 2. Even though server has a valid workflow run, with actions_read_enabled=False the
-        #    reconciler MUST NOT call /actions/runs/... and MUST keep the PR fail-closed pending
-        #    with diagnostic reason "unattested_publication_comment_actions_read_disabled"!
-        res_off = reconciler_off.reconcile_pr("acme/widget", 70, source="poll")
-        self.assertEqual(res_off.verdict.state, "pending")
-        self.assertIn(
-            "unattested_publication_comment_actions_read_disabled", res_off.verdict.reasons
-        )
-        self.assertEqual(server.statuses[("acme/widget", SHA_A)][0]["state"], "pending")
-
-        # 3. Enabling actions_read_enabled=True fetches real GET /actions/runs/{id} + /jobs,
-        #    attests via audit_publication.attested(), and still blocks other /actions/* paths!
+        # 2. Enabling actions_read_enabled=True allows ONLY GET /actions/runs/{id}
+        #    (for CI housekeeping workflow verification) and blocks /jobs and other /actions/* paths!
         server.allow_actions_read = True
         reconciler_on = self._make_reconciler(
             server, profile_name="active", allow_actions_read=True
         )
         self.assertTrue(reconciler_on.client.actions_read_enabled)
+        self.assertEqual(reconciler_on.client.get_workflow_run("acme/widget", 9700)["id"], 9700)
+        with self.assertRaises(PermissionProfileError):
+            reconciler_on.client.request("GET", "/repos/acme/widget/actions/runs/9700/jobs")
         with self.assertRaises(PermissionProfileError):
             reconciler_on.client.request("GET", "/repos/acme/widget/actions/workflows")
         with self.assertRaises(PermissionProfileError):
             reconciler_on.client.request("GET", "/repos/acme/widget/actions/secrets")
         with self.assertRaises(PermissionProfileError):
             reconciler_on.client.request("POST", "/repos/acme/widget/actions/runs/9700/rerun")
-
-        res_on = reconciler_on.reconcile_pr("acme/widget", 70, source="poll")
-        self.assertEqual(res_on.status, "published")
-        self.assertEqual(res_on.verdict.state, "success")
-        self.assertEqual(server.statuses[("acme/widget", SHA_A)][0]["state"], "success")
 
     def test_github_actions_is_explicitly_forbidden_in_trusted_audit_allowlists(self) -> None:
         snap = PullRequestSnapshot(
@@ -2318,7 +2085,7 @@ class ReconciliationCoreTests(ReconciliationTestCase):
         from code_mower.github_app import gate_evaluator, reconciler
 
         exported = (
-            "AUDIT_STATUS_PREFIX", "DEFAULT_TRUSTED_AUDIT_AUTHORS", "DEFAULT_TRUSTED_AUDIT_APP_SLUGS",
+            "AUDIT_STATUS_PREFIX", "DEFAULT_TRUSTED_AUDIT_APP_SLUGS",
             "DEFAULT_TRUSTED_AUDIT_CREATORS", "FORBIDDEN_TRUSTED_AUDIT_APP_SLUGS", "FORBIDDEN_TRUSTED_AUDIT_CREATORS",
             "RECOGNIZED_BUILDER_LANES", "NON_TERMINAL_CHECK_STATUSES", "PASSING_CHECK_CONCLUSIONS",
             "FAILING_CHECK_CONCLUSIONS", "_OWNER_HOLD_LABELS", "_INTERNAL_HOUSEKEEPING_CHECK_RE",
@@ -2328,10 +2095,7 @@ class ReconciliationCoreTests(ReconciliationTestCase):
             "_has_recognized_agent_builder_provenance", "_builder_vendors", "_build_canonical_lane_aliases",
             "_AUDIT_LANE_ALIASES", "_CANONICAL_LANE_SUFFIXES", "_normalize_audit_product_lane",
             "_normalize_audit_lane", "_merge_lane_state",
-            "_AUDIT_RUN_MARKER_RE", "_PUBLICATION_WORKFLOW_LINE_RE",
-            "_parse_publication_comment_binding", "_is_publication_comment_attested",
-            "_has_unattested_publication_comment_without_actions_read",
-            "_is_trusted_audit_status", "_is_trusted_audit_check_run",
+            "_is_trusted_audit_check_run",
             "validate_trusted_audit_identities",
             "_DECISIVE_REVIEW_STATES", "has_exact_head_owner_approval",
             "_has_owner_changes_requested", "_allow_solo_org",
@@ -2343,6 +2107,13 @@ class ReconciliationCoreTests(ReconciliationTestCase):
         )
         for name in exported:
             self.assertIs(getattr(reconciler, name), getattr(gate_evaluator, name), name)
+        for removed in (
+            "DEFAULT_TRUSTED_AUDIT_AUTHORS", "_AUDIT_RUN_MARKER_RE", "_PUBLICATION_WORKFLOW_LINE_RE",
+            "_parse_publication_comment_binding", "_is_publication_comment_attested",
+            "_has_unattested_publication_comment_without_actions_read", "_is_trusted_audit_status",
+        ):
+            self.assertFalse(hasattr(gate_evaluator, removed), removed)
+            self.assertFalse(hasattr(reconciler, removed), removed)
         self.assertEqual(gate_evaluator._normalize_audit_lane("codex-audit"), "codex")
         self.assertEqual(gate_evaluator._merge_lane_state("pass", "blocked"), "blocked")
         self.assertTrue(gate_evaluator._is_internal_code_mower_check(GATE_STATUS_CONTEXT, is_check_run=False))

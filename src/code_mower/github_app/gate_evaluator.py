@@ -35,19 +35,9 @@ from .models import (
 from .profiles import ALLOWED_GATE_STATUS_CONTEXTS
 
 AUDIT_STATUS_PREFIX = "code-mower/audit/"
-DEFAULT_TRUSTED_AUDIT_AUTHORS: frozenset[str] = frozenset(
-    {
-        "github-actions[bot]",
-        "codex-audit-bot",
-        "codex-audit-bot[bot]",
-        "claude-audit-bot",
-        "claude-audit-bot[bot]",
-    }
-)
 # Empty by default so PR-branch workflows (running as github-actions / github-actions[bot])
-# can NEVER forge code-mower/audit/<lane> commit statuses or check-runs. By default ONLY
-# attested CODE_MOWER_AUDIT_PUBLICATION comments (when actions: read is opted in) or
-# dedicated non-github-actions reviewer Apps configured explicitly are accepted.
+# can NEVER forge code-mower/audit/<lane> check-runs. Only dedicated non-github-actions
+# reviewer/Cloud Gate Apps configured explicitly via trusted_audit_app_slugs are accepted.
 DEFAULT_TRUSTED_AUDIT_APP_SLUGS: tuple[str, ...] = ()
 DEFAULT_TRUSTED_AUDIT_CREATORS: tuple[str, ...] = ()
 FORBIDDEN_TRUSTED_AUDIT_APP_SLUGS: frozenset[str] = frozenset(
@@ -264,191 +254,6 @@ def _merge_lane_state(existing: str | None, incoming: str) -> str:
     if "pending" in {existing, incoming}:
         return "pending"
     return "pass"
-
-
-_AUDIT_RUN_MARKER_RE = re.compile(
-    r"<!--\s*CODE_MOWER_AUDIT_RUN:\s*run_id=([1-9][0-9]*)\s+"
-    r"comment_id=([1-9][0-9]*)\s+body_sha256=([0-9a-f]{64})\s*-->"
-)
-_PUBLICATION_WORKFLOW_LINE_RE = re.compile(
-    r"Publication workflow:\s*`"
-    + re.escape(audit_publication.WORKFLOW)
-    + r"`\s*at\s*`([0-9a-f]{40})`"
-)
-
-
-def _parse_publication_comment_binding(
-    comment: Mapping[str, Any],
-    *,
-    repo_id: int | None,
-    pr_number: int,
-    head_sha: str | None,
-) -> tuple[dict[str, Any], int, int, str] | None:
-    """Parse and strictly validate canonical ``CODE_MOWER_AUDIT_PUBLICATION`` comment bindings."""
-
-    body = str(comment.get("body") or "")
-    if audit_publication.MARKER not in body:
-        return None
-    comment_id = comment.get("id")
-    if type(comment_id) is not int or comment_id <= 0:
-        return None
-    if type(repo_id) is not int or repo_id <= 0:
-        return None
-    try:
-        value = audit_publication.metadata(body)
-    except (ValueError, TypeError, KeyError, AttributeError, UnicodeError):
-        return None
-    if (
-        value["repository_id"] != repo_id
-        or value["pr_number"] != pr_number
-        or str(value["head_sha_start"]).lower() != str(value["head_sha_end"]).lower()
-        or (head_sha is not None and str(value["head_sha_start"]).lower() != head_sha.lower())
-    ):
-        return None
-
-    run_matches = list(_AUDIT_RUN_MARKER_RE.finditer(body))
-    if len(run_matches) != 1:
-        return None
-    run_id = int(run_matches[0].group(1))
-    marker_comment_id = int(run_matches[0].group(2))
-    if marker_comment_id != comment_id:
-        return None
-
-    wf_matches = list(_PUBLICATION_WORKFLOW_LINE_RE.finditer(body))
-    if len(wf_matches) != 1:
-        return None
-    workflow_head_sha = wf_matches[0].group(1).lower()
-
-    try:
-        body_matches = audit_publication.matches_rendered_body(
-            body,
-            value,
-            {"id": run_id, "head_sha": workflow_head_sha},
-            comment_id,
-        )
-    except (ValueError, TypeError, KeyError, AttributeError, UnicodeError):
-        return None
-    if not body_matches:
-        return None
-    return value, run_id, comment_id, workflow_head_sha
-
-
-def _is_publication_comment_attested(
-    snapshot: PullRequestSnapshot,
-    *,
-    body: str,
-    run_id: int,
-    comment_id: int,
-    target_head_sha: str | None = None,
-) -> bool:
-    """Verify completed-success publication workflow attestation via real Actions run data.
-
-    Mirrors ``audit_publication.attested()`` (fail-closed): requires real workflow
-    run + jobs provenance fetched from ``GET /actions/runs/{run_id}`` and
-    ``/actions/runs/{run_id}/jobs`` (enabled via optional ``actions: read``).
-    A raw comment whose publication workflow failed, is still running, lacks a
-    matching completed-success receipt job, or was collected with
-    ``actions_read_enabled=False`` is NEVER accepted as authoritative.
-    """
-
-    run = snapshot.publication_runs.get(run_id)
-    if not isinstance(run, Mapping) or run.get("id") != run_id:
-        return False
-    run_repo = run.get("repository") if isinstance(run.get("repository"), Mapping) else {}
-    run_repo_name = str(run_repo.get("full_name") or snapshot.repo)
-    if run_repo_name.lower() != snapshot.repo.lower():
-        return False
-    repository: dict[str, Any] = {
-        "id": snapshot.repo_id,
-        "full_name": run_repo_name,
-        "default_branch": snapshot.default_branch,
-    }
-    raw_run_private = run_repo.get("private")
-    run_private = raw_run_private if type(raw_run_private) is bool else None
-    if snapshot.repo_private is True or run_private is True:
-        repository["private"] = True
-    elif (snapshot.repo_private is False and run_private in {None, False}) or (
-        snapshot.repo_private is None and run_private is False
-    ):
-        repository["private"] = False
-    return bool(
-        audit_publication.attested(
-            body=body,
-            comment_id=comment_id,
-            repo=run_repo_name,
-            issue_number=snapshot.pr_number,
-            head_sha=(target_head_sha or snapshot.head_sha).lower(),
-            run=dict(run),
-            repository=repository,
-            base_ref=snapshot.base_ref or None,
-        )
-    )
-
-
-def _has_unattested_publication_comment_without_actions_read(
-    snapshot: PullRequestSnapshot,
-    *,
-    trusted_audit_authors: frozenset[str] = DEFAULT_TRUSTED_AUDIT_AUTHORS,
-) -> bool:
-    """Return True if a canonical publication comment exists for HEAD while actions:read is off."""
-
-    if snapshot.actions_read_enabled or snapshot.publication_runs:
-        return False
-    trusted_lower = {author.lower() for author in trusted_audit_authors}
-    if "github-actions[bot]" not in trusted_lower:
-        return False
-    target_sha = snapshot.head_sha.lower()
-    for comment in snapshot.comments:
-        author = str(((comment.get("user") or {}).get("login")) or "").strip().lower()
-        if author != "github-actions[bot]":
-            continue
-        if (
-            _parse_publication_comment_binding(
-                comment,
-                repo_id=snapshot.repo_id,
-                pr_number=snapshot.pr_number,
-                head_sha=target_sha,
-            )
-            is not None
-        ):
-            return True
-    return False
-
-
-def _is_trusted_audit_status(
-    status_obj: Mapping[str, Any],
-    *,
-    pr_author: str,
-    trusted_creators_lower: frozenset[str],
-    trusted_app_slugs_lower: frozenset[str],
-) -> bool:
-    """Authenticate a ``code-mower/audit/<lane>`` commit status against trusted creators/apps.
-
-    Fail closed: rejects statuses with missing creator/app metadata, untrusted
-    creators or apps, and any status created by the PR author themselves.
-    """
-
-    creator_obj = status_obj.get("creator")
-    creator_login = (
-        str(creator_obj.get("login") or "").strip().lower()
-        if isinstance(creator_obj, Mapping)
-        else ""
-    )
-    app_obj = status_obj.get("app")
-    app_slug = (
-        str(app_obj.get("slug") or "").strip().lower()
-        if isinstance(app_obj, Mapping)
-        else ""
-    )
-    if not creator_login and not app_slug:
-        return False
-    if pr_author and creator_login and creator_login == pr_author:
-        return False
-    if creator_login and creator_login not in trusted_creators_lower:
-        return False
-    if app_slug and app_slug not in trusted_app_slugs_lower:
-        return False
-    return True
 
 
 def _is_trusted_audit_check_run(
@@ -750,29 +555,19 @@ def _pr_size_guardrail(snapshot: PullRequestSnapshot, repo_owner: str) -> GateVe
 def extract_exact_head_audit_verdicts(
     snapshot: PullRequestSnapshot,
     *,
-    trusted_audit_authors: frozenset[str] = DEFAULT_TRUSTED_AUDIT_AUTHORS,
     trusted_audit_app_slugs: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_APP_SLUGS,
     trusted_audit_creators: Sequence[str] | frozenset[str] = DEFAULT_TRUSTED_AUDIT_CREATORS,
-    attested_comment_ids: set[int] | None = None,
 ) -> dict[str, str]:
     """Extract lane audit verdicts strictly bound to ``snapshot.head_sha``.
 
-    Accepted exact-HEAD evidence sources:
-    1. Canonical ``CODE_MOWER_AUDIT_PUBLICATION`` comments from ``github-actions[bot]``
-       (when present in ``trusted_audit_authors``) whose ``repository_id``, ``pr_number``,
-       ``head_sha_start``, ``head_sha_end``, ``CODE_MOWER_AUDIT_RUN`` body digest, AND
-       completed-success default-branch publication workflow receipt attestation all verify.
-    2. Optional opt-in commit statuses on ``snapshot.head_sha`` with context
-       ``code-mower/audit/<lane>`` created by an explicitly configured
-       ``trusted_audit_creators`` / ``trusted_audit_app_slugs`` identity (empty ``()`` by
-       default so PR-branch ``github-actions`` workflows cannot forge statuses; never
-       accepts empty metadata or the PR author).
-    3. Optional opt-in check runs on ``snapshot.head_sha`` with name
-       ``code-mower/audit/<lane>`` owned by an explicitly configured
-       ``trusted_audit_app_slugs`` identity (empty ``()`` by default).
+    Accepted exact-HEAD evidence source:
+    - Authenticated check runs on ``snapshot.head_sha`` with name
+      ``code-mower/audit/<lane>`` owned by an explicitly configured
+      ``trusted_audit_app_slugs`` identity (empty ``()`` by default so
+      PR-branch ``github-actions`` workflows can never forge audit verdicts).
 
-    PR labels (``<lane>-audit-done``), unauthenticated statuses/check-runs, and
-    unattested comments are never accepted as exact-HEAD proof.
+    PR labels (``<lane>-audit-done``), commit statuses, publication comments,
+    and unauthenticated check runs are never accepted as exact-HEAD proof.
     """
 
     target_sha = snapshot.head_sha.lower()
@@ -783,40 +578,15 @@ def extract_exact_head_audit_verdicts(
     )
     verdicts: dict[str, str] = {}
 
-    # 1. Authenticated exact-HEAD commit statuses (newest trusted status first).
-    seen_audit_status_lanes: set[str] = set()
-    for st in snapshot.commit_statuses:
-        ctx = str(st.get("context") or "").strip()
-        if not ctx.startswith(AUDIT_STATUS_PREFIX):
-            continue
-        lane = _normalize_audit_product_lane(ctx[len(AUDIT_STATUS_PREFIX) :])
-        if not lane or lane in seen_audit_status_lanes:
-            continue
-        if not _is_trusted_audit_status(
-            st,
-            pr_author=pr_author_lower,
-            trusted_creators_lower=trusted_creators_lower,
-            trusted_app_slugs_lower=trusted_app_slugs_lower,
-        ):
-            continue
-        seen_audit_status_lanes.add(lane)
-        state = str(st.get("state") or "").lower()
-        if state == "success":
-            verdicts[lane] = _merge_lane_state(verdicts.get(lane), "pass")
-        elif state in {"failure", "error"}:
-            verdicts[lane] = _merge_lane_state(verdicts.get(lane), "blocked")
-        elif state == "pending":
-            verdicts[lane] = _merge_lane_state(verdicts.get(lane), "pending")
-
     eff_owners = policy_parity.merge_decision_authorities(snapshot.repo_policy.owner_logins if snapshot.repo_policy is not None else (), snapshot.owner_logins)
     eff_auth = policy_parity.effective_decision_authorities(snapshot, owners=eff_owners)
     repo_owner = snapshot.repo.split("/", 1)[0].lower() if "/" in snapshot.repo else ""
     decision_records, _ = policy_parity.collect_trusted_decisions(snapshot.comments, authorities=eff_auth, owner_authorities=eff_owners, head_sha=target_sha, pr_author=snapshot.author, base_ref=snapshot.base_ref, base_sha=snapshot.base_sha, latest_base_change_at=snapshot.latest_base_change_at, allow_solo_owner_self=_has_recognized_agent_builder_provenance(snapshot.labels), repo_owner=repo_owner, allow_solo_org=_allow_solo_org(snapshot.repo_policy, repo_owner_type=snapshot.repo_owner_type))
     blk_sevs = policy_parity.effective_snapshot_blocker_severities(snapshot, _snapshot_changed_paths(snapshot))
 
-    # 2. Authenticated exact-HEAD check runs (latest per lane by execution recency:
-    #    started_at/id, NOT completed_at first so an in-progress/queued rerun overrides
-    #    a stale completed run).
+    # Authenticated exact-HEAD check runs (latest per lane by execution recency:
+    # started_at/id, NOT completed_at first so an in-progress/queued rerun overrides
+    # a stale completed run).
     latest_check_by_lane: dict[str, tuple[tuple[str, int, int], str, Mapping[str, Any]]] = {}
     for index, run in enumerate(snapshot.check_runs):
         name = str(run.get("name") or "").strip()
@@ -866,47 +636,6 @@ def extract_exact_head_audit_verdicts(
     for lane, (_key, mapped, run) in latest_check_by_lane.items():
         if mapped == "blocked" and str(run.get("status") or "").lower() == "completed" and str(run.get("conclusion") or "").lower() == "failure" and policy_parity.is_blocked_check_run_waived(run, lane=lane, pr_number=snapshot.pr_number, head_sha=target_sha, decision_records=decision_records, norm_lane=_normalize_audit_product_lane, latest_base_change_at=snapshot.latest_base_change_at, blocker_severities=blk_sevs):
             mapped = "pass"
-        verdicts[lane] = _merge_lane_state(verdicts.get(lane), mapped)
-
-    # 3. Attested canonical CODE_MOWER_AUDIT_PUBLICATION comments bound to exact HEAD.
-    trusted_lower = {author.lower() for author in trusted_audit_authors}
-    latest_comment_by_lane: dict[str, tuple[tuple[int, int, int], str]] = {}
-    for index, comment in enumerate(snapshot.comments):
-        author = str(((comment.get("user") or {}).get("login")) or "").strip().lower()
-        if author != "github-actions[bot]" or author not in trusted_lower:
-            continue
-        parsed = _parse_publication_comment_binding(
-            comment,
-            repo_id=snapshot.repo_id,
-            pr_number=snapshot.pr_number,
-            head_sha=target_sha,
-        )
-        if parsed is None:
-            continue
-        marker, run_id, comment_id, _workflow_head_sha = parsed
-        body = str(comment.get("body") or "")
-        if not _is_publication_comment_attested(
-            snapshot,
-            body=body,
-            run_id=run_id,
-            comment_id=comment_id,
-        ):
-            continue
-        if attested_comment_ids is not None:
-            attested_comment_ids.add(comment_id)
-        raw_lane = str(marker.get("lane") or "")
-        lane = _normalize_audit_product_lane(raw_lane)
-        verdict_val = str(marker.get("verdict") or "").strip().upper()
-        if not lane or verdict_val not in {"PASS", "BLOCKED"}:
-            continue
-        created_at = marker.get("created_at") if type(marker.get("created_at")) is int else 0
-        sort_key = (created_at, comment_id, index)
-        waived = verdict_val == "BLOCKED" and policy_parity.is_blocked_publication_waived(comment, marker, lane=raw_lane, decision_records=decision_records, latest_base_change_at=snapshot.latest_base_change_at, blocker_severities=blk_sevs)
-        mapped = "pass" if (verdict_val == "PASS" or waived) else "blocked"
-        prev = latest_comment_by_lane.get(lane)
-        if prev is None or sort_key >= prev[0]:
-            latest_comment_by_lane[lane] = (sort_key, mapped)
-    for lane, (_key, mapped) in latest_comment_by_lane.items():
         verdicts[lane] = _merge_lane_state(verdicts.get(lane), mapped)
 
     return verdicts

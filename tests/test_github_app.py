@@ -32,7 +32,6 @@ from tests._github_app_test_helpers import (
     _generate_ephemeral_rsa_pair as _generate_ephemeral_rsa_pair,
     _json_response as _json_response,
     _make_config as _make_config,
-    _make_publication_run as _make_publication_run,
     _token_response as _token_response,
     _verify_rs256_signature as _verify_rs256_signature,
 )
@@ -68,6 +67,12 @@ from code_mower.github_app import (
 
 
 class PermissionProfileTests(unittest.TestCase):
+    def test_v4_zero_legacy_exports_and_helper_surface(self) -> None:
+        import tests._github_app_test_helpers as helpers
+        from code_mower import github_app
+        self.assertIs(github_app.Reconciler, Reconciler)
+        self.assertFalse(any(hasattr(obj, attr) for obj, attr in ((github_app, "DEFAULT_TRUSTED_AUDIT_AUTHORS"), (helpers, "_make_publication_run"), (FakeGitHubServer, "add_audit_publication_comment"), (FakeGitHubServer, "add_audit_status"))))
+
     def test_shadow_profile_is_strictly_read_only_and_forbids_contents(self) -> None:
         self.assertEqual(PROFILE_SHADOW.name, "shadow")
         self.assertFalse(PROFILE_SHADOW.mutations_enabled)

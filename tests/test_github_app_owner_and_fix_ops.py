@@ -20,8 +20,9 @@ class OwnerAndFixOpsTests(unittest.TestCase):
         plan = notify(kind="issue", actor="dev\nuser", cfg={"owner_surface": {"owner_login": "Ops"}})
         self.assertEqual((plan.repo, plan.to_dict()["assignees_to_add"], plan.marker), (REPO, ["Ops"], "<!-- CODE_MOWER_OWNER_NOTIFY:needs-owner:issue-7 -->"))
         self.assertTrue(plan.comment_body.startswith("@Ops - decision requested on this issue (labeled by dev user)."))
-        replay = notify(existing_comments=[{"user": ACTIONS, "body": plan.comment_body}], owner_login="Ops")
+        replay = notify(existing_comments=[{"user": ACTIONS, "body": plan.comment_body}], owner_login="Ops", trusted_comment_authors=["github-actions[bot]"])
         self.assertEqual((replay.already_notified, replay.comment_body, replay.has_mutations), (True, None, True))
+        self.assertIsNotNone(notify(existing_comments=[{"user": ACTIONS, "body": plan.comment_body}], owner_login="Ops").comment_body)
         comments = [plan.marker, {"user": {"login": "dev"}, "body": plan.marker}]
         self.assertIsNotNone(notify(existing_comments=comments).comment_body)
         self.assertFalse(notify(existing_comments=comments, owner_login="Ops", current_assignees=["OPS"], trusted_comment_authors=[" Dev "]).has_mutations)
@@ -42,10 +43,10 @@ class OwnerAndFixOpsTests(unittest.TestCase):
         self.assertEqual(plan.marker, f"<!-- CODE_MOWER_FIX_ROUND:{SHA}:codex:cursor -->")
         self.assertIn("@cursor The **codex** audit lane BLOCKED this PR (head aaaaaaa)", plan.comment_body)
         self.assertIn("re-add: `needs-codex-audit`. If a finding is wrong, reply with evidence and add `ask-owner`.", plan.comment_body)
-        replay = self.fix(builder_lane="Grok", existing_comments=[{"user": ACTIONS, "body": plan.comment_body}])
+        replay = self.fix(builder_lane="Grok", existing_comments=[{"user": ACTIONS, "body": plan.comment_body}], trusted_comment_authors=["github-actions[bot]"])
         self.assertEqual((replay.status, replay.reason, replay.already_dispatched, replay.has_mutations), ("ok", "already_dispatched", True, False))
         self.assertTrue(self.fix(builder_lane="cursor", existing_comments=[plan.marker, {"user": {"login": "dev"}, "body": plan.marker}]).has_mutations)
-        self.assertTrue(self.fix(builder_lane="cursor", existing_comments=[{"user": ACTIONS, "body": plan.marker}], trusted_comment_authors=[]).has_mutations)
+        self.assertTrue(self.fix(builder_lane="cursor", existing_comments=[{"user": ACTIONS, "body": plan.marker}]).has_mutations)
         self.cfg["lanes"]["gitar"]["labels"]["needs"] = "needs-codex-audit"
         self.assertIn("re-add: `needs-codex-audit, needs-greptile-audit`", self.fix(builder_lane="cursor").comment_body)
 
@@ -59,21 +60,19 @@ class OwnerAndFixOpsTests(unittest.TestCase):
             self.identity["fix_round_mentions"] = {"cursor": "@cursor", "grok": mention} if mention == "@other" else {"cursor": mention}
             self.assertRaises(ValueError, self.fix, builder_lane="cursor")
 
-    def test_actions_digest_trust_and_pr_ops(self):
+    def test_actions_comments_rejected_and_saas_verdicts_pr_ops(self):
         body = f"Head SHA: {SHA}\n<!-- codex_audit_state: codex-audit-done -->\n<!-- CODE_MOWER_AUDIT_RUN: run_id=1 comment_id=9 -->"
         signed = body[:-4] + f" body_sha256={hashlib.sha256(body.encode()).hexdigest()} -->"
         comment = {"id": 9, "user": ACTIONS, "body": signed}
         self.assertEqual(self.extract(comments=[comment]), {})
-        self.assertEqual(self.extract(reviews=[comment | {"commit_id": SHA}], attested_comment_ids={9}), {})
-        for changes in (dict(id=10), dict(user={"login": "dev"}), dict(body=body), dict(body=body.lower()), dict(body=signed + "!"), dict(body=signed[:-5] + "z -->")):
-            self.assertEqual(self.extract(comments=[comment | changes], attested_comment_ids={9, 10}), {})
+        self.assertEqual(self.extract(reviews=[comment | {"commit_id": SHA}]), {})
         gitar = {"user": {"login": "gitar-ai[bot]"}, "body": f"Reviewed {SHA[:7]}\n<b>Code Review</b><kbd>Changes requested</kbd>"}
-        verdicts = self.extract(comments=[comment, gitar], attested_comment_ids={9})
-        self.assertEqual(verdicts, {"codex": "done", "gitar": "blocked"})
-        self.assertEqual(self.extract(comments=[comment, gitar], lane_profile="local", attested_comment_ids={"9"}), {"codex": "done"})
+        verdicts = self.extract(comments=[comment, gitar])
+        self.assertEqual(verdicts, {"gitar": "blocked"})
+        self.assertEqual(self.extract(comments=[comment, gitar], lane_profile="local"), {})
         plan = pr_ops_parity.plan_pr_ops(repo=REPO, pr_number=7, cfg=self.cfg, event_action="poll", head_sha=SHA, head_ref="fix", base_ref="main",
                                         pr_author="dev", current_labels=["builder:cursor"], fresh_verdicts=ops.to_pr_ops_fresh_verdicts(verdicts))
-        self.assertEqual(set(plan.labels_to_add), {"codex-audit-done", "gitar-audit-blocked"})
+        self.assertEqual(set(plan.labels_to_add), {"needs-codex-audit", "gitar-audit-blocked"})
         self.assertRaises(ValueError, ops.to_pr_ops_fresh_verdicts, {"codex": "needs"})
         self.assertFalse(self.extract(comments=[gitar | {"body": "Reviewed bbbbbbb\n" + gitar["body"]}]))
 

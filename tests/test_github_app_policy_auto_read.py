@@ -17,6 +17,7 @@ from tests.test_github_app import WEBHOOK_HMAC_FIXTURE, FakeGitHubServer, _dummy
 REPO, SHA_A, BLOB_1, BLOB_2 = "acme/widget", "a" * 40, "1" * 40, "2" * 40
 POLICY_V2_A = "version: 2\npreset: team\nblocking:\n  severities: [P0, P1, P2]\n  p2_round_limit: 4\nlanes: [codex, claude]\ngate_publisher: cloud_app\nprotected_paths:\n  - .github/workflows/\n  - security/\n"
 POLICY_V2_B = "version: 2\npreset: team\nblocking:\n  severities: [P0, P1, P2]\n  p2_round_limit: 2\nlanes: [codex, claude]\ngate_publisher: cloud_app\nprotected_paths:\n  - .github/workflows/\n"
+POLICY_V2_C = "version: 2\npreset: team\nblocking:\n  severities: [P0, P1, P2]\n  p2_round_limit: 5\nlanes: [codex, claude]\ngate_publisher: cloud_app\n"
 POLICY_V1 = "version: 1\nowner_surface:\n  owner_login: repo-owner\naudit:\n  p2_round_limit: 5\ngate:\n  publisher: cloud_app\n"
 
 class _AutoReadServer(FakeGitHubServer):
@@ -61,9 +62,10 @@ class PolicyAutoReadTests(unittest.TestCase):
         for bad_kw in (dict(profile_name="shadow", allow_private=True), dict(profile_name="active", allow_private=True), dict(allow_cfg=False, allow_private=True), dict(allow_private=True, allow_contents=False)): self.assertRaises(PermissionProfileError, _make_client, server, **bad_kw)  # noqa: E701
         cli = _make_client(server, allow_private=True, default_branches={REPO: "main"})
         server.set_pr(REPO, 7, head_sha=SHA_A, labels=("builder:antigravity",), repo_private=True); cli.get_pull_request(REPO, 7)  # noqa: E702
-        for bad_path in ("/repos/acme/widget/contents/README.md?ref=main", "/repos/acme/widget/contents/.code-mower/other.yml?ref=main", "/repos/acme/widget/contents/.code-mower/../code-mower.yml?ref=main", "/repos/acme/widget/contents/.code-mower/policy.yml?ref=feat/evil", f"/repos/acme/widget/contents/.code-mower/policy.yml?ref={SHA_A}", "/repos/acme/widget/contents/.code-mower/policy.yml?ref=main&extra=1", "/repos/acme/widget/readme", "/repos/acme/widget/license", "/repos/acme/widget/git/refs/heads/main", "/repos/acme/widget/branches/main"): self.assertRaises(PermissionProfileError, cli.request, "GET", bad_path)  # noqa: E701
-        self.assertEqual((cli.get_default_branch_policy_text(REPO, "main", repo_private=True), server.content_calls), (None, [(".code-mower/policy.yml", "main"), ("code-mower.yml", "main")]))
-        server.set_policy_file(REPO, "code-mower.yml", "main", POLICY_V1, sha=BLOB_2); self.assertEqual(cli.get_default_branch_policy_text(REPO, "main", repo_private=True), (POLICY_V1, "code-mower.yml", BLOB_2))  # noqa: E702
+        for bad_path in ("/repos/acme/widget/contents/README.md?ref=main", "/repos/acme/widget/contents/code-mower.yml?ref=main", "/repos/acme/widget/contents/.code-mower/other.yml?ref=main", "/repos/acme/widget/contents/.code-mower/../code-mower.yml?ref=main", "/repos/acme/widget/contents/.code-mower/policy.yml?ref=feat/evil", f"/repos/acme/widget/contents/.code-mower/policy.yml?ref={SHA_A}", "/repos/acme/widget/contents/.code-mower/policy.yml?ref=main&extra=1", "/repos/acme/widget/readme", "/repos/acme/widget/license", "/repos/acme/widget/git/refs/heads/main", "/repos/acme/widget/branches/main"): self.assertRaises(PermissionProfileError, cli.request, "GET", bad_path)  # noqa: E701
+        self.assertEqual((cli.get_default_branch_policy_text(REPO, "main", repo_private=True), server.content_calls), (None, [(".code-mower/policy.yml", "main")]))
+        server.set_policy_file(REPO, "code-mower.yml", "main", POLICY_V1, sha=BLOB_2); self.assertIsNone(cli.get_default_branch_policy_text(REPO, "main", repo_private=True))  # noqa: E702
+        self.assertEqual(policy_parity.parse_repo_policy_text(POLICY_V1).policy_error, "repo_policy_invalid")
         server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_V2_A, sha=BLOB_1); self.assertEqual(cli.get_default_branch_policy_text(REPO, "main", repo_private=True), (POLICY_V2_A, ".code-mower/policy.yml", BLOB_1))  # noqa: E702
         for kw, mb, pat in ((dict(file_type="symlink"), 4096, "invalid or oversized"), (dict(text="x" * 200, size=200), 100, "invalid or oversized"), (dict(sha="not-a-sha"), 4096, "invalid blob sha")):
             server.set_policy_file(REPO, ".code-mower/policy.yml", "main", kw.pop("text", POLICY_V2_A), **kw); self.assertRaisesRegex(ValueError, pat, cli.get_default_branch_policy_text, REPO, "main", max_bytes=mb, repo_private=True)  # noqa: E702
@@ -74,7 +76,7 @@ class PolicyAutoReadTests(unittest.TestCase):
     def test_sqlite_cache_ttl_corrupt_eviction_privacy_and_race_guards(self) -> None:
         server = _AutoReadServer(); server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_V2_A, sha=BLOB_1)  # noqa: E702
         cli, ckpt = _make_client(server, allow_private=True, default_branches={REPO: "main"}), ReconciliationCheckpoint()
-        main_actor, proj_v1 = f"github_api_auto_read:{Reconciler._branch_tag('main')}", policy_parity.export_repo_policy_projection(POLICY_V1)
+        main_actor, proj_v2c = f"github_api_auto_read:{Reconciler._branch_tag('main')}", policy_parity.export_repo_policy_projection(POLICY_V2_C)
         with GateStateStore(":memory:", clock=server.clock) as store:
             rec = Reconciler(cli, webhook_secret=WEBHOOK_HMAC_FIXTURE, checkpoint=ckpt, clock=server.clock, state_store=store, policy_auto_read_ttl_seconds=60.0)
             self.assertEqual(rec._effective_publish_context(REPO, GATE_STATUS_CONTEXT, rec.get_repo_policy(REPO)), GATE_STATUS_CONTEXT)
@@ -85,9 +87,9 @@ class PolicyAutoReadTests(unittest.TestCase):
             self.assertEqual((rec_off._resolve_repo_policy(REPO, default_branch="main"), rec_pub._resolve_repo_policy(REPO, default_branch="main", repo_private=False).p2_round_limit), (None, 4))
             cli_pub._record_repo_meta(REPO, {"default_branch": "main", "private": True})
             self.assertEqual((rec_pub._resolve_repo_policy(REPO, default_branch="main", repo_private=True).policy_error, rec_pub.get_repo_policy(REPO), Reconciler(cli_pub, clock=server.clock, state_store=store)._resolve_repo_policy(REPO, default_branch="main", repo_private=True).policy_error), ("repo_policy_private_config_required", None, "repo_policy_private_config_required"))
-            pinned_v1 = policy_parity.parse_repo_policy_text(POLICY_V1); rec_pinned = Reconciler(cli_pub, clock=server.clock, state_store=store, repo_policies={REPO: pinned_v1}); rec_pinned.set_repo_policy(REPO, pol1)  # noqa: E702
+            pinned_v2c = policy_parity.parse_repo_policy_text(POLICY_V2_C); rec_pinned = Reconciler(cli_pub, clock=server.clock, state_store=store, repo_policies={REPO: pinned_v2c}); rec_pinned.set_repo_policy(REPO, pol1)  # noqa: E702
             rec2 = Reconciler(cli, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock, policy_auto_read_ttl_seconds=60.0); rec2.attach_state_store(store)  # noqa: E702
-            self.assertEqual((rec_pinned.get_repo_policy(REPO), rec_pinned._resolve_repo_policy(REPO, default_branch="main", repo_private=True), rec2._resolve_repo_policy(REPO, default_branch="main", repo_private=True).p2_round_limit, len(server.content_calls)), (pinned_v1, pinned_v1, 4, 1))
+            self.assertEqual((rec_pinned.get_repo_policy(REPO), rec_pinned._resolve_repo_policy(REPO, default_branch="main", repo_private=True), rec2._resolve_repo_policy(REPO, default_branch="main", repo_private=True).p2_round_limit, len(server.content_calls)), (pinned_v2c, pinned_v2c, 4, 1))
             server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_V2_B, sha=BLOB_2); server.clock.sleep(60.0)  # noqa: E702
             self.assertEqual((rec2.get_repo_policy(REPO).p2_round_limit, rec2._resolve_repo_policy(REPO, default_branch="main", repo_private=True).p2_round_limit), (4, 2))
             br_a, br_b = "release/" + "a" * 120 + "-1", "release/" + "a" * 120 + "-2"
@@ -103,9 +105,9 @@ class PolicyAutoReadTests(unittest.TestCase):
                 self.assertEqual(Reconciler(cli, clock=server.clock, state_store=store)._resolve_repo_policy(REPO, default_branch=br_b, repo_private=True).p2_round_limit, 2)
             cli._record_repo_meta(REPO, {"default_branch": "main", "private": True}); rec.invalidate_repo_policy(REPO); self.assertEqual(rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True).p2_round_limit, 2)  # noqa: E702
             for lookalike in ("github-api-auto-read:pinned", "GITHUB_API_AUTO_READ:pinned"):
-                store.upsert_repo_policy(REPO, proj_v1, updated_by=lookalike)
+                store.upsert_repo_policy(REPO, proj_v2c, updated_by=lookalike)
                 self.assertEqual((store.upsert_repo_policy(REPO, policy_parity.export_repo_policy_projection(POLICY_V2_A), updated_by=main_actor, preserve_pinned=True)["updated_by"], store.delete_repo_policy(REPO, auto_read_only=True), store.get_repo_policy(REPO)["updated_by"]), (lookalike, False, lookalike))
-            store.upsert_repo_policy(REPO, proj_v1, updated_by="policy-sync")
+            store.upsert_repo_policy(REPO, proj_v2c, updated_by="policy-sync")
             self.assertEqual((store.delete_repo_policy(REPO, auto_read_only=True), store.get_repo_policy(REPO)["updated_by"], rec.invalidate_repo_policy(REPO, auto_read_only=True), rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True).p2_round_limit), (False, "policy-sync", False, 5))
             cli.set_cached_etag(etag_key := f"/repos/{REPO}/pulls?state=open", 'W/"e1"'); ckpt.etags[etag_key], rec._pr_poll_freshness[f"{REPO}#1"] = 'W/"e1"', (SHA_A, "2026-12-21T00:00:00Z", "published", 10.0)  # noqa: E702
             rec.invalidate_repo_policy(REPO); self.assertEqual((store.get_repo_policy(REPO), cli.get_cached_etag(etag_key), etag_key in ckpt.etags, rec._pr_poll_freshness[f"{REPO}#1"][2]), (None, None, False, "error"))  # noqa: E702
@@ -115,7 +117,7 @@ class PolicyAutoReadTests(unittest.TestCase):
                 if calls[0] == 1: server.set_policy_file(REPO, ".code-mower/policy.yml", "main", POLICY_V2_A, sha=BLOB_1); rec.invalidate_repo_policy(REPO)  # noqa: E701,E702
             server.on_content_fetch = _race; self.assertEqual((rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True).p2_round_limit, calls[0]), (4, 2))  # noqa: E702
             server.on_content_fetch = lambda _rel, _ref: rec.invalidate_repo_policy(REPO); rec.invalidate_repo_policy(REPO); self.assertEqual(rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True).policy_error, "repo_policy_invalidated")  # noqa: E702
-            server.on_content_fetch = lambda _rel, _ref: store.upsert_repo_policy(REPO, proj_v1, updated_by="policy-sync"); rec.invalidate_repo_policy(REPO); self.assertEqual((rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True).p2_round_limit, store.get_repo_policy(REPO)["updated_by"]), (5, "policy-sync"))  # noqa: E702
+            server.on_content_fetch = lambda _rel, _ref: store.upsert_repo_policy(REPO, proj_v2c, updated_by="policy-sync"); rec.invalidate_repo_policy(REPO); self.assertEqual((rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True).p2_round_limit, store.get_repo_policy(REPO)["updated_by"]), (5, "policy-sync"))  # noqa: E702
             server.on_content_fetch = None; rec.invalidate_repo_policy(REPO); self.assertEqual(rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True).p2_round_limit, 4)  # noqa: E702
             server.set_pr(REPO, 7, head_sha=SHA_A, labels=("builder:antigravity",), repo_private=True); pr_ops_seen: list[bool] = []  # noqa: E702
             def _pr_ops_inv(*_a: Any, **_kw: Any) -> None:
@@ -135,11 +137,11 @@ class PolicyAutoReadTests(unittest.TestCase):
             send = lambda d, p: rec.handle_webhook(_push_headers(b := json.dumps(p).encode(), d), b)  # noqa: E731
             pl = lambda c, r="refs/heads/main", rp=base_repo, **kw: {"ref": r, "repository": rp, "commits": c, **kw}  # noqa: E731
             clean, pol_add = [{"added": [], "modified": ["src/app.py"], "removed": []}], [{"added": [".code-mower/policy.yml"], "modified": [], "removed": []}]
-            proj = policy_parity.export_repo_policy_projection(POLICY_V1); store.upsert_repo_policy(REPO, proj, updated_by="policy-sync"); rec.set_repo_policy(REPO, policy_parity.parse_repo_policy_projection(proj))  # noqa: E702
+            proj = policy_parity.export_repo_policy_projection(POLICY_V2_C); store.upsert_repo_policy(REPO, proj, updated_by="policy-sync"); rec.set_repo_policy(REPO, policy_parity.parse_repo_policy_projection(proj))  # noqa: E702
             self.assertEqual((send("d-pin", pl(pol_add)).status, store.get_repo_policy(REPO) is not None), ("ignored_non_policy_push", True))
             rec.invalidate_repo_policy(REPO); rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True)  # noqa: E702
-            self.assertEqual((send("d-1", pl(pol_add, "refs/heads/feat/x")).status, send("d-2", pl(clean)).status, send("d-3", pl(pol_add, rp={"id": 202, "full_name": "other/repo", "default_branch": "main"})).status), ("ignored_non_policy_push", "ignored_non_policy_push", "repository_not_allowed"))
-            payloads = [("d-4", pl(pol_add)), ("d-5", pl([{"added": [], "modified": [], "removed": ["code-mower.yml"]}])), ("d-6", pl([{"modified": ["src/app.py"]}])), ("d-7", pl(clean, forced=True)), ("d-8", pl([])), ("d-9", pl(clean * 20)), ("d-10", pl(clean, truncated=True))]
+            self.assertEqual((send("d-1", pl(pol_add, "refs/heads/feat/x")).status, send("d-2", pl(clean)).status, send("d-v1", pl([{"added": [], "modified": [], "removed": ["code-mower.yml"]}])).status, send("d-3", pl(pol_add, rp={"id": 202, "full_name": "other/repo", "default_branch": "main"})).status), ("ignored_non_policy_push", "ignored_non_policy_push", "ignored_non_policy_push", "repository_not_allowed"))
+            payloads = [("d-4", pl(pol_add)), ("d-5", pl([{"added": [], "modified": [], "removed": [".code-mower/policy.yml"]}])), ("d-6", pl([{"modified": ["src/app.py"]}])), ("d-7", pl(clean, forced=True)), ("d-8", pl([])), ("d-9", pl(clean * 20)), ("d-10", pl(clean, truncated=True))]
             for delivery_id, payload in payloads:
                 rec._resolve_repo_policy(REPO, default_branch="main", repo_private=True); self.assertEqual((send(delivery_id, payload).status, store.get_repo_policy(REPO)), ("policy_invalidated", None), delivery_id)  # noqa: E702
             parsed = parse_webhook_event(_push_headers(b := json.dumps(payloads[0][1]).encode(), "d-parse"), b, secret=WEBHOOK_HMAC_FIXTURE)

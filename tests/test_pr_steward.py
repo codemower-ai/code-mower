@@ -58,7 +58,7 @@ class PrStewardPolicyAndPlannerTests(unittest.TestCase):
 
     def test_policy_spec_config_shadow_helper_and_parity_round_trip(self) -> None:
         dspec = policy_spec.load_policy_spec_text("version: 2\npreset: team\n")
-        self.assertEqual((dspec.steward, "steward" in policy_spec.export_cloud_gate_projection(dspec), "steward" in policy_parity.export_repo_policy_projection("version: 1\n")), (policy_spec.StewardPolicy(False, False), False, False))
+        self.assertEqual((dspec.steward, "steward" in policy_spec.export_cloud_gate_projection(dspec), "steward" in policy_parity.export_repo_policy_projection("version: 2\npreset: team\n")), (policy_spec.StewardPolicy(False, False), False, False))
         yml = "version: 2\npreset: team\nsteward:\n  auto_update_branch: true\n  surface_ci_failures: true\n"
         spec = policy_spec.load_policy_spec_text(yml)
         self.assertEqual((spec.steward, policy_spec.parse_policy_spec(spec.to_dict())), (policy_spec.StewardPolicy(True, True), spec))

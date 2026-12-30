@@ -77,9 +77,9 @@ VALID_COMMIT_STATUS_STATES: frozenset[str] = frozenset(
 _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _COMPARE_SHA_PAIR_RE, _SAFE_DEFAULT_BRANCH_RE = re.compile(r"^[0-9a-fA-F]{40}\.\.\.[0-9a-fA-F]{40}$"), re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
 MAX_SINGLE_FILE_CONFIG_BYTES, _COMPARE_FILES_TRUNCATION_LIMIT = 128 * 1024, 300
-ALLOWED_POLICY_CONTENT_PATHS: tuple[str, ...] = (".code-mower/policy.yml", "code-mower.yml")
+ALLOWED_POLICY_CONTENT_PATHS: tuple[str, ...] = (".code-mower/policy.yml",)
 _ALLOWED_POLICY_SUBPATHS: frozenset[tuple[str, ...]] = frozenset(
-    {("contents", ".code-mower", "policy.yml"), ("contents", "code-mower.yml")}
+    {("contents", ".code-mower", "policy.yml")}
 )
 
 def _is_safe_default_branch_ref(ref: str) -> bool:
@@ -787,26 +787,15 @@ class GitHubAppClient:
                 is_allowed_actions_run = (
                     self._actions_read_enabled
                     and upper_method == "GET"
-                    and (
-                        (
-                            len(repo_subpath) == 3
-                            and repo_subpath[1] == "runs"
-                            and repo_subpath[2].isdigit()
-                            and int(repo_subpath[2]) > 0
-                        )
-                        or (
-                            len(repo_subpath) == 4
-                            and repo_subpath[1] == "runs"
-                            and repo_subpath[2].isdigit()
-                            and int(repo_subpath[2]) > 0
-                            and repo_subpath[3] == "jobs"
-                        )
-                    )
+                    and len(repo_subpath) == 3
+                    and repo_subpath[1] == "runs"
+                    and repo_subpath[2].isdigit()
+                    and int(repo_subpath[2]) > 0
                 )
                 if not is_allowed_actions_run:
                     raise PermissionProfileError(
                         f"GitHub Actions endpoint {path!r} requires explicit actions_read_enabled=True "
-                        "and is restricted to GET /actions/runs/{{run_id}}[/jobs]"
+                        "and is restricted to GET /actions/runs/{{run_id}}"
                     )
             return
         if upper_method == "POST":
@@ -1718,69 +1707,6 @@ class GitHubAppClient:
             raise GitHubAPIError("GET", path, 502, "workflow run response was not a JSON object")
         return resp.payload
 
-    def list_workflow_run_jobs(
-        self,
-        repo: str,
-        run_id: int,
-        *,
-        per_page: int = 100,
-        max_pages: int = 10,
-    ) -> list[dict[str, Any]]:
-        """List jobs for a GitHub Actions workflow run (requires actions_read_enabled=True)."""
-
-        if not self._actions_read_enabled:
-            raise PermissionProfileError(
-                "list_workflow_run_jobs requires actions_read_enabled=True (optional actions: read)"
-            )
-        if type(run_id) is not int or run_id <= 0:
-            raise ValueError(f"run_id must be a positive integer: {run_id!r}")
-        prefix = self._repo_prefix(repo)
-        jobs: list[dict[str, Any]] = []
-        expected_total: int | None = None
-        reached_terminal_page = False
-        for page in range(1, max_pages + 1):
-            path = f"{prefix}/actions/runs/{run_id}/jobs?per_page={per_page}&page={page}"
-            resp = self.request("GET", path)
-            if not isinstance(resp.payload, dict) or not isinstance(resp.payload.get("jobs"), list):
-                raise GitHubAPIError("GET", path, 502, "workflow run jobs response missing jobs list")
-            total_count = resp.payload.get("total_count")
-            if type(total_count) is int and total_count >= 0:
-                expected_total = (
-                    total_count if expected_total is None else max(expected_total, total_count)
-                )
-            raw_jobs = resp.payload["jobs"]
-            jobs.extend(item for item in raw_jobs if isinstance(item, dict))
-            if resp.has_next_page or (expected_total is not None and len(jobs) < expected_total):
-                has_more = True
-            elif expected_total is not None and len(jobs) >= expected_total:
-                has_more = False
-            elif resp.has_link_header or page == max_pages:
-                has_more = False
-            else:
-                has_more = len(raw_jobs) >= per_page
-            if not has_more:
-                reached_terminal_page = True
-                break
-        if not reached_terminal_page:
-            raise GitHubAPIError(
-                "GET",
-                f"{prefix}/actions/runs/{run_id}/jobs",
-                502,
-                f"workflow run jobs listing exceeded max_pages={max_pages} pagination limit",
-            )
-        return jobs
-
-    def get_publication_workflow_run(
-        self,
-        repo: str,
-        run_id: int,
-    ) -> dict[str, Any]:
-        """Fetch workflow run and jobs in the schema required by ``audit_publication.attested()``."""
-
-        run = dict(self.get_workflow_run(repo, run_id))
-        run["publication_jobs"] = self.list_workflow_run_jobs(repo, run_id)
-        return run
-
     def _assert_policy_read_allowed(self, slug: str, default_branch: str, *, max_bytes: int, repo_private: bool | None = None) -> None:
         if type(max_bytes) is not int or not 1 <= max_bytes <= MAX_SINGLE_FILE_CONFIG_BYTES:
             raise ValueError("invalid max_bytes")
@@ -1805,18 +1731,8 @@ class GitHubAppClient:
         except (ValueError, UnicodeError) as exc:
             raise ValueError(f"invalid default-branch {expected_path} payload") from exc
 
-    def get_default_branch_config_text(
-        self, repo: str, default_branch: str, *, max_bytes: int = MAX_SINGLE_FILE_CONFIG_BYTES,
-        repo_private: bool | None = None, halt_on_unauthorized: bool = True, allow_retry: bool = True,
-    ) -> str:
-        slug = self._allowlist.assert_allowed(repo)
-        self._assert_policy_read_allowed(slug, default_branch, max_bytes=max_bytes, repo_private=repo_private)
-        path = f"{self._repo_prefix(slug)}/contents/code-mower.yml?ref={quote(default_branch, safe='/')}"
-        pl = self.request("GET", path, halt_on_not_found=False, halt_on_forbidden=False, halt_on_unauthorized=halt_on_unauthorized, allow_retry=allow_retry).payload
-        return self._decode_policy_file_payload(pl, "code-mower.yml", max_bytes=max_bytes)[0]
-
     def get_default_branch_policy_text(self, repo: str, default_branch: str, *, max_bytes: int = MAX_SINGLE_FILE_CONFIG_BYTES, repo_private: bool | None = None, halt_on_unauthorized: bool = True, allow_retry: bool = True) -> tuple[str, str, str] | None:
-        """Read bounded default-branch policy text (``.code-mower/policy.yml`` then ``code-mower.yml``)."""
+        """Read bounded default-branch policy text (``.code-mower/policy.yml``)."""
         slug = self._allowlist.assert_allowed(repo)
         self._assert_policy_read_allowed(slug, default_branch, max_bytes=max_bytes, repo_private=repo_private)
         prefix, ref_q = self._repo_prefix(slug), quote(default_branch, safe="/")
