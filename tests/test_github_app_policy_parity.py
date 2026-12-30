@@ -587,6 +587,148 @@ class PolicyParityTests(unittest.TestCase):
         ):
             self.assertEqual(_eval_org(repo_policy=solo_p2, **bad_kw).reasons, want_reason)
 
+    def test_solo_org_test_integrity_decision_waiver_reconciler_e2e(self) -> None:
+        head, org_repo = SHAS[0], "codemower-ai/code-mower"
+        solo_p2 = policy_parity.parse_repo_policy_text("version: 2\npreset: solo\nblocking:\n  severities: [P0, P1, P2]\n")
+        team_pol = policy_parity.parse_repo_policy_projection({"policy_profile": "team"})
+
+        def _eval_test_del(*, repo_policy: policy_parity.RepoPolicy | None, owners: tuple[str, ...] = ("solo-owner",), labels: tuple[str, ...] = ("builder:antigravity",), comments: tuple[dict[str, Any], ...] = (), reviews: list[dict[str, Any]] | None = None):
+            srv = _PolicyFakeServer(profile_name="active", allow_actions_read=True)
+            srv.set_pr(org_repo, 889, head_sha=head, labels=labels)
+            srv.prs[(org_repo, 889)]["user"] = {"login": "solo-owner"}
+            srv.prs[(org_repo, 889)]["base"]["repo"]["owner"] = {"login": "codemower-ai", "type": "Organization"}
+            srv.files[(org_repo, 889)] = [{"filename": "tests/test_legacy.py", "status": "removed", "additions": 0, "deletions": 25}]
+            srv.set_checks(org_repo, head, [CI_OK])
+            srv.add_attested_audit(org_repo, head, lane="claude")
+            if comments:
+                srv.comments.setdefault((org_repo, 889), []).extend(comments)
+            if reviews:
+                srv.reviews[(org_repo, 889)] = list(reviews)
+            cli = GitHubAppClient(InstallationTokenProvider(_make_config(profile_name="active", repos=(org_repo,), allow_actions_read=True, app_slug="code-mower-app"), transport=srv.auth_transport, signer=_dummy_signer, clock=srv.clock), transport=srv.api_transport, clock=srv.clock, sleep=srv.clock.sleep)
+            rec = Reconciler(cli, clock=srv.clock, owner_logins=owners, trusted_audit_app_slugs=("code-mower-app",), repo_policies=({org_repo: repo_policy} if repo_policy is not None else {}))
+            self.assertIs(rec._policy_lock, rec._runtime.policy_lock)
+            self.assertIs(rec._repo_policies, rec._runtime.repo_policies)
+            return rec.reconcile_pr(org_repo, 889).verdict
+
+        dec_kv = {"id": 995, "user": {"login": "solo-owner"}, "body": f"<!-- CODE_MOWER_DECISION: id=D-TEST-889-{head[:7]} scope=topic resolves=test_integrity by=owner head_sha={head} ref={head} -->"}
+        dec_json = _dec(996, "solo-owner", {"id": "D-TEST", "scope": "test_integrity", "by": "owner", "head_sha": head})
+        dec_stale = {"id": 997, "user": {"login": "solo-owner"}, "body": f"<!-- CODE_MOWER_DECISION: id=D-TEST-889-{SHAS[1][:7]} scope=topic resolves=test_integrity by=owner head_sha={SHAS[1]} ref={SHAS[1]} -->"}
+        dec_intruder = {"id": 998, "user": {"login": "intruder"}, "body": dec_kv["body"]}
+
+        self.assertEqual(_eval_test_del(repo_policy=solo_p2).reasons, ("test_integrity_guard_triggered",))
+        self.assertEqual(_eval_test_del(repo_policy=solo_p2, comments=(dec_kv,)).state, "success")
+        self.assertEqual(_eval_test_del(repo_policy=solo_p2, comments=(dec_json,)).state, "success")
+        for bad_kw in (
+            dict(repo_policy=team_pol, comments=(dec_kv,)),
+            dict(repo_policy=solo_p2, owners=("solo-owner", "co-owner"), comments=(dec_kv,)),
+            dict(repo_policy=solo_p2, labels=("builder:human",), comments=(dec_kv,)),
+            dict(repo_policy=solo_p2, comments=(dec_stale,)),
+            dict(repo_policy=solo_p2, comments=(dec_intruder,)),
+            dict(repo_policy=solo_p2, comments=(dec_kv,), reviews=[{"id": 1, "user": {"login": "solo-owner"}, "state": "CHANGES_REQUESTED", "commit_id": head, "submitted_at": "2026-12-14T00:00:00Z"}]),
+        ):
+            self.assertEqual(_eval_test_del(**bad_kw).reasons, ("test_integrity_guard_triggered",))
+
+        # P2-cap graduation also respects exact-HEAD test_integrity waiver (and blocks without it).
+        from dataclasses import replace
+
+        from code_mower.github_app import ChangedFileMetadata, gate_decisions
+
+        p2_pol = policy_parity.parse_repo_policy_projection(
+            {"p2_round_limit": 2, "p2_limit_require_owner": False, "owner_logins": ["solo-owner"], "policy_profile": "solo"}
+        )
+        grad_comment = {
+            "id": 999,
+            "user": {"login": "code-mower-app[bot]"},
+            "created_at": "2026-12-14T00:05:00Z",
+            "body": p2_cap.format_p2_cap_graduation_marker(
+                head_sha=SHAS[1],
+                followup_issue="#42",
+                counted_rounds=2,
+                limit=2,
+                remaining_finding_ids=(FID_B,),
+                pr_number=890,
+                base_ref="main",
+                base_sha=SHAS[7],
+            ),
+        }
+        p2_test_waiver = {
+            "id": 1000,
+            "user": {"login": "solo-owner"},
+            "created_at": "2026-12-14T00:06:00Z",
+            "body": f"<!-- CODE_MOWER_DECISION: id=D-TEST-890-{SHAS[1][:7]} scope=topic resolves=test_integrity by=owner head_sha={SHAS[1]} ref={SHAS[1]} -->",
+        }
+        r1_run = {
+            **audit_dispatch.AuditVerdictPayload(
+                repo=org_repo, pr_number=890, head_sha=SHAS[0], lane="codex", verdict="blocked",
+                digest="a" * 64, summary="R1", findings_count=1,
+                findings=({"finding_id": FID_A, "severity": "P2", "file": "src/a.py", "line": 1, "title": "Fix A"},),
+            ).to_check_run_payload(),
+            "id": 101, "app": {"slug": "code-mower-app"}, "started_at": "2026-12-14T00:01:00Z", "completed_at": "2026-12-14T00:01:00Z",
+        }
+        r2_run = {
+            **audit_dispatch.AuditVerdictPayload(
+                repo=org_repo, pr_number=890, head_sha=SHAS[1], lane="codex", verdict="blocked",
+                digest="b" * 64, summary="R2", findings_count=1,
+                findings=({"finding_id": FID_B, "severity": "P2", "file": "src/b.py", "line": 2, "title": "Fix B"},),
+            ).to_check_run_payload(),
+            "id": 102, "app": {"slug": "code-mower-app"}, "started_at": "2026-12-14T00:03:00Z", "completed_at": "2026-12-14T00:03:00Z",
+        }
+        claude_pass_r1 = {
+            **audit_dispatch.AuditVerdictPayload(
+                repo=org_repo, pr_number=890, head_sha=SHAS[0], lane="claude", verdict="pass",
+                digest="d" * 64, summary="Pass R1", findings_count=0, findings=(),
+            ).to_check_run_payload(),
+            "id": 100, "app": {"slug": "code-mower-app"}, "started_at": "2026-12-14T00:01:00Z", "completed_at": "2026-12-14T00:01:00Z",
+        }
+        claude_pass = {
+            **audit_dispatch.AuditVerdictPayload(
+                repo=org_repo, pr_number=890, head_sha=SHAS[1], lane="claude", verdict="pass",
+                digest="c" * 64, summary="Pass", findings_count=0, findings=(),
+            ).to_check_run_payload(),
+            "id": 103, "app": {"slug": "code-mower-app"}, "started_at": "2026-12-14T00:03:00Z", "completed_at": "2026-12-14T00:03:00Z",
+        }
+        base_p2_snap = PullRequestSnapshot(
+            repo=org_repo,
+            repo_id=1,
+            pr_number=890,
+            head_sha=SHAS[1],
+            state="open",
+            draft=False,
+            author="solo-owner",
+            labels=("builder:antigravity", "needs-codex-audit", "needs-claude-audit"),
+            head_ref="feat",
+            base_ref="main",
+            base_sha=SHAS[7],
+            updated_at="2026-12-14T00:06:00Z",
+            default_branch="main",
+            repo_owner_type="Organization",
+            changed_files=(ChangedFileMetadata("tests/test_legacy.py", "removed", 0, 25),),
+            check_runs=(CI_OK | {"head_sha": SHAS[1]}, r2_run, claude_pass),
+            p2_historical_check_runs=(claude_pass_r1, r1_run),
+            p2_round_diffs={(SHAS[0], SHAS[1]): (("src/a.py",), ())},
+            p2_round_ci_passed={SHAS[0]: True},
+            comments=(grad_comment,),
+            repo_policy=p2_pol,
+            owner_logins=("solo-owner",),
+            decision_authorities=("solo-owner",),
+            app_bot_login="code-mower-app[bot]",
+        )
+        v_p2_blocked = default_metadata_gate_evaluator(base_p2_snap, trusted_audit_app_slugs=("code-mower-app",))
+        v_p2_waived = default_metadata_gate_evaluator(replace(base_p2_snap, comments=(grad_comment, p2_test_waiver)), trusted_audit_app_slugs=("code-mower-app",))
+        self.assertEqual((v_p2_blocked.state, v_p2_blocked.reasons), ("failure", ("test_integrity_guard_triggered",)))
+        self.assertEqual((v_p2_waived.state, v_p2_waived.reasons), ("success", ("p2_round_limit_graduated",)))
+        # And gate_decisions._maybe_log_p2_cap_followup preserves the graduated verdict when test_integrity is waived.
+        p2_srv = _PolicyFakeServer(profile_name="active", allow_actions_read=True)
+        p2_cli = GitHubAppClient(InstallationTokenProvider(_make_config(profile_name="active", repos=(org_repo,), allow_actions_read=True, app_slug="code-mower-app"), transport=p2_srv.auth_transport, signer=_dummy_signer, clock=p2_srv.clock), transport=p2_srv.api_transport, clock=p2_srv.clock, sleep=p2_srv.clock.sleep)
+        p2_cli.verify_p2_followup_issue = lambda *a, **k: True  # type: ignore[method-assign]
+        p2_rec = Reconciler(p2_cli, clock=p2_srv.clock, owner_logins=("solo-owner",), trusted_audit_app_slugs=("code-mower-app",), repo_policies={org_repo: replace(p2_pol, p2_followup_issue=42)})
+        p2_snap_f = replace(base_p2_snap, comments=(grad_comment, p2_test_waiver), repo_policy=replace(p2_pol, p2_followup_issue=42))
+        _, post_verdict = gate_decisions._maybe_log_p2_cap_followup(
+            p2_rec, p2_snap_f, {"state": "open", "draft": False, "head": {"sha": SHAS[1], "repo": {"full_name": org_repo, "id": 1}}},
+            verdict=v_p2_waived, repo_mode="active", publish_context=GATE_STATUS_CONTEXT, snapshot_policy_gen=0,
+        )
+        self.assertEqual((post_verdict.state, post_verdict.reasons), ("success", ("p2_round_limit_graduated",)))
+
     def test_single_lane_p2_convergence_history_verdict_and_reconciler_e2e(self) -> None:
         from code_mower.github_app import audit_dispatch
         req = frozenset({"codex", "claude"})
