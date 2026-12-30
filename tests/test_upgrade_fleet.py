@@ -261,7 +261,7 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "does not match requested version 9.9.9"):
                 upgrade_fleet.run_fleet_upgrade(apply=False, version="9.9.9", fleet_config=cfg, fetch_version=lambda: "3.2.0", env={"HOME": str(home)}, home=home)
             # Dry-run with self_update_fn=None probes on-disk CLI without locking venv and returns up_to_date without calling run_self_update.
-            with mock.patch.object(self_update, "_cli_venv_root", return_value=home / "venv"), mock.patch.object(fleet_exec, "_venv_upgrade_lock", side_effect=AssertionError("dry-run must not lock venv")), mock.patch.object(self_update, "_verify_installed_version", return_value="3.2.0"), mock.patch.object(self_update, "run_self_update", side_effect=AssertionError("must not call run_self_update when dry-run sees on-disk up_to_date")):
+            with mock.patch.object(self_update, "_cli_venv_root", return_value=home / "venv"), mock.patch.object(fleet_exec, "_venv_upgrade_lock", side_effect=AssertionError("dry-run must not lock venv")), mock.patch.object(self_update, "_verify_installed_version", return_value="3.2.0"), mock.patch.object(upgrade_fleet, "_verify_path_cli_version", return_value="/usr/local/bin/code-mower"), mock.patch.object(self_update, "run_self_update", side_effect=AssertionError("must not call run_self_update when dry-run sees on-disk up_to_date")):
                 dr_noop = upgrade_fleet.run_fleet_upgrade(apply=False, version="3.2.0", fleet_config=cfg, fetch_version=lambda: "3.2.0", run=no_local_worker, env={"HOME": str(home)}, home=home)
             self.assertEqual(next(s for s in dr_noop["steps"] if s["step"] == "local_cli")["status"], "up_to_date")
 
@@ -316,10 +316,10 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             self.assertEqual((drift_w_rep["ok"], drift_calls[0] >= 2, "recheck triggered drain" in next(s for s in drift_w_rep["steps"] if s["step"] == "worker")["error"]), (False, True, True))
             # Implicit upgrade probes live on-disk CLI BEFORE draining or running pip: refuses downgrade when disk > target, revalidates PyPI before local worker check, and passes current_version=disk.
             w_called, seen_su, cli_ord = [], [], []
-            with mock.patch.object(self_update, "_cli_venv_root", return_value=None), mock.patch.object(self_update, "_verify_installed_version", return_value="100.0.0"), mock.patch.object(self_update, "run_self_update", side_effect=AssertionError("must block implicit downgrade before run_self_update")):
+            with mock.patch.object(self_update, "_cli_venv_root", return_value=None), mock.patch.object(self_update, "_verify_installed_version", return_value="100.0.0"), mock.patch.object(upgrade_fleet, "_verify_path_cli_version", return_value="/usr/local/bin/code-mower"), mock.patch.object(self_update, "run_self_update", side_effect=AssertionError("must block implicit downgrade before run_self_update")):
                 block_dg = upgrade_fleet.run_fleet_upgrade(**{**common_kw, "version": None, "fetch_version": lambda: "99.0.0", "http_get": lambda *_a: (200, _readyz("99.0.0"), None), "drain_fn": lambda *_a, **_kw: w_called.append(True)}, status_fn=_mk_status("worker_update:mac-mini.local"))
             self.assertEqual((block_dg["ok"], w_called, "ahead of target 99.0.0" in next(s for s in block_dg["steps"] if s["step"] == "local_cli")["error"]), (False, [], True))
-            with mock.patch.object(self_update, "_cli_venv_root", return_value=None), mock.patch.object(self_update, "_verify_installed_version", return_value="3.1.0"), mock.patch.object(self_update, "run_self_update", side_effect=lambda **kw: (cli_ord.append("install"), seen_su.append((kw["version"], kw.get("current_version"), worker.WORKER_TOKEN_ENV_KEY in kw["env"], callable(kw.get("pre_install_check")))), {"ok": True, "status": "updated", "new_version": "99.0.0"})[2]):
+            with mock.patch.object(self_update, "_cli_venv_root", return_value=None), mock.patch.object(self_update, "_verify_installed_version", return_value="3.1.0"), mock.patch.object(upgrade_fleet, "_verify_path_cli_version", return_value="/usr/local/bin/code-mower"), mock.patch.object(self_update, "run_self_update", side_effect=lambda **kw: (cli_ord.append("install"), seen_su.append((kw["version"], kw.get("current_version"), worker.WORKER_TOKEN_ENV_KEY in kw["env"], callable(kw.get("pre_install_check")))), {"ok": True, "status": "updated", "new_version": "99.0.0"})[2]):
                 stale_rep = upgrade_fleet.run_fleet_upgrade(apply=True, fleet_config=cfg, worker_host="local", skip_cloud_gate=True, skip_worker=True, skip_doctor=True, fetch_version=lambda: (cli_ord.append("fetch"), "99.0.0")[1], wait_for_simple_index_fn=ok_simple, worker_status_fn=lambda **_kw: (cli_ord.append("worker_check"), {"ok": True, "loaded": False, "running": False, "issues": []})[1], run=no_local_worker, env=bound_env, home=home)
             self.assertEqual((stale_rep["ok"], seen_su, cli_ord), (True, [(None, "3.1.0", False, True)], ["fetch", "fetch", "worker_check", "install"]))
             # Real run_self_update invokes pre_install_check inside _venv_upgrade_lock before running installer, aborting if local worker started while waiting for lock.
@@ -332,11 +332,11 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
                 finally:
                     lock_ev.append("lock_exit")
             pip_info = self_update.InstallInfo(method="pip", executable=sys.executable, reason="venv")
-            with mock.patch.object(self_update, "detect_installation", return_value=pip_info), mock.patch.object(self_update, "_cli_venv_root", return_value=home / "venv"), mock.patch.object(fleet_exec, "_venv_upgrade_lock", side_effect=_track_lock), mock.patch.object(self_update, "_verify_installed_version", return_value="3.1.0"):
+            with mock.patch.object(self_update, "detect_installation", return_value=pip_info), mock.patch.object(self_update, "_cli_venv_root", return_value=home / "venv"), mock.patch.object(fleet_exec, "_venv_upgrade_lock", side_effect=_track_lock), mock.patch.object(self_update, "_verify_installed_version", return_value="3.1.0"), mock.patch.object(upgrade_fleet, "_verify_path_cli_version", return_value="/usr/local/bin/code-mower"):
                 lk_rep = upgrade_fleet.run_fleet_upgrade(apply=True, version="3.2.0", fleet_config=cfg, worker_host="local", skip_cloud_gate=True, skip_worker=True, skip_doctor=True, fetch_version=lambda: "3.2.0", wait_for_simple_index_fn=ok_simple, worker_status_fn=lambda **_kw: (w_hits.__setitem__(0, w_hits[0] + 1), lock_ev.append(f"worker_check:{w_hits[0]}"), {"ok": True, "loaded": w_hits[0] >= 2, "running": w_hits[0] >= 2, "issues": []})[2], run=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not invoke installer when worker active under lock")), env=bound_env, home=home)
             self.assertEqual((lk_rep["ok"], "loaded/running" in next(s for s in lk_rep["steps"] if s["step"] == "local_cli")["error"], lock_ev), (False, True, ["lock_enter", "lock_exit", "worker_check:1", "lock_enter", "worker_check:2", "lock_exit"]))
             # Revalidates live PyPI availability right before installing CLI and after worker drain (resuming worker cleanly if yanked mid-drain).
-            with mock.patch.object(self_update, "_cli_venv_root", return_value=None), mock.patch.object(self_update, "_verify_installed_version", return_value="3.1.0"), mock.patch.object(self_update, "fetch_pypi_version", side_effect=["3.2.0", self_update.SelfUpdateError("version 3.2.0 has no downloadable non-yanked files on PyPI")]), mock.patch.object(self_update, "run_self_update", side_effect=AssertionError("must not install yanked release")):
+            with mock.patch.object(self_update, "_cli_venv_root", return_value=None), mock.patch.object(self_update, "_verify_installed_version", return_value="3.1.0"), mock.patch.object(upgrade_fleet, "_verify_path_cli_version", return_value="/usr/local/bin/code-mower"), mock.patch.object(self_update, "fetch_pypi_version", side_effect=["3.2.0", self_update.SelfUpdateError("version 3.2.0 has no downloadable non-yanked files on PyPI")]), mock.patch.object(self_update, "run_self_update", side_effect=AssertionError("must not install yanked release")):
                 yanked_rep = upgrade_fleet.run_fleet_upgrade(apply=True, version="3.2.0", fleet_config=cfg, skip_cloud_gate=True, skip_worker=True, skip_doctor=True, run=no_local_worker, env=bound_env, home=home)
             self.assertEqual((yanked_rep["ok"], "non-yanked" in next(s for s in yanked_rep["steps"] if s["step"] == "local_cli")["error"]), (False, True))
             order.clear()
@@ -411,7 +411,7 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
 
             pip_info = self_update.InstallInfo(method="pip", executable=sys.executable, reason="venv")
             seen_verify_simple: list[bool | None] = []
-            with mock.patch.object(self_update, "fetch_pypi_version", return_value="3.2.0"), mock.patch.object(self_update, "wait_for_pypi_simple_index", side_effect=lambda v, **kw: (events.append(f"simple:{v}:{kw.get('refresh')}"), {"ok": True, "version": v, "attempts": 1, "files": [f"code_mower-{v}-py3-none-any.whl"], "format": "json"})[1]), mock.patch.object(self_update, "detect_installation", return_value=pip_info), mock.patch.object(self_update, "_cli_venv_root", return_value=None), mock.patch.object(self_update, "_verify_installed_version", return_value="3.1.0"), mock.patch.object(self_update, "run_self_update", side_effect=lambda **kw: (seen_verify_simple.append(kw.get("verify_simple_index")), events.append("local_install"), {"ok": True, "status": "updated", "new_version": "3.2.0"})[2]):
+            with mock.patch.object(self_update, "fetch_pypi_version", return_value="3.2.0"), mock.patch.object(self_update, "wait_for_pypi_simple_index", side_effect=lambda v, **kw: (events.append(f"simple:{v}:{kw.get('refresh')}"), {"ok": True, "version": v, "attempts": 1, "files": [f"code_mower-{v}-py3-none-any.whl"], "format": "json"})[1]), mock.patch.object(self_update, "detect_installation", return_value=pip_info), mock.patch.object(self_update, "_cli_venv_root", return_value=None), mock.patch.object(self_update, "_verify_installed_version", return_value="3.1.0"), mock.patch.object(upgrade_fleet, "_verify_path_cli_version", return_value="/usr/local/bin/code-mower"), mock.patch.object(self_update, "run_self_update", side_effect=lambda **kw: (seen_verify_simple.append(kw.get("verify_simple_index")), events.append("local_install"), {"ok": True, "status": "updated", "new_version": "3.2.0"})[2]):
                 rep = upgrade_fleet.run_fleet_upgrade(
                     apply=True, version="3.2.0", fleet_config=cfg, skip_cloud_gate=True, skip_doctor=True,
                     worker_status_fn=w_st, status_fn=_status,
@@ -555,6 +555,288 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             for bad_lanes in ("codex", [], [""], [123]):
                 cand_bad, err_bad = worker_upgrade._extract_verified_update_wid({"ok": True, "restart": {"ok": True, "restarted": True}, "service": {"ok": True, "healthy": True, "running": True, "version": "3.4.0", "worker_id": "Mac-51234", "lanes": bad_lanes, "control_plane_url": GATE_URL, "control_plane_auth_ready": True}}, ssh_host="mac-mini.local", norm_cp_url=GATE_URL, valid_ver="3.4.0", allow_insecure_localhost=False, old_wid="Mac-48219", pre_online={"Mac-48219"}, clean_tok=SECRET_TOKEN, env_token=None, drain_token=DRAIN_TOKEN)
                 self.assertEqual((cand_bad, "invalid post-restart lanes" in str(err_bad)), (None, True))
+
+    def test_path_cli_version_verification_and_shadowing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            cfg = home / "fleet.json"
+            cfg.write_text(json.dumps({"repos": [], "cloud_gate_url": GATE_URL, "worker_host": "mac-mini.local"}), encoding="utf-8")
+            bound_env = {"HOME": str(home), worker.CONTROL_PLANE_URL_ENV_KEY: GATE_URL, worker.WORKER_TOKEN_ENV_KEY: SECRET_TOKEN}
+
+            # 1. Direct _verify_path_cli_version verifies installed CLI target, strips PYTHON* + untrusted PATH + secrets, sets PYTHONSAFEPATH=1 + safe cwd.
+            bin_dir = home / "venv" / "bin"
+            shadow_dir = home / "homebrew-bin"
+            other_repo_bin = home / "other-repo" / "bin"
+            for d in (bin_dir, shadow_dir, other_repo_bin):
+                d.mkdir(parents=True)
+
+            def _mk_exe(directory: Path, name: str = "code-mower") -> Path:
+                exe = directory / (f"{name}.cmd" if os.name == "nt" else name)
+                exe.write_text("@echo code-mower 3.2.0\r\n" if os.name == "nt" else "#!/bin/sh\necho code-mower 3.2.0\n", encoding="utf-8")
+                if os.name != "nt":
+                    os.chmod(exe, 0o755)
+                return exe
+
+            cli_exe = _mk_exe(bin_dir)
+            shadow_exe = _mk_exe(shadow_dir)
+            other_repo_exe = _mk_exe(other_repo_bin)
+            cli_bin = str(cli_exe)
+            shadow_bin = str(shadow_exe)
+            venv_info = self_update.InstallInfo(method="pip", executable=str(bin_dir / "python"), reason="venv")
+            seen_calls: list[tuple[list[str], bool, float, dict[str, str], str | None]] = []
+
+            def _ok_run(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+                seen_calls.append((list(argv), bool(kw["shell"]), float(kw["timeout"]), dict(kw["env"]), kw.get("cwd")))
+                return subprocess.CompletedProcess(argv, 0, "code-mower 3.2.0\n", "")
+
+            resolved = upgrade_fleet._verify_path_cli_version(
+                expected_version="3.2.0",
+                run=_ok_run,
+                install_info=venv_info,
+                env={
+                    "PATH": f"{other_repo_bin}{os.pathsep}{bin_dir}",
+                    "PYTHONPATH": str(home / "stale-src"),
+                    "PYTHONHOME": str(home / "stale-py"),
+                    "PYTHONEXECUTABLE": str(home / "stale-bin-py"),
+                    "PYTHONUSERBASE": str(home / "stale-userbase"),
+                    "__PYVENV_LAUNCHER__": str(home / "stale-launcher"),
+                    worker.WORKER_TOKEN_ENV_KEY: SECRET_TOKEN,
+                },
+                which=lambda name: cli_bin if name == "code-mower" else None,
+            )
+            resolved_target = cli_exe.resolve()
+            self.assertEqual(
+                (
+                    resolved,
+                    seen_calls[0][0],
+                    seen_calls[0][1],
+                    seen_calls[0][2],
+                    seen_calls[0][3].get("PYTHONSAFEPATH"),
+                    seen_calls[0][3].get("PATH"),
+                    any(k in seen_calls[0][3] for k in ("PYTHONPATH", "PYTHONHOME", "PYTHONEXECUTABLE", "PYTHONUSERBASE", "__PYVENV_LAUNCHER__", worker.WORKER_TOKEN_ENV_KEY)),
+                    seen_calls[0][4],
+                ),
+                (cli_bin, [str(resolved_target), "--version"], False, self_update.VERIFY_TIMEOUT, "1", str(resolved_target.parent), False, str(resolved_target.parent)),
+            )
+
+            # 2. Missing PATH binary, relative/cwd shadows, foreign binaries in any directory (including outside cwd), and
+            #    trusted-bin symlinks pointing outside the installed CLI environment all fail closed without executing.
+            with self.assertRaisesRegex(self_update.SelfUpdateError, "not found on PATH.*v3\\.2\\.0"):
+                upgrade_fleet._verify_path_cli_version(expected_version="3.2.0", run=_ok_run, install_info=venv_info, env={"HOME": str(home)}, explicit_env=True)
+            cwd_dir = home / "work"
+            cwd_dir.mkdir()
+            _mk_exe(cwd_dir)
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(cwd_dir)
+                # Relative PATH shadow before bin_dir fails closed without executing (never skips to bin_dir).
+                with self.assertRaisesRegex(self_update.SelfUpdateError, "PATH shadowing detected.*relative/cwd"):
+                    upgrade_fleet._verify_path_cli_version(
+                        expected_version="3.2.0",
+                        run=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not execute relative/cwd shadow")),
+                        install_info=venv_info,
+                        env={"PATH": f".{os.pathsep}{bin_dir}"},
+                        explicit_env=True,
+                    )
+                # Exact shell PATH order: bin_dir before "." resolves bin_dir (is_rel=False) when Windows curdir precedence is disabled.
+                self.assertEqual(
+                    upgrade_fleet._resolve_path_cli("code-mower", {"PATH": f"{bin_dir}{os.pathsep}.", "NoDefaultCurrentDirectoryInExePath": "1"}, explicit_env=True)[1],
+                    False,
+                )
+                # Foreign binary in another directory (outside cwd and outside installed CLI) fails closed without executing.
+                with self.assertRaisesRegex(self_update.SelfUpdateError, "PATH shadowing detected.*does not point to the installed CLI"):
+                    upgrade_fleet._verify_path_cli_version(
+                        expected_version="3.2.0",
+                        run=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not execute foreign binary")),
+                        install_info=venv_info,
+                        env={"PATH": f"{other_repo_bin}{os.pathsep}{bin_dir}", "NoDefaultCurrentDirectoryInExePath": "1"},
+                        explicit_env=True,
+                    )
+                # Installed CLI binary on PATH succeeds even when running from a directory containing a sibling binary (when bin_dir precedes it).
+                self.assertEqual(
+                    upgrade_fleet._verify_path_cli_version(
+                        expected_version="3.2.0",
+                        run=_ok_run,
+                        install_info=venv_info,
+                        env={"PATH": str(bin_dir), "NoDefaultCurrentDirectoryInExePath": "1"},
+                        explicit_env=True,
+                    ),
+                    cli_bin,
+                )
+                if os.name != "nt":
+                    # Symlink inside trusted bin dir pointing outside the installed CLI environment is rejected without executing.
+                    esc_link = bin_dir / "code-mower-esc"
+                    esc_link.symlink_to(other_repo_exe)
+                    with self.assertRaisesRegex(self_update.SelfUpdateError, "PATH shadowing detected.*does not point to the installed CLI"):
+                        upgrade_fleet._verify_path_cli_version(
+                            expected_version="3.2.0",
+                            run=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not follow escaping symlink")),
+                            command_name="code-mower-esc",
+                            install_info=venv_info,
+                            env={"PATH": str(bin_dir)},
+                            explicit_env=True,
+                        )
+            finally:
+                os.chdir(prev_cwd)
+            with self.assertRaisesRegex(self_update.SelfUpdateError, "PATH shadowing detected.*relative/cwd"):
+                upgrade_fleet._verify_path_cli_version(
+                    expected_version="3.2.0",
+                    run=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not execute relative path")),
+                    install_info=venv_info,
+                    env={"PATH": str(bin_dir)},
+                    which=lambda _n: "./code-mower",
+                )
+
+            # 3. Version mismatch on the resolved CLI binary surfaces path + both versions; foreign shadow reports shadowed path.
+            with self.assertRaises(self_update.SelfUpdateError) as vm_ctx:
+                upgrade_fleet._verify_path_cli_version(
+                    expected_version="3.2.0",
+                    run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 3.1.0\n", ""),
+                    install_info=venv_info,
+                    env={"PATH": str(bin_dir)},
+                    which=lambda _n: cli_bin,
+                )
+            self.assertEqual(("PATH shadowing detected" in str(vm_ctx.exception), cli_bin in str(vm_ctx.exception), "v3.1.0" in str(vm_ctx.exception), "v3.2.0" in str(vm_ctx.exception)), (True, True, True, True))
+            with self.assertRaises(self_update.SelfUpdateError) as sh_ctx:
+                upgrade_fleet._verify_path_cli_version(
+                    expected_version="3.2.0",
+                    run=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not execute shadowed foreign binary")),
+                    install_info=venv_info,
+                    env={"PATH": str(shadow_dir)},
+                    which=lambda _n: shadow_bin,
+                )
+            self.assertEqual(("PATH shadowing detected" in str(sh_ctx.exception), shadow_bin in str(sh_ctx.exception), "v3.2.0" in str(sh_ctx.exception)), (True, True, True))
+
+            # 4. Non-zero exit (with secret/ANSI scrubbing), unparseable/ambiguous output, timeout, and OSError all fail closed cleanly.
+            with self.assertRaises(self_update.SelfUpdateError) as nz_ctx:
+                upgrade_fleet._verify_path_cli_version(
+                    expected_version="3.2.0",
+                    run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 2, "", f"boom\x1b[31m {SECRET_TOKEN}\n"),
+                    install_info=venv_info,
+                    env={"PATH": str(bin_dir)},
+                    which=lambda _n: cli_bin,
+                    secrets=(SECRET_TOKEN,),
+                )
+            self.assertEqual((cli_bin in str(nz_ctx.exception), "exited with code 2" in str(nz_ctx.exception), SECRET_TOKEN in str(nz_ctx.exception), "\x1b" in str(nz_ctx.exception)), (True, True, False, False))
+            for bad_out in ("unknown tool 1.0\n", "code-mower 3.2.0\ncode-mower 3.1.0\n", "wrapper: code-mower 3.2.0\n", "code-mower\n3.2.0\n"):
+                with self.assertRaisesRegex(self_update.SelfUpdateError, "did not report a valid `code-mower` version"):
+                    upgrade_fleet._verify_path_cli_version(
+                        expected_version="3.2.0",
+                        run=lambda argv, _o=bad_out, **_kw: subprocess.CompletedProcess(argv, 0, _o, ""),
+                        install_info=venv_info,
+                        env={"PATH": str(bin_dir)},
+                        which=lambda _n: cli_bin,
+                    )
+            with self.assertRaisesRegex(self_update.SelfUpdateError, "timed out"):
+                upgrade_fleet._verify_path_cli_version(
+                    expected_version="3.2.0",
+                    run=lambda argv, **_kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(argv, self_update.VERIFY_TIMEOUT)),
+                    install_info=venv_info,
+                    env={"PATH": str(bin_dir)},
+                    which=lambda _n: cli_bin,
+                )
+            with self.assertRaisesRegex(self_update.SelfUpdateError, "failed to execute PATH CLI"):
+                upgrade_fleet._verify_path_cli_version(
+                    expected_version="3.2.0",
+                    run=lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("not executable")),
+                    install_info=venv_info,
+                    env={"PATH": str(bin_dir)},
+                    which=lambda _n: cli_bin,
+                )
+
+            # 5. Orchestrator pre-check catches PATH shadowing when installed venv is already at target (both dry-run and apply).
+            for is_apply in (False, True):
+                with mock.patch.object(self_update, "detect_installation", return_value=venv_info), mock.patch.object(self_update, "_cli_venv_root", return_value=None), mock.patch.object(self_update, "_verify_installed_version", return_value="3.2.0"), mock.patch.object(self_update, "run_self_update", side_effect=AssertionError("must not invoke run_self_update on PATH shadow")):
+                    sh_rep = upgrade_fleet.run_fleet_upgrade(
+                        apply=is_apply, version="3.2.0", fleet_config=cfg, skip_cloud_gate=True, skip_worker=True, skip_doctor=True,
+                        fetch_version=lambda: "3.2.0",
+                        which=lambda _n: shadow_bin,
+                        run=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not execute shadowed foreign binary")),
+                        env=bound_env, home=home,
+                    )
+                loc_step = next(s for s in sh_rep["steps"] if s["step"] == "local_cli")
+                self.assertEqual((sh_rep["ok"], loc_step["status"], "PATH shadowing detected" in loc_step["error"], shadow_bin in loc_step["error"], "v3.2.0" in loc_step["error"]), (False, "error", True, True, True))
+
+            # 6. Orchestrator post-upgrade verification catches stale PATH binary version (3.1.0 -> venv 3.2.0, PATH still 3.1.0).
+            path_ver = ["3.1.0"]
+
+            def _ver_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+                if len(argv) >= 2 and argv[1] == "--version":
+                    return subprocess.CompletedProcess(argv, 0, f"code-mower {path_ver[0]}\n", "")
+                return subprocess.CompletedProcess(argv, 113, "", "Could not find service")
+
+            with mock.patch.object(self_update, "detect_installation", return_value=venv_info), mock.patch.object(self_update, "_cli_venv_root", return_value=None), mock.patch.object(self_update, "_verify_installed_version", return_value="3.1.0"), mock.patch.object(self_update, "run_self_update", return_value={"ok": True, "status": "updated", "new_version": "3.2.0"}):
+                post_shadow = upgrade_fleet.run_fleet_upgrade(
+                    apply=True, version="3.2.0", fleet_config=cfg, skip_cloud_gate=True, skip_worker=True, skip_doctor=True,
+                    fetch_version=lambda: "3.2.0",
+                    wait_for_simple_index_fn=lambda v, **_kw: {"ok": True, "version": v},
+                    worker_status_fn=lambda **_kw: {"ok": True, "loaded": False, "running": False, "issues": []},
+                    which=lambda _n: cli_bin,
+                    run=_ver_run, env=bound_env, home=home,
+                )
+            post_step = next(s for s in post_shadow["steps"] if s["step"] == "local_cli")
+            self.assertEqual((post_shadow["ok"], post_step["status"], "PATH shadowing detected" in post_step["error"], cli_bin in post_step["error"], "v3.1.0" in post_step["error"]), (False, "error", True, True, True))
+
+            # 7. When PATH binary updates along with venv (3.1.0 -> 3.2.0), apply succeeds cleanly.
+            def _updating_self_update(**_kw: Any) -> dict[str, Any]:
+                path_ver[0] = "3.2.0"
+                return {"ok": True, "status": "updated", "new_version": "3.2.0"}
+
+            with mock.patch.object(self_update, "detect_installation", return_value=venv_info), mock.patch.object(self_update, "_cli_venv_root", return_value=None), mock.patch.object(self_update, "_verify_installed_version", return_value="3.1.0"), mock.patch.object(self_update, "run_self_update", side_effect=_updating_self_update):
+                ok_up = upgrade_fleet.run_fleet_upgrade(
+                    apply=True, version="3.2.0", fleet_config=cfg, skip_cloud_gate=True, skip_worker=True, skip_doctor=True,
+                    fetch_version=lambda: "3.2.0",
+                    wait_for_simple_index_fn=lambda v, **_kw: {"ok": True, "version": v},
+                    worker_status_fn=lambda **_kw: {"ok": True, "loaded": False, "running": False, "issues": []},
+                    which=lambda _n: cli_bin,
+                    run=_ver_run, env=bound_env, home=home,
+                )
+            self.assertEqual((ok_up["ok"], ok_up["status"], next(s for s in ok_up["steps"] if s["step"] == "local_cli")["status"]), (True, "upgraded", "updated"))
+
+            # 8. Suffixed pipx installations resolve `code-mower<suffix>` on PATH, sibling binaries in exe_dir do not satisfy ownership,
+            #    Windows Scripts/ pip installs and custom PYTHONUSERBASE pip --user installs are supported cleanly.
+            pipx_venv = home / "pipx-alt"
+            (pipx_venv / "bin").mkdir(parents=True)
+            alt_exe = _mk_exe(pipx_venv / "bin", "code-mower-alt")
+            (pipx_venv / "pipx_metadata.json").write_text(json.dumps({"main_package": {"package": "code-mower", "suffix": "-alt"}}), encoding="utf-8")
+            pipx_info = self_update.InstallInfo(method="pipx", executable=str(pipx_venv / "bin/python"), reason="pipx")
+            seen_which_names: list[str] = []
+            with mock.patch.object(self_update, "detect_installation", return_value=pipx_info), mock.patch.object(self_update, "_cli_venv_root", return_value=None), mock.patch.object(self_update, "_verify_installed_version", return_value="3.2.0"):
+                pipx_rep = upgrade_fleet.run_fleet_upgrade(
+                    apply=False, version="3.2.0", fleet_config=cfg, skip_cloud_gate=True, skip_worker=True, skip_doctor=True,
+                    fetch_version=lambda: "3.2.0",
+                    which=lambda name: (seen_which_names.append(name), str(alt_exe) if name == "code-mower-alt" else None)[1],
+                    run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 3.2.0\n", ""),
+                    env=bound_env, home=home,
+                )
+            self.assertEqual((pipx_rep["ok"], seen_which_names, next(s for s in pipx_rep["steps"] if s["step"] == "local_cli")["status"]), (True, ["code-mower-alt"], "up_to_date"))
+            sibling_exe = _mk_exe(bin_dir, "other-tool")
+            with self.assertRaisesRegex(self_update.SelfUpdateError, "PATH shadowing detected"):
+                upgrade_fleet._verify_path_cli_version(expected_version="3.2.0", run=_ok_run, install_info=venv_info, env={"PATH": str(bin_dir)}, which=lambda _n: str(sibling_exe))
+            win_py_dir = home / "win-py"
+            (win_py_dir / "Scripts").mkdir(parents=True)
+            win_cli = win_py_dir / "Scripts" / "code-mower.exe"
+            win_cli.write_text("stub\n", encoding="utf-8")
+            if os.name != "nt":
+                os.chmod(win_cli, 0o755)
+            win_info = self_update.InstallInfo(method="pip", executable=str(win_py_dir / "python.exe"), reason="pip")
+            with mock.patch.object(upgrade_fleet.sys, "platform", "win32"), mock.patch.dict(os.environ, {"PATHEXT": ".exe"}):
+                self.assertEqual(upgrade_fleet._installed_cli_target(str(win_cli), win_info, command_name="code-mower"), win_cli.resolve())
+            ub_dir = home / "custom-userbase"
+            ub_scripts = ub_dir / "bin"
+            ub_scripts.mkdir(parents=True)
+            ub_cli = _mk_exe(ub_scripts)
+            ub_env_seen: list[dict[str, str]] = []
+            cur_pip = self_update.InstallInfo(method="pip", executable=sys.executable, reason="pip")
+            with mock.patch.object(upgrade_fleet.site, "getuserbase", return_value=str(ub_dir)), mock.patch.object(upgrade_fleet.site, "getusersitepackages", return_value=str(Path(self_update.__file__).resolve().parent)), mock.patch.object(upgrade_fleet.sysconfig, "get_path", return_value=str(ub_scripts)):
+                upgrade_fleet._verify_path_cli_version(
+                    expected_version="3.2.0",
+                    run=lambda argv, env=None, **_kw: (ub_env_seen.append(dict(env or {})), subprocess.CompletedProcess(argv, 0, "code-mower 3.2.0\n", ""))[1],
+                    install_info=cur_pip,
+                    env={"PATH": str(ub_scripts), "PYTHONUSERBASE": str(ub_dir)},
+                    which=lambda _n: str(ub_cli),
+                )
+            self.assertEqual(ub_env_seen[0].get("PYTHONUSERBASE"), str(ub_dir))
 
     def test_fleet_thin_upgrade_and_doctor_fleet_run_parity(self) -> None:
         for sym in ("DEFAULT_TIMEOUT", "MAX_TIMEOUT", "MAX_WORKFLOW_FILES", "UPSTREAM_REPO", "_SHA40_RE", "_safe_ref", "_verify_regular_git_path", "main_fleet"):

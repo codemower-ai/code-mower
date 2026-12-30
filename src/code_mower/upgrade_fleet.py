@@ -7,7 +7,11 @@ import json
 import math
 import os
 import re
+import shutil
+import site
+import subprocess
 import sys
+import sysconfig
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext, suppress
@@ -344,6 +348,201 @@ def _local_worker_active_error(
     return None
 
 
+def _lookup_path_env(env: Mapping[str, str], *, explicit_env: bool) -> str | None:
+    if "PATH" in env:
+        return env["PATH"]
+    if os.name == "nt":
+        for key, val in env.items():
+            if key.upper() == "PATH":
+                return val
+    return "" if explicit_env else None
+
+
+def _expected_path_cli_name(info: self_update.InstallInfo | None) -> str:
+    if info is None or info.method != "pipx":
+        return self_update.PACKAGE_NAME
+    suffix = self_update._detect_pipx_suffix(info) or ""
+    return f"{self_update.PACKAGE_NAME}{suffix}"
+
+
+def _installed_cli_target(resolved: str, info: self_update.InstallInfo | None, *, command_name: str) -> Path | None:
+    """Return the resolved executable Path only if it matches the exact installed CLI binary."""
+    if info is None:
+        return None
+    try:
+        target = Path(resolved).resolve(strict=True)
+    except OSError:
+        return None
+    if not target.is_file():
+        return None
+    exe_dir = Path(info.executable).parent
+    expected_dirs: list[Path] = [exe_dir]
+    if info.method == "pip":
+        if sys.platform == "win32":
+            expected_dirs.append(exe_dir / "Scripts")
+        if os.path.abspath(info.executable) == os.path.abspath(sys.executable):
+            with suppress(OSError, ValueError):
+                is_user = self_update._path_under(Path(self_update.__file__), site.getusersitepackages())
+                scheme = f"{'nt' if sys.platform == 'win32' else os.name}_user" if is_user else sysconfig.get_default_scheme()
+                if scripts_dir := sysconfig.get_path("scripts", scheme):
+                    expected_dirs.append(Path(scripts_dir))
+    cand_names = (command_name, self_update.PACKAGE_NAME) if (info.method == "pipx" and command_name != self_update.PACKAGE_NAME) else (command_name,)
+    for cand_dir in expected_dirs:
+        for name in cand_names:
+            if expected := shutil.which(os.path.join(str(cand_dir), name)):
+                with suppress(OSError):
+                    expected_real = Path(expected).resolve(strict=True)
+                    if os.path.samefile(target.parent, cand_dir) and os.path.samefile(target, expected_real):
+                        return target
+    if not Path(resolved).is_symlink() and info.method == "uv":
+        meta = self_update._read_tool_meta("uv", exe_dir.parent) or {}
+        for ep in meta.get("entrypoints") or ():
+            install_path = ep.get("install-path") if isinstance(ep, Mapping) else None
+            ep_name = ep.get("name") if isinstance(ep, Mapping) else None
+            if isinstance(install_path, str) and (ep_name == command_name or Path(install_path).stem == command_name):
+                with suppress(OSError):
+                    if os.path.samefile(target, Path(install_path).resolve(strict=True)):
+                        return target
+    return None
+
+
+def _resolve_path_cli(
+    command_name: str, env: Mapping[str, str], *, explicit_env: bool, cwd: Path | None = None
+) -> tuple[str | None, bool]:
+    """Resolve `command_name` in exact shell PATH order, flagging relative/cwd matches."""
+    raw_path = _lookup_path_env(env, explicit_env=explicit_env)
+    if raw_path is None:
+        raw_path = os.defpath
+    if not raw_path:
+        return None, False
+    base_cwd = Path.cwd() if cwd is None else cwd
+    entries: list[tuple[str, bool]] = []
+    if os.name == "nt" and not any(k.lower() == "nodefaultcurrentdirectoryinexepath" for k in env):
+        entries.append((str(base_cwd), True))
+    for raw_entry in raw_path.split(os.pathsep):
+        entry = raw_entry.strip('"') if os.name == "nt" else raw_entry
+        if not entry or entry == os.curdir:
+            entries.append((str(base_cwd), True))
+        elif not Path(entry).is_absolute():
+            entries.append((os.path.abspath(os.path.join(str(base_cwd), entry)), True))
+        else:
+            entries.append((entry, False))
+    for search_dir, is_rel in entries:
+        # Directory-qualified lookup prevents shutil.which from implicitly prepending os.curdir on Windows.
+        if found := shutil.which(os.path.join(search_dir, command_name)):
+            return found, is_rel
+    return None, False
+
+
+def _verify_path_cli_version(
+    *,
+    expected_version: str,
+    run: worker_upgrade.RunFn,
+    env: Mapping[str, str],
+    command_name: str = self_update.PACKAGE_NAME,
+    install_info: self_update.InstallInfo | None = None,
+    explicit_env: bool = False,
+    which: Callable[[str], str | None] | None = None,
+    secrets: Sequence[str | None] = (),
+) -> str:
+    """Verify that `command_name` resolved from PATH belongs to the installed CLI and matches `expected_version`."""
+    valid_expected = self_update.validate_version(expected_version)
+    eff_info = self_update.detect_installation() if install_info is None else install_info
+    cli_cmd = command_name.strip() if isinstance(command_name, str) and command_name.strip() else self_update.PACKAGE_NAME
+    if cli_cmd in {".", ".."} or os.path.basename(cli_cmd) != cli_cmd or "/" in cli_cmd or "\\" in cli_cmd:
+        raise self_update.SelfUpdateError(f"invalid CLI command name for PATH verification: {cli_cmd!r}")
+    all_secrets = (*_env_secret_values(env), *secrets)
+
+    def _clean(val: object) -> str:
+        return worker_upgrade._scrub(_strip_ctrl(worker_upgrade._scrub(str(val or ""), *all_secrets)), *all_secrets)
+
+    safe_cmd = _clean(cli_cmd)
+    if which is not None:
+        resolved, is_rel = which(cli_cmd), False
+    else:
+        resolved, is_rel = _resolve_path_cli(cli_cmd, env, explicit_env=explicit_env)
+    if not isinstance(resolved, str) or not resolved.strip():
+        raise self_update.SelfUpdateError(
+            f"`{safe_cmd}` not found on PATH (installed CLI is v{valid_expected}); "
+            f"ensure the upgraded `{safe_cmd}` bin directory is on PATH"
+        )
+    safe_path = _clean(resolved)
+    if is_rel or not Path(resolved).is_absolute():
+        raise self_update.SelfUpdateError(
+            f"PATH shadowing detected: relative/cwd PATH entry resolves `{safe_cmd}` to {safe_path}; "
+            f"refusing to execute checkout-local binary (expected v{valid_expected})"
+        )
+    target = _installed_cli_target(resolved, eff_info, command_name=cli_cmd)
+    if target is None:
+        safe_installed = _clean(Path(eff_info.executable).parent)
+        raise self_update.SelfUpdateError(
+            f"PATH shadowing detected: `{safe_cmd}` on PATH resolves to {safe_path}, "
+            f"which does not point to the installed CLI environment ({safe_installed}, v{valid_expected}); "
+            f"remove or upgrade the shadowed binary or fix PATH"
+        )
+    probe_env = {
+        k: v
+        for k, v in env.items()
+        if not k.upper().startswith("PYTHON")
+        and k.upper() != "PATH"
+        and k not in {"__PYVENV_LAUNCHER__", worker.WORKER_TOKEN_ENV_KEY}
+    }
+    if eff_info.method == "pip" and os.path.abspath(eff_info.executable) == os.path.abspath(sys.executable):
+        raw_ub = next((v for k, v in env.items() if k.upper() == "PYTHONUSERBASE" and v), None)
+        if raw_ub and Path(raw_ub).is_absolute():
+            with suppress(OSError):
+                if self_update._path_under(Path(self_update.__file__), site.getusersitepackages()) and os.path.samefile(raw_ub, site.getuserbase()):
+                    probe_env["PYTHONUSERBASE"] = raw_ub
+    probe_env["PATH"] = str(target.parent)
+    probe_env["PYTHONSAFEPATH"] = "1"
+    try:
+        proc = run(
+            [str(target), "--version"],
+            shell=False,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=self_update.VERIFY_TIMEOUT,
+            env=probe_env,
+            cwd=str(target.parent),
+        )
+    except subprocess.TimeoutExpired:
+        raise self_update.SelfUpdateError(
+            f"PATH CLI ({safe_path}) timed out after {self_update.VERIFY_TIMEOUT:g}s while running `--version` (expected v{valid_expected})"
+        ) from None
+    except (OSError, subprocess.SubprocessError) as exc:
+        detail = _clean(exc) or type(exc).__name__
+        raise self_update.SelfUpdateError(
+            f"failed to execute PATH CLI ({safe_path} --version, expected v{valid_expected}): {detail}"
+        ) from None
+    if proc.returncode != 0:
+        lines = [ln for ln in (proc.stderr or proc.stdout or "").strip().splitlines() if ln.strip()]
+        suffix = f": {_clean(lines[-1])[:160]}" if lines else ""
+        raise self_update.SelfUpdateError(
+            f"PATH CLI ({safe_path}) exited with code {proc.returncode} on `--version` (expected v{valid_expected}){suffix}"
+        )
+    stripped = (proc.stdout or "").strip()
+    match = (
+        self_update.VERSION_TOKEN_RE.fullmatch(stripped)
+        if ("\n" not in stripped and "\r" not in stripped)
+        else None
+    )
+    obs_ver: str | None = None
+    if match:
+        with suppress(ValueError):
+            obs_ver = self_update.validate_version(match.group(1))
+    if obs_ver is None:
+        raise self_update.SelfUpdateError(
+            f"PATH CLI ({safe_path}) did not report a valid `{self_update.PACKAGE_NAME}` version (expected v{valid_expected})"
+        )
+    if self_update._parse_version(obs_ver) != self_update._parse_version(valid_expected):
+        raise self_update.SelfUpdateError(
+            f"PATH shadowing detected: `{safe_cmd}` on PATH resolves to {safe_path} (v{obs_ver}), "
+            f"which does not match installed CLI v{valid_expected}; remove or upgrade the shadowed binary or fix PATH"
+        )
+    return resolved
+
+
 def _run_installed_cli_doctor(
     *, cli_python: str | Path | None, fleet_config: Path | None, cloud_gate_url: str | None, worker_host: str | None,
     target_version: str, skip_smoke: bool, doc_env: Mapping[str, str], home: Path | None, runner: worker_upgrade.RunFn,
@@ -427,6 +626,7 @@ def run_fleet_upgrade_orchestrator(
     worker_update_fn: Callable[..., dict[str, Any]] | None = None, drain_fn: Callable[..., dict[str, Any]] | None = None,
     resume_fn: Callable[..., dict[str, Any]] | None = None, status_fn: Callable[..., dict[str, Any]] | None = None,
     doctor_fn: Callable[..., doctor_fleet.FleetReport] | None = None, cli_python: str | Path | None = None,
+    which: Callable[[str], str | None] | None = None,
     run: worker_upgrade.RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None,
     sleep: Callable[[float], Any] = time.sleep, monotonic: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
@@ -544,8 +744,18 @@ def run_fleet_upgrade_orchestrator(
         cli_venv = self_update._cli_venv_root(info) if lock else None
         with (fleet_exec._venv_upgrade_lock(cli_venv, timeout_seconds=30.0) if cli_venv is not None else nullcontext()):
             live = self_update._verify_installed_version(info, run=runner, env=safe_env)
-        if live is None:
-            raise self_update.SelfUpdateError("unable to verify installed CLI version")
+            if live is None:
+                raise self_update.SelfUpdateError("unable to verify installed CLI version")
+            _verify_path_cli_version(
+                expected_version=live,
+                run=runner,
+                env=safe_env,
+                command_name=_expected_path_cli_name(info),
+                install_info=info,
+                explicit_env=(env is not None),
+                which=which,
+                secrets=(conn.worker_token, *env_secrets),
+            )
         return live
 
     def _is_up_to_date_res(res: object) -> bool:
@@ -625,6 +835,18 @@ def run_fleet_upgrade_orchestrator(
             else:
                 pre_loc = self_update_fn(**_local_kw(dry=True))
                 if _is_up_to_date_res(pre_loc):
+                    if which is not None:
+                        cur_info = self_update.detect_installation()
+                        _verify_path_cli_version(
+                            expected_version=valid_ver,
+                            run=runner,
+                            env=safe_env,
+                            command_name=_expected_path_cli_name(cur_info),
+                            install_info=cur_info,
+                            explicit_env=(env is not None),
+                            which=which,
+                            secrets=(conn.worker_token, *env_secrets),
+                        )
                     steps.append({"step": "local_cli", "ok": True, "status": "up_to_date", "target_version": valid_ver, "new_version": valid_ver})
                     cur_override = ""
                 elif not apply or not (isinstance(pre_loc, Mapping) and pre_loc.get("ok") is True):
@@ -648,6 +870,20 @@ def run_fleet_upgrade_orchestrator(
                     if norm_obs is None or self_update._parse_version(norm_obs) != self_update._parse_version(valid_ver):
                         loc_ok = False
                         loc_err = _scrub_all(f"local CLI resolved to version {norm_obs or 'unknown'} instead of target {valid_ver}")
+                    elif self_update_fn is None or which is not None:
+                        post_info = self_update.detect_installation()
+                        post_venv = self_update._cli_venv_root(post_info) if self_update_fn is None else None
+                        with (fleet_exec._venv_upgrade_lock(post_venv, timeout_seconds=30.0) if post_venv is not None else nullcontext()):
+                            _verify_path_cli_version(
+                                expected_version=valid_ver,
+                                run=runner,
+                                env=safe_env,
+                                command_name=_expected_path_cli_name(post_info),
+                                install_info=post_info,
+                                explicit_env=(env is not None),
+                                which=which,
+                                secrets=(conn.worker_token, *env_secrets),
+                            )
                 elif not loc_ok:
                     loc_err = _scrub_all(str((loc.get("error") if isinstance(loc, Mapping) else None) or "local CLI upgrade failed"))
                 loc_status = ("planned" if not apply else _scrub_all(str(loc.get("status") or "updated"))) if loc_ok else "error"
