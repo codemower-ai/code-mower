@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
-import copy
 from datetime import datetime, timedelta, timezone
 from io import StringIO
 import json
@@ -41,8 +40,6 @@ from code_mower.doctor_checks import (
     check_container_posture,
     check_container_providers,
     check_container_storage,
-    check_runner_launchagent,
-    check_runner_workflow_labels,
     doctor_report_payload,
     hydrate_container_secret_env,
     render_doctor_text,
@@ -1582,200 +1579,8 @@ class ContainerPackagingStaticSecurityTests(unittest.TestCase):
 
 
 class LinuxRunnerLabelParityTests(unittest.TestCase):
-    def test_default_macos_and_linux_runner_labels_evaluated_per_workflow(self) -> None:
-        base_cfg = code_mower_config.load_config(EXAMPLE_CONFIG_PATH)
-        self.assertEqual(code_mower_config.validate_config(base_cfg), [])
-
-        linux_cfg = copy.deepcopy(base_cfg)
-        linux_cfg["owner_surface"]["local_audit_runner_labels"] = [
-            "self-hosted",
-            "linux",
-            "x64",
-            "code-mower-linux-audit",
-        ]
-        linux_cfg["owner_surface"].pop("local_audit_runner_label", None)
-        linux_cfg["owner_surface"]["lane_runner_labels"] = [
-            "self-hosted",
-            "linux",
-            "x64",
-            "code-mower-linux-lane",
-        ]
-        self.assertEqual(code_mower_config.validate_config(linux_cfg), [])
-
-        with tempfile.TemporaryDirectory() as empty_repo:
-            label_check = check_runner_workflow_labels(
-                config=linux_cfg,
-                profile="recommended",
-                config_path=EXAMPLE_CONFIG_PATH,
-                repo_root=Path(empty_repo),
-                source_root=TEMPLATES_ROOT,
-                environ={"CODE_MOWER_RUNNER_LABELS": "self-hosted,linux,x64,code-mower-linux-audit"},
-            )
-            self.assertEqual(label_check.status, STATUS_PASS)
-
-            # A macOS runner carrying the custom label must FAIL when workflow requires linux/x64.
-            macos_mismatch = check_runner_workflow_labels(
-                config=linux_cfg,
-                profile="recommended",
-                config_path=EXAMPLE_CONFIG_PATH,
-                repo_root=Path(empty_repo),
-                source_root=TEMPLATES_ROOT,
-                environ={"CODE_MOWER_RUNNER_LABELS": "self-hosted,macOS,ARM64,code-mower-linux-audit"},
-            )
-            self.assertEqual(macos_mismatch.status, STATUS_FAIL)
-            self.assertEqual(macos_mismatch.detail["missing_labels"], ["linux", "x64"])
-
-            # Mixed Linux-audit + macOS-lane workflows must be evaluated per workflow, not unioned.
-            mixed_cfg = copy.deepcopy(linux_cfg)
-            mixed_cfg["owner_surface"]["lane_runner_builders"] = ["codex"]
-            mixed_cfg["owner_surface"]["lane_runner_labels"] = [
-                "self-hosted",
-                "macOS",
-                "code-mower-lane",
-            ]
-            self.assertEqual(code_mower_config.validate_config(mixed_cfg), [])
-
-            linux_audit_runner_ok = check_runner_workflow_labels(
-                config=mixed_cfg,
-                profile="recommended",
-                config_path=EXAMPLE_CONFIG_PATH,
-                repo_root=Path(empty_repo),
-                source_root=TEMPLATES_ROOT,
-                environ={"CODE_MOWER_RUNNER_LABELS": "self-hosted,linux,x64,code-mower-linux-audit"},
-            )
-            self.assertEqual(linux_audit_runner_ok.status, STATUS_PASS)
-
-            macos_lane_runner_ok = check_runner_workflow_labels(
-                config=mixed_cfg,
-                profile="recommended",
-                config_path=EXAMPLE_CONFIG_PATH,
-                repo_root=Path(empty_repo),
-                source_root=TEMPLATES_ROOT,
-                environ={"CODE_MOWER_RUNNER_LABELS": "self-hosted,macOS,code-mower-lane"},
-            )
-            self.assertEqual(macos_lane_runner_ok.status, STATUS_PASS)
-
-            macos_claiming_linux_audit = check_runner_workflow_labels(
-                config=mixed_cfg,
-                profile="recommended",
-                config_path=EXAMPLE_CONFIG_PATH,
-                repo_root=Path(empty_repo),
-                source_root=TEMPLATES_ROOT,
-                environ={"CODE_MOWER_RUNNER_LABELS": "self-hosted,macOS,code-mower-linux-audit"},
-            )
-            self.assertEqual(macos_claiming_linux_audit.status, STATUS_FAIL)
-            self.assertEqual(macos_claiming_linux_audit.detail["missing_labels"], ["linux", "x64"])
-
-            # Dual-role runner advertising BOTH distinct custom labels must satisfy BOTH roles
-            dual_role_linux_missing_macos = check_runner_workflow_labels(
-                config=mixed_cfg,
-                profile="recommended",
-                config_path=EXAMPLE_CONFIG_PATH,
-                repo_root=Path(empty_repo),
-                source_root=TEMPLATES_ROOT,
-                environ={
-                    "CODE_MOWER_RUNNER_LABELS": (
-                        "self-hosted,linux,x64,code-mower-linux-audit,code-mower-lane"
-                    )
-                },
-            )
-            self.assertEqual(dual_role_linux_missing_macos.status, STATUS_FAIL)
-            self.assertEqual(dual_role_linux_missing_macos.detail["missing_labels"], ["macOS"])
-
-            # Runner with no matching custom labels must FAIL reporting missing labels from closest set.
-            no_custom_runner = check_runner_workflow_labels(
-                config=mixed_cfg,
-                profile="recommended",
-                config_path=EXAMPLE_CONFIG_PATH,
-                repo_root=Path(empty_repo),
-                source_root=TEMPLATES_ROOT,
-                environ={"CODE_MOWER_RUNNER_LABELS": "self-hosted,linux"},
-            )
-            self.assertEqual(no_custom_runner.status, STATUS_FAIL)
-            self.assertEqual(
-                no_custom_runner.detail["missing_labels"],
-                ["code-mower-linux-audit", "x64"],
-            )
-
-            # Shared custom label across Linux audit and macOS lane workflows must pass on each OS runner.
-            shared_cfg = copy.deepcopy(mixed_cfg)
-            shared_cfg["owner_surface"]["local_audit_runner_labels"] = [
-                "self-hosted",
-                "Linux",
-                "code-mower",
-            ]
-            shared_cfg["owner_surface"]["lane_runner_labels"] = [
-                "self-hosted",
-                "macOS",
-                "code-mower",
-            ]
-            self.assertEqual(code_mower_config.validate_config(shared_cfg), [])
-
-            shared_linux_ok = check_runner_workflow_labels(
-                config=shared_cfg,
-                profile="recommended",
-                config_path=EXAMPLE_CONFIG_PATH,
-                repo_root=Path(empty_repo),
-                source_root=TEMPLATES_ROOT,
-                environ={"CODE_MOWER_RUNNER_LABELS": "self-hosted,Linux,code-mower"},
-            )
-            self.assertEqual(shared_linux_ok.status, STATUS_PASS)
-
-            shared_macos_ok = check_runner_workflow_labels(
-                config=shared_cfg,
-                profile="recommended",
-                config_path=EXAMPLE_CONFIG_PATH,
-                repo_root=Path(empty_repo),
-                source_root=TEMPLATES_ROOT,
-                environ={"CODE_MOWER_RUNNER_LABELS": "self-hosted,macOS,code-mower"},
-            )
-            self.assertEqual(shared_macos_ok.status, STATUS_PASS)
-
-            shared_wrong_os = check_runner_workflow_labels(
-                config=shared_cfg,
-                profile="recommended",
-                config_path=EXAMPLE_CONFIG_PATH,
-                repo_root=Path(empty_repo),
-                source_root=TEMPLATES_ROOT,
-                environ={"CODE_MOWER_RUNNER_LABELS": "self-hosted,Windows,code-mower"},
-            )
-            self.assertEqual(shared_wrong_os.status, STATUS_FAIL)
-            self.assertEqual(len(shared_wrong_os.detail["missing_labels"]), 1)
-
-        launchagent_linux = check_runner_launchagent(platform="linux")
-        self.assertEqual(launchagent_linux.status, STATUS_SKIP)
-
-    def test_unicode_and_escaped_yaml_runner_labels_round_trip_with_doctor(self) -> None:
-        cfg = code_mower_config.load_config(EXAMPLE_CONFIG_PATH)
-        cfg["owner_surface"].pop("local_audit_runner_label", None)
+    def test_unicode_and_escaped_yaml_runner_labels_decode_accurately(self) -> None:
         rocket_label = "linux-\U0001f680"
-        cfg["owner_surface"]["local_audit_runner_labels"] = [
-            "self-hosted",
-            "Linux",
-            "équipe-linux",
-            "team[linux]",
-            rocket_label,
-            "1e3",
-            "08",
-        ]
-        self.assertEqual(code_mower_config.validate_config(cfg), [])
-
-        # Doctor runner check must match decoded Unicode, supplementary plane, and bracketed labels.
-        with tempfile.TemporaryDirectory() as empty_repo:
-            unicode_check = check_runner_workflow_labels(
-                config=cfg,
-                profile="recommended",
-                config_path=EXAMPLE_CONFIG_PATH,
-                repo_root=Path(empty_repo),
-                source_root=TEMPLATES_ROOT,
-                environ={
-                    "CODE_MOWER_RUNNER_LABELS": (
-                        f"self-hosted,Linux,équipe-linux,team[linux],{rocket_label},1e3,08"
-                    )
-                },
-            )
-            self.assertEqual(unicode_check.status, STATUS_PASS)
-
         # Hand-edited unquoted YAML scalars (on/off/08) must NOT be coerced to bool/int.
         hand_edited = (
             "name: hand-edited\n"

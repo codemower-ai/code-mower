@@ -292,7 +292,6 @@ class NextStepsTests(unittest.TestCase):
             devin_cmd = next(s for s in minimal_plan["steps"] if s["id"] == "devin-readiness")["command"]
             with chdir(tmp), \
                  mock.patch("code_mower.doctor_checks.runner.check_github_setup", return_value=[]), \
-                 mock.patch("code_mower.doctor_checks.runner.check_adoption_campaign_readiness", return_value=[]), \
                  mock.patch("code_mower.doctor_checks.runner.check_jira_tracker_readiness", return_value=[]), \
                  mock.patch("code_mower.doctor_checks.runner._global_runtime_checks", return_value=[]), \
                  mock.patch("code_mower.doctor_checks.runner.check_lane_runtime", return_value=[]), \

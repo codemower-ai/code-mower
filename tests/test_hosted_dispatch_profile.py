@@ -24,7 +24,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from code_mower import release_campaigns
-from code_mower.doctor_checks.adoption import check_adoption_campaign_readiness
 from code_mower.provider_registry import REFERENCE_PROVIDERS
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures" / "hosted_dispatch"
@@ -423,49 +422,6 @@ class HostedDispatchFixtureCampaignTests(unittest.TestCase):
             )
 
 
-class HostedDoctorProfileTests(unittest.TestCase):
-    """Doctor reports the closed profile and stays metadata-only."""
-
-    def test_doctor_transport_warn_carries_dispatch_profile(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            checks = check_adoption_campaign_readiness(
-                config={},
-                repo_root=Path(tmp),
-                repo_slug="owner/repo",
-                env={"DEVIN_API_KEY": "token", "DEVIN_ORG_ID": "org-test"},
-                providers=["devin"],
-            )
-            transport = [c for c in checks if c.name == "doctor.campaign.transport"]
-            self.assertEqual(len(transport), 1)
-            check = transport[0]
-            profile = check.detail.get("dispatch_profile")
-            self.assertIsInstance(profile, dict)
-            self.assertFalse(profile["installation"])
-            self.assertTrue(profile["auth"])
-            self.assertIn("installation", list(check.detail.get("dispatch_blockers") or []))
-            self.assertNotIn("token", json.dumps(check.detail))
-
-    def test_doctor_verified_pass_carries_full_dispatch_profile(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            checks = check_adoption_campaign_readiness(
-                config={},
-                repo_root=Path(tmp),
-                repo_slug="owner/repo",
-                env={
-                    "DEVIN_API_KEY": "token",
-                    "DEVIN_ORG_ID": "org-test",
-                    "CODE_MOWER_DEVIN_REPOSITORIES": "owner/repo",
-                },
-                providers=["devin"],
-            )
-            creds = [c for c in checks if c.name == "doctor.campaign.credentials"]
-            self.assertEqual(len(creds), 1)
-            profile = creds[0].detail.get("dispatch_profile")
-            self.assertIsInstance(profile, dict)
-            self.assertTrue(all(profile.values()))
-            self.assertNotIn("token", json.dumps(creds[0].detail))
-
-
 def _comment_lane_without(
     *,
     trigger_comments: bool = True,
@@ -574,56 +530,6 @@ class HostedDispatchBlockerTests(unittest.TestCase):
         for remediation_marker in ("builder trigger", "bot_authors"):
             self.assertIn(remediation_marker, entry["next_action"])
             self.assertIn(remediation_marker, entry["next_detail"])
-
-    def _doctor_checks(self, lane) -> tuple:
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.dict(
-                release_campaigns.REFERENCE_PROVIDERS,
-                {"cursor_cloud_agent": lane},
-            ):
-                return check_adoption_campaign_readiness(
-                    config={},
-                    repo_root=Path(tmp),
-                    repo_slug="owner/repo",
-                    env=_verified_comment_env(),
-                    providers=["cursor_cloud_agent"],
-                )
-
-    def _assert_blocked_doctor(
-        self, checks: tuple, *, blocker: str, remediation_marker: str
-    ) -> None:
-        transport = [c for c in checks if c.name == "doctor.campaign.transport"]
-        self.assertEqual(len(transport), 1)
-        check = transport[0]
-        self.assertEqual(check.status, "warn")
-        self.assertIn(blocker, list(check.detail.get("dispatch_blockers") or []))
-        self.assertIn(
-            remediation_marker,
-            json.dumps(check.detail.get("blocker_remediations") or {}),
-        )
-        self.assertIn(remediation_marker, check.remediation)
-        # No PASS for the blocked lane, and the aggregate never calls it ready.
-        passes = [
-            c
-            for c in checks
-            if c.name == "doctor.campaign.credentials" and c.lane == "cursor_cloud_agent"
-        ]
-        self.assertEqual(passes, [])
-        readiness = next(c for c in checks if c.name == "doctor.campaign.readiness")
-        self.assertNotIn("cursor_cloud_agent", readiness.detail.get("ready_providers", []))
-        self.assertNotIn("s3cret-token-value", json.dumps(checks, default=str))
-
-    def test_doctor_trigger_blocker_warns_without_pass(self) -> None:
-        checks = self._doctor_checks(_comment_lane_without(trigger_comments=False))
-        self._assert_blocked_doctor(
-            checks, blocker="trigger", remediation_marker="builder trigger"
-        )
-
-    def test_doctor_trusted_responder_blocker_warns_without_pass(self) -> None:
-        checks = self._doctor_checks(_comment_lane_without(trusted_responders=False))
-        self._assert_blocked_doctor(
-            checks, blocker="trusted_responder", remediation_marker="bot_authors"
-        )
 
 
 if __name__ == "__main__":

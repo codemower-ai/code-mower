@@ -21,12 +21,6 @@ from .common import (
     STATUS_WARN,
 )
 from .audit_limits import check_recent_pr_diff_median
-from .github_actions import (
-    _check_actions_cost_sample,
-    _check_recent_actions_billing_blocks,
-)
-from .github_actions_permissions import check_actions_permissions
-from .github_actions_policies import check_pull_request_target_policy
 from .github_api import _github_api_json
 from .github_branch import (
     GITHUB_ACTIONS_APP_ID,
@@ -331,39 +325,10 @@ def check_github_setup(
                 repo_root=target_repo_root,
             )
         )
-        cost_publisher = effective_publisher if effective_publisher in code_mower_config.ALLOWED_GATE_PUBLISHERS else None
         checks.extend(
             [
                 check_repo_permissions(slug=slug, repo_payload=metadata.payload),
                 check_commit_statuses_read(gh_path=gh_path, slug=slug, default_branch=metadata.default_branch, http_timeout=http_timeout),
-                check_actions_permissions(
-                    gh_path=gh_path,
-                    slug=slug,
-                    http_timeout=http_timeout,
-                ),
-                check_pull_request_target_policy(
-                    gh_path=gh_path,
-                    slug=slug,
-                    is_private=metadata.is_private,
-                    repo_root=target_repo_root,
-                    http_timeout=http_timeout,
-                    adoption=adoption,
-                    adoption_posture=adoption_posture,
-                ),
-                _check_recent_actions_billing_blocks(
-                    gh_path=gh_path,
-                    slug=slug,
-                    http_timeout=http_timeout,
-                ),
-                _check_actions_cost_sample(
-                    gh_path=gh_path,
-                    slug=slug,
-                    private=metadata.is_private,
-                    http_timeout=http_timeout,
-                    sample_limit=actions_cost_sample,
-                    repo_root=target_repo_root,
-                    gate_publisher=cost_publisher,
-                ),
                 branch_protection_check,
                 check_recent_pr_diff_median(
                     gh_path=gh_path,

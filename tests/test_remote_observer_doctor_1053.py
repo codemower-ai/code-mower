@@ -48,16 +48,6 @@ class RemoteObserverDoctorTests(TestCase):
         with tempfile.TemporaryDirectory() as tmp, _cwd(Path(tmp)):
             report = _observer_report(checkout_present=False)
 
-        source = next(
-            check
-            for check in report.checks
-            if check.name == "doctor.adoption.config_source"
-        )
-        self.assertEqual(source.status, "pass")
-        self.assertEqual(source.detail["plan"], "packaged_starter_remote_observer")
-        self.assertFalse(source.detail["checkout_present"])
-        self.assertEqual(source.detail["checkout_checks"], "not_applicable")
-        self.assertNotIn("next_steps", source.detail)
         self.assertEqual(report.config_path, "packaged-starter")
         self.assertEqual(report.provider_templates_path, "packaged-provider-catalog")
         self.assertEqual(
@@ -103,26 +93,12 @@ class RemoteObserverDoctorTests(TestCase):
                 "GitHub App installation with repository access."
             ),
         )
-        variables = {
-            "statuses": {
-                "CODE_MOWER_OWNER_LOGIN": "not_confirmed",
-                "CODE_MOWER_DECISION_AUTHORITIES": "not_confirmed",
-                "CODE_MOWER_TRUSTED_AUTHORS_JSON": "not_confirmed",
-                "CLAUDE_AUDIT_BOT_AUTHORS": "not_confirmed",
-                "CODEX_BOT_AUTHORS": "not_confirmed",
-            },
-            "read_errors": {},
-        }
         with (
             tempfile.TemporaryDirectory() as tmp,
             _cwd(Path(tmp)),
             mock.patch(
                 "code_mower.doctor_checks.github.shutil.which",
                 return_value="/private/observer/bin/gh",
-            ),
-            mock.patch(
-                "code_mower.doctor_checks.runner.trusted_author_variable_probe",
-                return_value=variables,
             ),
             mock.patch(
                 "code_mower.doctor_checks.github.check_repo_metadata",

@@ -14,11 +14,6 @@ from .cloud import (
     token_file_mentions_cloud_token,
 )
 from .adoption import (
-    DEFAULT_CAMPAIGN_PROVIDERS,
-    campaign_readiness_providers,
-    check_adoption_campaign_readiness,
-    check_adoption_posture_guidance,
-    check_adoption_setup,
     config_with_repository_target,
     detect_repo_slug,
     normalize_repo_slug,
@@ -60,7 +55,6 @@ from .container import (
 )
 from .devin import check_devin_readiness, devin_readiness_selected
 from .github import check_github_setup
-from .github_actions_policies import check_pull_request_target_policy
 from .github_branch import (
     GITHUB_ACTIONS_APP_ID,
     build_required_status_checks_patch,
@@ -138,17 +132,6 @@ from .supervised_pilot import (
     check_supervised_pilot_readiness,
     check_supervised_pilot_runner_posture,
 )
-from .self_hosted_runner import (
-    check_runner_actionlint_available,
-    check_runner_cli_auth,
-    check_runner_generated_workflows_actionlint,
-    check_runner_launchagent,
-    check_runner_listener_env_freshness,
-    check_runner_required_env,
-    check_runner_workflow_labels,
-    check_self_hosted_runner,
-    load_runner_environment,
-)
 from .share_safe import (
     LOCAL_PATH_REDACTION,
     doctor_report_payload,
@@ -207,16 +190,10 @@ __all__ = [
     "scrub_container_secrets",
     "check_devin_readiness",
     "devin_readiness_selected",
-    "DEFAULT_CAMPAIGN_PROVIDERS",
-    "campaign_readiness_providers",
-    "check_adoption_campaign_readiness",
     "check_campaign_auth_readiness",
-    "check_adoption_posture_guidance",
-    "check_adoption_setup",
     "check_github_auth_surface",
     "check_macos_runner_launchagent",
     "check_github_setup",
-    "check_pull_request_target_policy",
     "JIRA_CONFIG_CHECK",
     "JIRA_CREDENTIALS_CHECK",
     "JIRA_MUTATIONS_CHECK",
@@ -236,15 +213,6 @@ __all__ = [
     "check_repository_posture",
     "check_lane_runtime",
     "check_review_hygiene",
-    "check_runner_actionlint_available",
-    "check_runner_cli_auth",
-    "check_runner_generated_workflows_actionlint",
-    "check_runner_launchagent",
-    "check_runner_listener_env_freshness",
-    "check_runner_required_env",
-    "check_runner_workflow_labels",
-    "check_self_hosted_runner",
-    "load_runner_environment",
     "check_supervised_pilot",
     "check_supervised_pilot_board_visibility",
     "check_supervised_pilot_mode",
