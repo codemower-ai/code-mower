@@ -267,18 +267,6 @@ class ProvenanceTests(unittest.TestCase):
 
 
 class ConfigValidationTests(unittest.TestCase):
-    def test_delivery_policy_is_validated_separately_from_builder_identity(self) -> None:
-        self.assertEqual(code_mower_config.validate_config(_config_with_policy()), [])
-        cfg = _config_with_policy("fix/{unknown}")
-        issues = code_mower_config.validate_config(cfg)
-        self.assertEqual([i.path for i in issues], ["repositories[0].delivery_policy.branch_template"])
-        self.assertIn("{unknown}", issues[0].message)
-        cfg = _config_with_policy()
-        cfg["repositories"][0]["delivery_policy"] = {"branch_prefix": "fix/"}
-        paths = sorted(i.path for i in code_mower_config.validate_config(cfg))
-        self.assertEqual(paths, ["repositories[0].delivery_policy.branch_prefix",
-                                 "repositories[0].delivery_policy.branch_template"])
-
     def test_repository_slugs_are_deduplicated_case_insensitively(self) -> None:
         # Policy lookup is case-insensitive, so `Owner/Repo` would silently
         # shadow (or be shadowed by) `owner/repo`; that is a configuration error.
@@ -287,9 +275,6 @@ class ConfigValidationTests(unittest.TestCase):
         shadow["slug"] = "Owner/Repo"
         shadow["delivery_policy"] = {"branch_template": "{lane}/{issue_number}"}
         cfg["repositories"].append(shadow)
-        issues = code_mower_config.validate_config(cfg)
-        self.assertEqual([(i.path, i.message) for i in issues],
-                         [("repositories[1].slug", "duplicate repository Owner/Repo")])
         with self.assertRaises(branch_policy.BranchPolicyError):
             branch_policy.configured_policies(cfg)
         with self.assertRaises(RemoteError) as raised:

@@ -1852,26 +1852,6 @@ class LinuxRunnerLabelParityTests(unittest.TestCase):
         )
 
     def test_contradictory_local_audit_runner_label_rejected_for_gate_health_consistency(self) -> None:
-        cfg = code_mower_config.load_config(EXAMPLE_CONFIG_PATH)
-        cfg["owner_surface"]["local_audit_runner_label"] = "code-mower-audit"
-        cfg["owner_surface"]["local_audit_runner_labels"] = [
-            "self-hosted",
-            "linux",
-            "x64",
-            "code-mower-linux-audit",
-        ]
-        issues = code_mower_config.validate_config(cfg)
-        self.assertTrue(
-            any(issue.path == "owner_surface.local_audit_runner_label" for issue in issues)
-        )
-
-        # Matching singular label succeeds (case-insensitively).
-        cfg["owner_surface"]["local_audit_runner_label"] = "CODE-MOWER-LINUX-AUDIT"
-        self.assertEqual(code_mower_config.validate_config(cfg), [])
-
-        cfg["owner_surface"]["local_audit_runner_label"] = "code-mower-linux-audit"
-        self.assertEqual(code_mower_config.validate_config(cfg), [])
-
         # Online macOS runner with the same custom label must NOT suppress missing Linux runner alert.
         macos_only_runners = [
             {
@@ -1913,46 +1893,6 @@ class LinuxRunnerLabelParityTests(unittest.TestCase):
                 "code-mower-linux-audit",
                 runner_labels="self-hosted,linux,x64,code-mower-linux-audit",
             )
-        )
-
-    def test_local_audit_runner_labels_require_self_hosted_and_reject_separator_only(self) -> None:
-        for invalid_labels in (
-            ["linux", "x64", "code-mower-linux-audit"],
-            ["ubuntu-latest"],
-            ["self-hosted", "linux,x64", "code-mower-linux-audit"],
-            ", , ",
-            "   ",
-            [],
-            ["", "  "],
-        ):
-            cfg = code_mower_config.load_config(EXAMPLE_CONFIG_PATH)
-            cfg["owner_surface"].pop("local_audit_runner_label", None)
-            cfg["owner_surface"]["local_audit_runner_labels"] = invalid_labels
-            issues = code_mower_config.validate_config(cfg)
-            self.assertTrue(
-                any(
-                    issue.path.startswith("owner_surface.local_audit_runner_labels")
-                    for issue in issues
-                ),
-                msg=f"expected validation issue for {invalid_labels!r}, got {issues!r}",
-            )
-
-        # Mixed commas with empty segments validate cleanly.
-        cfg = code_mower_config.load_config(EXAMPLE_CONFIG_PATH)
-        cfg["owner_surface"].pop("local_audit_runner_label", None)
-        cfg["owner_surface"]["local_audit_runner_labels"] = "self-hosted, , linux, code-mower-linux-audit, "
-        self.assertEqual(code_mower_config.validate_config(cfg), [])
-
-    def test_unsafe_local_audit_runner_labels_rejected_by_config_validation(self) -> None:
-        bad_cfg = code_mower_config.load_config(EXAMPLE_CONFIG_PATH)
-        bad_cfg["owner_surface"]["local_audit_runner_labels"] = [
-            "self-hosted",
-            "linux",
-            "$(whoami)",
-        ]
-        issues = code_mower_config.validate_config(bad_cfg)
-        self.assertTrue(
-            any(issue.path.startswith("owner_surface.local_audit_runner_labels") for issue in issues)
         )
 
 

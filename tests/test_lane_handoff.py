@@ -14,9 +14,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from code_mower import config, devin_sessions, lane_delivery, lane_handoff, lane_runtime
+from code_mower import devin_sessions, lane_delivery, lane_handoff, lane_runtime
 from code_mower.remote_session import FakeProvider, RemoteError, RemoteSessions
-from tests.legacy_config_fixtures import dogfood_config
 
 ROOT = Path(__file__).resolve().parents[1]
 SHA = "a" * 40
@@ -301,12 +300,6 @@ exec(sys.argv[-1])
                 text=True, capture_output=True)
             self.assertEqual(result.returncode, 2)
             self.assertIn("configured LANE_PYTHON executable is unavailable", result.stderr)
-
-    def test_canonical_execution_selection_is_explicit_and_validated(self):
-        cfg = dogfood_config()
-        cfg["owner_surface"]["lane_runner_builders"] = ["devin", "devin"]
-        self.assertTrue(any(issue.path == "owner_surface.lane_runner_builders"
-                            for issue in config.validate_config(cfg)))
 
     @unittest.skipUnless(os.environ.get("CODE_MOWER_TEST_CODEX_SANDBOX") == "1", "explicit installed-Codex sandbox rehearsal")
     def test_real_codex_sandbox_git_and_checkout_boundary(self):

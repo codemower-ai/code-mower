@@ -26,18 +26,20 @@ class BlockerSeveritiesConfigTests(unittest.TestCase):
             self.assertNotIn("SECRET_BAD_TOKEN", str(exc_ctx.exception))
 
     def test_trusted_loader_fail_closed_critical_paths_and_combined_apply(self) -> None:
-        sha, ok_ls, big_ls = "deadbeef" * 5, f"100644 blob {'a' * 40} 42\tcode-mower.yml\n", f"100644 blob {'a' * 40} {cfg_mod.MAX_TRUSTED_CONFIG_BYTES + 1}\tcode-mower.yml\n"
-        self.assertEqual((cfg_mod.load_trusted_blocker_severities(Path("."), sha, lambda _r, _a: ""), cfg_mod.load_trusted_blocker_severities(Path("."), sha, lambda _r, a: ok_ls if a[0] == "ls-tree" else "version: 1\n")), (None, None))
+        sha = "deadbeef" * 5
+        ok_ls = f"100644 blob {'a' * 40} 42\t.code-mower/policy.yml\n"
+        big_ls = f"100644 blob {'a' * 40} {cfg_mod.MAX_TRUSTED_CONFIG_BYTES + 1}\t.code-mower/policy.yml\n"
+        self.assertEqual((cfg_mod.load_trusted_blocker_severities(Path("."), sha, lambda _r, _a: ""), cfg_mod.load_trusted_blocker_severities(Path("."), sha, lambda _r, a: ok_ls if a[0] == "ls-tree" else "version: 2\npreset: solo\n")), (None, frozenset({"P0", "P1"})))
         for bad_git in (
             lambda _r, _a: (_ for _ in ()).throw(RuntimeError("git failed")),
-            *[lambda _r, a, ls=ls: ls if a[0] == "ls-tree" else (_ for _ in ()).throw(AssertionError("show ran")) for ls in (big_ls, f"120000 blob {'a' * 40} 10\tcode-mower.yml\n")],
+            *[lambda _r, a, ls=ls: ls if a[0] == "ls-tree" else (_ for _ in ()).throw(AssertionError("show ran")) for ls in (big_ls, f"120000 blob {'a' * 40} 10\t.code-mower/policy.yml\n")],
             lambda _r, a: ok_ls if a[0] == "ls-tree" else (_ for _ in ()).throw(RuntimeError("show failed")),
-            *[lambda _r, a, txt=txt: ok_ls if a[0] == "ls-tree" else txt for txt in (": bad\n", "audit:\n  blocker_severities: [P0, SECRET_BAD_TOKEN]\n", "audit:\n  policy_profile: SECRET_BAD_TOKEN\n  blocker_severities: [P0, P1]\n")],
+            *[lambda _r, a, txt=txt: ok_ls if a[0] == "ls-tree" else txt for txt in (": bad\n", "version: 2\npreset: team\nblocking:\n  severities: [P0, SECRET_BAD_TOKEN]\n", "version: 2\npreset: SECRET_BAD_TOKEN\n")],
         ):
             err_buf = io.StringIO(); loaded = None  # noqa: E702
             with redirect_stderr(err_buf): loaded = cfg_mod.load_trusted_blocker_severities(Path("."), sha, bad_git)  # noqa: E701
             self.assertTrue("SECRET_BAD_TOKEN" not in err_buf.getvalue() and "failing closed to P0/P1/P2" in err_buf.getvalue() and (loaded, cfg_mod.resolve_effective_blocker_severities(loaded, cfg_mod.policy_profiles.resolve_policy_profile("solo"))[1]) == (frozenset({"P0", "P1", "P2"}), frozenset({"P0", "P1", "P2"})))
-        for cfg_text, exp_p in (("audit:\n  policy_profile: regulated\n  blocker_severities: [P0, P1]\n", "regulated"), ("audit:\n  policy_profile: regulated\n", "regulated"), ("audit:\n  policy_profile: team\n", "team")):
+        for cfg_text, exp_p in (("version: 2\npreset: regulated\n", "regulated"), ("version: 2\npreset: team\n", "team")):
             t_b, t_p = cfg_mod.load_trusted_audit_policy(Path("."), sha, lambda _r, a, c=cfg_text: ok_ls if a[0] == "ls-tree" else c); m_b, m_p = cfg_mod.merge_trusted_audit_policy(None, None, t_b, t_p)  # noqa: E702
             self.assertEqual((t_b, t_p, cfg_mod.resolve_live_blocker_policy(m_p, {"docs/": "solo"}, m_b, ("docs/readme.md",))[1]), (frozenset({"P0", "P1", "P2"}), exp_p, frozenset({"P0", "P1", "P2"})))
         self.assertEqual((cfg_mod.resolve_live_blocker_policy(None, {}, frozenset({"P0", "P1"}), ("src/app.py",))[1], cfg_mod.resolve_live_blocker_policy("team", {"docs/": "solo"}, frozenset({"P0", "P1"}), ("docs/readme.md",))[1], cfg_mod.resolve_live_blocker_policy("regulated", {"docs/": "solo"}, frozenset({"P0", "P1"}), ("docs/readme.md",))[1], cfg_mod.resolve_live_blocker_policy("team", {"docs/": "solo"}, None, ("docs/readme.md",))[1]), (frozenset({"P0", "P1"}), frozenset({"P0", "P1", "P2"}), frozenset({"P0", "P1", "P2"}), frozenset({"P0", "P1"})))

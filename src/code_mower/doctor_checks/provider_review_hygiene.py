@@ -26,17 +26,28 @@ _JS_GATE_CTX_ARG_RE = re.compile(
 )
 
 
+def _is_disabled_gha_if(raw_if: Any) -> bool:
+    if raw_if is False:
+        return True
+    if isinstance(raw_if, str):
+        stripped = raw_if.strip()
+        if stripped.lower() == "false":
+            return True
+        if stripped.startswith("${{") and stripped.endswith("}}") and stripped[3:-2].strip().lower() == "false":
+            return True
+    return False
+
+
 def _has_direct_gate_status_post(parsed: Any) -> bool:
-    from .. import agent_rules as cm_agent_rules
     jobs = parsed.get("jobs") if isinstance(parsed, Mapping) else None
     if not isinstance(jobs, Mapping):
         return False
     write_verbs = ("-X POST", "-XPOST", "--method POST", "--method=POST", "createCommitStatus", '"POST"', "'POST'")
     for job in jobs.values():
-        if not isinstance(job, Mapping) or cm_agent_rules._is_disabled_gha_if(job.get("if")):
+        if not isinstance(job, Mapping) or _is_disabled_gha_if(job.get("if")):
             continue
         for step in job.get("steps") if isinstance(job.get("steps"), list) else ():
-            if not isinstance(step, Mapping) or cm_agent_rules._is_disabled_gha_if(step.get("if")):
+            if not isinstance(step, Mapping) or _is_disabled_gha_if(step.get("if")):
                 continue
             run_text = step.get("run")
             if not isinstance(run_text, str):
@@ -80,16 +91,15 @@ def _iter_js_call_args(script: str) -> list[tuple[str, str]]:
 
 
 def _classify_github_script_status_api(parsed: Any) -> str | None:
-    from .. import agent_rules as cm_agent_rules
     jobs = parsed.get("jobs") if isinstance(parsed, Mapping) else None
     if not isinstance(jobs, Mapping):
         return None
     saw_unverified = False
     for job in jobs.values():
-        if not isinstance(job, Mapping) or cm_agent_rules._is_disabled_gha_if(job.get("if")):
+        if not isinstance(job, Mapping) or _is_disabled_gha_if(job.get("if")):
             continue
         for step in job.get("steps") if isinstance(job.get("steps"), list) else ():
-            if not isinstance(step, Mapping) or cm_agent_rules._is_disabled_gha_if(step.get("if")):
+            if not isinstance(step, Mapping) or _is_disabled_gha_if(step.get("if")):
                 continue
             uses = str(step.get("uses") or "").strip().lower()
             if not uses.startswith("actions/github-script@") and uses != "actions/github-script":
@@ -108,17 +118,17 @@ def _classify_github_script_status_api(parsed: Any) -> str | None:
 
 
 def _is_parsed_gate_publisher(text: str) -> bool:
-    from .. import agent_rules as cm_agent_rules
-    try:
-        if cm_agent_rules.detect_thin_gate_caller(text) is not None:
-            return True
-    except ValueError:
-        return True
     try:
         import yaml
         parsed = yaml.safe_load(text)
     except Exception:
         return False
+    jobs = parsed.get("jobs") if isinstance(parsed, Mapping) else None
+    if isinstance(jobs, Mapping) and any(
+        isinstance(j, Mapping) and not _is_disabled_gha_if(j.get("if")) and "code-mower-gate-reusable.yml" in str(j.get("uses") or "").lower()
+        for j in jobs.values()
+    ):
+        return True
     return _has_direct_gate_status_post(parsed)
 
 
@@ -137,7 +147,7 @@ def _classify_cloud_app_workflow(rel: str, text: str) -> str:
     jobs = parsed.get("jobs") if isinstance(parsed, Mapping) else None
     if not isinstance(jobs, Mapping):
         return "ok"
-    enabled_jobs = [j for j in jobs.values() if isinstance(j, Mapping) and not cm_agent_rules._is_disabled_gha_if(j.get("if"))]
+    enabled_jobs = [j for j in jobs.values() if isinstance(j, Mapping) and not _is_disabled_gha_if(j.get("if"))]
     reusable_jobs = [j for j in enabled_jobs if "code-mower-gate-reusable.yml" in str(j.get("uses") or "").lower()]
     if reusable_jobs:
         needs_verify = False
@@ -337,16 +347,6 @@ def check_review_hygiene(
 
     if len(gate_workflows) > 1:
         return DoctorCheck(name="provider.review_hygiene", status=STATUS_FAIL, lane=lane_id, message="competing Code Mower gate workflows are co-installed: " + ", ".join(gate_workflows), detail={"merge_authority": True, "competing_gate_workflows": gate_workflows}, remediation="Remove duplicate gate workflows so only one workflow publishes code-mower/gate.")
-
-    thin_prof = config.get("profiles").get("thin") if profile_id is None and isinstance(config, Mapping) and isinstance(config.get("profiles"), Mapping) else None
-    if (profile_id == "thin" or (profile_id is None and isinstance(thin_prof, Mapping) and isinstance(thin_prof.get("lanes"), (list, tuple)) and lane_id in thin_prof["lanes"])) and repo_root is not None:
-        from .. import agent_rules as cm_agent_rules
-        try:
-            det = cm_agent_rules.detect_thin_gate_caller_in_repo(repo_root)
-        except ValueError:
-            det = None
-        if det and det.get("lane_profile") == "thin" and bool(det.get("runtime_ref")) and bool(det.get("has_required_triggers")) and det.get("job_if") == cm_agent_rules._STD_GATE_JOB_IF_SIMPLE and not any(det.get(k) for k in ("invalid_secrets", "invalid_author_inputs", "invalid_permissions", "invalid_job_if", "invalid_workflow_run_workflows", "invalid_lane_profile", "invalid_policy_profile")):
-            return _with_unreadable_warning(DoctorCheck(name="provider.review_hygiene", status=STATUS_PASS, lane=lane_id, message="thin profile uses reusable gate revision-bound verdict verification", detail={"merge_authority": True, "thin_gate_caller": True}))
 
     review_hygiene = lane.get("review_hygiene")
     if not isinstance(review_hygiene, Mapping):

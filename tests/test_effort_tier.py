@@ -159,14 +159,10 @@ class EffortTierTests(unittest.TestCase):
             self.assertEqual(effort_tier.resolve_effort_for_git_diff(repo, base_sha, _commit(repo, "src/app.py", "x = 2\n", "src"), None, configured_effort="auto"), "medium")
             self.assertEqual(effort_tier.resolve_effort_for_git_diff(repo, base_sha, _commit(repo, "auth/token.py", "tok = 1\n", "auth"), None, configured_effort="auto"), "high")
 
-            v1_repo, _ = _init_repo(str(Path(tmp) / "v1"))
-            for sub, cfg_yml in (
-                ("p", 'version: 1\naudit:\n  effort: auto\n  protected_paths: ["docs/"]\n'),
-                ("r", "version: 1\naudit:\n  effort: auto\n  path_profile_rules:\n    docs/: regulated\n"),
-            ):
-                b = _commit(v1_repo, "code-mower.yml", cfg_yml, f"v1 {sub}")
-                h = _commit(v1_repo, "docs/guide.md", f"doc {sub}\n", f"doc {sub}")
-                self.assertEqual(effort_tier.resolve_trusted_effort_for_git_diff(v1_repo, b, h, lambda rp, a: _git(rp, *a)), "high")
+            prot_repo, _ = _init_repo(str(Path(tmp) / "prot"))
+            b = _commit(prot_repo, ".code-mower/policy.yml", 'version: 2\npreset: team\neffort: auto\nprotected_paths: ["docs/"]\n', "v2 prot")
+            h = _commit(prot_repo, "docs/guide.md", "doc prot\n", "doc prot")
+            self.assertEqual(effort_tier.resolve_trusted_effort_for_git_diff(prot_repo, b, h, lambda rp, a: _git(rp, *a)), "high")
 
     def test_policy_spec_config_parity_round_trip(self) -> None:
         field_names = [f.name for f in dataclasses.fields(policy_parity.RepoPolicy)]
@@ -226,11 +222,10 @@ class EffortTierTests(unittest.TestCase):
                 rep_iso, rep_iso_agy = pf("claude", env={}), pf("antigravity", builder="codex", env={})
             self.assertEqual((rep_ov["effort"], rep_ov["lanes"][0]["effort"], "effort" in rep_mix, rep_mix["lane_efforts"], "effort" in rep_omit, "effort" in rep_omit["lanes"][0], rep_iso["effort"], rep_iso_agy["effort"]), ("high", "high", False, {"codex": "low", "claude": "high"}, False, False, "low", "low"))
 
-            v1_repo, _ = _init_repo(str(Path(tmp) / "v1"))
-            for sub, cfg_yml in (("p", 'version: 1\naudit:\n  effort: auto\n  protected_paths: ["docs/"]\n'), ("r", "version: 1\naudit:\n  effort: auto\n  path_profile_rules:\n    docs/: regulated\n")):
-                b = _commit(v1_repo, "code-mower.yml", cfg_yml, f"v1 {sub}")
-                _commit(v1_repo, "docs/guide.md", f"doc {sub}\n", f"doc {sub}\n\nCODE_MOWER_BUILDER:antigravity")
-                self.assertEqual(preflight.run_preflight(repo_root=v1_repo, base_ref=b, builder="antigravity", lane="codex", runner=_ok)["effort"], "high")
+            prot_repo, _ = _init_repo(str(Path(tmp) / "prot"))
+            b = _commit(prot_repo, ".code-mower/policy.yml", 'version: 2\npreset: team\neffort: auto\nprotected_paths: ["docs/"]\n', "v2 prot")
+            _commit(prot_repo, "docs/guide.md", "doc prot\n", "doc prot\n\nCODE_MOWER_BUILDER:antigravity")
+            self.assertEqual(preflight.run_preflight(repo_root=prot_repo, base_ref=b, builder="antigravity", lane="codex", runner=_ok)["effort"], "high")
 
             cmds: list[list[str]] = []
             def _fake_exec(lane: str, cmd: Any, **kw: Any) -> subprocess.CompletedProcess[str]:

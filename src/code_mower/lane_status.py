@@ -439,9 +439,41 @@ def _matching_checkout(checkout: str | Path | None, repo: str) -> Path | None:
         return Path(checkout)
 
 
+_REUSABLE_GATE_WORKFLOW = "codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml"
+
+
+def _gate_workflow_info(workflow_text: str, *, allow_standard: bool = True) -> tuple[bool, bool]:
+    try:
+        import yaml
+        parsed = yaml.safe_load(workflow_text)
+    except Exception:
+        return False, False
+    jobs = parsed.get("jobs") if isinstance(parsed, Mapping) else None
+    thin_job = next((j for j in jobs.values() if isinstance(j, Mapping) and isinstance(j.get("uses"), str) and j["uses"].strip().startswith(f"{_REUSABLE_GATE_WORKFLOW}@")), None) if isinstance(jobs, Mapping) else None
+    recognized = thin_job is not None or (allow_standard and ("code-mower/gate" in workflow_text or "CODE_MOWER_GATE_LANES_JSON" in workflow_text))
+    on_block = (parsed.get("on") if "on" in parsed else parsed.get(True)) if isinstance(parsed, Mapping) else None
+    inputs = (on_block.get("workflow_dispatch") or {}).get("inputs") if isinstance(on_block, Mapping) and isinstance(on_block.get("workflow_dispatch"), Mapping) else None
+    forwards = thin_job is None or (isinstance(w := thin_job.get("with"), Mapping) and isinstance(w.get("pr_number"), str) and "inputs.pr_number" in w["pr_number"] and isinstance(w.get("head_sha"), str) and "inputs.head_sha" in w["head_sha"])
+    return recognized, isinstance(inputs, Mapping) and "pr_number" in inputs and "head_sha" in inputs and forwards
+
+
+def _installed_gate_workflow_filename(repo_root: str | Path | None = None) -> str:
+    from .agent_rules import GATE_WORKFLOW_RELPATH, GATE_WORKFLOW_RELPATHS, THIN_WORKFLOW_RELPATHS
+    if repo_root is not None:
+        root = Path(repo_root)
+        for rel, allow_std in (*((r, True) for r in GATE_WORKFLOW_RELPATHS), *((r, False) for r in THIN_WORKFLOW_RELPATHS)):
+            p = root / rel
+            try:
+                if not p.is_symlink() and p.is_file() and all(_gate_workflow_info(p.read_text(encoding="utf-8"), allow_standard=allow_std)):
+                    return p.name
+            except (OSError, UnicodeDecodeError):
+                continue
+    return Path(GATE_WORKFLOW_RELPATH).name
+
+
 def _remote_gate_workflow_filename(repo: str, gh_json_runner: GitHubJsonRunner) -> tuple[str | None, set[str]]:
     import base64
-    from .agent_rules import GATE_WORKFLOW_RELPATHS, THIN_WORKFLOW_RELPATHS, _gate_workflow_info
+    from .agent_rules import GATE_WORKFLOW_RELPATHS, THIN_WORKFLOW_RELPATHS
     try:
         payload = gh_json_runner(["workflow", "list", "--repo", repo, "--all", "--json", "path,name,state"])
     except LaneStatusUnavailable:
@@ -501,8 +533,7 @@ def _gate_rerun_command(repo: str, number: int, head_sha: str, *, repo_root: str
     if not repo or not number or not head_sha or workflow_name == "":
         return ""
     if workflow_name is None:
-        from .agent_rules import installed_gate_workflow_filename
-        workflow_name = installed_gate_workflow_filename(_matching_checkout(repo_root, repo))
+        workflow_name = _installed_gate_workflow_filename(_matching_checkout(repo_root, repo))
     return f"gh workflow run {workflow_name} --repo {repo} -f pr_number={number} -f head_sha={head_sha}"
 
 
@@ -708,9 +739,8 @@ def _remote(
     raw_prs = raw_prs if isinstance(raw_prs, list) else []
     gate_wf: str | None = None
     if raw_prs:
-        from .agent_rules import installed_gate_workflow_filename
         remote_wf, disabled_wfs = _remote_gate_workflow_filename(repo, gh_json_runner)
-        local_wf = installed_gate_workflow_filename(_matching_checkout(checkout, repo)) if remote_wf is None else remote_wf
+        local_wf = _installed_gate_workflow_filename(_matching_checkout(checkout, repo)) if remote_wf is None else remote_wf
         gate_wf = "" if remote_wf is None and local_wf in disabled_wfs else local_wf
     prs = [
         _summarize_pr(repo, pr, now, stale_minutes, repo_root=checkout, gate_workflow=gate_wf)

@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""Validate and render a dry-run plan for a Code Mower config.
-
-This is intentionally dependency-free. It supports the documented
-`code-mower.example.yml` subset so the reference repos can prove the
-configuration contract before the OSS package chooses a full YAML dependency.
-"""
+"""Code Mower runtime policy loading, enforcement helpers, and config validation."""
 
 from __future__ import annotations
 
@@ -23,25 +18,26 @@ if __package__ in {None, "", "tools"}:
         from tools import audit_limits
     except ImportError:  # pragma: no cover - direct script execution fallback.
         import audit_limits  # type: ignore
-    import policy_profiles  # type: ignore
-    import tracker_contract  # type: ignore
     import context_contract  # type: ignore
-    import branch_policy  # type: ignore
-    import vendor_families  # type: ignore
+    import policy_profiles  # type: ignore
 else:  # pragma: no cover - exercised after package extraction.
-    from . import audit_limits
-    from . import policy_profiles
-    from . import tracker_contract
-    from . import context_contract
-    from . import branch_policy
-    from . import vendor_families
+    from . import audit_limits, context_contract, policy_profiles
 
 
-ALLOWED_LANE_TYPES = {"audit", "review"}
-ALLOWED_DRIVERS = {"local_cli", "manual", "hosted_bridge", "saas_event", "api_model"}
-ALLOWED_EVENTS = {"issue_comment", "pull_request_review", "check_run"}
-ALLOWED_SPEND_POLICIES = {"none", "local", "included", "paid"}
-ALLOWED_AUDIT_KEYS = {"budget_usd", "max_diff_bytes", "max_diff_hard_limit_bytes", "max_pr_lines", "policy_profile", "blocker_severities", "docs_only_severities", "effort", "p2_round_limit", "p2_limit_require_owner", "p2_followup_issue", "protected_paths"}
+ALLOWED_AUDIT_KEYS = {
+    "budget_usd",
+    "max_diff_bytes",
+    "max_diff_hard_limit_bytes",
+    "max_pr_lines",
+    "policy_profile",
+    "blocker_severities",
+    "docs_only_severities",
+    "effort",
+    "p2_round_limit",
+    "p2_limit_require_owner",
+    "p2_followup_issue",
+    "protected_paths",
+}
 DEFAULT_P2_ROUND_LIMIT, DEFAULT_P2_LIMIT_REQUIRE_OWNER, DEFAULT_P2_FOLLOWUP_ISSUE = 4, False, "auto"
 DEFAULT_PROTECTED_PATHS: tuple[str, ...] = (".github/workflows/", "code-mower.yml", "CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS", ".code-mower/")
 _POSITIVE_INT_STR_RE = re.compile(r"^[1-9][0-9]*$")
@@ -53,37 +49,11 @@ ALLOWED_GATE_KEYS, ALLOWED_GATE_PUBLISHERS, DEFAULT_GATE_PUBLISHER = frozenset({
 ALLOWED_BRANCH_PROTECTION_KEYS = frozenset({"enabled", "strict", "require_pr", "required_approvals", "required_checks", "require_gate"})
 ALLOWED_BRANCH_PROTECTION_STAGES = ("auto", "ci", "gate")
 _APPROVALS_STR_RE = re.compile(r"^[0-6]$")
-BUILDER_IDENTITY_SECTIONS = {
-    "labels",
-    "authors",
-    "trailers",
-    "branch_prefixes",
-    "fix_round_mentions",
-}
-_BUILDER_TRAILER_KEY_RE = re.compile(r"^CODE_MOWER_BUILDER\s*:\s*(.*?)\s*$", re.IGNORECASE)
-_BUILDER_TRAILER_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
-_BUILDER_TRAILER_LANE_ALIASES = {**dict(vendor_families.LANE_AUTHOR_ALIASES), "grok_build": "cursor", "claude_audit": "claude", "devin_cli": "devin"}
-DEFAULT_FIX_ROUND_MENTIONS: Mapping[str, str] = {"cursor": "@cursor", "grok-build": vendor_families.GROK_BUILD_FIX_ROUND_MENTIONS[0]}
-SELF_HOSTED_ACTIONS_JOB_TIMEOUT_MAX_MINUTES = 5 * 24 * 60
-LANE_MAC_RUNNER_TIMEOUT_GRACE_MINUTES = 15
-LANE_MAC_RUNNER_MAX_MINUTES_LIMIT = (
-    SELF_HOSTED_ACTIONS_JOB_TIMEOUT_MAX_MINUTES - LANE_MAC_RUNNER_TIMEOUT_GRACE_MINUTES
-)
 SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
-SAFE_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-SAFE_WORKFLOW_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*\.ya?ml$")
-SAFE_GITHUB_LOGIN_RE = re.compile(
-    r"^(?!-)(?!.*--)[A-Za-z0-9-]{1,39}(?<!-)(?:\[bot\])?$"
-)
-SAFE_CRON_FIELD_RE = re.compile(r"^[A-Za-z0-9*/,-]+$")
-UNSAFE_GENERATED_LABEL_CHARS = frozenset({"'", '"', "$", "`", "\n", "\r"})
-GENERATED_WORKFLOW_BY_DRIVER = {
-    "api_model": "trailer-comment labeler + API/model runner",
-    "hosted_bridge": "hosted bridge + trailer-comment labeler",
-    "local_cli": "local CLI runner + trailer-comment labeler",
-    "manual": "manual review state machine",
-    "saas_event": "SaaS reviewer event labeler",
-}
+SAFE_GITHUB_LOGIN_RE = re.compile(r"^(?!-)(?!.*--)[A-Za-z0-9-]{1,39}(?<!-)(?:\[bot\])?$")
+POLICY_SPEC_REL_PATH, LEGACY_CONFIG_REL_PATH = ".code-mower/policy.yml", "code-mower.yml"
+_DOCS_ONLY_ROOT_FILES = frozenset({"LICENSE", "NOTICE"})
+_GIT_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 if __package__ in {None, "", "tools"}:
@@ -122,9 +92,6 @@ def load_config(path: Path) -> Mapping[str, Any]:
     return load_config_text(text)
 
 
-POLICY_SPEC_REL_PATH, LEGACY_CONFIG_REL_PATH = ".code-mower/policy.yml", "code-mower.yml"
-
-
 def resolve_repo_config_path(repo_root: Path | str = ".") -> Path:
     """Resolve `.code-mower/policy.yml` or legacy `code-mower.yml`, failing closed if ambiguous or escaping repo root."""
     root = Path(repo_root)
@@ -154,7 +121,7 @@ def _assert_v1_or_omitted_version(raw: Mapping[str, Any]) -> None:
 
 
 def load_repo_config_with_source(repo_root: Path | str = ".", *, config_path: Path | str | None = None) -> tuple[Mapping[str, Any], Path, str]:
-    """Load `.code-mower/policy.yml` (compiled to internal config) or legacy `code-mower.yml`."""
+    """Load `.code-mower/policy.yml` (compiled to internal config) or an explicitly passed config file."""
     policy_spec = _import_policy_spec()
     target = Path(config_path) if config_path is not None else resolve_repo_config_path(repo_root)
     raw = policy_spec._parse_strict_yaml(policy_spec._read_bounded_file(target, label=str(target)), label=str(target))
@@ -166,7 +133,7 @@ def load_repo_config_with_source(repo_root: Path | str = ".", *, config_path: Pa
 
 
 def load_repo_config(repo_root: Path | str = ".", *, config_path: Path | str | None = None) -> Mapping[str, Any]:
-    """Load repository policy/config mapping from `.code-mower/policy.yml` or `code-mower.yml`."""
+    """Load repository policy/config mapping from `.code-mower/policy.yml` or an explicit path."""
     return load_repo_config_with_source(repo_root, config_path=config_path)[0]
 
 
@@ -255,10 +222,6 @@ def configured_audit_effort(config: Mapping[str, Any]) -> str | None:
     if not isinstance(raw_audit, Mapping):
         raise ValueError("audit must be a mapping")
     return _import_effort_tier().parse_audit_effort(raw_audit["effort"], field_name="audit.effort")
-
-
-_DOCS_ONLY_ROOT_FILES = frozenset({"LICENSE", "NOTICE"})
-_GIT_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 def is_docs_only_path(path: str) -> bool:
@@ -357,10 +320,12 @@ def parse_protected_paths(raw: Any, *, field_name: str = "audit.protected_paths"
     except ValueError as exc:
         raise ValueError(f"{field_name}: {exc}") from None
 
+
 def protected_paths_from_config(config: Mapping[str, Any]) -> tuple[str, ...]:
     if not isinstance(config, Mapping) or ((raw_audit := config.get("audit")) is not None and not isinstance(raw_audit, Mapping)):
         raise ValueError("config and audit must be mappings")
     return parse_protected_paths(raw_audit["protected_paths"]) if isinstance(raw_audit, Mapping) and "protected_paths" in raw_audit else DEFAULT_PROTECTED_PATHS
+
 
 def matched_protected_paths(changed_paths: Iterable[str], protected_paths: Iterable[str] = DEFAULT_PROTECTED_PATHS) -> tuple[str, ...]:
     """Return sorted changed paths matching any repo-root-anchored protected path rule."""
@@ -375,7 +340,6 @@ def matched_protected_paths(changed_paths: Iterable[str], protected_paths: Itera
 def _parse_strict_positive_int(raw: Any, *, field_name: str, expected: str) -> int:
     if not isinstance(raw, bool) and isinstance(raw, int) and raw >= 1:
         return raw
-    # _YamlSubsetParser returns unquoted YAML integers as canonical decimal strings.
     if isinstance(raw, str) and _POSITIVE_INT_STR_RE.fullmatch(raw):
         return int(raw, 10)
     raise ValueError(f"{field_name} must be {expected}")
@@ -460,7 +424,7 @@ def effective_blocker_severities_from_config(
     return frozenset(escalated)
 
 
-def parse_trusted_config_blob_size(listing: str, *, expected_path: str = LEGACY_CONFIG_REL_PATH, max_bytes: int = MAX_TRUSTED_CONFIG_BYTES) -> int | None:
+def parse_trusted_config_blob_size(listing: str, *, expected_path: str = POLICY_SPEC_REL_PATH, max_bytes: int = MAX_TRUSTED_CONFIG_BYTES) -> int | None:
     text = str(listing or "").strip()
     if not text:
         return None
@@ -473,20 +437,17 @@ def parse_trusted_config_blob_size(listing: str, *, expected_path: str = LEGACY_
 
 
 def read_trusted_repo_config(local_repo: Path, trusted_ref: str, run_git: Any, *, max_bytes: int = MAX_TRUSTED_CONFIG_BYTES) -> tuple[Mapping[str, Any] | None, str | None]:
+    """Read trusted `.code-mower/policy.yml` (Policy Spec v2) from `trusted_ref`."""
     policy_spec = _import_policy_spec()
-    lines = [ln for ln in str(run_git(local_repo, ["ls-tree", "-l", "--full-tree", trusted_ref, "--", LEGACY_CONFIG_REL_PATH, POLICY_SPEC_REL_PATH]) or "").splitlines() if ln.strip()]
+    lines = [ln for ln in str(run_git(local_repo, ["ls-tree", "-l", "--full-tree", trusted_ref, "--", POLICY_SPEC_REL_PATH]) or "").splitlines() if ln.strip()]
     if not lines: return None, None  # noqa: E701
     if len(lines) > 1: raise ConfigError("ambiguous base config")  # noqa: E701
-    rel = POLICY_SPEC_REL_PATH if lines[0].endswith(f"\t{POLICY_SPEC_REL_PATH}") else LEGACY_CONFIG_REL_PATH
-    if parse_trusted_config_blob_size(lines[0], expected_path=rel, max_bytes=max_bytes) is None: return None, None  # noqa: E701
-    raw_text = str(run_git(local_repo, ["show", f"{trusted_ref}:{rel}"]) or "")
-    if len(raw_text.encode("utf-8")) > max_bytes: raise ConfigError(f"repository {rel} exceeds maximum config size")  # noqa: E701
-    raw = policy_spec._parse_strict_yaml(raw_text, label=rel)
+    if parse_trusted_config_blob_size(lines[0], expected_path=POLICY_SPEC_REL_PATH, max_bytes=max_bytes) is None: return None, None  # noqa: E701
+    raw_text = str(run_git(local_repo, ["show", f"{trusted_ref}:{POLICY_SPEC_REL_PATH}"]) or "")
+    if len(raw_text.encode("utf-8")) > max_bytes: raise ConfigError(f"repository {POLICY_SPEC_REL_PATH} exceeds maximum config size")  # noqa: E701
+    raw = policy_spec._parse_strict_yaml(raw_text, label=POLICY_SPEC_REL_PATH)
     if not isinstance(raw, Mapping): raise ConfigError("top-level config must be a mapping")  # noqa: E701
-    if rel == POLICY_SPEC_REL_PATH or policy_spec._is_v2_version(raw.get("version")):
-        return policy_spec.compile_policy_spec_to_config(policy_spec.parse_policy_spec(raw)), rel
-    _assert_v1_or_omitted_version(raw)
-    return raw, rel
+    return policy_spec.compile_policy_spec_to_config(policy_spec.parse_policy_spec(raw)), POLICY_SPEC_REL_PATH
 
 
 def load_trusted_audit_policy(local_repo: Path, trusted_ref: str, run_git: Any) -> tuple[frozenset[str] | None, str | None]:
@@ -550,406 +511,6 @@ def format_verdict_policy_note(parsed: Any, *, default_arrow: str = "->") -> str
     return f"(blocker policy: {format_blocker_policy(blockers)})" if blockers is not None else policy_profiles.format_comment_policy_note(None, arrow=default_arrow)
 
 
-def _as_mapping(value: Any, path: str, issues: list[ConfigIssue]) -> Mapping[str, Any]:
-    if isinstance(value, Mapping):
-        return value
-    issues.append(ConfigIssue(path, "must be a mapping"))
-    return {}
-
-
-def _as_sequence(value: Any, path: str, issues: list[ConfigIssue]) -> tuple[Any, ...]:
-    if isinstance(value, list):
-        return tuple(value)
-    issues.append(ConfigIssue(path, "must be a list"))
-    return ()
-
-
-def _require_string(value: Any, path: str, issues: list[ConfigIssue]) -> str | None:
-    if isinstance(value, str) and value:
-        return value
-    issues.append(ConfigIssue(path, "must be a non-empty string"))
-    return None
-
-
-def _require_identifier(value: Any, path: str, issues: list[ConfigIssue]) -> str | None:
-    text = _require_string(value, path, issues)
-    if text is None:
-        return None
-    if not SAFE_IDENTIFIER_RE.fullmatch(text):
-        issues.append(
-            ConfigIssue(
-                path,
-                "must match [A-Za-z0-9][A-Za-z0-9_-]* for generated file safety",
-            )
-        )
-        return None
-    return text
-
-
-def _require_env_name(value: Any, path: str, issues: list[ConfigIssue]) -> str | None:
-    text = _require_string(value, path, issues)
-    if text is None:
-        return None
-    if not SAFE_ENV_NAME_RE.fullmatch(text):
-        issues.append(
-            ConfigIssue(
-                path,
-                "must match [A-Za-z_][A-Za-z0-9_]* for generated workflow safety",
-            )
-        )
-        return None
-    return text
-
-
-def _require_safe_label(value: Any, path: str, issues: list[ConfigIssue]) -> str | None:
-    text = _require_string(value, path, issues)
-    if text is None:
-        return None
-    if any(char in UNSAFE_GENERATED_LABEL_CHARS for char in text):
-        issues.append(
-            ConfigIssue(
-                path,
-                "must not contain quotes, $, backticks, or newlines for generated shell safety",
-            )
-        )
-        return None
-    return text
-
-
-def _require_cron_expression(
-    value: Any,
-    path: str,
-    issues: list[ConfigIssue],
-) -> str | None:
-    text = _require_string(value, path, issues)
-    if text is None:
-        return None
-    fields = text.split()
-    if (
-        text != text.strip()
-        or "\n" in text
-        or "\r" in text
-        or len(fields) != 5
-        or any(not SAFE_CRON_FIELD_RE.fullmatch(field) for field in fields)
-    ):
-        issues.append(
-            ConfigIssue(
-                path,
-                "must be a single-line 5-field cron expression using only "
-                "alphanumerics, *, /, commas, and hyphens",
-            )
-        )
-        return None
-    return text
-
-
-def _validate_safe_label_items(
-    value: Any,
-    path: str,
-    issues: list[ConfigIssue],
-) -> None:
-    if value is None or value == "":
-        return
-    if isinstance(value, str):
-        for index, item in enumerate(part.strip() for part in value.split(",")):
-            if item:
-                _require_safe_label(item, f"{path}[{index}]", issues)
-        return
-    if isinstance(value, list):
-        for index, item in enumerate(value):
-            _require_safe_label(item, f"{path}[{index}]", issues)
-        return
-    issues.append(ConfigIssue(path, "must be a string or list of strings"))
-
-
-def _require_github_login(
-    value: Any,
-    path: str,
-    issues: list[ConfigIssue],
-    *,
-    allow_owner_placeholder: bool = False,
-) -> str | None:
-    text = _require_string(value, path, issues)
-    if text is None:
-        return None
-    if allow_owner_placeholder and text.lower() == "todo_owner_login":
-        return text
-    if not SAFE_GITHUB_LOGIN_RE.fullmatch(text):
-        issues.append(
-            ConfigIssue(
-                path,
-                "must be a GitHub login using alphanumerics or single hyphens, "
-                "optionally ending in [bot]",
-            )
-        )
-        return None
-    return text
-
-
-def _validate_github_login_items(
-    value: Any,
-    path: str,
-    issues: list[ConfigIssue],
-) -> None:
-    if value is None or value == "":
-        return
-    if isinstance(value, str):
-        for index, item in enumerate(part.strip() for part in value.split(",")):
-            if item:
-                _require_github_login(item, f"{path}[{index}]", issues)
-        return
-    if isinstance(value, list):
-        for index, item in enumerate(value):
-            _require_github_login(item, f"{path}[{index}]", issues)
-        return
-    issues.append(ConfigIssue(path, "must be a string or list of strings"))
-
-
-def _require_workflow_path(value: Any, path: str, issues: list[ConfigIssue]) -> str | None:
-    text = _require_string(value, path, issues)
-    if text is None:
-        return None
-    parts = text.split("/")
-    valid = (
-        len(parts) == 3
-        and parts[0] == ".github"
-        and parts[1] == "workflows"
-        and "\\" not in text
-        and all(part not in {"", ".", ".."} for part in parts)
-        and SAFE_WORKFLOW_FILENAME_RE.fullmatch(parts[2]) is not None
-    )
-    if not valid:
-        issues.append(
-            ConfigIssue(
-                path,
-                "must be a safe direct .github/workflows/*.yml path",
-            )
-        )
-        return None
-    return text
-
-
-def _token_env_any_groups(lane: Mapping[str, Any]) -> tuple[tuple[str, ...], ...]:
-    groups: list[tuple[str, ...]] = []
-    raw_groups = lane.get("token_env_any", []) or []
-    if not isinstance(raw_groups, list):
-        return ()
-    for group in raw_groups:
-        if not isinstance(group, list):
-            continue
-        names = tuple(str(name) for name in group if isinstance(name, str) and name)
-        if names:
-            groups.append(names)
-    return tuple(groups)
-
-
-def required_secret_entries_for_lane(lane: Mapping[str, Any]) -> tuple[str, ...]:
-    secrets: list[str] = []
-    seen: set[str] = set()
-
-    def add(secret: str) -> None:
-        if not secret or secret == "GITHUB_TOKEN" or secret in seen:
-            return
-        seen.add(secret)
-        secrets.append(secret)
-
-    for token in lane.get("token_env", []) or []:
-        if isinstance(token, str):
-            add(token)
-    for group in _token_env_any_groups(lane):
-        alternatives = [token for token in group if token != "GITHUB_TOKEN"]
-        if alternatives:
-            add(" or ".join(alternatives))
-    review_hygiene = lane.get("review_hygiene")
-    if isinstance(review_hygiene, Mapping):
-        token = review_hygiene.get("token_env")
-        if isinstance(token, str):
-            add(token)
-    return tuple(secrets)
-
-
-def _validate_tracker_jira_cloud(
-    jira_cloud: Any,
-    issues: list[ConfigIssue],
-) -> None:
-    path = "tracker.jira_cloud"
-    jira_map = _as_mapping(jira_cloud, path, issues)
-    site_url = _require_string(jira_map.get("site_url"), f"{path}.site_url", issues)
-    if site_url is not None and not site_url.startswith("https://"):
-        issues.append(ConfigIssue(f"{path}.site_url", "must be an HTTPS Jira Cloud site URL"))
-    _require_string(jira_map.get("cloud_id"), f"{path}.cloud_id", issues)
-    _require_string(jira_map.get("project_id"), f"{path}.project_id", issues)
-    if jira_map.get("project_key") is not None:
-        _require_identifier(jira_map.get("project_key"), f"{path}.project_key", issues)
-    if jira_map.get("issue_type_id") is not None:
-        _require_string(jira_map.get("issue_type_id"), f"{path}.issue_type_id", issues)
-    if jira_map.get("jql") is not None:
-        jql = _require_string(jira_map.get("jql"), f"{path}.jql", issues)
-        if jql is not None and (len(jql) > 2000 or "\n" in jql or "\r" in jql):
-            issues.append(ConfigIssue(f"{path}.jql", "must be a single line of at most 2000 characters"))
-
-    status_category_map = jira_map.get("status_category_map")
-    if status_category_map is not None:
-        category_path = f"{path}.status_category_map"
-        for category, status_ids in _as_mapping(status_category_map, category_path, issues).items():
-            if category not in tracker_contract.LIFECYCLE_CATEGORIES:
-                issues.append(
-                    ConfigIssue(
-                        f"{category_path}.{category}",
-                        f"must be one of {sorted(tracker_contract.LIFECYCLE_CATEGORIES)}",
-                    )
-                )
-            for index, status_id in enumerate(
-                _as_sequence(status_ids, f"{category_path}.{category}", issues)
-            ):
-                if not isinstance(status_id, str) or not status_id:
-                    issues.append(
-                        ConfigIssue(
-                            f"{category_path}.{category}[{index}]",
-                            "must be a non-empty string status id",
-                        )
-                    )
-
-    field_mappings = jira_map.get("field_mappings")
-    if field_mappings is not None:
-        mapping_path = f"{path}.field_mappings"
-        for target, source_field_id in _as_mapping(field_mappings, mapping_path, issues).items():
-            if target not in tracker_contract.SAFE_FIELD_MAPPING_TARGETS:
-                issues.append(
-                    ConfigIssue(
-                        f"{mapping_path}.{target}",
-                        "must map to a safe normalized contract field: "
-                        f"{sorted(tracker_contract.SAFE_FIELD_MAPPING_TARGETS)}",
-                    )
-                )
-            _require_string(source_field_id, f"{mapping_path}.{target}", issues)
-
-    mutations = jira_map.get("mutations")
-    if mutations is not None:
-        mutation_path = f"{path}.mutations"
-        mutation_map = _as_mapping(mutations, mutation_path, issues)
-        extra_mutation_keys = set(mutation_map) - {
-            "writes_enabled",
-            "allowed_operations",
-            "transitions",
-        }
-        for key in extra_mutation_keys:
-            issues.append(
-                ConfigIssue(
-                    f"{mutation_path}.{key}",
-                    "must be writes_enabled, allowed_operations, or transitions",
-                )
-            )
-        if "writes_enabled" in mutation_map and not isinstance(
-            mutation_map.get("writes_enabled"), bool
-        ):
-            issues.append(ConfigIssue(f"{mutation_path}.writes_enabled", "must be true or false"))
-        allowed_operations = mutation_map.get("allowed_operations")
-        if allowed_operations is not None:
-            for index, operation in enumerate(
-                _as_sequence(allowed_operations, f"{mutation_path}.allowed_operations", issues)
-            ):
-                if operation not in tracker_contract.ALLOWED_MUTATION_OPERATIONS:
-                    issues.append(
-                        ConfigIssue(
-                            f"{mutation_path}.allowed_operations[{index}]",
-                            "must be one of "
-                            f"{sorted(tracker_contract.ALLOWED_MUTATION_OPERATIONS)}",
-                        )
-                    )
-        transitions = mutation_map.get("transitions")
-        if transitions is not None:
-            # Write transitions are configured by immutable transition id and
-            # re-verified against the live issue before any apply.
-            transition_path = f"{mutation_path}.transitions"
-            for category, transition_id in _as_mapping(
-                transitions, transition_path, issues
-            ).items():
-                if category not in tracker_contract.LIFECYCLE_CATEGORIES:
-                    issues.append(
-                        ConfigIssue(
-                            f"{transition_path}.{category}",
-                            "must be one of "
-                            f"{sorted(tracker_contract.LIFECYCLE_CATEGORIES)}",
-                        )
-                    )
-                    continue
-                if not isinstance(transition_id, str) or not re.fullmatch(
-                    r"[0-9]{1,32}", transition_id
-                ):
-                    issues.append(
-                        ConfigIssue(
-                            f"{transition_path}.{category}",
-                            "must be a numeric Jira transition id string",
-                        )
-                    )
-
-    sync = jira_map.get("sync")
-    if sync is not None:
-        sync_path = f"{path}.sync"
-        sync_map = _as_mapping(sync, sync_path, issues)
-        for key in set(sync_map) - {"trusted_pr_authors"}:
-            issues.append(
-                ConfigIssue(
-                    f"{sync_path}.{key}",
-                    "must be trusted_pr_authors",
-                )
-            )
-        if "trusted_pr_authors" in sync_map:
-            _validate_github_login_items(
-                sync_map.get("trusted_pr_authors"),
-                f"{sync_path}.trusted_pr_authors",
-                issues,
-            )
-
-    extra_keys = set(jira_map) - {
-        "site_url",
-        "cloud_id",
-        "project_id",
-        "project_key",
-        "issue_type_id",
-        "jql",
-        "status_category_map",
-        "field_mappings",
-        "mutations",
-        "sync",
-    }
-    for key in extra_keys:
-        issues.append(ConfigIssue(f"{path}.{key}", "unknown tracker.jira_cloud configuration key"))
-
-
-def _validate_tracker(tracker: Any, issues: list[ConfigIssue]) -> None:
-    if tracker is None:
-        return
-    tracker_map = _as_mapping(tracker, "tracker", issues)
-    extra_keys = set(tracker_map) - {"kind", "jira_cloud"}
-    for key in extra_keys:
-        issues.append(ConfigIssue(f"tracker.{key}", "unknown tracker configuration key"))
-
-    kind = tracker_map.get("kind", "github")
-    if kind not in tracker_contract.TRACKER_KINDS:
-        issues.append(
-            ConfigIssue("tracker.kind", f"must be one of {sorted(tracker_contract.TRACKER_KINDS)}")
-        )
-        return
-
-    jira_cloud = tracker_map.get("jira_cloud")
-    if kind == "jira_cloud":
-        if jira_cloud is None:
-            issues.append(
-                ConfigIssue(
-                    "tracker.jira_cloud",
-                    "jira_cloud kind requires a tracker.jira_cloud block",
-                )
-            )
-        else:
-            _validate_tracker_jira_cloud(jira_cloud, issues)
-    elif jira_cloud is not None:
-        issues.append(
-            ConfigIssue("tracker.jira_cloud", "must be omitted unless tracker.kind is jira_cloud")
-        )
-
-
 def publication_settings_from_config(config: Mapping[str, Any]) -> dict[str, bool]:
     """Return normalized publication policy flags (defaulting to metadata-only)."""
     raw = config.get("publication")
@@ -984,6 +545,7 @@ def parse_gate_publisher(raw: Any, *, field_name: str = "gate.publisher") -> str
         raise ValueError(f"{field_name} must be one of {', '.join(sorted(ALLOWED_GATE_PUBLISHERS))}")
     return raw
 
+
 def gate_publisher_from_config(config: Mapping[str, Any] | None) -> str:
     if config is None or (isinstance(config, Mapping) and (raw_gate := config.get("gate")) is None):
         return DEFAULT_GATE_PUBLISHER
@@ -997,19 +559,27 @@ def gate_publisher_from_config(config: Mapping[str, Any] | None) -> str:
 @dataclass(frozen=True)
 class BranchProtectionConfig:
     enabled: bool = False; strict: bool = False; require_pr: bool = True; required_approvals: int = 0; required_checks: str | tuple[str, ...] = "auto"; require_gate: str = "auto"  # noqa: E702
+
+
 def parse_branch_protection_stage(raw: Any, *, field_name: str = "branch_protection.require_gate") -> str:
     if isinstance(raw, str) and raw in ALLOWED_BRANCH_PROTECTION_STAGES: return raw  # noqa: E701
     raise ValueError(f"{field_name} must be one of {', '.join(ALLOWED_BRANCH_PROTECTION_STAGES)}")
+
+
 def parse_branch_protection_required_approvals(raw: Any, *, field_name: str = "branch_protection.required_approvals") -> int:
     if not isinstance(raw, bool) and isinstance(raw, int) and 0 <= raw <= 6: return raw  # noqa: E701
     if isinstance(raw, str) and _APPROVALS_STR_RE.fullmatch(raw): return int(raw, 10)  # noqa: E701
     raise ValueError(f"{field_name} must be an integer between 0 and 6")
+
+
 def parse_branch_protection_required_checks(raw: Any, *, field_name: str = "branch_protection.required_checks") -> str | tuple[str, ...]:
     if raw == "auto": return "auto"  # noqa: E701
     if isinstance(raw, (list, tuple)) and all(isinstance(i, str) and i.strip() == i and 0 < len(i) <= 255 and not any(ord(c) < 32 for c in i) for i in raw):
         if any(i.casefold() == "code-mower/gate" for i in raw): raise ValueError(f"{field_name} must list CI checks only; use branch_protection.require_gate for code-mower/gate")  # noqa: E701
         return tuple(dict.fromkeys(raw))
     raise ValueError(f"{field_name} must be 'auto' or a list of non-empty single-line check names")
+
+
 def branch_protection_from_config(config: Mapping[str, Any] | None) -> BranchProtectionConfig:
     if config is None or (isinstance(config, Mapping) and (raw_bp := config.get("branch_protection")) is None): return BranchProtectionConfig()  # noqa: E701
     if not isinstance(config, Mapping) or not isinstance(raw_bp, Mapping): raise ValueError("branch_protection must be a mapping")  # noqa: E701
@@ -1022,679 +592,107 @@ def branch_protection_from_config(config: Mapping[str, Any] | None) -> BranchPro
     return BranchProtectionConfig(enabled=enabled, strict=strict, require_pr=require_pr, required_approvals=approvals, required_checks=parse_branch_protection_required_checks(raw_bp["required_checks"]) if "required_checks" in raw_bp else "auto", require_gate=parse_branch_protection_stage(raw_bp["require_gate"]) if "require_gate" in raw_bp else "auto")
 
 
-def _validate_delivery_policy(value: Any, path: str, issues: list[ConfigIssue]) -> None:
-    policy_map = _as_mapping(value, path, issues)
-    for key in policy_map:
-        if key != "branch_template":
-            issues.append(ConfigIssue(f"{path}.{key}", "must be branch_template"))
-    if "branch_template" not in policy_map:
-        issues.append(ConfigIssue(f"{path}.branch_template", "is required"))
-        return
-    try:
-        branch_policy.compile_template(policy_map.get("branch_template"))
-    except branch_policy.BranchPolicyError as exc:
-        issues.append(ConfigIssue(f"{path}.branch_template", str(exc)))
-
-
 def validate_config(config: Mapping[str, Any]) -> list[ConfigIssue]:
+    """Validate a raw Policy Spec v2 mapping or compiled runtime policy config."""
+    if not isinstance(config, Mapping):
+        return [ConfigIssue("", "top-level config must be a mapping")]
+    ver = config.get("version")
+    if type(ver) in {int, str} and ver in {2, "2"} and not isinstance(config.get("lanes"), Mapping):
+        policy_spec = _import_policy_spec()
+        try:
+            policy_spec.parse_policy_spec(config)
+            return []
+        except (ConfigError, ValueError) as exc:
+            return [ConfigIssue("policy", str(exc))]
+
     issues: list[ConfigIssue] = []
+    if type(ver) not in {int, str} or ver not in {1, "1"}:
+        issues.append(ConfigIssue("version", "must be 1"))
+    project = config.get("project")
+    if not isinstance(project, Mapping) or not isinstance(project.get("name"), str) or not project.get("name") or not isinstance(project.get("state_dir"), str) or not project.get("state_dir"):
+        issues.append(ConfigIssue("project", "must specify non-empty name and state_dir"))
+    if not isinstance(config.get("repositories"), list):
+        issues.append(ConfigIssue("repositories", "must be a list"))
+    if not isinstance(config.get("lanes"), Mapping):
+        issues.append(ConfigIssue("lanes", "must be a mapping"))
     from .participants import configured_participants, configured_transports
     from .provider_capabilities import lane_transport
-    try:
-        configured_participants(config)
-    except ConfigError as exc:
-        issues.append(ConfigIssue("session_defaults", str(exc)))
-    try:
-        configured_transports(config, profile=None)
-        transports_valid = True
-    except ConfigError as exc:
-        issues.append(ConfigIssue("session_defaults", str(exc)))
-        transports_valid = False
-    if type(config.get("version")) not in {int, str} or config.get("version") not in {1, "1"}:
-        issues.append(ConfigIssue("version", "must be 1"))
 
-    project = _as_mapping(config.get("project"), "project", issues)
-    _require_string(project.get("name"), "project.name", issues)
-    _require_string(project.get("state_dir"), "project.state_dir", issues)
+    for fn in (lambda: configured_participants(config), lambda: configured_transports(config, profile=None)):
+        try:
+            fn()
+        except ConfigError as exc:
+            issues.append(ConfigIssue("session_defaults", str(exc)))
+    transports_valid = not any(i.path == "session_defaults" for i in issues)
 
-    seen_repos: set[str] = set()
-    for index, repo in enumerate(_as_sequence(config.get("repositories"), "repositories", issues)):
-        path = f"repositories[{index}]"
-        repo_map = _as_mapping(repo, path, issues)
-        slug = _require_string(repo_map.get("slug"), f"{path}.slug", issues)
-        _require_string(repo_map.get("default_branch"), f"{path}.default_branch", issues)
-        # Policy lookup compares slugs case-insensitively, so duplicates must too.
-        if slug and slug.lower() in seen_repos:
-            issues.append(ConfigIssue(f"{path}.slug", f"duplicate repository {slug}"))
-        if slug:
-            seen_repos.add(slug.lower())
-        if repo_map.get("delivery_policy") is not None:
-            _validate_delivery_policy(
-                repo_map.get("delivery_policy"), f"{path}.delivery_policy", issues
-            )
-
-    lanes = _as_mapping(config.get("lanes"), "lanes", issues)
-    if (
-        config.get("merge_authority_excludes_author") is not None
-        and not isinstance(config.get("merge_authority_excludes_author"), bool)
-    ):
-        issues.append(
-            ConfigIssue("merge_authority_excludes_author", "must be true or false")
-        )
-    builder_identity = config.get("builder_identity")
-    if builder_identity is not None:
-        identity_map = _as_mapping(builder_identity, "builder_identity", issues)
-        for section, values in identity_map.items():
-            section_path = f"builder_identity.{section}"
-            if section not in BUILDER_IDENTITY_SECTIONS:
-                issues.append(
-                    ConfigIssue(
-                        section_path,
-                        "must be labels, authors, trailers, branch_prefixes, or fix_round_mentions",
-                    )
-                )
-                continue
-            if section == "fix_round_mentions":
-                for lane_name, mention in _as_mapping(values, section_path, issues).items():
-                    _require_identifier(lane_name, f"{section_path}.{lane_name}", issues)
-                    _require_string(mention, f"{section_path}.{lane_name}", issues)
-                continue
-            if section == "trailers":
-                seen_trailers: dict[str, str] = {}
-                for key, lane_name in _as_mapping(values, section_path, issues).items():
-                    item_path = f"{section_path}.{key}"
-                    token: str | None = None
-                    if not isinstance(key, str):
-                        issues.append(ConfigIssue(item_path, "must be a CODE_MOWER_BUILDER:<token> string"))
-                    else:
-                        match = _BUILDER_TRAILER_KEY_RE.match(key.strip())
-                        raw_token = match.group(1) if match is not None else ""
-                        normalized = re.sub(r"[\s_]+", "-", raw_token.strip().lower()) if raw_token else ""
-                        if not normalized or not _BUILDER_TRAILER_TOKEN_RE.fullmatch(normalized):
-                            issues.append(
-                                ConfigIssue(
-                                    item_path,
-                                    "must match CODE_MOWER_BUILDER:<token> with alphanumeric/hyphen/underscore token",
-                                )
-                            )
-                        else:
-                            token = normalized
-                    valid_lane = _require_identifier(lane_name, item_path, issues)
-                    if token is not None and valid_lane is not None:
-                        normalized_lane = vendor_families.normalize_vendor_token(valid_lane)
-                        target_lane = _BUILDER_TRAILER_LANE_ALIASES.get(normalized_lane, normalized_lane)
-                        previous = seen_trailers.get(token)
-                        if previous is not None and previous != target_lane:
-                            issues.append(
-                                ConfigIssue(
-                                    item_path,
-                                    f"conflicts with normalized trailer alias {token!r} -> {previous!r}",
-                                )
-                            )
-                        else:
-                            seen_trailers[token] = target_lane
-                continue
-            for key, lane_name in _as_mapping(values, section_path, issues).items():
-                if section == "labels":
-                    _require_safe_label(str(key), f"{section_path}.{key}", issues)
-                elif section == "authors":
-                    _require_github_login(str(key), f"{section_path}.{key}", issues)
-                else:
-                    _require_string(str(key), f"{section_path}.{key}", issues)
-                _require_identifier(lane_name, f"{section_path}.{key}", issues)
-
-    _validate_tracker(config.get("tracker"), issues)
     try:
         context_contract.normalize_policy(config.get("context"))
     except context_contract.ContextError as exc:
         issues.append(ConfigIssue("context", str(exc)))
 
-    owner_surface = config.get("owner_surface")
-    if owner_surface is not None:
-        owner_surface_map = _as_mapping(owner_surface, "owner_surface", issues)
-        if "lane_runner_builders" in owner_surface_map:
-            builders = owner_surface_map["lane_runner_builders"]
-            if (not isinstance(builders, list) or not builders
-                    or any(not isinstance(item, str) or item not in {"codex", "claude", "devin"} for item in builders)
-                    or len(set(builders)) != len(builders)):
-                issues.append(ConfigIssue("owner_surface.lane_runner_builders", "must select unique local builder lanes"))
-        for key in (
-            "dispatch_token_env",
-            "dispatch_token_expires_var",
-            "local_audit_runner_enabled_var",
-            "lane_runner_enabled_var",
-        ):
-            if key in owner_surface_map:
-                _require_env_name(owner_surface_map.get(key), f"owner_surface.{key}", issues)
-        if "owner_login" in owner_surface_map:
-            owner_login = owner_surface_map.get("owner_login")
-            if owner_login is not None and owner_login != "":
-                _require_github_login(
-                    owner_login,
-                    "owner_surface.owner_login",
-                    issues,
-                    allow_owner_placeholder=True,
-                )
-        for key in (
-            "needs_owner_label",
-            "owner_decision_label",
-            "owner_sitting_label",
-            "gate_override_label",
-            "auto_merge_label",
-            "local_audit_runner_label",
-            "ready_label",
-        ):
-            if key in owner_surface_map:
-                label_value = owner_surface_map.get(key)
-                if label_value is not None and label_value != "":
-                    _require_safe_label(label_value, f"owner_surface.{key}", issues)
-        for key in ("phase_labels", "lane_runner_labels", "local_audit_runner_labels"):
-            if key in owner_surface_map:
-                _validate_safe_label_items(
-                    owner_surface_map.get(key),
-                    f"owner_surface.{key}",
-                    issues,
-                )
-        raw_audit_labels = owner_surface_map.get("local_audit_runner_labels")
-        raw_audit_label = owner_surface_map.get("local_audit_runner_label")
-        if isinstance(raw_audit_label, str) and "," in raw_audit_label:
-            issues.append(
-                ConfigIssue(
-                    "owner_surface.local_audit_runner_label",
-                    "must not contain commas",
-                )
-            )
-        if "local_audit_runner_labels" in owner_surface_map and raw_audit_labels is not None:
-            if isinstance(raw_audit_labels, str):
-                audit_label_items = [
-                    part.strip() for part in raw_audit_labels.split(",") if part.strip()
-                ]
-            elif isinstance(raw_audit_labels, list):
-                comma_items = [
-                    index
-                    for index, item in enumerate(raw_audit_labels)
-                    if isinstance(item, str) and "," in item
-                ]
-                for index in comma_items:
-                    issues.append(
-                        ConfigIssue(
-                            f"owner_surface.local_audit_runner_labels[{index}]",
-                            "runner label items must not contain commas",
-                        )
-                    )
-                audit_label_items = (
-                    None
-                    if comma_items
-                    else [
-                        str(item).strip()
-                        for item in raw_audit_labels
-                        if isinstance(item, str) and item.strip()
-                    ]
-                )
-            else:
-                audit_label_items = None
-            if audit_label_items is not None:
-                if not audit_label_items:
-                    issues.append(
-                        ConfigIssue(
-                            "owner_surface.local_audit_runner_labels",
-                            "must specify at least one runner label including 'self-hosted'",
-                        )
-                    )
-                elif "self-hosted" not in {item.lower() for item in audit_label_items}:
-                    issues.append(
-                        ConfigIssue(
-                            "owner_surface.local_audit_runner_labels",
-                            "must include 'self-hosted' so local CLI audits never target GitHub-hosted runners",
-                        )
-                    )
-                elif raw_audit_label not in (None, "") and isinstance(raw_audit_label, str):
-                    singular = raw_audit_label.strip()
-                    if singular and singular.lower() not in {
-                        item.lower() for item in audit_label_items
-                    }:
-                        issues.append(
-                            ConfigIssue(
-                                "owner_surface.local_audit_runner_label",
-                                "must match one of owner_surface.local_audit_runner_labels "
-                                "so gate-health monitors the same runner as generated workflows",
-                            )
-                        )
-        for key in (
-            "weekly_cron",
-            "gate_health_cron",
-            "builder_dispatch_cron",
-            "lane_runner_cron",
-        ):
-            if key in owner_surface_map:
-                _require_cron_expression(
-                    owner_surface_map.get(key),
-                    f"owner_surface.{key}",
-                    issues,
-                )
-        if "builder_wip_cap" in owner_surface_map:
-            try:
-                audit_limits.parse_positive_int(
-                    owner_surface_map.get("builder_wip_cap"),
-                    field_name="owner_surface.builder_wip_cap",
-                )
-            except ValueError as exc:
-                issues.append(ConfigIssue("owner_surface.builder_wip_cap", str(exc)))
-        if "lane_runner_max_minutes" in owner_surface_map:
-            try:
-                lane_runner_max_minutes = audit_limits.parse_positive_int(
-                    owner_surface_map.get("lane_runner_max_minutes"),
-                    field_name="owner_surface.lane_runner_max_minutes",
-                )
-                if lane_runner_max_minutes > LANE_MAC_RUNNER_MAX_MINUTES_LIMIT:
-                    issues.append(
-                        ConfigIssue(
-                            "owner_surface.lane_runner_max_minutes",
-                            "must be no greater than "
-                            f"{LANE_MAC_RUNNER_MAX_MINUTES_LIMIT} so the generated "
-                            "job timeout stays within the self-hosted GitHub Actions "
-                            f"{SELF_HOSTED_ACTIONS_JOB_TIMEOUT_MAX_MINUTES}-minute maximum",
-                        )
-                    )
-            except ValueError as exc:
-                issues.append(
-                    ConfigIssue("owner_surface.lane_runner_max_minutes", str(exc))
-                )
-        if "lane_runner_trusted_authors" in owner_surface_map:
-            trusted_authors = owner_surface_map.get("lane_runner_trusted_authors")
-            _validate_github_login_items(
-                trusted_authors,
-                "owner_surface.lane_runner_trusted_authors",
-                issues,
-            )
-
-    decisions = config.get("decisions")
-    if decisions is not None:
-        decisions_map = _as_mapping(decisions, "decisions", issues)
-        for key in decisions_map:
-            if key != "authorities":
-                issues.append(
-                    ConfigIssue(
-                        f"decisions.{key}",
-                        "must be authorities",
-                    )
-                )
-        authorities = decisions_map.get("authorities")
-        if authorities is not None:
-            for index, authority in enumerate(
-                _as_sequence(authorities, "decisions.authorities", issues)
-            ):
-                _require_github_login(
-                    authority,
-                    f"decisions.authorities[{index}]",
-                    issues,
-                )
-
     raw_audit = config.get("audit")
     if raw_audit is not None:
-        audit_map = _as_mapping(raw_audit, "audit", issues)
-        for key in audit_map:
-            if key not in ALLOWED_AUDIT_KEYS:
-                issues.append(
-                    ConfigIssue(
-                        f"audit.{key}",
-                        "must be one of " + ", ".join(sorted(ALLOWED_AUDIT_KEYS)),
-                    )
-                )
-        if "blocker_severities" in audit_map:
-            try:
-                configured_blocker_severities({"audit": audit_map})
-            except ValueError as exc:
-                issues.append(ConfigIssue("audit.blocker_severities", str(exc)))
-        if "docs_only_severities" in audit_map:
-            try:
-                configured_docs_only_severities({"audit": audit_map})
-            except ValueError as exc:
-                issues.append(ConfigIssue("audit.docs_only_severities", str(exc)))
-        if "effort" in audit_map:
-            try:
-                configured_audit_effort({"audit": audit_map})
-            except ValueError as exc:
-                issues.append(ConfigIssue("audit.effort", str(exc)))
-        for key, parser in (
-            ("p2_round_limit", parse_p2_round_limit),
-            ("p2_limit_require_owner", parse_p2_limit_require_owner),
-            ("p2_followup_issue", parse_p2_followup_issue),
-            ("protected_paths", parse_protected_paths),
-        ):
-            if key in audit_map:
-                try:
-                    parser(audit_map.get(key))
-                except ValueError as exc:
-                    issues.append(ConfigIssue(f"audit.{key}", str(exc)))
-        if "policy_profile" in audit_map:
-            raw_profile = audit_map.get("policy_profile")
-            if not isinstance(raw_profile, str):
-                issues.append(
-                    ConfigIssue(
-                        "audit.policy_profile",
-                        f"must be a string naming one of {', '.join(policy_profiles.POLICY_PROFILE_NAMES)}",
-                    )
-                )
-            else:
-                try:
-                    policy_profiles.resolve_policy_profile(raw_profile)
-                except ValueError as exc:
-                    issues.append(ConfigIssue("audit.policy_profile", str(exc)))
-        if "budget_usd" in audit_map:
-            try:
-                audit_limits.parse_budget_usd(
-                    audit_map.get("budget_usd"),
-                    field_name="audit.budget_usd",
-                )
-            except ValueError as exc:
-                issues.append(ConfigIssue("audit.budget_usd", str(exc)))
-        for key in ("max_diff_bytes", "max_diff_hard_limit_bytes", "max_pr_lines"):
-            if key not in audit_map:
-                continue
-            try:
-                audit_limits.parse_positive_int(
-                    audit_map.get(key),
-                    field_name=f"audit.{key}",
-                )
-            except ValueError as exc:
-                issues.append(ConfigIssue(f"audit.{key}", str(exc)))
-        try:
-            audit_limits.audit_limits_from_config(config)
-        except ValueError as exc:
-            issues.append(ConfigIssue("audit", str(exc)))
-
-    raw_publication = config.get("publication")
-    if raw_publication is not None:
-        publication_map = _as_mapping(raw_publication, "publication", issues)
-        for key in publication_map:
-            if key not in ALLOWED_PUBLICATION_KEYS:
-                issues.append(
-                    ConfigIssue(
-                        f"publication.{key}",
-                        "must be include_structured_findings",
-                    )
-                )
-        if "include_structured_findings" in publication_map and not isinstance(
-            publication_map.get("include_structured_findings"), bool
-        ):
-            issues.append(
-                ConfigIssue(
-                    "publication.include_structured_findings",
-                    "must be true or false",
-                )
-            )
-
-    if (raw_gate := config.get("gate")) is not None:
-        gate_map = _as_mapping(raw_gate, "gate", issues)
-        issues.extend(ConfigIssue(f"gate.{key}", "must be publisher") for key in gate_map if key not in ALLOWED_GATE_KEYS)
-        if "publisher" in gate_map:
-            try:
-                parse_gate_publisher(gate_map.get("publisher"))
-            except ValueError as exc:
-                issues.append(ConfigIssue("gate.publisher", str(exc)))
-
-    if "steward" in config:
-        steward_map = _as_mapping(config.get("steward"), "steward", issues)
-        allowed_st = ", ".join(sorted(ALLOWED_STEWARD_KEYS))
-        issues.extend(ConfigIssue(f"steward.{k}", f"must be one of {allowed_st}") for k in steward_map if k not in ALLOWED_STEWARD_KEYS)
-        issues.extend(ConfigIssue(f"steward.{k}", "must be true or false") for k in ("auto_update_branch", "surface_ci_failures") if k in steward_map and type(steward_map.get(k)) is not bool)
-
-    if (raw_bp := config.get("branch_protection")) is not None:
-        bp_map, allowed_bp = _as_mapping(raw_bp, "branch_protection", issues), ", ".join(sorted(ALLOWED_BRANCH_PROTECTION_KEYS))
-        issues.extend(ConfigIssue(f"branch_protection.{k}", f"must be one of {allowed_bp}") for k in bp_map if k not in ALLOWED_BRANCH_PROTECTION_KEYS)
-        issues.extend(ConfigIssue(f"branch_protection.{k}", "must be true or false") for k in ("enabled", "strict", "require_pr") if k in bp_map and not isinstance(bp_map.get(k), bool))
-        for k, parser in (("required_approvals", parse_branch_protection_required_approvals), ("required_checks", parse_branch_protection_required_checks), ("require_gate", parse_branch_protection_stage)):
-            if k in bp_map:
-                try:
-                    if (parsed := parser(bp_map.get(k))) and k == "required_approvals" and bp_map.get("require_pr") is False and int(parsed) > 0: issues.append(ConfigIssue("branch_protection.required_approvals", "must be 0 when branch_protection.require_pr is false"))  # noqa: E701
-                except ValueError as exc: issues.append(ConfigIssue(f"branch_protection.{k}", str(exc)))  # noqa: E701
-
-    all_labels: dict[str, str] = {}
-    for lane_id, lane in lanes.items():
-        path = f"lanes.{lane_id}"
-        _require_identifier(lane_id, path, issues)
-        lane_map = _as_mapping(lane, path, issues)
-        lane_type = lane_map.get("type")
-        driver = lane_map.get("driver")
-        if lane_type not in ALLOWED_LANE_TYPES:
-            issues.append(ConfigIssue(f"{path}.type", f"must be one of {sorted(ALLOWED_LANE_TYPES)}"))
-        if driver not in ALLOWED_DRIVERS:
-            issues.append(ConfigIssue(f"{path}.driver", f"must be one of {sorted(ALLOWED_DRIVERS)}"))
-        _require_string(lane_map.get("provider"), f"{path}.provider", issues)
-        try:
-            lane_transport(lane_id, lane_map, config=config)
-        except ConfigError as exc:
-            issues.append(ConfigIssue(path, str(exc)))
-        if lane_map.get("trailer_lane") is not None:
-            _require_identifier(lane_map.get("trailer_lane"), f"{path}.trailer_lane", issues)
-        if lane_map.get("lane_config") is not None:
-            _require_identifier(lane_map.get("lane_config"), f"{path}.lane_config", issues)
-
-        labels = _as_mapping(lane_map.get("labels"), f"{path}.labels", issues)
-        for label_key in ("needs", "done", "blocked"):
-            label = _require_safe_label(
-                labels.get(label_key),
-                f"{path}.labels.{label_key}",
-                issues,
-            )
-            if not label:
-                continue
-            owner = all_labels.setdefault(label, f"{lane_id}.{label_key}")
-            if owner != f"{lane_id}.{label_key}":
-                issues.append(ConfigIssue(f"{path}.labels.{label_key}", f"duplicates {owner}"))
-
-        if driver == "saas_event":
-            _require_identifier(lane_map.get("adapter"), f"{path}.adapter", issues)
-            events = lane_map.get("events")
-            if not events:
-                issues.append(ConfigIssue(f"{path}.events", "saas_event lanes require events"))
-            else:
-                for event in _as_sequence(events, f"{path}.events", issues):
-                    if event not in ALLOWED_EVENTS:
-                        issues.append(ConfigIssue(f"{path}.events", f"unsupported event {event!r}"))
-
-        if lane_map.get("informational") and lane_map.get("merge_authority"):
-            issues.append(
-                ConfigIssue(path, "informational lanes must not also have merge_authority")
-            )
-
-        spend_policy = lane_map.get("spend_policy")
-        if spend_policy is not None and (
-            not isinstance(spend_policy, str)
-            or spend_policy not in ALLOWED_SPEND_POLICIES
-        ):
-            issues.append(
-                ConfigIssue(
-                    f"{path}.spend_policy",
-                    f"must be one of {sorted(ALLOWED_SPEND_POLICIES)}",
-                )
-            )
-
-        token_env = lane_map.get("token_env")
-        if token_env is not None:
-            for index, token_name in enumerate(
-                _as_sequence(token_env, f"{path}.token_env", issues)
+        if not isinstance(raw_audit, Mapping):
+            issues.append(ConfigIssue("audit", "must be a mapping"))
+        else:
+            for key in raw_audit:
+                if key not in ALLOWED_AUDIT_KEYS:
+                    issues.append(ConfigIssue(f"audit.{key}", "must be one of " + ", ".join(sorted(ALLOWED_AUDIT_KEYS))))
+            for key, check in (
+                ("blocker_severities", lambda: configured_blocker_severities({"audit": raw_audit})),
+                ("docs_only_severities", lambda: configured_docs_only_severities({"audit": raw_audit})),
+                ("effort", lambda: configured_audit_effort({"audit": raw_audit})),
+                ("p2_round_limit", lambda: parse_p2_round_limit(raw_audit.get("p2_round_limit"))),
+                ("p2_limit_require_owner", lambda: parse_p2_limit_require_owner(raw_audit.get("p2_limit_require_owner"))),
+                ("p2_followup_issue", lambda: parse_p2_followup_issue(raw_audit.get("p2_followup_issue"))),
+                ("protected_paths", lambda: parse_protected_paths(raw_audit.get("protected_paths"))),
+                ("policy_profile", lambda: policy_profiles.resolve_policy_profile(raw_audit["policy_profile"]) if isinstance(raw_audit.get("policy_profile"), str) else (_ for _ in ()).throw(ValueError(f"must be a string naming one of {', '.join(policy_profiles.POLICY_PROFILE_NAMES)}"))),
+                ("budget_usd", lambda: audit_limits.parse_budget_usd(raw_audit.get("budget_usd"), field_name="audit.budget_usd")),
+                ("max_diff_bytes", lambda: audit_limits.parse_positive_int(raw_audit.get("max_diff_bytes"), field_name="audit.max_diff_bytes")),
+                ("max_diff_hard_limit_bytes", lambda: audit_limits.parse_positive_int(raw_audit.get("max_diff_hard_limit_bytes"), field_name="audit.max_diff_hard_limit_bytes")),
+                ("max_pr_lines", lambda: audit_limits.parse_positive_int(raw_audit.get("max_pr_lines"), field_name="audit.max_pr_lines")),
             ):
-                if not isinstance(token_name, str) or not token_name:
-                    issues.append(
-                        ConfigIssue(
-                            f"{path}.token_env[{index}]",
-                            "must be a non-empty string",
-                        )
-                    )
+                if key in raw_audit:
+                    try:
+                        check()
+                    except ValueError as exc:
+                        issues.append(ConfigIssue(f"audit.{key}", str(exc)))
+            try:
+                audit_limits.audit_limits_from_config(config)
+            except ValueError as exc:
+                issues.append(ConfigIssue("audit", str(exc)))
 
-        token_env_any = lane_map.get("token_env_any")
-        if token_env_any is not None:
-            for group_index, token_group in enumerate(
-                _as_sequence(token_env_any, f"{path}.token_env_any", issues)
-            ):
-                group_path = f"{path}.token_env_any[{group_index}]"
-                group_values = _as_sequence(token_group, group_path, issues)
-                if not group_values:
-                    issues.append(ConfigIssue(group_path, "must contain at least one token name"))
-                    continue
-                for token_index, token_name in enumerate(group_values):
-                    if not isinstance(token_name, str) or not token_name:
-                        issues.append(
-                            ConfigIssue(
-                                f"{group_path}[{token_index}]",
-                                "must be a non-empty string",
-                            )
-                        )
+    if (raw_pub := config.get("publication")) is not None:
+        if not isinstance(raw_pub, Mapping):
+            issues.append(ConfigIssue("publication", "must be a mapping"))
+        else:
+            issues.extend(ConfigIssue(f"publication.{k}", "must be include_structured_findings") for k in raw_pub if k not in ALLOWED_PUBLICATION_KEYS)
+            if "include_structured_findings" in raw_pub and not isinstance(raw_pub.get("include_structured_findings"), bool):
+                issues.append(ConfigIssue("publication.include_structured_findings", "must be true or false"))
 
-        review_hygiene = lane_map.get("review_hygiene")
-        if review_hygiene is not None:
-            hygiene_map = _as_mapping(review_hygiene, f"{path}.review_hygiene", issues)
-            if hygiene_map:
-                _require_workflow_path(
-                    hygiene_map.get("workflow"),
-                    f"{path}.review_hygiene.workflow",
-                    issues,
-                )
-                token = hygiene_map.get("token_env")
-                if token is not None:
-                    _require_string(token, f"{path}.review_hygiene.token_env", issues)
+    for section, fn in (("gate", gate_publisher_from_config), ("steward", steward_settings_from_config), ("branch_protection", branch_protection_from_config)):
+        if section in config:
+            try:
+                fn(config)
+            except ValueError as exc:
+                issues.append(ConfigIssue(section, str(exc)))
 
-    profiles = _as_mapping(config.get("profiles", {}), "profiles", issues)
-    for profile_id, profile in profiles.items():
-        path = f"profiles.{profile_id}"
-        if transports_valid:
+    if isinstance(lanes := config.get("lanes"), Mapping):
+        for lane_id, lane in lanes.items():
+            if isinstance(lane, Mapping):
+                try:
+                    lane_transport(lane_id, lane, config=config)
+                except ConfigError as exc:
+                    issues.append(ConfigIssue(f"lanes.{lane_id}", str(exc)))
+
+    if transports_valid and isinstance(profiles := config.get("profiles"), Mapping):
+        for profile_id in profiles:
             try:
                 configured_transports(config, profile=profile_id)
             except ConfigError as exc:
-                issues.append(ConfigIssue(path, str(exc)))
-        profile_map = _as_mapping(profile, path, issues)
-        _require_string(profile_map.get("description"), f"{path}.description", issues)
-        for index, lane_id in enumerate(
-            _as_sequence(profile_map.get("lanes"), f"{path}.lanes", issues)
-        ):
-            if not isinstance(lane_id, str) or not lane_id:
-                issues.append(
-                    ConfigIssue(f"{path}.lanes[{index}]", "must be a non-empty string")
-                )
-                continue
-            if lane_id not in lanes:
-                issues.append(ConfigIssue(f"{path}.lanes", f"unknown lane {lane_id!r}"))
+                issues.append(ConfigIssue(f"profiles.{profile_id}", str(exc)))
 
     return issues
-
-
-def _lane_flags(lane: Mapping[str, Any]) -> str:
-    flags = []
-    if lane.get("merge_authority"):
-        flags.append("merge-authority")
-    if lane.get("informational"):
-        flags.append("informational")
-    if lane.get("enabled_by_default") is False:
-        flags.append("opt-in")
-    trigger_policy = lane.get("trigger_policy")
-    if trigger_policy and trigger_policy != "label":
-        flags.append(f"trigger={trigger_policy}")
-    return ", ".join(flags) if flags else "standard"
-
-
-def _labels_for(lane: Mapping[str, Any]) -> Mapping[str, str]:
-    labels = lane.get("labels")
-    return labels if isinstance(labels, Mapping) else {}
-
-
-def render_dry_run(config: Mapping[str, Any]) -> RenderedPlan:
-    issues = validate_config(config)
-    if issues:
-        issue_text = "; ".join(f"{issue.path}: {issue.message}" for issue in issues)
-        raise ConfigError(f"invalid Code Mower config: {issue_text}")
-
-    from .provider_capabilities import normalize_config
-    config = normalize_config(config)
-    project = config["project"]
-    repositories = config["repositories"]
-    lanes: Mapping[str, Mapping[str, Any]] = config["lanes"]
-    profiles: Mapping[str, Mapping[str, Any]] = config.get("profiles", {})
-
-    labels: list[str] = []
-    workflows: list[dict[str, str]] = []
-    secrets: set[str] = set()
-    for lane_id, lane in lanes.items():
-        lane_labels = _labels_for(lane)
-        labels.extend(str(lane_labels[key]) for key in ("needs", "done", "blocked"))
-        secrets.update(required_secret_entries_for_lane(lane))
-        workflow_kind = GENERATED_WORKFLOW_BY_DRIVER.get(str(lane["driver"]), "custom")
-        workflows.append({"lane": str(lane_id), "kind": workflow_kind})
-
-    plan = {
-        "project": project["name"],
-        "state_dir": project["state_dir"],
-        "repositories": repositories,
-        "lanes": {
-            lane_id: {
-                "driver": lane["driver"],
-                "provider": lane["provider"],
-                "labels": _labels_for(lane),
-                "flags": _lane_flags(lane),
-                **{key: lane[key] for key in ("product", "transport", "capabilities") if key in lane},
-            }
-            for lane_id, lane in lanes.items()
-        },
-        "labels": sorted(set(labels)),
-        "required_secrets": sorted(secrets),
-        "workflows": workflows,
-        "profiles": {
-            profile_id: {
-                "description": profile.get("description", ""),
-                "lanes": profile.get("lanes", []),
-            }
-            for profile_id, profile in profiles.items()
-        },
-    }
-
-    lines = [
-        "Code Mower dry-run plan",
-        f"Project: {project['name']}",
-        f"State dir: {project['state_dir']}",
-        "",
-        "Repositories:",
-    ]
-    for repo in repositories:
-        lines.append(
-            f"- {repo['slug']} (default={repo['default_branch']}, local_path_env={repo.get('local_path_env', 'n/a')})"
-        )
-
-    lines.extend(["", "Lanes:"])
-    for lane_id, lane in lanes.items():
-        lane_labels = _labels_for(lane)
-        lines.append(
-            f"- {lane_id}: {lane['type']}/{lane['driver']} provider={lane['provider']} [{_lane_flags(lane)}]"
-        )
-        lines.append(
-            f"  labels: {lane_labels['needs']} -> {lane_labels['done']} / {lane_labels['blocked']}"
-        )
-        if lane.get("events"):
-            lines.append(f"  events: {', '.join(lane['events'])}")
-        if lane.get("adapter"):
-            lines.append(f"  adapter: {lane['adapter']}")
-
-    lines.extend(["", "Labels to ensure:"])
-    lines.extend(f"- {label}" for label in plan["labels"])
-
-    lines.extend(["", "Workflow/render targets:"])
-    for workflow in workflows:
-        lines.append(f"- {workflow['lane']}: {workflow['kind']}")
-
-    lines.extend(["", "Required secrets/PAT fallbacks:"])
-    if plan["required_secrets"]:
-        lines.extend(f"- {secret}" for secret in plan["required_secrets"])
-    else:
-        lines.append("- none beyond GITHUB_TOKEN")
-
-    if profiles:
-        lines.extend(["", "Setup profiles:"])
-        for profile_id, profile in profiles.items():
-            lane_list = ", ".join(profile.get("lanes", []))
-            lines.append(f"- {profile_id}: {lane_list}")
-            lines.append(f"  {profile.get('description', '')}")
-
-    return RenderedPlan(text="\n".join(lines) + "\n", data=plan)
 
 
 def _format_issues(issues: Iterable[ConfigIssue]) -> str:
@@ -1703,29 +701,34 @@ def _format_issues(issues: Iterable[ConfigIssue]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("config", nargs="?", default="code-mower.example.yml")
-    parser.add_argument("--json", action="store_true", help="emit dry-run plan as JSON")
+    parser.add_argument("config", nargs="?", default=POLICY_SPEC_REL_PATH)
+    parser.add_argument("--json", action="store_true", help="emit validated policy summary as JSON")
     parser.add_argument("--validate-only", action="store_true", help="only validate the config")
     args = parser.parse_args(argv)
 
     try:
-        config = load_config(Path(args.config))
-        issues = validate_config(config)
+        cfg, target, fmt = load_repo_config_with_source(Path.cwd(), config_path=Path(args.config))
+        issues = validate_config(cfg)
         if issues:
             print(_format_issues(issues), file=sys.stderr)
             return 1
         if args.validate_only:
             print("Code Mower config OK")
             return 0
-        plan = render_dry_run(config)
-    except ConfigError as exc:
+    except (ConfigError, OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
+    summary = {
+        "config": str(target),
+        "format": fmt,
+        "gate_publisher": gate_publisher_from_config(cfg),
+        "lanes": sorted(cfg["lanes"]) if isinstance(cfg.get("lanes"), Mapping) else [],
+    }
     if args.json:
-        print(json.dumps(plan.data, indent=2, sort_keys=True))
+        print(json.dumps(summary, indent=2, sort_keys=True))
     else:
-        print(plan.text, end="")
+        print(f"Code Mower config OK ({fmt}: {target})")
     return 0
 
 
