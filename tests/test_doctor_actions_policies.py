@@ -351,12 +351,7 @@ class ActionsPullRequestTargetPolicyTests(unittest.TestCase):
     def test_discover_workflows_in_source_repo_ignores_non_prt_workflow(self) -> None:
         discovered = discover_pull_request_target_workflows(ROOT)
         paths = [wf.path for wf in discovered]
-        self.assertEqual(
-            paths,
-            [
-                ".github/workflows/antigravity-shadow-audit.yml",
-            ],
-        )
+        self.assertEqual(paths, [])
         self.assertNotIn(".github/workflows/ci.yml", paths)
 
     def test_missing_policy_fails_with_actionable_remediation(self) -> None:

@@ -2,21 +2,15 @@ from __future__ import annotations
 
 import os
 import stat
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT / "tools") not in sys.path:
-    sys.path.insert(0, str(ROOT / "tools"))
-
-import antigravity_shadow_helper as shadow_helper  # noqa: E402
-from code_mower import claude_cli_environment  # noqa: E402
-from code_mower.claude_cli_environment import isolated_claude_cli_env  # noqa: E402
-from code_mower.provider_runners import process as runner_process  # noqa: E402
-from code_mower.provider_runners.process import MAX_EPHEMERAL_AUTH_FILE_BYTES, prepare_ephemeral_audit_home  # noqa: E402
+from code_mower import claude_cli_environment
+from code_mower.claude_cli_environment import isolated_claude_cli_env
+from code_mower.provider_runners import process as runner_process
+from code_mower.provider_runners.process import MAX_EPHEMERAL_AUTH_FILE_BYTES, prepare_ephemeral_audit_home
 
 _POLLUTED_FILES = {
     ".gemini/oauth_creds.json": '{"token":"fixture-oauth"}\n', ".gemini/google_accounts.json": '{"active":"user@example.test"}\n',
@@ -35,12 +29,16 @@ def _pollute_home(home: Path) -> None:
         path.write_text(content, encoding="utf-8")
 
 
+def _relative_files(home: Path) -> set[str]:
+    return {p.relative_to(home).as_posix() for p in home.rglob("*") if p.is_file()}
+
+
 class EphemeralRunnerHomeTests(unittest.TestCase):
     def test_copies_only_allowlisted_auth_files_readonly_and_excludes_pollution(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             src, base = Path(tmp) / "dirty-home", Path(tmp) / "ephemeral"
             _pollute_home(src)
-            self.assertFalse(shadow_helper.audit_ambient_home(src)["clean"])
+            self.assertEqual(_relative_files(src), set(_POLLUTED_FILES))
             env = prepare_ephemeral_audit_home(base, provider="antigravity", source_home=src)
             iso_home, iso_tmp = Path(env["HOME"]), Path(env["TMPDIR"])
             self.assertEqual((env["TEMP"], env["TMP"], env["XDG_CONFIG_HOME"], env["XDG_CACHE_HOME"], env["XDG_STATE_HOME"]), (str(iso_tmp), str(iso_tmp), str(iso_home / ".config"), str(iso_home / ".cache"), str(iso_home / ".local" / "state")))
@@ -54,7 +52,7 @@ class EphemeralRunnerHomeTests(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(copied.stat().st_mode), 0o400) if os.name != "nt" else self.assertEqual(copied.stat().st_mode & stat.S_IWRITE, 0)
             for excluded in set(_POLLUTED_FILES) - allowed:
                 self.assertFalse((iso_home / excluded).exists(), f"unexpectedly copied {excluded}")
-            self.assertTrue(shadow_helper.audit_ambient_home(iso_home)["clean"])
+            self.assertEqual(_relative_files(iso_home), allowed)
             runner_process.cleanup_ephemeral_audit_home(base)
             self.assertFalse(base.exists())
 
@@ -124,7 +122,8 @@ class EphemeralRunnerHomeTests(unittest.TestCase):
                 win_env = prepare_ephemeral_audit_home(root / "win-iso", provider="antigravity", source_home=src_win)
                 iso = Path(win_env["HOME"])
                 self.assertEqual((win_env["USERPROFILE"], win_env["APPDATA"], win_env["LOCALAPPDATA"]), (str(iso), str(iso / ".config"), str(iso / ".local" / "state")))
-                self.assertTrue((iso / ".gemini/oauth_creds.json").is_file() and shadow_helper.audit_ambient_home(iso)["clean"] and not (iso / ".gemini/plugins.json").exists())
+                self.assertEqual(_relative_files(iso), {".gemini/oauth_creds.json", ".gemini/google_accounts.json", ".gemini/antigravity/oauth_creds.json"})
+                self.assertFalse((iso / ".gemini/plugins.json").exists())
                 with self.assertRaises(ValueError):
                     prepare_ephemeral_audit_home(root / "win-iso", provider="antigravity", source_home=src_win)
                 if os.name != "nt":
