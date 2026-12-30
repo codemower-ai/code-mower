@@ -9,15 +9,12 @@ from unittest import mock
 from code_mower import doctor as code_mower_doctor
 from code_mower.doctor_checks import (
     build_doctor_run_plan,
-    check_adoption_posture_guidance,
-    check_adoption_setup,
     check_lane_runtime,
     config_with_repository_target,
     detect_repo_slug,
     default_check_group_ids,
     normalize_repo_slug,
     repo_slug_from_remote,
-    DoctorCheck,
     DoctorReport,
     run_doctor,
 )
@@ -147,151 +144,6 @@ class DoctorRegistryTests(unittest.TestCase):
             ],
         )
 
-    def test_adoption_warns_when_inferred_repo_disagrees_with_config(self) -> None:
-        checks = check_adoption_setup(
-            config={"repositories": [{"slug": "owner/configured"}]},
-            config_path=Path("/repo/code-mower.yml"),
-            adoption=True,
-            repo_slug="owner/from-remote",
-            repo_source="git_remote",
-            using_packaged_example=False,
-        )
-
-        mismatch = next(
-            check for check in checks if check.name == "doctor.adoption.repo_mismatch"
-        )
-        self.assertEqual(mismatch.status, "warn")
-        self.assertEqual(mismatch.detail["inferred_repository"], "owner/from-remote")
-        self.assertEqual(mismatch.detail["configured_repositories"], ["owner/configured"])
-
-    def test_adoption_trusted_authors_pass_when_github_variables_are_present(
-        self,
-    ) -> None:
-        checks = check_adoption_setup(
-            config={"repositories": [{"slug": "owner/repo"}]},
-            config_path=Path("/repo/code-mower.yml"),
-            adoption=True,
-            repo_slug="owner/repo",
-            repo_source="explicit",
-            using_packaged_example=False,
-            trusted_author_variables={
-                "CLAUDE_AUDIT_BOT_AUTHORS": "present",
-                "CODEX_BOT_AUTHORS": "present",
-            },
-        )
-
-        trusted_authors = next(
-            check for check in checks if check.name == "doctor.adoption.trusted_authors"
-        )
-        self.assertEqual(trusted_authors.status, "pass")
-        self.assertEqual(
-            trusted_authors.detail["variable_status"],
-            {
-                "CLAUDE_AUDIT_BOT_AUTHORS": "present",
-                "CODEX_BOT_AUTHORS": "present",
-            },
-        )
-
-    def test_adoption_trusted_authors_warn_when_github_variables_are_missing(
-        self,
-    ) -> None:
-        checks = check_adoption_setup(
-            config={"repositories": [{"slug": "owner/repo"}]},
-            config_path=Path("/repo/code-mower.yml"),
-            adoption=True,
-            repo_slug="owner/repo",
-            repo_source="explicit",
-            using_packaged_example=False,
-            trusted_author_variables={
-                "CLAUDE_AUDIT_BOT_AUTHORS": "present",
-                "CODEX_BOT_AUTHORS": "missing",
-            },
-        )
-
-        trusted_authors = next(
-            check for check in checks if check.name == "doctor.adoption.trusted_authors"
-        )
-        self.assertEqual(trusted_authors.status, "warn")
-        self.assertEqual(
-            trusted_authors.detail["variable_status"]["CODEX_BOT_AUTHORS"],
-            "missing",
-        )
-
-    def test_adoption_trusted_authors_warn_when_github_variables_not_confirmed(
-        self,
-    ) -> None:
-        checks = check_adoption_setup(
-            config={"repositories": [{"slug": "owner/repo"}]},
-            config_path=Path("/repo/code-mower.yml"),
-            adoption=True,
-            repo_slug="owner/repo",
-            repo_source="explicit",
-            using_packaged_example=False,
-            trusted_author_variables={
-                "CLAUDE_AUDIT_BOT_AUTHORS": "present",
-                "CODEX_BOT_AUTHORS": "not_confirmed",
-            },
-            trusted_author_variable_errors={
-                "CODEX_BOT_AUTHORS": {
-                    "returncode": 1,
-                    "output_redacted": True,
-                    "output_line_count": 1,
-                }
-            },
-        )
-
-        trusted_authors = next(
-            check for check in checks if check.name == "doctor.adoption.trusted_authors"
-        )
-        self.assertEqual(trusted_authors.status, "warn")
-        self.assertIn("not fully confirmed", trusted_authors.message)
-        self.assertEqual(
-            trusted_authors.detail["variable_status"]["CODEX_BOT_AUTHORS"],
-            "not_confirmed",
-        )
-        self.assertEqual(
-            trusted_authors.detail["variable_read_errors"]["CODEX_BOT_AUTHORS"][
-                "returncode"
-            ],
-            1,
-        )
-
-    def test_run_doctor_uses_github_trusted_author_variable_probe(self) -> None:
-        with (
-            mock.patch(
-                "code_mower.doctor_checks.runner.shutil.which",
-                return_value="/usr/bin/gh",
-            ),
-            mock.patch(
-                "code_mower.doctor_checks.runner.trusted_author_variable_probe",
-                return_value={
-                    "statuses": {
-                        "CLAUDE_AUDIT_BOT_AUTHORS": "present",
-                        "CODEX_BOT_AUTHORS": "present",
-                    },
-                    "read_errors": {},
-                },
-            ) as variable_probe,
-            mock.patch(
-                "code_mower.doctor_checks.runner.check_github_setup",
-                return_value=[],
-            ),
-        ):
-            report = run_doctor(
-                config_path=ROOT / "src/code_mower/templates/code-mower.example.yml",
-                provider_templates_path=ROOT / "src/code_mower/templates/providers.yml",
-                profile="recommended",
-                adoption=True,
-                github=True,
-                repo_slug="owner/repo",
-            )
-
-        variable_probe.assert_called_once()
-        trusted_authors = next(
-            check for check in report.checks if check.name == "doctor.adoption.trusted_authors"
-        )
-        self.assertEqual(trusted_authors.status, "pass")
-
     def test_runner_emits_sanitized_run_plan_check_even_when_inputs_fail(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             root_path = Path(root)
@@ -389,71 +241,6 @@ class DoctorRegistryTests(unittest.TestCase):
         self.assertEqual(token_check.status, "warn")
         self.assertEqual(local_cli.status, "warn")
         self.assertEqual(local_probe.status, "warn")
-
-    def test_default_adoption_posture_guides_observer_hosts_on_provider_gaps(self) -> None:
-        checks = check_adoption_posture_guidance(
-            (
-                DoctorCheck(
-                    name="runtime.local_cli",
-                    status="warn",
-                    lane="codex",
-                    message="codex missing",
-                ),
-                DoctorCheck(
-                    name="runtime.local_cli.probe",
-                    status="skip",
-                    lane="claude_audit",
-                    message="probe skipped",
-                ),
-            ),
-            adoption=True,
-            adoption_posture="reviewer-gate",
-        )
-
-        self.assertEqual(len(checks), 1)
-        hint = checks[0]
-        self.assertEqual(hint.name, "doctor.adoption.posture_hint")
-        self.assertEqual(hint.status, "warn")
-        self.assertEqual(hint.detail["adoption_posture"], "reviewer-gate")
-        self.assertEqual(hint.detail["local_provider_gap_lanes"], ["codex"])
-        self.assertIn("rerun_orchestrator_only_if_this_host_only_coordinates", hint.detail["next_steps"])
-        self.assertIn(
-            "code-mower doctor --adoption --hosted-builders --repo OWNER/REPO",
-            hint.detail["commands"],
-        )
-        self.assertEqual(
-            hint.detail["commands"][0],
-            "code-mower doctor --adoption --hosted-builders --repo OWNER/REPO",
-        )
-        self.assertIn("reviewer-gate posture", hint.message)
-        self.assertIn("code-mower doctor --adoption --orchestrator-only", hint.remediation)
-
-    def test_adoption_posture_guidance_skips_observer_postures_and_probe_skips(self) -> None:
-        checks = (
-            DoctorCheck(
-                name="runtime.local_cli.probe",
-                status="skip",
-                lane="codex",
-                message="probe skipped",
-            ),
-        )
-
-        self.assertEqual(
-            check_adoption_posture_guidance(
-                checks,
-                adoption=True,
-                adoption_posture="reviewer-gate",
-            ),
-            (),
-        )
-        self.assertEqual(
-            check_adoption_posture_guidance(
-                checks,
-                adoption=True,
-                adoption_posture="hosted-builders",
-            ),
-            (),
-        )
 
     def test_doctor_cli_aliases_set_adoption_posture(self) -> None:
         cases = (
@@ -638,127 +425,12 @@ class DoctorRegistryTests(unittest.TestCase):
             adoption=True,
         )
 
-        repo_check = next(check for check in report.checks if check.name == "doctor.repo")
-        self.assertEqual(repo_check.status, "pass")
-        self.assertEqual(repo_check.detail["repo"], "codemower-ai/example-adopter")
-
-        source_check = next(
-            check for check in report.checks if check.name == "doctor.adoption.config_source"
-        )
-        self.assertEqual(source_check.status, "warn")
-        self.assertEqual(source_check.detail["config_source"], "packaged_starter")
-        self.assertEqual(source_check.detail["configured_repositories"], ["owner/example"])
-        self.assertEqual(
-            source_check.detail["effective_repository"],
-            "codemower-ai/example-adopter",
-        )
-
         posture_check = next(
             check for check in report.checks if check.name == "config.repositories"
         )
         self.assertEqual(
             posture_check.detail["repositories"],
             ["codemower-ai/example-adopter"],
-        )
-
-    def test_adoption_config_source_distinguishes_cold_configless_repo(self) -> None:
-        with tempfile.TemporaryDirectory() as root:
-            checks = check_adoption_setup(
-                config={"repositories": [{"slug": "owner/example"}]},
-                config_path=ROOT / "src/code_mower/templates/code-mower.example.yml",
-                adoption=True,
-                repo_slug="owner/example",
-                repo_source="explicit",
-                using_packaged_example=True,
-                config_source="packaged_starter",
-                repo_root=Path(root),
-            )
-
-        source_check = next(
-            check for check in checks if check.name == "doctor.adoption.config_source"
-        )
-        self.assertEqual(source_check.detail["config_source_state"], "cold_configless")
-        self.assertFalse(source_check.detail["generated_setup_detected"])
-        self.assertEqual(source_check.detail["generated_setup_marker_types"], [])
-        self.assertIn("no repository code-mower.yml was found", source_check.message)
-        self.assertIn("run_init_easy_apply", source_check.detail["next_steps"])
-
-    def test_adoption_accepts_owner_login_repository_variable_without_exposing_value(self) -> None:
-        checks = check_adoption_setup(
-            config={
-                "repositories": [{"slug": "owner/example"}],
-                "owner_surface": {"owner_login": ""},
-            },
-            config_path=Path("/repo/code-mower.yml"),
-            adoption=True,
-            repo_slug="owner/example",
-            repo_source="explicit",
-            using_packaged_example=False,
-            trusted_author_variables={"CODE_MOWER_OWNER_LOGIN": "present"},
-        )
-
-        owner_check = next(
-            check for check in checks if check.name == "doctor.adoption.owner_login"
-        )
-        self.assertEqual(owner_check.status, "pass")
-        self.assertEqual(owner_check.detail["source"], "CODE_MOWER_OWNER_LOGIN")
-        self.assertTrue(owner_check.detail["value_hidden"])
-        self.assertNotIn("example-maintainer", str(owner_check.detail))
-
-    def test_adoption_config_source_detects_generated_setup_without_root_config(self) -> None:
-        with tempfile.TemporaryDirectory() as root:
-            root_path = Path(root)
-            workflow_dir = root_path / ".github" / "workflows"
-            workflow_dir.mkdir(parents=True)
-            (workflow_dir / "code-mower-gate.yml").write_text(
-                "name: Code Mower gate\n",
-                encoding="utf-8",
-            )
-            checks = check_adoption_setup(
-                config={"repositories": [{"slug": "owner/example"}]},
-                config_path=ROOT / "src/code_mower/templates/code-mower.example.yml",
-                adoption=True,
-                repo_slug="owner/example",
-                repo_source="explicit",
-                using_packaged_example=True,
-                config_source="packaged_starter",
-                repo_root=root_path,
-            )
-
-        source_check = next(
-            check for check in checks if check.name == "doctor.adoption.config_source"
-        )
-        self.assertEqual(
-            source_check.detail["config_source_state"],
-            "generated_without_root_config",
-        )
-        self.assertTrue(source_check.detail["generated_setup_detected"])
-        self.assertEqual(
-            source_check.detail["generated_setup_marker_types"],
-            ["installed_gate_workflow"],
-        )
-        self.assertIn("generated Code Mower setup exists", source_check.message)
-        self.assertEqual(
-            source_check.detail["next_steps"],
-            ["review_generated_setup", "install_root_config", "rerun_adoption_doctor"],
-        )
-
-    def test_packaged_example_config_source_is_explicit_without_adoption_mode(self) -> None:
-        report = run_doctor(
-            config_path=ROOT / "src/code_mower/templates/code-mower.example.yml",
-            provider_templates_path=ROOT / "src/code_mower/templates/providers.yml",
-            profile="recommended",
-        )
-
-        source_check = next(
-            check for check in report.checks if check.name == "doctor.adoption.config_source"
-        )
-        self.assertEqual(source_check.status, "warn")
-        self.assertEqual(source_check.detail["config_source"], "packaged_starter")
-        self.assertEqual(source_check.detail["configured_repositories"], ["owner/example"])
-
-        self.assertFalse(
-            any(check.name == "doctor.adoption.trusted_authors" for check in report.checks)
         )
 
     def test_adoption_infers_repo_from_origin_remote(self) -> None:
@@ -840,25 +512,39 @@ class DoctorRegistryTests(unittest.TestCase):
         self.assertEqual(hygiene_checks["claude_audit"].status, "pass")
         self.assertTrue(hygiene_checks["codex"].detail["workflow_exists"])
 
-    def test_runner_doctor_uses_canonical_package_template_source_root(self) -> None:
-        from code_mower.doctor_checks import runner as doctor_runner
-
-        with mock.patch.object(
-            doctor_runner,
-            "check_self_hosted_runner",
-            return_value=(),
-        ) as runner_checks:
-            doctor_runner.run_doctor(
-                config_path=ROOT / "src/code_mower/templates/code-mower.example.yml",
-                provider_templates_path=ROOT / "src/code_mower/templates/providers.yml",
-                profile="recommended",
-                runner=True,
-            )
-
-        self.assertEqual(
-            runner_checks.call_args.kwargs["provider_templates_root"],
-            ROOT / "src/code_mower",
+    def test_runner_stage_reports_legacy_removal_skip(self) -> None:
+        report = run_doctor(
+            config_path=ROOT / "src/code_mower/templates/code-mower.example.yml",
+            provider_templates_path=ROOT / "src/code_mower/templates/providers.yml",
+            profile="recommended",
+            runner=True,
         )
+        legacy_check = next(check for check in report.checks if check.name == "runner.legacy")
+        self.assertEqual(legacy_check.status, "skip")
+        self.assertIn("code-mower doctor --fleet", legacy_check.message)
+
+    def test_campaign_flag_fails_closed_with_explicit_retirement_check(self) -> None:
+        report = run_doctor(
+            config_path=ROOT / "src/code_mower/templates/code-mower.example.yml",
+            provider_templates_path=ROOT / "src/code_mower/templates/providers.yml",
+            profile="recommended",
+            adoption=True,
+            campaign=True,
+        )
+        retired = next(check for check in report.checks if check.name == "doctor.campaign.retired")
+        self.assertEqual(retired.status, "fail")
+        self.assertEqual(retired.detail, {"retired": True, "flag": "--campaign"})
+        self.assertIn("retired in v4.1", retired.message)
+        self.assertIn("--campaign", retired.remediation)
+
+        non_campaign = run_doctor(
+            config_path=ROOT / "src/code_mower/templates/code-mower.example.yml",
+            provider_templates_path=ROOT / "src/code_mower/templates/providers.yml",
+            profile="recommended",
+            adoption=True,
+            campaign=False,
+        )
+        self.assertFalse(any(check.name == "doctor.campaign.retired" for check in non_campaign.checks))
 
     def test_real_config_requires_configured_stale_workflow_file(self) -> None:
         with tempfile.TemporaryDirectory() as root:

@@ -56,9 +56,7 @@ _token_file_mentions_cloud_token = _doctor_checks.token_file_mentions_cloud_toke
 _apply_first_run_defaults = _doctor_checks.apply_first_run_defaults
 detect_repo_slug = _doctor_checks.detect_repo_slug
 normalize_repo_slug = _doctor_checks.normalize_repo_slug
-check_adoption_campaign_readiness = _doctor_checks.check_adoption_campaign_readiness
 check_local_pr_budget = _doctor_checks.check_local_pr_budget
-load_runner_environment = _doctor_checks.load_runner_environment
 
 
 def board_startup_grace() -> Any:
@@ -532,13 +530,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 1
     runner_environ = None
-    if args.runner_env_file is not None:
-        if not args.runner:
-            parser.error("--runner-env-file requires --runner")
-        try:
-            runner_environ = load_runner_environment(args.runner_env_file)
-        except (OSError, ValueError) as exc:
-            parser.error(f"invalid --runner-env-file: {exc}")
+    if args.runner_env_file is not None and not args.runner:
+        parser.error("--runner-env-file requires --runner")
 
     if args.supervised_pilot or args.manual_pilot or args.promoted_pilot:
         args.adoption = True

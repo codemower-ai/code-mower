@@ -254,52 +254,6 @@ PACKAGE_FILES = (
     ("src/code_mower/doctor_checks/cloud.py", "src/code_mower/doctor_checks/cloud.py", "core"),
     ("src/code_mower/doctor_checks/common.py", "src/code_mower/doctor_checks/common.py", "core"),
     ("src/code_mower/doctor_checks/container.py", "src/code_mower/doctor_checks/container.py", "core"),
-    ("src/code_mower/doctor_checks/github_actions.py", "src/code_mower/doctor_checks/github_actions.py", "core"),
-    (
-        "src/code_mower/doctor_checks/github_actions_permissions.py",
-        "src/code_mower/doctor_checks/github_actions_permissions.py",
-        "core",
-    ),
-    (
-        "src/code_mower/doctor_checks/github_actions_policies.py",
-        "src/code_mower/doctor_checks/github_actions_policies.py",
-        "core",
-    ),
-    (
-        "src/code_mower/doctor_checks/github_actions_cost.py",
-        "src/code_mower/doctor_checks/github_actions_cost.py",
-        "core",
-    ),
-    (
-        "src/code_mower/doctor_checks/github_actions_cost_summary.py",
-        "src/code_mower/doctor_checks/github_actions_cost_summary.py",
-        "core",
-    ),
-    (
-        "src/code_mower/doctor_checks/github_actions_failures.py",
-        "src/code_mower/doctor_checks/github_actions_failures.py",
-        "core",
-    ),
-    (
-        "src/code_mower/doctor_checks/github_actions_failure_annotations.py",
-        "src/code_mower/doctor_checks/github_actions_failure_annotations.py",
-        "core",
-    ),
-    (
-        "src/code_mower/doctor_checks/github_actions_failure_models.py",
-        "src/code_mower/doctor_checks/github_actions_failure_models.py",
-        "core",
-    ),
-    (
-        "src/code_mower/doctor_checks/github_actions_failure_scan.py",
-        "src/code_mower/doctor_checks/github_actions_failure_scan.py",
-        "core",
-    ),
-    (
-        "src/code_mower/doctor_checks/github_actions_failure_selection.py",
-        "src/code_mower/doctor_checks/github_actions_failure_selection.py",
-        "core",
-    ),
     ("src/code_mower/doctor_checks/github_api.py", "src/code_mower/doctor_checks/github_api.py", "core"),
     ("src/code_mower/doctor_checks/github_branch.py", "src/code_mower/doctor_checks/github_branch.py", "core"),
     ("src/code_mower/doctor_checks/github_config.py", "src/code_mower/doctor_checks/github_config.py", "core"),
@@ -434,11 +388,6 @@ PACKAGE_FILES = (
     (
         "src/code_mower/doctor_checks/supervised_pilot.py",
         "src/code_mower/doctor_checks/supervised_pilot.py",
-        "core",
-    ),
-    (
-        "src/code_mower/doctor_checks/self_hosted_runner.py",
-        "src/code_mower/doctor_checks/self_hosted_runner.py",
         "core",
     ),
     (

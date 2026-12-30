@@ -3,21 +3,12 @@
 from __future__ import annotations
 
 from pathlib import Path
-import shutil
 import subprocess
 from typing import Any, Mapping
 
 from code_mower import config as code_mower_config
 
-from .adoption import (
-    PUBLIC_IDENTITY_VARIABLES,
-    TRUSTED_AUDIT_AUTHOR_VARIABLES,
-    campaign_readiness_providers,
-    check_adoption_campaign_readiness,
-    check_adoption_posture_guidance,
-    check_adoption_setup,
-    config_with_repository_target,
-)
+from .adoption import config_with_repository_target
 from .audit_limits import check_effective_audit_limits
 from .cloud import check_cloud_token_surface
 from .common import ACTIONS_COST_SAMPLE_DEFAULT, load_inputs
@@ -29,8 +20,7 @@ from .devin import (
 from .github import check_github_setup
 from .jira import check_jira_tracker_readiness
 from .github_config import check_repository_posture
-from .github_trusted_authors import trusted_author_variable_probe
-from .models import STATUS_FAIL, STATUS_PASS, DoctorCheck, DoctorReport
+from .models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, DoctorCheck, DoctorReport
 from .providers import check_lane_runtime, effective_lane, provider_template_coverage, selected_lanes
 from .registry import DoctorCheckStage, build_doctor_run_plan
 from .runtime import (
@@ -40,16 +30,7 @@ from .runtime import (
     check_python_runtime,
     check_ripgrep,
 )
-from .self_hosted_runner import check_self_hosted_runner
 from .supervised_pilot import check_supervised_pilot
-
-
-def _provider_templates_source_root() -> Path:
-    source_root = Path(__file__).resolve().parents[3]
-    package_root = source_root / "src/code_mower"
-    if (package_root / "templates/workflows").is_dir():
-        return package_root
-    return Path(__file__).resolve().parents[1]
 
 
 def _global_runtime_checks(
@@ -217,51 +198,6 @@ def run_doctor(
     # guards without failing because product workflow files are not installed
     # yet, but it may still verify workflows already present in the checkout.
     repo_root = Path.cwd() if using_packaged_example else config_path.parent
-    trusted_author_variables = None
-    trusted_author_variable_errors = None
-    trusted_author_repo_slug = repo_slug
-    if not trusted_author_repo_slug and isinstance(config, Mapping):
-        for repository in config.get("repositories") or []:
-            if isinstance(repository, Mapping) and repository.get("slug"):
-                trusted_author_repo_slug = str(repository.get("slug") or "")
-                break
-    if github and trusted_author_repo_slug:
-        gh_path = shutil.which("gh")
-        if gh_path:
-            trusted_author_probe = trusted_author_variable_probe(
-                gh_path=gh_path,
-                slug=trusted_author_repo_slug,
-                variables=(
-                    *TRUSTED_AUDIT_AUTHOR_VARIABLES,
-                    *PUBLIC_IDENTITY_VARIABLES,
-                ),
-                http_timeout=http_timeout,
-            )
-            statuses = trusted_author_probe.get("statuses")
-            if isinstance(statuses, Mapping):
-                trusted_author_variables = {
-                    str(name): str(status)
-                    for name, status in statuses.items()
-                }
-            errors = trusted_author_probe.get("read_errors")
-            if isinstance(errors, Mapping):
-                trusted_author_variable_errors = dict(errors)
-    checks.extend(
-        check_adoption_setup(
-            config=config,
-            config_path=config_path,
-            adoption=adoption,
-            repo_slug=repo_slug,
-            repo_source=repo_source,
-            config_source=config_source,
-            using_packaged_example=using_packaged_example,
-            repo_root=Path.cwd() if using_packaged_example else config_path.parent,
-            trusted_author_variables=trusted_author_variables,
-            trusted_author_variable_errors=trusted_author_variable_errors,
-            observer_plan=packaged_observer_plan,
-            checkout_present=checkout_present,
-        )
-    )
     if config is not None and repo_slug:
         config = config_with_repository_target(config, repo_slug)
     checks.append(
@@ -390,40 +326,20 @@ def run_doctor(
                 adoption_posture=adoption_posture,
             )
         )
-    checks.extend(
-        check_adoption_posture_guidance(
-            checks,
-            adoption=adoption,
-            adoption_posture=adoption_posture,
-        )
-    )
-
-    if adoption and (not packaged_observer_plan or campaign):
-        from code_mower import release_campaigns
-
-        campaign_providers = campaign_readiness_providers(
-            effective_lanes,
-            campaign_requested=campaign,
-            devin_requested=devin,
-        )
-
-        checks.extend(
-            check_adoption_campaign_readiness(
-                config=config,
-                repo_root=repo_root,
-                repo_slug=trusted_author_repo_slug,
-                adoption_posture=adoption_posture,
-                provider_credential_file=provider_credential_file,
-                provider_profile=provider_profile,
-                provider_config_dir=provider_config_dir,
-                # Report the same credential verdict the campaign command
-                # reaches: a GitHub-comment hosted lane dispatches through `gh`,
-                # so an authenticated CLI is credentials even with no token
-                # variable exported. Doctor and dispatch must not disagree.
-                gh_auth_probe=release_campaigns.run_gh_auth_probe,
-                campaign_requested=campaign,
-                providers=campaign_providers,
-                board_startup_grace=board_startup_grace,
+    if campaign:
+        checks.append(
+            DoctorCheck(
+                name="doctor.campaign.retired",
+                status=STATUS_FAIL,
+                message=(
+                    "legacy v1 campaign readiness doctor checks were retired in v4.1"
+                ),
+                detail={"retired": True, "flag": "--campaign"},
+                remediation=(
+                    "Remove `--campaign` (legacy v1 campaign readiness doctor checks "
+                    "were retired in v4.1). Use `code-mower release campaign` directly "
+                    "or migrate to `.code-mower/policy.yml` and run `code-mower doctor`."
+                ),
             )
         )
 
@@ -526,17 +442,14 @@ def run_doctor(
         checks.append(check_cloud_token_surface())
 
     if "runner" in enabled_stages:
-        checks.extend(
-            check_self_hosted_runner(
-                config=config,
-                profile=profile,
-                config_path=config_path,
-                lanes=effective_lanes,
-                repo_root=repo_root or config_path.parent,
-                provider_templates_root=_provider_templates_source_root(),
-                http_timeout=http_timeout,
-                actionlint_bin=actionlint_bin,
-                environ=runner_environ,
+        checks.append(
+            DoctorCheck(
+                name="runner.legacy",
+                status=STATUS_SKIP,
+                message=(
+                    "legacy self-hosted GitHub Actions runner checks were removed; "
+                    "use `code-mower worker status` or `code-mower doctor --fleet`"
+                ),
             )
         )
 

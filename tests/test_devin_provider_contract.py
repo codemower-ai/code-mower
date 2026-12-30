@@ -16,7 +16,7 @@ from unittest import mock
 
 from code_mower import package as code_mower_package
 from code_mower import code_mower_telemetry
-from code_mower.doctor_checks import check_lane_runtime, check_adoption_campaign_readiness
+from code_mower.doctor_checks import check_lane_runtime
 from code_mower.doctor_checks.campaign_auth import (
     campaign_auth_location_label,
     check_campaign_auth_readiness,
@@ -640,38 +640,3 @@ class TestDevinProvenance(_DevinTempDirTestCase):
         self.assertTrue(detail["model_known"])
         self.assertNotIn("path", detail)
         self.assertEqual(detail["path_basename"], "devin")
-
-class TestDevinHostedDoctor(unittest.TestCase):
-    def test_devin_cloud_alias_runs_hosted_devin_readiness(self) -> None:
-        checks = check_adoption_campaign_readiness(
-            config={},
-            repo_root=Path.cwd(),
-            repo_slug="owner/repo",
-            providers=["devin_cloud"],
-            env={
-                "DEVIN_API_KEY": "present",
-                "DEVIN_ORG_ID": "org-test",
-            },
-        )
-        readiness = next(c for c in checks if c.name == "doctor.campaign.readiness")
-        self.assertEqual(readiness.status, "warn")
-        self.assertEqual(readiness.detail["provider_readiness"]["devin"]["auth"], "unverified_transport")
-
-    def test_adoption_campaign_readiness_hosted_devin_distinguishes_transport(self) -> None:
-        checks = check_adoption_campaign_readiness(
-            config={},
-            repo_root=Path.cwd(),
-            repo_slug="owner/repo",
-            providers=["devin"],
-            env={
-                "DEVIN_API_KEY": "present",
-                "DEVIN_ORG_ID": "org-test",
-            },
-        )
-        readiness = next(c for c in checks if c.name == "doctor.campaign.readiness")
-        self.assertEqual(readiness.status, "warn")
-        self.assertEqual(readiness.detail["provider_readiness"]["devin"]["auth"], "unverified_transport")
-
-        transport = next(c for c in checks if c.name == "doctor.campaign.transport")
-        self.assertEqual(transport.status, "warn")
-        self.assertIn("transport", transport.message)

@@ -1684,56 +1684,6 @@
     },
     {
       "kind": "core",
-      "source": "src/code_mower/doctor_checks/github_actions.py",
-      "target": "src/code_mower/doctor_checks/github_actions.py"
-    },
-    {
-      "kind": "core",
-      "source": "src/code_mower/doctor_checks/github_actions_cost.py",
-      "target": "src/code_mower/doctor_checks/github_actions_cost.py"
-    },
-    {
-      "kind": "core",
-      "source": "src/code_mower/doctor_checks/github_actions_cost_summary.py",
-      "target": "src/code_mower/doctor_checks/github_actions_cost_summary.py"
-    },
-    {
-      "kind": "core",
-      "source": "src/code_mower/doctor_checks/github_actions_failure_annotations.py",
-      "target": "src/code_mower/doctor_checks/github_actions_failure_annotations.py"
-    },
-    {
-      "kind": "core",
-      "source": "src/code_mower/doctor_checks/github_actions_failure_models.py",
-      "target": "src/code_mower/doctor_checks/github_actions_failure_models.py"
-    },
-    {
-      "kind": "core",
-      "source": "src/code_mower/doctor_checks/github_actions_failure_scan.py",
-      "target": "src/code_mower/doctor_checks/github_actions_failure_scan.py"
-    },
-    {
-      "kind": "core",
-      "source": "src/code_mower/doctor_checks/github_actions_failure_selection.py",
-      "target": "src/code_mower/doctor_checks/github_actions_failure_selection.py"
-    },
-    {
-      "kind": "core",
-      "source": "src/code_mower/doctor_checks/github_actions_failures.py",
-      "target": "src/code_mower/doctor_checks/github_actions_failures.py"
-    },
-    {
-      "kind": "core",
-      "source": "src/code_mower/doctor_checks/github_actions_permissions.py",
-      "target": "src/code_mower/doctor_checks/github_actions_permissions.py"
-    },
-    {
-      "kind": "core",
-      "source": "src/code_mower/doctor_checks/github_actions_policies.py",
-      "target": "src/code_mower/doctor_checks/github_actions_policies.py"
-    },
-    {
-      "kind": "core",
       "source": "src/code_mower/doctor_checks/github_api.py",
       "target": "src/code_mower/doctor_checks/github_api.py"
     },
@@ -1911,11 +1861,6 @@
       "kind": "core",
       "source": "src/code_mower/doctor_checks/runtime_github_auth.py",
       "target": "src/code_mower/doctor_checks/runtime_github_auth.py"
-    },
-    {
-      "kind": "core",
-      "source": "src/code_mower/doctor_checks/self_hosted_runner.py",
-      "target": "src/code_mower/doctor_checks/self_hosted_runner.py"
     },
     {
       "kind": "core",

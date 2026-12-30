@@ -123,20 +123,19 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(gh_mod.shutil, "which", return_value="/usr/bin/gh"))
             bp_mock, hat_mock = stack.enter_context(mock.patch.object(gh_mod, "check_branch_protection", return_value=ok_chk)), stack.enter_context(mock.patch.object(gh_mod, "check_human_automation_token", return_value=ok_chk))
             am_mock, tok_mock = stack.enter_context(mock.patch.object(gh_mod, "check_repo_auto_merge", return_value=ok_chk)), stack.enter_context(mock.patch.object(gh_mod, "check_gate_automerge_token", return_value=ok_chk))
-            cost_mock = stack.enter_context(mock.patch.object(gh_mod, "_check_actions_cost_sample", return_value=ok_chk))
-            for fn in ("check_gate_dual_writer", "check_commit_statuses_read", "check_actions_permissions", "check_pull_request_target_policy", "_check_recent_actions_billing_blocks", "check_recent_pr_diff_median", "check_trusted_bot_authors_human_owner"):
+            for fn in ("check_gate_dual_writer", "check_commit_statuses_read", "check_recent_pr_diff_median", "check_trusted_bot_authors_human_owner"):
                 stack.enter_context(mock.patch.object(gh_mod, fn, return_value=ok_chk))
             adopt_argv = ["--adoption", "--hosted-builders", "--repo", "acme/demo", "--json"]
-            for api_ret, exp in (((None, {"http_status": 404}), (True, False, STATUS_SKIP, STATUS_SKIP, "cloud_app")), ((None, {"http_status": 500}), (False, True, STATUS_WARN, STATUS_WARN, None))):
+            for api_ret, exp in (((None, {"http_status": 404}), (True, False, STATUS_SKIP, STATUS_SKIP)), ((None, {"http_status": 500}), (False, True, STATUS_WARN, STATUS_WARN))):
                 with mock.patch.object(gh_mod, "_github_api_json", return_value=api_ret), redirect_stdout(io.StringIO()) as gh_out:
                     self.assertEqual(doctor.main(adopt_argv), 0)
                 by = {c["name"]: c["status"] for c in json.loads(gh_out.getvalue())["checks"]}
-                self.assertEqual((bp_mock.call_args.kwargs["github_app_configured"], "builder_identity" in hat_mock.call_args.kwargs["config"], by["github.repo.auto_merge"], by["github.gate_automerge_token"], cost_mock.call_args.kwargs["gate_publisher"]), exp)
+                self.assertEqual((bp_mock.call_args.kwargs["github_app_configured"], "builder_identity" in hat_mock.call_args.kwargs["config"], by["github.repo.auto_merge"], by["github.gate_automerge_token"]), exp)
             am_mock.reset_mock(); tok_mock.reset_mock()  # noqa: E702
             with redirect_stdout(io.StringIO()) as cross_out:
                 self.assertEqual(doctor.main(["--adoption", "--hosted-builders", "--repo", "other/repo", "--json"]), 0)
             cross_by = {c["name"]: c["status"] for c in json.loads(cross_out.getvalue())["checks"]}
-            self.assertEqual((bp_mock.call_args.kwargs["gate_publisher"], cost_mock.call_args.kwargs["gate_publisher"], cross_by["github.repo.auto_merge"], cross_by["github.gate_automerge_token"], am_mock.call_count, tok_mock.call_count), ("__unresolved__", None, STATUS_WARN, STATUS_WARN, 0, 0))
+            self.assertEqual((bp_mock.call_args.kwargs["gate_publisher"], cross_by["github.repo.auto_merge"], cross_by["github.gate_automerge_token"], am_mock.call_count, tok_mock.call_count), ("__unresolved__", STATUS_WARN, STATUS_WARN, 0, 0))
             with mock.patch.object(gh_mod, "_reusable_caller_gate_publishers", return_value=(frozenset({"actions"}), False, False)), redirect_stdout(io.StringIO()):
                 self.assertEqual(doctor.main(adopt_argv), 0)
             self.assertEqual((bp_mock.call_args.kwargs["github_app_configured"], "builder_identity" in hat_mock.call_args.kwargs["config"], am_mock.call_count, tok_mock.call_count), (False, True, 1, 1))
@@ -152,7 +151,7 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()) as bad_wf_out:
                 self.assertEqual(doctor.main(adopt_argv), 0)
             bad_by = {c["name"]: c["status"] for c in json.loads(bad_wf_out.getvalue())["checks"]}
-            self.assertEqual((bp_mock.call_args.kwargs["gate_publisher"], cost_mock.call_args.kwargs["gate_publisher"], bad_by["github.repo.auto_merge"], bad_by["github.gate_automerge_token"]), ("__unresolved__", None, STATUS_WARN, STATUS_WARN))
+            self.assertEqual((bp_mock.call_args.kwargs["gate_publisher"], bad_by["github.repo.auto_merge"], bad_by["github.gate_automerge_token"]), ("__unresolved__", STATUS_WARN, STATUS_WARN))
             bad_wf.unlink()
             wf_dir.rmdir()
 
@@ -189,7 +188,7 @@ class DoctorPolicyV2AdoptionAndBranchProtectionTests(unittest.TestCase):
                 self.assertEqual(controller.main(ctrl_args, gh_json_runner=lambda _a: [], command_runner=quiet), 1)  # type: ignore[arg-type]
             self.assertIn("error:", loop_err.getvalue())
         src_root = Path(__file__).resolve().parents[1] / "src/code_mower"
-        self.assertTrue(all("init --easy" not in (src_root / rel).read_text(encoding="utf-8") for rel in ("controller.py", "doctor.py", "migration.py", "next_steps.py", "doctor_checks/adoption.py", "doctor_checks/common.py", "doctor_checks/policy_v2.py", "doctor_checks/provider_review_hygiene.py", "doctor_checks/runner.py", "doctor_checks/self_hosted_runner.py")))
+        self.assertTrue(all("init --easy" not in (src_root / rel).read_text(encoding="utf-8") for rel in ("controller.py", "doctor.py", "migration.py", "next_steps.py", "doctor_checks/adoption.py", "doctor_checks/common.py", "doctor_checks/policy_v2.py", "doctor_checks/provider_review_hygiene.py", "doctor_checks/runner.py")))
         for rel in ("next_steps.py", "migration.py"):
             text = (src_root / rel).read_text(encoding="utf-8")
             for removed in ("init --easy", "init --profile", "init <config>", "--set-transport", "doctor --easy"):

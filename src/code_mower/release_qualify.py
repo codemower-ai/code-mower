@@ -1129,12 +1129,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         default="",
         help="Exact package-index spec (e.g., code-mower==1.0.0)",
     )
+    if __package__:
+        from . import release_campaigns as _release_campaigns
+    else:
+        import release_campaigns as _release_campaigns  # type: ignore
+
     campaign.add_argument(
         "--providers",
         default="",
         help=(
             "Comma-separated provider list (default: "
-            + ",".join(doctor_checks.DEFAULT_CAMPAIGN_PROVIDERS)
+            + ",".join(_release_campaigns.DEFAULT_CAMPAIGN_PROVIDERS)
             + ")"
         ),
     )

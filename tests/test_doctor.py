@@ -56,7 +56,7 @@ class DoctorBranchProtectionOnboardingTests(unittest.TestCase):
             checks = {c["name"]: c for c in json.loads(out.getvalue())["checks"]}
             self.assertEqual(checks["config.validate"]["status"], "pass")
             if not policy:
-                self.assertEqual(checks["doctor.repo"]["detail"], {"repo": "owner/repo", "source": "git_remote"})
+                self.assertEqual(checks["config.repositories"]["detail"]["repositories"], ["owner/repo"])
             detail = checks["github.branch_protection"]["detail"]
             self.assertEqual((detail["repo"], detail["discovery_source"]), ("owner/repo", "zero_ci_workflows"))
             self.assertEqual(detail["planned_put"]["required_status_checks"]["strict"], bool(policy))
@@ -385,7 +385,7 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         dummy = doctor.DoctorCheck(name="github.dummy", status="pass", message="ok")
         with (
             mock.patch("code_mower.doctor_checks.github.shutil.which", return_value="/usr/bin/gh"),
-            mock.patch.multiple("code_mower.doctor_checks.github", check_repo_metadata=mock.Mock(return_value=(dummy, metadata)), check_actions_permissions=mock.Mock(return_value=dummy), check_pull_request_target_policy=mock.Mock(return_value=dummy), _check_recent_actions_billing_blocks=mock.Mock(return_value=dummy), _check_actions_cost_sample=mock.Mock(return_value=dummy), check_recent_pr_diff_median=mock.Mock(return_value=dummy), check_gate_automerge_token=mock.Mock(return_value=dummy), check_gate_dual_writer=mock.Mock(return_value=doctor.DoctorCheck(name="github.gate.single_writer", status="pass", message="ok")), probe_github_app_secrets=mock.Mock(return_value={"app_id_present": True, "private_key_present": True, "configured": True})),
+            mock.patch.multiple("code_mower.doctor_checks.github", check_repo_metadata=mock.Mock(return_value=(dummy, metadata)), check_recent_pr_diff_median=mock.Mock(return_value=dummy), check_gate_automerge_token=mock.Mock(return_value=dummy), check_gate_dual_writer=mock.Mock(return_value=doctor.DoctorCheck(name="github.gate.single_writer", status="pass", message="ok")), probe_github_app_secrets=mock.Mock(return_value={"app_id_present": True, "private_key_present": True, "configured": True})),
             mock.patch("code_mower.doctor_checks.github_repo._github_api_json", return_value=(None, {"http_status": 403, "http_403_reason": "token_scope"})),
             mock.patch("code_mower.doctor_checks.github_branch._github_api_json", return_value=({"required_status_checks": {"checks": [{"context": "code-mower/gate", "app_id": 15368}]}}, {})),
             mock.patch("code_mower.doctor_checks.github_human_token._github_api_json", return_value=(None, {"returncode": 1})),
@@ -400,7 +400,7 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         # Explicit gate_app_id elevates app_id=15368 to hard FAIL; invalid gate_app_id or missing metadata aborts repair.
         with (
             mock.patch("code_mower.doctor_checks.github.shutil.which", return_value="/usr/bin/gh"),
-            mock.patch.multiple("code_mower.doctor_checks.github", check_repo_metadata=mock.Mock(return_value=(dummy, metadata)), check_commit_statuses_read=mock.Mock(return_value=dummy), check_gate_dual_writer=mock.Mock(return_value=dummy), check_actions_permissions=mock.Mock(return_value=dummy), check_pull_request_target_policy=mock.Mock(return_value=dummy), _check_recent_actions_billing_blocks=mock.Mock(return_value=dummy), _check_actions_cost_sample=mock.Mock(return_value=dummy), check_recent_pr_diff_median=mock.Mock(return_value=dummy), check_trusted_bot_authors_human_owner=mock.Mock(return_value=dummy), check_human_automation_token=mock.Mock(return_value=dummy), probe_github_app_secrets=mock.Mock(return_value={})),
+            mock.patch.multiple("code_mower.doctor_checks.github", check_repo_metadata=mock.Mock(return_value=(dummy, metadata)), check_commit_statuses_read=mock.Mock(return_value=dummy), check_gate_dual_writer=mock.Mock(return_value=dummy), check_recent_pr_diff_median=mock.Mock(return_value=dummy), check_trusted_bot_authors_human_owner=mock.Mock(return_value=dummy), check_human_automation_token=mock.Mock(return_value=dummy), probe_github_app_secrets=mock.Mock(return_value={})),
             mock.patch("code_mower.doctor_checks.github_branch._github_api_json", return_value=({"required_status_checks": {"checks": [{"context": "code-mower/gate", "app_id": 15368}]}}, {})),
         ):
             explicit_fail = {c.name: c for c in check_github_setup(config={"repositories": [{"slug": "alice/repo", "default_branch": "main"}], "owner_surface": {"gate_app_id": 6160505}}, lanes=[], http_timeout=1, adoption=True)}
@@ -409,7 +409,7 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         self.enterContext(mock.patch("code_mower.doctor_checks.github_branch._github_api_list", return_value=([], {})))
         with (
             mock.patch("code_mower.doctor_checks.github.shutil.which", return_value="/usr/bin/gh"),
-            mock.patch.multiple("code_mower.doctor_checks.github", check_repo_metadata=mock.Mock(return_value=(dummy, metadata)), check_commit_statuses_read=mock.Mock(return_value=dummy), check_gate_dual_writer=mock.Mock(return_value=dummy), check_actions_permissions=mock.Mock(return_value=dummy), check_pull_request_target_policy=mock.Mock(return_value=dummy), _check_recent_actions_billing_blocks=mock.Mock(return_value=dummy), _check_actions_cost_sample=mock.Mock(return_value=dummy), check_recent_pr_diff_median=mock.Mock(return_value=dummy), check_trusted_bot_authors_human_owner=mock.Mock(return_value=dummy), check_human_automation_token=mock.Mock(return_value=dummy), probe_github_app_secrets=mock.Mock(return_value={})),
+            mock.patch.multiple("code_mower.doctor_checks.github", check_repo_metadata=mock.Mock(return_value=(dummy, metadata)), check_commit_statuses_read=mock.Mock(return_value=dummy), check_gate_dual_writer=mock.Mock(return_value=dummy), check_recent_pr_diff_median=mock.Mock(return_value=dummy), check_trusted_bot_authors_human_owner=mock.Mock(return_value=dummy), check_human_automation_token=mock.Mock(return_value=dummy), probe_github_app_secrets=mock.Mock(return_value={})),
             mock.patch("code_mower.doctor_checks.github_branch._github_api_json", return_value=({"required_status_checks": {"strict": True, "checks": [{"context": "code-mower/gate", "app_id": 15368}]}}, {})),
         ):
             no_app_dry = {c.name: c for c in check_github_setup(config={"repositories": [{"slug": "alice/repo", "default_branch": "main"}]}, lanes=[], http_timeout=1, adoption=True, fix_branch_protection=True, fix_branch_protection_dry_run=True)}
@@ -419,7 +419,7 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         for bad_id in ("not-an-id", 15368, 0, True):
             with (
                 mock.patch("code_mower.doctor_checks.github.shutil.which", return_value="/usr/bin/gh"),
-                mock.patch.multiple("code_mower.doctor_checks.github", check_repo_metadata=mock.Mock(return_value=(dummy, metadata)), check_commit_statuses_read=mock.Mock(return_value=dummy), check_gate_dual_writer=mock.Mock(return_value=dummy), check_actions_permissions=mock.Mock(return_value=dummy), check_pull_request_target_policy=mock.Mock(return_value=dummy), _check_recent_actions_billing_blocks=mock.Mock(return_value=dummy), _check_actions_cost_sample=mock.Mock(return_value=dummy), check_recent_pr_diff_median=mock.Mock(return_value=dummy), check_trusted_bot_authors_human_owner=mock.Mock(return_value=dummy), check_human_automation_token=mock.Mock(return_value=dummy), probe_github_app_secrets=mock.Mock(return_value={})),
+                mock.patch.multiple("code_mower.doctor_checks.github", check_repo_metadata=mock.Mock(return_value=(dummy, metadata)), check_commit_statuses_read=mock.Mock(return_value=dummy), check_gate_dual_writer=mock.Mock(return_value=dummy), check_recent_pr_diff_median=mock.Mock(return_value=dummy), check_trusted_bot_authors_human_owner=mock.Mock(return_value=dummy), check_human_automation_token=mock.Mock(return_value=dummy), probe_github_app_secrets=mock.Mock(return_value={})),
                 mock.patch("code_mower.doctor_checks.github.check_branch_protection") as aborted_bp,
             ):
                 bad = {c.name: c for c in check_github_setup(config={"repositories": [{"slug": "alice/repo", "default_branch": "main"}], "owner_surface": {"gate_app_id": bad_id}}, lanes=[], http_timeout=1, fix_branch_protection=True)}
@@ -452,8 +452,6 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         for extra_kwargs in ({"fix_branch_protection": True}, {"gate_app_id": 6160505}):
             with (
                 mock.patch("code_mower.doctor_checks.runner.load_inputs", return_value=(minimal_cfg, minimal_tpl, [])),
-                mock.patch("code_mower.doctor_checks.runner.shutil.which", return_value=None),
-                mock.patch("code_mower.doctor_checks.runner.check_adoption_setup", return_value=[]),
                 mock.patch("code_mower.doctor_checks.runner.selected_lanes", return_value=["codex"]),
                 mock.patch("code_mower.doctor_checks.runner._global_runtime_checks", return_value=[]),
                 mock.patch("code_mower.doctor_checks.runner.check_lane_runtime", return_value=[]),
@@ -467,8 +465,6 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         invalid_check = doctor.DoctorCheck(name="config.validate", status="fail", message="invalid config")
         with (
             mock.patch("code_mower.doctor_checks.runner.load_inputs", return_value=(minimal_cfg, minimal_tpl, [invalid_check])),
-            mock.patch("code_mower.doctor_checks.runner.shutil.which", return_value=None),
-            mock.patch("code_mower.doctor_checks.runner.check_adoption_setup", return_value=[]),
             mock.patch("code_mower.doctor_checks.runner.selected_lanes", return_value=["codex"]),
             mock.patch("code_mower.doctor_checks.runner._global_runtime_checks", return_value=[]),
             mock.patch("code_mower.doctor_checks.runner.check_lane_runtime", return_value=[]),
@@ -485,8 +481,6 @@ class DoctorGitHubAppAndAuthorChecksTests(unittest.TestCase):
         starter_cfg = {"repositories": [{"slug": "owner/example", "default_branch": "main"}], "lanes": minimal_cfg["lanes"]}
         with (
             mock.patch("code_mower.doctor_checks.runner.load_inputs", return_value=(starter_cfg, minimal_tpl, [])),
-            mock.patch("code_mower.doctor_checks.runner.shutil.which", return_value=None),
-            mock.patch("code_mower.doctor_checks.runner.check_adoption_setup", return_value=[]),
             mock.patch("code_mower.doctor_checks.runner.selected_lanes", return_value=["codex"]),
             mock.patch("code_mower.doctor_checks.runner._global_runtime_checks", return_value=[]),
             mock.patch("code_mower.doctor_checks.runner.check_lane_runtime", return_value=[]),

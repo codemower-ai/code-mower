@@ -68,13 +68,18 @@ class ReleaseHygieneTests(_ReleaseHygieneBase):
                     repo_slug="codemower-ai/code-mower",
                     adoption=True,
                 )
-            source_check = next(
+            validate_check = next(
                 check
                 for check in report.checks
-                if check.name == "doctor.adoption.config_source"
+                if check.name == "config.validate"
             )
-            self.assertEqual(source_check.status, "pass")
-            self.assertEqual(source_check.detail["config_source"], "repository_config")
+            self.assertEqual(validate_check.status, "pass")
+            repos_check = next(
+                check
+                for check in report.checks
+                if check.name == "config.repositories"
+            )
+            self.assertEqual(repos_check.detail["repositories"], ["codemower-ai/code-mower"])
 
     def test_release_workflow_verifies_downloaded_distributions_before_publish(self) -> None:
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")

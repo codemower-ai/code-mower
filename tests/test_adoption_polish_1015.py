@@ -20,7 +20,6 @@ from unittest import mock
 
 from code_mower import lane_status, migration
 from code_mower.doctor_checks import STATUS_PASS, STATUS_WARN
-from code_mower.doctor_checks.adoption import check_adoption_campaign_readiness
 from code_mower.doctor_checks.supervised_pilot import (
     check_supervised_pilot_board_visibility,
 )
@@ -597,75 +596,6 @@ class SupervisedPilotBoardVisibilityTests(unittest.TestCase):
         )
 
 
-class AdoptionStartupSequenceRegressionTests(unittest.TestCase):
-    """The reported sequence: `board serve`, then doctor, then `board list`.
-
-    The first listener inventory is taken while the Board is still binding its
-    port. Before #1015 that snapshot reported "Code Mower Board is not running
-    locally" moments before `board list` listed it.
-    """
-
-    def _runner(self, visible_from_attempt: int) -> Any:
-        state = {"inventories": 0}
-
-        def fake_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
-            if cmd[0] == "lsof" and "-iTCP" in cmd:
-                state["inventories"] += 1
-                if state["inventories"] >= visible_from_attempt:
-                    return subprocess.CompletedProcess(
-                        args=cmd, returncode=0, stdout="p1234\nn*:8000\n", stderr=""
-                    )
-                # Answered, and nothing is listening yet.
-                return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="")
-            if cmd[0] == "lsof":
-                return subprocess.CompletedProcess(
-                    args=cmd, returncode=0, stdout="p1234\nn/private/checkout\n", stderr=""
-                )
-            if cmd[0] == "ps":
-                return subprocess.CompletedProcess(
-                    args=cmd, returncode=0, stdout="python -m code_mower.board", stderr=""
-                )
-            return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="")
-
-        return fake_runner
-
-    def _board_check(self, runner: Any, grace: lane_status.StartupGrace) -> Any:
-        with tempfile.TemporaryDirectory() as tmp:
-            checks = check_adoption_campaign_readiness(
-                config={},
-                repo_root=Path(tmp),
-                command_runner=runner,
-                providers=[],
-                board_startup_grace=grace,
-            )
-        return next(c for c in checks if c.name == "doctor.campaign.board_visibility")
-
-    def test_a_board_that_binds_late_is_reported_as_visible(self) -> None:
-        clock = FakeClock()
-        check = self._board_check(self._runner(visible_from_attempt=2), clock.grace())
-
-        self.assertEqual(check.status, STATUS_PASS)
-        self.assertEqual(check.detail["board_count"], 1)
-        self.assertEqual(
-            check.detail["startup_grace"]["reason"],
-            lane_status.BOARD_GRACE_VISIBLE_AFTER_GRACE,
-        )
-        self.assertNotIn("/private/checkout", str(check.detail))
-
-    def test_a_board_that_never_binds_still_warns(self) -> None:
-        clock = FakeClock()
-        check = self._board_check(self._runner(visible_from_attempt=99), clock.grace())
-
-        self.assertEqual(check.status, STATUS_WARN)
-        self.assertEqual(check.detail["board_count"], 0)
-        self.assertTrue(check.detail["optional"])
-        self.assertEqual(
-            check.detail["startup_grace"]["reason"],
-            lane_status.BOARD_GRACE_NOT_VISIBLE_AFTER_GRACE,
-        )
-        self.assertLessEqual(check.detail["startup_grace"]["waited_seconds"], 1.0)
-
-
 class DoctorSnapshotWiringTests(unittest.TestCase):
     def test_run_doctor_forwards_the_board_startup_grace(self) -> None:
         from code_mower.doctor_checks import runner as doctor_runner
@@ -673,17 +603,11 @@ class DoctorSnapshotWiringTests(unittest.TestCase):
         grace = FakeClock().grace()
         captured: dict[str, Any] = {}
 
-        def fake_campaign(**kwargs: Any) -> tuple[Any, ...]:
-            captured["campaign"] = kwargs.get("board_startup_grace")
-            return ()
-
         def fake_pilot(checks: Any, **kwargs: Any) -> tuple[Any, ...]:
             captured["pilot"] = kwargs.get("board_startup_grace")
             return ()
 
-        with mock.patch.object(
-            doctor_runner, "check_adoption_campaign_readiness", fake_campaign
-        ), mock.patch.object(doctor_runner, "check_supervised_pilot", fake_pilot):
+        with mock.patch.object(doctor_runner, "check_supervised_pilot", fake_pilot):
             doctor_runner.run_doctor(
                 config_path=ROOT / "src/code_mower/templates/code-mower.example.yml",
                 provider_templates_path=ROOT / "src/code_mower/templates/providers.yml",
@@ -694,7 +618,6 @@ class DoctorSnapshotWiringTests(unittest.TestCase):
                 board_startup_grace=grace,
             )
 
-        self.assertIs(captured["campaign"], grace)
         self.assertIs(captured["pilot"], grace)
 
 
