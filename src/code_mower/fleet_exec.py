@@ -10,8 +10,11 @@ import plistlib
 import re
 import secrets
 import shlex
+import signal
 import stat
 import subprocess
+import tempfile
+import time
 import xml.parsers.expat
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
@@ -19,12 +22,47 @@ from pathlib import Path
 from typing import Any
 
 from . import file_locks
+from .claude_cli_environment import isolated_claude_cli_env
+from .doctor_checks.common import STATUS_PASS
+from .doctor_checks.provider_probe_evaluation import evaluate_json_probe
+from .provider_runners.process import cleanup_ephemeral_audit_home, prepare_ephemeral_audit_home
 
 SSH_TIMEOUT, VERIFY_TIMEOUT = 30.0, 15.0
 MAX_LOCAL_UPGRADE_SECONDS = 600.0
 REMOTE_UPGRADE_SSH_TIMEOUT = MAX_LOCAL_UPGRADE_SECONDS + SSH_TIMEOUT + 60.0
 SMOKE_PROVIDERS = ("claude", "codex")
 DEFAULT_SMOKE_TIMEOUT, MAX_SMOKE_TIMEOUT = 60.0, 120.0
+_CLAUDE_SMOKE_ARGV = (
+    "claude", "--print", "--output-format", "json", "--no-session-persistence",
+    "--setting-sources", "local", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+    "--disable-slash-commands", "--tools", "", "--model", "sonnet", "--max-budget-usd", "0.05",
+    "Reply with exactly: ok",
+)
+_CODEX_SMOKE_ARGV = (
+    "codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check",
+    "-c", "project_doc_max_bytes=0", "Reply with exactly: ok",
+)
+_CLAUDE_SMOKE_PROBE_CFG: Mapping[str, Any] = {
+    "doctor_probe_expect_json": True,
+    "doctor_probe_expect_json_field": "result",
+    "doctor_probe_expect_json_value": "ok",
+    "doctor_probe_error_fields": ("is_error", "api_error_status"),
+    "doctor_probe_auth_status_fields": ("api_error_status",),
+}
+_AUTH_ERROR_RE = re.compile(
+    r"(?:(?:status|http|error|code)[:=\s]*(?:401|403)\b|\b(?:401|403)\s+(?:unauthorized|forbidden)\b|"
+    r"unauthorized|forbidden|unauthenticated|not authenticated|not logged in|logged out|"
+    r"invalid authentication|authentication failed|authentication credentials|"
+    r"invalid api key|missing api key|auth token|oauth|keychain|"
+    r"token expired|session expired|login required|please log in)",
+    re.IGNORECASE,
+)
+_CLI_VERSION_RE = re.compile(r"\b(\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9._-]+)?)\b")
+_SMOKE_BASE_ENV_KEYS = frozenset({"PATH", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "HOME", "USERPROFILE", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"})
+_SMOKE_PROVIDER_ENV_KEYS: Mapping[str, frozenset[str]] = {
+    "claude": frozenset({"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT", "CLAUDE_AUDIT_MODEL"}),
+    "codex": frozenset({"OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PROJECT", "CODEX_MODEL", "OPENAI_MODEL", "CODE_MOWER_CODEX_MODEL"}),
+}
 MAX_ENV_FILE_BYTES = 262144
 _STRICT_ENV_KEY_RE = re.compile(r"^[A-Z_][A-Z0-9_]*\Z")
 _UNICODE_LINE_SEPS = frozenset("\x85\u2028\u2029")
@@ -40,6 +78,7 @@ _REMOTE_SSH_EXEC_SH = (
     'exec "$@"'
 )
 RunFn = Callable[..., subprocess.CompletedProcess[str]]
+_REAL_SUBPROCESS_RUN = subprocess.run
 
 
 class RunnerError(RuntimeError):
@@ -361,3 +400,138 @@ def _atomic_write_secret_env(path: Path, data: bytes, *, expected_sig: tuple[int
     finally:
         if own_dir_fd and dir_fd is not None:
             with suppress(OSError): os.close(dir_fd)  # noqa: E701
+
+
+def _venv_has_dist_info(venv_path: Path | None, py_bin: Path | None = None) -> bool:
+    root = py_bin.parent.parent if py_bin is not None else venv_path
+    if root is None:
+        return True
+    py_glob = f"python{m.group(1)}" if (py_bin is not None and (m := re.fullmatch(r"python(\d+\.\d+)", py_bin.name))) else "python*"
+    sites, names = (f"lib*/{py_glob}/site-packages", f"lib*/{py_glob}/dist-packages", "Lib/site-packages", "lib*/pypy*/site-packages"), ("code_mower", "code[_-]mower-[0-9]*.dist-info", "code[_-]mower.egg-info", "code[_-]mower-[0-9]*.egg-info", "code[_-]mower.egg-link", "__editable__.code[_-]mower-[0-9]*.pth")
+    try:
+        return not (root / "pyvenv.cfg").is_file() or any(True for s in sites for n in names for _ in root.glob(f"{s}/{n}"))
+    except OSError:
+        return True
+
+
+def _probe_python_version_checked(py_bin: Path, *, run: RunFn | None = None, env: Mapping[str, str] | None = None, timeout: float = VERIFY_TIMEOUT, venv_path: Path | None = None) -> tuple[str | None, bool]:
+    from .self_update import VERSION_TOKEN_RE, validate_version
+
+    try:
+        proc = (subprocess.run if run is None else run)([str(py_bin), "-P", "-m", "code_mower.cli", "--version"], shell=False, capture_output=True, text=True, check=False, timeout=timeout, env={k: v for k, v in (os.environ if env is None else env).items() if k != "PYTHONPATH"})
+    except (OSError, subprocess.SubprocessError, UnicodeError, ValueError):
+        return None, False
+    if proc.returncode == 0:
+        if (m := VERSION_TOKEN_RE.search(proc.stdout or "")):
+            with suppress(ValueError):
+                return validate_version(m.group(1)), True
+        return None, False
+    return None, bool(re.search(r"No module named ['\"]code_mower['\"]", f"{proc.stderr or ''}\n{proc.stdout or ''}") and not _venv_has_dist_info(venv_path, py_bin))
+
+
+def _probe_python_version(py_bin: Path, *, run: RunFn | None = None, env: Mapping[str, str] | None = None, timeout: float = VERIFY_TIMEOUT) -> str | None:
+    return _probe_python_version_checked(py_bin, run=run, env=env, timeout=timeout)[0]
+
+
+def _is_auth_error_text(text: str) -> bool:
+    return bool(text and _AUTH_ERROR_RE.search(text))
+
+
+def _codex_stdout_is_ok(stdout: str) -> bool:
+    lines = [ln.strip() for ln in (stdout or "").splitlines() if ln.strip()]
+    return bool(lines) and lines[-1].rstrip(".!").lower() == "ok"
+
+
+def _run_isolated_subprocess(argv: Sequence[str], *, timeout: float, env: Mapping[str, str], cwd: str) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.Popen(list(argv), shell=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", env=dict(env), cwd=cwd, start_new_session=(os.name == "posix"))
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except BaseException:
+        if os.name == "posix":
+            with suppress(ProcessLookupError, OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        with suppress(OSError):
+            proc.kill()
+        with suppress(OSError, subprocess.SubprocessError):
+            proc.communicate(timeout=5)
+        raise
+    return subprocess.CompletedProcess(list(argv), proc.returncode, stdout, stderr)
+
+
+def _exec_smoke_cmd(provider: str, argv: Sequence[str], *, run: RunFn, timeout: float, env: Mapping[str, str], cwd: str, started: float, isolated_home: str, timeout_label: float, version: str | None = None) -> tuple[subprocess.CompletedProcess[str] | None, dict[str, Any] | None]:
+    try:
+        proc = _run_isolated_subprocess(argv, timeout=timeout, env=env, cwd=cwd) if run is _REAL_SUBPROCESS_RUN else run(list(argv), shell=False, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=timeout, env=dict(env), cwd=cwd, stdin=subprocess.DEVNULL)
+        return proc, None
+    except subprocess.TimeoutExpired: return None, _smoke_result(provider, "timeout", f"{provider} smoke probe timed out after {timeout_label:g}s", started, isolated_home=isolated_home, version=version)  # noqa: E701
+    except OSError as exc:
+        if isinstance(exc, FileNotFoundError) or exc.errno == errno.ENOENT: return None, _smoke_result(provider, "binary_missing", f"{provider} binary not found on PATH", started, isolated_home=isolated_home, version=version)  # noqa: E701
+        return None, _smoke_result(provider, "error", f"{provider} smoke probe failed to launch", started, isolated_home=isolated_home, version=version)
+    except subprocess.SubprocessError: return None, _smoke_result(provider, "error", f"{provider} smoke probe subprocess failed", started, isolated_home=isolated_home, version=version)  # noqa: E701
+
+
+def _smoke_result(provider: str, status: str, detail: str, started: float, *, isolated_home: str, exit_code: int | None = None, version: str | None = None) -> dict[str, Any]:
+    return {"provider": provider, "ok": status == "ok", "status": status, "detail": detail, "duration_ms": max(0, int((time.monotonic() - started) * 1000)), "isolated_home": isolated_home, **({"version": version} if version else {}), **({"exit_code": exit_code} if exit_code is not None else {})}
+
+
+def _run_with_smoke_tmp(provider: str, fn: Callable[[Path, float], dict[str, Any]]) -> dict[str, Any]:
+    started = time.monotonic()
+    try: tmp_root = Path(tempfile.mkdtemp(prefix=f"code-mower-smoke-{provider}-"))  # noqa: E701
+    except OSError: return _smoke_result(provider, "error", f"{provider} isolated temp directory creation failed", started, isolated_home="ephemeral")  # noqa: E701
+    cleanup_err, res = False, None
+    try:
+        try:
+            if os.name == "posix": os.chmod(tmp_root, 0o700)  # noqa: E701
+        except OSError: res = _smoke_result(provider, "error", f"{provider} isolated temp directory creation failed", started, isolated_home="ephemeral")  # noqa: E701
+        else: res = fn(tmp_root, started)  # noqa: E701
+    finally:
+        try: cleanup_ephemeral_audit_home(tmp_root)  # noqa: E701
+        except OSError: cleanup_err = True  # noqa: E701
+    if res is None: return _smoke_result(provider, "error", f"{provider} smoke probe failed", started, isolated_home="ephemeral")  # noqa: E701
+    if cleanup_err:
+        if res.get("ok"): return _smoke_result(provider, "error", f"{provider} isolated temp directory cleanup failed", started, isolated_home=str(res.get("isolated_home") or "ephemeral"))  # noqa: E701
+        return {**res, "ok": False, "cleanup_failed": True, "detail": f"{res['detail']}; isolated temp directory cleanup failed"}
+    return res
+
+
+def _smoke_allowlisted_env(env_map: Mapping[str, str], provider: str) -> dict[str, str]:
+    allowed = _SMOKE_BASE_ENV_KEYS | _SMOKE_PROVIDER_ENV_KEYS[provider]
+    return {k: v for k, v in env_map.items() if k in allowed}
+
+
+def _smoke_check_claude(env_map: Mapping[str, str], *, run: RunFn, timeout: float) -> dict[str, Any]:
+    def _body(tmp_root: Path, started: float) -> dict[str, Any]:
+        try: child_env, _ = isolated_claude_cli_env(tmp_root, _smoke_allowlisted_env(env_map, "claude"))  # noqa: E701
+        except (ValueError, OSError): return _smoke_result("claude", "error", "claude isolated environment setup failed", started, isolated_home="ephemeral")  # noqa: E701
+        home_mode = "ephemeral" if os.path.realpath(child_env.get("HOME", "")) == os.path.realpath(str(tmp_root.resolve() / "home")) else "macos_keychain_fallback"
+        proc, err_res = _exec_smoke_cmd("claude", _CLAUDE_SMOKE_ARGV, run=run, timeout=timeout, env=child_env, cwd=child_env["TMPDIR"], started=started, isolated_home=home_mode, timeout_label=timeout)
+        if err_res is not None or proc is None: return err_res or _smoke_result("claude", "error", "claude smoke probe failed", started, isolated_home=home_mode)  # noqa: E701
+        probe_status, reason, detail = evaluate_json_probe(_CLAUDE_SMOKE_PROBE_CFG, proc.stdout or "", returncode=proc.returncode)
+        if probe_status == STATUS_PASS: return _smoke_result("claude", "ok", "claude isolated smoke probe succeeded", started, isolated_home=home_mode, exit_code=0)  # noqa: E701
+        if detail.get("auth_error_detected") or _is_auth_error_text(f"{proc.stdout or ''}\n{proc.stderr or ''}"):
+            return _smoke_result("claude", "auth_error", f"claude authentication or keychain failure (exit {proc.returncode})", started, isolated_home=home_mode, exit_code=proc.returncode)
+        return _smoke_result("claude", "error", f"claude smoke probe failed: {reason}", started, isolated_home=home_mode, exit_code=proc.returncode)
+
+    return _run_with_smoke_tmp("claude", _body)
+
+
+def _smoke_check_codex(env_map: Mapping[str, str], *, run: RunFn, timeout: float, source_home: Path | None) -> dict[str, Any]:
+    def _body(tmp_root: Path, started: float) -> dict[str, Any]:
+        deadline = started + timeout
+        try: isolated_env = prepare_ephemeral_audit_home(tmp_root, provider="codex", source_home=source_home)  # noqa: E701
+        except (ValueError, OSError): return _smoke_result("codex", "error", "codex isolated environment setup failed", started, isolated_home="ephemeral")  # noqa: E701
+        child_env = {**_smoke_allowlisted_env(env_map, "codex"), **isolated_env}
+        cwd, ver_timeout = child_env["TMPDIR"], min(10.0, timeout)
+        ver_proc, err_res = _exec_smoke_cmd("codex", ["codex", "--version"], run=run, timeout=ver_timeout, env=child_env, cwd=cwd, started=started, isolated_home="ephemeral", timeout_label=ver_timeout)
+        if err_res is not None or ver_proc is None: return err_res or _smoke_result("codex", "error", "codex --version failed", started, isolated_home="ephemeral")  # noqa: E701
+        if ver_proc.returncode != 0:
+            if _is_auth_error_text(f"{ver_proc.stdout or ''}\n{ver_proc.stderr or ''}"): return _smoke_result("codex", "auth_error", f"codex authentication failure (exit {ver_proc.returncode})", started, isolated_home="ephemeral", exit_code=ver_proc.returncode)  # noqa: E701
+            return _smoke_result("codex", "error", f"codex --version failed (exit {ver_proc.returncode})", started, isolated_home="ephemeral", exit_code=ver_proc.returncode)
+        cli_version = m.group(1) if (m := _CLI_VERSION_RE.search(ver_proc.stdout or "")) else None
+        if (rem := deadline - time.monotonic()) <= 0: return _smoke_result("codex", "timeout", f"codex smoke probe timed out after {timeout:g}s", started, isolated_home="ephemeral", version=cli_version)  # noqa: E701
+        proc, err_res = _exec_smoke_cmd("codex", _CODEX_SMOKE_ARGV, run=run, timeout=rem, env=child_env, cwd=cwd, started=started, isolated_home="ephemeral", timeout_label=timeout, version=cli_version)
+        if err_res is not None or proc is None: return err_res or _smoke_result("codex", "error", "codex smoke probe failed", started, isolated_home="ephemeral", version=cli_version)  # noqa: E701
+        if proc.returncode == 0 and _codex_stdout_is_ok(proc.stdout or ""): return _smoke_result("codex", "ok", f"codex isolated smoke probe succeeded{f' (v{cli_version})' if cli_version else ''}", started, isolated_home="ephemeral", exit_code=0, version=cli_version)  # noqa: E701
+        if _is_auth_error_text(f"{proc.stdout or ''}\n{proc.stderr or ''}"): return _smoke_result("codex", "auth_error", f"codex authentication failure (exit {proc.returncode})", started, isolated_home="ephemeral", exit_code=proc.returncode, version=cli_version)  # noqa: E701
+        return _smoke_result("codex", "error", "codex smoke probe response did not match expected sentinel" if proc.returncode == 0 else f"codex smoke probe failed (exit {proc.returncode})", started, isolated_home="ephemeral", exit_code=proc.returncode, version=cli_version)
+
+    return _run_with_smoke_tmp("codex", _body)

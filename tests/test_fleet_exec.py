@@ -29,27 +29,47 @@ _REEXPORTED_SYMBOLS = (
     "SMOKE_PROVIDERS",
     "SSH_TIMEOUT",
     "VERIFY_TIMEOUT",
+    "_AUTH_ERROR_RE",
+    "_CLAUDE_SMOKE_ARGV",
+    "_CLAUDE_SMOKE_PROBE_CFG",
+    "_CLI_VERSION_RE",
+    "_CODEX_SMOKE_ARGV",
     "_HOST_RE",
     "_NAME_RE",
+    "_REAL_SUBPROCESS_RUN",
     "_REMOTE_SSH_EXEC_SH",
     "_REPO_RE",
+    "_SMOKE_BASE_ENV_KEYS",
+    "_SMOKE_PROVIDER_ENV_KEYS",
     "_STRICT_ENV_KEY_RE",
     "_UNICODE_LINE_SEPS",
     "_atomic_write_secret_env",
     "_build_remote_ssh_command",
+    "_codex_stdout_is_ok",
     "_decode_env_text",
     "_env_stat_sig",
+    "_exec_smoke_cmd",
     "_expand_path",
+    "_is_auth_error_text",
     "_load_plist",
     "_load_plist_checked",
     "_lstat",
     "_open_safe_dir",
     "_parse_strict_shared_env",
+    "_probe_python_version",
+    "_probe_python_version_checked",
     "_read_regular_env_bytes",
     "_resolve_home",
+    "_run_isolated_subprocess",
     "_run_proc",
     "_run_ssh_json",
+    "_run_with_smoke_tmp",
     "_runner_env_lock",
+    "_smoke_allowlisted_env",
+    "_smoke_check_claude",
+    "_smoke_check_codex",
+    "_smoke_result",
+    "_venv_has_dist_info",
     "_venv_lock_path",
     "_venv_upgrade_lock",
     "validate_host",
@@ -59,11 +79,13 @@ _REEXPORTED_SYMBOLS = (
 )
 
 _NO_RUNNERS_IMPORT_MODULES = (
+    "app_create.py",
     "fleet_exec.py",
     "fleet_gh_api.py",
     "fleet_health_checks.py",
     "fleet_thin_upgrade.py",
     "upgrade_fleet.py",
+    "worker_service.py",
     "worker_upgrade.py",
 )
 
@@ -116,7 +138,7 @@ class FleetExecTests(unittest.TestCase):
                 self.assertTrue(fleet_exec._venv_lock_path(venv).is_file())
 
     def test_active_fleet_modules_decoupled_from_runners(self) -> None:
-        """Guard direct runners imports for Wave A2 stage 1 decoupled modules."""
+        """Guard direct and transitive decoupling of active fleet/worker modules from runners.py."""
         for rel in _NO_RUNNERS_IMPORT_MODULES:
             tree = ast.parse((SRC_ROOT / rel).read_text(encoding="utf-8"), rel)
             all_stmts = [n for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))]
@@ -124,6 +146,10 @@ class FleetExecTests(unittest.TestCase):
         for rel in _NO_TOP_LEVEL_RUNNERS_IMPORT_MODULES:
             tree = ast.parse((SRC_ROOT / rel).read_text(encoding="utf-8"), rel)
             self.assertFalse(_imports_runners(tree.body), f"{rel} must not import code_mower.runners at module top level")
+        mods = [Path(m).stem for m in (*_NO_RUNNERS_IMPORT_MODULES, *_NO_TOP_LEVEL_RUNNERS_IMPORT_MODULES)]
+        code = f"import importlib, sys; [importlib.import_module('code_mower.' + m) for m in {mods!r}]; assert 'code_mower.runners' not in sys.modules, 'transitively loaded code_mower.runners'"
+        proc = subprocess.run([sys.executable, "-c", code], env={**__import__("os").environ, "PYTHONPATH": str(SRC_ROOT.parent)}, capture_output=True, text=True, check=False, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
 
     def test_self_update_preloads_runners_before_install_for_legacy_stages(self) -> None:
         import code_mower

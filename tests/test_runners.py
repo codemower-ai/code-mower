@@ -15,7 +15,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-from code_mower import cli, doctor, runners
+from code_mower import cli, doctor, fleet_exec, runners
 
 
 def _make_venv(root: Path, rel: str = ".local/share/code-mower/audit-runner-venv") -> Path:
@@ -700,7 +700,7 @@ class RunnersTests(unittest.TestCase):
             self.assertEqual((ver_to["ok"], ver_to["checks"][0]["status"], "10s" in ver_to["checks"][0]["detail"]), (False, "timeout", True))
             # Ephemeral credential cleanup failure fails closed (never silently reports ok) and cleans up inside tmp
             orig_mkdtemp = runners.tempfile.mkdtemp
-            with mock.patch.object(runners.tempfile, "mkdtemp", side_effect=lambda *a, **kw: orig_mkdtemp(*a, dir=str(home), **kw)), mock.patch.object(runners, "cleanup_ephemeral_audit_home", side_effect=OSError("busy")):
+            with mock.patch.object(runners.tempfile, "mkdtemp", side_effect=lambda *a, **kw: orig_mkdtemp(*a, dir=str(home), **kw)), mock.patch.object(fleet_exec, "cleanup_ephemeral_audit_home", side_effect=OSError("busy")):
                 c_ok = runners.run_runners_smoke(home=home, env=base_env, providers="claude", run=fake_ok_run)
                 c_bad = runners.run_runners_smoke(home=home, env=base_env, providers="claude", run=_make_fail_run("auth_json"))
             self.assertEqual((c_ok["ok"], c_ok["checks"][0]["status"], "cleanup failed" in c_ok["checks"][0]["detail"], c_bad["ok"], c_bad["checks"][0].get("cleanup_failed")), (False, "error", True, False, True))
