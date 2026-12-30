@@ -48,7 +48,7 @@ ALL_SEVERITIES, VALID_BLOCKER_SEVERITIES, DEFAULT_BLOCKER_SEVERITIES = ("P0", "P
 MANDATORY_BLOCKER_SEVERITIES, MAX_TRUSTED_CONFIG_BYTES = frozenset({"P0", "P1"}), 128 * 1024
 ALLOWED_PUBLICATION_KEYS = {"include_structured_findings"}
 ALLOWED_STEWARD_KEYS = frozenset({"auto_update_branch", "surface_ci_failures"})
-ALLOWED_GATE_KEYS, ALLOWED_GATE_PUBLISHERS, DEFAULT_GATE_PUBLISHER = frozenset({"publisher"}), frozenset({"actions", "cloud_app"}), "actions"
+ALLOWED_GATE_KEYS, ALLOWED_GATE_PUBLISHERS, DEFAULT_GATE_PUBLISHER = frozenset({"publisher", "ci_required"}), frozenset({"actions", "cloud_app"}), "actions"
 ALLOWED_BRANCH_PROTECTION_KEYS = frozenset({"enabled", "strict", "require_pr", "required_approvals", "required_checks", "require_gate"})
 ALLOWED_BRANCH_PROTECTION_STAGES = ("auto", "ci", "gate")
 _APPROVALS_STR_RE = re.compile(r"^[0-6]$")
@@ -563,13 +563,29 @@ def parse_gate_publisher(raw: Any, *, field_name: str = "gate.publisher") -> str
     return raw
 
 
+def parse_gate_ci_required(raw: Any, *, field_name: str = "gate.ci_required") -> bool:
+    if type(raw) is not bool:
+        raise ValueError(f"{field_name} must be true or false")
+    return raw
+
+
+def gate_ci_required_from_config(config: Mapping[str, Any] | None) -> bool:
+    if config is None or (isinstance(config, Mapping) and (raw_gate := config.get("gate")) is None):
+        return True
+    if not isinstance(config, Mapping) or not isinstance(raw_gate, Mapping):
+        raise ValueError("config and gate must be mappings")
+    if extra := sorted(set(raw_gate) - ALLOWED_GATE_KEYS):
+        raise ValueError(f"gate.{extra[0]} must be one of {', '.join(sorted(ALLOWED_GATE_KEYS))}")
+    return parse_gate_ci_required(raw_gate["ci_required"]) if "ci_required" in raw_gate else True
+
+
 def gate_publisher_from_config(config: Mapping[str, Any] | None) -> str:
     if config is None or (isinstance(config, Mapping) and (raw_gate := config.get("gate")) is None):
         return DEFAULT_GATE_PUBLISHER
     if not isinstance(config, Mapping) or not isinstance(raw_gate, Mapping):
         raise ValueError("config and gate must be mappings")
     if extra := sorted(set(raw_gate) - ALLOWED_GATE_KEYS):
-        raise ValueError(f"gate.{extra[0]} must be publisher")
+        raise ValueError(f"gate.{extra[0]} must be one of {', '.join(sorted(ALLOWED_GATE_KEYS))}")
     return parse_gate_publisher(raw_gate["publisher"]) if "publisher" in raw_gate else DEFAULT_GATE_PUBLISHER
 
 
@@ -1032,12 +1048,13 @@ def validate_config(config: Mapping[str, Any]) -> list[ConfigIssue]:
             if "include_structured_findings" in raw_pub and not isinstance(raw_pub.get("include_structured_findings"), bool):
                 issues.append(ConfigIssue("publication.include_structured_findings", "must be true or false"))
 
-    for section, fn in (("gate", gate_publisher_from_config), ("steward", steward_settings_from_config), ("branch_protection", branch_protection_from_config)):
+    for section, fn in (("gate", gate_publisher_from_config), ("gate", gate_ci_required_from_config), ("steward", steward_settings_from_config), ("branch_protection", branch_protection_from_config)):
         if section in config:
             try:
                 fn(config)
             except ValueError as exc:
-                issues.append(ConfigIssue(section, str(exc)))
+                if not any(i.path == section and i.message == str(exc) for i in issues):
+                    issues.append(ConfigIssue(section, str(exc)))
 
     _validate_repositories_and_lanes(config, issues, transports_valid=transports_valid)
     return issues

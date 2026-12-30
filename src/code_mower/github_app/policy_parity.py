@@ -20,7 +20,7 @@ AutoMergePolicy = policy_spec.AutoMergePolicy
 RepoPolicy = make_dataclass("RepoPolicy", [("p2_round_limit", int | None, None), ("p2_limit_require_owner", bool, False), ("protected_paths", tuple[str, ...], cm_config.DEFAULT_PROTECTED_PATHS), ("decision_authorities", tuple[str, ...], ()), ("owner_logins", tuple[str, ...], ()), ("gate_publisher", str, cm_config.DEFAULT_GATE_PUBLISHER), ("gate_publisher_explicit", bool, False), ("from_default_branch_config", bool, False), ("policy_error", str | None, None),
     ("pr_ops_config", Mapping[str, Any] | None, None), ("auto_approve", cm_auto_approve.AutoApprovePolicy | None, None),
     ("max_pr_lines", int | None, None), ("max_pr_files", int | None, None),
-    ("auto_merge", AutoMergePolicy, AutoMergePolicy()), ("blocker_severities", tuple[str, ...], cm_config.VALID_BLOCKER_SEVERITIES), ("docs_only_severities", tuple[str, ...] | None, None), ("policy_profile", str | None, None), ("p2_followup_issue", str | int | None, None), ("include_structured_findings", bool, False), ("effort", str | None, None), ("steward_auto_update_branch", bool, False), ("steward_surface_ci_failures", bool, False)], frozen=True)
+    ("auto_merge", AutoMergePolicy, AutoMergePolicy()), ("blocker_severities", tuple[str, ...], cm_config.VALID_BLOCKER_SEVERITIES), ("docs_only_severities", tuple[str, ...] | None, None), ("policy_profile", str | None, None), ("p2_followup_issue", str | int | None, None), ("include_structured_findings", bool, False), ("effort", str | None, None), ("steward_auto_update_branch", bool, False), ("steward_surface_ci_failures", bool, False), ("ci_required", bool, True)], frozen=True)
 _PR_SIZE_KEYS, _PR_SIZE_TARGETS = ("max_pr_lines", "max_pr_files"), frozenset({"pr_size", "pr-size", "pr_size_exceeded", "max_pr_lines", "max_pr_files"})
 _TEST_INTEGRITY_TARGETS = frozenset({"test_integrity", "test-integrity", "test_integrity_guard_triggered"})
 _AUDIT_CHECK_PREFIX, _MAX_CHECK_RUN_HINT_CHARS = "code-mower/audit/", 200
@@ -119,7 +119,8 @@ def _policy_from_config(parsed: Mapping[str, Any]) -> RepoPolicy:
     pol_prof = policy_profiles.resolve_policy_profile(audit["policy_profile"]).name if (isinstance(audit, Mapping) and audit.get("policy_profile") is not None) else None
     inc_findings = cm_config.publication_settings_from_config(parsed)["include_structured_findings"]
     steward_cfg = cm_config.steward_settings_from_config(parsed)
-    return RepoPolicy(None if "P2" not in bsevs else p2_cfg.p2_round_limit, p2_cfg.p2_limit_require_owner, p2_cfg.protected_paths, tuple(dict.fromkeys(a.strip().lower() for a in auth if a.strip())), tuple(dict.fromkeys(o.strip().lower() for o in owners if o.strip())), pub, isinstance(parsed.get("gate"), Mapping) and "publisher" in parsed["gate"], True, None, pr_ops_cfg, auto_approve, auto_merge=auto_merge, blocker_severities=norm_bsevs, docs_only_severities=docs_only_sevs, effort=effort, policy_profile=pol_prof, p2_followup_issue=p2_cfg.p2_followup_issue, include_structured_findings=inc_findings, steward_auto_update_branch=steward_cfg["auto_update_branch"], steward_surface_ci_failures=steward_cfg["surface_ci_failures"], **limits)
+    ci_required = cm_config.gate_ci_required_from_config(parsed)
+    return RepoPolicy(None if "P2" not in bsevs else p2_cfg.p2_round_limit, p2_cfg.p2_limit_require_owner, p2_cfg.protected_paths, tuple(dict.fromkeys(a.strip().lower() for a in auth if a.strip())), tuple(dict.fromkeys(o.strip().lower() for o in owners if o.strip())), pub, isinstance(parsed.get("gate"), Mapping) and "publisher" in parsed["gate"], True, None, pr_ops_cfg, auto_approve, auto_merge=auto_merge, blocker_severities=norm_bsevs, docs_only_severities=docs_only_sevs, effort=effort, policy_profile=pol_prof, p2_followup_issue=p2_cfg.p2_followup_issue, include_structured_findings=inc_findings, steward_auto_update_branch=steward_cfg["auto_update_branch"], steward_surface_ci_failures=steward_cfg["surface_ci_failures"], ci_required=ci_required, **limits)
 def _read_strict_json_map(raw: str, fp: str) -> dict[str, Any]:
     if not raw:
         try:
@@ -129,7 +130,7 @@ def _read_strict_json_map(raw: str, fp: str) -> dict[str, Any]:
     if not isinstance(pl := _strict_json_obj(raw), Mapping) or any(not str(k).strip() for k in pl) or len(norm := {str(k).strip().lower(): v for k, v in pl.items()}) != len(pl):
         raise ValueError("config must be a JSON object with unique non-empty repo keys")
     return norm
-POLICY_PROJECTION_VERSION: int = 7  # Bump whenever _POLICY_PROJECTION_KEYS, projection defaults, or accepted policy versions change.
+POLICY_PROJECTION_VERSION: int = 8  # Bump whenever _POLICY_PROJECTION_KEYS, projection defaults, or accepted policy versions change.
 _POLICY_PROJECTION_KEYS = frozenset({
     *_PR_SIZE_KEYS,
     "p2_round_limit",
@@ -139,7 +140,7 @@ _POLICY_PROJECTION_KEYS = frozenset({
     "decision_authorities",
     "owner_logins",
     "gate_publisher",
-    "pr_ops_config", "auto_approve", "auto_merge", "blocker_severities", "docs_only_severities", "effort", "policy_profile", "include_structured_findings", "steward",
+    "pr_ops_config", "auto_approve", "auto_merge", "blocker_severities", "docs_only_severities", "effort", "policy_profile", "include_structured_findings", "steward", "ci_required",
 })
 
 
@@ -222,6 +223,11 @@ def parse_repo_policy_projection(data: Mapping[str, Any]) -> RepoPolicy:
             steward_pol = policy_spec.parse_steward_policy(data["steward"])
         else:
             steward_pol = policy_spec.StewardPolicy()
+        if "ci_required" in data:
+            if type(ci_required := data["ci_required"]) is not bool:
+                raise ValueError("ci_required must be a boolean")
+        else:
+            ci_required = True
     except (cm_config.ConfigError, ValueError, TypeError):
         return RepoPolicy(policy_error="repo_policy_invalid")
     return RepoPolicy(
@@ -245,6 +251,7 @@ def parse_repo_policy_projection(data: Mapping[str, Any]) -> RepoPolicy:
         include_structured_findings=inc_findings,
         steward_auto_update_branch=steward_pol.auto_update_branch,
         steward_surface_ci_failures=steward_pol.surface_ci_failures,
+        ci_required=ci_required,
         **limits,
     )
 
@@ -282,6 +289,8 @@ def export_repo_policy_projection(config_text: str) -> dict[str, Any]:
     if policy.include_structured_findings: projection["include_structured_findings"] = True  # noqa: E701
     if policy.steward_auto_update_branch or policy.steward_surface_ci_failures:
         projection["steward"] = {"auto_update_branch": policy.steward_auto_update_branch, "surface_ci_failures": policy.steward_surface_ci_failures}
+    if not policy.ci_required:
+        projection["ci_required"] = False
     if parse_repo_policy_projection(projection).policy_error is not None:
         raise ValueError("repo_policy_invalid")
     return projection
@@ -435,7 +444,7 @@ def classify_housekeeping_workflow(wf: Mapping[str, Any] | None, *, slug: str, r
     eff_prs = commit_pulls if empty_prt_ok else prs
     src_ok = isinstance(eff_prs, list) and bool(eff_prs) and all(isinstance(e, Mapping) and isinstance(b := e.get("base"), Mapping) and isinstance(br := b.get("repo"), Mapping) and str(b.get("ref") or "").strip() == default_branch and br.get("id") == repo_id for e in eff_prs) and any(e.get("number") == pr_number and (empty_prt_ok or (isinstance(e.get("head"), Mapping) and str(e["head"].get("sha") or "").strip().lower() == target_sha)) for e in eff_prs)
     return (wfp if (wfs is not None and run_suite_id == wfs and wf_sha == target_sha and default_branch and base_branch == default_branch and ev_ok and src_ok) else None), suite_match, False
-def _check_historical_ci_passed(client: Any, slug: str, sha: str, *, pr_number: int, base_branch: str, is_internal_check: Callable[..., bool], housekeeping_re: re.Pattern[str], passing_conclusions: frozenset[str], verify_hk: Callable[[Mapping[str, Any], str, frozenset[str] | None], tuple[str | None, bool, bool]] | None, touched_paths: frozenset[str] | None, check_runs: Sequence[Mapping[str, Any]] | None = None) -> bool:
+def _check_historical_ci_passed(client: Any, slug: str, sha: str, *, pr_number: int, base_branch: str, is_internal_check: Callable[..., bool], housekeeping_re: re.Pattern[str], passing_conclusions: frozenset[str], verify_hk: Callable[[Mapping[str, Any], str, frozenset[str] | None], tuple[str | None, bool, bool]] | None, touched_paths: frozenset[str] | None, check_runs: Sequence[Mapping[str, Any]] | None = None, ci_required: bool = True) -> bool:
     runs = check_runs if check_runs is not None else _safe_api(client.list_check_runs, slug, sha)
     if runs is None or (statuses := _safe_api(client.list_commit_statuses, slug, sha)) is None:
         return False
@@ -453,7 +462,7 @@ def _check_historical_ci_passed(client: Any, slug: str, sha: str, *, pr_number: 
     for st in statuses:
         if (ctx := str(st.get("context") or "").strip()) and ctx not in seen_ctx and not is_internal_check(ctx, is_check_run=False) and (seen_ctx.add(ctx) or str(st.get("state") or "").lower()) != "success":
             return False
-    return passing
+    return passing or not ci_required
 def _check_run_after_base_change(run: Mapping[str, Any], latest_base_change_at: str) -> bool:
     if not latest_base_change_at: return True  # noqa: E701
     ts_vals = [ts for k in ("started_at", "completed_at") if (ts := str(run.get(k) or "").strip())]
@@ -548,7 +557,7 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
     if repo_policy is None or repo_policy.p2_round_limit is None or repo_policy.p2_round_limit > 48 or (repo_private is not False and diff_provider is None) or current_ci_passed is False: return {}, {}, ()  # noqa: E701
     if current_ci_passed is None:
         head_ci = [r for r in check_runs if isinstance(r, Mapping) and not ((rs := str(r.get("head_sha") or "").strip().lower()) and rs != head_sha.lower()) and not is_internal_check(str(r.get("name") or "").strip(), app_slug=(str(r["app"].get("slug") or "") if isinstance(r.get("app"), Mapping) else None), is_check_run=True)]
-        if not (any(str(r.get("status") or "").lower() == "completed" and str(r.get("conclusion") or "").lower() == "success" for r in head_ci) and all(str(r.get("status") or "").lower() == "completed" and str(r.get("conclusion") or "").lower() in passing_conclusions for r in head_ci)): return {}, {}, ()  # noqa: E701
+        if not ((not repo_policy.ci_required or any(str(r.get("status") or "").lower() == "completed" and str(r.get("conclusion") or "").lower() == "success" for r in head_ci)) and all(str(r.get("status") or "").lower() == "completed" and str(r.get("conclusion") or "").lower() in passing_conclusions for r in head_ci)): return {}, {}, ()  # noqa: E701
     target, blocked_lanes, has_p2_head, head_order_items, order_items, hist_runs = head_sha.lower(), set(), False, [], [], []
     for (_s, lane), ((_st, rid, idx), run) in _latest_trusted_check_runs(check_runs, target_sha=target, is_trusted_check_run=is_trusted_check_run, norm_lane=norm_product, expected_pr_number=pr_number).items():
         if not _check_run_after_base_change(run, latest_base_change_at): continue  # noqa: E701
@@ -610,7 +619,7 @@ def collect_check_run_p2_history_evidence(client: Any, slug: str, *, pr_number: 
     if len(verified := ordered[reset_idx:]) < min_rounds:
         return diffs, {}, tuple(hist_runs)
     verified_set, touched = set(verified), None if base_touched_paths is None else (base_touched_paths | frozenset(p.lower() for cf, rf in diffs.values() for p in (*cf, *(x for pair in rf for x in pair))))
-    ci_map = {sha: (sha in runs_by_sha and _check_historical_ci_passed(client, slug, sha, pr_number=pr_number, base_branch=base_branch, is_internal_check=is_internal_check, housekeeping_re=housekeeping_re, passing_conclusions=passing_conclusions, verify_hk=verify_hk, touched_paths=touched, check_runs=runs_by_sha[sha])) for sha in verified if sha != target}
+    ci_map = {sha: (sha in runs_by_sha and _check_historical_ci_passed(client, slug, sha, pr_number=pr_number, base_branch=base_branch, is_internal_check=is_internal_check, housekeeping_re=housekeeping_re, passing_conclusions=passing_conclusions, verify_hk=verify_hk, touched_paths=touched, check_runs=runs_by_sha[sha], ci_required=repo_policy.ci_required)) for sha in verified if sha != target}
     return diffs, ci_map, tuple(r for r in hist_runs if (s := str(r.get("head_sha") or "").strip().lower()) in verified_set or s in bad_shas)
 
 def effective_snapshot_blocker_severities(snapshot: Any, changed_paths: Sequence[str] | None = None) -> tuple[str, ...]:

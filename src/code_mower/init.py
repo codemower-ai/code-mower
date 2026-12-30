@@ -573,6 +573,10 @@ def _init_v2(args: argparse.Namespace) -> None:
 
     if args.apply and args.dry_run:
         raise ValueError("choose either --dry-run or --apply")
+    with_starter_ci = bool(getattr(args, "with_starter_ci", False))
+    no_ci_required = bool(getattr(args, "no_ci_required", False))
+    if with_starter_ci and no_ci_required:
+        raise ValueError("choose either --with-starter-ci or --no-ci-required")
     repo_root = Path.cwd().resolve()
     env = onboarding_v2.detect_repo_environment(repo_root)
     preset = args.preset or onboarding_v2.prompt_preset_selection(
@@ -598,8 +602,22 @@ def _init_v2(args: argparse.Namespace) -> None:
         else env
     )
     include_security_md = not getattr(args, "no_security_md", False)
+    if args.apply and not args.json and not plan_env.ci_workflows and not with_starter_ci and not no_ci_required:
+        choice = onboarding_v2.prompt_missing_ci_choice(
+            ecosystem=plan_env.ci_ecosystem,
+            output=sys.stderr,
+        )
+        if choice == "starter":
+            with_starter_ci = True
+        elif choice == "no_ci":
+            no_ci_required = True
     plan = onboarding_v2.build_zero_guesswork_plan(
-        plan_env, preset=preset, workflow_mode="zero_workflow", include_security_md=include_security_md,
+        plan_env,
+        preset=preset,
+        workflow_mode="zero_workflow",
+        include_security_md=include_security_md,
+        ci_required=not no_ci_required,
+        with_starter_ci=with_starter_ci,
     )
     mode = "apply" if args.apply else "dry-run"
     workflows = [path for path, _ in plan.workflows_to_write]
@@ -683,7 +701,18 @@ def _init_v2(args: argparse.Namespace) -> None:
     else:
         print(f"Skipped {plan.security_md_path} (--no-security-md)")
     print(f"Workflows to write ({len(workflows)}):", *workflows)
+    if args.apply and workflows:
+        print(f"Wrote {', '.join(workflows)}")
     print(f"Workflows to prune manually ({len(plan.workflows_to_prune)}):", *plan.workflows_to_prune)
+    if plan.missing_ci_warning:
+        print(f"Warning: {plan.missing_ci_warning}")
+        eco = plan.starter_ci_ecosystem or "generic"
+        if args.apply:
+            print(f"  - Add starter CI ({eco}): add .github/workflows/ci.yml (or run `code-mower init --apply --with-starter-ci --output-dir .code-mower.generated` and copy .github/workflows/ci.yml)")
+            print("  - Pure docs/notes repo without CI: add `ci_required: false` to .code-mower/policy.yml")
+        else:
+            print(f"  - Add starter CI ({eco}): code-mower init --apply --with-starter-ci")
+            print("  - Pure docs/notes repo without CI: code-mower init --apply --no-ci-required")
     for index, step in enumerate(plan.next_steps, 1):
         print(f"{index}. {step}")
 
@@ -718,6 +747,16 @@ def main(argv: list[str] | None = None) -> int:
         "--no-security-md",
         action="store_true",
         help="skip scaffolding docs/SECURITY.md threat model template",
+    )
+    parser.add_argument(
+        "--with-starter-ci",
+        action="store_true",
+        help="write a minimal, SHA-pinned .github/workflows/ci.yml starter workflow",
+    )
+    parser.add_argument(
+        "--no-ci-required",
+        action="store_true",
+        help="set ci_required: false in .code-mower/policy.yml (for pure docs/notes repos without CI)",
     )
     parser.add_argument(
         "--output-dir",
