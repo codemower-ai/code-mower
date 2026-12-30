@@ -228,6 +228,9 @@ DEFAULT_MAX_BUDGET_USD = code_mower_audit_limits.resolve_audit_budget_usd(
     target_diff_bytes=DEFAULT_MAX_DIFF_BYTES,
 )
 DEFAULT_DIFF_DIAGNOSTIC_BUDGET_BYTES = DEFAULT_MAX_DIFF_HARD_LIMIT_BYTES
+CODEX_UNIFIED_CONTEXT_LADDER: Tuple[int, ...] = (80, 20, 3)
+DEFAULT_CODEX_UNIFIED_CONTEXT_LINES = CODEX_UNIFIED_CONTEXT_LADDER[0]
+CODEX_ADAPTIVE_UNIFIED_THRESHOLD_BYTES = 500_000
 CODEX_AUDIT_SCHEMA_ID = "codeMower.codexAudit.v1"
 CODEX_AUDIT_VERDICT_SCHEMA_PATH = (
     Path(__file__).resolve().with_name("codex_audit_verdict.schema.json")
@@ -432,6 +435,7 @@ class ReviewContextDiagnostics:
     effective_budget_usd: str = DEFAULT_MAX_BUDGET_USD
     changed_files: Tuple[str, ...] = ()
     changed_files_decodable: bool = True
+    unified_context_lines: int = DEFAULT_CODEX_UNIFIED_CONTEXT_LINES
 
     @property
     def policy_changed_files(self) -> Optional[Tuple[str, ...]]:
@@ -449,6 +453,7 @@ class ReviewContextDiagnostics:
         return (
             f"base_ref={self.base_ref}; head={self.head_sha[:12]}; "
             f"changed_files={self.changed_file_count}; "
+            f"unified={self.unified_context_lines}; "
             f"full_diff={self.diff_bytes} bytes; "
             f"requested={self.requested_max_bytes} bytes; "
             f"hard_limit={self.hard_limit_bytes} bytes; "
@@ -468,6 +473,7 @@ class _CodexWrapperReviewContext:
     full_diff_bytes: int
     included_diff_bytes: int
     hard_limit_bytes: int
+    unified_context_lines: int = DEFAULT_CODEX_UNIFIED_CONTEXT_LINES
 
 
 # ----- Trailers -----
@@ -1214,6 +1220,61 @@ def _run_git_bytes(local_repo: Path, args: List[str], *, timeout: int = 60) -> b
     ).stdout
 
 
+def _codex_diff_git_args(diff_range: str, *, unified_lines: int) -> List[str]:
+    return [
+        "-c", "diff.suppressBlankEmpty=false", "diff", "--no-color",
+        "--no-ext-diff", "--no-textconv", "--find-renames",
+        "--ignore-submodules=none", f"--unified={unified_lines}", diff_range,
+    ]
+
+
+def _iter_unified_context_steps(
+    *,
+    hard_limit_bytes: int,
+    threshold_bytes: Optional[int] = None,
+    ladder: Tuple[int, ...] = CODEX_UNIFIED_CONTEXT_LADDER,
+) -> Tuple[Tuple[int, int, bool], ...]:
+    effective_threshold = (
+        CODEX_ADAPTIVE_UNIFIED_THRESHOLD_BYTES if threshold_bytes is None else threshold_bytes
+    )
+    if hard_limit_bytes <= 0:
+        raise ValueError("hard_limit_bytes must be greater than zero")
+    if effective_threshold <= 0:
+        raise ValueError("threshold_bytes must be greater than zero")
+    if not ladder or any(lines < 0 for lines in ladder):
+        raise ValueError("ladder must contain non-negative unified context line counts")
+    step_limit = min(effective_threshold, hard_limit_bytes)
+    last_idx = len(ladder) - 1
+    return tuple(
+        (unified_lines, hard_limit_bytes if idx == last_idx else step_limit, idx == last_idx)
+        for idx, unified_lines in enumerate(ladder)
+    )
+
+
+def _select_unified_context_lines(
+    local_repo: Path,
+    *,
+    diff_range: str,
+    hard_limit_bytes: int,
+    threshold_bytes: Optional[int] = None,
+    ladder: Tuple[int, ...] = CODEX_UNIFIED_CONTEXT_LADDER,
+    timeout: int = 120,
+) -> Tuple[int, int]:
+    """Select the widest unified diff context from `ladder` within `threshold_bytes`."""
+    for unified_lines, limit_bytes, is_last in _iter_unified_context_steps(
+        hard_limit_bytes=hard_limit_bytes, threshold_bytes=threshold_bytes, ladder=ladder
+    ):
+        diff_bytes = _count_git_stdout_bytes(
+            local_repo,
+            _codex_diff_git_args(diff_range, unified_lines=unified_lines),
+            limit_bytes=limit_bytes,
+            timeout=timeout,
+        )
+        if is_last or diff_bytes <= limit_bytes:
+            return unified_lines, diff_bytes
+    raise AssertionError("unreachable")
+
+
 def _build_review_context_diagnostics(
     local_repo: Path,
     *,
@@ -1232,20 +1293,10 @@ def _build_review_context_diagnostics(
         local_repo,
         ["-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", diff_range],
     )
-    diff_bytes = _count_git_stdout_bytes(
+    unified_lines, diff_bytes = _select_unified_context_lines(
         local_repo,
-        [
-            "-c",
-            "diff.suppressBlankEmpty=false",
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--find-renames", "--ignore-submodules=none",
-            "--unified=80",
-            diff_range,
-        ],
-        limit_bytes=hard_limit,
+        diff_range=diff_range,
+        hard_limit_bytes=hard_limit,
         timeout=120,
     )
     included_diff_bytes = min(diff_bytes, hard_limit)
@@ -1266,6 +1317,7 @@ def _build_review_context_diagnostics(
         effective_budget_usd=effective_budget_usd,
         changed_files=changed_files,
         changed_files_decodable=changed_files_decodable,
+        unified_context_lines=unified_lines,
     )
 
 
@@ -1749,29 +1801,25 @@ def _build_codex_wrapper_review_context(
         worktree_path,
         ["diff", "--no-color", "--stat", "--find-renames", "--ignore-submodules=none", diff_range],
     )
-    diff, full_diff_bytes, was_truncated = _run_git_stdout_limited(
-        worktree_path,
-        [
-            "-c",
-            "diff.suppressBlankEmpty=false",
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--find-renames", "--ignore-submodules=none",
-            "--unified=80",
-            diff_range,
-        ],
-        max_bytes=hard_limit,
-    )
-    return _CodexWrapperReviewContext(
-        stat=stat,
-        diff=diff,
-        was_truncated=was_truncated,
-        full_diff_bytes=full_diff_bytes,
-        included_diff_bytes=len(diff.encode("utf-8")),
+    for unified_lines, limit_bytes, is_last in _iter_unified_context_steps(
         hard_limit_bytes=hard_limit,
-    )
+    ):
+        diff, full_diff_bytes, was_truncated = _run_git_stdout_limited(
+            worktree_path,
+            _codex_diff_git_args(diff_range, unified_lines=unified_lines),
+            max_bytes=limit_bytes,
+        )
+        if is_last or (not was_truncated and full_diff_bytes <= limit_bytes):
+            return _CodexWrapperReviewContext(
+                stat=stat,
+                diff=diff,
+                was_truncated=was_truncated or full_diff_bytes > hard_limit,
+                full_diff_bytes=full_diff_bytes,
+                included_diff_bytes=len(diff.encode("utf-8")),
+                hard_limit_bytes=hard_limit,
+                unified_context_lines=unified_lines,
+            )
+    raise AssertionError("unreachable")
 
 
 def _annotate_unified_diff_line_numbers(diff_text: str) -> str:
@@ -1954,6 +2002,7 @@ decision registry, quoted artifacts, or pull-request diff.
 {private_evidence_text}
 
 Base ref: {base_ref}
+Diff context: --unified={review_context.unified_context_lines}
 Diff truncation: {truncation_note}
 Diff bytes: included {review_context.included_diff_bytes} of at least
 {review_context.full_diff_bytes}; hard limit {review_context.hard_limit_bytes}.
