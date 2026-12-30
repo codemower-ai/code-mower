@@ -594,7 +594,7 @@ class DoctorFleetTests(unittest.TestCase):
             rem_unset = doctor_fleet._check_claude_oauth_expiry(runners_status={"ok": True, "host": "runner.example.internal"}, runners_host="runner.example.internal", env={"CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT": "2026-09-01"}, home=home, now=now)
             rem_off = doctor_fleet._check_claude_oauth_expiry(runners_status=None, runners_host="runner.example.internal", offline=True, env={"CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT": "2026-09-01"}, home=home, now=now)
             self.assertEqual((rem_err.status, rem_unset.status, rem_off.status), (STATUS_WARN, STATUS_SKIP, STATUS_SKIP))
-            # End-to-end wiring via run_fleet_doctor (mocked remote + real runners.run_runners_status, strictly offline)
+            # End-to-end wiring via run_fleet_doctor: injected runners_status works while live legacy runners_host fails closed as retired.
             stub_gh = FakeFleetEnv().gh_api
             rep = doctor_fleet.run_fleet_doctor(fleet_repos=[], target_version="1.14.0", runners_host="runner.example.internal", gh_api=stub_gh, runner_status_fn=lambda h, _v, _t: {"ok": True, "host": h, "venv_version": "1.14.0", "runner_count": 1, "claude_oauth_expires_at": "2020-01-01T00:00:00Z"}, rules_check_fn=_OK_RULES, env={}, home=home)
             self.assertEqual((_cmap(rep)["fleet.claude_oauth_expiry"].status, _cmap(rep)["fleet.claude_oauth_expiry"].detail["source"]), (STATUS_FAIL, "runners_status"))
@@ -602,8 +602,8 @@ class DoctorFleetTests(unittest.TestCase):
             shared_env.write_text("CLAUDE_CODE_OAUTH_TOKEN=tok-sibling\nCLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT=1893456000000\n", encoding="utf-8")
             shared_env.chmod(0o600)
             rep_live = doctor_fleet.run_fleet_doctor(fleet_repos=[], target_version="1.14.0", runners_host="local", gh_api=stub_gh, rules_check_fn=_OK_RULES, env={}, home=home)
-            live_exp = _cmap(rep_live)["fleet.claude_oauth_expiry"]
-            self.assertEqual((live_exp.status, live_exp.detail["source"], live_exp.detail["expires_at"]), (STATUS_PASS, "runners_status", "2030-01-01T00:00:00Z"))
+            self.assertEqual(_cmap(rep_live)["fleet.runners"].status, STATUS_FAIL)
+            self.assertIn("removed in v4.1.0", _cmap(rep_live)["fleet.runners"].message)
             self.assertNotIn("tok-sibling", json.dumps(rep_live.as_dict()))
 
     def test_js_release_facts_linear_time_parser(self) -> None:
@@ -838,13 +838,10 @@ class DoctorFleetTests(unittest.TestCase):
             assert isinstance(local_st_envs[0], dict)
             self.assertEqual((local_st_envs[0].get("HOME"), worker.WORKER_TOKEN_ENV_KEY in local_st_envs[0]), (str(home), False))
 
-            # Legacy remote runner status probe also strips CODE_MOWER_WORKER_TOKEN with an explicit env dict.
-            runner_envs: list[object] = []
-            with patch.object(subprocess, "run", side_effect=lambda *_a, **kw: (runner_envs.append(kw.get("env")), subprocess.CompletedProcess(["ssh"], 0, stdout=json.dumps({"ok": True, "venv_version": "3.2.0", "runners": []}), stderr=""))[1]):
-                doctor_fleet._default_runner_status("mac-mini.local", "3.2.0", 5.0, env={"HOME": str(home), worker.WORKER_TOKEN_ENV_KEY: secret}, home=home)
-            self.assertEqual((len(runner_envs), isinstance(runner_envs[0], dict)), (1, True))
-            assert isinstance(runner_envs[0], dict)
-            self.assertEqual((runner_envs[0].get("HOME"), worker.WORKER_TOKEN_ENV_KEY in runner_envs[0]), (str(home), False))
+            # Legacy remote runner status probe fails closed as retired without invoking subprocess or leaking secrets.
+            with patch.object(subprocess, "run", side_effect=AssertionError("legacy runner status must not spawn ssh")):
+                retired = doctor_fleet._default_runner_status("mac-mini.local", "3.2.0", 5.0, env={"HOME": str(home), worker.WORKER_TOKEN_ENV_KEY: secret}, home=home)
+            self.assertEqual((retired["ok"], retired["host"], "removed in v4.1.0" in retired["error"], secret not in json.dumps(dict(retired))), (False, "mac-mini.local", True, True))
 
     def test_worker_host_cli_config_env_precedence_and_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

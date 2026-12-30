@@ -22,11 +22,7 @@ class CliV310SurfaceTests(unittest.TestCase):
         self.assertTrue(".code-mower/policy.yml" in cli.COMMAND_DESCRIPTIONS["upgrade"] and "Upgrade managed workflows in place" not in cli.COMMAND_DESCRIPTIONS["upgrade"])
         for snippet in ("Provision the Cloud Gate GitHub App and Railway deployment.", "Pair, run, and manage self-hosted audit worker daemons.", "code-mower init --apply", "code-mower policy validate", "code-mower smoke", "code-mower doctor", "code-mower preflight --builder BUILDER", "code-mower worker pair --control-plane-url https://CLOUD-GATE-URL"):
             self.assertIn(snippet, help_text)
-        self.assertTrue("  runners " in cli.build_help_text(show_all=True) and "runners" in cli._legacy_internal_commands())
-        handler = mock.Mock(return_value=0)
-        with mock.patch.dict(cli.COMMAND_HANDLERS, {"runners": handler}):
-            self.assertEqual(cli.main(["runners", "status", "--json"]), 0)
-        handler.assert_called_once_with(["status", "--json"])
+        self.assertTrue("  runners " not in cli.build_help_text(show_all=True) and "runners" not in cli._legacy_internal_commands() and "runners" not in cli.COMMAND_HANDLERS and "runners" not in cli.COMMAND_DESCRIPTIONS)
 
     def test_doctor_help_suppresses_legacy_aliases_while_parsing_them(self) -> None:
         buf = io.StringIO()

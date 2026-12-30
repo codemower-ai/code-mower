@@ -100,7 +100,6 @@ class ReleaseHygieneDocsAndCliTests(_ReleaseHygieneBase):
                 "release",
                 "replay",
                 "reviewer-metrics",
-                "runners",
                 "self-update",
                 "session",
                 "slack",

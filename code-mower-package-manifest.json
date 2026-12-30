@@ -2619,11 +2619,6 @@
     },
     {
       "kind": "core",
-      "source": "src/code_mower/runners.py",
-      "target": "src/code_mower/runners.py"
-    },
-    {
-      "kind": "core",
       "source": "src/code_mower/secrets.py",
       "target": "src/code_mower/secrets.py"
     },

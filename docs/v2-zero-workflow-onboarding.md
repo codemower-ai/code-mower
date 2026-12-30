@@ -289,7 +289,7 @@ review), `decide` (`--waive`, `--resolves protected_path|pr_size|test_integrity`
 optional plugin-ready integrations
 (`slack`, `tracker`, `context-graph`, `context-packs`, `cloud`, `calibration`,
 `release`, `builder-experiment`, `telemetry`, `productivity`,
-`reviewer-metrics`) and the legacy/internal workflow commands (including legacy `runners`). Optional
+`reviewer-metrics`) and the legacy/internal workflow commands. Optional
 integrations load lazily. A missing integration reports which one to install
 instead of breaking the core CLI. Cloud-first v2 workflows do not require
 the local Board LaunchAgent daemon.
@@ -376,6 +376,3 @@ worker host so `fleet.worker_smoke` runs remotely (omit `--worker-host` and leav
 ```sh
 code-mower doctor --fleet --cloud-gate-url https://<your-gate-host> --worker-host <worker-host>
 ```
-
-For legacy GitHub-Actions-dispatched hosts, `code-mower runners smoke|status|add`
-remains available in [Self-Hosted Mac Audit Runner](self-hosted-mac-runner.md).

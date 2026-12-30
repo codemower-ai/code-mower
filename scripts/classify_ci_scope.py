@@ -36,7 +36,7 @@ _LAZY_BOUNDARY_EDGES: dict[str, frozenset[str]] = {
         "code_mower.devin_cli_audit_pr", "code_mower.doctor_fleet",
         "code_mower.fleet_health_checks", "code_mower.fleet_heartbeat",
         "code_mower.github_app", "code_mower.github_app.cli",
-        "code_mower.runners", "code_mower.self_update",
+        "code_mower.self_update",
         "code_mower.upgrade", "code_mower.upgrade_fleet", "code_mower.worker_service",
     }),
     "code_mower.policy_profiles": frozenset({"code_mower.github_app", "code_mower.github_app.reconciler", "code_mower.github_app.policy_parity"}),

@@ -181,9 +181,6 @@ def _load_lazy_attr(name: str) -> Any:
         case "code_mower_replay":
             from . import replay
             return replay
-        case "code_mower_runners":
-            from . import runners
-            return runners
         case "code_mower_self_update":
             from . import self_update
             return self_update
@@ -637,7 +634,6 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
     "release": "Run release qualification with adoption-result output.",
     "replay": "Run read-only local retroactive PR replay on recent commits.",
     "reviewer-metrics": "Compute reviewer metrics and value reports.",
-    "runners": "Inspect, upgrade, and onboard self-hosted audit runners.",
     "self-update": "Check for or install updates to the packaged code-mower CLI.",
     "smoke": "Verify end-to-end red -> fixed -> green seeded-defect gate enforcement.",
     "stats": "Report privacy-safe repository ROI telemetry (latency, round-1 pass, P0/P1 caught, 14d reverts).",
@@ -870,7 +866,6 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "release": _make_optional_integration_handler("release"),
     "replay": _make_lazy_handler("code_mower_replay"),
     "reviewer-metrics": _make_optional_integration_handler("reviewer-metrics"),
-    "runners": _make_lazy_handler("code_mower_runners"),
     "self-update": _make_lazy_handler("code_mower_self_update"),
     "session": _make_lazy_handler("code_mower_session"),
     "slack": _make_optional_integration_handler("slack"),
