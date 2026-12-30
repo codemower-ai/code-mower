@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import unittest
-from pathlib import Path
 from typing import Any
 
 from code_mower import config as cm_config, policy_spec
 from code_mower.github_app import GATE_STATUS_CONTEXT, GateVerdict, PullRequestSnapshot, StatusPublishResult, policy_parity, reconciler, steward
-from tools import antigravity_shadow_helper
 
 SHA_A = "a" * 40
 
@@ -56,7 +54,7 @@ class PrStewardPolicyAndPlannerTests(unittest.TestCase):
         resolved = steward.format_steward_ci_comment(pr_number=42, head_sha=SHA_A, failing_checks=(), resolved=True)
         self.assertTrue("CI Green" in resolved and resolved.endswith(steward.STEWARD_CI_COMMENT_MARKER))
 
-    def test_policy_spec_config_shadow_helper_and_parity_round_trip(self) -> None:
+    def test_policy_spec_config_and_parity_round_trip(self) -> None:
         dspec = policy_spec.load_policy_spec_text("version: 2\npreset: team\n")
         self.assertEqual((dspec.steward, "steward" in policy_spec.export_cloud_gate_projection(dspec), "steward" in policy_parity.export_repo_policy_projection("version: 2\npreset: team\n")), (policy_spec.StewardPolicy(False, False), False, False))
         yml = "version: 2\npreset: team\nsteward:\n  auto_update_branch: true\n  surface_ci_failures: true\n"
@@ -67,11 +65,10 @@ class PrStewardPolicyAndPlannerTests(unittest.TestCase):
             self.assertEqual((proj["steward"], p.policy_error, p.steward_auto_update_branch, p.steward_surface_ci_failures), ({"auto_update_branch": True, "surface_ci_failures": True}, None, True, True))
         v1 = policy_spec.compile_policy_spec_to_config(spec)
         self.assertEqual((cm_config.steward_settings_from_config(v1), cm_config.validate_config(v1)), ({"auto_update_branch": True, "surface_ci_failures": True}, []))
-        antigravity_shadow_helper._validate_stdlib_v2({"version": 2, "preset": "team", "steward": {"auto_update_branch": True, "surface_ci_failures": False}}, Path(".code-mower/policy.yml"))
         for bad in ("steward: null", "steward: true", "steward:\n  unknown: true", "steward:\n  auto_update_branch: 'yes'"):
             self.assertRaises(policy_spec.PolicySpecError, policy_spec.load_policy_spec_text, f"version: 2\n{bad}\n")
         for bad_st in (None, True, {"unknown": True}, {"auto_update_branch": "yes"}):
-            self.assertRaises(antigravity_shadow_helper.yaml_subset.ConfigError, antigravity_shadow_helper._validate_stdlib_v2, {"version": 2, "preset": "team", "steward": bad_st}, Path(".code-mower/policy.yml"))
+            self.assertRaises(policy_spec.PolicySpecError, policy_spec.parse_policy_spec, {"version": 2, "preset": "team", "steward": bad_st})
         for bad_proj in ({"steward": {"auto_update_branch": "yes"}}, {"steward": None}):
             self.assertEqual(policy_parity.parse_repo_policy_projection(bad_proj).policy_error, "repo_policy_invalid")
 

@@ -15,7 +15,6 @@ from unittest import mock
 
 from code_mower import antigravity_cli_audit_pr, claude_audit_pr, codex_audit_pr, config as cm_config, effort_tier, policy_profiles, policy_spec, preflight, worker
 from code_mower.github_app import policy_parity
-from tools import antigravity_shadow_helper
 
 
 def _raw(old_mode: str, new_mode: str, status: str, path: str) -> bytes:
@@ -176,7 +175,6 @@ class EffortTierTests(unittest.TestCase):
             compiled, proj = policy_spec.compile_policy_spec_to_config(spec), policy_spec.export_cloud_gate_projection(spec)
             self.assertEqual((spec.effort, spec.to_dict()["effort"], cm_config.configured_audit_effort(compiled), proj["effort"], policy_parity.parse_repo_policy_projection(proj).effort, policy_parity.export_repo_policy_projection(rendered)["effort"]), (val,) * 6)
             self.assertEqual(cm_config.validate_config(compiled), [])
-            antigravity_shadow_helper._validate_stdlib_v2({"version": 2, "preset": "team", "effort": val}, Path(".code-mower/policy.yml"))
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / ".code-mower" / "policy.yml"
             p.parent.mkdir(parents=True)
@@ -190,8 +188,8 @@ class EffortTierTests(unittest.TestCase):
                 policy_spec.parse_policy_spec({"version": 2, "preset": "team", "effort": bad})
             self.assertEqual(policy_parity.parse_repo_policy_projection({"effort": bad}).policy_error, "repo_policy_invalid")
             self.assertTrue(any(i.path == "audit.effort" for i in cm_config.validate_config({**policy_spec.compile_policy_spec_to_config(default_spec), "audit": {"effort": bad}})))
-            with self.assertRaises(antigravity_shadow_helper.yaml_subset.ConfigError):
-                antigravity_shadow_helper._validate_stdlib_v2({"version": 2, "preset": "team", "effort": bad}, Path(".code-mower/policy.yml"))
+            with self.assertRaises(policy_spec.PolicySpecError):
+                policy_spec.load_policy_spec_text(f"version: 2\npreset: team\neffort: {json.dumps(bad)}\n")
 
     def test_runner_argv_preflight_and_worker_overrides(self) -> None:
         self.assertEqual([f.name for f in dataclasses.fields(codex_audit_pr.AuditConfig)][-1], "effort")
