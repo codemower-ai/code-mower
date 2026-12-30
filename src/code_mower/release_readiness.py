@@ -17,8 +17,10 @@ from packaging.version import InvalidVersion, Version
 import yaml
 
 from . import __version__
+from . import config as config_module
 from . import docs_lifecycle
 from . import policy_spec as policy_spec_module
+from . import provider_templates as provider_templates_module
 from . import release_metadata as release_metadata_module
 from .release_identity import check_release_identity, version_for_tag
 from . import versioning as code_mower_versioning
@@ -1430,6 +1432,35 @@ def render_release_readiness(repo_path: Path) -> dict[str, Any]:
         policy_problems.append(
             f"missing {policy_spec_module.POLICY_SPEC_PATH}"
         )
+    runtime_config_problems: list[str] = []
+    providers_template_path = repo_path / "src" / "code_mower" / "templates" / "providers.yml"
+    if providers_template_path.is_file():
+        try:
+            provider_templates_module.load_provider_templates(providers_template_path)
+        except Exception as exc:
+            runtime_config_problems.append(f"templates/providers.yml: {exc}")
+    elif candidate_workflow_used:
+        runtime_config_problems.append("missing src/code_mower/templates/providers.yml")
+    starter_config_path = (
+        repo_path
+        / "src"
+        / "code_mower"
+        / "templates"
+        / provider_templates_module.PACKAGED_STARTER_CONFIG_NAME
+    )
+    if starter_config_path.is_file():
+        try:
+            starter_cfg = config_module.load_config(starter_config_path)
+            starter_issues = config_module.validate_config(starter_cfg)
+            if starter_issues:
+                runtime_config_problems.append(
+                    f"templates/{provider_templates_module.PACKAGED_STARTER_CONFIG_NAME}: "
+                    + "; ".join(f"{issue.path}: {issue.message}" for issue in starter_issues)
+                )
+        except Exception as exc:
+            runtime_config_problems.append(
+                f"templates/{provider_templates_module.PACKAGED_STARTER_CONFIG_NAME}: {exc}"
+            )
     identity_problems = check_release_identity(repo_path, release_tag)
     package_index_spec = f"code-mower=={version}" if version else ""
     doc_blob = "\n".join(docs.values())
@@ -1621,6 +1652,13 @@ def render_release_readiness(repo_path: Path) -> dict[str, Any]:
             status="pass" if not policy_problems else "fail",
             evidence=policy_spec_module.POLICY_SPEC_PATH,
             detail={"problems": policy_problems},
+        ),
+        _release_check(
+            check_id="shipped-runtime-config-valid",
+            title="Shipped provider templates and starter config validate cleanly",
+            status="pass" if not runtime_config_problems else "fail",
+            evidence="src/code_mower/templates/providers.yml",
+            detail={"problems": runtime_config_problems},
         ),
         _release_check(
             check_id="release-workflow-present",

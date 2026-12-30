@@ -1298,6 +1298,7 @@ class ReleaseHygienePackagingTests(_ReleaseHygieneBase):
         check_ids = {check["id"]: check for check in payload["checks"]}
         self.assertEqual(check_ids["package-version-consistency"]["status"], "pass")
         self.assertEqual(check_ids["policy-v2-valid"]["status"], "pass")
+        self.assertEqual(check_ids["shipped-runtime-config-valid"]["status"], "pass")
         self.assertEqual(check_ids["testpypi-gate"]["status"], "pass")
         self.assertEqual(check_ids["pypi-gate"]["status"], "pass")
         self.assertEqual(check_ids["trusted-publishing-runbook"]["status"], "pass")
@@ -1409,6 +1410,18 @@ class ReleaseHygienePackagingTests(_ReleaseHygieneBase):
         check_ids = {check["id"]: check for check in payload["checks"]}
         self.assertEqual(check_ids["policy-v2-valid"]["status"], "fail")
         self.assertTrue(check_ids["policy-v2-valid"]["detail"]["problems"])
+
+    def test_release_readiness_fails_on_invalid_shipped_runtime_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            providers_path = repo / "src" / "code_mower" / "templates" / "providers.yml"
+            providers_path.parent.mkdir(parents=True)
+            providers_path.write_text("version: 99\nprovider_templates: {}\nprofiles: {}\n", encoding="utf-8")
+            payload = release_readiness.render_release_readiness(repo)
+
+        check_ids = {check["id"]: check for check in payload["checks"]}
+        self.assertEqual(check_ids["shipped-runtime-config-valid"]["status"], "fail")
+        self.assertTrue(check_ids["shipped-runtime-config-valid"]["detail"]["problems"])
 
     def test_package_install_rehearsal_toy_repo_uses_shared_scratch_identity(
         self,
