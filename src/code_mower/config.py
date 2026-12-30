@@ -21,9 +21,10 @@ if __package__ in {None, "", "tools"}:
     import branch_policy  # type: ignore
     import context_contract  # type: ignore
     import policy_profiles  # type: ignore
+    import tracker_contract  # type: ignore
     import vendor_families  # type: ignore
 else:  # pragma: no cover - exercised after package extraction.
-    from . import audit_limits, branch_policy, context_contract, policy_profiles, vendor_families
+    from . import audit_limits, branch_policy, context_contract, policy_profiles, tracker_contract, vendor_families
 
 
 ALLOWED_AUDIT_KEYS = {
@@ -53,6 +54,8 @@ ALLOWED_BRANCH_PROTECTION_STAGES = ("auto", "ci", "gate")
 _APPROVALS_STR_RE = re.compile(r"^[0-6]$")
 SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 SAFE_GITHUB_LOGIN_RE = re.compile(r"^(?!-)(?!.*--)[A-Za-z0-9-]{1,39}(?<!-)(?:\[bot\])?$")
+_SAFE_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SAFE_WORKFLOW_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*\.ya?ml$")
 _ALLOWED_LANE_TYPES = frozenset({"audit", "review"})
 _ALLOWED_DRIVERS = frozenset({"local_cli", "manual", "hosted_bridge", "saas_event", "api_model"})
 _ALLOWED_EVENTS = frozenset({"issue_comment", "pull_request_review", "check_run"})
@@ -608,6 +611,108 @@ def _is_safe_label(value: Any) -> bool:
     return isinstance(value, str) and bool(value) and not any(ch in _UNSAFE_LABEL_CHARS for ch in value)
 
 
+def _is_safe_workflow_path(value: Any) -> bool:
+    if not isinstance(value, str) or "\\" in value:
+        return False
+    parts = value.split("/")
+    return len(parts) == 3 and parts[0] == ".github" and parts[1] == "workflows" and _SAFE_WORKFLOW_FILENAME_RE.fullmatch(parts[2]) is not None
+
+
+def _validate_login_items(value: Any, path: str, issues: list[ConfigIssue]) -> None:
+    if value is None or value == "":
+        return
+    items = [p.strip() for p in value.split(",") if p.strip()] if isinstance(value, str) else value if isinstance(value, list) else None
+    if items is None:
+        issues.append(ConfigIssue(path, "must be a string or list of GitHub logins"))
+        return
+    for idx, item in enumerate(items):
+        if not isinstance(item, str) or not SAFE_GITHUB_LOGIN_RE.fullmatch(item):
+            issues.append(ConfigIssue(f"{path}[{idx}]", "must be a valid GitHub login"))
+
+
+def _validate_tracker_and_owner_surface(config: Mapping[str, Any], issues: list[ConfigIssue]) -> None:
+    if (raw_tr := config.get("tracker")) is not None:
+        if not isinstance(raw_tr, Mapping):
+            issues.append(ConfigIssue("tracker", "must be a mapping"))
+        else:
+            issues.extend(ConfigIssue(f"tracker.{k}", "unknown tracker key") for k in raw_tr if k not in {"kind", "jira_cloud"})
+            kind = raw_tr.get("kind", "github")
+            if kind not in tracker_contract.TRACKER_KINDS:
+                issues.append(ConfigIssue("tracker.kind", f"must be one of {sorted(tracker_contract.TRACKER_KINDS)}"))
+            elif kind == "jira_cloud":
+                jc = raw_tr.get("jira_cloud")
+                if not isinstance(jc, Mapping):
+                    issues.append(ConfigIssue("tracker.jira_cloud", "jira_cloud kind requires a tracker.jira_cloud mapping"))
+                else:
+                    allowed_jc = {"site_url", "cloud_id", "project_id", "project_key", "issue_type_id", "jql", "status_category_map", "field_mappings", "mutations", "sync"}
+                    issues.extend(ConfigIssue(f"tracker.jira_cloud.{k}", "unknown tracker.jira_cloud key") for k in jc if k not in allowed_jc)
+                    if not isinstance(su := jc.get("site_url"), str) or not su.startswith("https://"):
+                        issues.append(ConfigIssue("tracker.jira_cloud.site_url", "must be an HTTPS Jira Cloud site URL"))
+                    for req in ("cloud_id", "project_id"):
+                        if not isinstance(jc.get(req), str) or not jc.get(req):
+                            issues.append(ConfigIssue(f"tracker.jira_cloud.{req}", "must be a non-empty string"))
+                    if (jql := jc.get("jql")) is not None and (not isinstance(jql, str) or not jql or len(jql) > 2000 or "\n" in jql or "\r" in jql):
+                        issues.append(ConfigIssue("tracker.jira_cloud.jql", "must be a single line <= 2000 chars"))
+                    if isinstance(fm := jc.get("field_mappings"), Mapping):
+                        for target, src in fm.items():
+                            if target not in tracker_contract.SAFE_FIELD_MAPPING_TARGETS or not isinstance(src, str) or not src:
+                                issues.append(ConfigIssue(f"tracker.jira_cloud.field_mappings.{target}", "invalid field mapping"))
+                    if isinstance(mut := jc.get("mutations"), Mapping):
+                        issues.extend(ConfigIssue(f"tracker.jira_cloud.mutations.{k}", "unknown mutations key") for k in mut if k not in {"writes_enabled", "allowed_operations", "transitions"})
+                        if "writes_enabled" in mut and not isinstance(mut["writes_enabled"], bool):
+                            issues.append(ConfigIssue("tracker.jira_cloud.mutations.writes_enabled", "must be true or false"))
+                        if isinstance(ops := mut.get("allowed_operations"), list):
+                            issues.extend(ConfigIssue(f"tracker.jira_cloud.mutations.allowed_operations[{i}]", "unsupported mutation operation") for i, op in enumerate(ops) if op not in tracker_contract.ALLOWED_MUTATION_OPERATIONS)
+                        if isinstance(tr := mut.get("transitions"), Mapping):
+                            for cat, tid in tr.items():
+                                if cat not in tracker_contract.LIFECYCLE_CATEGORIES or not isinstance(tid, str) or not re.fullmatch(r"[0-9]{1,32}", tid):
+                                    issues.append(ConfigIssue(f"tracker.jira_cloud.mutations.transitions.{cat}", "must map lifecycle category to numeric transition id"))
+                    if isinstance(sync := jc.get("sync"), Mapping):
+                        issues.extend(ConfigIssue(f"tracker.jira_cloud.sync.{k}", "must be trusted_pr_authors") for k in sync if k != "trusted_pr_authors")
+                        if "trusted_pr_authors" in sync:
+                            _validate_login_items(sync["trusted_pr_authors"], "tracker.jira_cloud.sync.trusted_pr_authors", issues)
+            elif raw_tr.get("jira_cloud") is not None:
+                issues.append(ConfigIssue("tracker.jira_cloud", "must be omitted unless tracker.kind is jira_cloud"))
+
+    if (raw_os := config.get("owner_surface")) is not None:
+        if not isinstance(raw_os, Mapping):
+            issues.append(ConfigIssue("owner_surface", "must be a mapping"))
+        else:
+            if "lane_runner_builders" in raw_os:
+                b = raw_os["lane_runner_builders"]
+                if not isinstance(b, list) or not b or any(not isinstance(x, str) or x not in {"codex", "claude", "devin"} for x in b) or len(set(b)) != len(b):
+                    issues.append(ConfigIssue("owner_surface.lane_runner_builders", "must select unique local builder lanes"))
+            for key in ("dispatch_token_env", "dispatch_token_expires_var", "local_audit_runner_enabled_var", "lane_runner_enabled_var"):
+                if key in raw_os and (not isinstance(raw_os[key], str) or not _SAFE_ENV_NAME_RE.fullmatch(raw_os[key])):
+                    issues.append(ConfigIssue(f"owner_surface.{key}", "must be a valid environment variable name"))
+            if (ol := raw_os.get("owner_login")) not in (None, "") and (not isinstance(ol, str) or (ol.lower() != "todo_owner_login" and not SAFE_GITHUB_LOGIN_RE.fullmatch(ol))):
+                issues.append(ConfigIssue("owner_surface.owner_login", "must be a valid GitHub login"))
+            for key in ("needs_owner_label", "owner_decision_label", "owner_sitting_label", "gate_override_label", "auto_merge_label", "local_audit_runner_label", "ready_label"):
+                if (lv := raw_os.get(key)) not in (None, "") and not _is_safe_label(lv):
+                    issues.append(ConfigIssue(f"owner_surface.{key}", "must be a safe label"))
+            raw_lbl, raw_lbls = raw_os.get("local_audit_runner_label"), raw_os.get("local_audit_runner_labels")
+            if isinstance(raw_lbl, str) and "," in raw_lbl:
+                issues.append(ConfigIssue("owner_surface.local_audit_runner_label", "must not contain commas"))
+            if "local_audit_runner_labels" in raw_os and raw_lbls is not None:
+                lbl_items = [p.strip() for p in raw_lbls.split(",") if p.strip()] if isinstance(raw_lbls, str) else [str(x).strip() for x in raw_lbls if isinstance(x, str) and x.strip()] if isinstance(raw_lbls, list) else None
+                if lbl_items is None or not lbl_items or any((not _is_safe_label(x) or "," in x) for x in lbl_items) or (isinstance(raw_lbls, list) and any(isinstance(x, str) and "," in x for x in raw_lbls)):
+                    issues.append(ConfigIssue("owner_surface.local_audit_runner_labels", "must specify safe comma-free runner labels including 'self-hosted'"))
+                elif "self-hosted" not in {x.lower() for x in lbl_items}:
+                    issues.append(ConfigIssue("owner_surface.local_audit_runner_labels", "must include 'self-hosted'"))
+                elif isinstance(raw_lbl, str) and raw_lbl.strip() and raw_lbl.strip().lower() not in {x.lower() for x in lbl_items}:
+                    issues.append(ConfigIssue("owner_surface.local_audit_runner_label", "must match one of owner_surface.local_audit_runner_labels"))
+            for key in ("builder_wip_cap", "lane_runner_max_minutes"):
+                if key in raw_os:
+                    try:
+                        val = audit_limits.parse_positive_int(raw_os[key], field_name=f"owner_surface.{key}")
+                        if key == "lane_runner_max_minutes" and val > (5 * 24 * 60 - 15):
+                            issues.append(ConfigIssue(f"owner_surface.{key}", "exceeds self-hosted Actions job timeout limit"))
+                    except ValueError as exc:
+                        issues.append(ConfigIssue(f"owner_surface.{key}", str(exc)))
+            if "lane_runner_trusted_authors" in raw_os:
+                _validate_login_items(raw_os["lane_runner_trusted_authors"], "owner_surface.lane_runner_trusted_authors", issues)
+
+
 def _validate_builder_identity_and_decisions(config: Mapping[str, Any], issues: list[ConfigIssue]) -> None:
     if config.get("merge_authority_excludes_author") is not None and not isinstance(config.get("merge_authority_excludes_author"), bool):
         issues.append(ConfigIssue("merge_authority_excludes_author", "must be true or false"))
@@ -737,6 +842,14 @@ def _validate_repositories_and_lanes(config: Mapping[str, Any], issues: list[Con
                         owner = all_labels.setdefault(lbl, f"{lane_id}.{lk}")
                         if owner != f"{lane_id}.{lk}":
                             issues.append(ConfigIssue(f"{lp}.labels.{lk}", f"duplicates {owner}"))
+            if (rh := lane.get("review_hygiene")) is not None:
+                if not isinstance(rh, Mapping):
+                    issues.append(ConfigIssue(f"{lp}.review_hygiene", "must be a mapping"))
+                elif rh:
+                    if not _is_safe_workflow_path(rh.get("workflow")):
+                        issues.append(ConfigIssue(f"{lp}.review_hygiene.workflow", "must be a safe direct .github/workflows/*.yml path"))
+                    if rh.get("token_env") is not None and (not isinstance(rh["token_env"], str) or not rh["token_env"]):
+                        issues.append(ConfigIssue(f"{lp}.review_hygiene.token_env", "must be a non-empty string"))
             try:
                 lane_transport(lane_id, lane, config=config)
             except ConfigError as exc:
@@ -798,6 +911,7 @@ def validate_config(config: Mapping[str, Any]) -> list[ConfigIssue]:
     transports_valid = not any(i.path == "session_defaults" for i in issues)
 
     _validate_builder_identity_and_decisions(config, issues)
+    _validate_tracker_and_owner_surface(config, issues)
 
     try:
         context_contract.normalize_policy(config.get("context"))
@@ -894,13 +1008,13 @@ def _render_config_plan(cfg: Mapping[str, Any], *, target: Path, fmt: str) -> Re
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("config", nargs="?", default=POLICY_SPEC_REL_PATH)
+    parser.add_argument("config", nargs="?", default=None)
     parser.add_argument("--json", action="store_true", help="emit config plan as JSON")
     parser.add_argument("--validate-only", action="store_true", help="only validate the config")
     args = parser.parse_args(argv)
 
     try:
-        cfg, target, fmt = load_repo_config_with_source(Path.cwd(), config_path=Path(args.config))
+        cfg, target, fmt = load_repo_config_with_source(Path.cwd(), config_path=Path(args.config) if args.config else None)
         issues = validate_config(cfg)
         if issues:
             print(_format_issues(issues), file=sys.stderr)

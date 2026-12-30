@@ -380,8 +380,20 @@ class DoctorProviderReviewHygieneTests(unittest.TestCase):
                 encoding="utf-8",
             )
             check = check_review_hygiene("codex", {"merge_authority": True}, repo_root=repo_root, profile_id="thin")
-        self.assertEqual(check.status, "pass")
-        self.assertTrue(check.detail["thin_gate_caller"])
+            self.assertEqual(check.status, "pass")
+            self.assertTrue(check.detail["thin_gate_caller"])
+            # Mismatched runtime_ref or missing synchronize trigger must not certify thin gate.
+            for bad_body in (
+                "name: Code Mower\non:\n  pull_request_target:\njobs:\n  gate:\n"
+                "    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v3.5.0\n"
+                "    with:\n      runtime_ref: main\n      lane_profile: thin\n",
+                "name: Code Mower\non:\n  pull_request_target:\n    types: [opened]\njobs:\n  gate:\n"
+                "    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v3.5.0\n"
+                "    with:\n      runtime_ref: v3.5.0\n      lane_profile: thin\n",
+            ):
+                wf.write_text(bad_body, encoding="utf-8")
+                bad_check = check_review_hygiene("codex", {"merge_authority": True}, repo_root=repo_root, profile_id="thin")
+                self.assertEqual(bad_check.status, "fail")
 
 
 if __name__ == "__main__":

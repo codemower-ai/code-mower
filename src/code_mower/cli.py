@@ -264,17 +264,17 @@ def _config_main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="code-mower config")
     subparsers = parser.add_subparsers(dest="command", required=True)
     validate = subparsers.add_parser("validate")
-    validate.add_argument("config", nargs="?", default=".code-mower/policy.yml")
+    validate.add_argument("config", nargs="?", default=None)
     plan = subparsers.add_parser("plan")
-    plan.add_argument("config", nargs="?", default=".code-mower/policy.yml")
+    plan.add_argument("config", nargs="?", default=None)
     plan.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     code_mower_config = _resolve_attr("code_mower_config")
 
+    forwarded = [args.config] if args.config is not None else []
     if args.command == "validate":
-        return code_mower_config.main([args.config, "--validate-only"])
+        return code_mower_config.main([*forwarded, "--validate-only"])
     if args.command == "plan":
-        forwarded = [args.config]
         if args.json:
             forwarded.append("--json")
         return code_mower_config.main(forwarded)

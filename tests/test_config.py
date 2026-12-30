@@ -100,4 +100,16 @@ class BlockerSeveritiesConfigTests(unittest.TestCase):
             with redirect_stdout(out_txt):
                 self.assertEqual(cfg_mod.main([str(pol)]), 0)
             self.assertIn("Code Mower config plan", out_txt.getvalue())
+            # Default config resolution rejects ambiguous repos containing both policy.yml and code-mower.yml.
+            (Path(tmp) / "code-mower.yml").write_text("version: 1\n", encoding="utf-8")
+            from contextlib import chdir
+            err_ambig = io.StringIO()
+            with chdir(tmp), redirect_stderr(err_ambig):
+                self.assertEqual(cfg_mod.main(["--validate-only"]), 1)
+            self.assertIn("ambiguous", err_ambig.getvalue())
+        # Unsafe review_hygiene.workflow path, invalid tracker, and invalid owner_surface fail validation.
+        bad_rh = {**base, "lanes": {**base["lanes"], "codex": {**base["lanes"]["codex"], "review_hygiene": {"workflow": "../evil.yml", "token_env": ""}}}}
+        self.assertTrue(any(i.path == "lanes.codex.review_hygiene.workflow" for i in cfg_mod.validate_config(bad_rh)))
+        self.assertTrue(any(i.path == "tracker.kind" for i in cfg_mod.validate_config({**base, "tracker": {"kind": "bogus"}})))
+        self.assertTrue(any(i.path == "owner_surface.local_audit_runner_labels" for i in cfg_mod.validate_config({**base, "owner_surface": {"local_audit_runner_labels": ["ubuntu-latest"]}})))
 if __name__ == "__main__": unittest.main()  # noqa: E701

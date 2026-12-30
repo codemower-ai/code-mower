@@ -227,6 +227,12 @@ def _inspect_cloud_app_gate_workflows(repo_root: Path) -> tuple[list[str], list[
     return competing, unverified, unreadable
 
 
+_STD_THIN_GATE_JOB_IF = (
+    "(github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository) && "
+    "(github.event_name != 'issue_comment' || github.event.issue.pull_request)"
+)
+
+
 def _has_valid_thin_reusable_gate(repo_root: Path) -> bool:
     from .. import agent_rules as cm_agent_rules
     try:
@@ -248,9 +254,27 @@ def _has_valid_thin_reusable_gate(repo_root: Path) -> bool:
         on_block = parsed.get("on") if "on" in parsed else parsed.get(True)
         if not isinstance(on_block, Mapping) or "pull_request_target" not in on_block:
             continue
+        prt = on_block.get("pull_request_target")
+        if prt is not None:
+            if not isinstance(prt, Mapping):
+                continue
+            raw_types = prt.get("types")
+            if raw_types is not None:
+                types_list = [raw_types] if isinstance(raw_types, str) else list(raw_types) if isinstance(raw_types, list) else []
+                if not ({"opened", "reopened", "synchronize"} <= {str(t).strip() for t in types_list}):
+                    continue
         for job in jobs.values():
             if not isinstance(job, Mapping) or _is_disabled_gha_if(job.get("if")):
                 continue
+            raw_if = job.get("if")
+            if raw_if is not None:
+                if not isinstance(raw_if, str):
+                    continue
+                norm_if = " ".join(raw_if.split())
+                if norm_if.startswith("${{") and norm_if.endswith("}}"):
+                    norm_if = norm_if[3:-2].strip()
+                if norm_if != _STD_THIN_GATE_JOB_IF:
+                    continue
             uses = str(job.get("uses") or "").strip()
             if not uses.lower().startswith(_CANONICAL_REUSABLE_GATE_PREFIX):
                 continue
@@ -258,7 +282,8 @@ def _has_valid_thin_reusable_gate(repo_root: Path) -> bool:
             if not (_RELEASE_TAG_RE.match(ref) or _SHA40_RE.match(ref)):
                 continue
             with_map = job.get("with") if isinstance(job.get("with"), Mapping) else {}
-            if with_map.get("lane_profile") == "thin" and bool(with_map.get("runtime_ref")):
+            rt = with_map.get("runtime_ref")
+            if with_map.get("lane_profile") == "thin" and isinstance(rt, str) and rt.strip() == ref:
                 return True
     return False
 
