@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import errno
+import json
 import math
 import os
+import plistlib
 import re
+import secrets
+import shlex
 import stat
-from collections.abc import Iterator, Mapping, Sequence
+import subprocess
+import xml.parsers.expat
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
+from typing import Any
 
 from . import file_locks
 
@@ -18,9 +25,21 @@ MAX_LOCAL_UPGRADE_SECONDS = 600.0
 REMOTE_UPGRADE_SSH_TIMEOUT = MAX_LOCAL_UPGRADE_SECONDS + SSH_TIMEOUT + 60.0
 SMOKE_PROVIDERS = ("claude", "codex")
 DEFAULT_SMOKE_TIMEOUT, MAX_SMOKE_TIMEOUT = 60.0, 120.0
+MAX_ENV_FILE_BYTES = 262144
+_STRICT_ENV_KEY_RE = re.compile(r"^[A-Z_][A-Z0-9_]*\Z")
+_UNICODE_LINE_SEPS = frozenset("\x85\u2028\u2029")
 _HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\Z")
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9._-]{1,100}\Z")
+_REMOTE_SSH_EXEC_SH = (
+    'PATH="${PATH:-/usr/bin:/bin}:${HOME:+$HOME/.local/bin:}/opt/homebrew/bin:/usr/local/bin"; '
+    'export PATH; '
+    'if command -v "$1" >/dev/null 2>&1; then exec "$@"; fi; '
+    'if [ -n "${HOME:-}" ] && [ -x "$HOME/.local/bin/$1" ]; then '
+    'cmd="$HOME/.local/bin/$1"; shift; exec "$cmd" "$@"; fi; '
+    'exec "$@"'
+)
+RunFn = Callable[..., subprocess.CompletedProcess[str]]
 
 
 class RunnerError(RuntimeError):
@@ -123,3 +142,222 @@ def _venv_upgrade_lock(venv_path: Path, *, timeout_seconds: float) -> Iterator[N
                 os.fchmod(handle.fileno(), want) if want != cur else None
         with file_locks.exclusive_handle_lock(handle, timeout_seconds=timeout_seconds):
             yield
+
+
+def _lstat(path: Path, kind: str | None = None) -> os.stat_result | None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise RunnerError(f"cannot inspect path {path}: {exc}") from exc
+    if kind in {"reg", "dir"}:
+        check = stat.S_ISREG if kind == "reg" else stat.S_ISDIR
+        return st if (not stat.S_ISLNK(st.st_mode) and check(st.st_mode)) else None
+    return st
+
+
+def _load_plist_checked(path: Path) -> tuple[os.stat_result | None, dict[str, Any] | None, str | None]:
+    if not (st := _lstat(path, "reg")):
+        return None, None, f"unreadable LaunchAgent plist ({path}): not a regular file"
+    try:
+        pl = plistlib.loads(path.read_bytes())
+    except (OSError, plistlib.InvalidFileException, xml.parsers.expat.ExpatError, ValueError) as exc:
+        return None, None, f"unreadable or malformed LaunchAgent plist ({path}): {exc}"
+    if not isinstance(pl, dict):
+        return None, None, f"malformed LaunchAgent plist ({path}): top-level object is not a dictionary"
+    return st, pl, None
+
+
+def _load_plist(path: Path) -> tuple[os.stat_result, dict[str, Any]] | None:
+    st, pl, _ = _load_plist_checked(path)
+    return (st, pl) if (st is not None and pl is not None) else None
+
+
+def _run_proc(argv: Sequence[str], *, run: RunFn, timeout: float, label: str, env: Mapping[str, str] | None = None, cwd: str | None = None, scrub: str | None = None) -> subprocess.CompletedProcess[str]:
+    try:
+        return run(list(argv), shell=False, capture_output=True, text=True, check=False, timeout=timeout, **({"env": env} if env is not None else {}), **({"cwd": cwd} if cwd is not None else {}))
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RunnerError(f"{label} failed: {str(exc).replace(scrub, '[REDACTED]') if scrub else exc}") from exc
+
+
+def _build_remote_ssh_command(argv: Sequence[str]) -> str:
+    if argv and argv[0] == "code-mower":
+        return shlex.join(["/bin/sh", "-c", _REMOTE_SSH_EXEC_SH, "sh", *argv])
+    return shlex.join(argv)
+
+
+def _run_ssh_json(host: str, remote_argv: Sequence[str], *, run: RunFn, extras: Mapping[str, str | Path | None] | None = None, timeout: float = SSH_TIMEOUT) -> dict[str, Any]:
+    validated, argv = validate_host(host), list(remote_argv)
+    for flag, val in ((f, str(v)) for f, v in (extras or {}).items() if v is not None):
+        if not val.strip() or any(c in val for c in ("\x00", "\r", "\n")):
+            raise RunnerError(f"invalid {flag}: {val!r}")
+        argv.extend([flag, val])
+    proc = _run_proc(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", validated, _build_remote_ssh_command(argv)], run=run, timeout=timeout, label=f"SSH command to {validated}")
+    try:
+        payload = json.loads(proc.stdout or "")
+    except json.JSONDecodeError:
+        payload = None
+    if isinstance(payload, dict):
+        if proc.returncode == 0:
+            return {**payload, "host": validated}
+        if payload.get("ok") is False or payload.get("error"):
+            return {**payload, "ok": False, "host": validated}
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        raise RunnerError(f"SSH command to {validated} failed: {detail[-1] if detail else f'exit code {proc.returncode}'}")
+    raise RunnerError(f"invalid JSON returned from SSH host {validated}")
+
+
+def _env_stat_sig(st: os.stat_result | None) -> tuple[int, int, int, int, int] | None:
+    return None if st is None else (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _open_safe_dir(path: Path, label: str, *, parent_fd: int | None = None, entry_name: str | None = None) -> int:
+    target: Path | str = entry_name if (parent_fd is not None and entry_name is not None) else path
+    try: st = os.lstat(target, dir_fd=parent_fd) if parent_fd is not None else _lstat(path)  # noqa: E701
+    except FileNotFoundError: st = None  # noqa: E701
+    except OSError as exc: raise RunnerError(f"cannot inspect {label} {path}: {exc.strerror or exc}") from exc  # noqa: E701
+    if st is None: raise RunnerError(f"{label} not found: {path}")  # noqa: E701
+    if stat.S_ISLNK(st.st_mode): raise RunnerError(f"refusing to use symlinked {label}: {path}")  # noqa: E701
+    if not stat.S_ISDIR(st.st_mode): raise RunnerError(f"{label} is not a directory: {path}")  # noqa: E701
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try: dir_fd = os.open(target, flags, dir_fd=parent_fd) if parent_fd is not None else os.open(path, flags)  # noqa: E701
+    except OSError as exc:
+        if exc.errno in {errno.ELOOP, getattr(errno, "EMLINK", -1)}: raise RunnerError(f"refusing to use symlinked {label}: {path}") from exc  # noqa: E701
+        raise RunnerError(f"cannot open {label} {path}: {exc.strerror or exc}") from exc
+    try:
+        dst, euid = os.fstat(dir_fd), (os.geteuid() if hasattr(os, "geteuid") else os.getuid())
+        if not stat.S_ISDIR(dst.st_mode): raise RunnerError(f"{label} is not a directory: {path}")  # noqa: E701
+        if dst.st_uid != euid or (dst.st_mode & 0o022) != 0: raise RunnerError(f"{label} {path} has unsafe ownership or group/world-writable permissions")  # noqa: E701
+        return dir_fd
+    except BaseException:
+        with suppress(OSError): os.close(dir_fd)  # noqa: E701
+        raise
+
+
+def _read_regular_env_bytes(path: Path, label: str, *, mode_policy: str, dir_fd: int | None = None) -> tuple[bytes, int | None, tuple[int, int, int, int, int]]:
+    target: Path | str = path.name if dir_fd is not None else path
+    try: st = os.lstat(target, dir_fd=dir_fd) if dir_fd is not None else _lstat(path)  # noqa: E701
+    except FileNotFoundError: st = None  # noqa: E701
+    except OSError as exc: raise RunnerError(f"cannot inspect {label} {path}: {exc.strerror or exc}") from exc  # noqa: E701
+    if st is None: raise RunnerError(f"{label} not found: {path}")  # noqa: E701
+    if stat.S_ISLNK(st.st_mode): raise RunnerError(f"refusing to read symlinked {label}: {path}")  # noqa: E701
+    if not stat.S_ISREG(st.st_mode): raise RunnerError(f"{label} is not a regular file: {path}")  # noqa: E701
+    o_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try: fd = os.open(target, o_flags, dir_fd=dir_fd) if dir_fd is not None else os.open(path, o_flags)  # noqa: E701
+    except OSError as exc:
+        if exc.errno in {errno.ELOOP, getattr(errno, "EMLINK", -1)}: raise RunnerError(f"refusing to read symlinked {label}: {path}") from exc  # noqa: E701
+        if exc.errno == errno.ENOENT: raise RunnerError(f"{label} not found: {path}") from exc  # noqa: E701
+        raise RunnerError(f"cannot open {label} {path}: {exc.strerror or exc}") from exc
+    mode: int | None = None
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode): raise RunnerError(f"{label} is not a regular file: {path}")  # noqa: E701
+        if fst.st_size > MAX_ENV_FILE_BYTES: raise RunnerError(f"{label} {path} exceeds maximum size ({MAX_ENV_FILE_BYTES} bytes)")  # noqa: E701
+        if os.name == "posix":
+            euid, mode = (os.geteuid() if hasattr(os, "geteuid") else os.getuid()), stat.S_IMODE(fst.st_mode)
+            if fst.st_uid != euid: raise RunnerError(f"{label} {path} is not owned by current user")  # noqa: E701
+            if mode_policy == "0600" and ((mode & 0o077) != 0 or mode not in {0o600, 0o400}): raise RunnerError(f"{label} {path} has unsafe permissions {mode:04o} (expected 0600); run: chmod 600 {shlex.quote(str(path))}")  # noqa: E701
+            if mode_policy == "private" and (mode & 0o022) != 0: raise RunnerError(f"{label} {path} has group/world-writable permissions {mode:04o}")  # noqa: E701
+        sig = (fst.st_dev, fst.st_ino, fst.st_size, fst.st_mtime_ns, fst.st_ctime_ns)
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1; raw = fh.read(MAX_ENV_FILE_BYTES + 1)  # noqa: E702
+    except OSError as exc: raise RunnerError(f"cannot read {label} {path}: {exc.strerror or exc}") from exc  # noqa: E701
+    finally:
+        if fd >= 0:
+            with suppress(OSError): os.close(fd)  # noqa: E701
+    if len(raw) > MAX_ENV_FILE_BYTES: raise RunnerError(f"{label} {path} exceeds maximum size ({MAX_ENV_FILE_BYTES} bytes)")  # noqa: E701
+    return raw, mode, sig
+
+
+def _decode_env_text(raw: bytes, label: str) -> str:
+    if b"\x00" in raw or b"\r" in raw: raise RunnerError(f"{label}: contains forbidden NUL or CR character")  # noqa: E701
+    try: return raw.decode("utf-8")  # noqa: E701
+    except UnicodeDecodeError as exc: raise RunnerError(f"{label}: is not valid UTF-8") from exc  # noqa: E701
+
+
+def _parse_strict_shared_env(raw: bytes, label: str) -> dict[str, str]:
+    text, parsed = _decode_env_text(raw, label), {}
+    for lineno, line in enumerate(text.split("\n"), start=1):
+        if any(c in _UNICODE_LINE_SEPS for c in line): raise RunnerError(f"{label}:{lineno}: contains forbidden multiline separator")  # noqa: E701
+        if not (s := line.strip()) or s.startswith("#"): continue  # noqa: E701
+        if "=" not in line: raise RunnerError(f"{label}:{lineno}: malformed line (missing '=')")  # noqa: E701
+        key, raw_val = line.split("=", 1)
+        if not _STRICT_ENV_KEY_RE.fullmatch(key): raise RunnerError(f"{label}:{lineno}: invalid env key (must match ^[A-Z_][A-Z0-9_]*$)")  # noqa: E701
+        if key in parsed: raise RunnerError(f"{label}:{lineno}: duplicate env key {key}")  # noqa: E701
+        if any(ord(c) < 32 or ord(c) == 127 for c in raw_val): raise RunnerError(f"{label}:{lineno}: forbidden control character in value for {key}")  # noqa: E701
+        if raw_val.startswith(('"', "'")):
+            q = raw_val[0]
+            if len(raw_val) < 2 or raw_val[-1] != q or q in raw_val[1:-1] or (q == '"' and "\\" in raw_val[1:-1]):
+                raise RunnerError(f"{label}:{lineno}: malformed or unbalanced quotes in value for {key}")
+            val = raw_val[1:-1]
+        elif raw_val.endswith(('"', "'")): raise RunnerError(f"{label}:{lineno}: unbalanced trailing quote in value for {key}")  # noqa: E701
+        else: val = raw_val  # noqa: E701
+        parsed[key] = val
+    if not parsed: raise RunnerError(f"{label}: shared env source contains no entries")  # noqa: E701
+    return parsed
+
+
+@contextmanager
+def _runner_env_lock(r_dir: Path, *, dir_fd: int | None = None) -> Iterator[None]:
+    lock_name = ".env.code-mower-sync.lock"
+    if os.name == "nt":
+        try:
+            with file_locks.exclusive_file_lock(r_dir / lock_name, timeout_seconds=10.0): yield  # noqa: E701
+        except (file_locks.FileLockError, OSError) as exc: raise RunnerError(f"unable to lock runner env in {r_dir}: {exc}") from exc  # noqa: E701
+        return
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    try: fd = os.open(lock_name, flags, 0o600, dir_fd=dir_fd) if dir_fd is not None else os.open(r_dir / lock_name, flags, 0o600)  # noqa: E701
+    except OSError as exc: raise RunnerError(f"unable to lock runner env in {r_dir}: {exc.strerror or exc}") from exc  # noqa: E701
+    try:
+        with os.fdopen(fd, "r+", encoding="utf-8") as handle:
+            fd = -1
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode): raise RunnerError(f"runner env lock path is not a regular file: {r_dir / lock_name}")  # noqa: E701
+            os.fchmod(handle.fileno(), 0o600)
+            with file_locks.exclusive_handle_lock(handle, timeout_seconds=10.0): yield  # noqa: E701
+    except (file_locks.FileLockError, OSError) as exc: raise RunnerError(f"unable to lock runner env in {r_dir}: {exc}") from exc  # noqa: E701
+    finally:
+        if fd >= 0:
+            with suppress(OSError): os.close(fd)  # noqa: E701
+
+
+def _atomic_write_secret_env(path: Path, data: bytes, *, expected_sig: tuple[int, int, int, int, int] | None, dir_fd: int | None = None) -> None:
+    own_dir_fd = False
+    if dir_fd is None:
+        if os.name == "posix":
+            dir_fd, own_dir_fd = _open_safe_dir(path.parent, "runner directory"), True
+        elif (p_st := _lstat(path.parent)) is None or stat.S_ISLNK(p_st.st_mode) or not stat.S_ISDIR(p_st.st_mode):
+            raise RunnerError(f"refusing to write runner .env into non-directory or symlinked parent: {path.parent}")
+    flags, fd, tmp_name = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), None, None
+    try:
+        with _runner_env_lock(path.parent, dir_fd=dir_fd):
+            for _ in range(8):
+                cand_name = f".{path.name}.tmp.{secrets.token_hex(8)}"
+                try: fd, tmp_name = (os.open(cand_name, flags, 0o600, dir_fd=dir_fd) if dir_fd is not None else os.open(path.parent / cand_name, flags, 0o600)), cand_name; break  # noqa: E701, E702
+                except FileExistsError: continue  # noqa: E701
+            if fd is None or tmp_name is None: raise RunnerError(f"failed to allocate temporary file for {path}")  # noqa: E701
+            if os.name == "posix": os.fchmod(fd, 0o600)  # noqa: E701
+            with os.fdopen(fd, "wb") as fh:
+                fd = None; fh.write(data); fh.flush(); os.fsync(fh.fileno())  # noqa: E702
+            try: now_st = os.lstat(path.name, dir_fd=dir_fd) if dir_fd is not None else _lstat(path)  # noqa: E701
+            except FileNotFoundError: now_st = None  # noqa: E701
+            if now_st is not None and (stat.S_ISLNK(now_st.st_mode) or not stat.S_ISREG(now_st.st_mode)): raise RunnerError(f"refusing to overwrite non-regular or symlinked runner .env: {path}")  # noqa: E701
+            if _env_stat_sig(now_st) != expected_sig: raise RunnerError(f"concurrent modification detected for {path}; re-run sync-env")  # noqa: E701
+            if dir_fd is not None: os.replace(tmp_name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)  # noqa: E701
+            else: os.replace(path.parent / tmp_name, path)  # noqa: E701
+            tmp_name = None
+            if dir_fd is not None:
+                with suppress(OSError): os.fsync(dir_fd)  # noqa: E701
+                fst = os.lstat(path.name, dir_fd=dir_fd)
+                if stat.S_ISLNK(fst.st_mode) or not stat.S_ISREG(fst.st_mode) or stat.S_IMODE(fst.st_mode) != 0o600: raise RunnerError(f"post-write permission verification failed for {path} (expected regular file mode 0600)")  # noqa: E701
+    except (RunnerError, OSError) as exc:
+        if fd is not None:
+            with suppress(OSError): os.close(fd)  # noqa: E701
+        if tmp_name is not None:
+            with suppress(OSError): os.unlink(tmp_name, dir_fd=dir_fd) if dir_fd is not None else os.unlink(path.parent / tmp_name)  # noqa: E701
+        if isinstance(exc, RunnerError): raise  # noqa: E701
+        raise RunnerError(f"failed to write {path}: {exc.strerror or exc}") from exc
+    finally:
+        if own_dir_fd and dir_fd is not None:
+            with suppress(OSError): os.close(dir_fd)  # noqa: E701
