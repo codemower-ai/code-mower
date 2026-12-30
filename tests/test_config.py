@@ -60,4 +60,44 @@ class BlockerSeveritiesConfigTests(unittest.TestCase):
             issues = [i for i in cfg_mod.validate_config({**base, "branch_protection": bad_bp}) if i.path.startswith("branch_protection")]
             with self.assertRaises(ValueError, msg=repr(bad_bp)) as exc_ctx: cfg_mod.branch_protection_from_config({"branch_protection": bad_bp})  # noqa: E701
             self.assertTrue(len(issues) >= 1 and "SECRET_BAD_TOKEN" not in str(issues) and "SECRET_BAD_TOKEN" not in str(exc_ctx.exception), msg=repr(bad_bp))
+
+    def test_trusted_loader_fails_closed_on_ambiguous_or_legacy_base_config(self) -> None:
+        sha = "deadbeef" * 5
+        ambig_ls = f"100644 blob {'a' * 40} 30\t.code-mower/policy.yml\n100644 blob {'b' * 40} 30\tcode-mower.yml\n"
+        legacy_ls = f"100644 blob {'b' * 40} 30\tcode-mower.yml\n"
+        with self.assertRaisesRegex(cfg_mod.ConfigError, "ambiguous base config"):
+            cfg_mod.read_trusted_repo_config(Path("."), sha, lambda _r, _a: ambig_ls)
+        with self.assertRaisesRegex(cfg_mod.ConfigError, "legacy code-mower.yml is unsupported"):
+            cfg_mod.read_trusted_repo_config(Path("."), sha, lambda _r, _a: legacy_ls)
+        for ls in (ambig_ls, legacy_ls):
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                loaded = cfg_mod.load_trusted_blocker_severities(Path("."), sha, lambda _r, _a, out=ls: out)
+            self.assertEqual(loaded, frozenset({"P0", "P1", "P2"}))
+
+    def test_validate_config_v2_raw_lanes_and_cli_plan_contract(self) -> None:
+        import json
+        import tempfile
+        from contextlib import redirect_stdout
+        self.assertEqual(cfg_mod.validate_config({"version": 2, "preset": "team"}), [])
+        self.assertTrue(any(i.path == "policy" for i in cfg_mod.validate_config({"version": 2, "preset": "invalid"})))
+        base = cfg_mod.load_config(STARTER_CONFIG)
+        bad_lane = {**base, "lanes": {**base["lanes"], "codex": {**base["lanes"]["codex"], "informational": True, "merge_authority": True}}}
+        self.assertTrue(any(i.path == "lanes.codex" for i in cfg_mod.validate_config(bad_lane)))
+        with tempfile.TemporaryDirectory() as tmp:
+            pol = Path(tmp) / ".code-mower" / "policy.yml"
+            pol.parent.mkdir(parents=True)
+            pol.write_text("version: 2\npreset: solo\nlanes: [codex, claude]\ngate_publisher: cloud_app\n", encoding="utf-8")
+            out_val, out_json, out_txt = io.StringIO(), io.StringIO(), io.StringIO()
+            with redirect_stdout(out_val):
+                self.assertEqual(cfg_mod.main([str(pol), "--validate-only"]), 0)
+            self.assertIn("Code Mower config OK", out_val.getvalue())
+            with redirect_stdout(out_json):
+                self.assertEqual(cfg_mod.main([str(pol), "--json"]), 0)
+            plan_data = json.loads(out_json.getvalue())
+            for key in ("project", "state_dir", "repositories", "lanes", "labels", "profiles", "gate_publisher"):
+                self.assertIn(key, plan_data)
+            with redirect_stdout(out_txt):
+                self.assertEqual(cfg_mod.main([str(pol)]), 0)
+            self.assertIn("Code Mower config plan", out_txt.getvalue())
 if __name__ == "__main__": unittest.main()  # noqa: E701

@@ -368,6 +368,21 @@ class DoctorProviderReviewHygieneTests(unittest.TestCase):
             self.assertEqual(check.detail["gate_publisher"], "cloud_app")
             self.assertEqual(check.detail["unverified_gate_workflows"], [rel])
 
+    def test_thin_reusable_gate_installation_passes_review_hygiene(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            wf = repo_root / ".github/workflows/code-mower.yml"
+            wf.parent.mkdir(parents=True)
+            wf.write_text(
+                "name: Code Mower\non:\n  pull_request_target:\njobs:\n  gate:\n"
+                "    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v3.5.0\n"
+                "    with:\n      runtime_ref: v3.5.0\n      lane_profile: thin\n",
+                encoding="utf-8",
+            )
+            check = check_review_hygiene("codex", {"merge_authority": True}, repo_root=repo_root, profile_id="thin")
+        self.assertEqual(check.status, "pass")
+        self.assertTrue(check.detail["thin_gate_caller"])
+
 
 if __name__ == "__main__":
     unittest.main()

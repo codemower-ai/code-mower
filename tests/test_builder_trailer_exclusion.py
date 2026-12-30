@@ -492,6 +492,37 @@ class BuilderTrailerExclusionTests(unittest.TestCase):
                 if isinstance(io_obj, StackedApiIO):
                     self.assertEqual(io_obj.commit_calls, 2)
 
+    def test_validate_config_rejects_malformed_and_conflicting_builder_trailers(self) -> None:
+        from copy import deepcopy
+        from code_mower import config as cm_config
+
+        base_cfg = policy()
+        self.assertEqual(cm_config.validate_config(base_cfg), [])
+
+        valid_cfg = deepcopy(base_cfg)
+        valid_cfg["builder_identity"]["trailers"] = {
+            "CODE_MOWER_BUILDER:my_bot": "claude_audit",
+            "CODE_MOWER_BUILDER:my-bot": "claude",
+            "CODE_MOWER_BUILDER:foo_bar": "Codex",
+            "CODE_MOWER_BUILDER:foo-bar": "codex",
+        }
+        self.assertEqual(cm_config.validate_config(valid_cfg), [])
+        self.assertEqual(dict(lineage_identity(valid_cfg).trailers)["foo-bar"], "codex")
+
+        for bad_key in ("my-bot", "CODE_MOWER_BUILDER:", "CODE_MOWER_BUILDER:!!!", "CODE_MOWER_BUILDER:a:b"):
+            bad_cfg = deepcopy(base_cfg)
+            bad_cfg["builder_identity"]["trailers"] = {bad_key: "claude"}
+            issues = cm_config.validate_config(bad_cfg)
+            self.assertTrue(any(issue.path == f"builder_identity.trailers.{bad_key}" for issue in issues), (bad_key, issues))
+
+        conflict_cfg = deepcopy(base_cfg)
+        conflict_cfg["builder_identity"]["trailers"] = {
+            "CODE_MOWER_BUILDER:my_bot": "claude",
+            "CODE_MOWER_BUILDER:my-bot": "codex",
+        }
+        issues = cm_config.validate_config(conflict_cfg)
+        self.assertTrue(any("conflicts with normalized trailer alias" in issue.message for issue in issues), issues)
+
     def test_acquire_uses_pr_base_sha_when_policy_base_differs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"

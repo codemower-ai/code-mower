@@ -18,10 +18,12 @@ if __package__ in {None, "", "tools"}:
         from tools import audit_limits
     except ImportError:  # pragma: no cover - direct script execution fallback.
         import audit_limits  # type: ignore
+    import branch_policy  # type: ignore
     import context_contract  # type: ignore
     import policy_profiles  # type: ignore
+    import vendor_families  # type: ignore
 else:  # pragma: no cover - exercised after package extraction.
-    from . import audit_limits, context_contract, policy_profiles
+    from . import audit_limits, branch_policy, context_contract, policy_profiles, vendor_families
 
 
 ALLOWED_AUDIT_KEYS = {
@@ -51,6 +53,14 @@ ALLOWED_BRANCH_PROTECTION_STAGES = ("auto", "ci", "gate")
 _APPROVALS_STR_RE = re.compile(r"^[0-6]$")
 SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 SAFE_GITHUB_LOGIN_RE = re.compile(r"^(?!-)(?!.*--)[A-Za-z0-9-]{1,39}(?<!-)(?:\[bot\])?$")
+_ALLOWED_LANE_TYPES = frozenset({"audit", "review"})
+_ALLOWED_DRIVERS = frozenset({"local_cli", "manual", "hosted_bridge", "saas_event", "api_model"})
+_ALLOWED_EVENTS = frozenset({"issue_comment", "pull_request_review", "check_run"})
+_UNSAFE_LABEL_CHARS = frozenset({"'", '"', "$", "`", "\n", "\r"})
+_BUILDER_IDENTITY_SECTIONS = frozenset({"labels", "authors", "trailers", "branch_prefixes", "fix_round_mentions"})
+_BUILDER_TRAILER_KEY_RE = re.compile(r"^CODE_MOWER_BUILDER\s*:\s*(.*?)\s*$", re.IGNORECASE)
+_BUILDER_TRAILER_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+_BUILDER_TRAILER_LANE_ALIASES = {**dict(vendor_families.LANE_AUTHOR_ALIASES), "grok_build": "cursor", "claude_audit": "claude", "devin_cli": "devin"}
 POLICY_SPEC_REL_PATH, LEGACY_CONFIG_REL_PATH = ".code-mower/policy.yml", "code-mower.yml"
 _DOCS_ONLY_ROOT_FILES = frozenset({"LICENSE", "NOTICE"})
 _GIT_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -437,11 +447,13 @@ def parse_trusted_config_blob_size(listing: str, *, expected_path: str = POLICY_
 
 
 def read_trusted_repo_config(local_repo: Path, trusted_ref: str, run_git: Any, *, max_bytes: int = MAX_TRUSTED_CONFIG_BYTES) -> tuple[Mapping[str, Any] | None, str | None]:
-    """Read trusted `.code-mower/policy.yml` (Policy Spec v2) from `trusted_ref`."""
+    """Read trusted `.code-mower/policy.yml` (Policy Spec v2) from `trusted_ref`, failing closed if legacy `code-mower.yml` is present."""
     policy_spec = _import_policy_spec()
-    lines = [ln for ln in str(run_git(local_repo, ["ls-tree", "-l", "--full-tree", trusted_ref, "--", POLICY_SPEC_REL_PATH]) or "").splitlines() if ln.strip()]
+    lines = [ln for ln in str(run_git(local_repo, ["ls-tree", "-l", "--full-tree", trusted_ref, "--", LEGACY_CONFIG_REL_PATH, POLICY_SPEC_REL_PATH]) or "").splitlines() if ln.strip()]
     if not lines: return None, None  # noqa: E701
-    if len(lines) > 1: raise ConfigError("ambiguous base config")  # noqa: E701
+    if len(lines) > 1: raise ConfigError(f"ambiguous base config: both {POLICY_SPEC_REL_PATH} and {LEGACY_CONFIG_REL_PATH} exist")  # noqa: E701
+    if not lines[0].endswith(f"\t{POLICY_SPEC_REL_PATH}"):
+        raise ConfigError(f"legacy {LEGACY_CONFIG_REL_PATH} is unsupported in v4.0; migrate to {POLICY_SPEC_REL_PATH}")
     if parse_trusted_config_blob_size(lines[0], expected_path=POLICY_SPEC_REL_PATH, max_bytes=max_bytes) is None: return None, None  # noqa: E701
     raw_text = str(run_git(local_repo, ["show", f"{trusted_ref}:{POLICY_SPEC_REL_PATH}"]) or "")
     if len(raw_text.encode("utf-8")) > max_bytes: raise ConfigError(f"repository {POLICY_SPEC_REL_PATH} exceeds maximum config size")  # noqa: E701
@@ -592,6 +604,167 @@ def branch_protection_from_config(config: Mapping[str, Any] | None) -> BranchPro
     return BranchProtectionConfig(enabled=enabled, strict=strict, require_pr=require_pr, required_approvals=approvals, required_checks=parse_branch_protection_required_checks(raw_bp["required_checks"]) if "required_checks" in raw_bp else "auto", require_gate=parse_branch_protection_stage(raw_bp["require_gate"]) if "require_gate" in raw_bp else "auto")
 
 
+def _is_safe_label(value: Any) -> bool:
+    return isinstance(value, str) and bool(value) and not any(ch in _UNSAFE_LABEL_CHARS for ch in value)
+
+
+def _validate_builder_identity_and_decisions(config: Mapping[str, Any], issues: list[ConfigIssue]) -> None:
+    if config.get("merge_authority_excludes_author") is not None and not isinstance(config.get("merge_authority_excludes_author"), bool):
+        issues.append(ConfigIssue("merge_authority_excludes_author", "must be true or false"))
+    if (raw_bi := config.get("builder_identity")) is not None:
+        if not isinstance(raw_bi, Mapping):
+            issues.append(ConfigIssue("builder_identity", "must be a mapping"))
+        else:
+            for section, values in raw_bi.items():
+                sp = f"builder_identity.{section}"
+                if section not in _BUILDER_IDENTITY_SECTIONS:
+                    issues.append(ConfigIssue(sp, "must be labels, authors, trailers, branch_prefixes, or fix_round_mentions"))
+                    continue
+                if not isinstance(values, Mapping):
+                    issues.append(ConfigIssue(sp, "must be a mapping"))
+                    continue
+                seen_trailers: dict[str, str] = {}
+                for key, val in values.items():
+                    ip = f"{sp}.{key}"
+                    if section == "fix_round_mentions":
+                        if not isinstance(key, str) or not SAFE_IDENTIFIER_RE.fullmatch(key) or not isinstance(val, str) or not val:
+                            issues.append(ConfigIssue(ip, "must map safe lane identifier to non-empty mention string"))
+                        continue
+                    if section == "trailers":
+                        m = _BUILDER_TRAILER_KEY_RE.match(key.strip()) if isinstance(key, str) else None
+                        tok = re.sub(r"[\s_]+", "-", m.group(1).strip().lower()) if m and m.group(1) else ""
+                        if not tok or not _BUILDER_TRAILER_TOKEN_RE.fullmatch(tok):
+                            issues.append(ConfigIssue(ip, "must match CODE_MOWER_BUILDER:<token> with alphanumeric/hyphen/underscore token"))
+                        if not isinstance(val, str) or not SAFE_IDENTIFIER_RE.fullmatch(val):
+                            issues.append(ConfigIssue(ip, "must name a safe lane identifier"))
+                        elif tok:
+                            norm_lane = vendor_families.normalize_vendor_token(val)
+                            target = _BUILDER_TRAILER_LANE_ALIASES.get(norm_lane, norm_lane)
+                            if (prev := seen_trailers.get(tok)) is not None and prev != target:
+                                issues.append(ConfigIssue(ip, f"conflicts with normalized trailer alias {tok!r} -> {prev!r}"))
+                            else:
+                                seen_trailers[tok] = target
+                        continue
+                    if (section == "labels" and not _is_safe_label(str(key))) or (section == "authors" and not SAFE_GITHUB_LOGIN_RE.fullmatch(str(key))) or (section == "branch_prefixes" and not str(key)):
+                        issues.append(ConfigIssue(ip, f"invalid {section} key"))
+                    if not isinstance(val, str) or not SAFE_IDENTIFIER_RE.fullmatch(val):
+                        issues.append(ConfigIssue(ip, "must name a safe lane identifier"))
+    if (raw_dec := config.get("decisions")) is not None:
+        if not isinstance(raw_dec, Mapping):
+            issues.append(ConfigIssue("decisions", "must be a mapping"))
+        else:
+            for k in raw_dec:
+                if k != "authorities":
+                    issues.append(ConfigIssue(f"decisions.{k}", "must be authorities"))
+            if (auths := raw_dec.get("authorities")) is not None:
+                if not isinstance(auths, list):
+                    issues.append(ConfigIssue("decisions.authorities", "must be a list"))
+                else:
+                    for idx, auth in enumerate(auths):
+                        if not isinstance(auth, str) or not SAFE_GITHUB_LOGIN_RE.fullmatch(auth):
+                            issues.append(ConfigIssue(f"decisions.authorities[{idx}]", "must be a valid GitHub login"))
+
+
+def _validate_repositories_and_lanes(config: Mapping[str, Any], issues: list[ConfigIssue], *, transports_valid: bool) -> None:
+    from .participants import configured_transports
+    from .provider_capabilities import lane_transport
+
+    if isinstance(repos := config.get("repositories"), list):
+        seen_repos: set[str] = set()
+        for idx, repo in enumerate(repos):
+            rp = f"repositories[{idx}]"
+            if not isinstance(repo, Mapping):
+                issues.append(ConfigIssue(rp, "must be a mapping"))
+                continue
+            slug = repo.get("slug")
+            if not isinstance(slug, str) or not slug:
+                issues.append(ConfigIssue(f"{rp}.slug", "must be a non-empty string"))
+            elif slug.lower() in seen_repos:
+                issues.append(ConfigIssue(f"{rp}.slug", f"duplicate repository {slug}"))
+            else:
+                seen_repos.add(slug.lower())
+            if not isinstance(repo.get("default_branch"), str) or not repo.get("default_branch"):
+                issues.append(ConfigIssue(f"{rp}.default_branch", "must be a non-empty string"))
+            if (dp := repo.get("delivery_policy")) is not None:
+                dp_path = f"{rp}.delivery_policy"
+                if not isinstance(dp, Mapping):
+                    issues.append(ConfigIssue(dp_path, "must be a mapping"))
+                else:
+                    for k in dp:
+                        if k != "branch_template":
+                            issues.append(ConfigIssue(f"{dp_path}.{k}", "must be branch_template"))
+                    if "branch_template" not in dp:
+                        issues.append(ConfigIssue(f"{dp_path}.branch_template", "is required"))
+                    else:
+                        try:
+                            branch_policy.compile_template(dp.get("branch_template"))
+                        except branch_policy.BranchPolicyError as exc:
+                            issues.append(ConfigIssue(f"{dp_path}.branch_template", str(exc)))
+
+    lanes = config.get("lanes")
+    if isinstance(lanes, Mapping):
+        all_labels: dict[str, str] = {}
+        for lane_id, lane in lanes.items():
+            lp = f"lanes.{lane_id}"
+            if not isinstance(lane_id, str) or not SAFE_IDENTIFIER_RE.fullmatch(lane_id):
+                issues.append(ConfigIssue(lp, "must be a safe identifier"))
+            if not isinstance(lane, Mapping):
+                issues.append(ConfigIssue(lp, "must be a mapping"))
+                continue
+            if lane.get("type") not in _ALLOWED_LANE_TYPES:
+                issues.append(ConfigIssue(f"{lp}.type", f"must be one of {sorted(_ALLOWED_LANE_TYPES)}"))
+            if lane.get("driver") not in _ALLOWED_DRIVERS:
+                issues.append(ConfigIssue(f"{lp}.driver", f"must be one of {sorted(_ALLOWED_DRIVERS)}"))
+            if not isinstance(lane.get("provider"), str) or not lane.get("provider"):
+                issues.append(ConfigIssue(f"{lp}.provider", "must be a non-empty string"))
+            if lane.get("informational") and lane.get("merge_authority"):
+                issues.append(ConfigIssue(lp, "informational lanes must not also have merge_authority"))
+            if lane.get("driver") == "saas_event":
+                if not isinstance(lane.get("adapter"), str) or not SAFE_IDENTIFIER_RE.fullmatch(lane["adapter"]):
+                    issues.append(ConfigIssue(f"{lp}.adapter", "must be a safe identifier"))
+                ev = lane.get("events")
+                if not isinstance(ev, list) or not ev or any(e not in _ALLOWED_EVENTS for e in ev):
+                    issues.append(ConfigIssue(f"{lp}.events", f"saas_event lanes require events from {sorted(_ALLOWED_EVENTS)}"))
+            labels = lane.get("labels")
+            if not isinstance(labels, Mapping):
+                issues.append(ConfigIssue(f"{lp}.labels", "must be a mapping"))
+            else:
+                for lk in ("needs", "done", "blocked"):
+                    lbl = labels.get(lk)
+                    if not _is_safe_label(lbl):
+                        issues.append(ConfigIssue(f"{lp}.labels.{lk}", "must be a safe non-empty label"))
+                    else:
+                        owner = all_labels.setdefault(lbl, f"{lane_id}.{lk}")
+                        if owner != f"{lane_id}.{lk}":
+                            issues.append(ConfigIssue(f"{lp}.labels.{lk}", f"duplicates {owner}"))
+            try:
+                lane_transport(lane_id, lane, config=config)
+            except ConfigError as exc:
+                issues.append(ConfigIssue(lp, str(exc)))
+
+    if isinstance(profiles := config.get("profiles"), Mapping):
+        for profile_id, prof in profiles.items():
+            pp = f"profiles.{profile_id}"
+            if transports_valid:
+                try:
+                    configured_transports(config, profile=profile_id)
+                except ConfigError as exc:
+                    issues.append(ConfigIssue(pp, str(exc)))
+            if not isinstance(prof, Mapping):
+                issues.append(ConfigIssue(pp, "must be a mapping"))
+                continue
+            if not isinstance(prof.get("description"), str) or not prof.get("description"):
+                issues.append(ConfigIssue(f"{pp}.description", "must be a non-empty string"))
+            if not isinstance(p_lanes := prof.get("lanes"), list):
+                issues.append(ConfigIssue(f"{pp}.lanes", "must be a list"))
+            elif isinstance(lanes, Mapping):
+                for idx, lid in enumerate(p_lanes):
+                    if not isinstance(lid, str) or not lid:
+                        issues.append(ConfigIssue(f"{pp}.lanes[{idx}]", "must be a non-empty string"))
+                    elif lid not in lanes:
+                        issues.append(ConfigIssue(f"{pp}.lanes", f"unknown lane {lid!r}"))
+
+
 def validate_config(config: Mapping[str, Any]) -> list[ConfigIssue]:
     """Validate a raw Policy Spec v2 mapping or compiled runtime policy config."""
     if not isinstance(config, Mapping):
@@ -616,7 +789,6 @@ def validate_config(config: Mapping[str, Any]) -> list[ConfigIssue]:
     if not isinstance(config.get("lanes"), Mapping):
         issues.append(ConfigIssue("lanes", "must be a mapping"))
     from .participants import configured_participants, configured_transports
-    from .provider_capabilities import lane_transport
 
     for fn in (lambda: configured_participants(config), lambda: configured_transports(config, profile=None)):
         try:
@@ -624,6 +796,8 @@ def validate_config(config: Mapping[str, Any]) -> list[ConfigIssue]:
         except ConfigError as exc:
             issues.append(ConfigIssue("session_defaults", str(exc)))
     transports_valid = not any(i.path == "session_defaults" for i in issues)
+
+    _validate_builder_identity_and_decisions(config, issues)
 
     try:
         context_contract.normalize_policy(config.get("context"))
@@ -677,21 +851,7 @@ def validate_config(config: Mapping[str, Any]) -> list[ConfigIssue]:
             except ValueError as exc:
                 issues.append(ConfigIssue(section, str(exc)))
 
-    if isinstance(lanes := config.get("lanes"), Mapping):
-        for lane_id, lane in lanes.items():
-            if isinstance(lane, Mapping):
-                try:
-                    lane_transport(lane_id, lane, config=config)
-                except ConfigError as exc:
-                    issues.append(ConfigIssue(f"lanes.{lane_id}", str(exc)))
-
-    if transports_valid and isinstance(profiles := config.get("profiles"), Mapping):
-        for profile_id in profiles:
-            try:
-                configured_transports(config, profile=profile_id)
-            except ConfigError as exc:
-                issues.append(ConfigIssue(f"profiles.{profile_id}", str(exc)))
-
+    _validate_repositories_and_lanes(config, issues, transports_valid=transports_valid)
     return issues
 
 
@@ -699,10 +859,43 @@ def _format_issues(issues: Iterable[ConfigIssue]) -> str:
     return "\n".join(f"- {issue.path}: {issue.message}" for issue in issues)
 
 
+def _render_config_plan(cfg: Mapping[str, Any], *, target: Path, fmt: str) -> RenderedPlan:
+    from .provider_capabilities import normalize_config
+
+    normalized = normalize_config(cfg)
+    project = normalized.get("project") if isinstance(normalized.get("project"), Mapping) else {}
+    repos = normalized.get("repositories") if isinstance(normalized.get("repositories"), list) else []
+    lanes = normalized.get("lanes") if isinstance(normalized.get("lanes"), Mapping) else {}
+    profiles = normalized.get("profiles") if isinstance(normalized.get("profiles"), Mapping) else {}
+    labels: list[str] = []
+    lane_data: dict[str, Any] = {}
+    for lid, lane in lanes.items():
+        if not isinstance(lane, Mapping):
+            continue
+        lbls = lane.get("labels") if isinstance(lane.get("labels"), Mapping) else {}
+        labels.extend(str(lbls[k]) for k in ("needs", "done", "blocked") if k in lbls)
+        flags = [f for f, on in (("merge-authority", lane.get("merge_authority")), ("informational", lane.get("informational")), ("opt-in", lane.get("enabled_by_default") is False)) if on]
+        lane_data[str(lid)] = {"driver": lane.get("driver", ""), "provider": lane.get("provider", ""), "labels": dict(lbls), "flags": ", ".join(flags) or "standard", **{k: lane[k] for k in ("product", "transport", "capabilities") if k in lane}}
+    data = {
+        "config": str(target),
+        "format": fmt,
+        "gate_publisher": gate_publisher_from_config(normalized),
+        "project": project.get("name", ""),
+        "state_dir": project.get("state_dir", ""),
+        "repositories": list(repos),
+        "lanes": lane_data,
+        "labels": sorted(set(labels)),
+        "profiles": {str(pid): {"description": p.get("description", ""), "lanes": p.get("lanes", [])} for pid, p in profiles.items() if isinstance(p, Mapping)},
+    }
+    lines = [f"Code Mower config plan ({fmt}: {target})", f"Project: {data['project']}", f"Gate publisher: {data['gate_publisher']}", "Lanes:"]
+    lines.extend(f"- {lid}: {info['driver']} provider={info['provider']} [{info['flags']}]" for lid, info in lane_data.items())
+    return RenderedPlan(text="\n".join(lines) + "\n", data=data)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", nargs="?", default=POLICY_SPEC_REL_PATH)
-    parser.add_argument("--json", action="store_true", help="emit validated policy summary as JSON")
+    parser.add_argument("--json", action="store_true", help="emit config plan as JSON")
     parser.add_argument("--validate-only", action="store_true", help="only validate the config")
     args = parser.parse_args(argv)
 
@@ -715,20 +908,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.validate_only:
             print("Code Mower config OK")
             return 0
+        plan = _render_config_plan(cfg, target=target, fmt=fmt)
     except (ConfigError, OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
-    summary = {
-        "config": str(target),
-        "format": fmt,
-        "gate_publisher": gate_publisher_from_config(cfg),
-        "lanes": sorted(cfg["lanes"]) if isinstance(cfg.get("lanes"), Mapping) else [],
-    }
     if args.json:
-        print(json.dumps(summary, indent=2, sort_keys=True))
+        print(json.dumps(plan.data, indent=2, sort_keys=True))
     else:
-        print(f"Code Mower config OK ({fmt}: {target})")
+        print(plan.text, end="")
     return 0
 
 
