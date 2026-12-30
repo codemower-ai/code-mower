@@ -115,4 +115,61 @@ class BlockerSeveritiesConfigTests(unittest.TestCase):
         self.assertTrue({"tracker.jira_cloud.mutations", "tracker.jira_cloud.sync", "tracker.jira_cloud.status_category_map"} <= {i.path for i in cfg_mod.validate_config(bad_jc)})
         bad_os = {**base, "owner_surface": {"local_audit_runner_labels": ["self-hosted", 123, ""], "weekly_cron": "bad cron", "phase_labels": ["$(evil)"]}}
         self.assertTrue({"owner_surface.local_audit_runner_labels", "owner_surface.weekly_cron", "owner_surface.phase_labels[0]"} <= {i.path for i in cfg_mod.validate_config(bad_os)})
+
+    def test_issue_1652_null_profiles_default_parity_and_trigger_policy_plan(self) -> None:
+        import json
+        import tempfile
+        from contextlib import chdir, redirect_stdout
+
+        base = cfg_mod.load_config(STARTER_CONFIG)
+        # (a) Explicit null profiles must fail schema validation, while omitted profiles stays valid.
+        null_prof_issues = [i for i in cfg_mod.validate_config({**base, "profiles": None}) if i.path == "profiles"]
+        self.assertEqual(len(null_prof_issues), 1)
+        self.assertEqual(null_prof_issues[0].message, "must be a mapping")
+        omitted_prof = {k: v for k, v in base.items() if k != "profiles"}
+        self.assertEqual(cfg_mod.validate_config(omitted_prof), [])
+
+        # (b) Default `config validate` / `config plan` rejects legacy code-mower.yml (parity with read_trusted_repo_config).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            legacy_v1 = root / "code-mower.yml"
+            legacy_v1.write_text(STARTER_CONFIG.read_text(encoding="utf-8"), encoding="utf-8")
+            for argv in (["--validate-only"], []):
+                err_buf = io.StringIO()
+                with chdir(root), redirect_stderr(err_buf):
+                    self.assertEqual(cfg_mod.main(argv), 1)
+                self.assertIn("legacy code-mower.yml is unsupported in v4.0", err_buf.getvalue())
+            # Even v2 YAML placed in legacy code-mower.yml is rejected by default validation (parity with trusted audits).
+            legacy_v1.write_text("version: 2\npreset: solo\n", encoding="utf-8")
+            err_v2_legacy = io.StringIO()
+            with chdir(root), redirect_stderr(err_v2_legacy):
+                self.assertEqual(cfg_mod.main(["--validate-only"]), 1)
+            self.assertIn("legacy code-mower.yml is unsupported in v4.0", err_v2_legacy.getvalue())
+            # Explicit config path still validates and plans starter v1 configs, preserving non-default trigger policies.
+            legacy_v1.write_text(STARTER_CONFIG.read_text(encoding="utf-8"), encoding="utf-8")
+            out_explicit = io.StringIO()
+            with redirect_stdout(out_explicit):
+                self.assertEqual(cfg_mod.main([str(legacy_v1), "--validate-only"]), 0)
+            self.assertIn("Code Mower config OK", out_explicit.getvalue())
+            # Valid .code-mower/policy.yml passes default validation once legacy file is removed.
+            legacy_v1.unlink()
+            pol = root / ".code-mower" / "policy.yml"
+            pol.parent.mkdir(parents=True)
+            pol.write_text("version: 2\npreset: solo\nlanes: [codex, claude]\n", encoding="utf-8")
+            out_default = io.StringIO()
+            with chdir(root), redirect_stdout(out_default):
+                self.assertEqual(cfg_mod.main(["--validate-only"]), 0)
+            self.assertIn("Code Mower config OK", out_default.getvalue())
+
+        # (c) `config plan` preserves non-default lane trigger policies while omitting default `label`.
+        out_json, out_txt = io.StringIO(), io.StringIO()
+        with redirect_stdout(out_json):
+            self.assertEqual(cfg_mod.main([str(STARTER_CONFIG), "--json"]), 0)
+        plan_data = json.loads(out_json.getvalue())
+        self.assertIn("trigger=manual", plan_data["lanes"]["claude_review"]["flags"])
+        self.assertNotIn("trigger=", plan_data["lanes"]["antigravity_cli"]["flags"])
+        self.assertNotIn("trigger=", plan_data["lanes"]["codex"]["flags"])
+        with redirect_stdout(out_txt):
+            self.assertEqual(cfg_mod.main([str(STARTER_CONFIG)]), 0)
+        self.assertIn("trigger=manual", out_txt.getvalue())
 if __name__ == "__main__": unittest.main()  # noqa: E701

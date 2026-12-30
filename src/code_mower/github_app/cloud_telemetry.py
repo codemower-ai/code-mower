@@ -11,7 +11,7 @@ from urllib import error as urlerror, parse as urlparse, request as urlrequest
 from .. import audit_publication as publication
 from ..cloud_client.bundle import UNSAFE_METADATA_VALUE_PATTERNS, validate_metadata_payload
 from ..cloud_client.events import EVENT_SCHEMA, utc_now
-from ..cloud_client.upload import build_event_upload_payload
+from ..cloud_client.upload import INGEST_ONLY_RECEIPT_KEYS, build_event_upload_payload, nonneg_int, valid_ingest_receipt
 from .audit_dispatch import SEVERITY_COUNT_KEYS, AuditVerdictPayload, _normalize_head_sha, _normalize_lane, _normalize_pr_number, _normalize_repo, sanitize_duration_seconds, sanitize_telemetry_effort, sanitize_telemetry_model
 
 _LOGGER = logging.getLogger(__name__)
@@ -96,24 +96,38 @@ def build_reviewer_run_upload_payload(
     }
     return build_event_upload_payload(events=[event], repo_slug=repo_slug, team_id=safe_team, install_id=safe_install)
 
-def _nonneg_int(val: Any) -> int | None:
-    return val if type(val) is int and val >= 0 else None
-
-def _ingest_response_accepted(parsed: Any, *, event_count: int) -> bool:
-    if not isinstance(parsed, dict) or parsed.get("ok") is not True:
+def _ingest_response_accepted(
+    parsed: Any,
+    *,
+    event_count: int,
+    sent_event_type_counts: Mapping[str, int] | None = None,
+    sent_report_count: int | None = None,
+    sent_report_kinds: frozenset[str] | None = None,
+    sent_report_text_included: bool | None = None,
+) -> bool:
+    if not isinstance(parsed, dict) or parsed.get("ok") is not True or type(event_count) is not int or event_count < 0:
         return False
+    if type(parsed.get("stored")) is bool or bool(set(parsed) & INGEST_ONLY_RECEIPT_KEYS):
+        return valid_ingest_receipt(
+            parsed,
+            sent_event_count=event_count,
+            sent_event_type_counts=sent_event_type_counts,
+            sent_report_count=sent_report_count,
+            sent_report_kinds=sent_report_kinds,
+            sent_report_text_included=sent_report_text_included,
+        )
     if "error" in parsed and parsed["error"] not in (None, ""):
         return False
     if "errors" in parsed and parsed["errors"] not in (None, []):
         return False
     for rej_key in ("rejected", "rejected_count", "failed", "failed_count", "dropped", "dropped_count"):
         if rej_key in parsed and parsed[rej_key] not in (None, []):
-            if _nonneg_int(parsed[rej_key]) != 0:
+            if nonneg_int(parsed[rej_key]) != 0:
                 return False
     dup_vals: list[int] = []
-    for dup_key in ("duplicates", "deduplicated"):
-        if dup_key in parsed and parsed[dup_key] is not None:
-            if (n := _nonneg_int(parsed[dup_key])) is None:
+    for dup_key in ("duplicate", "duplicates", "duplicate_count", "deduplicated"):
+        if dup_key in parsed:
+            if (n := nonneg_int(parsed[dup_key])) is None:
                 return False
             dup_vals.append(n)
     if len(set(dup_vals)) > 1:
@@ -121,8 +135,8 @@ def _ingest_response_accepted(parsed: Any, *, event_count: int) -> bool:
     dup_count = dup_vals[0] if dup_vals else 0
     acc_vals: list[int] = []
     for acc_key in ("accepted", "accepted_count", "stored"):
-        if acc_key in parsed and parsed[acc_key] is not None:
-            if (n := _nonneg_int(parsed[acc_key])) is None:
+        if acc_key in parsed:
+            if (n := nonneg_int(parsed[acc_key])) is None:
                 return False
             acc_vals.append(n)
     if len(set(acc_vals)) > 1:
@@ -203,7 +217,22 @@ class CloudGateTelemetryEmitter:
                     parsed = json.loads(raw.decode("utf-8"))
                     events_val = payload.get("events")
                     event_count = len(events_val) if isinstance(events_val, list) else 0
-                    if not _ingest_response_accepted(parsed, event_count=event_count):
+                    type_counts: dict[str, int] = {}
+                    if isinstance(events_val, list):
+                        for ev in events_val:
+                            if isinstance(ev, Mapping) and isinstance(et := ev.get("event_type"), str) and et.strip():
+                                type_counts[et.strip()] = type_counts.get(et.strip(), 0) + 1
+                    reports_val = payload.get("reports")
+                    report_count = len(reports_val) if isinstance(reports_val, list) else 0
+                    report_kinds = frozenset(k for r in (reports_val if isinstance(reports_val, list) else ()) if isinstance(r, Mapping) and isinstance(rk := r.get("kind"), str) and (k := rk.strip()))
+                    if not _ingest_response_accepted(
+                        parsed,
+                        event_count=event_count,
+                        sent_event_type_counts=type_counts if sum(type_counts.values()) == event_count else None,
+                        sent_report_count=report_count,
+                        sent_report_kinds=report_kinds,
+                        sent_report_text_included=payload.get("upload_mode") == "reports_included",
+                    ):
                         _LOGGER.warning("Cloud Gate telemetry upload rejected (HTTP %s)", status)
                         return False
                     return True

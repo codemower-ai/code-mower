@@ -121,7 +121,7 @@ class ReleaseHygieneDocsAndCliTests(_ReleaseHygieneBase):
         self.assertEqual(
             code_mower_cli.CORE_COMMANDS,
             (
-                "init", "doctor", "policy", "preflight", "app", "worker", "upgrade", "gate",
+                "init", "doctor", "policy", "preflight", "council", "app", "worker", "upgrade", "gate",
                 "replay", "board", "mcp", "smoke",
             ),
         )

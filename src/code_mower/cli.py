@@ -654,6 +654,7 @@ CORE_COMMANDS: tuple[str, ...] = (
     "doctor",
     "policy",
     "preflight",
+    "council",
     "app",
     "worker",
     "upgrade",
