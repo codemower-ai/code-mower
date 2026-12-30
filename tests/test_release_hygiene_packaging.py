@@ -1423,6 +1423,15 @@ class ReleaseHygienePackagingTests(_ReleaseHygieneBase):
         self.assertEqual(check_ids["shipped-runtime-config-valid"]["status"], "fail")
         self.assertTrue(check_ids["shipped-runtime-config-valid"]["detail"]["problems"])
 
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / ".github" / "workflows").mkdir(parents=True)
+            (repo / ".github" / "workflows" / "release-candidate.yml").write_text("name: rc\n", encoding="utf-8")
+            payload = release_readiness.render_release_readiness(repo)
+        missing_check = {c["id"]: c for c in payload["checks"]}["shipped-runtime-config-valid"]
+        self.assertEqual(missing_check["status"], "fail")
+        self.assertIn("missing src/code_mower/templates/code-mower.example.yml", missing_check["detail"]["problems"])
+
     def test_package_install_rehearsal_toy_repo_uses_shared_scratch_identity(
         self,
     ) -> None:

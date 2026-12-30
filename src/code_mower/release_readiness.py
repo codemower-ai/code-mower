@@ -1461,6 +1461,10 @@ def render_release_readiness(repo_path: Path) -> dict[str, Any]:
             runtime_config_problems.append(
                 f"templates/{provider_templates_module.PACKAGED_STARTER_CONFIG_NAME}: {exc}"
             )
+    elif candidate_workflow_used:
+        runtime_config_problems.append(
+            f"missing src/code_mower/templates/{provider_templates_module.PACKAGED_STARTER_CONFIG_NAME}"
+        )
     identity_problems = check_release_identity(repo_path, release_tag)
     package_index_spec = f"code-mower=={version}" if version else ""
     doc_blob = "\n".join(docs.values())
