@@ -1,49 +1,28 @@
-"""Per-repository inspection, file/pagination, policy spec, and pin helpers for `doctor --fleet`."""
+"""Per-repository inspection, file/pagination, policy spec, and branch checks for `doctor --fleet`."""
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
 from urllib import parse as url_parse
-import base64
-import re
 import yaml
 
-from . import config as cm_config, onboarding_v2, policy_spec
+from . import config as cm_config, policy_spec
 from .doctor_checks.github_branch import DEFAULT_GATE_STATUS_CONTEXT, GITHUB_ACTIONS_APP_ID
-from .doctor_checks.models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_WARN, DoctorCheck
+from .doctor_checks.models import STATUS_FAIL, STATUS_PASS, STATUS_WARN, DoctorCheck
 from .fleet_health_checks import MAX_API_PAGES, GhApiFn
 from .fleet_legacy_scan import _is_legacy_cm_workflow_name, _workflow_has_cm_invocation
-from .fleet_thin_upgrade import (
-    MAX_WORKFLOW_FILES,
-    STANDALONE_PIN_PATH,
-    _REQ_RUNTIME_REUSABLES,
-    _SHA40_RE,
-    _STANDALONE_OVR_KEYS,
-    _UPSTREAM_URLS,
-    _safe_ref,
-    _verify_regular_git_path,
-)
+from .fleet_thin_upgrade import MAX_WORKFLOW_FILES, _SHA40_RE, _safe_ref, _verify_regular_git_path
 from .fleet_web_metadata import _norm_ver as _norm_ver, _vers_equal as _vers_equal, check_web_metadata
 
 PruneBranchFn = Callable[[str, str, str, float, str], str | None]
 MAX_FILE_BYTES = 512 * 1024
-CREDENTIAL_SECRET_NAMES = ("CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY", "DISPATCH_TOKEN")
-LABELER_WORKFLOW_NAMES = frozenset({"code-mower-agent-pr-labeler.yml", "code-mower-agent-pr-labeler.yaml"})
-CREDENTIAL_WORKFLOW_NAMES = LABELER_WORKFLOW_NAMES | frozenset({"code-mower.yml", "code-mower.yaml", "code-mower-gate.yml", "code-mower-gate.yaml", "code-mower-pr-ops.yml", "code-mower-pr-ops.yaml", "code-mower-gate-health.yml", "code-mower-gate-health.yaml", "local-audit-request.yml", "local-audit-request.yaml", "local-cli-audit.yml", "local-cli-audit.yaml"})
-_LABELER_APP_ID_RE = re.compile(r"\$\{\{[^}]*\bsecrets\.CODE_MOWER_APP_ID\b[^}]*\}\}", re.IGNORECASE | re.DOTALL)
-_LABELER_APP_KEY_RE = re.compile(r"\$\{\{[^}]*\bsecrets\.CODE_MOWER_APP_PRIVATE_KEY\b[^}]*\}\}", re.IGNORECASE | re.DOTALL)
 MAX_COMPARE_CHECKS = 20
 CONSISTENT_REPO_VARS, RETIRED_REPO_VARS = ("CODE_MOWER_DECISION_AUTHORITIES", "CODE_MOWER_OWNER_LOGIN"), ("CODE_MOWER_CANDIDATE_RUN_ID",)
 MAX_BRANCH_PR_LOOKUPS, CLOSED_PR_LOOKUP_PER_PAGE = MAX_COMPARE_CHECKS, 10
-_WORKFLOW_USES_RE = re.compile(r"""(?m)(?:^\s*(?:-\s+)?|[{,]\s*)['"]?uses['"]?\s*:\s*(?P<q>['"]?)(?i:codemower-ai/code-mower)/\.github/workflows/[A-Za-z0-9._-]+\.ya?ml@(?P<ref>[^\s'"#,}]+)(?P=q)[ \t]*(?:#[ \t]*(?P<comment>\S+)(?:[ \t].*)?)?""")
-_RUNTIME_REF_RE = re.compile(r"""(?m)(?:^\s*|[{,]\s*)['"]?runtime_ref['"]?\s*:\s*(?P<q>['"]?)(?P<ref>[^\s'"#,}]+)(?P=q)[ \t]*(?:#[ \t]*(?P<comment>\S+)(?:[ \t].*)?)?""")
-_STANDALONE_REF_RE = re.compile(r"""(?m)^\s*(?:export[ \t]+)?CODE_MOWER_STANDALONE_REF\s*[:=]\s*(?P<q>['"]?)(?P<ref>[^\s'"#]+)(?P=q)[ \t]*(?:#.*)?$""")
-_STANDALONE_URL_RE = re.compile(r"""(?m)^\s*(?:export[ \t]+)?CODE_MOWER_STANDALONE_REPO_URL\s*[:=]\s*(?P<q>['"]?)(?P<url>[^\s'"#]+)(?P=q)[ \t]*(?:#.*)?$""")
-_STANDALONE_OVR_RE = re.compile(r"""(?m)^\s*(?:export[ \t]+)?CODE_MOWER_STANDALONE_(?:COMMAND|PATH|SOURCE_DIR)\s*=\s*(?:'[^'\r\n]*\S[^'\r\n]*'|"[^"\r\n]*\S[^"\r\n]*"|[^\s'"#]+)[ \t]*(?:#.*)?$""")
-_PYPROJECT_NAME_RE, _PYPROJECT_VER_RE = re.compile(r"""(?m)^\s*name\s*=\s*["']code-mower["']"""), re.compile(r"""(?m)^\s*version\s*=\s*["']([^"']+)["']""")
 
 _POLICY_YAML_ERR_MAP = (
     ("anchors and aliases", "YAML anchors/aliases are not allowed"),
@@ -64,7 +43,6 @@ _POLICY_SCHEMA_ERR_MAP = (
     ("budgets.max_budget_usd", "invalid budgets.max_budget_usd"), ("budgets", "invalid budgets configuration"),
     ("preset", "invalid preset (expected solo, team, or regulated)"),
 )
-_ZERO_WORKFLOW_AUTO_REMOVABLE = frozenset({*onboarding_v2.ZERO_WORKFLOW_OBSOLETE_WORKFLOWS, "code-mower.yml"})
 
 
 def _gh_paginated(gh_api: GhApiFn, endpoint: str, *, timeout: float, item_key: str | None = None, max_pages: int = MAX_API_PAGES, empty_first_page_statuses: tuple[int, ...] = ()) -> tuple[list[Any] | None, bool, str | None]:
@@ -193,92 +171,67 @@ def _sanitize_wf_path(path: str) -> str:
     return cleaned or "<redacted>"
 
 
-def _is_zero_workflow_auto_removable(path: str) -> bool:
-    name = Path(path).name.lower()
-    if not name.endswith((".yml", ".yaml")):
-        return False
-    canonical = f"{name[:-5] if name.endswith('.yaml') else name[:-4]}.yml"
-    return canonical in _ZERO_WORKFLOW_AUTO_REMOVABLE
-
-
-def _evaluate_pins(repo: str, pins: Sequence[Mapping[str, str | None]], read_errors: Mapping[str, str], target_ver: str, target_sha: str | None, *, zero_workflow_policy: policy_spec.PolicySpec | None = None, policy_invalid_error: str | None = None, policy_spec_obj: policy_spec.PolicySpec | None = None, legacy_workflows: Sequence[str] = ()) -> DoctorCheck:
-    cname, safe_ref = f"fleet.repo.{repo}.version_pin", (lambda r: r if (_SHA40_RE.fullmatch(r) or _norm_ver(r) is not None) else "<redacted>")
-    safe_pins = [{"source": str(p.get("source") or ""), "ref": safe_ref(str(p.get("ref") or "")), "comment": _norm_ver(p.get("comment")), "kind": str(p.get("kind") or "version")} for p in pins]
+def _evaluate_pins(
+    repo: str,
+    read_errors: Mapping[str, str],
+    *,
+    zero_workflow_policy: policy_spec.PolicySpec | None = None,
+    policy_invalid_error: str | None = None,
+    policy_spec_obj: policy_spec.PolicySpec | None = None,
+    legacy_workflows: Sequence[str] = (),
+) -> DoctorCheck:
+    cname = f"fleet.repo.{repo}.version_pin"
     if policy_invalid_error is not None and not read_errors:
         return DoctorCheck(
             cname, STATUS_FAIL, f"invalid {policy_spec.POLICY_SPEC_PATH}: {policy_invalid_error}",
-            detail={"repo": repo, "mode": "policy_v2_invalid", "policy_path": policy_spec.POLICY_SPEC_PATH, "policy_error": policy_invalid_error, "read_errors": {policy_spec.POLICY_SPEC_PATH: policy_invalid_error}, "pins": safe_pins},
-            remediation=f"Fix `{policy_spec.POLICY_SPEC_PATH}` or regenerate it with `code-mower init --zero-workflow`.",
+            detail={"repo": repo, "mode": "policy_v2_invalid", "policy_path": policy_spec.POLICY_SPEC_PATH, "policy_error": policy_invalid_error, "read_errors": {policy_spec.POLICY_SPEC_PATH: policy_invalid_error}},
+            remediation=f"Fix `{policy_spec.POLICY_SPEC_PATH}` (or remove it and regenerate with `code-mower init --apply`).",
         )
     all_errors = dict(read_errors)
     if policy_invalid_error is not None:
         all_errors.setdefault(policy_spec.POLICY_SPEC_PATH, f"invalid policy spec: {policy_invalid_error}")
     if all_errors:
-        return DoctorCheck(cname, STATUS_FAIL, f"unreadable pin file(s): {', '.join(f'{k} ({v})' for k, v in all_errors.items())}", detail={"repo": repo, "read_errors": all_errors, "pins": safe_pins})
-    if zero_workflow_policy is not None and not pins:
+        return DoctorCheck(
+            cname, STATUS_FAIL,
+            f"unreadable policy/workflow file(s): {', '.join(f'{k} ({v})' for k, v in all_errors.items())}",
+            detail={"repo": repo, "read_errors": all_errors},
+        )
+    if zero_workflow_policy is not None:
         return DoctorCheck(
             cname, STATUS_PASS,
             f"managed via {policy_spec.POLICY_SPEC_PATH} (Cloud Gate + worker, preset={zero_workflow_policy.preset}; zero workflow/pin files required)",
-            detail={"repo": repo, "mode": "cloud_zero_workflow", "policy_path": policy_spec.POLICY_SPEC_PATH, "policy_preset": zero_workflow_policy.preset, "gate_publisher": zero_workflow_policy.gate_publisher, "lanes": list(zero_workflow_policy.lanes), "pins": []},
+            detail={"repo": repo, "mode": "cloud_zero_workflow", "policy_path": policy_spec.POLICY_SPEC_PATH, "policy_preset": zero_workflow_policy.preset, "gate_publisher": zero_workflow_policy.gate_publisher, "lanes": list(zero_workflow_policy.lanes)},
         )
-    if not pins:
-        raw_legacy = sorted({w for w in legacy_workflows if isinstance(w, str) and w})
-        if policy_spec_obj is not None and policy_spec_obj.gate_publisher == "cloud_app" and raw_legacy:
-            clean_legacy = sorted({_sanitize_wf_path(w) for w in raw_legacy})
-            preview = ", ".join(Path(w).name or "<redacted>" for w in clean_legacy[:4]) + (f" (+{len(clean_legacy) - 4} more)" if len(clean_legacy) > 4 else "")
-            auto_count = sum(_is_zero_workflow_auto_removable(w) for w in raw_legacy)
-            if auto_count == len(raw_legacy):
-                rem = "Retire managed legacy workflow(s) with `code-mower upgrade --to-zero-workflow --apply` (or remove/pin them if customized or intentionally kept)."
-            elif auto_count > 0:
-                rem = "Run `code-mower upgrade --to-zero-workflow --apply` for obsolete managed workflows and remove or pin the remaining legacy/custom workflow(s) manually."
-            else:
-                rem = "Remove the remaining legacy/custom Code Mower workflow(s) manually (or pin them if intentionally kept)."
-            return DoctorCheck(
-                cname, STATUS_WARN,
-                f"managed via {policy_spec.POLICY_SPEC_PATH} (Cloud Gate), but unretired legacy workflow(s) remain: {preview}",
-                detail={"repo": repo, "mode": "cloud_hybrid_legacy_workflows", "policy_path": policy_spec.POLICY_SPEC_PATH, "policy_preset": policy_spec_obj.preset, "gate_publisher": policy_spec_obj.gate_publisher, "legacy_workflows": clean_legacy, "pins": []},
-                remediation=rem,
-            )
-        if policy_spec_obj is not None and policy_spec_obj.gate_publisher != "cloud_app":
-            return DoctorCheck(
-                cname, STATUS_WARN,
-                f"managed via {policy_spec.POLICY_SPEC_PATH} (gate_publisher={policy_spec_obj.gate_publisher}), but no Code Mower workflow or standalone pin found",
-                detail={"repo": repo, "mode": "policy_v2_unpinned", "policy_path": policy_spec.POLICY_SPEC_PATH, "policy_preset": policy_spec_obj.preset, "gate_publisher": policy_spec_obj.gate_publisher, "pins": []},
-            )
-        return DoctorCheck(cname, STATUS_WARN, "no Code Mower workflow or standalone pin found", detail={"repo": repo, "pins": []})
-    mismatches, unverified, shas_seen = [], [], set()
-    for pin in pins:
-        ref, src, comment, kind = str(pin.get("ref") or ""), str(pin.get("source") or ""), _norm_ver(pin.get("comment")), str(pin.get("kind") or "version")
-        if _SHA40_RE.fullmatch(ref):
-            shas_seen.add(ref.lower())
-            if target_sha and ref.lower() != target_sha.lower():
-                mismatches.append(f"{src}@{ref[:8]}" + (f" (# v{comment})" if comment else ""))
-            elif comment and not _vers_equal(comment, target_ver):
-                mismatches.append(f"{src}@{ref[:8]} (# v{comment} != v{target_ver})")
-            elif not target_sha:
-                unverified.append(f"{src}@{ref[:8]}")
-        elif kind == "git_ref":
-            if ref != f"v{target_ver}":
-                mismatches.append(f"{src}@{safe_ref(ref)} != v{target_ver}")
-            elif not target_sha:
-                unverified.append(f"{src}@{safe_ref(ref)}")
-        elif not (ver := _norm_ver(ref)) or not _vers_equal(ver, target_ver):
-            mismatches.append(f"{src}@{safe_ref(ref)} != v{target_ver}")
-    if len(shas_seen) > 1 and not mismatches:
-        mismatches.append("conflicting commit SHA pins across files")
-    detail = {"repo": repo, "target_version": target_ver, "target_sha": target_sha, "pins": safe_pins, "mismatches": mismatches}
-    if mismatches:
-        return DoctorCheck(cname, STATUS_FAIL, f"version/pin drift vs v{target_ver}: {', '.join(mismatches)}", detail=detail, remediation="Run `code-mower upgrade` in this repository to align pins.")
-    if unverified:
-        return DoctorCheck(cname, STATUS_WARN, f"SHA pin unverified (target commit SHA unknown): {', '.join(unverified)}", detail=detail)
-    return DoctorCheck(cname, STATUS_PASS, f"pins match v{target_ver}", detail=detail)
-
-
-def _yaml_job_comments(text: str) -> dict[tuple[str, str], str]:
-    root, lines = yaml.compose(text, Loader=yaml.BaseLoader), text.splitlines()
-    mget = lambda n, k: next((v for kn, v in n.value if isinstance(kn, yaml.ScalarNode) and kn.value == k), None) if isinstance(n, yaml.MappingNode) else None  # noqa: E731
-    jobs = mget(root, "jobs")
-    return {(jk.value, fld): m.group(1) for jk, jv in (jobs.value if isinstance(jobs, yaml.MappingNode) else ()) if isinstance(jk, yaml.ScalarNode) for fld, nd in (("uses", mget(jv, "uses")), ("runtime_ref", mget(mget(jv, "with"), "runtime_ref"))) if isinstance(nd, yaml.ScalarNode) and nd.end_mark.line < len(lines) and (m := re.match(r"^[ \t]*#[ \t]*(\S+)", lines[nd.end_mark.line][nd.end_mark.column:]))}
+    raw_legacy = sorted({w for w in legacy_workflows if isinstance(w, str) and w})
+    clean_legacy = sorted({_sanitize_wf_path(w) for w in raw_legacy})
+    preview = ", ".join(Path(w).name or "<redacted>" for w in clean_legacy[:4]) + (f" (+{len(clean_legacy) - 4} more)" if len(clean_legacy) > 4 else "")
+    if policy_spec_obj is not None and policy_spec_obj.gate_publisher == "cloud_app" and raw_legacy:
+        return DoctorCheck(
+            cname, STATUS_WARN,
+            f"managed via {policy_spec.POLICY_SPEC_PATH} (Cloud Gate), but unretired legacy workflow(s) remain: {preview}",
+            detail={"repo": repo, "mode": "cloud_hybrid_legacy_workflows", "policy_path": policy_spec.POLICY_SPEC_PATH, "policy_preset": policy_spec_obj.preset, "gate_publisher": policy_spec_obj.gate_publisher, "legacy_workflows": clean_legacy},
+            remediation="Remove the remaining legacy Code Mower workflow(s) manually (v4.0 uses zero-workflow Cloud Gate).",
+        )
+    if policy_spec_obj is not None and policy_spec_obj.gate_publisher != "cloud_app":
+        return DoctorCheck(
+            cname, STATUS_WARN,
+            f"managed via {policy_spec.POLICY_SPEC_PATH} (gate_publisher={policy_spec_obj.gate_publisher}); v4.0 requires gate_publisher: cloud_app",
+            detail={"repo": repo, "mode": "policy_v2_non_cloud_app", "policy_path": policy_spec.POLICY_SPEC_PATH, "policy_preset": policy_spec_obj.preset, "gate_publisher": policy_spec_obj.gate_publisher},
+            remediation=f"Set `gate_publisher: cloud_app` in `{policy_spec.POLICY_SPEC_PATH}`.",
+        )
+    if raw_legacy:
+        return DoctorCheck(
+            cname, STATUS_WARN,
+            f"missing {policy_spec.POLICY_SPEC_PATH}; legacy workflow(s) remain: {preview}",
+            detail={"repo": repo, "mode": "legacy_workflows_only", "legacy_workflows": clean_legacy},
+            remediation=f"Run `code-mower init --apply` to create `{policy_spec.POLICY_SPEC_PATH}` and remove legacy workflows.",
+        )
+    return DoctorCheck(
+        cname, STATUS_WARN,
+        f"missing {policy_spec.POLICY_SPEC_PATH} (zero-workflow Cloud Gate policy)",
+        detail={"repo": repo, "mode": "missing_policy"},
+        remediation="Run `code-mower init --apply` in this repository.",
+    )
 
 
 def _check_web_metadata(gh_api: GhApiFn, repo: str, target_ver: str, *, timeout: float) -> DoctorCheck | None:
@@ -366,61 +319,6 @@ def _check_branch_protection(gh_api: GhApiFn, repo: str, default_branch: str, *,
     return DoctorCheck(cname, STATUS_PASS, f"{default_branch} branch protection OK", detail=detail)
 
 
-def _workflow_has_app_secrets(parsed_wf: Any) -> bool:
-    seen, stack, found_id, found_key = set(), [parsed_wf], False, False
-    while stack:
-        cur = stack.pop()
-        if isinstance(cur, str):
-            found_id = found_id or bool(_LABELER_APP_ID_RE.search(cur))
-            found_key = found_key or bool(_LABELER_APP_KEY_RE.search(cur))
-            if found_id and found_key:
-                return True
-        elif isinstance(cur, (Mapping, list)) and (oid := id(cur)) not in seen:
-            seen.add(oid)
-            stack.extend(cur.values() if isinstance(cur, Mapping) else cur)
-    return False
-
-
-def _check_repo_credentials(gh_api: GhApiFn, repo: str, *, timeout: float, has_cm_workflows: bool = True, legacy_pat_labeler: bool = False, cloud_zero_workflow: bool = False) -> DoctorCheck:
-    cname = f"fleet.credentials.{repo}"
-    if not has_cm_workflows:
-        if cloud_zero_workflow:
-            return DoctorCheck(cname, STATUS_SKIP, "skipped (zero-workflow Cloud Gate repo; no legacy Actions credentials required)", detail={"repo": repo, "mode": "cloud_zero_workflow"})
-        return DoctorCheck(cname, STATUS_SKIP, "skipped (no Code Mower workflows found)", detail={"repo": repo, "mode": "not_applicable"})
-    raw_secrets, trunc, err = _gh_paginated(gh_api, f"repos/{repo}/actions/secrets", timeout=timeout, item_key="secrets")
-    if err is not None or raw_secrets is None:
-        return DoctorCheck(cname, STATUS_WARN, f"could not inspect repository secrets: {err or 'unreadable'}", detail={"repo": repo, "mode": "unreadable", "error": err or "unreadable"})
-    names = {name for item in raw_secrets if isinstance(item, Mapping) and isinstance(name := item.get("name"), str) and name in CREDENTIAL_SECRET_NAMES}
-    org_err: str | None = None
-    if not (set(CREDENTIAL_SECRET_NAMES) <= names):
-        # Personal repositories have no inherited secrets. Later pages must still succeed.
-        org_raw, org_trunc, org_err = _gh_paginated(
-            gh_api, f"repos/{repo}/actions/organization-secrets", timeout=timeout,
-            item_key="secrets", empty_first_page_statuses=(404, 422),
-        )
-        if org_err is None and org_raw is not None:
-            names.update(n for item in org_raw if isinstance(item, Mapping) and isinstance(n := item.get("name"), str) and n in CREDENTIAL_SECRET_NAMES)
-            trunc = trunc or org_trunc
-    present, has_id, has_key, has_pat = sorted(names), ("CODE_MOWER_APP_ID" in names), ("CODE_MOWER_APP_PRIVATE_KEY" in names), ("DISPATCH_TOKEN" in names)
-    has_app = has_id and has_key
-    partial_app = has_id != has_key
-    incompatible_labeler = legacy_pat_labeler and has_app and not has_pat
-    if (trunc or org_err) and (partial_app or incompatible_labeler or not (has_app or has_pat)):
-        return DoctorCheck(cname, STATUS_WARN, f"could not inspect inherited org secrets ({org_err})" if org_err else "repository secrets list truncated; credential readiness incomplete", detail={"repo": repo, "mode": "unreadable" if org_err else "truncated", "present": present})
-    if partial_app:
-        missing = "CODE_MOWER_APP_PRIVATE_KEY" if has_id else "CODE_MOWER_APP_ID"
-        return DoctorCheck(cname, STATUS_FAIL, f"partial GitHub App credential config (missing {missing})", detail={"repo": repo, "mode": "partial_github_app", "present": present, "missing": [missing]}, remediation="Set both CODE_MOWER_APP_ID and CODE_MOWER_APP_PRIVATE_KEY, or remove the partial secret.")
-    if incompatible_labeler:
-        return DoctorCheck(cname, STATUS_FAIL, "legacy code-mower-agent-pr-labeler.yml requires DISPATCH_TOKEN (only GitHub App secrets configured)", detail={"repo": repo, "mode": "incompatible_legacy_labeler", "present": present}, remediation="Upgrade code-mower-agent-pr-labeler.yml to v1.17.0+ for zero-PAT App support or set DISPATCH_TOKEN.")
-    if has_app and has_pat:
-        return DoctorCheck(cname, STATUS_PASS, "labeler credentials ready (mode: both)", detail={"repo": repo, "mode": "both", "present": present})
-    if has_app:
-        return DoctorCheck(cname, STATUS_PASS, "labeler credentials ready (mode: github_app)", detail={"repo": repo, "mode": "github_app", "present": present, **({"truncated": True} if trunc else {})})
-    if has_pat:
-        return DoctorCheck(cname, STATUS_PASS, "labeler credentials ready (mode: dispatch_token_pat)", detail={"repo": repo, "mode": "dispatch_token_pat", "present": present, **({"truncated": True} if trunc else {})})
-    return DoctorCheck(cname, STATUS_FAIL, "missing labeler credentials (set CODE_MOWER_APP_ID + CODE_MOWER_APP_PRIVATE_KEY or DISPATCH_TOKEN)", detail={"repo": repo, "mode": "none", "present": []}, remediation="Configure CODE_MOWER_APP_ID + CODE_MOWER_APP_PRIVATE_KEY (zero-PAT) or legacy DISPATCH_TOKEN.")
-
-
 def _evaluate_fleet_vars(repo_results: Sequence[Mapping[str, Any]]) -> list[DoctorCheck]:
     valid, failed = [(r["repo"], r["vars"]) for r in repo_results if isinstance(r.get("vars"), Mapping)], {r["repo"]: r.get("vars_error") or "failed" for r in repo_results if r.get("vars") is None}
     checks = [DoctorCheck("fleet.vars.fetch", STATUS_FAIL, f"failed to inspect repo variables for: {', '.join(sorted(failed))}", detail={"errors": failed})] if failed else []
@@ -454,14 +352,23 @@ def _format_orphan_summary(conf_names: Sequence[str], squash_only: Sequence[str]
 
 
 def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_merged_branches: bool, timeout: float, gh_host: str, gh_api: GhApiFn, prune_branch: PruneBranchFn) -> dict[str, Any]:
+    del target_sha  # Retained in signature for callers; v4.0 uses policy.yml rather than workflow SHA pins.
     checks: list[DoctorCheck] = []
+
     def _add(suffix: str, st: str, msg: str, **kw: Any) -> None:
         checks.append(DoctorCheck(f"fleet.repo.{repo}.{suffix}", st, msg, **kw))
+
     meta, _, meta_err = gh_api(f"repos/{repo}", timeout=timeout)
     if meta_err is not None or not isinstance(meta, Mapping):
         _add("access", STATUS_FAIL, f"cannot inspect {repo}: {meta_err or 'invalid response'}", detail={"repo": repo})
         return {"repo": repo, "checks": checks, "vars": None, "vars_error": meta_err or "repo metadata unavailable"}
-    default_branch, owner_login, owner_type, has_forks, pins, pin_errs, legacy_pat_labeler = str(meta.get("default_branch") or "main"), repo.split("/", 1)[0], (str(meta["owner"].get("type") or "").strip().lower() if isinstance(meta.get("owner"), Mapping) else ""), (bool(meta.get("fork")) or int(meta.get("forks_count") or 0) > 0), [], {}, False
+    default_branch, owner_login, owner_type, has_forks, read_errs = (
+        str(meta.get("default_branch") or "main"),
+        repo.split("/", 1)[0],
+        (str(meta["owner"].get("type") or "").strip().lower() if isinstance(meta.get("owner"), Mapping) else ""),
+        (bool(meta.get("fork")) or int(meta.get("forks_count") or 0) > 0),
+        {},
+    )
     clone_host = (url_parse.urlsplit(str(meta.get("clone_url") or meta.get("html_url") or "")).hostname or "").lower()
     wf_entries, wf_st, wf_err = gh_api(f"repos/{repo}/contents/.github/workflows", timeout=timeout)
     wf_list_ok = wf_err is None and isinstance(wf_entries, list)
@@ -469,125 +376,69 @@ def _inspect_repo(repo: str, *, target_ver: str, target_sha: str | None, prune_m
     non_regular_wfs = sorted(str(e["path"]) for e in wf_entries if isinstance(e, Mapping) and e.get("type") != "file" and isinstance(e.get("path"), str) and e["path"].lower().endswith((".yml", ".yaml"))) if wf_list_ok else []
     has_non_regular_wf = bool(non_regular_wfs)
     if (wf_err is not None and wf_st != 404) or (wf_err is None and not isinstance(wf_entries, list)) or has_non_regular_wf or len(all_wf) > MAX_WORKFLOW_FILES:
-        pin_errs[".github/workflows"] = (
+        read_errs[".github/workflows"] = (
             wf_err if (wf_err is not None and wf_st != 404)
             else ("unexpected .github/workflows listing" if (wf_err is None and not isinstance(wf_entries, list))
                   else ("non-regular workflow entry in .github/workflows" if has_non_regular_wf
                         else f"workflow count ({len(all_wf)}) exceeds scan limit ({MAX_WORKFLOW_FILES})"))
         )
-    has_standalone_pin, has_step_cm_uses, legacy_cm_wfs_set = False, False, set(non_regular_wfs)
-    legacy_cm_wfs_set.update(wf for wf in all_wf if _is_legacy_cm_workflow_name(wf))
-    for path in [*all_wf[:MAX_WORKFLOW_FILES], STANDALONE_PIN_PATH]:
-        text, st_code, err = _fetch_file(gh_api, repo, path, timeout=timeout)
-        if err is not None and (st_code != 404 or path != STANDALONE_PIN_PATH):
-            pin_errs[path] = err
-            if Path(path).name.lower() in LABELER_WORKFLOW_NAMES: legacy_pat_labeler = True  # noqa: E701
-        elif err is None and text is not None:
-            if path == STANDALONE_PIN_PATH:
-                has_standalone_pin = True
-            non_cmt = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
-            if path.endswith(".env"):
-                if any(um.group("url").rstrip("/").lower() not in _UPSTREAM_URLS for um in _STANDALONE_URL_RE.finditer(non_cmt)):
-                    pin_errs[f"{path}:source_url"] = "unexpected standalone repo URL"
-                if _STANDALONE_OVR_RE.search(non_cmt):
-                    pin_errs[f"{path}:standalone_override"] = "unpinned standalone command/path override"
-                pins.extend({"source": path, "ref": m.group("ref"), "comment": None, "kind": "git_ref"} for m in _STANDALONE_REF_RE.finditer(non_cmt))
-            else:
-                is_lbl_wf = Path(path).name.lower() in LABELER_WORKFLOW_NAMES
-                try:
-                    parsed_wf, job_cmts = yaml.load(text, Loader=yaml.BaseLoader), _yaml_job_comments(text)
-                except (yaml.YAMLError, ValueError, TypeError, RecursionError) as exc:
-                    pin_errs[path] = f"YAML parse error ({exc.__class__.__name__})"
-                    if is_lbl_wf: legacy_pat_labeler = True  # noqa: E701
-                    continue
-                if is_lbl_wf and not _workflow_has_app_secrets(parsed_wf):
-                    legacy_pat_labeler = True
-                if _workflow_has_cm_invocation(parsed_wf):
-                    has_step_cm_uses = True
-                    legacy_cm_wfs_set.add(path)
-                if isinstance(parsed_wf, Mapping) and isinstance(jobs := parsed_wf.get("jobs"), Mapping):
-                    wf_pins = []
-                    for jn, j in jobs.items():
-                        if isinstance(j, Mapping) and isinstance(u := j.get("uses"), str) and u.lower().startswith("codemower-ai/code-mower/.github/workflows/") and "@" in u:
-                            u_path, r = (p.strip() for p in u.rsplit("@", 1))
-                            rr = str(j["with"]["runtime_ref"]).strip() if (isinstance(j.get("with"), Mapping) and j["with"].get("runtime_ref") is not None) else ""
-                            wf_pins.append({"source": path, "ref": r, "comment": job_cmts.get((str(jn), "uses")), "kind": "git_ref"})
-                            if rr: wf_pins.append({"source": path, "ref": rr, "comment": job_cmts.get((str(jn), "runtime_ref")), "kind": "git_ref"})  # noqa: E701
-                            elif u_path.lower() in _REQ_RUNTIME_REUSABLES: pin_errs[f"{path}:{jn}.runtime_ref"] = "missing required runtime_ref"  # noqa: E701
-                    env_maps = [e for e in (parsed_wf.get("env"), *(j.get("env") for j in jobs.values() if isinstance(j, Mapping)), *(s.get("env") for j in jobs.values() if isinstance(j, Mapping) and isinstance(j.get("steps"), list) for s in j["steps"] if isinstance(s, Mapping))) if isinstance(e, Mapping)]
-                    for em in env_maps:
-                        if any(isinstance(em.get(k), str) and em[k].strip() for k in _STANDALONE_OVR_KEYS):
-                            pin_errs[f"{path}:standalone_override"] = "unpinned standalone command/path override"
-                        if isinstance(su := em.get("CODE_MOWER_STANDALONE_REPO_URL"), str) and (su_c := su.strip()):
-                            if "${{" in su_c or su_c.rstrip("/").lower() not in _UPSTREAM_URLS:
-                                pin_errs[f"{path}:source_url"] = "unverifiable or unexpected standalone repo URL"
-                        if isinstance(sr := em.get("CODE_MOWER_STANDALONE_REF"), str) and (sr_c := sr.strip()):
-                            if "${{" in sr_c: pin_errs[f"{path}:standalone_ref"] = "unverifiable dynamic standalone ref"  # noqa: E701
-                            else: wf_pins.append({"source": path, "ref": sr_c, "comment": None, "kind": "git_ref"})  # noqa: E701
-                else:
-                    wf_uses = [{"source": path, "ref": m.group("ref"), "comment": m.group("comment"), "kind": "git_ref"} for m in _WORKFLOW_USES_RE.finditer(non_cmt)]
-                    wf_pins = wf_uses + ([{"source": path, "ref": m.group("ref"), "comment": m.group("comment"), "kind": "git_ref"} for m in _RUNTIME_REF_RE.finditer(non_cmt)] if wf_uses else [])
-                pins.extend(wf_pins)
+    legacy_cm_wfs_set = set(non_regular_wfs)
+    for path in all_wf[:MAX_WORKFLOW_FILES]:
+        text, _, err = _fetch_file(gh_api, repo, path, timeout=timeout)
+        if err is not None:
+            read_errs[path] = err
+            continue
+        if text is None:
+            continue
+        try:
+            parsed_wf = yaml.load(text, Loader=yaml.BaseLoader)
+        except (yaml.YAMLError, ValueError, TypeError, RecursionError) as exc:
+            read_errs[path] = f"YAML parse error ({exc.__class__.__name__})"
+            continue
+        if _is_legacy_cm_workflow_name(path) or _workflow_has_cm_invocation(parsed_wf):
+            legacy_cm_wfs_set.add(path)
     pol_spec, pol_err, pol_invalid, pol_ref = _fetch_policy_spec(gh_api, repo, timeout=timeout, default_branch=default_branch)
     if pol_err is not None and not pol_invalid:
-        pin_errs[policy_spec.POLICY_SPEC_PATH] = pol_err
+        read_errs[policy_spec.POLICY_SPEC_PATH] = pol_err
     elif pol_spec is not None and (conflict_err := _check_legacy_config_conflict(gh_api, repo, timeout=timeout, ref=pol_ref)):
         if conflict_err.startswith("ambiguous"):
             pol_err, pol_invalid = conflict_err, True
         else:
-            pin_errs[cm_config.LEGACY_CONFIG_REL_PATH] = conflict_err
+            read_errs[cm_config.LEGACY_CONFIG_REL_PATH] = conflict_err
         pol_spec = None
-    legacy_cm_wfs_set.update(str(p.get("source") or "") for p in pins if str(p.get("source") or "").startswith(".github/workflows/"))
     legacy_cm_wfs = sorted(legacy_cm_wfs_set)
-    has_legacy_cm_wf = (".github/workflows" in pin_errs) or has_non_regular_wf or has_step_cm_uses or bool(legacy_cm_wfs)
+    has_legacy_cm_wf = (".github/workflows" in read_errs) or has_non_regular_wf or bool(legacy_cm_wfs)
     if (
         pol_spec is not None
         and pol_err is None
         and pol_spec.gate_publisher == "cloud_app"
         and pol_ref is not None
         and not has_legacy_cm_wf
-        and not has_standalone_pin
-        and not pins
-        and not pin_errs
+        and not read_errs
     ):
-        _, _, pin_ref_st, pin_ref_err = _fetch_file_with_sha(gh_api, repo, STANDALONE_PIN_PATH, timeout=timeout, ref=pol_ref)
-        if pin_ref_err is None or (isinstance(pin_ref_err, str) and pin_ref_err.startswith("non-regular file type:")):
-            pin_errs[STANDALONE_PIN_PATH] = "standalone pin detected at policy revision (repository changed during inspection)"
-        elif pin_ref_st != 404:
-            pin_errs[STANDALONE_PIN_PATH] = pin_ref_err
-        else:
-            has_wf_at_ref, wf_ref_err = _has_legacy_cm_workflows_at_ref(gh_api, repo, pol_ref, timeout=timeout)
-            if wf_ref_err is not None:
-                pin_errs[".github/workflows"] = wf_ref_err
-            elif has_wf_at_ref:
-                pin_errs[".github/workflows"] = "legacy workflow detected at policy revision (repository changed during inspection)"
+        has_wf_at_ref, wf_ref_err = _has_legacy_cm_workflows_at_ref(gh_api, repo, pol_ref, timeout=timeout)
+        if wf_ref_err is not None:
+            read_errs[".github/workflows"] = wf_ref_err
+        elif has_wf_at_ref:
+            read_errs[".github/workflows"] = "legacy workflow detected at policy revision (repository changed during inspection)"
     is_pure_zero_workflow = (
         pol_spec is not None
         and pol_err is None
         and pol_spec.gate_publisher == "cloud_app"
         and pol_ref is not None
         and not has_legacy_cm_wf
-        and not has_standalone_pin
-        and not pins
-        and not pin_errs
+        and not read_errs
     )
-    if not is_pure_zero_workflow and not pins and not pin_errs and not pol_invalid:
-        py_text, py_st, py_err = _fetch_file(gh_api, repo, "pyproject.toml", timeout=timeout)
-        if py_err is not None and py_st != 404:
-            pin_errs["pyproject.toml"] = py_err
-        elif py_err is None and py_text and _PYPROJECT_NAME_RE.search(py_text) and (m := _PYPROJECT_VER_RE.search(py_text)):
-            pins.append({"source": "pyproject.toml", "ref": m.group(1), "comment": None})
-    has_cm_workflows = (".github/workflows" in pin_errs) or any(str(p.get("source") or "").startswith(".github/workflows/") for p in pins) or any(Path(wf).name.lower() in CREDENTIAL_WORKFLOW_NAMES for wf in all_wf)
     checks.extend([
         _evaluate_pins(
-            repo, pins, pin_errs, target_ver, target_sha,
+            repo,
+            read_errs,
             zero_workflow_policy=(pol_spec if is_pure_zero_workflow else None),
             policy_invalid_error=(pol_err if pol_invalid else None),
             policy_spec_obj=pol_spec,
             legacy_workflows=legacy_cm_wfs,
         ),
         _check_branch_protection(gh_api, repo, default_branch, timeout=timeout),
-        _check_repo_credentials(gh_api, repo, timeout=timeout, has_cm_workflows=has_cm_workflows, legacy_pat_labeler=legacy_pat_labeler, cloud_zero_workflow=is_pure_zero_workflow),
         *([w] if (w := _check_web_metadata(gh_api, repo, target_ver, timeout=timeout)) else []),
     ])
     raw_vars, vars_trunc, vars_err = _gh_paginated(gh_api, f"repos/{repo}/actions/variables", timeout=timeout, item_key="variables")

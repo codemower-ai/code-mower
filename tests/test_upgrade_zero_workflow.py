@@ -1,98 +1,71 @@
-"""Focused tests for v3 zero-workflow upgrade, pin-only sync, and builder-identity sync."""
+"""Focused tests for v4.0 zero-workflow upgrade CLI guidance and --fleet dispatch."""
 
 from __future__ import annotations
 
 import io
 import json
-import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from pathlib import Path
+from unittest import mock
 
-from code_mower import policy_spec, upgrade
+from code_mower import upgrade
 
 
 class UpgradeZeroWorkflowTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-
-    def test_zero_workflow_preview_check_and_apply_on_policy_repo(self) -> None:
-        policy_path = self.root / policy_spec.POLICY_SPEC_PATH
-        policy_path.parent.mkdir(parents=True)
-        policy_path.write_text(policy_spec.render_policy_yml(preset="team", gate_publisher="cloud_app"), encoding="utf-8")
-        wf_dir = self.root / ".github" / "workflows"
-        wf_dir.mkdir(parents=True)
-        obsolete = wf_dir / "code-mower-gate.yml"
-        obsolete.write_text(
-            "name: Code Mower gate\non: workflow_dispatch\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo code-mower\n",
-            encoding="utf-8",
-        )
-        ci = wf_dir / "ci.yml"
-        ci.write_text("name: CI\non: pull_request\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pytest\n", encoding="utf-8")
-
-        dry_report, dry_rc = upgrade.run_upgrade(repo=self.root, to_zero_workflow=True, dry_run=True)
-        self.assertEqual((dry_rc, dry_report["status"], dry_report["files_removed"]), (0, "ok", [".github/workflows/code-mower-gate.yml"]))
-        self.assertTrue(obsolete.is_file())
-
-        chk_report, chk_rc = upgrade.run_upgrade(repo=self.root, to_zero_workflow=True, check=True)
-        self.assertEqual((chk_rc, chk_report["status"]), (upgrade.EXIT_DRIFT, "drift"))
-
-        app_report, app_rc = upgrade.run_upgrade(repo=self.root, to_zero_workflow=True, apply=True)
-        self.assertEqual((app_rc, app_report["status"], app_report["files_removed"]), (0, "ok", [".github/workflows/code-mower-gate.yml"]))
-        self.assertFalse(obsolete.exists())
-        self.assertTrue(ci.is_file())
-        self.assertIn("to-zero-workflow", upgrade.render_upgrade_text(app_report))
-
-    def test_default_upgrade_on_policy_repo_runs_zero_workflow_and_fails_cleanly_on_legacy_only(self) -> None:
-        with self.assertRaises(upgrade.UpgradeError) as raised:
-            upgrade.run_upgrade(repo=self.root, dry_run=True)
-        self.assertIn("--to-zero-workflow", str(raised.exception))
-
-        policy_path = self.root / policy_spec.POLICY_SPEC_PATH
-        policy_path.parent.mkdir(parents=True)
-        policy_path.write_text(policy_spec.render_policy_yml(preset="solo", gate_publisher="cloud_app"), encoding="utf-8")
-        report, rc = upgrade.run_upgrade(repo=self.root, dry_run=True)
-        self.assertEqual((rc, report["to_zero_workflow"], report["files_removed"]), (0, True, []))
-
-    def test_pin_only_updates_standalone_pin_and_preserves_custom_agent_rules(self) -> None:
-        pin_file = self.root / "tools" / "code_mower_standalone_pin.env"
-        pin_file.parent.mkdir(parents=True)
-        pin_file.write_text('CODE_MOWER_STANDALONE_REF="v2.1.0"\n', encoding="utf-8")
-        rules = self.root / ".code-mower" / "AGENT_RULES.md"
-        rules.parent.mkdir(parents=True)
-        rules.write_text("# Custom repo rules\n", encoding="utf-8")
-
-        report, rc = upgrade.run_upgrade(repo=self.root, pin_only=True, pin="v2.3.0", apply=True)
-        self.assertEqual((rc, report["pin_only"]), (0, True))
-        self.assertIn('CODE_MOWER_STANDALONE_REF="v2.3.0"', pin_file.read_text(encoding="utf-8"))
-        self.assertEqual(rules.read_text(encoding="utf-8"), "# Custom repo rules\n")
-        self.assertIn("pin-only", upgrade.render_upgrade_text(report))
-
-    def test_sync_builder_identity_adds_antigravity_entries(self) -> None:
-        cfg = self.root / "code-mower.yml"
-        cfg.write_text(
-            "version: 1\nbuilder_identity:\n  labels:\n    builder:codex: codex\n"
-            "  branch_prefixes:\n    codex/: codex\n  trailers:\n    CODE_MOWER_BUILDER:codex: codex\n",
-            encoding="utf-8",
-        )
-        report, rc = upgrade.run_upgrade(repo=self.root, sync_builder_identity=True, apply=True)
-        self.assertEqual((rc, report["summary"]["updated"]), (0, 1))
-        updated = cfg.read_text(encoding="utf-8")
-        for token in ("builder:antigravity: antigravity", "antigravity/: antigravity", "CODE_MOWER_BUILDER:antigravity: antigravity"):
-            self.assertIn(token, updated)
-
-    def test_cli_json_and_removed_thin_reusable_flag(self) -> None:
-        policy_path = self.root / policy_spec.POLICY_SPEC_PATH
-        policy_path.parent.mkdir(parents=True)
-        policy_path.write_text(policy_spec.render_policy_yml(preset="team", gate_publisher="cloud_app"), encoding="utf-8")
+    def test_dry_run_prints_v4_guidance_and_exits_zero(self) -> None:
         out = io.StringIO()
         with redirect_stdout(out):
-            rc = upgrade.main(["--repo", str(self.root), "--to-zero-workflow", "--json"])
+            rc = upgrade.main(["--dry-run"])
         self.assertEqual(rc, 0)
-        self.assertEqual(json.loads(out.getvalue())["to_zero_workflow"], True)
-        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
-            upgrade.main(["--repo", str(self.root), "--to-thin-reusable"])
-        self.assertEqual(raised.exception.code, 2)
+        self.assertIn(".code-mower/policy.yml", out.getvalue())
+        self.assertIn("code-mower init --apply", out.getvalue())
+        self.assertIn("code-mower upgrade --fleet", out.getvalue())
+
+        json_out = io.StringIO()
+        with redirect_stdout(json_out):
+            rc_json = upgrade.main(["--dry-run", "--json"])
+        self.assertEqual(rc_json, 0)
+        payload = json.loads(json_out.getvalue())
+        self.assertEqual((payload["schema"], payload["mode"], payload["status"]), (upgrade.UPGRADE_REPORT_SCHEMA, "dry-run", "ok"))
+        self.assertEqual(payload["message"], upgrade.V4_ZERO_WORKFLOW_GUIDANCE)
+        self.assertEqual((payload["files"], payload["warnings"], payload["summary"], payload["validation"]), ([], [], {"created": 0, "updated": 0, "unchanged": 0, "preserved": 0}, {"config_valid": None, "actionlint": "skipped"}))
+
+    def test_bare_or_apply_without_fleet_prints_actionable_guidance_and_exits_nonzero(self) -> None:
+        for argv, expected_mode in (([], "error"), (["--apply"], "apply")):
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = upgrade.main(argv)
+            self.assertEqual(rc, upgrade.EXIT_ERROR)
+            self.assertIn("code-mower upgrade --fleet", err.getvalue())
+
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc_json = upgrade.main([*argv, "--json"])
+            self.assertEqual(rc_json, upgrade.EXIT_ERROR)
+            payload = json.loads(out.getvalue())
+            self.assertEqual((payload["schema"], payload["mode"], payload["status"], payload["validation"]), (upgrade.UPGRADE_REPORT_SCHEMA, expected_mode, "error", {"config_valid": False, "actionlint": "skipped"}))
+            self.assertEqual(payload["error"], upgrade.V4_ZERO_WORKFLOW_GUIDANCE)
+
+    def test_fleet_dispatch_delegates_lazily_to_upgrade_fleet(self) -> None:
+        with mock.patch("code_mower.upgrade_fleet.main_fleet_upgrade", return_value=0) as m_fleet:
+            rc = upgrade.main(["--fleet", "--dry-run", "--version", "4.0.0", "--json"])
+        self.assertEqual(rc, 0)
+        m_fleet.assert_called_once()
+        parsed_args = m_fleet.call_args.args[0]
+        self.assertEqual((parsed_args.fleet, parsed_args.dry_run, parsed_args.version, parsed_args.json), (True, True, "4.0.0", True))
+
+    def test_help_and_removed_legacy_flags(self) -> None:
+        help_out = io.StringIO()
+        with redirect_stdout(help_out), self.assertRaises(SystemExit) as raised:
+            upgrade.main(["--help"])
+        self.assertEqual(raised.exception.code, 0)
+        self.assertIn("--fleet", help_out.getvalue())
+        self.assertIn("--dry-run", help_out.getvalue())
+
+        for removed in ("--pin-only", "--to-zero-workflow", "--keep-local-cli-audits", "--sync-builder-identity", "--to-thin-reusable"):
+            with self.subTest(flag=removed), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as err_exit:
+                upgrade.main([removed])
+            self.assertEqual(err_exit.exception.code, 2)
 
 
 if __name__ == "__main__":
