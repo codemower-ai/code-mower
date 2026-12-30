@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib import error as urlerror, parse as urlparse, request as urlrequest
-from . import __version__, runners, worker, worker_service
+from . import __version__, fleet_exec, worker, worker_service
 from .github_app import auth as github_app_auth, profiles as github_app_profiles
 SCHEMA_VERSION, DEFAULT_APP_NAME_PREFIX, DEFAULT_HOMEPAGE_URL = "code_mower.app_create.v1", "code-mower-gate", "https://github.com/codemower-ai/code-mower"
 DEFAULT_PROFILE, PROFILE_CHOICES = "shadow", ("shadow", "active", "active_pr_ops")
@@ -178,25 +178,25 @@ def _resolve_output_path(output: str | Path | None, *, home: Path) -> Path:
     else:
         raw = str(output).strip()
         _req(bool(raw) and ".." not in Path(raw).parts, f"refusing empty or '..' path traversal in --output: {output}")
-        try: resolved = Path(os.path.abspath(str(runners._expand_path(raw, home=home))))  # noqa: E701
-        except runners.RunnerError as exc: raise AppCreateError(str(exc)) from exc  # noqa: E701
+        try: resolved = Path(os.path.abspath(str(fleet_exec._expand_path(raw, home=home))))  # noqa: E701
+        except fleet_exec.RunnerError as exc: raise AppCreateError(str(exc)) from exc  # noqa: E701
     _req(bool(resolved.name) and resolved.name not in {".", ".."} and len(f".{resolved.name}.tmp.{'0' * 16}".encode("utf-8")) <= 255, f"output filename is empty or too long for atomic temp file creation: {resolved.name!r}")
     return resolved
 def _preflight_output_dir(path: Path, *, home: Path) -> None:
     _assert_posix_secret_fs()
     try:
         _validate_ancestors(path.parent, home=home)
-        dir_fd = runners._open_safe_dir(path.parent, "cloud-gate env directory")
+        dir_fd = fleet_exec._open_safe_dir(path.parent, "cloud-gate env directory")
         try:
             with suppress(OSError, ValueError): _req(len(f".{path.name}.tmp.{'0' * 16}".encode("utf-8")) <= os.fpathconf(dir_fd, "PC_NAME_MAX"), f"output filename exceeds directory NAME_MAX for atomic temp file: {path.name!r}")  # noqa: E701
         finally:
             with suppress(OSError): os.close(dir_fd)  # noqa: E701
         _req(os.access(path.parent, os.W_OK), f"cloud-gate env directory is not writable: {path.parent}")
-    except (OSError, worker_service.WorkerServiceError, runners.RunnerError) as exc: raise AppCreateError(str(exc)) from exc  # noqa: E701
+    except (OSError, worker_service.WorkerServiceError, fleet_exec.RunnerError) as exc: raise AppCreateError(str(exc)) from exc  # noqa: E701
 def write_cloud_gate_env_atomic(path: Path, creds: Mapping[str, str], *, home: Path, expected_sig: tuple[int, int, int, int, int] | None) -> None:
     _preflight_output_dir(path, home=home)
-    try: runners._atomic_write_secret_env(path, format_cloud_gate_env(creds), expected_sig=expected_sig)  # noqa: E701
-    except runners.RunnerError as exc: raise AppCreateError(str(exc)) from exc  # noqa: E701
+    try: fleet_exec._atomic_write_secret_env(path, format_cloud_gate_env(creds), expected_sig=expected_sig)  # noqa: E701
+    except fleet_exec.RunnerError as exc: raise AppCreateError(str(exc)) from exc  # noqa: E701
 def _railway_set_command(key: str, *, project: str | None, service: str, environment: str, skip_deploys: bool = False) -> list[str]:
     return ["railway", "variable", "set", key, "--stdin", *(["--skip-deploys"] if skip_deploys else []), *(["--project", project] if project else []), "--service", service, "--environment", environment]
 def sync_railway_credentials(creds: Mapping[str, str], *, project: str, service: str, environment: str, run: RunFn, env: Mapping[str, str], timeout: float = 30.0) -> dict[str, Any]:
@@ -401,7 +401,7 @@ def run_app_create(*, webhook_url: str | None = None, allow_insecure_localhost: 
     if mismatch_err is not None:
         report.update({"ok": False, "env_written": False, "error": mismatch_err, "remediation": f"Did not modify {target_output} or sync Railway; inspect, update, or delete the created App at {app_settings_url} (generate a new private key and rotate the webhook secret if keeping it) before updating credentials."})
         return report
-    try: write_cloud_gate_env_atomic(target_output, creds, home=base_home, expected_sig=runners._env_stat_sig(initial_st))  # noqa: E701
+    try: write_cloud_gate_env_atomic(target_output, creds, home=base_home, expected_sig=fleet_exec._env_stat_sig(initial_st))  # noqa: E701
     except (OSError, AppCreateError) as exc:
         report.update({"ok": False, "env_written": False, "error": f"GitHub App was created (id={meta['app_id']}, slug={meta['slug']}), but saving {target_output} failed: {exc}", "remediation": f"Manage the created GitHub App at {app_settings_url} (generate a new private key and rotate webhook secret, or delete the App) after fixing {target_output}."})
         return report

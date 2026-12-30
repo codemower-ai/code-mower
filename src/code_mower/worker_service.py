@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, TextIO
 from urllib import error as urlerror, parse as urlparse, request as urlrequest
 
-from . import __version__, runners, self_update, worker
+from . import __version__, fleet_exec, self_update, worker
 
 SCHEMA_VERSION, LAUNCHAGENT_LABEL, DEFAULT_PLIST_REL, DEFAULT_LOG_DIR_REL = "code_mower.worker_service.v1", "com.codemower.worker", Path("Library/LaunchAgents/com.codemower.worker.plist"), Path(".local/state/code-mower")
 DEFAULT_LANES, CLOUD_GATE_URL_ENV_KEY, DEFAULT_AGY_COMMAND = worker.DEFAULT_LANES, "CODE_MOWER_CLOUD_GATE_URL", "agy"
@@ -22,7 +22,7 @@ _SHELL_EXES = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish"})
 _MAX_TOKEN_BYTES, _CLOUD_GATE_HEALTH_SCHEMA, _WORKER_STATUS_SCHEMA = 4096, "code_mower.githubAppHealth.v1", "code_mower.workerStatus.v1"
 _MAX_SMOKE_OUTPUT_BYTES, DEFAULT_STATE_WAIT_SECONDS = 64 * 1024, 5.0
 _SSH_ENV_KEYS = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")
-_GUI_SMOKE_ENV_KEYS: frozenset[str] = (runners._SMOKE_BASE_ENV_KEYS | worker._LANE_PROVIDER_ENV_KEYS["antigravity"] | frozenset({"TMPDIR", "TEMP", "TMP"})) - {"GITHUB_TOKEN", "GH_TOKEN"}
+_GUI_SMOKE_ENV_KEYS: frozenset[str] = (fleet_exec._SMOKE_BASE_ENV_KEYS | worker._LANE_PROVIDER_ENV_KEYS["antigravity"] | frozenset({"TMPDIR", "TEMP", "TMP"})) - {"GITHUB_TOKEN", "GH_TOKEN"}
 _LAUNCHD_EXEC_SHIM = 'import json, os, sys; p = sys.argv[1]; f = open(p, encoding="utf-8"); e = json.load(f); f.close(); os.execve(sys.argv[2], sys.argv[2:], e)'
 _NOT_RUNNING_RE = re.compile(r"^\s*state\s*=\s*not running\s*$", re.MULTILINE)
 _LAST_EXIT_CODE_RE = re.compile(r"^\s*last exit code\s*=\s*(-?\d+)(?:\s*:|\s*$)", re.MULTILINE)
@@ -35,11 +35,11 @@ def _req(cond: object, msg: str, val: Any = None) -> Any:
     if not cond: raise WorkerServiceError(msg)  # noqa: E701
     return val
 def _home(home: Path | None, env: Mapping[str, str] | None) -> Path:
-    try: return _req((h := runners._resolve_home(home, env)) is not None, "unable to resolve home directory", h)  # noqa: E701
-    except runners.RunnerError as exc: raise WorkerServiceError(str(exc)) from exc  # noqa: E701
+    try: return _req((h := fleet_exec._resolve_home(home, env)) is not None, "unable to resolve home directory", h)  # noqa: E701
+    except fleet_exec.RunnerError as exc: raise WorkerServiceError(str(exc)) from exc  # noqa: E701
 def _expand(raw: str | Path, *, home: Path) -> Path:
-    try: return Path(os.path.abspath(str(runners._expand_path(raw, home=home))))  # noqa: E701
-    except runners.RunnerError as exc: raise WorkerServiceError(str(exc)) from exc  # noqa: E701
+    try: return Path(os.path.abspath(str(fleet_exec._expand_path(raw, home=home))))  # noqa: E701
+    except fleet_exec.RunnerError as exc: raise WorkerServiceError(str(exc)) from exc  # noqa: E701
 def _env_path(env_file: str | Path | None, *, home: Path) -> Path: return _expand(env_file, home=home) if env_file is not None else Path(os.path.abspath(str(home / worker.DEFAULT_WORKER_ENV_REL)))  # noqa: E704
 def _plist_path(plist_path: str | Path | None, *, home: Path) -> Path: return _expand(plist_path, home=home) if plist_path is not None else Path(os.path.abspath(str(home / DEFAULT_PLIST_REL)))  # noqa: E704
 def _validate_lanes(raw: str | Sequence[str] | None) -> list[str]:
@@ -91,11 +91,11 @@ def _write_worker_env_atomic(path: Path, entries: Mapping[str, str], *, home: Pa
     _ensure_safe_dir(path.parent, mode=0o700, label="worker env directory", anchor=home)
     data = ("\n".join(_format_env_line(k, entries[k]) for k in sorted(entries)) + "\n").encode("utf-8")
     _req(len(data) <= worker.MAX_WORKER_ENV_BYTES, f"worker.env exceeds maximum size ({worker.MAX_WORKER_ENV_BYTES} bytes)")
-    try: runners._atomic_write_secret_env(path, data, expected_sig=expected_sig)  # noqa: E701
-    except runners.RunnerError as exc: raise WorkerServiceError(str(exc)) from exc  # noqa: E701
+    try: fleet_exec._atomic_write_secret_env(path, data, expected_sig=expected_sig)  # noqa: E701
+    except fleet_exec.RunnerError as exc: raise WorkerServiceError(str(exc)) from exc  # noqa: E701
 def _write_plist_atomic(path: Path, payload: Mapping[str, Any], *, home: Path, mode: int = 0o644) -> None:
     _ensure_safe_dir(path.parent, mode=0o755, label="LaunchAgents directory", anchor=home)
-    data, dir_fd = plistlib.dumps(dict(payload), fmt=plistlib.FMT_XML, sort_keys=True), (runners._open_safe_dir(path.parent, "LaunchAgents directory") if os.name == "posix" else None)
+    data, dir_fd = plistlib.dumps(dict(payload), fmt=plistlib.FMT_XML, sort_keys=True), (fleet_exec._open_safe_dir(path.parent, "LaunchAgents directory") if os.name == "posix" else None)
     flags, fd, tmp_name = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), None, None
     try:
         for _ in range(8):
@@ -112,7 +112,7 @@ def _write_plist_atomic(path: Path, payload: Mapping[str, Any], *, home: Path, m
             os.replace(tmp_name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd); tmp_name = None  # noqa: E702
             with suppress(OSError): os.fsync(dir_fd)  # noqa: E701
         else: os.replace(path.parent / tmp_name, path); tmp_name = None  # noqa: E701, E702
-    except (OSError, runners.RunnerError, WorkerServiceError) as exc:
+    except (OSError, fleet_exec.RunnerError, WorkerServiceError) as exc:
         with suppress(OSError):
             if fd is not None: os.close(fd)  # noqa: E701
             if tmp_name is not None: os.unlink(tmp_name, dir_fd=dir_fd) if dir_fd is not None else os.unlink(path.parent / tmp_name)  # noqa: E701
@@ -139,7 +139,7 @@ _DAEMON_VALUE_FLAGS, _DAEMON_BOOL_FLAGS = frozenset({"--control-plane-url", "--e
 def _plist_flag(argv: Sequence[Any], flag: str) -> str | None: return next((argv[i + 1] if argv[i] == flag else argv[i][len(flag) + 1:] for i in range(len(argv) - 1, -1, -1) if isinstance(argv[i], str) and ((argv[i] == flag and i + 1 < len(argv) and isinstance(argv[i + 1], str)) or argv[i].startswith(f"{flag}="))), None)  # noqa: E704
 def _assert_distinct_paths(a: Path, *others: Path) -> None: _req(all(a != b and os.path.realpath(a) != os.path.realpath(b) for b in others), "plist path and worker.env path must be distinct")  # noqa: E704
 def _load_owned_plist(path: Path, verb: str) -> dict[str, Any]:
-    _, pl_dict, pl_err = runners._load_plist_checked(path)
+    _, pl_dict, pl_err = fleet_exec._load_plist_checked(path)
     return _req(pl_err is None and isinstance(pl_dict, Mapping) and pl_dict.get("Label") == LAUNCHAGENT_LABEL, pl_err or f"refusing to {verb} non-worker LaunchAgent file: {path}", pl_dict)
 def _is_worker_prog(prog: Any) -> bool:
     if not (isinstance(prog, list) and prog and all(isinstance(x, str) and x.strip() for x in prog) and os.path.isabs(prog[0]) and _PY_NAME_RE.fullmatch(Path(prog[0]).name)): return False  # noqa: E701
@@ -193,9 +193,9 @@ def _wait_until_unloaded(target: str, *, run: RunFn, timeout: float = 5.0, inter
 def _resolve_launchd_path(parsed_env: Mapping[str, str], *, eff_env: Mapping[str, str], home: Path) -> str:
     raw = [*(p for p in str(parsed_env.get("PATH") or "").split(os.pathsep) if p), "/opt/homebrew/bin", os.path.abspath(str(home / ".local/bin")), "/usr/local/bin", *(p for p in str(eff_env.get("PATH") or "").split(os.pathsep) if p), *_DEFAULT_LAUNCHD_PATH.split(":")]
     return os.pathsep.join(dict.fromkeys(p for p in raw if os.path.isabs(p) and not any(ord(c) < 32 or ord(c) == 127 for c in p)))
-def _run_remote(host: str, argv: Sequence[str], *, run: RunFn, extras: Mapping[str, str | Path | None] | None = None, timeout: float = runners.SSH_TIMEOUT, expected_action: str) -> dict[str, Any]:
-    try: payload = runners._run_ssh_json(host, argv, run=run, extras=extras, timeout=timeout)  # noqa: E701
-    except runners.RunnerError as exc: raise WorkerServiceError(str(exc)) from exc  # noqa: E701
+def _run_remote(host: str, argv: Sequence[str], *, run: RunFn, extras: Mapping[str, str | Path | None] | None = None, timeout: float = fleet_exec.SSH_TIMEOUT, expected_action: str) -> dict[str, Any]:
+    try: payload = fleet_exec._run_ssh_json(host, argv, run=run, extras=extras, timeout=timeout)  # noqa: E701
+    except fleet_exec.RunnerError as exc: raise WorkerServiceError(str(exc)) from exc  # noqa: E701
     return _req(isinstance(payload, dict) and payload.get("action") == expected_action and isinstance(payload.get("ok"), bool), f"malformed remote {expected_action} response from {host}", payload)
 def run_worker_service_install(*, env_file: str | Path | None = None, control_plane_url: str | None = None, lanes: str | Sequence[str] | None = None, concurrency: int = worker.DEFAULT_CONCURRENCY, plist_path: str | Path | None = None, python_exe: str | Path | None = None, no_launchctl: bool = False, allow_insecure_localhost: bool = False, run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> dict[str, Any]:
     eff_env, base_home, runner = (os.environ if env is None else env), _home(home, env), (subprocess.run if run is None else run)
@@ -235,7 +235,7 @@ def run_worker_service_status(*, env_file: str | Path | None = None, plist_path:
     if host is not None:
         try: safe_rem_url = worker._validate_control_plane_url(str(control_plane_url), allow_insecure_localhost=False) if control_plane_url is not None else None  # noqa: E701
         except (worker.WorkerError, ValueError) as exc: raise WorkerServiceError(f"invalid --control-plane-url: {exc}") from exc  # noqa: E701
-        res = _run_remote(host, ["code-mower", "worker", "service", "status", "--json", *(["--no-launchctl"] if no_launchctl else []), *(["--check-control-plane"] if check_control_plane else []), *(["--skip-readyz"] if (check_control_plane and skip_readyz) else [])], run=runner, extras={"--env-file": env_file, "--plist-path": plist_path, "--control-plane-url": safe_rem_url}, timeout=(runners.SSH_TIMEOUT + 2 * worker.DEFAULT_HTTP_TIMEOUT_SECONDS + 10.0) if check_control_plane else runners.SSH_TIMEOUT, expected_action="service.status")
+        res = _run_remote(host, ["code-mower", "worker", "service", "status", "--json", *(["--no-launchctl"] if no_launchctl else []), *(["--check-control-plane"] if check_control_plane else []), *(["--skip-readyz"] if (check_control_plane and skip_readyz) else [])], run=runner, extras={"--env-file": env_file, "--plist-path": plist_path, "--control-plane-url": safe_rem_url}, timeout=(fleet_exec.SSH_TIMEOUT + 2 * worker.DEFAULT_HTTP_TIMEOUT_SECONDS + 10.0) if check_control_plane else fleet_exec.SSH_TIMEOUT, expected_action="service.status")
         if check_control_plane and res.get("ok") is True:
             cp = res.get("control_plane")
             rz = cp.get("readyz") if isinstance(cp, Mapping) else None
@@ -250,7 +250,7 @@ def run_worker_service_status(*, env_file: str | Path | None = None, plist_path:
     target_plist, issues = _plist_path(plist_path, home=base_home), []
     plist_exists, plist_ok, session_create, plist_lanes, plist_conc, plist_url, safe_url, plist_env_arg, daemon_py, daemon_ver, prog = os.path.lexists(target_plist), False, False, None, None, None, None, None, None, None, []
     if plist_exists:
-        _, pl, pl_err = runners._load_plist_checked(target_plist)
+        _, pl, pl_err = fleet_exec._load_plist_checked(target_plist)
         if pl_err or pl is None: issues.append(pl_err or f"unreadable plist: {target_plist}")  # noqa: E701
         else:
             session_create = pl.get("SessionCreate") is True
@@ -266,7 +266,7 @@ def run_worker_service_status(*, env_file: str | Path | None = None, plist_path:
             if raw_c := _plist_flag(prog, "--concurrency"):
                 try: plist_conc = _validate_concurrency(int(raw_c))  # noqa: E701
                 except (ValueError, WorkerServiceError): issues.append(f"invalid --concurrency in LaunchAgent plist: {raw_c!r}")  # noqa: E701
-            if daemon_py and (daemon_ver := runners._probe_python_version(Path(daemon_py), run=runner, env=env)) is None: issues.append(f"configured worker interpreter ({daemon_py}) does not have code-mower installed")  # noqa: E701
+            if daemon_py and (daemon_ver := fleet_exec._probe_python_version(Path(daemon_py), run=runner, env=env)) is None: issues.append(f"configured worker interpreter ({daemon_py}) does not have code-mower installed")  # noqa: E701
             plist_ok = not issues
     else: issues.append(f"LaunchAgent plist not found: {target_plist}")  # noqa: E701
     target_env = _env_path(env_file if env_file is not None else plist_env_arg, home=base_home)
@@ -425,13 +425,13 @@ def _run_macos_gui_smoke_cmd(argv: Sequence[str], *, run: RunFn, timeout: float,
     clock, nap = (time.monotonic if monotonic is None else monotonic), (time.sleep if sleep is None else sleep)
     deadline, gui_domain = clock() + max(0.0, timeout), _launchd_domain()
     def _res(status: str, detail: str) -> tuple[None, dict[str, Any]]:
-        return None, runners._smoke_result("antigravity", status, detail, started, isolated_home=isolated_home, version=version)
+        return None, fleet_exec._smoke_result("antigravity", status, detail, started, isolated_home=isolated_home, version=version)
     def _timeout_res() -> tuple[None, dict[str, Any]]:
         return _res("timeout", f"antigravity smoke probe timed out after {timeout_label:g}s")
     def _fallback() -> tuple[subprocess.CompletedProcess[str] | None, dict[str, Any] | None]:
         if (rem_fb := deadline - clock()) <= 0:
             return _timeout_res()
-        return runners._exec_smoke_cmd("antigravity", argv, run=run, timeout=rem_fb, env=env, cwd=str(tmp_dir), started=started, isolated_home=isolated_home, timeout_label=timeout_label, version=version)
+        return fleet_exec._exec_smoke_cmd("antigravity", argv, run=run, timeout=rem_fb, env=env, cwd=str(tmp_dir), started=started, isolated_home=isolated_home, timeout_label=timeout_label, version=version)
     def _lc(lc_argv: Sequence[str], lc_timeout: float) -> subprocess.CompletedProcess[str]:
         return run(list(lc_argv), shell=False, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=lc_timeout, stdin=subprocess.DEVNULL)
     if (rem := deadline - clock()) <= 0:
@@ -457,12 +457,12 @@ def _run_macos_gui_smoke_cmd(argv: Sequence[str], *, run: RunFn, timeout: float,
     payload = {"Label": label, "ProgramArguments": [py_exe, "-I", "-c", _LAUNCHD_EXEC_SHIM, str(env_path), resolved_cmd, *argv[1:]], "WorkingDirectory": str(tmp_dir), "RunAtLoad": True, "KeepAlive": False, "StandardOutPath": str(out_path), "StandardErrorPath": str(err_path)}
     dir_fd: int | None = None
     try:
-        dir_fd = runners._open_safe_dir(tmp_dir, "smoke temp directory") if os.name == "posix" else (_assert_safe_dir(tmp_dir, "smoke temp directory"), None)[1]
+        dir_fd = fleet_exec._open_safe_dir(tmp_dir, "smoke temp directory") if os.name == "posix" else (_assert_safe_dir(tmp_dir, "smoke temp directory"), None)[1]
         _write_ephemeral_file(out_path, name=out_name, data=b"", dir_fd=dir_fd)
         _write_ephemeral_file(err_path, name=err_name, data=b"", dir_fd=dir_fd)
         _write_ephemeral_file(env_path, name=env_name, data=json.dumps(safe_env, sort_keys=True).encode("utf-8"), dir_fd=dir_fd)
         _write_ephemeral_file(plist_path, name=plist_name, data=plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=True), dir_fd=dir_fd)
-    except (OSError, runners.RunnerError, WorkerServiceError):
+    except (OSError, fleet_exec.RunnerError, WorkerServiceError):
         if dir_fd is not None:
             with suppress(OSError):
                 os.close(dir_fd)
@@ -536,62 +536,62 @@ def _run_macos_gui_smoke_cmd(argv: Sequence[str], *, run: RunFn, timeout: float,
 def _smoke_check_antigravity(env_map: Mapping[str, str], *, run: RunFn, timeout: float, source_home: Path | None, via_gui_launchd: bool = False) -> dict[str, Any]:
     def _body(tmp_root: Path, started: float) -> dict[str, Any]:
         if not worker.allow_ambient_antigravity_home(env_map):
-            return runners._smoke_result("antigravity", "auth_error", f"set {worker.AMBIENT_ANTIGRAVITY_HOME_ENV_KEY}=1 in worker.env to allow Antigravity ambient HOME auth", started, isolated_home="ephemeral")
+            return fleet_exec._smoke_result("antigravity", "auth_error", f"set {worker.AMBIENT_ANTIGRAVITY_HOME_ENV_KEY}=1 in worker.env to allow Antigravity ambient HOME auth", started, isolated_home="ephemeral")
         deadline, home_mode, tmp_dir = started + timeout, "ambient", tmp_root / "tmp"
         try:
             tmp_dir.mkdir(mode=0o700, exist_ok=True)
             if os.name == "posix": os.chmod(tmp_dir, 0o700)  # noqa: E701
-        except OSError: return runners._smoke_result("antigravity", "error", "antigravity smoke temp directory setup failed", started, isolated_home=home_mode)  # noqa: E701
+        except OSError: return fleet_exec._smoke_result("antigravity", "error", "antigravity smoke temp directory setup failed", started, isolated_home=home_mode)  # noqa: E701
         ambient_home = str(source_home if source_home is not None else Path.home())
-        agy_keys = (runners._SMOKE_BASE_ENV_KEYS | worker._LANE_PROVIDER_ENV_KEYS["antigravity"]) - {"GITHUB_TOKEN", "GH_TOKEN"}
+        agy_keys = (fleet_exec._SMOKE_BASE_ENV_KEYS | worker._LANE_PROVIDER_ENV_KEYS["antigravity"]) - {"GITHUB_TOKEN", "GH_TOKEN"}
         child_env = {**{k: v for k, v in env_map.items() if k in agy_keys}, "HOME": ambient_home, "TMPDIR": str(tmp_dir), "TEMP": str(tmp_dir), "TMP": str(tmp_dir)}
         if os.name != "posix": child_env["USERPROFILE"] = ambient_home  # noqa: E701
         for k in (worker.WORKER_TOKEN_ENV_KEY, "GITHUB_TOKEN", "GH_TOKEN"): child_env.pop(k, None)  # noqa: E701
         cmd = str(child_env.get("ANTIGRAVITY_CLI_COMMAND") or DEFAULT_AGY_COMMAND).strip() or DEFAULT_AGY_COMMAND
-        if any(c.isspace() or ord(c) < 32 for c in cmd): return runners._smoke_result("antigravity", "error", "invalid ANTIGRAVITY_CLI_COMMAND", started, isolated_home=home_mode)  # noqa: E701
-        v_proc, err = runners._exec_smoke_cmd("antigravity", [cmd, "--version"], run=run, timeout=(vt := min(10.0, timeout)), env=child_env, cwd=child_env["TMPDIR"], started=started, isolated_home=home_mode, timeout_label=vt)
-        if err is not None or v_proc is None: return err or runners._smoke_result("antigravity", "error", "antigravity --version failed", started, isolated_home=home_mode)  # noqa: E701
-        if v_proc.returncode != 0: return runners._smoke_result("antigravity", "auth_error" if runners._is_auth_error_text(f"{v_proc.stdout or ''}\n{v_proc.stderr or ''}") else "error", f"antigravity --version failed (exit {v_proc.returncode})", started, isolated_home=home_mode, exit_code=v_proc.returncode)  # noqa: E701
-        ver = m.group(1) if (m := runners._CLI_VERSION_RE.search(v_proc.stdout or "")) else None
-        if (rem := deadline - time.monotonic()) <= 0: return runners._smoke_result("antigravity", "timeout", f"antigravity smoke probe timed out after {timeout:g}s", started, isolated_home=home_mode, version=ver)  # noqa: E701
+        if any(c.isspace() or ord(c) < 32 for c in cmd): return fleet_exec._smoke_result("antigravity", "error", "invalid ANTIGRAVITY_CLI_COMMAND", started, isolated_home=home_mode)  # noqa: E701
+        v_proc, err = fleet_exec._exec_smoke_cmd("antigravity", [cmd, "--version"], run=run, timeout=(vt := min(10.0, timeout)), env=child_env, cwd=child_env["TMPDIR"], started=started, isolated_home=home_mode, timeout_label=vt)
+        if err is not None or v_proc is None: return err or fleet_exec._smoke_result("antigravity", "error", "antigravity --version failed", started, isolated_home=home_mode)  # noqa: E701
+        if v_proc.returncode != 0: return fleet_exec._smoke_result("antigravity", "auth_error" if fleet_exec._is_auth_error_text(f"{v_proc.stdout or ''}\n{v_proc.stderr or ''}") else "error", f"antigravity --version failed (exit {v_proc.returncode})", started, isolated_home=home_mode, exit_code=v_proc.returncode)  # noqa: E701
+        ver = m.group(1) if (m := fleet_exec._CLI_VERSION_RE.search(v_proc.stdout or "")) else None
+        if (rem := deadline - time.monotonic()) <= 0: return fleet_exec._smoke_result("antigravity", "timeout", f"antigravity smoke probe timed out after {timeout:g}s", started, isolated_home=home_mode, version=ver)  # noqa: E701
         model = str(child_env.get("CODE_MOWER_ANTIGRAVITY_MODEL") or child_env.get("ANTIGRAVITY_MODEL") or "").strip()
         probe_argv = [cmd, "--sandbox", "--new-project", "--output-format", "json", "--print-timeout", f"{max(5, int(rem))}s", *(["--model", model] if model else []), "--print", "Reply with exactly: ok"]
         if via_gui_launchd:
             proc, err = _run_macos_gui_smoke_cmd(probe_argv, run=run, timeout=rem, env=child_env, tmp_dir=tmp_dir, started=started, isolated_home=home_mode, timeout_label=timeout, version=ver)
         else:
-            proc, err = runners._exec_smoke_cmd("antigravity", probe_argv, run=run, timeout=rem, env=child_env, cwd=child_env["TMPDIR"], started=started, isolated_home=home_mode, timeout_label=timeout, version=ver)
-        if err is not None or proc is None: return err or runners._smoke_result("antigravity", "error", "antigravity smoke probe failed", started, isolated_home=home_mode, version=ver)  # noqa: E701
+            proc, err = fleet_exec._exec_smoke_cmd("antigravity", probe_argv, run=run, timeout=rem, env=child_env, cwd=child_env["TMPDIR"], started=started, isolated_home=home_mode, timeout_label=timeout, version=ver)
+        if err is not None or proc is None: return err or fleet_exec._smoke_result("antigravity", "error", "antigravity smoke probe failed", started, isolated_home=home_mode, version=ver)  # noqa: E701
         parsed = None
         with suppress(ValueError, TypeError): parsed = json.loads(proc.stdout or "")  # noqa: E701
-        if proc.returncode == 0 and isinstance(parsed, Mapping) and not bool(parsed.get("is_error")) and (parsed.get("status") is None or str(parsed.get("status")).strip().upper() == "SUCCESS") and str(parsed.get("result") or parsed.get("response") or "").strip().rstrip(".!").lower() == "ok": return runners._smoke_result("antigravity", "ok", f"antigravity smoke probe succeeded{f' (v{ver})' if ver else ''}", started, isolated_home=home_mode, exit_code=0, version=ver)  # noqa: E701
-        st = "auth_error" if runners._is_auth_error_text(f"{proc.stdout or ''}\n{proc.stderr or ''}") else "error"
-        return runners._smoke_result("antigravity", st, f"antigravity {'authentication' if st == 'auth_error' else 'smoke probe'} failed (exit {proc.returncode})", started, isolated_home=home_mode, exit_code=proc.returncode, version=ver)
-    return runners._run_with_smoke_tmp("antigravity", _body)
-def run_worker_smoke(*, lanes: str | Sequence[str] | None = None, env_file: str | Path | None = None, host: str | None = None, timeout: float = runners.DEFAULT_SMOKE_TIMEOUT, run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> dict[str, Any]:
+        if proc.returncode == 0 and isinstance(parsed, Mapping) and not bool(parsed.get("is_error")) and (parsed.get("status") is None or str(parsed.get("status")).strip().upper() == "SUCCESS") and str(parsed.get("result") or parsed.get("response") or "").strip().rstrip(".!").lower() == "ok": return fleet_exec._smoke_result("antigravity", "ok", f"antigravity smoke probe succeeded{f' (v{ver})' if ver else ''}", started, isolated_home=home_mode, exit_code=0, version=ver)  # noqa: E701
+        st = "auth_error" if fleet_exec._is_auth_error_text(f"{proc.stdout or ''}\n{proc.stderr or ''}") else "error"
+        return fleet_exec._smoke_result("antigravity", st, f"antigravity {'authentication' if st == 'auth_error' else 'smoke probe'} failed (exit {proc.returncode})", started, isolated_home=home_mode, exit_code=proc.returncode, version=ver)
+    return fleet_exec._run_with_smoke_tmp("antigravity", _body)
+def run_worker_smoke(*, lanes: str | Sequence[str] | None = None, env_file: str | Path | None = None, host: str | None = None, timeout: float = fleet_exec.DEFAULT_SMOKE_TIMEOUT, run: RunFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> dict[str, Any]:
     runner = subprocess.run if run is None else run
-    try: valid_timeout = runners.validate_smoke_timeout(timeout)  # noqa: E701
-    except runners.RunnerError as exc: raise WorkerServiceError(str(exc)) from exc  # noqa: E701
+    try: valid_timeout = fleet_exec.validate_smoke_timeout(timeout)  # noqa: E701
+    except fleet_exec.RunnerError as exc: raise WorkerServiceError(str(exc)) from exc  # noqa: E701
     if host is not None:
         exp_lanes = _validate_lanes(lanes) if lanes is not None else None
-        payload = _run_remote(host, ["code-mower", "worker", "smoke", "--json", "--timeout", f"{valid_timeout:g}", *(["--lanes", ",".join(exp_lanes)] if exp_lanes is not None else [])], run=runner, extras={"--env-file": env_file}, timeout=max(90.0, runners.SSH_TIMEOUT + len(exp_lanes or worker.LANE_MODULES) * valid_timeout + 30.0), expected_action="smoke")
+        payload = _run_remote(host, ["code-mower", "worker", "smoke", "--json", "--timeout", f"{valid_timeout:g}", *(["--lanes", ",".join(exp_lanes)] if exp_lanes is not None else [])], run=runner, extras={"--env-file": env_file}, timeout=max(90.0, fleet_exec.SSH_TIMEOUT + len(exp_lanes or worker.LANE_MODULES) * valid_timeout + 30.0), expected_action="smoke")
         if payload.get("ok") is False and isinstance(payload.get("error"), str): return payload  # noqa: E701
         chks = payload.get("checks")
         _req(isinstance(chks, list) and all(isinstance(c, Mapping) and isinstance(c.get("provider"), str) and isinstance(c.get("ok"), bool) and isinstance(c.get("status"), str) for c in chks), f"remote smoke response from {host} is malformed")
         if payload.get("ok") is True: _req(bool(chks) and all(c["ok"] for c in chks) and (exp_lanes is None or {c["provider"] for c in chks} == set(exp_lanes)), f"remote smoke response from {host} reported ok with incomplete or failing lanes")  # noqa: E701
         return payload
     eff_env, base_home = (os.environ if env is None else env), _home(home, env)
-    pl_prog = loaded[1]["ProgramArguments"] if ((lanes is None or env_file is None) and (loaded := runners._load_plist(_plist_path(None, home=base_home))) and isinstance(loaded[1].get("ProgramArguments"), list)) else []
+    pl_prog = loaded[1]["ProgramArguments"] if ((lanes is None or env_file is None) and (loaded := fleet_exec._load_plist(_plist_path(None, home=base_home))) and isinstance(loaded[1].get("ProgramArguments"), list)) else []
     valid_lanes, target_env = _validate_lanes(lanes if lanes is not None else _plist_flag(pl_prog, "--lanes")), _env_path(env_file if env_file is not None else _plist_flag(pl_prog, "--env-file"), home=base_home)
     _req(os.path.lexists(target_env), f"worker.env not found: {target_env}")
     worker_env = _load_env(target_env)
-    probe_env = {**{k: v for k, v in eff_env.items() if k in runners._SMOKE_BASE_ENV_KEYS}, **{k: v for k, v in worker_env.items() if k in (SAFE_IMPORT_ENV_KEYS - {"GITHUB_TOKEN", "GH_TOKEN"})}}
+    probe_env = {**{k: v for k, v in eff_env.items() if k in fleet_exec._SMOKE_BASE_ENV_KEYS}, **{k: v for k, v in worker_env.items() if k in (SAFE_IMPORT_ENV_KEYS - {"GITHUB_TOKEN", "GH_TOKEN"})}}
     probe_env["PATH"] = _resolve_launchd_path(worker_env, eff_env=eff_env, home=base_home)
     for k in (worker.WORKER_TOKEN_ENV_KEY, "GITHUB_TOKEN", "GH_TOKEN"): probe_env.pop(k, None)  # noqa: E701
     probe_env.setdefault("HOME", str(base_home))
     cli_ovr = {k: v.strip() for k, ek in (("codex", "CODEX_CLI_PATH"), ("claude", "CLAUDE_CLI_PATH")) if isinstance(v := worker_env.get(ek), str) and v.strip()}
-    s_run = (lambda a, **kw: runners._run_isolated_subprocess([cli_ovr.get(a[0], a[0]), *a[1:]], timeout=kw["timeout"], env=kw["env"], cwd=kw["cwd"]) if runner is runners._REAL_SUBPROCESS_RUN else runner([cli_ovr.get(a[0], a[0]), *a[1:]] if a else a, **kw)) if cli_ovr else runner
+    s_run = (lambda a, **kw: fleet_exec._run_isolated_subprocess([cli_ovr.get(a[0], a[0]), *a[1:]], timeout=kw["timeout"], env=kw["env"], cwd=kw["cwd"]) if runner is fleet_exec._REAL_SUBPROCESS_RUN else runner([cli_ovr.get(a[0], a[0]), *a[1:]] if a else a, **kw)) if cli_ovr else runner
     via_gui_launchd = sys.platform == "darwin" and any(str(eff_env.get(k) or "").strip() for k in _SSH_ENV_KEYS)
-    checks = [runners._smoke_check_claude(probe_env, run=s_run, timeout=valid_timeout) if ln == "claude" else (runners._smoke_check_codex(probe_env, run=s_run, timeout=valid_timeout, source_home=base_home) if ln == "codex" else _smoke_check_antigravity(probe_env, run=runner, timeout=valid_timeout, source_home=base_home, via_gui_launchd=via_gui_launchd)) for ln in valid_lanes]
+    checks = [fleet_exec._smoke_check_claude(probe_env, run=s_run, timeout=valid_timeout) if ln == "claude" else (fleet_exec._smoke_check_codex(probe_env, run=s_run, timeout=valid_timeout, source_home=base_home) if ln == "codex" else _smoke_check_antigravity(probe_env, run=runner, timeout=valid_timeout, source_home=base_home, via_gui_launchd=via_gui_launchd)) for ln in valid_lanes]
     passed, by_status = sum(1 for c in checks if c.get("ok")), {}
     for c in checks: by_status[c["status"]] = by_status.get(c["status"], 0) + 1  # noqa: E701
     return {"schema_version": SCHEMA_VERSION, "action": "smoke", "ok": (ok := bool(checks) and passed == len(checks)), "status": "ok" if ok else "failed", "host": "local", "env_file": str(target_env), "lanes": valid_lanes, "checks": checks, "summary": {"total": len(checks), "passed": passed, "failed": len(checks) - passed, "by_status": by_status}}
@@ -607,8 +607,8 @@ def run_worker_init(*, control_plane_url: str | None = None, lanes: str | Sequen
     merged = dict(existing)
     if import_env is not None:
         imp_path = _expand(import_env, home=base_home)
-        try: imported = runners._parse_strict_shared_env(runners._read_regular_env_bytes(imp_path, "import env file", mode_policy="0600")[0], f"import env {imp_path}")  # noqa: E701
-        except runners.RunnerError as exc: raise WorkerServiceError(str(exc)) from exc  # noqa: E701
+        try: imported = fleet_exec._parse_strict_shared_env(fleet_exec._read_regular_env_bytes(imp_path, "import env file", mode_policy="0600")[0], f"import env {imp_path}")  # noqa: E701
+        except fleet_exec.RunnerError as exc: raise WorkerServiceError(str(exc)) from exc  # noqa: E701
         merged.update({k: v for k, v in imported.items() if k in SAFE_IMPORT_ENV_KEYS and k != worker.WORKER_TOKEN_ENV_KEY})
     resolved_url = _resolve_control_plane_url(control_plane_url, existing_env=merged, env=eff_env, home=base_home, allow_insecure_localhost=allow_insecure_localhost)
     if resolved_url: merged[CLOUD_GATE_URL_ENV_KEY] = merged[worker.CONTROL_PLANE_URL_ENV_KEY] = resolved_url  # noqa: E701
@@ -619,7 +619,7 @@ def run_worker_init(*, control_plane_url: str | None = None, lanes: str | Sequen
     report: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "action": "init", "ok": True, "dry_run": not apply, "host": "local", "env_file": str(target_env), "plist_path": str(target_plist), "control_plane_url": resolved_url, "lanes": valid_lanes, "concurrency": valid_conc, "token_action": token_action, "token_stored_in": str(target_env), "env_keys": sorted(merged), "railway_hint": railway_hint}
     if not apply: return report  # noqa: E701
     _req(resolved_url is not None, "control-plane URL is required for --apply (pass --control-plane-url or set CODE_MOWER_CLOUD_GATE_URL)")
-    _write_worker_env_atomic(target_env, merged, home=base_home, expected_sig=runners._env_stat_sig(initial_st))
+    _write_worker_env_atomic(target_env, merged, home=base_home, expected_sig=fleet_exec._env_stat_sig(initial_st))
     report["service"] = (svc := run_worker_service_install(env_file=target_env, control_plane_url=resolved_url, lanes=valid_lanes, concurrency=valid_conc, plist_path=target_plist, python_exe=python_exe, no_launchctl=no_launchctl, allow_insecure_localhost=allow_insecure_localhost, run=runner, env=eff_env, home=base_home))
     if not skip_smoke: report["smoke"] = (sm := run_worker_smoke(lanes=valid_lanes, env_file=target_env, run=runner, env=eff_env, home=base_home)); report["ok"] = bool(svc.get("ok") and sm.get("ok"))  # noqa: E701, E702
     return report
@@ -866,7 +866,7 @@ def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequen
     if resolved_url is not None and had_token and prior_raw_url is None and not (pl_env_matches and pl_url and pl_url.rstrip("/") == resolved_url):
         raise WorkerServiceError(f"existing {target_env} contains a worker token without a recorded control-plane URL; pass a distinct --env-file or remove that worker.env first")
     if default_pl_real != target_pl_real and os.path.lexists(default_plist):
-        _, def_pl, def_err = runners._load_plist_checked(default_plist)
+        _, def_pl, def_err = fleet_exec._load_plist_checked(default_plist)
         _req(def_err is None and isinstance(def_pl, Mapping), def_err or f"unreadable default LaunchAgent plist: {default_plist}")
         if _plist_uses_target_env(def_pl, target_env=target_env, target_env_real=target_env_real, home=base_home):
             raise WorkerServiceError(f"default LaunchAgent plist ({default_plist}) already uses {LAUNCHAGENT_LABEL} / {target_env}; remove it with `code-mower worker service remove --plist-path {shlex.quote(str(default_plist))}` first")
@@ -881,9 +881,9 @@ def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequen
                 _req(not cand.name.startswith(LAUNCHAGENT_LABEL), f"refusing symlinked worker LaunchAgent plist: {cand}")
                 resolved_cand = Path(os.path.realpath(cand))
                 if not resolved_cand.is_file(): continue  # noqa: E701
-                _, c_pl, c_err = runners._load_plist_checked(resolved_cand)
+                _, c_pl, c_err = fleet_exec._load_plist_checked(resolved_cand)
             else:
-                _, c_pl, c_err = runners._load_plist_checked(cand)
+                _, c_pl, c_err = fleet_exec._load_plist_checked(cand)
             if c_err is not None or not isinstance(c_pl, Mapping):
                 _req(not cand.name.startswith(LAUNCHAGENT_LABEL), c_err or f"unreadable worker LaunchAgent plist: {cand}")
                 continue
@@ -936,7 +936,7 @@ def run_worker_pair(*, control_plane_url: str | None = None, lanes: str | Sequen
             if not cp["ok"]: report.update({"ok": False, "error": cp["readyz"]["detail"], "remediation": "Verify --control-plane-url and Cloud Gate health before running with --apply."})  # noqa: E701
         return report
     _req(resolved_url is not None, "control-plane URL is required for --apply (pass --control-plane-url or set CODE_MOWER_CLOUD_GATE_URL)")
-    env_written, initial_sig, dom_detail = False, runners._env_stat_sig(initial_st), None
+    env_written, initial_sig, dom_detail = False, fleet_exec._env_stat_sig(initial_st), None
     if sync_railway:
         assert valid_r_svc is not None and valid_r_env is not None
         dom_ok, dom_detail = _verify_railway_service_matches_url(resolved_url, service=valid_r_svc, environment=valid_r_env, run=runner, env=eff_env)
@@ -1021,7 +1021,7 @@ def run_worker_self_update(*, version: str | None = None, host: str | None = Non
         try: version = self_update.validate_version(version)  # noqa: E701
         except ValueError as exc: raise WorkerServiceError(str(exc)) from exc  # noqa: E701
     runner = subprocess.run if run is None else run
-    if host is not None: return _run_remote(host, ["code-mower", "worker", "self-update", "--json", *(["--apply"] if apply else []), *(["--no-launchctl"] if no_launchctl else [])], run=runner, extras={"--version": version, "--plist-path": plist_path, "--env-file": env_file}, timeout=runners.REMOTE_UPGRADE_SSH_TIMEOUT, expected_action="self-update")  # noqa: E701
+    if host is not None: return _run_remote(host, ["code-mower", "worker", "self-update", "--json", *(["--apply"] if apply else []), *(["--no-launchctl"] if no_launchctl else [])], run=runner, extras={"--version": version, "--plist-path": plist_path, "--env-file": env_file}, timeout=fleet_exec.REMOTE_UPGRADE_SSH_TIMEOUT, expected_action="self-update")  # noqa: E701
     base_home = _home(home, env)
     if self_update_fn is not None:
         try: upd = self_update_fn(version=version, dry_run=not apply, skip_runner_venv=True, run=runner, env=env, home=home)  # noqa: E701
@@ -1034,7 +1034,7 @@ def run_worker_self_update(*, version: str | None = None, host: str | None = Non
         try: target_ver = version if version is not None else self_update.fetch_pypi_version()  # noqa: E701
         except (self_update.SelfUpdateError, ValueError) as exc: raise WorkerServiceError(str(exc)) from exc  # noqa: E701
         inst_env = {**{k: v for k, v in (os.environ if env is None else env).items() if not k.upper().startswith(("PIP_", "PYTHON", "UV_")) and k.upper() not in {"VIRTUAL_ENV", "CONDA_PREFIX"}}, "PIP_CONFIG_FILE": os.devnull, "PIP_USER": "0", "PYTHONNOUSERSITE": "1", "UV_NO_CACHE": "1", "UV_NO_CONFIG": "1"}
-        before_ver = runners._probe_python_version(d_py, run=runner, env=inst_env)
+        before_ver = fleet_exec._probe_python_version(d_py, run=runner, env=inst_env)
         already_ok = version is None and before_ver is not None and self_update._parse_version(before_ver) >= self_update._parse_version(target_ver)
         inst_argv = None if already_ok else ([str(d_py), "-P", "-m", "pip", "install", "--upgrade", "--no-cache-dir", f"{self_update.PACKAGE_NAME}=={target_ver}"] if _run_cmd([str(d_py), "-P", "-m", "pip", "--version"], run=runner, timeout=15.0, env=inst_env).returncode == 0 else ([uv_bin, "pip", "install", "--python", str(d_py), "--no-cache", "--upgrade", f"{self_update.PACKAGE_NAME}=={target_ver}"] if (uv_bin := shutil.which("uv", path=inst_env.get("PATH"))) else _req(False, f"pip and uv unavailable for worker interpreter {d_py}")))
         proc = None if (not apply or already_ok or inst_argv is None) else _run_cmd(inst_argv, run=runner, timeout=self_update.INSTALLER_TIMEOUT, env=inst_env)
@@ -1078,7 +1078,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     sub = (parser := argparse.ArgumentParser(prog="code-mower worker", description="Manage the single-process Code Mower audit worker daemon.")).add_subparsers(dest="command", required=True)
     sub.add_parser("run", add_help=False, help="Run the worker daemon in the foreground.")
     ep, lc = (("--env-file", {"type": Path, "default": None}), ("--plist-path", {"type": Path, "default": None}), ("--no-launchctl", {"action": "store_true"}), ("--json", {"action": "store_true"})), (("--lanes", {"default": ",".join(DEFAULT_LANES)}), ("--concurrency", {"type": int, "default": worker.DEFAULT_CONCURRENCY}))
-    for name, hlp, specs in (("init", "Initialize 0600 worker.env, install LaunchAgent, and run smoke probes.", (("--control-plane-url", {"default": None}), *lc, *ep, ("--import-env", {"type": Path, "default": None}), ("--rotate-token", {"action": "store_true"}), ("--apply", {"action": "store_true"}), ("--skip-smoke", {"action": "store_true"}), ("--allow-insecure-localhost", {"action": "store_true"}))), ("pair", "Pair a worker host with a Cloud Gate control plane, verify /worker/status, install LaunchAgent, and run smoke probes.", (("--control-plane-url", {"default": None}), *lc, *ep, ("--railway-service", {"default": None}), ("--railway-env", {"default": None}), ("--sync-railway", {"action": "store_true"}), ("--apply", {"action": "store_true"}), ("--skip-smoke", {"action": "store_true"}), ("--allow-insecure-localhost", {"action": "store_true"}))), ("smoke", "Run isolated provider smoke probes for worker lanes.", (("--lanes", {"default": None}), ("--env-file", {"type": Path, "default": None}), ("--host", {"default": None}), ("--timeout", {"type": float, "default": runners.DEFAULT_SMOKE_TIMEOUT}), ("--json", {"action": "store_true"}))), ("self-update", "Upgrade code-mower and restart the worker LaunchAgent.", (("--version", {"default": None}), ("--host", {"default": None}), *ep, ("--apply", {"action": "store_true"})))):
+    for name, hlp, specs in (("init", "Initialize 0600 worker.env, install LaunchAgent, and run smoke probes.", (("--control-plane-url", {"default": None}), *lc, *ep, ("--import-env", {"type": Path, "default": None}), ("--rotate-token", {"action": "store_true"}), ("--apply", {"action": "store_true"}), ("--skip-smoke", {"action": "store_true"}), ("--allow-insecure-localhost", {"action": "store_true"}))), ("pair", "Pair a worker host with a Cloud Gate control plane, verify /worker/status, install LaunchAgent, and run smoke probes.", (("--control-plane-url", {"default": None}), *lc, *ep, ("--railway-service", {"default": None}), ("--railway-env", {"default": None}), ("--sync-railway", {"action": "store_true"}), ("--apply", {"action": "store_true"}), ("--skip-smoke", {"action": "store_true"}), ("--allow-insecure-localhost", {"action": "store_true"}))), ("smoke", "Run isolated provider smoke probes for worker lanes.", (("--lanes", {"default": None}), ("--env-file", {"type": Path, "default": None}), ("--host", {"default": None}), ("--timeout", {"type": float, "default": fleet_exec.DEFAULT_SMOKE_TIMEOUT}), ("--json", {"action": "store_true"}))), ("self-update", "Upgrade code-mower and restart the worker LaunchAgent.", (("--version", {"default": None}), ("--host", {"default": None}), *ep, ("--apply", {"action": "store_true"})))):
         p = sub.add_parser(name, help=hlp)
         for fl, kw in specs: p.add_argument(fl, **kw)  # noqa: E701
         if name == "pair":

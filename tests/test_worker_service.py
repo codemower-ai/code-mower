@@ -183,7 +183,7 @@ class WorkerServiceTests(unittest.TestCase):
                 seen_timeouts.append(float(kw["timeout"]))  # type: ignore[arg-type]
                 return subprocess.CompletedProcess(argv, 0, json.dumps({"action": "smoke", "ok": True, "checks": [{"provider": p, "ok": True, "status": "ok"} for p in ("codex", "claude", "antigravity")]}), "")
             rem = worker_service.run_worker_smoke(host="worker.example.internal", timeout=60.0, run=fake_ssh)
-            self.assertTrue(rem["ok"] and seen_timeouts and seen_timeouts[0] >= worker_service.runners.SSH_TIMEOUT + len(worker.LANE_MODULES) * 60.0 + 30.0)
+            self.assertTrue(rem["ok"] and seen_timeouts and seen_timeouts[0] >= worker_service.fleet_exec.SSH_TIMEOUT + len(worker.LANE_MODULES) * 60.0 + 30.0)
 
     def test_headless_launchctl_user_domain_fallback_install_status_restart_remove(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -495,7 +495,7 @@ class WorkerServiceTests(unittest.TestCase):
             ws_nostale = json.dumps({"schema": "code_mower.workerStatus.v1", "workers": [{"worker_id": "w-mac-1", "version": "3.0.0"}], "queue": {}}).encode()
             cp_nostale = worker_service.verify_control_plane_pairing(url, token="x" * 20, check_auth=True, worker_id="w-mac-1", http_get=lambda u, _h, _t: (200, rz_ok if u.endswith("/readyz") else ws_nostale, None))
             with redirect_stdout(io.StringIO()): rc_emit = worker_service._emit(cp_bad, as_json=True)  # noqa: E701
-            self.assertEqual((hp, cp_bad["ok"], cp_bad["control_plane_checked"], cp_bad["control_plane_ok"], "invalid control-plane URL" in cp_bad["control_plane_error"], "Control plane: failed" in worker_service.render_worker_text(cp_bad), rc_emit, cp_wrong["ok"], cp_plain["control_plane_url"], cp_plain["healthy"], cp_plain["control_plane_auth_ready"], cp_plain["control_plane_url_conflict"], cp_conf["ok"], cp_cgonly["ok"], cp_cgonly["control_plane_auth_ready"], cp_nourl["ok"], cp_nourl["control_plane_auth_ready"], cp_rem["ok"], cp_rem["control_plane_ok"], cp_rem["control_plane_error"], cp_rem_to[0] >= worker_service.runners.SSH_TIMEOUT + 2 * worker.DEFAULT_HTTP_TIMEOUT_SECONDS + 10.0, cp_nostale["worker_status"]["worker_online"], cp_nostale["worker_status"]["online_workers"]), ([], False, True, False, True, True, 1, False, "https://other.example.invalid", True, False, True, False, False, False, False, False, False, False, "auth mismatch", True, False, 0))
+            self.assertEqual((hp, cp_bad["ok"], cp_bad["control_plane_checked"], cp_bad["control_plane_ok"], "invalid control-plane URL" in cp_bad["control_plane_error"], "Control plane: failed" in worker_service.render_worker_text(cp_bad), rc_emit, cp_wrong["ok"], cp_plain["control_plane_url"], cp_plain["healthy"], cp_plain["control_plane_auth_ready"], cp_plain["control_plane_url_conflict"], cp_conf["ok"], cp_cgonly["ok"], cp_cgonly["control_plane_auth_ready"], cp_nourl["ok"], cp_nourl["control_plane_auth_ready"], cp_rem["ok"], cp_rem["control_plane_ok"], cp_rem["control_plane_error"], cp_rem_to[0] >= worker_service.fleet_exec.SSH_TIMEOUT + 2 * worker.DEFAULT_HTTP_TIMEOUT_SECONDS + 10.0, cp_nostale["worker_status"]["worker_online"], cp_nostale["worker_status"]["online_workers"]), ([], False, True, False, True, True, 1, False, "https://other.example.invalid", True, False, True, False, False, False, False, False, False, False, "auth mismatch", True, False, 0))
 
     def test_antigravity_macos_ssh_gui_launchd_smoke_probe(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
