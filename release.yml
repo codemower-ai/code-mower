@@ -1,9 +1,9 @@
 schema: code_mower.release.v1
-version: 3.7.0
-previous_version: 3.6.0
-previous_wheel_sha256: b9ae88444aec89d0ef284ff3cf3fdaa351f30432f659ca7e8e56fb762e1a431d
-tag: v3.7.0
-package_spec: code-mower==3.7.0
+version: 4.0.0
+previous_version: 3.7.0
+previous_wheel_sha256: fee226f48e425deee22e1c95579b40f1ac0ad13ac9787faa902b9032ff4c42cb
+tag: v4.0.0
+package_spec: code-mower==4.0.0
 stage: stable
 python:
   minimum: "3.12"
@@ -12,9 +12,9 @@ python:
     - "3.13"
     - "3.14"
 documents:
-  notes: docs/v370-release-notes.md
-  qualification: docs/v370-qualification.md
-  runbook: docs/v370-release-runbook.md
+  notes: docs/v400-release-notes.md
+  qualification: docs/v400-qualification.md
+  runbook: docs/v400-release-runbook.md
   installation: docs/install.md
   publication: docs/pypi-release.md
 required_modules:
@@ -122,10 +122,18 @@ required_modules:
   - decide_wait.py
   - github_app/gate_events.py
   - fleet_gh_api.py
+  - council.py
+  - fleet_legacy_scan.py
+  - fleet_repo_checks.py
+  - github_app/gate_evaluator.py
+  - github_app/poller.py
+  - github_app/pr_comments.py
+  - github_app/runtime.py
+  - github_app/snapshot_builder.py
 required_docs:
-  - docs/v370-release-notes.md
-  - docs/v370-qualification.md
-  - docs/v370-release-runbook.md
+  - docs/v400-release-notes.md
+  - docs/v400-qualification.md
+  - docs/v400-release-runbook.md
   - docs/v2-zero-workflow-onboarding.md
   - docs/thin-onboarding.md
   - docs/linux-container-runtime.md

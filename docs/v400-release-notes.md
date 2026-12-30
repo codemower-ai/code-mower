@@ -1,0 +1,18 @@
+# Code Mower v4.0.0 Release Notes
+
+Code Mower v4.0.0 completes the zero-legacy Cloud Gate v4.0 architecture and 6-layer acyclic reconciler pipeline (`~6,950` net LOC of legacy code removed in Waves V4-A/B/C), ships zero-config multi-model `code-mower council`, lowers `preset: solo` P2 friction with turnkey `--resolves test_integrity` and permanent `decide`/`council` rules, adds verified `builder:external-bot` provenance, extends `code_mower.gateEvent.v1` with PR context and signed `worker_heartbeat` + `lane_health` telemetry, and hardens PyPI propagation retries, preflight cleanup, CI catalog dedup, and large-diff Codex audits. These 26 merges build on v3.7.0 (#1629, `c457296d0b65216aaea2a757c5a749a8fecf682a`).
+
+## What changed
+
+- **Zero-legacy Cloud Gate v4.0 & 6-layer acyclic decomposition (#1636, #1637, #1639, #1640, #1641, #1642, #1643, #1644, #1645, #1647, #1648, #1649, #1650, #1651, #1654, #1655, #1656):** Drops legacy GitHub Actions publication-comment attestation, commit-status audit fallbacks, v1 `code-mower.yml` parsing in Cloud Gate, legacy bash/heredoc workflow lexers, thin-caller/standalone-pin upgrades (`upgrade.py` `1,403 -> 139 LOC`, `fleet_thin_upgrade.py` `510 -> 125 LOC`), and thin-caller workflow generation (`agent_rules.py` `1,948 -> 140 LOC`, `config.py` `1,733 -> 1,122 LOC`); decomposes `doctor_fleet.py` (`1,843 -> 549 LOC`) via `fleet_legacy_scan.py` and `fleet_repo_checks.py`, and decomposes `github_app/reconciler.py` (`4,933 -> 1,692 LOC`) via acyclic `runtime.py`, `gate_evaluator.py`, `snapshot_builder.py`, `steward.py`, `audit_dispatch.py`, `pr_comments.py`, and `poller.py`.
+- **Zero-config multi-model council (#1635):** Adds `code-mower council` (`council.py`) to auto-discover locally installed lanes (`claude`, `codex`, `antigravity`, optional `grok`) and run parallel Blind Round 1, Chair synthesis with Open Disagreements, and Round 2 P0/P1 critique with zero extra keys or servers.
+- **Solo ergonomics, owner delegation & external-bot provenance (#1632, #1633, #1654):** Lowers `preset: solo` default `p2_round_limit` and single-lane convergence to `2`, adds turnkey `--resolves test_integrity` in `decisions.py` + Cloud Gate, bakes permanent Rule 9 (owner-directed `decide` delegation) and Rule 10 (`code-mower council`) into `agent_sync_rules.py`, and adds fail-closed `builder:external-bot` provenance for verified `dependabot[bot]` and `renovate[bot]` PRs without excluding AI peer audit lanes.
+- **Live PR context, worker heartbeats & reliability hardening (#1630, #1631, #1634, #1638, #1646, #1653):** Extends `code_mower.gateEvent.v1` with metadata-only `pr_title`, `builder_vendor`, `p2_round`, and `p2_round_limit` plus periodic signed `worker_heartbeat` events and local CLI `lane_health` probing (`worker.py`); hardens PyPI Simple-index propagation retries (`upgrade_fleet.py`, `self_update.py`), `/tmp/cm-preflight-*` cleanup (`preflight.py`), ephemeral-CI `provider_catalog_snapshot` dedup, and adaptive `--unified=(80, 20, 3)` step-down (`codex_audit_pr.py`); and syncs v3.7.0 live posture and roadmap docs.
+
+## Upgrade
+
+```bash
+code-mower self-update --version 4.0.0 --refresh && hash -r && code-mower --version && code-mower agent sync-rules
+```
+
+Expect `code-mower 4.0.0`. See [upgrade guide](https://github.com/codemower-ai/code-mower/blob/v4.0.0/docs/upgrade-existing-repo.md), [qualification](https://github.com/codemower-ai/code-mower/blob/v4.0.0/docs/v400-qualification.md), and [runbook](https://github.com/codemower-ai/code-mower/blob/v4.0.0/docs/v400-release-runbook.md). Rollback v3.7.0: wheel `fee226f48e425deee22e1c95579b40f1ac0ad13ac9787faa902b9032ff4c42cb`, sdist `6c785f7d238968154bba9f1b15dd27c022339dc91d66681e1f1dcaf8ed0a1d6a`.

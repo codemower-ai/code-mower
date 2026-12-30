@@ -22,13 +22,19 @@ dry-run-first.
 
 ## Current Source And Published Baseline
 
-This source defines Code Mower `v3.7.0`, with package spec
-`code-mower==3.7.0`. Confirm the release tag on GitHub Releases and the package
+This source defines Code Mower `v4.0.0`, with package spec
+`code-mower==4.0.0`. Confirm the release tag on GitHub Releases and the package
 version on the selected index before using an index install command; source
 version and publication state are separate facts.
 
 <!-- code-mower:historical:start -->
 The previous published baseline is
+[v3.7.0](https://github.com/codemower-ai/code-mower/releases/tag/v3.7.0)
+(`c457296d0b65216aaea2a757c5a749a8fecf682a`,
+[PR #1629](https://github.com/codemower-ai/code-mower/pull/1629); see
+[release notes](v370-release-notes.md),
+[qualification contract](v370-qualification.md), and
+[publication runbook](v370-release-runbook.md)), building on
 [v3.6.0](https://github.com/codemower-ai/code-mower/releases/tag/v3.6.0)
 (`728bcbad597a68c79a44c3f514ebdd8436c569f5`,
 [PR #1620](https://github.com/codemower-ai/code-mower/pull/1620); see
@@ -232,7 +238,7 @@ Coworker does not make it a participant. The detailed source of truth is the
 
 Follow [Install And Bootstrap](install.md), then choose a setup path.
 
-**Pure Cloud Gate (`v3.7.0`).** Follow the [zero-workflow guide](v2-zero-workflow-onboarding.md)
+**Pure Cloud Gate (`v4.0.0`).** Follow the [zero-workflow guide](v2-zero-workflow-onboarding.md)
 to install the Hosted GitHub App and connect independent reviewers.
 
 1. Preview `code-mower init --preset team` (or `--preset solo` / `--preset regulated`).
@@ -288,7 +294,7 @@ future hosted-service work.
 - Graphify's bounded provider foundation shipped in v1.4.0; its complete
   qualified integration, scorecard and query behavior shipped in v1.4.1. It
   remains optional and has no default dependency.
-- Slack in v3.7.0 retains one private workspace with explicit member, repository
+- Slack in v4.0.0 retains one private workspace with explicit member, repository
   and private-channel mappings plus private start, status, answer and
   confirmed-cancel interactions. Metadata-only lifecycle summaries remain
   disabled until the hosted service advertises the exact accepted contract.
@@ -301,6 +307,10 @@ future hosted-service work.
   adjudication.
 - Broad unattended rollout and uncalibrated merge gates are outside the current
   product posture.
+
+## What Changed In v4.0.0
+
+`v4.0.0` completes the zero-legacy Cloud Gate v4.0 architecture and 6-layer acyclic reconciler pipeline (`#1636`–`#1656`, removing `~6,950` net LOC of legacy code across Waves V4-A/B/C and decomposing `doctor_fleet.py` `1,843 → 549 LOC` and `github_app/reconciler.py` `4,933 → 1,692 LOC`), adds zero-config multi-model `code-mower council` (`#1635`), lowers `preset: solo` P2 defaults to `2` with `--resolves test_integrity` and permanent Rule 9/10 sync (`#1633`, `#1654`), adds `builder:external-bot` provenance for verified Dependabot/Renovate PRs (`#1632`), streams metadata-only PR context plus signed `worker_heartbeat` and `lane_health` telemetry (`#1638`, `#1646`), and hardens PyPI Simple-index retries, preflight worktree cleanup, ephemeral-CI catalog dedup, and adaptive large-diff Codex audits (`#1634`, `#1653`). See [v4.0.0 release notes](v400-release-notes.md) and [v4.0.0 qualification](v400-qualification.md).
 
 ## What Changed In v3.7.0
 
