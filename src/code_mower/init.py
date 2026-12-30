@@ -725,6 +725,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="code-mower init",
         description=__doc__,
+        allow_abbrev=False,
         epilog=(
             "Cold-adopter quickstart (<5 min): "
             "code-mower replay --last 5 (optional; sends local commit diffs to configured reviewer CLIs) "
