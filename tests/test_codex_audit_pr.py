@@ -1676,6 +1676,93 @@ class CodexAuditPrTests(unittest.TestCase):
             ),
         )
 
+    def test_adaptive_unified_context_ladder_matches_diagnostics_and_wrapper(self) -> None:
+        base, head = "a" * 40, "b" * 40
+        cfg = cap.AuditConfig(github_token="tok", repo_paths={}, base_ref="origin/main")
+
+        def run_case(sizes: dict[int, int]) -> tuple[cap.ReviewContextDiagnostics, cap._CodexWrapperReviewContext, list[int], list[int]]:
+            diag_tried: list[int] = []
+            wrap_tried: list[int] = []
+
+            def fake_count(_repo: Path, args: list[str], *, limit_bytes: int, timeout: int = 60) -> int:
+                u = int(next(a.split("=", 1)[1] for a in args if a.startswith("--unified=")))
+                diag_tried.append(u)
+                return min(sizes[u], limit_bytes + 1)
+
+            def fake_limited(_cwd: Path, args: list[str], *, max_bytes: int) -> tuple[str, int, bool]:
+                u = int(next(a.split("=", 1)[1] for a in args if a.startswith("--unified=")))
+                wrap_tried.append(u)
+                return (f"trunc-u{u}", max_bytes + 1, True) if sizes[u] > max_bytes else (f"diff-u{u}", sizes[u], False)
+
+            with (
+                mock.patch.object(cap, "_run_git_bytes", return_value=b"src/a.py\x00"),
+                mock.patch.object(cap, "_count_git_stdout_bytes", side_effect=fake_count),
+                mock.patch.object(cap, "_run_git_text", return_value="src/a.py | 2 +-\n"),
+                mock.patch.object(cap, "_run_git_stdout_limited", side_effect=fake_limited),
+            ):
+                return (
+                    cap._build_review_context_diagnostics(Path("."), base_ref=base, head_sha=head),
+                    cap._build_codex_wrapper_review_context(Path("."), cfg),
+                    diag_tried,
+                    wrap_tried,
+                )
+
+        cases = [
+            ("normal_keeps_80", {80: 420_000, 20: 210_000, 3: 90_000}, [80], 80, 420_000, False),
+            ("large_steps_to_20", {80: 750_000, 20: 380_000, 3: 120_000}, [80, 20], 20, 380_000, False),
+            ("very_large_steps_to_3", {80: 969_000, 20: 620_000, 3: 363_000}, [80, 20, 3], 3, 363_000, False),
+            ("over_hard_limit_at_3_fails_closed", {80: 2_400_000, 20: 1_900_000, 3: 1_600_000}, [80, 20, 3], 3, 1_500_001, True),
+        ]
+        for label, sizes, expected_tried, expected_u, expected_bytes, expected_trunc in cases:
+            with self.subTest(case=label):
+                diag, wrap, diag_tried, wrap_tried = run_case(sizes)
+                self.assertEqual((diag_tried, wrap_tried), (expected_tried, expected_tried))
+                self.assertEqual((diag.unified_context_lines, wrap.unified_context_lines), (expected_u, expected_u))
+                self.assertEqual((diag.diff_bytes, wrap.full_diff_bytes), (expected_bytes, expected_bytes))
+                self.assertEqual((diag.was_truncated, wrap.was_truncated), (expected_trunc, expected_trunc))
+                self.assertIn(f"unified={expected_u};", diag.summary())
+                if not expected_trunc:
+                    self.assertEqual(wrap.diff, f"diff-u{expected_u}")
+                    prompt = cap._codex_wrapper_review_prompt(base_ref="origin/main", trusted_context="Plan", review_context=wrap)
+                    self.assertIn(f"Diff context: --unified={expected_u}", prompt)
+
+    def test_adaptive_unified_context_real_git_repo_step_down_and_hard_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            for cmd in (["git", "init", "-q"], ["git", "config", "user.name", "CM"], ["git", "config", "user.email", "cm@example.com"]):
+                subprocess.run(cmd, cwd=repo, check=True)
+            lines = [f"line_{i:03d} = {'x' * 60}\n" for i in range(220)]
+            (repo / "big.py").write_text("".join(lines), encoding="utf-8")
+            subprocess.run(["git", "add", "big.py"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "base"], cwd=repo, check=True)
+            base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            lines[0], lines[-1] = "line_000 = 'changed_top'\n", "line_219 = 'changed_bottom'\n"
+            (repo / "big.py").write_text("".join(lines), encoding="utf-8")
+            subprocess.run(["git", "add", "big.py"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "head"], cwd=repo, check=True)
+            head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            actual = {
+                u: cap._count_git_stdout_bytes(repo, cap._codex_diff_git_args(f"{base_sha}...{head_sha}", unified_lines=u), limit_bytes=100_000)
+                for u in (80, 20, 3)
+            }
+            self.assertGreater(actual[80], actual[20])
+            self.assertGreater(actual[20], actual[3])
+            cfg = cap.AuditConfig(github_token="tok", repo_paths={}, base_ref=base_sha)
+            for expected_u in (20, 3):
+                with mock.patch.object(cap, "CODEX_ADAPTIVE_UNIFIED_THRESHOLD_BYTES", actual[expected_u]):
+                    diag = cap._build_review_context_diagnostics(repo, base_ref=base_sha, head_sha=head_sha)
+                    wrap = cap._build_codex_wrapper_review_context(repo, cfg)
+                self.assertEqual((diag.unified_context_lines, wrap.unified_context_lines), (expected_u, expected_u))
+                self.assertEqual((diag.diff_bytes, wrap.full_diff_bytes, diag.was_truncated, wrap.was_truncated), (actual[expected_u], actual[expected_u], False, False))
+            tight = actual[3] - 10
+            tight_cfg = cap.AuditConfig(github_token="tok", repo_paths={}, base_ref=base_sha, max_diff_bytes=tight, max_diff_hard_limit_bytes=tight)
+            diag_over = cap._build_review_context_diagnostics(repo, base_ref=base_sha, head_sha=head_sha, max_diff_bytes=tight, max_diff_hard_limit_bytes=tight)
+            wrap_over = cap._build_codex_wrapper_review_context(repo, tight_cfg)
+            self.assertEqual((diag_over.unified_context_lines, wrap_over.unified_context_lines), (3, 3))
+            self.assertTrue(diag_over.was_truncated and wrap_over.was_truncated)
+
 
 if __name__ == "__main__":
     unittest.main()
