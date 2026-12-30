@@ -165,7 +165,6 @@ code_mower = [
     "templates/**/*.md",
     "templates/**/*.yml",
     "templates/**/*.yaml",
-    "templates/lanes/*",
 ]
 
 [tool.setuptools.exclude-package-data]

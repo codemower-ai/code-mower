@@ -172,16 +172,6 @@ class ReadmeLinkTests(unittest.TestCase):
         self.assertIn('readme = "README.md"', pyproject)
 
 
-class PackagedTemplateConsistencyTests(unittest.TestCase):
-    LANE_README = "src/code_mower/templates/lanes/README.md"
-
-    def test_authored_lane_readme_documents_the_supported_never_expiry(self):
-        self.assertIn(
-            "`YYYY-MM-DD`, or `never` for a non-expiring token.",
-            _read(self.LANE_README),
-        )
-
-
 class PublicReleaseChecklistTests(unittest.TestCase):
     def test_checklist_names_current_release_as_the_source_entrypoint(self):
         checklist = " ".join(_read("docs/public-release-checklist.md").split())

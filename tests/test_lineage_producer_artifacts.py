@@ -4,17 +4,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shlex
 import subprocess
 import sys
 import tempfile
 import unittest
-from urllib.parse import parse_qs, urlsplit
 
 from code_mower import package
-from lineage_producer_fixtures import ACCEPTED_BASELINE, AUTHORITY, TRANSPORT, comments, episode, target
-from lineage_consumer_fixtures import policy, policy_text
-from code_mower.audit_labeler_lib import lineage_identity
+from lineage_producer_fixtures import ACCEPTED_BASELINE
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "e818a3b639dfe903bdc16aff3674af98a5a08233"
@@ -23,11 +19,9 @@ BASE = "e818a3b639dfe903bdc16aff3674af98a5a08233"
 # `extract_commit_builder_trailers()` across trailing standard git footer blocks,
 # #1247 restricts matching strictly to the trailing trailer block (ignoring body
 # prose), #1291 adds vendor-family-aware `admit()` parity, and #1632 adds
-# fail-closed external non-LLM dependency bot (`external-bot`) provenance, so
-# both mirrors move together to the digest below while preserving all prior
-# handoff, continuation, and creation semantics verbatim.
+# fail-closed external non-LLM dependency bot (`external-bot`) provenance,
+# preserving all prior handoff, continuation, and creation semantics verbatim.
 CORE_HASH = "35a7dce7c29a88c8cc6a37171d2b4671eb374a90584df97611bf5d746c8798ab"
-ASSETS = ("lanes/lineage-producer.sh",)
 
 
 class ArtifactTests(unittest.TestCase):
@@ -120,130 +114,9 @@ class ArtifactTests(unittest.TestCase):
                                 capture_output=True, text=True, timeout=60)
         if result.returncode:
             raise AssertionError(result.stdout + result.stderr)
-        cls.bin = cls.root / "bin"
-        cls.bin.mkdir()
-        bootstrap = f'''
-import datetime
-import sys
-from pathlib import Path
-from unittest.mock import patch
-sys.path.insert(0, {str(cls.installed)!r})
-import code_mower.builder_lineage_producer as producer
-assert Path(producer.__file__).resolve().is_relative_to(Path({str(cls.installed)!r}).resolve())
-assert {str(ROOT / 'src')!r} not in sys.path
-class Clock(datetime.datetime):
-    @classmethod
-    def now(cls, tz=None):
-        return cls(2026, 1, 1, tzinfo=tz)
-with patch('datetime.datetime', Clock):
-    exec(compile(sys.stdin.read(), '<staged-artifact>', 'exec'))
-'''
-        wrapper = cls.bin / "python"
-        wrapper.write_text("#!/bin/sh\nexec " + shlex.quote(sys.executable) + " -I -S -c " + shlex.quote(bootstrap) + "\n")
-        wrapper.chmod(0o755)
-        gh = cls.bin / "gh"
-        gh_code = cls.bin / "gh_fixture.py"
-        gh_code.write_text( '''
-import base64, json, os, sys
-from pathlib import Path
-fixture = json.loads(Path(os.environ['FIXTURE']).read_text())
-endpoint = sys.argv[2]
-with Path(os.environ['EFFECTS']).open('a') as sink:
-    sink.write(json.dumps(sys.argv[1:]) + '\\n')
-assert sys.argv[1] == 'api' and len(sys.argv) == 3
-mode = fixture['mode']
-if '/git/trees/' in endpoint:
-    raw = {'truncated': False, 'tree': [{'path': 'code-mower.yml', 'type': 'blob', 'sha': 'c' * 40}]}
-elif '/git/blobs/' in endpoint:
-    raw = {'encoding': 'base64', 'content': base64.b64encode(fixture['policy'].encode()).decode()}
-elif '/commits?' in endpoint:
-    page = int(endpoint.rsplit('page=', 1)[1])
-    raw = [{'sha': fixture['pr']['head']['sha'], 'commit': {'message': 'fixture'}}] if page == 1 else []
-elif '/pulls/' in endpoint:
-    raw = fixture['pr']
-    if mode == 'target-failed': sys.exit(1)
-    if mode == 'target-null': raw = None
-    if mode == 'branch-missing': del raw['head']['ref']
-    if mode == 'branch-case': raw['head']['ref'] = raw['head']['ref'].lower()
-    if mode == 'head-race':
-        reads = sum(1 for line in Path(os.environ['EFFECTS']).read_text().splitlines()
-                    if '/pulls/' in line and '/commits?' not in line)
-        if reads > 1: raw['head']['sha'] = 'f' * 40
-elif '/labels?' in endpoint:
-    raw = [{'name': 'builder:codex'}]
-    if mode == 'labels-failed': sys.exit(1)
-    if mode == 'labels-null': raw = None
-    if mode == 'labels-malformed': raw = [{'name': False}]
-else:
-    assert '/comments?' in endpoint
-    page = int(endpoint.rsplit('page=', 1)[1])
-    raw = fixture['comments'] if page == 1 else []
-    if mode == 'history-failed': sys.exit(1)
-    if mode == 'history-null': raw = None
-    if mode == 'history-object': raw = {}
-    if mode == 'history-mixed': raw = [None, {'user': None}]
-    if mode == 'history-bad-body': raw = [{'body': None}]
-    if mode == 'page-cap':
-        raw = [{'id': page * 100 + index, 'body': 'ordinary',
-                'user': {'login': 'fixture'}} for index in range(100)]
-print(json.dumps(raw))
-''')
-        gh.write_text("#!/bin/sh\nexec " + shlex.quote(sys.executable) + " -I -S " + shlex.quote(str(gh_code)) + " \"$@\"\n")
-        gh.chmod(0o755)
-
-    def materialized(self, relative):
-        return (self.installed / "code_mower/templates" / relative).read_text(encoding="utf-8")
-
-    def test_real_rendered_runner_failure_rows(self):
-        scripts = [self.materialized(ASSETS[0])]
-        for index, script in enumerate(scripts):
-            for mode in ("success", "target-failed", "target-null", "branch-missing", "branch-case",
-                         "labels-failed", "labels-null", "labels-malformed", "history-failed", "history-null",
-                         "history-object", "history-mixed", "history-bad-body", "page-cap", "head-race",
-                         "no-authority", "policy-denied"):
-                with self.subTest(artifact=index, mode=mode):
-                    case = self.root / f"case-{index}-{mode}"
-                    case.mkdir()
-                    fixture = case / "fixture.json"
-                    observed = target()
-                    roles = policy()
-                    if mode == "policy-denied":
-                        roles["role_policy"] = {"claude": {"builder": {"enabled": False}}}
-                    fixture.write_text(json.dumps({"mode": mode, "policy": policy_text(roles), "comments": comments([episode()]),
-                        "pr": {"state": "open", "number": 42, "base": {"repo": {"full_name": observed.repo}, "sha": BASE}, "labels": [{"name": "builder:codex"}],
-                               "head": {"ref": observed.branch, "sha": observed.head_sha}, "user": {"login": "source-bot"}}}))
-                    env = os.environ | {"PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
-                        "FIXTURE": str(fixture), "EFFECTS": str(case / "effects.jsonl"),
-                        "LINEAGE_TARGET_JSON": json.dumps(observed.__dict__) if hasattr(observed, '__dict__') else json.dumps(
-                            {"repo": observed.repo, "pr_number": observed.pr_number, "branch": observed.branch, "head_sha": observed.head_sha}),
-                        "LINEAGE_POLICY_JSON": json.dumps({"base_sha": BASE, "identity": lineage_identity(roles).to_mapping(), "roles": roles}),
-                        "LINEAGE_AUTHORITY_JSON": json.dumps([] if mode == "no-authority" else sorted(AUTHORITY.accounts)),
-                        "LINEAGE_TRANSPORT_JSON": json.dumps(TRANSPORT.__dict__), "LINEAGE_OUTPUT": str(case/"event.json")}
-                    result = subprocess.run(["bash", "-c", script], cwd=case, env=env,
-                                            capture_output=True, text=True, timeout=30)
-                    self.assertEqual(result.returncode == 0, mode == "success", result.stderr)
-                    self.assertEqual((case/"event.json").exists(), mode == "success")
-                    if mode == "success":
-                        event = json.loads((case/"event.json").read_text())
-                        self.assertEqual(event["dimensions"]["lineage"]["current_writer"], "claude")
-                        self.assertEqual(event["tool"]["executor"], "claude_cli")
-                        self.assertEqual(event["created_at"], "2026-01-01T00:00:00+00:00")
-                    if mode == "page-cap":
-                        effects = [json.loads(line) for line in (case/"effects.jsonl").read_text().splitlines()]
-                        queries = [parse_qs(urlsplit(args[1]).query) for args in effects
-                                   if args[0] == 'api' and urlsplit(args[1]).path.endswith('/comments')]
-                        requested_pages = [query['page'] for query in queries]
-                        self.assertEqual(requested_pages, [[str(page)] for page in range(1, 10)])
-                        self.assertNotIn(['10'], requested_pages)
 
     def test_manifest_package_core_and_existing_definition_parity(self):
-        for asset in ASSETS:
-            self.assertEqual(
-                (ROOT / "src/code_mower/templates" / asset).read_bytes(),
-                (self.installed / "code_mower/templates" / asset).read_bytes(),
-            )
-        for path in ("src/code_mower/builder_lineage.py", "tools/builder_lineage.py"):
-            self.assertEqual(hashlib.sha256((ROOT/path).read_bytes()).hexdigest(), CORE_HASH)
+        self.assertEqual(hashlib.sha256((ROOT/"src/code_mower/builder_lineage.py").read_bytes()).hexdigest(), CORE_HASH)
         for path, baseline in self.accepted_baseline()['modules'].items():
             definitions, live_segments = self.module_source_hashes(path)
             self.assertFalse(set(baseline['definitions']) - set(definitions),
@@ -263,60 +136,6 @@ print(json.dumps(raw))
 
         expected = package.committed_package_manifest_text(package.generate_committed_package_manifest(ROOT))
         self.assertEqual(expected, (ROOT/"code-mower-package-manifest.json").read_text())
-
-    def test_published_140_refuses_emitted_artifact_before_any_effect(self):
-        """#915 closeout must replace this refusal with installed published 1.4.1
-        takeover/continuation/third-writer/readback plus consumer admission evidence.
-        Source merge alone does not qualify installed release activation.
-        """
-        legacy = self.root/'legacy-140'
-        result = subprocess.run([sys.executable, '-m', 'pip', 'install', '--no-deps', '--no-compile',
-            '--target', str(legacy), 'code-mower==1.4.0'], capture_output=True, text=True, timeout=90)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        import importlib.metadata
-        distributions = list(importlib.metadata.distributions(path=[str(legacy)]))
-        self.assertEqual([(d.metadata['Name'], d.version) for d in distributions], [('code-mower', '1.4.0')])
-        legacy_bin = self.root/'legacy-bin'
-        legacy_bin.mkdir()
-        bootstrap = f'''
-import sys
-from pathlib import Path
-sys.path.insert(0, {str(legacy)!r})
-import code_mower
-assert Path(code_mower.__file__).resolve().is_relative_to(Path({str(legacy)!r}).resolve())
-assert {str(ROOT/'src')!r} not in sys.path
-exec(compile(sys.stdin.read(), '<emitted-installed-artifact>', 'exec'))
-'''
-        wrapper = legacy_bin/'python'
-        wrapper.write_text('#!/bin/sh\nexec '+shlex.quote(sys.executable)+' -I -S -c '+shlex.quote(bootstrap)+'\n')
-        wrapper.chmod(0o755)
-        effects = self.root/'legacy-effects'
-        gh = legacy_bin/'gh'
-        gh.write_text('#!/bin/sh\nprintf effect >> '+shlex.quote(str(effects))+'\nexit 99\n')
-        gh.chmod(0o755)
-        output = self.root/'legacy-event.json'
-        for script in (self.materialized(ASSETS[0]),):
-            result = subprocess.run(['bash', '-c', script], cwd=self.root,
-                env=os.environ | {'PATH': str(legacy_bin)+os.pathsep+os.environ['PATH'], 'LINEAGE_OUTPUT': str(output)},
-                capture_output=True, text=True, timeout=15)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn('unsupported installed lineage capability', result.stderr.lower())
-            self.assertFalse(effects.exists())
-            self.assertFalse(output.exists())
-        lane_wrapper = legacy_bin/'lane-delivery'
-        launcher = f"import sys; sys.path.insert(0, {str(legacy)!r}); from code_mower.lane_delivery import main; raise SystemExit(main())"
-        lane_wrapper.write_text('#!/bin/sh\nexec '+shlex.quote(sys.executable)+' -I -c '+shlex.quote(launcher)+' "$@"\n')
-        lane_wrapper.chmod(0o755)
-        from lineage_consumer_fixtures import fixture_shell_env
-        runner_env = os.environ | fixture_shell_env(legacy_bin) | {
-            'PATH': str(legacy_bin)+os.pathsep+os.environ['PATH'],
-            'CODE_MOWER_LANE_DELIVERY_CMD': str(lane_wrapper)}
-        result = subprocess.run(['bash', str(ROOT/'tools/lanes/run_mac_lane.sh'),
-            '--lane', 'codex', '--repo', 'owner/repo', '--target', 'pr:42', '--max-minutes', '1'],
-            cwd=self.root, env=runner_env, capture_output=True, text=True, timeout=15)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('unsupported installed lineage capability', result.stderr.lower())
-        self.assertFalse(effects.exists())
 
     def test_installed_candidate_supervisor_and_public_readback_business(self):
         program = f'''

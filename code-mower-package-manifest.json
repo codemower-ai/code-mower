@@ -1019,7 +1019,7 @@
     },
     {
       "kind": "core",
-      "source": "tools/audit_labeler_lib.py",
+      "source": "src/code_mower/audit_labeler_lib.py",
       "target": "src/code_mower/audit_labeler_lib.py"
     },
     {
@@ -2179,7 +2179,7 @@
     },
     {
       "kind": "lane-config",
-      "source": "tools/lane_configs/__init__.py",
+      "source": "src/code_mower/lane_configs/__init__.py",
       "target": "src/code_mower/lane_configs/__init__.py"
     },
     {
@@ -2189,17 +2189,17 @@
     },
     {
       "kind": "lane-config",
-      "source": "tools/lane_configs/antigravity_cli.py",
+      "source": "src/code_mower/lane_configs/antigravity_cli.py",
       "target": "src/code_mower/lane_configs/antigravity_cli.py"
     },
     {
       "kind": "lane-config",
-      "source": "tools/lane_configs/claude.py",
+      "source": "src/code_mower/lane_configs/claude.py",
       "target": "src/code_mower/lane_configs/claude.py"
     },
     {
       "kind": "lane-config",
-      "source": "tools/lane_configs/codex.py",
+      "source": "src/code_mower/lane_configs/codex.py",
       "target": "src/code_mower/lane_configs/codex.py"
     },
     {
@@ -2828,46 +2828,6 @@
       "target": "src/code_mower/templates/lane_prompts/security-threat-model.md"
     },
     {
-      "kind": "lane-template",
-      "source": "generated",
-      "target": "src/code_mower/templates/lanes/README.md"
-    },
-    {
-      "kind": "lane-template",
-      "source": "generated",
-      "target": "src/code_mower/templates/lanes/claude.md"
-    },
-    {
-      "kind": "lane-template",
-      "source": "generated",
-      "target": "src/code_mower/templates/lanes/codex.md"
-    },
-    {
-      "kind": "lane-template",
-      "source": "generated",
-      "target": "src/code_mower/templates/lanes/cursor.md"
-    },
-    {
-      "kind": "lane-template",
-      "source": "generated",
-      "target": "src/code_mower/templates/lanes/devin.md"
-    },
-    {
-      "kind": "lane-template",
-      "source": "generated",
-      "target": "src/code_mower/templates/lanes/generic.md"
-    },
-    {
-      "kind": "template",
-      "source": "src/code_mower/templates/lanes/lineage-producer.sh",
-      "target": "src/code_mower/templates/lanes/lineage-producer.sh"
-    },
-    {
-      "kind": "lane-template",
-      "source": "generated",
-      "target": "src/code_mower/templates/lanes/run_mac_lane.sh"
-    },
-    {
       "kind": "provider-catalog",
       "source": "generated",
       "target": "src/code_mower/templates/providers.yml"
@@ -2924,7 +2884,7 @@
     },
     {
       "kind": "core",
-      "source": "tools/code_mower_versioning.py",
+      "source": "src/code_mower/versioning.py",
       "target": "src/code_mower/versioning.py"
     },
     {
@@ -2954,7 +2914,7 @@
     },
     {
       "kind": "core",
-      "source": "tools/workflow_actionlint.py",
+      "source": "src/code_mower/workflow_actionlint.py",
       "target": "src/code_mower/workflow_actionlint.py"
     },
     {
@@ -2991,46 +2951,6 @@
       "kind": "config",
       "source": "src/code_mower/templates/cursor/BUGBOT.md",
       "target": "templates/cursor/BUGBOT.md"
-    },
-    {
-      "kind": "lane-template",
-      "source": "generated",
-      "target": "templates/lanes/README.md"
-    },
-    {
-      "kind": "lane-template",
-      "source": "generated",
-      "target": "templates/lanes/claude.md"
-    },
-    {
-      "kind": "lane-template",
-      "source": "generated",
-      "target": "templates/lanes/codex.md"
-    },
-    {
-      "kind": "lane-template",
-      "source": "generated",
-      "target": "templates/lanes/cursor.md"
-    },
-    {
-      "kind": "lane-template",
-      "source": "generated",
-      "target": "templates/lanes/devin.md"
-    },
-    {
-      "kind": "lane-template",
-      "source": "generated",
-      "target": "templates/lanes/generic.md"
-    },
-    {
-      "kind": "template",
-      "source": "src/code_mower/templates/lanes/lineage-producer.sh",
-      "target": "templates/lanes/lineage-producer.sh"
-    },
-    {
-      "kind": "lane-template",
-      "source": "generated",
-      "target": "templates/lanes/run_mac_lane.sh"
     },
     {
       "kind": "provider-config",
@@ -3146,16 +3066,6 @@
       "kind": "template",
       "source": "src/code_mower/templates/slack/app-manifest.json",
       "target": "templates/slack/app-manifest.json"
-    },
-    {
-      "kind": "core",
-      "source": "tools/audit_publication.py",
-      "target": "tools/audit_publication.py"
-    },
-    {
-      "kind": "core",
-      "source": "tools/builder_lineage.py",
-      "target": "tools/builder_lineage.py"
     }
   ],
   "mode": "materialize",

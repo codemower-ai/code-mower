@@ -1845,12 +1845,6 @@ class LinuxRunnerLabelParityTests(unittest.TestCase):
         self.assertTrue(all(type(item) is str for item in parsed_labels))
         self.assertEqual(parsed_labels, sorted(sensitive_labels))
 
-        # Keep src/code_mower/workflow_actionlint.py and tools/workflow_actionlint.py byte-identical.
-        self.assertEqual(
-            (ROOT / "src" / "code_mower" / "workflow_actionlint.py").read_bytes(),
-            (ROOT / "tools" / "workflow_actionlint.py").read_bytes(),
-        )
-
     def test_contradictory_local_audit_runner_label_rejected_for_gate_health_consistency(self) -> None:
         cfg = code_mower_config.load_config(EXAMPLE_CONFIG_PATH)
         cfg["owner_surface"]["local_audit_runner_label"] = "code-mower-audit"

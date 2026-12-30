@@ -4,7 +4,6 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import os
-import shutil
 import shlex
 import subprocess
 import sys
@@ -275,60 +274,3 @@ exec(sys.argv[-1])
                 result = subprocess.check_output([str(Path(prepared["bin_dir"]) / name),
                     "-c", "import sys; print(sys.executable)"], text=True).strip()
                 self.assertEqual(Path(result), Path(sys.executable))
-
-    def test_runner_rejects_incomplete_or_non_pr_handoff_before_remote_work(self):
-        for target, flags, diagnostic in (
-            ("issue:12", ["--handoff-source-lane", "devin", "--handoff-expected-head", SHA,
-                          "--handoff-source-file", "private-binding.json"], "explicit --target pr:"),
-            ("pr:12", ["--handoff-source-lane", "devin", "--handoff-expected-head", SHA],
-             "required together"),
-            ("pr:12", ["--handoff-source-file", "private-binding.json"], "required together"),
-        ):
-            with self.subTest(target=target, flags=flags):
-                result = subprocess.run(["bash", str(ROOT / "tools/lanes/run_mac_lane.sh"),
-                    "--lane", "codex", "--repo", "owner/repo", "--target", target, *flags],
-                    env={**os.environ, "LANE_PYTHON": sys.executable}, text=True, capture_output=True)
-                self.assertEqual(result.returncode, 2, result.stderr)
-                self.assertIn(diagnostic, result.stderr)
-                self.assertNotIn("unbound variable", result.stderr)
-
-    def test_runner_reports_unavailable_configured_python(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            result = subprocess.run(["bash", str(ROOT / "tools/lanes/run_mac_lane.sh"),
-                "--lane", "codex", "--repo", "owner/repo", "--target", "issue:12"],
-                env={**os.environ, "LANE_PYTHON": str(Path(tmp) / "missing-python")},
-                text=True, capture_output=True)
-            self.assertEqual(result.returncode, 2)
-            self.assertIn("configured LANE_PYTHON executable is unavailable", result.stderr)
-
-    @unittest.skipUnless(os.environ.get("CODE_MOWER_TEST_CODEX_SANDBOX") == "1", "explicit installed-Codex sandbox rehearsal")
-    def test_real_codex_sandbox_git_and_checkout_boundary(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            work = checkout(root / "checkout")
-            prepared = lane_runtime.prepare(work, sys.executable)
-            codex = shutil.which("codex")
-            self.assertIsNotNone(codex)
-            lane_runtime.preflight(work, codex, prepared["codex_config"], sys.executable)
-            # A local bare remote inside the disposable checkout permits a real
-            # push without network traffic or any external repository mutation.
-            bare = work / ".code-mower" / "remote.git"
-            git(work, "init", "--bare", "-q", str(bare))
-            git(work, "remote", "add", "origin", str(bare))
-            script = (ROOT / "tools/lanes/run_mac_lane.sh").read_text()
-            hook_text = script.split("<<'HOOK'\n", 1)[1].split("\nHOOK\n", 1)[0]
-            hook = work / ".git/hooks/pre-push"
-            hook.write_text(hook_text + "\n")
-            hook.chmod(0o755)
-            (work / ".git/code-mower-lane-guard.json").write_text(json.dumps({
-                "lane": "codex", "mode": "fix", "allowed_prefixes": ["codex/"], "handoff": None}))
-            args = [codex, "sandbox", "-P", lane_runtime.PROFILE, "-C", str(work)]
-            for setting in prepared["codex_config"]:
-                args.extend(["-c", setting])
-            commands = "git fetch origin && git checkout -b codex/test && printf change >> file && git add file && git commit -qm change && git push origin HEAD:refs/heads/codex/test"
-            result = subprocess.run([*args, "bash", "-c", commands], capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            denied = subprocess.run([*args, "git", "push", "origin", "HEAD:refs/heads/foreign/test"], capture_output=True)
-            self.assertNotEqual(denied.returncode, 0)
-            denied = subprocess.run([*args, sys.executable, "-c", "from pathlib import Path; Path('.git/hooks/pre-push').write_text('changed')"], capture_output=True)
-            self.assertNotEqual(denied.returncode, 0)

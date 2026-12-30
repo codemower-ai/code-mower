@@ -23,26 +23,15 @@ from .provider_local_cli_commands import candidate_local_cli_commands
 from .provider_probe import evaluate_json_probe, local_cli_probe_remediation
 from .provider_probe_trust import checkout_root, minimal_probe_env, trusted_cli_spec, which_trusted
 
-try:  # pragma: no cover - fallback supports extracted tools shims.
-    from code_mower import config as code_mower_config
-    from code_mower.workflow_actionlint import (
-        BUILTIN_SELF_HOSTED_LABELS,
-        GeneratedWorkflow,
-        WorkflowLintError,
-        custom_self_hosted_runner_labels,
-        run_actionlint_on_workflows,
-        self_hosted_runs_on_labels,
-    )
-except ImportError:  # pragma: no cover - direct tools execution fallback.
-    from tools import code_mower_config
-    from tools.workflow_actionlint import (
-        BUILTIN_SELF_HOSTED_LABELS,
-        GeneratedWorkflow,
-        WorkflowLintError,
-        custom_self_hosted_runner_labels,
-        run_actionlint_on_workflows,
-        self_hosted_runs_on_labels,
-    )
+from code_mower import config as code_mower_config
+from code_mower.workflow_actionlint import (
+    BUILTIN_SELF_HOSTED_LABELS,
+    GeneratedWorkflow,
+    WorkflowLintError,
+    custom_self_hosted_runner_labels,
+    run_actionlint_on_workflows,
+    self_hosted_runs_on_labels,
+)
 
 
 REQUIRED_RUNNER_ENV = ("USER", "LOGNAME", "SHELL", "LANG")
@@ -76,10 +65,7 @@ def load_runner_environment(
     if stat.S_IMODE(file_stat.st_mode) & 0o077:
         raise ValueError("runner env file must not grant group or other permissions")
 
-    try:
-        from code_mower.provider_credentials import parse_env_file
-    except ImportError:  # pragma: no cover - extracted tools shim.
-        from tools.provider_credentials import parse_env_file
+    from code_mower.provider_credentials import parse_env_file
 
     parsed = parse_env_file(path)
     merged = dict(os.environ if environ is None else environ)

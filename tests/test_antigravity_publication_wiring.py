@@ -102,7 +102,6 @@ class AntigravityPublicationWiringTests(unittest.TestCase):
     def test_antigravity_lane_config_matches_packaged_source(self) -> None:
         self.assertIn("github-actions[bot]", ag_lane_config.CONFIG.default_authors)
         self.assertTrue(ag_lane_config.CONFIG.decision_coverage)
-        self.assertEqual((ROOT / "tools/lane_configs/antigravity_cli.py").read_bytes(), (ROOT / "src/code_mower/lane_configs/antigravity_cli.py").read_bytes())
 
     def test_publication_rejects_mismatched_base_ref_and_missing_pr_base_ref(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

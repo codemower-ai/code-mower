@@ -5,11 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 
 
-if __package__ in {None, "", "tools"}:
-    try:
-        from tools import code_mower_versioning
-    except ImportError:  # pragma: no cover - package-installed fallback.
-        from code_mower import versioning as code_mower_versioning
+if __package__ in {None, ""}:
+    from code_mower import versioning as code_mower_versioning
 else:  # pragma: no cover - exercised after package extraction.
     from . import versioning as code_mower_versioning
 
@@ -52,7 +49,7 @@ def _pyproject_text(package_name: str, *, version: str) -> str:
             'where = ["src"]',
             "",
             "[tool.setuptools.package-data]",
-            'code_mower = ["*.json", "templates/**/*.json", "templates/**/*.md", "templates/**/*.yml", "templates/**/*.yaml", "templates/lanes/*"]',
+            'code_mower = ["*.json", "templates/**/*.json", "templates/**/*.md", "templates/**/*.yml", "templates/**/*.yaml"]',
             "",
             "[tool.setuptools.data-files]",
             '"share/code-mower/integrations/devin-bot" = ["integrations/devin-bot/playbook.md"]',
@@ -76,22 +73,6 @@ def _workflow_template_text(target: str) -> str:
     file_text = _workflow_template_file_text(target)
     if file_text is None:
         raise FileNotFoundError(f"workflow template not found: {target}")
-    return file_text
-
-def _lane_template_file_text(target: str) -> str | None:
-    module_dir = Path(__file__).resolve().parent
-    filename = Path(target).name
-    candidates = (module_dir / "templates" / "lanes" / filename,)
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate.read_text(encoding="utf-8")
-    return None
-
-
-def _lane_template_text(target: str) -> str:
-    file_text = _lane_template_file_text(target)
-    if file_text is None:
-        raise FileNotFoundError(f"lane template not found: {target}")
     return file_text
 
 

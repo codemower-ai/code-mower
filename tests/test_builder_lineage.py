@@ -64,12 +64,6 @@ class BuilderLineageTrailerTests(unittest.TestCase):
         ):
             with self.subTest(msg=msg):
                 self.assertEqual(extract_commit_builder_trailers(msg), ())
-        for rel in ("builder_lineage.py", "audit_labeler_lib.py"):
-            self.assertEqual(
-                (ROOT / "src/code_mower" / rel).read_bytes(),
-                (ROOT / "tools" / rel).read_bytes(),
-                msg=f"tools/{rel} mirror must match src/code_mower/{rel}",
-            )
 
 
 class VendorFamiliesTests(unittest.TestCase):

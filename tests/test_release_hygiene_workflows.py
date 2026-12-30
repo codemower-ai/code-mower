@@ -221,21 +221,6 @@ class ReleaseHygieneWorkflowsTests(_ReleaseHygieneBase):
             self.assertIn(CHECKOUT_V7_0_1_PIN, text)
         self.assertGreater(len(checkout_users), 0)
 
-    def test_repository_local_audit_wrappers_use_source_cli(self) -> None:
-        wrappers = {
-            "tools/run_codex_audit_pr.sh": "codex-audit",
-            "tools/run_claude_audit_pr.sh": "claude-audit",
-        }
-        for relative_path, command in wrappers.items():
-            wrapper = (ROOT / relative_path).read_text(encoding="utf-8")
-            self.assertIn("scripts/dev-python", wrapper)
-            self.assertIn(f"code_mower.cli {command}", wrapper)
-            self.assertIn(
-                'export PYTHONPATH="${repo_root}/src${PYTHONPATH:+:${PYTHONPATH}}"',
-                wrapper,
-            )
-            self.assertNotIn('${script_dir}/code_mower', wrapper)
-
     def test_package_workflow_guard_rejects_runner_context_in_job_env(self) -> None:
         bad_workflow = """
 name: bad
