@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from code_mower import package as code_mower_package
 from code_mower import code_mower_telemetry
 from code_mower.doctor_checks import check_lane_runtime
 from code_mower.doctor_checks.campaign_auth import (
@@ -158,14 +157,8 @@ class TestDevinRegistryContract(unittest.TestCase):
         self.assertGreater(config["campaign_adapter_timeout_seconds"], 30)
 
     def test_devin_cli_package_manifest_source_exists(self) -> None:
-        entry = (
-            "src/code_mower/lane_configs/devin_cli.py",
-            "src/code_mower/lane_configs/devin_cli.py",
-            "lane-config",
-        )
-        self.assertIn(entry, code_mower_package.PACKAGE_FILES)
         self.assertTrue(
-            (Path(__file__).resolve().parents[1] / entry[0]).is_file()
+            (Path(__file__).resolve().parents[1] / "src/code_mower/lane_configs/devin_cli.py").is_file()
         )
 
     def test_provider_alias_map_resolves_devin_identities(self) -> None:

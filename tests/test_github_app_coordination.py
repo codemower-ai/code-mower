@@ -19,7 +19,6 @@ from code_mower.github_app.coordination import (
     ReconciliationCheckpoint,
     _LatchSlot,
 )
-from code_mower.package_manifest import PACKAGE_FILES
 
 
 class CoordinationExtractionTests(unittest.TestCase):
@@ -38,7 +37,6 @@ class CoordinationExtractionTests(unittest.TestCase):
         self.assertIs(github_app.EvaluationCoordinator, EvaluationCoordinator)
         self.assertIs(github_app.ReconciliationCheckpoint, ReconciliationCheckpoint)
         self.assertEqual((DEFAULT_DELIVERY_TTL_SECONDS, DEFAULT_MAX_DELIVERIES), (86_400, 10_000))
-        self.assertIn("src/code_mower/github_app/coordination.py", {t for _, t, _ in PACKAGE_FILES})
         self.assertIsNotNone((EvaluationKey, _LatchSlot))
 
     def test_deduplicator_coordinator_and_checkpoint_smoke(self) -> None:

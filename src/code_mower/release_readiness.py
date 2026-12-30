@@ -2,19 +2,25 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import posixpath
 import re
-import tempfile
+import shlex
+import shutil
+import subprocess
+import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from packaging.version import InvalidVersion, Version
 import yaml
 
 from . import __version__
+from . import config as config_module
 from . import docs_lifecycle
-from . import package as package_module
+from . import policy_spec as policy_spec_module
+from . import provider_templates as provider_templates_module
 from . import release_metadata as release_metadata_module
 from .release_identity import check_release_identity, version_for_tag
 from . import versioning as code_mower_versioning
@@ -195,223 +201,7 @@ def _pyproject_version(repo_path: Path) -> str:
     return match.group(1) if match else ""
 
 
-def _materialized_package_versions(repo_path: Path) -> dict[str, Any]:
-    try:
-        plan = package_module.render_package_plan(
-            package_module.load_config(
-                repo_path / "src" / "code_mower" / "templates" / "code-mower.example.yml"
-            ),
-            package_module.load_provider_templates(
-                repo_path / "src" / "code_mower" / "templates" / "providers.yml"
-            ),
-        )
-        with tempfile.TemporaryDirectory() as tmp:
-            output_dir = Path(tmp)
-            package_module.materialize_package_plan(
-                plan,
-                output_dir=output_dir,
-                repo_root=repo_path,
-                force=True,
-            )
-            return {
-                "error": "",
-                "init_version": _python_package_version(output_dir),
-                "pyproject_version": _pyproject_version(output_dir),
-            }
-    except Exception as exc:  # pragma: no cover - exercised through status output.
-        return {
-            "error": str(exc),
-            "init_version": "",
-            "pyproject_version": "",
-        }
-
-
-def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """Build one JSON object, refusing repeated keys instead of keeping the last.
-
-    ``json.loads`` keeps only the final value for a repeated key, so a committed
-    manifest carrying two values for one key -- at the top level or inside any
-    row -- would compare as exact while publishing something else.
-    """
-
-    seen: set[str] = set()
-    for key, _value in pairs:
-        if key in seen:
-            raise ValueError(f"duplicate JSON key {key!r}")
-        seen.add(key)
-    return dict(pairs)
-
-
-def _committed_manifest(repo_path: Path) -> dict[str, Any] | None:
-    text = _read_text_if_exists(
-        repo_path / package_module.COMMITTED_PACKAGE_MANIFEST
-    )
-    try:
-        manifest = (
-            json.loads(text, object_pairs_hook=_reject_duplicate_keys)
-            if text.strip()
-            else None
-        )
-    except (json.JSONDecodeError, ValueError):
-        return None
-    return manifest if isinstance(manifest, dict) else None
-
-
-def _committed_manifest_version(repo_path: Path) -> str:
-    manifest = _committed_manifest(repo_path) or {}
-    package = manifest.get("package")
-    version = package.get("version") if isinstance(package, dict) else None
-    return version if isinstance(version, str) else ""
-
-
-MANIFEST_ENTRY_KEYS = ("target", "source", "kind")
-
 POST_MERGE_RUNBOOK_HEADING = "Post-Merge Release Runbook"
-
-
-def _manifest_rows(manifest: dict[str, Any]) -> list[Any]:
-    rows = manifest.get("files_written")
-    return list(rows) if isinstance(rows, list) else []
-
-
-def _malformed_manifest_rows(manifest: dict[str, Any]) -> list[str]:
-    """Describe rows that cannot be compared, instead of dropping them."""
-
-    problems: list[str] = []
-    for index, row in enumerate(_manifest_rows(manifest)):
-        if not isinstance(row, dict):
-            problems.append(f"row {index} is not an object")
-            continue
-        missing = [key for key in MANIFEST_ENTRY_KEYS if key not in row]
-        if missing:
-            problems.append(f"row {index} is missing {', '.join(missing)}")
-        unexpected = sorted(set(row) - set(MANIFEST_ENTRY_KEYS))
-        if unexpected:
-            problems.append(f"row {index} has unexpected {', '.join(unexpected)}")
-        non_text = sorted(
-            key
-            for key in MANIFEST_ENTRY_KEYS
-            if key in row and not isinstance(row[key], str)
-        )
-        if non_text:
-            problems.append(f"row {index} has non-string {', '.join(non_text)}")
-    return problems
-
-
-def _duplicate_manifest_targets(manifest: dict[str, Any]) -> list[str]:
-    seen: set[str] = set()
-    duplicates: set[str] = set()
-    for row in _manifest_rows(manifest):
-        if not isinstance(row, dict):
-            continue
-        target = row.get("target")
-        if not isinstance(target, str):
-            continue
-        if target in seen:
-            duplicates.add(target)
-        seen.add(target)
-    return sorted(duplicates)
-
-
-def _manifest_inventory(manifest: dict[str, Any]) -> dict[str, dict[str, str]]:
-    inventory: dict[str, dict[str, str]] = {}
-    for entry in _manifest_rows(manifest):
-        if isinstance(entry, dict):
-            inventory[str(entry.get("target", ""))] = {
-                "source": str(entry.get("source", "")),
-                "kind": str(entry.get("kind", "")),
-            }
-    return inventory
-
-
-def _committed_manifest_drift(repo_path: Path) -> dict[str, Any]:
-    """Compare the whole normalized committed manifest with a fresh generation.
-
-    A stale committed artifact is a release defect: it is the published record of
-    the standalone package surface. The gate is strict equality of the whole
-    normalized manifest, so malformed rows, duplicated targets, and extra rows
-    cannot normalize into apparent agreement; the target diagnostics are only
-    bounded reporting on top of that equality.
-    """
-
-    empty = {
-        "matches": False,
-        "error": "",
-        "malformed_rows": [],
-        "duplicate_targets": [],
-        "missing_targets": [],
-        "unexpected_targets": [],
-        "changed_targets": [],
-        "committed_row_count": 0,
-        "generated_row_count": 0,
-        "metadata_matches": False,
-    }
-    committed = _committed_manifest(repo_path)
-    if committed is None:
-        return {
-            **empty,
-            "error": (
-                "committed package manifest is missing, is not a JSON object, "
-                "or repeats an object key"
-            ),
-        }
-    try:
-        generated = package_module.generate_committed_package_manifest(repo_path)
-    except Exception as exc:  # pragma: no cover - exercised through status output.
-        return {
-            **empty,
-            "error": str(exc),
-            "committed_row_count": len(_manifest_rows(committed)),
-        }
-    malformed = _malformed_manifest_rows(committed)
-    malformed.extend(
-        problem
-        for problem in package_module.package_manifest_problems(committed)
-        if problem not in malformed
-    )
-    duplicates = _duplicate_manifest_targets(committed)
-    committed_rows = _manifest_rows(committed)
-    if malformed:
-        return {
-            **empty,
-            "malformed_rows": malformed[:20],
-            "duplicate_targets": duplicates[:20],
-            "committed_row_count": len(committed_rows),
-            "generated_row_count": len(_manifest_rows(generated)),
-        }
-    normalized = package_module.normalized_package_manifest(committed)
-    committed_files = _manifest_inventory(normalized)
-    generated_files = _manifest_inventory(generated)
-    changed = sorted(
-        target
-        for target, entry in generated_files.items()
-        if target in committed_files and committed_files[target] != entry
-    )
-    metadata_matches = all(
-        normalized.get(key) == generated.get(key)
-        for key in ("mode", "package", "output_dir", "deferred_package_files")
-    )
-    return {
-        "matches": bool(
-            not malformed
-            and not duplicates
-            and normalized == generated
-            and len(committed_rows) == len(_manifest_rows(generated))
-        ),
-        "error": "",
-        "malformed_rows": malformed[:20],
-        "duplicate_targets": duplicates[:20],
-        "missing_targets": sorted(set(generated_files) - set(committed_files))[:20],
-        "unexpected_targets": sorted(set(committed_files) - set(generated_files))[:20],
-        "changed_targets": changed[:20],
-        "committed_row_count": len(committed_rows),
-        "generated_row_count": len(_manifest_rows(generated)),
-        "metadata_matches": metadata_matches,
-    }
-
-
-def _manifest_matches_generated(drift: dict[str, Any]) -> bool:
-    return bool(drift["matches"] and not drift["error"])
 
 
 def _post_merge_runbook_markers(release_tag: str, package_index_spec: str) -> tuple[str, ...]:
@@ -1629,11 +1419,65 @@ def render_release_readiness(repo_path: Path) -> dict[str, Any]:
     )
     init_version = _python_package_version(repo_path)
     pyproject_version = _pyproject_version(repo_path)
-    manifest_version = _committed_manifest_version(repo_path)
-    manifest_drift = _committed_manifest_drift(repo_path)
     version = init_version or pyproject_version
-    materialized_versions = _materialized_package_versions(repo_path)
     release_tag = _release_tag_for_version(version) if version else ""
+    policy_path = repo_path / policy_spec_module.POLICY_SPEC_PATH
+    policy_problems: list[str] = []
+    if policy_path.is_file():
+        try:
+            policy_spec_module.load_policy_spec(policy_path)
+        except Exception as exc:
+            policy_problems.append(str(exc))
+    elif candidate_workflow_used:
+        policy_problems.append(
+            f"missing {policy_spec_module.POLICY_SPEC_PATH}"
+        )
+    runtime_config_problems: list[str] = []
+    providers_template_path = repo_path / "src" / "code_mower" / "templates" / "providers.yml"
+    loaded_provider_templates: dict[str, Any] | None = None
+    if providers_template_path.is_file():
+        try:
+            loaded_catalog = provider_templates_module.load_provider_templates(providers_template_path)
+            raw_templates = loaded_catalog.get("provider_templates")
+            if isinstance(raw_templates, dict):
+                loaded_provider_templates = raw_templates
+        except Exception as exc:
+            runtime_config_problems.append(f"templates/providers.yml: {exc}")
+    elif candidate_workflow_used:
+        runtime_config_problems.append("missing src/code_mower/templates/providers.yml")
+    starter_config_path = (
+        repo_path
+        / "src"
+        / "code_mower"
+        / "templates"
+        / provider_templates_module.PACKAGED_STARTER_CONFIG_NAME
+    )
+    if starter_config_path.is_file():
+        try:
+            starter_cfg = config_module.load_config(starter_config_path)
+            starter_issues = config_module.validate_config(starter_cfg)
+            if starter_issues:
+                runtime_config_problems.append(
+                    f"templates/{provider_templates_module.PACKAGED_STARTER_CONFIG_NAME}: "
+                    + "; ".join(f"{issue.path}: {issue.message}" for issue in starter_issues)
+                )
+            elif loaded_provider_templates is not None:
+                starter_lanes = starter_cfg.get("lanes")
+                if isinstance(starter_lanes, dict):
+                    missing_templates = sorted(set(starter_lanes) - set(loaded_provider_templates))
+                    if missing_templates:
+                        runtime_config_problems.append(
+                            "starter lanes missing from templates/providers.yml: "
+                            + ", ".join(missing_templates)
+                        )
+        except Exception as exc:
+            runtime_config_problems.append(
+                f"templates/{provider_templates_module.PACKAGED_STARTER_CONFIG_NAME}: {exc}"
+            )
+    elif candidate_workflow_used:
+        runtime_config_problems.append(
+            f"missing src/code_mower/templates/{provider_templates_module.PACKAGED_STARTER_CONFIG_NAME}"
+        )
     identity_problems = check_release_identity(repo_path, release_tag)
     package_index_spec = f"code-mower=={version}" if version else ""
     doc_blob = "\n".join(docs.values())
@@ -1820,66 +1664,18 @@ def render_release_readiness(repo_path: Path) -> dict[str, Any]:
             detail={"init_version": init_version, "pyproject_version": pyproject_version},
         ),
         _release_check(
-            check_id="materialized-package-version-consistency",
-            title="Materialized package versions agree with source",
-            status=(
-                "pass"
-                if (
-                    version
-                    and not materialized_versions["error"]
-                    and materialized_versions["init_version"] == version
-                    and materialized_versions["pyproject_version"] == version
-                )
-                else "fail"
-            ),
-            evidence=(
-                f"generated src/code_mower/__init__.py="
-                f"{materialized_versions['init_version'] or 'missing'}, "
-                f"generated pyproject.toml="
-                f"{materialized_versions['pyproject_version'] or 'missing'}"
-            ),
-            detail={
-                "source_version": version,
-                "generated_init_version": materialized_versions["init_version"],
-                "generated_pyproject_version": materialized_versions[
-                    "pyproject_version"
-                ],
-                "error": materialized_versions["error"],
-            },
+            check_id="policy-v2-valid",
+            title="Zero-workflow Policy Spec v2 validates cleanly",
+            status="pass" if not policy_problems else "fail",
+            evidence=policy_spec_module.POLICY_SPEC_PATH,
+            detail={"problems": policy_problems},
         ),
         _release_check(
-            check_id="committed-package-manifest-version",
-            title="Committed package manifest version agrees with source",
-            status=(
-                "pass"
-                if (
-                    manifest_version
-                    and manifest_version == init_version
-                    and manifest_version == pyproject_version
-                )
-                else "fail"
-            ),
-            evidence=(
-                f"code-mower-package-manifest.json={manifest_version or 'missing'}, "
-                f"src/code_mower/__init__.py={init_version or 'missing'}, "
-                f"pyproject.toml={pyproject_version or 'missing'}"
-            ),
-            detail={
-                "manifest_version": manifest_version,
-                "init_version": init_version,
-                "pyproject_version": pyproject_version,
-            },
-        ),
-        _release_check(
-            check_id="committed-package-manifest-matches-generated",
-            title="Committed package manifest matches the current package inventory",
-            status="pass" if _manifest_matches_generated(manifest_drift) else "fail",
-            evidence=(
-                f"{package_module.COMMITTED_PACKAGE_MANIFEST}="
-                f"{manifest_drift['committed_row_count']} row(s), "
-                f"generated={manifest_drift['generated_row_count']} row(s)"
-            ),
-            detail=manifest_drift,
+            check_id="shipped-runtime-config-valid",
+            title="Shipped provider templates and starter config validate cleanly",
+            status="pass" if not runtime_config_problems else "fail",
+            evidence="src/code_mower/templates/providers.yml",
+            detail={"problems": runtime_config_problems},
         ),
         _release_check(
             check_id="release-workflow-present",
@@ -2332,3 +2128,141 @@ def render_release_readiness_text(payload: dict[str, Any]) -> str:
         if action.get("url"):
             lines.append(f"  {action['url']}")
     return "\n".join(lines) + "\n"
+
+
+def _resolve_command(command_text: str) -> tuple[str, ...]:
+    stripped = command_text.strip()
+    if not stripped:
+        raise ValueError("command must not be empty")
+    path_command = Path(stripped).expanduser()
+    if path_command.is_file():
+        return (str(path_command.resolve()),)
+    resolved = shutil.which(stripped)
+    if resolved:
+        return (resolved,)
+    parts = tuple(shlex.split(stripped))
+    if not parts:
+        raise ValueError("command must not be empty")
+    return parts
+
+
+def _build_cli_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m code_mower.release_readiness",
+        description="Run Code Mower release-readiness checks and package-install rehearsals.",
+        epilog=(
+            "Subcommands: 'release-readiness' (default when omitted or when flags "
+            "like --json/--repo-path are passed directly) and "
+            "'package-install-rehearsal'."
+        ),
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    readiness = subparsers.add_parser(
+        "release-readiness",
+        help="Run static release-readiness checks against a repository checkout.",
+        epilog="See 'python -m code_mower.release_readiness --help' for package-install-rehearsal.",
+    )
+    readiness.add_argument("--repo-path", type=Path, default=Path.cwd())
+    readiness.add_argument("--json", action="store_true")
+
+    package_install = subparsers.add_parser(
+        "package-install-rehearsal",
+        help="Install Code Mower into a fresh venv and run the first-user rehearsal.",
+    )
+    package_install.add_argument(
+        "--package-spec",
+        default="code-mower",
+        help=(
+            "package spec to pip install into a clean venv; use a local path, "
+            "git URL, or package index name"
+        ),
+    )
+    package_install.add_argument("--repo-path", type=Path, default=None)
+    package_install.add_argument(
+        "--local-command",
+        default=None,
+        help="Retired in v4.1.0 (legacy wrapper-rehearsal removed); passing this flag fails closed.",
+    )
+    package_install.add_argument("--python", type=Path, default=None)
+    package_install.add_argument("--work-dir", type=Path, default=None)
+    package_install.add_argument("--pip-index-url", default=None)
+    package_install.add_argument("--pip-extra-index-url", action="append", default=[])
+    package_install.add_argument("--allow-package-index", action="store_true")
+    package_install.add_argument("--upgrade-pip", action="store_true")
+    package_install.add_argument("--pip-no-cache", action="store_true")
+    package_install.add_argument("--pip-install-attempts", type=int, default=None)
+    package_install.add_argument("--pip-retry-delay", type=float, default=15.0)
+    package_install.add_argument("--timeout", type=int, default=180)
+    package_install.add_argument("--json", action="store_true")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if not raw_argv or (
+        raw_argv[0].startswith("-") and raw_argv[0] not in {"-h", "--help"}
+    ):
+        raw_argv = ["release-readiness", *raw_argv]
+    parser = _build_cli_parser()
+    args = parser.parse_args(raw_argv)
+
+    if args.command == "release-readiness":
+        payload = render_release_readiness(repo_path=args.repo_path)
+        if args.json:
+            print(json.dumps(payload, indent=2, sort_keys=True))
+        else:
+            print(render_release_readiness_text(payload), end="")
+        return 0 if payload["status"] == "pass" else 1
+
+    if args.command == "package-install-rehearsal":
+        from .migration_rehearsal import (
+            RehearsalError,
+            render_package_install_rehearsal_text,
+            run_package_install_rehearsal,
+        )
+
+        try:
+            if args.local_command is not None:
+                raise ValueError(
+                    "--local-command / wrapper-rehearsal was retired in v4.1.0; "
+                    "re-run without --local-command to run external repo readiness"
+                )
+            payload = run_package_install_rehearsal(
+                package_spec=args.package_spec,
+                repo_path=args.repo_path,
+                local_command=None,
+                python=args.python,
+                work_dir=args.work_dir,
+                timeout=args.timeout,
+                pip_index_url=args.pip_index_url or "",
+                pip_extra_index_urls=args.pip_extra_index_url,
+                allow_package_index=args.allow_package_index,
+                upgrade_pip=args.upgrade_pip,
+                pip_no_cache=args.pip_no_cache,
+                pip_install_attempts=args.pip_install_attempts,
+                pip_retry_delay_seconds=args.pip_retry_delay,
+            )
+        except (OSError, subprocess.TimeoutExpired, ValueError, RehearsalError) as exc:
+            payload = {
+                "mode": "code-mower-package-install-rehearsal",
+                "status": "fail",
+                "error": str(exc),
+                "steps": getattr(exc, "steps", []),
+            }
+            if args.json:
+                print(json.dumps(payload, indent=2, sort_keys=True))
+            else:
+                print(f"package-install rehearsal failed: {exc}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(payload, indent=2, sort_keys=True))
+        else:
+            print(render_package_install_rehearsal_text(payload), end="")
+        return 0
+
+    raise AssertionError(f"unhandled release_readiness command: {args.command}")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

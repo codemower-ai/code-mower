@@ -29,7 +29,7 @@ from code_mower import codex_audit_pr
 from code_mower import cli as code_mower_cli
 from code_mower import doctor
 from code_mower import next_steps
-from code_mower import package as code_mower_package
+from code_mower import provider_templates
 from code_mower import secrets as code_mower_secrets
 from code_mower import provider_runners
 from code_mower.calibration import policy as calibration_policy
@@ -306,15 +306,17 @@ class ReleaseHygieneDocsAndCliTests(_ReleaseHygieneBase):
                 "muse_cli",
             ),
         )
-        package_targets = {target for _, target, _ in code_mower_package.PACKAGE_FILES}
-        self.assertIn("src/code_mower/calibration/arms.py", package_targets)
-        self.assertIn("src/code_mower/calibration/planning.py", package_targets)
-        self.assertIn("src/code_mower/calibration/results.py", package_targets)
-        self.assertIn("src/code_mower/calibration/run_results.py", package_targets)
-        self.assertIn("src/code_mower/calibration/overlap.py", package_targets)
-        self.assertIn("src/code_mower/calibration/effect_report.py", package_targets)
-        self.assertIn("src/code_mower/calibration/run_status.py", package_targets)
-        self.assertIn("src/code_mower/calibration/truth.py", package_targets)
+        for rel in (
+            "src/code_mower/calibration/arms.py",
+            "src/code_mower/calibration/planning.py",
+            "src/code_mower/calibration/results.py",
+            "src/code_mower/calibration/run_results.py",
+            "src/code_mower/calibration/overlap.py",
+            "src/code_mower/calibration/effect_report.py",
+            "src/code_mower/calibration/run_status.py",
+            "src/code_mower/calibration/truth.py",
+        ):
+            self.assertTrue((ROOT / rel).is_file(), rel)
 
     def test_provider_runner_github_token_helper_reads_stdin_and_clears_env(self) -> None:
         with mock.patch.dict(
@@ -1950,24 +1952,16 @@ exit 1
 
     def test_cloud_export_examples_include_lane_policy(self) -> None:
         smoke_text = (ROOT / "scripts/smoke_easy_mode.py").read_text(encoding="utf-8")
-        package_text = "\n".join(
-            [
-                (ROOT / "src/code_mower/package.py").read_text(encoding="utf-8"),
-                (ROOT / "src/code_mower/package_static.py").read_text(
-                    encoding="utf-8"
-                ),
-            ]
-        )
         migration_rehearsal_text = (
             ROOT / "src/code_mower/migration_rehearsal.py"
         ).read_text(encoding="utf-8")
-        for text in (smoke_text, package_text, migration_rehearsal_text):
+        for text in (smoke_text, migration_rehearsal_text):
             with self.subTest():
                 self.assertIn("lane-policy=lane-policy.json", text)
                 self.assertIn("cloud-upload-dry-run.json", text)
 
     def test_advanced_next_steps_calibrates_only_selected_executable_lanes(self) -> None:
-        templates = next_steps.code_mower_package.load_provider_templates(
+        templates = provider_templates.load_provider_templates(
             ROOT / "src/code_mower/templates/providers.yml"
         )
         plan = next_steps.build_next_steps(
@@ -1998,7 +1992,7 @@ exit 1
         self.assertIn("Confirm every disposition", auto_discover["why"])
 
     def test_next_steps_includes_cloud_upload_dry_run_after_export(self) -> None:
-        templates = next_steps.code_mower_package.load_provider_templates(
+        templates = provider_templates.load_provider_templates(
             ROOT / "src/code_mower/templates/providers.yml"
         )
         plan = next_steps.build_next_steps(

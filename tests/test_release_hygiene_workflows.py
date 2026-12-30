@@ -20,7 +20,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
-from code_mower import migration as code_mower_migration
 from code_mower import release_readiness
 from code_mower import config as code_mower_config
 from scripts import guard_package_workflows
@@ -171,12 +170,12 @@ class ReleaseHygieneWorkflowsTests(_ReleaseHygieneBase):
 
         self.assertIn("      - name: Release readiness\n", workflow)
         self.assertIn(
-            "        run: python -m code_mower.migration release-readiness --json\n",
+            "        run: python -m code_mower.release_readiness --json\n",
             workflow,
         )
         self.assertIn("      - name: Package-install first-user rehearsal\n", workflow)
         self.assertIn(
-            "          python -m code_mower.migration package-install-rehearsal\n",
+            "          python -m code_mower.release_readiness package-install-rehearsal\n",
             workflow,
         )
         self.assertIn('          --package-spec "$GITHUB_WORKSPACE"\n', workflow)
@@ -207,8 +206,6 @@ class ReleaseHygieneWorkflowsTests(_ReleaseHygieneBase):
         workflow_paths = [
             *sorted((ROOT / ".github/workflows").glob("*.yml")),
             *sorted((ROOT / "src/code_mower/templates/workflows").glob("*.yml.j2")),
-            ROOT / "src/code_mower/package_content.py",
-            ROOT / "src/code_mower/package_static.py",
         ]
         self.assertGreater(len(workflow_paths), 0)
         checkout_users = []
@@ -259,271 +256,19 @@ jobs:
             self.assertEqual(providers["acp_bridge"]["review_hygiene"], {})
             self.assertEqual(providers["aider"]["review_hygiene"], {})
 
-    def test_migration_cli_active_subcommands_without_migration_mirror(self) -> None:
-        from code_mower import migration
-
-        for argv, code in ((["mirror-removal-plan"], 2), (["runner-aliases"], 2), (["package-install-rehearsal", "--shadow-cycles", "1"], 2), (["package-install-rehearsal", "--standalone-default-cycles", "1"], 2), (["wrapper-rehearsal", "--help"], 0), (["setup-drift", "--help"], 0), (["release-readiness", "--help"], 0), (["package-install-rehearsal", "--help"], 0)):
+    def test_release_readiness_cli_subcommands_without_legacy_migration(self) -> None:
+        self.assertIsNone(importlib.util.find_spec("code_mower.migration"))
+        self.assertIsNone(importlib.util.find_spec("code_mower.package"))
+        for argv, code in (
+            (["wrapper-rehearsal"], 2),
+            (["setup-drift"], 2),
+            (["mirror-removal-plan"], 2),
+            (["package-install-rehearsal", "--shadow-cycles", "1"], 2),
+            (["release-readiness", "--help"], 0),
+            (["package-install-rehearsal", "--help"], 0),
+        ):
             with redirect_stdout(StringIO()), mock.patch("sys.stderr", StringIO()), self.assertRaisesRegex(SystemExit, f"^{code}$"):
-                migration.main(argv)
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            self.assertEqual((importlib.util.find_spec("code_mower.migration_mirror"), migration._default_local_command(repo)), (None, None))
-            for path, exp in ((repo / "tools" / "code_mower_cli.py", lambda p: (sys.executable, str(p))), (repo / "tools" / "code_mower", lambda p: (str(p),))):
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text("", encoding="utf-8")
-                self.assertEqual(migration._default_local_command(repo), exp(path))
-
-    def test_setup_drift_reports_standalone_pin_states(self) -> None:
-        from code_mower import migration
-
-        cases = (
-            (
-                'CODE_MOWER_STANDALONE_REF="v1.4.2"\n',
-                "pass",
-                "matches_running_package",
-                "v1.4.2",
-            ),
-            (
-                'CODE_MOWER_STANDALONE_REF="v0.9.1-beta.1"\n',
-                "warn",
-                "pin_ref_differs",
-                "v0.9.1-beta.1",
-            ),
-            (
-                'CODE_MOWER_STANDALONE_REF="<pin-a-reviewed-code-mower-commit-or-tag>"\n',
-                "warn",
-                "pin_ref_placeholder",
-                None,
-            ),
-            (
-                'CODE_MOWER_STANDALONE_REF="token:value"\n',
-                "warn",
-                "pin_ref_differs",
-                "<redacted-ref>",
-            ),
-        )
-        for text, status, reason, current_ref in cases:
-            with self.subTest(reason=reason):
-                with tempfile.TemporaryDirectory() as tmp:
-                    repo = Path(tmp)
-                    pin = repo / "tools" / "code_mower_standalone_pin.env"
-                    pin.parent.mkdir(parents=True)
-                    pin.write_text(text, encoding="utf-8")
-
-                    payload = migration._standalone_pin_drift_summary(
-                        repo,
-                        package_version="1.4.2",
-                    )
-
-            self.assertEqual(payload["status"], status)
-            self.assertEqual(payload["reason"], reason)
-            self.assertEqual(payload["expected_ref"], "v1.4.2")
-            if current_ref is None:
-                self.assertNotIn("current_ref", payload)
-            else:
-                self.assertEqual(payload["current_ref"], current_ref)
-            self.assertNotIn(
-                "pin-a-reviewed-code-mower-commit-or-tag",
-                str(payload),
-            )
-
-    def test_setup_drift_warns_on_non_utf8_standalone_pin(self) -> None:
-        from code_mower import migration
-
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            pin = repo / "tools" / "code_mower_standalone_pin.env"
-            pin.parent.mkdir(parents=True)
-            pin.write_bytes(b"\xff\xfe\x00")
-
-            payload = migration._standalone_pin_drift_summary(
-                repo,
-                package_version="1.4.2",
-            )
-
-        self.assertEqual(payload["status"], "warn")
-        self.assertEqual(payload["reason"], "pin_file_unreadable")
-        self.assertEqual(payload["read_error"], "UnicodeDecodeError")
-        self.assertNotIn("token:value", str(payload))
-
-    def test_setup_drift_payload_includes_standalone_pin_summary(self) -> None:
-        from code_mower import migration
-
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            config = repo / "code-mower.yml"
-            config.write_text("repositories: []\nlanes: {}\n", encoding="utf-8")
-            from code_mower import agent_rules as cm_agent_rules, policy_spec
-
-            (repo / ".code-mower").mkdir(parents=True)
-            (repo / policy_spec.POLICY_SPEC_PATH).write_text(
-                policy_spec.render_policy_yml(preset="team", gate_publisher="cloud_app"),
-                encoding="utf-8",
-            )
-            (repo / cm_agent_rules.AGENT_RULES_PATH).write_text(
-                cm_agent_rules.render_agent_rules_markdown(),
-                encoding="utf-8",
-            )
-            pin = repo / "tools" / "code_mower_standalone_pin.env"
-            pin.parent.mkdir(parents=True)
-            pin.write_text('CODE_MOWER_STANDALONE_REF="v0.9.1-beta.1"\n', encoding="utf-8")
-
-            with (
-                mock.patch.object(
-                    migration,
-                    "_setup_drift_config_path",
-                    return_value=config,
-                ),
-                mock.patch.object(
-                    migration,
-                    "_git_tracked_files",
-                    return_value=(
-                        {policy_spec.POLICY_SPEC_PATH, cm_agent_rules.AGENT_RULES_PATH},
-                        True,
-                    ),
-                ),
-            ):
-                payload = migration.render_setup_drift_report(
-                    repo_path=repo,
-                )
-
-        self.assertEqual(payload["status"], "warn")
-        self.assertEqual(payload["changed_count"], 0)
-        self.assertEqual(payload["standalone_pin"]["reason"], "pin_ref_differs")
-        self.assertEqual(
-            payload["next_action"],
-            "review whether tools/code_mower_standalone_pin.env should move to the current release tag",
-        )
-        rendered = migration.render_setup_drift_text(payload)
-        self.assertIn("Standalone pin: WARN pin_ref_differs", rendered)
-
-    def test_setup_drift_text_prints_absent_standalone_pin_line(self) -> None:
-        from code_mower import migration
-
-        payload = {
-            "status": "pass",
-            "repo_path": "/tmp/repo",
-            "profile": "recommended",
-            "counts": {"same": 0, "differs": 0, "new": 0, "repo-only": 0, "missing-from-output": 0},
-            "next_action": "generated setup matches tracked Code Mower files",
-            "standalone_pin": {
-                "status": "skip",
-                "reason": "pin_file_absent",
-                "expected_ref": "v1.4.2",
-            },
-            "builder_hint": {
-                "status": "skip",
-                "reason": "no_existing_builder_files",
-                "next_action": "no builder-specific setup files detected",
-            },
-            "files": [],
-        }
-
-        rendered = migration.render_setup_drift_text(payload)
-
-        self.assertIn("Standalone pin: SKIP pin_file_absent expected=v1.4.2", rendered)
-
-    def test_setup_drift_reports_builder_hint_when_builders_omitted(self) -> None:
-        from code_mower import migration
-
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            config = repo / "code-mower.yml"
-            config.write_text("repositories: []\nlanes: {}\n", encoding="utf-8")
-            init_stub = mock.Mock()
-            init_stub.load_config.return_value = {"repositories": [], "lanes": {}}
-            init_stub.config_with_added_repositories.return_value = (
-                {"repositories": [], "lanes": {}},
-                (),
-            )
-            init_stub.render_init_plan.return_value = mock.Mock(data={"generated_files": []})
-            init_stub._repo_root.return_value = ROOT
-            init_stub._parse_builder_lanes.return_value = ()
-            tracked_files = {
-                ".github/workflows/dispatch-lanes.yml",
-                "docs/lanes/codex.md",
-                "docs/lanes/cursor.md",
-            }
-            for relative_path in tracked_files:
-                path = repo / relative_path
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text("", encoding="utf-8")
-
-            with (
-                mock.patch.object(migration, "_load_init_module", return_value=init_stub),
-                mock.patch.object(
-                    migration,
-                    "_setup_drift_config_path",
-                    return_value=config,
-                ),
-                mock.patch.object(
-                    migration,
-                    "_git_tracked_files",
-                    return_value=(tracked_files, True),
-                ),
-            ):
-                payload = migration.render_setup_drift_report(
-                    repo_path=repo,
-                )
-
-        self.assertEqual(payload["status"], "warn")
-        self.assertEqual(
-            payload["builder_hint"]["reason"],
-            "builders_omitted_with_existing_builder_files",
-        )
-        self.assertEqual(payload["builder_hint"]["suggested_builders"], ["codex", "cursor"])
-        self.assertEqual(payload["builder_hint"]["suggested_option"], "--builders codex,cursor")
-        self.assertIn("--builders codex,cursor", payload["next_action"])
-        rendered = migration.render_setup_drift_text(payload)
-        self.assertIn("Builder hint: WARN builders_omitted_with_existing_builder_files", rendered)
-        self.assertIn("Builder hint paths:", rendered)
-
-    def test_setup_drift_known_builder_paths_are_candidates(self) -> None:
-        from code_mower import migration
-
-        self.assertTrue(migration._is_setup_candidate_path(".github/workflows/lane-mac-runner.yml"))
-        self.assertTrue(migration._is_setup_candidate_path("tools/lanes/run_mac_lane.sh"))
-
-    def test_setup_drift_next_action_keeps_file_and_pin_drift(self) -> None:
-        from code_mower import migration
-
-        action = migration._setup_drift_next_action(
-            changed_count=2,
-            standalone_pin={
-                "status": "warn",
-                "next_action": "review whether tools/code_mower_standalone_pin.env should move to the current release tag",
-            },
-            builder_hint={
-                "status": "skip",
-                "next_action": "no builder-specific setup files detected",
-            },
-        )
-
-        self.assertIn("review differs", action)
-        self.assertIn("standalone_pin.env", action)
-
-    def test_migration_script_entrypoint_runs_setup_drift(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            completed = subprocess.run(
-                [
-                    sys.executable,
-                    str(ROOT / "src/code_mower/migration.py"),
-                    "setup-drift",
-                    "--repo-path",
-                    tmp,
-                    "--json",
-                ],
-                text=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                check=False,
-                timeout=30,
-            )
-
-        self.assertEqual(completed.returncode, 0, completed.stderr)
-        payload = json.loads(completed.stdout)
-        self.assertEqual(payload["mode"], "setup-drift")
-        self.assertEqual(payload["standalone_pin"]["status"], "skip")
+                release_readiness.main(argv)
 
     def test_shipped_saas_event_lanes_have_bot_authors(self) -> None:
         config_path = ROOT / "src/code_mower/templates/code-mower.example.yml"
@@ -1919,41 +1664,21 @@ jobs:
             )
         )
 
-    def test_migration_import_does_not_require_tools_release_readiness(self) -> None:
-        spec = importlib.util.spec_from_file_location(
-            "tools.migration",
-            ROOT / "src/code_mower/migration.py",
-        )
-        self.assertIsNotNone(spec)
-        self.assertIsNotNone(spec.loader)
-        module = importlib.util.module_from_spec(spec)
-        previous_tools = sys.modules.pop("tools", None)
-        previous_tools_release_readiness = sys.modules.pop("tools.release_readiness", None)
-        try:
-            sys.modules["tools.migration"] = module
-            spec.loader.exec_module(module)
-        finally:
-            sys.modules.pop("tools.migration", None)
-            if previous_tools is not None:
-                sys.modules["tools"] = previous_tools
-            if previous_tools_release_readiness is not None:
-                sys.modules["tools.release_readiness"] = previous_tools_release_readiness
-
-        self.assertTrue(hasattr(module, "main"))
-
     def test_release_readiness_cli_outputs_json(self) -> None:
-        out = StringIO()
-        with redirect_stdout(out):
-            exit_code = code_mower_migration.main(
-                ["release-readiness", "--repo-path", str(ROOT), "--json"]
-            )
+        for argv in (
+            ["--repo-path", str(ROOT), "--json"],
+            ["release-readiness", "--repo-path", str(ROOT), "--json"],
+        ):
+            out = StringIO()
+            with redirect_stdout(out):
+                exit_code = release_readiness.main(argv)
 
-        self.assertEqual(exit_code, 0)
-        payload = json.loads(out.getvalue())
-        self.assertEqual(payload["mode"], "code-mower-release-readiness")
-        self.assertEqual(payload["status"], "pass")
-        self.assertEqual(payload["failed"], 0)
-        self.assertIn("setup_urls", payload)
+            self.assertEqual(exit_code, 0)
+            payload = json.loads(out.getvalue())
+            self.assertEqual(payload["mode"], "code-mower-release-readiness")
+            self.assertEqual(payload["status"], "pass")
+            self.assertEqual(payload["failed"], 0)
+            self.assertIn("setup_urls", payload)
 
     def test_release_readiness_text_includes_package_index_setup_urls(self) -> None:
         payload = release_readiness.render_release_readiness(ROOT)

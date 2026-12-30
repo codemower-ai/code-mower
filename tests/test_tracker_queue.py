@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 import yaml
 
 from code_mower import board, board_store, controller, jira_cloud, lane_status, tracker_queue
-from code_mower import package_rendering
+from tests import legacy_config_fixtures as package_rendering
 from code_mower.cloud_client.events import build_board_snapshot_event
 from code_mower.tracker_contract import validate_tracker_work_item
 from test_board import _write_board_config

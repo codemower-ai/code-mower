@@ -15,7 +15,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from code_mower import devin_readiness, init as code_mower_init, migration, review_authority, session
+from code_mower import devin_readiness, init as code_mower_init, review_authority, session
 from code_mower.doctor_checks.models import DoctorCheck, DoctorReport
 from code_mower.doctor_checks.output import render_doctor_summary, render_doctor_text
 from code_mower.yaml_subset import ConfigError
@@ -1054,7 +1054,7 @@ class PackagedStarterSelectorTests(unittest.TestCase):
         return root
 
     def test_the_packaged_starter_resolver_ignores_cwd_local_decoys(self):
-        from code_mower import package as code_mower_package
+        from code_mower import provider_templates as code_mower_package
 
         root = self._decoy_dir()
         cwd = Path.cwd()
@@ -1068,7 +1068,7 @@ class PackagedStarterSelectorTests(unittest.TestCase):
 
     def test_doctor_selects_packaged_starter_under_decoys(self):
         from code_mower import doctor as code_mower_doctor
-        from code_mower import package as code_mower_package
+        from code_mower import provider_templates as code_mower_package
 
         root = self._decoy_dir()
         cwd = Path.cwd()
@@ -1105,121 +1105,6 @@ class PackagedStarterSelectorTests(unittest.TestCase):
         ) as init_main:
             code_mower_cli._init_main(["--packaged-starter", "--dry-run"])
         self.assertEqual(init_main.call_args.args[0], ["--packaged-starter", "--dry-run"])
-
-
-class SupersededDevinBridgeTests(unittest.TestCase):
-    def _repo(self, *paths: str) -> Path:
-        import tempfile
-
-        root = Path(tempfile.mkdtemp())
-        self.addCleanup(lambda: __import__("shutil").rmtree(root, ignore_errors=True))
-        for path in paths:
-            target = root / path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text("# legacy\n", encoding="utf-8")
-        return root
-
-    def test_no_devin_repository_reports_nothing(self):
-        summary = migration._superseded_devin_bridge_summary(self._repo(), files=[])
-        self.assertEqual(summary["status"], "skip")
-        self.assertEqual(summary["reason"], "no_superseded_bridge_files")
-        self.assertEqual(summary["paths"], [])
-
-    def test_bridge_and_labeler_pair_reports_bounded_migration(self):
-        root = self._repo(
-            ".github/workflows/devin-audit-bridge.yml",
-            ".github/workflows/devin-audit-labeler.yml",
-        )
-        files = [
-            {"path": ".github/workflows/devin-audit-bridge.yml", "tracked": True},
-            {"path": ".github/workflows/devin-audit-labeler.yml", "tracked": True},
-        ]
-        summary = migration._superseded_devin_bridge_summary(root, files=files)
-        self.assertEqual(summary["status"], "warn")
-        self.assertEqual(summary["reason"], "superseded_bridge_pair")
-        self.assertEqual(summary["transport"], "devin_api_v3")
-        self.assertEqual(
-            summary["paths"],
-            [
-                ".github/workflows/devin-audit-bridge.yml",
-                ".github/workflows/devin-audit-labeler.yml",
-            ],
-        )
-        action = summary["next_action"]
-        self.assertIn("superseded", action)
-        self.assertIn("devin_api_v3", action)
-        self.assertIn("code-mower policy validate --config <config>", action)
-        self.assertNotIn("code-mower init", action)
-        self.assertNotIn("code-mower doctor --devin", action)
-        self.assertNotIn("--set-transport", action)
-        self.assertNotIn("init <config>", action)
-        self.assertIn("never deletes or rewrites", action)
-        # Bounded: only the observed files are named.
-        self.assertNotIn("tools/devin_audit_bridge.py", action)
-
-    def test_single_legacy_file_is_still_reported(self):
-        root = self._repo("tools/devin_audit_bridge.py")
-        summary = migration._superseded_devin_bridge_summary(root, files=[])
-        self.assertEqual(summary["status"], "warn")
-        self.assertEqual(summary["reason"], "superseded_bridge_files")
-        self.assertEqual(summary["paths"], ["tools/devin_audit_bridge.py"])
-
-    def test_detection_never_removes_the_files(self):
-        root = self._repo(".github/workflows/devin-audit-bridge.yml")
-        migration._superseded_devin_bridge_summary(root, files=[])
-        self.assertTrue((root / ".github/workflows/devin-audit-bridge.yml").is_file())
-
-    def test_legacy_paths_are_setup_drift_candidates(self):
-        for path in migration.SUPERSEDED_DEVIN_BRIDGE_PATHS:
-            self.assertTrue(migration._is_setup_candidate_path(path), path)
-
-    def test_migration_hint_never_emits_removed_init_flags(self):
-        root = self._repo(".github/workflows/devin-audit-bridge.yml")
-        action = migration._superseded_devin_bridge_summary(root, files=[])["next_action"]
-        for removed in ("--set-transport", "init --easy", "init --profile", "init <config>"):
-            self.assertNotIn(removed, action)
-
-    def test_next_action_includes_the_superseded_migration(self):
-        superseded = {"status": "warn", "next_action": "migrate the superseded bridge"}
-        action = migration._setup_drift_next_action(
-            changed_count=0,
-            standalone_pin={"status": "skip"},
-            builder_hint={"status": "skip"},
-            repo_path_hint={"status": "pass"},
-            superseded_bridge=superseded,
-        )
-        self.assertEqual(action, "migrate the superseded bridge")
-
-    def test_text_rendering_surfaces_the_superseded_transport(self):
-        payload = {
-            "status": "warn",
-            "repo_path": "/tmp/repo",
-            "profile": "recommended",
-            "counts": {},
-            "next_action": "migrate",
-            "superseded_bridge": {
-                "status": "warn",
-                "reason": "superseded_bridge_pair",
-                "transport": "devin_api_v3",
-                "paths": [".github/workflows/devin-audit-bridge.yml"],
-                "next_action": "preview the transport selection",
-            },
-        }
-        text = migration.render_setup_drift_text(payload)
-        self.assertIn("Superseded transport: WARN superseded_bridge_pair", text)
-        self.assertIn("superseded_by=devin_api_v3", text)
-        self.assertIn("Superseded transport next: preview the transport selection", text)
-
-    def test_text_rendering_omits_the_section_when_absent(self):
-        payload = {
-            "status": "pass",
-            "repo_path": "/tmp/repo",
-            "profile": "recommended",
-            "counts": {},
-            "next_action": "ok",
-            "superseded_bridge": {"status": "skip", "reason": "no_superseded_bridge_files"},
-        }
-        self.assertNotIn("Superseded transport", migration.render_setup_drift_text(payload))
 
 
 def _report(checks):

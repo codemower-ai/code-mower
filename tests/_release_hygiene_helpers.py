@@ -25,9 +25,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
 from code_mower import audit_labeler_lib
-from code_mower import migration as code_mower_migration
 from code_mower import migration_install as code_mower_migration_install
-from code_mower import package as code_mower_package
 from code_mower import release_metadata
 from code_mower import release_readiness
 from code_mower import provider_runners
@@ -277,7 +275,7 @@ class _ReleaseHygieneBase(unittest.TestCase):
             }
             steps.append(step)
             if returncode:
-                raise code_mower_migration.RehearsalError("pip lag", steps)
+                raise code_mower_migration_install.RehearsalError("pip lag", steps)
             return subprocess.CompletedProcess(command, 0, "", "")
 
         with (
@@ -309,28 +307,6 @@ class _ReleaseHygieneBase(unittest.TestCase):
             payload = release_readiness.render_release_readiness(ROOT)
         checks = {check["id"]: check for check in payload["checks"]}
         return checks["package-index-rehearsal-docs"]
-
-    def _manifest_drift_check(self, mutate: Callable[[dict], None]) -> dict:
-        committed = json.loads(
-            (ROOT / "code-mower-package-manifest.json").read_text(encoding="utf-8")
-        )
-        generated = code_mower_package.normalized_package_manifest(committed)
-        mutate(committed)
-        with mock.patch.object(
-            release_readiness, "_committed_manifest", return_value=committed
-        ), mock.patch.object(
-            release_readiness.package_module,
-            "generate_committed_package_manifest",
-            return_value=generated,
-        ):
-            payload = release_readiness.render_release_readiness(ROOT)
-        checks = {check["id"]: check for check in payload["checks"]}
-        return checks["committed-package-manifest-matches-generated"]
-
-    def _duplicated_manifest_text(self, replace: str, duplicate: str) -> str:
-        text = (ROOT / "code-mower-package-manifest.json").read_text(encoding="utf-8")
-        self.assertIn(replace, text)
-        return text.replace(replace, duplicate, 1)
 
     def _historical_release_readiness(self, docs: dict[str, str] | None = None) -> dict:
         # A historical checkout has no candidate workflow or publication consumer.

@@ -814,13 +814,11 @@ print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'structured
 
 class ContractTests(unittest.TestCase):
     def test_materialized_package_contains_runtime_contract_and_consumer_fixtures(self):
-        from code_mower.package_manifest import PACKAGE_FILES
-        targets = {target for _, target, _ in PACKAGE_FILES}
         for target in ("supervisor.py", "supervisor_antigravity.py", "supervisor_codex.py",
                        "supervisor_contract.py", "supervisor_contract.schema.json",
                        "supervisor_contract.fixtures.json"):
-            self.assertIn("src/code_mower/" + target, targets)
-        self.assertIn("docs/supervisor-contract.md", targets)
+            self.assertTrue((ROOT / "src/code_mower" / target).is_file(), target)
+        self.assertTrue((ROOT / "docs/supervisor-contract.md").is_file())
 
     def test_lifecycle_schema_matches_existing_contract_exactly(self):
         remote = json.loads((ROOT / "src/code_mower/remote_session.schema.json").read_text())

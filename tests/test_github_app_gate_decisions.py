@@ -21,7 +21,6 @@ from code_mower.github_app.gate_decisions import (
     evaluate_snapshot_pr_budget,
 )
 from code_mower.github_app.models import ChangedFileMetadata, GateVerdict, PullRequestSnapshot
-from code_mower.package_manifest import PACKAGE_FILES
 
 
 class GateDecisionsExtractionTests(unittest.TestCase):
@@ -44,7 +43,6 @@ class GateDecisionsExtractionTests(unittest.TestCase):
         self.assertIs(reconciler._run_p2_cap_followup, _maybe_log_p2_cap_followup)
         self.assertIs(github_app.DEFAULT_PROTECTED_PATH_PREFIXES, DEFAULT_PROTECTED_PATH_PREFIXES)
         self.assertIs(github_app.aggregate_shared_head_verdict, aggregate_shared_head_verdict)
-        self.assertIn("src/code_mower/github_app/gate_decisions.py", {t for _, t, _ in PACKAGE_FILES})
 
     def test_protected_path_and_test_integrity_guards(self) -> None:
         self.assertTrue(_matches_protected_path("./.github\\workflows/ci.yml", DEFAULT_PROTECTED_PATH_PREFIXES))

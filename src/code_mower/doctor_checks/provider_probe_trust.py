@@ -18,7 +18,7 @@ import urllib.parse
 from pathlib import Path
 from typing import AbstractSet, Any, Callable, Mapping, Sequence
 
-from code_mower.package_paths import load_provider_templates
+from code_mower.provider_templates import load_provider_templates
 from .common import local_llm_profiles
 
 _TRUSTED_CLI_SPECS: Mapping[str, Mapping[str, Any]] = {

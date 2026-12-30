@@ -556,14 +556,3 @@ class PackagedV2Tests(unittest.TestCase):
                 v2.decode("admission", raw)
         self.assertEqual(v2.schema()["$defs"]["lifecycle"], v1.schema()["$defs"]["lifecycle"])
         self.assertEqual(v2.schema()["$defs"]["decision"], v1.schema()["$defs"]["decision"])
-
-    def test_materialized_inventory_includes_new_contract_files(self):
-        from code_mower.package_manifest import PACKAGE_FILES
-        targets = {target for _, target, _ in PACKAGE_FILES}
-        for name in ("supervisor_checkpoint.py", "supervisor_contract_v2.py",
-                     "supervisor_contract_v2.schema.json", "supervisor_contract_v2.fixtures.json"):
-            self.assertIn("src/code_mower/" + name, targets)
-        committed = json.loads((ROOT / "code-mower-package-manifest.json").read_text())
-        inventory = {item["target"] for item in committed["files_written"]}
-        self.assertTrue(all("src/code_mower/" + name in inventory for name in
-            ("supervisor_contract_v2.schema.json", "supervisor_contract_v2.fixtures.json")))

@@ -8,7 +8,6 @@ import sys
 import tempfile
 import unittest
 
-from code_mower import package
 from minimal_lineage_fixtures import episode, identity_mapping, target
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,13 +33,6 @@ class PackagingTests(unittest.TestCase):
         # Every reachable dependency terminates in the stdlib; there is no
         # project helper whose own imports could transitively perform I/O.
         self.assertEqual(imports, PURE_STDLIB)
-
-    def test_canonical_manifest_regeneration_equality(self):
-        expected = package.committed_package_manifest_text(package.generate_committed_package_manifest(ROOT))
-        self.assertEqual((ROOT / "code-mower-package-manifest.json").read_text(), expected)
-        manifest = json.loads(expected)
-        targets = {entry["target"] for entry in manifest["files_written"]}
-        self.assertIn("src/code_mower/builder_lineage.py", targets)
 
     def test_init_materialized_helper_import_parse_resolve_without_package_or_repo(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as scratch:

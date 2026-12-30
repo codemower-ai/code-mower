@@ -407,6 +407,11 @@ def run_package_install_rehearsal(
     pip_install_attempts: int | None = None,
     pip_retry_delay_seconds: float = 15.0,
 ) -> dict[str, Any]:
+    if local_command:
+        raise ValueError(
+            "--local-command / wrapper-rehearsal was retired in v4.1.0; "
+            "re-run without --local-command to run external repo readiness"
+        )
     requested_package_spec = package_spec
     requested_preinstall_package_spec = preinstall_package_spec
     uses_package_index = _package_spec_uses_package_index(requested_package_spec)
@@ -631,24 +636,6 @@ def run_package_install_rehearsal(
         steps=steps,
         timeout=timeout,
     )
-    _run_rehearsal_step(
-        [
-            str(code_mower_bin),
-            "migration",
-            "wrapper-rehearsal",
-            "--repo-path",
-            str(toy_repo),
-            "--local-command",
-            str(code_mower_bin),
-            "--package-command",
-            str(code_mower_bin),
-            "--json",
-        ],
-        cwd=toy_repo,
-        env=env,
-        steps=steps,
-        timeout=timeout,
-    )
     _run_rehearsal_step_to_file(
         [
             str(code_mower_bin),
@@ -828,48 +815,13 @@ def run_package_install_rehearsal(
         repo_path = repo_path.expanduser().resolve()
         if not repo_path.is_dir():
             raise ValueError(f"repo path is not a directory: {repo_path}")
-        if local_command or _repo_has_product_wrapper(repo_path):
-            product_local_command = (
-                tuple(local_command)
-                if local_command
-                else _default_product_rehearsal_local_command(repo_path)
-            )
-            product_local_command_text = " ".join(product_local_command)
-            wrapper_completed = _run_rehearsal_step(
-                [
-                    str(code_mower_bin),
-                    "migration",
-                    "wrapper-rehearsal",
-                    "--repo-path",
-                    str(repo_path),
-                    "--local-command",
-                    product_local_command_text,
-                    "--package-command",
-                    str(code_mower_bin),
-                    "--json",
-                ],
-                cwd=repo_path,
-                env=env,
-                steps=steps,
-                timeout=timeout,
-            )
-            product_wrapper_payload = _json_payload(wrapper_completed.stdout)
-            if (
-                not isinstance(product_wrapper_payload, dict)
-                or product_wrapper_payload.get("status") != "pass"
-            ):
-                raise RehearsalError(
-                    "product wrapper rehearsal did not pass",
-                    steps,
-                )
-        else:
-            external_repo_payload = _run_external_repo_readiness(
-                code_mower_bin=code_mower_bin,
-                repo_path=repo_path,
-                env=env,
-                steps=steps,
-                timeout=timeout,
-            )
+        external_repo_payload = _run_external_repo_readiness(
+            code_mower_bin=code_mower_bin,
+            repo_path=repo_path,
+            env=env,
+            steps=steps,
+            timeout=timeout,
+        )
 
     readiness = _first_user_readiness_scorecard(
         toy_repo=toy_repo,

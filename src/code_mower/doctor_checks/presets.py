@@ -5,7 +5,7 @@ from __future__ import annotations
 from argparse import Namespace
 from pathlib import Path
 
-from code_mower import package as code_mower_package
+from code_mower import provider_templates as code_mower_provider_templates
 
 
 def resolve_doctor_config_path_for_script(
@@ -46,11 +46,11 @@ def resolve_doctor_config_path(
 
 def resolve_doctor_provider_templates_path(path_text: str) -> Path:
     path = Path(path_text)
-    if path_text == code_mower_package.DEFAULT_PROVIDER_TEMPLATES and not path.is_absolute():
-        project_catalog = Path.cwd() / code_mower_package.DEFAULT_PROVIDER_TEMPLATES
+    if path_text == code_mower_provider_templates.DEFAULT_PROVIDER_TEMPLATES and not path.is_absolute():
+        project_catalog = Path.cwd() / code_mower_provider_templates.DEFAULT_PROVIDER_TEMPLATES
         if project_catalog.exists():
             return project_catalog
-    return code_mower_package.resolve_provider_templates_path(path_text)
+    return code_mower_provider_templates.resolve_provider_templates_path(path_text)
 
 
 def apply_first_run_defaults(args: Namespace) -> None:

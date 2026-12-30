@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 from typing import Any, Mapping, Sequence
 
-from code_mower import config, package
+from code_mower import config, provider_templates
 from .adoption import detect_repo_slug
 from .audit_limits import check_effective_audit_limits
 from .common import ACTIONS_COST_SAMPLE_DEFAULT, OBSERVER_ADOPTION_POSTURES
@@ -136,7 +136,7 @@ def run_policy_v2_doctor(
         try:
             if provider_templates_path.is_symlink() or not provider_templates_path.is_file() or provider_templates_path.stat().st_size > config.MAX_TRUSTED_CONFIG_BYTES:
                 raise config.ConfigError(f"{provider_templates_path} must be a regular file <= {config.MAX_TRUSTED_CONFIG_BYTES}B")
-            package.load_provider_templates(provider_templates_path)
+            provider_templates.load_provider_templates(provider_templates_path)
         except (OSError, config.ConfigError, ValueError, TypeError) as exc:
             checks.append(DoctorCheck("provider_templates.load", STATUS_FAIL, f"cannot load provider templates: {exc}", remediation="Run from the repository root, install the packaged templates, or pass a readable --provider-templates path."))
             return DoctorReport(str(policy_path), str(provider_templates_path), profile, tuple(checks))

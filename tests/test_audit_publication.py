@@ -19,7 +19,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 from code_mower import audit_publication as pub, audit_labeler_lib as lib
-from code_mower import claude_audit_pr, codex_audit_pr, config, package
+from code_mower import claude_audit_pr, codex_audit_pr, config
 from code_mower.builder_lineage import Chain, Episode, Target, render as render_lineage
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1711,12 +1711,6 @@ class ConsumerTests(unittest.TestCase):
             "lane_configs/codex.py",
         ):
             self.assertTrue((ROOT / "src/code_mower" / name).is_file(), name)
-        self.assertEqual(
-            (ROOT / "code-mower-package-manifest.json").read_text(),
-            package.committed_package_manifest_text(
-                package.generate_committed_package_manifest(ROOT)
-            ),
-        )
 
 
 class StructuredFindingsPublicationTests(unittest.TestCase):

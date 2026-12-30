@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from code_mower import antigravity_cli_audit_pr, audit_retry, claude_audit_pr, codex_audit_pr, gemini_cli_audit_pr, package_manifest
+from code_mower import antigravity_cli_audit_pr, audit_retry, claude_audit_pr, codex_audit_pr, gemini_cli_audit_pr
 
 
 def _claude_pass_stdout() -> str:
@@ -122,7 +122,6 @@ class AuditRetryTests(unittest.TestCase):
         for bad_kw in ({"max_retries": -1}, {"max_retries": True}, {"backoff_seconds": -0.1}, {"backoff_seconds": float("nan")}, {"backoff_seconds": float("inf")}, {"backoff_seconds": True}):
             with self.assertRaises(ValueError):
                 audit_retry.run_with_infra_retry(lambda: "ok", **bad_kw)  # type: ignore[arg-type]
-        self.assertIn(("src/code_mower/audit_retry.py", "src/code_mower/audit_retry.py", "core"), package_manifest.PACKAGE_FILES)
 
     def test_claude_codex_and_antigravity_runner_wiring(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

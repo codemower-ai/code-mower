@@ -16,7 +16,7 @@ from code_mower.provider_capabilities import (
     LEGACY_CAPABILITIES, TRANSPORTS, lane_transport, normalize_config, normalize_lane, resolve_transport,
 )
 from code_mower.provider_registry import REFERENCE_PROVIDERS
-from code_mower.package_rendering import _render_yaml
+from tests.legacy_config_fixtures import _render_yaml
 from code_mower.release_campaigns import resolve_provider_lane
 
 

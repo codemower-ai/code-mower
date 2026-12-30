@@ -14,7 +14,6 @@ from code_mower.fleet_web_metadata import (
     _parse_js_release_facts,
     check_web_metadata,
 )
-from code_mower.package_manifest import PACKAGE_FILES
 
 
 class FleetWebMetadataExtractionTests(unittest.TestCase):
@@ -26,7 +25,6 @@ class FleetWebMetadataExtractionTests(unittest.TestCase):
         ):
             self.assertIs(getattr(doctor_fleet, name), getattr(fleet_web_metadata, name))
         self.assertIn("src/lib/release-facts.generated.js", RELEASE_FACTS_CANDIDATES)
-        self.assertIn("src/code_mower/fleet_web_metadata.py", {t for _, t, _ in PACKAGE_FILES})
 
     def test_js_and_json_release_facts_parsing(self) -> None:
         self.assertEqual(

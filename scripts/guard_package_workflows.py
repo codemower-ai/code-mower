@@ -14,7 +14,6 @@ RUNNER_CONTEXT_RE = re.compile(r"\$\{\{\s*runner\.")
 STATIC_WORKFLOW_SOURCES = (
     ".github/workflows/ci.yml",
     ".github/workflows/release.yml",
-    "src/code_mower/package.py",
 )
 WORKFLOW_TEMPLATE_DIRS = (
     "src/code_mower/templates/workflows",

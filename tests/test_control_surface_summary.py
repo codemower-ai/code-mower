@@ -30,7 +30,6 @@ from code_mower.control_surface_summary import (
     validate_control_surface_summary,
 )
 from code_mower.remote_session import FakeProvider, RemoteSessions, _key
-from code_mower.package_manifest import PACKAGE_FILES
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -94,7 +93,6 @@ class ControlSurfaceSummaryTests(TestCase):
 
 
     def test_contract_resources_are_part_of_materialized_packages(self) -> None:
-        targets = {target for _source, target, _kind in PACKAGE_FILES}
         required = {
             "src/code_mower/control_surface_summary.py",
             *{
@@ -108,8 +106,8 @@ class ControlSurfaceSummaryTests(TestCase):
                 )
             },
         }
-
-        assert required <= targets
+        for rel in required:
+            assert (ROOT / rel).is_file(), rel
 
 
     def test_schema_and_expectations_pin_capability_and_hosted_data_controls(self) -> None:

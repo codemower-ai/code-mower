@@ -468,13 +468,9 @@ class SlackIngressTests(unittest.TestCase):
         self.assertNotEqual(self.call(urlencode({'payload': json.dumps(value)}).encode()).status, 200)
 
     def test_manifest_package_and_stdlib_import(self):
-        from code_mower.package_manifest import PACKAGE_FILES
         manifest = json.loads((ROOT / 'src/code_mower/templates/slack/app-manifest.json').read_text())
         self.assertEqual(manifest['oauth_config'], {'scopes': {'bot': ['commands']}})
         self.assertNotIn('event_subscriptions', manifest['settings'])
-        targets = {target for _, target, _ in PACKAGE_FILES}
-        self.assertTrue({'src/code_mower/slack_ingress.py', 'templates/slack/app-manifest.json',
-                         'docs/slack-ingress.md'} <= targets)
         subprocess.run([sys.executable, '-I', '-c', "import sys; sys.path.insert(0, 'src'); "
                         "import code_mower.slack_ingress; "
                         "assert not any(n.startswith(('pytest', 'httpx', 'slack_sdk', "

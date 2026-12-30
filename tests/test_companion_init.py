@@ -171,9 +171,8 @@ class CompanionInitTests(unittest.TestCase):
             self.assertEqual((json.loads(out)["ok"], json.loads(out)["error_code"]), (False, "FS_ERROR"))
         for dockerfile in ("docker/gate.Dockerfile", "docker/runtime.Dockerfile"):
             self.assertIn("COPY integrations ./integrations", (REPO_ROOT / dockerfile).read_text(encoding="utf-8"))
-        manifest = json.loads((REPO_ROOT / "code-mower-package-manifest.json").read_text(encoding="utf-8"))
-        targets = {entry["target"] for entry in manifest["files_written"]}
-        self.assertTrue({"integrations/devin-bot/playbook.md", "integrations/grok-bot/instructions.md"} <= targets)
+        for rel in ("integrations/devin-bot/playbook.md", "integrations/grok-bot/instructions.md"):
+            self.assertTrue((REPO_ROOT / rel).is_file(), rel)
 
 
 if __name__ == "__main__":

@@ -14,7 +14,6 @@ from code_mower.github_app.models import (
     PullRequestSnapshot,
     _normalize_changed_file_entry,
 )
-from code_mower.package_manifest import PACKAGE_FILES
 
 
 class ModelsExtractionTests(unittest.TestCase):
@@ -34,7 +33,6 @@ class ModelsExtractionTests(unittest.TestCase):
         self.assertIs(github_app.GateVerdict, GateVerdict)
         self.assertEqual(DEFAULT_GATE_OVERRIDE_LABEL, "gate:override")
         self.assertIsNotNone(GateEvaluator)
-        self.assertIn("src/code_mower/github_app/models.py", {t for _, t, _ in PACKAGE_FILES})
 
     def test_changed_file_metadata_and_normalization(self) -> None:
         omitted = ChangedFileMetadata("src/a.py")
