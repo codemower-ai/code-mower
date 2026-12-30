@@ -289,6 +289,9 @@ def check_review_hygiene(
             return check
         return DoctorCheck(name="provider.review_hygiene", status=STATUS_WARN, lane=lane_id, message="unable to read candidate gate workflow file(s) to verify competing publishers: " + ", ".join(unreadable_workflows), detail={**(check.detail or {}), "merge_authority": True, "unreadable_gate_workflows": unreadable_workflows}, remediation="Restore readable UTF-8 permissions/contents on the candidate gate workflow file(s), then rerun doctor.")
 
+    if profile_id == "thin":
+        return DoctorCheck(name="provider.review_hygiene", status=STATUS_FAIL, lane=lane_id, message="thin reusable gate profile is retired in v4.0; migrate to zero-workflow Hosted Cloud Gate", detail={"merge_authority": True, "retired_profile": "thin"}, remediation="Generate `.code-mower/policy.yml` with `code-mower init --preset team --apply` (gate_publisher: cloud_app) and remove legacy `.github/workflows/code-mower*.yml`.")
+
     if gate_publisher == "cloud_app":
         if gate_workflows:
             return DoctorCheck(
@@ -347,9 +350,6 @@ def check_review_hygiene(
 
     if len(gate_workflows) > 1:
         return DoctorCheck(name="provider.review_hygiene", status=STATUS_FAIL, lane=lane_id, message="competing Code Mower gate workflows are co-installed: " + ", ".join(gate_workflows), detail={"merge_authority": True, "competing_gate_workflows": gate_workflows}, remediation="Remove duplicate gate workflows so only one workflow publishes code-mower/gate.")
-
-    if profile_id == "thin":
-        return DoctorCheck(name="provider.review_hygiene", status=STATUS_FAIL, lane=lane_id, message="thin reusable gate profile is retired in v4.0; migrate to zero-workflow Hosted Cloud Gate", detail={"merge_authority": True, "retired_profile": "thin"}, remediation="Generate `.code-mower/policy.yml` with `code-mower init --preset team --apply` (gate_publisher: cloud_app) and remove legacy `.github/workflows/code-mower*.yml`.")
 
     review_hygiene = lane.get("review_hygiene")
     if not isinstance(review_hygiene, Mapping):

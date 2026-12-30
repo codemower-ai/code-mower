@@ -95,7 +95,7 @@ class BlockerSeveritiesConfigTests(unittest.TestCase):
             with redirect_stdout(out_json):
                 self.assertEqual(cfg_mod.main([str(pol), "--json"]), 0)
             plan_data = json.loads(out_json.getvalue())
-            for key in ("project", "state_dir", "repositories", "lanes", "labels", "profiles", "gate_publisher"):
+            for key in ("project", "state_dir", "repositories", "lanes", "labels", "required_secrets", "workflows", "profiles", "gate_publisher"):
                 self.assertIn(key, plan_data)
             with redirect_stdout(out_txt):
                 self.assertEqual(cfg_mod.main([str(pol)]), 0)
@@ -107,12 +107,12 @@ class BlockerSeveritiesConfigTests(unittest.TestCase):
             with chdir(tmp), redirect_stderr(err_ambig):
                 self.assertEqual(cfg_mod.main(["--validate-only"]), 1)
             self.assertIn("ambiguous", err_ambig.getvalue())
-        # Unsafe review_hygiene.workflow path, invalid tracker, lane credentials/spend, and owner_surface fail validation.
-        bad_rh = {**base, "lanes": {**base["lanes"], "codex": {**base["lanes"]["codex"], "review_hygiene": {"workflow": "../evil.yml", "token_env": ""}, "spend_policy": "free", "token_env": [""], "token_env_any": [[]]}}}
+        # Unsafe review_hygiene.workflow path, invalid tracker, lane credentials/spend, non-mapping profiles, and owner_surface fail validation.
+        bad_rh = {**base, "profiles": ["bad"], "lanes": {**base["lanes"], "codex": {**base["lanes"]["codex"], "review_hygiene": {"workflow": "../evil.yml", "token_env": ""}, "spend_policy": "free", "token_env": [""], "token_env_any": [[]]}}}
         rh_paths = {i.path for i in cfg_mod.validate_config(bad_rh)}
-        self.assertTrue({"lanes.codex.review_hygiene.workflow", "lanes.codex.spend_policy", "lanes.codex.token_env", "lanes.codex.token_env_any"} <= rh_paths)
+        self.assertTrue({"profiles", "lanes.codex.review_hygiene.workflow", "lanes.codex.spend_policy", "lanes.codex.token_env", "lanes.codex.token_env_any"} <= rh_paths)
         bad_jc = {**base, "tracker": {"kind": "jira_cloud", "jira_cloud": {"site_url": "https://x.atlassian.net", "cloud_id": "c", "project_id": "1", "mutations": "bad", "sync": "bad", "status_category_map": "bad"}}}
         self.assertTrue({"tracker.jira_cloud.mutations", "tracker.jira_cloud.sync", "tracker.jira_cloud.status_category_map"} <= {i.path for i in cfg_mod.validate_config(bad_jc)})
-        bad_os = {**base, "owner_surface": {"local_audit_runner_labels": ["ubuntu-latest"], "weekly_cron": "bad cron", "phase_labels": ["$(evil)"]}}
+        bad_os = {**base, "owner_surface": {"local_audit_runner_labels": ["self-hosted", 123, ""], "weekly_cron": "bad cron", "phase_labels": ["$(evil)"]}}
         self.assertTrue({"owner_surface.local_audit_runner_labels", "owner_surface.weekly_cron", "owner_surface.phase_labels[0]"} <= {i.path for i in cfg_mod.validate_config(bad_os)})
 if __name__ == "__main__": unittest.main()  # noqa: E701

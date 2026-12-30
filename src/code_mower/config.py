@@ -746,8 +746,15 @@ def _validate_tracker_and_owner_surface(config: Mapping[str, Any], issues: list[
             if isinstance(raw_lbl, str) and "," in raw_lbl:
                 issues.append(ConfigIssue("owner_surface.local_audit_runner_label", "must not contain commas"))
             if "local_audit_runner_labels" in raw_os and raw_lbls is not None:
-                lbl_items = [p.strip() for p in raw_lbls.split(",") if p.strip()] if isinstance(raw_lbls, str) else [str(x).strip() for x in raw_lbls if isinstance(x, str) and x.strip()] if isinstance(raw_lbls, list) else None
-                if lbl_items is None or not lbl_items or any((not _is_safe_label(x) or "," in x) for x in lbl_items) or (isinstance(raw_lbls, list) and any(isinstance(x, str) and "," in x for x in raw_lbls)):
+                if isinstance(raw_lbls, str):
+                    lbl_items = [p.strip() for p in raw_lbls.split(",") if p.strip()]
+                    invalid_item = any(not _is_safe_label(x) for x in lbl_items)
+                elif isinstance(raw_lbls, list):
+                    invalid_item = any(not isinstance(x, str) or not x.strip() or not _is_safe_label(x) or "," in x for x in raw_lbls)
+                    lbl_items = [x.strip() for x in raw_lbls] if not invalid_item else []
+                else:
+                    lbl_items, invalid_item = [], True
+                if invalid_item or not lbl_items:
                     issues.append(ConfigIssue("owner_surface.local_audit_runner_labels", "must specify safe comma-free runner labels including 'self-hosted'"))
                 elif "self-hosted" not in {x.lower() for x in lbl_items}:
                     issues.append(ConfigIssue("owner_surface.local_audit_runner_labels", "must include 'self-hosted'"))
@@ -918,27 +925,30 @@ def _validate_repositories_and_lanes(config: Mapping[str, Any], issues: list[Con
             except ConfigError as exc:
                 issues.append(ConfigIssue(lp, str(exc)))
 
-    if isinstance(profiles := config.get("profiles"), Mapping):
-        for profile_id, prof in profiles.items():
-            pp = f"profiles.{profile_id}"
-            if transports_valid:
-                try:
-                    configured_transports(config, profile=profile_id)
-                except ConfigError as exc:
-                    issues.append(ConfigIssue(pp, str(exc)))
-            if not isinstance(prof, Mapping):
-                issues.append(ConfigIssue(pp, "must be a mapping"))
-                continue
-            if not isinstance(prof.get("description"), str) or not prof.get("description"):
-                issues.append(ConfigIssue(f"{pp}.description", "must be a non-empty string"))
-            if not isinstance(p_lanes := prof.get("lanes"), list):
-                issues.append(ConfigIssue(f"{pp}.lanes", "must be a list"))
-            elif isinstance(lanes, Mapping):
-                for idx, lid in enumerate(p_lanes):
-                    if not isinstance(lid, str) or not lid:
-                        issues.append(ConfigIssue(f"{pp}.lanes[{idx}]", "must be a non-empty string"))
-                    elif lid not in lanes:
-                        issues.append(ConfigIssue(f"{pp}.lanes", f"unknown lane {lid!r}"))
+    if (profiles := config.get("profiles")) is not None:
+        if not isinstance(profiles, Mapping):
+            issues.append(ConfigIssue("profiles", "must be a mapping"))
+        else:
+            for profile_id, prof in profiles.items():
+                pp = f"profiles.{profile_id}"
+                if transports_valid:
+                    try:
+                        configured_transports(config, profile=profile_id)
+                    except ConfigError as exc:
+                        issues.append(ConfigIssue(pp, str(exc)))
+                if not isinstance(prof, Mapping):
+                    issues.append(ConfigIssue(pp, "must be a mapping"))
+                    continue
+                if not isinstance(prof.get("description"), str) or not prof.get("description"):
+                    issues.append(ConfigIssue(f"{pp}.description", "must be a non-empty string"))
+                if not isinstance(p_lanes := prof.get("lanes"), list):
+                    issues.append(ConfigIssue(f"{pp}.lanes", "must be a list"))
+                elif isinstance(lanes, Mapping):
+                    for idx, lid in enumerate(p_lanes):
+                        if not isinstance(lid, str) or not lid:
+                            issues.append(ConfigIssue(f"{pp}.lanes[{idx}]", "must be a non-empty string"))
+                        elif lid not in lanes:
+                            issues.append(ConfigIssue(f"{pp}.lanes", f"unknown lane {lid!r}"))
 
 
 def validate_config(config: Mapping[str, Any]) -> list[ConfigIssue]:
@@ -1045,12 +1055,21 @@ def _render_config_plan(cfg: Mapping[str, Any], *, target: Path, fmt: str) -> Re
     lanes = normalized.get("lanes") if isinstance(normalized.get("lanes"), Mapping) else {}
     profiles = normalized.get("profiles") if isinstance(normalized.get("profiles"), Mapping) else {}
     labels: list[str] = []
+    secrets: set[str] = set()
+    workflows: list[dict[str, str]] = []
     lane_data: dict[str, Any] = {}
     for lid, lane in lanes.items():
         if not isinstance(lane, Mapping):
             continue
         lbls = lane.get("labels") if isinstance(lane.get("labels"), Mapping) else {}
         labels.extend(str(lbls[k]) for k in ("needs", "done", "blocked") if k in lbls)
+        secrets.update(t for t in (lane.get("token_env") or ()) if isinstance(t, str) and t and t != "GITHUB_TOKEN")
+        for grp in lane.get("token_env_any") or ():
+            if isinstance(grp, list) and (alts := [t for t in grp if isinstance(t, str) and t and t != "GITHUB_TOKEN"]):
+                secrets.add(" or ".join(alts))
+        if isinstance(rh := lane.get("review_hygiene"), Mapping) and isinstance(rt := rh.get("token_env"), str) and rt and rt != "GITHUB_TOKEN":
+            secrets.add(rt)
+        workflows.append({"lane": str(lid), "kind": "cloud_gate" if gate_publisher_from_config(normalized) == "cloud_app" else str(lane.get("driver", "custom"))})
         flags = [f for f, on in (("merge-authority", lane.get("merge_authority")), ("informational", lane.get("informational")), ("opt-in", lane.get("enabled_by_default") is False)) if on]
         lane_data[str(lid)] = {"driver": lane.get("driver", ""), "provider": lane.get("provider", ""), "labels": dict(lbls), "flags": ", ".join(flags) or "standard", **{k: lane[k] for k in ("product", "transport", "capabilities") if k in lane}}
     data = {
@@ -1062,6 +1081,8 @@ def _render_config_plan(cfg: Mapping[str, Any], *, target: Path, fmt: str) -> Re
         "repositories": list(repos),
         "lanes": lane_data,
         "labels": sorted(set(labels)),
+        "required_secrets": sorted(secrets),
+        "workflows": workflows,
         "profiles": {str(pid): {"description": p.get("description", ""), "lanes": p.get("lanes", [])} for pid, p in profiles.items() if isinstance(p, Mapping)},
     }
     lines = [f"Code Mower config plan ({fmt}: {target})", f"Project: {data['project']}", f"Gate publisher: {data['gate_publisher']}", "Lanes:"]
