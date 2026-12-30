@@ -25,7 +25,7 @@ import sys
 import tempfile
 import time
 
-from . import __version__, agent_setup as agent_setup, agent_sync_rules, policy_spec as policy_spec, runners, self_update, upgrade as upgrade, worker
+from . import __version__, agent_sync_rules, policy_spec as policy_spec, runners, self_update, worker
 from .doctor_checks import detect_repo_slug
 from .doctor_checks.models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_WARN, DoctorCheck
 from .fleet_gh_api import (
@@ -65,76 +65,23 @@ from .fleet_health_checks import (
     _validate_cloud_gate_url as _validate_cloud_gate_url,
 )
 from .fleet_legacy_scan import (
-    _ANSIC_ESCAPES as _ANSIC_ESCAPES,
-    _ANSIC_ESC_RE as _ANSIC_ESC_RE,
-    _ARRAY_LHS_RE as _ARRAY_LHS_RE,
-    _DIRECT_AUDIT_MODULES as _DIRECT_AUDIT_MODULES,
-    _DIRECT_AUDIT_SUBCOMMANDS as _DIRECT_AUDIT_SUBCOMMANDS,
-    _HOSTED_BRIDGE_ENV_KEYS as _HOSTED_BRIDGE_ENV_KEYS,
-    _INLINE_STANDALONE_ASSIGN_RE as _INLINE_STANDALONE_ASSIGN_RE,
-    _LEGACY_AUDIT_SCRIPT_NAMES as _LEGACY_AUDIT_SCRIPT_NAMES,
     _LEGACY_MANAGED_WORKFLOW_NAMES as _LEGACY_MANAGED_WORKFLOW_NAMES,
-    _LEGACY_RUNNER_LABELS as _LEGACY_RUNNER_LABELS,
-    _LEGACY_WORKFLOW_ENV_KEYS as _LEGACY_WORKFLOW_ENV_KEYS,
-    _LEGACY_WORKFLOW_ENV_PREFIXES as _LEGACY_WORKFLOW_ENV_PREFIXES,
-    _LEGACY_WORKFLOW_TITLES as _LEGACY_WORKFLOW_TITLES,
-    _PYTHON_BIN_RE as _PYTHON_BIN_RE,
-    _REDIR_OPS as _REDIR_OPS,
-    _SHELL_ASSIGN_RE as _SHELL_ASSIGN_RE,
-    _SHELL_LEAD_KEYWORDS as _SHELL_LEAD_KEYWORDS,
-    _STANDALONE_ASSIGN_RE as _STANDALONE_ASSIGN_RE,
-    _STDIN_OVERRIDE_OPS as _STDIN_OVERRIDE_OPS,
-    _decode_ansic_body as _decode_ansic_body,
-    _env_has_legacy_cm_key as _env_has_legacy_cm_key,
-    _extract_unquoted_heredoc_cmdsubs as _extract_unquoted_heredoc_cmdsubs,
-    _fd_path_num as _fd_path_num,
     _is_cm_uses as _is_cm_uses,
-    _is_direct_audit_cli as _is_direct_audit_cli,
     _is_legacy_cm_workflow_name as _is_legacy_cm_workflow_name,
-    _label_seq_has_cm_runner as _label_seq_has_cm_runner,
-    _mask_gha_exprs as _mask_gha_exprs,
-    _parse_fd_num as _parse_fd_num,
-    _parse_shell_opts as _parse_shell_opts,
-    _parse_shell_opts_detail as _parse_shell_opts_detail,
-    _pipe_propagated_sources as _pipe_propagated_sources,
-    _run_has_legacy_cm_cmd as _run_has_legacy_cm_cmd,
-    _runs_on_has_cm_label as _runs_on_has_cm_label,
-    _scan_segment as _scan_segment,
-    _segment_has_cm_invocation as _segment_has_cm_invocation,
-    _shell_input_fd as _shell_input_fd,
-    _skip_shell_prefixes as _skip_shell_prefixes,
-    _split_shell_segments as _split_shell_segments,
-    _step_is_hosted_bridge as _step_is_hosted_bridge,
-    _strip_redirections_and_fds as _strip_redirections_and_fds,
-    _tok_basename as _tok_basename,
     _workflow_has_cm_invocation as _workflow_has_cm_invocation,
 )
 from .fleet_repo_checks import (
     CLOSED_PR_LOOKUP_PER_PAGE as CLOSED_PR_LOOKUP_PER_PAGE,
     CONSISTENT_REPO_VARS as CONSISTENT_REPO_VARS,
-    CREDENTIAL_SECRET_NAMES as CREDENTIAL_SECRET_NAMES,
-    CREDENTIAL_WORKFLOW_NAMES as CREDENTIAL_WORKFLOW_NAMES,
-    LABELER_WORKFLOW_NAMES as LABELER_WORKFLOW_NAMES,
     MAX_BRANCH_PR_LOOKUPS as MAX_BRANCH_PR_LOOKUPS,
     MAX_COMPARE_CHECKS as MAX_COMPARE_CHECKS,
     MAX_FILE_BYTES as MAX_FILE_BYTES,
     PruneBranchFn as PruneBranchFn,
     RETIRED_REPO_VARS as RETIRED_REPO_VARS,
-    _LABELER_APP_ID_RE as _LABELER_APP_ID_RE,
-    _LABELER_APP_KEY_RE as _LABELER_APP_KEY_RE,
     _POLICY_SCHEMA_ERR_MAP as _POLICY_SCHEMA_ERR_MAP,
     _POLICY_YAML_ERR_MAP as _POLICY_YAML_ERR_MAP,
-    _PYPROJECT_NAME_RE as _PYPROJECT_NAME_RE,
-    _PYPROJECT_VER_RE as _PYPROJECT_VER_RE,
-    _RUNTIME_REF_RE as _RUNTIME_REF_RE,
-    _STANDALONE_OVR_RE as _STANDALONE_OVR_RE,
-    _STANDALONE_REF_RE as _STANDALONE_REF_RE,
-    _STANDALONE_URL_RE as _STANDALONE_URL_RE,
-    _WORKFLOW_USES_RE as _WORKFLOW_USES_RE,
-    _ZERO_WORKFLOW_AUTO_REMOVABLE as _ZERO_WORKFLOW_AUTO_REMOVABLE,
     _check_branch_protection as _check_branch_protection,
     _check_legacy_config_conflict as _check_legacy_config_conflict,
-    _check_repo_credentials as _check_repo_credentials,
     _check_web_metadata as _check_web_metadata,
     _evaluate_fleet_vars as _evaluate_fleet_vars,
     _evaluate_pins as _evaluate_pins,
@@ -145,48 +92,21 @@ from .fleet_repo_checks import (
     _gh_paginated as _gh_paginated,
     _has_legacy_cm_workflows_at_ref as _has_legacy_cm_workflows_at_ref,
     _inspect_repo as _inspect_repo,
-    _is_zero_workflow_auto_removable as _is_zero_workflow_auto_removable,
     _norm_ver as _norm_ver,
     _sanitize_policy_error as _sanitize_policy_error,
     _sanitize_wf_path as _sanitize_wf_path,
     _scan_closed_prs_for_branches as _scan_closed_prs_for_branches,
     _vers_equal as _vers_equal,
-    _workflow_has_app_secrets as _workflow_has_app_secrets,
-    _yaml_job_comments as _yaml_job_comments,
 )
-from . import fleet_thin_upgrade as _fleet_thin_upgrade
 from .fleet_thin_upgrade import (
     DEFAULT_TIMEOUT as DEFAULT_TIMEOUT,
-    FLEET_UPGRADE_SCHEMA as FLEET_UPGRADE_SCHEMA,
-    FLEET_UPGRADE_WORKFLOWS as FLEET_UPGRADE_WORKFLOWS,
     MAX_TIMEOUT as MAX_TIMEOUT,
     MAX_WORKFLOW_FILES as MAX_WORKFLOW_FILES,
-    STANDALONE_PIN_PATH as STANDALONE_PIN_PATH,
     UPSTREAM_REPO as UPSTREAM_REPO,
-    _DIRECT_SECRET_EXPR_RE as _DIRECT_SECRET_EXPR_RE,
-    _IMMUTABLE_RUNTIME_REF_RE as _IMMUTABLE_RUNTIME_REF_RE,
-    _REQ_RUNTIME_REUSABLES as _REQ_RUNTIME_REUSABLES,
     _SHA40_RE as _SHA40_RE,
-    _STANDALONE_OVR_KEYS as _STANDALONE_OVR_KEYS,
-    _THIN_USES_PATH_RE as _THIN_USES_PATH_RE,
-    _UPSTREAM_URLS as _UPSTREAM_URLS,
-    _apply_repo_thin_upgrade as _apply_repo_thin_upgrade,
-    _input_value_compatible as _input_value_compatible,
-    _mapping_unique_value as _mapping_unique_value,
-    _plan_standalone_pin_upgrade as _plan_standalone_pin_upgrade,
-    _plan_thin_workflow_upgrade as _plan_thin_workflow_upgrade,
-    _repo_has_embedded_identity_files as _repo_has_embedded_identity_files,
-    _rewrite_pin_version_comment as _rewrite_pin_version_comment,
     _safe_ref as _safe_ref,
-    _scalar_replace_span as _scalar_replace_span,
-    _valid_immutable_target_ref as _valid_immutable_target_ref,
-    _valid_required_secret_val as _valid_required_secret_val,
     _verify_regular_git_path as _verify_regular_git_path,
-    _verify_upstream_reusables as _verify_upstream_reusables,
-    _workflow_pin_conflict as _workflow_pin_conflict,
     main_fleet as main_fleet,
-    render_fleet_upgrade_text as render_fleet_upgrade_text,
-    run_fleet_upgrade as run_fleet_upgrade,
 )
 from .fleet_web_metadata import (
     RELEASE_FACTS_CANDIDATES as RELEASE_FACTS_CANDIDATES,
@@ -201,7 +121,6 @@ from .fleet_web_metadata import (
 )
 from .self_update import _parse_version
 
-globals().update(_fleet_thin_upgrade._EXPORT_DEFAULTS)
 SCHEMA_VERSION = "code_mower.doctor_fleet.v1"
 MAX_CONFIG_BYTES, MAX_HTTP_BYTES = 128 * 1024, 512 * 1024
 CLAUDE_OAUTH_EXPIRY_ENV = "CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT"
@@ -537,7 +456,9 @@ def render_fleet_text(report: FleetReport) -> str:
         ordered_repos = [r for r in dict.fromkeys((*report.repos, *repo_cells.keys())) if r in repo_cells]
         cols = (
             *(("Access",) if any("Access" in repo_cells[r] for r in ordered_repos) else ()),
-            "Pin", "Protection", "Creds", "PRs", "Orphans",
+            "Pin", "Protection",
+            *(("Creds",) if any("Creds" in repo_cells[r] for r in ordered_repos) else ()),
+            "PRs", "Orphans",
             *(("Web",) if any("Web" in repo_cells[r] for r in ordered_repos) else ()),
         )
         headers = ("Repo", *cols)

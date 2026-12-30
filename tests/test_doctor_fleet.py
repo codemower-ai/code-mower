@@ -165,9 +165,9 @@ class DoctorFleetTests(unittest.TestCase):
 
     def test_clean_fleet_all_pass_and_json_shape(self) -> None:
         env = FakeFleetEnv()
-        thin_wf = f"jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@{SHA_LATEST} # v1.14.0 release pin\n    with:\n      runtime_ref: \"v1.14.0\"\n  other:\n    uses: other/repo/.github/workflows/ci.yml@v1\n    with:\n      runtime_ref: \"main\" # v1.11.0\n  doc:\n    steps:\n      - run: |\n          echo \"CODE_MOWER_STANDALONE_REF=v1.0.0\"\n          echo \"CODE_MOWER_STANDALONE_REPO_URL=https://evil.example/repo.git\"\n"
-        env.add_repo("owner/repo-a", owner_type="Organization", files={".github/workflows/code-mower.yml": thin_wf, ".github/workflows/other.yml": "  runtime_ref: \"main\"\n", ".github/workflows/builder-lineage-producer.yml": "jobs:\n  attribute:\n    steps:\n      - name: Install released Code Mower\n        run: python -m pip install 'code-mower==1.4.1'\n      - run: installed_record(os.environ)\n"}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "alice, bob", "CODE_MOWER_OWNER_LOGIN": "alice"})
-        env.add_repo("owner/web-repo", owner_type="Organization", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.14.0\n", "package.json": json.dumps({"codemower": {"publicClient": {"version": "1.14.0"}}}), "src/data/release-facts.json": json.dumps({"latestVersion": "1.14.0"})}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "bob,alice", "CODE_MOWER_OWNER_LOGIN": "ALICE"})
+        valid_policy = "version: 2\npreset: team\nlanes: [codex, claude]\ngate_publisher: cloud_app\n"
+        env.add_repo("owner/repo-a", owner_type="Organization", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "jobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pytest\n"}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "alice, bob", "CODE_MOWER_OWNER_LOGIN": "alice"})
+        env.add_repo("owner/web-repo", owner_type="Organization", files={".code-mower/policy.yml": valid_policy, "package.json": json.dumps({"codemower": {"publicClient": {"version": "1.14.0"}}}), "src/data/release-facts.json": json.dumps({"latestVersion": "1.14.0"})}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "bob,alice", "CODE_MOWER_OWNER_LOGIN": "ALICE"})
         env.org_installations["owner"] = [{"id": 1, "app_id": 99001, "app_slug": "code-mower-gate", "repository_selection": "all", "permissions": {"issues": "write", "statuses": "write", "pull_requests": "write", "checks": "read", "metadata": "read"}}]
         rep = doctor_fleet.run_fleet_doctor(fleet_repos=["owner/repo-a,OWNER/REPO-A,owner/web-repo"], runners_host="runner.example.internal", cloud_gate_url="https://gate.example.com", gh_api=env.gh_api, prune_branch_fn=env.prune_branch, pypi_fetcher=lambda _t: "1.14.0", rules_check_fn=_OK_RULES, runner_status_fn=lambda h, _v, _t: {"ok": True, "healthy": False, "host": h, "venv_version": "1.14.0", "runner_count": 2, "issues": ["runner venv version (1.14.0) differs from CLI version (1.13.0)"]}, http_probe=lambda _u, _t: (200, json.dumps({"schema": "code_mower.githubAppHealth.v1", "status": "ok"}), None), env={})
         self.assertEqual((rep.status, rep.failures, rep.warnings, rep.repos), (STATUS_PASS, 0, 0, ("owner/repo-a", "owner/web-repo")))
@@ -178,28 +178,30 @@ class DoctorFleetTests(unittest.TestCase):
 
     def test_pin_pip_malformed_pkg_missing_sha_and_truncated_vars(self) -> None:
         env = FakeFleetEnv()
-        env.add_repo("owner/repo-a", files={".github/workflows/custom-caller.yml": f"jobs:\n  yes:\n    uses: CodeMower-AI/Code-Mower/.github/workflows/code-mower-gate-reusable.yml@{SHA_LATEST} # v1.14.0\n    with:\n      runtime_ref: {SHA_LATEST} # v1.13.0\n  other:\n    uses: other/repo/.github/workflows/ci.yml@v1\n    with:\n      runtime_ref: v1.14.0 # v1.11.0\n", "package.json": json.dumps({"codemower": {"publicClient": {"version": "token:s3cr3t_web"}}})}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "alice", "CODE_MOWER_OWNER_LOGIN": "alice", "CODE_MOWER_CANDIDATE_RUN_ID": "999"})
-        env.add_repo("owner/repo-b", files={".github/workflows/bad.yml": ": [unclosed\n", ".github/workflows/missing-rr.yml": f"jobs:\n  g:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@{SHA_LATEST}\n", "tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_COMMAND=\"/usr/local/bin/my code-mower\"\nCODE_MOWER_STANDALONE_REPO_URL=https://user:s3cr3t@other.example/fork.git\nCODE_MOWER_STANDALONE_REF=1234_s3cr3t_pin\n", "package.json": json.dumps({"codemower": {}})})
+        valid_policy = "version: 2\npreset: team\nlanes: [codex, claude]\ngate_publisher: cloud_app\n"
+        env.add_repo("owner/repo-a", files={".code-mower/policy.yml": valid_policy, ".github/workflows/custom-caller.yml": f"jobs:\n  yes:\n    uses: CodeMower-AI/Code-Mower/.github/workflows/code-mower-gate-reusable.yml@{SHA_LATEST}\n", "package.json": json.dumps({"codemower": {"publicClient": {"version": "token:s3cr3t_web"}}})}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "alice", "CODE_MOWER_OWNER_LOGIN": "alice", "CODE_MOWER_CANDIDATE_RUN_ID": "999"})
+        env.add_repo("owner/repo-b", files={".code-mower/policy.yml": valid_policy, ".github/workflows/bad.yml": ": [unclosed\n", "package.json": json.dumps({"codemower": {}})})
         env.vars_truncated.add("owner/repo-b")
         rep_err = doctor_fleet.run_fleet_doctor(fleet_repos=["owner/repo-a", "owner/repo-b"], gh_api=env.gh_api, prune_branch_fn=env.prune_branch, pypi_fetcher=lambda _t: "1.14.0", rules_check_fn=lambda: ({"drifted_count": 0, "results": [{"tool": "claude", "kind": "local", "status": "skipped"}, {"tool": "devin", "kind": "hosted", "status": "unchanged"}]}, 0), env={})
         cm = _cmap(rep_err)
-        self.assertEqual((cm["fleet.repo.owner/repo-a.version_pin"].status, cm["fleet.repo.owner/repo-a.web_metadata"].status, cm["fleet.repo.owner/repo-b.version_pin"].status, cm["fleet.repo.owner/repo-b.web_metadata"].status, cm["fleet.vars.fetch"].status, cm["fleet.vars.retired"].status, cm["fleet.agent_rules"].status), (STATUS_FAIL, STATUS_FAIL, STATUS_FAIL, STATUS_FAIL, STATUS_FAIL, STATUS_FAIL, STATUS_WARN))
-        self.assertTrue("# v1.13.0" in cm["fleet.repo.owner/repo-a.version_pin"].message and "s3cr3t" not in json.dumps(rep_err.as_dict()) and "missing required runtime_ref" in cm["fleet.repo.owner/repo-b.version_pin"].message and "unpinned standalone command/path override" in cm["fleet.repo.owner/repo-b.version_pin"].message)
+        self.assertEqual((cm["fleet.repo.owner/repo-a.version_pin"].status, cm["fleet.repo.owner/repo-a.web_metadata"].status, cm["fleet.repo.owner/repo-b.version_pin"].status, cm["fleet.repo.owner/repo-b.web_metadata"].status, cm["fleet.vars.fetch"].status, cm["fleet.vars.retired"].status, cm["fleet.agent_rules"].status), (STATUS_WARN, STATUS_FAIL, STATUS_FAIL, STATUS_FAIL, STATUS_FAIL, STATUS_FAIL, STATUS_WARN))
+        self.assertTrue("custom-caller.yml" in cm["fleet.repo.owner/repo-a.version_pin"].message and "s3cr3t" not in json.dumps(rep_err.as_dict()) and "YAML parse error" in cm["fleet.repo.owner/repo-b.version_pin"].message)
         env_nosha = FakeFleetEnv(latest_sha=None)
-        env_nosha.add_repo("owner/repo-c", files={".github/workflows/code-mower.yml": f"  uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@{SHA_OLD} # v1.14.0\n", "package.json": f'{{"x": {"9" * 4500}}}'})
+        env_nosha.add_repo("owner/repo-c", files={".code-mower/policy.yml": valid_policy, "package.json": f'{{"x": {"9" * 4500}}}'})
         cm_ns = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["owner/repo-c"], gh_api=env_nosha.gh_api, pypi_fetcher=lambda _t: "1.14.0", rules_check_fn=_OK_RULES, env={}))
-        self.assertEqual((cm_ns["fleet.release_target"].status, cm_ns["fleet.repo.owner/repo-c.version_pin"].status, cm_ns["fleet.repo.owner/repo-c.web_metadata"].status), (STATUS_WARN, STATUS_WARN, STATUS_FAIL))
+        self.assertEqual((cm_ns["fleet.release_target"].status, cm_ns["fleet.repo.owner/repo-c.version_pin"].status, cm_ns["fleet.repo.owner/repo-c.web_metadata"].status), (STATUS_WARN, STATUS_PASS, STATUS_FAIL))
 
     def test_orphan_branch_ancestor_only_prune_squash_report_and_fork_refusal(self) -> None:
         env = FakeFleetEnv()
+        pol = {".code-mower/policy.yml": "version: 2\npreset: team\nlanes: [codex, claude]\ngate_publisher: cloud_app\n"}
         env.add_repo(
-            "owner/repo-a", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.14.0\n"}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "alice", "CODE_MOWER_OWNER_LOGIN": "alice"},
+            "owner/repo-a", files=pol, variables={"CODE_MOWER_DECISION_AUTHORITIES": "alice", "CODE_MOWER_OWNER_LOGIN": "alice"},
             branches=[{"name": "main", "protected": True, "commit": {"sha": "1" * 40}}, {"name": "staging", "protected": False, "commit": {"sha": "2" * 40}}, {"name": "feat/squash", "protected": False, "commit": {"sha": "3" * 40}}, {"name": "feat/merged-anc", "protected": False, "commit": {"sha": "4" * 40}}, {"name": "feat/live-pr", "protected": False, "commit": {"sha": "7" * 40}}],
             closed_prs=[{"number": 10, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": SHA_MERGE, "base": {"ref": "main"}, "head": {"ref": "feat/squash", "sha": "3" * 40, "repo": {"full_name": "owner/repo-a"}}}, {"number": 11, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "4" * 40, "base": {"ref": "main"}, "head": {"ref": "feat/merged-anc", "sha": "4" * 40, "repo": {"full_name": "owner/repo-a"}}}, {"number": 12, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "7" * 40, "base": {"ref": "main"}, "head": {"ref": "feat/live-pr", "sha": "7" * 40, "repo": {"full_name": "owner/repo-a"}}}],
             compares={f"main...{'2' * 40}": {"status": "behind", "ahead_by": 0}, f"main...{SHA_MERGE}": {"status": "behind", "ahead_by": 0}, f"main...{'4' * 40}": {"status": "identical", "ahead_by": 0}, f"{'1' * 40}...{'4' * 40}": {"status": "identical", "ahead_by": 0}, f"main...{'7' * 40}": {"status": "behind", "ahead_by": 0}, f"{'1' * 40}...{'7' * 40}": {"status": "behind", "ahead_by": 0}},
         )
-        env.add_repo("owner/fork-a", parent="upstream/repo-a", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.14.0\n"}, branches=[{"name": "main", "protected": True, "commit": {"sha": "1" * 40}}, {"name": "feat/fork-br", "protected": False, "commit": {"sha": "8" * 40}}], closed_prs=[{"number": 1, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "8" * 40, "base": {"ref": "main"}, "head": {"ref": "feat/fork-br", "sha": "8" * 40, "repo": {"full_name": "owner/fork-a"}}}], compares={f"main...{'8' * 40}": {"status": "behind", "ahead_by": 0}})
-        env.add_repo("owner/parent-a", forks_count=2, files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.14.0\n"}, branches=[{"name": "main", "protected": True, "commit": {"sha": "1" * 40}}, {"name": "feat/parent-br", "protected": False, "commit": {"sha": "9" * 40}}], closed_prs=[{"number": 2, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "9" * 40, "base": {"ref": "main"}, "head": {"ref": "feat/parent-br", "sha": "9" * 40, "repo": {"full_name": "owner/parent-a"}}}], compares={f"main...{'9' * 40}": {"status": "behind", "ahead_by": 0}})
+        env.add_repo("owner/fork-a", parent="upstream/repo-a", files=pol, branches=[{"name": "main", "protected": True, "commit": {"sha": "1" * 40}}, {"name": "feat/fork-br", "protected": False, "commit": {"sha": "8" * 40}}], closed_prs=[{"number": 1, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "8" * 40, "base": {"ref": "main"}, "head": {"ref": "feat/fork-br", "sha": "8" * 40, "repo": {"full_name": "owner/fork-a"}}}], compares={f"main...{'8' * 40}": {"status": "behind", "ahead_by": 0}})
+        env.add_repo("owner/parent-a", forks_count=2, files=pol, branches=[{"name": "main", "protected": True, "commit": {"sha": "1" * 40}}, {"name": "feat/parent-br", "protected": False, "commit": {"sha": "9" * 40}}], closed_prs=[{"number": 2, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "9" * 40, "base": {"ref": "main"}, "head": {"ref": "feat/parent-br", "sha": "9" * 40, "repo": {"full_name": "owner/parent-a"}}}], compares={f"main...{'9' * 40}": {"status": "behind", "ahead_by": 0}})
         env.live_open_prs[("owner/repo-a", "state=open&head=owner%3Afeat%2Flive-pr&per_page=1")] = [{"number": 99}]
         cm = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["owner/repo-a", "owner/fork-a", "owner/parent-a"], prune_merged_branches=True, gh_api=env.gh_api, prune_branch_fn=env.prune_branch, pypi_fetcher=lambda _t: "1.14.0", rules_check_fn=_OK_RULES, env={}))
         self.assertEqual((env.pruned, cm["fleet.repo.owner/repo-a.orphan_branches"].detail["squash_merged"], set(cm["fleet.repo.owner/repo-a.orphan_branches"].detail["prune_errors"]), set(cm["fleet.repo.owner/fork-a.orphan_branches"].detail["prune_errors"]), set(cm["fleet.repo.owner/parent-a.orphan_branches"].detail["prune_errors"])), ([("owner/repo-a", "feat/merged-anc", "4" * 40, "github.com")], ["feat/squash"], {"feat/live-pr"}, {"feat/fork-br"}, {"feat/parent-br"}))
@@ -260,7 +262,7 @@ class DoctorFleetTests(unittest.TestCase):
 
     def test_fleet_timeout_cli_and_upgrade(self) -> None:
         env = FakeFleetEnv()
-        env.add_repo("owner/repo")
+        env.add_repo("owner/repo", files={".code-mower/policy.yml": "version: 2\npreset: team\nlanes: [codex, claude]\ngate_publisher: cloud_app\n"})
         with (
             patch.dict(os.environ, {}, clear=True),
             patch.object(doctor_fleet, "_load_fleet_config", return_value=({}, None)),
@@ -268,16 +270,11 @@ class DoctorFleetTests(unittest.TestCase):
             patch.object(doctor_fleet, "_default_gh_api", wraps=env.gh_api) as api,
             redirect_stdout(io.StringIO()),
         ):
-            doctor_fleet.run_fleet_upgrade(fleet_repos=["owner/repo"])
-            self.assertEqual({call.kwargs["timeout"] for call in api.call_args_list}, {15.0})
             for flags, expected in (([], 15.0), (["--timeout", "7.5"], 7.5), (["--http-timeout", "60"], 60.0)):
                 with self.subTest(flags=flags):
                     args = [*flags, "--fleet-repos", "owner/repo"]
                     api.reset_mock()
                     self.assertEqual(doctor_fleet.main([*args, "--target-version", "1.14.0"]), 0)
-                    self.assertEqual({call.kwargs["timeout"] for call in api.call_args_list}, {expected})
-                    api.reset_mock()
-                    self.assertEqual(doctor_fleet.main_fleet(["upgrade", *args]), 0)
                     self.assertEqual({call.kwargs["timeout"] for call in api.call_args_list}, {expected})
 
     def test_fleet_timeout_bounds(self) -> None:
@@ -301,13 +298,14 @@ class DoctorFleetTests(unittest.TestCase):
         )
         js_drifted = '// Generated\nexport const CODE_MOWER_CLIENT_VERSION = "1.14.0";\nexport const CODE_MOWER_CLIENT_PACKAGE_SPEC = "code-mower==1.14.0";\n'
         js_malformed_spec, js_unparsed = 'export const CODE_MOWER_CLIENT_VERSION = "1.15.0";\nexport const CODE_MOWER_CLIENT_PACKAGE_SPEC = "code-mower[a,,b]==1.15.0";\n', 'export const CODE_MOWER_CLIENT_VERSION = "1.15.0";\nexport const CODE_MOWER_CLIENT_RELEASE_TAG = `v1.14.0`;\n'
+        valid_policy = "version: 2\npreset: team\nlanes: [codex, claude]\ngate_publisher: cloud_app\n"
         for slug, js_txt in (("owner/web-js-ok", js_aligned), ("owner/web-js-drift", js_drifted), ("owner/web-js-badspec", js_malformed_spec), ("owner/web-js-unparsed", js_unparsed), ("owner/web-js-empty", 'export const OTHER = "1.0.0";\n')):
-            env.add_repo(slug, files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.15.0\n", "package.json": json.dumps({"codemower": {"publicClient": {"version": "1.15.0"}}}), "src/lib/release-facts.generated.js": js_txt}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "alice", "CODE_MOWER_OWNER_LOGIN": "alice"})
+            env.add_repo(slug, files={".code-mower/policy.yml": valid_policy, "package.json": json.dumps({"codemower": {"publicClient": {"version": "1.15.0"}}}), "src/lib/release-facts.generated.js": js_txt}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "alice", "CODE_MOWER_OWNER_LOGIN": "alice"})
         page2_prs = [{"number": i, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "d" * 40, "base": {"ref": "main"}, "head": {"ref": f"old-{i}", "sha": "e" * 40, "repo": {"full_name": "owner/page2-repo"}}} for i in range(600)] + [{"number": 700, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "5" * 40, "base": {"ref": "main"}, "head": {"ref": "feat/page2-orphan", "sha": "5" * 40, "repo": {"full_name": "owner/page2-repo"}}}] + [{"number": 800 + i, "merged_at": None, "base": {"ref": "main"}, "head": {"ref": f"filler-{i}", "sha": "f" * 40, "repo": {"full_name": "owner/page2-repo"}}} for i in range(150)]
-        env.add_repo("owner/page2-repo", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.15.0\n"}, branches=[{"name": "main", "protected": True, "commit": {"sha": "1" * 40}}, {"name": "feat/page2-orphan", "protected": False, "commit": {"sha": "5" * 40}}], closed_prs=page2_prs, compares={f"main...{'5' * 40}": {"status": "behind", "ahead_by": 0}}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "alice", "CODE_MOWER_OWNER_LOGIN": "alice"})
+        env.add_repo("owner/page2-repo", files={".code-mower/policy.yml": valid_policy}, branches=[{"name": "main", "protected": True, "commit": {"sha": "1" * 40}}, {"name": "feat/page2-orphan", "protected": False, "commit": {"sha": "5" * 40}}], closed_prs=page2_prs, compares={f"main...{'5' * 40}": {"status": "behind", "ahead_by": 0}}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "alice", "CODE_MOWER_OWNER_LOGIN": "alice"})
         capped_branches = [{"name": "main", "protected": True, "commit": {"sha": "1" * 40}}, {"name": "feat/00-prunable", "protected": False, "commit": {"sha": "7" * 40}}] + [{"name": f"feat/{i + 1:02d}-extra", "protected": False, "commit": {"sha": "6" * 40}} for i in range(doctor_fleet.MAX_BRANCH_PR_LOOKUPS + 1)]
         capped_prs = [{"number": 1, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "7" * 40, "base": {"ref": "main"}, "head": {"ref": "feat/00-prunable", "sha": "7" * 40, "repo": {"full_name": "owner/capped-repo"}}}]
-        env.add_repo("owner/capped-repo", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.15.0\n"}, branches=capped_branches, closed_prs=capped_prs, compares={f"main...{'7' * 40}": {"status": "behind", "ahead_by": 0}}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "alice", "CODE_MOWER_OWNER_LOGIN": "alice"})
+        env.add_repo("owner/capped-repo", files={".code-mower/policy.yml": valid_policy}, branches=capped_branches, closed_prs=capped_prs, compares={f"main...{'7' * 40}": {"status": "behind", "ahead_by": 0}}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "alice", "CODE_MOWER_OWNER_LOGIN": "alice"})
         cm = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["owner/web-js-ok", "owner/web-js-drift", "owner/web-js-badspec", "owner/web-js-unparsed", "owner/web-js-empty", "owner/page2-repo", "owner/capped-repo"], gh_api=env.gh_api, prune_branch_fn=env.prune_branch, pypi_fetcher=lambda _t: "1.15.0", rules_check_fn=_OK_RULES, env={}))
         web_ok, web_drift, web_badspec, web_unparsed, web_empty = (cm[f"fleet.repo.owner/web-js-{k}.web_metadata"] for k in ("ok", "drift", "badspec", "unparsed", "empty"))
         self.assertEqual((web_ok.status, web_ok.detail["release_facts_found"], web_ok.detail["release_facts_path"], web_drift.status, web_badspec.status, web_unparsed.status, web_empty.status), (STATUS_PASS, True, "src/lib/release-facts.generated.js", STATUS_FAIL, STATUS_FAIL, STATUS_FAIL, STATUS_FAIL))
@@ -322,7 +320,7 @@ class DoctorFleetTests(unittest.TestCase):
 
     def test_per_branch_closed_pr_lookup_cases(self) -> None:
         env = FakeFleetEnv(latest_ver="1.15.0")
-        pin = {"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.15.0\n"}
+        pin = {".code-mower/policy.yml": "version: 2\npreset: team\nlanes: [codex, claude]\ngate_publisher: cloud_app\n"}
         base_vars = {"CODE_MOWER_DECISION_AUTHORITIES": "alice", "CODE_MOWER_OWNER_LOGIN": "alice"}
         noise_prs = [{"number": i, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "d" * 40, "base": {"ref": "main"}, "head": {"ref": f"hist-{i}", "sha": "e" * 40, "repo": {"full_name": "owner/busy"}}} for i in range(600)]
 
@@ -398,7 +396,7 @@ class DoctorFleetTests(unittest.TestCase):
 
     def test_fleet_branch_protection_visibility(self) -> None:
         env = FakeFleetEnv()
-        pin = {"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.14.0\n"}
+        pin = {".code-mower/policy.yml": "version: 2\npreset: team\nlanes: [codex, claude]\ngate_publisher: cloud_app\n"}
         env.add_repo("owner/unprotected", files=pin, protection=(404, "HTTP 404"))
         env.add_repo("owner/force-push", files=pin, protection={"allow_force_pushes": {"enabled": True}, "allow_deletions": {"enabled": False}})
         env.add_repo("owner/deadlock", files=pin, protection={"allow_force_pushes": {"enabled": True}, "required_status_checks": {"strict": False, "checks": [{"context": "code-mower/gate", "app_id": 15368}]}}, rules=(403, "HTTP 403"))
@@ -410,94 +408,9 @@ class DoctorFleetTests(unittest.TestCase):
         self.assertEqual((cm["fleet.repo.owner/unprotected.branch_protection"].status, cm["fleet.repo.owner/unprotected.branch_protection"].detail["protected"], cm["fleet.repo.owner/force-push.branch_protection"].status, cm["fleet.repo.owner/force-push.branch_protection"].detail["allow_force_pushes"], cm["fleet.repo.owner/deadlock.branch_protection"].status, cm["fleet.repo.owner/deadlock.branch_protection"].detail["gate_app_id_15368_deadlock"], cm["fleet.repo.owner/unreadable.branch_protection"].status, cm["fleet.repo.owner/healthy.branch_protection"].status, cm["fleet.repo.owner/ruleset-ok.branch_protection"].status, cm["fleet.repo.owner/both-deadlock.branch_protection"].status, cm["fleet.repo.owner/both-deadlock.branch_protection"].detail["gate_app_id_15368_deadlock"]), (STATUS_FAIL, False, STATUS_FAIL, True, STATUS_FAIL, True, STATUS_WARN, STATUS_PASS, STATUS_PASS, STATUS_FAIL, True))
         self.assertTrue("--fix-branch-protection --dry-run" in str(cm["fleet.repo.owner/unprotected.branch_protection"].remediation) and "Manually disable `allow_force_pushes`" in str(cm["fleet.repo.owner/force-push.branch_protection"].remediation) and "--fix-branch-protection" in str(cm["fleet.repo.owner/deadlock.branch_protection"].remediation))
 
-    def test_fleet_credential_readiness_matrix(self) -> None:
-        env = FakeFleetEnv()
-        wf = {".github/workflows/code-mower.yml": f"jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@{SHA_LATEST}\n    with:\n      runtime_ref: \"v1.14.0\"\n"}
-        wf_legacy_lbl = {**wf, ".github/workflows/code-mower-agent-pr-labeler.yaml": "jobs:\n  label:\n    steps:\n      - env:\n          GH_TOKEN: ${{ secrets.DISPATCH_TOKEN }} # ${{ secrets.CODE_MOWER_APP_ID }} ${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}\n"}
-        env.add_repo("owner/app-only", files=wf, secrets=[f"EXTRA_{i}" for i in range(105)] + ["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"])
-        env.add_repo("owner/org-app", files=wf, secrets=[], org_secrets=["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"])
-        env.add_repo("owner/pat-only", files=wf, secrets=["DISPATCH_TOKEN", "UNRELATED_SECRET"])
-        env.add_repo("owner/both", files=wf, secrets=["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY", "DISPATCH_TOKEN"])
-        env.add_repo("owner/partial-id", files=wf, secrets=["CODE_MOWER_APP_ID"])
-        env.add_repo("owner/partial-key-pat", files=wf, secrets=["CODE_MOWER_APP_PRIVATE_KEY", "DISPATCH_TOKEN"])
-        env.add_repo("owner/neither", files=wf, secrets=["OTHER_SECRET"])
-        env.add_repo("owner/forbidden", files=wf, secrets=(403, "HTTP 403"))
-        env.add_repo("owner/org-forbidden", files=wf, secrets=[], org_secrets=(403, "HTTP 403"))
-        env.add_repo("owner/truncated", files=wf, secrets=[f"S{i}" for i in range(doctor_fleet.MAX_API_PAGES * 100)])
-        env.add_repo("owner/no-cm-wf", files={".github/workflows/code-mower-ci.yml": "jobs:\n  t:\n    runs-on: ubuntu-latest\n"}, secrets=[])
-        env.add_repo("owner/custom-wf", files={".github/workflows/custom-gate.yml": wf[".github/workflows/code-mower.yml"]}, secrets=[])
-        env.add_repo("owner/legacy-lbl-app", files=wf_legacy_lbl, secrets=["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"])
-        rep = doctor_fleet.run_fleet_doctor(fleet_repos=["owner/app-only", "owner/org-app", "owner/pat-only", "owner/both", "owner/partial-id", "owner/partial-key-pat", "owner/neither", "owner/forbidden", "owner/org-forbidden", "owner/truncated", "owner/no-cm-wf", "owner/custom-wf", "owner/legacy-lbl-app"], gh_api=env.gh_api, pypi_fetcher=lambda _t: "1.14.0", rules_check_fn=_OK_RULES, env={})
-        cm = _cmap(rep)
-        expected = {"owner/app-only": (STATUS_PASS, "github_app"), "owner/org-app": (STATUS_PASS, "github_app"), "owner/pat-only": (STATUS_PASS, "dispatch_token_pat"), "owner/both": (STATUS_PASS, "both"), "owner/partial-id": (STATUS_FAIL, "partial_github_app"), "owner/partial-key-pat": (STATUS_FAIL, "partial_github_app"), "owner/neither": (STATUS_FAIL, "none"), "owner/forbidden": (STATUS_WARN, "unreadable"), "owner/org-forbidden": (STATUS_WARN, "unreadable"), "owner/truncated": (STATUS_WARN, "truncated"), "owner/no-cm-wf": (STATUS_SKIP, "not_applicable"), "owner/custom-wf": (STATUS_FAIL, "none"), "owner/legacy-lbl-app": (STATUS_FAIL, "incompatible_legacy_labeler")}
-        for slug, (st, mode) in expected.items():
-            self.assertEqual((cm[f"fleet.credentials.{slug}"].status, cm[f"fleet.credentials.{slug}"].detail["mode"]), (st, mode), slug)
-        raw_json = json.dumps(rep.as_dict())
-        self.assertTrue("UNRELATED_SECRET" not in raw_json and "OTHER_SECRET" not in raw_json)
-
-    def test_personal_repo_organization_secrets_unavailable(self) -> None:
-        app = ["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"]
-        for secrets, legacy, status, mode in (
-            ([], False, STATUS_FAIL, "none"),
-            (app[:1], False, STATUS_FAIL, "partial_github_app"),
-            (["DISPATCH_TOKEN"], False, STATUS_PASS, "dispatch_token_pat"),
-            (app, False, STATUS_PASS, "github_app"),
-            (app, True, STATUS_FAIL, "incompatible_legacy_labeler"),
-        ):
-            with self.subTest(mode=mode):
-                env = FakeFleetEnv()
-                env.add_repo("owner/repo", secrets=secrets, org_secrets=(422, "HTTP 422"))
-                check = doctor_fleet._check_repo_credentials(env.gh_api, "owner/repo", timeout=15.0, legacy_pat_labeler=legacy)
-                self.assertEqual((check.status, check.detail["mode"]), (status, mode))
-
-    def test_only_org_secrets_allow_missing_first_page(self) -> None:
-        for status, error in ((422, "Unprocessable Entity"), (None, "HTTP 422"), (None, "HTTP 404")):
-            with self.subTest(error=error):
-                failure = (None, status, error)
-                api = Mock(side_effect=[failure, ({"secrets": []}, 200, None), failure])
-                repo = doctor_fleet._check_repo_credentials(api, "owner/repo", timeout=15.0)
-                org = doctor_fleet._check_repo_credentials(api, "owner/repo", timeout=15.0)
-                self.assertEqual((repo.status, repo.detail["mode"]), (STATUS_WARN, "unreadable"))
-                self.assertEqual((org.status, org.detail["mode"]), (STATUS_FAIL, "none"))
-
-    def test_org_secret_errors_are_unreadable(self) -> None:
-        for status, error in (
-            (403, "HTTP 403"), (500, "HTTP 500"), (None, "TimeoutExpired"),
-            (None, "HTTP 4220"), (None, "HTTP 4040"),
-        ):
-            with self.subTest(error=error):
-                api = Mock(side_effect=[({"secrets": []}, 200, None), (None, status, error)])
-                check = doctor_fleet._check_repo_credentials(api, "owner/repo", timeout=15.0)
-                self.assertEqual((check.status, check.detail["mode"]), (STATUS_WARN, "unreadable"))
-
-    def test_org_secret_403_preserves_repo_credential_readiness(self) -> None:
-        app = ["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"]
-        for secrets, legacy, status, mode in (
-            (app, False, STATUS_PASS, "github_app"),
-            (["DISPATCH_TOKEN"], False, STATUS_PASS, "dispatch_token_pat"),
-            (app, True, STATUS_WARN, "unreadable"),
-            (["CODE_MOWER_APP_ID", "DISPATCH_TOKEN"], False, STATUS_WARN, "unreadable"),
-        ):
-            with self.subTest(secrets=secrets, legacy=legacy):
-                env = FakeFleetEnv()
-                env.add_repo("owner/repo", secrets=secrets, org_secrets=(403, "HTTP 403"))
-                check = doctor_fleet._check_repo_credentials(env.gh_api, "owner/repo", timeout=15.0, legacy_pat_labeler=legacy)
-                self.assertEqual((check.status, check.detail["mode"]), (status, mode))
-
-    def test_org_secret_errors_after_first_page_are_unreadable(self) -> None:
-        for status in (404, 422, 500):
-            with self.subTest(status=status):
-                api = Mock(side_effect=[
-                    ({"secrets": []}, 200, None),
-                    ({"secrets": [{}] * 100}, 200, None),
-                    (None, status, f"HTTP {status}"),
-                ])
-                check = doctor_fleet._check_repo_credentials(api, "owner/repo", timeout=15.0)
-                self.assertEqual((check.status, check.detail["mode"]), (STATUS_WARN, "unreadable"))
-
     def test_fix_orphans_alias_and_fleet_init_config_zero_flag_dx(self) -> None:
         env = FakeFleetEnv()
-        env.add_repo("owner/repo-a", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.14.0\n"}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "alice", "CODE_MOWER_OWNER_LOGIN": "alice"}, branches=[{"name": "main", "protected": True, "commit": {"sha": "1" * 40}}, {"name": "feat/old", "protected": False, "commit": {"sha": "4" * 40}}], closed_prs=[{"number": 11, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "4" * 40, "base": {"ref": "main"}, "head": {"ref": "feat/old", "sha": "4" * 40, "repo": {"full_name": "owner/repo-a"}}}], compares={f"main...{'4' * 40}": {"status": "identical", "ahead_by": 0}})
+        env.add_repo("owner/repo-a", files={".code-mower/policy.yml": "version: 2\npreset: team\nlanes: [codex, claude]\ngate_publisher: cloud_app\n"}, variables={"CODE_MOWER_DECISION_AUTHORITIES": "alice", "CODE_MOWER_OWNER_LOGIN": "alice"}, branches=[{"name": "main", "protected": True, "commit": {"sha": "1" * 40}}, {"name": "feat/old", "protected": False, "commit": {"sha": "4" * 40}}], closed_prs=[{"number": 11, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "4" * 40, "base": {"ref": "main"}, "head": {"ref": "feat/old", "sha": "4" * 40, "repo": {"full_name": "owner/repo-a"}}}], compares={f"main...{'4' * 40}": {"status": "identical", "ahead_by": 0}})
         fake_rep = doctor_fleet.FleetReport("1.14.0", SHA_LATEST, ("owner/repo-a",), (), 5)
         with patch.object(doctor_fleet, "run_fleet_doctor", return_value=fake_rep) as mock_run, redirect_stdout(io.StringIO()):
             self.assertEqual(doctor.main(["--fleet", "--fix-orphans", "--json"]), 0)
@@ -526,79 +439,6 @@ class DoctorFleetTests(unittest.TestCase):
                 self.assertEqual(cli.main(["fleet", "init-config", "--repos", "owner/repo-a", "--fleet-config", str(home / "cli-fleet.json"), "--json"]), 0)
             self.assertEqual(json.loads(buf.getvalue())["status"], STATUS_PASS)
 
-    def test_fleet_upgrade_dry_run_apply_and_fail_closed(self) -> None:
-        env = FakeFleetEnv(latest_ver="1.16.0")
-        wf_old = "name: Code Mower\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.15.0 # v1.15.0 release pin\n    with:\n      runtime_ref: \"v1.15.0\"\n      lane_profile: \"recommended\"\n"
-        wf_props_old = "name: PR Ops\njobs:\n  pr-ops:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-pr-ops-reusable.yml@v1.15.0\n    with:\n      runtime_ref: \"v1.15.0\"\n"
-        wf_cur = "name: Code Mower\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.17.0\n    with:\n      runtime_ref: \"v1.17.0\"\n"
-        wf_multi = "jobs:\n  a:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.15.0\n  b:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-pr-ops-reusable.yml@v1.15.0\n"
-        env.add_repo("owner/needs-up", files={".github/workflows/code-mower.yml": wf_old, ".github/workflows/code-mower-pr-ops.yml": wf_props_old})
-        env.add_repo("owner/up-to-date", files={".github/workflows/code-mower.yml": wf_cur})
-        env.add_repo("owner/non-thin", files={".github/workflows/ci.yml": "jobs:\n  t:\n    runs-on: ubuntu-latest\n"})
-        env.add_repo("owner/multi-bad", files={".github/workflows/code-mower.yml": wf_multi})
-        env.add_repo("owner/missing-rr", files={".github/workflows/code-mower.yml": "jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.15.0\n"})
-        env.add_repo("owner/bad-yaml", files={".github/workflows/code-mower.yml": ": [unclosed\n"})
-        env.add_repo("owner/sha-pin", files={".github/workflows/code-mower.yml": f"jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@{SHA_OLD}\n    with:\n      runtime_ref: \"{SHA_OLD}\"\n"})
-        env.add_repo("owner/yaml-alias", files={".github/workflows/code-mower.yml": "x-ref: &r \"v1.15.0\"\njobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.15.0\n    with:\n      runtime_ref: *r\n"})
-        for bad_ref in ("main", "1.17.0", "v1.17.0rc1", "A" * 40):
-            with self.assertRaises(ValueError):
-                doctor_fleet.run_fleet_upgrade(target_ref=bad_ref, fleet_repos=["owner/needs-up"], gh_api=env.gh_api, env={})
-        with self.assertRaisesRegex(ValueError, "--builder"):
-            doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/needs-up"], apply=True, gh_api=env.gh_api, env={})
-        with tempfile.TemporaryDirectory() as tmp, patch.object(doctor_fleet, "detect_repo_slug", return_value="owner/needs-up"):
-            empty_apply = doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", apply=True, builder="codex", gh_api=env.gh_api, home=Path(tmp), cwd=Path(tmp), env={})
-            self.assertEqual((empty_apply["repos"], env.mutations), ([], []))
-        dry = doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/needs-up", "owner/up-to-date", "owner/non-thin", "owner/multi-bad", "owner/missing-rr", "owner/bad-yaml", "owner/sha-pin", "owner/yaml-alias"], apply=False, gh_api=env.gh_api, env={})
-        by_repo = {r["repo"]: r for r in dry["repos"]}
-        self.assertEqual((dry["mode"], env.mutations, by_repo["owner/needs-up"]["status"], by_repo["owner/up-to-date"]["status"], by_repo["owner/non-thin"]["status"], by_repo["owner/multi-bad"]["status"], by_repo["owner/missing-rr"]["status"], by_repo["owner/bad-yaml"]["status"], by_repo["owner/sha-pin"]["status"], by_repo["owner/yaml-alias"]["status"]), ("dry_run", [], "needs_upgrade", "up_to_date", "non_thin_or_missing", "error", "error", "error", "error", "error"))
-        self.assertIn("sha_pin_requires_sha_target", by_repo["owner/sha-pin"]["error"])
-        self.assertIn("anchors/aliases", by_repo["owner/yaml-alias"]["error"])
-        self.assertIn("needs_upgrade owner/needs-up", doctor_fleet.render_fleet_upgrade_text(dry))
-        applied = doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/needs-up", "owner/up-to-date", "owner/non-thin"], apply=True, builder="codex", gh_api=env.gh_api, env={})
-        row = applied["repos"][0]
-        self.assertEqual((applied["mode"], row["applied"], row["branch"], row["pr_number"], applied["summary"]["applied"], applied["summary"]["errors"]), ("apply", True, "codex/fleet-upgrade-v1.17.0", 42, 1, 0))
-        tree_post = next(b for m, ep, b in env.mutations if m == "POST" and ep == "repos/owner/needs-up/git/trees")
-        commit_post = next(b for m, ep, b in env.mutations if m == "POST" and ep == "repos/owner/needs-up/git/commits")
-        self.assertTrue(commit_post["message"].endswith("\n\nCODE_MOWER_BUILDER:codex") and len(tree_post["tree"]) == 2)
-        self.assertIn("@v1.17.0 # v1.17.0 release pin", tree_post["tree"][0]["content"])
-        self.assertIn('runtime_ref: "v1.17.0"', tree_post["tree"][0]["content"])
-        self.assertIn('lane_profile: "recommended"', tree_post["tree"][0]["content"])
-        self.assertTrue(any(m == "POST" and ep == "repos/owner/needs-up/issues/42/labels" and b == {"labels": ["builder:codex"]} for m, ep, b in env.mutations))
-        env.mutations.clear()
-        env.tree_errors["owner/needs-up"] = (500, "HTTP 500")
-        rb = doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/needs-up"], apply=True, builder="antigravity", gh_api=env.gh_api, env={})
-        self.assertTrue((rb["repos"][0]["status"], rb["repos"][0]["applied"]) == ("error", False) and not any(ep.endswith("git/refs") or m == "DELETE" for m, ep, _ in env.mutations))
-        env.tree_errors.clear()
-        env.label_errors["owner/needs-up"] = (422, "HTTP 422")
-        lbl_fail = doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/needs-up"], apply=True, builder="antigravity", gh_api=env.gh_api, env={})
-        self.assertTrue(lbl_fail["repos"][0]["status"] == "error" and "builder:antigravity" in lbl_fail["repos"][0]["error"])
-        env.label_errors.clear()
-        env.upstream_workflows[f"repos/{doctor_fleet.UPSTREAM_REPO}/contents/.github/workflows/code-mower-gate-reusable.yml"] = "on:\n  workflow_call:\n    inputs:\n      runtime_ref: {type: string}\n"
-        with self.assertRaisesRegex(ValueError, "incompatible.*input:lane_profile"):
-            doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/needs-up"], apply=True, builder="antigravity", gh_api=env.gh_api, env={})
-        env.upstream_workflows[f"repos/{doctor_fleet.UPSTREAM_REPO}/contents/.github/workflows/code-mower-gate-reusable.yml"] = "on:\n  workflow_call:\n    inputs:\n      runtime_ref: {type: string, required: true}\n      lane_profile: {type: string, required: true}\n      opt_with_def: {type: string, required: true, default: ok}\n    secrets:\n      REQ_TOKEN: {required: true}\n"
-        env.add_repo("owner/inherit-ok", files={".github/workflows/code-mower-gate.yml": wf_old + "    secrets: inherit\n"})
-        env.add_repo("owner/missing-req-in", files={".github/workflows/code-mower.yml": "jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.15.0\n    with:\n      runtime_ref: \"v1.15.0\"\n    secrets: inherit\n"})
-        env.add_repo("owner/bad-type", files={".github/workflows/code-mower.yml": "jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.15.0\n    with:\n      runtime_ref: \"v1.15.0\"\n      lane_profile: {nested: 1}\n      opt_with_def: \"${{ vars.FLAG }}\"\n    secrets:\n      REQ_TOKEN: \"${{ false && secrets.REQ_TOKEN || '' }}\"\n"})
-        env.add_repo("owner/literal-ok", files={".github/workflows/code-mower.yml": "jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.15.0\n    with:\n      runtime_ref: null\n      lane_profile: \"recommended\"\n      opt_with_def: true\n    secrets:\n      REQ_TOKEN: \"${{ secrets.REQ_TOKEN }}\"\n"})
-        with self.assertRaisesRegex(ValueError, "unverifiable_required_secret:REQ_TOKEN"):
-            doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/inherit-ok"], apply=True, builder="antigravity", gh_api=env.gh_api, env={})
-        with self.assertRaisesRegex(ValueError, "missing_secret:REQ_TOKEN"):
-            doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/needs-up"], apply=True, builder="antigravity", gh_api=env.gh_api, env={})
-        env.upstream_workflows[f"repos/{doctor_fleet.UPSTREAM_REPO}/contents/.github/workflows/code-mower-gate-reusable.yml"] = "on:\n  workflow_call:\n    inputs:\n      runtime_ref: {type: string, required: true}\n      lane_profile: {type: string, required: true}\n      opt_with_def: {type: boolean, required: true, default: false}\n    secrets:\n      REQ_TOKEN: {required: true}\n"
-        with self.assertRaisesRegex(ValueError, "input_type:lane_profile, input_type:opt_with_def, missing_secret:REQ_TOKEN"):
-            doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/bad-type"], apply=True, builder="antigravity", gh_api=env.gh_api, env={})
-        lit_ok = doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/literal-ok"], apply=True, builder="antigravity", gh_api=env.gh_api, env={})
-        self.assertEqual((lit_ok["summary"]["applied"], lit_ok["summary"]["errors"]), (1, 0))
-        env.upstream_workflows[f"repos/{doctor_fleet.UPSTREAM_REPO}/contents/.github/workflows/code-mower-gate-reusable.yml"] = "on:\n  workflow_call:\n    inputs:\n      runtime_ref: {type: string, required: true}\n      lane_profile: {type: string, required: true}\n    secrets:\n      OPT_TOKEN: {required: false}\n"
-        with self.assertRaisesRegex(ValueError, "owner/missing-req-in.*missing_input:lane_profile"):
-            doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/inherit-ok", "owner/missing-req-in"], apply=True, builder="antigravity", gh_api=env.gh_api, env={})
-        inherit_ok = doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/inherit-ok"], apply=True, builder="antigravity", gh_api=env.gh_api, env={})
-        self.assertEqual((inherit_ok["summary"]["applied"], inherit_ok["summary"]["errors"]), (1, 0))
-        with patch.object(doctor_fleet, "run_fleet_upgrade", return_value=applied), redirect_stdout(ubuf := io.StringIO()):
-            self.assertEqual(cli.main(["fleet", "upgrade", "--target-ref", "v1.17.0", "--json"]), 0)
-        self.assertEqual(json.loads(ubuf.getvalue())["schema_version"], doctor_fleet.FLEET_UPGRADE_SCHEMA)
-
     def test_cloud_gate_app_permissions_and_profile_matrix(self) -> None:
         def _probe(profile: str | None):
             payload = {"schema": "code_mower.githubAppHealth.v1", "status": "ok", **({"profile": profile} if profile else {})}
@@ -611,8 +451,9 @@ class DoctorFleetTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
             env = FakeFleetEnv()
-            env.add_repo("org-a/repo-1", owner_type="Organization", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.14.0\n"})
-            env.add_repo("owner/personal-1", owner_type="User", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.14.0\n"})
+            pol = {".code-mower/policy.yml": "version: 2\npreset: team\nlanes: [codex, claude]\ngate_publisher: cloud_app\n"}
+            env.add_repo("org-a/repo-1", owner_type="Organization", files=pol)
+            env.add_repo("owner/personal-1", owner_type="User", files=pol)
             env.org_installations["org-a"] = [{"id": 1, "app_id": 99001, "app_slug": "code-mower-gate", "repository_selection": "all", "permissions": full_perms}]
             # All 5 scopes granted on verified org fleet -> PASS, profile echoed in readyz
             rep = doctor_fleet.run_fleet_doctor(fleet_repos=["org-a/repo-1"], cloud_gate_url="https://gate.example.com", target_version="1.14.0", gh_api=env.gh_api, http_probe=_probe("active_pr_ops"), rules_check_fn=_OK_RULES, env={}, home=home)
@@ -782,62 +623,6 @@ class DoctorFleetTests(unittest.TestCase):
         ok_items, ok_err = doctor_fleet._parse_js_release_facts("f.js", 'export const CODE_MOWER_CLIENT_VERSION = "2.1.0"   as   const  ;\nexport const NOTE = " as const";\n')
         self.assertEqual((ok_items, ok_err), ([("f.js:CODE_MOWER_CLIENT_VERSION", "2.1.0")], None))
 
-    def test_fleet_upgrade_standalone_pin_and_antigravity_builder_identity(self) -> None:
-        env = FakeFleetEnv(latest_ver="1.17.0", latest_sha=SHA_LATEST)
-        wf_old = 'jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v1.15.0\n    with:\n      runtime_ref: "v1.15.0"\n'
-        wf_sha_old = f'jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@{SHA_OLD} # v1.15.0\n    with:\n      runtime_ref: "{SHA_OLD}"\n'
-        ex_cfg = (Path(__file__).resolve().parents[1] / "src/code_mower/templates/code-mower.example.yml").read_text(encoding="utf-8")
-        legacy_cfg = "\n".join(ln for ln in ex_cfg.splitlines() if not any(k in ln for k in ("builder:antigravity:", "antigravity/:", "CODE_MOWER_BUILDER:antigravity:"))).replace("builder:codex: codex", "builder:codex: codex  # keep comment", 1) + "\n"
-        flow_cfg = "version: 1\nbuilder_identity:\n  labels: {builder:codex: codex}\n"
-        env.add_repo("owner/full-sync", files={".github/workflows/code-mower.yml": wf_old, "tools/code_mower_standalone_pin.env": '# pin\nCODE_MOWER_STANDALONE_REPO_URL="https://github.com/codemower-ai/code-mower.git"\nCODE_MOWER_STANDALONE_REF="v1.15.0" # v1.15.0 release pin\n', "code-mower.yml": legacy_cfg})
-        env.add_repo("owner/embedded-skip", files={".github/workflows/code-mower.yml": wf_old, ".github/workflows/claude-audit-labeler.yml": "env:\n  CODE_MOWER_AUTHOR_EXCLUSION_JSON: '{}'\n", "code-mower.yml": legacy_cfg})
-        env.add_repo("owner/custom-cfg-skip", files={".github/workflows/code-mower.yml": wf_old + '      config_path: "custom/code-mower.yml"\n', "code-mower.yml": legacy_cfg})
-        env.add_repo("owner/pin-symlink", files={".github/workflows/code-mower.yml": wf_old, "tools/code_mower_standalone_pin.env": {**_b64("CODE_MOWER_STANDALONE_REF=v1.15.0\n"), "type": "file", "mode": "120000"}})
-        env.add_repo("owner/pin-dir-symlink", files={".github/workflows/code-mower.yml": wf_old, "tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.15.0\n"})
-        env.repos["owner/pin-dir-symlink"]["symlink_dirs"] = {"tools"}
-        env.add_repo("owner/cfg-symlink", files={".github/workflows/code-mower.yml": wf_old, "code-mower.yml": {**_b64(legacy_cfg), "type": "file", "mode": "120000"}})
-        env.add_repo("owner/pin-nonutf8", files={"tools/code_mower_standalone_pin.env": {"encoding": "base64", "content": base64.b64encode(b"CODE_MOWER_STANDALONE_REF=v1.15.0 # \xff\xfe\n").decode("ascii"), "sha": "6" * 40}})
-        env.add_repo("owner/pin-wf-conflict", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.15.0\n", ".github/workflows/local-cli-audit.yml": "env:\n  CODE_MOWER_STANDALONE_REF: v1.15.0\n"})
-        env.add_repo("owner/pin-shell-conflict", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.15.0\n", ".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - run: CODE_MOWER_STANDALONE_REF=v1.2.3 ./script.sh\n"})
-        env.add_repo("owner/pin-pip-conflict", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.15.0\n", ".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - run: pip install code-mower==1.15.0\n"})
-        env.add_repo("owner/sha-sync", files={".github/workflows/code-mower.yml": wf_sha_old, "tools/code_mower_standalone_pin.env": f'export CODE_MOWER_STANDALONE_REF="{SHA_OLD}" # v1.15.0\n'})
-        env.add_repo("owner/pin-up-to-date", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.17.0\n", "code-mower.yml": flow_cfg})
-        env.add_repo("owner/pin-only", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.15.0\n"})
-        env.add_repo("owner/pin-bad-shell", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=$(evil)\n"})
-        env.add_repo("owner/pin-missing-ref", files={"tools/code_mower_standalone_pin.env": 'CODE_MOWER_STANDALONE_REPO_URL="https://github.com/codemower-ai/code-mower.git"\n'})
-        env.add_repo("owner/pin-dup-ref", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.15.0\nCODE_MOWER_STANDALONE_REF=v1.16.0\n"})
-        env.add_repo("owner/pin-bad-url", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REPO_URL=https://evil.example/fork.git\nCODE_MOWER_STANDALONE_REF=v1.15.0\n"})
-        env.add_repo("owner/pin-override", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.15.0\nCODE_MOWER_STANDALONE_VENV=/tmp/custom\n"})
-        env.add_repo("owner/pin-unreadable", files={"tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v1.15.0\n"})
-        env.file_errors[("owner/pin-unreadable", "tools/code_mower_standalone_pin.env")] = (500, "HTTP 500")
-
-        dry = doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/full-sync", "owner/embedded-skip", "owner/custom-cfg-skip", "owner/pin-symlink", "owner/pin-dir-symlink", "owner/cfg-symlink", "owner/pin-nonutf8", "owner/pin-wf-conflict", "owner/pin-shell-conflict", "owner/pin-pip-conflict", "owner/sha-sync", "owner/pin-up-to-date", "owner/pin-only", "owner/pin-bad-shell", "owner/pin-missing-ref", "owner/pin-dup-ref", "owner/pin-bad-url", "owner/pin-override", "owner/pin-unreadable"], apply=False, gh_api=env.gh_api, env={})
-        by_repo = {r["repo"]: r for r in dry["repos"]}
-        self.assertEqual((by_repo["owner/full-sync"]["status"], by_repo["owner/embedded-skip"]["status"], by_repo["owner/custom-cfg-skip"]["status"], by_repo["owner/pin-up-to-date"]["status"], by_repo["owner/pin-only"]["status"], env.mutations), ("needs_upgrade", "needs_upgrade", "needs_upgrade", "up_to_date", "needs_upgrade", []))
-        self.assertEqual({f["path"] for f in by_repo["owner/full-sync"]["files"]}, {".github/workflows/code-mower.yml", "tools/code_mower_standalone_pin.env", "code-mower.yml"})
-        self.assertEqual({f["path"] for f in by_repo["owner/embedded-skip"]["files"]}, {".github/workflows/code-mower.yml"})
-        self.assertEqual({f["path"] for f in by_repo["owner/custom-cfg-skip"]["files"]}, {".github/workflows/code-mower.yml"})
-        for bad_repo, token in (("owner/pin-symlink", "non-regular file mode 120000"), ("owner/pin-dir-symlink", "non-directory parent 'tools'"), ("owner/cfg-symlink", "non-regular file mode 120000"), ("owner/pin-nonutf8", "invalid UTF-8 content"), ("owner/pin-wf-conflict", "conflicting CODE_MOWER_STANDALONE_REF"), ("owner/pin-shell-conflict", "workflow shell pin/override"), ("owner/pin-pip-conflict", "workflow shell pin/override"), ("owner/sha-sync", "sha_pin_requires_sha_target"), ("owner/pin-bad-shell", "unsupported shell syntax"), ("owner/pin-missing-ref", "missing CODE_MOWER_STANDALONE_REF"), ("owner/pin-dup-ref", "duplicate CODE_MOWER_STANDALONE_REF"), ("owner/pin-bad-url", "unexpected standalone repo URL"), ("owner/pin-override", "unsupported override key"), ("owner/pin-unreadable", "HTTP 500")):
-            self.assertEqual(by_repo[bad_repo]["status"], "error")
-            self.assertIn(token, by_repo[bad_repo]["error"])
-
-        applied = doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/full-sync", "owner/pin-up-to-date"], apply=True, builder="antigravity", gh_api=env.gh_api, env={})
-        self.assertEqual((applied["summary"]["applied"], applied["summary"]["errors"]), (1, 0))
-        tree_items = {e["path"]: e["content"] for e in next(b for m, ep, b in env.mutations if m == "POST" and ep == "repos/owner/full-sync/git/trees")["tree"]}
-        self.assertEqual(set(tree_items), {".github/workflows/code-mower.yml", "tools/code_mower_standalone_pin.env", "code-mower.yml"})
-        self.assertIn('CODE_MOWER_STANDALONE_REF="v1.17.0" # v1.17.0 release pin\n', tree_items["tools/code_mower_standalone_pin.env"])
-        self.assertTrue(all(tok in tree_items["code-mower.yml"] for tok in ("builder:codex: codex  # keep comment", "builder:antigravity: antigravity", "antigravity/: antigravity", "CODE_MOWER_BUILDER:antigravity: antigravity")))
-
-        env.mutations.clear()
-        sha_applied = doctor_fleet.run_fleet_upgrade(target_ref=SHA_LATEST, fleet_repos=["owner/sha-sync"], apply=True, builder="antigravity", gh_api=env.gh_api, env={})
-        self.assertEqual((sha_applied["summary"]["applied"], sha_applied["summary"]["errors"]), (1, 0))
-        sha_tree = {e["path"]: e["content"] for e in next(b for m, ep, b in env.mutations if m == "POST" and ep == "repos/owner/sha-sync/git/trees")["tree"]}
-        self.assertEqual(sha_tree["tools/code_mower_standalone_pin.env"], f'CODE_MOWER_STANDALONE_REF="{SHA_LATEST}"\nexport CODE_MOWER_STANDALONE_REF\n')
-
-        env.upstream_missing.add(f"repos/{doctor_fleet.UPSTREAM_REPO}/commits/refs/tags/v1.17.0")
-        with self.assertRaisesRegex(ValueError, "cannot verify target ref"):
-            doctor_fleet.run_fleet_upgrade(target_ref="v1.17.0", fleet_repos=["owner/pin-only"], apply=True, builder="antigravity", gh_api=env.gh_api, env={})
-
     def test_worker_pool_readyz_online_version_drift_and_skip_when_absent(self) -> None:
         env = FakeFleetEnv()
         def _probe(readyz_extra: dict[str, object]):
@@ -875,26 +660,23 @@ class DoctorFleetTests(unittest.TestCase):
             self.assertEqual((cm_unv["fleet.worker_online"].status, cm_unv["fleet.worker_version"].status), (STATUS_FAIL, STATUS_PASS))
 
     def test_zero_workflow_cloud_gate_policy_doctor_and_fail_closed(self) -> None:
-        env = FakeFleetEnv(latest_ver="2.3.0")
+        env = FakeFleetEnv(latest_ver="4.0.0")
         valid_policy = "version: 2\npreset: team\nlanes: [codex, claude]\ngate_publisher: cloud_app\n"
         actions_policy = "version: 2\npreset: team\nlanes: [codex, claude]\ngate_publisher: github_actions\n"
-        ci_wf = "# Managed by Code Mower Cloud Gate\nname: CI (verified by Code Mower)\nenv:\n  APP_NAME: code-mower\n  REPO_REF: codemower-ai/code-mower\n  PKG: code-mower>2.0\n  CODE_MOWER_CLOUD_TOKEN: ${{ secrets.CODE_MOWER_CLOUD_TOKEN }}\njobs:\n  test:\n    runs-on: ubuntu-latest\n    env:\n      DESC: code-mower\n    steps:\n      - uses: actions/checkout@v4\n      - uses: some-org/notify@v1\n        with:\n          message: \"Checked by codemower-ai/code-mower\"\n      - run: |\n          # Removed tools/code_mower_standalone_pin.env in v2.3.0\n          python -m pip install \"code-mower==2.3.0\"\n          echo \"removed code_mower_standalone_pin.env\" >> \"$GITHUB_STEP_SUMMARY\"\n          printf \"note: tools/code_mower\\n\" | cat\n          echo \"Step 1; my_run_codex_audit_pr.sh.bak\" >> \"$GITHUB_STEP_SUMMARY\"\n          npm test # removed tools/code_mower and code_mower_standalone_pin.env\n"
-        dogfood_wf = "name: Code Mower Cloud Dogfood\nenv:\n  CODE_MOWER_PACKAGE: code-mower==2.3.0\njobs:\n  upload:\n    runs-on: ubuntu-latest\n    steps:\n      - run: code-mower cloud dogfood --json\n"
-        deploy_wf = "name: Deploy Cloud Gate\nenv:\n  CODE_MOWER_REF: v2.3.0\n  APP_ID: ${{ vars.CODE_MOWER_CLOUD_GATE_APP_ID }}\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          repository: codemower-ai/code-mower\n          path: code-mower-src\n      - run: docker build -f code-mower-src/docker/gate.Dockerfile code-mower-src\n"
+        ci_wf = "# Managed by Code Mower Cloud Gate\nname: CI (verified by Code Mower)\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: npm test\n"
+        dogfood_wf = "name: Code Mower Cloud Dogfood\njobs:\n  upload:\n    runs-on: ubuntu-latest\n    steps:\n      - run: code-mower cloud dogfood --json\n"
+        deploy_wf = "name: Deploy Cloud Gate\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          repository: codemower-ai/code-mower\n      - run: docker build -f docker/gate.Dockerfile .\n"
         base_vars = {"CODE_MOWER_DECISION_AUTHORITIES": "alice", "CODE_MOWER_OWNER_LOGIN": "alice"}
 
-        # 1. Pure zero-workflow Cloud Gate repo (no workflows, no pin, no pyproject.toml, no Actions secrets) passes with 0 failures/warnings.
+        # 1. Pure zero-workflow Cloud Gate repos (bare or with unrelated CI/dogfood/deploy workflows) pass cleanly.
         env.add_repo("owner/zero-clean", files={".code-mower/policy.yml": valid_policy}, variables=base_vars, secrets=[])
-        # 2. Pure zero-workflow Cloud Gate repo with unrelated CI / informational env values / non-audit workflows (e.g. codemower.com) also passes cleanly (#1431).
         env.add_repo(
             "owner/zero-with-ci",
             files={
                 ".code-mower/policy.yml": valid_policy,
                 ".github/workflows/ci.yml": ci_wf,
                 ".github/workflows/code-mower-cloud-dogfood.yml": dogfood_wf,
-                ".github/workflows/code-mower-cloud-gateway.yml": dogfood_wf,
                 ".github/workflows/deploy-cloud-gate.yml": deploy_wf,
-                ".github/workflows/security-audit-bridge.yml": ci_wf,
             },
             variables=base_vars,
             secrets=[],
@@ -903,18 +685,17 @@ class DoctorFleetTests(unittest.TestCase):
             home = Path(tmp)
             rep_ok = doctor_fleet.run_fleet_doctor(
                 fleet_repos=["owner/zero-clean", "owner/zero-with-ci"],
-                gh_api=env.gh_api, prune_branch_fn=env.prune_branch, pypi_fetcher=lambda _t: "2.3.0", rules_check_fn=_OK_RULES, env={}, home=home,
+                gh_api=env.gh_api, prune_branch_fn=env.prune_branch, pypi_fetcher=lambda _t: "4.0.0", rules_check_fn=_OK_RULES, env={}, home=home,
             )
             self.assertEqual((rep_ok.status, rep_ok.failures, rep_ok.warnings), (STATUS_PASS, 0, 0))
             cm_ok = _cmap(rep_ok)
             for slug in ("owner/zero-clean", "owner/zero-with-ci"):
-                vp, cr = cm_ok[f"fleet.repo.{slug}.version_pin"], cm_ok[f"fleet.credentials.{slug}"]
+                vp = cm_ok[f"fleet.repo.{slug}.version_pin"]
                 self.assertEqual((vp.status, vp.detail["mode"], vp.detail["policy_preset"]), (STATUS_PASS, "cloud_zero_workflow", "team"), slug)
                 self.assertIn(".code-mower/policy.yml", vp.message)
-                self.assertEqual((cr.status, cr.detail["mode"]), (STATUS_SKIP, "cloud_zero_workflow"), slug)
-                self.assertFalse(any(ep == f"repos/{slug}/contents/pyproject.toml" for _, ep in env.calls), slug)
+                self.assertNotIn(f"fleet.credentials.{slug}", cm_ok)
 
-            # 3. Malformed YAML, invalid schema (never leaking raw values), unreadable HTTP 500, symlinked policy/dir, and conflicting code-mower.yml all fail closed.
+            # 2. Malformed YAML, invalid schema (never leaking raw values), unreadable HTTP 500, symlinked policy/dir, and conflicting code-mower.yml all fail closed.
             env.add_repo("owner/bad-yaml", files={".code-mower/policy.yml": "token: [s3cr3t_yaml\n"}, variables=base_vars, secrets=[])
             env.add_repo("owner/bad-schema", files={".code-mower/policy.yml": "version: 2\npreset: s3cr3t_preset\n"}, variables=base_vars, secrets=[])
             env.add_repo("owner/http-err", files={".code-mower/policy.yml": valid_policy}, variables=base_vars, secrets=[])
@@ -924,29 +705,22 @@ class DoctorFleetTests(unittest.TestCase):
             env.add_repo("owner/sym-deref-dir", files={".code-mower/policy.yml": valid_policy}, variables=base_vars, secrets=[])
             env.repos["owner/sym-deref-dir"]["symlink_dirs"] = {".code-mower"}
             env.add_repo("owner/conflict-legacy-cfg", files={".code-mower/policy.yml": valid_policy, "code-mower.yml": "version: 1\n"}, variables=base_vars, secrets=[])
-            # 4. gate_publisher: github_actions with zero workflows is NOT a Cloud Gate zero-workflow repo (warns on missing pin).
+            # 3. gate_publisher: github_actions is warned as non-cloud_app in v4.0.
             env.add_repo("owner/actions-no-wf", files={".code-mower/policy.yml": actions_policy}, variables=base_vars, secrets=[])
-            # 5. Hybrid repos (policy.yml + standalone pin, managed legacy workflow names, reusable uses:, or legacy env keys) enforce pin checks strictly.
-            env.add_repo("owner/hybrid-pin-drift", files={".code-mower/policy.yml": valid_policy, "tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v2.2.0\n"}, variables=base_vars, secrets=[])
-            env.add_repo("owner/hybrid-pin-ok", files={".code-mower/policy.yml": valid_policy, "tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v2.3.0\n"}, variables=base_vars, secrets=[])
-            env.add_repo("owner/hybrid-wf-drift", files={".code-mower/policy.yml": valid_policy, ".github/workflows/code-mower.yml": 'jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v2.2.0\n    with:\n      runtime_ref: "v2.2.0"\n'}, variables=base_vars, secrets=["CODE_MOWER_APP_ID", "CODE_MOWER_APP_PRIVATE_KEY"])
+            # 4. Hybrid repos (policy.yml + legacy managed workflow names, reusable uses:, or renamed copied gate/audit workflows) warn cleanly; malformed known legacy workflows still fail closed.
+            env.add_repo("owner/hybrid-wf-uses", files={".code-mower/policy.yml": valid_policy, ".github/workflows/custom-gate.yml": 'jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v3.5.0\n'}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-step-uses", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - uses: codemower-ai/code-mower@v3.5.0\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-custom-gate-name", files={".code-mower/policy.yml": valid_policy, ".github/workflows/custom-gate.yml": "name: Code Mower gate\njobs:\n  g:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo gate\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-custom-gate-job", files={".code-mower/policy.yml": valid_policy, ".github/workflows/my-checks.yml": "jobs:\n  g:\n    name: code-mower/gate\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo gate\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-custom-runner", files={".code-mower/policy.yml": valid_policy, ".github/workflows/my-audit.yml": "jobs:\n  a:\n    runs-on: [self-hosted, code-mower-audit]\n    steps:\n      - run: echo audit\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/hybrid-env-embedded", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "env:\n  CODE_MOWER_EMBEDDED_GATE: '1'\njobs:\n  t:\n    steps:\n      - run: echo ok\n"}, variables=base_vars, secrets=[])
+            env.add_repo("owner/bad-known-legacy-wf", files={".code-mower/policy.yml": valid_policy, ".github/workflows/code-mower-gate.yml": ": [broken\n"}, variables=base_vars, secrets=[])
             env.add_repo("owner/hybrid-legacy-wf", files={".code-mower/policy.yml": valid_policy, ".github/workflows/local-cli-audit.yml": ci_wf}, variables=base_vars, secrets=[])
             env.add_repo("owner/hybrid-codex-wf", files={".code-mower/policy.yml": valid_policy, ".github/workflows/codex-audit-labeler.yml": ci_wf}, variables=base_vars, secrets=[])
             env.add_repo("owner/hybrid-shadow-wf", files={".code-mower/policy.yml": valid_policy, ".github/workflows/antigravity-shadow-audit.yml": ci_wf}, variables=base_vars, secrets=[])
             env.add_repo("owner/hybrid-dispatch-wf", files={".code-mower/policy.yml": valid_policy, ".github/workflows/dispatch-lanes.yml": ci_wf}, variables=base_vars, secrets=[])
             env.add_repo("owner/hybrid-cloud-audit-wf", files={".code-mower/policy.yml": valid_policy, ".github/workflows/cloud-audit-ubuntu.yml": ci_wf}, variables=base_vars, secrets=[])
-            env.add_repo("owner/hybrid-step-uses", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - uses: codemower-ai/code-mower@v2.2.0\n"}, variables=base_vars, secrets=[])
-            env.add_repo("owner/hybrid-env-standalone", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "jobs:\n  t:\n    env:\n      CODE_MOWER_STANDALONE_VENV: /opt/cm-venv\n"}, variables=base_vars, secrets=[])
-            env.add_repo("owner/hybrid-env-embedded", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "env:\n  CODE_MOWER_EMBEDDED_GATE: '1'\njobs:\n  t:\n    steps:\n      - run: echo ok\n"}, variables=base_vars, secrets=[])
-            env.add_repo("owner/hybrid-custom-gate-name", files={".code-mower/policy.yml": valid_policy, ".github/workflows/custom-gate.yml": "name: Code Mower gate\njobs:\n  g:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo gate\n"}, variables=base_vars, secrets=[])
-            env.add_repo("owner/hybrid-custom-gate-job", files={".code-mower/policy.yml": valid_policy, ".github/workflows/my-checks.yml": "jobs:\n  g:\n    name: code-mower/gate\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo gate\n"}, variables=base_vars, secrets=[])
-            env.add_repo("owner/hybrid-custom-runner", files={".code-mower/policy.yml": valid_policy, ".github/workflows/my-audit.yml": "jobs:\n  a:\n    runs-on: [self-hosted, code-mower-audit]\n    steps:\n      - run: echo audit\n"}, variables=base_vars, secrets=[])
-            env.add_repo("owner/hybrid-custom-runner-map", files={".code-mower/policy.yml": valid_policy, ".github/workflows/my-lane.yml": "jobs:\n  a:\n    runs-on:\n      labels: [self-hosted, code-mower-lane]\n    steps:\n      - run: echo lane\n"}, variables=base_vars, secrets=[])
-            env.add_repo("owner/hybrid-renamed-dispatch-title", files={".code-mower/policy.yml": valid_policy, ".github/workflows/my-dispatch.yml": "name: Dispatch lanes\njobs:\n  d:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo dispatch\n"}, variables=base_vars, secrets=[])
-            env.add_repo("owner/hybrid-renamed-dispatch-env", files={".code-mower/policy.yml": valid_policy, ".github/workflows/my-scheduler.yml": "name: Custom Scheduler\njobs:\n  d:\n    runs-on: ubuntu-latest\n    env:\n      CODE_MOWER_BUILDER_LANES_JSON: '[]'\n    steps:\n      - run: echo dispatch\n"}, variables=base_vars, secrets=[])
             env.add_repo("owner/hybrid-hosted-bridge-wf", files={".code-mower/policy.yml": valid_policy, ".github/workflows/devin-audit-bridge.yml": ci_wf}, variables=base_vars, secrets=[])
-            env.add_repo("owner/hybrid-hosted-bridge-renamed", files={".code-mower/policy.yml": valid_policy, ".github/workflows/requeue-review.yml": "name: Custom Requeue\njobs:\n  requeue:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Requeue Devin hosted review\n        env:\n          PR_NUMBER: '1'\n          EXPECTED_HEAD_SHA: ''\n          NEEDS_LABEL: needs-devin-audit\n        run: echo ok\n"}, variables=base_vars, secrets=[])
-            env.add_repo("owner/hybrid-inline-standalone-pin", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - run: CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh\n"}, variables=base_vars, secrets=[])
             env.add_repo(
                 "owner/hybrid-many-wf",
                 files={
@@ -961,27 +735,26 @@ class DoctorFleetTests(unittest.TestCase):
                 secrets=[],
             )
             env.add_repo("owner/no-policy-no-wf", files={".github/workflows/ci.yml": ci_wf}, variables=base_vars, secrets=[])
+            env.add_repo("owner/no-policy-legacy-wf", files={".github/workflows/code-mower-gate.yml": ci_wf}, variables=base_vars, secrets=[])
 
             rep_mix = doctor_fleet.run_fleet_doctor(
                 fleet_repos=[
                     "owner/bad-yaml", "owner/bad-schema", "owner/http-err", "owner/sym-policy", "owner/sym-deref-file", "owner/sym-deref-dir", "owner/conflict-legacy-cfg",
-                    "owner/actions-no-wf", "owner/hybrid-pin-drift", "owner/hybrid-pin-ok", "owner/hybrid-wf-drift",
-                    "owner/hybrid-legacy-wf", "owner/hybrid-codex-wf", "owner/hybrid-shadow-wf", "owner/hybrid-dispatch-wf", "owner/hybrid-cloud-audit-wf",
-                    "owner/hybrid-step-uses", "owner/hybrid-env-standalone", "owner/hybrid-env-embedded",
-                    "owner/hybrid-custom-gate-name", "owner/hybrid-custom-gate-job", "owner/hybrid-custom-runner", "owner/hybrid-custom-runner-map",
-                    "owner/hybrid-renamed-dispatch-title", "owner/hybrid-renamed-dispatch-env",
-                    "owner/hybrid-hosted-bridge-wf", "owner/hybrid-hosted-bridge-renamed", "owner/hybrid-inline-standalone-pin",
-                    "owner/hybrid-many-wf", "owner/no-policy-no-wf",
+                    "owner/actions-no-wf", "owner/hybrid-wf-uses", "owner/hybrid-step-uses",
+                    "owner/hybrid-custom-gate-name", "owner/hybrid-custom-gate-job", "owner/hybrid-custom-runner", "owner/hybrid-env-embedded", "owner/bad-known-legacy-wf",
+                    "owner/hybrid-legacy-wf", "owner/hybrid-codex-wf", "owner/hybrid-shadow-wf", "owner/hybrid-dispatch-wf",
+                    "owner/hybrid-cloud-audit-wf", "owner/hybrid-hosted-bridge-wf", "owner/hybrid-many-wf",
+                    "owner/no-policy-no-wf", "owner/no-policy-legacy-wf",
                 ],
-                gh_api=env.gh_api, prune_branch_fn=env.prune_branch, pypi_fetcher=lambda _t: "2.3.0", rules_check_fn=_OK_RULES, env={}, home=home,
+                gh_api=env.gh_api, prune_branch_fn=env.prune_branch, pypi_fetcher=lambda _t: "4.0.0", rules_check_fn=_OK_RULES, env={}, home=home,
             )
-            # 6. Snapshot consistency: a legacy workflow introduced at the policy commit SHA must fail closed (never false PASS).
+            # 5. Snapshot consistency: a legacy workflow introduced at the policy commit SHA must fail closed (never false PASS).
             env.add_repo("owner/race-wf", files={".code-mower/policy.yml": valid_policy}, variables=base_vars, secrets=[])
             def _racing_gh_api(endpoint: str, **kw):
                 if endpoint == f"repos/owner/race-wf/contents/.github/workflows?ref={'1' * 40}":
                     return [{"type": "file", "path": ".github/workflows/local-cli-audit.yml"}], 200, None
                 return env.gh_api(endpoint, **kw)
-            cm_race = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["owner/race-wf"], gh_api=_racing_gh_api, prune_branch_fn=env.prune_branch, pypi_fetcher=lambda _t: "2.3.0", rules_check_fn=_OK_RULES, env={}, home=home))
+            cm_race = _cmap(doctor_fleet.run_fleet_doctor(fleet_repos=["owner/race-wf"], gh_api=_racing_gh_api, prune_branch_fn=env.prune_branch, pypi_fetcher=lambda _t: "4.0.0", rules_check_fn=_OK_RULES, env={}, home=home))
             self.assertEqual(cm_race["fleet.repo.owner/race-wf.version_pin"].status, STATUS_FAIL)
             self.assertIn("changed during inspection", cm_race["fleet.repo.owner/race-wf.version_pin"].message)
         self.assertNotIn("s3cr3t", json.dumps(rep_mix.as_dict()))
@@ -990,353 +763,32 @@ class DoctorFleetTests(unittest.TestCase):
             self.assertEqual(cm[f"fleet.repo.{bad}.version_pin"].status, STATUS_FAIL, bad)
             self.assertIn(".code-mower/policy.yml", cm[f"fleet.repo.{bad}.version_pin"].message, bad)
         self.assertIn("ambiguous repo configuration", cm["fleet.repo.owner/conflict-legacy-cfg.version_pin"].message)
+        self.assertIn("remove it and regenerate", cm["fleet.repo.owner/bad-schema.version_pin"].remediation or "")
+        self.assertEqual(cm["fleet.repo.owner/bad-known-legacy-wf.version_pin"].status, STATUS_FAIL)
+        self.assertIn("YAML parse error", cm["fleet.repo.owner/bad-known-legacy-wf.version_pin"].message)
         actions_vp = cm["fleet.repo.owner/actions-no-wf.version_pin"]
-        self.assertEqual((actions_vp.status, actions_vp.detail["mode"], actions_vp.detail["gate_publisher"]), (STATUS_WARN, "policy_v2_unpinned", "github_actions"))
+        self.assertEqual((actions_vp.status, actions_vp.detail["mode"], actions_vp.detail["gate_publisher"]), (STATUS_WARN, "policy_v2_non_cloud_app", "github_actions"))
         self.assertIn("gate_publisher=github_actions", actions_vp.message)
-        self.assertEqual(cm["fleet.repo.owner/hybrid-pin-drift.version_pin"].status, STATUS_FAIL)
-        self.assertIn("drift", cm["fleet.repo.owner/hybrid-pin-drift.version_pin"].message)
-        self.assertEqual(cm["fleet.repo.owner/hybrid-pin-ok.version_pin"].status, STATUS_PASS)
-        self.assertNotEqual(cm["fleet.repo.owner/hybrid-pin-ok.version_pin"].detail.get("mode"), "cloud_zero_workflow")
-        self.assertEqual(cm["fleet.repo.owner/hybrid-wf-drift.version_pin"].status, STATUS_FAIL)
-        leg_vp = cm["fleet.repo.owner/hybrid-legacy-wf.version_pin"]
-        self.assertEqual((leg_vp.status, leg_vp.detail["mode"], leg_vp.detail["policy_preset"], leg_vp.detail["gate_publisher"]), (STATUS_WARN, "cloud_hybrid_legacy_workflows", "team", "cloud_app"))
-        self.assertEqual(leg_vp.detail["legacy_workflows"], [".github/workflows/local-cli-audit.yml"])
-        self.assertIn("local-cli-audit.yml", leg_vp.message)
-        self.assertIn("manually", leg_vp.remediation or "")
-        self.assertNotIn("--to-zero-workflow", leg_vp.remediation or "")
-        self.assertIn("code-mower upgrade --to-zero-workflow --apply", cm["fleet.repo.owner/hybrid-codex-wf.version_pin"].remediation or "")
-        self.assertEqual(cm["fleet.credentials.owner/hybrid-legacy-wf"].status, STATUS_FAIL)
         for warn_slug in (
-            "owner/hybrid-codex-wf", "owner/hybrid-shadow-wf", "owner/hybrid-dispatch-wf", "owner/hybrid-cloud-audit-wf",
-            "owner/hybrid-step-uses", "owner/hybrid-env-standalone", "owner/hybrid-env-embedded",
-            "owner/hybrid-custom-gate-name", "owner/hybrid-custom-gate-job", "owner/hybrid-custom-runner", "owner/hybrid-custom-runner-map",
-            "owner/hybrid-renamed-dispatch-title", "owner/hybrid-renamed-dispatch-env",
-            "owner/hybrid-hosted-bridge-wf", "owner/hybrid-hosted-bridge-renamed", "owner/hybrid-inline-standalone-pin",
+            "owner/hybrid-wf-uses", "owner/hybrid-step-uses",
+            "owner/hybrid-custom-gate-name", "owner/hybrid-custom-gate-job", "owner/hybrid-custom-runner", "owner/hybrid-env-embedded",
+            "owner/hybrid-legacy-wf", "owner/hybrid-codex-wf", "owner/hybrid-shadow-wf", "owner/hybrid-dispatch-wf",
+            "owner/hybrid-cloud-audit-wf", "owner/hybrid-hosted-bridge-wf",
         ):
             wchk = cm[f"fleet.repo.{warn_slug}.version_pin"]
             self.assertEqual((wchk.status, wchk.detail.get("mode")), (STATUS_WARN, "cloud_hybrid_legacy_workflows"), warn_slug)
             self.assertTrue(wchk.detail.get("legacy_workflows"), warn_slug)
+            self.assertIn("manually", wchk.remediation or "")
         many_vp = cm["fleet.repo.owner/hybrid-many-wf.version_pin"]
         self.assertEqual((many_vp.status, many_vp.detail["mode"]), (STATUS_WARN, "cloud_hybrid_legacy_workflows"))
         self.assertIn("(+1 more)", many_vp.message)
-        self.assertIn("--to-zero-workflow --apply", many_vp.remediation or "")
-        self.assertIn("manually", many_vp.remediation or "")
         self.assertEqual(len(many_vp.detail["legacy_workflows"]), 5)
-        ctrl_vp = doctor_fleet._evaluate_pins("owner/ctrl", [], {}, "2.3.0", SHA_LATEST, policy_spec_obj=doctor_fleet.policy_spec.load_policy_spec_text(valid_policy), legacy_workflows=[".github/workflows/bad\x1bname\n.yml"])
+        ctrl_vp = doctor_fleet._evaluate_pins("owner/ctrl", {}, policy_spec_obj=doctor_fleet.policy_spec.load_policy_spec_text(valid_policy), legacy_workflows=[".github/workflows/bad\x1bname\n.yml"])
         self.assertEqual(ctrl_vp.detail["legacy_workflows"], [".github/workflows/badname.yml"])
         plain_vp = cm["fleet.repo.owner/no-policy-no-wf.version_pin"]
-        self.assertEqual((plain_vp.status, plain_vp.message), (STATUS_WARN, "no Code Mower workflow or standalone pin found"))
-        deep_runs_on: dict[str, object] = {"labels": "code-mower-audit"}
-        for _ in range(1500):
-            deep_runs_on = {"labels": deep_runs_on}
-        self.assertFalse(doctor_fleet._runs_on_has_cm_label(deep_runs_on))
-
-    def test_fleet_upgrade_zero_workflow_cloud_gate_repos(self) -> None:
-        env = FakeFleetEnv(latest_ver="2.3.0")
-        valid_policy = "version: 2\npreset: solo\nlanes: [codex, claude]\n"
-        actions_policy = "version: 2\npreset: team\nlanes: [codex, claude]\ngate_publisher: github_actions\n"
-        ci_wf = "jobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n"
-
-        env.add_repo("owner/zero-bare", files={".code-mower/policy.yml": valid_policy})
-        env.add_repo("owner/zero-ci", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": ci_wf})
-        env.add_repo("owner/zero-bad-policy", files={".code-mower/policy.yml": "version: 1\n"})
-        env.add_repo("owner/zero-sym-policy", files={".code-mower/policy.yml": {**_b64(valid_policy), "type": "file", "mode": "120000"}})
-        env.add_repo("owner/zero-conflict-cfg", files={".code-mower/policy.yml": valid_policy, "code-mower.yml": "version: 1\n"})
-        env.add_repo("owner/zero-actions-pub", files={".code-mower/policy.yml": actions_policy})
-        env.add_repo("owner/zero-plus-legacy", files={".code-mower/policy.yml": valid_policy, ".github/workflows/local-cli-audit.yml": ci_wf})
-        env.add_repo("owner/zero-plus-shell-pin", files={".code-mower/policy.yml": valid_policy, ".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - run: CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh\n"})
-        env.add_repo("owner/hybrid-pin", files={".code-mower/policy.yml": valid_policy, "tools/code_mower_standalone_pin.env": "CODE_MOWER_STANDALONE_REF=v2.2.0\n"})
-
-        with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp)
-            dry = doctor_fleet.run_fleet_upgrade(
-                target_ref="v2.3.0",
-                fleet_repos=[
-                    "owner/zero-bare", "owner/zero-ci", "owner/zero-bad-policy", "owner/zero-sym-policy",
-                    "owner/zero-conflict-cfg", "owner/zero-actions-pub", "owner/zero-plus-legacy",
-                    "owner/zero-plus-shell-pin", "owner/hybrid-pin",
-                ],
-                apply=False, gh_api=env.gh_api, env={}, home=home,
-            )
-            by_repo = {r["repo"]: r for r in dry["repos"]}
-            for slug in ("owner/zero-bare", "owner/zero-ci"):
-                self.assertEqual((by_repo[slug]["status"], by_repo[slug].get("mode"), by_repo[slug]["applied"]), ("up_to_date", "cloud_zero_workflow", False), slug)
-            self.assertIn("up_to_date owner/zero-bare (zero-workflow Cloud Gate)", doctor_fleet.render_fleet_upgrade_text(dry))
-            self.assertEqual(by_repo["owner/zero-bad-policy"]["status"], "error")
-            self.assertIn("invalid policy spec", by_repo["owner/zero-bad-policy"]["error"])
-            self.assertEqual(by_repo["owner/zero-sym-policy"]["status"], "error")
-            self.assertIn("non-regular file mode 120000", by_repo["owner/zero-sym-policy"]["error"])
-            self.assertEqual(by_repo["owner/zero-conflict-cfg"]["status"], "error")
-            self.assertIn("ambiguous repo configuration", by_repo["owner/zero-conflict-cfg"]["error"])
-            for non_thin in ("owner/zero-actions-pub", "owner/zero-plus-legacy", "owner/zero-plus-shell-pin"):
-                self.assertEqual(by_repo[non_thin]["status"], "non_thin_or_missing", non_thin)
-            self.assertEqual(by_repo["owner/hybrid-pin"]["status"], "needs_upgrade")
-
-            # Apply mode on pure zero-workflow repos makes zero git mutations and exits cleanly as up_to_date.
-            applied = doctor_fleet.run_fleet_upgrade(
-                target_ref="v2.3.0", fleet_repos=["owner/zero-bare", "owner/zero-ci"],
-                apply=True, builder="antigravity", gh_api=env.gh_api, env={}, home=home,
-            )
-            self.assertEqual((applied["summary"]["up_to_date"], applied["summary"]["applied"], applied["summary"]["errors"], env.mutations), (2, 0, 0, []))
-
-    def test_custom_workflow_direct_audit_commands_and_separator_standalone_assigns(self) -> None:
-        def _wf(run_cmd: str) -> dict[str, object]:
-            return {"jobs": {"t": {"runs-on": "ubuntu-latest", "steps": [{"run": run_cmd}]}}}
-        for positive in (
-            "set -euo pipefail; CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh",
-            "x=${FOO#bar}; CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh",
-            "x=${#FOO} && export CODE_MOWER_STANDALONE_REF=v2.2.0",
-            "echo $((1 << 2)); code-mower codex-audit --pr 1",
-            "((a = 1 << 2))\nCODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh",
-            "FOO=${{ github.sha }} CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh",
-            "PR=${{ inputs.pr || '1' }} code-mower codex-audit --pr \"$PR\"",
-            "bash <<'EOF'\ncode-mower codex-audit --pr 1\nEOF",
-            "env FOO=1 /bin/bash -eu <<EOF\nCODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh\nEOF",
-            'bash -c "code-mower codex-audit --pr 1"',
-            'sh -ec "CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh"',
-            "CODE_MOWER_STANDALONE_ARGS=(a b)",
-            "args=($(code-mower codex-audit --pr 1))",
-            'echo "$(code-mower codex-audit --pr 1)"',
-            "PR=$(git rev-parse HEAD) code-mower codex-audit --pr 1",
-            "cat <<'EOF' | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<EOF | sed 's/a|b/c/' | sh -eu\nCODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh\nEOF",
-            'echo "$((1 << 2))" && code-mower codex-audit --pr 1',
-            "{ code-mower codex-audit --pr 1; }",
-            "timeout 300 env FOO=1 code-mower claude-audit --pr 1",
-            "timeout 300 CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh",
-            "cat <<EOF\nResult: $(code-mower codex-audit --pr 1)\nEOF",
-            "out=`code-mower codex-audit --pr 1`",
-            'echo "`code-mower claude-audit --pr 1`"',
-            "code-mower >out.log codex-audit --pr 1",
-            "code-mower>out.log codex-audit --pr 1",
-            "code-mower &>out.log codex-audit --pr 1",
-            "code-mower&>>out.log codex-audit --pr 1",
-            "cat <<'DATA'; cat <<'EXEC' | bash\nhello\nDATA\ncode-mower codex-audit --pr 1\nEXEC",
-            "cat <<'EOF' |\ncode-mower codex-audit --pr 1\nEOF\n  bash",
-            "cat <<'EOF' \\\n  | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "<<'EOF' bash\ncode-mower codex-audit --pr 1\nEOF",
-            "while code-mower codex-audit --pr 1; do break; done",
-            "until CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh; do sleep 1; done",
-            ">out.log code-mower codex-audit --pr 1",
-            "cat <<EOF\n$(\n  code-mower codex-audit --pr 1\n)\nEOF",
-            "bash -s arg1 <<'EOF'\ncode-mower codex-audit --pr 1\nEOF",
-            "cd subdir && export CODE_MOWER_STANDALONE_REF=v2.2.0",
-            "false || env FOO=1 CODE_MOWER_STANDALONE_PATH=/opt/cm ./run.sh",
-            "echo hi | CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh",
-            "if true; then CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh; fi",
-            "code-mower codex-audit --pr 1",
-            "code-mower local-llm audit --pr 1",
-            "timeout 300 code-mower claude-audit --pr 1",
-            "cd repo && /opt/venv/bin/code-mower claude-audit --pr 1",
-            "python3 -u -m code_mower codex-audit --pr 1",
-            "python -m code_mower.claude_audit_pr --pr 1",
-            "python3 tools/codex_audit_pr.py --pr 1",
-            "bash -e -o pipefail tools/run_codex_audit_pr.sh",
-            "./tools/run_claude_audit_pr.sh",
-            "./tools/run_antigravity_audit_pr.sh --pr 1",
-            "uv run --frozen code-mower codex-audit --pr 1",
-            "pipx run code-mower==2.3.0 codex-audit --pr 1",
-            "code-mower \\\n  codex-audit --pr 1",
-            "cat <<'EOF'\nit's a note\nEOF\ncode-mower codex-audit --pr 1",
-            'set -e; CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh "unclosed',
-            "timeout 300 bash <<'EOF'\ncode-mower codex-audit --pr 1\nEOF",
-            "timeout -s TERM -k 5 300 env -u FOO BAR=1 /bin/bash -eu <<'EOF'\nCODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh\nEOF",
-            "gtimeout 60 sh -s arg1 <<'EOF'\ncode-mower claude-audit --pr 1\nEOF",
-            "cat <<'EOF' | timeout 300 env FOO=1 bash\ncode-mower codex-audit --pr 1\nEOF",
-            "code-mower <&0 codex-audit --pr 1",
-            "code-mower 3<&- codex-audit --pr 1",
-            "bash <&3 <<'EOF'\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' |& bash\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' |&\ncode-mower codex-audit --pr 1\nEOF\n  bash",
-            "cat <<'EOF' <&0 |& timeout 300 bash\ncode-mower codex-audit --pr 1\nEOF",
-            "bash <<< 'code-mower codex-audit --pr 1'",
-            'sh 0<<<"CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh"',
-            "zsh <<< $'echo \\'ok\\'\\ncode-mower codex-audit --pr 1'",
-            "dash <<< $'code-mower\\x20claude-audit --pr 1'",
-            "timeout 300 env FOO=1 bash -eu <<< $'echo ok\\nCODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh'",
-            "bash -s 3 <<< 'code-mower codex-audit --pr 1'",
-            "bash < /dev/null <<< 'code-mower codex-audit --pr 1'",
-            "bash <<< 'echo ok' <<< 'code-mower codex-audit --pr 1'",
-            "bash <<< 'code-mower codex-audit --pr 1' 3< /dev/null 3<&0",
-            "<<< 'code-mower codex-audit --pr 1' bash",
-            "bash <<< 'code-mower codex-audit --pr 1' <&0",
-            "bash <<< 'code-mower codex-audit --pr 1' 0<&0 0>&0",
-            "bash <<'EOF' <&0\ncode-mower codex-audit --pr 1\nEOF",
-            "bash <<'A' <<'B'\necho ok\nA\ncode-mower codex-audit --pr 1\nB",
-            "bash -O extglob <<< 'code-mower codex-audit --pr 1'",
-            "bash -euo pipefail <<< 'code-mower codex-audit --pr 1'",
-            "bash -eO extglob -c 'code-mower codex-audit --pr 1'",
-            "bash +O extglob --rcfile /tmp/rc <<'EOF'\ncode-mower codex-audit --pr 1\nEOF",
-            "bash --init-file /tmp/rc -c 'code-mower codex-audit --pr 1'",
-            "FOO=$((1 << 2)) bash <<'EOF'\ncode-mower codex-audit --pr 1\nEOF",
-            "bash -s $((1 << 2)) <<'EOF'\ncode-mower codex-audit --pr 1\nEOF",
-            "bash -n +n <<< 'code-mower codex-audit --pr 1'",
-            "bash -o noexec +o noexec <<< 'code-mower codex-audit --pr 1'",
-            "bash 3<<< 'code-mower codex-audit --pr 1' <&3",
-            "bash 3<<'EOF' <&3\ncode-mower codex-audit --pr 1\nEOF",
-            "bash <<< 'code-mower codex-audit --pr 1' 3<&0 < /dev/null <&3",
-            "cat <<'EOF' | bash 3<&0 < /dev/null <&3\ncode-mower codex-audit --pr 1\nEOF",
-            "bash <<< 'code-mower codex-audit --pr 1' 0<&0-",
-            "bash <<< 'code-mower codex-audit --pr 1' < /dev/stdin",
-            "bash 3<<< 'code-mower codex-audit --pr 1' < /dev/fd/3",
-            "bash <<'EOF' < /proc/self/fd/0\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' | bash < /dev/stdin\ncode-mower codex-audit --pr 1\nEOF",
-            "bash <<< $'echo ok\\cJcode-mower codex-audit --pr 1'",
-            "bash /dev/stdin <<< 'code-mower codex-audit --pr 1'",
-            "bash - <<< 'code-mower codex-audit --pr 1'",
-            "bash 3<<< 'code-mower codex-audit --pr 1' /dev/fd/3",
-            "bash 3<<'EOF' /proc/self/fd/3\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' | bash /dev/stdin\ncode-mower codex-audit --pr 1\nEOF",
-            "cat /dev/fd/3 3<<'EOF' | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "cat - <<'EOF' | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' &>/dev/stdout | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' &>>/dev/fd/1 | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' | tee /dev/fd/3 3>&1 >/dev/null | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' | tee -a -- /proc/self/fd/3 3>&1 1>&2 | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' | tee /dev/stderr 2>&1 >/dev/null | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' | timeout 300 env FOO=1 tee /dev/fd/3 3>&1- | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "tee /dev/fd/3 <<'EOF' 3>&1 >/dev/null | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' | tee -- --help /dev/fd/3 3>&1 >/dev/null | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "bash -n +n -c 'cat' <<'EOF' | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "bash -nv <<'EOF' 2>&1 | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "bash -nv <<'EOF' 2>&1 >/dev/null | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "bash -nv <<'EOF' |& bash\ncode-mower codex-audit --pr 1\nEOF",
-            "bash -nv <<'EOF' 2>/dev/null |& bash\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' | tee /dev/fd/3 3>&1 >/dev/null |& bash\ncode-mower codex-audit --pr 1\nEOF",
-            "bash -Dv <<'EOF' 2>&1 | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "bash -nv /dev/fd/3 3<<'EOF' 2>&1 | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' | zsh --noexec --verbose 2>&1 | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "zsh -n --exec <<'EOF' | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "zsh -n -oexec <<'EOF' | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "zsh -onoglob <<'EOF' | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "zsh -n -o exec -c 'cat' <<'EOF' | bash\ncode-mower codex-audit --pr 1\nEOF",
-        ):
-            self.assertTrue(doctor_fleet._workflow_has_cm_invocation(_wf(positive)), positive)
-        for negative in (
-            "code-mower cloud dogfood --json",
-            "code-mower calibration bench --list --json",
-            "code-mower local-llm probe --json",
-            "code-mower local-llm profiles",
-            "code-mower local-llm bakeoff --json",
-            "python -m code_mower local-llm probe",
-            'python -m pip install "code-mower==2.3.0"',
-            'echo "Step 1; CODE_MOWER_STANDALONE_REF=v1.0.0; code-mower codex-audit"',
-            'echo "Step 1; my_run_codex_audit_pr.sh.bak" >> "$GITHUB_STEP_SUMMARY"',
-            'echo "" CODE_MOWER_STANDALONE_REF=v1.0.0',
-            'echo ";" CODE_MOWER_STANDALONE_REF=v1.0.0',
-            'echo ";" code-mower codex-audit --pr 1',
-            "npm test # ; CODE_MOWER_STANDALONE_REF=v1.0.0 && code-mower codex-audit",
-            "python3 -c 'print(\"codex-audit\")'",
-            "cat <<'EOF'\nit's just a heredoc\ncode-mower codex-audit --pr 1\nCODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh\nEOF\nnpm test",
-            "cat <<-EOF\n\tcode-mower claude-audit --pr 1\n\tEOF\nnpm test",
-            'echo "usage:\ncode-mower codex-audit --pr 1\nCODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh\n"',
-            "echo 'usage:\ncode-mower claude-audit --pr 1\n'",
-            'args=(foo code-mower codex-audit --pr 1)\necho "${args[@]}"',
-            'cmds=(\n  code-mower\n  codex-audit\n)\nnpm test',
-            'bash -c "echo ok"',
-            "echo $(date) code-mower codex-audit --pr 1",
-            "echo '$(code-mower codex-audit --pr 1)'",
-            'echo "\\$(code-mower codex-audit --pr 1)"',
-            "cat <<'EOF' | grep foo\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' || bash\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF'\nResult: $(code-mower codex-audit --pr 1)\nEOF",
-            "cat <<EOF\nResult: \\$(code-mower codex-audit --pr 1)\nEOF",
-            "bash <<'OUTER'\ncat <<'INNER'\ncode-mower codex-audit --pr 1\nINNER\necho ok\nOUTER",
-            "echo '`code-mower codex-audit --pr 1`'",
-            "bash script.sh <<'EOF'\ncode-mower codex-audit --pr 1\nEOF",
-            "bash -c 'cat' <<'EOF'\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EXEC' | bash; cat <<'DATA'\necho ok\nEXEC\ncode-mower codex-audit --pr 1\nDATA",
-            "cat <<'EOF' |\ncode-mower codex-audit --pr 1\nEOF\n  grep foo",
-            "bash <<'EOF' script.sh\ncode-mower codex-audit --pr 1\nEOF",
-            "bash <<'EOF' -c 'cat'\ncode-mower codex-audit --pr 1\nEOF",
-            "timeout 300 bash script.sh <<'EOF'\ncode-mower codex-audit --pr 1\nEOF",
-            "timeout 300 bash -c 'cat' <<'EOF'\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' |& grep foo\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<< 'code-mower codex-audit --pr 1'",
-            "cat <<< 'code-mower codex-audit --pr 1' | bash",
-            "bash 3<<< 'code-mower codex-audit --pr 1'",
-            "bash script.sh <<< 'code-mower codex-audit --pr 1'",
-            "bash -c 'cat' <<< 'code-mower codex-audit --pr 1'",
-            "bash '0'<<< 'code-mower codex-audit --pr 1'",
-            "bash <<< 'code-mower codex-audit --pr 1' < /dev/null",
-            "bash <<< 'code-mower codex-audit --pr 1' 0< /dev/null",
-            "bash <<< 'code-mower codex-audit --pr 1' <<'EOF'\necho ok\nEOF",
-            "bash <<< 'code-mower codex-audit --pr 1' 0<<'EOF'\necho ok\nEOF",
-            "bash <<< 'code-mower codex-audit --pr 1' <&3",
-            "bash <<< 'code-mower codex-audit --pr 1' 0<&3",
-            "bash <<< 'code-mower codex-audit --pr 1' <<< 'echo ok'",
-            "bash <<< 'code-mower codex-audit --pr 1' -s 3 < /dev/null",
-            'bash <<< "bash <<< \\"bash <<< \\\\\\"code-mower codex-audit --pr 1\\\\\\"\\""',
-            "bash <<< 'code-mower codex-audit --pr 1' 0>out.log",
-            "bash <<< 'code-mower codex-audit --pr 1' 0>&2",
-            "bash 3<<'EOF'\ncode-mower codex-audit --pr 1\nEOF",
-            "bash <<'EOF' < /dev/null\ncode-mower codex-audit --pr 1\nEOF",
-            "bash <<'EOF' <<< 'echo ok'\ncode-mower codex-audit --pr 1\nEOF",
-            "bash <<'A' <<'B'\ncode-mower codex-audit --pr 1\nA\necho ok\nB",
-            "cat <<'EOF' | bash < /dev/null\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' < /dev/null | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' | cat < /dev/null | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "bash --rcfile /tmp/rc script.sh <<< 'code-mower codex-audit --pr 1'",
-            "bash -n <<< 'code-mower codex-audit --pr 1'",
-            "bash --noexec <<'EOF'\ncode-mower codex-audit --pr 1\nEOF",
-            "sh -euo noexec <<< 'code-mower codex-audit --pr 1'",
-            "bash -n -c 'code-mower codex-audit --pr 1'",
-            "bash -s tools/run_codex_audit_pr.sh <<< 'echo ok'",
-            "bash <<< 'code-mower codex-audit --pr 1' 3<&0-",
-            "bash <<< $'echo ok\\0\\ncode-mower codex-audit --pr 1'",
-            "bash <<< $'echo ok\\x00\\ncode-mower codex-audit --pr 1'",
-            "bash <<< $'echo ok\\u0000\\ncode-mower codex-audit --pr 1'",
-            "bash <<< $'echo ok\\c@\\ncode-mower codex-audit --pr 1'",
-            "bash <<< 'code-mower codex-audit --pr 1' < /dev/fd/3",
-            "cat <<'EOF' > /dev/null | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' 1>&2 | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' >&2 |& bash\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' >&- | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' | tee /dev/null > /dev/null | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "bash /dev/fd/3 <<< 'code-mower codex-audit --pr 1'",
-            "bash -- - <<< 'code-mower codex-audit --pr 1'",
-            "cat file.txt <<'EOF' | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "bash -D <<< 'code-mower codex-audit --pr 1'",
-            "bash --dump-strings <<< 'code-mower codex-audit --pr 1'",
-            "bash --version <<< 'code-mower codex-audit --pr 1'",
-            "bash --help -c 'code-mower codex-audit --pr 1'",
-            "bash -n <<'EOF' | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "bash --noexec <<'EOF' | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "sh -o noexec <<'EOF' | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "bash -D <<'EOF' | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "bash --dump-strings <<'EOF' | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "bash --version <<'EOF' | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "bash --help <<'EOF' | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' | bash -n | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' | timeout 300 bash --noexec | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "bash -n -c 'cat' <<'EOF' | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "bash -nv <<'EOF' | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "bash -n -v +v <<'EOF' 2>&1 | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "bash -nv -c 'cat' <<'EOF' 2>&1 | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "bash --version -v <<'EOF' 2>&1 | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "zsh -nv --noverbose <<'EOF' 2>&1 | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "zsh +o exec <<'EOF' | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "zsh -onoexec <<'EOF' | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "bash -nv <<'EOF' 2>&1 >/dev/null |& bash\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' | tee /dev/stderr 2>&1 >/dev/null |& bash\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' | tee /dev/fd/2 2>&1 >/dev/null |& bash\ncode-mower codex-audit --pr 1\nEOF",
-            "bash /dev/fd/2 2<<'EOF' |& cat\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' | tee --help | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' | tee --version /dev/fd/3 3>&1 >/dev/null | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' | tee /dev/fd/3 --help 3>&1 >/dev/null | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' | tee /dev/stdout >/dev/null | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' | tee /dev/fd/3 >/dev/null 3>&1 | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' | tee /dev/fd/3 3>&1 3>&- >/dev/null | bash\ncode-mower codex-audit --pr 1\nEOF",
-            "cat <<'EOF' | tee /dev/fd/3 3>&1 >/dev/null < /dev/null | bash\ncode-mower codex-audit --pr 1\nEOF",
-        ):
-            self.assertFalse(doctor_fleet._workflow_has_cm_invocation(_wf(negative)), negative)
-        t0 = time.monotonic()
-        self.assertFalse(doctor_fleet._workflow_has_cm_invocation(_wf("echo ${{ " + "a" * 50000)))
-        self.assertFalse(doctor_fleet._workflow_has_cm_invocation(_wf("cat <<EOF\n" + "$(" * 10000 + "\nEOF")))
-        self.assertFalse(doctor_fleet._workflow_has_cm_invocation(_wf("cat " + "<<a " * 3000 + "\na")))
-        self.assertFalse(doctor_fleet._workflow_has_cm_invocation(_wf("echo $((" + "(" * 10000 + "1" + ")" * 10000 + "))")))
-        self.assertFalse(doctor_fleet._workflow_has_cm_invocation(_wf("echo " + "a" * 20000 + " (" * 2000)))
-        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertEqual((plain_vp.status, plain_vp.detail["mode"]), (STATUS_WARN, "missing_policy"))
+        leg_only_vp = cm["fleet.repo.owner/no-policy-legacy-wf.version_pin"]
+        self.assertEqual((leg_only_vp.status, leg_only_vp.detail["mode"]), (STATUS_WARN, "legacy_workflows_only"))
 
     def test_worker_host_isolation_and_ssh_token_sanitization(self) -> None:
         secret = "cmw-doctor-secret-999"
@@ -1490,12 +942,13 @@ class DoctorFleetTests(unittest.TestCase):
         self.assertIn("Fleet checks:\n- PASS fleet.release_target: aligned at v3.4.0\n- PASS fleet.cloud_gate.readyz: /readyz healthy (HTTP 200)", txt)
         self.assertEqual(rep.as_dict()["schema_version"], doctor_fleet.SCHEMA_VERSION)
 
-        # Without Web checks, Web column is omitted; when repo access fails, Access column appears; offline/no-repo reports omit table.
+        # Without Web or Creds checks, Web and Creds columns are omitted; when repo access fails, Access column appears; offline/no-repo reports omit table.
         no_web_rep = doctor_fleet.FleetReport("3.4.0", SHA_LATEST, ("owner/bad",), (doctor_fleet.DoctorCheck("fleet.repo.owner/bad.access", STATUS_FAIL, "HTTP 404"), doctor_fleet.DoctorCheck("fleet.agent_rules", STATUS_PASS, "ok")), 50)
         no_web_txt = doctor_fleet.render_fleet_text(no_web_rep)
-        self.assertIn("Repo      | Access | Pin | Protection | Creds | PRs | Orphans", no_web_txt)
+        self.assertIn("Repo      | Access | Pin | Protection | PRs | Orphans", no_web_txt)
         self.assertNotIn("Web", no_web_txt)
-        self.assertIn("owner/bad | FAIL   | -   | -          | -     | -   | -", no_web_txt)
+        self.assertNotIn("Creds", no_web_txt)
+        self.assertIn("owner/bad | FAIL   | -   | -          | -   | -", no_web_txt)
         off_rep = doctor_fleet.FleetReport("3.4.0", None, ("owner/a",), (doctor_fleet.DoctorCheck("fleet.repos", STATUS_SKIP, "skipped offline"),), 5)
         off_txt = doctor_fleet.render_fleet_text(off_rep)
         self.assertNotIn("Repo |", off_txt)
@@ -1520,24 +973,13 @@ class DoctorFleetTests(unittest.TestCase):
 
     def test_fleet_thin_upgrade_reexports_and_manifest_contract(self) -> None:
         for name in (
-            "DEFAULT_TIMEOUT", "FLEET_UPGRADE_SCHEMA", "FLEET_UPGRADE_WORKFLOWS", "MAX_TIMEOUT",
-            "MAX_WORKFLOW_FILES", "STANDALONE_PIN_PATH", "UPSTREAM_REPO",
-            "_DIRECT_SECRET_EXPR_RE", "_IMMUTABLE_RUNTIME_REF_RE", "_REQ_RUNTIME_REUSABLES", "_SHA40_RE",
-            "_STANDALONE_OVR_KEYS", "_THIN_USES_PATH_RE", "_UPSTREAM_URLS", "_apply_repo_thin_upgrade",
-            "_input_value_compatible", "_mapping_unique_value", "_plan_standalone_pin_upgrade",
-            "_plan_thin_workflow_upgrade", "_repo_has_embedded_identity_files", "_rewrite_pin_version_comment",
-            "_safe_ref", "_scalar_replace_span", "_valid_immutable_target_ref", "_valid_required_secret_val",
-            "_verify_regular_git_path", "_verify_upstream_reusables", "_workflow_pin_conflict",
-            "main_fleet", "render_fleet_upgrade_text", "run_fleet_upgrade",
+            "DEFAULT_TIMEOUT", "MAX_TIMEOUT", "MAX_WORKFLOW_FILES", "UPSTREAM_REPO",
+            "_SHA40_RE", "_safe_ref", "_verify_regular_git_path", "main_fleet",
         ):
             self.assertIs(getattr(doctor_fleet, name), getattr(fleet_thin_upgrade, name), name)
         self.assertIn("src/code_mower/fleet_thin_upgrade.py", {t for _, t, _ in PACKAGE_FILES})
-        self.assertTrue(fleet_thin_upgrade._valid_immutable_target_ref("v3.5.0"))
-        self.assertFalse(fleet_thin_upgrade._valid_immutable_target_ref("main"))
-        self.assertTrue(fleet_thin_upgrade._input_value_compatible(True, "boolean"))
-        self.assertFalse(fleet_thin_upgrade._input_value_compatible(True, "number"))
-        rendered = fleet_thin_upgrade.render_fleet_upgrade_text({"mode": "dry_run", "target_ref": "v3.5.0", "repos": [{"repo": "owner/r", "status": "up_to_date"}], "summary": {"total": 1, "up_to_date": 1, "needs_upgrade": 0, "non_thin_or_missing": 0, "applied": 0, "errors": 0}})
-        self.assertIn("up_to_date owner/r", rendered)
+        self.assertTrue(fleet_thin_upgrade._safe_ref("antigravity/v4-zero-legacy"))
+        self.assertFalse(fleet_thin_upgrade._safe_ref("../bad"))
 
     def test_fleet_gh_api_reexports_and_manifest_contract(self) -> None:
         for name in (
@@ -1556,78 +998,56 @@ class DoctorFleetTests(unittest.TestCase):
 
     def test_fleet_legacy_scan_reexports_and_manifest_contract(self) -> None:
         for name in (
-            "_ANSIC_ESCAPES", "_ANSIC_ESC_RE", "_ARRAY_LHS_RE", "_DIRECT_AUDIT_MODULES",
-            "_DIRECT_AUDIT_SUBCOMMANDS", "_HOSTED_BRIDGE_ENV_KEYS", "_INLINE_STANDALONE_ASSIGN_RE",
-            "_LEGACY_AUDIT_SCRIPT_NAMES", "_LEGACY_MANAGED_WORKFLOW_NAMES", "_LEGACY_RUNNER_LABELS",
-            "_LEGACY_WORKFLOW_ENV_KEYS", "_LEGACY_WORKFLOW_ENV_PREFIXES", "_LEGACY_WORKFLOW_TITLES",
-            "_PYTHON_BIN_RE", "_REDIR_OPS", "_SHELL_ASSIGN_RE", "_SHELL_LEAD_KEYWORDS",
-            "_STANDALONE_ASSIGN_RE", "_STDIN_OVERRIDE_OPS", "_decode_ansic_body",
-            "_env_has_legacy_cm_key", "_extract_unquoted_heredoc_cmdsubs", "_fd_path_num",
-            "_is_cm_uses", "_is_direct_audit_cli", "_is_legacy_cm_workflow_name",
-            "_label_seq_has_cm_runner", "_mask_gha_exprs", "_parse_fd_num",
-            "_parse_shell_opts", "_parse_shell_opts_detail", "_pipe_propagated_sources",
-            "_run_has_legacy_cm_cmd", "_runs_on_has_cm_label", "_scan_segment",
-            "_segment_has_cm_invocation", "_shell_input_fd", "_skip_shell_prefixes",
-            "_split_shell_segments", "_step_is_hosted_bridge", "_strip_redirections_and_fds",
-            "_tok_basename", "_workflow_has_cm_invocation",
+            "_LEGACY_MANAGED_WORKFLOW_NAMES", "_is_cm_uses", "_is_legacy_cm_workflow_name",
+            "_workflow_has_cm_invocation",
         ):
             self.assertIs(getattr(doctor_fleet, name), getattr(fleet_legacy_scan, name), name)
         self.assertIn("src/code_mower/fleet_legacy_scan.py", {t for _, t, _ in PACKAGE_FILES})
         self.assertTrue(fleet_legacy_scan._is_legacy_cm_workflow_name(".github/workflows/code-mower-gate.yaml"))
+        self.assertFalse(fleet_legacy_scan._is_legacy_cm_workflow_name(".github/workflows/ci.yml"))
         self.assertTrue(fleet_legacy_scan._is_cm_uses("codemower-ai/code-mower/.github/workflows/code-mower-gate.yml@v3.5.0"))
-        self.assertTrue(fleet_legacy_scan._env_has_legacy_cm_key({"CODE_MOWER_STANDALONE_REF": "v3.5.0"}))
-        self.assertTrue(fleet_legacy_scan._runs_on_has_cm_label({"labels": ["self-hosted", "code-mower-audit"]}))
-        self.assertTrue(fleet_legacy_scan._is_direct_audit_cli(["local-llm", "audit"]))
-        self.assertEqual(fleet_legacy_scan._scan_segment("sh $'\\x61' 2>&1"), [("sh", "word", 0), ("a", "word", 3), ("2", "fd", 11), (">&", "op", 12), ("1", "word", 14)])
-        self.assertEqual(fleet_legacy_scan._fd_path_num("/dev/fd/3"), 3)
-        words, fd_map = fleet_legacy_scan._strip_redirections_and_fds(fleet_legacy_scan._scan_segment("bash <<< 'code-mower codex-audit'"))
-        self.assertEqual(words, ["bash"])
-        self.assertEqual(fd_map[0], ("herestring", "code-mower codex-audit"))
-        self.assertEqual(fleet_legacy_scan._parse_shell_opts(["bash", "-euo", "noexec", "script.sh"], 0), (3, False, False, True))
-        self.assertEqual(fleet_legacy_scan._skip_shell_prefixes(["env", "-u", "FOO", "BAR=1", "bash"], check_standalone=True), (4, False))
-        self.assertEqual(fleet_legacy_scan._shell_input_fd(["env", "bash", "/dev/fd/3"]), 3)
-        self.assertEqual(fleet_legacy_scan._pipe_propagated_sources(["cat", "-"], {0: ("heredoc", 7), 1: ("stdout", None), 2: ("stderr", None)}), [("heredoc", 7)])
-        self.assertEqual(fleet_legacy_scan._mask_gha_exprs("echo ${{ github.sha }}"), "echo __GHA_EXPR__")
-        self.assertEqual(fleet_legacy_scan._extract_unquoted_heredoc_cmdsubs("x=$(code-mower codex-audit) `echo ok`"), ["code-mower codex-audit", "echo ok"])
-        self.assertEqual(fleet_legacy_scan._split_shell_segments("echo hi && code-mower codex-audit"), ["echo hi", "code-mower codex-audit"])
-        self.assertTrue(fleet_legacy_scan._segment_has_cm_invocation(["code-mower", "codex-audit"]))
-        self.assertTrue(fleet_legacy_scan._run_has_legacy_cm_cmd("bash <<< 'code-mower codex-audit'"))
-        self.assertTrue(fleet_legacy_scan._workflow_has_cm_invocation({"jobs": {"audit": {"steps": [{"run": "code-mower codex-audit"}]}}}))
+        self.assertTrue(fleet_legacy_scan._workflow_has_cm_invocation({"jobs": {"gate": {"uses": "codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v3.5.0"}}}))
+        self.assertTrue(fleet_legacy_scan._workflow_has_cm_invocation({"jobs": {"t": {"steps": [{"uses": "codemower-ai/code-mower@v3.5.0"}]}}}))
+        self.assertTrue(fleet_legacy_scan._workflow_has_cm_invocation({"jobs": {"g": {"name": "code-mower/gate"}}}))
+        self.assertTrue(fleet_legacy_scan._workflow_has_cm_invocation({"name": "Code Mower gate", "jobs": {"g": {"runs-on": "ubuntu-latest"}}}))
+        self.assertTrue(fleet_legacy_scan._workflow_has_cm_invocation({"jobs": {"a": {"runs-on": {"labels": ["self-hosted", "code-mower-audit"]}}}}))
+        self.assertTrue(fleet_legacy_scan._workflow_has_cm_invocation({"jobs": {"r": {"steps": [{"name": "Requeue Devin hosted review", "env": {"PR_NUMBER": "1", "EXPECTED_HEAD_SHA": "", "NEEDS_LABEL": "needs-devin-audit"}, "run": "echo ok"}]}}}))
+        for cmd in ("code-mower codex-audit --pr 1", "python3 -m code_mower.claude_audit_pr --pr 1", "./tools/run_codex_audit_pr.sh", "CODE_MOWER_STANDALONE_REF=v2.2.0 ./run.sh"):
+            self.assertTrue(fleet_legacy_scan._workflow_has_cm_invocation({"jobs": {"t": {"steps": [{"run": cmd}]}}}), cmd)
+        for benign in ("code-mower cloud dogfood --json", 'python -m pip install "code-mower==4.0.0"', "# code-mower codex-audit --pr 1", 'echo "removed code_mower_standalone_pin.env"'):
+            self.assertFalse(fleet_legacy_scan._workflow_has_cm_invocation({"jobs": {"t": {"steps": [{"run": benign}]}}}), benign)
+        self.assertFalse(fleet_legacy_scan._workflow_has_cm_invocation({"jobs": {"ci": {"steps": [{"uses": "actions/checkout@v4"}, {"run": "pytest"}]}}}))
+        deep_runs_on: dict[str, object] = {"labels": "code-mower-audit"}
+        for _ in range(1500):
+            deep_runs_on = {"labels": deep_runs_on}
+        self.assertFalse(fleet_legacy_scan._runs_on_has_cm_label(deep_runs_on))
 
     def test_fleet_repo_checks_reexports_and_manifest_contract(self) -> None:
         for name in (
-            "CLOSED_PR_LOOKUP_PER_PAGE", "CONSISTENT_REPO_VARS", "CREDENTIAL_SECRET_NAMES",
-            "CREDENTIAL_WORKFLOW_NAMES", "LABELER_WORKFLOW_NAMES", "MAX_BRANCH_PR_LOOKUPS",
+            "CLOSED_PR_LOOKUP_PER_PAGE", "CONSISTENT_REPO_VARS", "MAX_BRANCH_PR_LOOKUPS",
             "MAX_COMPARE_CHECKS", "MAX_FILE_BYTES", "PruneBranchFn", "RETIRED_REPO_VARS",
-            "_LABELER_APP_ID_RE", "_LABELER_APP_KEY_RE", "_POLICY_SCHEMA_ERR_MAP",
-            "_POLICY_YAML_ERR_MAP", "_PYPROJECT_NAME_RE", "_PYPROJECT_VER_RE",
-            "_RUNTIME_REF_RE", "_STANDALONE_OVR_RE", "_STANDALONE_REF_RE",
-            "_STANDALONE_URL_RE", "_WORKFLOW_USES_RE", "_ZERO_WORKFLOW_AUTO_REMOVABLE",
-            "_check_branch_protection", "_check_legacy_config_conflict", "_check_repo_credentials",
+            "_POLICY_SCHEMA_ERR_MAP", "_POLICY_YAML_ERR_MAP",
+            "_check_branch_protection", "_check_legacy_config_conflict",
             "_check_web_metadata", "_evaluate_fleet_vars", "_evaluate_pins",
             "_fetch_file", "_fetch_file_with_sha", "_fetch_policy_spec",
             "_format_orphan_summary", "_gh_paginated", "_has_legacy_cm_workflows_at_ref",
-            "_inspect_repo", "_is_zero_workflow_auto_removable", "_norm_ver", "_sanitize_policy_error",
+            "_inspect_repo", "_norm_ver", "_sanitize_policy_error",
             "_sanitize_wf_path", "_scan_closed_prs_for_branches", "_vers_equal",
-            "_workflow_has_app_secrets", "_yaml_job_comments",
         ):
             self.assertIs(getattr(doctor_fleet, name), getattr(fleet_repo_checks, name), name)
         self.assertIn("src/code_mower/fleet_repo_checks.py", {t for _, t, _ in PACKAGE_FILES})
-        self.assertEqual(fleet_repo_checks._norm_ver("v3.5.0"), "3.5.0")
-        self.assertTrue(fleet_repo_checks._vers_equal("3.5.0", "3.5.0"))
+        self.assertEqual(fleet_repo_checks._norm_ver("v4.0.0"), "4.0.0")
+        self.assertTrue(fleet_repo_checks._vers_equal("4.0.0", "4.0.0"))
         self.assertEqual(fleet_repo_checks._sanitize_wf_path(".github/workflows/bad\nname.yml"), ".github/workflows/badname.yml")
-        self.assertTrue(fleet_repo_checks._is_zero_workflow_auto_removable(".github/workflows/code-mower.yaml"))
-        self.assertEqual(fleet_repo_checks._yaml_job_comments("jobs:\n  gate:\n    uses: codemower-ai/code-mower/.github/workflows/code-mower-gate-reusable.yml@v3.5.0 # v3.5.0\n"), {("gate", "uses"): "v3.5.0"})
-        chk = fleet_repo_checks._evaluate_pins("owner/repo", [{"source": ".github/workflows/code-mower.yml", "ref": "v3.5.0", "comment": None, "kind": "git_ref"}], {}, "3.5.0", SHA_LATEST)
+        pol = doctor_fleet.policy_spec.load_policy_spec_text("version: 2\npreset: solo\nlanes: [codex, claude]\n")
+        chk = fleet_repo_checks._evaluate_pins("owner/repo", {}, zero_workflow_policy=pol)
         self.assertEqual(chk.status, STATUS_PASS)
-        self.assertTrue(fleet_repo_checks._workflow_has_app_secrets({"env": {"ID": "${{ secrets.CODE_MOWER_APP_ID }}", "KEY": "${{ secrets.CODE_MOWER_APP_PRIVATE_KEY }}"}}))
         self.assertEqual(fleet_repo_checks._format_orphan_summary(["feat/a"], [], [])[0], "1 merged orphan branch(es) (1 confirmed): feat/a")
-        self.assertEqual(fleet_repo_checks._check_repo_credentials(lambda *_a, **_kw: ({}, 200, None), "owner/repo", timeout=5.0, has_cm_workflows=False, cloud_zero_workflow=True).status, STATUS_SKIP)
         self.assertEqual(fleet_repo_checks._check_branch_protection(lambda ep, **_kw: ({"allow_force_pushes": {"enabled": False}}, 200, None) if ep.endswith("/protection") else ([], 200, None), "owner/repo", "main", timeout=5.0).status, STATUS_PASS)
         self.assertEqual(fleet_repo_checks._scan_closed_prs_for_branches(lambda *_a, **_kw: ([], 200, None), "owner/repo", "main", [], timeout=5.0), ({}, 0, 0, 0, 0, None))
-        self.assertIsNone(fleet_repo_checks._check_web_metadata(lambda *_a, **_kw: (None, 404, "HTTP 404"), "owner/repo", "3.5.0", timeout=5.0))
+        self.assertIsNone(fleet_repo_checks._check_web_metadata(lambda *_a, **_kw: (None, 404, "HTTP 404"), "owner/repo", "4.0.0", timeout=5.0))
         self.assertTrue(all(c.status in {STATUS_PASS, STATUS_WARN} for c in fleet_repo_checks._evaluate_fleet_vars([{"repo": "owner/repo", "vars": {}}])))
-        insp = fleet_repo_checks._inspect_repo("owner/repo", target_ver="3.5.0", target_sha=SHA_LATEST, prune_merged_branches=False, timeout=5.0, gh_host="github.com", gh_api=lambda *_a, **_kw: (None, 404, "HTTP 404"), prune_branch=lambda *_a: None)
+        insp = fleet_repo_checks._inspect_repo("owner/repo", target_ver="4.0.0", target_sha=SHA_LATEST, prune_merged_branches=False, timeout=5.0, gh_host="github.com", gh_api=lambda *_a, **_kw: (None, 404, "HTTP 404"), prune_branch=lambda *_a: None)
         self.assertEqual((insp["repo"], insp["checks"][0].name, insp["checks"][0].status), ("owner/repo", "fleet.repo.owner/repo.access", STATUS_FAIL))
 
     def test_default_gh_api_jittered_retry_and_non_retryable_fail_fast(self) -> None:
