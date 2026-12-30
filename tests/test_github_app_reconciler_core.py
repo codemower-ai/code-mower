@@ -2116,8 +2116,79 @@ class ReconciliationCoreTests(ReconciliationTestCase):
             cls = getattr(models, model_name)
             self.assertIs(getattr(reconciler, model_name), cls, model_name)
             self.assertIsInstance(typing.get_type_hints(cls), dict, model_name)
-        for rt_name in ("ReconcilerRuntime", "_RefCountedLock"):
+        for rt_name in (
+            "ReconcilerRuntime",
+            "_RefCountedLock",
+            "MAX_HEAD_RACE_RETRIES",
+            "_FATAL_AUTH_ERRORS",
+            "_transient_error_label",
+        ):
             self.assertIs(getattr(reconciler, rt_name), getattr(runtime, rt_name), rt_name)
+        from code_mower.github_app import snapshot_builder, steward
+
+        for snap_name in (
+            "_MAX_PUBLICATION_RUNS_PER_PR",
+            "_MAX_WORKFLOW_META_CACHE_ENTRIES",
+            "_WORKFLOW_META_404_TTL_SECONDS",
+            "GITHUB_PULL_FILES_API_CAP",
+            "_pr_metadata_fingerprint",
+        ):
+            self.assertIs(getattr(reconciler, snap_name), getattr(snapshot_builder, snap_name), snap_name)
+        for snap_fn in (
+            "fetch_authoritative_open_pulls",
+            "collect_live_shared_head_peer_verdicts",
+            "build_snapshot",
+            "fetch_cached_workflow_run",
+        ):
+            self.assertTrue(callable(getattr(snapshot_builder, snap_fn)), snap_fn)
+        for steward_fn in (
+            "reconcile_pr_steward_branch_update",
+            "reconcile_pr_steward_ci_comments",
+            "summarize_snapshot_ci_for_steward",
+            "maybe_auto_merge_pr",
+        ):
+            self.assertTrue(callable(getattr(steward, steward_fn)), steward_fn)
+        self.assertFalse(hasattr(steward, "_reconciler_mod"))
+
+        import ast
+        import os
+        import subprocess
+        import sys
+
+        gh_app_dir = Path(__file__).resolve().parents[1] / "src" / "code_mower" / "github_app"
+        for mod_file in ("snapshot_builder.py", "steward.py"):
+            tree = ast.parse((gh_app_dir / mod_file).read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        self.assertNotIn("reconciler", alias.name.split("."), mod_file)
+                elif isinstance(node, ast.ImportFrom):
+                    mod_parts = (node.module or "").split(".")
+                    self.assertNotIn("reconciler", mod_parts, mod_file)
+                    for alias in node.names:
+                        self.assertNotEqual(alias.name, "reconciler", mod_file)
+
+        acyclic_cmd = [
+            sys.executable,
+            "-c",
+            (
+                "import pathlib, sys, types; "
+                "root = pathlib.Path(sys.argv[1]); "
+                "pkg = types.ModuleType('code_mower.github_app'); "
+                "pkg.__path__ = [str(root)]; "
+                "import code_mower; "
+                "sys.modules['code_mower.github_app'] = pkg; "
+                "import code_mower.github_app.snapshot_builder, code_mower.github_app.steward; "
+                "assert 'code_mower.github_app.reconciler' not in sys.modules"
+            ),
+            str(gh_app_dir),
+        ]
+        acyclic_env = dict(os.environ)
+        acyclic_env["PYTHONPATH"] = os.path.pathsep.join(
+            [str(Path(__file__).resolve().parents[1] / "src"), acyclic_env.get("PYTHONPATH", "")]
+        ).rstrip(os.path.pathsep)
+        proc = subprocess.run(acyclic_cmd, env=acyclic_env, capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, f"circular import detected: {proc.stderr}")
         for helper_name in (
             "_evaluate_ci_evidence",
             "_resolve_builder_and_needed_lanes",

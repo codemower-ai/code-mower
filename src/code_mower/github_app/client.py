@@ -55,7 +55,8 @@ from .profiles import (
     assert_managed_pr_ops_label,
     validate_shadow_status_context,
 )
-from .steward import STEWARD_CI_COMMENT_MARKER
+
+STEWARD_CI_COMMENT_MARKER = "<!-- CODE_MOWER_STEWARD_CI -->"
 
 MAX_API_RESPONSE_BYTES = 8 * 1024 * 1024
 DEFAULT_MAX_ETAG_ENTRIES = 4096

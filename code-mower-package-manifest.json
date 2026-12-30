@@ -2089,6 +2089,11 @@
     },
     {
       "kind": "core",
+      "source": "src/code_mower/github_app/snapshot_builder.py",
+      "target": "src/code_mower/github_app/snapshot_builder.py"
+    },
+    {
+      "kind": "core",
       "source": "src/code_mower/github_app/state_store.py",
       "target": "src/code_mower/github_app/state_store.py"
     },
