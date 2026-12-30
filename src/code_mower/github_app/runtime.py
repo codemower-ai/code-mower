@@ -14,9 +14,36 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from .auth import (
+    GitHubAppAuthError,
+    GitHubAppRateLimitError,
+    InstallationPermissionError,
+    InstallationRevokedError,
+    MutationsHaltedError,
+    RepositoryNotAllowedError,
+)
+from .client import GitHubAPIError
+
 if TYPE_CHECKING:
     from .policy_parity import RepoPolicy
     from .state_store import GateStateStore
+
+MAX_HEAD_RACE_RETRIES = 3
+
+_FATAL_AUTH_ERRORS = (
+    InstallationRevokedError,
+    InstallationPermissionError,
+    MutationsHaltedError,
+    RepositoryNotAllowedError,
+)
+
+
+def _transient_error_label(exc: GitHubAPIError | GitHubAppAuthError) -> str:
+    if isinstance(exc, GitHubAPIError):
+        return f"HTTP {exc.status}"
+    if isinstance(exc, GitHubAppRateLimitError):
+        return f"HTTP {exc.http_status}"
+    return "auth_unavailable"
 
 
 @dataclass
@@ -96,6 +123,9 @@ class ReconcilerRuntime:
 
 
 __all__ = [
+    "MAX_HEAD_RACE_RETRIES",
     "ReconcilerRuntime",
+    "_FATAL_AUTH_ERRORS",
     "_RefCountedLock",
+    "_transient_error_label",
 ]
