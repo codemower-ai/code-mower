@@ -33,8 +33,7 @@ ROWS = {
           'test_lineage_consumer_projection.py::ProjectionConsumers::test_custom_prefix_and_no_contract_pass_real_gates_and_status_controller_board'),
     'G': ('test_lineage_consumer_activation.py::ProducerActivation::test_actual_entrypoint_takeover_continuation_then_third_writer',
           'test_lineage_consumer_activation.py::ProducerActivation::test_cumulative_32_rounds_and_overflow_refuse_before_next_launch'),
-    'H': ('test_lineage_producer_artifacts.py::ArtifactTests::test_installed_candidate_supervisor_and_public_readback_business',
-          'test_lineage_producer_artifacts.py::ArtifactTests::test_published_140_refuses_emitted_artifact_before_any_effect'),
+    'H': ('test_lineage_producer_artifacts.py::ArtifactTests::test_installed_candidate_supervisor_and_public_readback_business',),
 }
 
 

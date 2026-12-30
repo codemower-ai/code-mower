@@ -8,7 +8,6 @@ import io
 import json
 import os
 import tempfile
-import subprocess
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -525,51 +524,6 @@ class LocalBuilderRoleAdmissionTests(unittest.TestCase):
                     "--lane", "devin", "--runtime-readiness", "ready"]), 2)
             self.assertNotIn("private malformed", errors.getvalue())
             self.assertEqual(len(errors.getvalue().splitlines()), 1)
-
-    def test_generated_runner_rejects_revoked_policy_before_provider_launch(self):
-        from test_devin_builder_lane import _generate, _FAKE_GIT, _lane_delivery_env
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            generated = root / "generated"
-            _generate(generated)
-            work_root = root / "work"
-            checkout = work_root / "devin/owner__repo"
-            (checkout / ".git/hooks").mkdir(parents=True)
-            (checkout / "code-mower.yml").write_text("role_policy:\n  devin:\n    builder:\n      enabled: false\n")
-            binaries = root / "bin"
-            binaries.mkdir()
-            gh_script = """#!/usr/bin/env bash
-set -eu
-case "$1 $2" in
-  "repo view") printf 'main\n' ;;
-  "pr list") printf '[]\n' ;;
-  "api user") printf 'owner\n' ;;
-  "issue view")
-    case " $* " in
-      *"--json labels"*) printf '["tier:R","builder:devin","dispatched:devin"]\n' ;;
-      *) printf '{"number":12,"title":"Bounded task","body":"Implement the assigned task.","labels":[{"name":"tier:R"}],"author":{"login":"owner"},"comments":[]}\n' ;;
-    esac ;;
-  *) exit 2 ;;
-esac
-"""
-            for name, body in (("git", _FAKE_GIT), ("gh", gh_script),
-                               ("devin", '#!/bin/sh\n: > "$PROVIDER_MARKER"\n')):
-                path = binaries / name
-                path.write_text(body)
-                path.chmod(0o755)
-            marker = root / "provider-ran"
-            result = subprocess.run([str(generated / "tools/lanes/run_mac_lane.sh"), "--lane", "devin",
-                                     "--repo", "owner/repo", "--target", "issue:12", "--max-minutes", "1"],
-                                    cwd=generated, env={**os.environ, **_lane_delivery_env(),
-                                        "LANE_WORK_ROOT": str(work_root), "LANE_TRUSTED_AUTHORS": "owner",
-                                        "PATH": str(binaries) + os.pathsep + os.environ["PATH"],
-                                        "PROVIDER_MARKER": str(marker)},
-                                    capture_output=True, text=True, timeout=30)
-            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-            self.assertIn("repository role policy disables", result.stderr)
-            self.assertFalse(marker.exists())
-            source = (ROOT / "src/code_mower/templates/lanes/run_mac_lane.sh").read_text()
-            self.assertLess(source.index('"${lane_delivery[@]}" admit-builder'), source.index("--reserve-launch"))
 
 
 class RawRemoteRoleAdmissionTests(unittest.TestCase):

@@ -20,8 +20,8 @@ def _render_provider_catalog_json_fallback(data: Mapping[str, Any]) -> str:
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-if __package__ in {None, "", "tools"}:
-    from tools.code_mower_config import (
+if __package__ in {None, ""}:
+    from code_mower.config import (
         ConfigError,
         RenderedPlan,
         SAFE_IDENTIFIER_RE,
@@ -29,12 +29,30 @@ if __package__ in {None, "", "tools"}:
         load_config,
         validate_config,
     )
-    from tools.code_mower_package_paths import (
+    from code_mower.package_paths import (
         DEFAULT_PROVIDER_TEMPLATES,
         _as_mapping,
         load_provider_templates,
         resolve_provider_templates_path,
     )
+    from code_mower.package_content import (
+        cli_commands,
+        _config_template_text,
+        _init_py_text,
+        _pyproject_text,
+        _workflow_template_text,
+    )
+    from code_mower.package_manifest import (
+        DEFAULT_PACKAGE_CONFIG,
+        DEFERRED_PACKAGE_FILES,
+        PACKAGE_FILES,
+        TEMPLATE_FILES,
+    )
+    from code_mower.package_static import STATIC_PACKAGE_FILES
+    try:
+        from code_mower.package_rendering import _render_provider_catalog
+    except ModuleNotFoundError:
+        _render_provider_catalog = _render_provider_catalog_json_fallback
 else:  # pragma: no cover - exercised after package extraction.
     from .config import (
         ConfigError,
@@ -50,83 +68,20 @@ else:  # pragma: no cover - exercised after package extraction.
         load_provider_templates,
         resolve_provider_templates_path,
     )
-
-if __package__ in {None, "", "tools"}:  # pragma: no cover - legacy product-local layout.
-    try:
-        from tools.code_mower_package_content import (
-            cli_commands,
-            _config_template_text,
-            _init_py_text,
-            _lane_template_text,
-            _pyproject_text,
-            _workflow_template_text,
-        )
-    except ModuleNotFoundError:
-        from code_mower.package_content import (
-            cli_commands,
-            _config_template_text,
-            _init_py_text,
-            _lane_template_text,
-            _pyproject_text,
-            _workflow_template_text,
-        )
-else:  # pragma: no cover - exercised after package extraction.
     from .package_content import (
         cli_commands,
         _config_template_text,
         _init_py_text,
-        _lane_template_text,
         _pyproject_text,
         _workflow_template_text,
     )
-
-if __package__ in {None, ""}:
-    from code_mower.package_manifest import (
-        DEFAULT_PACKAGE_CONFIG,
-        DEFERRED_PACKAGE_FILES,
-        PACKAGE_FILES,
-        TEMPLATE_FILES,
-    )
-if __package__ in {None, "", "tools"}:  # pragma: no cover - legacy product-local layout.
-    try:
-        from tools.code_mower_package_manifest import (
-            DEFAULT_PACKAGE_CONFIG,
-            DEFERRED_PACKAGE_FILES,
-            PACKAGE_FILES,
-            TEMPLATE_FILES,
-        )
-    except ModuleNotFoundError:
-        from code_mower.package_manifest import (
-            DEFAULT_PACKAGE_CONFIG,
-            DEFERRED_PACKAGE_FILES,
-            PACKAGE_FILES,
-            TEMPLATE_FILES,
-        )
-else:  # pragma: no cover - exercised after package extraction.
     from .package_manifest import (
         DEFAULT_PACKAGE_CONFIG,
         DEFERRED_PACKAGE_FILES,
         PACKAGE_FILES,
         TEMPLATE_FILES,
     )
-
-if __package__ in {None, "", "tools"}:  # pragma: no cover - legacy product-local layout.
-    try:
-        from tools.code_mower_package_static import STATIC_PACKAGE_FILES
-    except ModuleNotFoundError:
-        from code_mower.package_static import STATIC_PACKAGE_FILES
-else:  # pragma: no cover - exercised after package extraction.
     from .package_static import STATIC_PACKAGE_FILES
-
-if __package__ in {None, "", "tools"}:  # pragma: no cover - legacy product-local layout.
-    try:
-        from tools.code_mower_package_rendering import _render_provider_catalog
-    except ModuleNotFoundError:
-        try:
-            from code_mower.package_rendering import _render_provider_catalog
-        except ModuleNotFoundError:
-            _render_provider_catalog = _render_provider_catalog_json_fallback
-else:  # pragma: no cover - exercised after package extraction.
     from .package_rendering import _render_provider_catalog
 
 
@@ -579,8 +534,6 @@ def materialize_package_plan(
             content = _config_template_text()
         elif target.startswith("templates/workflows/") or target.startswith("src/code_mower/templates/workflows/"):
             content = _workflow_template_text(target)
-        elif target.startswith("templates/lanes/") or target.startswith("src/code_mower/templates/lanes/"):
-            content = _lane_template_text(target)
         else:
             continue
         _write_text(output_dir / target, content, force=force)

@@ -53,7 +53,6 @@ STATIC_PACKAGE_FILES = (
             [
                 "recursive-include src/code_mower/templates *.yml *.yaml *.json",
                 "recursive-include src/code_mower/templates *.md",
-                "recursive-include src/code_mower/templates/lanes *",
                 "include src/code_mower/*.json",
                 "recursive-include templates *.j2 *.json *.md *.yml *.yaml",
                 "recursive-include docs *.md",

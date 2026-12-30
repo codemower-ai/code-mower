@@ -299,18 +299,9 @@ class ReleaseHygienePackagingTests(_ReleaseHygieneBase):
             "reviewer-spend.example.json",
             "slack/app-manifest.json",
             "cursor/BUGBOT.md",
-            "lanes/run_mac_lane.sh",
         ):
             with self.subTest(template=relative_path):
                 self.assertTrue((template_root / relative_path).is_file())
-        self.assertEqual(
-            (ROOT / "tools/reviewer_value_report.example.md").read_text(
-                encoding="utf-8"
-            ),
-            (template_root / "reviewer-value-report.example.md").read_text(
-                encoding="utf-8"
-            ),
-        )
 
     def test_fresh_package_projects_authored_templates_without_drift(self) -> None:
         plan = code_mower_package.render_package_plan(
@@ -339,7 +330,7 @@ class ReleaseHygienePackagingTests(_ReleaseHygieneBase):
                     continue
                 self.assertEqual(target.read_bytes(), authored.read_bytes())
                 projected += 1
-            self.assertGreaterEqual(projected, 16)
+            self.assertGreaterEqual(projected, 8)
 
     def test_schema_ids_are_code_mower_branded(self) -> None:
         schema = json.loads(
@@ -422,7 +413,6 @@ class ReleaseHygienePackagingTests(_ReleaseHygieneBase):
             "src/code_mower/templates/calibration-corpus.example.json",
             "src/code_mower/templates/calibration-corpus.json",
             "src/code_mower/templates/context-packs.example.json",
-            "src/code_mower/templates/lanes/lineage-producer.sh",
             "src/code_mower/templates/reviewer-spend.example.json",
             "src/code_mower/templates/reviewer-value-report.example.md",
             "src/code_mower/templates/slack/app-manifest.json",
@@ -469,95 +459,11 @@ class ReleaseHygienePackagingTests(_ReleaseHygieneBase):
             "src/code_mower/package_rendering.py": "src/code_mower/package_rendering.py",
             "src/code_mower/package_static.py": "src/code_mower/package_static.py",
             "src/code_mower/prompts.py": "src/code_mower/prompts.py",
-            "src/code_mower/versioning.py": "tools/code_mower_versioning.py",
+            "src/code_mower/versioning.py": "src/code_mower/versioning.py",
         }
         for target, source in expected_sources.items():
             with self.subTest(target=target):
                 self.assertEqual(packaged_sources_by_target[target], source)
-
-        self.assertEqual(
-            (ROOT / "src/code_mower/versioning.py").read_text(encoding="utf-8"),
-            (ROOT / "tools/code_mower_versioning.py").read_text(encoding="utf-8"),
-        )
-
-    def test_package_content_legacy_tools_import_falls_back_without_tools_shim(self) -> None:
-        original_path = list(sys.path)
-        saved_modules = {
-            key: sys.modules.get(key)
-            for key in ("tools", "tools.code_mower_package_content")
-            if key in sys.modules
-        }
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            tools_dir = tmp_path / "tools"
-            tools_dir.mkdir()
-            tools_dir.joinpath("__init__.py").write_text("", encoding="utf-8")
-            tools_dir.joinpath("code_mower_package_content.py").write_text(
-                (ROOT / "src/code_mower/package_content.py").read_text(encoding="utf-8"),
-                encoding="utf-8",
-            )
-            try:
-                sys.path.insert(0, str(tmp_path))
-                sys.modules.pop("tools", None)
-                sys.modules.pop("tools.code_mower_package_content", None)
-                legacy_module = __import__(
-                    "tools.code_mower_package_content",
-                    fromlist=["current_alpha_package_spec"],
-                )
-                self.assertEqual(
-                    legacy_module.current_alpha_package_spec("0.6.0b3"),
-                    "code-mower==0.6.0b3",
-                )
-            finally:
-                sys.path[:] = original_path
-                sys.modules.pop("tools", None)
-                sys.modules.pop("tools.code_mower_package_content", None)
-                for key, module in saved_modules.items():
-                    if module is not None:
-                        sys.modules[key] = module
-
-    def test_package_content_legacy_tools_import_is_self_contained_with_tools_shim(
-        self,
-    ) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            tools_dir = tmp_path / "tools"
-            tools_dir.mkdir()
-            tools_dir.joinpath("__init__.py").write_text("", encoding="utf-8")
-            for filename in (
-                "code_mower_package_content.py",
-                "code_mower_versioning.py",
-            ):
-                tools_dir.joinpath(filename).write_text(
-                    (ROOT / "tools" / filename).read_text(encoding="utf-8")
-                    if (ROOT / "tools" / filename).is_file()
-                    else (ROOT / "src/code_mower/package_content.py").read_text(
-                        encoding="utf-8",
-                    ),
-                    encoding="utf-8",
-                )
-
-            completed = subprocess.run(
-                [
-                    sys.executable,
-                    "-c",
-                    (
-                        "from tools import code_mower_package_content as c; "
-                        "print(c.current_alpha_package_spec('0.6.0b3'))"
-                    ),
-                ],
-                cwd=tmp_path,
-                env={"PYTHONPATH": str(tmp_path), "PATH": os.environ.get("PATH", "")},
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-
-        self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertEqual(
-            completed.stdout.strip(),
-            "code-mower==0.6.0b3",
-        )
 
     def test_package_rendering_legacy_fallback_stays_valid_yaml_subset(self) -> None:
         payload = {

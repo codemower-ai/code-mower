@@ -14,16 +14,13 @@ from typing import Any, Mapping
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-if __package__ in {None, "", "tools"}:
+if __package__ in {None, ""}:
     from code_mower import __version__ as CODE_MOWER_VERSION
+    from code_mower import package as code_mower_package
+    from code_mower import versioning as code_mower_versioning
     from code_mower.calibration.arms import DEFAULT_CLI_LANES
+    from code_mower.config import ConfigError, load_config
     from code_mower.provider_capabilities import devin_lane_transport_name
-    from tools import code_mower_package
-    from tools.code_mower_config import ConfigError, load_config
-    try:
-        from tools import code_mower_versioning
-    except ImportError:  # pragma: no cover - package-installed fallback.
-        from code_mower import versioning as code_mower_versioning
 else:  # pragma: no cover - exercised after package extraction.
     from . import __version__ as CODE_MOWER_VERSION
     from .calibration.arms import DEFAULT_CLI_LANES

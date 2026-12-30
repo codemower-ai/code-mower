@@ -406,7 +406,7 @@ except Exception as error:
                 with self.subTest(code=code):
                     event_path.write_text(raw)
                     result = subprocess.run(
-                        [sys.executable, "-I", "-S", str(ROOT / "tools/audit_publication.py"), "publish"],
+                        [sys.executable, "-I", "-S", str(ROOT / "src/code_mower/audit_publication.py"), "publish"],
                         env=env, capture_output=True, text=True, timeout=15,
                     )
                     self.assertEqual(result.returncode, 1)
@@ -628,11 +628,7 @@ class ContractTests(unittest.TestCase):
                 )
                 self.assertFalse(output_path.exists())
 
-        # Standalone tools/audit_publication.py stays byte-identical and stdlib-only under -I -S.
-        self.assertEqual(
-            (ROOT / "src/code_mower/audit_publication.py").read_bytes(),
-            (ROOT / "tools/audit_publication.py").read_bytes(),
-        )
+        # Canonical src/code_mower/audit_publication.py stays stdlib-only under -I -S.
         proc = subprocess.run(
             [
                 sys.executable,
@@ -641,7 +637,7 @@ class ContractTests(unittest.TestCase):
                 "-c",
                 (
                     "import importlib.util; "
-                    f"spec = importlib.util.spec_from_file_location('ap', {str(ROOT / 'tools/audit_publication.py')!r}); "
+                    f"spec = importlib.util.spec_from_file_location('ap', {str(ROOT / 'src/code_mower/audit_publication.py')!r}); "
                     "mod = importlib.util.module_from_spec(spec); "
                     "spec.loader.exec_module(mod); "
                     "assert 'UNCONFIGURED_REVIEWER_LANE' in mod.REFUSAL_CODES.values()"
@@ -1714,9 +1710,7 @@ class ConsumerTests(unittest.TestCase):
             "lane_configs/claude.py",
             "lane_configs/codex.py",
         ):
-            self.assertEqual(
-                (ROOT / "tools" / name).read_bytes(), (ROOT / "src/code_mower" / name).read_bytes()
-            )
+            self.assertTrue((ROOT / "src/code_mower" / name).is_file(), name)
         self.assertEqual(
             (ROOT / "code-mower-package-manifest.json").read_text(),
             package.committed_package_manifest_text(
