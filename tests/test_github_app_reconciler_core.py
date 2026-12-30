@@ -363,6 +363,8 @@ class ReconciliationCoreTests(ReconciliationTestCase):
             head_ref="feat/x",
             base_ref="main",
             updated_at="2026-12-07T00:00:00Z",
+            default_branch="main",
+            changed_files=(ChangedFileMetadata("src/app.py", "modified", 5, 2),),
             check_runs=({"name": "ci", "status": "completed", "conclusion": "success"},),
         )
         verdict = default_metadata_gate_evaluator(label_only)
@@ -432,18 +434,18 @@ class ReconciliationCoreTests(ReconciliationTestCase):
             base_ref="main",
             updated_at="2026-12-07T00:01:00Z",
             default_branch="main",
+            changed_files=(ChangedFileMetadata("src/app.py", "modified", 5, 2),),
             check_runs=(
                 {"name": "ci", "status": "completed", "conclusion": "success"},
                 trusted_check_a,
                 spoofed_check_b,
             ),
         )
-        self.assertEqual(
-            default_metadata_gate_evaluator(
-                pushed_b, trusted_audit_app_slugs=("code-mower-app",)
-            ).state,
-            "pending",
+        verdict_pushed_b = default_metadata_gate_evaluator(
+            pushed_b, trusted_audit_app_slugs=("code-mower-app",)
         )
+        self.assertEqual(verdict_pushed_b.state, "pending")
+        self.assertEqual(verdict_pushed_b.reasons, ("audit_pending",))
 
         # 3. Self-audit exact-HEAD check run from the PR's own builder lane cannot pass gate.
         self_audit_b = PullRequestSnapshot(
@@ -458,6 +460,8 @@ class ReconciliationCoreTests(ReconciliationTestCase):
             head_ref="feat/x",
             base_ref="main",
             updated_at="2026-12-07T00:01:00Z",
+            default_branch="main",
+            changed_files=(ChangedFileMetadata("src/app.py", "modified", 5, 2),),
             check_runs=(
                 {"name": "ci", "status": "completed", "conclusion": "success"},
                 {
@@ -470,12 +474,11 @@ class ReconciliationCoreTests(ReconciliationTestCase):
                 },
             ),
         )
-        self.assertEqual(
-            default_metadata_gate_evaluator(
-                self_audit_b, trusted_audit_app_slugs=("code-mower-app",)
-            ).state,
-            "pending",
+        verdict_self_b = default_metadata_gate_evaluator(
+            self_audit_b, trusted_audit_app_slugs=("code-mower-app",)
         )
+        self.assertEqual(verdict_self_b.state, "pending")
+        self.assertEqual(verdict_self_b.reasons, ("independent_review_required",))
 
     def test_audit_status_and_check_run_forgery_by_untrusted_or_author_is_rejected(self) -> None:
         # 1. By DEFAULT (empty trusted_audit_app_slugs=() and trusted_audit_creators=()),
@@ -524,6 +527,8 @@ class ReconciliationCoreTests(ReconciliationTestCase):
                 head_ref="feat/forge",
                 base_ref="main",
                 updated_at="2026-12-07T00:00:00Z",
+                default_branch="main",
+                changed_files=(ChangedFileMetadata("src/app.py", "modified", 5, 2),),
                 check_runs=({"name": "ci/unit", "status": "completed", "conclusion": "success"},),
                 commit_statuses=(forged_default_status,),
             )
@@ -545,6 +550,8 @@ class ReconciliationCoreTests(ReconciliationTestCase):
             head_ref="feat/forge",
             base_ref="main",
             updated_at="2026-12-07T00:00:00Z",
+            default_branch="main",
+            changed_files=(ChangedFileMetadata("src/app.py", "modified", 5, 2),),
             check_runs=({"name": "ci/unit", "status": "completed", "conclusion": "success"},),
             commit_statuses=(
                 {
@@ -554,13 +561,12 @@ class ReconciliationCoreTests(ReconciliationTestCase):
                 },
             ),
         )
-        self.assertEqual(
-            default_metadata_gate_evaluator(
-                self_status_snap,
-                trusted_audit_creators=("dev", "dedicated-audit-bot[bot]"),
-            ).state,
-            "pending",
+        verdict_self_status = default_metadata_gate_evaluator(
+            self_status_snap,
+            trusted_audit_creators=("dev", "dedicated-audit-bot[bot]"),
         )
+        self.assertEqual(verdict_self_status.state, "pending")
+        self.assertEqual(verdict_self_status.reasons, ("audit_pending",))
 
         # 3. By DEFAULT, github-actions check runs, untrusted app check runs, and missing-app
         #    check runs MUST ALL be rejected! Only explicit opt-in with a dedicated app passes.
@@ -610,20 +616,21 @@ class ReconciliationCoreTests(ReconciliationTestCase):
                 head_ref="feat/forge-check",
                 base_ref="main",
                 updated_at="2026-12-07T00:00:00Z",
+                default_branch="main",
+                changed_files=(ChangedFileMetadata("src/app.py", "modified", 5, 2),),
                 check_runs=(
                     {"name": "ci/unit", "status": "completed", "conclusion": "success"},
                     forged_check,
                 ),
             )
-            self.assertEqual(default_metadata_gate_evaluator(snap).state, "pending")
-            self.assertEqual(
-                default_metadata_gate_evaluator(
-                    snap,
-                    trusted_audit_app_slugs=("dedicated-audit-app",),
-                    trusted_audit_creators=("dedicated-audit-bot[bot]",),
-                ).state,
-                "pending",
+            verdict_default = default_metadata_gate_evaluator(snap)
+            self.assertEqual((verdict_default.state, verdict_default.reasons), ("pending", ("audit_pending",)))
+            verdict_optin = default_metadata_gate_evaluator(
+                snap,
+                trusted_audit_app_slugs=("dedicated-audit-app",),
+                trusted_audit_creators=("dedicated-audit-bot[bot]",),
             )
+            self.assertEqual((verdict_optin.state, verdict_optin.reasons), ("pending", ("audit_pending",)))
 
         # 4. With explicit opt-in for a dedicated non-github-actions app, untrusted forged check run
         #    arriving AFTER a trusted blocked check run cannot override it.
@@ -639,6 +646,8 @@ class ReconciliationCoreTests(ReconciliationTestCase):
             head_ref="feat/spoof-override",
             base_ref="main",
             updated_at="2026-12-07T00:00:00Z",
+            default_branch="main",
+            changed_files=(ChangedFileMetadata("src/app.py", "modified", 5, 2),),
             check_runs=(
                 {"name": "ci/unit", "status": "completed", "conclusion": "success"},
                 # Trusted 'failure' by dedicated opt-in app MUST remain authoritative!
@@ -664,14 +673,12 @@ class ReconciliationCoreTests(ReconciliationTestCase):
                 },
             ),
         )
-        self.assertEqual(
-            default_metadata_gate_evaluator(
-                trusted_blocked_with_spoof,
-                trusted_audit_app_slugs=("dedicated-audit-app",),
-                trusted_audit_creators=("dedicated-audit-bot[bot]",),
-            ).state,
-            "failure",
+        verdict_spoof = default_metadata_gate_evaluator(
+            trusted_blocked_with_spoof,
+            trusted_audit_app_slugs=("dedicated-audit-app",),
+            trusted_audit_creators=("dedicated-audit-bot[bot]",),
         )
+        self.assertEqual((verdict_spoof.state, verdict_spoof.reasons), ("failure", ("audit_blocked",)))
 
     def test_audit_check_run_ordering_prefers_newer_in_progress_rerun_over_older_completed(
         self,

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import KW_ONLY, dataclass, field
 from typing import Any
 
 from . import policy_parity
@@ -101,6 +101,7 @@ class PullRequestSnapshot:
     head_ref: str
     base_ref: str
     updated_at: str
+    _: KW_ONLY
     default_branch: str = ""
     changed_files: tuple[ChangedFileMetadata | Mapping[str, Any] | tuple[Any, ...] | str, ...] | None = None
     changed_files_incomplete: bool = False
