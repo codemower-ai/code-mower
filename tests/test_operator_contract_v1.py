@@ -1031,7 +1031,6 @@ class OperatorContractV1Tests(unittest.TestCase):
         self.assertIn("does not change an existing Board, telemetry, or cloud schema", text)
 
     def test_contract_artifacts_are_in_package_and_document_inventory(self) -> None:
-        package_manifest = (PACKAGE / "package_manifest.py").read_text(encoding="utf-8")
         for path in (
             "src/code_mower/operator_contract_v1.py",
             "src/code_mower/operator_policy_v1.schema.json",
@@ -1039,7 +1038,7 @@ class OperatorContractV1Tests(unittest.TestCase):
             "src/code_mower/operator_contract_v1.fixtures.json",
             "docs/operator-contract-v1.md",
         ):
-            self.assertIn(path, package_manifest)
+            self.assertTrue((ROOT / path).is_file(), path)
 
         project = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('"docs/operator-contract-v1.md"', project)

@@ -31,7 +31,7 @@ TestPyPI, live package-index propagation, or external provider network calls.
 .venv/bin/python -m ruff check .
 .venv/bin/python -m unittest discover -s tests
 .venv/bin/python -m compileall -q src scripts
-.venv/bin/python -m code_mower.migration release-readiness --json
+.venv/bin/python -m code_mower.release_readiness --json
 .venv/bin/python scripts/smoke_easy_mode.py --code-mower-bin .venv/bin/code-mower --json
 ```
 
@@ -47,7 +47,7 @@ tests. Use the local checkout package spec for ordinary CI and PR work. Add
 TestPyPI/PyPI candidate or release:
 
 ```bash
-.venv/bin/python -m code_mower.migration package-install-rehearsal \
+.venv/bin/python -m code_mower.release_readiness package-install-rehearsal \
   --package-spec . \
   --json
 ```
@@ -76,7 +76,7 @@ before opening a documentation pull request:
 
 ```bash
 .venv/bin/python -m code_mower.docs_lifecycle
-.venv/bin/python -m code_mower.migration release-readiness --json
+.venv/bin/python -m code_mower.release_readiness --json
 ```
 
 After changing canonical ownership, regenerate the committed documentation

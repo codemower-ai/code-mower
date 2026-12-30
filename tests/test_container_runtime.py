@@ -22,7 +22,6 @@ from code_mower import config as code_mower_config
 from code_mower import container_entrypoint
 from code_mower import doctor as code_mower_doctor
 from code_mower import gate_health as code_mower_gate_health
-from code_mower import package_manifest
 from code_mower.doctor_checks import (
     STATUS_FAIL,
     STATUS_PASS,
@@ -1727,31 +1726,6 @@ class ContainerDocsAndPackagingTests(unittest.TestCase):
         docs_readme = (ROOT / "docs" / "README.md").read_text(encoding="utf-8")
         self.assertIn("linux-container-runtime.md", docs_readme)
 
-        packaged_targets = {target for _, target, _ in package_manifest.PACKAGE_FILES}
-        for target in (
-            "src/code_mower/container_entrypoint.py",
-            "src/code_mower/doctor_checks/container.py",
-            "docs/linux-container-runtime.md",
-            "docker/runtime.Dockerfile",
-            "docker/compose.yaml",
-            "docker/compose.secrets.yaml",
-        ):
-            self.assertIn(target, packaged_targets)
-
-        committed_manifest = json.loads(
-            (ROOT / "code-mower-package-manifest.json").read_text(encoding="utf-8")
-        )
-        committed_targets = {entry["target"] for entry in committed_manifest["files_written"]}
-        for target in (
-            "src/code_mower/container_entrypoint.py",
-            "src/code_mower/doctor_checks/container.py",
-            "docs/linux-container-runtime.md",
-            "docker/runtime.Dockerfile",
-            "docker/compose.yaml",
-            "docker/compose.secrets.yaml",
-        ):
-            self.assertIn(target, committed_targets)
-
         pyproject_text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('dependencies = ["PyYAML>=6.0", "packaging>=23.2"]', pyproject_text)
         self.assertIn('"docs/linux-container-runtime.md"', pyproject_text)
@@ -1760,13 +1734,6 @@ class ContainerDocsAndPackagingTests(unittest.TestCase):
         self.assertIn("include docker/runtime.Dockerfile", manifest_in)
         self.assertIn("include docker/compose.yaml", manifest_in)
         self.assertIn("include docker/compose.secrets.yaml", manifest_in)
-
-        package_static_text = (ROOT / "src" / "code_mower" / "package_static.py").read_text(
-            encoding="utf-8"
-        )
-        self.assertIn('"include docker/runtime.Dockerfile"', package_static_text)
-        self.assertIn('"include docker/compose.yaml"', package_static_text)
-        self.assertIn('"include docker/compose.secrets.yaml"', package_static_text)
 
 
 if __name__ == "__main__":

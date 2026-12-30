@@ -10,7 +10,8 @@ from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from code_mower import cli, config, next_steps, package_rendering, participants, session
+from code_mower import cli, config, next_steps, participants, session
+from tests import legacy_config_fixtures as package_rendering
 
 
 STARTER = Path(__file__).resolve().parents[1] / "src/code_mower/templates/code-mower.example.yml"
@@ -264,7 +265,7 @@ class SessionTests(unittest.TestCase):
         self.assertTrue(builder_lineage.admit(lineage, "claude"))
 
     def test_antigravity_opt_in_merge_authority_third_peer_parity_and_workflows(self):
-        from code_mower import package, pr_ops
+        from code_mower import pr_ops, provider_templates as package
         from code_mower.provider_registry import REFERENCE_PROVIDERS
 
         expected_hygiene = {

@@ -270,13 +270,6 @@ class BoardObservationTests(unittest.TestCase):
 
         visit(payload)
 
-    def test_packaged_contract_files_are_declared(self) -> None:
-        from code_mower.package_manifest import PACKAGE_FILES
-
-        targets = {target for _source, target, _mode in PACKAGE_FILES}
-        assert "src/code_mower/board_observation.py" in targets
-        assert "src/code_mower/board_observation.schema.json" in targets
-
 
 if __name__ == "__main__":
     unittest.main()

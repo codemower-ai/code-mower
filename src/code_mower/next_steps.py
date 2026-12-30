@@ -13,24 +13,22 @@ from typing import Any, Mapping
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
-if __package__ in {None, ""}:
     from code_mower import __version__ as CODE_MOWER_VERSION
-    from code_mower import package as code_mower_package
+    from code_mower import provider_templates as code_mower_provider_templates
     from code_mower import versioning as code_mower_versioning
     from code_mower.calibration.arms import DEFAULT_CLI_LANES
     from code_mower.config import ConfigError, load_config
     from code_mower.provider_capabilities import devin_lane_transport_name
-else:  # pragma: no cover - exercised after package extraction.
+else:
     from . import __version__ as CODE_MOWER_VERSION
     from .calibration.arms import DEFAULT_CLI_LANES
     from .provider_capabilities import devin_lane_transport_name
-    from . import package as code_mower_package
+    from . import provider_templates as code_mower_provider_templates
     from .config import ConfigError, load_config
     from . import versioning as code_mower_versioning
 
 
-DEFAULT_PROVIDER_TEMPLATES = code_mower_package.DEFAULT_PROVIDER_TEMPLATES
+DEFAULT_PROVIDER_TEMPLATES = code_mower_provider_templates.DEFAULT_PROVIDER_TEMPLATES
 DEFAULT_PROFILE = "recommended"
 PUBLIC_REPO_URL = code_mower_versioning.PUBLIC_REPO_URL
 GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -135,7 +133,7 @@ def current_alpha_package_spec(version: str = CODE_MOWER_VERSION) -> str:
 
 def _starter_profiles() -> frozenset[str]:
     try:
-        starter = load_config(code_mower_package.packaged_starter_config_path())
+        starter = load_config(code_mower_provider_templates.packaged_starter_config_path())
     except (OSError, ConfigError):
         return frozenset()
     profiles = starter.get("profiles")
@@ -422,15 +420,6 @@ def _advanced_steps(
 ) -> list[dict[str, Any]]:
     steps: list[dict[str, Any]] = [
         {
-            "id": "wrapper-rehearsal",
-            "title": "Compare standalone package behavior with any repo-local Code Mower tools",
-            "command": "code-mower migration wrapper-rehearsal --repo-path . --json",
-            "why": (
-                "Gives existing product repos a shadow-mode migration check before "
-                "they replace mirrored tool files with a pinned standalone package."
-            ),
-        },
-        {
             "id": "package-install-rehearsal",
             "title": "Prove the package-installed path in a fresh toy repo",
             "command": (
@@ -642,7 +631,7 @@ def render_next_steps_text(payload: Mapping[str, Any]) -> str:
 
 def _resolve_provider_templates(path_text: str | None) -> Path:
     if path_text is None:
-        return code_mower_package.resolve_provider_templates_path(DEFAULT_PROVIDER_TEMPLATES)
+        return code_mower_provider_templates.resolve_provider_templates_path(DEFAULT_PROVIDER_TEMPLATES)
     return Path(path_text)
 
 
@@ -671,7 +660,7 @@ def main(argv: list[str] | None = None) -> int:
             config = load_config(Path(config_path))
             templates = {"profiles": config.get("profiles"), "provider_templates": config.get("lanes")}
         else:
-            templates = code_mower_package.load_provider_templates(
+            templates = code_mower_provider_templates.load_provider_templates(
                 _resolve_provider_templates(args.provider_templates)
             )
         payload = build_next_steps(

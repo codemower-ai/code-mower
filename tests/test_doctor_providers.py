@@ -13,7 +13,7 @@ from code_mower.devin_readiness import selected_devin_transport
 from code_mower.doctor_checks.devin import devin_effective_lanes
 from code_mower.doctor_checks.providers import check_lane_runtime
 from code_mower.doctor_checks.runner import run_doctor
-from code_mower.package_rendering import _render_yaml
+from tests.legacy_config_fixtures import _render_yaml
 from code_mower.provider_capabilities import devin_lane_transport_name
 
 

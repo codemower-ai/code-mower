@@ -12,7 +12,6 @@ from code_mower import policy_spec
 from code_mower.github_app import GitHubAppClient, GitHubAppConfig, InstallationTokenProvider, PermissionProfileError, RawHttpResponse, Reconciler, RepositoryAllowlist, compute_webhook_signature, get_profile, policy_parity, pr_comments, worker_api
 from code_mower.github_app.audit_dispatch import AuditDispatchKey, AuditVerdictPayload
 from code_mower.github_app.state_store import GateStateStore
-from code_mower.package_manifest import PACKAGE_FILES
 
 REPO, SHA_A, SHA_B, SHA_C, DIGEST = "acme/widget", "a" * 40, "b" * 40, "c" * 40, "d" * 64
 BOT_LOGIN, WORKER_TOKEN = "code-mower-gate[bot]", "worker-comment-mirror-tok"
@@ -382,7 +381,6 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
         )
         for name in exported:
             self.assertIs(getattr(worker_api, name), getattr(pr_comments, name), name)
-        self.assertIn("src/code_mower/github_app/pr_comments.py", {t for _, t, _ in PACKAGE_FILES})
         self.assertEqual(pr_comments.blocked_findings_comment_marker("codex"), "<!-- CODE_MOWER_BLOCKED_FINDINGS:codex -->")
         self.assertIsNotNone(pr_comments.render_blocked_findings_pr_comment(_verdict("pass", head_sha=SHA_A)))
         orig_slots = pr_comments._COMMENT_SYNC_SLOTS

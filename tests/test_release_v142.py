@@ -16,7 +16,6 @@ import tempfile
 import unittest
 
 from code_mower import __version__, release_metadata, release_readiness, versioning
-from code_mower import package as package_module
 
 ROOT = Path(__file__).resolve().parents[1]
 CURRENT_RELEASE = release_metadata.load_release_metadata(ROOT)
@@ -350,10 +349,6 @@ class VersionIdentityTests(unittest.TestCase):
     def test_source_version_matches_release_metadata(self):
         self.assertEqual(__version__, CURRENT_VERSION)
 
-    def test_committed_manifest_version_matches_source(self):
-        manifest = package_module.generate_committed_package_manifest(ROOT)
-        self.assertEqual(manifest["package"]["version"], __version__)
-
     def test_release_tag_for_current_version(self):
         self.assertEqual(release_readiness._release_tag_for_version(__version__), CURRENT_TAG)
 
@@ -642,7 +637,7 @@ from contextlib import redirect_stdout, redirect_stderr
 sys.meta_path = [f for f in sys.meta_path if '__editable__' not in str(f)]
 sys.path.insert(0, sys.argv[1])
 import code_mower
-from code_mower import cli, package
+from code_mower import cli
 from code_mower.config import load_config
 assert Path(code_mower.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve())
 assert code_mower.__version__ == sys.argv[2]

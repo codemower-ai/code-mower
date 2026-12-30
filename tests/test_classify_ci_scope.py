@@ -96,7 +96,7 @@ class ClassifyCiScopeTests(unittest.TestCase):
         self.assertEqual((sc_cli.run_board, sc_cli.run_graph_containment, sc_cli.run_release_rehearsal), (True, True, True))
         for startup_path in (
             "src/code_mower/init.py", "src/code_mower/doctor.py", "src/code_mower/smoke.py",
-            "src/code_mower/migration.py", "src/code_mower/versioning.py", "src/code_mower/integration_plugins.py",
+            "src/code_mower/release_readiness.py", "src/code_mower/versioning.py", "src/code_mower/integration_plugins.py",
         ):
             sc_startup = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", startup_path)), REPO_ROOT)
             self.assertTrue(sc_startup.run_release_rehearsal, msg=startup_path)

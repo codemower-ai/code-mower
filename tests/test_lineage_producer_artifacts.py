@@ -9,7 +9,6 @@ import sys
 import tempfile
 import unittest
 
-from code_mower import package
 from lineage_producer_fixtures import ACCEPTED_BASELINE
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -133,9 +132,6 @@ class ArtifactTests(unittest.TestCase):
             tree = ast.parse((ROOT/path).read_text())
             if path != 'src/code_mower/lane_handoff.py':
                 self.assertIsInstance(tree.body[-1], ast.If)
-
-        expected = package.committed_package_manifest_text(package.generate_committed_package_manifest(ROOT))
-        self.assertEqual(expected, (ROOT/"code-mower-package-manifest.json").read_text())
 
     def test_installed_candidate_supervisor_and_public_readback_business(self):
         program = f'''

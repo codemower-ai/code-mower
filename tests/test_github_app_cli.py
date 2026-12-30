@@ -47,7 +47,6 @@ from code_mower.github_app import (
     parse_repo_allowlist_modes,
     parse_webhook_event,
 )
-from code_mower.package_manifest import PACKAGE_FILES
 
 
 class CliServerAndPackagingTests(unittest.TestCase):
@@ -398,12 +397,6 @@ class CliServerAndPackagingTests(unittest.TestCase):
         self.assertEqual(server.posted_statuses, [])
 
     def test_package_manifest_and_dockerfile_invariants(self) -> None:
-        targets = {target for _src, target, _kind in PACKAGE_FILES}
-        for path in (ROOT / "src/code_mower/github_app").glob("*.py"):
-            rel = path.relative_to(ROOT).as_posix()
-            self.assertIn(rel, targets)
-        self.assertIn("docs/github-app-setup.md", targets)
-        self.assertIn("docker/gate.Dockerfile", targets)
         manifest_in = (ROOT / "MANIFEST.in").read_text(encoding="utf-8")
         self.assertIn("include docker/gate.Dockerfile", manifest_in)
 

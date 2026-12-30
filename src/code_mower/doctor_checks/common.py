@@ -11,29 +11,14 @@ from .models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_WARN, DoctorCh
 if __package__ in {None, ""}:
     module_dir = Path(__file__).resolve().parent
     sys.path.insert(0, str(module_dir.parents[1]))
-    if module_dir.parent.name == "code_mower":  # pragma: no cover - direct package path.
-        from code_mower import config as code_mower_config
-        from code_mower import local_llm_profiles
-        from code_mower import package as code_mower_package
-        from code_mower import secrets as code_mower_secrets
-    else:  # pragma: no cover - extracted direct CLI path.
-        from tools import (
-            code_mower_config,
-            code_mower_package,
-            code_mower_secrets,
-            local_llm_profiles,
-        )
-elif __package__.startswith("tools"):
-    from .. import (
-        code_mower_config,
-        code_mower_package,
-        code_mower_secrets,
-        local_llm_profiles,
-    )
-else:  # pragma: no cover - exercised after package extraction.
+    from code_mower import config as code_mower_config
+    from code_mower import local_llm_profiles
+    from code_mower import provider_templates as code_mower_provider_templates
+    from code_mower import secrets as code_mower_secrets
+else:
     from .. import config as code_mower_config
     from .. import local_llm_profiles
-    from .. import package as code_mower_package
+    from .. import provider_templates as code_mower_provider_templates
     from .. import secrets as code_mower_secrets
 
 
@@ -87,7 +72,7 @@ __all__ = [
     "as_mapping",
     "as_sequence",
     "code_mower_config",
-    "code_mower_package",
+    "code_mower_provider_templates",
     "code_mower_secrets",
     "join_names",
     "load_inputs",
@@ -210,7 +195,7 @@ def load_inputs(
             )
 
     try:
-        templates = code_mower_package.load_provider_templates(provider_templates_path)
+        templates = code_mower_provider_templates.load_provider_templates(provider_templates_path)
     except (OSError, code_mower_config.ConfigError) as exc:
         checks.append(
             DoctorCheck(

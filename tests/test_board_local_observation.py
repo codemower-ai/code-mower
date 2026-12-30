@@ -689,12 +689,6 @@ class LocalBoardObservationTests(unittest.TestCase):
                 current_session_resolver=failed,
             ) is None
 
-    def test_packaged_producer_is_declared(self) -> None:
-        from code_mower.package_manifest import PACKAGE_FILES
-
-        targets = {target for _source, target, _mode in PACKAGE_FILES}
-        assert "src/code_mower/board_local_observation.py" in targets
-
 
 if __name__ == "__main__":
     unittest.main()
