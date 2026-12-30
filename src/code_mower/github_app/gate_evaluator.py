@@ -863,7 +863,7 @@ def _evaluate_audit_verdicts_and_p2_cap(
     *,
     label_set: set[str],
     repo_owner: str,
-    passing_checks: Sequence[str],
+    ci_satisfied: bool,
     effective_protected_paths: Sequence[str],
     trusted_audit_app_slugs: Sequence[str] | frozenset[str],
     trusted_audit_creators: Sequence[str] | frozenset[str],
@@ -979,7 +979,7 @@ def _evaluate_audit_verdicts_and_p2_cap(
         if (
             p2_enabled
             and snapshot.repo_policy is not None
-            and passing_checks
+            and ci_satisfied
             and not any(st in {"blocked", "pending"} for st in non_pub_states.values())
             and set(blocked_head_lanes).issubset(pub_blocked_lanes)
             and (
@@ -1012,7 +1012,7 @@ def _evaluate_audit_verdicts_and_p2_cap(
                 label_set=label_set,
                 blocked_head_lanes=blocked_head_lanes,
                 p2_entries=p2_entries,
-                passing_checks=bool(passing_checks),
+                passing_checks=ci_satisfied,
             ),
         )
     return exact_head_verdicts, protected_path_waived, test_integrity_waived
@@ -1251,6 +1251,9 @@ def _evaluate_metadata_gate_core(
             reasons=("ci_pending",),
         )
 
+    ci_required = True if snapshot.repo_policy is None else snapshot.repo_policy.ci_required
+    ci_satisfied = bool(passing_checks) or not ci_required
+
     label_set = set(snapshot.labels)
     effective_protected_paths = (
         tuple(dict.fromkeys((*protected_path_prefixes, *snapshot.repo_policy.protected_paths)))
@@ -1261,7 +1264,7 @@ def _evaluate_metadata_gate_core(
         snapshot,
         label_set=label_set,
         repo_owner=repo_owner,
-        passing_checks=passing_checks,
+        ci_satisfied=ci_satisfied,
         effective_protected_paths=effective_protected_paths,
         trusted_audit_app_slugs=trusted_audit_app_slugs,
         trusted_audit_creators=trusted_audit_creators,
@@ -1272,7 +1275,7 @@ def _evaluate_metadata_gate_core(
         return audit_res
     exact_head_verdicts, protected_path_waived, test_integrity_waived = audit_res
 
-    if not passing_checks:
+    if not ci_satisfied:
         return GateVerdict(
             repo=snapshot.repo,
             pr_number=snapshot.pr_number,

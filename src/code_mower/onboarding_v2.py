@@ -27,6 +27,15 @@ ZERO_WORKFLOW_OBSOLETE_WORKFLOWS: frozenset[str] = frozenset({
 ZERO_WORKFLOW_LOCAL_CLI_AUDIT_WORKFLOWS: frozenset[str] = frozenset({
     "local-cli-audit.yml", "local-audit-request.yml", "local-audit-publication.yml",
 })
+STARTER_CI_WORKFLOW_PATH = ".github/workflows/ci.yml"
+_CHECKOUT_ACTION_PIN = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+_SETUP_PYTHON_ACTION_PIN = "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0"
+MISSING_CI_WARNING = (
+    "No PR CI workflow (.github/workflows/*.yml) was detected. Cloud Gate requires an affirmative CI check "
+    "by default (ci_required: true), so PRs will wait on 'Waiting for affirmative CI evidence' until you add "
+    "a PR CI workflow (e.g. .github/workflows/ci.yml) or set `ci_required: false` in `.code-mower/policy.yml` "
+    "for pure docs/notes repos."
+)
 
 
 @dataclass(frozen=True)
@@ -42,6 +51,7 @@ class RepoEnvironment:
     thin_workflows: tuple[str, ...] = ()
     has_security_md: bool = False
     has_root_security_policy: bool = False
+    ci_ecosystem: str = "generic"
 
     @property
     def has_legacy_workflows(self) -> bool:
@@ -82,6 +92,50 @@ def _has_root_security_policy(root: Path) -> bool:
     return _has_regular_ci_file(root, "", "security.md") or _has_regular_ci_file(root, ".github", "security.md")
 
 
+def detect_ci_ecosystem(repo_root: str | Path) -> str:
+    """Detect primary project ecosystem from top-level non-symlink manifest files."""
+    root = Path(repo_root)
+    for ecosystem, markers in (
+        ("python", ("pyproject.toml", "setup.py", "requirements.txt", "requirements-dev.txt")),
+        ("node", ("package.json",)), ("go", ("go.mod",)), ("rust", ("cargo.toml",)),
+    ):
+        if any(_has_regular_ci_file(root, "", marker) for marker in markers):
+            return ecosystem
+    return "generic"
+
+
+_STARTER_CI_STEPS: dict[str, str] = {
+    "python": (
+        f"      - uses: {_SETUP_PYTHON_ACTION_PIN}\n        with:\n          python-version: '3.12'\n"
+        "      - name: Verify Python syntax and unit tests\n        run: |\n"
+        "          # Customize to install project dependencies and run your test suite (e.g. pytest).\n"
+        "          python -m compileall -q .\n"
+        "          if [ -d tests ]; then python -m unittest discover -s tests; else python -m unittest discover; fi\n"
+    ),
+    "node": (
+        "      - name: Install and test\n        run: |\n"
+        "          if [ -f package-lock.json ]; then npm ci; else npm install; fi\n"
+        "          npm test --if-present\n"
+    ),
+    "go": "      - name: Run tests\n        run: go test ./...\n",
+    "rust": "      - name: Run tests\n        run: cargo test\n",
+    "generic": "      - name: Verify repository\n        run: git status --short\n",
+}
+
+
+def render_starter_ci_workflow(ecosystem: str = "generic") -> str:
+    """Render a minimal, SHA-pinned `.github/workflows/ci.yml` tailored to `ecosystem`."""
+    eco = str(ecosystem or "generic").strip().lower()
+    if eco not in _STARTER_CI_STEPS:
+        raise ValueError(f"unsupported starter CI ecosystem: {ecosystem!r}")
+    return (
+        "name: CI\n\non:\n  pull_request:\n  workflow_dispatch:\n\n"
+        "permissions:\n  contents: read\n\njobs:\n  ci:\n    runs-on: ubuntu-latest\n    steps:\n"
+        f"      - uses: {_CHECKOUT_ACTION_PIN}\n        with:\n          persist-credentials: false\n"
+        f"{_STARTER_CI_STEPS[eco]}"
+    )
+
+
 def _default_branch(root: Path, git_bin: str) -> str:
     def git(*args: str) -> str | None:
         try:
@@ -112,6 +166,8 @@ def detect_repo_environment(
     config, policy = root / "code-mower.yml", root / policy_spec.POLICY_SPEC_PATH
     workflows = root / ".github/workflows"
     legacy, thin, ci = [], [], ()
+    has_git = any((parent / ".git").exists() for parent in (root, *root.parents))
+    default_branch = _default_branch(root, git_bin) if has_git else "main"
     if not workflows.parent.is_symlink() and not workflows.is_symlink() and workflows.is_dir():
         for path in sorted(workflows.iterdir()):
             if path.suffix.lower() not in {".yml", ".yaml"} or path.is_symlink() or not path.is_file():
@@ -122,12 +178,17 @@ def detect_repo_environment(
             elif name == "code-mower.yml":
                 thin.append(path.relative_to(root).as_posix())
         managed = set(legacy + thin)
-        ci = tuple(path for path in _discover_pr_ci_workflows(root, return_paths=True) if path not in managed)
-    has_git = any((parent / ".git").exists() for parent in (root, *root.parents))
+        ci = tuple(
+            path
+            for path in _discover_pr_ci_workflows(
+                root, unconditional_only=True, return_paths=True, default_branches=(default_branch,)
+            )
+            if path not in managed
+        )
     return RepoEnvironment(
         repo_root=str(root),
         repo_slug=_detect_github_repo_slug(root, git_bin=git_bin) if has_git else "",
-        default_branch=_default_branch(root, git_bin) if has_git else "main",
+        default_branch=default_branch,
         ci_workflows=ci,
         available_clis=tuple(name for name in ("gh", "codex", "claude", "agy") if which(name)),
         has_legacy_config=not config.is_symlink() and config.is_file(),
@@ -135,6 +196,7 @@ def detect_repo_environment(
         legacy_workflows=tuple(legacy), thin_workflows=tuple(thin),
         has_security_md=_has_security_md(root),
         has_root_security_policy=_has_root_security_policy(root),
+        ci_ecosystem=detect_ci_ecosystem(root),
     )
 
 
@@ -152,6 +214,9 @@ class ZeroGuessworkPlan:
     security_md_path: str = security_templates.SECURITY_THREAT_MODEL_PATH
     security_md_status: str = "planned"
     security_md_content: str = ""
+    ci_required: bool = True
+    missing_ci_warning: str = ""
+    starter_ci_ecosystem: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -163,10 +228,18 @@ def build_zero_guesswork_plan(
     preset: str = "team",
     workflow_mode: str = "zero_workflow",
     include_security_md: bool = True,
+    ci_required: bool = True,
+    with_starter_ci: bool = False,
 ) -> ZeroGuessworkPlan:
     """Describe the proposed policy and workflow changes without applying them."""
     if not isinstance(env, RepoEnvironment):
         raise ValueError("env must be a RepoEnvironment")
+    if type(ci_required) is not bool:
+        raise ValueError("ci_required must be a boolean")
+    if type(with_starter_ci) is not bool:
+        raise ValueError("with_starter_ci must be a boolean")
+    if with_starter_ci and not ci_required:
+        raise ValueError("choose either with_starter_ci or ci_required=False")
     profile = resolve_policy_profile(default=preset)
     mode = workflow_mode.strip().lower() if isinstance(workflow_mode, str) else ""
     if mode != "zero_workflow":
@@ -175,6 +248,7 @@ def build_zero_guesswork_plan(
         preset=profile.name,
         p2_round_limit=None if profile.name == "solo" else default_p2_round_limit_for_preset(profile),
         gate_publisher="cloud_app",
+        ci_required=ci_required,
     )
     if not include_security_md:
         security_md_status, security_md_content = "skipped", ""
@@ -187,7 +261,11 @@ def build_zero_guesswork_plan(
             repo_slug=env.repo_slug or None,
             has_root_security_policy=env.has_root_security_policy,
         )
-    writes: tuple[tuple[str, str], ...] = ()
+    writes: tuple[tuple[str, str], ...] = (
+        ((STARTER_CI_WORKFLOW_PATH, render_starter_ci_workflow(env.ci_ecosystem)),) if with_starter_ci else ()
+    )
+    missing_ci_warning = MISSING_CI_WARNING if (not env.ci_workflows and ci_required and not with_starter_ci) else ""
+    starter_ci_ecosystem = env.ci_ecosystem if (not env.ci_workflows or with_starter_ci) else ""
     prune = set(env.legacy_workflows).union(env.thin_workflows)
     if security_md_status == "planned":
         sec_ref = (
@@ -196,10 +274,14 @@ def build_zero_guesswork_plan(
             else f"(and {security_templates.SECURITY_THREAT_MODEL_PATH} if kept)"
         )
         commit = f"Commit {policy_spec.POLICY_SPEC_PATH} {sec_ref}" + (
+            f", {STARTER_CI_WORKFLOW_PATH}" if writes else ""
+        ) + (
             " and prune obsolete workflows" if prune else ""
         )
     else:
-        commit = f"Commit {policy_spec.POLICY_SPEC_PATH}" + (" and prune obsolete workflows" if prune else "")
+        commit = f"Commit {policy_spec.POLICY_SPEC_PATH}" + (
+            f" and {STARTER_CI_WORKFLOW_PATH}" if writes else ""
+        ) + (" and prune obsolete workflows" if prune else "")
     shadow_note = (
         (
             "Review the generated docs/SECURITY.md Vulnerability Reporting before committing (configure a private "
@@ -224,6 +306,9 @@ def build_zero_guesswork_plan(
         security_md_path=security_templates.SECURITY_THREAT_MODEL_PATH,
         security_md_status=security_md_status,
         security_md_content=security_md_content,
+        ci_required=ci_required,
+        missing_ci_warning=missing_ci_warning,
+        starter_ci_ecosystem=starter_ci_ecosystem,
     )
 
 
@@ -254,3 +339,36 @@ def prompt_preset_selection(
         if answer in choices or answer in POLICY_PROFILES:
             return choices.get(answer, answer)
     raise ValueError("Expected solo, team or regulated")
+
+
+def prompt_missing_ci_choice(
+    *, ecosystem: str = "generic", input_fn: Callable[[str], str] | None = None,
+    output: Any = None, is_interactive: bool | None = None,
+) -> str:
+    """Prompt on TTY when no PR CI workflow is detected; returns 'starter', 'no_ci', or 'skip'."""
+    if is_interactive is False or (
+        is_interactive is None and input_fn is None and (sys.stdin is None or not sys.stdin.isatty())
+    ):
+        return "skip"
+    read = input if input_fn is None else input_fn
+    print(
+        f"No PR CI workflow (.github/workflows/*.yml) detected; Cloud Gate requires CI by default (ci_required: true).\n"
+        f"1) Write pinned {STARTER_CI_WORKFLOW_PATH} starter workflow ({ecosystem})\n"
+        f"2) Set ci_required: false in .code-mower/policy.yml (pure docs/notes repo)\n"
+        f"3) Skip for now (keep ci_required: true and add CI later)",
+        file=output,
+    )
+    choices = {"1": "starter", "starter": "starter", "2": "no_ci", "no-ci": "no_ci", "no_ci": "no_ci", "3": "skip", "skip": "skip"}
+    for attempt in range(2):
+        print(f"{'Choose CI setup' if not attempt else 'Try 1, 2, or 3'} [3]: ", end="", file=output, flush=True)
+        try:
+            answer = read("").strip().lower()
+        except (EOFError, StopIteration):
+            if not attempt:
+                return "skip"
+            break
+        if not answer:
+            return "skip"
+        if answer in choices:
+            return choices[answer]
+    raise ValueError("Expected 1 (starter), 2 (no-ci), or 3 (skip)")

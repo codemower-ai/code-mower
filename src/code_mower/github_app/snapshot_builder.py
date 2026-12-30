@@ -662,12 +662,18 @@ def build_snapshot(reconciler: Any, slug: str, pr_payload: Mapping[str, Any]) ->
     ]
     ci_st: dict[str, str] = {}
     for st in commit_statuses:
-        if (sctx := str(st.get("context") or "").strip()) and sctx not in ci_st and not _is_internal_code_mower_check(sctx, is_check_run=False):
+        sctx = str(st.get("context") or "").strip()
+        if not _is_internal_code_mower_check(sctx, is_check_run=False) and sctx not in ci_st:
             ci_st[sctx] = str(st.get("state") or "").lower()
+    ci_required = True if repo_policy is None else repo_policy.ci_required
     head_ci_ok = (
         all(str(r.get("status") or "").lower() == "completed" and str(r.get("conclusion") or "").lower() in PASSING_CHECK_CONCLUSIONS for r in ci_cr)
         and all(s == "success" for s in ci_st.values())
-        and (any(str(r.get("conclusion") or "").lower() == "success" for r in ci_cr) or any(s == "success" for s in ci_st.values()))
+        and (
+            not ci_required
+            or any(str(r.get("conclusion") or "").lower() == "success" for r in ci_cr)
+            or any(s == "success" for s in ci_st.values())
+        )
     )
     can_collect_p2 = bool(
         head_ci_ok and repo_policy is not None and repo_policy.p2_round_limit is not None

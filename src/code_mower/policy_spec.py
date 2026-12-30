@@ -28,7 +28,7 @@ else:
 
 POLICY_SPEC_PATH, POLICY_SPEC_VERSION, REGULATED_BASELINE_PROTECTED_PATHS = ".code-mower/policy.yml", 2, ("migrations/", "auth/", "security/")
 POLICY_SPEC_SCHEMA, TRANSLATE_PREVIEW_SCHEMA = "code_mower.policySpec.v2", "code_mower.policyTranslatePreview.v1"
-ALLOWED_TOP_LEVEL_KEYS = frozenset({"version", "preset", "blocking", "lanes", "gate_publisher", "protected_paths", "budgets", "auto_approve", "auto_merge", "publication", "effort", "steward"})
+ALLOWED_TOP_LEVEL_KEYS = frozenset({"version", "preset", "blocking", "lanes", "gate_publisher", "protected_paths", "budgets", "auto_approve", "auto_merge", "publication", "effort", "steward", "ci_required"})
 ALLOWED_AUTO_MERGE_KEYS = frozenset({"enabled", "method", "require_label", "delete_branch"})
 ALLOWED_PUBLICATION_KEYS = frozenset({"include_structured_findings"})
 ALLOWED_STEWARD_KEYS = frozenset({"auto_update_branch", "surface_ci_failures"})
@@ -182,8 +182,11 @@ class PolicySpec:
     docs_only_severities: tuple[str, ...] | None = None
     effort: str | None = None
     steward: StewardPolicy = field(default_factory=StewardPolicy)
+    ci_required: bool = True
 
     def __post_init__(self) -> None:
+        if type(self.ci_required) is not bool:
+            raise PolicySpecError("ci_required must be a boolean")
         if self.publication is _UNSET_PUBLICATION:
             object.__setattr__(self, "publication", PublicationPolicy(include_structured_findings=default_include_structured_findings_for_preset(self.preset, gate_publisher=self.gate_publisher)))
         if self.docs_only_severities is not None:
@@ -238,6 +241,7 @@ class PolicySpec:
             "publication": self.publication.to_dict(),
             **({"effort": self.effort} if self.effort is not None else {}),
             "steward": self.steward.to_dict(),
+            "ci_required": self.ci_required,
         }
 
 
@@ -389,13 +393,16 @@ def parse_policy_spec(raw: Mapping[str, Any]) -> PolicySpec:
         max_diff, max_lines, max_budget = _parse_budgets(raw.get("budgets"))
         max_pr_lines_explicit = isinstance(raw_budgets := raw.get("budgets"), Mapping) and "max_pr_lines" in raw_budgets
         effort = effort_tier.parse_audit_effort(raw["effort"], field_name="effort") if "effort" in raw else None
+        ci_required = raw.get("ci_required", True)
+        if type(ci_required) is not bool:
+            raise PolicySpecError("ci_required must be a boolean")
     except PolicySpecError: raise  # noqa: E701
     except ValueError as exc: raise PolicySpecError(str(exc)) from None  # noqa: E701
     return PolicySpec(
         POLICY_SPEC_VERSION, profile.name, severities, p2_limit, lanes, gate_pub,
         effective_protected_paths, max_diff, max_lines, max_budget, auto_approve=auto_approve,
         auto_merge=auto_merge, publication=publication, max_pr_lines_explicit=max_pr_lines_explicit,
-        docs_only_severities=docs_only_severities, effort=effort, steward=steward,
+        docs_only_severities=docs_only_severities, effort=effort, steward=steward, ci_required=ci_required,
     )
 
 
@@ -427,7 +434,7 @@ def compile_policy_spec_to_config(spec_or_mapping: PolicySpec | Mapping[str, Any
         "auto_merge": spec.auto_merge.to_dict(),
         "publication": spec.publication.to_dict(),
         "steward": spec.steward.to_dict(),
-        "gate": {"publisher": "actions" if spec.gate_publisher == "github_actions" else "cloud_app"},
+        "gate": {"publisher": "actions" if spec.gate_publisher == "github_actions" else "cloud_app", **({"ci_required": False} if not spec.ci_required else {})},
         "merge_authority_excludes_author": True,
         "builder_identity": _canonical_builder_identity(),
         "lanes": {
@@ -471,6 +478,8 @@ def export_cloud_gate_projection(spec_or_mapping: PolicySpec | Mapping[str, Any]
         projection["include_structured_findings"] = True
     if spec.steward.auto_update_branch or spec.steward.surface_ci_failures:
         projection["steward"] = spec.steward.to_dict()
+    if not spec.ci_required:
+        projection["ci_required"] = False
     projection["policy_profile"] = spec.preset
     return projection
 
@@ -478,14 +487,14 @@ def export_cloud_gate_projection(spec_or_mapping: PolicySpec | Mapping[str, Any]
 _UNSET_P2_ROUND_LIMIT: Any = object()
 
 
-def render_policy_yml(preset: str = policy_profiles.DEFAULT_POLICY_PROFILE, *, severities: Sequence[str] | None = None, docs_only_severities: Sequence[str] | None = None, p2_round_limit: int | None = _UNSET_P2_ROUND_LIMIT, lanes: Sequence[str] = DEFAULT_POLICY_LANES, gate_publisher: str = DEFAULT_POLICY_GATE_PUBLISHER, protected_paths: Sequence[str] = (), max_diff_bytes: int = audit_limits.DEFAULT_MAX_DIFF_BYTES, max_pr_lines: int = DEFAULT_MAX_PR_LINES, max_budget_usd: str = "", effort: str | None = None) -> str:
-    """Render a validated `.code-mower/policy.yml` in at most 18 lines."""
+def render_policy_yml(preset: str = policy_profiles.DEFAULT_POLICY_PROFILE, *, severities: Sequence[str] | None = None, docs_only_severities: Sequence[str] | None = None, p2_round_limit: int | None = _UNSET_P2_ROUND_LIMIT, lanes: Sequence[str] = DEFAULT_POLICY_LANES, gate_publisher: str = DEFAULT_POLICY_GATE_PUBLISHER, protected_paths: Sequence[str] = (), max_diff_bytes: int = audit_limits.DEFAULT_MAX_DIFF_BYTES, max_pr_lines: int = DEFAULT_MAX_PR_LINES, max_budget_usd: str = "", effort: str | None = None, ci_required: bool = True) -> str:
+    """Render a compact, validated `.code-mower/policy.yml` (<=18 lines with default options)."""
     blocking: dict[str, Any] = {
         **({"p2_round_limit": p2_round_limit} if p2_round_limit is not _UNSET_P2_ROUND_LIMIT else {}),
         **({"severities": list(severities)} if severities is not None else {}),
         **({"docs_only_severities": list(docs_only_severities)} if docs_only_severities is not None else {}),
     }
-    spec = parse_policy_spec({"version": POLICY_SPEC_VERSION, "preset": preset, "lanes": list(lanes), "gate_publisher": gate_publisher, "protected_paths": list(protected_paths), "blocking": blocking, "budgets": {"max_diff_bytes": max_diff_bytes, "max_pr_lines": max_pr_lines, **({"max_budget_usd": max_budget_usd} if max_budget_usd else {})}, **({"effort": effort} if effort is not None else {})})
+    spec = parse_policy_spec({"version": POLICY_SPEC_VERSION, "preset": preset, "lanes": list(lanes), "gate_publisher": gate_publisher, "protected_paths": list(protected_paths), "blocking": blocking, "budgets": {"max_diff_bytes": max_diff_bytes, "max_pr_lines": max_pr_lines, **({"max_budget_usd": max_budget_usd} if max_budget_usd else {})}, **({"effort": effort} if effort is not None else {}), "ci_required": ci_required})
     base_cf = {p.casefold() for p in _baseline_protected_paths(spec.preset)}
     custom = ", ".join(f'"{p}"' for p in spec.protected_paths if p.casefold() not in base_cf)
     return "\n".join([
@@ -496,6 +505,7 @@ def render_policy_yml(preset: str = policy_profiles.DEFAULT_POLICY_PROFILE, *, s
         *([f"  docs_only_severities: [{', '.join(spec.docs_only_severities)}]"] if spec.docs_only_severities is not None else []),
         f"  p2_round_limit: {'null' if spec.p2_round_limit is None else spec.p2_round_limit}",
         f"lanes: [{', '.join(spec.lanes)}]", f"gate_publisher: {spec.gate_publisher}",
+        *(["ci_required: false"] if not spec.ci_required else []),
         f"protected_paths: [{custom}]", "budgets:",
         f"  max_diff_bytes: {spec.max_diff_bytes}", f"  max_pr_lines: {spec.max_pr_lines}",
         *([f'  max_budget_usd: "{spec.max_budget_usd}"'] if spec.max_budget_usd else []),

@@ -166,7 +166,7 @@ class EffortTierTests(unittest.TestCase):
     def test_policy_spec_config_parity_round_trip(self) -> None:
         field_names = [f.name for f in dataclasses.fields(policy_parity.RepoPolicy)]
         self.assertGreater(field_names.index("effort"), field_names.index("include_structured_findings"))
-        self.assertEqual(field_names[-2:], ["steward_auto_update_branch", "steward_surface_ci_failures"])
+        self.assertEqual(field_names[-3:], ["steward_auto_update_branch", "steward_surface_ci_failures", "ci_required"])
         default_spec = policy_spec.parse_policy_spec({"version": 2, "preset": "team"})
         self.assertEqual((default_spec.effort, "effort" in default_spec.to_dict(), "effort" in policy_spec.export_cloud_gate_projection(default_spec), "effort" in policy_spec.compile_policy_spec_to_config(default_spec)["audit"]), (None, False, False, False))
         for val in effort_tier.EFFORT_POLICY_VALUES:
