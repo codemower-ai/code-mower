@@ -9,7 +9,7 @@ from urllib import parse as url_parse
 import re
 import subprocess
 
-from . import runners, worker, worker_service
+from . import fleet_exec, worker, worker_service
 from .doctor_checks.models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_WARN, DoctorCheck
 from .fleet_web_metadata import _json_or_none, _norm_ver, _vers_equal
 from .github_app.profiles import PROFILES as CLOUD_GATE_PROFILES
@@ -161,8 +161,8 @@ def _check_worker_fleet(*, worker_pool: Mapping[str, Any] | None, worker_enabled
     invalid_host_err: str | None = None
     if remote_host is not None:
         try:
-            remote_host = runners.validate_host(remote_host)
-        except runners.RunnerError:
+            remote_host = fleet_exec.validate_host(remote_host)
+        except fleet_exec.RunnerError:
             invalid_host_err = "invalid worker_host (must be 'local' or a valid SSH host)"
     safe_env = {k: v for k, v in env.items() if k != worker.WORKER_TOKEN_ENV_KEY}
     def _safe_run(*a: Any, **kw: Any) -> subprocess.CompletedProcess[str]:
@@ -192,7 +192,7 @@ def _check_worker_fleet(*, worker_pool: Mapping[str, Any] | None, worker_enabled
             else:
                 try:
                     st = worker_status_fn(remote_host, timeout) if worker_status_fn is not None else worker_service.run_worker_service_status(host=remote_host, run=_safe_run, env=safe_env, home=home)
-                except (worker_service.WorkerServiceError, runners.RunnerError) as exc:
+                except (worker_service.WorkerServiceError, fleet_exec.RunnerError) as exc:
                     st = {"ok": False, "healthy": False, "error": str(exc)}
             host_lbl = "<invalid>" if invalid_host_err is not None else (remote_host or "local")
             ok_svc = st.get("ok") is True and st.get("healthy") is True and st.get("running") is True
@@ -212,9 +212,9 @@ def _check_worker_fleet(*, worker_pool: Mapping[str, Any] | None, worker_enabled
         out.append(DoctorCheck("fleet.worker_smoke", STATUS_SKIP, "skipped (no local worker.env or --worker-host configured)"))
     else:
         try:
-            smoke_timeout = min(runners.MAX_SMOKE_TIMEOUT, max(timeout, runners.DEFAULT_SMOKE_TIMEOUT))
+            smoke_timeout = min(fleet_exec.MAX_SMOKE_TIMEOUT, max(timeout, fleet_exec.DEFAULT_SMOKE_TIMEOUT))
             sm = worker_smoke_fn(remote_host, smoke_timeout) if worker_smoke_fn is not None else worker_service.run_worker_smoke(host=remote_host, timeout=smoke_timeout, run=(_safe_run if remote_host is not None else None), env=safe_env, home=home)
-        except (worker_service.WorkerServiceError, runners.RunnerError) as exc:
+        except (worker_service.WorkerServiceError, fleet_exec.RunnerError) as exc:
             out.append(DoctorCheck("fleet.worker_smoke", STATUS_FAIL, f"worker smoke failed: {exc}"))
         else:
             lanes_map = {str(c.get("provider")): str(c.get("status") or ("ok" if c.get("ok") else "failed")) for c in (sm.get("checks") or ()) if isinstance(c, Mapping) and c.get("provider")}

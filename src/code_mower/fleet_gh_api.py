@@ -16,7 +16,7 @@ import subprocess
 import time
 from typing import Any
 
-from . import runners
+from . import fleet_exec
 from .doctor_checks.github_api import _SAFE_HTTP_STATUS_CODES, _sanitized_http_status
 from .fleet_thin_upgrade import DEFAULT_TIMEOUT
 from .fleet_web_metadata import _json_or_none
@@ -132,8 +132,8 @@ def _default_gh_api(
     sleep_fn, rand_fn = (time.sleep if sleep is None else sleep), (random.random if random_fn is None else random_fn)
     if not (gh_path := shutil.which("gh")): return None, None, "gh CLI not found on PATH"  # noqa: E701
     try:
-        host = runners.validate_host(hostname)
-    except runners.RunnerError as exc:
+        host = fleet_exec.validate_host(hostname)
+    except fleet_exec.RunnerError as exc:
         return None, None, str(exc)
     norm_method = method.strip().upper()
     can_retry = norm_method == "GET" and body is None

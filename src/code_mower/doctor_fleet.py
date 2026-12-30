@@ -25,7 +25,7 @@ import sys
 import tempfile
 import time
 
-from . import __version__, agent_sync_rules, policy_spec as policy_spec, runners, self_update, worker
+from . import __version__, agent_sync_rules, fleet_exec, policy_spec as policy_spec, self_update, worker
 from .doctor_checks import detect_repo_slug
 from .doctor_checks.models import STATUS_FAIL, STATUS_PASS, STATUS_SKIP, STATUS_WARN, DoctorCheck
 from .fleet_gh_api import (
@@ -161,8 +161,8 @@ def _validate_fleet_host(raw: Any, label: str) -> str:
     if cleaned == "local":
         return "local"
     try:
-        return runners.validate_host(cleaned)
-    except runners.RunnerError as exc:
+        return fleet_exec.validate_host(cleaned)
+    except fleet_exec.RunnerError as exc:
         raise ValueError(f"{label} must be 'local' or a valid SSH host") from exc
 def _load_fleet_config(*, fleet_config: Path | None, env: Mapping[str, str], home: Path | None) -> tuple[dict[str, Any], DoctorCheck | None]:
     path = _default_fleet_config_path(fleet_config=fleet_config, env=env, home=home)
@@ -180,24 +180,24 @@ def _load_fleet_config(*, fleet_config: Path | None, env: Mapping[str, str], hom
     if data.get("worker_host") is not None:
         try:
             _validate_fleet_host(data["worker_host"], "worker_host")
-        except (ValueError, runners.RunnerError):
+        except (ValueError, fleet_exec.RunnerError):
             return {}, DoctorCheck("fleet.config", STATUS_FAIL, "invalid fleet config: worker_host must be 'local' or a valid SSH host")
     return data, None
 def _parse_repo_list(raw_values: Sequence[str] | str | None) -> list[str]:
     items = [] if raw_values is None else ([raw_values] if isinstance(raw_values, str) else (list(raw_values) if isinstance(raw_values, Sequence) else None))
     if items is None or any(not isinstance(it, str) for it in items): raise ValueError("fleet repos must be owner/repo strings")  # noqa: E701
     seen: dict[str, str] = {}
-    return [seen.setdefault(s.lower(), s) for it in items for raw in it.split(",") if raw.strip() and (s := runners.validate_repo(raw.strip())).lower() not in seen]
+    return [seen.setdefault(s.lower(), s) for it in items for raw in it.split(",") if raw.strip() and (s := fleet_exec.validate_repo(raw.strip())).lower() not in seen]
 def _default_prune_branch(repo: str, branch: str, expected_sha: str, timeout: float, gh_host: str = "github.com", *, env: Mapping[str, str] | None = None) -> str | None:
     if not (git_path := shutil.which("git")) or not (gh_path := shutil.which("gh")) or not _safe_ref(branch) or not _SHA40_RE.fullmatch(expected_sha): return "git and gh CLIs are required for atomic branch pruning" if (not shutil.which("git") or not shutil.which("gh")) else "invalid branch name or expected SHA"  # noqa: E701
     try:
-        host = runners.validate_host(gh_host)
+        host = fleet_exec.validate_host(gh_host)
         run_env = {**{k: v for k, v in (os.environ if env is None else env).items() if not k.startswith("GIT_")}, "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GH_HOST": host}
         with tempfile.TemporaryDirectory(prefix="cm-prune-") as tmp:
             subprocess.run([git_path, "init", "-q", "--template=", tmp], shell=False, capture_output=True, check=True, timeout=timeout, env=run_env)
             proc = subprocess.run([git_path, "-C", tmp, "-c", "credential.helper=", "-c", f"credential.https://{host}.helper=!{shlex.quote(gh_path)} auth git-credential", "push", f"--force-with-lease=refs/heads/{branch}:{expected_sha}", f"https://{host}/{repo}.git", f":refs/heads/{branch}"], shell=False, capture_output=True, text=True, check=False, timeout=timeout, env=run_env)
-    except (runners.RunnerError, OSError, subprocess.SubprocessError) as exc:
-        return str(exc) if isinstance(exc, runners.RunnerError) else f"atomic branch delete failed: {exc.__class__.__name__}"
+    except (fleet_exec.RunnerError, OSError, subprocess.SubprocessError) as exc:
+        return str(exc) if isinstance(exc, fleet_exec.RunnerError) else f"atomic branch delete failed: {exc.__class__.__name__}"
     return None if proc.returncode == 0 else ("ref moved after inspection" if "stale info" in (proc.stderr or "").lower() else f"atomic git push delete failed (exit {proc.returncode})")
 class _NoRedirect(url_request.HTTPRedirectHandler):
     def redirect_request(self, *_a: Any, **_k: Any) -> None: return None  # noqa: E701
@@ -214,11 +214,13 @@ def _default_http_probe(url: str, timeout: float) -> tuple[int | None, str, str 
     except (url_error.URLError, http.client.HTTPException, TimeoutError, OSError, ssl.SSLError) as exc:
         return None, "", exc.__class__.__name__
 def _default_runner_status(host: str, target_version: str, timeout: float, *, env: Mapping[str, str], home: Path | None) -> Mapping[str, Any]:
+    from . import runners as _runners
+
     def _bounded_run(argv: Sequence[str], **kw: Any) -> subprocess.CompletedProcess[str]:
         safe_e = {k: v for k, v in (env if kw.get("env") is None else kw["env"]).items() if k != worker.WORKER_TOKEN_ENV_KEY}
         return subprocess.run([f"ConnectTimeout={max(1, min(int(timeout), 10))}" if a.startswith("ConnectTimeout=") else a for a in argv], **{**kw, "env": safe_e, "timeout": timeout})
-    try: return runners.run_runners_status(host=(None if host == "local" else host), current_version=target_version, env=env, home=home, run=(_bounded_run if host != "local" else None))  # noqa: E701
-    except runners.RunnerError as exc: return {"ok": False, "host": host, "error": str(exc)}  # noqa: E701
+    try: return _runners.run_runners_status(host=(None if host == "local" else host), current_version=target_version, env=env, home=home, run=(_bounded_run if host != "local" else None))  # noqa: E701
+    except fleet_exec.RunnerError as exc: return {"ok": False, "host": host, "error": str(exc)}  # noqa: E701
 def _resolve_target_release(*, target_version: str | None, offline: bool, timeout: float, gh_api: GhApiFn, pypi_fetcher: Callable[[float], str] | None) -> tuple[str, str | None, DoctorCheck]:
     def _tag_sha(tag: str) -> str | None:
         c, _, _ = gh_api(f"repos/{UPSTREAM_REPO}/commits/refs/tags/{url_parse.quote(tag, safe='')}", timeout=timeout)
@@ -255,9 +257,9 @@ def _check_agent_rules(rules_check_fn: RulesCheckFn | None, *, env: Mapping[str,
 def _probe_runners(runners_host: str | None, *, target_ver: str, timeout: float, offline: bool, runner_status_fn: RunnerStatusFn | None, env: Mapping[str, str], home: Path | None) -> tuple[DoctorCheck, Mapping[str, Any] | None]:
     if not runners_host or (offline and runners_host != "local"): return DoctorCheck("fleet.runners", STATUS_SKIP, f"skipped remote runner host {runners_host} in --offline mode" if (runners_host and offline) else "skipped (no legacy --runners-host configured)"), None  # noqa: E701
     try:
-        host = "local" if runners_host == "local" else runners.validate_host(runners_host)
+        host = "local" if runners_host == "local" else fleet_exec.validate_host(runners_host)
         payload = runner_status_fn(host, target_ver, timeout) if runner_status_fn is not None else _default_runner_status(host, target_ver, timeout, env=env, home=home)
-    except runners.RunnerError as exc:
+    except fleet_exec.RunnerError as exc:
         return DoctorCheck("fleet.runners", STATUS_FAIL, str(exc), detail={"host": runners_host}), None
     if payload.get("ok") is False:
         return DoctorCheck("fleet.runners", STATUS_FAIL, f"runner host {host} probe failed: {payload.get('error', 'unknown error')}", detail={"host": host}), payload
@@ -361,7 +363,7 @@ def _check_claude_oauth_expiry(*, runners_status: Mapping[str, Any] | None = Non
         return DoctorCheck("fleet.claude_oauth_expiry", STATUS_WARN, f"Claude OAuth token expires in {days_rem} days; refresh before expiry ({iso_utc})", detail=detail, remediation="Refresh the Claude OAuth token before expiry and update CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT.")
     return DoctorCheck("fleet.claude_oauth_expiry", STATUS_PASS, f"Claude OAuth token valid (expires in {days_rem} days on {iso_utc})", detail=detail)
 def run_fleet_doctor(*, fleet_repos: Sequence[str] | str | None = None, fleet_config: Path | None = None, prune_merged_branches: bool = False, runners_host: str | None = None, worker_host: str | None = None, skip_worker: bool = False, cloud_gate_url: str | None = None, gate_app_slug: str | None = None, target_version: str | None = None, offline: bool = False, skip_smoke: bool = False, timeout: float = DEFAULT_TIMEOUT, gh_api: GhApiFn | None = None, http_probe: HttpProbeFn | None = None, pypi_fetcher: Callable[[float], str] | None = None, rules_check_fn: RulesCheckFn | None = None, runner_status_fn: RunnerStatusFn | None = None, prune_branch_fn: PruneBranchFn | None = None, worker_status_fn: WorkerProbeFn | None = None, worker_smoke_fn: WorkerProbeFn | None = None, env: Mapping[str, str] | None = None, home: Path | None = None, cwd: Path | None = None) -> FleetReport:
-    started, eff_env, eff_http, gh_host = time.monotonic(), (os.environ if env is None else env), (_default_http_probe if http_probe is None else http_probe), runners.validate_host(str((os.environ if env is None else env).get("GH_HOST") or "github.com").strip() or "github.com")
+    started, eff_env, eff_http, gh_host = time.monotonic(), (os.environ if env is None else env), (_default_http_probe if http_probe is None else http_probe), fleet_exec.validate_host(str((os.environ if env is None else env).get("GH_HOST") or "github.com").strip() or "github.com")
     eff_gh, upstream_gh, eff_prune_fn = ((lambda ep, *, method="GET", timeout=DEFAULT_TIMEOUT: _default_gh_api(ep, method=method, timeout=timeout, hostname=gh_host, env=eff_env)) if gh_api is None else gh_api), ((lambda ep, *, method="GET", timeout=DEFAULT_TIMEOUT: _default_gh_api(ep, method=method, timeout=timeout, hostname="github.com", env={**eff_env, "GH_HOST": "github.com"})) if gh_api is None else gh_api), ((lambda r, b, s, t, h: _default_prune_branch(r, b, s, t, h, env=eff_env)) if prune_branch_fn is None else prune_branch_fn)
     if not math.isfinite(timeout) or timeout <= 0 or timeout > MAX_TIMEOUT or (offline and prune_merged_branches):
         raise ValueError("--prune-merged-branches / --fix-orphans cannot be combined with --offline" if (offline and prune_merged_branches) else f"--timeout must be a finite number between 0 and {int(MAX_TIMEOUT)} seconds")
@@ -394,7 +396,7 @@ def run_fleet_doctor(*, fleet_repos: Sequence[str] | str | None = None, fleet_co
         oauth_worker_host = eff_worker_host
         if oauth_worker_host is None and skip_worker:
             if (raw_env_wh := str(eff_env.get("CODE_MOWER_FLEET_WORKER_HOST") or "").strip()):
-                with suppress(ValueError, runners.RunnerError):
+                with suppress(ValueError, fleet_exec.RunnerError):
                     oauth_worker_host = _validate_fleet_host(raw_env_wh, "CODE_MOWER_FLEET_WORKER_HOST")
             if oauth_worker_host is None and cfg_err is None and isinstance(cfg_wh := cfg.get("worker_host"), str) and cfg_wh.strip():
                 oauth_worker_host = cfg_wh.strip()
@@ -498,7 +500,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if cfg_err is None and isinstance(cfg_wh := cfg.get("worker_host"), str) and cfg_wh.strip():
                     cli_worker_host = cfg_wh.strip()
         report = run_fleet_doctor(fleet_repos=args.fleet_repos, fleet_config=args.fleet_config, prune_merged_branches=bool(args.prune_merged_branches), runners_host=args.runners_host, worker_host=cli_worker_host, skip_worker=bool(args.skip_worker), cloud_gate_url=args.cloud_gate_url, gate_app_slug=args.gate_app_slug, target_version=args.target_version, offline=bool(args.offline), skip_smoke=bool(args.skip_smoke), timeout=float(args.timeout))
-    except (ValueError, runners.RunnerError) as exc:
+    except (ValueError, fleet_exec.RunnerError) as exc:
         print(json.dumps({"schema_version": SCHEMA_VERSION, "mode": "doctor-fleet", "status": STATUS_FAIL, "error": str(exc)}, indent=2, sort_keys=True) if args.json else f"error: {exc}", file=sys.stdout if args.json else sys.stderr)
         return 1
     print(json.dumps(report.as_dict(), indent=2, sort_keys=True) if args.json else render_fleet_text(report), end="\n" if args.json else "")

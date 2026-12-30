@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 from urllib import error as urlerror, parse as urlparse, request as urlrequest
 
-from . import doctor_fleet, runners, self_update, upgrade, worker, worker_drain, worker_service
+from . import doctor_fleet, fleet_exec, self_update, upgrade, worker, worker_drain, worker_service
 
 # Covers 120s worker staleness window + restart + pre-resume draining heartbeats + post-resume convergence heartbeats.
 DEFAULT_WORKER_SETTLE_TIMEOUT_SECONDS = 270.0
@@ -294,7 +294,7 @@ def preflight_worker_host(
                 return None, f"worker host reported missing or invalid version; pass --version {target_version} to pin"
             if self_update._parse_version(nv) > self_update._parse_version(target_version):
                 return None, f"worker version {nv} is ahead of target {target_version}; pass --version {target_version} to pin"
-    except (worker.WorkerError, worker_drain.WorkerDrainError, worker_service.WorkerServiceError, runners.RunnerError, subprocess.SubprocessError, ValueError, OSError) as exc:
+    except (worker.WorkerError, worker_drain.WorkerDrainError, worker_service.WorkerServiceError, fleet_exec.RunnerError, subprocess.SubprocessError, ValueError, OSError) as exc:
         return None, f"worker_status: {_scrub(str(exc), token, env_token)}"
     if on_host_status is not None:
         on_host_status(st_host)
@@ -328,7 +328,7 @@ def preflight_worker_host(
                     return None, f"running worker {old_wid!r} reported invalid version; pass --version {target_version} to pin"
                 if self_update._parse_version(rnv) > self_update._parse_version(target_version):
                     return None, f"running worker version {rnv} is ahead of target {target_version}; pass --version {target_version} to pin"
-        except (worker_drain.WorkerDrainError, ValueError, OSError, runners.RunnerError) as exc:
+        except (worker_drain.WorkerDrainError, ValueError, OSError, fleet_exec.RunnerError) as exc:
             return None, f"drain: {_scrub(str(exc), token, env_token)}"
     return old_wid, None
 
@@ -471,7 +471,7 @@ def _verify_active_drain_and_baseline(
         try:
             req_kw = {"timeout_seconds": min(worker_drain.DEFAULT_REQUEST_TIMEOUT_SECONDS, rem), "_deadline": deadline, "_monotonic": monotonic} if status_fn is worker_drain.fetch_worker_status else {}
             st = status_fn(cp_url, token, allow_insecure_localhost=allow_insecure_localhost, **req_kw)
-        except (worker_drain.WorkerDrainError, ValueError, OSError, runners.RunnerError) as exc:
+        except (worker_drain.WorkerDrainError, ValueError, OSError, fleet_exec.RunnerError) as exc:
             last_err = _scrub(str(exc), token)
         else:
             if float(monotonic()) > deadline:
@@ -547,7 +547,7 @@ def _wait_draining_worker_ready(
         try:
             req_kw = {"timeout_seconds": min(worker_drain.DEFAULT_REQUEST_TIMEOUT_SECONDS, rem), "_deadline": deadline, "_monotonic": monotonic} if status_fn is worker_drain.fetch_worker_status else {}
             st = status_fn(cp_url, token, allow_insecure_localhost=allow_insecure_localhost, **req_kw)
-        except (worker_drain.WorkerDrainError, ValueError, OSError, runners.RunnerError) as exc:
+        except (worker_drain.WorkerDrainError, ValueError, OSError, fleet_exec.RunnerError) as exc:
             need_barrier, confirmed_drain, last_err = True, False, _scrub(str(exc), token)
         else:
             if float(monotonic()) > deadline:

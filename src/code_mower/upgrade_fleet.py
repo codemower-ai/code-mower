@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 from urllib import error as urlerror, request as urlrequest
 
-from . import __version__, doctor_fleet, runners, self_update, worker, worker_drain, worker_service, worker_upgrade
+from . import __version__, doctor_fleet, fleet_exec, self_update, worker, worker_drain, worker_service, worker_upgrade
 
 SCHEMA_VERSION = "code_mower.upgrade_fleet.v1"
 DEFAULT_CLOUD_GATE_TIMEOUT_SECONDS = 180.0
@@ -76,7 +76,7 @@ def resolve_fleet_connection(
         target_env: Path | None = None
         if env_file is not None and (need_file_token or explicit_non_file_url is None):
             raw_ef_str = os.fspath(env_file)
-            target_env = runners._expand_path(env_file, home=(worker_service._home(home, env) if raw_ef_str.startswith("~") else None))
+            target_env = fleet_exec._expand_path(env_file, home=(worker_service._home(home, env) if raw_ef_str.startswith("~") else None))
         elif env_file is None and (need_file_token or check_default_env):
             target_env = worker_service._home(home, env) / worker.DEFAULT_WORKER_ENV_REL
         need_file_url = explicit_non_file_url is None and (
@@ -133,7 +133,7 @@ def resolve_fleet_connection(
                     raise ValueError("ambient CODE_MOWER_WORKER_TOKEN must be bound to the selected control-plane URL (set matching CODE_MOWER_CONTROL_PLANE_URL / CODE_MOWER_CLOUD_GATE_URL, or pass --env-file)")
                 resolved_token = worker._validate_secret_token(env_token, worker.WORKER_TOKEN_ENV_KEY)
         return FleetConnection(gate_url=norm_gate_url, worker_cp_url=(norm_gate_url if not skip_worker else None), worker_token=resolved_token)
-    except (ValueError, runners.RunnerError, worker.WorkerError, worker_drain.WorkerDrainError, worker_service.WorkerServiceError) as exc:
+    except (ValueError, fleet_exec.RunnerError, worker.WorkerError, worker_drain.WorkerDrainError, worker_service.WorkerServiceError) as exc:
         raise _scrub_exc(exc, env_secrets) from None
 
 
@@ -309,7 +309,7 @@ def _resolve_fleet_target_config(
     if len(set(cfg_hosts)) > 1:
         raise ValueError("fleet.json declares conflicting host keys")
     raw_host: str | None = _checked_host(worker_host, "--worker-host") if worker_host is not None else (cfg_hosts[0] if cfg_hosts else None)
-    ssh_host = None if (raw_host is None or raw_host == "local") else runners.validate_host(raw_host)
+    ssh_host = None if (raw_host is None or raw_host == "local") else fleet_exec.validate_host(raw_host)
     return FleetTargetConfig(cfg=cfg, repos=valid_repos, raw_host=raw_host, ssh_host=ssh_host, host_label=(ssh_host or "local"))
 
 
@@ -358,7 +358,7 @@ def _run_installed_cli_doctor(
         raise ValueError("doctor subprocess timeout must be a positive finite number")
     valid_target = self_update.validate_version(target_version)
     valid_repos = doctor_fleet._parse_repo_list(fleet_repos) if fleet_repos is not None else None
-    norm_wh = None if worker_host is None else ("local" if worker_host.strip() == "local" else runners.validate_host(worker_host.strip()))
+    norm_wh = None if worker_host is None else ("local" if worker_host.strip() == "local" else fleet_exec.validate_host(worker_host.strip()))
     py_exe = str(cli_python) if cli_python is not None else self_update.detect_installation().executable
     secrets = _env_secret_values(doc_env)
     strip_keys = _PY_ENV_OVERRIDE_KEYS | (_FLEET_CONFIG_OVERRIDE_ENV_KEYS if fleet_config is not None else frozenset())
@@ -470,7 +470,7 @@ def run_fleet_upgrade_orchestrator(
         )
         if not skip_local and not explicit_ver and self_update._parse_version(__version__) > self_update._parse_version(valid_ver):
             raise ValueError(f"local CLI version {__version__} is ahead of target {valid_ver}; pass --version {valid_ver} to pin")
-    except (ValueError, worker.WorkerError, worker_drain.WorkerDrainError, worker_service.WorkerServiceError, runners.RunnerError, self_update.SelfUpdateError) as exc:
+    except (ValueError, worker.WorkerError, worker_drain.WorkerDrainError, worker_service.WorkerServiceError, fleet_exec.RunnerError, self_update.SelfUpdateError) as exc:
         raise _scrub_exc(exc, env_secrets) from None
 
     def _scrub_all(msg: str) -> str:
@@ -542,7 +542,7 @@ def run_fleet_upgrade_orchestrator(
     def _probe_live_cli(*, lock: bool = True) -> str:
         info = self_update.detect_installation()
         cli_venv = self_update._cli_venv_root(info) if lock else None
-        with (runners._venv_upgrade_lock(cli_venv, timeout_seconds=30.0) if cli_venv is not None else nullcontext()):
+        with (fleet_exec._venv_upgrade_lock(cli_venv, timeout_seconds=30.0) if cli_venv is not None else nullcontext()):
             live = self_update._verify_installed_version(info, run=runner, env=safe_env)
         if live is None:
             raise self_update.SelfUpdateError("unable to verify installed CLI version")
@@ -786,7 +786,7 @@ def main_fleet_upgrade(args: Any) -> int:
             env_file=args.env_file, allow_insecure_localhost=bool(args.allow_insecure_localhost), skip_local=bool(args.skip_local),
             skip_cloud_gate=bool(args.skip_cloud_gate), skip_worker=bool(args.skip_worker), skip_doctor=bool(args.skip_doctor), skip_smoke=bool(args.skip_smoke),
         )
-    except (ValueError, OSError, worker.WorkerError, worker_drain.WorkerDrainError, worker_service.WorkerServiceError, runners.RunnerError, self_update.SelfUpdateError) as exc:
+    except (ValueError, OSError, worker.WorkerError, worker_drain.WorkerDrainError, worker_service.WorkerServiceError, fleet_exec.RunnerError, self_update.SelfUpdateError) as exc:
         msg = worker_upgrade._scrub(str(exc), *_env_secret_values(os.environ))
         print(json.dumps({"schema_version": SCHEMA_VERSION, "mode": "apply" if args.apply else "dry-run", "ok": False, "status": "error", "error": msg}, indent=2, sort_keys=True) if args.json else f"error: {_strip_ctrl(msg)}", file=sys.stdout if args.json else sys.stderr)
         return 2
