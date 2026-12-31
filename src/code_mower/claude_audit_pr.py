@@ -418,6 +418,8 @@ class DiffContext:
     # "the working tree".
     fetched_base_ref: str = ""
     changed_files_decodable: bool = True
+    omitted_deleted_files: int = 0
+    omitted_deleted_lines: int = 0
 
     @property
     def policy_changed_files(self) -> Optional[Tuple[str, ...]]:
@@ -431,6 +433,11 @@ class DiffContext:
         yield self.was_truncated
 
     def diagnostics(self) -> str:
+        omitted_part = (
+            f"; omitted_deleted_files={self.omitted_deleted_files} ({self.omitted_deleted_lines} lines)"
+            if self.omitted_deleted_files > 0
+            else ""
+        )
         return (
             f"requested={self.requested_max_bytes} bytes; "
             f"hard_limit={self.hard_limit_bytes} bytes; "
@@ -438,6 +445,7 @@ class DiffContext:
             f"included={self.included_diff_bytes} bytes; "
             f"adaptive_expanded={'yes' if self.adaptive_expanded else 'no'}; "
             f"truncated={'yes' if self.was_truncated else 'no'}"
+            f"{omitted_part}"
         )
 
 
@@ -1111,6 +1119,94 @@ class _FetchedHeadMismatchWithBase(FetchedHeadMismatch):
         self.fetched_base_ref = fetched_base_ref
 
 
+_RAW_DIFF_HEADER_RE = re.compile(
+    r"^:(?P<old_mode>[0-7]{6}) (?P<new_mode>[0-7]{6}) [0-9a-f]{4,64} [0-9a-f]{4,64} (?P<status>[ACDMRTUXB][0-9]*)$"
+)
+_REGULAR_FILE_MODES = frozenset({"100644", "100755"})
+
+
+def _parse_raw_deleted_regular_files(raw: bytes) -> tuple[tuple[str, ...], bool]:
+    """Parse `git diff --raw --find-renames -z` for pure regular-file deletions; fail closed."""
+    if not raw or not raw.endswith(b"\x00"):
+        return (), True
+    tokens = raw[:-1].split(b"\x00")
+    deleted: list[str] = []
+    seen_deleted: set[str] = set()
+    has_non_deleted = False
+    idx, total = 0, len(tokens)
+    while idx < total:
+        try:
+            match = _RAW_DIFF_HEADER_RE.fullmatch(tokens[idx].decode("ascii"))
+        except UnicodeDecodeError:
+            return (), True
+        if match is None:
+            return (), True
+        status = match.group("status")
+        path_count = 2 if status[0] in ("R", "C") else 1
+        if idx + path_count >= total:
+            return (), True
+        try:
+            paths = [tokens[idx + offset].decode("utf-8", errors="strict") for offset in range(1, path_count + 1)]
+        except UnicodeDecodeError:
+            return (), True
+        if any(not p for p in paths):
+            return (), True
+        if status == "D":
+            path = paths[0]
+            if (
+                match.group("old_mode") not in _REGULAR_FILE_MODES
+                or match.group("new_mode") != "000000"
+                or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path)
+                or path in seen_deleted
+            ):
+                return (), True
+            seen_deleted.add(path)
+            deleted.append(path)
+        else:
+            has_non_deleted = True
+        idx += 1 + path_count
+    return tuple(deleted), has_non_deleted
+
+
+def _parse_deleted_numstat(raw: bytes, expected_paths: tuple[str, ...]) -> Optional[Dict[str, Optional[int]]]:
+    """Parse `git diff --numstat --find-renames --diff-filter=D -z` strictly against `expected_paths`."""
+    if not raw or not raw.endswith(b"\x00"):
+        return None
+    counts: Dict[str, Optional[int]] = {}
+    for entry in raw[:-1].split(b"\x00"):
+        parts = entry.split(b"\t", 2)
+        if len(parts) != 3:
+            return None
+        added_b, deleted_b, path_b = parts
+        try:
+            path = path_b.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            return None
+        if not path or path in counts:
+            return None
+        if added_b == b"-" and deleted_b == b"-":
+            counts[path] = None
+        elif added_b == b"0" and deleted_b.isascii() and deleted_b.isdigit():
+            counts[path] = int(deleted_b)
+        else:
+            return None
+    return counts if set(counts) == set(expected_paths) else None
+
+
+def _format_deleted_files_summary(deleted_counts: Mapping[str, Optional[int]]) -> tuple[str, int]:
+    """Render a compact deterministic deleted-files summary for Claude diff context."""
+    ordered = sorted(deleted_counts)
+    total_lines = sum(c for c in deleted_counts.values() if c is not None)
+    lines = [
+        f"# Deleted-only files omitted from unified diff ({len(ordered)} file(s), "
+        f"{total_lines} line(s) removed; paths retained in changed_files):"
+    ]
+    for path in ordered:
+        count = deleted_counts[path]
+        lines.append(f"# - {path} (binary)" if count is None else f"# - {path} (-{count} {'line' if count == 1 else 'lines'})")
+    return "\n".join(lines) + "\n", total_lines
+
+
 def _build_diff_context(
     local_repo: Path,
     pr_number: int,
@@ -1166,11 +1262,52 @@ def _build_diff_context(
         ["-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", diff_range],
     )
     changed_files, changed_files_decodable = code_mower_policy_profiles.decode_nul_git_paths(changed_files_raw)
+
     included_diff, full_diff_bytes, was_truncated = _run_git_limited(
         local_repo,
         ["diff", "--find-renames", "--ignore-submodules=none", "--unified=80", diff_range],
         max_bytes=hard_limit,
     )
+    omitted_deleted_files = 0
+    omitted_deleted_lines = 0
+    if changed_files_decodable and (was_truncated or full_diff_bytes > max_diff_bytes):
+        raw_status = _run_git_bytes(
+            local_repo,
+            ["-c", "core.quotePath=false", "diff", "--raw", "--find-renames", "--ignore-submodules=none", "-z", diff_range],
+        )
+        deleted_paths, has_non_deleted = _parse_raw_deleted_regular_files(raw_status)
+        if deleted_paths:
+            numstat_raw = _run_git_bytes(
+                local_repo,
+                ["-c", "core.quotePath=false", "diff", "--numstat", "--find-renames", "--diff-filter=D", "--ignore-submodules=none", "-z", diff_range],
+            )
+            deleted_counts = _parse_deleted_numstat(numstat_raw, deleted_paths)
+            if deleted_counts:
+                summary_text, cand_deleted_lines = _format_deleted_files_summary(deleted_counts)
+                summary_bytes = len(summary_text.encode("utf-8"))
+                if summary_bytes > hard_limit:
+                    cand_diff, cand_truncated = _clip_bytes(summary_text, hard_limit)
+                    cand_full_bytes = summary_bytes
+                elif not has_non_deleted:
+                    cand_diff, cand_full_bytes, cand_truncated = summary_text, summary_bytes, False
+                elif summary_bytes + 1 >= hard_limit:
+                    cand_diff = summary_text.rstrip() + "\n\n[diff truncated by claude-audit wrapper]\n"
+                    cand_full_bytes, cand_truncated = summary_bytes + 1, True
+                else:
+                    remaining_limit = hard_limit - summary_bytes - 1
+                    non_deleted_diff, non_deleted_bytes, cand_truncated = _run_git_limited(
+                        local_repo,
+                        ["diff", "--find-renames", "--diff-filter=d", "--ignore-submodules=none", "--unified=80", diff_range],
+                        max_bytes=remaining_limit,
+                    )
+                    if non_deleted_diff or cand_truncated:
+                        cand_diff = f"{summary_text}\n{non_deleted_diff}"
+                        cand_full_bytes = summary_bytes + 1 + non_deleted_bytes
+                    else:
+                        cand_diff, cand_full_bytes = summary_text, summary_bytes
+                if not cand_truncated and (was_truncated or cand_full_bytes < full_diff_bytes):
+                    included_diff, full_diff_bytes, was_truncated = cand_diff, cand_full_bytes, False
+                    omitted_deleted_files, omitted_deleted_lines = len(deleted_counts), cand_deleted_lines
     adaptive_expanded = (
         full_diff_bytes > max_diff_bytes
         and full_diff_bytes <= hard_limit
@@ -1188,6 +1325,8 @@ def _build_diff_context(
         adaptive_expanded=adaptive_expanded,
         fetched_base_ref=fetched_base_ref,
         changed_files_decodable=changed_files_decodable,
+        omitted_deleted_files=omitted_deleted_files,
+        omitted_deleted_lines=omitted_deleted_lines,
     )
 
 

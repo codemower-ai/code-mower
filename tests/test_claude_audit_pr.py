@@ -1176,6 +1176,118 @@ class ClaudeAuditPrTests(unittest.TestCase):
         pos_cfg = cap.ClaudeAuditConfig("tok", {"owner/repo": Path.cwd()}, "claude", "sonnet", "3.00")
         self.assertEqual((pos_cfg.max_budget_usd, pos_cfg.effort), ("3.00", "high"))
 
+    def test_build_diff_context_omits_deleted_file_bodies_and_preserves_renames_and_guardrails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            def _git(*args: str) -> str:
+                return cap.subprocess.run(
+                    ["git", "-c", "user.name=T", "-c", "user.email=t@e.invalid", *args],
+                    cwd=str(repo), check=True, capture_output=True, text=True,
+                ).stdout.strip()
+
+            _git("init", "-b", "main")
+            (repo / "src").mkdir()
+            big_body = "".join(f"legacy_line_{i} = {'x' * 60}\n" for i in range(400))
+            (repo / "src" / "huge_legacy.py").write_text(big_body, encoding="utf-8")
+            (repo / "src" / "old_bin.dat").write_bytes(b"\x00\x01\x02\x03")
+            (repo / "src" / "keep.py").write_text("value = 1\n", encoding="utf-8")
+            (repo / "src" / "renamed_old.py").write_text("".join(f"line_{i} = {i}\n" for i in range(25)), encoding="utf-8")
+            _git("add", "-A")
+            _git("commit", "-m", "base")
+            base_sha = _git("rev-parse", "HEAD")
+
+            # 1) Pure deletion cleanup PR with huge removed file does NOT trigger truncation,
+            # while a small deletion that fits within max_diff_bytes preserves full removed lines.
+            _git("checkout", "-b", "feat/pure-delete")
+            (repo / "src" / "huge_legacy.py").unlink()
+            (repo / "src" / "old_bin.dat").unlink()
+            _git("add", "-A")
+            _git("commit", "-m", "purge legacy files")
+            pure_sha = _git("rev-parse", "HEAD")
+            with mock.patch.object(cap, "_fetch_base_sha_for_diff", return_value=base_sha), mock.patch.object(cap, "_fetch_pr_head_sha_for_diff", return_value=pure_sha):
+                pure_ctx = cap._build_diff_context(repo, 1, base_sha, 1000, pure_sha, 2000)
+                small_budget_ctx = cap._build_diff_context(repo, 1, base_sha, 200_000, pure_sha, 200_000)
+            self.assertEqual(small_budget_ctx.omitted_deleted_files, 0)
+            self.assertIn("-legacy_line_0", small_budget_ctx.diff)
+            self.assertFalse(pure_ctx.was_truncated)
+            self.assertEqual(set(pure_ctx.changed_files), {"src/huge_legacy.py", "src/old_bin.dat"})
+            self.assertEqual((pure_ctx.omitted_deleted_files, pure_ctx.omitted_deleted_lines), (2, 400))
+            self.assertIn("# Deleted-only files omitted from unified diff (2 file(s), 400 line(s) removed", pure_ctx.diff)
+            self.assertIn("# - src/huge_legacy.py (-400 lines)", pure_ctx.diff)
+            self.assertIn("# - src/old_bin.dat (binary)", pure_ctx.diff)
+            self.assertNotIn("legacy_line_0", pure_ctx.diff)
+            self.assertIn("omitted_deleted_files=2 (400 lines)", pure_ctx.diagnostics())
+            # Guardrail still permits blocking findings citing the deleted file path.
+            del_finding = cap.parse_structured_claude_verdict(_payload(
+                verdict="blocked",
+                summary="Deleted module still imported by active callers across the package causing immediate ImportError.",
+                findings=[_finding(severity="P1", file="src/huge_legacy.py", line=1, title="Active caller still imports deleted module")],
+            ))
+            self.assertIsNone(cap._claude_verdict_guardrail_reason(del_finding, pure_ctx.changed_files))
+
+            # 2) Mixed add + modify + rename + huge delete keeps rename & edits in diff and omits only pure deleted body.
+            _git("checkout", "-b", "feat/mixed", base_sha)
+            (repo / "src" / "huge_legacy.py").unlink()
+            (repo / "src" / "keep.py").write_text("value = 2\n", encoding="utf-8")
+            (repo / "src" / "added.py").write_text("fresh = True\n", encoding="utf-8")
+            _git("mv", "src/renamed_old.py", "src/renamed_new.py")
+            (repo / "src" / "renamed_new.py").write_text("".join(f"line_{i} = {i}\n" for i in range(24)) + "line_24 = 999\n", encoding="utf-8")
+            _git("add", "-A")
+            _git("commit", "-m", "mixed cleanup and rename")
+            mixed_sha = _git("rev-parse", "HEAD")
+            with mock.patch.object(cap, "_fetch_base_sha_for_diff", return_value=base_sha), mock.patch.object(cap, "_fetch_pr_head_sha_for_diff", return_value=mixed_sha):
+                mixed_ctx = cap._build_diff_context(repo, 2, base_sha, 2000, mixed_sha, 4000)
+            self.assertFalse(mixed_ctx.was_truncated)
+            self.assertEqual((mixed_ctx.omitted_deleted_files, mixed_ctx.omitted_deleted_lines), (1, 400))
+            self.assertIn("# - src/huge_legacy.py (-400 lines)", mixed_ctx.diff)
+            self.assertNotIn("legacy_line_0", mixed_ctx.diff)
+            self.assertNotIn("# - src/renamed_old.py", mixed_ctx.diff)
+            self.assertIn("rename from src/renamed_old.py", mixed_ctx.diff)
+            self.assertIn("rename to src/renamed_new.py", mixed_ctx.diff)
+            self.assertIn("+value = 2", mixed_ctx.diff)
+            self.assertIn("+fresh = True", mixed_ctx.diff)
+            self.assertTrue({"src/huge_legacy.py", "src/renamed_old.py", "src/renamed_new.py"}.issubset(set(mixed_ctx.changed_files)))
+
+            # 3) Non-regular deletion (symlink/submodule), control-char paths, and undecodable paths fail closed.
+            _git("checkout", "-b", "feat/symlink-base", base_sha)
+            (repo / "src" / "sym.py").symlink_to("keep.py")
+            _git("add", "-A")
+            _git("commit", "-m", "add symlink")
+            sym_base = _git("rev-parse", "HEAD")
+            (repo / "src" / "sym.py").unlink()
+            _git("add", "-A")
+            _git("commit", "-m", "remove symlink")
+            sym_head = _git("rev-parse", "HEAD")
+            with mock.patch.object(cap, "_fetch_base_sha_for_diff", return_value=sym_base), mock.patch.object(cap, "_fetch_pr_head_sha_for_diff", return_value=sym_head):
+                sym_ctx = cap._build_diff_context(repo, 3, sym_base, 10, sym_head, 2000)
+            self.assertEqual(sym_ctx.omitted_deleted_files, 0)
+            self.assertIn("deleted file mode 120000", sym_ctx.diff)
+            for bad_raw in (
+                b":160000 000000 aaaa 0000 D\x00vendor/sub\x00",
+                b":100644 000000 aaaa 0000 D\x00bad/\xff.py\x00",
+                b":100644 000000 aaaa 0000 D\x00bad/\tctrl.py\x00",
+            ):
+                self.assertEqual(cap._parse_raw_deleted_regular_files(bad_raw), ((), True))
+            # 4) Mixed PR whose non-deleted diff still exceeds hard_limit still truncates;
+            # deleting an empty file never turns a complete diff into a truncated/larger one.
+            with mock.patch.object(cap, "_fetch_base_sha_for_diff", return_value=base_sha), mock.patch.object(cap, "_fetch_pr_head_sha_for_diff", return_value=mixed_sha):
+                trunc_ctx = cap._build_diff_context(repo, 4, base_sha, 200, mixed_sha, 250)
+            self.assertTrue(trunc_ctx.was_truncated)
+            _git("checkout", "-b", "feat/empty-del-base", base_sha)
+            (repo / "src" / "empty.py").write_text("", encoding="utf-8")
+            _git("add", "src/empty.py")
+            _git("commit", "-m", "add empty")
+            e_base = _git("rev-parse", "HEAD")
+            (repo / "src" / "empty.py").unlink()
+            (repo / "src" / "keep.py").write_text("value = 3\n", encoding="utf-8")
+            _git("add", "-A")
+            _git("commit", "-m", "rm empty and edit keep")
+            e_head = _git("rev-parse", "HEAD")
+            with mock.patch.object(cap, "_fetch_base_sha_for_diff", return_value=e_base), mock.patch.object(cap, "_fetch_pr_head_sha_for_diff", return_value=e_head):
+                e_ctx = cap._build_diff_context(repo, 5, e_base, 100, e_head, 300)
+            self.assertEqual((e_ctx.was_truncated, e_ctx.omitted_deleted_files), (False, 0))
+
 
 if __name__ == "__main__":
     unittest.main()

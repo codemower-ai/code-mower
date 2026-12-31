@@ -341,6 +341,8 @@ class LocalDiff:
     mode_change_line_counts: Mapping[str, tuple[int, int]] = field(default_factory=dict)
     changed_lines_by_file: Mapping[str, int] = field(default_factory=dict)
     base_behind_commits: int | None = None
+    excluded_deleted_lines: int = 0
+    excluded_deleted_files: int = 0
 
     def summary_dict(self) -> dict[str, int]:
         return {"files": self.files, "insertions": self.insertions, "deletions": self.deletions, "diff_bytes": self.diff_bytes}
@@ -734,19 +736,35 @@ def _raw_z_diff_has_gitlink(raw_output: str | bytes) -> bool:
     return False
 
 
-def _parse_raw_numstat_z(raw_output: bytes, *, changed_lines_out: dict[str, int] | None = None) -> tuple[int, int, int, bool]:
+def _parse_raw_numstat_z(
+    raw_output: bytes,
+    *,
+    changed_lines_out: dict[str, int] | None = None,
+    pure_deletions_out: dict[str, int] | None = None,
+) -> tuple[int, int, int, bool]:
     """Parse combined ``git diff --raw --numstat -z`` bytes into ``(files, ins, dels, has_gitlink)``."""
     tokens = raw_output.split(b"\x00")
     if tokens and not tokens[-1]:
         tokens.pop()
     files = insertions = deletions = 0
     has_gitlink = False
+    raw_deleted: set[bytes] = set()
+    raw_valid = True
     i = 0
     while i < len(tokens) and tokens[i].startswith(b":"):
         parts = tokens[i][1:].split()
         if len(parts) >= 2 and (parts[0] == b"160000" or parts[1] == b"160000"):
             has_gitlink = True
-        i += 3 if (len(parts) >= 5 and parts[4][:1] in (b"R", b"C")) else 2
+        is_pair = len(parts) >= 5 and parts[4][:1] in (b"R", b"C")
+        if len(parts) >= 5 and parts[4] == b"D" and i + 1 < len(tokens):
+            if parts[0] in (b"100644", b"100755") and parts[1] == b"000000":
+                if tokens[i + 1] in raw_deleted:
+                    raw_valid = False
+                else:
+                    raw_deleted.add(tokens[i + 1])
+        i += 3 if is_pair else 2
+    excl_lines = excl_files = 0
+    seen_deleted: set[bytes] = set()
     while i < len(tokens):
         parts = tokens[i].split(b"\t", 2)
         if len(parts) < 3:
@@ -757,6 +775,14 @@ def _parse_raw_numstat_z(raw_output: bytes, *, changed_lines_out: dict[str, int]
         dels = int(parts[1]) if parts[1].isdigit() else 0
         insertions += ins
         deletions += dels
+        if parts[2] != b"" and parts[2] in raw_deleted:
+            is_valid_del = (parts[0] == b"0" and parts[1].isdigit()) or (parts[0] == b"-" and parts[1] == b"-")
+            if is_valid_del and parts[2] not in seen_deleted:
+                seen_deleted.add(parts[2])
+                excl_files += 1
+                excl_lines += dels
+            else:
+                raw_valid = False
         if changed_lines_out is not None:
             raw_path = tokens[i + 2] if parts[2] == b"" and i + 2 < len(tokens) else parts[2]
             try:
@@ -766,6 +792,10 @@ def _parse_raw_numstat_z(raw_output: bytes, *, changed_lines_out: dict[str, int]
             if safe and safe != audit_publication.REDACTED_PATH:
                 changed_lines_out[safe] = changed_lines_out.get(safe, 0) + ins + dels
         i += 3 if parts[2] == b"" else 1
+    if pure_deletions_out is not None:
+        matched = raw_valid and seen_deleted == raw_deleted
+        pure_deletions_out["lines"] = excl_lines if matched else 0
+        pure_deletions_out["files"] = excl_files if matched else 0
     return files, insertions, deletions, has_gitlink
 
 
@@ -1005,7 +1035,7 @@ def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
         _hydrate_partial_clone_diff_objects(toplevel, merge_base_sha, head_sha, iso_env=iso_env)
         numstat_proc = _run_git(
             toplevel,
-            ("diff", "--no-color", "--raw", "--numstat", "-z", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", merge_base_sha, head_sha),
+            ("diff", "--no-color", "--raw", "--numstat", "--find-renames", "-z", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", merge_base_sha, head_sha),
             max_stdout_bytes=MAX_RUNNER_OUTPUT_BYTES,
             text=False,
             extra_env=iso_env,
@@ -1014,7 +1044,10 @@ def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
         if numstat_proc.returncode != 0:
             raise PreflightError("GIT_ERROR", "failed to compute git diff summary")
         raw_changed_lines: dict[str, int] = {}
-        files, insertions, deletions, has_gitlink = _parse_raw_numstat_z(numstat_proc.stdout, changed_lines_out=raw_changed_lines)
+        pure_deletions: dict[str, int] = {}
+        files, insertions, deletions, has_gitlink = _parse_raw_numstat_z(
+            numstat_proc.stdout, changed_lines_out=raw_changed_lines, pure_deletions_out=pure_deletions,
+        )
         changed_lines_by_file = {k: raw_changed_lines[k] for k in sorted(raw_changed_lines)}
 
         diff_proc = _run_git(
@@ -1054,6 +1087,8 @@ def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
         files=files, insertions=insertions, deletions=deletions, diff_bytes=len(diff_text.encode("utf-8")),
         has_gitlink=has_gitlink, mode_change_line_counts=mode_change_line_counts,
         changed_lines_by_file=changed_lines_by_file, base_behind_commits=base_behind_commits,
+        excluded_deleted_lines=pure_deletions.get("lines", 0),
+        excluded_deleted_files=pure_deletions.get("files", 0),
     )
 
 
@@ -2055,7 +2090,9 @@ def run_preflight(
         **({"policy_source": repo_policy.source} if repo_policy.source is not None else {}),
         "diff_summary": diff.summary_dict(), "pr_budget": budget_report.to_dict(),
     }
-    loc, files, limits = budget_report.changed_loc, budget_report.changed_files, budget_report.thresholds
+    loc = max(0, budget_report.changed_loc - diff.excluded_deleted_lines)
+    files = max(0, budget_report.changed_files - diff.excluded_deleted_files)
+    limits = budget_report.thresholds
     exceeded = []
     if loc > limits.max_loc:
         exceeded.append(f"{loc} LOC > {limits.max_loc}")

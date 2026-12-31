@@ -140,6 +140,62 @@ def _has_explicit_file_line_counts(entry: Any) -> bool:
     return False
 
 
+def _is_pure_file_deletion(entry: ChangedFileMetadata) -> bool:
+    """Return True iff entry is a verified pure file removal (status='removed', additions=0)."""
+    return (
+        str(entry.status or "").strip().lower() == "removed"
+        and entry.has_line_counts is True
+        and _as_non_negative_int(entry.additions) == 0
+        and _as_non_negative_int(entry.deletions) is not None
+        and entry.previous_filename is None
+    )
+
+
+def _snapshot_pure_deletion_exclusions(snapshot: PullRequestSnapshot) -> tuple[int, int]:
+    """Return ``(excluded_deleted_lines, excluded_deleted_files)`` when per-file metadata is complete and consistent.
+
+    Fails closed (returns ``(0, 0)``) when changed-file metadata is missing,
+    incomplete, lacks explicit per-file line counts, contains duplicate paths,
+    or disagrees with PR-level totals.
+    """
+    if snapshot.changed_files is None or snapshot.changed_files_incomplete:
+        return (0, 0)
+    if not all(_has_explicit_file_line_counts(item) for item in snapshot.changed_files):
+        return (0, 0)
+    normalized: list[ChangedFileMetadata] = []
+    seen_filenames: set[str] = set()
+    for item in snapshot.changed_files:
+        parsed = _normalize_changed_file_entry(item)
+        if parsed is None or _as_non_negative_int(parsed.additions) is None or _as_non_negative_int(parsed.deletions) is None:
+            return (0, 0)
+        norm_name = parsed.filename.replace("\\", "/")
+        while norm_name.startswith("./"):
+            norm_name = norm_name[2:]
+        norm_name = norm_name.lstrip("/")
+        if not norm_name or norm_name in seen_filenames:
+            return (0, 0)
+        seen_filenames.add(norm_name)
+        normalized.append(parsed)
+    for raw_files in (snapshot.changed_files_count, snapshot.pr_changed_files):
+        if raw_files is not None:
+            expected_files = _as_non_negative_int(raw_files)
+            if expected_files is None or len(normalized) != expected_files:
+                return (0, 0)
+    file_added = sum(entry.additions for entry in normalized)
+    file_deleted = sum(entry.deletions for entry in normalized)
+    for raw_val, actual in (
+        (snapshot.additions, file_added),
+        (snapshot.deletions, file_deleted),
+        (snapshot.pr_changed_lines, file_added + file_deleted),
+    ):
+        if raw_val is not None:
+            expected = _as_non_negative_int(raw_val)
+            if expected is None or actual != expected:
+                return (0, 0)
+    removed = [entry for entry in normalized if _is_pure_file_deletion(entry)]
+    return (sum(entry.deletions for entry in removed), len(removed))
+
+
 def evaluate_snapshot_pr_budget(
     snapshot: PullRequestSnapshot,
     *,
