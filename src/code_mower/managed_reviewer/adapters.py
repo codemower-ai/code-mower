@@ -190,7 +190,7 @@ class OpenAIManagedAdapter(_BaseManagedAdapter):
         choices = payload.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], Mapping):
             return None
-        if choices[0].get("finish_reason") not in (None, "stop"):
+        if choices[0].get("finish_reason") != "stop":
             return None
         msg = choices[0].get("message")
         if not isinstance(msg, Mapping) or msg.get("tool_calls") or msg.get("refusal"):
@@ -214,7 +214,7 @@ class AnthropicManagedAdapter(_BaseManagedAdapter):
         )
 
     def _extract_content(self, payload: Mapping[str, Any]) -> str | None:
-        if payload.get("stop_reason") not in (None, "end_turn"):
+        if payload.get("stop_reason") != "end_turn":
             return None
         blocks = payload.get("content")
         if not isinstance(blocks, list) or any(isinstance(b, Mapping) and b.get("type") == "tool_use" for b in blocks):

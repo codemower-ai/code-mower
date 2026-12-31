@@ -95,7 +95,9 @@ class RoutingAndAdaptersTests(unittest.TestCase):
             parse_managed_review_output("openai", json.dumps({"verdict": "BLOCKED", "findings": [{**finding, "category": "raw code; leak"}]}), allowed_files={finding["file_path"]}),
             parse_managed_review_output("openai", json.dumps({"verdict": "BLOCKED", "findings": [{**finding, "file_path": "other.py"}]}), allowed_files={finding["file_path"]}),
             OpenAIManagedAdapter(api_key="k1", model="gpt-5", transport=lambda *_: _json_resp({"choices": [{"finish_reason": "length", "message": {"content": json.dumps({"verdict": "PASS", "findings": []})}}]})).review(diff),
+            OpenAIManagedAdapter(api_key="k1", model="gpt-5", transport=lambda *_: _json_resp({"choices": [{"message": {"content": json.dumps({"verdict": "PASS", "findings": []})}}]})).review(diff),
             AnthropicManagedAdapter(api_key="k2", model="claude-sonnet", transport=lambda *_: _json_resp({"stop_reason": "max_tokens", "content": [{"type": "text", "text": json.dumps({"verdict": "PASS", "findings": []})}]})).review(diff),
+            AnthropicManagedAdapter(api_key="k2", model="claude-sonnet", transport=lambda *_: _json_resp({"content": [{"type": "text", "text": json.dumps({"verdict": "PASS", "findings": []})}]})).review(diff),
             OpenAIManagedAdapter(api_key="k1", model="gpt-5", transport=lambda *_: (_ for _ in ()).throw(IncompleteRead(b"x"))).review(diff),
         ]
         for res in bad_cases:
