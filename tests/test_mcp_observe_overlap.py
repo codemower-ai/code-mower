@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import io
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -127,11 +131,22 @@ class McpObserveOverlapTests(unittest.TestCase):
             self.assertEqual((offline["status"], offline["coverage"]["complete"]), ("incomplete_coverage", False))
 
             # Default PR fetcher enriches PRs via REST pulls/<n>/files to preserve previous_filename on renames.
+            class _FakePopen:
+                def __init__(self, payload: bytes, rc: int = 0) -> None:
+                    self.stdout = io.BytesIO(payload)
+                    self.returncode: int | None = rc
+                def wait(self, timeout: float | None = None) -> int:
+                    return 0 if self.returncode is None else self.returncode
+                def poll(self) -> int | None:
+                    return self.returncode
+                def kill(self) -> None:
+                    self.returncode = -9
+
             def _fake_gh(argv, *args, **kwargs):
                 if argv[:3] == ["gh", "pr", "list"]:
-                    return subprocess.CompletedProcess(argv, 0, json.dumps([{"number": 5, "title": "Rename", "headRefName": "r", "isCrossRepository": False, "changedFiles": 1}]), "")
-                return subprocess.CompletedProcess(argv, 0, json.dumps([{"filename": "src/new_name.py", "previous_filename": "src/old_name.py"}]), "")
-            with patch("subprocess.run", side_effect=_fake_gh):
+                    return _FakePopen(json.dumps([{"number": 5, "title": "Rename", "headRefName": "r", "isCrossRepository": False, "changedFiles": 1}]).encode())
+                return _FakePopen(json.dumps([{"filename": "src/new_name.py", "previous_filename": "src/old_name.py"}]).encode())
+            with patch("subprocess.Popen", side_effect=_fake_gh):
                 fetched = ov._default_open_prs_fetcher("acme/demo", env={})
             self.assertEqual(ov._pr_changed_paths(fetched[0]), (["src/new_name.py", "src/old_name.py"], True))
 
@@ -214,6 +229,166 @@ class McpObserveOverlapTests(unittest.TestCase):
             self.assertEqual((offline["status"], offline["coverage"]["open_prs_checked"], offline["coverage"]["complete"]), ("incomplete_coverage", False, False))
             self.assertEqual(set(invoked), {"git"})
             self.assertTrue(set(invoked).isdisjoint(FORBIDDEN_CLI_BINS))
+
+    def test_hardening_bounded_gh_malformed_files_and_string_paths(self) -> None:
+        # 1. Streaming byte cap kills an infinite stdout writer early, and timeout kills a descendant holding stdout open.
+        with self.assertRaisesRegex(RuntimeError, "byte limit"):
+            ov._run_bounded_gh_json(
+                [sys.executable, "-c", "import sys\nwhile True:\n    sys.stdout.buffer.write(b'x' * 4096)\n    sys.stdout.buffer.flush()"],
+                timeout=5.0, env={}, max_bytes=1024,
+            )
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "descendant.pid"
+            t0 = time.monotonic()
+            with self.assertRaisesRegex(TimeoutError, "timed out"):
+                ov._run_bounded_gh_json(
+                    [sys.executable, "-c", f"import pathlib, subprocess, sys, time; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8'); time.sleep(30)"],
+                    timeout=1.0, env={}, max_bytes=1024,
+                )
+            self.assertLess(time.monotonic() - t0, 5.0)
+            if os.name == "posix":
+                desc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                deadline = time.monotonic() + 2.0
+                alive = True
+                while time.monotonic() < deadline:
+                    try:
+                        os.kill(desc_pid, 0)
+                    except ProcessLookupError:
+                        alive = False
+                        break
+                    time.sleep(0.05)
+                self.assertFalse(alive)
+        with self.assertRaisesRegex(RuntimeError, "invalid JSON"):
+            ov._run_bounded_gh_json([sys.executable, "-c", ""], timeout=5.0, env={}, max_bytes=1024)
+
+        # 2. Malformed, string-only, renamed-without-previous, duplicate, or inconsistent PR file responses never report complete=True.
+        self.assertEqual(ov._pr_changed_paths({"changedFiles": 1, "files": [{}]}), ([], False))
+        self.assertEqual(ov._pr_changed_paths({"changedFiles": 1, "files": ["src/a.py"]}), ([], False))
+        self.assertEqual(ov._pr_changed_paths({"changedFiles": 1, "files": [{"filename": "../escape"}]}), ([], False))
+        self.assertEqual(ov._pr_changed_paths({"changedFiles": 1, "files": [{"filename": "src/a.py", "previous_filename": "../bad"}]}), (["src/a.py"], False))
+        self.assertEqual(ov._pr_changed_paths({"changedFiles": 1, "files": [{"filename": "src/a.py", "status": "renamed"}]}), (["src/a.py"], False))
+        self.assertEqual(ov._pr_changed_paths({"changedFiles": 1, "files": [{"filename": "src/a.py", "status": "bogus"}]}), (["src/a.py"], False))
+        self.assertEqual(ov._pr_changed_paths({"changedFiles": 2, "files": [{"filename": "src/a.py"}, "bad"]}), (["src/a.py"], False))
+        self.assertEqual(ov._pr_changed_paths({"changedFiles": 2, "files": [{"filename": "src/a.py"}, {"filename": "src/a.py"}]}), (["src/a.py"], False))
+        self.assertEqual(ov._pr_changed_paths({"changedFiles": 1, "files": [{"filename": "src/a.py", "path": "src/b.py"}]}), (["src/a.py", "src/b.py"], False))
+        self.assertEqual(ov._pr_changed_paths({"changedFiles": 1, "files": [123]}), ([], False))
+        self.assertEqual(ov._pr_changed_paths({"files": [{"filename": "src/a.py"}]}), (["src/a.py"], False))
+        self.assertEqual(ov._pr_changed_paths({"changedFiles": True, "files": [{"filename": "src/a.py"}]}), (["src/a.py"], False))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            c1, _, cfg, _ = _setup_two_clones(root)
+            # Malformed PR files or non-Mapping PR entries suppress unconditional all-clear.
+            bad_files_res = ov.check_overlap(
+                workspace_root=c1, mode="planned", paths=["src/no_hit.py"], fleet_config=cfg,
+                open_prs_fetcher=lambda _: [{"number": 11, "title": "Bad", "headRefName": "b", "isCrossRepository": False, "changedFiles": 1, "files": [{}]}],
+                env={},
+            )
+            self.assertEqual((bad_files_res["status"], bad_files_res["coverage"]["open_prs_checked"], bad_files_res["coverage"]["complete"]), ("incomplete_coverage", False, False))
+            malformed_list_res = ov.check_overlap(
+                workspace_root=c1, mode="planned", paths=["src/no_hit.py"], fleet_config=cfg,
+                open_prs_fetcher=lambda _: ["not-a-mapping"],  # type: ignore[list-item]
+                env={},
+            )
+            self.assertEqual((malformed_list_res["status"], malformed_list_res["coverage"]["complete"]), ("incomplete_coverage", False))
+            self.assertIn("open_prs_malformed", malformed_list_res["coverage"]["warnings"])
+
+            # 4. Bare string/bytes/mapping paths raise ValueError instead of splitting into characters.
+            for bad_paths in ("src/shared.py", b"src/shared.py", {"src/shared.py": True}):
+                with self.assertRaisesRegex(ValueError, "sequence of relative path strings"):
+                    ov.check_overlap(workspace_root=c1, mode="planned", paths=bad_paths, fleet_config=cfg, open_prs_fetcher=lambda _: [], env={})  # type: ignore[arg-type]
+
+    def test_hardening_ambiguous_base_same_name_remote_pr_and_linked_worktree(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            c1, c2, cfg, bare = _setup_two_clones(root)
+            _git(c1, "remote", "set-url", "origin", str(bare))
+            _git(c2, "remote", "set-url", "origin", str(bare))
+
+            # 5. Same-name remote branch & open PR at a DIFFERENT commit SHA must NOT be skipped.
+            _git(c2, "checkout", "-q", "-b", "antigravity/shared-name")
+            _commit(c2, "src/shared.py", "v = 99\n", "remote other commit")
+            other_sha = _git(c2, "rev-parse", "HEAD")
+            _git(c2, "push", "-q", "origin", "antigravity/shared-name")
+            _git(c1, "fetch", "-q", "origin")
+            _git(c2, "checkout", "-q", "main")
+            _git(c2, "branch", "-q", "-D", "antigravity/shared-name")
+            _git(c1, "checkout", "-q", "-b", "antigravity/shared-name", "origin/main")
+            _commit(c1, "src/shared.py", "v = 2\n", "local different commit")
+            local_sha = _git(c1, "rev-parse", "HEAD")
+            for c in (c1, c2):
+                _git(c, "remote", "set-url", "origin", "https://github.com/acme/demo.git")
+
+            diff_pr = lambda _r: [  # noqa: E731
+                {"number": 91, "title": "Other SHA PR", "headRefName": "antigravity/shared-name", "headRefOid": other_sha, "isCrossRepository": False, "changedFiles": 1, "files": [{"filename": "src/shared.py"}]},
+                {"number": 92, "title": "Missing SHA PR", "headRefName": "antigravity/shared-name", "isCrossRepository": False, "changedFiles": 1, "files": [{"filename": "src/shared.py"}]},
+            ]
+            res_div = ov.check_overlap(workspace_root=c1, mode="branch", fleet_config=cfg, open_prs_fetcher=diff_pr, env={})
+            self.assertEqual(res_div["status"], "overlap_detected")
+            kinds_div = {o["source_kind"] for o in res_div["overlaps"]}
+            self.assertTrue({"remote_branch", "open_pr"}.issubset(kinds_div))
+            self.assertEqual({o.get("pr_number") for o in res_div["overlaps"] if o["source_kind"] == "open_pr"}, {91, 92})
+
+            # Align origin/antigravity/shared-name to local_sha: matching-SHA self remote & same-repo PR are skipped, fork PR still reported.
+            _git(c1, "remote", "set-url", "origin", str(bare))
+            _git(c2, "remote", "set-url", "origin", str(bare))
+            _git(c1, "push", "-q", "--force", "origin", "antigravity/shared-name")
+            _git(c2, "fetch", "-q", "origin")
+            for c in (c1, c2):
+                _git(c, "remote", "set-url", "origin", "https://github.com/acme/demo.git")
+            same_pr = lambda _r: [{"number": 93, "title": "Self PR", "headRefName": "antigravity/shared-name", "headRefOid": local_sha, "isCrossRepository": False, "changedFiles": 1, "files": [{"filename": "src/shared.py"}]}]  # noqa: E731
+            res_self = ov.check_overlap(workspace_root=c1, mode="branch", fleet_config=cfg, open_prs_fetcher=same_pr, env={})
+            self.assertEqual((res_self["status"], res_self["overlaps"], res_self["coverage"]["complete"]), ("clear", [], True))
+            # Failed file fetch on a self PR still fails closed instead of emitting an unconditional all-clear.
+            bad_self_pr = lambda _r: [{"number": 93, "title": "Self PR", "headRefName": "antigravity/shared-name", "headRefOid": local_sha, "isCrossRepository": False, "changedFiles": 1}]  # noqa: E731
+            res_bad_self = ov.check_overlap(workspace_root=c1, mode="branch", fleet_config=cfg, open_prs_fetcher=bad_self_pr, env={})
+            self.assertEqual((res_bad_self["status"], res_bad_self["coverage"]["open_prs_checked"], res_bad_self["coverage"]["complete"]), ("incomplete_coverage", False, False))
+            # Same-SHA remote override does not collide with its own clean checkout, preserves dirty target paths in auto mode, and explicit HEAD override resolves.
+            res_rem_ov = ov.check_overlap(workspace_root=c1, mode="branch", branch="origin/antigravity/shared-name", fleet_config=cfg, open_prs_fetcher=same_pr, env={})
+            self.assertEqual((res_rem_ov["status"], res_rem_ov["overlaps"], res_rem_ov["coverage"]["complete"]), ("clear", [], True))
+            (c1 / "src/dirty_on_remote_ov.py").write_text("d = 1\n", encoding="utf-8")
+            res_rem_dirty = ov.check_overlap(workspace_root=c1, mode="auto", branch="origin/antigravity/shared-name", fleet_config=cfg, open_prs_fetcher=same_pr, env={})
+            self.assertEqual(set(res_rem_dirty["target_paths"]), {"src/shared.py", "src/dirty_on_remote_ov.py"})
+            (c1 / "src/dirty_on_remote_ov.py").unlink()
+            res_head_ov = ov.check_overlap(workspace_root=c1, mode="branch", branch="HEAD", fleet_config=cfg, open_prs_fetcher=same_pr, env={})
+            self.assertEqual((res_head_ov["status"], res_head_ov["overlaps"], res_head_ov["coverage"]["complete"]), ("clear", [], True))
+            # Unpushed local commit on top of pushed commit does not collide with own behind remote branch or PR.
+            _commit(c1, "src/unpushed_extra.py", "u = 1\n", "unpushed local followup")
+            res_ahead = ov.check_overlap(workspace_root=c1, mode="branch", fleet_config=cfg, open_prs_fetcher=same_pr, env={})
+            self.assertEqual((res_ahead["status"], res_ahead["overlaps"], res_ahead["coverage"]["complete"]), ("clear", [], True))
+
+            # 6. Branch override targeting a branch checked out in a linked worktree does not self-collide, yet still flags dirty edits there.
+            _git(c1, "checkout", "-q", "main")
+            wt1 = root / "c1-linked"
+            _git(c1, "worktree", "add", "-q", "-b", "antigravity/linked", str(wt1), "origin/main")
+            _commit(wt1, "src/linked_only.py", "l = 1\n", "linked worktree edit")
+            res_wt = ov.check_overlap(workspace_root=c1, mode="branch", branch="antigravity/linked", fleet_config=cfg, open_prs_fetcher=lambda _: [], env={})
+            self.assertEqual((res_wt["status"], res_wt["target_paths"], res_wt["overlaps"], res_wt["coverage"]["complete"]), ("clear", ["src/linked_only.py"], [], True))
+            (wt1 / "src/linked_only.py").write_text("l = dirty\n", encoding="utf-8")
+            res_wt_dirty = ov.check_overlap(workspace_root=c1, mode="branch", branch="antigravity/linked", fleet_config=cfg, open_prs_fetcher=lambda _: [], env={})
+            self.assertEqual((res_wt_dirty["status"], {o["source_id"] for o in res_wt_dirty["overlaps"]}), ("overlap_detected", {"c1:wt-1"}))
+            _git(wt1, "checkout", "--", "src/linked_only.py")
+            # Active edit in c1 (on main) still collides with the overridden branch while clean c1-linked stays excluded.
+            (c1 / "src/linked_only.py").write_text("l = 2\n", encoding="utf-8")
+            res_wt_hit = ov.check_overlap(workspace_root=c1, mode="auto", branch="refs/heads/antigravity/linked", fleet_config=cfg, open_prs_fetcher=lambda _: [], env={})
+            self.assertEqual(res_wt_hit["status"], "overlap_detected")
+            self.assertEqual({o["source_id"] for o in res_wt_hit["overlaps"]}, {"c1:wt-0"})
+            (c1 / "src/linked_only.py").unlink()
+
+            # 3. Ambiguous base ref (`refs/heads/origin/main` shadowing `refs/remotes/origin/main`).
+            _git(c1, "branch", "origin/main", "antigravity/linked")
+            # Default base_ref=None resolves refs/remotes/origin/main directly and does NOT suppress committed changes.
+            res_def_base = ov.check_overlap(workspace_root=c1, mode="branch", branch="antigravity/linked", fleet_config=cfg, open_prs_fetcher=lambda _: [], env={})
+            self.assertEqual(res_def_base["target_paths"], ["src/linked_only.py"])
+            self.assertEqual(res_def_base["status"], "overlap_detected")
+            self.assertIn("origin/main", {o["branch"]["text"] for o in res_def_base["overlaps"] if o.get("branch")})
+            # Explicit ambiguous base_ref="origin/main" fails closed with base_ref_ambiguous.
+            res_amb = ov.check_overlap(workspace_root=c1, mode="branch", branch="antigravity/linked", base_ref="origin/main", fleet_config=cfg, open_prs_fetcher=lambda _: [], env={})
+            self.assertEqual((res_amb["status"], res_amb["coverage"]["complete"]), ("incomplete_coverage", False))
+            self.assertIn("self_base_ref_ambiguous", res_amb["coverage"]["warnings"])
+            # Fully qualified base_ref="refs/remotes/origin/main" disambiguates cleanly.
+            res_qual = ov.check_overlap(workspace_root=c1, mode="branch", branch="antigravity/linked", base_ref="refs/remotes/origin/main", fleet_config=cfg, open_prs_fetcher=lambda _: [], env={})
+            self.assertEqual((res_qual["target_paths"], res_qual["coverage"]["complete"]), (["src/linked_only.py"], True))
 
 
 if __name__ == "__main__":
