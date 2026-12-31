@@ -159,18 +159,19 @@ Next milestone priorities tracked on `main` (see
 [Near-Term Roadmap](#near-term-roadmap),
 [BYO-Orchestrator Architecture & Roadmap](byo-orchestrator-architecture.md), and
 [ADR: Vendor-Independent Agent Coordination Protocol](adr-agent-coordination.md)):
-run the compressed `v4.2.0` Observe MCP multi-clone pilot across T3 Code and
-Antigravity alongside a focused **`v4.2.1`** P2 follow-up hardening patch
-(`#1695`, `#1697`, `#1698`, `#1699`, `#1703`, `#1705`, `#1708`) before retiring
-frozen legacy modules (`work_orders.py`, `board*.py`, `supervisor*.py`,
-`operator_store.py`; Board remains a supported user journey until the pilot
-passes); deliver **Agent Coordination Phase 1** (`v4.2.x`: `fleet.json`
-`agents` map, read-only trusted-author marker parser with
-`identity_assurance: "advisory_tier_0"`, and `mower_agent_inbox` /
-`mower_request_status` under `schema_version: "1.1"`); ship **`v4.3.0`** opt-in
-Advise MCP (`--enable-advisory`), `<vendor>/<task-id>` create-only remote
-branch reservations (`>24h` staleness warning + owner-approved `doctor`
-cleanup), preview-first `--apply` coordination helpers, and Tier 1 scoped
+prioritize an urgent **`v4.2.1`** hardening sweep (all 22 findings across
+`#1695`, `#1697`, `#1698`, `#1699`, `#1703`, `#1705`, `#1708` + trust-invariant
+P2 graduation guard) before live Chief-of-Staff use; run the compressed `v4.2.0`
+Observe MCP multi-clone pilot in parallel with legacy decoupling analysis
+(`context_prepare.py`, `cloud_client/operations.py`) before retiring ~16.6k LOC
+of frozen legacy modules (`work_orders.py`, `board*.py`, `supervisor*.py`,
+`operator_store*.py`; Board remains supported until the pilot passes); deliver
+**Agent Coordination Phase 1** (`v4.2.x`: `fleet.json` `agents` map, read-only
+trusted-author marker parser with `identity_assurance: "advisory_tier_0"`, and
+`mower_agent_inbox` / `mower_request_status` under `schema_version: "1.1"`);
+ship **`v4.3.0`** opt-in Advise MCP (`--enable-advisory`), create-only remote
+reservations (`<vendor>/<task-id>`, with proposed `cm-claim/<task-id>` owner
+amendment), preview-first `--apply` coordination helpers, and Tier 1 scoped
 builder credentials; and advance hosted zero-infra audits & managed trial
 (Phase C2 M2–M4 on `managed_reviewer/`) into hosted Streamable HTTP `/api/mcp`
 (**`v4.4.0`** / `codemower.com v2.3.0`).
@@ -482,31 +483,47 @@ Following the completed **Code Mower `v4.2.0`** (`96b6aff2`,
 PyPI, GitHub Releases, Railway Cloud Gate (`owner/*` wildcards), the Mac Studio
 worker host, local CLI, **CodeMower.com** (`05c2468`), and `9/9` zero-workflow
 fleet repos (`0` failed in `code-mower doctor --fleet`), near-term priorities
-focus on four sequenced milestones:
+focus on five sequenced milestones:
 
-1. **Compressed `v4.2.0` Observe MCP multi-clone pilot & `v4.2.1` P2 follow-up
-   hardening (`#1695`, `#1697`, `#1698`, `#1699`, `#1703`, `#1705`, `#1708`):**
-   Run the compressed days-not-weeks live pilot across T3 Code and Antigravity,
-   fix the 7 graduated P2 edge cases in a focused `v4.2.1` hardening patch, and
-   retire frozen legacy modules (`work_orders.py`, `board*.py`, `supervisor*.py`,
-   `operator_store.py`) once the pilot passes (Board remains a supported user
-   journey until then).
-2. **Agent Coordination Phase 1 (`v4.2.x`, locked in
+1. **Priority 1 — Urgent `v4.2.1` hardening sweep & trust-invariant P2
+   graduation guard (`#1695`, `#1697`, `#1698`, `#1699`, `#1703`, `#1705`,
+   `#1708`):** Immediately fix all **22 findings** across the 7 open P2
+   follow-up issues (exact-HEAD validation, workspace containment, provider
+   exclusion, false all-clear prevention, gate publisher trust, PEM redaction,
+   and WIP/worktree resolution) before relying on Observe MCP for live
+   Chief-of-Staff decisions. Harden the severity rubric and graduation rules so
+   findings violating core trust invariants (author exclusion, exact-HEAD
+   verification, authn/authz, workspace isolation, false complete coverage,
+   secret exposure, and financial accounting integrity) are classified `P1` and
+   never auto-graduated at `p2_round_limit`. Keep the `<= 600` LOC PR hard
+   ceiling with `250–400` LOC as a planning target to leave room for fix-round
+   regression tests.
+2. **Compressed `v4.2.0` Observe MCP multi-clone pilot & immediate legacy
+   dependency analysis (parallel):** Run the compressed days-not-weeks live
+   pilot across T3 Code and Antigravity (preserving stale worktree fixtures
+   during the pilot until `incomplete_coverage` is captured before cleanup) in
+   parallel with immediate import/dependency decoupling analysis on retained
+   modules (`context_prepare.py`, `cloud_client/operations.py`) so the ~16.6k
+   LOC of frozen legacy code (`work_orders.py`, `board*.py`, `supervisor*.py`,
+   `operator_store*.py`) can be deleted in dependency-ordered PRs immediately
+   once the pilot passes (Board remains a supported user journey until then).
+3. **Agent Coordination Phase 1 (`v4.2.x`, locked in
    [ADR: Vendor-Independent Agent Coordination Protocol](adr-agent-coordination.md)):**
    Workstation-local `fleet.json` `agents` map, read-only trusted-author marker
    parser (`identity_assurance: "advisory_tier_0"`), and 2 additive Observe
    tools (`mower_agent_inbox`, `mower_request_status`) under
    `schema_version: "1.1"`.
-3. **Opt-in Advise MCP, Branch Reservations & Tier 1 Credentials (`v4.3.0`):**
+4. **Opt-in Advise MCP, Branch Reservations & Tier 1 Credentials (`v4.3.0`):**
    `--enable-advisory` async `mower_preflight` / `mower_council` / job controls
    (locked in [ADR: Code Mower MCP Server](adr-mcp-server.md)),
    `<vendor>/<task-id>` create-only remote branch reservations (`>24h` staleness
-   warning with zero changed files and no PR + owner-approved `doctor` cleanup),
+   warning with zero changed files and no PR + owner-approved `doctor` cleanup;
+   see proposed `cm-claim/<task-id>` amendment),
    preview-first `--apply` coordination CLI helpers, and Tier 1 scoped builder
    credentials (opt-in for `solo`, default-recommended in `doctor` for `team`
    and `regulated`, with existing owner-directed decision rules unchanged; see
    [BYO-Orchestrator Architecture & Roadmap](byo-orchestrator-architecture.md)).
-4. **Hosted Zero-Infra Audits & Managed Trial (Phase C2 M2–M4) -> Hosted
+5. **Hosted Zero-Infra Audits & Managed Trial (Phase C2 M2–M4) -> Hosted
    `/api/mcp` (`v4.4.0`):** Build on the landed OSS `managed_reviewer/`
    scaffold (`#1694`, `#1700`, `#1702`) for ephemeral shadow-only pilot ->
    Observe-only Day-1 Replay -> invite/allowlist trial, followed by hosted

@@ -85,7 +85,7 @@ Embedded as a single-line JSON block inside an HTML comment on a GitHub Issue or
 1. **Deduplication key:** `(repo, target.type, target.number, request_id, kind, to_agent, revision)`—plus `target.head_sha` whenever `verb` is `fix` or `verify`, and an optional monotonic `seq` for repeatable `progress` updates—so `ack`, `progress`, `response`, and `resolve` records never collide with the originating `request`.
 2. **At-least-once safe handling:** Re-observing an identical marker or webhook delivery is a strict no-op (matching `DeliveryDeduplicator` and `IdempotentAuditDispatchLedger`).
 3. **Fail-closed ambiguity:** If multiple distinct `to_agent` targets claim the same `request_id`, or if a `verify` request references a stale `head_sha` (or a `fix` response does not cite both the originating blocked `head_sha` and a newer `resolved_head_sha` on the PR branch), Observe readers surface `ambiguous_claim` / `stale_head_sha` and refuse to report the request as cleanly resolved.
-4. **Branch reservation linkage (`v4.3.x`):** An authorized `implement` request transitions to `In progress` alongside a create-only `<vendor>/<task-id>` branch reservation (`POST /repos/{owner}/{repo}/git/refs`), letting `mower_work_in_progress` correlate request state with real Git activity.
+4. **Branch reservation linkage (`v4.3.x`):** An authorized `implement` request transitions to `In progress` alongside a create-only `<vendor>/<task-id>` branch reservation (`POST /repos/{owner}/{repo}/git/refs`), letting `mower_work_in_progress` correlate request state with real Git activity (see the proposed pre-implementation cross-vendor claim-ref amendment in Section 9).
 
 ### Transient-vs-Blocked Escalation Table
 
@@ -184,3 +184,8 @@ All four consequential owner decisions below are **approved and locked** as of 2
    - **Locked:** Add exactly **2** read-only Observe tools (`mower_agent_inbox`, `mower_request_status`) under an additive post-`v4.2.0` schema bump (`schema_version: "1.1"`), reusing `mower_needs_you` and `mower_work_in_progress`. *Rationale:* Avoids MCP tool bloat and keeps `v4.2.0` shipping on schedule.
 4. **Phase 2 CLI ergonomics (`v4.3.x`):**
    - **Locked:** Keep Phase 1 100% read-only; gate Phase 2 CLI comment helpers behind preview-by-default + explicit `--apply` (matching `code-mower init` / `decide --post`). *Rationale:* Prevents accidental GitHub comment spam or unintended dispatch loops.
+
+### Recommended `v4.3.0` Owner Amendment (Pre-Implementation — Proposed)
+
+- **Cross-vendor reservation race finding (independent T3 review):** Under `<vendor>/<task-id>` branch reservations, two orchestrators simultaneously dispatching the same task to different vendors (for example, `codex/<task-id>` and `antigravity/<task-id>`) create distinct Git refs and both succeed.
+- **Proposed amendment (requires owner confirmation before `v4.3.0` implementation; preserves the locked decisions above transparently until confirmed):** Separate a **vendor-independent create-only claim ref** (for example, `cm-claim/<task-id>` via GitHub Refs API `POST /repos/{owner}/{repo}/git/refs`, failing closed with HTTP `422` across *all* vendors) from the **vendor-attributed implementation branch** (`<vendor>/<task-id>` carrying `CODE_MOWER_BUILDER:<vendor>` provenance), validated by a golden test where two simultaneous cross-vendor claims yield exactly one winner.
