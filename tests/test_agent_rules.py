@@ -20,6 +20,8 @@ class AgentRulesTests(unittest.TestCase):
             "`antigravity`, `claude`, `codex`, `cursor`, `devin`",
             "Do not hand-roll complex parsers", "focused local tests", "docs/upgrade-existing-repo.md",
             ".code-mower/policy.yml", "code-mower policy validate", "Never self-audit", "`team`",
+            "## Owner Decision UX", "**`(Recommended)`** Option 1", "`ask_question`", "`AskUserQuestion`",
+            "`request_user_input`", "Reply 'Go' for Option 1 (Recommended)", "code-mower decide",
         ):
             self.assertIn(expected, first)
         for obsolete in ("code-mower upgrade", "setup-drift", "actionlint"):
