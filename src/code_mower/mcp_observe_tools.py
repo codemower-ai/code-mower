@@ -85,10 +85,13 @@ def _hydrate_pr_from_gh(repo: str, obj: Mapping[str, Any], pr_num: int, *, cache
     if head_sha:
         try:
             af = audit_findings.fetch_audit_findings(repo=repo, pr=pr_num, sha=head_sha, verdicts_dir=cache_root)
-            lane_verdicts = [{"lane": str(ln.get("lane") or ""), "verdict": str(ln.get("verdict") or "").lower(), "head_sha": head_sha} for ln in _seq_maps(af.get("lanes"))]
-            findings = [{**dict(f), "head_sha": head_sha} for f in _seq_maps(af.get("findings"))]
+            af_lanes = _seq_maps(af.get("lanes"))
+            truncated = truncated or any(ln.get("findings_available") is False or ln.get("findings_truncated") is True for ln in af_lanes)
+            lane_verdicts = [{"lane": str(ln.get("lane") or ""), "verdict": str(ln.get("verdict") or "").lower(), "head_sha": head_sha} for ln in af_lanes]
+            vmap = {lv["lane"]: lv["verdict"] for lv in lane_verdicts}
+            findings = [{**dict(f), "head_sha": head_sha, **({"blocking": False} if "blocking" not in f and (gate_state == "ready" or vmap.get(str(f.get("lane") or "")) in _PASS_VERDICTS) else {})} for f in _seq_maps(af.get("findings"))]
         except audit_findings.AuditFindingsError as exc:
-            if exc.code != "NO_VERDICTS_FOUND":
+            if exc.code != "NO_VERDICTS_FOUND" or gate_state == "needs_fix":
                 truncated = True
     return {"repo": repo, "repo_id": repo_id, "pr": pr_num, "head_sha": head_sha, "title": obj.get("title") or "", "branch": head.get("ref") or "", "gate_state": gate_state, "gate_authoritative": bool(gate), "holds": [desc] if (desc and state_raw != "success") else ([] if not owner_hold else ["owner_hold_label"]), "lane_verdicts": lane_verdicts, "findings": findings, "coverage_truncated": truncated}
 
@@ -183,7 +186,8 @@ def build_mower_context_payload(*, repo: str | None = None, workspace_path: Path
     if repo_slug is None and workspace_path is not None and not Path(workspace_path).is_symlink() and Path(workspace_path).is_dir() and (detected := doctor_checks.detect_repo_slug(Path(workspace_path))):
         repo_slug = _validate_repo(detected)
     view, source, lane_authors = _resolve_policy_view(workspace_path=workspace_path, policy_config=policy_config)
-    raw_lanes = configured_lanes if configured_lanes is not None else ((view.get("reviewer_lanes") or {}).get("merge_authority") or ("claude", "codex"))
+    policy_lanes = (view.get("reviewer_lanes") or {}).get("merge_authority")
+    raw_lanes = configured_lanes if configured_lanes is not None else (policy_lanes if (source != "default" and policy_lanes is not None) else (policy_lanes or ("claude", "codex")))
     provenance, eligible = _evaluate_provenance(declared_builder=declared_builder, observed_commit_builders=observed_commit_builders, candidate_lanes=raw_lanes, lane_authors=lane_authors)
     safe_branch, safe_base = _clean(branch, max_chars=120), _clean(base_ref, max_chars=120) or "main"
     sev, prot = view.get("severities") or {}, (view.get("protected_paths") or {}).get("paths") or []
@@ -191,13 +195,25 @@ def build_mower_context_payload(*, repo: str | None = None, workspace_path: Path
     md = "\n".join([f"### Code Mower Context ({_md_escape(repo_slug or 'unknown-repo')})", f"- Branch: `{_md_escape(safe_branch or 'unknown')}` -> `{_md_escape(safe_base)}`", f"- Policy: `{policy['profile']}` (blocking: {', '.join(policy['blocking_severities'])}; p2_round_limit: {policy['p2_round_limit']}; protected paths: {len(prot)})", f"- Provenance: `{provenance['status']}` (eligible reviewers: {', '.join(eligible) or 'none'})", f"- Link: {f'https://github.com/{repo_slug}' if repo_slug else 'https://codemower.com/app'}"])
     return _envelope({"repo": repo_slug, "branch": safe_branch, "base_ref": safe_base, "policy": policy, "provenance": provenance, "eligible_reviewers": eligible}, md)
 
+def _effective_blocker_sevs(record: Mapping[str, Any]) -> set[str]:
+    pol = record.get("policy") if isinstance(record.get("policy"), Mapping) else {}
+    pol_sevs = pol.get("severities") if isinstance(pol.get("severities"), Mapping) else {}
+    for cand in (record.get("blocker_severities"), pol.get("blocking_severities"), pol_sevs.get("blocking")):
+        if isinstance(cand, Sequence) and not isinstance(cand, (str, bytes)) and cand:
+            if parsed := ({str(s).strip().upper() for s in cand if isinstance(s, str)} & set(_SEV_RANK)):
+                return parsed
+    if isinstance(prof := record.get("policy_profile") or pol.get("profile"), str) and prof.strip():
+        try:
+            return set(policy_profiles.resolve_policy_profile(prof).blocking_severities)
+        except ValueError:
+            pass
+    return {"P0", "P1", "P2"}
+
 def _evaluate_pr_evidence(record: Mapping[str, Any], *, requested_head_sha: str | None = None) -> dict[str, Any]:
     repo, pr_num = _validate_repo(record.get("repo")), _validate_pr(record.get("pr", record.get("pr_number")))
     repo_id = record.get("repo_id", record.get("repository_id"))
     safe_repo_id: int | str = repo_id if (type(repo_id) is int and repo_id > 0) or (isinstance(repo_id, str) and repo_id.strip()) else repo
-    current_head = _norm_sha(record.get("head_sha"))
-    raw_bsevs = record.get("blocker_severities")
-    blocker_sevs = ({str(s).strip().upper() for s in raw_bsevs if isinstance(s, str)} & set(_SEV_RANK)) if isinstance(raw_bsevs, Sequence) and not isinstance(raw_bsevs, (str, bytes)) and raw_bsevs else {"P0", "P1", "P2"}
+    current_head, blocker_sevs = _norm_sha(record.get("head_sha")), _effective_blocker_sevs(record)
     lane_verdicts, stale_verdicts, passing_lanes, blocking_lanes, active_blockers, stale_findings, seen_active = [], [], [], [], [], [], set()
 
     def _add_finding(raw_f: Mapping[str, Any], *, inherited_lane: str = "", inherited_sha: str | None = None) -> None:
@@ -221,7 +237,7 @@ def _evaluate_pr_evidence(record: Mapping[str, Any], *, requested_head_sha: str 
         lane_verdicts.append(lv)
         (stale_verdicts if not exact else (passing_lanes if verdict in _PASS_VERDICTS else (blocking_lanes if verdict in _BLOCKED_VERDICTS else []))).append(lv if not exact else lane_name)
         for f_item in _seq_maps(item.get("findings")):
-            _add_finding(f_item, inherited_lane=lane_name, inherited_sha=lane_sha)
+            _add_finding({**dict(f_item), **({"blocking": False} if "blocking" not in f_item and verdict in _PASS_VERDICTS else {})}, inherited_lane=lane_name, inherited_sha=lane_sha)
     for key in ("findings", "blocking_findings"):
         for f_item in _seq_maps(record.get(key)):
             _add_finding(f_item)
