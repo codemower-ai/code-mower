@@ -153,11 +153,14 @@ class McpObserveOverlapTests(unittest.TestCase):
             root = Path(tmp).resolve()
             c1, c2, cfg, bare = _setup_two_clones(root)
 
-            # Create an already-merged branch behind origin/main (must NOT trigger stale reservation).
+            # Create a genuinely merged feature branch (--no-ff merge into main) AND a zero-commit reservation before main advances.
             _git(c1, "remote", "set-url", "origin", str(bare))
             _git(c2, "remote", "set-url", "origin", str(bare))
-            _git(c1, "branch", "old/already-merged", "origin/main")
-            _commit(c1, "src/main_advance.py", "m = 1\n", "advance main")
+            _git(c1, "branch", "claude/zero-before-advance", "origin/main")
+            _git(c1, "checkout", "-q", "-b", "old/already-merged", "origin/main")
+            _commit(c1, "src/merged_feat.py", "m = 1\n", "merged feature")
+            _git(c1, "checkout", "-q", "main")
+            _git(c1, "merge", "-q", "--no-ff", "old/already-merged", "-m", "merge old/already-merged")
             _git(c1, "push", "-q", "origin", "main")
             _git(c2, "fetch", "-q", "origin")
             _git(c2, "reset", "-q", "--hard", "origin/main")
@@ -186,12 +189,14 @@ class McpObserveOverlapTests(unittest.TestCase):
             self.assertEqual((by_branch["antigravity/active"]["commits_ahead"], by_branch["antigravity/active"]["changed_files"], by_branch["antigravity/active"]["stale_reservation_warning"]), (1, 1, False))
             self.assertEqual((by_branch["codex/stale-claim"]["commits_ahead"], by_branch["codex/stale-claim"]["changed_files"], by_branch["codex/stale-claim"]["is_zero_diff_reservation"], by_branch["codex/stale-claim"]["stale_reservation_warning"]), (1, 0, True, True))
             self.assertEqual((by_branch["claude/fresh-claim"]["commits_ahead"], by_branch["claude/fresh-claim"]["changed_files"], by_branch["claude/fresh-claim"]["stale_reservation_warning"]), (0, 0, False))
+            self.assertTrue(by_branch["claude/zero-before-advance"]["is_zero_diff_reservation"])
             self.assertEqual((by_branch["old/already-merged"]["commits_ahead"], by_branch["old/already-merged"]["is_zero_diff_reservation"], by_branch["old/already-merged"]["stale_reservation_warning"]), (0, False, False))
 
-            # Advance clock 25h -> fresh zero-diff branch now triggers stale_reservation_warning via observable reflog.
+            # Advance clock 25h -> both zero-commit reservations trigger stale warning; merged branch does NOT.
             wip_future = ov.collect_work_in_progress(fleet_config=cfg, open_prs_fetcher=lambda _: [], now=now + timedelta(hours=25), env={})
             future_by_branch = {b["branch"]["text"]: b for b in wip_future["repos"][0]["local_branches"]}
             self.assertTrue(future_by_branch["claude/fresh-claim"]["stale_reservation_warning"])
+            self.assertTrue(future_by_branch["claude/zero-before-advance"]["stale_reservation_warning"])
             self.assertFalse(future_by_branch["old/already-merged"]["stale_reservation_warning"])
 
             # Explicit empty repos=[] must not scan the whole fleet; active uncommitted edits suppress stale warnings.
