@@ -427,14 +427,21 @@ class McpObserveOverlapTests(unittest.TestCase):
             _git(c1, "checkout", "-q", "-b", "codex/boundary-claim")
             _git(c1, "commit", "-q", "--allow-empty", "-m", f"claim\n\nCODE_MOWER_RESERVED_AT: {reserved_at.isoformat()}")
 
-            # 5. Git 2.48+ relative-path linked worktree (`../...`) accepted; symlink relative pointer rejected.
+            # 5. Relative `wt/.git` (`../...`, Git 2.48+ worktree.useRelativePaths) accepted; symlink relative pointer rejected.
+            # Keep `<gitdir>/gitdir` in the host Git's native format before running `git worktree list` so Git < 2.48 stays compatible.
             wt_rel = root / "c1-rel-wt"
             _git(c1, "worktree", "add", "-q", "-b", "antigravity/rel-wt", str(wt_rel), "origin/main")
             _commit(wt_rel, "src/rel_wt_only.py", "r = 1\n", "rel wt commit")
             wt_gitdir = c1 / ".git" / "worktrees" / wt_rel.name
             (wt_rel / ".git").write_text(f"gitdir: {os.path.relpath(wt_gitdir, wt_rel)}\n", encoding="utf-8")
-            (wt_gitdir / "gitdir").write_text(f"{os.path.relpath(wt_rel / '.git', wt_gitdir)}\n", encoding="utf-8")
             self.assertTrue(ov._worktree_belongs_to_clone(wt_rel, c1))
+            orig_backpointer = (wt_gitdir / "gitdir").read_text(encoding="utf-8")
+            try:
+                (wt_gitdir / "gitdir").write_text(f"{os.path.relpath(wt_rel / '.git', wt_gitdir)}\n", encoding="utf-8")
+                self.assertTrue(ov._worktree_belongs_to_clone(wt_rel, c1))
+                self.assertEqual(ov._find_git_root_pure(wt_rel, boundary=(c1, wt_rel)), (wt_rel, None))
+            finally:
+                (wt_gitdir / "gitdir").write_text(orig_backpointer, encoding="utf-8")
             sym_clone = root / "sym-clone"
             sym_clone.symlink_to(c1)
             fake_wt = root / "fake-sym-wt"
@@ -497,8 +504,15 @@ class McpObserveOverlapTests(unittest.TestCase):
                 wip_shallow = ov.collect_work_in_progress(fleet_config=cfg, open_prs_fetcher=valid_pr, now=reserved_at + timedelta(hours=30), env={})
             self.assertEqual((wip_shallow["status"], wip_shallow["coverage"]["complete"]), ("incomplete_coverage", False))
             self.assertIn("acme/demo:c1:first_parent_history_incomplete", wip_shallow["coverage"]["warnings"])
-            shallow_merged = {(b["clone_label"], b["branch"]["text"]): b for b in wip_shallow["repos"][0]["local_branches"]}[("c1", "old/deep-merged")]
-            self.assertIsNone(shallow_merged["is_zero_diff_reservation"])
+            self.assertIn("acme/demo:c1:shallow_history_incomplete", wip_shallow["coverage"]["warnings"])
+            shallow_by_b = {(b["clone_label"], b["branch"]["text"]): b for b in wip_shallow["repos"][0]["local_branches"]}
+            self.assertIsNone(shallow_by_b[("c1", "old/deep-merged")]["is_zero_diff_reservation"])
+            self.assertIsNone(shallow_by_b[("c1", "codex/boundary-claim")]["is_zero_diff_reservation"])
+            # Reflog / loose-ref fallback ignores timestamps when the ref moved away from the pinned head_sha.
+            self.assertEqual(
+                ov._observable_branch_timestamp(c1, "refs/heads/claude/deep-zero-claim", head_sha="f" * 40, ahead=0, now_utc=reserved_at, timeout=5.0, env={}),
+                (None, None),
+            )
 
             # 2b. Missing worktree HEAD fails closed instead of bypassing SHA validation.
             real_list_wt = ov._list_worktrees

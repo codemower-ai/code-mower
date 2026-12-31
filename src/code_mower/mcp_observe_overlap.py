@@ -727,7 +727,8 @@ def _observable_branch_timestamp(repo_path: Path, full_ref: str, *, ahead: int |
     """Read explicit reservation trailer (only when ahead > 0) or observable local ref timestamp (never mutable author date)."""
     if not _is_safe_ref(full_ref):
         return None, None
-    commit_target = _validate_sha40(head_sha) or full_ref
+    pinned_sha = _validate_sha40(head_sha)
+    commit_target = pinned_sha or full_ref
     if ahead is not None and ahead > 0:
         msg_proc = run_readonly_git(repo_path, ["--no-replace-objects", "-c", "log.showSignature=false", "log", "-n1", "--format=%B", commit_target, "--"], timeout=timeout, env=env)
         if msg_proc is not None and msg_proc.returncode == 0 and (raw_ts := _extract_reserved_at_trailer(msg_proc.stdout or "")):
@@ -739,12 +740,14 @@ def _observable_branch_timestamp(repo_path: Path, full_ref: str, *, ahead: int |
                         return utc, "explicit_trailer"
             except (ValueError, OverflowError, OSError):
                 pass
-    reflog_proc = run_readonly_git(repo_path, ["log", "-g", "-n1", "--format=%gd", "--date=unix", full_ref], timeout=timeout, env=env)
-    if reflog_proc is not None and reflog_proc.returncode == 0 and (m := _REFLOG_UNIX_RE.search((reflog_proc.stdout or "").strip())):
-        try:
-            return datetime.fromtimestamp(int(m.group(1)), tz=timezone.utc), "reflog"
-        except (ValueError, OverflowError, OSError):
-            pass
+    reflog_proc = run_readonly_git(repo_path, ["--no-replace-objects", "log", "-g", "-n1", "--format=%H%x00%gd", "--date=unix", full_ref], timeout=timeout, env=env)
+    if reflog_proc is not None and reflog_proc.returncode == 0:
+        parts = (reflog_proc.stdout or "").strip().split("\x00", 1)
+        if len(parts) == 2 and (pinned_sha is None or _validate_sha40(parts[0]) == pinned_sha) and (m := _REFLOG_UNIX_RE.search(parts[1])):
+            try:
+                return datetime.fromtimestamp(int(m.group(1)), tz=timezone.utc), "reflog"
+            except (ValueError, OverflowError, OSError):
+                pass
     gd_proc = run_readonly_git(repo_path, ["rev-parse", "--path-format=absolute", "--git-dir"], timeout=timeout, env=env)
     if gd_proc is not None and gd_proc.returncode == 0 and (gd := (gd_proc.stdout or "").strip()):
         git_dir, gd_err = validate_directory_no_symlink(gd)
@@ -752,7 +755,9 @@ def _observable_branch_timestamp(repo_path: Path, full_ref: str, *, ahead: int |
             ref_file = git_dir / full_ref
             try:
                 if ref_file.resolve().is_relative_to(git_dir):
-                    return datetime.fromtimestamp(os.lstat(ref_file).st_mtime, tz=timezone.utc), "ref_mtime"
+                    ref_bytes, ref_err = _read_regular_file_bytes(ref_file, 128)
+                    if ref_bytes is not None and ref_err is None and (pinned_sha is None or _validate_sha40(ref_bytes.decode("utf-8", errors="replace").strip()) == pinned_sha):
+                        return datetime.fromtimestamp(os.lstat(ref_file).st_mtime, tz=timezone.utc), "ref_mtime"
             except (ValueError, OverflowError, OSError):
                 pass
     return None, None
@@ -923,16 +928,23 @@ def collect_work_in_progress(*, repo: str | None = None, repos: Sequence[str] | 
                     age_hours = round(raw_age_seconds / 3600.0, 2) if raw_age_seconds is not None else None
                     is_zero_diff: bool | None = False
                     if (not is_default_branch) and (not has_dirty_wt) and (not dirty_unknown) and changed_count == 0 and ahead is not None and behind is not None:
-                        if ahead > 0 or branch_name.startswith("cm-claim/"):
+                        if not clone_shallow_checked:
+                            clone_is_shallow = _is_shallow_repo(clone_path, timeout=git_timeout, env=eff_env)
+                            clone_shallow_checked = True
+                        if ahead > 0:
+                            if clone_is_shallow is not False:
+                                warnings.append(f"{slug}:{clone_label}:shallow_history_incomplete")
+                                clone_ok = False
+                                is_zero_diff = None
+                            else:
+                                is_zero_diff = True
+                        elif branch_name.startswith("cm-claim/"):
                             is_zero_diff = True
                         else:
                             if head_sha_valid is None or pinned_base_sha is None:
                                 on_fp, fp_ok = None, False
                             else:
                                 if head_sha_valid not in first_parent_cache:
-                                    if not clone_shallow_checked:
-                                        clone_is_shallow = _is_shallow_repo(clone_path, timeout=git_timeout, env=eff_env)
-                                        clone_shallow_checked = True
                                     first_parent_cache[head_sha_valid] = _is_on_base_first_parent(clone_path, pinned_base_sha, head_sha_valid, is_shallow=clone_is_shallow, timeout=git_timeout, env=eff_env)
                                 on_fp, fp_ok = first_parent_cache[head_sha_valid]
                             if not fp_ok or on_fp is None:
