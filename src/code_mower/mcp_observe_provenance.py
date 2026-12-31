@@ -6,13 +6,19 @@ from collections.abc import Mapping, Sequence
 import os
 from pathlib import Path
 import re
+import stat
 from typing import Any
 
 from . import builder_lineage, config as cm_config, mcp_server, policy_spec, vendor_families
 from .mcp_observe_workspace import (
     DEFAULT_GIT_TIMEOUT,
+    MAX_GITFILE_BYTES,
     MCP_OBSERVE_SCHEMA_VERSION,
     _find_git_root_pure,
+    _is_lexically_within,
+    _read_regular_file_bytes,
+    _resolve_git_pointer,
+    _validate_gitdir_metadata,
     frame_untrusted_data,
     run_readonly_git,
     sanitize_untrusted_text,
@@ -20,50 +26,241 @@ from .mcp_observe_workspace import (
 )
 
 DEFAULT_REVIEWER_LANES: tuple[tuple[str, tuple[str, ...]], ...] = (("claude", ("claude",)), ("codex", ("codex",)))
+MAX_GIT_CONFIG_BYTES = 1024 * 1024
 _SAFE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@-]{0,255}\Z")
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}\Z")
 
 
-def _resolve_base_commit(repo_root: Path, explicit_base: str | None = None, *, timeout: float = DEFAULT_GIT_TIMEOUT, env: Mapping[str, str] | None = None) -> tuple[str | None, str | None]:
+def _normalize_boundary(allowed_roots: Sequence[Path | str] | None) -> list[Path] | None:
+    if allowed_roots is None:
+        return None
+    return [rp for item in allowed_roots for rp, err in (validate_directory_no_symlink(item),) if err is None and rp is not None]
+
+
+def _resolve_gitdir_and_commondir(git_top: Path, *, boundary: Sequence[Path] | None) -> tuple[Path | None, Path | None, str | None]:
+    """Resolve and validate gitdir and commondir in pure Python before invoking git."""
+    git_entry = git_top / ".git"
+    try:
+        st = os.lstat(git_entry)
+    except FileNotFoundError:
+        return None, None, "not_a_git_repository"
+    except OSError:
+        return None, None, "inaccessible_path"
+    if stat.S_ISLNK(st.st_mode):
+        return None, None, "symlink_rejected"
+    target: Path | None = git_entry if stat.S_ISDIR(st.st_mode) else None
+    if target is None:
+        if not stat.S_ISREG(st.st_mode):
+            return None, None, "git_metadata_invalid"
+        raw, err = _read_regular_file_bytes(git_entry, MAX_GITFILE_BYTES)
+        if raw is None:
+            return None, None, f"git_metadata_{err or 'invalid'}"
+        text = raw.decode("utf-8", errors="replace").strip()
+        if not text.startswith("gitdir:"):
+            return None, None, "git_metadata_invalid"
+        target, ptr_err = _resolve_git_pointer(git_top, text[len("gitdir:"):])
+        if ptr_err is not None or target is None:
+            return None, None, f"git_metadata_{ptr_err or 'invalid'}"
+    resolved_gd, gd_err = validate_directory_no_symlink(target)
+    if gd_err is not None or resolved_gd is None:
+        return None, None, f"git_metadata_{gd_err or 'invalid'}"
+    if meta_err := _validate_gitdir_metadata(git_top, resolved_gd, boundary=boundary):
+        return None, None, meta_err
+    common_raw, common_err = _read_regular_file_bytes(resolved_gd / "commondir", MAX_GITFILE_BYTES)
+    if common_raw is None:
+        return (resolved_gd, resolved_gd, None) if common_err == "not_found" else (None, None, f"git_metadata_{common_err or 'invalid'}")
+    common_target, ptr_err = _resolve_git_pointer(resolved_gd, common_raw.decode("utf-8", errors="replace"))
+    if ptr_err is not None or common_target is None:
+        return None, None, f"git_metadata_{ptr_err or 'invalid'}"
+    resolved_common, rc_err = validate_directory_no_symlink(common_target)
+    if rc_err is not None or resolved_common is None:
+        return None, None, f"git_metadata_{rc_err or 'invalid'}"
+    return resolved_gd, resolved_common, None
+
+
+def _check_git_configs_no_includes(git_top: Path, git_dir: Path, common_dir: Path, *, timeout: float, env: Mapping[str, str]) -> str | None:
+    """Reject symlinked/invalid git config files and any include/includeIf directives under containment."""
+    for cfg_path in tuple(dict.fromkeys((common_dir / "config", git_dir / "config", common_dir / "config.worktree", git_dir / "config.worktree"))):
+        raw, err = _read_regular_file_bytes(cfg_path, MAX_GIT_CONFIG_BYTES)
+        if raw is None:
+            if err == "not_found":
+                continue
+            return f"git_config_{err or 'invalid'}"
+        proc = run_readonly_git(git_top, [f"--git-dir={os.devnull}", "config", "--no-includes", "--file", str(cfg_path), "--null", "--list"], timeout=timeout, env=env)
+        if proc is None or proc.returncode != 0:
+            return "git_config_invalid"
+        if any(e and e.split("\n", 1)[0].strip().lower().startswith(("include.", "includeif.")) for e in (proc.stdout or "").split("\x00")):
+            return "git_config_include_rejected"
+    return None
+
+
+def _check_git_objects_containment(git_dir: Path, common_dir: Path, *, boundary: Sequence[Path]) -> str | None:
+    """Reject symlinked object/ref metadata and git alternates files under containment."""
+    for base in tuple(dict.fromkeys((common_dir, git_dir))):
+        for rel in ("HEAD", "packed-refs", "refs", "objects", "objects/pack"):
+            try:
+                if stat.S_ISLNK(os.lstat(base / rel).st_mode):
+                    return "git_metadata_symlink_rejected"
+            except FileNotFoundError:
+                pass
+            except OSError:
+                return "git_metadata_inaccessible_path"
+        obj_dir = base / "objects"
+        if os.path.lexists(obj_dir):
+            resolved_obj, obj_err = validate_directory_no_symlink(obj_dir)
+            if obj_err is not None or resolved_obj is None:
+                return f"git_metadata_{obj_err or 'invalid'}"
+            if resolved_obj != obj_dir and not any(resolved_obj == r or resolved_obj.is_relative_to(r) for r in boundary):
+                return "git_metadata_outside_allowed_roots"
+            for alt_name in ("alternates", "http-alternates"):
+                raw, alt_err = _read_regular_file_bytes(resolved_obj / "info" / alt_name, MAX_GITFILE_BYTES)
+                if raw is not None:
+                    return "git_alternates_rejected"
+                if alt_err != "not_found":
+                    return f"git_alternates_{alt_err or 'invalid'}"
+    return None
+
+
+def _validate_git_workspace(
+    workspace_root: str | Path,
+    *,
+    allowed_roots: Sequence[Path | str] | None = None,
+    timeout: float = DEFAULT_GIT_TIMEOUT,
+    env: Mapping[str, str] | None = None,
+) -> tuple[Path | None, Path | None, Path | None, str | None]:
+    """Validate workspace containment, gitdir/commondir metadata, object stores, config includes, and work-tree binding."""
+    eff_env = os.environ if env is None else env
+    boundary = _normalize_boundary(allowed_roots)
+    if boundary is not None and not _is_lexically_within(workspace_root, boundary):
+        return None, None, None, "workspace_not_allowed"
+    resolved_root, path_err = validate_directory_no_symlink(workspace_root)
+    if path_err is not None or resolved_root is None:
+        return None, None, None, path_err or "invalid_workspace"
+    if boundary is not None and not any(resolved_root == r or resolved_root.is_relative_to(r) for r in boundary):
+        return None, None, None, "workspace_not_allowed"
+    git_top, git_err = _find_git_root_pure(resolved_root, boundary=boundary)
+    if git_err is not None or git_top is None:
+        return None, None, None, git_err or "not_a_git_repository"
+    if boundary is not None and not any(git_top == r or git_top.is_relative_to(r) for r in boundary):
+        return None, None, None, "workspace_not_allowed"
+    git_dir, common_dir, gd_err = _resolve_gitdir_and_commondir(git_top, boundary=boundary)
+    if gd_err is not None or git_dir is None or common_dir is None:
+        return None, None, None, gd_err or "not_a_git_repository"
+    if boundary is not None:
+        if obj_err := _check_git_objects_containment(git_dir, common_dir, boundary=boundary):
+            return None, None, None, obj_err
+        if cfg_err := _check_git_configs_no_includes(git_top, git_dir, common_dir, timeout=timeout, env=eff_env):
+            return None, None, None, cfg_err
+    wt_check = run_readonly_git(git_top, [f"--git-dir={git_dir}", "rev-parse", "--is-inside-work-tree", "--is-bare-repository", "--absolute-git-dir", "--git-common-dir", "--show-toplevel"], timeout=timeout, env=eff_env)
+    lines = (wt_check.stdout or "").splitlines() if (wt_check is not None and wt_check.returncode == 0) else []
+    if len(lines) != 5 or lines[0].strip() != "true" or lines[1].strip() != "false":
+        return None, None, None, "not_a_git_repository"
+    try:
+        actual_gd = Path(lines[2].strip()).resolve(strict=True)
+        raw_common = Path(lines[3].strip())
+        actual_common = (raw_common if raw_common.is_absolute() else git_top / raw_common).resolve(strict=True)
+        actual_top = Path(lines[4].strip()).resolve(strict=True)
+    except OSError:
+        return None, None, None, "git_metadata_inaccessible_path"
+    if actual_top != git_top or actual_gd != git_dir or actual_common != common_dir:
+        return None, None, None, ("git_metadata_outside_allowed_roots" if boundary is not None else "git_metadata_invalid")
+    return git_top, git_dir, common_dir, None
+
+
+def _resolve_base_commit(
+    repo_root: Path,
+    explicit_base: str | None = None,
+    *,
+    allowed_roots: Sequence[Path | str] | None = None,
+    timeout: float = DEFAULT_GIT_TIMEOUT,
+    env: Mapping[str, str] | None = None,
+    _git_dir: Path | None = None,
+    _common_dir: Path | None = None,
+) -> tuple[str | None, str | None]:
     """Resolve an unambiguous base ref and its immutable 40-hex commit SHA."""
-    candidates: list[tuple[str, str]] = []
+    eff_env = os.environ if env is None else env
+    git_top: Path | None = repo_root
+    git_dir, common_dir = _git_dir, _common_dir or _git_dir
+    if git_dir is None:
+        git_top, git_dir, common_dir, ws_err = _validate_git_workspace(repo_root, allowed_roots=allowed_roots, timeout=timeout, env=eff_env)
+        if ws_err is not None or git_top is None or git_dir is None or common_dir is None:
+            return None, None
+    gd_flag = f"--git-dir={git_dir}"
+
+    def _rev_commit(ref: str) -> str | None:
+        target = ref
+        if ref.startswith("refs/"):
+            # Resolve exact full ref without DWIM namespace fallback (e.g. tags/refs/...).
+            exact = run_readonly_git(git_top, [gd_flag, "show-ref", "--verify", "--hash", "--", ref], timeout=timeout, env=eff_env)
+            oid = (exact.stdout or "").strip().lower() if (exact is not None and exact.returncode == 0) else ""
+            if not _SHA40_RE.fullmatch(oid):
+                return None
+            target = oid
+        check = run_readonly_git(git_top, [gd_flag, "--no-replace-objects", "rev-parse", "--verify", "--quiet", f"{target}^{{commit}}"], timeout=timeout, env=eff_env)
+        sha = (check.stdout or "").strip().lower() if (check is not None and check.returncode == 0) else ""
+        return sha if _SHA40_RE.fullmatch(sha) else None
+
     if explicit_base is not None:
         cleaned = explicit_base.strip()
         if not cleaned or cleaned.startswith("-") or not _SAFE_REF_RE.fullmatch(cleaned) or ".." in cleaned:
             return None, None
-        if _SHA40_RE.fullmatch(cleaned.lower()):
-            candidates.append((cleaned.lower(), cleaned.lower()))
-        elif cleaned.startswith("refs/"):
-            candidates.append((cleaned, cleaned))
-        else:
-            candidates.extend([(cleaned, f"refs/remotes/{cleaned}"), (cleaned, f"refs/heads/{cleaned}")])
-    else:
-        head_ref = run_readonly_git(repo_root, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], timeout=timeout, env=env)
-        if head_ref is not None and head_ref.returncode == 0:
-            full = (head_ref.stdout or "").strip()
-            short = full.removeprefix("refs/remotes/")
-            if full.startswith("refs/remotes/") and short and _SAFE_REF_RE.fullmatch(short):
-                candidates.append((short, full))
-        candidates.extend([
-            ("origin/main", "refs/remotes/origin/main"), ("origin/master", "refs/remotes/origin/master"),
-            ("main", "refs/heads/main"), ("master", "refs/heads/master"),
-        ])
-    seen: set[str] = set()
-    for label, full_ref in candidates:
-        if full_ref in seen:
-            continue
-        seen.add(full_ref)
-        check = run_readonly_git(repo_root, ["--no-replace-objects", "rev-parse", "--verify", "--quiet", f"{full_ref}^{{commit}}"], timeout=timeout, env=env)
-        if check is not None and check.returncode == 0:
-            sha = (check.stdout or "").strip().lower()
-            if _SHA40_RE.fullmatch(sha):
+        candidates = [(cleaned.lower(), cleaned.lower())] if _SHA40_RE.fullmatch(cleaned.lower()) else ([(cleaned, cleaned)] if cleaned.startswith("refs/") else [(cleaned, f"refs/remotes/{cleaned}"), (cleaned, f"refs/heads/{cleaned}")])
+        for label, full_ref in dict.fromkeys(candidates):
+            if sha := _rev_commit(full_ref):
                 return label, sha
-    return None, None
+        return None, None
+
+    # Default-branch resolution: require single-hop refs/remotes/origin/HEAD strictly whenever any remote
+    # or remote-tracking ref exists; never let a fetched branch or local main/master impersonate it.
+    head_ref = run_readonly_git(git_top, [gd_flag, "symbolic-ref", "--no-recurse", "--quiet", "refs/remotes/origin/HEAD"], timeout=timeout, env=eff_env)
+    remotes_proc = run_readonly_git(git_top, [gd_flag, "remote"], timeout=timeout, env=eff_env)
+    remote_refs_proc = run_readonly_git(git_top, [gd_flag, "for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes"], timeout=timeout, env=eff_env)
+    if head_ref is None or remotes_proc is None or remotes_proc.returncode != 0 or remote_refs_proc is None or remote_refs_proc.returncode != 0:
+        return None, None
+    if head_ref.returncode == 0 or (remotes_proc.stdout or "").strip() or (remote_refs_proc.stdout or "").strip():
+        if head_ref.returncode != 0:
+            return None, None
+        full = (head_ref.stdout or "").strip()
+        short = full.removeprefix("refs/remotes/")
+        if not full.startswith("refs/remotes/origin/") or full == "refs/remotes/origin/HEAD" or any(bad in full for bad in ("..", "//", "@{")) or not _SAFE_REF_RE.fullmatch(short):
+            return None, None
+        chained = run_readonly_git(git_top, [gd_flag, "symbolic-ref", "--no-recurse", "--quiet", full], timeout=timeout, env=eff_env)
+        if chained is None or chained.returncode == 0:
+            return None, None
+        sha = _rev_commit(full)
+        return (short, sha) if sha is not None else (None, None)
+
+    # Purely local repo: inspect both refs/heads/main and refs/heads/master strictly so a dangling,
+    # symbolic, or failed lookup on one never masks ambiguity and lets the other win.
+    existing: list[tuple[str, str, bool]] = []
+    for label, full_ref in (("main", "refs/heads/main"), ("master", "refs/heads/master")):
+        sym = run_readonly_git(git_top, [gd_flag, "symbolic-ref", "--no-recurse", "--quiet", full_ref], timeout=timeout, env=eff_env)
+        exact = run_readonly_git(git_top, [gd_flag, "show-ref", "--verify", "--hash", "--", full_ref], timeout=timeout, env=eff_env)
+        if sym is None or exact is None:
+            return None, None
+        is_sym = sym.returncode == 0
+        try:
+            loose_ref = not stat.S_ISDIR(os.lstat(common_dir / full_ref).st_mode) if common_dir is not None else False
+        except OSError:
+            loose_ref = False
+        if is_sym or exact.returncode == 0 or loose_ref:
+            existing.append((label, full_ref, is_sym))
+    if len(existing) != 1 or existing[0][2]:
+        return None, None
+    sha = _rev_commit(existing[0][1])
+    return (existing[0][0], sha) if sha is not None else (None, None)
 
 
-def resolve_base_ref(repo_root: Path, explicit_base: str | None = None, *, timeout: float = DEFAULT_GIT_TIMEOUT, env: Mapping[str, str] | None = None) -> str | None:
+def resolve_base_ref(
+    repo_root: Path,
+    explicit_base: str | None = None,
+    *,
+    allowed_roots: Sequence[Path | str] | None = None,
+    timeout: float = DEFAULT_GIT_TIMEOUT,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
     """Resolve a safe base ref without mutating repository state."""
-    return _resolve_base_commit(repo_root, explicit_base, timeout=timeout, env=env)[0]
+    return _resolve_base_commit(repo_root, explicit_base, allowed_roots=allowed_roots, timeout=timeout, env=env)[0]
 
 
 def _build_custom_lane_vendor_map(raw_lanes: Mapping[str, Any], profile_lanes: set[str] | None) -> dict[str, str]:
@@ -137,11 +334,12 @@ def _lane_identity_tokens(name: str, spec: Mapping[str, Any]) -> tuple[str, ...]
     return tuple(dict.fromkeys(tokens))
 
 
-def _resolve_default_policy(repo_root: Path, policy_sha: str, *, timeout: float, env: Mapping[str, str], raw_maps_out: dict[str, dict[str, str]] | None = None) -> tuple[tuple[tuple[str, tuple[str, ...]], ...], dict[str, str], dict[str, str], dict[str, str], str | None]:
+def _resolve_default_policy(repo_root: Path, policy_sha: str, *, timeout: float, env: Mapping[str, str], raw_maps_out: dict[str, dict[str, str]] | None = None, git_dir: Path | None = None) -> tuple[tuple[tuple[str, tuple[str, ...]], ...], dict[str, str], dict[str, str], dict[str, str], str | None]:
     """Load merge-authority `(lane, identities)` entries and builder_identity maps from default-branch regular blobs."""
+    git_prefix = ([f"--git-dir={git_dir}"] if git_dir is not None else []) + ["--no-replace-objects"]
     found: list[tuple[str, str]] = []
     for rel in (cm_config.POLICY_SPEC_REL_PATH, cm_config.LEGACY_CONFIG_REL_PATH):
-        tree_proc = run_readonly_git(repo_root, ["--no-replace-objects", "ls-tree", "-z", policy_sha, "--", rel], timeout=timeout, env=env)
+        tree_proc = run_readonly_git(repo_root, [*git_prefix, "ls-tree", "-z", policy_sha, "--", rel], timeout=timeout, env=env)
         if tree_proc is None or tree_proc.returncode != 0:
             return (), {}, {}, {}, "base_policy_unreadable"
         entry = (tree_proc.stdout or "").split("\x00", 1)[0].strip()
@@ -150,7 +348,7 @@ def _resolve_default_policy(repo_root: Path, policy_sha: str, *, timeout: float,
         meta = entry.split("\t", 1)[0].split()
         if len(meta) < 3 or meta[0] not in {"100644", "100755"} or meta[1] != "blob":
             return (), {}, {}, {}, "invalid_base_policy_entry"
-        proc = run_readonly_git(repo_root, ["--no-replace-objects", "cat-file", "blob", meta[2]], timeout=timeout, env=env, max_bytes=cm_config.MAX_TRUSTED_CONFIG_BYTES)
+        proc = run_readonly_git(repo_root, [*git_prefix, "cat-file", "blob", meta[2]], timeout=timeout, env=env, max_bytes=cm_config.MAX_TRUSTED_CONFIG_BYTES)
         if proc is None or proc.returncode != 0:
             return (), {}, {}, {}, "base_policy_unreadable"
         found.append((rel, proc.stdout or ""))
@@ -251,18 +449,11 @@ def verify_workspace_provenance(
 ) -> dict[str, Any]:
     """Verify builder provenance fail-closed against default-branch policy; never infers from agent.json."""
     eff_env = os.environ if env is None else env
-    boundary: list[Path] | None = None
-    if allowed_roots is not None:
-        boundary = [rp for item in allowed_roots for rp, err in (validate_directory_no_symlink(item),) if err is None and rp is not None]
-    resolved_root, path_err = validate_directory_no_symlink(workspace_root)
-    if path_err is not None or resolved_root is None:
-        return {"schema_version": MCP_OBSERVE_SCHEMA_VERSION, "ok": False, "status": "invalid_workspace", "error": path_err or "invalid_workspace", "eligible_reviewers": []}
-    if boundary is not None and not any(resolved_root == r or resolved_root.is_relative_to(r) for r in boundary):
-        return {"schema_version": MCP_OBSERVE_SCHEMA_VERSION, "ok": False, "status": "invalid_workspace", "error": "workspace_not_allowed", "eligible_reviewers": []}
-    git_top, git_err = _find_git_root_pure(resolved_root, boundary=boundary)
-    wt_check = run_readonly_git(git_top, ["rev-parse", "--is-inside-work-tree"], timeout=timeout, env=eff_env) if (git_err is None and git_top is not None) else None
-    if git_err is not None or git_top is None or wt_check is None or wt_check.returncode != 0 or (wt_check.stdout or "").strip() != "true":
-        return {"schema_version": MCP_OBSERVE_SCHEMA_VERSION, "ok": False, "status": "invalid_workspace", "error": git_err or "not_a_git_repository", "eligible_reviewers": []}
+    git_top, git_dir, common_dir, ws_err = _validate_git_workspace(workspace_root, allowed_roots=allowed_roots, timeout=timeout, env=eff_env)
+    if ws_err is not None or git_top is None or git_dir is None or common_dir is None:
+        return {"schema_version": MCP_OBSERVE_SCHEMA_VERSION, "ok": False, "status": "invalid_workspace", "error": ws_err or "invalid_workspace", "eligible_reviewers": []}
+    gd_flag = f"--git-dir={git_dir}"
+    _, default_policy_sha = _resolve_base_commit(git_top, None, allowed_roots=allowed_roots, timeout=timeout, env=eff_env, _git_dir=git_dir, _common_dir=common_dir)
 
     raw_declared = declared_builder if declared_builder is not None else (str(eff_env.get("CODE_MOWER_BUILDER") or "").strip() or None)
     declared_source = "arg" if declared_builder is not None else ("env" if raw_declared is not None else None)
@@ -271,18 +462,18 @@ def verify_workspace_provenance(
         if (rv := vendor_families.resolve_vendor(raw_declared)) is None:
             return {
                 "schema_version": MCP_OBSERVE_SCHEMA_VERSION, "ok": False, "status": "provenance_conflict",
-                "error": "unrecognized_declared_builder", "declared_builder": sanitize_untrusted_text(raw_declared, max_chars=48),
+                "error": "unrecognized_declared_builder", "default_policy_sha": default_policy_sha,
+                "declared_builder": sanitize_untrusted_text(raw_declared, max_chars=48),
                 "declared_builder_source": declared_source, "observed_commit_builders": [], "observed_pr_label_builders": [],
                 "observed_pr_assignee_builders": [], "all_observed_builders": [], "mixed_builders": False,
                 "eligible_reviewers": [], "warnings": ["unrecognized_declared_builder"],
             }
         declared_canon, declared_family = rv
 
-    resolved_base, base_sha = _resolve_base_commit(git_top, base_ref, timeout=timeout, env=eff_env)
-    _, default_policy_sha = _resolve_base_commit(git_top, None, timeout=timeout, env=eff_env)
+    resolved_base, base_sha = _resolve_base_commit(git_top, base_ref, allowed_roots=allowed_roots, timeout=timeout, env=eff_env, _git_dir=git_dir, _common_dir=common_dir)
     raw_maps: dict[str, dict[str, str]] = {}
     if default_policy_sha is not None:
-        lane_entries, label_map, author_map, trailer_map, policy_err = _resolve_default_policy(git_top, default_policy_sha, timeout=timeout, env=eff_env, raw_maps_out=raw_maps)
+        lane_entries, label_map, author_map, trailer_map, policy_err = _resolve_default_policy(git_top, default_policy_sha, timeout=timeout, env=eff_env, raw_maps_out=raw_maps, git_dir=git_dir)
     else:
         lane_entries, label_map, author_map, trailer_map, policy_err = (), {}, {}, {}, "default_branch_unresolved"
     raw_label_map, raw_author_map, raw_trailer_map = raw_maps.get("labels", {}), raw_maps.get("authors", {}), raw_maps.get("trailers", {})
@@ -293,7 +484,7 @@ def verify_workspace_provenance(
     if policy_err:
         unverifiable = True
         warnings.append(policy_err)
-    shallow = run_readonly_git(git_top, ["rev-parse", "--is-shallow-repository"], timeout=timeout, env=eff_env)
+    shallow = run_readonly_git(git_top, [gd_flag, "rev-parse", "--is-shallow-repository"], timeout=timeout, env=eff_env)
     if shallow is None or shallow.returncode != 0 or (shallow.stdout or "").strip().lower() == "true":
         unverifiable = True
         warnings.append("shallow_or_unverifiable_history")
@@ -301,7 +492,7 @@ def verify_workspace_provenance(
         unverifiable = True
         warnings.append("base_ref_unresolved")
     else:
-        proc = run_readonly_git(git_top, ["--no-replace-objects", "-c", "log.showSignature=false", "log", f"-n{builder_lineage.MAX_COMMIT_MESSAGES + 1}", "--format=%H%x1f%B%x00", f"{base_sha}..HEAD", "--"], timeout=timeout, env=eff_env, text=False)
+        proc = run_readonly_git(git_top, [gd_flag, "--no-replace-objects", "-c", "log.showSignature=false", "log", f"-n{builder_lineage.MAX_COMMIT_MESSAGES + 1}", "--format=%H%x1f%B%x00", f"{base_sha}..HEAD", "--"], timeout=timeout, env=eff_env, text=False)
         if proc is None or proc.returncode != 0:
             unverifiable = True
             warnings.append("commit_history_unreadable")
@@ -383,7 +574,7 @@ def verify_workspace_provenance(
     return {
         "schema_version": MCP_OBSERVE_SCHEMA_VERSION, "ok": not (conflict or unverifiable or unattributed_commits), "status": status,
         "base_ref": frame_untrusted_data(resolved_base, source="git_ref", max_chars=120) if resolved_base else None, "base_sha": base_sha,
-        "commits_inspected": commits_inspected,
+        "default_policy_sha": default_policy_sha, "commits_inspected": commits_inspected,
         "declared_builder": "human" if declared_family == "human" else declared_canon, "declared_builder_source": declared_source,
         "observed_commit_builders": sorted(commit_builders), "observed_pr_label_builders": sorted(label_builders),
         "observed_pr_assignee_builders": sorted(assignee_builders), "all_observed_builders": all_observed, "mixed_builders": mixed_builders,

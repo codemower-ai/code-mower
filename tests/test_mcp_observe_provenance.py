@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -194,6 +195,151 @@ class McpObserveProvenanceTests(unittest.TestCase):
             _commit(repo, "c.py", "c = 1\n", "feat: c\n\nCODE_MOWER_BUILDER: my_claude__bot")
             by_claude = prov.verify_workspace_provenance(repo, base_ref="main", declared_builder="claude", env={})
             self.assertEqual((by_claude["ok"], by_claude["status"], by_claude["observed_commit_builders"], by_claude["eligible_reviewers"]), (True, "verified", ["claude"], ["primary", "backup_codex", "local_primary"]))
+
+    def test_default_branch_policy_requires_origin_head_and_rejects_ambiguity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            bare = root / "origin.git"
+            subprocess.run(["git", "init", "-q", "--bare", "-b", "trunk", str(bare)], check=True)
+            seed = root / "seed"
+            subprocess.run(["git", "clone", "-q", str(bare), str(seed)], check=True)
+            _git(seed, "config", "user.name", "Test User")
+            _git(seed, "config", "user.email", "test@example.com")
+            _commit(seed, ".code-mower/policy.yml", "version: 2\npreset: solo\nlanes: [claude, codex, antigravity]\n", "authoritative policy")
+            _git(seed, "push", "-q", "-u", "origin", "trunk")
+            # Push a weakened `main` branch onto origin too — it must never override `origin/HEAD` (`trunk`).
+            _git(seed, "checkout", "-q", "-b", "main")
+            _commit(seed, ".code-mower/policy.yml", "version: 2\npreset: solo\nlanes: [antigravity]\n", "weakened main\n\nCODE_MOWER_BUILDER:antigravity")
+            _git(seed, "push", "-q", "origin", "main")
+
+            clone = root / "clone"
+            subprocess.run(["git", "clone", "-q", str(bare), str(clone)], check=True)
+            _git(clone, "config", "user.name", "Test User")
+            _git(clone, "config", "user.email", "test@example.com")
+            _git(clone, "checkout", "-q", "-b", "main", "origin/main")
+            _git(clone, "checkout", "-q", "-b", "antigravity/work", "origin/trunk")
+            _commit(clone, "feat.py", "x = 1\n", "feat: work\n\nCODE_MOWER_BUILDER:antigravity")
+
+            self.assertEqual(prov.resolve_base_ref(clone, env={}), "origin/trunk")
+            ok_res = prov.verify_workspace_provenance(clone, declared_builder="antigravity", env={})
+            self.assertEqual((ok_res["ok"], ok_res["status"], ok_res["eligible_reviewers"]), (True, "verified", ["claude", "codex"]))
+
+            # Removing refs/remotes/origin/HEAD must fail closed instead of falling back to origin/main or local main.
+            _git(clone, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+            self.assertIsNone(prov.resolve_base_ref(clone, env={}))
+            missing_head = prov.verify_workspace_provenance(clone, base_ref="origin/main", declared_builder="antigravity", env={})
+            self.assertEqual((missing_head["ok"], missing_head["status"], missing_head["eligible_reviewers"]), (False, "provenance_unverifiable", []))
+            self.assertIn("default_branch_unresolved", missing_head["warnings"])
+
+            # Dangling, DWIM-spoofed, or multi-hop chained refs/remotes/origin/HEAD must fail closed.
+            _git(clone, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/nonexistent")
+            _git(clone, "update-ref", "refs/tags/refs/remotes/origin/nonexistent", _git(clone, "rev-parse", "main"))
+            self.assertIsNone(prov.resolve_base_ref(clone, env={}))
+            _git(clone, "symbolic-ref", "refs/heads/hop", "refs/remotes/origin/trunk")
+            _git(clone, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/heads/hop")
+            self.assertIsNone(prov.resolve_base_ref(clone, env={}))
+            _git(clone, "symbolic-ref", "refs/remotes/origin/alias", "refs/heads/main")
+            _git(clone, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/alias")
+            self.assertIsNone(prov.resolve_base_ref(clone, env={}))
+
+            # A single fetched remote branch without refs/remotes/origin/HEAD must not impersonate the default branch.
+            single = root / "single-fetch"
+            _git(root, "init", "-q", "-b", "main", str(single))
+            _git(single, "remote", "add", "origin", str(bare))
+            _git(single, "fetch", "-q", "origin", "main:refs/remotes/origin/main")
+            self.assertIsNone(prov.resolve_base_ref(single, env={}))
+
+            # Branch namespace directory `refs/heads/master/foo` must NOT make local `main` ambiguous;
+            # dangling or real `refs/heads/master` MUST fail closed as ambiguous.
+            ambig = _init_repo(root / "ambig-local")
+            _git(ambig, "branch", "master/feature")
+            self.assertEqual(prov.resolve_base_ref(ambig, env={}), "main")
+            _git(ambig, "branch", "-D", "master/feature")
+            _git(ambig, "symbolic-ref", "refs/heads/master", "refs/heads/nonexistent")
+            self.assertIsNone(prov.resolve_base_ref(ambig, env={}))
+            _git(ambig, "branch", "-f", "master", "main")
+            self.assertIsNone(prov.resolve_base_ref(ambig, env={}))
+            ambig_res = prov.verify_workspace_provenance(ambig, base_ref="main", declared_builder="antigravity", env={})
+            self.assertEqual((ambig_res["ok"], ambig_res["status"], ambig_res["eligible_reviewers"]), (False, "provenance_unverifiable", []))
+
+    def test_git_discovery_containment_worktree_and_config_include_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            parent = _init_repo(root / "parent")
+            _git(parent, "checkout", "-q", "-b", "antigravity/parent")
+            _commit(parent, "p.py", "p = 1\n", "parent\n\nCODE_MOWER_BUILDER:antigravity")
+
+            # Empty `.git` dir or plain subdir inside a parent repo must NOT escape allowed_roots upward.
+            fake_sub = parent / "fake-sub"
+            (fake_sub / ".git").mkdir(parents=True)
+            plain_sub = parent / "plain-sub"
+            plain_sub.mkdir()
+            for candidate in (fake_sub, plain_sub):
+                res = prov.verify_workspace_provenance(candidate, base_ref="main", allowed_roots=[candidate], env={})
+                self.assertEqual((res["ok"], res["status"], res["error"]), (False, "invalid_workspace", "not_a_git_repository"))
+                self.assertIsNone(prov.resolve_base_ref(candidate, allowed_roots=[candidate], env={}))
+
+            # Escaping `.git` gitfile fails closed before invoking git.
+            escaped = root / "escaped"
+            escaped.mkdir()
+            (escaped / ".git").write_text(f"gitdir: {parent / '.git'}\n", encoding="utf-8")
+            esc_res = prov.verify_workspace_provenance(escaped, base_ref="main", allowed_roots=[escaped], env={})
+            self.assertEqual((esc_res["ok"], esc_res["status"], esc_res["error"]), (False, "invalid_workspace", "git_metadata_outside_allowed_roots"))
+
+            # Genuine linked worktree resolves safely within its own allowed_roots.
+            wt = root / "linked-wt"
+            _git(parent, "worktree", "add", "-q", "-b", "antigravity/wt", str(wt), "main")
+            _commit(wt, "w.py", "w = 1\n", "wt\n\nCODE_MOWER_BUILDER:antigravity")
+            wt_res = prov.verify_workspace_provenance(wt, base_ref="main", declared_builder="antigravity", allowed_roots=[wt], env={})
+            self.assertEqual((wt_res["ok"], wt_res["status"], wt_res["eligible_reviewers"]), (True, "verified", ["claude", "codex"]))
+
+            # `.git/config` `[include]`, `[includeIf]`, `config.worktree`, symlinked config, and escaping `core.worktree` fail closed under allowed_roots.
+            repo = _init_repo(root / "cfg-check")
+            _git(repo, "checkout", "-q", "-b", "antigravity/cfg")
+            _commit(repo, "a.py", "a = 1\n", "feat\n\nCODE_MOWER_BUILDER:antigravity")
+            cfg_file = repo / ".git" / "config"
+            base_cfg = cfg_file.read_text(encoding="utf-8")
+            trap_target = root / "trap.fifo"
+            if hasattr(os, "mkfifo"):
+                os.mkfifo(trap_target)
+            else:
+                trap_target.write_text("[core]\n\tbare = false\n", encoding="utf-8")
+
+            for snippet in (f"\n[include]\n\tpath = {trap_target}\n", f"\n[includeIf \"gitdir:/\"]\n\tpath = {trap_target}\n"):
+                cfg_file.write_text(base_cfg + snippet, encoding="utf-8")
+                inc_res = prov.verify_workspace_provenance(repo, base_ref="main", declared_builder="antigravity", allowed_roots=[repo], env={})
+                self.assertEqual((inc_res["ok"], inc_res["status"], inc_res["error"]), (False, "invalid_workspace", "git_config_include_rejected"))
+                self.assertIsNone(prov.resolve_base_ref(repo, allowed_roots=[repo], env={}))
+
+            cfg_file.write_text(base_cfg, encoding="utf-8")
+            wt_cfg = repo / ".git" / "config.worktree"
+            wt_cfg.write_text(f"[include]\n\tpath = {trap_target}\n", encoding="utf-8")
+            wt_cfg_res = prov.verify_workspace_provenance(repo, base_ref="main", declared_builder="antigravity", allowed_roots=[repo], env={})
+            self.assertEqual((wt_cfg_res["ok"], wt_cfg_res["status"], wt_cfg_res["error"]), (False, "invalid_workspace", "git_config_include_rejected"))
+            wt_cfg.unlink()
+
+            outside = root / "outside-wt"
+            outside.mkdir()
+            cfg_file.write_text(base_cfg + f"\n[core]\n\tworktree = {outside}\n", encoding="utf-8")
+            bad_wt = prov.verify_workspace_provenance(repo, base_ref="main", declared_builder="antigravity", allowed_roots=[repo], env={})
+            self.assertEqual((bad_wt["ok"], bad_wt["status"]), (False, "invalid_workspace"))
+
+            cfg_file.unlink()
+            ext_cfg = root / "ext.cfg"
+            ext_cfg.write_text(base_cfg, encoding="utf-8")
+            cfg_file.symlink_to(ext_cfg)
+            sym_res = prov.verify_workspace_provenance(repo, base_ref="main", declared_builder="antigravity", allowed_roots=[repo], env={})
+            self.assertEqual((sym_res["ok"], sym_res["status"], sym_res["error"]), (False, "invalid_workspace", "git_config_symlink_rejected"))
+            cfg_file.unlink()
+            cfg_file.write_text(base_cfg, encoding="utf-8")
+
+            # Git alternates escaping object storage fail closed under allowed_roots.
+            alt_file = repo / ".git" / "objects" / "info" / "alternates"
+            alt_file.parent.mkdir(parents=True, exist_ok=True)
+            alt_file.write_text(f"{parent / '.git' / 'objects'}\n", encoding="utf-8")
+            alt_res = prov.verify_workspace_provenance(repo, base_ref="main", declared_builder="antigravity", allowed_roots=[repo], env={})
+            self.assertEqual((alt_res["ok"], alt_res["status"], alt_res["error"]), (False, "invalid_workspace", "git_alternates_rejected"))
+            alt_file.unlink()
 
 
 if __name__ == "__main__":

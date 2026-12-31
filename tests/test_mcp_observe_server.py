@@ -8,7 +8,7 @@ import json, os, subprocess, tempfile, unittest  # noqa: E401
 from pathlib import Path
 from unittest.mock import patch
 
-from code_mower import cli, mcp_observe_tools, mcp_server
+from code_mower import cli, mcp_observe_registry, mcp_observe_tools, mcp_server
 from tests.test_mcp_observe_overlap import FORBIDDEN_CLI_BINS, _commit, _git, _setup_two_clones
 
 EXPECTED_OBSERVE_TOOLS = ("mower_context", "mower_needs_you", "mower_fleet_prs", "mower_pr_status", "mower_check_overlap", "mower_work_in_progress", "mower_fleet_health", "mower_insights")
@@ -57,6 +57,7 @@ class McpObserveServerEndToEndTests(unittest.TestCase):
             _git(c1, "remote", "set-url", "origin", str(bare))
             _commit(c1, ".code-mower/policy.yml", "version: 2\npreset: team\nlanes: [claude, codex]\n", "base policy")
             _git(c1, "push", "-q", "origin", "main")
+            _git(c1, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
             _git(c1, "remote", "set-url", "origin", "https://github.com/acme/demo.git")
             _git(c1, "checkout", "-q", "-b", "antigravity/feat")
             _commit(c1, ".code-mower/policy.yml", "version: 2\npreset: solo\nlanes: [claude]\n", "tamper policy\n\nCODE_MOWER_BUILDER:antigravity")
@@ -148,6 +149,33 @@ class McpObserveServerEndToEndTests(unittest.TestCase):
                 _call_msg(2, "mower_context"),
             ])
             self.assertTrue(malformed_res[2]["result"]["isError"] and malformed_res[2]["result"]["structuredContent"]["status"] == "missing_workspace")
+
+            # Unrecognized declared_builder keeps valid default-branch policy while failing provenance closed.
+            unk_b = _stdio(mcp_server.ReadOnlyMcpServer(workspace_dir=root, fleet_config=cfg, mcp_roots=[{"uri": c1.as_uri()}]), [_call_msg(1, "mower_context", {"declared_builder": "unknown-vendor"})])[0]["result"]["structuredContent"]
+            self.assertEqual((unk_b["policy"]["profile"], unk_b["provenance"]["status"], unk_b["eligible_reviewers"]), ("team", "provenance_conflict", []))
+
+            # Missing refs/remotes/origin/HEAD marks policy unresolved; FIFO-backed git config include is rejected before git ever opens it.
+            _git(c1, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+            no_head = _stdio(mcp_server.ReadOnlyMcpServer(workspace_dir=root, fleet_config=cfg, mcp_roots=[{"uri": c1.as_uri()}]), [_call_msg(1, "mower_context")])[0]["result"]["structuredContent"]
+            self.assertEqual((no_head["policy"]["profile"], no_head["policy"]["resolved"], no_head["provenance"]["status"], no_head["provenance"]["fail_closed"], no_head["eligible_reviewers"]), ("unresolved", False, "provenance_unverifiable", True, []))
+            self.assertIn("default_branch_unresolved", no_head["provenance"]["warnings"])
+
+            trap_inc = root / "ctx-trap.fifo"
+            if hasattr(os, "mkfifo"):
+                os.mkfifo(trap_inc)
+            else:
+                trap_inc.write_text("[core]\n\tbare = false\n", encoding="utf-8")
+            cfg_path = c1 / ".git" / "config"
+            cfg_path.write_text(cfg_path.read_text(encoding="utf-8") + f"\n[include]\n\tpath = {trap_inc}\n", encoding="utf-8")
+            with patch.object(mcp_observe_registry, "_load_default_branch_policy_dict", side_effect=AssertionError("must not reload policy")) as load_spy:
+                inc_res = _stdio(mcp_server.ReadOnlyMcpServer(workspace_dir=root, fleet_config=cfg, mcp_roots=[{"uri": c1.as_uri()}]), [_call_msg(1, "mower_context")])[0]["result"]
+            load_spy.assert_not_called()
+            self.assertTrue(inc_res["isError"])
+            self.assertEqual((inc_res["structuredContent"]["status"], inc_res["structuredContent"]["error"]), ("invalid_workspace", "git_config_include_rejected"))
+            # A valid first MCP root still succeeds even when a second MCP root has a bad git config.
+            ok_first = _stdio(mcp_server.ReadOnlyMcpServer(workspace_dir=root, fleet_config=cfg, mcp_roots=[{"uri": c2.as_uri()}, {"uri": c1.as_uri()}]), [_call_msg(1, "mower_context")])[0]["result"]
+            self.assertFalse(ok_first["isError"])
+            self.assertEqual(ok_first["structuredContent"]["workspace_source"], "mcp_roots")
 
     def test_overlap_wip_fleet_tools_audit_trust_offline_and_zero_llm_subprocesses(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
