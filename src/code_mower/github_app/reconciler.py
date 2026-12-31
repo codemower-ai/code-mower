@@ -43,7 +43,7 @@ from .auth import (
     normalize_repo_slug,
 )
 from .client import GitHubAPIError, GitHubAppClient, StatusPublishResult
-from .gate_events import GateEventEmitter, build_lane_summaries_from_verdicts, map_verdict_to_gate_state
+from .gate_events import GATE_POLICY_PRESETS, MAX_INSTALLATION_SYNC_REPOS, GateEventEmitter, build_lane_summaries_from_verdicts, map_verdict_to_gate_state
 from .coordination import (
     DEFAULT_DELIVERY_TTL_SECONDS as DEFAULT_DELIVERY_TTL_SECONDS,
     DEFAULT_MAX_DELIVERIES as DEFAULT_MAX_DELIVERIES,
@@ -195,6 +195,7 @@ from .webhook import (
 )
 
 DEFAULT_MAX_CHECKPOINT_PR_ENTRIES = 10_000
+MAX_SYNCED_WILDCARD_REPOS = 10_000
 DEFAULT_SETTLED_PR_REFRESH_TTL_SECONDS = 300.0
 DEFAULT_POLICY_AUTO_READ_TTL_SECONDS = 300.0
 
@@ -331,6 +332,8 @@ class Reconciler:
         self._steward_comment_inflight = self._runtime.steward_comment_inflight
         self._worker_heartbeat_lock = self._runtime.worker_heartbeat_lock
         self._worker_heartbeat_last_emitted = self._runtime.worker_heartbeat_last_emitted
+        self._installation_sync_lock = self._runtime.installation_sync_lock
+        self._synced_wildcard_repos = self._runtime.synced_wildcard_repos
         self._repo_policies = self._runtime.repo_policies
         self._pinned_policy_repos = self._runtime.pinned_policy_repos
         self._policy_generations = self._runtime.policy_generations
@@ -630,6 +633,12 @@ class Reconciler:
                 }
             base = dict(installation_id=iid, repository_id=rid, head_sha=eff_sha, gate_state=map_verdict_to_gate_state(verdict.state, verdict.reasons), enforcement_mode="enforce" if enforced else "shadow", evaluation_kind="live_enforced" if enforced else "live_shadow", delivery_id=delivery_id, event_at=_utc_iso(self._clock()), check_run_url=verdict.target_url, delivery_status="completed", source=source)
             eff_policy = snapshot.repo_policy if snapshot is not None else policy
+            self._ensure_wildcard_repo_synced(
+                slug=slug, installation_id=iid, repository_id=rid,
+                default_branch=snapshot.default_branch if snapshot is not None else "",
+                account_type=snapshot.repo_owner_type if snapshot is not None else "",
+                policy=eff_policy, delivery_id=delivery_id, event_at=base["event_at"],
+            )
             peer_verdict_map = {p.pr_number: p for p in peer_verdicts if type(p.pr_number) is int and p.pr_number > 0}
             eff_primary_verdict = primary_verdict if primary_verdict is not None else peer_verdict_map.get(eff_pr, verdict)
             self._gate_event_emitter.emit_gate_evaluation(pr_number=eff_pr, lane_summaries=_lanes_for(snapshot), policy_preset=eff_policy.policy_profile if eff_policy is not None else None, **_pr_context(snapshot, eff_policy, eff_primary_verdict), **base)
@@ -657,6 +666,116 @@ class Reconciler:
             self._gate_event_emitter.emit_pr_lifecycle(installation_id=iid, repository_id=repository_id, pr_number=pr_number, pr_state=pr_state, event_at=event_at or _utc_iso(self._clock()), pr_title=pr_title, builder_vendor=builder_vendor, p2_round=p2_round, p2_round_limit=eff_limit)
         except Exception as exc:
             logging.getLogger(__name__).warning("PR lifecycle event emission failed (%s)", type(exc).__name__)
+
+    def _build_installation_sync_repo_entry(self, slug: str, repo_id: int, *, default_branch: str = "", policy: policy_parity.RepoPolicy | None = None) -> dict[str, Any]:
+        pol = policy if policy is not None else self.get_repo_policy(slug)
+        pub_ctx = self._effective_publish_context(slug, self.publish_context_for_repo(slug), pol)
+        rc = getattr(self._client, "_repo_status_contexts", None)
+        client_allows_gate = rc is None or lookup_repo_mapping(rc, slug, default=None) == GATE_STATUS_CONTEXT
+        definite_shadow = self.repo_publish_mode(slug) != "active" or pub_ctx != GATE_STATUS_CONTEXT or not client_allows_gate
+        mode = "shadow" if definite_shadow else ("enforce" if (pol is not None or not self._is_policy_auto_read_enabled()) else None)
+        return {
+            "github_repository_id": repo_id,
+            "full_name": slug,
+            **({"enforcement_mode": mode} if mode is not None else {}),
+            **({"default_branch": default_branch} if default_branch else {}),
+            **({"policy_preset": pol.policy_profile} if pol is not None and pol.policy_error is None and pol.policy_profile in GATE_POLICY_PRESETS else {}),
+        }
+
+    def _invalidate_wildcard_sync_if_matching(self, cache_key: tuple[int, int], meta_sig: tuple[str, ...]) -> None:
+        with self._installation_sync_lock:
+            if self._synced_wildcard_repos.get(cache_key) == meta_sig:
+                self._synced_wildcard_repos.pop(cache_key, None)
+
+    def _ensure_wildcard_repo_synced(
+        self, *, slug: str, installation_id: int | None, repository_id: int | None,
+        default_branch: str = "", account_login: str = "", account_type: str = "",
+        policy: policy_parity.RepoPolicy | None = None, delivery_id: str | None = None, event_at: str | None = None,
+    ) -> None:
+        if self._gate_event_emitter is None or self._dry_run or not slug or not self._client.allowlist.matches_via_wildcard(slug):
+            return
+        tp = self._client.token_provider
+        iid = installation_id if (type(installation_id) is int and installation_id > 0) else tp.mapped_installation_id(slug)
+        if type(iid) is not int or iid <= 0 or type(repository_id) is not int or repository_id <= 0:
+            return
+        cache_key = (iid, repository_id)
+        try:
+            norm_type = "User" if account_type.strip().lower() == "user" else ("Organization" if account_type.strip().lower() == "organization" else "")
+            repo_entry = self._build_installation_sync_repo_entry(slug, repository_id, default_branch=default_branch, policy=policy)
+            with self._installation_sync_lock:
+                if tp.is_halted_for(repo=slug, installation_id=iid):
+                    return
+                prev = self._synced_wildcard_repos.get(cache_key)
+                same_slug = prev is not None and prev[0] == slug
+                eff_db = str(repo_entry.get("default_branch", "")) or (prev[1] if same_slug else "")
+                if eff_db: repo_entry["default_branch"] = eff_db  # noqa: E701
+                eff_login = account_login or (prev[4] if same_slug else slug.split("/", 1)[0])
+                eff_type = norm_type or (prev[5] if same_slug else "")
+                meta_sig = (slug, eff_db, str(repo_entry.get("enforcement_mode", "")), str(repo_entry.get("policy_preset", "")), eff_login, eff_type)
+                if prev == meta_sig:
+                    self._synced_wildcard_repos.move_to_end(cache_key)
+                    return
+                if self._gate_event_emitter.emit_installation_sync(
+                    installation_id=iid, account_login=eff_login, account_type=eff_type or None,
+                    action="upsert_repos", repositories=(repo_entry,), removed_repository_ids=(),
+                    event_at=event_at or _utc_iso(self._clock()), delivery_id=delivery_id,
+                    on_complete=lambda ok, k=cache_key, sig=meta_sig: None if ok else self._invalidate_wildcard_sync_if_matching(k, sig),
+                ):
+                    self._synced_wildcard_repos[cache_key] = meta_sig
+                    self._synced_wildcard_repos.move_to_end(cache_key)
+                    while len(self._synced_wildcard_repos) > MAX_SYNCED_WILDCARD_REPOS:
+                        self._synced_wildcard_repos.popitem(last=False)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Wildcard installation sync emission failed (%s)", type(exc).__name__)
+
+    def _maybe_emit_wildcard_repo_sync(self, event: WebhookEvent) -> None:
+        self._ensure_wildcard_repo_synced(
+            slug=event.repo_full_name or "", installation_id=event.installation_id, repository_id=event.repo_id,
+            default_branch=event.default_branch, account_login=event.account_login, account_type=event.account_type,
+            delivery_id=event.delivery_id, event_at=event.received_at,
+        )
+
+    def _emit_installation_lifecycle_sync(self, event: WebhookEvent, *, known_installation: bool = False) -> None:
+        tp, iid = self._client.token_provider, event.installation_id
+        if type(iid) is not int or iid <= 0 or ((pinned := tp._pinned_iids()) is not None and iid not in pinned):
+            return
+        action = str(event.action or "").strip().lower()
+        allowed_added_refs = [r for r in event.added_repository_refs if self._client.allowlist.contains(r.full_name)]
+        allowed_removed_refs = [r for r in event.removed_repository_refs if self._client.allowlist.contains(r.full_name) and tp.mapped_installation_id(r.full_name) in {None, iid}]
+        allowed_removed_slugs = {s for s in event.removed_repositories if self._client.allowlist.contains(s) and tp.mapped_installation_id(s) in {None, iid}}
+        if pinned is None and not known_installation and not allowed_added_refs and not allowed_removed_refs and not allowed_removed_slugs:
+            return
+        emit_enabled = self._gate_event_emitter is not None and not self._dry_run
+        allowed_added = [self._build_installation_sync_repo_entry(r.full_name, r.repo_id, default_branch=r.default_branch) for r in allowed_added_refs] if emit_enabled else []
+        removed_ids = [r.repo_id for r in allowed_removed_refs]
+        removed_id_set = set(removed_ids)
+        base_did = event.delivery_id or ""
+        common = {"installation_id": iid, "account_login": event.account_login or None, "account_type": event.account_type or None, "event_at": event.received_at or _utc_iso(self._clock())}
+        try:
+            with self._installation_sync_lock:
+                if event.event_type == "installation" and action == "deleted":
+                    for k in [k for k in self._synced_wildcard_repos if k[0] == iid]: self._synced_wildcard_repos.pop(k, None)  # noqa: E701
+                elif event.event_type == "installation_repositories" and action == "removed" and (removed_id_set or allowed_removed_slugs):
+                    for k, sig in list(self._synced_wildcard_repos.items()):
+                        if k[0] == iid and (k[1] in removed_id_set or sig[0] in allowed_removed_slugs): self._synced_wildcard_repos.pop(k, None)  # noqa: E701
+                if not emit_enabled:
+                    return
+                active_added = [e for e in allowed_added if e["full_name"] not in tp._repo_discovery_errors and tp.mapped_installation_id(e["full_name"]) in {None, iid}]
+                if event.event_type == "installation":
+                    if action == "created" and active_added:
+                        for i in range(0, len(active_added), MAX_INSTALLATION_SYNC_REPOS):
+                            self._gate_event_emitter.emit_installation_sync(action="upsert_repos", status="active", repositories=active_added[i : i + MAX_INSTALLATION_SYNC_REPOS], removed_repository_ids=(), delivery_id=f"{base_did}#b{i // MAX_INSTALLATION_SYNC_REPOS}" if (base_did and i > 0) else (base_did or None), **common)
+                    elif (status_val := {"created": "active", "deleted": "uninstalled", "suspend": "suspended", "unsuspend": "active"}.get(action)) is not None:
+                        self._gate_event_emitter.emit_installation_sync(action="installation_status", status=status_val, repositories=(), removed_repository_ids=(), delivery_id=base_did or None, **common)
+                elif event.event_type == "installation_repositories":
+                    if action == "added" and active_added:
+                        for i in range(0, len(active_added), MAX_INSTALLATION_SYNC_REPOS):
+                            self._gate_event_emitter.emit_installation_sync(action="upsert_repos", repositories=active_added[i : i + MAX_INSTALLATION_SYNC_REPOS], removed_repository_ids=(), delivery_id=f"{base_did}#b{i // MAX_INSTALLATION_SYNC_REPOS}" if (base_did and i > 0) else (base_did or None), **common)
+                    elif action == "removed" and removed_ids:
+                        for i in range(0, len(removed_ids), MAX_INSTALLATION_SYNC_REPOS):
+                            self._gate_event_emitter.emit_installation_sync(action="remove_repos", repositories=(), removed_repository_ids=removed_ids[i : i + MAX_INSTALLATION_SYNC_REPOS], delivery_id=f"{base_did}#b{i // MAX_INSTALLATION_SYNC_REPOS}" if (base_did and i > 0) else (base_did or None), **common)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Installation lifecycle sync emission failed (%s)", type(exc).__name__)
 
     def _active_installation_ids(self) -> tuple[int, ...]:
         return poller._active_installation_ids(self)
@@ -822,6 +941,7 @@ class Reconciler:
         # 2. Installation revocation / suspension / repo-removal signal.
         if event.event_type in INSTALLATION_LIFECYCLE_EVENTS:
             tp = self._client.token_provider
+            known_iid = event.installation_id is not None and any(tp.mapped_installation_id(r) == event.installation_id for r in tp.known_repositories())
             relevant = any(self._client.allowlist.contains(r) for r in (*event.removed_repositories, *event.added_repositories))
             if event.installation_id is None or event.installation_id in tp.installation_ids() or relevant or (tp.config.installation_id is None and not tp.config.installation_ids and event.event_type == "installation" and str(event.action or "").strip().lower() in {"deleted", "suspend"}):
                 diagnostic = tp.record_installation_event(
@@ -830,6 +950,7 @@ class Reconciler:
                     added_repositories=event.added_repositories,
                     installation_id=event.installation_id,
                 )
+                self._emit_installation_lifecycle_sync(event, known_installation=known_iid)
                 if diagnostic is not None:
                     if self._webhook_debouncer is not None:
                         self._webhook_debouncer.discard_where(lambda r, _s: tp.is_halted_for(repo=r) or not self._client.allowlist.contains(r))
@@ -880,6 +1001,8 @@ class Reconciler:
                 elif mapped_iid != event.installation_id: raise GitHubAppAuthError("mismatched installation_id")  # noqa: E701
             except GitHubAppAuthError: return WebhookHandleResult(status="ignored_event", delivery_id=event.delivery_id, event_type=event.event_type, repo=event.repo_full_name, pr_number=event.pr_number)  # noqa: E701
             if self._client.token_provider.is_halted_for(repo=event.repo_full_name, installation_id=event.installation_id): return WebhookHandleResult(status="halted", delivery_id=event.delivery_id, event_type=event.event_type, repo=event.repo_full_name, pr_number=event.pr_number, owner_action=self._client.token_provider.owner_action_for(repo=event.repo_full_name, installation_id=event.installation_id))  # noqa: E701
+
+        self._maybe_emit_wildcard_repo_sync(event)
 
         if event.event_type in POLICY_INVALIDATION_EVENTS:
             known_meta = getattr(self._client, "_known_repo_meta", None)

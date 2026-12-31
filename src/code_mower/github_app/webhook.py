@@ -18,7 +18,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-from .gate_events import sanitize_pr_title
+from .gate_events import _is_valid_account_login, sanitize_pr_title
+from .profiles import is_valid_repo_slug
 
 MAX_WEBHOOK_BYTES = 1_048_576  # 1 MiB
 _SIGNATURE_PREFIX = "sha256="
@@ -106,6 +107,22 @@ def verify_webhook_signature(
 
 
 @dataclass(frozen=True)
+class WebhookRepositoryRef:
+    """Metadata-only repository reference extracted from installation webhooks."""
+
+    repo_id: int
+    full_name: str
+    default_branch: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.repo_id,
+            "full_name": self.full_name,
+            **({"default_branch": self.default_branch} if self.default_branch else {}),
+        }
+
+
+@dataclass(frozen=True)
 class WebhookEvent:
     """Metadata-only parsed GitHub webhook delivery."""
 
@@ -136,6 +153,10 @@ class WebhookEvent:
     pr_event_at: str = ""
     pr_title: str | None = None
     pr_builder_labels: tuple[str, ...] = ()
+    removed_repository_refs: tuple[WebhookRepositoryRef, ...] = ()
+    added_repository_refs: tuple[WebhookRepositoryRef, ...] = ()
+    account_login: str = ""
+    account_type: str = ""
 
     @property
     def is_installation_revocation_signal(self) -> bool:
@@ -158,6 +179,10 @@ class WebhookEvent:
             "received_at": self.received_at,
             "removed_repositories": list(self.removed_repositories),
             "added_repositories": list(self.added_repositories),
+            "removed_repository_refs": [r.to_dict() for r in self.removed_repository_refs],
+            "added_repository_refs": [r.to_dict() for r in self.added_repository_refs],
+            "account_login": self.account_login,
+            "account_type": self.account_type,
             "previous_head_sha": self.previous_head_sha,
             "previous_base_ref": self.previous_base_ref,
             "label_name": self.label_name,
@@ -296,8 +321,21 @@ def parse_webhook_event(
     head_sha: str | None = None
     removed_repos: list[str] = []
     added_repos: list[str] = []
+    removed_repo_refs: dict[tuple[int, str], WebhookRepositoryRef] = {}
+    added_repo_refs: dict[tuple[int, str], WebhookRepositoryRef] = {}
     push_ref = ""
     default_branch = metadata(200, "repository", "default_branch")
+    raw_account_login = (
+        metadata(64, "installation", "account", "login")
+        or metadata(64, "repository", "owner", "login")
+        or metadata(64, "organization", "login")
+    ).strip()
+    account_login = raw_account_login if _is_valid_account_login(raw_account_login) else ""
+    raw_account_type = (
+        metadata(32, "installation", "account", "type")
+        or metadata(32, "repository", "owner", "type")
+    ).strip().lower()
+    account_type = "User" if raw_account_type == "user" else ("Organization" if raw_account_type == "organization" else "")
     push_touches_policy = False
     pr_merged: bool | None = None
     pr_event_at = ""
@@ -350,9 +388,24 @@ def parse_webhook_event(
         push_ref = metadata(256, "ref")
         push_touches_policy = _push_may_touch_policy(payload)
     elif event_type == "installation_repositories" or (event_type == "installation" and action == "created"):
-        for key, target in ((("repositories_removed", removed_repos), ("repositories_added", added_repos)) if event_type == "installation_repositories" else (("repositories", added_repos),)):
+        targets = (
+            (("repositories_removed", removed_repos, removed_repo_refs), ("repositories_added", added_repos, added_repo_refs))
+            if event_type == "installation_repositories"
+            else (("repositories", added_repos, added_repo_refs),)
+        )
+        for key, slug_target, ref_target in targets:
             for entry in (payload.get(key) if isinstance(payload.get(key), list) else ()):
-                if isinstance(entry, Mapping) and (slug := str(entry.get("full_name") or "").strip().lower()): target.append(slug)  # noqa: E701
+                if not isinstance(entry, Mapping):
+                    continue
+                if slug := str(entry.get("full_name") or "").strip().lower():
+                    slug_target.append(slug)
+                    rid = _positive_int_or_none(entry.get("id"))
+                    if rid is not None and is_valid_repo_slug(slug):
+                        raw_db = entry.get("default_branch")
+                        entry_db = raw_db.strip() if isinstance(raw_db, str) and len(raw_db.strip()) <= 200 and raw_db.isprintable() else ""
+                        prev = ref_target.get((rid, slug))
+                        if prev is None or (entry_db and not prev.default_branch):
+                            ref_target[(rid, slug)] = WebhookRepositoryRef(repo_id=rid, full_name=slug, default_branch=entry_db)
 
     received_ts = time.time() if now is None else float(now)
     return WebhookEvent(
@@ -367,6 +420,10 @@ def parse_webhook_event(
         received_at=_utc_iso(received_ts),
         removed_repositories=tuple(sorted(set(removed_repos))),
         added_repositories=tuple(sorted(set(added_repos))),
+        removed_repository_refs=tuple(removed_repo_refs[k] for k in sorted(removed_repo_refs)),
+        added_repository_refs=tuple(added_repo_refs[k] for k in sorted(added_repo_refs)),
+        account_login=account_login,
+        account_type=account_type,
         previous_head_sha=(_sha_or_none(metadata(40, "before")) or "") if event_type == "pull_request" and action == "synchronize" else "",
         previous_base_ref=metadata(256, "changes", "base", "ref", "from") if event_type == "pull_request" and action == "edited" else "",
         label_name=metadata(128, "label", "name"),

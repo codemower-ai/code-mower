@@ -426,6 +426,77 @@ class GateEventsTests(unittest.TestCase):
             self.assertNotEqual(pub_a1, pub_b)
             self.assertTrue(pub_a1.startswith("worker-") and "secret-box" not in pub_a1)
 
+    def test_installation_sync_endpoint_schema_validation_and_fifo_ordering(self) -> None:
+        sec, ep, sync_ep, cloud = gate_events.GATE_S2S_SECRET_ENV, gate_events.GATE_EVENTS_ENDPOINT_ENV, gate_events.GATE_SYNC_INSTALLATION_ENDPOINT_ENV, gate_events.CLOUD_ENDPOINT_ENV
+        self.assertIsNone(gate_events.resolve_gate_sync_installation_endpoint({}))
+        for env, expected in (
+            ({sync_ep: "https://codemower.com/api/internal/gate/sync-installation"}, "https://codemower.com/api/internal/gate/sync-installation"),
+            ({sync_ep: "https://custom.example/sync", ep: "https://codemower.com/api/internal/gate/events"}, "https://custom.example/sync"),
+            ({ep: "https://codemower.com/api/internal/gate/events"}, "https://codemower.com/api/internal/gate/sync-installation"),
+            ({ep: "https://codemower.com/prefix/api/internal/gate/events"}, "https://codemower.com/prefix/api/internal/gate/sync-installation"),
+            ({ep: "https://codemower.com/custom/events"}, "https://codemower.com/api/internal/gate/sync-installation"),
+            ({cloud: "https://codemower.com/api/ingest"}, "https://codemower.com/api/internal/gate/sync-installation"),
+            ({cloud: "https://codemower.com/prefix/api/ingest/"}, "https://codemower.com/prefix/api/internal/gate/sync-installation"),
+            ({cloud: "https://codemower.com"}, "https://codemower.com/api/internal/gate/sync-installation"),
+        ):
+            self.assertEqual(gate_events.resolve_gate_sync_installation_endpoint(env), expected)
+        self.assertIsNone(gate_events.GateEventEmitter.from_env({sec: GATE_HMAC_KEY, ep: "https://codemower.com/api/internal/gate/events", sync_ep: "http://codemower.com/api/internal/gate/sync-installation"}))
+        em_env = gate_events.GateEventEmitter.from_env({sec: GATE_HMAC_KEY, ep: "https://codemower.com/api/internal/gate/events"})
+        assert em_env is not None
+        self.assertEqual(em_env.sync_installation_endpoint, "https://codemower.com/api/internal/gate/sync-installation")
+        em_env.close()
+
+        upsert = gate_events.build_installation_sync_event(
+            installation_id=9001001, account_login="acme-owner", account_type="user", action="upsert_repos",
+            repositories=[{"github_repository_id": 123456789, "full_name": "Acme-Owner/Widget-Home", "default_branch": "main", "enforcement_mode": "shadow", "policy_preset": "solo", "diff": "STRIP"}],
+            event_at="2026-12-31T06:20:00Z", delivery_id="deliv-sync-1",
+        )
+        upsert_same = gate_events.build_installation_sync_event(
+            installation_id=9001001, account_login="acme-owner", account_type="User", action="upsert_repos",
+            repositories=[{"github_repository_id": 123456789, "full_name": "acme-owner/widget-home", "default_branch": "main", "enforcement_mode": "shadow", "policy_preset": "solo"}],
+            event_at="2026-12-31T06:25:00Z", delivery_id="deliv-sync-1",
+        )
+        self.assertEqual(upsert["idempotency_key"], upsert_same["idempotency_key"])
+        self.assertEqual(upsert, {
+            "schema_version": "code_mower.gateInstallationSync.v1", "idempotency_key": upsert["idempotency_key"],
+            "installation_id": 9001001, "account_login": "acme-owner", "account_type": "User", "action": "upsert_repos",
+            "repositories": [{"github_repository_id": 123456789, "full_name": "acme-owner/widget-home", "default_branch": "main", "enforcement_mode": "shadow", "policy_preset": "solo"}],
+            "removed_repository_ids": [], "event_at": "2026-12-31T06:20:00Z",
+        })
+        rem = gate_events.build_installation_sync_event(installation_id=9001001, action="remove_repos", removed_repository_ids=[20, 10, 20], event_at="2026-12-31T06:21:00Z")
+        self.assertEqual((rem["action"], rem["removed_repository_ids"], "account_login" in rem), ("remove_repos", [10, 20], False))
+        # Invalid entry in batch is skipped while valid entry still syncs; fallback idempotency key varies by event_at.
+        partial = gate_events.build_installation_sync_event(installation_id=9001001, action="upsert_repos", repositories=[{"github_repository_id": 0, "full_name": "bad/*"}, {"github_repository_id": 55, "full_name": "acme/ok"}], event_at="2026-12-31T06:21:00Z")
+        self.assertEqual([r["github_repository_id"] for r in partial["repositories"]], [55])
+        st_ev = gate_events.build_installation_sync_event(installation_id=9001001, account_type="organization", action="installation_status", status="suspended", event_at="2026-12-31T06:22:00Z")
+        st_ev2 = gate_events.build_installation_sync_event(installation_id=9001001, account_type="organization", action="installation_status", status="suspended", event_at="2026-12-31T06:23:00Z")
+        self.assertEqual((st_ev["status"], st_ev["account_type"]), ("suspended", "Organization"))
+        self.assertNotEqual(st_ev["idempotency_key"], st_ev2["idempotency_key"])
+
+        with _MockGateEventsServer() as srv:
+            em = gate_events.GateEventEmitter(srv.url, GATE_HMAC_KEY, clock=lambda: 1766800000.0)
+            self.assertTrue(em.sync_installation_endpoint.endswith("/api/internal/gate/sync-installation"))
+            # Cross-schema & malformed payloads rejected fail-open.
+            self.assertFalse(em.enqueue(upsert))
+            self.assertFalse(em.enqueue_installation_sync(gate_events.build_pr_lifecycle_event(installation_id=9001001, repository_id=123456789, pr_number=1, pr_state="open", event_at="2026-12-31T06:20:00Z")))
+            for bad in (
+                {**upsert, "diff": "nope"}, {**upsert, "repositories": []}, {**upsert, "extra": 1},
+                {**upsert, "account_login": "../etc"}, {**upsert, "account_type": "Bot"},
+                {**upsert, "repositories": [{"github_repository_id": 1, "full_name": "owner/*", "default_branch": "main"}]},
+                {**upsert, "repositories": [{"github_repository_id": 1, "full_name": "a/b", "patch": "nope"}]},
+                {**rem, "removed_repository_ids": []}, {**st_ev, "status": "bogus"},
+                {k: v for k, v in st_ev.items() if k != "status"},
+            ):
+                self.assertFalse(em.enqueue_installation_sync(bad), f"expected rejection for {bad!r}")
+            # FIFO ordering: sync-installation enqueued before pr_lifecycle arrives FIRST with exact path HMAC.
+            self.assertTrue(em.enqueue_installation_sync(upsert))
+            self.assertTrue(em.emit_pr_lifecycle(installation_id=9001001, repository_id=123456789, pr_number=4, pr_state="open", event_at="2026-12-31T06:20:01Z"))
+            self.assertTrue(em.flush(timeout=3.0))
+            em.close()
+            self.assertEqual([item[0] for item in srv.received], ["/api/internal/gate/sync-installation", "/api/internal/gate/events"])
+            for path, hdrs, raw, _body in srv.received:
+                self.assertEqual(hdrs["x-codemower-signature-256"], gate_events.compute_gate_request_signature(GATE_HMAC_KEY, 1766800000, "POST", path, raw))
+
 
 if __name__ == "__main__":
     unittest.main()

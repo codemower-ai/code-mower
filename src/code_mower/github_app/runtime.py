@@ -76,6 +76,10 @@ class ReconcilerRuntime:
     worker_heartbeat_last_emitted: OrderedDict[tuple[int, str], float] = field(
         default_factory=OrderedDict
     )
+    installation_sync_lock: threading.Lock = field(default_factory=threading.Lock)
+    synced_wildcard_repos: OrderedDict[tuple[int, int], tuple[str, ...]] = field(
+        default_factory=OrderedDict
+    )
     state_store: GateStateStore | None = None
     repo_policies: dict[str, RepoPolicy] = field(default_factory=dict)
     pinned_policy_repos: set[str] = field(default_factory=set)
