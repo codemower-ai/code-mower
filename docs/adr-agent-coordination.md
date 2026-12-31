@@ -1,6 +1,6 @@
 # ADR: Vendor-Independent Agent Coordination Protocol
 
-- **Status:** Proposed (2026-12-31; targets `v4.2.x`–`v4.4.x` and Hosted `v2.3.x+` without reopening locked `v4.2.0` Observe MCP `schema_version: "1.0"`)
+- **Status:** Accepted (2026-12-31; all 4 consequential owner decisions locked; implementation remains gated on completing the compressed `v4.2.0` Observe MCP dogfooding pilot; targets `v4.2.x`–`v4.4.x` and Hosted `v2.3.x+` without reopening locked `v4.2.0` Observe MCP `schema_version: "1.0"`)
 - **Date:** 2026-12-31
 - **Related:** [BYO-Orchestrator Architecture & Roadmap](byo-orchestrator-architecture.md), [ADR: Code Mower MCP Server](adr-mcp-server.md), [Current State And Roadmap](current-state-and-roadmap.md), [Commercial Boundary](commercial-boundary.md), [Security Threat Model (`code-mower`)](SECURITY.md)
 
@@ -121,7 +121,7 @@ Hardcoded global timeouts (e.g., "fail after 5 minutes") produce false alarms du
 - **`v4.2.0` Observe MCP stays 100% locked:** Zero edits to [adr-mcp-server.md](adr-mcp-server.md) or `schema_version: "1.0"`. Agent coordination ships strictly after `v4.2.0` as an additive extension (`v4.2.x`+).
 - **Avoid MCP tool proliferation:**
   - **Reuse existing tools first:** Owner-blocked requests (`Needs owner`) surface inside `mower_needs_you` with passive `next_action` links; active branch reservations surface in `mower_work_in_progress`.
-  - **Add at most 2 read-only Observe tools in `v4.2.x`:**
+  - **Add exactly 2 read-only Observe tools in `v4.2.x` (`schema_version: "1.1"`):**
     1. `mower_agent_inbox(agent_id?, repo?, state?)` — Read-only list of open `code_mower.agentRequest.v1` items filtered by declarative `agent_id` / `vendor_family`, with `identity_assurance`, untrusted-data framing, and `coverage.complete` fail-safe semantics.
     2. `mower_request_status(repo, number, request_id?)` — Reconstructs exact lifecycle state, ack/response trail, and exact-`HEAD` validity in Phase 1 (`v4.2.x`), adding transient-vs-stalled classification in Phase 2 (`v4.3.x`).
   - **Zero governance or dispatch mutations in MCP:** Neither tool posts comments, mutates labels, spawns agents, incurs LLM spend, or approves/merges PRs.
@@ -160,7 +160,7 @@ Begin dogfooding **only after `v4.2.0` Observe MCP closes its pilot** ([byo-orch
 2. Execute Scenarios 4 and 5 strictly on disposable test fixtures (never fake production PRs).
 3. Promote from Phase 1 to Phase 2 CLI emit/ack helpers only after confirming zero false `builder:<vendor>` leakage, accurate lifecycle reconstruction, and clean `coverage.complete` degradation offline; validate zero noisy stall escalations during active fix rounds as the Phase 2 exit check.
 
-## 9. Rejected / Deferred Ideas & Consequential Owner Decisions
+## 9. Rejected / Deferred Ideas & Locked Owner Decisions
 
 ### Explicitly Rejected Or Deferred
 
@@ -172,13 +172,15 @@ Begin dogfooding **only after `v4.2.0` Observe MCP closes its pilot** ([byo-orch
 - **Hardcoded global stall timeouts:** Rejected; replaced by Git/Check-Run/commit-aware heuristics.
 - **Reopening `v4.2.0` `adr-mcp-server.md` `schema_version: "1.0"`:** Rejected; sequenced strictly as `v4.2.x+`.
 
-### Consequential Owner Decisions Required Before Phase 1 Implementation
+### Locked Owner Decisions (2026-12-31)
+
+All four consequential owner decisions below are **approved and locked** as of 2026-12-31. Feature implementation remains gated on completing the compressed `v4.2.0` Observe MCP dogfooding pilot ([byo-orchestrator-architecture.md](byo-orchestrator-architecture.md#6-compressed-dogfooding-pilot-v420-exit-gate)) first (zero feature implementation before the pilot closes):
 
 1. **Declarative routing home (`fleet.json` vs. repo-checked file):**
-   - **Recommendation:** Start in workstation-local `~/.config/code-mower/fleet.json` (`agents` map, reusing existing multi-clone registry) with optional repo-level `.code-mower/agents.yml` deferred to Phase 2/team repos. *Rationale:* Zero repo churn for solo workflows and zero risk of committing personal harness layouts.
-2. **Comment marker trust rule at Tier 0:**
-   - **Recommendation:** Accept `code_mower.agentRequest.v1` markers **only** from trusted GitHub authors (repo owner, `decisions.authorities`, or explicitly allowlisted Tier 1 bots) and always tag Tier 0 records `identity_assurance: "advisory_tier_0"`. *Rationale:* Prevents external contributors from injecting fake requests into agent inboxes while staying honest about shared-credential limits.
+   - **Locked:** Start in workstation-local `~/.config/code-mower/fleet.json` (`agents` map, reusing the existing multi-clone registry); defer optional repo-checked `.code-mower/agents.yml` to Phase 2 / team repos. *Rationale:* Zero repo churn for solo workflows and zero risk of committing personal harness layouts.
+2. **Tier 0 comment marker trust rule:**
+   - **Locked:** Accept `code_mower.agentRequest.v1` markers **only** from trusted GitHub authors (repo owner, `decisions.authorities`, or explicitly allowlisted Tier 1 bots) and tag all Tier 0 records `identity_assurance: "advisory_tier_0"`. *Rationale:* Prevents external contributors from injecting fake requests into agent inboxes while staying honest about shared-credential limits.
 3. **MCP tool footprint (`v4.2.x`):**
-   - **Recommendation:** Add exactly **2** read-only Observe tools (`mower_agent_inbox`, `mower_request_status`) while reusing `mower_needs_you` and `mower_work_in_progress`, bumping schema additively (`schema_version: "1.1"`) only after `v4.2.0` ships. *Rationale:* Avoids MCP tool bloat and keeps `v4.2.0` shipping on schedule.
-4. **CLI mutation ergonomics (`v4.3.x`):**
-   - **Recommendation:** Keep Phase 1 100% read-only; gate Phase 2 CLI comment helpers behind preview-by-default + explicit `--apply` (matching `code-mower init` / `decide --post`). *Rationale:* Prevents accidental GitHub comment spam or unintended dispatch loops.
+   - **Locked:** Add exactly **2** read-only Observe tools (`mower_agent_inbox`, `mower_request_status`) under an additive post-`v4.2.0` schema bump (`schema_version: "1.1"`), reusing `mower_needs_you` and `mower_work_in_progress`. *Rationale:* Avoids MCP tool bloat and keeps `v4.2.0` shipping on schedule.
+4. **Phase 2 CLI ergonomics (`v4.3.x`):**
+   - **Locked:** Keep Phase 1 100% read-only; gate Phase 2 CLI comment helpers behind preview-by-default + explicit `--apply` (matching `code-mower init` / `decide --post`). *Rationale:* Prevents accidental GitHub comment spam or unintended dispatch loops.
