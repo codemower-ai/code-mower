@@ -103,7 +103,10 @@ and resolves six operational edge cases:
    zero-OID `--force-with-lease` is strictly create-only when two callers push
    the same `base_sha`. Create the ref via GitHub's Refs API
    (`POST /repos/{owner}/{repo}/git/refs`), which fails closed with HTTP `422`
-   whenever the ref already exists.
+   whenever the ref already exists. *(Note: independent T3 review identified a
+   cross-vendor reservation race under `<vendor>/<task-id>` when two
+   orchestrators dispatch the same task to different vendors; see the proposed
+   `v4.3.0` owner amendment in Section 7.)*
 2. **Different task IDs with overlapping paths:** Branch names cannot prevent
    file collisions; pair reservations with `mower_check_overlap` (`planned`
    mode) and optional lightweight claim metadata (reservation commit message or
@@ -248,3 +251,20 @@ as the `v4.2.0` Observe MCP exit gate:
    credentials opt-in for `preset: solo` and default-recommended in
    `code-mower doctor` for `team` and `regulated` presets, with existing
    owner-directed decision rules unchanged.
+
+### Recommended `v4.3.0` Owner Amendment (Pre-Implementation — Proposed)
+
+- **Cross-vendor reservation race finding (independent T3 review):** Under
+  locked Decision 1 (`<vendor>/<task-id>`), two orchestrators simultaneously
+  dispatching the same task to different vendors (for example,
+  `codex/<task-id>` and `antigravity/<task-id>`) create distinct Git refs and
+  both succeed.
+- **Proposed amendment (requires owner confirmation before `v4.3.0`
+  implementation; preserves Decision 1 transparently until confirmed):**
+  Separate a **vendor-independent create-only claim ref** (for example,
+  `cm-claim/<task-id>` created via GitHub Refs API
+  `POST /repos/{owner}/{repo}/git/refs`, failing closed with HTTP `422` across
+  *all* vendors) from the **vendor-attributed implementation branch**
+  (`<vendor>/<task-id>` carrying `CODE_MOWER_BUILDER:<vendor>` provenance),
+  validated by a golden test where two simultaneous cross-vendor claims yield
+  exactly one winner.
