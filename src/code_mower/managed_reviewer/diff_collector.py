@@ -15,13 +15,14 @@ from urllib.parse import parse_qs, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 MAX_GITHUB_PR_FILES = 3000
+MAX_HTTP_RESPONSE_BYTES = 10_000_000
 
 _SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 _NEXT_LINK_RE = re.compile(r'<([^>]+)>[^,]*;\s*rel="?next"?')
 _PEM_BEGIN_RE = re.compile(r"-{5}BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-{5}")
 _PEM_END_RE = re.compile(r"-{5}END (?:[A-Z0-9 ]+ )?PRIVATE KEY-{5}")
-_PEM_BODY_RE = re.compile(r"^(?:[A-Za-z0-9+/]{64,128}={0,2}|[A-Za-z0-9+/]{4,126}={1,2}|(?:Proc-Type|DEK-Info):[^\r\n]*|)$")
+_PEM_BODY_RE = re.compile(r"^(?:[A-Za-z0-9+/]{64,}={0,2}|[A-Za-z0-9+/]{4,}={1,2}|(?:Proc-Type|DEK-Info):[^\r\n]*|)$")
 _PEM_TAIL_RE = re.compile(r"^[A-Za-z0-9+/]{4,63}$")
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
 
@@ -121,9 +122,16 @@ def default_http_transport(
     req = Request(url, data=body, headers=dict(headers), method=method)
     try:
         with build_opener(_NoRedirectHandler()).open(req, timeout=timeout) as resp:
-            return HttpResponse(resp.status, resp.read(), dict(resp.headers.items()))
+            data = resp.read(MAX_HTTP_RESPONSE_BYTES + 1)
+            if len(data) > MAX_HTTP_RESPONSE_BYTES:
+                raise ValueError("response_too_large")
+            return HttpResponse(resp.status, data, dict(resp.headers.items()))
     except HTTPError as exc:
-        return HttpResponse(exc.code, exc.read(), dict(exc.headers.items()) if exc.headers else {})
+        return HttpResponse(
+            exc.code,
+            exc.read(MAX_HTTP_RESPONSE_BYTES),
+            dict(exc.headers.items()) if exc.headers else {},
+        )
 
 
 def redact_secrets(text: str) -> tuple[str, int]:

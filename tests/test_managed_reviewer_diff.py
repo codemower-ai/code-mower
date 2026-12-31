@@ -117,7 +117,7 @@ class DiffCollectorTests(unittest.TestCase):
         secrets = ("ghp_" + "A" * 36, "github_pat_" + "B" * 30, "sk-ant-" + "C" * 24, "sk-proj-" + "D" * 24, "AKIA" + "9" * 16, "Bearer " + "E" * 24)
         indented_pem = (
             "+    " + "-" * 5 + "BEGIN RSA PRIVATE KEY" + "-" * 5 + "\n"
-            "+    " + "M" * 64 + "\n"
+            "+    " + "M" * 200 + "\n"
             "+    YWJjZGVmZ2hp\n"
             "+    " + "-" * 5 + "END RSA PRIVATE KEY" + "-" * 5 + "\n"
             "+    " + "-" * 5 + "BEGIN PRIVATE KEY" + "-" * 5 + "\n"
@@ -126,7 +126,7 @@ class DiffCollectorTests(unittest.TestCase):
         patch = "\n".join(f"+v = '{s}'" for s in secrets) + "\n" + indented_pem
         redacted, count = redact_secrets(patch)
         self.assertGreaterEqual(count, 8)
-        for raw in (*secrets[:5], "E" * 24, "M" * 64, "YWJjZGVmZ2hp", "MIIEowIBAAKCAQEA012345=="):
+        for raw in (*secrets[:5], "E" * 24, "M" * 200, "YWJjZGVmZ2hp", "MIIEowIBAAKCAQEA012345=="):
             self.assertNotIn(raw, redacted)
 
         spoofed = "+evil_before(); # " + "-" * 5 + "BEGIN PRIVATE KEY" + "-" * 5 + "\n+someLongIdentifierName\n+backdoor_exec(user_input)\n+" + "-" * 5 + "END PRIVATE KEY" + "-" * 5 + "; evil_after()"
