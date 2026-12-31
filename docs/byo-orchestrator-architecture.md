@@ -72,21 +72,24 @@ redundant legacy local choreography.
 5. **Minimal external orchestrator / Council It handoff:** Carrying accepted
    design context into implementation without building a new task tracker.
 
-### Redundant / Freeze Candidates
+### Frozen Legacy Modules (Scheduled Retirement)
 
 - **Legacy `.code-mower/work-orders` / `work_orders.py` (1,872 LOC):**
-  Superseded by external orchestrators, lightweight Git/MCP state, and PR-bound
-  Cloud Gate tracking.
+  **Frozen now**; superseded by external orchestrators, lightweight Git/MCP
+  state, and PR-bound Cloud Gate tracking. Scheduled for retirement after the
+  compressed `v4.2.0` Observe MCP dogfooding pilot passes.
 - **Legacy local Board (`board*.py`, 6 modules), `supervisor*.py` (6 modules),
-  and `operator_store.py` (618 LOC):** Local choreography largely superseded by
-  Cloud Gate, `codemower.com` v2, and cross-harness MCP. **Do not build another
-  general-purpose task database.**
+  and `operator_store.py` (618 LOC):** **Frozen now**; local choreography is
+  largely superseded by Cloud Gate, `codemower.com` v2, and cross-harness MCP.
+  Board remains a supported user journey until the compressed `v4.2.0` Observe
+  MCP dogfooding pilot passes. **Do not build another general-purpose task
+  database.**
 
 ## 3. Pre-Commit Coordination Gap Analysis
 
 | Option | Mechanism | Cross-Clone Visibility | Operational Overhead | Verdict |
 | --- | --- | --- | --- | --- |
-| **(A) Create-only remote branch reservation** | Atomic create-if-absent ref creation via GitHub Refs API (`POST /repos/{owner}/{repo}/git/refs`, failing closed with HTTP `422` if the ref already exists, unlike bare `git push` or zero-OID `--force-with-lease` on an identical SHA) using `<vendor>/<task-id>` | High (Git remote refs visible to every clone/host) | Very low (reuses Git + PRs) | **Recommended** (optional `v4.3.0` CLI/dispatch helper; never in `v4.2.0` Observe MCP) |
+| **(A) Create-only remote branch reservation** | Atomic create-if-absent ref creation via GitHub Refs API (`POST /repos/{owner}/{repo}/git/refs`, failing closed with HTTP `422` if the ref already exists, unlike bare `git push` or zero-OID `--force-with-lease` on an identical SHA) using `<vendor>/<task-id>` | High (Git remote refs visible to every clone/host) | Very low (reuses Git + PRs) | **Locked** (optional `v4.3.0` CLI/dispatch helper; never in `v4.2.0` Observe MCP) |
 | **(B) Local `session_lease.py`** | `.code-mower/` lock file anchored to one working copy | None across separate clones or workstations | Minimal | Retain for single-checkout safety only |
 | **(C) `work_orders.py` / GitHub Issues** | Local JSON store or issue-comment locks | High for Issues; local-only for JSON | High (store drift / issue spam) | **Reject** for pre-commit locking; GitHub PRs remain the delivery record |
 
@@ -108,10 +111,12 @@ and resolves six operational edge cases:
    and `changed_files: 0`); `mower_work_in_progress` surfaces both fields so
    reviewers and overlap checks never treat a reservation as an active diff.
 4. **Stale reservations / abandoned assignments:** `mower_work_in_progress`
-   flags reservations exceeding a TTL (e.g., `>24h` with zero changed files and
-   no PR, using server/push observation or explicit reservation timestamp rather
-   than mutable Git author dates) and `doctor --fleet` orphan checks surface them
-   for owner-approved cleanup—never silent auto-deletion by another builder.
+   flags `<vendor>/<task-id>` reservations exceeding `>24h` with zero changed
+   files (zero commits or zero-diff empty reservation commit) and no PR (using
+   server/push observation or explicit reservation timestamp rather than
+   mutable Git author dates), and `code-mower doctor` / `doctor --fleet` orphan
+   checks surface them for owner-approved cleanup—never silent auto-deletion by
+   another builder.
 5. **Orchestrator restart & handoff:** Claim state lives in Git remote refs,
    surviving orchestrator crashes or host switches without forcing a builder
    vendor swap.
@@ -137,7 +142,9 @@ closes this gap without breaking solo onboarding:
   own GitHub login, which still shares GitHub user identity) scoped strictly to
   feature branches and PR creation—blocked from pushing to `main` and excluded
   from `CODE_MOWER_DECISION_AUTHORITIES`—separating builder identity from owner
-  decision authority while preserving owner-directed decision rules.
+  decision authority while preserving existing owner-directed decision rules.
+  **Locked default:** opt-in for `preset: solo` and default-recommended in
+  `code-mower doctor` for `team` and `regulated` presets.
 - **Tier 2 — Isolated App-Minted Tokens & Human-Only Approvals (Planned
   `v5.0` / Regulated):** Short-lived, branch-scoped GitHub App installation
   tokens, signed assignment receipts, and human-only OAuth/WebAuthn approval

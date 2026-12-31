@@ -343,9 +343,17 @@ class LocalDiff:
     base_behind_commits: int | None = None
     excluded_deleted_lines: int = 0
     excluded_deleted_files: int = 0
+    omitted_deleted_files: int = 0
+    omitted_deleted_lines: int = 0
+    omitted_deleted_paths: tuple[str, ...] = ()
+    omitted_deleted_binary_files: int = 0
 
     def summary_dict(self) -> dict[str, int]:
-        return {"files": self.files, "insertions": self.insertions, "deletions": self.deletions, "diff_bytes": self.diff_bytes}
+        summary = {"files": self.files, "insertions": self.insertions, "deletions": self.deletions, "diff_bytes": self.diff_bytes}
+        if self.omitted_deleted_files > 0:
+            summary["omitted_deleted_files"] = self.omitted_deleted_files
+            summary["omitted_deleted_lines"] = self.omitted_deleted_lines
+        return summary
 
 
 @dataclass(frozen=True)
@@ -361,6 +369,7 @@ class PreflightLaneRequest:
     timeout_seconds: int
     diff_incomplete_reason: str | None = None
     mode_change_line_counts: Mapping[str, tuple[int, int]] | None = None
+    omitted_deleted_paths: tuple[str, ...] = ()
     effort: str | None = None
     effort_resolved: bool = False
 
@@ -799,6 +808,138 @@ def _parse_raw_numstat_z(
     return files, insertions, deletions, has_gitlink
 
 
+_RAW_SUMMARY_HEADER_RE = re.compile(
+    r"^:(?P<old_mode>[0-7]{6}) (?P<new_mode>[0-7]{6}) [0-9a-f]{4,64} [0-9a-f]{4,64} (?P<status>A|D|M|T|[RC][0-9]{1,3})$"
+)
+_REGULAR_FILE_MODES = frozenset({"100644", "100755"})
+
+
+def _extract_pure_deleted_regular_files_for_summary(
+    raw_numstat_z: bytes,
+) -> tuple[dict[str, int | None] | None, bool]:
+    """Strictly parse combined ``git diff --raw --numstat --find-renames -z`` for pure regular-file deletions; fail closed."""
+    if not raw_numstat_z or not raw_numstat_z.endswith(b"\x00"):
+        return None, True
+
+    def _decode_path(raw: bytes) -> str | None:
+        try:
+            text = raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            return None
+        return text or None
+
+    tokens = raw_numstat_z[:-1].split(b"\x00")
+    total = len(tokens)
+    deleted_paths: set[str] = set()
+    non_deleted_single: set[str] = set()
+    non_deleted_pairs: set[tuple[str, str]] = set()
+    non_deleted_all: set[str] = set()
+    raw_entry_count = idx = 0
+    while idx < total and tokens[idx].startswith(b":"):
+        if not tokens[idx].isascii():
+            return None, True
+        match = _RAW_SUMMARY_HEADER_RE.fullmatch(tokens[idx].decode("ascii"))
+        if match is None:
+            return None, True
+        status = match.group("status")
+        path_count = 2 if status[0] in ("R", "C") else 1
+        if idx + path_count >= total:
+            return None, True
+        paths = [_decode_path(tokens[idx + offset]) for offset in range(1, path_count + 1)]
+        if any(p is None for p in paths):
+            return None, True
+        raw_entry_count += 1
+        if status == "D":
+            path = paths[0]
+            assert path is not None
+            if (
+                match.group("old_mode") not in _REGULAR_FILE_MODES
+                or match.group("new_mode") != "000000"
+                or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in ("\u2028", "\u2029") for ch in path)
+                or path in deleted_paths
+            ):
+                return None, True
+            deleted_paths.add(path)
+        else:
+            decoded = [p for p in paths if p is not None]
+            non_deleted_all.update(decoded)
+            if path_count == 2:
+                pair = (decoded[0], decoded[1])
+                if pair in non_deleted_pairs:
+                    return None, True
+                non_deleted_pairs.add(pair)
+            else:
+                if decoded[0] in non_deleted_single:
+                    return None, True
+                non_deleted_single.add(decoded[0])
+        idx += 1 + path_count
+    has_non_deleted = bool(non_deleted_single or non_deleted_pairs)
+    if not deleted_paths or (deleted_paths & non_deleted_all):
+        return None, has_non_deleted
+
+    deleted_counts: dict[str, int | None] = {}
+    seen_single: set[str] = set()
+    seen_pairs: set[tuple[str, str]] = set()
+    numstat_entry_count = 0
+    while idx < total:
+        parts = tokens[idx].split(b"\t", 2)
+        if len(parts) != 3:
+            return None, True
+        added_b, deleted_b, path_b = parts
+        is_binary = added_b == b"-" and deleted_b == b"-"
+        is_numeric = added_b.isascii() and added_b.isdigit() and deleted_b.isascii() and deleted_b.isdigit()
+        if not (is_binary or is_numeric):
+            return None, True
+        numstat_entry_count += 1
+        if path_b == b"":
+            if idx + 2 >= total:
+                return None, True
+            old_p, new_p = _decode_path(tokens[idx + 1]), _decode_path(tokens[idx + 2])
+            if old_p is None or new_p is None or (old_p, new_p) not in non_deleted_pairs or (old_p, new_p) in seen_pairs:
+                return None, True
+            seen_pairs.add((old_p, new_p))
+            idx += 3
+        else:
+            path = _decode_path(path_b)
+            if path is None:
+                return None, True
+            if path in deleted_paths:
+                if path in deleted_counts or (not is_binary and added_b != b"0"):
+                    return None, True
+                deleted_counts[path] = None if is_binary else int(deleted_b)
+            elif path in non_deleted_single and path not in seen_single:
+                seen_single.add(path)
+            else:
+                return None, True
+            idx += 1
+    if (
+        numstat_entry_count != raw_entry_count
+        or set(deleted_counts) != deleted_paths
+        or seen_single != non_deleted_single
+        or seen_pairs != non_deleted_pairs
+    ):
+        return None, True
+    return deleted_counts, has_non_deleted
+
+
+def _format_deleted_files_summary(deleted_counts: Mapping[str, int | None]) -> tuple[str, int]:
+    """Render a compact deterministic deleted-files summary matching claude_audit_pr."""
+    ordered = sorted(deleted_counts)
+    total_lines = sum(c for c in deleted_counts.values() if c is not None)
+    lines = [
+        f"# Deleted-only files omitted from unified diff ({len(ordered)} file(s), "
+        f"{total_lines} line(s) removed; listed below):"
+    ]
+    for path in ordered:
+        count = deleted_counts[path]
+        lines.append(
+            f"# - {path} (binary)"
+            if count is None
+            else f"# - {path} (-{count} {'line' if count == 1 else 'lines'})"
+        )
+    return "\n".join(lines) + "\n", total_lines
+
+
 def _count_blob_lines(data: bytes) -> int:
     return 0 if not data else data.count(b"\n") + (0 if data.endswith(b"\n") else 1)
 
@@ -1050,15 +1191,66 @@ def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
         )
         changed_lines_by_file = {k: raw_changed_lines[k] for k in sorted(raw_changed_lines)}
 
-        diff_proc = _run_git(
-            toplevel,
-            ("diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", merge_base_sha, head_sha),
-            max_stdout_bytes=MAX_PROMPT_DIFF_BYTES,
-            extra_env=iso_env,
-            strip_git_env=True,
+        omitted_deleted_files = 0
+        omitted_deleted_lines = 0
+        omitted_deleted_paths: tuple[str, ...] = ()
+        omitted_deleted_binary_files = 0
+        budget_err_msg = (
+            f"local diff exceeds preflight budget ({MAX_PROMPT_DIFF_BYTES} bytes) "
+            "even after summarizing pure deleted files; split into smaller slices before running preflight"
         )
-        if diff_proc.returncode != 0:
-            raise PreflightError("GIT_ERROR", "failed to compute git diff")
+        base_diff_flags = (
+            "--no-color", "--find-renames", "--src-prefix=a/", "--dst-prefix=b/",
+            "--submodule=short", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none",
+        )
+        try:
+            diff_proc = _run_git(
+                toplevel,
+                ("diff", *base_diff_flags, merge_base_sha, head_sha),
+                max_stdout_bytes=MAX_PROMPT_DIFF_BYTES,
+                extra_env=iso_env,
+                strip_git_env=True,
+            )
+            if diff_proc.returncode != 0:
+                raise PreflightError("GIT_ERROR", "failed to compute git diff")
+            diff_text = diff_proc.stdout
+        except PreflightError as exc:
+            if exc.code != "DIFF_TOO_LARGE":
+                raise
+            deleted_counts, has_non_deleted = _extract_pure_deleted_regular_files_for_summary(numstat_proc.stdout)
+            if not deleted_counts:
+                raise
+            summary_text, cand_deleted_lines = _format_deleted_files_summary(deleted_counts)
+            summary_bytes = len(summary_text.encode("utf-8"))
+            if summary_bytes > MAX_PROMPT_DIFF_BYTES:
+                raise PreflightError("DIFF_TOO_LARGE", budget_err_msg) from exc
+            if not has_non_deleted:
+                diff_text = summary_text
+            else:
+                remaining_limit = MAX_PROMPT_DIFF_BYTES - summary_bytes - 1
+                if remaining_limit <= 0:
+                    raise PreflightError("DIFF_TOO_LARGE", budget_err_msg) from exc
+                try:
+                    non_deleted_proc = _run_git(
+                        toplevel,
+                        ("diff", "--diff-filter=d", *base_diff_flags, merge_base_sha, head_sha),
+                        max_stdout_bytes=remaining_limit,
+                        extra_env=iso_env,
+                        strip_git_env=True,
+                    )
+                except PreflightError as non_del_exc:
+                    if non_del_exc.code == "DIFF_TOO_LARGE":
+                        raise PreflightError("DIFF_TOO_LARGE", budget_err_msg) from non_del_exc
+                    raise
+                if non_deleted_proc.returncode != 0 or not non_deleted_proc.stdout:
+                    raise PreflightError("GIT_ERROR", "failed to compute non-deleted git diff") from exc
+                diff_text = f"{summary_text}\n{non_deleted_proc.stdout}"
+                if len(diff_text.encode("utf-8")) > MAX_PROMPT_DIFF_BYTES:
+                    raise PreflightError("DIFF_TOO_LARGE", budget_err_msg) from exc
+            omitted_deleted_files = len(deleted_counts)
+            omitted_deleted_lines = cand_deleted_lines
+            omitted_deleted_paths = tuple(sorted(deleted_counts))
+            omitted_deleted_binary_files = sum(1 for count in deleted_counts.values() if count is None)
 
         def _read_iso_blob(oid: str) -> bytes | None:
             env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -1080,7 +1272,6 @@ def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
             return res.stdout
 
         mode_change_line_counts = _collect_mode_change_line_counts(numstat_proc.stdout, read_blob=_read_iso_blob)
-    diff_text = diff_proc.stdout
     base_behind_commits = _count_base_behind_commits(toplevel, head_sha, base_sha)
     return LocalDiff(
         base_ref=safe_base, base_sha=base_sha, head_sha=head_sha, diff_text=diff_text,
@@ -1089,6 +1280,10 @@ def collect_local_diff(repo_root: Path, base_ref: str) -> LocalDiff:
         changed_lines_by_file=changed_lines_by_file, base_behind_commits=base_behind_commits,
         excluded_deleted_lines=pure_deletions.get("lines", 0),
         excluded_deleted_files=pure_deletions.get("files", 0),
+        omitted_deleted_files=omitted_deleted_files,
+        omitted_deleted_lines=omitted_deleted_lines,
+        omitted_deleted_paths=omitted_deleted_paths,
+        omitted_deleted_binary_files=omitted_deleted_binary_files,
     )
 
 
@@ -1458,9 +1653,10 @@ def run_antigravity_lane_subprocess(
             stdout,
             allow_insufficient_context=True,
         )
-        antigravity_cli_audit_pr.validate_antigravity_diff_citations(
+        _validate_antigravity_diff_citations(
             parsed,
             request.diff_text,
+            omitted_deleted_paths=request.omitted_deleted_paths,
         )
         incomplete_reason = (
             request.diff_incomplete_reason
@@ -1676,6 +1872,35 @@ def default_lane_runner(request: PreflightLaneRequest) -> Mapping[str, Any]:
     raise PreflightError("INVALID_LANE", "unsupported preflight lane")
 
 
+def _validate_antigravity_diff_citations(
+    payload: Mapping[str, Any],
+    diff_text: str,
+    *,
+    omitted_deleted_paths: Sequence[str] = (),
+) -> None:
+    """Validate Antigravity diff citations while permitting file-level line==1 citations on summarized deleted files."""
+    if not omitted_deleted_paths:
+        antigravity_cli_audit_pr.validate_antigravity_diff_citations(payload, diff_text)
+        return
+    findings = payload.get("findings")
+    if not isinstance(findings, list):
+        antigravity_cli_audit_pr.validate_antigravity_diff_citations(payload, diff_text)
+        return
+    allowed = frozenset(omitted_deleted_paths)
+    remaining = [
+        item for item in findings
+        if not (
+            isinstance(item, Mapping)
+            and isinstance(item.get("file"), str)
+            and item["file"] in allowed
+            and type(item.get("line")) is int
+            and item["line"] == 1
+        )
+    ]
+    if remaining:
+        antigravity_cli_audit_pr.validate_antigravity_diff_citations({"findings": remaining}, diff_text)
+
+
 def _diff_omits_before_image(diff_text: str) -> bool:
     """Detect modified or deleted files whose diff content was omitted (no before-image in detached HEAD)."""
     in_header = False
@@ -1711,6 +1936,7 @@ def normalize_lane_result(
     diff_incomplete_reason: str | None = None,
     allow_insufficient_context_marker: bool | None = None,
     mode_change_line_counts: Mapping[str, tuple[int, int]] | None = None,
+    omitted_deleted_paths: Sequence[str] = (),
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Validate and sanitize a single lane verdict using #1165's findings schema."""
     if not isinstance(raw_result, Mapping):
@@ -1749,7 +1975,11 @@ def normalize_lane_result(
 
     if lane == "antigravity" and diff_text is not None:
         try:
-            antigravity_cli_audit_pr.validate_antigravity_diff_citations({"findings": citation_findings}, diff_text)
+            _validate_antigravity_diff_citations(
+                {"findings": citation_findings},
+                diff_text,
+                omitted_deleted_paths=omitted_deleted_paths,
+            )
         except ValueError as exc:
             raise PreflightError("INVALID_RUNNER_OUTPUT", f"preflight lane {lane} emitted invalid diff citations") from exc
 
@@ -2074,7 +2304,8 @@ def run_preflight(
             raise PreflightError("INVALID_BUDGET", str(exc)) from exc
     budget_report = pr_budget.evaluate_pr_budget(
         added_lines=diff.insertions, deleted_lines=diff.deletions, changed_files=diff.files,
-        diff_bytes=diff.diff_bytes, thresholds=effective_thresholds,
+        diff_bytes=None if diff.omitted_deleted_files > 0 else diff.diff_bytes,
+        thresholds=effective_thresholds,
     )
     stale_base_threshold = _resolve_stale_base_threshold(env)
     stale_base_warning = _format_stale_base_warning(diff.base_ref, diff.base_behind_commits, stale_base_threshold)
@@ -2113,10 +2344,14 @@ def run_preflight(
             "consider splitting before fix rounds"
         )
 
-    gitlink_incomplete_reason = (
+    diff_incomplete_reason = (
         "diff contains gitlink/submodule commit IDs only"
         if (diff.has_gitlink or antigravity_cli_audit_pr.diff_has_gitlink(diff.diff_text))
-        else None
+        else (
+            "diff omits before-image content for binary or -diff deleted file(s)"
+            if diff.omitted_deleted_binary_files > 0
+            else None
+        )
     )
     ledger_path = _preflight_ledger_path(root, diff.base_ref, env=env)
     prior_ledger = _load_preflight_ledger(ledger_path) if ledger_path is not None else []
@@ -2132,8 +2367,9 @@ def run_preflight(
             diff_text=diff.diff_text, diff_summary=diff.summary_dict(),
             prompt=build_preflight_prompt(diff, lane=selected_lane, repo_root=root, fail_on=fail_on_upper, prior_p2_files=prior_p2_files),
             repo_root=root, timeout_seconds=lane_timeout,
-            diff_incomplete_reason=gitlink_incomplete_reason,
+            diff_incomplete_reason=diff_incomplete_reason,
             mode_change_line_counts=diff.mode_change_line_counts,
+            omitted_deleted_paths=diff.omitted_deleted_paths,
             effort=lane_efforts[selected_lane],
             effort_resolved=True,
         )
@@ -2148,8 +2384,9 @@ def run_preflight(
             raw_result,
             fail_on=fail_on_upper,
             diff_text=diff.diff_text,
-            diff_incomplete_reason=gitlink_incomplete_reason,
+            diff_incomplete_reason=diff_incomplete_reason,
             mode_change_line_counts=diff.mode_change_line_counts,
+            omitted_deleted_paths=diff.omitted_deleted_paths,
         )
         if lane_efforts[selected_lane] is not None:
             lane_payload["effort"] = lane_efforts[selected_lane]
@@ -2208,11 +2445,17 @@ def render_preflight_text(report: Mapping[str, Any]) -> str:
     """Render a human-readable preflight report with mandatory non-merge-authority banner."""
     s = report["diff_summary"]
     border = "=" * len(PREFLIGHT_BANNER)
+    omitted_files = s.get("omitted_deleted_files")
+    omitted_note = (
+        f"; omitted {omitted_files} pure deleted file(s) ({s.get('omitted_deleted_lines', 0)} line(s))"
+        if type(omitted_files) is int and omitted_files > 0
+        else ""
+    )
     lines = [
         border, PREFLIGHT_BANNER, border,
         f"Base: {report['base_ref']} ({report['base_sha'][:12]}...{report['head_sha'][:12]})",
         f"Builder: {report['builder']} (family: {', '.join(report['builder_families'])}; source: {report['builder_source']})",
-        f"Diff summary (advisory): {s['files']} file(s), +{s['insertions']} -{s['deletions']}, {s['diff_bytes']} bytes",
+        f"Diff summary (advisory): {s['files']} file(s), +{s['insertions']} -{s['deletions']}, {s['diff_bytes']} bytes{omitted_note}",
     ]
     raw_budget = report.get("pr_budget")
     if isinstance(raw_budget, Mapping):
