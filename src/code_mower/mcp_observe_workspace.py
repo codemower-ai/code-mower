@@ -462,3 +462,17 @@ def resolve_workspace(*, repo: str | None = None, workspace_root: str | Path | N
 
     # 5. Structured `missing_workspace` error with remediation hint
     return _ws_error("missing_workspace", "missing_workspace", "Pass workspace_root or repo, configure MCP roots, set CODE_MOWER_WORKSPACE_ROOT, or start the server inside a git repository.", repo=norm_repo)
+
+
+def resolve_base_ref(repo_root: Path, explicit_base: str | None = None, *, timeout: float = DEFAULT_GIT_TIMEOUT, env: Mapping[str, str] | None = None) -> str | None:
+    """Re-export of `mcp_observe_provenance.resolve_base_ref`."""
+    from . import mcp_observe_provenance
+
+    return mcp_observe_provenance.resolve_base_ref(repo_root, explicit_base, timeout=timeout, env=env)
+
+
+def verify_workspace_provenance(workspace_root: str | Path, *, base_ref: str | None = None, declared_builder: str | None = None, pr_labels: Sequence[str] | None = None, pr_assignees: Sequence[str] | None = None, allowed_roots: Sequence[Path | str] | None = None, env: Mapping[str, str] | None = None, timeout: float = DEFAULT_GIT_TIMEOUT) -> dict[str, Any]:
+    """Re-export of `mcp_observe_provenance.verify_workspace_provenance`."""
+    from . import mcp_observe_provenance
+
+    return mcp_observe_provenance.verify_workspace_provenance(workspace_root, base_ref=base_ref, declared_builder=declared_builder, pr_labels=pr_labels, pr_assignees=pr_assignees, allowed_roots=allowed_roots, env=env, timeout=timeout)
