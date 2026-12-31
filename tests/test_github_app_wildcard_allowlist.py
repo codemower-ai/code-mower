@@ -183,6 +183,7 @@ class WildcardAllowlistTests(unittest.TestCase):
             self.assertEqual(send(rec, "pull_request", "d-wc-1", pr_body).status, "dispatched")
             # 2. Repeat PR webhook with identical metadata is deduplicated; default_branch change refreshes sync.
             self.assertEqual(send(rec, "pull_request", "d-wc-2", {**pr_body, "action": "synchronize"}).status, "dispatched")
+            server.prs[("acme/new-app", 1)]["base"]["repo"]["default_branch"] = "develop"
             self.assertEqual(send(rec, "pull_request", "d-wc-2b", {**pr_body, "action": "synchronize", "repository": {**pr_body["repository"], "default_branch": "develop"}}).status, "dispatched")
             # 3. Concrete explicitly-listed repo does NOT emit wildcard sync on PR webhook.
             exp_body = {"action": "opened", "installation": {"id": 789012}, "repository": {"id": 987654321, "full_name": "acme/explicit", "default_branch": "main", "owner": {"login": "acme", "type": "User"}}, "pull_request": {"number": 2, "created_at": "2026-12-31T06:20:05Z", "head": {"sha": SHA_A}}}
@@ -202,9 +203,11 @@ class WildcardAllowlistTests(unittest.TestCase):
             send(rec, "installation_repositories", "d-rem-other", {"action": "removed", "installation": {"id": 789012, "account": {"login": "acme", "type": "Organization"}}, "repositories_removed": [{"id": 666, "full_name": "other/secret-repo"}]})
             self.assertEqual(send(rec, "pull_request", "d-wc-2c", {**pr_body, "action": "synchronize", "repository": {**pr_body["repository"], "default_branch": "develop"}}).status, "dispatched")
             send(rec, "installation_repositories", "d-rem", {"action": "removed", "installation": {"id": 789012, "account": {"login": "acme", "type": "Organization"}}, "repositories_removed": [{"id": 123456789, "full_name": "acme/new-app"}, {"id": 666, "full_name": "other/secret-repo"}]})
+            # Re-adding a repo while the installation slot is still halted still emits upsert_repos.
+            send(rec, "installation_repositories", "d-readd", {"action": "added", "installation": {"id": 789012, "account": {"login": "acme", "type": "Organization"}}, "repositories_added": [{"id": 123456789, "full_name": "acme/new-app"}]})
             prov.reset_after_owner_recovery()
             # After removal evicted cache + owner recovery, next webhook for acme/new-app re-emits upsert_repos.
-            self.assertEqual(send(rec, "pull_request", "d-wc-3", {**pr_body, "action": "reopened"}).status, "dispatched")
+            self.assertEqual(send(rec, "pull_request", "d-wc-3", {**pr_body, "action": "reopened", "repository": {**pr_body["repository"], "default_branch": "develop"}}).status, "dispatched")
             send(rec, "installation", "d-created", {"action": "created", "installation": {"id": 789012, "account": {"login": "acme", "type": "User"}}, "repositories": []})
             send(rec, "installation", "d-susp", {"action": "suspend", "installation": {"id": 789012, "account": {"login": "acme", "type": "User"}}})
             prov.reset_after_owner_recovery()
@@ -215,27 +218,28 @@ class WildcardAllowlistTests(unittest.TestCase):
             tail_syncs = [item[3] for item in srv.received[before:] if item[0] == "/api/internal/gate/sync-installation"]
             self.assertEqual(
                 [(s["action"], s.get("status"), [r["github_repository_id"] for r in s["repositories"]], s["removed_repository_ids"]) for s in tail_syncs],
-                [("upsert_repos", None, [555], []), ("remove_repos", None, [], [123456789]), ("upsert_repos", None, [123456789], []), ("installation_status", "active", [], []), ("installation_status", "suspended", [], []), ("installation_status", "active", [], []), ("installation_status", "uninstalled", [], [])],
+                [("upsert_repos", None, [555], []), ("remove_repos", None, [], [123456789]), ("upsert_repos", None, [123456789], []), ("upsert_repos", None, [123456789], []), ("installation_status", "active", [], []), ("installation_status", "suspended", [], []), ("installation_status", "active", [], []), ("installation_status", "uninstalled", [], [])],
             )
             self.assertNotIn("secret-repo", json.dumps(tail_syncs))
             self.assertNotIn("rogue", json.dumps(tail_syncs))
 
-        # 5. Failed upload evicts wildcard cache so subsequent webhook retries; discovery mode ignores unrelated installations.
+        # 5. Failed upload recovers via polling (sync before evaluation) and retries on next webhook; discovery mode ignores unrelated installations.
         with _MockGateEventsServer(status=500) as fail_srv:
             em_f = gate_events.GateEventEmitter(fail_srv.url, GATE_HMAC_KEY, clock=server.clock)
             prov_u = InstallationTokenProvider(GitHubAppConfig(app_id="123", installation_id=None, private_key_pem="dummy", repository_allowlist=RepositoryAllowlist(("acme/*",)), profile=PROFILE_ACTIVE, allow_actions_read=True, app_slug="cm-gate"), transport=server.auth_transport, signer=_dummy_signer, clock=server.clock)
             rec_f = Reconciler(GitHubAppClient(prov_u, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep), webhook_secret=WEBHOOK_HMAC_KEY, clock=server.clock, repo_modes={"acme/*": "shadow"}, gate_event_emitter=em_f)
             self.assertEqual(send(rec_f, "pull_request", "d-fail-1", pr_body).status, "dispatched")
             self.assertTrue(em_f.flush(timeout=3.0))
-            self.assertEqual(send(rec_f, "pull_request", "d-fail-2", {**pr_body, "action": "synchronize"}).status, "dispatched")
+            fail_srv.status = 200
+            before_poll = len(fail_srv.received)
+            rec_f.poll_once(force=True)
             self.assertTrue(em_f.flush(timeout=3.0))
+            self.assertEqual([item[0] for item in fail_srv.received[before_poll:]], ["/api/internal/gate/sync-installation", "/api/internal/gate/events"])
             send(rec_f, "installation", "d-unrel-susp", {"action": "suspend", "installation": {"id": 999888, "account": {"login": "other", "type": "User"}}})
             send(rec_f, "installation", "d-unrel-del", {"action": "deleted", "installation": {"id": 999888, "account": {"login": "other", "type": "User"}}})
             self.assertTrue(em_f.flush(timeout=3.0))
             rec_f.close()
-            fail_syncs = [item[3] for item in fail_srv.received if item[0] == "/api/internal/gate/sync-installation"]
-            self.assertEqual(len(fail_syncs), 2)
-            self.assertFalse(any(s["installation_id"] == 999888 for s in fail_syncs))
+            self.assertFalse(any(item[3].get("installation_id") == 999888 for item in fail_srv.received))
 
 
 if __name__ == "__main__":
