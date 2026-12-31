@@ -84,12 +84,19 @@ class McpObserveProvenanceTests(unittest.TestCase):
             merged = prov.verify_workspace_provenance(repo, base_ref="main", env={})
             self.assertEqual((merged["ok"], merged["mixed_builders"], merged["observed_commit_builders"], merged["eligible_reviewers"]), (True, True, ["antigravity", "codex"], ["claude"]))
 
-            # Explicit non-default base_ref still loads policy from default branch `main` (cannot weaken policy).
-            _git(repo, "checkout", "-q", "antigravity/feat")
-            stacked = prov.verify_workspace_provenance(repo, base_ref="merge-check", env={})
-            self.assertEqual(stacked["configured_lanes"], ["claude", "codex", "antigravity"])
+            # Explicit non-default base_ref with weakened policy still loads policy from default branch `main`.
+            _git(repo, "checkout", "-q", "-b", "stacked-base", "main")
+            _commit(repo, ".code-mower/policy.yml", "version: 2\npreset: solo\nlanes: [claude]\n", "feat: weaken policy on stacked base\n\nCODE_MOWER_BUILDER:antigravity")
+            _git(repo, "checkout", "-q", "-b", "antigravity/stacked-child", "stacked-base")
+            _commit(repo, "stacked.py", "s = 2\n", "feat: stacked child\n\nCODE_MOWER_BUILDER:antigravity")
+            stacked = prov.verify_workspace_provenance(repo, base_ref="stacked-base", declared_builder="antigravity", env={})
+            self.assertEqual(
+                (stacked["ok"], stacked["status"], stacked["commits_inspected"], stacked["configured_lanes"], stacked["eligible_reviewers"]),
+                (True, "verified", 1, ["claude", "codex", "antigravity"], ["claude", "codex"]),
+            )
 
             # Any commit lacking a CODE_MOWER_BUILDER trailer fails closed.
+            _git(repo, "checkout", "-q", "antigravity/feat")
             _commit(repo, "c.py", "z = 3\n", "unattributed commit")
             unattr = prov.verify_workspace_provenance(repo, base_ref="main", env={})
             self.assertEqual((unattr["ok"], unattr["status"], unattr["eligible_reviewers"]), (False, "unattributed_commits", []))
@@ -132,6 +139,61 @@ class McpObserveProvenanceTests(unittest.TestCase):
             self.assertIn("invalid_base_policy", bad_res["warnings"])
             self.assertEqual(set(invoked), {"git"})
             self.assertTrue(set(invoked).isdisjoint(FORBIDDEN_CLI_BINS))
+
+    def test_custom_lane_identities_and_legacy_trailer_alias_normalization(self) -> None:
+        def _lane(name: str, provider: str, *, author_lane: str = "", trailer_lane: str = "", info: bool = False) -> str:
+            extra = (f"    author_lane: {author_lane}\n" if author_lane else "") + (f"    trailer_lane: {trailer_lane}\n" if trailer_lane else "")
+            extra += "    informational: true\n    merge_authority: false\n" if info else "    merge_authority: true\n"
+            return (
+                f"  {name}:\n    type: audit\n    provider: {provider}\n    driver: local_cli\n{extra}"
+                f"    labels:\n      needs: needs-{name}-audit\n      done: {name}-audit-done\n      blocked: {name}-audit-blocked\n"
+                "    token_env:\n      - GITHUB_TOKEN\n"
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve() / "custom-identities"
+            repo.mkdir()
+            _git(repo, "init", "-q", "-b", "main")
+            _git(repo, "config", "user.name", "Test User")
+            _git(repo, "config", "user.email", "test@example.com")
+            _commit(repo, "code-mower.yml", (
+                "version: 1\nproject:\n  name: demo\n  state_dir: .cache/cm\n"
+                "repositories:\n  - slug: acme/demo\n    default_branch: main\nmerge_authority_excludes_author: true\n"
+                "builder_identity:\n  trailers:\n"
+                "    'CODE_MOWER_BUILDER: custom__codex_bot': primary\n"
+                "    'CODE_MOWER_BUILDER: codex': primary\n"
+                "    'CODE_MOWER_BUILDER : my_claude__bot': claude\n"
+                "lanes:\n"
+                + _lane("primary", "codex", author_lane="custom-primary", trailer_lane="custom_codex")
+                + _lane("backup_codex", "codex")
+                + _lane("secondary", "claude", author_lane="custom-secondary")
+                + _lane("local_primary", "local-llm", author_lane="primary")
+                + _lane("info_bridge", "codex", author_lane="claude", info=True)
+            ), "add custom identity legacy config")
+
+            # Declared codex (no custom trailer) still excludes `primary`, `backup_codex`, AND `local_primary` (whose author_lane `primary` maps to codex).
+            decl_codex = prov.verify_workspace_provenance(repo, base_ref="main", declared_builder="codex", env={})
+            self.assertEqual((decl_codex["ok"], decl_codex["eligible_reviewers"]), (True, ["secondary"]))
+            self.assertEqual(set(decl_codex["excluded_lanes"]), {"primary", "backup_codex", "local_primary"})
+
+            # Custom author_lane/trailer_lane must NOT bypass provider: codex exclusion; canonical fallback preserves raw target `primary`.
+            _git(repo, "checkout", "-q", "-b", "codex/work")
+            _commit(repo, "a.py", "a = 1\n", "feat: a\n\nCODE_MOWER_BUILDER:gpt")
+            by_provider = prov.verify_workspace_provenance(repo, base_ref="main", declared_builder="codex", env={})
+            self.assertEqual((by_provider["ok"], by_provider["eligible_reviewers"]), (True, ["secondary"]))
+            self.assertEqual(set(by_provider["excluded_lanes"]), {"primary", "backup_codex", "local_primary"})
+
+            # Legacy trailer aliases normalize to canonical backing vendor, match declared_builder, AND keep raw alias for exclusion.
+            _git(repo, "checkout", "-q", "-b", "custom/alias-work", "main")
+            _commit(repo, "b.py", "b = 1\n", "feat: b\n\nCODE_MOWER_BUILDER: custom__codex_bot")
+            by_alias = prov.verify_workspace_provenance(repo, base_ref="main", declared_builder="codex", env={})
+            self.assertEqual((by_alias["ok"], by_alias["status"], by_alias["observed_commit_builders"], by_alias["eligible_reviewers"]), (True, "verified", ["codex"], ["secondary"]))
+            self.assertEqual(set(by_alias["excluded_lanes"]), {"primary", "backup_codex", "local_primary"})
+
+            _git(repo, "checkout", "-q", "-b", "claude/alias-work", "main")
+            _commit(repo, "c.py", "c = 1\n", "feat: c\n\nCODE_MOWER_BUILDER: my_claude__bot")
+            by_claude = prov.verify_workspace_provenance(repo, base_ref="main", declared_builder="claude", env={})
+            self.assertEqual((by_claude["ok"], by_claude["status"], by_claude["observed_commit_builders"], by_claude["eligible_reviewers"]), (True, "verified", ["claude"], ["primary", "backup_codex", "local_primary"]))
 
 
 if __name__ == "__main__":
