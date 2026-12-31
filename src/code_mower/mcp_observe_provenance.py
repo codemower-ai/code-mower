@@ -231,20 +231,25 @@ def _resolve_base_commit(
         sha = _rev_commit(full)
         return (short, sha) if sha is not None else (None, None)
 
-    # Purely local repo: inspect both refs/heads/main and refs/heads/master strictly so a dangling,
-    # symbolic, or failed lookup on one never masks ambiguity and lets the other win.
+    # Purely local repo: verify packed/loose refs cleanly and inspect both refs/heads/main and
+    # refs/heads/master so corrupt packed-refs or a dangling/failed lookup never masks ambiguity.
+    local_refs = run_readonly_git(git_top, [gd_flag, "for-each-ref", "--format=%(refname)", "refs/heads/main", "refs/heads/master"], timeout=timeout, env=eff_env)
+    if local_refs is None or local_refs.returncode != 0:
+        return None, None
+    listed = {ln.strip() for ln in (local_refs.stdout or "").splitlines() if ln.strip()}
     existing: list[tuple[str, str, bool]] = []
     for label, full_ref in (("main", "refs/heads/main"), ("master", "refs/heads/master")):
         sym = run_readonly_git(git_top, [gd_flag, "symbolic-ref", "--no-recurse", "--quiet", full_ref], timeout=timeout, env=eff_env)
-        exact = run_readonly_git(git_top, [gd_flag, "show-ref", "--verify", "--hash", "--", full_ref], timeout=timeout, env=eff_env)
-        if sym is None or exact is None:
+        if sym is None:
             return None, None
         is_sym = sym.returncode == 0
         try:
             loose_ref = not stat.S_ISDIR(os.lstat(common_dir / full_ref).st_mode) if common_dir is not None else False
-        except OSError:
+        except FileNotFoundError:
             loose_ref = False
-        if is_sym or exact.returncode == 0 or loose_ref:
+        except OSError:
+            return None, None
+        if is_sym or full_ref in listed or loose_ref:
             existing.append((label, full_ref, is_sym))
     if len(existing) != 1 or existing[0][2]:
         return None, None

@@ -154,11 +154,14 @@ class McpObserveServerEndToEndTests(unittest.TestCase):
             unk_b = _stdio(mcp_server.ReadOnlyMcpServer(workspace_dir=root, fleet_config=cfg, mcp_roots=[{"uri": c1.as_uri()}]), [_call_msg(1, "mower_context", {"declared_builder": "unknown-vendor"})])[0]["result"]["structuredContent"]
             self.assertEqual((unk_b["base_ref"], unk_b["policy"]["profile"], unk_b["provenance"]["status"], unk_b["eligible_reviewers"]), ("origin/main", "team", "provenance_conflict", []))
 
-            # Missing refs/remotes/origin/HEAD marks base_ref + policy unresolved; FIFO-backed git config include is rejected before git opens it (including on default server without workspace_dir).
+            # Missing refs/remotes/origin/HEAD marks base_ref + policy unresolved while keeping baseline protections; invalid repo slug is not echoed.
             _git(c1, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
             no_head = _stdio(mcp_server.ReadOnlyMcpServer(workspace_dir=root, fleet_config=cfg, mcp_roots=[{"uri": c1.as_uri()}]), [_call_msg(1, "mower_context")])[0]["result"]["structuredContent"]
             self.assertEqual((no_head["base_ref"], no_head["policy"]["profile"], no_head["policy"]["resolved"], no_head["provenance"]["status"], no_head["eligible_reviewers"]), ("unresolved", "unresolved", False, "provenance_unverifiable", []))
+            self.assertTrue(no_head["policy"]["protected_paths"] and no_head["policy"]["blocking_severities"])
             self.assertIn("default_branch_unresolved", no_head["provenance"]["warnings"])
+            bad_repo = _stdio(mcp_server.ReadOnlyMcpServer(workspace_dir=root, fleet_config=cfg), [_call_msg(1, "mower_context", {"repo": "../bad slug"})])[0]["result"]["structuredContent"]
+            self.assertEqual((bad_repo["error"], bad_repo["repo"]), ("invalid_repo_slug", None))
 
             trap_inc = root / "ctx-trap.fifo"
             if hasattr(os, "mkfifo"):
