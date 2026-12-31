@@ -21,6 +21,7 @@ historical release evidence and are not current operating guidance.
 | Acp Transport | [Code Mower ACP v1 Stdio Transport](acp-transport.md) |
 | Architecture | [Architecture](architecture.md) |
 | Board Operations | [Board Service Lifecycle](board-service-lifecycle.md) |
+| Byo Orchestrator | [Bring Your Own Orchestrator, Builders, And Reviewers](byo-orchestrator-architecture.md) |
 | Cloud Sharing | [Code Mower Cloud Sharing](cloud-sharing.md) |
 | Context Providers | [Context provider contract for v1.3](context-provider-contract.md) |
 | Documentation Lifecycle | [Documentation lifecycle](documentation-lifecycle.md) |
