@@ -135,6 +135,65 @@ class DiffCollectorTests(unittest.TestCase):
             self.assertIn(kept, spoofed_redacted)
         self.assertIn("added_code_line_12345678", redact_secrets("+Bearer\n+added_code_line_12345678")[0])
 
+        # Code before a PEM END marker must be preserved while PEM key bodies/tails remain redacted.
+        end_code = (
+            "+" + "-" * 5 + "BEGIN PRIVATE KEY" + "-" * 5 + "\n"
+            "+hidden_before_end(); # " + "-" * 5 + "END PRIVATE KEY" + "-" * 5 + "\n"
+            "+" + "-" * 5 + "BEGIN PRIVATE KEY" + "-" * 5 + "\n"
+            "+before_and_after(); # " + "-" * 5 + "END PRIVATE KEY" + "-" * 5 + "; after_end()\n"
+            "+" + "-" * 5 + "BEGIN PRIVATE KEY" + "-" * 5 + "\n"
+            "+MIIEowIBAAKCAQEA012345==" + "-" * 5 + "END PRIVATE KEY" + "-" * 5 + "; keep_tail()\n"
+            "+" + "-" * 5 + "BEGIN PRIVATE KEY" + "-" * 5 + "\n"
+            "+" + "M" * 64 + "\n"
+            "+YWJjZGVmZ2hp" + "-" * 5 + "END PRIVATE KEY" + "-" * 5 + "\n"
+            "+" + "-" * 5 + "BEGIN PRIVATE KEY" + "-" * 5 + "\n"
+            "+nested_before(); key2 = '" + "-" * 5 + "BEGIN PRIVATE KEY" + "-" * 5 + "SECRET_INNER_KEY" + "-" * 5 + "END PRIVATE KEY" + "-" * 5 + "'\n"
+            "+" + "-" * 5 + "BEGIN PRIVATE KEY" + "-" * 5 + "\n"
+            "+" + "-" * 5 + "END PRIVATE KEY" + "-" * 5 + "; next_key = '" + "-" * 5 + "BEGIN PRIVATE KEY" + "-" * 5 + "\n"
+            "+MIIEowIBAAKCAQEA999999==\n"
+            "+" + "-" * 5 + "END PRIVATE KEY" + "-" * 5 + "'\n"
+        )
+        end_redacted, end_count = redact_secrets(end_code)
+        self.assertGreaterEqual(end_count, 8)
+        for kept in ("hidden_before_end()", "before_and_after()", "after_end()", "keep_tail()", "nested_before()", "next_key ="):
+            self.assertIn(kept, end_redacted)
+        for stripped in ("MIIEowIBAAKCAQEA012345==", "M" * 64, "YWJjZGVmZ2hp", "SECRET_INNER_KEY", "MIIEowIBAAKCAQEA999999==", "END PRIVATE KEY"):
+            self.assertNotIn(stripped, end_redacted)
+
+        multi_inline = (
+            "+a = '" + "-" * 5 + "BEGIN PRIVATE KEY" + "-" * 5 + "S1" + "-" * 5 + "END PRIVATE KEY" + "-" * 5
+            + "'; mid_call(); b = '" + "-" * 5 + "BEGIN PRIVATE KEY" + "-" * 5 + "S2" + "-" * 5 + "END PRIVATE KEY" + "-" * 5 + "'"
+        )
+        multi_redacted, multi_count = redact_secrets(multi_inline)
+        self.assertEqual(multi_count, 2)
+        self.assertIn("mid_call()", multi_redacted)
+        for stripped in ("S1", "S2"):
+            self.assertNotIn(stripped, multi_redacted)
+
+        # Quoted / escaped private-key body on END line is redacted while surrounding code stays visible.
+        quoted_pem = (
+            '+KEY = (\n'
+            '+    "' + "-" * 5 + 'BEGIN PRIVATE KEY' + "-" * 5 + '\\n"\n'
+            '+    "' + "Q" * 64 + '\\n"\n'
+            '+    "YWJjZGVmZ2hp\\n' + "-" * 5 + 'END PRIVATE KEY' + "-" * 5 + '"\n'
+            '+)\n'
+            '+' + "-" * 5 + 'BEGIN PRIVATE KEY' + "-" * 5 + '\n'
+            '+code_keep(); secret_val = "MIIEowIBAAKCAQEA012345==\\n' + "-" * 5 + 'END PRIVATE KEY' + "-" * 5 + '"; tail_keep()\n'
+            '+' + "-" * 5 + 'BEGIN PRIVATE KEY' + "-" * 5 + '\n'
+            '+MIIEowIBAAKCAQEA01234567' + "-" * 5 + 'END PRIVATE KEY' + "-" * 5 + '\n'
+            '+' + "-" * 5 + 'BEGIN PRIVATE KEY' + "-" * 5 + '\n'
+            '+varName="' + "-" * 5 + 'END PRIVATE KEY' + "-" * 5 + '"; after_var()\n'
+            '+' + "-" * 5 + 'BEGIN PRIVATE KEY' + "-" * 5 + '\n'
+            '+esc_keep(); k = "' + "R" * 64 + '\\nYWJjZGVmZ2hp\\n' + "-" * 5 + 'END PRIVATE KEY' + "-" * 5 + '"\n'
+            '+' + "-" * 5 + 'BEGIN PRIVATE KEY' + "-" * 5 + '\n'
+            '+\\nMIIEowIBAAKCAQEA012345==\\n' + "-" * 5 + 'END PRIVATE KEY' + "-" * 5 + '\n'
+        )
+        quoted_redacted, _ = redact_secrets(quoted_pem)
+        for kept in ("code_keep()", "tail_keep()", "varName=", "after_var()", "esc_keep()"):
+            self.assertIn(kept, quoted_redacted)
+        for stripped in ("Q" * 64, "R" * 64, "YWJjZGVmZ2hp", "MIIEowIBAAKCAQEA012345==", "MIIEowIBAAKCAQEA01234567"):
+            self.assertNotIn(stripped, quoted_redacted)
+
 
 if __name__ == "__main__":
     unittest.main()

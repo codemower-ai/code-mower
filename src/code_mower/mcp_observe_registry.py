@@ -8,22 +8,24 @@ from pathlib import Path
 from typing import Any, Callable
 
 OBSERVE_READ_ONLY_ANNOTATIONS: dict[str, bool] = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
+OBSERVE_OPEN_WORLD_ANNOTATIONS: dict[str, bool] = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}
 _S = lambda d: {"type": "string", "description": d}  # noqa: E731
 _SL = lambda d: {"type": "array", "items": {"type": "string"}, "description": d}  # noqa: E731
 _REPOS = {"description": "Optional owner/repo slug, comma-separated slugs, or list of slugs.", "oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}
 
 
-def _obs_tool(name: str, desc: str, props: dict[str, Any], req: tuple[str, ...] = ()) -> dict[str, Any]:
-    return {"name": name, "description": desc, "inputSchema": {"type": "object", "additionalProperties": False, "properties": props, **({"required": list(req)} if req else {})}, "annotations": dict(OBSERVE_READ_ONLY_ANNOTATIONS)}
+def _obs_tool(name: str, desc: str, props: dict[str, Any], req: tuple[str, ...] = (), *, open_world: bool = False) -> dict[str, Any]:
+    annotations = OBSERVE_OPEN_WORLD_ANNOTATIONS if open_world else OBSERVE_READ_ONLY_ANNOTATIONS
+    return {"name": name, "description": desc, "inputSchema": {"type": "object", "additionalProperties": False, "properties": props, **({"required": list(req)} if req else {})}, "annotations": dict(annotations)}
 
 
 MOWER_CONTEXT_TOOL = _obs_tool("mower_context", "Read-only active repo context: branch, base ref, resolved policy, verified builder provenance, and eligible reviewers.", {"repo": _S("Optional owner/repo slug."), "workspace_root": _S("Optional absolute non-symlink git workspace path."), "base_ref": _S("Optional base ref override."), "declared_builder": _S("Optional advisory builder vendor hint."), "pr_labels": _SL("Optional PR labels for provenance check."), "pr_assignees": _SL("Optional PR assignee logins for provenance check.")})
-MOWER_NEEDS_YOU_TOOL = _obs_tool("mower_needs_you", "Read-only owner action queue across fleet repos with passive next_action links and exact-HEAD P0-P2 blockers sorted first.", {"repos": _REPOS})
-MOWER_FLEET_PRS_TOOL = _obs_tool("mower_fleet_prs", "Read-only cross-repo open PR readiness summary rejecting or marking stale-HEAD evidence superseded.", {"repos": _REPOS})
-MOWER_PR_STATUS_TOOL = _obs_tool("mower_pr_status", "Read-only exact-HEAD gate state, lane verdicts, sorted P0-P2 blockers, and passive next_action link for a PR.", {"repo": _S("Optional owner/repo slug (resolved from workspace if omitted)."), "pr": {"type": "integer", "minimum": 1, "description": "Positive PR number."}, "head_sha": _S("Optional 40-char lowercase hex head SHA."), "workspace_root": _S("Optional workspace path to resolve repo when omitted.")}, ("pr",))
-MOWER_CHECK_OVERLAP_TOOL = _obs_tool("mower_check_overlap", "Advisory read-only path collision check across registered clones, git worktrees, branches, and open PRs.", {"repo": _S("Optional owner/repo slug."), "workspace_root": _S("Optional absolute non-symlink git workspace path."), "mode": {"type": "string", "enum": ["planned", "working_tree", "branch", "auto"], "description": "Target path discovery mode (default auto)."}, "paths": _SL("Optional explicit relative paths or dir prefixes."), "base_ref": _S("Optional base ref."), "branch": _S("Optional branch ref to diff instead of HEAD.")})
-MOWER_WORK_IN_PROGRESS_TOOL = _obs_tool("mower_work_in_progress", "Advisory read-only cross-repo WIP summary across registered clones, worktrees, active branches, and open PRs.", {"repo": _S("Optional single owner/repo slug."), "repos": _REPOS, "workspace_root": _S("Optional absolute non-symlink git workspace path.")})
-MOWER_FLEET_HEALTH_TOOL = _obs_tool("mower_fleet_health", "Strictly passive read-only fleet health summary (skip_smoke=True; never runs live smoke tests).", {})
+MOWER_NEEDS_YOU_TOOL = _obs_tool("mower_needs_you", "Read-only owner action queue across fleet repos with passive next_action links and exact-HEAD P0-P2 blockers sorted first.", {"repos": _REPOS}, open_world=True)
+MOWER_FLEET_PRS_TOOL = _obs_tool("mower_fleet_prs", "Read-only cross-repo open PR readiness summary rejecting or marking stale-HEAD evidence superseded.", {"repos": _REPOS}, open_world=True)
+MOWER_PR_STATUS_TOOL = _obs_tool("mower_pr_status", "Read-only exact-HEAD gate state, lane verdicts, sorted P0-P2 blockers, and passive next_action link for a PR.", {"repo": _S("Optional owner/repo slug (resolved from workspace if omitted)."), "pr": {"type": "integer", "minimum": 1, "description": "Positive PR number."}, "head_sha": _S("Optional 40-char lowercase hex head SHA."), "workspace_root": _S("Optional workspace path to resolve repo when omitted.")}, ("pr",), open_world=True)
+MOWER_CHECK_OVERLAP_TOOL = _obs_tool("mower_check_overlap", "Advisory read-only path collision check across registered clones, git worktrees, branches, and open PRs.", {"repo": _S("Optional owner/repo slug."), "workspace_root": _S("Optional absolute non-symlink git workspace path."), "mode": {"type": "string", "enum": ["planned", "working_tree", "branch", "auto"], "description": "Target path discovery mode (default auto)."}, "paths": _SL("Optional explicit relative paths or dir prefixes."), "base_ref": _S("Optional base ref."), "branch": _S("Optional branch ref to diff instead of HEAD.")}, open_world=True)
+MOWER_WORK_IN_PROGRESS_TOOL = _obs_tool("mower_work_in_progress", "Advisory read-only cross-repo WIP summary across registered clones, worktrees, active branches, and open PRs.", {"repo": _S("Optional single owner/repo slug."), "repos": _REPOS, "workspace_root": _S("Optional absolute non-symlink git workspace path.")}, open_world=True)
+MOWER_FLEET_HEALTH_TOOL = _obs_tool("mower_fleet_health", "Strictly passive read-only fleet health summary (skip_smoke=True; never runs live smoke tests).", {}, open_world=True)
 MOWER_INSIGHTS_TOOL = _obs_tool("mower_insights", "Read-only 30-day live gate evaluation metrics excluding historical_replay and raw blocking-rate ranking.", {"window_days": {"type": "integer", "minimum": 1, "maximum": 365, "description": "Lookback window in days (1-365, default 30)."}})
 OBSERVE_TOOLS: tuple[dict[str, Any], ...] = (MOWER_CONTEXT_TOOL, MOWER_NEEDS_YOU_TOOL, MOWER_FLEET_PRS_TOOL, MOWER_PR_STATUS_TOOL, MOWER_CHECK_OVERLAP_TOOL, MOWER_WORK_IN_PROGRESS_TOOL, MOWER_FLEET_HEALTH_TOOL, MOWER_INSIGHTS_TOOL)
 

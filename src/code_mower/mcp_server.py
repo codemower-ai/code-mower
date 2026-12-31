@@ -979,12 +979,16 @@ class ReadOnlyMcpServer:
     def handle_message(self, message: Any) -> dict[str, Any] | None:
         if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
             return _jsonrpc_error(None, -32600, "Invalid Request")
-        if "method" not in message and "id" in message and ("result" in message or "error" in message):
+        if "method" not in message and "id" in message:
             if self._pending_roots_req_id is not None and message.get("id") == self._pending_roots_req_id:
                 self._pending_roots_req_id = None
-                if isinstance(message.get("result"), dict) and isinstance(message["result"].get("roots"), list):
+                if "error" not in message and isinstance(message.get("result"), dict) and isinstance(message["result"].get("roots"), list):
                     self.set_mcp_roots(message["result"]["roots"])
-            return None
+                else:
+                    self._mcp_roots = ()
+                return None
+            if "result" in message or "error" in message:
+                return None
         method = message.get("method")
         request_id = message.get("id")
         is_notification = "id" not in message
@@ -992,8 +996,12 @@ class ReadOnlyMcpServer:
             return None if is_notification else _jsonrpc_error(request_id, -32600, "Invalid Request")
 
         if is_notification:
-            if method == "notifications/roots/list_changed" and isinstance(message.get("params"), dict) and "roots" in message["params"]:
-                self.set_mcp_roots(message["params"].get("roots"))
+            if method == "notifications/roots/list_changed":
+                self._pending_roots_req_id = None
+                if isinstance(message.get("params"), dict) and "roots" in message["params"]:
+                    self.set_mcp_roots(message["params"].get("roots"))
+                else:
+                    self._mcp_roots = ()
             return None
 
         params = message.get("params")

@@ -103,6 +103,70 @@ class McpObserveWorkspaceTests(unittest.TestCase):
             with patch("pathlib.Path.cwd", side_effect=FileNotFoundError("deleted")):
                 self.assertEqual(ws.resolve_workspace(env={})["status"], "missing_workspace")
 
+    def test_registered_linked_worktrees_resolve_and_forged_gitdirs_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            main_repo = _init_git_repo(root / "main-repo", slug="acme/worktree-demo")
+            wt_dir = root / "wt-branch"
+            _git(main_repo, "worktree", "add", "-q", "-b", "feat/wt", str(wt_dir), "main")
+            wt_sub = wt_dir / "nested" / "pkg"
+            wt_sub.mkdir(parents=True)
+
+            # Registered linked worktree resolves explicitly even when main_repo is outside allowed_roots.
+            cfg = root / "fleet.json"
+            cfg.write_text(json.dumps({"repos": ["acme/worktree-demo"], "clones": {"acme/worktree-demo": [str(wt_dir)]}}), encoding="utf-8")
+            reg = ws.load_fleet_clone_registry(fleet_config=cfg)
+            for kwargs, expected_source in (
+                ({"workspace_root": wt_dir, "allowed_roots": [wt_dir], "env": {}}, "tool_arg"),
+                ({"workspace_root": wt_sub, "allowed_roots": [wt_dir], "env": {}}, "tool_arg"),
+                ({"workspace_root": wt_dir, "fleet_registry": reg, "env": {}}, "tool_arg"),
+                ({"repo": "acme/worktree-demo", "fleet_registry": reg, "env": {}}, "tool_arg"),
+                ({"workspace_root": wt_dir, "env": {}, "cwd": wt_dir}, "tool_arg"),
+                ({"mcp_roots": [wt_dir.as_uri()], "allowed_roots": [wt_dir], "env": {}}, "mcp_roots"),
+            ):
+                res = ws.resolve_workspace(**kwargs)
+                self.assertEqual((res["ok"], res["source"], res["workspace_root"], res["repo"]), (True, expected_source, str(wt_dir), "acme/worktree-demo"))
+                self.assertEqual(res["branch"]["text"], "feat/wt")
+
+            # Relative gitdir pointers (Git 2.48+ worktree.useRelativePaths) also resolve safely.
+            wt_rel = root / "wt-rel"
+            _git(main_repo, "worktree", "add", "-q", "-b", "feat/rel", str(wt_rel), "main")
+            (wt_rel / ".git").write_text("gitdir: ../main-repo/.git/worktrees/wt-rel\n", encoding="utf-8")
+            (main_repo / ".git" / "worktrees" / "wt-rel" / "gitdir").write_text("../../../../wt-rel/.git\n", encoding="utf-8")
+            res_rel = ws.resolve_workspace(workspace_root=wt_rel, allowed_roots=[wt_rel], env={})
+            self.assertEqual((res_rel["ok"], res_rel["workspace_root"], res_rel["branch"]["text"]), (True, str(wt_rel), "feat/rel"))
+
+            # Forged .git pointing to another worktree's gitdir (non-reciprocal backpointer) fails closed.
+            forged = root / "forged-wt"
+            forged.mkdir()
+            (forged / ".git").write_text(f"gitdir: {main_repo / '.git' / 'worktrees' / 'wt-branch'}\n", encoding="utf-8")
+            self.assertEqual(ws.resolve_workspace(workspace_root=forged, allowed_roots=[forged], env={})["error"], "git_metadata_outside_allowed_roots")
+
+            # Relative gitdir traversing a symlink component fails closed.
+            sym_hop = root / "sym-hop"
+            sym_hop.mkdir()
+            (sym_hop / "link").symlink_to(main_repo)
+            (sym_hop / ".git").write_text("gitdir: link/.git/worktrees/wt-branch\n", encoding="utf-8")
+            self.assertEqual(ws.resolve_workspace(workspace_root=sym_hop, allowed_roots=[sym_hop], env={})["error"], "git_metadata_symlink_rejected")
+
+            # Tampered commondir escaping outside common git dir fails closed.
+            other_repo = _init_git_repo(root / "other-repo", slug="acme/other")
+            (main_repo / ".git" / "worktrees" / "wt-rel" / "commondir").write_text(f"{other_repo / '.git'}\n", encoding="utf-8")
+            self.assertEqual(ws.resolve_workspace(workspace_root=wt_rel, allowed_roots=[wt_rel], env={})["error"], "git_metadata_outside_allowed_roots")
+
+            # In-boundary fake gitdir whose commondir escapes outside allowed_roots fails closed.
+            in_bound = root / "in-bound-escape"
+            (in_bound / "fake-gd").mkdir(parents=True)
+            (in_bound / ".git").write_text("gitdir: fake-gd\n", encoding="utf-8")
+            (in_bound / "fake-gd" / "commondir").write_text(f"{other_repo / '.git'}\n", encoding="utf-8")
+            self.assertEqual(ws.resolve_workspace(workspace_root=in_bound, allowed_roots=[in_bound], env={})["error"], "git_metadata_outside_allowed_roots")
+
+            # In-boundary forged .git hijacking another worktree's gitdir fails closed.
+            hijack = root / "hijack-wt"
+            hijack.mkdir()
+            (hijack / ".git").write_text(f"gitdir: {main_repo / '.git' / 'worktrees' / 'wt-branch'}\n", encoding="utf-8")
+            self.assertEqual(ws.resolve_workspace(workspace_root=hijack, allowed_roots=[root], env={})["error"], "git_metadata_invalid")
+
     def test_untrusted_framing_and_zero_llm_subprocesses(self) -> None:
         local_sample, secret = "/var/folders/xx/T/secret.py", "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2"
         framed = ws.frame_untrusted_data(f"PR \x1b[31mtitle\x1b[0m {local_sample} {secret}", source="github_pr_title", max_chars=200)

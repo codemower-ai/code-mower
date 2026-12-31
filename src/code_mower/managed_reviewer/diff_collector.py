@@ -24,6 +24,13 @@ _PEM_BEGIN_RE = re.compile(r"-{5}BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-{5}")
 _PEM_END_RE = re.compile(r"-{5}END (?:[A-Z0-9 ]+ )?PRIVATE KEY-{5}")
 _PEM_BODY_RE = re.compile(r"^(?:[A-Za-z0-9+/]{64,}={0,2}|[A-Za-z0-9+/]{4,}={1,2}|(?:Proc-Type|DEK-Info):[^\r\n]*|)$")
 _PEM_TAIL_RE = re.compile(r"^[A-Za-z0-9+/]{4,63}$")
+_ESCAPED_EOL_RE = re.compile(r"(?:\\r|\\n)+")
+_EDGE_ESCAPED_EOL_RE = re.compile(r"^(?:\\r|\\n)+|(?:\\r|\\n)+$")
+_PEM_INLINE_B64_RE = re.compile(
+    r"[A-Za-z0-9+/]{64,}={0,2}|(?:Proc-Type|DEK-Info):[^\r\n\"']*|"
+    r"(?<![A-Za-z0-9_+/=-])[A-Za-z0-9+/]{2,}==(?![A-Za-z0-9_+/=])"
+)
+_PEM_SEG_TAIL_RE = re.compile(r"(?<![A-Za-z0-9_+/=-])([A-Za-z0-9+/]{4,}=?)([\s\"'`+,]*)$")
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
 
 _IGNORED_LOCKFILES = frozenset({
@@ -134,6 +141,79 @@ def default_http_transport(
         )
 
 
+def _redact_pem_inline(segment: str) -> tuple[str, int, bool]:
+    """Redact zero or more inline PEM blocks in O(n) and report if an unclosed BEGIN remains."""
+    parts: list[str] = []
+    pos = count = 0
+    while begin := _PEM_BEGIN_RE.search(segment, pos):
+        count += 1
+        parts.append(segment[pos : begin.start()])
+        parts.append("[REDACTED_PRIVATE_KEY]")
+        end = _PEM_END_RE.search(segment, begin.end())
+        if end is None:
+            return "".join(parts), count, True
+        pos = end.end()
+    parts.append(segment[pos:])
+    return "".join(parts), count, False
+
+
+def _unwrap_pem_body(inner: str) -> str:
+    s = inner
+    if s[:1] in {"'", '"', "`"}:
+        trimmed = s.rstrip("+, \t")
+        if len(trimmed) >= 2 and trimmed[-1] == trimmed[0]:
+            s = trimmed[1:-1]
+    return _EDGE_ESCAPED_EOL_RE.sub("", s).strip()
+
+
+def _redact_before_pem_end(before_seg: str, *, had_chunk: bool) -> tuple[str, int, bool, bool]:
+    """Redact PEM key material before an END marker in O(n) while preserving code."""
+    cleaned, inline_count, opened = _redact_pem_inline(before_seg)
+    if opened:
+        residual = cleaned.replace("[REDACTED_PRIVATE_KEY]", "").strip()
+        return (cleaned, inline_count, True, False) if residual else ("", inline_count, False, True)
+    kept: list[str] = []
+    for seg in _ESCAPED_EOL_RE.split(cleaned):
+        if not seg.strip():
+            continue
+        unwrapped = _unwrap_pem_body(seg.strip())
+        if _PEM_BODY_RE.match(unwrapped) or (had_chunk and len(unwrapped) % 4 == 0 and _PEM_TAIL_RE.match(unwrapped)):
+            if len(unwrapped) >= 64:
+                had_chunk = True
+            continue
+        saw_long = False
+
+        def _repl_b64(match: re.Match[str]) -> str:
+            nonlocal saw_long
+            tok = match.group(0)
+            if tok.endswith("==") and len(tok) % 4 != 0:
+                return tok
+            if len(tok) >= 64:
+                saw_long = True
+            return "[REDACTED_PRIVATE_KEY]"
+
+        seg_redacted = _PEM_INLINE_B64_RE.sub(_repl_b64, seg)
+        had_chunk = had_chunk or saw_long
+        m = _PEM_SEG_TAIL_RE.search(seg_redacted)
+        if m:
+            tok, sep = m.group(1), m.group(2)
+            prev_ch = seg_redacted[m.start() - 1] if m.start() > 0 else ""
+            is_pad1 = tok.endswith("=") and len(tok) % 4 == 0 and (not sep.startswith(('"', "'", "`")) or prev_ch in {'"', "'", "`"})
+            is_tail = not tok.endswith("=") and len(tok) % 4 == 0 and (
+                had_chunk
+                or (len(tok) >= 12 and any(c.isdigit() or c in "+/" for c in tok))
+                or (len(tok) >= 8 and prev_ch in {"", '"', "'", "`"} and not sep)
+            )
+            if is_pad1 or is_tail:
+                seg_redacted = f"{seg_redacted[: m.start()]}[REDACTED_PRIVATE_KEY]"
+        if seg_redacted.replace("[REDACTED_PRIVATE_KEY]", "").strip():
+            kept.append(seg_redacted)
+    if not kept:
+        return "", inline_count, False, True
+    joined = " ".join(kept)
+    return joined, inline_count, joined.rstrip().endswith("[REDACTED_PRIVATE_KEY]"), False
+
+
 def redact_secrets(text: str) -> tuple[str, int]:
     """Redact high-confidence credentials in O(n) time without hiding surrounding code."""
     out_lines: list[str] = []
@@ -144,31 +224,37 @@ def redact_secrets(text: str) -> tuple[str, int]:
         body = line[: len(line) - len(eol)]
         prefix = body[0] if body and body[0] in "+- " else ""
         inner = body[len(prefix) :].strip()
-        if not in_pem:
-            begin = _PEM_BEGIN_RE.search(body)
-            if begin:
-                total += 1
-                end = _PEM_END_RE.search(body, begin.end())
-                if end:
-                    out_lines.append(f"{body[:begin.start()]}[REDACTED_PRIVATE_KEY]{body[end.end():]}{eol}")
-                else:
-                    in_pem, saw_pem_chunk = True, False
-                    out_lines.append(f"{body[:begin.start()]}[REDACTED_PRIVATE_KEY]{eol}")
-                continue
-        else:
+        if in_pem:
             end = _PEM_END_RE.search(body)
             if end:
+                had_chunk = saw_pem_chunk
                 in_pem = saw_pem_chunk = False
-                if trailing := body[end.end() :].strip():
-                    out_lines.append(f"{prefix}{trailing}{eol}")
+                before_redacted, before_count, before_opened, before_is_pem = _redact_before_pem_end(
+                    body[len(prefix) : end.start()], had_chunk=had_chunk
+                )
+                rest, count, opened = _redact_pem_inline(body[end.end() :])
+                total += before_count + count
+                in_pem = opened
+                if not before_is_pem:
+                    marker = "" if before_opened else "[REDACTED_PRIVATE_KEY]"
+                    out_lines.append(f"{prefix}{before_redacted}{marker}{rest}{eol}")
+                elif rest_stripped := rest.strip():
+                    out_lines.append(f"{prefix}{rest_stripped}{eol}")
                 continue
-            if _PEM_BODY_RE.match(inner):
-                if len(inner) >= 64:
+            unwrapped = _unwrap_pem_body(inner)
+            if _PEM_BODY_RE.match(unwrapped):
+                if len(unwrapped) >= 64:
                     saw_pem_chunk = True
                 continue
-            if saw_pem_chunk and len(inner) % 4 == 0 and _PEM_TAIL_RE.match(inner):
+            if saw_pem_chunk and len(unwrapped) % 4 == 0 and _PEM_TAIL_RE.match(unwrapped):
                 continue
             in_pem = saw_pem_chunk = False
+        redacted_body, count, opened = _redact_pem_inline(body)
+        if count:
+            total += count
+            in_pem, saw_pem_chunk = opened, False
+            out_lines.append(f"{redacted_body}{eol}")
+            continue
         out_lines.append(line)
 
     redacted = "".join(out_lines)
