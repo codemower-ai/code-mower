@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import subprocess
@@ -144,6 +145,73 @@ class McpObserveOverlapTests(unittest.TestCase):
             with patch("subprocess.Popen", side_effect=_spy):
                 missing = ov.check_overlap(workspace_root=c1, mode="planned", paths=["src/no_hit.py"], fleet_config=bad_cfg, open_prs_fetcher=lambda _: [], env={})
             self.assertEqual((missing["status"], missing["coverage"]["registered_clones"], missing["coverage"]["scanned_clones"], missing["coverage"]["complete"]), ("incomplete_coverage", 2, 1, False))
+            self.assertEqual(set(invoked), {"git"})
+            self.assertTrue(set(invoked).isdisjoint(FORBIDDEN_CLI_BINS))
+
+    def test_collect_work_in_progress_reservations_merged_branches_and_offline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            c1, c2, cfg, bare = _setup_two_clones(root)
+
+            # Create a genuinely merged feature branch (--no-ff merge into main) AND a zero-commit reservation before main advances.
+            _git(c1, "remote", "set-url", "origin", str(bare))
+            _git(c2, "remote", "set-url", "origin", str(bare))
+            _git(c1, "branch", "claude/zero-before-advance", "origin/main")
+            _git(c1, "checkout", "-q", "-b", "old/already-merged", "origin/main")
+            _commit(c1, "src/merged_feat.py", "m = 1\n", "merged feature")
+            _git(c1, "checkout", "-q", "main")
+            _git(c1, "merge", "-q", "--no-ff", "old/already-merged", "-m", "merge old/already-merged")
+            _git(c1, "push", "-q", "origin", "main")
+            _git(c2, "fetch", "-q", "origin")
+            _git(c2, "reset", "-q", "--hard", "origin/main")
+            for c in (c1, c2):
+                _git(c, "remote", "set-url", "origin", "https://github.com/acme/demo.git")
+
+            # Active diff branch on c1.
+            _git(c1, "checkout", "-q", "-b", "antigravity/active")
+            _commit(c1, "src/new.py", "1\n", "active work\n\nCODE_MOWER_BUILDER:antigravity")
+            # Zero-diff reservation branch (>24h via explicit trailer) on c2 without an open PR.
+            _git(c2, "checkout", "-q", "-b", "codex/stale-claim")
+            _git(c2, "commit", "-q", "--allow-empty", "-m", "claim: reserve task\n\nCODE_MOWER_RESERVED_AT: 2026-01-01T00:00:00Z")
+            # Fresh zero-diff branch at base_sha (commits_ahead=0, behind=0, changed_files=0).
+            _git(c2, "branch", "claude/fresh-claim", "origin/main")
+
+            invoked, real_popen = [], subprocess.Popen
+            def _spy(argv, *args, **kwargs):
+                invoked.append(Path(str(argv[0])).name)
+                return real_popen(argv, *args, **kwargs)
+            now = datetime.now(timezone.utc)
+            with patch("subprocess.Popen", side_effect=_spy):
+                wip = ov.collect_work_in_progress(fleet_config=cfg, open_prs_fetcher=lambda _: [], now=now, env={})
+            self.assertEqual((wip["status"], wip["coverage"]["complete"]), ("complete", True))
+            by_branch = {b["branch"]["text"]: b for b in wip["repos"][0]["local_branches"]}
+            self.assertNotIn("main", by_branch)
+            self.assertEqual((by_branch["antigravity/active"]["commits_ahead"], by_branch["antigravity/active"]["changed_files"], by_branch["antigravity/active"]["stale_reservation_warning"]), (1, 1, False))
+            self.assertEqual((by_branch["codex/stale-claim"]["commits_ahead"], by_branch["codex/stale-claim"]["changed_files"], by_branch["codex/stale-claim"]["is_zero_diff_reservation"], by_branch["codex/stale-claim"]["stale_reservation_warning"]), (1, 0, True, True))
+            self.assertEqual((by_branch["claude/fresh-claim"]["commits_ahead"], by_branch["claude/fresh-claim"]["changed_files"], by_branch["claude/fresh-claim"]["stale_reservation_warning"]), (0, 0, False))
+            self.assertTrue(by_branch["claude/zero-before-advance"]["is_zero_diff_reservation"])
+            self.assertEqual((by_branch["old/already-merged"]["commits_ahead"], by_branch["old/already-merged"]["is_zero_diff_reservation"], by_branch["old/already-merged"]["stale_reservation_warning"]), (0, False, False))
+
+            # Advance clock 25h -> both zero-commit reservations trigger stale warning; merged branch does NOT.
+            wip_future = ov.collect_work_in_progress(fleet_config=cfg, open_prs_fetcher=lambda _: [], now=now + timedelta(hours=25), env={})
+            future_by_branch = {b["branch"]["text"]: b for b in wip_future["repos"][0]["local_branches"]}
+            self.assertTrue(future_by_branch["claude/fresh-claim"]["stale_reservation_warning"])
+            self.assertTrue(future_by_branch["claude/zero-before-advance"]["stale_reservation_warning"])
+            self.assertFalse(future_by_branch["old/already-merged"]["stale_reservation_warning"])
+
+            # Explicit empty repos=[] must not scan the whole fleet; active uncommitted edits suppress stale warnings.
+            empty_sel = ov.collect_work_in_progress(repos=[], fleet_config=cfg, open_prs_fetcher=lambda _: [], now=now, env={})
+            self.assertEqual((empty_sel["repos"], empty_sel["coverage"]["complete"]), ([], False))
+            (c2 / "src/wip_uncommitted.py").write_text("draft = 1\n", encoding="utf-8")
+            dirty_wip = ov.collect_work_in_progress(fleet_config=cfg, open_prs_fetcher=lambda _: [], now=now, env={})
+            dirty_by_b = {b["branch"]["text"]: b for b in dirty_wip["repos"][0]["local_branches"]}
+            self.assertFalse(dirty_by_b["codex/stale-claim"]["stale_reservation_warning"])
+
+            # Offline degradation sets coverage.complete False cleanly.
+            def _boom(_repo: str):
+                raise RuntimeError("offline")
+            offline = ov.collect_work_in_progress(fleet_config=cfg, open_prs_fetcher=_boom, now=now, env={})
+            self.assertEqual((offline["status"], offline["coverage"]["open_prs_checked"], offline["coverage"]["complete"]), ("incomplete_coverage", False, False))
             self.assertEqual(set(invoked), {"git"})
             self.assertTrue(set(invoked).isdisjoint(FORBIDDEN_CLI_BINS))
 
