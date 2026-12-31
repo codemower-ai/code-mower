@@ -225,6 +225,9 @@ def _normalize_verdict_findings(raw_findings) -> tuple[Mapping[str, object], ...
         normalized.append(MappingProxyType(entry))
     with _guard("findings", publication.Refused, ValueError):
         publication.validate_findings(core_items)
+    normalized.sort(
+        key=lambda item: publication.FINDING_SEVERITY_RANK.get(str(item["severity"]), 4)
+    )
     return tuple(normalized)
 
 @dataclass(frozen=True)

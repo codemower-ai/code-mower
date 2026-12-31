@@ -19,6 +19,8 @@ _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _FORBIDDEN_COMMENT_DIRECTIVE_RE = re.compile(r"(?i)^\s*CODE_MOWER_(?:DECISION|AUDIT_VERDICT|BUILDER)\b")
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
 _MENTION_OR_CODE_RE = re.compile(r"`[^`\n|]+`|(?<![A-Za-z0-9_])@(?=[A-Za-z0-9])")
+_FINDING_ROW_SEV_RE = re.compile(r"^\|\s*[^|\n]+\|\s*(P[0-3])\s*\|")
+_FINDING_SEV_RANK = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
 _TRUNCATION_NOTE = "\n\n*(Findings table truncated for PR comment length; see Check Run for full output.)*"
 _COMMENT_SYNC_LOCKS_GUARD = threading.Lock()
 _COMMENT_SYNC_LOCKS: dict[tuple[str, int, str], list[Any]] = {}
@@ -94,6 +96,26 @@ def blocked_findings_comment_marker(lane: str) -> str:
 def _neutralize_mentions(text: str) -> str:
     return _MENTION_OR_CODE_RE.sub(lambda m: m.group(0) if m.group(0).startswith("`") else "&#64;", text)
 
+
+def _sort_findings_table_rows(text: str) -> str:
+    lines = text.splitlines()
+    out: list[str] = []
+    block: list[tuple[int, str]] = []
+    for line in lines:
+        if (match := _FINDING_ROW_SEV_RE.match(line)) is not None:
+            block.append((_FINDING_SEV_RANK[match.group(1)], line))
+            continue
+        if block:
+            block.sort(key=lambda pair: pair[0])
+            out.extend(row for _, row in block)
+            block.clear()
+        out.append(line)
+    if block:
+        block.sort(key=lambda pair: pair[0])
+        out.extend(row for _, row in block)
+    return "\n".join(out)
+
+
 def render_blocked_findings_pr_comment(verdict: AuditVerdictPayload, *, findings_text: str | None = None) -> str | None:
     marker, short_sha, full_sha = blocked_findings_comment_marker(verdict.lane), verdict.head_sha[:7], verdict.head_sha
     if verdict.verdict == "pass":
@@ -101,7 +123,7 @@ def render_blocked_findings_pr_comment(verdict: AuditVerdictPayload, *, findings
     raw_text = findings_text if findings_text is not None else (verdict.to_check_run_payload().get("output") or {}).get("text")
     if not isinstance(raw_text, str) or not raw_text.strip():
         return None
-    safe_table = _neutralize_mentions(raw_text.strip().replace("<!--", "&lt;!--").replace("-->", "--&gt;"))
+    safe_table = _sort_findings_table_rows(_neutralize_mentions(raw_text.strip().replace("<!--", "&lt;!--").replace("-->", "--&gt;")))
     if any(_FORBIDDEN_COMMENT_DIRECTIVE_RE.match(line) for line in safe_table.splitlines()):
         return None
     header = f"### Code Mower `{verdict.lane}` audit — BLOCKED (`{short_sha}`)"

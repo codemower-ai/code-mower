@@ -133,3 +133,105 @@ class AuditDispatchTests(unittest.TestCase):
             dict(findings=[f_p0, f_p2], findings_count=1),
         ):
             self.assertRaises(audit.AuditDispatchError, validate, RAW | bad_overrides)
+
+    def test_unsorted_findings_sort_blockers_ahead_of_p3_across_payload_publication_and_worker(self):
+        from code_mower import audit_publication as pub, worker
+
+        # 1) AuditVerdictPayload + check-run table + annotations sort P0 < P1 < P2 < P3 stably.
+        unsorted = [
+            {"finding_id": "codex:00000000000000000001", "severity": "P3", "file": "src/u1.py", "line": 1, "title": "First nit"},
+            {"finding_id": "codex:00000000000000000002", "severity": "P3", "file": "src/u2.py", "line": 2, "title": "Second nit"},
+            {"finding_id": "codex:00000000000000000003", "severity": "P2", "file": "src/b1.py", "line": 10, "title": "Blocker A"},
+            {"finding_id": "codex:00000000000000000004", "severity": "P0", "file": "src/c0.py", "line": 20, "title": "Critical zero"},
+            {"finding_id": "codex:00000000000000000005", "severity": "P2", "file": "src/b2.py", "line": 30, "title": "Blocker B"},
+            {"finding_id": "codex:00000000000000000006", "severity": "P1", "file": "src/h1.py", "line": 40, "title": "High one"},
+        ]
+        payload = validate(RAW | dict(verdict="blocked", findings_count=6, findings=unsorted))
+        self.assertEqual(
+            [(f["severity"], f["finding_id"]) for f in payload.findings],  # type: ignore[union-attr]
+            [
+                ("P0", "codex:00000000000000000004"),
+                ("P1", "codex:00000000000000000006"),
+                ("P2", "codex:00000000000000000003"),
+                ("P2", "codex:00000000000000000005"),
+                ("P3", "codex:00000000000000000001"),
+                ("P3", "codex:00000000000000000002"),
+            ],
+        )
+        out = payload.to_check_run_payload()["output"]
+        self.assertLess(out["text"].index("codex:00000000000000000004"), out["text"].index("codex:00000000000000000006"))
+        self.assertLess(out["text"].index("codex:00000000000000000006"), out["text"].index("codex:00000000000000000003"))
+        self.assertLess(out["text"].index("codex:00000000000000000005"), out["text"].index("codex:00000000000000000001"))
+        self.assertEqual([a["title"] for a in out["annotations"][:4]], [
+            "[P0] codex:00000000000000000004",
+            "[P1] codex:00000000000000000006",
+            "[P2] codex:00000000000000000003",
+            "[P2] codex:00000000000000000005",
+        ])
+
+        # 2) 15 P3s + 2 P2s in audit_publication and worker._extract_verdict_findings preserve both P2s first.
+        many_raw = [
+            {"severity": "P3", "file": f"src/p3_{i}.py", "line": i, "title": f"Advisory item {i}", "fix_hint": f"Optional polish {i}"}
+            for i in range(1, 16)
+        ] + [
+            {"severity": "P2", "file": "src/core.py", "line": 88, "title": "First blocking defect", "fix_hint": "Validate payload before decode"},
+            {"severity": "P2", "file": "src/core.py", "line": 99, "title": "Second blocking defect", "fix_hint": "Fail closed on missing field"},
+        ]
+        sanitized, total, truncated = pub.extract_sanitized_findings_with_metadata({"verdict": "BLOCKED", "findings": many_raw})
+        self.assertEqual((len(sanitized), total, truncated), (pub.MAX_FINDINGS, 17, True))
+        self.assertEqual([(f["severity"], f["title"]) for f in sanitized[:2]], [("P2", "First blocking defect"), ("P2", "Second blocking defect")])
+        section = pub._render_findings_section(unsorted)
+        self.assertLess(section.index("codex:00000000000000000004"), section.index("codex:00000000000000000001"))
+
+        w_sanitized, w_total, w_trunc, *_ = worker._extract_verdict_findings({"findings": many_raw}, {"findings": many_raw}, raw_verdict="blocked", lane="codex")
+        self.assertEqual((len(w_sanitized), w_total, w_trunc), (pub.MAX_FINDINGS, 17, True))
+        self.assertEqual(
+            [(f["severity"], f["title"], f.get("fix_hint")) for f in w_sanitized[:2]],
+            [
+                ("P2", "First blocking defect", "Validate payload before decode"),
+                ("P2", "Second blocking defect", "Fail closed on missing field"),
+            ],
+        )
+
+        # 3) worker._exec_lane_job_with_token persists findings sorted by severity in verdict.json.
+        import json, tempfile  # noqa: E401
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest import mock
+        from code_mower import codex_audit_pr
+        from code_mower.provider_runners import github_pr, pr_worktree
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            verdict_out = tmp_path / "verdict.json"
+            fake_res = SimpleNamespace(
+                repo=REPO, pr_number=17, head_sha_start=SHA, head_sha_end=SHA, verdict="BLOCKED",
+                parsed=SimpleNamespace(structured_findings=tuple(many_raw), blocker_severities=frozenset({"P0", "P1", "P2"})),
+            )
+            with (
+                mock.patch.object(github_pr, "fetch_pull_request", return_value={"base": {"ref": "main", "sha": SHA, "repo": {"default_branch": "main"}}}),
+                mock.patch.object(github_pr, "fetch_branch_head_sha", return_value=SHA),
+                mock.patch.object(pr_worktree, "run_git", return_value=SimpleNamespace(returncode=0, stdout="")),
+                mock.patch.object(pr_worktree, "run_git_text", return_value=""),
+                mock.patch.object(pr_worktree, "fetch_base_ref_sha", return_value=SHA),
+                mock.patch.object(pr_worktree, "verify_base_sha_is_ancestor", return_value=True),
+                mock.patch.object(worker, "_read_default_branch_include_structured_findings", return_value=True),
+                mock.patch.object(codex_audit_pr, "audit_pr", return_value=fake_res),
+            ):
+                rc = worker._exec_lane_job_with_token("codex", token="ghs_testtok", gh_cfg=None, repo=REPO, pr_number=17, head_sha=SHA, repo_path=tmp_path, verdict_out=verdict_out)
+            self.assertEqual(rc, 0)
+            persisted = json.loads(verdict_out.read_text(encoding="utf-8"))
+            self.assertEqual([(f["severity"], f["title"]) for f in persisted["findings"][:2]], [("P2", "First blocking defect"), ("P2", "Second blocking defect")])
+
+        # 4) Antigravity finalized JSON payload & summary file also sort findings by severity.
+        from code_mower import antigravity_cli_audit_pr as agy
+
+        with tempfile.TemporaryDirectory() as tmp2:
+            summary_path = Path(tmp2) / "summary.json"
+            agy_payload = agy._finalize_antigravity_payload(
+                {"verdict": {"verdict": "blocked", "findings": list(many_raw)}, "diagnostics": {}, "output_paths": {"summary": str(summary_path)}},
+                effort="high", delta_enabled=False, delta_text="", delta_source="none", output_dir=Path(tmp2),
+            )
+            self.assertEqual([(f["severity"], f["title"]) for f in agy_payload["verdict"]["findings"][:2]], [("P2", "First blocking defect"), ("P2", "Second blocking defect")])
+            written = json.loads(summary_path.read_text(encoding="utf-8"))
+            self.assertEqual([(f["severity"], f["title"]) for f in written["verdict"]["findings"][:2]], [("P2", "First blocking defect"), ("P2", "Second blocking defect")])

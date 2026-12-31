@@ -1194,7 +1194,13 @@ def _render_findings_section(
         "| ID | Severity | File | Line | Title |",
         "| --- | --- | --- | --- | --- |",
     ]
-    for item in findings:
+    ordered = sorted(
+        findings,
+        key=lambda item: FINDING_SEVERITY_RANK.get(
+            str(item.get("severity") or "").strip().upper(), 4
+        ),
+    )
+    for item in ordered:
         rows.append(
             f"| {item['finding_id']} | {item['severity']} | `{item['file']}` | "
             f"{item['line']} | {item['title']} |"

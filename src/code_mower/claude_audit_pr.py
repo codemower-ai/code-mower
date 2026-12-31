@@ -456,6 +456,16 @@ def _unknown_structured_verdict(reason: str) -> ClaudeVerdict:
     )
 
 
+_FINDING_SEVERITY_RANK = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+
+
+def _sort_findings_by_severity(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return sorted(
+        findings,
+        key=lambda item: _FINDING_SEVERITY_RANK.get(str(item.get("severity") or "").strip().upper(), 4),
+    )
+
+
 def _render_structured_prose(
     summary: str,
     findings: List[Dict[str, Any]],
@@ -468,10 +478,12 @@ def _render_structured_prose(
         lines.append("Findings: none.")
         return "\n".join(lines)
 
+    ordered_findings = _sort_findings_by_severity(findings)
+    ordered_marker_source = _sort_findings_by_severity(marker_source) if marker_source is not None else None
     lines.extend(["Findings:", ""])
     marker_index = len(lines)
     marker_findings: List[Dict[str, Any]] = []
-    for finding in findings:
+    for finding in ordered_findings:
         severity = finding["severity"]
         title = _one_line(finding["title"], MAX_FINDING_TITLE_CHARS)
         file_path = _one_line(finding["file"], MAX_FINDING_FILE_CHARS)
@@ -485,14 +497,18 @@ def _render_structured_prose(
         lines.append(f"- [{severity}] {title} -- `{file_path}:{line}`")
         if finding_id:
             lines.append(f"  Finding ID: `{finding_id}`")
-            if marker_source is None:
+            if ordered_marker_source is None:
                 marker_findings.append({"severity": severity, "title": title, "file": file_path, "line": line})
         for detail_line in detail.splitlines():
             lines.append(f"  {detail_line}")
 
-    if marker_source is not None:
-        marker_findings = [{"severity": f["severity"], "title": t, "file": fp, "line": f["line"]} for f in marker_source[:MAX_RENDERED_FINDINGS] if code_mower_decisions.stable_finding_id("claude", t := _one_line(f["title"], MAX_FINDING_TITLE_CHARS), fp := _one_line(f["file"], MAX_FINDING_FILE_CHARS))]
-    marker_complete = (len(marker_findings) == len(marker_source)) if marker_source is not None else (total_findings == len(findings))
+    if ordered_marker_source is not None:
+        marker_findings = [{"severity": f["severity"], "title": t, "file": fp, "line": f["line"]} for f in ordered_marker_source[:MAX_RENDERED_FINDINGS] if code_mower_decisions.stable_finding_id("claude", t := _one_line(f["title"], MAX_FINDING_TITLE_CHARS), fp := _one_line(f["file"], MAX_FINDING_FILE_CHARS))]
+    marker_complete = (
+        len(marker_findings) == len(ordered_marker_source)
+        if ordered_marker_source is not None
+        else len(marker_findings) == total_findings
+    )
     if marker_findings:
         lines.insert(marker_index, "")
         lines.insert(
@@ -568,7 +584,6 @@ def parse_structured_claude_verdict(
         return _unknown_structured_verdict("findings must be an array")
 
     p_counts = {0: 0, 1: 0, 2: 0, 3: 0}
-    rendered_findings: List[Dict[str, Any]] = []
     normalized_findings: List[Dict[str, Any]] = []
 
     for idx, raw_finding in enumerate(raw_findings):
@@ -613,8 +628,6 @@ def parse_structured_claude_verdict(
         normalized_finding = {**raw_finding, "file": normalized_file}
         p_counts[int(severity[1])] += 1
         normalized_findings.append(normalized_finding)
-        if len(rendered_findings) < MAX_RENDERED_FINDINGS:
-            rendered_findings.append(normalized_finding)
 
     verdict, mismatch_note, profile_name = code_mower_config.evaluate_blocker_verdict(
         p_counts[0], p_counts[1], p_counts[2], p_counts[3],
@@ -624,11 +637,13 @@ def parse_structured_claude_verdict(
         blocking_slash = code_mower_config.blocker_severity_terms(effective_blockers)[0]
         return _unknown_structured_verdict(f"structured verdict declared blocked but no {blocking_slash} findings were present")
 
+    normalized_findings = _sort_findings_by_severity(normalized_findings)
     if omit_advisory_p2_marker and verdict == "BLOCKED" and "P2" not in effective_blockers:
         marker_source = [f for f in normalized_findings if f["severity"] in effective_blockers]
         rendered_findings = (marker_source + [f for f in normalized_findings if f["severity"] not in effective_blockers])[:MAX_RENDERED_FINDINGS]
     else:
         marker_source = None
+        rendered_findings = normalized_findings[:MAX_RENDERED_FINDINGS]
     return ClaudeVerdict(
         verdict=verdict,
         prose=_render_structured_prose(summary, rendered_findings, len(raw_findings), marker_source=marker_source),
