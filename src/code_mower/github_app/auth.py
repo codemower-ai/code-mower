@@ -260,6 +260,14 @@ class RepositoryAllowlist:
             return False
         return slug in self.repositories or slug.split("/", 1)[0] in self.wildcard_owners
 
+    def matches_via_wildcard(self, repo: str) -> bool:
+        """Return True iff ``repo`` is allowed solely through an ``owner/*`` wildcard entry."""
+        try:
+            slug = normalize_repo_slug(repo)
+        except RepositoryNotAllowedError:
+            return False
+        return slug not in self.repositories and slug.split("/", 1)[0] in self.wildcard_owners
+
     def assert_allowed(self, repo: str) -> str:
         slug = normalize_repo_slug(repo)
         if not (slug in self.repositories or slug.split("/", 1)[0] in self.wildcard_owners):

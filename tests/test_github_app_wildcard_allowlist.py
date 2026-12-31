@@ -16,11 +16,12 @@ from code_mower.doctor_checks.container import (
 from code_mower.github_app import (
     GATE_SHADOW_STATUS_CONTEXT, GATE_STATUS_CONTEXT, PROFILE_ACTIVE, PROFILE_ACTIVE_PR_OPS, PROFILE_SHADOW,
     GitHubAppClient, GitHubAppConfig, InstallationTokenProvider, PermissionProfileError, PrOpsPlan, Reconciler,
-    RepositoryAllowlist, RepositoryNotAllowedError, cli as github_app_cli, execute_pr_ops_plan,
-    normalize_repo_slug, parse_repo_allowlist_modes,
+    RepositoryAllowlist, RepositoryNotAllowedError, cli as github_app_cli, compute_webhook_signature, execute_pr_ops_plan,
+    gate_events, normalize_repo_slug, parse_repo_allowlist_modes,
 )
 from code_mower.github_app.audit_dispatch import AuditDispatchKey
 from code_mower.github_app.state_store import GateStateStore, GateStateStoreValidationError
+from tests.test_gate_events import GATE_HMAC_KEY, WEBHOOK_HMAC_KEY, _MockGateEventsServer
 
 
 class WildcardAllowlistTests(unittest.TestCase):
@@ -158,6 +159,83 @@ class WildcardAllowlistTests(unittest.TestCase):
         self.assertEqual(check_container_github_identity(environ={**base, GITHUB_APP_REPO_ALLOWLIST_ENV: "*/*"}).status, "fail")
         self.assertEqual(check_container_github_identity(environ={**base, GITHUB_APP_REPO_ALLOWLIST_ENV: "codemower-ai/*"}).status, "fail")
         self.assertEqual(check_container_github_identity(environ={**base, GITHUB_APP_INSTALLATION_IDS_ENV: "acme/*=456789", GITHUB_APP_REPO_ALLOWLIST_ENV: "acme/*"}).status, "fail")
+
+    def test_wildcard_and_installation_webhooks_emit_sync_before_events(self) -> None:
+        server = FakeGitHubServer(profile_name="active", allow_actions_read=True)
+        for repo, rid, pr_num in (("acme/new-app", 123456789, 1), ("acme/explicit", 987654321, 2)):
+            server.set_pr(repo, pr_num, head_sha=SHA_A, labels=("builder:codex",))
+            server.prs[(repo, pr_num)]["base"]["repo"] = {"id": rid, "full_name": repo, "default_branch": "main"}
+            server.set_checks(repo, SHA_A, [{"name": "ci", "status": "completed", "conclusion": "success"}])
+            server.add_attested_audit(repo, SHA_A, lane="claude")
+        cfg = _make_config(profile_name="active", repos=("acme/*", "acme/explicit"), allow_actions_read=True, app_slug="cm-gate")
+        prov = InstallationTokenProvider(cfg, transport=server.auth_transport, signer=_dummy_signer, clock=server.clock)
+        cli = GitHubAppClient(prov, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep)
+
+        def send(rec: Reconciler, ev_type: str, did: str, body: dict[str, Any]) -> Any:
+            raw = json.dumps(body).encode("utf-8")
+            return rec.handle_webhook({"X-GitHub-Event": ev_type, "X-GitHub-Delivery": did, "X-Hub-Signature-256": compute_webhook_signature(raw, WEBHOOK_HMAC_KEY)}, raw)
+
+        with _MockGateEventsServer() as srv:
+            em = gate_events.GateEventEmitter(srv.url, GATE_HMAC_KEY, clock=server.clock)
+            rec = Reconciler(cli, webhook_secret=WEBHOOK_HMAC_KEY, clock=server.clock, repo_modes={"acme/*": "shadow", "acme/explicit": "active"}, gate_event_emitter=em)
+            # 1. First PR webhook on wildcard repo emits sync-installation BEFORE gate_evaluation + pr_lifecycle.
+            pr_body = {"action": "opened", "installation": {"id": 789012}, "repository": {"id": 123456789, "full_name": "acme/new-app", "default_branch": "main", "owner": {"login": "acme", "type": "User"}}, "pull_request": {"number": 1, "created_at": "2026-12-31T06:20:00Z", "head": {"sha": SHA_A}}}
+            self.assertEqual(send(rec, "pull_request", "d-wc-1", pr_body).status, "dispatched")
+            # 2. Repeat PR webhook with identical metadata is deduplicated; default_branch change refreshes sync.
+            self.assertEqual(send(rec, "pull_request", "d-wc-2", {**pr_body, "action": "synchronize"}).status, "dispatched")
+            self.assertEqual(send(rec, "pull_request", "d-wc-2b", {**pr_body, "action": "synchronize", "repository": {**pr_body["repository"], "default_branch": "develop"}}).status, "dispatched")
+            # 3. Concrete explicitly-listed repo does NOT emit wildcard sync on PR webhook.
+            exp_body = {"action": "opened", "installation": {"id": 789012}, "repository": {"id": 987654321, "full_name": "acme/explicit", "default_branch": "main", "owner": {"login": "acme", "type": "User"}}, "pull_request": {"number": 2, "created_at": "2026-12-31T06:20:05Z", "head": {"sha": SHA_A}}}
+            self.assertEqual(send(rec, "pull_request", "d-exp-1", exp_body).status, "dispatched")
+            self.assertTrue(em.flush(timeout=3.0))
+            syncs = [item for item in srv.received if item[0] == "/api/internal/gate/sync-installation"]
+            self.assertEqual([s[3]["repositories"][0]["default_branch"] for s in syncs], ["main", "develop"])
+            self.assertEqual(srv.received[0][0], "/api/internal/gate/sync-installation")
+            self.assertEqual(srv.received[1][0], "/api/internal/gate/events")
+            self.assertEqual((syncs[0][3]["action"], syncs[0][3]["account_login"], syncs[0][3]["account_type"], syncs[0][3]["repositories"]), ("upsert_repos", "acme", "User", [{"github_repository_id": 123456789, "full_name": "acme/new-app", "default_branch": "main", "enforcement_mode": "shadow"}]))
+
+            # 4. installation_repositories added/removed filter to allowlist (including past index 500), ignore unpinned iids, preserve cache on unrelated removal, and evict on real removal.
+            before = len(srv.received)
+            padded_added = [{"id": 10000 + i, "full_name": f"other/noise-{i}"} for i in range(505)] + [{"id": 555, "full_name": "acme/added-repo"}]
+            send(rec, "installation_repositories", "d-add", {"action": "added", "installation": {"id": 789012, "account": {"login": "acme", "type": "Organization"}}, "repositories_added": padded_added})
+            send(rec, "installation_repositories", "d-unpinned", {"action": "added", "installation": {"id": 999999, "account": {"login": "acme", "type": "User"}}, "repositories_added": [{"id": 777, "full_name": "acme/rogue"}]})
+            send(rec, "installation_repositories", "d-rem-other", {"action": "removed", "installation": {"id": 789012, "account": {"login": "acme", "type": "Organization"}}, "repositories_removed": [{"id": 666, "full_name": "other/secret-repo"}]})
+            self.assertEqual(send(rec, "pull_request", "d-wc-2c", {**pr_body, "action": "synchronize", "repository": {**pr_body["repository"], "default_branch": "develop"}}).status, "dispatched")
+            send(rec, "installation_repositories", "d-rem", {"action": "removed", "installation": {"id": 789012, "account": {"login": "acme", "type": "Organization"}}, "repositories_removed": [{"id": 123456789, "full_name": "acme/new-app"}, {"id": 666, "full_name": "other/secret-repo"}]})
+            prov.reset_after_owner_recovery()
+            # After removal evicted cache + owner recovery, next webhook for acme/new-app re-emits upsert_repos.
+            self.assertEqual(send(rec, "pull_request", "d-wc-3", {**pr_body, "action": "reopened"}).status, "dispatched")
+            send(rec, "installation", "d-created", {"action": "created", "installation": {"id": 789012, "account": {"login": "acme", "type": "User"}}, "repositories": []})
+            send(rec, "installation", "d-susp", {"action": "suspend", "installation": {"id": 789012, "account": {"login": "acme", "type": "User"}}})
+            prov.reset_after_owner_recovery()
+            send(rec, "installation", "d-unsusp", {"action": "unsuspend", "installation": {"id": 789012, "account": {"login": "acme", "type": "User"}}})
+            send(rec, "installation", "d-del", {"action": "deleted", "installation": {"id": 789012, "account": {"login": "acme", "type": "User"}}})
+            self.assertTrue(em.flush(timeout=3.0))
+            rec.close()
+            tail_syncs = [item[3] for item in srv.received[before:] if item[0] == "/api/internal/gate/sync-installation"]
+            self.assertEqual(
+                [(s["action"], s.get("status"), [r["github_repository_id"] for r in s["repositories"]], s["removed_repository_ids"]) for s in tail_syncs],
+                [("upsert_repos", None, [555], []), ("remove_repos", None, [], [123456789]), ("upsert_repos", None, [123456789], []), ("installation_status", "active", [], []), ("installation_status", "suspended", [], []), ("installation_status", "active", [], []), ("installation_status", "uninstalled", [], [])],
+            )
+            self.assertNotIn("secret-repo", json.dumps(tail_syncs))
+            self.assertNotIn("rogue", json.dumps(tail_syncs))
+
+        # 5. Failed upload evicts wildcard cache so subsequent webhook retries; discovery mode ignores unrelated installations.
+        with _MockGateEventsServer(status=500) as fail_srv:
+            em_f = gate_events.GateEventEmitter(fail_srv.url, GATE_HMAC_KEY, clock=server.clock)
+            prov_u = InstallationTokenProvider(GitHubAppConfig(app_id="123", installation_id=None, private_key_pem="dummy", repository_allowlist=RepositoryAllowlist(("acme/*",)), profile=PROFILE_ACTIVE, allow_actions_read=True, app_slug="cm-gate"), transport=server.auth_transport, signer=_dummy_signer, clock=server.clock)
+            rec_f = Reconciler(GitHubAppClient(prov_u, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep), webhook_secret=WEBHOOK_HMAC_KEY, clock=server.clock, repo_modes={"acme/*": "shadow"}, gate_event_emitter=em_f)
+            self.assertEqual(send(rec_f, "pull_request", "d-fail-1", pr_body).status, "dispatched")
+            self.assertTrue(em_f.flush(timeout=3.0))
+            self.assertEqual(send(rec_f, "pull_request", "d-fail-2", {**pr_body, "action": "synchronize"}).status, "dispatched")
+            self.assertTrue(em_f.flush(timeout=3.0))
+            send(rec_f, "installation", "d-unrel-susp", {"action": "suspend", "installation": {"id": 999888, "account": {"login": "other", "type": "User"}}})
+            send(rec_f, "installation", "d-unrel-del", {"action": "deleted", "installation": {"id": 999888, "account": {"login": "other", "type": "User"}}})
+            self.assertTrue(em_f.flush(timeout=3.0))
+            rec_f.close()
+            fail_syncs = [item[3] for item in fail_srv.received if item[0] == "/api/internal/gate/sync-installation"]
+            self.assertEqual(len(fail_syncs), 2)
+            self.assertFalse(any(s["installation_id"] == 999888 for s in fail_syncs))
 
 
 if __name__ == "__main__":

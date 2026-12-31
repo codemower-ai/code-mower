@@ -22,10 +22,22 @@ from ..cloud_client.bundle import UNSAFE_METADATA_VALUE_PATTERNS
 from ..cloud_client.events import utc_now
 from ..provider_registry import REFERENCE_PROVIDERS
 from .cloud_telemetry import CLOUD_ENDPOINT_ENV, DEFAULT_HTTP_TIMEOUT_SECONDS, DEFAULT_MAX_QUEUE_SIZE, MAX_RESPONSE_BYTES, _NoRedirectHandler, _validate_endpoint
+from .profiles import is_valid_repo_slug
 
 _LOGGER = logging.getLogger(__name__)
 GATE_S2S_SECRET_ENV, GATE_EVENTS_ENDPOINT_ENV = "CODE_MOWER_GATE_S2S_SECRET", "CODE_MOWER_GATE_EVENTS_ENDPOINT"
+GATE_SYNC_INSTALLATION_ENDPOINT_ENV = "CODE_MOWER_GATE_SYNC_INSTALLATION_ENDPOINT"
 GATE_EVENTS_PATH, GATE_EVENT_SCHEMA_VERSION = "/api/internal/gate/events", "code_mower.gateEvent.v1"
+GATE_SYNC_INSTALLATION_PATH, GATE_INSTALLATION_SYNC_SCHEMA_VERSION = "/api/internal/gate/sync-installation", "code_mower.gateInstallationSync.v1"
+GATE_INSTALLATION_SYNC_ACTIONS = frozenset({"upsert_repos", "remove_repos", "installation_status"})
+GATE_INSTALLATION_STATUSES = frozenset({"active", "suspended", "uninstalled"})
+GATE_INSTALLATION_ACCOUNT_TYPES = frozenset({"User", "Organization"})
+INSTALLATION_SYNC_REQUIRED_KEYS = frozenset({"schema_version", "idempotency_key", "installation_id", "action", "repositories", "removed_repository_ids", "event_at"})
+INSTALLATION_SYNC_ALLOWED_KEYS = INSTALLATION_SYNC_REQUIRED_KEYS | frozenset({"account_login", "account_type", "status"})
+INSTALLATION_SYNC_REPO_REQUIRED_KEYS = frozenset({"github_repository_id", "full_name"})
+INSTALLATION_SYNC_REPO_ALLOWED_KEYS = INSTALLATION_SYNC_REPO_REQUIRED_KEYS | frozenset({"default_branch", "enforcement_mode", "policy_preset"})
+MAX_INSTALLATION_SYNC_REPOS = 500
+_ACCOUNT_LOGIN_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}\Z")
 PG_INT4_MAX, JS_MAX_SAFE_INT, GATE_EVENT_MAX_BYTES = 2_147_483_647, 9_007_199_254_740_991, 256 * 1024
 GATE_STATES, GATE_ENFORCEMENT_MODES = frozenset({"ready", "waiting", "needs_fix", "needs_you"}), frozenset({"shadow", "enforce"})
 GATE_EVALUATION_KINDS, GATE_POLICY_PRESETS = frozenset({"live_shadow", "live_enforced", "historical_replay"}), frozenset({"solo", "team", "regulated"})
@@ -60,14 +72,34 @@ _SCALAR_TYPES = (str, int, bool, type(None))
 _UNSAFE_VALUE_PATTERNS = (*UNSAFE_METADATA_VALUE_PATTERNS, *publication.SECRET_OR_DENYLIST_PATTERNS)
 
 
+def _derive_gate_path_endpoint(base_url: str, target_path: str, *, strip_suffixes: tuple[str, ...], replace_unknown_path: bool, allow_insecure_localhost: bool = True) -> str:
+    parsed = urlparse.urlsplit(_validate_endpoint(base_url, allow_insecure_localhost=allow_insecure_localhost))
+    path = parsed.path.rstrip("/")
+    if path.endswith(target_path):
+        new_path = path
+    elif (matched := next((sfx for sfx in strip_suffixes if path.endswith(sfx)), None)) is not None:
+        new_path = f"{path[:-len(matched)]}{target_path}"
+    else:
+        new_path = target_path if replace_unknown_path else f"{path}{target_path}"
+    return _validate_endpoint(urlparse.urlunsplit((parsed.scheme, parsed.netloc, new_path, "", "")), allow_insecure_localhost=allow_insecure_localhost)
+
+
+def resolve_gate_sync_installation_endpoint(env: Mapping[str, str] | None = None, *, allow_insecure_localhost: bool = True) -> str | None:
+    src = os.environ if env is None else env
+    if explicit := str(src.get(GATE_SYNC_INSTALLATION_ENDPOINT_ENV) or "").strip():
+        return _validate_endpoint(explicit, allow_insecure_localhost=allow_insecure_localhost)
+    if events_ep := str(src.get(GATE_EVENTS_ENDPOINT_ENV) or "").strip():
+        return _derive_gate_path_endpoint(events_ep, GATE_SYNC_INSTALLATION_PATH, strip_suffixes=(GATE_EVENTS_PATH,), replace_unknown_path=True, allow_insecure_localhost=allow_insecure_localhost)
+    if cloud_ep := str(src.get(CLOUD_ENDPOINT_ENV) or "").strip():
+        return _derive_gate_path_endpoint(cloud_ep, GATE_SYNC_INSTALLATION_PATH, strip_suffixes=("/api/ingest", GATE_EVENTS_PATH), replace_unknown_path=False, allow_insecure_localhost=allow_insecure_localhost)
+    return None
+
+
 def resolve_gate_events_endpoint(env: Mapping[str, str] | None = None, *, allow_insecure_localhost: bool = True) -> str | None:
     src = os.environ if env is None else env
     if explicit := str(src.get(GATE_EVENTS_ENDPOINT_ENV) or "").strip(): return _validate_endpoint(explicit, allow_insecure_localhost=allow_insecure_localhost)  # noqa: E701
     if not (cloud_ep := str(src.get(CLOUD_ENDPOINT_ENV) or "").strip()): return None  # noqa: E701
-    parsed = urlparse.urlsplit(_validate_endpoint(cloud_ep, allow_insecure_localhost=allow_insecure_localhost))
-    path = parsed.path.rstrip("/")
-    new_path = path if path.endswith(GATE_EVENTS_PATH) else (f"{path[:-11]}{GATE_EVENTS_PATH}" if path.endswith("/api/ingest") else f"{path}{GATE_EVENTS_PATH}")
-    return _validate_endpoint(urlparse.urlunsplit((parsed.scheme, parsed.netloc, new_path, "", "")), allow_insecure_localhost=allow_insecure_localhost)
+    return _derive_gate_path_endpoint(cloud_ep, GATE_EVENTS_PATH, strip_suffixes=("/api/ingest",), replace_unknown_path=False, allow_insecure_localhost=allow_insecure_localhost)
 
 def compute_gate_request_signature(secret: str, timestamp_seconds: int, method: str, path_with_query: str, raw_body: bytes | str = b"") -> str:
     """Compute ``sha256=<hex>`` matching ``codemower.com/src/lib/gate-s2s-auth.ts``."""
@@ -408,10 +440,121 @@ def build_worker_heartbeat_event(
     return payload
 
 
-class GateEventEmitter:
-    """Bounded, fail-open background emitter for ``POST /api/internal/gate/events``."""
+def _is_valid_account_login(value: Any) -> bool:
+    return isinstance(value, str) and value not in {".", ".."} and ".." not in value and _ACCOUNT_LOGIN_RE.fullmatch(value) is not None and _is_safe_scalar(value)
 
-    def __init__(self, endpoint: str, secret: str, *, max_queue_size: int = DEFAULT_MAX_QUEUE_SIZE, timeout_seconds: float = DEFAULT_HTTP_TIMEOUT_SECONDS, allow_insecure_localhost: bool = True, clock: Callable[[], float] | None = None) -> None:
+
+def _validate_installation_sync_repo_wire(item: Any) -> None:
+    if not isinstance(item, dict) or not INSTALLATION_SYNC_REPO_REQUIRED_KEYS.issubset(item) or not set(item).issubset(INSTALLATION_SYNC_REPO_ALLOWED_KEYS) or not all(_is_safe_scalar(v) for v in item.values()):
+        raise ValueError("invalid installation sync repository metadata")
+    _pos_int(item["github_repository_id"], "github_repository_id")
+    fn = item.get("full_name")
+    if not isinstance(fn, str) or fn != fn.strip().lower() or not is_valid_repo_slug(fn):
+        raise ValueError("invalid installation sync repository full_name")
+    if "default_branch" in item and (_single_line(item["default_branch"], "default_branch", 200) != item["default_branch"] or _CONTROL_OR_LINE_SEP_RE.search(item["default_branch"]) is not None):
+        raise ValueError("invalid installation sync default_branch")
+    if "enforcement_mode" in item and (not isinstance(item["enforcement_mode"], str) or item["enforcement_mode"] not in GATE_ENFORCEMENT_MODES):
+        raise ValueError("invalid installation sync enforcement_mode")
+    if "policy_preset" in item and (not isinstance(item["policy_preset"], str) or item["policy_preset"] not in GATE_POLICY_PRESETS):
+        raise ValueError("invalid installation sync policy_preset")
+
+
+def _validate_installation_sync_payload(parsed: Any) -> None:
+    if not isinstance(parsed, dict) or parsed.get("schema_version") != GATE_INSTALLATION_SYNC_SCHEMA_VERSION or find_forbidden_content_key(parsed) is not None:
+        raise ValueError("invalid or forbidden installation sync payload")
+    keys = set(parsed)
+    if not INSTALLATION_SYNC_REQUIRED_KEYS.issubset(keys) or not keys.issubset(INSTALLATION_SYNC_ALLOWED_KEYS) or not all(_is_safe_scalar(v) for k, v in parsed.items() if k not in {"repositories", "removed_repository_ids"}):
+        raise ValueError("incomplete, unexpected, or unsafe installation sync field")
+    if _single_line(parsed["idempotency_key"], "idempotency_key", 256) != parsed["idempotency_key"]:
+        raise ValueError("invalid idempotency_key")
+    _pos_int(parsed["installation_id"], "installation_id")
+    action = parsed["action"]
+    if not isinstance(action, str) or action not in GATE_INSTALLATION_SYNC_ACTIONS or _iso_dt(parsed["event_at"]) != parsed["event_at"]:
+        raise ValueError("invalid installation sync action or event_at")
+    if "account_login" in parsed and not _is_valid_account_login(parsed["account_login"]):
+        raise ValueError("invalid account_login")
+    if "account_type" in parsed and (not isinstance(parsed["account_type"], str) or parsed["account_type"] not in GATE_INSTALLATION_ACCOUNT_TYPES):
+        raise ValueError("invalid account_type")
+    if "status" in parsed:
+        if not isinstance(parsed["status"], str) or parsed["status"] not in GATE_INSTALLATION_STATUSES:
+            raise ValueError("invalid installation sync status")
+    elif action == "installation_status":
+        raise ValueError("installation_status action requires status")
+    repos, removed = parsed["repositories"], parsed["removed_repository_ids"]
+    if not isinstance(repos, list) or len(repos) > MAX_INSTALLATION_SYNC_REPOS or not isinstance(removed, list) or len(removed) > MAX_INSTALLATION_SYNC_REPOS:
+        raise ValueError("invalid installation sync repository lists")
+    for item in repos: _validate_installation_sync_repo_wire(item)  # noqa: E701
+    for rid in removed: _pos_int(rid, "removed_repository_id")  # noqa: E701
+    if (action == "upsert_repos" and not repos) or (action == "remove_repos" and not removed):
+        raise ValueError(f"{action} requires non-empty repository list")
+
+
+def _sanitize_installation_sync_repo(entry: Mapping[str, Any]) -> dict[str, Any] | None:
+    if not isinstance(entry, Mapping): return None  # noqa: E701
+    try: rid = _pos_int(entry.get("github_repository_id"), "github_repository_id")  # noqa: E701
+    except ValueError: return None  # noqa: E701
+    fn = entry.get("full_name").strip().lower() if isinstance(entry.get("full_name"), str) else ""
+    if not is_valid_repo_slug(fn) or not _is_safe_scalar(fn): return None  # noqa: E701
+    out: dict[str, Any] = {"github_repository_id": rid, "full_name": fn}
+    if isinstance(raw_db := entry.get("default_branch"), str) and (db := raw_db.strip()) and len(db) <= 200 and _CONTROL_OR_LINE_SEP_RE.search(db) is None and _is_safe_scalar(db):
+        out["default_branch"] = db
+    if isinstance(raw_mode := entry.get("enforcement_mode"), str) and (mode := raw_mode.strip().lower()) in GATE_ENFORCEMENT_MODES:
+        out["enforcement_mode"] = mode
+    if isinstance(raw_preset := entry.get("policy_preset"), str) and (preset := raw_preset.strip().lower()) in GATE_POLICY_PRESETS:
+        out["policy_preset"] = preset
+    return out
+
+
+def build_installation_sync_event(
+    *, installation_id: int, action: str, account_login: str | None = None, account_type: str | None = None,
+    status: str | None = None, repositories: Sequence[Mapping[str, Any]] = (),
+    removed_repository_ids: Sequence[int] = (), event_at: str | None = None,
+    delivery_id: str | None = None, idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    iid, norm_action = _pos_int(installation_id, "installation_id"), str(action or "").strip().lower()
+    if norm_action not in GATE_INSTALLATION_SYNC_ACTIONS: raise ValueError(f"invalid installation sync action: {action!r}")  # noqa: E701
+    norm_status = str(status).strip().lower() if status is not None else None
+    if norm_status is not None and norm_status not in GATE_INSTALLATION_STATUSES: raise ValueError(f"invalid installation sync status: {status!r}")  # noqa: E701
+    if isinstance(repositories, (str, bytes)) or not isinstance(repositories, Sequence) or isinstance(removed_repository_ids, (str, bytes)) or not isinstance(removed_repository_ids, Sequence):
+        raise ValueError("repositories and removed_repository_ids must be sequences")
+    dedup_repos = {c["github_repository_id"]: c for raw in repositories if (c := _sanitize_installation_sync_repo(raw)) is not None}
+    norm_repos = [dedup_repos[k] for k in sorted(dedup_repos)][:MAX_INSTALLATION_SYNC_REPOS]
+    norm_removed = sorted({r for r in removed_repository_ids if type(r) is int and 0 < r <= JS_MAX_SAFE_INT})[:MAX_INSTALLATION_SYNC_REPOS]
+    norm_login: str | None = None
+    if account_login is not None:
+        cleaned_login = account_login.strip() if isinstance(account_login, str) else ""
+        if not _is_valid_account_login(cleaned_login): raise ValueError("invalid account_login")  # noqa: E701
+        norm_login = cleaned_login
+    elif norm_repos:
+        norm_login = norm_repos[0]["full_name"].split("/", 1)[0]
+    norm_account_type: str | None = None
+    if account_type is not None:
+        raw_type = account_type.strip().lower() if isinstance(account_type, str) else ""
+        norm_account_type = "User" if raw_type == "user" else ("Organization" if raw_type == "organization" else None)
+        if norm_account_type is None: raise ValueError(f"invalid account_type: {account_type!r}")  # noqa: E701
+    iso_at = _iso_dt(event_at, default_now=True)
+    sync_fp = hashlib.sha256(json.dumps({"iid": iid, "action": norm_action, "status": norm_status, "login": norm_login, "type": norm_account_type, "repos": norm_repos, "removed": norm_removed}, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:24]
+    if isinstance(idempotency_key, str) and idempotency_key.strip():
+        res_idem = _single_line(idempotency_key, "idempotency_key", 256)
+    elif isinstance(delivery_id, str) and delivery_id.strip():
+        res_idem = f"cg-sync:{hashlib.sha256(f'{_single_line(delivery_id, "delivery_id", 256)}|{sync_fp}'.encode('utf-8')).hexdigest()[:40]}"
+    else:
+        res_idem = f"cg-sync:{hashlib.sha256(f'{iso_at}|{sync_fp}'.encode('utf-8')).hexdigest()[:40]}"
+    payload: dict[str, Any] = {
+        "schema_version": GATE_INSTALLATION_SYNC_SCHEMA_VERSION, "idempotency_key": res_idem, "installation_id": iid,
+        **({"account_login": norm_login} if norm_login is not None else {}),
+        **({"account_type": norm_account_type} if norm_account_type is not None else {}),
+        "action": norm_action, **({"status": norm_status} if norm_status is not None else {}),
+        "repositories": norm_repos, "removed_repository_ids": norm_removed, "event_at": iso_at,
+    }
+    _validate_installation_sync_payload(payload)
+    return payload
+
+
+class GateEventEmitter:
+    """Bounded, fail-open background emitter for internal Cloud Gate S2S endpoints."""
+
+    def __init__(self, endpoint: str, secret: str, *, sync_installation_endpoint: str | None = None, max_queue_size: int = DEFAULT_MAX_QUEUE_SIZE, timeout_seconds: float = DEFAULT_HTTP_TIMEOUT_SECONDS, allow_insecure_localhost: bool = True, clock: Callable[[], float] | None = None) -> None:
         if type(max_queue_size) is not int or max_queue_size <= 0 or isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)) or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("max_queue_size and timeout_seconds must be positive")
         cleaned_secret = secret.strip() if isinstance(secret, str) else ""
@@ -420,6 +563,13 @@ class GateEventEmitter:
         self.endpoint = _validate_endpoint(endpoint, allow_insecure_localhost=allow_insecure_localhost)
         parsed = urlparse.urlsplit(self.endpoint)
         self._path_with_query = f"{parsed.path or '/'}{f'?{parsed.query}' if parsed.query else ''}"
+        self.sync_installation_endpoint = (
+            _validate_endpoint(sync_installation_endpoint, allow_insecure_localhost=allow_insecure_localhost)
+            if sync_installation_endpoint is not None
+            else _derive_gate_path_endpoint(self.endpoint, GATE_SYNC_INSTALLATION_PATH, strip_suffixes=(GATE_EVENTS_PATH,), replace_unknown_path=True, allow_insecure_localhost=allow_insecure_localhost)
+        )
+        sync_parsed = urlparse.urlsplit(self.sync_installation_endpoint)
+        self._sync_path_with_query = f"{sync_parsed.path or '/'}{f'?{sync_parsed.query}' if sync_parsed.query else ''}"
         self._secret, self._max_queue_size, self._timeout = cleaned_secret, max_queue_size, float(timeout_seconds)
         self._clock, self._opener = (clock or time.time), urlrequest.build_opener(_NoRedirectHandler())
         self._cond, self._queue, self._thread, self._closed = threading.Condition(), deque(), None, False
@@ -433,7 +583,8 @@ class GateEventEmitter:
             if not (endpoint := resolve_gate_events_endpoint(src, allow_insecure_localhost=allow_insecure_localhost)):
                 _LOGGER.warning("Cloud Gate internal events disabled: %s set without endpoint", GATE_S2S_SECRET_ENV)
                 return None
-            return cls(endpoint, secret, allow_insecure_localhost=allow_insecure_localhost)
+            sync_endpoint = resolve_gate_sync_installation_endpoint(src, allow_insecure_localhost=allow_insecure_localhost)
+            return cls(endpoint, secret, sync_installation_endpoint=sync_endpoint, allow_insecure_localhost=allow_insecure_localhost)
         except ValueError as exc:
             _LOGGER.warning("Cloud Gate internal events disabled (%s)", exc)
             return None
@@ -442,35 +593,48 @@ class GateEventEmitter:
         with self._cond: self._dropped += 1  # noqa: E701
         _LOGGER.warning(msg, *args)
         return False
-    def enqueue(self, payload: Mapping[str, Any]) -> bool:
+
+    def _enqueue_for_target(self, payload: Mapping[str, Any], *, endpoint: str, path_with_query: str, validator: Callable[[Any], None], label: str, on_complete: Callable[[bool], None] | None = None) -> bool:
         try:
             if not isinstance(payload, Mapping): raise ValueError("payload must be a mapping")  # noqa: E701
             body = json.dumps(dict(payload), sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
             if len(body) > GATE_EVENT_MAX_BYTES: raise ValueError("payload exceeds GATE_EVENT_MAX_BYTES")  # noqa: E701
-            _validate_wire_metadata_payload(json.loads(body.decode("utf-8")))
-        except Exception as exc: return self._drop("Cloud Gate event payload rejected (%s)", type(exc).__name__)  # noqa: E701
+            validator(json.loads(body.decode("utf-8")))
+        except Exception as exc: return self._drop("Cloud Gate %s payload rejected (%s)", label, type(exc).__name__)  # noqa: E701
         with self._cond:
             if self._closed or len(self._queue) >= self._max_queue_size:
                 self._dropped += 1
                 if not self._closed: _LOGGER.warning("Cloud Gate event queue full (%d); dropping event", self._max_queue_size)  # noqa: E701
                 return False
-            self._queue.append(body); self._enqueued += 1  # noqa: E702
+            self._queue.append((endpoint, path_with_query, body, on_complete)); self._enqueued += 1  # noqa: E702
             if self._thread is None:
                 self._thread = threading.Thread(target=self._run, name="cm-gate-events", daemon=True)
                 self._thread.start()
             self._cond.notify()
             return True
+
+    def enqueue(self, payload: Mapping[str, Any]) -> bool:
+        return self._enqueue_for_target(payload, endpoint=self.endpoint, path_with_query=self._path_with_query, validator=_validate_wire_metadata_payload, label="event")
+
+    def enqueue_installation_sync(self, payload: Mapping[str, Any], *, on_complete: Callable[[bool], None] | None = None) -> bool:
+        return self._enqueue_for_target(payload, endpoint=self.sync_installation_endpoint, path_with_query=self._sync_path_with_query, validator=_validate_installation_sync_payload, label="installation sync", on_complete=on_complete)
+
     def _emit(self, builder: Callable[..., dict[str, Any]], label: str, **kwargs: Any) -> bool:
         try: return self.enqueue(builder(**kwargs))  # noqa: E701
         except Exception as exc: return self._drop("Cloud Gate %s event skipped (%s)", label, type(exc).__name__)  # noqa: E701
     def emit_gate_evaluation(self, **kwargs: Any) -> bool: return self._emit(build_gate_evaluation_event, "evaluation", **kwargs)  # noqa: E701
     def emit_pr_lifecycle(self, **kwargs: Any) -> bool: return self._emit(build_pr_lifecycle_event, "PR lifecycle", **kwargs)  # noqa: E701
     def emit_worker_heartbeat(self, **kwargs: Any) -> bool: return self._emit(build_worker_heartbeat_event, "worker heartbeat", **kwargs)  # noqa: E701
-    def _post(self, body: bytes) -> bool:
+    def emit_installation_sync(self, *, on_complete: Callable[[bool], None] | None = None, **kwargs: Any) -> bool:
+        try: return self.enqueue_installation_sync(build_installation_sync_event(**kwargs), on_complete=on_complete)  # noqa: E701
+        except Exception as exc: return self._drop("Cloud Gate installation sync event skipped (%s)", type(exc).__name__)  # noqa: E701
+    def _post(self, body: bytes, *, endpoint: str | None = None, path_with_query: str | None = None) -> bool:
         try:
+            target_url = endpoint or self.endpoint
+            target_path = path_with_query or self._path_with_query
             ts = int(self._clock())
-            sig = compute_gate_request_signature(self._secret, ts, "POST", self._path_with_query, body)
-            req = urlrequest.Request(self.endpoint, data=body, method="POST", headers={"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "code-mower-cloud-gate-events", "x-codemower-timestamp": str(ts), "x-codemower-signature-256": sig})
+            sig = compute_gate_request_signature(self._secret, ts, "POST", target_path, body)
+            req = urlrequest.Request(target_url, data=body, method="POST", headers={"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "code-mower-cloud-gate-events", "x-codemower-timestamp": str(ts), "x-codemower-signature-256": sig})
             with self._opener.open(req, timeout=self._timeout) as resp:
                 status = getattr(resp, "status", None) or (resp.getcode() if callable(getattr(resp, "getcode", None)) else None)
                 raw = resp.read(MAX_RESPONSE_BYTES + 1)
@@ -489,11 +653,13 @@ class GateEventEmitter:
             with self._cond:
                 while not self._queue and not self._closed: self._cond.wait()  # noqa: E701
                 if not self._queue and self._closed: return  # noqa: E701
-                body, self._in_flight = self._queue.popleft(), self._in_flight + 1
-            try: ok = self._post(body)  # noqa: E701
+                (target_url, target_path, body, on_complete), self._in_flight = self._queue.popleft(), self._in_flight + 1
+            try: ok = self._post(body, endpoint=target_url, path_with_query=target_path)  # noqa: E701
             except Exception as exc:
                 _LOGGER.warning("Cloud Gate event worker error (%s)", type(exc).__name__)
                 ok = False
+            if on_complete is not None:
+                with suppress(Exception): on_complete(ok)  # noqa: E701
             with self._cond:
                 self._sent, self._failed, self._in_flight = self._sent + int(ok), self._failed + int(not ok), self._in_flight - 1
                 if not self._queue and self._in_flight == 0: self._cond.notify_all()  # noqa: E701
