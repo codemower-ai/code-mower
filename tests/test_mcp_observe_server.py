@@ -35,8 +35,10 @@ class McpObserveServerEndToEndTests(unittest.TestCase):
         tools = responses[1]["result"]["tools"]
         self.assertEqual(len(tools), 13)
         self.assertTrue(set(EXPECTED_OBSERVE_TOOLS).issubset({t["name"] for t in tools}))
+        expected_open_world = {"mower_needs_you", "mower_fleet_prs", "mower_pr_status", "mower_check_overlap", "mower_work_in_progress", "mower_fleet_health"}
         for tool in tools:
-            self.assertEqual(tool["annotations"], mcp_server.READ_ONLY_ANNOTATIONS)
+            expected_ann = {**mcp_server.READ_ONLY_ANNOTATIONS, "openWorldHint": tool["name"] in expected_open_world}
+            self.assertEqual(tool["annotations"], expected_ann)
             self.assertIs(tool["inputSchema"]["additionalProperties"], False)
         self.assertEqual([r["error"]["code"] for r in responses[2:]], [-32601] * 7)
         with self.assertRaises(SystemExit) as exit_ctx:
@@ -98,6 +100,54 @@ class McpObserveServerEndToEndTests(unittest.TestCase):
             self.assertEqual(responses[4], {"jsonrpc": "2.0", "id": "cm-roots-2", "method": "roots/list", "params": {}})
             mixed = responses[5]["result"]["structuredContent"]
             self.assertEqual((mixed["provenance"]["mixed_builders"], mixed["provenance"]["status"], mixed["eligible_reviewers"]), (True, "mixed_builders", []))
+
+            # Failed, malformed, or unanswered roots refresh must clear previous roots instead of retaining stale workspace.
+            refresh_res = _stdio(server, [
+                {"jsonrpc": "2.0", "method": "notifications/roots/list_changed"},
+                _call_msg(5, "mower_context"),
+                {"jsonrpc": "2.0", "id": "cm-roots-3", "error": {"code": -32603, "message": "refresh failed"}},
+                _call_msg(6, "mower_context"),
+                {"jsonrpc": "2.0", "method": "notifications/roots/list_changed", "params": {"roots": [{"uri": c1.as_uri()}]}},
+                _call_msg(7, "mower_context"),
+                {"jsonrpc": "2.0", "method": "notifications/roots/list_changed"},
+                {"jsonrpc": "2.0", "id": "cm-roots-4", "result": {"roots": "not-a-list"}},
+                _call_msg(8, "mower_context"),
+                {"jsonrpc": "2.0", "method": "notifications/roots/list_changed"},
+                {"jsonrpc": "2.0", "method": "notifications/roots/list_changed", "params": {"roots": [{"uri": c1.as_uri()}]}},
+                {"jsonrpc": "2.0", "id": "cm-roots-5", "error": {"code": -32000, "message": "stale error"}},
+                _call_msg(9, "mower_context"),
+            ])
+            self.assertEqual(refresh_res[0], {"jsonrpc": "2.0", "id": "cm-roots-3", "method": "roots/list", "params": {}})
+            self.assertTrue(refresh_res[1]["result"]["isError"] and refresh_res[1]["result"]["structuredContent"]["status"] == "missing_workspace")
+            self.assertTrue(refresh_res[2]["result"]["isError"] and refresh_res[2]["result"]["structuredContent"]["status"] == "missing_workspace")
+            self.assertFalse(refresh_res[3]["result"]["isError"])
+            self.assertEqual(refresh_res[3]["result"]["structuredContent"]["workspace_source"], "mcp_roots")
+            self.assertEqual(refresh_res[4], {"jsonrpc": "2.0", "id": "cm-roots-4", "method": "roots/list", "params": {}})
+            self.assertTrue(refresh_res[5]["result"]["isError"] and refresh_res[5]["result"]["structuredContent"]["status"] == "missing_workspace")
+            self.assertEqual(refresh_res[6], {"jsonrpc": "2.0", "id": "cm-roots-5", "method": "roots/list", "params": {}})
+            # Late error for superseded cm-roots-5 must not wipe newer inline roots from list_changed.
+            self.assertFalse(refresh_res[7]["result"]["isError"])
+            self.assertEqual(refresh_res[7]["result"]["structuredContent"]["repo"], "acme/demo")
+
+            # Direct roots/list response failure clears already-populated roots (without prior list_changed clear).
+            init_fail_server = mcp_server.ReadOnlyMcpServer(workspace_dir=root, fleet_config=cfg)
+            init_fail_res = _stdio(init_fail_server, [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {"roots": {"listChanged": True}}, "roots": [{"uri": c1.as_uri()}]}},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": "cm-roots-1", "error": {"code": -32603, "message": "roots unavailable"}},
+                _call_msg(2, "mower_context"),
+            ])
+            self.assertEqual(init_fail_res[1], {"jsonrpc": "2.0", "id": "cm-roots-1", "method": "roots/list", "params": {}})
+            self.assertTrue(init_fail_res[2]["result"]["isError"] and init_fail_res[2]["result"]["structuredContent"]["status"] == "missing_workspace")
+            # Malformed roots reply missing both result and error also clears populated roots.
+            malformed_server = mcp_server.ReadOnlyMcpServer(workspace_dir=root, fleet_config=cfg)
+            malformed_res = _stdio(malformed_server, [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {"roots": {"listChanged": True}}, "roots": [{"uri": c1.as_uri()}]}},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": "cm-roots-1"},
+                _call_msg(2, "mower_context"),
+            ])
+            self.assertTrue(malformed_res[2]["result"]["isError"] and malformed_res[2]["result"]["structuredContent"]["status"] == "missing_workspace")
 
     def test_overlap_wip_fleet_tools_audit_trust_offline_and_zero_llm_subprocesses(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

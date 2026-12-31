@@ -207,6 +207,98 @@ def _read_regular_file_bytes(path: Path, max_bytes: int) -> tuple[bytes | None, 
     return (None, "too_large") if len(raw) > max_bytes else (raw, None)
 
 
+def _resolve_git_pointer(base_dir: Path, raw_target: str) -> tuple[Path | None, str | None]:
+    """Resolve a git pointer path relative to base_dir without traversing symlinks."""
+    text = raw_target.strip()
+    if not text or any(ch in text for ch in ("\x00", "\n", "\r")):
+        return None, "invalid_path"
+    cand = Path(text)
+    if cand.is_absolute():
+        return (None, "path_traversal_rejected") if ".." in cand.parts else (cand, None)
+    step = base_dir
+    for part in cand.parts:
+        if part in {"", "."}:
+            continue
+        if part == "..":
+            if step == step.parent:
+                return None, "path_traversal_rejected"
+            step = step.parent
+            continue
+        step = step / part
+        try:
+            if str(step) not in _MAC_ROOT_SYMLINKS and step.is_symlink():
+                return None, "symlink_rejected"
+        except OSError:
+            return None, "inaccessible_path"
+    return step, None
+
+
+def _is_reciprocal_worktree_gitdir(worktree_root: Path, resolved_gd: Path) -> bool:
+    """Verify resolved_gd is a genuine linked-worktree gitdir pointing back to worktree_root/.git."""
+    if resolved_gd.parent.name != "worktrees":
+        return False
+    common_expected = resolved_gd.parent.parent
+    if common_expected == resolved_gd.parent:
+        return False
+    if _read_regular_file_bytes(resolved_gd / "HEAD", MAX_GITFILE_BYTES)[0] is None:
+        return False
+    if _read_regular_file_bytes(common_expected / "HEAD", MAX_GITFILE_BYTES)[0] is None:
+        return False
+    if validate_directory_no_symlink(common_expected / "objects")[1] is not None:
+        return False
+    common_raw, _ = _read_regular_file_bytes(resolved_gd / "commondir", MAX_GITFILE_BYTES)
+    if common_raw is None:
+        return False
+    common_target, common_err = _resolve_git_pointer(resolved_gd, common_raw.decode("utf-8", errors="replace"))
+    if common_err is not None or common_target is None:
+        return False
+    resolved_common, rc_err = validate_directory_no_symlink(common_target)
+    if rc_err is not None or resolved_common != common_expected:
+        return False
+    back_raw, _ = _read_regular_file_bytes(resolved_gd / "gitdir", MAX_GITFILE_BYTES)
+    if back_raw is None:
+        return False
+    back_target, back_err = _resolve_git_pointer(resolved_gd, back_raw.decode("utf-8", errors="replace"))
+    if back_err is not None or back_target is None or back_target.name != ".git":
+        return False
+    back_parent, bp_err = validate_directory_no_symlink(back_target.parent)
+    return bp_err is None and back_parent == worktree_root
+
+
+def _validate_gitdir_metadata(cur: Path, resolved_gd: Path, *, boundary: Sequence[Path] | None) -> str | None:
+    """Validate gitdir containment, commondir integrity, and reciprocal worktree linkage."""
+    gd_in_boundary = boundary is None or any(resolved_gd == r or resolved_gd.is_relative_to(r) for r in boundary)
+    commondir_path = resolved_gd / "commondir"
+    try:
+        commondir_st = os.lstat(commondir_path)
+    except FileNotFoundError:
+        commondir_st = None
+    except OSError:
+        return "git_metadata_inaccessible_path"
+    if commondir_st is not None:
+        if stat.S_ISLNK(commondir_st.st_mode):
+            return "git_metadata_symlink_rejected"
+        if not stat.S_ISREG(commondir_st.st_mode):
+            return "git_metadata_invalid"
+        common_raw, common_err = _read_regular_file_bytes(commondir_path, MAX_GITFILE_BYTES)
+        if common_raw is None:
+            return f"git_metadata_{common_err or 'invalid'}"
+        common_target, ptr_err = _resolve_git_pointer(resolved_gd, common_raw.decode("utf-8", errors="replace"))
+        if ptr_err is not None or common_target is None:
+            return f"git_metadata_{ptr_err or 'invalid'}"
+        resolved_common, rc_err = validate_directory_no_symlink(common_target)
+        if rc_err is not None or resolved_common is None:
+            return f"git_metadata_{rc_err or 'invalid'}"
+        if boundary is not None and gd_in_boundary and not any(resolved_common == r or resolved_common.is_relative_to(r) for r in boundary):
+            return "git_metadata_outside_allowed_roots"
+        if not _is_reciprocal_worktree_gitdir(cur, resolved_gd):
+            return "git_metadata_outside_allowed_roots" if not gd_in_boundary else "git_metadata_invalid"
+        return None
+    if not gd_in_boundary:
+        return "git_metadata_outside_allowed_roots"
+    return None
+
+
 def _find_git_root_pure(start: Path, *, boundary: Sequence[Path] | None = None) -> tuple[Path | None, str | None]:
     """Locate enclosing git root and validate `.git` metadata in pure Python before invoking git."""
     cur = start
@@ -222,6 +314,8 @@ def _find_git_root_pure(start: Path, *, boundary: Sequence[Path] | None = None) 
             if stat.S_ISLNK(st.st_mode):
                 return None, "symlink_rejected"
             if stat.S_ISDIR(st.st_mode):
+                if meta_err := _validate_gitdir_metadata(cur, git_entry, boundary=boundary):
+                    return None, meta_err
                 return cur, None
             if stat.S_ISREG(st.st_mode):
                 raw, err = _read_regular_file_bytes(git_entry, MAX_GITFILE_BYTES)
@@ -230,13 +324,14 @@ def _find_git_root_pure(start: Path, *, boundary: Sequence[Path] | None = None) 
                 text = raw.decode("utf-8", errors="replace").strip()
                 if not text.startswith("gitdir:"):
                     return None, "git_metadata_invalid"
-                target_raw = text[len("gitdir:"):].strip()
-                target = Path(target_raw) if Path(target_raw).is_absolute() else (cur / target_raw)
+                target, ptr_err = _resolve_git_pointer(cur, text[len("gitdir:"):])
+                if ptr_err is not None or target is None:
+                    return None, f"git_metadata_{ptr_err or 'invalid'}"
                 resolved_gd, gd_err = validate_directory_no_symlink(target)
                 if gd_err is not None or resolved_gd is None:
                     return None, f"git_metadata_{gd_err or 'invalid'}"
-                if boundary is not None and not any(resolved_gd == r or resolved_gd.is_relative_to(r) for r in boundary):
-                    return None, "git_metadata_outside_allowed_roots"
+                if meta_err := _validate_gitdir_metadata(cur, resolved_gd, boundary=boundary):
+                    return None, meta_err
                 return cur, None
             return None, "git_metadata_invalid"
         if cur == cur.parent or (boundary is not None and any(cur == r for r in boundary)):
