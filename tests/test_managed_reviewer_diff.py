@@ -113,11 +113,18 @@ class DiffCollectorTests(unittest.TestCase):
 
     def test_secret_redaction_pem_indented_truncated_and_no_code_hiding(self) -> None:
         secrets = ("ghp_" + "A" * 36, "github_pat_" + "B" * 30, "sk-ant-" + "C" * 24, "sk-proj-" + "D" * 24, "AKIA" + "9" * 16, "Bearer " + "E" * 24)
-        indented_pem = "+    " + "-" * 5 + "BEGIN RSA PRIVATE KEY" + "-" * 5 + "\n+    MIIEowIBAAKCAQEA012345==\n"
+        indented_pem = (
+            "+    " + "-" * 5 + "BEGIN RSA PRIVATE KEY" + "-" * 5 + "\n"
+            "+    " + "M" * 64 + "\n"
+            "+    YWJjZGVmZ2hp\n"
+            "+    " + "-" * 5 + "END RSA PRIVATE KEY" + "-" * 5 + "\n"
+            "+    " + "-" * 5 + "BEGIN PRIVATE KEY" + "-" * 5 + "\n"
+            "+    MIIEowIBAAKCAQEA012345==\n"
+        )
         patch = "\n".join(f"+v = '{s}'" for s in secrets) + "\n" + indented_pem
         redacted, count = redact_secrets(patch)
-        self.assertGreaterEqual(count, 7)
-        for raw in (*secrets[:5], "E" * 24, "MIIEowIBAAKCAQEA012345=="):
+        self.assertGreaterEqual(count, 8)
+        for raw in (*secrets[:5], "E" * 24, "M" * 64, "YWJjZGVmZ2hp", "MIIEowIBAAKCAQEA012345=="):
             self.assertNotIn(raw, redacted)
 
         spoofed = "+" + "-" * 5 + "BEGIN PRIVATE KEY" + "-" * 5 + "\n+someLongIdentifierName\n+backdoor_exec(user_input)\n+" + "-" * 5 + "END PRIVATE KEY" + "-" * 5
