@@ -21,6 +21,9 @@ from .provider_runners.github_pr import _gh_request
 from .session import detect_host_from_env
 
 
+DEFAULT_EXTERNAL_CONTEXT_DIR = Path(".code-mower/context/external")
+
+
 def _github():
     token = resolve_github_token_from_env_or_gh()
     if not token:
@@ -144,3 +147,54 @@ def main(argv=None):
     except Exception:
         print("context delivery unavailable; verify the selected connection, current input and control authority", file=sys.stderr)
         return 1
+
+
+def context_main(argv: list[str] | None = None) -> int:
+    effective_argv = list(sys.argv[1:] if argv is None else argv)
+    if effective_argv[:1] == ["doctor"]:
+        from .context_readiness import main as readiness_main
+        return readiness_main(effective_argv[1:])
+    if effective_argv[:1] in (["attach"], ["deliver"], ["feedback"]):
+        return main(effective_argv)
+    if effective_argv[:1] == ["fetch"]:
+        from .context_packets import main as packets_main
+        return packets_main(effective_argv[1:])
+    if effective_argv[:1] in (["connect"], ["verify"], ["status"], ["disconnect"], ["identity"]):
+        from .context_connections import main as connection_main
+        return connection_main(effective_argv)
+    parser = argparse.ArgumentParser(prog="code-mower context")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    for name in (
+        "connect", "verify", "status", "disconnect", "identity",
+        "doctor", "fetch", "attach", "deliver", "feedback",
+    ):
+        subparsers.add_parser(
+            name, add_help=False, help="Manage an optional private context connection"
+        )
+    add_parser = subparsers.add_parser("add")
+    add_parser.add_argument("--external", type=Path, action="append", default=[])
+    add_parser.add_argument("--output-dir", type=Path, default=DEFAULT_EXTERNAL_CONTEXT_DIR)
+    add_parser.add_argument("--include-preview", action="store_true")
+    add_parser.add_argument("--max-preview-chars", type=int, default=8000)
+    add_parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(effective_argv)
+
+    if args.command == "add":
+        from . import work_orders
+
+        try:
+            report = work_orders.add_external_context(
+                args.external,
+                output_dir=args.output_dir,
+                include_preview=args.include_preview,
+                max_preview_chars=args.max_preview_chars,
+            )
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        return work_orders._print_payload(
+            report,
+            as_json=args.json,
+            text=work_orders._render_external_context_text(report),
+        )
+    raise AssertionError(f"unhandled context command: {args.command}")
