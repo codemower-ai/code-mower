@@ -11,7 +11,6 @@ from unittest import TestCase, mock
 from code_mower.cloud_client.errors import CloudBundleError
 from code_mower.cloud_client.events import validate_cloud_event
 from code_mower.cloud_client.endpoints import probe_cloud_service
-from code_mower.board_local_observation import WorkBinding
 from code_mower.control_surface_summary import (
     CAPABILITY_SCHEMA,
     CAPABILITY_VERSION,
@@ -26,7 +25,6 @@ from code_mower.control_surface_summary import (
     gated_control_surface_summary,
     gated_control_surface_transition,
     opaque_session,
-    slack_board_run,
     validate_control_surface_summary,
 )
 from code_mower.remote_session import FakeProvider, RemoteSessions, _key
@@ -382,32 +380,3 @@ class ControlSurfaceSummaryTests(TestCase):
         ):
             check = probe_cloud_service("https://codemower.com/api/ingest", timeout=1)
         assert EVENT_TYPE not in check["detail"]
-
-
-    def test_slack_lifecycle_uses_existing_local_board_adapter(self) -> None:
-        binding = WorkBinding(
-            session_id="a" * 32,
-            work_id="work1",
-            repository="example/project",
-            worktree_id="sha256:" + "b" * 64,
-        )
-        lifecycle = {
-            "schema": "code_mower.remote_session.v1",
-            "state": "waiting_for_user",
-            "reason": "user_input_required",
-            "next_action": "none",
-            "counts": {"dispatch": 1, "message": 0, "cancel": 0, "collect": 0},
-        }
-
-        run = slack_board_run(
-            logical_session="private-slack-session-reference",
-            binding=binding,
-            provider="codex",
-            observed_at=datetime(2026, 9, 21, 7, 0, tzinfo=UTC),
-            lifecycle=lifecycle,
-        )
-
-        assert run.binding == binding
-        assert run.phase == "waiting_for_user"
-        assert run.source_kind == "remote_session"
-        assert run.lifecycle == lifecycle

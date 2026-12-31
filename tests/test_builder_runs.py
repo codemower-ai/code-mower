@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import ast
 import json
 import tempfile
+import unittest
 from contextlib import chdir, redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -665,3 +667,62 @@ def test_builder_auto_record_unrecognized_metadata_has_no_attribution():
         code, output = _auto_record_case(Path(tmp), author='human', trusted=False)
         assert code == 1
         assert not output.exists()
+
+
+class BuilderRunsDecouplingTests(unittest.TestCase):
+    def test_parse_github_issue_and_pr_refs_are_self_contained(self) -> None:
+        self.assertEqual(
+            builder_runs.parse_github_issue_ref("owner/repo#12"), ("owner/repo", "12")
+        )
+        self.assertEqual(
+            builder_runs.parse_github_issue_ref(
+                "https://github.example.com/owner/repo/issues/34?foo=1"
+            ),
+            ("github.example.com/owner/repo", "34"),
+        )
+        self.assertEqual(
+            builder_runs.parse_github_issue_ref("#56", repo="owner/repo"),
+            ("owner/repo", "56"),
+        )
+        self.assertEqual(
+            builder_runs.parse_github_issue_ref("57", repo="owner/repo"),
+            ("owner/repo", "57"),
+        )
+        self.assertEqual(
+            builder_runs.parse_github_pr_ref("owner/repo#78"), ("owner/repo", "78")
+        )
+        self.assertEqual(
+            builder_runs.parse_github_pr_ref("https://github.com/owner/repo/pull/90/files"),
+            ("owner/repo", "90"),
+        )
+        self.assertEqual(
+            builder_runs.parse_github_pr_ref(
+                "https://github.example.com/owner/repo/pull/92#discussion"
+            ),
+            ("github.example.com/owner/repo", "92"),
+        )
+        self.assertEqual(
+            builder_runs.parse_github_pr_ref("#91", repo="owner/repo"),
+            ("owner/repo", "91"),
+        )
+        self.assertEqual(
+            builder_runs.parse_github_pr_ref("91", repo="owner/repo"),
+            ("owner/repo", "91"),
+        )
+        for bad_issue in ("", "12", "#12", "not-a-ref"):
+            with self.assertRaises(ValueError):
+                builder_runs.parse_github_issue_ref(bad_issue)
+        for bad_pr in ("", "12", "#12", "not-a-ref"):
+            with self.assertRaises(ValueError):
+                builder_runs.parse_github_pr_ref(bad_pr)
+
+    def test_builder_runs_does_not_import_work_orders(self) -> None:
+        path = Path(__file__).resolve().parents[1] / "src" / "code_mower" / "builder_runs.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotIn("work_orders", alias.name.split("."))
+            elif isinstance(node, ast.ImportFrom):
+                self.assertNotIn("work_orders", (node.module or "").split("."))
+                self.assertNotIn("work_orders", {alias.name for alias in node.names})

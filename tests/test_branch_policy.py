@@ -23,9 +23,8 @@ sys.path.insert(0, str(ROOT / "tests"))
 from code_mower import branch_policy  # noqa: E402
 from code_mower import config as code_mower_config  # noqa: E402
 from code_mower.audit_labeler_lib import builder_identity_matches  # noqa: E402
-from code_mower.devin_work_orders import DevinWorkOrders, WorkOrder  # noqa: E402
+from code_mower.devin_work_orders import DevinWorkOrders, WORK_ORDER_SCHEMA, WorkOrder  # noqa: E402
 from code_mower.remote_session import RemoteError  # noqa: E402
-from code_mower.work_orders import WORK_ORDER_SCHEMA  # noqa: E402
 
 CONFIG_PATH = ROOT / "src/code_mower/templates/code-mower.example.yml"
 JIRA_TEMPLATE = "fix/{issue_key}-{slug}"

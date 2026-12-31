@@ -18,10 +18,10 @@ import subprocess
 import time
 
 from .context_store import strict_json
-from .supervisor_contract_v2 import SCHEMA as SUPERVISOR_SCHEMA
 
 SCHEMA = "code_mower.slack_readiness.v1"
 PROBE_SCHEMA = "code_mower.slack_probe.v1"
+SUPERVISOR_SCHEMA = "code_mower.supervisor.v2"
 MAX_BYTES = 16384
 PROBE_TIMEOUT = 5
 MAX_AGE = 120

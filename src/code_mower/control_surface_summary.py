@@ -564,25 +564,3 @@ def gated_control_surface_transition(
     except ValueError:
         return current
     return None if _transition_identity(previous) == _transition_identity(current) else current
-
-
-def slack_board_run(
-    *,
-    logical_session: str,
-    binding: Any,
-    provider: str,
-    observed_at: dt.datetime,
-    lifecycle: Mapping[str, Any],
-) -> Any:
-    """Adapt a Slack-requested lifecycle into the existing local Board seam."""
-
-    from .board_local_observation import run_from_remote_lifecycle
-
-    return run_from_remote_lifecycle(
-        id="slack-" + opaque_session(logical_session)[:20],
-        binding=binding,
-        provider=provider,
-        role="builder",
-        observed_at=observed_at,
-        lifecycle=lifecycle,
-    )

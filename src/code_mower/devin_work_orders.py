@@ -34,8 +34,8 @@ from .remote_session import (
 )
 from .role_eligibility import require_builder
 from .yaml_subset import ConfigError
-from .work_orders import WORK_ORDER_SCHEMA
 
+WORK_ORDER_SCHEMA = "code_mower.workOrder.v1"
 COMPLETION_SCHEMA = "code_mower.builderCompletion.v1"
 EVIDENCE_SCHEMA = "code_mower.builderEvidence.v1"
 COMPLETION_JSON_SCHEMA = {

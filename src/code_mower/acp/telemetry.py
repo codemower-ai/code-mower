@@ -35,8 +35,6 @@ import re
 import uuid
 from typing import Any
 
-from ..board_observation import REASONS as BOARD_OBSERVATION_REASONS
-from ..board_store import BOARD_EVENT_SCHEMA
 from ..cloud_client.bundle import validate_metadata_payload
 from ..cloud_client.events import EVENT_SCHEMA as CLOUD_EVENT_SCHEMA
 from ..cloud_client.events import validate_cloud_event
@@ -48,6 +46,31 @@ from .validation import (
     AcpValidatedBuilderResult,
     AcpValidatedReviewResult,
     extract_acp_provenance,
+)
+
+BOARD_EVENT_SCHEMA = "code_mower.boardEvent.v1"
+BOARD_OBSERVATION_REASONS = frozenset(
+    {
+        "approval_required",
+        "user_input_required",
+        "source_unavailable",
+        "identity_unlinked",
+        "stale_observation",
+        "provider_failed",
+        "provider_suspended",
+        "cancelled",
+        "changes_requested",
+        "update_required",
+        "ci_failed",
+        "gate_failed",
+        "review_stale",
+        "review_requested",
+        "review_in_progress",
+        "ci_pending",
+        "gate_pending",
+        "human_review_required",
+        "ready_to_merge",
+    }
 )
 
 ALLOWED_TOOL_CATEGORIES = frozenset(

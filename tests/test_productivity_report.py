@@ -673,3 +673,57 @@ class ProductivityReportTests(TestCase):
         serialized = json.dumps(report)
         self.assertIn("private-productivity.json", serialized)
         self.assertNotIn(str(Path(tmp)), serialized)
+
+    def test_inlined_board_event_reader_handles_malformed_limit_and_read_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store_path = root / "events.jsonl"
+            valid_event = board_store.snapshot_event(_status(verdict_label="codex-audit-done"), now=NOW)
+            store_path.write_text(
+                "\n".join(
+                    [
+                        "",
+                        "not-json",
+                        json.dumps(["not", "a", "dict"]),
+                        json.dumps(valid_event),
+                        json.dumps(valid_event),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            report = productivity_report.build_report(
+                repo="owner/repo",
+                repo_path=root,
+                store_path=store_path,
+                event_limit=1,
+                now=NOW,
+            )
+            self.assertTrue(report["source"]["board_events"]["available"])
+            self.assertEqual(report["source"]["board_events"]["event_count"], 2)
+            self.assertEqual(report["source"]["board_events"]["used_events"], 1)
+            self.assertIn("local board history truncated by event limit", report["warnings"])
+
+            zero_report = productivity_report.build_report(
+                repo="owner/repo",
+                repo_path=root,
+                store_path=store_path,
+                event_limit=0,
+                now=NOW,
+            )
+            self.assertEqual(zero_report["source"]["board_events"]["used_events"], 0)
+            self.assertEqual(zero_report["source"]["board_events"]["event_count"], 2)
+
+            bad_utf8 = root / "bad.jsonl"
+            bad_utf8.write_bytes(b"\xff\xfe\x00")
+            unreadable = productivity_report.build_report(
+                repo="owner/repo",
+                repo_path=root,
+                store_path=bad_utf8,
+                now=NOW,
+            )
+            self.assertFalse(unreadable["source"]["board_events"]["available"])
+            self.assertEqual(
+                unreadable["source"]["board_events"]["message"],
+                "could not read local board event store",
+            )
