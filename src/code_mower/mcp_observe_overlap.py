@@ -27,6 +27,7 @@ from .mcp_observe_workspace import (
 DEFAULT_GH_TIMEOUT = 10.0
 MAX_OPEN_PRS = 50
 VALID_OVERLAP_MODES = frozenset({"planned", "working_tree", "branch", "auto"})
+_VALID_PR_FILE_STATUSES = frozenset({"added", "removed", "modified", "renamed", "copied", "changed", "unchanged"})
 _RESERVED_AT_RE = re.compile(r"^CODE_MOWER_RESERVED_AT\s*:\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
 _REFLOG_UNIX_RE = re.compile(r"@\{(\d+)\}\Z")
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}\Z")
@@ -252,36 +253,36 @@ def _pr_changed_paths(pr: Mapping[str, Any]) -> tuple[list[str], bool]:
         return [], False
     paths, primary_paths, complete = set(), set(), True
     for entry in raw_files:
-        if isinstance(entry, Mapping):
-            entry_primaries, prev_found = set(), False
-            for key in ("filename", "path"):
-                if entry.get(key) is not None:
-                    norm = _normalize_rel_path(entry[key])
-                    if norm is None:
-                        complete = False
-                    else:
-                        entry_primaries.add(norm)
-            if len(entry_primaries) != 1 or any(p in primary_paths for p in entry_primaries):
-                complete = False
-            primary_paths.update(entry_primaries)
-            paths.update(entry_primaries)
-            for key in ("previous_filename", "previousPath"):
-                if entry.get(key) is not None:
-                    norm = _normalize_rel_path(entry[key])
-                    if norm is None:
-                        complete = False
-                    else:
-                        paths.add(norm)
-                        prev_found = True
-            if isinstance(entry.get("status"), str) and entry["status"].strip().lower() == "renamed" and not prev_found:
-                complete = False
-        elif isinstance(entry, str) and (norm := _normalize_rel_path(entry)) is not None:
-            if norm in primary_paths:
-                complete = False
-            primary_paths.add(norm)
-            paths.add(norm)
-        else:
+        if not isinstance(entry, Mapping):
             complete = False
+            continue
+        entry_primaries, entry_prevs = set(), set()
+        for key in ("filename", "path"):
+            if key in entry:
+                norm = _normalize_rel_path(entry[key])
+                if norm is None:
+                    complete = False
+                else:
+                    entry_primaries.add(norm)
+        if len(entry_primaries) != 1 or any(p in primary_paths for p in entry_primaries):
+            complete = False
+        primary_paths.update(entry_primaries)
+        paths.update(entry_primaries)
+        for key in ("previous_filename", "previousPath"):
+            if entry.get(key) is not None:
+                norm = _normalize_rel_path(entry[key])
+                if norm is None:
+                    complete = False
+                else:
+                    entry_prevs.add(norm)
+        if len(entry_prevs) > 1:
+            complete = False
+        paths.update(entry_prevs)
+        status_val = entry.get("status")
+        if status_val is not None:
+            norm_status = status_val.strip().lower() if isinstance(status_val, str) else ""
+            if norm_status not in _VALID_PR_FILE_STATUSES or (norm_status in {"renamed", "copied"} and not entry_prevs):
+                complete = False
     changed_total = pr.get("changedFiles")
     if type(changed_total) is not int or changed_total < 0 or len(raw_files) != changed_total or len(primary_paths) != changed_total:
         complete = False
@@ -471,7 +472,10 @@ def check_overlap(*, repo: str | None = None, workspace_root: str | Path | None 
             eff_self_branch = self_target_full[len("refs/remotes/origin/"):]
         else:
             eff_self_branch = None
-        same_branch_as_wt = self_branch is not None and self_target_full == f"refs/heads/{self_branch}"
+        same_branch_as_wt = self_branch is not None and (
+            self_target_full == f"refs/heads/{self_branch}"
+            or (self_target_full == f"refs/remotes/origin/{self_branch}" and self_head_sha is not None and self_target_sha == self_head_sha)
+        )
     skip_self_wt = same_branch_as_wt
     warnings = list(registry.warnings) + ([registry.error] if registry.error else [])
     scan_had_errors = registry.error is not None or bool(registry.warnings)

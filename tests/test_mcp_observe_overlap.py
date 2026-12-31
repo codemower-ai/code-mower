@@ -5,10 +5,12 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -235,19 +237,38 @@ class McpObserveOverlapTests(unittest.TestCase):
                 [sys.executable, "-c", "import sys\nwhile True:\n    sys.stdout.buffer.write(b'x' * 4096)\n    sys.stdout.buffer.flush()"],
                 timeout=5.0, env={}, max_bytes=1024,
             )
-        with self.assertRaisesRegex(TimeoutError, "timed out"):
-            ov._run_bounded_gh_json(
-                [sys.executable, "-c", "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'])"],
-                timeout=0.25, env={}, max_bytes=1024,
-            )
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "descendant.pid"
+            t0 = time.monotonic()
+            with self.assertRaisesRegex(TimeoutError, "timed out"):
+                ov._run_bounded_gh_json(
+                    [sys.executable, "-c", f"import pathlib, subprocess, sys, time; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8'); time.sleep(30)"],
+                    timeout=1.0, env={}, max_bytes=1024,
+                )
+            self.assertLess(time.monotonic() - t0, 5.0)
+            if os.name == "posix":
+                desc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                deadline = time.monotonic() + 2.0
+                alive = True
+                while time.monotonic() < deadline:
+                    try:
+                        os.kill(desc_pid, 0)
+                    except ProcessLookupError:
+                        alive = False
+                        break
+                    time.sleep(0.05)
+                self.assertFalse(alive)
         with self.assertRaisesRegex(RuntimeError, "invalid JSON"):
             ov._run_bounded_gh_json([sys.executable, "-c", ""], timeout=5.0, env={}, max_bytes=1024)
 
-        # 2. Malformed, renamed-without-previous, duplicate, or inconsistent PR file responses never report complete=True.
+        # 2. Malformed, string-only, renamed-without-previous, duplicate, or inconsistent PR file responses never report complete=True.
         self.assertEqual(ov._pr_changed_paths({"changedFiles": 1, "files": [{}]}), ([], False))
+        self.assertEqual(ov._pr_changed_paths({"changedFiles": 1, "files": ["src/a.py"]}), ([], False))
         self.assertEqual(ov._pr_changed_paths({"changedFiles": 1, "files": [{"filename": "../escape"}]}), ([], False))
         self.assertEqual(ov._pr_changed_paths({"changedFiles": 1, "files": [{"filename": "src/a.py", "previous_filename": "../bad"}]}), (["src/a.py"], False))
         self.assertEqual(ov._pr_changed_paths({"changedFiles": 1, "files": [{"filename": "src/a.py", "status": "renamed"}]}), (["src/a.py"], False))
+        self.assertEqual(ov._pr_changed_paths({"changedFiles": 1, "files": [{"filename": "src/a.py", "status": "bogus"}]}), (["src/a.py"], False))
+        self.assertEqual(ov._pr_changed_paths({"changedFiles": 2, "files": [{"filename": "src/a.py"}, "bad"]}), (["src/a.py"], False))
         self.assertEqual(ov._pr_changed_paths({"changedFiles": 2, "files": [{"filename": "src/a.py"}, {"filename": "src/a.py"}]}), (["src/a.py"], False))
         self.assertEqual(ov._pr_changed_paths({"changedFiles": 1, "files": [{"filename": "src/a.py", "path": "src/b.py"}]}), (["src/a.py", "src/b.py"], False))
         self.assertEqual(ov._pr_changed_paths({"changedFiles": 1, "files": [123]}), ([], False))
@@ -322,9 +343,13 @@ class McpObserveOverlapTests(unittest.TestCase):
             bad_self_pr = lambda _r: [{"number": 93, "title": "Self PR", "headRefName": "antigravity/shared-name", "headRefOid": local_sha, "isCrossRepository": False, "changedFiles": 1}]  # noqa: E731
             res_bad_self = ov.check_overlap(workspace_root=c1, mode="branch", fleet_config=cfg, open_prs_fetcher=bad_self_pr, env={})
             self.assertEqual((res_bad_self["status"], res_bad_self["coverage"]["open_prs_checked"], res_bad_self["coverage"]["complete"]), ("incomplete_coverage", False, False))
-            # Same-SHA remote override does not collide with its own clean checkout, and explicit HEAD override resolves.
+            # Same-SHA remote override does not collide with its own clean checkout, preserves dirty target paths in auto mode, and explicit HEAD override resolves.
             res_rem_ov = ov.check_overlap(workspace_root=c1, mode="branch", branch="origin/antigravity/shared-name", fleet_config=cfg, open_prs_fetcher=same_pr, env={})
             self.assertEqual((res_rem_ov["status"], res_rem_ov["overlaps"], res_rem_ov["coverage"]["complete"]), ("clear", [], True))
+            (c1 / "src/dirty_on_remote_ov.py").write_text("d = 1\n", encoding="utf-8")
+            res_rem_dirty = ov.check_overlap(workspace_root=c1, mode="auto", branch="origin/antigravity/shared-name", fleet_config=cfg, open_prs_fetcher=same_pr, env={})
+            self.assertEqual(set(res_rem_dirty["target_paths"]), {"src/shared.py", "src/dirty_on_remote_ov.py"})
+            (c1 / "src/dirty_on_remote_ov.py").unlink()
             res_head_ov = ov.check_overlap(workspace_root=c1, mode="branch", branch="HEAD", fleet_config=cfg, open_prs_fetcher=same_pr, env={})
             self.assertEqual((res_head_ov["status"], res_head_ov["overlaps"], res_head_ov["coverage"]["complete"]), ("clear", [], True))
             # Unpushed local commit on top of pushed commit does not collide with own behind remote branch or PR.
