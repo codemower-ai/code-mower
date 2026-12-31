@@ -124,7 +124,7 @@ class McpObserveServerEndToEndTests(unittest.TestCase):
             spawned, real_popen, real_run = [], subprocess.Popen, subprocess.run
             with patch.object(subprocess, "Popen", side_effect=lambda argv, *a, **kw: (spawned.append(Path(str(argv[0])).name), real_popen(argv, *a, **kw))[1]), patch.object(subprocess, "run", side_effect=lambda argv, *a, **kw: (spawned.append(Path(str(argv[0])).name), real_run(argv, *a, **kw))[1]):
                 responses = _stdio(server, [
-                    _call_msg(1, "mower_check_overlap", {"mode": "branch", "branch": "antigravity/work1"}),
+                    _call_msg(1, "mower_check_overlap", {"mode": "auto", "branch": "refs/heads/antigravity/work1"}),
                     _call_msg(2, "mower_check_overlap", {"mode": "planned", "paths": ["src/wt_hit.py", evil_path]}),
                     _call_msg(3, "mower_work_in_progress"),
                     _call_msg(4, "mower_pr_status", {"pr": 12}),
@@ -142,9 +142,9 @@ class McpObserveServerEndToEndTests(unittest.TestCase):
                 self.assertTrue(res["content"][0]["text"].startswith("### "))
                 self.assertNotIn(str(root), json.dumps(res))
 
-            # Branch override still detects active worktree (`c1:wt-0`) collision; attacker filename is escaped in Markdown.
+            # Branch override in auto mode omits self_root dirty files from target_paths yet still scans active worktree (`c1:wt-0`).
             ov_br = responses[0]["result"]["structuredContent"]
-            self.assertEqual((ov_br["status"], ov_br["coverage"]["complete"]), ("overlap_detected", True))
+            self.assertEqual((ov_br["status"], ov_br["coverage"]["complete"], ov_br["target_paths"]), ("overlap_detected", True, ["src/shared.py"]))
             self.assertIn("c1:wt-0", {o["source_id"] for o in ov_br["overlaps"]})
             self.assertNotIn("](https://evil.example)", responses[1]["result"]["content"][0]["text"])
             wip = responses[2]["result"]["structuredContent"]

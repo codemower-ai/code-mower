@@ -269,8 +269,10 @@ def check_overlap(*, repo: str | None = None, workspace_root: str | Path | None 
     self_root = Path(ws["workspace_root"]).resolve() if ws.get("ok") and ws.get("workspace_root") else None
     br_proc = run_readonly_git(self_root, ["symbolic-ref", "--quiet", "--short", "HEAD"], timeout=git_timeout, env=eff_env) if self_root is not None else None
     self_branch = (br_proc.stdout or "").strip() or None if (br_proc is not None and br_proc.returncode == 0) else None
-    eff_self_branch = branch_ref or self_branch
-    skip_self_wt = branch_ref is None or branch_ref == self_branch
+    branch_short = branch_ref.removeprefix("refs/heads/").removeprefix("refs/remotes/origin/").removeprefix("origin/") if branch_ref is not None else None
+    eff_self_branch = branch_short or self_branch
+    same_branch_as_wt = (branch_ref is None) or (self_branch is not None and branch_short == self_branch)
+    skip_self_wt = same_branch_as_wt
     warnings = list(registry.warnings) + ([registry.error] if registry.error else [])
     scan_had_errors = registry.error is not None or bool(registry.warnings)
 
@@ -292,7 +294,9 @@ def check_overlap(*, repo: str | None = None, workspace_root: str | Path | None 
         if mode == "planned":
             warnings.append("planned_mode_without_paths")
             scan_had_errors = True
-        if mode in {"working_tree", "auto"}:
+        if mode == "working_tree" and not same_branch_as_wt:
+            raise ValueError("branch override cannot target working_tree mode for a different checked-out branch")
+        if mode in {"working_tree", "auto"} and same_branch_as_wt:
             wt_changes, err = _collect_working_tree_changes(self_root, timeout=git_timeout, env=eff_env)
             if err:
                 warnings.append(f"self_{err}")
@@ -353,6 +357,7 @@ def check_overlap(*, repo: str | None = None, workspace_root: str | Path | None 
                     combined.setdefault(p, set()).update(tags)
             _record("worktree", f"{clone_label}:wt-{wt_idx}", wt_branch, combined)
 
+        clone_contains_self = self_root is not None and (clone_path == self_root or any(w["resolved_path"] == self_root for w in worktrees))
         for ns, kind in (("refs/heads", "local_branch"), ("refs/remotes/origin", "remote_branch")):
             refs, refs_ok = _list_refs(clone_path, ns, timeout=git_timeout, env=eff_env)
             if not refs_ok:
@@ -365,7 +370,7 @@ def check_overlap(*, repo: str | None = None, workspace_root: str | Path | None 
                 if full_ref in {"refs/remotes/origin/HEAD", base_full} or full_ref in checked_out_full:
                     continue
                 branch_label = short_name.removeprefix("origin/") if kind == "remote_branch" else short_name
-                if self_root is not None and eff_self_branch and branch_label == eff_self_branch and (kind == "remote_branch" or clone_path == self_root):
+                if self_root is not None and eff_self_branch and branch_label == eff_self_branch and (kind == "remote_branch" or clone_contains_self):
                     continue
                 br_changes, diff_err = _collect_branch_diff_changes(clone_path, clone_base, full_ref, timeout=git_timeout, env=eff_env)
                 if diff_err:

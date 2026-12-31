@@ -24,7 +24,6 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable, TextIO
 
 from . import __version__, audit_publication, config as code_mower_config, context_contract, policy_profiles, vendor_families
-from .mcp_observe_registry import OBSERVE_TOOLS, build_observe_tool_specs
 from .provider_runners.verdict_artifacts import (
     AUDIT_BLOCKED_VERDICT_VALUES,
     AUDIT_PASS_VERDICT_VALUES,
@@ -145,7 +144,7 @@ POLICY_SUMMARY_TOOL = _ro_tool("policy_summary", "Read-only summary of effective
     "config_path": {"type": "string", "description": "Relative path to .code-mower/policy.yml or code-mower.yml within cwd."},
 })
 LEGACY_READ_ONLY_TOOLS = (AUDIT_VERDICT_GET_TOOL, GATE_TOOL, CALIBRATION_REPORT_TOOL, DOCTOR_TOOL, POLICY_SUMMARY_TOOL)
-READ_ONLY_TOOLS = (*LEGACY_READ_ONLY_TOOLS, *OBSERVE_TOOLS)
+READ_ONLY_TOOLS = LEGACY_READ_ONLY_TOOLS
 MAX_MCP_ROOTS = 32
 
 
@@ -948,6 +947,7 @@ class ReadOnlyMcpServer:
         self._client_supports_roots, self._roots_req_seq, self._pending_roots_req_id = False, 0, None
         self._pr_fetcher, self._pr_list_fetcher, self._open_prs_fetcher = pr_fetcher, pr_list_fetcher, open_prs_fetcher
         self._health_runner, self._evaluations_source = health_runner, evaluations_source
+        from .mcp_observe_registry import build_observe_tool_specs
         self._tools: dict[str, _ToolSpec] = {
             "audit_verdict_get": _ToolSpec(AUDIT_VERDICT_GET_TOOL, frozenset({"repo", "pr", "head_sha", "lane"}), frozenset(), lambda s, a: audit_verdict_get(repo=a["repo"], pr=a["pr"], head_sha=a["head_sha"], lane=a["lane"], cache_root=s.cache_root)),
             "gate": _ToolSpec(GATE_TOOL, frozenset({"repo", "pr", "head_sha"}), frozenset({"config_path", "builder"}), lambda s, a: gate_status(repo=a["repo"], pr=a["pr"], head_sha=a["head_sha"], config_path=a.get("config_path"), builder=a.get("builder"), cache_root=s.cache_root, workspace_dir=s.workspace_dir)),
@@ -1129,7 +1129,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    serve_help = "Run the read-only MCP server over stdio (" + ", ".join(tool["name"] for tool in READ_ONLY_TOOLS) + ")."
+    from .mcp_observe_registry import OBSERVE_TOOLS
+    serve_help = "Run the read-only MCP server over stdio (" + ", ".join(tool["name"] for tool in (*READ_ONLY_TOOLS, *OBSERVE_TOOLS)) + ")."
     serve_cmd = subparsers.add_parser(
         "serve",
         help=serve_help, description=serve_help,
