@@ -419,6 +419,9 @@ def resolve_workspace(*, repo: str | None = None, workspace_root: str | Path | N
             return None, git_err or "not_a_git_repository"
         if allow_boundary is not None and not any(git_top == r or git_top.is_relative_to(r) for r in allow_boundary):
             return None, "workspace_not_allowed"
+        wt_check = run_readonly_git(git_top, ["rev-parse", "--is-inside-work-tree"], timeout=timeout, env=eff_env)
+        if wt_check is None or wt_check.returncode != 0 or (wt_check.stdout or "").strip() != "true":
+            return None, "not_a_git_repository"
         detected = detect_repo_slug_readonly(git_top, timeout=timeout, env=eff_env)
         if norm_repo and (detected is None or detected.lower() != norm_repo.lower()):
             return None, ("repo_slug_unknown" if detected is None else "repo_slug_mismatch")
@@ -441,10 +444,10 @@ def resolve_workspace(*, repo: str | None = None, workspace_root: str | Path | N
         if len(matches) > 1:
             return _ws_error("ambiguous_workspace", "ambiguous_repo_clones", "Multiple registered clones match repo; pass workspace_root explicitly.", source="tool_arg", repo=norm_repo)
 
-    # 2. Negotiated MCP client `roots` (contained within explicit allowlist if configured)
+    # 2. Negotiated MCP client `roots` (strictly contained within server-trusted roots)
     for root_item in (mcp_roots or ()):
         if extracted := _extract_mcp_root_path(root_item):
-            res, _ = _try_dir(extracted, source="mcp_roots", allow_boundary=explicit_allowlist)
+            res, _ = _try_dir(extracted, source="mcp_roots", allow_boundary=server_roots, require_lexical=True)
             if res is not None:
                 return res
 

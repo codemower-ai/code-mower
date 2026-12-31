@@ -70,10 +70,13 @@ class McpObserveWorkspaceTests(unittest.TestCase):
             self.assertEqual((res1["ok"], res1["source"], res1["workspace_root"], res1["repo"]), (True, "tool_arg", str(r1), "acme/one"))
             self.assertTrue(res1["branch"]["untrusted"])
 
-            # Non-git CWD and client mcp_roots must NOT expand authorization for explicit workspace_root.
+            # Non-git CWD and unauthorized client mcp_roots must NOT expand filesystem access.
             self.assertEqual(ws.resolve_workspace(workspace_root=outside, mcp_roots=[str(root)], env={}, cwd=root)["error"], "workspace_not_allowed")
-            # Missing path outside allowlist returns workspace_not_allowed (no existence leak).
+            self.assertEqual(ws.resolve_workspace(mcp_roots=[str(outside)], env={}, cwd=r4)["workspace_root"], str(r4))
+            # Missing path outside allowlist returns workspace_not_allowed; empty .git dir fails validity check.
             self.assertEqual(ws.resolve_workspace(workspace_root=root / "nonexistent-outside", allowed_roots=[r1], env={})["error"], "workspace_not_allowed")
+            (fake_git := root / "fake-git" / ".git").mkdir(parents=True)
+            self.assertEqual(ws.resolve_workspace(workspace_root=fake_git.parent, allowed_roots=[fake_git.parent], env={})["error"], "not_a_git_repository")
 
             # External .git gitdir pointing outside allowed_roots fails closed before running git.
             escaped = root / "escaped"
@@ -87,8 +90,8 @@ class McpObserveWorkspaceTests(unittest.TestCase):
             self.assertEqual(ws.resolve_workspace(repo="acme/one", fleet_registry=ws.load_fleet_clone_registry(fleet_config=cfg), env={})["error"], "ambiguous_repo_clones")
             self.assertEqual(ws.resolve_workspace(workspace_root=r1, allowed_roots=[r1], env={"GIT_DIR": str(outside / ".git")})["repo"], "acme/one")
 
-            # 2-5. MCP SDK root object (skipping malformed URI) > env > CWD (including subdir!) > missing_workspace.
-            res2 = ws.resolve_workspace(mcp_roots=["file://[::1", SimpleNamespace(uri=f"file://{r2}")], env={"CODE_MOWER_WORKSPACE_ROOT": str(r3)}, cwd=r4)
+            # 2-5. Authorized MCP SDK root object (skipping malformed URI) > env > CWD (including subdir!) > missing_workspace.
+            res2 = ws.resolve_workspace(allowed_roots=[r2, r3, r4], mcp_roots=["file://[::1", SimpleNamespace(uri=f"file://{r2}")], env={"CODE_MOWER_WORKSPACE_ROOT": str(r3)}, cwd=r4)
             self.assertEqual((res2["ok"], res2["source"], res2["workspace_root"]), (True, "mcp_roots", str(r2)))
             res3 = ws.resolve_workspace(env={"CODE_MOWER_WORKSPACE_ROOT": str(r3)}, cwd=r4)
             self.assertEqual((res3["ok"], res3["source"], res3["workspace_root"]), (True, "env", str(r3)))
