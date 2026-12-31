@@ -74,13 +74,20 @@ class McpObserveProvenanceTests(unittest.TestCase):
             self.assertEqual((mixed["ok"], mixed["mixed_builders"], mixed["status"], mixed["eligible_reviewers"]), (True, True, "mixed_builders", ["claude"]))
             self.assertEqual(set(mixed["excluded_lanes"]), {"codex", "antigravity"})
 
-            # Merge commits are inspected for builder provenance too (including unattributed merges).
+            # Merge commits are inspected for builder provenance on a clean single-vendor branch.
+            _git(repo, "checkout", "-q", "-b", "merge-check", "main")
+            _commit(repo, "m1.py", "m = 1\n", "feat: m1\n\nCODE_MOWER_BUILDER:antigravity")
             _git(repo, "checkout", "-q", "-b", "side-branch", "main")
             _commit(repo, "side.py", "s = 1\n", "feat: side\n\nCODE_MOWER_BUILDER:antigravity")
-            _git(repo, "checkout", "-q", "antigravity/feat")
+            _git(repo, "checkout", "-q", "merge-check")
             _git(repo, "merge", "-q", "--no-ff", "side-branch", "-m", "merge side\n\nCODE_MOWER_BUILDER:codex")
             merged = prov.verify_workspace_provenance(repo, base_ref="main", env={})
-            self.assertEqual((merged["ok"], merged["mixed_builders"], merged["eligible_reviewers"]), (True, True, ["claude"]))
+            self.assertEqual((merged["ok"], merged["mixed_builders"], merged["observed_commit_builders"], merged["eligible_reviewers"]), (True, True, ["antigravity", "codex"], ["claude"]))
+
+            # Explicit non-default base_ref still loads policy from default branch `main` (cannot weaken policy).
+            _git(repo, "checkout", "-q", "antigravity/feat")
+            stacked = prov.verify_workspace_provenance(repo, base_ref="merge-check", env={})
+            self.assertEqual(stacked["configured_lanes"], ["claude", "codex", "antigravity"])
 
             # Any commit lacking a CODE_MOWER_BUILDER trailer fails closed.
             _commit(repo, "c.py", "z = 3\n", "unattributed commit")

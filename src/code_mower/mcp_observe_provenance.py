@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from . import builder_lineage, config as cm_config, policy_profiles, policy_spec, vendor_families
+from . import builder_lineage, config as cm_config, mcp_server, policy_spec, vendor_families
 from .mcp_observe_workspace import (
     DEFAULT_GIT_TIMEOUT,
     MCP_OBSERVE_SCHEMA_VERSION,
@@ -66,55 +66,72 @@ def resolve_base_ref(repo_root: Path, explicit_base: str | None = None, *, timeo
     return _resolve_base_commit(repo_root, explicit_base, timeout=timeout, env=env)[0]
 
 
-def _resolve_base_policy_lanes(repo_root: Path, base_sha: str, *, timeout: float, env: Mapping[str, str]) -> tuple[tuple[tuple[str, str], ...], str | None]:
-    """Load merge-authority `(lane, author_identity)` pairs from regular blobs at `base_sha`."""
+def _extract_identity_maps(cfg: Mapping[str, Any]) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+    raw_id = cfg.get("builder_identity") if isinstance(cfg.get("builder_identity"), Mapping) else {}
+    def _clean(sec: str) -> dict[str, str]:
+        m = raw_id.get(sec)
+        if not isinstance(m, Mapping):
+            return {}
+        out: dict[str, str] = {}
+        for k, v in m.items():
+            if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                key = k.strip().lower()
+                if sec == "trailers":
+                    key = key.removeprefix("code_mower_builder:").replace("_", "-")
+                out[key] = vendor_families.canonicalize_lane_alias(v)
+        return out
+    return _clean("labels"), _clean("authors"), _clean("trailers")
+
+
+def _resolve_default_policy(repo_root: Path, policy_sha: str, *, timeout: float, env: Mapping[str, str]) -> tuple[tuple[tuple[str, str], ...], dict[str, str], dict[str, str], dict[str, str], str | None]:
+    """Load merge-authority `(lane, author_identity)` pairs and builder_identity maps from default-branch regular blobs."""
     found: list[tuple[str, str]] = []
     for rel in (cm_config.POLICY_SPEC_REL_PATH, cm_config.LEGACY_CONFIG_REL_PATH):
-        tree_proc = run_readonly_git(repo_root, ["--no-replace-objects", "ls-tree", "-z", base_sha, "--", rel], timeout=timeout, env=env)
+        tree_proc = run_readonly_git(repo_root, ["--no-replace-objects", "ls-tree", "-z", policy_sha, "--", rel], timeout=timeout, env=env)
         if tree_proc is None or tree_proc.returncode != 0:
-            return (), "base_policy_unreadable"
+            return (), {}, {}, {}, "base_policy_unreadable"
         entry = (tree_proc.stdout or "").split("\x00", 1)[0].strip()
         if not entry:
             continue
         meta = entry.split("\t", 1)[0].split()
         if len(meta) < 3 or meta[0] not in {"100644", "100755"} or meta[1] != "blob":
-            return (), "invalid_base_policy_entry"
+            return (), {}, {}, {}, "invalid_base_policy_entry"
         proc = run_readonly_git(repo_root, ["--no-replace-objects", "cat-file", "blob", meta[2]], timeout=timeout, env=env, max_bytes=cm_config.MAX_TRUSTED_CONFIG_BYTES)
         if proc is None or proc.returncode != 0:
-            return (), "base_policy_unreadable"
+            return (), {}, {}, {}, "base_policy_unreadable"
         found.append((rel, proc.stdout or ""))
     if not found:
-        return DEFAULT_REVIEWER_LANES, None
+        return DEFAULT_REVIEWER_LANES, {}, {}, {}, None
     if len(found) > 1:
-        return (), "ambiguous_base_policy"
+        return (), {}, {}, {}, "ambiguous_base_policy"
     rel, text = found[0]
     try:
         raw = policy_spec._parse_strict_yaml(text, label=rel)
         if not isinstance(raw, Mapping):
-            return (), "invalid_base_policy"
+            return (), {}, {}, {}, "invalid_base_policy"
         is_v2 = rel == cm_config.POLICY_SPEC_REL_PATH or policy_spec._is_v2_version(raw.get("version"))
         cfg = policy_spec.compile_policy_spec_to_config(policy_spec.parse_policy_spec(raw)) if is_v2 else raw
         if not is_v2 and cm_config.validate_config(cfg):
-            return (), "invalid_base_policy"
-        knobs = policy_profiles.build_control_knobs_view(cfg)
-        if knobs["reviewer_lanes"].get("merge_authority_excludes_author") is False:
-            return (), "author_exclusion_disabled_in_policy"
+            return (), {}, {}, {}, "invalid_base_policy"
+        if cfg.get("merge_authority_excludes_author", True) is False:
+            return (), {}, {}, {}, "author_exclusion_disabled_in_policy"
         raw_lanes = cfg.get("lanes") if isinstance(cfg.get("lanes"), Mapping) else {}
+        profile_lanes = mcp_server._active_profile_lanes(cfg)
         pairs: list[tuple[str, str]] = []
-        for name in knobs["reviewer_lanes"]["merge_authority"]:
-            if not isinstance(name, str) or not name.strip():
+        for name, spec in raw_lanes.items():
+            if not (isinstance(name, str) and name.strip() and isinstance(spec, Mapping) and mcp_server._is_active_merge_lane(name, spec, profile_lanes)):
                 continue
-            spec = raw_lanes.get(name) if isinstance(raw_lanes.get(name), Mapping) else {}
             identity = next((v.strip() for v in (spec.get("author_lane"), spec.get("trailer_lane"), spec.get("provider"), name) if isinstance(v, str) and v.strip()), name)
             pairs.append((name, identity))
         if not pairs:
-            return (), "no_merge_authority_lanes"
-        return tuple(pairs), None
+            return (), {}, {}, {}, "no_merge_authority_lanes"
+        lbl_map, auth_map, trl_map = _extract_identity_maps(cfg)
+        return tuple(pairs), lbl_map, auth_map, trl_map, None
     except (cm_config.ConfigError, OSError, ValueError, TypeError, KeyError):
-        return (), "invalid_base_policy"
+        return (), {}, {}, {}, "invalid_base_policy"
 
 
-def _parse_pr_labels(pr_labels: Any) -> tuple[set[str], bool, bool]:
+def _parse_pr_labels(pr_labels: Any, label_map: Mapping[str, str]) -> tuple[set[str], bool, bool]:
     if pr_labels is None:
         return set(), False, False
     if isinstance(pr_labels, (str, bytes, Mapping)) or not isinstance(pr_labels, Sequence):
@@ -125,6 +142,13 @@ def _parse_pr_labels(pr_labels: Any) -> tuple[set[str], bool, bool]:
             invalid = True
             continue
         cleaned = raw.strip().lower()
+        if cleaned in label_map:
+            mapped = label_map[cleaned]
+            if vendor_families.resolve_vendor_family(mapped) == "human":
+                saw_human = True
+            elif mapped:
+                builders.add(mapped)
+            continue
         if not cleaned.startswith("builder:"):
             continue
         rv = vendor_families.resolve_vendor(cleaned.split(":", 1)[1].strip())
@@ -137,7 +161,7 @@ def _parse_pr_labels(pr_labels: Any) -> tuple[set[str], bool, bool]:
     return builders, saw_human, invalid
 
 
-def _parse_pr_assignees(pr_assignees: Any) -> tuple[set[str], bool]:
+def _parse_pr_assignees(pr_assignees: Any, author_map: Mapping[str, str]) -> tuple[set[str], bool]:
     if pr_assignees is None:
         return set(), False
     if isinstance(pr_assignees, (str, bytes, Mapping)) or not isinstance(pr_assignees, Sequence):
@@ -148,8 +172,9 @@ def _parse_pr_assignees(pr_assignees: Any) -> tuple[set[str], bool]:
             invalid = True
             continue
         login = raw.strip().lower()
-        if mapped := policy_spec._CANONICAL_BUILDER_AUTHORS.get(login):
-            builders.add(mapped)
+        if mapped := (author_map.get(login) or policy_spec._CANONICAL_BUILDER_AUTHORS.get(login)):
+            if vendor_families.resolve_vendor_family(mapped) != "human":
+                builders.add(mapped)
         elif (rv := vendor_families.resolve_vendor(login)) is not None and rv[0] is not None:
             builders.add(rv[0])
     return builders, invalid
@@ -166,7 +191,7 @@ def verify_workspace_provenance(
     env: Mapping[str, str] | None = None,
     timeout: float = DEFAULT_GIT_TIMEOUT,
 ) -> dict[str, Any]:
-    """Verify builder provenance fail-closed against immutable base-ref policy; never infers from agent.json."""
+    """Verify builder provenance fail-closed against default-branch policy; never infers from agent.json."""
     eff_env = os.environ if env is None else env
     boundary: list[Path] | None = None
     if allowed_roots is not None:
@@ -196,8 +221,17 @@ def verify_workspace_provenance(
         declared_canon, declared_family = rv
 
     resolved_base, base_sha = _resolve_base_commit(git_top, base_ref, timeout=timeout, env=eff_env)
+    _, default_policy_sha = _resolve_base_commit(git_top, None, timeout=timeout, env=eff_env)
+    if default_policy_sha is not None:
+        lane_pairs, label_map, author_map, trailer_map, policy_err = _resolve_default_policy(git_top, default_policy_sha, timeout=timeout, env=eff_env)
+    else:
+        lane_pairs, label_map, author_map, trailer_map, policy_err = (), {}, {}, {}, "default_branch_unresolved"
+
     commit_builders: set[str] = set()
     commit_human, invalid_signal, unverifiable, unattributed_commits, commits_inspected = False, False, False, False, 0
+    if policy_err:
+        unverifiable = True
+        warnings.append(policy_err)
     shallow = run_readonly_git(git_top, ["rev-parse", "--is-shallow-repository"], timeout=timeout, env=eff_env)
     if shallow is None or shallow.returncode != 0 or (shallow.stdout or "").strip().lower() == "true":
         unverifiable = True
@@ -219,6 +253,7 @@ def verify_workspace_provenance(
                 commits_inspected = len(records)
                 messages = [rec.split(b"\x1f", 1)[1].decode("utf-8", errors="replace") for rec in records]
                 try:
+                    t_map = trailer_map or None
                     for msg in messages:
                         trailers = builder_lineage.extract_commit_builder_trailers(msg)
                         if not trailers:
@@ -226,15 +261,15 @@ def verify_workspace_provenance(
                             continue
                         for raw_val in trailers:
                             for part in (p.strip() for p in raw_val.split(",")):
-                                if builder_lineage.normalize_builder_trailer_token(part) is None:
+                                if builder_lineage.normalize_builder_trailer_token(part, trailer_map=t_map) is None:
                                     commit_human = True
-                    commit_builders = set(builder_lineage.commit_builder_lanes(messages))
+                    commit_builders = set(builder_lineage.commit_builder_lanes(messages, trailer_map=t_map))
                 except builder_lineage.ContractError:
                     invalid_signal = True
                     warnings.append("invalid_builder_trailer")
 
-    label_builders, label_human, bad_labels = _parse_pr_labels(pr_labels)
-    assignee_builders, bad_assignees = _parse_pr_assignees(pr_assignees)
+    label_builders, label_human, bad_labels = _parse_pr_labels(pr_labels, label_map)
+    assignee_builders, bad_assignees = _parse_pr_assignees(pr_assignees, author_map)
     if bad_labels:
         invalid_signal = True
         warnings.append("invalid_pr_builder_labels")
@@ -252,14 +287,6 @@ def verify_workspace_provenance(
             or (declared_canon is not None and (observed_human or any(declared_canon != obs for obs in all_observed)))
         )
     )
-
-    if base_sha is not None:
-        lane_pairs, policy_err = _resolve_base_policy_lanes(git_top, base_sha, timeout=timeout, env=eff_env)
-    else:
-        lane_pairs, policy_err = (), "base_ref_unresolved"
-    if policy_err:
-        unverifiable = True
-        warnings.append(policy_err)
 
     configured_lanes = [lane for lane, _ in lane_pairs]
     author_vendors = set(all_observed) | ({declared_canon} if (declared_canon is not None and declared_family != "human") else set())
