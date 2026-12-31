@@ -90,6 +90,11 @@ Single canonical ruleset managed by Code Mower. Point `AGENTS.md` / `CLAUDE.md` 
 - Keep each PR at `<= {limit}` changed lines whenever practical; split larger work into sequential stacked PRs.
 - Do not hand-roll complex parsers; prefer standard library modules or existing repository helpers.
 
+## Owner Decision UX
+- Lead with **`(Recommended)`** Option 1 and 1–3 concise sentences of rationale (risk, velocity, reversibility, or cost) whenever presenting 2+ options or asking for a decision, trade-off, P2 waiver, or protected-path approval.
+- Present an interactive choice card when supported by the harness (`ask_question` in Antigravity, `AskUserQuestion` in Claude Code, `request_user_input` when available in Codex/T3), or a compact numbered Markdown Decision Card ending with `"Reply 'Go' for Option 1 (Recommended)"`.
+- Never silently self-waive findings or self-approve a protected-path hold; once the owner confirms, execute the approved `code-mower decide` / squash-merge action directly without making them copy-paste commands.
+
 ## Repository-Level Policy and Rules Updates
 - Keep repository merge-gate policy in `.code-mower/policy.yml` (zero-workflow Cloud Gate) and follow `docs/upgrade-existing-repo.md` in a single repository-level PR; never open duplicate per-agent PRs for policy or rules updates.
 - Validate `.code-mower/policy.yml` edits with `code-mower policy validate` before pushing or merging.
