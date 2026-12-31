@@ -68,7 +68,7 @@ def _resolve_server_ws(server: Any, *, repo: str | None = None, workspace_root: 
 def _load_default_branch_policy_dict(repo_root: Path, *, allowed_roots: Sequence[Path | str] | None = None, policy_sha: str | None = None) -> Mapping[str, Any] | None:
     """Read policy YAML strictly from the default branch commit blob (never unmerged checkout)."""
     from . import config as cm_config, mcp_observe_provenance, mcp_observe_workspace, policy_spec
-    git_top, git_dir, common_dir, ws_err = mcp_observe_provenance._validate_git_workspace(repo_root, allowed_roots=allowed_roots)
+    git_top, git_dir, common_dir, ws_err = mcp_observe_provenance._validate_git_workspace(repo_root, allowed_roots=allowed_roots, enforce_metadata_safety=True)
     if ws_err is not None or git_top is None or git_dir is None:
         _bad_input(f"workspace is invalid: {ws_err or 'invalid_workspace'}")
     if policy_sha is not None:
@@ -129,11 +129,23 @@ def _run_fleet_pr_tool(server: Any, args: dict[str, Any], tool_fn: Callable[...,
 def _preflight_context_workspace(server: Any, *, repo: str | None, workspace_root: str | None) -> tuple[dict[str, Any] | None, dict[str, Any], list[Path | str] | None]:
     """Validate git containment/config/alternates in strict precedence order before resolve_workspace invokes git."""
     from . import fleet_exec, mcp_observe_provenance, mcp_observe_workspace
-    allowed_roots, cwd = _ws_bounds(server)
+    allowed_roots, cfg_cwd = _ws_bounds(server)
     registry = mcp_observe_workspace.load_fleet_clone_registry(fleet_config=server.fleet_config)
-    prov_allowed: list[Path | str] | None = ([*allowed_roots, *registry.all_valid_clone_paths()] if allowed_roots is not None else None)
-    if prov_allowed is None:
-        return None, mcp_observe_workspace.resolve_workspace(repo=repo, workspace_root=workspace_root, mcp_roots=server.mcp_roots, allowed_roots=None, cwd=cwd, fleet_registry=registry), None
+    env_raw = str(os.environ.get("CODE_MOWER_WORKSPACE_ROOT") or "").strip()
+    clean_env = {k: v for k, v in os.environ.items() if k != "CODE_MOWER_WORKSPACE_ROOT"}
+    try:
+        eff_cwd: Path | str | None = cfg_cwd if cfg_cwd is not None else Path.cwd()
+    except OSError:
+        eff_cwd = None
+    explicit_boundary: list[Path | str] | None = ([*allowed_roots, *registry.all_valid_clone_paths()] if allowed_roots is not None else None)
+    client_boundary: list[Path | str] = list(explicit_boundary) if explicit_boundary is not None else list(registry.all_valid_clone_paths())
+    if explicit_boundary is None:
+        for cand_raw in ([env_raw] if env_raw else []) + ([eff_cwd] if eff_cwd is not None else []):
+            rp, rp_err = mcp_observe_workspace.validate_directory_no_symlink(cand_raw)
+            if rp_err is None and rp is not None:
+                gt, gt_err = mcp_observe_workspace._find_git_root_pure(rp)
+                if gt_err is None and gt is not None:
+                    client_boundary.append(gt)
 
     def _err(err: str, source: str | None, status: str = "invalid_workspace") -> dict[str, Any]:
         return _ws_error_envelope({"ok": False, "status": status, "error": err, "source": source, "repo": repo, "remediation": "Provide an existing absolute non-symlink git repository path within allowed roots."}, title="Code Mower Context")
@@ -142,52 +154,54 @@ def _preflight_context_workspace(server: Any, *, repo: str | None, workspace_roo
         try:
             fleet_exec.validate_repo(repo.strip())
         except fleet_exec.RunnerError:
-            return _err("invalid_repo_slug", "tool_arg"), {}, prov_allowed
+            return _err("invalid_repo_slug", "tool_arg"), {}, explicit_boundary
 
     hard_pfx = ("git_config_", "git_alternates_", "git_metadata_")
 
-    def _try_validated(candidate: str | Path, source: str) -> tuple[dict[str, Any] | None, str | None]:
-        if pre_err := mcp_observe_provenance._validate_git_workspace(candidate, allowed_roots=prov_allowed)[3]:
+    def _try_validated(candidate: str | Path, source: str, *, boundary: Sequence[Path | str] | None) -> tuple[dict[str, Any] | None, str | None]:
+        if pre_err := mcp_observe_provenance._validate_git_workspace(candidate, allowed_roots=boundary, enforce_metadata_safety=True)[3]:
             return None, pre_err
-        res = mcp_observe_workspace.resolve_workspace(repo=repo, workspace_root=str(candidate), mcp_roots=(), allowed_roots=allowed_roots, cwd=cwd, env={}, fleet_registry=registry)
+        ws_arg = str(candidate) if source in {"tool_arg", "mcp_roots"} else None
+        call_env = clean_env if source == "cwd" else os.environ
+        res = mcp_observe_workspace.resolve_workspace(repo=repo, workspace_root=ws_arg, mcp_roots=(), allowed_roots=allowed_roots, cwd=eff_cwd, env=call_env, fleet_registry=registry)
         return ({**res, "source": source}, None) if res.get("ok") else (None, str(res.get("error") or "invalid_workspace"))
 
     if workspace_root is not None:
-        res, err = _try_validated(workspace_root, "tool_arg")
-        return (None, res, prov_allowed) if res is not None else (_err(err or "invalid_workspace", "tool_arg"), {}, prov_allowed)
+        res, err = _try_validated(workspace_root, "tool_arg", boundary=client_boundary)
+        return (None, res, client_boundary) if res is not None else (_err(err or "invalid_workspace", "tool_arg"), {}, client_boundary)
     if repo is not None:
         matched: list[dict[str, Any]] = []
         for clone in registry.clones_for_repo(repo):
             if clone.valid and clone.resolved_path is not None:
-                res, err = _try_validated(clone.resolved_path, "tool_arg")
+                res, err = _try_validated(clone.resolved_path, "tool_arg", boundary=client_boundary)
                 if res is not None:
                     matched.append(res)
                 elif err and err.startswith(hard_pfx):
-                    return _err(err, "tool_arg"), {}, prov_allowed
+                    return _err(err, "tool_arg"), {}, client_boundary
         if len(matched) == 1:
-            return None, matched[0], prov_allowed
+            return None, matched[0], client_boundary
         if len(matched) > 1:
-            return _err("ambiguous_repo_clones", "tool_arg", "ambiguous_workspace"), {}, prov_allowed
+            return _err("ambiguous_repo_clones", "tool_arg", "ambiguous_workspace"), {}, client_boundary
     for item in (server.mcp_roots or ()):
         if extracted := mcp_observe_workspace._extract_mcp_root_path(item):
-            res, err = _try_validated(extracted, "mcp_roots")
+            res, err = _try_validated(extracted, "mcp_roots", boundary=client_boundary)
             if res is not None:
-                return None, res, prov_allowed
+                return None, res, client_boundary
             if err and err.startswith(hard_pfx):
-                return _err(err, "mcp_roots"), {}, prov_allowed
-    if env_raw := str(os.environ.get("CODE_MOWER_WORKSPACE_ROOT") or "").strip():
-        res, err = _try_validated(env_raw, "env")
+                return _err(err, "mcp_roots"), {}, client_boundary
+    if env_raw:
+        res, err = _try_validated(env_raw, "env", boundary=explicit_boundary)
         if res is not None:
-            return None, res, prov_allowed
+            return None, res, explicit_boundary
         is_hard = bool(err and err.startswith(hard_pfx))
-        return _err(err if is_hard else f"env_workspace_invalid:{err}", "env", "invalid_workspace" if is_hard else "missing_workspace"), {}, prov_allowed
-    if cwd is not None:
-        res, err = _try_validated(cwd, "cwd")
+        return _err(err if is_hard else f"env_workspace_invalid:{err}", "env", "invalid_workspace" if is_hard else "missing_workspace"), {}, explicit_boundary
+    if eff_cwd is not None:
+        res, err = _try_validated(eff_cwd, "cwd", boundary=explicit_boundary)
         if res is not None:
-            return None, res, prov_allowed
+            return None, res, explicit_boundary
         if err and err.startswith(hard_pfx):
-            return _err(err, "cwd"), {}, prov_allowed
-    return _err("missing_workspace", None, "missing_workspace"), {}, prov_allowed
+            return _err(err, "cwd"), {}, explicit_boundary
+    return _err("missing_workspace", None, "missing_workspace"), {}, explicit_boundary
 
 
 def _handle_mower_context(server: Any, args: dict[str, Any]) -> dict[str, Any]:
@@ -203,7 +217,7 @@ def _handle_mower_context(server: Any, args: dict[str, Any]) -> dict[str, Any]:
     if prov.get("status") == "invalid_workspace":
         return _ws_error_envelope({"ok": False, "status": "invalid_workspace", "error": prov.get("error") or "invalid_workspace", "source": ws.get("source"), "repo": ws.get("repo"), "remediation": "Provide an existing absolute non-symlink git repository path within allowed roots."}, title="Code Mower Context")
     branch_name = ws["branch"]["text"] if isinstance(ws.get("branch"), Mapping) else ""
-    resolved_base = prov["base_ref"]["text"] if isinstance(prov.get("base_ref"), Mapping) else (base_ref or "main")
+    resolved_base = prov["base_ref"]["text"] if isinstance(prov.get("base_ref"), Mapping) else "unresolved"
     default_policy_sha = prov.get("default_policy_sha") if isinstance(prov.get("default_policy_sha"), str) else None
     policy_cfg = None if default_policy_sha is None else _load_default_branch_policy_dict(ws_root, allowed_roots=prov_allowed, policy_sha=default_policy_sha)
     try:
@@ -221,7 +235,7 @@ def _handle_mower_context(server: Any, args: dict[str, Any]) -> dict[str, Any]:
     payload["provenance"] = {"status": prov_status, "ok": bool(prov.get("ok")) and not fail_closed, "fail_closed": fail_closed, "reason": reason, "declared_builder": prov.get("declared_builder"), "declared_builder_source": prov.get("declared_builder_source"), "observed_commit_builders": list(prov.get("observed_commit_builders") or []), "observed_pr_label_builders": list(prov.get("observed_pr_label_builders") or []), "observed_pr_assignee_builders": list(prov.get("observed_pr_assignee_builders") or []), "all_observed_builders": list(prov.get("all_observed_builders") or []), "mixed_builders": bool(prov.get("mixed_builders")), "commits_inspected": prov.get("commits_inspected", 0), "excluded_reviewers": [ln for ln in lanes if ln not in eligible], "warnings": list(prov.get("warnings") or [])}
     pol, esc, slug = payload["policy"], mcp_observe_tools._md_escape, payload.get("repo")
     pol_line = f"- Policy: `unresolved` (error: `{esc(pol.get('error') or 'default_branch_unresolved')}`)" if pol.get("resolved") is False else f"- Policy: `{pol['profile']}` (blocking: {', '.join(pol['blocking_severities'])}; p2_round_limit: {pol['p2_round_limit']}; protected paths: {len(pol['protected_paths'])})"
-    payload["markdown"] = "\n".join([f"### Code Mower Context ({esc(slug or 'unknown-repo')})", f"- Branch: `{esc(payload.get('branch') or 'unknown')}` -> `{esc(payload.get('base_ref') or 'main')}` (source: `{ws.get('source') or 'unknown'}`)", pol_line, f"- Provenance: `{prov_status}` (fail_closed: {str(fail_closed).lower()}; eligible reviewers: {', '.join(eligible) or 'none'})", f"- Link: {f'https://github.com/{slug}' if slug else 'https://codemower.com/app'}"])
+    payload["markdown"] = "\n".join([f"### Code Mower Context ({esc(slug or 'unknown-repo')})", f"- Branch: `{esc(payload.get('branch') or 'unknown')}` -> `{esc(payload.get('base_ref') or 'unresolved')}` (source: `{ws.get('source') or 'unknown'}`)", pol_line, f"- Provenance: `{prov_status}` (fail_closed: {str(fail_closed).lower()}; eligible reviewers: {', '.join(eligible) or 'none'})", f"- Link: {f'https://github.com/{slug}' if slug else 'https://codemower.com/app'}"])
     return payload
 
 

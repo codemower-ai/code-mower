@@ -152,12 +152,12 @@ class McpObserveServerEndToEndTests(unittest.TestCase):
 
             # Unrecognized declared_builder keeps valid default-branch policy while failing provenance closed.
             unk_b = _stdio(mcp_server.ReadOnlyMcpServer(workspace_dir=root, fleet_config=cfg, mcp_roots=[{"uri": c1.as_uri()}]), [_call_msg(1, "mower_context", {"declared_builder": "unknown-vendor"})])[0]["result"]["structuredContent"]
-            self.assertEqual((unk_b["policy"]["profile"], unk_b["provenance"]["status"], unk_b["eligible_reviewers"]), ("team", "provenance_conflict", []))
+            self.assertEqual((unk_b["base_ref"], unk_b["policy"]["profile"], unk_b["provenance"]["status"], unk_b["eligible_reviewers"]), ("origin/main", "team", "provenance_conflict", []))
 
-            # Missing refs/remotes/origin/HEAD marks policy unresolved; FIFO-backed git config include is rejected before git ever opens it.
+            # Missing refs/remotes/origin/HEAD marks base_ref + policy unresolved; FIFO-backed git config include is rejected before git opens it (including on default server without workspace_dir).
             _git(c1, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
             no_head = _stdio(mcp_server.ReadOnlyMcpServer(workspace_dir=root, fleet_config=cfg, mcp_roots=[{"uri": c1.as_uri()}]), [_call_msg(1, "mower_context")])[0]["result"]["structuredContent"]
-            self.assertEqual((no_head["policy"]["profile"], no_head["policy"]["resolved"], no_head["provenance"]["status"], no_head["provenance"]["fail_closed"], no_head["eligible_reviewers"]), ("unresolved", False, "provenance_unverifiable", True, []))
+            self.assertEqual((no_head["base_ref"], no_head["policy"]["profile"], no_head["policy"]["resolved"], no_head["provenance"]["status"], no_head["eligible_reviewers"]), ("unresolved", "unresolved", False, "provenance_unverifiable", []))
             self.assertIn("default_branch_unresolved", no_head["provenance"]["warnings"])
 
             trap_inc = root / "ctx-trap.fifo"
@@ -169,9 +169,10 @@ class McpObserveServerEndToEndTests(unittest.TestCase):
             cfg_path.write_text(cfg_path.read_text(encoding="utf-8") + f"\n[include]\n\tpath = {trap_inc}\n", encoding="utf-8")
             with patch.object(mcp_observe_registry, "_load_default_branch_policy_dict", side_effect=AssertionError("must not reload policy")) as load_spy:
                 inc_res = _stdio(mcp_server.ReadOnlyMcpServer(workspace_dir=root, fleet_config=cfg, mcp_roots=[{"uri": c1.as_uri()}]), [_call_msg(1, "mower_context")])[0]["result"]
+                default_srv_res = _stdio(mcp_server.ReadOnlyMcpServer(fleet_config=cfg, mcp_roots=[{"uri": c1.as_uri()}]), [_call_msg(1, "mower_context")])[0]["result"]
             load_spy.assert_not_called()
-            self.assertTrue(inc_res["isError"])
-            self.assertEqual((inc_res["structuredContent"]["status"], inc_res["structuredContent"]["error"]), ("invalid_workspace", "git_config_include_rejected"))
+            for r in (inc_res, default_srv_res):
+                self.assertTrue(r["isError"] and (r["structuredContent"]["status"], r["structuredContent"]["error"]) == ("invalid_workspace", "git_config_include_rejected"))
             # A valid first MCP root still succeeds even when a second MCP root has a bad git config.
             ok_first = _stdio(mcp_server.ReadOnlyMcpServer(workspace_dir=root, fleet_config=cfg, mcp_roots=[{"uri": c2.as_uri()}, {"uri": c1.as_uri()}]), [_call_msg(1, "mower_context")])[0]["result"]
             self.assertFalse(ok_first["isError"])

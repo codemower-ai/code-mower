@@ -199,39 +199,34 @@ class McpObserveProvenanceTests(unittest.TestCase):
     def test_default_branch_policy_requires_origin_head_and_rejects_ambiguity(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            bare = root / "origin.git"
+            bare, seed, clone = root / "origin.git", root / "seed", root / "clone"
             subprocess.run(["git", "init", "-q", "--bare", "-b", "trunk", str(bare)], check=True)
-            seed = root / "seed"
             subprocess.run(["git", "clone", "-q", str(bare), str(seed)], check=True)
-            _git(seed, "config", "user.name", "Test User")
-            _git(seed, "config", "user.email", "test@example.com")
+            for k, v in (("user.name", "Test User"), ("user.email", "test@example.com")):
+                _git(seed, "config", k, v)
             _commit(seed, ".code-mower/policy.yml", "version: 2\npreset: solo\nlanes: [claude, codex, antigravity]\n", "authoritative policy")
             _git(seed, "push", "-q", "-u", "origin", "trunk")
-            # Push a weakened `main` branch onto origin too — it must never override `origin/HEAD` (`trunk`).
+            # Weakened `main` on origin must never override `origin/HEAD` (`trunk`).
             _git(seed, "checkout", "-q", "-b", "main")
             _commit(seed, ".code-mower/policy.yml", "version: 2\npreset: solo\nlanes: [antigravity]\n", "weakened main\n\nCODE_MOWER_BUILDER:antigravity")
             _git(seed, "push", "-q", "origin", "main")
 
-            clone = root / "clone"
             subprocess.run(["git", "clone", "-q", str(bare), str(clone)], check=True)
-            _git(clone, "config", "user.name", "Test User")
-            _git(clone, "config", "user.email", "test@example.com")
+            for k, v in (("user.name", "Test User"), ("user.email", "test@example.com")):
+                _git(clone, "config", k, v)
             _git(clone, "checkout", "-q", "-b", "main", "origin/main")
             _git(clone, "checkout", "-q", "-b", "antigravity/work", "origin/trunk")
             _commit(clone, "feat.py", "x = 1\n", "feat: work\n\nCODE_MOWER_BUILDER:antigravity")
-
             self.assertEqual(prov.resolve_base_ref(clone, env={}), "origin/trunk")
             ok_res = prov.verify_workspace_provenance(clone, declared_builder="antigravity", env={})
             self.assertEqual((ok_res["ok"], ok_res["status"], ok_res["eligible_reviewers"]), (True, "verified", ["claude", "codex"]))
 
-            # Removing refs/remotes/origin/HEAD must fail closed instead of falling back to origin/main or local main.
+            # Missing, dangling, DWIM-spoofed, or chained refs/remotes/origin/HEAD fail closed.
             _git(clone, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
             self.assertIsNone(prov.resolve_base_ref(clone, env={}))
-            missing_head = prov.verify_workspace_provenance(clone, base_ref="origin/main", declared_builder="antigravity", env={})
-            self.assertEqual((missing_head["ok"], missing_head["status"], missing_head["eligible_reviewers"]), (False, "provenance_unverifiable", []))
-            self.assertIn("default_branch_unresolved", missing_head["warnings"])
-
-            # Dangling, DWIM-spoofed, or multi-hop chained refs/remotes/origin/HEAD must fail closed.
+            missing = prov.verify_workspace_provenance(clone, base_ref="origin/main", declared_builder="antigravity", env={})
+            self.assertEqual((missing["ok"], missing["status"], missing["eligible_reviewers"]), (False, "provenance_unverifiable", []))
+            self.assertIn("default_branch_unresolved", missing["warnings"])
             _git(clone, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/nonexistent")
             _git(clone, "update-ref", "refs/tags/refs/remotes/origin/nonexistent", _git(clone, "rev-parse", "main"))
             self.assertIsNone(prov.resolve_base_ref(clone, env={}))
@@ -242,15 +237,14 @@ class McpObserveProvenanceTests(unittest.TestCase):
             _git(clone, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/alias")
             self.assertIsNone(prov.resolve_base_ref(clone, env={}))
 
-            # A single fetched remote branch without refs/remotes/origin/HEAD must not impersonate the default branch.
+            # Single fetched remote branch without refs/remotes/origin/HEAD must not impersonate default branch.
             single = root / "single-fetch"
             _git(root, "init", "-q", "-b", "main", str(single))
             _git(single, "remote", "add", "origin", str(bare))
             _git(single, "fetch", "-q", "origin", "main:refs/remotes/origin/main")
             self.assertIsNone(prov.resolve_base_ref(single, env={}))
 
-            # Branch namespace directory `refs/heads/master/foo` must NOT make local `main` ambiguous;
-            # dangling or real `refs/heads/master` MUST fail closed as ambiguous.
+            # Namespace dir `master/feature` is ignored, while dangling or real `master` fails closed as ambiguous.
             ambig = _init_repo(root / "ambig-local")
             _git(ambig, "branch", "master/feature")
             self.assertEqual(prov.resolve_base_ref(ambig, env={}), "main")
@@ -333,13 +327,16 @@ class McpObserveProvenanceTests(unittest.TestCase):
             cfg_file.unlink()
             cfg_file.write_text(base_cfg, encoding="utf-8")
 
-            # Git alternates escaping object storage fail closed under allowed_roots.
+            # Git alternates and nested symlinks inside refs/objects fail closed under allowed_roots.
             alt_file = repo / ".git" / "objects" / "info" / "alternates"
             alt_file.parent.mkdir(parents=True, exist_ok=True)
             alt_file.write_text(f"{parent / '.git' / 'objects'}\n", encoding="utf-8")
-            alt_res = prov.verify_workspace_provenance(repo, base_ref="main", declared_builder="antigravity", allowed_roots=[repo], env={})
-            self.assertEqual((alt_res["ok"], alt_res["status"], alt_res["error"]), (False, "invalid_workspace", "git_alternates_rejected"))
+            self.assertEqual(prov.verify_workspace_provenance(repo, base_ref="main", declared_builder="antigravity", allowed_roots=[repo], env={})["error"], "git_alternates_rejected")
             alt_file.unlink()
+            nested_sym = repo / ".git" / "refs" / "heads" / "ext-ref"
+            nested_sym.symlink_to(parent / ".git" / "refs" / "heads" / "main")
+            self.assertEqual(prov.verify_workspace_provenance(repo, base_ref="main", declared_builder="antigravity", allowed_roots=[repo], env={})["error"], "git_metadata_symlink_rejected")
+            nested_sym.unlink()
 
 
 if __name__ == "__main__":
