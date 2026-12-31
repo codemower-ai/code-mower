@@ -66,11 +66,11 @@ flowchart LR
   Fleet -->|SSH / launchd or systemd| Worker
   Fleet -->|/livez & /readyz| Gate
   Dev --> Local["Local Board, Calibration & Reports"]
-  Local -->|Explicit opt-in upload| Cloud["CodeMower.com v1.5.0 Metadata"]
+  Local -->|Explicit opt-in upload| Cloud["CodeMower.com v2.1.0 Metadata"]
   Gate -->|Opt-in metadata-only /api/ingest\n& HMAC /api/internal/gate/events| Cloud
 ```
 
-In `v4.1.0`, repositories need only `.code-mower/policy.yml` (and optional
+Since `v4.1.0` (current `v4.1.1`), repositories need only `.code-mower/policy.yml` (and optional
 `docs/SECURITY.md`) — zero copied GitHub Actions audit workflows (pure
 docs/notes repos without CI can opt into `ci_required: false` via
 `code-mower init --no-ci-required`, while code repos can scaffold a minimal
@@ -93,10 +93,10 @@ peer verdict collection),
 (4) `steward.py` (CI comments, behind-base updates, opt-in squash auto-merge),
 (5) `audit_dispatch.py` + `pr_comments.py` (exact-HEAD worker lease dispatch,
 Check Runs, rolling blocked-findings comments), and
-(6) `poller.py` + slimmed `reconciler.py` (`~1,692 LOC`) (ETag polling,
+(6) `poller.py` + slimmed `reconciler.py` (`~1,832 LOC`) (ETag polling,
 rate-limit scheduling, and fail-open `gate_events.py` / `cloud_telemetry.py`
 streaming of PR context plus signed `worker_heartbeat` / `lane_health` to
-CodeMower.com). On the CLI, `doctor_fleet.py` (`549 LOC`) delegates to
+CodeMower.com). On the CLI, `doctor_fleet.py` (`550 LOC`) delegates to
 `fleet_legacy_scan.py`, `fleet_repo_checks.py`, and shared `fleet_exec.py`,
 `upgrade.py` (`139 LOC`) is `--fleet`-only with `PATH` CLI shadowing
 verification, `provider_templates.py` centralizes provider template resolution,
@@ -113,13 +113,13 @@ src/code_mower/
   decisions.py, decide_wait.py   turnkey code-mower decide (--waive, --resolves protected_path|pr_size|test_integrity, --post --wait)
   github_app/                    v4.1 6-layer acyclic Hosted Cloud Gate (runtime, gate_evaluator,
                                  gate_decisions, snapshot_builder, steward, audit_dispatch,
-                                 pr_comments, poller, slimmed reconciler ~1,692 LOC, webhook,
+                                 pr_comments, poller, slimmed reconciler ~1,832 LOC, webhook,
                                  debounce, gate_events, cloud_telemetry, worker_api incl. S2S
                                  /internal/decisions, client, state_store, owner/* wildcards)
   worker.py, worker_service.py   self-hosted audit worker daemon (worker-state.json identity,
                                  hardened bare-mirror cloning, lane_health probing & LaunchAgent gui/<uid>)
   worker_drain.py, worker_upgrade.py  durable drain/resume & rolling worker updates
-  doctor.py, doctor_fleet.py     local & decomposed fleet checks (549 LOC; compact table, --worker-host)
+  doctor.py, doctor_fleet.py     local & decomposed fleet checks (550 LOC; compact table, --worker-host)
   fleet_exec.py                  shared fleet/worker exec, atomic secret-env I/O, plist, SSH, probe & smoke helpers
   fleet_legacy_scan.py, fleet_repo_checks.py  legacy workflow scan & per-repo fleet checks
   fleet_gh_api.py                extracted GitHub API retry & query helpers for fleet diagnostics
@@ -156,7 +156,7 @@ two orchestrators from coordinating the same working copy, while the branch
 rule prevents a reviewer or second builder from changing the owner's branch.
 
 Codex, Claude Code, Grok Build (formerly Cursor), and Antigravity
-(owner-directed) are qualified session hosts in `v4.1.0` (with live PR-context
+(owner-directed) are qualified session hosts in `v4.1.1` (with live PR-context
 and worker-heartbeat telemetry). Other host
 identities can receive the same brief and telemetry shape, but Code Mower does
 not claim execution parity until the relevant transport and recovery behavior

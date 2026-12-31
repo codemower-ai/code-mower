@@ -76,9 +76,10 @@ a laptop/workstation, uv tool install on hosted agents or minimal Linux boxes,
 and an editable venv only if you are changing Code Mower itself.
 
 If the repository already has Code Mower configuration or generated support,
-run code-mower migration setup-drift --repo-path . and review its classifications
-before any init --apply. Preserve repository policy and copy only the intended
-generated files in the upgrade PR.
+run code-mower policy validate and code-mower init --dry-run (or
+code-mower upgrade --fleet --version TAG --dry-run when upgrading a configured
+fleet) and review the policy and setup plan before any init --apply. Preserve
+repository policy and copy only the intended generated files in the upgrade PR.
 
 Run the posture-appropriate doctor:
 - local reviewer/builder machine: code-mower doctor --adoption --repo OWNER/REPO --json --share-safe
@@ -126,10 +127,9 @@ brief under an unqualified identity.
 
 Then run code-mower lanes status --repo OWNER/REPO and, when useful, start or
 check the local Board with code-mower board serve --repo OWNER/REPO. Verify
-Board versions with the global code-mower board list --json inventory, the
+Board versions with code-mower board list --repo OWNER/REPO --json, the
 known listener's /api/identity or /api/status response, or code-mower board
-service status --json. In v1.5.2, do not pass --repo to board list and do not
-use lanes status or static Board HTML as version evidence.
+service status --json.
 
 If any step needs the owner, stop with a numbered click-list. Include exact
 GitHub URLs, token names, scopes, secret/variable destinations, and a
@@ -159,8 +159,8 @@ You are my orchestrator for adopting Code Mower on OWNER/REPO.
 
 Start with Claude Code and Codex by default. Either can coordinate work or own a
 builder branch, and the other supplies independent peer review. Keep one writer
-per branch. If the owner selects other participants, use init --with to preserve
-that choice throughout setup and later sessions. Add no unselected providers.
+per branch. If the owner selects other participants, pass session start --with
+to record them in the active session brief. Add no unselected providers.
 
 First pick the latest Code Mower release tag and read these docs from that tag:
 docs/install.md, docs/try-in-10-minutes.md,
@@ -169,10 +169,11 @@ docs/provider-matrix.md, docs/upgrade-existing-repo.md, and
 docs/lane-promotion-policy.md. Follow those docs rather than improvising.
 
 Work on a setup branch. Start with the reviewer-gate pilot: install the package
-for the chosen tag, verify code-mower --version, run init --easy as a dry run,
-then apply generated output only after showing me the plan. For an existing
-Code Mower repository, run migration setup-drift --repo-path . and review it
-before init --apply. If this is a
+for the chosen tag, verify code-mower --version, run init --preset team as a
+dry run, then apply generated output only after showing me the plan. For an
+existing Code Mower repository, run code-mower policy validate and
+code-mower init --dry-run (or code-mower upgrade --fleet --version TAG
+--dry-run for a configured fleet) before init --apply. If this is a
 hosted-agent or orchestration-only machine, run
 doctor --adoption --orchestrator-only --repo OWNER/REPO first; if this machine
 coordinates hosted builders but does not run local Codex/Claude wrappers, run

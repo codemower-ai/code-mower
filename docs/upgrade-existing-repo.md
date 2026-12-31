@@ -189,7 +189,7 @@ unless this upgrade intentionally changes them.
 
 ## 6. Check Builder And Reviewer Identity
 
-Confirm builder provenance and exact-HEAD Check Run attestation match `v4.1.0`
+Confirm builder provenance and exact-HEAD Check Run attestation match `v4.1.1`
 Cloud Gate rules:
 
 - `builder:<vendor>` PR labels paired with `CODE_MOWER_BUILDER:<vendor>` commit
@@ -384,7 +384,7 @@ To adopt it in a new or existing repo:
 2. Add `devin` to your repository's self-hosted Mac lane runner configuration
    and workflow, provision the `builder:devin` and `dispatched:devin` labels,
    and maintain any repo-specific runbook notes (for example in
-   `docs/lanes/devin.md`). In `v4.1.0`, `code-mower init` emits zero-workflow
+   `docs/lanes/devin.md`). Since `v4.1.0` (current `v4.1.1`), `code-mower init` emits zero-workflow
    `.code-mower/policy.yml` only (and legacy `code-mower migration setup-drift`
    was retired); inspect policy and drift with `code-mower policy validate` and
    `code-mower doctor --fleet`.
