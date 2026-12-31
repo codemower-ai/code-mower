@@ -51,12 +51,13 @@ def _public_worker_id(worker_id: str, host: str) -> str:
     wid, raw_host = worker_id.strip(), host.strip()
     if not raw_host or _GATE_EVENT_WORKER_ID_RE.fullmatch(wid) is None:
         return f"worker-{hashlib.sha256(wid.encode('utf-8')).hexdigest()[:16]}"
-    norm_host = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_host).strip(".-").lower()
+    norm_host = re.sub(r"\.{2,}", ".", re.sub(r"[^A-Za-z0-9._-]+", "-", raw_host)).strip("._-").lower()
+    norm_prefix = norm_host[:96].rstrip("._-")
     short_host = norm_host.split(".", 1)[0]
     wid_l = wid.lower()
     if (
         wid_l == raw_host.lower()
-        or (norm_host and norm_host[:96] in wid_l)
+        or (norm_prefix and norm_prefix in wid_l)
         or (
             len(short_host) >= 3
             and (wid_l == short_host or wid_l.startswith((f"{short_host}-", f"{short_host}.")))
@@ -555,10 +556,10 @@ def poll_once(
                     error="dispatch_failed",
                 )
             except builder_lineage.ContractError as exc:
-                # Isolate malformed per-PR builder lineage contracts so one bad PR
-                # cannot abort the poll sweep for remaining PRs and repositories.
+                # Quarantine malformed per-PR builder lineage contracts so one bad PR
+                # cannot abort the poll sweep or degrade /readyz for healthy repos.
                 LOGGER.warning(
-                    "Isolated builder lineage ContractError during poll for %s#%d (%s)",
+                    "Quarantined builder lineage ContractError during poll for %s#%d (%s)",
                     slug,
                     pr_num,
                     type(exc).__name__,
@@ -571,7 +572,7 @@ def poll_once(
                     head_sha=cached_head,
                     source="poll",
                     profile=reconciler._client.profile.name,
-                    status="error",
+                    status="quarantined",
                     error="lineage_contract_error",
                 )
             except (GitHubAPIError, GitHubAppAuthError) as exc:
@@ -589,14 +590,14 @@ def poll_once(
                     error=_transient_error_label(exc),
                 )
             pr_results.append(pr_res)
-            if pr_res.status in {"error", "head_moving"}:
+            if pr_res.status in {"error", "head_moving", "quarantined"}:
                 with reconciler._checkpoint_lock:
                     reconciler._record_pr_freshness_locked(
                         slug,
                         pr_num,
                         pr_res.head_sha or pr_head,
                         pr_updated_at,
-                        "error",
+                        "quarantined" if pr_res.status == "quarantined" else "error",
                     )
             if pr_res.status == "halted":
                 halted_diag = pr_res.owner_action
@@ -607,7 +608,7 @@ def poll_once(
         if halted_diag is not None:
             repo_status = "halted"
         elif not_modified and not any(
-            item.status in {"published", "dispatched", "error", "head_moving"}
+            item.status in {"published", "dispatched", "error", "head_moving", "quarantined"}
             for item in pr_results
         ):
             repo_status = "not_modified"

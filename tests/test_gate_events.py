@@ -416,6 +416,15 @@ class GateEventsTests(unittest.TestCase):
             store.record_worker_heartbeat("mac-no-iid", version="3.8.0", lanes=["codex"], now=now[0])
             self.assertEqual(rec_no_iid.emit_worker_heartbeats(), 0)
             rec_no_iid.close()
+            # Deterministic default_worker_id pseudonymizes stably across restarts without leaking hostname.
+            from code_mower import worker as worker_mod
+            from code_mower.github_app.poller import _public_worker_id
+            det_a = worker_mod.default_worker_id(host="secret-box.local", install_root="/opt/cm-a")
+            det_b = worker_mod.default_worker_id(host="secret-box.local", install_root="/opt/cm-b")
+            pub_a1, pub_a2, pub_b = _public_worker_id(det_a, "secret-box.local"), _public_worker_id(det_a, "secret-box.local"), _public_worker_id(det_b, "secret-box.local")
+            self.assertEqual(pub_a1, pub_a2)
+            self.assertNotEqual(pub_a1, pub_b)
+            self.assertTrue(pub_a1.startswith("worker-") and "secret-box" not in pub_a1)
 
 
 if __name__ == "__main__":

@@ -689,6 +689,45 @@ class WorkerUpgradeChecksTests(unittest.TestCase):
         )
         self.assertEqual((res_puc["ok"], puc_res, "worker_id changed during drain" in res_puc["error"]), (False, [tok], True))
 
+    def test_rolling_upgrade_resolves_pid_to_deterministic_worker_id_and_bonjour_shift(self) -> None:
+        tok = f"drain-roll-tok-{'0' * 16}"
+        did = hashlib.sha256(tok.encode("ascii")).hexdigest()[:16]
+        reason = "fleet upgrade to 4.1.1 [a1b2c3d4]"
+        d_resp = {"ok": True, "worker_id": "*", "draining": True, "drained": True, "in_flight_jobs": 0, "reason": reason, "requested_by": "fleet-upgrade", "requested_at": 10.0, "drain_id": did}
+        d_mk = [{"worker_id": "*", "reason": reason, "requested_by": "fleet-upgrade", "requested_at": 10.0, "drain_id": did}]
+        # 1. Rolling upgrade from legacy PID-suffixed v4.1.0 (MacStudio.local-48219) -> deterministic v4.1.1 (MacStudio.local-a1b2c3d4)
+        #    where the in-memory old remote self-update reports synthesized MacStudio.local-51234.
+        polls, resolved, clk = [0], [], [20.0]
+        def _status_roll(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            polls[0] += 1
+            old_row = {**_wrow("MacStudio.local-48219", "4.1.0", 95.0, draining=True, drained=True), "stale": True, "status": "stale"}
+            new_row = {**_wrow("MacStudio.local-a1b2c3d4", "4.1.1", 100.0 + polls[0] * 5.0, draining=True, drained=True), "host": "MacStudio.local", "lanes": ["codex", "claude"]}
+            other_install_row = {**_wrow("MacStudio.local-deadbeef", "4.1.1", 100.0 + polls[0] * 5.0, draining=True, drained=True), "host": "MacStudio.local", "lanes": ["codex", "claude"]}
+            other_row = {**_wrow("MacMini.local-a1b2c3d4", "4.1.1", 100.0 + polls[0] * 5.0, draining=True, drained=True), "host": "MacMini.local", "lanes": ["codex", "claude"]}
+            return _status_snap([old_row, new_row, other_install_row, other_row], draining=d_mk, global_draining=True)
+        seen_r, _, err_r, lost_r, conf_r = worker_upgrade._wait_draining_worker_ready(
+            _status_roll, GATE_URL, SECRET_TOKEN, wid="*", old_wid="MacStudio.local-48219", new_wid="MacStudio.local-51234",
+            target_version="4.1.1", drain_resp=d_resp, pre_upgrade_seen={"MacStudio.local-48219": 95.0},
+            pre_upgrade_online={"MacStudio.local-48219"}, inferred_new_pid=51234, host_aliases=["MacStudio.local", "MacStudio"],
+            expected_lanes=["codex", "claude"], expected_install_suffix="a1b2c3d4", on_resolved_wid=resolved.append,
+            allow_insecure_localhost=False, deadline=60.0, sleep=lambda dt: clk.__setitem__(0, clk[0] + dt), monotonic=lambda: clk[0],
+        )
+        self.assertEqual((err_r, lost_r, conf_r, resolved, seen_r is not None), (None, False, True, ["MacStudio.local-a1b2c3d4"], True))
+        # 2. v4.1.1 -> v4.1.2 deterministic upgrade when Bonjour shifts service.status to Mac-a1b2c3d4 while daemon keeps MacStudio.local-a1b2c3d4.
+        polls2, resolved2, clk2 = [0], [], [20.0]
+        def _status_shift(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            polls2[0] += 1
+            same_row = {**_wrow("MacStudio.local-a1b2c3d4", "4.1.2", 200.0 + polls2[0] * 5.0, draining=True, drained=True), "host": "MacStudio.local", "lanes": ["codex", "claude"]}
+            return _status_snap([same_row], draining=d_mk, global_draining=True)
+        seen_s, _, err_s, lost_s, conf_s = worker_upgrade._wait_draining_worker_ready(
+            _status_shift, GATE_URL, SECRET_TOKEN, wid="*", old_wid="MacStudio.local-a1b2c3d4", new_wid="Mac-a1b2c3d4",
+            target_version="4.1.2", drain_resp=d_resp, pre_upgrade_seen={"MacStudio.local-a1b2c3d4": 195.0},
+            pre_upgrade_online={"MacStudio.local-a1b2c3d4"}, inferred_new_pid=59123, host_aliases=["Mac", "MacStudio"],
+            expected_lanes=["codex", "claude"], on_resolved_wid=resolved2.append,
+            allow_insecure_localhost=False, deadline=60.0, sleep=lambda dt: clk2.__setitem__(0, clk2[0] + dt), monotonic=lambda: clk2[0],
+        )
+        self.assertEqual((err_s, lost_s, conf_s, resolved2, seen_s is not None), (None, False, True, ["MacStudio.local-a1b2c3d4"], True))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -591,4 +591,44 @@ class WorkerDaemonTests(unittest.TestCase):
                 self.assertIsNone(old_client.claim("w-up", ["codex"], version="3.8.0", host="h", active_jobs=0, wait_seconds=0, lane_health={"codex": "healthy"}))
                 self.assertTrue(old_client.heartbeat("l-up", "w-up", version="3.8.0", host="h", active_jobs=1, lanes=["codex"], lane_health={"codex": "healthy"})["ok"])
                 self.assertEqual([(p, "lane_health" in b) for p, b in old_cp.requests], [("/worker/claim", True), ("/worker/claim", False), ("/worker/heartbeat", False)])
+
+    def test_deterministic_worker_id_across_restarts_installs_and_explicit_override(self) -> None:
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home_a, home_b = root / "home-a", root / "home-b"
+            env_a, env_b = root / "install-a/worker.env", root / "install-b/worker.env"
+            for ef in (env_a, env_b):
+                ef.parent.mkdir(parents=True, mode=0o700)
+                ef.write_text(f"CODE_MOWER_WORKER_TOKEN={SYNTHETIC_CRED}\n", encoding="utf-8")
+                os.chmod(ef, 0o600)
+            # Same host+install stays identical across different PIDs; distinct homes/install roots get distinct IDs.
+            with mock.patch.object(worker.os, "getpid", return_value=11111):
+                wid_pid1 = worker.default_worker_id(host="MacStudio.local", env_file=env_a)
+            with mock.patch.object(worker.os, "getpid", return_value=22222):
+                wid_pid2 = worker.default_worker_id(host="MacStudio.local", env_file=env_a)
+            wid_env_b = worker.default_worker_id(host="MacStudio.local", env_file=env_b)
+            wid_home_a = worker.default_worker_id(host="MacStudio.local", home=home_a)
+            wid_home_b = worker.default_worker_id(host="MacStudio.local", home=home_b)
+            self.assertEqual(wid_pid1, wid_pid2)
+            self.assertNotEqual(wid_pid1, wid_env_b)
+            self.assertNotEqual(wid_home_a, wid_home_b)
+            self.assertTrue(wid_pid1.startswith("MacStudio.local-") and len(wid_pid1.rsplit("-", 1)[1]) == 8)
+            for raw_host in ("", "..___..", "_bad..host_", "x" * 150):
+                wid_edge = worker.default_worker_id(host=raw_host, install_root=home_a)
+                self.assertEqual(worker.validate_worker_id(wid_edge), wid_edge)
+            # run_worker_main produces the same default worker_id across restarts (different PIDs) and honors explicit --worker-id.
+            seen_wids, orig_run = [], worker.WorkerDaemon.run
+            try:
+                worker.WorkerDaemon.run = lambda self, *, once=False: (seen_wids.append(self.worker_id) or [])  # type: ignore[method-assign]
+                with mock.patch.dict(os.environ, {"HOME": str(home_a)}, clear=False), mock.patch.object(worker.socket, "gethostname", return_value="MacStudio.local"):
+                    with mock.patch.object(worker.os, "getpid", return_value=31001):
+                        self.assertEqual(worker.run_worker_main(["--control-plane-url", "https://cp.example.com", "--env-file", str(env_a), "--once", "--lanes", "codex"]), 0)
+                    with mock.patch.object(worker.os, "getpid", return_value=42002):
+                        self.assertEqual(worker.run_worker_main(["--control-plane-url", "https://cp.example.com", "--env-file", str(env_a), "--once", "--lanes", "codex"]), 0)
+                    self.assertEqual(worker.run_worker_main(["--control-plane-url", "https://cp.example.com", "--env-file", str(env_b), "--once", "--lanes", "codex"]), 0)
+                    self.assertEqual(worker.run_worker_main(["--control-plane-url", "https://cp.example.com", "--env-file", str(env_a), "--worker-id", "explicit-custom-1", "--once", "--lanes", "codex"]), 0)
+            finally:
+                worker.WorkerDaemon.run = orig_run  # type: ignore[method-assign]
+            self.assertEqual(seen_wids, [wid_pid1, wid_pid1, wid_env_b, "explicit-custom-1"])
 if __name__ == "__main__": unittest.main()  # noqa: E701

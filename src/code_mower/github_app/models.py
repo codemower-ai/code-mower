@@ -207,7 +207,7 @@ class PrReconcileResult:
     head_sha: str
     source: str
     profile: str
-    status: str  # "published" | "skipped_unchanged" | "skipped_fresh" | "deferred_rate_limit" | "shadow_observed" | "pr_closed" | "halted" | "error" | "head_moving" | "dispatched"
+    status: str  # "published" | "skipped_unchanged" | "skipped_fresh" | "deferred_rate_limit" | "shadow_observed" | "pr_closed" | "halted" | "quarantined" | "error" | "head_moving" | "dispatched"
     verdict: GateVerdict | None = None
     publish_result: StatusPublishResult | None = None
     stale_expected_head: bool = False

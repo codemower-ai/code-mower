@@ -2228,6 +2228,65 @@ class CliServerAndPackagingTests(unittest.TestCase):
             http_server.server_close()
             thread.join(timeout=5.0)
 
+    def test_readyz_stays_healthy_when_only_open_pr_is_contract_error_quarantined(self) -> None:
+        from code_mower import builder_lineage
+        from code_mower.github_app.reconciler import PollSweepReport, PrReconcileResult, RepoPollResult
+        server = FakeGitHubServer(profile_name="shadow")
+        server.set_pr("acme/only-repo", 7, head_sha=SHA_A, labels=("builder:codex",))
+        cfg = _make_config(profile_name="shadow", repos=("acme/only-repo",))
+        prov = InstallationTokenProvider(cfg, transport=server.auth_transport, signer=_dummy_signer, clock=server.clock)
+        cli = GitHubAppClient(prov, transport=server.api_transport, clock=server.clock, sleep=server.clock.sleep)
+        rec = Reconciler(cli, webhook_secret=WEBHOOK_HMAC_FIXTURE, clock=server.clock)
+        rec.reconcile_pr = lambda *_a, **_kw: (_ for _ in ()).throw(builder_lineage.ContractError("bad CODE_MOWER_BUILDER trailer"))  # type: ignore[method-assign]
+        poll_status = github_app_cli.BackgroundPollStatus(clock=server.clock)
+        http_server = github_app_cli.create_webhook_http_server(rec, host="127.0.0.1", port=0, poll_status=poll_status)
+        port = http_server.server_address[1]
+        thread = threading.Thread(target=http_server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def _get(path: str) -> tuple[int, dict[str, Any]]:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request("GET", path)
+                    resp = conn.getresponse()
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+                finally:
+                    conn.close()
+
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with self.assertLogs("code_mower.github_app.poller", level="WARNING"):
+                github_app_cli.run_background_poll_cycle(rec, poll_status, out_stream=out_buf, err_stream=err_buf)
+            code_q, body_q = _get("/readyz")
+            self.assertEqual((code_q, body_q["status"], _get("/healthz")[0], poll_status.is_healthy, poll_status.is_ready, poll_status.has_degraded_repos, body_q["poll_loop"]["quarantined_prs"], body_q["repositories"][github_app_cli.repo_health_key("acme/only-repo")]["status"], body_q["repositories"][github_app_cli.repo_health_key("acme/only-repo")]["quarantined_prs"], err_buf.getvalue()), (200, "ok", 200, True, True, False, 1, "ok", 1, ""))
+            self.assertNotIn("acme/only-repo", json.dumps(body_q))
+            # One-shot `reconcile --once` still exits non-zero when a PR is quarantined, while resident /readyz stays healthy.
+            with self.assertLogs("code_mower.github_app.poller", level="WARNING"), redirect_stdout(io.StringIO()):
+                rc_once = github_app_cli.main(["reconcile", "--once"], reconciler=rec, env={})
+            self.assertEqual(rc_once, 1)
+            # Quarantined PR must NOT mask a real API failure on another repo or the same repo.
+            quarantined_plus_api_err = PollSweepReport(
+                schema="code_mower.githubAppPollSweep.v1", profile="shadow", observed_at="2026-12-14T00:00:00Z", halted=False,
+                repositories=(
+                    RepoPollResult(repo="acme/only-repo", status="reconciled", not_modified=False, etag=None, open_pr_count=1, pr_results=(PrReconcileResult(repo="acme/only-repo", pr_number=7, head_sha=SHA_A, source="poll", profile="shadow", status="quarantined", error="lineage_contract_error"),)),
+                    RepoPollResult(repo="acme/bad-repo", status="error", not_modified=False, etag=None, open_pr_count=0, error="HTTP 502"),
+                ),
+            )
+            self.assertEqual(poll_status.record_sweep_report(quarantined_plus_api_err)[0], "error")
+            self.assertEqual((_get("/readyz")[0], _get("/readyz")[1]["status"], _get("/readyz")[1]["poll_loop"]["quarantined_prs"]), (503, "degraded", 1))
+            same_repo_mixed = PollSweepReport(
+                schema="code_mower.githubAppPollSweep.v1", profile="shadow", observed_at="2026-12-14T00:00:00Z", halted=False,
+                repositories=(RepoPollResult(repo="acme/only-repo", status="reconciled", not_modified=False, etag=None, open_pr_count=2, pr_results=(
+                    PrReconcileResult(repo="acme/only-repo", pr_number=7, head_sha=SHA_A, source="poll", profile="shadow", status="quarantined", error="lineage_contract_error"),
+                    PrReconcileResult(repo="acme/only-repo", pr_number=8, head_sha=SHA_B, source="poll", profile="shadow", status="error", error="HTTP 502"),
+                )),),
+            )
+            self.assertEqual(poll_status.record_sweep_report(same_repo_mixed)[0], "error")
+            self.assertEqual((_get("/readyz")[0], _get("/readyz")[1]["status"], _get("/readyz")[1]["repositories"][github_app_cli.repo_health_key("acme/only-repo")]["status"]), (503, "degraded", "degraded"))
+        finally:
+            http_server.shutdown()
+            http_server.server_close()
+            thread.join(timeout=5.0)
+
     def test_per_repo_publish_mode_and_shadow_context_single_writer(self) -> None:
         self.assertEqual(parse_repo_allowlist_modes("acme/a,acme/b", profile=PROFILE_ACTIVE)[1], {"acme/a": "active", "acme/b": "active"})
         self.assertEqual(parse_repo_allowlist_modes("acme/a:active,acme/b", profile=PROFILE_ACTIVE)[1], {"acme/a": "active", "acme/b": "shadow"})

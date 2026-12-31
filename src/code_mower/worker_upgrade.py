@@ -512,7 +512,8 @@ def _wait_draining_worker_ready(
     target_version: str, drain_resp: Mapping[str, Any], pre_upgrade_seen: Mapping[str, float],
     pre_upgrade_online: Collection[str] | None = None,
     inferred_new_pid: int | None = None, host_aliases: Collection[str] | None = None,
-    expected_lanes: Collection[str] | None = None, on_resolved_wid: Callable[[str], Any] | None = None,
+    expected_lanes: Collection[str] | None = None, expected_install_suffix: str | None = None,
+    on_resolved_wid: Callable[[str], Any] | None = None,
     allow_insecure_localhost: bool, deadline: float, sleep: Callable[[float], Any], monotonic: Callable[[], float],
 ) -> tuple[float | None, float | None, str | None, bool, bool]:
     """Wait while drain is active until upgraded worker reports a fresh idle heartbeat at target_version."""
@@ -562,9 +563,6 @@ def _wait_draining_worker_ready(
                 is_drained, _ = worker_drain.is_target_drained(st, worker_id=wid)
                 all_rows = [w for w in st["workers"] if isinstance(w, Mapping)]
                 old_row = next((w for w in all_rows if new_wid != old_wid and w.get("worker_id") == old_wid), None)
-                if old_row is not None and (o_seen := _finite_float(old_row.get("last_seen_at"))) is not None:
-                    max_old_seen = max(max_old_seen, o_seen)
-                    min_seen = max(min_seen, o_seen)
                 old_offline = (new_wid == old_wid) or (old_row is not None and _is_confirmed_offline(old_row) and (o_seen := _finite_float(old_row.get("last_seen_at"))) is not None and o_seen >= max_old_seen)
                 for row in all_rows:
                     if row.get("worker_id") in (new_wid, locked_wid) and not _is_online_row(row) and (off_seen := _finite_float(row.get("last_seen_at"))) is not None:
@@ -572,18 +570,42 @@ def _wait_draining_worker_ready(
                 target_row: Mapping[str, Any] | None = None
                 resolved_wid: str | None = None
                 if new_wid != old_wid and type(inferred_new_pid) is int and inferred_new_pid > 0:
-                    old_parsed = worker_service._parse_worker_pid_suffix(old_wid)
-                    new_parsed = worker_service._parse_worker_pid_suffix(new_wid)
+                    old_parsed = worker_service._parse_worker_pid_suffix(old_wid) or worker_service._parse_worker_install_suffix(old_wid)
+                    new_parsed = worker_service._parse_worker_pid_suffix(new_wid) or worker_service._parse_worker_install_suffix(new_wid)
                     alias_list = [h.strip() for h in host_aliases if isinstance(h, str) and h.strip()] if (host_aliases is not None and not isinstance(host_aliases, (str, bytes))) else []
                     host_hints = tuple(dict.fromkeys([*alias_list, *(p[0] for p in (new_parsed, old_parsed) if p is not None)]))
                     norm_lanes = ([x.strip() for x in expected_lanes if isinstance(x, str) and x.strip()] if not isinstance(expected_lanes, (str, bytes)) else []) if expected_lanes is not None else None
                     fb_row, fb_wid, _ = worker_service._match_online_worker(all_rows, new_wid, inferred_pid=inferred_new_pid, local_hosts=host_hints, expected_lanes=norm_lanes)
-                    if fb_row is not None and fb_wid is not None and fb_wid != old_wid and fb_wid not in pre_online_set:
+                    if fb_row is None and worker_service._parse_worker_pid_suffix(new_wid) is not None and expected_install_suffix:
+                        det_matches: list[tuple[Mapping[str, Any], str]] = []
+                        for row in all_rows:
+                            raw_cid = row.get("worker_id")
+                            if not (_is_online_row(row) and _ver_matches(row, target_version) and isinstance(raw_cid, str) and raw_cid == raw_cid.strip()):
+                                continue
+                            try:
+                                valid_cid = worker.validate_worker_id(raw_cid)
+                            except worker.WorkerError:
+                                continue
+                            if valid_cid == old_wid or valid_cid in pre_online_set:
+                                continue
+                            if (p_inst := worker_service._parse_worker_install_suffix(valid_cid)) is not None and p_inst[1] == expected_install_suffix and worker_service._host_and_lanes_match(row, p_inst[0], hints=host_hints, expected_lanes=norm_lanes):
+                                det_matches.append((row, valid_cid))
+                        if len(det_matches) == 1:
+                            fb_row, fb_wid = det_matches[0]
+                    same_install_wid = (
+                        fb_wid == old_wid
+                        and (o_inst := worker_service._parse_worker_install_suffix(old_wid)) is not None
+                        and (n_inst := worker_service._parse_worker_install_suffix(new_wid)) is not None
+                        and o_inst[1] == n_inst[1]
+                    )
+                    if fb_row is not None and fb_wid is not None and (same_install_wid or (fb_wid != old_wid and fb_wid not in pre_online_set)):
                         if fb_wid in pre_upgrade_seen:
                             if (fb_base := _finite_float(pre_upgrade_seen[fb_wid])) is None:
                                 return None, max_old_seen, f"invalid pre-upgrade heartbeat baseline for worker {fb_wid!r}", False, confirmed_drain
                             min_seen = max(min_seen, fb_base)
                         target_row, resolved_wid = fb_row, fb_wid
+                        if same_install_wid:
+                            old_offline = True
                         if fb_wid != locked_wid:
                             locked_wid, need_barrier = fb_wid, True
                 else:
@@ -592,6 +614,10 @@ def _wait_draining_worker_ready(
                     resolved_wid = new_wid if target_row is not None else None
                     if target_row is not None and locked_wid != new_wid:
                         locked_wid, need_barrier = new_wid, True
+                if old_row is not None and resolved_wid != old_wid and (o_seen := _finite_float(old_row.get("last_seen_at"))) is not None:
+                    max_old_seen = max(max_old_seen, o_seen)
+                    min_seen = max(min_seen, o_seen)
+                    old_offline = _is_confirmed_offline(old_row) and o_seen >= max_old_seen
                 seen = _finite_float(target_row.get("last_seen_at")) if target_row is not None else None
                 ready = bool(is_drained and old_offline and target_row is not None and seen is not None and _is_online_row(target_row) and target_row.get("draining") is True and target_row.get("drained") is True and type(target_row.get("in_flight_jobs")) is int and target_row["in_flight_jobs"] == 0 and type(target_row.get("active_jobs")) is int and target_row["active_jobs"] == 0 and _ver_matches(target_row, target_version))
                 if not ready:
@@ -1042,8 +1068,10 @@ def upgrade_worker_safely(
                         assert session.drain_resp is not None
                         svc_post = u_res.get("service") if isinstance(u_res, Mapping) else None
                         svc_pid = svc_post.get("pid") if isinstance(svc_post, Mapping) else None
-                        parsed_cand = worker_service._parse_worker_pid_suffix(cand_wid)
-                        inferred_new_pid = svc_pid if (isinstance(svc_post, Mapping) and svc_post.get("worker_id_pinned") is not True and type(svc_pid) is int and svc_pid > 0 and cand_wid != old_wid and parsed_cand is not None and parsed_cand[1] == svc_pid) else None
+                        parsed_cand_pid = worker_service._parse_worker_pid_suffix(cand_wid)
+                        parsed_cand_inst = worker_service._parse_worker_install_suffix(cand_wid)
+                        cand_is_inferred = (parsed_cand_pid is not None and parsed_cand_pid[1] == svc_pid) or (parsed_cand_inst is not None)
+                        inferred_new_pid = svc_pid if (isinstance(svc_post, Mapping) and svc_post.get("worker_id_pinned") is not True and type(svc_pid) is int and svc_pid > 0 and cand_wid != old_wid and cand_is_inferred) else None
                         post_hosts = [h.strip() for h in svc_post.get("local_hosts", ()) if isinstance(h, str) and h.strip()] if (isinstance(svc_post, Mapping) and isinstance(svc_post.get("local_hosts"), list)) else []
                         host_aliases = list(dict.fromkeys([*post_hosts, *observer.local_hosts]))
                         if isinstance(svc_post, Mapping) and "lanes" in svc_post:
@@ -1051,8 +1079,11 @@ def upgrade_worker_safely(
                             exp_lanes = list(worker_service.DEFAULT_LANES) if raw_pl is None else [x.strip() for x in raw_pl]
                         else:
                             exp_lanes = observer.lanes
+                        raw_svc_env = svc_post.get("env_file") if isinstance(svc_post, Mapping) else None
+                        norm_svc_env = (os.path.realpath(os.path.abspath(raw_svc_env.strip())) if ssh_host is None else raw_svc_env.strip()) if (isinstance(raw_svc_env, str) and raw_svc_env.strip()) else None
+                        exp_inst_suffix = hashlib.sha256(norm_svc_env.encode("utf-8")).hexdigest()[:8] if norm_svc_env else None
                         resolved_new: list[str] = []
-                        ready_seen, obs_old_seen, ready_err, lost_post, drain_confirmed_post = _wait_draining_worker_ready(eff_status_fn, norm_cp_url, clean_tok, wid=wid, old_wid=old_wid, new_wid=cand_wid, target_version=valid_ver, drain_resp=session.drain_resp, pre_upgrade_seen=observer.seen, pre_upgrade_online=observer.online, inferred_new_pid=inferred_new_pid, host_aliases=host_aliases, expected_lanes=exp_lanes, on_resolved_wid=resolved_new.append, allow_insecure_localhost=eff_allow_loc, deadline=settle_deadline, sleep=sleep, monotonic=monotonic)
+                        ready_seen, obs_old_seen, ready_err, lost_post, drain_confirmed_post = _wait_draining_worker_ready(eff_status_fn, norm_cp_url, clean_tok, wid=wid, old_wid=old_wid, new_wid=cand_wid, target_version=valid_ver, drain_resp=session.drain_resp, pre_upgrade_seen=observer.seen, pre_upgrade_online=observer.online, inferred_new_pid=inferred_new_pid, host_aliases=host_aliases, expected_lanes=exp_lanes, expected_install_suffix=exp_inst_suffix, on_resolved_wid=resolved_new.append, allow_insecure_localhost=eff_allow_loc, deadline=settle_deadline, sleep=sleep, monotonic=monotonic)
                         if lost_post:
                             drain_lost = True
                         if obs_old_seen is not None:
