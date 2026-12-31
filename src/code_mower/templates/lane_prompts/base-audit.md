@@ -22,8 +22,10 @@ Review discipline:
   finding's stable `Finding ID`, or when `scope=topic` and `resolves` equals
   the finding title verbatim. Do not use prefix, substring, detail-only, or
   file-line-only matches. If it matches, report it only as P3 with the wording
-  `acknowledged by decision <id>` and never block on it. Report unauthorized
-  decision markers from the registry context as P3 `unauthorized decision marker`.
+  `acknowledged by decision <id>` and never block on it. Only when the trusted
+  decision registry context explicitly lists unauthorized decision markers,
+  report at most one consolidated P3 `unauthorized decision marker` finding
+  (never flag trusted decisions or comments not listed as unauthorized).
 - If you contradict a prior verdict from your same audit lane on the same PR,
   cite the prior verdict and the concrete code, context, or requirement change
   that justifies the different result.

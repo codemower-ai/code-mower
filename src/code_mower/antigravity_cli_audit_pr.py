@@ -1058,7 +1058,14 @@ def format_antigravity_audit_comment(
         parts.append(f"\n{summary}\n")
     if isinstance(findings, list) and findings:
         lines = ["\n### Findings\n"]
-        ordered = ([f for f in findings if isinstance(f, Mapping) and str(f.get("severity") or "").strip().upper() in blocker_severities] + [f for f in findings if not (isinstance(f, Mapping) and str(f.get("severity") or "").strip().upper() in blocker_severities)]) if (blocker_severities is not None and verdict_upper == "BLOCKED") else findings
+        _sev_rank = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+        ordered = sorted(
+            findings,
+            key=lambda f: (
+                0 if (blocker_severities is not None and verdict_upper == "BLOCKED" and isinstance(f, Mapping) and str(f.get("severity") or "").strip().upper() in blocker_severities) else 1,
+                _sev_rank.get(str(f.get("severity") or "").strip().upper(), 4) if isinstance(f, Mapping) else 4,
+            ),
+        )
         for item in ordered[:50]:
             if not isinstance(item, Mapping):
                 continue

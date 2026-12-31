@@ -917,6 +917,7 @@ def _exec_lane_job_with_token(canonical: str, *, token: str, gh_cfg: str | None,
             eff_b = res.parsed.blocker_severities if res.parsed else None
             omit_p2 = res.verdict == "BLOCKED" and eff_b is not None and "P2" not in eff_b and (t_blockers is None or "P2" in t_blockers)
             findings = [normalize_structured_finding(it, lane=canonical, roots=wt_roots) if isinstance(it, Mapping) else it for it in raw_list if not (omit_p2 and isinstance(it, Mapping) and str(it.get("severity") or "").strip().upper() == "P2")]
+            findings.sort(key=lambda it: publication.FINDING_SEVERITY_RANK.get(str(it.get("severity") or "").strip().upper(), 4) if isinstance(it, Mapping) else 4)
             if tel_effort is None and not explicit_effort:
                 with suppress(Exception): tel_effort = sanitize_telemetry_effort(effort_tier.resolve_trusted_effort_for_git_diff(repo_path, verified_base, head_sha, run_git, path_profile_rules=path_rules or None))  # noqa: E701
                 if tel_effort is None and canonical == "claude": tel_effort = sanitize_telemetry_effort(claude_audit_pr.DEFAULT_CLAUDE_EFFORT)  # noqa: E701
@@ -937,6 +938,7 @@ def _exec_lane_job_with_token(canonical: str, *, token: str, gh_cfg: str | None,
             raw_list = list(v_obj.get("findings") or []) if isinstance(v_obj.get("findings"), list) else []
             omit_p2 = docs_only_applied and verdict_upper == "BLOCKED" and "P2" not in eff_blockers
             findings = [normalize_structured_finding(it, lane=_FINDING_ID_LANES["antigravity"], roots=wt_roots) if isinstance(it, Mapping) else it for it in raw_list if not (omit_p2 and isinstance(it, Mapping) and str(it.get("severity") or "").strip().upper() == "P2")]
+            findings.sort(key=lambda it: publication.FINDING_SEVERITY_RANK.get(str(it.get("severity") or "").strip().upper(), 4) if isinstance(it, Mapping) else 4)
             tel_model = sanitize_telemetry_model(payload.get("model")) or _resolve_lane_env(_LANE_MODEL_ENV_KEYS, sanitize_telemetry_model, "antigravity", os.environ) or sanitize_telemetry_model(agy.DEFAULT_ANTIGRAVITY_MODEL)
             tel_effort = sanitize_telemetry_effort(payload.get("effort")) or sanitize_telemetry_effort(agy_effort) or _resolve_lane_env(_LANE_EFFORT_ENV_KEYS, sanitize_telemetry_effort, "antigravity", os.environ)
             semantic = {"lane_id": "antigravity", "repo": repo, "pr_number": pr_number, "head_sha_start": str(payload.get("head_sha") or ""), "head_sha_end": str(payload.get("head_sha_end") or payload.get("head_sha") or ""), "verdict": verdict_upper, "findings": findings, "findings_total": len(findings), "include_structured_findings": include_findings, "diff_truncated": diag.get("diff_truncated") is not False, "returncode": payload.get("returncode")}

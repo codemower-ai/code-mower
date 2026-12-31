@@ -1763,6 +1763,58 @@ class CodexAuditPrTests(unittest.TestCase):
             self.assertEqual((diag_over.unified_context_lines, wrap_over.unified_context_lines), (3, 3))
             self.assertTrue(diag_over.was_truncated and wrap_over.was_truncated)
 
+    def test_decision_registry_empty_authorities_skips_unauthorized_warnings(self) -> None:
+        comments = [
+            {
+                "id": 77,
+                "user": {"login": "repo-owner"},
+                "body": '<!-- CODE_MOWER_DECISION: id=D-1 scope=topic resolves=protected_path by=owner head_sha=' + ("a" * 40) + " -->",
+            }
+        ]
+        with mock.patch.object(cap, "fetch_issue_comments", return_value=comments):
+            self.assertEqual(cap._decision_registry_context("owner/repo", 42, token="tok", authorities=()), "")
+
+    def test_parse_structured_codex_verdict_sorts_blockers_ahead_of_p3_before_truncation(self) -> None:
+        p3s = [{"severity": "P3", "title": f"Advisory note {i}", "file": "src/app.py", "line": i, "detail": "Minor nit."} for i in range(1, 56)]
+        blockers = [
+            {"severity": "P2", "title": "Second tier bug A", "file": "src/app.py", "line": 70, "detail": "Concrete defect A."},
+            {"severity": "P0", "title": "Critical auth bypass", "file": "src/app.py", "line": 71, "detail": "Critical defect."},
+            {"severity": "P2", "title": "Second tier bug B", "file": "src/app.py", "line": 72, "detail": "Concrete defect B."},
+            {"severity": "P1", "title": "Crash on empty body", "file": "src/app.py", "line": 73, "detail": "Crash defect."},
+        ]
+        parsed = cap.parse_structured_codex_verdict(
+            {"schema": cap.CODEX_AUDIT_SCHEMA_ID, "verdict": "blocked", "summary": "Blockers after P3s.", "findings": p3s + blockers}
+        )
+        self.assertEqual(parsed.verdict, "BLOCKED")
+        self.assertEqual(
+            [(f["severity"], f["title"]) for f in parsed.structured_findings[:5]],
+            [
+                ("P0", "Critical auth bypass"),
+                ("P1", "Crash on empty body"),
+                ("P2", "Second tier bug A"),
+                ("P2", "Second tier bug B"),
+                ("P3", "Advisory note 1"),
+            ],
+        )
+        self.assertTrue(parsed.findings[0].startswith("- [P0] Critical auth bypass"))
+        for title in ("Critical auth bypass", "Crash on empty body", "Second tier bug A", "Second tier bug B"):
+            self.assertIn(title, parsed.prose)
+        self.assertLess(parsed.prose.index("Second tier bug B"), parsed.prose.index("Advisory note 1"))
+        small = cap.parse_structured_codex_verdict(
+            {"schema": cap.CODEX_AUDIT_SCHEMA_ID, "verdict": "blocked", "summary": "15 P3s and 2 P2s.", "findings": p3s[:15] + [blockers[0], blockers[2]]}
+        )
+        small_extracted = cap.code_mower_decisions.extract_audit_findings(small.prose, lane="codex")
+        self.assertEqual([f.severity for f in small_extracted[:3]], ["P2", "P2", "P3"])
+        self.assertEqual([f.title for f in small_extracted[:2]], ["Second tier bug A", "Second tier bug B"])
+        # A finding whose title/file yields no stable finding_id must mark the findings marker incomplete (fail closed).
+        unidentifiable = cap.parse_structured_codex_verdict(
+            {"schema": cap.CODEX_AUDIT_SCHEMA_ID, "verdict": "blocked", "summary": "Two P2s, one unidentifiable.", "findings": [
+                {"severity": "P2", "title": "Valid blocker", "file": "src/app.py", "line": 10, "detail": "Real bug."},
+                {"severity": "P2", "title": "---", "file": "src/app.py", "line": 11, "detail": "Punctuation title."},
+            ]}
+        )
+        self.assertEqual(cap.code_mower_decisions.extract_audit_findings(unidentifiable.prose, lane="codex"), ())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1288,6 +1288,56 @@ class ClaudeAuditPrTests(unittest.TestCase):
                 e_ctx = cap._build_diff_context(repo, 5, e_base, 100, e_head, 300)
             self.assertEqual((e_ctx.was_truncated, e_ctx.omitted_deleted_files), (False, 0))
 
+    def test_decision_registry_empty_authorities_skips_unauthorized_warnings(self) -> None:
+        comments = [
+            {
+                "id": 77,
+                "user": {"login": "repo-owner"},
+                "body": '<!-- CODE_MOWER_DECISION: id=D-1 scope=topic resolves=protected_path by=owner head_sha=' + ("a" * 40) + " -->",
+            }
+        ]
+        with mock.patch.object(cap, "fetch_issue_comments", return_value=comments):
+            self.assertEqual(cap._decision_registry_context("owner/repo", 42, token="tok", authorities=()), "")
+
+    def test_parse_structured_claude_verdict_sorts_blockers_ahead_of_p3_before_truncation(self) -> None:
+        p3s = [_finding(severity="P3", file="src/app.py", line=i, title=f"Advisory note {i}") for i in range(1, 56)]
+        blockers = [
+            _finding(severity="P2", file="src/app.py", line=70, title="Second tier bug A"),
+            _finding(severity="P0", file="src/app.py", line=71, title="Critical auth bypass"),
+            _finding(severity="P2", file="src/app.py", line=72, title="Second tier bug B"),
+            _finding(severity="P1", file="src/app.py", line=73, title="Crash on empty body"),
+        ]
+        parsed = cap.parse_structured_claude_verdict(_payload(verdict="blocked", summary="Blockers found after many P3s.", findings=p3s + blockers))
+        self.assertEqual(parsed.verdict, "BLOCKED")
+        self.assertEqual(
+            [(f["severity"], f["title"]) for f in parsed.findings[:5]],
+            [
+                ("P0", "Critical auth bypass"),
+                ("P1", "Crash on empty body"),
+                ("P2", "Second tier bug A"),
+                ("P2", "Second tier bug B"),
+                ("P3", "Advisory note 1"),
+            ],
+        )
+        extracted = cap.code_mower_decisions.extract_audit_findings(parsed.prose, lane="claude")
+        self.assertEqual(extracted, ())  # truncated marker (50 of 59) is complete=False, fails closed for auto-coverage
+        for title in ("Critical auth bypass", "Crash on empty body", "Second tier bug A", "Second tier bug B"):
+            self.assertIn(title, parsed.prose)
+        self.assertLess(parsed.prose.index("Second tier bug B"), parsed.prose.index("Advisory note 1"))
+        # Under the 50-finding render limit (15 P3s + 2 P2s), marker is complete and sorted.
+        small = cap.parse_structured_claude_verdict(_payload(verdict="blocked", summary="15 P3s and 2 P2s.", findings=p3s[:15] + [blockers[0], blockers[2]]))
+        small_extracted = cap.code_mower_decisions.extract_audit_findings(small.prose, lane="claude")
+        self.assertEqual([f.severity for f in small_extracted[:3]], ["P2", "P2", "P3"])
+        self.assertEqual([f.title for f in small_extracted[:2]], ["Second tier bug A", "Second tier bug B"])
+        # A finding whose title/file yields no stable finding_id must mark the findings marker incomplete (fail closed).
+        unidentifiable = cap.parse_structured_claude_verdict(
+            _payload(verdict="blocked", summary="Two P2s, one unidentifiable.", findings=[
+                _finding(severity="P2", file="src/app.py", line=10, title="Valid blocker"),
+                _finding(severity="P2", file="src/app.py", line=11, title="---"),
+            ])
+        )
+        self.assertEqual(cap.code_mower_decisions.extract_audit_findings(unidentifiable.prose, lane="claude"), ())
+
 
 if __name__ == "__main__":
     unittest.main()

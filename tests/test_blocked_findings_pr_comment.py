@@ -388,6 +388,31 @@ class BlockedFindingsPrCommentTests(unittest.TestCase):
         try: self.assertFalse(pr_comments._schedule_pr_comment_sync(lambda *_a: True, _verdict("blocked", head_sha=SHA_A, findings=(FINDING_1,)), {}))  # noqa: E701
         finally: pr_comments._COMMENT_SYNC_SLOTS = orig_slots  # noqa: E701
 
+    def test_pr_comment_sorts_blockers_ahead_of_p3_even_under_truncation(self) -> None:
+        p3_a = {"finding_id": "codex:aaaaaaaaaaaaaaaaaaaa", "severity": "P3", "file": "src/a.py", "line": 1, "title": "Advisory first"}
+        p3_b = {"finding_id": "codex:bbbbbbbbbbbbbbbbbbbb", "severity": "P3", "file": "src/b.py", "line": 2, "title": "Advisory second"}
+        v_unsorted = _verdict("blocked", findings=(p3_a, p3_b, FINDING_2, FINDING_1))
+        body = pr_comments.render_blocked_findings_pr_comment(v_unsorted)
+        assert body is not None
+        self.assertLess(body.index("| F1 | P1 |"), body.index("| F2 | P2 |"))
+        self.assertLess(body.index("| F2 | P2 |"), body.index("| codex:aaaaaaaaaaaaaaaaaaaa | P3 |"))
+
+        # Explicit unsorted Markdown table exceeding MAX_BLOCKED_FINDINGS_COMMENT_CHARS still keeps P2 rows at top!
+        p3_rows = [f"| codex:{i:020x} | P3 | `src/p3_{i}.py` | {i} | " + ("x" * 180) + " |" for i in range(1, 120)]
+        p2_rows = [
+            "| codex:11111111111111111111 | P2 | `src/core.py` | 42 | Blocking bug alpha |",
+            "| codex:22222222222222222222 | P2 | `src/core.py` | 84 | Blocking bug beta |",
+        ]
+        raw_table = "### Findings\n\n| ID | Severity | File | Line | Title |\n| --- | --- | --- | --- | --- |\n" + "\n".join(p3_rows + p2_rows)
+        truncated = pr_comments.render_blocked_findings_pr_comment(v_unsorted, findings_text=raw_table)
+        assert truncated is not None
+        self.assertLessEqual(len(truncated), pr_comments.MAX_BLOCKED_FINDINGS_COMMENT_CHARS)
+        self.assertIn("| codex:11111111111111111111 | P2 |", truncated)
+        self.assertIn("| codex:22222222222222222222 | P2 |", truncated)
+        self.assertLess(truncated.index("Blocking bug alpha"), truncated.index("Blocking bug beta"))
+        self.assertLess(truncated.index("Blocking bug beta"), truncated.index("src/p3_1.py"))
+        self.assertIn("Findings table truncated", truncated)
+
 
 if __name__ == "__main__":
     unittest.main()
