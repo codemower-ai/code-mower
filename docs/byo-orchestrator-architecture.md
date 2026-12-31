@@ -86,7 +86,7 @@ redundant legacy local choreography.
 
 | Option | Mechanism | Cross-Clone Visibility | Operational Overhead | Verdict |
 | --- | --- | --- | --- | --- |
-| **(A) Create-only remote branch reservation** | Atomic create-if-absent ref creation via GitHub Refs API (`POST /repos/{owner}/{repo}/git/refs`, failing closed with HTTP `422` if the ref already exists, unlike bare `git push` or zero-OID `--force-with-lease` on an identical SHA) using `<vendor>/<task-id>` or `cm-claim/<vendor>/<task-id>` | High (Git remote refs visible to every clone/host) | Very low (reuses Git + PRs) | **Recommended** (optional `v4.3.0` CLI/dispatch helper; never in `v4.2.0` Observe MCP) |
+| **(A) Create-only remote branch reservation** | Atomic create-if-absent ref creation via GitHub Refs API (`POST /repos/{owner}/{repo}/git/refs`, failing closed with HTTP `422` if the ref already exists, unlike bare `git push` or zero-OID `--force-with-lease` on an identical SHA) using `<vendor>/<task-id>` | High (Git remote refs visible to every clone/host) | Very low (reuses Git + PRs) | **Recommended** (optional `v4.3.0` CLI/dispatch helper; never in `v4.2.0` Observe MCP) |
 | **(B) Local `session_lease.py`** | `.code-mower/` lock file anchored to one working copy | None across separate clones or workstations | Minimal | Retain for single-checkout safety only |
 | **(C) `work_orders.py` / GitHub Issues** | Local JSON store or issue-comment locks | High for Issues; local-only for JSON | High (store drift / issue spam) | **Reject** for pre-commit locking; GitHub PRs remain the delivery record |
 
@@ -190,11 +190,12 @@ path, GitHub issue URL, or human spec. **Hard invariant:** accepting a design
 memo approves its text only—it **never** authorizes implementation dispatch or
 PR merging.
 
-## 6. Two-Week Dogfooding Pilot
+## 6. Compressed Dogfooding Pilot (v4.2.0 Exit Gate)
 
-Validate this workflow over two weeks on a live multi-clone secondary fleet
-repository (private Mac/iOS application repo) plus disposable failure-injection
-fixtures (never manufacturing fake production PRs):
+Validate this workflow over a compressed days-not-weeks pilot on a live
+multi-clone secondary fleet repository (private Mac/iOS application repo) plus
+disposable failure-injection fixtures (never manufacturing fake production PRs)
+as the `v4.2.0` Observe MCP exit gate:
 
 1. **Deliberation in Orchestrator A:** Record an accepted design memo and
    `code_mower.assignmentHandoff.v1` payload in one harness.
@@ -214,14 +215,19 @@ fixtures (never manufacturing fake production PRs):
    stale-SHA rejection, and `coverage.complete: false` fail-safe behavior on
    disposable fixtures.
 
-## 7. Decisions Requiring Explicit Owner Input
+## 7. Locked Owner Decisions (2026-12-31)
 
-1. **Reservation branch naming & TTL (`v4.3.0`):** Confirm `<vendor>/<task-id>`
-   vs. `cm-claim/<vendor>/<task-id>` and the default staleness threshold (e.g.,
-   `>24h` with zero changed files and no PR).
-2. **Legacy module retirement timing:** Confirm freezing or archiving
-   `work_orders.py`, `board*.py`, `supervisor*.py`, and `operator_store.py`
-   once `v4.2.0` Observe MCP ships.
-3. **Tier 1 credential policy defaults:** Confirm keeping Tier 1 scoped builder
-   credentials opt-in for `preset: solo` and default-recommended for `team` and
-   `regulated` presets.
+1. **Reservation branch naming & TTL (`v4.3.0`):** Use `<vendor>/<task-id>`
+   for create-only remote branch reservations with a `>24h` staleness warning
+   when there are zero changed files and no PR (`mower_work_in_progress`) and
+   owner-approved `code-mower doctor --fleet` cleanup (never silent
+   auto-deletion).
+2. **Legacy module freeze & retirement timing:** Freeze `work_orders.py`,
+   `board*.py`, `supervisor*.py`, and `operator_store.py` now, and retire them
+   only after `v4.2.0` MCP Observe (`code-mower mcp serve`) passes the
+   compressed dogfooding pilot—Board remains a supported user journey until
+   then.
+3. **Tier 1 credential policy defaults:** Keep Tier 1 scoped builder
+   credentials opt-in for `preset: solo` and default-recommended in
+   `code-mower doctor` for `team` and `regulated` presets, with existing
+   owner-directed decision rules unchanged.

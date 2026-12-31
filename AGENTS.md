@@ -8,7 +8,8 @@ documentation maintenance, privacy rules, and safe GitHub message handling.
 - Every agent-authored commit must end with this commit trailer, separated from
   the preceding message by a blank line (substituting your active vendor token:
   `antigravity`, `claude`, `codex`, `cursor`, `devin`, `grok-bot`,
-  `grok-build`, or `muse`):
+  `grok-build`, or `muse`; `src/code_mower/vendor_families.py` also recognizes
+  `hermes`, `gemini`, `gitar`, and `human`):
 
   ```text
   CODE_MOWER_BUILDER:<vendor>

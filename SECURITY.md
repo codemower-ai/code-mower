@@ -6,7 +6,7 @@ run configured tools, and post back to GitHub when explicitly configured.
 
 ## Supported Versions
 
-Security fixes target the latest published 1.x release and `main`. Users
+Security fixes target the latest published 4.x release (v4.1.1) and `main`. Users
 should upgrade to the newest patch release before reporting a vulnerability
 that may already be fixed.
 
@@ -41,10 +41,11 @@ Good reports include:
   keep code local, remote endpoints cannot.
 - Cloud bundle/export commands are opt-in and produce inspectable artifacts
   before upload.
-- Hosted Slack is opt-in. The v1.5.0 app is limited to one private workspace,
-  exact member/repository/private-channel bindings, and the bot `commands`
-  scope; it has no message-history, posting, file, email, event-subscription,
-  or organization-wide permission.
+- Hosted Slack is opt-in. `v4.1.1` retains the basic Slack control surface
+  introduced in `v1.5.0`, limited to one private workspace, exact
+  member/repository/private-channel bindings, and the bot `commands` scope; it
+  has no message-history, posting, file, email, event-subscription, or
+  organization-wide permission.
 - Slack command/modal text and routing identifiers cross from Slack to the
   hosted service. They may cross to the authorized supervisor/provider only
   after current policy and spend caps pass. Slack never grants provider,
@@ -57,8 +58,11 @@ Good reports include:
 - Default cloud export and upload paths must not include source code, raw
   diffs, raw model transcripts, raw stdout/stderr, auth probe output, or
   secrets.
-- Generated GitHub workflows should use least-privilege tokens and should keep
-  paid or hosted lanes manual or explicitly labeled until calibrated.
+- Repository `.code-mower/policy.yml` configuration and the Hosted Cloud Gate
+  use a least-privilege token and permission posture (short-lived
+  installation tokens with zero `contents` access by default), and any optional
+  CI or generated GitHub workflows should likewise use least-privilege tokens
+  and keep paid or hosted lanes manual or explicitly labeled until calibrated.
 
 If you find a default path that leaks source, raw diffs, raw transcripts, auth
 output, secrets, Slack request content/routing data, or an OAuth callback query,

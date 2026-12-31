@@ -1411,7 +1411,8 @@ class ReleaseHygieneTests(_ReleaseHygieneBase):
         self.assertIn("code-mower board serve --repo OWNER/REPO", quickstart)
         self.assertIn("code-mower board serve --repo OWNER/REPO --record-events", readme)
         self.assertIn("code-mower board serve --repo OWNER/REPO --record-events", quickstart)
-        self.assertIn("code-mower migration setup-drift --repo-path .", launch_surface)
+        self.assertIn("code-mower policy validate", launch_surface)
+        self.assertNotIn("migration setup-drift", launch_surface)
 
         legacy_name = "".join(("Agent", "Trail"))
         for path, text in (
@@ -1660,7 +1661,7 @@ class ReleaseHygieneTests(_ReleaseHygieneBase):
         prompt_pack_flat = " ".join(prompt_pack.split())
         self.assertIn("Claude Code Adoption Orchestrator", prompt_pack)
         self.assertIn("Start with Claude Code and Codex by default", prompt_pack_flat)
-        self.assertIn("use init --with to preserve that choice", prompt_pack_flat)
+        self.assertIn("pass session start --with to record them in the active session brief", prompt_pack_flat)
         self.assertIn("Add no unselected providers", prompt_pack_flat)
         self.assertIn("docs/install.md", prompt_pack)
         self.assertIn("docs/upgrade-existing-repo.md", prompt_pack)
