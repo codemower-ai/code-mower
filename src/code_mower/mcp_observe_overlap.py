@@ -143,16 +143,33 @@ def _list_worktrees(clone_path: Path, *, timeout: float, env: Mapping[str, str])
 
 def _default_open_prs_fetcher(repo: str, *, timeout: float = DEFAULT_GH_TIMEOUT, env: Mapping[str, str] | None = None) -> Sequence[Mapping[str, Any]]:
     valid_repo = fleet_exec.validate_repo(repo)
+    run_env = dict(os.environ if env is None else env)
     proc = subprocess.run(
-        ["gh", "pr", "list", "--repo", valid_repo, "--state", "open", "--limit", str(MAX_OPEN_PRS + 1), "--json", "number,title,headRefName,baseRefName,headRefOid,isCrossRepository,changedFiles,url,author,labels,files,updatedAt,createdAt"],
-        shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=timeout, env=dict(os.environ if env is None else env),
+        ["gh", "pr", "list", "--repo", valid_repo, "--state", "open", "--limit", str(MAX_OPEN_PRS + 1), "--json", "number,title,headRefName,baseRefName,headRefOid,isCrossRepository,changedFiles,url,author,labels,updatedAt,createdAt"],
+        shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=timeout, env=run_env,
     )
     if proc.returncode != 0 or len(proc.stdout or "") > MAX_GIT_STDOUT_BYTES:
         raise RuntimeError(f"gh pr list failed (exit {proc.returncode})")
     parsed = json.loads(proc.stdout or "[]")
     if not isinstance(parsed, list):
         raise RuntimeError("gh pr list returned non-list payload")
-    return parsed
+    enriched: list[dict[str, Any]] = []
+    for pr in parsed[:MAX_OPEN_PRS + 1]:
+        if not isinstance(pr, Mapping):
+            continue
+        item = dict(pr)
+        pr_num = item.get("number")
+        if type(pr_num) is int and pr_num > 0:
+            f_proc = subprocess.run(
+                ["gh", "api", f"repos/{valid_repo}/pulls/{pr_num}/files?per_page=100"],
+                shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=timeout, env=run_env,
+            )
+            if f_proc.returncode == 0 and len(f_proc.stdout or "") <= MAX_GIT_STDOUT_BYTES:
+                f_data = json.loads(f_proc.stdout or "[]")
+                if isinstance(f_data, list):
+                    item["files"] = f_data
+        enriched.append(item)
+    return enriched
 
 
 def _pr_changed_paths(pr: Mapping[str, Any]) -> tuple[list[str], bool]:
@@ -162,7 +179,7 @@ def _pr_changed_paths(pr: Mapping[str, Any]) -> tuple[list[str], bool]:
     paths: set[str] = set()
     for entry in raw_files:
         if isinstance(entry, Mapping):
-            for key in ("path", "previousPath", "previous_filename"):
+            for key in ("filename", "path", "previous_filename", "previousPath"):
                 if norm := _normalize_rel_path(entry.get(key)):
                     paths.add(norm)
         elif norm := _normalize_rel_path(entry):

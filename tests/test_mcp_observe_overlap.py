@@ -125,6 +125,15 @@ class McpObserveOverlapTests(unittest.TestCase):
             offline = ov.check_overlap(workspace_root=c1, mode="planned", paths=["src/no_hit.py"], fleet_config=cfg, open_prs_fetcher=_boom, env={})
             self.assertEqual((offline["status"], offline["coverage"]["complete"]), ("incomplete_coverage", False))
 
+            # Default PR fetcher enriches PRs via REST pulls/<n>/files to preserve previous_filename on renames.
+            def _fake_gh(argv, *args, **kwargs):
+                if argv[:3] == ["gh", "pr", "list"]:
+                    return subprocess.CompletedProcess(argv, 0, json.dumps([{"number": 5, "title": "Rename", "headRefName": "r", "isCrossRepository": False, "changedFiles": 1}]), "")
+                return subprocess.CompletedProcess(argv, 0, json.dumps([{"filename": "src/new_name.py", "previous_filename": "src/old_name.py"}]), "")
+            with patch("subprocess.run", side_effect=_fake_gh):
+                fetched = ov._default_open_prs_fetcher("acme/demo", env={})
+            self.assertEqual(ov._pr_changed_paths(fetched[0]), (["src/new_name.py", "src/old_name.py"], True))
+
             # Missing registered clone fails closed and invokes zero LLM binaries.
             bad_cfg = root / "fleet-missing.json"
             bad_cfg.write_text(json.dumps({"repos": ["acme/demo"], "clones": {"acme/demo": [str(c1), str(root / "gone-clone")]}}), encoding="utf-8")
