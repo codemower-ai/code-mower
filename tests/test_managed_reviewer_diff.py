@@ -62,8 +62,10 @@ class DiffCollectorTests(unittest.TestCase):
             {"filename": "src/old.py", "status": "removed", "patch": "@@ -1 +0,0 @@\n-bye", "additions": 0, "deletions": 1, "changes": 1, "contents_url": f"https://api.github.com/repos/owner/repo/contents/src/old.py?ref={BASE_SHA}"},
         ]
         page2 = [
-            {"filename": "src/a.py", "status": "added", "patch": "@@ -0,0 +1 @@\n+x = 1", "additions": 1, "deletions": 0, "changes": 1},
+            {"filename": "src/a.py", "status": "added", "patch": "@@ -0,0 +1,2 @@\n+x = 1\n+++ header_like", "additions": 2, "deletions": 0, "changes": 2},
+            {"filename": "src/doc.md", "status": "modified", "patch": "@@ -1 +1 @@\n--- old_rule\n+++ new_rule", "additions": 1, "deletions": 1, "changes": 2},
             {"filename": "src/moved.py", "previous_filename": "src/orig.py", "status": "renamed", "patch": None, "additions": 0, "deletions": 0, "changes": 0},
+            {"filename": "scripts/run.sh", "status": "modified", "patch": None, "additions": 0, "deletions": 0, "changes": 0},
         ]
         nxt = "https://api.github.com/repositories/998877/pulls/7/files?per_page=100&page=2"
         t1 = _make_pr_transport([(page1, {"Link": f'<{nxt}>; rel="next"'}), (page2, None)])
@@ -78,7 +80,7 @@ class DiffCollectorTests(unittest.TestCase):
                 self.assertEqual(list(Path(tmpdir).iterdir()), [])
             finally:
                 os.chdir(cwd)
-        self.assertEqual((first.status, first.reason, first.skipped_files, len(first.files)), ("complete", None, 4, 4))
+        self.assertEqual((first.status, first.reason, first.skipped_files, len(first.files)), ("complete", None, 4, 6))
         self.assertEqual(first.head_sha, HEAD_SHA)
         self.assertTrue(first.diff_identity and first.diff_identity == second.diff_identity)
 
@@ -118,8 +120,10 @@ class DiffCollectorTests(unittest.TestCase):
         for raw in (*secrets[:5], "E" * 24, "MIIEowIBAAKCAQEA012345=="):
             self.assertNotIn(raw, redacted)
 
-        spoofed = "+" + "-" * 5 + "BEGIN PRIVATE KEY" + "-" * 5 + "\n+backdoor_exec(user_input)\n+" + "-" * 5 + "END PRIVATE KEY" + "-" * 5
-        self.assertIn("backdoor_exec(user_input)", redact_secrets(spoofed)[0])
+        spoofed = "+" + "-" * 5 + "BEGIN PRIVATE KEY" + "-" * 5 + "\n+someLongIdentifierName\n+backdoor_exec(user_input)\n+" + "-" * 5 + "END PRIVATE KEY" + "-" * 5
+        spoofed_redacted = redact_secrets(spoofed)[0]
+        self.assertIn("someLongIdentifierName", spoofed_redacted)
+        self.assertIn("backdoor_exec(user_input)", spoofed_redacted)
         self.assertIn("added_code_line_12345678", redact_secrets("+Bearer\n+added_code_line_12345678")[0])
 
 

@@ -21,7 +21,7 @@ _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 _NEXT_LINK_RE = re.compile(r'<([^>]+)>[^,]*;\s*rel="?next"?')
 _PEM_BEGIN_RE = re.compile(r"-{5}BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-{5}")
 _PEM_END_RE = re.compile(r"-{5}END (?:[A-Z0-9 ]+ )?PRIVATE KEY-{5}")
-_PEM_BODY_RE = re.compile(r"^(?:[A-Za-z0-9+/]{16,}={0,2}|[A-Za-z0-9+/]{4,}={1,2}|(?:Proc-Type|DEK-Info):[^\r\n]*|)$")
+_PEM_BODY_RE = re.compile(r"^(?:[A-Za-z0-9+/]{64,128}={0,2}|[A-Za-z0-9+/]{4,126}={1,2}|(?:Proc-Type|DEK-Info):[^\r\n]*|)$")
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
 
 _IGNORED_LOCKFILES = frozenset({
@@ -197,9 +197,9 @@ def _patch_matches_line_counts(raw_patch: str, entry: Mapping[str, Any]) -> bool
         if _HUNK_HEADER_RE.match(line):
             in_hunk = True
         elif in_hunk:
-            if line.startswith("+") and not line.startswith("+++ "):
+            if line.startswith("+"):
                 counted_add += 1
-            elif line.startswith("-") and not line.startswith("--- "):
+            elif line.startswith("-"):
                 counted_del += 1
     return in_hunk and counted_add == add and counted_del == dele
 
@@ -316,7 +316,7 @@ def collect_api_pr_diff(
                 skipped_paths.append(fn)
                 continue
             raw_patch = entry.get("patch")
-            zero_change = st in {"renamed", "added", "removed"} and all(is_strict_int(entry.get(k)) and entry.get(k) == 0 for k in ("changes", "additions", "deletions"))
+            zero_change = st in {"renamed", "added", "removed", "modified", "changed"} and all(is_strict_int(entry.get(k)) and entry.get(k) == 0 for k in ("changes", "additions", "deletions"))
             if raw_patch is None:
                 if not zero_change:
                     return fail("omitted_patch")
