@@ -21,16 +21,16 @@ universal prompt in [Orchestrator Prompt Pack](orchestrator-prompt-pack.md) so
 it reports the same active command, exact version, posture-specific doctor,
 lanes status, and owner click-list as the primary orchestrator.
 
-## 2. Upgrade The Tool To v4.1.1
+## 2. Upgrade The Tool To v4.2.0
 
 Upgrade the installer that owns the active command before upgrading or
 diagnosing a repository. Running `code-mower upgrade` or `code-mower doctor`
 under an older release evaluates the repository against that older release's
 policy and rules contract.
 
-Confirm `v4.1.1` is published on canonical PyPI and the
-[v4.1.1 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v4.1.1),
-and that `code-mower==4.1.1` resolves on your selected package index before
+Confirm `v4.2.0` is published on canonical PyPI and the
+[v4.2.0 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v4.2.0),
+and that `code-mower==4.2.0` resolves on your selected package index before
 running either upgrade block.
 
 For an existing pipx install:
@@ -38,7 +38,7 @@ For an existing pipx install:
 ```bash
 python3.12 --version
 export CODE_MOWER_PYTHON="$(command -v python3.12)"
-PIP_NO_CACHE_DIR=1 pipx install --force --python "$CODE_MOWER_PYTHON" code-mower==4.1.1
+PIP_NO_CACHE_DIR=1 pipx install --force --python "$CODE_MOWER_PYTHON" code-mower==4.2.0
 hash -r
 command -v code-mower
 code-mower --version
@@ -48,19 +48,19 @@ For an existing uv tool install:
 
 ```bash
 uv python install 3.12
-uv tool install --python 3.12 --reinstall --refresh-package code-mower code-mower==4.1.1
+uv tool install --python 3.12 --reinstall --refresh-package code-mower code-mower==4.2.0
 hash -r
 command -v code-mower
 code-mower --version
 ```
 
 Run only the block for the installer that should keep owning the command. The
-final line must print `code-mower 4.1.1`, and `command -v` must still identify
+final line must print `code-mower 4.2.0`, and `command -v` must still identify
 that installer. If it does not, resolve the competing pipx/uv/checkout path
 before changing repository files. This is the tool upgrade; the reviewed
 repository setup upgrade follows below.
 
-For existing `pipx`, `uv`, or `pip` installs, `code-mower self-update --version 4.1.1 --sync-rules`
+For existing `pipx`, `uv`, or `pip` installs, `code-mower self-update --version 4.2.0 --sync-rules`
 automates the CLI upgrade, optional local runner-venv sync, and global agent rule sync.
 
 ### Day-2 Fleet Upgrade (Cloud Gate + Remote SSH Worker)
@@ -78,8 +78,8 @@ via `POST /worker/drain`**, upgrades and resumes the target SSH worker, and
 runs installed-CLI `doctor --fleet`:
 
 ```bash
-code-mower upgrade --fleet --worker-host <ssh-host> --version 4.1.1
-code-mower upgrade --fleet --worker-host <ssh-host> --version 4.1.1 --apply
+code-mower upgrade --fleet --worker-host <ssh-host> --version 4.2.0
+code-mower upgrade --fleet --worker-host <ssh-host> --version 4.2.0 --apply
 ```
 
 For migration to the Hosted GitHub App, preview `code-mower init --dry-run`
@@ -143,7 +143,7 @@ before copying generated setup if those builder lanes are still enabled.
 
 ## 4. Generate Fresh Setup Output
 
-In v4.1.1, legacy copied-workflow and thin-reusable repositories migrate to
+In v4.2.0, legacy copied-workflow and thin-reusable repositories migrate to
 zero-workflow Cloud Gate (`.code-mower/policy.yml`) rather than regenerating
 copied Actions workflows (`code-mower init` no longer accepts legacy `--easy`
 or `--profile` flags):
@@ -189,7 +189,7 @@ unless this upgrade intentionally changes them.
 
 ## 6. Check Builder And Reviewer Identity
 
-Confirm builder provenance and exact-HEAD Check Run attestation match `v4.1.1`
+Confirm builder provenance and exact-HEAD Check Run attestation match `v4.2.0`
 Cloud Gate rules:
 
 - `builder:<vendor>` PR labels paired with `CODE_MOWER_BUILDER:<vendor>` commit
@@ -384,7 +384,7 @@ To adopt it in a new or existing repo:
 2. Add `devin` to your repository's self-hosted Mac lane runner configuration
    and workflow, provision the `builder:devin` and `dispatched:devin` labels,
    and maintain any repo-specific runbook notes (for example in
-   `docs/lanes/devin.md`). Since `v4.1.0` (current `v4.1.1`), `code-mower init` emits zero-workflow
+   `docs/lanes/devin.md`). Since `v4.1.0` (current `v4.2.0`), `code-mower init` emits zero-workflow
    `.code-mower/policy.yml` only (and legacy `code-mower migration setup-drift`
    was retired); inspect policy and drift with `code-mower policy validate` and
    `code-mower doctor --fleet`.

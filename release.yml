@@ -1,9 +1,9 @@
 schema: code_mower.release.v1
-version: 4.1.1
-previous_version: 4.1.0
-previous_wheel_sha256: 199db82bb761492f8822a91b49fd46be58d1dc80af21b8ed17720b85572920a0
-tag: v4.1.1
-package_spec: code-mower==4.1.1
+version: 4.2.0
+previous_version: 4.1.1
+previous_wheel_sha256: 909035e965d573e5a2ddb23094c5b7e09256078472d269caf81a18ebe28d0af6
+tag: v4.2.0
+package_spec: code-mower==4.2.0
 stage: stable
 python:
   minimum: "3.12"
@@ -12,9 +12,9 @@ python:
     - "3.13"
     - "3.14"
 documents:
-  notes: docs/v411-release-notes.md
-  qualification: docs/v411-qualification.md
-  runbook: docs/v411-release-runbook.md
+  notes: docs/v420-release-notes.md
+  qualification: docs/v420-qualification.md
+  runbook: docs/v420-release-runbook.md
   installation: docs/install.md
   publication: docs/pypi-release.md
 required_modules:
@@ -131,10 +131,20 @@ required_modules:
   - github_app/runtime.py
   - github_app/snapshot_builder.py
   - provider_templates.py
+  - mcp_observe_workspace.py
+  - mcp_observe_provenance.py
+  - mcp_observe_overlap.py
+  - mcp_observe_tools.py
+  - mcp_observe_registry.py
+  - managed_reviewer/__init__.py
+  - managed_reviewer/diff_collector.py
+  - managed_reviewer/routing.py
+  - managed_reviewer/adapters.py
+  - managed_reviewer/evidence.py
 required_docs:
-  - docs/v411-release-notes.md
-  - docs/v411-qualification.md
-  - docs/v411-release-runbook.md
+  - docs/v420-release-notes.md
+  - docs/v420-qualification.md
+  - docs/v420-release-runbook.md
   - docs/v2-zero-workflow-onboarding.md
   - docs/thin-onboarding.md
   - docs/linux-container-runtime.md
