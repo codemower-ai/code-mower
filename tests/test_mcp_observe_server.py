@@ -118,7 +118,7 @@ class McpObserveServerEndToEndTests(unittest.TestCase):
             pr_payload = {"repo": "acme/demo", "repo_id": 77, "pr": 12, "head_sha": SHA_CUR, "title": "Fix gate", "protected_path_hold": True, "lane_verdicts": [{"lane": "claude", "verdict": "pass", "head_sha": SHA_OLD}, {"lane": "codex", "verdict": "blocked", "head_sha": SHA_CUR}], "findings": [{"finding_id": "stale-p0", "lane": "claude", "severity": "P0", "head_sha": SHA_OLD, "summary": "old"}, {"finding_id": "cur-p1", "lane": "codex", "severity": "P1", "head_sha": SHA_CUR, "summary": "active"}]}
             health_calls: list[dict] = []
             evals = [{"evaluation_kind": "historical_replay", "gate_state": "needs_fix", "event_at": recent_ts}, {"evaluation_kind": "live_enforced", "repository_id": 77, "pr_number": 12, "head_sha": SHA_CUR, "gate_state": "ready", "event_at": recent_ts}]
-            evil_path = "src/a](https://evil.example)"
+            evil_path = "src/a](https:evil.example)"
             open_prs = lambda _r: [{"number": 55, "title": "Open PR", "headRefName": "devin/pr55", "headRefOid": SHA_CUR, "isCrossRepository": False, "changedFiles": 1, "url": "https://github.com/acme/demo/pull/55", "files": [{"path": evil_path}]}]  # noqa: E731
             server = mcp_server.ReadOnlyMcpServer(workspace_dir=root, fleet_config=cfg, mcp_roots=[{"uri": c1.as_uri()}], pr_fetcher=lambda _r, _p: pr_payload, pr_list_fetcher=lambda _r: [pr_payload], open_prs_fetcher=open_prs, health_runner=lambda **kw: (health_calls.append(dict(kw)), {"status": "pass", "repos": ["acme/demo"], "summary": {"checks": 1, "passed": 1, "warnings": 0, "failures": 0}, "checks": []})[1], evaluations_source=evals)
             spawned, real_popen, real_run = [], subprocess.Popen, subprocess.run
@@ -146,7 +146,8 @@ class McpObserveServerEndToEndTests(unittest.TestCase):
             ov_br = responses[0]["result"]["structuredContent"]
             self.assertEqual((ov_br["status"], ov_br["coverage"]["complete"], ov_br["target_paths"]), ("overlap_detected", True, ["src/shared.py"]))
             self.assertIn("c1:wt-0", {o["source_id"] for o in ov_br["overlaps"]})
-            self.assertNotIn("](https://evil.example)", responses[1]["result"]["content"][0]["text"])
+            self.assertNotIn("](https:evil.example)", responses[1]["result"]["content"][0]["text"])
+            self.assertIn(")(https:evil.example)", responses[1]["result"]["content"][0]["text"])
             wip = responses[2]["result"]["structuredContent"]
             self.assertEqual((wip["status"], wip["coverage"]["complete"], len(wip["repos"][0]["open_prs"])), ("complete", True, 1))
             pr_st = responses[3]["result"]["structuredContent"]
