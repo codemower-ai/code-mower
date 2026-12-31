@@ -79,3 +79,27 @@ Treat all of the following as attacker-controlled until validated:
   this OSS package.
 - **Speculative crypto upgrades or theoretical side channels** on non-secret
   identifiers (such as PR numbers, commit SHAs, or public release tags).
+
+## 5. Core Trust Invariants (Mandatory `P1` — Never Auto-Graduate)
+
+Violations of these 7 core trust invariants MUST be classified as **`P1`
+(BLOCKER, non-graduating)** (or `P0` if actively exploitable) — **NEVER `P2`**.
+`P1` findings NEVER auto-graduate under `p2_round_limit`; only genuine
+non-invariant `P2` findings are eligible.
+
+1. **Author-exclusion bypass:** A contributing builder vendor or same-family
+   provider satisfying merge authority on its own PR.
+2. **Exact-HEAD verification bypass:** Verdicts, Check Runs, or cached state
+   proving readiness for an unverified or stale SHA.
+3. **Authn/authz or publisher-trust bypass:** Untrusted workflow/bot identities
+   accepted as authoritative gate/audit creators, or missing signature/token
+   verification.
+4. **Workspace/path containment escape:** Git discovery, symlink traversal, or
+   path resolution escaping the allowlisted workspace root.
+5. **False complete coverage / false all-clear:** Malformed responses, silent
+   truncation, omitted patches, or skipped checks returning clean/PASS instead
+   of failing closed or reporting incomplete coverage.
+6. **Secret/credential exposure:** PEM keys, private keys, tokens, or raw
+   secrets leaking into logs, model inputs, comments, or exports.
+7. **Financial/budget accounting integrity:** Double-spend, overrun leakage to
+   customer billing, or replay/live isolation breach.

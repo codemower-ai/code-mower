@@ -23,6 +23,7 @@ END = "<!-- code-mower:release-facts:end -->"
 HIST_START = "<!-- code-mower:historical:start -->"
 HIST_END = "<!-- code-mower:historical:end -->"
 _EXCLUDED_DOC_RE = re.compile(r"(?:^docs/archive/|^docs/v[0-9]+(?:[-.][0-9]+)*-(?:release-notes|qualification|release-runbook|truth-baseline|effectiveness-assessment|context-qualification|guided-context-qualification)\.md\Z|^docs/release-history\.md\Z)")
+_ACTIVE_ROOT_DOCS: tuple[str, ...] = ("README.md", "SECURITY.md")
 _ACTIVE_SUPPORTING_DOCS: frozenset[str] = frozenset({
     "docs/early-adopter-invite-runbook.md",
     "docs/thin-onboarding.md",
@@ -66,6 +67,8 @@ _PIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("rehearsal-sequence", re.compile(rf"^v({_PEP440_VER}) sequence\.")),
     ("rehearsal-candidate-first", re.compile(rf"\bFor v({_PEP440_VER}) build the merge-SHA candidate first\b")),
     ("readme-slack-surface", re.compile(rf"^v({_PEP440_VER}) retains the basic Slack control surface\b")),
+    ("security-slack-surface", re.compile(rf"(?<!\S)`v({_PEP440_VER})` retains the basic Slack control surface\b")),
+    ("cloud-gate-upgrade-target", re.compile(rf"\bupgrading an enforced Cloud Gate instance to `v({_PEP440_VER})`")),
     ("capabilities-posture-header", re.compile(rf"^\|\s*Area\s*\|\s*v({_PEP440_VER})\s+posture\s*\|")),
     ("outside-current-version", re.compile(rf"\b(?:are|remain) outside v({_PEP440_VER}){_VER_END}")),
     ("slack-still-rejects", re.compile(rf"(?<!\S)v({_PEP440_VER}) still rejects\b")),
@@ -80,6 +83,7 @@ _MD_TAG_LINK_RE = re.compile(
 _LABEL_VTAG_RE = re.compile(rf"(?<![A-Za-z0-9_.-])v({_PEP440_VER}){_VER_END}")
 _QUALIFICATION_LINK_RE = re.compile(rf"\[v({_PEP440_VER}) qualification contract\]\((v[0-9a-zA-Z._-]+-qualification\.md)\)")
 _RUNBOOK_LINK_RE = re.compile(r"\[((?:the )?(?:candidate|current) runbook)\]\((v[0-9a-zA-Z._-]+-release-runbook\.md)\)")
+_SECURITY_SUPPORTED_RE = re.compile(rf"\bSecurity fixes target the latest published ([0-9]+)\.x release \((current release line: )?v({_PEP440_VER})\) and `main`\.")
 
 
 def _replace_region(text: str, body: str, path: Path) -> str:
@@ -149,10 +153,16 @@ def _resolve_repo_path(root: Path, relative: Path) -> Path:
     return cur
 
 
-def _resolve_doc_path(root: Path, relative: Path, *, allow_readme: bool = False) -> Path:
+def _resolve_doc_path(
+    root: Path, relative: Path, *, allow_readme: bool = False, allow_root_docs: bool = False,
+) -> Path:
     resolved = _resolve_repo_path(root, relative)
     norm = resolved.relative_to(root)
-    if (allow_readme and norm.as_posix() == "README.md") or (len(norm.parts) >= 2 and norm.parts[0] == "docs" and norm.suffix == ".md"):
+    if (
+        (allow_readme and norm.as_posix() == "README.md")
+        or (allow_root_docs and norm.as_posix() in _ACTIVE_ROOT_DOCS)
+        or (len(norm.parts) >= 2 and norm.parts[0] == "docs" and norm.suffix == ".md")
+    ):
         return resolved
     raise ValueError(f"managed doc path must be a docs/*.md file: {relative.as_posix()!r}")
 
@@ -200,9 +210,10 @@ def _iter_active_doc_paths(root: Path) -> list[Path]:
     canonical = _load_canonical_doc_paths(root)
     candidates: list[Path] = []
     seen: set[Path] = set()
-    if (readme := _resolve_repo_path(root, Path("README.md"))).is_file():
-        candidates.append(readme)
-        seen.add(readme)
+    for root_doc in _ACTIVE_ROOT_DOCS:
+        if (doc_path := _resolve_doc_path(root, Path(root_doc), allow_root_docs=True)).is_file():
+            candidates.append(doc_path)
+            seen.add(doc_path)
     if canonical is not None:
         for rel in sorted(canonical):
             if not _EXCLUDED_DOC_RE.search(rel) and (path := _resolve_repo_path(root, Path(rel))).is_file() and path not in seen:
@@ -259,6 +270,17 @@ def _scan_and_rewrite_doc(
             s, e = tags[0].start(1), tags[0].end(1)
             return f"[{label[:s]}{current_version}{label[e:]}]({url})"
         updated = _MD_TAG_LINK_RE.sub(_sync_md_tag_link, updated)
+        def _sync_security_supported(m: re.Match[str], lineno: int = lineno) -> str:
+            series, label, found = m.group(1), m.group(2) or "", m.group(3)
+            want_series = current_version.split("!", 1)[-1].split(".", 1)[0]
+            if series == want_series and found == current_version:
+                return m.group(0)
+            findings.append(
+                f"{rel}:{lineno}: stale security-supported-version '{series}.x (v{found})' "
+                f"(expected '{want_series}.x (v{current_version})')"
+            )
+            return f"Security fixes target the latest published {want_series}.x release ({label}v{current_version}) and `main`."
+        updated = _SECURITY_SUPPORTED_RE.sub(_sync_security_supported, updated)
         if qual_doc is not None and runbook_doc is not None:
             def _sync_qual(m: re.Match[str], lineno: int = lineno) -> str:
                 if m.group(1) == current_version and m.group(2) == qual_doc:
@@ -327,7 +349,7 @@ def _commit_staged(root: Path, staged: dict[Path, tuple[str, str]]) -> list[str]
         if new_text != orig:
             _write_exact(path, new_text)
             changed.add(path.relative_to(root).as_posix())
-    return sorted(changed, key=lambda p: (p != "README.md", p))
+    return sorted(changed, key=lambda p: (p not in _ACTIVE_ROOT_DOCS, p))
 
 
 def find_active_doc_version_drift(

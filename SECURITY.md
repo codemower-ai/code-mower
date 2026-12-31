@@ -6,9 +6,9 @@ run configured tools, and post back to GitHub when explicitly configured.
 
 ## Supported Versions
 
-Security fixes target the latest published 4.x release (v4.2.0) and `main`. Users
-should upgrade to the newest patch release before reporting a vulnerability
-that may already be fixed.
+Security fixes target the latest published 4.x release (current release line: v4.2.0) and `main`.
+Users should upgrade to the newest patch release before reporting a
+vulnerability that may already be fixed.
 
 ## Reporting A Vulnerability
 
