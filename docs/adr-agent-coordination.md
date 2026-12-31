@@ -84,7 +84,7 @@ Embedded as a single-line JSON block inside an HTML comment on a GitHub Issue or
 
 1. **Deduplication key:** `(repo, target.type, target.number, request_id, kind, to_agent, revision)`—plus `target.head_sha` whenever `verb` is `fix` or `verify`, and an optional monotonic `seq` for repeatable `progress` updates—so `ack`, `progress`, `response`, and `resolve` records never collide with the originating `request`.
 2. **At-least-once safe handling:** Re-observing an identical marker or webhook delivery is a strict no-op (matching `DeliveryDeduplicator` and `IdempotentAuditDispatchLedger`).
-3. **Fail-closed ambiguity:** If multiple distinct `to_agent` targets claim the same `request_id`, or if a `fix`/`verify` request references a stale `head_sha`, Observe readers surface `ambiguous_claim` / `stale_head_sha` and refuse to report the request as cleanly resolved.
+3. **Fail-closed ambiguity:** If multiple distinct `to_agent` targets claim the same `request_id`, or if a `verify` request references a stale `head_sha` (or a `fix` response does not cite both the originating blocked `head_sha` and a newer `resolved_head_sha` on the PR branch), Observe readers surface `ambiguous_claim` / `stale_head_sha` and refuse to report the request as cleanly resolved.
 4. **Branch reservation linkage (`v4.3.x`):** An authorized `implement` request transitions to `In progress` alongside a create-only `<vendor>/<task-id>` branch reservation (`POST /repos/{owner}/{repo}/git/refs`), letting `mower_work_in_progress` correlate request state with real Git activity.
 
 ### Transient-vs-Blocked Escalation Table
@@ -139,7 +139,7 @@ Consistent with [Commercial Boundary](commercial-boundary.md), the coordination 
 | --- | --- | --- | --- |
 | **Now** | `v4.1.x`–`v4.2.0` | **Zero code changes.** Lock and ship `v4.2.0` Observe MCP (`schema_version: "1.0"`) and complete its compressed dogfooding pilot. Teams may trial the `agentRequest.v1` comment convention manually. | Do NOT touch `adr-mcp-server.md` or delay `v4.2.0`. |
 | **Phase 1** | `v4.2.x` | Declarative `agents` section in `fleet.json` + read-only `agentRequest.v1` comment parser + strictly read-only `mower_agent_inbox` and `mower_request_status` (additive schema bump). | Zero LLM spend, zero GitHub writes from MCP, `coverage.complete` fail-safe. |
-| **Phase 2** | `v4.3.x` | Opt-in CLI helpers (`code-mower request create/ack/respond` — preview-first, `--apply` explicit) with idempotent markers, `<vendor>/<task-id>` branch-reservation correlation, Tier 1 actor-mismatch verification, and transient-vs-stalled classification. | Never revives `work_orders.py`; `builder:<vendor>` remains implementation-only. |
+| **Phase 2** | `v4.3.x` | Opt-in CLI helpers (planned `create`/`ack`/`respond` subcommands—preview-first, `--apply` explicit) with idempotent markers, `<vendor>/<task-id>` branch-reservation correlation, Tier 1 actor-mismatch verification, and transient-vs-stalled classification. | Never revives `work_orders.py`; `builder:<vendor>` remains implementation-only. |
 | **Phase 3** | `v4.4.x` / Hosted `v2.3.x+` | Optional hosted delivery adapters, readiness webhooks, cross-org read-only inbox aggregation, and Tier 1/2 enforcement options. | Zero autonomous governance mutations; human owner retains exclusive `CODE_MOWER_DECISION` authority. |
 
 ## 8. Acceptance Scenarios & Dogfooding Plan
