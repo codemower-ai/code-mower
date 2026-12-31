@@ -199,6 +199,8 @@ def _hydrate_pr_from_gh(repo: str, obj: Mapping[str, Any], pr_num: int, *, cache
         cr_truncated: dict[str, bool] = {}
         cr_counts: dict[str, int] = {}
         blocker_ts_max: float | None = None
+        pending_ts_max: float | None = None
+        unstarted_pending = False
         try:
             cr_items, cr_incomplete = _parse_check_runs_resp(_gh_get_json(f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100"))
             truncated = truncated or cr_incomplete
@@ -227,7 +229,7 @@ def _hydrate_pr_from_gh(repo: str, obj: Mapping[str, Any], pr_num: int, *, cache
             for idx, cr in enumerate(cr_items):
                 cname = str(cr.get("name") or "").strip().lower()
                 if _is_trusted_audit_check_run(cr) and cname.startswith("code-mower/audit/") and (ln := _norm_lane(cname.removeprefix("code-mower/audit/"))) and _check_run_matches_pr(cr, pr_num, head_sha):
-                    done = str(cr.get("status") or "completed").strip().lower() == "completed"
+                    done = str(cr.get("status") or "").strip().lower() == "completed"
                     concl = str(cr.get("conclusion") or "").strip().lower() if done else ""
                     verdict = "pass" if concl == "success" else ("blocked" if concl in _FAILING_CHECK_CONCLUSIONS else "pending")
                     okey = _cr_order_key(cr, idx)
@@ -244,6 +246,11 @@ def _hydrate_pr_from_gh(repo: str, obj: Mapping[str, Any], pr_num: int, *, cache
                     cr_truncated[ln] = f_trunc
                     if f_count is not None:
                         cr_counts[ln] = f_count
+                elif verdict == "pending":
+                    if (pts := _parse_ts(cr.get("started_at") or cr.get("completed_at"))) is not None:
+                        pending_ts_max = pts if pending_ts_max is None else max(pending_ts_max, pts)
+                    else:
+                        unstarted_pending = True
         except Exception:  # noqa: BLE001
             truncated = True
         seen_st_lanes: set[str] = set()
@@ -255,13 +262,19 @@ def _hydrate_pr_from_gh(repo: str, obj: Mapping[str, Any], pr_num: int, *, cache
                 sval = str(st.get("state") or "pending").lower()
                 verdict = "pass" if sval == "success" else ("blocked" if sval in {"failure", "error"} else "pending")
                 cloud_verdicts[ln] = _merge_cloud_verdict(cloud_verdicts.get(ln), verdict)
+                sts = _parse_ts(st.get("updated_at") or st.get("created_at"))
                 if verdict == "blocked":
-                    if (sts := _parse_ts(st.get("updated_at") or st.get("created_at"))) is not None:
+                    if sts is not None:
                         blocker_ts_max = sts if blocker_ts_max is None else max(blocker_ts_max, sts)
                     if not cr_findings.get(ln):
                         cr_truncated[ln] = True
-        if gate_state == "ready" and gate_ts is not None and blocker_ts_max is not None and blocker_ts_max > gate_ts:
-            gate_state, gate_authoritative = "needs_fix", False
+                elif verdict == "pending" and sts is not None:
+                    pending_ts_max = sts if pending_ts_max is None else max(pending_ts_max, sts)
+        if gate_state == "ready" and gate_ts is not None:
+            if blocker_ts_max is not None and blocker_ts_max > gate_ts:
+                gate_state, gate_authoritative = "needs_fix", False
+            elif unstarted_pending or (pending_ts_max is not None and pending_ts_max > gate_ts):
+                gate_state, gate_authoritative = "waiting", False
         af_by_lane: dict[str, Mapping[str, Any]] = {}
         af_findings_by_lane: dict[str, list[Mapping[str, Any]]] = {}
         try:
@@ -286,9 +299,9 @@ def _hydrate_pr_from_gh(repo: str, obj: Mapping[str, Any], pr_num: int, *, cache
                 else:
                     lane_trunc = True
             elif verdict == "pending":
-                if (af_ln := af_by_lane.get(ln)) is not None and str(af_ln.get("verdict") or "").strip().lower() in _BLOCKED_VERDICTS and af_findings_by_lane.get(ln):
+                if (af_ln := af_by_lane.get(ln)) is not None and str(af_ln.get("verdict") or "").strip().lower() in _BLOCKED_VERDICTS:
                     lane_trunc = True
-                    findings.extend({**dict(f), "head_sha": head_sha, **({"blocking": False} if "blocking" not in f and gate_state == "ready" else {})} for f in af_findings_by_lane[ln])
+                    findings.extend({**dict(f), "head_sha": head_sha, **({"blocking": False} if "blocking" not in f and gate_state == "ready" else {})} for f in af_findings_by_lane.get(ln, ()))
             truncated = truncated or lane_trunc
             lane_verdicts.append({"lane": ln, "verdict": verdict, "head_sha": head_sha, **({"findings_truncated": True} if lane_trunc else {}), **({"finding_count": lane_count} if type(lane_count) is int else {})})
         for ln, af_ln in af_by_lane.items():
@@ -303,7 +316,8 @@ def _hydrate_pr_from_gh(repo: str, obj: Mapping[str, Any], pr_num: int, *, cache
         for fln, flist in af_findings_by_lane.items():
             if fln not in cloud_verdicts and fln not in af_by_lane:
                 findings.extend({**dict(f), "head_sha": head_sha, **({"blocking": False} if "blocking" not in f and gate_state == "ready" else {})} for f in flist)
-        if gate_state == "needs_fix" and not findings and not any(lv["verdict"] in _BLOCKED_VERDICTS for lv in lane_verdicts):
+        has_blocking_finding = any(f.get("blocking") is not False and str(f.get("severity") or "P2").strip().upper() in {"P0", "P1", "P2"} for f in findings)
+        if gate_state == "needs_fix" and not has_blocking_finding and not any(lv["verdict"] in _BLOCKED_VERDICTS for lv in lane_verdicts):
             truncated = True
     return {"repo": repo, "repo_id": repo_id, "pr": pr_num, "head_sha": head_sha, "title": obj.get("title") or "", "branch": head.get("ref") or "", "gate_state": gate_state, "gate_authoritative": gate_authoritative, "holds": [desc] if (desc and state_raw != "success") else ([] if not owner_hold else ["owner_hold_label"]), "lane_verdicts": lane_verdicts, "findings": findings, "coverage_truncated": truncated}
 
