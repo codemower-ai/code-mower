@@ -19,9 +19,10 @@ from typing import Any
 from . import fleet_exec
 from .mcp_observe_workspace import (
     DEFAULT_GIT_TIMEOUT, MAX_GIT_STDOUT_BYTES, MCP_OBSERVE_SCHEMA_VERSION,
-    CloneEntry, _find_git_root_pure, _read_regular_file_bytes, detect_repo_slug_readonly,
-    frame_untrusted_data, load_fleet_clone_registry, resolve_workspace,
-    run_readonly_git, sanitize_untrusted_text, validate_directory_no_symlink,
+    CloneEntry, _find_git_root_pure, _read_regular_file_bytes, _resolve_git_pointer,
+    detect_repo_slug_readonly, frame_untrusted_data, load_fleet_clone_registry,
+    resolve_workspace, run_readonly_git, sanitize_untrusted_text,
+    validate_directory_no_symlink,
 )
 
 DEFAULT_GH_TIMEOUT = 10.0
@@ -37,6 +38,13 @@ OpenPrsFetcher = Callable[[str], Sequence[Mapping[str, Any]]]
 
 def _is_safe_ref(ref: str) -> bool:
     return bool(ref) and not ref.startswith("-") and not any(tok in ref for tok in _UNSAFE_REF_TOKENS) and not any(ch.isspace() for ch in ref)
+
+
+def _validate_sha40(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cand = raw.lower()
+    return cand if _SHA40_RE.fullmatch(cand) else None
 
 
 def _normalize_rel_path(raw: Any, *, allow_dir_prefix: bool = False) -> str | None:
@@ -113,11 +121,18 @@ def _worktree_belongs_to_clone(wt_path: Path, clone_path: Path) -> bool:
     text = raw.decode("utf-8", errors="replace").strip()
     if not text.startswith("gitdir:"):
         return False
-    gd_raw = text[7:].strip()
-    gd_path = Path(gd_raw) if Path(gd_raw).is_absolute() else (wt_path / gd_raw)
-    resolved_gd, gd_err = validate_directory_no_symlink(gd_path)
+    gd_target, ptr_err = _resolve_git_pointer(wt_path, text[len("gitdir:"):])
+    if ptr_err is not None or gd_target is None:
+        return False
+    resolved_gd, gd_err = validate_directory_no_symlink(gd_target)
     clone_git, cg_err = validate_directory_no_symlink(clone_path / ".git")
-    return gd_err is None and cg_err is None and resolved_gd is not None and clone_git is not None and resolved_gd.is_relative_to(clone_git / "worktrees")
+    return (
+        gd_err is None
+        and cg_err is None
+        and resolved_gd is not None
+        and clone_git is not None
+        and resolved_gd.parent == clone_git / "worktrees"
+    )
 
 
 def _list_worktrees(clone_path: Path, *, timeout: float, env: Mapping[str, str]) -> tuple[list[dict[str, Any]], list[str]]:
@@ -399,23 +414,23 @@ def _resolve_base_target(repo_path: Path, explicit_base: str | None, *, timeout:
     return None, None, None, "base_ref_unresolved"
 
 
-def _prepare_clone_scan(clone: CloneEntry, idx: int, expected_repo: str | None, *, base_ref: str | None, timeout: float, env: Mapping[str, str]) -> tuple[str, Path | None, list[dict[str, Any]], str | None, str | None, list[str], bool]:
+def _prepare_clone_scan(clone: CloneEntry, idx: int, expected_repo: str | None, *, base_ref: str | None, timeout: float, env: Mapping[str, str]) -> tuple[str, Path | None, list[dict[str, Any]], str | None, str | None, str | None, list[str], bool]:
     label = clone.label or f"clone-{idx + 1}"
     if not clone.valid or clone.resolved_path is None:
-        return label, None, [], None, None, [f"clone_unscanned:{label}:{clone.error or 'invalid'}"], False
+        return label, None, [], None, None, None, [f"clone_unscanned:{label}:{clone.error or 'invalid'}"], False
     _, git_err = _find_git_root_pure(clone.resolved_path, boundary=(clone.resolved_path,))
     wt_check = run_readonly_git(clone.resolved_path, ["rev-parse", "--is-inside-work-tree"], timeout=timeout, env=env) if git_err is None else None
     if git_err is not None or wt_check is None or wt_check.returncode != 0 or (wt_check.stdout or "").strip() != "true":
-        return label, None, [], None, None, [f"clone_unscanned:{label}:{git_err or 'not_a_git_repository'}"], False
+        return label, None, [], None, None, None, [f"clone_unscanned:{label}:{git_err or 'not_a_git_repository'}"], False
     detected = detect_repo_slug_readonly(clone.resolved_path, timeout=timeout, env=env)
     if expected_repo and (detected is None or detected.lower() != expected_repo.lower()):
-        return label, None, [], None, None, [f"clone_unscanned:{label}:clone_repo_mismatch"], False
+        return label, None, [], None, None, None, [f"clone_unscanned:{label}:clone_repo_mismatch"], False
     worktrees, wt_warns = _list_worktrees(clone.resolved_path, timeout=timeout, env=env)
     warns = [f"{label}:{w}" for w in wt_warns]
-    clone_base, base_full, _, base_err = _resolve_base_target(clone.resolved_path, base_ref, timeout=timeout, env=env)
+    clone_base, base_full, base_sha, base_err = _resolve_base_target(clone.resolved_path, base_ref, timeout=timeout, env=env)
     if base_err is not None or clone_base is None:
         warns.append(f"{label}:{base_err or 'base_ref_unresolved'}")
-    return label, clone.resolved_path, worktrees, clone_base, base_full, warns, (not wt_warns and bool(worktrees) and base_err is None and clone_base is not None)
+    return label, clone.resolved_path, worktrees, clone_base, base_full, base_sha, warns, (not wt_warns and bool(worktrees) and base_err is None and clone_base is not None)
 
 
 def _match_targets(target_paths: Sequence[str], changes: Mapping[str, set[str]]) -> list[dict[str, Any]]:
@@ -535,7 +550,7 @@ def check_overlap(*, repo: str | None = None, workspace_root: str | Path | None 
             overlaps.append({"source_kind": kind, "source_id": sanitize_untrusted_text(source_id, max_chars=80), "branch": frame_untrusted_data(branch, source="git_branch", max_chars=120) if branch else None, "overlapping_paths": hits, **(dict(extra) if extra else {})})
 
     for idx, clone in enumerate(clones):
-        clone_label, clone_path, worktrees, clone_base, base_full, c_warns, clone_ok = _prepare_clone_scan(clone, idx, target_repo, base_ref=base_ref_clean, timeout=git_timeout, env=eff_env)
+        clone_label, clone_path, worktrees, clone_base, base_full, _, c_warns, clone_ok = _prepare_clone_scan(clone, idx, target_repo, base_ref=base_ref_clean, timeout=git_timeout, env=eff_env)
         warnings.extend(c_warns)
         if clone_path is None:
             scan_had_errors = True
@@ -660,13 +675,33 @@ def _behind_ahead(repo_path: Path, base_ref: str, target_ref: str, *, timeout: f
         return None, None
 
 
-def _base_first_parent_shas(repo_path: Path, base_ref: str, *, timeout: float, env: Mapping[str, str]) -> set[str]:
-    if not _is_safe_ref(base_ref):
-        return set()
-    proc = run_readonly_git(repo_path, ["--no-replace-objects", "rev-list", "--first-parent", "-n200", base_ref], timeout=timeout, env=env)
+def _is_shallow_repo(repo_path: Path, *, timeout: float, env: Mapping[str, str]) -> bool | None:
+    proc = run_readonly_git(repo_path, ["rev-parse", "--is-shallow-repository"], timeout=timeout, env=env)
     if proc is None or proc.returncode != 0:
-        return set()
-    return {line.strip().lower() for line in (proc.stdout or "").splitlines() if line.strip()}
+        return None
+    out = (proc.stdout or "").strip().lower()
+    return True if out == "true" else (False if out == "false" else None)
+
+
+def _is_on_base_first_parent(repo_path: Path, base_sha: str | None, target_sha: str | None, *, is_shallow: bool | None = None, timeout: float, env: Mapping[str, str]) -> tuple[bool | None, bool]:
+    """Return `(on_first_parent, ok)` checking full first-parent history between target_sha and base_sha."""
+    norm_base = _validate_sha40(base_sha)
+    norm_target = _validate_sha40(target_sha)
+    if norm_base is None or norm_target is None:
+        return None, False
+    if norm_target == norm_base:
+        return True, True
+    proc = run_readonly_git(repo_path, ["--no-replace-objects", "rev-list", "--first-parent", "--parents", f"{norm_target}..{norm_base}"], timeout=timeout, env=env)
+    if proc is None or proc.returncode != 0:
+        return None, False
+    for line in (proc.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1].lower() == norm_target:
+            return True, True
+    shallow = _is_shallow_repo(repo_path, timeout=timeout, env=env) if is_shallow is None else is_shallow
+    if shallow is not False:
+        return None, False
+    return False, True
 
 
 def _branch_changed_file_count(repo_path: Path, base_ref: str, target_ref: str, *, timeout: float, env: Mapping[str, str]) -> tuple[int | None, str | None]:
@@ -688,12 +723,13 @@ def _extract_reserved_at_trailer(commit_msg: str) -> str | None:
     return None
 
 
-def _observable_branch_timestamp(repo_path: Path, full_ref: str, *, ahead: int | None, now_utc: datetime, timeout: float, env: Mapping[str, str]) -> tuple[datetime | None, str | None]:
+def _observable_branch_timestamp(repo_path: Path, full_ref: str, *, ahead: int | None, now_utc: datetime, timeout: float, env: Mapping[str, str], head_sha: str | None = None) -> tuple[datetime | None, str | None]:
     """Read explicit reservation trailer (only when ahead > 0) or observable local ref timestamp (never mutable author date)."""
     if not _is_safe_ref(full_ref):
         return None, None
+    commit_target = _validate_sha40(head_sha) or full_ref
     if ahead is not None and ahead > 0:
-        msg_proc = run_readonly_git(repo_path, ["--no-replace-objects", "-c", "log.showSignature=false", "log", "-n1", "--format=%B", full_ref, "--"], timeout=timeout, env=env)
+        msg_proc = run_readonly_git(repo_path, ["--no-replace-objects", "-c", "log.showSignature=false", "log", "-n1", "--format=%B", commit_target, "--"], timeout=timeout, env=env)
         if msg_proc is not None and msg_proc.returncode == 0 and (raw_ts := _extract_reserved_at_trailer(msg_proc.stdout or "")):
             try:
                 dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
@@ -781,7 +817,11 @@ def collect_work_in_progress(*, repo: str | None = None, repos: Sequence[str] | 
                 warnings.append(f"{slug}:open_pr_files_incomplete")
             raw_cf = pr.get("changedFiles")
             pr_file_count = raw_cf if (type(raw_cf) is int and raw_cf >= 0) else (len(raw_files) if isinstance(raw_files, list) else None)
-            prs_out.append({"number": pr.get("number") if type(pr.get("number")) is int else None, "title": frame_untrusted_data(pr.get("title"), source="github_pr_title", max_chars=120), "head_branch": frame_untrusted_data(hb, source="git_branch", max_chars=120) if isinstance(hb, str) else None, "head_sha": pr.get("headRefOid") if isinstance(pr.get("headRefOid"), str) else None, "changed_files": pr_file_count, "url": sanitize_untrusted_text(pr.get("url"), max_chars=200, strip_local_paths=False) or None})
+            pr_head_sha = _validate_sha40(pr.get("headRefOid"))
+            if pr_head_sha is None:
+                pr_list_checked = False
+                warnings.append(f"{slug}:open_pr_invalid_head_sha")
+            prs_out.append({"number": pr.get("number") if type(pr.get("number")) is int else None, "title": frame_untrusted_data(pr.get("title"), source="github_pr_title", max_chars=120), "head_branch": frame_untrusted_data(hb, source="git_branch", max_chars=120) if isinstance(hb, str) else None, "head_sha": pr_head_sha, "changed_files": pr_file_count, "url": sanitize_untrusted_text(pr.get("url"), max_chars=200, strip_local_paths=False) or None})
         all_prs_checked = all_prs_checked and pr_list_checked and pr_files_complete
 
         worktrees_out, local_out, remote_out = [], [], []
@@ -792,14 +832,21 @@ def collect_work_in_progress(*, repo: str | None = None, repos: Sequence[str] | 
             had_errors = True
 
         for idx, clone in enumerate(clones):
-            clone_label, clone_path, worktrees, clone_base, base_full, c_warns, clone_ok = _prepare_clone_scan(clone, idx, slug, base_ref=None, timeout=git_timeout, env=eff_env)
+            clone_label, clone_path, worktrees, clone_base, base_full, base_sha, c_warns, clone_ok = _prepare_clone_scan(clone, idx, slug, base_ref=None, timeout=git_timeout, env=eff_env)
             warnings.extend(f"{slug}:{w}" for w in c_warns)
             if clone_path is None:
                 had_errors = True
                 continue
-            wip_base = base_full or clone_base
-            default_branch_short = clone_base.removeprefix("origin/") if clone_base else None
-            first_parents = _base_first_parent_shas(clone_path, wip_base, timeout=git_timeout, env=eff_env) if wip_base else set()
+            if base_full and base_full.startswith("refs/remotes/origin/"):
+                default_branch_short: str | None = base_full[len("refs/remotes/origin/"):]
+            elif base_full and base_full.startswith("refs/heads/"):
+                default_branch_short = base_full[len("refs/heads/"):]
+            else:
+                default_branch_short = clone_base.removeprefix("origin/") if clone_base else None
+            pinned_base_sha = _validate_sha40(base_sha)
+            clone_is_shallow: bool | None = None
+            clone_shallow_checked = False
+            first_parent_cache: dict[str, tuple[bool | None, bool]] = {}
             dirty_branches: set[str] = set()
             unknown_dirty_branches: set[str] = set()
 
@@ -817,14 +864,22 @@ def collect_work_in_progress(*, repo: str | None = None, repos: Sequence[str] | 
                 elif wt_changes and isinstance(wt_branch, str):
                     dirty_branches.add(wt_branch)
                     active_repo_branches.add(wt_branch)
-                behind, ahead = _behind_ahead(wt_path, wip_base, "HEAD", timeout=git_timeout, env=eff_env) if wip_base else (None, None)
-                wt_changed_count, diff_err = _branch_changed_file_count(wt_path, wip_base, "HEAD", timeout=git_timeout, env=eff_env) if wip_base else (None, "base_unresolved")
+                wt_head_sha = _validate_sha40(wt.get("head_sha"))
+                if wt_head_sha is None:
+                    warnings.append(f"{slug}:{clone_label}:wt-{wt_idx}:invalid_head_sha")
+                    clone_ok = False
+                if pinned_base_sha is not None and wt_head_sha is not None:
+                    behind, ahead = _behind_ahead(wt_path, pinned_base_sha, wt_head_sha, timeout=git_timeout, env=eff_env)
+                    wt_changed_count, diff_err = _branch_changed_file_count(wt_path, pinned_base_sha, wt_head_sha, timeout=git_timeout, env=eff_env)
+                else:
+                    behind, ahead = (None, None)
+                    wt_changed_count, diff_err = (None, "base_unresolved" if pinned_base_sha is None else "invalid_head_sha")
                 if diff_err is not None or ahead is None:
                     warnings.append(f"{slug}:{clone_label}:wt-{wt_idx}:{diff_err or 'rev_list_failed'}")
                     clone_ok = False
                 elif wt_changed_count and isinstance(wt_branch, str):
                     active_repo_branches.add(wt_branch)
-                worktrees_out.append({"clone_label": clone_label, "worktree_id": f"{clone_label}:wt-{wt_idx}", "branch": frame_untrusted_data(wt_branch, source="git_branch", max_chars=120) if wt_branch else None, "head_sha": wt.get("head_sha"), "dirty_files": None if err is not None else len(wt_changes), "commits_ahead": ahead, "commits_behind": behind, "changed_files": wt_changed_count})
+                worktrees_out.append({"clone_label": clone_label, "worktree_id": f"{clone_label}:wt-{wt_idx}", "branch": frame_untrusted_data(wt_branch, source="git_branch", max_chars=120) if wt_branch else None, "head_sha": wt_head_sha, "dirty_files": None if err is not None else len(wt_changes), "commits_ahead": ahead, "commits_behind": behind, "changed_files": wt_changed_count})
 
             for ns, is_remote in (("refs/heads", False), ("refs/remotes/origin", True)):
                 refs, refs_ok = _list_refs(clone_path, ns, timeout=git_timeout, env=eff_env)
@@ -842,23 +897,51 @@ def collect_work_in_progress(*, repo: str | None = None, repos: Sequence[str] | 
                     if key in seen_set:
                         continue
                     seen_set.add(key)
-                    behind, ahead = _behind_ahead(clone_path, wip_base, full_ref, timeout=git_timeout, env=eff_env) if wip_base else (None, None)
-                    changed_count, diff_err = _branch_changed_file_count(clone_path, wip_base, full_ref, timeout=git_timeout, env=eff_env) if wip_base else (None, "base_unresolved")
+                    head_sha_valid = _validate_sha40(head_sha)
+                    if head_sha_valid is None:
+                        warnings.append(f"{slug}:{clone_label}:invalid_ref_sha")
+                        clone_ok = False
+                    if pinned_base_sha is not None and head_sha_valid is not None:
+                        behind, ahead = _behind_ahead(clone_path, pinned_base_sha, head_sha_valid, timeout=git_timeout, env=eff_env)
+                        changed_count, diff_err = _branch_changed_file_count(clone_path, pinned_base_sha, head_sha_valid, timeout=git_timeout, env=eff_env)
+                    else:
+                        behind, ahead = (None, None)
+                        changed_count, diff_err = (None, "base_unresolved" if pinned_base_sha is None else "invalid_ref_sha")
                     if diff_err is not None or ahead is None or behind is None:
                         warnings.append(f"{slug}:{clone_label}:branch_inspect_failed")
                         clone_ok = False
-                    if not is_remote and branch_name == default_branch_short and ahead == 0 and behind == 0 and changed_count == 0:
+                    is_default_branch = default_branch_short is not None and branch_name == default_branch_short
+                    if not is_remote and is_default_branch and ahead == 0 and behind == 0 and changed_count == 0:
                         continue
                     if changed_count and changed_count > 0:
                         active_repo_branches.add(branch_name)
                     has_dirty_wt = (not is_remote) and (branch_name in dirty_branches)
                     dirty_unknown = (not is_remote) and (branch_name in unknown_dirty_branches)
                     has_pr = (branch_name in pr_branches) if pr_list_checked else None
-                    obs_ts, ts_source = _observable_branch_timestamp(clone_path, full_ref, ahead=ahead, now_utc=now_utc, timeout=git_timeout, env=eff_env)
-                    age_hours = round(max(0.0, (now_utc - obs_ts).total_seconds() / 3600.0), 2) if obs_ts is not None else None
-                    on_base_first_parent = ahead == 0 and head_sha.lower() in first_parents
-                    is_zero_diff = (not has_dirty_wt) and (not dirty_unknown) and changed_count == 0 and ahead is not None and behind is not None and (ahead > 0 or on_base_first_parent or branch_name.startswith("cm-claim/"))
-                    entry = {"clone_label": clone_label, "branch": frame_untrusted_data(branch_name, source="git_branch", max_chars=120), "head_sha": head_sha, "commits_ahead": ahead, "commits_behind": behind, "changed_files": changed_count, "has_uncommitted_changes": (None if dirty_unknown else has_dirty_wt), "is_zero_diff_reservation": is_zero_diff, "has_open_pr": has_pr, "observed_age_hours": age_hours, "timestamp_source": ts_source, "stale_reservation_warning": bool(is_zero_diff and has_pr is False and age_hours is not None and age_hours > stale_reservation_hours), "_branch_raw": branch_name}
+                    obs_ts, ts_source = _observable_branch_timestamp(clone_path, full_ref, head_sha=head_sha_valid, ahead=ahead, now_utc=now_utc, timeout=git_timeout, env=eff_env)
+                    raw_age_seconds = max(0.0, (now_utc - obs_ts).total_seconds()) if obs_ts is not None else None
+                    age_hours = round(raw_age_seconds / 3600.0, 2) if raw_age_seconds is not None else None
+                    is_zero_diff: bool | None = False
+                    if (not is_default_branch) and (not has_dirty_wt) and (not dirty_unknown) and changed_count == 0 and ahead is not None and behind is not None:
+                        if ahead > 0 or branch_name.startswith("cm-claim/"):
+                            is_zero_diff = True
+                        else:
+                            if head_sha_valid is None or pinned_base_sha is None:
+                                on_fp, fp_ok = None, False
+                            else:
+                                if head_sha_valid not in first_parent_cache:
+                                    if not clone_shallow_checked:
+                                        clone_is_shallow = _is_shallow_repo(clone_path, timeout=git_timeout, env=eff_env)
+                                        clone_shallow_checked = True
+                                    first_parent_cache[head_sha_valid] = _is_on_base_first_parent(clone_path, pinned_base_sha, head_sha_valid, is_shallow=clone_is_shallow, timeout=git_timeout, env=eff_env)
+                                on_fp, fp_ok = first_parent_cache[head_sha_valid]
+                            if not fp_ok or on_fp is None:
+                                warnings.append(f"{slug}:{clone_label}:first_parent_history_incomplete")
+                                clone_ok = False
+                                is_zero_diff = None
+                            else:
+                                is_zero_diff = on_fp
+                    entry = {"clone_label": clone_label, "branch": frame_untrusted_data(branch_name, source="git_branch", max_chars=120), "head_sha": head_sha_valid, "commits_ahead": ahead, "commits_behind": behind, "changed_files": changed_count, "has_uncommitted_changes": (None if dirty_unknown else has_dirty_wt), "is_zero_diff_reservation": is_zero_diff, "has_open_pr": has_pr, "observed_age_hours": age_hours, "timestamp_source": ts_source, "stale_reservation_warning": bool(is_zero_diff is True and has_pr is False and raw_age_seconds is not None and raw_age_seconds > stale_reservation_hours * 3600.0), "_branch_raw": branch_name}
                     (remote_out if is_remote else local_out).append(entry)
 
             if clone_ok:
