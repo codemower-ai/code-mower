@@ -11,16 +11,19 @@ from code_mower.managed_reviewer.diff_collector import (
     MAX_GITHUB_PR_FILES, CollectedDiff, DiffFile, HttpResponse, HttpTransport,
     collect_api_pr_diff, is_ignored_diff_path, redact_secrets,
 )
+from code_mower.managed_reviewer.evidence import (
+    EVIDENCE_SCHEMA, MAX_ENVELOPE_AGE_SECONDS, sign_evidence_envelope, verify_evidence_envelope,
+)
 from code_mower.managed_reviewer.routing import (
     PROVIDER_LANES, VALID_EVALUATION_KINDS, LaneSelection, select_managed_lanes,
 )
 
 __all__ = [
     "AnthropicManagedAdapter", "BLOCKING_SEVERITIES", "CollectedDiff", "DiffFile",
-    "HttpResponse", "HttpTransport", "LaneSelection", "MAX_FINDINGS",
-    "MAX_GITHUB_PR_FILES", "ManagedFinding", "ManagedReviewResult",
-    "OpenAIManagedAdapter", "PROVIDER_LANES", "VALID_EVALUATION_KINDS",
-    "VALID_SEVERITIES", "VALID_VERDICTS", "collect_api_pr_diff",
-    "is_ignored_diff_path", "parse_managed_review_output", "redact_secrets",
-    "select_managed_lanes",
+    "EVIDENCE_SCHEMA", "HttpResponse", "HttpTransport", "LaneSelection",
+    "MAX_ENVELOPE_AGE_SECONDS", "MAX_FINDINGS", "MAX_GITHUB_PR_FILES",
+    "ManagedFinding", "ManagedReviewResult", "OpenAIManagedAdapter", "PROVIDER_LANES",
+    "VALID_EVALUATION_KINDS", "VALID_SEVERITIES", "VALID_VERDICTS",
+    "collect_api_pr_diff", "is_ignored_diff_path", "parse_managed_review_output",
+    "redact_secrets", "select_managed_lanes", "sign_evidence_envelope", "verify_evidence_envelope",
 ]
