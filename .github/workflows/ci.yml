@@ -123,6 +123,9 @@ jobs:
             test_operator_contract_v1.py \
             test_release_contract.py \
             test_release_hygiene.py \
+            test_release_hygiene_docs_and_cli.py \
+            test_release_hygiene_packaging.py \
+            test_release_hygiene_workflows.py \
             test_release_identity.py \
             test_release_v141.py \
             test_release_v142.py

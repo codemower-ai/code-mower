@@ -4,16 +4,14 @@
 # Ownership, repository configuration, and GitHub Actions workflows
 /.github/CODEOWNERS @codemower-ai/maintainers
 /.github/workflows/ @codemower-ai/maintainers
-/code-mower.yml @codemower-ai/maintainers
+/.code-mower/ @codemower-ai/maintainers
 
 # Shipped package source, gate/audit/policy/lineage core, and packaged templates
 /src/code_mower/ @codemower-ai/maintainers
 
-# Standalone workflow, audit, trailer, and gate-support tooling
-/tools/ @codemower-ai/maintainers
-
-# Architecture Decision Records
+# Architecture Decision Records and security policy
 /docs/adr-*.md @codemower-ai/maintainers
+/docs/SECURITY.md @codemower-ai/maintainers
 
 # Packaging, manifests, release metadata, and CI/hygiene/release scripts
 /pyproject.toml @codemower-ai/maintainers
