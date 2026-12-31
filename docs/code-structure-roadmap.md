@@ -47,7 +47,7 @@ and preserve the CLI and artifact contracts.
 Keep the stable user surface CLI-first:
 
 ```text
-code-mower init --easy
+code-mower init --preset team
 code-mower doctor --adoption --repo OWNER/REPO
 code-mower session ...
 code-mower lanes status --repo OWNER/REPO

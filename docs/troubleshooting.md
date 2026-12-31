@@ -192,7 +192,12 @@ active lane is missing from Board:
 3. Ensure you are running Code Mower with Muse process discovery support, and
    restart `code-mower board serve` if it was started under an older package version.
 
-## `provider.review_hygiene` Mentions Clear-Stale Workflows
+## (Legacy Actions Gate Only) `provider.review_hygiene` Mentions Clear-Stale Workflows
+
+> **Cloud Gate (`v4.x`):** Zero-workflow Cloud Gate evaluates exact `head_sha`
+> comments natively and does not use clear-stale workflows. This check applies
+> only to legacy repositories still running `code-mower.yml` and copied Actions
+> workflows.
 
 Merge-authority reviewer lanes should have clear-stale workflows so old PASS or
 BLOCKED labels are removed after a PR head changes. During first setup,
@@ -319,7 +324,12 @@ requests, comments, checks, and Actions metadata. If `doctor --github` reports
 recent Actions billing blocks or expensive labeler workflows, review
 [docs/github-setup.md](github-setup.md) before enabling hosted reviewer lanes.
 
-## Public-Repo `pull_request_target` Workflows Fail With `startup_failure` And 0 Jobs
+## (Legacy Actions Gate Only) Public-Repo `pull_request_target` Workflows Fail With `startup_failure` And 0 Jobs
+
+> **Cloud Gate (`v4.x`):** Zero-workflow Cloud Gate does not install or run
+> `pull_request_target` workflows (`code-mower-gate.yml`,
+> `local-audit-request.yml`, `*-clear-stale.yml`). This applies only to legacy
+> pre-v4.0 copied-workflow repositories.
 
 Starting 2026-12-02, GitHub blocks `pull_request_target` workflows on public
 repositories by default unless an active repository or organization Actions
@@ -410,18 +420,37 @@ prints token values.
 
 ## Gate Is Green But Auto-Merge Does Not Turn On
 
-The default GitHub Actions token can publish `code-mower/gate`, but it may not
-be allowed to call GitHub's `enablePullRequestAutoMerge` mutation. For
-unattended merges, configure a dedicated machine-user or GitHub App token as
+On **Cloud Gate (`v4.x`)**, branch protection **must** bind `code-mower/gate`
+to the Code Mower GitHub App's numeric `app_id` (never `Any source` /
+`app_id: null` and never GitHub Actions `app_id: 15368`) and enable
+`auto_merge.enabled: true` in `.code-mower/policy.yml` (with
+`--allow-auto-merge` / `CODE_MOWER_GITHUB_APP_ALLOW_AUTO_MERGE=1` and
+`contents: write` on `active_pr_ops`):
+
+```bash
+code-mower doctor --repo OWNER/REPO --gate-app-id <app-id> --fix-branch-protection
+```
+
+See [GitHub App Setup](github-app-setup.md) and
+[Zero-Workflow Onboarding](v2-zero-workflow-onboarding.md) for Cloud Gate
+auto-merge requirements.
+
+### (Legacy Actions Gate Only) `CODE_MOWER_GATE_AUTOMERGE_TOKEN` and `Any source`
+
+In legacy pre-v4.0 `code-mower-gate.yml` repositories, the default GitHub
+Actions token can publish `code-mower/gate`, but it may not be allowed to call
+GitHub's `enablePullRequestAutoMerge` mutation. For unattended merges in that
+legacy setup, configure a dedicated machine-user or GitHub App token as
 `CODE_MOWER_GATE_AUTOMERGE_TOKEN`. `DISPATCH_TOKEN` remains a compatibility
 fallback, but it should not be overloaded with broader permissions unless the
 repo owner explicitly accepts that policy.
 
-Also verify that branch protection requires `code-mower/gate` from Any source.
-If it is bound to GitHub Actions instead, GitHub may show green workflow checks
-while the required commit status remains pending.
+For legacy Actions-published gates only, verify that branch protection
+requires `code-mower/gate` from `Any source` (`app_id: null`). If it is bound
+to GitHub Actions (`app_id: 15368`) instead, GitHub may show green workflow
+checks while the required commit status remains pending.
 
-## Gate Reports Audit In Flight
+## (Legacy Actions Gate Only) Gate Reports Audit In Flight
 
 When the merge gate waits on an audit, the status log names the Actions run and
 job it still considers non-terminal, for example:

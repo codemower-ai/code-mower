@@ -56,19 +56,22 @@ The product repo has removed mirrored implementation files such as:
 The thin wrapper and pin files stay in place until the package is consumed
 through a boring public install path.
 
-For new repos or follow-up cleanup after mirror removal, generate the support
-files instead of hand-copying them:
+For new repos, generate zero-workflow `.code-mower/policy.yml` instead of
+hand-copying templates (note that `code-mower init --easy` and pre-v4.0 copied
+`tools/` wrapper generation were retired in `v4.0`; see
+[Upgrade An Existing Repository](upgrade-existing-repo.md) to migrate retained
+legacy repos off copied wrappers):
 
 ```bash
-code-mower init --easy --apply --output-dir .code-mower.generated
+code-mower init --preset team --apply --output-dir .code-mower.generated
 ```
 
-Review `.code-mower.generated/tools/code_mower*`,
-`.code-mower.generated/tools/run_*_audit_pr.sh`, and
-`.code-mower.generated/tools/safe_gh_comment.py`, then copy only the support
-files your repository actually needs. Before copying
-`code_mower_standalone_pin.env`, replace the placeholder repository URL and ref
-with a reviewed Code Mower package source.
+Review `.code-mower.generated/.code-mower/policy.yml` and
+`.code-mower.generated/docs/SECURITY.md`. (For legacy pre-v4.0 `init --easy`
+checkouts that still retain `tools/code_mower*`, `tools/run_*_audit_pr.sh`,
+`tools/safe_gh_comment.py`, or `tools/code_mower_standalone_pin.env`, replace
+any placeholder repository URL and ref in `code_mower_standalone_pin.env` with
+a reviewed Code Mower package source until migrated to zero-workflow Cloud Gate.)
 
 For private standalone repositories, keep package-install rehearsal on the same
 authenticated path as checkout. Use the workflow deploy key, leave
@@ -83,12 +86,12 @@ source, for example `git+ssh://git@github.com/OWNER/code-mower.git`.
 For public standalone repositories, a `git+https://...@REF` package spec is
 fine.
 
-Run:
+Run (note that legacy `code-mower migration setup-drift` was retired in `v4.x`
+in favor of `code-mower policy validate` and `code-mower doctor --fleet`):
 
 ```bash
-code-mower migration setup-drift \
-  --repo-path /path/to/product-repo \
-  --json
+code-mower policy validate
+code-mower doctor --fleet --json
 ```
 
 Verify workflows no longer reference local mirrors or `CODE_MOWER_USE_LOCAL=1` fallbacks, and confirm no unexpected setup drift.

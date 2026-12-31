@@ -19,18 +19,22 @@ credentials or network access.
 
 ### 1. Initialize Configuration
 
-From a clean checkout, preview the standard easy-mode output with the `--jira`
-flag (or `--tracker jira_cloud`), then generate a reviewable tree:
+From a clean checkout, preview the `.code-mower/policy.yml` initialization
+(note that legacy `code-mower init --easy --jira` was retired in `v4.0`; add
+the optional `tracker:` block manually to legacy `code-mower.yml` as described in
+[Jira Cloud Setup](jira-cloud-setup.md) if rehearsing `code-mower.yml`
+tracker configuration):
 
 ```bash
-code-mower init --easy --jira --repo example-org/example-repo
-code-mower init --easy --jira --repo example-org/example-repo \
-  --apply --output-dir .code-mower.generated --skip-github-labels
+code-mower init --preset team --dry-run
+code-mower init --preset team --apply --output-dir .code-mower.generated
 ```
 
-Review `.code-mower.generated/code-mower.yml`, replace every placeholder, and
-copy the reviewed configuration to the repository root as described in the
-normal quickstart. Observe that it contains:
+For a legacy `code-mower.yml` Jira tracker rehearsal, prepare a separate
+directory with the reviewed `code-mower.yml` (never alongside
+`.code-mower/policy.yml` in the same repository), replace every placeholder,
+and copy the reviewed configuration to the repository root as described in the
+normal quickstart. Observe that a legacy `tracker:` config contains:
 - Repository targets `example-org/example-repo`
 - Default easy-mode reviewer lanes (Claude and Codex)
 - Optional `tracker:` block configured for `jira_cloud`:
