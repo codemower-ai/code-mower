@@ -1123,6 +1123,7 @@ class BackgroundPollStatus:
         self._last_error_type: str | None = None
         self._consecutive_failures: int = 0
         self._last_error_is_rate_limit: bool = False
+        self._quarantined_prs: int = 0
         self._repo_statuses: dict[str, dict[str, Any]] = {}
 
     @property
@@ -1179,6 +1180,7 @@ class BackgroundPollStatus:
             self._last_error_type = None
             self._consecutive_failures = 0
             self._last_error_is_rate_limit = False
+            self._quarantined_prs = 0
 
     def record_halted(self) -> None:
         now = _utc_iso(self._clock())
@@ -1202,19 +1204,24 @@ class BackgroundPollStatus:
         now = _utc_iso(self._clock())
         with self._lock:
             ok_count = failed_count = halted_count = deferred_count = partial_deferred_count = 0
-            live_reconciled_pr_count = deferred_pr_count = 0
+            live_reconciled_pr_count = deferred_pr_count = quarantined_pr_count = 0
             any_rate_limited = False
             for r in report.repositories:
                 prev, err = self._repo_statuses.get(r.repo, {}), _repo_incomplete_error(r)
                 repo_deferred_prs = sum(1 for pr in r.pr_results if pr.status == "deferred_rate_limit")
+                repo_quarantined_prs = sum(1 for pr in r.pr_results if _is_quarantined_pr(pr))
                 deferred_pr_count += repo_deferred_prs
+                quarantined_pr_count += repo_quarantined_prs
                 live_reconciled_pr_count += sum(
                     1
                     for pr in r.pr_results
-                    if pr.status not in _ONE_SHOT_INCOMPLETE_PR_STATUSES and pr.status != "skipped_fresh"
+                    if pr.status not in _ONE_SHOT_INCOMPLETE_PR_STATUSES
+                    and pr.status != "skipped_fresh"
+                    and not _is_quarantined_pr(pr)
                 )
                 any_deferred = repo_deferred_prs > 0
-                all_deferred = bool(r.pr_results) and repo_deferred_prs == len(r.pr_results)
+                non_quarantined_prs = len(r.pr_results) - repo_quarantined_prs
+                all_deferred = non_quarantined_prs > 0 and repo_deferred_prs == non_quarantined_prs
                 any_rate_limited = any_rate_limited or any_deferred or err in {"deferred_rate_limit", "HTTP 429", "HTTP 403"}
                 if r.status == "halted":
                     st, err_cat = "halted", "halted"
@@ -1238,8 +1245,10 @@ class BackgroundPollStatus:
                     "last_error_at": prev.get("last_error_at") if (st == "ok" or rl_only_deferred) else now,
                     "last_error": err_cat,
                     "consecutive_failures": 0 if (st == "ok" or rl_only_deferred) else int(prev.get("consecutive_failures", 0)) + 1,
+                    "quarantined_prs": repo_quarantined_prs,
                 }
             self._last_attempt_at = now
+            self._quarantined_prs = quarantined_pr_count
             if report.halted:
                 self._last_sweep_status = "halted"
                 return "halted", self._consecutive_failures
@@ -1273,6 +1282,7 @@ class BackgroundPollStatus:
                 "last_error_at": self._last_error_at,
                 "last_error_type": self._last_error_type,
                 "consecutive_failures": self._consecutive_failures,
+                "quarantined_prs": self._quarantined_prs,
             }
             if include_repositories:
                 out["repositories"] = {repo_health_key(k): dict(v) for k, v in sorted(self._repo_statuses.items())}
@@ -1281,21 +1291,48 @@ class BackgroundPollStatus:
 
 _INCOMPLETE_PR_STATUSES = frozenset({"error", "head_moving"})
 _ONE_SHOT_INCOMPLETE_PR_STATUSES = _INCOMPLETE_PR_STATUSES | frozenset({"deferred_rate_limit"})
+_QUARANTINED_PR_ERRORS = frozenset({"lineage_contract_error"})
 
 
-def _repo_incomplete_error(repo: RepoPollResult, *, include_deferred: bool = False) -> str | None:
+def _is_quarantined_pr(pr: PrReconcileResult) -> bool:
+    return pr.status == "quarantined" or (pr.status == "error" and pr.error in _QUARANTINED_PR_ERRORS)
+
+
+def _repo_incomplete_error(
+    repo: RepoPollResult,
+    *,
+    include_deferred: bool = False,
+    include_quarantined: bool = False,
+) -> str | None:
     incomplete_statuses = _ONE_SHOT_INCOMPLETE_PR_STATUSES if include_deferred else _INCOMPLETE_PR_STATUSES
     if repo.status in {"error", "halted"}:
         return repo.error or ("halted" if repo.status == "halted" else "repo_error")
-    return next((pr.error or pr.status for pr in repo.pr_results if pr.status in incomplete_statuses), None)
+    return next(
+        (
+            pr.error or pr.status
+            for pr in repo.pr_results
+            if (include_quarantined and _is_quarantined_pr(pr))
+            or (pr.status in incomplete_statuses and not _is_quarantined_pr(pr))
+        ),
+        None,
+    )
 
 
 def _report_is_incomplete(
     report: PollSweepReport,
     *,
     include_deferred: bool = False,
+    include_quarantined: bool = False,
 ) -> bool:
-    return any(_repo_incomplete_error(repo, include_deferred=include_deferred) is not None for repo in report.repositories)
+    return any(
+        _repo_incomplete_error(
+            repo,
+            include_deferred=include_deferred,
+            include_quarantined=include_quarantined,
+        )
+        is not None
+        for repo in report.repositories
+    )
 
 
 _STRUCTURED_LOG_LOCK = threading.Lock()
@@ -1317,10 +1354,10 @@ def _is_queued_result_incomplete(result: Any) -> bool:
 
 
 def _log_reconcile_verdict(result: PrReconcileResult, *, out_stream: TextIO | None = None) -> None:
-    if result.verdict is None and result.status not in {"published", "skipped_unchanged", "shadow_observed", "error", "head_moving", "halted"}:
+    if result.verdict is None and result.status not in {"published", "skipped_unchanged", "shadow_observed", "quarantined", "error", "head_moving", "halted"}:
         return
     v = result.verdict
-    _emit_structured_log(out_stream if out_stream is not None else sys.stdout, {"event": "github_app_verdict", "repo": result.repo, "pr_number": result.pr_number, "head_sha": result.head_sha[:12], "source": result.source, "profile": result.profile, "status": result.status, "state": v.state if v else None, "context": v.context if v else None, "reasons": list(v.reasons) if v else []})
+    _emit_structured_log(out_stream if out_stream is not None else sys.stdout, {"event": "github_app_verdict", "repo": result.repo, "pr_number": result.pr_number, "head_sha": result.head_sha[:12], "source": result.source, "profile": result.profile, "status": result.status, "state": v.state if v else None, "context": v.context if v else None, "reasons": list(v.reasons) if v else [], **({"error": result.error} if result.status == "quarantined" and result.error else {})})
 
 
 def _log_webhook_task_results(_task: ReconciliationTask, result: Any, *, out_stream: TextIO | None = None) -> None:
@@ -1374,7 +1411,8 @@ def run_background_poll_cycle(
                 evaluated_prs += 1
                 state_counts[pr_res.verdict.state] = state_counts.get(pr_res.verdict.state, 0) + 1
             _log_reconcile_verdict(pr_res, out_stream=target_out)
-    _emit_structured_log(target_out, {"event": "github_app_poll_sweep", "profile": report.profile, "outcome": outcome, "halted": report.halted, "repos_total": len(report.repositories), "repos_not_modified": sum(1 for r in report.repositories if r.not_modified), "open_prs": sum(r.open_pr_count for r in report.repositories), "evaluated_prs": evaluated_prs, "verdict_states": state_counts})
+    quarantined_prs = sum(1 for r in report.repositories for pr in r.pr_results if _is_quarantined_pr(pr))
+    _emit_structured_log(target_out, {"event": "github_app_poll_sweep", "profile": report.profile, "outcome": outcome, "halted": report.halted, "repos_total": len(report.repositories), "repos_not_modified": sum(1 for r in report.repositories if r.not_modified), "open_prs": sum(r.open_pr_count for r in report.repositories), "evaluated_prs": evaluated_prs, "quarantined_prs": quarantined_prs, "verdict_states": state_counts})
     if outcome in {"partial", "error"}:
         print(
             json.dumps(
@@ -2149,7 +2187,7 @@ def main(
                 print(f"owner_action: {report.owner_action.owner_action}", file=sys.stderr)
         if report.halted:
             return 2
-        if _report_is_incomplete(report, include_deferred=True):
+        if _report_is_incomplete(report, include_deferred=True, include_quarantined=True):
             return 1
         return 0
 

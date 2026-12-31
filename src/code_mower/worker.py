@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import hashlib
 import http.client
 import json
 import math
@@ -178,6 +179,17 @@ def allow_ambient_antigravity_home(env: Mapping[str, str] | None = None) -> bool
     raw = (os.environ if env is None else env).get(AMBIENT_ANTIGRAVITY_HOME_ENV_KEY)
     return isinstance(raw, str) and raw.strip().lower() in {"1", "true", "yes", "on"}
 def validate_worker_id(raw: str) -> str: return _req((c := raw.strip() if isinstance(raw, str) else "") and _WORKER_ID_RE.fullmatch(c) and ".." not in c, f"invalid worker_id: {raw!r}", c)  # noqa: E704
+def default_worker_id(*, host: str | None = None, install_root: str | Path | None = None, env_file: str | Path | None = None, home: Path | None = None, env: Mapping[str, str] | None = None) -> str:
+    """Return a deterministic per-host+install worker_id that stays stable across restarts."""
+    raw_host = socket.gethostname() if host is None else str(host)
+    sanitized = re.sub(r"\.{2,}", ".", re.sub(r"[^A-Za-z0-9._-]+", "-", raw_host)).strip("._-")
+    prefix = (sanitized or "worker")[:96].rstrip("._-") or "worker"
+    if install_root is not None: root_path = Path(install_root).expanduser()  # noqa: E701
+    elif env_file is not None: root_path = Path(env_file).expanduser()  # noqa: E701
+    else: root_path = _resolve_state_home(home, env) / DEFAULT_WORKER_ENV_REL  # noqa: E701
+    norm_root = os.path.realpath(os.path.abspath(str(root_path)))
+    suffix = hashlib.sha256(norm_root.encode("utf-8")).hexdigest()[:8]
+    return validate_worker_id(f"{prefix}-{suffix}")
 def _validate_secret_token(raw: str, label: str) -> str: return _req(isinstance(raw, str) and raw and not any(ord(c) <= 32 or ord(c) >= 127 for c in raw), f"{label} must be a non-empty printable ASCII token without whitespace", raw)  # noqa: E704
 def _redact_secret(text: str, *secrets_to_scrub: str | None) -> str:
     redacted = text
@@ -1105,15 +1117,15 @@ def clear_worker_state(*, expected_pid: int | None = None, expected_worker_id: s
             with suppress(OSError): os.close(dir_fd)  # noqa: E701
 def run_worker_main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m code_mower.worker", description="Run the Code Mower audit worker daemon.")
-    default_id = f"{(re.sub(r'[^A-Za-z0-9._-]+', '-', socket.gethostname()).strip('.-') or 'worker')[:96]}-{os.getpid()}"
-    for flag, kw in (("--control-plane-url", {"default": None}), ("--env-file", {"type": Path, "default": None}), ("--worker-id", {"default": default_id}), ("--lanes", {"default": ",".join(DEFAULT_LANES)}), ("--concurrency", {"type": int, "default": DEFAULT_CONCURRENCY}), ("--wait-seconds", {"type": int, "default": DEFAULT_CLAIM_WAIT_SECONDS}), ("--heartbeat-interval", {"type": float, "default": DEFAULT_HEARTBEAT_INTERVAL_SECONDS}), ("--job-timeout", {"type": float, "default": DEFAULT_JOB_TIMEOUT_SECONDS}), ("--mirrors-dir", {"type": Path, "default": None}), ("--allow-insecure-localhost", {"action": "store_true"}), ("--once", {"action": "store_true"}), ("--exec-lane", {"default": None, "help": argparse.SUPPRESS}), ("--repo", {"default": None, "help": argparse.SUPPRESS}), ("--pr", {"type": int, "default": None, "help": argparse.SUPPRESS}), ("--head-sha", {"default": None, "help": argparse.SUPPRESS}), ("--repo-path", {"type": Path, "default": None, "help": argparse.SUPPRESS}), ("--verdict-out", {"type": Path, "default": None, "help": argparse.SUPPRESS}), ("--github-token-stdin", {"action": "store_true", "help": argparse.SUPPRESS})): parser.add_argument(flag, **kw)  # noqa: E701
+    for flag, kw in (("--control-plane-url", {"default": None}), ("--env-file", {"type": Path, "default": None}), ("--worker-id", {"default": None}), ("--lanes", {"default": ",".join(DEFAULT_LANES)}), ("--concurrency", {"type": int, "default": DEFAULT_CONCURRENCY}), ("--wait-seconds", {"type": int, "default": DEFAULT_CLAIM_WAIT_SECONDS}), ("--heartbeat-interval", {"type": float, "default": DEFAULT_HEARTBEAT_INTERVAL_SECONDS}), ("--job-timeout", {"type": float, "default": DEFAULT_JOB_TIMEOUT_SECONDS}), ("--mirrors-dir", {"type": Path, "default": None}), ("--allow-insecure-localhost", {"action": "store_true"}), ("--once", {"action": "store_true"}), ("--exec-lane", {"default": None, "help": argparse.SUPPRESS}), ("--repo", {"default": None, "help": argparse.SUPPRESS}), ("--pr", {"type": int, "default": None, "help": argparse.SUPPRESS}), ("--head-sha", {"default": None, "help": argparse.SUPPRESS}), ("--repo-path", {"type": Path, "default": None, "help": argparse.SUPPRESS}), ("--verdict-out", {"type": Path, "default": None, "help": argparse.SUPPRESS}), ("--github-token-stdin", {"action": "store_true", "help": argparse.SUPPRESS})): parser.add_argument(flag, **kw)  # noqa: E701
     args, prev_handlers, state_wid = parser.parse_args(argv), {}, None
     try:
         if args.exec_lane is not None: return _exec_lane_job(args.exec_lane, repo=validate_repo_slug(str(args.repo or "")), pr_number=validate_pr_number(args.pr), head_sha=validate_head_sha(str(args.head_sha or "")), repo_path=_req(args.repo_path is not None, "missing --repo-path", args.repo_path), verdict_out=_req(args.verdict_out is not None, "missing --verdict-out", args.verdict_out), github_token_stdin=bool(args.github_token_stdin))  # noqa: E701
         worker_env = load_worker_env(args.env_file)
         base_url, stop_event = (args.control_plane_url or worker_env.get(CONTROL_PLANE_URL_ENV_KEY) or os.environ.get(CONTROL_PLANE_URL_ENV_KEY, "")), threading.Event()
         clone_timeout = _resolve_clone_timeout(env=worker_env if worker_env.get(CLONE_TIMEOUT_ENV_KEY, "").strip() else os.environ)
-        daemon = WorkerDaemon(client=WorkerControlPlaneClient(base_url, worker_env[WORKER_TOKEN_ENV_KEY], allow_insecure_localhost=args.allow_insecure_localhost), mirror_manager=BareMirrorManager(args.mirrors_dir, clone_timeout_seconds=clone_timeout, github_token=worker_env.get("GITHUB_TOKEN") or worker_env.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")), worker_id=args.worker_id, lanes=[x.strip() for x in args.lanes.split(",") if x.strip()], worker_env=worker_env, concurrency=args.concurrency, wait_seconds=args.wait_seconds, heartbeat_interval_seconds=args.heartbeat_interval, job_timeout_seconds=args.job_timeout, stop_event=stop_event, source_home=Path.home())
+        resolved_wid = args.worker_id if args.worker_id is not None else default_worker_id(env_file=args.env_file)
+        daemon = WorkerDaemon(client=WorkerControlPlaneClient(base_url, worker_env[WORKER_TOKEN_ENV_KEY], allow_insecure_localhost=args.allow_insecure_localhost), mirror_manager=BareMirrorManager(args.mirrors_dir, clone_timeout_seconds=clone_timeout, github_token=worker_env.get("GITHUB_TOKEN") or worker_env.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")), worker_id=resolved_wid, lanes=[x.strip() for x in args.lanes.split(",") if x.strip()], worker_env=worker_env, concurrency=args.concurrency, wait_seconds=args.wait_seconds, heartbeat_interval_seconds=args.heartbeat_interval, job_timeout_seconds=args.job_timeout, stop_event=stop_event, source_home=Path.home())
         if not args.once:
             with suppress(WorkerError, OSError):
                 write_worker_state(daemon.worker_id, pid=os.getpid(), version=__version__)

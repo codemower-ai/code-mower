@@ -721,7 +721,7 @@ class WorkerServiceTests(unittest.TestCase):
                 st_stale = worker_service.run_worker_service_status(check_control_plane=True, control_plane_url=url, run=lc_no_scutil, home=h, http_get=lambda u, _h, _t: (200, rz_ok if u.endswith("/readyz") else ws_rows, None))
             cp_state = worker_service.verify_control_plane_pairing(url, token="x" * 20, check_auth=True, worker_id="Mac-48219", inferred_pid=48219, local_host="Mac", worker_state={"pid": 48219, "worker_id": "MacStudio.local-48219"}, http_get=lambda u, _h, _t: (200, rz_ok if u.endswith("/readyz") else ws_rows, None))
             cp_bool_pid = worker_service.verify_control_plane_pairing(url, token="x" * 20, check_auth=True, worker_id="Mac-1", inferred_pid=1, local_host="Mac", worker_state={"pid": True, "worker_id": "MacStudio.local-48219"}, http_get=lambda u, _h, _t: (200, rz_ok if u.endswith("/readyz") else ws_rows, None))
-            self.assertEqual((st["ok"], st["worker_id"], st["worker_id_pinned"], st["registered_worker_id"], st["control_plane"]["worker_status"]["worker_online"], st_stale["worker_id"], st_stale["worker_id_pinned"], st_stale["control_plane"]["worker_status"]["worker_online"], cp_state["worker_status"]["worker_online"], cp_state["worker_status"]["registered_worker_id"], cp_bool_pid["worker_status"]["worker_online"]), (True, "MacStudio.local-48219", True, "MacStudio.local-48219", True, "Mac-48219", False, False, True, "MacStudio.local-48219", False))
+            self.assertEqual((st["ok"], st["worker_id"], st["worker_id_pinned"], st["registered_worker_id"], st["control_plane"]["worker_status"]["worker_online"], st_stale["worker_id"], st_stale["worker_id_pinned"], st_stale["control_plane"]["worker_status"]["worker_online"], cp_state["worker_status"]["worker_online"], cp_state["worker_status"]["registered_worker_id"], cp_bool_pid["worker_status"]["worker_online"]), (True, "MacStudio.local-48219", True, "MacStudio.local-48219", True, worker.default_worker_id(host="Mac", env_file=h / ".config/code-mower/worker.env", home=h), False, False, True, "MacStudio.local-48219", False))
             # Post-restart run_worker_self_update waits briefly for the newly spawned PID to write worker-state.json and ignores unchanged pre-restart state on PID reuse.
             worker.write_worker_state("MacStudio.local-48219", pid=48219, started_at=100.0, home=h)
             clk, polls = [0.0], [0]
@@ -739,4 +739,44 @@ class WorkerServiceTests(unittest.TestCase):
                 upd_res = worker_service.run_worker_self_update(version=__version__, apply=True, no_launchctl=False, run=post_restart_run, env={}, home=h, self_update_fn=lambda **_kw: {"ok": True, "status": "updated", "current_version": "3.4.0", "new_version": __version__})
                 reused_none = worker_service._read_worker_state_for_pid(h, 51234, wait_seconds=0.0, stale_state={"pid": 51234, "worker_id": "MacStudio.corp-51234", "version": __version__, "started_at": 200.0})
             self.assertEqual((upd_res["ok"], upd_res["service"]["worker_id"], upd_res["service"]["worker_id_pinned"], polls[0], reused_none), (True, "MacStudio.corp-51234", True, 2, None))
+
+    def test_service_status_agrees_with_deterministic_worker_id_across_restarts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h, url = Path(tmp), "https://gate.example.invalid"
+            worker_service.run_worker_init(control_plane_url=url, apply=True, skip_smoke=True, no_launchctl=True, home=h)
+            env_path = h / ".config/code-mower/worker.env"
+            gui_target = f"{worker_service._launchd_domain()}/{worker_service.LAUNCHAGENT_LABEL}"
+            expected_wid = worker.default_worker_id(host="MacStudio.local", env_file=env_path, home=h)
+            shifted_wid = worker.default_worker_id(host="Mac", env_file=env_path, home=h)
+            rz_ok = json.dumps({"schema": "code_mower.githubAppHealth.v1", "status": "ok"}).encode()
+            ws_det = json.dumps({"schema": "code_mower.workerStatus.v1", "workers": [{"worker_id": expected_wid, "host": "MacStudio.local", "version": __version__, "lanes": list(worker_service.DEFAULT_LANES), "last_seen_at": 400.0, "active_jobs": 0, "stale": False, "status": "online"}], "queue": {}}).encode()
+            pids = iter([48219, 59123])
+            def lc_restart(argv: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                if "--version" in argv: return subprocess.CompletedProcess(argv, 0, f"code-mower {__version__}\n", "")  # noqa: E701
+                if argv == ["launchctl", "print", gui_target]: return subprocess.CompletedProcess(argv, 0, f"state = running\npid = {next(pids)}\n", "")  # noqa: E701
+                if argv == ["scutil", "--get", "LocalHostName"]: return subprocess.CompletedProcess(argv, 0, "MacStudio\n", "")  # noqa: E701
+                return subprocess.CompletedProcess(argv, 113, "", "not found")
+            with mock.patch.object(worker_service.sys, "platform", "darwin"), mock.patch.object(worker_service.socket, "gethostname", return_value="MacStudio.local"):
+                st1 = worker_service.run_worker_service_status(check_control_plane=True, control_plane_url=url, run=lc_restart, home=h, http_get=lambda u, _h, _t: (200, rz_ok if u.endswith("/readyz") else ws_det, None))
+                worker.write_worker_state(expected_wid, pid=59123, home=h)
+                st2 = worker_service.run_worker_service_status(check_control_plane=True, control_plane_url=url, run=lc_restart, home=h, http_get=lambda u, _h, _t: (200, rz_ok if u.endswith("/readyz") else ws_det, None))
+            self.assertEqual((st1["worker_id"], st1["control_plane"]["worker_status"]["worker_online"], st2["worker_id"], st2["worker_id_pinned"], st2["control_plane"]["worker_status"]["worker_online"]), (expected_wid, True, expected_wid, True, True))
+            # _read_worker_state_for_pid accepts deterministic all-digit 8-hex suffix for matching install, while rejecting mismatched PID or foreign install suffix.
+            worker.write_worker_state("MacStudio.local-12345678", pid=59123, home=h)
+            self.assertEqual(worker_service._read_worker_state_for_pid(h, 59123, expected_install_suffix="12345678")["worker_id"], "MacStudio.local-12345678")
+            self.assertIsNone(worker_service._read_worker_state_for_pid(h, 59123, expected_install_suffix="deadbeef"))
+            worker.write_worker_state("MacStudio.local-48219", pid=59123, home=h)
+            self.assertIsNone(worker_service._read_worker_state_for_pid(h, 59123, expected_install_suffix="12345678"))
+            # Bonjour hostname shift ("Mac") matches deterministic suffix even when another unrelated host shares the exact same install hash; conflicting FQDN still fails closed.
+            ws_shared_hash = json.dumps({"schema": "code_mower.workerStatus.v1", "workers": [{"worker_id": expected_wid, "host": "MacStudio.local", "version": __version__, "lanes": list(worker_service.DEFAULT_LANES), "last_seen_at": 400.0, "active_jobs": 0, "stale": False, "status": "online"}, {"worker_id": f"MacMini.local-{expected_wid.rsplit('-', 1)[1]}", "host": "MacMini.local", "version": __version__, "lanes": list(worker_service.DEFAULT_LANES), "last_seen_at": 400.0, "active_jobs": 0, "stale": False, "status": "online"}], "queue": {}}).encode()
+            cp_shift = worker_service.verify_control_plane_pairing(url, token="x" * 20, check_auth=True, worker_id=shifted_wid, inferred_pid=48219, local_host="Mac", local_hosts=["Mac", "MacStudio"], expected_lanes=list(worker_service.DEFAULT_LANES), http_get=lambda u, _h, _t: (200, rz_ok if u.endswith("/readyz") else ws_shared_hash, None))
+            cp_bad = worker_service.verify_control_plane_pairing(url, token="x" * 20, check_auth=True, worker_id=shifted_wid, inferred_pid=48219, local_host="Mac.corp", local_hosts=["Mac.corp", "Mac"], expected_lanes=list(worker_service.DEFAULT_LANES), http_get=lambda u, _h, _t: (200, rz_ok if u.endswith("/readyz") else ws_shared_hash, None))
+            self.assertEqual((cp_shift["worker_status"]["worker_online"], cp_shift["worker_status"]["registered_worker_id"], cp_bad["worker_status"]["worker_online"]), (True, expected_wid, False))
+            # Explicit --worker-id in plist is preserved over the deterministic default.
+            pl_path = h / worker_service.DEFAULT_PLIST_REL
+            pl = plistlib.loads(pl_path.read_bytes())
+            pl["ProgramArguments"] = [*pl["ProgramArguments"], "--worker-id", "custom-pinned-01"]
+            pl_path.write_bytes(plistlib.dumps(pl))
+            st_pin = worker_service.run_worker_service_status(no_launchctl=True, home=h)
+            self.assertEqual((st_pin["worker_id"], st_pin["worker_id_pinned"]), ("custom-pinned-01", True))
 if __name__ == "__main__": unittest.main()  # noqa: E701

@@ -28,6 +28,7 @@ _NOT_RUNNING_RE = re.compile(r"^\s*state\s*=\s*not running\s*$", re.MULTILINE)
 _LAST_EXIT_CODE_RE = re.compile(r"^\s*last exit code\s*=\s*(-?\d+)(?:\s*:|\s*$)", re.MULTILINE)
 _LAST_SIGNAL_RE = re.compile(r"^\s*last terminating signal\s*=\s*(.+?)\s*$", re.MULTILINE)
 _WORKER_PID_SUFFIX_RE = re.compile(r"^(.+)-([1-9][0-9]*)$")
+_WORKER_INSTALL_SUFFIX_RE = re.compile(r"^(.+)-([0-9a-f]{8})$")
 RunFn = Callable[..., subprocess.CompletedProcess[str]]
 HttpGetFn = Callable[[str, Mapping[str, str], float], tuple[int | None, bytes, str | None]]
 class WorkerServiceError(RuntimeError): ...
@@ -218,14 +219,16 @@ def run_worker_service_install(*, env_file: str | Path | None = None, control_pl
         launchd_domain = _bootstrap_with_fallback(target_plist, run=runner, verb="bootstrap")
         launchctl_applied = True
     return {"schema_version": SCHEMA_VERSION, "action": "service.install", "ok": True, "host": "local", "label": LAUNCHAGENT_LABEL, "plist_path": str(target_plist), "env_file": str(target_env), "lanes": valid_lanes, "concurrency": valid_conc, "control_plane_url": resolved_url, "launchctl_applied": launchctl_applied, "launchd_domain": launchd_domain, "version": __version__}
-def _read_worker_state_for_pid(base_home: Path, pid: int, *, wait_seconds: float = 0.0, stale_state: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+def _read_worker_state_for_pid(base_home: Path, pid: int, *, wait_seconds: float = 0.0, stale_state: Mapping[str, Any] | None = None, expected_install_suffix: str | None = None) -> dict[str, Any] | None:
     deadline = time.monotonic() + max(0.0, float(wait_seconds))
     while True:
         st = worker.read_worker_state(home=base_home)
         if isinstance(st, Mapping) and type(st.get("pid")) is int and st["pid"] == pid and isinstance(raw_wid := st.get("worker_id"), str) and raw_wid.strip():
-            parsed = _parse_worker_pid_suffix(raw_wid.strip())
+            clean_wid = raw_wid.strip()
+            parsed_pid, parsed_inst = _parse_worker_pid_suffix(clean_wid), _parse_worker_install_suffix(clean_wid)
+            wid_ok = (parsed_pid is not None and parsed_pid[1] == pid) or (parsed_inst is not None and (expected_install_suffix is None or parsed_inst[1] == expected_install_suffix))
             is_stale_same_pid = isinstance(stale_state, Mapping) and type(stale_state.get("pid")) is int and stale_state["pid"] == pid and dict(st) == dict(stale_state)
-            if parsed is not None and parsed[1] == pid and not is_stale_same_pid:
+            if wid_ok and not is_stale_same_pid:
                 return dict(st)
         if (rem := deadline - time.monotonic()) <= 0:
             return None
@@ -315,11 +318,13 @@ def run_worker_service_status(*, env_file: str | Path | None = None, plist_path:
     raw_wid = _plist_flag(prog, "--worker-id") if prog else None
     pinned_wid = (raw_wid.strip() or None) if isinstance(raw_wid, str) else None
     local_host = socket.gethostname()
-    worker_state = _read_worker_state_for_pid(base_home, pid, wait_seconds=wait_for_state_seconds, stale_state=_stale_state) if (pinned_wid is None and type(pid) is int and pid > 0) else None
+    default_wid = worker.default_worker_id(host=local_host, env_file=target_env, home=base_home)
+    expected_inst_suffix = p_def[1] if (p_def := _parse_worker_install_suffix(default_wid)) is not None else None
+    worker_state = _read_worker_state_for_pid(base_home, pid, wait_seconds=wait_for_state_seconds, stale_state=_stale_state, expected_install_suffix=expected_inst_suffix) if (pinned_wid is None and type(pid) is int and pid > 0) else None
     persisted_wid = worker_state["worker_id"].strip() if (isinstance(worker_state, Mapping) and isinstance(worker_state.get("worker_id"), str) and worker_state["worker_id"].strip()) else None
     inferred_pid = pid if (pinned_wid is None and persisted_wid is None and type(pid) is int and pid > 0) else None
     local_hosts = list(dict.fromkeys([local_host, *(_macos_local_hosts(run=runner) if (sys.platform == "darwin" and pinned_wid is None and type(pid) is int and pid > 0) else ())]))
-    worker_id, cp_rep, cp_auth_ready = pinned_wid or persisted_wid or (f"{(re.sub(r'[^A-Za-z0-9._-]+', '-', local_host).strip('.-') or 'worker')[:96]}-{pid}" if (type(pid) is int and pid > 0) else None), None, bool(plist_ok and env_ok and token_present and safe_url and not cp_url_conflict and env_cp_ok and os.path.realpath(target_env) == os.path.realpath(_env_path(plist_env_arg, home=base_home)))
+    worker_id, cp_rep, cp_auth_ready = pinned_wid or persisted_wid or default_wid, None, bool(plist_ok and env_ok and token_present and safe_url and not cp_url_conflict and env_cp_ok and os.path.realpath(target_env) == os.path.realpath(_env_path(plist_env_arg, home=base_home)))
     if check_control_plane:
         try: exp_cp_url = worker._validate_control_plane_url(control_plane_url, allow_insecure_localhost=allow_loc) if control_plane_url is not None else None  # noqa: E701
         except (worker.WorkerError, ValueError) as exc: cp_rep = {"ok": False, "error": f"invalid control-plane URL: {exc}"}  # noqa: E701
@@ -671,6 +676,9 @@ def _parse_json_object(raw: bytes) -> dict[str, Any] | None:
 def _parse_worker_pid_suffix(raw: Any) -> tuple[str, int] | None:
     if not isinstance(raw, str) or raw != raw.strip(): return None  # noqa: E701
     return (m.group(1), int(m.group(2))) if (m := _WORKER_PID_SUFFIX_RE.fullmatch(raw)) is not None else None
+def _parse_worker_install_suffix(raw: Any) -> tuple[str, str] | None:
+    if not isinstance(raw, str) or raw != raw.strip(): return None  # noqa: E701
+    return (m.group(1), m.group(2)) if (m := _WORKER_INSTALL_SUFFIX_RE.fullmatch(raw)) is not None else None
 def _host_labels(raw: Any) -> tuple[str, ...] | None:
     if not isinstance(raw, str) or not raw.strip(): return None  # noqa: E701
     s = raw.strip().rstrip(".").lower()
@@ -688,25 +696,7 @@ def _macos_local_hosts(*, run: RunFn) -> list[str]:
 def _hosts_compatible(local_host: Any, remote_host: Any) -> bool:
     la, lb = _host_labels(local_host), _host_labels(remote_host)
     return la is not None and lb is not None and la == lb
-def _match_online_worker(workers: Sequence[Any], norm_wid: str | None, *, inferred_pid: int | None = None, local_host: str | None = None, local_hosts: Sequence[str] | None = None, expected_lanes: Sequence[str] | None = None) -> tuple[Mapping[str, Any] | None, str | None, int]:
-    online_rows = [w for w in workers if isinstance(w, Mapping) and w.get("stale") is False and w.get("status") in (None, "online")]
-    if not norm_wid: return None, None, len(online_rows)  # noqa: E701
-    exact = [w for w in online_rows if w.get("worker_id") == norm_wid]
-    if len(exact) == 1 and inferred_pid is None: return exact[0], norm_wid, len(online_rows)  # noqa: E701
-    if len(exact) > 1 or type(inferred_pid) is not int or inferred_pid <= 0: return None, None, len(online_rows)  # noqa: E701
-    parsed_norm = _parse_worker_pid_suffix(norm_wid)
-    if parsed_norm is None or parsed_norm[1] != inferred_pid: return None, None, len(online_rows)  # noqa: E701
-    pid_matches: list[tuple[Mapping[str, Any], str, str]] = []
-    for w in online_rows:
-        raw_cid = w.get("worker_id")
-        if not isinstance(raw_cid, str) or raw_cid != raw_cid.strip(): continue  # noqa: E701
-        try: valid_cid = worker.validate_worker_id(raw_cid)  # noqa: E701
-        except worker.WorkerError: continue  # noqa: E701
-        if (parsed := _parse_worker_pid_suffix(valid_cid)) is not None and parsed[1] == inferred_pid:
-            pid_matches.append((w, valid_cid, parsed[0]))
-    if len(pid_matches) != 1: return None, None, len(online_rows)  # noqa: E701
-    cand, cand_wid, cand_prefix = pid_matches[0]
-    hints = tuple(dict.fromkeys(h for h in (*(local_hosts or ()), local_host, parsed_norm[0]) if isinstance(h, str) and h.strip()))
+def _host_and_lanes_match(cand: Mapping[str, Any], cand_prefix: str, *, hints: Sequence[str], expected_lanes: Sequence[str] | None = None) -> bool:
     row_host = cand.get("host")
     row_host_str = row_host.strip() if isinstance(row_host, str) and row_host.strip() else None
     row_labels = _host_labels(row_host_str) if row_host_str is not None else None
@@ -723,7 +713,44 @@ def _match_online_worker(workers: Sequence[Any], norm_wid: str | None, *, inferr
         host_ok = (cand_d in hint_fqdns) and not any(hf[0] == cand_d[0] and hf != cand_d for hf in hint_fqdns) and (row_labels is None or prefix_labels is None or row_labels[0] == prefix_labels[0])
     else:
         host_ok = (primary_labels in hint_labels) and not any(hf[0] == primary_labels[0] for hf in hint_fqdns)
-    return (cand, cand_wid, len(online_rows)) if (host_ok and lanes_ok) else (None, None, len(online_rows))
+    return host_ok and lanes_ok
+def _match_online_worker(workers: Sequence[Any], norm_wid: str | None, *, inferred_pid: int | None = None, local_host: str | None = None, local_hosts: Sequence[str] | None = None, expected_lanes: Sequence[str] | None = None) -> tuple[Mapping[str, Any] | None, str | None, int]:
+    online_rows = [w for w in workers if isinstance(w, Mapping) and w.get("stale") is False and w.get("status") in (None, "online")]
+    if not norm_wid: return None, None, len(online_rows)  # noqa: E701
+    exact = [w for w in online_rows if w.get("worker_id") == norm_wid]
+    if len(exact) == 1 and inferred_pid is None: return exact[0], norm_wid, len(online_rows)  # noqa: E701
+    if len(exact) > 1 or type(inferred_pid) is not int or inferred_pid <= 0: return None, None, len(online_rows)  # noqa: E701
+    parsed_pid, parsed_inst = _parse_worker_pid_suffix(norm_wid), _parse_worker_install_suffix(norm_wid)
+    is_pid_norm = parsed_pid is not None and parsed_pid[1] == inferred_pid
+    is_inst_norm = parsed_inst is not None and not is_pid_norm
+    if not is_pid_norm and not is_inst_norm: return None, None, len(online_rows)  # noqa: E701
+    norm_prefix = parsed_pid[0] if is_pid_norm else parsed_inst[0]  # type: ignore[index]
+    hints = tuple(dict.fromkeys(h for h in (*(local_hosts or ()), local_host, norm_prefix) if isinstance(h, str) and h.strip()))
+    if len(exact) == 1 and is_inst_norm:
+        return (exact[0], norm_wid, len(online_rows)) if _host_and_lanes_match(exact[0], norm_prefix, hints=hints, expected_lanes=expected_lanes) else (None, None, len(online_rows))
+    if is_inst_norm:
+        assert parsed_inst is not None
+        inst_matches: list[tuple[Mapping[str, Any], str]] = []
+        for w in online_rows:
+            raw_cid = w.get("worker_id")
+            if not isinstance(raw_cid, str) or raw_cid != raw_cid.strip(): continue  # noqa: E701
+            try: valid_cid = worker.validate_worker_id(raw_cid)  # noqa: E701
+            except worker.WorkerError: continue  # noqa: E701
+            if (p_inst := _parse_worker_install_suffix(valid_cid)) is not None and p_inst[1] == parsed_inst[1] and _host_and_lanes_match(w, p_inst[0], hints=hints, expected_lanes=expected_lanes):
+                inst_matches.append((w, valid_cid))
+        if len(inst_matches) == 1: return inst_matches[0][0], inst_matches[0][1], len(online_rows)  # noqa: E701
+        if len(inst_matches) > 1: return None, None, len(online_rows)  # noqa: E701
+    pid_matches: list[tuple[Mapping[str, Any], str, str]] = []
+    for w in online_rows:
+        raw_cid = w.get("worker_id")
+        if not isinstance(raw_cid, str) or raw_cid != raw_cid.strip(): continue  # noqa: E701
+        try: valid_cid = worker.validate_worker_id(raw_cid)  # noqa: E701
+        except worker.WorkerError: continue  # noqa: E701
+        if (p_pid := _parse_worker_pid_suffix(valid_cid)) is not None and p_pid[1] == inferred_pid:
+            pid_matches.append((w, valid_cid, p_pid[0]))
+    if len(pid_matches) != 1: return None, None, len(online_rows)  # noqa: E701
+    cand, cand_wid, cand_prefix = pid_matches[0]
+    return (cand, cand_wid, len(online_rows)) if _host_and_lanes_match(cand, cand_prefix, hints=hints, expected_lanes=expected_lanes) else (None, None, len(online_rows))
 def verify_control_plane_pairing(control_plane_url: str, *, token: str | None = None, check_auth: bool = False, allow_insecure_localhost: bool = False, timeout: float = worker.DEFAULT_HTTP_TIMEOUT_SECONDS, http_get: HttpGetFn | None = None, worker_id: str | None = None, inferred_pid: int | None = None, local_host: str | None = None, local_hosts: Sequence[str] | None = None, expected_lanes: Sequence[str] | None = None, skip_readyz: bool = False, worker_state: Mapping[str, Any] | None = None) -> dict[str, Any]:
     try:
         base_url, valid_timeout = worker._validate_control_plane_url(control_plane_url, allow_insecure_localhost=allow_insecure_localhost), worker._pos_float(timeout, "timeout")

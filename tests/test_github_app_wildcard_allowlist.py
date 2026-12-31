@@ -147,10 +147,13 @@ class WildcardAllowlistTests(unittest.TestCase):
             report = rec.poll_once(force=True)
         by_repo = {r.repo: {p.pr_number: p for p in r.pr_results} for r in report.repositories}
         self.assertEqual(set(by_repo), {"acme/a", "acme/b"})
-        self.assertEqual((by_repo["acme/a"][1].status, by_repo["acme/a"][1].error), ("error", "lineage_contract_error"))
+        self.assertEqual((by_repo["acme/a"][1].status, by_repo["acme/a"][1].error), ("quarantined", "lineage_contract_error"))
         self.assertEqual((by_repo["acme/a"][2].status, by_repo["acme/b"][3].status), ("shadow_observed", "shadow_observed"))
         self.assertTrue(any("acme/a#1" in msg for msg in logs.output))
         self.assertFalse(any("*" in url for _m, url in api_calls))
+        poll_st = github_app_cli.BackgroundPollStatus(clock=server.clock)
+        self.assertEqual(poll_st.record_sweep_report(report), ("ok", 0))
+        self.assertEqual((poll_st.is_healthy, poll_st.is_ready, poll_st.has_degraded_repos, poll_st.to_dict(include_repositories=True)["quarantined_prs"]), (True, True, False, 1))
 
     def test_container_doctor_wildcard_allowlist_validation(self) -> None:
         base = {GITHUB_APP_ID_ENV: "123", GITHUB_APP_PRIVATE_KEY_ENV: "pem", GITHUB_APP_INSTALLATION_IDS_ENV: "acme/code-mower=456789"}
