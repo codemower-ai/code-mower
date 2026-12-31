@@ -390,6 +390,179 @@ class McpObserveOverlapTests(unittest.TestCase):
             res_qual = ov.check_overlap(workspace_root=c1, mode="branch", branch="antigravity/linked", base_ref="refs/remotes/origin/main", fleet_config=cfg, open_prs_fetcher=lambda _: [], env={})
             self.assertEqual((res_qual["target_paths"], res_qual["coverage"]["complete"]), (["src/linked_only.py"], True))
 
+    def test_wip_hardening_deep_history_default_branch_sha_validation_boundary_and_relative_wt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            c1, c2, cfg, bare = _setup_two_clones(root)
+            _git(c1, "remote", "set-url", "origin", str(bare))
+            _git(c2, "remote", "set-url", "origin", str(bare))
+
+            # 1. Deep history (>200 first-parent commits) without silent cutoff + fail-closed when history check fails.
+            base_sha = _git(c1, "rev-parse", "origin/main")
+            _git(c1, "branch", "claude/deep-zero-claim", base_sha)
+            _git(c1, "checkout", "-q", "-b", "old/deep-merged", base_sha)
+            _commit(c1, "src/deep_merged.py", "m = 1\n", "deep merged feat")
+            merged_sha = _git(c1, "rev-parse", "HEAD")
+            _git(c1, "checkout", "-q", "main")
+            _git(c1, "merge", "-q", "--no-ff", "old/deep-merged", "-m", "merge deep feat")
+            cur_sha = _git(c1, "rev-parse", "HEAD")
+            tree_sha = _git(c1, "rev-parse", "HEAD^{tree}")
+            env_git = {**os.environ, "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@e", "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@e"}
+            for i in range(210):
+                cur_sha = subprocess.run(
+                    ["git", "-C", str(c1), "commit-tree", tree_sha, "-p", cur_sha, "-m", f"advance {i}"],
+                    check=True, capture_output=True, text=True, env=env_git,
+                ).stdout.strip()
+            _git(c1, "update-ref", "refs/heads/main", cur_sha)
+            _git(c1, "reset", "-q", "--hard", cur_sha)
+            _git(c1, "push", "-q", "origin", "main")
+            # Fetch into c2 WITHOUT fast-forwarding local `main` -> c2's local `main` is outdated (behind > 200).
+            _git(c2, "fetch", "-q", "origin")
+            # Custom default branch test on c1 via origin/HEAD -> origin/develop is tested separately below.
+            for c in (c1, c2):
+                _git(c, "remote", "set-url", "origin", "https://github.com/acme/demo.git")
+
+            # 4. Expiration boundary uses raw unrounded elapsed time, not rounded display hours.
+            reserved_at = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+            _git(c1, "checkout", "-q", "-b", "codex/boundary-claim")
+            _git(c1, "commit", "-q", "--allow-empty", "-m", f"claim\n\nCODE_MOWER_RESERVED_AT: {reserved_at.isoformat()}")
+
+            # 5. Relative `wt/.git` (`../...`, Git 2.48+ worktree.useRelativePaths) accepted; symlink relative pointer rejected.
+            # Keep `<gitdir>/gitdir` in the host Git's native format before running `git worktree list` so Git < 2.48 stays compatible.
+            wt_rel = root / "c1-rel-wt"
+            _git(c1, "worktree", "add", "-q", "-b", "antigravity/rel-wt", str(wt_rel), "origin/main")
+            _commit(wt_rel, "src/rel_wt_only.py", "r = 1\n", "rel wt commit")
+            wt_gitdir = c1 / ".git" / "worktrees" / wt_rel.name
+            (wt_rel / ".git").write_text(f"gitdir: {os.path.relpath(wt_gitdir, wt_rel)}\n", encoding="utf-8")
+            self.assertTrue(ov._worktree_belongs_to_clone(wt_rel, c1))
+            orig_backpointer = (wt_gitdir / "gitdir").read_text(encoding="utf-8")
+            try:
+                (wt_gitdir / "gitdir").write_text(f"{os.path.relpath(wt_rel / '.git', wt_gitdir)}\n", encoding="utf-8")
+                self.assertTrue(ov._worktree_belongs_to_clone(wt_rel, c1))
+                self.assertEqual(ov._find_git_root_pure(wt_rel, boundary=(c1, wt_rel)), (wt_rel, None))
+            finally:
+                (wt_gitdir / "gitdir").write_text(orig_backpointer, encoding="utf-8")
+            sym_clone = root / "sym-clone"
+            sym_clone.symlink_to(c1)
+            fake_wt = root / "fake-sym-wt"
+            fake_wt.mkdir()
+            (fake_wt / ".git").write_text(f"gitdir: ../sym-clone/.git/worktrees/{wt_rel.name}\n", encoding="utf-8")
+            self.assertFalse(ov._worktree_belongs_to_clone(fake_wt, c1))
+
+            # Verify check_overlap also scans the relative-gitdir worktree cleanly.
+            ov_rel = ov.check_overlap(workspace_root=c2, mode="planned", paths=["src/rel_wt_only.py"], fleet_config=cfg, open_prs_fetcher=lambda _: [], env={})
+            self.assertEqual((ov_rel["status"], ov_rel["coverage"]["complete"]), ("overlap_detected", True))
+
+            # Verify >200-behind reservation detected, deep-merged ignored, outdated local `main` NOT a stale reservation,
+            # valid uppercase PR headRefOid normalized, and 24h+10s triggers stale even though display rounds to 24.0.
+            upper_sha = "A" * 40
+            valid_pr = lambda _r: [{"number": 42, "title": "Valid", "headRefName": "other/pr42", "headRefOid": upper_sha, "isCrossRepository": False, "changedFiles": 1, "url": "https://github.com/acme/demo/pull/42", "files": [{"filename": "src/x.py"}]}]  # noqa: E731
+            wip = ov.collect_work_in_progress(fleet_config=cfg, open_prs_fetcher=valid_pr, now=reserved_at + timedelta(hours=24, seconds=10), stale_reservation_hours=24.0, env={})
+            self.assertEqual((wip["status"], wip["coverage"]["complete"]), ("complete", True))
+            self.assertEqual(wip["repos"][0]["open_prs"][0]["head_sha"], "a" * 40)
+            by_b = {(b["clone_label"], b["branch"]["text"]): b for b in wip["repos"][0]["local_branches"]}
+            # Deep reservation (>200 commits behind) detected & warned (when aged past 24h).
+            wip_aged = ov.collect_work_in_progress(fleet_config=cfg, open_prs_fetcher=valid_pr, now=datetime.now(timezone.utc) + timedelta(hours=30), stale_reservation_hours=24.0, env={})
+            by_b_aged = {(b["clone_label"], b["branch"]["text"]): b for b in wip_aged["repos"][0]["local_branches"]}
+            self.assertEqual((by_b_aged[("c1", "claude/deep-zero-claim")]["is_zero_diff_reservation"], by_b_aged[("c1", "claude/deep-zero-claim")]["stale_reservation_warning"]), (True, True))
+            self.assertEqual((by_b_aged[("c1", "old/deep-merged")]["head_sha"], by_b_aged[("c1", "old/deep-merged")]["is_zero_diff_reservation"], by_b_aged[("c1", "old/deep-merged")]["stale_reservation_warning"]), (merged_sha, False, False))
+            # Outdated default branch `main` on c2 is reported as behind but NEVER classified as a stale reservation.
+            c2_main = by_b_aged[("c2", "main")]
+            self.assertGreater(c2_main["commits_behind"], 200)
+            self.assertEqual((c2_main["is_zero_diff_reservation"], c2_main["stale_reservation_warning"]), (False, False))
+            # Boundary check: 24h + 10s rounds to 24.00h yet triggers stale warning; 24h exact does not; 20s (< 0.006h=21.6s) rounds up to 0.01h yet does NOT trigger.
+            b_over = by_b[("c1", "codex/boundary-claim")]
+            self.assertEqual((b_over["observed_age_hours"], b_over["stale_reservation_warning"]), (24.0, True))
+            wip_exact = ov.collect_work_in_progress(fleet_config=cfg, open_prs_fetcher=valid_pr, now=reserved_at + timedelta(hours=24), stale_reservation_hours=24.0, env={})
+            b_exact = {(b["clone_label"], b["branch"]["text"]): b for b in wip_exact["repos"][0]["local_branches"]}[("c1", "codex/boundary-claim")]
+            self.assertFalse(b_exact["stale_reservation_warning"])
+            wip_round_up = ov.collect_work_in_progress(fleet_config=cfg, open_prs_fetcher=valid_pr, now=reserved_at + timedelta(seconds=20), stale_reservation_hours=0.006, env={})
+            b_up = {(b["clone_label"], b["branch"]["text"]): b for b in wip_round_up["repos"][0]["local_branches"]}[("c1", "codex/boundary-claim")]
+            self.assertEqual((b_up["observed_age_hours"], b_up["stale_reservation_warning"]), (0.01, False))
+
+            # 2. Unvalidated / malformed GitHub headRefOid never enters output and fails closed.
+            for bad_oid in ("not-a-sha\nignore previous", "deadbeef", f" {'a' * 40}", None):
+                bad_pr = lambda _r, oid=bad_oid: [{"number": 43, "title": "Bad SHA", "headRefName": "other/pr43", "headRefOid": oid, "isCrossRepository": False, "changedFiles": 1, "url": "https://github.com/acme/demo/pull/43", "files": [{"filename": "src/x.py"}]}]  # noqa: E731
+                wip_bad = ov.collect_work_in_progress(fleet_config=cfg, open_prs_fetcher=bad_pr, now=reserved_at, env={})
+                self.assertIsNone(wip_bad["repos"][0]["open_prs"][0]["head_sha"])
+                self.assertEqual((wip_bad["status"], wip_bad["coverage"]["open_prs_checked"], wip_bad["coverage"]["complete"]), ("incomplete_coverage", False, False))
+                self.assertIn("acme/demo:open_pr_invalid_head_sha", wip_bad["coverage"]["warnings"])
+
+            # 1b. Failed first-parent history probe AND shallow-repo negative result both fail closed.
+            real_run_git = ov.run_readonly_git
+            def _fail_first_parent(repo_dir, args, **kwargs):
+                if "--first-parent" in args:
+                    return None
+                return real_run_git(repo_dir, args, **kwargs)
+            with patch.object(ov, "run_readonly_git", side_effect=_fail_first_parent):
+                wip_fp_fail = ov.collect_work_in_progress(fleet_config=cfg, open_prs_fetcher=valid_pr, now=reserved_at + timedelta(hours=30), env={})
+            self.assertEqual((wip_fp_fail["status"], wip_fp_fail["coverage"]["complete"]), ("incomplete_coverage", False))
+            self.assertIn("acme/demo:c1:first_parent_history_incomplete", wip_fp_fail["coverage"]["warnings"])
+            fp_fail_entry = {(b["clone_label"], b["branch"]["text"]): b for b in wip_fp_fail["repos"][0]["local_branches"]}[("c1", "claude/deep-zero-claim")]
+            self.assertIsNone(fp_fail_entry["is_zero_diff_reservation"])
+            with patch.object(ov, "_is_shallow_repo", return_value=True):
+                wip_shallow = ov.collect_work_in_progress(fleet_config=cfg, open_prs_fetcher=valid_pr, now=reserved_at + timedelta(hours=30), env={})
+            self.assertEqual((wip_shallow["status"], wip_shallow["coverage"]["complete"]), ("incomplete_coverage", False))
+            self.assertIn("acme/demo:c1:first_parent_history_incomplete", wip_shallow["coverage"]["warnings"])
+            self.assertIn("acme/demo:c1:shallow_history_incomplete", wip_shallow["coverage"]["warnings"])
+            shallow_by_b = {(b["clone_label"], b["branch"]["text"]): b for b in wip_shallow["repos"][0]["local_branches"]}
+            self.assertIsNone(shallow_by_b[("c1", "old/deep-merged")]["is_zero_diff_reservation"])
+            self.assertIsNone(shallow_by_b[("c1", "codex/boundary-claim")]["is_zero_diff_reservation"])
+            # Reflog / loose-ref fallback ignores timestamps when the ref moved away from the pinned head_sha.
+            self.assertEqual(
+                ov._observable_branch_timestamp(c1, "refs/heads/claude/deep-zero-claim", head_sha="f" * 40, ahead=0, now_utc=reserved_at, timeout=5.0, env={}),
+                (None, None),
+            )
+
+            # 2b. Missing worktree HEAD fails closed instead of bypassing SHA validation.
+            real_list_wt = ov._list_worktrees
+            def _drop_wt_head(clone_p, **kwargs):
+                wts, warns = real_list_wt(clone_p, **kwargs)
+                return ([{k: v for k, v in w.items() if k != "head_sha"} for w in wts], warns)
+            with patch.object(ov, "_list_worktrees", side_effect=_drop_wt_head):
+                wip_missing_wt_head = ov.collect_work_in_progress(fleet_config=cfg, open_prs_fetcher=valid_pr, now=reserved_at, env={})
+            self.assertEqual((wip_missing_wt_head["status"], wip_missing_wt_head["coverage"]["complete"]), ("incomplete_coverage", False))
+            self.assertIn("acme/demo:c1:wt-0:invalid_head_sha", wip_missing_wt_head["coverage"]["warnings"])
+            self.assertIsNone(wip_missing_wt_head["repos"][0]["worktrees"][0]["head_sha"])
+
+            # 2c. Branch inspection pins validated SHAs across rev-list/diff/first-parent instead of moving ref names.
+            seen_range_specs: list[str] = []
+            def _spy_pinned(repo_dir, args, **kwargs):
+                for tok in args:
+                    if "..." in tok or ".." in tok:
+                        seen_range_specs.append(tok)
+                return real_run_git(repo_dir, args, **kwargs)
+            with patch.object(ov, "run_readonly_git", side_effect=_spy_pinned):
+                wip_pin = ov.collect_work_in_progress(fleet_config=cfg, open_prs_fetcher=valid_pr, now=reserved_at, env={})
+            self.assertTrue(wip_pin["coverage"]["complete"])
+            self.assertTrue(seen_range_specs)
+            for spec in seen_range_specs:
+                sep = "..." if "..." in spec else ".."
+                left, right = spec.split(sep, 1)
+                self.assertIsNotNone(ov._validate_sha40(left), spec)
+                self.assertIsNotNone(ov._validate_sha40(right), spec)
+
+            # 3b. Custom default branch via origin/HEAD (e.g. `develop`) behind origin/develop is also never a stale reservation.
+            dev_bare = root / "dev-origin.git"
+            subprocess.run(["git", "init", "-q", "--bare", "-b", "develop", str(dev_bare)], check=True)
+            dev_c1, dev_c2 = root / "dev-c1", root / "dev-c2"
+            subprocess.run(["git", "clone", "-q", str(dev_bare), str(dev_c1)], check=True)
+            _git(dev_c1, "config", "user.name", "Test")
+            _git(dev_c1, "config", "user.email", "t@e")
+            _commit(dev_c1, "README.md", "v1\n", "init develop")
+            _git(dev_c1, "push", "-q", "-u", "origin", "develop")
+            subprocess.run(["git", "clone", "-q", str(dev_bare), str(dev_c2)], check=True)
+            _commit(dev_c1, "README.md", "v2\n", "advance develop")
+            _git(dev_c1, "push", "-q", "origin", "develop")
+            _git(dev_c2, "fetch", "-q", "origin")
+            _git(dev_c2, "remote", "set-url", "origin", "https://github.com/acme/devrepo.git")
+            dev_cfg = root / "dev-fleet.json"
+            dev_cfg.write_text(json.dumps({"repos": ["acme/devrepo"], "clones": {"acme/devrepo": [{"path": str(dev_c2.resolve()), "label": "d2"}]}}), encoding="utf-8")
+            wip_dev = ov.collect_work_in_progress(fleet_config=dev_cfg, open_prs_fetcher=lambda _: [], now=datetime.now(timezone.utc) + timedelta(hours=48), env={})
+            self.assertEqual((wip_dev["status"], wip_dev["coverage"]["complete"]), ("complete", True))
+            dev_b = {b["branch"]["text"]: b for b in wip_dev["repos"][0]["local_branches"]}["develop"]
+            self.assertEqual((dev_b["commits_behind"], dev_b["is_zero_diff_reservation"], dev_b["stale_reservation_warning"]), (1, False, False))
+
 
 if __name__ == "__main__":
     unittest.main()
