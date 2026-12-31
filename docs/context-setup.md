@@ -15,8 +15,8 @@ Use a generic alias suitable for the repository. Keep account email, workspace,
 credentials and destination permissions in the separate private connection.
 
 ```sh
-code-mower init --easy --context-connection example-context --dry-run
-code-mower init --easy --context-connection example-context --apply
+code-mower init --preset team --dry-run
+code-mower init --preset team --apply
 code-mower context connect coworker --connection example-context
 code-mower context doctor --connection example-context --online --json
 ```
@@ -27,13 +27,13 @@ in [Install And Bootstrap](install.md#optional-coworker-support). The connection
 stores account and workspace details privately and never writes them to the
 repository.
 
-The init preview changes only the selected context policy; it does not sign in,
-search, add participants or change reviewer authority. Context is optional by
-default. Select `--context-required` if dependent work must pause when context is
-unavailable, `--context-optional` to restore optional behavior, or
-`--without-context` to remove the repository selection. Removing that selection
-does not disconnect the private account or erase already-declared PR inputs.
-Use [disconnect](context-connections.md) for credential and packet cleanup.
+Note that legacy `init --easy` context flags (`--context-connection`,
+`--context-required`, `--context-optional`, `--without-context`) were retired in
+`v4.0` alongside `code-mower.yml` generation; manage private connections
+directly with `code-mower context connect` and `code-mower context doctor`.
+Context is optional by default, and removing or disconnecting a private
+connection uses [disconnect](context-connections.md) for credential and packet
+cleanup.
 
 Connect asks for the intended account and workspace, then opens OAuth. A browser
 already signed into another account cannot silently become the selected account:

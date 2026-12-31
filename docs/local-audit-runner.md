@@ -179,7 +179,9 @@ to recover a publication result.
 
 Failed publisher commands emit exactly one bounded line:
 `Local audit publication refused [CODE].` Look up the code in `REFUSAL_CODES`
-in `tools/audit_publication.py` at the publication run's immutable workflow SHA.
+in `tools/audit_publication.py` (legacy pre-v4.0; retired in favor of
+`.code-mower/policy.yml` + Cloud Gate worker) at the publication run's immutable
+workflow SHA.
 For example, `INVALID_DISPATCH_SCHEMA` identifies the dispatch payload shape,
 `WRONG_WORKFLOW_REF_ATTEMPT` identifies the hosted workflow environment binding,
 and `SOURCE_REVIEWER_SEAL_MISSING_OR_AMBIGUOUS` identifies the source seal check.
@@ -231,9 +233,9 @@ When enabled in trusted default-branch `code-mower.yml`:
 ### Read-only MCP server (private and public repositories)
 
 For private repositories (and off-runner builders on any repository), Code Mower exposes a strictly
-read-only MCP server over stdio (`readOnlyHint: true`) with four local inspection tools:
+read-only MCP server over stdio (`readOnlyHint: true`) with five local inspection tools:
 `audit_verdict_get(repo, pr, head_sha, lane)`, `gate(repo, pr, head_sha, [config_path, builder])`,
-`calibration_report(report_name | report_path)`, and `doctor([cwd])`:
+`calibration_report(report_name | report_path)`, `doctor([cwd])`, and `policy_summary([cwd, config_path])`:
 
 ```bash
 code-mower mcp serve
@@ -241,7 +243,7 @@ code-mower mcp audit-verdict-get --repo OWNER/REPO --pr 123 --head-sha <40-char-
 ```
 
 - All MCP mutation tools (including `decide` and write actions) are strictly excluded and rejected (`-32601`);
-  `tools/list` exposes only the four read-only tools (`readOnlyHint: true`).
+  `tools/list` exposes only the five read-only tools (`readOnlyHint: true`).
 - All tools enforce strict input validation and reject path traversal or symlink escapes within their
   configured local roots, returning bounded, minimized summaries that omit raw transcripts,
   environment variables, and tokens by schema and apply best-effort automated redaction/minimization
@@ -302,6 +304,14 @@ aliases; provider children additionally lose Actions runtime credentials and
 command-file variables. Workflow commands are disabled while provider output
 is printed. Builder-lineage and context checks remain mandatory.
 
+> **Legacy pre-v4.0 (retired in favor of `.code-mower/policy.yml` + Cloud Gate worker):**
+> The `--publication direct` / `repository_dispatch` publication path,
+> `tools/run_*_audit_pr.sh`, `tools/audit_publication.py`, and
+> `tools/code_mower_standalone_pin.env` contracts below belong to the retired
+> pre-v4.0 copied-workflow setup. On `v4.x`, use `.code-mower/policy.yml` with
+> Hosted Cloud Gate and `code-mower worker`
+> ([Zero-Workflow Onboarding](v2-zero-workflow-onboarding.md)).
+
 For an explicit emergency/compatibility path, use `--publication direct` on a
 new audit or `--repost-verdict-artifact` to repost a saved direct comment. Those
 paths do not create the new workflow attestation and may require the existing
@@ -312,7 +322,14 @@ Reviewer stdout/stderr stays in a private runner-local log and is never echoed
 or uploaded to GitHub. Devin CLI retains its separate legacy trigger and direct
 transport when selected.
 
-## Wrapper Contract
+## Wrapper Contract (Legacy pre-v4.0)
+
+> **Legacy pre-v4.0 (retired in favor of `.code-mower/policy.yml` + Cloud Gate worker):**
+> `tools/run_codex_audit_pr.sh`, `tools/run_claude_audit_pr.sh`,
+> `tools/run_devin_cli_audit_pr.sh`, and `tools/code_mower_standalone_pin.env`
+> are retired pre-v4.0 wrapper scripts. On `v4.x`, run `code-mower worker`
+> against `.code-mower/policy.yml` instead of copied repo-local `tools/`
+> wrappers.
 
 The Codex and Claude audit wrappers need a GitHub token and a separate
 PR-head checkout.
@@ -416,7 +433,12 @@ Matrix lanes whose `needs-*-audit` label is absent exit without uploading audit
 metadata, so optional lanes do not duplicate cached reviewer-run or dogfood
 events.
 
-## Budgets and diff limits
+## Budgets and diff limits (Legacy pre-v4.0)
+
+> **Legacy pre-v4.0 (retired in favor of `.code-mower/policy.yml` + Cloud Gate worker):**
+> `code-mower.yml` `audit:` settings and `.github/workflows/local-cli-audit.yml`
+> environment variables are retired pre-v4.0 configuration. On `v4.x`,
+> configure `budgets:` in `.code-mower/policy.yml` and run `code-mower worker`.
 
 `code-mower.yml` can set local audit defaults under `audit`:
 

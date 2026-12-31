@@ -341,18 +341,20 @@ To set up file mode on a headless host:
 1. `export CODE_MOWER_CODEX_CAMPAIGN_AUTH_MODE=file` for every shell that runs
    Code Mower campaigns or doctor, and export it in the service/runner
    environment too. Doctor and the adapter must see the same value.
-2. Create the isolated home's restricted configuration:
-   `code-mower doctor --adoption --campaign`. It reports the credential source
-   as `missing` until step 3, and it writes that configuration for the selected
-   mode first, including on a home carried over from keyring mode, so the login
-   in step 3 stores the credential in the source you selected rather than in
-   the store the home named before. This step does not create, read, or move a
-   credential.
+2. Prepare the isolated campaign home directory:
+   `mkdir -p "$HOME/.config/code-mower/provider-homes/codex" && chmod 700 "$HOME/.config/code-mower/provider-homes/codex"`,
+   and pass `-c 'cli_auth_credentials_store="file"'` during login in step 3
+   so the credential is written to `$CODEX_HOME/auth.json` even on a home
+   carried over from keyring mode. (Historically, prior to `v4.1.0`,
+   `code-mower doctor --adoption --campaign` — retired in `v4.1.0`, failing
+   closed with `doctor.campaign.retired` — wrote that restricted configuration
+   for the selected mode first and reported the credential source as `missing`
+   until step 3.)
 3. Authenticate that home once, with the credential on **stdin**:
 
    ```bash
    export CODEX_HOME="$HOME/.config/code-mower/provider-homes/codex"
-   printf '%s\n' "$OPENAI_API_KEY" | codex login --with-api-key
+   printf '%s\n' "$OPENAI_API_KEY" | codex login --with-api-key -c 'cli_auth_credentials_store="file"'
    ```
 
    Or use the device-code flow, which needs a browser on some other machine
@@ -363,8 +365,11 @@ To set up file mode on a headless host:
      codex login --device-auth -c 'cli_auth_credentials_store="file"'
    ```
 
-4. Re-run `code-mower doctor --adoption --campaign`. Codex returns to
-   `ready_providers` once the probe reports the home authenticated.
+4. Verify the isolated home is authenticated with
+   `CODEX_HOME="$HOME/.config/code-mower/provider-homes/codex" codex login status -c 'cli_auth_credentials_store="file"'`
+   and run `code-mower release campaign` directly (note: legacy
+   `code-mower doctor --adoption --campaign` was retired in `v4.1.0` and fails
+   closed with `doctor.campaign.retired`).
 
 What file mode does and does not change:
 
@@ -434,7 +439,20 @@ An installed CLI and a valid argv contract do not prove the isolated home the ad
 
 Probe stdout/stderr is never persisted: only bounded status tokens, registered error codes, and non-content output shape reach doctor JSON, so account names, tokens, credential contents, and local paths cannot leak. `hosted-builders` and `orchestrator-only` postures already skip local adapter checks, so no probe runs there. Set `CODE_MOWER_CAMPAIGN_AUTH_PROBE=0` to leave every local adapter capability-only for a doctor run.
 
-**Campaign intent rule.** Release-campaign authentication is part of adoption doctor only when the run has campaign intent, decided by one provider-neutral rule reported as `doctor.campaign.intent`: the operator asked explicitly (`code-mower doctor --campaign`, which implies `--adoption`), `code-mower.yml` configures a campaign adapter for at least one lane, or `.code-mower/campaigns` holds a campaign whose status is not `complete`. Ordinary reviewer/orchestrator adoption of a repository with none of those reports every local provider's `doctor.campaign.auth` as a non-blocking `not_requested` skip, runs no login probe, and raises no owner action for an unused release capability. When intent is present, every selected campaign provider is checked with the authenticated/unauthenticated/unknown/skipped semantics above; Claude and Codex share those semantics.
+**Campaign intent rule (historical pre-v4.1.0):** Prior to `v4.1.0` (when
+`code-mower doctor --campaign` / `doctor --adoption --campaign` were retired and
+now fail closed with `doctor.campaign.retired`), release-campaign authentication
+was part of adoption doctor only when the run had campaign intent, decided by
+one provider-neutral rule reported as `doctor.campaign.intent`: the operator
+asked explicitly (legacy `code-mower doctor --campaign`, which implied
+`--adoption`), `code-mower.yml` configured a campaign adapter for at least one
+lane, or `.code-mower/campaigns` held a campaign whose status was not
+`complete`. Ordinary reviewer/orchestrator adoption of a repository with none of
+those reported every local provider's `doctor.campaign.auth` as a non-blocking
+`not_requested` skip, ran no login probe, and raised no owner action for an
+unused release capability. When intent was present, every selected campaign
+provider was checked with the authenticated/unauthenticated/unknown/skipped
+semantics above; Claude and Codex shared those semantics.
 
 **Headless Linux.** Codex defaults to the keyring-backed isolated campaign
 home declared by `campaign_auth_keyring_required`, but v1.5.0 also supports the

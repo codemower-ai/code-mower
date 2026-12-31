@@ -7,10 +7,11 @@ provider wrappers.
 ## Template ownership
 
 The repository authors every distributable template under
-`src/code_mower/templates/`. `code-mower package --output-dir PACKAGE_DIR`
-projects those sources into the convenient `templates/` paths in a generated
-standalone package. Edit the authored source and regenerate the package
-manifest; do not maintain a second hand-copied template tree.
+`src/code_mower/templates/` (note that `code-mower package --output-dir` was
+retired in `v4.1.0` in favor of standard Python packaging with `python -m build`
+and zero-workflow `.code-mower/policy.yml` via `code-mower init --preset team`).
+Edit the authored source and regenerate the package manifest; do not maintain
+a second hand-copied template tree.
 
 Some projections are rendered rather than copied. In particular, the starter
 configuration and per-provider files are derived from the packaged provider

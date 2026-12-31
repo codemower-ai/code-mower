@@ -78,11 +78,14 @@ integration, add the optional `tracker:` block manually to legacy
 and root `code-mower.yml` in the same repository, as dual config files fail
 closed as ambiguous).
 
-For an existing Code Mower repository, inspect generated-template drift without
-changing the checkout before editing:
+For an existing Code Mower repository, validate policy and inspect fleet
+consistency without changing the checkout before editing (note that legacy
+`code-mower migration setup-drift` was retired in `v4.x` in favor of
+`policy validate` and `doctor --fleet`):
 
 ```bash
-code-mower migration setup-drift --repo-path .
+code-mower policy validate
+code-mower doctor --fleet --fleet-repos owner/repo
 ```
 
 Keep repository-specific workflow customizations, copy only the Jira config and

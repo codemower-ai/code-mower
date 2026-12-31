@@ -33,11 +33,12 @@ The generated local audit workflow must match that label:
 runs-on: [self-hosted, macOS, code-mower-audit]
 ```
 
-After changing `owner_surface.local_audit_runner_label`, regenerate workflows
-with `code-mower init --easy --apply` and run `code-mower doctor --runner`.
-After changing `owner_surface.lane_runner_labels`, regenerate workflows with
-`code-mower init --builders codex,claude,cursor --apply` and run
-`code-mower doctor --runner`.
+Note that `code-mower init --easy` and `init --builders` workflow generation
+were retired in `v4.0`. On `v4.x` zero-workflow Cloud Gate, initialize with
+`code-mower init --preset team --apply` and run `code-mower worker init --apply` /
+`code-mower worker run` for audit lanes; for retained legacy pre-v4.0
+`local-cli-audit.yml` or `lane-mac-runner.yml` workflows, update `runs-on`
+directly in a reviewed PR and run `code-mower doctor --runner`.
 
 ## LaunchAgent
 

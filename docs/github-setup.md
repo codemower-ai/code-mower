@@ -22,17 +22,19 @@ Code Mower needs:
 The first setup should be non-mutating:
 
 ```bash
-code-mower init --easy
-code-mower doctor --easy --github
+code-mower init --preset team --dry-run
+code-mower doctor --adoption --github
 code-mower next-steps --profile recommended
 ```
 
 `doctor --github` reads repository metadata and reports setup risks. It should
 not create labels, comments, workflows, or provider reviews.
 
-## Owner Surface Templates
+## Owner Surface Templates (Legacy pre-v4.0)
 
-`init --easy` emits owner-surface templates:
+In legacy pre-v4.0 `code-mower.yml` repositories, `init --easy` (retired in
+`v4.0` in favor of `code-mower init --preset team` zero-workflow
+`.code-mower/policy.yml` + Cloud Gate) emitted owner-surface workflow templates:
 `.github/workflows/needs-owner-notify.yml` comments on issues or PRs labeled
 with `owner_surface.needs_owner_label`, adds the configured owner as an assignee
 without replacing existing assignees, and
@@ -478,7 +480,9 @@ code.
 
 ## Self-Hosted Local CLI Audit Runner
 
-`code-mower init --easy --apply` emits `.github/workflows/local-cli-audit.yml`
+In legacy pre-v4.0 `code-mower.yml` repositories, `init --easy --apply`
+(retired in `v4.0` in favor of `code-mower init --preset team --apply` +
+`code-mower worker`) emitted `.github/workflows/local-cli-audit.yml`
 when the selected profile includes supported local CLI audit lanes such as Codex
 or Claude. The workflow runs on `[self-hosted, macOS, code-mower-audit]` for
 same-repository pull requests on `opened`, `synchronize`, and relevant `labeled`
@@ -573,9 +577,10 @@ keychain. `code-mower doctor --preflight` warns on that plist shape; remove the
 listener, then rerun the Claude prompt smoke from a runner job before trusting
 unattended audits.
 
-## Gate Health Alarm
+## Gate Health Alarm (Legacy pre-v4.0)
 
-`code-mower init --easy --apply` emits
+In legacy pre-v4.0 `code-mower.yml` repositories, `init --easy --apply`
+(retired in `v4.0` in favor of `code-mower doctor --fleet` + Cloud Gate) emitted
 `.github/workflows/code-mower-gate-health.yml` when the selected profile has
 audit lanes. The workflow runs on `owner_surface.gate_health_cron` and can also
 be launched with `workflow_dispatch` plus a temporary `max_wait_minutes`
@@ -641,7 +646,9 @@ The default posture is:
 - Cursor BugBot, CodeRabbit CLI, Gemini/Antigravity, Hermes, local LLMs, Qodo,
   Greptile, Devin, and future hosted lanes require calibration before promotion.
 
-`code-mower init --easy --apply` emits `.github/workflows/code-mower-gate.yml`
+In legacy pre-v4.0 `code-mower.yml` repositories, `init --easy --apply`
+(retired in `v4.0` in favor of `code-mower init --preset team --apply` + Hosted
+Cloud Gate) emitted `.github/workflows/code-mower-gate.yml`
 when the selected profile has merge-authority lanes. The gate is metadata-only:
 it reads PR labels, audit comments, and authenticated PR metadata; validates
 the requested SHA against the PR's current head; treats `needs-owner` as

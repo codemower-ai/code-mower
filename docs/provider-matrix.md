@@ -90,12 +90,12 @@ peer audit lanes must gate the PR.
 
 | Builder id | Typical executor | Dispatch mechanism | Trust posture |
 |---|---|---|---|
-| `codex` | Codex CLI on the self-hosted Mac lane runner | `tier:R` plus `builder:codex`; `lane-mac-runner.yml` opens `codex/...` PRs | First-class local builder identity. The owning Codex branch is single-writer; Claude audit gates Codex-authored PRs. |
-| `claude` | Claude Code CLI on the self-hosted Mac lane runner | `tier:R` plus `builder:claude`; `lane-mac-runner.yml` opens `claude/...` PRs | First-class local builder identity. The owning Claude branch is single-writer; Codex audit gates Claude-authored PRs. |
-| `grok_bot` | Grok Build (formerly Cursor) Cloud Agents through a configured `@Build` or `@cursor` dispatch comment | `tier:R` plus `builder:cursor` (legacy `builder:grok-bot` also accepted); `dispatch-lanes.yml` posts the configured mention | Hosted builder identity for Grok Build (formerly Cursor). Legacy `builder:cursor`, `builder:grok-bot`, `cursor/`, and `cursor[bot]` remain permanently supported; runtime lineage resolution also recognizes `builder:grok-build`, `grok-build/`, `grok-build[bot]`, and `CODE_MOWER_BUILDER:grok-build` alongside them even on existing generated workflows. Shares the `xai` vendor family with `grok_build` and `cursor_bugbot`; Codex and Claude audits both gate before merge. |
+| `codex` | Codex CLI on the self-hosted Mac lane runner | `tier:R` plus `builder:codex`; legacy pre-v4.0 `lane-mac-runner.yml` opened `codex/...` PRs (on `v4.x`, builders open PRs directly with `CODE_MOWER_BUILDER:codex` while Cloud Gate + `code-mower worker` run reviewer lanes) | First-class local builder identity. The owning Codex branch is single-writer; Claude audit gates Codex-authored PRs. |
+| `claude` | Claude Code CLI on the self-hosted Mac lane runner | `tier:R` plus `builder:claude`; legacy pre-v4.0 `lane-mac-runner.yml` opened `claude/...` PRs (on `v4.x`, builders open PRs directly with `CODE_MOWER_BUILDER:claude` while Cloud Gate + `code-mower worker` run reviewer lanes) | First-class local builder identity. The owning Claude branch is single-writer; Codex audit gates Claude-authored PRs. |
+| `grok_bot` | Grok Build (formerly Cursor) Cloud Agents through a configured `@Build` or `@cursor` dispatch comment | `tier:R` plus `builder:cursor` (legacy `builder:grok-bot` also accepted); legacy pre-v4.0 `dispatch-lanes.yml` posted the configured mention (on `v4.x`, external/agent handoffs open PRs directly while Cloud Gate + `code-mower worker` run reviewer lanes) | Hosted builder identity for Grok Build (formerly Cursor). Legacy `builder:cursor`, `builder:grok-bot`, `cursor/`, and `cursor[bot]` remain permanently supported; runtime lineage resolution also recognizes `builder:grok-build`, `grok-build/`, `grok-build[bot]`, and `CODE_MOWER_BUILDER:grok-build` alongside them even on existing generated workflows. Shares the `xai` vendor family with `grok_build` and `cursor_bugbot`; Codex and Claude audits both gate before merge. |
 | `cursor_cloud_agent` | Grok Build (formerly Cursor) Cloud Agents | Usually represented by `grok_bot` / `cursor` in Code Mower build-loop config; standalone provenance can still use `builder record` | Hosted async executor (`xai` vendor family). Legacy `cursor_cloud_agent` id remains permanently supported; treat source access, cost, and branch writes as explicit opt-in and never count it as reviewer approval. |
 | `devin` | A Devin session dispatched externally (hosted) | External hosted dispatch or manual handoff, then `builder record` once a PR exists | First-class hosted builder identity; `devin_cloud` remains an accepted alias. Codex and Claude audits gate before merge. |
-| `devin_cli` | Devin CLI on the self-hosted Mac lane runner (dispatch/lane id `devin`), or the local runner via the `code-mower` CLI wrapper | `tier:R` plus `builder:devin`; `lane-mac-runner.yml` opens `devin/...` PRs, then `builder record` records `--provider devin_cli --executor devin_cli` | Local builder identity, separate from hosted Devin: dedicated disposable checkout plus the Devin CLI's own OS sandbox (`--sandbox --permission-mode auto` for local audits; source-edit tools are not approved), which is the actual security boundary — the checkout alone is not; the builder lane's separate write-capable posture uses `--permission-mode autonomous` and frozen shell-only-edit guidance; never `--export`/`--continue`/`--resume`, no session continuation or export. Shares the `builder:devin` label/branch-prefix dispatch identity with hosted Devin but is a distinct provenance identity and not merge authority until calibrated. |
+| `devin_cli` | Devin CLI on the self-hosted Mac lane runner (dispatch/lane id `devin`), or the local runner via the `code-mower` CLI wrapper | `tier:R` plus `builder:devin`; legacy pre-v4.0 `lane-mac-runner.yml` opened `devin/...` PRs (on `v4.x`, builders open PRs directly while Cloud Gate + `code-mower worker` run reviewer lanes), then `builder record` records `--provider devin_cli --executor devin_cli` | Local builder identity, separate from hosted Devin: dedicated disposable checkout plus the Devin CLI's own OS sandbox (`--sandbox --permission-mode auto` for local audits; source-edit tools are not approved), which is the actual security boundary — the checkout alone is not; the builder lane's separate write-capable posture uses `--permission-mode autonomous` and frozen shell-only-edit guidance; never `--export`/`--continue`/`--resume`, no session continuation or export. Shares the `builder:devin` label/branch-prefix dispatch identity with hosted Devin but is a distinct provenance identity and not merge authority until calibrated. |
 | `antigravity` | Antigravity agent / `agy` CLI (agent handoff) | `builder:antigravity`, `antigravity/...` branches, or `CODE_MOWER_BUILDER:antigravity` trailer | Local or agent-handoff builder identity; author-excluded from its own PR reviews when `antigravity_cli` is active. Codex and Claude audits gate before merge. |
 
 Example:
@@ -271,6 +271,7 @@ and is disabled by default.
   `CODE_MOWER_DEVIN_CLI_COMMAND` and set `CODE_MOWER_DEVIN_CLI_MODEL` (or
   `DEVIN_CLI_MODEL`/`DEVIN_MODEL`) for provenance.
 - Invocation: `code-mower devin-cli-audit --repo OWNER/REPO --pr NUMBER`, or
+  (legacy pre-v4.0 copied workflow wrapper)
   `tools/run_devin_cli_audit_pr.sh --repo OWNER/REPO --pr NUMBER` from a
   support checkout.
 - Calibration: keep `devin_cli` informational until it reliably catches known
@@ -283,9 +284,10 @@ and is disabled by default.
   secrets. See `docs/privacy-threat-model.md`.
 - Workflow setup: `code-mower init` emits zero-workflow `.code-mower/policy.yml`
   only and does not copy `tools/run_devin_cli_audit_pr.sh` or modify
-  `.github/workflows/local-cli-audit.yml`. Repositories opting into `devin_cli`
-  invoke `code-mower devin-cli-audit` directly (or maintain a retained
-  `local-cli-audit.yml` matrix entry manually in a reviewed PR).
+  `.github/workflows/local-cli-audit.yml` (both are legacy pre-v4.0 copied
+  workflows, replaced by Cloud Gate + `code-mower worker`). Repositories opting
+  into `devin_cli` invoke `code-mower devin-cli-audit` directly (or maintain a
+  legacy pre-v4.0 `local-cli-audit.yml` matrix entry manually in a reviewed PR).
 
 ## Promotion Policy
 
