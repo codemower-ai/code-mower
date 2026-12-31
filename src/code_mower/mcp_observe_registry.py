@@ -164,7 +164,7 @@ def _preflight_context_workspace(server: Any, *, repo: str | None, workspace_roo
             return None, pre_err
         ws_arg = str(candidate) if source in {"tool_arg", "mcp_roots"} else None
         call_env = clean_env if source == "cwd" else os.environ
-        res = mcp_observe_workspace.resolve_workspace(repo=norm_repo, workspace_root=ws_arg, mcp_roots=(), allowed_roots=allowed_roots, cwd=eff_cwd, env=call_env, fleet_registry=registry)
+        res = mcp_observe_workspace.resolve_workspace(repo=norm_repo, workspace_root=ws_arg, mcp_roots=(), allowed_roots=(allowed_roots if ws_arg is not None else boundary), cwd=eff_cwd, env=call_env, fleet_registry=(registry if ws_arg is not None else None))
         return ({**res, "source": source}, None) if res.get("ok") else (None, str(res.get("error") or "invalid_workspace"))
 
     if workspace_root is not None:

@@ -460,7 +460,7 @@ def verify_workspace_provenance(
         return {"schema_version": MCP_OBSERVE_SCHEMA_VERSION, "ok": False, "status": "invalid_workspace", "error": ws_err or "invalid_workspace", "eligible_reviewers": []}
     gd_flag = f"--git-dir={git_dir}"
     resolved_base, base_sha = _resolve_base_commit(git_top, base_ref, allowed_roots=allowed_roots, timeout=timeout, env=eff_env, _git_dir=git_dir, _common_dir=common_dir)
-    _, default_policy_sha = _resolve_base_commit(git_top, None, allowed_roots=allowed_roots, timeout=timeout, env=eff_env, _git_dir=git_dir, _common_dir=common_dir)
+    _, default_policy_sha = (resolved_base, base_sha) if base_ref is None else _resolve_base_commit(git_top, None, allowed_roots=allowed_roots, timeout=timeout, env=eff_env, _git_dir=git_dir, _common_dir=common_dir)
 
     raw_declared = declared_builder if declared_builder is not None else (str(eff_env.get("CODE_MOWER_BUILDER") or "").strip() or None)
     declared_source = "arg" if declared_builder is not None else ("env" if raw_declared is not None else None)
