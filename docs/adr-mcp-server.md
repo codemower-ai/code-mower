@@ -1,6 +1,6 @@
 # ADR: Code Mower MCP Server
 
-- **Status:** Accepted (2026-12-31; locks `v4.2.0`, `v4.3.0`, and Hosted `v2.3.0` specification, incorporating T3 Code design review)
+- **Status:** Accepted — `v4.2.0` Observe MVP shipped (`96b6aff2`, [PR #1709](https://github.com/codemower-ai/code-mower/pull/1709)); locks `v4.2.0`, `v4.3.0`, and Hosted `v2.3.0` specification, incorporating T3 Code design review
 - **Date:** 2026-12-31
 - **Targets:** Local `code-mower mcp serve` (`v4.2.0` Observe, `v4.3.0` Advise) and Hosted `https://codemower.com/api/mcp` (`v2.3.0`)
 - **Related:** [Current State And Roadmap](current-state-and-roadmap.md), [Architecture](architecture.md), [Security Threat Model (`code-mower`)](SECURITY.md)
@@ -141,24 +141,28 @@ from MCP v1 by design:
 
 ## 5. Acceptance Criteria For `v4.2.0`
 
+Code and protocol criteria marked `[x]` below were verified in `v4.2.0` via
+unit tests, stdio JSON-RPC integration tests, and live local multi-clone smoke
+checks; the live T3 Code multi-session pilot remains pending.
+
 - [ ] **T3 Code interoperability:** Codex and Claude sessions in T3 Code connect
-  cleanly to `code-mower mcp serve` over stdio via global and per-project configs.
-- [ ] **Cross-clone overlap detection:** `mower_check_overlap` detects
+  cleanly to `code-mower mcp serve` over stdio via global and per-project configs. *(Live Codex + Claude T3 Code pilot pending.)*
+- [x] **Cross-clone overlap detection:** `mower_check_overlap` detects
   overlapping paths across `~/.config/code-mower/fleet.json` clones, git
   worktrees, and open PRs in `planned`, `working_tree`, `branch`, and `auto` modes.
-- [ ] **Incomplete-coverage fail-safe:** Any unreachable clone, worktree, or
+- [x] **Incomplete-coverage fail-safe:** Any unreachable clone, worktree, or
   GitHub query sets `coverage.complete == false` and suppresses any
   unconditional all-clear result.
-- [ ] **Conflicting-provenance fail-closed:** Conflicting `declared_builder` vs.
+- [x] **Conflicting-provenance fail-closed:** Conflicting `declared_builder` vs.
   `observed_commit_builders` fails closed, and mixed-builder branches exclude
   all observed author vendors.
-- [ ] **Stale PR evidence rejection:** Verdicts or findings not matching the PR's
+- [x] **Stale PR evidence rejection:** Verdicts or findings not matching the PR's
   exact current `head_sha` are never reported as active blockers or passing proof.
-- [ ] **Zero paid model calls in Observe mode:** Exercising all `v4.2.0` tools
+- [x] **Zero paid model calls in Observe mode:** Exercising all `v4.2.0` tools
   triggers zero LLM API/CLI calls and zero external inference process spawns.
-- [ ] **Zero governance mutations:** `tools/list` exposes no `decide`, `waive`,
+- [x] **Zero governance mutations:** `tools/list` exposes no `decide`, `waive`,
   `approve`, `merge`, or policy-edit tools, and `next_action` URLs are passive.
-- [ ] **Graceful offline local fallback:** When `codemower.com` or GitHub APIs
+- [x] **Graceful offline local fallback:** When `codemower.com` or GitHub APIs
   are unreachable, local `Observe` tools (`mower_context`, local
   `mower_check_overlap`, local `mower_fleet_health`) degrade gracefully with
   explicit offline / incomplete `coverage` status.

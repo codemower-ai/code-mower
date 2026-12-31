@@ -80,7 +80,7 @@ which sets `ci_required: false`). For an existing repository on legacy
 `code-mower.yml`, migrate to `.code-mower/policy.yml` via `code-mower init`,
 verify Check Run reviewer coverage, and remove legacy `code-mower.yml` and
 copied Code Mower workflows before upgrading an enforced Cloud Gate instance to
-`v4.1.1` (`v4.0+` Cloud Gate drops v1 `code-mower.yml` parsing).
+`v4.2.0` (`v4.0+` Cloud Gate drops v1 `code-mower.yml` parsing).
 
 Set `version: 2`. The six controls are `preset`, `blocking`, `lanes`,
 `gate_publisher`, `protected_paths` and `budgets`. The optional `auto_approve`
