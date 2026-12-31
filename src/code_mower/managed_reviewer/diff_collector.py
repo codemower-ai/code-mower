@@ -137,15 +137,22 @@ def redact_secrets(text: str) -> tuple[str, int]:
         prefix = body[0] if body and body[0] in "+- " else ""
         inner = body[len(prefix) :].strip()
         if not in_pem:
-            if _PEM_BEGIN_RE.search(body):
+            begin = _PEM_BEGIN_RE.search(body)
+            if begin:
                 total += 1
-                in_pem = not _PEM_END_RE.search(body)
-                saw_pem_chunk = False
-                out_lines.append(f"{prefix}[REDACTED_PRIVATE_KEY]{eol}")
+                end = _PEM_END_RE.search(body, begin.end())
+                if end:
+                    out_lines.append(f"{body[:begin.start()]}[REDACTED_PRIVATE_KEY]{body[end.end():]}{eol}")
+                else:
+                    in_pem, saw_pem_chunk = True, False
+                    out_lines.append(f"{body[:begin.start()]}[REDACTED_PRIVATE_KEY]{eol}")
                 continue
         else:
-            if _PEM_END_RE.search(body):
+            end = _PEM_END_RE.search(body)
+            if end:
                 in_pem = saw_pem_chunk = False
+                if trailing := body[end.end() :].strip():
+                    out_lines.append(f"{prefix}{trailing}{eol}")
                 continue
             if _PEM_BODY_RE.match(inner):
                 if len(inner) >= 64:
@@ -186,11 +193,7 @@ def is_ignored_diff_path(filename: str, entry: Mapping[str, Any] | None = None) 
 
 def _patch_matches_line_counts(raw_patch: str, entry: Mapping[str, Any]) -> bool:
     add, dele, chg = entry.get("additions"), entry.get("deletions"), entry.get("changes")
-    if add is None and dele is None and chg is None:
-        return True
-    if not (is_strict_int(add) and is_strict_int(dele) and add >= 0 and dele >= 0):
-        return False
-    if chg is not None and (not is_strict_int(chg) or chg != add + dele):
+    if not (is_strict_int(add) and is_strict_int(dele) and is_strict_int(chg) and add >= 0 and dele >= 0 and chg == add + dele):
         return False
     if add == 0 and dele == 0:
         return raw_patch == ""

@@ -86,22 +86,24 @@ class DiffCollectorTests(unittest.TestCase):
 
     def test_completeness_drift_truncation_rename_nul_and_bad_pagination(self) -> None:
         other_repo = "https://api.github.com/repositories/111111/pulls/1/files?per_page=100&page=2"
+        one_add = {"additions": 1, "deletions": 0, "changes": 1}
         cases: list[tuple[str, dict[str, Any], Any]] = [
-            ("omitted_patch", {}, _make_pr_transport([([{"filename": "src/app.py", "status": "modified", "patch": None}], None)])),
+            ("omitted_patch", {}, _make_pr_transport([([{"filename": "src/app.py", "status": "modified", "patch": None, **one_add}], None)])),
+            ("omitted_patch", {}, _make_pr_transport([([{"filename": "src/app.py", "status": "modified", "patch": "@@ -1 +1 @@\n+x"}], None)])),
             ("omitted_patch", {}, _make_pr_transport([([{"filename": "src/app.py", "status": "modified", "patch": "@@ -1 +1 @@\n+only_one", "additions": 5, "deletions": 0, "changes": 5}], None)])),
             ("diff_too_large", {}, _make_pr_transport([([], None)], changed_files=1, files_status=406)),
-            ("diff_too_large", {"max_diff_bytes": 20}, _make_pr_transport([([{"filename": "src/a.py", "status": "modified", "patch": "+" + "x" * 40}], None)])),
-            ("too_many_files", {"max_files": 1}, _make_pr_transport([([{"filename": "src/a.py", "status": "added", "patch": "+a"}, {"filename": "src/b.py", "status": "added", "patch": "+b"}], None)])),
-            ("token_cap_exceeded", {"max_input_tokens": 5}, _make_pr_transport([([{"filename": "src/a.py", "status": "modified", "patch": "+" + "z" * 100}], None)])),
+            ("diff_too_large", {"max_diff_bytes": 20}, _make_pr_transport([([{"filename": "src/a.py", "status": "modified", "patch": "@@ -1 +1 @@\n+" + "x" * 40, **one_add}], None)])),
+            ("too_many_files", {"max_files": 1}, _make_pr_transport([([{"filename": "src/a.py", "status": "added", "patch": "@@ -0,0 +1 @@\n+a", **one_add}, {"filename": "src/b.py", "status": "added", "patch": "@@ -0,0 +1 @@\n+b", **one_add}], None)])),
+            ("token_cap_exceeded", {"max_input_tokens": 5}, _make_pr_transport([([{"filename": "src/a.py", "status": "modified", "patch": "@@ -1 +1 @@\n+" + "z" * 100, **one_add}], None)])),
             ("too_many_files", {}, _make_pr_transport([([], None)], changed_files=3001)),
-            ("diff_unavailable", {}, _make_pr_transport([([{"filename": "src/a.py", "status": "added", "patch": "+a"}], None)], changed_files=2)),
-            ("diff_unavailable", {}, _make_pr_transport([([{"filename": "src/a.py", "status": "added", "patch": "+a"}], None)], second_head_sha="c" * 40)),
-            ("diff_unavailable", {}, _make_pr_transport([([{"filename": "src/a.py", "status": "added", "patch": "+a"}], None)], second_base_sha="d" * 40)),
-            ("diff_unavailable", {}, _make_pr_transport([([{"filename": "src/a.py", "status": "added", "patch": "+a\x00b"}], None)])),
-            ("diff_unavailable", {}, _make_pr_transport([([{"filename": ".env.prod", "previous_filename": "src/cfg.py", "status": "renamed", "patch": "+x"}], None)])),
-            ("omitted_patch", {}, _make_pr_transport([([{"filename": "vendor/a.py", "previous_filename": "src/a.py", "status": "renamed", "patch": None}], None)])),
-            ("diff_unavailable", {}, _make_pr_transport([([{"filename": "src/a.py", "status": "added", "patch": "+a"}], {"Link": f'<{other_repo}>; rel="next"'})], changed_files=2)),
-            ("diff_unavailable", {}, _make_pr_transport([([{"filename": "src/a.py", "status": "added", "patch": "+a"}], {"Link": '<https://[bad/url>; rel="next"'})], changed_files=2)),
+            ("diff_unavailable", {}, _make_pr_transport([([{"filename": "src/a.py", "status": "added", "patch": "@@ -0,0 +1 @@\n+a", **one_add}], None)], changed_files=2)),
+            ("diff_unavailable", {}, _make_pr_transport([([{"filename": "src/a.py", "status": "added", "patch": "@@ -0,0 +1 @@\n+a", **one_add}], None)], second_head_sha="c" * 40)),
+            ("diff_unavailable", {}, _make_pr_transport([([{"filename": "src/a.py", "status": "added", "patch": "@@ -0,0 +1 @@\n+a", **one_add}], None)], second_base_sha="d" * 40)),
+            ("diff_unavailable", {}, _make_pr_transport([([{"filename": "src/a.py", "status": "added", "patch": "@@ -0,0 +1 @@\n+a\x00b", **one_add}], None)])),
+            ("diff_unavailable", {}, _make_pr_transport([([{"filename": ".env.prod", "previous_filename": "src/cfg.py", "status": "renamed", "patch": "@@ -1 +1 @@\n+x", **one_add}], None)])),
+            ("omitted_patch", {}, _make_pr_transport([([{"filename": "vendor/a.py", "previous_filename": "src/a.py", "status": "renamed", "patch": None, **one_add}], None)])),
+            ("diff_unavailable", {}, _make_pr_transport([([{"filename": "src/a.py", "status": "added", "patch": "@@ -0,0 +1 @@\n+a", **one_add}], {"Link": f'<{other_repo}>; rel="next"'})], changed_files=2)),
+            ("diff_unavailable", {}, _make_pr_transport([([{"filename": "src/a.py", "status": "added", "patch": "@@ -0,0 +1 @@\n+a", **one_add}], {"Link": '<https://[bad/url>; rel="next"'})], changed_files=2)),
         ]
         for expected, kw, transport in cases:
             with self.subTest(expected=expected, kw=kw):
@@ -127,10 +129,10 @@ class DiffCollectorTests(unittest.TestCase):
         for raw in (*secrets[:5], "E" * 24, "M" * 64, "YWJjZGVmZ2hp", "MIIEowIBAAKCAQEA012345=="):
             self.assertNotIn(raw, redacted)
 
-        spoofed = "+" + "-" * 5 + "BEGIN PRIVATE KEY" + "-" * 5 + "\n+someLongIdentifierName\n+backdoor_exec(user_input)\n+" + "-" * 5 + "END PRIVATE KEY" + "-" * 5
+        spoofed = "+evil_before(); # " + "-" * 5 + "BEGIN PRIVATE KEY" + "-" * 5 + "\n+someLongIdentifierName\n+backdoor_exec(user_input)\n+" + "-" * 5 + "END PRIVATE KEY" + "-" * 5 + "; evil_after()"
         spoofed_redacted = redact_secrets(spoofed)[0]
-        self.assertIn("someLongIdentifierName", spoofed_redacted)
-        self.assertIn("backdoor_exec(user_input)", spoofed_redacted)
+        for kept in ("evil_before()", "someLongIdentifierName", "backdoor_exec(user_input)", "evil_after()"):
+            self.assertIn(kept, spoofed_redacted)
         self.assertIn("added_code_line_12345678", redact_secrets("+Bearer\n+added_code_line_12345678")[0])
 
 
