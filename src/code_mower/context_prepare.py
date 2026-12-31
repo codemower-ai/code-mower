@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any, Mapping
 
-from . import context_packets, context_session, work_orders
+from . import context_packets, context_session, context_work_order
 from .context_contract import ContextError, ContextRequest, _text
 from .context_packets import consuming_revision
 from .context_delivery import SUPPORTED_HOSTS
@@ -51,7 +51,7 @@ def _work_order_body(path: Path | None) -> str:
     except UnicodeDecodeError:
         raise ContextError("guided work-order input must be UTF-8 text") from None
     try:
-        work_orders.validate_work_order_source_text(body)
+        context_work_order.validate_work_order_source_text(body)
     except ValueError as exc:
         raise ContextError(str(exc)) from None
     return body
@@ -122,7 +122,7 @@ def _reuse_existing_work_order(
     }
     matches = (
         isinstance(manifest, Mapping)
-        and manifest.get("schema") == work_orders.WORK_ORDER_SCHEMA
+        and manifest.get("schema") == context_work_order.WORK_ORDER_SCHEMA
         and manifest.get("title") == title
         and manifest.get("repo") == repo
         and manifest.get("output_path") == str(path)
@@ -133,7 +133,7 @@ def _reuse_existing_work_order(
         and manifest.get("manifest_path") == str(manifest_path)
         and manifest.get("cloud_event_path") == str(event_path)
         and isinstance(event, Mapping)
-        and event == work_orders.build_work_order_cloud_event(manifest)
+        and event == context_work_order.build_work_order_cloud_event(manifest)
     )
     if not matches:
         raise ContextError(
@@ -439,7 +439,7 @@ def prepare(
         review_lanes=lanes,
     ):
         try:
-            work_orders.draft_work_order(
+            context_work_order.draft_work_order(
                 title=title,
                 source_text=body,
                 repo=record["repo"],

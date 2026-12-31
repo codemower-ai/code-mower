@@ -328,7 +328,7 @@ class ContextPrepareTests(unittest.TestCase):
     def test_work_order_interruption_resumes_without_another_search(self):
         record = self.create_record()
         with mock.patch.object(
-            context_prepare.work_orders,
+            context_prepare.context_work_order,
             "draft_work_order",
             side_effect=OSError("private local detail"),
         ):

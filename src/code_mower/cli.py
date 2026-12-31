@@ -109,6 +109,9 @@ def _load_lazy_attr(name: str) -> Any:
         case "code_mower_config":
             from . import config
             return config
+        case "code_mower_context_command":
+            from . import context_command
+            return context_command
         case "code_mower_decisions":
             from . import decisions
             return decisions
@@ -832,7 +835,7 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "cloud": _make_optional_integration_handler("cloud"),
     "companion": _make_lazy_handler("code_mower_companion"),
     "config": _config_main,
-    "context": _make_lazy_handler("code_mower_work_orders", "context_main"),
+    "context": _make_lazy_handler("code_mower_context_command", "context_main"),
     "context-graph": _make_optional_integration_handler("context-graph"),
     "context-packs": _make_optional_integration_handler("context-packs"),
     "controller": _make_lazy_handler("code_mower_controller"),
