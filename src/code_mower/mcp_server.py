@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
-"""Strictly read-only MCP server exposing local Code Mower inspection tools.
+"""Strictly read-only MCP server exposing local Code Mower inspection & v4.2.0 Observe tools.
 
-Exposes five read-only tools (`audit_verdict_get`, `gate`, `calibration_report`,
-`doctor`, `policy_summary`) returning bounded metadata without mutating GitHub or local
-files or exposing raw transcripts, local paths, env vars, or tokens. All
-mutation and human-decision tools are strictly out of scope.
+Exposes the five legacy v1 read-only tools plus the eight locked v4.2.0
+Observe-only `mower_*` tools returning bounded metadata without mutating GitHub
+or local files or spawning inference models. All governance mutations are out of scope.
 """
 
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import errno
 import json
@@ -144,7 +143,9 @@ POLICY_SUMMARY_TOOL = _ro_tool("policy_summary", "Read-only summary of effective
     "cwd": {"type": "string", "description": "Optional existing non-symlink workspace directory."},
     "config_path": {"type": "string", "description": "Relative path to .code-mower/policy.yml or code-mower.yml within cwd."},
 })
-READ_ONLY_TOOLS = (AUDIT_VERDICT_GET_TOOL, GATE_TOOL, CALIBRATION_REPORT_TOOL, DOCTOR_TOOL, POLICY_SUMMARY_TOOL)
+LEGACY_READ_ONLY_TOOLS = (AUDIT_VERDICT_GET_TOOL, GATE_TOOL, CALIBRATION_REPORT_TOOL, DOCTOR_TOOL, POLICY_SUMMARY_TOOL)
+READ_ONLY_TOOLS = LEGACY_READ_ONLY_TOOLS
+MAX_MCP_ROOTS = 32
 
 
 class VerdictLookupError(ValueError):
@@ -917,16 +918,36 @@ class _ToolSpec:
     required: frozenset[str]
     optional: frozenset[str]
     handler: Callable[["ReadOnlyMcpServer", dict[str, Any]], dict[str, Any]]
+    observe: bool = False
+
+
+def _sanitize_mcp_roots(raw_roots: Any) -> tuple[Any, ...]:
+    if isinstance(raw_roots, str) and raw_roots.strip():
+        return (raw_roots.strip(),)
+    if not isinstance(raw_roots, Sequence) or isinstance(raw_roots, (bytes, bytearray)):
+        return ()
+    return tuple(
+        item.strip() if isinstance(item, str) else {"uri": item["uri"].strip()}
+        for item in raw_roots[:MAX_MCP_ROOTS]
+        if (isinstance(item, str) and item.strip())
+        or (isinstance(item, Mapping) and isinstance(item.get("uri"), str) and item["uri"].strip())
+    )
 
 
 class ReadOnlyMcpServer:
-    """Read-only JSON-RPC MCP server for audit_verdict_get, gate, calibration_report, doctor and policy_summary."""
+    """Read-only JSON-RPC MCP server exposing legacy v1 and v4.2.0 Observe-only tools."""
 
-    def __init__(self, *, cache_root: Path | str | None = None, verdict_dir: Path | str | None = None, workspace_dir: Path | str | None = None, report_dir: Path | str | None = None) -> None:
+    def __init__(self, *, cache_root: Path | str | None = None, verdict_dir: Path | str | None = None, workspace_dir: Path | str | None = None, report_dir: Path | str | None = None, fleet_config: Path | str | None = None, mcp_roots: Sequence[Any] | None = None, pr_fetcher: Callable[[str, int], Mapping[str, Any] | None] | None = None, pr_list_fetcher: Callable[[str], Sequence[Mapping[str, Any]]] | None = None, open_prs_fetcher: Callable[[str], Sequence[Mapping[str, Any]]] | None = None, health_runner: Callable[..., Any] | None = None, evaluations_source: Any = None) -> None:
         if cache_root is not None and verdict_dir is not None and Path(cache_root) != Path(verdict_dir):
             raise ValueError("cache_root and verdict_dir cannot differ")
         self.cache_root = self.verdict_dir = cache_root if cache_root is not None else verdict_dir
         self.workspace_dir, self.report_dir = workspace_dir, report_dir
+        self.fleet_config = Path(fleet_config).expanduser() if fleet_config is not None else None
+        self._mcp_roots: tuple[Any, ...] = _sanitize_mcp_roots(mcp_roots)
+        self._client_supports_roots, self._roots_req_seq, self._pending_roots_req_id = False, 0, None
+        self._pr_fetcher, self._pr_list_fetcher, self._open_prs_fetcher = pr_fetcher, pr_list_fetcher, open_prs_fetcher
+        self._health_runner, self._evaluations_source = health_runner, evaluations_source
+        from .mcp_observe_registry import build_observe_tool_specs
         self._tools: dict[str, _ToolSpec] = {
             "audit_verdict_get": _ToolSpec(AUDIT_VERDICT_GET_TOOL, frozenset({"repo", "pr", "head_sha", "lane"}), frozenset(), lambda s, a: audit_verdict_get(repo=a["repo"], pr=a["pr"], head_sha=a["head_sha"], lane=a["lane"], cache_root=s.cache_root)),
             "gate": _ToolSpec(GATE_TOOL, frozenset({"repo", "pr", "head_sha"}), frozenset({"config_path", "builder"}), lambda s, a: gate_status(repo=a["repo"], pr=a["pr"], head_sha=a["head_sha"], config_path=a.get("config_path"), builder=a.get("builder"), cache_root=s.cache_root, workspace_dir=s.workspace_dir)),
@@ -934,11 +955,36 @@ class ReadOnlyMcpServer:
             "doctor": _ToolSpec(DOCTOR_TOOL, frozenset(), frozenset({"cwd"}), lambda s, a: doctor_summary(cwd=a.get("cwd"), cache_root=s.cache_root, workspace_dir=s.workspace_dir)),
             "policy_summary": _ToolSpec(POLICY_SUMMARY_TOOL, frozenset(), frozenset({"cwd", "config_path"}),
                                         lambda s, a: policy_summary_get(workspace_dir=s.workspace_dir, **a)),
+            **build_observe_tool_specs(_ToolSpec),
         }
+
+    @property
+    def mcp_roots(self) -> tuple[Any, ...]:
+        return self._mcp_roots
+
+    def set_mcp_roots(self, roots: Any) -> None:
+        self._mcp_roots = _sanitize_mcp_roots(roots)
+
+    def _maybe_roots_list_request(self, message: Any) -> dict[str, Any] | None:
+        if not (self._client_supports_roots and isinstance(message, dict) and message.get("jsonrpc") == "2.0" and "id" not in message):
+            return None
+        method, params = message.get("method"), message.get("params")
+        should_request = method == "notifications/initialized" or (method == "notifications/roots/list_changed" and not (isinstance(params, dict) and "roots" in params))
+        if not should_request:
+            return None
+        self._roots_req_seq += 1
+        self._pending_roots_req_id = f"cm-roots-{self._roots_req_seq}"
+        return {"jsonrpc": "2.0", "id": self._pending_roots_req_id, "method": "roots/list", "params": {}}
 
     def handle_message(self, message: Any) -> dict[str, Any] | None:
         if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
             return _jsonrpc_error(None, -32600, "Invalid Request")
+        if "method" not in message and "id" in message and ("result" in message or "error" in message):
+            if self._pending_roots_req_id is not None and message.get("id") == self._pending_roots_req_id:
+                self._pending_roots_req_id = None
+                if isinstance(message.get("result"), dict) and isinstance(message["result"].get("roots"), list):
+                    self.set_mcp_roots(message["result"]["roots"])
+            return None
         method = message.get("method")
         request_id = message.get("id")
         is_notification = "id" not in message
@@ -946,6 +992,8 @@ class ReadOnlyMcpServer:
             return None if is_notification else _jsonrpc_error(request_id, -32600, "Invalid Request")
 
         if is_notification:
+            if method == "notifications/roots/list_changed" and isinstance(message.get("params"), dict) and "roots" in message["params"]:
+                self.set_mcp_roots(message["params"].get("roots"))
             return None
 
         params = message.get("params")
@@ -955,6 +1003,14 @@ class ReadOnlyMcpServer:
             return _jsonrpc_error(request_id, -32602, "Invalid params")
 
         if method == "initialize":
+            caps = params.get("capabilities")
+            self._client_supports_roots = isinstance(caps, Mapping) and isinstance(caps.get("roots"), Mapping)
+            if isinstance(params.get("roots"), list):
+                self.set_mcp_roots(params["roots"])
+            elif isinstance(params.get("workspaceFolders"), list):
+                self.set_mcp_roots(params["workspaceFolders"])
+            elif isinstance(params.get("rootUri"), str) and params["rootUri"].strip():
+                self.set_mcp_roots([params["rootUri"]])
             requested_version = params.get("protocolVersion")
             version = (
                 requested_version
@@ -1020,14 +1076,10 @@ class ReadOnlyMcpServer:
                         "isError": True,
                     },
                 )
-            return _jsonrpc_result(
-                request_id,
-                {
-                    "content": [{"type": "text", "text": json.dumps(result, sort_keys=True, allow_nan=False)}],
-                    "structuredContent": result,
-                    "isError": False,
-                },
-            )
+            md = result.get("markdown") if spec.observe else None
+            content_text = md if isinstance(md, str) and md.strip() else json.dumps(result, sort_keys=True, allow_nan=False)
+            is_err = bool(spec.observe and result.get("ok") is False)
+            return _jsonrpc_result(request_id, {"content": [{"type": "text", "text": content_text}], "structuredContent": result, "isError": is_err})
 
         return None if is_notification else _jsonrpc_error(request_id, -32601, "Method not found")
 
@@ -1065,6 +1117,9 @@ class ReadOnlyMcpServer:
             if response is not None:
                 out_stream.write(json.dumps(response, sort_keys=True) + "\n")
                 out_stream.flush()
+            elif (server_req := self._maybe_roots_list_request(message)) is not None:
+                out_stream.write(json.dumps(server_req, sort_keys=True) + "\n")
+                out_stream.flush()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1074,7 +1129,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    serve_help = "Run the read-only MCP server over stdio (" + ", ".join(tool["name"] for tool in READ_ONLY_TOOLS) + ")."
+    from .mcp_observe_registry import OBSERVE_TOOLS
+    serve_help = "Run the read-only MCP server over stdio (" + ", ".join(tool["name"] for tool in (*READ_ONLY_TOOLS, *OBSERVE_TOOLS)) + ")."
     serve_cmd = subparsers.add_parser(
         "serve",
         help=serve_help, description=serve_help,
@@ -1086,6 +1142,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     serve_cmd.add_argument("--workspace-dir", default=None, help="Optional workspace root directory.")
     serve_cmd.add_argument("--report-dir", default=None, help="Optional calibration report directory.")
+    serve_cmd.add_argument("--fleet-config", default=None, help="Optional fleet config JSON path (default ~/.config/code-mower/fleet.json).")
 
     lookup_cmd = subparsers.add_parser(
         "audit-verdict-get",
@@ -1103,7 +1160,7 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.command == "serve":
-        server = ReadOnlyMcpServer(cache_root=args.verdict_dir, workspace_dir=args.workspace_dir, report_dir=args.report_dir)
+        server = ReadOnlyMcpServer(cache_root=args.verdict_dir, workspace_dir=args.workspace_dir, report_dir=args.report_dir, fleet_config=args.fleet_config)
         return server.serve_stdio()
     if args.command == "audit-verdict-get":
         try:

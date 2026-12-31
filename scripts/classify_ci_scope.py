@@ -42,6 +42,7 @@ _LAZY_BOUNDARY_EDGES: dict[str, frozenset[str]] = {
     "code_mower.policy_profiles": frozenset({"code_mower.github_app", "code_mower.github_app.reconciler", "code_mower.github_app.policy_parity"}),
     "code_mower.upgrade": frozenset({"code_mower.upgrade_fleet"}),
     "code_mower.doctor": frozenset({"code_mower.doctor_fleet"}),
+    "code_mower.mcp_server": frozenset({"code_mower.mcp_observe_registry"}),
 }
 _PARSE_CACHE_MAX = 2048
 _PARSE_CACHE: dict[tuple[bytes, str, str, tuple[object, ...]], tuple[frozenset[str], frozenset[str], frozenset[str], bool]] = {}
