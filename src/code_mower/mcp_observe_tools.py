@@ -23,6 +23,8 @@ DEFAULT_TIMEOUT_SECONDS, MAX_EVALUATIONS_BYTES, MAX_FLEET_PRS_PER_REPO = 15.0, 2
 _SHA40_RE, _REPO_ID_RE, _ACTION_RE = re.compile(r"^[0-9a-f]{40}\Z"), re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?\Z"), re.compile(r"^[a-z0-9_-]{1,64}\Z")
 _SEV_RANK, _PASS_VERDICTS, _BLOCKED_VERDICTS = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}, frozenset({"pass", "passed", "success"}), frozenset({"blocked", "fail", "failed", "failure", "error"})
 _NON_BLOCKING_READY_LANE_STATES = _PASS_VERDICTS | frozenset({"excluded", "skipped"})
+_TRUSTED_GATE_CREATORS = frozenset({"code-mower-gate[bot]", "code-mower[bot]", "github-actions[bot]"})
+_CANONICAL_CACHE_LANES = tuple(sorted({c for c, _ in mcp_server.ALLOWED_LANES.values()}))
 _OWNER_HOLD_TOKENS = ("protected_path", "protected path", "p2_round_limit", "p2 cap", "p2 round", "p2_waiver", "owner check-in", "owner_approval", "owner approval", "owner_decision", "owner decision", "owner_hold", "owner hold", "test_integrity_guard", "test integrity")
 _BASELINE_PROTECTED_PATHS = (*DEFAULT_PROTECTED_PATH_PREFIXES, "code-mower.yml", "docs/CODEOWNERS")
 
@@ -61,7 +63,6 @@ def build_owner_next_action(*, repo_id: int | str, pr_number: int, action: str =
     if not isinstance(action, str) or not _ACTION_RE.fullmatch(action):
         raise ValueError("action must be a safe lowercase identifier")
     return {"actor": "owner", "action": action, "url": f"https://codemower.com/app/prs/{safe_id}/{pr_num}"}
-
 def _gh_get_json(endpoint: str) -> Any:
     if not (gh := shutil.which("gh")):
         raise RuntimeError("gh CLI is not installed")
@@ -69,7 +70,6 @@ def _gh_get_json(endpoint: str) -> Any:
     if proc.returncode != 0:
         raise RuntimeError(f"gh api GET failed: {_clean(proc.stderr or f'exit {proc.returncode}', max_chars=120)}")
     return json.loads(proc.stdout or "null")
-
 def _hydrate_pr_from_gh(repo: str, obj: Mapping[str, Any], pr_num: int, *, cache_root: Path | str | None = None) -> dict[str, Any]:
     head = obj.get("head") if isinstance(obj.get("head"), Mapping) else {}
     base_repo = (obj.get("base") or {}).get("repo") if isinstance(obj.get("base"), Mapping) else {}
@@ -77,9 +77,10 @@ def _hydrate_pr_from_gh(repo: str, obj: Mapping[str, Any], pr_num: int, *, cache
     head_sha = _norm_sha(head.get("sha"))
     labels = {str(it.get("name") or "").strip().lower() for it in _seq_maps(obj.get("labels")) if it.get("name")}
     statuses = _seq_maps(_gh_get_json(f"repos/{repo}/commits/{head_sha}/statuses?per_page=100")) if head_sha else []
-    gate = next((s for s in statuses if s.get("context") == "code-mower/gate"), {})
+    trusted_st = [s for s in statuses if isinstance(s.get("creator"), Mapping) and str(s["creator"].get("login") or "").strip().lower() in _TRUSTED_GATE_CREATORS]
+    gate = next((s for s in trusted_st if s.get("context") == "code-mower/gate"), {})
     state_raw, desc = str(gate.get("state") or "pending").lower(), str(gate.get("description") or "")
-    owner_hold = bool(labels & _OWNER_HOLD_LABELS) or any("owner-hold" in lb for lb in labels) or any(tok in desc.lower() for tok in _OWNER_HOLD_TOKENS)
+    owner_hold = bool(labels & _OWNER_HOLD_LABELS) or any("owner-hold" in lb for lb in labels) or (state_raw != "success" and any(tok in desc.lower() for tok in _OWNER_HOLD_TOKENS))
     gate_state = "ready" if state_raw == "success" else ("needs_you" if owner_hold else ("needs_fix" if state_raw in {"failure", "error"} else "waiting"))
     lane_verdicts, findings, truncated = [], [], len(statuses) >= 100
     if head_sha:
@@ -93,60 +94,62 @@ def _hydrate_pr_from_gh(repo: str, obj: Mapping[str, Any], pr_num: int, *, cache
         except audit_findings.AuditFindingsError as exc:
             if exc.code != "NO_VERDICTS_FOUND" or gate_state == "needs_fix":
                 truncated = True
+        seen_lanes = {lv["lane"] for lv in lane_verdicts}
+        for st in trusted_st:
+            ctx = str(st.get("context") or "").strip().lower()
+            if ctx.startswith("code-mower/audit/") and (ln := ctx.removeprefix("code-mower/audit/")) and ln not in seen_lanes:
+                sval = str(st.get("state") or "pending").lower()
+                verdict = "pass" if sval == "success" else ("blocked" if sval in {"failure", "error"} else "pending")
+                lane_verdicts.append({"lane": ln, "verdict": verdict, "head_sha": head_sha})
+                seen_lanes.add(ln)
+                truncated = truncated or (verdict == "blocked")
     return {"repo": repo, "repo_id": repo_id, "pr": pr_num, "head_sha": head_sha, "title": obj.get("title") or "", "branch": head.get("ref") or "", "gate_state": gate_state, "gate_authoritative": bool(gate), "holds": [desc] if (desc and state_raw != "success") else ([] if not owner_hold else ["owner_hold_label"]), "lane_verdicts": lane_verdicts, "findings": findings, "coverage_truncated": truncated}
 
 def _default_pr_fetcher(repo: str, pr: int, *, cache_root: Path | str | None = None) -> dict[str, Any]:
-    pr_obj = _gh_get_json(f"repos/{repo}/pulls/{pr}")
-    if not isinstance(pr_obj, Mapping):
+    if not isinstance(pr_obj := _gh_get_json(f"repos/{repo}/pulls/{pr}"), Mapping):
         raise RuntimeError("unexpected PR payload from GitHub API")
     return _hydrate_pr_from_gh(repo, pr_obj, pr, cache_root=cache_root)
-
 def _default_pr_list_fetcher(repo: str) -> list[dict[str, Any]]:
-    raw = _gh_get_json(f"repos/{repo}/pulls?state=open&per_page=100")
-    if not isinstance(raw, list):
+    if not isinstance(raw := _gh_get_json(f"repos/{repo}/pulls?state=open&per_page=100"), list):
         raise RuntimeError("unexpected pull list payload from GitHub API")
     valid = [it for it in raw if isinstance(it, Mapping) and type(it.get("number")) is int and it["number"] >= 1]
     rows = [_hydrate_pr_from_gh(repo, it, it["number"]) for it in valid[:MAX_FLEET_PRS_PER_REPO]]
     if (len(raw) >= 100 or len(valid) > MAX_FLEET_PRS_PER_REPO) and rows:
         rows[0]["coverage_truncated"] = True
     return rows
-
 def _extract_lane_authors(raw_cfg: Mapping[str, Any] | None) -> dict[str, str]:
     lanes = raw_cfg.get("lanes") if isinstance(raw_cfg, Mapping) and isinstance(raw_cfg.get("lanes"), Mapping) else {}
     return {k: mcp_server._lane_author_lane(k, v) for k, v in lanes.items() if isinstance(k, str) and isinstance(v, Mapping)}
-
 def _resolve_policy_view(*, workspace_path: Path | str | None, policy_config: Mapping[str, Any] | None) -> tuple[dict[str, Any], str, dict[str, str]]:
     lane_authors: dict[str, str] = {}
     if policy_config is not None:
         if policy_config.get("schema") == "code_mower.policyControlKnobs.v1":
             view, source = dict(policy_config), "control_knobs"
-        elif policy_config.get("version") == 2:
-            cfg = policy_spec.compile_policy_spec_to_config(policy_spec.parse_policy_spec(policy_config))
-            view, source, lane_authors = policy_profiles.build_control_knobs_view(cfg), "policy_v2", _extract_lane_authors(cfg)
         else:
-            if issues := cm_config.validate_config(policy_config):
-                raise ValueError(f"invalid repository policy: {_clean(issues[0].message, max_chars=120)}")
-            view, source, lane_authors = policy_profiles.build_control_knobs_view(policy_config), "config_v1", _extract_lane_authors(policy_config)
-    elif workspace_path is not None:
-        ws = Path(workspace_path)
-        if ws.is_symlink() or not ws.exists() or not ws.is_dir():
-            raise ValueError("workspace_path must be an existing non-symlink directory")
-        has_cfg = any((ws / rel).exists() or (ws / rel).is_symlink() for rel in (cm_config.POLICY_SPEC_REL_PATH, cm_config.LEGACY_CONFIG_REL_PATH))
-        if not has_cfg:
-            view, source = policy_profiles.build_control_knobs_view({}), "default"
-        else:
-            try:
-                cfg, _, source = cm_config.load_repo_config_with_source(ws)
-                if source == "config_v1" and (issues := cm_config.validate_config(cfg)):
-                    raise cm_config.ConfigError(issues[0].message)
-                view, lane_authors = policy_profiles.build_control_knobs_view(cfg), _extract_lane_authors(cfg)
-            except cm_config.ConfigError as exc:
-                raise ValueError(f"invalid repository policy: {_clean(str(exc), max_chars=120)}") from None
+            if policy_spec._is_v2_version(policy_config.get("version")):
+                cfg, source = policy_spec.compile_policy_spec_to_config(policy_spec.parse_policy_spec(policy_config)), "policy_v2"
+            else:
+                if issues := cm_config.validate_config(policy_config):
+                    raise ValueError(f"invalid repository policy: {_clean(issues[0].message, max_chars=120)}")
+                cfg, source = policy_config, "config_v1"
+            view, lane_authors = policy_profiles.build_control_knobs_view(cfg), _extract_lane_authors(cfg)
     else:
-        view, source = policy_profiles.build_control_knobs_view({}), "default"
+        cfg, source = {}, "default"
+        if workspace_path is not None:
+            ws = Path(workspace_path)
+            if ws.is_symlink() or not ws.exists() or not ws.is_dir():
+                raise ValueError("workspace_path must be an existing non-symlink directory")
+            if any((ws / rel).exists() or (ws / rel).is_symlink() for rel in (cm_config.POLICY_SPEC_REL_PATH, cm_config.LEGACY_CONFIG_REL_PATH)):
+                try:
+                    cfg, _, source = cm_config.load_repo_config_with_source(ws)
+                    if source == "config_v1" and (issues := cm_config.validate_config(cfg)):
+                        raise cm_config.ConfigError(issues[0].message)
+                except cm_config.ConfigError as exc:
+                    raise ValueError(f"invalid repository policy: {_clean(str(exc), max_chars=120)}") from None
+                lane_authors = _extract_lane_authors(cfg)
+        view = policy_profiles.build_control_knobs_view(cfg)
     prot = {**(view.get("protected_paths") or {}), "paths": list(dict.fromkeys((*_BASELINE_PROTECTED_PATHS, *((view.get("protected_paths") or {}).get("paths") or ()))))}
     return mcp_server._sanitize_policy({**view, "protected_paths": prot}), source, lane_authors
-
 def _evaluate_provenance(*, declared_builder: str | None, observed_commit_builders: Sequence[str] | None, candidate_lanes: Sequence[str], lane_authors: Mapping[str, str] | None = None) -> tuple[dict[str, Any], list[str]]:
     decl_raw = _clean(declared_builder, max_chars=64) if isinstance(declared_builder, str) and declared_builder.strip() else None
     decl_res = vendor_families.resolve_vendor(decl_raw) if decl_raw is not None else None
@@ -179,7 +182,6 @@ def _evaluate_provenance(*, declared_builder: str | None, observed_commit_builde
     authors = [] if fail_closed else list(dict.fromkeys([*(t for t in obs_tokens if vendor_families.resolve_vendor_family(t) != "human"), *([decl_canon] if decl_canon and decl_fam != "human" else [])]))
     eligible = [] if fail_closed else [lane for lane in lanes if not any(vendor_families.same_vendor_family(lmap.get(lane, lane), auth) for auth in authors)]
     return {"status": status, "fail_closed": fail_closed, "reason": reason, "declared_builder": decl_canon or decl_raw, "observed_commit_builders": obs_tokens, "excluded_reviewers": [lane for lane in lanes if lane not in eligible]}, eligible
-
 def build_mower_context_payload(*, repo: str | None = None, workspace_path: Path | str | None = None, branch: str = "", base_ref: str = "main", policy_config: Mapping[str, Any] | None = None, declared_builder: str | None = None, observed_commit_builders: Sequence[str] | None = None, configured_lanes: Sequence[str] | None = None) -> dict[str, Any]:
     """Build the `mower_context` Observe payload with policy, provenance, and eligible reviewers."""
     repo_slug = _validate_repo(repo.strip()) if (repo is not None and repo.strip()) else None
@@ -194,7 +196,6 @@ def build_mower_context_payload(*, repo: str | None = None, workspace_path: Path
     policy = {"source": source, "profile": (view.get("profile") or {}).get("name", "team"), "blocking_severities": list(sev.get("blocking") or ("P0", "P1", "P2")), "advisory_severities": list(sev.get("advisory") or ("P3",)), "p2_round_limit": sev.get("p2_round_limit"), "p2_limit_require_owner": bool(sev.get("p2_limit_require_owner", False)), "protected_paths": list(prot), "merge_authority_lanes": list(raw_lanes)}
     md = "\n".join([f"### Code Mower Context ({_md_escape(repo_slug or 'unknown-repo')})", f"- Branch: `{_md_escape(safe_branch or 'unknown')}` -> `{_md_escape(safe_base)}`", f"- Policy: `{policy['profile']}` (blocking: {', '.join(policy['blocking_severities'])}; p2_round_limit: {policy['p2_round_limit']}; protected paths: {len(prot)})", f"- Provenance: `{provenance['status']}` (eligible reviewers: {', '.join(eligible) or 'none'})", f"- Link: {f'https://github.com/{repo_slug}' if repo_slug else 'https://codemower.com/app'}"])
     return _envelope({"repo": repo_slug, "branch": safe_branch, "base_ref": safe_base, "policy": policy, "provenance": provenance, "eligible_reviewers": eligible}, md)
-
 def _effective_blocker_sevs(record: Mapping[str, Any]) -> set[str]:
     pol = record.get("policy") if isinstance(record.get("policy"), Mapping) else {}
     pol_sevs = pol.get("severities") if isinstance(pol.get("severities"), Mapping) else {}
@@ -208,7 +209,6 @@ def _effective_blocker_sevs(record: Mapping[str, Any]) -> set[str]:
         except ValueError:
             pass
     return {"P0", "P1", "P2"}
-
 def _evaluate_pr_evidence(record: Mapping[str, Any], *, requested_head_sha: str | None = None) -> dict[str, Any]:
     repo, pr_num = _validate_repo(record.get("repo")), _validate_pr(record.get("pr", record.get("pr_number")))
     repo_id = record.get("repo_id", record.get("repository_id"))
@@ -269,8 +269,12 @@ def mower_pr_status(*, repo: str, pr: int, head_sha: str | None = None, pr_fetch
         err = _clean(str(exc) or exc.__class__.__name__, max_chars=120)
         return _envelope({"repo": safe_repo, "pr": pr_num, "head_sha": req_sha, "offline": True, "coverage_complete": False, "coverage": {"complete": False, "reason": "offline"}, "gate_state": "unknown", "lane_verdicts": [], "passing_lanes": [], "active_blockers": [], "stale_verdicts": [], "stale_findings": [], "next_action": None, "error": err}, f"### PR #{pr_num} ({safe_repo}) — Offline\n- Coverage incomplete (`offline`): {err}\n- PR: https://github.com/{safe_repo}/pull/{pr_num}")
     record = {**dict(fetched), "repo": safe_repo, "pr": pr_num}
-    if cache_root is not None and (exact_sha := _norm_sha(record.get("head_sha"))) and not record.get("lane_verdicts") and not record.get("lanes"):
-        record["lane_verdicts"] = [{"lane": lane, "verdict": res.get("verdict", ""), "head_sha": exact_sha, "findings": res.get("findings") or []} for lane in ("claude", "codex") if (res := mcp_server.audit_verdict_get(safe_repo, pr_num, exact_sha, lane, cache_root=cache_root)).get("found")]
+    if cache_root is not None and (exact_sha := _norm_sha(record.get("head_sha"))):
+        existing = _seq_maps(record.get("lane_verdicts")) if record.get("lane_verdicts") is not None else []
+        seen_c = {str(lv.get("lane") or "") for lv in existing}
+        extra = [{"lane": lane, "verdict": res.get("verdict", ""), "head_sha": exact_sha, "findings": res.get("findings") or []} for lane in _CANONICAL_CACHE_LANES if lane not in seen_c and (res := mcp_server.audit_verdict_get(safe_repo, pr_num, exact_sha, lane, cache_root=cache_root)).get("found")]
+        if extra:
+            record["lane_verdicts"] = [*existing, *extra]
     ev = _evaluate_pr_evidence(record, requested_head_sha=req_sha)
     truncated = ev.pop("_truncated")
     complete, reason = bool(ev["head_sha"]) and not truncated, ("missing_head_sha" if not ev["head_sha"] else ("truncated" if truncated else None))
@@ -346,7 +350,7 @@ def mower_fleet_health(*, fleet_config_path: Path | str | None = None, health_ru
     checks = mcp_server._sanitize_policy(report.get("checks") or [])
     repos = [r for r in (report.get("repos") or ()) if isinstance(r, str) and mcp_server.REPO_SLUG_RE.fullmatch(r)]
     offline = any(isinstance(c, Mapping) and ((c.get("name") == "fleet.release_target" and isinstance(c.get("detail"), Mapping) and c["detail"].get("source") == "local_fallback") or any(w in str(c.get("message") or "").lower() for w in ("offline", "unreachable", "timed out"))) for c in checks)
-    probe_failed = (not repos) or any(isinstance(c, Mapping) and ((str(c.get("name") or "") in {"fleet.config", "fleet.repos"} and c.get("status") != "pass") or (str(c.get("name") or "").startswith(("fleet.repo.", "fleet.cloud_gate.")) and c.get("status") == "fail")) for c in checks)
+    probe_failed = (not repos) or any(isinstance(c, Mapping) and ((str(c.get("name") or "") in {"fleet.config", "fleet.repos"} and c.get("status") != "pass") or (str(c.get("name") or "").startswith(("fleet.repo.", "fleet.credentials.", "fleet.cloud_gate", "fleet.release_target")) and c.get("status") == "fail") or (isinstance(c.get("detail"), Mapping) and bool(c["detail"].get("github_error")))) for c in checks)
     complete, status, summary = (not offline) and (not probe_failed), _clean(str(report.get("status") or "unknown"), max_chars=32), mcp_server._sanitize_policy(report.get("summary") or {"checks": len(checks)})
     md = "\n".join([f"### Fleet Health — `{status}` (passive, smoke skipped)", f"- Repos ({len(repos)}): {', '.join(f'`{r}`' for r in repos) or 'none'}", f"- Checks: {summary.get('checks', len(checks))} total, {summary.get('failures', 0)} failed, {summary.get('warnings', 0)} warnings", "- Dashboard: https://codemower.com/app"])
     return _envelope({"passive_only": True, "smoke_skipped": True, "offline": offline, "coverage": {"complete": complete, **({"reason": "offline" if offline else "incomplete_fleet_checks"} if not complete else {})}, "status": status, "target_version": _clean(str(report.get("target_version") or ""), max_chars=32) or None, "repos": repos, "summary": summary, "checks": checks}, md)
@@ -383,16 +387,13 @@ def _load_evaluations(source: Any, window_days: int) -> tuple[list[Mapping[str, 
         parsed = json.loads(text)
     except json.JSONDecodeError:
         parsed = [json.loads(ln) for ln in text.splitlines() if ln.strip()]
-    if isinstance(parsed, Mapping):
-        return (_seq_maps(parsed["evaluations"]) if "evaluations" in parsed else [parsed]), False
-    return _seq_maps(parsed), False
-
+    return ((_seq_maps(parsed["evaluations"]) if "evaluations" in parsed else [parsed]) if isinstance(parsed, Mapping) else _seq_maps(parsed)), False
 def mower_insights(*, window_days: int = 30, evaluations_source: Callable[..., Sequence[Mapping[str, Any]]] | Sequence[Mapping[str, Any]] | Path | str | None = None, now: datetime | None = None) -> dict[str, Any]:
     """30-day live `gate_evaluations` metrics (excludes `historical_replay` and raw-rate ranking)."""
     if type(window_days) is not int or not (1 <= window_days <= 365):
         raise ValueError("window_days must be an integer between 1 and 365")
-    cutoff_ts = ((now if now is not None else datetime.now(timezone.utc)).astimezone(timezone.utc) - timedelta(days=window_days)).timestamp()
-    offline, missing_src, error_msg, raw_records = False, False, None, []
+    now_utc = (now if now is not None else datetime.now(timezone.utc)).astimezone(timezone.utc)
+    now_ts, cutoff_ts, offline, missing_src, error_msg, raw_records = now_utc.timestamp(), (now_utc - timedelta(days=window_days)).timestamp(), False, False, None, []
     try:
         raw_records, missing_src = _load_evaluations(evaluations_source, window_days)
     except Exception as exc:  # noqa: BLE001
@@ -406,7 +407,7 @@ def mower_insights(*, window_days: int = 30, evaluations_source: Callable[..., S
             excl["unknown_kind"] += 1
         elif (pts := mcp_server._parse_utc_timestamp(row.get("event_at") or row.get("created_at"))) is None:
             excl["missing_timestamp"] += 1
-        elif pts[0] < cutoff_ts:
+        elif pts[0] < cutoff_ts or pts[0] > now_ts:
             excl["outside_window"] += 1
         else:
             live_rows.append((pts[0], idx, row))
@@ -414,30 +415,29 @@ def mower_insights(*, window_days: int = 30, evaluations_source: Callable[..., S
     pr_history: dict[tuple[str, int], list[tuple[float, int, str, str | None, bool, bool, bool, frozenset[str], frozenset[str]]]] = {}
     reviewer_stats: dict[str, dict[str, int]] = {}
     for ts_key, idx, row in live_rows:
-        kind, state = str(row.get("evaluation_kind") or ""), str(row.get("gate_state") or row.get("verdict") or "").strip().lower()
+        kind, state, row_sha = str(row.get("evaluation_kind") or ""), str(row.get("gate_state") or row.get("verdict") or "").strip().lower(), _norm_sha(row.get("head_sha"))
         is_code_blocked, is_ready = state in {"needs_fix", "blocked", "fail", "failure"}, state in {"ready", "pass", "passed", "success"}
         row_waivers = row["waiver_count"] if type(row.get("waiver_count")) is int and row["waiver_count"] > 0 else int(row.get("waived") is True)
         has_tel = (isinstance(row.get("usage_telemetry"), Mapping) and bool(row["usage_telemetry"])) or row.get("telemetry_complete") is True
         exp_fix = row.get("verified_blocked_to_ready_fix") is True or str(row.get("outcome") or "").lower() == "blocked_to_ready_fix"
         for k, inc in (("live_shadow", int(kind == "live_shadow")), ("live_enforced", int(kind == "live_enforced")), ("blocked", int(is_code_blocked or state == "needs_you")), ("ready", int(is_ready)), ("waivers", row_waivers), ("telemetry", int(has_tel)), ("explicit_fixes", int(exp_fix))):
             counts[k] += inc
-        lane_rows, blk_lanes, pass_lanes, all_ready_ok = _seq_maps(row.get("lane_summaries")), set(), set(), True
-        for lr in lane_rows:
+        blk_lanes, pass_lanes, all_ready_ok = set(), set(), True
+        for lr in _seq_maps(row.get("lane_summaries")):
             if not (lane_id := vendor_families.canonicalize_lane_alias(str(lr.get("lane_id") or lr.get("lane") or ""))):
                 continue
-            lst = str(lr.get("status") or lr.get("verdict") or "").lower()
+            l_sha = _norm_sha(lr.get("head_sha"))
+            lst = "stale" if (str(lr.get("freshness") or "").lower() == "stale" or (l_sha and row_sha and l_sha != row_sha)) else str(lr.get("status") or lr.get("verdict") or "").lower()
             if lst in _BLOCKED_VERDICTS:
                 blk_lanes.add(lane_id)
-            if lst in _PASS_VERDICTS:
+            elif lst in _PASS_VERDICTS:
                 pass_lanes.add(lane_id)
-            if lst not in _NON_BLOCKING_READY_LANE_STATES:
-                all_ready_ok = False
+            all_ready_ok = all_ready_ok and (lst in _NON_BLOCKING_READY_LANE_STATES)
             b = reviewer_stats.setdefault(lane_id, {"evaluations_count": 0, "blocked_count": 0, "verified_blocked_to_ready_fixes": 0, "waivers_count": 0, "telemetry_present": 0})
-            for k, inc in (("evaluations_count", 1), ("blocked_count", int(lst in _BLOCKED_VERDICTS)), ("verified_blocked_to_ready_fixes", int(exp_fix or lr.get("verified_blocked_to_ready_fix") is True)), ("waivers_count", int(lr.get("waived") is True)), ("telemetry_present", int(has_tel))):
+            for k, inc in (("evaluations_count", 1), ("blocked_count", int(lst in _BLOCKED_VERDICTS)), ("verified_blocked_to_ready_fixes", int(lst in _PASS_VERDICTS and (exp_fix or lr.get("verified_blocked_to_ready_fix") is True))), ("waivers_count", int(lr.get("waived") is True)), ("telemetry_present", int(has_tel))):
                 b[k] += inc
-        verified_ready = is_ready and bool(pass_lanes) and all_ready_ok
         if (repo_key := str(row.get("repository_id") or row.get("repo") or "")) and type(pr_num := row.get("pr_number", row.get("pr"))) is int and pr_num > 0:
-            pr_history.setdefault((repo_key, pr_num), []).append((ts_key, idx, "code_blocked" if is_code_blocked else ("ready" if is_ready else "other"), _norm_sha(row.get("head_sha")), row_waivers > 0, exp_fix, verified_ready, frozenset(blk_lanes), frozenset(pass_lanes)))
+            pr_history.setdefault((repo_key, pr_num), []).append((ts_key, idx, "code_blocked" if is_code_blocked else ("ready" if is_ready else "other"), row_sha, row_waivers > 0, exp_fix, is_ready and bool(pass_lanes) and all_ready_ok, frozenset(blk_lanes), frozenset(pass_lanes)))
     inferred_fixes = 0
     for events in pr_history.values():
         blocked_sha, prior_blk = None, frozenset()

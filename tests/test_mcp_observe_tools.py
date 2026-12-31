@@ -16,7 +16,7 @@ class TestMcpObserveTools(unittest.TestCase):
     def test_common_envelope_and_zero_llm_subprocesses(self) -> None:
         with mock.patch.object(subprocess, "run", side_effect=AssertionError("unexpected subprocess")) as run_mock:
             payloads = (
-                obs.build_mower_context_payload(repo="owner/repo", branch="feat/demo", base_ref="main", policy_config={"version": 2, "preset": "solo", "lanes": ["claude", "codex"]}, declared_builder="antigravity", observed_commit_builders=["antigravity"]),
+                obs.build_mower_context_payload(repo="owner/repo", branch="feat/demo", base_ref="main", policy_config={"version": "2", "preset": "solo", "lanes": ["claude", "codex"]}, declared_builder="antigravity", observed_commit_builders=["antigravity"]),
                 obs.mower_pr_status(repo="owner/repo", pr=7, pr_fetcher=lambda r, p: {"repo": r, "repo_id": 101, "pr": p, "head_sha": SHA_CUR, "gate_state": "ready", "lane_verdicts": [{"lane": "claude", "verdict": "pass", "head_sha": SHA_CUR}]}),
                 obs.mower_needs_you(repos=["owner/repo"], pr_list_fetcher=lambda r: []),
                 obs.mower_fleet_prs(repos=["owner/repo"], pr_list_fetcher=lambda r: []),
@@ -62,9 +62,12 @@ class TestMcpObserveTools(unittest.TestCase):
         self.assertEqual(res["next_action"], {"actor": "owner", "action": "review_and_decide", "url": "https://codemower.com/app/prs/42/12"})
         pending = obs.mower_pr_status(repo="owner/repo", pr=13, pr_fetcher=lambda r, p: {"repo": r, "pr": p, "head_sha": SHA_CUR, "gate_state": "waiting", "policy_profile": "solo", "lane_verdicts": [{"lane": "claude", "verdict": "pass", "head_sha": SHA_CUR}], "findings": [{"finding_id": "adv-p2", "severity": "P2", "head_sha": SHA_CUR, "summary": "advisory"}]})
         self.assertEqual((pending["gate_state"], pending["active_blockers"]), ("waiting", []))
-        with mock.patch.object(obs, "_gh_get_json", return_value=[{"context": "code-mower/gate", "state": "failure", "description": "Audit blocked"}]), mock.patch.object(obs.audit_findings, "fetch_audit_findings", return_value={"lanes": [{"lane": "codex", "verdict": "blocked", "findings_available": False}], "findings": []}):
+        with mock.patch.object(obs, "_gh_get_json", return_value=[{"context": "code-mower/gate", "state": "success", "description": "spoof", "creator": {"login": "mallory"}}, {"context": "code-mower/gate", "state": "failure", "description": "Audit blocked", "creator": {"login": "code-mower-gate[bot]"}}, {"context": "code-mower/audit/antigravity", "state": "failure", "creator": {"login": "code-mower-gate[bot]"}}]), mock.patch.object(obs.audit_findings, "fetch_audit_findings", return_value={"lanes": [{"lane": "codex", "verdict": "blocked", "findings_available": False}], "findings": []}):
             hyd = obs._hydrate_pr_from_gh("owner/repo", {"head": {"sha": SHA_CUR, "ref": "feat"}, "base": {"repo": {"id": 7}}, "title": "t", "labels": []}, 99)
-            self.assertTrue(hyd["coverage_truncated"])
+            self.assertEqual((hyd["gate_state"], hyd["coverage_truncated"], sorted(lv["lane"] for lv in hyd["lane_verdicts"])), ("needs_fix", True, ["antigravity", "codex"]))
+        with mock.patch.object(obs, "_gh_get_json", return_value=[{"context": "code-mower/gate", "state": "success", "description": "Passed (p2 round limit auto-graduated)", "creator": {"login": "code-mower-gate[bot]"}}]), mock.patch.object(obs.audit_findings, "fetch_audit_findings", side_effect=obs.audit_findings.AuditFindingsError("NO_VERDICTS_FOUND", "none")):
+            grad = obs._hydrate_pr_from_gh("owner/repo", {"head": {"sha": SHA_CUR, "ref": "feat"}, "base": {"repo": {"id": 7}}, "title": "t", "labels": []}, 100)
+            self.assertEqual((grad["gate_state"], grad["holds"]), ("ready", []))
         auth_ready = obs.mower_pr_status(repo="owner/repo", pr=15, pr_fetcher=lambda r, p: {"repo": r, "pr": p, "head_sha": SHA_CUR, "gate_state": "ready", "gate_authoritative": True, "lane_verdicts": [{"lane": "claude", "verdict": "pass", "head_sha": SHA_CUR}, {"lane": "codex", "verdict": "blocked", "head_sha": SHA_CUR}]})
         self.assertEqual(auth_ready["gate_state"], "ready")
         no_sha = obs.mower_pr_status(repo="owner/repo", pr=14, head_sha=SHA_OLD, pr_fetcher=lambda r, p: {"repo": r, "pr": p, "head_sha": None, "lane_verdicts": [{"lane": "claude", "verdict": "pass", "head_sha": SHA_OLD}]})
