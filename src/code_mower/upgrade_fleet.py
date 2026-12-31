@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import site
+import stat
 import subprocess
 import sys
 import sysconfig
@@ -365,44 +366,138 @@ def _expected_path_cli_name(info: self_update.InstallInfo | None) -> str:
     return f"{self_update.PACKAGE_NAME}{suffix}"
 
 
+_MAX_UV_COPY_BYTES = 16 * 1024 * 1024
+
+
+def _files_identical(first: Path, second: Path, *, max_bytes: int = _MAX_UV_COPY_BYTES) -> bool:
+    """Return True iff both paths are non-empty regular files with identical byte contents."""
+    try:
+        st1, st2 = first.stat(), second.stat()
+        if not (stat.S_ISREG(st1.st_mode) and stat.S_ISREG(st2.st_mode)):
+            return False
+        if st1.st_size <= 0 or st1.st_size != st2.st_size or st1.st_size > max_bytes:
+            return False
+        if os.path.samestat(st1, st2):
+            return True
+        with first.open("rb") as f1, second.open("rb") as f2:
+            fst1, fst2 = os.fstat(f1.fileno()), os.fstat(f2.fileno())
+            if not (stat.S_ISREG(fst1.st_mode) and stat.S_ISREG(fst2.st_mode)):
+                return False
+            if fst1.st_size <= 0 or fst1.st_size != fst2.st_size or fst1.st_size > max_bytes:
+                return False
+            if os.path.samestat(fst1, fst2):
+                return True
+            seen = 0
+            while True:
+                b1, b2 = f1.read(65536), f2.read(65536)
+                if b1 != b2:
+                    return False
+                if not b1:
+                    return True
+                seen += len(b1)
+                if seen > max_bytes:
+                    return False
+    except OSError:
+        return False
+
+
+def _expected_launcher_in_dir(
+    cand_dir: Path, name: str, allowed_names: Sequence[str], *, venv_root: Path | None = None
+) -> Path | None:
+    """Return resolved executable inside `cand_dir` if it does not escape `cand_dir` or alias another tool."""
+    is_win = sys.platform == "win32" or os.name == "nt"
+    if is_win:
+        cand = cand_dir / f"{name}.exe"
+        if not os.path.lexists(cand):
+            return None
+        expected = str(cand)
+        allowed_l = {f"{n.lower()}.exe" for n in allowed_names}
+    else:
+        expected = shutil.which(os.path.join(str(cand_dir), name))
+        if not expected:
+            return None
+        allowed_l = set()
+    try:
+        real_dir = cand_dir.resolve(strict=True)
+        if not real_dir.is_dir():
+            return None
+        if venv_root is not None and not real_dir.is_relative_to(venv_root.resolve(strict=True)):
+            return None
+        expected_real = Path(expected).resolve(strict=True)
+        if not expected_real.is_file() or not os.path.samefile(expected_real.parent, real_dir):
+            return None
+    except (OSError, RuntimeError):
+        return None
+    if is_win:
+        if expected_real.name.lower() not in allowed_l:
+            return None
+    elif expected_real.name not in allowed_names:
+        return None
+    return expected_real
+
+
 def _installed_cli_target(resolved: str, info: self_update.InstallInfo | None, *, command_name: str) -> Path | None:
     """Return the resolved executable Path only if it matches the exact installed CLI binary."""
     if info is None:
         return None
     try:
         target = Path(resolved).resolve(strict=True)
-    except OSError:
+    except (OSError, RuntimeError):
         return None
     if not target.is_file():
         return None
     exe_dir = Path(info.executable).parent
-    expected_dirs: list[Path] = [exe_dir]
-    if info.method == "pip":
-        if sys.platform == "win32":
-            expected_dirs.append(exe_dir / "Scripts")
-        if os.path.abspath(info.executable) == os.path.abspath(sys.executable):
-            with suppress(OSError, ValueError):
-                is_user = self_update._path_under(Path(self_update.__file__), site.getusersitepackages())
-                scheme = f"{'nt' if sys.platform == 'win32' else os.name}_user" if is_user else sysconfig.get_default_scheme()
-                if scripts_dir := sysconfig.get_path("scripts", scheme):
-                    expected_dirs.append(Path(scripts_dir))
+    venv_root = exe_dir.parent if info.method in {"uv", "pipx"} else None
+    is_user_pip = False
+    if info.method == "pip" and os.path.abspath(info.executable) == os.path.abspath(sys.executable):
+        with suppress(OSError, ValueError):
+            is_user_pip = self_update._path_under(Path(self_update.__file__), site.getusersitepackages())
+    if is_user_pip:
+        expected_dirs: list[Path] = []
+        with suppress(OSError, ValueError):
+            user_scheme = "nt_user" if sys.platform == "win32" else sysconfig.get_preferred_scheme("user")
+            if scripts_dir := sysconfig.get_path("scripts", user_scheme):
+                expected_dirs.append(Path(scripts_dir))
+    else:
+        expected_dirs = [exe_dir]
+        if info.method == "pip":
+            if sys.platform == "win32":
+                expected_dirs.append(exe_dir / "Scripts")
+            if os.path.abspath(info.executable) == os.path.abspath(sys.executable):
+                with suppress(OSError, ValueError):
+                    if scripts_dir := sysconfig.get_path("scripts", sysconfig.get_default_scheme()):
+                        expected_dirs.append(Path(scripts_dir))
     cand_names = (command_name, self_update.PACKAGE_NAME) if (info.method == "pipx" and command_name != self_update.PACKAGE_NAME) else (command_name,)
     for cand_dir in expected_dirs:
         for name in cand_names:
-            if expected := shutil.which(os.path.join(str(cand_dir), name)):
-                with suppress(OSError):
-                    expected_real = Path(expected).resolve(strict=True)
-                    if os.path.samefile(target.parent, cand_dir) and os.path.samefile(target, expected_real):
-                        return target
+            expected_real = _expected_launcher_in_dir(cand_dir, name, cand_names, venv_root=venv_root)
+            if expected_real is None:
+                continue
+            with suppress(OSError):
+                if os.path.samefile(target.parent, cand_dir) and os.path.samefile(target, expected_real):
+                    return target
     if not Path(resolved).is_symlink() and info.method == "uv":
-        meta = self_update._read_tool_meta("uv", exe_dir.parent) or {}
-        for ep in meta.get("entrypoints") or ():
-            install_path = ep.get("install-path") if isinstance(ep, Mapping) else None
-            ep_name = ep.get("name") if isinstance(ep, Mapping) else None
-            if isinstance(install_path, str) and (ep_name == command_name or Path(install_path).stem == command_name):
-                with suppress(OSError):
-                    if os.path.samefile(target, Path(install_path).resolve(strict=True)):
-                        return target
+        venv_exe = _expected_launcher_in_dir(exe_dir, command_name, (command_name,), venv_root=venv_root)
+        if venv_exe is not None:
+            meta = self_update._read_tool_meta("uv", exe_dir.parent) or {}
+            is_win = sys.platform == "win32" or os.name == "nt"
+            expected_win_name = f"{command_name.lower()}.exe"
+            for ep in meta.get("entrypoints") or ():
+                install_path = ep.get("install-path") if isinstance(ep, Mapping) else None
+                ep_name = ep.get("name") if isinstance(ep, Mapping) else None
+                if not isinstance(install_path, str) or not Path(install_path).is_absolute() or Path(install_path).is_symlink():
+                    continue
+                if is_win and Path(install_path).name.lower() != expected_win_name:
+                    continue
+                name_ok = (
+                    (ep_name.lower() in {command_name.lower(), expected_win_name} if is_win else ep_name == command_name)
+                    if isinstance(ep_name, str) and ep_name
+                    else (Path(install_path).name.lower() == expected_win_name if is_win else Path(install_path).name == command_name)
+                )
+                if name_ok:
+                    with suppress(OSError, RuntimeError):
+                        if os.path.samefile(target, Path(install_path).resolve(strict=True)) and _files_identical(target, venv_exe):
+                            return target
     return None
 
 

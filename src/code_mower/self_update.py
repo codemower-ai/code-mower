@@ -766,8 +766,29 @@ def _installed_cli_argv(info: InstallInfo, *extra_args: str) -> list[str] | None
     if info.method == "pip":
         return [info.executable, "-P", "-m", "code_mower.cli", *extra_args]
     exe_dir, ext, suffix = Path(info.executable).parent, (".exe" if os.name == "nt" else ""), (_detect_pipx_suffix(info) or "")
-    binary = next((cand for name in ((f"code-mower{suffix}{ext}", f"code-mower{ext}") if suffix else (f"code-mower{ext}",)) if (cand := exe_dir / name).is_file()), None)
-    return [str(binary), *extra_args] if binary is not None else None
+    names = (f"code-mower{suffix}{ext}", f"code-mower{ext}") if suffix else (f"code-mower{ext}",)
+    allowed = {n.lower() for n in names} if os.name == "nt" else set(names)
+    try:
+        real_dir = exe_dir.resolve(strict=True)
+        if not real_dir.is_dir():
+            return None
+        if info.method in {"uv", "pipx"} and not real_dir.is_relative_to(exe_dir.parent.resolve(strict=True)):
+            return None
+    except (OSError, RuntimeError):
+        return None
+    for name in names:
+        cand = exe_dir / name
+        if not os.path.lexists(cand):
+            continue
+        try:
+            real_cand = cand.resolve(strict=True)
+            cand_name = real_cand.name.lower() if os.name == "nt" else real_cand.name
+            if not real_cand.is_file() or cand_name not in allowed or not os.path.samefile(real_cand.parent, real_dir):
+                return None
+        except (OSError, RuntimeError):
+            return None
+        return [str(real_cand), *extra_args]
+    return None
 
 
 def _verify_installed_version(

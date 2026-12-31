@@ -571,7 +571,7 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
                 d.mkdir(parents=True)
 
             def _mk_exe(directory: Path, name: str = "code-mower") -> Path:
-                exe = directory / (f"{name}.cmd" if os.name == "nt" else name)
+                exe = directory / (f"{name}.exe" if os.name == "nt" else name)
                 exe.write_text("@echo code-mower 3.2.0\r\n" if os.name == "nt" else "#!/bin/sh\necho code-mower 3.2.0\n", encoding="utf-8")
                 if os.name != "nt":
                     os.chmod(exe, 0o755)
@@ -817,11 +817,15 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
             (win_py_dir / "Scripts").mkdir(parents=True)
             win_cli = win_py_dir / "Scripts" / "code-mower.exe"
             win_cli.write_text("stub\n", encoding="utf-8")
+            win_com = win_py_dir / "Scripts" / "code-mower.com"
+            win_com.write_text("rogue\n", encoding="utf-8")
             if os.name != "nt":
                 os.chmod(win_cli, 0o755)
+                os.chmod(win_com, 0o755)
             win_info = self_update.InstallInfo(method="pip", executable=str(win_py_dir / "python.exe"), reason="pip")
-            with mock.patch.object(upgrade_fleet.sys, "platform", "win32"), mock.patch.dict(os.environ, {"PATHEXT": ".exe"}):
+            with mock.patch.object(upgrade_fleet.sys, "platform", "win32"), mock.patch.dict(os.environ, {"PATHEXT": ".com;.exe"}):
                 self.assertEqual(upgrade_fleet._installed_cli_target(str(win_cli), win_info, command_name="code-mower"), win_cli.resolve())
+                self.assertIsNone(upgrade_fleet._installed_cli_target(str(win_com), win_info, command_name="code-mower"))
             ub_dir = home / "custom-userbase"
             ub_scripts = ub_dir / "bin"
             ub_scripts.mkdir(parents=True)
@@ -837,6 +841,65 @@ class UpgradeFleetHelpersTests(unittest.TestCase):
                     which=lambda _n: str(ub_cli),
                 )
             self.assertEqual(ub_env_seen[0].get("PYTHONUSERBASE"), str(ub_dir))
+
+            # 9. Issue #1665: pip --user installs reject unrelated system launchers in exe_dir (and fail closed if scripts_dir is unavailable).
+            sys_bin = home / "sys-python" / "bin"
+            sys_bin.mkdir(parents=True)
+            sys_cli = _mk_exe(sys_bin)
+            sys_pip_info = self_update.InstallInfo(method="pip", executable=str(sys_bin / "python"), reason="pip")
+            no_exec = lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not execute untrusted binary"))  # noqa: E731
+            with mock.patch.object(upgrade_fleet.sys, "executable", str(sys_bin / "python")), mock.patch.object(upgrade_fleet.site, "getusersitepackages", return_value=str(Path(self_update.__file__).resolve().parent)), mock.patch.object(upgrade_fleet.sysconfig, "get_path", return_value=str(ub_scripts)):
+                self.assertEqual(upgrade_fleet._installed_cli_target(str(ub_cli), sys_pip_info, command_name="code-mower"), ub_cli.resolve())
+                self.assertIsNone(upgrade_fleet._installed_cli_target(str(sys_cli), sys_pip_info, command_name="code-mower"))
+                with self.assertRaisesRegex(self_update.SelfUpdateError, "PATH shadowing detected"):
+                    upgrade_fleet._verify_path_cli_version(expected_version="3.2.0", run=no_exec, install_info=sys_pip_info, env={"PATH": str(sys_bin)}, which=lambda _n: str(sys_cli))
+            with mock.patch.object(upgrade_fleet.sys, "executable", str(sys_bin / "python")), mock.patch.object(upgrade_fleet.site, "getusersitepackages", return_value=str(Path(self_update.__file__).resolve().parent)), mock.patch.object(upgrade_fleet.sysconfig, "get_path", return_value=None):
+                self.assertIsNone(upgrade_fleet._installed_cli_target(str(sys_cli), sys_pip_info, command_name="code-mower"))
+
+            # 10. Issue #1665: stale uv receipt never authorizes a foreign executable; only verified venv symlink or identical copy is accepted.
+            uv_root = home / "uv" / "tools" / "code-mower"
+            uv_venv_bin = uv_root / "bin"
+            uv_public_bin = home / "uv-bin"
+            uv_venv_bin.mkdir(parents=True)
+            uv_public_bin.mkdir(parents=True)
+            uv_venv_exe = _mk_exe(uv_venv_bin)
+            uv_receipt_exe = uv_public_bin / uv_venv_exe.name
+            uv_receipt_exe.write_text("@echo code-mower 3.1.0\r\n" if os.name == "nt" else "#!/bin/sh\necho code-mower 3.1.0\n", encoding="utf-8")
+            if os.name != "nt":
+                os.chmod(uv_receipt_exe, 0o755)
+            (uv_root / "uv-receipt.toml").write_text(
+                f'[tool]\nrequirements = [{{ name = "code-mower" }}]\nentrypoints = [{{ name = "code-mower", install-path = "{uv_receipt_exe.as_posix()}" }}]\n',
+                encoding="utf-8",
+            )
+            uv_info = self_update.InstallInfo(method="uv", executable=str(uv_venv_bin / "python"), reason="uv")
+            self.assertIsNone(upgrade_fleet._installed_cli_target(str(uv_receipt_exe), uv_info, command_name="code-mower"))
+            with self.assertRaisesRegex(self_update.SelfUpdateError, "PATH shadowing detected"):
+                upgrade_fleet._verify_path_cli_version(expected_version="3.2.0", run=no_exec, install_info=uv_info, env={"PATH": str(uv_public_bin)}, which=lambda _n: str(uv_receipt_exe))
+            # Byte-for-byte identical copy of the active uv venv entrypoint (Windows uv tool copy layout) is accepted.
+            uv_receipt_exe.write_bytes(uv_venv_exe.read_bytes())
+            self.assertEqual(upgrade_fleet._installed_cli_target(str(uv_receipt_exe), uv_info, command_name="code-mower"), uv_receipt_exe.resolve())
+            # Stale receipt with missing venv entrypoint fails closed even for a regular file at install-path.
+            uv_venv_exe.unlink()
+            self.assertIsNone(upgrade_fleet._installed_cli_target(str(uv_receipt_exe), uv_info, command_name="code-mower"))
+
+            # 11. Issue #1665: escaping symlink inside installer exe_dir fails closed in _probe_live_cli before executing `--version`.
+            if os.name != "nt":
+                uv_venv_exe.symlink_to(other_repo_exe)
+                self.assertIsNone(upgrade_fleet._installed_cli_target(str(uv_receipt_exe), uv_info, command_name="code-mower"))
+                with mock.patch.object(self_update, "detect_installation", return_value=uv_info), mock.patch.object(self_update, "_cli_venv_root", return_value=None):
+                    esc_rep = upgrade_fleet.run_fleet_upgrade(
+                        apply=False, version="3.2.0", fleet_config=cfg, skip_cloud_gate=True, skip_worker=True, skip_doctor=True,
+                        fetch_version=lambda: "3.2.0",
+                        which=lambda _n: str(uv_venv_exe),
+                        run=no_exec,
+                        env=bound_env, home=home,
+                    )
+                esc_step = next(s for s in esc_rep["steps"] if s["step"] == "local_cli")
+                self.assertEqual((esc_rep["ok"], esc_step["status"], "unable to verify installed CLI version" in esc_step["error"]), (False, "error", True))
+                # Cyclic symlink fails closed cleanly in both _installed_cli_target and _probe_live_cli (no uncaught RuntimeError on Python 3.12).
+                uv_venv_exe.unlink()
+                uv_venv_exe.symlink_to(uv_venv_exe)
+                self.assertIsNone(upgrade_fleet._installed_cli_target(str(uv_venv_exe), uv_info, command_name="code-mower"))
 
     def test_fleet_thin_upgrade_and_doctor_fleet_run_parity(self) -> None:
         for sym in ("DEFAULT_TIMEOUT", "MAX_TIMEOUT", "MAX_WORKFLOW_FILES", "UPSTREAM_REPO", "_SHA40_RE", "_safe_ref", "_verify_regular_git_path", "main_fleet"):
