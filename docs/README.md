@@ -19,6 +19,7 @@ historical release evidence and are not current operating guidance.
 | Subject | Guide |
 | --- | --- |
 | Acp Transport | [Code Mower ACP v1 Stdio Transport](acp-transport.md) |
+| Agent Coordination | [ADR: Vendor-Independent Agent Coordination Protocol](adr-agent-coordination.md) |
 | Architecture | [Architecture](architecture.md) |
 | Board Operations | [Board Service Lifecycle](board-service-lifecycle.md) |
 | Byo Orchestrator | [Bring Your Own Orchestrator, Builders, And Reviewers](byo-orchestrator-architecture.md) |

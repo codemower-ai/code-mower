@@ -155,19 +155,23 @@ on Vercel and Supabase; see [v4.1.1 release notes](v411-release-notes.md)):
   `code-mower doctor --fleet`).
 
 Next milestone priorities tracked on `main` (see
-[Near-Term Roadmap](#near-term-roadmap) and
-[BYO-Orchestrator Architecture & Roadmap](byo-orchestrator-architecture.md)):
+[Near-Term Roadmap](#near-term-roadmap),
+[BYO-Orchestrator Architecture & Roadmap](byo-orchestrator-architecture.md), and
+[ADR: Vendor-Independent Agent Coordination Protocol](adr-agent-coordination.md)):
 **`v4.1.2` / `v4.2.0`** aligns local `preflight.py` `MAX_PROMPT_DIFF_BYTES`
 with `claude_audit_pr.py` pure-deletion diff summarization (`v4.1.2`) and
 ships the cross-harness Observe MCP server (`code-mower mcp serve`, `v4.2.0`,
 locked in [ADR: Code Mower MCP Server](adr-mcp-server.md)) alongside hosted
-zero-infra audits & managed trial (`v4.2`), followed by opt-in Advise +
+zero-infra audits & managed trial (`v4.2`), followed by read-only
+GitHub-native peer-request discovery (`code_mower.agentRequest.v1`, `v4.2.x`),
+opt-in Advise +
 optional create-only remote branch reservations (`<vendor>/<task-id>`, `>24h`
 with zero changed files and no PR staleness warning, and owner-approved
 `doctor --fleet` cleanup) +
 Tier 1 scoped builder credentials (opt-in for `solo`, default-recommended in
 `doctor` for `team` and `regulated` with owner-directed decision rules
-unchanged) (`v4.3.0`) and hosted Streamable HTTP `/api/mcp` (`v4.4.0` /
+unchanged) (`v4.3.0` / `v4.3.x`), and hosted Streamable HTTP `/api/mcp` plus
+optional hosted coordination delivery adapters (`v4.4.0` /
 `codemower.com v2.3.0`). Legacy local choreography (`work_orders.py`,
 `board*.py`, `supervisor*.py`, `operator_store.py`) is frozen now and retires
 only after `v4.2.0` Observe MCP passes its compressed dogfooding pilot (Board
@@ -517,6 +521,16 @@ worker host, local CLI, and `9/9` zero-workflow fleet repos (`0` failed in
    `code-mower council` and ship ephemeral metered audit runners so external
    users installing the GitHub App get real cross-vendor audits in 60 seconds
    with zero self-hosted worker setup.
+4. **Vendor-independent agent coordination (`v4.2.x`–`v4.4.x`, proposed in
+   [ADR: Vendor-Independent Agent Coordination Protocol](adr-agent-coordination.md)):**
+   GitHub-native `code_mower.agentRequest.v1` comment markers and declarative
+   `fleet.json` agent routing separating advisory peer asks (`evaluate`,
+   `investigate`, `plan`, `verify`) from `builder:<vendor>` implementation,
+   sequenced strictly after locked `v4.2.0` Observe MCP (`v4.2.x` read-only
+   discovery -> `v4.3.x` ack/response helpers, branch-reservation linkage, and
+   transient-vs-stalled heuristics -> `v4.4.x` optional hosted delivery
+   adapters) with zero revival of frozen `work_orders.py` / `board*.py` /
+   `supervisor*.py` / `operator_store.py`.
 
 The completed `v4.1.1` release (`281ae0a0`,
 [PR #1683](https://github.com/codemower-ai/code-mower/pull/1683)) rollout

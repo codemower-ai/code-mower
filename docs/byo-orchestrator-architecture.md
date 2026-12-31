@@ -3,6 +3,7 @@
 - **Status:** Accepted Strategic Direction (2026-12-31; aligns `v4.1.2`–`v4.4.0`
   and Hosted `v2.3.0`)
 - **Related:** [ADR: Code Mower MCP Server](adr-mcp-server.md),
+  [ADR: Vendor-Independent Agent Coordination Protocol](adr-agent-coordination.md),
   [Current State And Roadmap](current-state-and-roadmap.md),
   [Architecture](architecture.md),
   [Security Threat Model (`code-mower`)](SECURITY.md)
@@ -70,7 +71,9 @@ redundant legacy local choreography.
 4. **Portable `Needs You` consumption:** Exposing exact-HEAD blockers and
    passive `next_action` owner links via `mower_needs_you` in any harness.
 5. **Minimal external orchestrator / Council It handoff:** Carrying accepted
-   design context into implementation without building a new task tracker.
+   design context into implementation without building a new task tracker
+   (complemented for asynchronous peer asks by
+   [ADR: Vendor-Independent Agent Coordination Protocol](adr-agent-coordination.md)).
 
 ### Frozen Legacy Modules (Scheduled Retirement)
 
@@ -163,14 +166,21 @@ in [ADR: Code Mower MCP Server](adr-mcp-server.md) without reopening v1 schemas:
   registry, `mower_context`, `mower_needs_you`, `mower_fleet_prs`,
   `mower_pr_status`, `mower_check_overlap`, `mower_work_in_progress`, passive
   `mower_fleet_health`, and `mower_insights`.
+- **`v4.2.x` (Post-`v4.2.0` Read-Only Agent Coordination):** Add optional
+  declarative `agents` routing in `~/.config/code-mower/fleet.json` and
+  strictly read-only `code_mower.agentRequest.v1` GitHub comment discovery
+  (`mower_agent_inbox`, `mower_request_status`) without reopening `v4.2.0`
+  `schema_version: "1.0"` (see
+  [ADR: Vendor-Independent Agent Coordination Protocol](adr-agent-coordination.md)).
 - **`v4.3.0` (Opt-In Advise & Claim Helper):** Add `--enable-advisory` async
   `mower_preflight`, optional `mower_council` fallback, and `mower_job_status` /
   `mower_job_cancel`; ship an optional create-only remote branch reservation CLI
-  helper (outside Observe); publish Tier 1 scoped-credential guidance and
-  `doctor` assurance reporting.
+  helper (outside Observe) plus optional `agentRequest.v1` ack/response CLI
+  helpers and transient-vs-stalled escalation heuristics (`v4.3.x`); publish
+  Tier 1 scoped-credential guidance and `doctor` assurance reporting.
 - **`v4.4.0` / Hosted `v2.3.0` (Post-Phase C2):** Hosted Streamable HTTP
-  `/api/mcp`, Tier 1/2 enforcement options, and optional read-only Council It
-  inbox aggregation.
+  `/api/mcp`, Tier 1/2 enforcement options, optional read-only Council It
+  inbox aggregation, and optional hosted coordination delivery adapters.
 
 ### Minimal External Orchestrator / Council It Handoff Contract
 
