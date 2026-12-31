@@ -25,12 +25,7 @@ _PEM_END_RE = re.compile(r"-{5}END (?:[A-Z0-9 ]+ )?PRIVATE KEY-{5}")
 _PEM_BODY_RE = re.compile(r"^(?:[A-Za-z0-9+/]{64,}={0,2}|[A-Za-z0-9+/]{4,}={1,2}|(?:Proc-Type|DEK-Info):[^\r\n]*|)$")
 _PEM_TAIL_RE = re.compile(r"^[A-Za-z0-9+/]{4,63}$")
 _ESCAPED_EOL_RE = re.compile(r"(?:\\r|\\n)+")
-_EDGE_ESCAPED_EOL_RE = re.compile(r"^(?:\\r|\\n)+|(?:\\r|\\n)+$")
-_PEM_INLINE_B64_RE = re.compile(
-    r"[A-Za-z0-9+/]{64,}={0,2}|(?:Proc-Type|DEK-Info):[^\r\n\"']*|"
-    r"(?<![A-Za-z0-9_+/=-])[A-Za-z0-9+/]{2,}==(?![A-Za-z0-9_+/=])"
-)
-_PEM_SEG_TAIL_RE = re.compile(r"(?<![A-Za-z0-9_+/=-])([A-Za-z0-9+/]{4,}=?)([\s\"'`+,]*)$")
+_PEM_END_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_+/=-])([A-Za-z0-9+/]{4,}={0,2})(?![A-Za-z0-9_+/=])")
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
 
 _IGNORED_LOCKFILES = frozenset({
@@ -157,15 +152,6 @@ def _redact_pem_inline(segment: str) -> tuple[str, int, bool]:
     return "".join(parts), count, False
 
 
-def _unwrap_pem_body(inner: str) -> str:
-    s = inner
-    if s[:1] in {"'", '"', "`"}:
-        trimmed = s.rstrip("+, \t")
-        if len(trimmed) >= 2 and trimmed[-1] == trimmed[0]:
-            s = trimmed[1:-1]
-    return _EDGE_ESCAPED_EOL_RE.sub("", s).strip()
-
-
 def _redact_before_pem_end(before_seg: str, *, had_chunk: bool) -> tuple[str, int, bool, bool]:
     """Redact PEM key material before an END marker in O(n) while preserving code."""
     cleaned, inline_count, opened = _redact_pem_inline(before_seg)
@@ -173,39 +159,46 @@ def _redact_before_pem_end(before_seg: str, *, had_chunk: bool) -> tuple[str, in
         residual = cleaned.replace("[REDACTED_PRIVATE_KEY]", "").strip()
         return (cleaned, inline_count, True, False) if residual else ("", inline_count, False, True)
     kept: list[str] = []
+    quotes = {"'", '"', "`"}
     for seg in _ESCAPED_EOL_RE.split(cleaned):
-        if not seg.strip():
+        stripped = seg.strip()
+        if not stripped:
             continue
-        unwrapped = _unwrap_pem_body(seg.strip())
-        if _PEM_BODY_RE.match(unwrapped) or (had_chunk and len(unwrapped) % 4 == 0 and _PEM_TAIL_RE.match(unwrapped)):
-            if len(unwrapped) >= 64:
+        if _PEM_BODY_RE.match(stripped) or (had_chunk and len(stripped) % 4 == 0 and _PEM_TAIL_RE.match(stripped)):
+            if len(stripped) >= 64:
                 had_chunk = True
             continue
-        saw_long = False
 
-        def _repl_b64(match: re.Match[str]) -> str:
-            nonlocal saw_long
-            tok = match.group(0)
-            if tok.endswith("==") and len(tok) % 4 != 0:
+        def _repl_token(match: re.Match[str], *, _seg: str = seg, _stripped: str = stripped) -> str:
+            nonlocal had_chunk
+            tok = match.group(1)
+            n = len(tok)
+            if n >= 64:
+                had_chunk = True
+                return "[REDACTED_PRIVATE_KEY]"
+            if n % 4 != 0:
                 return tok
-            if len(tok) >= 64:
-                saw_long = True
-            return "[REDACTED_PRIVATE_KEY]"
-
-        seg_redacted = _PEM_INLINE_B64_RE.sub(_repl_b64, seg)
-        had_chunk = had_chunk or saw_long
-        m = _PEM_SEG_TAIL_RE.search(seg_redacted)
-        if m:
-            tok, sep = m.group(1), m.group(2)
-            prev_ch = seg_redacted[m.start() - 1] if m.start() > 0 else ""
-            is_pad1 = tok.endswith("=") and len(tok) % 4 == 0 and (not sep.startswith(('"', "'", "`")) or prev_ch in {'"', "'", "`"})
-            is_tail = not tok.endswith("=") and len(tok) % 4 == 0 and (
-                had_chunk
-                or (len(tok) >= 12 and any(c.isdigit() or c in "+/" for c in tok))
-                or (len(tok) >= 8 and prev_ch in {"", '"', "'", "`"} and not sep)
+            prev_ch = _seg[match.start() - 1] if match.start() > 0 else ""
+            next_ch = _seg[match.end()] if match.end() < len(_seg) else ""
+            if tok.endswith("=="):
+                return "[REDACTED_PRIVATE_KEY]"
+            if tok.endswith("="):
+                if next_ch not in quotes or prev_ch in quotes:
+                    return "[REDACTED_PRIVATE_KEY]"
+                return tok
+            in_quotes_or_bare = (prev_ch == "" or prev_ch in quotes) and (next_ch == "" or next_ch in quotes)
+            if not (in_quotes_or_bare or tok == _stripped):
+                return tok
+            if had_chunk:
+                return "[REDACTED_PRIVATE_KEY]"
+            has_b64_mix = any(c.isdigit() or c in "+/" for c in tok) or (
+                any(c.isupper() for c in tok) and any(c.islower() for c in tok)
             )
-            if is_pad1 or is_tail:
-                seg_redacted = f"{seg_redacted[: m.start()]}[REDACTED_PRIVATE_KEY]"
+            if n >= 8 and has_b64_mix:
+                return "[REDACTED_PRIVATE_KEY]"
+            return tok
+
+        seg_redacted = _PEM_END_TOKEN_RE.sub(_repl_token, seg)
         if seg_redacted.replace("[REDACTED_PRIVATE_KEY]", "").strip():
             kept.append(seg_redacted)
     if not kept:
@@ -241,12 +234,11 @@ def redact_secrets(text: str) -> tuple[str, int]:
                 elif rest_stripped := rest.strip():
                     out_lines.append(f"{prefix}{rest_stripped}{eol}")
                 continue
-            unwrapped = _unwrap_pem_body(inner)
-            if _PEM_BODY_RE.match(unwrapped):
-                if len(unwrapped) >= 64:
+            if _PEM_BODY_RE.match(inner):
+                if len(inner) >= 64:
                     saw_pem_chunk = True
                 continue
-            if saw_pem_chunk and len(unwrapped) % 4 == 0 and _PEM_TAIL_RE.match(unwrapped):
+            if saw_pem_chunk and len(inner) % 4 == 0 and _PEM_TAIL_RE.match(inner):
                 continue
             in_pem = saw_pem_chunk = False
         redacted_body, count, opened = _redact_pem_inline(body)

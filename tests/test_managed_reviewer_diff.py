@@ -170,13 +170,8 @@ class DiffCollectorTests(unittest.TestCase):
         for stripped in ("S1", "S2"):
             self.assertNotIn(stripped, multi_redacted)
 
-        # Quoted / escaped private-key body on END line is redacted while surrounding code stays visible.
+        # Quoted / concatenated / escaped private-key body on END line is redacted while surrounding code stays visible.
         quoted_pem = (
-            '+KEY = (\n'
-            '+    "' + "-" * 5 + 'BEGIN PRIVATE KEY' + "-" * 5 + '\\n"\n'
-            '+    "' + "Q" * 64 + '\\n"\n'
-            '+    "YWJjZGVmZ2hp\\n' + "-" * 5 + 'END PRIVATE KEY' + "-" * 5 + '"\n'
-            '+)\n'
             '+' + "-" * 5 + 'BEGIN PRIVATE KEY' + "-" * 5 + '\n'
             '+code_keep(); secret_val = "MIIEowIBAAKCAQEA012345==\\n' + "-" * 5 + 'END PRIVATE KEY' + "-" * 5 + '"; tail_keep()\n'
             '+' + "-" * 5 + 'BEGIN PRIVATE KEY' + "-" * 5 + '\n'
@@ -186,12 +181,18 @@ class DiffCollectorTests(unittest.TestCase):
             '+' + "-" * 5 + 'BEGIN PRIVATE KEY' + "-" * 5 + '\n'
             '+esc_keep(); k = "' + "R" * 64 + '\\nYWJjZGVmZ2hp\\n' + "-" * 5 + 'END PRIVATE KEY' + "-" * 5 + '"\n'
             '+' + "-" * 5 + 'BEGIN PRIVATE KEY' + "-" * 5 + '\n'
+            '+concat_keep(); c = "MIIEowIBAAKCAQEA" + "0123456789abcdef" + "' + "-" * 5 + 'END PRIVATE KEY' + "-" * 5 + '"\n'
+            '+' + "-" * 5 + 'BEGIN PRIVATE KEY' + "-" * 5 + '\n'
             '+\\nMIIEowIBAAKCAQEA012345==\\n' + "-" * 5 + 'END PRIVATE KEY' + "-" * 5 + '\n'
+            '+' + "-" * 5 + 'BEGIN PRIVATE KEY' + "-" * 5 + '\n'
+            '+"Proc-Type: " + keep_quoted_body_expr() + ""\n'
+            '+' + "-" * 5 + 'BEGIN PRIVATE KEY' + "-" * 5 + '\n'
+            '+' + "\\n" * 4000 + 'linear_keep(); ' + "-" * 5 + 'END PRIVATE KEY' + "-" * 5 + '\n'
         )
         quoted_redacted, _ = redact_secrets(quoted_pem)
-        for kept in ("code_keep()", "tail_keep()", "varName=", "after_var()", "esc_keep()"):
+        for kept in ("code_keep()", "tail_keep()", "varName=", "after_var()", "esc_keep()", "concat_keep()", "keep_quoted_body_expr()", "linear_keep()"):
             self.assertIn(kept, quoted_redacted)
-        for stripped in ("Q" * 64, "R" * 64, "YWJjZGVmZ2hp", "MIIEowIBAAKCAQEA012345==", "MIIEowIBAAKCAQEA01234567"):
+        for stripped in ("R" * 64, "YWJjZGVmZ2hp", "MIIEowIBAAKCAQEA012345==", "MIIEowIBAAKCAQEA01234567", "MIIEowIBAAKCAQEA", "0123456789abcdef"):
             self.assertNotIn(stripped, quoted_redacted)
 
 

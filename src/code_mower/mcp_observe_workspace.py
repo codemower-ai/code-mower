@@ -314,6 +314,8 @@ def _find_git_root_pure(start: Path, *, boundary: Sequence[Path] | None = None) 
             if stat.S_ISLNK(st.st_mode):
                 return None, "symlink_rejected"
             if stat.S_ISDIR(st.st_mode):
+                if meta_err := _validate_gitdir_metadata(cur, git_entry, boundary=boundary):
+                    return None, meta_err
                 return cur, None
             if stat.S_ISREG(st.st_mode):
                 raw, err = _read_regular_file_bytes(git_entry, MAX_GITFILE_BYTES)

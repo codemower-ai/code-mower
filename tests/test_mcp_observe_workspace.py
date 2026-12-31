@@ -167,6 +167,12 @@ class McpObserveWorkspaceTests(unittest.TestCase):
             (hijack / ".git").write_text(f"gitdir: {main_repo / '.git' / 'worktrees' / 'wt-branch'}\n", encoding="utf-8")
             self.assertEqual(ws.resolve_workspace(workspace_root=hijack, allowed_roots=[root], env={})["error"], "git_metadata_invalid")
 
+            # Directory-form .git containing an escaping commondir fails closed.
+            dir_escape = root / "dir-escape"
+            (dir_escape / ".git").mkdir(parents=True)
+            (dir_escape / ".git" / "commondir").write_text(f"{other_repo / '.git'}\n", encoding="utf-8")
+            self.assertEqual(ws.resolve_workspace(workspace_root=dir_escape, allowed_roots=[dir_escape], env={})["error"], "git_metadata_outside_allowed_roots")
+
     def test_untrusted_framing_and_zero_llm_subprocesses(self) -> None:
         local_sample, secret = "/var/folders/xx/T/secret.py", "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2"
         framed = ws.frame_untrusted_data(f"PR \x1b[31mtitle\x1b[0m {local_sample} {secret}", source="github_pr_title", max_chars=200)
