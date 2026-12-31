@@ -73,6 +73,9 @@ documents:
   status: supporting
 - path: docs/builders-grok-cursor.md
   status: supporting
+- path: docs/byo-orchestrator-architecture.md
+  status: canonical
+  subject: byo-orchestrator
 - path: docs/calibration-notes.md
   status: supporting
 - path: docs/calibration-pilot.md

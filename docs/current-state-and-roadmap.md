@@ -7,10 +7,13 @@ near-term product direction. Release-specific history belongs in the
 ## Product Position
 
 Code Mower is a supervised operating layer for teams using multiple AI coding
-agents. It coordinates roles and evidence around the tools rather than hiding
-provider differences:
+agents under the **"Bring Your Own Orchestrator, Builders and Reviewers"**
+principle: the user owns the engineering work, orchestrators, builders,
+reviewers, and execution environments are interchangeable, while policy,
+provenance, independent verification, and delivery history persist across them
+(see [BYO-Orchestrator Architecture & Roadmap](byo-orchestrator-architecture.md)):
 
-- the hosting agent is the default orchestrator;
+- any MCP-capable host can orchestrate, and handoffs never swap authority or active builders;
 - one builder owns each branch;
 - independent reviewers evaluate the current pull-request head;
 - repository policy decides which reviews can affect merge readiness; and
@@ -152,13 +155,16 @@ on Vercel and Supabase; see [v4.1.1 release notes](v411-release-notes.md)):
   `code-mower doctor --fleet`).
 
 Next milestone priorities tracked on `main` (see
-[Near-Term Roadmap](#near-term-roadmap)): **`v4.1.2` / `v4.2`** focuses on
-aligning local `preflight.py` `MAX_PROMPT_DIFF_BYTES` with `claude_audit_pr.py`
-pure-deletion diff summarization (`v4.1.2`), the cross-harness Observe MCP
-server (`code-mower mcp`, `v4.2.0`; followed by opt-in Advise in `v4.3.0`,
-locked in [ADR: Code Mower MCP Server](adr-mcp-server.md)) paired with a
-post-Phase-C2 hosted Streamable HTTP MCP endpoint on `codemower.com`
-(`v2.3.0`), and hosted zero-infra audits & managed trial (`v4.2`).
+[Near-Term Roadmap](#near-term-roadmap) and
+[BYO-Orchestrator Architecture & Roadmap](byo-orchestrator-architecture.md)):
+**`v4.1.2` / `v4.2.0`** aligns local `preflight.py` `MAX_PROMPT_DIFF_BYTES`
+with `claude_audit_pr.py` pure-deletion diff summarization (`v4.1.2`) and
+ships the cross-harness Observe MCP server (`code-mower mcp serve`, `v4.2.0`,
+locked in [ADR: Code Mower MCP Server](adr-mcp-server.md)) alongside hosted
+zero-infra audits & managed trial (`v4.2`), followed by opt-in Advise +
+optional create-only remote branch reservations + Tier 1 scoped builder
+credentials (`v4.3.0`) and hosted Streamable HTTP `/api/mcp` (`v4.4.0` /
+`codemower.com v2.3.0`).
 
 Historical v1.4.x artifacts and qualification records remain unchanged.
 
@@ -467,21 +473,25 @@ worker host, local CLI, and `9/9` zero-workflow fleet repos (`0` failed in
 `code-mower doctor --fleet`), near-term priorities focus on three concrete
 `v4.1.2` / `v4.2` deliverables:
 
-1. **Cross-Harness MCP Server (`code-mower mcp`, locked in [ADR: Code Mower MCP Server](adr-mcp-server.md)):**
+1. **Cross-Harness MCP Server (`code-mower mcp`, locked in
+   [ADR: Code Mower MCP Server](adr-mcp-server.md) and
+   [BYO-Orchestrator Architecture & Roadmap](byo-orchestrator-architecture.md)):**
    Thin stdio MCP server usable from any MCP-capable coding harness (T3 Code,
    Claude Code, Codex, Antigravity, Cursor/Grok Build, Devin) for
    cross-environment continuity without per-IDE plugins. **`v4.2.0` (Observe)**
    ships strictly read-only, zero-LLM-spend tools (`mower_context`,
    `mower_needs_you`, `mower_fleet_prs`, `mower_pr_status`,
    `mower_check_overlap`, `mower_work_in_progress`, `mower_fleet_health`,
-   `mower_insights`); **`v4.3.0` (Advise)** adds opt-in `--enable-advisory`
-   async `mower_preflight` / `mower_council` / job controls. Enforces Code
+   `mower_insights`) plus the multi-clone `fleet.json` registry; **`v4.3.0`
+   (Advise)** adds opt-in `--enable-advisory` async `mower_preflight` /
+   `mower_council` / job controls, optional create-only remote branch
+   reservation, and Tier 1 scoped-builder-credential guidance. Enforces Code
    Mower's author-exclusion and governance invariants: zero autonomous
    `decide`/`waive`/`approve`/`merge` mutation tools; surfaces structured
    `next_action` links to `codemower.com/app/prs/<repoId>/<prNumber>` for human
-   1-click Owner Decide. Pairs with the planned **`codemower.com v2.3.0`**
-   (Phase C2+) hosted Streamable HTTP MCP endpoint (`https://codemower.com/api/mcp`)
-   for cloud harnesses.
+   1-click Owner Decide. Pairs with **`v4.4.0` / `codemower.com v2.3.0`**
+   (post-Phase C2) hosted Streamable HTTP MCP (`https://codemower.com/api/mcp`)
+   and Tier 1/2 enforcement options.
 2. **Preflight pure-deletion diff summarization (`v4.1.2`):** Align local
    `preflight.py` `MAX_PROMPT_DIFF_BYTES` with `claude_audit_pr.py`
    pure-deletion diff summarization so large dead-code deletion slices get
