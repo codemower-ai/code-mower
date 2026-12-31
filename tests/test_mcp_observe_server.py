@@ -160,7 +160,12 @@ class McpObserveServerEndToEndTests(unittest.TestCase):
                 if endpoint.endswith("/statuses?per_page=100"):
                     return [{"context": "code-mower/gate", "state": "pending", "creator": {"login": "code-mower-gate[bot]"}}, {"context": "code-mower/audit/codex", "state": "success", "creator": {"login": "github-actions[bot]"}}]
                 if endpoint.endswith("/check-runs?per_page=100"):
-                    return {"check_runs": [{"name": "code-mower/audit/claude", "conclusion": "success", "app": {"slug": "code-mower-gate"}}, {"name": "code-mower/audit/evil", "conclusion": "success", "app": {"slug": "other-app"}}]}
+                    return {"check_runs": [
+                        {"id": 1, "name": "code-mower/audit/claude", "status": "completed", "conclusion": "success", "head_sha": SHA_CUR, "app": {"slug": "code-mower-gate"}, "output": {"title": "PR #1 claude audit - pass"}},
+                        {"id": 2, "name": "code-mower/audit/codex", "status": "completed", "conclusion": "success", "head_sha": SHA_CUR, "app": {"slug": "code-mower-gate"}, "output": {"title": "PR #999 codex audit - pass"}},
+                        {"id": 3, "name": "code-mower/audit/gemini", "status": "completed", "conclusion": "success", "head_sha": SHA_CUR, "app": {"slug": "code-mower-gate"}, "output": {"title": "unbound audit"}},
+                        {"id": 4, "name": "code-mower/audit/evil", "status": "completed", "conclusion": "success", "head_sha": SHA_CUR, "app": {"slug": "other-app"}, "output": {"title": "PR #1 evil audit - pass"}},
+                    ]}
                 return []
             with patch.object(mcp_observe_tools, "_gh_get_json", side_effect=_gh_mock), patch.object(mcp_observe_tools.audit_findings, "fetch_audit_findings", return_value={"lanes": [], "findings": []}) as af_mock:
                 hyd = mcp_observe_tools._hydrate_pr_from_gh("acme/demo", {"head": {"sha": SHA_CUR, "ref": "f"}, "base": {"repo": {"id": 9}}, "title": "t", "labels": []}, 1, cache_root=root)

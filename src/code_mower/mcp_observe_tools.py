@@ -20,7 +20,7 @@ OBSERVE_SCHEMA_VERSION, OBSERVE_CAPABILITY_CLASS = "1.0", "observe"
 RANKING_DISABLED_REASON = "never_rank_on_raw_blocking_rate_alone"
 LIVE_EVALUATION_KINDS = frozenset({"live_shadow", "live_enforced"})
 DEFAULT_TIMEOUT_SECONDS, MAX_EVALUATIONS_BYTES, MAX_FLEET_PRS_PER_REPO = 15.0, 2 * 1024 * 1024, 50
-_SHA40_RE, _REPO_ID_RE, _ACTION_RE = re.compile(r"^[0-9a-f]{40}\Z"), re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?\Z"), re.compile(r"^[a-z0-9_-]{1,64}\Z")
+_SHA40_RE, _REPO_ID_RE, _ACTION_RE, _PR_REF_RE = re.compile(r"^[0-9a-f]{40}\Z"), re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?\Z"), re.compile(r"^[a-z0-9_-]{1,64}\Z"), re.compile(r"\bPR\s+#(\d+)\b")
 _SEV_RANK, _PASS_VERDICTS, _BLOCKED_VERDICTS = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}, frozenset({"pass", "passed", "success"}), frozenset({"blocked", "fail", "failed", "failure", "error"})
 _NON_BLOCKING_READY_LANE_STATES = _PASS_VERDICTS | frozenset({"excluded", "skipped"})
 _TRUSTED_GATE_CREATORS = frozenset({"code-mower-gate[bot]", "code-mower[bot]", "github-actions[bot]"})
@@ -71,6 +71,13 @@ def _gh_get_json(endpoint: str) -> Any:
     if proc.returncode != 0:
         raise RuntimeError(f"gh api GET failed: {_clean(proc.stderr or f'exit {proc.returncode}', max_chars=120)}")
     return json.loads(proc.stdout or "null")
+def _check_run_matches_pr(cr: Mapping[str, Any], pr_num: int, head_sha: str) -> bool:
+    if (cr_sha := cr.get("head_sha")) is not None and _norm_sha(cr_sha) != head_sha:
+        return False
+    pr_refs = {p["number"] for p in _seq_maps(cr.get("pull_requests")) if type(p.get("number")) is int}
+    out = cr.get("output") if isinstance(cr.get("output"), Mapping) else {}
+    text_prs = {int(m.group(1)) for fld in (out.get("title"), out.get("summary")) if isinstance(fld, str) for m in _PR_REF_RE.finditer(fld)}
+    return not (pr_refs and pr_num not in pr_refs) and not (text_prs and text_prs != {pr_num}) and (pr_num in pr_refs or text_prs == {pr_num})
 def _hydrate_pr_from_gh(repo: str, obj: Mapping[str, Any], pr_num: int, *, cache_root: Path | str | None = None) -> dict[str, Any]:
     head = obj.get("head") if isinstance(obj.get("head"), Mapping) else {}
     base_repo = (obj.get("base") or {}).get("repo") if isinstance(obj.get("base"), Mapping) else {}
@@ -107,13 +114,14 @@ def _hydrate_pr_from_gh(repo: str, obj: Mapping[str, Any], pr_num: int, *, cache
                 truncated = truncated or (verdict == "blocked")
         try:
             cr_resp = _gh_get_json(f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100")
-            cr_items = _seq_maps(cr_resp.get("check_runs")) if isinstance(cr_resp, Mapping) else []
+            cr_items = sorted(_seq_maps(cr_resp.get("check_runs")) if isinstance(cr_resp, Mapping) else [], key=lambda c: (str(c.get("completed_at") or c.get("started_at") or ""), c.get("id") if type(c.get("id")) is int else 0), reverse=True)
             truncated = truncated or len(cr_items) >= 100
             for cr in cr_items:
                 app_slug = str((cr.get("app") or {}).get("slug") or "").strip().lower() if isinstance(cr.get("app"), Mapping) else ""
                 cname = str(cr.get("name") or "").strip().lower()
-                if app_slug in _TRUSTED_CLOUD_APPS and cname.startswith("code-mower/audit/") and (ln := cname.removeprefix("code-mower/audit/")) and ln not in seen_lanes:
-                    concl = str(cr.get("conclusion") or "").strip().lower()
+                if app_slug in _TRUSTED_CLOUD_APPS and cname.startswith("code-mower/audit/") and (ln := cname.removeprefix("code-mower/audit/")) and ln not in seen_lanes and _check_run_matches_pr(cr, pr_num, head_sha):
+                    done = str(cr.get("status") or "completed").strip().lower() == "completed"
+                    concl = str(cr.get("conclusion") or "").strip().lower() if done else ""
                     verdict = "pass" if concl == "success" else ("blocked" if concl in {"failure", "timed_out", "cancelled", "action_required"} else "pending")
                     lane_verdicts.append({"lane": ln, "verdict": verdict, "head_sha": head_sha})
                     seen_lanes.add(ln)
