@@ -678,3 +678,52 @@ class SelfUpdateTests(unittest.TestCase):
                 return _fake_resp({"info": {"version": "3.5.0"}, "releases": {"3.5.0": _FILE}} if _c[0] == 1 else {"info": {"version": "3.6.0"}, "releases": {"3.5.0": _FILE, "3.6.0": _FILE}})
             rep = self_update.run_self_update(check=check_mode, version="3.6.0", current_version="3.5.0", skip_runner_venv=True, install_info=pip_info, opener=su_lag_opener, sleep=su_sleeps.append, monotonic=lambda: 0.0, run=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "code-mower 3.6.0\n" if "--version" in argv else "ok\n", ""))
             self.assertEqual((rep["ok"], rep["status"], rep["target_version"], su_calls[0], su_sleeps), (True, "update_available" if check_mode else "updated", "3.6.0", 2, [1.0]))
+
+    def test_installed_cli_argv_rejects_escaping_and_alias_symlinks(self) -> None:
+        if os.name == "nt":
+            self.skipTest("POSIX symlink escape test")
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            outside = root / "outside"
+            outside.mkdir()
+            foreign = outside / "code-mower"
+            foreign.write_text("#!/bin/sh\necho code-mower 9.9.9\n", encoding="utf-8")
+            os.chmod(foreign, 0o755)
+            no_run = mock.Mock(side_effect=AssertionError("must not execute escaping or aliased launcher"))
+
+            # 1. uv launcher symlink pointing outside exe_dir fails closed before execution.
+            uv_root = root / "uv/tools/code-mower"
+            (uv_root / "bin").mkdir(parents=True)
+            (uv_root / "bin/code-mower").symlink_to(foreign)
+            uv_info = self_update.InstallInfo("uv", str(uv_root / "bin/python"), "uv")
+            self.assertIsNone(self_update._installed_cli_argv(uv_info, "--version"))
+            self.assertIsNone(self_update._verify_installed_version(uv_info, run=no_run, env={}))
+
+            # 2. Sibling alias symlink inside exe_dir pointing to another tool fails closed.
+            (uv_root / "bin/code-mower").unlink()
+            other_tool = uv_root / "bin/other-tool"
+            other_tool.write_text("#!/bin/sh\necho code-mower 9.9.9\n", encoding="utf-8")
+            (uv_root / "bin/code-mower").symlink_to(other_tool)
+            self.assertIsNone(self_update._installed_cli_argv(uv_info, "--version"))
+
+            # 3. Suffixed pipx install fails closed when suffixed launcher is an escaping symlink even if unsuffixed file exists.
+            pipx_root = root / "pipx/venvs/code-mower-alt"
+            (pipx_root / "bin").mkdir(parents=True)
+            (pipx_root / "pipx_metadata.json").write_text(json.dumps({"main_package": {"package": "code-mower", "suffix": "-alt"}}), encoding="utf-8")
+            (pipx_root / "bin/code-mower").write_text("#!/bin/sh\necho code-mower 3.2.0\n", encoding="utf-8")
+            (pipx_root / "bin/code-mower-alt").symlink_to(foreign)
+            pipx_info = self_update.InstallInfo("pipx", str(pipx_root / "bin/python"), "pipx")
+            self.assertIsNone(self_update._installed_cli_argv(pipx_info, "--version"))
+            self.assertIsNone(self_update._verify_installed_version(pipx_info, run=no_run, env={}))
+
+            # 4. Escaping venv bin directory symlink and cyclic launcher symlinks fail closed (including Python 3.12 RuntimeError).
+            esc_venv = root / "uv/tools/code-mower-esc"
+            esc_venv.mkdir(parents=True)
+            (esc_venv / "bin").symlink_to(outside)
+            esc_info = self_update.InstallInfo("uv", str(esc_venv / "bin/python"), "uv")
+            self.assertIsNone(self_update._installed_cli_argv(esc_info, "--version"))
+            (uv_root / "bin/code-mower").unlink()
+            (uv_root / "bin/code-mower").symlink_to(uv_root / "bin/code-mower")
+            self.assertIsNone(self_update._installed_cli_argv(uv_info, "--version"))
+            self.assertIsNone(self_update._verify_installed_version(uv_info, run=no_run, env={}))
+            no_run.assert_not_called()
