@@ -12,8 +12,10 @@ from datetime import datetime, timedelta, timezone
 import errno, json, os, re, shutil, stat, subprocess  # noqa: E401
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
-from . import audit_findings, config as cm_config, doctor_checks, doctor_fleet, fleet_exec, mcp_server, policy_profiles, policy_spec, vendor_families
+from . import audit_findings, audit_publication, config as cm_config, doctor_checks, doctor_fleet, fleet_exec, mcp_server, policy_profiles, policy_spec, vendor_families
+from .github_app.policy_parity import _CHECK_RUN_HEADERS, _LINE_NUM_RE
 from .github_app.reconciler import DEFAULT_PROTECTED_PATH_PREFIXES, _OWNER_HOLD_LABELS
 
 OBSERVE_SCHEMA_VERSION, OBSERVE_CAPABILITY_CLASS = "1.0", "observe"
@@ -21,10 +23,13 @@ RANKING_DISABLED_REASON = "never_rank_on_raw_blocking_rate_alone"
 LIVE_EVALUATION_KINDS = frozenset({"live_shadow", "live_enforced"})
 DEFAULT_TIMEOUT_SECONDS, MAX_EVALUATIONS_BYTES, MAX_FLEET_PRS_PER_REPO = 15.0, 2 * 1024 * 1024, 50
 _SHA40_RE, _REPO_ID_RE, _ACTION_RE, _PR_REF_RE = re.compile(r"^[0-9a-f]{40}\Z"), re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?\Z"), re.compile(r"^[a-z0-9_-]{1,64}\Z"), re.compile(r"\bPR\s+#(\d+)\b")
-_SEV_RANK, _PASS_VERDICTS, _BLOCKED_VERDICTS = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}, frozenset({"pass", "passed", "success"}), frozenset({"blocked", "fail", "failed", "failure", "error"})
+_CR_TRUNCATED_FOOTER_RE, _CR_SUMMARY_COUNT_RE = re.compile(r"^Showing [1-9][0-9]* of [1-9][0-9]*\+? findings \(truncated\)\.\Z"), re.compile(r"\.\s+Findings:\s+([0-9]{1,7})\.")
+_SEV_RANK, _PASS_VERDICTS, _BLOCKED_VERDICTS = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}, frozenset({"pass", "passed", "success"}), frozenset({"block", "blocked", "fail", "failed", "failure", "error"})
+_FAILING_CHECK_CONCLUSIONS = frozenset({"failure", "timed_out", "cancelled", "action_required", "startup_failure"})
 _NON_BLOCKING_READY_LANE_STATES = _PASS_VERDICTS | frozenset({"excluded", "skipped"})
-_TRUSTED_GATE_CREATORS = frozenset({"code-mower-gate[bot]", "code-mower[bot]", "github-actions[bot]"})
-_TRUSTED_AUDIT_CREATORS, _TRUSTED_CLOUD_APPS = frozenset({"code-mower-gate[bot]", "code-mower[bot]"}), frozenset({"code-mower-gate", "code-mower"})
+_TRUSTED_CLOUD_APPS = frozenset({"code-mower", "code-mower-gate", "code-mower-cloud-gate", "code-mower-app"})
+_TRUSTED_GATE_CREATORS = frozenset({f"{slug}[bot]" for slug in _TRUSTED_CLOUD_APPS})
+_TRUSTED_AUDIT_CREATORS = _TRUSTED_GATE_CREATORS
 _CANONICAL_CACHE_LANES = tuple(sorted({c for c, _ in mcp_server.ALLOWED_LANES.values()}))
 _OWNER_HOLD_TOKENS = ("protected_path", "protected path", "p2_round_limit", "p2 cap", "p2 round", "p2_waiver", "owner check-in", "owner_approval", "owner approval", "owner_decision", "owner decision", "owner_hold", "owner hold", "test_integrity_guard", "test integrity")
 _BASELINE_PROTECTED_PATHS = (*DEFAULT_PROTECTED_PATH_PREFIXES, "code-mower.yml", "docs/CODEOWNERS")
@@ -71,13 +76,108 @@ def _gh_get_json(endpoint: str) -> Any:
     if proc.returncode != 0:
         raise RuntimeError(f"gh api GET failed: {_clean(proc.stderr or f'exit {proc.returncode}', max_chars=120)}")
     return json.loads(proc.stdout or "null")
-def _check_run_matches_pr(cr: Mapping[str, Any], pr_num: int, head_sha: str) -> bool:
-    if (cr_sha := cr.get("head_sha")) is not None and _norm_sha(cr_sha) != head_sha:
-        return False
+def _norm_lane(raw: Any) -> str:
+    cleaned = str(raw or "").strip().lower().replace("_", "-")
+    if not cleaned:
+        return ""
+    for suffix in ("-cli-audit", "-audit", "-cli"):
+        if cleaned.endswith(suffix) and len(cleaned) > len(suffix):
+            return cleaned[:-len(suffix)]
+    return cleaned
+def _merge_cloud_verdict(existing: str | None, incoming: str) -> str:
+    if existing is None:
+        return incoming
+    if "blocked" in {existing, incoming}:
+        return "blocked"
+    if "pending" in {existing, incoming}:
+        return "pending"
+    return "pass"
+def _cr_order_key(cr: Mapping[str, Any], idx: int) -> tuple[str, int, int]:
+    ts = str(cr.get("started_at") or cr.get("completed_at") or "").strip()
+    parsed = mcp_server._parse_utc_timestamp(ts) if ts else None
+    cid = cr.get("id") if type(cr.get("id")) is int and cr["id"] > 0 else 0
+    return (parsed[1] if parsed is not None else "", cid, idx)
+def _parse_ts(raw: Any) -> float | None:
+    parsed = mcp_server._parse_utc_timestamp(raw) if isinstance(raw, str) and raw.strip() else None
+    return parsed[0] if parsed is not None else None
+def _parse_check_runs_resp(resp: Any) -> tuple[list[Mapping[str, Any]], bool]:
+    if not isinstance(resp, Mapping) or not isinstance(resp.get("check_runs"), list):
+        return [], True
+    items = _seq_maps(resp["check_runs"])
+    total = resp.get("total_count")
+    return items, (len(items) >= 100 or len(items) < len(resp["check_runs"]) or (type(total) is int and total > len(items)))
+def _cr_is_newer(cand: tuple[str, int, int], prev: tuple[str, int, int] | None) -> bool:
+    if prev is None:
+        return True
+    if cand[0] and prev[0]:
+        return cand >= prev
+    if cand[1] > 0 and prev[1] > 0:
+        return (cand[1], cand[2]) >= (prev[1], prev[2])
+    return cand >= prev
+def _check_run_pr_refs(cr: Mapping[str, Any]) -> tuple[set[int], set[int]]:
     pr_refs = {p["number"] for p in _seq_maps(cr.get("pull_requests")) if type(p.get("number")) is int}
     out = cr.get("output") if isinstance(cr.get("output"), Mapping) else {}
-    text_prs = {int(m.group(1)) for fld in (out.get("title"), out.get("summary")) if isinstance(fld, str) for m in _PR_REF_RE.finditer(fld)}
+    summary_head = out.get("summary").split("\n", 1)[0] if isinstance(out.get("summary"), str) else ""
+    text_prs = {int(m.group(1)) for fld in (out.get("title"), summary_head) if isinstance(fld, str) for m in _PR_REF_RE.finditer(fld)}
+    return pr_refs, text_prs
+def _check_run_matches_pr(cr: Mapping[str, Any], pr_num: int, head_sha: str) -> bool:
+    expected_sha = _norm_sha(head_sha)
+    if not expected_sha or _norm_sha(cr.get("head_sha")) != expected_sha:
+        return False
+    pr_entries = [p for p in _seq_maps(cr.get("pull_requests")) if type(p.get("number")) is int]
+    if any(
+        p["number"] == pr_num
+        and isinstance(p.get("head"), Mapping)
+        and p["head"].get("sha") is not None
+        and _norm_sha(p["head"].get("sha")) != expected_sha
+        for p in pr_entries
+    ):
+        return False
+    pr_refs, text_prs = _check_run_pr_refs(cr)
     return not (pr_refs and pr_num not in pr_refs) and not (text_prs and text_prs != {pr_num}) and (pr_num in pr_refs or text_prs == {pr_num})
+def _extract_check_run_findings(cr: Mapping[str, Any], *, lane: str, head_sha: str) -> tuple[list[dict[str, Any]], bool, int | None]:
+    out = cr.get("output") if isinstance(cr.get("output"), Mapping) else {}
+    summary_str = out.get("summary") if isinstance(out.get("summary"), str) else ""
+    cm = _CR_SUMMARY_COUNT_RE.search(summary_str.split("\n", 1)[0])
+    declared = int(cm.group(1)) if cm is not None else None
+    raw_text = out.get("text")
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        return [], True, declared
+    norm_text = raw_text.replace("\r\n", "\n")
+    if "\r" in norm_text:
+        return [], True, declared
+    lines = norm_text.rstrip("\n").split("\n")
+    if len(lines) < 5 or lines[0] != "### Findings" or lines[1] != "" or (spec := _CHECK_RUN_HEADERS.get(lines[2])) is None or lines[3] != spec[1]:
+        return [], True, declared
+    cols, parsed, is_truncated = spec[0], [], False
+    tail = lines[4:]
+    for idx, row in enumerate(tail):
+        if row == "":
+            rest = tail[idx + 1:]
+            if len(rest) == 1 and _CR_TRUNCATED_FOOTER_RE.fullmatch(rest[0]):
+                is_truncated = True
+                break
+            return [], True, declared
+        if not (row.startswith("| ") and row.endswith(" |")):
+            if idx == len(tail) - 1 and row.endswith("...") and parsed:
+                is_truncated = True
+                break
+            return [], True, declared
+        cells = row[2:-2].split(" | ")
+        if len(cells) != cols:
+            return [], True, declared
+        fid, sev, raw_file, raw_line, title = (c.strip() for c in cells[:5])
+        sev_up = sev.upper()
+        if not fid or sev_up not in _SEV_RANK or len(raw_file) < 3 or not (raw_file.startswith("`") and raw_file.endswith("`")) or _LINE_NUM_RE.fullmatch(raw_line) is None or not title:
+            return [], True, declared
+        parsed.append({"finding_id": fid, "lane": lane, "severity": sev_up, "file": raw_file[1:-1], "line": int(raw_line), "title": title, "summary": title, "head_sha": head_sha})
+    if declared is not None and declared > len(parsed):
+        is_truncated = True
+    return (parsed, is_truncated, declared) if parsed else ([], True, declared)
+def _is_trusted_audit_check_run(cr: Mapping[str, Any]) -> bool:
+    app_slug = str((cr.get("app") or {}).get("slug") or "").strip().lower() if isinstance(cr.get("app"), Mapping) else ""
+    cr_creator = str((cr.get("creator") or {}).get("login") or "").strip().lower() if isinstance(cr.get("creator"), Mapping) else ""
+    return app_slug in _TRUSTED_CLOUD_APPS and (not cr_creator or cr_creator in _TRUSTED_AUDIT_CREATORS)
 def _hydrate_pr_from_gh(repo: str, obj: Mapping[str, Any], pr_num: int, *, cache_root: Path | str | None = None) -> dict[str, Any]:
     head = obj.get("head") if isinstance(obj.get("head"), Mapping) else {}
     base_repo = (obj.get("base") or {}).get("repo") if isinstance(obj.get("base"), Mapping) else {}
@@ -87,48 +187,139 @@ def _hydrate_pr_from_gh(repo: str, obj: Mapping[str, Any], pr_num: int, *, cache
     statuses = _seq_maps(_gh_get_json(f"repos/{repo}/commits/{head_sha}/statuses?per_page=100")) if head_sha else []
     trusted_st = [s for s in statuses if isinstance(s.get("creator"), Mapping) and str(s["creator"].get("login") or "").strip().lower() in _TRUSTED_GATE_CREATORS]
     gate = next((s for s in trusted_st if s.get("context") == "code-mower/gate"), {})
+    gate_authoritative = bool(gate)
+    gate_ts = _parse_ts(gate.get("updated_at") or gate.get("created_at"))
     state_raw, desc = str(gate.get("state") or "pending").lower(), str(gate.get("description") or "")
     owner_hold = bool(labels & _OWNER_HOLD_LABELS) or any("owner-hold" in lb for lb in labels) or (state_raw != "success" and any(tok in desc.lower() for tok in _OWNER_HOLD_TOKENS))
     gate_state = "ready" if state_raw == "success" else ("needs_you" if owner_hold else ("needs_fix" if state_raw in {"failure", "error"} else "waiting"))
-    lane_verdicts, findings, truncated = [], [], len(statuses) >= 100
+    lane_verdicts, findings, truncated = [], [], (len(statuses) >= 100 or (not gate and any(s.get("context") == "code-mower/gate" for s in statuses)))
     if head_sha:
+        cloud_verdicts: dict[str, str] = {}
+        cr_findings: dict[str, list[dict[str, Any]]] = {}
+        cr_truncated: dict[str, bool] = {}
+        cr_counts: dict[str, int] = {}
+        blocker_ts_max: float | None = None
+        pending_ts_max: float | None = None
+        unstarted_pending = False
         try:
-            af = audit_findings.fetch_audit_findings(repo=repo, pr=pr_num, sha=head_sha, verdicts_dir=cache_root)
-            af_lanes = _seq_maps(af.get("lanes"))
-            truncated = truncated or any(ln.get("findings_available") is False or ln.get("findings_truncated") is True for ln in af_lanes)
-            lane_verdicts = [{"lane": str(ln.get("lane") or ""), "verdict": str(ln.get("verdict") or "").lower(), "head_sha": head_sha} for ln in af_lanes]
-            vmap = {lv["lane"]: lv["verdict"] for lv in lane_verdicts}
-            findings = [{**dict(f), "head_sha": head_sha, **({"blocking": False} if "blocking" not in f and (gate_state == "ready" or vmap.get(str(f.get("lane") or "")) in _PASS_VERDICTS) else {})} for f in _seq_maps(af.get("findings"))]
-        except audit_findings.AuditFindingsError as exc:
-            if exc.code != "NO_VERDICTS_FOUND" or gate_state == "needs_fix":
-                truncated = True
-        seen_lanes = {lv["lane"] for lv in lane_verdicts}
+            cr_items, cr_incomplete = _parse_check_runs_resp(_gh_get_json(f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100"))
+            truncated = truncated or cr_incomplete
+            colliding_names: set[str] = set()
+            seen_cr_ids = {c["id"] for c in cr_items if type(c.get("id")) is int}
+            for cr in cr_items:
+                raw_name = str(cr.get("name") or "").strip()
+                if _is_trusted_audit_check_run(cr) and raw_name.lower().startswith("code-mower/audit/") and _norm_sha(cr.get("head_sha")) == head_sha:
+                    pr_refs, text_prs = _check_run_pr_refs(cr)
+                    if (pr_refs and pr_num not in pr_refs) or (text_prs and text_prs != {pr_num}):
+                        colliding_names.add(raw_name)
+            for cname_raw in sorted(colliding_names):
+                try:
+                    extra_items, extra_inc = _parse_check_runs_resp(_gh_get_json(f"repos/{repo}/commits/{head_sha}/check-runs?check_name={quote(cname_raw, safe='')}&filter=all&per_page=100"))
+                    truncated = truncated or extra_inc
+                    for er in extra_items:
+                        er_id = er.get("id")
+                        if type(er_id) is int and er_id in seen_cr_ids:
+                            continue
+                        if type(er_id) is int:
+                            seen_cr_ids.add(er_id)
+                        cr_items.append(er)
+                except Exception:  # noqa: BLE001
+                    truncated = True
+            latest_cr: dict[str, tuple[tuple[str, int, int], str, Mapping[str, Any]]] = {}
+            for idx, cr in enumerate(cr_items):
+                cname = str(cr.get("name") or "").strip().lower()
+                if _is_trusted_audit_check_run(cr) and cname.startswith("code-mower/audit/") and (ln := _norm_lane(cname.removeprefix("code-mower/audit/"))) and _check_run_matches_pr(cr, pr_num, head_sha):
+                    done = str(cr.get("status") or "").strip().lower() == "completed"
+                    concl = str(cr.get("conclusion") or "").strip().lower() if done else ""
+                    verdict = "pass" if concl == "success" else ("blocked" if concl in _FAILING_CHECK_CONCLUSIONS else "pending")
+                    okey = _cr_order_key(cr, idx)
+                    prev = latest_cr.get(ln)
+                    if _cr_is_newer(okey, prev[0] if prev is not None else None):
+                        latest_cr[ln] = (okey, verdict, cr)
+            for ln, (_, verdict, cr) in latest_cr.items():
+                cloud_verdicts[ln] = verdict
+                if verdict == "blocked":
+                    if (cts := _parse_ts(cr.get("completed_at") or cr.get("started_at"))) is not None:
+                        blocker_ts_max = cts if blocker_ts_max is None else max(blocker_ts_max, cts)
+                    parsed_f, f_trunc, f_count = _extract_check_run_findings(cr, lane=ln, head_sha=head_sha)
+                    cr_findings[ln] = parsed_f
+                    cr_truncated[ln] = f_trunc
+                    if f_count is not None:
+                        cr_counts[ln] = f_count
+                elif verdict == "pending":
+                    if (pts := _parse_ts(cr.get("started_at") or cr.get("completed_at"))) is not None:
+                        pending_ts_max = pts if pending_ts_max is None else max(pending_ts_max, pts)
+                    else:
+                        unstarted_pending = True
+        except Exception:  # noqa: BLE001
+            truncated = True
+        seen_st_lanes: set[str] = set()
         for st in trusted_st:
             creator_login = str((st.get("creator") or {}).get("login") or "").strip().lower()
             ctx = str(st.get("context") or "").strip().lower()
-            if creator_login in _TRUSTED_AUDIT_CREATORS and ctx.startswith("code-mower/audit/") and (ln := ctx.removeprefix("code-mower/audit/")) and ln not in seen_lanes:
+            if creator_login in _TRUSTED_AUDIT_CREATORS and ctx.startswith("code-mower/audit/") and (ln := _norm_lane(ctx.removeprefix("code-mower/audit/"))) and ln not in seen_st_lanes:
+                seen_st_lanes.add(ln)
                 sval = str(st.get("state") or "pending").lower()
                 verdict = "pass" if sval == "success" else ("blocked" if sval in {"failure", "error"} else "pending")
-                lane_verdicts.append({"lane": ln, "verdict": verdict, "head_sha": head_sha})
-                seen_lanes.add(ln)
-                truncated = truncated or (verdict == "blocked")
+                cloud_verdicts[ln] = _merge_cloud_verdict(cloud_verdicts.get(ln), verdict)
+                sts = _parse_ts(st.get("updated_at") or st.get("created_at"))
+                if verdict == "blocked":
+                    if sts is not None:
+                        blocker_ts_max = sts if blocker_ts_max is None else max(blocker_ts_max, sts)
+                    if not cr_findings.get(ln):
+                        cr_truncated[ln] = True
+                elif verdict == "pending" and sts is not None:
+                    pending_ts_max = sts if pending_ts_max is None else max(pending_ts_max, sts)
+        if gate_state == "ready" and gate_ts is not None:
+            if blocker_ts_max is not None and blocker_ts_max > gate_ts:
+                gate_state, gate_authoritative = "needs_fix", False
+            elif unstarted_pending or (pending_ts_max is not None and pending_ts_max > gate_ts):
+                gate_state, gate_authoritative = "waiting", False
+        af_by_lane: dict[str, Mapping[str, Any]] = {}
+        af_findings_by_lane: dict[str, list[Mapping[str, Any]]] = {}
         try:
-            cr_resp = _gh_get_json(f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100")
-            cr_items = sorted(_seq_maps(cr_resp.get("check_runs")) if isinstance(cr_resp, Mapping) else [], key=lambda c: (str(c.get("completed_at") or c.get("started_at") or ""), c.get("id") if type(c.get("id")) is int else 0), reverse=True)
-            truncated = truncated or len(cr_items) >= 100
-            for cr in cr_items:
-                app_slug = str((cr.get("app") or {}).get("slug") or "").strip().lower() if isinstance(cr.get("app"), Mapping) else ""
-                cname = str(cr.get("name") or "").strip().lower()
-                if app_slug in _TRUSTED_CLOUD_APPS and cname.startswith("code-mower/audit/") and (ln := cname.removeprefix("code-mower/audit/")) and ln not in seen_lanes and _check_run_matches_pr(cr, pr_num, head_sha):
-                    done = str(cr.get("status") or "completed").strip().lower() == "completed"
-                    concl = str(cr.get("conclusion") or "").strip().lower() if done else ""
-                    verdict = "pass" if concl == "success" else ("blocked" if concl in {"failure", "timed_out", "cancelled", "action_required"} else "pending")
-                    lane_verdicts.append({"lane": ln, "verdict": verdict, "head_sha": head_sha})
-                    seen_lanes.add(ln)
-                    truncated = truncated or (verdict == "blocked")
-        except Exception:  # noqa: BLE001
+            af = audit_findings.fetch_audit_findings(repo=repo, pr=pr_num, sha=head_sha, verdicts_dir=cache_root, local_only=True)
+            for af_ln in _seq_maps(af.get("lanes")):
+                if (ln := _norm_lane(af_ln.get("lane"))) and ln not in af_by_lane:
+                    af_by_lane[ln] = af_ln
+            for raw_f in _seq_maps(af.get("findings")):
+                fln = _norm_lane(raw_f.get("lane"))
+                af_findings_by_lane.setdefault(fln, []).append(raw_f)
+        except audit_findings.AuditFindingsError as exc:
+            blocked_cloud = [ln for ln, v in cloud_verdicts.items() if v == "blocked"]
+            has_complete_cloud_blockers = bool(blocked_cloud) and all(bool(cr_findings.get(ln)) and not cr_truncated.get(ln, False) for ln in blocked_cloud)
+            if exc.code != "NO_VERDICTS_FOUND" or (gate_state == "needs_fix" and not has_complete_cloud_blockers):
+                truncated = True
+        for ln, verdict in cloud_verdicts.items():
+            lane_trunc, lane_count = False, cr_counts.get(ln)
+            if verdict == "blocked":
+                if cr_findings.get(ln):
+                    lane_trunc = cr_truncated.get(ln, False)
+                    findings.extend({**f, **({"blocking": False} if gate_state == "ready" else {})} for f in cr_findings[ln])
+                else:
+                    lane_trunc = True
+            elif verdict == "pending":
+                if (af_ln := af_by_lane.get(ln)) is not None and str(af_ln.get("verdict") or "").strip().lower() in _BLOCKED_VERDICTS:
+                    lane_trunc = True
+                    findings.extend({**dict(f), "head_sha": head_sha, **({"blocking": False} if "blocking" not in f and gate_state == "ready" else {})} for f in af_findings_by_lane.get(ln, ()))
+            truncated = truncated or lane_trunc
+            lane_verdicts.append({"lane": ln, "verdict": verdict, "head_sha": head_sha, **({"findings_truncated": True} if lane_trunc else {}), **({"finding_count": lane_count} if type(lane_count) is int else {})})
+        for ln, af_ln in af_by_lane.items():
+            if ln in cloud_verdicts:
+                continue
+            af_verdict = str(af_ln.get("verdict") or "").strip().lower()
+            af_count = af_ln.get("finding_count")
+            lane_trunc = af_ln.get("findings_available") is False or af_ln.get("findings_truncated") is True or (af_verdict in _BLOCKED_VERDICTS and not af_findings_by_lane.get(ln))
+            truncated = truncated or lane_trunc
+            lane_verdicts.append({"lane": ln, "verdict": af_verdict, "head_sha": head_sha, **({"findings_truncated": lane_trunc} if (lane_trunc or "findings_truncated" in af_ln) else {}), **({"finding_count": af_count} if type(af_count) is int else {})})
+            findings.extend({**dict(f), "head_sha": head_sha, **({"blocking": False} if "blocking" not in f and (gate_state == "ready" or af_verdict in _PASS_VERDICTS) else {})} for f in af_findings_by_lane.get(ln, ()))
+        for fln, flist in af_findings_by_lane.items():
+            if fln not in cloud_verdicts and fln not in af_by_lane:
+                findings.extend({**dict(f), "head_sha": head_sha, **({"blocking": False} if "blocking" not in f and gate_state == "ready" else {})} for f in flist)
+        has_blocking_finding = any(f.get("blocking") is not False and str(f.get("severity") or "P2").strip().upper() in {"P0", "P1", "P2"} for f in findings)
+        if gate_state == "needs_fix" and not has_blocking_finding and not any(lv["verdict"] in _BLOCKED_VERDICTS for lv in lane_verdicts):
             truncated = True
-    return {"repo": repo, "repo_id": repo_id, "pr": pr_num, "head_sha": head_sha, "title": obj.get("title") or "", "branch": head.get("ref") or "", "gate_state": gate_state, "gate_authoritative": bool(gate), "holds": [desc] if (desc and state_raw != "success") else ([] if not owner_hold else ["owner_hold_label"]), "lane_verdicts": lane_verdicts, "findings": findings, "coverage_truncated": truncated}
+    return {"repo": repo, "repo_id": repo_id, "pr": pr_num, "head_sha": head_sha, "title": obj.get("title") or "", "branch": head.get("ref") or "", "gate_state": gate_state, "gate_authoritative": gate_authoritative, "holds": [desc] if (desc and state_raw != "success") else ([] if not owner_hold else ["owner_hold_label"]), "lane_verdicts": lane_verdicts, "findings": findings, "coverage_truncated": truncated}
 
 def _default_pr_fetcher(repo: str, pr: int, *, cache_root: Path | str | None = None) -> dict[str, Any]:
     if not isinstance(pr_obj := _gh_get_json(f"repos/{repo}/pulls/{pr}"), Mapping):
@@ -244,7 +435,9 @@ def _evaluate_pr_evidence(record: Mapping[str, Any], *, requested_head_sha: str 
     def _add_finding(raw_f: Mapping[str, Any], *, inherited_lane: str = "", inherited_sha: str | None = None) -> None:
         f_sha = _norm_sha(raw_f.get("head_sha")) if raw_f.get("head_sha") is not None else inherited_sha
         sev = s if (s := str(raw_f.get("severity") or "P2").strip().upper()) in _SEV_RANK else "P2"
-        lane, fid, summary = _clean(str(raw_f.get("lane") or inherited_lane or "unknown"), max_chars=48), _clean(str(raw_f.get("finding_id") or raw_f.get("id") or ""), max_chars=64), _clean(str(raw_f.get("summary") or raw_f.get("message") or raw_f.get("title") or ""), max_chars=160)
+        raw_fid = str(raw_f.get("finding_id") or raw_f.get("id") or "").strip()
+        fid = raw_fid if audit_publication.FINDING_ID_RE.fullmatch(raw_fid) else _clean(raw_fid, max_chars=64)
+        lane, summary = _clean(str(raw_f.get("lane") or inherited_lane or "unknown"), max_chars=48), _clean(str(raw_f.get("summary") or raw_f.get("message") or raw_f.get("title") or ""), max_chars=160)
         exact = bool(current_head and f_sha == current_head)
         entry = {"finding_id": fid, "lane": lane, "severity": sev, "summary": summary, "file": _clean(str(raw_f.get("file") or raw_f.get("path") or ""), max_chars=120), "head_sha": f_sha, "stale": not exact, "superseded": not exact}
         if not exact:
@@ -255,13 +448,33 @@ def _evaluate_pr_evidence(record: Mapping[str, Any], *, requested_head_sha: str 
 
     raw_lanes = record.get("lane_verdicts") if record.get("lane_verdicts") is not None else record.get("lanes")
     lane_items = [{"lane": k, **v} for k, v in raw_lanes.items() if isinstance(v, Mapping)] if isinstance(raw_lanes, Mapping) else _seq_maps(raw_lanes)
+    lane_truncated = bool(record.get("coverage_truncated"))
     for item in lane_items:
         lane_name, verdict, lane_sha = _clean(str(item.get("lane") or item.get("lane_id") or "unknown"), max_chars=48), _clean(str(item.get("verdict") or item.get("status") or "pending"), max_chars=32).lower(), _norm_sha(item.get("head_sha"))
         exact = bool(current_head and lane_sha == current_head)
-        lv = {"lane": lane_name, "verdict": verdict, "head_sha": lane_sha, "stale": not exact, "superseded": not exact, "passing_proof": exact and verdict in _PASS_VERDICTS}
+        item_findings = _seq_maps(item.get("findings"))
+        item_count = item.get("finding_count")
+        has_trunc_meta = "findings_truncated" in item or "findings_available" in item or type(item_count) is int
+        item_truncated = (
+            item.get("findings_truncated") is True
+            or item.get("findings_available") is False
+            or ("findings" in item and type(item_count) is int and item_count > len(item_findings))
+        )
+        if exact and item_truncated:
+            lane_truncated = True
+        lv = {
+            "lane": lane_name,
+            "verdict": verdict,
+            "head_sha": lane_sha,
+            "stale": not exact,
+            "superseded": not exact,
+            "passing_proof": exact and verdict in _PASS_VERDICTS,
+            **({"findings_truncated": item_truncated} if has_trunc_meta else {}),
+            **({"finding_count": item_count} if type(item_count) is int else {}),
+        }
         lane_verdicts.append(lv)
         (stale_verdicts if not exact else (passing_lanes if verdict in _PASS_VERDICTS else (blocking_lanes if verdict in _BLOCKED_VERDICTS else []))).append(lv if not exact else lane_name)
-        for f_item in _seq_maps(item.get("findings")):
+        for f_item in item_findings:
             _add_finding({**dict(f_item), **({"blocking": False} if "blocking" not in f_item and verdict in _PASS_VERDICTS else {})}, inherited_lane=lane_name, inherited_sha=lane_sha)
     for key in ("findings", "blocking_findings"):
         for f_item in _seq_maps(record.get(key)):
@@ -278,7 +491,7 @@ def _evaluate_pr_evidence(record: Mapping[str, Any], *, requested_head_sha: str 
     else:
         non_ready = raw_gate in {"waiting", "pending", "needs_fix", "needs_you", "blocked", "fail", "failure", "error"}
         gate_state = "needs_you" if owner_needed else ("needs_fix" if (active_blockers or blocking_lanes or raw_gate in {"needs_fix", "blocked", "fail", "failure", "error"}) else ("ready" if (current_head and not non_ready and not has_non_pass and (raw_gate in {"ready", "pass", "success"} or bool(passing_lanes))) else "waiting"))
-    return {"repo": repo, "repo_id": safe_repo_id, "pr": pr_num, "head_sha": current_head, "requested_head_stale": bool(requested_head_sha and _norm_sha(requested_head_sha) != current_head), "title": _clean(record.get("title") or "", max_chars=160), "branch": _clean(record.get("branch") or "", max_chars=120), "gate_state": gate_state, "holds": holds, "owner_action_needed": owner_needed, "lane_verdicts": lane_verdicts, "passing_lanes": passing_lanes, "blocking_lanes": blocking_lanes, "stale_verdicts": stale_verdicts, "active_blockers": active_blockers, "stale_findings": stale_findings, "highest_blocker_severity": active_blockers[0]["severity"] if active_blockers else None, "next_action": build_owner_next_action(repo_id=safe_repo_id, pr_number=pr_num) if owner_needed else None, "_truncated": bool(record.get("coverage_truncated"))}
+    return {"repo": repo, "repo_id": safe_repo_id, "pr": pr_num, "head_sha": current_head, "requested_head_stale": bool(requested_head_sha and _norm_sha(requested_head_sha) != current_head), "title": _clean(record.get("title") or "", max_chars=160), "branch": _clean(record.get("branch") or "", max_chars=120), "gate_state": gate_state, "holds": holds, "owner_action_needed": owner_needed, "lane_verdicts": lane_verdicts, "passing_lanes": passing_lanes, "blocking_lanes": blocking_lanes, "stale_verdicts": stale_verdicts, "active_blockers": active_blockers, "stale_findings": stale_findings, "highest_blocker_severity": active_blockers[0]["severity"] if active_blockers else None, "next_action": build_owner_next_action(repo_id=safe_repo_id, pr_number=pr_num) if owner_needed else None, "_truncated": lane_truncated}
 
 def mower_pr_status(*, repo: str, pr: int, head_sha: str | None = None, pr_fetcher: Callable[[str, int], Mapping[str, Any] | None] | None = None, cache_root: Path | str | None = None) -> dict[str, Any]:
     """Read-only exact-HEAD gate status, lane verdicts, sorted blockers, and passive next_action."""
@@ -295,11 +508,52 @@ def mower_pr_status(*, repo: str, pr: int, head_sha: str | None = None, pr_fetch
         return _envelope({"repo": safe_repo, "pr": pr_num, "head_sha": req_sha, "offline": True, "coverage_complete": False, "coverage": {"complete": False, "reason": "offline"}, "gate_state": "unknown", "lane_verdicts": [], "passing_lanes": [], "active_blockers": [], "stale_verdicts": [], "stale_findings": [], "next_action": None, "error": err}, f"### PR #{pr_num} ({safe_repo}) — Offline\n- Coverage incomplete (`offline`): {err}\n- PR: https://github.com/{safe_repo}/pull/{pr_num}")
     record = {**dict(fetched), "repo": safe_repo, "pr": pr_num}
     if cache_root is not None and (exact_sha := _norm_sha(record.get("head_sha"))):
-        existing = _seq_maps(record.get("lane_verdicts")) if record.get("lane_verdicts") is not None else []
-        seen_c = {str(lv.get("lane") or "") for lv in existing}
-        extra = [{"lane": lane, "verdict": res.get("verdict", ""), "head_sha": exact_sha, "findings": res.get("findings") or []} for lane in _CANONICAL_CACHE_LANES if lane not in seen_c and (res := mcp_server.audit_verdict_get(safe_repo, pr_num, exact_sha, lane, cache_root=cache_root)).get("found")]
+        raw_existing = record.get("lane_verdicts") if record.get("lane_verdicts") is not None else record.get("lanes")
+        existing = [{"lane": k, **v} for k, v in raw_existing.items() if isinstance(v, Mapping)] if isinstance(raw_existing, Mapping) else _seq_maps(raw_existing)
+        seen_c = {_norm_lane(lv.get("lane") or lv.get("lane_id")) for lv in existing if _norm_sha(lv.get("head_sha")) == exact_sha}
+        pending_c = {_norm_lane(lv.get("lane") or lv.get("lane_id")) for lv in existing if _norm_sha(lv.get("head_sha")) == exact_sha and str(lv.get("verdict") or "").strip().lower() == "pending"}
+        extra: list[dict[str, Any]] = []
+        extra_findings: list[dict[str, Any]] = []
+        for lane in _CANONICAL_CACHE_LANES:
+            norm_ln = _norm_lane(lane)
+            is_pending_cloud = norm_ln in pending_c
+            if norm_ln in seen_c and not is_pending_cloud:
+                continue
+            try:
+                res = mcp_server.audit_verdict_get(safe_repo, pr_num, exact_sha, lane, cache_root=cache_root)
+            except mcp_server.VerdictLookupError as exc:
+                if exc.code in {"PATH_CONTAINMENT", "PATH_TRAVERSAL"}:
+                    raise
+                record["coverage_truncated"] = True
+                continue
+            if res.get("found"):
+                c_findings = _seq_maps(res.get("findings"))
+                c_verdict = str(res.get("verdict") or "").strip().lower()
+                c_count = res.get("finding_count")
+                if is_pending_cloud:
+                    if c_verdict in _BLOCKED_VERDICTS:
+                        record["coverage_truncated"] = True
+                        extra_findings.extend({**dict(f), "lane": str(f.get("lane") or norm_ln), "head_sha": exact_sha} for f in c_findings)
+                    continue
+                c_truncated = (
+                    res.get("findings_truncated") is True
+                    or (type(c_count) is int and c_count > len(c_findings))
+                    or (c_verdict in _BLOCKED_VERDICTS and not c_findings)
+                )
+                if c_truncated:
+                    record["coverage_truncated"] = True
+                extra.append({
+                    "lane": lane,
+                    "verdict": c_verdict,
+                    "head_sha": exact_sha,
+                    "findings": c_findings,
+                    "findings_truncated": c_truncated,
+                    **({"finding_count": c_count} if type(c_count) is int else {}),
+                })
         if extra:
             record["lane_verdicts"] = [*existing, *extra]
+        if extra_findings:
+            record["findings"] = [*_seq_maps(record.get("findings")), *extra_findings]
     ev = _evaluate_pr_evidence(record, requested_head_sha=req_sha)
     truncated = ev.pop("_truncated")
     complete, reason = bool(ev["head_sha"]) and not truncated, ("missing_head_sha" if not ev["head_sha"] else ("truncated" if truncated else None))
@@ -335,9 +589,9 @@ def _scan_fleet_prs(*, repos: Sequence[str] | str | None, pr_list_fetcher: Calla
 def mower_needs_you(*, repos: Sequence[str] | str | None = None, pr_list_fetcher: Callable[[str], Sequence[Mapping[str, Any]]] | None = None, cache_root: Path | str | None = None) -> dict[str, Any]:
     """Scan fleet repos for open PRs needing owner action, sorting exact-HEAD P0->P1->P2 first."""
     evaluated, coverage, offline = _scan_fleet_prs(repos=repos, pr_list_fetcher=pr_list_fetcher, cache_root=cache_root)
-    items = [{"repo": ev["repo"], "repo_id": ev["repo_id"], "pr": ev["pr"], "head_sha": ev["head_sha"], "title": ev["title"], "gate_state": ev["gate_state"], "holds": ev["holds"], "highest_blocker_severity": ev["highest_blocker_severity"], "active_blockers": ev["active_blockers"], "stale_excluded_count": len(ev["stale_verdicts"]) + len(ev["stale_findings"]), "next_action": ev["next_action"] or build_owner_next_action(repo_id=ev["repo_id"], pr_number=ev["pr"])} for ev in evaluated if (ev["owner_action_needed"] or ev["active_blockers"])]
+    items = [{"repo": ev["repo"], "repo_id": ev["repo_id"], "pr": ev["pr"], "head_sha": ev["head_sha"], "title": ev["title"], "gate_state": ev["gate_state"], "holds": ev["holds"], "highest_blocker_severity": ev["highest_blocker_severity"], "active_blockers": ev["active_blockers"], "stale_excluded_count": len(ev["stale_verdicts"]) + len(ev["stale_findings"]), "next_action": ev["next_action"] or build_owner_next_action(repo_id=ev["repo_id"], pr_number=ev["pr"])} for ev in evaluated if (ev["owner_action_needed"] or ev["active_blockers"] or ev["gate_state"] == "needs_fix" or (ev["gate_state"] != "ready" and bool(ev["blocking_lanes"])))]
     items.sort(key=lambda it: (_SEV_RANK.get(str(it["highest_blocker_severity"]), 9), -len(it["active_blockers"]), it["repo"], it["pr"]))
-    md = "\n".join([f"### Needs You ({len(items)} PR(s))", *[f"- `{it['repo']}#{it['pr']}` [{it['highest_blocker_severity'] or 'hold'}] `[untrusted title: {_md_escape(it['title'])}]` — {it['next_action']['url']}" for it in items[:20]], "- Dashboard: https://codemower.com/app", *([f"- Coverage incomplete ({coverage.get('reason', 'incomplete')})."] if not coverage["complete"] else ())])
+    md = "\n".join([f"### Needs You ({len(items)} PR(s))", *[f"- `{it['repo']}#{it['pr']}` [{it['highest_blocker_severity'] or ('blocked' if it['gate_state'] == 'needs_fix' else 'hold')}] `[untrusted title: {_md_escape(it['title'])}]` — {it['next_action']['url']}" for it in items[:20]], "- Dashboard: https://codemower.com/app", *([f"- Coverage incomplete ({coverage.get('reason', 'incomplete')})."] if not coverage["complete"] else ())])
     return _envelope({"offline": offline, "coverage": coverage, "count": len(items), "items": items}, md)
 
 def mower_fleet_prs(*, repos: Sequence[str] | str | None = None, pr_list_fetcher: Callable[[str], Sequence[Mapping[str, Any]]] | None = None, cache_root: Path | str | None = None) -> dict[str, Any]:
