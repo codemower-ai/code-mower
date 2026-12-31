@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timedelta, timezone
 import json
+import math
 import os
 from pathlib import Path
+import re
 import subprocess
 from typing import Any
 
@@ -21,6 +24,8 @@ from .mcp_observe_workspace import (
 DEFAULT_GH_TIMEOUT = 10.0
 MAX_OPEN_PRS = 50
 VALID_OVERLAP_MODES = frozenset({"planned", "working_tree", "branch", "auto"})
+_RESERVED_AT_RE = re.compile(r"^CODE_MOWER_RESERVED_AT\s*:\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
+_REFLOG_UNIX_RE = re.compile(r"@\{(\d+)\}\Z")
 OpenPrsFetcher = Callable[[str], Sequence[Mapping[str, Any]]]
 
 
@@ -385,3 +390,202 @@ def check_overlap(*, repo: str | None = None, workspace_root: str | Path | None 
     status = "overlap_detected" if overlaps else ("clear" if complete else "incomplete_coverage")
     note = ("Overlapping paths detected (advisory)." if complete else "Overlapping paths detected; coverage is incomplete so additional collisions may exist.") if overlaps else ("No overlapping paths detected across all registered clones, worktrees, branches, and open PRs (advisory)." if complete else "Coverage is incomplete; cannot emit an unconditional all-clear.")
     return {"schema_version": MCP_OBSERVE_SCHEMA_VERSION, "ok": True, "status": status, "advisory": True, "advisory_note": note, "mode": mode, "target_source": target_source, "repo": target_repo, "target_paths": target_paths, "overlaps": overlaps, "coverage": {"registered_clones": registered_count, "scanned_clones": scanned_count, "open_prs_checked": open_prs_checked, "complete": complete, "warnings": list(dict.fromkeys(warnings))}}
+
+
+def _behind_ahead(repo_path: Path, base_ref: str, target_ref: str, *, timeout: float, env: Mapping[str, str]) -> tuple[int | None, int | None]:
+    if not (_is_safe_ref(base_ref) and _is_safe_ref(target_ref)):
+        return None, None
+    proc = run_readonly_git(repo_path, ["--no-replace-objects", "rev-list", "--left-right", "--count", f"{base_ref}...{target_ref}"], timeout=timeout, env=env)
+    if proc is None or proc.returncode != 0:
+        return None, None
+    parts = (proc.stdout or "").strip().split()
+    if len(parts) != 2:
+        return None, None
+    try:
+        return int(parts[0]), int(parts[1])
+    except ValueError:
+        return None, None
+
+
+def _branch_changed_file_count(repo_path: Path, base_ref: str, target_ref: str, *, timeout: float, env: Mapping[str, str]) -> tuple[int | None, str | None]:
+    if not (_is_safe_ref(base_ref) and _is_safe_ref(target_ref)):
+        return None, "invalid_git_ref"
+    proc = run_readonly_git(repo_path, ["--no-replace-objects", "diff", "--name-only", "-z", f"{base_ref}...{target_ref}", "--"], timeout=timeout, env=env, text=False)
+    if proc is None or proc.returncode != 0:
+        return None, "git_diff_failed"
+    return sum(1 for tok in (proc.stdout or b"").split(b"\x00") if tok), None
+
+
+def _extract_reserved_at_trailer(commit_msg: str) -> str | None:
+    paragraphs = [p.strip().splitlines() for p in commit_msg.replace("\r\n", "\n").strip().split("\n\n") if p.strip()]
+    if len(paragraphs) < 2:
+        return None
+    for line in reversed(paragraphs[-1]):
+        if m := _RESERVED_AT_RE.match(line.strip()):
+            return m.group(1).strip()
+    return None
+
+
+def _observable_branch_timestamp(repo_path: Path, full_ref: str, *, ahead: int | None, now_utc: datetime, timeout: float, env: Mapping[str, str]) -> tuple[datetime | None, str | None]:
+    """Read explicit reservation trailer (only when ahead > 0) or observable local ref timestamp (never mutable author date)."""
+    if not _is_safe_ref(full_ref):
+        return None, None
+    if ahead is not None and ahead > 0:
+        msg_proc = run_readonly_git(repo_path, ["--no-replace-objects", "-c", "log.showSignature=false", "log", "-n1", "--format=%B", full_ref, "--"], timeout=timeout, env=env)
+        if msg_proc is not None and msg_proc.returncode == 0 and (raw_ts := _extract_reserved_at_trailer(msg_proc.stdout or "")):
+            try:
+                dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                if dt.tzinfo is not None:
+                    utc = dt.astimezone(timezone.utc)
+                    if utc <= now_utc + timedelta(minutes=5):
+                        return utc, "explicit_trailer"
+            except (ValueError, OverflowError, OSError):
+                pass
+    reflog_proc = run_readonly_git(repo_path, ["log", "-g", "-n1", "--format=%gd", "--date=unix", full_ref], timeout=timeout, env=env)
+    if reflog_proc is not None and reflog_proc.returncode == 0 and (m := _REFLOG_UNIX_RE.search((reflog_proc.stdout or "").strip())):
+        try:
+            return datetime.fromtimestamp(int(m.group(1)), tz=timezone.utc), "reflog"
+        except (ValueError, OverflowError, OSError):
+            pass
+    gd_proc = run_readonly_git(repo_path, ["rev-parse", "--path-format=absolute", "--git-dir"], timeout=timeout, env=env)
+    if gd_proc is not None and gd_proc.returncode == 0 and (gd := (gd_proc.stdout or "").strip()):
+        git_dir, gd_err = validate_directory_no_symlink(gd)
+        if gd_err is None and git_dir is not None:
+            ref_file = git_dir / full_ref
+            try:
+                if ref_file.resolve().is_relative_to(git_dir):
+                    return datetime.fromtimestamp(os.lstat(ref_file).st_mtime, tz=timezone.utc), "ref_mtime"
+            except (ValueError, OverflowError, OSError):
+                pass
+    return None, None
+
+
+def collect_work_in_progress(*, repo: str | None = None, repos: Sequence[str] | None = None, fleet_config: Path | None = None, env: Mapping[str, str] | None = None, home: Path | None = None, open_prs_fetcher: OpenPrsFetcher | None = None, include_open_prs: bool = True, stale_reservation_hours: float = 24.0, now: datetime | None = None, git_timeout: float = DEFAULT_GIT_TIMEOUT, gh_timeout: float = DEFAULT_GH_TIMEOUT) -> dict[str, Any]:
+    """Cross-repo WIP inventory across registered clones, worktrees, local/remote branches, and open PRs."""
+    if isinstance(stale_reservation_hours, bool) or not isinstance(stale_reservation_hours, (int, float)) or not math.isfinite(stale_reservation_hours) or stale_reservation_hours < 0:
+        raise ValueError("stale_reservation_hours must be a finite non-negative number")
+    if now is not None and now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+    if repos is not None and (isinstance(repos, (str, bytes, Mapping)) or not isinstance(repos, Sequence)):
+        raise ValueError("repos must be a sequence of owner/repo strings")
+    eff_env = os.environ if env is None else env
+    now_utc = (now if now is not None else datetime.now(timezone.utc)).astimezone(timezone.utc)
+    registry = load_fleet_clone_registry(fleet_config=fleet_config, env=eff_env, home=home)
+    warnings = list(registry.warnings) + ([registry.error] if registry.error else [])
+
+    try:
+        requested: list[str] = []
+        if repo is not None:
+            requested.append(fleet_exec.validate_repo(repo.strip()) if isinstance(repo, str) else fleet_exec.validate_repo(""))
+        if repos is not None:
+            for r in repos:
+                if not isinstance(r, str) or not r.strip():
+                    raise ValueError("repos entries must be non-empty owner/repo strings")
+                requested.append(fleet_exec.validate_repo(r.strip()))
+    except fleet_exec.RunnerError as exc:
+        raise ValueError(str(exc)) from exc
+    explicit_selection = repo is not None or repos is not None
+    target_repos = list(dict.fromkeys(requested)) if explicit_selection else list(registry.repos)
+    total_registered, total_scanned = 0, 0
+    all_prs_checked = bool(target_repos) and include_open_prs
+    had_errors = registry.error is not None or bool(registry.warnings) or not target_repos
+    if not target_repos:
+        warnings.append("no_repos_configured")
+
+    repo_reports: list[dict[str, Any]] = []
+    for slug in target_repos:
+        clones = registry.clones_for_repo(slug)
+        total_registered += len(clones)
+        open_prs, pr_list_checked, pr_warns = _fetch_open_prs(slug, include_open_prs=include_open_prs, fetcher=open_prs_fetcher, timeout=gh_timeout, env=eff_env)
+        warnings.extend(f"{slug}:{w}" for w in pr_warns)
+        pr_files_complete = pr_list_checked
+        pr_branches: set[str] = set()
+        prs_out: list[dict[str, Any]] = []
+        for pr in open_prs:
+            hb = pr.get("headRefName")
+            if not isinstance(hb, str) or not hb.strip():
+                pr_list_checked = False
+                warnings.append(f"{slug}:open_pr_missing_head_ref")
+            elif pr.get("isCrossRepository") is not True:
+                pr_branches.add(hb)
+            raw_files = pr.get("files")
+            _, files_ok = _pr_changed_paths(pr)
+            if not files_ok:
+                pr_files_complete = False
+                warnings.append(f"{slug}:open_pr_files_incomplete")
+            raw_cf = pr.get("changedFiles")
+            pr_file_count = raw_cf if (type(raw_cf) is int and raw_cf >= 0) else (len(raw_files) if isinstance(raw_files, list) else None)
+            prs_out.append({"number": pr.get("number") if type(pr.get("number")) is int else None, "title": frame_untrusted_data(pr.get("title"), source="github_pr_title", max_chars=120), "head_branch": frame_untrusted_data(hb, source="git_branch", max_chars=120) if isinstance(hb, str) else None, "head_sha": pr.get("headRefOid") if isinstance(pr.get("headRefOid"), str) else None, "changed_files": pr_file_count, "url": sanitize_untrusted_text(pr.get("url"), max_chars=200, strip_local_paths=False) or None})
+        all_prs_checked = all_prs_checked and pr_list_checked and pr_files_complete
+
+        worktrees_out, local_out, remote_out = [], [], []
+        seen_local, seen_remote = set(), set()
+        if not clones:
+            warnings.append(f"{slug}:no_registered_clones")
+            had_errors = True
+
+        for idx, clone in enumerate(clones):
+            clone_label, clone_path, worktrees, clone_base, base_full, c_warns, clone_ok = _prepare_clone_scan(clone, idx, slug, base_ref=None, timeout=git_timeout, env=eff_env)
+            warnings.extend(f"{slug}:{w}" for w in c_warns)
+            if clone_path is None:
+                had_errors = True
+                continue
+            default_branch_short = clone_base.removeprefix("origin/") if clone_base else None
+            dirty_branches: set[str] = set()
+
+            for wt_idx, wt in enumerate(worktrees):
+                if wt.get("bare"):
+                    continue
+                wt_path = wt["resolved_path"]
+                wt_changes, err = _collect_working_tree_changes(wt_path, timeout=git_timeout, env=eff_env)
+                if err:
+                    warnings.append(f"{slug}:{clone_label}:wt-{wt_idx}:{err}")
+                    clone_ok = False
+                elif wt_changes and isinstance(wt.get("branch"), str):
+                    dirty_branches.add(wt["branch"])
+                behind, ahead = _behind_ahead(wt_path, clone_base, "HEAD", timeout=git_timeout, env=eff_env) if clone_base else (None, None)
+                wt_changed_count, diff_err = _branch_changed_file_count(wt_path, clone_base, "HEAD", timeout=git_timeout, env=eff_env) if clone_base else (None, "base_unresolved")
+                if diff_err is not None or ahead is None:
+                    warnings.append(f"{slug}:{clone_label}:wt-{wt_idx}:{diff_err or 'rev_list_failed'}")
+                    clone_ok = False
+                worktrees_out.append({"clone_label": clone_label, "worktree_id": f"{clone_label}:wt-{wt_idx}", "branch": frame_untrusted_data(wt.get("branch"), source="git_branch", max_chars=120) if wt.get("branch") else None, "head_sha": wt.get("head_sha"), "dirty_files": len(wt_changes), "commits_ahead": ahead, "commits_behind": behind, "changed_files": wt_changed_count})
+
+            for ns, is_remote in (("refs/heads", False), ("refs/remotes/origin", True)):
+                refs, refs_ok = _list_refs(clone_path, ns, timeout=git_timeout, env=eff_env)
+                if not refs_ok:
+                    warnings.append(f"{slug}:{clone_label}:refs_failed:{ns}")
+                    clone_ok = False
+                    continue
+                for short_name, head_sha, full_ref in refs:
+                    if full_ref in {"refs/remotes/origin/HEAD", base_full}:
+                        continue
+                    branch_name = short_name.removeprefix("origin/") if is_remote else short_name
+                    key = (idx, branch_name)
+                    seen_set = seen_remote if is_remote else seen_local
+                    if key in seen_set:
+                        continue
+                    seen_set.add(key)
+                    behind, ahead = _behind_ahead(clone_path, clone_base, full_ref, timeout=git_timeout, env=eff_env) if clone_base else (None, None)
+                    changed_count, diff_err = _branch_changed_file_count(clone_path, clone_base, full_ref, timeout=git_timeout, env=eff_env) if clone_base else (None, "base_unresolved")
+                    if diff_err is not None or ahead is None or behind is None:
+                        warnings.append(f"{slug}:{clone_label}:branch_inspect_failed")
+                        clone_ok = False
+                    if not is_remote and branch_name == default_branch_short and ahead == 0 and behind == 0 and changed_count == 0:
+                        continue
+                    has_dirty_wt = (not is_remote) and (branch_name in dirty_branches)
+                    has_pr = (branch_name in pr_branches) if pr_list_checked else None
+                    obs_ts, ts_source = _observable_branch_timestamp(clone_path, full_ref, ahead=ahead, now_utc=now_utc, timeout=git_timeout, env=eff_env)
+                    age_hours = round(max(0.0, (now_utc - obs_ts).total_seconds() / 3600.0), 2) if obs_ts is not None else None
+                    is_zero_diff = (not has_dirty_wt) and changed_count == 0 and ahead is not None and behind is not None and (ahead > 0 or behind == 0 or branch_name.startswith("cm-claim/"))
+                    entry = {"clone_label": clone_label, "branch": frame_untrusted_data(branch_name, source="git_branch", max_chars=120), "head_sha": head_sha, "commits_ahead": ahead, "commits_behind": behind, "changed_files": changed_count, "has_uncommitted_changes": has_dirty_wt, "is_zero_diff_reservation": is_zero_diff, "has_open_pr": has_pr, "observed_age_hours": age_hours, "timestamp_source": ts_source, "stale_reservation_warning": bool(is_zero_diff and has_pr is False and age_hours is not None and age_hours > stale_reservation_hours)}
+                    (remote_out if is_remote else local_out).append(entry)
+
+            if clone_ok:
+                total_scanned += 1
+            else:
+                had_errors = True
+
+        repo_reports.append({"repo": slug, "worktrees": worktrees_out, "local_branches": local_out, "remote_branches": remote_out, "open_prs": prs_out})
+
+    complete = (not had_errors) and (total_scanned == total_registered) and (total_registered > 0) and all_prs_checked
+    return {"schema_version": MCP_OBSERVE_SCHEMA_VERSION, "ok": True, "status": "complete" if complete else "incomplete_coverage", "advisory": True, "remote_refs_local_cache_only": True, "repos": repo_reports, "coverage": {"registered_clones": total_registered, "scanned_clones": total_scanned, "open_prs_checked": all_prs_checked, "complete": complete, "warnings": list(dict.fromkeys(warnings))}}
