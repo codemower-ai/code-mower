@@ -849,8 +849,27 @@ def _is_retryable_antigravity_payload(payload: Mapping[str, Any]) -> tuple[bool,
     return is_transient_infra_failure(returncode=returncode, stderr=str(payload.get("stderr") or ""), summary=summary, http_status=http_status)
 
 
+_ANTIGRAVITY_SEVERITY_RANK = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+
+
+def _sort_antigravity_findings(
+    findings: list[Any],
+    *,
+    blocker_severities: frozenset[str] | None = None,
+) -> list[Any]:
+    return sorted(
+        findings,
+        key=lambda f: (
+            0 if (blocker_severities is not None and isinstance(f, Mapping) and str(f.get("severity") or "").strip().upper() in blocker_severities) else 1,
+            _ANTIGRAVITY_SEVERITY_RANK.get(str(f.get("severity") or "").strip().upper(), 4) if isinstance(f, Mapping) else 4,
+        ),
+    )
+
+
 def _finalize_antigravity_payload(payload: dict[str, Any], *, effort: str | None, delta_enabled: bool, delta_text: str, delta_source: str, output_dir: Path | None, retry_meta: Mapping[str, Any] | None = None) -> dict[str, Any]:
     payload["effort"] = effort
+    if isinstance(verdict_obj := payload.get("verdict"), dict) and isinstance(raw_findings := verdict_obj.get("findings"), list):
+        verdict_obj["findings"] = _sort_antigravity_findings(raw_findings)
     if isinstance(diag := payload.get("diagnostics"), dict):
         diag.update({"effort": effort, "delta_context_enabled": delta_enabled, "delta_context_included": bool(delta_text), "delta_mode": "advisory" if delta_text else "full", "delta_source": delta_source, "delta_context_bytes": len(delta_text.encode("utf-8"))})
         if retry_meta is not None:
@@ -1058,13 +1077,9 @@ def format_antigravity_audit_comment(
         parts.append(f"\n{summary}\n")
     if isinstance(findings, list) and findings:
         lines = ["\n### Findings\n"]
-        _sev_rank = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
-        ordered = sorted(
+        ordered = _sort_antigravity_findings(
             findings,
-            key=lambda f: (
-                0 if (blocker_severities is not None and verdict_upper == "BLOCKED" and isinstance(f, Mapping) and str(f.get("severity") or "").strip().upper() in blocker_severities) else 1,
-                _sev_rank.get(str(f.get("severity") or "").strip().upper(), 4) if isinstance(f, Mapping) else 4,
-            ),
+            blocker_severities=blocker_severities if verdict_upper == "BLOCKED" else None,
         )
         for item in ordered[:50]:
             if not isinstance(item, Mapping):
@@ -1347,8 +1362,9 @@ def main(argv: list[str] | None = None) -> int:
             except OSError as exc: print(f"warning: failed to update summary artifact: {exc}", file=sys.stderr)  # noqa: E701
     if publishable and effective_blockers is not None and isinstance(payload.get("verdict"), dict):
         raw_f = payload["verdict"].get("findings")
-        new_blk_count = sum(1 for f in raw_f if isinstance(f, Mapping) and str(f.get("severity") or "").strip().upper() in effective_blockers) if isinstance(raw_f, list) else payload["verdict"].get("blocker_count", 0)
-        payload["verdict"] = {**payload["verdict"], "verdict": verdict_upper.lower(), "blocker_count": new_blk_count}
+        sorted_f = _sort_antigravity_findings(raw_f, blocker_severities=effective_blockers if verdict_upper == "BLOCKED" else None) if isinstance(raw_f, list) else raw_f
+        new_blk_count = sum(1 for f in sorted_f if isinstance(f, Mapping) and str(f.get("severity") or "").strip().upper() in effective_blockers) if isinstance(sorted_f, list) else payload["verdict"].get("blocker_count", 0)
+        payload["verdict"] = {**payload["verdict"], "verdict": verdict_upper.lower(), "blocker_count": new_blk_count, **({"findings": sorted_f} if isinstance(sorted_f, list) else {})}
         _write_summary()
     if publication_mode != "none":
         verdict_obj = payload.get("verdict") if isinstance(payload.get("verdict"), Mapping) else {}

@@ -222,3 +222,16 @@ class AuditDispatchTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             persisted = json.loads(verdict_out.read_text(encoding="utf-8"))
             self.assertEqual([(f["severity"], f["title"]) for f in persisted["findings"][:2]], [("P2", "First blocking defect"), ("P2", "Second blocking defect")])
+
+        # 4) Antigravity finalized JSON payload & summary file also sort findings by severity.
+        from code_mower import antigravity_cli_audit_pr as agy
+
+        with tempfile.TemporaryDirectory() as tmp2:
+            summary_path = Path(tmp2) / "summary.json"
+            agy_payload = agy._finalize_antigravity_payload(
+                {"verdict": {"verdict": "blocked", "findings": list(many_raw)}, "diagnostics": {}, "output_paths": {"summary": str(summary_path)}},
+                effort="high", delta_enabled=False, delta_text="", delta_source="none", output_dir=Path(tmp2),
+            )
+            self.assertEqual([(f["severity"], f["title"]) for f in agy_payload["verdict"]["findings"][:2]], [("P2", "First blocking defect"), ("P2", "Second blocking defect")])
+            written = json.loads(summary_path.read_text(encoding="utf-8"))
+            self.assertEqual([(f["severity"], f["title"]) for f in written["verdict"]["findings"][:2]], [("P2", "First blocking defect"), ("P2", "Second blocking defect")])
