@@ -30,6 +30,7 @@ historical release evidence and are not current operating guidance.
 | Installation | [Install And Bootstrap](install.md) |
 | Jira | [Jira Cloud Setup](jira-cloud-setup.md) |
 | Linux Container Runtime | [Linux Container Runtime And Compose Pilot](linux-container-runtime.md) |
+| Mcp Server | [ADR: Code Mower MCP Server](adr-mcp-server.md) |
 | Operator Contract | [Operator contract v1](operator-contract-v1.md) |
 | Package Publication | [PyPI Release Runbook](pypi-release.md) |
 | Provider Selection | [Code Mower Provider Matrix](provider-matrix.md) |

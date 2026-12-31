@@ -154,10 +154,11 @@ on Vercel and Supabase; see [v4.1.1 release notes](v411-release-notes.md)):
 Next milestone priorities tracked on `main` (see
 [Near-Term Roadmap](#near-term-roadmap)): **`v4.1.2` / `v4.2`** focuses on
 aligning local `preflight.py` `MAX_PROMPT_DIFF_BYTES` with `claude_audit_pr.py`
-pure-deletion diff summarization (`v4.1.2`), the cross-harness read-only MCP
-server (`code-mower mcp`, `v4.2.0`) paired with a post-Phase-C2 hosted
-Streamable HTTP MCP endpoint on `codemower.com`, and hosted zero-infra audits &
-managed trial (`v4.2`).
+pure-deletion diff summarization (`v4.1.2`), the cross-harness Observe MCP
+server (`code-mower mcp`, `v4.2.0`; followed by opt-in Advise in `v4.3.0`,
+locked in [ADR: Code Mower MCP Server](adr-mcp-server.md)) paired with a
+post-Phase-C2 hosted Streamable HTTP MCP endpoint on `codemower.com`
+(`v2.3.0`), and hosted zero-infra audits & managed trial (`v4.2`).
 
 Historical v1.4.x artifacts and qualification records remain unchanged.
 
@@ -466,19 +467,21 @@ worker host, local CLI, and `9/9` zero-workflow fleet repos (`0` failed in
 `code-mower doctor --fleet`), near-term priorities focus on three concrete
 `v4.1.2` / `v4.2` deliverables:
 
-1. **Cross-Harness Read-Only MCP Server (`code-mower mcp`, planned `v4.2.0`):**
+1. **Cross-Harness MCP Server (`code-mower mcp`, locked in [ADR: Code Mower MCP Server](adr-mcp-server.md)):**
    Thin stdio MCP server usable from any MCP-capable coding harness (T3 Code,
-   Claude Code, Codex, Antigravity, Cursor/Grok Build) for cross-environment
-   continuity without per-IDE plugins. Wraps existing CLI and `codemower.com`
-   read APIs: `mower_needs_you`, `mower_blocked_prs`, `mower_check_overlap`
-   (cross-harness open PR + local worktree file-collision detection),
-   `mower_fleet_status` (`doctor --fleet --json`), `mower_insights`,
-   `mower_council`, and `mower_preflight`. Enforces Code Mower's
-   author-exclusion invariant: **strictly read-only + advisory** (zero
-   autonomous `decide`/`waive`/`merge` mutation tools; surfaces clickable
-   `codemower.com/app/prs/...` links for human 1-click Owner Decide). Pairs
-   with a planned post-Phase-C2 hosted Streamable HTTP MCP endpoint on
-   `codemower.com` for cloud harnesses.
+   Claude Code, Codex, Antigravity, Cursor/Grok Build, Devin) for
+   cross-environment continuity without per-IDE plugins. **`v4.2.0` (Observe)**
+   ships strictly read-only, zero-LLM-spend tools (`mower_context`,
+   `mower_needs_you`, `mower_fleet_prs`, `mower_pr_status`,
+   `mower_check_overlap`, `mower_work_in_progress`, `mower_fleet_health`,
+   `mower_insights`); **`v4.3.0` (Advise)** adds opt-in `--enable-advisory`
+   async `mower_preflight` / `mower_council` / job controls. Enforces Code
+   Mower's author-exclusion and governance invariants: zero autonomous
+   `decide`/`waive`/`approve`/`merge` mutation tools; surfaces structured
+   `next_action` links to `codemower.com/app/prs/<repoId>/<prNumber>` for human
+   1-click Owner Decide. Pairs with the planned **`codemower.com v2.3.0`**
+   (Phase C2+) hosted Streamable HTTP MCP endpoint (`https://codemower.com/api/mcp`)
+   for cloud harnesses.
 2. **Preflight pure-deletion diff summarization (`v4.1.2`):** Align local
    `preflight.py` `MAX_PROMPT_DIFF_BYTES` with `claude_audit_pr.py`
    pure-deletion diff summarization so large dead-code deletion slices get

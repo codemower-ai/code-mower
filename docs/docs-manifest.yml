@@ -15,6 +15,9 @@ documents:
   subject: acp-transport
 - path: docs/adr-1096-operator-rescope.md
   status: supporting
+- path: docs/adr-mcp-server.md
+  status: canonical
+  subject: mcp-server
 - path: docs/architecture.md
   status: canonical
   subject: architecture
