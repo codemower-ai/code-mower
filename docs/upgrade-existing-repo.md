@@ -70,9 +70,12 @@ and a remote SSH audit worker host, preview and execute the full Day-2 fleet upg
 with SSH access to `<ssh-host>`, your Cloud Gate URL (`--cloud-gate-url` or `~/.config/code-mower/fleet.json`),
 and the shared `CODE_MOWER_WORKER_TOKEN` (from `~/.config/code-mower/worker.env` / `--env-file`, or
 set via `CODE_MOWER_WORKER_TOKEN` alongside matching `CODE_MOWER_CONTROL_PLANE_URL`).
-`upgrade --fleet --apply` verifies Cloud Gate `/readyz`, updates the local CLI, **globally drains the
-entire worker pool (`worker_id: "*"`) via `POST /worker/drain`**, upgrades and resumes the target SSH
-worker, and runs installed-CLI `doctor --fleet`:
+`upgrade --fleet --apply` verifies Cloud Gate `/readyz`, checks `PATH` CLI
+shadowing (`shutil.which("code-mower")`) before and after updating the local
+CLI so a stale pipx/uv/venv shim on `PATH` cannot silently mask the newly
+installed binary, **globally drains the entire worker pool (`worker_id: "*"`)
+via `POST /worker/drain`**, upgrades and resumes the target SSH worker, and
+runs installed-CLI `doctor --fleet`:
 
 ```bash
 code-mower upgrade --fleet --worker-host <ssh-host> --version 4.1.0
@@ -156,15 +159,15 @@ Use `code-mower policy show` to review your existing `code-mower.yml` settings
 `.claude/approvals.yml`), then choose one clean end state (keeping both
 `.code-mower/policy.yml` and root `code-mower.yml` fails closed as ambiguous):
 
-- **Pure zero-workflow Cloud Gate + `code-mower worker` (v4.0 standard):** copy
+- **Pure zero-workflow Cloud Gate + `code-mower worker` (v4.1 standard):** copy
   or merge `.code-mower/policy.yml` in step 5, carrying over supported settings
   (`preset`, `blocking`, `lanes` — `codex`, `claude`, `antigravity` only —
-  `protected_paths`, `budgets`, `publication`, `auto_merge`), remove legacy
-  root `code-mower.yml` and retired copied Code Mower workflows before
-  committing or running `code-mower doctor`, and run `code-mower agent sync-rules`
-  to refresh builder rules. Use `code-mower upgrade --fleet` to orchestrate
-  fleet upgrades (legacy repo-level `--to-zero-workflow` and `--pin-only` flags
-  were removed in `v4.0.0`).
+  `protected_paths`, `budgets`, `publication`, `auto_merge`, `ci_required`),
+  remove legacy root `code-mower.yml` and retired copied Code Mower workflows
+  before committing or running `code-mower doctor`, and run
+  `code-mower agent sync-rules` to refresh builder rules. Use
+  `code-mower upgrade --fleet` to orchestrate fleet upgrades (legacy repo-level
+  `--to-zero-workflow` and `--pin-only` flags were removed in `v4.0.0`).
 
 ## 5. Copy Only Intended Files
 
@@ -186,7 +189,7 @@ unless this upgrade intentionally changes them.
 
 ## 6. Check Builder And Reviewer Identity
 
-Confirm builder provenance and exact-HEAD Check Run attestation match `v4.0.0`
+Confirm builder provenance and exact-HEAD Check Run attestation match `v4.1.0`
 Cloud Gate rules:
 
 - `builder:<vendor>` PR labels paired with `CODE_MOWER_BUILDER:<vendor>` commit
@@ -381,10 +384,10 @@ To adopt it in a new or existing repo:
 2. Add `devin` to your repository's self-hosted Mac lane runner configuration
    and workflow, provision the `builder:devin` and `dispatched:devin` labels,
    and maintain any repo-specific runbook notes (for example in
-   `docs/lanes/devin.md`). In v3, `code-mower init` emits zero-workflow
-   `.code-mower/policy.yml` only and no longer accepts `--builders` (use
-   `code-mower migration setup-drift --repo-path . --builders codex,claude,devin`
-   when inspecting legacy runner drift).
+   `docs/lanes/devin.md`). In `v4.1.0`, `code-mower init` emits zero-workflow
+   `.code-mower/policy.yml` only (and legacy `code-mower migration setup-drift`
+   was retired); inspect policy and drift with `code-mower policy validate` and
+   `code-mower doctor --fleet`.
 3. Optionally set `CODE_MOWER_DEVIN_CLI_MODEL` (or `DEVIN_CLI_MODEL`/
    `DEVIN_MODEL`) to record which model Devin CLI is running, and
    `LANE_DEVIN_EXTRA_FLAGS` for owner-approved extra CLI flags. The runner

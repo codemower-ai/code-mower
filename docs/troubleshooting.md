@@ -238,7 +238,11 @@ command -v code-mower
 code-mower --version
 ```
 
-If pipx should own the command, reinstall the exact release with cache bypass:
+In `v4.1.0`, `code-mower upgrade --fleet` automatically probes
+`shutil.which("code-mower")` before and after updating the local CLI and fails
+closed if another `code-mower` binary earlier on `PATH` shadows the target
+version. If pipx should own the command, reinstall the exact release with cache
+bypass:
 
 ```bash
 export CODE_MOWER_PYTHON="$(command -v python3.12)"
@@ -279,26 +283,23 @@ changing the shared command mid-PR.
 ## Headless Codex Campaign Says A Keyring Is Unavailable
 
 The isolated Codex campaign home uses the OS keyring by default. A Linux host
-without a desktop session can select the v1.5.x explicit file-backed mode instead:
+without a desktop session can select the explicit file-backed mode instead
+(note that legacy `code-mower doctor --adoption --campaign` checks were retired
+in `v4.1.0` and fail closed with `doctor.campaign.retired`; run
+`code-mower release campaign` directly after authenticating the isolated home):
 
 ```bash
 export CODE_MOWER_CODEX_CAMPAIGN_AUTH_MODE=file
-code-mower doctor --adoption --campaign
 export CODEX_HOME="$HOME/.config/code-mower/provider-homes/codex"
-printf '%s\n' "$OPENAI_API_KEY" | codex login --with-api-key
-code-mower doctor --adoption --campaign
+mkdir -p "$CODEX_HOME" && chmod 700 "$CODEX_HOME"
+printf '%s\n' "$OPENAI_API_KEY" | codex login --with-api-key -c 'cli_auth_credentials_store="file"'
+codex login status -c 'cli_auth_credentials_store="file"'
 ```
 
-Run the first doctor command before `codex login`: it writes the selected
-file-mode configuration into the isolated home. Authenticating first can place
-the credential in the wrong store for the later campaign process.
-
 Keep `CODE_MOWER_CODEX_CAMPAIGN_AUTH_MODE=file` in every runner or service
-environment that starts the campaign. The first doctor call prepares the
-restricted home and reports the credential missing; the login creates the
-credential, and the second doctor call proves that exact isolated home is
-ready. Code Mower accepts only a private regular `auth.json`, refuses symlinks
-and other file types, and strips ambient API keys from the campaign child.
+environment that starts the campaign. Code Mower accepts only a private regular
+`auth.json`, refuses symlinks and other file types, and strips ambient API keys
+from the campaign child.
 
 If you leave the variable unset, keyring mode remains selected and continues to
 refuse a readable `auth.json`. For device-code login and the complete boundary,
@@ -444,8 +445,7 @@ repository already tracks a legacy root `code-mower.yml`, keeping both
 pass `--config` explicitly to inspect either file (for example
 `code-mower policy show --config code-mower.yml` or
 `code-mower policy show --config .code-mower/policy.yml`), remove the unused
-config file, or compare legacy setup drift with
-`code-mower migration setup-drift --repo-path .` following
+config file, and validate with `code-mower policy validate` following
 [Upgrade An Existing Repository](upgrade-existing-repo.md).
 
 ## Controller Reports A Missing Or Invalid Config

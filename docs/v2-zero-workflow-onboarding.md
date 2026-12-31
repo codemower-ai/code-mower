@@ -58,7 +58,10 @@ verdicts to evaluate. Choose one path from
   GitHub Apps** allowlisted via
   `CODE_MOWER_GITHUB_APP_TRUSTED_AUDIT_APP_SLUGS` (check runs only; v4.0
   dropped legacy Actions publication-comment attestation and commit-status
-  audit fallbacks).
+  audit fallbacks). In `v4.1.0`, `CODE_MOWER_GITHUB_APP_REPO_ALLOWLIST` and
+  `CODE_MOWER_GITHUB_APP_ACTIVE_REPOS` also accept `owner/*` wildcards (with
+  exact `owner/repo` entries overriding `owner/*`) so newly added repositories
+  under an allowlisted owner activate without redeploying the Cloud Gate.
 
 ### Step 2: Commit `.code-mower/policy.yml` (The 6 Control Knobs)
 
@@ -69,11 +72,15 @@ multi-workflow scaffolding flags `--thin`, `--legacy-v1`, `--easy`,
 `--interactive`, `--with`, and `--graphify` were removed in `v3.0.0`).
 
 Preview `code-mower init --preset team` in a new checkout, then review the plan
-before adding `--apply`. For an existing repository on legacy `code-mower.yml`,
-migrate to `.code-mower/policy.yml` via `code-mower init`, verify Check Run
-reviewer coverage, and remove legacy `code-mower.yml` and copied Code Mower
-workflows before upgrading an enforced Cloud Gate instance to `v4.0.0` (`v4.0.0`
-Cloud Gate drops v1 `code-mower.yml` parsing).
+before adding `--apply`. When no PR CI workflow is detected, `code-mower init`
+surfaces a warning and lets you scaffold a minimal SHA-pinned starter workflow
+(`code-mower init --preset team --with-starter-ci --apply`) or opt a pure
+docs/notes repository out of required CI (`code-mower init --preset solo --no-ci-required --apply`,
+which sets `ci_required: false`). For an existing repository on legacy
+`code-mower.yml`, migrate to `.code-mower/policy.yml` via `code-mower init`,
+verify Check Run reviewer coverage, and remove legacy `code-mower.yml` and
+copied Code Mower workflows before upgrading an enforced Cloud Gate instance to
+`v4.1.0` (`v4.0+` Cloud Gate drops v1 `code-mower.yml` parsing).
 
 Set `version: 2`. The six controls are `preset`, `blocking`, `lanes`,
 `gate_publisher`, `protected_paths` and `budgets`. The optional `auto_approve`
@@ -116,6 +123,10 @@ Knob rules:
   `[A-Za-z0-9._/+-]`.
 - `budgets` default to `max_diff_bytes: 180000` and `max_pr_lines: 600`;
   optional `max_budget_usd` allows at most two decimal places.
+- `ci_required` (optional boolean, default `true`): set `ci_required: false`
+  (or pass `--no-ci-required` to `code-mower init`) for pure docs/notes
+  repositories without PR CI so the gate does not hold on `ci_missing`. Any
+  failing or pending CI check still blocks or waits when present.
 
 | Preset | Blocking | Advisory | Min independent peer families | P2 round limit / owner check-in | Baseline protected paths | Audit evidence |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -157,11 +168,12 @@ To load policy into the Hosted Cloud Gate, enable automatic
   `REPO_POLICIES` env vars now fails closed at startup.)
 
 Also set `CODE_MOWER_GITHUB_APP_OWNER_LOGINS` on the Hosted Cloud Gate so
-repository owner approvals can unblock protected-path guardrails (`v4.0.0`
+repository owner approvals can unblock protected-path guardrails (`v4.1.0`
 Cloud Gate reads `.code-mower/policy.yml` exclusively; v1 `code-mower.yml`
 parsing was removed). Owners post exact-HEAD waivers and overrides with
 `code-mower decide` (supporting repeatable `--waive` and
-`--resolves protected_path|pr_size|test_integrity`).
+`--resolves protected_path|pr_size|test_integrity`) or via authenticated S2S
+`POST /internal/decisions`.
 
 ### Step 3 (Optional): Preview Existing Governance Translation
 
@@ -189,12 +201,17 @@ Run `code-mower doctor` in the repository root to discover
 protection commands below explicitly select the packaged starter for the
 bootstrap. The default `--branch-protection-stage auto` checks Stage 1 first.
 
-**CI prerequisite.** The repository needs at least one PR CI check that is not
-a Code Mower check and that passes on every PR head. Stage 1 can lock baseline
-protection on a zero-CI repository when run from a local checkout, but the
-Hosted GitHub App holds `code-mower/gate` in `pending` (`ci_missing`) until a
-non-Code Mower CI check passes on the head. Without one, live gate
-verification and Stage 2 promotion cannot pass.
+**CI prerequisite.** By default (`ci_required: true`), the repository needs at
+least one PR CI check that is not a Code Mower check and that passes on every
+PR head. Stage 1 can lock baseline protection on a zero-CI repository when run
+from a local checkout, but the Hosted GitHub App holds `code-mower/gate` in
+`pending` (`ci_missing`) until a non-Code Mower CI check passes on the head —
+unless you add a PR CI workflow (for example via `code-mower init --with-starter-ci --apply`
+during Step 2, or `--output-dir .code-mower.generated` to copy `.github/workflows/ci.yml`
+when `.code-mower/policy.yml` already exists) or explicitly set
+`ci_required: false` in `.code-mower/policy.yml` (or pass `--no-ci-required`
+during Step 2) for a pure docs/notes repository without CI (failing or pending
+checks still block even when `ci_required: false`).
 
 **1. Lock Stage 1 (`ci`).** Preview, then apply, protection on the unprotected
 default branch (HTTP 404). The PUT requires the CI checks already passing:
@@ -267,28 +284,28 @@ code-mower doctor --packaged-starter --repo owner/repo --gate-app-id <app-id> --
 
 ## Slimmed v2 Core CLI Surface
 
-`code-mower --help` lists only the 12 core commands:
+`code-mower --help` lists the 13 core commands:
 
 | Command | Purpose |
 | --- | --- |
-| `init` | Render safe easy-mode setup output (`.code-mower/policy.yml`, agent rules, and tier-appropriate `docs/SECURITY.md` templates). |
+| `init` | Render safe easy-mode setup output (`.code-mower/policy.yml`, tier-appropriate `docs/SECURITY.md` templates, and optional `--with-starter-ci` / `--no-ci-required`). |
 | `doctor` | Check runtime, GitHub access, reviewer setup, fleet alignment, and privacy settings. |
-| `policy` | Inspect and validate the 6 core control knobs plus optional `effort`, `steward`, `publication`, `auto_approve`, and `auto_merge`. |
+| `policy` | Inspect and validate the 6 core control knobs plus optional `effort`, `steward`, `publication`, `auto_approve`, `auto_merge`, and `ci_required`. |
 | `preflight` | Run local cross-vendor pre-flight audit (non-merge-authority). |
+| `council` | Run zero-config collaborative design and roadmap reviews across local AI CLIs. |
 | `app` | Provision a self-hosted Cloud Gate GitHub App (`code-mower app create`). |
 | `worker` | Pair, initialize, smoke-test, upgrade, and manage the outbound-HTTPS audit worker daemon. |
-| `upgrade` | Orchestrate a full Day-2 fleet upgrade (`code-mower upgrade --fleet`; `--fleet`-only in `v4.0.0`). |
+| `upgrade` | Orchestrate a full Day-2 fleet upgrade (`code-mower upgrade --fleet`, verifying `PATH` CLI shadowing). |
 | `gate` | Explain a PR's current gate verdict or record an audit decision. |
 | `replay` | Run read-only local retroactive PR replay on recent commits. |
 | `board` | Serve, record, or manage a persistent local lane visibility board. |
 | `mcp` | Run the read-only MCP server or look up sanitized local audit verdicts. |
 | `smoke` | Verify end-to-end red -> fixed -> green seeded-defect gate enforcement. |
 
-Run `code-mower --help-all` to list `council` (zero-config multi-model design
-review), `decide` (`--waive`, `--resolves protected_path|pr_size|test_integrity`),
-optional plugin-ready integrations
-(`slack`, `tracker`, `context-graph`, `context-packs`, `cloud`, `calibration`,
-`release`, `builder-experiment`, `telemetry`, `productivity`,
+Run `code-mower --help-all` to list `decide` (`--waive`,
+`--resolves protected_path|pr_size|test_integrity`), optional plugin-ready
+integrations (`slack`, `tracker`, `context-graph`, `context-packs`, `cloud`,
+`calibration`, `release`, `builder-experiment`, `telemetry`, `productivity`,
 `reviewer-metrics`) and the legacy/internal workflow commands. Optional
 integrations load lazily. A missing integration reports which one to install
 instead of breaking the core CLI. Cloud-first v2 workflows do not require
