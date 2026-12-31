@@ -2,7 +2,7 @@
 
 This guide takes a cold adopter from an unprotected repository to an enforced
 `code-mower/gate` merge bar in under 15 minutes, without copying control-plane
-workflows into the repository. Verify the v4.1.0 tag and `code-mower==4.1.0` on
+workflows into the repository. Verify the v4.1.1 tag and `code-mower==4.1.1` on
 the selected index before following [Install And Bootstrap](install.md).
 For prepublication work, use the [contributor checkout](install.md#contributor-checkout).
 The direction behind these defaults is in
@@ -362,8 +362,8 @@ code-mower worker service restart
 code-mower worker service install --control-plane-url https://<your-gate-host> --lanes codex,claude
 
 # Orchestrate a Day-2 fleet upgrade from a workstation with SSH + CODE_MOWER_WORKER_TOKEN (globally drains worker pool '*' before upgrading the SSH worker):
-code-mower upgrade --fleet --worker-host <worker-host> --version 4.1.0
-code-mower upgrade --fleet --worker-host <worker-host> --version 4.1.0 --apply
+code-mower upgrade --fleet --worker-host <worker-host> --version 4.1.1
+code-mower upgrade --fleet --worker-host <worker-host> --version 4.1.1 --apply
 
 # Upgrade code-mower directly on the worker host and restart the LaunchAgent:
 code-mower worker self-update --apply
