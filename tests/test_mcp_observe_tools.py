@@ -133,6 +133,223 @@ class TestMcpObserveTools(unittest.TestCase):
         with self.assertRaises(ValueError):
             obs.build_owner_next_action(repo_id="../escape", pr_number=1)
 
+    def test_reject_workflow_identities_as_authoritative_gate_creators(self) -> None:
+        pr_obj = {"head": {"sha": SHA_CUR, "ref": "feat"}, "base": {"repo": {"id": 7}}, "title": "t", "labels": []}
+
+        def _gh_wf_only(endpoint: str) -> object:
+            if endpoint.endswith("/statuses?per_page=100"):
+                return [
+                    {"context": "code-mower/gate", "state": "success", "description": "Passed", "creator": {"login": "github-actions[bot]"}},
+                    {"context": "code-mower/audit/claude", "state": "success", "creator": {"login": "github-actions[bot]"}},
+                ]
+            return {"check_runs": [
+                {"id": 1, "name": "code-mower/audit/claude", "status": "completed", "conclusion": "success", "head_sha": SHA_CUR, "app": {"slug": "github-actions"}, "output": {"title": "PR #21 claude audit - pass"}},
+                {"id": 2, "name": "code-mower/audit/codex", "status": "completed", "conclusion": "success", "head_sha": SHA_CUR, "app": {"slug": "code-mower-gate"}, "creator": {"login": "github-actions[bot]"}, "output": {"title": "PR #21 codex audit - pass"}},
+            ]}
+
+        with mock.patch.object(obs, "_gh_get_json", side_effect=_gh_wf_only), mock.patch.object(obs.audit_findings, "fetch_audit_findings", side_effect=obs.audit_findings.AuditFindingsError("NO_VERDICTS_FOUND", "none")):
+            hyd = obs._hydrate_pr_from_gh("owner/repo", pr_obj, 21)
+        self.assertEqual((hyd["gate_authoritative"], hyd["gate_state"], hyd["lane_verdicts"], hyd["coverage_truncated"]), (False, "waiting", [], True))
+
+        def _gh_wf_spoof_over_cloud(endpoint: str) -> object:
+            if endpoint.endswith("/statuses?per_page=100"):
+                return [
+                    {"context": "code-mower/gate", "state": "success", "description": "Spoofed pass", "creator": {"login": "github-actions[bot]"}},
+                    {"context": "code-mower/gate", "state": "failure", "description": "Audit blocked", "creator": {"login": "code-mower-gate[bot]"}},
+                ]
+            return {"check_runs": []}
+
+        with mock.patch.object(obs, "_gh_get_json", side_effect=_gh_wf_spoof_over_cloud), mock.patch.object(obs.audit_findings, "fetch_audit_findings", side_effect=obs.audit_findings.AuditFindingsError("NO_VERDICTS_FOUND", "none")):
+            hyd2 = obs._hydrate_pr_from_gh("owner/repo", pr_obj, 21)
+        self.assertEqual((hyd2["gate_authoritative"], hyd2["gate_state"]), (True, "needs_fix"))
+
+    def test_preserve_truncation_metadata_for_cached_findings(self) -> None:
+        base_pr = lambda r, p: {"repo": r, "repo_id": 11, "pr": p, "head_sha": SHA_CUR, "lane_verdicts": []}  # noqa: E731
+        f1 = {"finding_id": "codex:1", "severity": "P1", "summary": "bug 1", "file": "src/a.py"}
+        f2 = {"finding_id": "codex:2", "severity": "P2", "summary": "bug 2", "file": "src/b.py"}
+
+        def _cache_truncated(_repo: str, _pr: int, _sha: str, lane: str, **_kw: object) -> dict:
+            if lane == "codex":
+                return {"found": True, "verdict": "BLOCKED", "finding_count": 5, "findings_truncated": True, "findings": [f1, f2]}
+            return {"found": False}
+
+        with mock.patch.object(obs.mcp_server, "audit_verdict_get", side_effect=_cache_truncated):
+            res = obs.mower_pr_status(repo="owner/repo", pr=30, pr_fetcher=base_pr, cache_root="/tmp/cache")
+        self.assertEqual((res["coverage_complete"], res["coverage"], res["gate_state"]), (False, {"complete": False, "reason": "truncated"}, "needs_fix"))
+        self.assertEqual([b["finding_id"] for b in res["active_blockers"]], ["codex:1", "codex:2"])
+        self.assertEqual((res["lane_verdicts"][0]["findings_truncated"], res["lane_verdicts"][0]["finding_count"]), (True, 5))
+
+        def _cache_count_mismatch(_repo: str, _pr: int, _sha: str, lane: str, **_kw: object) -> dict:
+            if lane == "codex":
+                return {"found": True, "verdict": "BLOCKED", "finding_count": 3, "findings_truncated": False, "findings": [f1]}
+            if lane == "claude":
+                return {"found": True, "verdict": "PASS", "finding_count": 0, "findings_truncated": False, "findings": []}
+            return {"found": False}
+
+        with mock.patch.object(obs.mcp_server, "audit_verdict_get", side_effect=_cache_count_mismatch):
+            res2 = obs.mower_pr_status(repo="owner/repo", pr=31, pr_fetcher=base_pr, cache_root="/tmp/cache")
+        self.assertFalse(res2["coverage_complete"])
+        by_lane = {lv["lane"]: lv for lv in res2["lane_verdicts"]}
+        self.assertEqual((by_lane["codex"]["findings_truncated"], by_lane["codex"]["finding_count"], by_lane["claude"]["findings_truncated"]), (True, 3, False))
+
+        with mock.patch.object(obs.mcp_server, "audit_verdict_get", side_effect=lambda *a, **kw: {"found": True, "verdict": "BLOCKED", "finding_count": 0, "findings_truncated": False, "findings": []} if a[3] == "codex" else {"found": False}):
+            res3 = obs.mower_pr_status(repo="owner/repo", pr=32, pr_fetcher=base_pr, cache_root="/tmp/cache")
+        self.assertFalse(res3["coverage_complete"])
+        self.assertTrue(res3["lane_verdicts"][0]["findings_truncated"])
+
+        with mock.patch.object(obs.mcp_server, "audit_verdict_get", side_effect=obs.mcp_server.VerdictLookupError("INVALID_ARTIFACT", "corrupt")):
+            res4 = obs.mower_pr_status(repo="owner/repo", pr=33, pr_fetcher=base_pr, cache_root="/tmp/cache")
+        self.assertEqual((res4["coverage_complete"], res4["coverage"]["reason"]), (False, "truncated"))
+
+        with mock.patch.object(obs.mcp_server, "audit_verdict_get", side_effect=obs.mcp_server.VerdictLookupError("PATH_TRAVERSAL", "bad path")):
+            with self.assertRaises(obs.mcp_server.VerdictLookupError):
+                obs.mower_pr_status(repo="owner/repo", pr=34, pr_fetcher=base_pr, cache_root="/tmp/cache")
+
+    def test_check_run_requires_exact_head_sha_validation(self) -> None:
+        base_cr = {"id": 10, "name": "code-mower/audit/claude", "status": "completed", "conclusion": "success", "app": {"slug": "code-mower-gate"}, "output": {"title": "PR #40 claude audit - pass"}}
+        self.assertFalse(obs._check_run_matches_pr(base_cr, 40, SHA_CUR))
+        self.assertFalse(obs._check_run_matches_pr({**base_cr, "head_sha": None}, 40, SHA_CUR))
+        self.assertFalse(obs._check_run_matches_pr({**base_cr, "head_sha": "not-a-sha"}, 40, SHA_CUR))
+        self.assertFalse(obs._check_run_matches_pr({**base_cr, "head_sha": SHA_OLD}, 40, SHA_CUR))
+        self.assertFalse(obs._check_run_matches_pr({**base_cr, "head_sha": SHA_CUR, "pull_requests": [{"number": 40, "head": {"sha": SHA_OLD}}]}, 40, SHA_CUR))
+        self.assertTrue(obs._check_run_matches_pr({**base_cr, "head_sha": SHA_CUR, "pull_requests": [{"number": 40, "head": {"sha": SHA_CUR}}]}, 40, SHA_CUR))
+
+        def _gh_missing_sha(endpoint: str) -> object:
+            if endpoint.endswith("/statuses?per_page=100"):
+                return []
+            return {"check_runs": [base_cr, {**base_cr, "id": 11, "name": "code-mower/audit/codex", "head_sha": SHA_OLD, "output": {"title": "PR #40 codex audit - pass"}}]}
+
+        with mock.patch.object(obs, "_gh_get_json", side_effect=_gh_missing_sha), mock.patch.object(obs.audit_findings, "fetch_audit_findings", side_effect=obs.audit_findings.AuditFindingsError("NO_VERDICTS_FOUND", "none")):
+            hyd = obs._hydrate_pr_from_gh("owner/repo", {"head": {"sha": SHA_CUR, "ref": "f"}, "base": {"repo": {"id": 5}}, "title": "t", "labels": []}, 40)
+        self.assertEqual(hyd["lane_verdicts"], [])
+
+    def test_current_cloud_gate_failures_override_cached_verdicts(self) -> None:
+        table = "### Findings\n\n| ID | Severity | File | Line | Title |\n| --- | --- | --- | --- | --- |\n| codex:live1 | P1 | `src/gate.py` | 42 | Live cloud gate failure |"
+
+        def _gh_cloud_fail(endpoint: str) -> object:
+            if endpoint.endswith("/statuses?per_page=100"):
+                return [{"context": "code-mower/gate", "state": "failure", "description": "Audit blocked", "creator": {"login": "code-mower-gate[bot]"}}]
+            return {"check_runs": [
+                {"id": 20, "name": "code-mower/audit/codex", "status": "completed", "conclusion": "failure", "head_sha": SHA_CUR, "app": {"slug": "code-mower-gate"}, "output": {"title": "PR #50 codex audit - blocked", "summary": "PR #50 codex audit - blocked. Findings: 1. Digest: " + "0" * 64, "text": table}},
+                {"id": 21, "name": "code-mower/audit/claude", "status": "in_progress", "conclusion": None, "head_sha": SHA_CUR, "app": {"slug": "code-mower-gate"}, "output": {"title": "PR #50 claude audit - pending"}},
+            ]}
+
+        cached_af = {"lanes": [{"lane": "codex", "verdict": "PASS", "findings_available": True, "findings_truncated": False}, {"lane": "claude", "verdict": "PASS", "findings_available": True, "findings_truncated": False}], "findings": []}
+        pr_obj = {"head": {"sha": SHA_CUR, "ref": "feat"}, "base": {"repo": {"id": 8}}, "title": "Live fail", "labels": []}
+        with mock.patch.object(obs, "_gh_get_json", side_effect=_gh_cloud_fail), mock.patch.object(obs.audit_findings, "fetch_audit_findings", return_value=cached_af), mock.patch.object(obs.mcp_server, "audit_verdict_get", side_effect=lambda _r, _p, _s, ln, **_kw: {"found": True, "verdict": "PASS", "findings": [], "finding_count": 0, "findings_truncated": False} if ln in {"codex", "claude"} else {"found": False}):
+            st = obs.mower_pr_status(repo="owner/repo", pr=50, pr_fetcher=lambda r, p: obs._hydrate_pr_from_gh(r, pr_obj, p, cache_root="/tmp/c"), cache_root="/tmp/c")
+        self.assertEqual((st["gate_state"], st["passing_lanes"], st["blocking_lanes"], st["coverage_complete"]), ("needs_fix", [], ["codex"], True))
+        self.assertEqual([(b["finding_id"], b["severity"], b["file"]) for b in st["active_blockers"]], [("codex:live1", "P1", "src/gate.py")])
+        self.assertEqual({lv["lane"]: lv["verdict"] for lv in st["lane_verdicts"]}, {"codex": "blocked", "claude": "pending"})
+
+        def _gh_status_fail(endpoint: str) -> object:
+            if endpoint.endswith("/statuses?per_page=100"):
+                return [{"context": "code-mower/audit/codex", "state": "failure", "creator": {"login": "code-mower-gate[bot]"}}]
+            return {"check_runs": []}
+
+        with mock.patch.object(obs, "_gh_get_json", side_effect=_gh_status_fail), mock.patch.object(obs.audit_findings, "fetch_audit_findings", return_value=cached_af):
+            hyd = obs._hydrate_pr_from_gh("owner/repo", pr_obj, 50)
+        self.assertEqual(({lv["lane"]: lv["verdict"] for lv in hyd["lane_verdicts"]}["codex"], hyd["coverage_truncated"]), ("blocked", True))
+
+    def test_cloud_gate_blocking_findings_surface_in_owner_queue(self) -> None:
+        table_full = "### Findings\n\n| ID | Severity | File | Line | Title | Fix Hint |\n| --- | --- | --- | --- | --- | --- |\n| codex:f2 | P2 | `src/b.py` | 20 | Minor bug | Fix B |\n| codex:f1 | P1 | `src/a.py` | 10 | Major bug | Fix A |\n| codex:f3 | P3 | `src/c.py` | 30 | Nit | - |"
+        table_trunc = "### Findings\n\n| ID | Severity | File | Line | Title |\n| --- | --- | --- | --- | --- |\n| codex:t1 | P0 | `src/x.py` | 5 | Critical |\n\nShowing 1 of 4 findings (truncated)."
+
+        def _run_hydrate(pr_num: int, gate_state_gh: str, cr: dict) -> dict:
+            def _gh(endpoint: str) -> object:
+                if endpoint.endswith("/statuses?per_page=100"):
+                    return [{"context": "code-mower/gate", "state": gate_state_gh, "description": "Audit blocked" if gate_state_gh == "failure" else "Passed", "creator": {"login": "code-mower-gate[bot]"}}]
+                return {"check_runs": [cr]}
+            with mock.patch.object(obs, "_gh_get_json", side_effect=_gh), mock.patch.object(obs.audit_findings, "fetch_audit_findings", side_effect=obs.audit_findings.AuditFindingsError("NO_VERDICTS_FOUND", "none")):
+                return obs._hydrate_pr_from_gh("owner/repo", {"head": {"sha": SHA_CUR, "ref": "f"}, "base": {"repo": {"id": 9}}, "title": f"PR {pr_num}", "labels": []}, pr_num)
+
+        pr_full = _run_hydrate(60, "failure", {"id": 1, "name": "code-mower/audit/codex", "status": "completed", "conclusion": "failure", "head_sha": SHA_CUR, "app": {"slug": "code-mower-gate"}, "output": {"title": "PR #60 codex audit - blocked", "summary": "PR #60 codex audit - blocked. Findings: 3. Digest: " + "0" * 64, "text": table_full}})
+        pr_trunc = _run_hydrate(61, "failure", {"id": 2, "name": "code-mower/audit/codex", "status": "completed", "conclusion": "failure", "head_sha": SHA_CUR, "app": {"slug": "code-mower-gate"}, "output": {"title": "PR #61 codex audit - blocked", "summary": "PR #61 codex audit - blocked. Findings: 4. Digest: " + "0" * 64, "text": table_trunc}})
+        pr_no_text = _run_hydrate(62, "failure", {"id": 3, "name": "code-mower/audit/codex", "status": "completed", "conclusion": "timed_out", "head_sha": SHA_CUR, "app": {"slug": "code-mower-gate"}, "output": {"title": "PR #62 codex audit - blocked", "summary": "Timed out"}})
+        pr_waived = _run_hydrate(63, "success", {"id": 4, "name": "code-mower/audit/codex", "status": "completed", "conclusion": "failure", "head_sha": SHA_CUR, "app": {"slug": "code-mower-gate"}, "output": {"title": "PR #63 codex audit - blocked", "summary": "PR #63 codex audit - blocked. Findings: 3. Digest: " + "0" * 64, "text": table_full}})
+
+        self.assertFalse(pr_full["coverage_truncated"])
+        self.assertTrue(pr_trunc["coverage_truncated"] and pr_no_text["coverage_truncated"])
+        needs_full = obs.mower_needs_you(repos=["owner/repo"], pr_list_fetcher=lambda _r: [pr_full, pr_waived])
+        self.assertEqual((needs_full["coverage"]["complete"], [it["pr"] for it in needs_full["items"]]), (True, [60]))
+        self.assertEqual((needs_full["items"][0]["highest_blocker_severity"], [b["finding_id"] for b in needs_full["items"][0]["active_blockers"]]), ("P1", ["codex:f1", "codex:f2"]))
+
+        needs_all = obs.mower_needs_you(repos=["owner/repo"], pr_list_fetcher=lambda _r: [pr_full, pr_trunc, pr_no_text, pr_waived])
+        self.assertEqual((needs_all["coverage"]["complete"], [it["pr"] for it in needs_all["items"]]), (False, [61, 60, 62]))
+        self.assertEqual(needs_all["items"][0]["highest_blocker_severity"], "P0")
+        self.assertIn("[blocked]", needs_all["markdown"])
+
+    def test_preflight_hardening_finding_ids_identities_reruns_shared_head_and_cache(self) -> None:
+        # 1. Real 20-hex Cloud Gate finding IDs stay unredacted and distinct even with same summary; hosted bot slugs accepted; distinct product lanes preserved.
+        fid1, fid2 = "codex:95ee771037a105013aa6", "codex:3a82f96f5efc802ec77c"
+        table = f"### Findings\n\n| ID | Severity | File | Line | Title |\n| --- | --- | --- | --- | --- |\n| {fid1} | P2 | `src/a.py` | 10 | Same summary |\n| {fid2} | P2 | `src/b.py` | 20 | Same summary |"
+        summary_with_ref = f"PR #70 codex audit - blocked. Findings: 2. Digest: {'0' * 64}\n\nFollow-up to PR #1693 and PR #1708."
+        pr_obj = {"head": {"sha": SHA_CUR, "ref": "f"}, "base": {"repo": {"id": 9}}, "title": "Hardening", "labels": []}
+
+        def _gh_hardened(endpoint: str) -> object:
+            if endpoint.endswith("/statuses?per_page=100"):
+                return [{"context": "code-mower/gate", "state": "failure", "description": "Audit blocked", "creator": {"login": "code-mower-cloud-gate[bot]"}}]
+            if endpoint.endswith("/check-runs?per_page=100"):
+                return {"check_runs": [
+                    {"id": 100, "name": "code-mower/audit/claude", "status": "completed", "conclusion": "success", "completed_at": "2026-12-31T12:00:00Z", "head_sha": SHA_CUR, "app": {"slug": "code-mower-app"}, "output": {"title": "PR #70 claude audit - pass"}},
+                    {"id": 200, "name": "code-mower/audit/claude", "status": "queued", "conclusion": None, "started_at": None, "completed_at": None, "head_sha": SHA_CUR, "app": {"slug": "code-mower-app"}, "output": {"title": "PR #70 claude audit - pending"}},
+                    {"id": 150, "name": "code-mower/audit/codex", "status": "completed", "conclusion": "success", "head_sha": SHA_CUR, "app": {"slug": "code-mower-cloud-gate"}, "output": {"title": "PR #999 codex audit - pass"}},
+                    {"id": 160, "name": "code-mower/audit/grok-bot", "status": "completed", "conclusion": "failure", "head_sha": SHA_CUR, "app": {"slug": "code-mower-cloud-gate"}, "output": {"title": "PR #70 grok-bot audit - blocked", "summary": "Blocked"}},
+                    {"id": 161, "name": "code-mower/audit/cursor", "status": "completed", "conclusion": "success", "head_sha": SHA_CUR, "app": {"slug": "code-mower-cloud-gate"}, "output": {"title": "PR #70 cursor audit - pass"}},
+                ]}
+            if "check_name=code-mower%2Faudit%2Fcodex&filter=all" in endpoint:
+                return {"check_runs": [
+                    {"id": 140, "name": "code-mower/audit/codex", "status": "completed", "conclusion": "failure", "head_sha": SHA_CUR, "app": {"slug": "code-mower-cloud-gate"}, "output": {"title": "PR #70 codex audit - blocked", "summary": summary_with_ref, "text": table}},
+                ]}
+            return {"check_runs": []}
+
+        af_local = {
+            "lanes": [
+                {"lane": "claude", "verdict": "BLOCKED", "finding_count": 1, "findings_available": True, "findings_truncated": False},
+                {"lane": "grok-bot", "verdict": "BLOCKED", "finding_count": 1, "findings_available": True, "findings_truncated": False},
+                {"lane": "gemini", "verdict": "BLOCKED", "finding_count": 3, "findings_available": True, "findings_truncated": True},
+            ],
+            "findings": [
+                {"lane": "claude", "finding_id": "claude:abcdef123456", "severity": "P1", "file": "src/c.py", "summary": "Pending rerun blocker"},
+                {"lane": "grok-bot", "finding_id": "grok-bot:123456", "severity": "P2", "file": "src/g.py", "summary": "Old cached finding"},
+                {"lane": "gemini", "finding_id": "gemini:123456", "severity": "P2", "file": "src/m.py", "summary": "Cached truncated"},
+            ],
+        }
+        with mock.patch.object(obs, "_gh_get_json", side_effect=_gh_hardened), mock.patch.object(obs.audit_findings, "fetch_audit_findings", return_value=af_local) as af_mock:
+            st = obs.mower_pr_status(repo="owner/repo", pr=70, pr_fetcher=lambda r, p: obs._hydrate_pr_from_gh(r, pr_obj, p))
+        self.assertTrue(af_mock.call_args.kwargs.get("local_only"))
+        by_lane = {lv["lane"]: lv for lv in st["lane_verdicts"]}
+        self.assertEqual({k: v["verdict"] for k, v in by_lane.items()}, {"claude": "pending", "codex": "blocked", "grok-bot": "blocked", "cursor": "pass", "gemini": "blocked"})
+        self.assertEqual((by_lane["codex"]["finding_count"], by_lane["gemini"]["finding_count"], by_lane["grok-bot"]["findings_truncated"]), (2, 3, True))
+        blocker_ids = [b["finding_id"] for b in st["active_blockers"]]
+        self.assertEqual(set(blocker_ids), {"claude:abcdef123456", fid1, fid2, "gemini:123456"})
+        self.assertNotIn("grok-bot:123456", blocker_ids)
+        self.assertEqual((st["passing_lanes"], st["coverage_complete"]), (["cursor"], False))
+
+        # 2. Overlapping rerun (started_at precedence), stale gate success vs newer blocker, BLOCK cache verdict, total_count truncation, and pending additional-lane cached blockers.
+        def _gh_overlap_and_stale_gate(endpoint: str) -> object:
+            if endpoint.endswith("/statuses?per_page=100"):
+                return [{"context": "code-mower/gate", "state": "success", "updated_at": "2026-12-31T12:00:00Z", "creator": {"login": "code-mower-gate[bot]"}}]
+            return {"total_count": 3, "check_runs": [
+                {"id": 10, "name": "code-mower/audit/codex", "status": "completed", "conclusion": "success", "started_at": "2026-12-31T11:55:00Z", "completed_at": "2026-12-31T12:05:00Z", "head_sha": SHA_CUR, "app": {"slug": "code-mower-gate"}, "output": {"title": "PR #71 codex audit - pass"}},
+                {"id": 11, "name": "code-mower/audit/codex", "status": "completed", "conclusion": "failure", "started_at": "2026-12-31T12:01:00Z", "completed_at": "2026-12-31T12:04:00Z", "head_sha": SHA_CUR, "app": {"slug": "code-mower-gate"}, "output": {"title": "PR #71 codex audit - blocked", "summary": f"PR #71 codex audit - blocked. Findings: 2. Digest: {'0' * 64}", "text": table}},
+                {"id": 12, "name": "code-mower/audit/gemini", "status": "in_progress", "conclusion": None, "started_at": "2026-12-31T12:02:00Z", "head_sha": SHA_CUR, "app": {"slug": "code-mower-gate"}, "output": {"title": "PR #71 gemini audit - pending"}},
+            ]}
+
+        with mock.patch.object(obs, "_gh_get_json", side_effect=_gh_overlap_and_stale_gate), mock.patch.object(obs.audit_findings, "fetch_audit_findings", side_effect=obs.audit_findings.AuditFindingsError("NO_VERDICTS_FOUND", "none")), mock.patch.object(obs.mcp_server, "audit_verdict_get", side_effect=lambda _r, _p, _s, ln, **_kw: {"found": True, "verdict": "BLOCK", "finding_count": 1, "findings_truncated": False, "findings": [{"finding_id": "gemini:deadbeef", "severity": "P1", "summary": "Pending lane blocker"}]} if ln == "gemini-cli" else {"found": False}):
+            st2 = obs.mower_pr_status(repo="owner/repo", pr=71, pr_fetcher=lambda r, p: obs._hydrate_pr_from_gh(r, pr_obj, p), cache_root="/tmp/c")
+        self.assertEqual((st2["gate_state"], st2["coverage_complete"]), ("needs_fix", False))
+        self.assertEqual({b["finding_id"] for b in st2["active_blockers"]}, {fid1, fid2, "gemini:deadbeef"})
+
+        # 3. Unresolved gate failure with only cached passes still surfaces in owner queue with incomplete coverage; BLOCK cache verdict with empty findings marks truncated.
+        with mock.patch.object(obs, "_gh_get_json", side_effect=lambda ep: [{"context": "code-mower/gate", "state": "failure", "description": "Gate failed", "creator": {"login": "code-mower-gate[bot]"}}] if ep.endswith("/statuses?per_page=100") else {"check_runs": []}), mock.patch.object(obs.audit_findings, "fetch_audit_findings", return_value={"lanes": [{"lane": "codex", "verdict": "PASS", "findings_available": True, "findings_truncated": False}], "findings": []}):
+            hyd_fail = obs._hydrate_pr_from_gh("owner/repo", pr_obj, 72)
+        needs_fail = obs.mower_needs_you(repos=["owner/repo"], pr_list_fetcher=lambda _r: [hyd_fail])
+        self.assertEqual((hyd_fail["coverage_truncated"], [it["pr"] for it in needs_fail["items"]]), (True, [72]))
+        with mock.patch.object(obs.mcp_server, "audit_verdict_get", side_effect=lambda *a, **kw: {"found": True, "verdict": "BLOCK", "finding_count": 0, "findings_truncated": False, "findings": []} if a[3] == "codex" else {"found": False}):
+            st_blk = obs.mower_pr_status(repo="owner/repo", pr=73, pr_fetcher=lambda r, p: {"repo": r, "repo_id": 1, "pr": p, "head_sha": SHA_CUR, "lane_verdicts": []}, cache_root="/tmp/c")
+        self.assertEqual((st_blk["gate_state"], st_blk["coverage_complete"]), ("needs_fix", False))
+
 
 if __name__ == "__main__":
     unittest.main()
