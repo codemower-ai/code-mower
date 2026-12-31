@@ -400,3 +400,118 @@ class RenderReleaseActiveDocDriftTests(unittest.TestCase):
         with self.assertRaises(SystemExit) as cm:
             render_release.main(["--repo", str(repo), "--check", "--write"])
         self.assertNotEqual(cm.exception.code, 0)
+
+    def test_security_md_and_v2_onboarding_active_pins_sync_and_preserve_history(self) -> None:
+        repo = self._make_repo("4.2.0")
+        (repo / "SECURITY.md").write_text(
+            "# Security Policy\n\n"
+            "Security fixes target the latest published 4.x release (v4.2.0) and `main`.\n"
+            "- Hosted Slack is opt-in. `v4.2.0` retains the basic Slack control surface\n"
+            "  introduced in `v1.5.0`, limited to one private workspace.\n"
+            "python scripts/fresh_clone_rehearsal.py --python python3.12 --json\n",
+            encoding="utf-8",
+        )
+        (repo / "docs/v2-zero-workflow-onboarding.md").write_text(
+            "# Code Mower v2.0 Zero-Workflow Onboarding & Policy Guide\n\n"
+            "Verify the v4.2.0 tag and `code-mower==4.2.0` on PyPI.\n"
+            "check runs only; v4.0 dropped legacy comments. In `v4.1.0`, wildcards landed.\n"
+            "As of `v3.0.0`, `code-mower init` emits `.code-mower/policy.yml`.\n"
+            "copied Code Mower workflows before\n"
+            "upgrading an enforced Cloud Gate instance to `v4.2.0` (`v4.0+` Cloud Gate drops\n"
+            "v1 `code-mower.yml` parsing).\n"
+            "  max_budget_usd: \"5.00\"\n"
+            "since `v4.1.0`, Cloud Gate reads `.code-mower/policy.yml` exclusively.\n"
+            "code-mower upgrade --fleet --worker-host <worker-host> --version 4.2.0\n"
+            "code-mower upgrade --fleet --worker-host <worker-host> --version 4.2.0 --apply\n",
+            encoding="utf-8",
+        )
+        (repo / "docs/docs-manifest.yml").write_text(yaml.safe_dump({"documents": [
+            {"path": "docs/install.md", "status": "canonical"},
+            {"path": "docs/pypi-release.md", "status": "canonical"},
+            {"path": "docs/v2-zero-workflow-onboarding.md", "status": "canonical"},
+        ]}), encoding="utf-8")
+        self.assertEqual(render_release.render(repo, check=True), [])
+
+        for rel in ("docs/v421-release-notes.md", "docs/v421-qualification.md", "docs/v421-release-runbook.md"):
+            (repo / rel).write_text("synthetic\n", encoding="utf-8")
+        (repo / "pyproject.toml").write_text('[project]\nname = "code-mower"\nversion = "4.2.1"\n', encoding="utf-8")
+        manifest = yaml.safe_load((repo / release_metadata.MANIFEST_PATH).read_text(encoding="utf-8"))
+        manifest.update(
+            version="4.2.1", previous_version="4.2.0", tag="v4.2.1", package_spec="code-mower==4.2.1",
+            documents={**manifest["documents"], "notes": "docs/v421-release-notes.md", "qualification": "docs/v421-qualification.md", "runbook": "docs/v421-release-runbook.md"},
+        )
+        (repo / release_metadata.MANIFEST_PATH).write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
+
+        hits = render_release.find_active_doc_version_drift(repo, "4.2.1")
+        for needle in (
+            "SECURITY.md:3: stale security-supported-version '4.x (v4.2.0)'",
+            "SECURITY.md:4: stale security-slack-surface '4.2.0'",
+            "docs/v2-zero-workflow-onboarding.md:3: stale package-spec '4.2.0'",
+            "docs/v2-zero-workflow-onboarding.md:3: stale verify-tag-and-spec '4.2.0'",
+            "docs/v2-zero-workflow-onboarding.md:7: stale cloud-gate-upgrade-target '4.2.0'",
+            "docs/v2-zero-workflow-onboarding.md:11: stale cli-version-flag '4.2.0'",
+            "docs/v2-zero-workflow-onboarding.md:12: stale cli-version-flag '4.2.0'",
+        ):
+            self.assertTrue(any(needle in h for h in hits), f"missing {needle!r} in {hits}")
+
+        with self.assertRaisesRegex(ValueError, "active-doc version drift detected"):
+            render_release.render(repo, check=True)
+        changed = render_release.render(repo, check=False)
+        self.assertEqual(
+            changed,
+            ["README.md", "SECURITY.md", "docs/install.md", "docs/pypi-release.md", "docs/v2-zero-workflow-onboarding.md"],
+        )
+        self.assertEqual((render_release.render(repo, check=False), render_release.render(repo, check=True)), ([], []))
+
+        sec_text = (repo / "SECURITY.md").read_text(encoding="utf-8")
+        self.assertNotIn("4.2.0", sec_text)
+        for expected in (
+            "latest published 4.x release (v4.2.1) and `main`.",
+            "`v4.2.1` retains the basic Slack control surface",
+            "introduced in `v1.5.0`",
+            "python3.12",
+        ):
+            self.assertIn(expected, sec_text)
+
+        v2_text = (repo / "docs/v2-zero-workflow-onboarding.md").read_text(encoding="utf-8")
+        self.assertNotIn("4.2.0", v2_text)
+        for expected in (
+            "# Code Mower v2.0 Zero-Workflow",
+            "Verify the v4.2.1 tag and `code-mower==4.2.1`",
+            "v4.0 dropped",
+            "In `v4.1.0`",
+            "As of `v3.0.0`",
+            "upgrading an enforced Cloud Gate instance to `v4.2.1` (`v4.0+`",
+            'max_budget_usd: "5.00"',
+            "since `v4.1.0`",
+            "--version 4.2.1\n",
+            "--version 4.2.1 --apply\n",
+        ):
+            self.assertIn(expected, v2_text)
+
+        # allow_root_docs allowlists only README.md and SECURITY.md, and symlinked SECURITY.md fails closed.
+        resolved_repo = repo.resolve()
+        self.assertEqual(
+            render_release._resolve_doc_path(resolved_repo, Path("SECURITY.md"), allow_root_docs=True),
+            resolved_repo / "SECURITY.md",
+        )
+        for forbidden_root in ("CONTRIBUTING.md", "pyproject.toml"):
+            self.assertRaisesRegex(
+                ValueError, "must be a docs/\\*\\.md file",
+                render_release._resolve_doc_path, resolved_repo, Path(forbidden_root), allow_root_docs=True,
+            )
+        (repo / "SECURITY.md").unlink()
+        (repo / "SECURITY.md").symlink_to(repo / "README.md")
+        self.assertRaisesRegex(ValueError, "refusing symlinked path", render_release.render, repo, check=True)
+
+    def test_real_repo_security_and_v2_onboarding_leave_zero_stale_pins_on_bump(self) -> None:
+        current = release_metadata.load_release_metadata(ROOT).version
+        bumped = "99.9.9"
+        for rel in ("SECURITY.md", "docs/v2-zero-workflow-onboarding.md"):
+            orig = (ROOT / rel).read_text(encoding="utf-8")
+            rewritten, findings = render_release._scan_and_rewrite_doc(orig, rel, bumped)
+            self.assertTrue(findings, f"expected active pins to be detected in {rel}")
+            self.assertNotIn(current, rewritten, f"unrewritten {current!r} remained in {rel}")
+            self.assertIn(bumped, rewritten)
+            if rel == "SECURITY.md":
+                self.assertIn("latest published 99.x release (current release line: v99.9.9) and `main`.", rewritten)

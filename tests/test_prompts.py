@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+from pathlib import Path
 import unittest
 
-from code_mower import prompts
+from code_mower import codex_audit_pr, prompts, threat_model
+from code_mower.managed_reviewer import adapters as managed_adapters
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 class PromptDoctrineTests(unittest.TestCase):
@@ -55,6 +59,38 @@ class PromptDoctrineTests(unittest.TestCase):
         self.assertIn("MUST be classified as P3 (advisory, non-blocking), NEVER blocking P0-P2", normalized_prompt)
         self.assertIn("Delta / fix-round anti-ratchet:", normalized_prompt)
         self.assertIn("do NOT invent new speculative hardening P2s", normalized_prompt)
+
+    def test_core_trust_invariants_are_p1_non_graduating_in_rubrics_and_security_md(self) -> None:
+        base_audit = prompts.load_review_prompt(("base-audit",))
+        security_md_path = REPO_ROOT / "docs/SECURITY.md"
+        security_md_bytes = security_md_path.read_bytes()
+        self.assertLess(len(security_md_bytes), threat_model.MAX_THREAT_MODEL_BYTES)
+        security_md = security_md_bytes.decode("utf-8")
+
+        invariants = (
+            "author-exclusion bypass",
+            "exact-head verification bypass",
+            "authn/authz or publisher-trust bypass",
+            "workspace/path containment escape",
+            "false complete coverage / false all-clear",
+            "secret/credential exposure",
+            "financial/budget accounting integrity",
+        )
+        sources = (
+            ("base-audit.md", base_audit),
+            ("CODEX_P2_VS_P3_RUBRIC", codex_audit_pr.CODEX_P2_VS_P3_RUBRIC),
+            ("managed_reviewer._SYSTEM_PROMPT", managed_adapters._SYSTEM_PROMPT),
+            ("docs/SECURITY.md", security_md),
+        )
+        for name, text in sources:
+            with self.subTest(source=name):
+                normalized = " ".join(text.split()).lower()
+                plain = normalized.replace("`", "").replace("*", "")
+                self.assertIn("p2_round_limit", normalized)
+                self.assertIn("p1 (blocker, non-graduating)", plain)
+                self.assertIn("never p2", plain)
+                for invariant in invariants:
+                    self.assertIn(invariant, normalized)
 
 
 if __name__ == "__main__":
