@@ -253,10 +253,15 @@ def _match_targets(target_paths: Sequence[str], changes: Mapping[str, set[str]])
     return [{"path": p, "states": sorted(matched[p])} for p in sorted(matched)]
 
 
-def check_overlap(*, repo: str | None = None, workspace_root: str | Path | None = None, mode: str = "auto", paths: Sequence[str] | None = None, base_ref: str | None = None, mcp_roots: Sequence[Any] | None = None, allowed_roots: Sequence[Path | str] | None = None, fleet_config: Path | None = None, env: Mapping[str, str] | None = None, home: Path | None = None, cwd: str | Path | None = None, open_prs_fetcher: OpenPrsFetcher | None = None, include_open_prs: bool = True, git_timeout: float = DEFAULT_GIT_TIMEOUT, gh_timeout: float = DEFAULT_GH_TIMEOUT) -> dict[str, Any]:
+def check_overlap(*, repo: str | None = None, workspace_root: str | Path | None = None, mode: str = "auto", paths: Sequence[str] | None = None, base_ref: str | None = None, branch: str | None = None, mcp_roots: Sequence[Any] | None = None, allowed_roots: Sequence[Path | str] | None = None, fleet_config: Path | None = None, env: Mapping[str, str] | None = None, home: Path | None = None, cwd: str | Path | None = None, open_prs_fetcher: OpenPrsFetcher | None = None, include_open_prs: bool = True, git_timeout: float = DEFAULT_GIT_TIMEOUT, gh_timeout: float = DEFAULT_GH_TIMEOUT) -> dict[str, Any]:
     """Advisory read-only overlap check across registered clones, worktrees, local/remote branches, and open PRs."""
     if mode not in VALID_OVERLAP_MODES:
         raise ValueError(f"unsupported overlap mode {mode!r}; expected one of {', '.join(sorted(VALID_OVERLAP_MODES))}")
+    branch_ref: str | None = None
+    if branch is not None:
+        if not isinstance(branch, str) or not _is_safe_ref(branch.strip()):
+            raise ValueError("branch must be a safe git ref")
+        branch_ref = branch.strip()
     eff_env = os.environ if env is None else env
     registry = load_fleet_clone_registry(fleet_config=fleet_config, env=eff_env, home=home)
     ws = resolve_workspace(repo=repo, workspace_root=workspace_root, mcp_roots=mcp_roots, allowed_roots=allowed_roots, env=eff_env, cwd=cwd, fleet_registry=registry, timeout=git_timeout)
@@ -264,6 +269,8 @@ def check_overlap(*, repo: str | None = None, workspace_root: str | Path | None 
     self_root = Path(ws["workspace_root"]).resolve() if ws.get("ok") and ws.get("workspace_root") else None
     br_proc = run_readonly_git(self_root, ["symbolic-ref", "--quiet", "--short", "HEAD"], timeout=git_timeout, env=eff_env) if self_root is not None else None
     self_branch = (br_proc.stdout or "").strip() or None if (br_proc is not None and br_proc.returncode == 0) else None
+    eff_self_branch = branch_ref or self_branch
+    skip_self_wt = branch_ref is None or branch_ref == self_branch
     warnings = list(registry.warnings) + ([registry.error] if registry.error else [])
     scan_had_errors = registry.error is not None or bool(registry.warnings)
 
@@ -296,7 +303,7 @@ def check_overlap(*, repo: str | None = None, workspace_root: str | Path | None 
                 warnings.append("self_base_ref_unresolved")
                 scan_had_errors = True
             else:
-                br_changes, err = _collect_branch_diff_changes(self_root, self_base, "HEAD", timeout=git_timeout, env=eff_env)
+                br_changes, err = _collect_branch_diff_changes(self_root, self_base, branch_ref or "HEAD", timeout=git_timeout, env=eff_env)
                 if err:
                     warnings.append(f"self_{err}")
                     scan_had_errors = True
@@ -326,7 +333,7 @@ def check_overlap(*, repo: str | None = None, workspace_root: str | Path | None 
             wt_path, wt_branch = wt["resolved_path"], wt.get("branch")
             if wt_branch:
                 checked_out_full.add(f"refs/heads/{wt_branch}")
-            if wt_path in seen_worktrees or wt.get("bare") or (self_root is not None and wt_path == self_root):
+            if wt_path in seen_worktrees or wt.get("bare") or (skip_self_wt and self_root is not None and wt_path == self_root):
                 seen_worktrees.add(wt_path)
                 continue
             seen_worktrees.add(wt_path)
@@ -358,7 +365,7 @@ def check_overlap(*, repo: str | None = None, workspace_root: str | Path | None 
                 if full_ref in {"refs/remotes/origin/HEAD", base_full} or full_ref in checked_out_full:
                     continue
                 branch_label = short_name.removeprefix("origin/") if kind == "remote_branch" else short_name
-                if kind == "remote_branch" and self_root is not None and self_branch and branch_label == self_branch:
+                if self_root is not None and eff_self_branch and branch_label == eff_self_branch and (kind == "remote_branch" or clone_path == self_root):
                     continue
                 br_changes, diff_err = _collect_branch_diff_changes(clone_path, clone_base, full_ref, timeout=git_timeout, env=eff_env)
                 if diff_err:
@@ -376,7 +383,7 @@ def check_overlap(*, repo: str | None = None, workspace_root: str | Path | None 
     warnings.extend(pr_warns)
     for pr in open_prs:
         pr_branch = pr.get("headRefName") if isinstance(pr.get("headRefName"), str) else None
-        is_same_repo_self = self_root is not None and self_branch and pr_branch == self_branch and pr.get("isCrossRepository") is False
+        is_same_repo_self = self_root is not None and eff_self_branch and pr_branch == eff_self_branch and pr.get("isCrossRepository") is False
         if is_same_repo_self:
             continue
         pr_paths, files_complete = _pr_changed_paths(pr)

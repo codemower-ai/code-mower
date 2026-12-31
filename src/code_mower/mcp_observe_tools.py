@@ -24,6 +24,7 @@ _SHA40_RE, _REPO_ID_RE, _ACTION_RE = re.compile(r"^[0-9a-f]{40}\Z"), re.compile(
 _SEV_RANK, _PASS_VERDICTS, _BLOCKED_VERDICTS = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}, frozenset({"pass", "passed", "success"}), frozenset({"blocked", "fail", "failed", "failure", "error"})
 _NON_BLOCKING_READY_LANE_STATES = _PASS_VERDICTS | frozenset({"excluded", "skipped"})
 _TRUSTED_GATE_CREATORS = frozenset({"code-mower-gate[bot]", "code-mower[bot]", "github-actions[bot]"})
+_TRUSTED_AUDIT_CREATORS, _TRUSTED_CLOUD_APPS = frozenset({"code-mower-gate[bot]", "code-mower[bot]"}), frozenset({"code-mower-gate", "code-mower"})
 _CANONICAL_CACHE_LANES = tuple(sorted({c for c, _ in mcp_server.ALLOWED_LANES.values()}))
 _OWNER_HOLD_TOKENS = ("protected_path", "protected path", "p2_round_limit", "p2 cap", "p2 round", "p2_waiver", "owner check-in", "owner_approval", "owner approval", "owner_decision", "owner decision", "owner_hold", "owner hold", "test_integrity_guard", "test integrity")
 _BASELINE_PROTECTED_PATHS = (*DEFAULT_PROTECTED_PATH_PREFIXES, "code-mower.yml", "docs/CODEOWNERS")
@@ -96,24 +97,40 @@ def _hydrate_pr_from_gh(repo: str, obj: Mapping[str, Any], pr_num: int, *, cache
                 truncated = True
         seen_lanes = {lv["lane"] for lv in lane_verdicts}
         for st in trusted_st:
+            creator_login = str((st.get("creator") or {}).get("login") or "").strip().lower()
             ctx = str(st.get("context") or "").strip().lower()
-            if ctx.startswith("code-mower/audit/") and (ln := ctx.removeprefix("code-mower/audit/")) and ln not in seen_lanes:
+            if creator_login in _TRUSTED_AUDIT_CREATORS and ctx.startswith("code-mower/audit/") and (ln := ctx.removeprefix("code-mower/audit/")) and ln not in seen_lanes:
                 sval = str(st.get("state") or "pending").lower()
                 verdict = "pass" if sval == "success" else ("blocked" if sval in {"failure", "error"} else "pending")
                 lane_verdicts.append({"lane": ln, "verdict": verdict, "head_sha": head_sha})
                 seen_lanes.add(ln)
                 truncated = truncated or (verdict == "blocked")
+        try:
+            cr_resp = _gh_get_json(f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100")
+            cr_items = _seq_maps(cr_resp.get("check_runs")) if isinstance(cr_resp, Mapping) else []
+            truncated = truncated or len(cr_items) >= 100
+            for cr in cr_items:
+                app_slug = str((cr.get("app") or {}).get("slug") or "").strip().lower() if isinstance(cr.get("app"), Mapping) else ""
+                cname = str(cr.get("name") or "").strip().lower()
+                if app_slug in _TRUSTED_CLOUD_APPS and cname.startswith("code-mower/audit/") and (ln := cname.removeprefix("code-mower/audit/")) and ln not in seen_lanes:
+                    concl = str(cr.get("conclusion") or "").strip().lower()
+                    verdict = "pass" if concl == "success" else ("blocked" if concl in {"failure", "timed_out", "cancelled", "action_required"} else "pending")
+                    lane_verdicts.append({"lane": ln, "verdict": verdict, "head_sha": head_sha})
+                    seen_lanes.add(ln)
+                    truncated = truncated or (verdict == "blocked")
+        except Exception:  # noqa: BLE001
+            truncated = True
     return {"repo": repo, "repo_id": repo_id, "pr": pr_num, "head_sha": head_sha, "title": obj.get("title") or "", "branch": head.get("ref") or "", "gate_state": gate_state, "gate_authoritative": bool(gate), "holds": [desc] if (desc and state_raw != "success") else ([] if not owner_hold else ["owner_hold_label"]), "lane_verdicts": lane_verdicts, "findings": findings, "coverage_truncated": truncated}
 
 def _default_pr_fetcher(repo: str, pr: int, *, cache_root: Path | str | None = None) -> dict[str, Any]:
     if not isinstance(pr_obj := _gh_get_json(f"repos/{repo}/pulls/{pr}"), Mapping):
         raise RuntimeError("unexpected PR payload from GitHub API")
     return _hydrate_pr_from_gh(repo, pr_obj, pr, cache_root=cache_root)
-def _default_pr_list_fetcher(repo: str) -> list[dict[str, Any]]:
+def _default_pr_list_fetcher(repo: str, *, cache_root: Path | str | None = None) -> list[dict[str, Any]]:
     if not isinstance(raw := _gh_get_json(f"repos/{repo}/pulls?state=open&per_page=100"), list):
         raise RuntimeError("unexpected pull list payload from GitHub API")
     valid = [it for it in raw if isinstance(it, Mapping) and type(it.get("number")) is int and it["number"] >= 1]
-    rows = [_hydrate_pr_from_gh(repo, it, it["number"]) for it in valid[:MAX_FLEET_PRS_PER_REPO]]
+    rows = [_hydrate_pr_from_gh(repo, it, it["number"], cache_root=cache_root) for it in valid[:MAX_FLEET_PRS_PER_REPO]]
     if (len(raw) >= 100 or len(valid) > MAX_FLEET_PRS_PER_REPO) and rows:
         rows[0]["coverage_truncated"] = True
     return rows
@@ -281,7 +298,7 @@ def mower_pr_status(*, repo: str, pr: int, head_sha: str | None = None, pr_fetch
     lines = [f"### PR #{pr_num} ({safe_repo}) — `{ev['gate_state']}`", f"- HEAD: `{ev['head_sha'] or 'unknown'}` | Active blockers: {len(ev['active_blockers'])} | Stale excluded: {len(ev['stale_verdicts']) + len(ev['stale_findings'])}", f"- PR: https://github.com/{safe_repo}/pull/{pr_num}", *([f"- Owner action: {ev['next_action']['url']}"] if ev["next_action"] else ())]
     return _envelope({**ev, "offline": False, "coverage_complete": complete, "coverage": {"complete": complete, **({"reason": reason} if reason else {})}}, "\n".join(lines))
 
-def _scan_fleet_prs(*, repos: Sequence[str] | str | None, pr_list_fetcher: Callable[[str], Sequence[Mapping[str, Any]]] | None) -> tuple[list[dict[str, Any]], dict[str, Any], bool]:
+def _scan_fleet_prs(*, repos: Sequence[str] | str | None, pr_list_fetcher: Callable[[str], Sequence[Mapping[str, Any]]] | None, cache_root: Path | str | None = None) -> tuple[list[dict[str, Any]], dict[str, Any], bool]:
     if repos is not None:
         target_repos, cfg_err = doctor_fleet._parse_repo_list(repos), None
     elif "CODE_MOWER_FLEET_REPOS" in os.environ:
@@ -289,7 +306,8 @@ def _scan_fleet_prs(*, repos: Sequence[str] | str | None, pr_list_fetcher: Calla
     else:
         cfg, err = doctor_fleet._load_fleet_config(fleet_config=None, env=os.environ, home=None)
         target_repos, cfg_err = ([], _clean(err.message, max_chars=120)) if err is not None else (doctor_fleet._parse_repo_list(cfg.get("repos")), None)
-    fetcher, evaluated, failed_repos, offline, truncated = (_default_pr_list_fetcher if pr_list_fetcher is None else pr_list_fetcher), [], [], False, False
+    fetcher = (lambda r: _default_pr_list_fetcher(r, cache_root=cache_root)) if pr_list_fetcher is None else pr_list_fetcher
+    evaluated, failed_repos, offline, truncated = [], [], False, False
     for repo in target_repos:
         try:
             items = fetcher(repo)
@@ -306,17 +324,17 @@ def _scan_fleet_prs(*, repos: Sequence[str] | str | None, pr_list_fetcher: Calla
     reason = cfg_err or ("offline" if failed_repos else ("no_repos_configured" if not target_repos else ("truncated" if truncated else None)))
     return evaluated, {"repos_requested": len(target_repos), "repos_scanned": len(target_repos) - len(failed_repos), "failed_repos": failed_repos, "complete": complete, **({"reason": reason} if reason else {})}, offline
 
-def mower_needs_you(*, repos: Sequence[str] | str | None = None, pr_list_fetcher: Callable[[str], Sequence[Mapping[str, Any]]] | None = None) -> dict[str, Any]:
+def mower_needs_you(*, repos: Sequence[str] | str | None = None, pr_list_fetcher: Callable[[str], Sequence[Mapping[str, Any]]] | None = None, cache_root: Path | str | None = None) -> dict[str, Any]:
     """Scan fleet repos for open PRs needing owner action, sorting exact-HEAD P0->P1->P2 first."""
-    evaluated, coverage, offline = _scan_fleet_prs(repos=repos, pr_list_fetcher=pr_list_fetcher)
+    evaluated, coverage, offline = _scan_fleet_prs(repos=repos, pr_list_fetcher=pr_list_fetcher, cache_root=cache_root)
     items = [{"repo": ev["repo"], "repo_id": ev["repo_id"], "pr": ev["pr"], "head_sha": ev["head_sha"], "title": ev["title"], "gate_state": ev["gate_state"], "holds": ev["holds"], "highest_blocker_severity": ev["highest_blocker_severity"], "active_blockers": ev["active_blockers"], "stale_excluded_count": len(ev["stale_verdicts"]) + len(ev["stale_findings"]), "next_action": ev["next_action"] or build_owner_next_action(repo_id=ev["repo_id"], pr_number=ev["pr"])} for ev in evaluated if (ev["owner_action_needed"] or ev["active_blockers"])]
     items.sort(key=lambda it: (_SEV_RANK.get(str(it["highest_blocker_severity"]), 9), -len(it["active_blockers"]), it["repo"], it["pr"]))
     md = "\n".join([f"### Needs You ({len(items)} PR(s))", *[f"- `{it['repo']}#{it['pr']}` [{it['highest_blocker_severity'] or 'hold'}] `[untrusted title: {_md_escape(it['title'])}]` — {it['next_action']['url']}" for it in items[:20]], "- Dashboard: https://codemower.com/app", *([f"- Coverage incomplete ({coverage.get('reason', 'incomplete')})."] if not coverage["complete"] else ())])
     return _envelope({"offline": offline, "coverage": coverage, "count": len(items), "items": items}, md)
 
-def mower_fleet_prs(*, repos: Sequence[str] | str | None = None, pr_list_fetcher: Callable[[str], Sequence[Mapping[str, Any]]] | None = None) -> dict[str, Any]:
+def mower_fleet_prs(*, repos: Sequence[str] | str | None = None, pr_list_fetcher: Callable[[str], Sequence[Mapping[str, Any]]] | None = None, cache_root: Path | str | None = None) -> dict[str, Any]:
     """Cross-repo open PR readiness summary with stale-HEAD evidence marked superseded."""
-    evaluated, coverage, offline = _scan_fleet_prs(repos=repos, pr_list_fetcher=pr_list_fetcher)
+    evaluated, coverage, offline = _scan_fleet_prs(repos=repos, pr_list_fetcher=pr_list_fetcher, cache_root=cache_root)
     counts, prs, superseded_total = {"ready": 0, "waiting": 0, "needs_fix": 0, "needs_you": 0}, [], 0
     for ev in evaluated:
         readiness = ev["gate_state"] if ev["gate_state"] in counts else "waiting"

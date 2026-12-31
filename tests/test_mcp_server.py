@@ -528,7 +528,11 @@ class McpProtocolAndCliTests(unittest.TestCase):
         tools = listed["result"]["tools"]
         self.assertEqual(
             [tool["name"] for tool in tools],
-            ["audit_verdict_get", "gate", "calibration_report", "doctor", "policy_summary"],
+            [
+                "audit_verdict_get", "gate", "calibration_report", "doctor", "policy_summary",
+                "mower_context", "mower_needs_you", "mower_fleet_prs", "mower_pr_status",
+                "mower_check_overlap", "mower_work_in_progress", "mower_fleet_health", "mower_insights",
+            ],
         )
         for tool in tools:
             self.assertTrue(tool["annotations"]["readOnlyHint"])
@@ -669,7 +673,11 @@ class McpProtocolAndCliTests(unittest.TestCase):
             self.assertEqual(responses[1], {"jsonrpc": "2.0", "id": 2, "result": {}})
             self.assertEqual(
                 [t["name"] for t in responses[2]["result"]["tools"]],
-                ["audit_verdict_get", "gate", "calibration_report", "doctor", "policy_summary"],
+                [
+                    "audit_verdict_get", "gate", "calibration_report", "doctor", "policy_summary",
+                    "mower_context", "mower_needs_you", "mower_fleet_prs", "mower_pr_status",
+                    "mower_check_overlap", "mower_work_in_progress", "mower_fleet_health", "mower_insights",
+                ],
             )
             call_ok = responses[3]["result"]
             self.assertFalse(call_ok["isError"])
