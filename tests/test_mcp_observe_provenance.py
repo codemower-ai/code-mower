@@ -74,7 +74,15 @@ class McpObserveProvenanceTests(unittest.TestCase):
             self.assertEqual((mixed["ok"], mixed["mixed_builders"], mixed["status"], mixed["eligible_reviewers"]), (True, True, "mixed_builders", ["claude"]))
             self.assertEqual(set(mixed["excluded_lanes"]), {"codex", "antigravity"})
 
-            # Any non-merge commit lacking a CODE_MOWER_BUILDER trailer fails closed.
+            # Merge commits are inspected for builder provenance too (including unattributed merges).
+            _git(repo, "checkout", "-q", "-b", "side-branch", "main")
+            _commit(repo, "side.py", "s = 1\n", "feat: side\n\nCODE_MOWER_BUILDER:antigravity")
+            _git(repo, "checkout", "-q", "antigravity/feat")
+            _git(repo, "merge", "-q", "--no-ff", "side-branch", "-m", "merge side\n\nCODE_MOWER_BUILDER:codex")
+            merged = prov.verify_workspace_provenance(repo, base_ref="main", env={})
+            self.assertEqual((merged["ok"], merged["mixed_builders"], merged["eligible_reviewers"]), (True, True, ["claude"]))
+
+            # Any commit lacking a CODE_MOWER_BUILDER trailer fails closed.
             _commit(repo, "c.py", "z = 3\n", "unattributed commit")
             unattr = prov.verify_workspace_provenance(repo, base_ref="main", env={})
             self.assertEqual((unattr["ok"], unattr["status"], unattr["eligible_reviewers"]), (False, "unattributed_commits", []))

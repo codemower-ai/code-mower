@@ -206,7 +206,7 @@ def verify_workspace_provenance(
         unverifiable = True
         warnings.append("base_ref_unresolved")
     else:
-        proc = run_readonly_git(git_top, ["--no-replace-objects", "-c", "log.showSignature=false", "log", "--no-merges", f"-n{builder_lineage.MAX_COMMIT_MESSAGES + 1}", "--format=%H%x1f%B%x00", f"{base_sha}..HEAD", "--"], timeout=timeout, env=eff_env, text=False)
+        proc = run_readonly_git(git_top, ["--no-replace-objects", "-c", "log.showSignature=false", "log", f"-n{builder_lineage.MAX_COMMIT_MESSAGES + 1}", "--format=%H%x1f%B%x00", f"{base_sha}..HEAD", "--"], timeout=timeout, env=eff_env, text=False)
         if proc is None or proc.returncode != 0:
             unverifiable = True
             warnings.append("commit_history_unreadable")
