@@ -190,3 +190,63 @@ class PrSizeGuardrailTests(unittest.TestCase):
             comment["created_at"] = "2026-12-02T00:00:00Z"
             self.assertEqual(rec.reconcile_pr(REPO, PR).verdict.reasons, ("audit_pending",))
             self.assertEqual([task.lane for task in server.sent], ["claude"])
+
+    def test_pure_file_deletions_exempt_from_pr_size_while_preserving_guardrails(self):
+        # Pure deletion cleanup PR (> max_pr_lines and > max_pr_files) dispatches audits and passes.
+        cfg = replace(LIMIT, max_pr_files=2)
+        server, rec = active(cfg, lines=100, files=3)
+        server.pr.update(additions=0, deletions=2400, changed_files=3)
+        server.files[REPO, PR] = [
+            {"filename": f"src/legacy_{i}.py", "status": "removed", "additions": 0, "deletions": 800}
+            for i in range(3)
+        ]
+        self.assertEqual(rec.reconcile_pr(REPO, PR).verdict.reasons, ("audit_pending",))
+        self.assertEqual([task.lane for task in server.sent], ["claude"])
+        server.add_attested_audit(REPO, SHA_A, lane="claude")
+        verdict = rec.reconcile_pr(REPO, PR).verdict
+        self.assertEqual(verdict.state, "success")
+
+        # Mixed cleanup PR: removed files exempted, modified files <= 600 pass; modified > 600 still blocked.
+        server, rec = active(LIMIT, lines=100, files=2)
+        server.pr.update(additions=40, deletions=2060, changed_files=2)
+        server.files[REPO, PR] = [
+            {"filename": "src/legacy.py", "status": "removed", "additions": 0, "deletions": 2000},
+            {"filename": "src/cli.py", "status": "modified", "additions": 40, "deletions": 60},
+        ]
+        self.assertEqual(rec.reconcile_pr(REPO, PR).verdict.reasons, ("audit_pending",))
+
+        server, rec = active(LIMIT, lines=100, files=2)
+        server.pr.update(additions=500, deletions=2101, changed_files=2)
+        server.files[REPO, PR] = [
+            {"filename": "src/legacy.py", "status": "removed", "additions": 0, "deletions": 2000},
+            {"filename": "src/cli.py", "status": "modified", "additions": 500, "deletions": 101},
+        ]
+        v_over = rec.reconcile_pr(REPO, PR).verdict
+        self.assertEqual((v_over.state, v_over.reasons), ("failure", BLOCKED))
+        self.assertIn("601 non-deletion LOC (2000 deleted-file LOC excluded) exceeds max_pr_lines=600", v_over.description)
+        self.assertEqual(server.sent, [])
+
+        # Deleted test file does not trip pr_size, but STILL triggers test_integrity_guard_triggered.
+        server, rec = active(LIMIT, lines=100, files=1)
+        server.pr.update(additions=0, deletions=1500, changed_files=1)
+        server.files[REPO, PR] = [{"filename": "tests/test_legacy.py", "status": "removed", "additions": 0, "deletions": 1500}]
+        self.assertEqual(rec.reconcile_pr(REPO, PR).verdict.reasons, ("audit_pending",))
+        server.add_attested_audit(REPO, SHA_A, lane="claude")
+        v_test = rec.reconcile_pr(REPO, PR).verdict
+        self.assertEqual((v_test.state, v_test.reasons), ("failure", ("test_integrity_guard_triggered",)))
+
+        # Fail closed when per-file metadata is missing, inconsistent, duplicated, or removed has additions/previous_filename.
+        for files_payload, adds, dels, count in (
+            ([{"filename": "src/legacy.py", "status": "removed"}], 0, 1500, 1),
+            ([{"filename": "src/legacy.py", "status": "removed", "additions": 1, "deletions": 1500}], 1, 1500, 1),
+            ([{"filename": "src/legacy.py", "status": "removed", "additions": 0, "deletions": 1500, "previous_filename": "src/old.py"}], 0, 1500, 1),
+            ([{"filename": "src/legacy.py", "status": "removed", "additions": 0, "deletions": 900}], 0, 1500, 1),
+            ([{"filename": "src/legacy.py", "status": "modified", "additions": 0, "deletions": 1500}], 0, 1500, 1),
+            ([{"filename": "src/legacy.py", "status": "removed", "additions": 0, "deletions": 750},
+              {"filename": "./src/legacy.py", "status": "removed", "additions": 0, "deletions": 750}], 0, 1500, 2),
+        ):
+            server, rec = active(LIMIT, lines=100, files=count)
+            server.pr.update(additions=adds, deletions=dels, changed_files=count)
+            server.files[REPO, PR] = files_payload
+            self.assertEqual(rec.reconcile_pr(REPO, PR).verdict.reasons, BLOCKED)
+            self.assertEqual(server.sent, [])

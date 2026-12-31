@@ -1793,6 +1793,35 @@ class PreflightTests(unittest.TestCase):
                     res_uid = preflight.prune_stale_preflight_worktrees(repo, tmp_dir=scan_root, now=10000.0)
                 self.assertEqual((res_uid["removed_dirs"], res_uid["git_pruned"], other_uid_dir.exists()), ([], False, True))
 
+    def test_preflight_exempts_pure_file_deletions_from_pr_budget_block(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp) / "del-budget", add_feature_commit=False)
+            (repo / "legacy.py").write_text("".join(f"x{i} = {i}\n" for i in range(40)), encoding="utf-8")
+            (repo / "app.py").write_text("".join(f"keep{i} = {i}\n" for i in range(25)), encoding="utf-8")
+            (repo / "old_link").symlink_to("app.py")
+            _git(repo, "add", "legacy.py", "app.py", "old_link")
+            _git(repo, "commit", "-m", "add legacy, app, and symlink")
+            _git(repo, "checkout", "-b", "feat/purge")
+            (repo / "legacy.py").unlink()
+            (repo / "old_link").unlink()
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "remove legacy and symlink")
+            # Deleting a symlink (1 line) does not cancel the exemption for unrelated regular deleted file legacy.py (40 lines).
+            rc_del, out_del, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "claude", "--max-loc", "10", "--json"],
+                runner=lambda _req: {"verdict": "pass", "findings": []},
+            )
+            self.assertEqual((rc_del, json.loads(out_del)["verdict"]), (0, "pass"))
+            # In-place deletion (0 additions, 20 deletions) in a modified file is NOT exempted.
+            (repo / "app.py").write_text("".join(f"keep{i} = {i}\n" for i in range(5)), encoding="utf-8")
+            _git(repo, "add", "app.py")
+            _git(repo, "commit", "-m", "oversized in-place deletion")
+            rc_mod, out_mod, _ = _run_main(
+                ["--repo-root", str(repo), "--base", "main", "--builder", "codex", "--lane", "claude", "--max-loc", "10", "--json"],
+                runner=lambda _req: {"verdict": "pass", "findings": []},
+            )
+            self.assertEqual((rc_mod, json.loads(out_mod)["status"]), (1, "PR_BUDGET_EXCEEDED"))
+
 
 if __name__ == "__main__":
     unittest.main()

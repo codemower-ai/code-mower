@@ -61,6 +61,18 @@ class GateDecisionsExtractionTests(unittest.TestCase):
         self.assertTrue(report.within_budget)
         incomplete = PullRequestSnapshot("acme/r", 1, 8, "a" * 40, "open", False, "dev", (), "feat", "main", "", changed_files=("src/a.py",))
         self.assertIsNone(evaluate_snapshot_pr_budget(incomplete))
+        purge = PullRequestSnapshot(
+            "acme/r", 1, 12, "a" * 40, "open", False, "dev", (), "feat", "main", "",
+            additions=10, deletions=1505, changed_files_count=2,
+            changed_files=(ChangedFileMetadata("src/old.py", "removed", 0, 1500), ChangedFileMetadata("src/app.py", "modified", 10, 5)),
+        )
+        self.assertEqual(gate_decisions._snapshot_pure_deletion_exclusions(purge), (1500, 1))
+        dup = PullRequestSnapshot(
+            "acme/r", 1, 13, "a" * 40, "open", False, "dev", (), "feat", "main", "",
+            additions=0, deletions=1500, changed_files_count=2,
+            changed_files=(ChangedFileMetadata("src/old.py", "removed", 0, 750), ChangedFileMetadata("./src/old.py", "removed", 0, 750)),
+        )
+        self.assertEqual(gate_decisions._snapshot_pure_deletion_exclusions(dup), (0, 0))
 
         v_ok = GateVerdict("acme/r", 9, "a" * 40, "success", "all clear", reasons=("all_clear",), pr_budget=report.to_dict(), pr_budget_summary="ok", auto_approve_eligible=True)
         v_fail = GateVerdict("acme/r", 4, "a" * 40, "failure", "ci failed", reasons=("ci_failed",), auto_approve_eligible=False, auto_approve_demoted=True)

@@ -24,6 +24,7 @@ from .gate_decisions import (
     _has_explicit_file_line_counts,
     _is_test_file_path,
     _matches_protected_path,
+    _snapshot_pure_deletion_exclusions,
     _triggers_test_integrity_guard,
     evaluate_snapshot_pr_budget,
 )
@@ -531,8 +532,14 @@ def _pr_size_guardrail(snapshot: PullRequestSnapshot, repo_owner: str) -> GateVe
             if all(_has_explicit_file_line_counts(entry) for entry in normalized):
                 lines = sum(entry.additions + entry.deletions for entry in normalized if entry is not None)
 
-    limits = ((lines, policy.max_pr_lines, "LOC", "max_pr_lines"), (files, policy.max_pr_files, "files", "max_pr_files"))
-    if all(limit is None or (count is not None and count <= limit) for count, limit, _, _ in limits):
+    excluded_deleted_lines, excluded_deleted_files = _snapshot_pure_deletion_exclusions(snapshot)
+    effective_lines = (lines - excluded_deleted_lines) if lines is not None else None
+    effective_files = (files - excluded_deleted_files) if files is not None else None
+    limits = (
+        (effective_lines, policy.max_pr_lines, "LOC", "max_pr_lines", excluded_deleted_lines, "deleted-file LOC"),
+        (effective_files, policy.max_pr_files, "files", "max_pr_files", excluded_deleted_files, "removed files"),
+    )
+    if all(limit is None or (count is not None and count <= limit) for count, limit, _, _, _, _ in limits):
         return None
     if not snapshot.owner_changes_requested and not snapshot.invalid_gate_override_reason:
         override_label = snapshot.gate_override_label.strip().lower()
@@ -549,9 +556,15 @@ def _pr_size_guardrail(snapshot: PullRequestSnapshot, repo_owner: str) -> GateVe
             allow_solo_org=allow_solo_org,
         ) or policy_parity.has_control_plane_resolve(snapshot, "pr_size", allow_solo_owner_self=allow_solo_self, allow_solo_org=allow_solo_org):
             return None
-    for count, limit, unit, key in limits:
+    for count, limit, unit, key, excluded, excluded_unit in limits:
         if limit is not None and count is not None and count > limit:
-            description = f"PR size {count} {unit} exceeds {key}={limit} — split PR or request owner exception"
+            if excluded > 0:
+                description = (
+                    f"PR size {count} non-deletion {unit} ({excluded} {excluded_unit} excluded) "
+                    f"exceeds {key}={limit} — split PR or request owner exception"
+                )
+            else:
+                description = f"PR size {count} {unit} exceeds {key}={limit} — split PR or request owner exception"
             return GateVerdict(snapshot.repo, snapshot.pr_number, snapshot.head_sha, "failure", description[:140], reasons=("pr_size_exceeded",))
     description = f"Policy evidence unavailable: PR size metadata missing for {snapshot.head_sha[:7]}."
     return GateVerdict(snapshot.repo, snapshot.pr_number, snapshot.head_sha, "pending", description[:140], reasons=("pr_size_metadata_unavailable",))
