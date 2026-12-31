@@ -251,7 +251,7 @@ bypass:
 
 ```bash
 export CODE_MOWER_PYTHON="$(command -v python3.12)"
-PIP_NO_CACHE_DIR=1 pipx install --force --python "$CODE_MOWER_PYTHON" code-mower==4.1.1
+PIP_NO_CACHE_DIR=1 pipx install --force --python "$CODE_MOWER_PYTHON" code-mower==4.2.0
 hash -r
 code-mower --version
 ```
@@ -262,7 +262,7 @@ path:
 
 ```bash
 pipx uninstall code-mower
-uv tool install --python 3.12 --reinstall --refresh-package code-mower code-mower==4.1.1
+uv tool install --python 3.12 --reinstall --refresh-package code-mower code-mower==4.2.0
 hash -r
 command -v code-mower
 code-mower --version

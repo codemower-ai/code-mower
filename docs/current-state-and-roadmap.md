@@ -25,8 +25,8 @@ dry-run-first.
 
 ## Current Source And Published Baseline
 
-This source defines Code Mower `v4.1.1`, with package spec
-`code-mower==4.1.1`. Confirm the release tag on GitHub Releases and the package
+This source defines Code Mower `v4.2.0`, with package spec
+`code-mower==4.2.0`. Confirm the release tag on GitHub Releases and the package
 version on the selected index before using an index install command; source
 version and publication state are separate facts.
 

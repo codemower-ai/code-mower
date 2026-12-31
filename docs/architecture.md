@@ -70,7 +70,7 @@ flowchart LR
   Gate -->|Opt-in metadata-only /api/ingest\n& HMAC /api/internal/gate/events| Cloud
 ```
 
-Since `v4.1.0` (current `v4.1.1`), repositories need only `.code-mower/policy.yml` (and optional
+Since `v4.1.0` (current `v4.2.0`), repositories need only `.code-mower/policy.yml` (and optional
 `docs/SECURITY.md`) — zero copied GitHub Actions audit workflows (pure
 docs/notes repos without CI can opt into `ci_required: false` via
 `code-mower init --no-ci-required`, while code repos can scaffold a minimal
@@ -156,7 +156,7 @@ two orchestrators from coordinating the same working copy, while the branch
 rule prevents a reviewer or second builder from changing the owner's branch.
 
 Codex, Claude Code, Grok Build (formerly Cursor), and Antigravity
-(owner-directed) are qualified session hosts in `v4.1.1` (with live PR-context
+(owner-directed) are qualified session hosts in `v4.2.0` (with live PR-context
 and worker-heartbeat telemetry). Other host
 identities can receive the same brief and telemetry shape, but Code Mower does
 not claim execution parity until the relevant transport and recovery behavior
@@ -220,7 +220,7 @@ schema and privacy validation before posting or upload. See
 
 ```mermaid
 flowchart TD
-  A["Install pinned package\n(code-mower==4.1.1)"] --> B["code-mower init --preset team --apply"]
+  A["Install pinned package\n(code-mower==4.2.0)"] --> B["code-mower init --preset team --apply"]
   B --> C["Commit .code-mower/policy.yml\n& docs/SECURITY.md"]
   C --> D["code-mower app create\n(1-click GitHub App + Railway)"]
   D --> E["code-mower worker pair --apply\n(macOS or Linux daemon)"]
