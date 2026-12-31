@@ -1,9 +1,9 @@
 schema: code_mower.release.v1
-version: 4.1.0
-previous_version: 4.0.0
-previous_wheel_sha256: 5437930e25bd8bb212b164639e55cbe10485ff52ddde6a10aa7acc9fe6496dfb
-tag: v4.1.0
-package_spec: code-mower==4.1.0
+version: 4.1.1
+previous_version: 4.1.0
+previous_wheel_sha256: 199db82bb761492f8822a91b49fd46be58d1dc80af21b8ed17720b85572920a0
+tag: v4.1.1
+package_spec: code-mower==4.1.1
 stage: stable
 python:
   minimum: "3.12"
@@ -12,9 +12,9 @@ python:
     - "3.13"
     - "3.14"
 documents:
-  notes: docs/v410-release-notes.md
-  qualification: docs/v410-qualification.md
-  runbook: docs/v410-release-runbook.md
+  notes: docs/v411-release-notes.md
+  qualification: docs/v411-qualification.md
+  runbook: docs/v411-release-runbook.md
   installation: docs/install.md
   publication: docs/pypi-release.md
 required_modules:
@@ -132,9 +132,9 @@ required_modules:
   - github_app/snapshot_builder.py
   - provider_templates.py
 required_docs:
-  - docs/v410-release-notes.md
-  - docs/v410-qualification.md
-  - docs/v410-release-runbook.md
+  - docs/v411-release-notes.md
+  - docs/v411-qualification.md
+  - docs/v411-release-runbook.md
   - docs/v2-zero-workflow-onboarding.md
   - docs/thin-onboarding.md
   - docs/linux-container-runtime.md
