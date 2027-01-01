@@ -258,7 +258,11 @@ def _handle_mower_pr_status(server: Any, args: dict[str, Any]) -> dict[str, Any]
 
 
 def _cov_line(cov: Mapping[str, Any]) -> str:
-    return f"- Coverage: {cov.get('scanned_clones', 0)}/{cov.get('registered_clones', 0)} clone(s) scanned, open PRs checked: {str(bool(cov.get('open_prs_checked'))).lower()}, complete: {str(bool(cov.get('complete'))).lower()}"
+    fully = cov.get("fully_scanned_clones") if type(cov.get("fully_scanned_clones")) is int else cov.get("scanned_clones", 0)
+    partial = cov.get("partially_scanned_clones") if type(cov.get("partially_scanned_clones")) is int else 0
+    invalid_wt = cov.get("invalid_worktrees") if type(cov.get("invalid_worktrees")) is int else 0
+    detail = f" (fully: {fully}, partial: {partial}, invalid worktrees: {invalid_wt})" if (partial > 0 or invalid_wt > 0) else ""
+    return f"- Coverage: {cov.get('scanned_clones', 0)}/{cov.get('registered_clones', 0)} clone(s) scanned{detail}, open PRs checked: {str(bool(cov.get('open_prs_checked'))).lower()}, complete: {str(bool(cov.get('complete'))).lower()}"
 
 
 def _handle_check_overlap(server: Any, args: dict[str, Any]) -> dict[str, Any]:
@@ -270,7 +274,7 @@ def _handle_check_overlap(server: Any, args: dict[str, Any]) -> dict[str, Any]:
         _bad_input(str(exc))
     cov, slug, status = res.get("coverage") or {}, res.get("repo"), str(res.get("status") or "incomplete_coverage")
     note = str(res.get("advisory_note") or res.get("remediation") or "Coverage is incomplete; cannot emit an unconditional all-clear.")
-    hit_lines = [f"- `{_safe_md_token(o.get('source_kind'), max_chars=32)}` `{_safe_md_token(o.get('source_id'), max_chars=64)}`: " + ", ".join(f"`{_safe_md_token(p.get('path'))}`" for p in (o.get("overlapping_paths") or ())[:5]) for o in (res.get("overlaps") or ())[:10]]
+    hit_lines = [f"- `{_safe_md_token(o.get('source_kind'), max_chars=32)}` `{':'.join(_safe_md_token(seg, max_chars=40) for seg in str(o.get('source_id') or '').split(':'))[:64]}`: " + ", ".join(f"`{_safe_md_token(p.get('path'))}`" for p in (o.get("overlapping_paths") or ())[:5]) for o in (res.get("overlaps") or ())[:10]]
     md = "\n".join([f"### Overlap Check ({_safe_md_token(slug or 'unknown-repo')}) — `{status}`", f"- Advisory: {note}", _cov_line(cov), *hit_lines, f"- Link: {f'https://github.com/{slug}' if slug else 'https://codemower.com/app'}"])
     return {"schema_version": "1.0", "capability_class": "observe", "read_only": True, **res, "markdown": md}
 
