@@ -10,7 +10,6 @@ import math
 import os
 import re
 import uuid
-from dataclasses import replace
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -49,9 +48,6 @@ from .events import safe_event_type
 from .git_metadata import (
     checkout_provenance,
     detect_repo_slug,
-    git_top_level,
-    materialized_commit_source,
-    require_checkout_provenance,
 )
 from .productivity_windows import load_productivity_window_events
 from .tokens import (
@@ -327,20 +323,10 @@ def board_snapshot_upload(
     workflow_limit: int = 20,
     stale_minutes: int = 30,
     event_limit: int = 20,
-    require_head_sha: str = "",
-    require_clean: bool = False,
     yes: bool,
     timeout: float,
 ) -> dict[str, Any]:
     repo_path = repo_path.expanduser().resolve()
-    provenance_required = bool(require_head_sha.strip() or require_clean)
-    if provenance_required:
-        # A strict snapshot is attributed to one repository and commit, so the
-        # canonical repository root is resolved before anything repository
-        # relative is derived. A nested path and the root then produce the same
-        # default live metadata inputs rather than two snapshots that differ
-        # while claiming the same provenance.
-        repo_path = git_top_level(repo_path, required=True)
     detected_repo_slug = repo_slug or detect_repo_slug(repo_path)
     if not detected_repo_slug:
         raise CloudBundleError(
@@ -369,43 +355,14 @@ def board_snapshot_upload(
         stale_minutes=stale_minutes,
         event_limit=event_limit,
     )
-    # The checkout must be clean at the required commit before collection, and
-    # strict collection then reads a private materialization of that exact
-    # commit, so no state other than the required commit can be measured.
-    provenance = checkout_provenance(repo_path, required=provenance_required)
-    require_checkout_provenance(
-        provenance,
-        expected_head_sha=require_head_sha,
-        require_clean=require_clean,
-    )
-    if provenance_required:
-        # Tracked and source-derived data is read from a private read-only
-        # checkout materialized from the required commit, so a tracked file
-        # that changes and is restored in the original during collection cannot
-        # be observed. The live Code Mower metadata inputs stay bound to the
-        # original checkout explicitly rather than following the new repo path.
-        metadata_paths = board.resolved_metadata_paths(config)
-        with materialized_commit_source(repo_path, provenance["head_sha"]) as stable_path:
-            stable_config = replace(
-                config,
-                repo_path=str(stable_path),
-                **metadata_paths,
-            )
-            snapshot = board.status_payload(stable_config)
-            snapshot["timelines"] = board.timelines_payload(stable_config)
-    else:
-        snapshot = board.status_payload(config)
-        snapshot["timelines"] = board.timelines_payload(config)
-    collected_provenance = checkout_provenance(repo_path, required=provenance_required)
+    provenance = checkout_provenance(repo_path, required=False)
+    snapshot = board.status_payload(config)
+    snapshot["timelines"] = board.timelines_payload(config)
+    collected_provenance = checkout_provenance(repo_path, required=False)
     if collected_provenance != provenance:
         raise CloudBundleError(
             "source checkout changed while the Board snapshot was collected"
         )
-    require_checkout_provenance(
-        collected_provenance,
-        expected_head_sha=require_head_sha,
-        require_clean=require_clean,
-    )
     event = build_board_snapshot_event(
         repo_slug=detected_repo_slug,
         team_id=resolved_team_id,
