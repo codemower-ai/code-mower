@@ -31,8 +31,9 @@ _SECRET_TOKEN_RE = re.compile(
     r"|aiza[0-9A-Za-z_-]{20,}|glpat-[A-Za-z0-9_-]{16,}|pypi-[A-Za-z0-9]{20,}|eyj[A-Za-z0-9_-]{10,}\.)|-----begin",
     re.IGNORECASE,
 )
+_PEM_BLOCK_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)", re.IGNORECASE)
 _REDACT_PATTERNS = (
-    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\b(?:Bearer|Basic)\s+[A-Za-z0-9._+/=-]{8,}|https?://[^/\s:@]+:[^/\s@]+@", re.IGNORECASE),
+    re.compile(r"\b(?:Bearer|Basic)\s+[A-Za-z0-9._+/=-]{8,}|https?://[^/\s:@]+:[^/\s@]+@", re.IGNORECASE),
     re.compile(r"[?&](?:token|access_token|api_key|key|secret|password|sig|signature)=[^\s&#]+|\b[A-Za-z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)\s*[:=]\s*['\"]?[A-Za-z0-9_./+=-]{8,}", re.IGNORECASE),
     _SECRET_TOKEN_RE,
 )
@@ -41,7 +42,7 @@ _LINK_NEXT_RE = re.compile(r'(?im)^link\s*:[^\n]*\brel\s*=\s*"?next"?')
 _STDERR_HTTP_STATUS_RE = re.compile(r"\(HTTP\s+(\d{3})\)")
 _SAFE_BRANCH_SEG_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\Z")
 
-_BUILDER_PROVIDERS = frozenset({"antigravity", "claude", "codex", "cursor", "devin", "gemini", "gitar", "grok-build", "hermes", "human", "muse"})
+_BUILDER_PROVIDERS = frozenset({"antigravity", "claude", "codex", "cursor", "devin", "gemini", "grok-build", "hermes", "human", "muse"})
 _BUILDER_VENDOR_MAP: dict[str, tuple[str, str]] = {
     alias: ("grok-bot" if alias == "grok-bot" else spec.preflight_provider, spec.vendor_family)
     for spec in vendor_families.VENDOR_SPECS if spec.preflight_provider in _BUILDER_PROVIDERS for alias in spec.aliases
@@ -50,7 +51,7 @@ _CANONICAL_VENDORS: tuple[tuple[str, str], ...] = tuple(sorted(set(_BUILDER_VEND
 
 
 def _redact_error(text: str) -> str:
-    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", text).strip()
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", _PEM_BLOCK_RE.sub("[redacted]", text)).strip()
     for pat in _REDACT_PATTERNS:
         cleaned = pat.sub("[redacted]", cleaned)
     return cleaned[:200]
@@ -279,11 +280,11 @@ def inspect_claim(*, repo: str, task_id: str, api_call: GitHubApiFn | None = Non
 
 
 def release_claim(*, repo: str, task_id: str, expected_sha: str | None = None, apply: bool = False, api_call: GitHubApiFn | None = None) -> dict[str, Any]:
-    """Preview or delete ONLY ``refs/heads/cm-claim/<task-id>`` (never implementation branches)."""
+    """Preview or delete ONLY ``refs/heads/cm-claim/<task-id>`` (best-effort precheck; REST DELETE is non-atomic)."""
     valid_repo, valid_task_id = validate_repo(repo), validate_task_id(task_id)
     valid_expected_sha = validate_sha(expected_sha, label="expected_sha") if expected_sha is not None else None
     claim_ref = f"refs/heads/{CLAIM_PREFIX}/{valid_task_id}"
-    res = _base_payload("release", valid_repo, valid_task_id, claim_ref, expected_sha=valid_expected_sha, deletes_implementation_branches=False)
+    res = _base_payload("release", valid_repo, valid_task_id, claim_ref, expected_sha=valid_expected_sha, precheck_only_non_atomic=True, deletes_implementation_branches=False)
     if not apply:
         return {**res, "status": "preview", "applied": False, "released": False}
     caller = default_github_api if api_call is None else api_call
@@ -314,7 +315,7 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--base-sha", default=None, help="40-char lowercase base commit SHA (default: default branch HEAD).")
             p.add_argument("--no-branch", action="store_true", help="Create only cm-claim/<task-id> without <vendor>/<task-id>.")
         elif name == "release":
-            p.add_argument("--expected-sha", default=None, help="Verify live claim SHA matches before deleting.")
+            p.add_argument("--expected-sha", default=None, help="Best-effort live-SHA pre-check (GitHub REST DELETE is non-atomic; owner-approved manual cleanup only, do not blind-retry).")
         if name in {"create", "release"}:
             p.add_argument("--apply", action="store_true", help="Execute GitHub Refs API writes (default: preview only).")
         p.add_argument("--json", action="store_true", help="Emit structured JSON output.")
@@ -333,6 +334,8 @@ def _format_text(payload: Mapping[str, Any]) -> str:
     elif action == "status":
         lines.extend([f"  Claim SHA: {payload['claim_sha'] or 'none'}", f"  Vendor Branches: {', '.join(b['branch'] for b in payload['vendor_branches']) or 'none'}", f"  Staleness Hint: {payload['staleness_hint']}"])
     elif action == "release":
+        if payload.get("expected_sha"):
+            lines.append(f"  Expected SHA: {payload['expected_sha']} (best-effort pre-check; non-atomic DELETE)")
         lines.append("  Deletes Implementation Branches: no")
     if action in {"create", "release"} and not payload["applied"]:
         lines.append("  Mode: preview (pass --apply to mutate GitHub refs)")

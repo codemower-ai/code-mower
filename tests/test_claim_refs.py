@@ -100,7 +100,7 @@ class ClaimRefsTests(unittest.TestCase):
         for fn, code, samples in (
             (claim_refs.validate_repo, "INVALID_REPO", ("", "no-slash", "owner/repo/extra", "../evil", "owner/..", "owner/repo\n")),
             (claim_refs.validate_task_id, "INVALID_TASK_ID", ("", "UpperCase", "has space", "bad/slash", "bad..dots", "trailing.lock", "trailing.", "@{0}", "-leading", "a" * 81, "ghp_" + "a" * 36, "sk-" + "1234567890abcdef", "sk-proj-" + "1234567890abcdef", "akia" + "0" * 16, "aiza" + "a" * 20, "eyj" + "a" * 12 + ".sig", "pypi-" + "a" * 24)),
-            (claim_refs.validate_vendor, "INVALID_VENDOR", ("", "unknown-bot", "cm-claim", "coderabbit", "codex/evil", "codex\n")),
+            (claim_refs.validate_vendor, "INVALID_VENDOR", ("", "unknown-bot", "cm-claim", "coderabbit", "gitar", "codex/evil", "codex\n")),
             (claim_refs.validate_sha, "INVALID_SHA", ("", "abc1234", "A" * 40, "g" * 40, "a" * 39, "a" * 41)),
         ):
             for bad in samples:
@@ -109,11 +109,13 @@ class ClaimRefsTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, code)
         for ok_task in ("my-sk-1", "pypi-release-automation"):
             self.assertEqual(claim_refs.validate_task_id(ok_task), ok_task)
-        leaked = f"failed for {secret_url} Bearer " + "t" * 20
+        pem_body = "MIIEvAIBADANBgkqhkiG9w0SECRETKEYBODY"
+        pem_block = "-----" + "BEGIN PRIVATE KEY-----\n" + pem_body + "\n-----" + "END PRIVATE KEY-----"
+        leaked = f"failed for {secret_url} Bearer " + "t" * 20 + "\n" + pem_block
         with self.assertRaises(ClaimRefError) as err_ctx:
             claim_refs.create_claim(repo="acme/demo", task_id="redact-1", vendor="codex", base_sha=BASE_SHA, apply=True, api_call=lambda _m, _p, _b: GitHubApiResponse(500, {"message": leaked}, leaked))
-        self.assertNotIn("ghp_", err_ctx.exception.message)
-        self.assertNotIn("t" * 20, err_ctx.exception.message)
+        self.assertTrue("ghp_" not in err_ctx.exception.message and "t" * 20 not in err_ctx.exception.message and pem_body not in err_ctx.exception.message)
+        self.assertNotIn(pem_body, ClaimRefError("GITHUB_API_ERROR", "-----" + "BEGIN RSA PRIVATE KEY-----\n" + pem_body).message)
 
     def test_branch_edge_cases_transport_error_and_fail_closed_422(self) -> None:
         api = SimulatedGitHubRefsApi()
@@ -194,6 +196,9 @@ class ClaimRefsTests(unittest.TestCase):
                 with redirect_stdout(io.StringIO()) as out:
                     rc = cli.main(argv)
                 self.assertEqual((rc, json.loads(out.getvalue())[key]), (expected_rc, val))
+            with redirect_stdout(io.StringIO()) as out:
+                rc = cli.main(["claim", "release", "--repo", "acme/demo", "--task-id", "cli-1", "--expected-sha", BASE_SHA])
+            self.assertEqual((rc, f"Expected SHA: {BASE_SHA}" in out.getvalue()), (0, True))
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
                 cli.main(["claim", "create", "--repo", "acme/demo", "--task-id", "cli-2", "--vendor", "codex", "--base-sha", BASE_SHA, "--app"])
             self.assertEqual((raised.exception.code, "refs/heads/cm-claim/cli-2" in api.refs), (2, False))
