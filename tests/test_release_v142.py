@@ -456,11 +456,12 @@ class BoardRestartBoundaryTests(unittest.TestCase):
 
 
 class BoardAndGraphifyDiscoverabilityTests(unittest.TestCase):
-    def test_readme_surfaces_the_persistent_board_service_and_its_platform_boundary(self):
+    def test_readme_documents_observe_mcp_and_board_retirement_guidance(self):
         readme = " ".join(_read("README.md").split())
-        self.assertIn("code-mower board service", readme)
-        self.assertIn("launchd", readme)
-        self.assertIn("every other platform refuses", readme)
+        self.assertNotIn("code-mower board service", readme)
+        self.assertIn("retired", readme.lower())
+        self.assertIn("code-mower mcp serve", readme)
+        self.assertIn("https://codemower.com/app", readme)
         self.assertIn("board-service-lifecycle.md", readme)
 
     def test_readme_navigates_to_graphify_setup_lifecycle_and_queries(self):
@@ -596,13 +597,6 @@ class BoardAndGraphifyDiscoverabilityTests(unittest.TestCase):
         for other in ("0.9.59", "0.9.60", "0.10.", "1.0.0"):
             with self.subTest(version=other):
                 self.assertNotIn(f"graphifyy=={other}", setup)
-
-    def test_board_demo_does_not_claim_serve_opens_a_browser(self):
-        demo = " ".join(_read("examples/board-demo/README.md").split())
-        self.assertIn("It does not open a browser.", demo)
-        self.assertIn("--open", demo)
-        self.assertNotIn("To open the local browser Board", demo)
-
 
 class InstalledPromptPackTests(unittest.TestCase):
     def test_literal_starter_and_explicit_config_walkthrough(self):

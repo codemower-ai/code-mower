@@ -49,8 +49,9 @@ excluded-content declaration, and copied report file metadata.
 
 ## Local Board Status
 
-`code-mower lanes status --repo OWNER/REPO` and
-`code-mower board serve --repo OWNER/REPO` use local schemas
+`code-mower lanes status --repo OWNER/REPO` and the retired legacy local Board
+CLI (replaced by `code-mower mcp serve` Observe MCP and
+<https://codemower.com/app>) use local schemas
 `code_mower.laneStatus.v1` and `code_mower.board.v1`. The explicit local
 history commands use `code_mower.boardEvent.v1` and
 `code_mower.boardEventStore.v1` under `.code-mower/board/events.jsonl`, and

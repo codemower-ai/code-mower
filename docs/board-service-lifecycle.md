@@ -1,7 +1,11 @@
 # Board Service Lifecycle
 
-A Board started from a shell dies with that shell. `code-mower board service`
-manages a **persistent** local Board instead: a supervised service that survives
+> **Retired:** The legacy local Board CLI and its persistent macOS launchd
+> service are retired in favor of `code-mower mcp serve` (Observe MCP) and
+> <https://codemower.com/app>.
+
+A Board started from a shell dies with that shell. The legacy persistent Board
+service managed a **persistent** local Board instead: a supervised service that survives
 the invoking shell, can be restarted idempotently, and refuses to take over a
 binding it cannot prove is its own.
 
@@ -10,18 +14,16 @@ macOS is the implemented provider (launchd). Every other platform reports
 See the [Board Data Contract](board-data-contract.md) for local storage,
 retention, redaction, API schemas, and the cloud boundary.
 
-## Commands
+## Replacement Visibility Surface
 
 ```bash
-# Review the exact definition before anything is applied.
-code-mower board service render --repo OWNER/REPO --repo-path /path/to/checkout \
-  --port 5332 --output /tmp/board-5332.plist
-
-code-mower board service install --repo OWNER/REPO --repo-path /path/to/checkout --port 5332
-code-mower board service status --json
-code-mower board service restart --repo OWNER/REPO --repo-path /path/to/checkout --port 5332
-code-mower board service remove --repo OWNER/REPO --yes
+code-mower lanes status --repo OWNER/REPO
 ```
+
+Configure `code-mower mcp serve` as a stdio server in your MCP client (Observe
+MCP) or open <https://codemower.com/app> for browser visibility.
+
+## Legacy Service Naming
 
 The service label is `ai.codemower.board.<port>`: the port is the exclusive
 resource, so it is what a label owns. Three managed Boards over two independent
@@ -346,9 +348,8 @@ Selectors are not exclusive: every selector supplied must agree on one binding.
   not be proven to release the port rather than be undone.
 
 `board list` marks each Board `managed` with its service label, or transient,
-and says when that service's supervision is unconfirmed. Use `code-mower board
-list --repo OWNER/REPO --json` to filter on the repository established by each
-listener's `/api/identity` response. A legacy, malformed, or unresponsive
+and says when that service's supervision is unconfirmed. Filtering by repository
+used each listener's `/api/identity` response. A legacy, malformed, or unresponsive
 listener cannot satisfy the filter even when its process command line contains
 that repository. Omit `--repo` to inspect those unverified rows globally.
 

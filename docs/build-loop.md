@@ -127,7 +127,6 @@ snapshot:
 ```bash
 code-mower lanes status --repo OWNER/REPO
 code-mower lanes status --repo OWNER/REPO --json
-code-mower board serve --repo OWNER/REPO
 ```
 
 It summarizes open PR lanes, audit/gate labels, major checks, recent Code Mower
@@ -137,17 +136,9 @@ Local cwd paths are redacted by default; pass `--show-local-paths` only when you
 are debugging locally.
 
 Use `lanes status` as the pasteable visibility surface during supervised pilots.
-Use `board serve` when you want the same state in a local browser. The board is
-read-only, serves on loopback by default, and does not require a separate
-observer setup. Run it from the working copy to inspect Local Orchestrator Lease
-provider, state, and local expiry (hover for UTC). When `code-mower.yml` is
-present, the Board also shows a
-supervised-pilot section backed by the controller policy engine: current
-decision, queue counts, selected issue or PR, reviewer evidence, gate state, and
-next action.
-Run `code-mower board record --repo OWNER/REPO` for a one-shot local history
-snapshot, or `code-mower board serve --repo OWNER/REPO --record-events` when
-you want the browser Board to append redacted snapshots while it polls.
+For live read-only agent visibility or a browser view, use `code-mower mcp serve`
+(Observe MCP) and <https://codemower.com/app>; the legacy local Board CLI is
+retired.
 
 For a supervised pilot, run the controller in dry-run mode before an
 orchestrator acts on the queue:

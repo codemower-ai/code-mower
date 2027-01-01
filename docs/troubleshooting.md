@@ -138,25 +138,17 @@ provider output.
 
 ## Board Shows An Older Version After Upgrade
 
-`code-mower board serve --repo OWNER/REPO` is a long-running local process. If
-you upgrade Code Mower while the Board is open, the browser can keep talking to
-the older process until you restart it. The Board header shows the serving
+The legacy local Board CLI is retired in favor of `code-mower mcp serve`
+(Observe MCP) and <https://codemower.com/app>. If you still have a long-running
+local Board listener from an older installation, the browser can keep talking to
+the older process until you stop it. The Board header shows the serving
 version, the installed version, and whether a restart is recommended.
 
-For a scriptable inventory across all local listeners, use:
+For a scriptable snapshot from the current CLI, use:
 
 ```bash
-code-mower board list --repo OWNER/REPO --json
+code-mower lanes status --repo OWNER/REPO --json
 ```
-
-The repository filter fails closed: a listener is included only when its
-`/api/identity` response establishes that repository. Legacy and unresponsive
-listeners remain visible in the unfiltered inventory, but are never selected
-from a process command-line hint. Each row reports the invoking, serving, and
-installed versions, `restart_recommended`, `managed`, and its service label.
-The invoking CLI marks a Board stale whenever its serving version differs from
-the invoking version, even when the old process reports its own serving and
-installed versions as equal.
 
 For one known Board, query the local status endpoint on its printed port:
 
@@ -166,31 +158,23 @@ curl -fsS http://127.0.0.1:PORT/api/status | python3 -m json.tool
 
 In `/api/status`, inspect `board.version.serving_version`,
 `board.version.installed_version`, and `board.version.restart_recommended`.
-`GET /api/identity` is the smaller identity and version probe. `lanes status`
-uses the same local inventory fields as `board list`. When a managed Board is
-stale, copy its `restart_command`; for an identity-verified transient Board,
-copy its `promotion_command` to install the persistent service. Both commands
-use `--repo-path .`, so run them from the intended repository checkout, where the
-service lifecycle validates the repository origin.
-
-When restart is recommended for a transient Board, stop the old process and
-start it again:
-
-```bash
-code-mower board serve --repo OWNER/REPO
-```
+`GET /api/identity` is the smaller identity and version probe. Stop any stale
+legacy listener (if a legacy macOS launchd Board job is still installed, unload
+it with `launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/ai.codemower.board.<port>.plist`
+and delete that plist so keepalive does not respawn it) and move to
+`code-mower mcp serve` or <https://codemower.com/app>.
 
 ## Supervised Muse Lane Does Not Appear On Board
 
-Code Mower Board recognizes active Muse lanes running under `muse`, versioned
-`muse-bin-*` executables, or `code-mower lane-delivery supervise -- ...`. If an
-active lane is missing from Board:
+Code Mower Board (now retired in favor of `code-mower mcp serve` and
+<https://codemower.com/app>) recognized active Muse lanes running under `muse`,
+versioned `muse-bin-*` executables, or `code-mower lane-delivery supervise -- ...`:
 
 1. Verify the process is still running with `ps aux | grep muse`.
 2. Check that the working directory of the process is within an active lane checkout
    and not in `/` or an excluded path.
-3. Ensure you are running Code Mower with Muse process discovery support, and
-   restart `code-mower board serve` if it was started under an older package version.
+3. Verify PR and lane visibility via `code-mower lanes status --repo OWNER/REPO`
+   (Observe MCP inspects GitHub PR and workspace state rather than local Muse PIDs).
 
 ## (Legacy Actions Gate Only) `provider.review_hygiene` Mentions Clear-Stale Workflows
 
@@ -388,12 +372,13 @@ exposes those flags if audits fail with unsupported-CLI errors or UNKNOWN.
 
 ## Board URL Does Not Open From Another Machine
 
-`code-mower board serve --repo OWNER/REPO` binds to loopback by default. The
+The legacy local Board CLI is retired in favor of `code-mower mcp serve`
+(Observe MCP) and <https://codemower.com/app>. If you still run an older
+installation's local Board listener, it binds to loopback by default, so the
 printed localhost URL is local to that laptop, runner, VM, or hosted-agent
-container. Open it from the same environment, or create your own tunnel when
-you intentionally want to view it elsewhere. The Board remains read-only and
-does not upload data; opt-in cloud sharing is separate via commands such as
-`code-mower cloud dogfood --yes`.
+container. For cross-machine visibility, use <https://codemower.com/app> (with
+opt-in metadata-only cloud sharing via commands such as
+`code-mower cloud dogfood --yes`).
 
 ## Cloud Upload Says The Token Is Missing After Restart
 

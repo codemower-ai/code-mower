@@ -739,9 +739,10 @@ under the explicit v1.5.1 qualification cap, and #951 is closed.
 Board is a read model over one closed local observation model. Missing or stale
 evidence stays explicitly unknown or last-observed; Board never infers runtime
 activity from a label, provider name, PID, PR author, lease, or command-line
-prose. `code-mower board service` keeps one Board running as a supervised
-launchd service on macOS and refuses every other platform; see
-[Board Service Lifecycle](board-service-lifecycle.md).
+prose. The legacy persistent Board launchd service on macOS (documented for
+reference in [Board Service Lifecycle](board-service-lifecycle.md)) and the
+local Board CLI are retired in favor of `code-mower mcp serve` (Observe MCP)
+and <https://codemower.com/app>.
 
 ### 4. Supervised Slack Task And Status Interaction -- source implementation complete for `v1.5.0` ([#903](https://github.com/codemower-ai/code-mower/issues/903) / release [#923](https://github.com/codemower-ai/code-mower/issues/923))
 
