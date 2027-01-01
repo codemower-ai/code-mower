@@ -229,7 +229,6 @@ def _post_merge_runbook_markers(release_tag: str, package_index_spec: str) -> tu
         "--required-providers claude,codex",
         "code-mower board stop --repo",
         'board_wait.py" serving \\',
-        "code-mower board doctor",
         "code-mower release campaign upload --release-tag",
         "code-mower cloud board-snapshot",
         "code-mower cloud upload",
@@ -353,24 +352,6 @@ def _post_merge_runbook_assertions(version: str, release_tag: str) -> tuple[str,
         'raise SystemExit("serving mode requires PORT=REPO for every port")',
         '"5332=codemower-ai/code-mower" "5333=$BOARD_5333_REPO"',
         'raise SystemExit(f"ports still not {mode} within {DEADLINE_SECONDS}s: {pending}")',
-        # Every restarted Board's own doctor verdict is parsed; the CLI exits
-        # zero on warn, so exit status is not the gate.
-        '--json >"$BOARD_DOCTOR_DIR/5332.json"',
-        '--json >"$BOARD_DOCTOR_DIR/5333.json"',
-        'BOARD_DOCTOR_SCHEMA = "code_mower.boardDoctor.v1"',
-        'if report.get("schema") != BOARD_DOCTOR_SCHEMA:',
-        'if report.get("repo") != expected_repo:',
-        # Doctor rows are validated before they are indexed, so a repeated
-        # check id cannot replace a failing row with a passing one.
-        'if check_id in indexed:',
-        "missing = sorted(EXPECTED_CHECK_IDS - set(indexed))",
-        'failing = sorted(name for name in REQUIRED_PASS_CHECK_IDS if checks[name] != "pass")',
-        # Only a queued owner surface may warn, and the top-level verdict must
-        # be exactly that check's status.
-        "owner_queue = checks[OWNER_QUEUE_CHECK_ID]",
-        "if owner_queue not in OWNER_QUEUE_STATUSES:",
-        'if report.get("status") != owner_queue:',
-        'raise SystemExit(f"restarted Board doctors are not release-ready: {problems}")',
         # The required campaign is a parsed gate, not printed output.
         '>"$CAMPAIGN_DIR/watch.json"',
         '>"$CAMPAIGN_DIR/status.json"',

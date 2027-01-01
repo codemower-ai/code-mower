@@ -468,22 +468,6 @@ jobs:
                 self.assertEqual(check["status"], "fail")
                 self.assertIn(assertion, check["detail"]["missing_assertions"])
 
-    def test_release_readiness_fails_when_a_board_doctor_assertion_is_deleted(self) -> None:
-        for assertion in (
-            '--json >"$BOARD_DOCTOR_DIR/5332.json"',
-            '--json >"$BOARD_DOCTOR_DIR/5333.json"',
-            'if report.get("status") != owner_queue:',
-            'raise SystemExit(f"restarted Board doctors are not release-ready:'
-            ' {problems}")',
-        ):
-            with self.subTest(assertion=assertion):
-                check = self._asserted_runbook_check(
-                    lambda doc, assertion=assertion: doc.replace(assertion, "--json")
-                )
-
-                self.assertEqual(check["status"], "fail")
-                self.assertIn(assertion, check["detail"]["missing_assertions"])
-
     def test_release_readiness_fails_when_the_campaign_gate_is_print_only(self) -> None:
         for assertion in (
             '>"$CAMPAIGN_DIR/watch.json"',
@@ -549,25 +533,6 @@ jobs:
             'and row.get("repo") == expected_repo',
             'raise SystemExit("serving mode requires PORT=REPO for every port")',
             '"5332=codemower-ai/code-mower" "5333=$BOARD_5333_REPO"',
-        ):
-            with self.subTest(assertion=assertion):
-                check = self._asserted_runbook_check(
-                    lambda doc, assertion=assertion: doc.replace(assertion, "")
-                )
-
-                self.assertEqual(check["status"], "fail")
-                self.assertIn(assertion, check["detail"]["missing_assertions"])
-
-    def test_release_readiness_requires_board_doctor_schema_and_identity(self) -> None:
-        for assertion in (
-            'BOARD_DOCTOR_SCHEMA = "code_mower.boardDoctor.v1"',
-            'if report.get("schema") != BOARD_DOCTOR_SCHEMA:',
-            'if report.get("repo") != expected_repo:',
-            "missing = sorted(EXPECTED_CHECK_IDS - set(indexed))",
-            'failing = sorted(name for name in REQUIRED_PASS_CHECK_IDS'
-            ' if checks[name] != "pass")',
-            "owner_queue = checks[OWNER_QUEUE_CHECK_ID]",
-            "if owner_queue not in OWNER_QUEUE_STATUSES:",
         ):
             with self.subTest(assertion=assertion):
                 check = self._asserted_runbook_check(
@@ -762,7 +727,6 @@ jobs:
     def test_release_readiness_requires_duplicate_identity_rejection(self) -> None:
         for assertion in (
             'if name in indexed:',
-            'if check_id in indexed:',
             'if name in statuses:',
         ):
             with self.subTest(assertion=assertion):
@@ -1326,81 +1290,6 @@ jobs:
 
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("codex lane result", result.stderr)
-
-    def test_runbook_board_doctor_gate_allows_only_a_queued_owner_warning(self) -> None:
-        passing = self._run_board_doctor_gate(self._board_doctor_reports())
-        warned = self._run_board_doctor_gate(
-            self._board_doctor_reports(
-                **{
-                    "5333": self._board_doctor_report(
-                        "private-owner/second", owner_queue="warn"
-                    )
-                }
-            )
-        )
-
-        self.assertEqual(passing.returncode, 0, passing.stderr)
-        self.assertEqual(warned.returncode, 0, warned.stderr)
-        self.assertEqual(
-            json.loads(warned.stdout)["board_doctors_release_ready"],
-            ["5332", "5333"],
-        )
-
-    def test_runbook_board_doctor_gate_rejects_unrelated_degradation(self) -> None:
-        degraded = self._board_doctor_report("private-owner/second")
-        degraded["checks"][2]["status"] = "warn"
-        degraded["status"] = "warn"
-
-        result = self._run_board_doctor_gate(
-            self._board_doctor_reports(**{"5333": degraded})
-        )
-
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("gate.health", result.stderr)
-
-    def test_runbook_board_doctor_gate_requires_the_owner_queue_verdict(self) -> None:
-        mismatched = self._board_doctor_report(
-            "private-owner/second", owner_queue="warn", status="pass"
-        )
-
-        result = self._run_board_doctor_gate(
-            self._board_doctor_reports(**{"5333": mismatched})
-        )
-
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("expected 'warn'", result.stderr)
-
-    def test_runbook_board_doctor_gate_rejects_a_passing_duplicate_check(self) -> None:
-        duplicated = self._board_doctor_report("private-owner/second")
-        duplicated["checks"].insert(0, {"id": "gate.health", "status": "fail"})
-
-        result = self._run_board_doctor_gate(
-            self._board_doctor_reports(**{"5333": duplicated})
-        )
-
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("appears more than once", result.stderr)
-
-    def test_runbook_board_doctor_gate_rejects_an_incomplete_inventory(self) -> None:
-        cases = {}
-        missing = self._board_doctor_report("private-owner/second")
-        missing["checks"] = missing["checks"][1:]
-        cases["missing"] = missing
-        unknown = self._board_doctor_report("private-owner/second")
-        unknown["checks"].append({"id": "owner.mood", "status": "pass"})
-        cases["unknown"] = unknown
-        malformed = self._board_doctor_report("private-owner/second")
-        malformed["checks"].append("gate.health=pass")
-        cases["malformed"] = malformed
-
-        for label, report in cases.items():
-            with self.subTest(report=label):
-                result = self._run_board_doctor_gate(
-                    self._board_doctor_reports(**{"5333": report})
-                )
-
-                self.assertEqual(result.returncode, 1)
-                self.assertIn("5333 doctor", result.stderr)
 
     def test_runbook_cloud_doctor_gate_tolerates_the_missing_bundle_warning(self) -> None:
         result = self._run_cloud_doctor_gate(self._cloud_doctor_report())

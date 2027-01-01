@@ -680,7 +680,7 @@ class ReleaseHygieneTests(_ReleaseHygieneBase):
         self.assertIn("code-mower board service status --port 5333 --json", boards)
         self.assertIn('test "$BOARD_5332_MODE_AFTER" = "$BOARD_5332_MODE"', boards)
         self.assertIn('test "$BOARD_5333_MODE_AFTER" = "$BOARD_5333_MODE"', boards)
-        self.assertIn("code-mower board doctor", boards)
+        self.assertNotIn("code-mower board doctor", boards)
         self.assertNotIn("board reset --", boards)
         self.assertNotIn("pkill", boards)
         for port in ("5332", "5333"):

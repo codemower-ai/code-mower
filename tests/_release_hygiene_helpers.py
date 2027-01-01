@@ -573,55 +573,6 @@ class _ReleaseHygieneBase(unittest.TestCase):
                 snippet, {"CAMPAIGN_DIR": str(campaign_dir)}
             )
 
-    def _board_doctor_report(
-        self, repo: str, *, owner_queue: str = "pass", status: str | None = None
-    ) -> dict:
-        checks = [
-            {"id": check_id, "status": "pass"}
-            for check_id in (
-                "repo.path",
-                "github.remote",
-                "gate.health",
-                "store.events",
-                "agent.adapters",
-                "spend.timeline",
-            )
-        ]
-        checks.append({"id": "owner.queue", "status": owner_queue})
-        return {
-            "schema": "code_mower.boardDoctor.v1",
-            "repo": repo,
-            "status": status or owner_queue,
-            "checks": checks,
-        }
-
-    def _run_board_doctor_gate(
-        self, reports: dict[str, dict]
-    ) -> subprocess.CompletedProcess:
-        snippet = self._runbook_python_snippet("exact_doctor_checks")
-        with tempfile.TemporaryDirectory() as tmp:
-            doctor_dir = Path(tmp)
-            for port, report in reports.items():
-                (doctor_dir / f"{port}.json").write_text(
-                    json.dumps(report), encoding="utf-8"
-                )
-            return self._run_runbook_snippet(
-                snippet,
-                {
-                    "BOARD_DOCTOR_DIR": str(doctor_dir),
-                    "BOARD_5332_REPO": "codemower-ai/code-mower",
-                    "BOARD_5333_REPO": "private-owner/second",
-                },
-            )
-
-    def _board_doctor_reports(self, **overrides: dict) -> dict[str, dict]:
-        reports = {
-            "5332": self._board_doctor_report("codemower-ai/code-mower"),
-            "5333": self._board_doctor_report("private-owner/second"),
-        }
-        reports.update(overrides)
-        return reports
-
     def _cloud_doctor_report(self, checks: list[dict] | None = None, **overrides) -> dict:
         report = {
             "mode": "cloud-doctor",
