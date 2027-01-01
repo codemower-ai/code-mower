@@ -25,15 +25,15 @@ CLAIM_REF_SCHEMA, CLAIM_PREFIX, DEFAULT_API_TIMEOUT = "code_mower.claimRef.v1", 
 _REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9._-]{1,100}\Z")
 _TASK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,79}\Z")
 _SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
-_PEM_BLOCK_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)", re.IGNORECASE)
-_BASIC_AUTH_RE = re.compile(r"\bBasic\s+[A-Za-z0-9._+/=-]{8,}", re.IGNORECASE)
 _EXTRA_SECRET_RE = re.compile(
     r"(?:^|(?<=[^A-Za-z0-9]))(?:(?:gh[pousr]|github_pat|npm)_[A-Za-z0-9_]{12,}|sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}"
     r"|sk_(?:live|test)_[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|akia[0-9A-Za-z]{16}"
     r"|aiza[0-9A-Za-z_-]{20,}|glpat-[A-Za-z0-9_-]{16,}|pypi-(?:ag[A-Za-z0-9_-]{16,}|[A-Za-z0-9]{20,})|eyj[A-Za-z0-9_-]{10,}\.)|-----begin",
     re.IGNORECASE,
 )
-_REDACT_PATTERNS = (*audit_publication.SECRET_OR_DENYLIST_PATTERNS, _BASIC_AUTH_RE, _EXTRA_SECRET_RE)
+_SECRET_PATTERNS = (*audit_publication.SECRET_OR_DENYLIST_PATTERNS, _EXTRA_SECRET_RE)
+_SAFE_SUBPROC_ERR_RE = re.compile(r"^gh api (?:GET|POST|DELETE) failed: [A-Za-z_][A-Za-z0-9_]*\Z")
+_KNOWN_API_ERRORS = frozenset({"missing HTTP status header in gh api response", "unexpected response body for HTTP 204", "truncated paginated GitHub API response"})
 _HTTP_STATUS_LINE_RE = re.compile(r"^HTTP/\d(?:\.\d)?\s+(\d{3})\b[^\n]*\n")
 _LINK_NEXT_RE = re.compile(r'(?im)^link\s*:[^\n]*\brel\s*=\s*"?next"?')
 _STDERR_HTTP_STATUS_RE = re.compile(r"\(HTTP\s+(\d{3})\)")
@@ -48,23 +48,23 @@ _CANONICAL_VENDORS: tuple[tuple[str, str], ...] = tuple(sorted(set(_BUILDER_VEND
 
 
 def _contains_secret(text: str) -> bool:
-    return _PEM_BLOCK_RE.search(text) is not None or any(pat.search(text) is not None for pat in _REDACT_PATTERNS)
+    return any(pat.search(text) is not None for pat in _SECRET_PATTERNS)
 
 
-def _redact_error(text: str) -> str:
-    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", _PEM_BLOCK_RE.sub("[redacted]", text)).strip()
-    for pat in _REDACT_PATTERNS:
-        cleaned = pat.sub("[redacted]", cleaned)
-    return cleaned[:200]
+def _safe_api_error(resp: GitHubApiResponse) -> str:
+    return resp.error if resp.error in _KNOWN_API_ERRORS else (f"HTTP {resp.status_code}" if resp.status_code else "GitHub API error")
+
+
+def _safe_exc_error(exc: ClaimRefError) -> str:
+    return exc.message if _SAFE_SUBPROC_ERR_RE.fullmatch(exc.message) else (f"HTTP {exc.http_status}" if exc.http_status else exc.code)
 
 
 class ClaimRefError(RuntimeError):
     """Fail-closed validation or GitHub Refs API error for claim operations."""
 
     def __init__(self, code: str, message: str, *, http_status: int | None = None) -> None:
-        safe_msg = _redact_error(message)
-        super().__init__(safe_msg)
-        self.code, self.message, self.http_status = code, safe_msg, http_status
+        super().__init__(message)
+        self.code, self.message, self.http_status = code, message, http_status
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,7 +106,7 @@ def validate_sha(raw: object, *, label: str = "base_sha") -> str:
 
 def _validate_branch_name(raw: object) -> str:
     if not isinstance(raw, str) or not (1 <= len(raw) <= 255) or not raw.isascii() or not _SAFE_BRANCH_SEG_RE.fullmatch(raw) or ".." in raw or any(seg in {".", ".."} or seg.endswith((".", ".lock")) for seg in raw.split("/")):
-        raise ClaimRefError("GITHUB_API_ERROR", "repository default_branch is invalid or unsafe")
+        raise ClaimRefError("GITHUB_API_ERROR", "branch name is invalid or unsafe")
     return raw
 
 
@@ -124,12 +124,8 @@ def _split_gh_include_output(stdout: str) -> tuple[int | None, str, str]:
     return status_code, headers_text, body
 
 
-def _api_message(data: Any) -> str:
-    return _redact_error(msg) if (isinstance(data, Mapping) and isinstance(msg := data.get("message"), str)) else ""
-
-
 def _is_ref_422(resp: GitHubApiResponse, phrase: str) -> bool:
-    return resp.status_code == 422 and phrase in _api_message(resp.data).lower()
+    return resp.status_code == 422 and isinstance(resp.data, Mapping) and isinstance(msg := resp.data.get("message"), str) and phrase in msg.lower()
 
 
 def _extract_ref_sha(entry: Mapping[str, Any]) -> str | None:
@@ -148,15 +144,16 @@ def _base_payload(action: str, repo: str, task_id: str, claim_ref: str, **extra:
 
 def _require_200(resp: GitHubApiResponse, expect_type: type[Any], context: str) -> Any:
     if resp.status_code != 200 or resp.error or not isinstance(resp.data, expect_type):
-        raise ClaimRefError("GITHUB_API_ERROR", f"{context}: {_redact_error(resp.error) if resp.error else f'HTTP {resp.status_code}'}", http_status=resp.status_code)
+        raise ClaimRefError("GITHUB_API_ERROR", f"{context}: {_safe_api_error(resp)}", http_status=resp.status_code)
     return resp.data
 
 
 def _parse_ref_entries(entries: list[Any], expected_prefix: str, context: str) -> dict[str, str]:
     parsed: dict[str, str] = {}
     for entry in entries:
-        if not isinstance(entry, Mapping) or not isinstance(ref := entry.get("ref"), str) or not ref.startswith(expected_prefix) or ref in parsed:
+        if not isinstance(entry, Mapping) or not isinstance(ref := entry.get("ref"), str) or not ref.startswith("refs/heads/") or not ref.startswith(expected_prefix) or ref in parsed:
             raise ClaimRefError("GITHUB_API_ERROR", f"{context}: malformed, unexpected, or duplicate ref entry in GitHub API response")
+        _validate_branch_name(ref[len("refs/heads/") :])
         if (sha := _extract_ref_sha(entry)) is None:
             raise ClaimRefError("GITHUB_API_ERROR", f"{context}: missing or invalid SHA for ref")
         parsed[ref] = sha
@@ -190,18 +187,16 @@ def default_github_api(method: str, path: str, body: Mapping[str, Any] | None = 
             parsed = None
     if status_code is None:
         match = _STDERR_HTTP_STATUS_RE.search(proc.stderr or "") if proc.returncode != 0 else None
-        if match and (err_code := int(match.group(1))) >= 400:
-            status_code = err_code
-        else:
+        if not (match and (err_code := int(match.group(1))) >= 400):
             return GitHubApiResponse(status_code=0, data=None, error="missing HTTP status header in gh api response")
+        status_code = err_code
     error = None
     if status_code == 204 and resp_body.strip():
         error = "unexpected response body for HTTP 204"
     elif status_code == 200 and _LINK_NEXT_RE.search(headers_text):
         error = "truncated paginated GitHub API response"
     elif proc.returncode != 0 or status_code >= 400 or status_code == 0:
-        msg = _api_message(parsed)
-        error = _redact_error(f"HTTP {status_code}: {msg}" if (status_code and msg) else (f"HTTP {status_code}" if status_code else f"gh api exited {proc.returncode}"))
+        error = f"HTTP {status_code}" if status_code else f"gh api exited {proc.returncode}"
     return GitHubApiResponse(status_code=status_code, data=parsed, error=error)
 
 
@@ -231,14 +226,14 @@ def create_claim(
     if _is_ref_422(claim_resp, "reference already exists"):
         return {**res, "status": "already_claimed", "applied": True, "claimed": False, "http_status": 422, "branch_created": False, "branch_already_exists": False}
     if not _matches_created_ref(claim_resp, claim_ref, resolved_sha):
-        raise ClaimRefError("GITHUB_API_ERROR", f"failed to create claim ref {claim_ref}: {claim_resp.error or f'unverified HTTP {claim_resp.status_code}'}", http_status=claim_resp.status_code)
+        raise ClaimRefError("GITHUB_API_ERROR", f"failed to create claim ref {claim_ref}: {_safe_api_error(claim_resp)}", http_status=claim_resp.status_code)
     res.update(status="claimed", applied=True, claimed=True, http_status=201, branch_created=False, branch_already_exists=False)
     if not create_branch or branch_ref is None:
         return res
     try:
         branch_resp = caller("POST", f"/repos/{valid_repo}/git/refs", {"ref": branch_ref, "sha": resolved_sha})
     except ClaimRefError as exc:
-        res.update(status="claimed_branch_failed", branch_http_status=exc.http_status, branch_error=_redact_error(exc.message))
+        res.update(status="claimed_branch_failed", branch_http_status=exc.http_status, branch_error=_safe_exc_error(exc))
         return res
     res["branch_http_status"] = branch_resp.status_code
     if _matches_created_ref(branch_resp, branch_ref, resolved_sha):
@@ -251,13 +246,13 @@ def create_claim(
                 raise ClaimRefError("GITHUB_API_ERROR", f"unexpected ref returned while verifying {branch_ref}")
             existing_sha = validate_sha(_extract_ref_sha(existing), label="existing branch sha")
         except ClaimRefError as exc:
-            res.update(status="claimed_branch_failed", branch_error=_redact_error(exc.message))
+            res.update(status="claimed_branch_failed", branch_error=_safe_exc_error(exc))
             return res
         res.update(branch_sha=existing_sha, branch_matches_base_sha=(existing_sha == resolved_sha))
         if existing_sha != resolved_sha:
             res.update(status="claimed_branch_diverged", branch_error=f"existing branch {branch_ref} is at {existing_sha}, not base_sha {resolved_sha}")
     else:
-        res.update(status="claimed_branch_failed", branch_error=_redact_error(branch_resp.error or f"unverified HTTP {branch_resp.status_code}"))
+        res.update(status="claimed_branch_failed", branch_error=_safe_api_error(branch_resp))
     return res
 
 
@@ -301,7 +296,7 @@ def release_claim(*, repo: str, task_id: str, expected_sha: str | None = None, a
         return {**res, "status": "released", "applied": True, "released": True, "http_status": 204}
     if _is_ref_422(resp, "reference does not exist"):
         return {**res, "status": "not_found", "applied": True, "released": False, "http_status": 422}
-    raise ClaimRefError("GITHUB_API_ERROR", f"failed to release claim ref {claim_ref}: {resp.error or f'unverified HTTP {resp.status_code}'}", http_status=resp.status_code)
+    raise ClaimRefError("GITHUB_API_ERROR", f"failed to release claim ref {claim_ref}: {_safe_api_error(resp)}", http_status=resp.status_code)
 
 
 def build_parser() -> argparse.ArgumentParser:

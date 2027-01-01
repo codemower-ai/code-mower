@@ -67,8 +67,7 @@ class ClaimRefsTests(unittest.TestCase):
             except BaseException as exc:  # pragma: no cover
                 errors.append(exc)
 
-        threads = [threading.Thread(target=worker, args=(v,)) for v in ("codex", "antigravity")]
-        for t in threads:
+        for t in (threads := [threading.Thread(target=worker, args=(v,)) for v in ("codex", "antigravity")]):
             t.start()
         for t in threads:
             t.join(timeout=5.0)
@@ -109,12 +108,10 @@ class ClaimRefsTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, code)
         for ok_task in ("my-sk-1", "pypi-release-automation"):
             self.assertEqual(claim_refs.validate_task_id(ok_task), ok_task)
-        pem_body, ant_key = "MIIEvAIBADANBgkqhkiG9w0SECRETKEYBODY", "sk-ant-" + "api03-secret_token-1234567890"
-        leaked = f"failed for {secret_url} Bearer " + "t" * 20 + f" {ant_key}\n-----" + "BEGIN PRIVATE KEY-----\n" + pem_body + "\n-----" + "END PRIVATE KEY-----"
+        leaked = f"custom_vendor_token=secret123 {secret_url} sk-ant-api03-secret_token-1234567890"
         with self.assertRaises(ClaimRefError) as err_ctx:
             claim_refs.create_claim(repo="acme/demo", task_id="redact-1", vendor="codex", base_sha=BASE_SHA, apply=True, api_call=lambda _m, _p, _b: GitHubApiResponse(500, {"message": leaked}, leaked))
-        self.assertTrue(all(tok not in err_ctx.exception.message for tok in ("ghp_", "t" * 20, "secret_token", pem_body)))
-        self.assertNotIn(pem_body, ClaimRefError("GITHUB_API_ERROR", "-----" + "BEGIN RSA PRIVATE KEY-----\n" + pem_body).message)
+        self.assertEqual(err_ctx.exception.message, "failed to create claim ref refs/heads/cm-claim/redact-1: HTTP 500")
 
     def test_branch_edge_cases_transport_error_and_fail_closed_422(self) -> None:
         api = SimulatedGitHubRefsApi()
@@ -153,7 +150,7 @@ class ClaimRefsTests(unittest.TestCase):
         api.refs["refs/heads/antigravity/task-7"] = NEXT_SHA
         self.assertEqual(claim_refs.inspect_claim(repo="acme/demo", task_id="task-7", api_call=api)["staleness_hint"], "branch_sha_differs")
 
-        for bad_entries in ([{"ref": "bad"}], [{"ref": "refs/heads/other/task-7", "object": {"sha": BASE_SHA}}], [{"ref": "refs/heads/cm-claim/task-7", "object": {"sha": BASE_SHA}}, {"ref": "refs/heads/cm-claim/task-7", "object": {"sha": NEXT_SHA}}]):
+        for bad_entries in ([{"ref": "bad"}], [{"ref": "refs/heads/other/task-7", "object": {"sha": BASE_SHA}}], [{"ref": "refs/heads/cm-claim/task-7 ", "object": {"sha": BASE_SHA}}], [{"ref": "refs/heads/cm-claim/task-7\n", "object": {"sha": BASE_SHA}}], [{"ref": "refs/heads/cm-claim/task-7", "object": {"sha": BASE_SHA}}, {"ref": "refs/heads/cm-claim/task-7", "object": {"sha": NEXT_SHA}}]):
             with self.assertRaises(ClaimRefError) as ctx:
                 claim_refs.inspect_claim(repo="acme/demo", task_id="task-7", api_call=lambda _m, _p, _b, e=bad_entries: GitHubApiResponse(200, e))
             self.assertEqual(ctx.exception.code, "GITHUB_API_ERROR")
@@ -208,17 +205,16 @@ class ClaimRefsTests(unittest.TestCase):
         raw_422 = 'HTTP/2.0 422 \r\ncontent-type: application/json\r\n\r\n{"message":"Reference already exists"}'
         raw_link = 'HTTP/2.0 200 \r\nlink: <https://api.github.com/next>; rel="next"\r\n\r\n[]'
         with mock.patch("shutil.which", return_value="/usr/bin/gh"):
-            with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["gh"], 1, raw_422, "gh: Reference already exists (HTTP 422)")):
+            with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["gh"], 1, raw_422, "gh: custom_secret=xyz (HTTP 422)")):
                 resp = claim_refs.default_github_api("POST", "/repos/acme/demo/git/refs", {"ref": "refs/heads/cm-claim/t1", "sha": BASE_SHA})
-            self.assertEqual((resp.status_code, resp.data), (422, {"message": "Reference already exists"}))
+            self.assertEqual((resp.status_code, resp.data, resp.error), (422, {"message": "Reference already exists"}, "HTTP 422"))
             with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["gh"], 0, "{}", "")):
                 self.assertEqual(claim_refs.default_github_api("POST", "/repos/acme/demo/git/refs", {"ref": "refs/heads/cm-claim/t1", "sha": BASE_SHA}).status_code, 0)
             with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["gh"], 0, raw_link, "")):
                 self.assertIn("truncated", claim_refs.default_github_api("GET", "/repos/acme/demo/git/matching-refs/heads/cm-claim/t1").error or "")
-            with mock.patch("subprocess.run", side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")):
-                with self.assertRaises(ClaimRefError) as dec_ctx:
-                    claim_refs.default_github_api("GET", "/repos/acme/demo/git/matching-refs/heads/cm-claim/t1")
-                self.assertEqual(dec_ctx.exception.code, "GITHUB_API_ERROR")
+            with mock.patch("subprocess.run", side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")), self.assertRaises(ClaimRefError) as dec_ctx:
+                claim_refs.default_github_api("GET", "/repos/acme/demo/git/matching-refs/heads/cm-claim/t1")
+            self.assertEqual(dec_ctx.exception.code, "GITHUB_API_ERROR")
 
 
 if __name__ == "__main__":
