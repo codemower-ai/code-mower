@@ -1122,6 +1122,12 @@ def command_looks_like_code_mower_board(command: str) -> bool:
 
 
 def collect_local_boards(command_runner: CommandRunner = _run_command) -> dict[str, Any]:
+    """Collect best-effort local listener hints without importing `code_mower.board`.
+
+    Returns process/listener metadata only (`available`, `boards`, `message`);
+    Board HTTP identity, version, managed-service, and restart-guidance fields
+    are omitted because Board inventory enrichment is retired from `lane_status`.
+    """
     available, listeners = _listener_inventory(command_runner)
     if not available:
         return {"available": False, "boards": [], "message": "local listener inventory unavailable"}
@@ -1150,21 +1156,6 @@ def collect_local_boards(command_runner: CommandRunner = _run_command) -> dict[s
                 }
             )
     return {"available": True, "boards": boards, "message": ""}
-
-
-def collect_board_inventory(
-    *,
-    command_runner: CommandRunner = _run_command,
-    show_local_paths: bool = False,
-) -> dict[str, Any]:
-    """Collect the operator-grade Board inventory without a module import cycle."""
-
-    from . import board
-
-    return board.board_inventory_payload(
-        command_runner=command_runner,
-        show_local_paths=show_local_paths,
-    )
 
 
 # --- Board startup grace ---------------------------------------------------
@@ -1483,17 +1474,29 @@ def collect_status(
     checkout: str | Path | None = None,
     board_inventory_collector: BoardInventoryCollector | None = None,
 ) -> dict[str, Any]:
+    """Collect remote lane state plus local listener and process visibility.
+
+    By default `local_boards` uses `collect_local_boards(command_runner)`
+    (process/listener hints only, with `managed` and `restart_recommended`
+    unpopulated and rendered as `unknown`) so `lane_status` has no dependency on
+    `code_mower.board`. Callers that still need enriched Board inventory fields
+    may pass an explicit `board_inventory_collector`.
+    """
     observed_at = now or _now()
-    inventory_collector = board_inventory_collector or collect_board_inventory
+    local_boards = (
+        board_inventory_collector(
+            command_runner=command_runner,
+            show_local_paths=show_local_paths,
+        )
+        if board_inventory_collector is not None
+        else collect_local_boards(command_runner)
+    )
     report = {
         "schema": LANE_STATUS_SCHEMA,
         "repo": repo,
         "generated_at": observed_at.isoformat().replace("+00:00", "Z"),
         "remote": _remote(repo, gh_json_runner, observed_at, pr_limit, workflow_limit, stale_minutes, lineage_config, checkout=checkout),
-        "local_boards": inventory_collector(
-            command_runner=command_runner,
-            show_local_paths=show_local_paths,
-        ),
+        "local_boards": local_boards,
         "local_processes": collect_lane_processes(command_runner),
         "orchestrator_lease": session_lease.observe_lease(start=checkout, now=observed_at, repo=repo),
     }
@@ -1596,10 +1599,18 @@ def render_text(report: Mapping[str, Any]) -> str:
     for board in boards:
         cwd = f" cwd={board['cwd']}" if board.get("cwd") else ""
         url = board.get("url") or f"localhost:{board['port']}"
-        managed = (
-            f" service={board.get('service_label')}"
-            if board.get("managed")
-            else " service=none (transient)"
+        managed_state = board.get("managed")
+        if managed_state is True:
+            managed = f" service={board.get('service_label') or 'unknown'}"
+        elif managed_state is False:
+            managed = " service=none (transient)"
+        else:
+            managed = " service=unknown"
+        restart_state = board.get("restart_recommended")
+        restart_text = (
+            str(restart_state).lower()
+            if isinstance(restart_state, bool)
+            else "unknown"
         )
         lines.append(
             f"- {url} pid={board['pid']} "
@@ -1608,7 +1619,7 @@ def render_text(report: Mapping[str, Any]) -> str:
             f"invoking={board.get('invoking_version') or 'unknown'} "
             f"serving={board.get('serving_version') or 'unknown'} "
             f"installed={board.get('installed_version') or 'unknown'} "
-            f"restart_recommended={str(bool(board.get('restart_recommended'))).lower()}"
+            f"restart_recommended={restart_text}"
             f"{managed}{cwd}"
         )
         if board.get("restart_command"):

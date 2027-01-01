@@ -6,6 +6,8 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -264,38 +266,171 @@ class ReleaseQualifyTests(unittest.TestCase):
             self.assertEqual(step.status, "warn")
             self.assertEqual(step.warning_count, 1)
 
-    def test_board_check_uses_realistic_payload(self) -> None:
-        """Board check interprets realistic doctor_payload."""
+    def test_lanes_gate_health_alerts_emit_warn(self) -> None:
+        """Remote gate_health alerts and non-pass status surface as lanes_status warnings."""
+        with mock.patch("code_mower.release_qualify.lane_status.collect_status") as mock_lanes:
+            mock_lanes.return_value = {
+                "schema": "code_mower.laneStatus.v1",
+                "remote": {
+                    "available": True,
+                    "gate_health": {
+                        "status": "warn",
+                        "alerts": [
+                            {"message": "stale gate run"},
+                            {"message": "failed workflow"},
+                        ],
+                    },
+                },
+            }
+
+            step = release_qualify._run_lanes_check("owner/repo")
+            self.assertEqual(step.status, "warn")
+            self.assertEqual(step.warning_count, 2)
+
+            mock_lanes.return_value = {
+                "schema": "code_mower.laneStatus.v1",
+                "remote": {
+                    "available": True,
+                    "gate_health": {"status": "warn", "alerts": []},
+                },
+            }
+            status_only_step = release_qualify._run_lanes_check("owner/repo")
+            self.assertEqual(status_only_step.status, "warn")
+            self.assertEqual(status_only_step.warning_count, 1)
+
+    def test_qualification_preserves_lanes_gate_health_warnings(self) -> None:
+        """End-to-end qualification reports pass_with_warnings when gate_health alerts exist."""
         with tempfile.TemporaryDirectory() as tmpdir:
             repo_path = Path(tmpdir)
+            output_path = repo_path / "result.json"
 
-            with mock.patch("code_mower.release_qualify.code_mower_board.doctor_payload") as mock_board:
-                mock_board.return_value = {
-                    "schema": "code_mower.boardDoctor.v1",
-                    "status": "pass",
-                    "checks": []
+            with (
+                mock.patch("code_mower.release_qualify._run_doctor_check") as mock_doctor,
+                mock.patch("code_mower.release_qualify.lane_status.collect_status") as mock_lanes,
+                mock.patch("code_mower.release_qualify.run_package_install_rehearsal") as mock_rehearsal,
+            ):
+                mock_doctor.return_value = release_qualify.StepResult(
+                    id="doctor",
+                    status="pass",
+                    elapsed_seconds=0.5,
+                    warning_count=0,
+                    owner_action_count=0,
+                )
+                mock_lanes.return_value = {
+                    "schema": "code_mower.laneStatus.v1",
+                    "remote": {
+                        "available": True,
+                        "gate_health": {
+                            "status": "warn",
+                            "alerts": [{"message": "stale gate run"}],
+                        },
+                    },
                 }
+                mock_rehearsal.return_value = {"version": "code-mower 1.0.0"}
 
-                step = release_qualify._run_board_check("owner/repo", repo_path)
+                result = release_qualify.run_release_qualification(
+                    release_tag="v1.0.0",
+                    package_spec="code-mower==1.0.0",
+                    output_path=output_path,
+                    repo_path=repo_path,
+                    repo_slug="owner/repo",
+                    dry_run=False,
+                )
 
-                self.assertEqual(step.id, "board")
-                self.assertEqual(step.status, "pass")
+            lanes_step = [step for step in result["steps"] if step["id"] == "lanes_status"][0]
+            self.assertEqual(lanes_step["status"], "warn")
+            self.assertEqual(lanes_step["warning_count"], 1)
+            self.assertEqual(result["outcome"], "pass_with_warnings")
 
-    def test_board_warn_status_preserved(self) -> None:
-        """Board warn status is preserved."""
+    def test_release_qualify_omits_retired_board_step_and_board_import(self) -> None:
+        """Qualification runner is decoupled from code_mower.board and skips board steps."""
+        self.assertFalse(hasattr(release_qualify, "code_mower_board"))
+        self.assertFalse(hasattr(release_qualify, "_run_board_check"))
         with tempfile.TemporaryDirectory() as tmpdir:
             repo_path = Path(tmpdir)
+            output_path = repo_path / "result.json"
 
-            with mock.patch("code_mower.release_qualify.code_mower_board.doctor_payload") as mock_board:
-                mock_board.return_value = {
-                    "status": "warn",
-                    "checks": [{"status": "warn"}]
-                }
+            with (
+                mock.patch.dict(sys.modules, {"code_mower.board": None}),
+                mock.patch("code_mower.release_qualify._run_doctor_check") as mock_doctor,
+                mock.patch("code_mower.release_qualify._run_lanes_check") as mock_lanes,
+            ):
+                mock_doctor.return_value = release_qualify.StepResult(
+                    id="doctor",
+                    status="pass",
+                    elapsed_seconds=0.5,
+                    warning_count=0,
+                    owner_action_count=0,
+                )
+                mock_lanes.return_value = release_qualify.StepResult(
+                    id="lanes_status",
+                    status="pass",
+                    elapsed_seconds=0.25,
+                    warning_count=0,
+                    owner_action_count=0,
+                )
 
-                step = release_qualify._run_board_check("owner/repo", repo_path)
+                result = release_qualify.run_release_qualification(
+                    release_tag="v1.0.0",
+                    package_spec="code-mower==1.0.0",
+                    output_path=output_path,
+                    repo_path=repo_path,
+                    repo_slug="owner/repo",
+                    dry_run=True,
+                )
 
-                self.assertEqual(step.status, "warn")
-                self.assertEqual(step.warning_count, 1)
+            step_ids = [step["id"] for step in result["steps"]]
+            self.assertEqual(step_ids, ["doctor", "lanes_status", "package_install", "overhead"])
+
+            probe = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import json, sys, tempfile\n"
+                        "from pathlib import Path\n"
+                        "from unittest import mock\n"
+                        "sys.modules['code_mower.board'] = None\n"
+                        "sys.modules['code_mower.release_campaigns'] = None\n"
+                        "from code_mower import release_qualify\n"
+                        "with tempfile.TemporaryDirectory() as d:\n"
+                        "    out = Path(d) / 'cli-result.json'\n"
+                        "    with mock.patch('code_mower.release_qualify._run_doctor_check', "
+                        "return_value=release_qualify.StepResult('doctor', 'pass', 0.5, 0, 0)), "
+                        "mock.patch('code_mower.release_qualify._run_lanes_check', "
+                        "return_value=release_qualify.StepResult('lanes_status', 'pass', 0.25, 0, 0)):\n"
+                        "        rc = release_qualify.main(['qualify', '--release-tag', 'v1.0.0', "
+                        "'--package-spec', 'code-mower==1.0.0', '--output', str(out), "
+                        "'--repo-path', d, '--repo-slug', 'owner/repo'])\n"
+                        "    print(json.dumps({'rc': rc, 'steps': [s['id'] for s in json.loads(out.read_text(encoding='utf-8'))['steps']]}))\n"
+                    ),
+                ],
+                env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(probe.returncode, 0, probe.stderr)
+            self.assertEqual(
+                json.loads(probe.stdout.splitlines()[-1]),
+                {"rc": 0, "steps": ["doctor", "lanes_status", "package_install", "overhead"]},
+            )
+
+    def test_validate_adoption_result_accepts_historical_board_step_id(self) -> None:
+        """Historical adoption results containing a board step id remain schema-valid."""
+        release_qualify.validate_adoption_result_payload(
+            _valid_adoption_result(
+                steps=[
+                    {
+                        "id": "board",
+                        "status": "pass",
+                        "elapsed_seconds": 0.5,
+                        "warning_count": 0,
+                        "owner_action_count": 0,
+                    }
+                ]
+            )
+        )
 
     def test_aggregate_outcome_handles_all_statuses(self) -> None:
         """Outcome aggregation handles all bounded statuses."""
