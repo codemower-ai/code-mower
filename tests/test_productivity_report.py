@@ -400,8 +400,9 @@ class ProductivityReportTests(TestCase):
         self.assertEqual(report["status"], "warn")
         self.assertFalse(report["source"]["board_events"]["available"])
         self.assertIsNone(report["metrics"]["reviewer_run_count"])
-        self.assertIn("board serve", report["next_action"])
-        self.assertIn("board record", report["next_action"])
+        self.assertIn("code-mower stats", report["next_action"])
+        self.assertIn("code-mower lanes status", report["next_action"])
+        self.assertNotIn("code-mower board", report["next_action"])
         self.assertIn(lane_status.LOCAL_PATH_REDACTION, serialized)
         self.assertNotIn(str(Path(tmp)), serialized)
 

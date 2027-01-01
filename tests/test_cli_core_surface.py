@@ -11,7 +11,7 @@ from code_mower import cli
 
 CORE = (
     "init", "doctor", "policy", "preflight", "council", "app", "worker", "upgrade", "gate",
-    "replay", "board", "mcp", "smoke",
+    "replay", "mcp", "smoke",
 )
 OPTIONAL = (
     "slack", "tracker", "context-graph", "context-packs", "cloud", "calibration",
@@ -34,6 +34,9 @@ def _command_sections(text: str) -> list[tuple[str, tuple[str, ...]]]:
 class CliCoreSurfaceTests(unittest.TestCase):
     def test_command_groups_partition_the_registry(self) -> None:
         self.assertEqual(cli.CORE_COMMANDS, CORE)
+        self.assertNotIn("board", cli.CORE_COMMANDS)
+        self.assertNotIn("board", cli.COMMAND_HANDLERS)
+        self.assertNotIn("board", cli.COMMAND_DESCRIPTIONS)
         self.assertIs(cli.FIRST_USER_COMMANDS, cli.CORE_COMMANDS)
         self.assertEqual(cli.OPTIONAL_INTEGRATION_COMMANDS, OPTIONAL)
         legacy = cli._legacy_internal_commands()

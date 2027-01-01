@@ -48,7 +48,6 @@ class ReleaseHygieneDocsAndCliTests(_ReleaseHygieneBase):
                 "app",
                 "audit-findings",
                 "blind-review",
-                "board",
                 "bootstrap",
                 "builder",
                 "builder-experiment",
@@ -116,7 +115,7 @@ class ReleaseHygieneDocsAndCliTests(_ReleaseHygieneBase):
             code_mower_cli.CORE_COMMANDS,
             (
                 "init", "doctor", "policy", "preflight", "council", "app", "worker", "upgrade", "gate",
-                "replay", "board", "mcp", "smoke",
+                "replay", "mcp", "smoke",
             ),
         )
         self.assertIs(code_mower_cli.FIRST_USER_COMMANDS, code_mower_cli.CORE_COMMANDS)
@@ -629,9 +628,12 @@ exit 1
             with self.subTest(fragment=fragment):
                 self.assertNotIn(fragment, public_text)
 
-    def test_retired_board_demo_links_are_removed(self) -> None:
+    def test_retired_board_cli_and_demo_links_are_removed(self) -> None:
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         quickstart = (ROOT / "docs/quickstart.md").read_text(encoding="utf-8")
+        self.assertNotIn("board", code_mower_cli.COMMAND_HANDLERS)
+        self.assertNotIn("board", code_mower_cli.COMMAND_DESCRIPTIONS)
+        self.assertNotIn("board", code_mower_cli.CORE_COMMANDS)
         self.assertNotIn("examples/board-demo/README.md", readme)
         self.assertNotIn("examples/board-demo/README.md", quickstart)
 

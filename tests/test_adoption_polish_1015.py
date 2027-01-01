@@ -18,7 +18,7 @@ from typing import Any
 from unittest import mock
 
 from code_mower import lane_status
-from code_mower.doctor_checks import STATUS_PASS, STATUS_WARN
+from code_mower.doctor_checks import STATUS_PASS, STATUS_SKIP
 from code_mower.doctor_checks.supervised_pilot import (
     check_supervised_pilot_board_visibility,
 )
@@ -319,19 +319,22 @@ class SupervisedPilotBoardVisibilityTests(unittest.TestCase):
         )
         self.assertTrue(check.detail["local_paths_redacted"])
 
-    def test_no_board_still_warns_and_records_the_bounded_wait(self) -> None:
+    def test_no_board_skips_and_records_the_bounded_wait(self) -> None:
         clock = FakeClock()
         with mock.patch.object(
             lane_status, "collect_local_boards", return_value=_NO_BOARDS
         ):
             check = check_supervised_pilot_board_visibility(board_startup_grace=clock.grace())
 
-        self.assertEqual(check.status, STATUS_WARN)
+        self.assertEqual(check.status, STATUS_SKIP)
         self.assertFalse(check.detail["board_visible"])
         self.assertEqual(check.detail["board_count"], 0)
         self.assertTrue(check.detail["startup_grace"]["applied"])
         self.assertLessEqual(check.detail["startup_grace"]["waited_seconds"], 1.0)
         self.assertIsNotNone(check.remediation)
+        self.assertNotIn("code-mower board", check.remediation or "")
+        self.assertIn("code-mower mcp serve", check.remediation or "")
+        self.assertIn("https://codemower.com/app", check.remediation or "")
 
     def test_a_visible_board_is_never_delayed_or_masked(self) -> None:
         # A stopped, wrong-repository, stale-version, or unhealthy Board is

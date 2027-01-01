@@ -9,6 +9,7 @@ from code_mower import lane_status
 from .models import (
     STATUS_FAIL,
     STATUS_PASS,
+    STATUS_SKIP,
     STATUS_WARN,
     DoctorCheck,
     is_owner_action_check,
@@ -221,11 +222,11 @@ def check_supervised_pilot_board_visibility(
             )
     return DoctorCheck(
         name="supervised_pilot.board_visibility",
-        status=STATUS_PASS if visible else STATUS_WARN,
+        status=STATUS_PASS if visible else STATUS_SKIP,
         message=(
             "local Code Mower Board listener is visible"
             if visible
-            else "local Code Mower Board listener is not visible"
+            else "legacy local Code Mower Board listener is not running (retired)"
         ),
         detail={
             "board_visible": visible,
@@ -236,7 +237,7 @@ def check_supervised_pilot_board_visibility(
         },
         remediation=None
         if visible
-        else "Run `code-mower board serve --repo OWNER/REPO` for a local read-only operator view.",
+        else "Configure `code-mower mcp serve` (Observe MCP) or open https://codemower.com/app for live operator visibility (the legacy local Board CLI was retired).",
     )
 
 

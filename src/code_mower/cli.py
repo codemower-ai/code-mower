@@ -61,9 +61,6 @@ def _load_lazy_attr(name: str) -> Any:
         case "blind_review_coordinator":
             from . import blind_review_coordinator
             return blind_review_coordinator
-        case "code_mower_board":
-            from . import board
-            return board
         case "code_mower_bootstrap":
             from . import bootstrap
             return bootstrap
@@ -584,7 +581,6 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
     "app": "Provision the Cloud Gate GitHub App and Railway deployment.",
     "audit-findings": "Inspect sanitized audit verdicts and blocking findings for a PR head SHA.",
     "blind-review": "Coordinate hidden/blind review artifacts.",
-    "board": "Serve, record, or manage a persistent local lane visibility board.",
     "bootstrap": "Bootstrap generated support files and workflow fixtures.",
     "builder": "Record source-free builder run provenance.",
     "builder-experiment": "Capture builder-side experiment metadata.",
@@ -653,7 +649,6 @@ CORE_COMMANDS: tuple[str, ...] = (
     "upgrade",
     "gate",
     "replay",
-    "board",
     "mcp",
     "smoke",
 )
@@ -816,7 +811,6 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "app": _make_lazy_handler("code_mower_app_create"),
     "audit-findings": _make_lazy_handler("code_mower_audit_findings"),
     "blind-review": _make_lazy_handler("blind_review_coordinator"),
-    "board": _make_lazy_handler("code_mower_board"),
     "bootstrap": _make_lazy_handler("code_mower_bootstrap"),
     "builder": _make_lazy_handler("code_mower_builder_runs"),
     "builder-experiment": _make_optional_integration_handler("builder-experiment"),
