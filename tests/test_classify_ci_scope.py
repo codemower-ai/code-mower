@@ -86,7 +86,7 @@ class ClassifyCiScopeTests(unittest.TestCase):
             ("src/code_mower/worker_service.py", (False, False, False), ALL_PREFIXES),
             ("src/code_mower/devin_review.py", (False, False, False), _without("test_devin")),
             ("src/code_mower/slack_ingress.py", (False, False, False), _without("test_slack")),
-            ("src/code_mower/shadow_operator.py", (False, False, False), ALL_PREFIXES),
+            ("src/code_mower/container_entrypoint.py", (False, False, False), ALL_PREFIXES),
             ("src/code_mower/acp/client.py", (False, False, False), _without("test_acp")),
             ("src/code_mower/github_app/reconciler.py", (False, False, False), _without("test_github_app")),
         ):
@@ -102,7 +102,7 @@ class ClassifyCiScopeTests(unittest.TestCase):
             self.assertTrue(sc_startup.run_release_rehearsal, msg=startup_path)
         sc_board = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/board.py")), REPO_ROOT)
         self.assertTrue(sc_board.run_board and "test_board" not in sc_board.exclude_test_prefixes)
-        sc_added_req = classifier.classify_raw_diff_scope(_raw_diff(("000000", "100644", "A", "src/code_mower/shadow_operator.py")), REPO_ROOT)
+        sc_added_req = classifier.classify_raw_diff_scope(_raw_diff(("000000", "100644", "A", "src/code_mower/container_entrypoint.py")), REPO_ROOT)
         self.assertEqual((sc_added_req.run_board, sc_added_req.run_graph_containment, sc_added_req.run_release_rehearsal, sc_added_req.exclude_test_prefixes), (False, False, True, ()))
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)

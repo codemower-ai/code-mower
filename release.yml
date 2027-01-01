@@ -74,9 +74,6 @@ required_modules:
   - calibration_benchmark.py
   - calibration_suite.py
   - pr_budget.py
-  - operator_store.py
-  - operator_store_ops.py
-  - shadow_operator.py
   - container_entrypoint.py
   - github_app/cli.py
   - github_app/audit_dispatch.py
