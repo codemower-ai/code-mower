@@ -779,6 +779,17 @@ def _promotion_assessment(row: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _spend_group_has_evidence(group: Mapping[str, Any]) -> bool:
+    verdict_count = (
+        int(group.get("audit_pass_count") or 0)
+        + int(group.get("audit_blocked_count") or 0)
+        + int(group.get("infra_failure_count") or 0)
+    )
+    return verdict_count > 0 or bool(
+        group.get("wall_reported") or group.get("cost_reported") or group.get("token_reported")
+    )
+
+
 def _provider_scorecards(
     *,
     spend: Mapping[str, Any],
@@ -786,7 +797,7 @@ def _provider_scorecards(
 ) -> dict[str, Any]:
     rows: dict[str, dict[str, Any]] = {}
     for group in spend.get("by_lane") or []:
-        if not isinstance(group, Mapping):
+        if not isinstance(group, Mapping) or not _spend_group_has_evidence(group):
             continue
         provider = str(group.get("provider") or reviewer_spend.provider_from_lane(str(group.get("lane") or "")))
         row = _scorecard(rows, provider=provider or "unknown", role=str(group.get("role") or "reviewer"))
@@ -960,10 +971,31 @@ def build_report(
         if isinstance(cloud.get("provided_metric_totals"), Mapping)
         else {}
     )
-    spend_available = _has_spend_evidence(spend) or (
+    spend_available = _has_spend_evidence(spend)
+    cloud_reports_reviews = bool(providers.get("scorecards")) or any(
+        isinstance(ev.get("metrics"), Mapping)
+        and any(
+            _number(ev["metrics"].get(key)) is not None
+            for key in (
+                "reviewer_run_count",
+                "audit_pass_count",
+                "audit_blocked_count",
+                "reviewer_catch_count",
+                "blocking_bug_count",
+                "blocked_finding_count",
+                "fix_round_count",
+                "false_blocker_count",
+                "missed_blocker_count",
+                "time_to_first_review_seconds",
+                "checks_failed_count",
+            )
+        )
+        for ev in cloud_events
+    )
+    spend_known_zero = (
         bool(spend.get("available"))
         and int(spend.get("run_count") or 0) == 0
-        and not cloud_events
+        and not cloud_reports_reviews
     )
     board_history_available = bool(board_metrics.get("snapshot_count"))
     local_label_reviewer_count = (
@@ -998,16 +1030,19 @@ def build_report(
         local_spend_run_count,
         cloud_latest.get("reviewer_run_count"),
         cloud_totals.get("reviewer_run_count"),
+        0 if spend_known_zero else None,
     )
     audit_pass_count = _prefer(
         local_pass_value,
         cloud_latest.get("audit_pass_count"),
         cloud_totals.get("audit_pass_count"),
+        0 if spend_known_zero else None,
     )
     audit_blocked_count = _prefer(
         local_blocked_value,
         cloud_latest.get("audit_blocked_count"),
         cloud_totals.get("audit_blocked_count"),
+        0 if spend_known_zero else None,
     )
     blocked_finding_count = _prefer(
         local_blocked_value_for_quality,

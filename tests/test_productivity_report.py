@@ -786,3 +786,102 @@ class ProductivityReportTests(TestCase):
                 unreadable["source"]["board_events"]["message"],
                 "could not read local board event store",
             )
+
+    def test_empty_spend_rows_do_not_suppress_provider_cloud_evidence_and_unrelated_cloud_keeps_zero_counts(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spend_path = root / "reviewer-spend.json"
+            spend_path.write_text(
+                json.dumps({"runs": [{"repo": "owner/repo", "lane": "claude-audit"}]}),
+                encoding="utf-8",
+            )
+            cloud_path = _write_cloud_events(
+                root,
+                [
+                    _productivity_event(
+                        event_id="evt-provider-1",
+                        created_at="2026-12-30T10:00:00Z",
+                        dimensions={
+                            "aggregation_subject": "provider",
+                            "aggregation_key": "claude",
+                            "provider": "claude",
+                            "role": "reviewer",
+                        },
+                        metrics={
+                            "reviewer_run_count": 4,
+                            "audit_pass_count": 3,
+                            "audit_blocked_count": 1,
+                        },
+                    )
+                ],
+            )
+            report = productivity_report.build_report(
+                repo="owner/repo",
+                repo_path=root,
+                spend_path=spend_path,
+                cloud_event_paths=[cloud_path],
+                now=NOW,
+            )
+            scorecards = report["providers"]["scorecards"]
+            self.assertEqual(len(scorecards), 1)
+            self.assertEqual(scorecards[0]["sources"]["reviewer_spend_runs"], 0)
+            self.assertEqual(scorecards[0]["metrics"]["reviewer_run_count"], 4)
+            self.assertEqual(scorecards[0]["metrics"]["audit_pass_count"], 3)
+            self.assertEqual(scorecards[0]["metrics"]["audit_blocked_count"], 1)
+
+            empty_spend = root / "empty-spend.json"
+            empty_spend.write_text(json.dumps({"runs": []}), encoding="utf-8")
+            unrelated_cloud = root / "unrelated-cloud.json"
+            unrelated_cloud.write_text(
+                json.dumps(
+                    {
+                        "productivity_summary_events": [
+                            _productivity_event(
+                                event_id="evt-summary-1",
+                                created_at="2026-12-30T11:00:00Z",
+                                metrics={"cycle_time_seconds": 120.0},
+                            )
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            zero_report = productivity_report.build_report(
+                repo="owner/repo",
+                repo_path=root,
+                spend_path=empty_spend,
+                cloud_event_paths=[unrelated_cloud],
+                now=NOW,
+            )
+            self.assertEqual(zero_report["metrics"]["cycle_time_seconds"], 120.0)
+            self.assertEqual(zero_report["metrics"]["reviewer_run_count"], 0)
+            self.assertEqual(zero_report["metrics"]["audit_pass_count"], 0)
+            self.assertEqual(zero_report["metrics"]["audit_blocked_count"], 0)
+
+            partial_cloud = root / "partial-cloud.json"
+            partial_cloud.write_text(
+                json.dumps(
+                    {
+                        "productivity_summary_events": [
+                            _productivity_event(
+                                event_id="evt-partial-1",
+                                created_at="2026-12-30T12:00:00Z",
+                                metrics={"reviewer_run_count": 4},
+                            )
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            partial_report = productivity_report.build_report(
+                repo="owner/repo",
+                repo_path=root,
+                spend_path=empty_spend,
+                cloud_event_paths=[partial_cloud],
+                now=NOW,
+            )
+            self.assertEqual(partial_report["metrics"]["reviewer_run_count"], 4)
+            self.assertIsNone(partial_report["metrics"]["audit_pass_count"])
+            self.assertIsNone(partial_report["metrics"]["audit_blocked_count"])

@@ -882,9 +882,9 @@ def main(argv: list[str] | None = None) -> int:
         print(
             "error: 'code-mower board' was retired; use 'code-mower mcp serve' "
             "(Observe MCP) or https://codemower.com/app instead. "
-            "To remove a previously installed macOS Board LaunchAgent, run: "
-            "launchctl bootout \"gui/$(id -u)/ai.codemower.board.<PORT>\" 2>/dev/null || true; "
-            "rm -f ~/Library/LaunchAgents/ai.codemower.board.<PORT>.plist "
+            "To remove a previously installed macOS Board LaunchAgent, unload it with "
+            "launchctl bootout \"gui/$(id -u)/ai.codemower.board.<PORT>\" (if loaded) "
+            "and then delete ~/Library/LaunchAgents/ai.codemower.board.<PORT>.plist "
             "(see docs/board-service-lifecycle.md).",
             file=sys.stderr,
         )
