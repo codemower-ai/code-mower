@@ -109,9 +109,9 @@ class McpObserveAgentRequestsTests(unittest.TestCase):
 
         def _gh_mock(endpoint: str):
             seen_eps.append(endpoint)
-            if endpoint == "repos/owner/app/issues?state=open&sort=updated&direction=desc&per_page=100&page=1":
+            if endpoint == "repos/owner/app/issues?state=open&sort=created&direction=desc&per_page=100&page=1":
                 return []
-            if endpoint == "repos/owner/app/issues?state=closed&sort=created&direction=desc&per_page=100&page=1":
+            if endpoint in {"repos/owner/app/issues?state=closed&sort=created&direction=desc&per_page=100&page=1", "repos/owner/app/issues?state=all&sort=created&direction=desc&per_page=100&page=1"}:
                 return [{"number": 7, "title": "Body PR", "state": "closed", "comments": 0, "pull_request": {}, "user": {"login": "owner"}, "body": _marker(_payload(verb="verify", target={"type": "pr", "number": 7, "head_sha": SHA_A})), "created_at": "2026-12-31T12:00:00Z"}]
             if endpoint == "repos/owner/app/pulls/7":
                 return {"head": {"sha": SHA_A}}
@@ -119,7 +119,7 @@ class McpObserveAgentRequestsTests(unittest.TestCase):
 
         with patch.object(mar, "_gh_get_json", side_effect=_gh_mock):
             live = mar.mower_agent_inbox(repo="owner/app")
-        self.assertEqual(seen_eps[:2], ["repos/owner/app/issues?state=open&sort=updated&direction=desc&per_page=100&page=1", "repos/owner/app/issues?state=closed&sort=created&direction=desc&per_page=100&page=1"])
+        self.assertEqual(seen_eps[:2], ["repos/owner/app/issues?state=open&sort=created&direction=desc&per_page=100&page=1", "repos/owner/app/issues?state=closed&sort=created&direction=desc&per_page=100&page=1"])
         self.assertEqual((live["coverage"]["complete"], live["count"], live["items"][0]["head_sha_status"]["valid"]), (True, 1, True))
         self.assertEqual(live["pagination"], {"has_more": False, "next_cursor": None, "open_threads_first": True, "max_threads_per_repo": 50})
         self.assertEqual((live["repo_diagnostics"][0]["open_threads_scanned"], live["repo_diagnostics"][0]["closed_threads_scanned"]), (0, 1))
@@ -182,7 +182,7 @@ class McpObserveAgentRequestsTests(unittest.TestCase):
             self.assertEqual(bad_args[3]["result"]["structuredContent"]["pagination"]["max_threads_per_repo"], 10)
 
     def test_p2_01_open_thread_prioritization_pagination_and_cursor_validation(self) -> None:
-        ep_for = lambda repo, ph, pg=1: f"repos/{repo}/issues?state={ph}&sort={'updated' if ph == 'open' else 'created'}&direction=desc&per_page=100&page={pg}"  # noqa: E731
+        ep_for = lambda repo, ph, pg=1: f"repos/{repo}/issues?state={ph}&sort=created&direction=desc&per_page=100&page={pg}"  # noqa: E731
         b64 = lambda raw: base64.urlsafe_b64encode(raw if isinstance(raw, bytes) else json.dumps(raw).encode()).decode().rstrip("=")  # noqa: E731
 
         def _iss(num: int, st: str = "open", req_id: str | None = None, *, repo: str = "owner/app", pr: bool = False) -> dict:
@@ -238,16 +238,15 @@ class McpObserveAgentRequestsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             mar.mower_agent_inbox(repo="owner/app", cursor=mar._encode_inbox_cursor([(0, "owner/app", "closed", 1, 0)]), repo_threads_fetcher=lambda _r: [])
 
-        # 5. Regressions: reopened thread fails closed on recheck, duplicate shift fails closed, malformed continuation fails closed, legacy limit, 12-repo fleet cursor, fleet non-duplication, partial failure.
-        open_calls = {"n": 0}
-        def _gh_reopen(ep: str):
-            if ep == ep_for("owner/app", "open"):
-                open_calls["n"] += 1
-                return [_iss(1, "open", "req_open_1")] if open_calls["n"] == 1 else [_iss(2, "open", "req_reopened_2"), _iss(1, "open", "req_open_1")]
-            return []
-        with patch.object(mar, "_gh_get_json", side_effect=_gh_reopen):
+        # 5. Regressions: state=all recheck catches toggle/reopen & surfaces offline on error, duplicate fails closed, malformed continuation fails closed, legacy limit, 12-repo fleet cursor, fleet non-duplication, partial failure.
+        reopen_map = {ep_for("owner/app", "open"): [_iss(1, "open", "req_open_1")], ep_for("owner/app", "closed"): [], ep_for("owner/app", "all"): [_iss(2, "closed", "req_toggled_2"), _iss(1, "open", "req_open_1")]}
+        with patch.object(mar, "_gh_get_json", side_effect=lambda ep: reopen_map[ep]):
             ro = mar.mower_agent_inbox(repo="owner/app")
             self.assertEqual((ro["coverage"]["complete"], ro["coverage"]["truncated"], ro["coverage"]["reason"]), (False, True, "truncated"))
+        with patch.object(mar, "_gh_get_json", side_effect=lambda ep: [_iss(1, "open", "req_open_1")] if "state=open" in ep else ([] if "state=closed" in ep else (_ for _ in ()).throw(RuntimeError("recheck 500")))):
+            rc_err = mar.mower_agent_inbox(repo="owner/app")
+            self.assertEqual((rc_err["offline"], rc_err["coverage"]["reason"], rc_err["repo_diagnostics"][0]["complete"]), (True, "offline", False))
+            self.assertIn("offline", rc_err["repo_diagnostics"][0]["reasons"])
         dup_eps = {ep_for("owner/app", "open"): [_iss(7)], ep_for("owner/app", "closed"): [_iss(7, "closed")]}
         with patch.object(mar, "_gh_get_json", side_effect=lambda ep: dup_eps[ep]):
             dup_r = mar.mower_agent_inbox(repo="owner/app")
@@ -260,7 +259,7 @@ class McpObserveAgentRequestsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             (fcfg := Path(tmp) / "fleet.json").write_text(json.dumps({"repos": ["owner/r1", "owner/r2"]}), encoding="utf-8")
             seen_repos: list[str] = []
-            multi_map = {ep_for("owner/r1", "open"): [_iss(1, "open", "req_r1_a", repo="owner/r1"), _iss(2, "open", "req_r1_b", repo="owner/r1"), _iss(3, "open", "req_r1_c", repo="owner/r1")], ep_for("owner/r2", "open"): [_iss(5, "open", "req_r2", repo="owner/r2")]}
+            multi_map = {ep_for("owner/r1", "open"): [_iss(1, "open", "req_r1_a", repo="owner/r1"), _iss(2, "open", "req_r1_b", repo="owner/r1"), _iss(3, "open", "req_r1_c", repo="owner/r1")], ep_for("owner/r2", "open"): [_iss(5, "open", "req_r2", repo="owner/r2")], ep_for("owner/r2", "all"): [_iss(5, "open", "req_r2", repo="owner/r2")]}
             with patch.object(mar, "_gh_get_json", side_effect=lambda ep: (seen_repos.append(ep.split("/")[2]), multi_map.get(ep, []))[1]):
                 m1 = mar.mower_agent_inbox(fleet_config=fcfg, max_threads_per_repo=2)
                 self.assertEqual(([it["request_id"] for it in m1["items"]], m1["coverage"]["repos_scanned"], m1["coverage"]["repos_requested"]), (["req_r1_a", "req_r1_b", "req_r2"], 2, 2))

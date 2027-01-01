@@ -163,13 +163,11 @@ def _default_repo_threads_fetcher(repo: str, *, max_threads: int = MAX_INBOX_THR
     phases = ("open", "closed") if start_phase == "open" else ("closed",)
     threads: list[dict[str, Any]] = []
     seen_numbers: set[int] = set()
-    open_hydrated_nums: set[int] = set()
     open_scanned = closed_scanned = pages_fetched = 0
     remaining, list_truncated, has_more_pages, partial_offline, fetched_closed, next_position = max_threads, False, False, False, False, None
     for phase_idx, phase in enumerate(phases):
         page = start_page if phase_idx == 0 else 1
         offset = start_offset if phase_idx == 0 else 0
-        sort_by = "updated" if phase == "open" else "created"
         while True:
             if page > MAX_INBOX_PAGES_PER_PHASE:
                 list_truncated, has_more_pages = True, True
@@ -181,7 +179,7 @@ def _default_repo_threads_fetcher(repo: str, *, max_threads: int = MAX_INBOX_THR
                 break
             pages_fetched += 1
             try:
-                raw = _gh_get_json(f"repos/{repo}/issues?state={phase}&sort={sort_by}&direction=desc&per_page={_GITHUB_ISSUES_PER_PAGE}&page={page}")
+                raw = _gh_get_json(f"repos/{repo}/issues?state={phase}&sort=created&direction=desc&per_page={_GITHUB_ISSUES_PER_PAGE}&page={page}")
                 if not isinstance(raw, list):
                     raise RuntimeError("unexpected issues list payload from GitHub API")
             except Exception:  # noqa: BLE001
@@ -215,7 +213,6 @@ def _default_repo_threads_fetcher(repo: str, *, max_threads: int = MAX_INBOX_THR
                 if "error" not in hydrated:
                     if phase == "open":
                         open_scanned += 1
-                        open_hydrated_nums.add(num)
                     else:
                         closed_scanned += 1
                 threads.append(hydrated)
@@ -239,11 +236,11 @@ def _default_repo_threads_fetcher(repo: str, *, max_threads: int = MAX_INBOX_THR
             break
     if start_phase == "open" and start_page == 1 and start_offset == 0 and not list_truncated and not has_more_pages and fetched_closed:
         try:
-            recheck = _gh_get_json(f"repos/{repo}/issues?state=open&sort=updated&direction=desc&per_page={_GITHUB_ISSUES_PER_PAGE}&page=1")
-            if not isinstance(recheck, list) or len(recheck) >= _GITHUB_ISSUES_PER_PAGE or any(not isinstance(it, Mapping) or type(it.get("number")) is not int or not (1 <= it["number"] < 2**53) or it["number"] not in open_hydrated_nums for it in recheck):
+            recheck = _gh_get_json(f"repos/{repo}/issues?state=all&sort=created&direction=desc&per_page={_GITHUB_ISSUES_PER_PAGE}&page=1")
+            if not isinstance(recheck, list) or len(recheck) >= _GITHUB_ISSUES_PER_PAGE or any(not isinstance(it, Mapping) or type(it.get("number")) is not int or not (1 <= it["number"] < 2**53) or it["number"] not in seen_numbers for it in recheck):
                 list_truncated = True
         except Exception:  # noqa: BLE001
-            list_truncated = True
+            list_truncated, partial_offline = True, True
     return {"threads": threads, "truncated": list_truncated, "has_more": has_more_pages, "partial_offline": partial_offline, "next_position": next_position, "open_threads_scanned": open_scanned, "closed_threads_scanned": closed_scanned}
 
 
