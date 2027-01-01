@@ -43,6 +43,9 @@ _MISSING = object()
 
 def _load_lazy_attr(name: str) -> Any:
     match name:
+        case "code_mower_agent_request_cli":
+            from . import agent_request_cli
+            return agent_request_cli
         case "code_mower_agent_setup":
             from . import agent_setup
             return agent_setup
@@ -578,6 +581,7 @@ CommandHandler = Callable[[list[str]], int]
 
 COMMAND_DESCRIPTIONS: dict[str, str] = {
     "agent": "Configure default AI builder identity and sync global builder rules.",
+    "agent-request": "Preview or emit idempotent code_mower.agentRequest.v1 coordination comments.",
     "session": "Prepare session briefs and manage private remote work.",
     "slack": "Prepare optional private Slack setup and inspect redacted readiness.",
     "antigravity-cli": "Run an Antigravity/Gemini CLI structured audit lane.",
@@ -811,6 +815,7 @@ def _top_level_help(show_all: bool) -> str:
 
 COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "agent": _make_lazy_handler("code_mower_agent_setup"),
+    "agent-request": _make_lazy_handler("code_mower_agent_request_cli"),
     "antigravity-cli": _make_lazy_handler("antigravity_cli_audit_pr"),
     "app": _make_lazy_handler("code_mower_app_create"),
     "audit-findings": _make_lazy_handler("code_mower_audit_findings"),
