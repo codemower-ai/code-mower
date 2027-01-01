@@ -31,7 +31,7 @@ _TRUSTED_CLOUD_APPS = frozenset({"code-mower", "code-mower-gate", "code-mower-cl
 _TRUSTED_GATE_CREATORS = frozenset({f"{slug}[bot]" for slug in _TRUSTED_CLOUD_APPS})
 _TRUSTED_AUDIT_CREATORS = _TRUSTED_GATE_CREATORS
 _CANONICAL_CACHE_LANES = tuple(sorted({c for c, _ in mcp_server.ALLOWED_LANES.values()}))
-_OWNER_HOLD_TOKENS = ("protected_path", "protected path", "p2_round_limit", "p2 cap", "p2 round", "p2_waiver", "owner check-in", "owner_approval", "owner approval", "owner_decision", "owner decision", "owner_hold", "owner hold", "test_integrity_guard", "test integrity")
+_OWNER_HOLD_TOKENS = ("protected_path", "protected path", "p2_round_limit", "p2_waiver", "owner check-in", "owner_approval", "owner approval", "owner_decision", "owner decision", "owner_hold", "owner hold", "test_integrity_guard", "test integrity")
 _BASELINE_PROTECTED_PATHS = (*DEFAULT_PROTECTED_PATH_PREFIXES, "code-mower.yml", "docs/CODEOWNERS")
 
 
@@ -183,6 +183,7 @@ def _hydrate_pr_from_gh(repo: str, obj: Mapping[str, Any], pr_num: int, *, cache
     base_repo = (obj.get("base") or {}).get("repo") if isinstance(obj.get("base"), Mapping) else {}
     repo_id = base_repo["id"] if isinstance(base_repo, Mapping) and type(base_repo.get("id")) is int else repo
     head_sha = _norm_sha(head.get("sha"))
+    is_draft = obj.get("draft") is True or obj.get("isDraft") is True
     labels = {str(it.get("name") or "").strip().lower() for it in _seq_maps(obj.get("labels")) if it.get("name")}
     statuses = _seq_maps(_gh_get_json(f"repos/{repo}/commits/{head_sha}/statuses?per_page=100")) if head_sha else []
     trusted_st = [s for s in statuses if isinstance(s.get("creator"), Mapping) and str(s["creator"].get("login") or "").strip().lower() in _TRUSTED_GATE_CREATORS]
@@ -190,8 +191,9 @@ def _hydrate_pr_from_gh(repo: str, obj: Mapping[str, Any], pr_num: int, *, cache
     gate_authoritative = bool(gate)
     gate_ts = _parse_ts(gate.get("updated_at") or gate.get("created_at"))
     state_raw, desc = str(gate.get("state") or "pending").lower(), str(gate.get("description") or "")
-    owner_hold = bool(labels & _OWNER_HOLD_LABELS) or any("owner-hold" in lb for lb in labels) or (state_raw != "success" and any(tok in desc.lower() for tok in _OWNER_HOLD_TOKENS))
-    gate_state = "ready" if state_raw == "success" else ("needs_you" if owner_hold else ("needs_fix" if state_raw in {"failure", "error"} else "waiting"))
+    raw_owner_hold = bool(labels & _OWNER_HOLD_LABELS) or any("owner-hold" in lb for lb in labels) or (state_raw != "success" and any(tok in desc.lower() for tok in _OWNER_HOLD_TOKENS))
+    owner_hold = (not is_draft) and raw_owner_hold
+    gate_state = "ready" if state_raw == "success" else ("needs_you" if raw_owner_hold else ("needs_fix" if state_raw in {"failure", "error"} else "waiting"))
     lane_verdicts, findings, truncated = [], [], (len(statuses) >= 100 or (not gate and any(s.get("context") == "code-mower/gate" for s in statuses)))
     if head_sha:
         cloud_verdicts: dict[str, str] = {}
@@ -319,7 +321,9 @@ def _hydrate_pr_from_gh(repo: str, obj: Mapping[str, Any], pr_num: int, *, cache
         has_blocking_finding = any(f.get("blocking") is not False and str(f.get("severity") or "P2").strip().upper() in {"P0", "P1", "P2"} for f in findings)
         if gate_state == "needs_fix" and not has_blocking_finding and not any(lv["verdict"] in _BLOCKED_VERDICTS for lv in lane_verdicts):
             truncated = True
-    return {"repo": repo, "repo_id": repo_id, "pr": pr_num, "head_sha": head_sha, "title": obj.get("title") or "", "branch": head.get("ref") or "", "gate_state": gate_state, "gate_authoritative": gate_authoritative, "holds": [desc] if (desc and state_raw != "success") else ([] if not owner_hold else ["owner_hold_label"]), "lane_verdicts": lane_verdicts, "findings": findings, "coverage_truncated": truncated}
+    final_gate_state = "waiting" if is_draft else gate_state
+    final_holds = [] if is_draft else ([desc] if (desc and state_raw != "success") else ([] if not owner_hold else ["owner_hold_label"]))
+    return {"repo": repo, "repo_id": repo_id, "pr": pr_num, "head_sha": head_sha, "draft": is_draft, "title": obj.get("title") or "", "branch": head.get("ref") or "", "gate_state": final_gate_state, "gate_authoritative": gate_authoritative, "holds": final_holds, "lane_verdicts": lane_verdicts, "findings": findings, "coverage_truncated": truncated}
 
 def _default_pr_fetcher(repo: str, pr: int, *, cache_root: Path | str | None = None) -> dict[str, Any]:
     if not isinstance(pr_obj := _gh_get_json(f"repos/{repo}/pulls/{pr}"), Mapping):
@@ -481,17 +485,20 @@ def _evaluate_pr_evidence(record: Mapping[str, Any], *, requested_head_sha: str 
             _add_finding(f_item)
 
     active_blockers.sort(key=lambda f: (_SEV_RANK.get(f["severity"], 9), f["lane"], f["finding_id"], f["summary"]))
+    is_draft = record.get("draft") is True or record.get("isDraft") is True
     holds = [_clean(h, max_chars=120) for h in (record.get("holds") or ()) if isinstance(h, str) and h.strip()]
     raw_gate = _clean(str(record.get("gate_state") or ""), max_chars=32).lower()
-    owner_needed = raw_gate == "needs_you" or record.get("protected_path_hold") is True or record.get("p2_waiver_checkin") is True or record.get("p2_round_limit_reached") is True or any(tok in h.lower() for h in holds for tok in _OWNER_HOLD_TOKENS)
+    owner_needed = (not is_draft) and (raw_gate == "needs_you" or record.get("protected_path_hold") is True or record.get("p2_waiver_checkin") is True or record.get("p2_round_limit_reached") is True or any(tok in h.lower() for h in holds for tok in _OWNER_HOLD_TOKENS))
     has_non_pass = any(lv["stale"] or lv["verdict"] not in _PASS_VERDICTS for lv in lane_verdicts)
     stale_only = bool(lane_verdicts) and len(stale_verdicts) == len(lane_verdicts)
-    if record.get("gate_authoritative") is True and current_head and raw_gate in {"ready", "waiting", "needs_fix", "needs_you"}:
+    if is_draft:
+        gate_state = "waiting"
+    elif record.get("gate_authoritative") is True and current_head and raw_gate in {"ready", "waiting", "needs_fix", "needs_you"}:
         gate_state = "needs_you" if owner_needed else ("waiting" if (raw_gate == "ready" and stale_only) else raw_gate)
     else:
         non_ready = raw_gate in {"waiting", "pending", "needs_fix", "needs_you", "blocked", "fail", "failure", "error"}
         gate_state = "needs_you" if owner_needed else ("needs_fix" if (active_blockers or blocking_lanes or raw_gate in {"needs_fix", "blocked", "fail", "failure", "error"}) else ("ready" if (current_head and not non_ready and not has_non_pass and (raw_gate in {"ready", "pass", "success"} or bool(passing_lanes))) else "waiting"))
-    return {"repo": repo, "repo_id": safe_repo_id, "pr": pr_num, "head_sha": current_head, "requested_head_stale": bool(requested_head_sha and _norm_sha(requested_head_sha) != current_head), "title": _clean(record.get("title") or "", max_chars=160), "branch": _clean(record.get("branch") or "", max_chars=120), "gate_state": gate_state, "holds": holds, "owner_action_needed": owner_needed, "lane_verdicts": lane_verdicts, "passing_lanes": passing_lanes, "blocking_lanes": blocking_lanes, "stale_verdicts": stale_verdicts, "active_blockers": active_blockers, "stale_findings": stale_findings, "highest_blocker_severity": active_blockers[0]["severity"] if active_blockers else None, "next_action": build_owner_next_action(repo_id=safe_repo_id, pr_number=pr_num) if owner_needed else None, "_truncated": lane_truncated}
+    return {"repo": repo, "repo_id": safe_repo_id, "pr": pr_num, "head_sha": current_head, "draft": is_draft, "requested_head_stale": bool(requested_head_sha and _norm_sha(requested_head_sha) != current_head), "title": _clean(record.get("title") or "", max_chars=160), "branch": _clean(record.get("branch") or "", max_chars=120), "gate_state": gate_state, "holds": holds, "owner_action_needed": owner_needed, "lane_verdicts": lane_verdicts, "passing_lanes": passing_lanes, "blocking_lanes": blocking_lanes, "stale_verdicts": stale_verdicts, "active_blockers": active_blockers, "stale_findings": stale_findings, "highest_blocker_severity": active_blockers[0]["severity"] if active_blockers else None, "next_action": build_owner_next_action(repo_id=safe_repo_id, pr_number=pr_num) if owner_needed else None, "_truncated": lane_truncated}
 
 def mower_pr_status(*, repo: str, pr: int, head_sha: str | None = None, pr_fetcher: Callable[[str, int], Mapping[str, Any] | None] | None = None, cache_root: Path | str | None = None) -> dict[str, Any]:
     """Read-only exact-HEAD gate status, lane verdicts, sorted blockers, and passive next_action."""
@@ -586,25 +593,43 @@ def _scan_fleet_prs(*, repos: Sequence[str] | str | None, pr_list_fetcher: Calla
     reason = cfg_err or ("offline" if failed_repos else ("no_repos_configured" if not target_repos else ("truncated" if truncated else None)))
     return evaluated, {"repos_requested": len(target_repos), "repos_scanned": len(target_repos) - len(failed_repos), "failed_repos": failed_repos, "complete": complete, **({"reason": reason} if reason else {})}, offline
 
+def _classify_pr_readiness(ev: Mapping[str, Any]) -> str:
+    """Shared readiness classification for `mower_fleet_prs` and `mower_needs_you`."""
+    if ev.get("draft") is True:
+        return "waiting"
+    state = ev.get("gate_state")
+    return state if state in {"ready", "waiting", "needs_fix", "needs_you"} else "waiting"
+
+
+def _is_actionable_pr(ev: Mapping[str, Any]) -> bool:
+    """True only for non-draft PRs classified as `needs_you` or `needs_fix`."""
+    return _classify_pr_readiness(ev) in {"needs_you", "needs_fix"}
+
+
 def mower_needs_you(*, repos: Sequence[str] | str | None = None, pr_list_fetcher: Callable[[str], Sequence[Mapping[str, Any]]] | None = None, cache_root: Path | str | None = None) -> dict[str, Any]:
     """Scan fleet repos for open PRs needing owner action, sorting exact-HEAD P0->P1->P2 first."""
     evaluated, coverage, offline = _scan_fleet_prs(repos=repos, pr_list_fetcher=pr_list_fetcher, cache_root=cache_root)
-    items = [{"repo": ev["repo"], "repo_id": ev["repo_id"], "pr": ev["pr"], "head_sha": ev["head_sha"], "title": ev["title"], "gate_state": ev["gate_state"], "holds": ev["holds"], "highest_blocker_severity": ev["highest_blocker_severity"], "active_blockers": ev["active_blockers"], "stale_excluded_count": len(ev["stale_verdicts"]) + len(ev["stale_findings"]), "next_action": ev["next_action"] or build_owner_next_action(repo_id=ev["repo_id"], pr_number=ev["pr"])} for ev in evaluated if (ev["owner_action_needed"] or ev["active_blockers"] or ev["gate_state"] == "needs_fix" or (ev["gate_state"] != "ready" and bool(ev["blocking_lanes"])))]
+    items = [{"repo": ev["repo"], "repo_id": ev["repo_id"], "pr": ev["pr"], "head_sha": ev["head_sha"], "draft": bool(ev.get("draft")), "title": ev["title"], "gate_state": _classify_pr_readiness(ev), "owner_action_needed": bool(ev.get("owner_action_needed")), "holds": ev["holds"], "highest_blocker_severity": ev["highest_blocker_severity"], "active_blockers": ev["active_blockers"], "stale_excluded_count": len(ev["stale_verdicts"]) + len(ev["stale_findings"]), "next_action": ev["next_action"] or build_owner_next_action(repo_id=ev["repo_id"], pr_number=ev["pr"])} for ev in evaluated if _is_actionable_pr(ev)]
     items.sort(key=lambda it: (_SEV_RANK.get(str(it["highest_blocker_severity"]), 9), -len(it["active_blockers"]), it["repo"], it["pr"]))
+    needs_you_count = sum(1 for it in items if it["gate_state"] == "needs_you")
+    needs_fix_count = sum(1 for it in items if it["gate_state"] == "needs_fix")
     md = "\n".join([f"### Needs You ({len(items)} PR(s))", *[f"- `{it['repo']}#{it['pr']}` [{it['highest_blocker_severity'] or ('blocked' if it['gate_state'] == 'needs_fix' else 'hold')}] `[untrusted title: {_md_escape(it['title'])}]` — {it['next_action']['url']}" for it in items[:20]], "- Dashboard: https://codemower.com/app", *([f"- Coverage incomplete ({coverage.get('reason', 'incomplete')})."] if not coverage["complete"] else ())])
-    return _envelope({"offline": offline, "coverage": coverage, "count": len(items), "items": items}, md)
+    return _envelope({"offline": offline, "coverage": coverage, "count": len(items), "needs_you_count": needs_you_count, "needs_fix_count": needs_fix_count, "items": items}, md)
 
 def mower_fleet_prs(*, repos: Sequence[str] | str | None = None, pr_list_fetcher: Callable[[str], Sequence[Mapping[str, Any]]] | None = None, cache_root: Path | str | None = None) -> dict[str, Any]:
     """Cross-repo open PR readiness summary with stale-HEAD evidence marked superseded."""
     evaluated, coverage, offline = _scan_fleet_prs(repos=repos, pr_list_fetcher=pr_list_fetcher, cache_root=cache_root)
-    counts, prs, superseded_total = {"ready": 0, "waiting": 0, "needs_fix": 0, "needs_you": 0}, [], 0
+    counts, prs, superseded_total, draft_total = {"ready": 0, "waiting": 0, "needs_fix": 0, "needs_you": 0}, [], 0, 0
     for ev in evaluated:
-        readiness = ev["gate_state"] if ev["gate_state"] in counts else "waiting"
+        readiness = _classify_pr_readiness(ev)
         counts[readiness] += 1
+        is_draft = bool(ev.get("draft"))
+        if is_draft:
+            draft_total += 1
         superseded_n = len(ev["stale_verdicts"]) + len(ev["stale_findings"])
         superseded_total += superseded_n
-        prs.append({"repo": ev["repo"], "repo_id": ev["repo_id"], "pr": ev["pr"], "head_sha": ev["head_sha"], "title": ev["title"], "branch": ev["branch"], "readiness": readiness, "active_blockers": ev["active_blockers"], "superseded_verdicts": ev["stale_verdicts"], "superseded_findings": ev["stale_findings"], "stale_evidence_count": superseded_n, "next_action": ev["next_action"]})
-    summary = {"total": len(prs), **counts, "superseded_evidence_count": superseded_total}
+        prs.append({"repo": ev["repo"], "repo_id": ev["repo_id"], "pr": ev["pr"], "head_sha": ev["head_sha"], "draft": is_draft, "title": ev["title"], "branch": ev["branch"], "readiness": readiness, "active_blockers": ev["active_blockers"], "superseded_verdicts": ev["stale_verdicts"], "superseded_findings": ev["stale_findings"], "stale_evidence_count": superseded_n, "next_action": ev["next_action"]})
+    summary = {"total": len(prs), **counts, "actionable": counts["needs_you"] + counts["needs_fix"], "draft": draft_total, "superseded_evidence_count": superseded_total}
     links = [f"- `{it['repo']}#{it['pr']}` (`{it['readiness']}`) — {(it['next_action']['url'] if it['next_action'] else 'https://github.com/' + it['repo'] + '/pull/' + str(it['pr']))}" for it in prs[:20]]
     md = "\n".join([f"### Fleet PRs ({summary['total']} open: {counts['ready']} ready, {counts['waiting']} waiting, {counts['needs_fix']} needs_fix, {counts['needs_you']} needs_you)", *links, "- Dashboard: https://codemower.com/app", *([f"- Coverage incomplete ({coverage.get('reason', 'incomplete')})."] if not coverage["complete"] else ())])
     return _envelope({"offline": offline, "coverage": coverage, "summary": summary, "prs": prs}, md)
@@ -735,5 +760,18 @@ def mower_insights(*, window_days: int = 30, evaluations_source: Callable[..., S
     sample_size, verified_fixes, complete = len(live_rows), counts["explicit_fixes"] + inferred_fixes, (not offline) and (not missing_src)
     coverage_pct, reason = (round((counts["telemetry"] / sample_size) * 100.0, 2) if sample_size else 0.0), (error_msg or ("source_not_found" if missing_src else None))
     reviewers = [{"lane": lane, "evaluations_count": st["evaluations_count"], "blocked_count": st["blocked_count"], "verified_blocked_to_ready_fixes": st["verified_blocked_to_ready_fixes"], "waivers_count": st["waivers_count"], "sample_size": st["evaluations_count"], "telemetry_coverage_pct": round((st["telemetry_present"] / st["evaluations_count"]) * 100.0, 2) if st["evaluations_count"] else 0.0} for lane, st in sorted(reviewer_stats.items())]
-    md = "\n".join([f"### Code Mower Insights ({window_days}d live evaluations)", f"- Activity: {sample_size} live evaluation(s), {counts['blocked']} blocked (excluded {excl['historical_replay']} historical_replay, {excl['unknown_kind']} unknown).", f"- Verified outcomes: {verified_fixes} Blocked -> Ready fix(es), {counts['waivers']} waiver(s), {coverage_pct}% telemetry coverage.", f"- Fairness: `{RANKING_DISABLED_REASON}` | Dashboard: https://codemower.com/app/insights"])
+    if not complete:
+        safe_reason = _md_escape(reason or "incomplete")
+        md = "\n".join([
+            f"### Code Mower Insights ({window_days}d live evaluations) — Evaluation data unavailable",
+            f"- **Evaluation data unavailable** (`coverage.complete: false`, reason: `{safe_reason}`). No activity or outcome totals can be inferred from missing or incomplete telemetry.",
+            f"- Fairness: `{RANKING_DISABLED_REASON}` | Dashboard: https://codemower.com/app/insights",
+        ])
+    else:
+        md = "\n".join([
+            f"### Code Mower Insights ({window_days}d live evaluations)",
+            f"- Activity: {sample_size} live evaluation(s), {counts['blocked']} blocked (excluded {excl['historical_replay']} historical_replay, {excl['unknown_kind']} unknown).",
+            f"- Verified outcomes: {verified_fixes} Blocked -> Ready fix(es), {counts['waivers']} waiver(s), {coverage_pct}% telemetry coverage.",
+            f"- Fairness: `{RANKING_DISABLED_REASON}` | Dashboard: https://codemower.com/app/insights",
+        ])
     return _envelope({"window_days": window_days, "offline": offline, "coverage": {"complete": complete, **({"reason": reason} if reason else {})}, "ranking_disabled_reason": RANKING_DISABLED_REASON, "activity": {"evaluations_count": sample_size, "blocked_count": counts["blocked"], "ready_count": counts["ready"], "live_shadow_count": counts["live_shadow"], "live_enforced_count": counts["live_enforced"]}, "verified_outcomes": {"verified_blocked_to_ready_fixes": verified_fixes, "waivers_count": counts["waivers"], "sample_size": sample_size, "telemetry_coverage_pct": coverage_pct, "distinct_prs": len(pr_history)}, "exclusions": excl, "reviewers": reviewers, **({"error": error_msg} if error_msg else {})}, md)

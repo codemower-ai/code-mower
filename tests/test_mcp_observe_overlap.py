@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -562,6 +563,74 @@ class McpObserveOverlapTests(unittest.TestCase):
             self.assertEqual((wip_dev["status"], wip_dev["coverage"]["complete"]), ("complete", True))
             dev_b = {b["branch"]["text"]: b for b in wip_dev["repos"][0]["local_branches"]}["develop"]
             self.assertEqual((dev_b["commits_behind"], dev_b["is_zero_diff_reservation"], dev_b["stale_reservation_warning"]), (1, False, False))
+
+    def test_stale_worktree_counts_preserved_across_overlap_and_wip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            c1, c2, cfg, _ = _setup_two_clones(root)
+
+            # Clean baseline reports both clones fully scanned with 0 partial clones and 0 invalid worktrees.
+            clean_ov = ov.check_overlap(workspace_root=c1, mode="planned", paths=["src/no_hit.py"], fleet_config=cfg, open_prs_fetcher=lambda _: [], env={})
+            self.assertEqual(
+                (clean_ov["coverage"]["registered_clones"], clean_ov["coverage"]["scanned_clones"], clean_ov["coverage"]["fully_scanned_clones"], clean_ov["coverage"]["partially_scanned_clones"], clean_ov["coverage"]["invalid_worktrees"]),
+                (2, 2, 2, 0, 0),
+            )
+
+            # Create 2 stale worktrees and 1 live worktree on c2 so invalid warning IDs never collide with live wt-1.
+            wt_a, wt_live, wt_b = root / "c2-stale-a", root / "c2-live", root / "c2-stale-b"
+            _git(c2, "worktree", "add", "-q", "-b", "codex/stale-a", str(wt_a), "origin/main")
+            _git(c2, "worktree", "add", "-q", "-b", "codex/live", str(wt_live), "origin/main")
+            _git(c2, "worktree", "add", "-q", "-b", "codex/stale-b", str(wt_b), "origin/main")
+            shutil.rmtree(wt_a)
+            shutil.rmtree(wt_b)
+
+            ov_res = ov.check_overlap(workspace_root=c1, mode="planned", paths=["src/no_hit.py"], fleet_config=cfg, open_prs_fetcher=lambda _: [], env={})
+            ov_cov = ov_res["coverage"]
+            self.assertEqual(ov_res["status"], "incomplete_coverage")
+            self.assertFalse(ov_cov["complete"])
+            self.assertEqual(
+                (ov_cov["registered_clones"], ov_cov["scanned_clones"], ov_cov["fully_scanned_clones"], ov_cov["partially_scanned_clones"], ov_cov["invalid_worktrees"]),
+                (2, 1, 1, 1, 2),
+            )
+            ov_invalid_warns = [w for w in ov_cov["warnings"] if "worktree_invalid:missing_path" in w]
+            self.assertEqual(ov_invalid_warns, ["c2:worktree_invalid:missing_path:invalid-1", "c2:worktree_invalid:missing_path:invalid-2"])
+            self.assertNotIn(str(root), json.dumps(ov_res))
+
+            wip_res = ov.collect_work_in_progress(fleet_config=cfg, open_prs_fetcher=lambda _: [], env={})
+            wip_cov = wip_res["coverage"]
+            self.assertEqual(wip_res["status"], "incomplete_coverage")
+            self.assertFalse(wip_cov["complete"])
+            self.assertEqual(
+                (wip_cov["registered_clones"], wip_cov["scanned_clones"], wip_cov["fully_scanned_clones"], wip_cov["partially_scanned_clones"], wip_cov["invalid_worktrees"]),
+                (2, 1, 1, 1, 2),
+            )
+            wip_invalid_warns = [w for w in wip_cov["warnings"] if "worktree_invalid:missing_path" in w]
+            self.assertEqual(wip_invalid_warns, ["acme/demo:c2:worktree_invalid:missing_path:invalid-1", "acme/demo:c2:worktree_invalid:missing_path:invalid-2"])
+            live_wt_ids = [w["worktree_id"] for w in wip_res["repos"][0]["worktrees"] if w["clone_label"] == "c2"]
+            self.assertEqual(live_wt_ids, ["c2:wt-0", "c2:wt-1"])
+            self.assertNotIn(str(root), json.dumps(wip_res))
+
+            # Same-named clones preserve distinct invalid-worktree warnings without collapsing.
+            wt_c1 = root / "c1-stale"
+            _git(c1, "worktree", "add", "-q", "-b", "codex/c1-stale", str(wt_c1), "origin/main")
+            shutil.rmtree(wt_c1)
+            dup_cfg = root / "fleet-dup-labels.json"
+            dup_cfg.write_text(json.dumps({"repos": ["acme/demo"], "clones": {"acme/demo": [{"path": str(c1), "label": "dup"}, {"path": str(c2), "label": "dup"}]}}), encoding="utf-8")
+            dup_wip = ov.collect_work_in_progress(fleet_config=dup_cfg, open_prs_fetcher=lambda _: [], env={})
+            dup_warns = [w for w in dup_wip["coverage"]["warnings"] if "worktree_invalid:missing_path" in w]
+            self.assertEqual(dup_wip["coverage"]["invalid_worktrees"], 3)
+            self.assertEqual(dup_warns, ["acme/demo:dup-1:worktree_invalid:missing_path:invalid-1", "acme/demo:dup-2:worktree_invalid:missing_path:invalid-1", "acme/demo:dup-2:worktree_invalid:missing_path:invalid-2"])
+            self.assertNotIn("[redacted]", ov.sanitize_untrusted_text("dup-1:local_branch-0", max_chars=80))
+
+            # Unreachable clone is counted as unscanned (not partially scanned).
+            shutil.rmtree(c1 / ".git" / "worktrees" / wt_c1.name)
+            missing_cfg = root / "fleet-missing.json"
+            missing_cfg.write_text(json.dumps({"repos": ["acme/demo"], "clones": {"acme/demo": [str(c1), str(root / "gone-clone")]}}), encoding="utf-8")
+            miss_wip = ov.collect_work_in_progress(fleet_config=missing_cfg, open_prs_fetcher=lambda _: [], env={})
+            self.assertEqual(
+                (miss_wip["coverage"]["registered_clones"], miss_wip["coverage"]["scanned_clones"], miss_wip["coverage"]["fully_scanned_clones"], miss_wip["coverage"]["partially_scanned_clones"], miss_wip["coverage"]["invalid_worktrees"]),
+                (2, 1, 1, 0, 0),
+            )
 
 
 if __name__ == "__main__":

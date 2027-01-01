@@ -139,18 +139,22 @@ def _list_worktrees(clone_path: Path, *, timeout: float, env: Mapping[str, str])
     proc = run_readonly_git(clone_path, ["worktree", "list", "--porcelain"], timeout=timeout, env=env)
     if proc is None or proc.returncode != 0:
         return [], ["worktree_list_failed"]
-    worktrees, warnings, cur = [], [], {}
+    worktrees, warnings, cur, invalid_idx = [], [], {}, 0
 
     def _flush() -> None:
+        nonlocal invalid_idx
         if not cur.get("raw_path"):
             return
         resolved, err = validate_directory_no_symlink(cur["raw_path"])
         if err is not None or resolved is None:
-            warnings.append(f"worktree_invalid:{err or 'inaccessible'}")
+            invalid_idx += 1
+            warnings.append(f"worktree_invalid:{err or 'inaccessible'}:invalid-{invalid_idx}")
         elif not cur.get("bare") and not _worktree_belongs_to_clone(resolved, clone_path):
-            warnings.append("worktree_invalid:gitdir_mismatch")
+            invalid_idx += 1
+            warnings.append(f"worktree_invalid:gitdir_mismatch:invalid-{invalid_idx}")
         elif not cur.get("bare") and (git_err := _find_git_root_pure(resolved, boundary=(clone_path, resolved))[1]) is not None:
-            warnings.append(f"worktree_invalid:{git_err}")
+            invalid_idx += 1
+            warnings.append(f"worktree_invalid:{git_err}:invalid-{invalid_idx}")
         else:
             worktrees.append({**cur, "resolved_path": resolved})
 
@@ -414,23 +418,40 @@ def _resolve_base_target(repo_path: Path, explicit_base: str | None, *, timeout:
     return None, None, None, "base_ref_unresolved"
 
 
-def _prepare_clone_scan(clone: CloneEntry, idx: int, expected_repo: str | None, *, base_ref: str | None, timeout: float, env: Mapping[str, str]) -> tuple[str, Path | None, list[dict[str, Any]], str | None, str | None, str | None, list[str], bool]:
-    label = clone.label or f"clone-{idx + 1}"
+def _unique_clone_labels(clones: Sequence[CloneEntry]) -> list[str]:
+    raw = [c.label or f"clone-{i + 1}" for i, c in enumerate(clones)]
+    counts: dict[str, int] = {}
+    for lbl in raw:
+        counts[lbl] = counts.get(lbl, 0) + 1
+    used: set[str] = set()
+    out: list[str] = []
+    for i, lbl in enumerate(raw):
+        cand = f"{lbl}-{i + 1}" if counts[lbl] > 1 else lbl
+        while cand in used:
+            cand = f"{cand}-{i + 1}"
+        used.add(cand)
+        out.append(cand)
+    return out
+
+
+def _prepare_clone_scan(clone: CloneEntry, idx: int, expected_repo: str | None, *, base_ref: str | None, timeout: float, env: Mapping[str, str], label_override: str | None = None) -> tuple[str, Path | None, list[dict[str, Any]], str | None, str | None, str | None, list[str], bool, int]:
+    label = label_override or clone.label or f"clone-{idx + 1}"
     if not clone.valid or clone.resolved_path is None:
-        return label, None, [], None, None, None, [f"clone_unscanned:{label}:{clone.error or 'invalid'}"], False
+        return label, None, [], None, None, None, [f"clone_unscanned:{label}:{clone.error or 'invalid'}"], False, 0
     _, git_err = _find_git_root_pure(clone.resolved_path, boundary=(clone.resolved_path,))
     wt_check = run_readonly_git(clone.resolved_path, ["rev-parse", "--is-inside-work-tree"], timeout=timeout, env=env) if git_err is None else None
     if git_err is not None or wt_check is None or wt_check.returncode != 0 or (wt_check.stdout or "").strip() != "true":
-        return label, None, [], None, None, None, [f"clone_unscanned:{label}:{git_err or 'not_a_git_repository'}"], False
+        return label, None, [], None, None, None, [f"clone_unscanned:{label}:{git_err or 'not_a_git_repository'}"], False, 0
     detected = detect_repo_slug_readonly(clone.resolved_path, timeout=timeout, env=env)
     if expected_repo and (detected is None or detected.lower() != expected_repo.lower()):
-        return label, None, [], None, None, None, [f"clone_unscanned:{label}:clone_repo_mismatch"], False
+        return label, None, [], None, None, None, [f"clone_unscanned:{label}:clone_repo_mismatch"], False, 0
     worktrees, wt_warns = _list_worktrees(clone.resolved_path, timeout=timeout, env=env)
+    invalid_wt_count = sum(1 for w in wt_warns if w.startswith("worktree_invalid:"))
     warns = [f"{label}:{w}" for w in wt_warns]
     clone_base, base_full, base_sha, base_err = _resolve_base_target(clone.resolved_path, base_ref, timeout=timeout, env=env)
     if base_err is not None or clone_base is None:
         warns.append(f"{label}:{base_err or 'base_ref_unresolved'}")
-    return label, clone.resolved_path, worktrees, clone_base, base_full, base_sha, warns, (not wt_warns and bool(worktrees) and base_err is None and clone_base is not None)
+    return label, clone.resolved_path, worktrees, clone_base, base_full, base_sha, warns, (not wt_warns and bool(worktrees) and base_err is None and clone_base is not None), invalid_wt_count
 
 
 def _match_targets(target_paths: Sequence[str], changes: Mapping[str, set[str]]) -> list[dict[str, Any]]:
@@ -511,7 +532,7 @@ def check_overlap(*, repo: str | None = None, workspace_root: str | Path | None 
             warnings.append("empty_target_paths")
             scan_had_errors = True
     elif self_root is None:
-        return {"schema_version": MCP_OBSERVE_SCHEMA_VERSION, "ok": False, "status": ws.get("status") or "missing_workspace", "mode": mode, "advisory": True, "repo": target_repo, "target_paths": [], "overlaps": [], "coverage": {"registered_clones": 0, "scanned_clones": 0, "open_prs_checked": False, "complete": False, "warnings": warnings or [ws.get("error") or "missing_workspace"]}, "remediation": ws.get("remediation")}
+        return {"schema_version": MCP_OBSERVE_SCHEMA_VERSION, "ok": False, "status": ws.get("status") or "missing_workspace", "mode": mode, "advisory": True, "repo": target_repo, "target_paths": [], "overlaps": [], "coverage": {"registered_clones": 0, "scanned_clones": 0, "fully_scanned_clones": 0, "partially_scanned_clones": 0, "invalid_worktrees": 0, "open_prs_checked": False, "complete": False, "warnings": warnings or [ws.get("error") or "missing_workspace"]}, "remediation": ws.get("remediation")}
     else:
         if mode == "planned":
             warnings.append("planned_mode_without_paths")
@@ -538,7 +559,7 @@ def check_overlap(*, repo: str | None = None, workspace_root: str | Path | None 
 
     target_paths = sorted(target_paths_set)
     clones = registry.clones_for_repo(target_repo) if target_repo else ()
-    registered_count, scanned_count = len(clones), 0
+    registered_count, scanned_count, partially_scanned_count, invalid_worktrees_count = len(clones), 0, 0, 0
     if registered_count == 0:
         warnings.append("no_registered_clones_in_fleet_config")
         scan_had_errors = True
@@ -549,12 +570,15 @@ def check_overlap(*, repo: str | None = None, workspace_root: str | Path | None 
         if hits := _match_targets(target_paths, changes):
             overlaps.append({"source_kind": kind, "source_id": sanitize_untrusted_text(source_id, max_chars=80), "branch": frame_untrusted_data(branch, source="git_branch", max_chars=120) if branch else None, "overlapping_paths": hits, **(dict(extra) if extra else {})})
 
+    clone_labels = _unique_clone_labels(clones)
     for idx, clone in enumerate(clones):
-        clone_label, clone_path, worktrees, clone_base, base_full, _, c_warns, clone_ok = _prepare_clone_scan(clone, idx, target_repo, base_ref=base_ref_clean, timeout=git_timeout, env=eff_env)
+        clone_label, clone_path, worktrees, clone_base, base_full, _, c_warns, clone_ok, clone_invalid_wts = _prepare_clone_scan(clone, idx, target_repo, base_ref=base_ref_clean, timeout=git_timeout, env=eff_env, label_override=clone_labels[idx])
         warnings.extend(c_warns)
+        invalid_worktrees_count += clone_invalid_wts
         if clone_path is None:
             scan_had_errors = True
             continue
+        clone_scanned_any = bool(worktrees)
         clone_diff_base = base_full or clone_base
         clone_contains_self = self_root is not None and (clone_path == self_root or any(w["resolved_path"] == self_root for w in worktrees))
         checked_out_full: set[str] = set()
@@ -598,6 +622,7 @@ def check_overlap(*, repo: str | None = None, workspace_root: str | Path | None 
                 warnings.append(f"{clone_label}:refs_list_failed:{ns}")
                 clone_ok = False
                 continue
+            clone_scanned_any = True
             if clone_diff_base is None:
                 continue
             prefix = "refs/remotes/origin/" if kind == "remote_branch" else "refs/heads/"
@@ -631,6 +656,8 @@ def check_overlap(*, repo: str | None = None, workspace_root: str | Path | None 
             scanned_count += 1
         else:
             scan_had_errors = True
+            if clone_scanned_any:
+                partially_scanned_count += 1
 
     open_prs, open_prs_checked, pr_warns = _fetch_open_prs(target_repo, include_open_prs=include_open_prs, fetcher=open_prs_fetcher, timeout=gh_timeout, env=eff_env)
     warnings.extend(pr_warns)
@@ -657,7 +684,7 @@ def check_overlap(*, repo: str | None = None, workspace_root: str | Path | None 
     complete = (not scan_had_errors) and (scanned_count == registered_count) and (registered_count > 0) and open_prs_checked
     status = "overlap_detected" if overlaps else ("clear" if complete else "incomplete_coverage")
     note = ("Overlapping paths detected (advisory)." if complete else "Overlapping paths detected; coverage is incomplete so additional collisions may exist.") if overlaps else ("No overlapping paths detected across all registered clones, worktrees, branches, and open PRs (advisory)." if complete else "Coverage is incomplete; cannot emit an unconditional all-clear.")
-    return {"schema_version": MCP_OBSERVE_SCHEMA_VERSION, "ok": True, "status": status, "advisory": True, "advisory_note": note, "mode": mode, "target_source": target_source, "repo": target_repo, "target_paths": target_paths, "overlaps": overlaps, "coverage": {"registered_clones": registered_count, "scanned_clones": scanned_count, "open_prs_checked": open_prs_checked, "complete": complete, "warnings": list(dict.fromkeys(warnings))}}
+    return {"schema_version": MCP_OBSERVE_SCHEMA_VERSION, "ok": True, "status": status, "advisory": True, "advisory_note": note, "mode": mode, "target_source": target_source, "repo": target_repo, "target_paths": target_paths, "overlaps": overlaps, "coverage": {"registered_clones": registered_count, "scanned_clones": scanned_count, "fully_scanned_clones": scanned_count, "partially_scanned_clones": partially_scanned_count, "invalid_worktrees": invalid_worktrees_count, "open_prs_checked": open_prs_checked, "complete": complete, "warnings": list(dict.fromkeys(warnings))}}
 
 
 def _behind_ahead(repo_path: Path, base_ref: str, target_ref: str, *, timeout: float, env: Mapping[str, str]) -> tuple[int | None, int | None]:
@@ -789,7 +816,7 @@ def collect_work_in_progress(*, repo: str | None = None, repos: Sequence[str] | 
         raise ValueError(str(exc)) from exc
     explicit_selection = repo is not None or repos is not None
     target_repos = list(dict.fromkeys(requested)) if explicit_selection else list(registry.repos)
-    total_registered, total_scanned = 0, 0
+    total_registered, total_scanned, total_partially_scanned, total_invalid_worktrees = 0, 0, 0, 0
     all_prs_checked = bool(target_repos) and include_open_prs
     had_errors = registry.error is not None or bool(registry.warnings) or not target_repos
     if not target_repos:
@@ -836,12 +863,15 @@ def collect_work_in_progress(*, repo: str | None = None, repos: Sequence[str] | 
             warnings.append(f"{slug}:no_registered_clones")
             had_errors = True
 
+        clone_labels = _unique_clone_labels(clones)
         for idx, clone in enumerate(clones):
-            clone_label, clone_path, worktrees, clone_base, base_full, base_sha, c_warns, clone_ok = _prepare_clone_scan(clone, idx, slug, base_ref=None, timeout=git_timeout, env=eff_env)
+            clone_label, clone_path, worktrees, clone_base, base_full, base_sha, c_warns, clone_ok, clone_invalid_wts = _prepare_clone_scan(clone, idx, slug, base_ref=None, timeout=git_timeout, env=eff_env, label_override=clone_labels[idx])
             warnings.extend(f"{slug}:{w}" for w in c_warns)
+            total_invalid_worktrees += clone_invalid_wts
             if clone_path is None:
                 had_errors = True
                 continue
+            clone_scanned_any = bool(worktrees)
             if base_full and base_full.startswith("refs/remotes/origin/"):
                 default_branch_short: str | None = base_full[len("refs/remotes/origin/"):]
             elif base_full and base_full.startswith("refs/heads/"):
@@ -892,6 +922,7 @@ def collect_work_in_progress(*, repo: str | None = None, repos: Sequence[str] | 
                     warnings.append(f"{slug}:{clone_label}:refs_failed:{ns}")
                     clone_ok = False
                     continue
+                clone_scanned_any = True
                 prefix = "refs/remotes/origin/" if is_remote else "refs/heads/"
                 for _, head_sha, full_ref in refs:
                     if full_ref in {"refs/remotes/origin/HEAD", base_full} or not full_ref.startswith(prefix):
@@ -960,6 +991,8 @@ def collect_work_in_progress(*, repo: str | None = None, repos: Sequence[str] | 
                 total_scanned += 1
             else:
                 had_errors = True
+                if clone_scanned_any:
+                    total_partially_scanned += 1
 
         # Suppress remote stale warnings when any clone has active local/dirty work on the same branch.
         for r_entry in remote_out:
@@ -972,4 +1005,4 @@ def collect_work_in_progress(*, repo: str | None = None, repos: Sequence[str] | 
         repo_reports.append({"repo": slug, "worktrees": worktrees_out, "local_branches": local_out, "remote_branches": remote_out, "open_prs": prs_out})
 
     complete = (not had_errors) and (total_scanned == total_registered) and (total_registered > 0) and all_prs_checked
-    return {"schema_version": MCP_OBSERVE_SCHEMA_VERSION, "ok": True, "status": "complete" if complete else "incomplete_coverage", "advisory": True, "remote_refs_local_cache_only": True, "repos": repo_reports, "coverage": {"registered_clones": total_registered, "scanned_clones": total_scanned, "open_prs_checked": all_prs_checked, "complete": complete, "warnings": list(dict.fromkeys(warnings))}}
+    return {"schema_version": MCP_OBSERVE_SCHEMA_VERSION, "ok": True, "status": "complete" if complete else "incomplete_coverage", "advisory": True, "remote_refs_local_cache_only": True, "repos": repo_reports, "coverage": {"registered_clones": total_registered, "scanned_clones": total_scanned, "fully_scanned_clones": total_scanned, "partially_scanned_clones": total_partially_scanned, "invalid_worktrees": total_invalid_worktrees, "open_prs_checked": all_prs_checked, "complete": complete, "warnings": list(dict.fromkeys(warnings))}}

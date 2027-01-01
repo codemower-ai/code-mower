@@ -143,10 +143,14 @@ from MCP v1 by design:
 
 Code and protocol criteria marked `[x]` below were verified in `v4.2.0` via
 unit tests, stdio JSON-RPC integration tests, and live local multi-clone smoke
-checks; the live T3 Code multi-session pilot remains pending.
+checks; the live T3 Code / Codex Observe pilot signed off on `v4.2.1` (Claude
+session interoperability in T3 Code remains to be independently verified).
 
-- [ ] **T3 Code interoperability:** Codex and Claude sessions in T3 Code connect
-  cleanly to `code-mower mcp serve` over stdio via global and per-project configs. *(Live Codex + Claude T3 Code pilot pending.)*
+- [x] **T3 Code interoperability (Codex verified on `v4.2.1`; Claude pending):**
+  Codex sessions in T3 Code connected cleanly to `code-mower mcp serve` over
+  stdio in the `v4.2.1` live Observe pilot (exercising all 8 Observe tools);
+  independent verification of Claude sessions in T3 Code via global and
+  per-project configs remains pending.
 - [x] **Cross-clone overlap detection:** `mower_check_overlap` detects
   overlapping paths across `~/.config/code-mower/fleet.json` clones, git
   worktrees, and open PRs in `planned`, `working_tree`, `branch`, and `auto` modes.

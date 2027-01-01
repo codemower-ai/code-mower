@@ -353,6 +353,94 @@ class TestMcpObserveTools(unittest.TestCase):
             st_blk = obs.mower_pr_status(repo="owner/repo", pr=73, pr_fetcher=lambda r, p: {"repo": r, "repo_id": 1, "pr": p, "head_sha": SHA_CUR, "lane_verdicts": []}, cache_root="/tmp/c")
         self.assertEqual((st_blk["gate_state"], st_blk["coverage_complete"]), ("needs_fix", False))
 
+    def test_needs_you_and_fleet_prs_reconcile_draft_and_waiting_prs(self) -> None:
+        table_p2 = "### Findings\n\n| ID | Severity | File | Line | Title |\n| --- | --- | --- | --- | --- |\n| codex:d1 | P2 | `src/draft.py` | 12 | Draft P2 finding |"
+
+        def _gh_draft_waiting(endpoint: str) -> object:
+            if endpoint.endswith("/statuses?per_page=100"):
+                return [{"context": "code-mower/gate", "state": "pending", "description": "Waiting on draft PR", "creator": {"login": "code-mower-gate[bot]"}}]
+            return {"check_runs": [
+                {"id": 801, "name": "code-mower/audit/codex", "status": "completed", "conclusion": "failure", "head_sha": SHA_CUR, "app": {"slug": "code-mower-gate"}, "output": {"title": "PR #80 codex audit - blocked", "summary": f"PR #80 codex audit - blocked. Findings: 1. Digest: {'0' * 64}", "text": table_p2}},
+            ]}
+
+        draft_obj = {"draft": True, "head": {"sha": SHA_CUR, "ref": "codex/draft"}, "base": {"repo": {"id": 9}}, "title": "WIP draft", "labels": []}
+        with mock.patch.object(obs, "_gh_get_json", side_effect=_gh_draft_waiting), mock.patch.object(obs.audit_findings, "fetch_audit_findings", side_effect=obs.audit_findings.AuditFindingsError("NO_VERDICTS_FOUND", "none")):
+            hyd_draft = obs._hydrate_pr_from_gh("owner/repo", draft_obj, 80)
+
+        waiting_prs = [
+            hyd_draft,
+            {"repo_id": 9, "pr": 81, "head_sha": SHA_CUR, "draft": True, "title": "Draft with hold", "protected_path_hold": True, "findings": [{"finding_id": "d2", "severity": "P2", "head_sha": SHA_CUR, "summary": "draft p2"}]},
+            {"repo_id": 9, "pr": 82, "head_sha": SHA_CUR, "title": "Transient waiting PR", "gate_state": "waiting", "gate_authoritative": True, "lane_verdicts": [{"lane": "codex", "verdict": "blocked", "head_sha": SHA_CUR}], "findings": [{"finding_id": "w2", "severity": "P2", "head_sha": SHA_CUR, "summary": "in-flight p2"}]},
+            {"repo_id": 9, "pr": 83, "head_sha": SHA_CUR, "title": "Plain waiting PR", "gate_state": "waiting"},
+        ]
+        fleet_waiting = obs.mower_fleet_prs(repos=["owner/repo"], pr_list_fetcher=lambda _r: waiting_prs)
+        needs_waiting = obs.mower_needs_you(repos=["owner/repo"], pr_list_fetcher=lambda _r: waiting_prs)
+        self.assertEqual(
+            (fleet_waiting["summary"]["total"], fleet_waiting["summary"]["waiting"], fleet_waiting["summary"]["needs_you"], fleet_waiting["summary"]["needs_fix"], fleet_waiting["summary"]["actionable"], fleet_waiting["summary"]["draft"]),
+            (4, 4, 0, 0, 0, 2),
+        )
+        self.assertEqual((needs_waiting["count"], needs_waiting["needs_you_count"], needs_waiting["needs_fix_count"], needs_waiting["items"]), (0, 0, 0, []))
+
+        # Draft PR status still exposes exact-HEAD findings for the builder without misclassifying as needs_you.
+        draft_status = obs.mower_pr_status(repo="owner/repo", pr=80, pr_fetcher=lambda _r, _p: hyd_draft)
+        self.assertEqual((draft_status["draft"], draft_status["gate_state"], draft_status["owner_action_needed"], draft_status["next_action"]), (True, "waiting", False, None))
+        self.assertEqual([b["finding_id"] for b in draft_status["active_blockers"]], ["codex:d1"])
+
+        # Draft PR with unexplained gate failure still flags coverage_truncated; draft with waived pass keeps findings non-blocking;
+        # pending P2 follow-up logging stays waiting (not an owner hold).
+        with mock.patch.object(obs, "_gh_get_json", side_effect=lambda ep: [{"context": "code-mower/gate", "state": "failure", "description": "Audit blocked", "creator": {"login": "code-mower-gate[bot]"}}] if ep.endswith("/statuses?per_page=100") else {"check_runs": []}), mock.patch.object(obs.audit_findings, "fetch_audit_findings", side_effect=obs.audit_findings.AuditFindingsError("NO_VERDICTS_FOUND", "none")):
+            hyd_draft_fail = obs._hydrate_pr_from_gh("owner/repo", draft_obj, 86)
+        self.assertEqual((hyd_draft_fail["draft"], hyd_draft_fail["gate_state"], hyd_draft_fail["coverage_truncated"]), (True, "waiting", True))
+        with mock.patch.object(obs, "_gh_get_json", side_effect=lambda ep: [{"context": "code-mower/gate", "state": "success", "description": "Passed (waived)", "creator": {"login": "code-mower-gate[bot]"}}] if ep.endswith("/statuses?per_page=100") else {"check_runs": [{"id": 802, "name": "code-mower/audit/codex", "status": "completed", "conclusion": "failure", "head_sha": SHA_CUR, "app": {"slug": "code-mower-gate"}, "output": {"title": "PR #87 codex audit - blocked", "summary": f"PR #87 codex audit - blocked. Findings: 1. Digest: {'0' * 64}", "text": table_p2}}]}), mock.patch.object(obs.audit_findings, "fetch_audit_findings", side_effect=obs.audit_findings.AuditFindingsError("NO_VERDICTS_FOUND", "none")):
+            hyd_draft_waived = obs._hydrate_pr_from_gh("owner/repo", draft_obj, 87)
+        st_waived_draft = obs.mower_pr_status(repo="owner/repo", pr=87, pr_fetcher=lambda _r, _p: hyd_draft_waived)
+        self.assertEqual((st_waived_draft["draft"], st_waived_draft["gate_state"], st_waived_draft["active_blockers"]), (True, "waiting", []))
+        followup_obj = {"draft": False, "head": {"sha": SHA_CUR, "ref": "codex/followup"}, "base": {"repo": {"id": 9}}, "title": "P2 followup", "labels": []}
+        for pending_desc in (
+            f"P2 cap 2/2 eligible on {SHA_CUR[:7]}; waiting for follow-up issue log.",
+            f"P2 cap 2/2 follow-up issue unavailable on {SHA_CUR[:7]}.",
+        ):
+            with mock.patch.object(obs, "_gh_get_json", side_effect=lambda ep, d=pending_desc: [{"context": "code-mower/gate", "state": "pending", "description": d, "creator": {"login": "code-mower-gate[bot]"}}] if ep.endswith("/statuses?per_page=100") else {"check_runs": []}), mock.patch.object(obs.audit_findings, "fetch_audit_findings", side_effect=obs.audit_findings.AuditFindingsError("NO_VERDICTS_FOUND", "none")):
+                hyd_followup = obs._hydrate_pr_from_gh("owner/repo", followup_obj, 88)
+            self.assertEqual((hyd_followup["gate_state"], obs.mower_needs_you(repos=["owner/repo"], pr_list_fetcher=lambda _r, h=hyd_followup: [h])["items"]), ("waiting", []))
+        with mock.patch.object(obs, "_gh_get_json", side_effect=lambda ep: [{"context": "code-mower/gate", "state": "pending", "description": "P2 cap 2/2 reached on protected path (waiting for follow-up issue log.yml); owner check-in required.", "creator": {"login": "code-mower-gate[bot]"}}] if ep.endswith("/statuses?per_page=100") else {"check_runs": []}), mock.patch.object(obs.audit_findings, "fetch_audit_findings", side_effect=obs.audit_findings.AuditFindingsError("NO_VERDICTS_FOUND", "none")):
+            hyd_prot_hold = obs._hydrate_pr_from_gh("owner/repo", followup_obj, 89)
+        self.assertEqual(hyd_prot_hold["gate_state"], "needs_you")
+
+        # Adding non-draft actionable PRs reconciles counts identically across both tools.
+        mixed_prs = [
+            *waiting_prs,
+            {"repo_id": 9, "pr": 84, "head_sha": SHA_CUR, "title": "Owner hold PR", "protected_path_hold": True},
+            {"repo_id": 9, "pr": 85, "head_sha": SHA_CUR, "title": "Blocked PR", "findings": [{"finding_id": "b1", "severity": "P1", "head_sha": SHA_CUR, "summary": "p1"}]},
+        ]
+        fleet_mixed = obs.mower_fleet_prs(repos=["owner/repo"], pr_list_fetcher=lambda _r: mixed_prs)
+        needs_mixed = obs.mower_needs_you(repos=["owner/repo"], pr_list_fetcher=lambda _r: mixed_prs)
+        self.assertEqual(fleet_mixed["summary"]["needs_you"], needs_mixed["needs_you_count"])
+        self.assertEqual(fleet_mixed["summary"]["needs_fix"], needs_mixed["needs_fix_count"])
+        self.assertEqual(fleet_mixed["summary"]["actionable"], needs_mixed["count"])
+        self.assertEqual([it["pr"] for it in needs_mixed["items"]], [85, 84])
+
+    def test_insights_markdown_states_evaluation_data_unavailable_when_incomplete(self) -> None:
+        now = datetime(2026, 12, 31, 12, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = obs.mower_insights(evaluations_source=Path(tmp) / "missing.json", now=now)
+        self.assertEqual(missing["coverage"], {"complete": False, "reason": "source_not_found"})
+        self.assertIn("Evaluation data unavailable", missing["markdown"])
+        self.assertIn("source_not_found", missing["markdown"])
+        self.assertNotIn("0 live evaluation(s)", missing["markdown"])
+        self.assertIn("https://codemower.com/app/insights", missing["markdown"])
+
+        offline = obs.mower_insights(evaluations_source=lambda **_: (_ for _ in ()).throw(RuntimeError("telemetry offline")), now=now)
+        self.assertEqual((offline["offline"], offline["coverage"]["complete"]), (True, False))
+        self.assertIn("Evaluation data unavailable", offline["markdown"])
+        self.assertIn("telemetry offline", offline["markdown"])
+        self.assertNotIn("0 live evaluation(s)", offline["markdown"])
+
+        empty_ok = obs.mower_insights(evaluations_source=[], now=now)
+        self.assertTrue(empty_ok["coverage"]["complete"])
+        self.assertNotIn("Evaluation data unavailable", empty_ok["markdown"])
+        self.assertIn("Activity: 0 live evaluation(s)", empty_ok["markdown"])
+
 
 if __name__ == "__main__":
     unittest.main()
