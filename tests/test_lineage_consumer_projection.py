@@ -1,8 +1,8 @@
-"""Owning rows E/F: status, controller, and Board lineage projection."""
+"""Owning rows E/F: status and controller lineage projection."""
 import subprocess
 import unittest
 
-from code_mower import board, controller, lane_status
+from code_mower import controller, lane_status
 from lineage_consumer_fixtures import HEAD, REPO, complete_pr, policy
 from test_controller import _config, _options
 
@@ -51,8 +51,8 @@ class ProjectionConsumers(unittest.TestCase):
         decision = evaluated["decision"]
         self.assertFalse(decision["would_mutate"])
         self.assertEqual(decision["stop_condition"], "lineage_unresolved")
-        projected = board._supervised_decision_payload(decision)
-        self.assertIsNone(projected["lineage"]["current_writer"])
+        self.assertEqual(decision["lineage"]["status"], "conflict")
+        self.assertIsNone(decision["lineage"]["current_writer"])
         self.assertLessEqual(sum(args[0] == "api" for args in calls), 9)
 
     def test_status_global_budget_retains_unknown_targets(self):
@@ -155,7 +155,5 @@ class ProjectionConsumers(unittest.TestCase):
             decision = evaluated["decision"]
             self.assertEqual(decision["decision_state"], "ready_to_merge", decision)
             self.assertFalse(decision["would_mutate"])
-            projected = board._supervised_decision_payload(decision)
-            self.assertEqual(projected["lineage"]["status"], "ready")
-            self.assertEqual(projected["lineage"]["current_writer"], writer)
-            self.assertFalse(projected["would_mutate"])
+            self.assertEqual(decision["lineage"]["status"], "ready")
+            self.assertEqual(decision["lineage"]["current_writer"], writer)

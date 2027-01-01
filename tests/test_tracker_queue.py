@@ -5,20 +5,15 @@ import io
 import json
 import subprocess
 import tempfile
-import threading
 import unittest
-import urllib.request
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-import yaml
-
-from code_mower import board, board_store, controller, jira_cloud, lane_status, tracker_queue
+from code_mower import controller, jira_cloud, lane_status, tracker_queue
 from tests import legacy_config_fixtures as package_rendering
 from code_mower.cloud_client.events import build_board_snapshot_event
 from code_mower.tracker_contract import validate_tracker_work_item
-from test_board import _write_board_config
 from test_controller import _config, _options, _pr, _status
 
 
@@ -596,7 +591,7 @@ class TrackerQueueTests(unittest.TestCase):
         degraded = controller.evaluate_controller_report(status_report=_status(), ready_issues=unavailable, config=cfg, options=_options())
         self.assertEqual(degraded["decision"]["stop_condition"], "jira_unavailable")
 
-    def test_status_board_and_history_are_metadata_only(self):
+    def test_status_and_cloud_event_are_metadata_only(self):
         def runner(args):
             return subprocess.CompletedProcess(args, 1, "", "")
         pr = {**_pr(), "title": "Public fixture", "gate_rerun_command": ""}
@@ -605,81 +600,56 @@ class TrackerQueueTests(unittest.TestCase):
             github = lane_status.collect_status(repo="owner/repo", command_runner=runner, now=NOW, tracker_config=_config())
             self.assertEqual(json.dumps(baseline, sort_keys=True), json.dumps(github, sort_keys=True))
             status = lane_status.collect_status(repo="owner/repo", command_runner=runner, now=NOW, tracker_config=config(), jira_reader=Reader())
+            degraded = lane_status.collect_status(repo="owner/repo", command_runner=runner, now=NOW, tracker_config=config())
         self.assertEqual(status["remote"], baseline["remote"])
         self.assertIn("ABC-1", lane_status.render_text(status))
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory)
-            config_path = path / "code-mower.yml"
-            _write_board_config(config_path)
-            with config_path.open("a") as stream:
-                stream.write(yaml.safe_dump({"tracker": config()["tracker"]}, width=2000))
-            with patch.object(lane_status, "collect_status", return_value=copy.deepcopy(baseline)):
-                payload = board.status_payload(board.BoardConfig(repo="owner/repo", repo_path=path), jira_reader=Reader())
-            self.assertEqual(payload["tracker"]["items"][0]["work_item"]["identity"]["issue_key"], "ABC-1")
-            history = board_store.snapshot_event(payload)
-            cloud = build_board_snapshot_event(repo_slug="owner/repo", snapshot=payload, team_id="", install_id="", source="test")
-            for artifact in (payload, history, cloud):
-                encoded = json.dumps(artifact)
-                self.assertNotIn(PROSE, encoded)
-                self.assertNotIn(config()["tracker"]["jira_cloud"]["jql"], encoded)
-            with patch.object(lane_status, "collect_status", return_value=copy.deepcopy(baseline)):
-                degraded = board.status_payload(board.BoardConfig(repo="owner/repo", repo_path=path))
-            self.assertEqual(degraded["tracker"]["freshness"], "unavailable")
-            self.assertEqual(degraded["remote"], baseline["remote"])
+        self.assertEqual(status["tracker"]["items"][0]["work_item"]["identity"]["issue_key"], "ABC-1")
+        cloud = build_board_snapshot_event(repo_slug="owner/repo", snapshot=status, team_id="", install_id="", source="test")
+        for artifact in (status, cloud):
+            encoded = json.dumps(artifact)
+            self.assertNotIn(PROSE, encoded)
+            self.assertNotIn(config()["tracker"]["jira_cloud"]["jql"], encoded)
+        self.assertEqual(degraded["tracker"]["freshness"], "unavailable")
+        self.assertEqual(degraded["remote"], baseline["remote"])
 
-    def test_board_live_jira_survives_github_outage_without_mutating_status(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory)
-            config_path = path / "code-mower.yml"
-            _write_board_config(config_path)
-            with config_path.open("a") as stream:
-                stream.write(yaml.safe_dump({"tracker": config()["tracker"]}, width=2000))
-            cfg = board.BoardConfig(repo="owner/repo", repo_path=path)
-            status = _status()
-            status["remote"].update(available=False, errors=["GitHub unavailable"])
-            status["tracker"] = {"sentinel": "caller-owned"}
-            before = copy.deepcopy(status)
-            reader = Reader()
-            pilot = board.supervised_pilot_payload(
-                cfg, status, jira_reader=reader,
-                gh_json_runner=lambda args: self.fail("must not read GitHub issues"),
+    def test_live_jira_survives_github_outage_without_mutating_status(self):
+        cfg = config()
+        status = _status()
+        status["remote"].update(available=False, errors=["GitHub unavailable"])
+        status["tracker"] = {"sentinel": "caller-owned"}
+        before = copy.deepcopy(status)
+        reader = Reader()
+        tracker_view = tracker_queue.queue_view(
+            queue(reader=reader), config=cfg, remote=status["remote"], now=NOW
+        )
+        ready = controller._collect_ready_issues(
+            repo="owner/repo",
+            config=cfg,
+            gh_json_runner=lambda args: self.fail("must not read GitHub issues"),
+            issue_limit=50,
+            tracker_view=tracker_view,
+        )
+        evaluated = controller.evaluate_controller_report(
+            status_report=status, ready_issues=ready, config=cfg, options=_options()
+        )
+        self.assertEqual(status, before)
+        self.assertEqual(len(reader.calls), 1)
+        self.assertEqual(ready["issues"][0]["work_item"]["identity"]["issue_key"], "ABC-1")
+        self.assertEqual(tracker_view["freshness"], "live")
+        self.assertEqual(tracker_view["items"][0]["gate_status"], "unknown")
+        self.assertEqual(tracker_view["items"][0]["pr_freshness"], "unavailable")
+        self.assertEqual(evaluated["decision"]["stop_condition"], "github_unavailable")
+        self.assertFalse(evaluated["decision"]["would_mutate"])
+        with patch.object(lane_status, "_remote", return_value=copy.deepcopy(before["remote"])):
+            collected = lane_status.collect_status(
+                repo="owner/repo",
+                command_runner=lambda args: subprocess.CompletedProcess(args, 1, "", ""),
+                now=NOW,
+                tracker_config=cfg,
+                jira_reader=Reader(),
             )
-            self.assertEqual(status, before)
-            self.assertEqual(len(reader.calls), 1)
-            self.assertEqual(pilot["active_issues"][0]["work_item"]["identity"]["issue_key"], "ABC-1")
-            self.assertEqual(pilot["tracker"]["freshness"], "live")
-            self.assertEqual(pilot["tracker"]["items"][0]["gate_status"], "unknown")
-            self.assertEqual(pilot["tracker"]["items"][0]["pr_freshness"], "unavailable")
-            self.assertEqual(pilot["decision"]["stop_condition"], "github_unavailable")
-            self.assertFalse(pilot["decision"]["would_mutate"])
-            with patch.object(lane_status, "collect_status", return_value=copy.deepcopy(before)):
-                payload = board.status_payload(cfg, jira_reader=Reader())
-            self.assertEqual(payload["tracker"], payload["supervised_pilot"]["tracker"])
-            self.assertEqual(payload["remote"], before["remote"])
-            self.assertEqual(len(payload["supervised_pilot"]["active_issues"]), 1)
-
-    def test_board_cached_queue_is_historical_without_changing_snapshot(self):
-        snapshot = {"board": {}, "tracker": view(queue(), prs=[_pr()],
-                    links={("cloud-example", "10001", "1"): 42})}
-        cache = Mock()
-        cache.get.return_value = (snapshot, {"state": "stale"})
-        server = board.ThreadingHTTPServer(("127.0.0.1", 0), board.make_handler(
-            board.BoardConfig(repo="owner/repo"), status_cache=cache))
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{server.server_port}/api/status", timeout=2) as response:
-                payload = json.load(response)
-            row = payload["tracker"]["items"][0]
-            self.assertEqual(row["freshness"], "historical")
-            self.assertEqual(row["pr_freshness"], "historical")
-            self.assertFalse(row["eligible"])
-            self.assertEqual(row["next_action"], "refresh current state")
-            self.assertEqual(snapshot["tracker"]["items"][0]["freshness"], "live")
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=2)
+        self.assertEqual(collected["tracker"]["freshness"], "live")
+        self.assertEqual(collected["remote"], before["remote"])
 
 
 if __name__ == "__main__":
