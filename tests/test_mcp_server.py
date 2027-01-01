@@ -532,6 +532,7 @@ class McpProtocolAndCliTests(unittest.TestCase):
                 "audit_verdict_get", "gate", "calibration_report", "doctor", "policy_summary",
                 "mower_context", "mower_needs_you", "mower_fleet_prs", "mower_pr_status",
                 "mower_check_overlap", "mower_work_in_progress", "mower_fleet_health", "mower_insights",
+                "mower_agent_inbox", "mower_request_status",
             ],
         )
         for tool in tools:
@@ -677,6 +678,7 @@ class McpProtocolAndCliTests(unittest.TestCase):
                     "audit_verdict_get", "gate", "calibration_report", "doctor", "policy_summary",
                     "mower_context", "mower_needs_you", "mower_fleet_prs", "mower_pr_status",
                     "mower_check_overlap", "mower_work_in_progress", "mower_fleet_health", "mower_insights",
+                "mower_agent_inbox", "mower_request_status",
                 ],
             )
             call_ok = responses[3]["result"]

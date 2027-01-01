@@ -27,7 +27,9 @@ MOWER_CHECK_OVERLAP_TOOL = _obs_tool("mower_check_overlap", "Advisory read-only 
 MOWER_WORK_IN_PROGRESS_TOOL = _obs_tool("mower_work_in_progress", "Advisory read-only cross-repo WIP summary across registered clones, worktrees, active branches, and open PRs.", {"repo": _S("Optional single owner/repo slug."), "repos": _REPOS, "workspace_root": _S("Optional absolute non-symlink git workspace path.")}, open_world=True)
 MOWER_FLEET_HEALTH_TOOL = _obs_tool("mower_fleet_health", "Strictly passive read-only fleet health summary (skip_smoke=True; never runs live smoke tests).", {}, open_world=True)
 MOWER_INSIGHTS_TOOL = _obs_tool("mower_insights", "Read-only 30-day live gate evaluation metrics excluding historical_replay and raw blocking-rate ranking.", {"window_days": {"type": "integer", "minimum": 1, "maximum": 365, "description": "Lookback window in days (1-365, default 30)."}})
-OBSERVE_TOOLS: tuple[dict[str, Any], ...] = (MOWER_CONTEXT_TOOL, MOWER_NEEDS_YOU_TOOL, MOWER_FLEET_PRS_TOOL, MOWER_PR_STATUS_TOOL, MOWER_CHECK_OVERLAP_TOOL, MOWER_WORK_IN_PROGRESS_TOOL, MOWER_FLEET_HEALTH_TOOL, MOWER_INSIGHTS_TOOL)
+MOWER_AGENT_INBOX_TOOL = _obs_tool("mower_agent_inbox", "Read-only list of code_mower.agentRequest.v1 items filtered by agent_id/vendor_family, repo, and lifecycle state (schema 1.1).", {"agent_id": _S("Optional logical agent_id or canonical vendor_family filter."), "repo": _S("Optional owner/repo slug (defaults to fleet repos)."), "state": _S("Optional lifecycle state filter (default open; supports all, open, requested, acknowledged, in_progress, responded, needs_owner, resolved, declined, superseded, cancelled).")}, open_world=True)
+MOWER_REQUEST_STATUS_TOOL = _obs_tool("mower_request_status", "Read-only lifecycle reconstruction, ack/response trail, anomalies, identity_assurance, and exact-HEAD validity for a GitHub Issue or PR (schema 1.1).", {"repo": _S("Optional owner/repo slug (resolved from workspace if omitted)."), "number": {"type": "integer", "minimum": 1, "description": "Positive GitHub Issue or PR number."}, "request_id": _S("Optional request_id to filter on the thread."), "workspace_root": _S("Optional workspace path to resolve repo when omitted.")}, ("number",), open_world=True)
+OBSERVE_TOOLS: tuple[dict[str, Any], ...] = (MOWER_CONTEXT_TOOL, MOWER_NEEDS_YOU_TOOL, MOWER_FLEET_PRS_TOOL, MOWER_PR_STATUS_TOOL, MOWER_CHECK_OVERLAP_TOOL, MOWER_WORK_IN_PROGRESS_TOOL, MOWER_FLEET_HEALTH_TOOL, MOWER_INSIGHTS_TOOL, MOWER_AGENT_INBOX_TOOL, MOWER_REQUEST_STATUS_TOOL)
 
 
 def _bad_input(message: str) -> Any:
@@ -45,12 +47,12 @@ def _opt_repos(args: Mapping[str, Any], key: str = "repos") -> str | list[str] |
 def _safe_md_token(raw: Any, *, max_chars: int = 120) -> str:
     from . import mcp_observe_workspace
     return mcp_observe_workspace.sanitize_untrusted_text(raw, max_chars=max_chars).replace("`", "'").replace("[", "(").replace("]", ")")
-def _ws_error_envelope(ws: Mapping[str, Any], *, title: str) -> dict[str, Any]:
+def _ws_error_envelope(ws: Mapping[str, Any], *, title: str, schema_version: str = "1.0", extra: Mapping[str, Any] | None = None) -> dict[str, Any]:
     missing_repo = bool(ws.get("ok")) and not ws.get("repo")
     status = "missing_workspace" if missing_repo else str(ws.get("status") or "missing_workspace")
     error = "repo_slug_unknown" if missing_repo else str(ws.get("error") or status)
     remediation = "Pass repo explicitly or configure an origin remote on the workspace." if missing_repo else str(ws.get("remediation") or "Pass workspace_root or repo, configure MCP roots, or start inside a git repository.")
-    return {"schema_version": "1.0", "capability_class": "observe", "read_only": True, "ok": False, "status": status, "error": error, "source": ws.get("source"), "repo": ws.get("repo"), "remediation": remediation, "markdown": f"### {title} — `{status}`\n- Error: `{error}`\n- Remediation: {remediation}\n- Dashboard: https://codemower.com/app"}
+    return {"schema_version": schema_version, "capability_class": "observe", "read_only": True, **(dict(extra) if extra else {}), "ok": False, "status": status, "error": error, "source": ws.get("source"), "repo": ws.get("repo"), "remediation": remediation, "markdown": f"### {title} — `{status}`\n- Error: `{error}`\n- Remediation: {remediation}\n- Dashboard: https://codemower.com/app"}
 def _ws_bounds(server: Any) -> tuple[list[Path | str] | None, Path | str | None]:
     ws_dir = getattr(server, "workspace_dir", None)
     if ws_dir is None:
@@ -320,8 +322,37 @@ def _handle_fleet_health_or_insights(server: Any, args: dict[str, Any], *, insig
         _bad_input(str(exc))
 
 
+def _handle_mower_agent_inbox(server: Any, args: dict[str, Any]) -> dict[str, Any]:
+    from . import mcp_observe_agent_requests
+    repo = _opt_str(args, "repo")
+    early_err, ws_info, allowed_roots = _preflight_context_workspace(server, repo=repo, workspace_root=None)
+    ws_root = Path(ws_info["workspace_root"]) if (early_err is None and ws_info.get("ok") and isinstance(ws_info.get("workspace_root"), str)) else None
+    try:
+        return mcp_observe_agent_requests.mower_agent_inbox(agent_id=_opt_str(args, "agent_id"), repo=repo, state=_opt_str(args, "state"), fleet_config=server.fleet_config, workspace_root=ws_root, allowed_roots=allowed_roots, repo_threads_fetcher=server._agent_repo_threads_fetcher, policy_fetcher=server._agent_policy_fetcher)
+    except ValueError as exc:
+        _bad_input(str(exc))
+
+
+def _handle_mower_request_status(server: Any, args: dict[str, Any]) -> dict[str, Any]:
+    from . import mcp_observe_agent_requests
+    number = args["number"]
+    if type(number) is not int or not (1 <= number < 2**53):
+        _bad_input("number must be a positive integer")
+    repo, req_id, ws_arg = _opt_str(args, "repo"), _opt_str(args, "request_id"), _opt_str(args, "workspace_root")
+    early_err, ws_info, allowed_roots = _preflight_context_workspace(server, repo=repo, workspace_root=ws_arg)
+    is_hard = early_err is not None and str(early_err.get("error") or "").startswith(("git_config_", "git_alternates_", "git_metadata_"))
+    if early_err is not None and (is_hard or repo is None or ws_arg is not None):
+        return _ws_error_envelope(early_err, title=f"Request Status #{number}", schema_version=mcp_observe_agent_requests.AGENT_COORD_SCHEMA_VERSION, extra={"grants_execution_authority": False, "grants_merge_authority": False})
+    eff_repo = repo if repo is not None else ws_info["repo"]
+    resolved_ws_root = Path(ws_info["workspace_root"]) if (early_err is None and ws_info.get("ok") and isinstance(ws_info.get("workspace_root"), str) and (ws_info.get("repo") or "").lower() == eff_repo.lower()) else None
+    try:
+        return mcp_observe_agent_requests.mower_request_status(repo=eff_repo, number=number, request_id=req_id, fleet_config=server.fleet_config, workspace_root=resolved_ws_root, allowed_roots=allowed_roots, thread_fetcher=server._agent_thread_fetcher, policy_fetcher=server._agent_policy_fetcher)
+    except ValueError as exc:
+        _bad_input(str(exc))
+
+
 def build_observe_tool_specs(spec_factory: Callable[..., Any]) -> dict[str, Any]:
-    """Build `_ToolSpec` entries for all 8 locked v4.2.0 Observe-only tools."""
+    """Build `_ToolSpec` entries for Observe-only tools (8 locked v4.2.0 + 2 additive v4.2.x)."""
     from . import mcp_observe_tools
     return {
         "mower_context": spec_factory(MOWER_CONTEXT_TOOL, frozenset(), frozenset({"repo", "workspace_root", "base_ref", "declared_builder", "pr_labels", "pr_assignees"}), _handle_mower_context, observe=True),
@@ -332,4 +363,6 @@ def build_observe_tool_specs(spec_factory: Callable[..., Any]) -> dict[str, Any]
         "mower_work_in_progress": spec_factory(MOWER_WORK_IN_PROGRESS_TOOL, frozenset(), frozenset({"repo", "repos", "workspace_root"}), _handle_work_in_progress, observe=True),
         "mower_fleet_health": spec_factory(MOWER_FLEET_HEALTH_TOOL, frozenset(), frozenset(), lambda s, a: _handle_fleet_health_or_insights(s, a, insights=False), observe=True),
         "mower_insights": spec_factory(MOWER_INSIGHTS_TOOL, frozenset(), frozenset({"window_days"}), lambda s, a: _handle_fleet_health_or_insights(s, a, insights=True), observe=True),
+        "mower_agent_inbox": spec_factory(MOWER_AGENT_INBOX_TOOL, frozenset(), frozenset({"agent_id", "repo", "state"}), _handle_mower_agent_inbox, observe=True),
+        "mower_request_status": spec_factory(MOWER_REQUEST_STATUS_TOOL, frozenset({"number"}), frozenset({"repo", "request_id", "workspace_root"}), _handle_mower_request_status, observe=True),
     }

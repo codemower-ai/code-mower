@@ -11,7 +11,7 @@ from unittest.mock import patch
 from code_mower import cli, mcp_observe_registry, mcp_observe_tools, mcp_server
 from tests.test_mcp_observe_overlap import FORBIDDEN_CLI_BINS, _commit, _git, _setup_two_clones
 
-EXPECTED_OBSERVE_TOOLS = ("mower_context", "mower_needs_you", "mower_fleet_prs", "mower_pr_status", "mower_check_overlap", "mower_work_in_progress", "mower_fleet_health", "mower_insights")
+EXPECTED_OBSERVE_TOOLS = ("mower_context", "mower_needs_you", "mower_fleet_prs", "mower_pr_status", "mower_check_overlap", "mower_work_in_progress", "mower_fleet_health", "mower_insights", "mower_agent_inbox", "mower_request_status")
 SHA_CUR, SHA_OLD = "a" * 40, "b" * 40
 
 
@@ -33,9 +33,9 @@ class McpObserveServerEndToEndTests(unittest.TestCase):
         ])
         self.assertEqual(responses[0]["result"]["protocolVersion"], "2025-06-18")
         tools = responses[1]["result"]["tools"]
-        self.assertEqual(len(tools), 13)
+        self.assertEqual(len(tools), 15)
         self.assertTrue(set(EXPECTED_OBSERVE_TOOLS).issubset({t["name"] for t in tools}))
-        expected_open_world = {"mower_needs_you", "mower_fleet_prs", "mower_pr_status", "mower_check_overlap", "mower_work_in_progress", "mower_fleet_health"}
+        expected_open_world = {"mower_needs_you", "mower_fleet_prs", "mower_pr_status", "mower_check_overlap", "mower_work_in_progress", "mower_fleet_health", "mower_agent_inbox", "mower_request_status"}
         for tool in tools:
             expected_ann = {**mcp_server.READ_ONLY_ANNOTATIONS, "openWorldHint": tool["name"] in expected_open_world}
             self.assertEqual(tool["annotations"], expected_ann)

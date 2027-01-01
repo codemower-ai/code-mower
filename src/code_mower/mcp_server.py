@@ -937,7 +937,7 @@ def _sanitize_mcp_roots(raw_roots: Any) -> tuple[Any, ...]:
 class ReadOnlyMcpServer:
     """Read-only JSON-RPC MCP server exposing legacy v1 and v4.2.0 Observe-only tools."""
 
-    def __init__(self, *, cache_root: Path | str | None = None, verdict_dir: Path | str | None = None, workspace_dir: Path | str | None = None, report_dir: Path | str | None = None, fleet_config: Path | str | None = None, mcp_roots: Sequence[Any] | None = None, pr_fetcher: Callable[[str, int], Mapping[str, Any] | None] | None = None, pr_list_fetcher: Callable[[str], Sequence[Mapping[str, Any]]] | None = None, open_prs_fetcher: Callable[[str], Sequence[Mapping[str, Any]]] | None = None, health_runner: Callable[..., Any] | None = None, evaluations_source: Any = None) -> None:
+    def __init__(self, *, cache_root: Path | str | None = None, verdict_dir: Path | str | None = None, workspace_dir: Path | str | None = None, report_dir: Path | str | None = None, fleet_config: Path | str | None = None, mcp_roots: Sequence[Any] | None = None, pr_fetcher: Callable[[str, int], Mapping[str, Any] | None] | None = None, pr_list_fetcher: Callable[[str], Sequence[Mapping[str, Any]]] | None = None, open_prs_fetcher: Callable[[str], Sequence[Mapping[str, Any]]] | None = None, health_runner: Callable[..., Any] | None = None, evaluations_source: Any = None, agent_thread_fetcher: Callable[[str, int], Mapping[str, Any] | None] | None = None, agent_repo_threads_fetcher: Callable[[str], Any] | None = None, agent_policy_fetcher: Callable[[str], Mapping[str, Any] | None] | None = None) -> None:
         if cache_root is not None and verdict_dir is not None and Path(cache_root) != Path(verdict_dir):
             raise ValueError("cache_root and verdict_dir cannot differ")
         self.cache_root = self.verdict_dir = cache_root if cache_root is not None else verdict_dir
@@ -947,6 +947,7 @@ class ReadOnlyMcpServer:
         self._client_supports_roots, self._roots_req_seq, self._pending_roots_req_id = False, 0, None
         self._pr_fetcher, self._pr_list_fetcher, self._open_prs_fetcher = pr_fetcher, pr_list_fetcher, open_prs_fetcher
         self._health_runner, self._evaluations_source = health_runner, evaluations_source
+        self._agent_thread_fetcher, self._agent_repo_threads_fetcher, self._agent_policy_fetcher = agent_thread_fetcher, agent_repo_threads_fetcher, agent_policy_fetcher
         from .mcp_observe_registry import build_observe_tool_specs
         self._tools: dict[str, _ToolSpec] = {
             "audit_verdict_get": _ToolSpec(AUDIT_VERDICT_GET_TOOL, frozenset({"repo", "pr", "head_sha", "lane"}), frozenset(), lambda s, a: audit_verdict_get(repo=a["repo"], pr=a["pr"], head_sha=a["head_sha"], lane=a["lane"], cache_root=s.cache_root)),
