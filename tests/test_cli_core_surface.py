@@ -42,6 +42,8 @@ class CliCoreSurfaceTests(unittest.TestCase):
         self.assertEqual(out.getvalue(), "")
         self.assertIn("code-mower board", err.getvalue())
         self.assertIn("launchctl bootout", err.getvalue())
+        self.assertNotIn("|| true", err.getvalue())
+        self.assertNotIn("rm -f", err.getvalue())
         self.assertIn("ai.codemower.board.", err.getvalue())
         self.assertIs(cli.FIRST_USER_COMMANDS, cli.CORE_COMMANDS)
         self.assertEqual(cli.OPTIONAL_INTEGRATION_COMMANDS, OPTIONAL)
