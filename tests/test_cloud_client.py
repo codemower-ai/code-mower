@@ -2576,8 +2576,17 @@ def test_cloud_repo_sync_data_class_summary_separates_sources() -> None:
 
 def test_cloud_py_keeps_legacy_operation_aliases() -> None:
     assert cloud_cli._dogfood_upload is dogfood_upload
-    assert cloud_cli._board_snapshot_upload is cloud_operations.board_snapshot_upload
     assert cloud_cli._repo_sync_output_name("owner/repo", Path("/tmp/repo"), 0) == "owner--repo-1"
+
+
+def test_cloud_board_snapshot_cli_is_retired() -> None:
+    assert not hasattr(cloud_cli, "_board_snapshot_upload")
+    assert not hasattr(cloud_cli, "DEFAULT_BOARD_SNAPSHOT_OUTPUT_DIR")
+    err = StringIO()
+    with redirect_stderr(err), assert_raises(SystemExit) as raised:
+        cloud_cli.main(["board-snapshot"])
+    assert raised.exception.code == 2
+    assert "board-snapshot" in err.getvalue()
 
 
 def test_cloud_repo_sync_yes_reports_no_events_when_no_steps_upload(monkeypatch, tmp_path) -> None:

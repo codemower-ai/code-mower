@@ -27,7 +27,6 @@ code-mower productivity report --repo OWNER/REPO --json
 code-mower cloud export --repo-slug OWNER/REPO --json
 code-mower cloud upload .code-mower/cloud-benchmark-bundle --dry-run --json
 code-mower cloud dogfood --json
-code-mower cloud board-snapshot --repo-slug OWNER/REPO --json
 ```
 
 For built-in, privacy-safe ROI telemetry across recent pull requests without
@@ -35,8 +34,7 @@ building a cloud bundle, run `code-mower stats --repo OWNER/REPO` (add `--json`
 or `--markdown` for structured or paste-ready summaries).
 
 The dry run is the first operation. A network upload requires `--yes`. Report
-text is excluded unless the caller explicitly selects it; a Board snapshot
-always contains zero reports.
+text is excluded unless the caller explicitly selects it.
 
 ## What Local And Hosted Views Answer
 
@@ -94,7 +92,6 @@ hash can correlate predictable account state.
 | `cloud export` | Local files only |
 | `cloud upload --dry-run` | Validates and previews; no transfer |
 | `cloud dogfood --json` | Builds the preview; no transfer |
-| `cloud board-snapshot --json` | Builds a zero-report preview; no transfer |
 | Any supported upload command with `--yes` | Transfers the validated payload using the selected team token |
 
 Repository/team identity and rich reports are separate choices. Inspect the

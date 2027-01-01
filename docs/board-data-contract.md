@@ -76,9 +76,8 @@ as `supervised_pilot` in the board's `/api/status` response when
 `code-mower.yml` is present. It is derived from the same controller policy
 engine used by `code-mower controller run`.
 
-`code_mower.cloudBoardSnapshot.v1` is the summarized cloud mirror event
-dimension schema emitted only by the explicit
-`code-mower cloud board-snapshot --repo-slug OWNER/REPO` command.
+`code_mower.cloudBoardSnapshot.v1` is the legacy summarized cloud mirror event
+dimension schema (the cloud board-snapshot CLI command has been retired).
 
 All board schemas are metadata-only. They must not contain source code, raw diffs,
 transcripts, issue body text, raw stdout/stderr, auth output, browser history,
@@ -870,9 +869,9 @@ degrades: every other block is built exactly as it would have been.
 
 Observations are not copied into the local Board event store: `code-mower board
 record` and `--record-events` persist the snapshot without the `observations`
-block, so local history keeps the shape it already had. The cloud board-snapshot
-export is an allowlist of summarized fields and is unchanged by this block; no
-observation field is uploaded.
+block, so local history keeps the shape it already had. Historical cloud
+`board_snapshot` exports also used an allowlist of summarized fields and
+excluded observations.
 
 ## Agent Adapters
 
@@ -971,16 +970,14 @@ contracts documented in
 `code_mower.cloudUpload.v1` bundles and `code_mower.benchmarkEvent.v1`
 structured events.
 
-The explicit `code-mower cloud board-snapshot --repo-slug OWNER/REPO --json`
-command exports one summarized `board_snapshot` event with zero reports. Adding
-`--yes` uploads the same metadata-only summary for the CodeMower.com Board
-mirror. The cloud snapshot keeps only whitelisted fields such as PR numbers,
-branches, authors, label/check groups, workflow status, owner-queue kinds, agent
-card provider/role/status, verdict counts, and spend group totals. It omits the
-full local Board payload, PR titles, owner note titles, local cwd paths, PIDs,
-full head SHAs, gate rerun commands, source, raw diffs, transcripts, issue body
-text, raw stdout/stderr, auth output, browser history, local secret values, and
-secrets.
+The legacy cloud board-snapshot CLI command has been retired. Historical
+`board_snapshot` events used an allowlist of summarized fields with zero
+reports — PR numbers, branches, authors, label/check groups, workflow status,
+owner-queue kinds, agent card provider/role/status, verdict counts, and spend
+group totals — while omitting the full local Board payload, PR titles, owner
+note titles, local cwd paths, PIDs, full head SHAs, gate rerun commands,
+source, raw diffs, transcripts, issue body text, raw stdout/stderr, auth
+output, browser history, local secret values, and secrets.
 
 Any future dashboard mirror expansion must land as a paired OSS and dashboard
 change: update this document, update [Cloud Data Contract](cloud-data-contract.md),

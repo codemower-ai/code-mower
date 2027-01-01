@@ -405,10 +405,9 @@ dry-run-first path for sanitized metadata and selected reports:
 
 ```bash
 code-mower cloud dogfood --json
-code-mower cloud board-snapshot --repo-slug OWNER/REPO --json
 ```
 
-Neither command uploads without `--yes`. Default bundles exclude source code,
+This command does not upload without `--yes`. Default bundles exclude source code,
 raw diffs, model transcripts, raw stdout/stderr, auth output, issue body text,
 local secret values, and secrets. See [Cloud Sharing](https://github.com/codemower-ai/code-mower/blob/main/docs/cloud-sharing.md)
 and the [Cloud Data Contract](https://github.com/codemower-ai/code-mower/blob/main/docs/cloud-data-contract.md).

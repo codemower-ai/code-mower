@@ -65,10 +65,9 @@ rows, and optional aggregate `productivity_summary` event files.
 Those payloads are operator visibility data, not cloud upload data.
 
 Current board/status JSON and local board event-store data are local-only and
-are not uploaded by default. The explicit
-`code-mower cloud board-snapshot --repo-slug OWNER/REPO --json` command exports
-one summarized `board_snapshot` event with zero report text; adding `--yes`
-uploads that metadata-only summary. Any future dashboard mirror expansion must
+are not uploaded by default. The legacy cloud board-snapshot CLI command has
+been retired; historical `board_snapshot` events exported one metadata-only
+summary with zero reports. Any future dashboard mirror expansion must
 land as a paired OSS and dashboard change, update both this contract and
 [Board Data Contract](board-data-contract.md), keep the hosted service
 backward-compatible with v0.6/v0.7 uploads, and preserve the metadata-only
