@@ -16,7 +16,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from code_mower import board_store, file_locks, release_campaigns
+from code_mower import campaign_discovery, file_locks, release_campaigns
 
 
 class _FakeMsvcrt:
@@ -263,9 +263,9 @@ class ImportPortabilityTests(unittest.TestCase):
             "    sys.modules.pop(name, None)\n"
             "sys.meta_path.insert(0, _BlockPosixModules())\n"
             "\n"
-            "from code_mower import board_store, file_locks, release_campaigns\n"
+            "from code_mower import campaign_discovery, file_locks, release_campaigns\n"
             "assert file_locks.fcntl is None\n"
-            "assert board_store.append_snapshot is not None\n"
+            "assert campaign_discovery.discover_campaign_directories is not None\n"
             "assert release_campaigns.locked_campaigns_dir is not None\n"
             "sys.stdout.write('imported')\n"
         )
@@ -280,9 +280,9 @@ class ImportPortabilityTests(unittest.TestCase):
         self.assertEqual(proc.stdout, "imported")
 
     def test_both_state_stores_share_the_one_lock_helper(self) -> None:
-        self.assertIs(board_store.exclusive_file_lock, file_locks.exclusive_file_lock)
+        self.assertIs(campaign_discovery.exclusive_file_lock, file_locks.exclusive_file_lock)
         self.assertIs(release_campaigns.exclusive_file_lock, file_locks.exclusive_file_lock)
-        self.assertFalse(hasattr(board_store, "fcntl"))
+        self.assertFalse(hasattr(campaign_discovery, "fcntl"))
         self.assertFalse(hasattr(release_campaigns, "fcntl"))
 
 

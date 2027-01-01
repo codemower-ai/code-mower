@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from code_mower import board, campaign_discovery, release_campaigns
+from code_mower import campaign_discovery, release_campaigns
 from code_mower.git_identity import scratch_git_config_commands
 
 
@@ -209,7 +209,7 @@ class CampaignDiscoveryTests(unittest.TestCase):
         self.assertEqual(json.loads(stdout)["campaign_id"], "campaign-v1.0.0")
         self.assertEqual(after, before)
 
-    def test_watch_upload_and_board_share_discovery(self) -> None:
+    def test_watch_and_upload_share_discovery(self) -> None:
         primary = self._init_repo(self.root / "primary")
         other = self.root / "other"
         subprocess.run(
@@ -249,15 +249,6 @@ class CampaignDiscoveryTests(unittest.TestCase):
         self.assertEqual(upload_payload.get("campaign_id", "campaign-v1.0.0"), "campaign-v1.0.0")
         self.assertIn(upload_ret, {0, 1})
         self.assertNotIn(str(primary), upload_out.getvalue() + upload_err.getvalue())
-
-        payload = board.release_campaigns_payload(
-            board.BoardConfig(repo="owner/repo", repo_path=str(other))
-        )
-        self.assertEqual(len(payload["campaigns"]), 1)
-        self.assertEqual(payload["campaigns"][0]["campaign_id"], "campaign-v1.0.0")
-        serialized = json.dumps(payload)
-        self.assertNotIn(str(primary), serialized)
-        self.assertNotIn(str(other), serialized)
 
     def test_same_campaign_id_in_two_directories_fails_closed(self) -> None:
         first = self._init_repo(self.root / "first")
