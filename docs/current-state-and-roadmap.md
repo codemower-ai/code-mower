@@ -165,7 +165,9 @@ P2 graduation guard) before live Chief-of-Staff use; run the compressed `v4.2.0`
 Observe MCP multi-clone pilot in parallel with legacy decoupling analysis
 (`context_prepare.py`, `cloud_client/operations.py`) before retiring ~16.6k LOC
 of frozen legacy modules (`work_orders.py`, `board*.py`, `supervisor*.py`,
-`operator_store*.py`; Board remains supported until the pilot passes); deliver
+`operator_store*.py`; the `v4.2.1` Observe MCP pilot passed, so the legacy local
+Board CLI is now being retired in favor of `code-mower mcp serve` and
+<https://codemower.com/app>); deliver
 **Agent Coordination Phase 1** (`v4.2.x`: `fleet.json` `agents` map, read-only
 trusted-author marker parser with `identity_assurance: "advisory_tier_0"`, and
 `mower_agent_inbox` / `mower_request_status` under `schema_version: "1.1"`);
@@ -506,8 +508,8 @@ focus on five sequenced milestones:
    parallel with immediate import/dependency decoupling analysis on retained
    modules (`context_prepare.py`, `cloud_client/operations.py`) so the ~16.6k
    LOC of frozen legacy code (`work_orders.py`, `board*.py`, `supervisor*.py`,
-   `operator_store*.py`) can be deleted in dependency-ordered PRs immediately
-   once the pilot passes (Board remains a supported user journey until then).
+   `operator_store*.py`) can be deleted in dependency-ordered PRs (the `v4.2.1`
+   Observe MCP pilot passed, so legacy Board retirement is now underway).
 3. **Agent Coordination Phase 1 (`v4.2.x`, locked in
    [ADR: Vendor-Independent Agent Coordination Protocol](adr-agent-coordination.md)):**
    Workstation-local `fleet.json` `agents` map, read-only trusted-author marker

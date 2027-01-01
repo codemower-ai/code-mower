@@ -468,28 +468,13 @@ jobs:
                 self.assertEqual(check["status"], "fail")
                 self.assertIn(assertion, check["detail"]["missing_assertions"])
 
-    def test_release_readiness_omits_retired_board_runbook_markers_and_gates(self) -> None:
+    def test_release_readiness_omits_retired_board_cli_runbook_markers(self) -> None:
         markers = release_readiness._post_merge_runbook_markers("v1.4.2", "code-mower==1.4.2")
         assertions = release_readiness._post_merge_runbook_assertions("1.4.2", "v1.4.2")
         combined = "\n".join((*markers, *assertions))
-        for retired in ("code-mower board", "board_wait.py", "code-mower cloud board-snapshot", "code-mower cloud upload", "code_mower.boardDoctor.v1"):
-            self.assertNotIn(retired, combined)
-        self.assertNotIn("board-preflight-before-apply", [n for n, _ in release_readiness._post_merge_runbook_gate_orders()])
-        gate = 'grep -q \'"board_preview": "accepted"\' "$CLOUD_DIR/board-preflight.json"'
-        for mutate in (
-            lambda d: d.replace(gate, "true"),
-            lambda d: d.replace('raise SystemExit(f"board snapshot preview is not an acceptable payload: {problems}")', "pass"),
-            lambda d: d.replace("code-mower cloud upload", "code-mower cloud upload --yes", 1),
-        ):
-            ungated = self._asserted_runbook_check(mutate)
-            self.assertEqual(ungated["status"], "fail")
-            self.assertTrue(any("legacy-cloud-upload-preflight-before-apply" in p for p in ungated["detail"]["gate_order_problems"]))
-        docs = release_readiness._release_docs(ROOT)
-        before, _, after = docs["docs/pypi-release.md"].partition("BOARD_SNAPSHOT_DIR=")
-        docs["docs/pypi-release.md"] = before + "```\n\n### 17." + after.partition("\n### 17.")[2]
-        checks = {c["id"]: c for c in self._historical_release_readiness(docs)["checks"]}
-        self.assertEqual(checks["post-merge-release-runbook-ordered"]["status"], "pass")
-        self.assertEqual(checks["post-merge-release-runbook-asserted"]["status"], "pass")
+        for retired in ("code-mower board", "board_wait.py", "code_mower.boardDoctor.v1"):
+            with self.subTest(retired=retired):
+                self.assertNotIn(retired, combined)
 
     def test_release_readiness_fails_when_the_campaign_gate_is_print_only(self) -> None:
         for assertion in (
@@ -514,6 +499,10 @@ jobs:
             'if preview_upload.get("report_count") != 0:',
             'if applied.get("counts") != preview.get("counts"):',
             'raise SystemExit(f"campaign metadata upload is not a verified gate: {problems}")',
+            '--install-id "$CODE_MOWER_INSTALL_ID" --yes --json',
+            'if event_types != ["board_snapshot"] or len(events) != 1:',
+            'if manifest.get("included_reports"):',
+            'raise SystemExit(f"board snapshot upload is not a verified gate: {problems}")',
         ):
             with self.subTest(assertion=assertion):
                 check = self._asserted_runbook_check(
@@ -594,6 +583,43 @@ jobs:
             'if not 200 <= int(applied_upload.get("status") or 0) < 300:',
             'if [str(value) for value in applied.get("event_ids") or []]'
             " != preview_events:",
+        ):
+            with self.subTest(assertion=assertion):
+                check = self._asserted_runbook_check(
+                    lambda doc, assertion=assertion: doc.replace(assertion, "")
+                )
+
+                self.assertEqual(check["status"], "fail")
+                self.assertIn(assertion, check["detail"]["missing_assertions"])
+
+    def test_release_readiness_requires_board_snapshot_schema_assertions(self) -> None:
+        for assertion in (
+            'BUNDLE_SCHEMA = "code_mower.cloudBenchmarkBundle.v1"',
+            'if snapshot.get("mode") != "cloud-board-snapshot"'
+            ' or snapshot.get("status") != "dry_run":',
+            'EXPECTED_REPO_SLUG = "codemower-ai/code-mower"',
+            'if snapshot.get("repo_slug") != EXPECTED_REPO_SLUG:',
+            'if snapshot.get("event_count") != 1:',
+            'if export.get("event_types") != EXPECTED_EVENT_TYPES'
+            ' or export.get("included_reports"):',
+            'if manifest.get("schema") != BUNDLE_SCHEMA:',
+            'if manifest.get("repo_slug") != EXPECTED_REPO_SLUG:',
+            'if event.get("repo_slug") != EXPECTED_REPO_SLUG:',
+            'if preview.get("event_count") != len(events)'
+            ' or preview.get("event_count") != 1:',
+            # Generic `cloud upload --dry-run` emits no event-type map, so the
+            # exact event types come from the digest-bound manifest.
+            "if event_type_counts != EXPECTED_EVENT_TYPES:",
+            "current_digest = hashlib.sha256(manifest_path.read_bytes()).hexdigest()",
+            "or current_digest != previewed_digest",
+            'before_preview = digest_of(cloud_dir / "board-bundle-before-preview.sha256")',
+            "if before_preview != after_preview or previewed_digest != before_preview:",
+            'SNAPSHOT_DOCTOR_PASSING = ("endpoint", "token", "bundle", "model-provenance")',
+            'if doctor_statuses.get("service") != "skip":',
+            'if event.get("schema") != EVENT_SCHEMA'
+            ' or not str(event.get("event_id") or ""):',
+            'if dimensions.get("snapshot_schema") != SNAPSHOT_SCHEMA:',
+            'if not 200 <= int(applied.get("status") or 0) < 300:',
         ):
             with self.subTest(assertion=assertion):
                 check = self._asserted_runbook_check(
@@ -918,6 +944,26 @@ jobs:
             "if remote_peeled_tag_sha(repo) != release_sha:",
             'problems.append("remote v1.4.2 tag does not peel to the exact release commit")',
             'assert_release_assets.py" pre-create',
+        ):
+            with self.subTest(assertion=assertion):
+                check = self._asserted_runbook_check(
+                    lambda doc, assertion=assertion: doc.replace(assertion, "true")
+                )
+
+                self.assertEqual(check["status"], "fail")
+                self.assertIn(assertion, check["detail"]["missing_assertions"])
+
+    def test_release_readiness_fails_when_producer_owned_board_evidence_is_deleted(
+        self,
+    ) -> None:
+        for assertion in (
+            'problems.append("board snapshot does not report the inspected manifest identity")',
+            'problems.append("board upload preview does not report the inspected manifest identity")',
+            'problems.append("board applied upload does not report the previewed manifest identity")',
+            '--require-head-sha "$RELEASE_SHA" --require-clean',
+            'problems.append("board snapshot was not collected from the exact clean release checkout")',
+            'problems.append("board event does not carry the release checkout provenance")',
+            'raise SystemExit("a Board repository path does not match its paired slug")',
         ):
             with self.subTest(assertion=assertion):
                 check = self._asserted_runbook_check(
