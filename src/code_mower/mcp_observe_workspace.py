@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import errno
 import json
 import os
@@ -14,17 +14,21 @@ import stat
 import subprocess
 import sys
 import time
+from types import MappingProxyType
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from . import audit_publication, doctor_fleet, fleet_exec
+from . import audit_publication, config as cm_config, doctor_fleet, fleet_exec, vendor_families
 from .doctor_checks import repo_slug_from_remote
 
 MCP_OBSERVE_SCHEMA_VERSION = "1.0"
 DEFAULT_GIT_TIMEOUT = 5.0
 MAX_GIT_STDOUT_BYTES = 2 * 1024 * 1024
 MAX_GITFILE_BYTES = 4096
-MAX_FLEET_CLONES_PER_REPO = 32
+MAX_FLEET_CLONES_PER_REPO, MAX_FLEET_AGENTS = 32, 64
+_SAFE_AGENT_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+_ALLOWED_FLEET_AGENT_KEYS = frozenset({"vendor_family", "harness", "github_actor"})
+_CANONICAL_VENDOR_FAMILIES = frozenset(spec.vendor_family for spec in vendor_families.VENDOR_SPECS)
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _SINGLE_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.:/-])/(?:[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*)")
 _MAC_ROOT_SYMLINKS = frozenset({"/var", "/tmp", "/etc"}) if sys.platform == "darwin" else frozenset()
@@ -43,6 +47,14 @@ class CloneEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class FleetAgentEntry:
+    agent_id: str
+    vendor_family: str
+    harness: str
+    github_actor: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class FleetCloneRegistry:
     config_path: Path
     exists: bool
@@ -50,12 +62,21 @@ class FleetCloneRegistry:
     clones_by_repo: Mapping[str, tuple[CloneEntry, ...]]
     warnings: tuple[str, ...] = ()
     error: str | None = None
+    agents: Mapping[str, FleetAgentEntry] = field(default_factory=lambda: MappingProxyType({}))
 
     def clones_for_repo(self, repo: str) -> tuple[CloneEntry, ...]:
         return self.clones_by_repo.get(repo.strip().lower(), ())
 
+    def agent_for_id(self, agent_id: str) -> FleetAgentEntry | None:
+        return self.agents.get(agent_id.strip().lower()) if isinstance(agent_id, str) else None
+
     def all_valid_clone_paths(self) -> tuple[Path, ...]:
         return tuple(c.resolved_path for entries in self.clones_by_repo.values() for c in entries if c.valid and c.resolved_path is not None)
+
+
+def resolve_canonical_vendor_family(raw: object) -> str | None:
+    tok = vendor_families.normalize_vendor_token(raw)
+    return (tok if tok in _CANONICAL_VENDOR_FAMILIES else vendor_families.resolve_vendor_family(tok)) if tok else None
 
 
 def redact_workstation_paths(text: str) -> str:
@@ -381,6 +402,44 @@ def _parse_clone_items(repo: str, raw_items: Any) -> tuple[list[CloneEntry], lis
     return entries, warnings
 
 
+def _no_dup_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate_json_key:{k}")
+        out[k] = v
+    return out
+
+
+def _parse_fleet_agents(raw_agents: Any) -> tuple[dict[str, FleetAgentEntry], list[str]]:
+    if not isinstance(raw_agents, Mapping):
+        return {}, ["invalid_agents_section"]
+    items = list(raw_agents.items())
+    if len(items) > MAX_FLEET_AGENTS:
+        return {}, ["agents_truncated"]
+    agents, warnings, seen = {}, [], set()
+    for raw_id, spec in items:
+        if not isinstance(raw_id, str) or not _SAFE_AGENT_TOKEN_RE.fullmatch(raw_id.strip()):
+            warnings.append("invalid_agent_id")
+            continue
+        aid = raw_id.strip().lower()
+        if aid in seen:
+            warnings.append(f"duplicate_agent_id:{aid}")
+            agents.pop(aid, None)
+            continue
+        seen.add(aid)
+        ok_map = isinstance(spec, Mapping) and set(spec).issubset(_ALLOWED_FLEET_AGENT_KEYS)
+        vf = resolve_canonical_vendor_family(spec.get("vendor_family")) if ok_map else None
+        rh, ra = (spec.get("harness"), spec.get("github_actor")) if ok_map else (None, None)
+        harness = rh.strip().lower() if isinstance(rh, str) and _SAFE_AGENT_TOKEN_RE.fullmatch(rh.strip()) else None
+        actor_ok = ra is None or (isinstance(ra, str) and bool(cm_config.SAFE_GITHUB_LOGIN_RE.fullmatch(ra.strip())))
+        if not ok_map or vf is None or harness is None or not actor_ok:
+            warnings.append(f"invalid_agent_entry:{aid}")
+        else:
+            agents[aid] = FleetAgentEntry(aid, vf, harness, ra.strip().lower() if isinstance(ra, str) else None)
+    return agents, warnings
+
+
 def load_fleet_clone_registry(*, fleet_config: Path | None = None, env: Mapping[str, str] | None = None, home: Path | None = None) -> FleetCloneRegistry:
     """Read `~/.config/code-mower/fleet.json` safely (`repos` strings + per-repo `clones`)."""
     eff_env = os.environ if env is None else env
@@ -391,9 +450,10 @@ def load_fleet_clone_registry(*, fleet_config: Path | None = None, env: Mapping[
         err = None if (read_err == "not_found" and fleet_config is None) else f"fleet_config_{read_err}"
         return FleetCloneRegistry(cfg_path, exists, (), {}, ((err,) if err else ()), err)
     try:
-        data = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError, RecursionError):
-        return FleetCloneRegistry(cfg_path, True, (), {}, ("fleet_config_invalid_json",), "fleet_config_invalid_json")
+        data = json.loads(raw_bytes.decode("utf-8"), object_pairs_hook=_no_dup_json_pairs)
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        err = "fleet_config_duplicate_key" if str(exc).startswith("duplicate_json_key:") else "fleet_config_invalid_json"
+        return FleetCloneRegistry(cfg_path, True, (), {}, (err,), err)
     if not isinstance(data, Mapping):
         return FleetCloneRegistry(cfg_path, True, (), {}, ("fleet_config_root_not_object",), "fleet_config_root_not_object")
 
@@ -426,6 +486,11 @@ def load_fleet_clone_registry(*, fleet_config: Path | None = None, env: Mapping[
     elif raw_clones is not None:
         warnings.append("invalid_clones_section")
 
+    agents_map: dict[str, FleetAgentEntry] = {}
+    if "agents" in data:
+        agents_map, agent_warnings = _parse_fleet_agents(data["agents"])
+        warnings.extend(agent_warnings)
+
     deduped: dict[str, tuple[CloneEntry, ...]] = {}
     for key, entries in clones_map.items():
         seen: set[Path] = set()
@@ -434,7 +499,7 @@ def load_fleet_clone_registry(*, fleet_config: Path | None = None, env: Mapping[
             warnings.append(f"clones_truncated:{repos_map[key]}")
             kept = kept[:MAX_FLEET_CLONES_PER_REPO]
         deduped[key] = tuple(kept)
-    return FleetCloneRegistry(cfg_path, True, tuple(repos_map.values()), deduped, tuple(warnings), None)
+    return FleetCloneRegistry(cfg_path, True, tuple(repos_map.values()), deduped, tuple(warnings), None, MappingProxyType(agents_map))
 
 
 def _ws_error(status: str, error: str, remediation: str, *, source: str | None = None, repo: str | None = None) -> dict[str, Any]:
