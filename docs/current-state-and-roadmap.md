@@ -170,9 +170,10 @@ of frozen legacy modules (`work_orders.py`, `board*.py`, `supervisor*.py`,
 trusted-author marker parser with `identity_assurance: "advisory_tier_0"`, and
 `mower_agent_inbox` / `mower_request_status` under `schema_version: "1.1"`);
 ship **`v4.3.0`** opt-in Advise MCP (`--enable-advisory`), create-only remote
-reservations (`<vendor>/<task-id>`, with proposed `cm-claim/<task-id>` owner
-amendment), preview-first `--apply` coordination helpers, and Tier 1 scoped
-builder credentials; and advance hosted zero-infra audits & managed trial
+reservations (**Locked (Owner-Confirmed 2026-12-31):** vendor-independent
+`cm-claim/<task-id>` claim ref + `<vendor>/<task-id>` implementation branch),
+preview-first `--apply` coordination helpers, and Tier 1 scoped builder
+credentials; and advance hosted zero-infra audits & managed trial
 (Phase C2 M2–M4 on `managed_reviewer/`) into hosted Streamable HTTP `/api/mcp`
 (**`v4.4.0`** / `codemower.com v2.3.0`).
 
@@ -516,9 +517,13 @@ focus on five sequenced milestones:
 4. **Opt-in Advise MCP, Branch Reservations & Tier 1 Credentials (`v4.3.0`):**
    `--enable-advisory` async `mower_preflight` / `mower_council` / job controls
    (locked in [ADR: Code Mower MCP Server](adr-mcp-server.md)),
-   `<vendor>/<task-id>` create-only remote branch reservations (`>24h` staleness
-   warning with zero changed files and no PR + owner-approved `doctor` cleanup;
-   see proposed `cm-claim/<task-id>` amendment),
+   create-only remote reservations (**Locked (Owner-Confirmed 2026-12-31):**
+   vendor-independent `cm-claim/<task-id>` claim ref via GitHub Refs API
+   `POST /repos/{owner}/{repo}/git/refs` failing closed with HTTP `422` across
+   all vendors + `<vendor>/<task-id>` implementation branch preserving
+   `CODE_MOWER_BUILDER:<vendor>`, validated by a cross-vendor simultaneous-claim
+   golden test, with `>24h` staleness warning on zero changed files / no PR and
+   owner-approved `doctor` cleanup),
    preview-first `--apply` coordination CLI helpers, and Tier 1 scoped builder
    credentials (opt-in for `solo`, default-recommended in `doctor` for `team`
    and `regulated`, with existing owner-directed decision rules unchanged; see

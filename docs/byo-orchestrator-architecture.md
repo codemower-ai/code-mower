@@ -92,7 +92,7 @@ redundant legacy local choreography.
 
 | Option | Mechanism | Cross-Clone Visibility | Operational Overhead | Verdict |
 | --- | --- | --- | --- | --- |
-| **(A) Create-only remote branch reservation** | Atomic create-if-absent ref creation via GitHub Refs API (`POST /repos/{owner}/{repo}/git/refs`, failing closed with HTTP `422` if the ref already exists, unlike bare `git push` or zero-OID `--force-with-lease` on an identical SHA) using `<vendor>/<task-id>` | High (Git remote refs visible to every clone/host) | Very low (reuses Git + PRs) | **Locked** (optional `v4.3.0` CLI/dispatch helper; never in `v4.2.0` Observe MCP) |
+| **(A) Create-only remote branch reservation** | Atomic create-if-absent ref creation via GitHub Refs API (`POST /repos/{owner}/{repo}/git/refs`, failing closed with HTTP `422` if the ref already exists, unlike bare `git push` or zero-OID `--force-with-lease` on an identical SHA) using a vendor-independent `cm-claim/<task-id>` claim ref paired with a `<vendor>/<task-id>` implementation branch | High (Git remote refs visible to every clone/host) | Very low (reuses Git + PRs) | **Locked** (optional `v4.3.0` CLI/dispatch helper; never in `v4.2.0` Observe MCP) |
 | **(B) Local `session_lease.py`** | `.code-mower/` lock file anchored to one working copy | None across separate clones or workstations | Minimal | Retain for single-checkout safety only |
 | **(C) `work_orders.py` / GitHub Issues** | Local JSON store or issue-comment locks | High for Issues; local-only for JSON | High (store drift / issue spam) | **Reject** for pre-commit locking; GitHub PRs remain the delivery record |
 
@@ -103,10 +103,10 @@ and resolves six operational edge cases:
    zero-OID `--force-with-lease` is strictly create-only when two callers push
    the same `base_sha`. Create the ref via GitHub's Refs API
    (`POST /repos/{owner}/{repo}/git/refs`), which fails closed with HTTP `422`
-   whenever the ref already exists. *(Note: independent T3 review identified a
-   cross-vendor reservation race under `<vendor>/<task-id>` when two
-   orchestrators dispatch the same task to different vendors; see the proposed
-   `v4.3.0` owner amendment in Section 7.)*
+   whenever the ref already exists. *(**Locked (Owner-Confirmed 2026-12-31):**
+   use a vendor-independent `cm-claim/<task-id>` claim ref via the Refs API
+   paired with a `<vendor>/<task-id>` implementation branch so simultaneous
+   cross-vendor claims fail closed with HTTP `422`; see Section 7.)*
 2. **Different task IDs with overlapping paths:** Branch names cannot prevent
    file collisions; pair reservations with `mower_check_overlap` (`planned`
    mode) and optional lightweight claim metadata (reservation commit message or
@@ -117,9 +117,10 @@ and resolves six operational edge cases:
    and `changed_files: 0`); `mower_work_in_progress` surfaces both fields so
    reviewers and overlap checks never treat a reservation as an active diff.
 4. **Stale reservations / abandoned assignments:** `mower_work_in_progress`
-   flags `<vendor>/<task-id>` reservations exceeding `>24h` with zero changed
-   files (zero commits or zero-diff empty reservation commit) and no PR (using
-   server/push observation or explicit reservation timestamp rather than
+   flags `cm-claim/<task-id>` claim refs (when no paired `<vendor>/<task-id>`
+   branch has active commits or an open PR) and `<vendor>/<task-id>` branches
+   exceeding `>24h` with zero changed files (zero commits or zero-diff empty
+   reservation commit) and no PR (using server/push observation or explicit reservation timestamp rather than
    mutable Git author dates), and `code-mower doctor` / `doctor --fleet` orphan
    checks surface them for owner-approved cleanup—never silent auto-deletion by
    another builder.
@@ -237,11 +238,12 @@ as the `v4.2.0` Observe MCP exit gate:
 
 ## 7. Locked Owner Decisions (2026-12-31)
 
-1. **Reservation branch naming & TTL (`v4.3.0`):** Use `<vendor>/<task-id>`
-   for create-only remote branch reservations with a `>24h` staleness warning
-   when there are zero changed files and no PR (`mower_work_in_progress`) and
-   owner-approved `code-mower doctor --fleet` cleanup (never silent
-   auto-deletion).
+1. **Reservation branch naming & TTL (`v4.3.0`):** Use a vendor-independent
+   create-only `cm-claim/<task-id>` claim ref paired with a `<vendor>/<task-id>`
+   implementation branch (amended and locked 2026-12-31 below) with a `>24h`
+   staleness warning when there are zero changed files and no PR
+   (`mower_work_in_progress`) and owner-approved `code-mower doctor --fleet`
+   cleanup (never silent auto-deletion).
 2. **Legacy module freeze & retirement timing:** Freeze `work_orders.py`,
    `board*.py`, `supervisor*.py`, and `operator_store.py` now, and retire them
    only after `v4.2.0` MCP Observe (`code-mower mcp serve`) passes the
@@ -252,19 +254,19 @@ as the `v4.2.0` Observe MCP exit gate:
    `code-mower doctor` for `team` and `regulated` presets, with existing
    owner-directed decision rules unchanged.
 
-### Recommended `v4.3.0` Owner Amendment (Pre-Implementation — Proposed)
+### `v4.3.0` Owner Amendment (Pre-Implementation — Locked, Owner-Confirmed 2026-12-31)
 
-- **Cross-vendor reservation race finding (independent T3 review):** Under
-  locked Decision 1 (`<vendor>/<task-id>`), two orchestrators simultaneously
-  dispatching the same task to different vendors (for example,
+- **Cross-vendor reservation race finding (independent T3 review):** Under the
+  initial Decision 1 (`<vendor>/<task-id>` alone), two orchestrators
+  simultaneously dispatching the same task to different vendors (for example,
   `codex/<task-id>` and `antigravity/<task-id>`) create distinct Git refs and
   both succeed.
-- **Proposed amendment (requires owner confirmation before `v4.3.0`
-  implementation; preserves Decision 1 transparently until confirmed):**
-  Separate a **vendor-independent create-only claim ref** (for example,
-  `cm-claim/<task-id>` created via GitHub Refs API
-  `POST /repos/{owner}/{repo}/git/refs`, failing closed with HTTP `422` across
-  *all* vendors) from the **vendor-attributed implementation branch**
-  (`<vendor>/<task-id>` carrying `CODE_MOWER_BUILDER:<vendor>` provenance),
-  validated by a golden test where two simultaneous cross-vendor claims yield
-  exactly one winner.
+- **Locked (Owner-Confirmed 2026-12-31):** Confirmed and locked
+  pre-implementation before `v4.3.0`, amending Decision 1. Separate a
+  **vendor-independent create-only claim ref** (`cm-claim/<task-id>` created
+  via GitHub Refs API `POST /repos/{owner}/{repo}/git/refs`, failing closed
+  with HTTP `422` across *all* vendors) from the **vendor-attributed
+  implementation branch** (`<vendor>/<task-id>` carrying
+  `CODE_MOWER_BUILDER:<vendor>` provenance), validated by a cross-vendor
+  simultaneous-claim golden test where two simultaneous cross-vendor claims
+  yield exactly one winner.
