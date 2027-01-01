@@ -136,13 +136,16 @@ def _fetch_issue_comments_bounded(repo: str, number: int, *, expected_count: int
 
 
 def _is_valid_check_run(cr: Any) -> bool:
-    if not (isinstance(cr, Mapping) and isinstance(cr.get("name"), str) and (name := cr["name"].strip().lower()) and isinstance(cr.get("status"), str) and (st := cr["status"].strip().lower()) in _VALID_CHECK_RUN_STATUSES and (cr.get("head_sha") is None or ar._norm_sha40(cr.get("head_sha"), required=True)[1])):
+    if not (isinstance(cr, Mapping) and isinstance(cr.get("name"), str) and (name := cr["name"].strip().lower()) and isinstance(cr.get("status"), str) and (st := cr["status"].strip().lower()) in _VALID_CHECK_RUN_STATUSES):
+        return False
+    is_audit = name.startswith("code-mower/audit/")
+    if not ar._norm_sha40(cr.get("head_sha"), required=is_audit)[1]:
         return False
     if (cr.get("id") is not None and not (type(cr["id"]) is int and cr["id"] >= 1)) or any(cr.get(k) is not None and not ar._parse_iso_dt(cr.get(k))[2] for k in ("started_at", "completed_at")) or (cr.get("creator") is not None and not isinstance(cr.get("creator"), Mapping)):
         return False
     app = cr.get("app")
     app_ok = isinstance(app, Mapping) and ((isinstance(app.get("slug"), str) and bool(app["slug"].strip())) or (type(app.get("id")) is int and app["id"] >= 1))
-    if (name.startswith("code-mower/audit/") and not app_ok) or (app is not None and not app_ok):
+    if (is_audit and not app_ok) or (app is not None and not app_ok):
         return False
     prs = cr.get("pull_requests")
     if prs is not None and (not isinstance(prs, list) or any(not (isinstance(p, Mapping) and type(p.get("number")) is int and p["number"] >= 1) for p in prs)):
@@ -374,20 +377,23 @@ def _trusted_for_repo(repo: str, *, registry: ws.FleetCloneRegistry, workspace_r
     return resolve_trusted_authors(repo, registry=registry, policy_config=pol), status, _policy_required_checks(pol)
 
 
+def _obs_dedup_key(entry: Mapping[str, Any]) -> tuple[Any, ...]:
+    if type(eid := entry.get("id")) is int:
+        return ("id", eid)
+    if "name" in entry:
+        app = entry.get("app")
+        app_key = str(app.get("slug") or app.get("id") or "").strip().lower() if isinstance(app, Mapping) else ""
+        return ("cr", str(entry.get("name") or "").strip().lower(), app_key, str(entry.get("head_sha") or "").strip().lower(), str(entry.get("status") or "").strip().lower(), str(entry.get("conclusion") or "").strip().lower(), str(entry.get("started_at") or ""), str(entry.get("completed_at") or ""))
+    return ("st", str(entry.get("context") or "").strip().lower(), str(entry.get("sha") or "").strip().lower(), str(entry.get("state") or "").strip().lower(), str(entry.get("updated_at") or ""), str(entry.get("created_at") or ""))
+
+
 def _filter_valid_unique(seq: Sequence[Any], validator: Callable[[Any], bool]) -> tuple[list[Mapping[str, Any]], bool]:
-    items: list[Mapping[str, Any]] = []
-    seen_ids: set[int] = set()
-    bad = False
+    items, seen, bad = [], set(), False
     for entry in seq:
-        if not validator(entry):
+        if not validator(entry) or (key := _obs_dedup_key(entry)) in seen:
             bad = True
             continue
-        eid = entry.get("id")
-        if type(eid) is int:
-            if eid in seen_ids:
-                bad = True
-                continue
-            seen_ids.add(eid)
+        seen.add(key)
         items.append(entry)
     return items, bad
 
@@ -558,7 +564,6 @@ def _analyze_head_checks(*, check_runs: Any, statuses: Sequence[Mapping[str, Any
         if ctx == "code-mower/gate":
             if is_trusted_cm and state in _VALID_STATUS_STATES:
                 gate_statuses.append((okey, state != "success" and any(tok in str(st.get("description") or "").lower() for tok in _OWNER_HOLD_TOKENS)))
-                _note_ts(st.get("created_at"))
             continue
         if ctx.startswith("code-mower/audit/"):
             if not is_trusted_cm:
