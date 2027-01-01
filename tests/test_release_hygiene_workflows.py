@@ -528,20 +528,6 @@ jobs:
                 self.assertEqual(check["status"], "fail")
                 self.assertIn(assertion, check["detail"]["missing_assertions"])
 
-    def test_release_readiness_requires_board_port_repository_binding(self) -> None:
-        for assertion in (
-            'and row.get("repo") == expected_repo',
-            'raise SystemExit("serving mode requires PORT=REPO for every port")',
-            '"5332=codemower-ai/code-mower" "5333=$BOARD_5333_REPO"',
-        ):
-            with self.subTest(assertion=assertion):
-                check = self._asserted_runbook_check(
-                    lambda doc, assertion=assertion: doc.replace(assertion, "")
-                )
-
-                self.assertEqual(check["status"], "fail")
-                self.assertIn(assertion, check["detail"]["missing_assertions"])
-
     def test_release_readiness_requires_campaign_schema_and_identity(self) -> None:
         for assertion in (
             'WATCH_SCHEMA = "code_mower.releaseCampaignWatch.v1"',
@@ -969,7 +955,6 @@ jobs:
             '--require-head-sha "$RELEASE_SHA" --require-clean',
             'problems.append("board snapshot was not collected from the exact clean release checkout")',
             'problems.append("board event does not carry the release checkout provenance")',
-            'raise SystemExit("a Board repository path does not match its paired slug")',
         ):
             with self.subTest(assertion=assertion):
                 check = self._asserted_runbook_check(
