@@ -29,6 +29,7 @@ DEFAULT_ESCALATION_THRESHOLDS_MINUTES: Mapping[str, int] = {
 }
 _PENDING_CHECK_STATUSES = frozenset({"queued", "in_progress", "pending", "waiting", "requested"})
 _VALID_CHECK_RUN_STATUSES = _PENDING_CHECK_STATUSES | frozenset({"completed"})
+_VALID_CHECK_RUN_CONCLUSIONS = _FAILING_CHECK_CONCLUSIONS | frozenset({"success", "neutral", "skipped", "stale"})
 _VALID_STATUS_STATES = frozenset({"pending", "failure", "error", "success"})
 MAX_INBOX_THREADS_PER_REPO, MAX_INBOX_THREADS_PER_REPO_LIMIT, MAX_COMMENT_PAGES = 50, 100, 5
 MAX_INBOX_PAGES_PER_PHASE, MAX_INBOX_PAGES_PER_CALL, _GITHUB_ISSUES_PER_PAGE = 20, 5, 100
@@ -139,31 +140,32 @@ def _fetch_issue_comments_bounded(repo: str, number: int, *, expected_count: int
 
 
 def _is_valid_check_run(cr: Any) -> bool:
-    return isinstance(cr, Mapping) and isinstance(cr.get("name"), str) and bool(cr["name"].strip()) and isinstance(cr.get("status"), str) and cr["status"].strip().lower() in _VALID_CHECK_RUN_STATUSES and (cr.get("head_sha") is None or ar._norm_sha40(cr.get("head_sha"), required=True)[1])
+    if not (isinstance(cr, Mapping) and isinstance(cr.get("name"), str) and cr["name"].strip() and isinstance(cr.get("status"), str) and (st := cr["status"].strip().lower()) in _VALID_CHECK_RUN_STATUSES and (cr.get("head_sha") is None or ar._norm_sha40(cr.get("head_sha"), required=True)[1])):
+        return False
+    return True if st != "completed" else (isinstance(cr.get("conclusion"), str) and cr["conclusion"].strip().lower() in _VALID_CHECK_RUN_CONCLUSIONS)
 
 
 def _is_valid_status(st: Any) -> bool:
     return isinstance(st, Mapping) and isinstance(st.get("context"), str) and bool(st["context"].strip()) and isinstance(st.get("state"), str) and st["state"].strip().lower() in _VALID_STATUS_STATES and (st.get("sha") is None or ar._norm_sha40(st.get("sha"), required=True)[1])
 
 
-def _fetch_pr_meta(repo: str, number: int) -> tuple[str | None, int | None, str | None, bool]:
+def _fetch_pr_meta(repo: str, number: int) -> tuple[str | None, int | None, bool]:
     try:
         pr_obj = _gh_get_json(f"repos/{repo}/pulls/{number}")
         if not isinstance(pr_obj, Mapping):
-            return None, None, None, True
+            return None, None, True
         head = pr_obj.get("head")
         sha, ok = ar._norm_sha40(head.get("sha") if isinstance(head, Mapping) else None, required=True)
         base = pr_obj.get("base")
         base_repo = base.get("repo") if isinstance(base, Mapping) else None
         repo_id = base_repo["id"] if isinstance(base_repo, Mapping) and type(base_repo.get("id")) is int and base_repo["id"] >= 1 else None
-        upd_str, _, upd_ok = ar._parse_iso_dt(pr_obj.get("updated_at"))
-        return (sha, repo_id, upd_str if upd_ok else None, False) if ok else (None, repo_id, None, True)
+        return (sha, repo_id, False) if ok else (None, repo_id, True)
     except Exception:  # noqa: BLE001
-        return None, None, None, True
+        return None, None, True
 
 
 def _fetch_pr_head_sha(repo: str, number: int) -> tuple[str | None, bool]:
-    sha, _, _, trunc = _fetch_pr_meta(repo, number)
+    sha, _, trunc = _fetch_pr_meta(repo, number)
     return sha, trunc
 
 
@@ -200,22 +202,26 @@ def _default_thread_fetcher(repo: str, number: int) -> dict[str, Any]:
     if not isinstance(issue, Mapping) or issue.get("number") != number:
         raise RuntimeError("unexpected issue payload from GitHub API")
     target_type = "pr" if isinstance(issue.get("pull_request"), Mapping) else "issue"
-    state_str = str(issue.get("state") or "unknown")
+    raw_state = issue.get("state")
+    state_str = raw_state.strip().lower() if isinstance(raw_state, str) and raw_state.strip().lower() in {"open", "closed"} else "unknown"
+    state_bad = target_type == "pr" and state_str == "unknown"
     exp_cnt = issue["comments"] if type(issue.get("comments")) is int and issue["comments"] >= 0 else None
     body_bad = issue.get("body") is not None and not isinstance(issue.get("body"), str)
     body_str = issue.get("body") if not body_bad and isinstance(issue.get("body"), str) else ""
     comments, truncated = _fetch_issue_comments_bounded(repo, number, expected_count=exp_cnt)
     has_marker = ar.MARKER_BASE_PREFIX in body_str or any(ar.MARKER_BASE_PREFIX in str(c.get("body") or "") for c in comments)
-    head_sha, repo_id, pr_upd, sha_trunc = _fetch_pr_meta(repo, number) if target_type == "pr" else (None, None, None, False)
+    head_sha, repo_id, sha_trunc = _fetch_pr_meta(repo, number) if target_type == "pr" else (None, None, False)
     check_runs, statuses, obs_trunc = (
-        _fetch_pr_observation(repo, head_sha) if (target_type == "pr" and head_sha and has_marker and state_str.lower() == "open") else (None, None, False)
+        _fetch_pr_observation(repo, head_sha) if (target_type == "pr" and head_sha and has_marker and state_str != "closed") else (None, None, False)
     )
-    return {"repo": repo, "repo_id": repo_id, "number": number, "target_type": target_type, "state": state_str, "title": issue.get("title") or "", "labels": issue.get("labels"), "body": issue.get("body") if not body_bad else None, "user": issue.get("user"), "created_at": issue.get("created_at"), "current_head_sha": head_sha, "pr_updated_at": pr_upd, "check_runs": check_runs, "statuses": statuses, "comments": comments, "truncated": truncated or sha_trunc or obs_trunc or body_bad}
+    return {"repo": repo, "repo_id": repo_id, "number": number, "target_type": target_type, "state": state_str, "title": issue.get("title") or "", "labels": issue.get("labels"), "body": issue.get("body") if not body_bad else None, "user": issue.get("user"), "created_at": issue.get("created_at"), "current_head_sha": head_sha, "check_runs": check_runs, "statuses": statuses, "comments": comments, "truncated": truncated or sha_trunc or obs_trunc or state_bad or body_bad}
 
 
 def _hydrate_repo_issue_thread(repo: str, item: Mapping[str, Any]) -> dict[str, Any]:
     num, target_type = item["number"], ("pr" if isinstance(item.get("pull_request"), Mapping) else "issue")
-    state_str = str(item.get("state") or "unknown")
+    raw_state = item.get("state")
+    state_str = raw_state.strip().lower() if isinstance(raw_state, str) and raw_state.strip().lower() in {"open", "closed"} else "unknown"
+    state_bad = target_type == "pr" and state_str == "unknown"
     body_bad = item.get("body") is not None and not isinstance(item.get("body"), str)
     body = item.get("body") if isinstance(item.get("body"), str) else ""
     has_body_marker = ar.MARKER_BASE_PREFIX in body
@@ -225,11 +231,11 @@ def _hydrate_repo_issue_thread(repo: str, item: Mapping[str, Any]) -> dict[str, 
     except Exception as exc:  # noqa: BLE001
         return {"repo": repo, "number": num, "target_type": target_type, "error": ws.sanitize_untrusted_text(str(exc) or exc.__class__.__name__, max_chars=120), "truncated": True}
     has_marker = has_body_marker or any(ar.MARKER_BASE_PREFIX in str(c.get("body") or "") for c in comments)
-    head_sha, repo_id, pr_upd, sha_trunc = (_fetch_pr_meta(repo, num) if (target_type == "pr" and has_marker) else (None, None, None, False))
+    head_sha, repo_id, sha_trunc = (_fetch_pr_meta(repo, num) if (target_type == "pr" and has_marker) else (None, None, False))
     check_runs, statuses, obs_trunc = (
-        _fetch_pr_observation(repo, head_sha) if (target_type == "pr" and head_sha and has_marker and state_str.lower() == "open") else (None, None, False)
+        _fetch_pr_observation(repo, head_sha) if (target_type == "pr" and head_sha and has_marker and state_str != "closed") else (None, None, False)
     )
-    return {"repo": repo, "repo_id": repo_id, "number": num, "target_type": target_type, "state": state_str, "title": item.get("title") or "", "labels": item.get("labels"), "body": body if has_body_marker else None, "user": item.get("user"), "created_at": item.get("created_at"), "current_head_sha": head_sha, "pr_updated_at": pr_upd, "check_runs": check_runs, "statuses": statuses, "comments": comments, "truncated": c_trunc or sha_trunc or obs_trunc or body_bad}
+    return {"repo": repo, "repo_id": repo_id, "number": num, "target_type": target_type, "state": state_str, "title": item.get("title") or "", "labels": item.get("labels"), "body": body if has_body_marker else None, "user": item.get("user"), "created_at": item.get("created_at"), "current_head_sha": head_sha, "check_runs": check_runs, "statuses": statuses, "comments": comments, "truncated": c_trunc or sha_trunc or obs_trunc or state_bad or body_bad}
 
 
 def _default_repo_threads_fetcher(repo: str, *, max_threads: int = MAX_INBOX_THREADS_PER_REPO, start_phase: str = "open", start_page: int = 1, start_offset: int = 0) -> dict[str, Any]:
@@ -358,8 +364,7 @@ def _policy_required_checks(policy_config: Mapping[str, Any] | None) -> frozense
     bp = policy_config.get("branch_protection") if isinstance(policy_config, Mapping) else None
     raw = bp.get("required_checks") if isinstance(bp, Mapping) else None
     if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
-        vals = frozenset(c.strip().lower() for c in raw if isinstance(c, str) and c.strip())
-        return vals or None
+        return frozenset(c.strip().lower() for c in raw if isinstance(c, str) and c.strip())
     return None
 
 
@@ -412,7 +417,6 @@ def _normalize_thread(repo: str, raw: Mapping[str, Any], *, expected_number: int
         base_repo = raw["base"].get("repo") if isinstance(raw.get("base"), Mapping) else None
         raw_rid = base_repo["id"] if isinstance(base_repo, Mapping) and type(base_repo.get("id")) is int and base_repo["id"] >= 1 else None
     pushed_str, _, pushed_ok = ar._parse_iso_dt(raw.get("head_pushed_at") or raw.get("latest_commit_at"))
-    pr_upd_str, _, pr_upd_ok = ar._parse_iso_dt(raw.get("pr_updated_at"))
     check_runs, cr_bad = _extract_check_runs_list(raw.get("check_runs"))
     statuses, st_bad = _extract_statuses_list(raw.get("statuses"))
     raw_req = raw.get("required_checks")
@@ -429,7 +433,7 @@ def _normalize_thread(repo: str, raw: Mapping[str, Any], *, expected_number: int
     if isinstance(raw_body, str) and ar.MARKER_BASE_PREFIX in raw_body and not any(c.get("id") == 0 for c in comments):
         user = raw.get("user") if isinstance(raw.get("user"), Mapping) else ({"login": raw["author"]} if isinstance(raw.get("author"), str) else {})
         comments = [{"id": 0, "user": user, "body": raw_body, "created_at": raw.get("created_at")}, *comments]
-    return {"repo": repo, "repo_id": raw_rid, "number": num, "target_type": target_type, "thread_state": ws.sanitize_untrusted_text(raw.get("state") or "unknown", max_chars=24).lower() or "unknown", "labels": _extract_labels(raw.get("labels")), "title": ws.frame_untrusted_data(raw.get("title") or "", source="github_thread_title", max_chars=160), "url": f"https://github.com/{repo}/{'pull' if target_type == 'pr' else 'issues'}/{num}", "current_head_sha": head_sha, "head_pushed_at": pushed_str if pushed_ok else None, "pr_updated_at": pr_upd_str if pr_upd_ok else None, "check_runs": check_runs, "statuses": statuses, "required_checks": req_checks, "comments": comments, "truncated": truncated}
+    return {"repo": repo, "repo_id": raw_rid, "number": num, "target_type": target_type, "thread_state": ws.sanitize_untrusted_text(raw.get("state") or "unknown", max_chars=24).lower() or "unknown", "labels": _extract_labels(raw.get("labels")), "title": ws.frame_untrusted_data(raw.get("title") or "", source="github_thread_title", max_chars=160), "url": f"https://github.com/{repo}/{'pull' if target_type == 'pr' else 'issues'}/{num}", "current_head_sha": head_sha, "head_pushed_at": pushed_str if pushed_ok else None, "check_runs": check_runs, "statuses": statuses, "required_checks": req_checks, "comments": comments, "truncated": truncated}
 
 
 def _resolve_now_utc(now: datetime | None) -> datetime:
@@ -456,22 +460,16 @@ def _record_timestamp_utc(rec: ar.AgentRequestRecord) -> datetime | None:
     return None
 
 
-def _latest_activity_timestamp(req: ar.ReconstructedAgentRequest, thread: Mapping[str, Any], *, now_utc: datetime, check_runs: Any = None) -> datetime | None:
+def _latest_activity_timestamp(req: ar.ReconstructedAgentRequest, thread: Mapping[str, Any], *, now_utc: datetime, accepted_check_ts: datetime | None = None) -> datetime | None:
     source_recs = [r for r in req.records if r.kind == "request"] if req.state == "requested" else list(req.records)
     candidates = [dt for rec in (source_recs or req.records) if (dt := _record_timestamp_utc(rec)) is not None]
     if candidates and thread.get("target_type") == "pr" and req.state in {"requested", "acknowledged", "in_progress"}:
         limit = now_utc + timedelta(minutes=5)
-        raw_ts_list: list[Any] = [thread.get("head_pushed_at")]
-        cur_sha = thread.get("current_head_sha")
-        if cur_sha and req.target.head_sha and cur_sha != req.target.head_sha:
-            raw_ts_list.append(thread.get("pr_updated_at"))
-        if cur_sha:
-            eff_crs, _ = _extract_check_runs_list(check_runs if check_runs is not None else thread.get("check_runs"))
-            raw_ts_list.extend(cr.get("started_at") for cr in (eff_crs or ()) if cr.get("head_sha") is None or ar._norm_sha40(cr.get("head_sha"), required=True) == (cur_sha, True))
-        for raw_ts in raw_ts_list:
-            _, dt, ok = ar._parse_iso_dt(raw_ts)
-            if ok and dt is not None and (ts_utc := dt.astimezone(timezone.utc)) <= limit:
-                candidates.append(ts_utc)
+        _, pushed_dt, ok = ar._parse_iso_dt(thread.get("head_pushed_at"))
+        if ok and pushed_dt is not None and (ts_utc := pushed_dt.astimezone(timezone.utc)) <= limit:
+            candidates.append(ts_utc)
+        if accepted_check_ts is not None and accepted_check_ts <= limit:
+            candidates.append(accepted_check_ts)
     return max(candidates) if candidates else None
 
 
@@ -496,12 +494,14 @@ def _pick_latest(entries: Sequence[tuple[Any, ...]]) -> tuple[Any, ...]:
     return latest
 
 
-def _analyze_head_checks(*, check_runs: Any, statuses: Sequence[Mapping[str, Any]] | None, current_head_sha: str | None, pr_number: int | None, required_checks: frozenset[str] | None = None) -> tuple[bool, bool, bool, bool]:
-    """Return `(has_pending_scoped, has_pending_unscoped, has_repeated_same_sha_failure, has_gate_owner_hold)`."""
+def _analyze_head_checks(*, check_runs: Any, statuses: Sequence[Mapping[str, Any]] | None, current_head_sha: str | None, pr_number: int | None, required_checks: frozenset[str] | None = None, now_utc: datetime | None = None) -> tuple[bool, bool, bool, bool, datetime | None]:
+    """Return `(has_pending_scoped, has_pending_unscoped, has_repeated_same_sha_failure, has_gate_owner_hold, latest_check_started)`."""
     if not current_head_sha:
-        return False, False, False, False
+        return False, False, False, False, None
     grouped: dict[str, list[tuple[tuple[str, int, int], str, bool]]] = {}
     cr_list, _ = _extract_check_runs_list(check_runs)
+    latest_cr_ts: datetime | None = None
+    ts_limit = (now_utc + timedelta(minutes=5)) if now_utc is not None else None
     for idx, cr in enumerate(cr_list or ()):
         name = str(cr.get("name") or "").strip().lower()
         if name.startswith("code-mower/audit/"):
@@ -521,6 +521,9 @@ def _analyze_head_checks(*, check_runs: Any, statuses: Sequence[Mapping[str, Any
         if outcome:
             okey = (_iso_sort_key(cr.get("started_at") or cr.get("completed_at")), cr["id"] if type(cr.get("id")) is int and cr["id"] > 0 else 0, idx)
             grouped.setdefault(f"cr:{name or idx}", []).append((okey, outcome, is_scoped))
+            _, sdt, sok = ar._parse_iso_dt(cr.get("started_at"))
+            if sok and sdt is not None and (sutc := sdt.astimezone(timezone.utc)) and (ts_limit is None or sutc <= ts_limit):
+                latest_cr_ts = sutc if (latest_cr_ts is None or sutc > latest_cr_ts) else latest_cr_ts
     gate_statuses: list[tuple[tuple[str, int, int], bool]] = []
     for idx, st in enumerate(statuses or ()):
         if st.get("sha") is not None and ar._norm_sha40(st.get("sha"), required=True) != (current_head_sha, True):
@@ -552,7 +555,7 @@ def _analyze_head_checks(*, check_runs: Any, statuses: Sequence[Mapping[str, Any
             has_pending_scoped, has_pending_unscoped = has_pending_scoped or is_scoped, has_pending_unscoped or (not is_scoped)
         elif is_scoped and latest_outcome == "failed" and sum(1 for _, out, _ in runs if out == "failed") >= 2:
             has_repeated_failure = True
-    return has_pending_scoped, has_pending_unscoped, has_repeated_failure, has_gate_owner_hold
+    return has_pending_scoped, has_pending_unscoped, has_repeated_failure, has_gate_owner_hold, latest_cr_ts
 
 
 def _classify_request_escalation(req: ar.ReconstructedAgentRequest, *, thread: Mapping[str, Any], now_utc: datetime, check_runs: Any = None, advisory_thresholds: Mapping[str, int] | None = None, required_checks: frozenset[str] | None = None) -> dict[str, Any]:
@@ -562,7 +565,13 @@ def _classify_request_escalation(req: ar.ReconstructedAgentRequest, *, thread: M
     raw_thresh = advisory_thresholds.get(req.verb) if isinstance(advisory_thresholds, Mapping) else None
     threshold_minutes = raw_thresh if (type(raw_thresh) is int and raw_thresh > 0) else default_thresh
     eff_checks = check_runs if check_runs is not None else thread.get("check_runs")
-    ref_ts = _latest_activity_timestamp(req, thread, now_utc=now_norm, check_runs=eff_checks)
+    is_pr, current_head = thread.get("target_type") == "pr", thread.get("current_head_sha")
+    pr_num = thread.get("number") if type(thread.get("number")) is int else None
+    eff_req_checks = thread.get("required_checks") if isinstance(thread.get("required_checks"), frozenset) else required_checks
+    has_pend_scoped, has_pend_unscoped, has_repeated_fail, has_gate_hold, accepted_cr_ts = (
+        _analyze_head_checks(check_runs=eff_checks, statuses=thread.get("statuses"), current_head_sha=current_head, pr_number=pr_num, required_checks=eff_req_checks, now_utc=now_norm) if is_pr else (False, False, False, False, None)
+    )
+    ref_ts = _latest_activity_timestamp(req, thread, now_utc=now_norm, accepted_check_ts=accepted_cr_ts)
     raw_age_seconds = max(0.0, (now_norm - ref_ts).total_seconds()) if ref_ts is not None else None
     age_minutes = round(raw_age_seconds / 60.0, 2) if raw_age_seconds is not None else None
 
@@ -582,13 +591,6 @@ def _classify_request_escalation(req: ar.ReconstructedAgentRequest, *, thread: M
     labels = set(thread.get("labels") or ())
     if bool(labels & _OWNER_HOLD_LABELS) or any("owner-hold" in lb for lb in labels):
         return _result("blocked_needs_owner", "owner_hold", escalate=True)
-
-    is_pr, current_head = thread.get("target_type") == "pr", thread.get("current_head_sha")
-    pr_num = thread.get("number") if type(thread.get("number")) is int else None
-    eff_req_checks = thread.get("required_checks") if isinstance(thread.get("required_checks"), frozenset) else required_checks
-    has_pend_scoped, has_pend_unscoped, has_repeated_fail, has_gate_hold = (
-        _analyze_head_checks(check_runs=eff_checks, statuses=thread.get("statuses"), current_head_sha=current_head, pr_number=pr_num, required_checks=eff_req_checks) if is_pr else (False, False, False, False)
-    )
     if is_pr and has_gate_hold:
         return _result("blocked_needs_owner", "owner_hold", escalate=True)
     if is_pr and (has_pend_scoped or has_pend_unscoped):
