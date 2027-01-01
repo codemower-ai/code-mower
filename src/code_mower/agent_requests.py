@@ -248,6 +248,14 @@ def parse_agent_request_markers(body: str, *, author: str | None = None, trusted
     return MarkerParseResult(tuple(records), tuple(invalids), 0, prose)
 
 
+def _comment_id_key(raw: Any) -> tuple[int, int, str]:
+    if type(raw) is int and raw >= 0:
+        return (0, raw, "")
+    if isinstance(raw, str) and (s := raw.strip()):
+        return (0, int(s), "") if s.isascii() and s.isdigit() else (1, 0, s)
+    return (2, 0, "")
+
+
 def reconstruct_agent_requests(comments: Sequence[Mapping[str, Any]], *, repo: str, target_type: str, target_number: int, trusted_authors: Iterable[str], current_head_sha: str | None = None, agents: Mapping[str, FleetAgentEntry] | None = None) -> ReconstructedThreadRequests:
     """Deterministically reconstruct agent request lifecycles and fail-closed anomalies for one Issue/PR."""
     norm_repo = fleet_exec.validate_repo(repo.strip()) if isinstance(repo, str) else ""
@@ -262,7 +270,7 @@ def reconstruct_agent_requests(comments: Sequence[Mapping[str, Any]], *, repo: s
         else:
             valid_comments.append((idx, item, _parse_iso_dt(item.get("created_at"))[1] if item.get("created_at") is not None else None))
     if valid_comments and all(dt is not None for _, _, dt in valid_comments):
-        valid_comments.sort(key=lambda t: (t[2], t[0]))  # type: ignore[arg-type,return-value]
+        valid_comments.sort(key=lambda t: (t[2], _comment_id_key(t[1].get("id")), t[0]))  # type: ignore[arg-type,return-value]
     sig = lambda r: (r.verb, r.from_agent, r.to_vendor_family, r.resolved_head_sha, r.decision_ref, r.handoff_ref, r.summary)  # noqa: E731
     for _, item, _ in valid_comments:
         user = item.get("user")

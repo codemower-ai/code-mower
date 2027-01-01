@@ -138,6 +138,9 @@ class AgentRequestsTests(unittest.TestCase):
         self.assertTrue("unknown_head_sha" in no_head.anomalies and not no_head.cleanly_resolved and no_head.state != "resolved")
         rev2 = ar.reconstruct_agent_requests([_comment(_marker(_payload(kind="request", revision=1, summary="a")), cid=1), _comment(_marker(_payload(kind="request", revision=1, summary="b")), cid=2), _comment(_marker(_payload(kind="request", revision=2)), cid=3), _comment(_marker(_payload(kind="response", revision=2)), cid=4), _comment(_marker(_payload(kind="resolve", revision=2)), cid=5)], repo="owner/app", target_type="issue", target_number=108, trusted_authors=("owner-login",)).by_id("req_01")
         self.assertEqual((rev2.revision, rev2.state, rev2.cleanly_resolved, rev2.anomalies), (2, "resolved", True, ()))  # type: ignore[union-attr]
+        # Equal-timestamp out-of-order comments sort deterministically by comment ID (including numeric string IDs).
+        eq_ts = ar.reconstruct_agent_requests([_comment(_marker(_payload(kind="resolve")), cid="10"), _comment(_marker(_payload(kind="response")), cid=2), _comment(_marker(_payload(kind="request")), cid=1)], repo="owner/app", target_type="issue", target_number=108, trusted_authors=("owner-login",)).by_id("req_01")
+        self.assertEqual((eq_ts.state, eq_ts.cleanly_resolved, [r.kind for r in eq_ts.records]), ("resolved", True, ["request", "response", "resolve"]))  # type: ignore[union-attr]
 
 
 if __name__ == "__main__":
