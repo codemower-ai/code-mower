@@ -354,12 +354,13 @@ class McpObserveAgentRequestsTests(unittest.TestCase):
         }
         st_spoof = mar.mower_request_status(repo="owner/app", number=42, thread_fetcher=lambda _r, _n: pr_spoof, now=base + timedelta(minutes=180))
         self.assertEqual((st_spoof["request"]["escalation"]["classification"], st_spoof["request"]["escalation"]["reason"]), ("potentially_stalled", "unacknowledged"))
-        # Malformed check_runs (bad status OR completed with missing conclusion) fail closed; overlapping newer rerun beats older failure.
-        for bad_cr in ({"id": 1, "name": "ci / test", "status": "bogus"}, {"id": 2, "name": "ci / test", "status": "completed", "conclusion": None}):
-            st_bad_cr = mar.mower_request_status(repo="owner/app", number=42, thread_fetcher=lambda _r, _n, b=bad_cr: {**pr_waiting, "check_runs": [b]}, now=base + timedelta(minutes=10))
-            self.assertEqual((st_bad_cr["coverage"]["complete"], st_bad_cr["coverage"]["reason"]), (False, "truncated"))
+        # Malformed check_runs / labels fail closed; overlapping newer rerun beats older failure; independent apps with same check name stay separate.
+        for bad_t in ({**pr_waiting, "check_runs": [{"id": 1, "name": "ci / test", "status": "bogus"}]}, {**pr_waiting, "check_runs": [{"id": 2, "name": "ci / test", "status": "completed", "conclusion": None}]}, {**pr_waiting, "labels": [{"bad": 1}]}):
+            st_bad = mar.mower_request_status(repo="owner/app", number=42, thread_fetcher=lambda _r, _n, t=bad_t: t, now=base + timedelta(minutes=10))
+            self.assertEqual((st_bad["coverage"]["complete"], st_bad["coverage"]["reason"]), (False, "truncated"))
         st_overlap = mar.mower_request_status(repo="owner/app", number=42, thread_fetcher=lambda _r, _n: {**pr_waiting, "check_runs": [audit_cr(42, "completed", id=10, conclusion="failure", started_at=iso(5), completed_at=iso(20)), audit_cr(42, "in_progress", id=11, started_at=iso(15), completed_at=None)]}, now=base + timedelta(minutes=180))
-        self.assertEqual((st_overlap["request"]["escalation"]["classification"], st_overlap["request"]["escalation"]["reason"]), ("transient_waiting", "active_ci_or_audit"))
+        st_same_name = mar.mower_request_status(repo="owner/app", number=42, thread_fetcher=lambda _r, _n: {**pr_waiting, "check_runs": [{"id": 1, "name": "test", "status": "in_progress", "started_at": iso(5), "head_sha": SHA_A, "app": {"slug": "app-a"}}, {"id": 2, "name": "test", "status": "completed", "conclusion": "success", "started_at": iso(10), "head_sha": SHA_A, "app": {"slug": "app-b"}}]}, now=base + timedelta(minutes=180))
+        self.assertEqual((st_overlap["request"]["escalation"]["classification"], st_overlap["request"]["escalation"]["reason"], st_same_name["request"]["escalation"]["classification"]), ("transient_waiting", "active_ci_or_audit", "transient_waiting"))
         # Policy required_checks (including explicitly empty []) scopes CI; unconfigured falls back to active_ci_unscoped; rejected checks never reset stall timer.
         pr_ci = {**pr_waiting, "check_runs": [{"id": 4, "name": "optional-lint", "status": "in_progress", "started_at": iso(175), "head_sha": SHA_A}]}
         st_opt = mar.mower_request_status(repo="owner/app", number=42, thread_fetcher=lambda _r, _n: pr_ci, policy_fetcher=lambda _r: {"branch_protection": {"required_checks": ["ci / test"]}}, now=base + timedelta(minutes=180))
@@ -380,7 +381,7 @@ class McpObserveAgentRequestsTests(unittest.TestCase):
         self.assertEqual((st_prog["request"]["escalation"]["classification"], st_prog["request"]["escalation"]["reason"], st_prog["request"]["escalation"]["escalate_to_owner"], st_prog["request"]["escalation"]["threshold_minutes"]), ("transient_in_progress", "active_progress", False, 120))
         st_prog_stale = mar.mower_request_status(repo="owner/app", number=43, thread_fetcher=lambda _r, _n: pr_prog, now=base + timedelta(minutes=131))
         self.assertEqual((st_prog_stale["request"]["escalation"]["classification"], st_prog_stale["request"]["escalation"]["reason"], st_prog_stale["request"]["escalation"]["escalate_to_owner"]), ("potentially_stalled", "inactive_progress", False))
-        st_pushed = mar.mower_request_status(repo="owner/app", number=43, thread_fetcher=lambda _r, _n: {**pr_prog, "check_runs": [audit_cr(43, "completed", conclusion="failure", started_at=iso(125), completed_at=iso(126))]}, now=base + timedelta(minutes=131))
+        st_pushed = mar.mower_request_status(repo="owner/app", number=43, thread_fetcher=lambda _r, _n: {**pr_prog, "statuses": [{"id": 9, "context": "code-mower/audit/codex", "state": "failure", "updated_at": iso(125), "creator": {"login": "code-mower-gate[bot]"}}]}, now=base + timedelta(minutes=131))
         self.assertEqual(st_pushed["request"]["escalation"]["classification"], "transient_in_progress")
 
         # 3. Unacknowledged past per-verb threshold (60m advisory vs 120m implement) -> potentially_stalled (unacknowledged) vs waiting_ack; NEVER escalates to owner.
@@ -465,6 +466,8 @@ class McpObserveAgentRequestsTests(unittest.TestCase):
         with patch.object(mar, "_gh_get_json", side_effect=lambda ep: err_routes[ep] if ep in err_routes else (_ for _ in ()).throw(RuntimeError("cr 500"))):
             degraded_cr = mar.mower_request_status(repo="owner/app", number=81, now=base + timedelta(minutes=20))
         self.assertEqual((degraded_cr["offline"], degraded_cr["coverage"]["complete"], degraded_cr["coverage"]["reason"], degraded_cr["request"]["escalation"]["classification"]), (False, False, "truncated", "waiting_ack"))
+        with patch.object(mar, "_gh_get_json", return_value={"total_count": 2, "check_runs": [{"id": 1, "name": "ci", "status": "completed", "conclusion": "success"}]}):
+            self.assertEqual(mar._fetch_pr_check_runs("owner/app", SHA_A)[1], True)
         no_state_routes = {**live_routes, "repos/owner/app/issues/80": {"number": 80, "title": "No state PR", "comments": 1, "pull_request": {}, "labels": []}}
         with patch.object(mar, "_gh_get_json", side_effect=lambda ep: no_state_routes[ep]):
             ns_st = mar.mower_request_status(repo="owner/app", number=80, now=base + timedelta(hours=4))
