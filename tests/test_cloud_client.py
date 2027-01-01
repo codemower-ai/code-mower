@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import shutil
 import subprocess
@@ -623,69 +622,6 @@ def test_board_snapshot_event_keeps_local_cards_when_github_unavailable() -> Non
     assert '"pid"' not in serialized
 
 
-def test_board_snapshot_upload_dry_run_exports_one_metadata_event(monkeypatch, tmp_path) -> None:
-    fixture = _board_snapshot_fixture()
-    timelines = fixture["timelines"]
-    fixture_without_timelines = dict(fixture)
-    fixture_without_timelines.pop("timelines")
-    monkeypatch.setattr(cloud_operations.board, "status_payload", lambda _config: fixture_without_timelines)
-    monkeypatch.setattr(cloud_operations.board, "timelines_payload", lambda _config: timelines)
-
-    result = cloud_operations.board_snapshot_upload(
-        repo_path=tmp_path,
-        output_dir=tmp_path / "board-snapshot",
-        repo_slug="owner/repo",
-        team_id="team",
-        install_id="install",
-        source="unit-test",
-        endpoint="http://localhost:3000/api/ingest",
-        token_env="CODE_MOWER_TEST_BOARD_TOKEN",
-        yes=False,
-        timeout=0.1,
-    )
-
-    payload = build_upload_payload(bundle_dir=tmp_path / "board-snapshot")
-    assert result["status"] == "dry_run"
-    assert result["event_count"] == 1
-    assert result["export"]["event_types"] == {"board_snapshot": 1}
-    assert result["upload"]["event_types"] == {"board_snapshot": 1}
-    assert result["upload"]["report_count"] == 0
-    assert payload["events"][0]["event_type"] == "board_snapshot"
-
-
-def test_board_snapshot_upload_posts_with_explicit_yes(monkeypatch, tmp_path) -> None:
-    monkeypatch.setattr(cloud_operations.board, "status_payload", lambda _config: _board_snapshot_fixture())
-    monkeypatch.setattr(cloud_operations.board, "timelines_payload", lambda _config: {})
-    monkeypatch.setenv("CODE_MOWER_TEST_BOARD_TOKEN", "cmw_live_board_secret")
-    captured: dict[str, object] = {}
-
-    def fake_post_upload_payload(**kwargs):
-        captured["token"] = kwargs["token"]
-        captured["payload"] = kwargs["payload"]
-        return {"mode": "cloud-upload", "status": 200, "response": {"ok": True}}
-
-    monkeypatch.setattr(cloud_operations, "post_upload_payload", fake_post_upload_payload)
-
-    result = cloud_operations.board_snapshot_upload(
-        repo_path=tmp_path,
-        output_dir=tmp_path / "board-snapshot",
-        repo_slug="owner/repo",
-        team_id="team",
-        install_id="install",
-        source="unit-test",
-        endpoint="https://codemower.com/api/ingest",
-        token_env="CODE_MOWER_TEST_BOARD_TOKEN",
-        yes=True,
-        timeout=0.1,
-    )
-
-    serialized = json.dumps(result)
-    assert result["status"] == "uploaded"
-    assert captured["token"] == "cmw_live_board_secret"
-    assert captured["payload"]["events"][0]["event_type"] == "board_snapshot"
-    assert "cmw_live_board_secret" not in serialized
-
-
 def _init_git_checkout(path: Path, *, executable: bool = False) -> str:
     path.mkdir(parents=True, exist_ok=True)
     subprocess.run(["git", "init", "--quiet"], cwd=path, check=True)
@@ -709,60 +645,47 @@ def _init_git_checkout(path: Path, *, executable: bool = False) -> str:
     ).stdout.strip()
 
 
-def _board_snapshot_dry_run(monkeypatch, repo_path: Path, output_dir: Path, **kwargs):
-    monkeypatch.setattr(
-        cloud_operations.board,
-        "status_payload",
-        kwargs.pop("status_payload", lambda _config: _board_snapshot_fixture()),
-    )
-    monkeypatch.setattr(cloud_operations.board, "timelines_payload", lambda _config: {})
-    return cloud_operations.board_snapshot_upload(
-        repo_path=repo_path,
-        output_dir=output_dir,
-        repo_slug="owner/repo",
-        team_id="team",
-        install_id="install",
-        source="unit-test",
-        endpoint="http://localhost:3000/api/ingest",
-        token_env="CODE_MOWER_TEST_BOARD_TOKEN",
-        yes=kwargs.pop("yes", False),
-        timeout=0.1,
-        **kwargs,
-    )
-
-
-def test_board_snapshot_reports_producer_owned_manifest_identity(monkeypatch, tmp_path) -> None:
-    output_dir = tmp_path / "board-snapshot"
-    result = _board_snapshot_dry_run(monkeypatch, tmp_path, output_dir)
-
-    manifest_bytes = (output_dir / BUNDLE_MANIFEST_FILENAME).read_bytes()
-    manifest = json.loads(manifest_bytes.decode("utf-8"))
-    identity = result["manifest"]
-    assert identity["schema"] == UPLOAD_IDENTITY_SCHEMA
-    assert identity["manifest_sha256"] == hashlib.sha256(manifest_bytes).hexdigest()
-    assert identity["event_count"] == 1
-    assert identity["event_type_counts"] == {"board_snapshot": 1}
-    assert identity["event_ids"] == [manifest["events"][0]["event_id"]]
-    assert result["upload"]["event_types"] == {"board_snapshot": 1}
-
-
-def test_manifest_identity_detects_a_same_shape_substitution(monkeypatch, tmp_path) -> None:
+def test_manifest_identity_detects_a_same_shape_substitution(tmp_path) -> None:
     first_dir = tmp_path / "first"
     second_dir = tmp_path / "second"
-    first = _board_snapshot_dry_run(monkeypatch, tmp_path, first_dir)
-    second = _board_snapshot_dry_run(monkeypatch, tmp_path, second_dir)
+    first = build_cloud_bundle(
+        reports=[],
+        events=[
+            {
+                "event_type": "dogfood_upload",
+                "repo_slug": "owner/repo",
+                "dimensions": {"lane": "unit-test"},
+            }
+        ],
+        output_dir=first_dir,
+        repo_slug="owner/repo",
+    )
+    second = build_cloud_bundle(
+        reports=[],
+        events=[
+            {
+                "event_type": "dogfood_upload",
+                "repo_slug": "owner/repo",
+                "dimensions": {"lane": "unit-test"},
+            }
+        ],
+        output_dir=second_dir,
+        repo_slug="owner/repo",
+    )
 
-    assert first["manifest"]["event_type_counts"] == second["manifest"]["event_type_counts"]
-    assert first["manifest"]["event_count"] == second["manifest"]["event_count"]
+    first_id = first["manifest_identity"]
+    second_id = second["manifest_identity"]
+    assert first_id["event_type_counts"] == second_id["event_type_counts"]
+    assert first_id["event_count"] == second_id["event_count"]
     # A different bundle of the very same shape is still a different manifest:
     # a validator comparing producer-owned identity rejects the substitution.
-    assert first["manifest"]["event_ids"] != second["manifest"]["event_ids"]
-    assert first["manifest"]["manifest_sha256"] != second["manifest"]["manifest_sha256"]
+    assert first_id["event_ids"] != second_id["event_ids"]
+    assert first_id["manifest_sha256"] != second_id["manifest_sha256"]
 
     swapped = read_bundle_manifest(second_dir)
     identity = bundle_manifest_identity(*swapped)
-    assert identity == second["manifest"]
-    assert identity != first["manifest"]
+    assert identity == second_id
+    assert identity != first_id
 
 
 def test_manifest_identity_rejects_malformed_and_repeated_event_rows() -> None:
@@ -780,32 +703,6 @@ def test_manifest_identity_rejects_malformed_and_repeated_event_rows() -> None:
             {**base, "events": [{"event_id": "", "event_type": "board_snapshot"}]},
             b"{}",
         )
-
-
-def test_board_snapshot_rejects_a_checkout_that_moves_during_collection(monkeypatch, tmp_path) -> None:
-    repo_path = tmp_path / "checkout"
-    _init_git_checkout(repo_path)
-    mutations: list[int] = []
-
-    def moving_status(_config):
-        (repo_path / "tracked.txt").write_text("changed\n", encoding="utf-8")
-        mutations.append(
-            subprocess.run(
-                ["git", "add", "tracked.txt"],
-                cwd=repo_path,
-                capture_output=True,
-            ).returncode
-        )
-        return _board_snapshot_fixture()
-
-    with assert_raises(CloudBundleError):
-        _board_snapshot_dry_run(
-            monkeypatch,
-            repo_path,
-            tmp_path / "moved",
-            status_payload=moving_status,
-        )
-    assert mutations == [0]
 
 
 def _materialization_roots() -> list[Path]:
@@ -880,48 +777,6 @@ def test_materialization_cleanup_succeeds_on_the_normal_path(tmp_path) -> None:
 
     assert not source.exists()
     assert not [root for root in _materialization_roots() if root not in before]
-
-
-def test_board_snapshot_rejects_retired_strict_checkout_kwargs(monkeypatch, tmp_path) -> None:
-    for kwargs in ({"require_head_sha": "a" * 40}, {"require_clean": True}):
-        with assert_raises(TypeError):
-            _board_snapshot_dry_run(monkeypatch, tmp_path, tmp_path / "retired", **kwargs)
-
-
-def test_non_strict_board_snapshot_reads_the_original_checkout(monkeypatch, tmp_path) -> None:
-    repo_path = tmp_path / "checkout"
-    _init_git_checkout(repo_path)
-    sources: list[Path] = []
-
-    def recording_status(config):
-        sources.append(Path(config.repo_path))
-        return _board_snapshot_fixture()
-
-    _board_snapshot_dry_run(
-        monkeypatch,
-        repo_path,
-        tmp_path / "plain",
-        status_payload=recording_status,
-    )
-    assert sources == [repo_path.resolve()]
-
-
-def test_board_snapshot_rejects_a_manifest_replaced_after_export(monkeypatch, tmp_path) -> None:
-    substitute_dir = tmp_path / "substitute"
-    substitute = _board_snapshot_dry_run(monkeypatch, tmp_path, substitute_dir)
-    replacement = (substitute_dir / BUNDLE_MANIFEST_FILENAME).read_bytes()
-
-    output_dir = tmp_path / "board-snapshot"
-    real_doctor = cloud_operations.run_cloud_doctor
-
-    def replacing_doctor(**kwargs):
-        (output_dir / BUNDLE_MANIFEST_FILENAME).write_bytes(replacement)
-        return real_doctor(**kwargs)
-
-    monkeypatch.setattr(cloud_operations, "run_cloud_doctor", replacing_doctor)
-    with assert_raises(CloudBundleError):
-        _board_snapshot_dry_run(monkeypatch, tmp_path, output_dir)
-    assert substitute["manifest"]["manifest_sha256"] == hashlib.sha256(replacement).hexdigest()
 
 
 def test_cloud_export_owns_the_identity_of_the_manifest_bytes_it_writes(tmp_path) -> None:
@@ -1026,30 +881,6 @@ def test_resolve_cloud_identity_rejects_a_profile_that_disagrees_with_explicit_v
     ) == ("explicit-team", "explicit-install")
 
 
-def test_board_snapshot_refuses_to_preview_a_conflicting_profile_identity(
-    monkeypatch, tmp_path
-) -> None:
-    conflicting = CloudTokenResolution(
-        status="ok",
-        token_env="CODE_MOWER_TEST_BOARD_TOKEN",
-        source="install_id",
-        token="cmw_live_board_secret",
-        endpoint="http://localhost:3000/api/ingest",
-        team_id="stored-team",
-        install_id="stored-install",
-    )
-    monkeypatch.setattr(
-        cloud_operations,
-        "_resolve_upload_profile",
-        lambda **_kwargs: (conflicting, "http://localhost:3000/api/ingest"),
-    )
-    output_dir = tmp_path / "conflicting"
-
-    with assert_raises(CloudBundleError):
-        _board_snapshot_dry_run(monkeypatch, tmp_path, output_dir)
-    assert not output_dir.exists()
-
-
 def _board_resolution(team_id: str = "", install_id: str = "") -> CloudTokenResolution:
     return CloudTokenResolution(
         status="ok",
@@ -1062,65 +893,8 @@ def _board_resolution(team_id: str = "", install_id: str = "") -> CloudTokenReso
     )
 
 
-def _board_profile_sequence(monkeypatch, *resolutions: CloudTokenResolution) -> None:
-    """Resolve the stored install profile differently on each producer call."""
-
-    remaining = list(resolutions)
-
-    def _resolve(**_kwargs):
-        resolution = remaining.pop(0) if len(remaining) > 1 else remaining[0]
-        return resolution, "http://localhost:3000/api/ingest"
-
-    monkeypatch.setattr(cloud_operations, "_resolve_upload_profile", _resolve)
-
-
 def _refusing_post(*_args, **_kwargs):
     raise AssertionError("must refuse before any network upload")
-
-
-def test_board_snapshot_accepts_a_stable_matching_profile(monkeypatch, tmp_path) -> None:
-    matching = _board_resolution(team_id="team", install_id="install")
-    _board_profile_sequence(monkeypatch, matching, matching)
-    posted: list[dict[str, object]] = []
-    monkeypatch.setattr(
-        cloud_operations,
-        "post_upload_payload",
-        lambda *, payload, endpoint, token, timeout: (
-            posted.append(payload) or {"status": 200, "endpoint": endpoint}
-        ),
-    )
-
-    preview = _board_snapshot_dry_run(monkeypatch, tmp_path, tmp_path / "preview")
-    assert preview["status"] == "dry_run"
-    assert posted == []
-
-    applied = _board_snapshot_dry_run(monkeypatch, tmp_path, tmp_path / "applied", yes=True)
-    assert applied["status"] == "uploaded"
-    assert len(posted) == 1
-    assert posted[0]["team_id"] == "team"
-    assert posted[0]["install_id"] == "install"
-
-
-def test_board_snapshot_rejects_a_profile_replaced_after_preflight(monkeypatch, tmp_path) -> None:
-    matching = _board_resolution(team_id="team", install_id="install")
-    replacements = (
-        _board_resolution(team_id="other-team", install_id="other-install"),
-        _board_resolution(install_id="install"),
-        _board_resolution(),
-    )
-    monkeypatch.setattr(cloud_operations, "post_upload_payload", _refusing_post)
-
-    for index, replacement in enumerate(replacements):
-        for applied in (False, True):
-            _board_profile_sequence(monkeypatch, matching, replacement)
-            output_dir = tmp_path / f"replaced-{index}-{applied}"
-            with assert_raises(CloudBundleError) as caught:
-                _board_snapshot_dry_run(monkeypatch, tmp_path, output_dir, yes=applied)
-            message = str(caught.exception)
-            assert "profile" in message
-            # Nothing protected reaches the error text.
-            for secret in ("cmw_live_board_secret", "localhost:3000", "other-team", "other-install"):
-                assert secret not in message
 
 
 def _generic_upload_bundle(tmp_path: Path, *, team_id: str, install_id: str) -> Path:
@@ -2218,6 +1992,8 @@ def test_cloud_py_keeps_legacy_operation_aliases() -> None:
 def test_cloud_board_snapshot_cli_is_retired() -> None:
     assert not hasattr(cloud_cli, "_board_snapshot_upload")
     assert not hasattr(cloud_cli, "DEFAULT_BOARD_SNAPSHOT_OUTPUT_DIR")
+    assert not hasattr(cloud_operations, "board_snapshot_upload")
+    assert not hasattr(cloud_operations, "board")
     err = StringIO()
     with redirect_stderr(err), assert_raises(SystemExit) as raised:
         cloud_cli.main(["board-snapshot"])

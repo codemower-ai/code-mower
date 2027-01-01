@@ -103,7 +103,6 @@ from .reports import included_report_payloads
 from .operations import (
     DEFAULT_PROVIDER_CATALOG_TTL_SECONDS,
     PRODUCTIVITY_BASELINE_TRUST_GUIDANCE,
-    board_snapshot_upload,
     catch_up_upload,
     default_provider_catalog_state_path,
     dogfood_upload,
@@ -309,7 +308,6 @@ __all__ = [
     "UPLOAD_IDENTITY_SCHEMA",
     "build_board_snapshot_event",
     "build_provenance_summary",
-    "board_snapshot_upload",
     "catch_up_upload",
     "PRODUCTIVITY_BASELINE_TRUST_GUIDANCE",
     "dashboard_url_for_endpoint",

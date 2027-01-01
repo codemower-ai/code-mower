@@ -13,7 +13,6 @@ import uuid
 from pathlib import Path
 from typing import Any, Mapping
 
-from .. import board
 from .. import code_mower_telemetry
 from .. import reviewer_spend
 from ..file_locks import FileLockError, exclusive_file_lock
@@ -23,7 +22,6 @@ from .dogfood import build_dogfood_dry_run_preview, build_dogfood_plan, default_
 from .endpoints import is_local_http_endpoint
 from .errors import CloudBundleError
 from .events import (
-    build_board_snapshot_event,
     build_dogfood_event,
     build_provider_catalog_snapshot_events,
     build_workflow_run_event,
@@ -45,14 +43,10 @@ from .pr_outcomes import (
 )
 from .export import build_cloud_bundle
 from .events import safe_event_type
-from .git_metadata import (
-    checkout_provenance,
-    detect_repo_slug,
-)
+from .git_metadata import detect_repo_slug
 from .productivity_windows import load_productivity_window_events
 from .tokens import (
     CloudTokenResolution,
-    require_cloud_profile_identity,
     require_upload_token,
     resolve_cloud_endpoint,
     resolve_cloud_identity,
@@ -60,7 +54,6 @@ from .tokens import (
 )
 from .upload import (
     build_upload_payload,
-    build_upload_payload_with_identity,
     ingest_response_accepted,
     parse_utc_timestamp as _parse_utc_timestamp,
     post_upload_payload,
@@ -302,169 +295,6 @@ def _merge_reviewer_spend_events(
         return merged
     remaining = max(0, MAX_EVENT_COUNT - len(merged))
     return [*merged, *unmatched[:remaining]]
-
-
-def board_snapshot_upload(
-    *,
-    repo_path: Path,
-    output_dir: Path,
-    repo_slug: str,
-    team_id: str,
-    install_id: str,
-    source: str,
-    endpoint: str,
-    token_env: str,
-    token_file: Path | None = None,
-    token_dir: Path | None = None,
-    store_path: Path | None = None,
-    spend_path: Path | None = None,
-    agent_adapters_path: Path | None = None,
-    pr_limit: int = 50,
-    workflow_limit: int = 20,
-    stale_minutes: int = 30,
-    event_limit: int = 20,
-    yes: bool,
-    timeout: float,
-) -> dict[str, Any]:
-    repo_path = repo_path.expanduser().resolve()
-    detected_repo_slug = repo_slug or detect_repo_slug(repo_path)
-    if not detected_repo_slug:
-        raise CloudBundleError(
-            "unable to detect repo slug; pass --repo-slug OWNER/REPO"
-        )
-    token_resolution, resolved_endpoint = _resolve_upload_profile(
-        endpoint=endpoint,
-        token_env=token_env,
-        token_file=token_file,
-        token_dir=token_dir,
-        install_id=install_id,
-    )
-    resolved_team_id, resolved_install_id = resolve_cloud_identity(
-        team_id=team_id,
-        install_id=install_id,
-        resolution=token_resolution,
-    )
-    config = board.BoardConfig(
-        repo=detected_repo_slug,
-        repo_path=str(repo_path),
-        store_path=str(store_path) if store_path else None,
-        spend_path=str(spend_path) if spend_path else None,
-        agent_adapters_path=str(agent_adapters_path) if agent_adapters_path else None,
-        pr_limit=pr_limit,
-        workflow_limit=workflow_limit,
-        stale_minutes=stale_minutes,
-        event_limit=event_limit,
-    )
-    provenance = checkout_provenance(repo_path, required=False)
-    snapshot = board.status_payload(config)
-    snapshot["timelines"] = board.timelines_payload(config)
-    collected_provenance = checkout_provenance(repo_path, required=False)
-    if collected_provenance != provenance:
-        raise CloudBundleError(
-            "source checkout changed while the Board snapshot was collected"
-        )
-    event = build_board_snapshot_event(
-        repo_slug=detected_repo_slug,
-        team_id=resolved_team_id,
-        install_id=resolved_install_id,
-        source=source,
-        snapshot=snapshot,
-        git_provenance=provenance,
-    )
-    export_result = build_cloud_bundle(
-        reports=[],
-        events=[event],
-        output_dir=output_dir,
-        repo_slug=detected_repo_slug,
-        team_id=resolved_team_id,
-        install_id=resolved_install_id,
-        anonymous=False,
-    )
-    doctor_result = run_cloud_doctor(
-        bundle_dir=output_dir,
-        endpoint=resolved_endpoint,
-        token_env=token_env,
-        token_file=token_file,
-        token_dir=token_dir,
-        install_id=install_id,
-        require_token=yes,
-    )
-    if doctor_result["failures"]:
-        return {
-            "mode": "cloud-board-snapshot",
-            "status": "doctor_failed",
-            "repo_slug": detected_repo_slug,
-            "event_count": 1,
-            "export": export_result,
-            "git": provenance,
-            "doctor": doctor_result,
-        }
-    # The manifest identity is derived from the same bytes the payload was
-    # built from, so the snapshot names the exact manifest it just wrote.
-    payload, manifest_identity = build_upload_payload_with_identity(
-        bundle_dir=output_dir,
-        include_reports=False,
-    )
-    if manifest_identity != export_result["manifest_identity"]:
-        raise CloudBundleError(
-            "the exported Board snapshot manifest was replaced before upload"
-        )
-    # The install profile is resolved again from disk and the exported bundle's
-    # own identity is validated against it, so a profile replaced after this
-    # command started cannot preview or post this payload with another token.
-    upload_resolution, upload_endpoint = _resolve_upload_profile(
-        endpoint=endpoint,
-        token_env=token_env,
-        token_file=token_file,
-        token_dir=token_dir,
-        install_id=install_id,
-    )
-    if upload_endpoint != resolved_endpoint:
-        raise CloudBundleError(
-            "the resolved cloud endpoint changed while the Board snapshot was "
-            "exported; re-select the install profile and retry"
-        )
-    require_cloud_profile_identity(
-        team_id=str(payload.get("team_id") or ""),
-        install_id=str(payload.get("install_id") or ""),
-        resolution=upload_resolution,
-    )
-    if not yes:
-        return {
-            "mode": "cloud-board-snapshot",
-            "status": "dry_run",
-            "repo_slug": detected_repo_slug,
-            "event_count": 1,
-            "export": export_result,
-            "git": provenance,
-            "manifest": manifest_identity,
-            "doctor": doctor_result,
-            "upload": build_dogfood_dry_run_preview(
-                endpoint=resolved_endpoint,
-                payload=payload,
-            ),
-        }
-    token = require_upload_token(
-        endpoint=resolved_endpoint,
-        resolution=upload_resolution,
-        local_endpoint=is_local_http_endpoint(resolved_endpoint),
-    )
-    return {
-        "mode": "cloud-board-snapshot",
-        "status": "uploaded",
-        "repo_slug": detected_repo_slug,
-        "event_count": 1,
-        "export": export_result,
-        "git": provenance,
-        "manifest": manifest_identity,
-        "doctor": doctor_result,
-        "upload": post_upload_payload(
-            payload=payload,
-            endpoint=resolved_endpoint,
-            token=token,
-            timeout=timeout,
-        ),
-    }
 
 
 DEFAULT_PROVIDER_CATALOG_TTL_SECONDS = 86400
