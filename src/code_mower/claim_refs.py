@@ -20,45 +20,53 @@ from urllib.parse import quote as url_quote
 
 from . import vendor_families
 
-CLAIM_REF_SCHEMA = "code_mower.claimRef.v1"
-CLAIM_PREFIX = "cm-claim"
-DEFAULT_API_TIMEOUT = 30.0
+CLAIM_REF_SCHEMA, CLAIM_PREFIX, DEFAULT_API_TIMEOUT = "code_mower.claimRef.v1", "cm-claim", 30.0
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9._-]{1,100}\Z")
 _TASK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,79}\Z")
 _SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
 _SECRET_TOKEN_RE = re.compile(
-    r"(?:^|[_.-])(?:(?:gh[pousr]|github_pat|npm)_[a-z0-9_]{16,}|(?:sk-|sk_live_|sk_test_|glpat-|pypi-)[a-z0-9]{16,}|xox[abps]-[0-9a-z-]{16,})",
+    r"(?:^|(?<=[^A-Za-z0-9]))(?:(?:gh[pousr]|github_pat|npm)_[A-Za-z0-9_]{12,}|sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9]{16,}"
+    r"|sk_(?:live|test)_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|akia[0-9A-Za-z]{16}"
+    r"|aiza[0-9A-Za-z_-]{20,}|glpat-[A-Za-z0-9_-]{16,}|pypi-[A-Za-z0-9]{20,}|eyj[A-Za-z0-9_-]{10,}\.)|-----begin",
+    re.IGNORECASE,
+)
+_REDACT_PATTERNS = (
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\b(?:Bearer|Basic)\s+[A-Za-z0-9._+/=-]{8,}|https?://[^/\s:@]+:[^/\s@]+@", re.IGNORECASE),
+    re.compile(r"[?&](?:token|access_token|api_key|key|secret|password|sig|signature)=[^\s&#]+|\b[A-Za-z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)\s*[:=]\s*['\"]?[A-Za-z0-9_./+=-]{8,}", re.IGNORECASE),
+    _SECRET_TOKEN_RE,
 )
 _HTTP_STATUS_LINE_RE = re.compile(r"^HTTP/\d(?:\.\d)?\s+(\d{3})\b[^\n]*\n")
 _LINK_NEXT_RE = re.compile(r'(?im)^link\s*:[^\n]*\brel\s*=\s*"?next"?')
 _STDERR_HTTP_STATUS_RE = re.compile(r"\(HTTP\s+(\d{3})\)")
 _SAFE_BRANCH_SEG_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\Z")
 
-_BUILDER_PROVIDERS = frozenset(
-    {"antigravity", "claude", "codex", "cursor", "devin", "gemini", "gitar", "grok-build", "hermes", "human", "muse"}
-)
+_BUILDER_PROVIDERS = frozenset({"antigravity", "claude", "codex", "cursor", "devin", "gemini", "gitar", "grok-build", "hermes", "human", "muse"})
 _BUILDER_VENDOR_MAP: dict[str, tuple[str, str]] = {
     alias: ("grok-bot" if alias == "grok-bot" else spec.preflight_provider, spec.vendor_family)
-    for spec in vendor_families.VENDOR_SPECS
-    if spec.preflight_provider in _BUILDER_PROVIDERS
-    for alias in spec.aliases
+    for spec in vendor_families.VENDOR_SPECS if spec.preflight_provider in _BUILDER_PROVIDERS for alias in spec.aliases
 }
 _CANONICAL_VENDORS: tuple[tuple[str, str], ...] = tuple(sorted(set(_BUILDER_VENDOR_MAP.values())))
+
+
+def _redact_error(text: str) -> str:
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", text).strip()
+    for pat in _REDACT_PATTERNS:
+        cleaned = pat.sub("[redacted]", cleaned)
+    return cleaned[:200]
 
 
 class ClaimRefError(RuntimeError):
     """Fail-closed validation or GitHub Refs API error for claim operations."""
 
     def __init__(self, code: str, message: str, *, http_status: int | None = None) -> None:
-        super().__init__(message)
-        self.code, self.message, self.http_status = code, message, http_status
+        safe_msg = _redact_error(message)
+        super().__init__(safe_msg)
+        self.code, self.message, self.http_status = code, safe_msg, http_status
 
 
 @dataclass(frozen=True, slots=True)
 class GitHubApiResponse:
-    """Normalized GitHub REST API response returned by injectable API callables."""
-
     status_code: int
     data: Any = None
     error: str | None = None
@@ -115,9 +123,7 @@ def _split_gh_include_output(stdout: str) -> tuple[int | None, str, str]:
 
 
 def _api_message(data: Any) -> str:
-    if isinstance(data, Mapping) and isinstance(msg := data.get("message"), str):
-        return re.sub(r"[\x00-\x1f\x7f]+", " ", msg).strip()[:200]
-    return ""
+    return _redact_error(msg) if (isinstance(data, Mapping) and isinstance(msg := data.get("message"), str)) else ""
 
 
 def _is_ref_422(resp: GitHubApiResponse, phrase: str) -> bool:
@@ -140,19 +146,17 @@ def _base_payload(action: str, repo: str, task_id: str, claim_ref: str, **extra:
 
 def _require_200(resp: GitHubApiResponse, expect_type: type[Any], context: str) -> Any:
     if resp.status_code != 200 or resp.error or not isinstance(resp.data, expect_type):
-        raise ClaimRefError("GITHUB_API_ERROR", f"{context}: {resp.error or f'HTTP {resp.status_code}'}", http_status=resp.status_code)
+        raise ClaimRefError("GITHUB_API_ERROR", f"{context}: {_redact_error(resp.error) if resp.error else f'HTTP {resp.status_code}'}", http_status=resp.status_code)
     return resp.data
 
 
 def _parse_ref_entries(entries: list[Any], expected_prefix: str, context: str) -> dict[str, str]:
     parsed: dict[str, str] = {}
     for entry in entries:
-        if not isinstance(entry, Mapping) or not isinstance(ref := entry.get("ref"), str) or not ref.startswith(expected_prefix):
-            raise ClaimRefError("GITHUB_API_ERROR", f"{context}: malformed or unexpected ref entry in GitHub API response")
-        if ref in parsed:
-            raise ClaimRefError("GITHUB_API_ERROR", f"{context}: duplicate ref entry in GitHub API response")
+        if not isinstance(entry, Mapping) or not isinstance(ref := entry.get("ref"), str) or not ref.startswith(expected_prefix) or ref in parsed:
+            raise ClaimRefError("GITHUB_API_ERROR", f"{context}: malformed, unexpected, or duplicate ref entry in GitHub API response")
         if (sha := _extract_ref_sha(entry)) is None:
-            raise ClaimRefError("GITHUB_API_ERROR", f"{context}: missing or invalid SHA for ref {ref!r}")
+            raise ClaimRefError("GITHUB_API_ERROR", f"{context}: missing or invalid SHA for ref")
         parsed[ref] = sha
     return parsed
 
@@ -195,13 +199,12 @@ def default_github_api(method: str, path: str, body: Mapping[str, Any] | None = 
         error = "truncated paginated GitHub API response"
     elif proc.returncode != 0 or status_code >= 400 or status_code == 0:
         msg = _api_message(parsed)
-        error = f"HTTP {status_code}: {msg}" if (status_code and msg) else (f"HTTP {status_code}" if status_code else f"gh api exited {proc.returncode}")
+        error = _redact_error(f"HTTP {status_code}: {msg}" if (status_code and msg) else (f"HTTP {status_code}" if status_code else f"gh api exited {proc.returncode}"))
     return GitHubApiResponse(status_code=status_code, data=parsed, error=error)
 
 
 def _resolve_default_branch_sha(repo: str, api_call: GitHubApiFn) -> str:
-    repo_data = _require_200(api_call("GET", f"/repos/{repo}", None), Mapping, f"failed to resolve default branch for {repo}")
-    default_branch = _validate_branch_name(repo_data.get("default_branch"))
+    default_branch = _validate_branch_name(_require_200(api_call("GET", f"/repos/{repo}", None), Mapping, f"failed to resolve default branch for {repo}").get("default_branch"))
     ref_data = _require_200(api_call("GET", f"/repos/{repo}/git/ref/heads/{url_quote(default_branch, safe='/')}", None), Mapping, f"failed to resolve HEAD SHA for {repo}@{default_branch}")
     if ref_data.get("ref") != f"refs/heads/{default_branch}":
         raise ClaimRefError("GITHUB_API_ERROR", f"unexpected ref returned for {repo}@{default_branch}")
@@ -222,26 +225,23 @@ def create_claim(
     res = _base_payload("create", valid_repo, valid_task_id, claim_ref, vendor=canonical_vendor, vendor_family=vendor_family, base_sha=resolved_sha, branch_ref=branch_ref, create_branch=create_branch)
     if not apply:
         return {**res, "status": "preview", "applied": False, "claimed": False}
-
     claim_resp = caller("POST", f"/repos/{valid_repo}/git/refs", {"ref": claim_ref, "sha": resolved_sha})
-    if _is_ref_422(claim_resp, "already exists"):
+    if _is_ref_422(claim_resp, "reference already exists"):
         return {**res, "status": "already_claimed", "applied": True, "claimed": False, "http_status": 422, "branch_created": False, "branch_already_exists": False}
     if not _matches_created_ref(claim_resp, claim_ref, resolved_sha):
         raise ClaimRefError("GITHUB_API_ERROR", f"failed to create claim ref {claim_ref}: {claim_resp.error or f'unverified HTTP {claim_resp.status_code}'}", http_status=claim_resp.status_code)
-
     res.update(status="claimed", applied=True, claimed=True, http_status=201, branch_created=False, branch_already_exists=False)
     if not create_branch or branch_ref is None:
         return res
     try:
         branch_resp = caller("POST", f"/repos/{valid_repo}/git/refs", {"ref": branch_ref, "sha": resolved_sha})
     except ClaimRefError as exc:
-        res.update(status="claimed_branch_failed", branch_http_status=exc.http_status, branch_error=exc.message)
+        res.update(status="claimed_branch_failed", branch_http_status=exc.http_status, branch_error=_redact_error(exc.message))
         return res
-
     res["branch_http_status"] = branch_resp.status_code
     if _matches_created_ref(branch_resp, branch_ref, resolved_sha):
         res.update(branch_created=True, branch_sha=resolved_sha, branch_matches_base_sha=True)
-    elif _is_ref_422(branch_resp, "already exists"):
+    elif _is_ref_422(branch_resp, "reference already exists"):
         res["branch_already_exists"] = True
         try:
             existing = _require_200(caller("GET", f"/repos/{valid_repo}/git/ref/heads/{canonical_vendor}/{valid_task_id}", None), Mapping, f"failed to verify existing branch {branch_ref}")
@@ -249,13 +249,13 @@ def create_claim(
                 raise ClaimRefError("GITHUB_API_ERROR", f"unexpected ref returned while verifying {branch_ref}")
             existing_sha = validate_sha(_extract_ref_sha(existing), label="existing branch sha")
         except ClaimRefError as exc:
-            res.update(status="claimed_branch_failed", branch_error=exc.message)
+            res.update(status="claimed_branch_failed", branch_error=_redact_error(exc.message))
             return res
         res.update(branch_sha=existing_sha, branch_matches_base_sha=(existing_sha == resolved_sha))
         if existing_sha != resolved_sha:
             res.update(status="claimed_branch_diverged", branch_error=f"existing branch {branch_ref} is at {existing_sha}, not base_sha {resolved_sha}")
     else:
-        res.update(status="claimed_branch_failed", branch_error=branch_resp.error or f"unverified HTTP {branch_resp.status_code}")
+        res.update(status="claimed_branch_failed", branch_error=_redact_error(branch_resp.error or f"unverified HTTP {branch_resp.status_code}"))
     return res
 
 
@@ -266,37 +266,38 @@ def inspect_claim(*, repo: str, task_id: str, api_call: GitHubApiFn | None = Non
     claim_ref = f"refs/heads/{CLAIM_PREFIX}/{valid_task_id}"
     claim_path = f"/repos/{valid_repo}/git/matching-refs/heads/{CLAIM_PREFIX}/{valid_task_id}"
     claim_sha = _parse_ref_entries(_require_200(caller("GET", claim_path, None), list, f"failed to inspect claim ref {claim_ref}"), claim_ref, f"inspect {claim_ref}").get(claim_ref)
-
     vendor_branches: list[dict[str, Any]] = []
     for vendor, family in _CANONICAL_VENDORS:
-        branch_name = f"{vendor}/{valid_task_id}"
-        branch_ref = f"refs/heads/{branch_name}"
+        branch_name, branch_ref = f"{vendor}/{valid_task_id}", f"refs/heads/{vendor}/{valid_task_id}"
         matched = _parse_ref_entries(_require_200(caller("GET", f"/repos/{valid_repo}/git/matching-refs/heads/{branch_name}", None), list, f"failed to inspect branch ref {branch_ref}"), branch_ref, f"inspect {branch_ref}")
         if (sha := matched.get(branch_ref)) is not None:
             vendor_branches.append({"ref": branch_ref, "branch": branch_name, "vendor": vendor, "vendor_family": family, "sha": sha})
-
     if _parse_ref_entries(_require_200(caller("GET", claim_path, None), list, f"failed to inspect claim ref {claim_ref}"), claim_ref, f"inspect {claim_ref}").get(claim_ref) != claim_sha:
         raise ClaimRefError("CONCURRENT_REF_CHANGE", f"claim ref {claim_ref} changed during inspection; retry")
-
-    if claim_sha is not None:
-        staleness_hint = "claim_without_branch" if not vendor_branches else ("zero_commits_ahead" if all(b["sha"] == claim_sha for b in vendor_branches) else "branch_sha_differs")
-    else:
-        staleness_hint = "unclaimed_with_branches" if vendor_branches else "unclaimed"
+    staleness_hint = ("claim_without_branch" if not vendor_branches else ("zero_commits_ahead" if all(b["sha"] == claim_sha for b in vendor_branches) else "branch_sha_differs")) if claim_sha is not None else ("unclaimed_with_branches" if vendor_branches else "unclaimed")
     return _base_payload("status", valid_repo, valid_task_id, claim_ref, status="claimed" if claim_sha is not None else "unclaimed", claimed=claim_sha is not None, claim_sha=claim_sha, vendor_branches=vendor_branches, staleness_hint=staleness_hint)
 
 
-def release_claim(*, repo: str, task_id: str, apply: bool = False, api_call: GitHubApiFn | None = None) -> dict[str, Any]:
+def release_claim(*, repo: str, task_id: str, expected_sha: str | None = None, apply: bool = False, api_call: GitHubApiFn | None = None) -> dict[str, Any]:
     """Preview or delete ONLY ``refs/heads/cm-claim/<task-id>`` (never implementation branches)."""
     valid_repo, valid_task_id = validate_repo(repo), validate_task_id(task_id)
+    valid_expected_sha = validate_sha(expected_sha, label="expected_sha") if expected_sha is not None else None
     claim_ref = f"refs/heads/{CLAIM_PREFIX}/{valid_task_id}"
-    res = _base_payload("release", valid_repo, valid_task_id, claim_ref, deletes_implementation_branches=False)
+    res = _base_payload("release", valid_repo, valid_task_id, claim_ref, expected_sha=valid_expected_sha, deletes_implementation_branches=False)
     if not apply:
         return {**res, "status": "preview", "applied": False, "released": False}
     caller = default_github_api if api_call is None else api_call
+    if valid_expected_sha is not None:
+        claim_path = f"/repos/{valid_repo}/git/matching-refs/heads/{CLAIM_PREFIX}/{valid_task_id}"
+        live_sha = _parse_ref_entries(_require_200(caller("GET", claim_path, None), list, f"failed to verify claim ref {claim_ref}"), claim_ref, f"verify {claim_ref}").get(claim_ref)
+        if live_sha is None:
+            return {**res, "status": "not_found", "applied": True, "released": False, "live_sha": None}
+        if live_sha != valid_expected_sha:
+            return {**res, "status": "claim_sha_mismatch", "applied": True, "released": False, "live_sha": live_sha}
     resp = caller("DELETE", f"/repos/{valid_repo}/git/refs/heads/{CLAIM_PREFIX}/{valid_task_id}", None)
     if resp.status_code == 204 and resp.data is None and not resp.error:
         return {**res, "status": "released", "applied": True, "released": True, "http_status": 204}
-    if _is_ref_422(resp, "does not exist"):
+    if _is_ref_422(resp, "reference does not exist"):
         return {**res, "status": "not_found", "applied": True, "released": False, "http_status": 422}
     raise ClaimRefError("GITHUB_API_ERROR", f"failed to release claim ref {claim_ref}: {resp.error or f'unverified HTTP {resp.status_code}'}", http_status=resp.status_code)
 
@@ -312,6 +313,8 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--vendor", required=True, help="Recognized builder vendor token.")
             p.add_argument("--base-sha", default=None, help="40-char lowercase base commit SHA (default: default branch HEAD).")
             p.add_argument("--no-branch", action="store_true", help="Create only cm-claim/<task-id> without <vendor>/<task-id>.")
+        elif name == "release":
+            p.add_argument("--expected-sha", default=None, help="Verify live claim SHA matches before deleting.")
         if name in {"create", "release"}:
             p.add_argument("--apply", action="store_true", help="Execute GitHub Refs API writes (default: preview only).")
         p.add_argument("--json", action="store_true", help="Emit structured JSON output.")
@@ -328,8 +331,7 @@ def _format_text(payload: Mapping[str, Any]) -> str:
         if err := payload.get("branch_error"):
             lines.append(f"  Branch Error: {err}")
     elif action == "status":
-        branches = ", ".join(b["branch"] for b in payload["vendor_branches"]) or "none"
-        lines.extend([f"  Claim SHA: {payload['claim_sha'] or 'none'}", f"  Vendor Branches: {branches}", f"  Staleness Hint: {payload['staleness_hint']}"])
+        lines.extend([f"  Claim SHA: {payload['claim_sha'] or 'none'}", f"  Vendor Branches: {', '.join(b['branch'] for b in payload['vendor_branches']) or 'none'}", f"  Staleness Hint: {payload['staleness_hint']}"])
     elif action == "release":
         lines.append("  Deletes Implementation Branches: no")
     if action in {"create", "release"} and not payload["applied"]:
@@ -345,12 +347,12 @@ def main(argv: list[str] | None = None, *, api_call: GitHubApiFn | None = None) 
         elif args.command == "status":
             payload = inspect_claim(repo=args.repo, task_id=args.task_id, api_call=api_call)
         else:
-            payload = release_claim(repo=args.repo, task_id=args.task_id, apply=args.apply, api_call=api_call)
+            payload = release_claim(repo=args.repo, task_id=args.task_id, expected_sha=args.expected_sha, apply=args.apply, api_call=api_call)
     except ClaimRefError as exc:
         print(json.dumps({"schema": CLAIM_REF_SCHEMA, "error": {"code": exc.code, "message": exc.message}}, indent=2, sort_keys=True) if args.json else f"error [{exc.code}]: {exc.message}", file=sys.stdout if args.json else sys.stderr)
         return 2
     print(json.dumps(payload, indent=2, sort_keys=True) if args.json else _format_text(payload), end="\n" if args.json else "")
-    return 1 if payload["status"] in {"already_claimed", "claimed_branch_failed", "claimed_branch_diverged", "not_found"} else 0
+    return 1 if payload["status"] in {"already_claimed", "claimed_branch_failed", "claimed_branch_diverged", "claim_sha_mismatch", "not_found"} else 0
 
 
 if __name__ == "__main__":

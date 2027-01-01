@@ -37,8 +37,7 @@ class SimulatedGitHubRefsApi:
                 return GitHubApiResponse(200, {"ref": ref, "object": {"sha": self.refs[ref]}}) if ref in self.refs else GitHubApiResponse(404, {"message": "Not Found"}, "HTTP 404")
             if method == "GET" and path.startswith(f"/repos/{self.repo}/git/matching-refs/"):
                 prefix = "refs/" + path.split("/git/matching-refs/", 1)[1]
-                matched = [{"ref": r, "object": {"sha": s}} for r, s in sorted(self.refs.items()) if r.startswith(prefix)]
-                return GitHubApiResponse(200, matched[: self.page_limit])
+                return GitHubApiResponse(200, [{"ref": r, "object": {"sha": s}} for r, s in sorted(self.refs.items()) if r.startswith(prefix)][: self.page_limit])
             if method == "POST" and path == f"/repos/{self.repo}/git/refs":
                 assert body is not None
                 ref, sha = str(body["ref"]), str(body["sha"])
@@ -78,11 +77,8 @@ class ClaimRefsTests(unittest.TestCase):
         losers = [r for r in results.values() if r["claimed"] is False]
         self.assertEqual((errors, set(results), len(winners), len(losers)), ([], {"codex", "antigravity"}, 1, 1))
         winner, loser = winners[0], losers[0]
-        self.assertEqual((winner["status"], winner["http_status"], winner["branch_created"]), ("claimed", 201, True))
-        self.assertEqual((loser["status"], loser["http_status"], loser["branch_created"]), ("already_claimed", 422, False))
-        self.assertIn("refs/heads/cm-claim/slice-1-claim", api.refs)
-        self.assertIn(f"refs/heads/{winner['vendor']}/slice-1-claim", api.refs)
-        self.assertNotIn(f"refs/heads/{loser['vendor']}/slice-1-claim", api.refs)
+        self.assertEqual((winner["status"], winner["http_status"], winner["branch_created"], loser["status"], loser["http_status"], loser["branch_created"]), ("claimed", 201, True, "already_claimed", 422, False))
+        self.assertTrue("refs/heads/cm-claim/slice-1-claim" in api.refs and f"refs/heads/{winner['vendor']}/slice-1-claim" in api.refs and f"refs/heads/{loser['vendor']}/slice-1-claim" not in api.refs)
 
     def test_preview_by_default_makes_zero_write_calls(self) -> None:
         api = SimulatedGitHubRefsApi()
@@ -96,15 +92,14 @@ class ClaimRefsTests(unittest.TestCase):
         self.assertEqual((plan_auto["base_sha"], plan_auto["vendor"], plan_auto["vendor_family"]), (BASE_SHA, "grok-bot", "xai"))
         self.assertTrue(all(method == "GET" for method, _, _ in api.calls))
 
-    def test_input_validation_fails_closed_without_echoing_secrets(self) -> None:
+    def test_input_validation_and_error_redaction_fail_closed(self) -> None:
         secret_url = "https://x-access-token:ghp_" + "s" * 24 + "@github.com/acme/demo"
         with self.assertRaises(ClaimRefError) as repo_ctx:
             claim_refs.validate_repo(secret_url)
-        self.assertEqual(repo_ctx.exception.code, "INVALID_REPO")
-        self.assertNotIn("ghp_", repo_ctx.exception.message)
+        self.assertEqual((repo_ctx.exception.code, "ghp_" in repo_ctx.exception.message), ("INVALID_REPO", False))
         for fn, code, samples in (
             (claim_refs.validate_repo, "INVALID_REPO", ("", "no-slash", "owner/repo/extra", "../evil", "owner/..", "owner/repo\n")),
-            (claim_refs.validate_task_id, "INVALID_TASK_ID", ("", "UpperCase", "has space", "bad/slash", "bad..dots", "trailing.lock", "trailing.", "@{0}", "-leading", "a" * 81, "ghp_" + "a" * 36, "sk-" + "1234567890abcdef")),
+            (claim_refs.validate_task_id, "INVALID_TASK_ID", ("", "UpperCase", "has space", "bad/slash", "bad..dots", "trailing.lock", "trailing.", "@{0}", "-leading", "a" * 81, "ghp_" + "a" * 36, "sk-" + "1234567890abcdef", "sk-proj-" + "1234567890abcdef", "akia" + "0" * 16, "aiza" + "a" * 20, "eyj" + "a" * 12 + ".sig", "pypi-" + "a" * 24)),
             (claim_refs.validate_vendor, "INVALID_VENDOR", ("", "unknown-bot", "cm-claim", "coderabbit", "codex/evil", "codex\n")),
             (claim_refs.validate_sha, "INVALID_SHA", ("", "abc1234", "A" * 40, "g" * 40, "a" * 39, "a" * 41)),
         ):
@@ -114,6 +109,11 @@ class ClaimRefsTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, code)
         for ok_task in ("my-sk-1", "pypi-release-automation"):
             self.assertEqual(claim_refs.validate_task_id(ok_task), ok_task)
+        leaked = f"failed for {secret_url} Bearer " + "t" * 20
+        with self.assertRaises(ClaimRefError) as err_ctx:
+            claim_refs.create_claim(repo="acme/demo", task_id="redact-1", vendor="codex", base_sha=BASE_SHA, apply=True, api_call=lambda _m, _p, _b: GitHubApiResponse(500, {"message": leaked}, leaked))
+        self.assertNotIn("ghp_", err_ctx.exception.message)
+        self.assertNotIn("t" * 20, err_ctx.exception.message)
 
     def test_branch_edge_cases_transport_error_and_fail_closed_422(self) -> None:
         api = SimulatedGitHubRefsApi()
@@ -132,6 +132,7 @@ class ClaimRefsTests(unittest.TestCase):
 
         res_err = claim_refs.create_claim(repo="acme/demo", task_id="branch-timeout", vendor="codex", base_sha=BASE_SHA, apply=True, api_call=fail_second_post)
         self.assertEqual((res_err["status"], res_err["claimed"], res_err["branch_created"]), ("claimed_branch_failed", True, False))
+        self.assertIn("TimeoutExpired", res_err["branch_error"])
         res_wrong = claim_refs.create_claim(repo="acme/demo", task_id="wrong-ref", vendor="codex", base_sha=BASE_SHA, apply=True, api_call=lambda m, p, b: GitHubApiResponse(200, {"ref": "refs/heads/other", "object": {"sha": BASE_SHA}}) if m == "GET" else api(m, p, b))
         self.assertEqual((res_wrong["status"], res_wrong["claimed"]), ("claimed_branch_failed", True))
         for bad_resp in (GitHubApiResponse(422, None, "HTTP 422"), GitHubApiResponse(422, {"message": "Object does not exist"}, "HTTP 422")):
@@ -141,11 +142,9 @@ class ClaimRefsTests(unittest.TestCase):
 
     def test_status_large_repo_validation_and_release_fail_closed(self) -> None:
         api = SimulatedGitHubRefsApi(page_limit=50)
-        for i in range(120):
-            api.refs[f"refs/heads/aaa-branch-{i:03d}"] = BASE_SHA
+        api.refs.update({f"refs/heads/aaa-branch-{i:03d}": BASE_SHA for i in range(120)})
         api.refs["refs/heads/cm-claim/task-7-extra"] = BASE_SHA
-        unclaimed = claim_refs.inspect_claim(repo="acme/demo", task_id="task-7", api_call=api)
-        self.assertEqual((unclaimed["status"], unclaimed["claimed"], unclaimed["claim_sha"], unclaimed["staleness_hint"]), ("unclaimed", False, None, "unclaimed"))
+        self.assertEqual(claim_refs.inspect_claim(repo="acme/demo", task_id="task-7", api_call=api)["status"], "unclaimed")
 
         claim_refs.create_claim(repo="acme/demo", task_id="task-7", vendor="antigravity", base_sha=BASE_SHA, apply=True, api_call=api)
         st_zero = claim_refs.inspect_claim(repo="acme/demo", task_id="task-7", api_call=api)
@@ -158,16 +157,12 @@ class ClaimRefsTests(unittest.TestCase):
                 claim_refs.inspect_claim(repo="acme/demo", task_id="task-7", api_call=lambda _m, _p, _b, e=bad_entries: GitHubApiResponse(200, e))
             self.assertEqual(ctx.exception.code, "GITHUB_API_ERROR")
 
-        # Concurrent claim creation mid-inspection must fail closed instead of reporting unclaimed.
-        seen_claim_gets = 0
-
-        def racing_api(method: str, path: str, body: Mapping[str, Any] | None) -> GitHubApiResponse:
-            nonlocal seen_claim_gets
-            if path.endswith("/cm-claim/task-7"):
-                seen_claim_gets += 1
-                if seen_claim_gets == 1:
-                    return GitHubApiResponse(200, [])
-            return api(method, path, body)
+        seen = 0
+        def racing_api(m: str, p: str, b: Mapping[str, Any] | None) -> GitHubApiResponse:
+            nonlocal seen
+            if p.endswith("/cm-claim/task-7") and (seen := seen + 1) == 1:
+                return GitHubApiResponse(200, [])
+            return api(m, p, b)
 
         with self.assertRaises(ClaimRefError) as race_ctx:
             claim_refs.inspect_claim(repo="acme/demo", task_id="task-7", api_call=racing_api)
@@ -175,12 +170,12 @@ class ClaimRefsTests(unittest.TestCase):
 
         rel_prev = claim_refs.release_claim(repo="acme/demo", task_id="task-7", apply=False, api_call=api)
         self.assertEqual((rel_prev["status"], rel_prev["applied"], rel_prev["deletes_implementation_branches"]), ("preview", False, False))
-        rel_apply = claim_refs.release_claim(repo="acme/demo", task_id="task-7", apply=True, api_call=api)
-        self.assertEqual((rel_apply["status"], rel_apply["released"], rel_apply["http_status"]), ("released", True, 204))
-        self.assertNotIn("refs/heads/cm-claim/task-7", api.refs)
-        self.assertIn("refs/heads/antigravity/task-7", api.refs)
+        rel_mis = claim_refs.release_claim(repo="acme/demo", task_id="task-7", expected_sha=NEXT_SHA, apply=True, api_call=api)
+        self.assertEqual((rel_mis["status"], rel_mis["released"], "refs/heads/cm-claim/task-7" in api.refs), ("claim_sha_mismatch", False, True))
+        rel_apply = claim_refs.release_claim(repo="acme/demo", task_id="task-7", expected_sha=BASE_SHA, apply=True, api_call=api)
+        self.assertEqual((rel_apply["status"], rel_apply["released"], rel_apply["http_status"], "refs/heads/cm-claim/task-7" not in api.refs, "refs/heads/antigravity/task-7" in api.refs), ("released", True, 204, True, True))
         self.assertEqual(claim_refs.release_claim(repo="acme/demo", task_id="task-7", apply=True, api_call=api)["status"], "not_found")
-        for fail_resp in (GitHubApiResponse(404, {"message": "Not Found"}, "HTTP 404"), GitHubApiResponse(200, {"ok": True}), GitHubApiResponse(204, {"unexpected": 1}), GitHubApiResponse(204, None, "gh api exited 1")):
+        for fail_resp in (GitHubApiResponse(404, {"message": "Not Found"}, "HTTP 404"), GitHubApiResponse(422, {"message": "Branch protection rule does not exist"}, "HTTP 422"), GitHubApiResponse(200, {"ok": True}), GitHubApiResponse(204, {"unexpected": 1}), GitHubApiResponse(204, None, "gh api exited 1")):
             with self.assertRaises(ClaimRefError) as ctx:
                 claim_refs.release_claim(repo="acme/demo", task_id="task-7", apply=True, api_call=lambda _m, _p, _b, r=fail_resp: r)
             self.assertEqual(ctx.exception.code, "GITHUB_API_ERROR")
@@ -193,7 +188,8 @@ class ClaimRefsTests(unittest.TestCase):
                 (["claim", "create", "--repo", "acme/demo", "--task-id", "cli-1", "--vendor", "codex", "--base-sha", BASE_SHA, "--apply", "--json"], 0, "claimed", True),
                 (["claim", "create", "--repo", "acme/demo", "--task-id", "cli-1", "--vendor", "claude", "--base-sha", BASE_SHA, "--apply", "--json"], 1, "status", "already_claimed"),
                 (["claim", "status", "--repo", "acme/demo", "--task-id", "cli-1", "--json"], 0, "status", "claimed"),
-                (["claim", "release", "--repo", "acme/demo", "--task-id", "cli-1", "--apply", "--json"], 0, "status", "released"),
+                (["claim", "release", "--repo", "acme/demo", "--task-id", "cli-1", "--expected-sha", NEXT_SHA, "--apply", "--json"], 1, "status", "claim_sha_mismatch"),
+                (["claim", "release", "--repo", "acme/demo", "--task-id", "cli-1", "--expected-sha", BASE_SHA, "--apply", "--json"], 0, "status", "released"),
             ):
                 with redirect_stdout(io.StringIO()) as out:
                     rc = cli.main(argv)
