@@ -610,17 +610,35 @@ class McpObserveOverlapTests(unittest.TestCase):
             self.assertEqual(live_wt_ids, ["c2:wt-0", "c2:wt-1"])
             self.assertNotIn(str(root), json.dumps(wip_res))
 
-            # Same-named clones preserve distinct invalid-worktree warnings without collapsing.
+            # Same-named clones preserve distinct invalid-worktree warnings, never steal an existing unique label,
+            # and never erase mixed-case overlap source_ids via high-entropy redaction.
             wt_c1 = root / "c1-stale"
             _git(c1, "worktree", "add", "-q", "-b", "codex/c1-stale", str(wt_c1), "origin/main")
             shutil.rmtree(wt_c1)
+            _git(c2, "checkout", "-q", "-b", "codex/dup-branch")
+            _commit(c2, "src/dup_hit.py", "d = 1\n", "dup branch hit")
+            _git(c2, "checkout", "-q", "main")
             dup_cfg = root / "fleet-dup-labels.json"
-            dup_cfg.write_text(json.dumps({"repos": ["acme/demo"], "clones": {"acme/demo": [{"path": str(c1), "label": "dup"}, {"path": str(c2), "label": "dup"}]}}), encoding="utf-8")
+            dup_cfg.write_text(json.dumps({"repos": ["acme/demo"], "clones": {"acme/demo": [{"path": str(c1), "label": "App"}, {"path": str(c2), "label": "App"}]}}), encoding="utf-8")
             dup_wip = ov.collect_work_in_progress(fleet_config=dup_cfg, open_prs_fetcher=lambda _: [], env={})
             dup_warns = [w for w in dup_wip["coverage"]["warnings"] if "worktree_invalid:missing_path" in w]
             self.assertEqual(dup_wip["coverage"]["invalid_worktrees"], 3)
-            self.assertEqual(dup_warns, ["acme/demo:dup-1:worktree_invalid:missing_path:invalid-1", "acme/demo:dup-2:worktree_invalid:missing_path:invalid-1", "acme/demo:dup-2:worktree_invalid:missing_path:invalid-2"])
-            self.assertNotIn("[redacted]", ov.sanitize_untrusted_text("dup-1:local_branch-0", max_chars=80))
+            self.assertEqual(dup_warns, ["acme/demo:App-1:worktree_invalid:missing_path:invalid-1", "acme/demo:App-2:worktree_invalid:missing_path:invalid-1", "acme/demo:App-2:worktree_invalid:missing_path:invalid-2"])
+            dup_ov = ov.check_overlap(workspace_root=c1, mode="planned", paths=["src/dup_hit.py"], fleet_config=dup_cfg, open_prs_fetcher=lambda _: [], env={})
+            branch_ids = [o["source_id"] for o in dup_ov["overlaps"] if o["source_kind"] == "local_branch"]
+            self.assertTrue(branch_ids and all(sid.startswith("App-2:local_branch-") and "[redacted]" not in sid for sid in branch_ids), branch_ids)
+
+            # Collision avoidance: ["app", "app", "app-2"] preserves unique "app-2" and bumps second duplicate to "app-3".
+            entries = [ov.CloneEntry(repo="acme/demo", path=str(c1), resolved_path=c1, label=lbl, valid=True, error=None) for lbl in ("app", "app", "app-2", "")]
+            self.assertEqual(ov._unique_clone_labels(entries), ["app-1", "app-3", "app-2", "clone-4"])
+
+            # MCP Markdown coverage line surfaces partial clone and invalid worktree counts when non-zero.
+            from code_mower import mcp_observe_registry, mcp_server
+            self.assertIn("(fully: 1, partial: 1, invalid worktrees: 2)", mcp_observe_registry._cov_line(wip_cov))
+            self.assertNotIn("partial:", mcp_observe_registry._cov_line(clean_ov["coverage"]))
+            md_ov = mcp_observe_registry._handle_check_overlap(mcp_server.ReadOnlyMcpServer(workspace_dir=root, fleet_config=dup_cfg, open_prs_fetcher=lambda _: []), {"workspace_root": str(c1), "mode": "planned", "paths": ["src/dup_hit.py"]})["markdown"]
+            self.assertIn("`App-2:local_branch-", md_ov)
+            self.assertIn("(fully: 0, partial: 2, invalid worktrees: 3)", md_ov)
 
             # Unreachable clone is counted as unscanned (not partially scanned).
             shutil.rmtree(c1 / ".git" / "worktrees" / wt_c1.name)

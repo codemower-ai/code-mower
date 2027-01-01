@@ -419,23 +419,32 @@ def _resolve_base_target(repo_path: Path, explicit_base: str | None, *, timeout:
 
 
 def _unique_clone_labels(clones: Sequence[CloneEntry]) -> list[str]:
-    raw = [c.label or f"clone-{i + 1}" for i, c in enumerate(clones)]
+    raw: list[str] = []
+    for i, c in enumerate(clones):
+        cleaned = sanitize_untrusted_text(c.label, max_chars=56) if isinstance(c.label, str) else ""
+        raw.append(cleaned or f"clone-{i + 1}")
     counts: dict[str, int] = {}
     for lbl in raw:
         counts[lbl] = counts.get(lbl, 0) + 1
-    used: set[str] = set()
+    used: set[str] = {lbl for lbl, n in counts.items() if n == 1}
     out: list[str] = []
-    for i, lbl in enumerate(raw):
-        cand = f"{lbl}-{i + 1}" if counts[lbl] > 1 else lbl
+    for lbl in raw:
+        if counts[lbl] == 1:
+            out.append(lbl)
+            continue
+        suffix = 1
+        cand = f"{lbl}-{suffix}"
         while cand in used:
-            cand = f"{cand}-{i + 1}"
+            suffix += 1
+            cand = f"{lbl}-{suffix}"
         used.add(cand)
         out.append(cand)
     return out
 
 
 def _prepare_clone_scan(clone: CloneEntry, idx: int, expected_repo: str | None, *, base_ref: str | None, timeout: float, env: Mapping[str, str], label_override: str | None = None) -> tuple[str, Path | None, list[dict[str, Any]], str | None, str | None, str | None, list[str], bool, int]:
-    label = label_override or clone.label or f"clone-{idx + 1}"
+    raw_label = label_override if label_override is not None else clone.label
+    label = (sanitize_untrusted_text(raw_label, max_chars=64) if isinstance(raw_label, str) else "") or f"clone-{idx + 1}"
     if not clone.valid or clone.resolved_path is None:
         return label, None, [], None, None, None, [f"clone_unscanned:{label}:{clone.error or 'invalid'}"], False, 0
     _, git_err = _find_git_root_pure(clone.resolved_path, boundary=(clone.resolved_path,))
@@ -566,9 +575,10 @@ def check_overlap(*, repo: str | None = None, workspace_root: str | Path | None 
 
     overlaps, seen_worktrees = [], set()
 
-    def _record(kind: str, source_id: str, branch: str | None, changes: Mapping[str, set[str]], extra: Mapping[str, Any] | None = None) -> None:
+    def _record(kind: str, source_id: str, branch: str | None, changes: Mapping[str, set[str]], extra: Mapping[str, Any] | None = None, *, sanitized_id: bool = False) -> None:
         if hits := _match_targets(target_paths, changes):
-            overlaps.append({"source_kind": kind, "source_id": sanitize_untrusted_text(source_id, max_chars=80), "branch": frame_untrusted_data(branch, source="git_branch", max_chars=120) if branch else None, "overlapping_paths": hits, **(dict(extra) if extra else {})})
+            safe_id = source_id[:80] if sanitized_id else sanitize_untrusted_text(source_id, max_chars=80)
+            overlaps.append({"source_kind": kind, "source_id": safe_id, "branch": frame_untrusted_data(branch, source="git_branch", max_chars=120) if branch else None, "overlapping_paths": hits, **(dict(extra) if extra else {})})
 
     clone_labels = _unique_clone_labels(clones)
     for idx, clone in enumerate(clones):
@@ -614,7 +624,7 @@ def check_overlap(*, repo: str | None = None, workspace_root: str | Path | None 
                     clone_ok = False
                 for p, tags in br_changes.items():
                     combined.setdefault(p, set()).update(tags)
-            _record("worktree", f"{clone_label}:wt-{wt_idx}", wt_branch, combined)
+            _record("worktree", f"{clone_label}:wt-{wt_idx}", wt_branch, combined, sanitized_id=True)
 
         for ns, kind in (("refs/heads", "local_branch"), ("refs/remotes/origin", "remote_branch")):
             refs, refs_ok = _list_refs(clone_path, ns, timeout=git_timeout, env=eff_env)
@@ -650,7 +660,7 @@ def check_overlap(*, repo: str | None = None, workspace_root: str | Path | None 
                     warnings.append(f"{clone_label}:{kind}_diff_failed")
                     clone_ok = False
                 else:
-                    _record(kind, f"{clone_label}:{kind}-{b_idx}", branch_label, br_changes)
+                    _record(kind, f"{clone_label}:{kind}-{b_idx}", branch_label, br_changes, sanitized_id=True)
 
         if clone_ok:
             scanned_count += 1
