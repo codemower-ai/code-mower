@@ -33,7 +33,7 @@ class EvidenceEnvelopeTests(unittest.TestCase):
         def transport(method: str, url: str, headers: Any, body: Any, timeout: float) -> HttpResponse:
             if "/files" not in url:
                 return _json_resp({"head": {"sha": HEAD_SHA}, "base": {"sha": BASE_SHA, "repo": {"id": 42}}, "changed_files": 1})
-            return _json_resp([{"filename": "src/m.py", "status": "modified", "patch": f"@@ -1 +1 @@\n+{raw_marker}", "additions": 1, "deletions": 0, "changes": 1}])
+            return _json_resp([{"filename": "src/m.py", "status": "modified", "patch": f"@@ -0,0 +1 @@\n+{raw_marker}", "additions": 1, "deletions": 0, "changes": 1}])
 
         with tempfile.TemporaryDirectory() as tmpdir:
             cwd = os.getcwd()

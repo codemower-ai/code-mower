@@ -15,10 +15,12 @@ from urllib.parse import parse_qs, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 MAX_GITHUB_PR_FILES = 3000
+MAX_GITHUB_COMPARE_FILES = 300
 MAX_HTTP_RESPONSE_BYTES = 10_000_000
 
 _SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+_FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _NEXT_LINK_RE = re.compile(r'<([^>]+)>[^,]*;\s*rel="?next"?')
 _PEM_BEGIN_RE = re.compile(r"-{5}BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-{5}")
 _PEM_END_RE = re.compile(r"-{5}END (?:[A-Z0-9 ]+ )?PRIVATE KEY-{5}")
@@ -26,7 +28,8 @@ _PEM_BODY_RE = re.compile(r"^(?:[A-Za-z0-9+/]{64,}={0,2}|[A-Za-z0-9+/]{4,}={1,2}
 _PEM_TAIL_RE = re.compile(r"^[A-Za-z0-9+/]{4,63}$")
 _ESCAPED_EOL_RE = re.compile(r"(?:\\r|\\n)+")
 _PEM_END_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_+/=-])([A-Za-z0-9+/]{4,}={0,2})(?![A-Za-z0-9_+/=])")
-_HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$", re.ASCII)
+_COMPARE_STATUSES = frozenset({"ahead", "behind", "diverged", "identical"})
 
 _IGNORED_LOCKFILES = frozenset({
     "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "uv.lock",
@@ -80,6 +83,7 @@ class CollectedDiff:
     diff_identity: str | None = None
     head_sha: str | None = None
     skipped_paths: tuple[str, ...] = ()
+    base_sha: str | None = None
 
 
 HttpTransport = Callable[[str, str, Mapping[str, str], bytes | None, float], HttpResponse]
@@ -284,16 +288,31 @@ def _patch_matches_line_counts(raw_patch: str, entry: Mapping[str, Any]) -> bool
     if add == 0 and dele == 0:
         return raw_patch == ""
     in_hunk = False
-    counted_add = counted_del = 0
-    for line in raw_patch.splitlines():
-        if _HUNK_HEADER_RE.match(line):
-            in_hunk = True
-        elif in_hunk:
-            if line.startswith("+"):
-                counted_add += 1
-            elif line.startswith("-"):
-                counted_del += 1
-    return in_hunk and counted_add == add and counted_del == dele
+    counted_add = counted_del = exp_old = exp_new = hunk_old = hunk_new = 0
+    lines = (raw_patch[:-1] if raw_patch.endswith("\n") else raw_patch).split("\n")
+    for line in lines:
+        if m := _HUNK_HEADER_RE.match(line):
+            if in_hunk and (hunk_old != exp_old or hunk_new != exp_new):
+                return False
+            exp_old = int(m.group(2)) if m.group(2) is not None else 1
+            exp_new = int(m.group(4)) if m.group(4) is not None else 1
+            if exp_old == 0 and exp_new == 0:
+                return False
+            in_hunk, hunk_old, hunk_new = True, 0, 0
+        elif not in_hunk:
+            return False
+        elif line.startswith("+"):
+            counted_add += 1
+            hunk_new += 1
+        elif line.startswith("-"):
+            counted_del += 1
+            hunk_old += 1
+        elif line.startswith(" "):
+            hunk_old += 1
+            hunk_new += 1
+        elif line != "\\ No newline at end of file":
+            return False
+    return in_hunk and hunk_old == exp_old and hunk_new == exp_new and counted_add == add and counted_del == dele
 
 
 def _fetch_pr_metadata(
@@ -319,6 +338,84 @@ def _fetch_pr_metadata(
     if repo_id is not None and not (is_strict_int(repo_id) and repo_id > 0):
         return None
     return sha, base_sha, changed, repo_id
+
+
+@dataclass(slots=True)
+class _DiffAcc:
+    head_sha: str
+    base_sha: str | None
+    max_diff_bytes: int
+    max_files: int
+    max_input_tokens: int
+    removed_refs: frozenset[str]
+    other_refs: frozenset[str]
+    seen_files: set[str] = field(default_factory=set)
+    included: list[DiffFile] = field(default_factory=list)
+    skipped_paths: list[str] = field(default_factory=list)
+    total_bytes: int = 0
+    estimated_tokens: int = 0
+    redactions: int = 0
+    saw_head_ref: bool = False
+
+    def fail(self, reason: str) -> CollectedDiff:
+        return CollectedDiff("incomplete", reason, (), len(self.skipped_paths), self.total_bytes, self.estimated_tokens, self.redactions, None, self.head_sha, tuple(sorted(self.skipped_paths)), self.base_sha)
+
+    def ingest(self, entries: list[Any]) -> CollectedDiff | None:
+        for entry in entries:
+            fn, st = (entry.get("filename"), entry.get("status")) if isinstance(entry, Mapping) else (None, None)
+            if not (isinstance(fn, str) and fn and isinstance(st, str) and st) or fn in self.seen_files:
+                return self.fail("diff_unavailable")
+            if "truncated" in entry and entry["truncated"] is not False:
+                return self.fail("omitted_patch" if entry["truncated"] is True else "diff_unavailable")
+            prev = entry.get("previous_filename")
+            if st == "renamed" and not (isinstance(prev, str) and prev):
+                return self.fail("diff_unavailable")
+            prev_str = prev if isinstance(prev, str) and prev else None
+            if prev_str and (_is_env_secret_path(fn) != _is_env_secret_path(prev_str)):
+                return self.fail("diff_unavailable")
+            if isinstance(contents_url := entry.get("contents_url"), str):
+                try:
+                    refs = parse_qs(urlparse(contents_url).query).get("ref")
+                except ValueError:
+                    return self.fail("diff_unavailable")
+                if refs:
+                    ref_low = refs[0].lower()
+                    if ref_low not in (self.removed_refs if st == "removed" else self.other_refs):
+                        return self.fail("diff_unavailable")
+                    if st != "removed" and ref_low == self.head_sha.lower():
+                        self.saw_head_ref = True
+            self.seen_files.add(fn)
+            if is_ignored_diff_path(fn, entry):
+                self.skipped_paths.append(fn)
+                continue
+            raw_patch = entry.get("patch")
+            zero_change = st in {"renamed", "added", "removed", "modified", "changed"} and all(is_strict_int(entry.get(k)) and entry.get(k) == 0 for k in ("changes", "additions", "deletions"))
+            if raw_patch is None:
+                if not zero_change:
+                    return self.fail("omitted_patch")
+                raw_patch = ""
+            elif not isinstance(raw_patch, str) or (raw_patch == "" and not zero_change):
+                return self.fail("omitted_patch")
+            if "\x00" in raw_patch:
+                return self.fail("diff_unavailable")
+            if not _patch_matches_line_counts(raw_patch, entry):
+                return self.fail("omitted_patch")
+            if len(self.included) >= self.max_files:
+                return self.fail("too_many_files")
+            redacted, count = redact_secrets(raw_patch)
+            self.redactions += count
+            self.total_bytes += max(len(raw_patch.encode("utf-8")), len(redacted.encode("utf-8")))
+            rename_len = (len(prev_str) + 6) if prev_str else 0
+            self.estimated_tokens += (len(fn) + len(st) + rename_len + len(redacted) + 19) // 4
+            if self.total_bytes > self.max_diff_bytes or self.estimated_tokens > self.max_input_tokens:
+                return self.fail("diff_too_large" if self.total_bytes > self.max_diff_bytes else "token_cap_exceeded")
+            self.included.append(DiffFile(fn, st, redacted, hashlib.sha256(raw_patch.encode("utf-8")).hexdigest(), prev_str))
+        return None
+
+    def finalize(self) -> CollectedDiff:
+        identity_obj = {"head_sha": self.head_sha, "base_sha": self.base_sha or "", "files": sorted((f.filename, f.status, f.patch_sha256, f.previous_filename or "") for f in self.included), "skipped": sorted(self.skipped_paths)}
+        diff_id = hashlib.sha256(json.dumps(identity_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")).hexdigest()
+        return CollectedDiff("complete", None, tuple(self.included), len(self.skipped_paths), self.total_bytes, self.estimated_tokens, self.redactions, diff_id, self.head_sha, tuple(sorted(self.skipped_paths)), self.base_sha)
 
 
 def collect_api_pr_diff(
@@ -360,13 +457,9 @@ def collect_api_pr_diff(
 
     next_url: str | None = f"{pr_url}/files?per_page=100&page=1"
     seen_urls: set[str] = set()
-    seen_files: set[str] = set()
-    included: list[DiffFile] = []
-    skipped_paths: list[str] = []
-    total_bytes = estimated_tokens = redactions = pages = 0
-
-    def fail(reason: str) -> CollectedDiff:
-        return CollectedDiff("incomplete", reason, (), len(skipped_paths), total_bytes, estimated_tokens, redactions, None, resolved_sha, tuple(sorted(skipped_paths)))
+    pages = 0
+    acc = _DiffAcc(resolved_sha, base_sha, max_diff_bytes, max_files, max_input_tokens, frozenset({resolved_sha.lower(), *({base_sha.lower()} if base_sha else set())}), frozenset({resolved_sha.lower()}))
+    fail = acc.fail
 
     while next_url is not None:
         if not next_url or next_url in seen_urls:
@@ -382,54 +475,8 @@ def collect_api_pr_diff(
             return fail("diff_unavailable")
         if resp.status_code != 200 or not isinstance(payload, list):
             return fail("diff_too_large" if resp.status_code == 406 else "diff_unavailable")
-        for entry in payload:
-            fn = entry.get("filename") if isinstance(entry, Mapping) else None
-            st = entry.get("status") if isinstance(entry, Mapping) else None
-            if not (isinstance(fn, str) and fn and isinstance(st, str) and st) or fn in seen_files:
-                return fail("diff_unavailable")
-            prev = entry.get("previous_filename")
-            if st == "renamed" and not (isinstance(prev, str) and prev):
-                return fail("diff_unavailable")
-            prev_str = prev if isinstance(prev, str) and prev else None
-            # Fail closed if a rename crosses the .env secret-file boundary.
-            if prev_str and (_is_env_secret_path(fn) != _is_env_secret_path(prev_str)):
-                return fail("diff_unavailable")
-            contents_url = entry.get("contents_url")
-            if isinstance(contents_url, str):
-                try:
-                    refs = parse_qs(urlparse(contents_url).query).get("ref")
-                except ValueError:
-                    return fail("diff_unavailable")
-                allowed_refs = {resolved_sha, base_sha} if (st == "removed" and base_sha) else {resolved_sha}
-                if refs and refs[0] not in allowed_refs:
-                    return fail("diff_unavailable")
-            seen_files.add(fn)
-            if is_ignored_diff_path(fn, entry):
-                skipped_paths.append(fn)
-                continue
-            raw_patch = entry.get("patch")
-            zero_change = st in {"renamed", "added", "removed", "modified", "changed"} and all(is_strict_int(entry.get(k)) and entry.get(k) == 0 for k in ("changes", "additions", "deletions"))
-            if raw_patch is None:
-                if not zero_change:
-                    return fail("omitted_patch")
-                raw_patch = ""
-            elif not isinstance(raw_patch, str) or (raw_patch == "" and not zero_change):
-                return fail("omitted_patch")
-            if "\x00" in raw_patch:
-                return fail("diff_unavailable")
-            if not _patch_matches_line_counts(raw_patch, entry):
-                return fail("omitted_patch")
-            if len(included) >= max_files:
-                return fail("too_many_files")
-            redacted, count = redact_secrets(raw_patch)
-            redactions += count
-            total_bytes += max(len(raw_patch.encode("utf-8")), len(redacted.encode("utf-8")))
-            estimated_tokens += (len(fn) + len(st) + len(redacted) + 19) // 4
-            if total_bytes > max_diff_bytes:
-                return fail("diff_too_large")
-            if estimated_tokens > max_input_tokens:
-                return fail("token_cap_exceeded")
-            included.append(DiffFile(fn, st, redacted, hashlib.sha256(raw_patch.encode("utf-8")).hexdigest(), prev_str))
+        if failed := acc.ingest(payload):
+            return failed
         match = _NEXT_LINK_RE.search(next((v for k, v in resp.headers.items() if k.lower() == "link"), ""))
         next_url = match.group(1) if match else None
         if next_url:
@@ -441,14 +488,81 @@ def collect_api_pr_diff(
                 return fail("diff_unavailable")
 
     after_meta = _fetch_pr_metadata(pr_url, headers, transport, timeout)
-    if after_meta is None or after_meta != pr_meta or len(seen_files) != expected_changed_files:
+    if after_meta is None or after_meta != pr_meta or len(acc.seen_files) != expected_changed_files:
         return fail("diff_unavailable")
+    return acc.finalize()
 
-    identity_obj = {
-        "head_sha": resolved_sha,
-        "base_sha": base_sha or "",
-        "files": sorted((f.filename, f.status, f.patch_sha256, f.previous_filename or "") for f in included),
-        "skipped": sorted(skipped_paths),
-    }
-    diff_id = hashlib.sha256(json.dumps(identity_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")).hexdigest()
-    return CollectedDiff("complete", None, tuple(included), len(skipped_paths), total_bytes, estimated_tokens, redactions, diff_id, resolved_sha, tuple(sorted(skipped_paths)))
+
+def collect_api_compare_diff(
+    *, owner: str, repo: str, pr_number: int, base_sha: str, head_sha: str,
+    github_token: str | None = None, max_diff_bytes: int = 1_500_000, max_files: int = 100,
+    max_input_tokens: int = 100_000, api_base: str = "https://api.github.com",
+    transport: HttpTransport = default_http_transport, timeout: float = 15.0,
+) -> CollectedDiff:
+    """Collect an immutable (base_sha...head_sha) compare diff strictly in memory via GitHub REST API."""
+    if any(not is_strict_int(v) or v <= 0 for v in (max_diff_bytes, max_files, max_input_tokens)):
+        raise ValueError("diff limits must be positive integers")
+    valid_target = (
+        isinstance(owner, str) and isinstance(repo, str) and _SLUG_RE.match(owner) and _SLUG_RE.match(repo)
+        and owner not in {".", ".."} and repo not in {".", ".."} and is_strict_int(pr_number) and pr_number > 0
+        and is_https_url(api_base) and isinstance(base_sha, str) and bool(_FULL_SHA_RE.fullmatch(base_sha))
+        and isinstance(head_sha, str) and bool(_FULL_SHA_RE.fullmatch(head_sha))
+    )
+    if not valid_target:
+        return CollectedDiff("incomplete", "diff_unavailable")
+
+    def fail(reason: str) -> CollectedDiff:
+        return CollectedDiff("incomplete", reason, head_sha=head_sha, base_sha=base_sha)
+
+    headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "Cache-Control": "no-store"}
+    if github_token:
+        headers["Authorization"] = f"Bearer {github_token}"
+    try:
+        resp = transport("GET", f"{api_base.rstrip('/')}/repos/{owner}/{repo}/compare/{base_sha}...{head_sha}", headers, None, timeout)
+        payload = strict_json_loads(resp.body.decode("utf-8")) if resp.status_code == 200 else None
+    except (URLError, HTTPException, OSError, ValueError, UnicodeDecodeError):
+        return fail("diff_unavailable")
+    if resp.status_code in {404, 422, 406}:
+        return fail("diff_too_large" if resp.status_code == 406 else "sha_unavailable")
+    if resp.status_code != 200 or not isinstance(payload, Mapping):
+        return fail("diff_unavailable")
+    status, bc = payload.get("status"), payload.get("base_commit")
+    if ("status" in payload and (not isinstance(status, str) or status not in _COMPARE_STATUSES)) or not (isinstance(bc, Mapping) and isinstance(bc.get("sha"), str) and bc["sha"].lower() == base_sha.lower()):
+        return fail("diff_unavailable")
+    if "truncated" in payload and payload["truncated"] is not False:
+        return fail("diff_truncated" if payload["truncated"] is True else "diff_unavailable")
+    if "files" not in payload or payload["files"] is None:
+        return fail("diff_truncated")
+    files = payload["files"]
+    if not isinstance(files, list) or len(files) >= MAX_GITHUB_COMPARE_FILES:
+        return fail("too_many_files" if isinstance(files, list) else "diff_unavailable")
+
+    base_p, head_verified = urlparse(api_base), False
+    if "url" in payload:
+        raw_u = payload["url"]
+        cand = urlparse(raw_u) if isinstance(raw_u, str) and is_https_url(raw_u) else None
+        exp_path = f"{base_p.path.rstrip('/')}/repos/{owner}/{repo}/compare/{base_sha}...{head_sha}".lower()
+        if cand is None or (cand.scheme, cand.netloc) != (base_p.scheme, base_p.netloc) or cand.path.lower() != exp_path or cand.params or cand.query or cand.fragment:
+            return fail("diff_unavailable")
+        head_verified = True
+    total_commits = payload.get("total_commits")
+    if "total_commits" in payload and (not is_strict_int(total_commits) or total_commits < 0):
+        return fail("diff_unavailable")
+    if "commits" in payload:
+        commits = payload["commits"]
+        if not isinstance(commits, list) or any(not isinstance(c, Mapping) or not isinstance(c.get("sha"), str) or not _FULL_SHA_RE.fullmatch(c["sha"]) for c in commits) or (total_commits is not None and total_commits < len(commits)) or (not commits and files):
+            return fail("diff_unavailable")
+        if commits and (total_commits is None or total_commits == len(commits)):
+            if commits[-1]["sha"].lower() != head_sha.lower():
+                return fail("diff_unavailable")
+            head_verified = True
+    if files and (status in {"identical", "behind"} or total_commits == 0 or base_sha.lower() == head_sha.lower()):
+        return fail("diff_unavailable")
+    mb_sha: str | None = None
+    if "merge_base_commit" in payload:
+        mb = payload["merge_base_commit"]
+        if not (isinstance(mb, Mapping) and isinstance(mb.get("sha"), str) and _FULL_SHA_RE.fullmatch(mb["sha"])):
+            return fail("diff_unavailable")
+        mb_sha = mb["sha"]
+    acc = _DiffAcc(head_sha, base_sha, max_diff_bytes, max_files, max_input_tokens, frozenset({head_sha.lower(), base_sha.lower(), *({mb_sha.lower()} if mb_sha else set())}), frozenset({head_sha.lower()}))
+    return acc.ingest(files) or (acc.finalize() if (head_verified or acc.saw_head_ref) else acc.fail("diff_unavailable"))
