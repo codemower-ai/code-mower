@@ -58,20 +58,20 @@ class AgentRequestCliTests(unittest.TestCase):
         self.assertEqual((second["status"], second["applied"], second["idempotent_noop"], second["comment_id"], len(posts)), ("already_posted", False, True, 501, 1))
 
         prose_conflict = cli_mod.run_agent_request(_spec(verb="investigate", request_id="req_idem01", summary="check flaky test", message="Updated details"), apply=True, current_actor="owner", fetch_comments=lambda *_: list(stored), post_comment=fake_post)
-        self.assertEqual((prose_conflict["status"], prose_conflict["applied"], len(posts)), ("conflicting_duplicate", False, 1))
-
-        # Untrusted ambient actor fails closed; policy-authorized actor recognizes repo owner marker.
+        target_conflict = cli_mod.run_agent_request(_spec(verb="investigate", request_id="req_idem01", to_agent="claude-cli", to_vendor_family="anthropic"), apply=True, current_actor="owner", fetch_comments=lambda *_: list(stored), post_comment=fake_post)
+        self.assertEqual((prose_conflict["status"], target_conflict["status"], len(posts)), ("conflicting_duplicate", "conflicting_duplicate", 1))
         self._assert_cli_err("untrusted_actor", lambda: cli_mod.run_agent_request(_spec(request_id="req_own1"), apply=True, current_actor="random-collab", fetch_comments=lambda *_: [], post_comment=fake_post))
         owner_comment = {"id": 9, "user": {"login": "owner"}, "body": cli_mod.run_agent_request(_spec(request_id="req_own1"))["comment_body"], "html_url": "https://github.com/owner/app/issues/108#issuecomment-9"}
         auth_res = cli_mod.run_agent_request(_spec(request_id="req_own1"), apply=True, current_actor="auth-user", policy_config={"decisions": {"authorities": ["auth-user"]}}, fetch_comments=lambda *_: [owner_comment], post_comment=fake_post)
         self.assertEqual((auth_res["status"], auth_res["idempotent_noop"], len(posts)), ("already_posted", True, 1))
         self._assert_cli_err("missing_response", lambda: cli_mod.run_agent_request(_spec(action="resolve", request_id="req_idem01", verb="investigate"), apply=True, current_actor="owner", fetch_comments=lambda *_: list(stored), post_comment=fake_post))
+        self._assert_cli_err("invalid_supersede", lambda: cli_mod.run_agent_request(_spec(action="supersede", request_id="req_idem01", verb="investigate", revision=1), apply=True, current_actor="owner", fetch_comments=lambda *_: list(stored), post_comment=fake_post))
+        prog2 = {"id": 80, "user": {"login": "owner"}, "body": cli_mod.run_agent_request(_spec(action="progress", request_id="req_idem01", verb="investigate", seq=2))["comment_body"]}
+        self._assert_cli_err("stale_progress_seq", lambda: cli_mod.run_agent_request(_spec(action="progress", request_id="req_idem01", verb="investigate", seq=1), apply=True, current_actor="owner", fetch_comments=lambda *_: [*stored, prog2], post_comment=fake_post))
         for bad_act in ("ack", "respond"):
             self._assert_cli_err("missing_request", lambda bad_act=bad_act: cli_mod.run_agent_request(_spec(action=bad_act, request_id="req_orphan1"), apply=True, current_actor="owner", fetch_comments=lambda *_: [], post_comment=fake_post))
-        # Bogus companion cancel (wrong from_agent) must not block legitimate requester cancel.
         bogus_cancel = {"id": 88, "user": {"login": "owner"}, "body": cli_mod.run_agent_request(_spec(action="cancel", request_id="req_idem01", verb="investigate", from_agent="other-agent"))["comment_body"]}
-        canc_ok = cli_mod.run_agent_request(_spec(action="cancel", request_id="req_idem01", verb="investigate"), apply=True, current_actor="owner", fetch_comments=lambda *_: [*stored, bogus_cancel], post_comment=fake_post)
-        self.assertEqual((canc_ok["status"], canc_ok["applied"]), ("posted", True))
+        self.assertEqual(cli_mod.run_agent_request(_spec(action="cancel", request_id="req_idem01", verb="investigate"), apply=True, current_actor="owner", fetch_comments=lambda *_: [*stored, bogus_cancel], post_comment=fake_post)["status"], "posted")
 
     def test_implement_human_auth_gate_and_advisory_invariants(self) -> None:
         fail_post = mock.Mock(side_effect=AssertionError("unauthorized implement must not post"))
@@ -101,7 +101,12 @@ class AgentRequestCliTests(unittest.TestCase):
         self._assert_cli_err("missing_request", lambda: cli_mod.run_agent_request(_spec(action="respond", number=42, target_type="pr", verb="fix", request_id="req_fix1", head_sha=SHA_A, resolved_head_sha=SHA_B), apply=True, current_actor="owner", fetch_thread=lambda *_: {"target_type": "pr", "comments": [fix_req], "current_head_sha": SHA_A}, post_comment=mock.Mock()))
         self._assert_cli_err("missing_response", lambda: cli_mod.run_agent_request(_spec(action="resolve", number=42, target_type="pr", verb="fix", request_id="req_fix1", head_sha=SHA_A, resolved_head_sha=SHA_B), apply=True, current_actor="owner", fetch_thread=lambda *_: {"target_type": "pr", "comments": [fix_req, fix_resp], "current_head_sha": SHA_A}, post_comment=mock.Mock()))
         self.assertEqual(cli_mod.run_agent_request(_spec(action="resolve", number=42, target_type="pr", verb="fix", request_id="req_fix1", head_sha=SHA_A), apply=True, current_actor="owner", fetch_thread=lambda *_: {"target_type": "pr", "comments": [fix_req, fix_resp], "current_head_sha": SHA_B}, post_comment=lambda *_: {"id": 3, "html_url": "https://github.com/owner/app/issues/42#issuecomment-3"})["status"], "posted")
-        self._assert_cli_err("stale_head_sha", lambda: cli_mod.run_agent_request(_spec(number=42, target_type="pr", verb="verify", head_sha=SHA_A), apply=True, current_actor="owner", fetch_thread=lambda *_: {"target_type": "pr", "comments": [], "current_head_sha": SHA_B}, post_comment=mock.Mock()))
+        for v in ("fix", "verify"):
+            self._assert_cli_err("stale_head_sha", lambda v=v: cli_mod.run_agent_request(_spec(number=42, target_type="pr", verb=v, head_sha=SHA_A), apply=True, current_actor="owner", fetch_thread=lambda *_: {"target_type": "pr", "comments": [], "current_head_sha": SHA_B}, post_comment=mock.Mock()))
+        # Issue-scoped verify can respond and resolve without a PR head SHA.
+        iv_req = {"id": 1, "user": {"login": "owner"}, "body": cli_mod.run_agent_request(_spec(verb="verify", request_id="req_iv1", head_sha=SHA_A))["comment_body"]}
+        iv_resp = {"id": 2, "user": {"login": "owner"}, "body": cli_mod.run_agent_request(_spec(action="respond", verb="verify", request_id="req_iv1", head_sha=SHA_A), apply=True, current_actor="owner", fetch_thread=lambda *_: {"target_type": "issue", "comments": [iv_req], "current_head_sha": None}, post_comment=lambda *_: {"id": 2, "html_url": "https://github.com/owner/app/issues/108#issuecomment-2"})["comment_body"]}
+        self.assertEqual(cli_mod.run_agent_request(_spec(action="resolve", verb="verify", request_id="req_iv1", head_sha=SHA_A), apply=True, current_actor="owner", fetch_thread=lambda *_: {"target_type": "issue", "comments": [iv_req, iv_resp], "current_head_sha": None}, post_comment=lambda *_: {"id": 3, "html_url": "https://github.com/owner/app/issues/108#issuecomment-3"})["status"], "posted")
         self._assert_cli_err("target_type_mismatch", lambda: cli_mod.run_agent_request(_spec(number=42, target_type="issue"), apply=True, current_actor="owner", fetch_thread=lambda *_: {"target_type": "pr", "comments": []}, post_comment=mock.Mock()))
 
         with mock.patch.object(cli_mod, "_gh_json", side_effect=[{"number": 108, "comments": 5, "body": ""}, [{"id": 1, "body": "x"}]]), self.assertRaisesRegex(RuntimeError, "incomplete comment history"):
@@ -138,7 +143,7 @@ class AgentRequestCliTests(unittest.TestCase):
             ({"message": "bad --> marker"}, "embedded_html_comment_delimiter"),
             ({"summary": "token ghp_1234567890abcdefghij1234567890abcdef"}, "redacted_secret_or_path"),
             ({"summary": "Authorization: Basic dXNlcjpwYXNz"}, "redacted_secret_or_path"),
-            ({"summary": '{"password": "supersecret123"}'}, "redacted_secret_or_path"),
+            ({"summary": '{"password": "my secret phrase"}'}, "redacted_secret_or_path"),
             ({"summary": "X-API-Key: mysecretvalue123"}, "redacted_secret_or_path"),
             ({"message": "path /opt/dev/secret.txt"}, "redacted_secret_or_path"),
             ({"summary": "x" * 4200}, "payload_too_large"),

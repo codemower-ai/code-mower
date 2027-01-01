@@ -24,7 +24,7 @@ MAX_COMMENT_PAGES, _ROUNDTRIP_AUTHOR, _GH_TIMEOUT = 10, "code-mower-selfcheck", 
 _SPEC_STR_FIELDS = ("repo", "target_type", "verb", "from_agent", "to_agent", "to_vendor_family", "request_id", "head_sha", "resolved_head_sha", "decision_ref", "handoff_ref", "summary", "message", "created_at")
 _TEXT_SECRET_FIELDS = frozenset({"decision_ref", "handoff_ref", "summary", "message"})
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z", re.IGNORECASE)
-_EXTRA_CRED_RE = re.compile(r"(?:\bBasic\s+[A-Za-z0-9._+/=-]{8,}|\b[A-Za-z0-9_-]*(?:api[_-]?key|token|secret|password|passwd|credential|authorization)['\"]?\s*[:=]\s*['\"]?(?:(?:Bearer|Token|Basic|ApiKey)\s+)?[^\s'\",}]{6,}|\bsk_(?:live|test)_[A-Za-z0-9_-]{12,}|\bglpat-[A-Za-z0-9_-]{12,}|\bnpm_[A-Za-z0-9_]{12,}|\bpypi-[A-Za-z0-9_-]{16,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})", re.IGNORECASE)
+_EXTRA_CRED_RE = re.compile(r"(?:\bBasic\s+[A-Za-z0-9._+/=-]{8,}|\b[A-Za-z0-9_-]*(?:api[_-]?key|token|secret|password|passwd|credential|authorization)['\"]?\s*[:=]\s*(?:\"[^\"\r\n]{6,}\"|'[^'\r\n]{6,}'|(?:(?:Bearer|Token|Basic|ApiKey)\s+)?[^\s'\",}]{6,})|\bsk_(?:live|test)_[A-Za-z0-9_-]{12,}|\bglpat-[A-Za-z0-9_-]{12,}|\bnpm_[A-Za-z0-9_]{12,}|\bpypi-[A-Za-z0-9_-]{16,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})", re.IGNORECASE)
 CommentFetcher, ThreadFetcher = Callable[[str, int], Sequence[Mapping[str, Any]]], Callable[[str, int], Mapping[str, Any]]
 CommentPoster, ActorFetcher = Callable[[str, int, str], Mapping[str, Any]], Callable[[], str]
 
@@ -254,21 +254,17 @@ def build_agent_request_envelope(spec: AgentRequestSpec, *, fleet_config: Path |
     _fail_if(spec.created_at is not None and ts is None, "invalid_created_at", "created_at must be ISO-8601 with timezone")
 
     payload: dict[str, Any] = {
-        "schema": ar.AGENT_REQUEST_SCHEMA, "kind": kind, "request_id": clean_rid, "revision": spec.revision,
-        "verb": spec.verb, "repo": norm_repo,
+        "schema": ar.AGENT_REQUEST_SCHEMA, "kind": kind, "request_id": clean_rid, "revision": spec.revision, "verb": spec.verb, "repo": norm_repo,
         "target": {"type": spec.target_type, "number": spec.number, "head_sha": norm_head if spec.head_sha is None or norm_head else spec.head_sha},
-        "from_agent": clean_from, "to_agent": clean_to, "to_vendor_family": resolved_vf,
+        "from_agent": clean_from, "to_agent": clean_to, "to_vendor_family": resolved_vf, "created_at": ts,
         "decision_ref": spec.decision_ref.strip() or None if isinstance(spec.decision_ref, str) else None,
         "handoff_ref": spec.handoff_ref.strip() or None if isinstance(spec.handoff_ref, str) else None,
-        "created_at": ts,
-        **({"seq": spec.seq} if spec.seq is not None else {}),
-        **({"resolved_head_sha": norm_res} if norm_res is not None else {}),
+        **({"seq": spec.seq} if spec.seq is not None else {}), **({"resolved_head_sha": norm_res} if norm_res is not None else {}),
         **({"summary": spec.summary.strip()} if isinstance(spec.summary, str) and spec.summary.strip() else {}),
     }
     _fail_if(ar._has_html_delim(payload), "embedded_html_comment_delimiter", "payload contains forbidden HTML delimiters")
     payload_json = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
     _fail_if(len(payload_json.encode("utf-8")) > ar.MAX_MARKER_PAYLOAD_BYTES, "payload_too_large", f"envelope exceeds {ar.MAX_MARKER_PAYLOAD_BYTES} bytes")
-
     prose = spec.message.strip() if isinstance(spec.message, str) and spec.message.strip() else _default_prose(payload)
     comment_body = f"{prose}\n\n{ar.MARKER_V1_PREFIX}\n{payload_json}\n{ar.MARKER_SUFFIX}"
     parsed = ar.parse_agent_request_markers(comment_body, author=_ROUNDTRIP_AUTHOR, trusted_authors=(_ROUNDTRIP_AUTHOR,))
@@ -279,24 +275,14 @@ def build_agent_request_envelope(spec: AgentRequestSpec, *, fleet_config: Path |
 
 
 def _base_result(record: ar.AgentRequestRecord, comment_body: str, *, status: str, applied: bool, **extra: Any) -> dict[str, Any]:
-    return {
-        "status": status, "applied": applied, "repo": record.repo, "number": record.target.number, "target_type": record.target.type,
-        "request_id": record.request_id, "revision": record.revision, "kind": record.kind, "verb": record.verb,
-        "from_agent": record.from_agent, "to_agent": record.to_agent, "to_vendor_family": record.to_vendor_family,
-        "dedup_key": list(record.dedup_key), "comment_body": comment_body, "repo_write_scope": record.repo_write_scope,
-        "allows_builder_label": record.allows_builder_label, "labels_applied": [], "grants_execution_authority": False,
-        "grants_merge_authority": False, **extra,
-    }
+    return {"status": status, "applied": applied, "repo": record.repo, "number": record.target.number, "target_type": record.target.type, "request_id": record.request_id, "revision": record.revision, "kind": record.kind, "verb": record.verb, "from_agent": record.from_agent, "to_agent": record.to_agent, "to_vendor_family": record.to_vendor_family, "dedup_key": list(record.dedup_key), "comment_body": comment_body, "repo_write_scope": record.repo_write_scope, "allows_builder_label": record.allows_builder_label, "labels_applied": [], "grants_execution_authority": False, "grants_merge_authority": False, **extra}
 
 
 def run_agent_request(
-    spec: AgentRequestSpec, *, human_authorized: bool = False, fleet_config: Path | None = None,
-    agents: Mapping[str, ws.FleetAgentEntry] | None = None, apply: bool = False,
-    trusted_authors: Iterable[str] | None = None, current_actor: str | None = None,
-    policy_config: Mapping[str, Any] | None = None, workspace_root: Path | None = None,
-    current_head_sha: str | None = None, fetch_comments: CommentFetcher | None = None,
-    fetch_thread: ThreadFetcher | None = None, post_comment: CommentPoster | None = None,
-    actor_fetcher: ActorFetcher | None = None,
+    spec: AgentRequestSpec, *, human_authorized: bool = False, fleet_config: Path | None = None, agents: Mapping[str, ws.FleetAgentEntry] | None = None,
+    apply: bool = False, trusted_authors: Iterable[str] | None = None, current_actor: str | None = None, policy_config: Mapping[str, Any] | None = None,
+    workspace_root: Path | None = None, current_head_sha: str | None = None, fetch_comments: CommentFetcher | None = None,
+    fetch_thread: ThreadFetcher | None = None, post_comment: CommentPoster | None = None, actor_fetcher: ActorFetcher | None = None,
 ) -> dict[str, Any]:
     """Preview (default) or idempotently apply a code_mower.agentRequest.v1 comment."""
     record, comment_body, agents_map, registry = build_agent_request_envelope(spec, fleet_config=fleet_config, agents=agents)
@@ -361,16 +347,25 @@ def run_agent_request(
 
         if matching_comment is not None:
             return _base_result(record, comment_body, status="already_posted", applied=False, idempotent_noop=True, comment_id=matching_comment.get("id"), comment_url=matching_comment.get("html_url"))
-        if record.kind == "request" and record.verb == "verify" and record.target.type == "pr":
-            _fail_if(live_head_sha is None or record.target.head_sha != live_head_sha, "stale_head_sha", "verify on a PR requires --head-sha matching live PR head", request_id=rid)
+        eff_head = record.target.head_sha if record.verb == "verify" and record.target.type == "issue" else live_head_sha
+        cur = ar.reconstruct_agent_requests(existing_items, repo=record.repo, target_type=record.target.type, target_number=record.target.number, current_head_sha=eff_head, trusted_authors=trusted_set, agents=agents_map or None).by_id(record.request_id)
+        if record.kind == "request":
+            if cur is not None and any(r.kind == "request" for r in cur.records) and cur.revision >= record.revision:
+                return _base_result(record, comment_body, status="conflicting_duplicate", applied=False, idempotent_noop=False)
+            if record.verb in ar.HEAD_SHA_REQUIRED_VERBS and record.target.type == "pr":
+                _fail_if(live_head_sha is None or record.target.head_sha != live_head_sha, "stale_head_sha", f"{record.verb} on a PR requires --head-sha matching live PR head", request_id=rid)
+        elif record.kind == "supersede":
+            ok_sup = cur is not None and any(r.kind == "request" for r in cur.records) and cur.state not in ar.TERMINAL_STATES and record.revision > cur.revision and (cur.from_agent, cur.to_agent) == (record.from_agent, record.to_agent)
+            _fail_if(not ok_sup, "invalid_supersede", "supersede requires an active originating request with lower revision and matching agents", request_id=rid)
         elif record.kind in {"ack", "progress", "response", "decline", "needs_owner", "cancel"}:
-            cur = ar.reconstruct_agent_requests(existing_items, repo=record.repo, target_type=record.target.type, target_number=record.target.number, current_head_sha=live_head_sha, trusted_authors=trusted_set, agents=agents_map or None).by_id(record.request_id)
-            sha_ok = cur is not None and (record.verb not in ar.HEAD_SHA_REQUIRED_VERBS or (cur.target.head_sha == record.target.head_sha and (record.kind != "response" or (live_head_sha is not None and (record.resolved_head_sha == live_head_sha if record.verb == "fix" else record.target.head_sha == live_head_sha)))))
+            sha_ok = cur is not None and (record.verb not in ar.HEAD_SHA_REQUIRED_VERBS or (cur.target.head_sha == record.target.head_sha and (record.kind != "response" or record.target.type != "pr" or (live_head_sha is not None and (record.resolved_head_sha == live_head_sha if record.verb == "fix" else record.target.head_sha == live_head_sha)))))
             ok_comp = cur is not None and any(r.kind == "request" for r in cur.records) and cur.state not in ar.TERMINAL_STATES and not (record.kind in {"ack", "progress"} and cur.state == "needs_owner") and sha_ok and (cur.revision, cur.verb, cur.from_agent, cur.to_agent, cur.to_vendor_family) == (record.revision, record.verb, record.from_agent, record.to_agent, record.to_vendor_family)
             _fail_if(not ok_comp, "missing_request", f"cannot post {record.kind!r} without an active matching 'request' on this thread", request_id=rid)
+            if record.kind == "progress" and record.seq is not None and cur is not None:
+                _fail_if(record.seq <= (max_seq := max((r.seq for r in cur.records if r.kind == "progress" and r.seq is not None), default=0)), "stale_progress_seq", f"progress --seq {record.seq} must exceed {max_seq}", request_id=rid)
         elif record.kind == "resolve":
             sim_item = {"id": 2**52, "user": {"login": eff_actor or sorted(trusted_set)[0]}, "body": comment_body, "created_at": "9999-12-31T23:59:59Z"}
-            after = ar.reconstruct_agent_requests([*existing_items, sim_item], repo=record.repo, target_type=record.target.type, target_number=record.target.number, current_head_sha=live_head_sha, trusted_authors=trusted_set, agents=agents_map or None).by_id(record.request_id)
+            after = ar.reconstruct_agent_requests([*existing_items, sim_item], repo=record.repo, target_type=record.target.type, target_number=record.target.number, current_head_sha=eff_head, trusted_authors=trusted_set, agents=agents_map or None).by_id(record.request_id)
             ok_resolve = after is not None and after.cleanly_resolved and (after.revision, after.verb, after.from_agent, after.to_agent, after.to_vendor_family) == (record.revision, record.verb, record.from_agent, record.to_agent, record.to_vendor_family)
             _fail_if(not ok_resolve, "missing_response", "cannot post 'resolve' unless lifecycle reader cleanly resolves against live thread state", request_id=rid)
         posted = (post_comment or _gh_post_issue_comment)(record.repo, record.target.number, comment_body)
