@@ -47,7 +47,7 @@ _LAZY_BOUNDARY_EDGES: dict[str, frozenset[str]] = {
 _PARSE_CACHE_MAX = 2048
 _PARSE_CACHE: dict[tuple[bytes, str, str, tuple[object, ...]], tuple[frozenset[str], frozenset[str], frozenset[str], bool]] = {}
 ALLOWED_EXCLUDE_TEST_PREFIXES = (
-    "test_acp", "test_board", "test_context_graph", "test_devin",
+    "test_acp", "test_context_graph", "test_devin",
     "test_github_app", "test_jira", "test_release_campaigns", "test_slack",
 )
 _ALLOWED_EXCLUDE_PREFIX_SET = frozenset(ALLOWED_EXCLUDE_TEST_PREFIXES)

@@ -19,7 +19,7 @@ SPEC.loader.exec_module(classifier)
 
 SHA, ZERO_SHA = "a" * 40, "0" * 40
 ALL_PREFIXES = (
-    "test_acp", "test_board", "test_context_graph", "test_devin",
+    "test_acp", "test_context_graph", "test_devin",
     "test_github_app", "test_jira", "test_release_campaigns", "test_slack",
 )
 
@@ -39,17 +39,16 @@ def _build_synthetic_repo(root: Path) -> None:
     for rel, content in {
         "src/code_mower/__init__.py": '__version__ = "3.0.0"\n', "src/code_mower/isolated.py": "VALUE = 1\n",
         "src/code_mower/versioning.py": "VER = 1\n", "src/code_mower/cli.py": "from . import versioning\n",
-        "src/code_mower/board_helper.py": "B = 1\n", "src/code_mower/sandbox_helper.py": "S = 1\n",
+        "src/code_mower/slack_helper.py": "S_HELP = 1\n", "src/code_mower/sandbox_helper.py": "S = 1\n",
         "src/code_mower/jira_dep.py": "DEP = 1\n", "src/code_mower/plugins/__init__.py": "",
         "src/code_mower/jira_cloud.py": "import importlib\nfrom . import jira_dep\nPKG = 'code_mower.plugins'\ndef load(): return importlib.import_module(f'{PKG}.p1')\n",
         "src/code_mower/plugins/p1.py": "P = 1\n", "src/code_mower/acp/__init__.py": "from .client import run\n",
-        "src/code_mower/acp/client.py": "def run(): return 1\n", "src/code_mower/slack_ingress.py": "X = 1\n",
+        "src/code_mower/acp/client.py": "def run(): return 1\n", "src/code_mower/slack_ingress.py": "from . import slack_helper\nX = slack_helper.S_HELP\n",
         "src/code_mower/context_graph.py": "from . import sandbox_helper\n", "src/code_mower/release_campaigns.py": "R = 1\n",
         "src/code_mower/devin_review.py": "D = 1\n", "src/code_mower/github_app/__init__.py": "from .reconciler import X\n",
         "src/code_mower/github_app/reconciler.py": "X = 1\n",
         "src/code_mower/policy_profiles.py": "def helper():\n    from .github_app.reconciler import X\n    return X\n",
         "scripts/rehearse_release.py": "Y = 1\n",
-        "tests/test_board.py": "from code_mower import board_helper\n",
         "tests/test_acp_client.py": "from code_mower.acp import run\n", "tests/test_context_graph_lifecycle.py": "import code_mower.context_graph\n",
         "tests/test_devin_review.py": "from code_mower import devin_review\n", "tests/test_github_app.py": "from code_mower.github_app import reconciler\n",
         "tests/test_jira_cloud.py": "from code_mower import jira_cloud\n", "tests/test_release_campaigns.py": "from code_mower import release_campaigns\n",
@@ -100,8 +99,6 @@ class ClassifyCiScopeTests(unittest.TestCase):
         ):
             sc_startup = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", startup_path)), REPO_ROOT)
             self.assertTrue(sc_startup.run_release_rehearsal, msg=startup_path)
-        sc_board = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/board.py")), REPO_ROOT)
-        self.assertTrue(not sc_board.run_board and "test_board" not in sc_board.exclude_test_prefixes)
         sc_added_req = classifier.classify_raw_diff_scope(_raw_diff(("000000", "100644", "A", "src/code_mower/container_entrypoint.py")), REPO_ROOT)
         self.assertEqual((sc_added_req.run_board, sc_added_req.run_graph_containment, sc_added_req.run_release_rehearsal, sc_added_req.exclude_test_prefixes), (False, False, True, ()))
         with tempfile.TemporaryDirectory() as td:
@@ -118,7 +115,7 @@ class ClassifyCiScopeTests(unittest.TestCase):
             self.assertEqual((sc_bad_rel.run_board, sc_bad_rel.run_graph_containment, sc_bad_rel.run_release_rehearsal), (False, False, True))
             (repo / "release.yml").unlink()
             for path, jobs, excluded in (
-                ("src/code_mower/board_helper.py", (False, False, False), _without("test_board")),
+                ("src/code_mower/slack_helper.py", (False, False, False), _without("test_slack")),
                 ("src/code_mower/sandbox_helper.py", (False, True, False), _without("test_context_graph")),
                 ("src/code_mower/versioning.py", (False, False, True), ALL_PREFIXES),
                 ("src/code_mower/jira_dep.py", (False, False, False), _without("test_jira")),
@@ -129,15 +126,15 @@ class ClassifyCiScopeTests(unittest.TestCase):
                 sc = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", path)), repo)
                 self.assertEqual((sc.docs_only, sc.run_board, sc.run_graph_containment, sc.run_release_rehearsal, sc.exclude_test_prefixes), (False, *jobs, excluded), msg=path)
             # Lazy boundary prunes function-local edge, but fails closed if promoted to top-level or boundary modified.
-            (repo / "src" / "code_mower" / "board_helper.py").write_text("from . import policy_profiles\nB = 1\n", encoding="utf-8")
+            (repo / "src" / "code_mower" / "slack_helper.py").write_text("from . import policy_profiles\nS_HELP = 1\n", encoding="utf-8")
             sc_lazy = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/github_app/reconciler.py")), repo)
             self.assertEqual((sc_lazy.run_board, sc_lazy.exclude_test_prefixes), (False, _without("test_github_app")))
             sc_boundary_mod = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/policy_profiles.py")), repo)
-            self.assertEqual((sc_boundary_mod.run_board, sc_boundary_mod.exclude_test_prefixes), (False, _without("test_board")))
+            self.assertEqual((sc_boundary_mod.run_board, sc_boundary_mod.exclude_test_prefixes), (False, _without("test_slack")))
             (repo / "src" / "code_mower" / "policy_profiles.py").write_text("from .github_app.reconciler import X\n", encoding="utf-8")
             sc_top_fail_closed = classifier.classify_raw_diff_scope(_raw_diff(("100644", "100644", "M", "src/code_mower/github_app/reconciler.py")), repo)
-            self.assertEqual((sc_top_fail_closed.run_board, sc_top_fail_closed.exclude_test_prefixes), (False, _without("test_board", "test_github_app")))
-            (repo / "src" / "code_mower" / "board_helper.py").write_text("B = 1\n", encoding="utf-8")
+            self.assertEqual((sc_top_fail_closed.run_board, sc_top_fail_closed.exclude_test_prefixes), (False, _without("test_slack", "test_github_app")))
+            (repo / "src" / "code_mower" / "slack_helper.py").write_text("S_HELP = 1\n", encoding="utf-8")
             # Lazy cli boundary prunes function-local subcommand import, but fails closed on cli edit or top-level import.
             (repo / "src" / "code_mower" / "cli.py").write_text("from . import versioning\ndef load():\n    from . import github_app\n    return github_app\n", encoding="utf-8")
             (repo / "tests" / "test_context_graph_lifecycle.py").write_text("import code_mower.cli\nimport code_mower.context_graph\n", encoding="utf-8")

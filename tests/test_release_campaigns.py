@@ -26,7 +26,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from code_mower import (
-    board,
     campaign_adapters,
     file_locks,
     provider_credentials,
@@ -2353,10 +2352,11 @@ class ReleaseCampaignTests(unittest.TestCase):
                 apply=False,
             )
 
-            cfg = board.BoardConfig(repo="owner/repo", repo_path=str(repo_path))
-            payload = board.release_campaigns_payload(cfg)
+            payload = release_campaigns.release_campaigns_board_payload(
+                campaigns_dir=campaigns_dir,
+            )
 
-            self.assertEqual(payload["schema"], board.BOARD_RELEASE_CAMPAIGNS_SCHEMA)
+            self.assertEqual(payload["schema"], release_campaigns.BOARD_RELEASE_CAMPAIGNS_SCHEMA)
             self.assertTrue(payload["available"])
             self.assertEqual(len(payload["campaigns"]), 1)
 
@@ -2448,8 +2448,9 @@ class ReleaseCampaignTests(unittest.TestCase):
                     json.dump(campaign, fh)
 
             before = sorted(f.read_text(encoding="utf-8") for f in campaigns_dir.glob("*.json"))
-            cfg = board.BoardConfig(repo="owner/repo", repo_path=str(repo_path))
-            payload = board.release_campaigns_payload(cfg)
+            payload = release_campaigns.release_campaigns_board_payload(
+                campaigns_dir=campaigns_dir,
+            )
 
             self.assertTrue(payload["available"])
             self.assertEqual(len(payload["campaigns"]), 2)
@@ -2484,7 +2485,12 @@ class ReleaseCampaignTests(unittest.TestCase):
             self.assertEqual(payload["card_count"], 8)
 
             # Deterministic across repeated reads, and read-only on disk.
-            self.assertEqual(payload, board.release_campaigns_payload(cfg))
+            self.assertEqual(
+                payload,
+                release_campaigns.release_campaigns_board_payload(
+                    campaigns_dir=campaigns_dir,
+                ),
+            )
             after = sorted(f.read_text(encoding="utf-8") for f in campaigns_dir.glob("*.json"))
             self.assertEqual(before, after)
 
@@ -13213,7 +13219,7 @@ class CheckpointedLocalAdapterBoardProjectionTests(unittest.TestCase):
             self.assertEqual(card["state"], "queued")
 
     def test_board_release_campaigns_payload_projects_running_card(self) -> None:
-        """board.release_campaigns_payload surfaces the running card projection."""
+        """release_campaigns_board_payload surfaces the running card projection."""
         with tempfile.TemporaryDirectory() as tmp:
             repo_path = Path(tmp)
             campaigns_dir = repo_path / ".code-mower" / "campaigns"
@@ -13229,8 +13235,9 @@ class CheckpointedLocalAdapterBoardProjectionTests(unittest.TestCase):
             provider_entry["state"] = "queued"
             release_campaigns.save_campaign(campaign, campaigns_dir)
 
-            cfg = board.BoardConfig(repo="owner/repo", repo_path=str(repo_path))
-            payload = board.release_campaigns_payload(cfg)
+            payload = release_campaigns.release_campaigns_board_payload(
+                campaigns_dir=campaigns_dir,
+            )
             card = payload["campaigns"][0]["cards"][0]
             self.assertEqual(card["provider"], "codex")
             self.assertEqual(card["state"], "running")
