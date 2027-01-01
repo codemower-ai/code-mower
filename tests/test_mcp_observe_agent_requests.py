@@ -354,9 +354,16 @@ class McpObserveAgentRequestsTests(unittest.TestCase):
         }
         st_spoof = mar.mower_request_status(repo="owner/app", number=42, thread_fetcher=lambda _r, _n: pr_spoof, now=base + timedelta(minutes=180))
         self.assertEqual((st_spoof["request"]["escalation"]["classification"], st_spoof["request"]["escalation"]["reason"]), ("potentially_stalled", "unacknowledged"))
-        # Malformed check_runs fails closed on coverage.complete instead of silently dropping entries.
-        st_bad_cr = mar.mower_request_status(repo="owner/app", number=42, thread_fetcher=lambda _r, _n: {**pr_waiting, "check_runs": ["bad"]}, now=base + timedelta(minutes=10))
+        # Malformed check_runs/statuses (missing status/context or non-dict) fail closed on coverage.complete; overlapping newer rerun beats older completed failure.
+        st_bad_cr = mar.mower_request_status(repo="owner/app", number=42, thread_fetcher=lambda _r, _n: {**pr_waiting, "check_runs": [{"id": 1, "name": "ci / test", "status": "bogus"}]}, now=base + timedelta(minutes=10))
         self.assertEqual((st_bad_cr["coverage"]["complete"], st_bad_cr["coverage"]["reason"]), (False, "truncated"))
+        st_overlap = mar.mower_request_status(repo="owner/app", number=42, thread_fetcher=lambda _r, _n: {**pr_waiting, "check_runs": [audit_cr(42, "completed", id=10, conclusion="failure", started_at=iso(5), completed_at=iso(20)), audit_cr(42, "in_progress", id=11, started_at=iso(15), completed_at=None)]}, now=base + timedelta(minutes=180))
+        self.assertEqual((st_overlap["request"]["escalation"]["classification"], st_overlap["request"]["escalation"]["reason"]), ("transient_waiting", "active_ci_or_audit"))
+        # Policy required_checks scopes CI pending checks (ignoring optional lint); unconfigured falls back to active_ci_unscoped.
+        pr_ci = {**pr_waiting, "check_runs": [{"id": 4, "name": "optional-lint", "status": "in_progress", "head_sha": SHA_A}]}
+        st_opt = mar.mower_request_status(repo="owner/app", number=42, thread_fetcher=lambda _r, _n: pr_ci, policy_fetcher=lambda _r: {"branch_protection": {"required_checks": ["ci / test"]}}, now=base + timedelta(minutes=180))
+        st_unsc = mar.mower_request_status(repo="owner/app", number=42, thread_fetcher=lambda _r, _n: pr_ci, now=base + timedelta(minutes=180))
+        self.assertEqual((st_opt["request"]["escalation"]["classification"], st_unsc["request"]["escalation"]["classification"], st_unsc["request"]["escalation"]["reason"]), ("potentially_stalled", "transient_waiting", "active_ci_unscoped"))
 
         # 2. Active ack/progress (or recent commit push) within window -> transient_in_progress; past threshold -> potentially_stalled; rev>=2 fix with single failure stays in progress.
         pr_prog = {
@@ -371,7 +378,7 @@ class McpObserveAgentRequestsTests(unittest.TestCase):
         self.assertEqual((st_prog["request"]["escalation"]["classification"], st_prog["request"]["escalation"]["reason"], st_prog["request"]["escalation"]["escalate_to_owner"], st_prog["request"]["escalation"]["threshold_minutes"]), ("transient_in_progress", "active_progress", False, 120))
         st_prog_stale = mar.mower_request_status(repo="owner/app", number=43, thread_fetcher=lambda _r, _n: pr_prog, now=base + timedelta(minutes=131))
         self.assertEqual((st_prog_stale["request"]["escalation"]["classification"], st_prog_stale["request"]["escalation"]["reason"], st_prog_stale["request"]["escalation"]["escalate_to_owner"]), ("potentially_stalled", "inactive_progress", False))
-        st_pushed = mar.mower_request_status(repo="owner/app", number=43, thread_fetcher=lambda _r, _n: {**pr_prog, "head_pushed_at": iso(125)}, now=base + timedelta(minutes=131))
+        st_pushed = mar.mower_request_status(repo="owner/app", number=43, thread_fetcher=lambda _r, _n: {**pr_prog, "check_runs": [audit_cr(43, "completed", conclusion="failure", started_at=iso(125), completed_at=iso(126))]}, now=base + timedelta(minutes=131))
         self.assertEqual(st_pushed["request"]["escalation"]["classification"], "transient_in_progress")
 
         # 3. Unacknowledged past per-verb threshold (60m advisory vs 120m implement) -> potentially_stalled (unacknowledged) vs waiting_ack; NEVER escalates to owner.
@@ -431,61 +438,32 @@ class McpObserveAgentRequestsTests(unittest.TestCase):
         st_closed = mar.mower_request_status(repo="owner/app", number=71, thread_fetcher=lambda _r, _n: {"number": 71, "target_type": "pr", "state": "closed", "current_head_sha": SHA_A, "comments": [_comment(_marker(_payload(request_id="req_cl", kind="needs_owner", target={"type": "pr", "number": 71, "head_sha": None}, created_at=iso(0))), author="owner", cid=1)]}, now=base + timedelta(hours=5))
         self.assertEqual((st_closed["request"]["escalation"]["classification"], st_closed["request"]["escalation"]["escalate_to_owner"]), ("terminal", False))
 
-        # 6. Live fetchers query filter=all check-runs, statuses, and head commit for open marked PRs; fail closed on API errors; skip unmarked PRs.
+        # 6. Live fetchers query filter=all check-runs & statuses for open marked PRs; fail closed on check-runs error; skip unmarked PRs.
         seen_eps: list[str] = []
-
-        def _gh_pr_mock(ep: str):
-            seen_eps.append(ep)
-            if ep == "repos/owner/app/issues/80":
-                return {"number": 80, "title": "Marked PR", "state": "open", "comments": 1, "pull_request": {}, "labels": []}
-            if ep.startswith("repos/owner/app/issues/80/comments"):
-                return [_comment(_marker(_payload(request_id="req_live", verb="fix", target={"type": "pr", "number": 80, "head_sha": SHA_A}, created_at=iso(0))), author="owner", cid=1)]
-            if ep == "repos/owner/app/pulls/80":
-                return {"head": {"sha": SHA_A}, "base": {"repo": {"id": 888}}}
-            if ep == f"repos/owner/app/commits/{SHA_A}/check-runs?filter=all&per_page=100":
-                return {"total_count": 1, "check_runs": [audit_cr(80, "queued", id=9)]}
-            if ep == f"repos/owner/app/commits/{SHA_A}/statuses?per_page=100":
-                return []
-            raise RuntimeError("boom")
-
-        with patch.object(mar, "_gh_get_json", side_effect=_gh_pr_mock):
+        live_routes = {
+            "repos/owner/app/issues/80": {"number": 80, "title": "Marked PR", "state": "open", "comments": 1, "pull_request": {}, "labels": []},
+            "repos/owner/app/issues/80/comments?per_page=100&page=1": [_comment(_marker(_payload(request_id="req_live", verb="fix", target={"type": "pr", "number": 80, "head_sha": SHA_A}, created_at=iso(0))), author="owner", cid=1)],
+            "repos/owner/app/pulls/80": {"head": {"sha": SHA_A}, "base": {"repo": {"id": 888}}, "updated_at": iso(0)},
+            f"repos/owner/app/commits/{SHA_A}/check-runs?filter=all&per_page=100": {"total_count": 1, "check_runs": [audit_cr(80, "queued", id=9)]},
+            f"repos/owner/app/commits/{SHA_A}/statuses?per_page=100": [],
+            "repos/owner/app/issues/81": {"number": 81, "title": "Err CR", "state": "open", "comments": 0, "pull_request": {}, "user": {"login": "owner"}, "body": _marker(_payload(request_id="req_e", verb="fix", target={"type": "pr", "number": 81, "head_sha": SHA_A}, created_at=iso(0)))},
+            "repos/owner/app/issues/81/comments?per_page=100&page=1": [],
+            "repos/owner/app/pulls/81": {"head": {"sha": SHA_A}},
+            "repos/owner/app/issues/82": {"number": 82, "title": "No marker PR", "state": "open", "comments": 0, "pull_request": {}, "body": "plain"},
+            "repos/owner/app/issues/82/comments?per_page=100&page=1": [],
+            "repos/owner/app/pulls/82": {"head": {"sha": SHA_A}},
+        }
+        with patch.object(mar, "_gh_get_json", side_effect=lambda ep: (seen_eps.append(ep), live_routes[ep])[1]):
             live_st = mar.mower_request_status(repo="owner/app", number=80, now=base + timedelta(hours=4))
-        self.assertIn(f"repos/owner/app/commits/{SHA_A}/check-runs?filter=all&per_page=100", seen_eps)
-        self.assertIn(f"repos/owner/app/commits/{SHA_A}/statuses?per_page=100", seen_eps)
-        self.assertEqual((live_st["coverage"]["complete"], live_st["request"]["escalation"]["classification"]), (True, "transient_waiting"))
-
-        # Check-runs failure degrades coverage.complete to False (truncated) without raising offline, and unmarked PR skips check-runs fetch.
-        seen_eps.clear()
-
-        def _gh_err_cr(ep: str):
-            seen_eps.append(ep)
-            if ep == "repos/owner/app/issues/81":
-                return {"number": 81, "title": "Err CR", "state": "open", "comments": 0, "pull_request": {}, "user": {"login": "owner"}, "body": _marker(_payload(request_id="req_e", verb="fix", target={"type": "pr", "number": 81, "head_sha": SHA_A}, created_at=iso(0)))}
-            if ep.startswith("repos/owner/app/issues/81/comments") or ep.endswith("/statuses?per_page=100"):
-                return []
-            if ep == "repos/owner/app/pulls/81":
-                return {"head": {"sha": SHA_A}}
-            raise RuntimeError("cr 500")
-
-        with patch.object(mar, "_gh_get_json", side_effect=_gh_err_cr):
+            self.assertEqual((live_st["coverage"]["complete"], live_st["request"]["escalation"]["classification"]), (True, "transient_waiting"))
+            seen_eps.clear()
+            empty_pr = mar.mower_request_status(repo="owner/app", number=82, now=base)
+            self.assertEqual((empty_pr["found"], any("check-runs" in e for e in seen_eps)), (False, False))
+        err_routes = {**live_routes}
+        err_routes.pop(f"repos/owner/app/commits/{SHA_A}/check-runs?filter=all&per_page=100")
+        with patch.object(mar, "_gh_get_json", side_effect=lambda ep: err_routes[ep] if ep in err_routes else (_ for _ in ()).throw(RuntimeError("cr 500"))):
             degraded_cr = mar.mower_request_status(repo="owner/app", number=81, now=base + timedelta(minutes=20))
         self.assertEqual((degraded_cr["offline"], degraded_cr["coverage"]["complete"], degraded_cr["coverage"]["reason"], degraded_cr["request"]["escalation"]["classification"]), (False, False, "truncated", "waiting_ack"))
-
-        seen_eps.clear()
-
-        def _gh_no_marker_pr(ep: str):
-            seen_eps.append(ep)
-            if ep == "repos/owner/app/issues/82":
-                return {"number": 82, "title": "No marker PR", "state": "open", "comments": 0, "pull_request": {}, "body": "plain"}
-            if ep.startswith("repos/owner/app/issues/82/comments"):
-                return []
-            if ep == "repos/owner/app/pulls/82":
-                return {"head": {"sha": SHA_A}}
-            raise AssertionError(f"unexpected endpoint: {ep}")
-
-        with patch.object(mar, "_gh_get_json", side_effect=_gh_no_marker_pr):
-            empty_pr = mar.mower_request_status(repo="owner/app", number=82, now=base)
-        self.assertEqual((empty_pr["found"], any("check-runs" in e for e in seen_eps)), (False, False))
 
 
 if __name__ == "__main__":
