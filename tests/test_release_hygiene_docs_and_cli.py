@@ -55,6 +55,7 @@ class ReleaseHygieneDocsAndCliTests(_ReleaseHygieneBase):
                 "claude-audit",
                 "claude-bounce",
                 "checks",
+                "claim",
                 "cloud",
                 "companion",
                 "config",
