@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from datetime import datetime, timezone
@@ -13,6 +14,9 @@ import shutil
 import subprocess
 import sys
 from typing import Any
+from urllib.parse import urlsplit
+
+import yaml
 
 from . import (
     agent_requests as ar, audit_publication, decisions, fleet_exec,
@@ -30,16 +34,12 @@ _SPEC_STR_FIELDS = (
     "request_id", "head_sha", "resolved_head_sha", "decision_ref", "handoff_ref",
     "summary", "message", "created_at",
 )
-_TEXT_SECRET_FIELDS = ("decision_ref", "handoff_ref", "summary", "message")
-CommentFetcher = Callable[[str, int], Sequence[Mapping[str, Any]]]
-ThreadFetcher = Callable[[str, int], Mapping[str, Any]]
-CommentPoster = Callable[[str, int, str], Mapping[str, Any]]
-ActorFetcher = Callable[[], str]
+_TEXT_SECRET_FIELDS = frozenset({"decision_ref", "handoff_ref", "summary", "message"})
+CommentFetcher, ThreadFetcher = Callable[[str, int], Sequence[Mapping[str, Any]]], Callable[[str, int], Mapping[str, Any]]
+CommentPoster, ActorFetcher = Callable[[str, int, str], Mapping[str, Any]], Callable[[], str]
 
 
 class AgentRequestCliError(ValueError):
-    """Fail-closed validation or authorization error for agent-request CLI operations."""
-
     def __init__(self, reason: str, message: str, *, request_id: str | None = None) -> None:
         super().__init__(message)
         self.reason, self.request_id = reason, request_id
@@ -75,28 +75,44 @@ def _fail_if(cond: bool, reason: str, message: str, *, request_id: str | None = 
 def _has_secret_or_path(text: str) -> bool:
     if ar._redact_secret_id(text) != text or audit_publication.REDACTED_PATH in ws.redact_workstation_paths(text):
         return True
-    return any(
-        (b := tok.strip("`.,;:()[]{}<>\"'")) and not ar._SHA40_RE.fullmatch(b) and audit_publication._is_high_entropy_token(b)
-        for tok in text.split()
-    )
+    for tok in text.split():
+        bare = tok.strip("`.,;:()[]{}<>\"'")
+        if not bare or ar._SHA40_RE.fullmatch(bare):
+            continue
+        if "://" in bare:
+            u = urlsplit(bare)
+            if u.scheme in {"http", "https", "council-it"} and not (u.username or u.password or u.query or "=" in u.fragment):
+                if not any(s and not ar._SHA40_RE.fullmatch(s) and audit_publication._is_high_entropy_token(s) for s in u.path.split("/")):
+                    continue
+        if audit_publication._is_high_entropy_token(bare):
+            return True
+    return False
 
 
-def _prose_outside_markers(body: str) -> str:
-    parts, pos, n = [], 0, len(body)
+def _extract_marker_blocks_and_prose(body: str) -> tuple[list[tuple[str, dict[str, Any]]], str]:
+    blocks, parts, pos, n = [], [], 0, len(body)
     while pos < n:
         if (idx := body.find(ar.MARKER_BASE_PREFIX, pos)) == -1:
             parts.append(body[pos:])
             break
         parts.append(body[pos:idx])
-        pos = (end + len(ar.MARKER_SUFFIX)) if (end := body.find(ar.MARKER_SUFFIX, idx + len(ar.MARKER_BASE_PREFIX))) != -1 else n
-    return " ".join(" ".join(parts).split())
+        if (end := body.find(ar.MARKER_SUFFIX, idx + len(ar.MARKER_BASE_PREFIX))) == -1:
+            break
+        block = body[idx : end + len(ar.MARKER_SUFFIX)]
+        crlf = body.startswith(ar.MARKER_V1_PREFIX + "\r\n", idx)
+        if crlf or body.startswith(ar.MARKER_V1_PREFIX + "\n", idx):
+            try:
+                obj = json.loads(body[idx + len(ar.MARKER_V1_PREFIX) + (2 if crlf else 1) : end].strip())
+                if isinstance(obj, dict):
+                    blocks.append((block, obj))
+            except ValueError:
+                pass
+        pos = end + len(ar.MARKER_SUFFIX)
+    return blocks, " ".join(" ".join(parts).split())
 
 
-def _record_signature(rec: ar.AgentRequestRecord, prose: str) -> tuple[Any, ...]:
-    return (
-        rec.verb, rec.from_agent, rec.to_vendor_family, rec.target.head_sha,
-        rec.resolved_head_sha, rec.decision_ref, rec.handoff_ref, rec.summary, prose,
-    )
+def _canonical_raw_sig(raw_obj: Mapping[str, Any], prose: str) -> tuple[str, str]:
+    return json.dumps({k: v for k, v in raw_obj.items() if k != "created_at" and v is not None}, sort_keys=True, separators=(",", ":")), prose
 
 
 def _extract_comment_author(comment: Mapping[str, Any]) -> str:
@@ -106,66 +122,70 @@ def _extract_comment_author(comment: Mapping[str, Any]) -> str:
     return comment["author"].strip() if isinstance(comment.get("author"), str) else ""
 
 
-def _gh_run(args: Sequence[str], *, stdin_text: str | None = None) -> str:
+def _gh_run(args: Sequence[str], *, stdin_text: str | None = None, allow_not_found: bool = False) -> str | None:
     if not (gh := shutil.which("gh")):
         raise RuntimeError("gh CLI is not installed")
-    proc = subprocess.run(
-        [gh, "api", "--hostname", "github.com", *args],
-        shell=False, input=stdin_text, capture_output=True, text=True, check=False, timeout=_GH_TIMEOUT,
-    )
+    proc = subprocess.run([gh, "api", "--hostname", "github.com", *args], shell=False, input=stdin_text, capture_output=True, text=True, check=False, timeout=_GH_TIMEOUT)
     if proc.returncode != 0:
+        if allow_not_found and ("404" in (proc.stderr or "") or "Not Found" in (proc.stderr or "")):
+            return None
         raise RuntimeError(f"gh api failed: {ws.sanitize_untrusted_text(proc.stderr or f'exit {proc.returncode}', max_chars=160)}")
     return proc.stdout
 
 
-def _gh_json(args: Sequence[str], *, stdin_text: str | None = None) -> Any:
+def _gh_json(args: Sequence[str], *, stdin_text: str | None = None, allow_not_found: bool = False) -> Any:
+    if (out := _gh_run(args, stdin_text=stdin_text, allow_not_found=allow_not_found)) is None:
+        return None
     try:
-        return json.loads(_gh_run(args, stdin_text=stdin_text) or "null")
+        return json.loads(out or "null")
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"gh api returned invalid JSON: {exc}") from exc
 
 
 def _gh_current_actor() -> str:
-    if not (login := _gh_run(["user", "--jq", ".login"]).strip()):
+    if not (login := (_gh_run(["user", "--jq", ".login"]) or "").strip()):
         raise RuntimeError("failed to resolve authenticated GitHub actor")
     return login
 
 
-def _gh_fetch_issue_comments(repo: str, number: int, *, expected_count: int | None = None) -> list[dict[str, Any]]:
+def _gh_fetch_remote_policy(repo: str) -> Mapping[str, Any] | None:
+    if (obj := _gh_json(["--method", "GET", f"repos/{repo}/contents/.code-mower/policy.yml"], allow_not_found=True)) is None:
+        return None
+    if not isinstance(obj, Mapping) or not isinstance(obj.get("content"), str):
+        raise RuntimeError("unexpected remote policy.yml response")
+    parsed = yaml.safe_load(base64.b64decode(obj["content"]).decode("utf-8"))
+    if parsed is not None and not isinstance(parsed, Mapping):
+        raise RuntimeError("invalid remote policy.yml structure")
+    return parsed
+
+
+def _gh_fetch_thread(repo: str, number: int) -> dict[str, Any]:
+    issue = _gh_json(["--method", "GET", f"repos/{repo}/issues/{number}"])
+    if not isinstance(issue, Mapping) or issue.get("number") != number or type(exp_cnt := issue.get("comments")) is not int or exp_cnt < 0:
+        raise RuntimeError("unexpected issue payload from GitHub API")
+    target_type = "pr" if isinstance(issue.get("pull_request"), Mapping) else "issue"
     comments, seen_ids = [], set()
-    for page in range(1, MAX_COMMENT_PAGES + 1):
+    for page in range(1, (MAX_COMMENT_PAGES + 1) if exp_cnt > 0 else 1):
         raw = _gh_json(["--method", "GET", f"repos/{repo}/issues/{number}/comments?per_page=100&page={page}"])
         if not isinstance(raw, list):
             raise RuntimeError("unexpected comments payload from GitHub API")
         for item in raw:
             if not isinstance(item, Mapping) or not isinstance(item.get("body"), str):
                 raise RuntimeError("malformed comment entry from GitHub API")
-            cid = item.get("id")
-            if cid is None or cid not in seen_ids:
-                if cid is not None:
-                    seen_ids.add(cid)
+            if (cid := item.get("id")) is None or cid not in seen_ids:
+                seen_ids.add(cid) if cid is not None else None
                 comments.append(dict(item))
         if len(raw) < 100:
-            if expected_count is not None and len(comments) < expected_count:
-                raise RuntimeError(f"incomplete comment history ({len(comments)} < {expected_count})")
-            return comments
-    raise RuntimeError(f"comment history exceeded {MAX_COMMENT_PAGES * 100} comments")
-
-
-def _gh_fetch_thread(repo: str, number: int) -> dict[str, Any]:
-    issue = _gh_json(["--method", "GET", f"repos/{repo}/issues/{number}"])
-    if not isinstance(issue, Mapping) or issue.get("number") != number:
-        raise RuntimeError("unexpected issue payload from GitHub API")
-    exp_cnt = issue.get("comments")
-    if type(exp_cnt) is not int or exp_cnt < 0:
-        raise RuntimeError("issue payload missing valid comment count")
-    target_type = "pr" if isinstance(issue.get("pull_request"), Mapping) else "issue"
-    comments = [] if exp_cnt == 0 else _gh_fetch_issue_comments(repo, number, expected_count=exp_cnt)
-    body = issue.get("body")
-    if body is not None and not isinstance(body, str):
+            if len(comments) < exp_cnt:
+                raise RuntimeError(f"incomplete comment history ({len(comments)} < {exp_cnt})")
+            break
+    else:
+        if exp_cnt > 0:
+            raise RuntimeError(f"comment history exceeded {MAX_COMMENT_PAGES * 100} comments")
+    if (body := issue.get("body")) is not None and not isinstance(body, str):
         raise RuntimeError("malformed issue body from GitHub API")
     if isinstance(body, str) and ar.MARKER_BASE_PREFIX in body:
-        comments = [{"id": f"body:{number}", "user": issue.get("user"), "body": body, "html_url": issue.get("html_url"), "created_at": issue.get("created_at")}, *comments]
+        comments.insert(0, {"id": f"body:{number}", "user": issue.get("user"), "body": body, "html_url": issue.get("html_url"), "created_at": issue.get("created_at")})
     return {"target_type": target_type, "comments": comments}
 
 
@@ -207,8 +227,8 @@ def build_agent_request_envelope(
     _fail_if(not isinstance(spec.repo, str) or spec.repo != spec.repo.strip(), "invalid_repo", "repo must be a valid owner/repo slug")
     try:
         norm_repo = fleet_exec.validate_repo(spec.repo)
-    except fleet_exec.RunnerError as exc:
-        raise AgentRequestCliError("invalid_repo", str(exc)) from None
+    except fleet_exec.RunnerError:
+        raise AgentRequestCliError("invalid_repo", "repo must be a valid owner/repo slug") from None
 
     if spec.request_id is None:
         _fail_if(spec.action != "create", "missing_request_id", f"--request-id is required for action {spec.action!r}")
@@ -216,8 +236,7 @@ def build_agent_request_envelope(
     else:
         clean_rid = ar._clean_ident(spec.request_id, ar._SAFE_REQUEST_ID_RE)
     _fail_if(clean_rid is None, "invalid_request_id", "request_id failed strict identifier validation")
-    clean_from = ar._clean_ident(spec.from_agent, ar._SAFE_AGENT_ID_RE, lower=True)
-    clean_to = ar._clean_ident(spec.to_agent, ar._SAFE_AGENT_ID_RE, lower=True)
+    clean_from, clean_to = ar._clean_ident(spec.from_agent, ar._SAFE_AGENT_ID_RE, lower=True), ar._clean_ident(spec.to_agent, ar._SAFE_AGENT_ID_RE, lower=True)
     _fail_if(clean_from is None, "invalid_from_agent", "from_agent failed strict identifier validation")
     _fail_if(clean_to is None, "invalid_to_agent", "to_agent failed strict identifier validation")
     assert clean_to is not None
@@ -226,7 +245,7 @@ def build_agent_request_envelope(
     agent_entry = agents_map.get(clean_to)
     if spec.to_vendor_family is not None:
         resolved_vf = ws.resolve_canonical_vendor_family(spec.to_vendor_family)
-        _fail_if(resolved_vf is None, "invalid_vendor_family", f"unrecognized vendor family: {spec.to_vendor_family!r}")
+        _fail_if(resolved_vf is None, "invalid_vendor_family", "unrecognized vendor family")
         _fail_if(agent_entry is not None and agent_entry.vendor_family != resolved_vf, "vendor_family_mismatch", f"--to-vendor-family conflicts with fleet.json for {clean_to!r}")
     elif agent_entry is not None:
         resolved_vf = agent_entry.vendor_family
@@ -317,6 +336,8 @@ def run_agent_request(
         if pol is None and trusted_authors is None:
             pol, pol_status = obs_ar._load_repo_default_branch_policy(record.repo, registry=eff_reg, workspace_root=workspace_root)
             _fail_if(pol_status == "error", "policy_config_error", "failed to load default-branch policy for trusted authors", request_id=rid)
+            if pol_status == "unavailable" and fetch_comments is None and fetch_thread is None:
+                pol = _gh_fetch_remote_policy(record.repo)
         trusted_set = set(obs_ar.resolve_trusted_authors(record.repo, registry=eff_reg, policy_config=pol, extra_trusted=[*(trusted_authors or ()), *([eff_actor] if eff_actor else ())]))
         _fail_if(not trusted_set, "missing_trusted_authors", "idempotent pre-check requires trusted authors", request_id=rid)
 
@@ -330,33 +351,29 @@ def run_agent_request(
         if not isinstance(existing_items, Sequence) or isinstance(existing_items, (str, bytes)):
             raise RuntimeError("unexpected comments collection during idempotent pre-check")
 
-        candidate_sig, matching_comment, seen_req, seen_resp = _record_signature(record, _prose_outside_markers(comment_body)), None, False, False
+        cand_blocks, cand_prose = _extract_marker_blocks_and_prose(comment_body)
+        cand_sig = _canonical_raw_sig(cand_blocks[0][1], cand_prose)
+        matching_comment: Mapping[str, Any] | None = None
         for item in existing_items:
             if not isinstance(item, Mapping) or not isinstance(item.get("body"), str):
                 raise RuntimeError("malformed comment entry during idempotent pre-check")
-            parsed = ar.parse_agent_request_markers(
-                item["body"], author=_extract_comment_author(item), trusted_authors=trusted_set,
-                comment_id=item.get("id"), comment_created_at=item.get("created_at") if isinstance(item.get("created_at"), str) else None,
-                agents=agents_map or None,
-            )
-            item_prose = _prose_outside_markers(item["body"])
-            for ex in parsed.records:
-                if (
-                    ex.repo.lower() == record.repo.lower() and ex.target.type == record.target.type and ex.target.number == record.target.number
-                    and (ex.request_id, ex.revision, ex.from_agent, ex.to_agent, ex.verb) == (record.request_id, record.revision, record.from_agent, record.to_agent, record.verb)
-                    and (record.verb not in ar.HEAD_SHA_REQUIRED_VERBS or ex.target.head_sha == record.target.head_sha)
-                ):
-                    seen_req, seen_resp = seen_req or ex.kind == "request", seen_resp or ex.kind == "response"
-                if ex.dedup_key != record.dedup_key:
+            author, created_at = _extract_comment_author(item), item.get("created_at") if isinstance(item.get("created_at"), str) else None
+            blocks, item_prose = _extract_marker_blocks_and_prose(item["body"])
+            for block, raw_obj in blocks:
+                parsed = ar.parse_agent_request_markers(block, author=author, trusted_authors=trusted_set, comment_id=item.get("id"), comment_created_at=created_at, agents=agents_map or None)
+                if not parsed.records or parsed.records[0].dedup_key != record.dedup_key:
                     continue
-                if _record_signature(ex, item_prose) != candidate_sig:
+                if _canonical_raw_sig(raw_obj, item_prose) != cand_sig:
                     return _base_result(record, comment_body, status="conflicting_duplicate", applied=False, idempotent_noop=False, existing_comment_id=item.get("id"), existing_comment_url=item.get("html_url"))
                 matching_comment = matching_comment or item
 
         if matching_comment is not None:
             return _base_result(record, comment_body, status="already_posted", applied=False, idempotent_noop=True, comment_id=matching_comment.get("id"), comment_url=matching_comment.get("html_url"))
 
-        _fail_if(record.kind == "resolve" and not (seen_req and seen_resp), "missing_response", "cannot post 'resolve' before matching 'request' and 'response' exist", request_id=rid)
+        if record.kind == "resolve":
+            cur = ar.reconstruct_agent_requests(existing_items, repo=record.repo, target_type=record.target.type, target_number=record.target.number, trusted_authors=trusted_set, agents=agents_map or None).by_id(record.request_id)
+            ok_resolve = cur is not None and cur.state == "responded" and (cur.revision, cur.verb, cur.from_agent, cur.to_agent) == (record.revision, record.verb, record.from_agent, record.to_agent)
+            _fail_if(not ok_resolve, "missing_response", "cannot post 'resolve' unless lifecycle reader sees a matching 'responded' request", request_id=rid)
         posted = (post_comment or _gh_post_issue_comment)(record.repo, record.target.number, comment_body)
         return _base_result(record, comment_body, status="posted", applied=True, idempotent_noop=False, comment_id=posted.get("id"), comment_url=decisions._validate_comment_url(posted))
     except AgentRequestCliError:
@@ -366,22 +383,17 @@ def run_agent_request(
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="code-mower agent-request", description="Preview or emit code_mower.agentRequest.v1 comments.")
+    parser = argparse.ArgumentParser(prog="code-mower agent-request", description="Preview or emit code_mower.agentRequest.v1 comments.", allow_abbrev=False)
     sub = parser.add_subparsers(dest="action", required=True)
     for act, kind in ACTION_TO_KIND.items():
-        p = sub.add_parser(act, help=f"Emit a '{kind}' agent request marker.")
+        p = sub.add_parser(act, help=f"Emit a '{kind}' agent request marker.", allow_abbrev=False)
         for flag, kw in (
-            ("--repo", {"required": True}), ("--number", {"required": True, "type": int}),
-            ("--target-type", {"choices": sorted(ar.VALID_TARGET_TYPES), "default": "issue"}),
-            ("--verb", {"required": True, "choices": sorted(ar.VALID_VERBS)}),
-            ("--from-agent", {"required": True}), ("--to-agent", {"required": True}),
-            ("--to-vendor-family", {"default": None}), ("--request-id", {"default": None, "required": act != "create"}),
-            ("--revision", {"type": int, "default": 1}), ("--head-sha", {"default": None}),
-            ("--resolved-head-sha", {"default": None}), ("--decision-ref", {"default": None}),
-            ("--handoff-ref", {"default": None}), ("--summary", {"default": None}), ("--message", {"default": None}),
-            ("--human-authorized", {"action": "store_true"}), ("--fleet-config", {"default": None}),
-            ("--trusted-author", {"action": "append", "default": None, "dest": "trusted_authors"}),
-            ("--apply", {"action": "store_true"}), ("--json", {"action": "store_true"}),
+            ("--repo", {"required": True}), ("--number", {"required": True, "type": int}), ("--target-type", {"choices": sorted(ar.VALID_TARGET_TYPES), "default": "issue"}),
+            ("--verb", {"required": True, "choices": sorted(ar.VALID_VERBS)}), ("--from-agent", {"required": True}), ("--to-agent", {"required": True}),
+            ("--to-vendor-family", {"default": None}), ("--request-id", {"default": None, "required": act != "create"}), ("--revision", {"type": int, "default": 1}),
+            ("--head-sha", {"default": None}), ("--resolved-head-sha", {"default": None}), ("--decision-ref", {"default": None}), ("--handoff-ref", {"default": None}),
+            ("--summary", {"default": None}), ("--message", {"default": None}), ("--human-authorized", {"action": "store_true"}), ("--fleet-config", {"default": None}),
+            ("--trusted-author", {"action": "append", "default": None, "dest": "trusted_authors"}), ("--apply", {"action": "store_true"}), ("--json", {"action": "store_true"}),
         ):
             p.add_argument(flag, **kw)  # type: ignore[arg-type]
         if act == "progress":
@@ -393,19 +405,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(list(argv) if argv is not None else None)
     spec = AgentRequestSpec(**{f.name: getattr(args, f.name, None) for f in fields(AgentRequestSpec)})
     try:
-        result = run_agent_request(
-            spec, human_authorized=args.human_authorized,
-            fleet_config=Path(args.fleet_config) if args.fleet_config else None,
-            apply=args.apply, trusted_authors=args.trusted_authors,
-        )
+        result = run_agent_request(spec, human_authorized=args.human_authorized, fleet_config=Path(args.fleet_config) if args.fleet_config else None, apply=args.apply, trusted_authors=args.trusted_authors)
     except AgentRequestCliError as exc:
-        err: dict[str, Any] = {"status": "error", "reason": exc.reason, "error": str(exc), "applied": False, "grants_execution_authority": False, "grants_merge_authority": False}
-        if exc.request_id:
-            err["request_id"] = exc.request_id
-        if args.json:
-            print(json.dumps(err, indent=2, sort_keys=True))
-        else:
-            print(f"error ({exc.reason}): {exc}" + (f" (retry with --request-id {exc.request_id})" if exc.request_id else ""), file=sys.stderr)
+        err: dict[str, Any] = {"status": "error", "reason": exc.reason, "error": str(exc), "applied": False, "grants_execution_authority": False, "grants_merge_authority": False, **({"request_id": exc.request_id} if exc.request_id else {})}
+        print(json.dumps(err, indent=2, sort_keys=True)) if args.json else print(f"error ({exc.reason}): {exc}" + (f" (retry with --request-id {exc.request_id})" if exc.request_id else ""), file=sys.stderr)
         return 1
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=True))
