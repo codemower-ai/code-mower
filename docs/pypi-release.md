@@ -4,13 +4,13 @@
 Code Mower users install from PyPI. For the current release, build the immutable
 merge-SHA candidate first, qualify those retained bytes, then tag and publish the
 unchanged SHA. The release workflow retrieves and verifies the candidate without
-rebuilding. Follow the [v4.2.1 runbook](v421-release-runbook.md) and
-[qualification contract](v421-qualification.md); observed evidence belongs on the release
+rebuilding. Follow the [v4.2.2 runbook](v422-release-runbook.md) and
+[qualification contract](v422-qualification.md); observed evidence belongs on the release
 issue and GitHub Release.
 
 ```bash
 CODE_MOWER_PYTHON="$(command -v python3.12)"
-pipx install --python "$CODE_MOWER_PYTHON" code-mower==4.2.1
+pipx install --python "$CODE_MOWER_PYTHON" code-mower==4.2.2
 ```
 <!-- code-mower:release-facts:end -->
 
@@ -27,14 +27,14 @@ source candidate with publication pending #915 even after publication finished.
 Editing `main` cannot repair that tagged README or the README embedded in its
 package. Never rewrite a published tag to correct the wording.
 
-1. Choose the exact release tag, such as `v4.2.1`. Set both the project version
-   in `pyproject.toml` and `src/code_mower/__init__.py` to `4.2.1`.
-2. Add exactly one matching `## 4.2.1` (or `## v4.2.1`) CHANGELOG heading as
+1. Choose the exact release tag, such as `v4.2.2`. Set both the project version
+   in `pyproject.toml` and `src/code_mower/__init__.py` to `4.2.2`.
+2. Add exactly one matching `## 4.2.2` (or `## v4.2.2`) CHANGELOG heading as
    the first versioned entry; an `Unreleased` section may precede it. Describe
-   what the release contains. A neutral heading such as `## 4.2.1 — release`
+   what the release contains. A neutral heading such as `## 4.2.2 — release`
    works before publication and remains true afterward.
 3. Set the README's opening source identity statement to
-   `This source defines Code Mower v4.2.1, with package spec code-mower==4.2.1.`
+   `This source defines Code Mower v4.2.2, with package spec code-mower==4.2.2.`
    Markdown backticks and line wrapping are supported. Keep this statement
    before the first `##` heading and keep its tag and install spec exact.
    Follow it with the durable instruction to confirm the release tag on GitHub
@@ -50,7 +50,7 @@ package. Never rewrite a published tag to correct the wording.
    name (the tag does not need to exist):
 
    ```bash
-   .venv/bin/python src/code_mower/release_identity.py --tag v4.2.1
+   .venv/bin/python src/code_mower/release_identity.py --tag v4.2.2
    .venv/bin/python -m code_mower.release_readiness --json
    ```
 
@@ -101,7 +101,7 @@ always requires final-state text, including TestPyPI rehearsals and GitHub
 releases marked prerelease. Neither the index nor that flag bypasses the gate.
 
 The executed v1.4.2 commands below remain a historical record. Do not mechanically
-substitute v4.2.1: its candidate-before-tag procedure is in the current runbook.
+substitute v4.2.2: its candidate-before-tag procedure is in the current runbook.
 
 ## Current Status
 
@@ -224,7 +224,7 @@ should be the `/releases/latest` result, and exact-version installs should
 resolve from PyPI.
 
 ```bash
-RELEASE_VERSION="${RELEASE_VERSION:-4.2.1}"
+RELEASE_VERSION="${RELEASE_VERSION:-4.2.2}"
 RELEASE_TAG="v$RELEASE_VERSION"
 gh release view "$RELEASE_TAG" \
   --repo codemower-ai/code-mower \
@@ -1871,7 +1871,7 @@ being verified instead of copying an older version pin through this reusable
 section:
 
 ```bash
-export RELEASE_VERSION="${RELEASE_VERSION:-4.2.1}"
+export RELEASE_VERSION="${RELEASE_VERSION:-4.2.2}"
 export RELEASE_TAG="v$RELEASE_VERSION"
 export RELEASE_SPEC="code-mower==$RELEASE_VERSION"
 export RELEASE_WHEEL_STEM="code_mower-${RELEASE_VERSION}"
@@ -2021,7 +2021,7 @@ The primary README command stays on the exact current release so an adopter,
 an agent, and the release rehearsal all install the same artifact:
 
 ```bash
-RELEASE_VERSION="${RELEASE_VERSION:-4.2.1}"
+RELEASE_VERSION="${RELEASE_VERSION:-4.2.2}"
 RELEASE_SPEC="code-mower==$RELEASE_VERSION"
 CODE_MOWER_PYTHON="$(command -v python3.12)"
 pipx install --python "$CODE_MOWER_PYTHON" "$RELEASE_SPEC"

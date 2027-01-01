@@ -21,16 +21,16 @@ universal prompt in [Orchestrator Prompt Pack](orchestrator-prompt-pack.md) so
 it reports the same active command, exact version, posture-specific doctor,
 lanes status, and owner click-list as the primary orchestrator.
 
-## 2. Upgrade The Tool To v4.2.1
+## 2. Upgrade The Tool To v4.2.2
 
 Upgrade the installer that owns the active command before upgrading or
 diagnosing a repository. Running `code-mower upgrade` or `code-mower doctor`
 under an older release evaluates the repository against that older release's
 policy and rules contract.
 
-Confirm `v4.2.1` is published on canonical PyPI and the
-[v4.2.1 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v4.2.1),
-and that `code-mower==4.2.1` resolves on your selected package index before
+Confirm `v4.2.2` is published on canonical PyPI and the
+[v4.2.2 GitHub Release](https://github.com/codemower-ai/code-mower/releases/tag/v4.2.2),
+and that `code-mower==4.2.2` resolves on your selected package index before
 running either upgrade block.
 
 For an existing pipx install:
@@ -38,7 +38,7 @@ For an existing pipx install:
 ```bash
 python3.12 --version
 export CODE_MOWER_PYTHON="$(command -v python3.12)"
-PIP_NO_CACHE_DIR=1 pipx install --force --python "$CODE_MOWER_PYTHON" code-mower==4.2.1
+PIP_NO_CACHE_DIR=1 pipx install --force --python "$CODE_MOWER_PYTHON" code-mower==4.2.2
 hash -r
 command -v code-mower
 code-mower --version
@@ -48,19 +48,19 @@ For an existing uv tool install:
 
 ```bash
 uv python install 3.12
-uv tool install --python 3.12 --reinstall --refresh-package code-mower code-mower==4.2.1
+uv tool install --python 3.12 --reinstall --refresh-package code-mower code-mower==4.2.2
 hash -r
 command -v code-mower
 code-mower --version
 ```
 
 Run only the block for the installer that should keep owning the command. The
-final line must print `code-mower 4.2.1`, and `command -v` must still identify
+final line must print `code-mower 4.2.2`, and `command -v` must still identify
 that installer. If it does not, resolve the competing pipx/uv/checkout path
 before changing repository files. This is the tool upgrade; the reviewed
 repository setup upgrade follows below.
 
-For existing `pipx`, `uv`, or `pip` installs, `code-mower self-update --version 4.2.1 --sync-rules`
+For existing `pipx`, `uv`, or `pip` installs, `code-mower self-update --version 4.2.2 --sync-rules`
 automates the CLI upgrade, optional local runner-venv sync, and global agent rule sync.
 
 ### Day-2 Fleet Upgrade (Cloud Gate + Remote SSH Worker)
@@ -78,8 +78,8 @@ via `POST /worker/drain`**, upgrades and resumes the target SSH worker, and
 runs installed-CLI `doctor --fleet`:
 
 ```bash
-code-mower upgrade --fleet --worker-host <ssh-host> --version 4.2.1
-code-mower upgrade --fleet --worker-host <ssh-host> --version 4.2.1 --apply
+code-mower upgrade --fleet --worker-host <ssh-host> --version 4.2.2
+code-mower upgrade --fleet --worker-host <ssh-host> --version 4.2.2 --apply
 ```
 
 For migration to the Hosted GitHub App, preview `code-mower init --dry-run`
@@ -143,7 +143,7 @@ before copying generated setup if those builder lanes are still enabled.
 
 ## 4. Generate Fresh Setup Output
 
-In v4.2.1, legacy copied-workflow and thin-reusable repositories migrate to
+In v4.2.2, legacy copied-workflow and thin-reusable repositories migrate to
 zero-workflow Cloud Gate (`.code-mower/policy.yml`) rather than regenerating
 copied Actions workflows (`code-mower init` no longer accepts legacy `--easy`
 or `--profile` flags):

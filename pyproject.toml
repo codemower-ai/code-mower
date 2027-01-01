@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "code-mower"
-version = "4.2.1"
+version = "4.2.2"
 description = "Multi-reviewer AI code audit orchestration"
 requires-python = ">=3.12"
 readme = "README.md"
@@ -155,6 +155,9 @@ where = ["src"]
     "docs/v421-release-notes.md",
     "docs/v421-qualification.md",
     "docs/v421-release-runbook.md",
+    "docs/v422-release-notes.md",
+    "docs/v422-qualification.md",
+    "docs/v422-release-runbook.md",
     "docs/v2-zero-workflow-onboarding.md",
     "docs/thin-onboarding.md",
     "docs/operator-contract-v1.md",

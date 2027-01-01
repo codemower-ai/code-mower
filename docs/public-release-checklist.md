@@ -1,8 +1,8 @@
 # Code Mower Public Release Checklist
 
-v4.2.1 uses the exact install pin `code-mower==4.2.1`. Verify the command path
-and version after installing. Use the [v4.2.1 qualification contract](v421-qualification.md)
-for required observations and the [candidate runbook](v421-release-runbook.md)
+v4.2.2 uses the exact install pin `code-mower==4.2.2`. Verify the command path
+and version after installing. Use the [v4.2.2 qualification contract](v422-qualification.md)
+for required observations and the [candidate runbook](v422-release-runbook.md)
 for prepublication local-wheel rehearsals and publication. Sanitized observed
 results belong on the release tracking issue and the GitHub Release. Index commands select the release
 after publication; offline preparation does not establish live Slack readiness.
@@ -19,8 +19,8 @@ not know the original reference repos.
 - Apache-2.0 `LICENSE` and `NOTICE` are present.
 - The package has public releases and reports its version with
   `code-mower --version`.
-- The v4.2.1 source defines package-index entrypoint `code-mower==4.2.1`
-  (GitHub tag `v4.2.1`). Confirm that the tag and package version are published
+- The v4.2.2 source defines package-index entrypoint `code-mower==4.2.2`
+  (GitHub tag `v4.2.2`). Confirm that the tag and package version are published
   before using the index command. Its first-run setup diagnostic is
   `code-mower doctor --adoption --repo OWNER/REPO`, and
   `code-mower lanes status --repo OWNER/REPO`
@@ -28,23 +28,20 @@ not know the original reference repos.
   [#952](https://github.com/codemower-ai/code-mower/issues/952) closed;
   `doctor --preflight` and `doctor --v05` remain compatibility presets for
   scripts.
-- The v4.2.1 supervised-pilot source includes Python 3.12+ install hardening,
+- The v4.2.2 supervised-pilot source includes Python 3.12+ install hardening,
   hosted-builder doctor postures, non-expiring token diagnostics, native
-  redacted lane status, local Board, Board history, spend/verdict timelines,
-  owner queue, optional metadata-only agent cards, Board doctor, Board reset,
-  supervised controller dry-run policy, promoted/manual pilot readiness,
-  provider-diversity fixtures, the universal orchestrator prompt pack, Board
-  multi-instance handling, setup drift reporting, explicit package-index
-  rehearsal opt-ins, the public Board demo rehearsal, local release
-  qualification, resumable provider campaigns, Board campaign visibility, and
-  opt-in metadata-only `adoption_run` cloud reporting. v1.4.2 adds the
-  work-first Board views, provider-neutral remote lifecycle observations, exact
-  local work observations, repository-aware `board stop --repo`, and the
-  macOS-only persistent Board service (the legacy local Board CLI is now
-  retired in favor of `code-mower mcp serve` Observe MCP and
-  <https://codemower.com/app>); v1.4.1's
-  optional local Graphify repository-graph provider remains available and
-  outside the base dependency set.
+  redacted lane status, Observe-only Cross-Harness MCP (`code-mower mcp serve`)
+  with Agent Coordination Phase 1 read-only tools, stateless Managed Reviewer
+  HTTP/replay endpoints, supervised controller dry-run policy, promoted/manual
+  pilot readiness, provider-diversity fixtures, the universal orchestrator
+  prompt pack, setup drift reporting, explicit package-index rehearsal opt-ins,
+  local release qualification, resumable provider campaigns, and opt-in
+  metadata-only `adoption_run` cloud reporting. The legacy local Board CLI,
+  persistent Board service, supervisor, operator, and work-orders modules were
+  retired in `v4.2.2` in favor of `code-mower mcp serve` (Observe MCP) and
+  <https://codemower.com/app>; v1.4.1's optional local Graphify
+  repository-graph provider remains available and outside the base dependency
+  set.
 - The README now shows a shortened `doctor --adoption --repo OWNER/REPO`
   example so fresh users can see the payoff before installing.
 - The first-run transcript, architecture overview, cloud data contract, and

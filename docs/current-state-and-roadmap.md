@@ -25,8 +25,8 @@ dry-run-first.
 
 ## Current Source And Published Baseline
 
-This source defines Code Mower `v4.2.1`, with package spec
-`code-mower==4.2.1`. Confirm the release tag on GitHub Releases and the package
+This source defines Code Mower `v4.2.2`, with package spec
+`code-mower==4.2.2`. Confirm the release tag on GitHub Releases and the package
 version on the selected index before using an index install command; source
 version and publication state are separate facts.
 
@@ -212,7 +212,7 @@ and feedback retain explicit authorization, expiry, and refresh checks.
 | Seeded-defect verification | `code-mower smoke` verifies `red -> fixed -> green` offline by default |
 | Calibration-earned `auto_approve` | Off by default and advisory only. Protected paths always require human approval. |
 | PR-size guardrails | `preflight` warns above 75% of the line budget and blocks oversized PRs by default. `code-mower agent install-hooks` adds a local pre-push check. The hosted gate checks configured `max_pr_lines` and `max_pr_files` before audit dispatch. |
-| CLI | `code-mower --help` lists 13 core commands (`init`, `doctor`, `policy`, `preflight`, `council`, `app`, `worker`, `upgrade`, `gate`, `replay`, `board`, `mcp`, `smoke`). Use `--help-all` for `decide` (`--waive`, `--resolves protected_path\|pr_size\|test_integrity`), optional integrations, and legacy commands. |
+| CLI | `code-mower --help` lists 12 core commands (`init`, `doctor`, `policy`, `preflight`, `council`, `app`, `worker`, `upgrade`, `gate`, `replay`, `mcp`, `smoke`). Use `--help-all` for `decide` (`--waive`, `--resolves protected_path\|pr_size\|test_integrity`), optional integrations, and legacy commands. |
 | Default participants | Claude Code and Codex |
 | Participant selection | `lanes` in `.code-mower/policy.yml` and `--with` on `code-mower session start` |
 | Session orchestration | Host-led operating brief and local lease; the command does not launch every provider |
@@ -225,7 +225,7 @@ and feedback retain explicit authorization, expiry, and refresh checks.
 | Organizational context | Optional Coworker packets for approved Claude/Codex/Devin/Antigravity roles, subject to role admission |
 | Repository context graph | Provider-neutral packet extension, offline scope/freshness checks, and a revision-bound local graph lifecycle; Graphify is an optional bounded provider with no default dependency |
 | Work tracking | GitHub Issues by default; Jira Cloud optional, bounded, and dry-run-first for writes |
-| Team interaction | CLI, GitHub, local Board, optional CodeMower.com metadata views, and optional private-workspace Slack through the bounded hosted bridge and qualified Codex supervisor |
+| Team interaction | CLI, GitHub, Observe MCP (`code-mower mcp serve`), optional CodeMower.com metadata views, and optional private-workspace Slack through the bounded hosted bridge |
 
 Provider selection, execution transport, and review authority are separate.
 For example, selecting Devin does not promote the Devin reviewer, and selecting
