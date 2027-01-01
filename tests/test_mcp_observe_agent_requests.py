@@ -247,6 +247,10 @@ class McpObserveAgentRequestsTests(unittest.TestCase):
         with patch.object(mar, "_gh_get_json", side_effect=lambda ep: mut_map[ep]):
             mut_r = mar.mower_agent_inbox(repo="owner/app")
             self.assertEqual((mut_r["coverage"]["complete"], mut_r["coverage"]["truncated"], mut_r["coverage"]["reason"]), (False, True, "truncated"))
+        drop_map = {ep_for("owner/app", "open"): [_iss(1, "open", "req_open_1")], ep_for("owner/app", "closed"): [], ep_for("owner/app", "all"): []}
+        with patch.object(mar, "_gh_get_json", side_effect=lambda ep: drop_map[ep]):
+            drop_r = mar.mower_agent_inbox(repo="owner/app")
+            self.assertEqual((drop_r["coverage"]["complete"], drop_r["coverage"]["truncated"], drop_r["coverage"]["reason"]), (False, True, "truncated"))
         with patch.object(mar, "_gh_get_json", side_effect=lambda ep: [_iss(1, "open", "req_open_1")] if "state=open" in ep else ([] if "state=closed" in ep else (_ for _ in ()).throw(RuntimeError("recheck 500")))):
             rc_err = mar.mower_agent_inbox(repo="owner/app")
             self.assertEqual((rc_err["offline"], rc_err["coverage"]["reason"], rc_err["repo_diagnostics"][0]["complete"]), (True, "offline", False))
@@ -260,6 +264,8 @@ class McpObserveAgentRequestsTests(unittest.TestCase):
             self.assertEqual((contra["coverage"]["complete"], contra["coverage"]["truncated"], contra["pagination"]["has_more"]), (False, True, True))
         legacy_lim = mar.mower_agent_inbox(repo="owner/app", max_threads_per_repo=2, repo_threads_fetcher=lambda _r: [{"number": i, "target_type": "issue", "comments": []} for i in range(1, 6)])
         self.assertEqual((legacy_lim["coverage"]["threads_scanned"], legacy_lim["coverage"]["truncated"], legacy_lim["pagination"]["has_more"]), (2, True, True))
+        custom_open = mar.mower_agent_inbox(repo="owner/app", max_threads_per_repo=1, repo_threads_fetcher=lambda _r: [{"number": 1, "target_type": "issue", "state": "closed", "comments": []}, {"number": 2, "target_type": "issue", "state": "closed", "comments": []}, {"number": 3, "target_type": "issue", "state": "open", "comments": [_comment(_marker(_payload(request_id="req_open_custom", verb="evaluate", target={"type": "issue", "number": 3, "head_sha": None})), author="owner")]}])
+        self.assertEqual(([it["request_id"] for it in custom_open["items"]], custom_open["coverage"]["truncated"], custom_open["pagination"]["has_more"]), (["req_open_custom"], True, True))
         with tempfile.TemporaryDirectory() as tmp:
             (fcfg := Path(tmp) / "fleet.json").write_text(json.dumps({"repos": ["owner/r1", "owner/r2"]}), encoding="utf-8")
             seen_repos: list[str] = []

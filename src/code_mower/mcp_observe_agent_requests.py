@@ -237,8 +237,17 @@ def _default_repo_threads_fetcher(repo: str, *, max_threads: int = MAX_INBOX_THR
     if start_phase == "open" and start_page == 1 and start_offset == 0 and not list_truncated and not has_more_pages and fetched_closed:
         try:
             recheck = _gh_get_json(f"repos/{repo}/issues?state=all&sort=created&direction=desc&per_page={_GITHUB_ISSUES_PER_PAGE}&page=1")
-            if not isinstance(recheck, list) or len(recheck) >= _GITHUB_ISSUES_PER_PAGE or any(not isinstance(it, Mapping) or type(it.get("number")) is not int or not (1 <= it["number"] < 2**53) or not isinstance(it.get("updated_at"), str) or not it["updated_at"].strip() or seen_sigs.get(it["number"]) != (it.get("updated_at"), it.get("comments"), it.get("state")) for it in recheck):
+            if not isinstance(recheck, list) or len(recheck) >= _GITHUB_ISSUES_PER_PAGE:
                 list_truncated = True
+            else:
+                recheck_sigs: dict[int, tuple[Any, Any, Any]] = {}
+                for it in recheck:
+                    if not isinstance(it, Mapping) or type(it.get("number")) is not int or not (1 <= it["number"] < 2**53) or not isinstance(it.get("updated_at"), str) or not it["updated_at"].strip() or it["number"] in recheck_sigs:
+                        list_truncated = True
+                        break
+                    recheck_sigs[it["number"]] = (it.get("updated_at"), it.get("comments"), it.get("state"))
+                if not list_truncated and (len(recheck) != len(recheck_sigs) or recheck_sigs != seen_sigs):
+                    list_truncated = True
         except Exception:  # noqa: BLE001
             list_truncated, partial_offline = True, True
     return {"threads": threads, "truncated": list_truncated, "has_more": has_more_pages, "partial_offline": partial_offline, "next_position": next_position, "open_threads_scanned": open_scanned, "closed_threads_scanned": closed_scanned}
@@ -430,6 +439,8 @@ def mower_agent_inbox(*, agent_id: str | None = None, repo: str | None = None, s
                             next_cursor_entries.append((repo_idx, target_repo, np_phase, np_page, np_offset))
                 if repo_has_more:
                     repo_truncated = True
+            if repo_threads_fetcher is not None:
+                raw_threads = sorted(raw_threads, key=lambda t: 0 if isinstance(t, Mapping) and str(t.get("state") or "").lower() == "open" else 1)
             if len(raw_threads) > eff_max_threads:
                 raw_threads = raw_threads[:eff_max_threads]
                 repo_truncated, repo_has_more = True, True
