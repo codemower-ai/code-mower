@@ -18,7 +18,6 @@ from typing import Any, Sequence
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from code_mower import board as code_mower_board
     from code_mower import config as code_mower_config
     from code_mower import doctor_checks
     from code_mower import lane_status
@@ -32,7 +31,6 @@ if __package__ in {None, ""}:
     )
     from code_mower.provider_templates import DEFAULT_PROVIDER_TEMPLATES
 else:
-    from . import board as code_mower_board
     from . import config as code_mower_config
     from . import doctor_checks
     from . import lane_status
@@ -125,7 +123,8 @@ TIMESTAMP_UTC_PATTERN = re.compile(
     r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})"
 )
 
-#: Step ids the built-in `release qualify` runner emits. Provider-authored
+#: Step ids the built-in `release qualify` runner emits (plus historical
+#: `"board"` retained for adoption-result schema compatibility). Provider-authored
 #: results may use these or a namespaced extension (below); arbitrary
 #: unnamespaced ids are rejected so cross-provider analytics stay comparable.
 BUILTIN_QUALIFICATION_STEP_IDS = frozenset(
@@ -716,33 +715,6 @@ def _run_lanes_check(repo_slug: str) -> StepResult:
     )
 
 
-def _run_board_check(repo_slug: str, repo_path: Path) -> StepResult:
-    """Run board diagnostics."""
-    start = time.time()
-    try:
-        config = code_mower_board.BoardConfig(
-            repo=repo_slug,
-            repo_path=str(repo_path),
-        )
-        payload = code_mower_board.doctor_payload(config)
-        status = payload.get("status", "fail")
-        checks = payload.get("checks", []) if isinstance(payload.get("checks"), list) else []
-        warnings = sum(1 for c in checks if isinstance(c, dict) and c.get("status") == "warn")
-        actions = sum(1 for c in checks if isinstance(c, dict) and c.get("owner_action"))
-    except (OSError, ValueError):
-        status = "unavailable"
-        warnings = 0
-        actions = 0
-
-    return StepResult(
-        id="board",
-        status=status,
-        elapsed_seconds=round(time.time() - start, 2),
-        warning_count=warnings,
-        owner_action_count=actions,
-    )
-
-
 def _infer_repo_slug(repo_path: Path | None) -> str:
     """Infer safe repo slug from git remote."""
     if not repo_path:
@@ -853,10 +825,6 @@ def run_release_qualification(
     if repo_slug:
         lanes_step = _run_lanes_check(repo_slug)
         steps.append(lanes_step)
-
-        if repo_path:
-            board_step = _run_board_check(repo_slug, repo_path)
-            steps.append(board_step)
 
     if dry_run:
         steps.append(
@@ -975,6 +943,7 @@ def run_release_qualification(
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Release qualification command entry point."""
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -1129,19 +1098,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         default="",
         help="Exact package-index spec (e.g., code-mower==1.0.0)",
     )
-    if __package__:
-        from . import release_campaigns as _release_campaigns
-    else:
-        import release_campaigns as _release_campaigns  # type: ignore
+    providers_help = "Comma-separated provider list"
+    if raw_argv and raw_argv[0] == "campaign":
+        if __package__:
+            from . import release_campaigns as _release_campaigns
+        else:
+            import release_campaigns as _release_campaigns  # type: ignore
+
+        providers_help = (
+            "Comma-separated provider list (default: "
+            + ",".join(_release_campaigns.DEFAULT_CAMPAIGN_PROVIDERS)
+            + ")"
+        )
 
     campaign.add_argument(
         "--providers",
         default="",
-        help=(
-            "Comma-separated provider list (default: "
-            + ",".join(_release_campaigns.DEFAULT_CAMPAIGN_PROVIDERS)
-            + ")"
-        ),
+        help=providers_help,
     )
     campaign.add_argument(
         "--trusted-result-author",

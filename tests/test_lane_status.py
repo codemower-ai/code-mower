@@ -2,15 +2,17 @@ from __future__ import annotations
 from lineage_consumer_fixtures import policy
 
 import json
+import os
 import subprocess
+import sys
 import tempfile
 from contextlib import chdir, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime, timedelta
 from io import StringIO
 from pathlib import Path
-from unittest import TestCase
+from unittest import TestCase, mock
 
-from code_mower import board, lane_status
+from code_mower import lane_status
 
 
 NOW = datetime(2026, 9, 1, 12, 0, tzinfo=UTC)
@@ -529,7 +531,7 @@ class LaneStatusTests(TestCase):
 
     def test_lanes_status_uses_inventory_versions_service_identity_and_guidance(self) -> None:
         inventory = {
-            "schema": board.BOARD_INVENTORY_SCHEMA,
+            "schema": "code_mower.boardInventory.v1",
             "available": True,
             "message": "",
             "boards": [
@@ -620,6 +622,67 @@ class LaneStatusTests(TestCase):
         self.assertEqual(report["local_boards"]["boards"][0]["cwd"], "/tmp/lane-checkout")
         self.assertNotIn("cwd_redacted", report["local_boards"]["boards"][0])
         self.assertEqual(report["local_processes"]["processes"][0]["cwd"], "/tmp/codex-lane")
+
+    def test_collect_status_uses_local_boards_without_importing_board(self) -> None:
+        self.assertFalse(hasattr(lane_status, "collect_board_inventory"))
+
+        def gh_json(_args: list[str]) -> object:
+            raise lane_status.LaneStatusUnavailable("gh pr failed")
+
+        def command_runner(args: list[str]) -> subprocess.CompletedProcess[str]:
+            if args[:4] == ["lsof", "-nP", "-iTCP", "-sTCP:LISTEN"]:
+                return _completed("p123\ncnode\nn127.0.0.1:5330\n")
+            if args == ["ps", "-p", "123", "-o", "command="]:
+                return _completed("code-mower board serve --repo owner/repo\n")
+            if args == ["lsof", "-a", "-p", "123", "-d", "cwd", "-Fn"]:
+                return _completed("p123\nn/tmp/lane-checkout\n")
+            if args == ["ps", "-axo", "pid=,command="]:
+                return _completed("")
+            return _completed("", returncode=1)
+
+        with mock.patch.dict(sys.modules, {"code_mower.board": None}):
+            report = lane_status.collect_status(
+                lineage_config=policy({}),
+                repo="owner/repo",
+                gh_json_runner=gh_json,
+                command_runner=command_runner,
+                now=NOW,
+            )
+
+        self.assertTrue(report["local_boards"]["available"])
+        self.assertEqual(report["local_boards"]["boards"][0]["port"], 5330)
+        self.assertEqual(report["local_boards"]["boards"][0]["cwd"], lane_status.LOCAL_PATH_REDACTION)
+        self.assertTrue(report["local_boards"]["boards"][0]["cwd_redacted"])
+        rendered = lane_status.render_text(report)
+        self.assertIn("restart_recommended=unknown service=unknown", rendered)
+        self.assertNotIn("service=none (transient)", rendered)
+        self.assertNotIn("restart_recommended=false", rendered)
+
+        probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import json, subprocess, sys\n"
+                    "sys.modules['code_mower.board'] = None\n"
+                    "from code_mower import lane_status\n"
+                    "def runner(_args):\n"
+                    "    return subprocess.CompletedProcess([], 1, stdout='', stderr='')\n"
+                    "report = lane_status.collect_status(\n"
+                    "    repo='owner/repo',\n"
+                    "    gh_json_runner=lambda _args: [],\n"
+                    "    command_runner=runner,\n"
+                    ")\n"
+                    "print(json.dumps({'has_boards': 'local_boards' in report, 'board_loaded': 'code_mower.board' in sys.modules and sys.modules['code_mower.board'] is not None}))\n"
+                ),
+            ],
+            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        self.assertEqual(json.loads(probe.stdout.splitlines()[-1]), {"has_boards": True, "board_loaded": False})
 
     def test_main_implicit_invalid_or_non_jira_config_preserves_status(self):
         for content in ("tracker: [", "unrelated: true\n", "tracker:\n  kind: github\n"):
