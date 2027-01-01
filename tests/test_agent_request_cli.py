@@ -16,11 +16,7 @@ SHA_A, SHA_B = "a" * 40, "b" * 40
 
 
 def _spec(**overrides: object) -> cli_mod.AgentRequestSpec:
-    base: dict[str, object] = {
-        "action": "create", "repo": "owner/app", "number": 108, "verb": "evaluate",
-        "from_agent": "antigravity-arch", "to_agent": "codex-t3", "to_vendor_family": "openai",
-    }
-    return cli_mod.AgentRequestSpec(**{**base, **overrides})  # type: ignore[arg-type]
+    return cli_mod.AgentRequestSpec(**{"action": "create", "repo": "owner/app", "number": 108, "verb": "evaluate", "from_agent": "antigravity-arch", "to_agent": "codex-t3", "to_vendor_family": "openai", **overrides})  # type: ignore[arg-type]
 
 
 class AgentRequestCliTests(unittest.TestCase):
@@ -32,20 +28,12 @@ class AgentRequestCliTests(unittest.TestCase):
 
     def test_preview_default_zero_writes_and_roundtrip_lifecycle(self) -> None:
         fail_io = mock.Mock(side_effect=AssertionError("preview must not call GitHub"))
-        create_res = cli_mod.run_agent_request(
-            _spec(to_vendor_family="codex", decision_ref="council-it://decision/42", summary="Review trade-offs"),
-            fetch_comments=fail_io, post_comment=fail_io,
-        )
-        self.assertEqual((create_res["status"], create_res["applied"], create_res["to_vendor_family"]), ("preview", False, "openai"))
-        self.assertTrue(create_res["request_id"].startswith("req_") and len(create_res["request_id"]) == 16)
-        self.assertEqual((create_res["repo_write_scope"], create_res["allows_builder_label"], create_res["labels_applied"]), ("read_only", False, []))
-        self.assertFalse(create_res["grants_execution_authority"] or create_res["grants_merge_authority"])
+        res = cli_mod.run_agent_request(_spec(to_vendor_family="codex", decision_ref="council-it://decision/42", summary="Review trade-offs"), fetch_comments=fail_io, post_comment=fail_io)
+        self.assertEqual((res["status"], res["applied"], res["to_vendor_family"], res["repo_write_scope"], res["allows_builder_label"], res["labels_applied"]), ("preview", False, "openai", "read_only", False, []))
+        self.assertTrue(res["request_id"].startswith("req_") and len(res["request_id"]) == 16 and not (res["grants_execution_authority"] or res["grants_merge_authority"]))
 
-        rid = create_res["request_id"]
-        bodies = [create_res["comment_body"]] + [
-            cli_mod.run_agent_request(_spec(action=act, request_id=rid, **kw))["comment_body"]
-            for act, kw in (("ack", {}), ("progress", {"seq": 1}), ("respond", {"summary": "Looks solid"}), ("resolve", {}))
-        ]
+        rid = res["request_id"]
+        bodies = [res["comment_body"]] + [cli_mod.run_agent_request(_spec(action=act, request_id=rid, **kw))["comment_body"] for act, kw in (("ack", {}), ("progress", {"seq": 1}), ("respond", {"summary": "Looks solid"}), ("resolve", {}))]
         comments = [{"id": i, "user": {"login": "owner-login"}, "body": b, "created_at": f"2026-12-31T12:0{i}:00Z"} for i, b in enumerate(bodies, 1)]
         req = ar.reconstruct_agent_requests(comments, repo="owner/app", target_type="issue", target_number=108, trusted_authors=("owner-login",)).by_id(rid)
         assert req is not None
@@ -67,8 +55,7 @@ class AgentRequestCliTests(unittest.TestCase):
         first = cli_mod.run_agent_request(spec, apply=True, current_actor="owner-login", fetch_comments=lambda *_: list(stored), post_comment=fake_post)
         second = cli_mod.run_agent_request(spec, apply=True, current_actor="owner-login", fetch_comments=lambda *_: list(stored), post_comment=fake_post)
         self.assertEqual((first["status"], first["applied"], first["idempotent_noop"], first["comment_id"]), ("posted", True, False, 501))
-        self.assertEqual((second["status"], second["applied"], second["idempotent_noop"], second["comment_id"]), ("already_posted", False, True, 501))
-        self.assertEqual(len(posts), 1)
+        self.assertEqual((second["status"], second["applied"], second["idempotent_noop"], second["comment_id"], len(posts)), ("already_posted", False, True, 501, 1))
 
         prose_conflict = cli_mod.run_agent_request(_spec(verb="investigate", request_id="req_idem01", summary="check flaky test", message="Updated details"), apply=True, current_actor="owner-login", fetch_comments=lambda *_: list(stored), post_comment=fake_post)
         self.assertEqual((prose_conflict["status"], prose_conflict["applied"], len(posts)), ("conflicting_duplicate", False, 1))
@@ -76,24 +63,17 @@ class AgentRequestCliTests(unittest.TestCase):
         owner_comment = {"id": 9, "user": {"login": "owner"}, "body": cli_mod.run_agent_request(_spec(request_id="req_own1"))["comment_body"], "html_url": "https://github.com/owner/app/issues/108#issuecomment-9"}
         auth_res = cli_mod.run_agent_request(_spec(request_id="req_own1"), apply=True, current_actor="other-user", fetch_comments=lambda *_: [owner_comment], post_comment=fake_post)
         self.assertEqual((auth_res["status"], auth_res["idempotent_noop"], len(posts)), ("already_posted", True, 1))
-
         self._assert_cli_err("missing_response", lambda: cli_mod.run_agent_request(_spec(action="resolve", request_id="req_idem01", verb="investigate"), apply=True, current_actor="owner-login", fetch_comments=lambda *_: list(stored), post_comment=fake_post))
 
     def test_implement_human_auth_gate_and_advisory_invariants(self) -> None:
         fail_post = mock.Mock(side_effect=AssertionError("unauthorized implement must not post"))
         self._assert_cli_err("human_authorization_required", lambda: cli_mod.run_agent_request(_spec(verb="implement"), apply=True, current_actor="owner-login", fetch_comments=lambda *_: [], post_comment=fail_post))
-
-        ok = cli_mod.run_agent_request(
-            _spec(verb="implement"), human_authorized=True, apply=True, current_actor="owner-login",
-            fetch_comments=lambda *_: [], post_comment=lambda *_: {"id": 9, "html_url": "https://github.com/owner/app/issues/108#issuecomment-9"},
-        )
-        self.assertEqual((ok["status"], ok["applied"], ok["labels_applied"]), ("posted", True, []))
-        self.assertFalse(ok["grants_execution_authority"] or ok["grants_merge_authority"])
+        ok = cli_mod.run_agent_request(_spec(verb="implement"), human_authorized=True, apply=True, current_actor="owner-login", fetch_comments=lambda *_: [], post_comment=lambda *_: {"id": 9, "html_url": "https://github.com/owner/app/issues/108#issuecomment-9"})
+        self.assertEqual((ok["status"], ok["applied"], ok["labels_applied"], ok["grants_execution_authority"], ok["grants_merge_authority"]), ("posted", True, [], False, False))
 
         for verb in sorted(ar.ADVISORY_VERBS):
             res = cli_mod.run_agent_request(_spec(target_type="pr", number=42, verb=verb, head_sha=SHA_A if verb == "verify" else None))
-            self.assertEqual((res["repo_write_scope"], res["allows_builder_label"], res["labels_applied"]), ("read_only", False, []))
-            self.assertFalse(res["grants_execution_authority"] or res["grants_merge_authority"])
+            self.assertEqual((res["repo_write_scope"], res["allows_builder_label"], res["labels_applied"], res["grants_execution_authority"], res["grants_merge_authority"]), ("read_only", False, [], False, False))
 
     def test_fix_verify_thread_checks_and_failed_create_request_id(self) -> None:
         for kw, reason in (
@@ -109,27 +89,24 @@ class AgentRequestCliTests(unittest.TestCase):
         self.assertIn(SHA_B, cli_mod.run_agent_request(_spec(action="respond", number=42, target_type="pr", verb="fix", request_id="req_fix1", head_sha=SHA_A, resolved_head_sha=SHA_B))["comment_body"])
         self._assert_cli_err("target_type_mismatch", lambda: cli_mod.run_agent_request(_spec(number=42, target_type="issue"), apply=True, current_actor="owner-login", fetch_thread=lambda *_: {"target_type": "pr", "comments": []}, post_comment=mock.Mock()))
 
-        with mock.patch.object(cli_mod, "_gh_json", side_effect=[{"number": 108, "comments": 5, "body": ""}, [{"id": 1, "body": "x"}]]):
-            with self.assertRaisesRegex(RuntimeError, "incomplete comment history"):
-                cli_mod._gh_fetch_thread("owner/app", 108)
+        with mock.patch.object(cli_mod, "_gh_json", side_effect=[{"number": 108, "comments": 5, "body": ""}, [{"id": 1, "body": "x"}]]), self.assertRaisesRegex(RuntimeError, "incomplete comment history"):
+            cli_mod._gh_fetch_thread("owner/app", 108)
         body_marker = cli_mod.run_agent_request(_spec(request_id="req_body1"))["comment_body"]
         with mock.patch.object(cli_mod, "_gh_json", return_value={"number": 108, "comments": 0, "body": body_marker, "user": {"login": "owner"}, "html_url": "https://github.com/owner/app/issues/108"}):
             self.assertEqual(len(cli_mod._gh_fetch_thread("owner/app", 108)["comments"]), 1)
 
-        with mock.patch.object(cli_mod, "_gh_fetch_thread", return_value={"target_type": "issue", "comments": []}), mock.patch.object(cli_mod, "_gh_current_actor", return_value="owner-login"), mock.patch.object(cli_mod, "_gh_fetch_remote_policy", return_value=None), mock.patch.object(cli_mod, "_gh_post_issue_comment", side_effect=RuntimeError("timeout")):
-            with redirect_stdout(StringIO()) as out:
-                rc = cli_mod.main(["create", "--repo", "owner/app", "--number", "108", "--verb", "evaluate", "--from-agent", "antigravity-arch", "--to-agent", "codex-t3", "--to-vendor-family", "openai", "--apply", "--json"])
+        with mock.patch.object(cli_mod, "_gh_fetch_thread", return_value={"target_type": "issue", "comments": []}), mock.patch.object(cli_mod, "_gh_current_actor", return_value="owner-login"), mock.patch.object(cli_mod, "_gh_fetch_remote_policy", return_value=None), mock.patch.object(cli_mod, "_gh_post_issue_comment", side_effect=RuntimeError("timeout")), redirect_stdout(StringIO()) as out:
+            rc = cli_mod.main(["create", "--repo", "owner/app", "--number", "108", "--verb", "evaluate", "--from-agent", "antigravity-arch", "--to-agent", "codex-t3", "--to-vendor-family", "openai", "--apply", "--json"])
         err_obj = json.loads(out.getvalue())
         self.assertEqual((rc, err_obj["status"], err_obj["reason"], err_obj["request_id"].startswith("req_")), (1, "error", "github_api_error", True))
 
     def test_fleet_json_resolution_degraded_fail_closed_and_tier1_actor(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = Path(tmp) / "fleet.json"
+            cfg, bad = Path(tmp) / "fleet.json", Path(tmp) / "bad.json"
             cfg.write_text(json.dumps({"repos": ["owner/app"], "agents": {"codex-t3": {"vendor_family": "openai", "harness": "codex-cli"}}}), encoding="utf-8")
+            bad.write_text("{not-json", encoding="utf-8")
             self.assertEqual(cli_mod.run_agent_request(_spec(verb="plan", to_vendor_family=None), fleet_config=cfg)["to_vendor_family"], "openai")
             self._assert_cli_err("vendor_family_mismatch", lambda: cli_mod.run_agent_request(_spec(verb="plan", to_vendor_family="anthropic"), fleet_config=cfg))
-            bad = Path(tmp) / "bad.json"
-            bad.write_text("{not-json", encoding="utf-8")
             with mock.patch.object(ws, "load_fleet_clone_registry", return_value=ws.load_fleet_clone_registry(fleet_config=bad)):
                 self._assert_cli_err("fleet_config_error", lambda: cli_mod.run_agent_request(_spec()))
 
@@ -150,8 +127,7 @@ class AgentRequestCliTests(unittest.TestCase):
                 self._assert_cli_err(reason, lambda extra=extra: cli_mod.run_agent_request(_spec(**extra)))
 
         self.assertEqual(cli_mod.run_agent_request(_spec(decision_ref="https://github.com/owner/app/issues/108#issuecomment-1234567890"))["status"], "preview")
-        bad_repo_err = self._assert_cli_err("invalid_repo", lambda: cli_mod.run_agent_request(_spec(repo="ghp_1234567890abcdefghij1234567890abcdef")))
-        self.assertNotIn("ghp_", str(bad_repo_err))
+        self.assertNotIn("ghp_", str(self._assert_cli_err("invalid_repo", lambda: cli_mod.run_agent_request(_spec(repo="ghp_1234567890abcdefghij1234567890abcdef")))))
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as abbr:
             cli_mod.main(["create", "--repo", "owner/app", "--number", "108", "--verb", "evaluate", "--from-agent", "antigravity-arch", "--to-agent", "codex-t3", "--to-vendor-family", "openai", "--app"])
         self.assertEqual(abbr.exception.code, 2)
@@ -159,9 +135,7 @@ class AgentRequestCliTests(unittest.TestCase):
         for act in ("needs-owner", "decline", "supersede", "cancel"):
             with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
                 rc = cli.main(["agent-request", act, "--repo", "owner/app", "--number", "108", "--verb", "evaluate", "--from-agent", "antigravity-arch", "--to-agent", "codex-t3", "--to-vendor-family", "openai", "--request-id", "req_cli01", "--json"])
-            self.assertEqual((rc, err.getvalue()), (0, ""))
-            data = json.loads(out.getvalue())
-            self.assertEqual((data["status"], data["kind"]), ("preview", cli_mod.ACTION_TO_KIND[act]))
+            self.assertEqual((rc, err.getvalue(), json.loads(out.getvalue())["status"], json.loads(out.getvalue())["kind"]), (0, "", "preview", cli_mod.ACTION_TO_KIND[act]))
 
 
 if __name__ == "__main__":

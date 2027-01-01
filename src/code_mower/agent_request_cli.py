@@ -25,15 +25,10 @@ from . import (
 
 ACTION_TO_KIND: Mapping[str, str] = {
     "create": "request", "ack": "ack", "progress": "progress", "respond": "response",
-    "resolve": "resolve", "decline": "decline", "supersede": "supersede",
-    "needs-owner": "needs_owner", "cancel": "cancel",
+    "resolve": "resolve", "decline": "decline", "supersede": "supersede", "needs-owner": "needs_owner", "cancel": "cancel",
 }
 MAX_COMMENT_PAGES, _ROUNDTRIP_AUTHOR, _GH_TIMEOUT = 10, "code-mower-selfcheck", 30.0
-_SPEC_STR_FIELDS = (
-    "repo", "target_type", "verb", "from_agent", "to_agent", "to_vendor_family",
-    "request_id", "head_sha", "resolved_head_sha", "decision_ref", "handoff_ref",
-    "summary", "message", "created_at",
-)
+_SPEC_STR_FIELDS = ("repo", "target_type", "verb", "from_agent", "to_agent", "to_vendor_family", "request_id", "head_sha", "resolved_head_sha", "decision_ref", "handoff_ref", "summary", "message", "created_at")
 _TEXT_SECRET_FIELDS = frozenset({"decision_ref", "handoff_ref", "summary", "message"})
 CommentFetcher, ThreadFetcher = Callable[[str, int], Sequence[Mapping[str, Any]]], Callable[[str, int], Mapping[str, Any]]
 CommentPoster, ActorFetcher = Callable[[str, int, str], Mapping[str, Any]], Callable[[], str]
@@ -98,13 +93,11 @@ def _extract_marker_blocks_and_prose(body: str) -> tuple[list[tuple[str, dict[st
         parts.append(body[pos:idx])
         if (end := body.find(ar.MARKER_SUFFIX, idx + len(ar.MARKER_BASE_PREFIX))) == -1:
             break
-        block = body[idx : end + len(ar.MARKER_SUFFIX)]
         crlf = body.startswith(ar.MARKER_V1_PREFIX + "\r\n", idx)
         if crlf or body.startswith(ar.MARKER_V1_PREFIX + "\n", idx):
             try:
-                obj = json.loads(body[idx + len(ar.MARKER_V1_PREFIX) + (2 if crlf else 1) : end].strip())
-                if isinstance(obj, dict):
-                    blocks.append((block, obj))
+                if isinstance(obj := json.loads(body[idx + len(ar.MARKER_V1_PREFIX) + (2 if crlf else 1) : end].strip()), dict):
+                    blocks.append((body[idx : end + len(ar.MARKER_SUFFIX)], obj))
             except ValueError:
                 pass
         pos = end + len(ar.MARKER_SUFFIX)
@@ -117,9 +110,7 @@ def _canonical_raw_sig(raw_obj: Mapping[str, Any], prose: str) -> tuple[str, str
 
 def _extract_comment_author(comment: Mapping[str, Any]) -> str:
     user = comment.get("user")
-    if isinstance(user, Mapping) and isinstance(user.get("login"), str):
-        return user["login"].strip()
-    return comment["author"].strip() if isinstance(comment.get("author"), str) else ""
+    return user["login"].strip() if isinstance(user, Mapping) and isinstance(user.get("login"), str) else (comment["author"].strip() if isinstance(comment.get("author"), str) else "")
 
 
 def _gh_run(args: Sequence[str], *, stdin_text: str | None = None, allow_not_found: bool = False) -> str | None:
@@ -153,8 +144,7 @@ def _gh_fetch_remote_policy(repo: str) -> Mapping[str, Any] | None:
         return None
     if not isinstance(obj, Mapping) or not isinstance(obj.get("content"), str):
         raise RuntimeError("unexpected remote policy.yml response")
-    parsed = yaml.safe_load(base64.b64decode(obj["content"]).decode("utf-8"))
-    if parsed is not None and not isinstance(parsed, Mapping):
+    if (parsed := yaml.safe_load(base64.b64decode(obj["content"]).decode("utf-8"))) is not None and not isinstance(parsed, Mapping):
         raise RuntimeError("invalid remote policy.yml structure")
     return parsed
 
@@ -163,11 +153,9 @@ def _gh_fetch_thread(repo: str, number: int) -> dict[str, Any]:
     issue = _gh_json(["--method", "GET", f"repos/{repo}/issues/{number}"])
     if not isinstance(issue, Mapping) or issue.get("number") != number or type(exp_cnt := issue.get("comments")) is not int or exp_cnt < 0:
         raise RuntimeError("unexpected issue payload from GitHub API")
-    target_type = "pr" if isinstance(issue.get("pull_request"), Mapping) else "issue"
-    comments, seen_ids = [], set()
+    target_type, comments, seen_ids = ("pr" if isinstance(issue.get("pull_request"), Mapping) else "issue"), [], set()
     for page in range(1, (MAX_COMMENT_PAGES + 1) if exp_cnt > 0 else 1):
-        raw = _gh_json(["--method", "GET", f"repos/{repo}/issues/{number}/comments?per_page=100&page={page}"])
-        if not isinstance(raw, list):
+        if not isinstance(raw := _gh_json(["--method", "GET", f"repos/{repo}/issues/{number}/comments?per_page=100&page={page}"]), list):
             raise RuntimeError("unexpected comments payload from GitHub API")
         for item in raw:
             if not isinstance(item, Mapping) or not isinstance(item.get("body"), str):
@@ -230,13 +218,11 @@ def build_agent_request_envelope(
     except fleet_exec.RunnerError:
         raise AgentRequestCliError("invalid_repo", "repo must be a valid owner/repo slug") from None
 
-    if spec.request_id is None:
-        _fail_if(spec.action != "create", "missing_request_id", f"--request-id is required for action {spec.action!r}")
-        clean_rid: str | None = f"req_{secrets.token_hex(6)}"
-    else:
-        clean_rid = ar._clean_ident(spec.request_id, ar._SAFE_REQUEST_ID_RE)
+    _fail_if(spec.request_id is None and spec.action != "create", "missing_request_id", f"--request-id is required for action {spec.action!r}")
+    clean_rid = f"req_{secrets.token_hex(6)}" if spec.request_id is None else ar._clean_ident(spec.request_id, ar._SAFE_REQUEST_ID_RE)
+    clean_from = ar._clean_ident(spec.from_agent, ar._SAFE_AGENT_ID_RE, lower=True)
+    clean_to = ar._clean_ident(spec.to_agent, ar._SAFE_AGENT_ID_RE, lower=True)
     _fail_if(clean_rid is None, "invalid_request_id", "request_id failed strict identifier validation")
-    clean_from, clean_to = ar._clean_ident(spec.from_agent, ar._SAFE_AGENT_ID_RE, lower=True), ar._clean_ident(spec.to_agent, ar._SAFE_AGENT_ID_RE, lower=True)
     _fail_if(clean_from is None, "invalid_from_agent", "from_agent failed strict identifier validation")
     _fail_if(clean_to is None, "invalid_to_agent", "to_agent failed strict identifier validation")
     assert clean_to is not None
@@ -258,7 +244,6 @@ def build_agent_request_envelope(
     _fail_if(norm_res is not None and kind not in {"response", "resolve"}, "unexpected_resolved_head_sha", "--resolved-head-sha is only valid for respond/resolve")
     _fail_if(norm_res is not None and norm_head is not None and norm_res == norm_head, "resolved_head_sha_must_differ", "--resolved-head-sha must differ from --head-sha")
     _fail_if(spec.seq is not None and kind != "progress", "unexpected_seq", "--seq is only valid for progress")
-
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if spec.created_at is None else ar._parse_iso_dt(spec.created_at)[0]
     _fail_if(spec.created_at is not None and ts is None, "invalid_created_at", "created_at must be ISO-8601 with timezone")
 
@@ -270,14 +255,10 @@ def build_agent_request_envelope(
         "decision_ref": spec.decision_ref.strip() or None if isinstance(spec.decision_ref, str) else None,
         "handoff_ref": spec.handoff_ref.strip() or None if isinstance(spec.handoff_ref, str) else None,
         "created_at": ts,
+        **({"seq": spec.seq} if spec.seq is not None else {}),
+        **({"resolved_head_sha": norm_res} if norm_res is not None else {}),
+        **({"summary": spec.summary.strip()} if isinstance(spec.summary, str) and spec.summary.strip() else {}),
     }
-    if spec.seq is not None:
-        payload["seq"] = spec.seq
-    if norm_res is not None:
-        payload["resolved_head_sha"] = norm_res
-    if isinstance(spec.summary, str) and spec.summary.strip():
-        payload["summary"] = spec.summary.strip()
-
     _fail_if(ar._has_html_delim(payload), "embedded_html_comment_delimiter", "payload contains forbidden HTML delimiters")
     payload_json = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
     _fail_if(len(payload_json.encode("utf-8")) > ar.MAX_MARKER_PAYLOAD_BYTES, "payload_too_large", f"envelope exceeds {ar.MAX_MARKER_PAYLOAD_BYTES} bytes")
@@ -293,12 +274,12 @@ def build_agent_request_envelope(
 
 def _base_result(record: ar.AgentRequestRecord, comment_body: str, *, status: str, applied: bool, **extra: Any) -> dict[str, Any]:
     return {
-        "status": status, "applied": applied, "repo": record.repo, "number": record.target.number,
-        "target_type": record.target.type, "request_id": record.request_id, "revision": record.revision,
-        "kind": record.kind, "verb": record.verb, "from_agent": record.from_agent, "to_agent": record.to_agent,
-        "to_vendor_family": record.to_vendor_family, "dedup_key": list(record.dedup_key), "comment_body": comment_body,
-        "repo_write_scope": record.repo_write_scope, "allows_builder_label": record.allows_builder_label,
-        "labels_applied": [], "grants_execution_authority": False, "grants_merge_authority": False, **extra,
+        "status": status, "applied": applied, "repo": record.repo, "number": record.target.number, "target_type": record.target.type,
+        "request_id": record.request_id, "revision": record.revision, "kind": record.kind, "verb": record.verb,
+        "from_agent": record.from_agent, "to_agent": record.to_agent, "to_vendor_family": record.to_vendor_family,
+        "dedup_key": list(record.dedup_key), "comment_body": comment_body, "repo_write_scope": record.repo_write_scope,
+        "allows_builder_label": record.allows_builder_label, "labels_applied": [], "grants_execution_authority": False,
+        "grants_merge_authority": False, **extra,
     }
 
 
@@ -316,13 +297,11 @@ def run_agent_request(
         return _base_result(record, comment_body, status="preview", applied=False)
     rid = record.request_id
     _fail_if(record.kind == "request" and record.verb == "implement" and not human_authorized, "human_authorization_required", "create --verb implement refuses --apply without --human-authorized", request_id=rid)
-
     try:
         eff_actor = current_actor.strip().lower() if isinstance(current_actor, str) and current_actor.strip() else None
         if eff_actor is None and (actor_fetcher is not None or post_comment is None):
             eff_actor = (actor_fetcher or _gh_current_actor)().strip().lower()
         _fail_if(any(e.github_actor for e in agents_map.values()) and eff_actor is None, "missing_current_actor", "Tier-1 agent bindings require authenticated actor", request_id=rid)
-
         if eff_actor and agents_map:
             actor_to_agents: dict[str, set[str]] = {}
             for aid, entry in agents_map.items():
@@ -352,8 +331,7 @@ def run_agent_request(
             raise RuntimeError("unexpected comments collection during idempotent pre-check")
 
         cand_blocks, cand_prose = _extract_marker_blocks_and_prose(comment_body)
-        cand_sig = _canonical_raw_sig(cand_blocks[0][1], cand_prose)
-        matching_comment: Mapping[str, Any] | None = None
+        cand_sig, matching_comment = _canonical_raw_sig(cand_blocks[0][1], cand_prose), None
         for item in existing_items:
             if not isinstance(item, Mapping) or not isinstance(item.get("body"), str):
                 raise RuntimeError("malformed comment entry during idempotent pre-check")
@@ -369,7 +347,6 @@ def run_agent_request(
 
         if matching_comment is not None:
             return _base_result(record, comment_body, status="already_posted", applied=False, idempotent_noop=True, comment_id=matching_comment.get("id"), comment_url=matching_comment.get("html_url"))
-
         if record.kind == "resolve":
             cur = ar.reconstruct_agent_requests(existing_items, repo=record.repo, target_type=record.target.type, target_number=record.target.number, trusted_authors=trusted_set, agents=agents_map or None).by_id(record.request_id)
             ok_resolve = cur is not None and cur.state == "responded" and (cur.revision, cur.verb, cur.from_agent, cur.to_agent) == (record.revision, record.verb, record.from_agent, record.to_agent)
