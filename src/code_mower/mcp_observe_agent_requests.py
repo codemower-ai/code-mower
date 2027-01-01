@@ -160,22 +160,44 @@ def _hydrate_repo_issue_thread(repo: str, item: Mapping[str, Any]) -> dict[str, 
 
 
 def _default_repo_threads_fetcher(repo: str, *, max_threads: int = MAX_INBOX_THREADS_PER_REPO, start_phase: str = "open", start_page: int = 1, start_offset: int = 0) -> dict[str, Any]:
-    phases = ("open", "closed") if start_phase == "open" else ("closed",)
     threads: list[dict[str, Any]] = []
-    seen_sigs: dict[int, tuple[Any, Any, Any]] = {}
+    seen_numbers: set[int] = set()
     open_scanned = closed_scanned = pages_fetched = 0
-    remaining, list_truncated, has_more_pages, partial_offline, fetched_closed, next_position = max_threads, False, False, False, False, None
+    list_truncated = has_more_pages = partial_offline = False
+    next_position: tuple[str, int, int] | None = None
+
+    def _consume(item: Any, *, phase_override: str | None = None) -> bool:
+        nonlocal list_truncated, open_scanned, closed_scanned
+        if not isinstance(item, Mapping) or type(item.get("number")) is not int or not (1 <= item["number"] < 2**53) or item["number"] in seen_numbers:
+            list_truncated = True
+            return False
+        seen_numbers.add(item["number"])
+        hydrated = _hydrate_repo_issue_thread(repo, item)
+        if "error" not in hydrated:
+            is_open = (phase_override == "open") if phase_override is not None else (str(item.get("state") or "").lower() == "open")
+            open_scanned, closed_scanned = open_scanned + int(is_open), closed_scanned + int(not is_open)
+        threads.append(hydrated)
+        return True
+
+    if start_phase == "open" and start_page == 1 and start_offset == 0:
+        probe = _gh_get_json(f"repos/{repo}/issues?state=all&sort=created&direction=desc&per_page={_GITHUB_ISSUES_PER_PAGE}&page=1")
+        if not isinstance(probe, list):
+            raise RuntimeError("unexpected issues list payload from GitHub API")
+        if len(probe) < _GITHUB_ISSUES_PER_PAGE and len(probe) <= max_threads:
+            for item in sorted(probe, key=lambda it: 0 if isinstance(it, Mapping) and str(it.get("state") or "").lower() == "open" else 1):
+                _consume(item)
+            return {"threads": threads, "truncated": list_truncated, "has_more": False, "partial_offline": False, "next_position": None, "open_threads_scanned": open_scanned, "closed_threads_scanned": closed_scanned}
+        list_truncated = True
+
+    phases, remaining = (("open", "closed") if start_phase == "open" else ("closed",)), max_threads
     for phase_idx, phase in enumerate(phases):
-        page = start_page if phase_idx == 0 else 1
-        offset = start_offset if phase_idx == 0 else 0
+        page, offset = (start_page, start_offset) if phase_idx == 0 else (1, 0)
         while True:
             if page > MAX_INBOX_PAGES_PER_PHASE:
-                list_truncated, has_more_pages = True, True
-                next_position = ("closed", 1, 0) if phase == "open" else None
+                list_truncated, has_more_pages, next_position = True, True, (("closed", 1, 0) if phase == "open" else None)
                 break
             if remaining <= 0 or pages_fetched >= MAX_INBOX_PAGES_PER_CALL:
-                list_truncated, has_more_pages = True, True
-                next_position = (phase, page, offset)
+                list_truncated, has_more_pages, next_position = True, True, (phase, page, offset)
                 break
             pages_fetched += 1
             try:
@@ -185,71 +207,31 @@ def _default_repo_threads_fetcher(repo: str, *, max_threads: int = MAX_INBOX_THR
             except Exception:  # noqa: BLE001
                 if pages_fetched == 1:
                     raise
-                list_truncated, has_more_pages, partial_offline = True, True, True
-                next_position = (phase, page, offset)
+                list_truncated, has_more_pages, partial_offline, next_position = True, True, True, (phase, page, offset)
                 break
-            if phase == "closed":
-                fetched_closed = True
-            raw_len = len(raw)
-            if offset > raw_len:
-                list_truncated, page_slice = True, []
-            else:
-                page_slice = raw[offset:]
-            consumed_in_page = 0
+            raw_len, consumed_in_page = len(raw), 0
+            page_slice = [] if offset > raw_len else raw[offset:]
+            list_truncated = list_truncated or offset > raw_len
             for item in page_slice:
                 if remaining <= 0:
                     break
                 consumed_in_page += 1
-                if not isinstance(item, Mapping) or type(item.get("number")) is not int or not (1 <= item["number"] < 2**53):
-                    list_truncated = True
-                    continue
-                num = item["number"]
-                if num in seen_sigs:
-                    list_truncated = True
-                    continue
-                seen_sigs[num] = (item.get("updated_at"), item.get("comments"), item.get("state"))
-                remaining -= 1
-                hydrated = _hydrate_repo_issue_thread(repo, item)
-                if "error" not in hydrated:
-                    if phase == "open":
-                        open_scanned += 1
-                    else:
-                        closed_scanned += 1
-                threads.append(hydrated)
+                if _consume(item, phase_override=phase):
+                    remaining -= 1
             next_offset = offset + consumed_in_page
             if next_offset < raw_len:
                 list_truncated, has_more_pages, next_position = True, True, (phase, page, next_offset)
                 break
             if raw_len >= _GITHUB_ISSUES_PER_PAGE:
                 page, offset = page + 1, 0
-                if page > MAX_INBOX_PAGES_PER_PHASE:
+                if page > MAX_INBOX_PAGES_PER_PHASE or remaining <= 0 or pages_fetched >= MAX_INBOX_PAGES_PER_CALL:
                     list_truncated, has_more_pages = True, True
-                    next_position = ("closed", 1, 0) if phase == "open" else None
-                    break
-                if remaining <= 0 or pages_fetched >= MAX_INBOX_PAGES_PER_CALL:
-                    list_truncated, has_more_pages = True, True
-                    next_position = (phase, page, 0)
+                    next_position = (("closed", 1, 0) if phase == "open" else None) if page > MAX_INBOX_PAGES_PER_PHASE else (phase, page, 0)
                     break
                 continue
             break
         if has_more_pages:
             break
-    if start_phase == "open" and start_page == 1 and start_offset == 0 and not list_truncated and not has_more_pages and fetched_closed:
-        try:
-            recheck = _gh_get_json(f"repos/{repo}/issues?state=all&sort=created&direction=desc&per_page={_GITHUB_ISSUES_PER_PAGE}&page=1")
-            if not isinstance(recheck, list) or len(recheck) >= _GITHUB_ISSUES_PER_PAGE:
-                list_truncated = True
-            else:
-                recheck_sigs: dict[int, tuple[Any, Any, Any]] = {}
-                for it in recheck:
-                    if not isinstance(it, Mapping) or type(it.get("number")) is not int or not (1 <= it["number"] < 2**53) or not isinstance(it.get("updated_at"), str) or not it["updated_at"].strip() or it["number"] in recheck_sigs:
-                        list_truncated = True
-                        break
-                    recheck_sigs[it["number"]] = (it.get("updated_at"), it.get("comments"), it.get("state"))
-                if not list_truncated and (len(recheck) != len(recheck_sigs) or recheck_sigs != seen_sigs):
-                    list_truncated = True
-        except Exception:  # noqa: BLE001
-            list_truncated, partial_offline = True, True
     return {"threads": threads, "truncated": list_truncated, "has_more": has_more_pages, "partial_offline": partial_offline, "next_position": next_position, "open_threads_scanned": open_scanned, "closed_threads_scanned": closed_scanned}
 
 
