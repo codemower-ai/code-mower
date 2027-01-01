@@ -21,6 +21,8 @@ EVIDENCE_SCHEMA = "codeMower.managedReviewEvidence.v1"
 MAX_ENVELOPE_AGE_SECONDS = 60
 
 _SHA_RE = re.compile(r"[0-9a-fA-F]{7,64}")
+_FULL_SHA_RE = re.compile(r"[0-9a-fA-F]{40}")
+_UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _REASON_RE = re.compile(r"[a-z][a-z0-9_:-]{0,63}")
 _FORBIDDEN_KEYS = frozenset({"patch", "diff", "raw_diff", "source_snippet", "snippet", "prompt", "raw_response"})
@@ -28,9 +30,10 @@ _REQUIRED_BINDINGS = (
     "tenant_id", "installation_id", "repository_id", "pr_number",
     "head_sha", "diff_identity", "lane", "evaluation_kind",
 )
+_REPLAY_BINDINGS = frozenset({"replay_run_id", "base_sha"})
 _ALLOWED_ENVELOPE_KEYS = frozenset(
     {
-        "schema", *_REQUIRED_BINDINGS, "provenance_status", "status",
+        "schema", *_REQUIRED_BINDINGS, *_REPLAY_BINDINGS, "provenance_status", "status",
         "verdict", "reason", "skipped_files", "findings", "issued_at",
     }
 )
@@ -76,10 +79,16 @@ def _validate_envelope_payload(payload: Mapping[str, Any]) -> str | None:
         (_valid_entity_id(payload["installation_id"]), "invalid_binding:installation_id"),
         (_valid_entity_id(payload["repository_id"]), "invalid_binding:repository_id"),
         (is_strict_int(payload["pr_number"]) and payload["pr_number"] > 0, "invalid_binding:pr_number"),
-        (isinstance(payload["head_sha"], str) and bool(_SHA_RE.fullmatch(payload["head_sha"])), "invalid_binding:head_sha"),
+        (isinstance(payload["head_sha"], str) and bool((_FULL_SHA_RE if eval_kind == "historical_replay" else _SHA_RE).fullmatch(payload["head_sha"])), "invalid_binding:head_sha"),
         (isinstance(payload["diff_identity"], str) and bool(_SHA256_RE.fullmatch(payload["diff_identity"])), "invalid_binding:diff_identity"),
         (isinstance(lane, str) and lane in PROVIDER_LANES, "invalid_binding:lane"),
         (isinstance(eval_kind, str) and eval_kind in VALID_EVALUATION_KINDS, "invalid_binding:evaluation_kind"),
+        (
+            (isinstance(payload.get("replay_run_id"), str) and bool(_UUID_RE.fullmatch(payload["replay_run_id"])) and isinstance(payload.get("base_sha"), str) and bool(_FULL_SHA_RE.fullmatch(payload["base_sha"])))
+            if eval_kind == "historical_replay"
+            else ("replay_run_id" not in payload and "base_sha" not in payload),
+            "invalid_binding:replay",
+        ),
         (isinstance(prov, str) and prov in {"verified", "unverified"}, "invalid_binding:provenance_status"),
         (isinstance(status, str) and status in {"ok", "incomplete", "error"}, "invalid_status"),
         (is_strict_int(skipped) and skipped >= 0, "invalid_skipped_files"),
@@ -96,6 +105,7 @@ def sign_evidence_envelope(
     head_sha: str, diff_identity: str, lane: str, evaluation_kind: str, provenance_status: str,
     result: ManagedReviewResult, secret: str | bytes, now: int | None = None,
     skipped_files: int = 0, collected_diff: CollectedDiff | None = None,
+    replay_run_id: str | None = None, base_sha: str | None = None,
 ) -> dict[str, Any]:
     """Create a canonical JSON + HMAC-SHA256 signed evidence envelope with zero raw diff text."""
     if result.lane != lane:
@@ -107,8 +117,11 @@ def sign_evidence_envelope(
     if collected_diff is not None and (
         collected_diff.status != "complete" or collected_diff.head_sha != head_sha
         or collected_diff.diff_identity != diff_identity or collected_diff.skipped_files != skipped_files
+        or (evaluation_kind == "historical_replay" and collected_diff.base_sha != base_sha)
     ):
         raise ValueError("collected_diff_mismatch")
+    if evaluation_kind != "historical_replay" and (replay_run_id is not None or base_sha is not None):
+        raise ValueError("unexpected_replay_binding")
     payload: dict[str, Any] = {
         "schema": EVIDENCE_SCHEMA, "tenant_id": tenant_id, "installation_id": installation_id,
         "repository_id": repository_id, "pr_number": pr_number, "head_sha": head_sha,
@@ -117,6 +130,7 @@ def sign_evidence_envelope(
         "verdict": result.verdict if result.status == "ok" else None, "reason": result.reason,
         "skipped_files": skipped_files, "findings": [asdict(f) for f in result.findings],
         "issued_at": int(time.time()) if now is None else int(now),
+        **({"replay_run_id": replay_run_id, "base_sha": base_sha} if evaluation_kind == "historical_replay" else {}),
     }
     if err := _validate_envelope_payload(payload):
         raise ValueError(err)

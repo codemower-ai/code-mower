@@ -56,7 +56,7 @@ class RoutingAndAdaptersTests(unittest.TestCase):
     def test_openai_and_anthropic_adapters_happy_redaction_and_fail_closed(self) -> None:
         secret_tok = "ghp_" + "Z" * 36
         name_secret = "AKIA" + "8" * 16
-        diff = _collect_single_file(f"app/[id]/{name_secret}.ts", f"@@ -1 +1 @@\n+tok = '{secret_tok}'", prev="app/[id]/old.ts")
+        diff = _collect_single_file(f"app/[id]/{name_secret}.ts", f"@@ -0,0 +1 @@\n+tok = '{secret_tok}'", prev="app/[id]/old.ts")
         self.assertEqual(diff.status, "complete")
         finding = {"severity": "P2", "category": "security", "file_path": "app/[id]/[REDACTED].ts", "line_start": 1, "line_end": 1}
         oai_req: dict[str, Any] = {}

@@ -99,7 +99,7 @@ class ManagedReviewerServerTests(unittest.TestCase):
     def test_dual_vendor_post_review_timestamp_liveness_repo_id_and_fail_closed(self) -> None:
         raw_marker, llm_calls, now_box = "UNIQUE_RAW_DIFF_MARKER_4421", [], [FIXED_NOW]
         in_llm, release_llm = threading.Event(), threading.Event()
-        gh_ok = _gh_transport([{"filename": "src/app.py", "status": "modified", "patch": f"@@ -1 +1 @@\n+{raw_marker}", "additions": 1, "deletions": 0, "changes": 1}])
+        gh_ok = _gh_transport([{"filename": "src/app.py", "status": "modified", "patch": f"@@ -0,0 +1 @@\n+{raw_marker}", "additions": 1, "deletions": 0, "changes": 1}])
 
         def llm_transport(_m: str, url: str, _h: Any, _b: Any, _t: float) -> HttpResponse:
             llm_calls.append(url)
