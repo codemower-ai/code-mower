@@ -136,23 +136,16 @@ code-mower builder-experiment report builder-experiment.json \
   --output builder-experiment-report.md
 ```
 
-The planning layer in [planning-work-orders.md](planning-work-orders.md) now
-adds the missing upstream contract:
+The planning layer in [planning-work-orders.md](planning-work-orders.md) uses
+lightweight local context and provenance commands (the legacy `project-context`,
+`plan`, and `work-order` CLI commands were retired in favor of GitHub Issues and
+`code-mower council`):
 
-1. `code-mower project-context init` creates editable architecture, CI/CD,
-   hosting, design-system, quality-bar, and agent-team doctrine files.
-2. `code-mower context add --external ...` records external docs as
+1. `code-mower context add --external ...` records external docs as
    metadata-only local manifests by default.
-3. `code-mower plan from-github-issue owner/repo#123 --post` turns the GitHub
-   issue into a plan and posts a structured comment back to the issue timeline.
-   `code-mower plan from-issue ...` remains the private/offline drafting path.
-4. `code-mower work-order draft ...` creates an implementation contract with
-   role/lens sections.
-5. `code-mower work-order critique-plan ...` creates prompt packets for other
-   agents to improve the plan before implementation.
-6. `code-mower work-order builder-experiment ...` seeds a builder experiment
-   from that same contract.
-7. `code-mower builder record ...` records source-free builder provenance after
+2. `code-mower council` runs zero-config multi-model critiques before
+   implementation.
+3. `code-mower builder record ...` records source-free builder provenance after
    a hosted or local builder opens a PR.
 
 This keeps the authoring loop measurable without making Code Mower a mandatory

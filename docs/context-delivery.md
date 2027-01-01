@@ -59,9 +59,9 @@ this release.
 
 ## Work order and builder
 
-`work-order draft --context-packet HANDLE` adds the opaque identity and a delivery
-instruction to the existing work-order format. It adds no source text, account
-binding, or new cloud telemetry fields.
+Guided context preparation (`context_work_order.draft_work_order`) attaches the
+opaque packet handle and a delivery instruction to the generated session work
+order. It adds no source text, account binding, or new cloud telemetry fields.
 
 Before a PR exists, the approved builder or orchestrator can receive the packet:
 

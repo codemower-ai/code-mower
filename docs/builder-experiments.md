@@ -34,24 +34,12 @@ authoring command, and report results. Provider builders may also run through
 the build-loop adapters. Code Mower records metadata and leaves source,
 transcripts, and raw command output out of cloud-bound artifacts.
 
-If you are starting from product requirements or a GitHub Issue, use the
-planning layer first:
+If you are starting from external product requirements, record them as a
+metadata-only manifest first (the legacy `project-context`, `plan`, and
+`work-order` CLI commands were retired):
 
 ```bash
-code-mower project-context init --project-name "My Product"
 code-mower context add --external ~/Downloads/product-requirements.md
-code-mower plan from-issue --title "Feature" --body-file issue.md \
-  --output .code-mower/work-orders/feature-plan.md
-code-mower work-order draft \
-  --issue-plan .code-mower/work-orders/feature-plan.md \
-  --context-manifest .code-mower/context/external/external-context-manifest.json \
-  --output .code-mower/work-orders/feature.md
-code-mower work-order builder-experiment \
-  .code-mower/work-orders/feature.md \
-  --repo owner/repo \
-  --builder codex-desktop \
-  --builder claude-code \
-  --output .code-mower/work-orders/feature-builder-experiment.json
 ```
 
 That route makes the task contract explicit before comparing builder loops.

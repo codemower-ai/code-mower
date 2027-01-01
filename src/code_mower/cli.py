@@ -199,9 +199,6 @@ def _load_lazy_attr(name: str) -> Any:
         case "code_mower_upgrade":
             from . import upgrade
             return upgrade
-        case "code_mower_work_orders":
-            from . import work_orders
-            return work_orders
         case "code_mower_worker_service":
             from . import worker_service
             return worker_service
@@ -627,10 +624,8 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
     "muse-cli": "Run a Muse CLI structured audit lane.",
     "next-steps": "Print the recommended next actions after setup.",
     "package": "Build or inspect package extraction artifacts.",
-    "plan": "Create local issue-derived planning artifacts.",
     "policy": "Inspect and validate the effective policy from .code-mower/policy.yml.",
     "preflight": "Run local cross-vendor pre-flight audit (non-merge-authority).",
-    "project-context": "Create editable local project-context doctrine docs.",
     "prompts": "Inspect prompt/lens customization artifacts.",
     "productivity": "Report local throughput, reviewer quality, spend, and merge outcomes.",
     "providers": "List or inspect provider template definitions.",
@@ -643,7 +638,6 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
     "telemetry": "Inspect benchmark telemetry/event helpers.",
     "tracker": "Plan or apply guarded, idempotent Jira Cloud work-tracker mutations.",
     "upgrade": "Migrate repos to zero-workflow .code-mower/policy.yml and run fleet upgrades.",
-    "work-order": "Draft implementation work orders and builder experiment seeds.",
     "worker": "Pair, run, and manage self-hosted audit worker daemons.",
 }
 
@@ -714,8 +708,6 @@ def _make_optional_integration_handler(cmd: str) -> CommandHandler:
 
 
 def _init_main(argv: list[str]) -> int:
-    if argv[:1] == ["project-context"]:
-        return _resolve_attr("code_mower_work_orders").project_context_main(["init", *argv[1:]])
     return _resolve_attr("code_mower_init").main(argv)
 
 
@@ -864,10 +856,8 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "muse-cli": _make_lazy_handler("muse_cli_audit_pr"),
     "next-steps": _make_lazy_handler("code_mower_next_steps"),
     "package": _package_main,
-    "plan": _make_lazy_handler("code_mower_work_orders", "plan_main"),
     "policy": _policy_main,
     "preflight": _make_lazy_handler("code_mower_preflight"),
-    "project-context": _make_lazy_handler("code_mower_work_orders", "project_context_main"),
     "prompts": _make_lazy_handler("code_mower_prompts"),
     "productivity": _make_optional_integration_handler("productivity"),
     "providers": _providers_main,
@@ -882,7 +872,6 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "telemetry": _make_optional_integration_handler("telemetry"),
     "tracker": _make_optional_integration_handler("tracker"),
     "upgrade": _make_lazy_handler("code_mower_upgrade"),
-    "work-order": _make_lazy_handler("code_mower_work_orders", "work_order_main"),
     "worker": _make_lazy_handler("code_mower_worker_service"),
 }
 

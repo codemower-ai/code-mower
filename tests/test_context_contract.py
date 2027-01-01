@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from code_mower import config, context_contract as context, work_orders
+from code_mower import config, context_command, context_contract as context
 
 
 NOW = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
@@ -393,19 +393,19 @@ class ContextConfigurationTests(unittest.TestCase):
             source = root / "notes.txt"
             source.write_text("existing local context")
             output = root / "external"
-            initial = work_orders.add_external_context([source], output_dir=output)
+            initial = context_command.add_external_context([source], output_dir=output)
             self.assertNotIn("provider_packets", initial)
             refs = [{"path": "packet.json", "sha256": "a" * 64}]
             initial["provider_packets"] = refs
             Path(initial["manifest_path"]).write_text(json.dumps(initial))
-            updated = work_orders.add_external_context([source], output_dir=output)
+            updated = context_command.add_external_context([source], output_dir=output)
             self.assertEqual(updated["provider_packets"], refs)
-            self.assertNotIn("packet.json", work_orders._render_external_context_text(updated))
+            self.assertNotIn("packet.json", context_command._render_external_context_text(updated))
             self.assertEqual(context.manifest_packet_references(updated), tuple(refs))
             initial["provider_packets"][0]["path"] = "../unsafe.json"
             Path(initial["manifest_path"]).write_text(json.dumps(initial))
             with self.assertRaises(context.ContextError):
-                work_orders.add_external_context([source], output_dir=output)
+                context_command.add_external_context([source], output_dir=output)
 
     def test_manifest_extension_rejects_unsupported_schema_and_excess_refs(self) -> None:
         self.assertEqual(context.manifest_packet_references({"entries": []}), ())

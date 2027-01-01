@@ -165,43 +165,16 @@ following [Upgrade An Existing Repository](upgrade-existing-repo.md).
 
 ## Optional: Create Planning Context
 
-You do not need this for the first audit. Use it when a change needs product
-requirements, architecture constraints, or multiple-agent plan critique before
-implementation:
+You do not need this for the first audit. Record local external requirements or
+design notes as a metadata-only manifest before implementation:
 
 ```bash
-code-mower project-context init --project-name "My Product"
 code-mower context add --external ~/Downloads/product-requirements.md
-code-mower plan from-github-issue owner/repo#123 --post \
-  --output .code-mower/work-orders/feature-plan.md
-code-mower work-order draft \
-  --issue-plan .code-mower/work-orders/feature-plan.md \
-  --output .code-mower/work-orders/feature.md
-code-mower work-order attach-delivery \
-  .code-mower/work-orders/feature.cloud-event.json \
-  --pr owner/repo#124 \
-  --from-github
-code-mower cloud export \
-  --event work_order=.code-mower/work-orders/feature.cloud-event.json \
-  --output-dir .code-mower/cloud-benchmark-bundle \
-  --repo-slug owner/repo
 ```
 
-The GitHub issue remains the source of truth, while the local plan file is a
-derived working copy. The work-order command writes a metadata-only
-`feature.cloud-event.json` sidecar so CodeMower.com can tie future
-builder/reviewer evidence back to the issue without receiving the issue body,
-source code, diffs, or transcripts. `attach-delivery` adds PR, reviewer-check,
-and merge identifiers only. `work-order draft` rejects pointer-only stubs and
-large accidental batches by default. For private/offline drafting:
-
-```bash
-code-mower plan from-issue --title "Feature" --body-file issue-body.md \
-  --output .code-mower/work-orders/feature-plan.md
-code-mower work-order draft \
-  --issue-plan .code-mower/work-orders/feature-plan.md \
-  --output .code-mower/work-orders/feature.md
-```
+The legacy `project-context`, `plan`, and `work-order` CLI commands were
+retired; keep GitHub Issues as the planning source of truth and use
+`code-mower context add` or guided `code-mower session context *` workflows.
 
 Details: [Planning And Work Orders](planning-work-orders.md).
 

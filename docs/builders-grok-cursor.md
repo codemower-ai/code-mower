@@ -29,26 +29,15 @@ Historical `cursor_bugbot` campaigns created before v1.0.8 remain valid but are 
 
 ## Recommended Current Flow
 
-Use GitHub Issues as the source of truth:
-
-```bash
-code-mower plan from-github-issue OWNER/REPO#123 \
-  --output .code-mower/work-orders/example-plan.md \
-  --post
-
-code-mower work-order draft \
-  --issue-plan .code-mower/work-orders/example-plan.md \
-  --repo OWNER/REPO \
-  --output .code-mower/work-orders/example.md
-```
-
-Give the work order to Grok Build (formerly Cursor Cloud Agent). After it opens a PR, record source-free provenance:
+Use GitHub Issues as the source of truth and give the issue scope to Grok Build
+(formerly Cursor Cloud Agent). After it opens a PR, record source-free
+provenance:
 
 ```bash
 code-mower builder record \
   --provider cursor_cloud_agent \
   --executor cursor_cloud_agent \
-  --work-order .code-mower/work-orders/example.md \
+  --issue OWNER/REPO#123 \
   --pr OWNER/REPO#124 \
   --branch cursor/example \
   --model grok-4 \
@@ -83,29 +72,20 @@ lanes should leave PR comments or open follow-up work instead. If the owning
 builder must rewrite history, use `git push --force-with-lease` so another
 lane's newer commits cannot be silently dropped.
 
-Then attach delivery/reviewer/merge metadata to the work-order event as normal:
-
-```bash
-code-mower work-order attach-delivery \
-  .code-mower/work-orders/example.cloud-event.json \
-  --pr OWNER/REPO#124 \
-  --from-github
-```
-
-Finally export both sidecars:
+Finally export the sidecar:
 
 ```bash
 code-mower cloud export \
-  --event work_order=.code-mower/work-orders/example.cloud-event.json \
   --event builder_run=.code-mower/builder-runs/example.cloud-event.json \
   --output-dir .code-mower/cloud-benchmark-bundle \
   --repo-slug OWNER/REPO
 ```
 
-This gives CodeMower.com enough metadata to show:
+This gives CodeMower.com enough metadata to show the authoring link (reviewer
+checks and merge outcomes come from PR/reviewer-run events):
 
 ```text
-issue -> posted plan -> work order -> builder run -> PR -> reviewer checks -> merge
+issue -> builder run -> PR
 ```
 
 ## Privacy Boundary
