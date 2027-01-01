@@ -11,6 +11,7 @@ import threading
 from typing import Any
 import unittest
 from unittest import mock
+from urllib.parse import unquote as url_unquote
 
 from code_mower import claim_refs, cli
 from code_mower.claim_refs import ClaimRefError, GitHubApiResponse
@@ -33,18 +34,18 @@ class SimulatedGitHubRefsApi:
             if method == "GET" and path == f"/repos/{self.repo}":
                 return GitHubApiResponse(200, {"default_branch": self.default_branch})
             if method == "GET" and path.startswith(f"/repos/{self.repo}/git/ref/"):
-                ref = "refs/" + path.split("/git/ref/", 1)[1]
-                return GitHubApiResponse(200, {"ref": ref, "object": {"sha": self.refs[ref]}}) if ref in self.refs else GitHubApiResponse(404, {"message": "Not Found"}, "HTTP 404")
+                ref = "refs/" + url_unquote(path.split("/git/ref/", 1)[1])
+                return GitHubApiResponse(200, {"ref": ref, "object": {"type": "commit", "sha": self.refs[ref]}}) if ref in self.refs else GitHubApiResponse(404, {"message": "Not Found"}, "HTTP 404")
             if method == "GET" and path.startswith(f"/repos/{self.repo}/git/matching-refs/"):
-                prefix = "refs/" + path.split("/git/matching-refs/", 1)[1]
-                return GitHubApiResponse(200, [{"ref": r, "object": {"sha": s}} for r, s in sorted(self.refs.items()) if r.startswith(prefix)][: self.page_limit])
+                prefix = "refs/" + url_unquote(path.split("/git/matching-refs/", 1)[1])
+                return GitHubApiResponse(200, [{"ref": r, "object": {"type": "commit", "sha": s}} for r, s in sorted(self.refs.items()) if r.startswith(prefix)][: self.page_limit])
             if method == "POST" and path == f"/repos/{self.repo}/git/refs":
                 assert body is not None
                 ref, sha = str(body["ref"]), str(body["sha"])
                 if ref in self.refs:
                     return GitHubApiResponse(422, {"message": "Reference already exists"}, "HTTP 422: Reference already exists")
                 self.refs[ref] = sha
-                return GitHubApiResponse(201, {"ref": ref, "object": {"sha": sha}})
+                return GitHubApiResponse(201, {"ref": ref, "object": {"type": "commit", "sha": sha}})
             if method == "DELETE" and path.startswith(f"/repos/{self.repo}/git/refs/"):
                 ref = "refs/" + path.split("/git/refs/", 1)[1]
                 if ref not in self.refs:
@@ -131,7 +132,7 @@ class ClaimRefsTests(unittest.TestCase):
         res_err = claim_refs.create_claim(repo="acme/demo", task_id="branch-timeout", vendor="codex", base_sha=BASE_SHA, apply=True, api_call=fail_second_post)
         self.assertEqual((res_err["status"], res_err["claimed"], res_err["branch_created"]), ("claimed_branch_failed", True, False))
         self.assertIn("TimeoutExpired", res_err["branch_error"])
-        res_wrong = claim_refs.create_claim(repo="acme/demo", task_id="wrong-ref", vendor="codex", base_sha=BASE_SHA, apply=True, api_call=lambda m, p, b: GitHubApiResponse(200, {"ref": "refs/heads/other", "object": {"sha": BASE_SHA}}) if m == "GET" else api(m, p, b))
+        res_wrong = claim_refs.create_claim(repo="acme/demo", task_id="wrong-ref", vendor="codex", base_sha=BASE_SHA, apply=True, api_call=lambda m, p, b: GitHubApiResponse(200, {"ref": "refs/heads/other", "object": {"type": "commit", "sha": BASE_SHA}}) if m == "GET" else api(m, p, b))
         self.assertEqual((res_wrong["status"], res_wrong["claimed"]), ("claimed_branch_failed", True))
         for bad_resp in (GitHubApiResponse(422, None, "HTTP 422"), GitHubApiResponse(422, {"message": "Object does not exist"}, "HTTP 422")):
             with self.assertRaises(ClaimRefError) as ctx:
@@ -150,7 +151,16 @@ class ClaimRefsTests(unittest.TestCase):
         api.refs["refs/heads/antigravity/task-7"] = NEXT_SHA
         self.assertEqual(claim_refs.inspect_claim(repo="acme/demo", task_id="task-7", api_call=api)["staleness_hint"], "branch_sha_differs")
 
-        for bad_entries in ([{"ref": "bad"}], [{"ref": "refs/heads/other/task-7", "object": {"sha": BASE_SHA}}], [{"ref": "refs/heads/cm-claim/task-7 ", "object": {"sha": BASE_SHA}}], [{"ref": "refs/heads/cm-claim/task-7\n", "object": {"sha": BASE_SHA}}], [{"ref": "refs/heads/cm-claim/task-7", "object": {"sha": BASE_SHA}}, {"ref": "refs/heads/cm-claim/task-7", "object": {"sha": NEXT_SHA}}]):
+        for bad_entries in (
+            [{"ref": "bad"}],
+            [{"ref": "refs/heads/other/task-7", "object": {"type": "commit", "sha": BASE_SHA}}],
+            [{"ref": "refs/heads/cm-claim/task-7 ", "object": {"type": "commit", "sha": BASE_SHA}}],
+            [{"ref": "refs/heads/cm-claim/task-7\n", "object": {"type": "commit", "sha": BASE_SHA}}],
+            [{"ref": "refs/heads/cm-claim/task-7", "object": {"type": "commit", "sha": BASE_SHA}}, {"ref": "refs/heads/cm-claim/task-7", "object": {"type": "commit", "sha": NEXT_SHA}}],
+            [{"ref": "refs/heads/cm-claim/task-7", "object": {"type": "tag", "sha": BASE_SHA}}],
+            [{"ref": "refs/heads/cm-claim/task-7", "object": {"type": "tree", "sha": BASE_SHA}}],
+            [{"ref": "refs/heads/cm-claim/task-7", "object": {"sha": BASE_SHA}}],
+        ):
             with self.assertRaises(ClaimRefError) as ctx:
                 claim_refs.inspect_claim(repo="acme/demo", task_id="task-7", api_call=lambda _m, _p, _b, e=bad_entries: GitHubApiResponse(200, e))
             self.assertEqual(ctx.exception.code, "GITHUB_API_ERROR")
@@ -215,6 +225,23 @@ class ClaimRefsTests(unittest.TestCase):
             with mock.patch("subprocess.run", side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")), self.assertRaises(ClaimRefError) as dec_ctx:
                 claim_refs.default_github_api("GET", "/repos/acme/demo/git/matching-refs/heads/cm-claim/t1")
             self.assertEqual(dec_ctx.exception.code, "GITHUB_API_ERROR")
+
+    def test_branch_name_git_ref_format_and_non_commit_object_rejection(self) -> None:
+        for ok_branch in ("release+2026", "team@main", "release/v1.0+rc1"):
+            with self.subTest(ok_branch=ok_branch):
+                api = SimulatedGitHubRefsApi(default_branch=ok_branch)
+                plan = claim_refs.create_claim(repo="acme/demo", task_id="branch-ok", vendor="codex", apply=False, api_call=api)
+                self.assertEqual(plan["base_sha"], BASE_SHA)
+        for bad_branch in ("", "@", "foo@{1}", "a..b", "bad name", "bad\tname", "bad\x7f", "bad~1", "bad^2", "bad:ref", "bad?q", "bad*g", "bad[0]", "bad\\x", "/leading", "trailing/", "a//b", ".hidden", "a/.hidden", "trailing.", "a./b", "bad.lock", "a.lock/b"):
+            with self.subTest(bad_branch=bad_branch), self.assertRaises(ClaimRefError) as ctx:
+                claim_refs._validate_branch_name(bad_branch)
+            self.assertEqual(ctx.exception.code, "GITHUB_API_ERROR")
+        for bad_obj in ({"type": "tag", "sha": BASE_SHA}, {"type": "tree", "sha": BASE_SHA}, {"sha": BASE_SHA}):
+            with self.subTest(bad_obj=bad_obj):
+                self.assertIsNone(claim_refs._extract_ref_sha({"ref": "refs/heads/main", "object": bad_obj}))
+                with self.assertRaises(ClaimRefError) as ctx:
+                    claim_refs.create_claim(repo="acme/demo", task_id="non-commit", vendor="codex", apply=False, api_call=lambda _m, p, _b, o=bad_obj: GitHubApiResponse(200, {"default_branch": "main"}) if p == "/repos/acme/demo" else GitHubApiResponse(200, {"ref": "refs/heads/main", "object": o}))
+                self.assertEqual(ctx.exception.code, "INVALID_SHA")
 
 
 if __name__ == "__main__":

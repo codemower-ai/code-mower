@@ -37,7 +37,6 @@ _KNOWN_API_ERRORS = frozenset({"missing HTTP status header in gh api response", 
 _HTTP_STATUS_LINE_RE = re.compile(r"^HTTP/\d(?:\.\d)?\s+(\d{3})\b[^\n]*\n")
 _LINK_NEXT_RE = re.compile(r'(?im)^link\s*:[^\n]*\brel\s*=\s*"?next"?')
 _STDERR_HTTP_STATUS_RE = re.compile(r"\(HTTP\s+(\d{3})\)")
-_SAFE_BRANCH_SEG_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\Z")
 
 _BUILDER_PROVIDERS = frozenset({"antigravity", "claude", "codex", "cursor", "devin", "gemini", "grok-build", "hermes", "human", "muse"})
 _BUILDER_VENDOR_MAP: dict[str, tuple[str, str]] = {
@@ -105,7 +104,16 @@ def validate_sha(raw: object, *, label: str = "base_sha") -> str:
 
 
 def _validate_branch_name(raw: object) -> str:
-    if not isinstance(raw, str) or not (1 <= len(raw) <= 255) or not raw.isascii() or not _SAFE_BRANCH_SEG_RE.fullmatch(raw) or ".." in raw or any(seg in {".", ".."} or seg.endswith((".", ".lock")) for seg in raw.split("/")):
+    if (
+        not isinstance(raw, str)
+        or not (1 <= len(raw) <= 255)
+        or not raw.isascii()
+        or raw == "@"
+        or ".." in raw
+        or "@{" in raw
+        or any(ord(c) <= 0x20 or ord(c) == 0x7F or c in "~^:?*[\\" for c in raw)
+        or any(not seg or seg.startswith(".") or seg.endswith((".", ".lock")) for seg in raw.split("/"))
+    ):
         raise ClaimRefError("GITHUB_API_ERROR", "branch name is invalid or unsafe")
     return raw
 
@@ -130,7 +138,9 @@ def _is_ref_422(resp: GitHubApiResponse, phrase: str) -> bool:
 
 def _extract_ref_sha(entry: Mapping[str, Any]) -> str | None:
     obj = entry.get("object")
-    sha = obj.get("sha") if isinstance(obj, Mapping) else None
+    if not isinstance(obj, Mapping) or obj.get("type") != "commit":
+        return None
+    sha = obj.get("sha")
     return sha if isinstance(sha, str) and _SHA_RE.fullmatch(sha) else None
 
 
