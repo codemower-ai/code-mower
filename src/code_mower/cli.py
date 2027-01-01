@@ -70,6 +70,9 @@ def _load_lazy_attr(name: str) -> Any:
         case "code_mower_checks":
             from . import checks
             return checks
+        case "code_mower_claim_refs":
+            from . import claim_refs
+            return claim_refs
         case "claude_audit_pr":
             from . import claude_audit_pr
             return claude_audit_pr
@@ -588,6 +591,7 @@ COMMAND_DESCRIPTIONS: dict[str, str] = {
     "claude-audit": "Run a Claude structured audit lane.",
     "claude-bounce": "Diagnose and retry Claude CLI auth with a clean subprocess env.",
     "checks": "Detect and run a repository's native lint/test/build surface.",
+    "claim": "Create, inspect, or release vendor-independent cm-claim/<task-id> refs.",
     "cloud": "Export or upload sanitized benchmark metadata.",
     "companion": "Scaffold or drift-check companion bot instructions (Devin Bot, Grok Bot).",
     "config": "Validate or inspect a Code Mower config.",
@@ -818,6 +822,7 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "claude-audit": _make_lazy_handler("claude_audit_pr"),
     "claude-bounce": _make_lazy_handler("claude_cli_bounce"),
     "checks": _make_lazy_handler("code_mower_checks"),
+    "claim": _make_lazy_handler("code_mower_claim_refs"),
     "cloud": _make_optional_integration_handler("cloud"),
     "companion": _make_lazy_handler("code_mower_companion"),
     "config": _config_main,
