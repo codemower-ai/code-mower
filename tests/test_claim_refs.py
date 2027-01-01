@@ -151,19 +151,20 @@ class ClaimRefsTests(unittest.TestCase):
         api.refs["refs/heads/antigravity/task-7"] = NEXT_SHA
         self.assertEqual(claim_refs.inspect_claim(repo="acme/demo", task_id="task-7", api_call=api)["staleness_hint"], "branch_sha_differs")
 
-        for bad_entries in (
-            [{"ref": "bad"}],
-            [{"ref": "refs/heads/other/task-7", "object": {"type": "commit", "sha": BASE_SHA}}],
-            [{"ref": "refs/heads/cm-claim/task-7 ", "object": {"type": "commit", "sha": BASE_SHA}}],
-            [{"ref": "refs/heads/cm-claim/task-7\n", "object": {"type": "commit", "sha": BASE_SHA}}],
-            [{"ref": "refs/heads/cm-claim/task-7", "object": {"type": "commit", "sha": BASE_SHA}}, {"ref": "refs/heads/cm-claim/task-7", "object": {"type": "commit", "sha": NEXT_SHA}}],
-            [{"ref": "refs/heads/cm-claim/task-7", "object": {"type": "tag", "sha": BASE_SHA}}],
-            [{"ref": "refs/heads/cm-claim/task-7", "object": {"type": "tree", "sha": BASE_SHA}}],
-            [{"ref": "refs/heads/cm-claim/task-7", "object": {"sha": BASE_SHA}}],
+        for bad_entries, expected_msg in (
+            ([{"ref": "bad"}], "malformed, unexpected, or duplicate"),
+            ([{"ref": "refs/heads/other/task-7", "object": {"type": "commit", "sha": BASE_SHA}}], "malformed, unexpected, or duplicate"),
+            ([{"ref": "refs/heads/cm-claim/task-7 ", "object": {"type": "commit", "sha": BASE_SHA}}], "branch name is invalid or unsafe"),
+            ([{"ref": "refs/heads/cm-claim/task-7\n", "object": {"type": "commit", "sha": BASE_SHA}}], "branch name is invalid or unsafe"),
+            ([{"ref": "refs/heads/cm-claim/task-7", "object": {"type": "commit", "sha": BASE_SHA}}, {"ref": "refs/heads/cm-claim/task-7", "object": {"type": "commit", "sha": NEXT_SHA}}], "malformed, unexpected, or duplicate"),
+            ([{"ref": "refs/heads/cm-claim/task-7", "object": {"type": "tag", "sha": BASE_SHA}}], "missing or invalid SHA for ref"),
+            ([{"ref": "refs/heads/cm-claim/task-7", "object": {"type": "tree", "sha": BASE_SHA}}], "missing or invalid SHA for ref"),
+            ([{"ref": "refs/heads/cm-claim/task-7", "object": {"sha": BASE_SHA}}], "missing or invalid SHA for ref"),
         ):
-            with self.assertRaises(ClaimRefError) as ctx:
-                claim_refs.inspect_claim(repo="acme/demo", task_id="task-7", api_call=lambda _m, _p, _b, e=bad_entries: GitHubApiResponse(200, e))
+            with self.subTest(expected_msg=expected_msg, bad_entries=bad_entries), self.assertRaises(ClaimRefError) as ctx:
+                claim_refs.inspect_claim(repo="acme/demo", task_id="task-7", api_call=lambda _m, p, _b, e=bad_entries: GitHubApiResponse(200, e if p.endswith("/cm-claim/task-7") else []))
             self.assertEqual(ctx.exception.code, "GITHUB_API_ERROR")
+            self.assertIn(expected_msg, ctx.exception.message)
 
         seen = 0
         def racing_api(m: str, p: str, b: Mapping[str, Any] | None) -> GitHubApiResponse:
