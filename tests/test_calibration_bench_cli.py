@@ -195,15 +195,9 @@ class CalibrationBenchCliTests(unittest.TestCase):
 
 
 class CalibrationBenchCiAndRehearsalTests(unittest.TestCase):
-    def test_ci_hardens_playwright_install_and_verifies_offline_calibration_bench(self) -> None:
+    def test_ci_verifies_offline_calibration_bench_and_retires_board_qualification(self) -> None:
         ci = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
-        board_steps = {s["name"]: s for s in ci["jobs"]["board_qualification"]["steps"]}
-        install_run = board_steps["Install package and browser test tool"]["run"]
-        self.assertIn("playwright@1.63.0", install_run)
-        self.assertIn("for attempt in 1 2 3; do", install_run)
-        self.assertIn('node "$playwright_cli" install --with-deps chromium', install_run)
-        self.assertIn("apt-get update --fix-missing", install_run)
-        self.assertIn("exit 1", install_run)
+        self.assertNotIn("board_qualification", ci["jobs"])
 
         pkg_steps = {s["name"]: s for s in ci["jobs"]["package_matrix"]["steps"]}
         bench_step = pkg_steps["Offline calibration bench verification"]

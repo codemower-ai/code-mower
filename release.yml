@@ -20,8 +20,6 @@ documents:
 required_modules:
   - audit_labeler_lib.py
   - builder_lineage.py
-  - board.py
-  - board_service.py
   - lane_status.py
   - doctor.py
   - doctor_fleet.py

@@ -157,7 +157,6 @@ class ReleaseHygieneTests(_ReleaseHygieneBase):
                 "classify",
                 "package_matrix",
                 "unit_tests",
-                "board_qualification",
                 "release_rehearsal",
                 "graph_containment",
                 "graph_containment_macos",
@@ -170,13 +169,14 @@ class ReleaseHygieneTests(_ReleaseHygieneBase):
             ("CLASSIFY_RESULT", "classify"),
             ("PACKAGE_MATRIX_RESULT", "package_matrix"),
             ("UNIT_TESTS_RESULT", "unit_tests"),
-            ("BOARD_RESULT", "board_qualification"),
             ("REHEARSAL_RESULT", "release_rehearsal"),
             ("GRAPH_LINUX_RESULT", "graph_containment"),
             ("GRAPH_MACOS_RESULT", "graph_containment_macos"),
         ):
             self.assertEqual(package_env[env_key], "${{ needs." + dep + ".result }}")
             self.assertIn(f'test "${env_key}" = "success"', package_step["run"])
+        self.assertNotIn("BOARD_RESULT", package_env)
+        self.assertNotIn("RUN_BOARD", package_env)
         unit_tests = jobs["unit_tests"]
         self.assertNotIn("continue-on-error", unit_tests)
         self.assertIs(unit_tests["strategy"]["fail-fast"], False)
@@ -201,10 +201,7 @@ class ReleaseHygieneTests(_ReleaseHygieneBase):
         )
         self.assertNotIn("continue-on-error", package)
         self.assertTrue(all(not step.get("continue-on-error") for step in package["steps"]))
-        qualification = jobs["board_qualification"]
-        self.assertEqual(qualification["steps"][0]["with"]["ref"],
-                         "${{ github.event.pull_request.head.sha || github.sha }}")
-        self.assertNotIn("continue-on-error", qualification)
+        self.assertNotIn("board_qualification", jobs)
         self.assertIn("python scripts/run_unittest_parallel.py --exclude-prefix \"$EXCLUDE_TEST_PREFIXES\"", workflow)
         self.assertIn("python scripts/run_unittest_parallel.py\n", workflow)
         self.assertIn("      - name: Compile sources\n", workflow)
@@ -228,7 +225,6 @@ class ReleaseHygieneTests(_ReleaseHygieneBase):
             "package_matrix",
             "unit_tests",
             "release_rehearsal",
-            "board_qualification",
             "graph_containment",
             "graph_containment_macos",
         ):
@@ -242,10 +238,7 @@ class ReleaseHygieneTests(_ReleaseHygieneBase):
             jobs["release_rehearsal"]["if"],
             "always() && !cancelled() && needs.classify.outputs.docs_only != 'true' && needs.classify.outputs.run_release_rehearsal != 'false'",
         )
-        self.assertEqual(
-            jobs["board_qualification"]["if"],
-            "always() && !cancelled() && needs.classify.outputs.docs_only != 'true' && needs.classify.outputs.run_board != 'false'",
-        )
+        self.assertNotIn("board_qualification", jobs)
         for job_name in ("graph_containment", "graph_containment_macos"):
             self.assertEqual(
                 jobs[job_name]["if"],
@@ -289,18 +282,15 @@ class ReleaseHygieneTests(_ReleaseHygieneBase):
             "CLASSIFY_RESULT": "success",
             "PACKAGE_MATRIX_RESULT": "success",
             "UNIT_TESTS_RESULT": "success",
-            "BOARD_RESULT": "success",
             "REHEARSAL_RESULT": "success",
             "GRAPH_LINUX_RESULT": "success",
             "GRAPH_MACOS_RESULT": "success",
             "DOCS_ONLY": "false",
-            "RUN_BOARD": "true",
             "RUN_RELEASE_REHEARSAL": "true",
             "RUN_GRAPH_CONTAINMENT": "true",
         }
         docs_skipped = {
             "DOCS_ONLY": "true",
-            "BOARD_RESULT": "skipped",
             "REHEARSAL_RESULT": "skipped",
             "GRAPH_LINUX_RESULT": "skipped",
             "GRAPH_MACOS_RESULT": "skipped",
