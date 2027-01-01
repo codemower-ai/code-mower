@@ -12,7 +12,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import board_store
 from . import lane_status
 from . import reviewer_spend
 from .cloud_client.errors import CloudBundleError
@@ -26,6 +25,7 @@ from .cloud_client.productivity import (
 
 PRODUCTIVITY_REPORT_SCHEMA = "code_mower.productivityReport.v1"
 PRODUCTIVITY_BOARD_SCHEMA = "code_mower.boardProductivity.v1"
+DEFAULT_BOARD_STORE_RELATIVE_PATH = Path(".code-mower") / "board" / "events.jsonl"
 ACTIVE_AGENT_STATES = {"active", "in_progress", "queued", "running", "working"}
 PRODUCTIVITY_DIMENSION_KEYS = (
     "window_start",
@@ -824,6 +824,54 @@ def _prefer(*values: object) -> object:
     return None
 
 
+def _default_board_store_path(repo_path: str | Path = ".") -> Path:
+    return Path(repo_path) / DEFAULT_BOARD_STORE_RELATIVE_PATH
+
+
+def _read_board_event_report(*, path: str | Path, limit: int = 20) -> dict[str, Any]:
+    store_path = Path(path)
+    try:
+        lines = store_path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return {
+            "available": False,
+            "events": [],
+            "event_count": 0,
+            "malformed": 0,
+            "message": "no local board event store yet",
+        }
+    except (OSError, UnicodeDecodeError):
+        return {
+            "available": False,
+            "events": [],
+            "event_count": 0,
+            "malformed": 0,
+            "message": "could not read local board event store",
+        }
+    events: list[dict[str, Any]] = []
+    malformed = 0
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            value = json.loads(line)
+        except json.JSONDecodeError:
+            malformed += 1
+            continue
+        if not isinstance(value, dict):
+            malformed += 1
+            continue
+        events.append(value)
+    selected = events[-limit:] if limit > 0 else []
+    return {
+        "available": True,
+        "events": selected,
+        "event_count": len(events),
+        "malformed": malformed,
+        "message": "",
+    }
+
+
 def _latest_snapshot(
     current_status: Mapping[str, Any] | None,
     events: Sequence[Mapping[str, Any]],
@@ -861,11 +909,11 @@ def build_report(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     repo_root = Path(repo_path)
-    event_store_path = Path(store_path) if store_path else board_store.default_store_path(repo_root)
+    event_store_path = Path(store_path) if store_path else _default_board_store_path(repo_root)
     reviewer_spend_path = (
         Path(spend_path) if spend_path else repo_root / reviewer_spend.DEFAULT_SPEND_PATH
     )
-    store_report = board_store.event_report(path=event_store_path, limit=event_limit)
+    store_report = _read_board_event_report(path=event_store_path, limit=event_limit)
     board_events = [event for event in store_report.get("events") or [] if isinstance(event, Mapping)]
     board_metrics = _board_observations(board_events)
     latest_status, current_source, current_observed_at = _latest_snapshot(

@@ -15,7 +15,6 @@ from typing import Any, Mapping
 from urllib.parse import urlparse
 
 from code_mower import __version__
-from code_mower.work_orders import parse_github_issue_ref, parse_github_pr_ref
 
 
 BENCHMARK_EVENT_SCHEMA = "code_mower.benchmarkEvent.v1"
@@ -306,6 +305,62 @@ def _github_url(repo_slug: str, *, path: str, number: str) -> str:
     else:
         return ""
     return f"https://{host}/{repo_path}/{path}/{number}"
+
+
+def parse_github_issue_ref(issue_ref: str, *, repo: str = "") -> tuple[str, str]:
+    """Return (repo, issue_number) for owner/repo#123, URL, or number + --repo."""
+
+    raw = issue_ref.strip()
+    repo = repo.strip()
+    if not raw:
+        raise ValueError("issue reference is required")
+    url_match = re.match(r"^https://([^/\s]+)/([^/\s]+/[^/\s]+)/issues/([0-9]+)(?:[/?#].*)?$", raw)
+    if url_match:
+        host = url_match.group(1)
+        repo_slug = url_match.group(2)
+        issue_number = url_match.group(3)
+        if host != "github.com":
+            repo_slug = f"{host}/{repo_slug}"
+        return repo_slug, issue_number
+    slug_match = re.match(r"^([^/\s]+/[^#\s]+)#([0-9]+)$", raw)
+    if slug_match:
+        return slug_match.group(1), slug_match.group(2)
+    if raw.isdigit() and repo:
+        return repo, raw
+    if raw.startswith("#") and raw[1:].isdigit() and repo:
+        return repo, raw[1:]
+    raise ValueError(
+        "issue reference must be owner/repo#123, a GitHub issue URL, "
+        "or an issue number with --repo"
+    )
+
+
+def parse_github_pr_ref(pr_ref: str, *, repo: str = "") -> tuple[str, str]:
+    """Return (repo, pr_number) for owner/repo#123, PR URL, or number + --repo."""
+
+    raw = pr_ref.strip()
+    repo = repo.strip()
+    if not raw:
+        raise ValueError("pull request reference is required")
+    url_match = re.match(r"^https://([^/\s]+)/([^/\s]+/[^/\s]+)/pull/([0-9]+)(?:[/?#].*)?$", raw)
+    if url_match:
+        host = url_match.group(1)
+        repo_slug = url_match.group(2)
+        pr_number = url_match.group(3)
+        if host != "github.com":
+            repo_slug = f"{host}/{repo_slug}"
+        return repo_slug, pr_number
+    slug_match = re.match(r"^([^/\s]+/[^#\s]+)#([0-9]+)$", raw)
+    if slug_match:
+        return slug_match.group(1), slug_match.group(2)
+    if raw.isdigit() and repo:
+        return repo, raw
+    if raw.startswith("#") and raw[1:].isdigit() and repo:
+        return repo, raw[1:]
+    raise ValueError(
+        "pull request reference must be owner/repo#123, a GitHub PR URL, "
+        "or a PR number with --repo"
+    )
 
 
 def _pr_url_from_ref(pr_ref: str, *, repo: str) -> tuple[str, str, str]:

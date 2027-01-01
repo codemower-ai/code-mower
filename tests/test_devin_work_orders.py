@@ -19,10 +19,9 @@ from code_mower.context_packets import fetch, load_authorized
 from code_mower.context_store import ContextStore
 from code_mower.devin_sessions import DevinClient
 from code_mower.devin_work_orders import (
-    COMPLETION_SCHEMA, Candidates, DevinWorkOrders, PullRequest, WorkOrder, _hash, packet_context,
+    COMPLETION_SCHEMA, WORK_ORDER_SCHEMA, Candidates, DevinWorkOrders, PullRequest, WorkOrder, _hash, packet_context,
 )
 from code_mower.remote_session import FakeProvider, RemoteError, RemoteSessions, _key
-from code_mower.work_orders import WORK_ORDER_SCHEMA
 import test_context_delivery as fixtures
 
 CANARY = "PRIVATE_PROSE_SOURCE_DIFF_CREDENTIAL_RESULT"
