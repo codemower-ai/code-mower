@@ -17,9 +17,9 @@ AGENT_COORD_SCHEMA_VERSION, OBSERVE_CAPABILITY_CLASS = "1.1", "observe"
 MAX_INBOX_THREADS_PER_REPO, MAX_INBOX_THREADS_PER_REPO_LIMIT, MAX_COMMENT_PAGES = 50, 100, 5
 MAX_INBOX_PAGES_PER_PHASE, MAX_INBOX_PAGES_PER_CALL, _GITHUB_ISSUES_PER_PAGE = 20, 5, 100
 MAX_REPO_DIAGNOSTICS, MAX_DIAGNOSTIC_THREAD_NUMBERS, MAX_DIAGNOSTIC_INVALID_REASONS, MAX_MARKDOWN_DIAGNOSTIC_REPOS = 25, 10, 10, 10
-MAX_CURSOR_ENTRIES = 10
-_CURSOR_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,1024}\Z")
-_CURSOR_KEYS = frozenset({"v", "entries"})
+MAX_CURSOR_ENTRIES, MAX_CURSOR_CHARS = 100, 8192
+_CURSOR_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,8192}\Z")
+_CURSOR_KEYS, _CURSOR_PHASES = frozenset({"v", "entries"}), frozenset({"open", "all"})
 VALID_INBOX_STATES = frozenset({"open", "all", *ar.KIND_TO_STATE.values(), "ambiguous_claim", "stale_head_sha", "invalid"})
 _STATE_PRIORITY: Mapping[str, int] = {
     "needs_owner": 0, "ambiguous_claim": 1, "stale_head_sha": 2, "invalid": 3, "requested": 4,
@@ -69,7 +69,7 @@ def _encode_inbox_cursor(entries: Sequence[tuple[int, str, str, int, int]]) -> s
         return None
     raw = json.dumps({"v": 1, "entries": [[i, r, p, pg, off] for i, r, p, pg, off in entries]}, separators=(",", ":"), sort_keys=True).encode("utf-8")
     tok = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
-    return tok if len(tok) <= 1024 else None
+    return tok if len(tok) <= MAX_CURSOR_CHARS else None
 def _decode_inbox_cursor(cursor: Any) -> list[tuple[int, str, str, int, int]] | None:
     if cursor is None:
         return None
@@ -93,7 +93,7 @@ def _decode_inbox_cursor(cursor: Any) -> list[tuple[int, str, str, int, int]] | 
         repo_idx, repo, phase, page, offset = ent
         if type(repo_idx) is not int or not (0 <= repo_idx < 10_000) or repo_idx in seen_idx:
             raise ValueError("cursor entry has invalid repo_index")
-        if not isinstance(phase, str) or phase not in {"open", "closed"} or type(page) is not int or not (1 <= page <= MAX_INBOX_PAGES_PER_PHASE):
+        if not isinstance(phase, str) or phase not in _CURSOR_PHASES or type(page) is not int or not (1 <= page <= MAX_INBOX_PAGES_PER_PHASE):
             raise ValueError("cursor entry has invalid phase or page")
         if type(offset) is not int or not (0 <= offset < _GITHUB_ISSUES_PER_PAGE):
             raise ValueError("cursor entry has invalid offset")
@@ -160,29 +160,35 @@ def _hydrate_repo_issue_thread(repo: str, item: Mapping[str, Any]) -> dict[str, 
 
 
 def _default_repo_threads_fetcher(repo: str, *, max_threads: int = MAX_INBOX_THREADS_PER_REPO, start_phase: str = "open", start_page: int = 1, start_offset: int = 0) -> dict[str, Any]:
-    phases = ("open", "closed") if start_phase == "open" else ("closed",)
+    phases = ("open", "all") if start_phase == "open" else ("all",)
     threads: list[dict[str, Any]] = []
-    seen_numbers: set[int] = set()
+    open_seen_sig: dict[int, tuple[Any, Any, Any]] = {}
     open_scanned = closed_scanned = pages_fetched = 0
     remaining, list_truncated, has_more_pages, partial_offline, next_position = max_threads, False, False, False, None
     for phase_idx, phase in enumerate(phases):
         page = start_page if phase_idx == 0 else 1
         offset = start_offset if phase_idx == 0 else 0
+        sort_by = "updated" if phase == "open" else "created"
+        phase_seen: set[int] = set()
         while True:
-            if remaining <= 0 or pages_fetched >= MAX_INBOX_PAGES_PER_CALL or page > MAX_INBOX_PAGES_PER_PHASE:
+            if page > MAX_INBOX_PAGES_PER_PHASE:
                 list_truncated, has_more_pages = True, True
-                next_position = (phase, page, offset) if page <= MAX_INBOX_PAGES_PER_PHASE else None
+                next_position = ("all", 1, 0) if phase == "open" else None
+                break
+            if remaining <= 0 or pages_fetched >= MAX_INBOX_PAGES_PER_CALL:
+                list_truncated, has_more_pages = True, True
+                next_position = (phase, page, offset)
                 break
             pages_fetched += 1
             try:
-                raw = _gh_get_json(f"repos/{repo}/issues?state={phase}&sort=updated&direction=desc&per_page={_GITHUB_ISSUES_PER_PAGE}&page={page}")
+                raw = _gh_get_json(f"repos/{repo}/issues?state={phase}&sort={sort_by}&direction=desc&per_page={_GITHUB_ISSUES_PER_PAGE}&page={page}")
                 if not isinstance(raw, list):
                     raise RuntimeError("unexpected issues list payload from GitHub API")
             except Exception:  # noqa: BLE001
                 if pages_fetched == 1:
                     raise
                 list_truncated, has_more_pages, partial_offline = True, True, True
-                next_position = (phase, page, offset) if page <= MAX_INBOX_PAGES_PER_PHASE else None
+                next_position = (phase, page, offset)
                 break
             raw_len = len(raw)
             if offset > raw_len:
@@ -198,14 +204,21 @@ def _default_repo_threads_fetcher(repo: str, *, max_threads: int = MAX_INBOX_THR
                     list_truncated = True
                     continue
                 num = item["number"]
-                if num in seen_numbers:
+                if num in phase_seen:
                     list_truncated = True
                     continue
-                seen_numbers.add(num)
+                phase_seen.add(num)
+                item_sig = (item.get("updated_at"), item.get("comments"), item.get("state"))
+                if phase == "all" and num in open_seen_sig:
+                    if open_seen_sig[num] != item_sig:
+                        list_truncated = True
+                    continue
+                if phase == "open":
+                    open_seen_sig[num] = item_sig
                 remaining -= 1
                 hydrated = _hydrate_repo_issue_thread(repo, item)
                 if "error" not in hydrated:
-                    if phase == "open":
+                    if phase == "open" or str(item.get("state") or "").lower() == "open":
                         open_scanned += 1
                     else:
                         closed_scanned += 1
@@ -216,9 +229,13 @@ def _default_repo_threads_fetcher(repo: str, *, max_threads: int = MAX_INBOX_THR
                 break
             if raw_len >= _GITHUB_ISSUES_PER_PAGE:
                 page, offset = page + 1, 0
-                if remaining <= 0 or pages_fetched >= MAX_INBOX_PAGES_PER_CALL or page > MAX_INBOX_PAGES_PER_PHASE:
+                if page > MAX_INBOX_PAGES_PER_PHASE:
                     list_truncated, has_more_pages = True, True
-                    next_position = (phase, page, 0) if page <= MAX_INBOX_PAGES_PER_PHASE else None
+                    next_position = ("all", 1, 0) if phase == "open" else None
+                    break
+                if remaining <= 0 or pages_fetched >= MAX_INBOX_PAGES_PER_CALL:
+                    list_truncated, has_more_pages = True, True
+                    next_position = (phase, page, 0)
                     break
                 continue
             break
@@ -373,6 +390,7 @@ def mower_agent_inbox(*, agent_id: str | None = None, repo: str | None = None, s
         scan_plan = [(idx, r, "open", 1, 0) for idx, r in enumerate(target_repos)]
         is_cursor_continuation = False
 
+    agent_cfg_degraded = _has_agent_cfg_degradation(registry.warnings)
     items, failed_repos, offline, truncated, policy_unresolved, has_more_any = [], [], False, False, False, False
     threads_scanned = failed_threads = rejected_untrusted = invalid_markers = deduplicated = 0
     next_cursor_entries: list[tuple[int, str, str, int, int]] = []
@@ -407,7 +425,7 @@ def mower_agent_inbox(*, agent_id: str | None = None, repo: str | None = None, s
                     repo_has_more, repo_truncated = True, True
                     if repo_threads_fetcher is None and isinstance(nxt_pos, tuple) and len(nxt_pos) == 3:
                         np_phase, np_page, np_offset = nxt_pos
-                        if isinstance(np_phase, str) and np_phase in {"open", "closed"} and type(np_page) is int and 1 <= np_page <= MAX_INBOX_PAGES_PER_PHASE and type(np_offset) is int and 0 <= np_offset < _GITHUB_ISSUES_PER_PAGE:
+                        if isinstance(np_phase, str) and np_phase in _CURSOR_PHASES and type(np_page) is int and 1 <= np_page <= MAX_INBOX_PAGES_PER_PHASE and type(np_offset) is int and 0 <= np_offset < _GITHUB_ISSUES_PER_PAGE:
                             next_cursor_entries.append((repo_idx, target_repo, np_phase, np_page, np_offset))
                 if repo_has_more:
                     repo_truncated = True
@@ -417,7 +435,7 @@ def mower_agent_inbox(*, agent_id: str | None = None, repo: str | None = None, s
         except Exception:  # noqa: BLE001
             failed_repos.append(target_repo)
             offline = True
-            raw_repo_diagnostics.append({"repo": target_repo, "complete": False, "reasons": ["offline", *(["policy_unresolved"] if repo_pol_bad else ())], "threads_scanned": 0, "failed_thread_numbers": [], "invalid_marker_threads": [], "rejected_untrusted_threads": [], "truncated": True})
+            raw_repo_diagnostics.append({"repo": target_repo, "complete": False, "reasons": ["offline", *(["fleet_config_degraded"] if agent_cfg_degraded else ()), *(["policy_unresolved"] if repo_pol_bad else ())], "threads_scanned": 0, "failed_thread_numbers": [], "invalid_marker_threads": [], "rejected_untrusted_threads": [], "truncated": True})
             continue
         if repo_partial_offline:
             failed_repos.append(target_repo)
@@ -461,13 +479,14 @@ def mower_agent_inbox(*, agent_id: str | None = None, repo: str | None = None, s
         repo_reasons = [
             *(["offline"] if repo_partial_offline else ()),
             *(["thread_fetch_failed"] if repo_failed_threads else ()),
+            *(["fleet_config_degraded"] if agent_cfg_degraded else ()),
             *(["policy_unresolved"] if repo_pol_bad else ()),
             *(["truncated"] if repo_truncated else ()),
             *(["cursor_continuation"] if repo_cursor_slice else ()),
             *(["invalid_markers"] if repo_invalid_nums else ()),
             *(["rejected_untrusted"] if repo_untrusted_nums else ()),
         ]
-        repo_complete = not (repo_partial_offline or repo_failed_threads or repo_pol_bad or repo_truncated or repo_cursor_slice)
+        repo_complete = not (repo_partial_offline or repo_failed_threads or agent_cfg_degraded or repo_pol_bad or repo_truncated or repo_cursor_slice)
         diag_entry: dict[str, Any] = {
             "repo": target_repo,
             "complete": repo_complete,
@@ -487,7 +506,7 @@ def mower_agent_inbox(*, agent_id: str | None = None, repo: str | None = None, s
     total_diag_with_reasons = sum(1 for d in raw_repo_diagnostics if d["reasons"])
     repo_diagnostics = _bound_repo_diagnostics(raw_repo_diagnostics)
     next_cursor = _encode_inbox_cursor(next_cursor_entries)
-    degraded_cfg = _has_agent_cfg_degradation(registry.warnings) or (explicit_repo is None and not used_env_repos and any(w in _REPO_CFG_DEGRADED for w in registry.warnings))
+    degraded_cfg = agent_cfg_degraded or (explicit_repo is None and not used_env_repos and any(w in _REPO_CFG_DEGRADED for w in registry.warnings))
     reason = cfg_err or ("offline" if failed_repos else ("thread_fetch_failed" if failed_threads else ("no_repos_configured" if not target_repos else ("fleet_config_degraded" if degraded_cfg else ("policy_unresolved" if policy_unresolved else ("truncated" if truncated else ("cursor_continuation" if is_cursor_continuation else None)))))))
     complete = reason is None
     repos_scanned = max(0, len(scan_plan) - len(failed_repos))

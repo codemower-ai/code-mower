@@ -111,7 +111,7 @@ class McpObserveAgentRequestsTests(unittest.TestCase):
             seen_eps.append(endpoint)
             if endpoint == "repos/owner/app/issues?state=open&sort=updated&direction=desc&per_page=100&page=1":
                 return []
-            if endpoint == "repos/owner/app/issues?state=closed&sort=updated&direction=desc&per_page=100&page=1":
+            if endpoint == "repos/owner/app/issues?state=all&sort=created&direction=desc&per_page=100&page=1":
                 return [{"number": 7, "title": "Body PR", "state": "closed", "comments": 0, "pull_request": {}, "user": {"login": "owner"}, "body": _marker(_payload(verb="verify", target={"type": "pr", "number": 7, "head_sha": SHA_A})), "created_at": "2026-12-31T12:00:00Z"}]
             if endpoint == "repos/owner/app/pulls/7":
                 return {"head": {"sha": SHA_A}}
@@ -119,7 +119,7 @@ class McpObserveAgentRequestsTests(unittest.TestCase):
 
         with patch.object(mar, "_gh_get_json", side_effect=_gh_mock):
             live = mar.mower_agent_inbox(repo="owner/app")
-        self.assertEqual(seen_eps[:2], ["repos/owner/app/issues?state=open&sort=updated&direction=desc&per_page=100&page=1", "repos/owner/app/issues?state=closed&sort=updated&direction=desc&per_page=100&page=1"])
+        self.assertEqual(seen_eps[:2], ["repos/owner/app/issues?state=open&sort=updated&direction=desc&per_page=100&page=1", "repos/owner/app/issues?state=all&sort=created&direction=desc&per_page=100&page=1"])
         self.assertEqual((live["coverage"]["complete"], live["count"], live["items"][0]["head_sha_status"]["valid"]), (True, 1, True))
         self.assertEqual(live["pagination"], {"has_more": False, "next_cursor": None, "open_threads_first": True, "max_threads_per_repo": 50})
         self.assertEqual((live["repo_diagnostics"][0]["open_threads_scanned"], live["repo_diagnostics"][0]["closed_threads_scanned"]), (0, 1))
@@ -137,7 +137,8 @@ class McpObserveAgentRequestsTests(unittest.TestCase):
         self.assertEqual((bad_c["coverage"]["reason"], pol_e["coverage"]["reason"], pol_u["coverage"]["reason"], pin_s["exact_head_valid"], fix_no["exact_head_valid"]), ("truncated", "policy_unresolved", "policy_unresolved", False, True))
         with tempfile.TemporaryDirectory() as tmp2:
             (bad_agents := Path(tmp2) / "fleet.json").write_text(json.dumps({"repos": ["owner/app"], "agents": {"bad": {"vendor_family": "nope", "harness": "x"}}}), encoding="utf-8")
-            self.assertEqual(mar.mower_agent_inbox(fleet_config=bad_agents, repo_threads_fetcher=lambda _r: [])["coverage"]["reason"], "fleet_config_degraded")
+            deg = mar.mower_agent_inbox(fleet_config=bad_agents, repo_threads_fetcher=lambda _r: [])
+            self.assertEqual((deg["coverage"]["reason"], deg["repo_diagnostics"][0]["complete"], deg["repo_diagnostics"][0]["reasons"]), ("fleet_config_degraded", False, ["fleet_config_degraded"]))
         with patch.dict("os.environ", {"CODE_MOWER_FLEET_REPOS": "env/a,env/b"}):
             gen_res = mar.mower_agent_inbox(trusted_authors=(x for x in ("owner",)), repo_threads_fetcher=lambda r: [{"number": 1, "target_type": "issue", "comments": [_comment(_marker(_payload(repo=r, target={"type": "issue", "number": 1, "head_sha": None})), author="owner")]}])
             self.assertEqual(gen_res["count"], 2)
@@ -178,22 +179,22 @@ class McpObserveAgentRequestsTests(unittest.TestCase):
             self.assertEqual(bad_args[3]["result"]["structuredContent"]["pagination"]["max_threads_per_repo"], 10)
 
     def test_p2_01_open_thread_prioritization_pagination_and_cursor_validation(self) -> None:
-        ep_for = lambda repo, st, pg=1: f"repos/{repo}/issues?state={st}&sort=updated&direction=desc&per_page=100&page={pg}"  # noqa: E731
+        ep_for = lambda repo, ph, pg=1: f"repos/{repo}/issues?state={ph}&sort={'updated' if ph == 'open' else 'created'}&direction=desc&per_page=100&page={pg}"  # noqa: E731
         b64 = lambda raw: base64.urlsafe_b64encode(raw if isinstance(raw, bytes) else json.dumps(raw).encode()).decode().rstrip("=")  # noqa: E731
 
         def _iss(num: int, st: str = "open", req_id: str | None = None, *, repo: str = "owner/app", pr: bool = False) -> dict:
             body = _marker(_payload(repo=repo, request_id=req_id, verb="evaluate", target={"type": "pr" if pr else "issue", "number": num, "head_sha": None})) if req_id else ""
             return {"number": num, "title": f"T{num}", "state": st, "comments": 0, "user": {"login": "owner"}, "body": body, **({"pull_request": {}} if pr else {})}
 
-        # 1. Open PR #988 is scanned before 60 recently updated closed threads; closed truncation stays fail-closed.
+        # 1. Open PR #988 is scanned before 60 recently updated closed threads; Phase 2 (state=all, sort=created) catches tail without re-hydrating open #988.
         open_pr = _iss(988, "open", "req_open_988", pr=True)
         closed_threads = [_iss(900 - i, "closed", "req_closed_tail" if i == 59 else None) for i in range(60)]
         calls: list[str] = []
-        crowded_map = {ep_for("owner/app", "open"): [open_pr], ep_for("owner/app", "closed"): closed_threads, "repos/owner/app/pulls/988": {"head": {"sha": SHA_A}}}
+        crowded_map = {ep_for("owner/app", "open"): [open_pr], ep_for("owner/app", "all"): [open_pr, *closed_threads], "repos/owner/app/pulls/988": {"head": {"sha": SHA_A}}}
         with patch.object(mar, "_gh_get_json", side_effect=lambda ep: (calls.append(ep), crowded_map[ep])[1]):
             p1 = mar.mower_agent_inbox(repo="owner/app", max_threads_per_repo=50)
             self.assertEqual([it["request_id"] for it in p1["items"]], ["req_open_988"])
-            self.assertEqual(calls[:3], [ep_for("owner/app", "open"), "repos/owner/app/pulls/988", ep_for("owner/app", "closed")])
+            self.assertEqual(calls[:3], [ep_for("owner/app", "open"), "repos/owner/app/pulls/988", ep_for("owner/app", "all")])
             self.assertEqual((p1["coverage"]["complete"], p1["coverage"]["truncated"], p1["coverage"]["reason"]), (False, True, "truncated"))
             self.assertTrue(p1["pagination"]["has_more"] and isinstance(p1["pagination"]["next_cursor"], str))
             self.assertEqual((p1["repo_diagnostics"][0]["open_threads_scanned"], p1["repo_diagnostics"][0]["closed_threads_scanned"]), (1, 49))
@@ -201,24 +202,30 @@ class McpObserveAgentRequestsTests(unittest.TestCase):
             self.assertEqual(([it["request_id"] for it in p2["items"]], p2["pagination"]["has_more"], p2["pagination"]["next_cursor"]), (["req_closed_tail"], False, None))
             self.assertEqual((p2["coverage"]["truncated"], p2["coverage"]["complete"], p2["coverage"]["reason"], p2["repo_diagnostics"][0]["closed_threads_scanned"]), (False, False, "cursor_continuation", 11))
 
-        # 2. Exact budget exhaustion after open threads still fails closed until closed phase is checked.
-        budget_map = {ep_for("owner/app", "open"): [_iss(1), _iss(2)], ep_for("owner/app", "closed"): [_iss(3, "closed", "req_closed_3")]}
+        # 2. Exact budget exhaustion after open threads still fails closed until Phase 2 (all) is checked.
+        budget_map = {ep_for("owner/app", "open"): [_iss(1), _iss(2)], ep_for("owner/app", "all"): [_iss(3, "closed", "req_closed_3"), _iss(2), _iss(1)]}
         with patch.object(mar, "_gh_get_json", side_effect=lambda ep: budget_map[ep]):
             b1 = mar.mower_agent_inbox(repo="owner/app", max_threads_per_repo=2)
             self.assertEqual((b1["coverage"]["complete"], b1["coverage"]["truncated"], b1["coverage"]["reason"], b1["pagination"]["has_more"]), (False, True, "truncated", True))
-            b2 = mar.mower_agent_inbox(repo="owner/app", cursor=b1["pagination"]["next_cursor"], max_threads_per_repo=2)
+            b2 = mar.mower_agent_inbox(repo="owner/app", cursor=b1["pagination"]["next_cursor"], max_threads_per_repo=3)
             self.assertEqual(([it["request_id"] for it in b2["items"]], b2["pagination"]["has_more"], b2["coverage"]["truncated"]), (["req_closed_3"], False, False))
 
-        # 3. Multi-page open phase (100 items on page 1 -> page 2) advances page cleanly.
-        two_pg = {ep_for("owner/app", "open", 1): [_iss(200 + i) for i in range(100)], ep_for("owner/app", "open", 2): [_iss(301, "open", "req_p2")], ep_for("owner/app", "closed", 1): []}
+        # 3. Multi-page open phase (100 items on page 1 -> page 2) advances page cleanly; hitting MAX_INBOX_PAGES_PER_PHASE transitions to Phase 2 ("all", 1, 0).
+        two_pg = {ep_for("owner/app", "open", 1): [_iss(200 + i) for i in range(100)], ep_for("owner/app", "open", 2): [_iss(301, "open", "req_p2")], ep_for("owner/app", "all", 1): []}
         with patch.object(mar, "_gh_get_json", side_effect=lambda ep: two_pg[ep]):
             mp1 = mar.mower_agent_inbox(repo="owner/app", max_threads_per_repo=100)
             self.assertTrue(mp1["pagination"]["has_more"] and mp1["coverage"]["truncated"])
             mp2 = mar.mower_agent_inbox(repo="owner/app", cursor=mp1["pagination"]["next_cursor"], max_threads_per_repo=100)
             self.assertEqual(([it["request_id"] for it in mp2["items"]], mp2["pagination"]["has_more"], mp2["coverage"]["truncated"]), (["req_p2"], False, False))
+        cap_pg = {ep_for("owner/app", "open", mar.MAX_INBOX_PAGES_PER_PHASE): [_iss(400 + i) for i in range(100)], ep_for("owner/app", "all", 1): [_iss(999, "closed", "req_after_cap")]}
+        with patch.object(mar, "_gh_get_json", side_effect=lambda ep: cap_pg[ep]):
+            cap1 = mar.mower_agent_inbox(repo="owner/app", cursor=mar._encode_inbox_cursor([(0, "owner/app", "open", mar.MAX_INBOX_PAGES_PER_PHASE, 0)]), max_threads_per_repo=100)
+            self.assertEqual(mar._decode_inbox_cursor(cap1["pagination"]["next_cursor"]), [(0, "owner/app", "all", 1, 0)])
+            cap2 = mar.mower_agent_inbox(repo="owner/app", cursor=cap1["pagination"]["next_cursor"], max_threads_per_repo=100)
+            self.assertEqual(([it["request_id"] for it in cap2["items"]], cap2["pagination"]["has_more"]), (["req_after_cap"], False))
 
         # 4. Strict fail-closed cursor & max_threads_per_repo validation (including unhashable phase).
-        bad_cursors = ("", "not-valid-base64!", "https://api.github.com/repos/owner/app/issues?page=2", "a" * 1100, b64({"v": 2, "entries": [[0, "owner/app", "open", 1, 0]]}), b64({"v": 1, "entries": [[0, "owner/app", "all", 1, 0]]}), b64({"v": 1, "entries": [[0, "owner/app", [], 1, 0]]}), b64({"v": 1, "entries": []}), b64(b'{"v":1,"v":1,"entries":[[0,"owner/app","open",1,0]]}'), mar._encode_inbox_cursor([(0, "owner/other", "closed", 1, 0)]))
+        bad_cursors = ("", "not-valid-base64!", "https://api.github.com/repos/owner/app/issues?page=2", "a" * (mar.MAX_CURSOR_CHARS + 1), b64({"v": 2, "entries": [[0, "owner/app", "open", 1, 0]]}), b64({"v": 1, "entries": [[0, "owner/app", "closed", 1, 0]]}), b64({"v": 1, "entries": [[0, "owner/app", [], 1, 0]]}), b64({"v": 1, "entries": []}), b64(b'{"v":1,"v":1,"entries":[[0,"owner/app","open",1,0]]}'), mar._encode_inbox_cursor([(0, "owner/other", "all", 1, 0)]))
         for bad_cur in bad_cursors:
             with self.assertRaises(ValueError):
                 mar.mower_agent_inbox(repo="owner/app", cursor=bad_cur)
@@ -226,10 +233,18 @@ class McpObserveAgentRequestsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mar.mower_agent_inbox(repo="owner/app", max_threads_per_repo=bad_max, repo_threads_fetcher=lambda _r: [])  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
-            mar.mower_agent_inbox(repo="owner/app", cursor=mar._encode_inbox_cursor([(0, "owner/app", "closed", 1, 0)]), repo_threads_fetcher=lambda _r: [])
+            mar.mower_agent_inbox(repo="owner/app", cursor=mar._encode_inbox_cursor([(0, "owner/app", "all", 1, 0)]), repo_threads_fetcher=lambda _r: [])
 
-        # 5. Preflight regressions: duplicate shift fails closed, malformed continuation fails closed, legacy limit enforced, fleet scans all repos on Call 1 and resumes only truncated repos on Call 2 without repeating completed repos, partial closed failure preserves open items.
-        dup_eps = {ep_for("owner/app", "open"): [_iss(7)], ep_for("owner/app", "closed"): [_iss(7, "closed")]}
+        # 5. Regressions: reopened thread caught in Phase 2, intra-phase dup fails closed, malformed continuation fails closed, legacy limit, 12-repo fleet cursor, fleet non-duplication, partial failure.
+        reopen_map = {ep_for("owner/app", "open"): [_iss(1, "open", "req_open_1")], ep_for("owner/app", "all"): [_iss(2, "open", "req_reopened_2"), _iss(1, "open", "req_open_1")]}
+        with patch.object(mar, "_gh_get_json", side_effect=lambda ep: reopen_map[ep]):
+            ro = mar.mower_agent_inbox(repo="owner/app")
+            self.assertEqual((sorted(it["request_id"] for it in ro["items"]), ro["coverage"]["complete"], ro["repo_diagnostics"][0]["open_threads_scanned"]), (["req_open_1", "req_reopened_2"], True, 2))
+        mut_map = {ep_for("owner/app", "open"): [{**_iss(1, "open", "req_open_1"), "updated_at": "2026-01-01T00:00:00Z"}], ep_for("owner/app", "all"): [{**_iss(1, "open", "req_open_1"), "updated_at": "2026-01-01T00:05:00Z"}]}
+        with patch.object(mar, "_gh_get_json", side_effect=lambda ep: mut_map[ep]):
+            mut_r = mar.mower_agent_inbox(repo="owner/app")
+            self.assertEqual((mut_r["coverage"]["complete"], mut_r["coverage"]["truncated"]), (False, True))
+        dup_eps = {ep_for("owner/app", "open"): [_iss(7), _iss(7)], ep_for("owner/app", "all"): []}
         with patch.object(mar, "_gh_get_json", side_effect=lambda ep: dup_eps[ep]):
             dup_r = mar.mower_agent_inbox(repo="owner/app")
             self.assertEqual((dup_r["coverage"]["complete"], dup_r["coverage"]["truncated"]), (False, True))
@@ -249,7 +264,12 @@ class McpObserveAgentRequestsTests(unittest.TestCase):
                 seen_repos.clear()
                 m2 = mar.mower_agent_inbox(fleet_config=fcfg, cursor=m1["pagination"]["next_cursor"], max_threads_per_repo=2)
                 self.assertEqual((set(seen_repos), [it["request_id"] for it in m2["items"]], m2["pagination"]["has_more"]), ({"r1"}, ["req_r1_c"], False))
-        with patch.object(mar, "_gh_get_json", side_effect=lambda ep: [open_pr] if "state=open" in ep else ({"head": {"sha": SHA_A}} if "/pulls/" in ep else (_ for _ in ()).throw(RuntimeError("closed 500")))):
+            (cfg12 := Path(tmp) / "fleet12.json").write_text(json.dumps({"repos": [f"owner/f{i:02d}" for i in range(12)]}), encoding="utf-8")
+            with patch.object(mar, "_gh_get_json", side_effect=lambda ep: [_iss(1), _iss(2)] if "state=open" in ep else []):
+                f12 = mar.mower_agent_inbox(fleet_config=cfg12, max_threads_per_repo=1)
+                self.assertIsNotNone(f12["pagination"]["next_cursor"])
+                self.assertEqual(len(mar._decode_inbox_cursor(f12["pagination"]["next_cursor"]) or ()), 12)
+        with patch.object(mar, "_gh_get_json", side_effect=lambda ep: [open_pr] if "state=open" in ep else ({"head": {"sha": SHA_A}} if "/pulls/" in ep else (_ for _ in ()).throw(RuntimeError("phase2 500")))):
             part = mar.mower_agent_inbox(repo="owner/app")
             self.assertEqual(([it["request_id"] for it in part["items"]], part["offline"], part["coverage"]["complete"]), (["req_open_988"], True, False))
 
