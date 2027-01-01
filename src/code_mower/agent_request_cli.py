@@ -9,6 +9,7 @@ from dataclasses import dataclass, fields
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
@@ -16,11 +17,9 @@ import sys
 from typing import Any
 from urllib.parse import urlsplit
 
-import yaml
-
 from . import (
-    agent_requests as ar, audit_publication, decisions, fleet_exec,
-    mcp_observe_agent_requests as obs_ar, mcp_observe_workspace as ws,
+    agent_requests as ar, audit_publication, config as cm_config, decisions, fleet_exec,
+    mcp_observe_agent_requests as obs_ar, mcp_observe_workspace as ws, policy_spec,
 )
 
 ACTION_TO_KIND: Mapping[str, str] = {
@@ -30,6 +29,7 @@ ACTION_TO_KIND: Mapping[str, str] = {
 MAX_COMMENT_PAGES, _ROUNDTRIP_AUTHOR, _GH_TIMEOUT = 10, "code-mower-selfcheck", 30.0
 _SPEC_STR_FIELDS = ("repo", "target_type", "verb", "from_agent", "to_agent", "to_vendor_family", "request_id", "head_sha", "resolved_head_sha", "decision_ref", "handoff_ref", "summary", "message", "created_at")
 _TEXT_SECRET_FIELDS = frozenset({"decision_ref", "handoff_ref", "summary", "message"})
+_BASIC_AUTH_RE = re.compile(r"\bBasic\s+[A-Za-z0-9._+/=-]{8,}", re.IGNORECASE)
 CommentFetcher, ThreadFetcher = Callable[[str, int], Sequence[Mapping[str, Any]]], Callable[[str, int], Mapping[str, Any]]
 CommentPoster, ActorFetcher = Callable[[str, int, str], Mapping[str, Any]], Callable[[], str]
 
@@ -68,18 +68,22 @@ def _fail_if(cond: bool, reason: str, message: str, *, request_id: str | None = 
 
 
 def _has_secret_or_path(text: str) -> bool:
-    if ar._redact_secret_id(text) != text or audit_publication.REDACTED_PATH in ws.redact_workstation_paths(text):
+    if ar._redact_secret_id(text) != text or _BASIC_AUTH_RE.search(text):
         return True
     for tok in text.split():
-        bare = tok.strip("`.,;:()[]{}<>\"'")
+        bare = tok.strip("`.,;:(){}<>\"'")
         if not bare or ar._SHA40_RE.fullmatch(bare):
             continue
         if "://" in bare:
-            u = urlsplit(bare)
-            if u.scheme in {"http", "https", "council-it"} and not (u.username or u.password or u.query or "=" in u.fragment):
+            try:
+                u = urlsplit(bare)
+                _ = u.port
+            except ValueError:
+                u = None
+            if u is not None and u.scheme in {"http", "https", "council-it"} and not (u.username or u.password or u.query or "=" in u.fragment):
                 if not any(s and not ar._SHA40_RE.fullmatch(s) and audit_publication._is_high_entropy_token(s) for s in u.path.split("/")):
                     continue
-        if audit_publication._is_high_entropy_token(bare):
+        if audit_publication.REDACTED_PATH in ws.redact_workstation_paths(tok) or audit_publication._is_high_entropy_token(bare):
             return True
     return False
 
@@ -95,11 +99,13 @@ def _extract_marker_blocks_and_prose(body: str) -> tuple[list[tuple[str, dict[st
             break
         crlf = body.startswith(ar.MARKER_V1_PREFIX + "\r\n", idx)
         if crlf or body.startswith(ar.MARKER_V1_PREFIX + "\n", idx):
-            try:
-                if isinstance(obj := json.loads(body[idx + len(ar.MARKER_V1_PREFIX) + (2 if crlf else 1) : end].strip()), dict):
-                    blocks.append((body[idx : end + len(ar.MARKER_SUFFIX)], obj))
-            except ValueError:
-                pass
+            raw_payload = body[idx + len(ar.MARKER_V1_PREFIX) + (2 if crlf else 1) : end]
+            if "<!--" not in raw_payload and "-->" not in raw_payload and len(raw_payload.encode("utf-8")) <= ar.MAX_MARKER_PAYLOAD_BYTES + 16:
+                try:
+                    if isinstance(obj := json.loads(raw_payload.strip()), dict):
+                        blocks.append((body[idx : end + len(ar.MARKER_SUFFIX)], obj))
+                except ValueError:
+                    pass
         pos = end + len(ar.MARKER_SUFFIX)
     return blocks, " ".join(" ".join(parts).split())
 
@@ -140,12 +146,23 @@ def _gh_current_actor() -> str:
 
 
 def _gh_fetch_remote_policy(repo: str) -> Mapping[str, Any] | None:
-    if (obj := _gh_json(["--method", "GET", f"repos/{repo}/contents/.code-mower/policy.yml"], allow_not_found=True)) is None:
+    found: list[tuple[str, str]] = []
+    for rel in (cm_config.POLICY_SPEC_REL_PATH, cm_config.LEGACY_CONFIG_REL_PATH):
+        if (obj := _gh_json(["--method", "GET", f"repos/{repo}/contents/{rel}"], allow_not_found=True)) is None:
+            continue
+        if not isinstance(obj, Mapping) or not isinstance(obj.get("content"), str):
+            raise RuntimeError(f"unexpected remote {rel} response")
+        raw = base64.b64decode(obj["content"])
+        if len(raw) > cm_config.MAX_TRUSTED_CONFIG_BYTES:
+            raise RuntimeError(f"remote {rel} exceeds max trusted size")
+        found.append((rel, raw.decode("utf-8")))
+    if len(found) > 1:
+        raise RuntimeError("ambiguous default-branch policy: both .code-mower/policy.yml and code-mower.yml exist")
+    if not found:
         return None
-    if not isinstance(obj, Mapping) or not isinstance(obj.get("content"), str):
-        raise RuntimeError("unexpected remote policy.yml response")
-    if (parsed := yaml.safe_load(base64.b64decode(obj["content"]).decode("utf-8"))) is not None and not isinstance(parsed, Mapping):
-        raise RuntimeError("invalid remote policy.yml structure")
+    parsed = policy_spec._parse_strict_yaml(found[0][1], label=found[0][0])
+    if not isinstance(parsed, Mapping):
+        raise RuntimeError("invalid remote policy structure")
     return parsed
 
 
@@ -317,8 +334,9 @@ def run_agent_request(
             _fail_if(pol_status == "error", "policy_config_error", "failed to load default-branch policy for trusted authors", request_id=rid)
             if pol_status == "unavailable" and fetch_comments is None and fetch_thread is None:
                 pol = _gh_fetch_remote_policy(record.repo)
-        trusted_set = set(obs_ar.resolve_trusted_authors(record.repo, registry=eff_reg, policy_config=pol, extra_trusted=[*(trusted_authors or ()), *([eff_actor] if eff_actor else ())]))
+        trusted_set = set(obs_ar.resolve_trusted_authors(record.repo, registry=eff_reg, policy_config=pol, extra_trusted=trusted_authors))
         _fail_if(not trusted_set, "missing_trusted_authors", "idempotent pre-check requires trusted authors", request_id=rid)
+        _fail_if(eff_actor is not None and eff_actor not in trusted_set, "untrusted_actor", f"authenticated actor {eff_actor!r} is not in repo trusted authors", request_id=rid)
 
         if fetch_comments is not None:
             existing_items = fetch_comments(record.repo, record.target.number)
@@ -348,8 +366,11 @@ def run_agent_request(
         if matching_comment is not None:
             return _base_result(record, comment_body, status="already_posted", applied=False, idempotent_noop=True, comment_id=matching_comment.get("id"), comment_url=matching_comment.get("html_url"))
         if record.kind == "resolve":
-            cur = ar.reconstruct_agent_requests(existing_items, repo=record.repo, target_type=record.target.type, target_number=record.target.number, trusted_authors=trusted_set, agents=agents_map or None).by_id(record.request_id)
-            ok_resolve = cur is not None and cur.state == "responded" and (cur.revision, cur.verb, cur.from_agent, cur.to_agent) == (record.revision, record.verb, record.from_agent, record.to_agent)
+            cur_head = record.target.head_sha if record.verb == "verify" else record.resolved_head_sha
+            cur = ar.reconstruct_agent_requests(existing_items, repo=record.repo, target_type=record.target.type, target_number=record.target.number, current_head_sha=cur_head, trusted_authors=trusted_set, agents=agents_map or None).by_id(record.request_id)
+            block_anom = set(cur.anomalies) - ({"unknown_head_sha"} if record.verb == "fix" and record.resolved_head_sha is None else set()) if cur is not None else set()
+            sha_ok = cur is not None and (record.verb not in ar.HEAD_SHA_REQUIRED_VERBS or cur.target.head_sha == record.target.head_sha) and (record.verb != "fix" or (bool(cur.resolved_head_sha) and cur.resolved_head_sha != record.target.head_sha and (record.resolved_head_sha is None or cur.resolved_head_sha == record.resolved_head_sha)))
+            ok_resolve = cur is not None and cur.state == "responded" and not block_anom and sha_ok and (cur.revision, cur.verb, cur.from_agent, cur.to_agent, cur.to_vendor_family) == (record.revision, record.verb, record.from_agent, record.to_agent, record.to_vendor_family)
             _fail_if(not ok_resolve, "missing_response", "cannot post 'resolve' unless lifecycle reader sees a matching 'responded' request", request_id=rid)
         posted = (post_comment or _gh_post_issue_comment)(record.repo, record.target.number, comment_body)
         return _base_result(record, comment_body, status="posted", applied=True, idempotent_noop=False, comment_id=posted.get("id"), comment_url=decisions._validate_comment_url(posted))
