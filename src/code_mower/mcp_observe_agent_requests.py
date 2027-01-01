@@ -162,7 +162,7 @@ def _hydrate_repo_issue_thread(repo: str, item: Mapping[str, Any]) -> dict[str, 
 def _default_repo_threads_fetcher(repo: str, *, max_threads: int = MAX_INBOX_THREADS_PER_REPO, start_phase: str = "open", start_page: int = 1, start_offset: int = 0) -> dict[str, Any]:
     phases = ("open", "closed") if start_phase == "open" else ("closed",)
     threads: list[dict[str, Any]] = []
-    seen_numbers: set[int] = set()
+    seen_sigs: dict[int, tuple[Any, Any, Any]] = {}
     open_scanned = closed_scanned = pages_fetched = 0
     remaining, list_truncated, has_more_pages, partial_offline, fetched_closed, next_position = max_threads, False, False, False, False, None
     for phase_idx, phase in enumerate(phases):
@@ -204,10 +204,10 @@ def _default_repo_threads_fetcher(repo: str, *, max_threads: int = MAX_INBOX_THR
                     list_truncated = True
                     continue
                 num = item["number"]
-                if num in seen_numbers:
+                if num in seen_sigs:
                     list_truncated = True
                     continue
-                seen_numbers.add(num)
+                seen_sigs[num] = (item.get("updated_at"), item.get("comments"), item.get("state"))
                 remaining -= 1
                 hydrated = _hydrate_repo_issue_thread(repo, item)
                 if "error" not in hydrated:
@@ -237,7 +237,7 @@ def _default_repo_threads_fetcher(repo: str, *, max_threads: int = MAX_INBOX_THR
     if start_phase == "open" and start_page == 1 and start_offset == 0 and not list_truncated and not has_more_pages and fetched_closed:
         try:
             recheck = _gh_get_json(f"repos/{repo}/issues?state=all&sort=created&direction=desc&per_page={_GITHUB_ISSUES_PER_PAGE}&page=1")
-            if not isinstance(recheck, list) or len(recheck) >= _GITHUB_ISSUES_PER_PAGE or any(not isinstance(it, Mapping) or type(it.get("number")) is not int or not (1 <= it["number"] < 2**53) or it["number"] not in seen_numbers for it in recheck):
+            if not isinstance(recheck, list) or len(recheck) >= _GITHUB_ISSUES_PER_PAGE or any(not isinstance(it, Mapping) or type(it.get("number")) is not int or not (1 <= it["number"] < 2**53) or not isinstance(it.get("updated_at"), str) or not it["updated_at"].strip() or seen_sigs.get(it["number"]) != (it.get("updated_at"), it.get("comments"), it.get("state")) for it in recheck):
                 list_truncated = True
         except Exception:  # noqa: BLE001
             list_truncated, partial_offline = True, True

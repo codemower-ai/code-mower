@@ -112,7 +112,7 @@ class McpObserveAgentRequestsTests(unittest.TestCase):
             if endpoint == "repos/owner/app/issues?state=open&sort=created&direction=desc&per_page=100&page=1":
                 return []
             if endpoint in {"repos/owner/app/issues?state=closed&sort=created&direction=desc&per_page=100&page=1", "repos/owner/app/issues?state=all&sort=created&direction=desc&per_page=100&page=1"}:
-                return [{"number": 7, "title": "Body PR", "state": "closed", "comments": 0, "pull_request": {}, "user": {"login": "owner"}, "body": _marker(_payload(verb="verify", target={"type": "pr", "number": 7, "head_sha": SHA_A})), "created_at": "2026-12-31T12:00:00Z"}]
+                return [{"number": 7, "title": "Body PR", "state": "closed", "comments": 0, "pull_request": {}, "user": {"login": "owner"}, "body": _marker(_payload(verb="verify", target={"type": "pr", "number": 7, "head_sha": SHA_A})), "created_at": "2026-12-31T12:00:00Z", "updated_at": "2026-12-31T12:00:00Z"}]
             if endpoint == "repos/owner/app/pulls/7":
                 return {"head": {"sha": SHA_A}}
             raise AssertionError(f"unexpected endpoint: {endpoint}")
@@ -187,7 +187,7 @@ class McpObserveAgentRequestsTests(unittest.TestCase):
 
         def _iss(num: int, st: str = "open", req_id: str | None = None, *, repo: str = "owner/app", pr: bool = False) -> dict:
             body = _marker(_payload(repo=repo, request_id=req_id, verb="evaluate", target={"type": "pr" if pr else "issue", "number": num, "head_sha": None})) if req_id else ""
-            return {"number": num, "title": f"T{num}", "state": st, "comments": 0, "user": {"login": "owner"}, "body": body, **({"pull_request": {}} if pr else {})}
+            return {"number": num, "title": f"T{num}", "state": st, "comments": 0, "updated_at": "2026-12-31T12:00:00Z", "user": {"login": "owner"}, "body": body, **({"pull_request": {}} if pr else {})}
 
         # 1. Open PR #988 is scanned before 60 recently updated closed threads; Phase 2 (state=closed, sort=created) catches tail without repeating open #988.
         open_pr = _iss(988, "open", "req_open_988", pr=True)
@@ -243,6 +243,10 @@ class McpObserveAgentRequestsTests(unittest.TestCase):
         with patch.object(mar, "_gh_get_json", side_effect=lambda ep: reopen_map[ep]):
             ro = mar.mower_agent_inbox(repo="owner/app")
             self.assertEqual((ro["coverage"]["complete"], ro["coverage"]["truncated"], ro["coverage"]["reason"]), (False, True, "truncated"))
+        mut_map = {ep_for("owner/app", "open"): [_iss(1, "open", "req_open_1")], ep_for("owner/app", "closed"): [], ep_for("owner/app", "all"): [{**_iss(1, "open", "req_open_1"), "updated_at": "2026-12-31T12:05:00Z", "comments": 1}]}
+        with patch.object(mar, "_gh_get_json", side_effect=lambda ep: mut_map[ep]):
+            mut_r = mar.mower_agent_inbox(repo="owner/app")
+            self.assertEqual((mut_r["coverage"]["complete"], mut_r["coverage"]["truncated"], mut_r["coverage"]["reason"]), (False, True, "truncated"))
         with patch.object(mar, "_gh_get_json", side_effect=lambda ep: [_iss(1, "open", "req_open_1")] if "state=open" in ep else ([] if "state=closed" in ep else (_ for _ in ()).throw(RuntimeError("recheck 500")))):
             rc_err = mar.mower_agent_inbox(repo="owner/app")
             self.assertEqual((rc_err["offline"], rc_err["coverage"]["reason"], rc_err["repo_diagnostics"][0]["complete"]), (True, "offline", False))
