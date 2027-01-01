@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
-import stat
 import subprocess
 import tempfile
 import unittest
@@ -783,69 +782,9 @@ def test_manifest_identity_rejects_malformed_and_repeated_event_rows() -> None:
         )
 
 
-def test_board_snapshot_records_and_enforces_source_git_provenance(monkeypatch, tmp_path) -> None:
-    repo_path = tmp_path / "checkout"
-    head_sha = _init_git_checkout(repo_path)
-
-    result = _board_snapshot_dry_run(
-        monkeypatch,
-        repo_path,
-        tmp_path / "clean",
-        require_head_sha=head_sha,
-        require_clean=True,
-    )
-    assert result["git"] == {
-        "available": True,
-        "head_sha": head_sha,
-        "clean": True,
-        "dirty_entry_count": 0,
-    }
-    manifest = json.loads(
-        (tmp_path / "clean" / BUNDLE_MANIFEST_FILENAME).read_text(encoding="utf-8")
-    )
-    event = manifest["events"][0]
-    assert event["dimensions"]["source_git"] == {
-        "available": True,
-        "head_sha": head_sha,
-        "clean": True,
-        "dirty_entry_count": 0,
-    }
-
-    with assert_raises(CloudBundleError):
-        _board_snapshot_dry_run(
-            monkeypatch,
-            repo_path,
-            tmp_path / "wrong-head",
-            require_head_sha="0" * 40,
-            require_clean=True,
-        )
-
-    (repo_path / "tracked.txt").write_text("two\n", encoding="utf-8")
-    with assert_raises(CloudBundleError):
-        _board_snapshot_dry_run(
-            monkeypatch,
-            repo_path,
-            tmp_path / "dirty",
-            require_head_sha=head_sha,
-            require_clean=True,
-        )
-    subprocess.run(["git", "checkout", "--", "tracked.txt"], cwd=repo_path, check=True)
-
-    (repo_path / "untracked.txt").write_text("new\n", encoding="utf-8")
-    with assert_raises(CloudBundleError):
-        _board_snapshot_dry_run(
-            monkeypatch,
-            repo_path,
-            tmp_path / "untracked",
-            require_head_sha=head_sha,
-            require_clean=True,
-        )
-    (repo_path / "untracked.txt").unlink()
-
-
 def test_board_snapshot_rejects_a_checkout_that_moves_during_collection(monkeypatch, tmp_path) -> None:
     repo_path = tmp_path / "checkout"
-    head_sha = _init_git_checkout(repo_path)
+    _init_git_checkout(repo_path)
     mutations: list[int] = []
 
     def moving_status(_config):
@@ -865,240 +804,8 @@ def test_board_snapshot_rejects_a_checkout_that_moves_during_collection(monkeypa
             repo_path,
             tmp_path / "moved",
             status_payload=moving_status,
-            require_head_sha=head_sha,
-            require_clean=True,
         )
     assert mutations == [0]
-
-
-def test_board_snapshot_reads_only_the_materialized_exact_commit(monkeypatch, tmp_path) -> None:
-    repo_path = tmp_path / "checkout"
-    head_sha = _init_git_checkout(repo_path)
-    sources: list[Path] = []
-    observed: list[str] = []
-    write_failures: list[str] = []
-    metadata_paths: list[dict[str, str]] = []
-
-    def substituting_status(config):
-        tracked = repo_path / "tracked.txt"
-        restored = tracked.read_text(encoding="utf-8")
-        # A tracked file is changed and restored directly in the original
-        # checkout, which no index lock prevents, while the data is read.
-        tracked.write_text("substituted\n", encoding="utf-8")
-        source = Path(config.repo_path)
-        sources.append(source)
-        observed.append((source / "tracked.txt").read_text(encoding="utf-8"))
-        metadata_paths.append(cloud_operations.board.resolved_metadata_paths(config))
-        try:
-            (source / "tracked.txt").write_text("mutated\n", encoding="utf-8")
-        except OSError as exc:
-            write_failures.append(type(exc).__name__)
-        tracked.write_text(restored, encoding="utf-8")
-        return _board_snapshot_fixture()
-
-    result = _board_snapshot_dry_run(
-        monkeypatch,
-        repo_path,
-        tmp_path / "materialized",
-        status_payload=substituting_status,
-        require_head_sha=head_sha,
-        require_clean=True,
-    )
-
-    # Collection can only observe the exact materialized commit, never the
-    # substituted content that existed in the original at the same moment.
-    assert observed == ["one\n"]
-    assert sources and sources[0] != repo_path
-    # Mutating the private materialization is refused for the whole interval.
-    assert write_failures == ["PermissionError"]
-    # The live Code Mower metadata inputs stay bound to the original checkout.
-    assert metadata_paths and all(
-        str(repo_path) in path for path in metadata_paths[0].values()
-    )
-    assert result["git"] == {
-        "available": True,
-        "head_sha": head_sha,
-        "clean": True,
-        "dirty_entry_count": 0,
-    }
-    # The private materialization is removed once collection is over.
-    assert not sources[0].exists()
-
-
-def test_board_snapshot_materializes_from_a_repository_subdirectory(monkeypatch, tmp_path) -> None:
-    repo_path = tmp_path / "checkout"
-    head_sha = _init_git_checkout(repo_path)
-    nested = repo_path / "nested"
-    nested.mkdir()
-    sources: list[Path] = []
-    observed_tracked: list[str] = []
-
-    def recording_status(config):
-        source = Path(config.repo_path)
-        sources.append(source)
-        observed_tracked.append((source / "tracked.txt").read_text(encoding="utf-8"))
-        return _board_snapshot_fixture()
-
-    # Git discovers the enclosing repository from a subdirectory, so strict
-    # collection must materialize the commit from the repository root.
-    result = _board_snapshot_dry_run(
-        monkeypatch,
-        nested,
-        tmp_path / "nested-out",
-        status_payload=recording_status,
-        require_head_sha=head_sha,
-        require_clean=True,
-    )
-    assert sources and sources[0] != nested
-    assert observed_tracked == ["one\n"]
-    assert result["git"]["head_sha"] == head_sha
-
-
-def test_strict_board_snapshot_rejects_unsafe_symlinks_before_collection(monkeypatch, tmp_path) -> None:
-    repo_path = tmp_path / "checkout"
-    _init_git_checkout(repo_path)
-    external = tmp_path / "external.yml"
-    external.write_text("fixture: true\n", encoding="utf-8")
-    (repo_path / "code-mower.yml").symlink_to(external)
-    subprocess.run(["git", "add", "code-mower.yml"], cwd=repo_path, check=True)
-    subprocess.run(["git", "commit", "--quiet", "-m", "symlink fixture"], cwd=repo_path, check=True)
-    head_sha = git_metadata.run_git(repo_path, ["rev-parse", "HEAD"])
-    output = tmp_path / "rejected-snapshot"
-
-    def refusing_status(_config):
-        raise AssertionError("Board must not read an unvalidated source")
-
-    monkeypatch.setattr(cloud_operations, "post_upload_payload", _refusing_post)
-    with assert_raises(CloudBundleError) as caught:
-        _board_snapshot_dry_run(
-            monkeypatch,
-            repo_path,
-            output,
-            status_payload=refusing_status,
-            require_head_sha=head_sha,
-            require_clean=True,
-            yes=True,
-        )
-    assert str(caught.exception) == "the private exact-commit source contains an unsafe symlink"
-    assert not output.exists()
-
-
-def _strict_collection_inputs(monkeypatch, repo_path: Path, output_dir: Path, **kwargs):
-    """Collect strictly and report what the collection source actually was."""
-
-    collected: dict[str, object] = {}
-
-    def recording_status(config):
-        source = Path(config.repo_path)
-        collected["source"] = source
-        collected["metadata"] = cloud_operations.board.resolved_metadata_paths(config)
-        collected["tracked"] = (source / "tracked.txt").read_text(encoding="utf-8")
-        collected["modes"] = {
-            path.name: stat.S_IMODE(path.stat().st_mode)
-            for path in sorted(source.glob("*"))
-        }
-        return _board_snapshot_fixture()
-
-    result = _board_snapshot_dry_run(
-        monkeypatch,
-        repo_path,
-        output_dir,
-        status_payload=recording_status,
-        **kwargs,
-    )
-    collected["result"] = result
-    return collected
-
-
-def test_strict_board_snapshot_inputs_are_identical_from_root_and_nested_paths(
-    monkeypatch, tmp_path
-) -> None:
-    repo_path = tmp_path / "checkout"
-    head_sha = _init_git_checkout(repo_path)
-    nested = repo_path / "nested"
-    nested.mkdir()
-
-    from_root = _strict_collection_inputs(
-        monkeypatch,
-        repo_path,
-        tmp_path / "root-out",
-        require_head_sha=head_sha,
-        require_clean=True,
-    )
-    from_nested = _strict_collection_inputs(
-        monkeypatch,
-        nested,
-        tmp_path / "nested-out",
-        require_head_sha=head_sha,
-        require_clean=True,
-    )
-
-    # The same repository and commit must yield the same live metadata inputs
-    # and the same exact provenance from either invocation directory.
-    assert from_nested["metadata"] == from_root["metadata"]
-    assert all(
-        str(repo_path.resolve()) in path for path in from_root["metadata"].values()
-    )
-    assert from_nested["tracked"] == from_root["tracked"] == "one\n"
-    assert from_root["source"] != repo_path and from_nested["source"] != nested
-    expected_git = {
-        "available": True,
-        "head_sha": head_sha,
-        "clean": True,
-        "dirty_entry_count": 0,
-    }
-    assert from_root["result"]["git"] == from_nested["result"]["git"] == expected_git
-    assert not Path(from_root["source"]).exists()
-    assert not Path(from_nested["source"]).exists()
-
-
-def test_strict_board_snapshot_keeps_explicit_metadata_paths_from_a_nested_path(
-    monkeypatch, tmp_path
-) -> None:
-    repo_path = tmp_path / "checkout"
-    head_sha = _init_git_checkout(repo_path)
-    nested = repo_path / "nested"
-    nested.mkdir()
-    explicit_store = tmp_path / "explicit-store.json"
-
-    collected = _strict_collection_inputs(
-        monkeypatch,
-        nested,
-        tmp_path / "explicit-out",
-        store_path=explicit_store,
-        require_head_sha=head_sha,
-        require_clean=True,
-    )
-
-    assert collected["metadata"]["store_path"] == str(explicit_store)
-
-
-def test_strict_board_snapshot_preserves_tracked_executable_modes(
-    monkeypatch, tmp_path
-) -> None:
-    repo_path = tmp_path / "checkout"
-    head_sha = _init_git_checkout(repo_path, executable=True)
-    nested = repo_path / "nested"
-    nested.mkdir()
-
-    collected = _strict_collection_inputs(
-        monkeypatch,
-        nested,
-        tmp_path / "modes-out",
-        require_head_sha=head_sha,
-        require_clean=True,
-    )
-
-    modes = collected["modes"]
-    # A tracked executable stays executable, no path stays writable, and the
-    # materialization is still exactly the required clean commit.
-    assert modes["tool.sh"] & 0o111
-    assert not modes["tool.sh"] & 0o222
-    assert not modes["tracked.txt"] & 0o222
-    assert modes["tracked.txt"] & 0o400
-    assert collected["result"]["git"]["head_sha"] == head_sha
-    assert collected["result"]["git"]["clean"] is True
-    assert not Path(collected["source"]).exists()
 
 
 def _materialization_roots() -> list[Path]:
@@ -1109,33 +816,6 @@ def _force_cleanup(roots: list[Path]) -> None:
     for root in roots:
         git_metadata._set_tree_permissions(root, writable=True)
         shutil.rmtree(root, ignore_errors=True)
-
-
-def test_strict_board_snapshot_fails_closed_when_cleanup_leaves_the_private_tree(
-    monkeypatch, tmp_path
-) -> None:
-    repo_path = tmp_path / "checkout"
-    head_sha = _init_git_checkout(repo_path, executable=True)
-    before = _materialization_roots()
-    monkeypatch.setattr(cloud_operations, "post_upload_payload", _refusing_post)
-    monkeypatch.setattr(git_metadata.shutil, "rmtree", lambda *_a, **_k: None)
-
-    # Collection itself succeeds, but a private materialization left on disk
-    # must not be reported as success or uploaded.
-    with assert_raises(CloudBundleError) as caught:
-        _board_snapshot_dry_run(
-            monkeypatch,
-            repo_path,
-            tmp_path / "leaked-out",
-            require_head_sha=head_sha,
-            require_clean=True,
-            yes=True,
-        )
-    message = str(caught.exception)
-    assert "unable to remove the private exact-commit source" == message
-    leaked = [root for root in _materialization_roots() if root not in before]
-    assert leaked
-    _force_cleanup(leaked)
 
 
 def test_materialization_cleanup_fails_closed_when_write_access_cannot_be_restored(
@@ -1202,54 +882,10 @@ def test_materialization_cleanup_succeeds_on_the_normal_path(tmp_path) -> None:
     assert not [root for root in _materialization_roots() if root not in before]
 
 
-def test_strict_board_snapshot_cleans_up_a_materialization_with_executables(
-    monkeypatch, tmp_path
-) -> None:
-    repo_path = tmp_path / "checkout"
-    head_sha = _init_git_checkout(repo_path, executable=True)
-    nested = repo_path / "nested"
-    nested.mkdir()
-    monkeypatch.setattr(cloud_operations, "post_upload_payload", _refusing_post)
-    sources: list[Path] = []
-
-    def failing_status(config):
-        sources.append(Path(config.repo_path))
-        raise CloudBundleError("collection failed")
-
-    # A failure during collection removes the read-only materialization,
-    # executable bits and all, and never reaches the network.
-    with assert_raises(CloudBundleError):
-        _board_snapshot_dry_run(
-            monkeypatch,
-            nested,
-            tmp_path / "exec-failure",
-            status_payload=failing_status,
-            require_head_sha=head_sha,
-            require_clean=True,
-            yes=True,
-        )
-    assert sources and not sources[0].exists()
-
-
-def test_board_snapshot_materialization_is_cleaned_up_after_a_failure(monkeypatch, tmp_path) -> None:
-    repo_path = tmp_path / "checkout"
-    head_sha = _init_git_checkout(repo_path)
-    sources: list[Path] = []
-
-    def failing_status(config):
-        sources.append(Path(config.repo_path))
-        raise CloudBundleError("collection failed")
-
-    with assert_raises(CloudBundleError):
-        _board_snapshot_dry_run(
-            monkeypatch,
-            repo_path,
-            tmp_path / "failed",
-            status_payload=failing_status,
-            require_head_sha=head_sha,
-            require_clean=True,
-        )
-    assert sources and not sources[0].exists()
+def test_board_snapshot_rejects_retired_strict_checkout_kwargs(monkeypatch, tmp_path) -> None:
+    for kwargs in ({"require_head_sha": "a" * 40}, {"require_clean": True}):
+        with assert_raises(TypeError):
+            _board_snapshot_dry_run(monkeypatch, tmp_path, tmp_path / "retired", **kwargs)
 
 
 def test_non_strict_board_snapshot_reads_the_original_checkout(monkeypatch, tmp_path) -> None:
