@@ -263,6 +263,20 @@ class McpObserveServerEndToEndTests(unittest.TestCase):
             self.assertTrue(off_res[2]["result"]["structuredContent"]["offline"] and not off_res[2]["result"]["structuredContent"]["coverage"]["complete"])
             self.assertTrue(off_res[3]["result"]["structuredContent"]["offline"] and not off_res[3]["result"]["structuredContent"]["coverage"]["complete"])
 
+            # Clean checkout overlap check renders explicit empty-target guidance in JSON and Markdown.
+            c_clean = root / "clean-c"
+            subprocess.run(["git", "clone", "-q", str(c1), str(c_clean)], check=True)
+            _git(c_clean, "checkout", "-q", "main")
+            _git(c_clean, "remote", "set-url", "origin", "https://github.com/acme/demo.git")
+            clean_cfg = root / "fleet-clean.json"
+            clean_cfg.write_text(json.dumps({"repos": ["acme/demo"], "clones": {"acme/demo": [{"path": str(c_clean.resolve()), "label": "clean"}]}}), encoding="utf-8")
+            clean_srv = mcp_server.ReadOnlyMcpServer(workspace_dir=root, fleet_config=clean_cfg, mcp_roots=[{"uri": c_clean.resolve().as_uri()}], open_prs_fetcher=lambda _r: [])
+            clean_r = _stdio(clean_srv, [_call_msg(1, "mower_check_overlap", {"mode": "auto"})])[0]["result"]
+            self.assertFalse(clean_r["isError"])
+            self.assertEqual((clean_r["structuredContent"]["status"], clean_r["structuredContent"]["target_paths"], clean_r["structuredContent"]["coverage"]["complete"]), ("clear", [], True))
+            self.assertIn("No changed paths to evaluate. Supply planned paths (mode='planned', paths=[...]) before starting a new assignment.", clean_r["content"][0]["text"])
+            self.assertIn("Target paths: 0", clean_r["content"][0]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()
