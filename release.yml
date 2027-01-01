@@ -101,7 +101,6 @@ required_modules:
   - context_graph_connection.py
   - slack_setup.py
   - slack_readiness.py
-  - supervisor_contract_v2.py
   - templates/slack/hosted-app-manifest.json
   - security_templates.py
   - threat_model.py
