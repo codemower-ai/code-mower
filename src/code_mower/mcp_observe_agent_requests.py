@@ -136,15 +136,22 @@ def _fetch_issue_comments_bounded(repo: str, number: int, *, expected_count: int
 
 
 def _is_valid_check_run(cr: Any) -> bool:
-    if not (isinstance(cr, Mapping) and isinstance(cr.get("name"), str) and cr["name"].strip() and isinstance(cr.get("status"), str) and (st := cr["status"].strip().lower()) in _VALID_CHECK_RUN_STATUSES and (cr.get("head_sha") is None or ar._norm_sha40(cr.get("head_sha"), required=True)[1])):
+    if not (isinstance(cr, Mapping) and isinstance(cr.get("name"), str) and (name := cr["name"].strip().lower()) and isinstance(cr.get("status"), str) and (st := cr["status"].strip().lower()) in _VALID_CHECK_RUN_STATUSES and (cr.get("head_sha") is None or ar._norm_sha40(cr.get("head_sha"), required=True)[1])):
         return False
-    if any(cr.get(k) is not None and not ar._parse_iso_dt(cr.get(k))[2] for k in ("started_at", "completed_at")) or (cr.get("app") is not None and not isinstance(cr.get("app"), Mapping)) or (cr.get("pull_requests") is not None and not isinstance(cr.get("pull_requests"), list)):
+    if (cr.get("id") is not None and not (type(cr["id"]) is int and cr["id"] >= 1)) or any(cr.get(k) is not None and not ar._parse_iso_dt(cr.get(k))[2] for k in ("started_at", "completed_at")) or (cr.get("creator") is not None and not isinstance(cr.get("creator"), Mapping)):
+        return False
+    app = cr.get("app")
+    app_ok = isinstance(app, Mapping) and ((isinstance(app.get("slug"), str) and bool(app["slug"].strip())) or (type(app.get("id")) is int and app["id"] >= 1))
+    if (name.startswith("code-mower/audit/") and not app_ok) or (app is not None and not app_ok):
+        return False
+    prs = cr.get("pull_requests")
+    if prs is not None and (not isinstance(prs, list) or any(not (isinstance(p, Mapping) and type(p.get("number")) is int and p["number"] >= 1) for p in prs)):
         return False
     return True if st != "completed" else (isinstance(cr.get("conclusion"), str) and cr["conclusion"].strip().lower() in _VALID_CHECK_RUN_CONCLUSIONS)
 
 
 def _is_valid_status(st: Any) -> bool:
-    return isinstance(st, Mapping) and isinstance(st.get("context"), str) and bool(st["context"].strip()) and isinstance(st.get("state"), str) and st["state"].strip().lower() in _VALID_STATUS_STATES and (st.get("sha") is None or ar._norm_sha40(st.get("sha"), required=True)[1]) and all(st.get(k) is None or ar._parse_iso_dt(st.get(k))[2] for k in ("created_at", "updated_at")) and (st.get("creator") is None or isinstance(st.get("creator"), Mapping))
+    return isinstance(st, Mapping) and isinstance(st.get("context"), str) and bool(st["context"].strip()) and isinstance(st.get("state"), str) and st["state"].strip().lower() in _VALID_STATUS_STATES and (st.get("id") is None or (type(st["id"]) is int and st["id"] >= 1)) and (st.get("sha") is None or ar._norm_sha40(st.get("sha"), required=True)[1]) and all(st.get(k) is None or ar._parse_iso_dt(st.get(k))[2] for k in ("created_at", "updated_at")) and (st.get("creator") is None or isinstance(st.get("creator"), Mapping))
 
 
 def _fetch_pr_meta(repo: str, number: int) -> tuple[str | None, int | None, bool]:
@@ -152,10 +159,8 @@ def _fetch_pr_meta(repo: str, number: int) -> tuple[str | None, int | None, bool
         pr_obj = _gh_get_json(f"repos/{repo}/pulls/{number}")
         if not isinstance(pr_obj, Mapping):
             return None, None, True
-        head = pr_obj.get("head")
-        sha, ok = ar._norm_sha40(head.get("sha") if isinstance(head, Mapping) else None, required=True)
-        base = pr_obj.get("base")
-        base_repo = base.get("repo") if isinstance(base, Mapping) else None
+        sha, ok = ar._norm_sha40(pr_obj["head"].get("sha") if isinstance(pr_obj.get("head"), Mapping) else None, required=True)
+        base_repo = pr_obj["base"].get("repo") if isinstance(pr_obj.get("base"), Mapping) else None
         repo_id = base_repo["id"] if isinstance(base_repo, Mapping) and type(base_repo.get("id")) is int and base_repo["id"] >= 1 else None
         return (sha, repo_id, False) if ok else (None, repo_id, True)
     except Exception:  # noqa: BLE001
@@ -341,7 +346,7 @@ def _load_repo_default_branch_policy(repo: str, *, registry: ws.FleetCloneRegist
         except Exception:  # noqa: BLE001
             had_error = True
             continue
-        auth_sets.add(_valid_logins(decisions.decision_authorities_from_config(pol) if isinstance(pol, Mapping) else ()))
+        auth_sets.add((_valid_logins(decisions.decision_authorities_from_config(pol) if isinstance(pol, Mapping) else ()), _policy_required_checks(pol)))
         resolved_pol = pol
     if had_error or len(auth_sets) > 1:
         return None, "error"
@@ -369,27 +374,40 @@ def _trusted_for_repo(repo: str, *, registry: ws.FleetCloneRegistry, workspace_r
     return resolve_trusted_authors(repo, registry=registry, policy_config=pol), status, _policy_required_checks(pol)
 
 
+def _filter_valid_unique(seq: Sequence[Any], validator: Callable[[Any], bool]) -> tuple[list[Mapping[str, Any]], bool]:
+    items: list[Mapping[str, Any]] = []
+    seen_ids: set[int] = set()
+    bad = False
+    for entry in seq:
+        if not validator(entry):
+            bad = True
+            continue
+        eid = entry.get("id")
+        if type(eid) is int:
+            if eid in seen_ids:
+                bad = True
+                continue
+            seen_ids.add(eid)
+        items.append(entry)
+    return items, bad
+
+
 def _extract_check_runs_list(raw: Any) -> tuple[list[Mapping[str, Any]] | None, bool]:
     if raw is None:
         return None, False
     if isinstance(raw, Mapping) and isinstance(raw.get("check_runs"), list):
-        seq, total = raw["check_runs"], raw.get("total_count")
-        items = [cr for cr in seq if _is_valid_check_run(cr)]
-        total_bad = total is not None and (type(total) is not int or total < 0 or total != len(items))
-        return items, len(items) < len(seq) or total_bad
+        items, bad = _filter_valid_unique(raw["check_runs"], _is_valid_check_run)
+        total = raw.get("total_count")
+        return items, bad or (total is not None and (type(total) is not int or total < 0 or total != len(items)))
     if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
-        items = [cr for cr in raw if _is_valid_check_run(cr)]
-        return items, len(items) < len(raw)
+        return _filter_valid_unique(raw, _is_valid_check_run)
     return None, True
 
 
 def _extract_statuses_list(raw: Any) -> tuple[list[Mapping[str, Any]] | None, bool]:
     if raw is None:
         return None, False
-    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
-        items = [s for s in raw if _is_valid_status(s)]
-        return items, len(items) < len(raw)
-    return None, True
+    return _filter_valid_unique(raw, _is_valid_status) if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)) else (None, True)
 
 
 def _extract_labels(raw: Any) -> tuple[tuple[str, ...], bool]:
@@ -540,6 +558,7 @@ def _analyze_head_checks(*, check_runs: Any, statuses: Sequence[Mapping[str, Any
         if ctx == "code-mower/gate":
             if is_trusted_cm and state in _VALID_STATUS_STATES:
                 gate_statuses.append((okey, state != "success" and any(tok in str(st.get("description") or "").lower() for tok in _OWNER_HOLD_TOKENS)))
+                _note_ts(st.get("created_at"))
             continue
         if ctx.startswith("code-mower/audit/"):
             if not is_trusted_cm:
@@ -588,17 +607,18 @@ def _classify_request_escalation(req: ar.ReconstructedAgentRequest, *, thread: M
         return _result("terminal", req.state)
     if str(thread.get("thread_state") or "").lower() == "closed":
         return _result("terminal", "thread_closed")
-    if req.state == "needs_owner":
-        return _result("blocked_needs_owner", "needs_owner", escalate=True)
-    if "ambiguous_claim" in req.anomalies or req.state == "ambiguous_claim":
-        return _result("blocked_needs_owner", "ambiguous_claim", escalate=True)
-    if "stale_head_sha" in req.anomalies or req.state == "stale_head_sha":
-        return _result("blocked_needs_owner", "stale_head_sha", escalate=True)
     labels = set(thread.get("labels") or ())
-    if bool(labels & _OWNER_HOLD_LABELS) or any("owner-hold" in lb for lb in labels):
-        return _result("blocked_needs_owner", "owner_hold", escalate=True)
-    if is_pr and has_gate_hold:
-        return _result("blocked_needs_owner", "owner_hold", escalate=True)
+    blk_reason = (
+        "needs_owner" if req.state == "needs_owner" else (
+            "ambiguous_claim" if ("ambiguous_claim" in req.anomalies or req.state == "ambiguous_claim") else (
+                "stale_head_sha" if ("stale_head_sha" in req.anomalies or req.state == "stale_head_sha") else (
+                    "owner_hold" if (bool(labels & _OWNER_HOLD_LABELS) or any("owner-hold" in lb for lb in labels) or (is_pr and has_gate_hold)) else None
+                )
+            )
+        )
+    )
+    if blk_reason is not None:
+        return _result("blocked_needs_owner", blk_reason, escalate=True)
     if is_pr and (has_pend_scoped or has_pend_unscoped):
         return _result("transient_waiting", "active_ci_or_audit" if has_pend_scoped else "active_ci_unscoped")
     if is_pr and has_repeated_fail:

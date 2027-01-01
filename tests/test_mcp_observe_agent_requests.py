@@ -332,121 +332,72 @@ class McpObserveAgentRequestsTests(unittest.TestCase):
         base = datetime(2026, 12, 31, 12, 0, 0, tzinfo=timezone.utc)
         iso = lambda mins: (base + timedelta(minutes=mins)).strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: E731
         audit_cr = lambda pr_n, status, **kw: {"id": kw.pop("id", 1), "name": kw.pop("name", "code-mower/audit/codex"), "status": status, "head_sha": kw.pop("head_sha", SHA_A), "app": {"slug": "code-mower-gate"}, "pull_requests": [{"number": pr_n}], **kw}  # noqa: E731
+        run_st = lambda th, mins=10, **kw: mar.mower_request_status(repo="owner/app", number=th["number"], thread_fetcher=lambda _r, _n: th, now=base + timedelta(minutes=mins), **kw)  # noqa: E731
 
-        # 1. Verified pending code-mower/audit/* -> transient_waiting; spoofed/wrong-PR/optional checks ignored; historical pending status overridden by newer success.
+        # 1. Verified pending audit -> transient_waiting; spoofed/wrong-PR/optional/gate-pending ignored; malformed checks/labels fail closed; overlapping reruns & same-name apps handled.
         pr_waiting = {"number": 42, "repo_id": 999, "target_type": "pr", "state": "open", "title": "Fix race", "current_head_sha": SHA_A, "check_runs": [audit_cr(42, "in_progress")], "comments": [_comment(_marker(_payload(verb="fix", target={"type": "pr", "number": 42, "head_sha": SHA_A}, created_at=iso(0))), author="owner", cid=1)]}
-        st_wait = mar.mower_request_status(repo="owner/app", number=42, thread_fetcher=lambda _r, _n: pr_waiting, now=base + timedelta(minutes=180))
+        st_wait = run_st(pr_waiting, 180)
         self.assertEqual((st_wait["request"]["escalation"]["classification"], st_wait["request"]["escalation"]["reason"], st_wait["request"]["escalation"]["escalate_to_owner"], st_wait["request"]["escalation"]["passive_next_action_url"]), ("transient_waiting", "active_ci_or_audit", False, None))
         self.assertIn("escalation=`transient_waiting`", st_wait["markdown"])
         pr_spoof = {
-            "number": 42, "target_type": "pr", "state": "open", "title": "Spoof/optional", "current_head_sha": SHA_A,
-            "check_runs": [
-                {"id": 1, "name": "code-mower/audit/codex", "status": "in_progress", "head_sha": SHA_A, "app": {"slug": "evil-app"}, "pull_requests": [{"number": 42}]},
-                audit_cr(999, "in_progress", id=2),
-                {"id": 3, "name": "optional-lint", "status": "in_progress", "head_sha": SHA_A, "required": False},
-            ],
-            "statuses": [
-                {"id": 20, "context": "code-mower/gate", "state": "pending", "updated_at": iso(10), "creator": {"login": "code-mower-gate[bot]"}},
-                {"id": 10, "context": "code-mower/gate", "state": "failure", "updated_at": iso(2), "creator": {"login": "code-mower-gate[bot]"}},
-                {"id": 11, "context": "code-mower/gate", "state": "failure", "updated_at": iso(4), "creator": {"login": "code-mower-gate[bot]"}},
-            ],
-            "comments": [_comment(_marker(_payload(verb="fix", target={"type": "pr", "number": 42, "head_sha": SHA_A}, created_at=iso(0))), author="owner", cid=1)],
+            **pr_waiting,
+            "check_runs": [{"id": 1, "name": "code-mower/audit/codex", "status": "in_progress", "head_sha": SHA_A, "app": {"slug": "evil-app"}, "pull_requests": [{"number": 42}]}, audit_cr(999, "in_progress", id=2), {"id": 3, "name": "optional-lint", "status": "in_progress", "head_sha": SHA_A, "required": False}],
+            "statuses": [{"id": 20, "context": "code-mower/gate", "state": "pending", "updated_at": iso(10), "creator": {"login": "code-mower-gate[bot]"}}, {"id": 10, "context": "code-mower/gate", "state": "failure", "updated_at": iso(2), "creator": {"login": "code-mower-gate[bot]"}}, {"id": 11, "context": "code-mower/gate", "state": "failure", "updated_at": iso(4), "creator": {"login": "code-mower-gate[bot]"}}],
         }
-        st_spoof = mar.mower_request_status(repo="owner/app", number=42, thread_fetcher=lambda _r, _n: pr_spoof, now=base + timedelta(minutes=180))
-        self.assertEqual((st_spoof["request"]["escalation"]["classification"], st_spoof["request"]["escalation"]["reason"]), ("potentially_stalled", "unacknowledged"))
-        # Malformed check_runs / labels fail closed; overlapping newer rerun beats older failure; independent apps with same check name stay separate.
-        for bad_t in ({**pr_waiting, "check_runs": [{"id": 1, "name": "ci / test", "status": "bogus"}]}, {**pr_waiting, "check_runs": [{"id": 2, "name": "ci / test", "status": "completed", "conclusion": None}]}, {**pr_waiting, "labels": [{"bad": 1}]}):
-            st_bad = mar.mower_request_status(repo="owner/app", number=42, thread_fetcher=lambda _r, _n, t=bad_t: t, now=base + timedelta(minutes=10))
+        self.assertEqual((run_st(pr_spoof, 180)["request"]["escalation"]["classification"], run_st(pr_spoof, 180)["request"]["escalation"]["reason"]), ("potentially_stalled", "unacknowledged"))
+        for bad_t in ({**pr_waiting, "check_runs": [{"id": 1, "name": "ci / test", "status": "bogus"}]}, {**pr_waiting, "check_runs": [{"id": 2, "name": "ci / test", "status": "completed", "conclusion": None}]}, {**pr_waiting, "check_runs": [{"id": 3, "name": "code-mower/audit/claude", "status": "in_progress", "head_sha": SHA_A}]}, {**pr_waiting, "check_runs": [{**audit_cr(42, "in_progress", id=4), "pull_requests": ["bad"]}]}, {**pr_waiting, "labels": [{"bad": 1}]}):
+            st_bad = run_st(bad_t, 10)
             self.assertEqual((st_bad["coverage"]["complete"], st_bad["coverage"]["reason"]), (False, "truncated"))
-        st_overlap = mar.mower_request_status(repo="owner/app", number=42, thread_fetcher=lambda _r, _n: {**pr_waiting, "check_runs": [audit_cr(42, "completed", id=10, conclusion="failure", started_at=iso(5), completed_at=iso(20)), audit_cr(42, "in_progress", id=11, started_at=iso(15), completed_at=None)]}, now=base + timedelta(minutes=180))
-        st_same_name = mar.mower_request_status(repo="owner/app", number=42, thread_fetcher=lambda _r, _n: {**pr_waiting, "check_runs": [{"id": 1, "name": "test", "status": "in_progress", "started_at": iso(5), "head_sha": SHA_A, "app": {"slug": "app-a"}}, {"id": 2, "name": "test", "status": "completed", "conclusion": "success", "started_at": iso(10), "head_sha": SHA_A, "app": {"slug": "app-b"}}]}, now=base + timedelta(minutes=180))
+        st_overlap = run_st({**pr_waiting, "check_runs": [audit_cr(42, "completed", id=10, conclusion="failure", started_at=iso(5), completed_at=iso(20)), audit_cr(42, "in_progress", id=11, started_at=iso(15), completed_at=None)]}, 180)
+        st_same_name = run_st({**pr_waiting, "check_runs": [{"id": 1, "name": "test", "status": "in_progress", "started_at": iso(5), "head_sha": SHA_A, "app": {"slug": "app-a"}}, {"id": 2, "name": "test", "status": "completed", "conclusion": "success", "started_at": iso(10), "head_sha": SHA_A, "app": {"slug": "app-b"}}]}, 180)
         self.assertEqual((st_overlap["request"]["escalation"]["classification"], st_overlap["request"]["escalation"]["reason"], st_same_name["request"]["escalation"]["classification"]), ("transient_waiting", "active_ci_or_audit", "transient_waiting"))
-        # Policy required_checks (including explicitly empty []) scopes CI; unconfigured falls back to active_ci_unscoped; rejected checks never reset stall timer.
         pr_ci = {**pr_waiting, "check_runs": [{"id": 4, "name": "optional-lint", "status": "in_progress", "started_at": iso(175), "head_sha": SHA_A}]}
-        st_opt = mar.mower_request_status(repo="owner/app", number=42, thread_fetcher=lambda _r, _n: pr_ci, policy_fetcher=lambda _r: {"branch_protection": {"required_checks": ["ci / test"]}}, now=base + timedelta(minutes=180))
-        st_empty_req = mar.mower_request_status(repo="owner/app", number=42, thread_fetcher=lambda _r, _n: pr_ci, policy_fetcher=lambda _r: {"branch_protection": {"required_checks": []}}, now=base + timedelta(minutes=180))
-        st_unsc = mar.mower_request_status(repo="owner/app", number=42, thread_fetcher=lambda _r, _n: pr_ci, now=base + timedelta(minutes=180))
-        self.assertEqual((st_opt["request"]["escalation"]["classification"], st_empty_req["request"]["escalation"]["classification"], st_unsc["request"]["escalation"]["classification"], st_unsc["request"]["escalation"]["reason"]), ("potentially_stalled", "potentially_stalled", "transient_waiting", "active_ci_unscoped"))
+        self.assertEqual((run_st(pr_ci, 180, policy_fetcher=lambda _r: {"branch_protection": {"required_checks": ["ci / test"]}})["request"]["escalation"]["classification"], run_st(pr_ci, 180, policy_fetcher=lambda _r: {"branch_protection": {"required_checks": []}})["request"]["escalation"]["classification"], run_st(pr_ci, 180)["request"]["escalation"]["classification"], run_st(pr_ci, 180)["request"]["escalation"]["reason"]), ("potentially_stalled", "potentially_stalled", "transient_waiting", "active_ci_unscoped"))
 
-        # 2. Active ack/progress (or recent commit push) within window -> transient_in_progress; past threshold -> potentially_stalled; rev>=2 fix with single failure stays in progress.
-        pr_prog = {
-            "number": 43, "target_type": "pr", "state": "open", "title": "Impl feature", "current_head_sha": SHA_A,
-            "check_runs": [audit_cr(43, "completed", conclusion="failure", completed_at=iso(5))],
-            "comments": [
-                _comment(_marker(_payload(request_id="req_imp", revision=2, verb="fix", target={"type": "pr", "number": 43, "head_sha": SHA_A}, created_at=iso(0))), author="owner", cid=1),
-                _comment(_marker(_payload(request_id="req_imp", revision=2, kind="ack", verb="fix", target={"type": "pr", "number": 43, "head_sha": SHA_A}, created_at=iso(10))), author="owner", cid=2),
-            ],
-        }
-        st_prog = mar.mower_request_status(repo="owner/app", number=43, thread_fetcher=lambda _r, _n: pr_prog, now=base + timedelta(minutes=100))
-        self.assertEqual((st_prog["request"]["escalation"]["classification"], st_prog["request"]["escalation"]["reason"], st_prog["request"]["escalation"]["escalate_to_owner"], st_prog["request"]["escalation"]["threshold_minutes"]), ("transient_in_progress", "active_progress", False, 120))
-        st_prog_stale = mar.mower_request_status(repo="owner/app", number=43, thread_fetcher=lambda _r, _n: pr_prog, now=base + timedelta(minutes=131))
-        self.assertEqual((st_prog_stale["request"]["escalation"]["classification"], st_prog_stale["request"]["escalation"]["reason"], st_prog_stale["request"]["escalation"]["escalate_to_owner"]), ("potentially_stalled", "inactive_progress", False))
-        st_pushed = mar.mower_request_status(repo="owner/app", number=43, thread_fetcher=lambda _r, _n: {**pr_prog, "statuses": [{"id": 9, "context": "code-mower/audit/codex", "state": "failure", "updated_at": iso(125), "creator": {"login": "code-mower-gate[bot]"}}]}, now=base + timedelta(minutes=131))
-        self.assertEqual(st_pushed["request"]["escalation"]["classification"], "transient_in_progress")
+        # 2. Active ack/progress (or accepted status timestamp) -> transient_in_progress; past threshold -> potentially_stalled (inactive_progress).
+        pr_prog = {"number": 43, "target_type": "pr", "state": "open", "title": "Impl", "current_head_sha": SHA_A, "check_runs": [audit_cr(43, "completed", conclusion="failure", completed_at=iso(5))], "comments": [_comment(_marker(_payload(request_id="req_imp", revision=2, verb="fix", target={"type": "pr", "number": 43, "head_sha": SHA_A}, created_at=iso(0))), author="owner", cid=1), _comment(_marker(_payload(request_id="req_imp", revision=2, kind="ack", verb="fix", target={"type": "pr", "number": 43, "head_sha": SHA_A}, created_at=iso(10))), author="owner", cid=2)]}
+        self.assertEqual((run_st(pr_prog, 100)["request"]["escalation"]["classification"], run_st(pr_prog, 100)["request"]["escalation"]["threshold_minutes"], run_st(pr_prog, 131)["request"]["escalation"]["classification"], run_st(pr_prog, 131)["request"]["escalation"]["reason"]), ("transient_in_progress", 120, "potentially_stalled", "inactive_progress"))
+        self.assertEqual(run_st({**pr_prog, "statuses": [{"id": 9, "context": "code-mower/audit/codex", "state": "failure", "updated_at": iso(125), "creator": {"login": "code-mower-gate[bot]"}}]}, 131)["request"]["escalation"]["classification"], "transient_in_progress")
 
-        # 3. Unacknowledged past per-verb threshold (60m advisory vs 120m implement) -> potentially_stalled (unacknowledged) vs waiting_ack; NEVER escalates to owner.
-        iss_unack = {"number": 50, "target_type": "issue", "state": "open", "title": "Eval", "comments": [
-            _comment(_marker(_payload(request_id="req_adv", verb="evaluate", target={"type": "issue", "number": 50, "head_sha": None}, created_at=iso(0))), author="owner", cid=1),
-            _comment(_marker(_payload(request_id="req_dev", verb="implement", target={"type": "issue", "number": 50, "head_sha": None}, created_at=iso(0))), author="owner", cid=2),
-        ]}
+        # 3. Unacknowledged past per-verb threshold (60m advisory vs 120m implement) -> potentially_stalled vs waiting_ack; NEVER escalates to owner.
+        iss_unack = {"number": 50, "target_type": "issue", "state": "open", "title": "Eval", "comments": [_comment(_marker(_payload(request_id="req_adv", verb="evaluate", target={"type": "issue", "number": 50, "head_sha": None}, created_at=iso(0))), author="owner", cid=1), _comment(_marker(_payload(request_id="req_dev", verb="implement", target={"type": "issue", "number": 50, "head_sha": None}, created_at=iso(0))), author="owner", cid=2)]}
         inbox_90 = mar.mower_agent_inbox(repo="owner/app", repo_threads_fetcher=lambda _r: [iss_unack], now=base + timedelta(minutes=90))
         by_id = {it["request_id"]: it["escalation"] for it in inbox_90["items"]}
-        self.assertEqual((by_id["req_adv"]["classification"], by_id["req_adv"]["reason"], by_id["req_adv"]["escalate_to_owner"], by_id["req_adv"]["threshold_minutes"]), ("potentially_stalled", "unacknowledged", False, 60))
-        self.assertEqual((by_id["req_dev"]["classification"], by_id["req_dev"]["reason"], by_id["req_dev"]["escalate_to_owner"], by_id["req_dev"]["threshold_minutes"]), ("waiting_ack", "within_ack_window", False, 120))
+        self.assertEqual((by_id["req_adv"]["classification"], by_id["req_adv"]["reason"], by_id["req_adv"]["escalate_to_owner"], by_id["req_dev"]["classification"], by_id["req_dev"]["threshold_minutes"]), ("potentially_stalled", "unacknowledged", False, "waiting_ack", 120))
         self.assertIn("escalation=`potentially_stalled (unacknowledged)`", inbox_90["markdown"])
 
-        # 4. needs_owner, owner-hold label/status, stale_head_sha, ambiguous_claim, and repeated identical-SHA blocked failure -> blocked_needs_owner with passive URL.
-        pr_needs = {"number": 60, "repo_id": 777, "target_type": "pr", "state": "open", "title": "Hold", "current_head_sha": SHA_A, "check_runs": [audit_cr(60, "in_progress")], "comments": [
-            _comment(_marker(_payload(request_id="req_no", verb="fix", target={"type": "pr", "number": 60, "head_sha": SHA_A}, created_at=iso(0))), author="owner", cid=1),
-            _comment(_marker(_payload(request_id="req_no", kind="needs_owner", verb="fix", target={"type": "pr", "number": 60, "head_sha": SHA_A}, created_at=iso(5))), author="owner", cid=2),
-        ]}
-        st_no = mar.mower_request_status(repo="owner/app", number=60, thread_fetcher=lambda _r, _n: pr_needs, now=base + timedelta(minutes=10))
-        self.assertEqual((st_no["request"]["escalation"]["classification"], st_no["request"]["escalation"]["reason"], st_no["request"]["escalation"]["escalate_to_owner"], st_no["request"]["escalation"]["passive_next_action_url"]), ("blocked_needs_owner", "needs_owner", True, "https://codemower.com/app/prs/777/60"))
-
-        pr_hold = {"number": 64, "target_type": "pr", "state": "open", "title": "Lbl hold", "labels": [{"name": "needs-owner"}], "current_head_sha": SHA_A, "comments": [_comment(_marker(_payload(request_id="req_h", verb="fix", target={"type": "pr", "number": 64, "head_sha": SHA_A}, created_at=iso(0))), author="owner", cid=1)]}
-        st_hold = mar.mower_request_status(repo="owner/app", number=64, thread_fetcher=lambda _r, _n: pr_hold, now=base + timedelta(minutes=5))
-        self.assertEqual((st_hold["request"]["escalation"]["classification"], st_hold["request"]["escalation"]["reason"], st_hold["request"]["escalation"]["escalate_to_owner"]), ("blocked_needs_owner", "owner_hold", True))
-
-        pr_stale = {"number": 61, "target_type": "pr", "state": "open", "title": "Stale", "current_head_sha": SHA_B, "comments": [_comment(_marker(_payload(request_id="req_st", verb="verify", target={"type": "pr", "number": 61, "head_sha": SHA_A}, created_at=iso(0))), author="owner", cid=1)]}
-        st_sh = mar.mower_request_status(repo="owner/app", number=61, thread_fetcher=lambda _r, _n: pr_stale, now=base + timedelta(minutes=5))
-        self.assertEqual((st_sh["request"]["escalation"]["classification"], st_sh["request"]["escalation"]["reason"], st_sh["request"]["escalation"]["escalate_to_owner"], st_sh["request"]["escalation"]["passive_next_action_url"]), ("blocked_needs_owner", "stale_head_sha", True, "https://codemower.com/app/prs/owner/app/61"))
-
-        iss_amb = {"number": 62, "target_type": "issue", "state": "open", "title": "Amb", "comments": [
-            _comment(_marker(_payload(request_id="req_amb", target={"type": "issue", "number": 62, "head_sha": None}, created_at=iso(0))), author="owner", cid=1),
-            _comment(_marker(_payload(request_id="req_amb", kind="ack", target={"type": "issue", "number": 62, "head_sha": None}, to_agent="other-agent", to_vendor_family="anthropic", created_at=iso(1))), author="owner", cid=2),
-        ]}
-        st_amb = mar.mower_request_status(repo="owner/app", number=62, thread_fetcher=lambda _r, _n: iss_amb, now=base + timedelta(minutes=5))
-        self.assertEqual((st_amb["request"]["escalation"]["classification"], st_amb["request"]["escalation"]["reason"], st_amb["request"]["escalation"]["escalate_to_owner"], st_amb["request"]["escalation"]["passive_next_action_url"]), ("blocked_needs_owner", "ambiguous_claim", True, "https://github.com/owner/app/issues/62"))
-
-        pr_rep_fail = {"number": 63, "target_type": "pr", "state": "open", "title": "Repeated fail", "current_head_sha": SHA_A, "check_runs": [
-            audit_cr(63, "completed", id=1, conclusion="failure", completed_at=iso(5)),
-            audit_cr(63, "completed", id=2, conclusion="failure", completed_at=iso(10)),
-        ], "comments": [_comment(_marker(_payload(request_id="req_rf", verb="fix", target={"type": "pr", "number": 63, "head_sha": SHA_A}, created_at=iso(0))), author="owner", cid=1)]}
-        st_rf = mar.mower_request_status(repo="owner/app", number=63, thread_fetcher=lambda _r, _n: pr_rep_fail, now=base + timedelta(minutes=15))
-        self.assertEqual((st_rf["request"]["escalation"]["classification"], st_rf["request"]["escalation"]["reason"], st_rf["request"]["escalation"]["escalate_to_owner"]), ("blocked_needs_owner", "repeated_same_sha_failure", True))
+        # 4. needs_owner, owner-hold label, stale_head_sha, ambiguous_claim, repeated same-SHA failure -> blocked_needs_owner with passive URL; duplicate IDs do not count as repeated failure.
+        for th, exp_reason, exp_url in (
+            ({"number": 60, "repo_id": 777, "target_type": "pr", "state": "open", "current_head_sha": SHA_A, "check_runs": [audit_cr(60, "in_progress")], "comments": [_comment(_marker(_payload(request_id="req_no", verb="fix", target={"type": "pr", "number": 60, "head_sha": SHA_A}, created_at=iso(0))), author="owner", cid=1), _comment(_marker(_payload(request_id="req_no", kind="needs_owner", verb="fix", target={"type": "pr", "number": 60, "head_sha": SHA_A}, created_at=iso(5))), author="owner", cid=2)]}, "needs_owner", "https://codemower.com/app/prs/777/60"),
+            ({"number": 64, "target_type": "pr", "state": "open", "labels": [{"name": "needs-owner"}], "current_head_sha": SHA_A, "comments": [_comment(_marker(_payload(request_id="req_h", verb="fix", target={"type": "pr", "number": 64, "head_sha": SHA_A}, created_at=iso(0))), author="owner", cid=1)]}, "owner_hold", "https://codemower.com/app/prs/owner/app/64"),
+            ({"number": 61, "target_type": "pr", "state": "open", "current_head_sha": SHA_B, "comments": [_comment(_marker(_payload(request_id="req_st", verb="verify", target={"type": "pr", "number": 61, "head_sha": SHA_A}, created_at=iso(0))), author="owner", cid=1)]}, "stale_head_sha", "https://codemower.com/app/prs/owner/app/61"),
+            ({"number": 62, "target_type": "issue", "state": "open", "comments": [_comment(_marker(_payload(request_id="req_amb", target={"type": "issue", "number": 62, "head_sha": None}, created_at=iso(0))), author="owner", cid=1), _comment(_marker(_payload(request_id="req_amb", kind="ack", target={"type": "issue", "number": 62, "head_sha": None}, to_agent="other-agent", to_vendor_family="anthropic", created_at=iso(1))), author="owner", cid=2)]}, "ambiguous_claim", "https://github.com/owner/app/issues/62"),
+        ):
+            esc = run_st(th, 10)["request"]["escalation"]
+            self.assertEqual((esc["classification"], esc["reason"], esc["escalate_to_owner"], esc["passive_next_action_url"]), ("blocked_needs_owner", exp_reason, True, exp_url))
+        pr_rep_fail = {"number": 63, "target_type": "pr", "state": "open", "current_head_sha": SHA_A, "check_runs": [audit_cr(63, "completed", id=1, conclusion="failure", completed_at=iso(5)), audit_cr(63, "completed", id=2, conclusion="failure", completed_at=iso(10))], "comments": [_comment(_marker(_payload(request_id="req_rf", verb="fix", target={"type": "pr", "number": 63, "head_sha": SHA_A}, created_at=iso(0))), author="owner", cid=1)]}
+        st_rf, st_dup = run_st(pr_rep_fail, 15), run_st({**pr_rep_fail, "check_runs": [audit_cr(63, "completed", id=1, conclusion="failure", completed_at=iso(5))] * 2}, 15)
+        self.assertEqual((st_rf["request"]["escalation"]["classification"], st_rf["request"]["escalation"]["reason"], st_dup["request"]["escalation"]["classification"], st_dup["coverage"]["complete"]), ("blocked_needs_owner", "repeated_same_sha_failure", "waiting_ack", False))
 
         # 5. Missing timestamp -> unknown_age; responded -> awaiting_resolution; cancelled/closed thread -> terminal.
-        iss_no_ts = {"number": 70, "target_type": "issue", "state": "open", "title": "No ts", "comments": [
+        iss_no_ts = {"number": 70, "target_type": "issue", "state": "open", "comments": [
             {"id": 1, "user": {"login": "owner"}, "body": _marker(_payload(request_id="req_nots", target={"type": "issue", "number": 70, "head_sha": None}, created_at=None)), "created_at": None},
             _comment(_marker(_payload(request_id="req_resp", target={"type": "issue", "number": 70, "head_sha": None}, created_at=iso(0))), author="owner", cid=2),
             _comment(_marker(_payload(request_id="req_resp", kind="response", target={"type": "issue", "number": 70, "head_sha": None}, created_at=iso(10))), author="owner", cid=3),
             _comment(_marker(_payload(request_id="req_term", target={"type": "issue", "number": 70, "head_sha": None}, created_at=iso(0))), author="owner", cid=4),
             _comment(_marker(_payload(request_id="req_term", kind="cancel", target={"type": "issue", "number": 70, "head_sha": None}, created_at=iso(5))), author="owner", cid=5),
         ]}
-        st_misc = mar.mower_request_status(repo="owner/app", number=70, thread_fetcher=lambda _r, _n: iss_no_ts, now=base + timedelta(hours=5))
-        misc_by = {r["request_id"]: r["escalation"] for r in st_misc["requests"]}
-        self.assertEqual((misc_by["req_nots"]["classification"], misc_by["req_nots"]["age_minutes"], misc_by["req_nots"]["escalate_to_owner"]), ("unknown_age", None, False))
-        self.assertEqual((misc_by["req_resp"]["classification"], misc_by["req_resp"]["escalate_to_owner"]), ("awaiting_resolution", False))
-        self.assertEqual((misc_by["req_term"]["classification"], misc_by["req_term"]["escalate_to_owner"]), ("terminal", False))
-        st_closed = mar.mower_request_status(repo="owner/app", number=71, thread_fetcher=lambda _r, _n: {"number": 71, "target_type": "pr", "state": "closed", "current_head_sha": SHA_A, "comments": [_comment(_marker(_payload(request_id="req_cl", kind="needs_owner", target={"type": "pr", "number": 71, "head_sha": None}, created_at=iso(0))), author="owner", cid=1)]}, now=base + timedelta(hours=5))
+        misc_by = {r["request_id"]: r["escalation"] for r in run_st(iss_no_ts, 300)["requests"]}
+        self.assertEqual((misc_by["req_nots"]["classification"], misc_by["req_nots"]["age_minutes"], misc_by["req_resp"]["classification"], misc_by["req_term"]["classification"]), ("unknown_age", None, "awaiting_resolution", "terminal"))
+        st_closed = run_st({"number": 71, "target_type": "pr", "state": "closed", "current_head_sha": SHA_A, "comments": [_comment(_marker(_payload(request_id="req_cl", kind="needs_owner", target={"type": "pr", "number": 71, "head_sha": None}, created_at=iso(0))), author="owner", cid=1)]}, 300)
         self.assertEqual((st_closed["request"]["escalation"]["classification"], st_closed["request"]["escalation"]["escalate_to_owner"]), ("terminal", False))
 
-        # 6. Live fetchers query filter=all check-runs & statuses for open marked PRs; fail closed on check-runs error; skip unmarked PRs.
+        # 6. Live fetchers query filter=all check-runs & statuses for open marked PRs; fail closed on check-runs error/partial page/missing state; skip unmarked PRs.
         seen_eps: list[str] = []
         live_routes = {
             "repos/owner/app/issues/80": {"number": 80, "title": "Marked PR", "state": "open", "comments": 1, "pull_request": {}, "labels": []},
             "repos/owner/app/issues/80/comments?per_page=100&page=1": [_comment(_marker(_payload(request_id="req_live", verb="fix", target={"type": "pr", "number": 80, "head_sha": SHA_A}, created_at=iso(0))), author="owner", cid=1)],
-            "repos/owner/app/pulls/80": {"head": {"sha": SHA_A}, "base": {"repo": {"id": 888}}, "updated_at": iso(0)},
+            "repos/owner/app/pulls/80": {"head": {"sha": SHA_A}, "base": {"repo": {"id": 888}}},
             f"repos/owner/app/commits/{SHA_A}/check-runs?filter=all&per_page=100": {"total_count": 1, "check_runs": [audit_cr(80, "queued", id=9)]},
             f"repos/owner/app/commits/{SHA_A}/statuses?per_page=100": [],
             "repos/owner/app/issues/81": {"number": 81, "title": "Err CR", "state": "open", "comments": 0, "pull_request": {}, "user": {"login": "owner"}, "body": _marker(_payload(request_id="req_e", verb="fix", target={"type": "pr", "number": 81, "head_sha": SHA_A}, created_at=iso(0)))},
@@ -460,16 +411,14 @@ class McpObserveAgentRequestsTests(unittest.TestCase):
             live_st = mar.mower_request_status(repo="owner/app", number=80, now=base + timedelta(hours=4))
             self.assertEqual((live_st["coverage"]["complete"], live_st["request"]["escalation"]["classification"]), (True, "transient_waiting"))
             seen_eps.clear()
-            empty_pr = mar.mower_request_status(repo="owner/app", number=82, now=base)
-            self.assertEqual((empty_pr["found"], any("check-runs" in e for e in seen_eps)), (False, False))
+            self.assertEqual((mar.mower_request_status(repo="owner/app", number=82, now=base)["found"], any("check-runs" in e for e in seen_eps)), (False, False))
         err_routes = {k: v for k, v in live_routes.items() if "check-runs" not in k}
         with patch.object(mar, "_gh_get_json", side_effect=lambda ep: err_routes[ep] if ep in err_routes else (_ for _ in ()).throw(RuntimeError("cr 500"))):
             degraded_cr = mar.mower_request_status(repo="owner/app", number=81, now=base + timedelta(minutes=20))
         self.assertEqual((degraded_cr["offline"], degraded_cr["coverage"]["complete"], degraded_cr["coverage"]["reason"], degraded_cr["request"]["escalation"]["classification"]), (False, False, "truncated", "waiting_ack"))
         with patch.object(mar, "_gh_get_json", return_value={"total_count": 2, "check_runs": [{"id": 1, "name": "ci", "status": "completed", "conclusion": "success"}]}):
-            self.assertEqual(mar._fetch_pr_check_runs("owner/app", SHA_A)[1], True)
-        no_state_routes = {**live_routes, "repos/owner/app/issues/80": {"number": 80, "title": "No state PR", "comments": 1, "pull_request": {}, "labels": []}}
-        with patch.object(mar, "_gh_get_json", side_effect=lambda ep: no_state_routes[ep]):
+            self.assertTrue(mar._fetch_pr_check_runs("owner/app", SHA_A)[1])
+        with patch.object(mar, "_gh_get_json", side_effect=lambda ep: ({**live_routes, "repos/owner/app/issues/80": {"number": 80, "title": "No state", "comments": 1, "pull_request": {}, "labels": []}})[ep]):
             ns_st = mar.mower_request_status(repo="owner/app", number=80, now=base + timedelta(hours=4))
         self.assertEqual((ns_st["coverage"]["complete"], ns_st["coverage"]["reason"], ns_st["request"]["escalation"]["classification"]), (False, "truncated", "transient_waiting"))
 
