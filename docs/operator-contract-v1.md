@@ -1,20 +1,30 @@
 # Operator contract v1
 
+> **Status: Machine-readable schemas and validator retired.** The legacy
+> `operator_contract_v1.py` validator, JSON schemas
+> (`operator_policy_v1.schema.json`, `operator_state_v1.schema.json`), and
+> fixture bundle (`operator_contract_v1.fixtures.json`) have been retired from
+> the `code_mower` package. This document is retained as a historical v1.7
+> product and authority boundary reference (including the no-default-merge
+> invariants referenced by `github_app/profiles.py`); references below to the
+> retired validator functions and fixtures describe that historical contract.
+
 This is the single authoritative product, authority, state, recovery, privacy,
 and failure contract for the Code Mower v1.7 single-tenant Operator. It freezes
 the boundary that later storage, service, GitHub App, Board, and provider work
 must implement. It does not provide an Operator loop, dispatch a provider, or
 grant a process permission to mutate anything.
 
-The machine-readable contract consists of
+Originally, the machine-readable contract shipped as
 `operator_policy_v1.schema.json`, `operator_state_v1.schema.json`, and
-`operator_contract_v1.fixtures.json` in the `code_mower` package. Every object
-is closed: an unknown field is invalid. A consumer must select behavior from
-the record's versioned `schema` value and fail closed on an unknown version.
-`operator_contract_v1.py` supplies the normative semantic checks for time,
-generation, and recovery transitions that portable JSON Schema cannot express.
-Consumers validate the closed record first and then apply those checks; schema
-validation alone does not grant authority.
+`operator_contract_v1.fixtures.json` in the `code_mower` package (now retired
+from the package; see the status note above). Every object was closed: an
+unknown field was invalid. A consumer had to select behavior from the record's
+versioned `schema` value and fail closed on an unknown version.
+`operator_contract_v1.py` (also retired) supplied the normative semantic checks
+for time, generation, and recovery transitions that portable JSON Schema cannot
+express. Consumers validated the closed record first and then applied those
+checks; schema validation alone never granted authority.
 
 The record versions are `code_mower.operatorPolicy.v1`,
 `code_mower.operatorQualification.v1`, `code_mower.operatorWorkItem.v1`,
