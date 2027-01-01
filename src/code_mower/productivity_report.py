@@ -200,6 +200,19 @@ def _parse_json_or_jsonl(text: str) -> object:
         return rows
 
 
+def _repo_slugs_match(event_repo: str, target_repo: str) -> bool:
+    left, right = event_repo.strip().casefold(), target_repo.strip().casefold()
+    return bool(left and right and left == right)
+
+
+def _event_matches_repo(event: Mapping[str, Any], target_repo: str) -> bool:
+    top_repo = str(event.get("repo_slug") or "").strip()
+    dim_repo = _dimension_text(event, "repo_slug")
+    if top_repo and dim_repo and not _repo_slugs_match(top_repo, dim_repo):
+        return False
+    return _repo_slugs_match(top_repo or dim_repo, target_repo)
+
+
 def _load_productivity_events(
     paths: Sequence[str | Path],
     *,
@@ -226,8 +239,7 @@ def _load_productivity_events(
             except CloudBundleError:
                 warnings.append(f"{display_name}: skipped invalid productivity_summary event")
                 continue
-            event_repo = str(validated.get("repo_slug") or _dimension_text(validated, "repo_slug")).strip()
-            if repo and event_repo and event_repo != repo:
+            if repo and not _event_matches_repo(validated, repo):
                 continue
             events.append(validated)
     events.sort(key=lambda event: str(event.get("created_at") or ""))
@@ -424,7 +436,7 @@ def _spend_summary(repo: str, path: Path) -> tuple[dict[str, Any], list[str]]:
     wall_seen = False
     for run in reviewer_spend.spend_runs(payload):
         run_repo = str(run.get("repo") or "").strip()
-        if run_repo and run_repo != repo:
+        if run_repo and repo and not _repo_slugs_match(run_repo, repo):
             filtered_rows += 1
             continue
         lane = str(run.get("lane") or "").strip() or "unknown"
@@ -948,7 +960,11 @@ def build_report(
         if isinstance(cloud.get("provided_metric_totals"), Mapping)
         else {}
     )
-    spend_available = bool(spend.get("available"))
+    spend_available = _has_spend_evidence(spend) or (
+        bool(spend.get("available"))
+        and int(spend.get("run_count") or 0) == 0
+        and not cloud_events
+    )
     board_history_available = bool(board_metrics.get("snapshot_count"))
     local_label_reviewer_count = (
         int(board_metrics.get("audit_pass_count") or 0)
@@ -1205,8 +1221,7 @@ def _has_repo_cloud_evidence(
     cloud_events: Sequence[Mapping[str, Any]],
 ) -> bool:
     for event in cloud_events:
-        event_repo = str(event.get("repo_slug") or _dimension_text(event, "repo_slug")).strip()
-        if event_repo != repo:
+        if not _event_matches_repo(event, repo):
             continue
         metrics = event.get("metrics")
         if isinstance(metrics, Mapping) and any(_number(v) is not None for v in metrics.values()):
@@ -1237,7 +1252,10 @@ def _evidence_block(
     reviewer_spend_ready = _has_spend_evidence(spend)
     cloud_events_ready = _has_repo_cloud_evidence(repo, cloud_events) if cloud_events else (
         int(cloud.get("event_count") or 0) > 0
-        and str((cloud.get("latest_dimensions") or {}).get("repo_slug") or "").strip() == repo
+        and _repo_slugs_match(
+            str((cloud.get("latest_dimensions") or {}).get("repo_slug") or ""),
+            repo,
+        )
     )
     missing: list[str] = []
     steps: list[str] = []

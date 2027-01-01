@@ -878,6 +878,17 @@ def main(argv: list[str] | None = None) -> int:
     if raw_argv == ["--help-all"]:
         print(_top_level_help(show_all=True), end="")
         return 0
+    if raw_argv[0] == "board":
+        print(
+            "error: 'code-mower board' was retired; use 'code-mower mcp serve' "
+            "(Observe MCP) or https://codemower.com/app instead. "
+            "To remove a previously installed macOS Board LaunchAgent, run: "
+            "launchctl bootout \"gui/$(id -u)/ai.codemower.board.<PORT>\" 2>/dev/null || true; "
+            "rm -f ~/Library/LaunchAgents/ai.codemower.board.<PORT>.plist "
+            "(see docs/board-service-lifecycle.md).",
+            file=sys.stderr,
+        )
+        return 2
 
     parser = argparse.ArgumentParser(prog="code-mower", add_help=False)
     parser.add_argument("-h", "--help", action="store_true")

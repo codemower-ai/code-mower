@@ -37,6 +37,12 @@ class CliCoreSurfaceTests(unittest.TestCase):
         self.assertNotIn("board", cli.CORE_COMMANDS)
         self.assertNotIn("board", cli.COMMAND_HANDLERS)
         self.assertNotIn("board", cli.COMMAND_DESCRIPTIONS)
+        with redirect_stderr(StringIO()) as err, redirect_stdout(StringIO()) as out:
+            self.assertEqual(cli.main(["board", "service", "remove"]), 2)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("code-mower board", err.getvalue())
+        self.assertIn("launchctl bootout", err.getvalue())
+        self.assertIn("ai.codemower.board.", err.getvalue())
         self.assertIs(cli.FIRST_USER_COMMANDS, cli.CORE_COMMANDS)
         self.assertEqual(cli.OPTIONAL_INTEGRATION_COMMANDS, OPTIONAL)
         legacy = cli._legacy_internal_commands()
