@@ -285,7 +285,7 @@ code-mower doctor --packaged-starter --repo owner/repo --gate-app-id <app-id> --
 
 ## Slimmed v2 Core CLI Surface
 
-`code-mower --help` lists the 13 core commands:
+`code-mower --help` lists the 12 core commands:
 
 | Command | Purpose |
 | --- | --- |
@@ -299,7 +299,6 @@ code-mower doctor --packaged-starter --repo owner/repo --gate-app-id <app-id> --
 | `upgrade` | Orchestrate a full Day-2 fleet upgrade (`code-mower upgrade --fleet`, verifying `PATH` CLI shadowing). |
 | `gate` | Explain a PR's current gate verdict or record an audit decision. |
 | `replay` | Run read-only local retroactive PR replay on recent commits. |
-| `board` | Serve, record, or manage a persistent local lane visibility board. |
 | `mcp` | Run the read-only MCP server or look up sanitized local audit verdicts. |
 | `smoke` | Verify end-to-end red -> fixed -> green seeded-defect gate enforcement. |
 

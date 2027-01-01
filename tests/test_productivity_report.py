@@ -400,10 +400,50 @@ class ProductivityReportTests(TestCase):
         self.assertEqual(report["status"], "warn")
         self.assertFalse(report["source"]["board_events"]["available"])
         self.assertIsNone(report["metrics"]["reviewer_run_count"])
-        self.assertIn("board serve", report["next_action"])
-        self.assertIn("board record", report["next_action"])
+        self.assertIn("code-mower stats", report["next_action"])
+        self.assertIn("code-mower lanes status", report["next_action"])
+        self.assertNotIn("code-mower board", report["next_action"])
         self.assertIn(lane_status.LOCAL_PATH_REDACTION, serialized)
         self.assertNotIn(str(Path(tmp)), serialized)
+
+    def test_cloud_events_match_repo_case_insensitively_and_reject_conflicts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mixed = _productivity_event(
+                event_id="evt-mixed",
+                created_at="2026-09-03T12:00:00+00:00",
+                metrics={"reviewer_run_count": 4},
+                dimensions={"repo_slug": "Owner/Repo"},
+            )
+            mixed["repo_slug"] = "Owner/Repo"
+            conflicting = _productivity_event(
+                event_id="evt-conflict",
+                created_at="2026-09-03T12:05:00+00:00",
+                metrics={"reviewer_run_count": 99},
+                dimensions={"repo_slug": "other/repo"},
+            )
+            conflicting["repo_slug"] = "owner/repo"
+            spend_path = root / "reviewer-spend.json"
+            spend_path.write_text(
+                json.dumps({"schema": "code_mower.reviewerSpend.v1", "runs": [{"repo": "owner/repo"}]}) + "\n",
+                encoding="utf-8",
+            )
+            event_path = _write_cloud_events(root, [mixed, conflicting])
+
+            report = productivity_report.build_report(
+                repo="owner/repo",
+                repo_path=root,
+                spend_path=spend_path,
+                cloud_event_paths=[event_path],
+                now=NOW,
+            )
+
+        self.assertEqual(report["status"], "pass")
+        self.assertTrue(report["evidence"]["ready"])
+        self.assertTrue(report["evidence"]["cloud_events"])
+        self.assertFalse(report["evidence"]["reviewer_spend"])
+        self.assertEqual(report["source"]["cloud_productivity"]["event_count"], 1)
+        self.assertEqual(report["metrics"]["reviewer_run_count"], 4)
 
     def test_live_remote_zero_takes_precedence_over_historical_snapshot(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

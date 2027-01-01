@@ -20,7 +20,6 @@ SRC_DIR = REPO_ROOT / "src"
 DEFERRED_MODULES = (
     "code_mower.github_app",
     "code_mower.github_app.cli",
-    "code_mower.board",
     "code_mower.doctor_fleet",
     "code_mower.upgrade",
     "code_mower.worker_service",
@@ -69,7 +68,8 @@ class CliLazyImportsTests(unittest.TestCase):
                 )
 
     def test_lazy_attribute_resolution_and_missing_attribute(self) -> None:
-        self.assertEqual(cli.code_mower_board.__name__, "code_mower.board")
+        self.assertFalse(hasattr(cli, "code_mower_board"))
+        self.assertEqual(cli.code_mower_replay.__name__, "code_mower.replay")
         self.assertEqual(cli.code_mower_github_app.__name__, "code_mower.github_app.cli")
         self.assertEqual(cli.code_mower_worker_service.__name__, "code_mower.worker_service")
         self.assertTrue(cli.REFERENCE_PROVIDERS)
@@ -95,12 +95,12 @@ class CliLazyImportsTests(unittest.TestCase):
                 self.assertTrue(callable(getattr(getattr(cli, attr_name), entrypoint)))
 
     def test_mock_patch_on_lazy_attributes_intercepts_dispatch_and_restores(self) -> None:
-        fake_board = SimpleNamespace(main=mock.Mock(return_value=17))
-        with mock.patch("code_mower.cli.code_mower_board", fake_board):
-            self.assertIs(cli.code_mower_board, fake_board)
-            self.assertEqual(cli.main(["board", "status", "--json"]), 17)
-        fake_board.main.assert_called_once_with(["status", "--json"])
-        self.assertEqual(cli.code_mower_board.__name__, "code_mower.board")
+        fake_replay = SimpleNamespace(main=mock.Mock(return_value=17))
+        with mock.patch("code_mower.cli.code_mower_replay", fake_replay):
+            self.assertIs(cli.code_mower_replay, fake_replay)
+            self.assertEqual(cli.main(["replay", "--last", "3", "--json"]), 17)
+        fake_replay.main.assert_called_once_with(["--last", "3", "--json"])
+        self.assertEqual(cli.code_mower_replay.__name__, "code_mower.replay")
 
         fake_worker = SimpleNamespace(main=mock.Mock(return_value=23))
         with mock.patch.object(cli, "code_mower_worker_service", fake_worker):
@@ -108,9 +108,9 @@ class CliLazyImportsTests(unittest.TestCase):
         fake_worker.main.assert_called_once_with(["status"])
         self.assertEqual(cli.code_mower_worker_service.__name__, "code_mower.worker_service")
 
-        with mock.patch("code_mower.cli.code_mower_board.main", return_value=29) as patched_main:
-            self.assertEqual(cli.main(["board", "status"]), 29)
-        patched_main.assert_called_once_with(["status"])
+        with mock.patch("code_mower.cli.code_mower_replay.main", return_value=29) as patched_main:
+            self.assertEqual(cli.main(["replay", "--last", "1"]), 29)
+        patched_main.assert_called_once_with(["--last", "1"])
 
     def test_classify_ci_scope_parses_cli_non_opaquely(self) -> None:
         spec = importlib.util.spec_from_file_location(
@@ -130,8 +130,9 @@ class CliLazyImportsTests(unittest.TestCase):
         )
         self.assertFalse(opaque)
         self.assertEqual(prefixes, set())
-        self.assertIn("code_mower.board", imports)
-        self.assertNotIn("code_mower.board", top_imports)
+        self.assertNotIn("code_mower.board", imports)
+        self.assertIn("code_mower.worker_service", imports)
+        self.assertNotIn("code_mower.worker_service", top_imports)
         self.assertIn("code_mower.integration_plugins", top_imports)
 
 

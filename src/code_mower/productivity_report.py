@@ -200,7 +200,24 @@ def _parse_json_or_jsonl(text: str) -> object:
         return rows
 
 
-def _load_productivity_events(paths: Sequence[str | Path]) -> tuple[list[dict[str, Any]], list[str]]:
+def _repo_slugs_match(event_repo: str, target_repo: str) -> bool:
+    left, right = event_repo.strip().casefold(), target_repo.strip().casefold()
+    return bool(left and right and left == right)
+
+
+def _event_matches_repo(event: Mapping[str, Any], target_repo: str) -> bool:
+    top_repo = str(event.get("repo_slug") or "").strip()
+    dim_repo = _dimension_text(event, "repo_slug")
+    if top_repo and dim_repo and not _repo_slugs_match(top_repo, dim_repo):
+        return False
+    return _repo_slugs_match(top_repo or dim_repo, target_repo)
+
+
+def _load_productivity_events(
+    paths: Sequence[str | Path],
+    *,
+    repo: str = "",
+) -> tuple[list[dict[str, Any]], list[str]]:
     events: list[dict[str, Any]] = []
     warnings: list[str] = []
     for raw_path in paths:
@@ -218,9 +235,13 @@ def _load_productivity_events(paths: Sequence[str | Path]) -> tuple[list[dict[st
             if str(candidate.get("event_type") or "") != PRODUCTIVITY_EVENT_TYPE:
                 continue
             try:
-                events.append(validate_cloud_event(dict(candidate)))
+                validated = validate_cloud_event(dict(candidate))
             except CloudBundleError:
                 warnings.append(f"{display_name}: skipped invalid productivity_summary event")
+                continue
+            if repo and not _event_matches_repo(validated, repo):
+                continue
+            events.append(validated)
     events.sort(key=lambda event: str(event.get("created_at") or ""))
     return events, warnings
 
@@ -415,7 +436,7 @@ def _spend_summary(repo: str, path: Path) -> tuple[dict[str, Any], list[str]]:
     wall_seen = False
     for run in reviewer_spend.spend_runs(payload):
         run_repo = str(run.get("repo") or "").strip()
-        if run_repo and run_repo != repo:
+        if run_repo and repo and not _repo_slugs_match(run_repo, repo):
             filtered_rows += 1
             continue
         lane = str(run.get("lane") or "").strip() or "unknown"
@@ -930,7 +951,7 @@ def build_report(
         }
     )
     spend, spend_warnings = _spend_summary(repo, reviewer_spend_path)
-    cloud_events, cloud_warnings = _load_productivity_events(cloud_event_paths)
+    cloud_events, cloud_warnings = _load_productivity_events(cloud_event_paths, repo=repo)
     cloud = _cloud_summary(cloud_events)
     providers = _provider_scorecards(spend=spend, cloud_events=cloud_events)
     cloud_latest = cloud.get("latest_metrics") if isinstance(cloud.get("latest_metrics"), Mapping) else {}
@@ -939,7 +960,11 @@ def build_report(
         if isinstance(cloud.get("provided_metric_totals"), Mapping)
         else {}
     )
-    spend_available = bool(spend.get("available"))
+    spend_available = _has_spend_evidence(spend) or (
+        bool(spend.get("available"))
+        and int(spend.get("run_count") or 0) == 0
+        and not cloud_events
+    )
     board_history_available = bool(board_metrics.get("snapshot_count"))
     local_label_reviewer_count = (
         int(board_metrics.get("audit_pass_count") or 0)
@@ -998,6 +1023,7 @@ def build_report(
         store_available=bool(store_report.get("available")),
         spend=spend,
         cloud=cloud,
+        cloud_events=cloud_events,
     )
 
     metrics = {
@@ -1061,14 +1087,7 @@ def build_report(
         ),
         "reviewer_wall_seconds": spend.get("wall_seconds"),
     }
-    has_productivity_signal = any(
-        value not in (None, "", 0)
-        for value in [
-            board_metrics.get("snapshot_count"),
-            spend.get("run_count"),
-            cloud.get("event_count"),
-        ]
-    )
+    has_productivity_signal = bool(evidence.get("ready"))
     status = "pass" if has_productivity_signal else "warn"
     next_action = _next_action(
         repo=repo,
@@ -1076,6 +1095,7 @@ def build_report(
         board_metrics=board_metrics,
         spend=spend,
         cloud=cloud,
+        evidence=evidence,
     )
     return {
         "schema": PRODUCTIVITY_REPORT_SCHEMA,
@@ -1152,6 +1172,7 @@ def _next_action(
     board_metrics: Mapping[str, Any],
     spend: Mapping[str, Any],
     cloud: Mapping[str, Any],
+    evidence: Mapping[str, Any] | None = None,
 ) -> str:
     status_action = ""
     if current_status:
@@ -1166,16 +1187,46 @@ def _next_action(
         "active_lane_count"
     ):
         return status_action
-    if not board_metrics.get("snapshot_count"):
+    has_board = bool(evidence.get("board_history")) if evidence is not None else bool(board_metrics.get("snapshot_count"))
+    has_spend = bool(evidence.get("reviewer_spend")) if evidence is not None else _has_spend_evidence(spend)
+    has_cloud = bool(evidence.get("cloud_events")) if evidence is not None else bool(cloud.get("event_count"))
+    if not (has_board or has_spend or has_cloud):
         return (
-            f"run code-mower board serve --repo {repo} --record-events to build "
-            f"local history, or code-mower board record --repo {repo} for one snapshot"
+            f"run code-mower stats --repo {repo} or code-mower lanes status --repo {repo} "
+            "for live repository metrics (local Board recording was retired); "
+            "optionally supply reviewer spend rows or --cloud-event PATH"
         )
-    if not spend.get("run_count"):
+    if not has_spend:
         return "optionally capture reviewer spend rows from audit wrappers for cost/latency completeness"
-    if not cloud.get("event_count"):
+    if not has_cloud:
         return "optionally add productivity_summary event files with --cloud-event PATH to compare release windows"
     return "continue supervised loop and compare the next report window"
+
+
+def _has_spend_evidence(spend: Mapping[str, Any]) -> bool:
+    if int(spend.get("run_count") or 0) <= 0:
+        return False
+    verdict_count = (
+        int(spend.get("audit_pass_count") or 0)
+        + int(spend.get("audit_blocked_count") or 0)
+        + int(spend.get("infra_failure_count") or 0)
+    )
+    return verdict_count > 0 or any(
+        spend.get(key) is not None for key in ("wall_seconds", "cost_usd", "total_tokens")
+    )
+
+
+def _has_repo_cloud_evidence(
+    repo: str,
+    cloud_events: Sequence[Mapping[str, Any]],
+) -> bool:
+    for event in cloud_events:
+        if not _event_matches_repo(event, repo):
+            continue
+        metrics = event.get("metrics")
+        if isinstance(metrics, Mapping) and any(_number(v) is not None for v in metrics.values()):
+            return True
+    return False
 
 
 def _evidence_block(
@@ -1185,28 +1236,34 @@ def _evidence_block(
     store_available: bool,
     spend: Mapping[str, Any],
     cloud: Mapping[str, Any],
+    cloud_events: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """Separate command success from evidence readiness.
 
     Code Mower is local-first and cloud is optional: useful local Board
-    history alone makes a report ready. Reviewer spend and cloud events are
-    optional completeness enhancements that improve coverage but never block
-    readiness.
+    history, substantive reviewer spend rows, or repo-matching cloud
+    productivity events with numeric metrics make a report ready.
     Empty or partial evidence stays a successful command; this additive block
-    explicitly reports the coverage level, the per-source flags, and the
-    Board recording and event-store next steps needed to fill the gaps.
+    explicitly reports the coverage level, per-source flags, and live next
+    steps needed to fill remaining gaps.
     """
 
     board_history = bool(store_available) and int(board_metrics.get("snapshot_count") or 0) > 0
-    reviewer_spend_ready = int(spend.get("run_count") or 0) > 0
-    cloud_events_ready = int(cloud.get("event_count") or 0) > 0
+    reviewer_spend_ready = _has_spend_evidence(spend)
+    cloud_events_ready = _has_repo_cloud_evidence(repo, cloud_events) if cloud_events else (
+        int(cloud.get("event_count") or 0) > 0
+        and _repo_slugs_match(
+            str((cloud.get("latest_dimensions") or {}).get("repo_slug") or ""),
+            repo,
+        )
+    )
     missing: list[str] = []
     steps: list[str] = []
     if not board_history:
         missing.append("board history")
         steps.append(
-            f"run code-mower board serve --repo {repo} --record-events to build "
-            f"local history, or code-mower board record --repo {repo} for one snapshot"
+            f"local Board history recording was retired; run code-mower stats --repo {repo} "
+            "for live repository metrics"
         )
     if not reviewer_spend_ready:
         missing.append("reviewer spend")
@@ -1225,11 +1282,16 @@ def _evidence_block(
         coverage = "empty"
     else:
         coverage = "partial"
-    ready = board_history
+    ready = board_history or reviewer_spend_ready or cloud_events_ready
     if coverage == "complete":
         detail = "board history, reviewer spend, and cloud events are all present"
     elif ready:
-        detail = "local board history is present; optional enhancements (" + ", ".join(missing) + " missing): " + "; ".join(steps)
+        prefix = (
+            "local board history is present"
+            if board_history
+            else "local/supplied evidence is present"
+        )
+        detail = f"{prefix}; optional enhancements (" + ", ".join(missing) + " missing): " + "; ".join(steps)
     else:
         detail = "insufficient evidence (" + ", ".join(missing) + " missing): " + "; ".join(steps)
     return {

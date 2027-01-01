@@ -211,9 +211,9 @@ promotion requirements.
 - **One-command verification.** `code-mower smoke` seeds a defect and verifies
   its fix offline by default (`red -> fixed -> green`). On a self-hosted worker,
   `code-mower worker smoke` runs provider smoke probes.
-- **13 core CLI commands** appear in `code-mower --help` (`init`, `doctor`,
+- **12 core CLI commands** appear in `code-mower --help` (`init`, `doctor`,
   `policy`, `preflight`, `council`, `app`, `worker`, `upgrade`, `gate`,
-  `replay`, `board`, `mcp`, and `smoke`). Use `code-mower --help-all` for
+  `replay`, `mcp`, and `smoke`). Use `code-mower --help-all` for
   advanced and lazy-loaded integrations such as `slack`, `tracker`,
   `context-graph`, `cloud`, and `calibration`.
 - **PR-size guardrails.** `preflight` warns above 75% of the line budget and

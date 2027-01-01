@@ -187,7 +187,8 @@ class ProductivityEvidenceTests(TestCase):
         self.assertEqual(evidence["coverage"], "empty")
         self.assertEqual(evidence["missing"], ["board history", "reviewer spend", "cloud events"])
         self.assertIn("insufficient evidence", evidence["detail"])
-        self.assertIn("board record", evidence["detail"])
+        self.assertIn("code-mower stats", evidence["detail"])
+        self.assertNotIn("code-mower board", evidence["detail"])
         self.assertIn("Evidence:", text)
         self.assertIn("insufficient evidence", text)
 
@@ -219,11 +220,74 @@ class ProductivityEvidenceTests(TestCase):
             )
 
         evidence = report["evidence"]
-        self.assertFalse(evidence["ready"])
+        self.assertTrue(evidence["ready"])
         self.assertEqual(evidence["coverage"], "partial")
         self.assertTrue(evidence["reviewer_spend"])
         self.assertFalse(evidence["board_history"])
         self.assertEqual(evidence["missing"], ["board history", "cloud events"])
+        self.assertNotIn("code-mower board", evidence["detail"])
+        self.assertNotIn("reviewer-spend.json", evidence["detail"])
+
+    def test_empty_spend_rows_and_other_repo_cloud_events_do_not_establish_readiness(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spend_path = root / "reviewer-spend.json"
+            spend_path.write_text(
+                json.dumps({"schema": reviewer_spend.SPEND_SCHEMA, "runs": [{"repo": "owner/repo"}]}) + "\n",
+                encoding="utf-8",
+            )
+            cloud_path = root / "other-repo-events.json"
+            cloud_path.write_text(
+                json.dumps({
+                    "productivity_summary_events": [{
+                        "schema": "code_mower.benchmarkEvent.v1",
+                        "event_id": "other-repo-evt",
+                        "event_type": "productivity_summary",
+                        "created_at": NOW.isoformat().replace("+00:00", "Z"),
+                        "repo_slug": "other/repo",
+                        "team_id": "team",
+                        "install_id": "install",
+                        "source": "fixture",
+                        "provider": "code-mower",
+                        "lens": "productivity",
+                        "status": "observed",
+                        "tool": {
+                            "role": "reporter", "tool_name": "code-mower", "tool_version": "1.0.1",
+                            "provider": "code-mower", "model": "", "model_source": "not_applicable",
+                            "version_source": "package_version", "integration": "cli",
+                            "runtime_environment": "local",
+                        },
+                        "metrics": {"reviewer_run_count": 3},
+                        "dimensions": {
+                            "productivity_schema": "code_mower.productivityMetrics.v1",
+                            "repo_slug": "other/repo",
+                            "window_start": "2026-09-03T10:00:00Z",
+                            "window_end": "2026-09-03T12:00:00Z",
+                            "window_granularity": "release",
+                            "aggregation_subject": "repo",
+                            "aggregation_key": "other/repo",
+                            "release": "v1.0.0",
+                        },
+                    }]
+                }) + "\n",
+                encoding="utf-8",
+            )
+            report = productivity_report.build_report(
+                repo="owner/repo",
+                repo_path=root,
+                spend_path=spend_path,
+                cloud_event_paths=[cloud_path],
+                now=NOW,
+            )
+
+        evidence = report["evidence"]
+        self.assertFalse(evidence["ready"])
+        self.assertFalse(evidence["reviewer_spend"])
+        self.assertFalse(evidence["cloud_events"])
+        self.assertEqual(evidence["coverage"], "empty")
+        self.assertEqual(report["status"], "warn")
+        self.assertEqual(report["source"]["cloud_productivity"]["event_count"], 0)
+        self.assertIn("code-mower stats", report["next_action"])
 
     def test_local_board_history_alone_is_ready_without_cloud_or_spend(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

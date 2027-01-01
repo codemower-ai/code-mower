@@ -376,15 +376,15 @@ Top-level report fields include:
   cost/token availability, infra-failure counts, and advisory promotion caveats
   pointing to `docs/lane-promotion-policy.md`;
 - `evidence`: command success separated from evidence readiness. Code Mower
-  is local-first and cloud is optional: `ready` is true when useful local
-  Board history is present, even without reviewer spend or cloud events.
-  Reviewer spend and cloud events are optional completeness enhancements
-  that improve coverage but never block readiness. Per-source `board_history`,
+  is local-first and cloud is optional: `ready` is true when any local or
+  supplied evidence source (historical local Board history, reviewer spend, or
+  cloud productivity events) is present. Per-source `board_history`,
   `reviewer_spend`, and `cloud_events` flags stay explicit, `coverage`
   distinguishes `empty`, `partial`, and `complete`, `missing` names the
-  absent sources, and `detail` gives the Board recording and event-store
-  next steps. Empty or partial evidence stays a successful command with
-  `status` and `next_action` unchanged; and
+  absent sources, and `detail` points operators to live `code-mower stats` and
+  remaining evidence inputs (local Board recording was retired). Empty or
+  partial evidence stays a successful command with `status` and `next_action`
+  unchanged; and
 - `next_action`: a concise operator action suitable for an epic status comment.
 
 Missing metrics are encoded as JSON `null` and mean unknown, not zero. A missing

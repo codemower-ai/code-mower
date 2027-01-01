@@ -331,7 +331,7 @@ class DoctorSupervisedPilotTests(unittest.TestCase):
             "supervised_pilot.readiness",
         ])
         self.assertEqual(checks[0].detail["pilot_mode"], "manual")
-        self.assertEqual(checks[2].status, "warn")
+        self.assertEqual(checks[2].status, "skip")
 
 
 if __name__ == "__main__":
