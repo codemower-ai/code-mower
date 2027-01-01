@@ -355,8 +355,11 @@ known-blocked evidence satisfies the
 
 ## Local Status And Board
 
-`lanes status` is the concise terminal view. The optional Board serves the same
-redacted metadata on loopback:
+`lanes status` is the concise terminal view. For live agent and operator
+visibility, configure `code-mower mcp serve` in your MCP client (Observe MCP)
+or open the hosted web dashboard at <https://codemower.com/app>. The legacy
+local Board CLI is being retired in favor of Observe MCP and
+<https://codemower.com/app>:
 
 ```bash
 code-mower lanes status --repo OWNER/REPO
@@ -364,39 +367,21 @@ code-mower productivity report --repo OWNER/REPO
 code-mower board serve --repo OWNER/REPO
 ```
 
-Plain `board serve` is read-only. Add `--record-events` to append throttled,
-metadata-only local history:
+Legacy Board history and diagnostic subcommands remain documented while the
+legacy CLI is retired:
 
 ```bash
 code-mower board serve --repo OWNER/REPO --record-events
 code-mower board record --repo OWNER/REPO
-code-mower board events
 code-mower board doctor --repo OWNER/REPO
 code-mower board reset --repo OWNER/REPO --yes
 ```
 
-The Board includes the owner queue, reviewer verdict history and spend/latency
-when those local inputs exist. It binds to loopback only. Local paths are
-redacted by default. The Board does not upload data.
-
-To keep one Board running across logout and reboot, install it as a persistent
-local service. macOS is the supported platform, through launchd; every other
-platform refuses rather than calling a transient process a service:
-
-```bash
-code-mower board service render --repo OWNER/REPO --repo-path . --port 5332
-code-mower board service install --repo OWNER/REPO --repo-path . --port 5332
-code-mower board service status --json
-code-mower board service restart --repo OWNER/REPO --repo-path . --port 5332
-code-mower board service remove --repo OWNER/REPO --yes
-```
-
-`render` prints the exact definition before anything is applied. `board stop
---repo OWNER/REPO` resolves one exact known binding and refuses an ambiguous,
-duplicate, or contradicting selection, and it refuses a port a keepalive-managed
-service would immediately reclaim. See
-[Board Service Lifecycle](https://github.com/codemower-ai/code-mower/blob/main/docs/board-service-lifecycle.md) for the serving gate,
-delayed health, and the fail-closed refusals.
+The legacy Board includes the owner queue, reviewer verdict history and
+spend/latency when those local inputs exist. It binds to loopback only. Local
+paths are redacted by default. The Board does not upload data. For historical
+reference on the retired persistent macOS service wrapper, see
+[Board Service Lifecycle](https://github.com/codemower-ai/code-mower/blob/main/docs/board-service-lifecycle.md).
 
 ## Optional Cloud Sharing
 

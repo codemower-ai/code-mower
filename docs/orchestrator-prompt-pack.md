@@ -125,11 +125,9 @@ role admission still runs before either mode; an ineligible host reports the
 diagnostic and hands orchestration to a qualified host rather than rendering a
 brief under an unqualified identity.
 
-Then run code-mower lanes status --repo OWNER/REPO and, when useful, start or
-check the local Board with code-mower board serve --repo OWNER/REPO. Verify
-Board versions with code-mower board list --repo OWNER/REPO --json, the
-known listener's /api/identity or /api/status response, or code-mower board
-service status --json.
+Then run code-mower lanes status --repo OWNER/REPO for the terminal snapshot,
+and use code-mower mcp serve (Observe MCP) or https://codemower.com/app for
+live fleet visibility (the legacy local Board CLI is retired).
 
 If any step needs the owner, stop with a numbered click-list. Include exact
 GitHub URLs, token names, scopes, secret/variable destinations, and a
@@ -146,8 +144,8 @@ cloud data contract. Never upload source, raw diffs, transcripts, issue body
 text, raw stdout/stderr, auth output, local paths, token values, or secrets.
 
 Finish with a concise report: install method, version, role, doctor status,
-lanes status next action, Board URL if local to you, tests or checks run,
-anything blocked, and recommended next step.
+lanes status next action, tests or checks run, anything blocked, and
+recommended next step.
 ```
 
 ## Claude Code Adoption Orchestrator

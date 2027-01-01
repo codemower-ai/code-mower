@@ -40,7 +40,9 @@ not know the original reference repos.
   opt-in metadata-only `adoption_run` cloud reporting. v1.4.2 adds the
   work-first Board views, provider-neutral remote lifecycle observations, exact
   local work observations, repository-aware `board stop --repo`, and the
-  macOS-only persistent Board service (`code-mower board service`); v1.4.1's
+  macOS-only persistent Board service (the legacy local Board CLI is now
+  retired in favor of `code-mower mcp serve` Observe MCP and
+  <https://codemower.com/app>); v1.4.1's
   optional local Graphify repository-graph provider remains available and
   outside the base dependency set.
 - The README now shows a shortened `doctor --adoption --repo OWNER/REPO`

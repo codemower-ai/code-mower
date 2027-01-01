@@ -50,9 +50,12 @@ Ask each user to run:
 code-mower init --easy
 code-mower doctor --adoption --repo OWNER/REPO --json
 code-mower lanes status --repo OWNER/REPO
-code-mower board serve --repo OWNER/REPO
 code-mower next-steps --profile recommended
 ```
+
+For live fleet visibility, configure `code-mower mcp serve` in an MCP client
+(Observe MCP) or open <https://codemower.com/app>; the legacy local Board CLI
+is retired.
 
 Then ask them to generate a starter report:
 
