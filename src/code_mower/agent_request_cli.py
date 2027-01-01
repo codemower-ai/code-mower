@@ -83,7 +83,7 @@ def _has_secret_or_path(text: str) -> bool:
     return False
 
 
-def _extract_marker_blocks_and_prose(body: str) -> tuple[list[tuple[str, dict[str, Any]]], str]:
+def _extract_marker_blocks_and_prose(body: str) -> tuple[list[tuple[str, dict[str, Any]]], tuple[str, ...]]:
     blocks, parts, pos, n = [], [], 0, len(body)
     while pos < n:
         if (idx := body.find(ar.MARKER_BASE_PREFIX, pos)) == -1:
@@ -102,10 +102,13 @@ def _extract_marker_blocks_and_prose(body: str) -> tuple[list[tuple[str, dict[st
                 except ValueError:
                     pass
         pos = end + len(ar.MARKER_SUFFIX)
-    return blocks, " ".join(" ".join(parts).split())
+    norm_parts = [p.replace("\r\n", "\n").replace("\r", "\n").strip("\n") for p in parts]
+    while norm_parts and not norm_parts[-1]:
+        norm_parts.pop()
+    return blocks, tuple(norm_parts)
 
 
-def _canonical_raw_sig(raw_obj: Mapping[str, Any], prose: str) -> tuple[str, str]:
+def _canonical_raw_sig(raw_obj: Mapping[str, Any], prose: tuple[str, ...]) -> tuple[str, tuple[str, ...]]:
     return json.dumps({k: v for k, v in raw_obj.items() if k != "created_at" and v is not None}, sort_keys=True, separators=(",", ":")), prose
 
 
@@ -265,7 +268,7 @@ def build_agent_request_envelope(spec: AgentRequestSpec, *, fleet_config: Path |
     _fail_if(ar._has_html_delim(payload), "embedded_html_comment_delimiter", "payload contains forbidden HTML delimiters")
     payload_json = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
     _fail_if(len(payload_json.encode("utf-8")) > ar.MAX_MARKER_PAYLOAD_BYTES, "payload_too_large", f"envelope exceeds {ar.MAX_MARKER_PAYLOAD_BYTES} bytes")
-    prose = spec.message.strip() if isinstance(spec.message, str) and spec.message.strip() else _default_prose(payload)
+    prose = spec.message.replace("\r\n", "\n").replace("\r", "\n").strip("\n") if isinstance(spec.message, str) and spec.message.strip() else _default_prose(payload)
     comment_body = f"{prose}\n\n{ar.MARKER_V1_PREFIX}\n{payload_json}\n{ar.MARKER_SUFFIX}"
     parsed = ar.parse_agent_request_markers(comment_body, author=_ROUNDTRIP_AUTHOR, trusted_authors=(_ROUNDTRIP_AUTHOR,))
     if parsed.invalid_markers or len(parsed.records) != 1:
@@ -289,7 +292,7 @@ def run_agent_request(
     if not apply:
         return _base_result(record, comment_body, status="preview", applied=False)
     rid = record.request_id
-    _fail_if(record.kind == "request" and record.verb == "implement" and not human_authorized, "human_authorization_required", "create --verb implement refuses --apply without --human-authorized", request_id=rid)
+    _fail_if(record.kind in {"request", "supersede"} and record.verb == "implement" and not human_authorized, "human_authorization_required", f"{spec.action} --verb implement refuses --apply without --human-authorized", request_id=rid)
     try:
         eff_actor = current_actor.strip().lower() if isinstance(current_actor, str) and current_actor.strip() else None
         if eff_actor is None and (actor_fetcher is not None or post_comment is None):
@@ -322,13 +325,18 @@ def run_agent_request(
             actual_type = thread.get("target_type") if isinstance(thread, Mapping) else None
             _fail_if(actual_type != record.target.type, "target_type_mismatch", f"target #{record.target.number} is {actual_type!r}; pass --target-type {actual_type or 'issue|pr'}", request_id=rid)
             existing_items = thread.get("comments") if isinstance(thread, Mapping) else None
-            if live_head_sha is None and isinstance(thread, Mapping) and isinstance(thread.get("current_head_sha"), str):
-                live_head_sha = thread["current_head_sha"]
+            thread_head = thread.get("current_head_sha") if isinstance(thread, Mapping) and isinstance(thread.get("current_head_sha"), str) else None
+            if thread_head is not None:
+                norm_thread, th_ok = ar._norm_sha40(thread_head, required=True)
+                _fail_if(not th_ok or norm_thread is None, "github_api_error", "thread returned invalid current_head_sha", request_id=rid)
+                norm_caller, caller_ok = ar._norm_sha40(live_head_sha, required=False)
+                _fail_if(live_head_sha is not None and (not caller_ok or norm_caller != norm_thread), "stale_head_sha", "caller current_head_sha conflicts with live PR head SHA", request_id=rid)
+                live_head_sha = norm_thread
         if not isinstance(existing_items, Sequence) or isinstance(existing_items, (str, bytes)):
             raise RuntimeError("unexpected comments collection during idempotent pre-check")
 
         cand_blocks, cand_prose = _extract_marker_blocks_and_prose(comment_body)
-        cand_sig, matching_comment = _canonical_raw_sig(cand_blocks[0][1], cand_prose), None
+        cand_sig, matching_comment, existing_supersedes = _canonical_raw_sig(cand_blocks[0][1], cand_prose), None, []
         for item in existing_items:
             if not isinstance(item, Mapping) or not isinstance(item.get("body"), str):
                 raise RuntimeError("malformed comment entry during idempotent pre-check")
@@ -336,9 +344,13 @@ def run_agent_request(
             blocks, item_prose = _extract_marker_blocks_and_prose(item["body"])
             for block, raw_obj in blocks:
                 parsed = ar.parse_agent_request_markers(block, author=author, trusted_authors=trusted_set, comment_id=item.get("id"), comment_created_at=created_at, agents=agents_map or None)
-                if not parsed.records or parsed.records[0].dedup_key != record.dedup_key:
+                if not parsed.records:
                     continue
                 ex = parsed.records[0]
+                if ex.kind == "supersede" and ex.request_id == record.request_id and (ex.repo.lower(), ex.target.type, ex.target.number) == (record.repo.lower(), record.target.type, record.target.number):
+                    existing_supersedes.append(ex)
+                if ex.dedup_key != record.dedup_key:
+                    continue
                 if record.kind != "request" and (ex.from_agent, ex.verb, ex.to_vendor_family) != (record.from_agent, record.verb, record.to_vendor_family):
                     continue
                 if _canonical_raw_sig(raw_obj, item_prose) != cand_sig:
@@ -347,16 +359,23 @@ def run_agent_request(
 
         if matching_comment is not None:
             return _base_result(record, comment_body, status="already_posted", applied=False, idempotent_noop=True, comment_id=matching_comment.get("id"), comment_url=matching_comment.get("html_url"))
-        eff_head = record.target.head_sha if record.verb == "verify" and record.target.type == "issue" else live_head_sha
-        cur = ar.reconstruct_agent_requests(existing_items, repo=record.repo, target_type=record.target.type, target_number=record.target.number, current_head_sha=eff_head, trusted_authors=trusted_set, agents=agents_map or None).by_id(record.request_id)
+        cur = ar.reconstruct_agent_requests(existing_items, repo=record.repo, target_type=record.target.type, target_number=record.target.number, current_head_sha=live_head_sha, trusted_authors=trusted_set, agents=agents_map or None).by_id(record.request_id)
         if record.kind == "request":
             if cur is not None and any(r.kind == "request" for r in cur.records) and cur.revision >= record.revision:
                 return _base_result(record, comment_body, status="conflicting_duplicate", applied=False, idempotent_noop=False)
             if record.verb in ar.HEAD_SHA_REQUIRED_VERBS and record.target.type == "pr":
                 _fail_if(live_head_sha is None or record.target.head_sha != live_head_sha, "stale_head_sha", f"{record.verb} on a PR requires --head-sha matching live PR head", request_id=rid)
+            sup_pairs = {(record.from_agent, record.to_agent)} | ({(cur.from_agent, cur.to_agent)} if cur is not None else set())
+            for sup in existing_supersedes:
+                _fail_if(sup.revision > record.revision and (sup.from_agent, sup.to_agent) in sup_pairs, "conflicting_supersede", f"revision {record.revision} is already superseded by revision {sup.revision}", request_id=rid)
+                if sup.revision == record.revision:
+                    _fail_if((sup.from_agent, sup.to_agent, sup.to_vendor_family, sup.verb) != (record.from_agent, record.to_agent, record.to_vendor_family, record.verb), "conflicting_supersede", "cannot post new revision 'request' that conflicts with existing supersede marker", request_id=rid)
+                    _fail_if(record.verb in ar.HEAD_SHA_REQUIRED_VERBS and sup.target.head_sha != record.target.head_sha, "stale_head_sha", "cannot post new revision 'request' with head_sha differing from existing supersede marker", request_id=rid)
         elif record.kind == "supersede":
             ok_sup = cur is not None and any(r.kind == "request" for r in cur.records) and cur.state not in ar.TERMINAL_STATES and record.revision > cur.revision and (cur.from_agent, cur.to_agent) == (record.from_agent, record.to_agent)
             _fail_if(not ok_sup, "invalid_supersede", "supersede requires an active originating request with lower revision and matching agents", request_id=rid)
+            if record.verb in ar.HEAD_SHA_REQUIRED_VERBS and record.target.type == "pr":
+                _fail_if(live_head_sha is None or record.target.head_sha != live_head_sha, "stale_head_sha", f"{record.verb} on a PR requires --head-sha matching live PR head", request_id=rid)
         elif record.kind in {"ack", "progress", "response", "decline", "needs_owner", "cancel"}:
             sha_ok = cur is not None and (record.verb not in ar.HEAD_SHA_REQUIRED_VERBS or (cur.target.head_sha == record.target.head_sha and (record.kind != "response" or record.target.type != "pr" or (live_head_sha is not None and (record.resolved_head_sha == live_head_sha if record.verb == "fix" else record.target.head_sha == live_head_sha)))))
             ok_comp = cur is not None and any(r.kind == "request" for r in cur.records) and cur.state not in ar.TERMINAL_STATES and not (record.kind in {"ack", "progress"} and cur.state == "needs_owner") and sha_ok and (cur.revision, cur.verb, cur.from_agent, cur.to_agent, cur.to_vendor_family) == (record.revision, record.verb, record.from_agent, record.to_agent, record.to_vendor_family)
@@ -365,9 +384,12 @@ def run_agent_request(
                 _fail_if(record.seq <= (max_seq := max((r.seq for r in cur.records if r.kind == "progress" and r.seq is not None), default=0)), "stale_progress_seq", f"progress --seq {record.seq} must exceed {max_seq}", request_id=rid)
         elif record.kind == "resolve":
             sim_item = {"id": 2**52, "user": {"login": eff_actor or sorted(trusted_set)[0]}, "body": comment_body, "created_at": "9999-12-31T23:59:59Z"}
-            after = ar.reconstruct_agent_requests([*existing_items, sim_item], repo=record.repo, target_type=record.target.type, target_number=record.target.number, current_head_sha=eff_head, trusted_authors=trusted_set, agents=agents_map or None).by_id(record.request_id)
+            after = ar.reconstruct_agent_requests([*existing_items, sim_item], repo=record.repo, target_type=record.target.type, target_number=record.target.number, current_head_sha=live_head_sha, trusted_authors=trusted_set, agents=agents_map or None).by_id(record.request_id)
             ok_resolve = after is not None and after.cleanly_resolved and (after.revision, after.verb, after.from_agent, after.to_agent, after.to_vendor_family) == (record.revision, record.verb, record.from_agent, record.to_agent, record.to_vendor_family)
-            _fail_if(not ok_resolve, "missing_response", "cannot post 'resolve' unless lifecycle reader cleanly resolves against live thread state", request_id=rid)
+            if not ok_resolve:
+                reason = "unknown_head_sha" if after is not None and "unknown_head_sha" in after.anomalies else "missing_response"
+                msg = "cannot post 'resolve' without a live current_head_sha matching the verification target" if reason == "unknown_head_sha" else "cannot post 'resolve' unless lifecycle reader cleanly resolves against live thread state"
+                raise AgentRequestCliError(reason, msg, request_id=rid)
         posted = (post_comment or _gh_post_issue_comment)(record.repo, record.target.number, comment_body)
         return _base_result(record, comment_body, status="posted", applied=True, idempotent_noop=False, comment_id=posted.get("id"), comment_url=decisions._validate_comment_url(posted))
     except AgentRequestCliError:
