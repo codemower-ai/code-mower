@@ -6,7 +6,7 @@ run configured tools, and post back to GitHub when explicitly configured.
 
 ## Supported Versions
 
-Security fixes target the latest published 4.x release (current release line: v4.2.1) and `main`.
+Security fixes target the latest published 4.x release (current release line: v4.2.2) and `main`.
 Users should upgrade to the newest patch release before reporting a
 vulnerability that may already be fixed.
 
@@ -41,7 +41,7 @@ Good reports include:
   keep code local, remote endpoints cannot.
 - Cloud bundle/export commands are opt-in and produce inspectable artifacts
   before upload.
-- Hosted Slack is opt-in. `v4.2.1` retains the basic Slack control surface
+- Hosted Slack is opt-in. `v4.2.2` retains the basic Slack control surface
   introduced in `v1.5.0`, limited to one private workspace, exact
   member/repository/private-channel bindings, and the bot `commands` scope; it
   has no message-history, posting, file, email, event-subscription, or

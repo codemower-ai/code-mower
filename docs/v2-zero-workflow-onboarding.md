@@ -2,7 +2,7 @@
 
 This guide takes a cold adopter from an unprotected repository to an enforced
 `code-mower/gate` merge bar in under 15 minutes, without copying control-plane
-workflows into the repository. Verify the v4.2.1 tag and `code-mower==4.2.1` on
+workflows into the repository. Verify the v4.2.2 tag and `code-mower==4.2.2` on
 the selected index before following [Install And Bootstrap](install.md).
 For prepublication work, use the [contributor checkout](install.md#contributor-checkout).
 The direction behind these defaults is in
@@ -80,7 +80,7 @@ which sets `ci_required: false`). For an existing repository on legacy
 `code-mower.yml`, migrate to `.code-mower/policy.yml` via `code-mower init`,
 verify Check Run reviewer coverage, and remove legacy `code-mower.yml` and
 copied Code Mower workflows before
-upgrading an enforced Cloud Gate instance to `v4.2.1` (`v4.0+` Cloud Gate drops
+upgrading an enforced Cloud Gate instance to `v4.2.2` (`v4.0+` Cloud Gate drops
 v1 `code-mower.yml` parsing).
 
 Set `version: 2`. The six controls are `preset`, `blocking`, `lanes`,
@@ -362,8 +362,8 @@ code-mower worker service restart
 code-mower worker service install --control-plane-url https://<your-gate-host> --lanes codex,claude
 
 # Orchestrate a Day-2 fleet upgrade from a workstation with SSH + CODE_MOWER_WORKER_TOKEN (globally drains worker pool '*' before upgrading the SSH worker):
-code-mower upgrade --fleet --worker-host <worker-host> --version 4.2.1
-code-mower upgrade --fleet --worker-host <worker-host> --version 4.2.1 --apply
+code-mower upgrade --fleet --worker-host <worker-host> --version 4.2.2
+code-mower upgrade --fleet --worker-host <worker-host> --version 4.2.2 --apply
 
 # Upgrade code-mower directly on the worker host and restart the LaunchAgent:
 code-mower worker self-update --apply
