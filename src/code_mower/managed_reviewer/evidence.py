@@ -79,7 +79,7 @@ def _validate_envelope_payload(payload: Mapping[str, Any]) -> str | None:
         (_valid_entity_id(payload["installation_id"]), "invalid_binding:installation_id"),
         (_valid_entity_id(payload["repository_id"]), "invalid_binding:repository_id"),
         (is_strict_int(payload["pr_number"]) and payload["pr_number"] > 0, "invalid_binding:pr_number"),
-        (isinstance(payload["head_sha"], str) and bool(_SHA_RE.fullmatch(payload["head_sha"])), "invalid_binding:head_sha"),
+        (isinstance(payload["head_sha"], str) and bool((_FULL_SHA_RE if eval_kind == "historical_replay" else _SHA_RE).fullmatch(payload["head_sha"])), "invalid_binding:head_sha"),
         (isinstance(payload["diff_identity"], str) and bool(_SHA256_RE.fullmatch(payload["diff_identity"])), "invalid_binding:diff_identity"),
         (isinstance(lane, str) and lane in PROVIDER_LANES, "invalid_binding:lane"),
         (isinstance(eval_kind, str) and eval_kind in VALID_EVALUATION_KINDS, "invalid_binding:evaluation_kind"),

@@ -226,8 +226,8 @@ class ManagedReviewerHTTPServer(ThreadingHTTPServer):
 
     allow_reuse_address, daemon_threads = True, True
 
-    def __init__(self, config: ManagedReviewerConfig, *, token_provider: TokenProvider | None = None, github_transport: HttpTransport = default_http_transport, llm_transport: HttpTransport = default_http_transport, clock: Callable[[], float] = time.time, bind_port: int | None = None) -> None:
-        self.config, self._token_provider, self._github_transport, self._llm_transport, self._clock = config, token_provider, github_transport, llm_transport, clock
+    def __init__(self, config: ManagedReviewerConfig, *, token_provider: TokenProvider | None = None, replay_token_provider: TokenProvider | None = None, github_transport: HttpTransport = default_http_transport, llm_transport: HttpTransport = default_http_transport, clock: Callable[[], float] = time.time, bind_port: int | None = None) -> None:
+        self.config, self._token_provider, self._replay_token_provider, self._github_transport, self._llm_transport, self._clock = config, token_provider, replay_token_provider, github_transport, llm_transport, clock
         self._review_lock, self._replay_lock, self._seen_s2s = threading.Lock(), threading.Lock(), {}
         super().__init__((config.host, config.port if bind_port is None else bind_port), _ManagedReviewerHandler)
 
@@ -310,10 +310,10 @@ class ManagedReviewerHTTPServer(ThreadingHTTPServer):
         selection = select_managed_lanes(builder_vendors=req["builder_vendors"], evaluation_kind="historical_replay", available_providers=self.config.available_providers)
         if selection.status != "ok":
             return 200, {"ok": False, "status": "blocked", "reason": selection.reason, **meta, "envelopes": []}
-        if self._token_provider is None and (not self.config.github_app_id or not self.config.github_app_private_key):
+        if self._replay_token_provider is None and (not self.config.github_app_id or not self.config.github_app_private_key):
             return 503, {"ok": False, "error": "github_app_unconfigured"}
         try:
-            gh_token = self._token_provider(req["installation_id"], req["repository_id"], req["repo_full_name"]) if self._token_provider is not None else mint_scoped_replay_read_token(
+            gh_token = self._replay_token_provider(req["installation_id"], req["repository_id"], req["repo_full_name"]) if self._replay_token_provider is not None else mint_scoped_replay_read_token(
                 app_id=self.config.github_app_id, private_key_pem=self.config.github_app_private_key,
                 installation_id=req["installation_id"], repository_id=req["repository_id"],
                 repo_full_name=req["repo_full_name"], api_base=self.config.github_api_base, transport=self._github_transport, clock=self._clock,

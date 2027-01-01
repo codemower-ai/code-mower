@@ -288,17 +288,22 @@ def _patch_matches_line_counts(raw_patch: str, entry: Mapping[str, Any]) -> bool
     if add == 0 and dele == 0:
         return raw_patch == ""
     in_hunk = False
-    counted_add = counted_del = exp_old = exp_new = hunk_old = hunk_new = 0
+    counted_add = counted_del = exp_old = exp_new = hunk_old = hunk_new = prev_old_end = prev_new_end = cum_delta = 0
     lines = (raw_patch[:-1] if raw_patch.endswith("\n") else raw_patch).split("\n")
     for line in lines:
         if m := _HUNK_HEADER_RE.match(line):
-            if in_hunk and (hunk_old != exp_old or hunk_new != exp_new):
+            old_start, next_old = int(m.group(1)), int(m.group(2)) if m.group(2) is not None else 1
+            new_start, next_new = int(m.group(3)), int(m.group(4)) if m.group(4) is not None else 1
+            if (next_old == 0 and next_new == 0) or (next_old > 0 and old_start < 1) or (next_new > 0 and new_start < 1):
                 return False
-            exp_old = int(m.group(2)) if m.group(2) is not None else 1
-            exp_new = int(m.group(4)) if m.group(4) is not None else 1
-            if exp_old == 0 and exp_new == 0:
+            if in_hunk and (hunk_old != exp_old or hunk_new != exp_new or old_start < prev_old_end or new_start < prev_new_end):
                 return False
-            in_hunk, hunk_old, hunk_new = True, 0, 0
+            zero_adj = 1 if next_old == 0 else (-1 if next_new == 0 else 0)
+            if new_start - old_start != cum_delta + zero_adj:
+                return False
+            in_hunk, exp_old, exp_new, hunk_old, hunk_new = True, next_old, next_new, 0, 0
+            prev_old_end, prev_new_end = old_start + next_old, new_start + next_new
+            cum_delta += next_new - next_old
         elif not in_hunk:
             return False
         elif line.startswith("+"):
@@ -355,7 +360,6 @@ class _DiffAcc:
     total_bytes: int = 0
     estimated_tokens: int = 0
     redactions: int = 0
-    saw_head_ref: bool = False
 
     def fail(self, reason: str) -> CollectedDiff:
         return CollectedDiff("incomplete", reason, (), len(self.skipped_paths), self.total_bytes, self.estimated_tokens, self.redactions, None, self.head_sha, tuple(sorted(self.skipped_paths)), self.base_sha)
@@ -378,18 +382,14 @@ class _DiffAcc:
                     refs = parse_qs(urlparse(contents_url).query).get("ref")
                 except ValueError:
                     return self.fail("diff_unavailable")
-                if refs:
-                    ref_low = refs[0].lower()
-                    if ref_low not in (self.removed_refs if st == "removed" else self.other_refs):
-                        return self.fail("diff_unavailable")
-                    if st != "removed" and ref_low == self.head_sha.lower():
-                        self.saw_head_ref = True
+                if refs and refs[0].lower() not in (self.removed_refs if st == "removed" else self.other_refs):
+                    return self.fail("diff_unavailable")
             self.seen_files.add(fn)
             if is_ignored_diff_path(fn, entry):
                 self.skipped_paths.append(fn)
                 continue
             raw_patch = entry.get("patch")
-            zero_change = st in {"renamed", "added", "removed", "modified", "changed"} and all(is_strict_int(entry.get(k)) and entry.get(k) == 0 for k in ("changes", "additions", "deletions"))
+            zero_change = st in {"renamed", "modified"} and all(is_strict_int(entry.get(k)) and entry.get(k) == 0 for k in ("changes", "additions", "deletions"))
             if raw_patch is None:
                 if not zero_change:
                     return self.fail("omitted_patch")
@@ -527,7 +527,7 @@ def collect_api_compare_diff(
     if resp.status_code != 200 or not isinstance(payload, Mapping):
         return fail("diff_unavailable")
     status, bc = payload.get("status"), payload.get("base_commit")
-    if ("status" in payload and (not isinstance(status, str) or status not in _COMPARE_STATUSES)) or not (isinstance(bc, Mapping) and isinstance(bc.get("sha"), str) and bc["sha"].lower() == base_sha.lower()):
+    if not (isinstance(status, str) and status in _COMPARE_STATUSES and isinstance(bc, Mapping) and isinstance(bc.get("sha"), str) and bc["sha"].lower() == base_sha.lower()):
         return fail("diff_unavailable")
     if "truncated" in payload and payload["truncated"] is not False:
         return fail("diff_truncated" if payload["truncated"] is True else "diff_unavailable")
@@ -537,32 +537,32 @@ def collect_api_compare_diff(
     if not isinstance(files, list) or len(files) >= MAX_GITHUB_COMPARE_FILES:
         return fail("too_many_files" if isinstance(files, list) else "diff_unavailable")
 
-    base_p, head_verified = urlparse(api_base), False
+    base_p, has_url = urlparse(api_base), False
     if "url" in payload:
         raw_u = payload["url"]
         cand = urlparse(raw_u) if isinstance(raw_u, str) and is_https_url(raw_u) else None
         exp_path = f"{base_p.path.rstrip('/')}/repos/{owner}/{repo}/compare/{base_sha}...{head_sha}".lower()
         if cand is None or (cand.scheme, cand.netloc) != (base_p.scheme, base_p.netloc) or cand.path.lower() != exp_path or cand.params or cand.query or cand.fragment:
             return fail("diff_unavailable")
-        head_verified = True
-    total_commits = payload.get("total_commits")
-    if "total_commits" in payload and (not is_strict_int(total_commits) or total_commits < 0):
+        has_url = True
+    commits, total_commits = payload.get("commits"), payload.get("total_commits")
+    if not isinstance(commits, list) or not is_strict_int(total_commits) or total_commits < len(commits) or any(not isinstance(c, Mapping) or not isinstance(c.get("sha"), str) or not _FULL_SHA_RE.fullmatch(c["sha"]) for c in commits):
         return fail("diff_unavailable")
-    if "commits" in payload:
-        commits = payload["commits"]
-        if not isinstance(commits, list) or any(not isinstance(c, Mapping) or not isinstance(c.get("sha"), str) or not _FULL_SHA_RE.fullmatch(c["sha"]) for c in commits) or (total_commits is not None and total_commits < len(commits)) or (not commits and files):
+    if total_commits > len(commits):
+        return fail("diff_truncated")
+    ahead_by, behind_by = payload.get("ahead_by"), payload.get("behind_by")
+    if ("ahead_by" in payload and (not is_strict_int(ahead_by) or ahead_by != total_commits)) or ("behind_by" in payload and (not is_strict_int(behind_by) or (behind_by != 0 if status in {"ahead", "identical"} else behind_by <= 0))):
+        return fail("diff_unavailable")
+    if commits:
+        if commits[-1]["sha"].lower() != head_sha.lower() or status in {"identical", "behind"} or base_sha.lower() == head_sha.lower():
             return fail("diff_unavailable")
-        if commits and (total_commits is None or total_commits == len(commits)):
-            if commits[-1]["sha"].lower() != head_sha.lower():
-                return fail("diff_unavailable")
-            head_verified = True
-    if files and (status in {"identical", "behind"} or total_commits == 0 or base_sha.lower() == head_sha.lower()):
+    elif files or status not in {"identical", "behind"} or not has_url or (status == "identical" and base_sha.lower() != head_sha.lower()):
         return fail("diff_unavailable")
     mb_sha: str | None = None
     if "merge_base_commit" in payload:
         mb = payload["merge_base_commit"]
-        if not (isinstance(mb, Mapping) and isinstance(mb.get("sha"), str) and _FULL_SHA_RE.fullmatch(mb["sha"])):
+        if not (isinstance(mb, Mapping) and isinstance(mb.get("sha"), str) and _FULL_SHA_RE.fullmatch(mb["sha"])) or (status == "ahead" and mb["sha"].lower() != base_sha.lower()):
             return fail("diff_unavailable")
         mb_sha = mb["sha"]
     acc = _DiffAcc(head_sha, base_sha, max_diff_bytes, max_files, max_input_tokens, frozenset({head_sha.lower(), base_sha.lower(), *({mb_sha.lower()} if mb_sha else set())}), frozenset({head_sha.lower()}))
-    return acc.ingest(files) or (acc.finalize() if (head_verified or acc.saw_head_ref) else acc.fail("diff_unavailable"))
+    return acc.ingest(files) or acc.finalize()
