@@ -650,6 +650,26 @@ class McpObserveOverlapTests(unittest.TestCase):
                 (2, 1, 1, 0, 0),
             )
 
+    def test_p2_02_clean_checkout_empty_target_paths_guidance_vs_non_empty_clear(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            c1, _, cfg, _ = _setup_two_clones(root)
+            empty_clean = ov.check_overlap(workspace_root=c1, mode="auto", fleet_config=cfg, open_prs_fetcher=lambda _: [], env={})
+            self.assertEqual(
+                (empty_clean["schema_version"], empty_clean["ok"], empty_clean["advisory"], empty_clean["status"], empty_clean["target_paths"], empty_clean["coverage"]["complete"]),
+                ("1.0", True, True, "clear", [], True),
+            )
+            self.assertEqual(
+                empty_clean["advisory_note"],
+                "No changed paths to evaluate. Supply planned paths (mode='planned', paths=[...]) before starting a new assignment.",
+            )
+            non_empty_clean = ov.check_overlap(workspace_root=c1, mode="planned", paths=["src/unclaimed.py"], fleet_config=cfg, open_prs_fetcher=lambda _: [], env={})
+            self.assertEqual((non_empty_clean["status"], non_empty_clean["target_paths"], non_empty_clean["coverage"]["complete"]), ("clear", ["src/unclaimed.py"], True))
+            self.assertEqual(
+                non_empty_clean["advisory_note"],
+                "No overlapping paths detected across all registered clones, worktrees, branches, and open PRs (advisory).",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

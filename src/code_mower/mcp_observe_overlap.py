@@ -693,7 +693,14 @@ def check_overlap(*, repo: str | None = None, workspace_root: str | Path | None 
 
     complete = (not scan_had_errors) and (scanned_count == registered_count) and (registered_count > 0) and open_prs_checked
     status = "overlap_detected" if overlaps else ("clear" if complete else "incomplete_coverage")
-    note = ("Overlapping paths detected (advisory)." if complete else "Overlapping paths detected; coverage is incomplete so additional collisions may exist.") if overlaps else ("No overlapping paths detected across all registered clones, worktrees, branches, and open PRs (advisory)." if complete else "Coverage is incomplete; cannot emit an unconditional all-clear.")
+    if overlaps:
+        note = "Overlapping paths detected (advisory)." if complete else "Overlapping paths detected; coverage is incomplete so additional collisions may exist."
+    elif complete and not target_paths:
+        note = "No changed paths to evaluate. Supply planned paths (mode='planned', paths=[...]) before starting a new assignment."
+    elif complete:
+        note = "No overlapping paths detected across all registered clones, worktrees, branches, and open PRs (advisory)."
+    else:
+        note = "Coverage is incomplete; cannot emit an unconditional all-clear."
     return {"schema_version": MCP_OBSERVE_SCHEMA_VERSION, "ok": True, "status": status, "advisory": True, "advisory_note": note, "mode": mode, "target_source": target_source, "repo": target_repo, "target_paths": target_paths, "overlaps": overlaps, "coverage": {"registered_clones": registered_count, "scanned_clones": scanned_count, "fully_scanned_clones": scanned_count, "partially_scanned_clones": partially_scanned_count, "invalid_worktrees": invalid_worktrees_count, "open_prs_checked": open_prs_checked, "complete": complete, "warnings": list(dict.fromkeys(warnings))}}
 
 

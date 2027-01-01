@@ -27,7 +27,7 @@ MOWER_CHECK_OVERLAP_TOOL = _obs_tool("mower_check_overlap", "Advisory read-only 
 MOWER_WORK_IN_PROGRESS_TOOL = _obs_tool("mower_work_in_progress", "Advisory read-only cross-repo WIP summary across registered clones, worktrees, active branches, and open PRs.", {"repo": _S("Optional single owner/repo slug."), "repos": _REPOS, "workspace_root": _S("Optional absolute non-symlink git workspace path.")}, open_world=True)
 MOWER_FLEET_HEALTH_TOOL = _obs_tool("mower_fleet_health", "Strictly passive read-only fleet health summary (skip_smoke=True; never runs live smoke tests).", {}, open_world=True)
 MOWER_INSIGHTS_TOOL = _obs_tool("mower_insights", "Read-only 30-day live gate evaluation metrics excluding historical_replay and raw blocking-rate ranking.", {"window_days": {"type": "integer", "minimum": 1, "maximum": 365, "description": "Lookback window in days (1-365, default 30)."}})
-MOWER_AGENT_INBOX_TOOL = _obs_tool("mower_agent_inbox", "Read-only list of code_mower.agentRequest.v1 items filtered by agent_id/vendor_family, repo, and lifecycle state (schema 1.1).", {"agent_id": _S("Optional logical agent_id or canonical vendor_family filter."), "repo": _S("Optional owner/repo slug (defaults to fleet repos)."), "state": _S("Optional lifecycle state filter (default open; supports all, open, requested, acknowledged, in_progress, responded, needs_owner, resolved, declined, superseded, cancelled).")}, open_world=True)
+MOWER_AGENT_INBOX_TOOL = _obs_tool("mower_agent_inbox", "Read-only list of code_mower.agentRequest.v1 items filtered by agent_id/vendor_family, repo, and lifecycle state (schema 1.1).", {"agent_id": _S("Optional logical agent_id or canonical vendor_family filter."), "repo": _S("Optional owner/repo slug (defaults to fleet repos)."), "state": _S("Optional lifecycle state filter (default open; supports all, open, requested, acknowledged, in_progress, responded, needs_owner, resolved, declined, superseded, cancelled)."), "cursor": _S("Optional opaque pagination cursor returned by pagination.next_cursor."), "max_threads_per_repo": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Optional max threads scanned per repo in one call (1-100, default 50)."}}, open_world=True)
 MOWER_REQUEST_STATUS_TOOL = _obs_tool("mower_request_status", "Read-only lifecycle reconstruction, ack/response trail, anomalies, identity_assurance, and exact-HEAD validity for a GitHub Issue or PR (schema 1.1).", {"repo": _S("Optional owner/repo slug (resolved from workspace if omitted)."), "number": {"type": "integer", "minimum": 1, "description": "Positive GitHub Issue or PR number."}, "request_id": _S("Optional request_id to filter on the thread."), "workspace_root": _S("Optional workspace path to resolve repo when omitted.")}, ("number",), open_world=True)
 OBSERVE_TOOLS: tuple[dict[str, Any], ...] = (MOWER_CONTEXT_TOOL, MOWER_NEEDS_YOU_TOOL, MOWER_FLEET_PRS_TOOL, MOWER_PR_STATUS_TOOL, MOWER_CHECK_OVERLAP_TOOL, MOWER_WORK_IN_PROGRESS_TOOL, MOWER_FLEET_HEALTH_TOOL, MOWER_INSIGHTS_TOOL, MOWER_AGENT_INBOX_TOOL, MOWER_REQUEST_STATUS_TOOL)
 
@@ -276,8 +276,10 @@ def _handle_check_overlap(server: Any, args: dict[str, Any]) -> dict[str, Any]:
         _bad_input(str(exc))
     cov, slug, status = res.get("coverage") or {}, res.get("repo"), str(res.get("status") or "incomplete_coverage")
     note = str(res.get("advisory_note") or res.get("remediation") or "Coverage is incomplete; cannot emit an unconditional all-clear.")
+    empty_clear = bool(res.get("ok")) and not (res.get("target_paths") or ()) and not (res.get("overlaps") or ()) and bool(cov.get("complete"))
+    target_lines = ["- Target paths: 0 (no changed paths evaluated — supply `mode='planned'` with `paths=[...]` before starting unrelated new work)"] if empty_clear else []
     hit_lines = [f"- `{_safe_md_token(o.get('source_kind'), max_chars=32)}` `{':'.join(_safe_md_token(seg, max_chars=40) for seg in str(o.get('source_id') or '').split(':'))[:64]}`: " + ", ".join(f"`{_safe_md_token(p.get('path'))}`" for p in (o.get("overlapping_paths") or ())[:5]) for o in (res.get("overlaps") or ())[:10]]
-    md = "\n".join([f"### Overlap Check ({_safe_md_token(slug or 'unknown-repo')}) — `{status}`", f"- Advisory: {note}", _cov_line(cov), *hit_lines, f"- Link: {f'https://github.com/{slug}' if slug else 'https://codemower.com/app'}"])
+    md = "\n".join([f"### Overlap Check ({_safe_md_token(slug or 'unknown-repo')}) — `{status}`", f"- Advisory: {note}", *target_lines, _cov_line(cov), *hit_lines, f"- Link: {f'https://github.com/{slug}' if slug else 'https://codemower.com/app'}"])
     return {"schema_version": "1.0", "capability_class": "observe", "read_only": True, **res, "markdown": md}
 
 
@@ -325,10 +327,16 @@ def _handle_fleet_health_or_insights(server: Any, args: dict[str, Any], *, insig
 def _handle_mower_agent_inbox(server: Any, args: dict[str, Any]) -> dict[str, Any]:
     from . import mcp_observe_agent_requests
     repo = _opt_str(args, "repo")
+    max_threads: int | None = None
+    if "max_threads_per_repo" in args:
+        raw_max = args["max_threads_per_repo"]
+        if type(raw_max) is not int or not (1 <= raw_max <= mcp_observe_agent_requests.MAX_INBOX_THREADS_PER_REPO_LIMIT):
+            _bad_input(f"max_threads_per_repo must be an integer between 1 and {mcp_observe_agent_requests.MAX_INBOX_THREADS_PER_REPO_LIMIT}")
+        max_threads = raw_max
     early_err, ws_info, allowed_roots = _preflight_context_workspace(server, repo=repo, workspace_root=None)
     ws_root = Path(ws_info["workspace_root"]) if (early_err is None and ws_info.get("ok") and isinstance(ws_info.get("workspace_root"), str)) else None
     try:
-        return mcp_observe_agent_requests.mower_agent_inbox(agent_id=_opt_str(args, "agent_id"), repo=repo, state=_opt_str(args, "state"), fleet_config=server.fleet_config, workspace_root=ws_root, allowed_roots=allowed_roots, repo_threads_fetcher=server._agent_repo_threads_fetcher, policy_fetcher=server._agent_policy_fetcher)
+        return mcp_observe_agent_requests.mower_agent_inbox(agent_id=_opt_str(args, "agent_id"), repo=repo, state=_opt_str(args, "state"), cursor=_opt_str(args, "cursor"), max_threads_per_repo=max_threads, fleet_config=server.fleet_config, workspace_root=ws_root, allowed_roots=allowed_roots, repo_threads_fetcher=server._agent_repo_threads_fetcher, policy_fetcher=server._agent_policy_fetcher)
     except ValueError as exc:
         _bad_input(str(exc))
 
@@ -363,6 +371,6 @@ def build_observe_tool_specs(spec_factory: Callable[..., Any]) -> dict[str, Any]
         "mower_work_in_progress": spec_factory(MOWER_WORK_IN_PROGRESS_TOOL, frozenset(), frozenset({"repo", "repos", "workspace_root"}), _handle_work_in_progress, observe=True),
         "mower_fleet_health": spec_factory(MOWER_FLEET_HEALTH_TOOL, frozenset(), frozenset(), lambda s, a: _handle_fleet_health_or_insights(s, a, insights=False), observe=True),
         "mower_insights": spec_factory(MOWER_INSIGHTS_TOOL, frozenset(), frozenset({"window_days"}), lambda s, a: _handle_fleet_health_or_insights(s, a, insights=True), observe=True),
-        "mower_agent_inbox": spec_factory(MOWER_AGENT_INBOX_TOOL, frozenset(), frozenset({"agent_id", "repo", "state"}), _handle_mower_agent_inbox, observe=True),
+        "mower_agent_inbox": spec_factory(MOWER_AGENT_INBOX_TOOL, frozenset(), frozenset({"agent_id", "repo", "state", "cursor", "max_threads_per_repo"}), _handle_mower_agent_inbox, observe=True),
         "mower_request_status": spec_factory(MOWER_REQUEST_STATUS_TOOL, frozenset({"number"}), frozenset({"repo", "request_id", "workspace_root"}), _handle_mower_request_status, observe=True),
     }
