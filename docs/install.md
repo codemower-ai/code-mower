@@ -391,19 +391,22 @@ code-mower smoke
 The smoke test runs offline by default. Follow the guide to verify the live
 gate and set up branch protection in two stages.
 
-**Diagnostics & local Board.** If you staged `.code-mower/policy.yml` under
+**Diagnostics & live visibility.** If you staged `.code-mower/policy.yml` under
 `.code-mower.generated/`, validate the staged file first with
 `code-mower policy validate --config .code-mower.generated/.code-mower/policy.yml`.
 Once `.code-mower/policy.yml` is installed at the repository root, verify
-repository policy, local runtime readiness, lane status, and the optional local
-Board:
+repository policy, local runtime readiness, lane status, and live Observe MCP
+visibility:
 
 ```bash
 code-mower policy validate
 code-mower doctor --concise
 code-mower lanes status --repo OWNER/REPO
-code-mower board serve --repo OWNER/REPO
 ```
+
+The legacy local Board CLI has been retired in favor of configuring
+`code-mower mcp serve` in your MCP client (Observe MCP, stdio server) and the
+hosted web dashboard at <https://codemower.com/app>.
 
 After binding branch protection to your Cloud Gate App, run
 `code-mower doctor --fleet --fleet-repos OWNER/REPO --cloud-gate-url https://YOUR_GATE_HOST --gate-app-slug YOUR_APP_SLUG`
@@ -419,17 +422,17 @@ by group. Keep `--json` for the complete machine-readable evidence, and use
 `--advanced` when you want the full text list of every check. The concise view
 is a reading order, not a smaller check set.
 
-A Board that was just started can still be binding its port when a doctor
-snapshot runs. `code-mower doctor` now re-observes Board visibility for a short
-bounded grace in that case only, so the snapshot agrees with `code-mower board
-list`. A Board that is visible is reported immediately, so a stopped,
-wrong-repository, stale-version, or unhealthy Board is never hidden by the wait,
-and a host with no `lsof`/`ss` still reports the missing listener inventory
-without retrying. Set `CODE_MOWER_BOARD_STARTUP_GRACE_SECONDS=0` to turn the
-wait off; any other value is a budget in seconds, capped at 10, and a value that
-is not a finite non-negative number falls back to the short default rather than
-lengthening the wait. The JSON report records the timing it actually used under
-`startup_grace`.
+A legacy Board process that was just started can still be binding its port when
+a doctor snapshot runs. `code-mower doctor` re-observes Board visibility for a
+short bounded grace in that case only, so the snapshot agrees with the live
+listener inventory. A Board that is visible is reported immediately, so a
+stopped, wrong-repository, stale-version, or unhealthy Board is never hidden by
+the wait, and a host with no `lsof`/`ss` still reports the missing listener
+inventory without retrying. Set `CODE_MOWER_BOARD_STARTUP_GRACE_SECONDS=0` to
+turn the wait off; any other value is a budget in seconds, capped at 10, and a
+value that is not a finite non-negative number falls back to the short default
+rather than lengthening the wait. The JSON report records the timing it
+actually used under `startup_grace`.
 
 For an existing repository with older Code Mower files, inspect readiness and
 preview changes before updating the repo (`migration setup-drift` was retired in
@@ -543,15 +546,12 @@ returning to them, so they are stated here rather than only in the reference:
   host, use `doctor --hosted-builders` or `--orchestrator-only`, or set
   `CODE_MOWER_CAMPAIGN_AUTH_PROBE=0` for a capability-only check. See
   [Headless Linux campaign authentication](release-qualification.md#headless-linux-campaign-authentication).
-- **The Board is loopback-only and does not upload.** `code-mower board serve
-  --repo OWNER/REPO` binds a loopback host, redacts local paths by default, and
-  prints a URL that is local to that machine unless you build your own tunnel.
-  `code-mower board stop --repo OWNER/REPO` resolves exactly one known binding:
-  an ambiguous, duplicate, or contradicting repository/port/PID selection stops
-  nothing, and a port that a keepalive-managed service would immediately reclaim
-  is refused rather than reported as stopped. For a Board that outlives the
-  shell, see [Board Service Lifecycle](board-service-lifecycle.md); macOS is the
-  supported platform and every other platform refuses.
+- **Live visibility stays local-first (legacy local Board CLI retired).**
+  The legacy local Board CLI has been retired in favor of `code-mower mcp serve`
+  (read-only Observe MCP) and <https://codemower.com/app>. `code-mower mcp serve`
+  stays read-only and never uploads repository contents automatically. For
+  historical reference on the retired macOS Board LaunchAgent service wrapper,
+  see [Board Service Lifecycle](board-service-lifecycle.md).
 - **Unselected integrations stay quiet.** Ordinary no-campaign adoption asks for
   no campaign-auth owner action. Optional surfaces -- Coworker, Jira Cloud,
   Graphify, Slack, cloud sharing -- are opt-in and add nothing to a default

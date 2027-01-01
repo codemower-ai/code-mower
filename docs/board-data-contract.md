@@ -1,8 +1,14 @@
 # Board Data Contract
 
-The Code Mower Board is a local, read-only visibility surface. It shows the
-same metadata snapshot printed by `code-mower lanes status --repo OWNER/REPO`
-in a localhost browser view.
+> **Legacy CLI retired:** The local Board CLI has been retired in favor of
+> `code-mower mcp serve` (Observe MCP) and <https://codemower.com/app>. This
+> document is retained as the schema and privacy-boundary reference for
+> historical local Board payloads (`code_mower.board*.v1`) alongside the active
+> `code_mower.laneStatus.v1` and `code_mower.productivityReport.v1` contracts.
+
+The legacy Code Mower Board was a local, read-only visibility surface showing
+the same metadata snapshot printed by `code-mower lanes status --repo OWNER/REPO`
+in a loopback browser view.
 
 The board/status payload is local-only and is not uploaded by default. It is a
 different contract from CodeMower.com cloud uploads.
@@ -25,22 +31,21 @@ policy cannot read or validate the lineage metadata, `status: unavailable`
 and `reason: lineage_unreadable` direct the operator to restore readable
 metadata and rerun status. Neither posture is presented as verified lineage.
 
-`code_mower.board.v1` is the local board wrapper added by
-`code-mower board serve --repo OWNER/REPO`. It adds board display metadata and
+`code_mower.board.v1` is the local board wrapper added by the retired legacy
+`board serve` command. It adds board display metadata and
 embeds the lane-status snapshot unchanged.
 The `board.version` block includes `serving_version`, `installed_version`, and
 `restart_recommended` so operators can tell when a long-running Board server
 should be restarted after a package upgrade.
 
-`code_mower.boardEvent.v1` is the local history event emitted by
-`code-mower board record --repo OWNER/REPO` and by
-`code-mower board serve --repo OWNER/REPO --record-events`.
+`code_mower.boardEvent.v1` is the local history event emitted by the retired
+legacy `board record` command and by `board serve --record-events`.
 
-`code_mower.boardEventStore.v1` is the read response emitted by
-`code-mower board events` and the board's `/api/events` endpoint.
+`code_mower.boardEventStore.v1` is the read response emitted by the retired
+legacy `board events` command and the board's `/api/events` endpoint.
 
-`code_mower.boardRecord.v1` is the write acknowledgement emitted by
-`code-mower board record --json`.
+`code_mower.boardRecord.v1` is the write acknowledgement emitted by the retired
+legacy `board record --json` command.
 
 `code_mower.boardTimelines.v1` is the derived local timeline payload embedded in
 the board's `/api/status` response. It summarizes local board events and
@@ -90,8 +95,8 @@ and local diagnostics:
 
 - GET `/api/status` returns `code_mower.board.v1`. Its `board.version` block
   includes `serving_version`, `installed_version`, and `restart_recommended`.
-  When `restart_recommended` is true, stop and restart
-  `code-mower board serve --repo OWNER/REPO` so the browser uses the newly
+  When `restart_recommended` is true, the retired legacy Board server needed a
+  restart so the browser used the newly
   installed package. The response also embeds `productivity` as
   `code_mower.boardProductivity.v1` and `observations` as
   `code_mower.boardObservations.v1`. The GitHub/local snapshot behind this
@@ -143,7 +148,7 @@ and local diagnostics:
   re-reads the cached endpoint and the server-side cache still allows one
   in-flight refresh.
 - GET `/api/identity` returns `code_mower.boardIdentity.v1`, a lightweight
-  repo/version/restart payload used by `code-mower board list`.
+  repo/version/restart payload used by the retired legacy `board list` command.
 - GET `/api/events` returns `code_mower.boardEventStore.v1` from local
   `.code-mower/board/events.jsonl` history.
 
@@ -232,8 +237,8 @@ local-only write mode for filling board history while the browser view is open.
 When the default port is already in use, `board serve` falls forward to a nearby
 free loopback port and prints the selected URL. An explicit `--port` stays
 strict so scripts and bookmarks fail clearly instead of silently moving. The
-conflict message points operators at `code-mower board list` and
-`code-mower board stop --port PORT --yes` before choosing another port. The
+conflict message pointed operators at the retired legacy `board list` and
+`board stop --port PORT --yes` commands before choosing another port. The
 printed URL is local to that machine or VM unless the operator creates a tunnel.
 
 ## `code_mower.supervisedPilot.v1`
@@ -265,12 +270,12 @@ raising.
 
 ## Local Event Store
 
-`code-mower board record --repo OWNER/REPO` appends one redacted status snapshot
+The retired legacy `board record` command appended one redacted status snapshot
 to `.code-mower/board/events.jsonl` under the repository checkout unless
-`--store-path` points somewhere else. `code-mower board serve --repo OWNER/REPO
---record-events` appends the same event shape while the board polls, throttled
+`--store-path` pointed somewhere else. `board serve --record-events` appended
+the same event shape while the board polled, throttled
 to at most one stored snapshot every 60 seconds unless
-`--record-interval-seconds` is set.
+`--record-interval-seconds` was set.
 
 The default retention policy keeps 14 days and at most 500 events. Retention is
 applied only by explicit write commands such as `board record` and
@@ -867,8 +872,9 @@ before. An observation directory under an ancestor the process cannot search is
 the ordinary way that happens. Observations are therefore the only thing that
 degrades: every other block is built exactly as it would have been.
 
-Observations are not copied into the local Board event store: `code-mower board
-record` and `--record-events` persist the snapshot without the `observations`
+Observations are not copied into the local Board event store: the retired
+legacy `board record` and `--record-events` paths persisted the snapshot
+without the `observations`
 block, so local history keeps the shape it already had. Historical cloud
 `board_snapshot` exports also used an allowlist of summarized fields and
 excluded observations.
@@ -904,28 +910,29 @@ history, or credentials are not part of the adapter contract.
 
 A card whose `pid` refers to a process that is gone is marked `"stale": true`
 and counted in `stale_cards` so list and status views can safely ignore it
-instead of treating it as a live agent. `code-mower board stop
---prune-stale-agents --yes` additionally deletes only `*.json` files inside the
+instead of treating it as a live agent. The retired legacy
+`board stop --prune-stale-agents --yes` command additionally deleted only
+`*.json` files inside the
 agent-adapters directory whose every pid-bearing card is stale; files with live
 pids, files without pid cards, and anything outside that directory are never
 touched. Pruning needs `--yes` and never signals any process.
 
-## Board Admin Commands
+## Retired Board Admin Commands
 
-`code-mower board list` emits `code_mower.boardInventory.v1`, a local inventory
-of visible Code Mower Board listeners. It reports loopback URL, PID, process
-name, identity-verified repository, invoking version, serving version,
+The legacy `board list` command emitted `code_mower.boardInventory.v1`, a local
+inventory of visible Code Mower Board listeners. It reports loopback URL, PID,
+process name, identity-verified repository, invoking version, serving version,
 installed package version, `restart_recommended`, managed-service identity,
 health, and next action. An identity-verified transient row carries a
 stop-and-install `promotion_command`; a stale managed row carries
 `restart_command`. Both commands use the redacted
 working-directory placeholder `--repo-path .`.
 
-`code-mower board list --repo OWNER/REPO` includes a row only when the Board's
-`/api/identity` response establishes that repository. Command-line repo hints
-never satisfy this filter, so legacy, malformed, and unresponsive listeners
-fail closed. The `filter` block counts matched, identity-unverified, and
-other-repository rows without exposing local paths. Local cwd paths are
+The legacy `board list --repo OWNER/REPO` filter included a row only when the
+Board's `/api/identity` response establishes that repository. Command-line repo
+hints never satisfy this filter, so legacy, malformed, and unresponsive
+listeners fail closed. The `filter` block counts matched, identity-unverified,
+and other-repository rows without exposing local paths. Local cwd paths are
 redacted by default; `--show-local-paths` is for local debugging only. If the
 host blocks listener inspection, the command reports an unavailable inventory
 instead of calling GitHub or reading repository content.
@@ -936,28 +943,28 @@ installed versions agree. The `local_boards` block in `lanes status` is this
 same enriched inventory, so its text and JSON expose the same versions,
 managed-service fields, and guidance.
 
-`code-mower board stop --port PORT --yes` and `code-mower board stop --pid PID
---yes` emit `code_mower.boardStop.v1`. Stop only sends a local termination
-signal after the inventory identifies the target as a high-confidence Code
+The legacy `board stop --port PORT --yes` and `board stop --pid PID --yes`
+commands emitted `code_mower.boardStop.v1`. Stop only sent a local termination
+signal after the inventory identified the target as a high-confidence Code
 Mower Board listener, and it re-reads the target command line immediately
 before signaling so a recycled pid pointing at an unrelated process is refused
 instead of signaled. Medium-confidence default-port listener hints are never
-stopped automatically. Without `--yes`, the command exits with
-`confirmation_required` and does not signal any process. Exactly one of
-`--port` or `--pid` is required when a stop target is requested;
-`code-mower board stop --prune-stale-agents --yes` prunes without a selector,
-exits with `pruned`, and never signals any process.
+stopped automatically. Without `--yes`, the command exited with
+`confirmation_required` and did not signal any process. Exactly one of
+`--port` or `--pid` was required when a stop target was requested;
+`board stop --prune-stale-agents --yes` pruned without a selector,
+exited with `pruned`, and never signaled any process.
 
-`code-mower board doctor --repo OWNER/REPO` emits
+The legacy `board doctor --repo OWNER/REPO` command emitted
 `code_mower.boardDoctor.v1`, a local diagnostic summary for Board inputs,
 GitHub availability, gate alerts, local history, owner queue, optional agent
 cards, and spend parsing. Text and JSON output redact local paths by default and
 use safe counts/messages instead of raw command output or raw GitHub auth
 errors.
 
-`code-mower board reset --repo OWNER/REPO --yes` emits
-`code_mower.boardReset.v1` and deletes only the local Board event-store file.
-Without `--yes`, the command exits before touching local files. Reset does not
+The legacy `board reset --repo OWNER/REPO --yes` command emitted
+`code_mower.boardReset.v1` and deleted only the local Board event-store file.
+Without `--yes`, the command exited before touching local files. Reset did not
 delete agent adapter cards, spend files, workflow outputs, repository files, or
 GitHub state.
 

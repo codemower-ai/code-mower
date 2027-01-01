@@ -27,7 +27,6 @@ from code_mower import codex_audit_pr
 from code_mower import cli as code_mower_cli
 from code_mower import doctor
 from code_mower import next_steps
-from code_mower import productivity_report
 from code_mower import provider_templates
 from code_mower import secrets as code_mower_secrets
 from code_mower import provider_runners
@@ -630,62 +629,11 @@ exit 1
             with self.subTest(fragment=fragment):
                 self.assertNotIn(fragment, public_text)
 
-    def test_public_board_demo_artifacts_are_parseable_and_sanitized(self) -> None:
-        demo_dir = ROOT / "examples/board-demo"
+    def test_retired_board_demo_links_are_removed(self) -> None:
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         quickstart = (ROOT / "docs/quickstart.md").read_text(encoding="utf-8")
-        required = {"README.md", "board-events.jsonl", "reviewer-spend.json"}
-        self.assertTrue(demo_dir.is_dir())
-        self.assertTrue(required.issubset({path.name for path in demo_dir.iterdir()}))
-        self.assertIn("examples/board-demo/README.md", readme)
-        self.assertIn("../examples/board-demo/README.md", quickstart)
-
-        raw_lines = [
-            line
-            for line in (demo_dir / "board-events.jsonl").read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
-        events = [json.loads(line) for line in raw_lines]
-        spend = json.loads((demo_dir / "reviewer-spend.json").read_text(encoding="utf-8"))
-        report = productivity_report.build_report(
-            repo="example/widget-service",
-            repo_path=demo_dir,
-            store_path=demo_dir / "board-events.jsonl",
-            spend_path=demo_dir / "reviewer-spend.json",
-        )
-        public_text = "\n".join(path.read_text(encoding="utf-8") for path in sorted(demo_dir.iterdir()))
-
-        self.assertEqual(len(events), 2)
-        for event in events:
-            self.assertEqual(event["schema"], "code_mower.boardEvent.v1")
-            self.assertEqual(event["type"], "status_snapshot")
-            self.assertEqual(event["repo"], "example/widget-service")
-            self.assertEqual(event["snapshot"]["schema"], "code_mower.laneStatus.v1")
-            self.assertIsInstance(event["snapshot"]["remote"]["pull_requests"], list)
-        blocked_labels = {
-            label
-            for event in events
-            for pr in event["snapshot"]["remote"]["pull_requests"]
-            for label in pr["labels"]["blocked"]
-        }
-        self.assertIn("codex-audit-blocked", blocked_labels)
-        self.assertTrue(report["source"]["board_events"]["available"])
-        self.assertEqual(report["source"]["board_events"]["event_count"], 2)
-        self.assertEqual(report["source"]["board_events"]["used_events"], 2)
-        self.assertEqual(report["metrics"]["audit_blocked_count"], 1)
-        self.assertEqual(report["metrics"]["audit_pass_count"], 2)
-        self.assertEqual(spend["schema"], "code_mower.reviewerSpend.v1")
-        self.assertIn(
-            ("codex-audit", "BLOCKED"),
-            {(entry["lane"], entry["verdict"]) for entry in spend["runs"]},
-        )
-        self.assertIn(
-            "claude-audit",
-            {group["lane"] for group in report["spend"]["by_lane"]},
-        )
-        self.assertIn("metadata-only", public_text)
-        self.assertNotIn("/" + "Users/", public_text)
-        self.assertNotIn("/private" + "/tmp", public_text)
+        self.assertNotIn("examples/board-demo/README.md", readme)
+        self.assertNotIn("examples/board-demo/README.md", quickstart)
 
     def test_public_demo_calibration_generates_expected_value_report(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
