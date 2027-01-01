@@ -650,9 +650,12 @@ class LaneStatusTests(TestCase):
             )
 
         self.assertTrue(report["local_boards"]["available"])
-        self.assertEqual(report["local_boards"]["boards"][0]["port"], 5330)
-        self.assertEqual(report["local_boards"]["boards"][0]["cwd"], lane_status.LOCAL_PATH_REDACTION)
-        self.assertTrue(report["local_boards"]["boards"][0]["cwd_redacted"])
+        board_row = report["local_boards"]["boards"][0]
+        self.assertEqual(board_row["port"], 5330)
+        self.assertEqual(board_row["cwd"], lane_status.LOCAL_PATH_REDACTION)
+        self.assertTrue(board_row["cwd_redacted"])
+        self.assertNotIn("managed", board_row)
+        self.assertNotIn("restart_recommended", board_row)
         rendered = lane_status.render_text(report)
         self.assertIn("restart_recommended=unknown service=unknown", rendered)
         self.assertNotIn("service=none (transient)", rendered)

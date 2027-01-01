@@ -691,17 +691,34 @@ def _run_doctor_check(config_path: Path, repo_slug: str, config_source: str) -> 
 
 
 def _run_lanes_check(repo_slug: str) -> StepResult:
-    """Run lanes status check."""
+    """Run lanes status check, preserving remote availability and gate-health warnings."""
     start = time.time()
     try:
         result = lane_status.collect_status(repo=repo_slug)
-        remote = result.get("remote", {}) if isinstance(result.get("remote"), dict) else {}
+        remote = (
+            result.get("remote", {})
+            if isinstance(result, dict) and isinstance(result.get("remote"), dict)
+            else {}
+        )
+        gate_health = (
+            remote.get("gate_health", {})
+            if isinstance(remote.get("gate_health"), dict)
+            else {}
+        )
+        gate_alerts = (
+            gate_health.get("alerts", [])
+            if isinstance(gate_health.get("alerts"), list)
+            else []
+        )
+        gate_health_status = str(gate_health.get("status") or "").strip().lower()
+        warnings = 0
         if not remote.get("available"):
-            status = "warn"
-            warnings = 1
-        else:
-            status = "pass"
-            warnings = 0
+            warnings += 1
+        if gate_alerts:
+            warnings += len(gate_alerts)
+        elif gate_health_status and gate_health_status != "pass":
+            warnings += 1
+        status = "warn" if warnings > 0 else "pass"
     except (OSError, ValueError, lane_status.LaneStatusUnavailable):
         status = "unavailable"
         warnings = 0

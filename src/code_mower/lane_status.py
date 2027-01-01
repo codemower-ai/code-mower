@@ -1122,6 +1122,12 @@ def command_looks_like_code_mower_board(command: str) -> bool:
 
 
 def collect_local_boards(command_runner: CommandRunner = _run_command) -> dict[str, Any]:
+    """Collect best-effort local listener hints without importing `code_mower.board`.
+
+    Returns process/listener metadata only (`available`, `boards`, `message`);
+    Board HTTP identity, version, managed-service, and restart-guidance fields
+    are omitted because Board inventory enrichment is retired from `lane_status`.
+    """
     available, listeners = _listener_inventory(command_runner)
     if not available:
         return {"available": False, "boards": [], "message": "local listener inventory unavailable"}
@@ -1468,6 +1474,14 @@ def collect_status(
     checkout: str | Path | None = None,
     board_inventory_collector: BoardInventoryCollector | None = None,
 ) -> dict[str, Any]:
+    """Collect remote lane state plus local listener and process visibility.
+
+    By default `local_boards` uses `collect_local_boards(command_runner)`
+    (process/listener hints only, with `managed` and `restart_recommended`
+    unpopulated and rendered as `unknown`) so `lane_status` has no dependency on
+    `code_mower.board`. Callers that still need enriched Board inventory fields
+    may pass an explicit `board_inventory_collector`.
+    """
     observed_at = now or _now()
     local_boards = (
         board_inventory_collector(
