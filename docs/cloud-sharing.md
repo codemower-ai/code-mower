@@ -113,19 +113,9 @@ identifiers when supplied), and Code Mower package provenance.
 They intentionally exclude issue bodies, source code, raw diffs, transcripts,
 stdout/stderr, auth output, and secrets.
 
-`board_snapshot` events are generated only by the explicit cloud Board command.
-They summarize the native local Board for a hosted mirror without sending the
-full local payload:
-
-```bash
-code-mower cloud board-snapshot --repo-slug OWNER/REPO --json
-code-mower cloud board-snapshot --repo-slug OWNER/REPO --yes --json
-```
-
-The first command is a dry run. The second uploads one metadata-only event with
-zero reports after inspection. The event keeps PR lane/check metadata, workflow
-state, owner-queue reasons, agent card provider/status metadata, and aggregate
-verdict/spend counts. It omits PR titles, owner-note titles, local cwd paths,
+`board_snapshot` is a legacy metadata-only event type whose CLI command has
+been retired. Historical `board_snapshot` events summarized the local Board
+with zero reports while omitting PR titles, owner-note titles, local cwd paths,
 PIDs, full head SHAs, gate rerun commands, source, raw diffs, transcripts, issue
 body text, raw stdout/stderr, auth output, browser history, local secret values,
 and secrets.

@@ -392,8 +392,8 @@ exposes those flags if audits fail with unsupported-CLI errors or UNKNOWN.
 printed localhost URL is local to that laptop, runner, VM, or hosted-agent
 container. Open it from the same environment, or create your own tunnel when
 you intentionally want to view it elsewhere. The Board remains read-only and
-does not upload data unless you separately run a cloud command such as
-`code-mower cloud board-snapshot --yes`.
+does not upload data; opt-in cloud sharing is separate via commands such as
+`code-mower cloud dogfood --yes`.
 
 ## Cloud Upload Says The Token Is Missing After Restart
 
