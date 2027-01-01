@@ -154,7 +154,11 @@ def _is_valid_check_run(cr: Any) -> bool:
 
 
 def _is_valid_status(st: Any) -> bool:
-    return isinstance(st, Mapping) and isinstance(st.get("context"), str) and bool(st["context"].strip()) and isinstance(st.get("state"), str) and st["state"].strip().lower() in _VALID_STATUS_STATES and (st.get("id") is None or (type(st["id"]) is int and st["id"] >= 1)) and (st.get("sha") is None or ar._norm_sha40(st.get("sha"), required=True)[1]) and all(st.get(k) is None or ar._parse_iso_dt(st.get(k))[2] for k in ("created_at", "updated_at")) and (st.get("creator") is None or isinstance(st.get("creator"), Mapping))
+    if not (isinstance(st, Mapping) and isinstance(st.get("context"), str) and (ctx := st["context"].strip().lower()) and isinstance(st.get("state"), str) and st["state"].strip().lower() in _VALID_STATUS_STATES and (st.get("id") is None or (type(st["id"]) is int and st["id"] >= 1)) and (st.get("sha") is None or ar._norm_sha40(st.get("sha"), required=True)[1]) and all(st.get(k) is None or ar._parse_iso_dt(st.get(k))[2] for k in ("created_at", "updated_at"))):
+        return False
+    creator = st.get("creator")
+    creator_ok = isinstance(creator, Mapping) and isinstance(creator.get("login"), str) and bool(creator["login"].strip())
+    return creator_ok if (ctx == "code-mower/gate" or ctx.startswith("code-mower/audit/")) else (creator is None or creator_ok)
 
 
 def _fetch_pr_meta(repo: str, number: int) -> tuple[str | None, int | None, bool]:
@@ -180,7 +184,7 @@ def _fetch_pr_check_runs(repo: str, head_sha: str) -> tuple[list[dict[str, Any]]
         raw = _gh_get_json(f"repos/{repo}/commits/{head_sha}/check-runs?filter=all&per_page=100")
         if not isinstance(raw, Mapping) or not isinstance(raw.get("check_runs"), list):
             return None, True
-        parsed, bad = _extract_check_runs_list(raw)
+        parsed, bad = _extract_check_runs_list(raw, expected_sha=head_sha)
         total_ok = type(raw.get("total_count")) is int and raw["total_count"] == len(raw["check_runs"])
         return ([dict(cr) for cr in parsed], bad or not total_ok or len(raw["check_runs"]) >= 100) if parsed is not None else (None, True)
     except Exception:  # noqa: BLE001
@@ -191,7 +195,7 @@ def _fetch_pr_observation(repo: str, head_sha: str) -> tuple[list[dict[str, Any]
     check_runs, cr_trunc = _fetch_pr_check_runs(repo, head_sha)
     try:
         raw = _gh_get_json(f"repos/{repo}/commits/{head_sha}/statuses?per_page=100")
-        parsed, bad = _extract_statuses_list(raw) if isinstance(raw, list) else (None, True)
+        parsed, bad = _extract_statuses_list(raw, expected_sha=head_sha) if isinstance(raw, list) else (None, True)
         statuses, st_trunc = ([dict(st) for st in parsed], bad or len(raw) >= 100) if parsed is not None else (None, True)
     except Exception:  # noqa: BLE001
         statuses, st_trunc = None, True
@@ -387,10 +391,10 @@ def _obs_dedup_key(entry: Mapping[str, Any]) -> tuple[Any, ...]:
     return ("st", str(entry.get("context") or "").strip().lower(), str(entry.get("sha") or "").strip().lower(), str(entry.get("state") or "").strip().lower(), str(entry.get("updated_at") or ""), str(entry.get("created_at") or ""))
 
 
-def _filter_valid_unique(seq: Sequence[Any], validator: Callable[[Any], bool]) -> tuple[list[Mapping[str, Any]], bool]:
+def _filter_valid_unique(seq: Sequence[Any], validator: Callable[[Any], bool], *, expected_sha: str | None = None, sha_key: str = "head_sha") -> tuple[list[Mapping[str, Any]], bool]:
     items, seen, bad = [], set(), False
     for entry in seq:
-        if not validator(entry) or (key := _obs_dedup_key(entry)) in seen:
+        if not validator(entry) or (expected_sha and entry.get(sha_key) is not None and ar._norm_sha40(entry.get(sha_key), required=True) != (expected_sha, True)) or (key := _obs_dedup_key(entry)) in seen:
             bad = True
             continue
         seen.add(key)
@@ -398,22 +402,22 @@ def _filter_valid_unique(seq: Sequence[Any], validator: Callable[[Any], bool]) -
     return items, bad
 
 
-def _extract_check_runs_list(raw: Any) -> tuple[list[Mapping[str, Any]] | None, bool]:
+def _extract_check_runs_list(raw: Any, *, expected_sha: str | None = None) -> tuple[list[Mapping[str, Any]] | None, bool]:
     if raw is None:
         return None, False
     if isinstance(raw, Mapping) and isinstance(raw.get("check_runs"), list):
-        items, bad = _filter_valid_unique(raw["check_runs"], _is_valid_check_run)
+        items, bad = _filter_valid_unique(raw["check_runs"], _is_valid_check_run, expected_sha=expected_sha, sha_key="head_sha")
         total = raw.get("total_count")
         return items, bad or (total is not None and (type(total) is not int or total < 0 or total != len(items)))
     if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
-        return _filter_valid_unique(raw, _is_valid_check_run)
+        return _filter_valid_unique(raw, _is_valid_check_run, expected_sha=expected_sha, sha_key="head_sha")
     return None, True
 
 
-def _extract_statuses_list(raw: Any) -> tuple[list[Mapping[str, Any]] | None, bool]:
+def _extract_statuses_list(raw: Any, *, expected_sha: str | None = None) -> tuple[list[Mapping[str, Any]] | None, bool]:
     if raw is None:
         return None, False
-    return _filter_valid_unique(raw, _is_valid_status) if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)) else (None, True)
+    return _filter_valid_unique(raw, _is_valid_status, expected_sha=expected_sha, sha_key="sha") if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)) else (None, True)
 
 
 def _extract_labels(raw: Any) -> tuple[tuple[str, ...], bool]:
@@ -438,8 +442,8 @@ def _normalize_thread(repo: str, raw: Mapping[str, Any], *, expected_number: int
         base_repo = raw["base"].get("repo") if isinstance(raw.get("base"), Mapping) else None
         raw_rid = base_repo["id"] if isinstance(base_repo, Mapping) and type(base_repo.get("id")) is int and base_repo["id"] >= 1 else None
     pushed_str, _, pushed_ok = ar._parse_iso_dt(raw.get("head_pushed_at") or raw.get("latest_commit_at"))
-    check_runs, cr_bad = _extract_check_runs_list(raw.get("check_runs"))
-    statuses, st_bad = _extract_statuses_list(raw.get("statuses"))
+    check_runs, cr_bad = _extract_check_runs_list(raw.get("check_runs"), expected_sha=head_sha)
+    statuses, st_bad = _extract_statuses_list(raw.get("statuses"), expected_sha=head_sha)
     labels, lbl_bad = _extract_labels(raw.get("labels"))
     raw_req = raw.get("required_checks")
     req_checks = frozenset(c.strip().lower() for c in raw_req if isinstance(c, str) and c.strip()) if isinstance(raw_req, Sequence) and not isinstance(raw_req, (str, bytes)) else None
@@ -624,10 +628,12 @@ def _classify_request_escalation(req: ar.ReconstructedAgentRequest, *, thread: M
     )
     if blk_reason is not None:
         return _result("blocked_needs_owner", blk_reason, escalate=True)
-    if is_pr and (has_pend_scoped or has_pend_unscoped):
-        return _result("transient_waiting", "active_ci_or_audit" if has_pend_scoped else "active_ci_unscoped")
+    if is_pr and has_pend_scoped:
+        return _result("transient_waiting", "active_ci_or_audit")
     if is_pr and has_repeated_fail:
         return _result("blocked_needs_owner", "repeated_same_sha_failure", escalate=True)
+    if is_pr and has_pend_unscoped:
+        return _result("transient_waiting", "active_ci_unscoped")
     if req.state == "responded":
         return _result("awaiting_resolution", "responded")
     if req.state == "invalid":
