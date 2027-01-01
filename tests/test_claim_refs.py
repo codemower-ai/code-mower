@@ -98,7 +98,7 @@ class ClaimRefsTests(unittest.TestCase):
             claim_refs.validate_repo(secret_url)
         self.assertEqual((repo_ctx.exception.code, "ghp_" in repo_ctx.exception.message), ("INVALID_REPO", False))
         for fn, code, samples in (
-            (claim_refs.validate_repo, "INVALID_REPO", ("", "no-slash", "owner/repo/extra", "../evil", "owner/..", "owner/repo\n")),
+            (claim_refs.validate_repo, "INVALID_REPO", ("", "no-slash", "owner/repo/extra", "../evil", "owner/..", "owner/repo\n", "acme/ghp_" + "1234567890abcdefghij1234")),
             (claim_refs.validate_task_id, "INVALID_TASK_ID", ("", "UpperCase", "has space", "bad/slash", "bad..dots", "trailing.lock", "trailing.", "@{0}", "-leading", "a" * 81, "ghp_" + "a" * 36, "sk-" + "1234567890abcdef", "sk-proj-" + "1234567890abcdef", "akia" + "0" * 16, "aiza" + "a" * 20, "eyj" + "a" * 12 + ".sig", "pypi-" + "a" * 24)),
             (claim_refs.validate_vendor, "INVALID_VENDOR", ("", "unknown-bot", "cm-claim", "coderabbit", "gitar", "codex/evil", "codex\n")),
             (claim_refs.validate_sha, "INVALID_SHA", ("", "abc1234", "A" * 40, "g" * 40, "a" * 39, "a" * 41)),
@@ -109,12 +109,11 @@ class ClaimRefsTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, code)
         for ok_task in ("my-sk-1", "pypi-release-automation"):
             self.assertEqual(claim_refs.validate_task_id(ok_task), ok_task)
-        pem_body = "MIIEvAIBADANBgkqhkiG9w0SECRETKEYBODY"
-        pem_block = "-----" + "BEGIN PRIVATE KEY-----\n" + pem_body + "\n-----" + "END PRIVATE KEY-----"
-        leaked = f"failed for {secret_url} Bearer " + "t" * 20 + "\n" + pem_block
+        pem_body, ant_key = "MIIEvAIBADANBgkqhkiG9w0SECRETKEYBODY", "sk-ant-" + "api03-secret_token-1234567890"
+        leaked = f"failed for {secret_url} Bearer " + "t" * 20 + f" {ant_key}\n-----" + "BEGIN PRIVATE KEY-----\n" + pem_body + "\n-----" + "END PRIVATE KEY-----"
         with self.assertRaises(ClaimRefError) as err_ctx:
             claim_refs.create_claim(repo="acme/demo", task_id="redact-1", vendor="codex", base_sha=BASE_SHA, apply=True, api_call=lambda _m, _p, _b: GitHubApiResponse(500, {"message": leaked}, leaked))
-        self.assertTrue("ghp_" not in err_ctx.exception.message and "t" * 20 not in err_ctx.exception.message and pem_body not in err_ctx.exception.message)
+        self.assertTrue(all(tok not in err_ctx.exception.message for tok in ("ghp_", "t" * 20, "secret_token", pem_body)))
         self.assertNotIn(pem_body, ClaimRefError("GITHUB_API_ERROR", "-----" + "BEGIN RSA PRIVATE KEY-----\n" + pem_body).message)
 
     def test_branch_edge_cases_transport_error_and_fail_closed_422(self) -> None:
@@ -216,6 +215,10 @@ class ClaimRefsTests(unittest.TestCase):
                 self.assertEqual(claim_refs.default_github_api("POST", "/repos/acme/demo/git/refs", {"ref": "refs/heads/cm-claim/t1", "sha": BASE_SHA}).status_code, 0)
             with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["gh"], 0, raw_link, "")):
                 self.assertIn("truncated", claim_refs.default_github_api("GET", "/repos/acme/demo/git/matching-refs/heads/cm-claim/t1").error or "")
+            with mock.patch("subprocess.run", side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")):
+                with self.assertRaises(ClaimRefError) as dec_ctx:
+                    claim_refs.default_github_api("GET", "/repos/acme/demo/git/matching-refs/heads/cm-claim/t1")
+                self.assertEqual(dec_ctx.exception.code, "GITHUB_API_ERROR")
 
 
 if __name__ == "__main__":

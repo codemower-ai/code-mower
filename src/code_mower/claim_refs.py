@@ -18,25 +18,22 @@ import sys
 from typing import Any
 from urllib.parse import quote as url_quote
 
-from . import vendor_families
+from . import audit_publication, vendor_families
 
 CLAIM_REF_SCHEMA, CLAIM_PREFIX, DEFAULT_API_TIMEOUT = "code_mower.claimRef.v1", "cm-claim", 30.0
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9._-]{1,100}\Z")
 _TASK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,79}\Z")
 _SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
-_SECRET_TOKEN_RE = re.compile(
-    r"(?:^|(?<=[^A-Za-z0-9]))(?:(?:gh[pousr]|github_pat|npm)_[A-Za-z0-9_]{12,}|sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9]{16,}"
-    r"|sk_(?:live|test)_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|akia[0-9A-Za-z]{16}"
-    r"|aiza[0-9A-Za-z_-]{20,}|glpat-[A-Za-z0-9_-]{16,}|pypi-[A-Za-z0-9]{20,}|eyj[A-Za-z0-9_-]{10,}\.)|-----begin",
+_PEM_BLOCK_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)", re.IGNORECASE)
+_BASIC_AUTH_RE = re.compile(r"\bBasic\s+[A-Za-z0-9._+/=-]{8,}", re.IGNORECASE)
+_EXTRA_SECRET_RE = re.compile(
+    r"(?:^|(?<=[^A-Za-z0-9]))(?:(?:gh[pousr]|github_pat|npm)_[A-Za-z0-9_]{12,}|sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}"
+    r"|sk_(?:live|test)_[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|akia[0-9A-Za-z]{16}"
+    r"|aiza[0-9A-Za-z_-]{20,}|glpat-[A-Za-z0-9_-]{16,}|pypi-(?:ag[A-Za-z0-9_-]{16,}|[A-Za-z0-9]{20,})|eyj[A-Za-z0-9_-]{10,}\.)|-----begin",
     re.IGNORECASE,
 )
-_PEM_BLOCK_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)", re.IGNORECASE)
-_REDACT_PATTERNS = (
-    re.compile(r"\b(?:Bearer|Basic)\s+[A-Za-z0-9._+/=-]{8,}|https?://[^/\s:@]+:[^/\s@]+@", re.IGNORECASE),
-    re.compile(r"[?&](?:token|access_token|api_key|key|secret|password|sig|signature)=[^\s&#]+|\b[A-Za-z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)\s*[:=]\s*['\"]?[A-Za-z0-9_./+=-]{8,}", re.IGNORECASE),
-    _SECRET_TOKEN_RE,
-)
+_REDACT_PATTERNS = (*audit_publication.SECRET_OR_DENYLIST_PATTERNS, _BASIC_AUTH_RE, _EXTRA_SECRET_RE)
 _HTTP_STATUS_LINE_RE = re.compile(r"^HTTP/\d(?:\.\d)?\s+(\d{3})\b[^\n]*\n")
 _LINK_NEXT_RE = re.compile(r'(?im)^link\s*:[^\n]*\brel\s*=\s*"?next"?')
 _STDERR_HTTP_STATUS_RE = re.compile(r"\(HTTP\s+(\d{3})\)")
@@ -48,6 +45,10 @@ _BUILDER_VENDOR_MAP: dict[str, tuple[str, str]] = {
     for spec in vendor_families.VENDOR_SPECS if spec.preflight_provider in _BUILDER_PROVIDERS for alias in spec.aliases
 }
 _CANONICAL_VENDORS: tuple[tuple[str, str], ...] = tuple(sorted(set(_BUILDER_VENDOR_MAP.values())))
+
+
+def _contains_secret(text: str) -> bool:
+    return _PEM_BLOCK_RE.search(text) is not None or any(pat.search(text) is not None for pat in _REDACT_PATTERNS)
 
 
 def _redact_error(text: str) -> str:
@@ -77,13 +78,13 @@ GitHubApiFn = Callable[[str, str, Mapping[str, Any] | None], GitHubApiResponse]
 
 
 def validate_repo(raw: object) -> str:
-    if not isinstance(raw, str) or not raw.isascii() or not _REPO_RE.fullmatch(raw) or ".." in raw or raw.split("/", 1)[1] in {".", ".."}:
+    if not isinstance(raw, str) or not raw.isascii() or not _REPO_RE.fullmatch(raw) or ".." in raw or raw.split("/", 1)[1] in {".", ".."} or _contains_secret(raw):
         raise ClaimRefError("INVALID_REPO", "invalid repository slug (expected owner/repo)")
     return raw
 
 
 def validate_task_id(raw: object) -> str:
-    if not isinstance(raw, str) or not raw.isascii() or not _TASK_ID_RE.fullmatch(raw) or ".." in raw or raw.endswith((".", ".lock")) or _SECRET_TOKEN_RE.search(raw) is not None:
+    if not isinstance(raw, str) or not raw.isascii() or not _TASK_ID_RE.fullmatch(raw) or ".." in raw or raw.endswith((".", ".lock")) or _contains_secret(raw):
         raise ClaimRefError("INVALID_TASK_ID", "invalid task_id (must match ^[a-z0-9][a-z0-9._-]{0,79}$ without '..', trailing '.', '.lock', or secret tokens)")
     return raw
 
@@ -176,8 +177,8 @@ def default_github_api(method: str, path: str, body: Mapping[str, Any] | None = 
         raise ClaimRefError("GH_NOT_FOUND", "gh CLI not found on PATH")
     argv = [gh_path, "api", "--hostname", "github.com", "--include", "--method", norm_method, endpoint, *(["--input", "-"] if body is not None else [])]
     try:
-        proc = subprocess.run(argv, shell=False, capture_output=True, text=True, check=False, timeout=timeout, input=json.dumps(body) if body is not None else None)
-    except (OSError, subprocess.SubprocessError) as exc:
+        proc = subprocess.run(argv, shell=False, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=timeout, input=json.dumps(body) if body is not None else None)
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
         raise ClaimRefError("GITHUB_API_ERROR", f"gh api {norm_method} failed: {exc.__class__.__name__}") from exc
 
     status_code, headers_text, resp_body = _split_gh_include_output(proc.stdout or "")
