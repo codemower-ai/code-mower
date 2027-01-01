@@ -468,13 +468,21 @@ jobs:
                 self.assertEqual(check["status"], "fail")
                 self.assertIn(assertion, check["detail"]["missing_assertions"])
 
-    def test_release_readiness_omits_retired_board_cli_runbook_markers(self) -> None:
-        markers = release_readiness._post_merge_runbook_markers("v1.4.2", "code-mower==1.4.2")
-        assertions = release_readiness._post_merge_runbook_assertions("1.4.2", "v1.4.2")
-        combined = "\n".join((*markers, *assertions))
-        for retired in ("code-mower board", "board_wait.py", "code_mower.boardDoctor.v1"):
-            with self.subTest(retired=retired):
-                self.assertNotIn(retired, combined)
+    def test_release_readiness_fails_when_a_board_doctor_assertion_is_deleted(self) -> None:
+        for assertion in (
+            '--json >"$BOARD_DOCTOR_DIR/5332.json"',
+            '--json >"$BOARD_DOCTOR_DIR/5333.json"',
+            'if report.get("status") != owner_queue:',
+            'raise SystemExit(f"restarted Board doctors are not release-ready:'
+            ' {problems}")',
+        ):
+            with self.subTest(assertion=assertion):
+                check = self._asserted_runbook_check(
+                    lambda doc, assertion=assertion: doc.replace(assertion, "--json")
+                )
+
+                self.assertEqual(check["status"], "fail")
+                self.assertIn(assertion, check["detail"]["missing_assertions"])
 
     def test_release_readiness_fails_when_the_campaign_gate_is_print_only(self) -> None:
         for assertion in (
@@ -527,6 +535,39 @@ jobs:
             "env -u PIP_INDEX_URL -u PIP_EXTRA_INDEX_URL -u PIP_FIND_LINKS",
             "-u PIP_NO_INDEX",
             "--pip-args='--isolated --no-cache-dir'",
+        ):
+            with self.subTest(assertion=assertion):
+                check = self._asserted_runbook_check(
+                    lambda doc, assertion=assertion: doc.replace(assertion, "")
+                )
+
+                self.assertEqual(check["status"], "fail")
+                self.assertIn(assertion, check["detail"]["missing_assertions"])
+
+    def test_release_readiness_requires_board_port_repository_binding(self) -> None:
+        for assertion in (
+            'and row.get("repo") == expected_repo',
+            'raise SystemExit("serving mode requires PORT=REPO for every port")',
+            '"5332=codemower-ai/code-mower" "5333=$BOARD_5333_REPO"',
+        ):
+            with self.subTest(assertion=assertion):
+                check = self._asserted_runbook_check(
+                    lambda doc, assertion=assertion: doc.replace(assertion, "")
+                )
+
+                self.assertEqual(check["status"], "fail")
+                self.assertIn(assertion, check["detail"]["missing_assertions"])
+
+    def test_release_readiness_requires_board_doctor_schema_and_identity(self) -> None:
+        for assertion in (
+            'BOARD_DOCTOR_SCHEMA = "code_mower.boardDoctor.v1"',
+            'if report.get("schema") != BOARD_DOCTOR_SCHEMA:',
+            'if report.get("repo") != expected_repo:',
+            "missing = sorted(EXPECTED_CHECK_IDS - set(indexed))",
+            'failing = sorted(name for name in REQUIRED_PASS_CHECK_IDS'
+            ' if checks[name] != "pass")',
+            "owner_queue = checks[OWNER_QUEUE_CHECK_ID]",
+            "if owner_queue not in OWNER_QUEUE_STATUSES:",
         ):
             with self.subTest(assertion=assertion):
                 check = self._asserted_runbook_check(
@@ -721,6 +762,7 @@ jobs:
     def test_release_readiness_requires_duplicate_identity_rejection(self) -> None:
         for assertion in (
             'if name in indexed:',
+            'if check_id in indexed:',
             'if name in statuses:',
         ):
             with self.subTest(assertion=assertion):
