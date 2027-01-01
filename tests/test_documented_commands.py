@@ -117,8 +117,9 @@ class DocumentedCommandTests(unittest.TestCase):
         # Guards the extractor itself: a silently empty scan would make every
         # other check in this file vacuous.
         advertised = set(_advertised_commands())
-        expected = {"init", "doctor", "session", "lanes", "board", "productivity"}
+        expected = {"init", "doctor", "session", "lanes", "mcp", "productivity"}
         self.assertTrue(expected.issubset(advertised), msg=sorted(advertised))
+        self.assertNotIn("board", advertised)
 
     def test_extractor_reads_invocations_and_not_prose(self) -> None:
         # Prose that names the product mid-sentence, and prompt blocks fenced

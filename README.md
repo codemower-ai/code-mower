@@ -234,8 +234,10 @@ Use the maintained journey for the task you are doing:
    Claude + Codex reviewer gate manual.
 3. For an existing integration, follow the
    [upgrade guide](https://github.com/codemower-ai/code-mower/blob/main/docs/upgrade-existing-repo.md) before copying generated files.
-4. Operate the local Board through the
-   [service lifecycle guide](https://github.com/codemower-ai/code-mower/blob/main/docs/board-service-lifecycle.md).
+4. Monitor live PR and fleet status through `code-mower mcp serve` (Observe MCP)
+   or <https://codemower.com/app> (for historical reference on the retired local
+   Board service wrapper, see the
+   [service lifecycle guide](https://github.com/codemower-ai/code-mower/blob/main/docs/board-service-lifecycle.md)).
 5. Use [troubleshooting](https://github.com/codemower-ai/code-mower/blob/main/docs/troubleshooting.md) when a check or provider is
    not ready.
 
@@ -249,8 +251,7 @@ repository workflow. Supporting runbooks link to those contracts instead of
 copying version-sensitive setup blocks.
 
 To inspect representative output before installing, use the
-[synthetic calibration example](https://github.com/codemower-ai/code-mower/blob/main/examples/demo-calibration/README.md) and
-[Board demo](https://github.com/codemower-ai/code-mower/blob/main/examples/board-demo/README.md).
+[synthetic calibration example](https://github.com/codemower-ai/code-mower/blob/main/examples/demo-calibration/README.md).
 
 ## Participants And Sessions
 
@@ -353,34 +354,24 @@ Review every proposed disposition. Promote a lane only after known-clean and
 known-blocked evidence satisfies the
 [lane promotion policy](https://github.com/codemower-ai/code-mower/blob/main/docs/lane-promotion-policy.md).
 
-## Local Status And Board
+## Local Status And Live Visibility
 
 `lanes status` is the concise terminal view. For live agent and operator
-visibility, configure `code-mower mcp serve` in your MCP client (Observe MCP)
-or open the hosted web dashboard at <https://codemower.com/app>. The legacy
-local Board CLI is being retired in favor of Observe MCP and
+visibility, configure `code-mower mcp serve` in your MCP client (Observe MCP,
+stdio server) or open the hosted web dashboard at <https://codemower.com/app>.
+The legacy local Board CLI has been retired in favor of Observe MCP and
 <https://codemower.com/app>:
 
 ```bash
 code-mower lanes status --repo OWNER/REPO
 code-mower productivity report --repo OWNER/REPO
-code-mower board serve --repo OWNER/REPO
 ```
 
-Legacy Board history and diagnostic subcommands remain documented while the
-legacy CLI is retired:
-
-```bash
-code-mower board serve --repo OWNER/REPO --record-events
-code-mower board record --repo OWNER/REPO
-code-mower board doctor --repo OWNER/REPO
-code-mower board reset --repo OWNER/REPO --yes
-```
-
-The legacy Board includes the owner queue, reviewer verdict history and
-spend/latency when those local inputs exist. It binds to loopback only. Local
-paths are redacted by default. The Board does not upload data. For historical
-reference on the retired persistent macOS service wrapper, see
+Observe MCP and the hosted dashboard replace the retired local Board workflow
+(which previously rendered the owner queue and local reviewer verdict history
+and spend/latency on a loopback-only local server with redacted local paths
+and no automatic uploads). For historical reference on the retired persistent
+macOS service wrapper, see
 [Board Service Lifecycle](https://github.com/codemower-ai/code-mower/blob/main/docs/board-service-lifecycle.md).
 
 ## Optional Cloud Sharing
@@ -485,7 +476,7 @@ does not need rebuilding. See
 The generated [documentation index](https://github.com/codemower-ai/code-mower/blob/main/docs/README.md) lists every canonical guide
 and identifies supporting and historical material. The maintained user journey
 is [install](https://github.com/codemower-ai/code-mower/blob/main/docs/install.md), [first repository setup](https://github.com/codemower-ai/code-mower/blob/main/docs/quickstart.md),
-[upgrade](https://github.com/codemower-ai/code-mower/blob/main/docs/upgrade-existing-repo.md), [Board operation](https://github.com/codemower-ai/code-mower/blob/main/docs/board-service-lifecycle.md),
+[upgrade](https://github.com/codemower-ai/code-mower/blob/main/docs/upgrade-existing-repo.md), [Board retirement reference](https://github.com/codemower-ai/code-mower/blob/main/docs/board-service-lifecycle.md),
 and [troubleshooting](https://github.com/codemower-ai/code-mower/blob/main/docs/troubleshooting.md).
 
 For architecture, sessions, Graphify, Slack, Jira, provider selection, release

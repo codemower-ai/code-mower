@@ -8,8 +8,7 @@ software; start on one repository and keep reviewer lanes
 manual until the output is useful on your codebase.
 
 To see the value loop before you touch a product repository, open the
-[Demo Calibration Example](../examples/demo-calibration/README.md), the
-[Board Demo Rehearsal](../examples/board-demo/README.md), and the
+[Demo Calibration Example](../examples/demo-calibration/README.md) and the
 [First-User Demo Transcript](first-user-demo-transcript.md) (a v1.4.0
 illustrative shape, not the v4.2.1 source pin).
 
@@ -371,58 +370,14 @@ code-mower stats --repo OWNER/REPO
 
 Pass `--json` or `--markdown` for machine-readable or copyable output.
 
-For a browser view of the same local-first metadata, run:
-
-```bash
-code-mower board serve --repo OWNER/REPO
-```
-
-The board serves only on loopback by default. It is read-only, does not upload
-data, and uses the same local-path redaction as `lanes status`. If the default
-port is busy, it picks a nearby free loopback port and prints the URL to open;
-an explicit `--port` fails with a friendly conflict instead. The printed URL is
-local to that machine or VM unless you create your own tunnel. `lanes status`
-discovers local Board listeners best-effort across common macOS and Linux tools;
-if listener inventory is restricted, GitHub PR/check status still reports.
-Use `code-mower board list --repo OWNER/REPO --json` to see only Boards whose
-`/api/identity` response verifies that repository. Omit `--repo` for the global
-inventory, including legacy and unresponsive listeners. `board list` and
-`lanes status` report the invoking, serving, and installed versions, compute
-restart posture from invoking/serving parity, and identify managed services.
-Identity-verified transient rows include a copyable `promotion_command`; stale
-managed rows include their exact `restart_command`. Use
-`code-mower board stop --repo OWNER/REPO --yes`, `code-mower board stop --port
-PORT --yes`, or `code-mower board stop --pid PID --yes` only when you want to
-stop a listener that the inventory identified as a high-confidence Code Mower
-Board process. Selectors must agree: an ambiguous, duplicate, or contradicting
-repository/port/PID selection stops nothing, and a port that a keepalive-managed
-service would immediately reclaim is refused instead of being reported as
-stopped. To keep one Board running across logout and reboot, install it as a
-persistent service -- macOS only, through launchd -- with
-`code-mower board service`; see
+For live agent and operator visibility, configure `code-mower mcp serve` in
+your MCP client (Observe MCP, stdio server) or open the hosted dashboard at
+<https://codemower.com/app>. The legacy local Board workflow has been retired
+in favor of Observe MCP and <https://codemower.com/app>, which supersede the
+retired local Board's owner queue and reviewer verdict history and
+spend/latency views without running a separate local HTTP server. For
+historical reference on the retired persistent macOS service wrapper, see
 [Board Service Lifecycle](board-service-lifecycle.md).
-Visible Board timestamps render in the browser's local timezone and keep the
-original UTC value in hover text for precise handoffs.
-The Board header shows the Code Mower version currently serving the page and
-flags when a restart would pick up a newer installed package.
-When you want the Recent Local History panel to fill while the board is open,
-start it explicitly with:
-
-```bash
-code-mower board serve --repo OWNER/REPO --record-events
-```
-
-Live recording writes metadata-only snapshots to `.code-mower/board/events.jsonl`
-at most once every 60 seconds by default. The Board also shows an owner queue,
-and it summarizes reviewer verdict history and spend/latency from local board
-events plus `.code-mower/reviewer-spend.json` when those files exist. Use
-`code-mower board doctor --repo OWNER/REPO` to diagnose Board inputs, local
-history, gate alerts, and optional agent cards without showing local paths by
-default. Use `code-mower board reset --repo OWNER/REPO --yes` only when you want
-to clear the local Board history file. Local
-agents can publish opt-in status cards by writing metadata-only JSON files to
-`.code-mower/board/agents/*.json`; the Board redacts local paths by default and
-does not upload those cards.
 
 ## 7. Rehearse The Package Install Path
 

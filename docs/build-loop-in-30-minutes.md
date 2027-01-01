@@ -27,21 +27,20 @@ Mower's native status snapshot:
 code-mower lanes status --repo OWNER/REPO
 code-mower lanes status --repo OWNER/REPO --json
 code-mower productivity report --repo OWNER/REPO
-code-mower board serve --repo OWNER/REPO
 ```
 
 The snapshot is read-only, metadata-only, and pasteable into an epic status
 comment. It shows open Code Mower PR lanes, audit/gate labels, major checks,
-recent Code Mower workflows, local board/process hints when present, and the
+recent Code Mower workflows, local process hints when present, and the
 next operator action. Local cwd paths are redacted by default; use
-`--show-local-paths` only for local debugging. `board serve` opens the same
-state as a local read-only browser view. If several local Boards are running,
-use `code-mower board list` to pick the repo/version you want or
-`code-mower board stop --port PORT --yes` to stop a stale listener. `productivity report` reads local
-Board history, reviewer-spend rows, and optional aggregate
-`productivity_summary` event files so the same loop can summarize throughput,
-reviewer catches, fix rounds, owner actions, cost/tokens, and merge/cycle
-metrics where known.
+`--show-local-paths` only for local debugging. For live agent and operator
+visibility, configure `code-mower mcp serve` in your MCP client (Observe MCP,
+stdio server) or open the hosted dashboard at
+<https://codemower.com/app> (the legacy local Board CLI has been retired).
+`productivity report` reads local history, reviewer-spend rows, and optional
+aggregate `productivity_summary` event files so the same loop can summarize
+throughput, reviewer catches, fix rounds, owner actions, cost/tokens, and
+merge/cycle metrics where known.
 
 ## 1. Set Repository Variables
 
